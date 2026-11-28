@@ -270,6 +270,8 @@ untrusted work imports this seam; a second per-app copy is forbidden.
   leaves beside its frames (`WorkerMemory::document_bytes`), stated by its
   launcher (`Launcher::document_room`) and refused past as too large before a
   byte is sent: it grows with the machine, never below `DOCUMENT_FLOOR_BYTES`.
+  An emulated machine's worker is held to what its owner sized it to
+  (`WorkerMemory::Machine`), never less than a message parser's ceiling.
 - The parent's side allocates fallibly — the request writer
   (`wire::Writer<Refusable>`), the room a reply is received into, every
   client's decoding of it — and a refusal of its memory is said as that

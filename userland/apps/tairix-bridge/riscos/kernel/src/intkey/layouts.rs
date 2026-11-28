@@ -347,7 +347,7 @@ pub(crate) static LAYOUTS: [Layout; 26] = [
     layout(&[34], &[NETHERLANDS]),
     layout(&[35], &[SWITZERLAND]),
     layout(&[36, 49], &[WALES]),
-    layout(&[48, 52], &[USA]),
+    layout(&[crate::international::USA, 52], &[USA]),
     layout(&[53], &KOREA),
     layout(&[54], &TAIWAN),
     layout(&[70], &[DVORAK_UK]),

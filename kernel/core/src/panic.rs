@@ -36,6 +36,7 @@ use tairix_arch_api::quiesce_stop_others_best_effort;
 use tairix_arch_api::{BootStackGuard, CpuId, KernelStackRegion};
 use tairix_log::{log, Event, Field, FieldValue, Level, Sink};
 use tairix_sync::FnCell;
+use tairix_util::fmt::format_u64;
 
 use crate::audit::AuditEvent;
 use crate::bootinfo::KernelArch;
@@ -808,11 +809,11 @@ fn dump<A: KernelArch>(fatal: &Fatal<'_>, ctx: &PanicContext<'_, A>) -> ! {
     // Stack-resident formatting buffers. No allocation on the panic path —
     // it must not depend on the heap, which may itself be the source of
     // the panic (the OOM case).
-    let mut cpu_buf = [0u8; 11];
+    let mut cpu_buf = [0u8; 20];
     let mut cause_words = CauseWords::new();
     let mut regime_bufs = RegimeBufs::new();
 
-    let cpu_str = format_u32(cpu, &mut cpu_buf);
+    let cpu_str = format_u64(u64::from(cpu), &mut cpu_buf);
     let (cause, n_cause) = cause_fields(fatal, &mut cause_words);
 
     // Stop the world *before* anything about the machine is read: a kernel
@@ -833,14 +834,14 @@ fn dump<A: KernelArch>(fatal: &Fatal<'_>, ctx: &PanicContext<'_, A>) -> ! {
     // The lead-up still queued goes out ahead of the record and leaves it the
     // whole ring; with the producers stopped, the drain can finish.
     ctx.arch.flush_console_blocking();
-    let mut asked_buf = [0u8; 11];
-    let mut stopped_buf = [0u8; 11];
-    let mut unresponsive_buf = [0u8; 11];
-    let asked_str = format_u32(stop.asked, &mut asked_buf);
-    let stopped_str = format_u32(stop.stopped, &mut stopped_buf);
+    let mut asked_buf = [0u8; 20];
+    let mut stopped_buf = [0u8; 20];
+    let mut unresponsive_buf = [0u8; 20];
+    let asked_str = format_u64(u64::from(stop.asked), &mut asked_buf);
+    let stopped_str = format_u64(u64::from(stop.stopped), &mut stopped_buf);
     let unresponsive_str = stop
         .unresponsive
-        .map(|peer| format_u32(peer, &mut unresponsive_buf));
+        .map(|peer| format_u64(u64::from(peer), &mut unresponsive_buf));
 
     let mut want_descs = false;
     let (regime, n_regime) = regime_fields(fatal, ctx.backtrace, &mut regime_bufs, &mut want_descs);
@@ -928,29 +929,6 @@ fn dump<A: KernelArch>(fatal: &Fatal<'_>, ctx: &PanicContext<'_, A>) -> ! {
     ctx.arch.halt();
 }
 
-/// Format a `u32` into `buf` as decimal ASCII and return a borrowed
-/// `&str` over the populated suffix.
-///
-/// Allocation-free; the buffer must be at least 11 bytes (the longest
-/// `u32` decimal is `"4294967295"`). The function is total: every
-/// `u32` input yields a valid ASCII string. Used only by the panic
-/// path so the panic handler cannot itself panic on an allocator that
-/// is already wedged.
-fn format_u32(value: u32, buf: &mut [u8; 11]) -> &str {
-    if value == 0 {
-        buf[0] = b'0';
-        return core::str::from_utf8(&buf[..1]).unwrap_or("0");
-    }
-    let mut n = value;
-    let mut i = buf.len();
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    core::str::from_utf8(&buf[i..]).unwrap_or("0")
-}
-
 /// Format an indexed field key `<prefix><index>` into `buf` and return its
 /// byte length.
 ///
@@ -961,8 +939,11 @@ fn format_u32(value: u32, buf: &mut [u8; 11]) -> &str {
 fn format_indexed_key(prefix: &[u8], index: usize, buf: &mut [u8; 16]) -> usize {
     let head = prefix.len().min(buf.len());
     buf[..head].copy_from_slice(&prefix[..head]);
-    let mut num_buf = [0u8; 11];
-    let num = format_u32(u32::try_from(index).unwrap_or(u32::MAX), &mut num_buf);
+    let mut num_buf = [0u8; 20];
+    let num = format_u64(
+        u64::from(u32::try_from(index).unwrap_or(u32::MAX)),
+        &mut num_buf,
+    );
     let num_bytes = num.as_bytes();
     let end = (head + num_bytes.len()).min(buf.len());
     buf[head..end].copy_from_slice(&num_bytes[..end - head]);
@@ -1009,18 +990,6 @@ mod tests {
     /// `catch_unwind` swallows the inner halt-panic, so the lock is never
     /// poisoned.
     static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn format_u32_examples() {
-        let mut buf = [0u8; 11];
-        assert_eq!(format_u32(0, &mut buf), "0");
-        let mut buf = [0u8; 11];
-        assert_eq!(format_u32(1, &mut buf), "1");
-        let mut buf = [0u8; 11];
-        assert_eq!(format_u32(4_294_967_295, &mut buf), "4294967295");
-        let mut buf = [0u8; 11];
-        assert_eq!(format_u32(42, &mut buf), "42");
-    }
 
     fn drive_panic_dump<F>(
         make_location: F,
@@ -1125,6 +1094,16 @@ mod tests {
         let mut buf = [0u8; 16];
         let n = format_frame_key(63, &mut buf);
         assert_eq!(&buf[..n], b"frame_63");
+    }
+
+    #[test]
+    fn an_indexed_key_saturates_its_index_and_keeps_the_digits_that_fit() {
+        let mut buf = [0u8; 16];
+        let n = format_frame_key(usize::MAX, &mut buf);
+        assert_eq!(&buf[..n], b"frame_4294967295");
+        let mut buf = [0u8; 16];
+        let n = format_indexed_key(b"fifteen_bytes__", 42, &mut buf);
+        assert_eq!(&buf[..n], b"fifteen_bytes__4");
     }
 
     /// A host [`CpuStateCapture`] that points the walker at a real stack

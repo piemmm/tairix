@@ -352,6 +352,21 @@ fn damage_to_a_screen_never_described_is_refused() {
 }
 
 #[test]
+fn damage_running_past_the_last_line_a_number_holds_is_refused() {
+    let mut front = launched(&[b"BASIC"]);
+    let damage = Event::Damage {
+        context: 1,
+        first: u32::MAX,
+        lines: 2,
+        offset: 0,
+    };
+    assert_eq!(
+        front.believe(&damage),
+        Err(Unbelievable("damage below its screen"))
+    );
+}
+
+#[test]
 fn the_ring_is_believed_only_while_its_records_are_given_back() {
     let mut front = launched(&[b"BASIC"]);
     let full = 480 * 640 * 4;

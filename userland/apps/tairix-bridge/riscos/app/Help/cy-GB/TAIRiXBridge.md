@@ -37,6 +37,10 @@ botymau cynradd, eilaidd a chanol. Unwaith y bydd rhaglen yn symud y llygoden
 ei hun, mae clic yn dal y llygoden iddi, ac mae un tap ar y fysell Meta yn ei
 rhyddhau.
 
+Mae cau pob ffenestr yn gadael TAIRiX Bridge ar y bar eiconau: mae clic arno
+yn ailagor ffenestr y sesiwn a rennir, ac mae Gadael yn ei ddewislen yn dod
+â phob sesiwn a'r ap i ben.
+
 Mae Gosodiadau yn dewis trefn y botymau, y cof y caiff pob sesiwn ei gymryd, a
 yw pob rhaglen wedi'i hynysu, a sut y caiff sgriniau eu graddio. Nid oes gan
 broses waith sesiwn unrhyw awdurdod: caiff y ffeiliau y mae'n eu darllen a'u
@@ -50,6 +54,6 @@ a'r rheswm yn cael ei ddangos yn ffenestr y sesiwn.
 
 ## EXIT STATUS
 
-Sero unwaith y caiff ffenestr y sesiwn olaf ei chau. Nid sero pan wrthodwyd y
-sianel ffenestri, y blwch digwyddiadau neu sesiwn y bwrdd gwaith; nodir y
-rheswm ar y ffrwd wallau safonol.
+Sero unwaith y dewisir Gadael yn ei ddewislen ar y bar eiconau. Nid sero pan
+wrthodwyd y sianel ffenestri, y blwch digwyddiadau neu sesiwn y bwrdd gwaith;
+nodir y rheswm ar y ffrwd wallau safonol.

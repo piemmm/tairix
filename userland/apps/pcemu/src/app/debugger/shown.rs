@@ -156,14 +156,6 @@ fn shown_byte(byte: u8) -> char {
     }
 }
 
-/// `byte`'s two hexadecimal digits, onto `out`.
-fn push_hex(out: &mut String, byte: u8) {
-    for nibble in [byte >> 4, byte & 0xF] {
-        let digit = char::from_digit(u32::from(nibble), 16).unwrap_or('?');
-        out.push(digit.to_ascii_uppercase());
-    }
-}
-
 /// A memory row: `segment:offset`, the bytes in hexadecimal, a gap after
 /// the eighth, and what they read as.
 #[must_use]
@@ -171,7 +163,7 @@ pub fn memory_row(segment: u16, offset: u16, bytes: &[u8]) -> String {
     let mut row = format!("{segment:04X}:{offset:04X} ");
     for (n, &byte) in bytes.iter().enumerate() {
         row.push_str(if n == 8 { "  " } else { " " });
-        push_hex(&mut row, byte);
+        row.extend(tairix_digits::hex::upper_digits(byte).map(char::from));
     }
     row.push_str("  ");
     row.extend(bytes.iter().map(|&byte| shown_byte(byte)));
@@ -185,7 +177,7 @@ pub fn code_row(cs: u16, ip: u16, bytes: &[u8], text: &str) -> String {
     const SHOWN: usize = 6;
     let mut hex = String::with_capacity(2 * SHOWN + 1);
     for &byte in bytes.iter().take(SHOWN) {
-        push_hex(&mut hex, byte);
+        hex.extend(tairix_digits::hex::upper_digits(byte).map(char::from));
     }
     if bytes.len() > SHOWN {
         hex.push('\u{2026}');

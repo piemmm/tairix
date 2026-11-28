@@ -95,8 +95,6 @@ fn a_showing_hourglass_is_the_pointer_the_front_end_draws() {
     assert_eq!(pixels.len(), 16 * 32);
     assert_eq!([view.colours[0], view.colours[2]], [CYAN, BLUE]);
     call(&mut session, OFF, &[]).expect("off");
-    let view = display::pointer(&mut session.kernel.os(), &mut pixels)
-        .expect("read")
-        .expect("the program's own pointer");
-    assert_ne!((view.width, view.height), (16, 32), "shape 1 again");
+    let view = display::pointer(&mut session.kernel.os(), &mut pixels).expect("read");
+    assert!(view.is_none(), "shape 1 again, which no program defined");
 }

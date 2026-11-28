@@ -19,6 +19,7 @@ store, and `window`, over the window channel.
 | `record::Record`, `Loaded`, `Found` | The record written to `library-a` and `library-b` in turn, each closed by a CRC and a generation; the newer whole copy is read, so no write can leave the library torn, and when neither reads it reads as empty and sweeps nothing. |
 | `record::Writes`, `Landed` | One record write at a time: a change made while one is under way is written once it lands, and a deleted machine's blobs go only once a record without it is kept. |
 | `state` | A machine's state blob: its last screen, compressed, and its snapshot while it is suspended, each checked on its own and bounded by the application's largest frame and snapshot (`Bounds`). |
+| `title` | A machine window's title held to the title bound (`fitted`), cut at a character and ended with an ellipsis, and the title while the machine holds the pointer, its hint after the name (`held_title`, `HELD_HINT`). |
 | `standing::Standing` | Off, running, being kept as it suspends, or suspended: what may be started, copied, deleted or refitted. |
 | `keeping::Suspends` | The machines suspended whose state is not yet kept, each holding its window open until it is, so closing a window never loses a machine. |
 | `shelf::Shelf` | The library window's model: a card of each machine's last screen and name, the commands *New*, *Start*, *Settings*, *Duplicate* and *Delete* above them, the band beneath saying what the chosen machine is; double-click and Return start, Delete deletes, the arrows choose, a secondary press asks for the card's menu. One layout serves the paint and the hit test. |
@@ -29,6 +30,7 @@ store, and `window`, over the window channel.
 | `menu::bar_rows`, `LIBRARY_ROW`, `BAR_CLICK` | The icon-bar menu's own row, *Machine Library*, between the information row and *Quit*, and the slot's click that opens the library. |
 | `menu::Followed` | A menu kept up, restated only when what it shows changes. |
 | `menu::Effect` | The tube's effects a machine window's *Display* submenu turns on and off. |
+| `input` | Input held past a worker's credit, which TAIRiX Bridge's session holds its input in too: `INPUT_WINDOW`; an `InputQueue` of at most `QUEUE_MOST` of an application's own events (`Queued`), motion run together; a press taken only below the `RELEASES_KEPT` places a release may take and, refused, dropped with its release (`Dropped`); a release of every key that makes room in a full queue. |
 | `store` (`rt`) | The library read, swept and drawn (`load`), a record or a state kept, a machine's blobs removed or copied, and a resume's snapshot read (`resumable`), all over the application's own store and off the loop. |
 | `window` (`rt`) | `LibraryWindow` and `SheetWindow`, the library window and an owner-modal dialog over it, each painted into a surface of its own and presented once a turn; `declare_bar` and `bar_ask`, the icon-bar presence; `delete_question`, the question a deletion asks first. |
 

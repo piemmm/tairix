@@ -77,8 +77,9 @@ impl Writing {
 /// `n`'s last two decimal digits.
 #[must_use]
 pub fn two_digits(n: u16) -> [u8; 2] {
-    let digit = |d: u16| b'0' + u8::try_from(d % 10).unwrap_or(0);
-    [digit(n / 10), digit(n)]
+    let mut digits = [0; 2];
+    tairix_digits::decimal::fill(&mut digits, u64::from(n));
+    digits
 }
 
 #[cfg(test)]

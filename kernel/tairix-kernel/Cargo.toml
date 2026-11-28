@@ -394,12 +394,16 @@ tairix-crypto = { path = "../../lib/crypto", version = "=0.0.0" }
 # and as a kernel module, so its shared non-cryptographic hash is named in
 # both dependency sets.
 tairix-hash = { path = "../../lib/hash", version = "=0.0.0" }
+# The hex digits `src/build_support.rs` spells the fingerprint in, named in the
+# dev-dependencies too because the module's host tests compile it there.
+tairix-digits = { path = "../../lib/digits", version = "=0.0.0" }
 # The target classification `src/build_support.rs` refines, named in the
 # dev-dependencies too because the module's host tests compile it there.
 tairix-buildcfg = { path = "../../lib/buildcfg", version = "=0.0.0" }
 
 [dev-dependencies]
 tairix-buildcfg = { path = "../../lib/buildcfg", version = "=0.0.0" }
+tairix-digits = { path = "../../lib/digits", version = "=0.0.0" }
 # The FAT on-disk layout, for the tests that change a FAT32 volume's
 # `FSInfo` as a foreign mount would.
 tairix-fat = { path = "../../lib/fat", version = "=0.0.0" }

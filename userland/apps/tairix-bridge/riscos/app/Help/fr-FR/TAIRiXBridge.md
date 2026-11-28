@@ -39,6 +39,10 @@ donne. Select, Menu et Adjust sont les boutons principal, secondaire et du
 milieu. Dès qu'un programme déplace lui-même la souris, un clic la capture
 pour lui, et une seule pression de la touche Méta la libère.
 
+Fermer toutes les fenêtres laisse TAIRiX Bridge dans la barre d'icônes : un
+clic dessus rouvre la fenêtre de la session partagée, et Quitter dans son menu
+met fin à toutes les sessions et à l'application.
+
 Réglages choisit l'ordre des boutons, la mémoire que chaque session peut
 prendre, si chaque programme est isolé, et comment les écrans sont mis à
 l'échelle. Le processus de travail d'une session ne détient aucune autorité :
@@ -53,6 +57,6 @@ session.
 
 ## EXIT STATUS
 
-Zéro une fois la fenêtre de la dernière session fermée. Non nul lorsque le
-canal de fenêtres, la boîte d'événements ou la session de bureau a été
-refusé ; la raison est indiquée sur le flux d'erreur standard.
+Zéro une fois Quitter choisi dans son menu de la barre d'icônes. Non nul
+lorsque le canal de fenêtres, la boîte d'événements ou la session de bureau a
+été refusé ; la raison est indiquée sur le flux d'erreur standard.

@@ -366,6 +366,23 @@ pub fn fit_within(width: u32, height: u32, room: u32) -> Option<(u32, u32)> {
     })
 }
 
+/// The largest extent `across` wide for every `down` high that a `width` ×
+/// `height` area holds: the area's whole width or whole height, the other
+/// side rounded down. `None` for an area or a shape of no extent.
+#[must_use]
+pub fn contained(width: u32, height: u32, (across, down): (u32, u32)) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || across == 0 || down == 0 {
+        return None;
+    }
+    let (wide, high) = (u64::from(width), u64::from(height));
+    let (across, down) = (u64::from(across), u64::from(down));
+    Some(if wide * down <= high * across {
+        (width, u32::try_from(wide * down / across).unwrap_or(height))
+    } else {
+        (u32::try_from(high * across / down).unwrap_or(width), height)
+    })
+}
+
 #[cfg(test)]
 mod region_tests;
 #[cfg(test)]

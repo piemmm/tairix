@@ -123,7 +123,7 @@ fn shown(format: u8, byte: u8, out: &mut Vec<u8>) {
         out.push(b'<');
         if format & HEXADECIMAL != 0 {
             out.push(b'&');
-            out.extend_from_slice(&tairix_util::hex::upper_digits(byte));
+            out.extend_from_slice(&tairix_digits::hex::upper_digits(byte));
         } else {
             out.extend_from_slice(Decimal::of(i32::from(byte)).as_bytes());
         }

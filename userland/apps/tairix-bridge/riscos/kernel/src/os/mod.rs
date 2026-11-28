@@ -114,6 +114,8 @@ pub const MILLENNIUM: u64 = 36_524 * crate::clock::CENTISECONDS_PER_DAY;
 /// 00:00:00 UTC on 1 January 1970, Unix time's start, as
 /// [`Host::real_time`] reads it.
 pub const UNIX_EPOCH: u64 = RISC_OS_EPOCH_TO_UNIX_SECS.unsigned_abs() * 100;
+/// Nanoseconds in a centisecond, the unit RISC OS keeps time in.
+pub const CENTISECOND_NS: u64 = 10_000_000;
 
 /// What the kernel asks of the session hosting it. The kernel is a pure
 /// function of the bytes it is given, its input and these readings, so a

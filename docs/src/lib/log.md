@@ -16,6 +16,8 @@ Structured, level-filtered, allocation-free logging.
 * `log(sink, event)` — single dispatch entry point; performs one
   relaxed-atomic load and one comparison before deciding whether to
   forward the record.
+* `info(sink, id, message)` — an `Info` record with no fields: what an
+  application states of its own doings.
 
 A single global `AtomicU8` holds the current `max_level`; values below
 the threshold are dropped before reaching the sink, so a `Trace` call in

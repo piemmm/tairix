@@ -20,6 +20,8 @@ The library is host-tested:
 - `bar` — a screen window's bar and its menu.
 - `tasks` — a session's window, the Task Manager's view of it.
 - `settings` — the application's settings and the form editing them.
+- `slot` — the application's icon-bar slot: Info and Quit, the shared
+  session's window opened again from it, the application ended by Quit alone.
 - `worker` — the worker's half of a session: the kernel made with every
   module.
 - `events` — the diagnostic records.

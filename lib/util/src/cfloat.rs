@@ -290,12 +290,8 @@ impl FloatDirective {
         // Past the 15-digit field every digit is a zero.
         let field = count.min(15);
         for i in 0..field {
-            let digit = (frac >> ((14 - i) * 4)) & 0xF;
-            let _ = write!(
-                digits,
-                "{}",
-                char::from_digit(u32::try_from(digit).unwrap_or(0), 16).unwrap_or('0')
-            );
+            let nibble = (frac >> ((14 - i) * 4)).to_le_bytes()[0];
+            digits.push(char::from(tairix_digits::hex::digit(nibble)));
         }
         if self.uppercase {
             digits = digits.to_ascii_uppercase();

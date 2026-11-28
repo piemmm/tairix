@@ -137,6 +137,19 @@ fn renaming_increments_rather_than_stacking_suffixes() {
 }
 
 #[test]
+fn an_ordinal_gains_a_digit_as_it_grows() {
+    let renamed = |from| rename(&name(from), NameKind::Host).expect("renames");
+    assert_eq!(renamed("printer-9.local"), name("printer-10.local"));
+    assert_eq!(renamed("printer-99.local"), name("printer-100.local"));
+    assert_eq!(renamed("printer-999.local"), name("printer-1000.local"));
+    assert_eq!(
+        renamed("printer-1000.local"),
+        name("printer-1000-2.local"),
+        "four digits are no ordinal"
+    );
+}
+
+#[test]
 fn a_stem_that_merely_looks_like_an_ordinal_is_left_alone() {
     // `x-1` is a name, not this engine's rename of `x`; renaming it must
     // still produce something, and must not eat the operator's own suffix

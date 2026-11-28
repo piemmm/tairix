@@ -53,6 +53,9 @@ used by the compositing window manager (`userland/gui/wm`), the taskbar
   native size first, then each standard VESA/CEA size smaller on both axes,
   no smaller than `DESKTOP_MIN`, within 1% of the output's shape. The session
   that applies a size and every surface that offers one read this one list.
+- `contained` — the largest extent of a shape an area holds, its whole width or
+  height and the other side rounded down: the one aspect fit a machine's
+  picture and the wallpaper's *Fit* both take.
 
 All edge arithmetic widens through `i64`/`u32` so a pathological coordinate
 saturates rather than wrapping — it fails closed (`AGENTS.md` §2.9). `Scale`

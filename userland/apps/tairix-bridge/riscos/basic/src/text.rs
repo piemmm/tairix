@@ -452,16 +452,11 @@ impl Figures {
     };
 
     fn of(n: u128) -> Self {
+        let mut text = [0; tairix_util::size::SIZE_TEXT_MAX];
+        let digits = tairix_util::size::format_u128(n, &mut text).as_bytes();
         let mut figures = Self::EMPTY;
-        figures.len = n
-            .checked_ilog10()
-            .and_then(|log| usize::try_from(log).ok())
-            .map_or(1, |log| log + 1);
-        let mut rest = n;
-        for slot in figures.bytes[..figures.len].iter_mut().rev() {
-            *slot = b'0' + u8::try_from(rest % 10).unwrap_or(0);
-            rest /= 10;
-        }
+        figures.len = digits.len();
+        figures.bytes[..figures.len].copy_from_slice(digits);
         figures
     }
 

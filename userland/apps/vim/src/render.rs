@@ -62,16 +62,6 @@ fn screen_col(line: &str, char_col: usize) -> usize {
     col
 }
 
-/// The decimal width of a line count (for the `'number'` gutter).
-fn digits(mut value: usize) -> usize {
-    let mut width = 1;
-    while value >= 10 {
-        value /= 10;
-        width += 1;
-    }
-    width
-}
-
 /// The search-match spans (start..end character columns) of one line.
 fn match_spans(editor: &Editor, line: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
@@ -122,7 +112,7 @@ pub fn render(editor: &mut Editor, window: &mut Window) {
     }
     let text_rows = rows.saturating_sub(2).max(1);
     let gutter = if editor.number {
-        digits(editor.buffer.len_lines()) + 1
+        tairix_digits::decimal::significant(editor.buffer.len_lines() as u64) + 1
     } else {
         0
     };

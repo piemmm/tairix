@@ -38,16 +38,8 @@ pub fn named(line: &[u8], name: &[u8]) -> Vec<u8> {
 /// `n` in decimal.
 #[must_use]
 pub fn decimal(n: u32) -> Vec<u8> {
-    let mut digits = Vec::new();
-    let mut rest = n;
-    loop {
-        digits.push(b'0' + u8::try_from(rest % 10).unwrap_or(0));
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    digits.reverse();
+    let mut digits = alloc::vec![0; tairix_digits::decimal::significant(n.into())];
+    tairix_digits::decimal::fill(&mut digits, n.into());
     digits
 }
 
@@ -64,8 +56,8 @@ pub fn decimal_in(n: u32, width: usize) -> Vec<u8> {
 #[must_use]
 pub fn serial_text(serial: u32) -> [u8; 9] {
     let mut out = *b"0000-0000";
-    tairix_util::hex::fill_upper(&mut out[..4], u64::from(serial >> 16));
-    tairix_util::hex::fill_upper(&mut out[5..], u64::from(serial));
+    tairix_digits::hex::fill_upper(&mut out[..4], u64::from(serial >> 16));
+    tairix_digits::hex::fill_upper(&mut out[5..], u64::from(serial));
     out
 }
 

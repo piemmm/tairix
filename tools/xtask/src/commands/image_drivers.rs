@@ -2195,7 +2195,7 @@ mod tests {
         // interactive session and this document read the one constant, so a
         // session can never boot a NIC no managed interface claims.
         assert_eq!(
-            virt.match_mac.map(|m| m.render()),
+            virt.match_mac.map(|m| m.to_string()),
             Some(VIRT_SESSION_NIC_MAC.to_string())
         );
         assert_eq!(virt.match_node, None);

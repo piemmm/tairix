@@ -36,6 +36,8 @@ pub enum Why {
     Unbelievable(Unbelievable),
     /// The front end had no memory to keep what the session needed.
     NoRoom,
+    /// The front end asked the session to carry a command no frame holds.
+    Unframed,
 }
 
 impl Why {
@@ -47,6 +49,7 @@ impl Why {
             Self::Stopped(stopped) => stopped.reason(),
             Self::Unbelievable(Unbelievable(why)) => why,
             Self::NoRoom => "there was no memory to keep the session",
+            Self::Unframed => "the session was asked to carry more than a message holds",
         }
     }
 }
@@ -238,9 +241,10 @@ impl Front {
                 lines,
                 offset,
             } => {
-                return self
-                    .damaged(context, first..first + lines, offset)
-                    .map(Some)
+                let end = first
+                    .checked_add(lines)
+                    .ok_or(Unbelievable("damage below its screen"))?;
+                return self.damaged(context, first..end, offset).map(Some);
             }
             Event::Cursor { context, cursor } => {
                 let screen = self.screen_of(context, "a cursor over no screen")?;

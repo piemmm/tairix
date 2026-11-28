@@ -14,6 +14,7 @@ use super::super::header::Sprite;
 use super::super::NO_DEEP_PALETTE;
 use super::source::{Source, Transparency};
 use super::Scale;
+use crate::display::POINTER_COLOURS;
 use crate::mode::MOST_EIG;
 use crate::palette::{self, kind};
 use crate::pointer::{Shape, MOST_HEIGHT, MOST_WIDTH, PIXELS_PER_BYTE};
@@ -24,8 +25,6 @@ const SHAPE_NUMBER: u32 = 0xF;
 const KEEP_IMAGE: u32 = 0x10;
 const KEEP_PALETTE: u32 = 0x20;
 const KEEP_SELECTION: u32 = 0x40;
-/// The pointer's colours past its clear one.
-const POINTER_COLOURS: u32 = 3;
 
 /// `OS_SpriteOp` 36: pointer shape R3 made from the sprite, its active point
 /// R4 and R5 in pixels from its top left, R6's scale factors and R7's table.
@@ -69,15 +68,14 @@ pub(crate) fn set_pointer(os: &mut Os<'_>, sprite: &Sprite, regs: &Regs) -> Resu
     if flags & KEEP_PALETTE == 0 {
         for logical in 1..=POINTER_COLOURS {
             let index = match &table {
-                Some(table) => table.iter().position(|&b| u32::from(b) == logical),
-                None => Some(logical as usize),
+                Some(table) => table.iter().position(|&b| b == logical),
+                None => Some(usize::from(logical)),
             };
             let Some(&word) = index.and_then(|i| source.palette.get(i)) else {
                 continue;
             };
             let [r, g, b] = Rgb::from_riscos_word(word).to_array();
-            let (logical, physical) = (logical.to_le_bytes()[0], kind::POINTER.to_le_bytes()[0]);
-            palette::write_through(os, logical, physical, [r, g, b])?;
+            palette::write_through(os, logical, kind::POINTER.to_le_bytes()[0], [r, g, b])?;
         }
     }
     if flags & KEEP_SELECTION == 0 && (1..=4).contains(&number) {

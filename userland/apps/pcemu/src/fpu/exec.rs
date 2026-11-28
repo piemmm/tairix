@@ -1442,14 +1442,8 @@ fn store_bcd(regs: &Registers, value: Value) -> (Option<[u8; 10]>, u16) {
         _ => return invalid(),
     };
     let mut bytes = [0u8; 10];
-    let mut rest = magnitude;
-    for byte in &mut bytes[..9] {
-        let low = rest % 10;
-        rest /= 10;
-        let high = rest % 10;
-        rest /= 10;
-        *byte = crate::bits::low8(u32::try_from(high << 4 | low).unwrap_or(0));
-    }
+    let packed = tairix_digits::bcd::pack(u128::from(magnitude)).to_le_bytes();
+    bytes[..9].copy_from_slice(&packed[..9]);
     bytes[9] = if negative { 0x80 } else { 0 };
     (Some(bytes), flags)
 }

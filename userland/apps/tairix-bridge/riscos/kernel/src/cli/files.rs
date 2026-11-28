@@ -84,7 +84,7 @@ impl Dump {
         out.extend_from_slice(title);
         for column in 0..self.per_line {
             out.push(b' ');
-            out.extend_from_slice(&tairix_util::hex::upper_digits(
+            out.extend_from_slice(&tairix_digits::hex::upper_digits(
                 address.wrapping_add(column).to_le_bytes()[0],
             ));
         }
@@ -106,7 +106,7 @@ impl Dump {
             match bytes.get(column) {
                 Some(&byte) => {
                     out.push(b' ');
-                    out.extend_from_slice(&tairix_util::hex::upper_digits(byte));
+                    out.extend_from_slice(&tairix_digits::hex::upper_digits(byte));
                 }
                 None => out.extend_from_slice(b"   "),
             }

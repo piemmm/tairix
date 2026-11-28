@@ -11,15 +11,18 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use tairix_abi::driver::display::MAX_DAMAGE_RECTS;
 use tairix_controls::{
     fill_area, ground_fill, Button, ButtonAction, ButtonContent, CellAlign, ChromeLayer,
     ControlState, HeaderColumn, TableCell, TableHeader, TableRow,
 };
-use tairix_geometry::{Point, Rect, Region, Scale};
+use tairix_fsmeta::preset::acorn::latin1_char;
+use tairix_geometry::{to_i32, Point, Rect, Region, Scale};
 use tairix_input::{InputEvent, PointerButton};
 use tairix_procinfo::display::format_bytes as size;
 use tairix_raster::{Color, Surface};
 use tairix_riscos_kernel::memory::Shared;
+use tairix_riscos_kernel::os::len32;
 use tairix_riscos_session::protocol::Context;
 use tairix_theme::Theme;
 use tairix_visible::shown_char;
@@ -32,6 +35,10 @@ const FIGURE: u32 = 96;
 
 /// The most tasks shown at once; the rest are scrolled to.
 pub const SHOWN_MOST: usize = 12;
+const _: () = assert!(
+    SHOWN_MOST <= u32::BITS as usize,
+    "a row's owed bit is in a u32"
+);
 
 /// The most notes the window keeps, the oldest let go first, so a long
 /// session's window never outgrows the screen.
@@ -121,15 +128,26 @@ pub struct Tasks {
     offers_shared: bool,
     buttons: Vec<(Act, Button)>,
     pointer: Point,
+    /// What its own changes owe the window, beside what its controls report.
+    owed: Owed,
+}
+
+/// The parts of a session's window a change owes a repaint.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct Owed {
+    /// The shown task rows, a bit for each place.
+    rows: u32,
+    facts: bool,
+    buttons: bool,
 }
 
 /// The bytes of a RISC OS string as the window shows them: each as its
-/// Latin-1 character, held to what may be drawn.
+/// character in RISC OS's Latin-1, held to what may be drawn.
 #[must_use]
 pub fn shown(bytes: &[u8]) -> String {
     bytes
         .iter()
-        .map(|&byte| shown_char(char::from(byte)))
+        .map(|&byte| latin1_char(byte).map_or(char::REPLACEMENT_CHARACTER, shown_char))
         .collect()
 }
 
@@ -151,6 +169,7 @@ impl Tasks {
             offers_shared,
             buttons: Vec::new(),
             pointer: Point::new(-1, -1),
+            owed: Owed::default(),
         };
         tasks.restate_buttons();
         tasks
@@ -174,6 +193,7 @@ impl Tasks {
     /// The guest has `guest_bytes` of RAM.
     pub fn ram(&mut self, guest_bytes: u64) {
         self.guest_bytes = guest_bytes;
+        self.owed.facts = true;
     }
 
     /// `task` was launched.
@@ -198,6 +218,7 @@ impl Tasks {
             task.slot = slot;
             task.screen = screen;
         }
+        self.owe_row(context);
     }
 
     /// `context` is paused, or let go on.
@@ -206,6 +227,8 @@ impl Tasks {
             task.paused = paused;
         }
         self.restate_buttons();
+        self.owe_row(context);
+        self.owed.buttons = true;
     }
 
     /// `context`'s program shows its hourglass, or no longer does.
@@ -213,6 +236,7 @@ impl Tasks {
         if let Some(task) = self.task_mut(context) {
             task.busy = busy;
         }
+        self.owe_row(context);
     }
 
     /// Whether any task's program shows its hourglass and goes on: one the
@@ -232,6 +256,7 @@ impl Tasks {
     /// The shared areas now hold `shared`.
     pub fn shared(&mut self, shared: Shared) {
         self.shared = Some(shared);
+        self.owed.facts = true;
     }
 
     /// Whether `context`'s task is paused.
@@ -287,52 +312,119 @@ impl Tasks {
         (layout.width, layout.height)
     }
 
-    /// The whole window painted.
-    pub fn render(&self, surface: &mut Surface, scale: Scale, theme: &Theme) {
+    /// Whether its own changes owe the window a repaint.
+    #[must_use]
+    pub fn owes(&self) -> bool {
+        self.owed != Owed::default()
+    }
+
+    /// What is owed painted: `damage`, what the caller and the controls
+    /// reported, with what its own changes owe, each part it touches drawn
+    /// again whole; `damage` is left holding every part repainted, which is
+    /// what to present.
+    pub fn render(
+        &mut self,
+        surface: &mut Surface,
+        scale: Scale,
+        theme: &Theme,
+        damage: &mut Region,
+    ) {
         let layout = self.layout(scale, theme);
-        let ground = ground_fill(theme, theme.palette().surface, ChromeLayer::Ground);
-        let whole = Rect::new(0, 0, surface.width(), surface.height());
-        fill_area(surface, whole, Color::from(ground));
+        let placed = layout.placed(&self.buttons, scale, theme);
+        let owed = core::mem::take(&mut self.owed);
+        for place in 0..SHOWN_MOST {
+            if 1u32
+                .checked_shl(len32(place))
+                .is_some_and(|bit| owed.rows & bit != 0)
+            {
+                damage.add(layout.row(place));
+            }
+        }
+        if owed.facts {
+            for place in 0..self.fact_count() {
+                damage.add(layout.fact(place));
+            }
+        }
+        if owed.buttons {
+            for rect in placed.into_iter().filter(|rect| !rect.is_empty()) {
+                damage.add(rect);
+            }
+        }
+        let ground = Color::from(ground_fill(
+            theme,
+            theme.palette().surface,
+            ChromeLayer::Ground,
+        ));
+        for rect in damage.rects() {
+            fill_area(surface, *rect, ground);
+        }
+        let mut drawn = Region::with_budget(MAX_DAMAGE_RECTS);
+        let mut part = |surface: &mut Surface, rect: Rect| {
+            let touched = damage.intersects(rect);
+            if touched {
+                fill_area(surface, rect, ground);
+                drawn.add(rect);
+            }
+            touched
+        };
         let columns = layout.columns();
+        if part(surface, layout.header) {
+            self.header()
+                .render(surface, layout.header, scale, theme, &columns);
+        }
+        for (place, task) in self.shown_tasks().enumerate() {
+            if part(surface, layout.row(place)) {
+                self.task_row(task).render(
+                    surface,
+                    layout.row(place),
+                    scale,
+                    theme,
+                    &columns,
+                    None,
+                );
+            }
+        }
+        for (place, (name, value)) in self.facts().into_iter().enumerate() {
+            if part(surface, layout.fact(place)) {
+                TableRow::new(vec![TableCell::new(name), TableCell::numeric(value)]).render(
+                    surface,
+                    layout.fact(place),
+                    scale,
+                    theme,
+                    &layout.fact_columns(),
+                    None,
+                );
+            }
+        }
+        for (place, note) in self.notes.iter().enumerate() {
+            if part(surface, layout.note(place)) {
+                TableRow::new(vec![TableCell::new(note.as_str())]).render(
+                    surface,
+                    layout.note(place),
+                    scale,
+                    theme,
+                    &[layout.width],
+                    None,
+                );
+            }
+        }
+        for ((_, button), rect) in self.buttons.iter().zip(placed) {
+            if part(surface, rect) {
+                button.render(surface, rect, scale, theme);
+            }
+        }
+        for rect in drawn.rects() {
+            damage.add(*rect);
+        }
+    }
+
+    fn header(&self) -> TableHeader {
         TableHeader::new(vec![
             HeaderColumn::new(self.title()),
             HeaderColumn::new("Slot").with_align(CellAlign::Trailing),
             HeaderColumn::new("Screen").with_align(CellAlign::Trailing),
             HeaderColumn::new("State"),
         ])
-        .render(surface, layout.header, scale, theme, &columns);
-        for (row, task) in self.shown_tasks().enumerate() {
-            self.task_row(task)
-                .render(surface, layout.row(row), scale, theme, &columns, None);
-        }
-        for (row, (name, value)) in self.facts().into_iter().enumerate() {
-            TableRow::new(vec![TableCell::new(name), TableCell::numeric(value)]).render(
-                surface,
-                layout.fact(row),
-                scale,
-                theme,
-                &layout.fact_columns(),
-                None,
-            );
-        }
-        for (row, note) in self.notes.iter().enumerate() {
-            TableRow::new(vec![TableCell::new(note.as_str())]).render(
-                surface,
-                layout.note(row),
-                scale,
-                theme,
-                &[layout.width],
-                None,
-            );
-        }
-        for (index, (_, button)) in self.buttons.iter().enumerate() {
-            button.render(
-                surface,
-                layout.button(index, &self.buttons, scale, theme),
-                scale,
-                theme,
-            );
-        }
     }
 
     /// `event` taken: the command it gave, where one; what changed in
@@ -356,9 +448,12 @@ impl Tasks {
                 .and_then(|row| self.listed.get(self.top + row))
                 .map(|task| task.context);
             if picked.is_some() && picked != self.chosen {
+                for context in [self.chosen, picked].into_iter().flatten() {
+                    self.owe_row(context);
+                }
                 self.chosen = picked;
                 self.restate_buttons();
-                damage.add(Rect::new(0, 0, layout.width, layout.height));
+                self.owed.buttons = true;
             }
         }
         if let InputEvent::PointerScrolled { dy, .. } = event {
@@ -374,9 +469,7 @@ impl Tasks {
             }
         }
         let mut acted = None;
-        let placed: Vec<Rect> = (0..self.buttons.len())
-            .map(|index| layout.button(index, &self.buttons, scale, theme))
-            .collect();
+        let placed = layout.placed(&self.buttons, scale, theme);
         for ((act, button), bounds) in self.buttons.iter_mut().zip(placed) {
             if button.on_pointer(event, bounds, damage) == Some(ButtonAction::Activated) {
                 acted = Some(*act);
@@ -398,6 +491,19 @@ impl Tasks {
 
     fn task_mut(&mut self, context: Context) -> Option<&mut Task> {
         self.listed.iter_mut().find(|task| task.context == context)
+    }
+
+    /// `context`'s row owed, where it is shown.
+    fn owe_row(&mut self, context: Context) {
+        let place = self
+            .listed
+            .iter()
+            .position(|task| task.context == context)
+            .and_then(|at| at.checked_sub(self.top))
+            .filter(|&place| place < SHOWN_MOST);
+        if let Some(bit) = place.and_then(|place| 1u32.checked_shl(len32(place))) {
+            self.owed.rows |= bit;
+        }
     }
 
     fn shown_tasks(&self) -> impl Iterator<Item = &Task> {
@@ -489,9 +595,9 @@ impl Tasks {
         let notes = self.notes.len();
         let header = Rect::new(0, 0, width, row);
         let tasks_top = row;
-        let facts_top = tasks_top + to_u32(rows) * row + gap;
-        let notes_top = facts_top + to_u32(facts) * row + gap;
-        let buttons_top = notes_top + to_u32(notes) * row + gap;
+        let facts_top = tasks_top + len32(rows) * row + gap;
+        let notes_top = facts_top + len32(facts) * row + gap;
+        let buttons_top = notes_top + len32(notes) * row + gap;
         Layout {
             width,
             height: buttons_top + row + gap,
@@ -517,14 +623,6 @@ const fn state(task: &Task) -> &'static str {
     } else {
         "Running"
     }
-}
-
-fn to_u32(count: usize) -> u32 {
-    u32::try_from(count).unwrap_or(u32::MAX)
-}
-
-fn at(value: u32) -> i32 {
-    i32::try_from(value).unwrap_or(i32::MAX)
 }
 
 /// Where everything in the window is, in physical pixels.
@@ -554,7 +652,7 @@ impl Layout {
     fn row(&self, row: usize) -> Rect {
         Rect::new(
             0,
-            at(self.tasks_top + to_u32(row) * self.row),
+            to_i32(self.tasks_top + len32(row) * self.row),
             self.width,
             self.row,
         )
@@ -563,7 +661,7 @@ impl Layout {
     fn fact(&self, row: usize) -> Rect {
         Rect::new(
             0,
-            at(self.facts_top + to_u32(row) * self.row),
+            to_i32(self.facts_top + len32(row) * self.row),
             self.width,
             self.row,
         )
@@ -572,21 +670,22 @@ impl Layout {
     fn note(&self, row: usize) -> Rect {
         Rect::new(
             0,
-            at(self.notes_top + to_u32(row) * self.row),
+            to_i32(self.notes_top + len32(row) * self.row),
             self.width,
             self.row,
         )
     }
 
-    fn button(&self, index: usize, buttons: &[(Act, Button)], scale: Scale, theme: &Theme) -> Rect {
+    /// Each button's rectangle, in order across, each label measured once.
+    fn placed(&self, buttons: &[(Act, Button)], scale: Scale, theme: &Theme) -> [Rect; ACTS.len()] {
+        let mut placed = [Rect::EMPTY; ACTS.len()];
         let mut x = self.gap;
-        for (_, button) in &buttons[..index.min(buttons.len())] {
-            x += button.measured_width(scale, theme) + self.gap;
+        for (slot, (_, button)) in placed.iter_mut().zip(buttons) {
+            let width = button.measured_width(scale, theme);
+            *slot = Rect::new(to_i32(x), to_i32(self.buttons_top), width, self.row);
+            x = x.saturating_add(width).saturating_add(self.gap);
         }
-        let width = buttons
-            .get(index)
-            .map_or(0, |(_, button)| button.measured_width(scale, theme));
-        Rect::new(at(x), at(self.buttons_top), width, self.row)
+        placed
     }
 }
 

@@ -12,6 +12,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# The two digits a boot option is listed in.
+tairix-digits = { path = "../../../../../lib/digits", version = "=0.0.0" }
 # The mode variable a listing's width is read from.
 tairix-vdu = { path = "../../../../../lib/vdu", version = "=0.0.0" }
 # The kernel: the module seam FileSwitch is built on, guest memory, SWIs and
@@ -35,7 +37,7 @@ tairix-browse = { path = "../../../../../lib/browse", version = "=0.0.0" }
 tairix-reclaim = { path = "../../../../../lib/reclaim", version = "=0.0.0" }
 tairix-hash = { path = "../../../../../lib/hash", version = "=0.0.0" }
 tairix-log = { path = "../../../../../lib/log", version = "=0.0.0" }
-# Fallible copies of the names and paths HostFS holds.
+# Numbers written out, and fallible copies of the names and paths HostFS holds.
 tairix-util = { path = "../../../../../lib/util", version = "=0.0.0" }
 # FileCore's disc format, which its discs and RamFS's are laid out in.
 tairix-filecore = { path = "../../../../../lib/filecore", version = "=0.0.0" }

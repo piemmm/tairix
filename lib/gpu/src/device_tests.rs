@@ -178,7 +178,7 @@ pub(crate) fn contents(allocation: &Allocation) -> Vec<u8> {
     out
 }
 
-fn region(src_offset: u64, dst_offset: u64, size: u64) -> CopyRegion {
+pub(crate) fn region(src_offset: u64, dst_offset: u64, size: u64) -> CopyRegion {
     CopyRegion {
         src_offset,
         dst_offset,

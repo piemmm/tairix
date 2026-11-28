@@ -266,7 +266,10 @@ delegation, exhaustively property-tested), `lib/crypto` (audited upstream
 crates behind first-party wrappers, `zeroize` on), `lib/log`, `lib/rng` (the
 HMAC-SHA256 DRBG, the ChaCha12 fast-key-erasure generator, the xoshiro256++
 non-cryptographic generator, and the entropy and hardware-RNG seams), the
-allocation-free `lib/inline` beside the heap-backed `lib/collections`,
+allocation-free `lib/inline` beside the heap-backed `lib/collections`, the
+allocation-free `lib/digits` (the one digit writer — decimal, hexadecimal,
+octal and packed binary-coded decimal places — so `lib/abi`, `lib/log`,
+`lib/vt` and the fatal report spell numbers with the digits `lib/util` does),
 `lib/memguard` (the one guard-region sentinel and canary window, shared by the
 slab guard, the kthread stack guard and every port's boot-stack guard),
 `lib/visible` (the one rule for showing text from elsewhere — a character
@@ -394,8 +397,8 @@ README requires this file to name them:
 | `fallible` | `lib/audio`, `lib/bezier`, `lib/browse`, `lib/bytedev`, `lib/countryside`, `lib/discovery`, `lib/drawing`, `lib/font`, `lib/fscopy`, `lib/fsprobe`, `lib/fsserve`, `lib/glob`, `lib/gpu`, `lib/icon`, `lib/image`, `lib/land`, `lib/raster`, `lib/raytrace`, `lib/resolver`, `lib/ribbon`, `lib/rt`, `lib/sandbox`, `lib/shaders`, `lib/sound`, `lib/spirv`, `lib/terrain`, `lib/users`, `lib/video`, `lib/writeback`, the kernel, the AmigaDOS, ARXFS, ext4, ISO 9660 and UDF drivers, the USB Audio driver, `userland/gui/wm`, the desktop session, the screen recorder, the greeter, `audiod`, `discoveryd`, `netstack`, `settingsd`, `smbfs`, `sysinfod`, `thermald`, `devmgr`, `elsh`, `blendcheck`, `cp`, `mv`, the file manager, TextEdit, `view`, Paint, Draw, WinterSun, the Bubble Universe, Life, ray tracer, Retro Games and Starfield screensavers |
 | `flags` | `lib/gpu`, `lib/smb`, `lib/spirv` |
 | `getopt` | every command app that takes options (`cat`, `cp`, `df`, `du`, `head`, `ls`, `mount`, `ps`, `seq`, `tail`, `useradd`, `servicectl`, `sysinfo`, …), the desktop session's command line (`applib`), the file manager's |
-| `fmt` | `kernel/sec`, `kernel/ipc`, `kernel/syscall`, `kernel/core`, the kernel binary, the xHCI, USB HID, USB mass-storage, RAID and volume-manager drivers, `lib/controls`, `lib/dmaengine`, `lib/sysconfig`, `devmgr`, `xtask`, the QEMU verticals |
-| `hex` | `lib/path`, `lib/procinfo`, `lib/supervisor`, `lib/users`, `tools/cc`, `tools/mkimage`, `tools/signkeys`, `tools/tzcompile`, `xtask`, `confd`, `fstree`, the UDF driver, the desktop session, TextEdit, the PC emulator, TAIRiX Bridge |
+| `fmt` | `kernel/sec`, `kernel/ipc`, `kernel/syscall`, `kernel/core`, the kernel binary, the xHCI, USB HID, USB mass-storage, RAID, volume-manager and archive drivers, `lib/controls`, `lib/dmaengine`, `lib/fsprobe`, `lib/help`, `lib/obey`, `lib/sandbox`, `lib/sysconfig`, `devmgr`, `top`, `xtask`, the QEMU verticals, the PC emulator, TAIRiX Bridge |
+| `hex` | `lib/procinfo`, `tools/cc`, `tools/signkeys`, `tools/tzcompile`, `xtask`, Settings, the desktop session |
 | `hexdump` | `fstree`, TextEdit |
 | `join` | `lib/procinfo`'s multi-valued readings, `netmap`'s host tooltip |
 | `lanes` | `lib/collections`, TextEdit |
@@ -408,8 +411,9 @@ README requires this file to name them:
 | `utf8` | `lib/syntax`, `wc`, TextEdit (`sequence_len`); `lib/controls`, the taskbar (`fold`, `folded`); `lib/tz`, Settings, the taskbar (`reader_order`); `lib/browse`, `lib/procinfo`, `lib/window`, the file manager, Music, Settings, `view`, the desktop session, `elsh` (`shown`); `lib/browse`, `lib/window`, the file manager, Music, `view` (`refusal_headline`); `smbfs` (`cut`) |
 | `seconds` | `ping`, `traceroute` |
 | `secret` | `lib/rt`'s elevation client, `elsh`'s `elevate`, `login`'s elevation broker, the greeter, the desktop session's elevation prompt, lock and clipboard, `lib/controls`' masked field, the Supervisor's control commands, `signkeys`, `mkimage`, `discoveryd`'s and `netstack`'s keys, `lib/netshare`'s and `smbfs`'s share requests, `kernel/core`'s boot id, listed and cached names, syscall copies, file-watch records and kernel-thread stacks; the caches `lib/font`, `lib/raster`, the compositor and WinterSun erase (`wipe_with`) |
-| `size` | `du`, `df` (the GNU spelling); `lib/procinfo`, Settings, the desktop session (`format_binary`) |
+| `size` | `du`, `df` (the GNU spelling); `lib/procinfo`, Settings, the desktop session (`format_binary`); TAIRiX Bridge's BASIC (`format_u128`) |
 | `space` | `lib/noise`, `lib/raytrace`, the Retro Games screensaver |
+| `uuid` | `lib/net` (WS-Discovery message ids), `lib/path` (volume ids), TAIRiX Bridge (`OS_ConvertVariform`) |
 
 ## Stage 2 — Kernel core (architecture-neutral)
 

@@ -207,7 +207,7 @@ struct Pointer {
     width: u32,
     height: u32,
     active: (u8, u8),
-    colours: [u32; 3],
+    colours: [u32; display::POINTER_COLOURS as usize],
     pixels: Vec<u8>,
 }
 
@@ -250,6 +250,12 @@ fn described(view: &display::View) -> Option<Screen> {
         border: view.border,
         blanked: view.blanked,
     })
+}
+
+/// Whether `a` and `b` lay their pixels out alike, only their border or
+/// blanking differing, so the lines the front end holds still stand.
+fn laid_out_alike(a: &Screen, b: &Screen) -> bool {
+    (a.width, a.height, a.x_eig, a.y_eig) == (b.width, b.height, b.x_eig, b.y_eig)
 }
 
 /// The text cursor as the front end is told it: none where the protocol
@@ -295,40 +301,45 @@ impl<P: WorkerPort, S: ShareWrite> Display<P, S> {
             return;
         };
         let shown = display::shown(os);
-        let seen = match self.seen.get_mut(&context) {
-            Some(seen) if seen.screen == screen => seen,
-            _ => {
+        // What the front end was told is drawn over the screen stands across
+        // a new one, so each change is told against it.
+        let told = if let Some(seen) = self.seen.get_mut(&context) {
+            if !laid_out_alike(&seen.screen, &screen) {
                 let Ok(pending) = BitVec::try_with_len(screen.height as usize, true) else {
                     return;
                 };
-                // A context's count starts at nought with its mouse, and
-                // neither it nor its hourglass is the screen's.
-                let (sets, hourglass) = self
-                    .seen
-                    .get(&context)
-                    .map_or((0, false), |seen| (seen.sets, seen.hourglass));
-                let fresh = Seen {
-                    screen,
-                    shown: shown.clone(),
-                    pending,
-                    cursor: None,
-                    pointer: None,
-                    at: None,
-                    sets,
-                    hourglass,
-                };
-                if self.seen.try_insert(context, fresh).is_err() {
-                    return;
-                }
-                self.port
-                    .borrow_mut()
-                    .send(&Event::Screen { context, screen });
-                let Some(seen) = self.seen.get_mut(&context) else {
-                    return;
-                };
-                seen
+                seen.pending = pending;
+                seen.shown.clone_from(&shown);
             }
+            seen.screen != screen
+        } else {
+            let Ok(pending) = BitVec::try_with_len(screen.height as usize, true) else {
+                return;
+            };
+            let fresh = Seen {
+                screen,
+                shown: shown.clone(),
+                pending,
+                cursor: None,
+                pointer: None,
+                at: None,
+                sets: 0,
+                hourglass: false,
+            };
+            if self.seen.try_insert(context, fresh).is_err() {
+                return;
+            }
+            true
         };
+        let Some(seen) = self.seen.get_mut(&context) else {
+            return;
+        };
+        if told {
+            seen.screen = screen;
+            self.port
+                .borrow_mut()
+                .send(&Event::Screen { context, screen });
+        }
         if seen.shown != shown {
             seen.shown = shown;
             seen.pending.fill(true);
@@ -533,13 +544,13 @@ fn begun<P: WorkerPort>(port: &mut P) -> Result<Begun, End> {
     let taken = port.recv(None, |payload| match Command::decode(payload) {
         Ok(Command::Begin(begin)) => {
             let zone = match begin.zone {
-                Some(zone) => match (copied(zone.store), copied(zone.name.as_bytes())) {
-                    (Some(store), Some(name)) => match String::from_utf8(name) {
-                        Ok(name) => Some((store, name)),
-                        Err(_) => return Err(End::Violation("a zone named in no text")),
-                    },
-                    _ => return Err(End::NoMemory),
-                },
+                Some(zone) => {
+                    let store = tairix_util::fallible::copied(zone.store);
+                    match (store, tairix_util::fallible::concatenated(&[zone.name])) {
+                        (Some(store), Some(name)) => Some((store, name)),
+                        _ => return Err(End::NoMemory),
+                    }
+                }
                 None => None,
             };
             let ceiling = Ceiling::of_pages(begin.ram_pages)
@@ -565,15 +576,6 @@ fn begun<P: WorkerPort>(port: &mut P) -> Result<Begun, End> {
         Ok(Waited::Nothing | Waited::Closed) => Err(End::Closed),
         Err(error) => Err(End::Failed(error)),
     }
-}
-
-/// `bytes` copied into memory of the worker's own: none where there is no
-/// room for them.
-fn copied(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut owned = Vec::new();
-    owned.try_reserve_exact(bytes.len()).ok()?;
-    owned.extend_from_slice(bytes);
-    Some(owned)
 }
 
 /// The session served over `port`, its screens' lines in `share`: the

@@ -51,9 +51,8 @@ impl Os<'_> {
     fn supervisor_error(&mut self, block: u32) -> Result<(), Fail> {
         let number = self.read_word(block)?;
         let (text, _) = self.read_until(block.wrapping_add(4), crate::error::TEXT, |b| b == 0)?;
-        let hex = crate::env::hex8(number);
-        let first = hex.iter().position(|&d| d != b'0').unwrap_or(hex.len() - 1);
-        let line = self.message_with(b"SupervisorErrorNumber", &[&hex[first..]])?;
+        let hex = crate::env::hex(number);
+        let line = self.message_with(b"SupervisorErrorNumber", &[hex.as_bytes()])?;
         self.write_text(b"\n\r")?;
         self.write_text(&text)?;
         self.write_line(&line)

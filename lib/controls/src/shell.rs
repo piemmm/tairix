@@ -20,6 +20,7 @@ use tairix_icon::{IconKind, IconPicture};
 use tairix_input::{InputEvent, Key};
 use tairix_raster::{Color, Surface};
 use tairix_theme::{TextRole, Theme};
+use tairix_util::fmt::format_u64;
 
 use crate::button::{icon_content_side, Button, ButtonAction};
 use crate::collection::{Card, CardAction};
@@ -835,10 +836,7 @@ impl TrayBadgeContent {
     /// The literal text the badge paints for this content.
     pub(crate) fn text(self) -> String {
         match self {
-            Self::Count(n) if n <= 9 => {
-                let digit = b'0' + u8::try_from(n).unwrap_or(9);
-                String::from(char::from(digit))
-            }
+            Self::Count(n) if n <= 9 => String::from(format_u64(u64::from(n), &mut [0; 20])),
             Self::Count(_) => String::from("9+"),
             Self::Alert => String::from("!"),
         }

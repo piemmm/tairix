@@ -1077,22 +1077,6 @@ fn keep<D: Dir>(dir: &D, name: &str, load: u32, exec: u32, attributes: u8) -> Re
     keep_rest(dir, name, &stamping)
 }
 
-/// `number`'s decimal digits appended to `out`.
-fn push_decimal(out: &mut Vec<u8>, number: usize) {
-    let mut digits = [0u8; 20];
-    let mut at = digits.len();
-    let mut left = number;
-    loop {
-        at -= 1;
-        digits[at] = b'0' + u8::try_from(left % 10).unwrap_or(0);
-        left /= 10;
-        if left == 0 || at == 0 {
-            break;
-        }
-    }
-    out.extend_from_slice(&digits[at..]);
-}
-
 /// The name RISC OS reports for what the host refused.
 fn refusal(errno: Errno) -> Refusal {
     match errno {
@@ -1145,13 +1129,12 @@ pub(crate) fn unique_disc<'a, I: Iterator<Item = &'a [u8]> + Clone>(
     if !clash(&base) {
         return base;
     }
-    let mut digits = Vec::new();
+    let mut text = [0; 20];
     for number in 2..=ROOTS_MOST + 1 {
-        digits.clear();
-        push_decimal(&mut digits, number);
+        let digits = tairix_util::fmt::format_u64(number as u64, &mut text).as_bytes();
         let mut candidate = base.clone();
         candidate.truncate(NAME_MOST - digits.len());
-        candidate.extend_from_slice(&digits);
+        candidate.extend_from_slice(digits);
         if !clash(&candidate) {
             return candidate;
         }

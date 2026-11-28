@@ -7,7 +7,9 @@
 //!
 //! * **`parent`** — spawns each child role below through the production `spawn`
 //!   syscall, reaps it through the production blocking `wait`, and asserts the
-//!   status it must carry. Exits `0` only when every child behaved.
+//!   status it must carry. Then, its own descriptor bound lowered, makes and
+//!   lets go of worker wakes well past it, each of which must still be armed.
+//!   Exits `0` only when every child behaved and every wake closed its pipe.
 //! * **`counter <threads> <increments>`** — spawns `threads` threads over its
 //!   *one* address space, each incrementing a shared counter `increments` times
 //!   under a futex `Mutex`, then joins each for its own
@@ -110,6 +112,10 @@ mod program {
     /// Exit code: a session did not end whole with its anchor, or ended a
     /// process outside it.
     const FAIL_SESSION: i32 = 32;
+    /// Exit code: a worker wake could not be made under a descriptor bound the
+    /// wakes let go of would have left room for, so a dropped wake kept its
+    /// pipe.
+    const FAIL_WAKES: i32 = 33;
 
     /// The counter every `counter` thread contends for. A single shared word
     /// behind a futex mutex: if the threads did not share one address space the
@@ -553,7 +559,34 @@ mod program {
                 return FAIL_CHILD;
             }
         }
-        sessions()
+        match sessions() {
+            0 => wakes(),
+            failed => failed,
+        }
+    }
+
+    /// The descriptor bound the parent holds itself to for [`wakes`], once no
+    /// child is left to inherit it.
+    const WAKES_BOUND: u64 = 64;
+
+    /// Worker wakes made and let go of, four times as many as the lowered
+    /// descriptor bound holds pipes: each must be armed, which it can only be
+    /// if every wake let go of closed its pipe.
+    fn wakes() -> i32 {
+        use tairix_abi::LimitKind;
+        let Ok(mut limit) = tairix_rt::rlimit_get(LimitKind::OpenFiles) else {
+            return FAIL_WAKES;
+        };
+        limit.soft = limit.soft.min(WAKES_BOUND);
+        if tairix_rt::rlimit_set(LimitKind::OpenFiles, limit) < 0 {
+            return FAIL_WAKES;
+        }
+        for _ in 0..WAKES_BOUND * 2 {
+            if !tairix_rt::sync::WorkerWake::create().is_armed() {
+                return FAIL_WAKES;
+            }
+        }
+        0
     }
 
     /// One piece of the `parallel` role's pass: where its slots start in the

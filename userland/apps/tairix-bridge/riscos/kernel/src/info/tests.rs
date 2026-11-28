@@ -7,10 +7,11 @@ use tairix_riscos_arm::psr;
 use super::dma::{COMPLETE, DMA_WRITES};
 use super::DMA;
 use crate::memory::layout::{APPLICATION, RISC_OS_5, SHARED};
-use crate::memory::Bits;
+use crate::memory::{Bits, RAM_DISC};
 use crate::os::Regs;
 use crate::swi::os::{
-    MEMORY, PLATFORM_FEATURES, READ_MEM_MAP_INFO, READ_SYS_INFO, VALIDATE_ADDRESS,
+    MEMORY, PLATFORM_FEATURES, READ_DYNAMIC_AREA, READ_MEM_MAP_INFO, READ_RAM_FS_LIMITS,
+    READ_SYS_INFO, VALIDATE_ADDRESS,
 };
 use crate::swi::X;
 use crate::testkit::{with_application, Session, DATA};
@@ -364,4 +365,19 @@ fn os_memory_19_outputs_the_regions_joined_and_marks_a_dma_write_s_partial_lines
     );
     assert!(refused.flag(psr::V));
     assert_eq!(s.peek(refused.r[0]), 0x1EA);
+}
+
+/// `OS_ReadRAMFsLimits` gives the RAM disc's area: where it starts, and where
+/// it ends.
+#[test]
+fn the_ram_disc_s_limits_are_its_area_s() {
+    let mut s = session();
+    let area = call(&mut s, READ_DYNAMIC_AREA, &[RAM_DISC]);
+    let limits = call(&mut s, READ_RAM_FS_LIMITS, &[]);
+    assert!(!area.flag(psr::V), "the area read");
+    assert!(!limits.flag(psr::V), "the limits read");
+    assert_eq!(
+        (limits.r[0], limits.r[1]),
+        (area.r[0], area.r[0] + area.r[1])
+    );
 }

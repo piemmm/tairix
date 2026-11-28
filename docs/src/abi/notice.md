@@ -43,7 +43,7 @@ blocking I/O an interactive surface may not perform.
 
 | Topic | Payload | Published by | Read by |
 |---|---|---|---|
-| `Desktop` | `DesktopInfo` (127 bytes) | the holder of a seat's live display lease | every windowed application |
+| `Desktop` | `DesktopInfo` (192 bytes) | the holder of a seat's live display lease | every windowed application |
 | `Mounts` | none — the generation *is* the news | the kernel, on every mount-table mutation and every change to the volume behind a mount | the file manager's places rail, PID 1, the device manager, and login's text prompt, which re-checks whether a graphical login can start |
 | `MemoryPressure` | the band depth (1 byte) | the kernel, from the pressure gauge | any process holding a reclaimable cache |
 | `DisplayLease` | the boot seat's lease word and its holder's login session (`DisplayLease`, 24 bytes) | the kernel, from its seat registry | the display and audio services and the cue authority alone |
@@ -56,6 +56,13 @@ blocking I/O an interactive surface may not perform.
 The set is closed and deliberately small. A topic exists only where a *state*
 must be agreed; an occurrence a subscriber must witness individually — a
 keystroke, a completed transfer — is an IPC message or its own wait source.
+
+Every topic but `DisplayLease` is readable by any process, so the `Desktop`
+record — how the foreground desktop looks and the zone its clocks read
+(`DesktopInfo::zone`) — is told to every process on the machine, other
+accounts' among them. That is accepted: it grants no authority, the zone names
+no more than the region whose time the desktop's own clock shows, and an
+application needs it to show that time.
 
 ## Payload lengths are exact
 
@@ -180,9 +187,9 @@ The generated header carries the topic values, each topic's exact payload
 length, the ceiling, and both prototypes:
 
 ```c
-#define TAIRIX_NOTICE_PAYLOAD_MAX 54u
+#define TAIRIX_NOTICE_PAYLOAD_MAX 192u
 #define TAIRIX_NOTICE_TOPIC_DESKTOP 0u
-#define TAIRIX_NOTICE_PAYLOAD_LEN_DESKTOP 54u
+#define TAIRIX_NOTICE_PAYLOAD_LEN_DESKTOP 192u
 /* ... */
 
 uint64_t tairix_sys_notice_read(uint32_t topic, void *buf, uintptr_t len);

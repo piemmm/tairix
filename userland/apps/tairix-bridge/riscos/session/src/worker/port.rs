@@ -14,7 +14,7 @@ use tairix_collections::OrderedMap;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::input::InputEvent;
-use tairix_riscos_kernel::os::{BootError, Ending, Host, Pulse};
+use tairix_riscos_kernel::os::{BootError, Ending, Host, Pulse, CENTISECOND_NS};
 use tairix_riscos_kernel::relay::{Relayed, Side};
 use tairix_sandbox::wire::Writer;
 use tairix_sandbox::worker::WorkerExit;
@@ -69,9 +69,6 @@ pub(super) enum Kept {
     Boot { serial: u32 },
     Quit { context: Context },
 }
-
-/// Nanoseconds in a centisecond, the guest clock's unit.
-const CENTISECOND: u64 = 10_000_000;
 
 /// A relay outstanding: the context it was made for, whether that context
 /// is parked on it rather than the kernel waiting in place, and whether its
@@ -186,12 +183,13 @@ impl<P: WorkerPort> Port<P> {
 
     /// The guest's monotonic clock: centiseconds since the session began.
     pub(super) fn monotonic(&self) -> u64 {
-        self.link.now().saturating_sub(self.origin) / CENTISECOND
+        self.link.now().saturating_sub(self.origin) / CENTISECOND_NS
     }
 
     /// The port's clock at monotonic centisecond `at`.
     pub(super) const fn instant(&self, at: u64) -> u64 {
-        self.origin.saturating_add(at.saturating_mul(CENTISECOND))
+        self.origin
+            .saturating_add(at.saturating_mul(CENTISECOND_NS))
     }
 
     /// The session ends, for `why`, unless it has already.

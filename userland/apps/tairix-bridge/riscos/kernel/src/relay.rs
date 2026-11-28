@@ -135,7 +135,7 @@ impl Relays {
         let reply = match reply {
             None => None,
             Some(reply) => {
-                let Some(owned) = copied(reply) else {
+                let Some(owned) = tairix_util::fallible::copied(reply) else {
                     self.unrepeatable = true;
                     return;
                 };
@@ -150,14 +150,6 @@ impl Relays {
             given,
         });
     }
-}
-
-/// `bytes` copied, none where there is no room.
-fn copied(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut owned = Vec::new();
-    owned.try_reserve_exact(bytes.len()).ok()?;
-    owned.extend_from_slice(bytes);
-    Some(owned)
 }
 
 impl Os<'_> {
@@ -202,7 +194,7 @@ impl Os<'_> {
             }
         }
         let copy = replayable
-            .then(|| copied(request))
+            .then(|| tairix_util::fallible::copied(request))
             .flatten()
             .filter(|copy| self.world.relays.fits(copy.len()));
         let start = reply.len();

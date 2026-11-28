@@ -1,0 +1,19 @@
+[package]
+name = "tairix-digits"
+description = "TAIRiX allocation-free digit text: an integer's places written into a buffer the caller owns, in decimal, hexadecimal or octal, and how many places a value takes. Linking this crate never requires a global allocator, so the layers without a heap (the boot console, the fatal report, lib/abi, lib/log) spell their numbers with the same digits as every layer above them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Deliberately no dependencies, not even `alloc`: a layer that runs without a
+# heap spells its numbers here too.
+[dependencies]
+
+[lib]
+path = "src/lib.rs"

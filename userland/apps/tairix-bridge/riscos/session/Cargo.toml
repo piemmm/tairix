@@ -36,11 +36,13 @@ tairix-riscos-filing = { path = "../filing", version = "=0.0.0" }
 tairix-abi = { path = "../../../../../lib/abi", version = "=0.0.0" }
 # The machine's memory pressure band, which the front end hands on.
 tairix-reclaim = { path = "../../../../../lib/reclaim", version = "=0.0.0" }
-# The largest zone store the zone reader takes, which a session's start may
-# carry.
-tairix-tz = { path = "../../../../../lib/tz", version = "=0.0.0" }
 # Where the front end's side of a session records a worker it contains.
 tairix-log = { path = "../../../../../lib/log", version = "=0.0.0" }
+# The emulators' credit window and input queue, which the front end holds
+# input past a context's credit in.
+tairix-machines = { path = "../../../../../lib/machines", version = "=0.0.0" }
+# Copies and buffers made without aborting on a refused allocation.
+tairix-util = { path = "../../../../../lib/util", version = "=0.0.0" }
 
 [dev-dependencies]
 # The seeded generator the fuzz harness draws from.

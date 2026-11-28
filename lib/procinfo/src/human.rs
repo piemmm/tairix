@@ -125,9 +125,10 @@ pub fn format_size(bytes: u64) -> String {
 
 /// Render a plain event count for a narrow column: the exact number
 /// below 100 000 (`12345`), then tenths of the next SI-style unit —
-/// `k` thousands, `M` millions, `G` billions, `T` trillions — so a
-/// counter that grows without bound (cache hits, interrupt counts)
-/// never widens its column past six characters. Zero renders as `0`.
+/// `k` thousands, `M` millions, `G` billions, `T` trillions, `P`
+/// quadrillions, `E` quintillions — so a counter that grows without bound
+/// (cache hits, interrupt counts) never widens its column past six
+/// characters: `u64::MAX` is `18.4E`. Zero renders as `0`.
 ///
 /// Unlike [`format_size`] this is a *count* of things, not bytes, so it
 /// scales in decimal thousands (`k`/`M`/…), not binary KiB/MiB.
@@ -137,6 +138,8 @@ pub fn format_count(count: u64) -> String {
     const M: u64 = 1_000 * K;
     const G: u64 = 1_000 * M;
     const T: u64 = 1_000 * G;
+    const P: u64 = 1_000 * T;
+    const E: u64 = 1_000 * P;
     if count < 100_000 {
         return format!("{count}");
     }
@@ -146,10 +149,16 @@ pub fn format_count(count: u64) -> String {
         (M, 'M')
     } else if count < T {
         (G, 'G')
-    } else {
+    } else if count < P {
         (T, 'T')
+    } else if count < E {
+        (P, 'P')
+    } else {
+        (E, 'E')
     };
-    let tenths = count * 10 / unit;
+    // Every unit is a multiple of ten: this is `count * 10 / unit` without
+    // the product's overflow.
+    let tenths = count / (unit / 10);
     format!("{}.{}{}", tenths / 10, tenths % 10, suffix)
 }
 
@@ -157,7 +166,7 @@ pub fn format_count(count: u64) -> String {
 /// `top` memory summary line.
 #[must_use]
 pub fn format_mib(bytes: u64) -> String {
-    let tenths = bytes * 10 / (1024 * 1024);
+    let tenths = u128::from(bytes) * 10 / (1024 * 1024);
     format!("{}.{}", tenths / 10, tenths % 10)
 }
 
@@ -240,6 +249,9 @@ mod tests {
         assert_eq!(format_count(1_500_000), "1.5M");
         assert_eq!(format_count(2_000_000_000), "2.0G");
         assert_eq!(format_count(3_400_000_000_000), "3.4T");
+        assert_eq!(format_count(999_999_999_999_999), "999.9T");
+        assert_eq!(format_count(1_000_000_000_000_000), "1.0P");
+        assert_eq!(format_count(u64::MAX), "18.4E");
     }
 
     #[test]
@@ -307,6 +319,7 @@ mod tests {
         assert_eq!(format_mib(0), "0.0");
         assert_eq!(format_mib(1024 * 1024), "1.0");
         assert_eq!(format_mib(1024 * 1024 + 512 * 1024), "1.5");
+        assert_eq!(format_mib(u64::MAX), "17592186044415.9");
     }
 
     #[test]

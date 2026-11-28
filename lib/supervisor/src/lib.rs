@@ -191,26 +191,19 @@ pub trait Report {
     }
 
     /// Write an unsigned decimal integer, allocation-free.
-    fn write_u64(&mut self, mut value: u64) {
+    fn write_u64(&mut self, value: u64) {
         let mut buf = [0u8; 20];
-        let mut idx = buf.len();
-        loop {
-            idx -= 1;
-            buf[idx] = b'0' + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
-        }
-        self.write_bytes(&buf[idx..]);
+        let digits = &mut buf[..tairix_digits::decimal::significant(value)];
+        tairix_digits::decimal::fill(digits, value);
+        self.write_bytes(digits);
     }
 
     /// Write an unsigned value as `0x`-prefixed lower-case hexadecimal,
     /// allocation-free.
     fn write_hex(&mut self, value: u64) {
         let mut buf = [0u8; 16];
-        let digits = &mut buf[..tairix_util::hex::significant(value)];
-        tairix_util::hex::fill(digits, value);
+        let digits = &mut buf[..tairix_digits::hex::significant(value)];
+        tairix_digits::hex::fill(digits, value);
         self.write_bytes(b"0x");
         self.write_bytes(digits);
     }

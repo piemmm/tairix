@@ -203,6 +203,10 @@ call XOS_ConvertVariform r0=$value r1=$buf r2=64 r3=3 r4=12
 show v
 call XOS_ConvertVariform r0=$value r1=$buf r2=64 r3=15 r4=15
 show v
+call XOS_ConvertVariform r0=$value r1=$buf r2=64 r3=8 r4=10
+show r1-buf r2 $buf:24 v
+call XOS_ConvertVariform r0=$value r1=$buf r2=64 r3=4 r4=11
+show r1-buf r2 $buf:12 v
 
 scenario convert-variform
 block buf 64
@@ -238,6 +242,133 @@ call XOS_ConvertVariform r0=$value r1=$buf r2=64 r3=4 r4=16
 show v
 call XOS_ConvertVariform r0=$value r1=$buf r2=64 r3=9 r4=1
 show v
+
+scenario convert-variform-empty
+block buf 16
+block value 4
+write $value w=&FFFFFF85
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=0
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=1
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=2
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=3
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=4
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=5
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=6
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=7
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=8
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=9
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=10
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=11
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=12
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=13
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=14
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=15
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=16
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=0 r4=-1
+show r1-buf r2 $buf:12 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=0
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=1
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=2
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=3
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=4
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=5
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=6
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=7
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=8
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=9
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=10
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=11
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=12
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=13
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=14
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=15
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=16
+show r2 v
+call XOS_ConvertVariform r0=$value r1=0 r2=-1 r3=0 r4=-1
+show r2 v
+
+scenario convert-variform-largest
+block buf 16
+block value 8
+write $value w=&FFFFFFFF w=&FFFFFFFF
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=8 r4=9
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=8 r4=8
+show r1-buf r2 $buf:12 v
+write $value w=&FFFFFE00 w=&FFFFFFFF
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=8 r4=9
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=8 r4=8
+show r1-buf r2 $buf:12 v
+write $value w=&FFFFFDFF w=&FFFFFFFF
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=8 r4=9
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=8 r4=8
+show r1-buf r2 $buf:12 v
+write $value w=0 w=&80000000
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=8 r4=9
+show r1-buf r2 $buf:12 v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ConvertVariform r0=$value r1=$buf r2=16 r3=8 r4=8
+show r1-buf r2 $buf:12 v
 
 scenario binary-to-decimal
 block buf 16

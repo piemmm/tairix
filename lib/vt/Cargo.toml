@@ -12,6 +12,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# The decimal digits a sequence's parameters are written in, from a crate that
+# links no allocator, as this one links none.
+tairix-digits = { path = "../digits", version = "=0.0.0" }
 # The one rule a printed glyph is held to: a character that would hide,
 # reorder or break the text around it shows as U+FFFD. It links no allocator,
 # so the allocator-free boot console still links this crate.

@@ -96,8 +96,11 @@ holds, validates it, and keeps it for the life of the process, since every
 zone and clock borrows it. The descriptor is one the caller opened at
 `STORE_PATH`, or — for a process holding no `CAP_FS_ACCESS` — a read-only
 delegation from the principal it trusts with its display: the desktop session
-for Settings, the login authority for the login screen
-(`plans/TIMEZONES.md` §2.5). Two stores are equal when they hold the same bytes.
+for any application it attests, the login authority for the login screen
+(`plans/TIMEZONES.md` §2.5). With the `keep` feature, `keep` validates and
+keeps a store a process was handed as bytes: TAIRiX Bridge's session worker,
+which opens no file, is handed it in its session's start. Two stores are
+equal when they hold the same bytes.
 
 ## The store format
 

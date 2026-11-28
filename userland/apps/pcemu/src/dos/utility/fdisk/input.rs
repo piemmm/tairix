@@ -117,8 +117,12 @@ impl FdiskAnswer {
         Self::of(
             ask::CHOICE,
             b'1',
-            b'0' + most,
-            if default == 0 { 0 } else { b'0' + default },
+            tairix_digits::decimal::digit(most),
+            if default == 0 {
+                0
+            } else {
+                tairix_digits::decimal::digit(default)
+            },
         )
     }
 

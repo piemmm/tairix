@@ -48,12 +48,14 @@ mod plan;
 
 pub use plan::InterfaceConfigPlan;
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use tairix_abi::driver::net::MAC_ADDRESS_LEN;
 use tairix_abi::driver_store::SystemConfigFile;
+use tairix_abi::field::MacAddr;
 use tairix_abi::net_ipc::is_unicast;
 use tairix_util::conf::{setting_line, Located, ValueShape};
 
@@ -350,47 +352,28 @@ impl BondMode {
     }
 }
 
-/// A 48-bit Ethernet MAC address, used to bind an interface alias to a NIC
-/// by its stable hardware identity (`<iface>.match.mac`).
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct MacAddr(pub [u8; 6]);
-
-impl MacAddr {
-    /// Parse the canonical lower-case colon-separated hex spelling
-    /// (`aa:bb:cc:dd:ee:ff`). Returns `None` for any other shape — wrong
-    /// group count, a non-hex or non-two-digit group, or upper-case hex
-    /// (the render is lower-case, so there is exactly one valid spelling).
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        let mut octets = [0u8; 6];
-        let mut groups = value.split(':');
-        for octet in &mut octets {
-            let group = groups.next()?;
-            let bytes = group.as_bytes();
-            if bytes.len() != 2 {
-                return None;
-            }
-            *octet = (hex_digit(bytes[0])? << 4) | hex_digit(bytes[1])?;
-        }
-        if groups.next().is_some() {
+/// The 48-bit Ethernet MAC address `value` spells, which binds an interface
+/// alias to a NIC by its stable hardware identity (`<iface>.match.mac`): the
+/// canonical lower-case colon-separated hex (`aa:bb:cc:dd:ee:ff`) only. Any
+/// other shape — wrong group count, a non-hex or non-two-digit group, or
+/// upper-case hex — is `None`, since a `MacAddr` displays in lower case and so
+/// has exactly one valid spelling.
+#[must_use]
+pub fn parse_mac(value: &str) -> Option<MacAddr> {
+    let mut octets = [0u8; MAC_ADDRESS_LEN];
+    let mut groups = value.split(':');
+    for octet in &mut octets {
+        let group = groups.next()?;
+        let bytes = group.as_bytes();
+        if bytes.len() != 2 {
             return None;
         }
-        Some(Self(octets))
+        *octet = (hex_digit(bytes[0])? << 4) | hex_digit(bytes[1])?;
     }
-
-    /// Render the canonical lower-case colon-separated spelling.
-    #[must_use]
-    pub fn render(&self) -> String {
-        let mut out = String::with_capacity(17);
-        for (index, octet) in self.0.iter().enumerate() {
-            if index != 0 {
-                out.push(':');
-            }
-            out.push(hex_char(octet >> 4));
-            out.push(hex_char(octet & 0x0F));
-        }
-        out
+    if groups.next().is_some() {
+        return None;
     }
+    Some(MacAddr(octets))
 }
 
 /// Decode a single lower-case (or digit) ASCII hex byte to its 0..=15
@@ -400,14 +383,6 @@ const fn hex_digit(byte: u8) -> Option<u8> {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
         _ => None,
-    }
-}
-
-/// Render a 0..=15 nibble as its lower-case ASCII hex character.
-const fn hex_char(nibble: u8) -> char {
-    match nibble {
-        0..=9 => (b'0' + nibble) as char,
-        _ => (b'a' + nibble - 10) as char,
     }
 }
 
@@ -830,7 +805,7 @@ impl InterfaceConfig {
     pub fn render_value(&self, key: IfaceKey) -> Option<String> {
         Some(match key {
             IfaceKey::Kind => String::from(self.kind?.as_str()),
-            IfaceKey::MatchMac => self.match_mac?.render(),
+            IfaceKey::MatchMac => self.match_mac?.to_string(),
             IfaceKey::MatchNode => render_node_match(self.match_node?),
             IfaceKey::Ipv4Method => String::from(self.ipv4_method?.as_str()),
             IfaceKey::Ipv4Address => self.ipv4_address?.render(),
@@ -862,7 +837,7 @@ impl InterfaceConfig {
                 self.kind = Some(IfaceKind::from_value(value).ok_or(ConfigError::InvalidValue)?);
             }
             IfaceKey::MatchMac => {
-                self.match_mac = Some(MacAddr::parse(value).ok_or(ConfigError::InvalidValue)?);
+                self.match_mac = Some(parse_mac(value).ok_or(ConfigError::InvalidValue)?);
             }
             IfaceKey::MatchNode => {
                 self.match_node = Some(parse_node_match(value)?);
@@ -1533,6 +1508,13 @@ wan.mtu 9000
     }
 
     #[test]
+    fn a_mac_renders_in_lower_case_and_reads_back() {
+        let mac = MacAddr([0x00, 0x0a, 0x5f, 0xa0, 0xde, 0xff]);
+        assert_eq!(mac.to_string(), "00:0a:5f:a0:de:ff");
+        assert_eq!(parse_mac(&mac.to_string()), Some(mac));
+    }
+
+    #[test]
     fn defaults_apply_to_unset_keys() {
         let config = NetworkConfig::parse("lan.match.node 0xa000000\n").expect("parses");
         let lan = config.interface("lan").expect("lan");
@@ -2020,8 +2002,8 @@ bond0.bond.primary eth0
     #[test]
     fn mac_round_trips_its_canonical_spelling() {
         let mac = MacAddr([0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f]);
-        assert_eq!(mac.render(), "0a:1b:2c:3d:4e:5f");
-        assert_eq!(MacAddr::parse(&mac.render()), Some(mac));
+        assert_eq!(mac.to_string(), "0a:1b:2c:3d:4e:5f");
+        assert_eq!(parse_mac(&mac.to_string()), Some(mac));
     }
 
     #[test]

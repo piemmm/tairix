@@ -39,6 +39,7 @@ use tairix_raster::{
     SOFTEN_PASSES,
 };
 use tairix_theme::{SurfaceGround, TextRole, Theme};
+use tairix_util::fmt::format_u64;
 
 use crate::button::{Button, ButtonAction};
 use crate::damage;
@@ -3385,24 +3386,9 @@ fn paint_selection_fill(
 /// The pill `count` is drawn in, set in `font` with `pad` about its digits:
 /// the digits and the pill's width and height.
 fn count_pill(count: u32, font: BitmapFont, pad: u32) -> (String, u32, u32) {
-    let text = itoa(count);
+    let text = String::from(format_u64(u64::from(count), &mut [0; 20]));
     let width = font.text_width(&text).saturating_add(pad);
     (text, width, font.glyph_height().saturating_add(pad))
-}
-
-/// Render a `u32` as decimal into a small stack buffer, `no_std`-friendly.
-fn itoa(mut value: u32) -> String {
-    if value == 0 {
-        return String::from("0");
-    }
-    let mut digits = [0u8; 10];
-    let mut i = digits.len();
-    while value > 0 {
-        i -= 1;
-        digits[i] = b'0' + u8::try_from(value % 10).unwrap_or(0);
-        value /= 10;
-    }
-    String::from_utf8_lossy(&digits[i..]).into_owned()
 }
 
 // --- Panel -------------------------------------------------------------

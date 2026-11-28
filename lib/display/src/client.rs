@@ -37,7 +37,7 @@ use tairix_inline::ArrayVec;
 use crate::driver_error_from_errno;
 use crate::memory::copy_rows;
 use crate::presenter::{Base, BaseFrame, CursorPlane, DrawInPlace, LayerPresenter, Presenter};
-use crate::scanout::{add_damage, as_damage, stale_frames};
+use crate::scanout::{add_damage, fitted_damage, stale_frames};
 
 /// One request/reply exchange with the display service.
 pub trait DisplayTransport {
@@ -621,7 +621,7 @@ impl<M: BufferMapper, T: DisplayTransport> Presenter for RemoteDisplay<M, T> {
         let mut changed = core::mem::take(&mut self.changed);
         changed.clone_from(damage);
         changed.clip(self.surface);
-        let listed = DamageList::fitted(changed.rects().iter().filter_map(as_damage));
+        let listed: Option<DamageList> = fitted_damage(&changed);
         let Some(listed) = listed else {
             self.changed = changed;
             return Ok(());

@@ -68,6 +68,7 @@ mod program {
     use tairix_machines::shelf::{Entry, LibraryLook, Pictures, Request, Shelf};
     use tairix_machines::state::{LastScreen, Suspended};
     use tairix_machines::store::{self as kept, Resumable, Shelved};
+    use tairix_machines::title::held_title;
     use tairix_machines::window::{
         self as library_window, event_time, inputs, present, repaint, whole, BarAsk, LibraryEvent,
         LibraryWindow, SheetEvent, SheetWindow,
@@ -77,7 +78,7 @@ mod program {
     use tairix_pcemu::app::bar::{MachineBar, Menu, MenuRequest, Shared as ShareShown};
     use tairix_pcemu::app::debugger::{self as debugging, Added, Adding, Ask, Debugger};
     use tairix_pcemu::app::disk::{self, Medium};
-    use tairix_pcemu::app::input::{ctrl_alt_delete, held_title, Asks, Input, Over};
+    use tairix_pcemu::app::input::{ctrl_alt_delete, Asks, Input, Over};
     use tairix_pcemu::app::library::{self, Machine, StoredDisk, STATE_BOUNDS};
     use tairix_pcemu::app::media::{self, Unfit};
     use tairix_pcemu::app::menu::{self as machine_menu, Clipboard, Command, Shown, Windows};

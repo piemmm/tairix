@@ -1844,11 +1844,13 @@ descriptor all refuse with the same oracle-free `NotFound` at add). The
 member is ready when a read would not park — buffered bytes are waiting, or
 every write end is closed, so the woken owner's read observes end-of-stream
 rather than waiting forever on a dead writer. Readiness is a non-consuming
-peek re-resolved against the caller's table on every scan (a descriptor
-closed mid-wait simply stops reporting), and the wake rides the pipe
-layer's existing write/close wakes; only sets that contain a `Stream`
-member join the pipe wake queue, so unrelated pipeline traffic never
-touches other waiters. This is the windowed terminal's "the shell wrote
+peek re-resolved against the caller's table on every scan, and the wake
+rides the pipe layer's existing write/close wakes. Closing the descriptor
+takes its `Stream` and `StreamRoom` members out of every set the caller
+holds, so the stream opened next at that number reports nothing under the
+closed one's token and may be added under its own. Only sets that contain
+a `Stream` member join the pipe wake queue, so unrelated pipeline traffic
+never touches other waiters. This is the windowed terminal's "the shell wrote
 output" wake: it parks on one set holding its window-event port, its
 shell-output pipe, and its shell child, and dispatches on the woken
 member's token.

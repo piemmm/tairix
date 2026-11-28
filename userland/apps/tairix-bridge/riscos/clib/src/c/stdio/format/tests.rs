@@ -300,3 +300,31 @@ fn seventeen_digits_are_the_correctly_rounded_ones_for_any_double() {
         assert_eq!(text, expected, "{x:e}");
     }
 }
+
+#[test]
+fn a_hexadecimal_double_spells_its_fraction_in_the_conversion_s_case() {
+    let mut client = Client::new();
+    let x = [Arg::Double(0x3FFA_BCDE_F000_0000)];
+    for (format, text) in [
+        (&b"%a"[..], &b"0x1.abcdefp+0"[..]),
+        (b"%A", b"0X1.ABCDEFP+0"),
+    ] {
+        let (_, ours) = formatted(&mut client, format, &x, Floats::Converted);
+        assert_eq!(ours, text, "{}", format.escape_ascii());
+    }
+}
+
+#[test]
+fn a_long_long_writes_its_every_digit_in_each_base() {
+    let mut client = Client::new();
+    let max = [Arg::Word(u32::MAX), Arg::Word(u32::MAX)];
+    for (format, text) in [
+        (&b"%llo"[..], &b"1777777777777777777777"[..]),
+        (b"%llu", b"18446744073709551615"),
+        (b"%llX", b"FFFFFFFFFFFFFFFF"),
+    ] {
+        let (written, ours) = formatted(&mut client, format, &max, Floats::Converted);
+        assert_eq!(ours, text, "{}", format.escape_ascii());
+        assert_eq!(written, u32::try_from(text.len()).expect("short"));
+    }
+}

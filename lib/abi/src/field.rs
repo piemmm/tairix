@@ -25,6 +25,7 @@
 //! code runs in the kernel, a freestanding driver, and a WebAssembly userland
 //! binary.
 
+use crate::driver::net::MAC_ADDRESS_LEN;
 use crate::{CapabilityId, Duration64, Errno, Time64};
 
 /// Maximum length, in bytes, of a [`FieldName`] (`[a-z][a-z0-9_]{0,63}`).
@@ -47,9 +48,6 @@ pub const FIELD_LIST_MAX: usize = 256;
 /// Bytes in a UUID.
 pub const UUID_LEN: usize = 16;
 
-/// Bytes in an IEEE 802 MAC address.
-pub const MAC_LEN: usize = 6;
-
 /// Bytes in an IPv4 address.
 pub const IPV4_LEN: usize = 4;
 
@@ -67,7 +65,7 @@ pub struct Uuid(pub [u8; UUID_LEN]);
 
 /// An IEEE 802 MAC address (six octets).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub struct MacAddr(pub [u8; MAC_LEN]);
+pub struct MacAddr(pub [u8; MAC_ADDRESS_LEN]);
 
 /// An IP address, either IPv4 or IPv6, stored as its raw octets.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -779,7 +777,7 @@ fn decode_scalar_payload(
                 _ => Err(Errno::BadMagic),
             }
         }
-        ScalarType::Mac => Ok((FieldValue::Mac(MacAddr(take(bytes)?)), MAC_LEN)),
+        ScalarType::Mac => Ok((FieldValue::Mac(MacAddr(take(bytes)?)), MAC_ADDRESS_LEN)),
         ScalarType::Error => {
             let code = i32::from_le_bytes(take(bytes)?);
             let errno = Errno::from_i32(code).ok_or(Errno::OutOfRange)?;
@@ -1024,7 +1022,15 @@ impl core::fmt::Display for FieldValue<'_> {
 
 #[cfg(test)]
 mod tests {
+    extern crate alloc;
+
     use super::*;
+
+    #[test]
+    fn a_mac_displays_as_lowercase_colon_separated_octets() {
+        let mac = MacAddr([0x02, 0xAB, 0x00, 0x0f, 0xC0, 0xFF]);
+        assert_eq!(alloc::format!("{mac}"), "02:ab:00:0f:c0:ff");
+    }
 
     fn round_trip(value: FieldValue<'_>) {
         let mut buf = [0u8; 2048];

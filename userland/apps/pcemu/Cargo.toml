@@ -24,6 +24,8 @@ vectors = []
 test-util = ["tairix-codegen/test-util", "tairix-fscopy/test-support"]
 
 [dependencies]
+# The digits the DOS utilities and the BIOS print numbers in.
+tairix-digits = { path = "../../../lib/digits", version = "=0.0.0" }
 # The tree seam a shared folder is served through, and its in-memory fixture
 # for the tests and fuzz harnesses.
 tairix-fscopy = { path = "../../../lib/fscopy", version = "=0.0.0" }

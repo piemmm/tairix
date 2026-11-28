@@ -535,8 +535,10 @@ fn the_front_end_is_total_over_mutated_sources() {
 /// The variables a generated program computes in.
 const VARIABLES: usize = 8;
 
-/// The deepest a generated expression or statement nests.
-const DEPTH: u32 = 4;
+/// The deepest a generated expression nests; statements nest one less. Miri
+/// interprets every operation of a program's run, and a nested loop multiplies
+/// its body's, so it draws shallow programs.
+const DEPTH: u32 = if cfg!(miri) { 2 } else { 4 };
 
 /// An integer operation of a generated program over `u32` words, `i32` ones
 /// reached through `bitcast`.
@@ -920,7 +922,7 @@ fn generated_integer_programs_run_to_wgsls_values() {
     loop {
         for _ in 0..PROGRAMS_PER_SWEEP {
             let mut program = Vec::new();
-            block(&mut rng, 3, &mut program);
+            block(&mut rng, DEPTH - 1, &mut program);
             let mut body = String::from("@compute @workgroup_size(1)\nfn main() {\n");
             for at in 0..VARIABLES {
                 let _ = writeln!(body, "var v{at} = input[{at}];");

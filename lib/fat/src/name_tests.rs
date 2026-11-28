@@ -49,6 +49,8 @@ fn an_alias_is_the_stem_cut_short_for_its_tail() {
     assert_eq!(stem.alias(42), Some(*b"GREET~42TXT"));
     assert_eq!(stem.alias(999_999), Some(*b"G~999999TXT"));
     assert_eq!(stem.alias(1_000_000), None);
+    assert_eq!(stem.alias(0), Some(*b"GREETI~0TXT"));
+    assert_eq!(stem.alias(u32::MAX), None);
     assert_eq!(stem.tail_of(b"GREETI~1TXT"), Some(1));
     assert_eq!(stem.tail_of(b"GREETI~1TXU"), None);
     assert_eq!(

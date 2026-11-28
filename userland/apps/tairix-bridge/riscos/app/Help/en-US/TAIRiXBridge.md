@@ -36,6 +36,10 @@ primary, secondary and middle buttons. Once a program moves the mouse
 itself, a click captures the mouse for it, and a lone tap of the Meta key
 releases it.
 
+Closing every window leaves TAIRiX Bridge on the icon bar: a click on it
+opens the shared session's window again, and Quit on its menu ends every
+session and the application.
+
 Settings chooses the order of the buttons, the memory each session may
 take, whether every program is isolated, and how screens are scaled. A
 session's worker holds no authority: the files it reads and writes are
@@ -49,6 +53,6 @@ the session's window.
 
 ## EXIT STATUS
 
-Zero once the last session's window is closed. Non-zero when the window
+Zero once Quit is chosen from its icon-bar menu. Non-zero when the window
 channel, the event mailbox, or the desktop session was refused; the reason is
 stated on the standard error stream.

@@ -37,17 +37,7 @@ pub fn fit(width: u32, height: u32) -> Option<Target> {
 /// shape with no extent.
 #[must_use]
 pub fn fit_aspect(width: u32, height: u32, (across, down): (u32, u32)) -> Option<Target> {
-    if across == 0 || down == 0 {
-        return None;
-    }
-    let (across, down) = (u64::from(across), u64::from(down));
-    let (wide, high) = (u64::from(width), u64::from(height));
-    let (w, h) = if wide * down <= high * across {
-        (wide, wide * down / across)
-    } else {
-        (high * across / down, high)
-    };
-    let (w, h) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+    let (w, h) = tairix_geometry::contained(width, height, (across, down))?;
     (w > 0 && h > 0).then(|| Target {
         x: (width - w) / 2,
         y: (height - h) / 2,

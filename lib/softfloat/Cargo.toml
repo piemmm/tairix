@@ -11,6 +11,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+# The packed binary-coded decimal a packed value's digits are written in.
+tairix-digits = { path = "../digits", version = "=0.0.0" }
+
 [dev-dependencies]
 # The seeded generator the differential tests draw their operands from.
 tairix-fuzzseed = { path = "../../tests/fuzzseed", version = "=0.0.0" }

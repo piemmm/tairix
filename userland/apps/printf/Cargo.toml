@@ -31,6 +31,8 @@ name = "tairix-printf-run"
 path = "src/run.rs"
 
 [dependencies]
+# The digits the integer conversions are written in.
+tairix-digits = { path = "../../../lib/digits", version = "=0.0.0" }
 # The one help engine: locale fallback, the bounded structured-Markdown
 # parser, and the shared own-bundle short-help render the `-h`/`-?`
 # switches use (plans/APPS.md).

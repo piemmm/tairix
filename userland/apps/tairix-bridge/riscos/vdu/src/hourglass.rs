@@ -13,6 +13,7 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use tairix_digits::decimal;
 use tairix_riscos_kernel::module::{Builtin, Services, Swis, SWI_OUT_OF_RANGE};
 use tairix_riscos_kernel::os::{Fail, Os, Regs, Unwind};
 use tairix_riscos_kernel::service::NEW_APPLICATION;
@@ -20,6 +21,7 @@ use tairix_riscos_kernel::swi::os::BYTE;
 use tairix_riscos_kernel::swi::{chunk, X};
 
 use crate::palette::{kind, read_through, set_through, write_through};
+use crate::pointer::UNLINKED;
 use crate::state::{read, with, Vdu};
 
 /// Its SWIs, in their chunk's order.
@@ -39,8 +41,6 @@ const DELAY: u64 = 33;
 const FRAME: u64 = 15;
 /// The pointer shapes its frames select in turn.
 const SHAPES: [u8; 2] = [3, 4];
-/// `OS_Byte` 106's bit for a pointer left where it was set.
-const UNLINKED: u32 = 0x80;
 /// The pointer colours it wears.
 const WORN: [u8; 2] = [1, 3];
 /// Its colours until a program sets them, each word's low three bytes red,
@@ -232,7 +232,7 @@ impl Hourglass {
         if let Some(shown) = &mut self.shown {
             let program = !SHAPES
                 .iter()
-                .any(|&shape| u32::from(shape) == old & !UNLINKED);
+                .any(|&shape| u32::from(shape) == old & !u32::from(UNLINKED));
             if appearing || program {
                 shown.selection = old;
             }
@@ -424,7 +424,7 @@ fn give_back(os: &mut Os<'_>, shown: Option<Shown>) -> Result<(), Fail> {
     };
     let selected = read(os, |vdu, _| vdu.pointer.selected).unwrap_or(0);
     if SHAPES.contains(&selected) {
-        select(os, shown.selection & !UNLINKED)?;
+        select(os, shown.selection & !u32::from(UNLINKED))?;
     }
     for (index, colour) in WORN.into_iter().enumerate() {
         let current = read_through(os, u32::from(colour), kind::POINTER)?;
@@ -486,6 +486,10 @@ pub(crate) fn shows(vdu: &Vdu, os: &mut Os<'_>) -> bool {
 /// A frame's pixels across and lines down.
 pub(crate) const WIDTH: u32 = 16;
 pub(crate) const HEIGHT: u32 = 32;
+const _: () = assert!(
+    WIDTH <= crate::display::POINTER_WIDTH_MOST && HEIGHT <= crate::display::POINTER_HEIGHT_MOST,
+    "the hourglass fits any pointer the front end takes"
+);
 /// The pixel the pointer's place names: the glass's waist.
 pub(crate) const ACTIVE: (u32, u32) = (8, 11);
 /// The frames the sand takes to run through.
@@ -537,11 +541,14 @@ fn figures(percentage: Option<u8>) -> [u8; WIDTH as usize * 8] {
     let Some(percent) = percentage else {
         return columns;
     };
-    let digits: &[u8] = &[percent / 10, percent % 10];
-    let digits = if percent < 10 { &digits[1..] } else { digits };
+    // Two figures at most: `Hourglass_Percentage` keeps nothing past 99.
+    let percent = u64::from(percent).min(u64::from(PERCENT_MOST));
+    let mut spelt = [0; 2];
+    let digits = &mut spelt[..decimal::significant(percent)];
+    decimal::fill(digits, percent);
     let left = (WIDTH as usize - 8 * digits.len()) / 2;
     for (n, &digit) in digits.iter().enumerate() {
-        let Some(glyph) = tairix_vdu::font::glyph_of(char::from(b'0' + digit)) else {
+        let Some(glyph) = tairix_vdu::font::glyph_of(char::from(digit)) else {
             continue;
         };
         for (row, bits) in glyph.into_iter().enumerate() {

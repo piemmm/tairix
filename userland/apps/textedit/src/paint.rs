@@ -595,7 +595,7 @@ impl<'a> HexRows<'a> {
                     }
                 }
                 let ink = byte_ink(byte, self.palette);
-                let pair = tairix_util::hex::upper_digits(byte);
+                let pair = tairix_digits::hex::upper_digits(byte);
                 if let (true, Ok(text)) = (self.shown(hex_column, 2), core::str::from_utf8(&pair)) {
                     font.draw_text(surface, self.x_of(hex_column), y, text, ink);
                 }

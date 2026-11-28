@@ -1,7 +1,7 @@
 //! `CLOCK$`: the time from the BIOS tick count, the date kept as days since
 //! 1980 and moved on by each midnight the tick count reports, as DOS keeps
 //! it. Its `INIT` takes the date from the clock card, where there is one; a
-//! time set is written to the card as well as to the tick count.
+//! time set is written to the tick count, and to the card when it can hold it.
 
 use super::{unknown, Driver};
 use crate::asm::{Reg16, Reg8};
@@ -9,6 +9,7 @@ use crate::cpu::flag;
 use crate::dos::char::{civil_of, days_of};
 use crate::dos::data::{driver, SEGMENT};
 use crate::dos::device::{command, field};
+use tairix_abi::driver::rtc::{bcd_to_bin, bin_to_bcd};
 
 const TICKS_PER_DAY: u64 = crate::bios::TICKS_PER_DAY as u64;
 /// Hundredths of a second in a day.
@@ -40,25 +41,22 @@ fn set_days(d: &mut Driver<'_, '_>, days: u16) {
     d.g.write16(SEGMENT, driver::DAYS, days);
 }
 
-const fn from_bcd(byte: u8) -> u8 {
-    (byte >> 4) * 10 + (byte & 0x0F)
-}
-
-const fn to_bcd(value: u8) -> u8 {
-    ((value / 10) << 4) | (value % 10)
+/// The days since 1980 of the date INT 1Ah function 04h answered, if it
+/// answered one.
+fn card_days(d: &Driver<'_, '_>) -> Option<u16> {
+    if d.g.regs().flag(flag::CF) {
+        return None;
+    }
+    let bcd = |reg| bcd_to_bin(d.g.r8(reg));
+    let year = u16::from(bcd(Reg8::Ch)?) * 100 + u16::from(bcd(Reg8::Cl)?);
+    days_of(year, bcd(Reg8::Dh)?, bcd(Reg8::Dl)?)
 }
 
 /// `INIT`: the date from the clock card, or none kept.
 fn init(d: &mut Driver<'_, '_>) {
     if d.phase() == READ_TICKS {
-        if !d.g.regs().flag(flag::CF) {
-            let century = from_bcd(d.g.r8(Reg8::Ch));
-            let year = u16::from(century) * 100 + u16::from(from_bcd(d.g.r8(Reg8::Cl)));
-            let month = from_bcd(d.g.r8(Reg8::Dh));
-            let day = from_bcd(d.g.r8(Reg8::Dl));
-            if let Some(days) = days_of(year, month, day) {
-                set_days(d, days);
-            }
+        if let Some(days) = card_days(d) {
+            set_days(d, days);
         }
         d.finish(None);
         return;
@@ -116,22 +114,29 @@ fn write(d: &mut Driver<'_, '_>) {
             let (year, month, day) = civil_of(u16::from_le_bytes([low, high]));
             let century = u8::try_from(year / 100).unwrap_or(19);
             let year = u8::try_from(year % 100).unwrap_or(0);
+            let [Some(year), Some(century), Some(day), Some(month)] =
+                [year, century, day, month].map(bin_to_bcd)
+            else {
+                d.finish(None);
+                return;
+            };
             d.g.set_r8(Reg8::Ah, 0x05);
-            d.g.set_r16(
-                Reg16::Cx,
-                u16::from_le_bytes([to_bcd(year), to_bcd(century)]),
-            );
-            d.g.set_r16(Reg16::Dx, u16::from_le_bytes([to_bcd(day), to_bcd(month)]));
+            d.g.set_r16(Reg16::Cx, u16::from_le_bytes([year, century]));
+            d.g.set_r16(Reg16::Dx, u16::from_le_bytes([day, month]));
             d.set_phase(SET_CARD_DATE);
             d.bios(0x1A);
         }
         SET_CARD_DATE => {
+            // The card holds two digits a field; a time past them leaves it as it was.
+            let [Some(minutes), Some(hours), Some(seconds)] =
+                [minutes, hours, seconds].map(bin_to_bcd)
+            else {
+                d.finish(None);
+                return;
+            };
             d.g.set_r8(Reg8::Ah, 0x03);
-            d.g.set_r16(
-                Reg16::Cx,
-                u16::from_le_bytes([to_bcd(minutes), to_bcd(hours)]),
-            );
-            d.g.set_r16(Reg16::Dx, u16::from_le_bytes([0, to_bcd(seconds)]));
+            d.g.set_r16(Reg16::Cx, u16::from_le_bytes([minutes, hours]));
+            d.g.set_r16(Reg16::Dx, u16::from_le_bytes([0, seconds]));
             d.set_phase(SET_CARD_TIME);
             d.bios(0x1A);
         }

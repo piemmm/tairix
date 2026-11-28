@@ -39,6 +39,10 @@ y Adjust son los botones principal, secundario y central. En cuanto un
 programa mueve el ratón por sí mismo, un clic captura el ratón para él, y una
 sola pulsación de la tecla Meta lo libera.
 
+Cerrar todas las ventanas deja TAIRiX Bridge en la barra de iconos: un clic en
+él vuelve a abrir la ventana de la sesión compartida, y Salir en su menú
+termina todas las sesiones y la aplicación.
+
 Ajustes elige el orden de los botones, la memoria que puede tomar cada sesión,
 si cada programa se aísla y cómo se escalan las pantallas. El proceso de
 trabajo de una sesión no tiene ninguna autoridad: los archivos que lee y
@@ -52,6 +56,6 @@ motivo mostrado en la ventana de la sesión.
 
 ## EXIT STATUS
 
-Cero una vez cerrada la ventana de la última sesión. Distinto de cero cuando se
-rechazó el canal de ventanas, el buzón de eventos o la sesión de escritorio;
-el motivo se indica en el flujo de error estándar.
+Cero una vez elegido Salir en su menú de la barra de iconos. Distinto de cero
+cuando se rechazó el canal de ventanas, el buzón de eventos o la sesión de
+escritorio; el motivo se indica en el flujo de error estándar.

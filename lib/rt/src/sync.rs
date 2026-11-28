@@ -429,6 +429,17 @@ impl WorkerWake {
     }
 }
 
+/// The pipe goes with the wake, so a program that makes workers as it runs
+/// holds no descriptor for one it has let go; the kernel takes a closed read
+/// end out of every wait-set watching it.
+impl Drop for WorkerWake {
+    fn drop(&mut self) {
+        for fd in [self.read.take(), self.write.take()].into_iter().flatten() {
+            let _ = crate::fs_close(fd);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

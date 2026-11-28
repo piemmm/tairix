@@ -56,8 +56,8 @@ fn click(tasks: &mut Tasks, at: Point) -> Option<Command> {
 
 fn centre(rect: Rect) -> Point {
     Point::new(
-        rect.origin.x + at(rect.width / 2),
-        rect.origin.y + at(rect.height / 2),
+        rect.origin.x + to_i32(rect.width / 2),
+        rect.origin.y + to_i32(rect.height / 2),
     )
 }
 
@@ -69,7 +69,7 @@ fn placed(tasks: &Tasks, act: Act) -> Rect {
         .iter()
         .position(|(was, _)| *was == act)
         .unwrap();
-    layout.button(index, &tasks.buttons, Scale::ONE, themes.active())
+    layout.placed(&tasks.buttons, Scale::ONE, themes.active())[index]
 }
 
 fn row(tasks: &Tasks, row: usize) -> Rect {
@@ -87,6 +87,43 @@ fn press(tasks: &mut Tasks, act: Act) -> Option<Command> {
 fn choose(tasks: &mut Tasks, shown: usize) {
     let at = centre(row(tasks, shown));
     click(tasks, at);
+}
+
+#[test]
+fn a_guest_s_text_is_spelt_in_risc_os_latin_1() {
+    assert_eq!(
+        shown(b"\x8C \x80 \x90\x91"),
+        "\u{2026} \u{20AC} \u{2018}\u{2019}"
+    );
+    assert_eq!(
+        shown(b"a\x83b"),
+        "a\u{FFFD}b",
+        "a byte RISC OS leaves undefined"
+    );
+}
+
+#[test]
+fn a_task_s_memory_owes_its_row_alone() {
+    let themes = ThemeRegistry::with_builtins();
+    let theme = themes.active();
+    let mut tasks = Tasks::new(Kind::Shared, 1 << 20, true);
+    tasks.launched(task(1, "Run A"));
+    tasks.launched(task(2, "Run B"));
+    let (width, height) = tasks.extent(Scale::ONE, theme);
+    let mut surface = Surface::new(width, height).unwrap();
+    let mut damage = Region::new();
+    damage.add(Rect::new(0, 0, width, height));
+    tasks.render(&mut surface, Scale::ONE, theme, &mut damage);
+    let mark = Color::rgb(1, 2, 3);
+    surface.fill_rect(0, 0, width, height, mark);
+    tasks.own(2, 64 << 10, 0);
+    assert!(tasks.owes());
+    let mut damage = Region::new();
+    tasks.render(&mut surface, Scale::ONE, theme, &mut damage);
+    assert_eq!(damage.rects(), &[row(&tasks, 1)], "its row, not the window");
+    let (_, header) = surface.row_span(0, 0, 1).unwrap();
+    assert_eq!(header[0], mark.premultiply(), "the rest is not drawn again");
+    assert!(!tasks.owes());
 }
 
 #[test]

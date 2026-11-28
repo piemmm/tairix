@@ -155,10 +155,10 @@ pub(crate) fn decode(identifier: &[u8]) -> Option<Name> {
             name.len
         };
         name.push('#');
-        let digest = crc16(identifier);
-        for shift in (0..4).rev() {
-            let digit = char::from_digit(u32::from(digest >> (shift * 4)) & 0xF, 16).unwrap_or('0');
-            name.push(digit.to_ascii_uppercase());
+        let mut digest = [0u8; TRANSLATION_SUFFIX - 1];
+        tairix_digits::hex::fill_upper(&mut digest, u64::from(crc16(identifier)));
+        for digit in digest {
+            name.push(char::from(digit));
         }
     }
     Some(name)
@@ -231,5 +231,14 @@ mod tests {
             "cut on a character"
         );
         assert_eq!(decode(&long).expect("decodes").as_bytes(), cut.as_bytes());
+    }
+
+    #[test]
+    fn a_translation_ends_in_its_identifiers_crc_as_four_capital_hex_digits() {
+        assert_eq!(decode(&[8, b'/']).expect("decodes").as_bytes(), b"_#5C24");
+        assert_eq!(
+            decode(&[8, b'/', 0xF5]).expect("decodes").as_bytes(),
+            "_\u{f5}#00C3".as_bytes()
+        );
     }
 }

@@ -31,6 +31,7 @@ use tairix_abi::fs::ROOT_VIEW;
 use tairix_abi::volume::{validate_volume_name, VOLUME_NAME_MAX};
 use tairix_path::RESOLVER_NAMES;
 use tairix_resref::KnownNamespace;
+use tairix_util::fmt::format_u64;
 
 /// A catalog name: a short ASCII string in the volume-name grammar, held
 /// inline, so the policy allocates nothing.
@@ -126,18 +127,9 @@ pub fn chosen(name: &[u8]) -> bool {
 #[must_use]
 pub fn twin(name: &[u8], ordinal: u8) -> Option<VolumeName> {
     validate_volume_name(name).ok()?;
-    let mut digits = [0u8; 3];
-    let mut start = digits.len();
-    let mut left = ordinal;
-    loop {
-        start -= 1;
-        digits[start] = b'0' + left % 10;
-        left /= 10;
-        if left == 0 {
-            break;
-        }
-    }
-    Some(suffixed(word(name), &digits[start..]))
+    let mut digits = [0; 20];
+    let ordinal = format_u64(u64::from(ordinal), &mut digits);
+    Some(suffixed(word(name), ordinal.as_bytes()))
 }
 
 /// `label` in kebab case, or `None` when no ASCII letter or digit survives.
@@ -361,6 +353,7 @@ mod tests {
         assert_eq!(named(b"usb_25cm", 16), Some(b"usb_25cm_16".to_vec()));
         assert_eq!(named(b"disk_2", 2), Some(b"disk_2_2".to_vec()));
         assert_eq!(named(b"x", u8::MAX), Some(b"x_255".to_vec()));
+        assert_eq!(named(b"x", 0), Some(b"x_0".to_vec()));
         let long = [b'a'; VOLUME_NAME_MAX];
         let mut cut = long[..VOLUME_NAME_MAX - 2].to_vec();
         cut.extend_from_slice(b"_2");

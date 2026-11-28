@@ -1599,3 +1599,120 @@ fn a_text_cursor_is_drawn_over_the_screen_it_marks() {
     let cursor = seen.iter().position(|s| *s == Seen::Cursor(1, true));
     assert!(screen.is_some() && screen < cursor, "{seen:?}");
 }
+
+/// An absolute program that turns a pointer on in mode 1, waits half a second,
+/// changes to mode 0, which turns it off, and waits again.
+fn pointer_mode_program() -> Vec<u8> {
+    assembled(
+        &[
+            0xEF00_0116, // SWI OS_WriteI+22
+            0xEF00_0101, // SWI OS_WriteI+1: mode 1
+            0xE3A0_0015, // MOV R0, #21
+            0xE28F_10EC, // ADR R1, the block at &8100
+            0xEF02_0007, // SWI XOS_Word: shape 1 defined
+            0xE3A0_006A, // MOV R0, #106
+            0xE3A0_1001, // MOV R1, #1
+            0xEF02_0006, // SWI XOS_Byte: shape 1 shown
+            0xE3A0_0081, // MOV R0, #129
+            0xE3A0_1032, // MOV R1, #50
+            0xE3A0_2000, // MOV R2, #0
+            0xEF02_0006, // SWI XOS_Byte
+            0xEF00_0116, // SWI OS_WriteI+22
+            0xEF00_0100, // SWI OS_WriteI+0: mode 0
+            0xE3A0_0081, // MOV R0, #129
+            0xE3A0_1032, // MOV R1, #50
+            0xE3A0_2000, // MOV R2, #0
+            0xEF02_0006, // SWI XOS_Byte
+            0xEF00_0011, // SWI OS_Exit
+        ],
+        &[(0x100, &[0, 1, 1, 1, 0, 0, 0x0A, 0x81, 0, 0, 0x55])],
+    )
+}
+
+#[test]
+fn a_mode_change_that_turns_the_pointer_off_is_told() {
+    let tree = Tree::new()
+        .dir("/disc")
+        .file("/disc/modes,ff8", &pointer_mode_program());
+    let (end, seen) = session(
+        &launch(b"Run HostFS::Disc.$.modes"),
+        b"",
+        Some(&tree),
+        nothing,
+    );
+    assert_eq!(end, End::Closed);
+    let pointers = of(&seen, |s| match *s {
+        Seen::Pointer(1, shown) => Some(shown),
+        _ => None,
+    });
+    assert!(pointers.contains(&true), "the pointer shown: {seen:?}");
+    assert_eq!(pointers.last(), Some(&false), "then gone: {seen:?}");
+}
+
+/// An absolute program that changes to mode 1, waits half a second, makes the
+/// border red and waits again.
+fn border_program() -> Vec<u8> {
+    assembled(
+        &[
+            0xEF00_0116, // SWI OS_WriteI+22
+            0xEF00_0101, // SWI OS_WriteI+1: mode 1
+            0xE3A0_0081, // MOV R0, #129
+            0xE3A0_1032, // MOV R1, #50
+            0xE3A0_2000, // MOV R2, #0
+            0xEF02_0006, // SWI XOS_Byte
+            0xEF00_0113, // SWI OS_WriteI+19
+            0xEF00_0100, // SWI OS_WriteI+0
+            0xEF00_0118, // SWI OS_WriteI+24: the border
+            0xEF00_01FF, // SWI OS_WriteI+255: red
+            0xEF00_0100, // SWI OS_WriteI+0
+            0xEF00_0100, // SWI OS_WriteI+0
+            0xE3A0_0081, // MOV R0, #129
+            0xE3A0_1032, // MOV R1, #50
+            0xE3A0_2000, // MOV R2, #0
+            0xEF02_0006, // SWI XOS_Byte
+            0xEF00_0011, // SWI OS_Exit
+        ],
+        &[],
+    )
+}
+
+#[test]
+fn a_border_change_tells_the_screen_again_and_sends_no_line_again() {
+    let tree = Tree::new()
+        .dir("/disc")
+        .file("/disc/border,ff8", &border_program());
+    let (end, seen) = session(
+        &launch(b"Run HostFS::Disc.$.border"),
+        b"",
+        Some(&tree),
+        nothing,
+    );
+    assert_eq!(end, End::Closed);
+    let red = seen
+        .iter()
+        .position(|s| matches!(s, Seen::Screen(1, screen) if screen.border == 0xFF_0000));
+    let Some(red) = red else {
+        panic!("the border told: {seen:?}");
+    };
+    assert!(
+        !seen[red..].iter().any(|s| matches!(s, Seen::Damage(1, ..))),
+        "no line sent again: {seen:?}"
+    );
+}
+
+/// A program that selects a pointer shape no program defined shows no pointer,
+/// and the session goes on: an empty shape is never sent for the front end to
+/// refuse.
+#[test]
+fn a_pointer_shape_no_program_defined_shows_nothing_and_ends_nothing() {
+    let (_, seen) = session(&launch(b"FX 106,2"), b"", None, nothing);
+    assert_eq!(
+        seen.last(),
+        Some(&Seen::Ended(1, "exit 0".into())),
+        "{seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|s| matches!(s, Seen::Pointer(_, true))),
+        "{seen:?}"
+    );
+}

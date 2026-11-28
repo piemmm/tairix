@@ -12,6 +12,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# The hex digits a key set's keys are written in.
+tairix-digits = { path = "../../lib/digits", version = "=0.0.0" }
 # The `key value` line grammar, the hex codec and the erased buffers the
 # seeds are held in.
 tairix-util = { path = "../../lib/util", version = "=0.0.0" }

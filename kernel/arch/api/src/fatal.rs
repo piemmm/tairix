@@ -445,14 +445,9 @@ pub const HEX_WORD_LEN: usize = 18;
 /// or an address in, so a column of them stays aligned.
 #[must_use]
 pub fn format_hex_word(value: u64, buf: &mut [u8; HEX_WORD_LEN]) -> &str {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     buf[0] = b'0';
     buf[1] = b'x';
-    let mut rest = value;
-    for slot in buf[2..].iter_mut().rev() {
-        *slot = DIGITS[(rest & 0xf) as usize];
-        rest >>= 4;
-    }
+    tairix_digits::hex::fill(&mut buf[2..], value);
     core::str::from_utf8(&buf[..]).unwrap_or("0x")
 }
 

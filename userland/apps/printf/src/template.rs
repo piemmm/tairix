@@ -11,6 +11,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use tairix_digits::{decimal, hex, octal};
 use tairix_util::cfloat::{FloatConversion, FloatDirective};
 use tairix_util::quote::{quote, quote_if_needed};
 
@@ -450,19 +451,22 @@ struct Int {
 /// `0` flag; `-` defeats it too).
 fn push_integer(out: &mut dyn Sink, d: &Directive, value: Int) {
     let mut digits = [0_u8; 64];
-    let mut len = 0_usize;
-    let mut rest = value.magnitude;
-    while rest > 0 {
-        // A base-8/10/16 digit is below 16: the cast is lossless.
-        #[allow(clippy::cast_possible_truncation)]
-        let digit = (rest % value.base) as u8;
-        digits[63 - len] = match digit {
-            0..=9 => b'0' + digit,
-            hex if value.uppercase => b'A' + (hex - 10),
-            hex => b'a' + (hex - 10),
-        };
-        len += 1;
-        rest /= value.base;
+    let magnitude = value.magnitude;
+    let len = if magnitude == 0 {
+        0
+    } else {
+        match value.base {
+            8 => octal::significant(magnitude),
+            16 => hex::significant(magnitude),
+            _ => decimal::significant(magnitude),
+        }
+    };
+    let spelt = &mut digits[64 - len..];
+    match value.base {
+        8 => octal::fill(spelt, magnitude),
+        16 if value.uppercase => hex::fill_upper(spelt, magnitude),
+        16 => hex::fill(spelt, magnitude),
+        _ => decimal::fill(spelt, magnitude),
     }
     // The precision is the minimum digit count; zero with precision
     // zero prints no digits at all.
@@ -789,6 +793,14 @@ mod tests {
         assert_eq!(
             output("%d|", &["9223372036854775807"]),
             "9223372036854775807|"
+        );
+        assert_eq!(
+            output("%d|", &["-9223372036854775808"]),
+            "-9223372036854775808|"
+        );
+        assert_eq!(
+            output("%o %x %X|", &["-1", "-1", "-1"]),
+            "1777777777777777777777 ffffffffffffffff FFFFFFFFFFFFFFFF|"
         );
     }
 

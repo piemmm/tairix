@@ -426,12 +426,11 @@ fn a_name_risc_os_cannot_hold_is_refused_delivery() {
 
 #[test]
 fn a_number_is_spelt_and_read_in_plain_decimal() {
-    let mut spelt = Vec::new();
+    let mut text = [0; super::DIGITS_MOST];
     for number in [0, 7, 10, 12_345, usize::MAX] {
-        spelt.clear();
-        super::push_decimal(&mut spelt, number);
-        assert_eq!(spelt, alloc::format!("{number}").into_bytes());
-        assert_eq!(super::parse_decimal(&spelt), Some(number));
+        let spelt = tairix_util::fmt::format_u64(number as u64, &mut text);
+        assert_eq!(spelt, alloc::format!("{number}"));
+        assert_eq!(super::parse_decimal(spelt.as_bytes()), Some(number));
     }
     for bad in [&b""[..], b"01", b"1a", b"-1", b"184467440737095516150"] {
         assert_eq!(super::parse_decimal(bad), None, "{bad:?}");

@@ -398,6 +398,13 @@ fn packed_decimal_stores_and_loads_back_and_refuses_nineteen_digits() {
     assert_eq!(bytes, [0x89, 0x67, 0x45, 0x23, 0x01, 0, 0, 0, 0, 0x80]);
     run_memory(&mut regs, 7, 4, &bytes);
     assert_eq!(st(&regs, 0), real(-123_456_789.0));
+    let mut regs = with(&[Extended::from_int(999_999_999_999_999_999)]);
+    let done = execute(Insn::Store(Format::Bcd, true), &mut regs, &[], Some(0));
+    assert_eq!(
+        done.store.unwrap().data().to_vec(),
+        [0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0],
+        "eighteen nines fill every digit byte"
+    );
     let mut regs = with(&[real(1e18)]);
     let done = execute(Insn::Store(Format::Bcd, true), &mut regs, &[], Some(0));
     assert_eq!(

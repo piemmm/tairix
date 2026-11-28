@@ -116,6 +116,19 @@ fn a_notice_takes_the_line_above_the_keys() {
     assert_eq!(rows(&window)[14], " outro.au was not played");
 }
 
+/// Past stereo, each meter is labelled with its channel's number.
+#[test]
+fn past_stereo_each_meter_carries_its_channels_number() {
+    let mut status = playing();
+    status.peaks.1 = 3;
+    let window = draw(&files(), &status, None, Size::new(16, 80));
+    let rows = rows(&window);
+    assert!(
+        rows[4].contains(" 1[#") && rows[4].contains(" 2[ ") && rows[4].contains(" 3[ "),
+        "{rows:?}"
+    );
+}
+
 /// A terminal narrower than the bars, or shorter than the list, is drawn
 /// what fits rather than refused.
 #[test]

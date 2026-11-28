@@ -40,6 +40,10 @@ primäre, die sekundäre und die mittlere Taste. Sobald ein Programm die Maus
 selbst bewegt, fängt ein Klick die Maus für es ein, und ein einzelnes Antippen
 der Meta-Taste gibt sie frei.
 
+Das Schließen aller Fenster lässt TAIRiX Bridge in der Symbolleiste: Ein Klick
+darauf öffnet das Fenster der gemeinsamen Sitzung wieder, und Beenden in
+seinem Menü beendet jede Sitzung und die Anwendung.
+
 Einstellungen wählt die Reihenfolge der Tasten, den Speicher, den jede Sitzung
 nehmen darf, ob jedes Programm isoliert wird, und wie Bildschirme skaliert
 werden. Der Arbeitsprozess einer Sitzung besitzt keine Befugnisse: Die Dateien,
@@ -53,6 +57,6 @@ der versagt, beendet seine Sitzung; der Grund steht im Fenster der Sitzung.
 
 ## EXIT STATUS
 
-Null, sobald das Fenster der letzten Sitzung geschlossen ist. Ungleich null,
-wenn der Fensterkanal, das Ereignispostfach oder die Desktop-Sitzung verweigert
-wurde; der Grund wird auf dem Standardfehlerstrom genannt.
+Null, sobald Beenden in seinem Menü in der Symbolleiste gewählt wurde. Ungleich
+null, wenn der Fensterkanal, das Ereignispostfach oder die Desktop-Sitzung
+verweigert wurde; der Grund wird auf dem Standardfehlerstrom genannt.

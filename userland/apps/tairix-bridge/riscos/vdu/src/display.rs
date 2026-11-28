@@ -1,8 +1,10 @@
 //! What a front end shows of a session's screen: the bank on display and
 //! its geometry, its pixels as colours through the palette in its flash
 //! state now and what that palette is, the lines written since last asked,
-//! and the text cursor and pointer to draw over it. The cursor is drawn over the screen rather than
-//! into its memory, so a program reading its screen never finds it there.
+//! the text cursor and pointer to draw over it and whether the hourglass
+//! shows, and the bounds of what it is given. The cursor is drawn over the
+//! screen rather than into its memory, so a program reading its screen never
+//! finds it there.
 
 use alloc::vec::Vec;
 
@@ -21,6 +23,10 @@ use crate::state::read;
 pub const POINTER_WIDTH_MOST: u32 = MOST_WIDTH as u32 * PIXELS_PER_BYTE;
 /// The most lines down it is.
 pub const POINTER_HEIGHT_MOST: u32 = MOST_HEIGHT as u32;
+/// The colours its pixels may be past nought, which is clear.
+pub const POINTER_COLOURS: u8 = 3;
+/// The largest eigen factor a screen on display has, across or up.
+pub const EIG_MOST: u32 = crate::mode::MOST_EIG;
 
 /// The screen on display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +93,7 @@ pub struct PointerView {
     /// Its pixels down.
     pub height: u32,
     /// Its colours 1 to 3, as `&RRGGBB`.
-    pub colours: [u32; 3],
+    pub colours: [u32; POINTER_COLOURS as usize],
     /// The screen pixel its active point is at, from the screen's top left.
     pub at: (i32, i32),
     /// Its active point within it.
@@ -265,9 +271,11 @@ pub fn cursor(os: &mut Os<'_>) -> Option<Cursor> {
     .flatten()
 }
 
-/// The pointer, where a shape is selected, its pixels in `pixels` a row at
-/// a time, each a colour 0 to 3, nought clear: a showing hourglass's frame
-/// where it is the hourglass's shape that is selected.
+/// The pointer, where a shape is selected and has been given pixels, its
+/// pixels in `pixels` a row at a time, each a colour 0 to 3, nought clear: a
+/// showing hourglass's frame where it is the hourglass's shape that is
+/// selected. A shape no program has defined is no pointer, as RISC OS draws
+/// none for it.
 ///
 /// # Errors
 ///
@@ -288,6 +296,7 @@ pub fn pointer(os: &mut Os<'_>, pixels: &mut Vec<u8>) -> Result<Option<PointerVi
                 .selected
                 .checked_sub(1)
                 .and_then(|n| p.shapes.get(usize::from(n)))
+                .filter(|shape| shape.width > 0 && shape.height > 0)
             else {
                 return Ok(None);
             };

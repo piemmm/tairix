@@ -516,6 +516,23 @@ mod tests {
     }
 
     #[test]
+    fn numbers_write_from_zero_to_the_widest() {
+        let mut out = VecReport::default();
+        let mut screen = Screen::new(&mut out, Geometry::DEFAULT, true);
+        screen.write_u64(0);
+        screen.write_str(" ");
+        screen.write_u64(u64::MAX);
+        screen.write_str(" ");
+        screen.write_hex(0);
+        screen.write_str(" ");
+        screen.write_hex(u64::MAX);
+        assert_eq!(
+            out.bytes(),
+            b"0 18446744073709551615 0x0 0xffffffffffffffff"
+        );
+    }
+
+    #[test]
     fn report_sink_flushes_across_the_chunk_boundary() {
         // Feed more bytes than one chunk holds: every byte reaches the report
         // exactly once, in order, with no overflow.

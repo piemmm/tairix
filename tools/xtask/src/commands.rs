@@ -3191,7 +3191,7 @@ mod tests {
             config
                 .interface(image_drivers::PLATFORM_VIRT_ALIAS)
                 .and_then(|i| i.match_mac)
-                .map(|m| m.render()),
+                .map(|m| m.to_string()),
             Some(mac.to_string()),
             "the interface the guest configures must be the device the \
              session creates"

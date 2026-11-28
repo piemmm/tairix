@@ -106,11 +106,11 @@ an application's own documents folder, the reference harness);
 | RO27.5 | Containment: a frame that fails validation, a crash or a memory overrun ends the session, reported with the contexts that were running | done |
 | RO28.1 | The bundle: the `app` crate, which the bundle walk finds below up to four grouping folders; `Run` as the front end and as the session worker; `AppInfo` with the capabilities this item uses; the icon, Help in every required locale, the `RISCOS` event range | done |
 | RO28.2 | A session's start carried to its worker whole — the guest's RAM, the next slot, the real time, the zone, the keyboard, the desktop font, the pressure band — with the memory policy dividing one ceiling between the guest and the worker; the zone store delegated to any application and the desktop's own zone published | done |
-| RO28.3 | The relays: HostFS's roots served on the front end's file worker, the documents folder asked for on the session window, `Transfer`'s deliveries and the read cache's seed; glyph requests carried to the font service on a worker of their own; the boot sequence run as the session's first context | done |
+| RO28.3 | The relays: HostFS's roots served on a worker of each session's own, the documents folder asked for on the session window, `Transfer`'s deliveries and the read cache's seed; glyph requests carried to the font service on a worker of their own; the boot sequence run as the session's first context | done |
 | RO28.4 | Single-tasking screens: a window for each context's screen, its picture scaled by the desktop at the mode's pixel aspect, sharp or smooth; the text cursor and the pointer drawn over it; Full Screen; pause and Reset | done |
 | RO28.5 | Input: the raw keyboard by RISC OS low-level key number, the buttons in either order, the pointer seamless until the guest sets it and locked after, input held within its credit | done |
 | RO28.6 | Settings in the application's own store, edited in a form of their own: the button order, the memory ceiling, always-isolate, the screens' scaling | done |
-| RO28.7 | The session window and the sessions: the Task Manager's view of each context's slot and the shared areas, quitting and pausing; launches from the picker, drops and opened documents, each in the shared or an isolated session as its provenance says; a session's end told with why and its contexts; the desktop font kept current | done |
+| RO28.7 | The session window and the sessions: the Task Manager's view of each context's slot and the shared areas, quitting and pausing; launches from the picker, drops and opened documents, each in the shared or an isolated session as its provenance says; a session's end told with why and its contexts; the desktop font kept current; the icon-bar slot, which outlives every window until its Quit | done |
 | RO61 | Hourglass, whole: its SWIs and the pointer it shows, bridged as the desktop's busy cursor | done |
 | RO29 | Sound: SoundDMA, SoundChannels, SoundScheduler, SharedSound, the voices, `audio-v1` | planned |
 | RO30 | The debugger: SWI and service trace, breakpoints and watches, stepping, the listing, the Debugger module | planned |
@@ -1014,8 +1014,9 @@ is fuzzed.
   OS's: not found, locked, access violation, disc full, write-protected.
 - **Transport.**
   - **Requests.** Bytes cross as bounded relay requests on handles the front
-    end minted over the grants. The front end serves them on its file worker,
-    never its window loop.
+    end minted over the grants. The front end serves them on a worker of the
+    session's own, never its window loop, so one session's slow filesystem
+    holds up no other's.
   - **The read cache.** The worker keeps a `lib/reclaim` read cache under a
     seed the front end draws.
   - **Writes and ensure.** A write is answered once the front end has written
@@ -2146,8 +2147,12 @@ it (`front::Front`, §15.1).
 - **The session's side** (`session/src/host.rs`) drives one worker over
   its `SandboxSession`: it sends what the front end asks only where `Front`
   lets it, believes every event through `Front`, copies each damage record
-  out of the ring into its own memory and gives the ring back at once, and
-  holds input past a context's credit in order, motion run together.
+  out of the ring into its own memory and gives the ring's space back once
+  the command saying so is queued, and holds input past a context's credit
+  in the emulators' shared input queue (`lib/machines::input`), motion run
+  together. A later band or desktop font not yet told is replaced by the
+  next, so a worker that reads no commands spends its ring and is contained
+  without growing anything on this side.
 - **Starting a session (RO28.2).** The first command is `Begin`, once: the
   guest's RAM, the decoded pages each processor keeps, the next slot every
   launch is given, the real time, the zone, the keyboard, the desktop font
@@ -2161,22 +2166,28 @@ it (`front::Front`, §15.1).
     (`WorkerMemory::Machine`). The next slot is an eighth of the guest's RAM,
     no less than 640 KiB and no more than a 26-bit slot holds, since a slot's
     pages are committed when it is given; RO39's Task Manager makes it the
-    user's to set.
+    user's to set. The front end's copies of a session's screens are
+    charged to a quarter of the ceiling; a screen that does not fit is not
+    shown, and the session window says so.
   - **The zone** is the one the desktop's clocks read, which the `Desktop`
     notice carries beside the machine's. The front end takes the store
     through `TakeZoneStore`, which the desktop answers any application (the
     store is public and read-only), reads it on its file worker, and hands
     the worker the store and the zone's name; the worker holds them for its
-    life. Where the desktop has no store the session reads UTC.
+    life. Where the desktop has no store, or it cannot be read, the session
+    reads UTC and the front end says why.
   - **The keyboard** is the RISC OS keyboard laid out as the host's keys are:
     TAIRiX's seat types the US layout, so the session's configured keyboard
     is the USA's.
 - **The relays (RO28.3).**
-  - **Files.** Each session's HostFS server runs on the front end's file
-    worker over its grants: the shared session's own disc, the documents
-    folder, asked for on the session window before the worker is started;
-    `Transfer`, holding each file a launch delivers; the read cache's seed
-    from the front end's CSPRNG.
+  - **Files.** Each session's HostFS server runs on a worker of the
+    session's own, its wake on the loop's wait-set under the session's token,
+    over its grants: the shared session's own disc, the documents folder,
+    asked for on the session window before the worker is started; `Transfer`,
+    holding each file a launch delivers, those delivered before the session
+    started kept for its worker; the read cache's seed from the front end's
+    CSPRNG. At the session's end the worker lets the server go after what it
+    was asked before, and only then leaves the wait-set and stops.
   - **Glyphs.** A glyph request is held to the one request the Font Manager
     makes, `FontRequest::Outlines`, and carried unchanged to the font service
     on a worker of its own; the font service's reply goes back as it came.
@@ -2229,7 +2240,9 @@ it (`front::Front`, §15.1).
     stderr and recorded, with why and the command lines of its contexts. The
     shared session lives while its window is open; an isolated one ends with
     its last task, its window closing with it unless it ended for a reason to
-    tell. The application ends with its last session's window.
+    tell. Closing every window leaves the application on the icon bar,
+    whose click opens the shared session's window again; only the slot's
+    *Quit* ends it (`plans/APPS.md` §10.2).
   - **The desktop font.** A session's desktop font is the desktop notice's
     text: its family, and its size in sixteenths of a point through the
     family's line box. A change of the desktop's text is carried to every

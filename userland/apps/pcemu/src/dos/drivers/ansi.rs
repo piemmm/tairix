@@ -646,23 +646,10 @@ fn mode(d: &mut Driver<'_, '_>, set: bool) -> bool {
 
 /// `6n`: the cursor's place queued for input, as `ESC[row;columnR`.
 fn report(d: &mut Driver<'_, '_>, here: Cursor) {
-    let digits = |n: u8| [b'0' + n / 10 % 10, b'0' + n % 10];
-    let [row_tens, row_units] = digits(here.row + 1);
-    let [column_tens, column_units] = digits(here.column + 1);
-    queue(
-        d,
-        &[
-            ESC,
-            b'[',
-            row_tens,
-            row_units,
-            b';',
-            column_tens,
-            column_units,
-            b'R',
-            b'\r',
-        ],
-    );
+    let mut reply = [ESC, b'[', 0, 0, b';', 0, 0, b'R', b'\r'];
+    tairix_digits::decimal::fill(&mut reply[2..4], u64::from(here.row + 1));
+    tairix_digits::decimal::fill(&mut reply[5..7], u64::from(here.column + 1));
+    queue(d, &reply);
 }
 
 /// Queues `bytes` for the next reads, after what is queued already; what

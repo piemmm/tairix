@@ -3,18 +3,15 @@
 //! and the zone the desktop's clocks read, where its store holds it.
 
 use tairix_abi::time::Time64;
-use tairix_riscos_kernel::os::UNIX_EPOCH;
+use tairix_riscos_kernel::os::{CENTISECOND_NS, UNIX_EPOCH};
 use tairix_riscos_session::protocol::Zoned;
-
-/// Nanoseconds in a centisecond.
-const CENTISECOND_NS: u32 = 10_000_000;
 
 /// `time` as RISC OS reads the real time: centiseconds since 1900, UTC;
 /// held to nought for a time before 1900.
 #[must_use]
 pub fn real_time(time: Time64) -> u64 {
     let centiseconds = i128::from(time.secs()) * 100
-        + i128::from(time.subsec_nanos() / CENTISECOND_NS)
+        + i128::from(u64::from(time.subsec_nanos()) / CENTISECOND_NS)
         + i128::from(UNIX_EPOCH);
     u64::try_from(centiseconds.max(0)).unwrap_or(u64::MAX)
 }

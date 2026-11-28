@@ -274,18 +274,19 @@ fn readout(surface: &mut Surface, area: Rect, value: i64, skin: &Skin) {
     let slots = 4_u32;
     let gap = (inner.width / (slots * 6)).max(1);
     let slot_width = (inner.width.saturating_sub(gap * (slots - 1))) / slots;
-    let magnitude = u32::try_from(value.unsigned_abs().min(999)).unwrap_or(999);
+    let mut places = [0; 3];
+    tairix_digits::decimal::fill(&mut places, value.unsigned_abs().min(999));
+    let [hundreds, tens, units] = places.map(|place| Glyph::Digit(place - b'0'));
     let digits = [
         if value < 0 {
             Glyph::Minus
         } else {
             Glyph::Blank
         },
-        Glyph::Digit(u8::try_from(magnitude / 100 % 10).unwrap_or(0)),
-        Glyph::Digit(u8::try_from(magnitude / 10 % 10).unwrap_or(0)),
-        Glyph::Digit(u8::try_from(magnitude % 10).unwrap_or(0)),
+        hundreds,
+        tens,
+        units,
     ];
-    debug_assert!(magnitude <= 999, "the readout holds three digits");
     for (index, glyph) in digits.into_iter().enumerate() {
         let step =
             i32::try_from(u32::try_from(index).unwrap_or(0) * (slot_width + gap)).unwrap_or(0);
@@ -568,7 +569,7 @@ fn opened(surface: &mut Surface, rect: Rect, adjacent: u8, skin: &Skin, font: Bi
     let Some(&colour) = skin.numbers.get(index) else {
         return;
     };
-    let digit = [b'0' + adjacent.min(9)];
+    let digit = [tairix_digits::decimal::digit(adjacent.min(9))];
     let Ok(text) = core::str::from_utf8(&digit) else {
         return;
     };

@@ -18,6 +18,8 @@ tairix-abi = { path = "../abi", version = "=0.0.0" }
 # The neighbour cache's index: one map holding both the address lookup and
 # the recency order eviction takes, so neither costs a scan of the table.
 tairix-collections = { path = "../collections", version = "=0.0.0" }
+# The digits a reverse-lookup name and a renamed label are spelt in.
+tairix-digits = { path = "../digits", version = "=0.0.0" }
 # The workspace's two hashes: the keyed one the bond's transmit flow hash is
 # taken with (a remote peer chooses the tuple), and the fast unkeyed one the
 # address-set revision counter folds with.
@@ -27,6 +29,8 @@ tairix-hash = { path = "../hash", version = "=0.0.0" }
 # type bitmap is, and the intrusive lists the record cache's recency and
 # per-source chains thread through its slots.
 tairix-inline = { path = "../inline", version = "=0.0.0" }
+# The one UUID text, which WS-Discovery's message ids are written and read in.
+tairix-util = { path = "../util", version = "=0.0.0" }
 # The one rule for which characters hide or reorder text, so a label a peer
 # chose is escaped exactly as every other display escapes text from elsewhere.
 tairix-visible = { path = "../visible", version = "=0.0.0" }

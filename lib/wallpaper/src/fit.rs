@@ -290,25 +290,9 @@ fn cover_crop(src_w: u32, src_h: u32, screen_w: u32, screen_h: u32) -> Rect {
 /// centred on `screen`, the whole source visible, scaled by whichever of
 /// the two candidate scales is the tighter (smaller) constraint.
 fn contain_rect(src_w: u32, src_h: u32, screen_w: u32, screen_h: u32) -> Rect {
-    let (dst_w, dst_h) = match source_is_relatively_wider(src_w, src_h, screen_w, screen_h) {
-        core::cmp::Ordering::Greater => {
-            // Width is the tighter constraint: full screen width, scaled height.
-            let dst_h = clamp_dimension(
-                u64::from(src_h) * u64::from(screen_w) / u64::from(src_w),
-                screen_h,
-            );
-            (screen_w, dst_h)
-        }
-        core::cmp::Ordering::Less => {
-            // Height is the tighter constraint: full screen height, scaled width.
-            let dst_w = clamp_dimension(
-                u64::from(src_w) * u64::from(screen_h) / u64::from(src_h),
-                screen_w,
-            );
-            (dst_w, screen_h)
-        }
-        core::cmp::Ordering::Equal => (screen_w, screen_h),
-    };
+    // A side rounding down to nothing at an extreme aspect is held to a pixel.
+    let (dst_w, dst_h) = tairix_geometry::contained(screen_w, screen_h, (src_w, src_h))
+        .map_or((screen_w, screen_h), |(w, h)| (w.max(1), h.max(1)));
     Rect::new(
         centring_offset(dst_w, screen_w),
         centring_offset(dst_h, screen_h),

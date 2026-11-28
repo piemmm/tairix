@@ -1,17 +1,21 @@
-//! The file worker: every session's HostFS served over its grants, each
-//! session's worker started, the documents folder, the zone store and the
-//! files handed over redeemed. Each waits on the filesystem, the sysinfo
-//! service or a spawn, so none runs on the window loop.
+//! The file worker: each session's worker started, the documents folder, the
+//! zone store and the files handed over redeemed. Each waits on the
+//! filesystem, the sysinfo service or a spawn, so none runs on the window
+//! loop. A session's HostFS is served on a worker of its own (`hostfs`).
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
 use tairix_abi::origin::ProcId;
+use tairix_abi::zone::ZoneName;
 use tairix_abi::{Errno, LimitKind, RLIMIT_INFINITY, SPAWN_SELF};
-use tairix_collections::OrderedMap;
-use tairix_riscos_app::memory::Plan;
+use tairix_collections::shared::try_box;
+use tairix_riscos_app::begin;
+use tairix_riscos_app::memory::{Plan, Unplanned};
 use tairix_riscos_app::provenance::Volume;
 use tairix_riscos_filing::hostfs::server::{Given, Server};
 use tairix_riscos_session::protocol::ZONE_STORE_MOST;
@@ -27,26 +31,27 @@ use crate::front::SessionId;
 /// The file worker.
 pub type FileWorker = Worker<Held, Job, Done, JobQueue<Job, Done>>;
 
-/// The jobs waiting at once: a relay and a delivery for each of a few
-/// sessions, beside a start.
-pub const JOBS: usize = 32;
+/// The jobs waiting at once before the queue grows: a start and a file taken
+/// for each of a few sessions, beside the grants.
+pub const JOBS: usize = 8;
 
 /// The name the user's own disc has: the documents folder's.
 const OWN_DISC: &str = "RISC OS";
 
 /// What the worker keeps between jobs.
 pub struct Held {
-    servers: OrderedMap<SessionId, Server<Dir>>,
     /// The documents folder, until the shared session takes it.
     documents: Option<Dir>,
+    /// The zone store, once read and found sound.
+    zone: Option<Arc<Vec<u8>>>,
 }
 
 impl Held {
     /// Nothing held yet.
     pub const fn new() -> Self {
         Self {
-            servers: OrderedMap::new(),
             documents: None,
+            zone: None,
         }
     }
 }
@@ -71,6 +76,8 @@ pub struct Start {
     pub handed: Option<Handed>,
     /// The setting's memory ceiling.
     pub setting: Option<u64>,
+    /// The zone the desktop's clocks read.
+    pub zone: Option<ZoneName>,
 }
 
 /// A job.
@@ -89,15 +96,6 @@ pub enum Job {
     },
     /// A session started.
     Start(Start),
-    /// A HostFS request of `session`'s.
-    Relay {
-        /// Whose.
-        session: SessionId,
-        /// Its serial.
-        serial: u32,
-        /// The request.
-        request: Vec<u8>,
-    },
     /// A file granted as `handle` taken, with its name.
     Take {
         /// Its delegation.
@@ -117,19 +115,6 @@ pub enum Job {
         /// The session was asked for by the window's own command.
         shared: bool,
     },
-    /// `handed` delivered on `session`'s `Transfer`: the job holds it until
-    /// it is done.
-    Deliver {
-        /// Into which.
-        session: SessionId,
-        /// The file.
-        handed: Option<Handed>,
-    },
-    /// `session` ended: its server is let go.
-    Ended {
-        /// Which.
-        session: SessionId,
-    },
 }
 
 /// A started session.
@@ -140,30 +125,24 @@ pub struct Started {
     pub channel: RtSessionChannel,
     /// The line its first launch runs, where it was handed a file.
     pub line: Option<Vec<u8>>,
+    /// The zone it starts in, where the store holds it.
+    pub zone: Option<String>,
+    /// Its HostFS, for a worker of its own.
+    pub server: Box<Server<Dir>>,
 }
 
 /// What a job came to.
 pub enum Done {
     /// The documents folder's volume, or why it could not be taken.
     Documents(Result<Volume, String>),
-    /// The zone store's bytes, read and found sound, or none.
-    Zone(Option<Vec<u8>>),
+    /// The zone store's bytes, read and found sound, or why not.
+    Zone(Result<Arc<Vec<u8>>, String>),
     /// `session` started, or why not.
     Started {
         /// Which.
         session: SessionId,
         /// Its start.
         started: Result<Started, String>,
-    },
-    /// The reply to `session`'s relay `serial`, none where it could not be
-    /// carried.
-    Relayed {
-        /// Whose.
-        session: SessionId,
-        /// Its serial.
-        serial: u32,
-        /// The reply.
-        reply: Option<Vec<u8>>,
     },
     /// A file taken, and the volume it is on, or why not.
     Taken {
@@ -172,38 +151,20 @@ pub enum Done {
         /// The session was asked for by the window's own command.
         shared: bool,
     },
-    /// A file delivered into `session`: the line that runs it, or why not.
-    Delivered {
-        /// Into which.
-        session: SessionId,
-        /// The line.
-        line: Result<Vec<u8>, String>,
-    },
-    /// An ended session's server let go.
-    LetGo,
 }
 
 /// One job done.
 pub fn serve(held: &mut Held, job: &mut Job) -> Done {
     match job {
         Job::Documents { handle } => Done::Documents(documents(held, *handle)),
-        Job::Zone { handle, grantor } => Done::Zone(zone(*handle, *grantor)),
+        Job::Zone { handle, grantor } => {
+            let store = zone(*handle, *grantor).map(Arc::new);
+            held.zone = store.as_ref().ok().map(Arc::clone);
+            Done::Zone(store)
+        }
         Job::Start(start) => Done::Started {
             session: start.session,
             started: started(held, start),
-        },
-        Job::Relay {
-            session,
-            serial,
-            request,
-        } => Done::Relayed {
-            session: *session,
-            serial: *serial,
-            reply: held.servers.get_mut(session).map(|server| {
-                let mut reply = Vec::new();
-                server.serve(request, &mut reply);
-                reply
-            }),
         },
         Job::Take {
             handle,
@@ -224,31 +185,16 @@ pub fn serve(held: &mut Held, job: &mut Job) -> Done {
                 }),
             shared: *shared,
         },
-        Job::Deliver { session, handed } => Done::Delivered {
-            session: *session,
-            line: handed
-                .take()
-                .ok_or_else(|| String::from("nothing was handed over"))
-                .and_then(|handed| deliver(held, *session, handed)),
-        },
-        Job::Ended { session } => {
-            held.servers.remove(session);
-            Done::LetGo
-        }
     }
 }
 
 /// The line that runs the file `server` delivered as `handed`.
-fn run_line(server: &mut Server<Dir>, handed: Handed) -> Result<Vec<u8>, String> {
+pub fn run_line(server: &mut Server<Dir>, handed: Handed) -> Result<Vec<u8>, String> {
     let name = server
         .deliver(&handed.name, handed.file, handed.writable)
         .map_err(|refusal| format!("it could not be handed over ({refusal:?})"))?;
-    let mut line = Vec::new();
-    line.try_reserve_exact(RUN.len() + name.len())
-        .map_err(|_| String::from("there was no memory to hand it over"))?;
-    line.extend_from_slice(RUN);
-    line.extend_from_slice(&name);
-    Ok(line)
+    tairix_util::fallible::joined(&[RUN, &name])
+        .ok_or_else(|| String::from("there was no memory to hand it over"))
 }
 
 /// What a delivered file is run with.
@@ -269,11 +215,18 @@ fn documents(held: &mut Held, handle: u64) -> Result<Volume, String> {
     Ok(volume)
 }
 
-fn zone(handle: u64, grantor: ProcId) -> Option<Vec<u8>> {
-    let file = File::from_delegation_by(handle, grantor).ok()?;
-    let bytes = tairix_rt::read_fd_to_end(file.fd(), ZONE_STORE_MOST).ok()?;
-    tairix_tz::ZoneInfo::parse(&bytes).ok()?;
-    Some(bytes)
+fn zone(handle: u64, grantor: ProcId) -> Result<Vec<u8>, String> {
+    let file = File::from_delegation_by(handle, grantor)
+        .map_err(|err| format!("it could not be taken ({})", Errno::from_syscall(err)))?;
+    let bytes = tairix_rt::read_fd_to_end(file.fd(), ZONE_STORE_MOST)
+        .map_err(|err| format!("it could not be read ({})", Errno::from_syscall(err)))?;
+    if bytes.len() > ZONE_STORE_MOST {
+        return Err(format!(
+            "it is larger than the {ZONE_STORE_MOST} bytes a session's start carries"
+        ));
+    }
+    tairix_tz::ZoneInfo::parse(&bytes).map_err(|_| String::from("it is not a zone store"))?;
+    Ok(bytes)
 }
 
 fn take(handle: u64, name: String, writable: bool) -> Result<(Handed, Volume), String> {
@@ -290,14 +243,6 @@ fn take(handle: u64, name: String, writable: bool) -> Result<(Handed, Volume), S
     ))
 }
 
-fn deliver(held: &mut Held, session: SessionId, handed: Handed) -> Result<Vec<u8>, String> {
-    let server = held
-        .servers
-        .get_mut(&session)
-        .ok_or_else(|| String::from("its session has ended"))?;
-    run_line(server, handed)
-}
-
 /// The machine's usable RAM and the user's address-space limit, where known.
 fn bounds() -> (Option<u64>, Option<u64>) {
     let usable = tairix_procinfo::memory_total_bytes(&tairix_procinfo::IpcTransport).ok();
@@ -310,8 +255,15 @@ fn bounds() -> (Option<u64>, Option<u64>) {
 
 fn started(held: &mut Held, start: &mut Start) -> Result<Started, String> {
     let (usable, limit) = bounds();
-    let plan = Plan::of(usable, limit, start.setting)
-        .ok_or_else(|| String::from("there is too little memory for a RISC OS session"))?;
+    let plan = Plan::of(usable, limit, start.setting).map_err(|unplanned| {
+        String::from(match unplanned {
+            Unplanned::Unbounded => "the machine's memory could not be read",
+            Unplanned::TooSmall => "there is too little memory for a RISC OS session",
+        })
+    })?;
+    let store = held.zone.as_deref().map(Vec::as_slice);
+    let zone = begin::zone(store, start.zone.as_ref().map(ZoneName::as_str))
+        .map(|zoned| String::from(zoned.name));
     let own = if start.own {
         let dir = held
             .documents
@@ -338,14 +290,15 @@ fn started(held: &mut Held, start: &mut Start) -> Result<Started, String> {
     let memory = WorkerMemory::Machine {
         bytes: plan.worker_bytes,
     };
+    let server =
+        try_box(server).map_err(|_| String::from("there was no memory to keep its files"))?;
     let channel = RtSessionChannel::launch(SPAWN_SELF, memory, share)
         .map_err(|err| format!("its worker could not be started ({err})"))?;
-    held.servers
-        .try_insert(start.session, server)
-        .map_err(|_| String::from("there was no memory to keep its files"))?;
     Ok(Started {
         plan,
         channel,
         line,
+        zone,
+        server,
     })
 }

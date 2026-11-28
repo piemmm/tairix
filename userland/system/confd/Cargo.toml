@@ -38,6 +38,8 @@ tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 # that preserves comments, blank lines, key order, and lines it did not
 # understand. The service never tokenises a settings line itself.
 tairix-appconf = { path = "../../../lib/appconf", version = "=0.0.0" }
+# The hex digits a temporary file's name is spelt in.
+tairix-digits = { path = "../../../lib/digits", version = "=0.0.0" }
 # The structured audit records every security-relevant decision is written
 # through — a refused principal, a publisher-pin mismatch, a store root that
 # is not the service's own.
@@ -57,9 +59,6 @@ tairix-crypto = { path = "../../../lib/crypto", version = "=0.0.0" }
 # transient plaintext buffers are overwritten before they are freed, and a
 # hand-rolled wipe would be elided by the optimiser.
 zeroize = { version = "1.8.1", default-features = false, features = ["alloc"] }
-# The mode a new blob or document is created with, the one every creator
-# names.
-tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
 
 [dev-dependencies]
 # The in-tree fuzz harness for the sealed scope's on-disk records draws its

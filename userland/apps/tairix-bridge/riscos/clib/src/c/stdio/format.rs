@@ -524,32 +524,29 @@ fn signed(count: usize) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX)
 }
 
-/// The digit `value`, below sixteen, as a letter.
-fn letter(value: u64, upper: bool) -> u8 {
-    let letters: &[u8; 16] = if upper {
-        b"0123456789ABCDEF"
-    } else {
-        b"0123456789abcdef"
+/// `value`'s digits in `base`, eight, ten or sixteen, at the start of `buffer`.
+fn digits_in(value: u64, base: u64, upper: bool, buffer: &mut [u8; 24]) -> &[u8] {
+    let (length, fill): (usize, fn(&mut [u8], u64)) = match base {
+        8 => (
+            tairix_digits::octal::significant(value),
+            tairix_digits::octal::fill,
+        ),
+        16 if upper => (
+            tairix_digits::hex::significant(value),
+            tairix_digits::hex::fill_upper,
+        ),
+        16 => (
+            tairix_digits::hex::significant(value),
+            tairix_digits::hex::fill,
+        ),
+        _ => (
+            tairix_digits::decimal::significant(value),
+            tairix_digits::decimal::fill,
+        ),
     };
-    usize::try_from(value)
-        .ok()
-        .and_then(|n| letters.get(n))
-        .copied()
-        .unwrap_or(b'?')
-}
-
-/// `value`'s digits in `base`, written at the end of `buffer`.
-fn digits_in(mut value: u64, base: u64, upper: bool, buffer: &mut [u8; 24]) -> &[u8] {
-    let mut start = buffer.len();
-    loop {
-        start -= 1;
-        buffer[start] = letter(value % base, upper);
-        value /= base;
-        if value == 0 {
-            break;
-        }
-    }
-    &buffer[start..]
+    let digits = &mut buffer[..length];
+    fill(digits, value);
+    digits
 }
 
 /// `count` bytes of `run`'s byte written, those the sink only counts
@@ -623,8 +620,8 @@ fn emit(
     Ok(length + pad)
 }
 
-/// A finite value's significant digits, most significant first, and the
-/// power of ten the first stands at; none for nought.
+/// A finite value's significant digits as characters, most significant
+/// first, and the power of ten the first stands at; none for nought.
 #[derive(Clone, Copy)]
 struct Digits {
     figures: [u8; SIGNIFICANT],
@@ -634,7 +631,7 @@ struct Digits {
 
 impl Digits {
     const NONE: Self = Self {
-        figures: [0; SIGNIFICANT],
+        figures: [b'0'; SIGNIFICANT],
         len: 0,
         exponent: 0,
     };
@@ -644,12 +641,11 @@ impl Digits {
         let Some((decimal, _)) = Decimal::of(parts, SIGNIFICANT_DIGITS, Mode::Nearest) else {
             return Self::NONE;
         };
+        let Ok(significand) = u64::try_from(decimal.significand) else {
+            return Self::NONE;
+        };
         let mut figures = [0; SIGNIFICANT];
-        let mut rest = decimal.significand;
-        for digit in figures.iter_mut().rev() {
-            *digit = u8::try_from(rest % 10).unwrap_or(0);
-            rest /= 10;
-        }
+        tairix_digits::decimal::fill(&mut figures, significand);
         Self {
             figures,
             len: SIGNIFICANT,
@@ -663,7 +659,7 @@ impl Digits {
         usize::try_from(index)
             .ok()
             .filter(|&n| n < self.len)
-            .map_or(0, |n| self.figures[n])
+            .map_or(b'0', |n| self.figures[n])
     }
 
     /// Rounded to `keep` significant digits, half to even, as the library
@@ -680,9 +676,9 @@ impl Digits {
             return self;
         }
         let dropped = self.figures[keep];
-        let beyond = self.figures[keep + 1..self.len].iter().any(|&d| d != 0);
-        let odd = keep > 0 && self.figures[keep - 1] % 2 == 1;
-        let up = dropped > 5 || (dropped == 5 && (beyond || odd));
+        let beyond = self.figures[keep + 1..self.len].iter().any(|&d| d != b'0');
+        let odd = keep > 0 && matches!(self.figures[keep - 1], b'1' | b'3' | b'5' | b'7' | b'9');
+        let up = dropped > b'5' || (dropped == b'5' && (beyond || odd));
         let mut out = Self { len: keep, ..self };
         if !up {
             return if keep == 0 {
@@ -695,13 +691,13 @@ impl Digits {
             };
         }
         for digit in out.figures[..keep].iter_mut().rev() {
-            if *digit < 9 {
+            if *digit < b'9' {
                 *digit += 1;
                 return out;
             }
-            *digit = 0;
+            *digit = b'0';
         }
-        out.figures[0] = 1;
+        out.figures[0] = b'1';
         out.len = keep.max(1);
         out.exponent += 1;
         out
@@ -709,7 +705,7 @@ impl Digits {
 
     /// The place of the last digit that is not nought, if any.
     fn last_nonzero(&self) -> Option<usize> {
-        self.figures[..self.len].iter().rposition(|&d| d != 0)
+        self.figures[..self.len].iter().rposition(|&d| d != b'0')
     }
 }
 
@@ -793,11 +789,11 @@ fn exponential(
     digits: &Digits,
     precision: usize,
 ) -> Result<usize, Fail> {
-    let lead = [b'0' + digits.at(0)];
+    let lead = [digits.at(0)];
     let shown = precision.min(SIGNIFICANT - 1);
     let mut fraction = [0u8; SIGNIFICANT];
     for (n, place) in fraction[..shown].iter_mut().enumerate() {
-        *place = b'0' + digits.at(signed(n) + 1);
+        *place = digits.at(signed(n) + 1);
     }
     let point: &[u8] = if precision > 0 || spec.alternate {
         b"."
@@ -806,7 +802,8 @@ fn exponential(
     };
     let exponent = if digits.len == 0 { 0 } else { digits.exponent };
     let mut exponent_text = [0u8; 24];
-    let exponent_text = exponent_written(exponent, upper, &mut exponent_text);
+    let marker = if upper { b'E' } else { b'e' };
+    let exponent_text = exponent_written(exponent, marker, 2, &mut exponent_text);
     let pieces = [
         Piece::Bytes(&lead),
         Piece::Bytes(point),
@@ -817,24 +814,14 @@ fn exponential(
     emit(os, sink, spec, spec.zero, sign, &pieces)
 }
 
-/// An exponent as `e±xx`, at least two digits.
-fn exponent_written(exponent: i64, upper: bool, buffer: &mut [u8; 24]) -> &[u8] {
-    let mut digits = [0u8; 24];
-    let written = digits_in(exponent.unsigned_abs(), 10, false, &mut digits);
-    let mut length = 0;
-    for b in [
-        if upper { b'E' } else { b'e' },
-        if exponent < 0 { b'-' } else { b'+' },
-    ] {
-        buffer[length] = b;
-        length += 1;
-    }
-    if written.len() < 2 {
-        buffer[length] = b'0';
-        length += 1;
-    }
-    buffer[length..length + written.len()].copy_from_slice(written);
-    &buffer[..length + written.len()]
+/// An exponent after `marker`: its sign, then at least `least` digits.
+fn exponent_written(exponent: i64, marker: u8, least: usize, buffer: &mut [u8; 24]) -> &[u8] {
+    let magnitude = exponent.unsigned_abs();
+    let length = 2 + tairix_digits::decimal::significant(magnitude).max(least);
+    buffer[0] = marker;
+    buffer[1] = if exponent < 0 { b'-' } else { b'+' };
+    tairix_digits::decimal::fill(&mut buffer[2..length], magnitude);
+    &buffer[..length]
 }
 
 /// `%f`'s text of `digits`, already rounded, with `precision` places.
@@ -854,9 +841,7 @@ fn fixed(
     } else {
         let count = usize::try_from(exponent + 1).unwrap_or(usize::MAX);
         let shown = count.min(digits.len);
-        for (n, place) in whole[..shown].iter_mut().enumerate() {
-            *place = b'0' + digits.figures[n];
-        }
+        whole[..shown].copy_from_slice(&digits.figures[..shown]);
         (shown, count - shown)
     };
     let leading = usize::try_from(-(exponent + 1)).unwrap_or(0).min(precision);
@@ -867,7 +852,7 @@ fn fixed(
         if index >= signed(digits.len) {
             break;
         }
-        fraction[shown] = b'0' + digits.at(index);
+        fraction[shown] = digits.at(index);
         shown += 1;
     }
     let point: &[u8] = if precision > 0 || spec.alternate {
@@ -965,9 +950,15 @@ fn hexadecimal(
     };
     let mut digits = [0u8; FRACTION_DIGITS];
     let shown = places.min(FRACTION_DIGITS);
-    for (n, digit) in digits[..shown].iter_mut().enumerate() {
-        *digit = letter(fraction >> (48 - 4 * n) & 0xF, upper);
-    }
+    let spell: fn(&mut [u8], u64) = if upper {
+        tairix_digits::hex::fill_upper
+    } else {
+        tairix_digits::hex::fill
+    };
+    spell(
+        &mut digits[..shown],
+        fraction >> (4 * (FRACTION_DIGITS - shown)),
+    );
     let mut lead_text = [0u8; 24];
     let lead_text = digits_in(lead, 16, upper, &mut lead_text);
     let point: &[u8] = if places > 0 || spec.alternate {
@@ -976,12 +967,8 @@ fn hexadecimal(
         b""
     };
     let mut exponent_text = [0u8; 24];
-    let mut exponent_digits = [0u8; 24];
-    let written = digits_in(exponent.unsigned_abs(), 10, false, &mut exponent_digits);
-    exponent_text[0] = if upper { b'P' } else { b'p' };
-    exponent_text[1] = if exponent < 0 { b'-' } else { b'+' };
-    exponent_text[2..2 + written.len()].copy_from_slice(written);
-    let exponent_text = &exponent_text[..2 + written.len()];
+    let marker = if upper { b'P' } else { b'p' };
+    let exponent_text = exponent_written(exponent, marker, 1, &mut exponent_text);
     let mut prefix = [0u8; 3];
     prefix[..sign.len()].copy_from_slice(sign);
     prefix[sign.len()..sign.len() + 2].copy_from_slice(if upper { b"0X" } else { b"0x" });

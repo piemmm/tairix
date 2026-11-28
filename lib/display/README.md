@@ -57,7 +57,9 @@ and the client can never drift apart.
   at a time — the bulk form of that same encoder, not a second one; and
   `decode_opaque_run`, the bulk decode with every alpha forced to 255), and
   whether a damage rectangle is a sub-region or the whole frame
-  (`sub_screen_damage`). Each refuses rather than guesses: an
+  (`sub_screen_damage`), and a region of changes as a damage list of a given
+  length, merged by the least growth past it (`fitted_damage`). Each refuses
+  rather than guesses: an
   unencodable mode or format is `None`, and a run writes whole pixels
   only, stopping at whichever of its two slices ends first and reporting
   the count the caller checks. The three per-pixel codecs are `#[inline]`,

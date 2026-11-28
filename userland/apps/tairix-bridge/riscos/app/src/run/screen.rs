@@ -6,29 +6,29 @@
 use alloc::format;
 use alloc::string::String;
 
-use tairix_abi::driver::display::{DamageList, DamageRect, DisplayMode};
+use tairix_abi::driver::display::{DamageList, DamageRect, DisplayMode, MAX_DAMAGE_RECTS};
 use tairix_abi::input::PointerButtonCode;
 use tairix_abi::window_ipc::{
     CursorShape, KeyboardMode, PointerAction, ViewFilter, WindowEvent, WindowRegion,
     WindowSizeState, WindowSizing, WindowView,
 };
-use tairix_geometry::{Region, Scale};
+use tairix_crt::screen::Scaling;
+use tairix_display::fitted_damage;
+use tairix_geometry::{to_i32, Rect, Region, Scale};
 use tairix_machines::menu::Followed;
-use tairix_raster::{Color, Surface};
+use tairix_machines::title::{fitted, held_title};
+use tairix_raster::Surface;
 use tairix_riscos_app::bar::{self, Bar, Command, Shown};
 use tairix_riscos_app::input::{os_units, ButtonOrder, Held, Pointing};
-use tairix_riscos_app::screen::Picture;
-use tairix_riscos_app::settings::Scaling;
+use tairix_riscos_app::screen::{border, colour, Picture};
 use tairix_riscos_kernel::input::InputEvent;
+use tairix_riscos_kernel::os::CENTISECOND_NS;
 use tairix_riscos_session::protocol::{Cursor, Screen, Shape};
 use tairix_theme::Theme;
 use tairix_window::app::{self, Fitted, WindowPane};
 use tairix_window::{pointer_input_events, pointer_point, Desktop};
 
 use crate::front::{Client, APP_NAME};
-
-/// Nanoseconds in a centisecond, the unit a cursor flashes in.
-const CENTISECOND_NS: u64 = 10_000_000;
 
 /// The least a screen window shrinks to, in logical pixels.
 const LEAST: (u32, u32) = (160, 120);
@@ -54,8 +54,10 @@ pub struct ScreenWindow {
     place: (i32, i32),
     /// How it is shown, as its menu says.
     shown: Shown,
-    /// The frame is to be painted whole.
-    frame_owed: bool,
+    /// What of the window's own picture, the bar and the border, is owed.
+    frame_damage: Region,
+    /// The border's colour changed: its bands are owed.
+    border_owed: bool,
     /// The desktop's own pointer is hidden over the picture.
     hid_pointer: bool,
     /// The window size the desktop refused to show the picture at.
@@ -74,6 +76,13 @@ fn logical_size(screen: &Screen) -> (u32, u32) {
         (screen.width << screen.x_eig) >> finest,
         (screen.height << screen.y_eig) >> finest,
     )
+}
+
+/// All of a `width` by `height` window.
+fn whole(width: u32, height: u32) -> Region {
+    let mut region = Region::with_budget(MAX_DAMAGE_RECTS);
+    region.add(Rect::new(0, 0, width, height));
+    region
 }
 
 impl ScreenWindow {
@@ -107,7 +116,7 @@ impl ScreenWindow {
             client,
             endpoint,
             &app::mode_for(width, height),
-            title,
+            &fitted(title),
             sizing,
         )
         .map_err(|err| format!("its window could not be opened ({err})"))?;
@@ -130,7 +139,8 @@ impl ScreenWindow {
                 scaling,
                 paused: false,
             },
-            frame_owed: true,
+            frame_damage: whole(width, height),
+            border_owed: false,
             hid_pointer: false,
             refused_at: None,
             flash_due: None,
@@ -151,11 +161,25 @@ impl ScreenWindow {
 
     /// The screen's geometry is now `screen`.
     pub fn screen(&mut self, screen: Screen) {
-        let border = screen.border != self.picture.screen().border;
-        if !self.picture.reshape(screen) {
-            app::report(APP_NAME, "no memory for a screen's new mode");
-        }
-        self.frame_owed |= border;
+        self.border_owed |= screen.border != self.picture.screen().border;
+        self.picture.reshape(screen);
+    }
+
+    /// The screen's geometry as last told.
+    pub const fn geometry(&self) -> Screen {
+        self.picture.screen()
+    }
+
+    /// The window taken over by its context's relaunch after a reset: nothing
+    /// the ended program held, paused or drew over its screen carried over.
+    pub fn relaunched(&mut self, client: &mut Client) {
+        self.held = Held::default();
+        self.pointing.relaunched();
+        self.shown.paused = false;
+        self.flash_due = None;
+        self.picture.set_cursor(None);
+        self.picture.set_pointer(None);
+        self.show_desktop_pointer(client, true);
     }
 
     /// Lines from `first`, as a damage record holds them.
@@ -237,17 +261,15 @@ impl ScreenWindow {
     }
 
     /// The rectangle the picture is shown in, below the bar.
-    fn placement(&self, mode: &DisplayMode, bar: u32) -> Option<DamageRect> {
+    fn placement(&self, mode: &DisplayMode, bar: u32) -> Option<tairix_raster::resample::Region> {
         let below = mode
             .height_px
             .checked_sub(bar)
             .filter(|&height| height > 0)?;
         let target = self.picture.placement((mode.width_px, below))?;
-        Some(DamageRect {
-            x: target.x,
+        Some(tairix_raster::resample::Region {
             y: target.y + bar,
-            width_px: target.width,
-            height_px: target.height,
+            ..target
         })
     }
 
@@ -273,7 +295,12 @@ impl ScreenWindow {
         Some(WindowView {
             width_px: screen.width,
             height_px: screen.height,
-            placement: self.placement(mode, bar)?,
+            placement: self.placement(mode, bar).map(|placed| DamageRect {
+                x: placed.x,
+                y: placed.y,
+                width_px: placed.width,
+                height_px: placed.height,
+            })?,
             filter: match self.shown.scaling {
                 Scaling::Sharp => ViewFilter::Sharp,
                 Scaling::Smooth => ViewFilter::Smooth,
@@ -303,7 +330,7 @@ impl ScreenWindow {
             if let Some(fresh) = fresh {
                 self.frame = fresh;
             }
-            self.frame_owed = true;
+            self.frame_damage = whole(mode.width_px, mode.height_px);
             self.picture.owe_whole();
         }
         fitted
@@ -327,6 +354,9 @@ impl ScreenWindow {
 
     /// What changed painted and presented.
     pub fn paint(&mut self, client: &mut Client, (scale, theme): (Scale, &Theme)) {
+        if !self.picture.settle() {
+            app::report(APP_NAME, "no memory for a screen's new mode");
+        }
         let bar = Bar::height(scale, theme);
         let mode = *self.pane.mode();
         let wanted = self.wanted_view(&mode, bar);
@@ -336,23 +366,15 @@ impl ScreenWindow {
                 Fitted::Kept | Fitted::Adopted => {}
             }
         }
-        let whole = DamageRect {
-            x: 0,
-            y: 0,
-            width_px: mode.width_px,
-            height_px: mode.height_px,
-        };
-        let frame = if self.frame_owed {
-            self.frame_owed = false;
-            let [_, r, g, b] = self.picture.screen().border.to_be_bytes();
-            self.frame
-                .fill_rect(0, 0, mode.width_px, mode.height_px, Color::rgb(r, g, b));
-            self.bar
-                .render(&mut self.frame, mode.width_px, scale, theme);
-            DamageList::new(&[whole]).ok()
-        } else {
-            None
-        };
+        if core::mem::take(&mut self.border_owed) {
+            let placed = self.placement(&mode, bar);
+            for band in border((mode.width_px, mode.height_px), bar, placed) {
+                if !band.is_empty() {
+                    self.frame_damage.add(band);
+                }
+            }
+        }
+        let frame = self.paint_frame(&mode, bar, (scale, theme));
         let view = self
             .pane
             .view_picture_mut()
@@ -371,6 +393,44 @@ impl ScreenWindow {
                 format_args!("a screen could not be presented ({err})"),
             );
         }
+    }
+
+    /// What the window's own picture owes, painted: the bar where any of it
+    /// lies, the border's colour below it; the rectangles to present.
+    fn paint_frame(
+        &mut self,
+        mode: &DisplayMode,
+        bar: u32,
+        (scale, theme): (Scale, &Theme),
+    ) -> Option<DamageList> {
+        if self.frame_damage.is_empty() {
+            return None;
+        }
+        let fill = colour(self.picture.screen().border);
+        let below = Rect::new(
+            0,
+            to_i32(bar),
+            mode.width_px,
+            mode.height_px.saturating_sub(bar),
+        );
+        for rect in self.frame_damage.rects() {
+            let band = rect.intersection(&below);
+            if !band.is_empty() {
+                let x = u32::try_from(band.origin.x).unwrap_or(0);
+                let y = u32::try_from(band.origin.y).unwrap_or(0);
+                self.frame.fill_rect(x, y, band.width, band.height, fill);
+            }
+        }
+        if self
+            .frame_damage
+            .intersects(Rect::new(0, 0, mode.width_px, bar))
+        {
+            self.bar
+                .render(&mut self.frame, mode.width_px, scale, theme);
+        }
+        let damage = fitted_damage(&self.frame_damage);
+        self.frame_damage.clear();
+        damage
     }
 
     /// Present what the pane held back for a frame to come back.
@@ -447,9 +507,9 @@ impl ScreenWindow {
                     send(release);
                 }
                 let title = if locked {
-                    format!("{} \u{2014} tap Meta to release the mouse", self.title)
+                    held_title(&self.title)
                 } else {
-                    self.title.clone()
+                    fitted(&self.title)
                 };
                 let _ = client.set_title(self.id(), &title);
             }
@@ -501,8 +561,8 @@ impl ScreenWindow {
             for event in pointer_input_events(action, pointer_point(at.0, at.1)) {
                 anchor = anchor.or(self.bar.on_input(&event, mode.width_px, looks, &mut damage));
             }
-            if !damage.is_empty() {
-                self.frame_owed = true;
+            for rect in damage.rects() {
+                self.frame_damage.add(*rect);
             }
             if let Some(anchor) = anchor {
                 self.open_menu(client, anchor);
@@ -510,13 +570,7 @@ impl ScreenWindow {
             return None;
         }
         if let Some(placed) = self.placement(&mode, Bar::height(scale, theme)) {
-            let region = tairix_raster::resample::Region {
-                x: placed.x,
-                y: placed.y,
-                width: placed.width_px,
-                height: placed.height_px,
-            };
-            self.place = os_units(&self.picture.screen(), region, at);
+            self.place = os_units(&self.picture.screen(), placed, at);
         }
         self.show_desktop_pointer(client, !self.picture.shows_pointer());
         let edge = match action {

@@ -132,7 +132,9 @@ authority beyond reading one public, read-only file.
   at bring-up through a descriptor it holds for its life, so a delegation
   costs no filesystem operation on its serve loop. Which zone to read is the
   one the desktop's clocks read, which the `Desktop` notice carries
-  (`DesktopInfo::zone`) beside the machine's.
+  (`DesktopInfo::zone`) beside the machine's. Any process may read that
+  notice, other accounts' among them: accepted, since the zone grants nothing
+  and names no more than the region whose time the desktop's own clock shows.
 - **The login screen** asks the session authority (`SessionRequest::ZoneStore`,
   answered to the greeter account on its console). The authority opens the
   store, delegates it and closes its descriptor at once, and never parses it:

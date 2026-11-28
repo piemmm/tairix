@@ -62,10 +62,13 @@ jobs:
     # other actor are refused before checkout, so untrusted code never runs.
     if: github.repository == 'piemmm/tairix' && github.actor == 'piemmm'
     runs-on: [self-hosted, linux]
-    timeout-minutes: 240
+    # A backstop for a hung run: the pipeline takes about two hours from cold
+    # on a two-dozen-core developer machine and about twice that here
+    # (docs/src/contributing.md), so the cap allows half as much again.
+    timeout-minutes: 360
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # `rust-toolchain.toml` pins the channel, components, and cross targets;
       # rustup picks them up automatically on first invocation.
@@ -124,9 +127,12 @@ jobs:
       # which persists on the runner. `npm ci` installs exactly the lockfile,
       # every package checked against its recorded integrity hash.
       - name: Set up Node.js 24.19.0
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24.19.0'
+          # Nothing goes to GitHub's cache from this runner: its disk keeps
+          # what a run needs.
+          package-manager-cache: false
 
       - name: Install the wasm32 harnesses' pinned browser
         run: npm ci --prefix tests/integration
@@ -159,12 +165,11 @@ jobs:
 
       - name: Upload QEMU post-mortems
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ci-logs-${{ github.run_id }}
           path: ${{ runner.temp }}/tairix-ci-logs/
           if-no-files-found: ignore
-          retention-days: 14
 
   # Every fuzz harness and proptest model in parallel for a minimum of 120 s
   # each, once `cargo xtask ci` has passed. A job of its own, so neither the
@@ -185,7 +190,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain (from rust-toolchain.toml)
         run: |
@@ -207,9 +212,8 @@ jobs:
         # Logs are the whole point on failure: a crashing input becomes a
         # regression test + corpus entry.
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ci-soak-logs-${{ github.run_id }}
           path: ${{ runner.temp }}/tairix-soak-logs/
           if-no-files-found: warn
-          retention-days: 14

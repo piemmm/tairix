@@ -31,7 +31,7 @@
 //!   fields.
 //! * [`getopt`] — a command line read as GNU's `getopt_long` reads it, from a
 //!   table of the tool's options, and refused in its words.
-//! * [`hex`] — two hex digits a byte, for digests, keys and seeds.
+//! * [`hex`] — byte strings as hex text and back, for digests, keys and seeds.
 //! * [`hexdump`] — the canonical offset/hex/ASCII dump row.
 //! * [`join`] — one bounded line from a list: whole items, then how many were
 //!   left out.
@@ -60,6 +60,7 @@
 //! * [`tailwindow`] — bounded rolling "keep the last N bytes/lines" windows.
 //! * [`utf8`] — which bytes begin a UTF-8 sequence, a name as it is shown,
 //!   and the letters and order a reader looks names up by.
+//! * [`uuid`] — a UUID's text, written lowercase and read in either case.
 
 #![no_std]
 // `mathf` takes the correctly rounded square root and rounding `core` exposes
@@ -102,3 +103,4 @@ pub mod size;
 pub mod space;
 pub mod tailwindow;
 pub mod utf8;
+pub mod uuid;

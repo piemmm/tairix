@@ -14,6 +14,8 @@
 //! return `None` on any malformed or overflowing input (fail closed), and
 //! formatters write into a caller-supplied stack buffer.
 
+use tairix_digits::decimal;
+
 /// How a size should be rendered, as selected by the GNU block-size options.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum SizeScale {
@@ -169,7 +171,7 @@ pub fn format_human(bytes: u128, scale_base: u64, buf: &mut [u8; SIZE_TEXT_MAX])
     let written = if tenths < 100 {
         let mut len = encode_u128(tenths / 10, buf);
         buf[len] = b'.';
-        buf[len + 1] = b'0' + u8::try_from(tenths % 10).unwrap_or(0);
+        decimal::fill_wide(&mut buf[len + 1..len + 2], tenths);
         len += 2;
         len
     } else {
@@ -231,8 +233,7 @@ pub fn format_at_scale(bytes: u64, scale: u64, buf: &mut [u8; SIZE_TEXT_MAX]) ->
     let mut len = encode_u128(u128::from(bytes / scale), buf);
     let tenths = (bytes % scale).saturating_mul(10) / scale;
     buf[len] = b'.';
-    // `tenths` is `0..=9` by construction, so the cast is lossless.
-    buf[len + 1] = b'0' + u8::try_from(tenths).unwrap_or(0);
+    decimal::fill(&mut buf[len + 1..len + 2], tenths);
     len += 2;
     core::str::from_utf8(&buf[..len]).unwrap_or("")
 }
@@ -257,24 +258,9 @@ pub fn format_binary(bytes: u64, buf: &mut [u8; SIZE_TEXT_MAX]) -> &str {
 
 /// Write `value` as decimal ASCII into the front of `buf`, returning the
 /// byte count. A `u128` has at most 39 digits, which always fits.
-fn encode_u128(mut value: u128, buf: &mut [u8; SIZE_TEXT_MAX]) -> usize {
-    let mut tmp = [0u8; 39];
-    let mut pos = tmp.len();
-    if value == 0 {
-        pos -= 1;
-        tmp[pos] = b'0';
-    }
-    while value > 0 {
-        pos -= 1;
-        // `value % 10` is in `0..=9`; the cast is lossless.
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            tmp[pos] = b'0' + (value % 10) as u8;
-        }
-        value /= 10;
-    }
-    let len = tmp.len() - pos;
-    buf[..len].copy_from_slice(&tmp[pos..]);
+fn encode_u128(value: u128, buf: &mut [u8; SIZE_TEXT_MAX]) -> usize {
+    let len = decimal::significant_wide(value);
+    decimal::fill_wide(&mut buf[..len], value);
     len
 }
 

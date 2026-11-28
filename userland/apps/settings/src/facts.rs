@@ -245,20 +245,7 @@ fn machine_id(identity: &SystemIdentity) -> String {
     if identity.machine_id.iter().all(|byte| *byte == 0) {
         return String::from(UNPROVISIONED);
     }
-    let mut text = String::with_capacity(identity.machine_id.len() * 2);
-    for byte in identity.machine_id {
-        text.push(hex(byte >> 4));
-        text.push(hex(byte & 0x0F));
-    }
-    text
-}
-
-/// One lower-case hexadecimal digit.
-const fn hex(nibble: u8) -> char {
-    match nibble {
-        0..=9 => (b'0' + nibble) as char,
-        _ => (b'a' + nibble - 10) as char,
-    }
+    tairix_util::hex::encode(&identity.machine_id)
 }
 
 /// The processor parts the machine reported, each with its core count, or

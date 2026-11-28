@@ -1,14 +1,18 @@
 //! Deterministic fuzz harness for the VDU drivers: hostile streams through
 //! `OS_WriteC` — every control code with any parameters, modes no monitor
 //! shows, windows off the screen or inside out, shapes reaching to the ends
-//! of the coordinate range — and the drivers' SWIs, `OS_Byte` and `OS_Word`
-//! reasons with hostile registers and blocks.
+//! of the coordinate range — the drivers' SWIs, `OS_Byte` and `OS_Word`
+//! reasons with hostile registers and blocks, and the Hourglass's SWIs, its
+//! module killed and started again, with the clock moved on between them so
+//! its frames fall due.
 //!
 //! The invariants, checked after every call:
 //!
 //! * nothing panics, and every refusal is a value;
 //! * every error block a call returns can be read back;
-//! * the drivers still answer a mode variable afterwards.
+//! * the drivers still answer a mode variable afterwards;
+//! * any pointer they give is one the front end takes: each side within its
+//!   bound, a pixel for each place, and each pixel a pointer colour.
 //!
 //! Inputs are drawn from a per-run-seeded `Prng`; the smoke sweep runs on a
 //! plain `cargo test` and `cargo xtask fuzz --soak` extends it to a
@@ -16,17 +20,19 @@
 
 mod common;
 
-use common::{answers, drivers};
+use common::{answers, command, drivers, wait};
 use tairix_fuzzseed::Prng;
 use tairix_riscos_filing::session::Session;
 use tairix_riscos_kernel::memory::layout::APPLICATION;
 use tairix_riscos_kernel::os::{Fail, Regs, Unwind};
+use tairix_riscos_kernel::swi::chunk::HOURGLASS;
 use tairix_riscos_kernel::swi::os::{
     BYTE, CHANGED_BOX, CHECK_MODE_VALID, CLAIM_SCREEN_MEMORY, PLOT, POINTER, READ_MODE_VARIABLE,
     READ_PALETTE, READ_POINT, READ_VDU_VARIABLES, REMOVE_CURSORS, RESTORE_CURSORS, SCREEN_MODE,
     SET_COLOUR, SET_ECF_ORIGIN, WORD, WRITE_C,
 };
 use tairix_riscos_kernel::swi::X;
+use tairix_riscos_vdu::display::{self, POINTER_COLOURS, POINTER_HEIGHT_MOST, POINTER_WIDTH_MOST};
 
 /// Fixed-iteration sweep run once by a plain `cargo test` (no budget set).
 const SMOKE_RUNS: u64 = 6;
@@ -58,6 +64,14 @@ const BYTES_ASKED: [u32; 16] = [
 ];
 /// The `OS_Word` reasons the drivers answer.
 const WORDS_ASKED: [u32; 8] = [9, 10, 11, 12, 13, 21, 22, 23];
+/// The Hourglass chunk's offsets drawn: its seven SWIs and the first past
+/// them, which it refuses.
+const HOURGLASS_OFFSETS: usize = 8;
+/// The commands that kill the Hourglass and start it again.
+const HOURGLASS_LIFE: [&str; 2] = ["RMKill Hourglass", "RMReInit Hourglass"];
+/// The most centiseconds the clock moves on at once: past the Hourglass's
+/// delay, and three of its frames.
+const WAIT_MOST: usize = 50;
 
 /// A session with the drivers and their module, its application space
 /// salted with blocks hostile calls read.
@@ -165,13 +179,23 @@ fn stream(rng: &mut Prng, out: &mut Vec<u8>) {
     }
 }
 
+/// One of the Hourglass's SWIs, or the first past them, with hostile
+/// registers; now and then its module killed or started again instead.
+fn hourglass(session: &mut Session, rng: &mut Prng, regs: &mut Regs) -> Result<(), Fail> {
+    if rng.below(16) == 0 {
+        return command(session, rng.pick(&HOURGLASS_LIFE));
+    }
+    let offset = u32::try_from(rng.below(HOURGLASS_OFFSETS)).unwrap_or(0);
+    session.kernel.os().perform(X | (HOURGLASS + offset), regs)
+}
+
 /// One hostile call, its outcome a value.
 fn call(session: &mut Session, rng: &mut Prng, bytes: &mut Vec<u8>) {
     let mut regs = Regs::new([0; 13]);
     for register in &mut regs.r {
         *register = hostile(rng);
     }
-    let result = match rng.below(4) {
+    let result = match rng.below(6) {
         0 | 1 => {
             stream(rng, bytes);
             let mut outcome = Ok(());
@@ -193,11 +217,16 @@ fn call(session: &mut Session, rng: &mut Prng, bytes: &mut Vec<u8>) {
             }
             session.kernel.os().perform(X | swi, &mut regs)
         }
-        _ => {
+        3 => {
             if rng.below(2) == 0 {
                 regs.r[0] = u32::try_from(rng.below(20)).unwrap_or(0);
             }
             session.kernel.os().perform(X | *rng.pick(&SWIS), &mut regs)
+        }
+        4 => hourglass(session, rng, &mut regs),
+        _ => {
+            wait(session, u64::try_from(rng.below(WAIT_MOST)).unwrap_or(0));
+            Ok(())
         }
     };
     if let Err(Fail::Error(block)) = result {
@@ -213,7 +242,32 @@ fn still_answers(session: &mut Session, step: usize) {
     assert!(answers(session), "OS_ReadModeVariable after step {step}");
 }
 
-/// The calls fuzzing has found taking the drivers down, each answered now.
+/// Any pointer the drivers give is one the front end takes: each side within
+/// its bound, a pixel for each place, and each pixel a pointer colour.
+fn pointer_fits(session: &mut Session, pixels: &mut Vec<u8>, step: usize) {
+    let Ok(Some(view)) = display::pointer(&mut session.kernel.os(), pixels) else {
+        return;
+    };
+    assert!(
+        (1..=POINTER_WIDTH_MOST).contains(&view.width)
+            && (1..=POINTER_HEIGHT_MOST).contains(&view.height),
+        "a {} by {} pointer after step {step}",
+        view.width,
+        view.height
+    );
+    assert_eq!(
+        pixels.len(),
+        (view.width * view.height) as usize,
+        "its pixels after step {step}"
+    );
+    assert!(
+        pixels.iter().all(|&pixel| pixel <= POINTER_COLOURS),
+        "a pixel past the pointer's colours after step {step}"
+    );
+}
+
+/// The calls fuzzing has found taking the drivers down, or giving a pointer
+/// the front end refuses, each answered now.
 #[test]
 fn the_calls_fuzzing_found_are_answered() {
     let mut session = boot(&mut Prng::new(1));
@@ -223,7 +277,13 @@ fn the_calls_fuzzing_found_are_answered() {
         "OS_Byte 160 past the last variable"
     );
     assert_eq!((regs.r[1], regs.r[2]), (0, 0));
+    let mut regs = Regs::new([106, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(
+        session.kernel.os().perform(X | BYTE, &mut regs).is_ok(),
+        "OS_Byte 106 selecting a shape no program defined"
+    );
     still_answers(&mut session, 0);
+    pointer_fits(&mut session, &mut Vec::new(), 0);
 }
 
 /// Paged mode at a page's end waits for Shift; once what is left to type is
@@ -256,6 +316,7 @@ fn hostile_streams_and_calls_leave_the_drivers_answering() {
         tairix_fuzzseed::FUZZ_SEED_ENV,
     ));
     let mut bytes = Vec::new();
+    let mut pixels = Vec::new();
     let mut runs = 0u64;
     loop {
         match deadline {
@@ -267,6 +328,7 @@ fn hostile_streams_and_calls_leave_the_drivers_answering() {
         for step in 0..CALLS {
             call(&mut session, &mut rng, &mut bytes);
             still_answers(&mut session, step);
+            pointer_fits(&mut session, &mut pixels, step);
         }
         runs += 1;
     }

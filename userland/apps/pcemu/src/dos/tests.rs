@@ -1235,6 +1235,35 @@ fn the_date_and_time_are_set_and_read_back() {
 }
 
 #[test]
+fn a_time_written_to_clock_past_what_the_card_holds_leaves_the_card_alone() {
+    let mut dos = Dos::boot(&[]);
+    let set = tairix_abi::time::CivilTime {
+        year: 2026,
+        month: 11,
+        day: 10,
+        hour: 9,
+        minute: 30,
+        second: 15,
+    };
+    assert!(dos.m.board_mut().set_clock(&set));
+    let name = dos.asciz(DATA, "CLOCK$");
+    let opened = dos.call(with_path(0x3D, 0x02, name));
+    assert!(!carry(&opened), "{opened:X?}");
+    let handle = ax(&opened);
+    // Day 0 at 13 hours and 200 minutes: a minute past the card's two digits.
+    dos.put(DATA + 0x80, &[0, 0, 200, 13, 0, 0]);
+    let wrote = dos.call(|r| {
+        r.gpr[gpr::AX] = 0x4000;
+        r.gpr[gpr::BX] = handle;
+        r.gpr[gpr::CX] = 6;
+        r.gpr[gpr::DX] = DATA + 0x80;
+    });
+    assert!(!carry(&wrote), "{wrote:X?}");
+    let held = dos.m.board_mut().clock().expect("the card holds a time");
+    assert_eq!((held.hour, held.minute), (9, 30), "{held:?}");
+}
+
+#[test]
 fn a_machine_resumed_days_later_has_moved_on_to_the_day_and_time() {
     let mut dos = Dos::boot(&[]);
     dos.call(|r| {

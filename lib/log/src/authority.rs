@@ -176,19 +176,13 @@ impl Builder {
         self.push_bytes(s.as_bytes())
     }
 
-    fn push_u32(&mut self, mut v: u32) -> Result<(), Errno> {
-        // u32::MAX is 10 decimal digits.
-        let mut digits = [0u8; 10];
-        let mut i = digits.len();
-        loop {
-            i -= 1;
-            digits[i] = b'0' + (v % 10) as u8;
-            v /= 10;
-            if v == 0 {
-                break;
-            }
-        }
-        self.push_bytes(&digits[i..])
+    fn push_u32(&mut self, v: u32) -> Result<(), Errno> {
+        let v = u64::from(v);
+        // `u32::MAX` is ten digits.
+        let mut buf = [0u8; 10];
+        let digits = &mut buf[..tairix_digits::decimal::significant(v)];
+        tairix_digits::decimal::fill(digits, v);
+        self.push_bytes(digits)
     }
 
     fn finish(self) -> SourceName {

@@ -128,7 +128,6 @@ double-extended's range.
   - `Packed::of` normalizes a `Decimal` into the format, and `Packed::value`
     reads one back. A nibble above nine has no value, as an infinity's or a
     NaN's exponent has none.
-  - `packed::bcd` is an integer's binary-coded decimal, its last digit lowest.
 
 ## What each unit keeps
 

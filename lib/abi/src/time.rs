@@ -190,6 +190,23 @@ impl Time64 {
         self.nanos
     }
 
+    /// The instant as signed decimal seconds: whether it falls before the
+    /// epoch, its whole seconds' magnitude and its fraction in nanoseconds,
+    /// counted back from the epoch where it falls before it, so −1.5 s, held
+    /// as `(-2, 500_000_000)`, reads `(true, 1, 500_000_000)`.
+    #[must_use]
+    pub const fn decimal_seconds(&self) -> (bool, u64, u32) {
+        if self.secs < 0 && self.nanos > 0 {
+            (
+                true,
+                (self.secs + 1).unsigned_abs(),
+                NANOS_PER_SEC - self.nanos,
+            )
+        } else {
+            (self.secs < 0, self.secs.unsigned_abs(), self.nanos)
+        }
+    }
+
     /// Narrow the seconds to a signed 32-bit on-disk field.
     ///
     /// Returns [`Errno::TimestampOutOfRange`] if the instant falls outside the
@@ -905,6 +922,19 @@ mod tests {
         ] {
             assert_eq!(stamp.to_time64(), None, "{stamp:?}");
         }
+    }
+
+    #[test]
+    fn an_instant_reads_as_decimal_seconds_counted_back_before_the_epoch() {
+        let read = |secs, nanos| Time64::new(secs, nanos).unwrap().decimal_seconds();
+        assert_eq!(read(5, 0), (false, 5, 0));
+        assert_eq!(read(1, 7), (false, 1, 7));
+        assert_eq!(read(0, 0), (false, 0, 0));
+        assert_eq!(read(-1, 0), (true, 1, 0));
+        assert_eq!(read(-1, 500_000_000), (true, 0, 500_000_000), "-0.5 s");
+        assert_eq!(read(-12, 7), (true, 11, 999_999_993));
+        assert_eq!(read(i64::MIN, 0), (true, 1 << 63, 0));
+        assert_eq!(read(i64::MIN, 1), (true, (1 << 63) - 1, 999_999_999));
     }
 
     #[test]

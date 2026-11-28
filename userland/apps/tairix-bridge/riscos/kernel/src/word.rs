@@ -190,9 +190,11 @@ impl Os<'_> {
                 let now = self.real_time();
                 let ordinals = self.ordinals(now)?;
                 let [_, second, minute, hour, day, month, year, weekday, _] = ordinals;
-                let bcd = |n: u32| -> u8 {
-                    let n = (n % 100) as u8;
-                    ((n / 10) << 4) | (n % 10)
+                let bcd = |n: u32| {
+                    u8::try_from(n % 100)
+                        .ok()
+                        .and_then(tairix_abi::driver::rtc::bin_to_bcd)
+                        .unwrap_or(0)
                 };
                 let bytes = [
                     bcd(year),

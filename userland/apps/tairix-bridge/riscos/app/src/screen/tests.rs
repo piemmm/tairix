@@ -1,6 +1,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use tairix_abi::driver::display::DamageRect;
+
 use super::*;
 
 const WHITE: u32 = 0x00FF_FFFF;
@@ -187,14 +189,14 @@ fn a_blanked_screen_is_black_and_shows_nothing_over_it() {
         bottom: 0,
         flash: Flash::Steady,
     }));
-    assert!(screen.reshape(Screen {
+    screen.reshape(Screen {
         blanked: true,
         ..SMALL
-    }));
+    });
     screen.paint(&mut picture).unwrap();
     assert_eq!(at(&picture, 0, 0), BLACK);
     assert_eq!(at(&picture, 5, 3), BLACK);
-    assert!(screen.reshape(SMALL));
+    screen.reshape(SMALL);
     screen.paint(&mut picture).unwrap();
     assert_eq!(at(&picture, 5, 3), opaque(WHITE), "the lines were kept");
 }
@@ -203,7 +205,7 @@ fn a_blanked_screen_is_black_and_shows_nothing_over_it() {
 fn a_new_size_starts_black_and_a_picture_of_the_old_paints_nothing() {
     let (mut screen, mut picture) = painted();
     let larger = Screen { width: 16, ..SMALL };
-    assert!(screen.reshape(larger));
+    screen.reshape(larger);
     assert_eq!(screen.paint(&mut picture), None, "the old size's picture");
     let mut picture = Surface::new(16, 4).unwrap();
     let damage = screen.paint(&mut picture).unwrap();
@@ -236,4 +238,105 @@ fn damage_past_the_screen_is_ignored() {
     screen.paint(&mut picture).unwrap();
     let rows: Vec<Pixel> = (0..SMALL.height).map(|row| at(&picture, 0, row)).collect();
     assert_eq!(rows, vec![BLACK; 4]);
+}
+
+#[test]
+fn a_burst_of_mode_changes_makes_the_lines_once_when_settled() {
+    let mut screen = Picture::new(SMALL).unwrap();
+    for width in [16, 32, 12] {
+        screen.reshape(Screen { width, ..SMALL });
+    }
+    assert_eq!(
+        screen.lines.len(),
+        8 * 4 * 4,
+        "nothing made before it settles"
+    );
+    assert!(screen.settle());
+    assert_eq!(screen.lines.len(), 12 * 4 * 4, "made once, for the last");
+}
+
+#[test]
+fn a_size_with_no_memory_is_black_at_its_own_width_until_a_record_finds_some() {
+    let (mut screen, _) = painted();
+    screen.reshape(Screen { width: 16, ..SMALL });
+    screen.held = (16, SMALL.height);
+    assert!(!screen.remake(None), "the allocator refused");
+    let mut picture = Surface::new(16, 4).unwrap();
+    screen.paint(&mut picture).unwrap();
+    assert_eq!(
+        at(&picture, 3, 0),
+        BLACK,
+        "never the old lines at a new stride"
+    );
+    let row: Vec<u8> = (0..16).flat_map(|_| RED.to_le_bytes()).collect();
+    screen.damage(1, &row);
+    screen.paint(&mut picture).unwrap();
+    assert_eq!(
+        at(&picture, 15, 1),
+        opaque(RED),
+        "a later record found the memory"
+    );
+    assert_eq!(at(&picture, 15, 0), BLACK);
+}
+
+#[test]
+fn a_border_s_colour_owes_the_picture_nothing() {
+    let (mut screen, mut picture) = painted();
+    screen.reshape(Screen {
+        border: RED,
+        ..SMALL
+    });
+    assert_eq!(
+        screen.paint(&mut picture),
+        None,
+        "the border is its window's"
+    );
+}
+
+#[test]
+fn a_screen_is_charged_for_every_copy_the_front_end_holds() {
+    let copies = 2 + u64::from(FRAME_COUNT);
+    assert_eq!(footprint(&SMALL), 8 * 4 * 4 * copies);
+    let most = 256 << 20;
+    let huge = Screen {
+        width: 8192,
+        height: 8192,
+        ..SMALL
+    };
+    assert!(
+        !admits(most, 0, &huge),
+        "8 MiB of 1-bit screen is a gibibyte here"
+    );
+    let modest = Screen {
+        width: 640,
+        height: 512,
+        ..SMALL
+    };
+    assert!(admits(most, 0, &modest));
+    assert!(
+        !admits(most, most, &SMALL),
+        "what the others hold is counted"
+    );
+}
+
+#[test]
+fn the_border_is_the_window_below_the_bar_round_the_picture() {
+    let picture = Rect::new(10, 30, 80, 40);
+    let placed = Placement {
+        x: 10,
+        y: 30,
+        width: 80,
+        height: 40,
+    };
+    let bands = border((100, 100), 20, Some(placed));
+    let area: u32 = bands.iter().map(|band| band.width * band.height).sum();
+    assert_eq!(
+        area,
+        100 * 80 - 80 * 40,
+        "all below the bar but the picture"
+    );
+    assert!(bands
+        .iter()
+        .all(|band| band.intersection(&picture).is_empty()));
+    assert_eq!(border((100, 100), 20, None)[0], Rect::new(0, 20, 100, 80));
 }

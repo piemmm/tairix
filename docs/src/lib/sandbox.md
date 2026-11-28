@@ -90,7 +90,10 @@ Stability tier: **experimental**.
   `SessionService`, emitting through `FrameOut` straight to the channel,
   so fanning one frame out to many allocates nothing per frame. The owner
   that finds a frame unbelievable ends its worker with `condemn`, the same
-  containment a framing violation takes.
+  containment a framing violation takes. Once contained, `worker_end` reads
+  how the worker ended and `exit_status` the status it ended with, which a
+  worker that stops by itself gives its reason through; `WORKER_BASELINE_BYTES`,
+  what any worker needs beside its frames, is public for an owner sizing one.
 - **`link`** — the worker's end of a session for a worker with work of its
   own between its parent's frames, which cannot wait on its pipe longer than
   that work allows. `WorkerLink::recv` makes at most one read of a
@@ -375,9 +378,11 @@ Stability tier: **experimental**.
   worker parses (`WorkerMemory`), and the worker is spawned under that kind's
   `AddressSpaceBytes` ceiling, its stack included, on one thread: a message parser its two frames
   and a baseline, a document decoder a quarter of the machine's RAM and never
-  less than `DOCUMENT_FLOOR_BYTES` (64 MiB) of document beside them, and an icon
+  less than `DOCUMENT_FLOOR_BYTES` (64 MiB) of document beside them, an icon
   and thumbnail decoder that floor of document and the most a thumbnail's
-  decode may cost, on any machine. The document a worker may be handed is what
+  decode may cost, on any machine, and an emulated machine what its owner
+  sized it to (`WorkerMemory::Machine`), never less than a message parser's,
+  handed no document. The document a worker may be handed is what
   its ceiling leaves beside its frames and, for an artwork decoder, its
   thumbnail (`WorkerMemory::document_bytes`, `rt::document_room`, and the
   launcher's `document_room`): a document grows with the machine, and none is

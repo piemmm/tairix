@@ -14,6 +14,8 @@
 //! it bounds-checks against the structure's `WIRE_LEN` and fails closed with
 //! an [`Errno`] rather than indexing out of range.
 
+use tairix_digits::hex::digit;
+
 use crate::driver::filesystem::NodeTimes;
 use crate::le::{put_i64, put_u32, put_u64, read_i64, read_u32, read_u64};
 use crate::time::Time64;
@@ -238,13 +240,8 @@ impl Filetype {
     /// The three lower-case hexadecimal digits that spell this filetype.
     #[must_use]
     pub const fn hex(self) -> [u8; 3] {
-        let digits = crate::hex::LOWER;
-        let raw = self.0 as usize;
-        [
-            digits[raw >> 8 & 0xF],
-            digits[raw >> 4 & 0xF],
-            digits[raw & 0xF],
-        ]
+        let [high, low] = self.0.to_be_bytes();
+        [digit(high), digit(low >> 4), digit(low)]
     }
 
     /// The `,xxx` suffix a name carries this filetype in.

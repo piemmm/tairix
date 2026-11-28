@@ -15,6 +15,8 @@ workspace = true
 # `Time64` and `CivilTime`: a GeneralizedTime is read into the one instant
 # type and validated by the one calendar, never a second date routine.
 tairix-abi = { path = "../abi", version = "=0.0.0" }
+# The zero-padded decimal digits a GeneralizedTime's fields are spelt in.
+tairix-digits = { path = "../digits", version = "=0.0.0" }
 
 [dev-dependencies]
 # The in-tree fuzz harness draws its inputs through the shared seed/budget

@@ -14,7 +14,7 @@ use tairix_util::defer::JobQueue;
 use crate::front::SessionId;
 
 /// The font worker.
-pub type FontWorker = Worker<(), Job, Done, JobQueue<Job, Done>>;
+pub type FontWorker = Worker<Vec<u8>, Job, Done, JobQueue<Job, Done>>;
 
 /// The jobs waiting at once: a glyph request from each of a few sessions,
 /// beside the desktop's text.
@@ -52,8 +52,9 @@ pub enum Done {
     Desktop(DesktopFont),
 }
 
-/// One job done.
-pub fn serve((): &mut (), job: &mut Job) -> Done {
+/// One job done, `buffer` the font service's replies are received into,
+/// kept between them.
+pub fn serve(buffer: &mut Vec<u8>, job: &mut Job) -> Done {
     match job {
         Job::Relay {
             session,
@@ -62,20 +63,18 @@ pub fn serve((): &mut (), job: &mut Job) -> Done {
         } => Done::Relayed {
             session: *session,
             serial: *serial,
-            reply: relayed(request),
+            reply: relayed(buffer, request),
         },
         Job::Desktop(text) => Done::Desktop(desktop_font(*text)),
     }
 }
 
 /// The font service's reply to `request`, held to the one request the Font
-/// Manager makes.
-fn relayed(request: &[u8]) -> Option<Vec<u8>> {
+/// Manager makes, received into `buffer` and copied out at its own length.
+fn relayed(buffer: &mut Vec<u8>, request: &[u8]) -> Option<Vec<u8>> {
     let request = FontRequest::from_bytes(request).ok()?;
-    let mut reply = Vec::new();
-    let len = tairix_font::relay_outlines(&request, &mut reply)?;
-    reply.truncate(len);
-    Some(reply)
+    let len = tairix_font::relay_outlines(&request, buffer)?;
+    tairix_util::fallible::copied(buffer.get(..len)?)
 }
 
 /// The desktop font `text` names: its family, at its size in sixteenths of

@@ -292,7 +292,9 @@ which byte order the mode's format wants (`ChannelOrder::for_format`,
 refusing a format it has no software encoding for rather than guessing
 and rendering the screen in false colour), and whether a damage
 rectangle is a sub-region or the whole frame (`sub_screen_damage`,
-falling back to a full present rather than presenting a wrong region).
+falling back to a full present rather than presenting a wrong region), and a
+region of changes as a present's damage list of a given length, merged by
+the least growth past it (`fitted_damage`).
 
 They live here because getting any of them wrong is visible on the
 whole screen, and two programs need them: the compositing window

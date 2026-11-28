@@ -71,9 +71,11 @@ fn atof_reads_as_genuine_does_leaving_errno_as_it_is() {
 /// A decimal number's text spread over every kind `strtod` reads and well
 /// past a double's range either way.
 fn random_decimal(prng: &mut Prng) -> String {
-    let digits: String = (0..=prng.below(40))
-        .map(|_| char::from(b'0' + u8::try_from(prng.below(10)).expect("a digit")))
-        .collect();
+    let mut digits = std::vec![0; prng.below(40) + 1];
+    for digit in &mut digits {
+        tairix_digits::decimal::fill(core::slice::from_mut(digit), prng.below(10) as u64);
+    }
+    let digits = String::from_utf8(digits).expect("ASCII digits");
     let point = prng.below(digits.len() + 1);
     let exponent = i32::try_from(prng.below(760)).expect("small") - 380;
     let sign = ["", "-", "+"][prng.below(3)];

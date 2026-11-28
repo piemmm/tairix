@@ -122,6 +122,15 @@ fn fields_give_their_numbers_and_names() {
     assert_eq!(token(Field::Hour24), None);
 }
 
+#[test]
+fn a_numeric_field_writes_its_value_s_low_places() {
+    assert_eq!(digits(1234, 3, false), (*b"234", 3));
+    assert_eq!(digits(1005, 3, true), (*b"5\0\0", 1));
+    assert_eq!(digits(u32::MAX, 2, false), (*b"95\0", 2));
+    assert_eq!(digits(7, 0, true), ([0; 3], 0));
+    assert_eq!(Token::of(b"DayName", Some(123)).as_bytes(), b"DayName23");
+}
+
 const MONTHS: [&[u8]; 12] = [
     b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
 ];

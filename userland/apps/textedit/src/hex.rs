@@ -136,7 +136,7 @@ impl HexLayout {
     #[must_use]
     pub fn offset_text(self, offset: usize, buf: &mut [u8; 16]) -> &str {
         let digits = self.digits.min(buf.len());
-        tairix_util::hex::fill_upper(
+        tairix_digits::hex::fill_upper(
             &mut buf[..digits],
             u64::try_from(offset).unwrap_or(u64::MAX),
         );

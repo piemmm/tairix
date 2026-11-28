@@ -14,63 +14,16 @@
 //! Every function is total, panic-free, and writes only ASCII bytes
 //! into the caller's stack buffer.
 
+use tairix_digits::decimal;
+
 /// Render `value` into `buf` as decimal text and return the populated
 /// sub-slice.
 ///
-/// `buf` is sized so the largest `i32` plus its sign fits without
-/// panicking. The function never panics — including for `i32::MIN`,
-/// whose magnitude is handled by widening to `i64` before negation.
+/// `buf` holds the longest `i32`, `i32::MIN` with its sign, so the
+/// function never panics.
 #[must_use]
 pub fn format_i32(value: i32, buf: &mut [u8; 12]) -> &str {
-    let negative = value < 0;
-    // Use the `u32` unsigned magnitude so `i32::MIN.abs()` does not
-    // overflow. Two-step widening keeps the bit pattern intact.
-    let mut n: u32 = if negative {
-        // `value as i64` widens losslessly; negating the widened value
-        // and casting back to `u32` yields the absolute magnitude.
-        let widened = -i64::from(value);
-        // The magnitude of any `i32` (including `i32::MIN`) fits in a
-        // `u32` exactly: `-i32::MIN as i64 == 2^31` is representable.
-        // The truncation and sign-loss are therefore provably lossless.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        {
-            widened as u32
-        }
-    } else {
-        // A non-negative `i32` fits in `u32` by construction.
-        #[allow(clippy::cast_sign_loss)]
-        {
-            value as u32
-        }
-    };
-    let mut tmp = [0u8; 10];
-    let mut pos = tmp.len();
-    if n == 0 {
-        pos -= 1;
-        tmp[pos] = b'0';
-    } else {
-        while n > 0 {
-            pos -= 1;
-            // `n % 10` is in `0..=9`, the cast to `u8` is lossless.
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                tmp[pos] = b'0' + (n % 10) as u8;
-            }
-            n /= 10;
-        }
-    }
-    let mut out_pos = 0;
-    if negative {
-        buf[out_pos] = b'-';
-        out_pos += 1;
-    }
-    let digits = &tmp[pos..];
-    buf[out_pos..out_pos + digits.len()].copy_from_slice(digits);
-    out_pos += digits.len();
-    // SAFETY-INVARIANT: every byte written above is ASCII (`'-'` or
-    // `b'0'..=b'9'`), so the resulting slice is valid UTF-8 by
-    // construction. Confirmed by the unit tests below.
-    core::str::from_utf8(&buf[..out_pos]).unwrap_or("?")
+    decimal_text(value < 0, u64::from(value.unsigned_abs()), buf)
 }
 
 /// Saturating decimal formatter for `usize`.
@@ -95,25 +48,20 @@ pub fn format_usize(value: usize, buf: &mut [u8; 12]) -> &str {
 /// including the 32-bit `usize` of `wasm32`.
 #[must_use]
 pub fn format_u64(value: u64, buf: &mut [u8; 20]) -> &str {
-    let mut n = value;
-    let mut pos = buf.len();
-    if n == 0 {
-        pos -= 1;
-        buf[pos] = b'0';
-    } else {
-        while n > 0 {
-            pos -= 1;
-            // `n % 10` is in `0..=9`, the cast to `u8` is lossless.
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                buf[pos] = b'0' + (n % 10) as u8;
-            }
-            n /= 10;
-        }
+    decimal_text(false, value, buf)
+}
+
+/// `magnitude` in decimal at the front of `buf`, after a `-` when
+/// `negative`: the text written.
+fn decimal_text(negative: bool, magnitude: u64, buf: &mut [u8]) -> &str {
+    let sign = usize::from(negative);
+    let end = sign + decimal::significant(magnitude);
+    if negative {
+        buf[0] = b'-';
     }
-    // SAFETY-INVARIANT: every byte written above is `b'0'..=b'9'`, so the
-    // slice is valid UTF-8 by construction. Confirmed by the unit tests.
-    core::str::from_utf8(&buf[pos..]).unwrap_or("?")
+    decimal::fill(&mut buf[sign..end], magnitude);
+    // Only a sign and digits were written, so the text is ASCII.
+    core::str::from_utf8(&buf[..end]).unwrap_or("?")
 }
 
 /// Render `value` into `buf` as a fixed-width 16-nibble lowercase hex
@@ -124,7 +72,7 @@ pub fn format_u64(value: u64, buf: &mut [u8; 20]) -> &str {
 /// structure that would help an attacker correlate them.
 #[must_use]
 pub fn format_hex_u64(value: u64, buf: &mut [u8; 16]) -> &str {
-    crate::hex::fill(buf, value);
+    tairix_digits::hex::fill(buf, value);
     core::str::from_utf8(&buf[..]).unwrap_or("?")
 }
 
@@ -196,7 +144,7 @@ pub fn format_hex_bytes<'b>(bytes: &[u8], buf: &'b mut [u8]) -> &'b str {
     let rendered = bytes.len().min(buf.len() / 2);
     let (slots, _odd_trailing_byte) = buf.as_chunks_mut::<2>();
     for (byte, slot) in bytes.iter().zip(slots.iter_mut()) {
-        *slot = crate::hex::digits(*byte);
+        *slot = tairix_digits::hex::digits(*byte);
     }
     core::str::from_utf8(&buf[..rendered * 2]).unwrap_or("?")
 }

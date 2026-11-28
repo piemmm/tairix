@@ -1010,6 +1010,7 @@ name = "tairix-abi"
 version = "0.0.0"
 dependencies = [
  "loom",
+ "tairix-digits",
  "tairix-fuzzseed",
  "tairix-mix",
 ]
@@ -1108,6 +1109,7 @@ version = "0.0.0"
 dependencies = [
  "loom",
  "tairix-abi",
+ "tairix-digits",
  "tairix-fdt",
  "tairix-fuzzseed",
  "tairix-log",
@@ -1346,6 +1348,7 @@ name = "tairix-cc"
 version = "0.0.0"
 dependencies = [
  "tairix-crypto",
+ "tairix-digits",
  "tairix-util",
 ]
 
@@ -1492,11 +1495,11 @@ dependencies = [
  "tairix-buildcfg",
  "tairix-caps",
  "tairix-crypto",
+ "tairix-digits",
  "tairix-fuzzseed",
  "tairix-log",
  "tairix-rt",
  "tairix-users",
- "tairix-util",
  "zeroize",
 ]
 
@@ -1715,6 +1718,7 @@ name = "tairix-der"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
+ "tairix-digits",
  "tairix-fuzzseed",
 ]
 
@@ -1797,6 +1801,7 @@ dependencies = [
  "tairix-buildcfg",
  "tairix-caps",
  "tairix-devmatch",
+ "tairix-digits",
  "tairix-hash",
  "tairix-log",
  "tairix-netconfig",
@@ -1825,6 +1830,10 @@ version = "0.0.0"
 dependencies = [
  "tairix-fuzzseed",
 ]
+
+[[package]]
+name = "tairix-digits"
+version = "0.0.0"
 
 [[package]]
 name = "tairix-dirname"
@@ -2337,6 +2346,7 @@ dependencies = [
  "tairix-crc32",
  "tairix-crypto",
  "tairix-dfs",
+ "tairix-digits",
  "tairix-fsmeta",
  "tairix-fsprobe",
  "tairix-fsserve",
@@ -2417,6 +2427,7 @@ dependencies = [
  "tairix-bytedev",
  "tairix-compress",
  "tairix-crc32",
+ "tairix-digits",
  "tairix-fsmeta",
  "tairix-fsprobe",
  "tairix-fsserve",
@@ -2437,6 +2448,7 @@ dependencies = [
  "tairix-buildcfg",
  "tairix-bytedev",
  "tairix-collections",
+ "tairix-digits",
  "tairix-fsmeta",
  "tairix-fsprobe",
  "tairix-fsserve",
@@ -2838,6 +2850,7 @@ name = "tairix-fat"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
+ "tairix-digits",
  "tairix-fuzzseed",
 ]
 
@@ -2981,6 +2994,7 @@ name = "tairix-fsmeta"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
+ "tairix-digits",
  "tairix-fat",
  "tairix-fuzzseed",
  "tairix-inline",
@@ -3459,6 +3473,7 @@ dependencies = [
  "tairix-crypto",
  "tairix-devmatch",
  "tairix-devmgr",
+ "tairix-digits",
  "tairix-drv-audio-virtio-snd",
  "tairix-drv-bus-mmio",
  "tairix-drv-bus-virtio",
@@ -3533,6 +3548,7 @@ dependencies = [
  "tairix-crc32c",
  "tairix-crypto",
  "tairix-devmatch",
+ "tairix-digits",
  "tairix-fbcon",
  "tairix-fsmeta",
  "tairix-fsserve",
@@ -3813,6 +3829,7 @@ name = "tairix-keymap"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
+ "tairix-digits",
  "tairix-input",
  "tairix-vt",
 ]
@@ -3879,6 +3896,7 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-crypto",
+ "tairix-digits",
  "tairix-fuzzseed",
  "tairix-inline",
  "tairix-visible",
@@ -4042,6 +4060,7 @@ dependencies = [
  "tairix-appconf",
  "tairix-arch-aarch64",
  "tairix-crypto",
+ "tairix-digits",
  "tairix-drv-audio-bcm2711-pwm",
  "tairix-drv-display-bcm2711-hvs",
  "tairix-drv-fs-arxfs",
@@ -4125,11 +4144,13 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-collections",
+ "tairix-digits",
  "tairix-fuzzseed",
  "tairix-hash",
  "tairix-inline",
  "tairix-mix",
  "tairix-net",
+ "tairix-util",
  "tairix-visible",
  "tairix-xml",
 ]
@@ -4231,6 +4252,7 @@ dependencies = [
 name = "tairix-openbasic"
 version = "0.0.0"
 dependencies = [
+ "tairix-digits",
  "tairix-fuzzseed",
 ]
 
@@ -4250,6 +4272,7 @@ dependencies = [
  "tairix-crt",
  "tairix-crypto",
  "tairix-dfs",
+ "tairix-digits",
  "tairix-font",
  "tairix-fscopy",
  "tairix-fuzzseed",
@@ -4293,6 +4316,7 @@ dependencies = [
  "tairix-buildcfg",
  "tairix-colour",
  "tairix-controls",
+ "tairix-digits",
  "tairix-font",
  "tairix-geometry",
  "tairix-help",
@@ -4351,6 +4375,7 @@ name = "tairix-path"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
+ "tairix-digits",
  "tairix-fuzzseed",
  "tairix-util",
 ]
@@ -4395,6 +4420,7 @@ dependencies = [
  "tairix-controls",
  "tairix-cp437",
  "tairix-crt",
+ "tairix-digits",
  "tairix-fat",
  "tairix-font",
  "tairix-fscopy",
@@ -4469,6 +4495,7 @@ dependencies = [
  "tairix-audio",
  "tairix-buildcfg",
  "tairix-curses",
+ "tairix-digits",
  "tairix-help",
  "tairix-player",
  "tairix-rt",
@@ -4499,6 +4526,7 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
+ "tairix-digits",
  "tairix-help",
  "tairix-rt",
  "tairix-util",
@@ -4510,6 +4538,7 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
+ "tairix-digits",
  "tairix-fuzzseed",
  "tairix-path",
  "tairix-reclaim",
@@ -4702,7 +4731,9 @@ dependencies = [
  "tairix-collections",
  "tairix-controls",
  "tairix-crt",
+ "tairix-display",
  "tairix-font",
+ "tairix-fsmeta",
  "tairix-geometry",
  "tairix-hash",
  "tairix-help",
@@ -4737,6 +4768,7 @@ dependencies = [
  "tairix-collections",
  "tairix-crc32",
  "tairix-crc32c",
+ "tairix-digits",
  "tairix-fuzzseed",
  "tairix-softfloat",
 ]
@@ -4745,6 +4777,7 @@ dependencies = [
 name = "tairix-riscos-basic"
 version = "0.0.0"
 dependencies = [
+ "tairix-digits",
  "tairix-fscopy",
  "tairix-fuzzseed",
  "tairix-openbasic",
@@ -4760,6 +4793,7 @@ dependencies = [
 name = "tairix-riscos-clib"
 version = "0.0.0"
 dependencies = [
+ "tairix-digits",
  "tairix-fscopy",
  "tairix-fuzzseed",
  "tairix-riscos-arm",
@@ -4795,6 +4829,7 @@ dependencies = [
  "tairix-abi",
  "tairix-browse",
  "tairix-collections",
+ "tairix-digits",
  "tairix-filecore",
  "tairix-fscopy",
  "tairix-fsmeta",
@@ -4845,6 +4880,7 @@ dependencies = [
  "tairix-abi",
  "tairix-collections",
  "tairix-compress",
+ "tairix-digits",
  "tairix-fsmeta",
  "tairix-fuzzseed",
  "tairix-hash",
@@ -4872,6 +4908,7 @@ dependencies = [
  "tairix-fuzzseed",
  "tairix-hash",
  "tairix-log",
+ "tairix-machines",
  "tairix-obey",
  "tairix-reclaim",
  "tairix-riscos-arm",
@@ -4881,6 +4918,7 @@ dependencies = [
  "tairix-riscos-vdu",
  "tairix-sandbox",
  "tairix-tz",
+ "tairix-util",
 ]
 
 [[package]]
@@ -4889,6 +4927,7 @@ version = "0.0.0"
 dependencies = [
  "tairix-collections",
  "tairix-colour",
+ "tairix-digits",
  "tairix-drawing",
  "tairix-fscopy",
  "tairix-fuzzseed",
@@ -5008,6 +5047,7 @@ dependencies = [
  "tairix-buildcfg",
  "tairix-colour",
  "tairix-controls",
+ "tairix-digits",
  "tairix-font",
  "tairix-geometry",
  "tairix-input",
@@ -5306,6 +5346,7 @@ dependencies = [
 name = "tairix-signkeys"
 version = "0.0.0"
 dependencies = [
+ "tairix-digits",
  "tairix-util",
 ]
 
@@ -5364,6 +5405,7 @@ dependencies = [
 name = "tairix-softfloat"
 version = "0.0.0"
 dependencies = [
+ "tairix-digits",
  "tairix-fuzzseed",
 ]
 
@@ -5473,6 +5515,7 @@ name = "tairix-supervisor"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
+ "tairix-digits",
  "tairix-fuzzseed",
  "tairix-util",
  "tairix-vt",
@@ -9714,6 +9757,7 @@ dependencies = [
  "tairix-buildcfg",
  "tairix-colour",
  "tairix-controls",
+ "tairix-digits",
  "tairix-font",
  "tairix-geometry",
  "tairix-help",
@@ -9959,6 +10003,7 @@ dependencies = [
  "tairix-abi",
  "tairix-caps",
  "tairix-crypto",
+ "tairix-digits",
  "tairix-fuzzseed",
  "tairix-util",
 ]
@@ -9981,6 +10026,7 @@ name = "tairix-util"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
+ "tairix-digits",
  "tairix-fuzzseed",
  "tairix-visible",
 ]
@@ -10049,6 +10095,7 @@ dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
  "tairix-curses",
+ "tairix-digits",
  "tairix-help",
  "tairix-rt",
  "tairix-termcap",
@@ -10098,6 +10145,7 @@ name = "tairix-vt"
 version = "0.0.0"
 dependencies = [
  "proptest",
+ "tairix-digits",
  "tairix-fuzzseed",
  "tairix-visible",
 ]
@@ -10124,6 +10172,7 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
+ "tairix-digits",
  "tairix-help",
  "tairix-rt",
  "tairix-util",

@@ -247,7 +247,7 @@ fn hex_value(byte: u8) -> Result<u8, ParseError> {
 /// Write `bytes` to `out` as lowercase hex.
 fn write_hex(out: &mut dyn fmt::Write, bytes: &[u8]) -> fmt::Result {
     for &byte in bytes {
-        for digit in tairix_util::hex::digits(byte) {
+        for digit in tairix_digits::hex::digits(byte) {
             out.write_char(char::from(digit))?;
         }
     }

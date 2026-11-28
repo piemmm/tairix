@@ -13,9 +13,10 @@
 //! [`Host::answer_fetch`] or [`Host::answer_store`], so the owner's storage
 //! may be as slow as it is without stalling anything but the guest.
 //!
-//! Input beyond the credit window waits here, in order: motion run together,
-//! and a key pressed into a full queue dropped with its release, as a
-//! keyboard's own buffer overruns.
+//! Input beyond the credit window waits here, in order, in
+//! `tairix_machines::input`'s queue: motion run together, and a key pressed
+//! into a full queue dropped with its release, as a keyboard's own buffer
+//! overruns.
 //!
 //! A machine resumed is handed its snapshot here, the host answering each
 //! piece the worker recalls; one suspended sends its snapshot here, which the
@@ -39,9 +40,9 @@ use crate::folder;
 use crate::link::debug::{Debug, Seen};
 use crate::link::layout::{Layout, MAX_ADAPTERS, PIXEL};
 use crate::link::{
-    most_kept, takes_key, typeable, Command, Dropped, Event, Form, InsertRefusal, Installed,
-    Refusal, Resume, Setup, Text, Unkept, COMPILE_WINDOW, FRONT_INBOUND, FRONT_OUTBOUND,
-    INPUT_WINDOW, KEPT_PIECE, MAX_MEDIA, MAX_RUN, QUEUE_MOST, TYPE_WINDOW,
+    most_kept, typeable, Command, Event, Form, InsertRefusal, Installed, Refusal, Resume, Setup,
+    Text, Unkept, COMPILE_WINDOW, FRONT_INBOUND, FRONT_OUTBOUND, INPUT_WINDOW, KEPT_PIECE,
+    MAX_MEDIA, MAX_RUN, TYPE_WINDOW,
 };
 use crate::ports::game::Sticks;
 use crate::storage::hdc::{LowLevel, MAX_TRACKS};
@@ -53,6 +54,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use tairix_abi::time::CivilTime;
 use tairix_log::Sink;
+use tairix_machines::input::{InputQueue, Queued};
 use tairix_reclaim::PressureBand;
 use tairix_sandbox::session::{
     SandboxSession, SessionBounds, SessionDescriptors, SessionError, SessionTransport,
@@ -363,6 +365,51 @@ impl Held {
     }
 }
 
+impl Queued for Held {
+    fn run_together(&mut self, next: &Self) -> bool {
+        match (self, *next) {
+            (
+                Self::Mouse { dx, dy, buttons },
+                Self::Mouse {
+                    dx: more_x,
+                    dy: more_y,
+                    buttons: now,
+                },
+            ) if *buttons == now => {
+                *dx = dx.saturating_add(more_x);
+                *dy = dy.saturating_add(more_y);
+                true
+            }
+            (
+                Self::Pointer {
+                    adapter,
+                    x,
+                    y,
+                    buttons,
+                },
+                Self::Pointer {
+                    adapter: on,
+                    x: at_x,
+                    y: at_y,
+                    buttons: now,
+                },
+            ) if (*adapter, *buttons) == (on, now) => {
+                (*x, *y) = (at_x, at_y);
+                true
+            }
+            (Self::Sticks(held), Self::Sticks(sticks)) => {
+                *held = sticks;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn is_key(&self) -> bool {
+        matches!(self, Self::Key(..) | Self::ReleaseKeys)
+    }
+}
+
 /// The front-end's side of one machine's session.
 pub struct Host<T: SessionTransport, S: Sink> {
     session: SandboxSession<T, S>,
@@ -392,8 +439,7 @@ pub struct Host<T: SessionTransport, S: Sink> {
     /// Credited commands sent, and the count the worker last acknowledged.
     sent: u32,
     acked: u32,
-    held: VecDeque<Held>,
-    dropped: Dropped,
+    held: InputQueue<Held>,
     /// The last event's payload, which an event lends from.
     event: Vec<u8>,
     frames: [Vec<u8>; MAX_ADAPTERS],
@@ -511,8 +557,7 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
         }
         let mut media = Vec::new();
         media.try_reserve_exact(MAX_MEDIA).map_err(|_| memory)?;
-        let mut held = VecDeque::new();
-        held.try_reserve_exact(QUEUE_MOST).map_err(|_| memory)?;
+        let held = InputQueue::with_room().ok_or(memory)?;
         let mut blocks = Vec::new();
         blocks
             .try_reserve_exact(COMPILE_WINDOW)
@@ -564,7 +609,6 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
             sent: 0,
             acked: 0,
             held,
-            dropped: Dropped::default(),
             event: Vec::new(),
             frames,
             out: Vec::new(),
@@ -762,12 +806,19 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
         if self.ended.is_some() {
             return Err(Refused::Ended);
         }
-        if self.held.len() >= QUEUE_MOST {
+        if !self.held.push(held) {
             return Err(Refused::Full);
         }
-        self.held.push_back(held);
         self.flush();
         Ok(())
+    }
+
+    /// `held` run together with the newest command held where the two are
+    /// one run, else queued behind it.
+    fn hold_run(&mut self, held: Held) {
+        if !self.held.run_together(&held) {
+            let _ = self.hold(held);
+        }
     }
 
     /// Run the machine.
@@ -890,63 +941,30 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
         if down {
             self.stop_typing();
         }
-        if !down && self.dropped.release(scan) {
-            return;
+        if self.held.admit_key(scan, down) {
+            let _ = self.hold(Held::Key(scan, down));
         }
-        if !takes_key(self.held.len(), down) {
-            self.dropped.press(scan);
-            return;
-        }
-        let _ = self.hold(Held::Key(scan, down));
     }
 
     /// Every held key comes up: the window lost the keyboard. It is never
     /// refused for a full queue: the key events still waiting are moot once
     /// it is sent, so they give way to it.
     pub fn release_keys(&mut self) {
-        self.dropped.clear();
-        if self.held.len() >= QUEUE_MOST {
-            self.held
-                .retain(|held| !matches!(held, Held::Key(..) | Held::ReleaseKeys));
-        }
+        self.held.ready_release_all();
         let _ = self.hold(Held::ReleaseKeys);
     }
 
     /// The serial mouse moves with `buttons` held: run together with the
     /// motion already waiting while the buttons stand as they did.
     pub fn mouse(&mut self, dx: i32, dy: i32, buttons: u8) {
-        if let Some(Held::Mouse {
-            dx: x,
-            dy: y,
-            buttons: held,
-        }) = self.held.back_mut()
-        {
-            if *held == buttons {
-                *x = x.saturating_add(dx);
-                *y = y.saturating_add(dy);
-                return;
-            }
-        }
-        let _ = self.hold(Held::Mouse { dx, dy, buttons });
+        self.hold_run(Held::Mouse { dx, dy, buttons });
     }
 
     /// The host's pointer stands at dot `x` of line `y` of adapter
     /// `adapter`'s frame with `buttons` held: the latest place in a run with
     /// the buttons as they stand is the one that matters.
     pub fn point(&mut self, adapter: u8, x: u16, y: u16, buttons: u8) {
-        if let Some(Held::Pointer {
-            adapter: on,
-            x: at_x,
-            y: at_y,
-            buttons: held,
-        }) = self.held.back_mut()
-        {
-            if (*on, *held) == (adapter, buttons) {
-                (*at_x, *at_y) = (x, y);
-                return;
-            }
-        }
-        let _ = self.hold(Held::Pointer {
+        self.hold_run(Held::Pointer {
             adapter,
             x,
             y,
@@ -957,11 +975,7 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
     /// The joysticks stand as `sticks`: the latest of a run of readings is
     /// the one that matters.
     pub fn sticks(&mut self, sticks: Sticks) {
-        if let Some(Held::Sticks(held)) = self.held.back_mut() {
-            *held = sticks;
-            return;
-        }
-        let _ = self.hold(Held::Sticks(sticks));
+        self.hold_run(Held::Sticks(sticks));
     }
 
     /// The front-end's sound buffer holds `frames`.

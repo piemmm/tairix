@@ -56,7 +56,7 @@ impl Memory {
     /// keep besides under `overhead`.
     pub(crate) fn zeroed(len: u64, charge: Charge, overhead: Charge) -> Result<Self, Error> {
         let words = usize::try_from(len.div_ceil(4)).map_err(|_| Error::OutOfMemory)?;
-        let words = tairix_util::fallible::filled(words, 0u32).ok_or(Error::OutOfMemory)?;
+        let words = tairix_util::fallible::zeroed(words).ok_or(Error::OutOfMemory)?;
         Ok(Self {
             words: Fair::new(words),
             charge,

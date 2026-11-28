@@ -29,8 +29,9 @@ Stability: `experimental`.
   where the worker could have sent it, and a session that ended reported with
   the contexts that were running.
 - `host` — the front end's side of one worker, driven without blocking:
-  commands queued in order, events believed, damage copied out of the ring,
-  input held past a context's credit.
+  commands queued in order, events believed, damage copied out of the ring
+  and its space given back once the command saying so is queued, input held
+  past a context's credit in `tairix_machines::input`'s queue.
 
 It holds no `unsafe` code. `tests/fuzz_protocol.rs` is its fuzz harness and
 `tests/worker.rs` runs the worker over the real kernel, filing system and

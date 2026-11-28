@@ -231,7 +231,7 @@ fn descriptors(
     let serial: Vec<u8> = options
         .serial
         .iter()
-        .flat_map(|&byte| tairix_util::hex::upper_digits(byte))
+        .flat_map(|&byte| tairix_digits::hex::upper_digits(byte))
         .collect();
     let set = core::str::from_utf8(&serial).map_err(|_| DriverError::OutOfRange)?;
     let mut set_identifier = alloc::string::String::from(set);

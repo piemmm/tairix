@@ -60,8 +60,8 @@ hidden character it needs is `lib/visible`'s (`docs/src/lib/visible.md`).
   refuses. `filled` and `collected` reserve exactly what a one-shot
   buffer needs; `grow_to` reserves amortised for a scratch grown across
   uses, so repeated growth is not quadratic; `reserve` serves a buffer
-  filled by pushing; `zeroed` asks the allocator for its bytes zeroed, so
-  one that hands out pages as the kernel mapped them writes none, and a
+  filled by pushing; `zeroed` asks the allocator for its integers zeroed,
+  so one that hands out pages as the kernel mapped them writes none, and a
   large buffer filled only in part — the RAR decoder's PPMd model — costs
   the pages written rather than its length. The rasteriser's surfaces and resample plans
   (`lib/raster`), the compositor's scan-out frame and layer buffers
@@ -96,7 +96,7 @@ hidden character it needs is `lib/visible`'s (`docs/src/lib/visible.md`).
   addresses and byte runs into `lib/log`'s structured field values without
   touching an allocator on the hot path: the kernel's audit and syscall
   fields, the drivers' and services' log fields, and the QEMU verticals'
-  expected lines.
+  expected lines. They write `lib/digits`' digits, with a sign or a prefix.
 * `size` — the GNU coreutils size vocabulary shared by the `du` and
   `df` command apps (`plans/APPS.md`): the `-B`/`--block-size` grammar
   (`512`, `1K`, `1MiB`, `1GB`, `c`/`w`/`b` byte suffixes, and the
@@ -314,17 +314,14 @@ hidden character it needs is `lib/visible`'s (`docs/src/lib/visible.md`).
   `-n -N` elide modes and `tail`'s `-c N` / `-n N` last-N modes are two
   policies over one mechanism whose memory cost is N, never the input
   size — a 100 TB+ file is a constant-memory read.
-* `hex` — hexadecimal text: `digits` and `upper_digits` spell a byte as two
-  digits in either case, and `decode_into` reads a string in either case
-  straight into the caller's buffer, answering whether it spelled exactly
-  that many bytes, so a key is never staged where its holder cannot erase
-  it; `fill` and `fill_upper` write a number's low nibbles at a fixed width,
-  and `significant` counts its digits with its leading noughts dropped. The
-  build's signing key set, `mkimage`'s root key file, `tools/cc`'s checksum
-  pins and the zone-store compiler's source pins read the one definition, and
-  the path parser's staging names, the UDF formatter's volume set and TAIRiX
-  Bridge's numbers are spelt by it. `lib/abi`, which this crate depends on,
-  and the fatal report, which links no allocator, keep digits of their own.
+* `hex` — hexadecimal byte strings: `encode` writes bytes as lowercase text,
+  and `decode_into` reads a string in either case straight into the caller's
+  buffer, answering whether it spelled exactly that many bytes, so a key is
+  never staged where its holder cannot erase it. The build's signing key set,
+  `tools/cc`'s checksum pins and the zone-store compiler's source pins are
+  read by it. The digits it writes are `lib/digits`' (`docs/src/lib/digits.md`), which
+  links no allocator, so `lib/abi` and the fatal report spell theirs there
+  too.
 * `hexdump` — the classic hex dump's shape as every hex view draws it:
   `BYTES_PER_ROW` bytes a row, an offset column `offset_digits` wide (never
   narrower than eight digits, wider only past 4 GiB), and `ascii_of`, which
@@ -430,6 +427,14 @@ hidden character it needs is `lib/visible`'s (`docs/src/lib/visible.md`).
   so distinct names never compare equal. The place chooser and the program
   library's search match by the fold, and `lib/tz`'s place listing, Settings'
   region list and the program library sort by the order.
+* `uuid` — a UUID's text as RFC 9562 writes it: `spell` writes a UUID's
+  sixteen bytes (`lib/abi`'s `UUID_LEN`) in order as lowercase hex, a dash
+  before the fifth, seventh, ninth and eleventh, into a `Text` of `TEXT_LEN`
+  bytes that displays as it is, and `read` takes such a text back with its
+  digits in either case, refusing any other. WS-Discovery's message ids (`lib/net`),
+  the path parser's volume ids (`lib/path`, which admits only the lowercase
+  spelling it renders) and TAIRiX Bridge's `OS_ConvertVariform` UUIDs are
+  written by the one definition.
 
 ## How to grow the crate
 

@@ -19,6 +19,9 @@ test-util = []
 workspace = true
 
 [dependencies]
+# The digits identifiers, filetypes and records are written in, from a crate
+# that links no allocator, as this one links none.
+tairix-digits = { path = "../digits", version = "=0.0.0" }
 # SplitMix64, which a load bias is drawn from its seed with.
 tairix-mix = { path = "../mix", version = "=0.0.0" }
 

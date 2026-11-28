@@ -10482,18 +10482,21 @@ fn the_zone_store_is_delegated_to_any_attested_application() {
     shell.set_own_app(Some(own));
 
     assert_eq!(
-        shell.zone_store_descriptor(Some(&settings)),
+        shell.zone_store_descriptor(Some(&settings), ASKER),
         Err(Errno::NotFound),
         "no store held"
     );
     shell.set_zones(Some(held_zones()));
-    assert_eq!(shell.zone_store_descriptor(Some(&settings)), Ok(9));
-    assert_eq!(shell.zone_store_descriptor(Some(&other)), Ok(9));
+    assert_eq!(shell.zone_store_descriptor(Some(&settings), ASKER), Ok(9));
+    assert_eq!(shell.zone_store_descriptor(Some(&other), ASKER), Ok(9));
     assert_eq!(
-        shell.zone_store_descriptor(None),
+        shell.zone_store_descriptor(None, ASKER),
         Err(Errno::PermissionDenied)
     );
 }
+
+/// The process a zone-store request in these tests comes from.
+const ASKER: tairix_abi::ProcId = tairix_abi::ProcId::from_raw([0x11; 16]);
 
 /// The zone the clock reads, resolved against the store, is what every
 /// windowed application is told; with no store there is none to tell.
@@ -10520,6 +10523,28 @@ fn the_clock_s_zone_is_published_as_it_was_resolved() {
         Some(String::from("Asia/Kolkata")),
         "the user's choice"
     );
+}
+
+/// A change of the zone alone moves the zone the desktop describes to every
+/// application, which the session tells once its clock has adopted it.
+#[test]
+fn a_zone_changed_alone_is_the_zone_the_desktop_describes() {
+    let (mut shell, comp) = headless_desktop();
+    shell.set_zones(Some(held_zones()));
+    let described = |shell: &DesktopShell| {
+        desktop_info(&comp, shell)
+            .expect("described")
+            .zone()
+            .map(|zone| String::from(zone.as_str()))
+    };
+    let _ = shell.adopt_civil(&DesktopSettings::default());
+    assert_eq!(described(&shell), Some(String::from("Europe/London")));
+    let chosen = DesktopSettings {
+        time_zone: tairix_abi::zone::ZoneName::new("Asia/Kolkata"),
+        ..DesktopSettings::default()
+    };
+    let _ = shell.adopt_civil(&chosen);
+    assert_eq!(described(&shell), Some(String::from("Asia/Kolkata")));
 }
 
 /// The documents folders installed manifests name, by bundle id, and the
@@ -10675,18 +10700,35 @@ fn a_settings_only_request_refused_to_another_caller_is_recorded() {
     );
     assert_eq!(refused(), 3);
     assert_eq!(
-        shell.zone_store_descriptor(Some(&files)),
+        shell.zone_store_descriptor(Some(&files), ASKER),
         Err(Errno::NotFound),
         "any application may take the zone store: this session holds none"
     );
     assert_eq!(refused(), 3, "the zone store is no component's alone");
 }
 
+/// Counts the events of one id that name [`ASKER`] as the process asking.
+struct NamingAsker(tairix_log::EventId, core::sync::atomic::AtomicUsize);
+
+impl tairix_log::Sink for NamingAsker {
+    fn write_event(&self, event: &tairix_log::Event<'_>) {
+        let mut hex = [0u8; tairix_abi::PROC_ID_HEX_LEN];
+        let asker = tairix_log::FieldValue::Str(ASKER.write_hex(&mut hex));
+        let named = event
+            .fields
+            .iter()
+            .any(|field| field.key == "process" && field.value == asker);
+        if event.id == self.0 && named {
+            self.1.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// The zone store refused to a caller no application is attested as is on
-/// the audit trail.
+/// the audit trail, naming the process that asked.
 #[test]
 fn the_zone_store_refused_to_an_unattested_caller_is_recorded() {
-    static REFUSALS: RefusalCount = RefusalCount(
+    static REFUSALS: NamingAsker = NamingAsker(
         crate::UNATTESTED_REQUEST_REFUSED,
         core::sync::atomic::AtomicUsize::new(0),
     );
@@ -10702,12 +10744,12 @@ fn the_zone_store_refused_to_an_unattested_caller_is_recorded() {
     let files = tairix_abi::AppIdentity::new("os.tairix.files", publisher).expect("identity");
     let refused = || REFUSALS.1.load(core::sync::atomic::Ordering::Relaxed);
     assert_eq!(
-        shell.zone_store_descriptor(Some(&files)),
+        shell.zone_store_descriptor(Some(&files), ASKER),
         Err(Errno::NotFound)
     );
     assert_eq!(refused(), 0, "an attested caller is answered");
     assert_eq!(
-        shell.zone_store_descriptor(None),
+        shell.zone_store_descriptor(None, ASKER),
         Err(Errno::PermissionDenied)
     );
     assert_eq!(refused(), 1);

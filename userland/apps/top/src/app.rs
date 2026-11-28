@@ -200,7 +200,10 @@ fn title_line(model: &Model) -> String {
     }
     if let Some(load) = &summary.load {
         line.push_str(", ");
-        push_usize(&mut line, load.users as usize);
+        line.push_str(tairix_util::fmt::format_u64(
+            u64::from(load.users),
+            &mut [0; 20],
+        ));
         line.push_str(if load.users == 1 { " user" } else { " users" });
         line.push_str(", load average: ");
         // `write!` into the existing string cannot fail and avoids an
@@ -298,9 +301,9 @@ pub(crate) fn process_row(model: &Model, row: &Row) -> String {
     let user = if let Some(name) = model.user_name(record.uid) {
         shorten(name, 8)
     } else {
-        let mut uid = String::new();
-        push_usize(&mut uid, record.uid as usize);
-        shorten(&uid, 8)
+        let mut digits = [0; 20];
+        let uid = tairix_util::fmt::format_u64(u64::from(record.uid), &mut digits);
+        shorten(uid, 8)
     };
     format!(
         "{:>7} {:<8} {:>SIZE_WIDTH$} {} {:>5} {:>5} {:>10} {}",
@@ -332,25 +335,6 @@ pub(crate) fn format_time_plus(ns: u64) -> String {
     let centis = ns / 10_000_000;
     let seconds = centis / 100;
     format!("{}:{:02}.{:02}", seconds / 60, seconds % 60, centis % 100)
-}
-
-/// Append a base-ten `usize` without pulling in `format!`'s machinery for a
-/// hot path; the counts are small.
-fn push_usize(out: &mut String, mut value: usize) {
-    if value == 0 {
-        out.push('0');
-        return;
-    }
-    let mut digits = [0u8; 20];
-    let mut len = 0;
-    while value > 0 {
-        digits[len] = b'0' + u8::try_from(value % 10).unwrap_or(0);
-        value /= 10;
-        len += 1;
-    }
-    for &digit in digits[..len].iter().rev() {
-        out.push(char::from(digit));
-    }
 }
 
 /// Write `text` at the start of `row`, padded with spaces to `cols` columns

@@ -49,10 +49,10 @@ impl Machine<'_, '_> {
 /// number where there are four at most, each field followed by a space.
 fn head(address: u32, bytes: &[u8]) -> [u8; 18] {
     let mut head = [b' '; 18];
-    tairix_util::hex::fill_upper(&mut head[..8], u64::from(address));
+    tairix_digits::hex::fill_upper(&mut head[..8], u64::from(address));
     if (1..=4).contains(&bytes.len()) {
         let value = bytes.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b));
-        tairix_util::hex::fill_upper(&mut head[9..9 + 2 * bytes.len()], value);
+        tairix_digits::hex::fill_upper(&mut head[9..9 + 2 * bytes.len()], value);
     }
     head
 }

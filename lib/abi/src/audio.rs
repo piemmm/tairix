@@ -467,17 +467,6 @@ impl AudioGain {
     }
 }
 
-/// How many decimal digits `value` is spelled in.
-const fn decimal_digits(value: u16) -> usize {
-    let mut digits = 1;
-    let mut rest = value / 10;
-    while rest > 0 {
-        digits += 1;
-        rest /= 10;
-    }
-    digits
-}
-
 impl core::fmt::Display for AudioGain {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let magnitude = self.0.unsigned_abs();
@@ -532,7 +521,8 @@ impl AudioLocation {
 
     /// The longest spelling [`Display`](core::fmt::Display) writes: sixteen
     /// hex digits, a dot, and the highest endpoint index.
-    pub const TEXT_MAX: usize = 16 + 1 + decimal_digits(MAX_DEVICE_ENDPOINTS - 1);
+    pub const TEXT_MAX: usize =
+        16 + 1 + tairix_digits::decimal::significant((MAX_DEVICE_ENDPOINTS - 1) as u64);
 
     /// The endpoint's index on its device.
     #[must_use]

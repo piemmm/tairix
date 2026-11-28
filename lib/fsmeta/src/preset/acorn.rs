@@ -15,6 +15,7 @@ use core::cmp::Ordering;
 use tairix_abi::driver::filesystem::{NameMatching, StampField};
 use tairix_abi::time::Time64;
 use tairix_abi::DriverError;
+use tairix_digits::hex;
 
 use crate::MetadataError;
 
@@ -566,10 +567,7 @@ pub fn encode_typed(filetype: Filetype, centiseconds: u64) -> Result<(u32, u32),
 #[must_use]
 pub fn addr_to_value(addr: u32) -> [u8; 8] {
     let mut out = [0u8; 8];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let shift = 28 - 4 * u32::try_from(i).unwrap_or(0);
-        *slot = hex_digit(u8::try_from((addr >> shift) & 0xF).unwrap_or(0));
-    }
+    hex::fill(&mut out, u64::from(addr));
     out
 }
 
@@ -1037,10 +1035,7 @@ pub fn datestamp_to_value(centiseconds: u64) -> Result<[u8; 10], MetadataError> 
         return Err(MetadataError::NotRepresentable);
     }
     let mut out = [0u8; 10];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let shift = 36 - 4 * u32::try_from(i).unwrap_or(0);
-        *slot = hex_digit(u8::try_from((centiseconds >> shift) & 0xF).unwrap_or(0));
-    }
+    hex::fill(&mut out, centiseconds);
     Ok(out)
 }
 
@@ -1061,14 +1056,6 @@ pub fn datestamp_from_value(value: &[u8]) -> Result<u64, MetadataError> {
         out = (out << 4) | u64::from(nibble);
     }
     Ok(out)
-}
-
-/// The lowercase-hex character for a nibble `0..=15`.
-fn hex_digit(nibble: u8) -> u8 {
-    match nibble {
-        0..=9 => b'0' + nibble,
-        _ => b'a' + (nibble - 10),
-    }
 }
 
 /// The nibble value of a hex character (upper or lower case), or `None`.

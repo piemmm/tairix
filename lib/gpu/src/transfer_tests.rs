@@ -82,6 +82,36 @@ fn rows_of_one_copy_are_swept_along_the_axis_they_are_split_on() {
 }
 
 #[test]
+fn regions_only_read_are_never_tested_against_each_other() {
+    let texel = |x: u32, written: bool| {
+        let region = Region {
+            level: 0,
+            layers: (0, 1),
+            origin: Origin3d { x, y: 0, z: 0 },
+            extent: Extent3d {
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+            aspect: Aspects::COLOR,
+        };
+        (region, written)
+    };
+    let mut regions: alloc::vec::Vec<_> = (0..crate::MAX_COPY_REGIONS)
+        .map(|_| texel(0, false))
+        .collect();
+    regions.push(texel(5, true));
+    for axis in [Axis::X, Axis::Y, Axis::Z, Axis::Layers] {
+        let read = u64::try_from(crate::MAX_COPY_REGIONS).expect("small");
+        let expected = if matches!(axis, Axis::X) { 0 } else { read };
+        assert_eq!(sharing(&mut regions, axis), expected, "{axis:?}");
+    }
+    assert!(!overlap(&mut regions), "one texel read many times");
+    regions.push(texel(0, true));
+    assert!(overlap(&mut regions), "a texel both read and written");
+}
+
+#[test]
 fn the_sweep_finds_every_overlap_the_pairs_of_spans_hold() {
     let mut rng = Prng::new(0x5e_ed5a_a115);
     for _ in 0..SWEPT_SETS {

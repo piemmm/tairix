@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
 use core::ops::Range;
+use tairix_abi::driver::rtc::{bcd_to_bin, bin_to_bcd};
 
 use super::disasm::Instruction;
 use super::isa::{encode, Mnemonic, Mode, OPCODES};
@@ -203,12 +204,12 @@ fn brk_pushes_break_and_skips_its_padding_byte() {
 
 /// The decimal value of a BCD byte.
 fn bcd(value: u8) -> u8 {
-    (value >> 4) * 10 + (value & 0x0F)
+    bcd_to_bin(value).expect("a BCD byte")
 }
 
 /// The BCD byte of a value below 100.
 fn to_bcd(value: u8) -> u8 {
-    ((value / 10) << 4) | (value % 10)
+    bin_to_bcd(value).expect("a value below 100")
 }
 
 #[test]

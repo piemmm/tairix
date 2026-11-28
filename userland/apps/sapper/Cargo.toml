@@ -35,6 +35,9 @@ tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 tairix-appconf = { path = "../../../lib/appconf", version = "=0.0.0" }
 tairix-appdata = { path = "../../../lib/appdata", version = "=0.0.0" }
 tairix-controls = { path = "../../../lib/controls", version = "=0.0.0" }
+# The decimal digits the readouts and the opened cells' numbers are drawn
+# with.
+tairix-digits = { path = "../../../lib/digits", version = "=0.0.0" }
 tairix-font = { path = "../../../lib/font", version = "=0.0.0" }
 tairix-geometry = { path = "../../../lib/geometry", version = "=0.0.0" }
 tairix-input = { path = "../../../lib/input", version = "=0.0.0" }

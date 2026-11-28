@@ -15,7 +15,7 @@ use tairix_fsmeta::preset::acorn::fileswitch::{
     LOCKED, OWNER_READ, OWNER_WRITE, PUBLIC_READ, PUBLIC_WRITE,
 };
 
-use super::{keep_first, object, push_decimal, refusal, typed_stamp, version_of};
+use super::{keep_first, object, refusal, typed_stamp, version_of};
 use crate::hostfs::protocol::{Kind, Object, Refusal, Reply, Version, ENTRIES_MOST, NAME_MOST};
 
 /// The name its disc is given, made unique among the session's.
@@ -91,7 +91,9 @@ impl<F: Node + Source + Target + WriteAt> Transfer<F> {
         self.deliveries
             .try_reserve(1)
             .map_err(|_| Refusal::Failed)?;
-        push_decimal(path, self.deliveries.len() + 1);
+        let mut number = [0; DIGITS_MOST];
+        let number = tairix_util::fmt::format_u64((self.deliveries.len() + 1) as u64, &mut number);
+        path.extend_from_slice(number.as_bytes());
         path.push(b'.');
         path.extend_from_slice(&leaf);
         self.deliveries.push(Delivery {
@@ -159,10 +161,10 @@ impl<F: Node + Source + Target + WriteAt> Transfer<F> {
                     .try_reserve_exact(end.saturating_sub(first))
                     .map_err(|_| Refusal::Failed)?;
                 for index in first..end {
-                    let mut name = Vec::new();
-                    name.try_reserve_exact(DIGITS_MOST)
-                        .map_err(|_| Refusal::Failed)?;
-                    push_decimal(&mut name, index + 1);
+                    let mut number = [0; DIGITS_MOST];
+                    let number = tairix_util::fmt::format_u64((index + 1) as u64, &mut number);
+                    let name =
+                        tairix_util::fallible::copied(number.as_bytes()).ok_or(Refusal::Failed)?;
                     entries.push((name, directory(Some(self.stamp(index)))?));
                 }
                 (end, total)

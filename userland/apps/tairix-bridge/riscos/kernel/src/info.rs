@@ -16,7 +16,7 @@ use crate::error::{Error, BAD_ADDRESS, BAD_PARAMETERS};
 use crate::memory::check;
 use crate::memory::layout::{APPLICATION, COMPATIBILITY, HIGH_ZERO_PAGE, SCRATCH, ZERO_PAGE_SIZE};
 use crate::memory::Bits;
-use crate::memory::{ReserveError, CANT_GET_PHYSICAL, PAGE_RESERVED};
+use crate::memory::{ReserveError, CANT_GET_PHYSICAL, PAGE_RESERVED, RAM_DISC};
 use crate::os::{len32, Fail, Os, Regs};
 use crate::zeropage;
 
@@ -634,9 +634,9 @@ impl Os<'_> {
         Ok(())
     }
 
-    /// `OS_ReadRAMFsLimits`: the RAM disc's area, dynamic area 5.
+    /// `OS_ReadRAMFsLimits`: the RAM disc's dynamic area.
     pub(crate) fn read_ramfs_limits(&mut self, regs: &mut Regs) -> Result<(), Fail> {
-        let mut area = Regs::new([5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut area = Regs::new([RAM_DISC, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         self.read_dynamic_area(&mut area)?;
         regs.r[0] = area.r[0];
         regs.r[1] = area.r[0] + area.r[1];

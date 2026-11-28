@@ -131,6 +131,16 @@ fn cursor_position_and_scroll_region_round_trip() {
 }
 
 #[test]
+fn a_parameter_is_written_in_its_fewest_digits() {
+    assert_eq!(encode(&Op::Sgr(Sgr::Reset)), b"\x1b[0m");
+    assert_eq!(encode(&Op::CursorUp(u16::MAX)), b"\x1b[65535A");
+    assert_eq!(
+        encode(&Op::CursorPosition { row: 9, col: 10 }),
+        b"\x1b[9;10H"
+    );
+}
+
+#[test]
 fn erase_ops_round_trip() {
     for mode in [EraseMode::ToEnd, EraseMode::ToStart, EraseMode::All] {
         assert_round_trip(Op::EraseInDisplay(mode));

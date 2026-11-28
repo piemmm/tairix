@@ -27,6 +27,8 @@ tairix-colour = { path = "../../../lib/colour", version = "=0.0.0" }
 # read.
 tairix-appconf = { path = "../../../lib/appconf", version = "=0.0.0" }
 tairix-appdata = { path = "../../../lib/appdata", version = "=0.0.0" }
+# The decimal digits a free sprite name's number is spelt in.
+tairix-digits = { path = "../../../lib/digits", version = "=0.0.0" }
 # Shared text rasterisation: the status band and the tool-controls bar.
 tairix-font = { path = "../../../lib/font", version = "=0.0.0" }
 # The shared integer screen geometry the layout and every hit-test use.

@@ -752,9 +752,9 @@ fn configure_time_zone(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
             let mut value = alloc::vec![sign];
             value.extend_from_slice(crate::convert::Decimal::of(hours.cast_signed()).as_bytes());
             value.push(b':');
-            value.extend(
-                [rest / 10, rest % 10].map(|digit| b'0' + u8::try_from(digit).unwrap_or(0)),
-            );
+            let mut past_the_hour = [0; 2];
+            tairix_digits::decimal::fill(&mut past_the_hour, rest.into());
+            value.extend_from_slice(&past_the_hour);
             os.write_status(b"TimeZone", &value, b"\n\r")
         }
         Asked::Set(text) => {

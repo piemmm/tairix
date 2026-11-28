@@ -1,8 +1,9 @@
 //! Frames: the screen's vertical syncs on the monotonic clock at the mode's
 //! frame rate, counted on the clock's interrupt. Each raises the vertical
 //! sync event, counts the flashing colours down to their change and ends an
-//! `OS_Byte` 19 wait. Nothing is timed while nothing waits for a frame: a
-//! deadline is given only for a flash due or the event enabled.
+//! `OS_Byte` 19 wait; the interrupt turns the hourglass over too. Nothing is
+//! timed while nothing waits for a frame: a deadline is given only for a
+//! flash due, the event enabled, or the hourglass appearing or turning over.
 
 use tairix_riscos_kernel::byte::var;
 use tairix_riscos_kernel::os::{Fail, Os, Regs, Unwind};
@@ -45,7 +46,7 @@ impl Frames {
 }
 
 /// The frames since the last interrupt worked through: the flash counted
-/// down and the event raised for each.
+/// down and the event raised for each, then the hourglass's frames due.
 pub(crate) fn frames(os: &mut Os<'_>) -> Result<(), Unwind> {
     let now = os.now();
     let Some((elapsed, flashing)) = read(os, |vdu, _| {

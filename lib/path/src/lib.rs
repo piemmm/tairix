@@ -99,7 +99,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
+use tairix_abi::field::UUID_LEN;
 use tairix_abi::fs::Filetype;
+use tairix_util::uuid;
 
 /// Largest accepted path string, in bytes: the longest path a filesystem
 /// syscall takes. Longer input is rejected outright, before any
@@ -128,11 +130,6 @@ const ID_RESOLVER: &str = "id";
 /// it yet: a name spelled as one reads as that resolver.
 pub const RESOLVER_NAMES: [&str; 6] = [ALIAS_RESOLVER, ID_RESOLVER, "fs", "net", "dev", "view"];
 
-/// Exact byte length of a canonical volume-id spelling
-/// (`8-4-4-4-12` lowercase hex, e.g.
-/// `b7f2e4e6-8d7a-4ef8-a13e-d3b84d4e8001`).
-pub const VOLUME_ID_TEXT_LEN: usize = 36;
-
 /// A stable volume identity, parsed from the canonical hyphenated
 /// lowercase UUID spelling of an `id::`-rooted path.
 ///
@@ -141,18 +138,18 @@ pub const VOLUME_ID_TEXT_LEN: usize = 36;
 /// value; resolving it to a live volume root is the kernel volume
 /// forest's job, so holding one grants nothing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct VolumeId([u8; 16]);
+pub struct VolumeId([u8; UUID_LEN]);
 
 impl VolumeId {
     /// Wrap 16 raw identity bytes.
     #[must_use]
-    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+    pub const fn from_bytes(bytes: [u8; UUID_LEN]) -> Self {
         Self(bytes)
     }
 
     /// The 16 raw identity bytes, in spelling order.
     #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 16] {
+    pub const fn as_bytes(&self) -> &[u8; UUID_LEN] {
         &self.0
     }
 }
@@ -161,13 +158,7 @@ impl fmt::Display for VolumeId {
     /// Renders the canonical hyphenated lowercase spelling, which
     /// [`parse`] accepts back unchanged.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, byte) in self.0.iter().enumerate() {
-            if matches!(index, 4 | 6 | 8 | 10) {
-                f.write_str("-")?;
-            }
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        fmt::Display::fmt(&uuid::spell(&self.0), f)
     }
 }
 
@@ -607,39 +598,15 @@ pub fn alias_root_len(input: &str) -> Option<usize> {
     Some(colon + 2)
 }
 
-/// Validate the canonical hyphenated lowercase UUID spelling and decode its
-/// 16 identity bytes. Any other spelling — wrong length, misplaced hyphen,
-/// uppercase or non-hex digit — is refused, never "fixed up", so a rendered
-/// path always re-parses to the same value.
+/// The volume id `text` spells as [`VolumeId`] renders one. Any other
+/// spelling — wrong length, misplaced hyphen, uppercase or non-hex digit — is
+/// refused, never "fixed up", so a rendered path always re-parses to the same
+/// value.
 fn validate_volume_id(text: &str) -> Result<VolumeId, PathError> {
-    let bytes = text.as_bytes();
-    if bytes.len() != VOLUME_ID_TEXT_LEN {
-        return Err(PathError::VolumeIdInvalid);
-    }
-    let mut id = [0u8; 16];
-    let mut out = 0;
-    let mut high: Option<u8> = None;
-    for (index, &byte) in bytes.iter().enumerate() {
-        if matches!(index, 8 | 13 | 18 | 23) {
-            if byte != b'-' {
-                return Err(PathError::VolumeIdInvalid);
-            }
-            continue;
-        }
-        let digit = match byte {
-            b'0'..=b'9' => byte - b'0',
-            b'a'..=b'f' => byte - b'a' + 10,
-            _ => return Err(PathError::VolumeIdInvalid),
-        };
-        match high.take() {
-            None => high = Some(digit),
-            Some(h) => {
-                id[out] = (h << 4) | digit;
-                out += 1;
-            }
-        }
-    }
-    Ok(VolumeId::from_bytes(id))
+    uuid::read(text)
+        .filter(|id| uuid::spell(id).as_bytes() == text.as_bytes())
+        .map(VolumeId::from_bytes)
+        .ok_or(PathError::VolumeIdInvalid)
 }
 
 /// Validate an alias name and return it as an owned string.
@@ -1017,7 +984,7 @@ pub fn staging_name(
     staged.extend_from_slice(stem);
     staged.push(b'.');
     for byte in tag {
-        staged.extend_from_slice(&tairix_util::hex::digits(byte));
+        staged.extend_from_slice(&tairix_digits::hex::digits(byte));
     }
     staged.extend_from_slice(SUFFIX);
     Ok(staged)

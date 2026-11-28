@@ -102,8 +102,8 @@ pub fn request(tail: &[u8]) -> Result<u8, Refusal<'_>> {
 /// `n` in upper-case hex, at least `width` digits.
 #[must_use]
 pub fn hex(n: u32, width: usize) -> Vec<u8> {
-    let mut out = alloc::vec![0; tairix_util::hex::significant(n.into()).max(width)];
-    tairix_util::hex::fill_upper(&mut out, n.into());
+    let mut out = alloc::vec![0; tairix_digits::hex::significant(n.into()).max(width)];
+    tairix_digits::hex::fill_upper(&mut out, n.into());
     out
 }
 

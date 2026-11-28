@@ -62,6 +62,7 @@ fn numbers_print_as_c_prints_them_a_zero_as_nothing() {
     assert_eq!(number(0), *b"    ");
     assert_eq!(number(7), *b"   7");
     assert_eq!(number(1234), *b"1234");
+    assert_eq!(number(u16::MAX), *b"5535", "the low four digits");
     assert_eq!(share(0), *b"   %");
     assert_eq!(share(100), *b"100%");
 }

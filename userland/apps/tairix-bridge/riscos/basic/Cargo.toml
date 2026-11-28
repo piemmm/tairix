@@ -12,6 +12,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# The hex digits an assembler listing's addresses and bytes are spelt in.
+tairix-digits = { path = "../../../../../lib/digits", version = "=0.0.0" }
 # The processor's encoder, for the code BASIC lays in its module, and the FPA,
 # whose operations BASIC VI's arithmetic is.
 tairix-riscos-arm = { path = "../arm", version = "=0.0.0" }
@@ -24,7 +26,8 @@ tairix-softfloat = { path = "../../../../../lib/softfloat", version = "=0.0.0" }
 tairix-openbasic = { path = "../../../../../lib/openbasic", version = "=0.0.0" }
 # The plot codes BASIC's graphics statements give.
 tairix-vdu = { path = "../../../../../lib/vdu", version = "=0.0.0" }
-# The fallible buffers a copy of BASIC's memory is made in.
+# Numbers written out, and the fallible buffers a copy of BASIC's memory is
+# made in.
 tairix-util = { path = "../../../../../lib/util", version = "=0.0.0" }
 
 [dev-dependencies]

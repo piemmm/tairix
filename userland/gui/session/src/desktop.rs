@@ -435,6 +435,38 @@ pub struct PinboardChange {
     pub clock: bool,
 }
 
+/// One effect of putting a [`PinboardChange`] into effect.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ChangeEffect {
+    /// The wallpaper prepared again.
+    Wallpaper,
+    /// The theme, scale and cursors adopted.
+    Appearance,
+    /// What is showing held to the new notification policy.
+    Notifications,
+    /// The clocks read in the new region and zone.
+    Clock,
+    /// The desktop described to applications.
+    Described,
+}
+
+impl PinboardChange {
+    /// What putting the change into effect does, in order: applications are
+    /// told the desktop last, so the description carries the theme, scale and
+    /// zone the change adopted.
+    pub fn effects(self) -> impl Iterator<Item = ChangeEffect> {
+        [
+            self.backdrop.wallpaper.then_some(ChangeEffect::Wallpaper),
+            Some(ChangeEffect::Appearance),
+            self.notifications.then_some(ChangeEffect::Notifications),
+            self.clock.then_some(ChangeEffect::Clock),
+            Some(ChangeEffect::Described),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
 /// One icon the desktop shows, as the paint and the artwork landing see it.
 struct ShownIcon<'a> {
     index: usize,

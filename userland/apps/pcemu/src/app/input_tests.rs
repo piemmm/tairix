@@ -223,19 +223,6 @@ fn a_cancelled_pointer_lets_its_buttons_go() {
 }
 
 #[test]
-fn the_held_title_names_the_machine_and_always_fits() {
-    assert_eq!(held_title("Turbo XT"), format!("Turbo XT{HELD_HINT}"));
-    let long = "\u{e9}".repeat(WINDOW_TITLE_MAX / 2);
-    let title = held_title(&long);
-    assert!(title.len() <= WINDOW_TITLE_MAX, "{} bytes", title.len());
-    assert!(
-        title.ends_with(HELD_HINT) && title.contains('\u{2026}'),
-        "{title}"
-    );
-    assert!(tairix_abi::window_ipc::WindowTitle::new(&title).is_ok());
-}
-
-#[test]
 fn ctrl_alt_delete_goes_down_in_order_and_comes_up_in_reverse() {
     let mut machine = Recorded::default();
     ctrl_alt_delete(&mut machine);

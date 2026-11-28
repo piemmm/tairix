@@ -365,9 +365,7 @@ fn temporary_name(os: &mut Os<'_>, statics: Statics, into: u32) -> Result<(), Fa
     statics.write(os, at::TMPNAM_COUNT, made.wrapping_add(1))?;
     let stamp = time::now(os, statics)? << 8 | (made & 0xFF);
     let mut name = *b"$.tmp.x00000000\0";
-    for (n, place) in name[7..15].iter_mut().enumerate() {
-        *place = b"0123456789abcdef"[((stamp >> (28 - 4 * n)) & 0xF) as usize];
-    }
+    tairix_digits::hex::fill(&mut name[7..15], stamp.into());
     os.as_caller().write_bytes(into, &name)
 }
 

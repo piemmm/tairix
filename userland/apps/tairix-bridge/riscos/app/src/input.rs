@@ -4,6 +4,8 @@
 //! as motion once the guest has set the pointer itself.
 
 use tairix_abi::input::{PhysicalKey, PointerButtonCode};
+use tairix_crt::screen::frame_point;
+use tairix_geometry::to_i32;
 use tairix_raster::resample::Region;
 use tairix_riscos_kernel::input::{buttons, low_level, InputEvent};
 use tairix_riscos_session::protocol::Screen;
@@ -95,16 +97,17 @@ impl Held {
 /// screen's edges.
 #[must_use]
 pub fn os_units(screen: &Screen, placement: Region, (x, y): (u32, u32)) -> (i32, i32) {
-    let pixel = |at: u32, start: u32, span: u32, pixels: u32| {
-        let into = u64::from(at.saturating_sub(start)).min(u64::from(span.max(1) - 1));
-        let scaled = into * u64::from(pixels) / u64::from(span.max(1));
-        u32::try_from(scaled).unwrap_or(u32::MAX).min(pixels - 1)
-    };
-    let across = pixel(x, placement.x, placement.width, screen.width);
-    let down = pixel(y, placement.y, placement.height, screen.height);
-    let up = screen.height - 1 - down;
+    let frame = (screen.width, screen.height);
+    let (across, down) = frame_point(placement, frame, (to_i32(x), to_i32(y)));
+    let up = screen
+        .height
+        .saturating_sub(1)
+        .saturating_sub(u32::from(down));
     let units = |pixel: u32, eig: u32| i32::try_from(pixel << eig).unwrap_or(i32::MAX);
-    (units(across, screen.x_eig), units(up, screen.y_eig))
+    (
+        units(u32::from(across), screen.x_eig),
+        units(up, screen.y_eig),
+    )
 }
 
 /// How a screen's pointer reaches its guest: as a place until the guest sets
@@ -121,6 +124,11 @@ impl Pointing {
     /// The guest set the pointer or the mouse.
     pub const fn guest_set(&mut self) {
         self.set = true;
+    }
+
+    /// A new program runs in the window, which has set nothing yet.
+    pub const fn relaunched(&mut self) {
+        self.set = false;
     }
 
     /// The window took pointer lock, or lost it: on losing it, the release of

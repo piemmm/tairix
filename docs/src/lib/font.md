@@ -154,6 +154,12 @@ request carries is asked for in runs it does carry, and a reply answering
 nothing or more than its run asked for is refused rather than read, so no
 client can pair glyphs with the wrong characters.
 
+`relay_outlines` carries an outline request from a process that cannot reach
+the service — TAIRiX Bridge's session worker, whose Font Manager asks through
+its front end — to the service as it stands, and hands the reply frame back
+whole for the worker to decode. Any other request is refused, being nothing
+such a process may ask.
+
 ### A family may be asked for by kind
 
 A request names a family key, and a key spelling one of CSS's generic

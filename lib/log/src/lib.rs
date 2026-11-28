@@ -254,9 +254,25 @@ pub fn log<S: Sink + ?Sized>(sink: &S, event: &Event<'_>) -> bool {
     true
 }
 
+/// Submit an [`Level::Info`] record of `id` saying `message`, with no fields:
+/// what an application states of its own doings. Returns as [`log`] does.
+pub fn info<S: Sink + ?Sized>(sink: &S, id: EventId, message: &str) -> bool {
+    log(
+        sink,
+        &Event {
+            level: Level::Info,
+            id,
+            message,
+            fields: &[],
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{log, max_level, set_max_level, Event, EventId, Field, FieldValue, Level, Sink};
+    use super::{
+        info, log, max_level, set_max_level, Event, EventId, Field, FieldValue, Level, Sink,
+    };
     use core::cell::RefCell;
 
     /// Sink that stores received events in a thread-local-equivalent
@@ -297,6 +313,22 @@ mod tests {
         set_max_level(previous);
         drop(guard);
         result
+    }
+
+    #[test]
+    fn an_info_record_carries_its_id_and_message_and_no_fields() {
+        with_level(Level::Info, || {
+            let sink = CountingSink::new();
+            assert!(info(&sink, EventId(7), "said"));
+            assert_eq!(
+                *sink.events.borrow(),
+                [(Level::Info, 7, "said".to_string())]
+            );
+        });
+        with_level(Level::Warn, || {
+            let sink = CountingSink::new();
+            assert!(!info(&sink, EventId(7), "said"), "below the threshold");
+        });
     }
 
     #[test]

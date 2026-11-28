@@ -2,6 +2,8 @@
 //! 0077B, 9.3.5 and 9.3.6): a sign nibble, then the exponent's BCD digits and
 //! the significand's, most significant first from the top of the lowest word.
 
+use tairix_digits::bcd::pack;
+
 use crate::decimal::Decimal;
 
 /// A packed decimal value as memory holds it, `W` words wide: three for the
@@ -123,23 +125,10 @@ impl<const W: usize> Packed<W> {
         Some(Self {
             negative: d.negative,
             exponent_negative: place < 0,
-            exponent: u32::try_from(bcd(u128::from(magnitude))).ok()?,
-            digits: bcd(significand),
+            exponent: u32::try_from(pack(u128::from(magnitude))).ok()?,
+            digits: pack(significand),
         })
     }
-}
-
-/// `n` in binary-coded decimal, its last digit lowest.
-#[must_use]
-pub fn bcd(mut n: u128) -> u128 {
-    let mut nibbles = 0;
-    let mut shift = 0;
-    while n != 0 {
-        nibbles |= (n % 10) << shift;
-        n /= 10;
-        shift += 4;
-    }
-    nibbles
 }
 
 /// The integer `digits` BCD nibbles hold, or `None` where one is above nine.

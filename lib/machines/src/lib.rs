@@ -16,6 +16,7 @@
 extern crate alloc;
 
 pub mod assistant;
+pub mod input;
 pub mod keeping;
 pub mod menu;
 pub mod record;
@@ -24,6 +25,7 @@ pub mod standing;
 pub mod state;
 #[cfg(all(freestanding, feature = "rt"))]
 pub mod store;
+pub mod title;
 #[cfg(all(freestanding, feature = "rt"))]
 pub mod window;
 

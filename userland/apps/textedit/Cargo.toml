@@ -15,6 +15,8 @@ workspace = true
 # The frozen `Errno`, the window-channel menu vocabulary and the desktop's
 # scroll units the engine speaks.
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+# The hex digits the hex view and a character's code are spelt in.
+tairix-digits = { path = "../../../lib/digits", version = "=0.0.0" }
 # The sandboxed syntax protocol's batch bounds and answer shape, so a batch
 # the editor builds is one the seam accepts, and the decode service and the
 # shared code listing its Code display is built from.

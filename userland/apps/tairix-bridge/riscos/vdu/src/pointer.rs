@@ -14,6 +14,9 @@ pub(crate) const MOST_WIDTH: u8 = 8;
 pub(crate) const MOST_HEIGHT: u8 = 32;
 /// A shape's pixels to a byte, two bits each.
 pub(crate) const PIXELS_PER_BYTE: u32 = 4;
+/// `OS_Byte` 106's bit of R1 for a pointer left where it was set rather than
+/// following the mouse; the bits below it select the shape.
+pub(crate) const UNLINKED: u8 = 0x80;
 
 /// A pointer shape.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -70,10 +73,10 @@ impl Pointer {
 pub(crate) fn select(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     with(os, |vdu, os| {
         let p = &mut vdu.pointer;
-        let old = u32::from(p.selected) | if p.unlinked { 0x80 } else { 0 };
+        let old = u32::from(p.selected | if p.unlinked { UNLINKED } else { 0 });
         let was_linked = !p.unlinked;
-        p.selected = (regs.byte(1) & 0x7F).min(4);
-        p.unlinked = regs.byte(1) & 0x80 != 0;
+        p.selected = (regs.byte(1) & !UNLINKED).min(4);
+        p.unlinked = regs.byte(1) & UNLINKED != 0;
         if p.unlinked && was_linked {
             p.position = os.mouse_position();
         }

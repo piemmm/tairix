@@ -11,9 +11,10 @@
 
 use core::cmp::Ordering;
 
+use tairix_digits::bcd::pack;
 use tairix_riscos_arm::fpa::{fpsr, Exception, Format, Fpa, Precision, Rounding};
 use tairix_riscos_arm::instruction::{FpaCompareOp, FpaDyadicOp, FpaMonadicOp, FpaOperand};
-use tairix_softfloat::packed::{bcd, Standard};
+use tairix_softfloat::packed::Standard;
 
 use crate::text::{Digits, Written};
 use crate::Fault;
@@ -428,9 +429,9 @@ impl Arithmetic {
         let packed = Standard {
             negative: number.negative,
             exponent_negative: first < 0,
-            exponent: u32::try_from(bcd(exponent))
+            exponent: u32::try_from(pack(exponent))
                 .map_err(|_| Fault::Floating(Exception::Overflow))?,
-            digits: bcd(significand * 10u128.pow(padding)),
+            digits: pack(significand * 10u128.pow(padding)),
         };
         let [a, b, c] = packed
             .to_words()

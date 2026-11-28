@@ -37,11 +37,26 @@ fn a_copy_holds_exactly_what_it_copied() {
 
 #[test]
 fn zeroed_bytes_are_zero_and_exactly_as_many_as_asked() {
-    assert_eq!(zeroed(0), Some(Vec::new()));
-    let bytes = zeroed(64 * 1024).expect("granted");
+    assert_eq!(zeroed::<u8>(0), Some(Vec::new()));
+    let bytes: Vec<u8> = zeroed(64 * 1024).expect("granted");
     assert_eq!((bytes.len(), bytes.capacity()), (64 * 1024, 64 * 1024));
     assert!(bytes.iter().all(|&byte| byte == 0));
-    assert_eq!(zeroed(usize::MAX), None, "no layout holds that many");
+    assert_eq!(zeroed::<u8>(usize::MAX), None, "no layout holds that many");
+}
+
+#[test]
+fn zeroed_words_are_zero_aligned_and_exactly_as_many_as_asked() {
+    let words: Vec<u32> = zeroed(4097).expect("granted");
+    assert_eq!((words.len(), words.capacity()), (4097, 4097));
+    assert!(words.iter().all(|&word| word == 0));
+    assert_eq!(words.as_ptr().align_offset(align_of::<u32>()), 0);
+    let wide: Vec<i128> = zeroed(3).expect("granted");
+    assert_eq!(wide, [0; 3]);
+    assert_eq!(
+        zeroed::<u64>(usize::MAX / 4),
+        None,
+        "no layout holds that many words"
+    );
 }
 
 #[test]

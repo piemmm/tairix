@@ -41,8 +41,8 @@ use tairix_wm::{Compositor, InputEvent, InputResponse, Key, NamedKey};
 
 use crate::desktop::LandingWork;
 use crate::desktop::{
-    BackdropWork, Desktop, DesktopAction, DesktopActivation, DesktopOutcome, GestureRefusal,
-    LandingOffer, LaunchDocument, PinboardChange, SettingsEdit, DESKTOP_MARGIN,
+    BackdropWork, ChangeEffect, Desktop, DesktopAction, DesktopActivation, DesktopOutcome,
+    GestureRefusal, LandingOffer, LaunchDocument, PinboardChange, SettingsEdit, DESKTOP_MARGIN,
 };
 use crate::drag::{DesktopItem, DragEnd, DragStep, DragSurface, ItemsEnd, OwedReport};
 use crate::launcher::Kept;
@@ -5682,4 +5682,42 @@ fn an_unopened_document_and_an_unmade_item_are_refused_saying_why() {
         tairix_util::utf8::refusal_headline("New folder", "made")
     );
     assert!(unmade.line().starts_with("desktop: "));
+}
+
+/// Applications are told the desktop after everything its description reads
+/// is adopted, so a change of the zone, theme or scale is told as it now is.
+#[test]
+fn a_change_describes_the_desktop_after_adopting_what_the_description_reads() {
+    let whole = PinboardChange {
+        backdrop: BackdropWork {
+            relayout: true,
+            wallpaper: true,
+        },
+        notifications: true,
+        clock: true,
+        ..PinboardChange::default()
+    };
+    let effects: Vec<_> = whole.effects().collect();
+    assert_eq!(
+        effects,
+        [
+            ChangeEffect::Wallpaper,
+            ChangeEffect::Appearance,
+            ChangeEffect::Notifications,
+            ChangeEffect::Clock,
+            ChangeEffect::Described,
+        ]
+    );
+    let zone_alone = PinboardChange {
+        clock: true,
+        ..PinboardChange::default()
+    };
+    assert_eq!(
+        zone_alone.effects().collect::<Vec<_>>(),
+        [
+            ChangeEffect::Appearance,
+            ChangeEffect::Clock,
+            ChangeEffect::Described
+        ]
+    );
 }

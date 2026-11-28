@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 
 use tairix_abi::time::{CivilTime, Time64};
+use tairix_digits::decimal;
 
 use crate::read::{bit_string_is_canonical, oid_is_canonical};
 use crate::{DerError, Reader, Tag};
@@ -218,14 +219,15 @@ impl Writer {
             (civil.minute, 2),
             (civil.second, 2),
         ] {
-            len += digits(value, width, &mut text[len..]);
+            decimal::fill(&mut text[len..len + width], u64::from(value));
+            len += width;
         }
         let nanos = time.subsec_nanos();
         if nanos != 0 {
             text[len] = b'.';
             len += 1;
             let mut fraction = [0u8; 9];
-            digits(nanos, 9, &mut fraction);
+            decimal::fill(&mut fraction, u64::from(nanos));
             let kept = 9 - fraction
                 .iter()
                 .rev()
@@ -264,14 +266,4 @@ fn length_octets(len: u32) -> ([u8; 5], usize) {
     out[0] = 0x80 | u8::try_from(count).unwrap_or(4);
     out[1..=count].copy_from_slice(&bytes[skip..]);
     (out, count + 1)
-}
-
-/// Write `value` as `width` zero-padded ASCII digits into `out`.
-fn digits(value: u32, width: usize, out: &mut [u8]) -> usize {
-    let mut rest = value;
-    for slot in out[..width].iter_mut().rev() {
-        *slot = b'0' + (rest % 10).to_le_bytes()[0];
-        rest /= 10;
-    }
-    width
 }

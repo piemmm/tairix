@@ -1,0 +1,140 @@
+//! A session's HostFS worker: the session's server over its grants, on a
+//! thread of its own, so one session's slow filesystem holds up neither
+//! another session's files nor the front end's starts and grants.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
+use tairix_riscos_filing::hostfs::server::Server;
+use tairix_rt::sync::WorkerWake;
+use tairix_rt::work::Worker;
+use tairix_rt::Dir;
+use tairix_util::defer::JobQueue;
+use tairix_window::app;
+
+use crate::files::{run_line, Handed};
+use crate::front::{submit, APP_NAME};
+
+/// The worker, its server held until the session ends.
+type HostFsWorker = Worker<Option<Box<Server<Dir>>>, Job, Done, JobQueue<Job, Done>>;
+
+/// The jobs waiting at once before the queue grows: a relay from each of a
+/// few of the session's contexts, and a delivery.
+const JOBS: usize = 8;
+
+/// A job.
+pub enum Job {
+    /// A HostFS request.
+    Relay {
+        /// Its serial.
+        serial: u32,
+        /// The request.
+        request: Vec<u8>,
+    },
+    /// A file delivered on the session's `Transfer`: the job holds it until
+    /// it is done.
+    Deliver {
+        /// The file.
+        handed: Option<Handed>,
+    },
+    /// The session ended: its server let go here, off the window loop.
+    End,
+}
+
+/// What a job came to.
+pub enum Done {
+    /// The reply to relay `serial`, none once the session has ended.
+    Relayed {
+        /// Its serial.
+        serial: u32,
+        /// The reply.
+        reply: Option<Vec<u8>>,
+    },
+    /// A file delivered: the line that runs it, or why not.
+    Delivered(Result<Vec<u8>, String>),
+    /// The server let go.
+    Ended,
+}
+
+fn serve(server: &mut Option<Box<Server<Dir>>>, job: &mut Job) -> Done {
+    match job {
+        Job::Relay { serial, request } => Done::Relayed {
+            serial: *serial,
+            reply: server.as_mut().map(|server| {
+                let mut reply = Vec::new();
+                server.serve(request, &mut reply);
+                reply
+            }),
+        },
+        Job::Deliver { handed } => Done::Delivered(match (server.as_mut(), handed.take()) {
+            (Some(server), Some(handed)) => run_line(server, handed),
+            (None, _) => Err(String::from("its session has ended")),
+            (Some(_), None) => Err(String::from("nothing was handed over")),
+        }),
+        Job::End => {
+            *server = None;
+            Done::Ended
+        }
+    }
+}
+
+/// A session's HostFS worker, its wake watched on the loop's wait-set under
+/// the session's own token until it is let go.
+pub struct HostFs {
+    worker: Arc<HostFsWorker>,
+    set: u64,
+    token: u64,
+}
+
+impl HostFs {
+    /// `server`'s worker, its wake watched on `set` under `token`: none where
+    /// there is no memory for it. Where no thread or wake can be had, its
+    /// jobs are done on the loop.
+    pub fn start(server: Box<Server<Dir>>, set: u64, token: u64) -> Option<Self> {
+        let worker = Worker::queued(serve, Some(server), WorkerWake::create(), JOBS).ok()?;
+        let worker = Arc::new(worker);
+        app::start_worker(APP_NAME, &worker, set, token, "HostFS");
+        Some(Self { worker, set, token })
+    }
+
+    /// The token its wake fires under.
+    pub const fn token(&self) -> u64 {
+        self.token
+    }
+
+    /// `job` handed to the worker: false where there was no room even once
+    /// its queue grew.
+    pub fn submit(&self, job: Job) -> bool {
+        submit(&self.worker, job, JOBS)
+    }
+
+    /// Its wake drained, on the turn the loop's wait reported its token.
+    pub fn drain(&self) {
+        self.worker.wake().drain();
+    }
+
+    /// What it finished, each handed to `each`.
+    pub fn collect(&self, each: impl FnMut(Done)) {
+        self.worker.collect_landed(each);
+    }
+}
+
+/// Its wake leaves the wait-set first, so an answer left unread in the pipe
+/// cannot keep the token firing until the thread has gone.
+impl Drop for HostFs {
+    fn drop(&mut self) {
+        if let Some(read) = self.worker.wake().read_end() {
+            let _ = tairix_rt::waitset_ctl(
+                self.set,
+                WaitSetOp::Del,
+                WaitSourceKind::Stream,
+                u64::from(read),
+                self.token,
+            );
+        }
+        self.worker.stop();
+    }
+}

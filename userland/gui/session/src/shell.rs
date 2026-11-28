@@ -46,7 +46,7 @@ use tairix_abi::sound_cue::SoundEvent;
 use tairix_abi::switchboard_ipc::{NetworkReport, TraySummary};
 use tairix_abi::time::WallClockReading;
 use tairix_abi::zone::ZoneName;
-use tairix_abi::{AppIdentity, BundleId, Errno, Origin};
+use tairix_abi::{AppIdentity, BundleId, Errno, Origin, ProcId};
 use tairix_browse::{DirectorySource, FilerPreferences, GridView};
 use tairix_controls::damage::{self, Repaint};
 use tairix_controls::ClipboardChord;
@@ -2846,26 +2846,38 @@ impl DesktopShell {
     }
 
     /// The descriptor the zone store is delegated from, for `caller`, the
-    /// application the kernel attests is asking: the store is public and
-    /// read-only, so any application may read local time from it.
+    /// application the kernel attests is asking from process `asker`: the
+    /// store is public and read-only, so any application may read local time
+    /// from it.
     ///
     /// # Errors
     ///
     /// [`Errno::PermissionDenied`] for a caller no application is attested
-    /// as, which the audit trail keeps; [`Errno::NotFound`] when the session
-    /// holds no store.
-    pub fn zone_store_descriptor(&self, caller: Option<&AppIdentity>) -> Result<u32, Errno> {
+    /// as, which the audit trail keeps with the process that asked;
+    /// [`Errno::NotFound`] when the session holds no store.
+    pub fn zone_store_descriptor(
+        &self,
+        caller: Option<&AppIdentity>,
+        asker: ProcId,
+    ) -> Result<u32, Errno> {
         if caller.is_none() {
+            let mut hex = [0u8; tairix_abi::PROC_ID_HEX_LEN];
             tairix_log::log(
                 self.audit,
                 &tairix_log::Event {
                     level: Level::Warn,
                     id: UNATTESTED_REQUEST_REFUSED,
                     message: UNATTESTED_REQUEST_REFUSED_MESSAGE,
-                    fields: &[Field {
-                        key: "request",
-                        value: FieldValue::Str("zone-store"),
-                    }],
+                    fields: &[
+                        Field {
+                            key: "request",
+                            value: FieldValue::Str("zone-store"),
+                        },
+                        Field {
+                            key: "process",
+                            value: FieldValue::Str(asker.write_hex(&mut hex)),
+                        },
+                    ],
                 },
             );
             return Err(Errno::PermissionDenied);

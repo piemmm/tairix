@@ -184,6 +184,21 @@ fn the_counter_shows_a_different_reading_when_the_count_changes() {
     assert_ne!(nine, negative, "the sign must be visible");
 }
 
+#[test]
+fn a_readout_past_three_digits_shows_the_most_it_holds() {
+    let theme = Theme::dark();
+    // Each on a fresh canvas: an antialiased edge drawn twice blends over itself.
+    let shown = |value| {
+        let (mut surface, layout, skin) = canvas(beginner(), &theme);
+        readout(&mut surface, layout.counter, value, &skin);
+        surface.pixels().to_vec()
+    };
+    let most = shown(999);
+    assert_eq!(shown(1_000), most);
+    assert_eq!(shown(i64::MAX), most);
+    assert_ne!(shown(998), most, "the units digit is drawn");
+}
+
 // --- Animation ----------------------------------------------------------
 
 #[test]

@@ -22,7 +22,9 @@
 //! codegen units and no link-time optimisation in the profile the debug image
 //! uses, so without it a four-byte shuffle costs an out-of-line call.
 
-use tairix_abi::driver::display::{DamageRect, DisplayFormat, DisplayMode, MAX_DAMAGE_RECTS};
+use tairix_abi::driver::display::{
+    DamageRect, DamageRects, DisplayFormat, DisplayMode, MAX_DAMAGE_RECTS,
+};
 use tairix_geometry::{Rect, Region, StaleFrames};
 use tairix_raster::Pixel;
 
@@ -272,6 +274,13 @@ pub fn as_damage(rect: &Rect) -> Option<DamageRect> {
         width_px: rect.width,
         height_px: rect.height,
     })
+}
+
+/// `region` as a present's damage of at most `N` rectangles, merged by the
+/// least growth where it holds more: `None` where it names nothing.
+#[must_use]
+pub fn fitted_damage<const N: usize>(region: &Region) -> Option<DamageRects<N>> {
+    DamageRects::fitted(region.rects().iter().filter_map(as_damage))
 }
 
 /// Fill `out` with the damage list a present carries for `region`, and

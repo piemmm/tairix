@@ -35,17 +35,15 @@ const fn rom(title: &'static str, version: u16, held: Held) -> Rom {
     }
 }
 
-/// `n`, below ten thousand, in binary-coded decimal.
-const fn bcd(n: u16) -> u32 {
-    let n = n as u32;
-    ((n / 1000 % 10) << 12) | ((n / 100 % 10) << 8) | ((n / 10 % 10) << 4) | (n % 10)
-}
-
 impl Rom {
     /// Its version in binary-coded decimal.
     #[must_use]
     pub const fn bcd(&self) -> u32 {
-        (bcd(self.version / 100) << 16) | (bcd(self.version % 100) << 8)
+        let version = self.version as u128;
+        let packed = (tairix_digits::bcd::pack(version / 100) << 16)
+            | (tairix_digits::bcd::pack(version % 100) << 8);
+        let [a, b, c, d, ..] = packed.to_le_bytes();
+        u32::from_le_bytes([a, b, c, d])
     }
 
     /// Whether the emulator provides it.

@@ -808,6 +808,8 @@ fn tray_signal_badge_count_caps_at_nine_plus() {
     assert_eq!(TrayBadgeContent::Count(9).text(), "9");
     assert_eq!(TrayBadgeContent::Count(10).text(), "9+");
     assert_eq!(TrayBadgeContent::Count(999).text(), "9+");
+    assert_eq!(TrayBadgeContent::Count(0).text(), "0");
+    assert_eq!(TrayBadgeContent::Count(u16::MAX).text(), "9+");
 }
 
 #[test]

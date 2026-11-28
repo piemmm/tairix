@@ -17,7 +17,7 @@ use crate::memory::Bits;
 use crate::msgtrans::tests::swi;
 use crate::os::{Fail, Regs, Unwind, MILLENNIUM};
 use crate::service::{POST_INIT, TERRITORY_STARTED, TIME_ZONE_CHANGED};
-use crate::swi::os::{BYTE, SERVICE_CALL};
+use crate::swi::os::{BYTE, SERVICE_CALL, WORD};
 use crate::swi::X;
 use crate::testkit::{asm, boot_in, Session, CODE, DATA};
 
@@ -213,6 +213,28 @@ fn configuring_the_time_zone_and_daylight_saving() {
     let _ = s.output();
     run(&mut s, "Status Territory");
     assert_eq!(s.output(), b"Territory  7\n\r");
+}
+
+#[test]
+fn a_whole_hour_time_zone_shows_two_noughts_of_minutes() {
+    let mut s = session_in("America/New_York", (2026, 1, 15, 12, 0));
+    let _ = s.output();
+    assert_eq!(
+        crate::cli::tests::written(&mut s, "Status TimeZone"),
+        b"TimeZone   -5:00\n\r"
+    );
+}
+
+#[test]
+fn os_word_14_reads_the_local_time_in_binary_coded_decimal() {
+    let mut s = session_in("Europe/London", (2026, 1, 15, 12, 34));
+    s.write(BUFFER, &[1, 0, 0, 0, 0, 0, 0, 0]);
+    s.user_swi(X | WORD, [14, BUFFER, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        s.read(BUFFER, 7),
+        [0x26, 0x01, 0x15, 0x05, 0x12, 0x34, 0x00],
+        "Thursday 15 January 2026, 12:34:00"
+    );
 }
 
 #[test]

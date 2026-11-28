@@ -132,13 +132,8 @@ fn periodic_rises(n: u32, run: Run, a: u64, b: u64) -> u64 {
 }
 
 fn to_bcd(value: u16) -> u16 {
-    let mut out = 0;
-    let mut v = value % 10_000;
-    for shift in [0, 4, 8, 12] {
-        out |= (v % 10) << shift;
-        v /= 10;
-    }
-    out
+    let packed = tairix_digits::bcd::pack(u128::from(value % 10_000)).to_le_bytes();
+    u16::from_le_bytes([packed[0], packed[1]])
 }
 
 fn from_bcd(value: u16) -> u32 {

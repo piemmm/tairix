@@ -942,6 +942,17 @@ fn renderer_shows_the_number_gutter_and_modified_flag() {
 }
 
 #[test]
+fn the_number_gutter_is_as_wide_as_the_last_lines_number() {
+    let fs = MemFs::new();
+    let text: String = (0..12).map(|_| "x\n").collect();
+    let mut editor = editor_with(&text);
+    keys(&mut editor, &fs, ":set nu\r");
+    let window = rendered(&mut editor, 14, 20);
+    assert_eq!(row_text(&window, 0), " 1 x");
+    assert_eq!(row_text(&window, 11), "12 x");
+}
+
+#[test]
 fn renderer_reverses_the_visual_selection_and_underlines_matches() {
     let fs = MemFs::new();
     let mut editor = editor_with("abcdef\n");

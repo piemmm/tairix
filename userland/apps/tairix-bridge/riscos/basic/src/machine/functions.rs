@@ -921,22 +921,7 @@ pub(crate) fn hex_text(n: u32) -> Text {
 
 /// `n`'s decimal digits, its sign before them.
 pub(crate) fn decimal(n: i32) -> Text {
-    let mut digits = [0; 11];
-    let mut at = digits.len();
-    let mut m = n.unsigned_abs();
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (m % 10) as u8;
-        m /= 10;
-        if m == 0 {
-            break;
-        }
-    }
-    if n < 0 {
-        at -= 1;
-        digits[at] = b'-';
-    }
-    Text::of(&digits[at..]).unwrap_or(Text::EMPTY)
+    Text::of(tairix_util::fmt::format_i32(n, &mut [0; 12]).as_bytes()).unwrap_or(Text::EMPTY)
 }
 
 /// `ADVAL(n)`'s value from `OS_Byte` 128's: a buffer's count, or an ADC
@@ -984,5 +969,6 @@ mod tests {
         assert_eq!(decimal(0).as_bytes(), b"0");
         assert_eq!(decimal(-17).as_bytes(), b"-17");
         assert_eq!(decimal(i32::MIN).as_bytes(), b"-2147483648");
+        assert_eq!(decimal(i32::MAX).as_bytes(), b"2147483647");
     }
 }

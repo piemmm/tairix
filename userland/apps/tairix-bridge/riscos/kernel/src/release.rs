@@ -30,21 +30,11 @@ pub const MONTHS: [&[u8; 3]; 12] = [
 pub fn date_text() -> [u8; 11] {
     let (year, month, day) = DATE;
     let month = MONTHS[usize::try_from(month).unwrap_or(1).clamp(1, 12) - 1];
-    let digit = |n: i64, place: i64| b'0' + u8::try_from(n / place % 10).unwrap_or(0);
-    let day = i64::from(day);
-    [
-        digit(day, 10),
-        digit(day, 1),
-        b' ',
-        month[0],
-        month[1],
-        month[2],
-        b' ',
-        digit(year, 1000),
-        digit(year, 100),
-        digit(year, 10),
-        digit(year, 1),
-    ]
+    let mut text = [b' '; 11];
+    tairix_digits::decimal::fill(&mut text[..2], day.into());
+    text[3..6].copy_from_slice(month);
+    tairix_digits::decimal::fill(&mut text[7..], u64::try_from(year).unwrap_or(0));
+    text
 }
 
 /// `OS_Byte` 0's message: the release and the date it was made.

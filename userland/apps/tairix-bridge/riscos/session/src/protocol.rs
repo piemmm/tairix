@@ -27,7 +27,9 @@ use tairix_riscos_kernel::memory::Shared;
 use tairix_riscos_kernel::os::Ended;
 use tairix_riscos_kernel::relay::Side;
 pub use tairix_riscos_vdu::display::Flash;
-use tairix_riscos_vdu::display::{POINTER_HEIGHT_MOST, POINTER_WIDTH_MOST};
+use tairix_riscos_vdu::display::{
+    EIG_MOST, POINTER_COLOURS, POINTER_HEIGHT_MOST, POINTER_WIDTH_MOST,
+};
 use tairix_sandbox::proto::{FRAME_HEADER_LEN, MAX_FRAME};
 use tairix_sandbox::wire::{Reader, Room, WireError, Writer, BYTES_PREFIX};
 
@@ -79,12 +81,8 @@ pub const LINE_MOST: usize = tairix_obey::command::MOST_LINE - 1;
 pub const SCREEN_MOST: u32 = 1 << 14;
 /// The most failures the boot tells: those its report keeps.
 pub const BOOT_FAILURES_MOST: usize = tairix_riscos_filing::boot::FAILURES_MOST;
-/// The largest eigen factor a screen has.
-const EIG_MOST: u32 = 3;
 /// The most a colour word holds: `&RRGGBB`.
 const COLOUR_MOST: u32 = 0xFF_FFFF;
-/// The colours a pointer's pixel may be: clear, then its three.
-const POINTER_COLOURS: u8 = 3;
 
 const _: () = assert!(FRAME_MOST <= MAX_FRAME);
 
@@ -283,7 +281,7 @@ pub struct Shape<'a> {
     /// The pixel within it the pointer's place names, as the guest set it.
     pub active: (u8, u8),
     /// Its colours 1 to 3, as `&RRGGBB`.
-    pub colours: [u32; 3],
+    pub colours: [u32; POINTER_COLOURS as usize],
     /// Its pixels a row at a time, the top first.
     pub pixels: &'a [u8],
 }

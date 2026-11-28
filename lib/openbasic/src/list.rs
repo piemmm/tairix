@@ -4,6 +4,8 @@
 
 use alloc::vec::Vec;
 
+use tairix_digits::decimal;
+
 use crate::keyword::{word, Token};
 use crate::{basic2, basic5, byte, lineref, program, Dialect, Error, CR};
 
@@ -352,18 +354,11 @@ impl Out<'_> {
 /// places.
 #[must_use]
 pub fn number_field(n: u16) -> [u8; 5] {
-    let mut digits = [b' '; 5];
-    let mut rest = n;
-    let mut at = digits.len();
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (rest % 10).to_le_bytes()[0];
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    digits
+    let n = u64::from(n);
+    let mut field = [b' '; 5];
+    let start = field.len() - decimal::significant(n);
+    decimal::fill(&mut field[start..], n);
+    field
 }
 
 /// Where a [`number_field`]'s digits start.

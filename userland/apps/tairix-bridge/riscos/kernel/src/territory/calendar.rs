@@ -327,16 +327,14 @@ pub(crate) const fn number(field: Field, ordinals: &Ordinals) -> Option<(u32, u3
 /// `suppress` but for the last.
 pub(crate) fn digits(value: u32, digits: u32, suppress: bool) -> ([u8; 3], usize) {
     let mut out = [0; 3];
-    let mut length = 0;
-    let mut shown = !suppress;
-    for place in (0..digits).rev() {
-        let digit = (value / 10u32.pow(place) % 10) as u8;
-        shown |= digit != 0 || place == 0;
-        if shown {
-            out[length] = b'0' + digit;
-            length += 1;
-        }
-    }
+    let places = digits.min(3);
+    let width = usize::try_from(places).unwrap_or(0);
+    let length = if suppress {
+        tairix_digits::decimal::significant((value % 10u32.pow(places)).into()).min(width)
+    } else {
+        width
+    };
+    tairix_digits::decimal::fill(&mut out[..length], value.into());
     (out, length)
 }
 
@@ -361,8 +359,7 @@ impl Token {
         bytes[..stem.len()].copy_from_slice(stem);
         let mut length = stem.len();
         if let Some(n) = number {
-            bytes[length] = b'0' + u8::try_from(n / 10 % 10).unwrap_or(0);
-            bytes[length + 1] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+            tairix_digits::decimal::fill(&mut bytes[length..length + 2], n.into());
             length += 2;
         }
         Self { bytes, length }

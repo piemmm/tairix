@@ -233,6 +233,16 @@ fn generalized_time_names_the_instant() {
 }
 
 #[test]
+fn generalized_time_pads_each_field_and_keeps_each_place_of_its_fraction() {
+    let first = Time64::new(-62_167_219_200, 1).expect("instant");
+    let encoded = written(|w| w.generalized_time(first));
+    assert_eq!(&encoded[2..], b"00000101000000.000000001Z");
+    let last = Time64::new(253_402_300_799, 999_999_999).expect("instant");
+    let encoded = written(|w| w.generalized_time(last));
+    assert_eq!(&encoded[2..], b"99991231235959.999999999Z");
+}
+
+#[test]
 fn a_time_outside_the_canonical_form_or_the_calendar_is_refused() {
     for text in [
         &b"20230229000000Z"[..],

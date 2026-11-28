@@ -470,7 +470,11 @@ and the Font Manager hold. That is the RAM the guest is told it has, and its
 free pool is it less what is in use, the fixed pages included. Memory is taken
 only as the guest asks for it. Each launch is given a slot of an eighth of the
 guest's RAM, no less than 640 KiB and no more than a 26-bit slot holds, since a
-slot's pages are committed when it is given.
+slot's pages are committed when it is given. The front end's copies of a
+session's screens — the guest's lines, each window's view of them and the
+view in each of its frames, 4 bytes a pixel — may take a quarter of that
+ceiling; a screen that does not fit is not shown, and its session's window
+says so.
 
 ### Task slots
 
@@ -3228,22 +3232,31 @@ had.
 `host::Host` drives one worker over its `SandboxSession` and never blocks:
 its owner registers the session's pipes on a wait-set while it wants them,
 and drains `Host::told`. It sends a command only where the model lets it go,
-those the session's queue has no room for waiting in order; believes every
-event through `Front`; copies each damage record out of the ring into its own
-memory and gives the ring back at once; and holds input past a context's
-credit in order, motion run together and a pointer's place moved on, a key
-dropped past `HELD_MOST` (256) with its release, as a keyboard's own buffer
-overruns.
+those the session's queue has no room for waiting in order, and the ring's
+space owed back, the pressure band and the desktop font waiting as one value
+each, a later one replacing one not yet told; believes every event through
+`Front`; copies each damage record out of the ring into its own memory, giving
+the ring's space back once the command saying so is queued, so a worker that
+reads no commands spends its ring and is contained; answers a relay with a
+reply longer than one carries as unanswered; and holds input past a context's
+credit in the emulators' shared queue (`tairix_machines::input`): motion run
+together and a pointer's place moved on, and a press refused below the places
+kept for releases dropped with its release, as a keyboard's own buffer
+overruns, so a key or button the guest saw go down always comes up. A command
+too large for any frame ends the session as the front end's own doing
+(`Why::Unframed`).
 
 ## The front end
 
 `TAIRiXBridge.app` (`userland/apps/tairix-bridge/riscos/app`) is the front
 end, and re-entered as a capability-empty worker a session itself. Nothing
-that waits runs on its window loop: a file worker serves every session's
-HostFS, reads the zone store, takes the documents folder and the files handed
-over, and starts each session's worker; a font worker carries glyph requests
-to the font service, held to the one request the Font Manager makes, and
-works out the desktop font; the settings writer commits the settings.
+that waits runs on its window loop: each session's HostFS is served on a
+worker of the session's own, so one session's slow filesystem holds up no
+other's; a file worker reads the zone store, saying why where it cannot,
+takes the documents folder and the files handed over, and starts each
+session's worker; a font worker carries glyph requests to the font service,
+held to the one request the Font Manager makes, and works out the desktop
+font; the settings writer commits the settings.
 
 - **Sessions.** The shared session's window opens as the application starts
   and asks for the documents folder; its worker starts with the folder as
@@ -3254,6 +3267,10 @@ works out the desktop font; the settings writer commits the settings.
   the window's own command — which isolating every program withdraws. Every
   launch is delivered on `Transfer` and run with `*Run`, after the session's
   boot has ended.
+- **The icon bar.** The application's slot offers Info and Quit. Closing
+  every window leaves it there; a click on the slot with none open opens the
+  shared session's window again, and only Quit ends every session and the
+  application.
 - **A session's window** is the Task Manager's: each task with its slot and
   screen memory and whether it is paused or busy, the guest's RAM and what
   the shared areas hold, the newest eight of its notes — what a launch failed
@@ -3288,6 +3305,8 @@ works out the desktop font; the settings writer commits the settings.
   of their own, each committed where its control settles: the button order,
   the memory each session may take, isolating every program, and how screens
   are scaled. A new memory setting applies to the sessions started after it.
+  A change the store refuses is said, in the settings' window while it is
+  open, and the sessions, screens and form show what the store kept.
 - **The start.** A session starts with the time zone the desktop's clocks
   read, its store delegated by the desktop and read once; with the RISC OS
   keyboard laid out as the desktop's keys are, the USA's; and with the

@@ -12,7 +12,9 @@
 
 use core::fmt;
 
+use tairix_abi::field::UUID_LEN;
 use tairix_inline::ArrayString;
+use tairix_util::uuid;
 
 use crate::addr::{IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::http::{Host, HostName};
@@ -79,12 +81,12 @@ pub enum WsdError {
 
 /// A message id this host minted: a random UUID, spelled `urn:uuid:…`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct Uuid([u8; 16]);
+pub struct Uuid([u8; UUID_LEN]);
 
 impl Uuid {
     /// A version 4 UUID from `random`.
     #[must_use]
-    pub const fn from_random(mut random: [u8; 16]) -> Self {
+    pub const fn from_random(mut random: [u8; UUID_LEN]) -> Self {
         random[6] = (random[6] & 0x0f) | 0x40;
         random[8] = (random[8] & 0x3f) | 0x80;
         Self(random)
@@ -92,7 +94,7 @@ impl Uuid {
 
     /// A version 4 UUID drawn from `rng`.
     pub fn draw(rng: &mut dyn FnMut() -> u32) -> Self {
-        let mut random = [0u8; 16];
+        let mut random = [0u8; UUID_LEN];
         for word in random.as_chunks_mut::<4>().0 {
             *word = rng().to_le_bytes();
         }
@@ -102,40 +104,13 @@ impl Uuid {
     /// The UUID `urn` spells, any case, or `None` for anything else.
     #[must_use]
     pub fn parse_urn(urn: &str) -> Option<Self> {
-        let hex = urn.strip_prefix("urn:uuid:")?.as_bytes();
-        if hex.len() != 36 || [8, 13, 18, 23].iter().any(|&at| hex[at] != b'-') {
-            return None;
-        }
-        let mut bytes = [0u8; 16];
-        let mut digits = hex.iter().filter(|&&byte| byte != b'-');
-        for byte in &mut bytes {
-            let high = nibble(*digits.next()?)?;
-            let low = nibble(*digits.next()?)?;
-            *byte = (high << 4) | low;
-        }
-        Some(Self(bytes))
+        uuid::read(urn.strip_prefix("urn:uuid:")?).map(Self)
     }
 }
 
 impl fmt::Display for Uuid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("urn:uuid:")?;
-        for (at, byte) in self.0.iter().enumerate() {
-            if matches!(at, 4 | 6 | 8 | 10) {
-                f.write_str("-")?;
-            }
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
-    }
-}
-
-const fn nibble(digit: u8) -> Option<u8> {
-    match digit {
-        b'0'..=b'9' => Some(digit - b'0'),
-        b'a'..=b'f' => Some(digit - b'a' + 10),
-        b'A'..=b'F' => Some(digit - b'A' + 10),
-        _ => None,
+        write!(f, "urn:uuid:{}", uuid::spell(&self.0))
     }
 }
 

@@ -85,7 +85,7 @@ jobs:
     timeout-minutes: 1440
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # `rust-toolchain.toml` pins the channel, components, and cross targets;
       # rustup picks them up automatically on first invocation.
@@ -145,9 +145,12 @@ jobs:
       # which persists on the runner. `npm ci` installs exactly the lockfile,
       # every package checked against its recorded integrity hash.
       - name: Set up Node.js 24.19.0
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24.19.0'
+          # Nothing goes to GitHub's cache from this runner: its disk keeps
+          # what a run needs.
+          package-manager-cache: false
 
       - name: Install the wasm32 harnesses' pinned browser
         run: npm ci --prefix tests/integration

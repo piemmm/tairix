@@ -39,7 +39,7 @@ nothing from here: the rule for a hidden character it needs is `lib/visible`'s.
 * `fallible` — reserving a data-sized buffer before filling it (`filled`,
   `collected`, `grow_to`, `reserve`, `read_snapshot`), so an allocation the
   machine refuses is a typed refusal rather than an abort; `zeroed` asks for
-  its bytes zeroed, so a buffer filled only in part costs only the pages
+  its integers zeroed, so a buffer filled only in part costs only the pages
   written; `trim` moves a
   buffer kept long after it was filled into an allocation of exactly its
   length where one is granted, leaving it as it is otherwise; `held` counts
@@ -54,13 +54,10 @@ nothing from here: the rule for a hidden character it needs is `lib/visible`'s.
   first), and an argument it cannot read refused in GNU's words (`Refusal`).
 * `fmt` — numeric formatters that allocate nothing, for structured-log field
   values.
-* `hex` — a nibble or a byte as hex digits in either case (`digit`,
-  `upper_digit`, `digits`, `upper_digits`),
-  bytes as lowercase text (`encode`), the bytes a hex string in either case
-  spells written straight into the caller's buffer (`decode_into`), so a key
-  is never staged where its holder cannot erase it, and a number's low
-  nibbles at a fixed width (`fill`, `fill_upper`) or its digit count with its
-  leading noughts dropped (`significant`).
+* `hex` — bytes as lowercase hex text (`encode`), and the bytes a hex string
+  in either case spells written straight into the caller's buffer
+  (`decode_into`), so a key is never staged where its holder cannot erase it.
+  The digits themselves are `lib/digits`'.
 * `hexdump` — the canonical offset/hex/ASCII dump row.
 * `join` — one bounded line from a list: every item when they all fit, else
   the longest run of whole items that leaves room for `, and N more`.
@@ -118,5 +115,7 @@ nothing from here: the rule for a hidden character it needs is `lib/visible`'s.
   `lib/visible` shows text from elsewhere (`shown`), the headline a refusal
   quoting such a name is stated under (`refusal_headline`), and the letters
   and order a reader looks names up by (`fold`, `folded`, `reader_order`).
+* `uuid` — a UUID's text as RFC 9562 writes it, lowercase (`spell`, `Text`),
+  and the UUID a text spells in either case (`read`).
 
 Long-form documentation: `docs/src/lib/util.md`.

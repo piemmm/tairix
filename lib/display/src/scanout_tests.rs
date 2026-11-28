@@ -2,8 +2,10 @@
 //! per-pixel and run encoders agreeing byte for byte, the frame sizing,
 //! and the damage conversion.
 
-use super::{damage_list, scanout_len, sub_screen_damage, ChannelOrder};
-use tairix_abi::driver::display::{DamageRect, DisplayFormat, DisplayMode, MAX_DAMAGE_RECTS};
+use super::{damage_list, fitted_damage, scanout_len, sub_screen_damage, ChannelOrder};
+use tairix_abi::driver::display::{
+    DamageList, DamageRect, DamageRects, DisplayFormat, DisplayMode, MAX_DAMAGE_RECTS,
+};
 use tairix_geometry::{Rect, Region};
 use tairix_raster::Pixel;
 
@@ -390,6 +392,44 @@ fn a_region_past_the_bound_degrades_to_its_bounding_box() {
         damage_list(&region, &mode, &mut out).map(<[DamageRect]>::len),
         Some(MAX_DAMAGE_RECTS)
     );
+}
+
+/// A region's rectangles are named as they are while they fit, merged past
+/// the bound, and an empty region names nothing.
+#[test]
+fn a_fitted_region_names_its_rectangles_and_merges_past_the_bound() {
+    let mut region = Region::new();
+    region.add(Rect::new(0, 0, 4, 4));
+    region.add(Rect::new(20, 10, 2, 2));
+    let list: DamageList = fitted_damage(&region).expect("damage");
+    assert_eq!(
+        list.rects(),
+        [
+            DamageRect {
+                x: 0,
+                y: 0,
+                width_px: 4,
+                height_px: 4,
+            },
+            DamageRect {
+                x: 20,
+                y: 10,
+                width_px: 2,
+                height_px: 2,
+            },
+        ]
+    );
+    let two: DamageRects<1> = fitted_damage(&region).expect("damage");
+    assert_eq!(
+        two.rects(),
+        [DamageRect {
+            x: 0,
+            y: 0,
+            width_px: 22,
+            height_px: 12,
+        }]
+    );
+    assert!(fitted_damage::<MAX_DAMAGE_RECTS>(&Region::new()).is_none());
 }
 
 /// A fill writes what a run of its one pixel writes, truncating as a run does

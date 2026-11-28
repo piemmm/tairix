@@ -3418,7 +3418,7 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
     }
 
     fn zone_store(&mut self, to: ProcId, caller: Option<&AttestedApp>) -> Result<u64, Errno> {
-        let fd = self.shell.zone_store_descriptor(caller)?;
+        let fd = self.shell.zone_store_descriptor(caller, to)?;
         self.relay.relay(DocumentAuthority::Held { fd }, false, to)
     }
 

@@ -1,6 +1,6 @@
 //! Unit tests for the integer geometry primitives.
 
-use super::{fit_within, saturate_i32, to_i32, Point, Rect, Scale, REFERENCE_DPI};
+use super::{contained, fit_within, saturate_i32, to_i32, Point, Rect, Scale, REFERENCE_DPI};
 
 /// A band from either corner to the other is the same rectangle, both corner
 /// pixels in it, and one point spans a single pixel.
@@ -308,4 +308,22 @@ fn a_fit_keeps_the_pictures_shape_within_its_room() {
     assert_eq!(fit_within(0, 300, 200), None);
     assert_eq!(fit_within(300, 0, 200), None);
     assert_eq!(fit_within(300, 300, 0), None);
+}
+
+/// The largest extent of a shape an area holds keeps the area's whole width
+/// or height, the other rounded down, and there is none of a shape or an
+/// area of nought.
+#[test]
+fn the_largest_extent_of_a_shape_fills_one_side_of_its_area() {
+    assert_eq!(contained(640, 512, (5, 4)), Some((640, 512)));
+    assert_eq!(contained(1000, 500, (5, 4)), Some((625, 500)));
+    assert_eq!(contained(400, 1000, (5, 4)), Some((400, 320)));
+    assert_eq!(contained(1, 1, (1000, 1)), Some((1, 0)), "rounded down");
+    assert_eq!(
+        contained(u32::MAX, u32::MAX, (4, 3)),
+        Some((u32::MAX, u32::MAX / 4 * 3 + 2))
+    );
+    assert_eq!(contained(0, 10, (1, 1)), None);
+    assert_eq!(contained(10, 10, (0, 1)), None);
+    assert_eq!(contained(10, 10, (1, 0)), None);
 }

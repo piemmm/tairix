@@ -4,11 +4,24 @@ use super::*;
 
 #[test]
 fn numbers_convert_as_risc_os_writes_them() {
-    assert_eq!(decimal(1_234_567, Some(b" ")), b"1 234 567");
-    assert_eq!(decimal(-1000, Some(b",")), b"-1,000");
-    assert_eq!(decimal(0, None), b"0");
-    assert_eq!(sized(0xFF, 1, true), -1);
-    assert_eq!(sized(0x1_FF, 1, false), 255);
+    assert_eq!(decimal((false, 1_234_567), Some(b" ")), b"1 234 567");
+    assert_eq!(decimal((true, 1000), Some(b",")), b"-1,000");
+    assert_eq!(decimal((false, 999), Some(b",")), b"999");
+    assert_eq!(decimal((false, 0), None), b"0");
+    assert_eq!(sized(0xFF, 1, true), (true, 1));
+    assert_eq!(sized(0x1_FF, 1, false), (false, 255));
+    assert_eq!(sized(0x85, 0, true), (false, 0), "no bytes");
+    assert_eq!(sized(u64::MAX, 8, true), (true, 1));
+    assert_eq!(sized(1 << 63, 8, true), (true, 1 << 63));
+    assert_eq!(
+        decimal(sized(1 << 63, 8, true), Some(b" ")),
+        b"-9 223 372 036 854 775 808"
+    );
+    assert_eq!(
+        decimal(sized(u64::MAX, 9, false), None),
+        b"18446744073709551615",
+        "more than eight bytes are all eight"
+    );
     assert_eq!(hex(&0x1234_5678u32.to_le_bytes(), 6, true), b"345678");
 }
 
@@ -21,6 +34,23 @@ fn file_sizes_round_and_pick_their_unit() {
     assert_eq!(file_size(4096 * 1024 - 1, false), b"4 Mbytes");
     assert_eq!(file_size(1234 * 1024, true), b"1234 kbytes");
     assert_eq!(file_size(1, true), b"   1  byte ");
+    assert_eq!(
+        file_size(u64::MAX, false),
+        b"16 Ebytes",
+        "rounded with no carry out"
+    );
+    for bytes in [0, 1, 4095 * 1024, u64::MAX] {
+        assert_eq!(file_size(bytes, true).len(), FIXED_SIZE_WIDTH);
+    }
+}
+
+#[test]
+fn a_measure_wraps_in_r2_for_any_size() {
+    assert_eq!(measured(0, 3, b"abc"), 6, "two digits a nibble");
+    assert_eq!(measured(11, 4, b"01:02:03:04"), 11);
+    assert_eq!(measured(11, 0, b""), u32::MAX, "no bytes, -1");
+    assert_eq!(measured(14, u32::MAX, b""), 0xFFFF_FFFE);
+    assert_eq!(measured(11, u32::MAX, b""), 0xFFFF_FFFC);
 }
 
 #[test]

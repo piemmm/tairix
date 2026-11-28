@@ -205,10 +205,11 @@ fn level_line(status: &Status, cols: usize) -> String {
             (1, _) => 'M',
             (2, 0) => 'L',
             (2, _) => 'R',
-            (_, n) => u32::try_from((n + 1) % 10)
-                .ok()
-                .and_then(|digit| char::from_digit(digit, 10))
-                .unwrap_or('?'),
+            (_, n) => {
+                let mut digit = [0];
+                tairix_digits::decimal::fill(&mut digit, n as u64 + 1);
+                char::from(digit[0])
+            }
         };
         let _ = write!(
             text,

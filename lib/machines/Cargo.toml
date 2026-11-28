@@ -1,6 +1,6 @@
 [package]
 name = "tairix-machines"
-description = "TAIRiX machine library (plans/BEEB.md §6): the emulators' record of their machines in two alternate blobs, each machine's last screen and snapshot, the library window of machine cards, how a machine stands, the suspends holding a window open until kept, the new-machine assistant and a card's menu. no_std + alloc, forbids unsafe."
+description = "TAIRiX machine library (plans/BEEB.md §6): the emulators' record of their machines in two alternate blobs, each machine's last screen and snapshot, the library window of machine cards, how a machine stands, the suspends holding a window open until kept, the new-machine assistant, a card's menu and the input held past a worker's credit. no_std + alloc, forbids unsafe."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

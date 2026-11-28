@@ -45,6 +45,64 @@ pub fn placement(
     }
 }
 
+/// Where the documents folder's grant stands: asked for, then taken or
+/// refused once, and no later answer settles it again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Documents {
+    /// It is asked for.
+    Asking,
+    /// It was granted and is being taken.
+    Taking,
+    /// It was taken: its volume.
+    Granted(Volume),
+    /// It was refused, or could not be taken.
+    Refused,
+}
+
+impl Documents {
+    /// Its volume, once taken.
+    #[must_use]
+    pub const fn volume(self) -> Option<Volume> {
+        match self {
+            Self::Granted(volume) => Some(volume),
+            Self::Asking | Self::Taking | Self::Refused => None,
+        }
+    }
+
+    /// Whether a launch's placement waits for it.
+    #[must_use]
+    pub const fn unsettled(self) -> bool {
+        matches!(self, Self::Asking | Self::Taking)
+    }
+
+    /// A grant came: whether it answers the ask, and is to be taken.
+    pub fn grant(&mut self) -> bool {
+        self.step(Self::Asking, Self::Taking)
+    }
+
+    /// The grant taken, its folder on `volume`: whether one was being taken.
+    pub fn taken(&mut self, volume: Volume) -> bool {
+        self.step(Self::Taking, Self::Granted(volume))
+    }
+
+    /// The ask refused, or the grant not taken: whether that settles it.
+    pub fn refuse(&mut self) -> bool {
+        let unsettled = self.unsettled();
+        if unsettled {
+            *self = Self::Refused;
+        }
+        unsettled
+    }
+
+    fn step(&mut self, from: Self, to: Self) -> bool {
+        let stepped = *self == from;
+        if stepped {
+            *self = to;
+        }
+        stepped
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,6 +140,23 @@ mod tests {
                 Placement::Shared
             );
         }
+    }
+
+    #[test]
+    fn the_documents_folder_settles_once_and_a_stray_answer_is_refused() {
+        let mut documents = Documents::Asking;
+        assert!(documents.grant());
+        assert!(!documents.grant(), "a second grant while one is taken");
+        assert!(documents.taken(OWN));
+        assert_eq!(documents.volume(), Some(OWN));
+        assert!(!documents.refuse(), "a refusal after the grant");
+        assert!(!documents.taken(REMOVABLE));
+        assert_eq!(documents, Documents::Granted(OWN));
+        let mut refused = Documents::Asking;
+        assert!(refused.refuse());
+        assert!(!refused.grant(), "a grant after the refusal");
+        assert!(!refused.refuse());
+        assert_eq!(refused.volume(), None);
     }
 
     #[test]

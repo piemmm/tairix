@@ -162,19 +162,7 @@ pub fn parse_source_date_epoch(value: &str) -> Option<u64> {
 /// test build as well as the `std` build script (like
 /// [`parse_source_date_epoch`]).
 pub fn short_content_hash<'a>(bytes: &[u8], out: &'a mut [u8; 12]) -> &'a str {
-    let hash = tairix_hash::FastHash::hash_bytes(0, bytes);
-    // The low 48 bits as 12 lowercase hex nibbles, most-significant first —
-    // identical to taking the last 12 chars of the full 16-hex rendering.
-    for (i, slot) in out.iter_mut().enumerate() {
-        let nibble = ((hash >> ((11 - i) * 4)) & 0xf) as u8;
-        *slot = match nibble {
-            0..=9 => b'0' + nibble,
-            _ => b'a' + (nibble - 10),
-        };
-    }
-    // Every byte written above is an ASCII hex digit, so the buffer is valid
-    // UTF-8; fall back to the empty string rather than panicking if that
-    // invariant were ever broken.
+    tairix_digits::hex::fill(out, tairix_hash::FastHash::hash_bytes(0, bytes));
     core::str::from_utf8(out).unwrap_or("")
 }
 

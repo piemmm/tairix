@@ -134,47 +134,76 @@ impl Region {
 }
 
 /// Whether two of `regions`, each marked whether it is written, share a
-/// texel that one of them writes: swept along the axis the fewest pairs
-/// share, in order of level and start, so a region is tested only against
-/// those it meets along that axis, and regions split along any one axis
-/// cost no pair at all.
+/// texel that one of them writes: swept along the axis the fewest such pairs
+/// share, so a region is tested only against the written regions it meets
+/// along that axis, and read regions never against each other.
 fn overlap(regions: &mut [(Region, bool)]) -> bool {
     let axis = [Axis::X, Axis::Y, Axis::Z, Axis::Layers]
         .into_iter()
         .min_by_key(|&axis| sharing(regions, axis))
         .unwrap_or(Axis::X);
     sort_along(regions, axis);
-    for (at, (region, written)) in regions.iter().enumerate() {
-        let (_, end) = region.span(axis);
-        for (other, other_written) in regions.iter().skip(at + 1) {
-            if other.level != region.level || other.span(axis).0 >= end {
-                break;
-            }
-            if (*written || *other_written) && region.meets(other) {
-                return true;
-            }
-        }
-    }
-    false
+    candidates(regions, axis).any(|(region, met)| met.iter().any(|(other, _)| region.meets(other)))
 }
 
+/// `regions` written first, each part in order of level and start along
+/// `axis`.
 fn sort_along(regions: &mut [(Region, bool)], axis: Axis) {
-    regions.sort_unstable_by_key(|(region, _)| (region.level, region.span(axis).0));
+    regions
+        .sort_unstable_by_key(|(region, written)| (!*written, region.level, region.span(axis).0));
 }
 
-/// How many pairs of `regions` of one level meet along `axis`.
+/// How many pairs of `regions`, one of them written, meet along `axis` at
+/// one level.
 fn sharing(regions: &mut [(Region, bool)], axis: Axis) -> u64 {
     sort_along(regions, axis);
-    let mut pairs = 0u64;
-    for (at, (region, _)) in regions.iter().enumerate() {
-        let (_, end) = region.span(axis);
-        let rest = regions.get(at + 1..).unwrap_or(&[]);
-        // Of one level, sorted by start: those starting before it ends lead.
-        let met = rest
-            .partition_point(|(other, _)| other.level == region.level && other.span(axis).0 < end);
-        pairs = pairs.saturating_add(met as u64);
-    }
-    pairs
+    candidates(regions, axis).fold(0, |pairs, (_, met)| {
+        pairs.saturating_add(u64::try_from(met.len()).unwrap_or(u64::MAX))
+    })
+}
+
+/// Each region of `regions`, sorted as [`sort_along`] leaves them, with those
+/// it is tested against, one of each pair written: the regions at its level
+/// starting within its span along `axis`, or for a read region the written
+/// ones starting after its own start. Of two spans that overlap, one holds the
+/// other's start, so every such pair is offered, and offered once.
+fn candidates(
+    regions: &[(Region, bool)],
+    axis: Axis,
+) -> impl Iterator<Item = (&Region, &[(Region, bool)])> {
+    let (written, read) = regions.split_at(regions.partition_point(|(_, written)| *written));
+    let among_written = written.iter().enumerate().map(move |(at, (region, _))| {
+        let later = written.get(at + 1..).unwrap_or(&[]);
+        (
+            region,
+            starting_in(later, region, axis, region.span(axis).0),
+        )
+    });
+    let reads_of_written = written
+        .iter()
+        .map(move |(region, _)| (region, starting_in(read, region, axis, region.span(axis).0)));
+    let written_of_reads = read.iter().map(move |(region, _)| {
+        let after = region.span(axis).0.saturating_add(1);
+        (region, starting_in(written, region, axis, after))
+    });
+    among_written
+        .chain(reads_of_written)
+        .chain(written_of_reads)
+}
+
+/// Those of `sorted`, in order of level and start along `axis`, at
+/// `region`'s level that start from `from` and before `region` ends along it.
+fn starting_in<'r>(
+    sorted: &'r [(Region, bool)],
+    region: &Region,
+    axis: Axis,
+    from: u64,
+) -> &'r [(Region, bool)] {
+    let before = |at: u64| {
+        sorted.partition_point(|(other, _)| (other.level, other.span(axis).0) < (region.level, at))
+    };
+    let (_, end) = region.span(axis);
+    sorted.get(before(from)..before(end)).unwrap_or(&[])
 }
 
 /// Whether two of the byte spans `(offset, length)` share a byte.

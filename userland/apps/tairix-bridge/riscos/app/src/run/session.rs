@@ -8,16 +8,18 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use tairix_abi::driver::display::DamageRect;
+use tairix_abi::driver::display::MAX_DAMAGE_RECTS;
 use tairix_abi::window_ipc::{CursorShape, WindowEvent, WindowSizing};
 use tairix_collections::OrderedMap;
-use tairix_geometry::{Region, Scale};
+use tairix_crt::screen::Scaling;
+use tairix_display::fitted_damage;
+use tairix_geometry::{Rect, Region, Scale};
 use tairix_raster::Surface;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_app::bar::Command as ScreenCommand;
 use tairix_riscos_app::input::ButtonOrder;
 use tairix_riscos_app::memory::Plan;
-use tairix_riscos_app::settings::Scaling;
+use tairix_riscos_app::screen::{admits, footprint};
 use tairix_riscos_app::tasks::{shown, Command, Kind, Task, Tasks};
 use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::memory::Shared;
@@ -31,7 +33,7 @@ use tairix_theme::Theme;
 use tairix_window::app::{self, Fitted, WindowPane};
 use tairix_window::{pointer_input_events, pointer_point, Desktop};
 
-use crate::front::{record, Client, SessionId, APP_NAME};
+use crate::front::{Client, SessionId, APP_NAME};
 use crate::screen::{Asked, ScreenWindow};
 
 /// A session's host.
@@ -163,14 +165,6 @@ fn ending_said(ending: &Ending<'_>) -> Option<String> {
     }
 }
 
-/// `bytes` copied, none where there is no memory for them.
-fn copied(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut owned = Vec::new();
-    owned.try_reserve_exact(bytes.len()).ok()?;
-    owned.extend_from_slice(bytes);
-    Some(owned)
-}
-
 impl Telling {
     /// What `event` says; none where there was no memory to keep it.
     fn of(event: &Event<'_>) -> Option<Self> {
@@ -206,7 +200,7 @@ impl Telling {
             } => Self::Relay {
                 side,
                 serial,
-                request: copied(request)?,
+                request: tairix_util::fallible::copied(request)?,
             },
             Event::BootFailed { line, error, .. } => Self::BootFailed {
                 line: shown(line),
@@ -231,6 +225,8 @@ pub struct Session {
     tasks: Tasks,
     /// The window is to be painted whole.
     owed: bool,
+    /// What else of the window is to be painted again.
+    damage: Region,
     stage: Stage,
     members: SessionMembers,
     screens: OrderedMap<Context, ScreenWindow>,
@@ -250,6 +246,10 @@ pub struct Session {
     just_ended: bool,
     /// Its window's pointer is the desktop's busy one.
     busy: bool,
+    /// The most its screens may hold of the front end, from its plan.
+    screens_most: u64,
+    /// The contexts whose screens were too large to show, said once each.
+    unshown: Vec<Context>,
 }
 
 impl Session {
@@ -283,6 +283,7 @@ impl Session {
             surface,
             tasks,
             owed: true,
+            damage: Region::with_budget(MAX_DAMAGE_RECTS),
             stage: Stage::Starting,
             members,
             screens: OrderedMap::new(),
@@ -294,6 +295,8 @@ impl Session {
             resetting: OrderedMap::new(),
             just_ended: false,
             busy: false,
+            screens_most: 0,
+            unshown: Vec::new(),
         })
     }
 
@@ -319,7 +322,15 @@ impl Session {
 
     /// Whether `window` is one of its windows.
     pub fn owns(&self, window: u64) -> bool {
-        self.pane.id() == window || self.screens.values().any(|screen| screen.id() == window)
+        self.pane.id() == window || self.screen_of(window).is_some()
+    }
+
+    /// The context whose screen `window` is.
+    fn screen_of(&self, window: u64) -> Option<Context> {
+        self.screens
+            .iter()
+            .find(|(_, screen)| screen.id() == window)
+            .map(|(&context, _)| context)
     }
 
     /// Whether it ended of itself, nothing left to say in its window.
@@ -348,6 +359,7 @@ impl Session {
     /// once its boot has ended.
     pub fn started(&mut self, mut host: Box<SessionHost>, plan: &Plan, line: Option<Vec<u8>>) {
         self.tasks.ram(plan.guest.bytes());
+        self.screens_most = plan.screens_bytes();
         host.run(true);
         let Some(serial) = host.boot() else {
             self.stage = Stage::Running(host);
@@ -366,9 +378,15 @@ impl Session {
         self.stage = Stage::Ended(Some(String::from(why)));
     }
 
-    /// `line` launched, once its boot has ended.
+    /// `line` launched, once its boot has ended; refused, and said, once the
+    /// session has.
     pub fn launch(&mut self, line: Vec<u8>) {
-        if self.boot.is_some() || !self.running() {
+        if matches!(self.stage, Stage::Ended(_)) {
+            self.note(format!(
+                "{} could not run: its session has ended.",
+                task_line(&line)
+            ));
+        } else if self.boot.is_some() || !self.running() {
             self.waiting.push_back(line);
         } else {
             self.ask_launch(line);
@@ -512,22 +530,13 @@ impl Session {
                     window.pointer_set();
                 }
             }
-            Telling::Hourglass { context, shown } => {
-                self.tasks.busy(context, shown);
-                self.owed = true;
-            }
+            Telling::Hourglass { context, shown } => self.tasks.busy(context, shown),
             Telling::Own {
                 context,
                 slot,
                 screen,
-            } => {
-                self.tasks.own(context, slot, screen);
-                self.owed = true;
-            }
-            Telling::Shared(shared) => {
-                self.tasks.shared(shared);
-                self.owed = true;
-            }
+            } => self.tasks.own(context, slot, screen),
+            Telling::Shared(shared) => self.tasks.shared(shared),
             Telling::Relay {
                 side,
                 serial,
@@ -595,7 +604,8 @@ impl Session {
                 Vec::new()
             }
             _ => {
-                if let Some(window) = self.parked.remove(&serial) {
+                if let Some(mut window) = self.parked.remove(&serial) {
+                    window.relaunched(client);
                     self.keep_screen(client, context, window);
                 }
                 self.asking
@@ -622,14 +632,34 @@ impl Session {
     }
 
     fn shown(&mut self, around: &mut Around<'_>, context: Context, screen: Screen) {
-        if let Some(window) = self.screens.get_mut(&context) {
-            window.screen(screen);
-            return;
-        }
         let title = self
             .lines
             .get(&context)
             .map_or_else(|| String::from(BOOT_LINE), |line| task_line(line));
+        let held = self
+            .screens
+            .iter()
+            .filter(|&(&other, _)| other != context)
+            .fold(0u64, |held, (_, window)| {
+                held.saturating_add(footprint(&window.geometry()))
+            });
+        if !admits(self.screens_most, held, &screen) {
+            if let Some(window) = self.screens.remove(&context) {
+                window.close(around.client);
+            }
+            if !self.unshown.contains(&context) && self.unshown.try_reserve(1).is_ok() {
+                self.unshown.push(context);
+                self.note(format!(
+                    "{title}'s screen is larger than its session may show."
+                ));
+            }
+            return;
+        }
+        self.unshown.retain(|&other| other != context);
+        if let Some(window) = self.screens.get_mut(&context) {
+            window.screen(screen);
+            return;
+        }
         let looks = (around.endpoint, around.desktop, around.theme);
         match ScreenWindow::open(around.client, looks, screen, &title, around.scaling) {
             Ok(window) => self.keep_screen(around.client, context, window),
@@ -654,6 +684,7 @@ impl Session {
 
     fn context_ended(&mut self, around: &mut Around<'_>, context: Context, ending: Option<String>) {
         let line = self.lines.remove(&context).unwrap_or_default();
+        self.unshown.retain(|&other| other != context);
         self.tasks.ended(context);
         self.owed = true;
         let window = self.screens.remove(&context);
@@ -683,7 +714,8 @@ impl Session {
             self.boot_ended();
         }
         if self.kind == Kind::Isolated && self.idle() {
-            record(
+            tairix_log::info(
+                &LogSink,
                 tairix_riscos_app::events::SESSION_ENDED,
                 "TAIRiX Bridge: an isolated session ended with its last task",
             );
@@ -702,9 +734,9 @@ impl Session {
         }
         app::report(APP_NAME, format_args!("{said}"));
         if matches!(why, Why::Unbelievable(_)) {
-            record(tairix_riscos_app::events::WORKER_CONTAINED, &said);
+            tairix_log::info(&LogSink, tairix_riscos_app::events::WORKER_CONTAINED, &said);
         }
-        record(tairix_riscos_app::events::SESSION_ENDED, &said);
+        tairix_log::info(&LogSink, tairix_riscos_app::events::SESSION_ENDED, &said);
         self.end(Some(said));
     }
 
@@ -776,44 +808,46 @@ impl Session {
         }
     }
 
-    /// One event for one of its windows.
-    pub fn event(&mut self, around: &mut Around<'_>, event: &WindowEvent, needs: &mut Vec<Need>) {
+    /// One event for one of its windows: whether it was one of its.
+    pub fn event(
+        &mut self,
+        around: &mut Around<'_>,
+        event: &WindowEvent,
+        needs: &mut Vec<Need>,
+    ) -> bool {
         let Some(window_id) = event.window_id() else {
-            return;
+            return false;
         };
         if window_id == self.pane.id() {
             self.own_event(around, event, needs);
-            return;
+            return true;
         }
-        let Some(context) = self
-            .screens
-            .iter()
-            .find(|(_, window)| window.id() == window_id)
-            .map(|(&context, _)| context)
-        else {
-            return;
+        let Some(context) = self.screen_of(window_id) else {
+            return false;
         };
-        let mut sent = Vec::new();
-        let asked = self.screens.get_mut(&context).and_then(|window| {
+        let Self { screens, stage, .. } = self;
+        let mut host = match stage {
+            Stage::Running(host) => Some(host),
+            Stage::Starting | Stage::Ended(_) => None,
+        };
+        let asked = screens.get_mut(&context).and_then(|window| {
             window.event(
                 around.client,
                 event,
                 (around.looks(), around.order),
                 &mut |input| {
-                    sent.push(input);
+                    if let Some(host) = host.as_mut() {
+                        host.input(context, input);
+                    }
                 },
             )
         });
-        if let Stage::Running(host) = &mut self.stage {
-            for input in sent {
-                host.input(context, input);
-            }
-        }
         match asked {
             Some(Asked::Close) => self.quit(context),
             Some(Asked::Command(command)) => self.screen_command(around, context, command),
             None => {}
         }
+        true
     }
 
     fn screen_command(
@@ -882,16 +916,16 @@ impl Session {
                         }
                     }
                 }
-                if !damage.is_empty() {
-                    self.owed = true;
+                for rect in damage.rects() {
+                    self.damage.add(*rect);
                 }
             }
             WindowEvent::Scrolled { dx, dy, .. } => {
                 let mut damage = Region::new();
                 let input = tairix_input::InputEvent::PointerScrolled { dx, dy };
                 self.tasks.on_input(&input, around.looks(), &mut damage);
-                if !damage.is_empty() {
-                    self.owed = true;
+                for rect in damage.rects() {
+                    self.damage.add(*rect);
                 }
             }
             WindowEvent::ContentReleased { .. } => self.pane.release_frames(),
@@ -963,7 +997,7 @@ impl Session {
         for screen in self.screens.values_mut() {
             screen.paint(around.client, (scale, theme));
         }
-        if !self.owed {
+        if !self.owed && self.damage.is_empty() && !self.tasks.owes() {
             return;
         }
         let (width, height) = self.tasks.extent(scale, theme);
@@ -980,16 +1014,19 @@ impl Session {
                 Fitted::Deferred => return,
                 Fitted::Kept => app::report(APP_NAME, app::SIZE_KEPT),
             }
+            self.owed = true;
         }
-        self.owed = false;
-        self.tasks.render(&mut self.surface, scale, theme);
-        let whole = DamageRect {
-            x: 0,
-            y: 0,
-            width_px: self.surface.width(),
-            height_px: self.surface.height(),
-        };
-        if let Err(err) = self.pane.present(around.client, &self.surface, whole) {
+        if core::mem::take(&mut self.owed) {
+            let (width, height) = (self.surface.width(), self.surface.height());
+            self.damage.add(Rect::new(0, 0, width, height));
+        }
+        self.tasks
+            .render(&mut self.surface, scale, theme, &mut self.damage);
+        let painted = fitted_damage(&self.damage);
+        self.damage.clear();
+        let presented =
+            painted.map(|list| self.pane.present_list(around.client, &self.surface, &list));
+        if let Some(Err(err)) = presented {
             app::report(
                 APP_NAME,
                 format_args!("a session's window could not be presented ({err})"),

@@ -208,6 +208,18 @@ fn the_pointer_goes_as_a_place_until_the_guest_sets_it_and_the_window_locks_it()
 }
 
 #[test]
+fn a_relaunched_program_has_not_set_the_pointer() {
+    let mut pointing = Pointing::default();
+    pointing.guest_set();
+    pointing.relaunched();
+    let (_, lock) = pointing.buttons((0, 0), 0, true);
+    assert!(
+        !lock,
+        "a click takes no lock for a program that asked for none"
+    );
+}
+
+#[test]
 fn a_lock_s_end_lets_go_of_the_buttons_held_into_it_where_the_pointer_stands() {
     let mut pointing = Pointing::default();
     pointing.guest_set();

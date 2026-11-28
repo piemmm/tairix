@@ -14,6 +14,8 @@
 pub(crate) mod host;
 mod layouts;
 
+use core::ops::{BitAnd, BitOr, Not};
+
 use tairix_inline::ArrayVec;
 use tairix_unicode::{normalize, Form};
 
@@ -977,11 +979,7 @@ fn special_key(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         Class::Alt => alt_key(os, action, &mut state, &mut out)?,
         Class::Button(bit) => {
             let keys = &mut os.world.intkey.held;
-            if action == SHIFT_DOWN {
-                keys.buttons |= bit;
-            } else {
-                keys.buttons &= !bit;
-            }
+            keys.buttons = flag(keys.buttons, bit, action == SHIFT_DOWN);
             let mut exit = *regs;
             exit.r[0] = keys.buttons;
             return take_exit(os, regs, exit, 0);
@@ -1145,7 +1143,10 @@ fn held(count: u8, action: u32) -> u8 {
 }
 
 /// `state` with `bit` set where `set`, clear where not.
-fn flag(state: u8, bit: u8, set: bool) -> u8 {
+fn flag<T>(state: T, bit: T, set: bool) -> T
+where
+    T: BitAnd<Output = T> + BitOr<Output = T> + Not<Output = T>,
+{
     if set {
         state | bit
     } else {

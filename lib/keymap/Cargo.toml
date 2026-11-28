@@ -18,6 +18,9 @@ tairix-abi = { path = "../abi", version = "=0.0.0" }
 # The decoded keyboard vocabulary (`Key` / `NamedKey` / `Modifiers`) this map
 # translates. Shared in `lib/*` so neither a driver nor a GUI crate owns it.
 tairix-input = { path = "../input", version = "=0.0.0" }
+# The decimal digits a `CSI <n> ~` key's parameter is spelt in, from a crate
+# that links no allocator, as this one links none.
+tairix-digits = { path = "../digits", version = "=0.0.0" }
 # The single canonical ANSI / VT / xterm escape + control-byte definition
 # (`vt::control` constants, `vt::key` SS3 / `~` tables). Reused here so there is
 # no second escape-sequence definition anywhere in the tree. Only its

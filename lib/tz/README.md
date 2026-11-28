@@ -18,6 +18,8 @@ local time.
 - With the `rt` feature, `load` reads a store whole through a descriptor the
   caller holds — one it opened, or one delegated to a process that may open no
   file — validates it, and keeps it for the life of the process.
+- With the `keep` feature, `keep` validates and keeps a store a process was
+  handed as bytes rather than as a descriptor.
 - `layout` and `rule` are the store's wire layout and the zone-rule
   arithmetic, shared with `tools/tzcompile`, which writes the store.
 

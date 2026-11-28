@@ -13,6 +13,8 @@
 
 use alloc::string::{String, ToString};
 
+use tairix_abi::driver::net::MAC_ADDRESS_LEN;
+use tairix_abi::field::MacAddr;
 use tairix_abi::net_ipc::{
     NetAddrFamily, NetAddrState, NetIfAddr, NetNeighborRecord, NetRouteRecord, NetServerAddr,
 };
@@ -49,17 +51,11 @@ pub fn render_if_addr(entry: &NetIfAddr) -> String {
     out
 }
 
-/// A link-layer address as colon-separated lowercase hex octets.
+/// A link-layer address as colon-separated lowercase hex octets: `lib/abi`'s
+/// [`MacAddr`] text.
 #[must_use]
-pub fn render_mac(mac: [u8; 6]) -> String {
-    let mut out = String::with_capacity(17);
-    for (index, byte) in mac.iter().enumerate() {
-        if index > 0 {
-            out.push(':');
-        }
-        out.extend(tairix_util::hex::digits(*byte).map(char::from));
-    }
-    out
+pub fn render_mac(mac: [u8; MAC_ADDRESS_LEN]) -> String {
+    MacAddr(mac).to_string()
 }
 
 /// One route as `dest/prefix`, then ` via hop` when it has a next hop, then
@@ -160,14 +156,11 @@ fn longest_zero_run(groups: &[u16; 8]) -> (usize, usize) {
 
 /// Append `value` as minimal lowercase hex (no leading zeros).
 fn push_u16_hex(out: &mut String, value: u16) {
-    let mut started = false;
-    for shift in [12u32, 8, 4, 0] {
-        let nibble = (value >> shift) & 0xF;
-        if nibble != 0 || started || shift == 0 {
-            started = true;
-            out.push(char::from_digit(u32::from(nibble), 16).unwrap_or('0'));
-        }
-    }
+    let value = u64::from(value);
+    let mut digits = [0; 4];
+    let digits = &mut digits[..tairix_digits::hex::significant(value)];
+    tairix_digits::hex::fill(digits, value);
+    out.extend(digits.iter().copied().map(char::from));
 }
 
 #[cfg(test)]

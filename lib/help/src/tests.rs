@@ -561,6 +561,17 @@ fn full_render_pads_tables_and_numbers_ordered_lists() {
 }
 
 #[test]
+fn an_ordered_list_numbers_its_tenth_item_in_two_digits() {
+    let doc = HelpDoc::parse(
+        "## NAME\nx\n## SYNOPSIS\nx\n## DESCRIPTION\n\n\
+         1. a\n2. b\n3. c\n4. d\n5. e\n6. f\n7. g\n8. h\n9. i\n10. j\n"
+            .as_bytes(),
+    )
+    .expect("parses");
+    assert!(plain(&full_ops(&doc)).contains("  9. i\n  10. j\n"));
+}
+
+#[test]
 fn rendered_output_contains_no_stray_control_bytes() {
     let doc = HelpDoc::parse(MINIMAL.as_bytes()).expect("parses");
     // Full colour so the escape-emitting paths are exercised, not just text.

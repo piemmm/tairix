@@ -599,6 +599,49 @@ pub fn remove(owner: u64, handle: u64, kind: WaitSourceKind, id: u64) -> Result<
     Ok(())
 }
 
+/// Remove every member naming the stream at descriptor `fd` from each of
+/// `owner`'s wait-sets: `fd` has closed, and a member outliving it would
+/// report, under its token, the next stream opened at that number.
+pub fn forget_descriptor(owner: u64, fd: u32) {
+    let id = u64::from(fd);
+    let names_fd = |member: &Member| {
+        matches!(
+            member.kind,
+            WaitSourceKind::Stream | WaitSourceKind::StreamRoom
+        ) && member.id == id
+    };
+    // One set at a time, the registry's lock down before each set's is taken.
+    let mut from = Some(0);
+    while let Some(start) = from {
+        let next = {
+            let g = WAIT_SETS.lock();
+            g.by_owner
+                .range((owner, start)..=(owner, u64::MAX))
+                .next()
+                .map(|&(_, handle)| (handle, g.sets.get(handle).map(Arc::clone)))
+        };
+        let Some((handle, held)) = next else {
+            return;
+        };
+        from = handle.checked_add(1);
+        let Some(held) = held else {
+            continue;
+        };
+        let _ = held.with(|set| {
+            let before = set.members.len();
+            set.members.retain(|member| !names_fd(member));
+            let gone = before - set.members.len();
+            if gone > 0 {
+                set.member_charge.shrink(gone as u64);
+                let wanted = rows_for(&set.members);
+                if let Some(scratch) = &mut set.scratch {
+                    scratch.pledges.trim(&wanted);
+                }
+            }
+        });
+    }
+}
+
 /// Release the node registration a File member holds, after the set lock is
 /// dropped so the watch table's lock never nests under it.
 fn release_file_member(member: &Member) {
@@ -1116,6 +1159,53 @@ mod tests {
             Err(Errno::NotFound)
         );
         assert_eq!(release_owned_by(0x3003), 1);
+    }
+
+    #[test]
+    fn a_closed_descriptor_leaves_every_set_of_its_owner_and_only_its_streams() {
+        let (first, second) = (new_set(0x5005), new_set(0x5005));
+        let other = new_set(0x6006);
+        for (set, token) in [(first, 1), (second, 2)] {
+            assert_eq!(
+                put(0x5005, set, of(WaitSourceKind::Stream, 9, token)),
+                Ok(())
+            );
+            assert_eq!(
+                put(0x5005, set, of(WaitSourceKind::StreamRoom, 9, token)),
+                Ok(())
+            );
+            assert_eq!(
+                put(0x5005, set, of(WaitSourceKind::Stream, 10, token)),
+                Ok(())
+            );
+            assert_eq!(put(0x5005, set, ep(9, token)), Ok(()));
+        }
+        assert_eq!(put(0x6006, other, of(WaitSourceKind::Stream, 9, 3)), Ok(()));
+        forget_descriptor(0x5005, 9);
+        for set in [first, second] {
+            let left: Vec<_> = members(0x5005, set)
+                .expect("live")
+                .iter()
+                .map(|m| (m.kind, m.id))
+                .collect();
+            assert_eq!(
+                left,
+                [(WaitSourceKind::Stream, 10), (WaitSourceKind::Endpoint, 9)],
+                "an endpoint of the same number is not a descriptor"
+            );
+        }
+        assert_eq!(
+            members(0x6006, other).map(|m| m.len()),
+            Ok(1),
+            "another owner's"
+        );
+        assert_eq!(
+            put(0x5005, first, of(WaitSourceKind::Stream, 9, 4)),
+            Ok(()),
+            "the number is free for the stream opened next"
+        );
+        assert_eq!(release_owned_by(0x5005), 2);
+        assert_eq!(release_owned_by(0x6006), 1);
     }
 
     #[test]

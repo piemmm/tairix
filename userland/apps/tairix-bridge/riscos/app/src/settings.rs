@@ -11,8 +11,10 @@ use tairix_controls::{
     Button, ColumnAction, Dialog, FieldAction, FieldColumn, FieldGroup, FieldRow, FormAction,
     FormDialog,
 };
-use tairix_geometry::{Region, Scale};
+use tairix_crt::screen::Scaling;
+use tairix_geometry::{Rect, Region, Scale};
 use tairix_input::InputEvent;
+use tairix_procinfo::display::format_bytes;
 use tairix_raster::Surface;
 use tairix_theme::Theme;
 
@@ -27,16 +29,6 @@ const WIDTH: u32 = 520;
 /// The memory a session may take that the user may choose, in MiB, beside
 /// the machine's own share.
 pub const CEILINGS_MIB: [u32; 7] = [64, 128, 256, 512, 1024, 2048, 4096];
-
-/// How a screen's picture is scaled to its window.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Scaling {
-    /// Each pixel a block of the desktop's.
-    #[default]
-    Sharp,
-    /// Filtered.
-    Smooth,
-}
 
 /// What the user chose.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -58,6 +50,26 @@ impl Settings {
     pub fn ceiling_bytes(&self) -> Option<u64> {
         self.ceiling_mib.map(|mib| u64::from(mib) << 20)
     }
+
+    /// What moving to these settings from `was` asks of the sessions running
+    /// and their screens; the rest is read where it is used.
+    #[must_use]
+    pub fn effects(&self, was: &Self) -> Effects {
+        Effects {
+            isolate_all: (self.isolate_all != was.isolate_all).then_some(self.isolate_all),
+            scaling: (self.scaling != was.scaling).then_some(self.scaling),
+        }
+    }
+}
+
+/// What a change of the settings asks of the sessions running.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Effects {
+    /// Every launch isolated, or not: the shared session's offer to run a
+    /// file in it withdrawn or made again.
+    pub isolate_all: Option<bool>,
+    /// How every screen is scaled now.
+    pub scaling: Option<Scaling>,
 }
 
 /// One setting, by its key in the store.
@@ -248,6 +260,14 @@ impl Form {
         self.form.render(surface, scale, theme);
     }
 
+    /// The form over `settings` again, as the store put them back, all of
+    /// it owed in `damage`.
+    pub fn restate(&mut self, settings: Settings, looks: (Scale, &Theme), damage: &mut Region) {
+        *self = Self::new(settings);
+        let (width, height) = self.extent(looks.0, looks.1);
+        damage.add(Rect::new(0, 0, width, height));
+    }
+
     /// `event` taken at monotonic `at_ns`: what it came to, where anything.
     pub fn on_input(
         &mut self,
@@ -304,13 +324,9 @@ impl Form {
     }
 }
 
-/// `mib` as the form names it.
+/// `mib` as the form names it: as a session's window names a size.
 fn size(mib: u32) -> String {
-    if mib >= 1024 && mib.is_multiple_of(1024) {
-        alloc::format!("{} GB", mib / 1024)
-    } else {
-        alloc::format!("{mib} MB")
-    }
+    format_bytes(u64::from(mib) << 20)
 }
 
 #[cfg(test)]

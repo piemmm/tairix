@@ -7,10 +7,11 @@
 //! spawn share its screens are drawn into (`plans/RISCOS-EMULATOR.md` §15).
 //!
 //! Nothing that waits runs on the loop that owes the windows their frames:
-//! the file worker serves every session's HostFS and starts each session's
-//! worker, the font worker carries glyph requests to the font service and
-//! works out the desktop font, and the settings writer commits the settings.
-//! The loop asks, and collects what lands.
+//! each session's HostFS is served on a worker of its own, the file worker
+//! starts each session's worker and redeems the grants, the font worker
+//! carries glyph requests to the font service and works out the desktop font,
+//! and the settings writer commits the settings. The loop asks, and collects
+//! what lands.
 //!
 //! On the host it is an inert stub.
 
@@ -30,6 +31,9 @@ mod fonts;
 #[cfg(freestanding)]
 #[path = "run/front.rs"]
 mod front;
+#[cfg(freestanding)]
+#[path = "run/hostfs.rs"]
+mod hostfs;
 #[cfg(freestanding)]
 #[path = "run/role.rs"]
 mod role;

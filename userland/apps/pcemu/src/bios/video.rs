@@ -696,19 +696,9 @@ pub fn write_text(g: &mut Guest<'_>, text: &[u8]) {
 
 /// Writes `n` in decimal through the teletype.
 pub fn write_number(g: &mut Guest<'_>, n: u16) {
-    let mut digits = [0u8; 5];
-    let mut rest = n;
-    let mut len = 0;
-    loop {
-        digits[len] = b'0' + (rest % 10).to_le_bytes()[0];
-        len += 1;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    digits[..len].reverse();
-    write_text(g, &digits[..len]);
+    let mut digits = [0; 20];
+    let text = tairix_util::fmt::format_u64(u64::from(n), &mut digits);
+    write_text(g, text.as_bytes());
 }
 
 /// INT 10h on the MDA and CGA.

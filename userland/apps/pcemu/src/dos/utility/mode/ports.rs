@@ -297,7 +297,7 @@ fn serial_said(com: u8, framing: Framing, shown: u8) -> Vec<u8> {
         b",",
         &[framing.parity],
         b",",
-        &[b'0' + framing.data],
+        &crate::dos::message::decimal(u32::from(framing.data)),
         b",",
         stop,
         b",",

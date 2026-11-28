@@ -6,7 +6,7 @@
 //! exponent past a bound reads as an infinity or a NaN, and a NaN's payload is
 //! its fraction's bits in a fixed order, written as a decimal integer.
 
-use tairix_softfloat::packed::bcd;
+use tairix_digits::bcd::pack;
 use tairix_softfloat::{Beyond, Decimal, Mode, Packed};
 
 use super::arith::{beyond_range, Unit, Value};
@@ -174,7 +174,7 @@ fn special_stored<const W: usize>(a: Internal) -> Packed<W> {
     let digits = if a.mantissa == 0 {
         0
     } else {
-        bcd(u128::from(payload_of(a.mantissa))) | 8 << first_digit::<W>()
+        pack(u128::from(payload_of(a.mantissa))) | 8 << first_digit::<W>()
     };
     Packed {
         negative: a.negative(),

@@ -315,7 +315,10 @@ them spins.
   the very wait it already parks in, with no new ABI and no polling. A refused
   nudge is dropped rather than retried (a worker that spun on it would be the
   busy-wait the charter forbids); the answer stays on its desk and the next wake
-  for any reason delivers it. A pipe the kernel refuses leaves the wake unarmed,
+  for any reason delivers it. Dropping the wake closes its pipe, which takes the
+  read end out of every wait-set watching it, so a program that makes workers as
+  it runs holds nothing for one it let go. A pipe the kernel refuses leaves the
+  wake unarmed,
   which is the embedder's cue to do the work on its own thread instead: slower
   under load, never wrong. Used by the desktop session, the terminal, and the
   file manager (`AGENTS.md` §28.6).

@@ -15,6 +15,7 @@
 use crate::bytes::{get_u24, get_u32, put_u24, put_u32};
 use crate::record::DIR_MARKERS;
 use crate::{Fault, Structure};
+use tairix_abi::driver::rtc::bin_to_bcd;
 use tairix_fsmeta::preset::acorn;
 
 /// What a directory failing its checks is.
@@ -594,19 +595,15 @@ pub fn fold_check(check: u32) -> u8 {
 /// Increment a binary-coded-decimal sequence number, wrapping at 100.
 #[must_use]
 pub fn bcd_increment(value: u8) -> u8 {
-    let tens = (value >> 4) & 0xF;
-    let ones = value & 0xF;
-    let mut next = u32::from(tens) * 10 + u32::from(ones) + 1;
-    if next >= 100 {
-        next = 0;
-    }
-    // Both digits are below ten, so the byte can never truncate.
-    u8::try_from((next / 10) << 4 | (next % 10)).unwrap_or(0)
+    // A nibble past nine reads as its value, so a sequence byte that is not
+    // BCD still steps.
+    let next = (value >> 4) * 10 + (value & 0x0F) + 1;
+    bin_to_bcd(next).unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FixedDir, FixedFormat, NameEnd};
+    use super::{bcd_increment, FixedDir, FixedFormat, NameEnd};
     use crate::record::DIR_MARKERS;
 
     #[test]
@@ -625,5 +622,19 @@ mod tests {
         assert_eq!(&dir.data[1..5], b"Hugo");
         assert_eq!(&dir.data[0x7F0..0x7F2], b"$\r", "ended with a return");
         assert_eq!(&dir.data[0x7DD..0x7DF], b"$\r");
+    }
+
+    #[test]
+    fn a_sequence_number_steps_in_decimal_and_wraps_after_ninety_nine() {
+        assert_eq!(bcd_increment(0x00), 0x01);
+        assert_eq!(bcd_increment(0x09), 0x10, "a carry into the tens");
+        assert_eq!(bcd_increment(0x98), 0x99);
+        assert_eq!(bcd_increment(0x99), 0x00, "wrapped after ninety-nine");
+        assert_eq!(
+            bcd_increment(0x0A),
+            0x11,
+            "a nibble past nine read as its value"
+        );
+        assert_eq!(bcd_increment(0xFF), 0x00);
     }
 }

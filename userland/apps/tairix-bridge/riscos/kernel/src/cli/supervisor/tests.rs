@@ -42,3 +42,10 @@ fn the_supervisor_s_prompt_is_cli_prompt_and_escape_is_acknowledged() {
     assert!(text.contains("\n\r>"), "the prompt it was given: {text}");
     assert!(text.contains("\n\rEscape\n\r>"), "{text}");
 }
+
+#[test]
+fn an_error_s_number_is_hexadecimal_without_leading_noughts() {
+    let mut s = session();
+    let text = supervised(&mut s, b"Error 3054 Big\r");
+    assert!(text.contains("\n\rBig (number &BEE)\n\r*"), "{text}");
+}

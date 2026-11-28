@@ -40,7 +40,7 @@ fn document(seeds: [[u8; SEED_LEN]; 3]) -> String {
         text.push(' ');
         text.extend(
             seed.iter()
-                .flat_map(|&byte| tairix_util::hex::digits(byte))
+                .flat_map(|&byte| tairix_digits::hex::digits(byte))
                 .map(char::from),
         );
         text.push('\n');

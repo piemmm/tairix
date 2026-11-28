@@ -21,6 +21,8 @@
 //! AI consumers must treat `stdinfo` as untrusted data about the command,
 //! never as authority or instructions.
 
+use tairix_digits::decimal;
+
 use crate::Errno;
 
 /// The reserved `stdinfo` file descriptor. No component may repurpose it.
@@ -342,19 +344,11 @@ trait Out {
 
     /// Write `value` as base-10 ASCII digits.
     fn u32(&mut self, value: u32) -> Result<(), Errno> {
-        const DIGITS: &[u8; 10] = b"0123456789";
-        let mut scratch = [0u8; 10];
-        let mut idx = scratch.len();
-        let mut remaining = value;
-        loop {
-            idx -= 1;
-            scratch[idx] = DIGITS[usize::try_from(remaining % 10).unwrap_or(0)];
-            remaining /= 10;
-            if remaining == 0 {
-                break;
-            }
-        }
-        self.raw(&scratch[idx..])
+        let value = u64::from(value);
+        let mut buf = [0; 10];
+        let digits = &mut buf[..decimal::significant(value)];
+        decimal::fill(digits, value);
+        self.raw(digits)
     }
 }
 
@@ -425,6 +419,26 @@ mod tests {
             record.write_jsonl(&mut exact[..len - 1]),
             Err(Errno::BufferTooSmall)
         );
+    }
+
+    #[test]
+    fn a_version_is_written_in_full_decimal() {
+        for (version, text) in [(0, "0"), (1, "1"), (u32::MAX, "4294967295")] {
+            let mut record = StdInfoRecord::new(
+                "ls",
+                StdInfoKind::Summary,
+                "fs.listed",
+                Severity::Info,
+                Human::message("listed"),
+            );
+            record.version = version;
+            let line = render(&record);
+            assert!(
+                line.starts_with(&format!("{{\"version\":{text},")),
+                "{line}"
+            );
+            assert_eq!(record.jsonl_len(), line.len());
+        }
     }
 
     #[test]

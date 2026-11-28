@@ -6,6 +6,8 @@
 //! bytes of the code page above `7Fh`. FAT records no code page, so an alias
 //! spells none of the last: a long name's other characters become `_`.
 
+use tairix_digits::decimal;
+
 use crate::dir::{DELETED, DOT, DOTDOT, KANJI};
 
 /// The punctuation a short name may hold beside its letters and digits.
@@ -163,26 +165,16 @@ impl AliasStem {
     /// for a tail of more than six digits.
     #[must_use]
     pub fn alias(&self, tail: u32) -> Option<[u8; 11]> {
-        let mut digits = [0u8; 10];
-        let mut len = 0;
-        let mut rest = tail;
-        loop {
-            digits[len] = b'0' + u8::try_from(rest % 10).unwrap_or(0);
-            len += 1;
-            rest /= 10;
-            if rest == 0 {
-                break;
-            }
-        }
+        let tail = u64::from(tail);
+        let len = decimal::significant(tail);
         if len > 6 {
             return None;
         }
-        digits[..len].reverse();
         let keep = self.base_len.min(7 - len);
         let mut field = [b' '; 11];
         field[..keep].copy_from_slice(&self.base[..keep]);
         field[keep] = b'~';
-        field[keep + 1..=keep + len].copy_from_slice(&digits[..len]);
+        decimal::fill(&mut field[keep + 1..=keep + len], tail);
         field[8..].copy_from_slice(&self.ext);
         Some(field)
     }

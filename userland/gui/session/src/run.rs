@@ -184,8 +184,8 @@ mod program {
         window_control_event, Acquisition, AidPolicy, Answer, AppBarBridge, AppBarService,
         AppearanceWork, ArtworkFileReader, AskedSettings, AuthoriseAnswer, AuthoriseAsker,
         AuthoriseDesk, AuthoriseDone, AuthorisePrompt, AuthoriseRefusal, AuthoriseRequest,
-        BundleIndex, CliError, Command, ConfirmPrompt, Delivery, Departure, Desktop, DesktopAction,
-        DesktopActivation, DesktopDrop, DesktopEnd, DesktopOutcome, DesktopShell,
+        BundleIndex, ChangeEffect, CliError, Command, ConfirmPrompt, Delivery, Departure, Desktop,
+        DesktopAction, DesktopActivation, DesktopDrop, DesktopEnd, DesktopOutcome, DesktopShell,
         DeviceInputSource, DocumentAuthority, DocumentRelay, DragEnd, DragPlace, DragSurface,
         DropRefusal, ElevateAsk, Elevation, Elevator, FileManagerFound, FileManagerHand,
         FileManagerKeeper, FileOffer, FrameContent, FrameOutcome, FramePacer, FrameReportGate,
@@ -15222,21 +15222,31 @@ mod program {
         let relabelled = desktop.hide_endings(landed.files.presentation.endings)
             | desktop.show_hidden_items(landed.files.presentation.hidden_items)
             | desktop.show_drives(landed.files.desktop);
-        publish_desktop(compositor, shell);
         let wanted = landed.settings.clone();
         let Some(change) = desktop.apply_settings(landed.settings) else {
+            publish_desktop(compositor, shell);
             return relabelled;
         };
-        let papered = change.backdrop.wallpaper
-            && prepare_wallpaper(pinboard, wallpapers, shell, desktop, compositor, now_ns);
-        adopt_appearance(change.appearance, &wanted, shell, compositor);
-        if change.notifications {
-            shell.withdraw_unadmitted(compositor, &wanted.notifications);
-        }
-        if change.clock {
-            let reshaped = shell.adopt_civil(&wanted).reshaped;
-            if !tick_clock(shell, compositor, now_ns) && reshaped {
-                shell.present(compositor);
+        let mut papered = false;
+        for effect in change.effects() {
+            match effect {
+                ChangeEffect::Wallpaper => {
+                    papered =
+                        prepare_wallpaper(pinboard, wallpapers, shell, desktop, compositor, now_ns);
+                }
+                ChangeEffect::Appearance => {
+                    adopt_appearance(change.appearance, &wanted, shell, compositor);
+                }
+                ChangeEffect::Notifications => {
+                    shell.withdraw_unadmitted(compositor, &wanted.notifications);
+                }
+                ChangeEffect::Clock => {
+                    let reshaped = shell.adopt_civil(&wanted).reshaped;
+                    if !tick_clock(shell, compositor, now_ns) && reshaped {
+                        shell.present(compositor);
+                    }
+                }
+                ChangeEffect::Described => publish_desktop(compositor, shell),
             }
         }
         change.layer || papered || relabelled

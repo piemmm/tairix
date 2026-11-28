@@ -275,27 +275,8 @@ pub(crate) fn netchan_node(id: u32, endpoint: u64) -> HwNode {
 fn iface_name(n: u32) -> [u8; IF_NAME_LEN] {
     let mut name = [0u8; IF_NAME_LEN];
     name[..3].copy_from_slice(b"net");
-    // Decimal digits of `n`, most-significant first, appended after "net".
-    // Written into a small scratch least-significant first, then reversed.
-    let mut digits = [0u8; 10];
-    let mut count = 0usize;
-    let mut value = n;
-    loop {
-        // `value % 10` is 0..=9, so the byte is a valid ASCII digit.
-        digits[count] = b'0' + u8::try_from(value % 10).unwrap_or(0);
-        count += 1;
-        value /= 10;
-        if value == 0 || count == digits.len() {
-            break;
-        }
-    }
-    let mut pos = 3;
-    for i in (0..count).rev() {
-        if pos < IF_NAME_LEN {
-            name[pos] = digits[i];
-            pos += 1;
-        }
-    }
+    let digits = tairix_digits::decimal::significant(u64::from(n));
+    tairix_digits::decimal::fill(&mut name[3..3 + digits], u64::from(n));
     name
 }
 
@@ -424,7 +405,8 @@ mod tests {
         assert_eq!(iface_name(0), name("net0"));
         assert_eq!(iface_name(9), name("net9"));
         assert_eq!(iface_name(15), name("net15"));
-        for n in 0..16 {
+        assert_eq!(iface_name(u32::MAX), name("net4294967295"));
+        for n in (0..16).chain([u32::MAX]) {
             validate_if_name(&iface_name(n)).expect("derived name is valid");
         }
     }

@@ -221,20 +221,12 @@ fn encode_title(out: &mut impl Extend<u8>, title: &crate::op::Title) {
     byte(out, control::BEL);
 }
 
-/// Append the decimal ASCII digits of `value` to `out` (no `as` cast).
+/// Append the decimal ASCII digits of `value` to `out`.
 fn push_decimal(out: &mut impl Extend<u8>, value: u16) {
-    // `u16::MAX` is 65535 — five digits at most.
+    let value = u64::from(value);
+    // `u16::MAX` is five digits.
     let mut buf = [0u8; 5];
-    let mut remaining = value;
-    let mut start = buf.len();
-    loop {
-        start -= 1;
-        let digit = u8::try_from(remaining % 10).unwrap_or(0);
-        buf[start] = b'0' + digit;
-        remaining /= 10;
-        if remaining == 0 {
-            break;
-        }
-    }
-    out.extend(buf[start..].iter().copied());
+    let digits = &mut buf[..tairix_digits::decimal::significant(value)];
+    tairix_digits::decimal::fill(digits, value);
+    out.extend(digits.iter().copied());
 }

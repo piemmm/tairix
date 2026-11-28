@@ -892,7 +892,7 @@ pub fn free_name<'a>(
     taken: impl IntoIterator<Item = &'a SpriteName>,
 ) -> Option<SpriteName> {
     const NUMBERS: usize = MAX_ENTRIES + 1;
-    const DIGITS: usize = NUMBERS.ilog10() as usize + 1;
+    const DIGITS: usize = tairix_digits::decimal::significant(NUMBERS as u64);
     let base = match base.as_bytes() {
         [] => SPRITE_STEM.as_bytes(),
         bytes => bytes,
@@ -927,16 +927,12 @@ pub fn free_name<'a>(
         return SpriteName::from_bytes(base);
     }
     let number = (1..=NUMBERS).find(|&number| used[number / 64] & (1 << (number % 64)) == 0)?;
-    let digits = number.ilog10() as usize + 1;
+    let digits = tairix_digits::decimal::significant(number as u64);
     let stem = stem(digits);
     let mut name = [0u8; SpriteName::MAX_LEN];
     let (head, tail) = name.split_at_mut(stem.len());
     head.copy_from_slice(stem);
-    let mut rest = number;
-    for slot in tail[..digits].iter_mut().rev() {
-        *slot = b"0123456789"[rest % 10];
-        rest /= 10;
-    }
+    tairix_digits::decimal::fill(&mut tail[..digits], number as u64);
     SpriteName::from_bytes(&name[..stem.len() + digits])
 }
 

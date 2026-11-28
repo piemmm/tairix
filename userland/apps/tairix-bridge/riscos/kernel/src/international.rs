@@ -90,7 +90,7 @@ const COUNTRIES: [(u32, &str, u32, Option<&[u8; 2]>); 42] = [
     (34, "Netherlands", 101, Some(b"nl")),
     (35, "Switzerland", 101, Some(b"ch")),
     (36, "Wales", 101, Some(b"uk")),
-    (48, "USA", 101, Some(b"us")),
+    (USA, "USA", 101, Some(b"us")),
     (49, "Wales2", 110, Some(b"uk")),
     (50, "China", 111, Some(b"cn")),
     (51, "Brazil", 101, Some(b"br")),

@@ -1220,6 +1220,16 @@ fn the_inventory_holds_rom_order_and_the_docs_page_agrees() {
 }
 
 #[test]
+fn a_version_s_whole_number_keeps_its_every_digit_in_binary_coded_decimal() {
+    let wide = super::inventory::Rom {
+        title: "Wide",
+        version: u16::MAX,
+        held: Held::Absent,
+    };
+    assert_eq!(wide.bcd(), 0x0655_3500);
+}
+
+#[test]
 fn genuine_risc_os_5_lists_the_inventory_s_rom_modules() {
     use crate::corpus::{parse_observations, parse_scenarios, Kind};
     const SCENARIOS: &str = include_str!("../../tests/corpus/modules.scenarios");

@@ -29,7 +29,7 @@ pub const TEXT: u32 = 0xFFF;
 #[must_use]
 pub fn digits(kind: u32) -> [u8; 3] {
     let mut digits = [0; 3];
-    tairix_util::hex::fill_upper(&mut digits, kind.into());
+    tairix_digits::hex::fill_upper(&mut digits, kind.into());
     digits
 }
 

@@ -136,12 +136,12 @@ fn what_it_gives_back_is_what_the_program_last_set_of_the_pointer() {
     let shape = frame(&mut glass, 1, 1, [0x1111_1119; 2]);
     let shape = frame(&mut glass, 16, u32::from(shape), OWN_COLOUR);
     assert_eq!(glass.shown.map(|shown| shown.selection), Some(1));
-    frame(&mut glass, 31, 2 | UNLINKED, PROGRAM_COLOUR);
+    frame(&mut glass, 31, 2 | u32::from(UNLINKED), PROGRAM_COLOUR);
     frame(&mut glass, 46, u32::from(shape), OWN_COLOUR);
     let shown = glass.smash().expect("it showed");
     assert_eq!(
         shown.selection,
-        2 | UNLINKED,
+        2 | u32::from(UNLINKED),
         "the program's, set meanwhile"
     );
     assert_eq!(shown.saved[0], PROGRAM_COLOUR);
@@ -216,4 +216,12 @@ fn a_percentage_shows_beneath_in_the_system_font_and_the_lights_in_the_bars() {
     assert_eq!(at(&both, corner, BOTTOM_BAR.start), SAND);
     assert_eq!(at(&upper, corner, TOP_BAR.start), SAND, "bit 0 the upper");
     assert_eq!(at(&upper, corner, BOTTOM_BAR.start), GLASS);
+}
+
+#[test]
+fn a_percentage_past_what_is_kept_is_drawn_as_the_most_kept() {
+    let most = drawn(0, u8::try_from(PERCENT_MOST).ok(), 0);
+    for beyond in [100, 199, u8::MAX] {
+        assert_eq!(drawn(0, Some(beyond), 0), most, "{beyond}");
+    }
 }

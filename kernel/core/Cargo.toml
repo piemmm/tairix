@@ -72,6 +72,9 @@ fs-conformance = []
 # shared lib/* crates `abi`, `caps`, `crypto`, `log`, `rng`, and `util`
 # (kernel/* may depend on lib/*). Nothing else.
 tairix-abi = { path = "../../lib/abi", version = "=0.0.0" }
+# The decimal and octal digits an audit record's times and modes are written
+# in.
+tairix-digits = { path = "../../lib/digits", version = "=0.0.0" }
 # The arch-neutral pre-boot Supervisor console engine (`plans/NEW-SUPERVISOR.md`):
 # kernel/core hosts the live `SupervisorSystem` provider (`src/supervisor_system.rs`)
 # the Supervisor's version/mem/cpu/uptime/memtest/reboot commands read through,

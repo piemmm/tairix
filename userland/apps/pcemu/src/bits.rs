@@ -41,13 +41,6 @@ pub const fn high16(value: u32) -> u16 {
     u16::from_le_bytes([bytes[2], bytes[3]])
 }
 
-/// The low byte of a 32-bit value.
-#[inline]
-#[must_use]
-pub const fn low8(value: u32) -> u8 {
-    value.to_le_bytes()[0]
-}
-
 /// A byte sign-extended to a word.
 #[inline]
 #[must_use]
@@ -73,7 +66,6 @@ mod tests {
         assert_eq!(word(0xEF, 0xBE), 0xBEEF);
         assert_eq!(low16(0x1234_5678), 0x5678);
         assert_eq!(high16(0x1234_5678), 0x1234);
-        assert_eq!(low8(0x1234_5678), 0x78);
         assert_eq!(dword(0x5678, 0x1234), 0x1234_5678);
     }
 

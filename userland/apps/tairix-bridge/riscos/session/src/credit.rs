@@ -11,8 +11,9 @@ use alloc::collections::VecDeque;
 
 use tairix_riscos_kernel::input::InputEvent;
 
-/// The most input events sent a context beyond those it has taken in.
-pub const INPUT_WINDOW: u32 = 64;
+/// The most input events sent a context beyond those it has taken in: the
+/// emulators' one credit window.
+pub use tairix_machines::input::INPUT_WINDOW;
 
 /// Why a credit or an inbox would not move.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

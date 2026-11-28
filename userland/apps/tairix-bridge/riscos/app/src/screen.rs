@@ -5,19 +5,20 @@
 
 use alloc::vec::Vec;
 
-use tairix_abi::driver::display::{DamageList, DamageRect, MAX_DAMAGE_RECTS};
-use tairix_geometry::{Rect, Region};
+use tairix_abi::driver::display::{DamageList, MAX_DAMAGE_RECTS};
+use tairix_display::fitted_damage;
+use tairix_geometry::{saturate_i32, to_i32, Rect, Region};
 use tairix_raster::resample::Region as Placement;
-use tairix_raster::{Pixel, Surface};
+use tairix_raster::{Color, Pixel, Surface};
+use tairix_riscos_kernel::os::len32;
 use tairix_riscos_session::protocol::{Cursor, Flash, Screen, Shape};
+use tairix_window::frames::FRAME_COUNT;
 
-/// Opaque black: a blanked screen.
-const BLACK: Pixel = Pixel {
-    r: 0,
-    g: 0,
-    b: 0,
-    a: u8::MAX,
-};
+/// Opaque black: a blanked screen, and lines not yet sent.
+const BLACK: Pixel = opaque(0);
+
+/// The bytes a pixel takes in each copy of a screen the front end holds.
+const PIXEL_BYTES: u32 = 4;
 
 /// The pointer as last told.
 struct Pointer {
@@ -39,8 +40,12 @@ struct Over<'a> {
 /// One context's screen.
 pub struct Picture {
     screen: Screen,
-    /// The guest's pixels, row by row.
-    lines: Vec<Pixel>,
+    /// The guest's pixels row by row, each `&RRGGBB` as the four
+    /// little-endian bytes its damage records hold; nought, black, until sent.
+    lines: Vec<u8>,
+    /// The size `lines` were made for, which a reshape leaves behind until
+    /// the picture is next settled.
+    held: (u32, u32),
     cursor: Option<Cursor>,
     /// A flashing cursor's phase.
     lit: bool,
@@ -51,25 +56,68 @@ pub struct Picture {
     changed: Region,
 }
 
-/// `&RRGGBB` as an opaque pixel.
-const fn opaque(colour: u32) -> Pixel {
-    let [_, r, g, b] = colour.to_be_bytes();
-    Pixel {
-        r,
-        g,
-        b,
-        a: u8::MAX,
-    }
+/// `&RRGGBB` as an opaque colour: a border's, or a guest pixel's.
+#[must_use]
+pub const fn colour(word: u32) -> Color {
+    let [_, r, g, b] = word.to_be_bytes();
+    Color::rgb(r, g, b)
 }
 
-/// Every pixel of an `width` by `height` screen, black: none where there is
-/// no memory for them.
-fn black(width: u32, height: u32) -> Option<Vec<Pixel>> {
-    let count = usize::try_from(u64::from(width) * u64::from(height)).ok()?;
-    let mut lines = Vec::new();
-    lines.try_reserve_exact(count).ok()?;
-    lines.resize(count, BLACK);
-    Some(lines)
+/// `&RRGGBB` as an opaque pixel.
+const fn opaque(word: u32) -> Pixel {
+    let Color { r, g, b, a } = colour(word);
+    Pixel { r, g, b, a }
+}
+
+/// Every line of a `width` by `height` screen, black: none where there is no
+/// memory for them. Asked of the allocator zeroed, so a new size is not paid
+/// for a pixel at a time.
+fn black(width: u32, height: u32) -> Option<Vec<u8>> {
+    let bytes = u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(u64::from(PIXEL_BYTES))?;
+    tairix_util::fallible::zeroed(usize::try_from(bytes).ok()?)
+}
+
+/// What the front end holds of `screen`: the guest's lines, its window's
+/// view of them and the view in each of the window's frames.
+#[must_use]
+pub fn footprint(screen: &Screen) -> u64 {
+    u64::from(screen.width)
+        .saturating_mul(u64::from(screen.height))
+        .saturating_mul(u64::from(PIXEL_BYTES))
+        .saturating_mul(u64::from(FRAME_COUNT).saturating_add(2))
+}
+
+/// Whether a session whose screens may hold `most` bytes of the front end,
+/// its other screens holding `held`, may show `screen`.
+#[must_use]
+pub fn admits(most: u64, held: u64, screen: &Screen) -> bool {
+    held.checked_add(footprint(screen))
+        .is_some_and(|total| total <= most)
+}
+
+/// The border round a picture `placed` in a `width` by `height` window, below
+/// a bar `bar` high: four bands, some empty, or the whole window below the
+/// bar where the picture is placed nowhere.
+#[must_use]
+pub fn border((width, height): (u32, u32), bar: u32, placed: Option<Placement>) -> [Rect; 4] {
+    let below = Rect::new(0, to_i32(bar), width, height.saturating_sub(bar));
+    let Some(p) = placed else {
+        return [below, Rect::EMPTY, Rect::EMPTY, Rect::EMPTY];
+    };
+    let (bottom, right) = (p.y.saturating_add(p.height), p.x.saturating_add(p.width));
+    [
+        Rect::new(0, to_i32(bar), width, p.y.saturating_sub(bar)),
+        Rect::new(0, to_i32(bottom), width, height.saturating_sub(bottom)),
+        Rect::new(0, to_i32(p.y), p.x, p.height),
+        Rect::new(
+            to_i32(right),
+            to_i32(p.y),
+            width.saturating_sub(right),
+            p.height,
+        ),
+    ]
 }
 
 impl Picture {
@@ -82,6 +130,7 @@ impl Picture {
         Some(Self {
             screen,
             lines: black(screen.width, screen.height)?,
+            held: (screen.width, screen.height),
             cursor: None,
             lit: true,
             pointer: None,
@@ -96,19 +145,36 @@ impl Picture {
         self.screen
     }
 
-    /// The screen's geometry is now `screen`: its lines black again where
-    /// its size changed, as the worker sends them all again. False where
-    /// there was no memory for the new size, the old kept.
-    pub fn reshape(&mut self, screen: Screen) -> bool {
-        if (screen.width, screen.height) != (self.screen.width, self.screen.height) {
-            let Some(lines) = black(screen.width, screen.height) else {
-                return false;
-            };
-            self.lines = lines;
-        }
+    /// The screen's geometry is now `screen`. Lines for a new size are made
+    /// only when the picture is next settled, so a burst of mode changes
+    /// makes them once; the picture is owed only where its size or blanking
+    /// changed, a border being its window's.
+    pub fn reshape(&mut self, screen: Screen) {
+        let size = |screen: &Screen| (screen.width, screen.height);
+        let owed = size(&screen) != size(&self.screen) || screen.blanked != self.screen.blanked;
         self.screen = screen;
-        self.owe_whole();
-        true
+        if owed {
+            self.owe_whole();
+        }
+    }
+
+    /// The lines made for the size last told, where it changed: false where
+    /// there was no memory for them, the screen then shown black and its
+    /// damage dropped until a later record finds the memory.
+    pub fn settle(&mut self) -> bool {
+        let size = (self.screen.width, self.screen.height);
+        if self.held == size {
+            return true;
+        }
+        self.held = size;
+        self.remake(black(size.0, size.1))
+    }
+
+    /// `lines`, none where there was no memory for them, as the lines of the
+    /// size last told: whether there were.
+    fn remake(&mut self, lines: Option<Vec<u8>>) -> bool {
+        self.lines = lines.unwrap_or_default();
+        !self.lines.is_empty()
     }
 
     /// Everything to be painted again, as into a fresh picture.
@@ -120,18 +186,27 @@ impl Picture {
     /// The lines from `first`, `pixels` holding each `&RRGGBB` as four
     /// little-endian bytes, as a damage record does.
     pub fn damage(&mut self, first: u32, pixels: &[u8]) {
-        let width = self.screen.width as usize;
-        let Some(start) = (first as usize).checked_mul(width) else {
+        let ready = self.settle()
+            && (!self.lines.is_empty() || self.remake(black(self.held.0, self.held.1)));
+        if !ready {
+            return;
+        }
+        let row = u64::from(self.screen.width).saturating_mul(u64::from(PIXEL_BYTES));
+        let Some(start) = u64::from(first)
+            .checked_mul(row)
+            .and_then(|at| usize::try_from(at).ok())
+        else {
             return;
         };
         let Some(target) = self.lines.get_mut(start..) else {
             return;
         };
-        let words = pixels.as_chunks::<4>().0;
-        for (pixel, word) in target.iter_mut().zip(words) {
-            *pixel = opaque(u32::from_le_bytes(*word));
+        let copied = target.len().min(pixels.len());
+        if let (Some(to), Some(from)) = (target.get_mut(..copied), pixels.get(..copied)) {
+            to.copy_from_slice(from);
         }
-        let lines = u32::try_from(words.len() / width.max(1)).unwrap_or(u32::MAX);
+        let lines = u64::try_from(pixels.len()).map_or(0, |bytes| bytes / row.max(1));
+        let lines = u32::try_from(lines).unwrap_or(u32::MAX);
         self.change(Rect::new(0, to_i32(first), self.screen.width, lines));
     }
 
@@ -176,11 +251,9 @@ impl Picture {
         let Some(shape) = shape else {
             return true;
         };
-        let mut pixels = Vec::new();
-        if pixels.try_reserve_exact(shape.pixels.len()).is_err() {
+        let Some(pixels) = tairix_util::fallible::copied(shape.pixels) else {
             return false;
-        }
-        pixels.extend_from_slice(shape.pixels);
+        };
         self.pointer = Some(Pointer {
             width: shape.width,
             height: shape.height,
@@ -224,18 +297,12 @@ impl Picture {
     /// them, and the rectangles painted. None where nothing changed, or
     /// `picture` is not the screen's size.
     pub fn paint(&mut self, picture: &mut Surface) -> Option<DamageList> {
+        self.settle();
         if self.changed.is_empty()
             || (picture.width(), picture.height()) != (self.screen.width, self.screen.height)
         {
             return None;
         }
-        let mut rects = [DamageRect {
-            x: 0,
-            y: 0,
-            width_px: 0,
-            height_px: 0,
-        }; MAX_DAMAGE_RECTS];
-        let mut count = 0;
         let over = Over {
             cursor: self.cursor_rect(),
             pointer: self.pointer_drawn(),
@@ -245,18 +312,10 @@ impl Picture {
             for row in y..y + rect.height {
                 self.paint_row(picture, row, x..x + rect.width, &over);
             }
-            if let Some(slot) = rects.get_mut(count) {
-                *slot = DamageRect {
-                    x,
-                    y,
-                    width_px: rect.width,
-                    height_px: rect.height,
-                };
-                count += 1;
-            }
         }
+        let painted = fitted_damage(&self.changed);
         self.changed.clear();
-        DamageList::new(&rects[..count]).ok()
+        painted
     }
 
     /// Row `row`'s pixels `columns` painted: the guest's, the cursor
@@ -272,15 +331,19 @@ impl Picture {
         let Some((first, span)) = picture.row_span_mut(row, columns.start, width) else {
             return;
         };
-        let from = row as usize * self.screen.width as usize + first as usize;
-        let Some(guest) = self.lines.get(from..from + span.len()) else {
-            return;
-        };
-        if self.screen.blanked {
+        let byte = |pixel: u64| usize::try_from(pixel.saturating_mul(u64::from(PIXEL_BYTES))).ok();
+        let from = u64::from(row) * u64::from(self.screen.width) + u64::from(first);
+        let guest = byte(from)
+            .zip(byte(from + u64::from(len32(span.len()))))
+            .and_then(|(start, end)| self.lines.get(start..end))
+            .filter(|_| !self.screen.blanked);
+        let Some(guest) = guest else {
             span.fill(BLACK);
             return;
+        };
+        for (pixel, word) in span.iter_mut().zip(guest.as_chunks::<4>().0) {
+            *pixel = opaque(u32::from_le_bytes(*word));
         }
-        span.copy_from_slice(guest);
         let shown = first..first + len32(span.len());
         if let Some(cursor) = over.cursor.filter(|rect| covers_row(rect, row)) {
             for column in overlap(&cursor, &shown) {
@@ -358,26 +421,14 @@ impl Picture {
         let left = i64::from(x) - i64::from(pointer.active.0);
         let top = i64::from(y) - i64::from(pointer.active.1);
         let whole = Rect::new(
-            clamp_i32(left),
-            clamp_i32(top),
+            saturate_i32(left),
+            saturate_i32(top),
             pointer.width,
             pointer.height,
         );
         let clipped = whole.intersection(&self.bounds());
         (clipped.width > 0 && clipped.height > 0).then_some((pointer, clipped, (left, top)))
     }
-}
-
-fn len32(len: usize) -> u32 {
-    u32::try_from(len).unwrap_or(u32::MAX)
-}
-
-fn to_i32(value: u32) -> i32 {
-    i32::try_from(value).unwrap_or(i32::MAX)
-}
-
-fn clamp_i32(value: i64) -> i32 {
-    i32::try_from(value.clamp(i64::from(i32::MIN), i64::from(i32::MAX))).unwrap_or(0)
 }
 
 /// A coordinate of a rectangle held within the screen.

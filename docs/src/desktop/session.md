@@ -642,8 +642,9 @@ no file — Settings, listing the store's regions and places, or TAIRiX Bridge,
 starting a session in the clocks' zone — reads it from a read-only delegation
 of that descriptor (`WindowRequest::TakeZoneStore`), answered to any
 application the kernel attests, since the store is public and read-only, and
-refused and recorded (`UNATTESTED_REQUEST_REFUSED`) to a caller none is
-attested as; handing it over costs no filesystem operation on the serve loop.
+refused and recorded (`UNATTESTED_REQUEST_REFUSED`, naming the process that
+asked) to a caller none is attested as; handing it over costs no filesystem
+operation on the serve loop.
 `DesktopShell` holds the icon bar clock (`SessionClock`) and resolves it
 with `civil_clock`: the `time.zone` and `region` keys where the store holds
 them; for the zone, else the machine's own; else the store's own zone and

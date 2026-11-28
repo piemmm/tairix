@@ -399,17 +399,7 @@ fn number_width(job: &Job, entries: &[Entry], files: &dyn FileSource) -> usize {
             Entry::Bad(_) => {}
         }
     }
-    digits(sum).max(minimum)
-}
-
-/// The decimal digit count of `value` (`1` for zero).
-fn digits(mut value: u128) -> usize {
-    let mut width = 1;
-    while value >= 10 {
-        value /= 10;
-        width += 1;
-    }
-    width
+    tairix_digits::decimal::significant_wide(sum).max(minimum)
 }
 
 /// One `wc: …` diagnostic line on the error stream. A failure to report

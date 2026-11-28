@@ -24,14 +24,14 @@ use core::fmt;
 
 use tairix_abi::elevate::WiredLaunch;
 use tairix_abi::recorder_ipc::{
-    RecordEnding, RecordSound, RecordStart, RecorderDamage, RecorderMessage, RecorderSlot,
-    SessionMessage, RECORDER_DAMAGE_RECTS, RECORDER_FINISH_DEADLINE_NS, RECORDER_FRAME_SPACING_NS,
+    RecordEnding, RecordSound, RecordStart, RecorderMessage, RecorderSlot, SessionMessage,
+    RECORDER_DAMAGE_RECTS, RECORDER_FINISH_DEADLINE_NS, RECORDER_FRAME_SPACING_NS,
     RECORDER_MESSAGE_MAX, RECORDER_RUN_PATH, RECORDER_SESSION_MESSAGE_MAX, RECORDER_SLOTS,
     RECORDER_START_DEADLINE_NS,
 };
 use tairix_abi::time::CivilTime;
 use tairix_abi::{load_failure_reason, Errno, ProcId};
-use tairix_display::as_damage;
+use tairix_display::fitted_damage;
 use tairix_geometry::{StaleFrames, Tiles, DAMAGE_TILE};
 use tairix_greeter::Ticket;
 use tairix_log::{Event, Field, FieldValue, Level, Sink};
@@ -954,9 +954,7 @@ impl<T: SessionTransport, S: Sink + Clone> Recording<T, S> {
         let Some(index) = self.busy.iter().position(|busy| !busy) else {
             return Framed::Waiting;
         };
-        let Some(damage) =
-            RecorderDamage::fitted(self.pending.rects().iter().filter_map(as_damage))
-        else {
+        let Some(damage) = fitted_damage::<RECORDER_DAMAGE_RECTS>(&self.pending) else {
             return Framed::Sent;
         };
         let Ok(at) = u8::try_from(index) else {

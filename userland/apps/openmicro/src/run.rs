@@ -126,19 +126,6 @@ mod program {
     /// The headline of a machine's folder not shown.
     const NOT_SHOWN: &str = "The machine's folder could not be shown";
 
-    /// Record `id` with `message` in the system log, best-effort.
-    pub(crate) fn record(id: tairix_log::EventId, message: &str) {
-        tairix_log::log(
-            &LogSink,
-            &tairix_log::Event {
-                level: tairix_log::Level::Info,
-                id,
-                message,
-                fields: &[],
-            },
-        );
-    }
-
     /// Stop watching `sound`'s notices.
     pub(crate) fn unwatch_sound(set: u64, sound: &Speaker, token: u64) {
         let _ = tairix_rt::waitset_ctl(
@@ -622,7 +609,7 @@ mod program {
                 Found::Read => {}
             }
             self.show();
-            record(events::LIBRARY_READ, events::LIBRARY_READ_MESSAGE);
+            tairix_log::info(&LogSink, events::LIBRARY_READ, events::LIBRARY_READ_MESSAGE);
             if let Some(handed) = self.launched.take() {
                 self.handed(handed);
             }
@@ -1620,7 +1607,11 @@ mod program {
                             {
                                 self.suspended.push(id);
                             }
-                            record(events::MACHINE_SUSPENDED, events::MACHINE_SUSPENDED_MESSAGE);
+                            tairix_log::info(
+                                &LogSink,
+                                events::MACHINE_SUSPENDED,
+                                events::MACHINE_SUSPENDED_MESSAGE,
+                            );
                         }
                         Err(why) => self.refuse(
                             &format!("\u{201c}{}\u{201d} could not be suspended", ended.name),
@@ -2132,7 +2123,11 @@ mod program {
                         });
                     }
                     self.machines[n].say("Resumed.", StatusTone::Ink);
-                    record(events::MACHINE_RESUMED, events::MACHINE_RESUMED_MESSAGE);
+                    tairix_log::info(
+                        &LogSink,
+                        events::MACHINE_RESUMED,
+                        events::MACHINE_RESUMED_MESSAGE,
+                    );
                 }
                 Event::NotResumed { what, detail } => {
                     let owner = Some(self.machines[n].window_id());

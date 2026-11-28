@@ -347,10 +347,11 @@ pub fn keystrokes(code: u8, caps_lock: bool) -> Keystrokes {
         }
     } else if code != 0 {
         strokes.push(ALT, true);
-        let digits = [code / 100, code / 10 % 10, code % 10];
-        let first = digits.iter().position(|&digit| digit != 0).unwrap_or(2);
-        for &digit in &digits[first..] {
-            strokes.tap(DIGIT_KEYS[usize::from(digit)]);
+        let mut digits = [0; 3];
+        let len = tairix_digits::decimal::significant(u64::from(code));
+        tairix_digits::decimal::fill(&mut digits[..len], u64::from(code));
+        for &digit in &digits[..len] {
+            strokes.tap(DIGIT_KEYS[usize::from(digit - b'0')]);
         }
         strokes.push(ALT, false);
     }

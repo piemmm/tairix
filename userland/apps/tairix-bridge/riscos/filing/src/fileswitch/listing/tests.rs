@@ -32,8 +32,6 @@ fn numbers_show_in_decimal() {
     decimal(&mut digits, 0);
     decimal(&mut digits, 4_294_967_295);
     assert_eq!(digits, b"04294967295");
-    assert_eq!(two_digits(2), *b"02");
-    assert_eq!(two_digits(31), *b"31");
 }
 
 #[test]

@@ -59,14 +59,9 @@ pub fn alias(host: &str, n: u32) -> Option<DosName> {
         ' ' | '.' => None,
         _ => Some(name_byte(ch).unwrap_or(b'_')),
     };
+    let digits = tairix_digits::decimal::significant(u64::from(n));
     let mut tail = [0u8; 8];
-    let mut digits = 0;
-    let mut rest = n;
-    while rest > 0 {
-        digits += 1;
-        tail[8 - digits] = b'0' + u8::try_from(rest % 10).ok()?;
-        rest /= 10;
-    }
+    tairix_digits::decimal::fill(&mut tail[8 - digits..], u64::from(n));
     tail[7 - digits] = b'~';
     let suffix = &tail[7 - digits..];
     let mut field = [b' '; 11];

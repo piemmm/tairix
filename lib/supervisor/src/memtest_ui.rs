@@ -493,10 +493,8 @@ impl<'a> MemtestUi<'a> {
 
     /// Write `value` (`0..=99`) as exactly two decimal digits.
     fn write_two(&mut self, value: u64) {
-        let v = value % 100;
-        let tens = u8::try_from(v / 10).unwrap_or(0);
-        let ones = u8::try_from(v % 10).unwrap_or(0);
-        let digits = [b'0' + tens, b'0' + ones];
+        let mut digits = [0u8; 2];
+        tairix_digits::decimal::fill(&mut digits, value);
         self.screen.write_bytes(&digits);
     }
 
@@ -613,6 +611,17 @@ mod tests {
         assert!(out.contains("MiB"));
         // 3661 s == 01:01:01.
         assert!(out.contains("1:01:01"));
+    }
+
+    #[test]
+    fn the_plain_clock_pads_minutes_and_seconds_and_never_clamps_hours() {
+        let mut out = VecReport::default();
+        {
+            let screen = Screen::new(&mut out, Geometry::DEFAULT, true);
+            let mut ui = MemtestUi::new(screen);
+            ui.progress(50 * MIB, 100 * MIB, 100 * 3600 + 40 * 60 + 9);
+        }
+        assert!(out.contains("memtest: 100:40:09  50% (50 / 100 MiB)"));
     }
 
     #[test]

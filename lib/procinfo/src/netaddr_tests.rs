@@ -52,6 +52,13 @@ fn v6_suppresses_leading_zeros_and_lowercases() {
         ),
         "fe80:abcd:ef01:1:2:3:4:5"
     );
+    assert_eq!(
+        render_ip(
+            NetAddrFamily::V6,
+            &v6([0xffff, 0x00ff, 0x000f, 0, 1, 0x0010, 0x0100, 0x1000])
+        ),
+        "ffff:ff:f:0:1:10:100:1000"
+    );
 }
 
 #[test]
@@ -134,14 +141,6 @@ fn an_interface_address_carries_its_prefix_and_only_a_notable_state() {
 }
 
 #[test]
-fn a_mac_renders_as_lowercase_colon_separated_octets() {
-    assert_eq!(
-        render_mac([0x02, 0xAB, 0x00, 0x0f, 0xC0, 0xFF]),
-        "02:ab:00:0f:c0:ff"
-    );
-}
-
-#[test]
 fn a_route_renders_its_destination_next_hop_and_origin() {
     let on_link = NetRouteRecord {
         interface: [0u8; IF_NAME_LEN],
@@ -184,4 +183,12 @@ fn a_neighbor_renders_its_mac_only_once_resolved() {
         ..resolved
     };
     assert_eq!(render_neighbor(&resolving), "192.168.7.1 (incomplete)");
+}
+
+#[test]
+fn a_mac_renders_as_lowercase_colon_separated_octets() {
+    assert_eq!(
+        render_mac([0x02, 0xAB, 0x00, 0x0f, 0xC0, 0xFF]),
+        "02:ab:00:0f:c0:ff"
+    );
 }

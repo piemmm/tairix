@@ -228,7 +228,7 @@ pub fn digest(bytes: &[u8]) -> String {
 }
 
 fn push_digits(text: &mut String, byte: u8) {
-    for digit in crate::hex::digits(byte) {
+    for digit in tairix_digits::hex::digits(byte) {
         text.push(char::from(digit));
     }
 }

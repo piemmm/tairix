@@ -39,6 +39,10 @@ Select, Menu e Adjust sono i pulsanti primario, secondario e centrale. Appena
 un programma muove da sé il mouse, un clic cattura il mouse per lui, e un
 singolo tocco del tasto Meta lo rilascia.
 
+Chiudere tutte le finestre lascia TAIRiX Bridge nella barra delle icone: un
+clic su di esso riapre la finestra della sessione condivisa, ed Esci nel suo
+menu termina tutte le sessioni e l'applicazione.
+
 Impostazioni sceglie l'ordine dei pulsanti, la memoria che ogni sessione può
 prendere, se ogni programma viene isolato e come vengono scalati gli schermi.
 Il processo di lavoro di una sessione non detiene alcuna autorità: i file che
@@ -52,6 +56,7 @@ la sua sessione, con il motivo mostrato nella finestra della sessione.
 
 ## EXIT STATUS
 
-Zero una volta chiusa la finestra dell'ultima sessione. Diverso da zero quando
-il canale delle finestre, la casella degli eventi o la sessione del desktop è
-stata rifiutata; il motivo è indicato sul flusso di errore standard.
+Zero una volta scelto Esci nel suo menu della barra delle icone. Diverso da
+zero quando il canale delle finestre, la casella degli eventi o la sessione
+del desktop è stata rifiutata; il motivo è indicato sul flusso di errore
+standard.

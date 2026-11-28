@@ -28,6 +28,20 @@ const SLOT_LEAST: u32 = 640 << 10;
 /// The share of the guest's RAM each launch's slot is.
 const SLOT_SHARE: u64 = 8;
 
+/// The share of a session's ceiling its screens may take in the front end,
+/// which holds each several times over.
+const SCREENS_SHARE: u64 = 4;
+
+/// Why a session has no plan.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unplanned {
+    /// Nothing bounds it: the machine's memory could not be read, and
+    /// neither the user's limit nor the setting holds it.
+    Unbounded,
+    /// What bounds it holds the worker but not a guest of one slot.
+    TooSmall,
+}
+
 /// One session's division of its memory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Plan {
@@ -43,22 +57,39 @@ pub struct Plan {
 
 impl Plan {
     /// The division for a machine of `usable` bytes, the worker held to the
-    /// user's address-space `limit` and the `setting`, each where known:
-    /// none where none is, or the guest could not hold one slot.
-    #[must_use]
-    pub fn of(usable: Option<u64>, limit: Option<u64>, setting: Option<u64>) -> Option<Self> {
+    /// user's address-space `limit` and the `setting`, each where known.
+    ///
+    /// # Errors
+    ///
+    /// [`Unplanned`]: none of the three is known, or the guest could not
+    /// hold one slot.
+    pub fn of(
+        usable: Option<u64>,
+        limit: Option<u64>,
+        setting: Option<u64>,
+    ) -> Result<Self, Unplanned> {
         let worker_bytes = [usable.map(session_bytes), limit, setting]
             .into_iter()
             .flatten()
-            .min()?;
-        let guest = largest_guest(worker_bytes)?;
+            .min()
+            .ok_or(Unplanned::Unbounded)?;
+        let guest = largest_guest(worker_bytes).ok_or(Unplanned::TooSmall)?;
         let slot_bytes = slot_bytes(guest);
-        (guest.bytes() >= u64::from(slot_bytes)).then_some(Self {
+        if guest.bytes() < u64::from(slot_bytes) {
+            return Err(Unplanned::TooSmall);
+        }
+        Ok(Self {
             worker_bytes,
             guest,
             memo_pages: memo_pages(guest),
             slot_bytes,
         })
+    }
+
+    /// The most the front end may hold of this session's screens.
+    #[must_use]
+    pub const fn screens_bytes(&self) -> u64 {
+        self.worker_bytes / SCREENS_SHARE
     }
 }
 

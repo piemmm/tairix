@@ -103,6 +103,8 @@ fn a_nought_shows_as_eight_noughts_and_a_frame_without_a_name_is_unnamed() {
     assert_eq!(hex_alternate(0x44), b"0x00000044");
     assert_eq!(hex_short(0x82d8), b"82d8");
     assert_eq!(hex_short(0), b"0");
+    assert_eq!(hex_short(u32::MAX), b"ffffffff");
+    assert_eq!(hex_alternate(0xABCD_EF01), b"0xabcdef01");
     let mut client = client();
     client.put(OUTER_ENTRY - 4, &[0; 4]);
     let shown = written(

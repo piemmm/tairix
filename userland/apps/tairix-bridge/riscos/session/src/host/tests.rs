@@ -1,8 +1,10 @@
 //! The front end's side of a session over a scripted worker: the start sent
-//! first, damage copied out and the ring given back at once, input past its
-//! credit held in order and run together, a press dropped past the bound
-//! dropping its release, what cannot be believed containing the worker, and
-//! a worker's own stop told by its exit status.
+//! first, damage copied out and the ring given back once that is queued, a
+//! worker reading no commands contained once its ring is spent, input past
+//! its credit held in order and run together, a press dropped past the bound
+//! dropping its release while a release always has a place, an overlong reply
+//! unanswered, what cannot be believed containing the worker, and a worker's
+//! own stop told by its exit status.
 
 use alloc::rc::Rc;
 use alloc::vec;
@@ -11,6 +13,7 @@ use core::cell::RefCell;
 
 use tairix_abi::Errno;
 use tairix_log::DiscardSink as NullSink;
+use tairix_machines::input::{QUEUE_MOST, RELEASES_KEPT};
 use tairix_sandbox::loopback::HeapShare;
 use tairix_sandbox::proto::FRAME_HEADER_LEN;
 use tairix_sandbox::session::SessionDescriptors;
@@ -282,19 +285,151 @@ fn input_past_its_credit_waits_and_goes_once_the_credit_comes() {
 
 #[test]
 fn a_press_dropped_past_the_bound_drops_its_release_and_no_other() {
-    let mut held = Held::default();
-    for _ in 0..HELD_MOST {
+    let mut held = Held::new().expect("room");
+    for _ in 0..QUEUE_MOST - RELEASES_KEPT {
         assert!(held.hold(InputEvent::Key(1)));
     }
     let edge = |key, down| InputEvent::Transition { key, down };
     assert!(!held.hold(edge(0x40, true)), "dropped");
-    held.events.pop_front();
+    let _ = held.queue.pop_front();
     assert!(!held.hold(edge(0x40, false)), "its release with it");
     assert!(held.hold(edge(0x41, false)), "another's release is kept");
     assert!(
         !held.hold(edge(0x500, true)),
         "a key past the marks' reach is dropped too"
     );
+}
+
+/// With no place left for a press, a release whose press was sent or held
+/// still has one, and so does a release of the buttons: what a window that
+/// loses the keyboard sends always gets through.
+#[test]
+fn a_release_whose_press_went_ahead_is_taken_however_full_the_queue() {
+    let (mut host, _, _) = launched();
+    let edge = |key, down| InputEvent::Transition { key, down };
+    let at = |buttons| InputEvent::Pointer {
+        x: 0,
+        y: 0,
+        buttons,
+    };
+    assert!(host.input(1, edge(0x10, true)), "a press sent");
+    assert!(host.input(1, at(4)), "a button pressed, sent");
+    for _ in 2..INPUT_WINDOW {
+        assert!(host.input(1, InputEvent::Key(b'a')));
+    }
+    assert!(host.input(1, edge(0x20, true)), "a press held");
+    while host.input(1, InputEvent::Key(b'b')) {}
+    assert!(!host.input(1, edge(0x30, true)), "no place for a press");
+    let releases = [edge(0x20, false), edge(0x10, false), at(0)];
+    for release in releases {
+        assert!(host.input(1, release), "{release:?} taken");
+    }
+    let held = host.held.get_mut(&1).expect("held");
+    assert_eq!(
+        held.queue.len(),
+        QUEUE_MOST - RELEASES_KEPT + releases.len()
+    );
+    let mut queued = Vec::new();
+    while let Some(Waiting(event)) = held.queue.pop_front() {
+        queued.push(event);
+    }
+    assert!(queued.ends_with(&releases), "in order, behind the rest");
+}
+
+/// A worker that reads no commands but goes on sending damage is contained
+/// once it has spent the ring, and nothing it sends grows what this side
+/// keeps for it.
+#[test]
+fn a_worker_reading_no_commands_spends_its_ring_and_is_contained() {
+    let (mut host, script, _) = launched();
+    let wide = Screen {
+        width: 1024,
+        height: 512,
+        ..SCREEN
+    };
+    tell(
+        &script,
+        &Event::Screen {
+            context: 1,
+            screen: wide,
+        },
+    );
+    assert_eq!(drained(&mut host), Ok(vec!["screen"]));
+    // The session's queue fills: the worker takes none of these answers.
+    let reply = vec![7; crate::protocol::RELAY_MOST];
+    for serial in 0..3 {
+        tell(
+            &script,
+            &Event::Relay {
+                serial,
+                context: 1,
+                parked: serial == 0,
+                side: tairix_riscos_kernel::relay::Side::Files,
+                request: b"",
+            },
+        );
+        host.on_readable();
+        let _ = host.told().expect("believed");
+        assert!(host.answer(serial, &reply));
+    }
+    let mut offset = 0;
+    let mut why = None;
+    for _ in 0..64 {
+        tell(
+            &script,
+            &Event::Damage {
+                context: 1,
+                first: 0,
+                lines: 512,
+                offset,
+            },
+        );
+        offset = (offset + RECORD_MOST) % RING_BYTES;
+        if let Err(ended) = drained(&mut host) {
+            why = Some(ended);
+            break;
+        }
+        assert!(host.out.pending.len() <= 1, "nothing grows for it");
+    }
+    assert_eq!(
+        why,
+        Some(Why::Unbelievable(Unbelievable(
+            "damage where the worker could not have put it"
+        )))
+    );
+}
+
+/// A reply longer than a relay carries goes as unanswered, and a command no
+/// frame holds ends the session as the front end's own doing, never the
+/// worker's.
+#[test]
+fn an_overlong_reply_goes_unanswered_and_an_unframed_command_is_the_front_end_s() {
+    let (mut host, script, _) = launched();
+    tell(
+        &script,
+        &Event::Relay {
+            serial: 4,
+            context: 1,
+            parked: true,
+            side: tairix_riscos_kernel::relay::Side::Files,
+            request: b"",
+        },
+    );
+    host.on_readable();
+    let _ = host.told().expect("believed");
+    assert!(host.answer(4, &vec![0; crate::protocol::RELAY_MOST + 1]));
+    let commands = written(&mut host, &script);
+    assert_eq!(
+        decoded(&commands).last(),
+        Some(&Command::Unanswered { serial: 4 })
+    );
+    assert_eq!(host.why(), None);
+    host.out.send(&Command::Answer {
+        serial: 5,
+        reply: &vec![0; 3 << 20],
+    });
+    assert_eq!(host.why(), Some(Why::Unframed));
+    assert!(!host.wants_read() && !host.wants_write());
 }
 
 #[test]

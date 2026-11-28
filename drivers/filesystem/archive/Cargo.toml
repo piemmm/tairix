@@ -20,6 +20,9 @@ path = "src/main.rs"
 required-features = ["program"]
 
 [dependencies]
+# The decimal and octal digits a tar header's fields and a PAX time are
+# written in.
+tairix-digits = { path = "../../../lib/digits", version = "=0.0.0" }
 # The served-filesystem runtime: the archive format trait this driver is
 # served through, the volume's regions, and its bind keys.
 tairix-fsserve = { path = "../../../lib/fsserve", version = "=0.0.0" }

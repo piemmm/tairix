@@ -79,6 +79,7 @@ members = [
     "lib/devids",
     "lib/devmatch",
     "lib/dfs",
+    "lib/digits",
     "lib/disasm",
     "lib/discovery",
     "lib/display",

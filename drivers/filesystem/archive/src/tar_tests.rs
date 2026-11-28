@@ -10,7 +10,7 @@ use tairix_abi::time::Time64;
 use tairix_abi::DriverError;
 use tairix_fuzzseed::meter::metered;
 
-use super::{pax_time, ustar_split};
+use super::{octal, pax_time, time_text, ustar_split};
 use crate::test_support::{
     contents, names, open, pax_records, seal_tar_header, tar, tar_header, tar_of, try_open, walk,
     MemoryAttachment,
@@ -65,6 +65,37 @@ fn a_negative_pax_time_counts_its_fraction_back_from_its_whole_seconds() {
         pax_time(b"-9223372036854775808.5"),
         Err(DriverError::BadMagic)
     );
+}
+
+#[test]
+fn a_pax_time_spells_nine_places_of_fraction_counted_back_before_the_epoch() {
+    let time = |secs, nanos| Time64::new(secs, nanos).unwrap();
+    let mut buf = [0u8; 32];
+    assert_eq!(time_text(time(1, 7), &mut buf), b"1.000000007");
+    assert_eq!(time_text(time(5, 0), &mut buf), b"5");
+    assert_eq!(time_text(time(-1, 500_000_000), &mut buf), b"-0.500000000");
+    assert_eq!(
+        time_text(time(-631_152_000, 7), &mut buf),
+        b"-631151999.999999993"
+    );
+    assert_eq!(
+        time_text(time(i64::MIN, 0), &mut buf),
+        b"-9223372036854775808"
+    );
+}
+
+#[test]
+fn a_ustar_number_fills_its_field_with_octal_digits_and_a_nul() {
+    let mut mode = [0xFF; 8];
+    octal(&mut mode, 0o644);
+    assert_eq!(&mode, b"0000644\0");
+    let mut size = [0xFF; 12];
+    octal(&mut size, 0o77_777_777_777);
+    assert_eq!(&size, b"77777777777\0");
+    let mut narrow = [0xFF; 4];
+    octal(&mut narrow, 0o1234);
+    assert_eq!(&narrow, b"234\0", "places past the field are dropped");
+    octal(&mut [], 1);
 }
 
 #[test]

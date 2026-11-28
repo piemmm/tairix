@@ -12,7 +12,7 @@ use tairix_machines::menu::{item, marked, Acts};
 use tairix_raster::{Color, Surface};
 use tairix_theme::Theme;
 
-use crate::settings::Scaling;
+use tairix_crt::screen::Scaling;
 
 /// What a screen's menu asks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

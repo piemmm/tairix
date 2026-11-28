@@ -19,7 +19,7 @@ pub fn digest(bytes: &[u8]) -> Sha256Digest {
 pub fn to_hex(digest: &Sha256Digest) -> String {
     digest
         .iter()
-        .flat_map(|&byte| hex::digits(byte))
+        .flat_map(|&byte| tairix_digits::hex::digits(byte))
         .map(char::from)
         .collect()
 }

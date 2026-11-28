@@ -15,6 +15,7 @@ use crate::cpu::flag;
 use crate::ports::clock::{cd, cf, digit, reg, PM, YEARS};
 use crate::time::Nanos;
 use core::ops::RangeInclusive;
+use tairix_abi::driver::rtc::{bcd_to_bin, bin_to_bcd};
 use tairix_abi::time::{days_from_civil, days_in_month, weekday_from_days, SECS_PER_DAY};
 
 /// Tries at holding the counter, and the wait between them, which the
@@ -44,11 +45,13 @@ pub fn service(g: &mut Guest<'_>, function: u8) {
 /// The POST's start for the tick count: the card's time of day, if it has
 /// one to give.
 pub fn time_of_day(g: &mut Guest<'_>) {
-    let Some([hours, minutes, seconds]) = card(g).and_then(|base| read_time(g, base)) else {
+    let Some(time) = card(g).and_then(|base| read_time(g, base)) else {
         return;
     };
-    let value = |bcd: u8| u64::from(bcd >> 4) * 10 + u64::from(bcd & 0x0F);
-    let elapsed = value(hours) * 3_600 + value(minutes) * 60 + value(seconds);
+    let [Some(hours), Some(minutes), Some(seconds)] = time.map(bcd_to_bin) else {
+        return;
+    };
+    let elapsed = u64::from(hours) * 3_600 + u64::from(minutes) * 60 + u64::from(seconds);
     let ticks = elapsed * u64::from(TICKS_PER_DAY) / SECS_PER_DAY.unsigned_abs();
     set_ticks(g, u32::try_from(ticks).unwrap_or(0));
 }
@@ -97,12 +100,7 @@ fn value(digits: &[u8; 13], units: usize, range: RangeInclusive<u8>) -> Option<u
 
 /// A BCD byte's value, if it is one and within `range`.
 fn from_bcd(byte: u8, range: RangeInclusive<u8>) -> Option<u8> {
-    let (tens, ones) = (byte >> 4, byte & 0x0F);
-    Some(tens * 10 + ones).filter(|n| tens <= 9 && ones <= 9 && range.contains(n))
-}
-
-const fn to_bcd(value: u8) -> u8 {
-    ((value / 10) << 4) | (value % 10)
+    bcd_to_bin(byte).filter(|n| range.contains(n))
 }
 
 /// The hours, minutes and seconds in BCD, the hours in 24-hour time.
@@ -122,9 +120,9 @@ fn read_time(g: &mut Guest<'_>, base: u16) -> Option<[u8; 3]> {
         value(&clock, digit::HOURS, 0..=23)?
     };
     Some([
-        to_bcd(hours),
-        to_bcd(value(&digits, digit::MINUTES, 0..=59)?),
-        to_bcd(value(&digits, digit::SECONDS, 0..=59)?),
+        bin_to_bcd(hours)?,
+        bin_to_bcd(value(&digits, digit::MINUTES, 0..=59)?)?,
+        bin_to_bcd(value(&digits, digit::SECONDS, 0..=59)?)?,
     ])
 }
 
@@ -134,9 +132,9 @@ fn read_date(g: &mut Guest<'_>, base: u16) -> Option<[u8; 4]> {
     let year = value(&digits, digit::YEAR, 0..=99)?;
     Some([
         if year < 80 { 0x20 } else { 0x19 },
-        to_bcd(year),
-        to_bcd(value(&digits, digit::MONTH, 1..=12)?),
-        to_bcd(value(&digits, digit::DAY, 1..=31)?),
+        bin_to_bcd(year)?,
+        bin_to_bcd(value(&digits, digit::MONTH, 1..=12)?)?,
+        bin_to_bcd(value(&digits, digit::DAY, 1..=31)?)?,
     ])
 }
 

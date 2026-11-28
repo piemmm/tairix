@@ -524,3 +524,19 @@ fn only_a_country_s_own_dialling_code_selects_its_keyboard() {
     press(&mut s, key::LEFT_ALT, false);
     assert_eq!(byte(&mut s, 71, 0xFF, 0), 1, "no country dials 9944");
 }
+
+#[test]
+fn the_usa_s_keyboard_is_its_ansi_layout() {
+    let mut s = keyboard_in("USA", "Latin1");
+    tap(&mut s, &[key::LEFT_SHIFT], TWO);
+    assert_eq!(typed(&mut s), b"@", "Shift and 2");
+}
+
+/// The one setter of a bit serves the status byte and the buttons' word.
+#[test]
+fn a_flag_is_set_or_cleared_at_any_width() {
+    assert_eq!(super::flag(0b0101_u8, 0b0010, true), 0b0111);
+    assert_eq!(super::flag(0b0101_u8, 0b0100, false), 0b0001);
+    assert_eq!(super::flag(0_u32, 0x8000_0000, true), 0x8000_0000);
+    assert_eq!(super::flag(0x8000_0001_u32, 0x8000_0000, false), 1);
+}

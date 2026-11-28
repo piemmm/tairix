@@ -366,6 +366,22 @@ fn provisional_glyph(scalar: char, pixel_height: u32) -> CachedGlyph {
     CachedGlyph::new(0, pixel_height, advance, 0, Box::default())
 }
 
+/// `request` answered into `reply`, sized first to hold the largest outline
+/// reply: its length, none where there is no room for that or the call fails.
+fn call_outlines(
+    transport: &mut dyn FontTransport,
+    request: &[u8],
+    reply: &mut Vec<u8>,
+) -> Option<usize> {
+    if reply.len() < FONT_MAX_OUTLINE_REPLY {
+        reply
+            .try_reserve_exact(FONT_MAX_OUTLINE_REPLY - reply.len())
+            .ok()?;
+        reply.resize(FONT_MAX_OUTLINE_REPLY, 0);
+    }
+    transport.call(request, reply).ok()
+}
+
 /// The process's one channel to the font service: the installed transport and
 /// the reusable buffer it receives replies into.
 ///
@@ -424,12 +440,8 @@ impl Channel {
     ) -> Option<OutlineReply> {
         self.ready();
         let transport = self.transport.as_mut()?;
-        let call = |request: &[u8], reply: &mut Vec<u8>| {
-            if reply.len() < FONT_MAX_OUTLINE_REPLY {
-                reply.resize(FONT_MAX_OUTLINE_REPLY, 0);
-            }
-            transport.call(request, reply).ok()
-        };
+        let call =
+            |request: &[u8], reply: &mut Vec<u8>| call_outlines(&mut **transport, request, reply);
         ask_outlines(scalars, family, instance, &mut self.reply, call)
     }
 
@@ -440,14 +452,7 @@ impl Channel {
     fn relay_outlines(&mut self, request: &[u8], reply: &mut Vec<u8>) -> Option<usize> {
         self.ready();
         let transport = self.transport.as_mut()?;
-        if reply.len() < FONT_MAX_OUTLINE_REPLY {
-            reply
-                .try_reserve_exact(FONT_MAX_OUTLINE_REPLY - reply.len())
-                .ok()?;
-            reply.resize(FONT_MAX_OUTLINE_REPLY, 0);
-        }
-        let len = transport.call(request, reply).ok()?;
-        (len <= FONT_MAX_OUTLINE_REPLY).then_some(len)
+        call_outlines(&mut **transport, request, reply).filter(|&len| len <= FONT_MAX_OUTLINE_REPLY)
     }
 
     /// Fetch the coverage of a prefix of `scalars`, or an empty batch when no

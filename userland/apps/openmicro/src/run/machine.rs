@@ -49,7 +49,7 @@ use tairix_window::{
 };
 
 use crate::files::Speaker;
-use crate::program::{record, unwatch_sound, Client, APP_NAME};
+use crate::program::{unwatch_sound, Client, APP_NAME};
 use tairix_openmicro::front::images::Images;
 
 /// The least a key is held, in the OS's keyboard scans, halves counted: two
@@ -746,7 +746,11 @@ impl MachineWindow {
     /// built.
     pub fn lost(&mut self, why: &str) {
         if self.share.take().is_some() {
-            record(events::WORKER_REPLACED, events::WORKER_REPLACED_MESSAGE);
+            tairix_log::info(
+                &LogSink,
+                events::WORKER_REPLACED,
+                events::WORKER_REPLACED_MESSAGE,
+            );
             self.say(
                 format!("The machine stopped ({why}); it is starting again."),
                 StatusTone::Warning,
@@ -954,7 +958,11 @@ impl MachineWindow {
             .is_some_and(|from| self.timeline >= from + self.pacer.timing().clock())
         {
             self.running_from = None;
-            record(events::MACHINE_RUNNING, events::MACHINE_RUNNING_MESSAGE);
+            tairix_log::info(
+                &LogSink,
+                events::MACHINE_RUNNING,
+                events::MACHINE_RUNNING_MESSAGE,
+            );
         }
         if settled {
             self.ask(Pending::CollectDiscs);

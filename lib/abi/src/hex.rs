@@ -1,16 +1,12 @@
 //! Lowercase hexadecimal: the one spelling every identifier this crate
 //! renders as text, and reads back, uses.
 
-/// The digits, in value order.
-pub(crate) const LOWER: &[u8; 16] = b"0123456789abcdef";
+use tairix_digits::hex::{digit, digits};
 
 /// Render `bytes` into `out` — exactly twice as long — and borrow it as text.
 pub(crate) fn encode<'a>(bytes: &[u8], out: &'a mut [u8]) -> &'a str {
-    for (pair, byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
-        *pair = [
-            LOWER[usize::from(byte >> 4)],
-            LOWER[usize::from(byte & 0x0F)],
-        ];
+    for (pair, &byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+        *pair = digits(byte);
     }
     // Every byte written is an ASCII digit; an `out` of the wrong length
     // renders as nothing rather than as a partial identifier.
@@ -27,12 +23,10 @@ pub(crate) fn decode<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
     if text.len() != N * 2 {
         return None;
     }
-    let value = |digit: u8| LOWER.iter().position(|&d| d == digit);
+    let value = |spelt: u8| (0..16).find(|&nibble| digit(nibble) == spelt);
     let mut out = [0u8; N];
     for (byte, [high, low]) in out.iter_mut().zip(text.as_chunks::<2>().0) {
-        let high = u8::try_from(value(*high)?).ok()?;
-        let low = u8::try_from(value(*low)?).ok()?;
-        *byte = (high << 4) | low;
+        *byte = (value(*high)? << 4) | value(*low)?;
     }
     Some(out)
 }

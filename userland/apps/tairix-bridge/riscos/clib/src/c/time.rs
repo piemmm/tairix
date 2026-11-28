@@ -6,7 +6,7 @@
 //! words and forms in another.
 
 use tairix_riscos_kernel::cmos;
-use tairix_riscos_kernel::os::{Fail, Os, Regs, UNIX_EPOCH};
+use tairix_riscos_kernel::os::{Fail, Os, Regs, CENTISECOND_NS, UNIX_EPOCH};
 use tairix_riscos_kernel::swi::{os as kos, territory as territory_swi, X};
 use tairix_riscos_kernel::word;
 
@@ -229,9 +229,6 @@ fn time_t(centiseconds: u64) -> u32 {
 
 /// The only base `timespec_get` answers for.
 const TIME_UTC: u32 = 1;
-/// Nanoseconds in a centisecond, the clock's step.
-const NANOSECONDS_PER_CENTISECOND: u64 = 10_000_000;
-
 /// `timespec_get(ts, base)`: for `TIME_UTC`, the time now as `time` gives
 /// it and the nanoseconds past its second, to the centisecond, answering the
 /// base; nought for any other base, `ts` untouched.
@@ -244,7 +241,7 @@ pub(crate) fn timespec_get(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail>
     let statics = context::statics_at(os, regs.r[10])?;
     let centiseconds = centiseconds(os, statics)?;
     let seconds = time_t(centiseconds);
-    let nanoseconds = u32::try_from(centiseconds % 100 * NANOSECONDS_PER_CENTISECOND).unwrap_or(0);
+    let nanoseconds = u32::try_from(centiseconds % 100 * CENTISECOND_NS).unwrap_or(0);
     os.as_caller().write_words(ts, &[seconds, nanoseconds])?;
     regs.r[0] = TIME_UTC;
     Ok(())

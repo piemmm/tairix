@@ -39,6 +39,7 @@
 #![deny(missing_docs)]
 
 use tairix_abi::input::{KeyInput, KeyValue, PhysicalKey};
+use tairix_digits::decimal;
 use tairix_input::wire::{key_from_abi, modifiers_from_abi, modifiers_to_abi, named_key_to_abi};
 use tairix_input::{Key, KeyboardState, Modifiers, NamedKey};
 use tairix_vt::control;
@@ -91,21 +92,13 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// Append the decimal ASCII digits of `value` (no `as` cast).
+    /// Append the decimal ASCII digits of `value`.
     fn push_decimal(&mut self, value: u16) -> Result<(), KeymapError> {
-        // `u16::MAX` is 65535 — five digits at most.
-        let mut digits = [0u8; 5];
-        let mut remaining = value;
-        let mut start = digits.len();
-        loop {
-            start -= 1;
-            digits[start] = b'0' + u8::try_from(remaining % 10).unwrap_or(0);
-            remaining /= 10;
-            if remaining == 0 {
-                break;
-            }
-        }
-        for &digit in &digits[start..] {
+        let value = u64::from(value);
+        let mut buf = [0; 5];
+        let digits = &mut buf[..decimal::significant(value)];
+        decimal::fill(digits, value);
+        for &digit in &*digits {
             self.push(digit)?;
         }
         Ok(())
@@ -497,6 +490,16 @@ mod tests {
         assert_eq!(
             encode_key(Key::Named(NamedKey::Up), Modifiers::default(), &mut buf),
             Err(KeymapError::BufferTooSmall)
+        );
+        let mut cut = [0u8; 3];
+        assert_eq!(
+            encode_key(
+                Key::Named(NamedKey::Function { number: 12 }),
+                Modifiers::default(),
+                &mut cut
+            ),
+            Err(KeymapError::BufferTooSmall),
+            "a parameter cut short is refused"
         );
     }
 

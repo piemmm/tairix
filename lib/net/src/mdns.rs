@@ -580,7 +580,9 @@ impl Record {
 /// ` (3)`, … — the two conventions the field settled on, so a renamed
 /// TAIRiX host looks like every other host on the segment. An existing
 /// suffix is *incremented* rather than appended to, so a name conflicting
-/// repeatedly does not grow a tail of them.
+/// repeatedly does not grow a tail of them. A suffix past three digits is not
+/// read back as one, so `printer-999` takes `printer-1000` and then
+/// `printer-1000-2`: every rename is a new name.
 ///
 /// # Errors
 ///
@@ -591,17 +593,18 @@ pub fn rename(name: &Name, kind: NameKind) -> Result<Name, DnsError> {
     let mut labels = name.labels();
     let first = labels.next().ok_or(DnsError::InvalidLabel)?;
     let (stem, ordinal) = split_ordinal(first, kind);
-    let next = ordinal.saturating_add(1).max(2);
+    let next = u64::from(ordinal.saturating_add(1).max(2));
     let (open, close): (&[u8], &[u8]) = match kind {
         NameKind::Host => (b"-", b""),
         NameKind::Instance => (b" (", b")"),
     };
 
-    let mut digits = [0u8; 3];
-    let digits = decimal(next, &mut digits);
+    let mut buf = [0u8; 5];
+    let digits = &mut buf[..tairix_digits::decimal::significant(next)];
+    tairix_digits::decimal::fill(digits, next);
     let mut rewritten = [0u8; MAX_NAME_LEN];
     let mut len = 0usize;
-    for part in [stem, open, digits, close] {
+    for part in [stem, open, &*digits, close] {
         let end = len.checked_add(part.len()).ok_or(DnsError::NameTooLong)?;
         rewritten
             .get_mut(len..end)
@@ -666,23 +669,6 @@ fn split_ordinal(label: &[u8], kind: NameKind) -> (&[u8], u16) {
             .saturating_add(u16::from(digit - b'0'));
     }
     (stem, value)
-}
-
-/// Render `value` (at most three digits) into `buf`, returning the digits.
-fn decimal(value: u16, buf: &mut [u8; 3]) -> &[u8] {
-    let value = value.min(999);
-    let mut len = 0usize;
-    if value >= 100 {
-        buf[len] = b'0' + u8::try_from(value / 100).unwrap_or(0);
-        len += 1;
-    }
-    if value >= 10 {
-        buf[len] = b'0' + u8::try_from((value / 10) % 10).unwrap_or(0);
-        len += 1;
-    }
-    buf[len] = b'0' + u8::try_from(value % 10).unwrap_or(0);
-    len += 1;
-    &buf[..len]
 }
 
 #[cfg(test)]

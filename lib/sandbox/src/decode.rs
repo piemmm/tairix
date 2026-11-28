@@ -21,6 +21,7 @@ use tairix_abi::DriverImage;
 use tairix_binfmt::{elf, wasm, Format};
 use tairix_disasm::{aarch64, riscv64, wasm as wasm_isa, x86_64, Insn, MAX_INSN_BYTES};
 use tairix_util::fallible;
+use tairix_util::fmt::format_u64;
 use tairix_util::report::ReportLine;
 
 use crate::host::{Launcher, ParserSandbox, SandboxError, Unbelieved};
@@ -702,9 +703,8 @@ fn summarise_wasm(image: &[u8]) -> Result<ContainerSummary, DecodeRefusal> {
                 return Err(DecodeRefusal::MalformedContainer);
             };
             name.clear();
-            // `func[i]` composed without a formatter dependency.
             name.push_str("func[");
-            push_decimal(&mut name, u64::from(range.index));
+            name.push_str(format_u64(u64::from(range.index), &mut [0; 20]));
             name.push(']');
             list.push(Region {
                 name: bounded_name(&name),
@@ -729,24 +729,6 @@ fn summarise_wasm(image: &[u8]) -> Result<ContainerSummary, DecodeRefusal> {
         symbols_truncated: false,
         report: Vec::new(),
     })
-}
-
-/// Append `value` in decimal to `out`.
-fn push_decimal(out: &mut String, value: u64) {
-    let mut digits = [0u8; 20];
-    let mut at = digits.len();
-    let mut rest = value;
-    loop {
-        at -= 1;
-        digits[at] = b'0' + u8::try_from(rest % 10).unwrap_or(0);
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    for &digit in &digits[at..] {
-        out.push(char::from(digit));
-    }
 }
 
 /// Decode up to `max_insns` instructions of `window`.
@@ -1462,6 +1444,11 @@ mod tests {
         let summary = container_summary(&mut sandbox, &wasm_module(bodies), Summarise::Regions)
             .expect("summary");
         assert_eq!(summary.regions.len(), MAX_REGIONS);
+        // The code section leads, so the last region kept is body MAX_REGIONS - 2.
+        assert_eq!(
+            summary.regions[MAX_REGIONS - 1].name,
+            alloc::format!("func[{}]", MAX_REGIONS - 2)
+        );
         assert!(summary.regions_truncated);
     }
 

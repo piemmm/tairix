@@ -41,7 +41,7 @@ use tairix_users::{
     AccountState, Gid, GroupRecord, GroupsDb, Identity, ParseError, PasswordRecord, StoredPassword,
     Uid, UserRecord, UsersDb, MAX_DB_LEN, MAX_GROUPS_DB_LEN, NO_PATH_MARKER,
 };
-use tairix_util::fmt::format_usize;
+use tairix_util::fmt::{format_u64, format_usize};
 
 use crate::audit::{emit, AuditEvent};
 use crate::fs::LateIdentity;
@@ -310,8 +310,8 @@ impl UserAdminEngine {
 
     /// Record one operation outcome with the caller's attested uid.
     fn audit_outcome(&self, caller_uid: u32, op: &'static str, target: &str, err: Option<Errno>) {
-        let mut uid_buf = [0u8; 12];
-        let uid = format_usize(caller_uid as usize, &mut uid_buf);
+        let mut uid_buf = [0u8; 20];
+        let uid = format_u64(u64::from(caller_uid), &mut uid_buf);
         let mut errno_buf = [0u8; 12];
         let (event, level, errno) = match err {
             None => (AuditEvent::UserAdminApplied, Level::Info, ""),

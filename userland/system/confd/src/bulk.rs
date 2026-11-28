@@ -127,7 +127,7 @@ impl TempNames {
         name.extend(self.boot.iter().map(|digit| char::from(*digit)));
         name.push('-');
         for byte in slot {
-            name.extend(tairix_util::hex::digits(byte).map(char::from));
+            name.extend(tairix_digits::hex::digits(byte).map(char::from));
         }
         name
     }

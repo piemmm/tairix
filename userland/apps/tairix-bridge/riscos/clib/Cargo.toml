@@ -12,6 +12,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# The digits printf's integer conversions, a temporary name and a backtrace
+# are written in.
+tairix-digits = { path = "../../../../../lib/digits", version = "=0.0.0" }
 # The kernel: guest memory, SWIs, the environment and the module seam.
 tairix-riscos-kernel = { path = "../kernel", version = "=0.0.0" }
 # The processor's encoder, which makes the words a client's vector holds, and

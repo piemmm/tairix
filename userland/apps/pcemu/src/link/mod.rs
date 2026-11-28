@@ -57,59 +57,13 @@ use tairix_reclaim::PressureBand;
 use tairix_sandbox::proto::FRAME_HEADER_LEN;
 use tairix_sandbox::wire::{Reader, Room, WireError, Writer, BYTES_PREFIX};
 
-/// Credited commands the front-end may send beyond the worker's last
-/// [`Event::Credit`].
-pub const INPUT_WINDOW: u32 = 64;
+pub use tairix_machines::input::{takes_key, Dropped, INPUT_WINDOW, QUEUE_MOST, RELEASES_KEPT};
 
-/// Most input events a queue of them holds: the front-end's beyond the
-/// window, the worker's waiting for the keyboard.
-pub const QUEUE_MOST: usize = 256;
-
-/// Of [`QUEUE_MOST`], the places kept for releases, so a key whose press
-/// was queued is always released however full the queue.
-pub const RELEASES_KEPT: usize = 128;
-
-/// Keys whose press was dropped from a full queue, so that their release is
-/// dropped too: a key the guest never saw go down never comes up.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Dropped([u64; 4]);
-
-impl Dropped {
-    fn bit(scan: Scan) -> (usize, u64) {
-        let index = usize::from(scan.code & 0x7F) | if scan.extended { 0x80 } else { 0 };
-        (index / 64, 1 << (index % 64))
-    }
-
-    /// `scan`'s press was dropped.
-    pub fn press(&mut self, scan: Scan) {
-        let (word, bit) = Self::bit(scan);
-        self.0[word] |= bit;
-    }
-
-    /// Whether `scan`'s release is to be dropped with its press, which is
-    /// then forgotten.
-    pub fn release(&mut self, scan: Scan) -> bool {
-        let (word, bit) = Self::bit(scan);
-        let dropped = self.0[word] & bit != 0;
-        self.0[word] &= !bit;
-        dropped
-    }
-
-    /// Forget every dropped press: every key has come up.
-    pub fn clear(&mut self) {
-        self.0 = [0; 4];
-    }
-}
-
-/// Whether a queue holding `len` input events takes a key event: a press
-/// only below the places kept for releases, a release while any place is
-/// left.
-#[must_use]
-pub const fn takes_key(len: usize, down: bool) -> bool {
-    if down {
-        len < QUEUE_MOST - RELEASES_KEPT
-    } else {
-        len < QUEUE_MOST
+/// A key's place among those [`Dropped`] keeps: its make code, the enhanced
+/// keys apart.
+impl tairix_machines::input::KeyIndex for Scan {
+    fn index(self) -> u8 {
+        (self.code & 0x7F) | if self.extended { 0x80 } else { 0 }
     }
 }
 

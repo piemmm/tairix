@@ -677,6 +677,8 @@ fn acorn_load_exec_keeps_untyped_addresses() {
 #[test]
 fn acorn_addr_round_trips() {
     assert_eq!(&acorn::addr_to_value(0xDEAD_BEEF), b"deadbeef");
+    assert_eq!(&acorn::addr_to_value(0), b"00000000");
+    assert_eq!(&acorn::addr_to_value(u32::MAX), b"ffffffff");
     assert_eq!(
         acorn::addr_from_value(b"deadbeef").expect("dec"),
         0xDEAD_BEEF
@@ -989,6 +991,8 @@ fn acorn_datestamp_round_trips() {
     let stamp = 0x0000_A1B2_C3D4_u64;
     let value = acorn::datestamp_to_value(stamp).expect("encode");
     assert_eq!(&value, b"00a1b2c3d4");
+    assert_eq!(acorn::datestamp_to_value(0), Ok(*b"0000000000"));
+    assert_eq!(acorn::datestamp_to_value((1 << 40) - 1), Ok(*b"ffffffffff"));
     assert_eq!(acorn::datestamp_from_value(&value).expect("parse"), stamp);
     // The stamp is 40 bits, the value exactly ten hex digits.
     assert_eq!(

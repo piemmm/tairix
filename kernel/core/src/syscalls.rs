@@ -7811,23 +7811,11 @@ fn audit_path_field(path: &str) -> &str {
 /// Render a permission `mode` word as its conventional leading-zero octal
 /// spelling (e.g. `0755`) for the chmod audit record's `mode` field.
 fn format_mode_octal(mode: u32, buf: &mut [u8; 12]) -> &str {
-    let mut i = buf.len();
-    let mut v = mode;
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (v & 0o7) as u8;
-        v >>= 3;
-        if v == 0 {
-            break;
-        }
-    }
-    if i > 0 {
-        i -= 1;
-        buf[i] = b'0';
-    }
-    // Every written byte is an ASCII octal digit, so the slice is UTF-8;
-    // fall back to the empty string rather than panic if that ever fails.
-    core::str::from_utf8(&buf[i..]).unwrap_or("")
+    let mode = u64::from(mode);
+    let end = 1 + tairix_digits::octal::significant(mode);
+    buf[0] = b'0';
+    tairix_digits::octal::fill(&mut buf[1..end], mode);
+    core::str::from_utf8(&buf[..end]).unwrap_or("")
 }
 
 /// The longest [`format_stamp`] spelling: a sign, twenty digits of seconds,
@@ -7843,15 +7831,12 @@ fn format_stamp(change: StampChange, buf: &mut [u8; STAMP_TEXT_MAX]) -> &str {
         StampChange::Now => return "now",
         StampChange::At(at) => at,
     };
+    let (negative, whole, nanos) = at.decimal_seconds();
     let mut digits = [0u8; 20];
-    let secs = format_u64(at.secs().unsigned_abs(), &mut digits);
-    let mut nanos = at.subsec_nanos();
-    let mut fraction = [b'0'; 9];
-    for slot in fraction.iter_mut().rev() {
-        *slot = u8::try_from(nanos % 10).map_or(b'?', |digit| b'0' + digit);
-        nanos /= 10;
-    }
-    let sign: &[u8] = if at.secs() < 0 { b"-" } else { b"" };
+    let secs = format_u64(whole, &mut digits);
+    let mut fraction = [0u8; 9];
+    tairix_digits::decimal::fill(&mut fraction, u64::from(nanos));
+    let sign: &[u8] = if negative { b"-" } else { b"" };
     let mut len = 0;
     for part in [sign, secs.as_bytes(), b".", &fraction] {
         buf[len..len + part.len()].copy_from_slice(part);
@@ -7877,7 +7862,7 @@ fn emit_fs_mutation(
     detail: &FsAuditDetail<'_>,
     outcome: Result<(), Errno>,
 ) {
-    let mut uid_buf = [0u8; 12];
+    let mut uid_buf = [0u8; 20];
     let mut errno_buf = [0u8; 12];
     let (event, level, errno) = match outcome {
         Ok(()) => (AuditEvent::FsNodeMutated, Level::Info, ""),
@@ -7888,12 +7873,12 @@ fn emit_fs_mutation(
         ),
     };
     let mut mode_buf = [0u8; 12];
-    let mut owner_buf = [0u8; 12];
-    let mut group_buf = [0u8; 12];
+    let mut owner_buf = [0u8; 20];
+    let mut group_buf = [0u8; 20];
     let mut accessed_buf = [0u8; STAMP_TEXT_MAX];
     let mut modified_buf = [0u8; STAMP_TEXT_MAX];
     let mut record = AuditRecord::of("op", op);
-    record.push("uid", format_usize(uid as usize, &mut uid_buf));
+    record.push("uid", format_u64(u64::from(uid), &mut uid_buf));
     record.place("path", "from", place);
     match detail {
         FsAuditDetail::None => {}
@@ -7904,8 +7889,8 @@ fn emit_fs_mutation(
             record.push("mode", format_mode_octal(*mode, &mut mode_buf));
         }
         FsAuditDetail::Owner { owner, group } => {
-            record.push("owner", format_usize(*owner as usize, &mut owner_buf));
-            record.push("group", format_usize(*group as usize, &mut group_buf));
+            record.push("owner", format_u64(u64::from(*owner), &mut owner_buf));
+            record.push("group", format_u64(u64::from(*group), &mut group_buf));
         }
         FsAuditDetail::Times { change } => {
             record.push("accessed", format_stamp(change.accessed, &mut accessed_buf));
@@ -14323,6 +14308,7 @@ where
             .node()
             .map(|handle| alloc::sync::Arc::clone(handle.node.volume()));
         drop(closed);
+        crate::waitset::forget_descriptor(caller.process().0, fd);
         if let Some(volume) = volume {
             self.filesystem.reap(&volume);
         }
@@ -58662,6 +58648,91 @@ mod tests {
             .unwrap();
     }
 
+    /// Closing a watched pipe end takes its member out of the set: the stream
+    /// opened next at that number reports nothing under the old token, and
+    /// may be watched under its own.
+    #[test]
+    fn waitset_stream_member_leaves_with_its_closed_descriptor() {
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let table = RwLock::new(CapTable::new());
+        let ipc = RwLock::new(PortRegistry::new());
+        let (space, physmap) = call_aspace(b"");
+        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let rng = unseeded_rng();
+        let owner = crate::test_boot::claim_task();
+        aspaces
+            .write()
+            .register(ProcessId(owner), space, physmap)
+            .expect("registration succeeds");
+        let irq = IrqTable::new(31);
+        let ctl = UnsupportedController;
+        let caps = make_caps_record(owner, &[], sink);
+        let ctx = CallerContext {
+            task_id: SecTaskId(owner),
+            caps: &caps,
+        };
+        let h = KernelSyscallHandlers::new(
+            &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
+        );
+        let set = h.waitset_create(&ctx).expect("create");
+        let (first_read, _first_write) = aspaces
+            .write()
+            .open_pipe(ProcessId(owner))
+            .expect("pipe minted");
+        h.waitset_ctl(
+            &ctx,
+            set,
+            WS_OP_ADD,
+            WS_KIND_STREAM,
+            u64::from(first_read),
+            0x42,
+        )
+        .expect("watched");
+        h.fs_close(&ctx, first_read).expect("closed");
+
+        let (read_fd, write_fd) = aspaces
+            .write()
+            .open_pipe(ProcessId(owner))
+            .expect("pipe minted");
+        assert_eq!(read_fd, first_read, "the number is reused");
+        let write_end = aspaces
+            .read()
+            .open_file_entry(ProcessId(owner), write_fd)
+            .and_then(|entry| entry.pipe().cloned())
+            .expect("write end resolves");
+        assert_eq!(
+            write_end.try_write(b"new"),
+            crate::pipe::WriteStep::Wrote(3)
+        );
+        assert_eq!(
+            h.waitset_wait(&ctx, set, 0, 0x2000),
+            Err(Errno::TimedOut),
+            "no member reports the new pipe under the closed one's token"
+        );
+        h.waitset_ctl(
+            &ctx,
+            set,
+            WS_OP_ADD,
+            WS_KIND_STREAM,
+            u64::from(read_fd),
+            0x43,
+        )
+        .expect("the new pipe is watched under its own token");
+        assert_eq!(h.waitset_wait(&ctx, set, 0, 0x2000), Ok(0));
+        let token = read_reply_page(
+            aspaces
+                .read()
+                .resolve(ProcessId(owner))
+                .expect("registered")
+                .1,
+            8,
+        );
+        assert_eq!(u64::from_le_bytes(token.try_into().expect("8 bytes")), 0x43);
+    }
+
     /// A `Stream` member may watch the console the caller's standard input
     /// reads only with the capability to read it; every other refusal is
     /// the same oracle-free `NotFound` the pipe member uses.
@@ -67856,6 +67927,12 @@ mod fs_audit_tests {
         let mut b = [0u8; 12];
         // Zero renders as a single octal digit behind the leading zero.
         assert_eq!(format_mode_octal(0, &mut b), "00");
+        let mut b = [0u8; 12];
+        assert_eq!(
+            format_mode_octal(u32::MAX, &mut b),
+            "037777777777",
+            "the widest fills the buffer"
+        );
     }
 
     #[test]
@@ -68038,6 +68115,50 @@ mod fs_audit_tests {
     }
 
     #[test]
+    fn set_times_records_each_time_with_nine_places_of_nanoseconds() {
+        let sink = TestSink::new();
+        let change = tairix_abi::TimesChange {
+            accessed: tairix_abi::StampChange::At(
+                tairix_abi::time::Time64::new(1_700_000_000, 5).unwrap(),
+            ),
+            modified: tairix_abi::StampChange::Now,
+            nearest: false,
+        };
+        emit_fs_mutation(
+            &sink,
+            "set_times",
+            7,
+            &absolute("/a"),
+            &FsAuditDetail::Times { change },
+            Ok(()),
+        );
+        let events = sink.snapshot();
+        let ev = &events[0];
+        assert_eq!(field(ev, "accessed"), Some("1700000000.000000005"));
+        assert_eq!(field(ev, "modified"), Some("now"));
+    }
+
+    #[test]
+    fn a_time_before_the_epoch_is_recorded_counted_back() {
+        let sink = TestSink::new();
+        let change = tairix_abi::TimesChange {
+            accessed: tairix_abi::StampChange::At(tairix_abi::time::Time64::new(-12, 7).unwrap()),
+            modified: tairix_abi::StampChange::Keep,
+            nearest: false,
+        };
+        emit_fs_mutation(
+            &sink,
+            "set_times",
+            7,
+            &absolute("/a"),
+            &FsAuditDetail::Times { change },
+            Ok(()),
+        );
+        let events = sink.snapshot();
+        assert_eq!(field(&events[0], "accessed"), Some("-11.999999993"));
+    }
+
+    #[test]
     fn rmdir_and_unlink_use_distinct_operation_names() {
         // The two `fs_unlink` shapes are recorded under distinct `op`
         // values, matching how the handler picks them from the flags.
@@ -68046,5 +68167,26 @@ mod fs_audit_tests {
             emit_fs_mutation(&sink, op, 5, &absolute("/d"), &FsAuditDetail::None, Ok(()));
             assert_eq!(field(&sink.snapshot()[0], "op"), Some(op));
         }
+    }
+
+    #[test]
+    fn ids_past_i32_max_are_recorded_in_full() {
+        let sink = TestSink::new();
+        emit_fs_mutation(
+            &sink,
+            "chown",
+            u32::MAX,
+            &absolute("/a"),
+            &FsAuditDetail::Owner {
+                owner: u32::MAX,
+                group: 2_147_483_648,
+            },
+            Ok(()),
+        );
+        let events = sink.snapshot();
+        let ev = &events[0];
+        assert_eq!(field(ev, "uid"), Some("4294967295"));
+        assert_eq!(field(ev, "owner"), Some("4294967295"));
+        assert_eq!(field(ev, "group"), Some("2147483648"));
     }
 }

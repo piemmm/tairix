@@ -58,6 +58,16 @@ tairix-machines = { path = "../../../../../lib/machines", version = "=0.0.0" }
 # How a session window shows a size, and what of a guest's text it may draw.
 tairix-procinfo = { path = "../../../../../lib/procinfo", version = "=0.0.0" }
 tairix-visible = { path = "../../../../../lib/visible", version = "=0.0.0" }
+# The alphabet a guest's text is spelt in.
+tairix-fsmeta = { path = "../../../../../lib/fsmeta", version = "=0.0.0" }
+# Buffers the guest sizes, taken fallibly, and the queue each worker's jobs
+# wait in.
+tairix-util = { path = "../../../../../lib/util", version = "=0.0.0" }
+# The icon-bar slot, the window channel and the shared windowed-app shell,
+# and the frames each window's pictures are held in.
+tairix-window = { path = "../../../../../lib/window", version = "=0.0.0" }
+# A window's changes as a present's damage.
+tairix-display = { path = "../../../../../lib/display", version = "=0.0.0" }
 
 [dev-dependencies]
 # A store of real zones a test's session is started in.
@@ -76,8 +86,6 @@ path = "src/run.rs"
 # The pure-Rust userland runtime: `_start`, the allocator, the syscalls, the
 # threads and the worker desk the files and fonts are served on.
 tairix-rt = { path = "../../../../../lib/rt", version = "=0.0.0" }
-# The app half of the window channel and the shared windowed-app shell.
-tairix-window = { path = "../../../../../lib/window", version = "=0.0.0" }
 # The bundle's own `Help/` tree, for the short `-h` surface.
 tairix-help = { path = "../../../../../lib/help", version = "=0.0.0", features = ["rt"] }
 # The sandbox's session channel and the worker role a session runs in.
@@ -91,7 +99,5 @@ tairix-procinfo = { path = "../../../../../lib/procinfo", version = "=0.0.0", fe
 # The font service a session's glyph requests are carried to, and the
 # families the desktop font's line box is read from.
 tairix-font = { path = "../../../../../lib/font", version = "=0.0.0" }
-# The queue each worker's jobs wait in.
-tairix-util = { path = "../../../../../lib/util", version = "=0.0.0" }
 # The sessions' HostFS servers, kept by session.
 tairix-collections = { path = "../../../../../lib/collections", version = "=0.0.0" }

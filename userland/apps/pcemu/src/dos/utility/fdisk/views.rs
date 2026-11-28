@@ -14,11 +14,10 @@ use alloc::vec::Vec;
 #[must_use]
 pub fn number(value: u16) -> [u8; 4] {
     let mut out = [b' '; 4];
-    let (mut rest, mut at) = (value, out.len());
-    while rest > 0 && at > 0 {
-        at -= 1;
-        out[at] = b'0' + u8::try_from(rest % 10).unwrap_or(0);
-        rest /= 10;
+    if value > 0 {
+        let digits = tairix_digits::decimal::significant(u64::from(value));
+        let at = out.len().saturating_sub(digits);
+        tairix_digits::decimal::fill(&mut out[at..], u64::from(value));
     }
     out
 }
@@ -33,7 +32,7 @@ pub fn share(value: u16) -> [u8; 4] {
 /// The digit naming disk `disk`, from 0, to the user.
 #[must_use]
 pub fn disk_digit(disk: usize) -> u8 {
-    b'1'.saturating_add(u8::try_from(disk).unwrap_or(0))
+    tairix_digits::decimal::digit(u8::try_from(disk).unwrap_or(0).saturating_add(1))
 }
 
 /// The first screen's head: the system's version, and the program's name.

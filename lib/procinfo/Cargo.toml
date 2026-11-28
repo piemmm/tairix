@@ -27,6 +27,8 @@ program = ["dep:tairix-rt"]
 # `lib/*` crate it depends only on other `lib/*` crates.
 tairix-abi = { path = "../abi", version = "=0.0.0" }
 
+# The hex digits an address's groups and a MAC's octets are spelt in.
+tairix-digits = { path = "../digits", version = "=0.0.0" }
 # The one path grammar a command line's name for a volume is read by
 # (`named`), so `unmount` and `label` resolve a name alike.
 tairix-path = { path = "../path", version = "=0.0.0" }

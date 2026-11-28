@@ -6,12 +6,14 @@
 
 use alloc::vec::Vec;
 
+use tairix_abi::field::UUID_LEN;
 use tairix_obey::args::substitute;
 use tairix_obey::expr::{evaluate, Answer};
 use tairix_obey::gstrans::{gstrans, Flags, Read, Reader};
 use tairix_obey::number::{read_unsigned, Reading};
 use tairix_obey::readargs::read_args;
 use tairix_riscos_arm::psr;
+use tairix_util::uuid;
 
 use crate::error::obey_error;
 use crate::error::Error;
@@ -109,63 +111,62 @@ const fn fixed(offset: u32) -> Option<Fixed> {
     })
 }
 
-/// `value`'s low `bytes` bytes, sign-extended when `signed`.
-const fn sized(value: u64, bytes: u32, signed: bool) -> i128 {
-    let bits = bytes * 8;
-    let mask = if bits >= 64 {
-        u64::MAX
+/// `value`'s low `bytes` bytes, sign-extended when `signed`, as whether it is
+/// negative and its magnitude: no bytes are zero, and more than eight are all
+/// eight.
+const fn sized(value: u64, bytes: u32, signed: bool) -> (bool, u64) {
+    let spare = 64u32.saturating_sub(bytes.saturating_mul(8));
+    let top = value.unbounded_shl(spare);
+    if signed {
+        let n = top.cast_signed().unbounded_shr(spare);
+        (n < 0, n.unsigned_abs())
     } else {
-        (1 << bits) - 1
-    };
-    let unsigned = value & mask;
-    if signed && bits < 128 && unsigned >> (bits - 1) & 1 != 0 {
-        unsigned as i128 - (1i128 << bits)
-    } else {
-        unsigned as i128
+        (false, top.unbounded_shr(spare))
     }
 }
 
-/// `n` in decimal, a space every three digits from the right when
-/// `separator` is one.
-fn decimal(n: i128, separator: Option<&[u8]>) -> Vec<u8> {
-    let mut digits = Vec::new();
-    let mut magnitude = n.unsigned_abs();
-    loop {
-        digits.push(b'0' + (magnitude % 10) as u8);
-        magnitude /= 10;
-        if magnitude == 0 {
-            break;
-        }
-    }
-    let mut out = Vec::new();
-    if n < 0 {
+/// A number in decimal, `-` before a negative one, with `separator`, when there
+/// is one, between each group of three digits from the right.
+fn decimal((negative, magnitude): (bool, u64), separator: Option<&[u8]>) -> Vec<u8> {
+    let mut buf = [0; 20];
+    let digits = tairix_util::fmt::format_u64(magnitude, &mut buf).as_bytes();
+    let separators = separator.map_or(0, |separator| (digits.len() - 1) / 3 * separator.len());
+    let mut out = Vec::with_capacity(usize::from(negative) + digits.len() + separators);
+    if negative {
         out.push(b'-');
     }
-    for (i, &digit) in digits.iter().enumerate().rev() {
-        out.push(digit);
+    for (i, &digit) in digits.iter().enumerate() {
         if let Some(separator) = separator {
-            if i % 3 == 0 && i != 0 {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
                 out.extend_from_slice(separator);
             }
         }
+        out.push(digit);
     }
     out
 }
 
+/// The digits a fixed file size pads its number to.
+const FIXED_SIZE_DIGITS: usize = 4;
+/// A fixed file size's width: its number, then its unit, as in " kbytes".
+const FIXED_SIZE_WIDTH: usize = FIXED_SIZE_DIGITS + b" kbytes".len();
+
 /// A file size as RISC OS writes one: divided by 1024, rounding halves up,
-/// until below 4096, with its unit; `fixed` pads it to eleven characters.
+/// until below 4096, with its unit; `fixed` pads it to
+/// [`FIXED_SIZE_WIDTH`] characters.
 fn file_size(bytes: u64, fixed: bool) -> Vec<u8> {
     let mut value = bytes;
     let mut unit = 0;
     while value >= 4096 && unit < 6 {
-        value = (value + 512) / 1024;
+        // Adding the half before dividing would carry out of the largest sizes.
+        value = (value >> 10) + (value >> 9 & 1);
         unit += 1;
     }
     let prefix = b" kMGTPE"[unit];
     let mut out = Vec::new();
-    let number = decimal(i128::from(value), None);
+    let number = decimal((false, value), None);
     if fixed {
-        out.resize(4usize.saturating_sub(number.len()), b' ');
+        out.resize(FIXED_SIZE_DIGITS.saturating_sub(number.len()), b' ');
         out.extend_from_slice(&number);
         out.push(b' ');
         out.push(prefix);
@@ -188,9 +189,9 @@ fn file_size(bytes: u64, fixed: bool) -> Vec<u8> {
 /// `bytes` as hex digits, the highest first, upper or lower case.
 fn hex(bytes: &[u8], digits: usize, upper: bool) -> Vec<u8> {
     let spell = if upper {
-        tairix_util::hex::upper_digit
+        tairix_digits::hex::upper_digit
     } else {
-        tairix_util::hex::digit
+        tairix_digits::hex::digit
     };
     (0..digits)
         .rev()
@@ -199,6 +200,35 @@ fn hex(bytes: &[u8], digits: usize, upper: bool) -> Vec<u8> {
             spell(byte >> (4 * (nibble % 2)))
         })
         .collect()
+}
+
+/// `bytes`, the highest first, each as `write` writes it, `separator` between
+/// them.
+fn separated(bytes: &[u8], separator: u8, write: impl Fn(&mut Vec<u8>, u8)) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, &byte) in bytes.iter().rev().enumerate() {
+        if i > 0 {
+            out.push(separator);
+        }
+        write(&mut out, byte);
+    }
+    out
+}
+
+/// The length `OS_ConvertVariform` reports in R2's 32 bits for `text`, its
+/// conversion of `size` bytes (nibbles for hex) as `kind` says, when only
+/// measuring: genuine RISC OS measures hex at two digits a nibble, the fixed
+/// file size and a UUID at their widths, and colon-separated hex at three
+/// digits a byte less one, whatever the bytes hold; anything else as its text.
+fn measured(kind: u32, size: u32, text: &[u8]) -> u32 {
+    match kind {
+        0 | 14 => size.wrapping_mul(2),
+        8 => len32(FIXED_SIZE_WIDTH),
+        // No bytes measure at -1, which genuine RISC OS reports as R2 = 0.
+        11 => size.wrapping_mul(3).wrapping_sub(1),
+        15 => len32(uuid::TEXT_LEN),
+        _ => len32(text.len()),
+    }
 }
 
 impl Os<'_> {
@@ -264,19 +294,19 @@ impl Os<'_> {
             padded.extend_from_slice(&text);
             padded
         };
-        let station_text = decimal(i128::from(station), None);
+        let station_text = decimal((false, u64::from(station)), None);
         if fixed {
             if net == 0 {
                 out.extend_from_slice(b"    ");
                 out.extend_from_slice(&pad(station_text, 3, b' '));
             } else {
-                out.extend_from_slice(&pad(decimal(i128::from(net), None), 3, b' '));
+                out.extend_from_slice(&pad(decimal((false, u64::from(net)), None), 3, b' '));
                 out.push(b'.');
                 out.extend_from_slice(&pad(station_text, 3, b'0'));
             }
         } else {
             if net != 0 {
-                out.extend_from_slice(&decimal(i128::from(net), None));
+                out.extend_from_slice(&decimal((false, u64::from(net)), None));
                 out.push(b'.');
             }
             out.extend_from_slice(&station_text);
@@ -286,20 +316,15 @@ impl Os<'_> {
 
     /// `OS_ConvertVariform`: R3 bytes (nibbles for hex) at R0 converted as
     /// R4 says; with R2 negative, only measured, which genuine RISC OS
-    /// always answers with "Buffer overflow": R2 the inverse of the length,
-    /// hex measured at two digits for each of R3's nibbles, and nothing
-    /// reported for a conversion it could not make.
+    /// always answers with "Buffer overflow": R2 the inverse of the
+    /// [`measured`] length, and nothing reported for a conversion it could
+    /// not make.
     fn variform(&mut self, regs: &mut Regs) -> Result<(), Fail> {
         let (size, kind) = (regs.r[3], regs.r[4]);
         let text = self.variform_text(regs.r[0], size, kind)?;
         if regs.r[2].cast_signed() < 0 {
             if let Ok(text) = &text {
-                let length = if matches!(kind, 0 | 14) {
-                    2 * size as usize
-                } else {
-                    text.len()
-                };
-                regs.r[2] = !len32(length);
+                regs.r[2] = !measured(kind, size, text);
             }
             return Err(self.buffer_overflow());
         }
@@ -310,13 +335,17 @@ impl Os<'_> {
     }
 
     /// What `OS_ConvertVariform` makes of `size` bytes (nibbles for hex) at
-    /// `at` converted as `kind` says, or the error refusing it.
+    /// `at` converted as `kind` says, or the error refusing it: no bytes
+    /// make no text, whatever `kind` asks.
     fn variform_text(
         &mut self,
         at: u32,
         size: u32,
         kind: u32,
     ) -> Result<Result<Vec<u8>, Error>, Fail> {
+        if size == 0 {
+            return Ok(Ok(Vec::new()));
+        }
         let bad_number = crate::error::BAD_NUMBER;
         let bytes_needed = match kind {
             0 | 14 => size.div_ceil(2),
@@ -360,39 +389,18 @@ impl Os<'_> {
             }
             8 => file_size(value, true),
             9 => file_size(value, false),
-            10 => {
-                let mut out = Vec::new();
-                for (i, &byte) in bytes.iter().rev().enumerate() {
-                    if i > 0 {
-                        out.push(b'.');
-                    }
-                    out.extend_from_slice(&decimal(i128::from(byte), None));
-                }
-                out
-            }
-            11 => {
-                let mut out = Vec::new();
-                for (i, &byte) in bytes.iter().rev().enumerate() {
-                    if i > 0 {
-                        out.push(b':');
-                    }
-                    out.extend_from_slice(&hex(&[byte], 2, true));
-                }
-                out
-            }
+            10 => separated(bytes, b'.', |out, byte| {
+                out.extend_from_slice(Decimal::of(i32::from(byte)).as_bytes());
+            }),
+            11 => separated(bytes, b':', |out, byte| {
+                out.extend_from_slice(&tairix_digits::hex::upper_digits(byte));
+            }),
             12 | 13 if !size.is_multiple_of(2) => return Ok(Err(bad_number)),
             12 | 13 => ipv6(bytes, kind == 13),
-            15 if size != 16 => return Ok(Err(bad_number)),
-            15 => {
-                let mut out = Vec::new();
-                for (i, &byte) in bytes.iter().enumerate() {
-                    if matches!(i, 4 | 6 | 8 | 10) {
-                        out.push(b'-');
-                    }
-                    out.extend_from_slice(&hex(&[byte], 2, false));
-                }
-                out
-            }
+            15 => match <&[u8; UUID_LEN]>::try_from(bytes) {
+                Ok(id) => uuid::spell(id).as_bytes().to_vec(),
+                Err(_) => return Ok(Err(bad_number)),
+            },
             _ => return Ok(Err(UNSUPPORTED)),
         }))
     }
@@ -784,9 +792,13 @@ fn ipv6(bytes: &[u8], shortest: bool) -> Vec<u8> {
         if i > 0 && !out.ends_with(b"::") {
             out.push(b':');
         }
-        let text = hex(&groups[i].to_le_bytes(), 4, false);
-        let start = text.iter().position(|&b| b != b'0').unwrap_or(3);
-        out.extend_from_slice(&text[start..]);
+        let group = u64::from(groups[i]);
+        let mut digits = [0; 4];
+        tairix_digits::hex::fill(&mut digits, group);
+        let leading_noughts = digits
+            .len()
+            .saturating_sub(tairix_digits::hex::significant(group));
+        out.extend_from_slice(&digits[leading_noughts..]);
         i += 1;
     }
     out

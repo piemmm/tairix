@@ -28,6 +28,8 @@ path = "src/run.rs"
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 # The sinks a session may play on, and the `audio:` targets naming them.
 tairix-audio = { path = "../../../lib/audio", version = "=0.0.0" }
+# The digit a meter's channel number is spelt by.
+tairix-digits = { path = "../../../lib/digits", version = "=0.0.0" }
 # The playback engine: the list decoded in the parser sandbox and played
 # gapless into one stream.
 tairix-player = { path = "../../../lib/player", version = "=0.0.0" }

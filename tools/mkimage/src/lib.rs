@@ -694,7 +694,10 @@ pub fn remove_stale_root_key(path: &std::path::Path) -> std::io::Result<bool> {
 /// Render a volume key as the 64-hex-digit key-file body.
 fn volume_key_to_hex(key: &VolumeKey) -> WipedBuf {
     let mut text = Vec::with_capacity(VOLUME_KEY_LEN * 2 + 1);
-    text.extend(key.iter().flat_map(|&byte| tairix_util::hex::digits(byte)));
+    text.extend(
+        key.iter()
+            .flat_map(|&byte| tairix_digits::hex::digits(byte)),
+    );
     text.push(b'\n');
     WipedBuf::new(text)
 }

@@ -12,6 +12,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# The digits the kernel's conversions, listings and variables are spelt in.
+tairix-digits = { path = "../../../../../lib/digits", version = "=0.0.0" }
 # The processor whose MMU the address space is built on.
 tairix-riscos-arm = { path = "../arm", version = "=0.0.0" }
 # The IEEE formats and elementary functions VFPSupport's functions compute.
@@ -28,7 +30,8 @@ tairix-obey = { path = "../../../../../lib/obey", version = "=0.0.0" }
 # FileSwitch's attribute bits.
 tairix-fsmeta = { path = "../../../../../lib/fsmeta", version = "=0.0.0" }
 # The one civil-calendar arithmetic, days from a date and back, the 64-bit
-# time it is read in, and the data file type TAIRiX's own files share.
+# time it is read in, the data file type TAIRiX's own files share, and the
+# binary-coded decimal the clock is read in.
 tairix-abi = { path = "../../../../../lib/abi", version = "=0.0.0" }
 # The TAIRiX locale's time zone, which the UK territory's zone is.
 tairix-tz = { path = "../../../../../lib/tz", version = "=0.0.0" }
@@ -41,7 +44,7 @@ tairix-vdu = { path = "../../../../../lib/vdu", version = "=0.0.0" }
 # Canonical composition, which composes a dead key's accent with the next
 # character.
 tairix-unicode = { path = "../../../../../lib/unicode", version = "=0.0.0" }
-# Fallible copies of the guest's bytes.
+# Numbers written out, and fallible copies of the guest's bytes.
 tairix-util = { path = "../../../../../lib/util", version = "=0.0.0" }
 # The memory pressure, the log and the hash key the session's caches are
 # made with.

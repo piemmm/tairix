@@ -36,6 +36,10 @@ o número que o RISC OS lhe dá. Select, Menu e Adjust são os botões principal
 secundário e do meio. Assim que um programa move o rato por si, um clique
 captura o rato para ele, e um único toque na tecla Meta liberta-o.
 
+Fechar todas as janelas deixa o TAIRiX Bridge na barra de ícones: um clique
+nele volta a abrir a janela da sessão partilhada, e Sair no seu menu termina
+todas as sessões e a aplicação.
+
 Definições escolhe a ordem dos botões, a memória que cada sessão pode tomar,
 se cada programa é isolado e como os ecrãs são ajustados. O processo de
 trabalho de uma sessão não detém qualquer autoridade: os ficheiros que lê e
@@ -49,6 +53,6 @@ com o motivo mostrado na janela da sessão.
 
 ## EXIT STATUS
 
-Zero depois de fechada a janela da última sessão. Diferente de zero quando o
-canal de janelas, a caixa de eventos ou a sessão do ambiente de trabalho foi
-recusado; o motivo é indicado no fluxo de erro padrão.
+Zero depois de se escolher Sair no seu menu da barra de ícones. Diferente de
+zero quando o canal de janelas, a caixa de eventos ou a sessão do ambiente de
+trabalho foi recusado; o motivo é indicado no fluxo de erro padrão.

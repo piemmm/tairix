@@ -9,7 +9,6 @@ use core::cell::RefCell;
 
 use tairix_abi::process::{DOCUMENT_ROLE_ARG, DOCUMENT_WRITABLE_ROLE_ARG, STDIN};
 use tairix_abi::window_ipc::{DocumentsRefusal, PickPurpose, WindowEvent};
-use tairix_abi::zone::ZoneName;
 use tairix_abi::Errno;
 use tairix_appdata::{
     collect_published, see_out_published, submit_published, Opening, Publication, PublishWorker,
@@ -20,16 +19,17 @@ use tairix_geometry::{Region, Scale};
 use tairix_input::InputEvent;
 use tairix_machines::window::{Sheet, SheetEvent, SheetWindow};
 use tairix_raster::Surface;
-use tairix_riscos_app::begin::{real_time, zone};
+use tairix_riscos_app::begin::real_time;
 use tairix_riscos_app::events::{LAUNCH_PLACED, SESSION_STARTED};
-use tairix_riscos_app::provenance::{placement, Asked as Placed, Placement, Volume};
+use tairix_riscos_app::provenance::{placement, Asked as Placed, Documents, Placement, Volume};
 use tairix_riscos_app::settings::{Edited, Form, Settings};
+use tairix_riscos_app::slot::{self, Asked as SlotAsked};
 use tairix_riscos_app::tasks::{Command, Kind};
 use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::relay::Side;
 use tairix_riscos_kernel::USA_COUNTRY;
 use tairix_riscos_session::host::{Host, Unstarted};
-use tairix_riscos_session::protocol::Begin;
+use tairix_riscos_session::protocol::{Begin, Zoned};
 use tairix_rt::sync::WorkerWake;
 use tairix_rt::work::{Worker, WorkerGuard};
 use tairix_rt::{File, LogSink};
@@ -43,6 +43,7 @@ use tairix_window::{
 
 use crate::files::{self, FileWorker, Handed, Start};
 use crate::fonts::{self, FontWorker};
+use crate::hostfs::{self, HostFs};
 use crate::session::{Around, Need, Session};
 
 /// The name this program states its own refusals under: its manifest's.
@@ -55,29 +56,26 @@ pub type Client = WindowClient<app::RtWindowTransport>;
 pub type SessionId = u64;
 
 /// Wait-set tokens: the workers', then each session's read and write pipes
-/// by its id.
+/// and its HostFS worker's wake by its id.
 const FILES_TOKEN: u64 = app::FIRST_APP_TOKEN;
 const FONTS_TOKEN: u64 = FILES_TOKEN + 1;
 const SETTINGS_TOKEN: u64 = FONTS_TOKEN + 1;
 const FIRST_SESSION_TOKEN: u64 = SETTINGS_TOKEN + 1;
 
-/// Session `id`'s read and write tokens.
-const fn session_tokens(id: SessionId) -> (u64, u64) {
-    let first = FIRST_SESSION_TOKEN + 2 * id;
-    (first, first + 1)
+/// Session `id`'s tokens.
+struct SessionTokens {
+    read: u64,
+    write: u64,
+    hostfs: u64,
 }
 
-/// Record `id` with `message` in the system log, best-effort.
-pub fn record(id: tairix_log::EventId, message: &str) {
-    tairix_log::log(
-        &LogSink,
-        &tairix_log::Event {
-            level: tairix_log::Level::Info,
-            id,
-            message,
-            fields: &[],
-        },
-    );
+const fn session_tokens(id: SessionId) -> SessionTokens {
+    let first = FIRST_SESSION_TOKEN + 3 * id;
+    SessionTokens {
+        read: first,
+        write: first + 1,
+        hostfs: first + 2,
+    }
 }
 
 /// What woke the loop.
@@ -165,26 +163,6 @@ impl Sheet for SettingsSheet {
     }
 }
 
-/// Where the documents folder's grant stands.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Documents {
-    /// It is asked for.
-    Asking,
-    /// It was granted: its volume.
-    Granted(Volume),
-    /// It was refused.
-    Refused,
-}
-
-impl Documents {
-    const fn volume(self) -> Option<Volume> {
-        match self {
-            Self::Granted(volume) => Some(volume),
-            Self::Asking | Self::Refused => None,
-        }
-    }
-}
-
 /// A pick under way in a session's window.
 #[derive(Clone, Copy)]
 struct Picking {
@@ -207,6 +185,10 @@ struct App {
     settings: Publication<Settings>,
     refusals: Vec<StoreRefusal>,
     sessions: Vec<Session>,
+    /// Each started session's HostFS worker, until its server is let go.
+    hostfs: OrderedMap<SessionId, HostFs>,
+    /// Files for a session to run that came before its HostFS started.
+    undelivered: Vec<(SessionId, Handed)>,
     next_id: SessionId,
     /// The shared session, where it runs.
     shared: Option<SessionId>,
@@ -214,8 +196,8 @@ struct App {
     /// Files to run that came before the documents folder's grant settled,
     /// which their placement depends on.
     unplaced: Vec<(Handed, Volume, bool)>,
-    /// The zone store, once read.
-    zone: Option<Vec<u8>>,
+    /// The zone store, once read and found sound.
+    zone: Option<Arc<Vec<u8>>>,
     font: DesktopFont,
     /// The settings, and the window they are owned by.
     sheet: Option<(u64, SheetWindow<SettingsSheet>)>,
@@ -223,9 +205,17 @@ struct App {
     quit: bool,
 }
 
+/// The time zones not had, for `why`: said, every session then keeping UTC.
+fn zones_unread(why: &str) {
+    app::report(
+        APP_NAME,
+        format_args!("the time zones could not be read ({why}): sessions keep UTC"),
+    );
+}
+
 /// Hand `job` to `worker`, its queue grown where full: false where there
 /// was no room even so.
-fn submit<S, J, D>(
+pub fn submit<S, J, D>(
     worker: &Worker<S, J, D, tairix_util::defer::JobQueue<J, D>>,
     job: J,
     grow: usize,
@@ -271,8 +261,8 @@ impl App {
     fn open_session(&mut self, kind: Kind) -> Option<SessionId> {
         let id = self.next_id;
         self.next_id += 1;
-        let (read, write) = session_tokens(id);
-        let members = SessionMembers::new(self.set, read, write);
+        let tokens = session_tokens(id);
+        let members = SessionMembers::new(self.set, tokens.read, tokens.write);
         let offers = !self.live().isolate_all && kind == Kind::Shared;
         let (mut around, sessions) = self.around(tairix_rt::clock_get());
         match Session::open(&mut around, (id, kind), offers, members) {
@@ -305,6 +295,7 @@ impl App {
             own,
             handed,
             setting: self.live().ceiling_bytes(),
+            zone: self.desktop.info().zone(),
         });
         if !submit(&self.files, job, files::JOBS) {
             if let Some(session) = self.session_mut(id) {
@@ -366,7 +357,7 @@ impl App {
     /// `handed`, on `volume`, run where its provenance places it, once the
     /// documents folder's grant has settled.
     fn place(&mut self, handed: Handed, volume: Volume, shared: bool) {
-        if self.documents == Documents::Asking {
+        if self.documents.unsettled() {
             if self.unplaced.try_reserve(1).is_ok() {
                 self.unplaced.push((handed, volume, shared));
             } else {
@@ -384,7 +375,8 @@ impl App {
             Placed::ByProvenance
         };
         let placed = placement(volume, self.documents.volume(), asked, live.isolate_all);
-        record(
+        tairix_log::info(
+            &LogSink,
             LAUNCH_PLACED,
             match placed {
                 Placement::Shared => "TAIRiX Bridge: a program runs in the shared session",
@@ -392,22 +384,45 @@ impl App {
             },
         );
         match (placed, self.shared) {
-            (Placement::Shared, Some(session)) => {
-                let job = files::Job::Deliver {
-                    session,
-                    handed: Some(handed),
-                };
-                if !submit(&self.files, job, files::JOBS) {
-                    app::report(
-                        APP_NAME,
-                        "a file to run was let go: there was no room to hand it over",
-                    );
-                }
-            }
+            (Placement::Shared, Some(session)) => self.deliver(session, handed),
             _ => {
                 if let Some(id) = self.open_session(Kind::Isolated) {
                     self.start(id, false, Some(handed));
                 }
+            }
+        }
+    }
+
+    /// `handed` delivered on `session`'s `Transfer` by its HostFS worker, or
+    /// kept for the worker until the session has started.
+    fn deliver(&mut self, session: SessionId, handed: Handed) {
+        let let_go = match self.hostfs.get(&session) {
+            Some(hostfs) => !hostfs.submit(hostfs::Job::Deliver {
+                handed: Some(handed),
+            }),
+            None if self.undelivered.try_reserve(1).is_ok() => {
+                self.undelivered.push((session, handed));
+                false
+            }
+            None => true,
+        };
+        if let_go {
+            app::report(
+                APP_NAME,
+                "a file to run was let go: there was no room to hand it over",
+            );
+        }
+    }
+
+    /// The files kept for `session`, in order, each taken out for `each`.
+    fn take_kept(&mut self, session: SessionId, mut each: impl FnMut(&mut Self, Handed)) {
+        let mut at = 0;
+        while let Some(id) = self.undelivered.get(at).map(|(id, _)| *id) {
+            if id == session {
+                let (_, handed) = self.undelivered.remove(at);
+                each(self, handed);
+            } else {
+                at += 1;
             }
         }
     }
@@ -418,29 +433,36 @@ impl App {
             return;
         };
         self.shared = Some(id);
+        self.documents = Documents::Asking;
         let window = self.session_mut(id).map(|session| session.window_id());
         let asked = window.map(|window| self.client.request_documents_folder(window));
         if !matches!(asked, Some(Ok(()))) {
-            self.documents_refused(id, "it could not be asked for");
+            self.documents_refused("it could not be asked for");
         }
     }
 
-    fn documents_refused(&mut self, id: SessionId, why: &str) {
-        if let Some(session) = self.session_mut(id) {
-            session.note(alloc::format!(
-                "The RISC OS folder in Documents was not granted: {why}. The session runs without its own disc."
-            ));
+    /// The documents folder refused, or not taken, for `why`: the shared
+    /// session started without its own disc, once.
+    fn documents_refused(&mut self, why: &str) {
+        if !self.documents.refuse() {
+            return;
         }
-        // Started first, so a file waiting for the shared session is handed
-        // to a session that has its files.
-        self.start(id, false, None);
-        self.documents_settled(Documents::Refused);
+        if let Some(id) = self.shared {
+            if let Some(session) = self.session_mut(id) {
+                session.note(alloc::format!(
+                    "The RISC OS folder in Documents was not granted: {why}. The session runs without its own disc."
+                ));
+            }
+            // Started first, so a file waiting for the shared session is
+            // handed to a session that has its files.
+            self.start(id, false, None);
+        }
+        self.place_unplaced();
     }
 
-    /// The documents folder's grant settled as `documents`: the files that
-    /// waited for it placed.
-    fn documents_settled(&mut self, documents: Documents) {
-        self.documents = documents;
+    /// The files that waited for the documents folder's grant to settle,
+    /// placed.
+    fn place_unplaced(&mut self) {
         for (handed, volume, shared) in core::mem::take(&mut self.unplaced) {
             self.place(handed, volume, shared);
         }
@@ -449,18 +471,24 @@ impl App {
     /// The zone store asked for: a blocking request, made at bring-up while
     /// no frame is owed.
     fn ask_zone(&mut self) {
-        let (Ok(handle), Some(grantor)) = (self.client.zone_store(), self.client.session()) else {
-            return;
+        let asked = match (self.client.zone_store(), self.client.session()) {
+            (Ok(handle), Some(grantor)) => {
+                if submit(
+                    &self.files,
+                    files::Job::Zone { handle, grantor },
+                    files::JOBS,
+                ) {
+                    Ok(())
+                } else {
+                    drop(File::from_delegation_by(handle, grantor));
+                    Err(String::from("there was no room to read them"))
+                }
+            }
+            (Err(err), _) => Err(alloc::format!("the desktop refused them ({err})")),
+            (Ok(_), None) => Err(String::from("the desktop named no session")),
         };
-        if !submit(
-            &self.files,
-            files::Job::Zone { handle, grantor },
-            files::JOBS,
-        ) {
-            app::report(
-                APP_NAME,
-                "the time zones could not be read: there was no room",
-            );
+        if let Err(why) = asked {
+            zones_unread(&why);
         }
     }
 
@@ -475,8 +503,25 @@ impl App {
         }
     }
 
+    /// Each HostFS wake drained whose token fired: before what landed is
+    /// collected, so a nudge for an answer landing in between is never lost.
+    fn drain_fired(&self, tokens: &[u64]) {
+        for hostfs in self.hostfs.values() {
+            if tokens.contains(&hostfs.token()) {
+                hostfs.drain();
+            }
+        }
+    }
+
     /// What the workers finished.
     fn collect(&mut self) {
+        let mut served = Vec::new();
+        for (&id, hostfs) in &self.hostfs {
+            hostfs.collect(|done| served.push((id, done)));
+        }
+        for (id, done) in served {
+            self.landed_hostfs(id, done);
+        }
         let mut landed = Vec::new();
         self.files.collect_landed(|done| landed.push(done));
         for done in landed {
@@ -508,30 +553,40 @@ impl App {
         }
     }
 
-    fn landed_file(&mut self, done: files::Done) {
+    fn landed_hostfs(&mut self, id: SessionId, done: hostfs::Done) {
         match done {
-            files::Done::Documents(Ok(volume)) => {
-                if let Some(id) = self.shared {
-                    self.start(id, true, None);
-                }
-                self.documents_settled(Documents::Granted(volume));
-            }
-            files::Done::Documents(Err(why)) => {
-                if let Some(id) = self.shared {
-                    self.documents_refused(id, &why);
-                }
-            }
-            files::Done::Zone(store) => self.zone = store,
-            files::Done::Started { session, started } => self.started(session, started),
-            files::Done::Relayed {
-                session,
-                serial,
-                reply,
-            } => {
-                if let Some(session) = self.session_mut(session) {
+            hostfs::Done::Relayed { serial, reply } => {
+                if let Some(session) = self.session_mut(id) {
                     session.answer(serial, reply.as_deref());
                 }
             }
+            hostfs::Done::Delivered(line) => match (self.session_mut(id), line) {
+                (Some(session), Ok(line)) => session.launch(line),
+                (Some(session), Err(why)) => {
+                    session.note(alloc::format!("A file could not be run: {why}."));
+                }
+                (None, _) => {}
+            },
+            hostfs::Done::Ended => {
+                self.hostfs.remove(&id);
+            }
+        }
+    }
+
+    fn landed_file(&mut self, done: files::Done) {
+        match done {
+            files::Done::Documents(Ok(volume)) => {
+                if self.documents.taken(volume) {
+                    if let Some(id) = self.shared {
+                        self.start(id, true, None);
+                    }
+                    self.place_unplaced();
+                }
+            }
+            files::Done::Documents(Err(why)) => self.documents_refused(&why),
+            files::Done::Zone(Ok(store)) => self.zone = Some(store),
+            files::Done::Zone(Err(why)) => zones_unread(&why),
+            files::Done::Started { session, started } => self.started(session, started),
             files::Done::Taken { taken, shared } => match taken {
                 Ok((handed, volume)) => self.place(handed, volume, shared),
                 Err(why) => app::report(
@@ -539,14 +594,6 @@ impl App {
                     alloc::format!("a file to run could not be taken: {why}"),
                 ),
             },
-            files::Done::Delivered { session, line } => match (self.session_mut(session), line) {
-                (Some(session), Ok(line)) => session.launch(line),
-                (Some(session), Err(why)) => {
-                    session.note(alloc::format!("A file could not be run: {why}."));
-                }
-                (None, _) => {}
-            },
-            files::Done::LetGo => {}
         }
     }
 
@@ -554,14 +601,24 @@ impl App {
         let started = match started {
             Ok(started) => started,
             Err(why) => {
-                if let Some(session) = self.session_mut(id) {
-                    session.refused(&why);
-                }
+                self.unstarted(id, &why);
                 return;
             }
         };
-        let name = self.desktop.info().zone();
-        let zoned = zone(self.zone.as_deref(), name.as_ref().map(ZoneName::as_str));
+        let Some(hostfs) = HostFs::start(started.server, self.set, session_tokens(id).hostfs)
+        else {
+            self.unstarted(id, "there was no memory for its files");
+            return;
+        };
+        if self.hostfs.try_insert(id, hostfs).is_err() {
+            self.unstarted(id, "there was no memory for its files");
+            return;
+        }
+        let zoned = started
+            .zone
+            .as_deref()
+            .zip(self.zone.as_deref())
+            .map(|(name, store)| Zoned { store, name });
         let wall = tairix_rt::wall_time().map(|reading| reading.time());
         let begin = Begin {
             ram_pages: started.plan.guest.pages(),
@@ -575,23 +632,26 @@ impl App {
         };
         let host = Host::start(started.channel, LogSink, &begin);
         let plan = started.plan;
-        let Some(session) = self.session_mut(id) else {
-            return;
-        };
         match host {
             Ok(host) => {
+                let Some(session) = self.session_mut(id) else {
+                    self.end_hostfs(id);
+                    return;
+                };
                 session.started(alloc::boxed::Box::new(host), &plan, started.line);
                 let kind = match session.kind() {
                     Kind::Shared => "the shared",
                     Kind::Isolated => "an isolated",
                 };
-                record(
+                tairix_log::info(
+                    &LogSink,
                     SESSION_STARTED,
                     &alloc::format!(
                         "TAIRiX Bridge: {kind} session started, its guest {} MiB",
                         plan.guest.bytes() >> 20
                     ),
                 );
+                self.take_kept(id, |app, handed| app.deliver(id, handed));
             }
             Err(unstarted) => {
                 let why = match unstarted {
@@ -599,15 +659,85 @@ impl App {
                     Unstarted::Share => "its worker was handed no screen memory",
                     Unstarted::NoMemory => "there was no memory for it",
                 };
-                session.refused(why);
+                self.end_hostfs(id);
+                self.unstarted(id, why);
             }
         }
     }
 
-    /// What the settings writer answered.
+    /// Session `id` did not start, for `why`: said in its window, with each
+    /// file kept for it.
+    fn unstarted(&mut self, id: SessionId, why: &str) {
+        if let Some(session) = self.session_mut(id) {
+            session.refused(why);
+        }
+        self.take_kept(id, |app, handed| {
+            if let Some(session) = app.session_mut(id) {
+                session.note(alloc::format!(
+                    "{} could not be run: its session did not start.",
+                    handed.name
+                ));
+            }
+        });
+    }
+
+    /// Session `id`'s HostFS worker asked to let its server go, after what it
+    /// was asked before; let go of now where it has no room to ask.
+    fn end_hostfs(&mut self, id: SessionId) {
+        let asked = self
+            .hostfs
+            .get(&id)
+            .is_some_and(|hostfs| hostfs.submit(hostfs::Job::End));
+        if !asked {
+            self.hostfs.remove(&id);
+        }
+    }
+
+    /// What the settings writer answered: a refusal said, in the settings'
+    /// window while it is open, and what the store put back shown.
     fn settings_landed(&mut self) {
+        let owner = self.sheet.as_ref().map(|(owner, _)| *owner);
         for refusal in self.refusals.drain(..) {
-            app::report(APP_NAME, refusal);
+            match owner {
+                Some(owner) => {
+                    let detail = alloc::format!("{refusal}");
+                    app::refuse(
+                        &mut self.client,
+                        (APP_NAME, self.endpoint),
+                        Some(owner),
+                        "A setting was not kept",
+                        &detail,
+                    );
+                }
+                None => app::report(APP_NAME, refusal),
+            }
+        }
+        self.show_live();
+    }
+
+    /// What the settings in force changed since they were last shown,
+    /// applied to every session and screen and the open form, so nothing
+    /// shows a value the store does not hold.
+    fn show_live(&mut self) {
+        let effects = self
+            .settings
+            .take_pending(|shown, live| live.effects(shown));
+        if let Some(isolate_all) = effects.isolate_all {
+            for session in &mut self.sessions {
+                session.offer_shared(!isolate_all && session.kind() == Kind::Shared);
+            }
+        }
+        if let Some(scaling) = effects.scaling {
+            for session in &mut self.sessions {
+                session.scale(scaling);
+            }
+        }
+        let live = self.live();
+        let looks = (self.desktop.scale(), self.themes.active());
+        if let Some((_, sheet)) = self.sheet.as_mut() {
+            if *sheet.sheet().0.settings() != live {
+                sheet.change(looks, |sheet, damage| sheet.0.restate(live, looks, damage));
+            }
         }
     }
 
@@ -616,17 +746,7 @@ impl App {
     fn edited(&mut self, now: Settings, settled: bool) {
         let was = self.live();
         self.settings.edit(&was, &now);
-        if was.isolate_all != now.isolate_all {
-            for session in &mut self.sessions {
-                let offers = !now.isolate_all && session.kind() == Kind::Shared;
-                session.offer_shared(offers);
-            }
-        }
-        if was.scaling != now.scaling {
-            for session in &mut self.sessions {
-                session.scale(now.scaling);
-            }
-        }
+        self.show_live();
         if settled {
             let job = self.settings.settle();
             if submit_published(&*self.writer, &mut self.settings, job, &mut self.refusals) {
@@ -719,15 +839,10 @@ impl App {
     /// One relay a session asked for, carried by the worker it is for.
     fn relay(&mut self, id: SessionId, side: Side, serial: u32, request: Vec<u8>) {
         let taken = match side {
-            Side::Files => submit(
-                &self.files,
-                files::Job::Relay {
-                    session: id,
-                    serial,
-                    request,
-                },
-                files::JOBS,
-            ),
+            Side::Files => self
+                .hostfs
+                .get(&id)
+                .is_some_and(|hostfs| hostfs.submit(hostfs::Job::Relay { serial, request })),
             Side::Fonts => submit(
                 &self.fonts,
                 fonts::Job::Relay {
@@ -787,7 +902,7 @@ impl App {
     }
 
     /// Session `at` let go: its worker ended, its windows and settings
-    /// closed, its files let go; the application ends with its last session.
+    /// closed, its files let go. The application stays on the icon bar.
     fn let_go(&mut self, at: usize) {
         let session = self.sessions.remove(at);
         if self
@@ -800,17 +915,23 @@ impl App {
         let id = session.id();
         session.close(&mut self.client);
         self.files_let_go(id);
-        self.quit = self.sessions.is_empty();
+    }
+
+    /// *Quit* from the icon bar: every session ended and its windows closed.
+    fn quit_all(&mut self) {
+        self.close_sheet();
+        while let Some(session) = self.sessions.pop() {
+            let id = session.id();
+            session.close(&mut self.client);
+            self.files_let_go(id);
+        }
+        self.quit = true;
     }
 
     /// Session `id`'s files let go, and it the shared session no longer.
     fn files_let_go(&mut self, id: SessionId) {
-        if !submit(&self.files, files::Job::Ended { session: id }, files::JOBS) {
-            app::report(
-                APP_NAME,
-                "a session's files stay open: there was no room to let them go",
-            );
-        }
+        self.end_hostfs(id);
+        self.undelivered.retain(|(kept, _)| *kept != id);
         if self.shared == Some(id) {
             self.shared = None;
         }
@@ -819,6 +940,14 @@ impl App {
     /// An event the application answers itself rather than a session's
     /// window: whether `event` was one.
     fn app_event(&mut self, event: &WindowEvent) -> bool {
+        if let Some(asked) = slot::asked(event) {
+            match asked {
+                SlotAsked::Open if self.shared.is_none() => self.open_shared(),
+                SlotAsked::Open => {}
+                SlotAsked::Quit => self.quit_all(),
+            }
+            return true;
+        }
         match *event {
             WindowEvent::OpenRequested => {
                 if let Err(err) = self.client.ask_open_targets() {
@@ -829,11 +958,11 @@ impl App {
                 }
             }
             WindowEvent::DocumentsFolder { handle, .. } => {
-                if !submit(&self.files, files::Job::Documents { handle }, files::JOBS) {
+                if !self.documents.grant() {
                     drop(tairix_rt::Dir::from_delegation(handle));
-                    if let Some(id) = self.shared {
-                        self.documents_refused(id, "there was no room to take it");
-                    }
+                } else if !submit(&self.files, files::Job::Documents { handle }, files::JOBS) {
+                    drop(tairix_rt::Dir::from_delegation(handle));
+                    self.documents_refused("there was no room to take it");
                 }
             }
             WindowEvent::DocumentsFolderRefused { refusal, .. } => {
@@ -842,9 +971,7 @@ impl App {
                     DocumentsRefusal::NotAFolder => "it is not a folder",
                     DocumentsRefusal::Unavailable => "it is unavailable",
                 };
-                if let Some(id) = self.shared {
-                    self.documents_refused(id, why);
-                }
+                self.documents_refused(why);
             }
             WindowEvent::FilePicked {
                 window_id,
@@ -899,16 +1026,15 @@ impl App {
         if self.app_event(event) {
             return;
         }
-        let Some(window) = window else {
-            return;
-        };
         let mut needs = Vec::new();
         let mut owner = None;
         {
             let (mut around, sessions) = self.around(now);
-            if let Some(session) = sessions.iter_mut().find(|session| session.owns(window)) {
-                owner = Some(session.id());
-                session.event(&mut around, event, &mut needs);
+            for session in sessions.iter_mut() {
+                if session.event(&mut around, event, &mut needs) {
+                    owner = Some(session.id());
+                    break;
+                }
             }
         }
         if let Some(id) = owner {
@@ -1010,10 +1136,8 @@ impl App {
                 );
             }
             PostedRequest::DocumentsFolder => {
-                if let Some(id) = self.shared {
-                    let why = alloc::format!("the desktop refused it ({})", refused.errno);
-                    self.documents_refused(id, &why);
-                }
+                let why = alloc::format!("the desktop refused it ({})", refused.errno);
+                self.documents_refused(&why);
             }
             PostedRequest::Create => {
                 if let Some(at) = self
@@ -1067,9 +1191,9 @@ impl App {
     /// The pipes that fired served.
     fn serve_tokens(&mut self, tokens: &[u64]) {
         for session in &mut self.sessions {
-            let (read, write) = session_tokens(session.id());
-            let fired_read = tokens.contains(&read);
-            let fired_write = tokens.contains(&write);
+            let ours = session_tokens(session.id());
+            let fired_read = tokens.contains(&ours.read);
+            let fired_write = tokens.contains(&ours.write);
             if fired_read || fired_write {
                 session.fired(fired_read, fired_write);
             }
@@ -1114,6 +1238,10 @@ pub fn run() -> i32 {
         Err(err) => return app::fail(APP_NAME, err.code(), err),
     };
     let (endpoint, set) = (binding.endpoint(), binding.set());
+    // A refusal is an answer: the windows still reach the application.
+    if let Err(refused) = tairix_window::declare_app_bar(&mut client, slot::declaration(endpoint)) {
+        app::report(APP_NAME, format_args!("{refused}"));
+    }
     let no_worker = || app::fail(APP_NAME, app::EXIT_NO_WINDOW, "no memory for the workers");
     let Ok(files) = FileWorker::queued(
         files::serve,
@@ -1125,7 +1253,8 @@ pub fn run() -> i32 {
     };
     let files = Arc::new(files);
     app::start_worker(APP_NAME, &files, set, FILES_TOKEN, "files");
-    let Ok(fonts) = FontWorker::queued(fonts::serve, (), WorkerWake::create(), fonts::JOBS) else {
+    let Ok(fonts) = FontWorker::queued(fonts::serve, Vec::new(), WorkerWake::create(), fonts::JOBS)
+    else {
         return no_worker();
     };
     let fonts = Arc::new(fonts);
@@ -1159,6 +1288,8 @@ pub fn run() -> i32 {
         settings: Publication::new(settings),
         refusals,
         sessions: Vec::new(),
+        hostfs: OrderedMap::new(),
+        undelivered: Vec::new(),
         next_id: 0,
         shared: None,
         documents: Documents::Asking,
@@ -1204,6 +1335,7 @@ fn serve(
     loop {
         let now = tairix_rt::clock_get();
         let fired = core::mem::take(&mut *woke.borrow_mut());
+        app.drain_fired(&fired.tokens);
         app.collect();
         app.serve_tokens(&fired.tokens);
         if fired.desktop {

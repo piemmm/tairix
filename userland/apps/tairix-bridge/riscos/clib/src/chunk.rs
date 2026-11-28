@@ -260,33 +260,22 @@ const FRAME_STORES: u32 = 2;
 /// the frame-storing instructions. The version is the library's RISC OS
 /// 5.30 answers to.
 pub(crate) const VERSION_AT: u32 = STATICS + 4 * FRAME_STORES;
-const VERSION: [u8; VERSION_LEN] = version_text();
 const VERSION_PREFIX: &[u8] = b"TAIRiX Bridge SharedCLibrary vsn ";
 const VERSION_SUFFIX: &[u8] = b"/32\n\0";
 const VERSION_LEN: usize = VERSION_PREFIX.len() + 3 + VERSION_SUFFIX.len();
+const VERSION_NUMBER: u16 = tairix_riscos_kernel::module::inventory::SHARED_C_LIBRARY_ROM.version;
+const _: () = assert!(
+    100 <= VERSION_NUMBER && VERSION_NUMBER < 1000,
+    "a version of three digits"
+);
 
 /// The version string, its three digits the module's inventory row's.
-#[expect(clippy::cast_possible_truncation, reason = "a decimal digit")]
-const fn version_text() -> [u8; VERSION_LEN] {
-    let version = tairix_riscos_kernel::module::inventory::SHARED_C_LIBRARY_ROM.version;
-    assert!(
-        100 <= version && version < 1000,
-        "a version of three digits"
-    );
-    let digits = [version / 100, version / 10 % 10, version % 10];
+fn version_text() -> [u8; VERSION_LEN] {
     let mut text = [0; VERSION_LEN];
-    let mut at = 0;
-    while at < VERSION_LEN {
-        let prefixed = VERSION_PREFIX.len();
-        text[at] = if at < prefixed {
-            VERSION_PREFIX[at]
-        } else if at < prefixed + 3 {
-            b'0' + digits[at - prefixed] as u8
-        } else {
-            VERSION_SUFFIX[at - prefixed - 3]
-        };
-        at += 1;
-    }
+    let digits_at = VERSION_PREFIX.len();
+    text[..digits_at].copy_from_slice(VERSION_PREFIX);
+    tairix_digits::decimal::fill(&mut text[digits_at..digits_at + 3], VERSION_NUMBER.into());
+    text[digits_at + 3..].copy_from_slice(VERSION_SUFFIX);
     text
 }
 
@@ -298,7 +287,7 @@ pub(crate) fn emit(_first_routine: i32) -> Result<Vec<u32>, MemoryError> {
     let mut words = Vec::new();
     let template = STATICS as usize / 4;
     let stores = FRAME_STORES as usize;
-    let version = VERSION.len().div_ceil(4);
+    let version = VERSION_LEN.div_ceil(4);
     words.try_reserve_exact(template + stores + version)?;
     words.resize(template, 0);
     let store = instruction(Op::Block {
@@ -310,7 +299,7 @@ pub(crate) fn emit(_first_routine: i32) -> Result<Vec<u32>, MemoryError> {
         list: RegList(0b1101_1000_0000_0000),
     })?;
     words.resize(template + stores, store);
-    words.extend(VERSION.chunks(4).map(|bytes| {
+    words.extend(version_text().chunks(4).map(|bytes| {
         let mut word = [0; 4];
         word[..bytes.len()].copy_from_slice(bytes);
         u32::from_le_bytes(word)

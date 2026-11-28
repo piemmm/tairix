@@ -177,8 +177,26 @@ fn a_form_opens_on_what_was_chosen() {
 }
 
 #[test]
-fn sizes_are_named_in_the_larger_unit_they_fill() {
-    assert_eq!(size(64), "64 MB");
-    assert_eq!(size(1024), "1 GB");
-    assert_eq!(size(4096), "4 GB");
+fn sizes_are_named_in_binary_units_as_the_task_window_names_them() {
+    assert_eq!(size(1024), format_bytes(1 << 30));
+    assert!(size(64).ends_with("MiB") && size(4096).ends_with("GiB"));
+}
+
+#[test]
+fn a_revert_undoes_what_the_edit_applied() {
+    let edited = Settings {
+        isolate_all: true,
+        scaling: Scaling::Smooth,
+        ..Settings::default()
+    };
+    let kept = Settings::default();
+    assert_eq!(
+        kept.effects(&edited),
+        Effects {
+            isolate_all: Some(false),
+            scaling: Some(Scaling::Sharp),
+        },
+        "the store's refusal puts the offer and the scaling back"
+    );
+    assert_eq!(kept.effects(&kept), Effects::default());
 }

@@ -228,10 +228,12 @@ fn header(os: &mut Os<'_>, disc: &[u8], boot: u8) -> Result<(), Fail> {
             .map(|which| directories.get(which).map(|s| s.path.clone()))
     })?;
     let shown = |set: &Option<Vec<u8>>| set.clone().unwrap_or_else(|| UNSET.to_vec());
+    let mut option = [0; 2];
+    tairix_digits::decimal::fill(&mut option, boot.into());
     let mut line = Vec::new();
     pad(&mut line, disc, 20);
     line.extend_from_slice(b"Option ");
-    line.extend_from_slice(&two_digits(boot));
+    line.extend_from_slice(&option);
     line.extend_from_slice(b" (");
     line.extend_from_slice(BOOT[usize::from(boot & 3)]);
     line.push(b')');
@@ -247,11 +249,6 @@ fn header(os: &mut Os<'_>, disc: &[u8], boot: u8) -> Result<(), Fail> {
     line.extend_from_slice(&shown(&user_root));
     os.write_line(&line)?;
     os.write_line(b"")
-}
-
-/// `value`'s two decimal digits.
-const fn two_digits(value: u8) -> [u8; 2] {
-    [b'0' + (value / 10) % 10, b'0' + value % 10]
 }
 
 /// `text` onto `line`, padded with spaces to `width`.
@@ -398,10 +395,8 @@ pub(crate) fn announce(os: &mut Os<'_>, number: u8, leaf: &[u8], info: &Info) ->
 
 /// `value`'s decimal digits onto `out`.
 pub(crate) fn decimal(out: &mut Vec<u8>, value: u32) {
-    if value >= 10 {
-        decimal(out, value / 10);
-    }
-    out.push(b'0' + (value % 10) as u8);
+    let mut digits = [0; 20];
+    out.extend_from_slice(tairix_util::fmt::format_u64(value.into(), &mut digits).as_bytes());
 }
 
 /// An object's date-stamp as text: `Sys$DateFormat`'s, or to the

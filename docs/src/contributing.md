@@ -27,10 +27,11 @@ rules, it points to them.
 
 ## How long `cargo xtask ci` takes, and how to run it under a tool cap
 
-Budget **about 53 minutes** on a warm `target/` and a two-dozen-core host —
-the sum of the stage costs below — and substantially longer on a cold one,
-where `-Z build-std` recompiles `core`/`alloc` per target and every image
-profile links from scratch.
+Budget **about two hours** on a two-dozen-core host from a cold `target/` —
+the sum of the stage costs below — which is where the gate and CI both start,
+each cleaning first: `-Z build-std` recompiles `core`/`alloc` per target and
+every image profile links from scratch. The CI runner takes about twice as
+long, which the `ci` job's cap in `.github/workflows/ci.yml` is sized to.
 
 Every stage reports its own wall clock. `grep 'stage:' ci.log` gives the
 per-stage totals the pipeline is ordered by; `grep 'done in' ci.log` gives the
@@ -41,22 +42,22 @@ produced, which names the test it was in, and a command or check that fails
 says why on the line before its closing `FAILED in`. A step a terminating
 signal cut off, which the run passes on to every child as it ends, closes with
 `INTERRUPTED by SIGTERM in` (or the signal taken) instead, so a stopped run's
-log never reads as a test that failed. A measured warm run:
+log never reads as a test that failed. A measured cold run:
 
 | Stage | Cost | Shape |
 | --- | --- | --- |
-| `fmt --check` | 4 s | sequential, streams live |
-| static gates (`deps-check`, `cfg-check`, `board-check`, `event-ids`, `driver-exits`, `charter-cite`, `source-text`, `spec-review`, `ignore-check`, `static-mut-check`, `help-lint`, `devids`, `unicode`, `spirv`, `shaders`, `c-header`, `font-atlas`, `icons`, `abi-check`, `model-check`, …) | 1 s makespan | concurrent group |
+| `fmt --check` | 15 s | sequential, streams live |
+| static gates (`deps-check`, `cfg-check`, `board-check`, `event-ids`, `driver-exits`, `charter-cite`, `source-text`, `spec-review`, `ignore-check`, `static-mut-check`, `help-lint`, `devids`, `unicode`, `spirv`, `shaders`, `c-header`, `font-atlas`, `icons`, `abi-check`, `model-check`, …) | 4 s makespan | concurrent group |
 | `deny` | 1 s | sequential; reads `Cargo.lock`, compiles nothing |
-| `proptest --once` | 3 s | one iteration, logged seed |
-| `crypto-constant-time` | 5 s | `lib/crypto` re-run under release |
-| `fuzz --once` | 10 s | one iteration per harness, logged seed |
-| `loom` (the interleaving oracle over the protocols `commands/loom.rs` enrols) | 48 s | one process per crate, concurrent |
-| `docs-check` (rustdoc + mdBook + link check) | 68 s | sequential |
-| `image` gate | 193 s over 319 spawns | sequential |
-| `clippy` host + 2 feature-lane + 17 target passes | 330 s | sequential |
-| `test --qemu --wasm` (host matrix + doctests + the QEMU guests + the wasm32 verticals + the fixture cross-compiles) | 711 s, measured with 226 guests, 6 wasm32 verticals and 3 fixture cross-compiles | guests concurrent, `nproc/3` weighted budget |
-| `miri` (the UB oracle over the hand-written `unsafe` cores, the userland runtime, its C stubs and the driver host, the three paging ports, `kernel/mem`, `kernel/core`, the MLFQ run queue, the DMA translation unit families, `lib/virtio` with the drivers that drive its rings, and the GENET frame carve) | 1836 s | one process per crate, concurrent; `lib/collections`'s, `kernel/core`'s, `lib/spirv`'s, `lib/wgsl`'s and `lib/gpu`'s libraries and `lib/wgsl`'s run tests, `kernel/mem`, `lib/abi`, `lib/rt`, the aarch64 and x86_64 ports, the DMA translation API and its RISC-V, AMD-Vi and virtio-iommu families, the virtio-gpu driver's library and GENET dealt across the host's cores, at most 64 tests a shard |
+| `proptest --once` | 46 s | one iteration, logged seed |
+| `crypto-constant-time` | 14 s | `lib/crypto` re-run under release |
+| `fuzz --once` | 296 s | one iteration per harness, logged seed |
+| `loom` (the interleaving oracle over the protocols `commands/loom.rs` enrols) | 112 s | one process per crate, concurrent |
+| `docs-check` (rustdoc + mdBook + link check) | 45 s | sequential |
+| `image` gate | 1041 s | sequential |
+| `clippy` host + 2 feature-lane + 17 target passes | 375 s | sequential |
+| `test --qemu --wasm` (host matrix + doctests + the QEMU guests + the wasm32 verticals + the fixture cross-compiles) | 2636 s, its host test targets and guests built first | guests concurrent, `nproc/3` weighted budget |
+| `miri` (the UB oracle over the hand-written `unsafe` cores, the userland runtime, its C stubs and the driver host, the three paging ports, `kernel/mem`, `kernel/core`, the MLFQ run queue, the DMA translation unit families, `lib/virtio` with the drivers that drive its rings, and the GENET frame carve) | 2677 s | one process per crate, concurrent; `lib/collections`'s, `kernel/core`'s, `lib/spirv`'s, `lib/wgsl`'s and `lib/gpu`'s libraries and `lib/wgsl`'s run tests, `kernel/mem`, `lib/abi`, `lib/rt`, the aarch64 and x86_64 ports, the DMA translation API and its RISC-V, AMD-Vi and virtio-iommu families, the virtio-gpu driver's library and GENET dealt across the host's cores, at most 64 tests a shard |
 
 Miri runs one interpreted thread at a time and reports a single CPU to the
 program, so libtest takes a crate's tests one after another whatever the host

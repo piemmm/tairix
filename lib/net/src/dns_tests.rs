@@ -916,7 +916,11 @@ fn reverse_name_v6_spells_every_hex_digit() {
     ));
     let expected = "0.1.2.3.4.5.6.7.8.9.a.b.c.d.e.f.\
                     f.e.d.c.b.a.9.8.7.6.5.4.3.2.1.0.ip6.arpa";
-    assert_eq!(Name::reverse(addr), Name::encode(expected).unwrap());
+    // The wire bytes, as a name's equality folds case.
+    assert_eq!(
+        Name::reverse(addr).as_wire(),
+        Name::encode(expected).unwrap().as_wire()
+    );
 }
 
 #[test]

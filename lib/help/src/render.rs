@@ -35,6 +35,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_curses::str_width;
+use tairix_util::fmt::format_u64;
 use tairix_vt::{Color, Op, Role, Sgr, Style};
 
 use crate::doc::{Align, Block, HelpDoc, ListItem, Section, SectionKind, Span, Table};
@@ -196,7 +197,8 @@ fn list(out: &mut Vec<Op>, items: &[ListItem], ordered: bool, indent: &str, ctx:
     for (index, item) in items.iter().enumerate() {
         text(out, indent);
         if ordered {
-            decimal(out, index + 1);
+            let number = u64::try_from(index + 1).unwrap_or(u64::MAX);
+            text(out, format_u64(number, &mut [0; 20]));
             text(out, ". ");
         } else {
             text(out, "- ");
@@ -358,26 +360,6 @@ fn text(out: &mut Vec<Op>, content: &str) {
 fn spaces(out: &mut Vec<Op>, count: usize) {
     for _ in 0..count {
         out.push(Op::Print(' '));
-    }
-}
-
-/// Emit a decimal number.
-fn decimal(out: &mut Vec<Op>, mut value: usize) {
-    let mut digits = [0u8; 20];
-    let mut used = 0;
-    loop {
-        let digit = u8::try_from(value % 10).unwrap_or(0);
-        if let Some(slot) = digits.get_mut(used) {
-            *slot = b'0' + digit;
-        }
-        used += 1;
-        value /= 10;
-        if value == 0 || used == digits.len() {
-            break;
-        }
-    }
-    for digit in digits.get(..used).unwrap_or(&[]).iter().rev() {
-        out.push(Op::Print(char::from(*digit)));
     }
 }
 

@@ -1256,27 +1256,20 @@ fn decimal(value: u64, buf: &mut [u8; 20]) -> &[u8] {
 /// `time` as a pax time, written into `buf`: seconds, and the fraction where
 /// it has one, a negative time's fraction counting back towards zero.
 fn time_text(time: Time64, buf: &mut [u8; 32]) -> &[u8] {
-    let (secs, nanos) = if time.secs() < 0 && time.subsec_nanos() > 0 {
-        (time.secs() + 1, 1_000_000_000 - time.subsec_nanos())
-    } else {
-        (time.secs(), time.subsec_nanos())
-    };
+    let (negative, whole, nanos) = time.decimal_seconds();
     let mut len = 0;
-    if time.secs() < 0 {
+    if negative {
         buf[0] = b'-';
         len = 1;
     }
     let mut digits = [0u8; 20];
-    let whole = decimal(secs.unsigned_abs(), &mut digits);
+    let whole = decimal(whole, &mut digits);
     buf[len..len + whole.len()].copy_from_slice(whole);
     len += whole.len();
     if nanos > 0 {
         buf[len] = b'.';
-        len += 1;
-        for at in 0..9 {
-            buf[len] = b'0' + ((nanos / 10u32.pow(8 - at)) % 10) as u8;
-            len += 1;
-        }
+        tairix_digits::decimal::fill(&mut buf[len + 1..len + 10], u64::from(nanos));
+        len += 10;
     }
     &buf[..len]
 }
@@ -1308,12 +1301,10 @@ fn ustar(
 
 /// `value` in a ustar numeric field: octal digits, ended by a NUL.
 fn octal(field: &mut [u8], value: u64) {
-    let digits = field.len() - 1;
-    for (at, slot) in field[..digits].iter_mut().enumerate() {
-        let shift = 3 * (digits - 1 - at);
-        *slot = b'0' + ((value >> shift) & 7) as u8;
+    if let Some((nul, digits)) = field.split_last_mut() {
+        tairix_digits::octal::fill(digits, value);
+        *nul = 0;
     }
-    field[digits] = 0;
 }
 
 /// Write `block`'s checksum: the sum of its bytes, the field counted as

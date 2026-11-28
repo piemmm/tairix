@@ -175,11 +175,11 @@ fn alias(decoded: &[u8], identifier: &[u8]) -> Name {
     let mut name = Name::empty();
     name.bytes[..keep].copy_from_slice(&decoded[..keep]);
     name.len = keep;
-    let digest = tairix_crc32::checksum(identifier);
     name.push_char('~');
-    for shift in (0..8).rev() {
-        let digit = char::from_digit((digest >> (shift * 4)) & 0xF, 16).unwrap_or('0');
-        name.push_char(digit);
+    let mut digest = [0u8; ALIAS_SUFFIX - 1];
+    tairix_digits::hex::fill(&mut digest, u64::from(tairix_crc32::checksum(identifier)));
+    for digit in digest {
+        name.push_char(char::from(digit));
     }
     name
 }
@@ -280,6 +280,12 @@ mod tests {
             tree_name(&wide, Tree::Joliet, true).as_bytes(),
             name.as_bytes()
         );
+    }
+
+    #[test]
+    fn an_alias_ends_in_its_identifiers_crc_as_eight_lowercase_hex_digits() {
+        assert_eq!(alias(b"", b"").as_bytes(), b"~00000000");
+        assert_eq!(alias(b"check", b"123456789").as_bytes(), b"check~cbf43926");
     }
 
     #[test]

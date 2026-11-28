@@ -242,3 +242,12 @@ fn a_line_lists_to_its_first_cr() {
         assert_eq!(out, b"   10PRINT\n", "{dialect:?}: nothing past it");
     }
 }
+
+#[test]
+fn a_number_field_right_aligns_every_line_number_in_five_places() {
+    assert_eq!(&number_field(0), b"    0");
+    assert_eq!(&number_field(7), b"    7");
+    assert_eq!(&number_field(u16::MAX), b"65535");
+    assert_eq!(unpadded(&number_field(0)), 4);
+    assert_eq!(unpadded(&number_field(u16::MAX)), 0);
+}

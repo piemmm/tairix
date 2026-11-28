@@ -15,6 +15,7 @@ use tairix_obey::Error as Obey;
 
 use super::LONGEST;
 use crate::error::{obey_error, Error, BUFFER_OVERFLOW, SYNTAX};
+use crate::memory::{FONT_CACHE, RAM_DISC, RMA, SCREEN, SPRITES};
 use crate::os::{len32, Fail, Os, Regs};
 use crate::swi::os::fs_control::OPT;
 use crate::swi::os::read_unsigned::{BOUNDED, BYTE_SIZED, DECIMAL, TERMINATED};
@@ -35,7 +36,13 @@ const AREA_KEYS: &[u8] = b"FontSize/K,SpriteSize/K,RamFSSize/K,RMASize/K,ScreenS
 const AREA_ROOM: u32 = 256;
 /// Each key's dynamic area, in the order they change: the RAM disc last, so
 /// that the others change though it cannot.
-const AREA_ORDER: [(u32, u32); 5] = [(3, 1), (4, 2), (0, 4), (1, 3), (2, 5)];
+const AREA_ORDER: [(u32, u32); 5] = [
+    (3, RMA),
+    (4, SCREEN),
+    (0, FONT_CACHE),
+    (1, SPRITES),
+    (2, RAM_DISC),
+];
 
 /// The control register's instruction cache, data cache and write buffer.
 const CACHES: u32 = (1 << 12) | (1 << 2) | (1 << 3);

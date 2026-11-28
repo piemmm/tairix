@@ -286,45 +286,19 @@ const REVERSE_V6_SUFFIX: &[u8] = b"\x03ip6\x04arpa";
 const _: () = assert!(4 * 4 + REVERSE_V4_SUFFIX.len() < MAX_NAME_LEN);
 const _: () = assert!(32 * 2 + REVERSE_V6_SUFFIX.len() < MAX_NAME_LEN);
 
-/// The lower-case hexadecimal digit of `nibble`'s low four bits.
-const fn hex_digit(nibble: u8) -> u8 {
-    match nibble & 0x0F {
-        d @ 0..=9 => b'0' + d,
-        d => b'a' + (d - 10),
-    }
-}
-
 /// Write `octet`'s decimal spelling into `out` as one length-prefixed
 /// label, returning the octets written (2, 3, or 4).
 fn write_decimal_label(out: &mut [u8], octet: u8) -> usize {
-    let (len, digits) = if octet >= 100 {
-        (
-            3usize,
-            [
-                b'0' + octet / 100,
-                b'0' + (octet / 10) % 10,
-                b'0' + octet % 10,
-            ],
-        )
-    } else if octet >= 10 {
-        (2, [b'0' + octet / 10, b'0' + octet % 10, 0])
-    } else {
-        (1, [b'0' + octet, 0, 0])
-    };
+    let octet = u64::from(octet);
+    let len = tairix_digits::decimal::significant(octet);
     // `len` is 1..=3, so the narrowing is exact.
     out[0] = u8::try_from(len).unwrap_or(1);
-    out[1..=len].copy_from_slice(&digits[..len]);
+    tairix_digits::decimal::fill(&mut out[1..=len], octet);
     1 + len
 }
 
-/// Write one octet of a label in RFC 1035 §5.1 presentation form.
-///
-/// Everything outside printable ASCII becomes a `\DDD` escape and the two
-/// syntactic characters are backslash-escaped. A `PTR` answer is
-/// attacker-controlled text that ends up on a terminal, so it never reaches
-/// one as raw control bytes.
 /// Octets a peer chose, rendered in RFC 1035 presentation form: printable
-/// ASCII as it stands, `.` and `\\` escaped, every other octet as `\\DDD` —
+/// ASCII as it stands, `.` and `\` escaped, every other octet as `\DDD` —
 /// the one spelling in which peer-authored text reaches a terminal.
 #[derive(Clone, Copy, Debug)]
 pub struct Presentation<'a>(pub &'a [u8]);
@@ -590,12 +564,8 @@ impl Name {
             }
             IpAddr::V6(v6) => {
                 for &byte in v6.octets().iter().rev() {
-                    wire[len..len + 4].copy_from_slice(&[
-                        1,
-                        hex_digit(byte & 0x0F),
-                        1,
-                        hex_digit(byte >> 4),
-                    ]);
+                    let [high, low] = tairix_digits::hex::digits(byte);
+                    wire[len..len + 4].copy_from_slice(&[1, low, 1, high]);
                     len += 4;
                 }
                 REVERSE_V6_SUFFIX

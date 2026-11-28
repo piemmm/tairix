@@ -15,6 +15,9 @@ workspace = true
 # The one definition of time's units: the seconds operand is scaled by its
 # nanoseconds-per-second, and the tests count durations in it.
 tairix-abi = { path = "../abi", version = "=0.0.0" }
+# The digits every number here is written in: `fmt`'s and `size`'s formatters,
+# `hex`'s byte strings, `uuid`'s text.
+tairix-digits = { path = "../digits", version = "=0.0.0" }
 # The one rule for showing text from elsewhere, which `utf8::shown`, `quote`
 # and `report` show and escape it by.
 tairix-visible = { path = "../visible", version = "=0.0.0" }

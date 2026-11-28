@@ -17,16 +17,16 @@ use tairix_abi::time::MonotonicClock;
 use tairix_abi::{Duration64, Errno, ProcId};
 
 use super::{Channel, Region, Server};
-use crate::device_tests::{buffer, contents, context, memory, over, queue, submit};
+use crate::device_tests::{buffer, contents, context, memory, over, queue, region, submit};
 use crate::pipeline::tests::{doubles, rig, run, words};
 use crate::remote::{Empty, Link, Remote};
 use crate::testing::{Bytes, Loopback};
 use crate::wire::ops::{self, ExportToken};
 use crate::wire::{Reader, Wire, Writer};
 use crate::{
-    AllocationDesc, BufferDesc, BufferImageCopy, BufferUsage, ContextDesc, CopyRegion, Device,
-    Error, Extent3d, Format, ImageDesc, ImageDimension, ImageSubresource, ImageUsage, Loss,
-    Origin3d, SoftwareDesc, Submission, SubmitError, DEFAULT_SUBGROUP_SIZE, MAX_UPDATE_BYTES,
+    AllocationDesc, BufferDesc, BufferImageCopy, BufferUsage, ContextDesc, Device, Error, Extent3d,
+    Format, ImageDesc, ImageDimension, ImageSubresource, ImageUsage, Loss, Origin3d, SoftwareDesc,
+    Submission, SubmitError, DEFAULT_SUBGROUP_SIZE, MAX_UPDATE_BYTES,
 };
 
 /// The host's own clock, so a wait's timeout passes for real.
@@ -288,14 +288,6 @@ fn agrees<T: core::fmt::Debug + PartialEq>(scenario: impl Fn(&Device) -> T) {
         direct,
         "the served device agrees with it"
     );
-}
-
-fn region(src_offset: u64, dst_offset: u64, size: u64) -> CopyRegion {
-    CopyRegion {
-        src_offset,
-        dst_offset,
-        size,
-    }
 }
 
 #[test]
@@ -894,8 +886,8 @@ fn clients_served_at_once_each_see_only_their_own_work() {
 #[test]
 fn every_command_but_a_pass_fits_the_smallest_region_at_the_seams_bounds() {
     use crate::wire::put_command;
-    let served = Served::new(MEMORY);
-    let context = context(&served.device);
+    let (device, _clock) = crate::device_tests::device();
+    let context = context(&device);
     let (_memory, buffer) = buffer(&context, 1 << 20);
     let desc = ImageDesc {
         dimension: ImageDimension::D2,

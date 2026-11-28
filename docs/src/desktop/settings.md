@@ -740,7 +740,8 @@ posting only its own keys, so no pane can reimpose a value another pane set.
   (`time.zone`), each this system's own — United Kingdom, and the machine's
   zone — until chosen. The choices are the zone store's, which Settings may not
   open: the session mints it a read-only delegation of the store it holds
-  (`TakeZoneStore`, answered for this application alone), read once and kept.
+  (`TakeZoneStore`, answered for any application the kernel attests), read
+  once and kept.
   The Region row lists every region by name and says how the one it holds
   writes a date and a time (*31/12/2026 and 23:30*); an open list scrolls a
   window of whole rows and seeks a choice as its first letters are typed. The

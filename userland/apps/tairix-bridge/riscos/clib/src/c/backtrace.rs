@@ -5,7 +5,6 @@
 
 use alloc::vec::Vec;
 
-use tairix_riscos_kernel::hex8;
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 
 use super::report;
@@ -38,9 +37,10 @@ const POINTED_WORDS: u32 = 4;
 
 /// `value` as `%#.8x` writes it: eight digits, `0x` before all but nought.
 fn hex_alternate(value: u32) -> Vec<u8> {
-    let digits = hex8(value).to_ascii_lowercase();
+    let mut digits = [0; 8];
+    tairix_digits::hex::fill(&mut digits, value.into());
     if value == 0 {
-        digits
+        digits.to_vec()
     } else {
         [&b"0x"[..], &digits].concat()
     }
@@ -48,12 +48,9 @@ fn hex_alternate(value: u32) -> Vec<u8> {
 
 /// `value` in lower-case hexadecimal without leading noughts, as `%x`.
 fn hex_short(value: u32) -> Vec<u8> {
-    let digits = hex8(value).to_ascii_lowercase();
-    let first = digits
-        .iter()
-        .position(|&d| d != b'0')
-        .unwrap_or(digits.len() - 1);
-    digits[first..].to_vec()
+    let mut digits = alloc::vec![0; tairix_digits::hex::significant(value.into())];
+    tairix_digits::hex::fill(&mut digits, value.into());
+    digits
 }
 
 fn line(os: &mut Os<'_>, out: &mut Vec<u8>, token: &str, arguments: &[&[u8]]) -> Result<(), Fail> {
@@ -84,12 +81,9 @@ pub(crate) fn text(os: &mut Os<'_>, heading: Heading, pc: u32, fp: u32) -> Resul
             line(os, &mut out, "Postmortem", &[])?;
         }
         Heading::Address(address) => {
-            line(
-                os,
-                &mut out,
-                "BadAddress",
-                &[&hex8(address).to_ascii_lowercase()],
-            )?;
+            let mut digits = [0; 8];
+            tairix_digits::hex::fill(&mut digits, address.into());
+            line(os, &mut out, "BadAddress", &[&digits])?;
             out.push(b'\n');
         }
     }

@@ -233,3 +233,13 @@ fn at_percent_is_shown_as_the_string_that_sets_it() {
         );
     }
 }
+
+#[test]
+fn a_significand_s_figures_are_its_every_digit() {
+    assert_eq!(Figures::of(0).as_str(), "0");
+    assert_eq!(Figures::of(1_000).stripped().as_str(), "1");
+    assert_eq!(
+        Figures::of(u128::MAX).as_str(),
+        "340282366920938463463374607431768211455"
+    );
+}

@@ -17,7 +17,7 @@ fn largest(plan: &Plan) {
 }
 
 /// The plan for a machine of `usable` bytes, nothing else limiting it.
-fn machine(usable: u64) -> Option<Plan> {
+fn machine(usable: u64) -> Result<Plan, Unplanned> {
     Plan::of(Some(usable), None, None)
 }
 
@@ -45,7 +45,11 @@ fn the_users_limit_and_the_setting_only_lower_it() {
 
 #[test]
 fn a_machine_of_unknown_size_is_bounded_by_what_is_known() {
-    assert_eq!(Plan::of(None, None, None), None, "nothing bounds it");
+    assert_eq!(
+        Plan::of(None, None, None),
+        Err(Unplanned::Unbounded),
+        "nothing bounds it, which is not too little"
+    );
     let limited = Plan::of(None, Some(512 * MIB), None).unwrap();
     assert_eq!(limited.worker_bytes, 512 * MIB);
     let set = Plan::of(None, Some(512 * MIB), Some(256 * MIB)).unwrap();
@@ -54,9 +58,16 @@ fn a_machine_of_unknown_size_is_bounded_by_what_is_known() {
 
 #[test]
 fn a_machine_too_small_for_a_slot_has_no_session() {
-    assert_eq!(machine(0), None);
-    assert_eq!(machine(64 * MIB), None, "its frames alone");
-    assert_eq!(Plan::of(Some(8 << 30), Some(FIXED_BYTES), None), None);
+    assert_eq!(machine(0), Err(Unplanned::TooSmall));
+    assert_eq!(
+        machine(64 * MIB),
+        Err(Unplanned::TooSmall),
+        "its frames alone"
+    );
+    assert_eq!(
+        Plan::of(Some(8 << 30), Some(FIXED_BYTES), None),
+        Err(Unplanned::TooSmall)
+    );
     let least = Plan::of(Some(8 << 30), Some(FIXED_BYTES + 2 * MIB), None).unwrap();
     assert_eq!(least.slot_bytes, SLOT_LEAST);
     assert!(least.guest.bytes() >= u64::from(SLOT_LEAST));
@@ -84,6 +95,13 @@ fn a_large_machine_s_guest_is_held_to_32_bits_and_its_decodings_to_the_bound() {
     assert_eq!(u64::from(plan.guest.pages()), MOST_PAGES);
     assert!(plan.memo_pages <= MEMO_MOST);
     largest(&plan);
+}
+
+#[test]
+fn the_front_end_may_hold_a_quarter_of_the_ceiling_of_a_session_s_screens() {
+    let plan = machine(1 << 30).unwrap();
+    assert_eq!(plan.screens_bytes(), plan.worker_bytes / SCREENS_SHARE);
+    assert_eq!(plan.screens_bytes(), 64 * MIB);
 }
 
 #[test]

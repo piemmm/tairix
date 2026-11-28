@@ -422,7 +422,8 @@ fn bbc_function(number: usize) -> Option<bbc::keyboard::Key> {
 /// The Electron's digit `number`, which with FUNC is soft key `number`.
 fn electron_digit(number: usize) -> Option<electron::keyboard::Key> {
     let digit = u8::try_from(number).ok().filter(|&n| n <= 9)?;
-    Some(electron::keyboard::Key::typing(char::from(b'0' + digit))?.0)
+    let typed = char::from(tairix_digits::decimal::digit(digit));
+    Some(electron::keyboard::Key::typing(typed)?.0)
 }
 
 impl MachineKey for electron::keyboard::Key {

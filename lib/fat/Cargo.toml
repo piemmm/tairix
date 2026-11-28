@@ -14,6 +14,8 @@ workspace = true
 [dependencies]
 # The one DOS date and time, which a directory entry's stamps are.
 tairix-abi = { path = "../abi", version = "=0.0.0" }
+# The decimal digits an alias's tail is spelt in.
+tairix-digits = { path = "../digits", version = "=0.0.0" }
 
 [dev-dependencies]
 # The fuzz harness's seeded stream and budget.

@@ -329,9 +329,9 @@ impl Environment {
 /// number or an address.
 #[must_use]
 pub fn hex(n: u32) -> Hex {
-    let len = tairix_util::hex::significant(n.into());
+    let len = tairix_digits::hex::significant(n.into());
     let mut digits = [0; 8];
-    tairix_util::hex::fill_upper(&mut digits[..len], n.into());
+    tairix_digits::hex::fill_upper(&mut digits[..len], n.into());
     Hex { digits, len }
 }
 
@@ -354,7 +354,7 @@ impl Hex {
 #[must_use]
 pub fn hex8(n: u32) -> [u8; 8] {
     let mut digits = [0; 8];
-    tairix_util::hex::fill_upper(&mut digits, n.into());
+    tairix_digits::hex::fill_upper(&mut digits, n.into());
     digits
 }
 

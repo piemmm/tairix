@@ -174,7 +174,11 @@ impl SigningKeys {
         for domain in Domain::ALL {
             text.extend_from_slice(domain.key().as_bytes());
             text.push(b' ');
-            text.extend(self.seed(domain).iter().flat_map(|&byte| hex::digits(byte)));
+            text.extend(
+                self.seed(domain)
+                    .iter()
+                    .flat_map(|&byte| tairix_digits::hex::digits(byte)),
+            );
             text.push(b'\n');
         }
         WipedBuf::new(text)

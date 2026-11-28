@@ -595,6 +595,24 @@ fn list_users_and_groups_answer_the_non_secret_view() {
     );
 }
 
+#[test]
+fn a_caller_uid_past_i32_max_is_audited_in_full() {
+    let f = fixture();
+    let _ = f.engine.handle(
+        u32::MAX,
+        &AdminCaller,
+        &UsersAdminRequest::ListGroups,
+        &mut [],
+    );
+    let uid = f.sink.snapshot().into_iter().find_map(|event| {
+        event
+            .fields
+            .into_iter()
+            .find_map(|(key, value)| (key == "caller_uid").then_some(value))
+    });
+    assert_eq!(uid.as_deref(), Some("4294967295"));
+}
+
 fn handle_list(f: &Fixture, request: &UsersAdminRequest<'_>, out: &mut [u8]) -> usize {
     let len = f
         .engine

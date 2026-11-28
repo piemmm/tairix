@@ -20,6 +20,9 @@ tairix-crypto = { path = "../crypto", version = "=0.0.0" }
 # (`Time64`/`Duration64`, the kernel error code, and the capability id) so a
 # logged value and its ABI form cannot drift apart (no duplication).
 tairix-abi = { path = "../abi", version = "=0.0.0" }
+# The decimal digits a user source's uid is written in, from a crate that
+# links no allocator, as this one links none.
+tairix-digits = { path = "../digits", version = "=0.0.0" }
 # The early-boot ring's byte FIFO and its wrap arithmetic: this crate supplies
 # the record framing and the eviction-loss accounting, not a second ring. The
 # allocation-free container crate, so a freestanding image that links the log

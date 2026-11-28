@@ -2,11 +2,8 @@
 //! the machine's keys, and the pointer either followed by the guest's own
 //! mouse driver or, while the guest reads the mouse itself, captured.
 
-use alloc::format;
-use alloc::string::String;
-
 use tairix_abi::input::{KeyInput, PhysicalKey, PointerButtonCode};
-use tairix_abi::window_ipc::{PointerAction, WINDOW_TITLE_MAX};
+use tairix_abi::window_ipc::PointerAction;
 use tairix_crt::screen::frame_point;
 use tairix_log::Sink;
 use tairix_raster::resample::Region;
@@ -66,22 +63,6 @@ pub fn ctrl_alt_delete(machine: &mut impl Machine) {
     for scan in scans.iter().rev().flatten() {
         machine.key(*scan, false);
     }
-}
-
-/// What a machine window's title says while the machine holds the pointer.
-pub const HELD_HINT: &str = " \u{2014} tap Meta to release the mouse";
-
-/// The title of machine `name`'s window while it holds the pointer: the name,
-/// shortened where the hint would not fit after it, and the hint.
-#[must_use]
-pub fn held_title(name: &str) -> String {
-    const ELLIPSIS: &str = "\u{2026}";
-    let room = WINDOW_TITLE_MAX - HELD_HINT.len();
-    if name.len() <= room {
-        return format!("{name}{HELD_HINT}");
-    }
-    let keep = name.floor_char_boundary(room - ELLIPSIS.len());
-    format!("{}{ELLIPSIS}{HELD_HINT}", &name[..keep])
 }
 
 /// What the window asks of the desktop for its input to go on reaching the

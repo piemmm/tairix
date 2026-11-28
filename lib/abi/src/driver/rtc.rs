@@ -60,7 +60,7 @@ pub const fn bin_to_bcd(bin: u8) -> Option<u8> {
     if bin > 99 {
         return None;
     }
-    Some(((bin / 10) << 4) | (bin % 10))
+    Some(tairix_digits::bcd::pack(bin as u128).to_le_bytes()[0])
 }
 
 /// The hour of day (`0..=23`) a 12-hour clock reading names.

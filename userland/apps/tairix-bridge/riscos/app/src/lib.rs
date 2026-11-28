@@ -11,6 +11,7 @@
 //! - [`screen`]: a context's screen as its window shows it.
 //! - [`input`]: what a screen's window gives its context.
 //! - [`settings`]: the application's settings and the form editing them.
+//! - [`slot`]: the application's icon-bar slot, which outlives its windows.
 //! - [`tasks`]: a session's window, the Task Manager's view of it.
 //! - [`worker`]: the worker's half of a session.
 
@@ -28,5 +29,6 @@ pub mod memory;
 pub mod provenance;
 pub mod screen;
 pub mod settings;
+pub mod slot;
 pub mod tasks;
 pub mod worker;

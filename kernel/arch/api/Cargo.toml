@@ -67,6 +67,9 @@ loom = ["dep:loom"]
 
 [dependencies]
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+# The hex digits a fatal record spells a register in. Allocator-free, so the
+# freestanding test kernels still link no global allocator.
+tairix-digits = { path = "../../../lib/digits", version = "=0.0.0" }
 tairix-memguard = { path = "../../../lib/memguard", version = "=0.0.0" }
 tairix-rng = { path = "../../../lib/rng", version = "=0.0.0" }
 tairix-sync = { path = "../../../lib/sync", version = "=0.0.0" }

@@ -1,18 +1,21 @@
 //! The front end's side of one session's worker (`plans/RISCOS-EMULATOR.md`
 //! §15.3): the session started, every command sent only where the model
 //! lets it go, every event believed through [`Front`], each damage record
-//! copied out of the ring into the host's own memory and the ring given back
-//! at once.
+//! copied out of the ring into the host's own memory, and the ring's space
+//! given back once the command saying so is queued.
 //!
 //! The host never blocks. Its owner registers [`Host::descriptors`] on its
 //! wait-set as [`Host::wants_read`] and [`Host::wants_write`] say, calls
 //! [`Host::on_readable`] and [`Host::on_writable`] when they fire, and drains
 //! [`Host::told`]. A command the session's queue has no room for waits here,
-//! in order, until it has.
+//! in order, until it has; the ring's space owed back, the pressure band and
+//! the desktop font wait as one value each. A worker that reads no commands
+//! therefore runs out of ring and is contained, and grows nothing here.
 //!
-//! Input past a context's credit waits here too, in order: motion run
-//! together, a pointer's place moved on, and past [`HELD_MOST`] a key pressed
-//! dropped with its release, as a keyboard's own buffer overruns.
+//! Input past a context's credit waits in `tairix_machines::input`'s queue:
+//! motion run together, a pointer's place moved on, and a press refused below
+//! the places kept for releases dropped with its release, so that a key or
+//! button the guest saw go down always comes up.
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -20,6 +23,7 @@ use alloc::vec::Vec;
 
 use tairix_collections::OrderedMap;
 use tairix_log::Sink;
+use tairix_machines::input::{takes_key, InputQueue, Queued};
 use tairix_reclaim::PressureBand;
 use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::input::InputEvent;
@@ -30,11 +34,8 @@ use tairix_sandbox::session::{
 use tairix_sandbox::wire::Writer;
 
 use crate::front::{Front, Unbelievable, Why};
-use crate::protocol::{Begin, Command, Context, Event, Screen, Stopped, FRAME_MOST};
+use crate::protocol::{Begin, Command, Context, Event, Screen, Stopped, FRAME_MOST, RELAY_MOST};
 use crate::ring::{RECORD_MOST, RING_BYTES};
-
-/// The most input events held for a context beyond its credit.
-pub const HELD_MOST: usize = 256;
 
 /// What the worker told, believed: the event, and for damage its pixels,
 /// copied out of the ring, each `&RRGGBB` as four little-endian bytes.
@@ -57,110 +58,212 @@ pub enum Unstarted {
     NoMemory,
 }
 
-/// Input held for one context past its credit, and the keys whose press it
-/// dropped, whose release it drops too.
-#[derive(Default)]
-struct Held {
-    events: VecDeque<InputEvent>,
-    dropped: u128,
-}
+/// An input event as a context's queue holds it.
+#[derive(Clone, Copy, Debug)]
+struct Waiting(InputEvent);
 
-impl Held {
-    /// `event` held behind the rest: whether it is held, or run together
-    /// with the one before, rather than dropped.
-    fn hold(&mut self, event: InputEvent) -> bool {
-        match (self.events.back_mut(), event) {
+impl Queued for Waiting {
+    fn run_together(&mut self, next: &Self) -> bool {
+        match (self.0, next.0) {
             (
-                Some(InputEvent::Motion { dx, dy, buttons }),
+                InputEvent::Motion { dx, dy, buttons },
                 InputEvent::Motion {
                     dx: more_x,
                     dy: more_y,
                     buttons: now,
                 },
-            ) if *buttons == now => {
-                *dx = dx.saturating_add(more_x);
-                *dy = dy.saturating_add(more_y);
-                return true;
+            ) if buttons == now => {
+                self.0 = InputEvent::Motion {
+                    dx: dx.saturating_add(more_x),
+                    dy: dy.saturating_add(more_y),
+                    buttons,
+                };
+                true
             }
-            (Some(held), InputEvent::Pointer { buttons: now, .. }) if matches!(*held, InputEvent::Pointer { buttons, .. } if buttons == now) =>
+            (InputEvent::Pointer { buttons, .. }, InputEvent::Pointer { buttons: now, .. })
+                if buttons == now =>
             {
-                *held = event;
-                return true;
+                self.0 = next.0;
+                true
             }
-            _ => {}
+            _ => false,
         }
-        let bit = |key: u32| 1u128.checked_shl(key);
-        if let InputEvent::Transition { key, down: false } = event {
-            if let Some(bit) = bit(key).filter(|&bit| self.dropped & bit != 0) {
-                self.dropped &= !bit;
-                return false;
-            }
+    }
+
+    fn is_key(&self) -> bool {
+        matches!(self.0, InputEvent::Transition { .. })
+    }
+}
+
+/// Input held for one context past its credit, and the buttons the newest
+/// event sent or held leaves down.
+struct Held {
+    queue: InputQueue<Waiting>,
+    buttons: u32,
+}
+
+impl Held {
+    /// A context's, before any input: none where there is no memory for its
+    /// queue.
+    fn new() -> Option<Self> {
+        Some(Self {
+            queue: InputQueue::with_room()?,
+            buttons: 0,
+        })
+    }
+
+    /// The buttons `event`, sent or held, leaves down noted.
+    fn note(&mut self, event: InputEvent) {
+        if let InputEvent::Pointer { buttons, .. } | InputEvent::Motion { buttons, .. } = event {
+            self.buttons = buttons;
         }
-        if self.events.len() >= HELD_MOST || self.events.try_reserve(1).is_err() {
-            if let InputEvent::Transition { key, down: true } = event {
-                self.dropped |= bit(key).unwrap_or(0);
+    }
+
+    /// `event` held behind the rest: whether it is held, or run together
+    /// with the one before, rather than dropped. A release — of a key, or of
+    /// a button the newest event left down — may take the places kept for
+    /// releases; anything else is held only below them.
+    fn hold(&mut self, event: InputEvent) -> bool {
+        let waiting = Waiting(event);
+        if self.queue.run_together(&waiting) {
+            return true;
+        }
+        let len = self.queue.len();
+        let taken = match event {
+            InputEvent::Transition { key, down } => match u8::try_from(key) {
+                Ok(key) => self.queue.admit_key(key, down),
+                Err(_) => takes_key(len, down),
+            },
+            InputEvent::Pointer { buttons, .. } | InputEvent::Motion { buttons, .. } => {
+                takes_key(len, self.buttons & !buttons == 0)
             }
+            InputEvent::Key(_) => takes_key(len, true),
+        };
+        if !taken || !self.queue.push(waiting) {
             return false;
         }
-        self.events.push_back(event);
+        self.note(event);
         true
     }
 }
 
-/// The host's sending half: the session, the commands waiting for room in
-/// its queue, and why it ended, once it has.
+/// The host's sending half: the session, what waits for room in its queue,
+/// and why it ended, once it has.
 struct Out<T: SessionTransport, S: Sink> {
     session: SandboxSession<T, S>,
     /// Each command encoded before it is queued.
     scratch: Vec<u8>,
     /// Commands the session's queue had no room for, in order.
     pending: VecDeque<Vec<u8>>,
+    /// The ring's bytes copied out and not yet given back, which `Front`
+    /// holds until the `Released` saying so is queued.
+    released: u32,
+    /// The pressure band and the desktop font not yet told, the latest of
+    /// each.
+    band: Option<PressureBand>,
+    font: Option<DesktopFont>,
     why: Option<Why>,
 }
 
 impl<T: SessionTransport, S: Sink> Out<T, S> {
+    /// `command` encoded into the scratch.
+    fn encode(&mut self, command: &Command<'_>) {
+        let mut w = Writer::reusing(core::mem::take(&mut self.scratch));
+        command.encode(&mut w);
+        self.scratch = w.finish();
+    }
+
+    /// The scratch queued now: false where the queue has no room or the
+    /// session failed.
+    fn offer(&mut self) -> bool {
+        match self.session.send(&self.scratch) {
+            Ok(()) => true,
+            Err(SessionError::OutboundFull) => false,
+            Err(error) => {
+                self.lost(error);
+                false
+            }
+        }
+    }
+
     /// `command` queued, behind any waiting for room.
     fn send(&mut self, command: &Command<'_>) {
         if self.why.is_some() {
             return;
         }
-        let mut w = Writer::reusing(core::mem::take(&mut self.scratch));
-        command.encode(&mut w);
-        self.scratch = w.finish();
-        if self.pending.is_empty() {
-            match self.session.send(&self.scratch) {
-                Ok(()) => return,
-                Err(SessionError::OutboundFull) => {}
-                Err(_) => {
-                    self.failed();
-                    return;
-                }
-            }
+        self.encode(command);
+        let queued = self.pending.is_empty() && self.offer();
+        if queued || self.why.is_some() {
+            return;
         }
-        let mut kept = Vec::new();
-        if kept.try_reserve_exact(self.scratch.len()).is_err()
-            || self.pending.try_reserve(1).is_err()
-        {
+        let Some(kept) = tairix_util::fallible::copied(&self.scratch) else {
+            self.end_for(Why::NoRoom);
+            return;
+        };
+        if self.pending.try_reserve(1).is_err() {
             self.end_for(Why::NoRoom);
             return;
         }
-        kept.extend_from_slice(&self.scratch);
         self.pending.push_back(kept);
     }
 
-    /// What waited for room queued, as far as there is room.
-    fn send_pending(&mut self) {
+    /// Whether anything waits for room in the session's queue.
+    fn waits(&self) -> bool {
+        !self.pending.is_empty() || self.released != 0 || self.band.is_some() || self.font.is_some()
+    }
+
+    /// What waits queued, as far as there is room: the ring's space first,
+    /// given back in `front` once its command is queued, then the commands
+    /// that waited, in order, then the band and the font.
+    fn flush(&mut self, front: &mut Front) {
+        if self.why.is_some() {
+            return;
+        }
+        if self.released != 0 {
+            self.encode(&Command::Released {
+                bytes: self.released,
+            });
+            if !self.offer() {
+                return;
+            }
+            front.release(self.released);
+            self.released = 0;
+        }
         while let Some(command) = self.pending.front() {
             match self.session.send(command) {
                 Ok(()) => {
                     self.pending.pop_front();
                 }
                 Err(SessionError::OutboundFull) => return,
-                Err(_) => {
-                    self.failed();
+                Err(error) => {
+                    self.lost(error);
                     return;
                 }
             }
+        }
+        if let Some(band) = self.band {
+            self.encode(&Command::Pressure(band));
+            if !self.offer() {
+                return;
+            }
+            self.band = None;
+        }
+        if let Some(font) = self.font {
+            self.encode(&Command::Font(font));
+            if self.offer() {
+                self.font = None;
+            }
+        }
+    }
+
+    /// The session refused a frame for `error`: one it could never carry,
+    /// which is this side's doing and ends the session, or a worker it has
+    /// contained.
+    fn lost(&mut self, error: SessionError) {
+        if matches!(error, SessionError::FrameTooLarge) {
+            self.end_for(Why::Unframed);
+        } else {
+            self.failed();
         }
     }
 
@@ -233,9 +336,8 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
             session.condemn("a worker handed no damage ring");
             return Err(Unstarted::Share);
         };
-        let mut pixels = Vec::new();
-        let room = pixels.try_reserve_exact(RECORD_MOST as usize).is_ok();
-        let Some(front) = Front::new().filter(|_| room) else {
+        let pixels = tairix_util::fallible::zeroed(RECORD_MOST as usize);
+        let (Some(front), Some(pixels)) = (Front::new(), pixels) else {
             session.condemn("no memory for the session's front end");
             return Err(Unstarted::NoMemory);
         };
@@ -244,6 +346,9 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
                 session,
                 scratch: Vec::new(),
                 pending: VecDeque::new(),
+                released: 0,
+                band: None,
+                font: None,
                 why: None,
             },
             front,
@@ -275,7 +380,7 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
     /// Whether write readiness should be armed.
     #[must_use]
     pub fn wants_write(&self) -> bool {
-        self.out.why.is_none() && (self.out.session.wants_write() || !self.out.pending.is_empty())
+        self.out.why.is_none() && (self.out.session.wants_write() || self.out.waits())
     }
 
     /// Read readiness fired.
@@ -295,7 +400,7 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
             self.out.failed();
             return;
         }
-        self.out.send_pending();
+        self.out.flush(&mut self.front);
     }
 
     /// Why the session ended, once it has.
@@ -365,16 +470,15 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
         }
         let pixels: &[u8] = match placed {
             Some(placed) => {
-                pixels.clear();
-                pixels.resize(placed.bytes as usize, 0);
-                if !share.copy_out(placed.offset as usize, pixels) {
+                let Some(record) = pixels.get_mut(..placed.bytes as usize) else {
+                    return Err(out.condemn("damage longer than a record"));
+                };
+                if !share.copy_out(placed.offset as usize, record) {
                     return Err(out.condemn("damage beyond the ring"));
                 }
-                front.release(placed.released());
-                out.send(&Command::Released {
-                    bytes: placed.released(),
-                });
-                pixels
+                out.released = out.released.saturating_add(placed.released());
+                out.flush(front);
+                record
             }
             None => &[],
         };
@@ -430,26 +534,32 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
         if !self.front.runs(context) {
             return false;
         }
-        let unheld = self
-            .held
-            .get(&context)
-            .is_none_or(|held| held.events.is_empty());
-        if unheld && self.front.input(context) {
+        if !self.held.contains_key(&context) {
+            let Some(fresh) = Held::new() else {
+                return false;
+            };
+            if self.held.try_insert(context, fresh).is_err() {
+                return false;
+            }
+        }
+        let Some(held) = self.held.get_mut(&context) else {
+            return false;
+        };
+        if held.queue.is_empty() && self.front.input(context) {
+            held.note(event);
             self.out.send(&Command::Input { context, event });
             return true;
         }
-        if !self.held.contains_key(&context)
-            && self.held.try_insert(context, Held::default()).is_err()
-        {
-            return false;
-        }
-        self.held
-            .get_mut(&context)
-            .is_some_and(|held| held.hold(event))
+        held.hold(event)
     }
 
-    /// Relay `serial` answered with `reply`: whether it was asked.
+    /// Relay `serial` answered with `reply`: whether it was asked. A reply
+    /// longer than a relay carries goes as unanswered, so the worker is never
+    /// sent what it must refuse.
     pub fn answer(&mut self, serial: u32, reply: &[u8]) -> bool {
+        if reply.len() > RELAY_MOST {
+            return self.unanswered(serial);
+        }
         let asked = self.front.answer(serial);
         if asked {
             self.out.send(&Command::Answer { serial, reply });
@@ -466,14 +576,17 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
         asked
     }
 
-    /// The machine's memory pressure is now `band`.
+    /// The machine's memory pressure is now `band`: told once there is room,
+    /// a later band replacing one not yet told.
     pub fn pressure(&mut self, band: PressureBand) {
-        self.out.send(&Command::Pressure(band));
+        self.out.band = Some(band);
+        self.out.flush(&mut self.front);
     }
 
-    /// The desktop's text is now `font`.
+    /// The desktop's text is now `font`, told as a band is.
     pub fn font(&mut self, font: DesktopFont) {
-        self.out.send(&Command::Font(font));
+        self.out.font = Some(font);
+        self.out.flush(&mut self.front);
     }
 }
 
@@ -487,8 +600,8 @@ fn send_held<T: SessionTransport, S: Sink>(
     let Some(waiting) = held.get_mut(&context) else {
         return;
     };
-    while !waiting.events.is_empty() && front.input(context) {
-        let Some(event) = waiting.events.pop_front() else {
+    while !waiting.queue.is_empty() && front.input(context) {
+        let Some(Waiting(event)) = waiting.queue.pop_front() else {
             return;
         };
         out.send(&Command::Input { context, event });

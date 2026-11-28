@@ -30,27 +30,48 @@ pub fn filled<T: Clone>(count: usize, value: T) -> Option<Vec<T>> {
     Some(buffer)
 }
 
-/// `count` zero bytes, or `None` when the allocator refuses room for them.
+/// A type every all-zero bit pattern of which is a value: the integers,
+/// which a zeroed allocation may therefore be read as without being written.
+pub trait Zeroable: Copy + sealed::Sealed {}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+macro_rules! zeroable {
+    ($($integer:ty),*) => {
+        $(
+            impl sealed::Sealed for $integer {}
+            impl Zeroable for $integer {}
+        )*
+    };
+}
+
+zeroable!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+
+/// `count` zeros, or `None` when the allocator refuses room for them.
 ///
 /// Asked of the allocator as zeroed memory, so one handing out pages still as
 /// the kernel mapped them writes none of them: a large buffer its writer goes
 /// on to fill only in part costs the pages written, not its length.
 #[must_use]
-pub fn zeroed(count: usize) -> Option<Vec<u8>> {
+pub fn zeroed<T: Zeroable>(count: usize) -> Option<Vec<T>> {
     if count == 0 {
         return Some(Vec::new());
     }
-    let layout = Layout::array::<u8>(count).ok()?;
-    // SAFETY: `layout` is not zero-sized.
-    let block = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    let layout = Layout::array::<T>(count).ok()?;
+    // SAFETY: `layout` is not zero-sized: `count` is not nought and no
+    // integer is zero-sized.
+    let block = unsafe { alloc::alloc::alloc_zeroed(layout) }.cast::<T>();
     if block.is_null() {
         return None;
     }
-    // SAFETY: the global allocator gave `block` for `layout`, `count` bytes at
-    // the alignment of `u8`, the allocation a boxed slice of `count` bytes
-    // holds and frees with; it zeroed all of them, and a zero is a `u8`.
-    let bytes = unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(block, count)) };
-    Some(bytes.into_vec())
+    // SAFETY: the global allocator gave `block` for `layout`, `count` values
+    // of `T` at its alignment, the allocation a boxed slice of `count` of them
+    // holds and frees with; it zeroed all of them, and all-zero is a value of
+    // every `Zeroable` type.
+    let values = unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(block, count)) };
+    Some(values.into_vec())
 }
 
 /// `N` copies of `value` in a boxed array, or `None` when the allocator
