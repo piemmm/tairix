@@ -749,8 +749,8 @@ pub const TARGETS: &[Target] = &[
                      freestanding kernel",
         },
         spread: Spread::Sharded(
-            "six hundred tests, and interpreted they cost two and a quarter hours in one \
-             process",
+            "six hundred tests, and interpreted they cost fifty minutes in one process, more \
+             than a job's whole budget",
         ),
     },
     Target {

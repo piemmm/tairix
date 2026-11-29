@@ -109,7 +109,9 @@ The `Phase::Syscall` step:
    `RwLock<AddressSpaceRegistry>`, `RwLock<Box<dyn RandomReserve>>`). On a
    host build `forever` also records each allocation in a static, so the UB
    oracle's leak check accounts for everything the boot path and the tests'
-   fixtures keep on purpose and reports only what nothing roots.
+   fixtures keep on purpose and reports only what nothing roots. The record
+   grows from the system allocator beneath the test binary's metered heap,
+   so a test counting or refusing allocations sees only the kernel's own.
 3. Calls `boot.dispatcher_callback_slot.install_dispatcher(&hook)`.
 4. On `Err(AlreadyInstalledError)` (slot already published; programmer
    error), surfaces `InitError::DispatcherAlreadyInstalled`, which the

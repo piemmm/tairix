@@ -215,13 +215,12 @@ mod tests {
 
     use tairix_abi::driver::block::Block;
     use tairix_abi::home::{HOME_FILES_DIR, HOME_FILES_SUBDIRS};
-    use tairix_drv_fs_arxfs::{EntropySource, Keying, VolumeKey, ARXFS, VOLUME_KEY_LEN};
+    use tairix_drv_fs_arxfs::{EntropySource, Keying, ARXFS};
     use tairix_users::{
         appdata_root_security, appdata_transit_security, APPDATA_ROOT, APPDATA_ROOT_PARENTS,
         HOME_SUBDIRS,
     };
 
-    const KEY: VolumeKey = [0x5A; VOLUME_KEY_LEN];
     const SYSTEM_DIR: NodeSecurity = NodeSecurity::created(NodeKind::Directory, 0, 0);
     const SYSTEM_FILE: NodeSecurity = NodeSecurity::created(NodeKind::RegularFile, 0, 0);
     /// The databases' own record: owner-only, unlike any default, so a
@@ -279,13 +278,12 @@ mod tests {
         }
     }
 
-    /// Format a small volume laid out like the shipped root: the
-    /// `/System/Security/{Users,Groups}` files (system-owned) and an empty
-    /// `/Users` tree. The driver lock is leaked to `'static`, exactly as
-    /// `LateFilesystem::register` leaks the production instance.
+    /// A small volume laid out like an image's default root, plaintext
+    /// included: the system-owned `/System/Security/{Users,Groups}` and an
+    /// empty `/Users`.
     fn backing() -> RootAdminBacking<ARXFS<VecBlock>> {
         let block = VecBlock(alloc::vec![0u8; 4 * 1024 * 1024]);
-        let mut fs = ARXFS::format(block, 64, Keying::Key(&KEY), &mut TestEntropy(3))
+        let mut fs = ARXFS::format(block, 64, Keying::Plaintext, &mut TestEntropy(3))
             .expect("test volume formats");
         let root = fs.root();
         let system = fs

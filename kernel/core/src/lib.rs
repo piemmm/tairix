@@ -66,10 +66,10 @@
 
 extern crate alloc;
 
-// Host tests, and the host-test fixtures `test-arch` exposes to the kernel
-// binary's tests, need `std`. The crate itself remains `no_std` for
-// production builds.
-#[cfg(any(test, feature = "test-arch"))]
+// Host tests, and the host-test fixtures `test-arch` and `fs-conformance`
+// expose to the kernel binary's tests, need `std`. The crate itself remains
+// `no_std` for production builds.
+#[cfg(any(test, feature = "test-arch", feature = "fs-conformance"))]
 extern crate std;
 
 pub mod appspawn;

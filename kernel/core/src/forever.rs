@@ -23,14 +23,17 @@ pub fn forever<T: ?Sized + 'static>(boxed: Box<T>) -> &'static mut T {
 mod host {
     use alloc::vec::Vec;
     use core::ptr::NonNull;
+    use std::alloc::System;
 
     use tairix_sync::SpinLock;
 
-    /// Where everything kept lives.
-    static KEPT: SpinLock<Vec<Kept>> = SpinLock::new(Vec::new());
+    /// Where everything kept lives. The kernel keeps no such list, so it is
+    /// grown from the system allocator beneath the test binary's metered one:
+    /// a test counting or refusing its allocations sees only the kernel's own.
+    pub(super) static KEPT: SpinLock<Vec<Kept, System>> = SpinLock::new(Vec::new_in(System));
 
     /// The address of one kept allocation, which roots it and is never followed.
-    struct Kept(
+    pub(super) struct Kept(
         #[expect(dead_code, reason = "held to root the allocation, never read")] NonNull<u8>,
     );
 
@@ -56,5 +59,20 @@ mod tests {
         second[2] = 4;
         assert_eq!(*first, [7, 9, 7]);
         assert_eq!(*second, [1, 2, 4]);
+    }
+
+    /// Rooting asks the metered heap for nothing, even when the list must
+    /// grow: a refusal sweep over a path that keeps state would otherwise
+    /// abort at the bookkeeping, whenever the list happened to be full.
+    #[test]
+    fn keeping_asks_the_heap_a_test_meters_for_nothing() {
+        static COUNTED: crate::test_alloc::LiveBytes = crate::test_alloc::LiveBytes::new();
+        let boxed = Box::new(5u64);
+        host::KEPT.lock().shrink_to_fit();
+        crate::test_alloc::opt_in_current_thread(&COUNTED);
+        let kept = forever(boxed);
+        crate::test_alloc::opt_out_current_thread();
+        assert_eq!(COUNTED.allocations(), 0);
+        assert_eq!(*kept, 5);
     }
 }
