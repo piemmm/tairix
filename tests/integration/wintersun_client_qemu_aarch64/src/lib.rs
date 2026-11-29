@@ -14,7 +14,7 @@
 //!   extent it gave.
 //! - The **guest** gates on the kernel's audit records of the bundles the
 //!   shell loads, and on the desktop's record of the game's window first
-//!   shown, off its diagnostic sink, where the kernel delivers what userland
+//!   shown, off the log stream, where the kernel delivers what userland
 //!   emits.
 //!
 //! Neither side infers the other's facts.
@@ -38,45 +38,9 @@ pub const THEN_COMMAND: &str = "true";
 /// scene, then [`THEN_COMMAND`] once it has left cleanly.
 pub const COMMAND_LINE: &str = "wintersun --reference-scene && true\n";
 
-/// Whether `bundle` is exactly `<store>/<name><suffix>`.
-///
-/// The store and suffix are the shared `lib/abi` spellings, handed in by the
-/// caller, so the path is composed from its own definitions on both sides
-/// rather than written out here.
-#[must_use]
-pub fn is_bundle(bundle: &str, store: &str, name: &str, suffix: &str) -> bool {
-    bundle
-        .strip_prefix(store)
-        .and_then(|rest| rest.strip_prefix('/'))
-        .and_then(|rest| rest.strip_suffix(suffix))
-        .is_some_and(|bare| bare == name)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{is_bundle, COMMAND_LINE, GAME_APP_NAME, THEN_COMMAND};
-
-    /// Only the named bundle in the named store matches: not a longer name,
-    /// not the same name in another store, not a file inside the bundle.
-    #[test]
-    fn only_the_named_bundle_matches() {
-        let store = "/System/Applications";
-        assert!(is_bundle(
-            "/System/Applications/wintersun.app",
-            store,
-            GAME_APP_NAME,
-            ".app"
-        ));
-        for other in [
-            "/System/Applications/wintersund.app",
-            "/System/Commands/wintersun.app",
-            "/System/Applications/wintersun.app/Run",
-            "/System/Applicationswintersun.app",
-            "wintersun.app",
-        ] {
-            assert!(!is_bundle(other, store, GAME_APP_NAME, ".app"), "{other}");
-        }
-    }
+    use super::{COMMAND_LINE, GAME_APP_NAME, THEN_COMMAND};
 
     /// The line runs the game first and the witness command only after it,
     /// and only on a clean exit.

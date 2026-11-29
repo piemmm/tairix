@@ -12,8 +12,9 @@
 //! * **Boots.** The port's `tairix_arch_wasm32_main` export forwards to
 //!   the `kernel_main` here, which prints `BOOT_OK`.
 //! * **Signed `.rxe` load gate.** The build-time signed framebuffer
-//!   display `.rxe` is loaded through `tairix_drvhost::Host` (the
-//!   gate) and driven through `load -> use -> unload -> reload`.
+//!   display `.rxe` goes through the production load gate
+//!   (`tests/integration/driver_gate`), driven through
+//!   `load -> use -> reload -> use -> unload`.
 //! * **Capability-gated surface map.** "use" maps the surface through a
 //!   capability-checked `WasmMmioMapper` (the wasm32 analogue of the
 //!   kernel MMIO mapper — there is no MMU, so a window is a checked view
@@ -55,33 +56,21 @@ mod kernel {
 
     use tairix_abi::driver::display::DisplayFormat;
     use tairix_abi::driver::{MmioMapError, MmioMapper, RegisterWindow};
-    use tairix_abi::{CapabilityId, DriverError, DriverHost, DriverKind, Errno};
+    use tairix_abi::{CapabilityId, DriverHost, DriverKind};
     use tairix_arch_wasm32::bindings::{host_has_display, host_present_framebuffer};
     use tairix_arch_wasm32::console::write_line;
     use tairix_arch_wasm32::handle_panic_via_console;
     use tairix_caps::CapabilitySet;
-    use tairix_crypto::Ed25519PublicKey;
     use tairix_display::testkit::HeapMemory;
     use tairix_display::{Framebuffer, FramebufferConfig};
-    use tairix_drvhost::{
-        DriverSpawner, Host, HostConfig, ImageSource, SpawnContext, SpawnRegisterError,
-    };
+    use tairix_itest_driver_gate::{Checks, FixedSpawner, Gate, Loaded, SignedImage};
     use tairix_kalloc::{Arena, FreeListAllocator, HEAP_BYTES};
+    use tairix_test_framebuffer_display_vertical::{register, FB_BYTES, HEIGHT, STRIDE, WIDTH};
 
     use crate::fixture::{FB_IMAGE, SYSCALL_TABLE_HASH, TRUSTED_SIGNER_PUBKEY};
 
     // --- Framebuffer geometry ----------------------------------------
 
-    /// Surface width in pixels.
-    const WIDTH: u32 = 64;
-    /// Surface height in pixels.
-    const HEIGHT: u32 = 64;
-    /// Bytes per pixel (32-bit colour).
-    const BPP: u32 = 4;
-    /// Scanline stride in bytes (no padding).
-    const STRIDE: u32 = WIDTH * BPP;
-    /// Total surface size in bytes.
-    const FB_BYTES: usize = (STRIDE * HEIGHT) as usize;
     /// Total pixel count, which a lossless canvas round-trip must match.
     const PIXELS: u32 = WIDTH * HEIGHT;
 
@@ -197,47 +186,18 @@ mod kernel {
 
     // --- Host plumbing -----------------------------------------------
 
-    /// Image source returning the baked-in signed `.rxe` regardless of
-    /// path.
-    struct BakedSource;
-
-    impl ImageSource for BakedSource {
-        fn read(&self, _path: &str, buf: &mut Vec<u8>) -> Result<(), Errno> {
-            buf.extend_from_slice(FB_IMAGE);
-            Ok(())
-        }
-    }
-
-    /// Per-load `DriverHandle` marker the spawner reports. The bytes
-    /// spell `"FBUF"`, mirroring the marker the framebuffer driver's
-    /// `register` entry point used before it became a spawned `Run`
-    /// process.
-    const FB_HANDLE_MARKER: u64 = 0x4642_5546_0000_0001;
-
-    /// Spawner clearing every verified manifest through the load-time
-    /// capability gate. The framebuffer driver is a spawned `Run`
-    /// process in production (its engine lives in `lib/display`), so
-    /// the vertical's in-process spawner carries only the gate a
-    /// register entry point would have enforced: no `CAP_DRV_LOAD`, no
-    /// load.
-    struct ResolveFramebuffer;
-
-    impl DriverSpawner for ResolveFramebuffer {
-        fn spawn_and_register(
-            &self,
-            ctx: &SpawnContext<'_>,
-        ) -> Result<tairix_abi::DriverHandle, SpawnRegisterError> {
-            if !ctx.host.has_capability(CapabilityId::DRV_LOAD) {
-                return Err(SpawnRegisterError::Register(DriverError::PermissionDenied));
-            }
-            tairix_abi::DriverHandle::from_raw(FB_HANDLE_MARKER)
-                .map_err(SpawnRegisterError::Register)
-        }
-    }
+    /// What each lifecycle check reports as.
+    const CHECKS: Checks<&str> = Checks {
+        load: "HARNESS_ERROR signed .rxe load",
+        loaded: "HARNESS_ERROR loaded state after load",
+        reload: "HARNESS_ERROR signed .rxe reload",
+        reloaded: "HARNESS_ERROR loaded state after reload",
+        unload: "HARNESS_ERROR driver unload",
+    };
 
     /// Driver-host view used for `Framebuffer::open`: grants
     /// `CAP_MMIO_MAP` and exposes the [`WasmMmioMapper`]. Distinct from
-    /// the [`Host`]-installed load view, mirroring how the bus-driver
+    /// the load gate's view, mirroring how the bus-driver
     /// verticals separate the load gate from the map gate.
     struct FramebufferHost<'a> {
         granted: CapabilitySet,
@@ -337,7 +297,7 @@ mod kernel {
     }
 
     /// Build the capability-checked mapper, load the signed `.rxe`
-    /// through the [`Host`], and drive `load -> use -> unload -> reload`
+    /// through the load gate, and drive `load -> use -> reload -> use -> unload`
     /// against the surface, verifying each presented frame reaches both
     /// linear memory and the canvas.
     fn drive_lifecycle() {
@@ -366,31 +326,25 @@ mod kernel {
             mapper: &mapper,
         };
 
-        // Load the signed `.rxe` through the driver host (the gate).
-        let Ok(pubkey) = Ed25519PublicKey::from_bytes(&TRUSTED_SIGNER_PUBKEY) else {
+        let Some(gate) = Gate::new(SignedImage {
+            image: FB_IMAGE,
+            signer: TRUSTED_SIGNER_PUBKEY,
+            table_hash: SYSCALL_TABLE_HASH,
+        }) else {
             fail("HARNESS_ERROR trust anchor decode");
         };
-        let trusted = [pubkey];
+        let spawner = FixedSpawner::new(register);
         let mut load_caps = CapabilitySet::empty();
         load_caps.insert(CapabilityId::DRV_LOAD);
-        let source = BakedSource;
-        let spawner = ResolveFramebuffer;
-        let mut host = Host::new(HostConfig {
-            trusted_signers: &trusted,
-            syscall_table_hash: SYSCALL_TABLE_HASH,
-            accepted_abi_version: tairix_abi::ABI_VERSION_CURRENT,
-            source: &source,
-            spawner: &spawner,
-            sink: &tairix_arch_wasm32::CONSOLE_SINK,
-        });
-        let Ok(h1) = host.load("/System/Drivers/framebuffer.rxe", &load_caps) else {
-            fail("HARNESS_ERROR signed .rxe load");
-        };
-        if host.loaded_count() != 1 || host.snapshot().first().map(|s| s.handle) != Some(h1) {
-            fail("HARNESS_ERROR loaded state after load");
-        }
+        let mut driver = Loaded::load(
+            &gate,
+            &spawner,
+            &tairix_arch_wasm32::CONSOLE_SINK,
+            &load_caps,
+            CHECKS,
+        )
+        .unwrap_or_else(|why| fail(why));
 
-        // use: present a frame, verify in memory and on the canvas.
         present_and_verify(
             &fb_host,
             &mapper,
@@ -400,15 +354,8 @@ mod kernel {
             "HARNESS_ERROR present (first)",
         );
 
-        // unload -> reload through the host (a fresh handle each time).
-        let Ok(h2) = host.reload(h1, &load_caps) else {
-            fail("HARNESS_ERROR signed .rxe reload");
-        };
-        if h2 == h1 || host.loaded_count() != 1 {
-            fail("HARNESS_ERROR loaded state after reload");
-        }
+        driver.reload(&load_caps).unwrap_or_else(|why| fail(why));
 
-        // use again after reload: a distinct frame, verified both ways.
         present_and_verify(
             &fb_host,
             &mapper,
@@ -418,10 +365,7 @@ mod kernel {
             "HARNESS_ERROR present (reloaded)",
         );
 
-        // unload: tear the driver down cleanly.
-        if host.unload(h2).is_err() || host.loaded_count() != 0 {
-            fail("HARNESS_ERROR driver unload");
-        }
+        driver.unload().unwrap_or_else(|why| fail(why));
 
         write_line("DISPLAY_OK");
     }

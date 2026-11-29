@@ -39,7 +39,7 @@ use tairix_kernel_irq::IrqTable;
 /// [`Aarch64Arch`].
 ///
 /// Owns the concrete arch handle and delegates every trait method to
-/// it. Constructed once by the boot path (`boot_aarch64`) and handed to
+/// it. Constructed once by the boot path (`aarch64::boot`) and handed to
 /// `kernel_core::kernel_main` inside an `Arc` — the single
 /// concrete-arch selection point for the
 /// aarch64 kernel image.

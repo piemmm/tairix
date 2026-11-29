@@ -309,7 +309,7 @@ mod tests {
     fn a_wait_that_cannot_park_is_spun() {
         let (host, _) = host(false);
         let armed = host.bind(LINE, Some(Trigger::Level), OWNER).unwrap();
-        let audit: &'static NullSink = Box::leak(Box::new(NullSink));
+        let audit: &'static NullSink = &NullSink;
         let wait = FloorCompletion::new(armed.waiter(audit), record_spin);
         wait.delay_us(250);
         assert_eq!(SPUN_US.with(Cell::get), 250);

@@ -551,12 +551,12 @@ fn park() -> ! {
     // a spurious wake. This is the riscv64 form of the
     // "never silently reset" contract.
     unsafe {
-        core::arch::asm!("csrci sstatus, 2", options(nomem, nostack));
+        core::arch::asm!("csrci sstatus, 2", options(nostack));
     }
     loop {
         // SAFETY: `wfi` is a hint with no architectural side effects.
         unsafe {
-            core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
+            core::arch::asm!("wfi", options(nostack, preserves_flags));
         }
     }
 }

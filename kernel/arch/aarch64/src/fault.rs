@@ -120,6 +120,19 @@ pub const fn is_access_flag_fault(esr: u64) -> bool {
     (esr & ESR_ISS_FSC_MASK) & !0b11 == FSC_ACCESS_FLAG_BASE
 }
 
+/// The fault-status-code value for a **translation fault**, minus the low two
+/// bits that carry the level (`0b000100`..`0b000111` for levels 0–3): an
+/// access the translation regime holds no valid entry for. ARM ARM Table
+/// D17-3 / D17-4.
+pub const FSC_TRANSLATION_BASE: u64 = 0b00_0100;
+
+/// `true` iff an abort's `esr` reports a translation fault at any level. Only
+/// meaningful when [`is_abort`] already holds.
+#[must_use]
+pub const fn is_translation_fault(esr: u64) -> bool {
+    (esr & ESR_ISS_FSC_MASK) & !0b11 == FSC_TRANSLATION_BASE
+}
+
 /// `ESR_ELx.ISS.FnV` (bit 10) for an instruction abort, a data abort, or a
 /// watchpoint: set when `FAR_EL1` does not hold the faulting address, as for
 /// a synchronous external abort. ARM ARM D17.2.37.
@@ -258,6 +271,23 @@ mod tests {
                 (EC_INSTRUCTION_ABORT_LOWER << ESR_EC_SHIFT) | (FSC_ACCESS_FLAG_BASE + level);
             assert!(is_access_flag_fault(iesr), "level {level} instr abort");
         }
+    }
+
+    #[test]
+    fn translation_faults_are_told_from_every_other_status() {
+        for level in 0..=3u64 {
+            let esr = (EC_DATA_ABORT_SAME << ESR_EC_SHIFT) | (FSC_TRANSLATION_BASE + level);
+            assert!(is_translation_fault(esr), "level {level}");
+        }
+        for fsc in [0x00u64, 0x08, 0x0B, 0x0C, 0x0F, 0x10, 0x21] {
+            let esr = (EC_DATA_ABORT_SAME << ESR_EC_SHIFT) | fsc;
+            assert!(!is_translation_fault(esr), "FSC {fsc:#x} must not match");
+        }
+        let esr = (EC_DATA_ABORT_SAME << ESR_EC_SHIFT) | ESR_ISS_WNR | FSC_TRANSLATION_BASE;
+        assert!(
+            is_translation_fault(esr),
+            "WnR above the field is no status"
+        );
     }
 
     #[test]

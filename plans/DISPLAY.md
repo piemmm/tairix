@@ -582,7 +582,9 @@ zeroing keyboard channel:
 - The boot seat (`SEAT_PRIMARY`, id 0) always exists — text-only on a
   headless build. Every further seat is minted by discovery: a
   display-class node published through `hw_emit_node` creates one
-  (`SeatRegistry::attach_display`) and its removal through
+  (`SeatRegistry::reserve_display` before the node is published, so a heap
+  refusal fails the publish with `OutOfMemory` and publishes nothing) and
+  its removal through
   `hw_remove_node` — the seam now reports every removed subtree node id —
   destroys it (`detach_display`), audited as `SEAT_CREATED` (4053) /
   `SEAT_DESTROYED` (4054) with the seat and node ids. No reboot, no

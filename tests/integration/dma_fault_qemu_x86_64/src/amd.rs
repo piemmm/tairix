@@ -1,4 +1,4 @@
-//! The fault vertical behind an `amd-iommu`: [`vertical`].
+//! The fault vertical behind an `amd-iommu`.
 
 #![cfg_attr(itest_x86_64, no_std)]
 #![cfg_attr(itest_x86_64, no_main)]
@@ -7,19 +7,18 @@
 #[cfg(itest_x86_64)]
 extern crate alloc;
 
+#[cfg(itest_x86_64)]
 mod vertical;
 
-/// QEMU's AMD-Vi model writes a refused access's direction into event record
-/// bits the specification gives other meanings, so a record never says it
-/// wrote.
+/// QEMU's AMD-Vi model writes a refused access's direction into event-record
+/// bits the specification gives other meanings, and, through 11.0, builds an
+/// event field's mask from its start bit in the whole record rather than in
+/// its word, so the address never lands: its records state neither.
 #[cfg(itest_x86_64)]
-const DIRECTION_RECORDED: bool = false;
-
-/// QEMU's AMD-Vi model, through 11.0, builds an event field's mask from the
-/// field's start bit in the whole record rather than in its word, so the
-/// address never lands and every record names address zero.
-#[cfg(itest_x86_64)]
-const ADDRESS_RECORDED: bool = false;
+const RECORDS: vertical::Records = vertical::Records {
+    direction: false,
+    address: false,
+};
 
 #[cfg(not(itest_x86_64))]
 fn main() {}

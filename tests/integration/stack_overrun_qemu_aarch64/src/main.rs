@@ -1,386 +1,56 @@
-//! `plans/OPEN-DEFECTS.md` D82 QEMU integration test: a live, scheduled
-//! kthread running on a **window-backed** kernel stack takes a synchronous
-//! data abort the instant it overruns into the stack's guard slot.
-//!
-//! ## Why this exists
-//!
-//! A kthread kernel stack is a run of pages in the shared kernel remap
-//! window whose lowest slot is reserved but never mapped. Because that
-//! window's sub-hierarchy is installed by every translation root, the guard
-//! is absent everywhere at once — nothing refines a live block, and no root
-//! carries a per-task unmap. What this vertical proves on the board is the
-//! payoff: an *overrunning kthread* faults **synchronously in hardware**,
-//! rather than being caught only at the next reschedule by the
-//! software-canary `tairix_kernel_core::kthread::BoxStack` fallback.
-//!
-//! ## What this test asserts
-//!
-//! 1. Reserve the kernel remap window in the kernel root every CPU carries.
-//! 2. Install the window-backed kthread stack tier over that window and draw
-//!    one stack from it — the production allocation path.
-//! 3. The drawn stack's usable run is mapped and writable, and its guard
-//!    slot lies one page below the usable base.
-//! 4. Build the live `tairix_kernel_sched_eevdf::Scheduler` over
-//!    `Aarch64Arch` and admit a kthread on that stack via
-//!    `spawn_kthread_with_stack` — the production runtime path, not a bare
-//!    function call.
-//! 5. The kthread body overruns: it writes the highest byte of its guard
-//!    slot, the first byte a contiguous downward overrun crosses. That slot
-//!    is unmapped, so the access raises a synchronous data abort while the
-//!    kthread is *running*, taken on the still-healthy usable stack above the
-//!    guard so the EL1 trampoline does not nest-fault.
-//! 6. The handler confirms the trap is a data abort on exactly the guard
-//!    slot and reports PASS. A regression that left the slot mapped lets the
-//!    body return cleanly; the cooperative `step` loop then drains the task
-//!    and the test reports FAILURE explicitly rather than passing.
-//!
-//! ## How it differs from a production kernel
-//!
-//! It links the `tairix-kernel-core` kthread runtime, the
-//! `tairix-arch-aarch64` port, and the default `tairix-kernel-sched-eevdf`
-//! policy directly and supplies its own `kernel_main`, installing the window
-//! and the stack tier itself rather than booting the whole pipeline. The
-//! QEMU-exit shortcut lives in this dedicated bin, never behind a Cargo
-//! feature on a library crate (fail closed).
+//! The window-backed kthread stack vertical
+//! (`tests/integration/stack_overrun_vertical`) over the production boot on
+//! the aarch64 `virt` board, where the overrun is a same-EL write data abort.
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]
 #![deny(missing_docs)]
 
-// --- Freestanding test bin (`aarch64-unknown-none`) ----------------
-
-#[cfg(itest_aarch64)]
-extern crate alloc;
-
 #[cfg(itest_aarch64)]
 mod kernel {
-    use core::num::NonZeroU16;
-    use core::panic::PanicInfo;
-
-    use alloc::sync::Arc;
-
-    use alloc::boxed::Box;
-
     use tairix_arch_aarch64::context_hal::ContextSwitchHal;
-    use tairix_arch_aarch64::irqmask::PortIrqControl;
-    use tairix_arch_aarch64::kernel_arch::timer_frequency_hz;
-    use tairix_arch_aarch64::paging::{self, reserve_kernel_window, AddressSpace, PAGE_SIZE};
-    use tairix_arch_aarch64::{
-        exceptions, fault, gic, handle_panic_via_serial, qemu_exit, Aarch64Arch, SERIAL_SINK,
-    };
-    use tairix_arch_api::fatal::KernelFault;
-    use tairix_arch_api::BOOT_CPU;
-    use tairix_fdt::Fdt;
-    use tairix_itest_finisher::fail_point;
-    use tairix_kalloc::{Arena, FreeListAllocator, HEAP_BYTES};
-    use tairix_kernel::aarch64::spawn_producer::SPAWN_TABLE_PHYSMAP;
-    use tairix_kernel_core::kstack::{alloc_kernel_stack, install_kernel_stacks};
-    use tairix_kernel_core::{spawn_kthread_with_stack, KernelStack};
-    use tairix_kernel_mem::{
-        BootMemoryMap, FrameAllocator, FrameTableSource, KernelRemap, KernelVirtMap, MemoryRegion,
-        PhysAddr, RegionKind,
-    };
-    use tairix_kernel_sched_eevdf::{Priority, Scheduler, SchedulerConfig};
-    use tairix_log::{log, Event, EventId, Field, Level};
+    use tairix_arch_aarch64::kernel_arch::read_cntfrq;
+    use tairix_arch_aarch64::paging::{self, PageTablePool};
+    use tairix_arch_aarch64::{fault, Aarch64Arch, Aarch64ArchStorage};
+    use tairix_arch_api::{KernelWindow, BOOT_CPU};
+    use tairix_itest_boot_chassis::Level;
+    use tairix_test_stack_overrun_vertical::{Overrun, Port};
 
-    // The canonical QEMU `virt` device tree, dumped and embedded at build
-    // time (`build.rs`): the GICv2 base and the timer frequency are read
-    // from it (P4).
-    include!(concat!(env!("OUT_DIR"), "/dtb_fixture.rs"));
+    /// The `virt` board.
+    struct Aarch64;
 
-    /// Width of a kthread stack's guard region: one 4 KiB page, the slot the
-    /// tier reserves and never maps immediately *below* the usable stack.
-    const STACK_GUARD_BYTES: u64 = PAGE_SIZE as u64;
+    impl Port for Aarch64 {
+        type Arch = Aarch64Arch;
+        type Switch = ContextSwitchHal;
 
-    /// Cooperative-loop watchdog: maximum `step` iterations before the test
-    /// declares the workload drained without faulting (a guard regression).
-    /// Sized generously for QEMU TCG; the expected drain faults on the very
-    /// first dispatch.
-    const MAX_STEPS: u64 = 1_000_000;
-
-    /// Stable audit-event ids for the QEMU transcript (in the 4300 block
-    /// shared by the G1/G2 guard-page verticals).
-    const SO_TEST_START: EventId = EventId(4306);
-    const SO_TEST_SPAWNED: EventId = EventId(4307);
-    const SO_TEST_PASS: EventId = EventId(4308);
-    const SO_TEST_FAIL: EventId = EventId(4309);
-    /// Failure finisher codes, distinct per failure site.
-    const FAIL_NO_FAULT: NonZeroU16 = fail_point!(2);
-    const FAIL_UNEXPECTED_FAULT: NonZeroU16 = fail_point!(3);
-    const FAIL_SETUP: NonZeroU16 = fail_point!(4);
-
-    /// A deliberately-wrong GICv2 base installed before discovery runs, so
-    /// reaching the `virt` distributor base can only mean discovery
-    /// overwrote it from the device tree (`plans/PI.md` P4).
-    const POISON_GIC_BASE: usize = 0xdead_0000;
-
-    /// RAM the frame allocator hands out: the window's own leaf tables and
-    /// the pages backing the drawn kthread stack. Sized well past both so
-    /// exhaustion cannot be mistaken for a guard regression.
-    static FRAME_POOL: Arena<{ 8 * 1024 * 1024 }> = Arena::ZERO;
-
-    /// The guard slot of the stack under test, published once it is drawn so
-    /// the fault handler can name the address it expects.
-    static GUARD_SLOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-    /// The global allocator's arena, in the NOLOAD `.heap` section so the boot
-    /// trampoline does not spend time zeroing it.
-    #[link_section = ".heap"]
-    static HEAP: Arena<HEAP_BYTES> = Arena::ZERO;
-
-    /// Global allocator backed by [`HEAP`].
-    ///
-    /// SAFETY: the page-aligned `HEAP` static outlives the binary and the
-    /// allocator is its only consumer.
-    #[global_allocator]
-    static ALLOCATOR: FreeListAllocator =
-        unsafe { FreeListAllocator::new(HEAP.as_mut_ptr(), HEAP_BYTES) };
-
-    /// The fault handler: confirm the trap is a data/instruction abort on
-    /// the unmapped guard slot, then report PASS. Anything else is a
-    /// FAILURE. Never returns.
-    fn on_fault(trap: KernelFault) -> ! {
-        let base = GUARD_SLOT.load(core::sync::atomic::Ordering::Acquire);
-        if trap.syndrome.is_some_and(fault::is_abort)
-            && trap
-                .address
-                .is_some_and(|far| far >= base && far < base + STACK_GUARD_BYTES)
-        {
-            log(
-                &SERIAL_SINK,
-                &Event {
-                    level: Level::Info,
-                    id: SO_TEST_PASS,
-                    message:
-                        "aarch64 stack-overrun test: kthread overran into the unmapped guard slot",
-                    fields: &[],
-                },
-            );
-            qemu_exit::exit_success();
+        fn arch() -> Option<Aarch64Arch> {
+            static STORAGE: Aarch64ArchStorage<1> = Aarch64ArchStorage::new();
+            let hz = read_cntfrq();
+            (hz != 0).then(|| Aarch64Arch::new(&STORAGE, BOOT_CPU, hz))
         }
-        log(
-            &SERIAL_SINK,
-            &Event {
-                level: Level::Error,
-                id: SO_TEST_FAIL,
-                message: "aarch64 stack-overrun test: unexpected fault",
-                fields: &[],
-            },
-        );
-        qemu_exit::exit_failure(FAIL_UNEXPECTED_FAULT);
+
+        fn switch() -> ContextSwitchHal {
+            ContextSwitchHal::new()
+        }
+
+        fn kernel_window() -> Option<KernelWindow> {
+            // A pool of no tables draws nothing, so this finds only the
+            // window the boot reserved.
+            static NO_TABLES: PageTablePool<0> = PageTablePool::new();
+            paging::reserve_kernel_window(&NO_TABLES)
+        }
+
+        fn missed_store(esr: u64) -> bool {
+            fault::is_current_el_data_abort(esr) && fault::is_write_data_abort(esr)
+        }
     }
 
-    /// Forward to the shared aarch64 panic bridge (parks the CPU; the run
-    /// then times out and the harness reports the failure).
-    #[panic_handler]
-    fn tairix_stack_overrun_aarch64_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_serial(info)
-    }
-
-    /// Emit a transcript marker through the serial sink.
-    fn note(id: EventId, message: &'static str) {
-        log(
-            &SERIAL_SINK,
-            &Event {
-                level: Level::Info,
-                id,
-                message,
-                fields: &[],
-            },
-        );
-    }
-
-    /// Boot entry point — the symbol the arch crate's `boot.s` trampoline
-    /// calls (via `tairix_arch_aarch64_main`).
-    #[no_mangle]
-    pub extern "C" fn kernel_main(_dtb: u64) -> ! {
-        note(
-            SO_TEST_START,
-            "aarch64 stack-overrun test: drawing a window-backed kthread stack",
-        );
-
-        // P4: read the board from the embedded `virt` device tree.
-        let Ok(fdt) = Fdt::new(DTB_BLOB) else {
-            fail("parse virt dtb");
-        };
-        let counter_hz = timer_frequency_hz(&fdt);
-        if counter_hz == 0 {
-            fail("zero timer frequency");
-        }
-
-        // The frame allocator the window's leaf tables and the drawn
-        // stack's pages come from: the `FRAME_POOL` static, by its physical
-        // address, which the kernel reaches through the direct map.
-        let mut map = BootMemoryMap::new();
-        map.push(MemoryRegion {
-            kind: RegionKind::Usable,
-            start: PhysAddr::new(paging::image_phys(FRAME_POOL.as_mut_ptr() as u64)),
-            length: core::mem::size_of::<Arena<{ 8 * 1024 * 1024 }>>() as u64,
-        });
-        let Ok(frames) = FrameAllocator::new(&map) else {
-            fail("frame allocator");
-        };
-        let frames: &'static FrameAllocator = Box::leak(Box::new(frames));
-        let tables: &'static FrameTableSource = Box::leak(Box::new(FrameTableSource::new(
-            frames,
-            &SPAWN_TABLE_PHYSMAP,
-        )));
-
-        // Reserve the window. It lives in the kernel translation regime,
-        // whose root every CPU carries permanently, so every stack the tier
-        // hands out resolves under whichever root the kthread runs on.
-        let Some(window) = reserve_kernel_window(tables) else {
-            fail("reserve kernel window");
-        };
-
-        // Install the vectors + fault handler so the kthread's deliberate
-        // overrun is routed to `on_fault`.
-        tairix_arch_api::fault::set_fault_handler(on_fault)
-            .unwrap_or_else(|_| fail("set_fault_handler"));
-        // SAFETY: called once on the boot CPU before any fault can fire.
-        unsafe {
-            exceptions::init_vectors();
-        }
-
-        // Discover + bring up the GICv2 so the scheduler's spawn IPIs target
-        // a configured controller (the kthread switches here are the
-        // cooperative `step` loop, but the scheduler still configures the
-        // controller on spawn). Prove the base is *discovered*, not assumed.
-        gic::configure(POISON_GIC_BASE, POISON_GIC_BASE);
-        if gic::configure_from_fdt(&fdt).is_none() || gic::current().0 != gic::DEFAULT_GICD_BASE {
-            fail("gic not discovered");
-        }
-        // SAFETY: called once on the boot core with a stack established and
-        // the vectors installed.
-        unsafe {
-            tairix_itest_gic::init_boot_cpu().expect("the GIC comes up");
-        }
-
-        // Build the live scheduler over the arch port, then install the
-        // window-backed stack tier over that port's cross-CPU invalidation
-        // and draw one stack from it — the production allocation path.
-        // Per-CPU bookkeeping backing for this single-CPU vertical.
-        static ARCH_STORAGE: tairix_arch_aarch64::Aarch64ArchStorage<1> =
-            tairix_arch_aarch64::Aarch64ArchStorage::new();
-        let arch = Arc::new(Aarch64Arch::new(&ARCH_STORAGE, BOOT_CPU, counter_hz));
-        let arch_static: &'static Aarch64Arch = Box::leak(Box::new(Arc::clone(&arch)));
-        let Some(kwspace) = AddressSpace::new_kernel_window(tables) else {
-            fail("kernel window space");
-        };
-        let kvmap: &'static dyn KernelVirtMap = Box::leak(Box::new(
-            KernelRemap::<_, PortIrqControl>::new(window, kwspace, arch_static),
-        ));
-        install_kernel_stacks(frames, &SPAWN_TABLE_PHYSMAP, kvmap);
-
-        let Some(stack) = alloc_kernel_stack() else {
-            fail("no kernel stack: neither the window tier nor the fallback could supply one");
-        };
-        // The tier lays a stack out as `[guard slot | usable run]`, so the
-        // guard is the page below the usable base. A `BoxStack` fallback
-        // would have handed back heap memory outside the window, which is
-        // the regression this check catches before the kthread runs.
-        let usable_base = stack.top() - stack.usable_bytes();
-        let guard = usable_base - STACK_GUARD_BYTES;
-        if !window.contains(guard) {
-            fail("stack is not window-backed");
-        }
-        GUARD_SLOT.store(guard, core::sync::atomic::Ordering::Release);
-        // The usable run must be mapped and writable, or the abort below
-        // would prove nothing about the guard.
-        // SAFETY: the run was installed by the tier and is exclusive to this
-        // stack, which nothing is running on yet.
-        unsafe {
-            core::ptr::write_volatile(usable_base as *mut u8, 0x5A);
-            if core::ptr::read_volatile(usable_base as *const u8) != 0x5A {
-                fail("usable stack not writable");
-            }
-        }
-
-        let Ok(sched) = Scheduler::new(SchedulerConfig::defaults_for(1), arch) else {
-            fail("scheduler new");
-        };
-
-        // The first byte a contiguous downward overrun crosses: the highest
-        // byte of the unmapped guard slot.
-        let target = guard + STACK_GUARD_BYTES - 1;
-        let spawned = spawn_kthread_with_stack(
-            &sched,
-            ContextSwitchHal::new(),
-            stack,
-            BOOT_CPU,
-            Priority::Normal,
-            move |_yielder| {
-                // Overrun the usable stack into the (unmapped) guard slot:
-                // touch the highest guard byte, the first byte a contiguous
-                // downward overrun crosses. This must fault synchronously.
-                // SAFETY: the access is *expected* to fault — the guard slot
-                // is unmapped. The write is volatile so it is not elided; if
-                // the MMU wrongly permitted it the body simply returns and
-                // the drain loop below reports the guard FAILURE.
-                unsafe {
-                    core::ptr::write_volatile(target as *mut u8, 0xA5);
-                }
-            },
-        );
-        if spawned.is_err() {
-            fail("spawn kthread");
-        }
-        note(
-            SO_TEST_SPAWNED,
-            "aarch64 stack-overrun test: kthread spawned on the window-backed stack",
-        );
-
-        // Drive the cooperative dispatch loop. The first `step` enters the
-        // kthread, whose overrun faults into `on_fault` (which exits PASS).
-        // If the guard slot were wrongly left mapped the body would return
-        // (Exit) and the loop would drain — a guard regression we report
-        // below rather than letting it pass silently.
-        let mut steps = 0u64;
-        while sched.live_task_count() != 0 && steps < MAX_STEPS {
-            let _ = sched.step(BOOT_CPU);
-            steps += 1;
-        }
-
-        // Reaching here means the kthread overran without faulting — the
-        // guard was not enforced. Fail loudly.
-        log(
-            &SERIAL_SINK,
-            &Event {
-                level: Level::Error,
-                id: SO_TEST_FAIL,
-                message:
-                    "aarch64 stack-overrun test: kthread overran the guard slot without faulting",
-                fields: &[Field {
-                    key: "drained",
-                    value: tairix_log::FieldValue::Str(if sched.live_task_count() == 0 {
-                        "yes"
-                    } else {
-                        "timeout"
-                    }),
-                }],
-            },
-        );
-        qemu_exit::exit_failure(FAIL_NO_FAULT);
-    }
-
-    /// Log a setup failure and report it to QEMU. Never returns.
-    fn fail(what: &'static str) -> ! {
-        log(
-            &SERIAL_SINK,
-            &Event {
-                level: Level::Error,
-                id: SO_TEST_FAIL,
-                message: "aarch64 stack-overrun test: setup failed",
-                fields: &[Field {
-                    key: "stage",
-                    value: tairix_log::FieldValue::Str(what),
-                }],
-            },
-        );
-        qemu_exit::exit_failure(FAIL_SETUP);
+    tairix_itest_boot_chassis::observed_kernel! {
+        witness: Overrun<Aarch64> = Overrun::new(),
+        level: Level::Info,
+        before: tairix_test_stack_overrun_vertical::claim_fault_slot::<Aarch64>,
     }
 }
 
-// --- Host stub -----------------------------------------------------
 #[cfg(not(itest_aarch64))]
 fn main() {}

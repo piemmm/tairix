@@ -40,7 +40,6 @@ pub fn cross_compile_pie_elf(
         recipe: Recipe::Program,
         profile,
         floor: &floor,
-        env: &[],
     };
     let shared = build.lock().map_err(|e| format!("image: {e}"))?;
     // A program's first build in a configuration compiles its sysroot from

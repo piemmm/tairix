@@ -199,7 +199,7 @@ unsafe extern "C" fn tairix_arch_riscv64_takeover_continue(thin: usize) -> ! {
         // SAFETY: interrupts are masked; `wfi` merely idles the parked hart
         // until the operator resets the machine.
         unsafe {
-            core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
+            core::arch::asm!("wfi", options(nostack, preserves_flags));
         }
     }
 }

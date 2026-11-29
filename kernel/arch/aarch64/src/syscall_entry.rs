@@ -11,11 +11,8 @@
 //!   syscall number (`x8`) out of the saved register frame into the
 //!   architecture-neutral `tairix_abi` `[u64; SYSCALL_MAX_ARGS]` layout —
 //!   the same layout the x86_64 and riscv64 ports build (one ABI, no duplication).
-//! * The dispatch callback the syscall path forwards each `svc` to,
-//!   mirroring the [`crate::preempt`] timer-callback design. The
-//!   architecture-neutral validation / capability / audit dispatcher
-//!   lives in `kernel/syscall` and is installed by the downstream boot
-//!   binary; the arch port never re-implements it.
+//! * Forwarding each `svc` to the dispatch callback the boot binary
+//!   publishes through [`tairix_arch_api::syscall`].
 //!
 //! # Calling convention
 //!
@@ -27,14 +24,13 @@
 //!
 //! # Host testability
 //!
-//! The `ESR` decode, the argument packing, the callback storage, and
-//! [`dispatch_svc`] all build and are unit-tested on the host
-//! ([`SyscallFrame`] is host-constructible).
+//! The `ESR` decode, the argument packing and the forward all build and are
+//! unit-tested on the host ([`SyscallFrame`] is host-constructible).
 
 use tairix_abi::SYSCALL_MAX_ARGS;
+use tairix_arch_api::syscall::{dispatch_callback, SyscallDispatchFn};
 
 use crate::fault::exception_class;
-use tairix_sync::FnCell;
 
 /// `ESR_EL1.EC` code for an `svc` executed in AArch64 state (ARM ARM
 /// Table D17-2). The user-space syscall path.
@@ -100,52 +96,20 @@ pub fn syscall_frame_from_saved(saved: &[u64; SAVED_GPRS]) -> SyscallFrame {
     }
 }
 
-/// Signature of the Rust callback the syscall path forwards each syscall
-/// to. `number` is the user's `x8`; `args_ptr` points at a
-/// `[u64; SYSCALL_MAX_ARGS]` the handler built on its stack. The return
-/// value is written back into the frame's `x0`. Identical to the x86_64
-/// and riscv64 dispatch signatures so the binary installs one shim
-/// shape.
-pub type SyscallDispatchFn =
-    extern "C" fn(number: u64, args_ptr: *const [u64; SYSCALL_MAX_ARGS]) -> u64;
-
-/// The dispatch callback, empty until the binary installs it.
-static SYSCALL_DISPATCH_CALLBACK: FnCell<SyscallDispatchFn> = FnCell::empty();
-
-/// Install the per-binary dispatch callback. Called once during boot,
-/// before user space is entered. Storing a `fn` (not a closure) keeps it
-/// safe to invoke from exception context.
-pub fn set_dispatch_callback(cb: SyscallDispatchFn) {
-    SYSCALL_DISPATCH_CALLBACK.install(cb);
-}
-
-/// Read back the installed dispatch callback, if any. Test/diagnostic.
-#[must_use]
-pub fn dispatch_callback() -> Option<SyscallDispatchFn> {
-    SYSCALL_DISPATCH_CALLBACK.load()
-}
-
-#[cfg(test)]
-fn clear_dispatch_for_tests() {
-    SYSCALL_DISPATCH_CALLBACK.clear();
-}
-
-/// Dispatch an `svc` captured in `frame` to the installed callback.
-///
-/// Reads the syscall number from `frame.number` (`x8`) and the arguments
-/// from `frame.args` (`x0`–`x5`), forwards them to the dispatch
-/// callback, and writes the result back into `frame.args[0]` (`x0`).
-/// Returns `false` (and leaves `frame` untouched) when no callback is
-/// installed — the exception handler treats that as a fail-closed
-/// condition, exactly as the other ports do.
+/// Dispatch the `svc` captured in `frame` to the installed callback, its
+/// answer written into `x0`: `false`, with `frame` untouched, where none is
+/// installed, which the exception handler fails closed on.
 #[must_use]
 pub fn dispatch_svc(frame: &mut SyscallFrame) -> bool {
-    let Some(cb) = dispatch_callback() else {
+    forward(dispatch_callback(), frame)
+}
+
+fn forward(callback: Option<SyscallDispatchFn>, frame: &mut SyscallFrame) -> bool {
+    let Some(callback) = callback else {
         return false;
     };
     let args = frame.args;
-    let ret = cb(frame.number, &raw const args);
-    frame.args[0] = ret;
+    frame.args[0] = callback(frame.number, &raw const args);
     true
 }
 
@@ -192,9 +156,8 @@ mod tests {
     static LAST_ARG0: AtomicU64 = AtomicU64::new(0);
 
     extern "C" fn host_dispatch(number: u64, args_ptr: *const [u64; SYSCALL_MAX_ARGS]) -> u64 {
-        // SAFETY: `args_ptr` points at the live `args` array `dispatch_svc`
-        // built from the frame; reading it for the duration of the call
-        // is sound.
+        // SAFETY: `args_ptr` points at the live `args` array `forward` built
+        // from the frame; reading it for the duration of the call is sound.
         let args = unsafe { &*args_ptr };
         LAST_NUMBER.store(number, Ordering::Relaxed);
         LAST_ARG0.store(args[0], Ordering::Relaxed);
@@ -203,21 +166,16 @@ mod tests {
 
     #[test]
     fn dispatch_forwards_and_writes_result() {
-        clear_dispatch_for_tests();
-        // No callback installed → fail closed, frame untouched.
         let mut frame = SyscallFrame {
             args: [9, 0, 0, 0, 0, 0],
             number: 42,
         };
-        assert!(!dispatch_svc(&mut frame));
-        assert_eq!(frame.args[0], 9);
+        assert!(!forward(None, &mut frame), "no callback fails closed");
+        assert_eq!(frame.args[0], 9, "and leaves the frame untouched");
 
-        set_dispatch_callback(host_dispatch);
-        assert!(dispatch_svc(&mut frame));
+        assert!(forward(Some(host_dispatch), &mut frame));
         assert_eq!(LAST_NUMBER.load(Ordering::Relaxed), 42);
         assert_eq!(LAST_ARG0.load(Ordering::Relaxed), 9);
-        // Result written back into x0.
-        assert_eq!(frame.args[0], 0x1234);
-        clear_dispatch_for_tests();
+        assert_eq!(frame.args[0], 0x1234, "the answer lands in x0");
     }
 }

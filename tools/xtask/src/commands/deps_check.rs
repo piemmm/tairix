@@ -105,9 +105,8 @@ pub struct Crate {
 /// Empty: every grandfathered edge has been burned down. The final entries were
 /// the x86_64 production binary's bring-up edges
 /// (`tairix-kernel → {tairix-kernel-core, tairix-arch-x86_64, tairix-drvhost, tairix-drv-bus-virtio}`).
-/// That binary is the image-assembly seam, not a kernel subsystem, so it is now
-/// classified as [`Layer::Tooling`] (see [`classify`]) — the x86_64 analogue of
-/// the downstream `tests/integration/riscv64_boot` consumer — rather than
+/// That binary is every port's image-assembly seam, not a kernel subsystem, so
+/// it is classified as [`Layer::Tooling`] (see [`classify`]) rather than
 /// grandfathered.
 const GRANDFATHERED: &[(&str, &str)] = &[];
 
@@ -124,13 +123,11 @@ pub fn classify(rel_dir: &str) -> Layer {
     } else if rel_dir == "kernel/core" {
         Layer::KernelCore
     } else if rel_dir == "kernel/tairix-kernel" {
-        // The final-image production binary is the x86_64 image-assembly
-        // seam, not a kernel subsystem. It is the one place that wires the
-        // arch port, `kernel/core`, the driver host, and the boot-time bus
-        // driver into a bootable image, so it legitimately names crates
-        // across strata — exactly like the downstream
-        // `tests/integration/riscv64_boot` consumer. It is therefore
-        // outside the product layering.
+        // The final-image production binary is every port's image-assembly
+        // seam, not a kernel subsystem: it wires the arch port, `kernel/core`,
+        // the driver host and the boot-time bus driver into a bootable image,
+        // so it names crates across strata and sits outside the product
+        // layering.
         Layer::Tooling
     } else if rel_dir == "kernel/arch/api" {
         Layer::ArchApi
@@ -791,8 +788,8 @@ required-features = [\n    \"model\",\n    \"slow\",\n]\n";
         // migrated onto the Arch HAL exactly like x86_64. Its boot
         // pipeline (`RiscvBinArch` `KernelArch` wrapper, `BootInfo`
         // assembly, boot-state slots) and the `IrqController` bridge over
-        // its PLIC moved into the downstream boot consumer
-        // (`tests/integration/riscv64_boot`), so the arch crate names only
+        // its PLIC moved into the kernel binary
+        // (`kernel/tairix-kernel/src/riscv64`), so the arch crate names only
         // `kernel/arch/api` + `lib/*`. None of the former
         // `tairix-arch-riscv64 -> kernel/{core,mem,sec,irq,sched-api}`
         // edges may return or be re-grandfathered.
@@ -899,8 +896,8 @@ required-features = [\n    \"model\",\n    \"slow\",\n]\n";
         // subsystem. It is classified as `Tooling` (outside the product
         // layering) so it may wire the arch port, `kernel/core`, the
         // driver host, and the boot-time bus driver into a bootable image
-        // — the x86_64 analogue of `tests/integration/riscv64_boot`. None
-        // of those bring-up edges may be re-grandfathered, and the
+        // for every port. None of those bring-up edges may be
+        // re-grandfathered, and the
         // grandfather list as a whole stays empty.
         assert_eq!(classify("kernel/tairix-kernel"), Layer::Tooling);
         let root = workspace_root();

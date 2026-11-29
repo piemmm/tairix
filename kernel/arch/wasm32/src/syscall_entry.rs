@@ -10,11 +10,8 @@
 //! * Marshalling the argument words into the architecture-neutral
 //!   `tairix_abi` `[u64; SYSCALL_MAX_ARGS]` layout — the same layout the
 //!   bare-metal ports build (one ABI, no duplication).
-//! * The dispatch callback the entry forwards each syscall to, mirroring
-//!   the bare-metal ports' design. The architecture-neutral validation /
-//!   capability / audit dispatcher lives in `kernel/syscall` and is
-//!   installed by the downstream boot module; the arch port never
-//!   re-implements it.
+//! * Forwarding each syscall to the dispatch callback the boot module
+//!   publishes through [`tairix_arch_api::syscall`].
 //!
 //! # Interrupts during the syscall body
 //!
@@ -34,11 +31,11 @@
 //!
 //! # Host testability
 //!
-//! The argument packing, the callback storage, and [`dispatch_syscall`]
-//! all build and are unit-tested on the host.
+//! The argument packing and the forward build and are unit-tested on the
+//! host.
 
 use tairix_abi::SYSCALL_MAX_ARGS;
-use tairix_sync::FnCell;
+use tairix_arch_api::syscall::{dispatch_callback, SyscallDispatchFn};
 
 /// Pack the syscall argument words into the canonical `tairix_abi`
 /// layout. The order matches the ABI definition pinned in
@@ -56,46 +53,21 @@ pub const fn pack_raw_args(
     [a0, a1, a2, a3, a4, a5]
 }
 
-/// Signature of the Rust callback the entry path forwards each syscall
-/// to. `number` is the user's syscall number; `args_ptr` points at a
-/// `[u64; SYSCALL_MAX_ARGS]` the entry built on its stack. The return
-/// value is the syscall result. Identical to the bare-metal ports'
-/// `SyscallDispatchFn` so the boot module installs one shim shape.
-pub type SyscallDispatchFn =
-    extern "C" fn(number: u64, args_ptr: *const [u64; SYSCALL_MAX_ARGS]) -> u64;
-
-/// The dispatch callback, empty until the binary installs it.
-static SYSCALL_DISPATCH_CALLBACK: FnCell<SyscallDispatchFn> = FnCell::empty();
-
-/// Install the per-binary dispatch callback. Called once during boot,
-/// before user space runs. Storing a `fn` (not a closure) keeps it safe
-/// to invoke from the syscall entry.
-pub fn set_dispatch_callback(cb: SyscallDispatchFn) {
-    SYSCALL_DISPATCH_CALLBACK.install(cb);
-}
-
-/// Read back the installed dispatch callback, if any. Test/diagnostic.
-#[must_use]
-pub fn dispatch_callback() -> Option<SyscallDispatchFn> {
-    SYSCALL_DISPATCH_CALLBACK.load()
-}
-
-#[cfg(test)]
-fn clear_dispatch_for_tests() {
-    SYSCALL_DISPATCH_CALLBACK.clear();
-}
-
-/// Dispatch a syscall to the installed callback.
-///
-/// Packs `args` into the canonical `tairix_abi` layout and forwards them
-/// with `number` to the dispatch callback, returning its result. Returns
-/// `None` when no callback is installed — the entry treats that as a
-/// fail-closed condition, exactly as the bare-metal
-/// ports do.
+/// Dispatch syscall `number` with `args` to the installed callback: its
+/// answer, or none where no callback is installed, which the entry fails
+/// closed on.
 #[must_use]
 pub fn dispatch_syscall(number: u64, args: [u64; SYSCALL_MAX_ARGS]) -> Option<u64> {
-    let cb = dispatch_callback()?;
-    Some(cb(number, &raw const args))
+    forward(dispatch_callback(), number, args)
+}
+
+fn forward(
+    callback: Option<SyscallDispatchFn>,
+    number: u64,
+    args: [u64; SYSCALL_MAX_ARGS],
+) -> Option<u64> {
+    let callback = callback?;
+    Some(callback(number, &raw const args))
 }
 
 #[cfg(test)]

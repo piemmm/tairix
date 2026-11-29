@@ -71,11 +71,24 @@ use crate::CpuId;
 /// is armed one-shot to one quantum only when a CPU has a competitor, and
 /// disarmed otherwise. The value lives here, once, so the aarch64 and
 /// riscv64 ports (which both derive their per-quantum counter-tick
-/// interval via `interval_for_hz(discovered_hz, DEFAULT_PREEMPT_QUANTUM_HZ)`)
-/// share a single definition rather than each carrying their own copy. The x86_64 port arms its LAPIC one-shot from a
-/// calibration expressed in microseconds and keeps its own period; a port
-/// whose silicon genuinely wants a different slice overrides locally.
+/// interval via [`interval_for_hz`]) share a single definition. The x86_64
+/// port arms its LAPIC one-shot from a calibration expressed in
+/// microseconds and keeps its own period.
 pub const DEFAULT_PREEMPT_QUANTUM_HZ: u64 = 100;
+
+/// The counter ticks one slice spans at `hz` slices per second on a
+/// `counter_hz` clock: never zero, so a slice rate above the clock's cannot
+/// arm a timer that re-fires without progress, and a zero rate divides by
+/// one.
+#[must_use]
+pub const fn interval_for_hz(counter_hz: u64, hz: u64) -> u64 {
+    let interval = counter_hz / if hz == 0 { 1 } else { hz };
+    if interval == 0 {
+        1
+    } else {
+        interval
+    }
+}
 
 /// The scheduler-tick callback a [`Timer`] invokes on every tick.
 ///
@@ -239,11 +252,9 @@ pub mod conformance {
 
     /// Arming a one-shot deadline and disarming are total operations that
     /// never panic for any input — including a zero deadline (clamped by
-    /// the port) and a disarm of an already-stopped timer. The cross-core *effect* (an interrupt actually firing once)
-    /// is not observable from a single-threaded host test; it is proven
-    /// by the `preempt_el0_qemu_*` verticals. Here we only pin that the
-    /// two arming verbs are callable and harmless on the port's real
-    /// handle.
+    /// the port) and a disarm of an already-stopped timer. The interrupt
+    /// actually firing is not observable from a host test; the scheduling
+    /// vertical (`tests/integration/sched_vertical`) proves it.
     fn arm_and_disarm_are_total<T: Timer + ?Sized>(timer: &T) {
         timer.arm_oneshot(1);
         timer.arm_oneshot(0);
@@ -407,5 +418,22 @@ pub mod conformance {
                 callback: FnCell::empty(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interval_for_hz;
+
+    #[test]
+    fn an_interval_divides_the_clock_by_the_rate() {
+        assert_eq!(interval_for_hz(10_000_000, 100), 100_000);
+        assert_eq!(interval_for_hz(1000, 100), 10);
+    }
+
+    #[test]
+    fn an_interval_is_never_zero_and_a_zero_rate_divides_by_one() {
+        assert_eq!(interval_for_hz(10, 100), 1);
+        assert_eq!(interval_for_hz(1000, 0), 1000);
     }
 }

@@ -21,10 +21,13 @@
 //      segment registers because no segment swap is required between
 //      two ring-0 kernel tasks (ring-0→ring-3 transitions are the
 //      syscall/sysret commit's job, not this routine's).
-//   5. Interrupts may be enabled. We make no atomic guarantees about
-//      *delivery* of an interrupt across the switch: the caller is
-//      responsible for masking interrupts (e.g. via CLI / STI around
-//      the call) if it needs the switch to be uninterruptible.
+//   5. `RFLAGS.IF` is saved with each suspended continuation and
+//      restored only after the inbound stack and registers are complete.
+//      The all-ones marker in a synthesised first-run frame means inherit
+//      the dispatcher's current `IF`; every later frame holds the exact
+//      saved bit. The switch makes no atomic guarantee about interrupt
+//      delivery across it: a caller needing it uninterruptible masks
+//      interrupts around the call.
 
 .section .text
 .global tairix_arch_x86_64_switch
@@ -37,14 +40,15 @@ tairix_arch_x86_64_switch:
     // is pushed last, so the resulting frame the resume half pops is, in
     // ascending address order (lowest = last pushed = first popped):
     //
-    //   [rsp + 0x00]  rdi  (= prev pointer at entry — see below)
-    //   [rsp + 0x08]  r15
-    //   [rsp + 0x10]  r14
-    //   [rsp + 0x18]  r13
-    //   [rsp + 0x20]  r12
-    //   [rsp + 0x28]  rbx
-    //   [rsp + 0x30]  rbp
-    //   [rsp + 0x38]  return address pushed by the call site
+    //   [rsp + 0x00]  RFLAGS.IF, alone
+    //   [rsp + 0x08]  rdi  (= prev pointer at entry — see below)
+    //   [rsp + 0x10]  r15
+    //   [rsp + 0x18]  r14
+    //   [rsp + 0x20]  r13
+    //   [rsp + 0x28]  r12
+    //   [rsp + 0x30]  rbx
+    //   [rsp + 0x38]  rbp
+    //   [rsp + 0x40]  return address pushed by the call site
     //
     // `TaskCtx::prepare` seeds a synthetic copy of exactly this frame
     // (with `rdi` = the task's first-run argument and the return address
@@ -65,6 +69,8 @@ tairix_arch_x86_64_switch:
     pushq   %r14
     pushq   %r15
     pushq   %rdi
+    pushfq
+    andq    $0x200, (%rsp)
 
     // Record outgoing %rsp into prev.rsp.
     //
@@ -78,9 +84,10 @@ tairix_arch_x86_64_switch:
     movq    0(%rsi), %rsp
 
     // Pop the inbound task's saved state in the reverse of the suspend
-    // sequence. The last popq lands the new %rdi (== inbound task's
-    // first-run argument or the saved %rdi from a prior suspend, both
-    // of which are documented in the suspend half above).
+    // sequence: its interrupt word into scratch %rax, then %rdi (the
+    // inbound task's first-run argument or the saved %rdi from a prior
+    // suspend, both documented in the suspend half above).
+    popq    %rax
     popq    %rdi
     popq    %r15
     popq    %r14
@@ -88,6 +95,18 @@ tairix_arch_x86_64_switch:
     popq    %r12
     popq    %rbx
     popq    %rbp
+
+    // Restore the inbound continuation's interrupt flag last. A fresh
+    // frame carries all ones and inherits the dispatcher's current IF.
+    cmpq    $-1, %rax
+    je      1f
+    testl   $0x200, %eax
+    jz      2f
+    sti
+    jmp     1f
+2:
+    cli
+1:
 
     // `ret` pops the return address the *inbound* task left on its
     // stack — either a synthesised `entry` (first run) or the address

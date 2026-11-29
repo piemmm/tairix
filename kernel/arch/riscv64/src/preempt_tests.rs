@@ -53,21 +53,6 @@ fn callback_round_trips() {
 }
 
 #[test]
-fn interval_for_hz_divides_the_timebase() {
-    // 10 MHz timebase (the QEMU `virt` default) at 100 Hz → 100_000.
-    assert_eq!(interval_for_hz(10_000_000, 100), 100_000);
-}
-
-#[test]
-fn interval_for_hz_clamps_to_at_least_one() {
-    // hz greater than the timebase would divide to 0; clamp to 1 so the
-    // timer always advances.
-    assert_eq!(interval_for_hz(100, 1000), 1);
-    // hz == 0 is treated as 1 Hz (no division by zero).
-    assert_eq!(interval_for_hz(50, 0), 50);
-}
-
-#[test]
 fn diagnostic_slots_start_clear() {
     let _guard = test_state_lock();
     clear_for_tests();

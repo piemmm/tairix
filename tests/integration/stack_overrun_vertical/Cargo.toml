@@ -1,0 +1,31 @@
+[package]
+name = "tairix-test-stack-overrun-vertical"
+description = "plans/OPEN-DEFECTS.md D82: the window-backed kthread stack verticals over the production boot. Once the boot completes, a stack drawn from the tier it installed must lie in the kernel remap window, and a kthread spawned on it must fault synchronously, on its own stack, at the guard slot's highest byte the moment it stores there. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[build-dependencies]
+tairix-itest-harness = { path = "../harness", version = "=0.0.0" }
+
+[dependencies]
+tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+tairix-itest-finisher = { path = "../finisher", version = "=0.0.0" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+tairix-arch-api = { path = "../../../kernel/arch/api", version = "=0.0.0" }
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
+tairix-itest-port-kernel = { path = "../port_kernel", version = "=0.0.0" }
+tairix-kernel-core = { path = "../../../kernel/core", version = "=0.0.0" }
+tairix-kernel-sched-eevdf = { path = "../../../kernel/sched/eevdf", version = "=0.0.0" }
+tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+tairix-sync = { path = "../../../lib/sync", version = "=0.0.0" }

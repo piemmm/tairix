@@ -36,7 +36,7 @@ fn feed_syscall(witness: &SupervisionWitness, comm: &str, syscall: &str) -> bool
             value: FieldValue::Str(syscall),
         },
     ];
-    witness.observe(&syscall_event(&fields))
+    witness.passed(&syscall_event(&fields))
 }
 
 /// Drive the whole cycle: the session exits, having been waited on, and a
@@ -44,7 +44,7 @@ fn feed_syscall(witness: &SupervisionWitness, comm: &str, syscall: &str) -> bool
 fn drive_full_cycle(witness: &SupervisionWitness) -> bool {
     feed_syscall(witness, SUPERVISOR_COMM, WAIT_SYSCALL);
     feed_syscall(witness, SESSION_COMM, EXIT_SYSCALL);
-    witness.observe(&spawn_event())
+    witness.passed(&spawn_event())
 }
 
 /// The name the kernel attests for the session is the `.app` stem, not the
@@ -73,7 +73,7 @@ fn a_longer_boot_service_list_never_completes_the_witness() {
     let witness = SupervisionWitness::new();
     for _ in 0..7 {
         feed_syscall(&witness, SUPERVISOR_COMM, "spawn");
-        witness.observe(&spawn_event());
+        witness.passed(&spawn_event());
     }
     for (comm, syscall) in [
         ("sysinfod", "call_create"),
@@ -103,7 +103,7 @@ fn another_process_exiting_never_advances_the_witness() {
     feed_syscall(&witness, SUPERVISOR_COMM, WAIT_SYSCALL);
     for comm in ["timed", "devmgr", "confd"] {
         feed_syscall(&witness, comm, EXIT_SYSCALL);
-        assert!(!witness.observe(&spawn_event()));
+        assert!(!witness.passed(&spawn_event()));
     }
     assert_eq!(witness.stage(), Stage::AwaitSessionExit);
 }
@@ -115,7 +115,7 @@ fn a_spawn_before_the_session_exits_never_completes_the_witness() {
     let witness = SupervisionWitness::new();
     feed_syscall(&witness, SUPERVISOR_COMM, WAIT_SYSCALL);
     for _ in 0..20 {
-        assert!(!witness.observe(&spawn_event()));
+        assert!(!witness.passed(&spawn_event()));
     }
     assert_eq!(witness.stage(), Stage::AwaitSessionExit);
 }
@@ -127,12 +127,12 @@ fn a_relaunch_without_a_reaping_supervisor_never_completes_the_witness() {
     let witness = SupervisionWitness::new();
     feed_syscall(&witness, SESSION_COMM, EXIT_SYSCALL);
     assert_eq!(witness.stage(), Stage::AwaitRelaunch);
-    assert!(!witness.observe(&spawn_event()));
+    assert!(!witness.passed(&spawn_event()));
     assert_eq!(witness.stage(), Stage::AwaitRelaunch);
 
     // The reap arriving later still completes it on the next image.
     feed_syscall(&witness, SUPERVISOR_COMM, WAIT_SYSCALL);
-    assert!(witness.observe(&spawn_event()));
+    assert!(witness.passed(&spawn_event()));
 }
 
 /// The session exiting is not by itself the cycle: the replacement has to be
@@ -153,7 +153,7 @@ fn the_witness_stays_complete_once_the_cycle_is_observed() {
     for (comm, syscall) in [("timed", EXIT_SYSCALL), (SUPERVISOR_COMM, "spawn")] {
         assert!(feed_syscall(&witness, comm, syscall));
     }
-    assert!(witness.observe(&spawn_event()));
+    assert!(witness.passed(&spawn_event()));
     assert_eq!(witness.stage(), Stage::Complete);
 }
 
@@ -174,7 +174,7 @@ fn unrelated_or_malformed_records_leave_the_witness_untouched() {
             value: FieldValue::Str(SESSION_COMM),
         }],
     };
-    assert!(!witness.observe(&other));
+    assert!(!witness.passed(&other));
 
     let untyped = [
         Field {
@@ -186,9 +186,9 @@ fn unrelated_or_malformed_records_leave_the_witness_untouched() {
             value: FieldValue::Str(EXIT_SYSCALL),
         },
     ];
-    assert!(!witness.observe(&syscall_event(&untyped)));
+    assert!(!witness.passed(&syscall_event(&untyped)));
 
     let no_fields: [Field<'_>; 0] = [];
-    assert!(!witness.observe(&syscall_event(&no_fields)));
+    assert!(!witness.passed(&syscall_event(&no_fields)));
     assert_eq!(witness.stage(), Stage::AwaitSessionExit);
 }

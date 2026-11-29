@@ -251,7 +251,7 @@ impl<'b> Service<'b> {
     /// Serve `supplier` until the service ends, answering why it did.
     pub fn run<S: Supplier + ?Sized>(self, supplier: &mut S) -> Ended {
         let clock = tairix_rt::ClockDelay::new();
-        let timed_out = -i64::from(Errno::TimedOut.as_i32());
+        let timed_out = Errno::TimedOut.to_syscall();
         let set = self.set;
         let mut member = |op: WaitSetOp, port: u64| {
             tairix_rt::waitset_ctl(set, op, WaitSourceKind::PortRoom, port, ROOM_TOKEN) == 0
@@ -333,7 +333,7 @@ pub fn rtc<R: Rtc + ?Sized>(chip: &mut R) -> i32 {
         rtc_ipc::REPLY_LEN,
         RTC_ENDPOINT_DEPTH,
     );
-    if bound == -i64::from(Errno::AlreadyExists.as_i32()) {
+    if bound == Errno::AlreadyExists.to_syscall() {
         return end(
             DriverExit::Declined,
             &[step("rtc: another clock chip serves the machine")],

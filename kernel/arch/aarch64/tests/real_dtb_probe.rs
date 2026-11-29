@@ -2,7 +2,7 @@
 //! discovery walks — console selection, the BCM2711 GPIO controller, the
 //! `VideoCore` mailbox, the `/memory` window, the SD card's rails, and the
 //! EMMC2 node's DMA window — over the *pinned* Pi 4
-//! firmware DTB, exactly as `boot_aarch64::configure_mmio_from_dtb` does
+//! firmware DTB, exactly as `aarch64::boot::configure_mmio_from_dtb` does
 //! on metal. The synthetic `raspi_like_arm` fixture covers the shapes;
 //! this test pins the walks against the real 55 KiB tree (its node
 //! order, depth, and property layout), where a parser defect would

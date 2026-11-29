@@ -323,13 +323,10 @@ fn directory(stamp: Option<Time64>) -> Result<Object, Refusal> {
 
 /// The number `leaf` spells in decimal, without a leading zero.
 fn parse_decimal(leaf: &[u8]) -> Option<usize> {
-    if leaf.is_empty() || leaf.len() > DIGITS_MOST || (leaf[0] == b'0' && leaf.len() > 1) {
+    if leaf.len() > DIGITS_MOST {
         return None;
     }
-    leaf.iter().try_fold(0usize, |number, &byte| {
-        let digit = byte.checked_sub(b'0').filter(|&digit| digit < 10)?;
-        number.checked_mul(10)?.checked_add(usize::from(digit))
-    })
+    usize::try_from(tairix_digits::decimal::parse_canonical(leaf)?).ok()
 }
 
 #[cfg(test)]

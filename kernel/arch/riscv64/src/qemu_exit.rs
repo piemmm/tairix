@@ -105,7 +105,7 @@ fn park_forever() -> ! {
         // SAFETY: `wfi` is a well-defined wait-for-interrupt hint on
         // riscv64. Looping defends against a wake-up.
         unsafe {
-            core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
+            core::arch::asm!("wfi", options(nostack, preserves_flags));
         }
     }
 }

@@ -15,33 +15,31 @@
 
 #[cfg(itest_x86_64)]
 mod kernel {
-    use core::fmt::Write as _;
-    use core::panic::PanicInfo;
+    use tairix_itest_finisher::failure_table;
+    use tairix_itest_port_kernel::{fail, note, Boot};
 
-    use tairix_arch_x86_64::panic::handle_panic_via_serial;
-    use tairix_arch_x86_64::{qemu_exit, serial};
+    failure_table! {
+        /// Why the run ended other than on its fatal record.
+        enum Step {
+            /// The guard took the push.
+            PushReturned = 1 => "the push into the boot stack's guard returned instead of faulting",
+        }
+    }
 
     extern "C" {
         /// The boot stack's lowest byte, through the kernel window.
         static boot_stack_bottom_high: u8;
     }
 
-    #[panic_handler]
-    fn fatal_double_fault_qemu_x86_64_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_serial(info)
-    }
+    tairix_itest_port_kernel::serial_panic!();
+    tairix_itest_port_kernel::entry!(run);
 
-    /// Entry point for the freestanding kernel.
-    #[no_mangle]
-    pub extern "C" fn kernel_main(_boot_info: u64) -> ! {
-        let mut com1 = serial::Serial::init(serial::COM1_BASE);
+    /// Push one word below the boot stack.
+    fn run(_boot: Boot) -> ! {
+        note("fatal_double_fault: pushing below the boot stack");
         // Taking the extern's address is a link-time constant; it is never
         // dereferenced here.
         let bottom = core::ptr::addr_of!(boot_stack_bottom_high) as u64;
-        let _ = writeln!(
-            com1,
-            "[fatal_double_fault] x86_64: pushing below the boot stack at {bottom:#x}"
-        );
         // SAFETY: moves `rsp` to the boot stack's lowest byte, pushes one word
         // into the guard below it and restores `rsp`. Under the kernel root
         // the guard is read-only, so the push faults and the CPU takes `#DF`
@@ -57,14 +55,9 @@ mod kernel {
                 saved = out(reg) _,
             );
         }
-        let _ = writeln!(
-            com1,
-            "[fatal_double_fault] x86_64 FAILED: the boot stack's guard took a write"
-        );
-        qemu_exit::exit_failure()
+        fail(Step::PushReturned)
     }
 }
 
-// Host stub. The crate is only meaningful on the bare-metal target.
 #[cfg(not(itest_x86_64))]
 fn main() {}

@@ -1,0 +1,25 @@
+[package]
+name = "tairix-test-blkio-fault-vertical"
+description = "plans/FIX-IO.md IO2: the block-transport fault vertical on the user chassis. The tests/integration/blkio_fault_program fixture drives the ticketed call endpoint, the per-request deadline, the reply wait-set and the reap and cancel paths as a serving block driver would; the vertical passes only on its exit of 0. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[build-dependencies]
+tairix-itest-harness = { path = "../harness", version = "=0.0.0" }
+# The kernel's syscall CFI tag, stamped into the program so the production
+# loader admits it.
+tairix-kernel-syscall = { path = "../../../kernel/syscall", version = "=0.0.0" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+tairix-itest-user-chassis = { path = "../user_chassis", version = "=0.0.0" }

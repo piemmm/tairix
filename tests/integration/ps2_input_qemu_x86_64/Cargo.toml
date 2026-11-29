@@ -40,18 +40,23 @@ name = "tairix-test-ps2-qemu-x86-64"
 path = "src/main.rs"
 
 [build-dependencies]
-tairix-crypto = { path = "../../../lib/crypto", version = "=0.0.0" }
-tairix-itest-harness = { path = "../harness", version = "=0.0.0" }
+tairix-itest-harness = { path = "../harness", version = "=0.0.0", features = ["driver-image"] }
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 
 [target.'cfg(all(target_arch = "x86_64", target_os = "none"))'.dependencies]
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+tairix-arch-api = { path = "../../../kernel/arch/api", version = "=0.0.0" }
 tairix-arch-x86_64 = { path = "../../../kernel/arch/x86_64", version = "=0.0.0", features = ["sched-arch"] }
 tairix-caps = { path = "../../../lib/caps", version = "=0.0.0" }
-tairix-crypto = { path = "../../../lib/crypto", version = "=0.0.0" }
 tairix-drv-input-ps2 = { path = "../../../drivers/input/ps2", version = "=0.0.0" }
-tairix-drvhost = { path = "../../../userland/system/drvhost", version = "=0.0.0" }
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
+tairix-itest-driver-gate = { path = "../driver_gate", version = "=0.0.0" }
+tairix-itest-finisher = { path = "../finisher", version = "=0.0.0" }
+tairix-itest-port-kernel = { path = "../port_kernel", version = "=0.0.0" }
 tairix-kernel = { path = "../../../kernel/tairix-kernel", version = "=0.0.0" }
+tairix-kernel-core = { path = "../../../kernel/core", version = "=0.0.0" }
 tairix-kernel-irq = { path = "../../../kernel/irq", version = "=0.0.0" }
 tairix-kernel-sec = { path = "../../../kernel/sec", version = "=0.0.0" }
 tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+tairix-sync = { path = "../../../lib/sync", version = "=0.0.0" }
+

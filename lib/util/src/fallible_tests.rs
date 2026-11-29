@@ -2,7 +2,7 @@
 
 use super::{
     boxed_array, collected, concatenated, copied, filled, grow_to, joined, push, read_snapshot,
-    reserve, trim, try_push, written, zeroed,
+    record_page, reserve, trim, try_push, written, zeroed,
 };
 use alloc::vec::Vec;
 use tairix_abi::Errno;
@@ -228,4 +228,38 @@ fn text_grows_by_what_is_written_and_keeps_it() {
         "a refusal is answered"
     );
     assert!(refused.is_empty(), "and leaves the text as it was");
+}
+
+#[test]
+fn a_record_page_holds_whole_records_from_its_offset() {
+    let records = [0x0102_u16, 0x0304, 0x0506];
+    let page = |offset, max| record_page(&records, offset, max, |word: &u16| word.to_be_bytes());
+    assert_eq!(page(0, 8), Ok([1, 2, 3, 4, 5, 6].to_vec()));
+    assert_eq!(page(1, 1), Ok([3, 4].to_vec()));
+    assert_eq!(
+        page(2, 8),
+        Ok([5, 6].to_vec()),
+        "the last page stops at the end"
+    );
+    assert_eq!(page(0, 0), Ok(Vec::new()));
+}
+
+#[test]
+fn an_offset_past_the_end_pages_nothing_however_large() {
+    let records = [7_u8, 8];
+    for offset in [2, 3, u64::from(u32::MAX), u64::MAX] {
+        assert_eq!(
+            record_page(&records, offset, usize::MAX, |byte: &u8| [*byte]),
+            Ok(Vec::new()),
+            "offset {offset}"
+        );
+    }
+}
+
+#[test]
+fn a_record_page_is_reserved_to_its_exact_length() {
+    let page = record_page(0_u32..5, 1, 3, u32::to_le_bytes).expect("room");
+    assert_eq!(page.len(), 12);
+    assert_eq!(page.capacity(), 12);
+    assert_eq!(&page[..4], &1_u32.to_le_bytes());
 }

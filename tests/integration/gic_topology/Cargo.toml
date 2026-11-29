@@ -1,6 +1,6 @@
 [package]
 name = "tairix-itest-gic"
-description = "The GIC topology an aarch64 test kernel hands gic::init: its CPUs' slots, and a GICv3's redistributor regions read from the board's tree into storage that lives as long as the kernel. Test scaffolding: nothing in TAIRiX itself links it."
+description = "The board an aarch64 test kernel reads and the GIC it brings up: the tree and its counter frequency, the GIC found through it over a poisoned base, and the topology gic::init is handed, its CPUs' slots and a GICv3's redistributor regions kept as long as the kernel runs. Test scaffolding: nothing in TAIRiX itself links it."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -570,13 +570,7 @@ fn parse_optional_path(field: &str) -> Option<&str> {
 /// Parse a `u32` with no sign, no leading `+`, and no leading zeros (other
 /// than `"0"` itself), so every value has exactly one accepted spelling.
 fn parse_u32(text: &str) -> Option<u32> {
-    if text.is_empty() || (text.len() > 1 && text.starts_with('0')) {
-        return None;
-    }
-    if !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
+    u32::try_from(tairix_digits::decimal::parse_canonical(text.as_bytes())?).ok()
 }
 
 /// Parse the comma-separated supplementary-gid list (empty allowed).

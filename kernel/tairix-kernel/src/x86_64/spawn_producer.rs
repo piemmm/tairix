@@ -191,7 +191,7 @@ impl ArchImageBuilder for X86_64ProcessSpawn {
             .page_table_allocator()
             .ok_or_else(|| refuse_build(ctx, "page_table_allocator_unwired"))?;
         let table_frames = page_table_source(pt_frames)?;
-        let dynamic = spawn_layout::dynamic_windows(pt_frames, &WINDOWS, super::USER_VA_TOP);
+        let dynamic = spawn_layout::dynamic_windows(&WINDOWS, super::USER_VA_TOP);
 
         // Parsed against the kernel's own compiled-in syscall CFI tag (a
         // mismatch fails closed), placed, and given its CPU set before the

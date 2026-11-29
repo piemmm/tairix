@@ -265,7 +265,7 @@ fn a_service_bundle_is_read_from_system_before_the_root_is_served() {
     system.write_at(run, 0, b"R").expect("contents");
 
     let cell: &'static LateFilesystem<Box<dyn KernelFs>> =
-        Box::leak(Box::new(LateFilesystem::new()));
+        tairix_kernel_core::forever(Box::new(LateFilesystem::new()));
     cell.install_vfs(system_vfs().expect("the production VFS builds"))
         .expect("install");
     let handle = DriverHandle::from_raw(SYSTEM_MOUNT_HANDLE).expect("handle");
@@ -288,7 +288,8 @@ fn a_service_bundle_is_read_from_system_before_the_root_is_served() {
         supplementary_gids: alloc::vec::Vec::new(),
         capability_grants: CapabilitySet::empty(),
     });
-    let identities: &'static LateIdentity = Box::leak(Box::new(LateIdentity::new()));
+    let identities: &'static LateIdentity =
+        tairix_kernel_core::forever(Box::new(LateIdentity::new()));
     identities
         .install(identity.verify(&NullSink).expect("identity table"))
         .expect("install identity");
@@ -351,9 +352,9 @@ fn a_volume_cache_the_heap_cannot_hold_is_refused() {
     }
     static AMPLE: Ample = Ample;
     let pressure: &'static tairix_reclaim::MemoryPressure =
-        Box::leak(Box::new(tairix_reclaim::MemoryPressure::over(&AMPLE)));
+        tairix_kernel_core::forever(Box::new(tairix_reclaim::MemoryPressure::over(&AMPLE)));
     let watches: &'static tairix_kernel_core::fswatch::WatchRegistry =
-        Box::leak(Box::new(tairix_kernel_core::fswatch::WatchRegistry::new()));
+        tairix_kernel_core::forever(Box::new(tairix_kernel_core::fswatch::WatchRegistry::new()));
     let identity = [0x3C; 16];
     let whole = core::mem::size_of::<CachedFs<RwMockFs>>();
     let built = tairix_fuzzseed::meter::refusing_above(whole - 1, || {

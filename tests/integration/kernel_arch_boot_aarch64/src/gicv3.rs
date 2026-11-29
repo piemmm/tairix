@@ -1,13 +1,12 @@
-//! The production aarch64 boot on a four-CPU GICv3 `virt` board: every
-//! secondary finds its redistributor and joins the kernel (`plans/IOMMU.md`
-//! IOM18.1).
+//! The production aarch64 boot on a four-CPU GICv3 `virt` board, on the
+//! default model: every secondary finds its redistributor and joins the
+//! kernel, and every core is held to PAN (`plans/IOMMU.md` IOM18.1).
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]
 #![deny(missing_docs)]
 
 #[cfg(itest_aarch64)]
-#[path = "kernel.rs"]
 mod kernel;
 
 /// Whether every core is held to PAN: the default model offers it.

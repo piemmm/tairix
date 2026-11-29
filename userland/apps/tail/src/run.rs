@@ -187,7 +187,7 @@ mod program {
             let ret = waitset_ctl(set, WaitSetOp::Add, WaitSourceKind::File, handle, handle);
             // Already-watching (`AlreadyExists`) is success for an idempotent
             // watch; any other negative result is the real refusal.
-            if ret >= 0 || ret == -i64::from(Errno::AlreadyExists.as_i32()) {
+            if ret >= 0 || ret == Errno::AlreadyExists.to_syscall() {
                 Ok(())
             } else {
                 Err(Errno::from_syscall(ret))

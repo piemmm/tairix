@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-preempt-wake-qemu-aarch64"
-description = "Regression QEMU integration test: prove a NON-timer interrupt taken from EL0 involuntarily preempts a sole, CPU-bound EL0 task when the per-CPU need-resched latch is set. The kernel spawns the pure-Rust el0_spinner (a busy loop that issues no syscall) as the SINGLE runnable task, so the tickless scheduler never arms the preemption one-shot; just before entering EL0 the spinner's kthread sends itself a reschedule SGI (IPI). The SGI is delivered on the first EL0 instruction: its handler latches need_resched (note_preempt_tick), and the fix drives the EL0 preempt point on return-to-EL0 for ANY interrupt, so the latch-gated preempt callback reschedules. Before the fix the SGI only latched (the preempt point ran only for the timer PPI) and the sole spinner ran unpreempted forever -> harness timeout. PASS once the preempt callback fired at least once AND the spinner, resumed mid-loop, still completed and exited."
+description = "P-1 QEMU integration test: the IPI-preemption vertical (tests/integration/sched_vertical) on the aarch64 virt board."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,44 +11,13 @@ publish = false
 [lints]
 workspace = true
 
-# Regression vertical for the interrupt-return-to-EL0 need-resched fix. The
-# fixture program (`tairix-test-el0-spinner`) is built position-independent by
-# `build.rs` and converted to an `rxe` blob carrying the kernel's compiled-in
-# syscall CFI tag, exactly as the sibling `preempt_el0_qemu_aarch64` vertical
-# does. The distinguishing setup: the spinner is the SOLE runnable task (so the
-# tickless scheduler never arms the preemption timer) and a self-directed
-# reschedule SGI — a NON-timer interrupt — is the only thing that can return
-# control to the scheduler. PASS proves the SGI, taken from EL0, drove the
-# preempt point via the latch; a runaway that never preempts times out
-# (fail-loud).
-#
-# The `test-hooks` feature is on by default. Release builds that enable it are
-# rejected by the `compile_error!` guard in `src/main.rs` (no
-# hacks; fail closed).
-[features]
-default = ["test-hooks"]
-test-hooks = []
-
 [[bin]]
 name = "tairix-test-preempt-wake-qemu-aarch64"
 path = "src/main.rs"
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
-# The production direct map the fixture reaches its frames through.
-tairix-kernel = { path = "../../../kernel/tairix-kernel", version = "=0.0.0" }
-tairix-itest-gic = { path = "../gic_topology", version = "=0.0.0" }
-tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
-tairix-arch-api = { path = "../../../kernel/arch/api", version = "=0.0.0" }
-tairix-kalloc = { path = "../../../lib/kalloc", version = "=0.0.0" }
-tairix-arch-aarch64 = { path = "../../../kernel/arch/aarch64", version = "=0.0.0" }
-tairix-itest-finisher = { path = "../finisher", version = "=0.0.0" }
-tairix-fdt = { path = "../../../lib/fdt", version = "=0.0.0" }
-tairix-kernel-core = { path = "../../../kernel/core", version = "=0.0.0" }
-tairix-kernel-mem = { path = "../../../kernel/mem", version = "=0.0.0" }
-tairix-kernel-sched-eevdf = { path = "../../../kernel/sched/eevdf", version = "=0.0.0" }
-tairix-kernel-syscall = { path = "../../../kernel/syscall", version = "=0.0.0" }
-tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+tairix-itest-user-chassis = { path = "../user_chassis", version = "=0.0.0" }
+tairix-test-sched-vertical = { path = "../sched_vertical", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-itest-harness = { path = "../harness", version = "=0.0.0" }
-tairix-kernel-syscall = { path = "../../../kernel/syscall", version = "=0.0.0" }

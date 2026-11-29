@@ -253,7 +253,10 @@ pub use hwtree::{
     node_endpoints_of, HwDriverTree, HwNodeLiveness, HwTreeSource, NodeEndpoints, NullHwTreeSource,
     NULL_HW_TREE,
 };
-pub use init::{kernel_main, InitError, KernelInitSpawner, Phase, SchedWaitQueueArch};
+pub use init::{
+    build_dma_quarantine, dispatch_until, kernel_main, publish_scheduler_hooks, InitError,
+    KernelInitSpawner, Phase, SchedWaitQueueArch,
+};
 pub use introspect::{IntrospectSource, NullIntrospectSource, NULL_INTROSPECT};
 pub use introspect_source::KernelIntrospectSource;
 pub use kthread::{
@@ -275,7 +278,7 @@ pub use peerwatch::PeerWatch;
 pub use pipe::{Pipe, PipeEnd, PipeRole, PIPE_CAPACITY};
 pub use preempt::{
     dispatcher_step, note_preempt_tick, preempt_current, preemption_count, settle_before_user,
-    take_preempt_pending, total_preemption_count, yield_if_owed,
+    take_preempt_pending, tick_count, total_preemption_count, yield_if_owed,
 };
 pub use proc_id::{mint_proc_id, mint_proc_id_bootstrap};
 pub use procsignal::{

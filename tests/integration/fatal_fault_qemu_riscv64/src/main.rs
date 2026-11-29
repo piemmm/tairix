@@ -14,21 +14,13 @@
 
 #[cfg(itest_riscv64)]
 mod kernel {
-    use core::fmt::Write as _;
-    use core::panic::PanicInfo;
+    use tairix_itest_port_kernel::Boot;
 
-    use tairix_arch_riscv64::handle_panic_via_serial;
-    use tairix_arch_riscv64::serial::SbiWriter;
+    tairix_itest_port_kernel::serial_panic!();
+    tairix_itest_port_kernel::entry!(run);
 
-    #[panic_handler]
-    fn fatal_fault_qemu_riscv64_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_serial(info)
-    }
-
-    /// Entry point for the freestanding kernel.
-    #[no_mangle]
-    pub extern "C" fn kernel_main(_hartid: u64, _dtb: u64) -> ! {
-        let _ = writeln!(SbiWriter, "[fatal_fault] riscv64: executing ebreak");
+    fn run(_boot: Boot) -> ! {
+        tairix_itest_port_kernel::note("fatal_fault: executing ebreak");
         // SAFETY: `ebreak` raises a breakpoint the armed trap vector takes to
         // the fatal path, which parks the hart, so nothing runs after it.
         unsafe {
@@ -37,6 +29,5 @@ mod kernel {
     }
 }
 
-// Host stub. The crate is only meaningful on the bare-metal target.
 #[cfg(not(itest_riscv64))]
 fn main() {}

@@ -8,34 +8,22 @@
 #![deny(missing_docs)]
 
 #[cfg(itest_riscv64)]
-mod vertical;
+mod kernel;
 
-/// Where the run proves the unit keeps its translations: the tables of the
-/// stage the kernel takes of a unit walking one.
 #[cfg(itest_riscv64)]
-const TABLES: tairix_itest_translation_witness::Tables =
-    tairix_itest_translation_witness::Tables::Walked(
-        tairix_itest_translation_witness::Stage::Second,
-    );
+use tairix_itest_translation_witness::{Faults, Interrupts, Registers, Run, Stage, Tables};
 
-/// How the board's interrupts arrive: each PCI function's messages confined
-/// to its own file, the unit raising its notice in the hart's.
+/// The unit walks the stage the kernel takes of one walking tables; each PCI
+/// function's messages are confined to its own file, the unit raising its
+/// notice in the hart's, which takes every identity in any mode; its
+/// registers lie where the board fixes them, in a node the tree holds.
 #[cfg(itest_riscv64)]
-const INTERRUPTS: tairix_itest_translation_witness::Interrupts =
-    tairix_itest_translation_witness::Interrupts::Remapped {
-        extended: the_hart_takes_every_notice,
-    };
-
-/// The hart's file takes every identity the controller gives a notice: there
-/// is no mode it must enter first.
-#[cfg(itest_riscv64)]
-fn the_hart_takes_every_notice() -> bool {
-    true
-}
-
-/// Where the unit's registers must lie: anywhere, the board fixing them.
-#[cfg(itest_riscv64)]
-const REGISTERS_FROM: u64 = 0;
+const RUN: Run = Run {
+    interrupts: Interrupts::Remapped { extended: None },
+    tables: Tables::Walked(Stage::Second),
+    faults: Faults::Served,
+    registers: Registers::AtOrAbove(0),
+};
 
 #[cfg(not(itest_riscv64))]
 fn main() {}

@@ -1,0 +1,20 @@
+[package]
+name = "tairix-test-unlock-vertical"
+description = "plans/NEW-NAMESPACE.md: the root-unlock verticals' witness over the production boot. It passes once the unlocked root's users database is installed, which only an unlock the boot admitted reaches. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
+tairix-kernel = { path = "../../../kernel/tairix-kernel", version = "=0.0.0" }
+tairix-log = { path = "../../../lib/log", version = "=0.0.0" }

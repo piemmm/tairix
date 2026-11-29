@@ -11633,7 +11633,7 @@ where
                 .cpu_times(arg, records_that_fit(out_cap, CpuTimeRecord::WIRE_LEN)?)?,
             IntrospectDomain::Seats => self
                 .seat_registry
-                .records(arg, records_that_fit(out_cap, SeatRecord::WIRE_LEN)?),
+                .records(arg, records_that_fit(out_cap, SeatRecord::WIRE_LEN)?)?,
             IntrospectDomain::MemoryPressure => self.introspect.memory_pressure()?,
             IntrospectDomain::MemoryPressureBand => self.introspect.memory_pressure_band()?,
             IntrospectDomain::MemoryTotalBytes => self.introspect.memory_total_bytes()?,
@@ -11650,11 +11650,11 @@ where
                 .cpu_info(arg, records_that_fit(out_cap, CpuInfoRecord::WIRE_LEN)?)?,
             IntrospectDomain::Irqs => self
                 .irq
-                .records(arg, records_that_fit(out_cap, IrqRecord::WIRE_LEN)?),
+                .records(arg, records_that_fit(out_cap, IrqRecord::WIRE_LEN)?)?,
             IntrospectDomain::Crashes => self
                 .crashes
-                .page(arg, records_that_fit(out_cap, CrashRecord::WIRE_LEN)?),
-            IntrospectDomain::VolumeRemovals => crate::introspect_source::record_page(
+                .page(arg, records_that_fit(out_cap, CrashRecord::WIRE_LEN)?)?,
+            IntrospectDomain::VolumeRemovals => tairix_util::fallible::record_page(
                 &self.volume_service.removals()?,
                 arg,
                 records_that_fit(out_cap, VolumeRemovalRecord::WIRE_LEN)?,
@@ -12911,6 +12911,15 @@ where
             parent_id
         };
 
+        // A display's seat is reserved before its node is published, so a
+        // refusal leaves nothing published.
+        let seat = match decoded.class() {
+            Some(tairix_abi::hwtree::HwDeviceClass::Display) => {
+                Some(self.seat_registry.reserve_display()?)
+            }
+            _ => None,
+        };
+
         // Publish under the emitter's own node into the live hardware tree,
         // bumping the generation that wakes the device manager's reactive
         // autoload (the same change channel `hw_tree_wait` observes). The
@@ -12926,17 +12935,14 @@ where
         // kernel-assigned node id
         // once published, so the emitter can later retract this child by id
         // (a USB host controller removing the interface node on a port-down).
-        let class = decoded.class();
         let node_id = self.hw_tree.publish(parent_id, decoded)?;
 
-        // A display-class node is a seat: publishing one mints an
-        // independent seat for it through the one discovery path, so a
-        // hotplugged display becomes ownable with no reboot
-        // (`plans/DISPLAY.md` D6). A new input-routing destination coming
-        // into existence is a security-relevant topology change, so it is
+        // A display-class node is a seat, so a hotplugged display becomes
+        // ownable with no reboot (`plans/DISPLAY.md` D6). A new input-routing
+        // destination is a security-relevant topology change, so it is
         // audited with the seat and node ids.
-        if class == Some(tairix_abi::hwtree::HwDeviceClass::Display) {
-            let seat_id = self.seat_registry.attach_display(node_id);
+        if let Some(seat) = seat {
+            let seat_id = seat.attach(node_id);
             crate::audit::emit(
                 self.audit,
                 tairix_log::Level::Info,
@@ -32601,7 +32607,10 @@ mod tests {
         seat.acquire(SEAT_PRIMARY, SeatOwner(7))
             .expect("fresh seat is acquirable");
         // A discovery-created seat pages after the boot seat.
-        let hotplug_seat = seat.attach_display(5);
+        let hotplug_seat = seat
+            .reserve_display()
+            .expect("the seat is reserved")
+            .attach(5);
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
         )
@@ -46125,7 +46134,8 @@ mod tests {
     /// node destroys it again — hotplug with no reboot (`plans/DISPLAY.md`
     /// D6). Both topology changes are audited with the seat and node ids,
     /// and every operation naming the dead seat — including the still-held
-    /// lease — fails closed after the removal.
+    /// lease — fails closed after the removal. A display the heap refuses a
+    /// seat is never published, its emitter told.
     #[test]
     fn hotplug_display_node_creates_and_destroys_its_seat() {
         install_trace_filter();
@@ -46187,19 +46197,11 @@ mod tests {
             h.hw_emit_node(&ctx, 0x1000, tairix_abi::HwNode::WIRE_LEN),
             Ok(100)
         );
-        let created = sink
-            .snapshot()
-            .into_iter()
-            .find(|ev| ev.id == AuditEvent::SeatCreated.id())
-            .expect("seat-created audit record present");
-        assert!(created
-            .fields
-            .iter()
-            .any(|(key, value)| key == "seat" && value == "1"));
-        assert!(created
-            .fields
-            .iter()
-            .any(|(key, value)| key == "node" && value == "100"));
+        assert_audited(
+            sink,
+            AuditEvent::SeatCreated,
+            &[("seat", "1"), ("node", "100")],
+        );
         // The new seat is live, ownable, and independent of the boot seat.
         assert_eq!(h.display_acquire(&wm, 1), Ok(1));
         assert_eq!(seat.owner(SEAT_PRIMARY), None);
@@ -46208,21 +46210,31 @@ mod tests {
         // names it, and every call naming the dead seat fails closed —
         // including the still-held lease.
         assert_eq!(h.hw_remove_node(&ctx, 100, 0), Ok(0));
-        let destroyed = sink
-            .snapshot()
-            .into_iter()
-            .find(|ev| ev.id == AuditEvent::SeatDestroyed.id())
-            .expect("seat-destroyed audit record present");
-        assert!(destroyed
-            .fields
-            .iter()
-            .any(|(key, value)| key == "seat" && value == "1"));
+        assert_audited(sink, AuditEvent::SeatDestroyed, &[("seat", "1")]);
         assert_eq!(h.display_acquire(&wm, 1), Err(Errno::NotFound));
         assert_eq!(
             h.display_release(&wm, 1, ReleaseSurface::Text),
             Err(Errno::NotFound)
         );
         assert_eq!(seat.record(1), None);
+
+        let published = source.published.read().len();
+        crate::test_alloc::refuse_allocations_from_on_current_thread(
+            crate::seat::HOTPLUG_SLOT_BYTES,
+        );
+        let refused = h.hw_emit_node(&ctx, 0x1000, tairix_abi::HwNode::WIRE_LEN);
+        crate::test_alloc::refuse_allocations_on_current_thread(false);
+        assert_eq!(refused, Err(Errno::OutOfMemory));
+        assert_eq!(
+            source.published.read().len(),
+            published,
+            "a display refused its seat is never published"
+        );
+        assert_eq!(
+            h.hw_emit_node(&ctx, 0x1000, tairix_abi::HwNode::WIRE_LEN),
+            Ok(101)
+        );
+        assert!(seat.record(2).is_some(), "the next display gets a seat");
     }
 
     /// The central recursive-PCI(e) case: a bus driver

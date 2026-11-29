@@ -1,0 +1,23 @@
+[package]
+name = "tairix-test-timesync-vertical"
+description = "plans/TIMESYNC.md: the time verticals' witnesses over the production boot. The wall clock is set from the planted real-time clock's reading, or from the fixture time server's sample, which the server sends after a spoof the clock must not take; and once network time is switched off and on, the sample sets it again. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
+tairix-itest-witness = { path = "../witness", version = "=0.0.0" }
+tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+tairix-test-netstack-wire = { path = "../netstack_wire", version = "=0.0.0" }
+tairix-test-rtc-fixture = { path = "../rtc_fixture", version = "=0.0.0" }
+tairix-timesync = { path = "../../../lib/timesync", version = "=0.0.0" }

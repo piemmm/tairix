@@ -22,9 +22,13 @@
 #      registers are caller-saved per the RISC-V ABI and carry no live
 #      state across the call boundary. Kernel code runs with `sstatus.FS`
 #      enabled, so the FP moves are legal here.
-#   5. Interrupts may be enabled; this routine makes no atomic guarantee
-#      about interrupt *delivery* across the switch. A caller needing an
-#      uninterruptible switch masks `sstatus.SIE` around the call.
+#   5. `sstatus.SIE` is saved with each suspended continuation and
+#      restored only after the inbound stack and registers are complete.
+#      The all-ones marker in a synthesised first-run frame means inherit
+#      the dispatcher's current `SIE`; every later frame holds the exact
+#      saved bit. The switch makes no atomic guarantee about interrupt
+#      delivery across it: a caller needing it uninterruptible masks
+#      `SIE` around the call.
 
 .section .text
 # Module-level assembly does not inherit the target's `D` extension, which the
@@ -37,10 +41,10 @@
 
 tairix_arch_riscv64_switch:
     # --- Suspend half ---
-    # Reserve a 208-byte frame and save ra, s0..s11, a0, fs0..fs11 in
-    # ascending address order so the resume half restores them by the same
-    # offsets.
-    addi    sp, sp, -208
+    # Reserve a 224-byte frame and save ra, s0..s11, a0, fs0..fs11 and the
+    # `SIE` bit in ascending address order so the resume half restores them
+    # by the same offsets; the last slot pads the frame to 16 bytes.
+    addi    sp, sp, -224
     sd      ra, 0(sp)
     sd      s0, 8(sp)
     sd      s1, 16(sp)
@@ -70,6 +74,9 @@ tairix_arch_riscv64_switch:
     fsd     fs9, 184(sp)
     fsd     fs10, 192(sp)
     fsd     fs11, 200(sp)
+    csrr    t0, sstatus
+    andi    t0, t0, 2
+    sd      t0, 208(sp)
 
     # Record outgoing sp into prev.sp. a0 still holds `prev`.
     sd      sp, 0(a0)
@@ -106,7 +113,16 @@ tairix_arch_riscv64_switch:
     fld     fs9, 184(sp)
     fld     fs10, 192(sp)
     fld     fs11, 200(sp)
-    addi    sp, sp, 208
+    # Restore the inbound continuation's interrupt mask last. A fresh frame
+    # carries all ones and inherits the dispatcher's current `SIE`.
+    ld      t0, 208(sp)
+    addi    sp, sp, 224
+    li      t1, -1
+    beq     t0, t1, 1f
+    andi    t0, t0, 2
+    csrci   sstatus, 2
+    csrs    sstatus, t0
+1:
 
     # `ret` jumps to `ra` — a synthesised `entry` (first run) or the
     # address after the inbound task's suspend-time call site.

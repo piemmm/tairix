@@ -17,13 +17,14 @@ path = "src/main.rs"
 
 # The program is a pure-Rust TAIRiX program, so it links the
 # pure-Rust userland runtime `tairix-rt` — never the C ABI (`crt0` + `abi-sys`),
-# which exists solely for non-Rust programs. It names
-# `tairix-abi` only for `OpenFlags`. Only on the native Tier-1 targets
+# which exists solely for non-Rust programs. Only on the native Tier-1 targets
 # (`target_os = "none"`); on the host it is an inert stub so
 # `cargo build --workspace` / clippy still cover it.
 [target.'cfg(target_os = "none")'.dependencies]
 tairix-rt = { path = "../../../lib/rt", version = "=0.0.0" }
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+tairix-test-file-map-wire = { path = "../file_map_wire", version = "=0.0.0" }
+tairix-test-program-support = { path = "../program_support", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

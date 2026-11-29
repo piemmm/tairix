@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use tairix_abi::sysinfo::{IrqRecord, IRQ_FLAG_QUARANTINED};
-use tairix_abi::IrqHandle;
+use tairix_abi::{Errno, IrqHandle};
 use tairix_collections::HashMap;
 use tairix_hash::BuildFastHash;
 use tairix_kernel_sec::ProcessId;
@@ -427,7 +427,7 @@ impl Inner {
     }
 
     /// Every binding, in ascending line order and then bind order.
-    fn bindings(&self) -> impl Iterator<Item = &Binding> {
+    fn bindings(&self) -> impl Iterator<Item = &Binding> + Clone {
         self.lines.iter().flat_map(|line| &line.sharers)
     }
 
@@ -778,27 +778,27 @@ impl IrqTable {
     /// One record per binding, in ascending line order and then bind order:
     /// line id, the kernel-attested owning task, the line's fire count since
     /// boot, and its quarantine flag. Read-only; it grants no authority.
-    #[must_use]
-    pub fn records(&self, first: u64, max_records: usize) -> Vec<u8> {
-        let skip = usize::try_from(first).unwrap_or(usize::MAX);
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfMemory`] when the page cannot be held.
+    pub fn records(&self, first: u64, max_records: usize) -> Result<Vec<u8>, Errno> {
         let inner = self.inner.read();
-        let mut out = Vec::new();
-        for binding in inner.bindings().skip(skip).take(max_records) {
+        tairix_util::fallible::record_page(inner.bindings(), first, max_records, |binding| {
             let slot = binding.entry.line as usize;
             let flags = if self.quarantined[slot].load(Ordering::Acquire) {
                 IRQ_FLAG_QUARANTINED
             } else {
                 0
             };
-            let record = IrqRecord {
+            IrqRecord {
                 line: binding.entry.line,
                 flags,
                 owner: binding.entry.owner.0,
                 count: self.fires[slot].load(Ordering::Relaxed),
-            };
-            out.extend_from_slice(&record.to_le_bytes());
-        }
-        out
+            }
+            .to_le_bytes()
+        })
     }
 
     /// Fire `line`: mask the controller, then advance the line's fire count
@@ -1071,6 +1071,20 @@ mod tests {
     }
 
     #[test]
+    fn an_irq_page_the_heap_refuses_is_answered() {
+        let t = IrqTable::new(15);
+        t.bind(9, ProcessId(1)).expect("binds");
+        assert_eq!(
+            tairix_fuzzseed::meter::refusing_above(0, || t.records(0, 16)),
+            Err(Errno::OutOfMemory)
+        );
+        assert_eq!(
+            t.records(0, 16).map(|page| page.len()),
+            Ok(IrqRecord::WIRE_LEN)
+        );
+    }
+
+    #[test]
     fn a_bind_with_nothing_to_record_it_in_is_refused_and_leaves_no_trace() {
         let t = IrqTable::new(15);
         assert_eq!(
@@ -1245,7 +1259,7 @@ mod tests {
         t.fire(10, &ctl).expect("fire 10");
 
         // The whole table: two records in ascending line order.
-        let blob = t.records(0, 16);
+        let blob = t.records(0, 16).expect("a page");
         assert_eq!(blob.len(), 2 * IrqRecord::WIRE_LEN);
         let first = IrqRecord::from_bytes(&blob[..IrqRecord::WIRE_LEN]).expect("decode 0");
         let second = IrqRecord::from_bytes(&blob[IrqRecord::WIRE_LEN..]).expect("decode 1");
@@ -1259,15 +1273,15 @@ mod tests {
 
         // Paging: skip the first record, then a window past the end
         // terminates empty.
-        let page = t.records(1, 16);
+        let page = t.records(1, 16).expect("a page");
         assert_eq!(page.len(), IrqRecord::WIRE_LEN);
         let only = IrqRecord::from_bytes(&page).expect("decode page");
         assert_eq!(only.line, 10);
-        assert!(t.records(2, 16).is_empty());
-        assert!(t.records(99, 16).is_empty());
+        assert!(t.records(2, 16).expect("a page").is_empty());
+        assert!(t.records(99, 16).expect("a page").is_empty());
 
         // A limit of one takes only the first record.
-        let capped = t.records(0, 1);
+        let capped = t.records(0, 1).expect("a page");
         assert_eq!(capped.len(), IrqRecord::WIRE_LEN);
     }
 
@@ -1282,7 +1296,7 @@ mod tests {
         for _ in 0..=STORM_FIRE_BUDGET {
             let _ = t.fire(5, &ctl);
         }
-        let blob = t.records(0, 16);
+        let blob = t.records(0, 16).expect("a page");
         let record = IrqRecord::from_bytes(&blob[..IrqRecord::WIRE_LEN]).expect("decode");
         assert_eq!(record.line, 5);
         assert!(record.is_quarantined());
@@ -1300,7 +1314,7 @@ mod tests {
             .expect("a second owner shares the line");
         assert_eq!(t.len(), 2);
         assert_eq!(t.owner_of_line(7), Some(ProcessId(1)), "the earliest");
-        let blob = t.records(0, 16);
+        let blob = t.records(0, 16).expect("a page");
         assert_eq!(blob.len(), 2 * IrqRecord::WIRE_LEN, "one record each");
         let second = IrqRecord::from_bytes(&blob[IrqRecord::WIRE_LEN..]).expect("decode");
         assert_eq!((second.line, second.owner), (7, 2));

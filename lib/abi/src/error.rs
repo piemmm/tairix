@@ -503,6 +503,13 @@ impl Errno {
         self as i32
     }
 
+    /// The signed result a syscall returns for this refusal, `-errno`: the
+    /// encoding [`try_from_syscall`](Self::try_from_syscall) reverses.
+    #[must_use]
+    pub const fn to_syscall(self) -> i64 {
+        -(self.as_i32() as i64)
+    }
+
     /// Recover the [`Errno`] a syscall encoded as a negative signed result
     /// (`-errno`, the standard `abi-v1` convention), or `None` when the
     /// register carries no readable discriminant.
@@ -817,7 +824,8 @@ mod tests {
         let mut recovered = 0usize;
         for code in 1..=256i32 {
             if let Some(errno) = Errno::from_i32(code) {
-                let raw = -i64::from(code);
+                let raw = errno.to_syscall();
+                assert_eq!(raw, -i64::from(code));
                 assert_eq!(Errno::try_from_syscall(raw), Some(errno));
                 assert_eq!(Errno::from_syscall(raw), errno);
                 recovered += 1;

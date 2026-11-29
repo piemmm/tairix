@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-driver-register-program"
-description = "PLAN.md Stage 4.HW fixture: a minimal, separately-linked pure-Rust EL0 driver-stub program. Spawned by the consuming vertical (tests/integration/driver_spawn_qemu_aarch64) through the production parameterised spawn path (the Aarch64ProcessSpawn image builder), it reads the reply endpoint id its spawner placed in arg(1) of the validated startup vector, sends a DriverRegisterReply::registered record over the production ipc_send syscall, and exits 0 — completing the spawned-driver register handshake. Built PIE for the freestanding aarch64 target and converted to an rxe blob by the consuming test's build script."
+description = "PLAN.md Stage 4.HW fixture: a minimal pure-Rust user-mode driver stub. The driver verticals (tests/integration/driver_stub_vertical) autoload it through the production driver spawn; it resolves the reply port it was handed by name, checks its one device-resource grant, sends a DriverRegisterReply::registered record over the production ipc_send syscall and exits 0."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,16 +15,11 @@ workspace = true
 name = "tairix-test-driver-register-program"
 path = "src/main.rs"
 
-# The program is a pure-Rust TAIRiX program, so it links the
-# pure-Rust userland runtime `tairix-rt` — never the C ABI (`crt0` + `abi-sys`),
-# which exists solely for non-Rust programs. `tairix-abi`
-# supplies the `DriverRegisterReply` wire record the handshake is defined by
-# (`lib/abi/src/driver/register.rs` — the single wire definition). Only
-# on the native Tier-1 targets (`target_os = "none"`); on the host it is an
-# inert stub so `cargo build --workspace` / clippy still cover it.
 [target.'cfg(target_os = "none")'.dependencies]
 tairix-rt = { path = "../../../lib/rt", version = "=0.0.0" }
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+tairix-digits = { path = "../../../lib/digits", version = "=0.0.0" }
+tairix-test-driver-stub-wire = { path = "../driver_stub_wire", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

@@ -41,6 +41,9 @@
 #![no_std]
 #![deny(missing_docs)]
 
+#[cfg(test)]
+mod barrier_tests;
+
 // The boot trampoline, and the AP startup trampoline: a dedicated
 // `.ap_trampoline` section that `smp::install_trampoline` copies to a low
 // physical frame at run time. Both are bare-metal only, so a host build of
@@ -165,7 +168,7 @@ pub mod gdt;
 /// Feature-gated on `sched-arch` so a freestanding consumer that does
 /// not need the arch handle compiles neither this module nor the
 /// `tairix-arch-api` dependency it pulls in — e.g. the Stage-2 QEMU
-/// bin `tests/integration/memory_isolation`, which exercises
+/// bin `tests/integration/memory_isolation_qemu_x86_64`, which exercises
 /// page-table isolation rather than scheduling. The `tairix-kernel`
 /// bin enables the feature; see the `kernel/arch/x86_64/Cargo.toml`
 /// comment for the rationale (pay for what you use).

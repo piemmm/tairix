@@ -16,7 +16,7 @@
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
 use tairix_sync::irq::NopInterruptControl;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-use tairix_sync::irq::{InterruptControl, IrqState};
+use tairix_sync::irq::{InterruptControl, InterruptPark, IrqState};
 
 /// The interrupt-masking primitive host-testable code on this port names.
 ///
@@ -76,6 +76,7 @@ pub struct RflagsIrqControl;
 // state; `restore` re-enables IF (sti) only when it was set before, leaving an
 // already-masked state masked (reentrant), exactly as the trait requires. Both
 // instructions are well-defined in ring 0 and touch only the interrupt flag.
+// No block is `nomem`, so each is the compiler barrier the trait requires.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 unsafe impl InterruptControl for RflagsIrqControl {
     type State = RflagsState;
@@ -97,9 +98,33 @@ unsafe impl InterruptControl for RflagsIrqControl {
             // SAFETY: re-enable IF exactly as it was before `disable`; `sti`
             // touches only the interrupt flag.
             unsafe {
-                core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+                core::arch::asm!("sti", options(nostack, preserves_flags));
             }
         }
+    }
+}
+
+// SAFETY: `cli` and `sti` change only `RFLAGS.IF`. `sti; hlt; cli` enables
+// taking exactly as the halt begins (the `sti` shadow), so a pending interrupt
+// is taken during the halt and ends it, and `cli` leaves taking masked. No
+// block is `nomem`, so each is a compiler barrier.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+unsafe impl InterruptPark for RflagsIrqControl {
+    unsafe fn mask() {
+        // SAFETY: only `RFLAGS.IF` changes; the caller unmasks.
+        unsafe { core::arch::asm!("cli", options(nostack)) }
+    }
+
+    unsafe fn wait_masked() {
+        // SAFETY: entered with taking masked; the handler run during the halt
+        // may change memory, so this is no `nomem` block.
+        unsafe { core::arch::asm!("sti; hlt; cli", options(nostack)) }
+    }
+
+    unsafe fn unmask() {
+        // SAFETY: the caller vouches for the handlers; a pending interrupt is
+        // taken here, so this is no `nomem` block either.
+        unsafe { core::arch::asm!("sti", options(nostack)) }
     }
 }
 

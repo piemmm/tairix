@@ -579,44 +579,35 @@ impl<A: KernelArch + 'static> crate::preempt::PreemptCompetitor for SchedWaitQue
     }
 }
 
-/// Leak a [`SchedWaitQueueArch`] over the boot-leaked `KernelState` and
-/// install it as the global wait-queue hook (Design D P-2), so the
-/// explicit-wake (`crate::hw_tree_wake`) and timed-wake
-/// (`crate::timed_wake_sweep`) paths reach the live scheduler + arch
-/// without the wait-queue naming either concrete type. Set-once per boot; a stray re-install is a benign skip (this is
-/// the only caller). Factored out of `run_phases` to
-/// keep that function within its line budget.
-fn publish_wait_queue_arch<A: KernelArch + 'static>(state: &'static KernelState<A>) {
-    let wait_arch = SchedWaitQueueArch::leak(&state.scheduler, state.arch.as_ref());
-    let _ = crate::waitq::install_wait_arch(wait_arch);
-    // The same leaked adapter is the runaway-interrupt safety net's
-    // monotonic clock: installing it lets `IrqTable::fire` rate-account
-    // each line and quarantine a runaway one (a never-quiesced or hostile
-    // source) instead of letting it peg a CPU. Set-once; a stray
-    // re-install is a benign skip.
-    let _ = state.irq.set_clock(wait_arch);
-    // Give the CPU-lockup watchdog the live IRQ table so a hard-lockup
-    // report can attribute the stuck controller line to the driver that
-    // bound it (`stuck_owner=<task>`), or say `unbound` for a spurious /
-    // contained line no driver owns. The boot-leaked `KernelState` outlives
-    // the kernel, so `&state.irq` is `'static`. Set-once; a stray re-install
-    // is a benign skip.
-    crate::watchdog::install_irq_owner(&state.irq);
-    // The same leaked adapter answers the preempt path's "is there a
-    // runnable competitor on this CPU?" query, so a fired quantum tick
-    // reschedules only when a switch would change what runs (the tick
-    // still fires for a lone task — TAIRiX stays non-tickless under CFQ —
-    // but does not needlessly switch away from it, avoiding the
-    // per-quantum address-space/TLB churn that path would otherwise incur).
+/// Publish `scheduler` to everything that reaches the live scheduler without
+/// naming it: one leaked [`SchedWaitQueueArch`] becomes the wait-queue hook,
+/// `irq`'s runaway-line clock and the preempt path's competitor gate; the
+/// lockup watchdog is given `irq` to name a stuck line's driver; and the futex
+/// table is sized from the CPU count. Every install is set-once per boot.
+///
+/// # Errors
+///
+/// [`crate::waitq::WaitArchAlreadyInstalled`] when the hooks were already
+/// published, which leaves the earlier publication in place.
+pub fn publish_scheduler_hooks<A: KernelArch + 'static>(
+    scheduler: &'static Scheduler<A>,
+    arch: &'static A,
+    irq: &'static IrqTable,
+) -> Result<(), crate::waitq::WaitArchAlreadyInstalled> {
+    let wait_arch = SchedWaitQueueArch::leak(scheduler, arch);
+    crate::waitq::install_wait_arch(wait_arch)?;
+    // Rate-accounting each line lets the table quarantine a runaway source
+    // rather than let it peg a CPU.
+    let _ = irq.set_clock(wait_arch);
+    crate::watchdog::install_irq_owner(irq);
+    // A fired tick then switches only when that changes what runs, sparing a
+    // lone task the address-space churn.
     crate::preempt::install_competitor_gate(wait_arch);
-    // Size the futex's key→queue table from the discovered CPU count, so
-    // threads contending on *distinct* locks do not serialise on one bucket
-    // lock (`plans/THREADS.md` decision 5). Here in boot publication, before
-    // any thread exists to wait: the table is fixed by its first use, so a
-    // sizing that arrived after a key had resolved would be refused. The count
-    // itself is a contention choice — a build that skipped this still blocks
-    // and wakes exactly as specified, on one bucket.
-    crate::futex::init_buckets(state.scheduler.cpu_count() as usize);
+    // Threads on distinct locks then do not serialise on one bucket
+    // (`plans/THREADS.md` decision 5); the table is fixed by its first use,
+    // which is after this.
+    crate::futex::init_buckets(scheduler.cpu_count() as usize);
+    Ok(())
 }
 
 /// Type-erased secondary-CPU hand-off over the boot-leaked
@@ -1273,35 +1264,40 @@ fn service_between_dispatches<A: KernelArch>(arch: &A) {
     arch.pump_console_tx();
 }
 
-/// The kernel dispatch loop — the one definition every CPU runs, boot
-/// and secondary alike (`role` decides only who may end it).
-///
-/// Runs with device IRQs **enabled** so TAIRiX is fully preemptive:
-/// every in-kernel task and kthread the loop dispatches executes with
-/// interrupts deliverable, so a long in-kernel operation (a slow MMIO
-/// bring-up read, a busy driver poll) can no longer mask interrupts for
-/// its whole span and starve the preemption one-shot, the
-/// buffered-serial transmit drain, or an interrupt-driven waiter — the
-/// cooperative dispatch loop the charter forbids. A device IRQ taken
-/// mid-task services its source and returns to the same task (the
-/// kernel stays non-preemptible); its lock-free handler flags a
-/// deferred wake that [`service_between_dispatches`] performs here, in
-/// dispatcher context, where taking the scheduler/run-queue locks is
-/// safe.
-///
-/// The idle path parks race-free: it masks device IRQs, drains once more,
-/// and rechecks scheduler readiness (the local queue plus global overflow)
-/// before committing to sleep. The recheck covers a placement IPI that arrived
-/// and was consumed after `step` reported idle but before IRQ masking; any
-/// later IPI remains pending while masked and wakes
-/// [`KernelArch::wait_for_interrupt`]. Device IRQs are
-/// left masked when the loop returns: whichever way it ended, there is no
-/// dispatcher left on this CPU to service them.
+/// [`dispatch_until`] as `role` runs it: the boot CPU ends once no live task
+/// remains, a secondary never does.
 fn run_dispatch_loop<A: KernelArch>(
     scheduler: &Scheduler<A>,
     arch: &A,
     cpu: CpuId,
     role: DispatchRole,
+) {
+    dispatch_until(scheduler, arch, cpu, || {
+        matches!(role, DispatchRole::Boot) && scheduler.live_task_count() == 0
+    });
+}
+
+/// The kernel dispatch loop on `cpu` until `finished` holds — the one
+/// definition every CPU runs, boot and secondary alike, and any harness
+/// standing in for the boot path. `finished` is asked each time the loop
+/// regains the CPU: after a task ran and before an idle park.
+///
+/// Tasks run with device IRQs enabled, so a long in-kernel operation cannot
+/// starve the preemption one-shot, the console drain or an interrupt-driven
+/// waiter. An IRQ taken mid-task returns to that task; the wake its handler
+/// defers is performed between dispatches, where the scheduler's locks may be
+/// taken.
+///
+/// The idle path masks device IRQs, drains once more and rechecks readiness
+/// before parking, so a placement IPI consumed after `step` reported idle is
+/// not lost, and one arriving later stays pending to wake
+/// [`KernelArch::wait_for_interrupt`]. Device IRQs are left masked on return:
+/// no dispatcher is left on this CPU to service them.
+pub fn dispatch_until<A: KernelArch>(
+    scheduler: &Scheduler<A>,
+    arch: &A,
+    cpu: CpuId,
+    mut finished: impl FnMut() -> bool,
 ) {
     arch.set_device_irqs(true);
     loop {
@@ -1347,8 +1343,6 @@ fn run_dispatch_loop<A: KernelArch>(
         // preemptive load and the whole system loses timer/device progress.
         arch.set_device_irqs(true);
         match outcome {
-            // A task ran. On the boot CPU, stop once every task has
-            // exited so `kernel_main` halts; keep dispatching otherwise.
             Ok(StepOutcome::Ran(id)) => {
                 // A thread retired while it owed a death lands it here, where
                 // it executes nowhere; with no death owed anywhere this is one
@@ -1360,7 +1354,7 @@ fn run_dispatch_loop<A: KernelArch>(
                 // busy. Stamped with the top-of-loop instant so the span the
                 // governor folds covers the run rather than starting after it.
                 crate::cpufreq::note_active(cpu, now_ns);
-                if matches!(role, DispatchRole::Boot) && scheduler.live_task_count() == 0 {
+                if finished() {
                     break;
                 }
                 // Service the per-dispatch background work (deferred
@@ -1369,9 +1363,8 @@ fn run_dispatch_loop<A: KernelArch>(
                 // section is in flight.
                 service_between_dispatches(arch);
             }
-            // No runnable task this step. The boot CPU treats a fully
-            // drained system as finished; otherwise the live tasks are
-            // all parked (or homed elsewhere), so park this CPU until
+            // No runnable task this step. Unless finished, the live tasks
+            // are all parked (or homed elsewhere), so park this CPU until
             // the next interrupt — the scheduler's placement IPI when
             // work lands here, or a device IRQ — then re-step. Never
             // busy-spin (tickless idle).
@@ -1382,7 +1375,7 @@ fn run_dispatch_loop<A: KernelArch>(
                 // any, and folding those as work saturated the filter of a
                 // CPU that was a couple of percent busy.
                 crate::cpufreq::note_idle(cpu, now_ns);
-                if matches!(role, DispatchRole::Boot) && scheduler.live_task_count() == 0 {
+                if finished() {
                     break;
                 }
                 arch.set_device_irqs(false);
@@ -1486,6 +1479,31 @@ mod dispatch_loop_tests {
         )
         .expect("scheduler builds");
         (arch, scheduler)
+    }
+
+    #[test]
+    fn the_loop_ends_once_finished_holds_though_a_task_is_still_parked() {
+        let cpu = crate::test_boot::claim_cpu();
+        let (arch, scheduler) = bracket_cpus(cpu);
+        let parked = scheduler
+            .spawn(cpu, Priority::Normal, |_| TaskAction::Park)
+            .expect("task spawns");
+
+        let mut asked = 0_u32;
+        super::dispatch_until(&scheduler, arch.as_ref(), cpu, || {
+            asked += 1;
+            asked == 2
+        });
+
+        assert_eq!(
+            asked, 2,
+            "asked once after the run and once before the park"
+        );
+        assert_eq!(
+            scheduler.state_of(parked),
+            tairix_kernel_sched_api::TaskState::Parked,
+            "the loop ended with the task still live"
+        );
     }
 
     #[test]
@@ -2480,10 +2498,9 @@ fn run_phases<A: KernelArch>(
     // console's standing foreground instruction).
     let _ = crate::procsignal::install_foreground_signal(process_signal_concrete);
 
-    // Publish the wait-queue arch hook (Design D P-2) so the explicit /
-    // timed wake paths reach the live scheduler + arch (factored out to
-    // keep this function within the line budget).
-    publish_wait_queue_arch(state);
+    // The boot path publishes exactly once, so there is no earlier
+    // publication to find.
+    let _ = publish_scheduler_hooks(&state.scheduler, state.arch.as_ref(), &state.irq);
 
     // Kernel code with no sink of its own — the watchdog, the sleeping lock,
     // the in-kernel yield — reports through this one, which the panic path
@@ -2871,7 +2888,7 @@ fn live_producers<A: KernelArch>(
 /// the arch direct map it scrubs through and the hardware tree whose devices
 /// it holds memory for, or the fail-closed
 /// [`crate::devres::NULL_DMA_QUARANTINE`] when the port wires no direct map.
-fn build_dma_quarantine<A: KernelArch>(
+pub fn build_dma_quarantine<A: KernelArch>(
     arch: &'static A,
     frames: &'static FrameAllocator,
     devices: &'static (dyn crate::hwtree::HwTreeSource + 'static),

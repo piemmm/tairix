@@ -1,0 +1,41 @@
+[package]
+name = "tairix-test-mem-pin-vertical"
+description = "plans/STRESSTEST.md ST2: the mem_pin and mem_unpin vertical on the user chassis, and its four-CPU sibling, in which repeated blocking calls on a private production call endpoint must resume the caller across CPU migration with its integer, FP, stack, control-flow and address-space state intact. The vertical passes only when the tests/integration/mem_pin_program parent and its ipc role both exit 0. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[build-dependencies]
+tairix-itest-harness = { path = "../harness", version = "=0.0.0" }
+# The kernel's syscall CFI tag, stamped into the program so the production
+# loader admits it.
+tairix-kernel-syscall = { path = "../../../kernel/syscall", version = "=0.0.0" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+tairix-arch-api = { path = "../../../kernel/arch/api", version = "=0.0.0" }
+tairix-caps = { path = "../../../lib/caps", version = "=0.0.0" }
+tairix-digits = { path = "../../../lib/digits", version = "=0.0.0" }
+tairix-itest-port-kernel = { path = "../port_kernel", version = "=0.0.0" }
+tairix-itest-user-chassis = { path = "../user_chassis", version = "=0.0.0" }
+tairix-kernel = { path = "../../../kernel/tairix-kernel", version = "=0.0.0" }
+tairix-kernel-core = { path = "../../../kernel/core", version = "=0.0.0" }
+tairix-kernel-ipc = { path = "../../../kernel/ipc", version = "=0.0.0" }
+tairix-kernel-sched-api = { path = "../../../kernel/sched/api", version = "=0.0.0" }
+tairix-kernel-sched-eevdf = { path = "../../../kernel/sched/eevdf", version = "=0.0.0" }
+tairix-kernel-sec = { path = "../../../kernel/sec", version = "=0.0.0" }
+tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+tairix-sync = { path = "../../../lib/sync", version = "=0.0.0" }
+tairix-test-mem-pin-wire = { path = "../mem_pin_wire", version = "=0.0.0" }
+
+[target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
+tairix-arch-aarch64 = { path = "../../../kernel/arch/aarch64", version = "=0.0.0" }

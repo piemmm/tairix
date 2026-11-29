@@ -7,7 +7,7 @@
 //! trampoline expects a bare `extern "C" fn` callback that takes only
 //! a syscall number and an argument frame — there is no room in that
 //! ABI for borrowed kernel state. The
-//! `tairix_arch_x86_64::syscall_entry::set_dispatch_callback` step
+//! `tairix_arch_api::syscall::set_dispatch_callback` step
 //! therefore stays as it is in (c7-bin): it installs the binary's own
 //! `extern "C"` callback **before** `syscall` is enabled (the
 //! arch-level fail-closed ordering contract; see
@@ -129,8 +129,8 @@ pub enum DispatchOutcome {
 /// definition, decoded at the edge).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum RescheduleAction {
-    /// Re-enqueue the caller at its current priority and run something
-    /// else (the `yield` syscall).
+    /// Re-enqueue the caller at its current priority, so the policy may run
+    /// a task due the CPU first (the `yield` syscall, and a preemption).
     Yield,
     /// Park the caller until an external wake (no yet-shipped syscall
     /// produces this; carried for completeness so a future blocking

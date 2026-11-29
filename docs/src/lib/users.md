@@ -33,7 +33,9 @@ runs), the comma-separated `CAP_*` capability grant ceiling (`AGENTS.md`
 The password field is `pbkdf2-sha256$<iterations>$<salt-hex>$<hash-hex>`:
 a per-record 16-byte random salt and a PBKDF2-HMAC-SHA256 hash
 (`lib/crypto`) at a per-record cost bounded into `1_000..=10_000_000`
-(default `600_000`). The password itself is never stored. Alternatively
+(default `600_000`). The password itself is never stored, and a decoded
+`PasswordRecord` erases its salt and hash when dropped and shows only its
+cost in `Debug`. Alternatively
 the field is the explicit `*` marker — the typed statement that the
 account has no password and never authenticates (`StoredPassword`).
 

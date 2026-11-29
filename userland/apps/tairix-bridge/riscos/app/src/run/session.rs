@@ -18,6 +18,7 @@ use tairix_raster::Surface;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_app::bar::Command as ScreenCommand;
 use tairix_riscos_app::input::ButtonOrder;
+use tairix_riscos_app::kept::SessionId;
 use tairix_riscos_app::memory::Plan;
 use tairix_riscos_app::screen::{admits, footprint};
 use tairix_riscos_app::tasks::{shown, Command, Kind, Task, Tasks};
@@ -33,7 +34,7 @@ use tairix_theme::Theme;
 use tairix_window::app::{self, Fitted, WindowPane};
 use tairix_window::{pointer_input_events, pointer_point, Desktop};
 
-use crate::front::{Client, SessionId, APP_NAME};
+use crate::front::{Client, APP_NAME};
 use crate::screen::{Asked, ScreenWindow};
 
 /// A session's host.

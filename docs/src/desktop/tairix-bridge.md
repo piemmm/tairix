@@ -3266,7 +3266,9 @@ font; the settings writer commits the settings.
   ends with its last task, unless the user runs it in the shared session from
   the window's own command — which isolating every program withdraws. Every
   launch is delivered on `Transfer` and run with `*Run`, after the session's
-  boot has ended.
+  boot has ended. A file handed over before its session has started waits
+  for it and is delivered, in the order it came, once it has; one whose
+  session does not start is named in that session's window.
 - **The icon bar.** The application's slot offers Info and Quit. Closing
   every window leaves it there; a click on the slot with none open opens the
   shared session's window again, and only Quit ends every session and the

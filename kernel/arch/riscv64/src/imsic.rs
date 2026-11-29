@@ -94,13 +94,13 @@ impl HartFile {
                 "csrw 0x150, {register}",
                 status = out(reg) status,
                 register = in(reg) register as usize,
-                options(nomem, nostack),
+                options(nostack),
             );
         }
         let value = access();
         if status & 2 != 0 {
             // SAFETY: restores the interrupt enable found on entry.
-            unsafe { core::arch::asm!("csrsi sstatus, 2", options(nomem, nostack)) };
+            unsafe { core::arch::asm!("csrsi sstatus, 2", options(nostack)) };
         }
         value
     }

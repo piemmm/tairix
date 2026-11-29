@@ -513,20 +513,6 @@ fn reset_preempt_storage_for_tests() {
     PREEMPT_WAKEUP_PTR.store(core::ptr::null_mut(), Ordering::Release);
 }
 
-/// Compute the tick interval, in `time`-CSR ticks, for `hz` ticks per
-/// second given a `timebase_hz` clock. Clamps to at least one tick so a
-/// pathological `hz > timebase_hz` cannot arm a zero-interval timer that
-/// re-fires without progress.
-#[must_use]
-pub const fn interval_for_hz(timebase_hz: u64, hz: u64) -> u64 {
-    let interval = timebase_hz / if hz == 0 { 1 } else { hz };
-    if interval == 0 {
-        1
-    } else {
-        interval
-    }
-}
-
 /// Arm the supervisor timer **one-shot** to fire once `ticks_from_now`
 /// `time`-CSR ticks ahead, then leave it effectively unarmed.
 ///
@@ -594,7 +580,7 @@ pub unsafe fn init_local_preempt(cpu: CpuId, interval_ticks: u64) {
     // it has no memory side effects beyond the named CSR. The caller's
     // contract guarantees the trap vector and callback are installed.
     unsafe {
-        core::arch::asm!("csrs sie, {}", in(reg) SIE_STIE, options(nomem, nostack));
+        core::arch::asm!("csrs sie, {}", in(reg) SIE_STIE, options(nostack));
     }
 }
 
@@ -656,7 +642,7 @@ pub unsafe fn enable_ipi() {
     // SAFETY: setting `sie.SSIE` enables supervisor software interrupts;
     // it has no memory side effects beyond the named CSR.
     unsafe {
-        core::arch::asm!("csrs sie, {}", in(reg) SIE_SSIE, options(nomem, nostack));
+        core::arch::asm!("csrs sie, {}", in(reg) SIE_SSIE, options(nostack));
     }
 }
 

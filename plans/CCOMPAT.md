@@ -311,56 +311,12 @@ discipline of CC1's completeness test. Verified: clippy `-D warnings` clean,
 the three native targets build, and `nm`/`llvm-objdump` confirm the eleven
 unmangled `tairix_sys_*` symbols and the emitted `syscall`/`svc`/`ecall`.
 
-**x86_64 QEMU round-trip — done.** The integration bin
-`tests/integration/abi_sys_syscall_qemu` (`tairix-test-abi-sys-syscall-qemu`,
-enrolled in `tools/xtask/src/commands/qemu_tests.rs`) boots the production
-kernel, and on `AuditEvent::BootCompleted` overrides the syscall dispatch
-callback and calls the `abi-sys` stub `tairix_sys_cap_query`. Issuing `syscall`
-from ring 0 enters the kernel's `IA32_LSTAR` entry stub exactly as a ring-3
-call does (`swapgs`, switch to the per-CPU kernel stack, rebuild the canonical
-`[u64; SYSCALL_MAX_ARGS]` array), so the installed callback observes the
-register marshalling end-to-end and asserts the dispatched `(number, args)`
-match what `tairix_sys_cap_query` should have placed in the registers before
-flipping `qemu_exit::exit_success` (any mismatch — or the `syscall` returning to
-its caller — flips `exit_failure`; verified PASS, and a deliberately-wrong
-expectation verified FAIL). This exercises the real `syscall` instruction
-(`lib/abi-sys/src/trap.rs`) — the existing `syscall_dispatch_qemu` test drives
-`Dispatcher::dispatch` directly and does not. It is **not** part of the
-`cargo xtask ci` gate (which is host-only); it runs under
-`cargo xtask test --qemu`.
-
-**aarch64/riscv64 QEMU round-trips — done.** Unlike x86_64's `syscall` (which
-traps identically from ring 0), an `svc` from EL1 / `ecall` from S-mode is
-**not** the user-syscall path — the kernel routes only `svc`-from-EL0 /
-`ecall`-from-U-mode to the dispatch callback. Rather than wait for the full
-program loader, each test stands up a minimal lower-privilege context itself
-with the Stage-3 paging primitives:
-
-- **riscv64** (`tests/integration/abi_sys_syscall_qemu_riscv64`,
-  `tairix-test-abi-sys-syscall-qemu-riscv64`): identity-maps the kernel
-  (S-mode), aliases the `tairix_sys_cap_query` stub page at a high user VA with the
-  `U` bit (`paging::flags::USER`) + a user stack, installs the dispatch
-  callback, and `sret`s to U-mode. The stub's `ecall` is a
-  genuine environment-call-from-U; the callback asserts `(number, args)` before
-  the `SiFive` PASS finisher. The riscv64 trap handler already routed
-  `ecall`-from-U to `dispatch_ecall`, so no arch change was needed.
-- **aarch64** (`tests/integration/abi_sys_syscall_qemu_aarch64`,
-  `tairix-test-abi-sys-syscall-qemu-aarch64`): identity-maps the kernel (EL1),
-  aliases the stub page with EL0-executable attributes
-  (`paging::el0_code_leaf_attrs`, via the new `map_4k_with_attrs`) + an EL0
-  stack (`el0_data_leaf_attrs`), installs the dispatch callback + EL1 vector
-  table, and `eret`s to EL0. This required wiring the EL0 `svc` dispatch in the
-  arch port (the analogue of riscv64's `ecall` path): `vectors.s` now passes the
-  saved-frame base to the handler, which routes a lower-EL `svc` through the
-  host-tested `syscall_entry::syscall_frame_from_saved` → `dispatch_svc` and
-  writes the result back into the saved `x0` slot. New EL0 paging primitives
-  (`AP_RW_EL0`/`AP_RO_EL0`, `el0_code_leaf_attrs`/`el0_data_leaf_attrs`,
-  `map_4k_with_attrs`) carry host tests; `map_4k` delegates to
-  `map_4k_with_attrs` (§2.2).
-
-Both verified PASS, and a deliberately-wrong expectation verified FAIL.
-Neither is part of the host-only `cargo xtask ci` gate; they run under
-`cargo xtask test --qemu`.
+**QEMU round-trips — done.** The C-ABI vertical
+(`tests/integration/c_abi_vertical`) issues the `tairix_sys_cap_query` stub
+from user mode on every native target, through the production spawn and
+dispatch, and its watch requires the kernel to observe exactly the
+`(number, args)` the stub marshalled; the syscall-register vertical requires
+every register the trap convention preserves back whole.
 
 **Deliverables**
 - A new crate (`lib/abi-sys`, `tairix-abi-sys`) providing one `extern "C"`,
@@ -376,9 +332,8 @@ Neither is part of the host-only `cargo xtask ci` gate; they run under
   dynamically linked by consumers; OS-bundled apps must not vendor it.
 
 **Tests** — host-buildable tests of the marshalling/return-code logic with the
-trap injected behind a seam (mirroring how the kernel side is host-tested); a
-QEMU integration test per native target that traps into a stub kernel and
-checks register marshalling; the stub crate is enrolled where applicable.
+trap injected behind a seam (mirroring how the kernel side is host-tested), and
+the C-ABI vertical's register-marshalling check on every native target.
 
 **Docs** — `docs/src/abi/c-abi.md` updated; crate `README.md` with a stability
 tier; `AGENTS.md` §3 + `PLAN.md` registration (§6).
@@ -386,37 +341,14 @@ tier; `AGENTS.md` §3 + `PLAN.md` registration (§6).
 ### Stage CC3 — crt0: C program startup/teardown
 
 **The end-to-end spawn round-trip is QEMU-proven on all three native
-targets: on riscv64, aarch64, and x86_64 a separately-linked
-crt0+abi-sys program is built into a user (U-mode / EL0 / ring-3) address space
-by the production capability-checked, audited spawn caller
-(`tairix_kernel_core::spawn_and_enter`) and entered (`sret` / EL0 `eret` /
-`iretq`), and its `exit` syscall is observed to carry the spawned decimal
-argument (`tests/integration/spawn_program_qemu_{riscv64,aarch64,x86_64}`, each
-QEMU-proven PASS + a deliberately-wrong-expectation FAIL).** The crt0 object,
-the startup-vector `abi-v1` type, `build_process_image`, and the Arch HAL
-`EnterUser` primitive were already green; the riscv64 chunk added the spawn
-caller, the `CAP_PROC_SPAWN` capability, a test-local riscv64 `PageTableOps`
-adapter, and an `elf_to_rxe` `load_bias`; the aarch64 chunk added a test-local
-aarch64 EL0 `PageTableOps` adapter, the production `el0_rodata_leaf_attrs()`
-helper (EL0 read-only, non-executable), and the test-kernel `CPACR_EL1.FPEN`
-enable; the x86_64 chunk added a test-local x86_64 `PageTableOps` adapter, the
-production `paging::map_4k_user_wx` / `flags::NO_EXECUTE` W^X mapping, and the
-test-kernel `IA32_EFER.NXE` enable (the round-trip boots the production kernel
-pipeline so the GDT ring-3 selectors / TSS / `IA32_LSTAR` entry are installed).
-**Depended on** CC2 and the loader (`PLAN.md` Stage 6 bundle loader /
-dynamic-loader policy); CC4 unblocks from here.
-
-**How the round-trip blocker was resolved.** The earlier blocker — crt0's
-`_start` is not a self-contained leaf, and linking the program against an
-architecture crate collided `_start` — was solved by building the program as a
-**separate** crate (`tests/integration/cc3_program`, crt0 + abi-sys only,
-rooting `_start` through the one PIE link script, `lib/rt/Run.ld`),
-converting it to an `rxe` blob at build
-time (`elf_to_rxe`), and having the kernel-side test build a real U-mode address
-space with `build_process_image` and `sret` into it through `EnterUser` — i.e.
-a genuine process spawn rather than a single-page alias. The riscv64 vertical
-(`tests/integration/spawn_program_qemu_riscv64`) is QEMU-proven; aarch64 and
-x86_64 follow as later chunks.
+targets** by the C-ABI vertical (`tests/integration/c_abi_vertical`): a
+separately-linked crt0+abi-sys program (`tests/integration/cc3_program`,
+rooting `_start` through the one PIE link script, `lib/rt/Run.ld`) is spawned
+through the production spawn with a decimal argument and must end with that
+status. Building the program as a separate crate is what resolved crt0's
+`_start` colliding with an architecture crate's. **Depended on** CC2 and the
+loader (`PLAN.md` Stage 6 bundle loader / dynamic-loader policy); CC4
+unblocks from here.
 
 The crt0 object has now landed: the new `lib/crt0` crate (`tairix-crt0`)
 provides the per-native-target `_start` trampoline — the §1 assembly carve-out
@@ -486,130 +418,18 @@ replacing the old test-only block builder (§2.2) and enrolled in the
 `fuzz_decode` harness (§19.6). 10 spawn + 13 process-builder host tests; full
 `cargo xtask ci` + `fuzz --secs 5` + soak green.
 
-**Progress (Arch HAL enter-user primitive — riscv64 + aarch64 landed).**
-The **Arch HAL "enter user mode" primitive** now exists:
-`kernel/arch/api/src/userentry.rs` defines the architecture-neutral
-`UserEntry { entry, stack_pointer, arg0 }` register state (mirroring
-`ProcessImage`) and the object-safe `EnterUser` trait whose single diverging
-`unsafe fn enter_user(&self, UserEntry) -> !` drops a built process image into
-user mode. riscv64 (`kernel/arch/riscv64/src/userentry.rs`, the `sret`
-sequence) and aarch64 (`kernel/arch/aarch64/src/userentry.rs`, the EL0 `eret`
-sequence) both implement it, and the CC2 QEMU round-trips
-(`abi_sys_syscall_qemu_riscv64` / `_aarch64`) were refactored to reach the
-transition through the HAL handle (`UserMode::new().enter_user(...)`) instead
-of copying the inline `asm!` — so the `sret`/`eret` sequence now has exactly
-one definition each (§2.2), proven end-to-end by the existing (green) QEMU
-matrix. No host conformance vertical: the transition is only meaningful on
-bare metal; the `UserEntry` value is host-tested and the QEMU round-trips are
-the proof.
+**The Arch HAL enter-user primitive.** `kernel/arch/api/src/userentry.rs`
+defines the architecture-neutral `UserEntry { entry, stack_pointer, arg0 }`
+and the object-safe `EnterUser` trait, whose diverging `enter_user` drops a
+built image into user mode: riscv64 with `sret`, aarch64 with an EL0 `eret`,
+x86_64 with an `iretq` from the ring-3 GDT selectors and no `swapgs` (the
+syscall entry stub balances its own). Each sequence has one definition, and
+every program the user chassis spawns enters through it.
 
-**Progress (Arch HAL enter-user primitive — x86_64 landed).** The **x86_64**
-`EnterUser` implementation now exists too: `kernel/arch/x86_64/src/userentry.rs`
-(`UserMode`) drops to ring 3 with `iretq`, building the interrupt-return frame
-from the ring-3 GDT selectors (`gdt::USER_CS_INDEX`/`USER_DS_INDEX`, RPL 3) with
-`RFLAGS.IF` clear (interrupts masked in ring 3, parity with the other ports). It
-adds **no** `swapgs`: the production syscall entry stub keeps the per-CPU TLS in
-`IA32_KERNEL_GS_BASE` throughout ring-0 execution and balances its own `swapgs`
-pair, so entering ring 3 already leaves `IA32_KERNEL_GS_BASE` correct for the
-next `syscall`. It was **not** shipped untested — it lands with its own ring-3
-QEMU exercise, `tests/integration/enter_user_qemu_x86_64`
-(`tairix-test-enter-user-qemu-x86_64`, enrolled in
-`tools/xtask/src/commands/qemu_tests.rs` and the workspace `Cargo.toml`): the
-production kernel boots, and on `BootCompleted` the test builds a ring-3 address
-space — a USER-accessible, executable, non-writable alias of the
-`tairix_sys_cap_query` stub page (W^X, §19.2) plus a USER read/write,
-non-executable stack, through `paging::map_4k_user_wx` (which OR-s the USER bit
-into the leaf and every intermediate table entry and shares the one walk with
-the HAL's `map_page`) — switches
-CR3, and `iretq`s to ring 3 through `UserMode::new().enter_user(...)`. The stub's
-real `syscall` then traps back through the kernel's `IA32_LSTAR` stub; reaching
-the installed dispatch callback proves the ring-3 entry succeeded, and the
-callback asserts the kernel-observed `(number, args)`. Verified PASS, and a
-deliberately-wrong expectation verified FAIL (callback reached, mismatch
-detected — not a timeout). All three native `EnterUser` ports now exist and are
-QEMU-proven.
-
-**Progress (program-packaging infrastructure landed — chunk 1 of the CC3
-round-trip).** The two build-time pieces the round-trip needs — a *separate*,
-position-independent program artifact and a way to turn it into the `rxe`
-image `build_process_image` consumes — now exist and are host-green:
-- **The separate fixture program** `tests/integration/cc3_program`
-  (`tairix-test-cc3-program`): a `no_std`/`no_main` C-ABI program whose `main`
-  parses `argv[1]` as a decimal integer and returns it. It links **only**
-  `tairix-crt0` + `tairix-abi-sys` (never an architecture crate, so no `_start`
-  collision, the trap the backed-out `crt0_program_qemu_riscv64` hit) and an
-  `extern crate tairix_crt0;` forces crt0's rlib (and thus `_start`) onto the
-  link line. Built PIE with `lib/rt/Run.ld`
-  (`ENTRY(_start)`, fixed non-zero base, the one architecture-neutral script
-  every program links, reached as `tairix_itest_harness::pie::run_ld`), the
-  riscv64 build
-  verified to root at `_start`, keep `main`, and carry
-  only `R_RISCV_RELATIVE` relocations (clean PIE, no GOT/PLT). On the host it is
-  an inert stub so the workspace tooling still covers it.
-- **The ELF→rxe converter** `tairix_itest_harness::elf2rxe::elf_to_rxe`
-  (`tests/integration/harness`): parses a little-endian ELF64 `ET_DYN`,
-  classifies each `PT_LOAD` into a W^X-clean `rxe` segment, applies **only**
-  the architecture's `R_*_RELATIVE` relocations at a zero load bias (the image
-  maps at its link addresses) and **fails closed** on any symbolic / GOT / PLT
-  / `REL`-form relocation, then re-emits the blob through `tairix_abi::rxe`'s
-  own `LoadHeader`/`Segment` encoders (the wire format is never re-encoded by
-  hand, §2.2). 13 host unit tests over a synthetic ELF builder cover the valid
-  round-trip through `LoadImage::parse`, the relocation-applied check, and every
-  rejection (non-ELF / non-ELF64-LE / non-PIE / unsupported machine / W^X /
-  misalignment / non-relative / symbolic / truncated / out-of-range). Full
-  `cargo xtask ci` + `fuzz --secs 5` + soak green on this host.
-
-**riscv64 round-trip landed (this chunk).** The full CC3 deliverable now exists
-on riscv64: `tests/integration/spawn_program_qemu_riscv64`. The three pieces
-that were outstanding are done: (1) a **test-local** riscv64 `PageTableOps`
-adapter (`RiscvUserPageTable`) over the bare-metal Sv39 `paging::AddressSpace`
-— test-local rather than in `kernel/arch/riscv64` because §17.4 forbids an arch
-crate depending on `kernel/mem` where the trait lives; (2) the
-capability-checked, `lib/log`-audited spawn caller
-`tairix_kernel_core::spawn_and_enter` (gated on the new `CAP_PROC_SPAWN`,
-audited via `ProcessSpawned`/`ProcessSpawnDenied`/`ProcessSpawnFailed`,
-fail-closed, in the caller **not** `kernel/mem`, §4/§5.4/§17.4), with host
-tests for the deny and build-failure paths; and (3) the QEMU test whose
-`build.rs` compiles `cc3_program` PIE, converts it via `elf_to_rxe` (now taking
-a `load_bias` so the image maps at a high `USER_BIAS` clear of the kernel
-identity map), builds the U-mode image, `sret`s in, and asserts the program's
-`exit` carries its decimal argument (PASS verified; a deliberately-wrong
-expectation FAILs). The `RWX`/non-PIE load-refusal is already covered at
-`LoadImage::parse` and in `elf_to_rxe`'s rejection tests.
-
-**aarch64 round-trip landed (this chunk).** `tests/integration/spawn_program_qemu_aarch64`
-is the EL0 analogue of the riscv64 vertical and is QEMU-proven (PASS + a
-deliberately-wrong-expectation FAIL). It reuses `cc3_program` + `elf_to_rxe`
-(passing the aarch64 `USER_BIAS`) and the same `spawn_and_enter` caller, adds a
-**test-local** aarch64 `PageTableOps` adapter (`AarchUserPageTable`) over the
-stage-1 `paging::AddressSpace` that maps EL0 leaves through
-`el0_code`/`el0_rodata`/`el0_data_leaf_attrs` and invalidates by VA with
-`tlbi vaae1`. Two supporting changes landed: a new production
-`el0_rodata_leaf_attrs()` (EL0 read-only, **non-executable** — `AP_RO_EL0` +
-`PXN` + `UXN`, with a host test) so an `rxe` `ReadOnly` segment (`.rodata`) and
-the kernel-written startup block stay W^X rather than being mapped
-EL0-executable; and the test kernel enables `CPACR_EL1.FPEN` before the
-NEON-vectorised `rxe` decoder runs (the boot trampoline leaves FP/SIMD trapped,
-so a freestanding kernel that uses FP enables it itself).
-
-**x86_64 round-trip landed (this chunk — CC3 complete).**
-`tests/integration/spawn_program_qemu_x86_64` is the ring-3 analogue of the
-riscv64/aarch64 verticals and is QEMU-proven (PASS + a deliberately-wrong-
-expectation FAIL). Because the x86_64 ring-3 transition needs the GDT user
-selectors, the TSS, and `syscall`/`IA32_LSTAR` entry installed, it boots the
-production kernel pipeline (like `enter_user_qemu_x86_64`) and, on
-`BootCompleted`, enables `IA32_EFER.NXE`, builds a fresh address space (low
-32 MiB identity + the higher-half kernel window), switches CR3, then calls the
-same `spawn_and_enter` caller to build the ring-3 image and `iretq` into it
-through the Arch HAL `EnterUser` primitive. It reuses `cc3_program` +
-`elf_to_rxe` (passing the x86_64 `USER_BIAS`) and adds a **test-local** x86_64
-`PageTableOps` adapter (`X86UserPageTable`) over the `paging::AddressSpace`,
-mapping W^X leaves through the new production `paging::map_4k_user_wx`
-(`writable` / `executable`, setting the `flags::NO_EXECUTE` leaf bit on
-non-executable data/rodata pages) and flushing by `invlpg`; the frame source
-offsets the kernel-static `FRAME_POOL` by `KERNEL_VMA_BASE` and the builder
-reaches it through a `DirectPhysMap` with that same offset. It is enrolled in
-`tools/xtask/src/commands/qemu_tests.rs` and the workspace `Cargo.toml`.
+**The program and its image.** `tests/integration/cc3_program` links only
+`tairix-crt0` + `tairix-abi-sys`, so its `_start` is crt0's, rooted by
+`lib/rt/Run.ld`, and carries only relative relocations; the build turns it
+into an `rxe` through `tairix_itest_harness::elf2rxe::elf_to_rxe`.
 
 **Deliverables**
 - A first-party, per-native-target crt0 (program entry/exit runtime) that a
@@ -728,20 +548,17 @@ deliberately-wrong-expectation FAIL.** **Depended on** CC1–CC4 (all done).
   `staticlib` shim (`tests/integration/cc5_program/src/lib.rs`,
   `tairix-test-cc5-program`) that `extern crate`s `tairix-crt0` + `tairix-abi-sys`
   so `_start` / `tairix_sys_*` / `__stack_chk_guard` land in one `.a`.
-- **The riscv64 QEMU round-trip.** `tests/integration/c_program_qemu_riscv64`
-  (`tairix-test-c-program-qemu-riscv64`, enrolled in
-  `tools/xtask/src/commands/qemu_tests.rs` + the workspace `Cargo.toml`). Its
-  `build.rs` builds the shim `staticlib` PIE (`-Z build-std` +
-  `relocation-model=pie`), compiles `main.c` with `tairix-cc`, links one PIE
-  ELF (carrying **only** `R_RISCV_RELATIVE` relocations, W^X-clean), and
-  converts it to an `rxe` blob via `elf_to_rxe` stamped with the kernel's
-  `SYSCALL_TABLE_HASH`. The kernel-side test reuses the CC3 spawn machinery
-  (`spawn_and_enter` under `CAP_PROC_SPAWN`, the Sv39 `PageTableOps` adapter)
-  and installs a dispatch callback that services `cap_query`(asserting the
-  marshalled cap id)→`1` / `clock_get`→a 64-bit sentinel and asserts the `exit`
-  code is `99`. **QEMU-proven PASS**, and a deliberately-wrong expectation
-  **verified FAIL** ("C program exited with the wrong code"). Not in the
-  host-only `cargo xtask ci` gate; runs under `cargo xtask test --qemu`.
+- **The QEMU round-trips.** The C-ABI vertical (`tests/integration/c_abi_vertical`)
+  builds the program on every native target through the harness's
+  `c-program` step (`tairix_itest_harness::c_program`: the shim `staticlib`,
+  `main.c` compiled and linked with `tairix-cc` into a PIE carrying only
+  relative relocations, converted with `elf_to_rxe`), spawns it through the
+  production spawn holding the capability it queries, and requires an exit of
+  `EXIT_OK`. Its watch requires the `cap_query` to arrive with exactly its one
+  argument and answers `clock_get` with the 64-bit sentinel the program
+  checks. `EXIT_OK`, the sentinel and the probed capability are read from
+  `main.c`'s own `#define`s by the vertical's build script, so the two sides
+  cannot drift.
 - **No new `lib/abi` decoder** was introduced (the C chunk reuses
   `LoadImage::parse` / `ProcessStart`; `elf_to_rxe` lives in the test harness),
   so the existing fuzz harness + regression corpus already cover it — nothing
@@ -749,24 +566,6 @@ deliberately-wrong-expectation FAIL.** **Depended on** CC1–CC4 (all done).
 - **Docs:** new `docs/src/abi/calling-from-c.md` worked-example guide (wired
   into the mdBook `SUMMARY.md`); the PIE link script is the architecture-neutral
   one the CC3 fixture already owns (reused, not duplicated, §2.2).
-
-**The aarch64 + x86_64 C-program round-trips (the EL0 / ring-3 analogues)** now
-landed too, reusing `cc5_program` + `tairix-cc` + `elf_to_rxe` exactly as CC3's
-verticals did:
-- **aarch64** (`tests/integration/c_program_qemu_aarch64`): `CTarget::Aarch64`
-  (clang `--target=aarch64-unknown-elf`, no extra `-march`/`-mabi` needed), the
-  EL0 `PageTableOps` adapter + `CPACR_EL1.FPEN` enable copied from the CC3
-  aarch64 spawn test, the shared `cap_query`/`clock_get`/`exit` dispatch
-  callback, and the linked PIE carrying only `R_AARCH64_RELATIVE` relocs.
-- **x86_64** (`tests/integration/c_program_qemu_x86_64`): the ring-3 analogue —
-  boots the production kernel pipeline (GDT user selectors / TSS / `IA32_LSTAR`),
-  enables `IA32_EFER.NXE`, reuses the CC3 x86_64 spawn test's ring-3 setup +
-  `PageTableOps` adapter; `CTarget::X86_64` (`-mno-red-zone`), PIE carrying only
-  `R_X86_64_RELATIVE` relocs.
-
-Both are enrolled in `tools/xtask/src/commands/qemu_tests.rs` + the workspace
-`Cargo.toml`, and each is **QEMU-proven PASS** plus a deliberately-wrong
-expectation **verified FAIL** ("C program exited with the wrong code").
 
 **What landed this stage (fuzz/regression).** The CC3/CC4 decoders
 (`ProcessStart::parse`, `ProcessStartHeader::from_bytes`,

@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use tairix_arch_api::backtrace::CpuStateCapture;
 use tairix_arch_api::fatal::{KernelFault, StackCorruption};
-use tairix_arch_api::fault::SetFaultHandlerError;
+use tairix_arch_api::fault::SlotError;
 use tairix_arch_x86_64::backtrace::Backtracer;
 use tairix_log::Sink;
 
@@ -118,6 +118,6 @@ pub fn handle_panic_via_kernel_core(info: &PanicInfo<'_>) -> ! {
 /// # Errors
 ///
 /// As [`crate::fatal_bridge::install_fatal_reports`].
-pub fn install_fatal_reports() -> Result<(), SetFaultHandlerError> {
+pub fn install_fatal_reports() -> Result<(), SlotError> {
     crate::fatal_bridge::install_fatal_reports::<X86Fatal>()
 }

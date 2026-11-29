@@ -137,29 +137,15 @@ a Rust program could not.
 ### Verifying the trap end-to-end
 
 The marshalling each `tairix_sys_*` stub performs is host-tested behind an
-injectable trap seam (`lib/abi-trap`'s `host-seam`), but the trap *instruction* itself is
-exercised under QEMU. There is one CC2 round-trip test per native target
-(`cargo xtask test --qemu`); each installs a syscall dispatch callback, issues
-the `tairix_sys_cap_query` stub so the **real** trap instruction runs, and the
-callback asserts the kernel-observed `(number, arguments)` are exactly what the
-stub should have placed in the registers before exiting QEMU — proving
-`lib/abi-sys` and the kernel agree on the syscall register layout:
-
-| Target | Test crate | How the trap is raised |
-|--------|------------|------------------------|
-| `x86_64-tairix-none` | `tairix-test-abi-sys-syscall-qemu` | boots the production kernel, then issues `syscall` from ring 0 — which enters the `IA32_LSTAR` entry stub identically to a ring-3 call |
-| `riscv64gc-unknown-none-elf` | `tairix-test-abi-sys-syscall-qemu-riscv64` | stands up a minimal **U-mode** context (identity-mapped kernel + a U-bit alias of the stub page + a user stack) and `sret`s to U-mode so the stub's `ecall` is a genuine environment-call-from-U |
-| `aarch64-unknown-none` | `tairix-test-abi-sys-syscall-qemu-aarch64` | stands up a minimal **EL0** context (a process root holding an EL0-executable alias of the stub page and an EL0 stack, the kernel in `TTBR1_EL1`) and `eret`s to EL0 so the stub's `svc` is a genuine lower-EL synchronous exception |
-
-Unlike x86_64's `syscall` (which traps identically from any privilege level),
-a riscv64 `ecall` from S-mode / an aarch64 `svc` from EL1 is **not** the
-user-syscall path — the kernel routes only `ecall`-from-U / `svc`-from-EL0 to
-the dispatch callback. The riscv64/aarch64 tests therefore raise the trap from
-a real lower-privilege context built with the Stage-3 paging primitives; the
-aarch64 EL0 `svc` dispatch wiring (`kernel/arch/aarch64/src/exceptions.rs`) is
-the analogue of riscv64's already-wired `ecall` path. These round-trips are
-**not** part of the host-only `cargo xtask ci` gate; they run under
-`cargo xtask test --qemu`.
+injectable trap seam (`lib/abi-trap`'s `host-seam`); the trap *instruction*
+itself is exercised under QEMU on every native target, from user mode, through
+the production spawn and dispatch. The C-ABI vertical
+(`tests/integration/c_abi_vertical`) runs a program written in C that calls
+the `tairix_sys_cap_query` stub, and its watch requires the kernel to observe
+exactly the one argument the stub placed in the registers — proving
+`lib/abi-sys` and the kernel agree on the syscall register layout. The
+syscall-register vertical (`tests/integration/syscall_regs_vertical`) further
+requires every register the trap convention preserves to come back whole.
 
 ## Process startup vector
 
@@ -227,7 +213,9 @@ The `rxe` hardening invariants a hosted image must satisfy — position-independ
 (`AGENTS.md` §9/§19.2) — are enforced at load time by the single point
 `tairix_abi::rxe::LoadImage::parse`; a non-conforming image is refused, not
 patched. The marshalling core is host-tested; the per-target `_start`
-trampoline is exercised under QEMU (`plans/CCOMPAT.md` stage CC3).
+trampoline is exercised under QEMU by the C-ABI vertical, whose crt0 program
+must end with the status its argument vector names (`plans/CCOMPAT.md` stage
+CC3).
 
 ## Bundles and the dynamic-loader policy
 

@@ -1679,7 +1679,7 @@ mod program {
         let mut buf = [0u8; MAX_DB_LEN];
         // The wrapper returns the raw `-errno` on failure; `WouldBlock` is the only one that means "retry", every
         // other refusal fails closed to the deny-all prompt.
-        let pending = -i64::from(Errno::WouldBlock.as_i32());
+        let pending = Errno::WouldBlock.to_syscall();
         let state = match tairix_rt::users_db_read(&mut buf) {
             Ok(len) => match core::str::from_utf8(&buf[..len])
                 .ok()

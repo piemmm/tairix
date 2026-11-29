@@ -10,9 +10,11 @@
 #[cfg(itest_x86_64)]
 mod kernel;
 
-/// A unit translates the GPU, so it is served.
 #[cfg(itest_x86_64)]
-const GPU_SERVED: bool = true;
+tairix_itest_boot_chassis::observed_kernel! {
+    witness: kernel::GpuVerdict = kernel::GpuVerdict::new(true),
+    level: tairix_itest_boot_chassis::Level::Info,
+}
 
 #[cfg(not(itest_x86_64))]
 fn main() {}

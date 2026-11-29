@@ -12,10 +12,11 @@
 #[cfg(itest_x86_64)]
 mod kernel;
 
-/// No unit translates the GPU on a platform declaring one, so its channel is
-/// refused.
 #[cfg(itest_x86_64)]
-const GPU_SERVED: bool = false;
+tairix_itest_boot_chassis::observed_kernel! {
+    witness: kernel::GpuVerdict = kernel::GpuVerdict::new(false),
+    level: tairix_itest_boot_chassis::Level::Info,
+}
 
 #[cfg(not(itest_x86_64))]
 fn main() {}

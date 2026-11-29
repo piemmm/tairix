@@ -516,11 +516,11 @@ mod tests {
     fn a_futex_result_decodes_success_and_every_refusal() {
         assert_eq!(futex_error(0), None);
         assert_eq!(
-            futex_error(-i64::from(Errno::TimedOut.as_i32())),
+            futex_error(Errno::TimedOut.to_syscall()),
             Some(Errno::TimedOut)
         );
         assert_eq!(
-            futex_error(-i64::from(Errno::WouldBlock.as_i32())),
+            futex_error(Errno::WouldBlock.to_syscall()),
             Some(Errno::WouldBlock)
         );
         // A discriminant this build does not know is still reported as a

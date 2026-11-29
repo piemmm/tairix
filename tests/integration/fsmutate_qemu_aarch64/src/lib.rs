@@ -26,7 +26,7 @@
 //! - The **host** reads the serial transcript and gates each gesture on the
 //!   surface it targets being on screen: the session's own menu and window
 //!   announcements, which only the session can make.
-//! - The **guest** kernel's audit sink sees kernel audit records only, so it
+//! - The **guest** judges the kernel's audit stream, which no process writes, so it
 //!   gates on those: the mutation operations below, each attributed by the
 //!   path the record carries rather than by a count of how many mutations have
 //!   gone by (`plans/OPEN-DEFECTS.md` D19/D20).

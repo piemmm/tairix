@@ -322,25 +322,10 @@ fn parse_code(value: &str) -> Result<i32, FlockError> {
     i32::try_from(raw).map_err(|_| FlockError::Usage)
 }
 
-/// Parse an unsigned decimal operand, refusing an empty string, a sign, a
-/// non-digit, or a value too large — never saturating one into a different
+/// Parse an unsigned decimal operand, never saturating one into a different
 /// instruction.
 fn parse_u64(value: &str) -> Result<u64, FlockError> {
-    if value.is_empty() {
-        return Err(FlockError::Usage);
-    }
-    let mut out: u64 = 0;
-    for byte in value.bytes() {
-        let digit = match byte {
-            b'0'..=b'9' => u64::from(byte - b'0'),
-            _ => return Err(FlockError::Usage),
-        };
-        out = out
-            .checked_mul(10)
-            .and_then(|scaled| scaled.checked_add(digit))
-            .ok_or(FlockError::Usage)?;
-    }
-    Ok(out)
+    tairix_digits::decimal::parse(value.as_bytes()).ok_or(FlockError::Usage)
 }
 
 /// Take the lock, run the command, and report the status to exit with.

@@ -85,6 +85,7 @@ use std::time::{Duration, Instant};
 
 use tairix_arch_api::fatal::{decode_kept, FATAL_RECORDS, KEPT_BYTES, KEPT_SYMBOL};
 use tairix_binfmt::elf::{ElfView, SHT_SYMTAB};
+use tairix_itest_witness::MESSAGE_SOURCE_SLOT;
 
 pub mod aarch64;
 pub mod disk;
@@ -1060,10 +1061,6 @@ pub(crate) fn virtio_pci_options(spec: &Spec) -> &'static str {
     }
 }
 
-/// The PCI slot the first `edu` message source sits in, the next ones after
-/// it.
-pub const MESSAGE_SOURCE_SLOT: u32 = 2;
-
 /// `edu` functions raising MSIs on demand, a slot each from
 /// [`MESSAGE_SOURCE_SLOT`], for a vertical proving which messages the
 /// interrupt translation lets through.
@@ -1072,7 +1069,11 @@ pub(crate) fn message_source_args(spec: &Spec) -> Vec<OsString> {
         .flat_map(|slot| {
             [
                 "-device".into(),
-                format!("edu,addr={:#x}", u32::from(slot) + MESSAGE_SOURCE_SLOT).into(),
+                format!(
+                    "edu,addr={:#x}",
+                    u32::from(slot) + u32::from(MESSAGE_SOURCE_SLOT)
+                )
+                .into(),
             ]
         })
         .collect()

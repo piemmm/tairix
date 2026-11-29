@@ -15,6 +15,7 @@ use tairix_abi::zone::ZoneName;
 use tairix_abi::{Errno, LimitKind, RLIMIT_INFINITY, SPAWN_SELF};
 use tairix_collections::shared::try_box;
 use tairix_riscos_app::begin;
+use tairix_riscos_app::kept::SessionId;
 use tairix_riscos_app::memory::{Plan, Unplanned};
 use tairix_riscos_app::provenance::Volume;
 use tairix_riscos_filing::hostfs::server::{Given, Server};
@@ -25,8 +26,6 @@ use tairix_rt::{Dir, File};
 use tairix_sandbox::rt::RtSessionChannel;
 use tairix_sandbox::WorkerMemory;
 use tairix_util::defer::JobQueue;
-
-use crate::front::SessionId;
 
 /// The file worker.
 pub type FileWorker = Worker<Held, Job, Done, JobQueue<Job, Done>>;
@@ -220,12 +219,7 @@ fn zone(handle: u64, grantor: ProcId) -> Result<Vec<u8>, String> {
         .map_err(|err| format!("it could not be taken ({})", Errno::from_syscall(err)))?;
     let bytes = tairix_rt::read_fd_to_end(file.fd(), ZONE_STORE_MOST)
         .map_err(|err| format!("it could not be read ({})", Errno::from_syscall(err)))?;
-    if bytes.len() > ZONE_STORE_MOST {
-        return Err(format!(
-            "it is larger than the {ZONE_STORE_MOST} bytes a session's start carries"
-        ));
-    }
-    tairix_tz::ZoneInfo::parse(&bytes).map_err(|_| String::from("it is not a zone store"))?;
+    begin::fit(&bytes).map_err(|unfit| format!("{unfit}"))?;
     Ok(bytes)
 }
 

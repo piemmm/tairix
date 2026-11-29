@@ -1,159 +1,113 @@
-//! The freestanding aarch64 test kernel: prove the non-maskable FIQ watchdog
-//! self-sample observes a `DAIF.I`-masked kernel busy-spin (`plans/WATCHDOG.md`
-//! B3, `plans/OPEN-DEFECTS.md` D13).
+//! The run, shared by the GICv2 and GICv3 binaries.
 
-use core::num::NonZeroU16;
-use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use tairix_arch_aarch64::kernel_arch::timer_frequency_hz;
-use tairix_arch_aarch64::{
-    exceptions, gic, handle_panic_via_serial, qemu_exit, userentry, watchdog, SERIAL_SINK,
-};
+use tairix_arch_aarch64::{userentry, watchdog};
 use tairix_arch_api::{CpuId, FeatureSupport};
-use tairix_fdt::Fdt;
-use tairix_itest_finisher::fail_point;
-use tairix_log::{log, Event, EventId, Level};
+use tairix_itest_gic::Refusal;
+use tairix_itest_port_kernel::{finish, interrupts_masked, note, Boot, Interrupts};
+use tairix_sync::irq::InterruptControl;
 
-// The board's device tree, embedded at build time.
 use crate::tree::DTB_BLOB;
 
-/// Watchdog cadence for the test: ~10 ms one-shot (`counter_hz / 100`), so a
-/// non-maskable FIQ sample fires well within the masked busy-spin under QEMU
-/// TCG without a slow ~1 s wait. Re-armed by `on_watchdog_interrupt`.
+tairix_itest_port_kernel::serial_panic!();
+tairix_itest_port_kernel::entry!(main);
+
+/// The cadence: a tenth of the default quantum's ten milliseconds would do;
+/// a hundredth of a second fires well inside the spin under TCG.
 const CADENCE_DIVISOR: u64 = 100;
 
-/// Address window (bytes) around the masked-spin marker function the sampled PC
-/// must fall in. The marker is a tiny `#[inline(never)]` leaf, so a generous
-/// 4 KiB window bounds it with margin while still rejecting an unrelated PC.
+/// The window past the spin's entry its PC must land in: the spin is a tiny
+/// leaf, so a page bounds it while refusing an unrelated PC.
 const SPIN_WINDOW: u64 = 0x1000;
 
-/// Hard busy-spin cap: if no FIQ self-sample fires (the capability was wrongly
-/// reported, or `DAIF.F` was not clear), the marker gives up so the post-loop
-/// check reports a clear failure rather than relying on the harness timeout.
+/// Spins before giving up, so a missing sample fails with a code rather than
+/// on the runner's deadline.
 const MAX_SPINS: u64 = 40_000_000_000;
 
-/// `SPSR_EL1.I` bit — the IRQ-mask state of the interrupted context. If set,
-/// the sampled code was running with `DAIF.I` masked, the property under test.
-const SPSR_I_MASK_BIT: u64 = 1 << 7;
+/// `SPSR_EL1.I`: the interrupted context had IRQ taking masked.
+const SPSR_I: u64 = 1 << 7;
 
-/// `SPSR_EL1.F` bit — the FIQ-mask state a context runs with. The EL0 entry
-/// state must leave it **clear** on a board where the probe proved the cadence
-/// is FIQ-routed, or a task running user code can never be sampled.
-const SPSR_F_MASK_BIT: u64 = 1 << 6;
+/// `SPSR_EL1.F`: a context runs with FIQ masked.
+const SPSR_F: u64 = 1 << 6;
 
-/// Set by the FIQ self-sample callback once it captures a live sample.
-static SAMPLED: AtomicBool = AtomicBool::new(false);
-
-/// The live interrupted PC (`ELR_EL1`) the self-sample captured.
-static SAMPLE_PC: AtomicU64 = AtomicU64::new(0);
-
-/// The live interrupted `SPSR_EL1` the self-sample captured (carries the
-/// interrupted context's IRQ-mask bit and exception level).
-static SAMPLE_SPSR: AtomicU64 = AtomicU64::new(0);
-
-/// The first frame of the captured `capture_sample_backtrace` (which records
-/// the interrupted PC first), plus its length, to prove the live-stack unwind
-/// ran and named the same PC.
-static SAMPLE_BT0: AtomicU64 = AtomicU64::new(0);
-static SAMPLE_BT_LEN: AtomicUsize = AtomicUsize::new(0);
-
-/// Set once the scenario has been driven so a re-entry cannot re-run it.
-static TEST_DRIVEN: AtomicBool = AtomicBool::new(false);
-
-/// Stable audit-event ids for the QEMU transcript.
-const TEST_START: EventId = EventId(4330);
-const TEST_PROBED: EventId = EventId(4331);
-const TEST_PASS: EventId = EventId(4332);
-
-/// Semihosting failure codes, distinct per failure site.
-const FAIL_REENTRY: NonZeroU16 = fail_point!(1);
-const FAIL_FDT: NonZeroU16 = fail_point!(2);
-const FAIL_ZERO_FREQ: NonZeroU16 = fail_point!(3);
-const FAIL_GIC: NonZeroU16 = fail_point!(4);
-const FAIL_PROBE_UNSUPPORTED: NonZeroU16 = fail_point!(5);
-const FAIL_NO_SAMPLE: NonZeroU16 = fail_point!(6);
-const FAIL_IRQ_NOT_MASKED: NonZeroU16 = fail_point!(7);
-const FAIL_NOT_KERNEL: NonZeroU16 = fail_point!(8);
-const FAIL_PC_OUT_OF_RANGE: NonZeroU16 = fail_point!(9);
-const FAIL_BT_EMPTY: NonZeroU16 = fail_point!(10);
-const FAIL_BT_MISMATCH: NonZeroU16 = fail_point!(11);
-const FAIL_CADENCE_NOT_FIQ: NonZeroU16 = fail_point!(12);
-const FAIL_EL0_FIQ_MASKED: NonZeroU16 = fail_point!(13);
-
-fn note(id: EventId, message: &'static str) {
-    log(
-        &SERIAL_SINK,
-        &Event {
-            level: Level::Info,
-            id,
-            message,
-            fields: &[],
-        },
-    );
-}
-
-/// Forward to the shared aarch64 panic bridge (parks the CPU; the run then
-/// times out and the harness reports the failure).
-#[panic_handler]
-fn fiq_selfsample_qemu_aarch64_panic(info: &PanicInfo<'_>) -> ! {
-    handle_panic_via_serial(info)
-}
-
-/// Read the current `DAIF` mask state.
-fn read_daif() -> u64 {
-    let daif: u64;
-    // SAFETY: reading `DAIF` has no side effects and is always permitted at EL1.
-    unsafe {
-        core::arch::asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack, preserves_flags));
-    }
-    daif
-}
-
-/// Mask `DAIF.I` (IRQ) on the calling CPU, leaving `DAIF.F` (FIQ) untouched.
-fn mask_irq() {
-    // SAFETY: setting the IRQ-mask bit is always permitted at EL1 and touches
-    // no memory. `daifset` immediate bit 1 is the I (IRQ) bit.
-    unsafe {
-        core::arch::asm!("msr daifset, #2", options(nomem, nostack, preserves_flags));
+tairix_itest_finisher::failure_table! {
+    /// Why the FIQ self-sample vertical failed.
+    pub enum Step {
+        /// The tree could not be read.
+        Tree = 2 => "the board's tree could not be read",
+        /// The board gave no counter frequency.
+        Clock = 3 => "the board gave no counter frequency",
+        /// The GIC was not discovered or would not come up.
+        Interrupts = 4 => "the GIC was not discovered or would not come up",
+        /// The probe found Group 0 undeliverable as FIQ.
+        Unsupported = 5 => "the probe found Group 0 undeliverable as FIQ to this kernel",
+        /// No sample fired while the spin ran.
+        NoSample = 6 => "no FIQ sample fired while the masked spin ran",
+        /// The sampled context had IRQ taking unmasked.
+        IrqTaken = 7 => "the sampled context did not have IRQ taking masked",
+        /// The sample interrupted something other than the kernel.
+        NotKernel = 8 => "the sample interrupted something other than the kernel",
+        /// The sampled PC lies outside the spin.
+        PcOutside = 9 => "the sampled PC lies outside the masked spin",
+        /// The sample's backtrace was empty.
+        NoBacktrace = 10 => "the sample's backtrace was empty",
+        /// The backtrace's top is not the sampled PC.
+        BacktraceMismatch = 11 => "the sample's backtrace does not start at the sampled PC",
+        /// A supported probe left the cadence off FIQ.
+        NotFiq = 12 => "a supported probe left the cadence off FIQ",
+        /// User code would run with FIQ masked.
+        El0FiqMasked = 13 => "the EL0 entry state masks FIQ on a board where the cadence is FIQ",
+        /// IRQ taking was unmasked by the time the sample was read.
+        Unmasked = 14 => "IRQ taking was unmasked by the time the sample was read",
     }
 }
 
-/// The watchdog cadence callback the port's FIQ dispatcher invokes on every
-/// Group-0 self-sample. It captures a **live** snapshot of the interrupted
-/// context — exactly what the production `production_watchdog_dispatch` reads —
-/// and records it for the post-run assertions. A `fn` with no captured
-/// environment, safe to invoke from interrupt context.
-extern "C" fn fiq_sample(_cpu: CpuId, frame: *const u64) {
-    // The interrupted PC / PSTATE (valid until the handler's `eret`).
-    let pc = watchdog::read_elr_el1();
-    let spsr = watchdog::read_spsr_el1();
-    SAMPLE_PC.store(pc, Ordering::Relaxed);
-    SAMPLE_SPSR.store(spsr, Ordering::Relaxed);
-
-    // Unwind the live interrupted stack (fail-closed, bounded, never faults).
-    let mut bt = [0u64; 8];
-    // SAFETY: `frame` is the live saved register frame the FIQ dispatcher
-    // forwarded from `tairix_aarch64_trap_common`, so the backtrace indices
-    // are in range and the walk runs over this CPU's own kernel stack.
-    let n = unsafe { watchdog::capture_sample_backtrace(frame, &mut bt) };
-    SAMPLE_BT0.store(*bt.first().unwrap_or(&0), Ordering::Relaxed);
-    SAMPLE_BT_LEN.store(n, Ordering::Relaxed);
-
-    // Publish last, release: the marker's acquire load then sees all fields.
-    SAMPLED.store(true, Ordering::Release);
+/// What the self-sample captured.
+struct Sample {
+    taken: AtomicBool,
+    pc: AtomicU64,
+    spsr: AtomicU64,
+    top: AtomicU64,
+    depth: AtomicUsize,
 }
 
-/// Busy-spin, issuing no yield and no syscall, until the FIQ self-sample fires.
-///
-/// Called with `DAIF.I` masked, so the *only* thing that can interrupt it is a
-/// non-maskable FIQ — the D13 masked-section wedge shape. `#[inline(never)]`
-/// and `extern "C"` so it owns a stable, addressable body the sampled PC must
-/// fall within. Returns the iteration count (unused; keeps the loop live).
+fn sample() -> &'static Sample {
+    static SAMPLE: Sample = Sample {
+        taken: AtomicBool::new(false),
+        pc: AtomicU64::new(0),
+        spsr: AtomicU64::new(0),
+        top: AtomicU64::new(0),
+        depth: AtomicUsize::new(0),
+    };
+    &SAMPLE
+}
+
+/// The cadence callback: a live snapshot of the interrupted context, as the
+/// production watchdog dispatch reads it.
+extern "C" fn on_fiq(_cpu: CpuId, frame: *const u64) {
+    let sample = sample();
+    sample.pc.store(watchdog::read_elr_el1(), Ordering::Relaxed);
+    sample
+        .spsr
+        .store(watchdog::read_spsr_el1(), Ordering::Relaxed);
+    let mut trace = [0u64; 8];
+    // SAFETY: `frame` is the live saved frame the FIQ dispatcher forwards, so
+    // the walk runs over this CPU's own kernel stack.
+    let depth = unsafe { watchdog::capture_sample_backtrace(frame, &mut trace) };
+    sample
+        .top
+        .store(trace.first().copied().unwrap_or(0), Ordering::Relaxed);
+    sample.depth.store(depth, Ordering::Relaxed);
+    sample.taken.store(true, Ordering::Release);
+}
+
+/// Spin, issuing no yield and no syscall, until the sample fires: only an FIQ
+/// can interrupt it. Out of line, so the sampled PC has a body to land in.
 #[inline(never)]
 extern "C" fn masked_spin() -> u64 {
     let mut spins = 0u64;
-    while !SAMPLED.load(Ordering::Acquire) {
+    while !sample().taken.load(Ordering::Acquire) {
         spins += 1;
         if spins >= MAX_SPINS {
             break;
@@ -163,141 +117,68 @@ extern "C" fn masked_spin() -> u64 {
     spins
 }
 
-/// Boot entry point — the symbol the arch crate's boot trampoline calls.
-#[no_mangle]
-pub extern "C" fn kernel_main(_dtb: u64) -> ! {
-    if TEST_DRIVEN
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        qemu_exit::exit_failure(FAIL_REENTRY);
-    }
+fn main(_boot: Boot) -> ! {
+    finish(
+        "a live FIQ sample named the DAIF.I-masked spin",
+        self_sample(),
+    )
+}
 
-    note(
-        TEST_START,
-        "aarch64 FIQ masked-section self-sample test: starting",
-    );
-
-    // 1. Discover the board from the embedded `virt` device tree: its GIC and
-    //    the generic-timer rate (no hard-coded board constants).
-    let Ok(fdt) = Fdt::new(DTB_BLOB) else {
-        qemu_exit::exit_failure(FAIL_FDT);
-    };
-    let counter_hz = timer_frequency_hz(&fdt);
-    if counter_hz == 0 {
-        qemu_exit::exit_failure(FAIL_ZERO_FREQ);
-    }
-    if gic::configure_from_fdt(&fdt).is_none() {
-        qemu_exit::exit_failure(FAIL_GIC);
-    }
-
-    let Some(topology) = tairix_itest_gic::boot_cpu_topology(&fdt) else {
-        qemu_exit::exit_failure(FAIL_GIC);
-    };
-
-    // 2. EL1 vector table + GIC bring-up.
-    // SAFETY: called once on the boot CPU with a stack established and before
-    // any interrupt source is armed.
-    unsafe {
-        exceptions::init_vectors();
-        gic::init(topology).expect("the GIC comes up");
-    }
-
-    // 3. Probe non-secure FIQ (Group 0) deliverability — the production,
-    //    empirical, fail-closed capability the D13 masked-section sampler
-    //    consumes. On the QEMU `virt` single-Security-state GIC this is
-    //    `Supported`; on a two-Security-state GIC (a real GIC-400) it is
-    //    `Unsupported` and the masked-section sampler is genuinely
-    //    unavailable, so this test cannot run there (the shippable buddy
-    //    detector is the design for that hardware).
-    // SAFETY: boot CPU during bring-up; the GIC is up (`gic::init`) and the
-    // vector table is installed (`init_vectors`), with IRQs still masked.
+fn self_sample() -> Result<(), Step> {
+    let (fdt, counter_hz) = tairix_itest_gic::board(DTB_BLOB).map_err(refused)?;
+    // SAFETY: once, on the boot CPU, before any interrupt source is armed.
+    unsafe { tairix_itest_gic::bring_up_boot_cpu(&fdt) }.map_err(refused)?;
+    // SAFETY: the boot CPU, the GIC and the vectors up, IRQ taking masked.
     let support = unsafe { watchdog::probe_fiq_deliverability(counter_hz) };
     if !matches!(support, FeatureSupport::Supported) {
-        qemu_exit::exit_failure(FAIL_PROBE_UNSUPPORTED);
+        return Err(Step::Unsupported);
     }
-    note(
-        TEST_PROBED,
-        "aarch64 FIQ self-sample test: Group-0/FIQ deliverability Supported",
-    );
-
-    // A `Supported` probe must actually route the cadence as an FIQ, and the
-    // state this port enters EL0 with must then leave `DAIF.F` clear. Both are
-    // read on the real board, not assumed: with FIQ masked in EL0 the cadence
-    // could only ever fire during a kernel entry, so a core running a
-    // CPU-bound *user* task would never be sampled at all — its liveness
-    // heartbeat would rot until a buddy core reported a hard lockup that never
-    // happened, and the guard against a task withholding the CPU (which fires
-    // only on a user-context sample) could never trigger either. Sampling user
-    // code is also strictly safer than sampling a kernel section: interrupted
-    // user code holds no kernel lock.
+    note("Group 0 reaches this kernel as FIQ");
+    // With FIQ masked at EL0, a CPU-bound user task could never be sampled.
     if !watchdog::fiq_cadence_enabled() {
-        qemu_exit::exit_failure(FAIL_CADENCE_NOT_FIQ);
+        return Err(Step::NotFiq);
     }
-    if userentry::el0_spsr(watchdog::fiq_cadence_enabled()) & SPSR_F_MASK_BIT != 0 {
-        qemu_exit::exit_failure(FAIL_EL0_FIQ_MASKED);
+    if userentry::el0_spsr(watchdog::fiq_cadence_enabled()) & SPSR_F != 0 {
+        return Err(Step::El0FiqMasked);
     }
+    watchdog::set_watchdog_callback(on_fiq);
+    // SAFETY: the GIC and the vectors are up, the callback is installed, and
+    // the probe enabled Group 0 as FIQ on this CPU.
+    unsafe { watchdog::init_local_watchdog((counter_hz / CADENCE_DIVISOR).max(1)) };
+    // A production critical section: IRQ masked, FIQ left clear where the
+    // probe found it deliverable. Never restored; the run ends here.
+    let _section = Interrupts::disable();
+    let spin_entry = masked_spin as extern "C" fn() -> u64 as usize as u64;
+    let _ = masked_spin();
 
-    // 4. Install the self-sample callback and arm a short Group-0 (FIQ)
-    //    cadence on this CPU. `init_local_watchdog` routes the cadence PPI to
-    //    Group 0 (the probe confirmed delivery) and clears `DAIF.F` so the FIQ
-    //    can fire in thread-mode kernel code.
-    watchdog::set_watchdog_callback(fiq_sample);
-    let interval = (counter_hz / CADENCE_DIVISOR).max(1);
-    // SAFETY: the GIC and vector table are up (steps 2/3), the callback is
-    // installed (above), and the probe already enabled Group 0 as FIQ on this
-    // CPU; this records the cadence interval, enables the PPI, arms the
-    // one-shot, and routes it to Group 0.
-    unsafe {
-        watchdog::init_local_watchdog(interval);
+    let sample = sample();
+    if !sample.taken.load(Ordering::Acquire) {
+        return Err(Step::NoSample);
     }
+    if !interrupts_masked() {
+        return Err(Step::Unmasked);
+    }
+    let pc = sample.pc.load(Ordering::Relaxed);
+    let spsr = sample.spsr.load(Ordering::Relaxed);
+    if spsr & SPSR_I == 0 {
+        Err(Step::IrqTaken)
+    } else if !watchdog::spsr_in_kernel(spsr) {
+        Err(Step::NotKernel)
+    } else if pc < spin_entry || pc >= spin_entry.saturating_add(SPIN_WINDOW) {
+        Err(Step::PcOutside)
+    } else if sample.depth.load(Ordering::Relaxed) == 0 {
+        Err(Step::NoBacktrace)
+    } else if sample.top.load(Ordering::Relaxed) != pc {
+        Err(Step::BacktraceMismatch)
+    } else {
+        Ok(())
+    }
+}
 
-    // 5. Mask `DAIF.I` and busy-spin. Boot already runs IRQ-masked, but mask
-    //    explicitly so the property under test is intentional and airtight: the
-    //    only interrupt that can fire in the marker is a non-maskable FIQ.
-    mask_irq();
-    let spin_lo = masked_spin as extern "C" fn() -> u64 as usize as u64;
-    let _spins = masked_spin();
-
-    // 6. The FIQ self-sample must have fired while the marker spun.
-    if !SAMPLED.load(Ordering::Acquire) {
-        qemu_exit::exit_failure(FAIL_NO_SAMPLE);
+fn refused(refusal: Refusal) -> Step {
+    match refusal {
+        Refusal::Tree => Step::Tree,
+        Refusal::Clock => Step::Clock,
+        Refusal::Gic => Step::Interrupts,
     }
-    let spsr = SAMPLE_SPSR.load(Ordering::Relaxed);
-    let pc = SAMPLE_PC.load(Ordering::Relaxed);
-    let bt0 = SAMPLE_BT0.load(Ordering::Relaxed);
-    let bt_len = SAMPLE_BT_LEN.load(Ordering::Relaxed);
-
-    // (b) The interrupted context had `DAIF.I` masked — the FIQ reached a
-    //     section the maskable IRQ cadence never could (the D13 blind spot).
-    if spsr & SPSR_I_MASK_BIT == 0 {
-        qemu_exit::exit_failure(FAIL_IRQ_NOT_MASKED);
-    }
-    // (c) The sample interrupted kernel (EL1) context, not a user task.
-    if !watchdog::spsr_in_kernel(spsr) {
-        qemu_exit::exit_failure(FAIL_NOT_KERNEL);
-    }
-    // (d) The sampled PC lands inside the masked-spin marker — the self-sample
-    //     named the exact section the core was stuck in (`sampled=live`).
-    if pc < spin_lo || pc >= spin_lo.wrapping_add(SPIN_WINDOW) {
-        qemu_exit::exit_failure(FAIL_PC_OUT_OF_RANGE);
-    }
-    // The live-stack unwind ran and recorded the interrupted PC as its top
-    // frame (`capture_sample_backtrace` records `ELR_EL1` first).
-    if bt_len == 0 {
-        qemu_exit::exit_failure(FAIL_BT_EMPTY);
-    }
-    if bt0 != pc {
-        qemu_exit::exit_failure(FAIL_BT_MISMATCH);
-    }
-
-    // Sanity: `DAIF.I` is still masked at this point (we never unmasked it),
-    // proving the FIQ fired *through* the mask rather than after it lifted.
-    let _ = read_daif();
-
-    note(
-        TEST_PASS,
-        "aarch64 FIQ self-sample test: live sample named the DAIF.I-masked spin",
-    );
-    qemu_exit::exit_success();
 }

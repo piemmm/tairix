@@ -295,7 +295,7 @@ pub unsafe fn enable_irq() {
     // SAFETY: clearing `DAIF.I` (the IRQ mask, immediate bit 1) unmasks
     // IRQs; it has no other side effect.
     unsafe {
-        core::arch::asm!("msr DAIFClr, #2", options(nomem, nostack));
+        core::arch::asm!("msr DAIFClr, #2", options(nostack));
     }
 }
 
@@ -320,7 +320,7 @@ pub unsafe fn mask_irq() {
     // SAFETY: setting `DAIF.I` (immediate bit 1) masks IRQ taking; it has
     // no other side effect and leaves any pending interrupt latched.
     unsafe {
-        core::arch::asm!("msr DAIFSet, #2", options(nomem, nostack));
+        core::arch::asm!("msr DAIFSet, #2", options(nostack));
     }
 }
 
@@ -345,7 +345,7 @@ pub unsafe fn wait_for_interrupt() {
     // SAFETY: `wfi` is a hint instruction; it suspends the CPU until an
     // enabled interrupt is pending and has no other architectural effect.
     unsafe {
-        core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
+        core::arch::asm!("wfi", options(nostack, preserves_flags));
     }
 }
 
@@ -410,7 +410,7 @@ pub unsafe fn enable_fiq_delivery() {
     // SAFETY: clearing `DAIF.F` (immediate bit 0) unmasks FIQ taking; it
     // has no other side effect.
     unsafe {
-        core::arch::asm!("msr DAIFClr, #{f}", f = const daif::F, options(nomem, nostack));
+        core::arch::asm!("msr DAIFClr, #{f}", f = const daif::F, options(nostack));
     }
 }
 

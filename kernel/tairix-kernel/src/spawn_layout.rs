@@ -665,16 +665,11 @@ pub const fn window_bases(bias: u64) -> WindowBases {
 }
 
 /// The dynamic part of a process's layout over `windows` below
-/// `user_va_top`, sized from what `frames` discovered: computed once per
-/// spawn, so the windows its live space is given and the heap region its
-/// startup vector names are one split.
+/// `user_va_top`: one split, so the windows its live space is given and the
+/// heap region its startup vector names cannot disagree.
 #[must_use]
-pub fn dynamic_windows(
-    frames: &FrameAllocator,
-    windows: &WindowBases,
-    user_va_top: u64,
-) -> UserWindows {
-    crate::user_windows::user_windows(frames.total_frames() as u64, windows.anon, user_va_top)
+pub fn dynamic_windows(windows: &WindowBases, user_va_top: u64) -> UserWindows {
+    crate::user_windows::user_windows(windows.anon, user_va_top)
 }
 
 /// Retain a freshly built `space` as its process's live address space, laid

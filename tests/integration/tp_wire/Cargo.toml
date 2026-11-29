@@ -1,0 +1,15 @@
+[package]
+name = "tairix-test-tp-wire"
+description = "What the riscv64 thread-pointer vertical's program writes into tp before each trap and its kernel checks it never takes as a hart identity, so the two halves cannot drift. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"

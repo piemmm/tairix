@@ -16,16 +16,8 @@ name = "tairix-test-timed-switch-qemu-aarch64"
 path = "src/main.rs"
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
-tairix-arch-aarch64 = { path = "../../../kernel/arch/aarch64", version = "=0.0.0" }
-tairix-kernel = { path = "../../../kernel/tairix-kernel", version = "=0.0.0" }
-tairix-kernel-core = { path = "../../../kernel/core", version = "=0.0.0" }
-tairix-kalloc = { path = "../../../lib/kalloc", version = "=0.0.0" }
-tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
-# The witness's two records — the service's network-time change and its clock
-# set — by the service's own event ids, and the peer's instant, so none can
-# drift from what the guest and the peer emit.
-tairix-timesync = { path = "../../../lib/timesync", version = "=0.0.0" }
-tairix-test-netstack-wire = { path = "../netstack_wire", version = "=0.0.0" }
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
+tairix-test-timesync-vertical = { path = "../timesync_vertical", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-itest-harness = { path = "../harness", version = "=0.0.0" }

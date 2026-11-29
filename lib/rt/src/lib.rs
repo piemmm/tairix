@@ -1369,12 +1369,13 @@ pub fn console_relinquish() -> Result<(), Errno> {
 
 /// Yield the calling task's CPU back to the scheduler (`SyscallNumber::YIELD`).
 ///
-/// A cooperative reschedule point: the kernel suspends the caller, runs
-/// another runnable task, and returns here when the caller is next
-/// dispatched. It requires no capability, takes no arguments, and returns
-/// nothing (`abi-v1` `yield` is `() -> ()`). A program that must let a
-/// sibling run — without a blocking syscall to wait on — calls this rather
-/// than spinning.
+/// A reschedule point: the kernel suspends the caller and requeues it, so the
+/// scheduling policy may run a task that is due the CPU first, and returns
+/// here when the caller is next dispatched — at once, when the caller is
+/// still the task most due it. It is a hint, never a hand-off: a program that
+/// waits for a sibling blocks on what it waits for rather than yielding in a
+/// loop. It requires no capability, takes no arguments, and returns nothing
+/// (`abi-v1` `yield` is `() -> ()`).
 pub fn yield_now() {
     // SAFETY: `raw_syscall` is always safe to invoke — the kernel validates
     // the call on the far side of the trap. `yield` takes
@@ -1620,7 +1621,7 @@ pub fn spawn_with(
 ) -> i64 {
     match start_block(args, env) {
         Ok(block) => spawn_raw(path, console, target_uid, &block),
-        Err(err) => -i64::from(err.as_i32()),
+        Err(err) => err.to_syscall(),
     }
 }
 
@@ -1656,7 +1657,7 @@ pub fn spawn_attached(
 ) -> i64 {
     match start_block(args, env) {
         Ok(block) => spawn_encoded(path, &attach.to_le_bytes(), &block),
-        Err(err) => -i64::from(err.as_i32()),
+        Err(err) => err.to_syscall(),
     }
 }
 
@@ -1675,7 +1676,7 @@ pub fn spawn_attached_in(
 ) -> i64 {
     match in_directory(attach, working_directory) {
         Some(attach) => spawn_attached(path, &attach, args, env),
-        None => -i64::from(Errno::LengthOutOfRange.as_i32()),
+        None => Errno::LengthOutOfRange.to_syscall(),
     }
 }
 
@@ -3284,7 +3285,7 @@ pub fn notice_publish(notice: &Notice) -> i64 {
         Ok(len) => len,
         // Unreachable for a well-formed notice (the buffer is the ceiling
         // every payload fits), and reported rather than published blank.
-        Err(err) => return -i64::from(err.as_i32()),
+        Err(err) => return err.to_syscall(),
     };
     // SAFETY: as `notice_read` — the pointer names this frame's own array,
     // which outlives the call, and the kernel copies it in through its
@@ -3345,7 +3346,7 @@ pub fn wait(pid: i64, status: &mut WaitStatus, flags: WaitFlags) -> i64 {
     if ret >= 0 {
         match record.decode() {
             Ok(decoded) => *status = decoded,
-            Err(err) => return -i64::from(err.as_i32()),
+            Err(err) => return err.to_syscall(),
         }
     }
     ret
@@ -3422,7 +3423,7 @@ fn wait_exit_with(pid: i64, code: &mut i32, flags: WaitFlags) -> i64 {
             WaitStatus::Exited(exit_code) => *code = exit_code,
             // Unreachable without the STOPPED flag; refuse rather than
             // fabricate an exit code from a stop report.
-            WaitStatus::Stopped(_) => return -i64::from(tairix_abi::Errno::OutOfRange.as_i32()),
+            WaitStatus::Stopped(_) => return tairix_abi::Errno::OutOfRange.to_syscall(),
         }
     }
     ret
@@ -3658,7 +3659,7 @@ pub fn rlimit_get(kind: LimitKind) -> Result<ResourceLimit, i64> {
     // The kernel reported success, so the buffer holds a well-formed encoded
     // limit. Defence in depth: decode validates `soft <= hard` and fails
     // closed, so a buggy kernel cannot hand back a malformed pair.
-    ResourceLimit::decode(&buf).map_err(|e| -i64::from(e.as_i32()))
+    ResourceLimit::decode(&buf).map_err(Errno::to_syscall)
 }
 
 /// Install the calling process's limit for resource `kind`
@@ -4911,7 +4912,7 @@ pub fn wall_time() -> Result<WallClockReading, i64> {
     }
     // The kernel returns the wire length; decode it (fail closed on a
     // malformed image — never inventing a time).
-    WallClockReading::from_bytes(&buf).map_err(|e| -i64::from(e.as_i32()))
+    WallClockReading::from_bytes(&buf).map_err(Errno::to_syscall)
 }
 
 /// Set the kernel's wall-clock time from a trusted source
@@ -4979,7 +4980,7 @@ pub fn boot_id() -> Result<BootId, i64> {
     }
     // The kernel returns the wire length; decode it (fail closed on a
     // malformed image — never inventing an id).
-    BootId::from_bytes(&buf).map_err(|e| -i64::from(e.as_i32()))
+    BootId::from_bytes(&buf).map_err(Errno::to_syscall)
 }
 
 /// Read the kernel's boot-static machine summary ([`BootFacts`])
@@ -5013,7 +5014,7 @@ pub fn boot_facts() -> Result<BootFacts, i64> {
     }
     // The kernel returns the wire length; decode it (fail closed on a
     // malformed image — never inventing a machine shape).
-    BootFacts::from_bytes(&buf).map_err(|e| -i64::from(e.as_i32()))
+    BootFacts::from_bytes(&buf).map_err(Errno::to_syscall)
 }
 
 /// Read the calling task's own kernel-attested [`Origin`]
@@ -5049,7 +5050,7 @@ pub fn self_origin() -> Result<Origin, i64> {
     }
     // The kernel returns the wire length; decode it (fail closed on a
     // malformed image — never inventing an identity).
-    Origin::from_bytes(&buf).map_err(|e| -i64::from(e.as_i32()))
+    Origin::from_bytes(&buf).map_err(Errno::to_syscall)
 }
 
 /// One elevation request, posted to the console's supervisor.
@@ -5199,7 +5200,7 @@ pub fn terminal_size(fd: u32) -> Result<TerminalSize, i64> {
     }
     // The kernel returns the wire length; decode it (fail closed on a
     // malformed image — never inventing a size).
-    TerminalSize::from_bytes(&buf).map_err(|e| -i64::from(e.as_i32()))
+    TerminalSize::from_bytes(&buf).map_err(Errno::to_syscall)
 }
 
 /// Create a kernel-owned, zeroed, cross-process shared-memory region and map
@@ -6373,9 +6374,9 @@ fn stat_fd(fd: u32) -> Result<FileStat, i64> {
     let mut buf = [0u8; FileStat::WIRE_LEN];
     let n = fs_stat_raw(fd, &mut buf)?;
     if n < FileStat::WIRE_LEN {
-        return Err(-i64::from(tairix_abi::Errno::BufferTooSmall.as_i32()));
+        return Err(tairix_abi::Errno::BufferTooSmall.to_syscall());
     }
-    FileStat::decode(&buf).map_err(|e| -i64::from(e.as_i32()))
+    FileStat::decode(&buf).map_err(Errno::to_syscall)
 }
 
 /// The space accounting of the volume the open descriptor `fd` lies on
@@ -6401,9 +6402,9 @@ pub fn fs_volume_stats(fd: u32) -> Result<tairix_abi::driver::filesystem::Volume
         )
     };
     if count_result(ret, buf.len())? < VolumeStats::WIRE_LEN {
-        return Err(-i64::from(tairix_abi::Errno::BufferTooSmall.as_i32()));
+        return Err(tairix_abi::Errno::BufferTooSmall.to_syscall());
     }
-    VolumeStats::from_le_bytes(&buf).map_err(|e| -i64::from(e.as_i32()))
+    VolumeStats::from_le_bytes(&buf).map_err(Errno::to_syscall)
 }
 
 /// Set the length of the regular file open at descriptor `fd` to `size`
@@ -6620,7 +6621,7 @@ fn fs_rename_at(
     expect: Option<&NodeExpect>,
 ) -> i64 {
     let (Some(from), Some(to)) = (path_at(src_dir, src), path_at(dst_dir, dst)) else {
-        return -i64::from(Errno::LengthOutOfRange.as_i32());
+        return Errno::LengthOutOfRange.to_syscall();
     };
     let expected = expect.map(NodeExpect::to_le_bytes);
     let expected_at = expected.as_ref().map_or(0, |record| address(record));
@@ -6724,7 +6725,7 @@ fn fs_link_at(
     flags: LinkFlags,
 ) -> i64 {
     let (Some(from), Some(to)) = (path_at(existing_dir, existing), path_at(link_dir, link)) else {
-        return -i64::from(Errno::LengthOutOfRange.as_i32());
+        return Errno::LengthOutOfRange.to_syscall();
     };
     // SAFETY: `raw_syscall` is always safe to invoke; the kernel copies both
     // `PathAt` records from the caller's address space and validates the
@@ -6981,7 +6982,7 @@ fn fs_set_times_at(
     if ret < 0 {
         return Err(ret);
     }
-    TimesKept::from_u64(ret.unsigned_abs()).map_err(|errno| -i64::from(errno.as_i32()))
+    TimesKept::from_u64(ret.unsigned_abs()).map_err(Errno::to_syscall)
 }
 
 /// Set the owning user and/or group of the file or directory at `path` to
@@ -7351,7 +7352,7 @@ pub fn fs_lock_query(
     }
     LockConflict::from_le_bytes(&raw)
         .map(Some)
-        .map_err(|err| -i64::from(err.as_i32()))
+        .map_err(Errno::to_syscall)
 }
 
 /// An open file or directory handle: an owned descriptor that issues
@@ -7418,7 +7419,7 @@ impl File {
     /// `flags` that would create.
     pub fn open(target: &[u8], flags: OpenFlags) -> Result<Self, i64> {
         if flags.contains(OpenFlags::CREATE) {
-            return Err(-i64::from(Errno::OutOfRange.as_i32()));
+            return Err(Errno::OutOfRange.to_syscall());
         }
         Self::open_named(target, flags, 0)
     }
@@ -7539,8 +7540,7 @@ impl File {
         if ret < 0 {
             return Err(ret);
         }
-        let fd =
-            u32::try_from(ret).map_err(|_| -i64::from(tairix_abi::Errno::OutOfRange.as_i32()))?;
+        let fd = u32::try_from(ret).map_err(|_| tairix_abi::Errno::OutOfRange.to_syscall())?;
         Ok(Self { fd })
     }
 
@@ -7732,7 +7732,7 @@ impl File {
         region: tairix_abi::SeekRegion,
     ) -> Result<Option<u64>, i64> {
         let ret = fs_seek_region(self.fd, offset, region);
-        if ret == -i64::from(Errno::NoData.as_i32()) {
+        if ret == Errno::NoData.to_syscall() {
             Ok(None)
         } else if ret < 0 {
             Err(ret)
@@ -7811,7 +7811,7 @@ impl File {
     /// `-OutOfRange` for a malformed key, or `-OutOfMemory` when the keys
     /// cannot be held.
     pub fn attr_keys(&self) -> Result<alloc::vec::Vec<alloc::string::String>, i64> {
-        let out_of_range = -i64::from(Errno::OutOfRange.as_i32());
+        let out_of_range = Errno::OutOfRange.to_syscall();
         let mut keys = alloc::vec::Vec::new();
         let mut buf = [0u8; tairix_abi::FS_ATTR_KEY_MAX];
         // Counted rather than ranged: the index saturates instead of
@@ -7855,8 +7855,7 @@ impl File {
     /// `-OutOfRange` for a backing reporting more bytes than it was handed
     /// room for, or `-OutOfMemory` when the value cannot be held.
     pub fn attr_value(&self, key: &[u8]) -> Result<alloc::vec::Vec<u8>, i64> {
-        let mut buf = answer_buffer(tairix_abi::FS_ATTR_VALUE_MAX)
-            .map_err(|errno| -i64::from(errno.as_i32()))?;
+        let mut buf = answer_buffer(tairix_abi::FS_ATTR_VALUE_MAX).map_err(Errno::to_syscall)?;
         let ret = fs_attr_get(self.fd, key, &mut buf);
         if ret < 0 {
             return Err(ret);
@@ -7864,7 +7863,7 @@ impl File {
         let len = usize::try_from(ret)
             .ok()
             .filter(|&len| len <= buf.len())
-            .ok_or(-i64::from(Errno::OutOfRange.as_i32()))?;
+            .ok_or(Errno::OutOfRange.to_syscall())?;
         buf.truncate(len);
         Ok(buf)
     }
@@ -7992,7 +7991,7 @@ fn syscall_io_error(ret: i64) -> io::Error {
 /// nothing else and the fill/drain loops add no error of their own — so the
 /// kernel's own code always survives the round trip.
 fn positional_errno(err: io::Error) -> i64 {
-    -i64::from(err.as_errno().as_i32())
+    err.as_errno().to_syscall()
 }
 
 /// An open directory handle wrapping a [`File`] opened with
@@ -8054,7 +8053,7 @@ impl Dir {
     pub fn from_delegation(handle: u64) -> Result<Self, i64> {
         let file = File::from_delegation(handle)?;
         if file.stat()?.kind != tairix_abi::FileKind::Directory {
-            return Err(-i64::from(Errno::NotADirectory.as_i32()));
+            return Err(Errno::NotADirectory.to_syscall());
         }
         Ok(Self { file })
     }
@@ -8121,7 +8120,7 @@ impl Dir {
     /// `-OutOfRange` for `flags` that would create, refused before any call.
     pub fn open_file(&self, name: &[u8], flags: OpenFlags) -> Result<File, i64> {
         if flags.contains(OpenFlags::CREATE) {
-            return Err(-i64::from(Errno::OutOfRange.as_i32()));
+            return Err(Errno::OutOfRange.to_syscall());
         }
         File::from_open_result(fs_open_at(self.fd(), name, flags, 0))
     }
@@ -8137,7 +8136,7 @@ impl Dir {
     /// `-OutOfRange` for `flags` naming a directory, refused before any call.
     pub fn create_file(&self, name: &[u8], flags: OpenFlags, mode: u32) -> Result<File, i64> {
         if flags.contains(OpenFlags::DIRECTORY) {
-            return Err(-i64::from(Errno::OutOfRange.as_i32()));
+            return Err(Errno::OutOfRange.to_syscall());
         }
         File::from_open_result(fs_open_at(
             self.fd(),
@@ -8431,7 +8430,7 @@ pub fn read_batches(
     max: usize,
     mut read: impl FnMut(&mut [u8], ReaddirFrom) -> Result<usize, i64>,
 ) -> Result<alloc::vec::Vec<u8>, i64> {
-    let refusal = |errno: Errno| -i64::from(errno.as_i32());
+    let refusal = Errno::to_syscall;
     let mut out = alloc::vec::Vec::new();
     let mut from = ReaddirFrom::Start;
     loop {
@@ -8470,9 +8469,7 @@ fn stream_batches(
     let mut from = ReaddirFrom::Start;
     loop {
         let used = read(buf, from)?;
-        let batch = buf
-            .get(..used)
-            .ok_or(-i64::from(Errno::OutOfRange.as_i32()))?;
+        let batch = buf.get(..used).ok_or(Errno::OutOfRange.to_syscall())?;
         if each(batch).is_break() || ends_listing(used, buf.len()) {
             return Ok(());
         }
@@ -8632,7 +8629,7 @@ fn read_to_end_from(
         let offset = u64::try_from(filled).unwrap_or(u64::MAX);
         let taken = read(offset, &mut bytes[filled..end])?;
         if taken > end - filled {
-            return Err(-i64::from(tairix_abi::Errno::OutOfRange.as_i32()));
+            return Err(tairix_abi::Errno::OutOfRange.to_syscall());
         }
         if taken == 0 {
             break;
@@ -8645,7 +8642,7 @@ fn read_to_end_from(
 
 /// The `-errno` a refused allocation surfaces as.
 fn out_of_memory() -> i64 {
-    -i64::from(tairix_abi::Errno::OutOfMemory.as_i32())
+    tairix_abi::Errno::OutOfMemory.to_syscall()
 }
 
 /// Define the program's entry point.
@@ -8891,15 +8888,9 @@ mod tests {
         // caller states it rather than showing an empty set.
         let file = File { fd: 6 };
         seam::arm(refusal(Errno::NotSupported));
-        assert_eq!(
-            file.attr_keys(),
-            Err(-i64::from(Errno::NotSupported.as_i32()))
-        );
+        assert_eq!(file.attr_keys(), Err(Errno::NotSupported.to_syscall()));
         seam::arm(refusal(Errno::PermissionDenied));
-        assert_eq!(
-            file.attr_keys(),
-            Err(-i64::from(Errno::PermissionDenied.as_i32()))
-        );
+        assert_eq!(file.attr_keys(), Err(Errno::PermissionDenied.to_syscall()));
         core::mem::forget(file);
     }
 
@@ -8928,15 +8919,12 @@ mod tests {
         seam::arm(u64::try_from(tairix_abi::FS_ATTR_VALUE_MAX + 1).expect("fits"));
         assert_eq!(
             file.attr_value(b"user.k"),
-            Err(-i64::from(Errno::OutOfRange.as_i32()))
+            Err(Errno::OutOfRange.to_syscall())
         );
 
         // And a refusal surfaces unchanged: no such attribute is an answer.
         seam::arm(refusal(Errno::NoData));
-        assert_eq!(
-            file.attr_value(b"user.k"),
-            Err(-i64::from(Errno::NoData.as_i32()))
-        );
+        assert_eq!(file.attr_value(b"user.k"), Err(Errno::NoData.to_syscall()));
         core::mem::forget(file);
     }
 
@@ -9298,7 +9286,7 @@ mod tests {
         // `NotFound` (unbound endpoint) arrives as the two's-complement
         // negation, read back as itself.
         let payload = [0u8; 4];
-        let raw = -i64::from(tairix_abi::Errno::NotFound.as_i32());
+        let raw = tairix_abi::Errno::NotFound.to_syscall();
         let neg = u64::from_ne_bytes(raw.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(ipc_send(7, &payload), Err(tairix_abi::Errno::NotFound));
@@ -9331,7 +9319,7 @@ mod tests {
         // The broker refused. A refusal leaves exactly the same plaintext
         // behind — this is the path a wrong password takes — and the same
         // guard erases it.
-        let refused = -i64::from(Errno::PermissionDenied.as_i32());
+        let refused = Errno::PermissionDenied.to_syscall();
         seam::arm(u64::from_ne_bytes(refused.to_ne_bytes()));
         let mut buf = Wiped::<ELEVATE_MAX_REQUEST>::new();
         assert_eq!(
@@ -9372,7 +9360,7 @@ mod tests {
     fn port_bind_surfaces_negative_errno_encoding() {
         // `AlreadyExists` (a clashing id) is encoded as the two's-complement
         // negation; the wrapper hands that signed value back unchanged.
-        let want = -i64::from(tairix_abi::Errno::AlreadyExists.as_i32());
+        let want = tairix_abi::Errno::AlreadyExists.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(port_bind(0x5EAD_0001, 40, 8), want);
@@ -9402,7 +9390,7 @@ mod tests {
         // caller parks on; the wrapper hands the signed value back.
         let mut buf = [0u8; 8];
         let mut sender = [0u8; tairix_abi::ORIGIN_WIRE_LEN];
-        let want = -i64::from(tairix_abi::Errno::WouldBlock.as_i32());
+        let want = tairix_abi::Errno::WouldBlock.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(ipc_recv(9, &mut buf, &mut sender), Err(want));
@@ -9426,7 +9414,7 @@ mod tests {
         // `NotFound` (nothing published under the name) comes back as the
         // two's-complement negation; the wrapper hands it back unchanged.
         let name = *b"desktop.pointer";
-        let want = -i64::from(tairix_abi::Errno::NotFound.as_i32());
+        let want = tairix_abi::Errno::NotFound.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(port_resolve(&name), want);
@@ -9531,7 +9519,7 @@ mod tests {
         let (_, _) = capture(refusal(tairix_abi::Errno::BadAddress), || {
             assert_eq!(
                 pipe_create(),
-                Err(-i64::from(tairix_abi::Errno::BadAddress.as_i32()))
+                Err(tairix_abi::Errno::BadAddress.to_syscall())
             );
         });
     }
@@ -9714,7 +9702,7 @@ mod tests {
             key: tairix_abi::input::PhysicalKey::ESCAPE,
             pressed: false,
         };
-        let want = -i64::from(tairix_abi::Errno::NotImplemented.as_i32());
+        let want = tairix_abi::Errno::NotImplemented.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(key_inject(0, &edge), want);
@@ -9761,7 +9749,7 @@ mod tests {
         assert_eq!(args, [0; 6]);
 
         // The wrapper surfaces the raw `-errno` register unchanged.
-        let want = -i64::from(tairix_abi::Errno::SeatNotOwner.as_i32());
+        let want = tairix_abi::Errno::SeatNotOwner.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(seat_revoke(0), want);
@@ -9824,7 +9812,7 @@ mod tests {
         // A non-owner's drain is refused with `SeatNotOwner`; the wrapper
         // surfaces the raw `-errno` register unchanged.
         let mut buf = [0u8; tairix_abi::input::TimedPointer::WIRE_LEN];
-        let want = -i64::from(tairix_abi::Errno::SeatNotOwner.as_i32());
+        let want = tairix_abi::Errno::SeatNotOwner.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(pointer_read(0, &mut buf), want);
@@ -9882,7 +9870,7 @@ mod tests {
         seam::arm(refusal(Errno::NotFound));
         assert_eq!(
             File::from_delegation_by(9, grantor).err(),
-            Some(-i64::from(Errno::NotFound.as_i32()))
+            Some(Errno::NotFound.to_syscall())
         );
     }
 
@@ -9949,7 +9937,7 @@ mod tests {
     fn shm_grant_surfaces_negative_errno_encoding() {
         // A region the caller does not hold is refused with `NotFound`; the
         // wrapper surfaces the raw `-errno` register unchanged.
-        let want = -i64::from(tairix_abi::Errno::NotFound.as_i32());
+        let want = tairix_abi::Errno::NotFound.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(shm_grant(42, 0xD15_1001), want);
@@ -10030,7 +10018,7 @@ mod tests {
     #[test]
     fn call_peer_holds_marshals_endpoint_ticket_and_a_record_pointer() {
         let resource = tairix_abi::hwtree::HwResource::mmio(0xFE20_3004, 4);
-        let want = -i64::from(tairix_abi::Errno::PermissionDenied.as_i32());
+        let want = tairix_abi::Errno::PermissionDenied.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (number, args) = capture(neg, || {
             assert_eq!(call_peer_holds(0xD15_1001, 9, &resource), want);
@@ -10056,7 +10044,7 @@ mod tests {
         assert_eq!(args[3], tairix_abi::HwNode::WIRE_LEN as u64);
         assert_eq!(&args[4..], &[0, 0]);
 
-        let want = -i64::from(tairix_abi::Errno::NotFound.as_i32());
+        let want = tairix_abi::Errno::NotFound.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let _ = capture(neg, || {
             assert_eq!(call_peer_node(0xD15_1001, 9, &mut out), Err(want));
@@ -10083,7 +10071,7 @@ mod tests {
         // `SeatRevoked`; the wrapper surfaces the raw `-errno` register
         // unchanged so the service can refuse the present with the typed
         // cause.
-        let want = -i64::from(tairix_abi::Errno::SeatRevoked.as_i32());
+        let want = tairix_abi::Errno::SeatRevoked.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(call_peer_seat(0xD15_1001, 9, 0), want);
@@ -10095,7 +10083,7 @@ mod tests {
         // A console-less build refuses the mode change with
         // `NotImplemented`; the wrapper surfaces the raw `-errno` register
         // unchanged.
-        let want = -i64::from(tairix_abi::Errno::NotImplemented.as_i32());
+        let want = tairix_abi::Errno::NotImplemented.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(set_input_mode(InputMode::Cooked), want);
@@ -10108,7 +10096,7 @@ mod tests {
         // negation; the wrapper hands that signed value back unchanged. The
         // register carries the raw bit pattern, so reinterpret rather than
         // sign-loss-cast it.
-        let want = -i64::from(tairix_abi::Errno::NotFound.as_i32());
+        let want = tairix_abi::Errno::NotFound.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(spawn(b"/nope"), want);
@@ -10142,7 +10130,7 @@ mod tests {
     fn mem_map_surfaces_negative_errno_encoding() {
         // `OutOfMemory` is encoded by the kernel as the two's-complement
         // negation; the wrapper hands that signed value back unchanged.
-        let want = -i64::from(tairix_abi::Errno::OutOfMemory.as_i32());
+        let want = tairix_abi::Errno::OutOfMemory.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(mem_map(0x1000, MapFlags::empty(), 0), want);
@@ -10234,7 +10222,7 @@ mod tests {
     fn signal_intake_surfaces_negative_errno_encoding() {
         // An empty intake's `Take` surfaces the typed non-blocking answer
         // unchanged so the caller parks on its wait-set, never a poll loop.
-        let want = -i64::from(tairix_abi::Errno::WouldBlock.as_i32());
+        let want = tairix_abi::Errno::WouldBlock.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(signal_intake(SignalIntakeOp::Take), want);
@@ -10245,7 +10233,7 @@ mod tests {
     fn mem_pin_surfaces_negative_errno_encoding() {
         // A refused pin (no capability, or over the pinned-memory bound)
         // surfaces unchanged so the caller can degrade gracefully.
-        let want = -i64::from(tairix_abi::Errno::PermissionDenied.as_i32());
+        let want = tairix_abi::Errno::PermissionDenied.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(mem_pin(), want);
@@ -10274,7 +10262,7 @@ mod tests {
     fn sched_set_realtime_surfaces_negative_errno_encoding() {
         // A refused entry (no capability) surfaces unchanged so the driver
         // can report the refusal rather than silently run time-shared.
-        let want = -i64::from(tairix_abi::Errno::PermissionDenied.as_i32());
+        let want = tairix_abi::Errno::PermissionDenied.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(sched_set_realtime(true), want);
@@ -10315,7 +10303,7 @@ mod tests {
         assert_eq!(args[1], 0x4001);
         assert_eq!(&args[2..], &[0, 0, 0, 0]);
 
-        let want = -i64::from(tairix_abi::Errno::NotFound.as_i32());
+        let want = tairix_abi::Errno::NotFound.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(file_unmap(base, 0x4001), want);
@@ -10324,7 +10312,7 @@ mod tests {
 
     #[test]
     fn mem_unmap_surfaces_negative_errno_encoding() {
-        let want = -i64::from(tairix_abi::Errno::NotFound.as_i32());
+        let want = tairix_abi::Errno::NotFound.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(mem_unmap(0x10_0100_0000, 0x1000), want);
@@ -10335,7 +10323,7 @@ mod tests {
     /// writes nothing) claims success but the local record is undecodable —
     /// the fail-closed decode path a mocked success always takes.
     fn undecodable_record() -> i64 {
-        -i64::from(tairix_abi::Errno::OutOfRange.as_i32())
+        tairix_abi::Errno::OutOfRange.to_syscall()
     }
 
     #[test]
@@ -10383,7 +10371,7 @@ mod tests {
         // negation; the wrapper hands that signed value back unchanged and
         // leaves `status` untouched.
         let mut status = WaitStatus::Exited(7);
-        let want = -i64::from(tairix_abi::Errno::NotFound.as_i32());
+        let want = tairix_abi::Errno::NotFound.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(wait(9, &mut status, WaitFlags::empty()), want);
@@ -10412,7 +10400,7 @@ mod tests {
         // of `WouldBlock`; the wrapper hands that signed value back unchanged
         // so the caller can retry rather than treating it as a hard failure.
         let mut status = WaitStatus::Exited(0);
-        let want = -i64::from(tairix_abi::Errno::WouldBlock.as_i32());
+        let want = tairix_abi::Errno::WouldBlock.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(try_wait(9, &mut status), want);
@@ -10444,7 +10432,7 @@ mod tests {
             assert_eq!(number, NUM_FOREGROUND_HELD);
             assert_eq!(args, [u64::from(STDIN), 0, 0, 0, 0, 0]);
         }
-        let want = -i64::from(tairix_abi::Errno::NotFound.as_i32());
+        let want = tairix_abi::Errno::NotFound.to_syscall();
         let (_, _) = capture(u64::from_ne_bytes(want.to_ne_bytes()), || {
             assert_eq!(foreground_held(STDIN), Err(tairix_abi::Errno::NotFound));
         });
@@ -10454,7 +10442,7 @@ mod tests {
     fn console_foreground_surfaces_negative_errno_encoding() {
         // A non-child target is refused with `NotFound`; the wrapper hands
         // the signed encoding back unchanged.
-        let want = -i64::from(tairix_abi::Errno::NotFound.as_i32());
+        let want = tairix_abi::Errno::NotFound.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(console_foreground(STDIN, 9), want);
@@ -10476,7 +10464,7 @@ mod tests {
     fn signal_surfaces_negative_errno_encoding() {
         // `NotImplemented` (no producer installed yet) is encoded as the
         // two's-complement negation; the wrapper hands it back unchanged.
-        let want = -i64::from(tairix_abi::Errno::NotImplemented.as_i32());
+        let want = tairix_abi::Errno::NotImplemented.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(signal(9, Signal::Kill), want);
@@ -10498,7 +10486,7 @@ mod tests {
     fn sched_set_priority_surfaces_negative_errno_encoding() {
         // A raise without `CAP_PROC_CONTROL` is refused; the wrapper hands
         // the signed encoding back unchanged.
-        let want = -i64::from(tairix_abi::Errno::PermissionDenied.as_i32());
+        let want = tairix_abi::Errno::PermissionDenied.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(sched_set_priority(9, SchedPriority::High), want);
@@ -10521,7 +10509,7 @@ mod tests {
     fn system_power_surfaces_negative_errno_encoding() {
         // A caller without `CAP_SYSTEM_POWER` is refused and the call comes
         // back; the wrapper hands the signed encoding on unchanged.
-        let want = -i64::from(tairix_abi::Errno::PermissionDenied.as_i32());
+        let want = tairix_abi::Errno::PermissionDenied.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(system_power(PowerAction::PowerOff), want);
@@ -10546,7 +10534,7 @@ mod tests {
 
     #[test]
     fn rlimit_get_surfaces_negative_errno_encoding() {
-        let want = -i64::from(tairix_abi::Errno::OutOfRange.as_i32());
+        let want = tairix_abi::Errno::OutOfRange.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(rlimit_get(LimitKind::OpenFiles), Err(want));
@@ -10567,7 +10555,7 @@ mod tests {
 
     #[test]
     fn rlimit_set_surfaces_negative_errno_encoding() {
-        let want = -i64::from(tairix_abi::Errno::PermissionDenied.as_i32());
+        let want = tairix_abi::Errno::PermissionDenied.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(
@@ -10766,7 +10754,7 @@ mod tests {
         // `BufferTooSmall` is encoded as the two's-complement negation; the
         // wrapper hands that signed value back unchanged.
         let mut buf = [0u8; 4];
-        let want = -i64::from(tairix_abi::Errno::BufferTooSmall.as_i32());
+        let want = tairix_abi::Errno::BufferTooSmall.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(hw_tree_read(&mut buf), Err(want));
@@ -10789,7 +10777,7 @@ mod tests {
     fn hw_tree_wait_surfaces_negative_errno_encoding() {
         // `TimedOut` is encoded as the two's-complement negation; the
         // wrapper hands that signed value back unchanged.
-        let want = -i64::from(tairix_abi::Errno::TimedOut.as_i32());
+        let want = tairix_abi::Errno::TimedOut.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(hw_tree_wait(3, 0), want);
@@ -10998,7 +10986,7 @@ mod tests {
         // `EntropyNotReady` (a non-blocking draw before the RNG is seeded)
         // is encoded as the two's-complement negation; hand it back.
         let mut buf = [0u8; 8];
-        let want = -i64::from(tairix_abi::Errno::EntropyNotReady.as_i32());
+        let want = tairix_abi::Errno::EntropyNotReady.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(random_get(&mut buf, RandomFlags::NON_BLOCKING), Err(want));
@@ -11034,7 +11022,7 @@ mod tests {
         assert_eq!(&args[4..], &[0, 0]);
 
         // A refusal surfaces the raw negative errno unchanged.
-        let want = -i64::from(tairix_abi::Errno::PermissionDenied.as_i32());
+        let want = tairix_abi::Errno::PermissionDenied.to_syscall();
         // The capture takes the raw register the kernel would return, which
         // for a refusal is the negated errno's bit pattern.
         #[allow(clippy::cast_sign_loss)]
@@ -11052,7 +11040,7 @@ mod tests {
     fn users_db_wait_surfaces_negative_errno_encoding() {
         // `TimedOut` is encoded as the two's-complement negation; the
         // wrapper hands that signed value back unchanged.
-        let want = -i64::from(tairix_abi::Errno::TimedOut.as_i32());
+        let want = tairix_abi::Errno::TimedOut.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(users_db_wait(0), want);
@@ -11093,7 +11081,7 @@ mod tests {
     #[test]
     fn ipc_call_surfaces_negative_errno_encoding() {
         let mut reply = [0u8; 4];
-        let want = -i64::from(tairix_abi::Errno::PermissionDenied.as_i32());
+        let want = tairix_abi::Errno::PermissionDenied.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(ipc_call(1, &[1, 2], &mut reply), Err(want));
@@ -11115,7 +11103,7 @@ mod tests {
     #[test]
     fn shm_create_surfaces_negative_errno_encoding() {
         let mut id = 0u64;
-        let want = -i64::from(tairix_abi::Errno::PermissionDenied.as_i32());
+        let want = tairix_abi::Errno::PermissionDenied.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(shm_create(0x1000, &mut id), want);
@@ -11220,7 +11208,7 @@ mod tests {
     #[test]
     fn waitset_wait_surfaces_negative_errno_encoding() {
         let mut token = 0u64;
-        let want = -i64::from(tairix_abi::Errno::TimedOut.as_i32());
+        let want = tairix_abi::Errno::TimedOut.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(waitset_wait(5, 0, &mut token), want);
@@ -11297,7 +11285,7 @@ mod tests {
 
     #[test]
     fn fs_open_surfaces_negative_errno_encoding() {
-        let want = -i64::from(tairix_abi::Errno::PermissionDenied.as_i32());
+        let want = tairix_abi::Errno::PermissionDenied.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(fs_open(b"/x", OpenFlags::READ, 0), want);
@@ -11308,7 +11296,7 @@ mod tests {
     /// create reaches no kernel.
     #[test]
     fn file_open_refuses_a_create_before_any_call() {
-        let refused = -i64::from(Errno::OutOfRange.as_i32());
+        let refused = Errno::OutOfRange.to_syscall();
         seam::no_trap(|| {
             let flags = OpenFlags::WRITE.union(OpenFlags::CREATE);
             assert_eq!(File::open(b"/f", flags).map(drop), Err(refused));
@@ -11371,7 +11359,7 @@ mod tests {
 
     #[test]
     fn resource_open_surfaces_negative_errno_encoding() {
-        let want = -i64::from(tairix_abi::Errno::NotFound.as_i32());
+        let want = tairix_abi::Errno::NotFound.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(resource_open(b"sys:nope", OpenFlags::READ), want);
@@ -11428,7 +11416,7 @@ mod tests {
         // reference still goes to the resource resolver, whose refusal
         // stands — a typo can never fall back to a filesystem lookup.
         // The kernel maps a malformed reference to `OutOfRange`.
-        let want = -i64::from(tairix_abi::Errno::OutOfRange.as_i32());
+        let want = tairix_abi::Errno::OutOfRange.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (number, _) = capture(neg, || {
             assert_eq!(File::open(b"sys:null@", OpenFlags::READ).unwrap_err(), want);
@@ -11483,7 +11471,7 @@ mod tests {
     #[test]
     fn fs_read_surfaces_negative_errno_encoding() {
         let mut buf = [0u8; 4];
-        let want = -i64::from(tairix_abi::Errno::PermissionDenied.as_i32());
+        let want = tairix_abi::Errno::PermissionDenied.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(fs_read(4, 0, &mut buf), Err(want));
@@ -11526,7 +11514,7 @@ mod tests {
         });
         assert_eq!(number, NUM_FS_WATCH);
         assert_eq!(args, [9, 250_000_000, 0, 0, 0, 0]);
-        let want = -i64::from(tairix_abi::Errno::AlreadyExists.as_i32());
+        let want = tairix_abi::Errno::AlreadyExists.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(fs_watch(9, 0), Err(want));
@@ -11547,7 +11535,7 @@ mod tests {
     #[test]
     fn fs_readdir_surfaces_buffer_too_small() {
         let mut buf = [0u8; 4];
-        let want = -i64::from(tairix_abi::Errno::BufferTooSmall.as_i32());
+        let want = tairix_abi::Errno::BufferTooSmall.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(fs_readdir(6, &mut buf, ReaddirFrom::Next), Err(want));
@@ -11699,10 +11687,7 @@ mod tests {
         });
         assert_eq!((number, args[0]), (NUM_FS_ATTR_SET, 8));
         let (number, args) = capture(refusal(Errno::NoData), || {
-            assert_eq!(
-                file.attr_remove(b"user.k"),
-                Err(-i64::from(Errno::NoData.as_i32()))
-            );
+            assert_eq!(file.attr_remove(b"user.k"), Err(Errno::NoData.to_syscall()));
         });
         assert_eq!((number, args[0]), (NUM_FS_ATTR_REMOVE, 8));
         core::mem::forget(file);
@@ -11815,7 +11800,7 @@ mod tests {
     fn fs_realpath_surfaces_negative_errno_encoding() {
         // A prefix of a canonical path names a different node, so an
         // undersized buffer is refused whole rather than truncated.
-        let want = -i64::from(tairix_abi::Errno::BufferTooSmall.as_i32());
+        let want = tairix_abi::Errno::BufferTooSmall.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let mut out = [0u8; 1];
         let (_, _) = capture(neg, || {
@@ -11833,7 +11818,7 @@ mod tests {
     #[test]
     fn fs_readlink_surfaces_negative_errno_encoding() {
         // An undersized buffer is refused whole, never truncated.
-        let want = -i64::from(tairix_abi::Errno::BufferTooSmall.as_i32());
+        let want = tairix_abi::Errno::BufferTooSmall.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let mut out = [0u8; 1];
         let (_, _) = capture(neg, || {
@@ -11856,7 +11841,7 @@ mod tests {
 
     #[test]
     fn fs_chdir_surfaces_negative_errno_encoding() {
-        let want = -i64::from(tairix_abi::Errno::NotFound.as_i32());
+        let want = tairix_abi::Errno::NotFound.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(fs_chdir(b"/nope"), want);
@@ -11879,7 +11864,7 @@ mod tests {
     #[test]
     fn fs_getcwd_surfaces_buffer_too_small() {
         let mut buf = [0u8; 2];
-        let want = -i64::from(tairix_abi::Errno::BufferTooSmall.as_i32());
+        let want = tairix_abi::Errno::BufferTooSmall.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(fs_getcwd(&mut buf), Err(want));
@@ -11900,7 +11885,7 @@ mod tests {
 
     #[test]
     fn file_open_surfaces_the_negative_errno() {
-        let want = -i64::from(tairix_abi::Errno::NotFound.as_i32());
+        let want = tairix_abi::Errno::NotFound.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         seam::arm(neg);
         assert_eq!(File::open(b"/missing", OpenFlags::READ).err(), Some(want));
@@ -11941,14 +11926,14 @@ mod tests {
         // records, it does not write), so prove the short-record guard instead.
         let file = File { fd: 9 };
         seam::arm(0); // a zero-length stat result trips the short-record guard
-        let want = -i64::from(tairix_abi::Errno::BufferTooSmall.as_i32());
+        let want = tairix_abi::Errno::BufferTooSmall.to_syscall();
         assert_eq!(file.stat(), Err(want));
         core::mem::forget(file);
     }
 
     #[test]
     fn create_requests_write_create_truncate_with_its_mode() {
-        let want = -i64::from(tairix_abi::Errno::NotImplemented.as_i32());
+        let want = tairix_abi::Errno::NotImplemented.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (number, args) = capture(neg, || {
             assert_eq!(create(b"/System/Logs/seg", 0o640).err(), Some(want));
@@ -11981,7 +11966,7 @@ mod tests {
 
     #[test]
     fn dir_open_requests_the_directory_flag_from_the_working_directory() {
-        let want = -i64::from(tairix_abi::Errno::NotImplemented.as_i32());
+        let want = tairix_abi::Errno::NotImplemented.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (number, args) = capture(neg, || {
             assert_eq!(Dir::open(b"/System/Logs").map(|_| ()), Err(want));
@@ -12077,12 +12062,12 @@ mod tests {
             let flags = OpenFlags::WRITE.union(OpenFlags::CREATE);
             assert_eq!(
                 dir.open_file(name, flags).map(drop),
-                Err(-i64::from(Errno::OutOfRange.as_i32()))
+                Err(Errno::OutOfRange.to_syscall())
             );
             let flags = OpenFlags::DIRECTORY.union(OpenFlags::EXCLUSIVE);
             assert_eq!(
                 dir.create_file(name, flags, 0o700).map(drop),
-                Err(-i64::from(Errno::OutOfRange.as_i32()))
+                Err(Errno::OutOfRange.to_syscall())
             );
         });
         core::mem::forget(dir);
@@ -12117,7 +12102,7 @@ mod tests {
         let (_, _) = capture(2, || {
             assert_eq!(
                 file.set_times(&now),
-                Err(-i64::from(Errno::OutOfRange.as_i32())),
+                Err(Errno::OutOfRange.to_syscall()),
                 "a word naming no answer is refused"
             );
         });
@@ -12137,7 +12122,7 @@ mod tests {
         let (number, args) = capture(refusal(Errno::PermissionDenied), || {
             assert_eq!(
                 dir.set_mode_at(&[], 0o700, AtFlags::EMPTY_PATH),
-                Err(-i64::from(Errno::PermissionDenied.as_i32()))
+                Err(Errno::PermissionDenied.to_syscall())
             );
         });
         assert_eq!(number, NUM_FS_SET_MODE);
@@ -12177,7 +12162,7 @@ mod tests {
         let (_, _) = capture(refusal(Errno::PermissionDenied), || {
             assert_eq!(
                 access(path, Access::WRITE, AtFlags::NO_FOLLOW),
-                Err(-i64::from(Errno::PermissionDenied.as_i32()))
+                Err(Errno::PermissionDenied.to_syscall())
             );
         });
 
@@ -12276,7 +12261,7 @@ mod tests {
         let (number, args) = capture(refusal(Errno::Stale), || {
             assert_eq!(
                 dir.rename(b"a", &other, b"b", RenameFlags::EXPECT_NODE, Some(&expect)),
-                Err(-i64::from(Errno::Stale.as_i32()))
+                Err(Errno::Stale.to_syscall())
             );
         });
         assert_eq!(number, NUM_FS_RENAME);
@@ -12290,7 +12275,7 @@ mod tests {
     fn a_document_is_whole_text_and_nothing_there_is_not_an_error() {
         use tairix_abi::Errno;
 
-        let raw = |err: Errno| -i64::from(err.as_i32());
+        let raw = Errno::to_syscall;
         assert_eq!(super::document_of(Err(raw(Errno::NotFound)), 8), Ok(None));
         assert_eq!(
             super::document_of(Err(raw(Errno::PermissionDenied)), 8),
@@ -12317,7 +12302,7 @@ mod tests {
         // reads a whole growth step per syscall: staging a kilobyte at a time
         // cost one syscall per kilobyte, thousands of them for a wallpaper
         // master. The transfer length asked for is what decides that.
-        let want = -i64::from(tairix_abi::Errno::NotImplemented.as_i32());
+        let want = tairix_abi::Errno::NotImplemented.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (number, args) = capture(neg, || {
             assert_eq!(read_fd_to_end(7, 8 * 1024 * 1024).err(), Some(want));
@@ -12459,10 +12444,7 @@ mod tests {
     #[test]
     fn a_read_reporting_more_than_it_was_handed_is_refused() {
         let over = read_to_end_from(Some(8), 64, |_, buf| Ok(buf.len() + 1));
-        assert_eq!(
-            over,
-            Err(-i64::from(tairix_abi::Errno::OutOfRange.as_i32()))
-        );
+        assert_eq!(over, Err(tairix_abi::Errno::OutOfRange.to_syscall()));
     }
 
     /// The stated size is a hint: one too large to reserve starts small and
@@ -12508,7 +12490,7 @@ mod tests {
 
     #[test]
     fn a_read_refusal_part_way_surfaces_unchanged() {
-        let refused = -i64::from(tairix_abi::Errno::PermissionDenied.as_i32());
+        let refused = tairix_abi::Errno::PermissionDenied.to_syscall();
         let mut offsets = alloc::vec::Vec::new();
         let got = read_to_end_from(Some(64 * 1024), usize::MAX, |offset, buf| {
             offsets.push(offset);
@@ -12535,7 +12517,7 @@ mod tests {
         let (number, args) = seam::last_call().expect("a trap");
         assert_eq!((number, args[0]), (NUM_FS_CLOSE, 7));
 
-        let refused = -i64::from(tairix_abi::Errno::NotFound.as_i32());
+        let refused = tairix_abi::Errno::NotFound.to_syscall();
         let (number, _) = capture(u64::from_ne_bytes(refused.to_ne_bytes()), || {
             assert_eq!(read_path_to_end(b"/System/x", 16), Err(refused));
         });
@@ -12550,7 +12532,7 @@ mod tests {
 
     #[test]
     fn read_fd_to_end_surfaces_the_read_refusal_unchanged() {
-        let want = -i64::from(tairix_abi::Errno::PermissionDenied.as_i32());
+        let want = tairix_abi::Errno::PermissionDenied.to_syscall();
         seam::arm(u64::from_ne_bytes(want.to_ne_bytes()));
         assert_eq!(read_fd_to_end(3, 4096).err(), Some(want));
     }
@@ -12605,13 +12587,13 @@ mod tests {
 
     #[test]
     fn read_batches_surfaces_a_refusal_unchanged() {
-        let denied = -i64::from(tairix_abi::Errno::PermissionDenied.as_i32());
+        let denied = tairix_abi::Errno::PermissionDenied.to_syscall();
         assert_eq!(read_batches(usize::MAX, |_, _| Err(denied)), Err(denied));
     }
 
     #[test]
     fn read_batches_refuses_an_over_reporting_reader() {
-        let want = -i64::from(tairix_abi::Errno::OutOfRange.as_i32());
+        let want = tairix_abi::Errno::OutOfRange.to_syscall();
         assert_eq!(
             read_batches(usize::MAX, |buf, _| Ok(buf.len() + 1)),
             Err(want)
@@ -12692,7 +12674,7 @@ mod tests {
 
     #[test]
     fn stream_batches_surfaces_a_refusal_unchanged() {
-        let denied = -i64::from(tairix_abi::Errno::PermissionDenied.as_i32());
+        let denied = tairix_abi::Errno::PermissionDenied.to_syscall();
         let mut buf = [0u8; 8];
         assert_eq!(
             stream_batches(
@@ -12706,7 +12688,7 @@ mod tests {
 
     #[test]
     fn stream_batches_refuses_an_over_reporting_reader() {
-        let want = -i64::from(tairix_abi::Errno::OutOfRange.as_i32());
+        let want = tairix_abi::Errno::OutOfRange.to_syscall();
         let mut buf = [0u8; 8];
         assert_eq!(
             stream_batches(
@@ -12723,7 +12705,7 @@ mod tests {
         let record = READDIR_BATCH_MAX / 4;
         let listing = alloc::vec![7u8; 9 * record];
         let mut starts = alloc::vec::Vec::new();
-        let want = -i64::from(tairix_abi::Errno::LimitExceeded.as_i32());
+        let want = tairix_abi::Errno::LimitExceeded.to_syscall();
         assert_eq!(
             read_batches(5 * record, batch_reader(&listing, record, &mut starts)),
             Err(want)
@@ -12737,7 +12719,7 @@ mod tests {
 
     #[test]
     fn read_dir_all_propagates_the_open_refusal() {
-        let want = -i64::from(tairix_abi::Errno::PermissionDenied.as_i32());
+        let want = tairix_abi::Errno::PermissionDenied.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (number, _) = capture(neg, || {
             assert_eq!(read_dir_all(b"/System/Security").err(), Some(want));

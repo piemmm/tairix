@@ -15,37 +15,22 @@
 
 #[cfg(itest_aarch64)]
 mod kernel {
-    use core::fmt::Write as _;
-    use core::panic::PanicInfo;
+    use tairix_itest_port_kernel::Boot;
+    use tairix_test_fatal_wire::AARCH64_WILD_TARGET;
 
-    use tairix_arch_aarch64::handle_panic_via_serial;
-    use tairix_arch_aarch64::serial::ConsoleWriter;
+    tairix_itest_port_kernel::serial_panic!();
+    tairix_itest_port_kernel::entry!(run);
 
-    /// Where the defect's corrupted vtable slot sent the CPU: outside both
-    /// translation regimes, so fetching from it raises an Instruction Abort.
-    const WILD_TARGET: u64 = 0x3ff0_0000_0000_0000;
-
-    #[panic_handler]
-    fn fatal_fault_qemu_aarch64_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_serial(info)
-    }
-
-    /// Entry point for the freestanding kernel.
-    #[no_mangle]
-    pub extern "C" fn kernel_main(_dtb: u64) -> ! {
-        let _ = writeln!(
-            ConsoleWriter,
-            "[fatal_fault] aarch64: branching to {WILD_TARGET:#x}"
-        );
+    fn run(_boot: Boot) -> ! {
+        tairix_itest_port_kernel::note("fatal_fault: branching outside both translation regimes");
         // SAFETY: the branch leaves the image for an address nothing maps;
         // the abort it raises is taken by the armed vectors to the fatal
         // path, which parks the CPU, so nothing runs after it.
         unsafe {
-            core::arch::asm!("br {target}", target = in(reg) WILD_TARGET, options(noreturn));
+            core::arch::asm!("br {target}", target = in(reg) AARCH64_WILD_TARGET, options(noreturn));
         }
     }
 }
 
-// Host stub. The crate is only meaningful on the bare-metal target.
 #[cfg(not(itest_aarch64))]
 fn main() {}

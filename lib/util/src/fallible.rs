@@ -93,6 +93,46 @@ pub fn collected<T>(count: usize, items: impl Iterator<Item = T>) -> Option<Vec<
     Some(buffer)
 }
 
+/// One page of a record list: at most `max_records` of `records` from index
+/// `offset`, each through `encode`, end to end in a buffer of exactly their
+/// length.
+///
+/// The one definition of record paging, so no list's pages can diverge in how
+/// an out-of-range offset behaves: one past the last record, or one too large
+/// for this target's `usize`, gives the empty page every paged list ends
+/// with. `records` is walked twice, to size the page and to fill it.
+///
+/// # Errors
+///
+/// [`Errno::OutOfMemory`] when the page cannot be held.
+pub fn record_page<I, const N: usize>(
+    records: I,
+    offset: u64,
+    max_records: usize,
+    encode: impl Fn(I::Item) -> [u8; N],
+) -> Result<Vec<u8>, Errno>
+where
+    I: IntoIterator,
+    I::IntoIter: Clone,
+{
+    let page = records
+        .into_iter()
+        .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+        .take(max_records);
+    let bytes = page
+        .clone()
+        .count()
+        .checked_mul(N)
+        .ok_or(Errno::OutOfMemory)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(bytes)
+        .map_err(|_| Errno::OutOfMemory)?;
+    for record in page {
+        out.extend_from_slice(&encode(record));
+    }
+    Ok(out)
+}
+
 /// A copy of `items`, or `None` when the allocator refuses room for it.
 #[must_use]
 pub fn copied<T: Copy>(items: &[T]) -> Option<Vec<T>> {

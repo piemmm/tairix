@@ -1,0 +1,15 @@
+[package]
+name = "tairix-test-fp-wire"
+description = "What the floating-point isolation vertical's kernel hands and expects of its probe program: the rounds each probe holds its register file across a trap, and the seed that runs an illegal instruction instead, so the two halves cannot drift. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"

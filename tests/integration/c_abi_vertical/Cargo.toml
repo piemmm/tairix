@@ -1,0 +1,27 @@
+[package]
+name = "tairix-test-c-abi-vertical"
+description = "plans/CCOMPAT.md CC3/CC5: the C-ABI vertical every port runs on the user chassis. A program over crt0 and the abi-sys stubs must end with the status its argument vector names, and a program written in C against the generated headers must pass every check it makes, its capability query marshalled exactly. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[build-dependencies]
+tairix-itest-harness = { path = "../harness", version = "=0.0.0", features = ["c-program"] }
+# The kernel's syscall CFI tag, stamped into each program so the production
+# loader admits it.
+tairix-kernel-syscall = { path = "../../../kernel/syscall", version = "=0.0.0" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+tairix-digits = { path = "../../../lib/digits", version = "=0.0.0" }
+tairix-itest-user-chassis = { path = "../user_chassis", version = "=0.0.0" }
+tairix-kernel-core = { path = "../../../kernel/core", version = "=0.0.0" }

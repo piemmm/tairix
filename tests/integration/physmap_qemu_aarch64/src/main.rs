@@ -2,84 +2,16 @@
 //! **every** usable byte of a guest whose RAM spans gigapages above the one
 //! holding its own image, and it reaches them through a translation regime
 //! no user address can name.
-//!
-//! ## Why this exists
-//!
-//! The kernel reaches a frame by pointer through the port's direct physical
-//! map — the process-image write, the shared-region zero-on-free scrub, the
-//! kernel heap's slab page supply, the page-table walk's own table
-//! recovery. On this port that map used to be the *identity* window every
-//! process root carried, widened over the whole of discovered RAM
-//! (`plans/OPEN-DEFECTS.md` D56). Three costs rode on that: the window had
-//! to stop where the child image begins, so a machine with more RAM than
-//! the image bias had frames the kernel could not reach; every process root
-//! carried a full-RAM kernel-only mapping in the half its own code
-//! addresses; and KPTI was blocked outright. Nothing caught it, because
-//! every other aarch64 guest in the matrix has less RAM than one gigapage
-//! past its kernel.
-//!
-//! ## What this test asserts
-//!
-//! The guest is given more RAM than the gigapage its kernel image sits in,
-//! which the port entry types itself, so the rest is reached only if the
-//! boot reads the tree. Then:
-//!
-//! 1. The boot path sized the map from the discovered tree — proof it read
-//!    `/memory` rather than a build-time constant.
-//! 2. The early-boot RAM self-test left **no** usable byte unreachable:
-//!    each one was written and read back through the direct map. A frame
-//!    the map does not cover is left untested and counted, so a map that
-//!    stopped short shows up here rather than as a silent skip.
-//! 3. The live structure holds: the image runs in the kernel regime and the
-//!    low regime maps nothing; the map reads a known frame back, types each
-//!    gigabyte once and stops at the top of RAM; it lies above every
-//!    addressable user address and a process root refuses a mapping there;
-//!    and no RAM resolves under a process root while the map reaches it.
-//!
-//! Only when all three hold does `BootCompleted` report success to QEMU.
-//!
-//! ## How it differs from the production `tairix-kernel` binary
-//!
-//! It reuses the whole boot pipeline from `tairix_kernel::aarch64::boot`;
-//! only the sinks are replaced. Splitting the observer into its own bin
-//! (rather than gating it behind a Cargo feature on `tairix-kernel`) keeps
-//! feature unification under `cargo build --workspace` from ever leaking
-//! the QEMU-exit behaviour into a real kernel image.
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]
 #![deny(missing_docs)]
 
-// --- Freestanding test bin (`aarch64-unknown-none`) ----------------
-
 #[cfg(itest_aarch64)]
 mod kernel {
-    use core::num::NonZeroU16;
-    use core::panic::PanicInfo;
-    use core::sync::atomic::{AtomicBool, Ordering};
-
     use tairix_arch_aarch64::paging::{self, AddressSpace, Holding, PageTablePool};
-    use tairix_arch_aarch64::{handle_panic_via_serial, qemu_exit, SerialSink};
     use tairix_arch_api::mmu::{AddressSpace as _, PageFlags};
-    use tairix_kalloc::{Arena, FreeListAllocator, HEAP_BYTES};
-    use tairix_kernel::aarch64::boot as boot_aarch64;
-    use tairix_kernel::KERNEL_BOOT_DIRECT_MAP;
-    use tairix_log::{Event, EventId, FieldValue, Sink};
-
-    // `DTB_BLOB` + `GUEST_RAM_MIB`: the `virt` tree dumped for this
-    // vertical's guest RAM, and the figure it was dumped for.
-    include!(concat!(env!("OUT_DIR"), "/dtb_fixture.rs"));
-
-    /// The global allocator's arena.
-    static HEAP: Arena<HEAP_BYTES> = Arena::ZERO;
-
-    /// Global allocator backed by [`HEAP`].
-    ///
-    /// SAFETY: the page-aligned `HEAP` static outlives the binary and the
-    /// allocator is its only consumer.
-    #[global_allocator]
-    static ALLOCATOR: FreeListAllocator =
-        unsafe { FreeListAllocator::new(HEAP.as_mut_ptr(), HEAP_BYTES) };
+    use tairix_test_physmap_vertical::{DirectMap, Probe};
 
     /// The QEMU `virt` board's RAM base. The kernel image is loaded 2 MiB
     /// above it, so gigapage 1 is the kernel's own, which the port entry
@@ -88,22 +20,6 @@ mod kernel {
 
     /// One page, the granule the probe's frames are aligned to.
     const PAGE_BYTES: u64 = 4096;
-
-    /// `kernel_core::AuditEvent::RamSelfTest`, carrying the bytes the
-    /// self-test verified and the usable bytes the direct map could not
-    /// reach. Pinned by the `event_ids_are_unique` test in
-    /// `kernel/core/src/audit.rs`.
-    const RAM_SELF_TEST_EVENT_ID: EventId = EventId(4005);
-
-    /// `kernel_core::AuditEvent::BootCompleted`: every init phase succeeded.
-    const BOOT_COMPLETED_EVENT_ID: EventId = EventId(4004);
-
-    /// Set when the boot path reported a direct map sized from the tree's
-    /// `/memory` window rather than from one gigapage.
-    static MAP_SIZED_FROM_RAM: AtomicBool = AtomicBool::new(false);
-
-    /// Set when the RAM self-test reported covering every usable byte.
-    static RAM_FULLY_REACHED: AtomicBool = AtomicBool::new(false);
 
     /// Page-table pages the structural probe's root draws from. A `.bss`
     /// pool, so the probe needs nothing of the live allocator and cannot
@@ -193,7 +109,7 @@ mod kernel {
         // Each gigabyte is typed once: the `virt` board's registers apart
         // from its RAM, which the map covers to its top and no further, and
         // a typed gigabyte asked for another type keeps its own.
-        let ram_bytes = GUEST_RAM_MIB << 20;
+        let ram_bytes = u64::from(tairix_test_board_wire::PHYSMAP_RAM_MIB) << 20;
         if paging::holding(0) != Some(Holding::Registers) {
             return Err("the board's registers are not typed as registers");
         }
@@ -275,116 +191,20 @@ mod kernel {
         Ok(())
     }
 
-    /// Read an unsigned field of `event` by key.
-    fn field_u64(event: &Event<'_>, key: &str) -> Option<u64> {
-        event.fields.iter().find_map(|field| match field.value {
-            FieldValue::UnsignedInt(value) if field.key == key => Some(value),
-            _ => None,
-        })
-    }
+    /// This port's direct map.
+    struct Aarch64;
 
-    /// QEMU exit code for a graded check that did not hold. Any non-zero
-    /// value fails the run; naming it once keeps every exit the same.
-    const FAIL_CODE: NonZeroU16 = match NonZeroU16::new(1) {
-        Some(code) => code,
-        None => panic!("1 is non-zero"),
-    };
+    impl Probe for Aarch64 {
+        /// The one gigapage the port entry types before the boot reads the tree.
+        const FLOOR_GIB: u64 = 1;
 
-    /// Report which check failed on the serial, so the transcript ends at
-    /// the broken check rather than at a timeout.
-    fn fail(why: &'static str) -> ! {
-        SerialSink::new().write_event(&Event {
-            level: tairix_log::Level::Error,
-            id: EventId(0),
-            message: why,
-            fields: &[],
-        });
-        qemu_exit::exit_failure(FAIL_CODE)
-    }
-
-    /// Forwards every record to the serial transcript and grades the two
-    /// records this vertical turns on, exiting the moment one of them fails.
-    struct PhysMapObserver;
-
-    impl Sink for PhysMapObserver {
-        fn write_event(&self, event: &Event<'_>) {
-            SerialSink::new().write_event(event);
-
-            if event.id == KERNEL_BOOT_DIRECT_MAP {
-                // The guest's RAM spans three gigapages, so a map covering
-                // one means the boot path never read the discovered tree —
-                // which is the defect. The map is live by the time this
-                // record is written, so the structural probe runs here.
-                match field_u64(event, "gigabytes") {
-                    Some(gib) if gib > 1 => {
-                        if let Err(why) = structural_probe() {
-                            fail(why);
-                        }
-                        MAP_SIZED_FROM_RAM.store(true, Ordering::Release);
-                    }
-                    _ => fail("the direct map covers no more than one gigapage"),
-                }
-            }
-
-            if event.id == RAM_SELF_TEST_EVENT_ID {
-                match (
-                    field_u64(event, "verified_bytes"),
-                    field_u64(event, "unreachable_bytes"),
-                ) {
-                    // Every usable byte was written and read back through
-                    // the direct map. A map that stopped short leaves the
-                    // RAM above it unreachable, which is what shows up here.
-                    (Some(verified), Some(0)) if verified != 0 => {
-                        RAM_FULLY_REACHED.store(true, Ordering::Release);
-                    }
-                    _ => fail("the self-test left usable RAM outside the direct map"),
-                }
-            }
-
-            if event.id == BOOT_COMPLETED_EVENT_ID {
-                if MAP_SIZED_FROM_RAM.load(Ordering::Acquire)
-                    && RAM_FULLY_REACHED.load(Ordering::Acquire)
-                {
-                    qemu_exit::exit_success();
-                }
-                // Booting without either record having been graded means
-                // the step this vertical exists to watch never ran.
-                fail("boot completed without the direct-map records");
-            }
+        fn structure() -> Result<(), &'static str> {
+            structural_probe()
         }
     }
 
-    static OBSERVER: PhysMapObserver = PhysMapObserver;
-
-    /// Forward to the shared aarch64 panic bridge. A panic before the
-    /// finisher parks the CPU, the run times out, and the harness reports
-    /// `Outcome::Timeout` — the documented fail-loud behaviour.
-    #[panic_handler]
-    fn tairix_physmap_qemu_aarch64_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_serial(info)
-    }
-
-    /// Boot entry point — the symbol the arch crate's `boot.s` trampoline
-    /// calls (via `tairix_arch_aarch64_main`).
-    ///
-    /// QEMU hands no DTB pointer (`_dtb == 0`), so the embedded `virt`
-    /// blob's address is forwarded to the production boot pipeline. The
-    /// observer is *both* sinks: the direct-map record and the RAM
-    /// self-test are log records, not audit ones, so grading them needs the
-    /// log sink too.
-    #[no_mangle]
-    pub extern "C" fn kernel_main(_dtb: u64) -> ! {
-        boot_aarch64::boot(
-            DTB_BLOB.as_ptr() as u64,
-            &ALLOCATOR,
-            &OBSERVER,
-            &OBSERVER,
-            tairix_log::Level::Info,
-            &tairix_kernel::hwtree_store::HW_TREE_SOURCE,
-        )
-    }
+    tairix_itest_boot_chassis::observed_kernel!(DirectMap<Aarch64>);
 }
 
-// --- Host stub -----------------------------------------------------
 #[cfg(not(itest_aarch64))]
 fn main() {}

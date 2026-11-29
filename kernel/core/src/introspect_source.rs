@@ -39,6 +39,7 @@ use tairix_kernel_mem::PAGE_SIZE;
 use tairix_kernel_sched_api::{Priority, SchedulerPolicy, TaskId, TaskState};
 use tairix_kernel_sec::{JobGeneration, ProcessId};
 use tairix_reclaim::PressureBand;
+use tairix_util::fallible::record_page;
 
 use crate::aspace::{AddressSpaceRegistry, OpenBacking};
 use crate::bootinfo::KernelArch;
@@ -1095,39 +1096,6 @@ impl Page {
     fn finish(self) -> Vec<u8> {
         self.out
     }
-}
-
-/// Encode one page of a snapshot-backed record list: at most `max_records`
-/// of `records` starting at record index `offset`, each through `encode`,
-/// packed little-endian back-to-back.
-///
-/// The one definition of that paging, shared by every domain whose answer is
-/// a snapshot slice, so none of them can diverge in how an out-of-range
-/// offset behaves: an `offset` past the last row — including one too large
-/// for this target's `usize` — yields the empty page every paged domain
-/// terminates with, never an error. Each caller's snapshot arrives in a
-/// stable order of its own, so a client paging the list sees each row once.
-///
-/// # Errors
-///
-/// [`Errno::OutOfMemory`] when the page cannot be held.
-pub(crate) fn record_page<R, const N: usize>(
-    records: &[R],
-    offset: u64,
-    max_records: usize,
-    encode: impl Fn(&R) -> [u8; N],
-) -> Result<Vec<u8>, Errno> {
-    let total = records.len();
-    let first = usize::try_from(offset).unwrap_or(total).min(total);
-    let last = first.saturating_add(max_records).min(total);
-    let page = &records[first..last];
-    let mut out = Vec::new();
-    out.try_reserve_exact(page.len().saturating_mul(N))
-        .map_err(|_| Errno::OutOfMemory)?;
-    for record in page {
-        out.extend_from_slice(&encode(record));
-    }
-    Ok(out)
 }
 
 /// A copy of `bytes`, or [`Errno::OutOfMemory`].

@@ -113,7 +113,9 @@ Information API's `SysinfoQueryId::CRASH_RECORD` query, which is gated on
 `CAP_SYSINFO_KERNEL` (the same kernel-introspection capability as the
 memory-stats queries) and audited on every read. It never touches the
 shared, hash-chained audit log, because it carries the one datum that log
-must not: the absolute general-purpose register **values**.
+must not: the absolute general-purpose register **values**. The kernel keeps
+the 64 most recent, newest first, and drops a record the heap cannot hold
+rather than fail the kill.
 
 Each `CrashRecord` carries:
 

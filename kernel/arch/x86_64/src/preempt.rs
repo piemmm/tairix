@@ -2,15 +2,12 @@
 //!
 //! This module owns the per-CPU preemption surface on x86_64:
 //!
-//! * The IDT vector the timer LVT fires on ([`TIMER_VECTOR`]).
-//! * The ISR stub emitted by [`crate::define_isr`] that captures the
-//!   GPRs and trampolines into a Rust dispatcher.
-//! * The Rust dispatcher itself (`tairix_arch_x86_64_timer_dispatch`)
-//!   which forwards into the user-installed callback and then issues
-//!   the LAPIC end-of-interrupt write.
-//! * A per-CPU init helper (`init_local_preempt`) that installs the
-//!   timer ISR into the per-CPU IDT, programs the LAPIC timer in
-//!   periodic mode from the BSP-supplied `Calibration`, and returns.
+//! * The IDT vectors the timer LVT fires on ([`TIMER_VECTOR`]) and the
+//!   reschedule IPI is delivered on ([`RESCHEDULE_VECTOR`]).
+//! * Their ISR stubs, emitted by [`crate::define_isr`], and the Rust
+//!   dispatchers they trampoline into.
+//! * A per-CPU init helper (`init_local_preempt`) that installs both ISRs
+//!   into the per-CPU IDT and leaves the LAPIC timer one-shot disarmed.
 //!
 //! The dispatcher, the ISR stub emitted by [`crate::define_isr`], and
 //! `init_local_preempt` are gated to `target_os = "none"` because
@@ -64,6 +61,14 @@ use tairix_sync::FnCell;
 /// cross-check the IDT slot it observes.
 pub const TIMER_VECTOR: u8 = 0x20;
 
+/// IDT vector the reschedule IPI is delivered on.
+///
+/// Its own vector rather than the timer's, so a delivered IPI runs the IPI
+/// callback and not the tick path: a directed reschedule is a decision its
+/// sender has taken, which a lone task must not swallow as a tick it has no
+/// competitor for.
+pub const RESCHEDULE_VECTOR: u8 = 0x22;
+
 // --- Callback storage ----------------------------------------------
 
 /// The Rust callback the timer ISR forwards each tick to.
@@ -74,6 +79,10 @@ pub const TIMER_VECTOR: u8 = 0x20;
 /// up *before* any timer fires and never mutated again in normal
 /// operation.
 static TIMER_CALLBACK_FN: FnCell<extern "C" fn(u32)> = FnCell::empty();
+
+/// The callback the reschedule-IPI ISR forwards each delivered IPI to,
+/// installed before any IPI can be delivered.
+static IPI_CALLBACK_FN: FnCell<extern "C" fn(u32)> = FnCell::empty();
 
 /// The preemption callback the timer ISR forwards each tick **taken from
 /// ring 3** to, packed into a `usize`. Installed by the binary before the
@@ -183,6 +192,20 @@ pub fn timer_callback() -> Option<extern "C" fn(u32)> {
     TIMER_CALLBACK_FN.load()
 }
 
+/// Install the callback the reschedule-IPI ISR forwards each delivered IPI
+/// to. A `fn`, not a closure, so there is no captured environment to drop
+/// mid-flight.
+pub fn set_ipi_callback(cb: extern "C" fn(u32)) {
+    IPI_CALLBACK_FN.install(cb);
+}
+
+/// Read the currently-installed IPI callback, if any. Test/diagnostic
+/// observer.
+#[must_use]
+pub fn ipi_callback() -> Option<extern "C" fn(u32)> {
+    IPI_CALLBACK_FN.load()
+}
+
 /// Install the per-CPU ring-3-preemption callback the timer ISR forwards
 /// each tick taken from ring 3 to (the private `PREEMPT_CALLBACK_FN`
 /// slot).
@@ -250,8 +273,7 @@ pub fn cpu_id_for_lapic(lapic_id: u32) -> u32 {
 /// Steps (in order):
 ///
 /// 1. Read the LAPIC ID from MMIO and look up the dense `CpuId`.
-/// 2. Invoke the installed scheduler-tick callback (if any) with that
-///    `CpuId` (EEVDF is tickless in production, so there usually is none).
+/// 2. Invoke the installed tick callback (if any) with that `CpuId`.
 /// 3. Write `0` to the LAPIC EOI register, releasing the in-service bit
 ///    for the timer vector so the next tick can be delivered — done
 ///    **before** any preemptive context switch so the switch cannot strand
@@ -277,28 +299,6 @@ pub fn cpu_id_for_lapic(lapic_id: u32) -> u32 {
 #[no_mangle]
 unsafe extern "C" fn tairix_arch_x86_64_timer_dispatch(regs: *mut SavedRegs) {
     let cpu_id = current_cpu_id_from_lapic();
-
-    // A cross-CPU stop request turns this delivered reschedule IPI (which
-    // `X86_64Arch::send_ipi` delivers on `TIMER_VECTOR`, landing here) into a
-    // one-way halt. Two callers latch it: the pre-boot Supervisor's whole-RAM
-    // takeover, which needs every other core down before it flattens paging,
-    // and a fatal kernel report, whose dying core must not leave peers running
-    // over state it abandoned. Release the LAPIC in-service bit (EOI) so the
-    // local APIC is left clean, acknowledge so the requester's bounded
-    // handshake sees this core is down, then park masked (`cli;hlt`) and
-    // memory-free forever — never returning to run the scheduler again. The
-    // machine does not resume either way.
-    //
-    // Gated on `sched-arch`: the stop coordinator lives in `tairix-arch-api`
-    // (pulled in only by that feature, which also brings `kernel_arch` and the
-    // `send_ipi` that delivers the poke), so a freestanding consumer without
-    // the scheduler has no secondaries and nothing to stop.
-    #[cfg(feature = "sched-arch")]
-    if tairix_arch_api::quiesce_stop_requested(cpu_id) {
-        crate::apic::local_eoi();
-        tairix_arch_api::quiesce_acknowledge(cpu_id);
-        crate::kernel_arch::halt();
-    }
 
     // The LAPIC one-shot fired, so the quantum (if one was armed) is
     // consumed: clear its recorded deadline, and clear a recorded wakeup that
@@ -328,22 +328,56 @@ unsafe extern "C" fn tairix_arch_x86_64_timer_dispatch(regs: *mut SavedRegs) {
     // and a later resumed task can be preempted again.
     crate::apic::local_eoi();
 
-    // Involuntary preemption (`plans/PI.md` D2b-2b-A P-1c), honoured on
-    // return to ring 3 for a quantum expiry or a reschedule IPI (which
-    // `X86_64Arch::send_ipi` delivers on `TIMER_VECTOR`, so it lands here).
-    // The timer stub pushes exactly the `SavedRegs` block, so the CPU-pushed
-    // interrupt frame sits immediately above it. EOI was written above, so
-    // the in-service bit is released before the callback may context-switch
-    // away.
     // SAFETY: `regs` is the live saved-regs block the stub passed at the
-    // current `%rsp`; the `InterruptStackFrame` lies exactly
-    // `size_of::<SavedRegs>()` bytes above it (the timer stub inserts no
-    // other words), so the frame pointer is valid.
-    unsafe {
-        let frame =
-            (regs as usize + core::mem::size_of::<SavedRegs>()) as *const InterruptStackFrame;
-        preempt_ring3_if_pending(frame, cpu_id);
+    // current `%rsp`, and `define_isr!` stubs push nothing else before it.
+    unsafe { preempt_ring3_above(regs, cpu_id) };
+}
+
+/// The reschedule-IPI ISR's Rust half: a stop request parks this CPU for
+/// good; otherwise the IPI callback runs and a ring-3 task owing the
+/// reschedule is preempted.
+///
+/// # Safety
+///
+/// Only callable from its ISR stub, with `regs` the live saved-regs block at
+/// the current `%rsp`.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[no_mangle]
+unsafe extern "C" fn tairix_arch_x86_64_reschedule_dispatch(regs: *mut SavedRegs) {
+    let cpu_id = current_cpu_id_from_lapic();
+    // Two callers stop peers: the pre-boot Supervisor's whole-RAM takeover and
+    // a fatal kernel report. The machine does not resume either way, so the
+    // CPU leaves the APIC clean, acknowledges, and never returns. The stop
+    // coordinator comes with `sched-arch`; a consumer without it has no peers.
+    #[cfg(feature = "sched-arch")]
+    if tairix_arch_api::quiesce_stop_requested(cpu_id) {
+        crate::apic::local_eoi();
+        tairix_arch_api::quiesce_acknowledge(cpu_id);
+        crate::kernel_arch::halt();
     }
+    if cpu_id != u32::MAX {
+        if let Some(cb) = IPI_CALLBACK_FN.load() {
+            cb(cpu_id);
+        }
+    }
+    crate::apic::local_eoi();
+    // SAFETY: as `tairix_arch_x86_64_timer_dispatch`'s.
+    unsafe { preempt_ring3_above(regs, cpu_id) };
+}
+
+/// [`preempt_ring3_if_pending`] for a `define_isr!` stub, whose CPU-pushed
+/// interrupt frame sits immediately above the saved registers. Called after
+/// the EOI, so the in-service bit is released before any context switch.
+///
+/// # Safety
+///
+/// `regs` must be the live saved-regs block a `define_isr!` stub passed.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+unsafe fn preempt_ring3_above(regs: *mut SavedRegs, cpu_id: u32) {
+    let frame = (regs as usize + core::mem::size_of::<SavedRegs>()) as *const InterruptStackFrame;
+    // SAFETY: the caller passed a `define_isr!` stub's block, so `frame` is
+    // the live CPU-pushed frame.
+    unsafe { preempt_ring3_if_pending(frame, cpu_id) };
 }
 
 /// The running CPU's dense id, read from its LAPIC ID register through
@@ -359,7 +393,7 @@ pub fn current_cpu_id_from_lapic() -> u32 {
 /// context was ring 3.
 ///
 /// The single "check `need_resched` on interrupt-return-to-ring-3" site,
-/// shared by the LAPIC-timer ISR (a quantum expiry or a reschedule IPI)
+/// shared by the LAPIC-timer ISR (a quantum expiry), the reschedule-IPI ISR
 /// and the external-IRQ ISR (a device interrupt that woke a
 /// higher-priority task), so the logic lives in exactly one place. The
 /// installed callback (`tairix_kernel_core::on_user_preempt_point`) self-gates
@@ -431,6 +465,7 @@ pub(crate) unsafe fn preempt_ring3_if_pending(frame: *const InterruptStackFrame,
 // `unsafe(naked)` attribute is gated to the freestanding target, so host
 // builds carry no stub.
 crate::define_isr!(tairix_arch_x86_64_isr_timer => tairix_arch_x86_64_timer_dispatch);
+crate::define_isr!(tairix_arch_x86_64_isr_reschedule => tairix_arch_x86_64_reschedule_dispatch);
 
 /// Return the linear address of the timer ISR stub for IDT
 /// installation. Only meaningful on the freestanding target.
@@ -438,6 +473,14 @@ crate::define_isr!(tairix_arch_x86_64_isr_timer => tairix_arch_x86_64_timer_disp
 #[must_use]
 pub fn timer_isr_addr() -> u64 {
     tairix_arch_x86_64_isr_timer as *const () as usize as u64
+}
+
+/// Linear address of the reschedule-IPI ISR stub for IDT installation. Only
+/// meaningful on the freestanding target.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[must_use]
+pub fn reschedule_isr_addr() -> u64 {
+    tairix_arch_x86_64_isr_reschedule as *const () as usize as u64
 }
 
 // --- One-shot arming (scheduler context) ---------------------------
@@ -605,12 +648,13 @@ pub unsafe fn init_local_preempt<M: LapicMmio>(
     lapic: &mut Lapic<M>,
     calibration: Calibration,
 ) -> Result<(), crate::percpu::InitError> {
-    // 1. Install the timer ISR in this CPU's IDT.
+    // 1. Install the timer and reschedule-IPI ISRs in this CPU's IDT.
     // SAFETY: caller's contract guarantees this is the CPU whose
     // index was passed to `percpu::init`, and interrupts are
     // disabled.
     unsafe {
         crate::percpu::install_vector(cpu_index, TIMER_VECTOR, timer_isr_addr())?;
+        crate::percpu::install_vector(cpu_index, RESCHEDULE_VECTOR, reschedule_isr_addr())?;
     }
 
     // 2. Program the LAPIC timer one-shot and leave it disarmed; record
@@ -640,10 +684,8 @@ mod tests {
 
     #[test]
     fn timer_vector_is_first_user_vector() {
-        // 0x00..=0x1F are reserved architectural exceptions. The
-        // timer is the first user-installable vector. If this number
-        // ever needs to change, the scheduler_stress_qemu binary
-        // must be updated in lock-step — there is no other consumer.
+        // 0x00..=0x1F are reserved architectural exceptions; the timer
+        // is the first user-installable vector.
         assert_eq!(TIMER_VECTOR, 0x20);
     }
 
@@ -660,6 +702,32 @@ mod tests {
         set_timer_callback(cb);
         let got = timer_callback().expect("the installed timer callback reads back");
         assert!(core::ptr::fn_addr_eq(got, cb));
+    }
+
+    /// The reschedule IPI must not share the timer's vector, whose tick path
+    /// leaves a lone task running, nor fall outside the LAPIC-internal block.
+    #[test]
+    fn the_reschedule_vector_is_its_own() {
+        let lapic_internal = TIMER_VECTOR..crate::irq::EXTERNAL_VECTOR_FIRST;
+        assert!(lapic_internal.contains(&RESCHEDULE_VECTOR));
+        assert_ne!(RESCHEDULE_VECTOR, TIMER_VECTOR);
+        assert_ne!(
+            RESCHEDULE_VECTOR,
+            crate::tlb_shootdown::TLB_SHOOTDOWN_VECTOR
+        );
+    }
+
+    #[test]
+    fn the_ipi_callback_round_trips() {
+        extern "C" fn host_cb(_cpu: u32) {}
+        // Coerce once: the slot is compared against *this* pointer value,
+        // because two coercions of one `fn` item are not guaranteed to
+        // share an address.
+        let cb: extern "C" fn(u32) = host_cb;
+        set_ipi_callback(cb);
+        let got = ipi_callback().expect("the installed IPI callback reads back");
+        assert!(core::ptr::fn_addr_eq(got, cb));
+        assert!(timer_callback().is_none_or(|timer| !core::ptr::fn_addr_eq(timer, cb)));
     }
 
     #[test]

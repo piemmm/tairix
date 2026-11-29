@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-tp-probe"
-description = "Adversarial riscv64 fixture: a separately-linked pure-Rust U-mode program that writes a hostile value into the psABI thread pointer (tp) before every ecall and checks its own value survives each trap, so the tp_isolation vertical can prove a user-written tp can neither steer the kernel's per-hart resolution nor be lost across a trap. Built PIE for the freestanding riscv64 target and converted to an rxe blob by the consuming test's build script."
+description = "Adversarial riscv64 fixture: a separately-linked pure-Rust U-mode program that writes a hostile value into the psABI thread pointer (tp) before every ecall and checks its own value survives each trap, so tests/integration/tp_vertical can prove a user-written tp can neither steer the kernel's per-hart resolution nor be lost across a trap. Built PIE for the freestanding riscv64 target and converted to an rxe blob by that vertical's build script."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,6 +21,7 @@ path = "src/main.rs"
 # an inert stub so `cargo build --workspace` / clippy still cover the crate.
 [target.'cfg(target_os = "none")'.dependencies]
 tairix-rt = { path = "../../../lib/rt", version = "=0.0.0" }
+tairix-test-tp-wire = { path = "../tp_wire", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

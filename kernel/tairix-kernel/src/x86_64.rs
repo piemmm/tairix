@@ -6,13 +6,12 @@
 //! single selection point lives in `build.rs`, never an
 //! inline `target_arch` predicate), and on every host's test build, whatever
 //! the host's own ISA, so the host-testable wrappers' ([`arch_wrapper`],
-//! [`dispatch`], [`ioapic_controller`]) unit tests run wherever the suite
+//! [`ioapic_controller`]) unit tests run wherever the suite
 //! does; the bare-metal-only boot path, PID 1 spawn seam,
 //! runtime spawn producer, panic bridge, and serial sink are further gated
 //! on `freestanding`.
 
 pub mod arch_wrapper;
-pub mod dispatch;
 pub mod ioapic_controller;
 pub mod msi;
 pub mod remapping;

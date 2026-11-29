@@ -1,35 +1,33 @@
 //! THREADS stage `T3b-u` fixture: a separately-linked pure-Rust user-mode
 //! program built once and driven in eleven argv-selected roles.
 //!
-//! The consuming verticals (`tests/integration/threads_qemu_{aarch64,riscv64,
-//! x86_64}`) register this one `rxe` under role-selecting argument vectors
-//! (`tairix_rt::arg(1)`):
+//! The threads vertical (`tests/integration/threads_vertical`) registers this
+//! one `rxe` under each role's path and word (`tairix_rt::arg(1)`); the roles,
+//! their paths and their parameters are `tairix_test_threads_wire`'s:
 //!
 //! * **`parent`** — spawns each child role below through the production `spawn`
 //!   syscall, reaps it through the production blocking `wait`, and asserts the
 //!   status it must carry. Then, its own descriptor bound lowered, makes and
 //!   lets go of worker wakes well past it, each of which must still be armed.
 //!   Exits `0` only when every child behaved and every wake closed its pipe.
-//! * **`counter <threads> <increments>`** — spawns `threads` threads over its
-//!   *one* address space, each incrementing a shared counter `increments` times
-//!   under a futex `Mutex`, then joins each for its own
+//! * **`counter`** — spawns its threads over its *one* address space, each
+//!   incrementing a shared counter under a futex `Mutex`, then joins each for
+//!   its own
 //!   tally. Proves the threads genuinely share one heap, that the lock is
 //!   correct under contention, and that `join` observes a value — which only
 //!   works because the kernel zeroes and futex-wakes the clear-on-exit word.
-//! * **`rendezvous`** — waits on a `Condvar` for a
-//!   worker's flag. On the verticals' single-CPU cooperative drive a *spinning*
-//!   wait would starve the worker that has to set it, so completing at all
-//!   proves the wait genuinely parked and the notification genuinely woke it.
-//! * **`tls <threads>`** — gives each thread its own thread-local block through
+//! * **`rendezvous`** — waits on a `Condvar` until a worker sets its flag and
+//!   notifies: the notification reaches a waiter and ends its wait.
+//! * **`tls`** — gives each thread its own thread-local block through
 //!   the thread pointer and has it read its own magic *through* the psABI
 //!   register, once before and once after a syscall. Proves the register is
 //!   per-thread and survives a trap and a context switch.
 //! * **`exitearly`** — a thread that ends itself with `thread_exit` instead of
 //!   returning a value: the joiner must be released by the kernel's clear-on-exit
 //!   wake and report `Died`, never wait forever.
-//! * **`parallel <workers> <rounds>`** — builds a real `lib/parallel` worker
-//!   pool and runs a divided pass through it `rounds` times, comparing every
-//!   round against the same pass run on one thread. Proves the fork-join
+//! * **`parallel`** — builds a real `lib/parallel` worker pool and runs a
+//!   divided pass through it round after round, comparing every round against
+//!   the same pass run on one thread. Proves the fork-join
 //!   protocol itself: the epoch wake, the claim, the barrier over workers, the
 //!   erased dispatch pointer's lifetime, nested dispatch, and the join at drop.
 //! * **`reapchild`** — spawns a child and reaps it from a thread that is
@@ -37,8 +35,8 @@
 //!   single-threaded reaper cannot tell a park keyed by the process from one
 //!   keyed by the calling thread; a sibling can, and used to be left asleep
 //!   for the rest of the boot.
-//! * **`groupexit <code>`** — parks a sibling thread on a condition variable
-//!   nobody will ever notify, then `exit(code)`. The process can only be reaped
+//! * **`groupexit`** — parks a sibling thread on a condition variable nobody
+//!   will ever notify, then exits with the group-exit code. The process can only be reaped
 //!   if the group exit drove that parked sibling to its stopping point; a fan-out
 //!   that missed it leaves the process unreapable and the vertical times out.
 //! * **`sanchor`**, **`smember`**, **`shold`** — a session
@@ -77,14 +75,16 @@ mod program {
     use tairix_rt::io::{Stdout, Write};
     use tairix_rt::sync::{Condvar, Mutex};
     use tairix_rt::thread::{Builder, JoinError, Thread};
+    use tairix_test_threads_wire::{
+        Role, COUNTER_INCREMENTS, COUNTER_THREADS, GROUP_EXIT_CODE, PARALLEL_ROUNDS,
+        PARALLEL_WORKERS, PARENT_DRIVES, TLS_THREADS,
+    };
 
     /// User stack each spawned thread asks for. Well under the 8 MiB default
     /// `stack-bytes` bound, so the request genuinely exercises the sized path,
     /// and ample for these bodies (the kernel demand-grows within it anyway).
     const THREAD_STACK: usize = 64 * 1024;
 
-    /// Exit code: a role argument was missing or unparseable — a wiring defect.
-    const FAIL_ARGS: i32 = 21;
     /// Exit code: `thread_create` was refused.
     const FAIL_SPAWN: i32 = 22;
     /// Exit code: a `join` did not yield the thread's value.
@@ -203,38 +203,16 @@ mod program {
         magic
     }
 
-    /// Parse a decimal `u64` argument, or [`None`] on any malformed byte (fail
-    /// closed — a wiring defect must fail the role, never default).
-    fn parse_u64(bytes: &[u8]) -> Option<u64> {
-        let mut acc: u64 = 0;
-        let mut seen = false;
-        for &b in bytes {
-            if !b.is_ascii_digit() {
-                return None;
-            }
-            acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-            seen = true;
-        }
-        seen.then_some(acc)
-    }
-
-    /// The `counter` role: `arg(2)` threads each add `arg(3)` to one shared
-    /// counter under a futex mutex, and each is joined for its own tally.
+    /// The `counter` role: its threads each add to one shared counter under a
+    /// futex mutex, and each is joined for its own tally.
     fn counter() -> i32 {
-        let (Some(threads), Some(increments)) = (
-            tairix_rt::arg(2).and_then(parse_u64),
-            tairix_rt::arg(3).and_then(parse_u64),
-        ) else {
-            return FAIL_ARGS;
-        };
-
         let mut handles = Vec::new();
-        for _ in 0..threads {
-            let Ok(handle) = Builder::new().stack_bytes(THREAD_STACK).spawn(move || {
-                for _ in 0..increments {
+        for _ in 0..COUNTER_THREADS {
+            let Ok(handle) = Builder::new().stack_bytes(THREAD_STACK).spawn(|| {
+                for _ in 0..COUNTER_INCREMENTS {
                     *COUNTER.lock() += 1;
                 }
-                increments
+                COUNTER_INCREMENTS
             }) else {
                 return FAIL_SPAWN;
             };
@@ -248,7 +226,7 @@ mod program {
                 Err(_) => return FAIL_JOIN,
             }
         }
-        let expected = threads * increments;
+        let expected = COUNTER_THREADS * COUNTER_INCREMENTS;
         if joined != expected || *COUNTER.lock() != expected {
             return FAIL_COUNT;
         }
@@ -280,19 +258,15 @@ mod program {
         }
     }
 
-    /// The `tls` role: give each of `arg(2)` threads its own thread-local block
-    /// and have it read its own magic through the psABI thread pointer, before
-    /// and after a syscall.
+    /// The `tls` role: give each thread its own thread-local block and have it
+    /// read its own magic through the psABI thread pointer, before and after a
+    /// syscall.
     fn tls() -> i32 {
-        let Some(threads) = tairix_rt::arg(2).and_then(parse_u64) else {
-            return FAIL_ARGS;
-        };
-
         // Each block outlives its thread: the handles are joined before the
         // blocks are dropped at the end of this function.
         let mut blocks = Vec::new();
         let mut handles = Vec::new();
-        for index in 0..threads {
+        for index in 0..TLS_THREADS {
             let block = Box::new(TlsBlock {
                 magic: tls_magic(index),
             });
@@ -349,9 +323,6 @@ mod program {
     /// end the whole process. Reaping this process at all proves the group exit
     /// drove that parked sibling to its stopping point.
     fn group_exit() -> i32 {
-        let Some(code) = tairix_rt::arg(2).and_then(parse_u64) else {
-            return FAIL_ARGS;
-        };
         let Ok(sibling) = Builder::new()
             .stack_bytes(THREAD_STACK)
             .spawn(|| -> u8 { park_until_killed() })
@@ -364,30 +335,13 @@ mod program {
             tairix_rt::yield_now();
         }
         sibling.detach();
-        // The vertical pins a small exit status in the argument, and the exit
-        // ABI carries it as an `i32`.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        tairix_rt::exit(code as i32)
+        tairix_rt::exit(GROUP_EXIT_CODE)
     }
 
-    /// The registry path of the role a *thread* spawns and reaps
-    /// ([`reap_child`]), named once here because the parent drives the same
-    /// role directly too: it ends promptly with status zero, so what the
-    /// reaping role proves is the reap and not the child.
-    const PATH_EXITEARLY: &[u8] = b"/bin/th-exitearly";
-
-    /// The child roles the parent drives, in order. Each exits `0`; the last
-    /// exits with the status the vertical pinned in `arg(2)`, which the parent
-    /// reads rather than duplicating — one number, named once by the vertical.
-    const CHILD_PATHS: &[&[u8]] = &[
-        b"/bin/th-counter",
-        b"/bin/th-rendezvous",
-        b"/bin/th-tls",
-        PATH_EXITEARLY,
-        b"/bin/th-parallel",
-        b"/bin/th-reapchild",
-        b"/bin/th-groupexit",
-    ];
+    /// Spawn `role`.
+    fn spawn_role(role: Role) -> i64 {
+        tairix_rt::spawn(role.path().as_bytes())
+    }
 
     /// The `reapchild` role: spawn a child from a thread that is **not** this
     /// process's leader, and reap it there through the production blocking
@@ -396,10 +350,11 @@ mod program {
     /// The reap registers the *calling thread* on the process-wait queue and
     /// parks it; registering the group's leader instead parks this thread
     /// against a row nothing ever wakes, so the role never returns and the
-    /// vertical reports its step budget.
+    /// vertical times out. The child is the `exitearly` role, which ends
+    /// promptly with status zero, so what this proves is the reap.
     fn reap_child() -> i32 {
         let Ok(reaper) = Builder::new().stack_bytes(THREAD_STACK).spawn(|| -> i32 {
-            let pid = tairix_rt::spawn(PATH_EXITEARLY);
+            let pid = spawn_role(Role::ExitEarly);
             if pid <= 0 {
                 return FAIL_PARENT;
             }
@@ -421,22 +376,15 @@ mod program {
         }
     }
 
-    /// The session roles' registry paths.
-    const PATH_SANCHOR: &[u8] = b"/bin/th-sanchor";
-    /// See [`PATH_SANCHOR`].
-    const PATH_SMEMBER: &[u8] = b"/bin/th-smember";
-    /// See [`PATH_SANCHOR`].
-    const PATH_SHOLD: &[u8] = b"/bin/th-shold";
-
     /// The processes that report on the session's pipe: the anchor, its member,
     /// the session nested in its own, and the member's anchored child.
     const SESSION_HOLDERS: usize = 4;
 
-    /// Start `path` inside the caller's containment as `session` says, its
+    /// Start `role` inside the caller's containment as `session` says, its
     /// standard streams inherited.
-    fn spawn_placed(path: &[u8], session: SpawnSession) -> i64 {
+    fn spawn_placed(role: Role, session: SpawnSession) -> i64 {
         tairix_rt::spawn_in(
-            path,
+            role.path().as_bytes(),
             &SpawnAttach {
                 session,
                 ..SpawnAttach::INHERIT
@@ -454,8 +402,8 @@ mod program {
 
     /// The `sanchor` role: a member and a nested session, then hold.
     fn session_anchor() -> i32 {
-        if spawn_placed(PATH_SMEMBER, SpawnSession::Inherit) <= 0
-            || spawn_placed(PATH_SHOLD, SpawnSession::New) <= 0
+        if spawn_placed(Role::SessionMember, SpawnSession::Inherit) <= 0
+            || spawn_placed(Role::SessionHold, SpawnSession::New) <= 0
         {
             return FAIL_SESSION;
         }
@@ -464,7 +412,7 @@ mod program {
 
     /// The `smember` role: a child in the session anchored at itself, then hold.
     fn session_member() -> i32 {
-        if spawn_placed(PATH_SHOLD, SpawnSession::Anchored) <= 0 {
+        if spawn_placed(Role::SessionHold, SpawnSession::Anchored) <= 0 {
             return FAIL_SESSION;
         }
         hold()
@@ -478,15 +426,15 @@ mod program {
             && Some(code) == Signal::Kill.termination_status()
     }
 
-    /// Start `path` in `session` with fd 1 on a pipe of its own, returning its
-    /// pid and the pipe's read end. Only `path` and what it starts can hold the
+    /// Start `role` in `session` with fd 1 on a pipe of its own, returning its
+    /// pid and the pipe's read end. Only `role` and what it starts can hold the
     /// write end.
-    fn spawn_reporting(path: &[u8], session: SpawnSession) -> Option<(i64, u32)> {
+    fn spawn_reporting(role: Role, session: SpawnSession) -> Option<(i64, u32)> {
         let (read, write) = tairix_rt::pipe_create().ok()?;
         let mut wires = [FdWire::Closed; STD_STREAM_COUNT];
         wires[1] = FdWire::Handle(write);
         let pid = tairix_rt::spawn_in(
-            path,
+            role.path().as_bytes(),
             &SpawnAttach {
                 wires,
                 session,
@@ -507,8 +455,8 @@ mod program {
     /// — and nothing outside it — to end.
     fn sessions() -> i32 {
         let (Some((anchor, session)), Some((bystander, outside))) = (
-            spawn_reporting(PATH_SANCHOR, SpawnSession::New),
-            spawn_reporting(PATH_SHOLD, SpawnSession::Inherit),
+            spawn_reporting(Role::SessionAnchor, SpawnSession::New),
+            spawn_reporting(Role::SessionHold, SpawnSession::Inherit),
         ) else {
             return FAIL_PARENT;
         };
@@ -521,7 +469,7 @@ mod program {
             return FAIL_SESSION;
         }
         let mut status = WaitStatus::Exited(0);
-        let still_running = -i64::from(Errno::WouldBlock.as_i32());
+        let still_running = Errno::WouldBlock.to_syscall();
         if tairix_rt::try_wait(bystander, &mut status) != still_running || !kill_and_reap(bystander)
         {
             return FAIL_SESSION;
@@ -533,16 +481,8 @@ mod program {
     /// production blocking `wait`, and require the status its role must carry,
     /// then prove a session ends whole.
     fn parent() -> i32 {
-        let Some(group_exit_code) = tairix_rt::arg(2).and_then(parse_u64) else {
-            return FAIL_ARGS;
-        };
-        // The vertical pins a small exit status in the argument, and the exit
-        // ABI carries it as an `i32`.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let group_exit_code = group_exit_code as i32;
-
-        for (index, path) in CHILD_PATHS.iter().enumerate() {
-            let pid = tairix_rt::spawn(path);
+        for (index, &role) in PARENT_DRIVES.iter().enumerate() {
+            let pid = spawn_role(role);
             if pid <= 0 {
                 return FAIL_PARENT;
             }
@@ -550,8 +490,8 @@ mod program {
             if tairix_rt::wait_exit(pid, &mut code) < 0 {
                 return FAIL_PARENT;
             }
-            let expected = if index + 1 == CHILD_PATHS.len() {
-                group_exit_code
+            let expected = if index + 1 == PARENT_DRIVES.len() {
+                GROUP_EXIT_CODE
             } else {
                 0
             };
@@ -638,17 +578,8 @@ mod program {
         /// enough to stay well inside the fixture's frame budget.
         const SLOTS: usize = 2048;
 
-        let (Some(workers), Some(rounds)) = (
-            tairix_rt::arg(2)
-                .and_then(parse_u64)
-                .and_then(|workers| usize::try_from(workers).ok()),
-            tairix_rt::arg(3).and_then(parse_u64),
-        ) else {
-            return FAIL_ARGS;
-        };
-
-        let pool = tairix_parallel::Pool::with_workers(workers);
-        if pool.worker_count() == 0 {
+        let pool = tairix_parallel::Pool::with_workers(PARALLEL_WORKERS);
+        if pool.worker_count() != PARALLEL_WORKERS {
             return FAIL_POOL;
         }
         let pieces = pool.width() * 3;
@@ -668,7 +599,7 @@ mod program {
         let mut oracle = alloc::vec![0u64; SLOTS];
         stamp(&mut oracle, &tairix_parallel::SERIAL, pieces);
 
-        for _ in 0..rounds {
+        for _ in 0..PARALLEL_ROUNDS {
             let mut divided = alloc::vec![0u64; SLOTS];
             stamp(&mut divided, &pool, pieces);
             if divided != oracle {
@@ -713,23 +644,25 @@ mod program {
         0
     }
 
-    /// Program entry point: dispatch on the role argument the registry row
+    /// Program entry point: dispatch on the role word the registry row
     /// pinned (`arg(1)`). An absent or unknown role is a wiring defect and a
     /// distinct failure code (fail closed, never a default role).
     fn main() -> i32 {
-        match tairix_rt::arg(1) {
-            Some(b"parent") => parent(),
-            Some(b"counter") => counter(),
-            Some(b"rendezvous") => rendezvous(),
-            Some(b"tls") => tls(),
-            Some(b"exitearly") => exit_early(),
-            Some(b"parallel") => parallel(),
-            Some(b"reapchild") => reap_child(),
-            Some(b"groupexit") => group_exit(),
-            Some(b"sanchor") => session_anchor(),
-            Some(b"smember") => session_member(),
-            Some(b"shold") => hold(),
-            _ => FAIL_ROLE,
+        let Some(role) = tairix_rt::arg(1).and_then(Role::of_word) else {
+            return FAIL_ROLE;
+        };
+        match role {
+            Role::Parent => parent(),
+            Role::Counter => counter(),
+            Role::Rendezvous => rendezvous(),
+            Role::Tls => tls(),
+            Role::ExitEarly => exit_early(),
+            Role::Parallel => parallel(),
+            Role::ReapChild => reap_child(),
+            Role::GroupExit => group_exit(),
+            Role::SessionAnchor => session_anchor(),
+            Role::SessionMember => session_member(),
+            Role::SessionHold => hold(),
         }
     }
 

@@ -1,0 +1,23 @@
+[package]
+name = "tairix-test-physmap-vertical"
+description = "plans/OPEN-DEFECTS.md D55: the direct-map verticals' witness over the production boot. The boot must size its direct map from the discovered memory, past the floor a boot that never read it would build, with the port's structural checks of the live map holding, and the RAM self-test must reach every usable byte through it, all before the boot completes. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
+tairix-itest-finisher = { path = "../finisher", version = "=0.0.0" }
+tairix-itest-witness = { path = "../witness", version = "=0.0.0" }
+tairix-kernel = { path = "../../../kernel/tairix-kernel", version = "=0.0.0" }
+tairix-kernel-core = { path = "../../../kernel/core", version = "=0.0.0" }
+tairix-log = { path = "../../../lib/log", version = "=0.0.0" }

@@ -536,7 +536,7 @@ impl FiqPe for LocalPe {
         // SAFETY: writing `DAIF` changes only this CPU's exception masks; the
         // vector table is installed before any FIQ set-up runs.
         unsafe {
-            core::arch::asm!("msr daif, {0}", in(reg) daif, options(nomem, nostack, preserves_flags));
+            core::arch::asm!("msr daif, {0}", in(reg) daif, options(nostack, preserves_flags));
         }
     }
 

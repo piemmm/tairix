@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-driver-unload-qemu-aarch64"
-description = "plans/USB.md U1 QEMU integration test: prove the kernel driver-unload mechanism on the aarch64 virt board. It autoloads the signed driver stub through the production devmgr-driven spawn path (exactly as driver-spawn-qemu-aarch64), then tears it back down through the production InitSpawnCtx::terminate_driver_process seam (the symmetric partner of spawn_driver_process the driver-store server drives for StoreRequest::Unload) and asserts the driver task was reaped (scheduler live-task count 1->0) and its capability record + address-space-registry entry reclaimed, and that a second unload of the now-gone handle fails closed with NotFound (idempotent). PASS once teardown reclaimed everything and the idempotent miss was observed (audit 13001 node-bound + 4033 driver-unloaded + 4313)."
+description = "U1 QEMU integration test: the driver-unload vertical (tests/integration/driver_stub_vertical) on the aarch64 virt board."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,67 +11,13 @@ publish = false
 [lints]
 workspace = true
 
-# This bin is the `plans/USB.md` U1 driver-unload vertical. The driver-stub
-# program (`tairix-test-driver-register-program`) is built position-independent
-# by `build.rs` and wrapped as the signed payload of a `kind = UserSpace` driver
-# image. On boot the test reads the GICv2 base + timer rate from the embedded
-# `virt` DTB, brings up the GIC, builds the live kernel registries, autoloads
-# the stub through the production devmgr-driven spawn path, and tears it down
-# through the production InitSpawnCtx::terminate_driver_process seam. PASS once
-# the driver's task, capability record and address-space entry are reclaimed
-# and a second unload fails closed with NotFound; any shortfall writes a
-# distinct failure finisher (fail-loud).
-#
-# The `test-hooks` feature is on by default. Release builds that enable it
-# are rejected by the `compile_error!` guard in `src/main.rs` (no hacks; fail
-# closed), mirroring the timeshare vertical.
-[features]
-default = ["test-hooks"]
-test-hooks = []
-
 [[bin]]
 name = "tairix-test-driver-unload-qemu-aarch64"
 path = "src/main.rs"
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
-tairix-itest-gic = { path = "../gic_topology", version = "=0.0.0" }
-tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
-tairix-arch-api = { path = "../../../kernel/arch/api", version = "=0.0.0" }
-tairix-arch-aarch64 = { path = "../../../kernel/arch/aarch64", version = "=0.0.0" }
-tairix-itest-finisher = { path = "../finisher", version = "=0.0.0" }
-tairix-kalloc = { path = "../../../lib/kalloc", version = "=0.0.0" }
-tairix-caps = { path = "../../../lib/caps", version = "=0.0.0" }
-tairix-crypto = { path = "../../../lib/crypto", version = "=0.0.0" }
-# The device manager (autoload policy) + the driver host (the signed load
-# gate) the `SpawnDriverLoader` bridges: this vertical proves the
-# `devmgr`-driven driver-spawn path end to end (`plans/PI.md` P10 5d-2-ii).
-# Linked with `default-features = false` so the device manager's `program`
-# feature (its `tairix-rt` userland runtime) never enters this kernel-harness
-# image — the same opt-out the kernel binary makes.
-tairix-devmgr = { path = "../../../userland/system/devmgr", version = "=0.0.0", default-features = false }
-tairix-drvhost = { path = "../../../userland/system/drvhost", version = "=0.0.0" }
-tairix-fdt = { path = "../../../lib/fdt", version = "=0.0.0" }
-tairix-kernel = { path = "../../../kernel/tairix-kernel", version = "=0.0.0" }
-tairix-kernel-core = { path = "../../../kernel/core", version = "=0.0.0" }
-tairix-kernel-ipc = { path = "../../../kernel/ipc", version = "=0.0.0" }
-tairix-kernel-irq = { path = "../../../kernel/irq", version = "=0.0.0" }
-tairix-kernel-mem = { path = "../../../kernel/mem", version = "=0.0.0" }
-tairix-kernel-sched-eevdf = { path = "../../../kernel/sched/eevdf", version = "=0.0.0" }
-tairix-kernel-sec = { path = "../../../kernel/sec", version = "=0.0.0" }
-tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
-tairix-sync = { path = "../../../lib/sync", version = "=0.0.0" }
+tairix-itest-user-chassis = { path = "../user_chassis", version = "=0.0.0" }
+tairix-test-driver-stub-vertical = { path = "../driver_stub_vertical", version = "=0.0.0" }
 
 [build-dependencies]
-# The build script wraps the converted stub `rxe` as the payload of a signed
-# `DriverManifest` image the `SpawnDriverLoader` gate
-# admits, signed with a deterministic Ed25519 key whose public half the test
-# trusts. The signing + bundle assembly is the shared harness composer
-# (`driver_image`), so the manifest wire format is encoded
-# in exactly one place. Host-only build glue.
-tairix-itest-harness = { path = "../harness", version = "=0.0.0", features = [
-    "driver-image",
-] }
-tairix-kernel-syscall = { path = "../../../kernel/syscall", version = "=0.0.0" }
-# The build script names the `CapabilityId` / `DriverKind` the signed manifest
-# requests from the one ABI definition.
-tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+tairix-itest-harness = { path = "../harness", version = "=0.0.0" }

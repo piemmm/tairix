@@ -65,8 +65,8 @@ The set of stable `cause` strings is enumerated in
 
 Stage 2.7 follow-up (f4) wires the production syscall dispatcher into
 `kernel_main`. The phase is the kernel-side publication point for the
-callback the arch-port installed before `syscall` was enabled
-(`set_dispatch_callback`, `AGENTS.md` §5.4.5 — fail-closed ordering).
+callbacks the boot path installed before `syscall` was enabled
+(`install_production_callbacks`, fail-closed ordering).
 
 ```text
             kernel/core                            kernel/tairix-kernel (bin)
@@ -76,7 +76,7 @@ callback the arch-port installed before `syscall` was enabled
    ▼                                                   ▲
   KernelDispatchHook::new(&sched,&caps,arch,audit,&irq,ctl,&ipc,&aspaces,&rng,console) │ (from BootInfo)
   forever(hook)                                         │
-  slot.install_dispatcher(hook)  ──publishes──────────┘ ───> production_dispatch (f5)
+  slot.install_dispatcher(hook)  ──publishes──────────┘ ───> production_dispatch
    │                                                   reads slot.get(),
    ▼                                                   forwards every syscall.
   syscall ready  →  ipc started
@@ -117,13 +117,11 @@ The `Phase::Syscall` step:
    `phase = "syscall"`, `cause = "syscall_dispatcher_already_installed"`,
    and halts — no silent recovery.
 
-The arch-level `set_dispatch_callback` is **still** invoked before
-`syscall` is enabled on any CPU; this phase is the *kernel-side*
-publication point for the hook the eventual production callback (f5)
-will read from the slot, not the trampoline.
+The callbacks are installed before `syscall` is enabled on any CPU;
+this phase publishes the hook they read from the slot.
 
 The slot itself is `pub static DISPATCH_SLOT: DispatchCallbackSlot`
-in `kernel/tairix-kernel/src/x86_64/dispatch.rs`: a normal `static` (not
+in `kernel/tairix-kernel/src/dispatch_core.rs`: a normal `static` (not
 `static mut`) whose set-once publication is protected by an internal
 [`OnceCell`](./sync.md). The QEMU integration test
 `tairix-test-kernel-arch-boot` reuses the same slot through
@@ -895,7 +893,10 @@ memory beyond the attempt, §4 / §19.4), and runs
 `mount_root_disk_and_load_users`. On success the loaded
 database is published into the set-once `LateUsersDb` cell through the shared
 `finish_install` helper (`4136` `ROOT_UNLOCK_INSTALLED`) so login can
-authenticate. A wrong passphrase
+authenticate. Account administration is then built over the same databases
+(`plans/CAPABILITY_USE.md` CU4); a heap that cannot hold its backing leaves
+`users_admin` failing closed (`4271` `ROOT_UNLOCK_ADMIN_UNAVAILABLE`) and login
+unaffected. A wrong passphrase
 (`Mount(PermissionDenied)`) is audited (`4137` `ROOT_UNLOCK_RETRY`, no
 oracle), rate-limited by a minimum three-second timed park
 (`tairix_kernel::unlock_service::park_for_ns`, never a busy-wait) so a
@@ -989,7 +990,7 @@ interactive unlock (`finish_unlock`).
 
 `virtio-blk` proves it end to end on `-M virt`: the `root_unlock_login`
 vertical drives the unlock *policy* directly, and the `root_unlock_admission`
-vertical boots the *production* pipeline (`boot_aarch64::boot`) with a planted
+vertical boots the *production* pipeline (`aarch64::boot::boot`) with a planted
 virtio-blk disk so the bootstrap-floor enumeration binds the root, the kthread
 is admitted, and it mounts the root + installs the database — the install is
 the vertical's PASS witness on the audit channel. Driving the per-console
@@ -1025,10 +1026,10 @@ is emitted on. Audit-class boot lifecycle events
 (`AGENTS.md` §5.4.4 — security-relevant decisions) route through
 `audit_sink`; phase-timeline events route through the diagnostic
 `log_sink`. Production kernels typically wire both sinks to the same
-COM1 backend; the QEMU integration test bin
-(`tests/integration/kernel_arch_boot`) intercepts the audit channel
-only, observing `KERNEL_BOOT_COMPLETED` to flip the QEMU
-`isa-debug-exit` device.
+COM1 backend. The boot verticals (`tests/integration/kernel_arch_boot*`)
+observe both through the boot chassis and judge `KERNEL_BOOT_COMPLETED`
+and each secondary CPU's `SecondaryCpuOnline` only off the audit stream,
+which no process can write.
 
 New events take the next free identifier and require an update to this
 table and the event catalogue in `kernel/core/src/audit.rs`.
@@ -1097,13 +1098,11 @@ feature and never links into a production build.
 `AGENTS.md` §7 routes cross-crate / end-to-end tests to the top-level
 `tests/` tree. Stage 2 enrols two:
 
-- `tests/integration/memory_isolation/src/main.rs` — a freestanding
-  x86_64 kernel binary that builds two distinct page tables, switches
-  CR3 between them, and asserts that the attacker context faults
-  (`#PF`, error code 0, CR2 == target VA) while the victim's frame
-  remains intact. Executes under QEMU through
-  `cargo xtask test --qemu`. See
-  [`platform/x86_64.md`](../platform/x86_64.md).
+- `tests/integration/isolation_vertical` — two process roots disagree on
+  one page; the attacker's read must take the fault an unmapped read
+  raises at that address while the victim's frame stays intact. Every
+  bare-metal port runs it under QEMU through `cargo xtask test --qemu`.
+  See [`platform/x86_64.md`](../platform/x86_64.md).
 - `tests/integration/scheduler_stress/tests/stress.rs` — a 20 000-task
   / 4-simulated-core deadlock-free, bounded-latency stress over the
   `tairix-kernel-sched-mlfq` public surface. Runs as part of the host-side

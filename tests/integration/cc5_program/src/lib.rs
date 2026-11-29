@@ -6,11 +6,10 @@
 //! stubs, and the compiler-emitted stack-canary symbols. None of those are in
 //! the C object — they live in the curated *System runtime / C ABI* class
 //! (`lib/crt0` + `lib/abi-sys`). This crate is built as a
-//! `staticlib`, so that runtime is bundled into one `.a` the consuming QEMU
-//! test (`tests/integration/c_program_qemu_riscv64`) links with the C object
-//! to produce a single PIE image — exactly the linking a non-Rust app does
-//! against the OS-provided shared library, but statically for the test
-//! fixture.
+//! `staticlib`, so that runtime is bundled into one `.a` the C-ABI vertical
+//! (`tests/integration/c_abi_vertical`) links with the C object to produce a
+//! single PIE image — the linking a non-Rust app does against the OS-provided
+//! shared library, but statically.
 //!
 //! The crate names the two runtime crates only for their link-time side effect
 //! (`extern crate`): rustc emits a dependency's archive members only when the

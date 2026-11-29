@@ -96,3 +96,134 @@ pub fn build_signed_driver_image(
         signer_pubkey,
     }
 }
+
+/// One signed driver bundle a fixture embeds: the guest package its payload
+/// is built from, and what the bundle declares and is signed with.
+pub struct Driver<'a> {
+    /// The guest package the payload program is built from.
+    pub package: &'a str,
+    /// The signing seed, from which the trust anchor follows.
+    pub seed: &'a [u8; 32],
+    /// The bundle's declared kind.
+    pub kind: DriverKind,
+    /// The capabilities the manifest requests.
+    pub caps: &'a [CapabilityId],
+    /// The bind table.
+    pub bind_keys: &'a [DriverBindKey],
+}
+
+/// The driver-fixture step of a build script: `driver`'s payload built for
+/// the freestanding target cargo is building, with `cfi_tag` stamped in and
+/// required of its loader, signed, and written to `OUT_DIR/{file}` as
+/// `DRIVER_IMAGE` and `DRIVER_SIGNER_PUBKEY`, the key a verifier must hold to
+/// admit it. On any other target both are empty, so a host build compiles
+/// against the same names.
+///
+/// # Panics
+///
+/// As [`crate::program_fixture::GuestBuild::program_rxe`] and
+/// [`build_signed_driver_image`], or when cargo set no manifest or output
+/// directory.
+pub fn emit_driver(file: &str, cfi_tag: &[u8; 32], driver: &Driver<'_>) {
+    let crate::program_fixture::BuildEnv {
+        manifest_dir,
+        out_dir,
+        arch,
+    } = crate::program_fixture::BuildEnv::read();
+    let signed = arch.map(|arch| {
+        let payload = crate::program_fixture::GuestBuild {
+            manifest_dir: manifest_dir.trim_end_matches('/'),
+            out_dir: &out_dir,
+            arch,
+            package: driver.package,
+        }
+        .program_rxe(cfi_tag);
+        build_signed_driver_image(
+            driver.seed,
+            driver.kind,
+            driver.caps,
+            driver.bind_keys,
+            *cfi_tag,
+            &payload,
+        )
+    });
+    let (image, anchor) = signed.map_or((Vec::new(), Vec::new()), |signed| {
+        (signed.image, signed.signer_pubkey.to_vec())
+    });
+    let mut out = String::from(crate::program_fixture::BANNER);
+    crate::program_fixture::push_rxe_blob(
+        &mut out,
+        "DRIVER_IMAGE",
+        "the signed driver bundle",
+        &image,
+    );
+    crate::program_fixture::push_bytes(
+        &mut out,
+        "DRIVER_SIGNER_PUBKEY",
+        "The key `DRIVER_IMAGE` was signed with: its loader's trust anchor.",
+        &anchor,
+    );
+    crate::program_fixture::write_fixture(&std::path::Path::new(&out_dir).join(file), &out);
+}
+
+/// A manifest-only driver image a fixture hands its load gate: no payload,
+/// signed with `seed`, requesting `caps`, against `syscall_table_hash`.
+pub struct Manifest<'a> {
+    /// The constant naming the image.
+    pub image: &'a str,
+    /// The signing seed, from which the trust anchor follows.
+    pub seed: &'a [u8; 32],
+    /// The capabilities the manifest requests.
+    pub caps: &'a [CapabilityId],
+    /// The syscall-table hash the gate is configured with and the manifest
+    /// bound to.
+    pub syscall_table_hash: [u8; 32],
+}
+
+/// Write `manifest`'s image to `OUT_DIR/{file}` as `manifest.image`, beside
+/// `TRUSTED_SIGNER_PUBKEY`, the key a verifier must hold to admit it, and the
+/// `SYSCALL_TABLE_HASH` it was signed against.
+///
+/// # Panics
+///
+/// As [`build_signed_driver_image`], or when cargo set no output directory.
+pub fn emit_manifest(file: &str, manifest: &Manifest<'_>) {
+    use std::fmt::Write as _;
+
+    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+    let signed = build_signed_driver_image(
+        manifest.seed,
+        DriverKind::UserSpace,
+        manifest.caps,
+        &[],
+        manifest.syscall_table_hash,
+        &[],
+    );
+    let mut out = String::from(crate::program_fixture::BANNER);
+    crate::program_fixture::push_bytes(
+        &mut out,
+        manifest.image,
+        "The signed manifest-only driver image.",
+        &signed.image,
+    );
+    for (name, doc, bytes) in [
+        (
+            "TRUSTED_SIGNER_PUBKEY",
+            "The key the image was signed with: the gate's trust anchor.",
+            &signed.signer_pubkey,
+        ),
+        (
+            "SYSCALL_TABLE_HASH",
+            "The syscall-table hash the gate is configured with.",
+            &manifest.syscall_table_hash,
+        ),
+    ] {
+        let _ = writeln!(out, "/// {doc}");
+        let _ = write!(out, "pub const {name}: [u8; 32] = [");
+        for byte in bytes {
+            let _ = write!(out, "0x{byte:02x}, ");
+        }
+        out.push_str("];\n");
+    }
+    crate::program_fixture::write_fixture(&std::path::Path::new(&out_dir).join(file), &out);
+}

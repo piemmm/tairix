@@ -1,139 +1,23 @@
-//! QEMU integration test: the authoritative simulation agrees with the
-//! reference digest on `riscv64`.
-//!
-//! ## What this proves that a host test cannot
-//!
-//! A realm and every client connected to it step the same simulation. If
-//! two of them disagree by one sub-unit of position or one point of health,
-//! the fight they are watching is not the same fight, and no amount of
-//! netcode recovers from that.
-//!
-//! The arithmetic is written to be target-independent — integer throughout
-//! but for one heading conversion through `lib/util::mathf` rather than a
-//! platform libm, fixed widths rather than `usize` in anything folded, and
-//! a total order on every traversal — but "written to be" is not evidence.
-//! This vertical is the evidence: a scripted session of twelve bodies
-//! walking obstructed ground, colliding, striking, healing, carrying
-//! statuses that stack and diminish, and one of them dying, runs under a
-//! different compiler backend on a different ISA, and the digest of its
-//! whole trajectory must equal
-//! `tairix_wintersun_rules::digest::REFERENCE_DIGEST` — the same constant
-//! the host suite and the sibling verticals assert. Agreement between
-//! targets follows from each agreeing with the constant, so no target can
-//! pass by having never run.
-//!
-//! The world generator's own cross-target claim is a separate vertical with
-//! a separate constant, and deliberately so: this session's ground is a
-//! pattern rather than a generated realm, so a change to either cannot make
-//! the other's evidence ambiguous.
-//!
-//! Any other outcome is a closed failure reported to QEMU.
+//! The rules determinism vertical (`tests/integration/determinism_vertical`)
+//! on the riscv64 `virt` board.
+
 #![cfg_attr(itest_riscv64, no_std)]
 #![cfg_attr(itest_riscv64, no_main)]
 #![deny(missing_docs)]
 
 #[cfg(itest_riscv64)]
 mod kernel {
-    use core::num::NonZeroU16;
-    use core::panic::PanicInfo;
+    use tairix_itest_port_kernel::Boot;
+    use tairix_test_determinism_vertical::{run, Rules};
 
-    use tairix_arch_riscv64::{handle_panic_via_serial, qemu_exit, SERIAL_SINK};
-    use tairix_itest_finisher::fail_point;
-    use tairix_kalloc::{Arena, FreeListAllocator, HEAP_BYTES};
-    use tairix_log::{log, Event, EventId, Field, FieldValue, Level};
-    use tairix_wintersun_rules::digest::{self, REFERENCE_DIGEST};
+    tairix_itest_port_kernel::heap!(tairix_itest_port_kernel::HEAP_BYTES);
+    tairix_itest_port_kernel::serial_panic!();
+    tairix_itest_port_kernel::entry!(main);
 
-    /// Stable audit-event ids for the QEMU transcript.
-    const TEST_START: EventId = EventId(4523);
-    const TEST_PASS: EventId = EventId(4524);
-    const TEST_FAIL: EventId = EventId(4525);
-
-    /// Failure finisher code: the session could not be played at all.
-    const FAIL_RUN: NonZeroU16 = fail_point!(1);
-    /// Failure finisher code: the digest differed from the reference.
-    const FAIL_DIGEST: NonZeroU16 = fail_point!(2);
-
-    /// The global allocator's arena, in the NOLOAD `.heap` section so the boot
-    /// trampoline does not spend time zeroing it.
-    #[link_section = ".heap"]
-    static HEAP: Arena<HEAP_BYTES> = Arena::ZERO;
-
-    /// Global allocator backed by [`HEAP`].
-    ///
-    /// SAFETY: the page-aligned `HEAP` static outlives the binary and the
-    /// allocator is its only consumer.
-    #[global_allocator]
-    static ALLOCATOR: FreeListAllocator =
-        unsafe { FreeListAllocator::new(HEAP.as_mut_ptr(), HEAP_BYTES) };
-
-    fn note(id: EventId, message: &'static str) {
-        log(
-            &SERIAL_SINK,
-            &Event {
-                level: Level::Info,
-                id,
-                message,
-                fields: &[],
-            },
-        );
-    }
-
-    /// Report a digest mismatch with both values, so a failure names the
-    /// divergence rather than merely announcing one.
-    fn report(id: EventId, level: Level, produced: u64) {
-        log(
-            &SERIAL_SINK,
-            &Event {
-                level,
-                id,
-                message: "rules determinism: scripted session digest",
-                fields: &[
-                    Field {
-                        key: "produced",
-                        value: FieldValue::UnsignedInt(produced),
-                    },
-                    Field {
-                        key: "expected",
-                        value: FieldValue::UnsignedInt(REFERENCE_DIGEST),
-                    },
-                ],
-            },
-        );
-    }
-
-    #[panic_handler]
-    fn rules_determinism_qemu_riscv64_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_serial(info)
-    }
-
-    /// Entry point for the freestanding kernel.
-    #[no_mangle]
-    pub extern "C" fn kernel_main(_hartid: u64, _dtb: u64) -> ! {
-        note(
-            TEST_START,
-            "rules determinism: playing the scripted session",
-        );
-
-        let Ok(produced) = digest::reference_run() else {
-            note(TEST_FAIL, "rules determinism: the session did not run");
-            qemu_exit::exit_failure(FAIL_RUN);
-        };
-
-        if produced == REFERENCE_DIGEST {
-            report(TEST_PASS, Level::Info, produced);
-            note(
-                TEST_PASS,
-                "rules determinism: riscv64 agrees with the reference",
-            );
-            qemu_exit::exit_success();
-        }
-        report(TEST_FAIL, Level::Error, produced);
-        qemu_exit::exit_failure(FAIL_DIGEST);
+    fn main(_boot: Boot) -> ! {
+        run::<Rules>()
     }
 }
 
-// Host stub. The crate is only meaningful on the bare-metal target; on the
-// host a no-op `main` keeps `cargo build` and `cargo test` green without
-// the crate having to be special-cased.
 #[cfg(not(itest_riscv64))]
 fn main() {}

@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-stack-overrun-qemu-riscv64"
-description = "plans/OPEN-DEFECTS.md D82 QEMU integration test (riscv64): prove on the virt board that a live kthread running on a window-backed kernel stack takes a synchronous store page fault when it overruns into the stack's unmapped guard slot, rather than the deferred next-reschedule canary detection a heap-backed BoxStack falls back to."
+description = "QEMU integration test: the window-backed kthread stack vertical (tests/integration/stack_overrun_vertical) over the production boot on the riscv64 virt board, where the overrun is a store page fault."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,41 +11,15 @@ publish = false
 [lints]
 workspace = true
 
-# Freestanding "spawn a real kthread on a window-backed kernel stack, have it
-# overrun into the stack's unmapped guard slot, and prove the MMU raises a
-# synchronous store page fault" integration test: the `-M virt` proof of the
-# `plans/OPEN-DEFECTS.md` D82 fault form, the riscv64 sibling of
-# `tests/integration/stack_overrun_qemu_aarch64`. It links the
-# `tairix-kernel-core` kthread runtime, the `tairix-arch-riscv64` port, and
-# the default `tairix-kernel-sched-eevdf` policy, reserves the kernel remap
-# window, installs the window-backed stack tier over it, draws one stack
-# through the production `kstack::alloc_kernel_stack`, admits the kthread via
-# `spawn_kthread_with_stack`, and drives the cooperative `step` loop; the
-# kthread's overrun into the unmapped guard slot faults synchronously and the
-# `fault` handler reports the result through the `SiFive` Test finisher.
-# Keeping the QEMU-exit shortcut in a dedicated bin (not a Cargo feature on a
-# library crate) prevents feature unification from leaking it into any
-# production build (fail closed).
-
 [[bin]]
 name = "tairix-test-stack-overrun-qemu-riscv64"
 path = "src/main.rs"
 
 [target.'cfg(all(target_arch = "riscv64", target_os = "none"))'.dependencies]
-tairix-kernel-core = { path = "../../../kernel/core", version = "=0.0.0" }
-tairix-arch-riscv64 = { path = "../../../kernel/arch/riscv64", version = "=0.0.0" }
-tairix-itest-finisher = { path = "../finisher", version = "=0.0.0" }
-# The Arch HAL MMU + TLB surface: the guard page is torn
-# down through `tairix_arch_api::mmu::AddressSpace::unmap` and the stale entry
-# flushed through `tairix_arch_api::tlb::TlbShootdown::flush_page`, so the
-# fault-form is proven *through the HAL*.
 tairix-arch-api = { path = "../../../kernel/arch/api", version = "=0.0.0" }
-# The window-backed kthread stack tier is assembled over `kernel/mem`'s
-# frame allocator, direct map, and `KernelRemap`.
-tairix-kernel-mem = { path = "../../../kernel/mem", version = "=0.0.0" }
-tairix-kernel-sched-eevdf = { path = "../../../kernel/sched/eevdf", version = "=0.0.0" }
-tairix-kalloc = { path = "../../../lib/kalloc", version = "=0.0.0" }
-tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+tairix-arch-riscv64 = { path = "../../../kernel/arch/riscv64", version = "=0.0.0" }
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
+tairix-test-stack-overrun-vertical = { path = "../stack_overrun_vertical", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-itest-harness = { path = "../harness", version = "=0.0.0" }

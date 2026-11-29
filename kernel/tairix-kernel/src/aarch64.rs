@@ -6,12 +6,11 @@
 //! single selection point lives in `build.rs`, never an
 //! inline `target_arch` predicate), and on every host's test build, whatever
 //! the host's own ISA, so the host-testable wrappers' ([`arch_wrapper`],
-//! [`dispatch`], [`gic_irq`]) unit tests run wherever the suite does; the
+//! [`gic_irq`]) unit tests run wherever the suite does; the
 //! bare-metal-only boot path, PID 1 spawn seam, and runtime spawn producer are
 //! further gated on `freestanding`.
 
 pub mod arch_wrapper;
-pub mod dispatch;
 pub mod gic_irq;
 
 #[cfg(freestanding)]

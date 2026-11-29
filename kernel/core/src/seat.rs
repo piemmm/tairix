@@ -32,6 +32,7 @@
 //! `CAP_INPUT_INJECT` / `CAP_DISPLAY` / `CAP_INPUT_READ` *before* the owner
 //! check); an unattached channel denies rather than leaking to a device.
 
+use core::mem::MaybeUninit;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -388,6 +389,16 @@ impl SeatSlot {
         }
     }
 
+    /// A hotplugged seat's slot on the heap, or `None` when the heap refuses
+    /// it. Assigned from a constant straight into the allocation: a slot holds
+    /// kilobytes of input rings, too many to stage on a kernel stack.
+    fn hotplug() -> Option<Arc<Self>> {
+        let mut slot = Arc::try_new_uninit().ok()?;
+        *Arc::get_mut(&mut slot)? = const { MaybeUninit::new(Self::new(&NULL_CONSOLE_INPUT)) };
+        // SAFETY: the assignment above wrote the whole slot.
+        Some(unsafe { slot.assume_init() })
+    }
+
     /// The `kind` channel, its record width erased.
     fn queue(&self, kind: InputKind) -> &dyn InputQueue {
         match kind {
@@ -458,6 +469,11 @@ impl SeatSlot {
     }
 }
 
+/// A seat slot's size: the least allocation a test refuses to refuse a seat,
+/// and a stack too small to stage one on.
+#[cfg(test)]
+pub(crate) const HOTPLUG_SLOT_BYTES: usize = core::mem::size_of::<SeatSlot>();
+
 /// One discovery-created seat: the display node it was minted for and its
 /// shared backing. The `Arc` lets an operation resolve the slot under the
 /// table lock and then run against the seat without holding that lock, so
@@ -467,6 +483,52 @@ struct HotplugSeat {
     seat_id: u64,
     node_id: u32,
     slot: Arc<SeatSlot>,
+}
+
+/// The discovery-created seats, and the room owed to reservations not yet
+/// attached.
+struct HotplugSeats {
+    /// In creation order.
+    seats: Vec<HotplugSeat>,
+    /// Reservations outstanding; `seats` keeps spare capacity for each.
+    reserved: usize,
+}
+
+/// A display seat reserved before its node is published
+/// ([`SeatRegistry::reserve_display`]). Dropped unattached, it returns its
+/// room and frees its slot.
+#[must_use = "a reservation makes no seat until it is attached"]
+pub struct SeatReservation<'r> {
+    registry: &'r SeatRegistry,
+    slot: Arc<SeatSlot>,
+}
+
+impl SeatReservation<'_> {
+    /// The seat for the display-class node `node_id`, and its id: a new seat,
+    /// unowned with no text console attached and its id minted from the
+    /// never-reused counter, or the seat the node already has.
+    #[must_use]
+    pub fn attach(self, node_id: u32) -> u64 {
+        let mut hotplug = self.registry.hotplug.lock();
+        if let Some(existing) = hotplug.seats.iter().find(|seat| seat.node_id == node_id) {
+            return existing.seat_id;
+        }
+        let seat_id = self.registry.next_seat_id.fetch_add(1, Ordering::Relaxed);
+        // Within the room this reservation holds, so the push cannot allocate.
+        hotplug.seats.push(HotplugSeat {
+            seat_id,
+            node_id,
+            slot: Arc::clone(&self.slot),
+        });
+        seat_id
+    }
+}
+
+impl Drop for SeatReservation<'_> {
+    fn drop(&mut self) {
+        // Each reservation counted itself once when it was made.
+        self.registry.hotplug.lock().reserved -= 1;
+    }
 }
 
 /// A resolved seat: either the inline boot seat or a shared hotplug slot.
@@ -574,7 +636,7 @@ impl DeviceDebounce {
 /// with no injectable text console points it at [`NULL_CONSOLE_INPUT`],
 /// which fails closed). Every further seat is minted by hardware discovery:
 /// a display-class node published into the live hardware tree creates one
-/// ([`Self::attach_display`], driven by the `hw_emit_node` handler) and the
+/// ([`Self::reserve_display`], driven by the `hw_emit_node` handler) and the
 /// node's removal destroys it again ([`Self::detach_display`], driven by
 /// `hw_remove_node`) — hotplug needs no reboot. Seat ids are minted
 /// monotonically and **never reused**, so a stale lease or record can never
@@ -591,8 +653,8 @@ pub struct SeatRegistry {
     /// wiring (and every host test that constructs a bare registry) simply
     /// has no surface to hand over.
     consoles: &'static [ConsoleDevice],
-    /// The discovery-created seats, in creation order.
-    hotplug: SpinLock<Vec<HotplugSeat>>,
+    /// The discovery-created seats, and the room their reservations hold.
+    hotplug: SpinLock<HotplugSeats>,
     /// The next seat id to mint; starts past [`SEAT_PRIMARY`] and only
     /// ever increases.
     next_seat_id: AtomicU64,
@@ -667,7 +729,7 @@ impl SeatRegistry {
     /// Build a registry whose boot seat's text sink is `text_sink` and
     /// whose seats all start unowned (a freshly booted system is a text
     /// login until a desktop acquires a seat). Discovery-created seats are
-    /// added later through [`Self::attach_display`].
+    /// added later through [`Self::reserve_display`].
     ///
     /// `const` so the boot path can place it in a `'static`.
     #[must_use]
@@ -675,7 +737,10 @@ impl SeatRegistry {
         Self {
             primary: SeatSlot::new(text_sink),
             consoles: &crate::console::NO_CONSOLES,
-            hotplug: SpinLock::new(Vec::new()),
+            hotplug: SpinLock::new(HotplugSeats {
+                seats: Vec::new(),
+                reserved: 0,
+            }),
             next_seat_id: AtomicU64::new(SEAT_PRIMARY + 1),
             first_key_delivery: AtomicBool::new(false),
             first_pointer_delivery: AtomicBool::new(false),
@@ -756,6 +821,7 @@ impl SeatRegistry {
         }
         self.hotplug
             .lock()
+            .seats
             .iter()
             .find(|seat| seat.seat_id == seat_id)
             .map(|seat| SlotRef::Hotplug(Arc::clone(&seat.slot)))
@@ -1071,46 +1137,43 @@ impl SeatRegistry {
     ///
     /// The boot seat pages first, then the discovery-created seats in
     /// creation order.
-    #[must_use]
-    pub fn records(&self, first: u64, max_records: usize) -> Vec<u8> {
-        let mut records = Vec::new();
-        records.push(self.primary.record(SEAT_PRIMARY));
-        {
-            let hotplug = self.hotplug.lock();
-            for seat in hotplug.iter() {
-                records.push(seat.slot.record(seat.seat_id));
-            }
-        }
-        let skip = usize::try_from(first).unwrap_or(usize::MAX);
-        let mut out = Vec::new();
-        for record in records.iter().skip(skip).take(max_records) {
-            out.extend_from_slice(&record.to_le_bytes());
-        }
-        out
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfMemory`] when the page cannot be held.
+    pub fn records(&self, first: u64, max_records: usize) -> Result<Vec<u8>, Errno> {
+        let hotplug = self.hotplug.lock();
+        let seats = core::iter::once((&self.primary, SEAT_PRIMARY))
+            .chain(hotplug.seats.iter().map(|seat| (&*seat.slot, seat.seat_id)));
+        tairix_util::fallible::record_page(seats, first, max_records, |(slot, seat_id)| {
+            slot.record(seat_id).to_le_bytes()
+        })
     }
 
-    /// Create (or find) the seat for the display-class hardware-tree node
-    /// `node_id`, returning its seat id (`plans/DISPLAY.md` D6).
+    /// Reserve a seat for a display-class node about to be published
+    /// (`plans/DISPLAY.md` D6): its slot and its room in the registry are
+    /// taken now, so the `hw_emit_node` handler attaches it once the node is
+    /// live with nothing left to refuse, and a hotplugged display gets its
+    /// seat with no reboot.
     ///
-    /// Driven by the `hw_emit_node` handler when a display-class node is
-    /// published into the live tree: hotplugging a display creates its seat
-    /// with no reboot. Idempotent — a node that already has a live seat
-    /// keeps it (and its id) rather than minting a duplicate. The new seat
-    /// starts unowned with no text console attached (its text sink fails
-    /// closed until a desktop acquires it), and its id is minted from the
-    /// never-reused counter.
-    pub fn attach_display(&self, node_id: u32) -> u64 {
+    /// # Errors
+    ///
+    /// [`Errno::OutOfMemory`] when the heap refuses either; nothing is held.
+    pub fn reserve_display(&self) -> Result<SeatReservation<'_>, Errno> {
+        // Built before the lock, so the hold copies no slot, and a refused
+        // one is freed after the guard.
+        let slot = SeatSlot::hotplug().ok_or(Errno::OutOfMemory)?;
         let mut hotplug = self.hotplug.lock();
-        if let Some(existing) = hotplug.iter().find(|seat| seat.node_id == node_id) {
-            return existing.seat_id;
-        }
-        let seat_id = self.next_seat_id.fetch_add(1, Ordering::Relaxed);
-        hotplug.push(HotplugSeat {
-            seat_id,
-            node_id,
-            slot: Arc::new(SeatSlot::new(&NULL_CONSOLE_INPUT)),
-        });
-        seat_id
+        let reserved = hotplug.reserved + 1;
+        hotplug
+            .seats
+            .try_reserve(reserved)
+            .map_err(|_| Errno::OutOfMemory)?;
+        hotplug.reserved = reserved;
+        Ok(SeatReservation {
+            registry: self,
+            slot,
+        })
     }
 
     /// Destroy the seat created for the display-class node `node_id`,
@@ -1127,8 +1190,11 @@ impl SeatRegistry {
     pub fn detach_display(&self, node_id: u32) -> Option<(u64, Option<SeatOwner>)> {
         let seat = {
             let mut hotplug = self.hotplug.lock();
-            let index = hotplug.iter().position(|seat| seat.node_id == node_id)?;
-            hotplug.remove(index)
+            let index = hotplug
+                .seats
+                .iter()
+                .position(|seat| seat.node_id == node_id)?;
+            hotplug.seats.remove(index)
         };
         let owner = seat.slot.state.lock().owner();
         // A destroyed seat is a `SeatInput` readiness edge for its (former)
@@ -1264,7 +1330,7 @@ impl SeatRegistry {
         reclaim(&self.primary, SEAT_PRIMARY);
         {
             let hotplug = self.hotplug.lock();
-            for seat in hotplug.iter() {
+            for seat in &hotplug.seats {
                 reclaim(&seat.slot, seat.seat_id);
             }
         }
@@ -1322,6 +1388,7 @@ impl SeatRegistry {
         }
         self.hotplug
             .lock()
+            .seats
             .iter()
             .any(|seat| seat.slot.state.lock().access(owner).is_ok())
     }
@@ -1591,6 +1658,13 @@ mod tests {
     use crate::test_sink::TestSink;
     use alloc::boxed::Box;
     use tairix_abi::input::{KeyValue, Modifiers, NamedKeyCode, PhysicalKey};
+
+    /// The seat for display node `node`, through a reservation the heap grants.
+    fn attach(seat: &SeatRegistry, node: u32) -> u64 {
+        seat.reserve_display()
+            .expect("the seat is reserved")
+            .attach(node)
+    }
 
     impl SeatRegistry {
         /// One `kind` record off seat `seat_id` for `owner`: its length, or
@@ -2059,7 +2133,7 @@ mod tests {
     #[test]
     fn a_hotplug_seats_lease_leaves_the_boot_console_alone() {
         let (seat, console) = registry_with_surface();
-        let second = seat.attach_display(42);
+        let second = attach(&seat, 42);
         assert_ne!(second, SEAT_PRIMARY);
 
         seat.acquire(second, WM).expect("second head acquired");
@@ -2136,7 +2210,7 @@ mod tests {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
         assert_eq!(seat.owner(SEAT_PRIMARY), None);
         // The inventory holds exactly the boot seat.
-        let page = seat.records(0, 8);
+        let page = seat.records(0, 8).expect("a page");
         assert_eq!(page.len(), SeatRecord::WIRE_LEN);
         let record = SeatRecord::from_bytes(&page).expect("record decodes");
         assert_eq!(record.seat_id, SEAT_PRIMARY);
@@ -2977,16 +3051,91 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_reservation_holds_nothing() {
+        let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
+        let made = crate::test_alloc::past_each_refusal(&Err(Errno::OutOfMemory), || {
+            seat.reserve_display()
+                .map(|reservation| reservation.attach(5))
+        });
+        assert_eq!(made, Ok(1), "no refused reservation spent an id");
+        assert_eq!(seat.hotplug.lock().reserved, 0, "nor kept any room");
+        assert_eq!(
+            seat.records(0, 8).expect("a page").len(),
+            2 * SeatRecord::WIRE_LEN
+        );
+    }
+
+    #[test]
+    fn every_reservation_keeps_room_so_no_attach_allocates() {
+        let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
+        // More than a fresh vector's first allocation holds.
+        let reservations: alloc::vec::Vec<_> = (0..9)
+            .map(|_| seat.reserve_display().expect("the seat is reserved"))
+            .collect();
+        {
+            let hotplug = seat.hotplug.lock();
+            assert!(hotplug.seats.capacity() - hotplug.seats.len() >= hotplug.reserved);
+        }
+        let mut attached = [0; 9];
+        crate::test_alloc::refuse_allocations_on_current_thread(true);
+        for ((id, node), reservation) in attached.iter_mut().zip(10..).zip(reservations) {
+            *id = reservation.attach(node);
+        }
+        crate::test_alloc::refuse_allocations_on_current_thread(false);
+        assert_eq!(attached, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(seat.hotplug.lock().reserved, 0);
+    }
+
+    #[test]
+    fn a_seat_page_the_heap_refuses_is_answered() {
+        let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
+        let page =
+            crate::test_alloc::past_each_refusal(&Err(Errno::OutOfMemory), || seat.records(0, 8));
+        assert_eq!(page.map(|bytes| bytes.len()), Ok(SeatRecord::WIRE_LEN));
+    }
+
+    #[test]
+    fn an_unattached_reservation_returns_its_room() {
+        let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
+        let first = attach(&seat, 5);
+        drop(seat.reserve_display().expect("the seat is reserved"));
+        assert_eq!(attach(&seat, 5), first, "a node keeps the seat it has");
+        assert_eq!(seat.hotplug.lock().reserved, 0);
+        assert_eq!(
+            seat.records(0, 8).expect("a page").len(),
+            2 * SeatRecord::WIRE_LEN
+        );
+    }
+
+    /// A slot is built on the heap, so a stack smaller than one still makes a
+    /// seat; staging it there overflows the thread and aborts the run.
+    #[test]
+    fn a_seat_is_made_on_a_stack_smaller_than_its_slot() {
+        let seat: &'static SeatRegistry =
+            crate::forever(Box::new(SeatRegistry::new(&NULL_CONSOLE_INPUT)));
+        let made = std::thread::Builder::new()
+            .stack_size(HOTPLUG_SLOT_BYTES)
+            .spawn(move || {
+                seat.reserve_display()
+                    .map(|reservation| reservation.attach(5))
+            })
+            .expect("the thread starts")
+            .join()
+            .expect("the thread returns");
+        assert_eq!(made, Ok(1));
+    }
+
+    #[test]
     fn attaching_displays_mints_new_independent_seats_idempotently() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        let first = seat.attach_display(5);
-        let second = seat.attach_display(9);
+        let first = attach(&seat, 5);
+        let second = attach(&seat, 9);
         assert_eq!(first, 1, "ids are minted past the boot seat");
         assert_eq!(second, 2, "ids are monotonic");
         // A re-publish of the same node keeps its seat, never a duplicate.
-        assert_eq!(seat.attach_display(5), first);
+        assert_eq!(attach(&seat, 5), first);
         // The inventory pages all three, boot seat first.
-        let page = seat.records(0, 8);
+        let page = seat.records(0, 8).expect("a page");
         assert_eq!(page.len(), 3 * SeatRecord::WIRE_LEN);
         let ids: alloc::vec::Vec<u64> = page
             .chunks(SeatRecord::WIRE_LEN)
@@ -3002,23 +3151,26 @@ mod tests {
     #[test]
     fn records_page_by_whole_record_offset() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        let first = seat.attach_display(5);
+        let first = attach(&seat, 5);
         // A window smaller than the set returns whole leading records; an
         // offset addresses the tail; past-the-end is the empty terminator.
-        assert_eq!(seat.records(0, 1).len(), SeatRecord::WIRE_LEN);
-        let tail = seat.records(1, 8);
+        assert_eq!(
+            seat.records(0, 1).expect("a page").len(),
+            SeatRecord::WIRE_LEN
+        );
+        let tail = seat.records(1, 8).expect("a page");
         assert_eq!(tail.len(), SeatRecord::WIRE_LEN);
         let record = SeatRecord::from_bytes(&tail).expect("record decodes");
         assert_eq!(record.seat_id, first);
-        assert!(seat.records(2, 8).is_empty());
-        assert!(seat.records(0, 0).is_empty());
-        assert!(seat.records(u64::MAX, 8).is_empty());
+        assert!(seat.records(2, 8).expect("a page").is_empty());
+        assert!(seat.records(0, 0).expect("a page").is_empty());
+        assert!(seat.records(u64::MAX, 8).expect("a page").is_empty());
     }
 
     #[test]
     fn two_seats_route_input_to_their_own_owners_independently() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        let second = seat.attach_display(5);
+        let second = attach(&seat, 5);
         seat.acquire(SEAT_PRIMARY, WM)
             .expect("boot seat is acquirable");
         seat.acquire(second, INTRUDER)
@@ -3051,7 +3203,7 @@ mod tests {
     #[test]
     fn revoking_one_seat_leaves_the_other_held() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        let second = seat.attach_display(5);
+        let second = attach(&seat, 5);
         seat.acquire(SEAT_PRIMARY, WM)
             .expect("boot seat is acquirable");
         seat.acquire(second, INTRUDER)
@@ -3071,7 +3223,7 @@ mod tests {
     #[test]
     fn detaching_a_display_destroys_its_seat() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        let second = seat.attach_display(5);
+        let second = attach(&seat, 5);
         let lease = seat
             .acquire(second, WM)
             .expect("hotplug seat is acquirable");
@@ -3091,18 +3243,21 @@ mod tests {
         );
         // The inventory shrinks back to the boot seat; a second detach of
         // the vanished node reports nothing to destroy.
-        assert_eq!(seat.records(0, 8).len(), SeatRecord::WIRE_LEN);
+        assert_eq!(
+            seat.records(0, 8).expect("a page").len(),
+            SeatRecord::WIRE_LEN
+        );
         assert_eq!(seat.detach_display(5), None);
     }
 
     #[test]
     fn seat_ids_are_never_reused_after_a_destroy() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        let first = seat.attach_display(5);
+        let first = attach(&seat, 5);
         assert_eq!(seat.detach_display(5), Some((first, None)));
         // A later display — even the same node replugged — mints a fresh
         // id, so a stale lease or record can never alias the new seat.
-        let replugged = seat.attach_display(5);
+        let replugged = attach(&seat, 5);
         assert!(replugged > first);
     }
 

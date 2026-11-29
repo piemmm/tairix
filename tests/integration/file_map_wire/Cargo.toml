@@ -1,0 +1,19 @@
+[package]
+name = "tairix-test-file-map-wire"
+description = "What the file-mapping vertical's kernel serves and its program probes: the fixture file's path, geometry and content, and the roles of the one program image, so the filesystem double, the probes and the registry cannot disagree. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+tairix-test-roles = { path = "../roles", version = "=0.0.0" }

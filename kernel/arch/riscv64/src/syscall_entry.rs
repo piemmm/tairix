@@ -12,11 +12,8 @@
 //!   syscall number (`a7`) out of the saved [`crate::trap::TrapFrame`]
 //!   into the architecture-neutral `tairix_abi` `[u64; SYSCALL_MAX_ARGS]`
 //!   layout — the same layout `kernel/arch/x86_64` builds (one ABI, no duplication).
-//! * The dispatch callback the trap path forwards each `ecall` to,
-//!   mirroring the [`crate::preempt`] timer-callback design. The
-//!   architecture-neutral validation / capability / audit dispatcher
-//!   lives in `kernel/syscall` and is installed by the downstream boot
-//!   binary; the arch port never re-implements it.
+//! * Forwarding each `ecall` to the dispatch callback the boot binary
+//!   publishes through [`tairix_arch_api::syscall`].
 //!
 //! # Calling convention
 //!
@@ -29,16 +26,14 @@
 //!
 //! # Host testability
 //!
-//! The `scause` decode, the argument packing, the callback storage, and
-//! [`dispatch_ecall`] all build and are unit-tested on the host
-//! (`dispatch_ecall` takes a `&mut TrapFrame`, which is host-
-//! constructible). The `sepc` advance and `sret` live in the
-//! freestanding trap handler.
+//! The `scause` decode, the argument packing and the forward all build and
+//! are unit-tested on the host ([`TrapFrame`] is host-constructible). The
+//! `sepc` advance and `sret` live in the freestanding trap handler.
 
 use tairix_abi::SYSCALL_MAX_ARGS;
+use tairix_arch_api::syscall::{dispatch_callback, SyscallDispatchFn};
 
 use crate::trap::{TrapFrame, SCAUSE_INTERRUPT_BIT};
-use tairix_sync::FnCell;
 
 /// `scause` cause code for an Environment call from U-mode (privileged
 /// spec table 4.2) — the user-space syscall path.
@@ -76,55 +71,21 @@ pub const fn pack_raw_args(
     [a0, a1, a2, a3, a4, a5]
 }
 
-/// Signature of the Rust callback the ecall path forwards each syscall
-/// to. `number` is the user's `a7`; `args_ptr` points at a
-/// `[u64; SYSCALL_MAX_ARGS]` the handler built on its stack. The return
-/// value is written back into the trap frame's `a0`. Identical to the
-/// x86_64 `SyscallDispatchFn` so the binary installs one shim shape.
-pub type SyscallDispatchFn =
-    extern "C" fn(number: u64, args_ptr: *const [u64; SYSCALL_MAX_ARGS]) -> u64;
-
-/// The dispatch callback, empty until the binary installs it.
-static SYSCALL_DISPATCH_CALLBACK: FnCell<SyscallDispatchFn> = FnCell::empty();
-
-/// Install the per-binary dispatch callback. Called once during boot,
-/// before user space is entered. Storing a `fn` (not a closure) keeps
-/// it safe to invoke from trap context.
-pub fn set_dispatch_callback(cb: SyscallDispatchFn) {
-    SYSCALL_DISPATCH_CALLBACK.install(cb);
-}
-
-/// Read back the installed dispatch callback, if any. Test/diagnostic.
-#[must_use]
-pub fn dispatch_callback() -> Option<SyscallDispatchFn> {
-    SYSCALL_DISPATCH_CALLBACK.load()
-}
-
-#[cfg(test)]
-fn clear_dispatch_for_tests() {
-    SYSCALL_DISPATCH_CALLBACK.clear();
-}
-
-/// Dispatch an `ecall` captured in `frame` to the installed callback.
-///
-/// Reads the syscall number from `frame.a7` and the arguments from
-/// `a0`–`a5`, forwards them to the dispatch callback, and writes the
-/// result back into `frame.a0`. Returns `false` (and leaves `frame`
-/// untouched) when no callback is installed — the freestanding trap
-/// handler treats that as a fail-closed condition,
-/// exactly as the x86_64 trampoline does.
-///
-/// `sepc` is **not** advanced here: that is a CSR operation owned by the
-/// freestanding handler, which calls this function and then steps
-/// `sepc` past the `ecall` on success.
+/// Dispatch the `ecall` captured in `frame` to the installed callback, its
+/// answer written into `a0`: `false`, with `frame` untouched, where none is
+/// installed, which the trap handler fails closed on. `sepc` is the
+/// handler's to advance.
 #[must_use]
 pub fn dispatch_ecall(frame: &mut TrapFrame) -> bool {
-    let Some(cb) = dispatch_callback() else {
+    forward(dispatch_callback(), frame)
+}
+
+fn forward(callback: Option<SyscallDispatchFn>, frame: &mut TrapFrame) -> bool {
+    let Some(callback) = callback else {
         return false;
     };
     let args = pack_raw_args(frame.a0, frame.a1, frame.a2, frame.a3, frame.a4, frame.a5);
-    let ret = cb(frame.a7, &raw const args);
-    frame.a0 = ret;
+    frame.a0 = callback(frame.a7, &raw const args);
     true
 }
 

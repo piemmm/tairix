@@ -18,7 +18,7 @@
 //! the `image_drivers` pipeline with the signed `virtio_kbd` bundle at the
 //! `/System`-volume-relative `Drivers/input/virtio_kbd/Run` (cross-compiled
 //! for riscv64), as a virtio-blk-mmio device **plus** a `virtio-keyboard-
-//! device`, and boots `boot_riscv64::boot` verbatim. The production path then:
+//! device`, and boots `riscv64::boot::boot` verbatim. The production path then:
 //!
 //! 1. **Discovers** the virtio-block root *and* the virtio-input node
 //!    (bootstrap-floor virtio-MMIO enumeration). The input node carries its

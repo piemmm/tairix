@@ -14,9 +14,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-/// Bare name of the application the elevated launch starts — the bundle is
-/// `<system application store>/<name>.app`, composed from the shared
-/// `lib/abi` spellings on both sides rather than written out here.
+/// Bare name of the component the elevated launch starts: the bundle
+/// `<system component store>/<name>.app`, composed from the shared `lib/abi`
+/// spellings on both sides.
 pub const DATETIME_APP_NAME: &str = "datetime";
 
 /// Number of windows the elevated application opens once the vertical's

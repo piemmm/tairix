@@ -170,15 +170,11 @@ verticals reach it through the HAL rather than copying the sequence
 no host conformance vertical — the `UserEntry` value is host-tested and
 the QEMU round-trips are the proof.
 
-Each port is exercised by a ring-3/EL0/U-mode QEMU round-trip: the
-riscv64/aarch64 CC2 syscall round-trips already drive the HAL primitive,
-and the x86_64 `iretq` path lands with its own ring-3 exercise
-(`tests/integration/enter_user_qemu_x86_64`) that boots the production
-kernel, builds a ring-3 address space (a USER-accessible, executable,
-non-writable alias of the `tairix_sys_cap_query` stub plus a USER read/write
-stack — W^X), `iretq`s to ring 3 through `UserMode::new().enter_user(...)`,
-and asserts the stub's real `syscall` traps back into the kernel with the
-expected `(number, args)`.
+Each port is exercised by every program the user chassis
+(`tests/integration/user_chassis`) runs: the production spawn enters user
+mode through the HAL primitive, and the C-ABI vertical's watch requires the
+`tairix_sys_cap_query` stub's real trap to arrive with exactly its
+`(number, args)`.
 
 ## What is not yet enforced here
 

@@ -5,10 +5,10 @@
 //! The register file is task state the kernel must switch per task, or two
 //! tasks share one physical file — each reading whatever the last one left in
 //! it, which is disclosure as much as corruption
-//! (`plans/OPEN-DEFECTS.md` D37/D359). The consuming vertical
-//! (`fp_isolation_qemu_<arch>`) runs two copies of this program with different
-//! seeds interleaved on one CPU; it passes only if neither sees the other's
-//! values.
+//! (`plans/OPEN-DEFECTS.md` D37/D359). The floating-point vertical
+//! (`tests/integration/fp_vertical`) runs two copies of this program with
+//! different seeds interleaved on one CPU; it passes only if neither sees the
+//! other's values.
 //!
 //! Each arch's load, trap and read-back is **one** asm block on purpose. Half
 //! the vector registers are caller-saved, so a Rust call between them would let
@@ -27,6 +27,9 @@
 #[cfg(fp_probe)]
 mod program {
     use tairix_abi::SyscallNumber;
+    #[cfg(fp_probe_riscv64)]
+    use tairix_test_fp_wire::ILLEGAL_SEED;
+    use tairix_test_fp_wire::ROUNDS;
 
     /// Doublewords the probe holds across a trap: one per vector/FP register,
     /// plus the control word and, on x86_64, the x87 stack.
@@ -49,56 +52,6 @@ mod program {
     /// Exit code for an illegal instruction the task survived.
     #[cfg(fp_probe_riscv64)]
     const EXIT_ILLEGAL_SURVIVED: i32 = 74;
-
-    /// The seed that runs an illegal instruction ahead of any floating point.
-    /// riscv64 retries a task's first illegal instruction with a zeroed file,
-    /// never reading it, so a genuinely illegal one must still end the task.
-    #[cfg(fp_probe_riscv64)]
-    const ILLEGAL_SEED: u8 = b'!';
-
-    /// Rounds of fill-trap-verify when the consuming build pinned no count.
-    /// More than one so a port that happened to preserve the file across the
-    /// *first* trap still fails.
-    const DEFAULT_ROUNDS: u32 = 4;
-
-    /// The round count, read from the `TAIRIX_FP_ROUNDS` environment variable
-    /// the consuming vertical's build script sets. That script emits the same
-    /// number as a Rust constant for its kernel side, so it is the single
-    /// source of truth for the yield count the vertical asserts against.
-    const fn rounds() -> u32 {
-        match option_env!("TAIRIX_FP_ROUNDS") {
-            Some(text) => parse_u32(text.as_bytes()),
-            None => DEFAULT_ROUNDS,
-        }
-    }
-
-    /// Parse `bytes` as a non-negative decimal integer at compile time,
-    /// falling back to [`DEFAULT_ROUNDS`]. `const` and panic-free.
-    const fn parse_u32(bytes: &[u8]) -> u32 {
-        let mut acc: u32 = 0;
-        let mut index = 0usize;
-        let mut seen = false;
-        while index < bytes.len() {
-            let byte = bytes[index];
-            if byte < b'0' || byte > b'9' {
-                return DEFAULT_ROUNDS;
-            }
-            acc = match acc.checked_mul(10) {
-                Some(scaled) => match scaled.checked_add((byte - b'0') as u32) {
-                    Some(next) => next,
-                    None => return DEFAULT_ROUNDS,
-                },
-                None => return DEFAULT_ROUNDS,
-            };
-            seen = true;
-            index += 1;
-        }
-        if seen {
-            acc
-        } else {
-            DEFAULT_ROUNDS
-        }
-    }
 
     /// The value slot `index` carries for this task in `round`.
     ///
@@ -127,10 +80,12 @@ mod program {
         // must not run under and must hand back intact.
         mxcsr[0] = 0x1F80 & !(1 << 7) | (0b11 << 13);
         let number = u64::from(SyscallNumber::YIELD.as_u16());
+        let default_mxcsr = [0x1F80_u32];
         // SAFETY: `write`/`read` are `SLOTS`-doubleword buffers the caller owns.
-        // `syscall` is the `abi-v1` trap; `yield` is unprivileged and resumes
-        // at the next instruction. Every `xmm`, the x87 stack and `MXCSR` are
-        // declared clobbered, so the block owns the whole file across the trap.
+        // `syscall` is the `abi-v1` trap; `yield` is unprivileged, takes every
+        // argument register zero, and resumes at the next instruction. Every
+        // `xmm` and the x87 stack are declared clobbered, so the block owns the
+        // whole file across the trap, and `MXCSR` leaves it at its default.
         // The x87 loads run after `finit` gives a known stack; `fldl` pushes,
         // so st0..st7 are loaded in reverse to land the array in order.
         unsafe {
@@ -163,6 +118,7 @@ mod program {
                 "ldmxcsr [{mx}]",
                 "syscall",
                 "stmxcsr [{mx}]",
+                "ldmxcsr [{dmx}]",
                 "movsd qword ptr [{r} + 0], xmm0",
                 "movsd qword ptr [{r} + 8], xmm1",
                 "movsd qword ptr [{r} + 16], xmm2",
@@ -190,12 +146,17 @@ mod program {
                 w = in(reg) write.as_ptr(),
                 r = in(reg) read.as_mut_ptr(),
                 mx = in(reg) mxcsr.as_ptr(),
+                dmx = in(reg) default_mxcsr.as_ptr(),
                 inout("rax") number => _,
+                inout("rdi") 0_u64 => _, inout("rsi") 0_u64 => _, inout("rdx") 0_u64 => _,
+                inout("r10") 0_u64 => _, inout("r8") 0_u64 => _, inout("r9") 0_u64 => _,
                 out("rcx") _, out("r11") _,
                 out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
                 out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _,
                 out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
                 out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+                out("st(0)") _, out("st(1)") _, out("st(2)") _, out("st(3)") _,
+                out("st(4)") _, out("st(5)") _, out("st(6)") _, out("st(7)") _,
                 options(nostack),
             );
         }
@@ -221,9 +182,10 @@ mod program {
     fn hold_across_trap(write: &[u64; SLOTS], read: &mut [u64; SLOTS]) {
         let number = u64::from(SyscallNumber::YIELD.as_u16());
         // SAFETY: `write`/`read` are `SLOTS`-doubleword buffers the caller
-        // owns. `svc #0` is the `abi-v1` trap; `yield` resumes at the next
-        // instruction. Every `q` register and `FPCR`/`FPSR` are declared
-        // clobbered.
+        // owns. `svc #0` is the `abi-v1` trap; `yield` takes every argument
+        // register zero and resumes at the next instruction. Every `d`
+        // register is declared clobbered, and `FPCR` leaves the block at its
+        // default.
         unsafe {
             core::arch::asm!(
                 "ldp d0, d1, [{w}, #0]",
@@ -247,6 +209,7 @@ mod program {
                 "svc #0",
                 "mrs {t}, fpcr",
                 "str {t}, [{r}, #256]",
+                "msr fpcr, xzr",
                 "stp d0, d1, [{r}, #0]",
                 "stp d2, d3, [{r}, #16]",
                 "stp d4, d5, [{r}, #32]",
@@ -267,7 +230,8 @@ mod program {
                 r = in(reg) read.as_mut_ptr(),
                 t = out(reg) _,
                 in("x8") number,
-                out("x0") _,
+                inout("x0") 0_u64 => _, inout("x1") 0_u64 => _, inout("x2") 0_u64 => _,
+                inout("x3") 0_u64 => _, inout("x4") 0_u64 => _, inout("x5") 0_u64 => _,
                 out("d0") _, out("d1") _, out("d2") _, out("d3") _, out("d4") _, out("d5") _,
                 out("d6") _, out("d7") _, out("d8") _, out("d9") _, out("d10") _, out("d11") _,
                 out("d12") _, out("d13") _, out("d14") _, out("d15") _, out("d16") _, out("d17") _,
@@ -293,8 +257,9 @@ mod program {
     fn hold_across_trap(write: &[u64; SLOTS], read: &mut [u64; SLOTS]) {
         let number = u64::from(SyscallNumber::YIELD.as_u16());
         // SAFETY: both operands are `SLOTS`-doubleword buffers the caller owns.
-        // `ecall` is the `abi-v1` trap; `yield` resumes at the next
-        // instruction. `f0`–`f31` are declared clobbered.
+        // `ecall` is the `abi-v1` trap; `yield` takes every argument register
+        // zero and resumes at the next instruction. `f0`–`f31` are declared
+        // clobbered, and `fcsr` leaves the block at its default.
         unsafe {
             core::arch::asm!(
                 "fld f0, 0({w})", "fld f1, 8({w})", "fld f2, 16({w})", "fld f3, 24({w})",
@@ -310,6 +275,7 @@ mod program {
                 "ecall",
                 "frcsr {t}",
                 "sd {t}, 256({r})",
+                "fscsr zero",
                 "fsd f0, 0({r})", "fsd f1, 8({r})", "fsd f2, 16({r})", "fsd f3, 24({r})",
                 "fsd f4, 32({r})", "fsd f5, 40({r})", "fsd f6, 48({r})", "fsd f7, 56({r})",
                 "fsd f8, 64({r})", "fsd f9, 72({r})", "fsd f10, 80({r})", "fsd f11, 88({r})",
@@ -322,7 +288,8 @@ mod program {
                 r = in(reg) read.as_mut_ptr(),
                 t = out(reg) _,
                 in("a7") number,
-                out("a0") _,
+                inout("a0") 0_u64 => _, inout("a1") 0_u64 => _, inout("a2") 0_u64 => _,
+                inout("a3") 0_u64 => _, inout("a4") 0_u64 => _, inout("a5") 0_u64 => _,
                 out("f0") _, out("f1") _, out("f2") _, out("f3") _, out("f4") _, out("f5") _,
                 out("f6") _, out("f7") _, out("f8") _, out("f9") _, out("f10") _, out("f11") _,
                 out("f12") _, out("f13") _, out("f14") _, out("f15") _, out("f16") _, out("f17") _,
@@ -338,8 +305,7 @@ mod program {
     /// no accrued flags), so the pattern's slot 32 is replaced.
     #[cfg(fp_probe_riscv64)]
     fn normalise(write: &mut [u64; SLOTS]) {
-        // `frm` = round toward zero (bits 7:5 = 001... actually RTZ is 001);
-        // no accrued flags. `fcsr` is 8 bits, the rest reserved-zero.
+        // `frm` (bits 7:5) = 001, round toward zero; no accrued flags.
         write[32] = 0b001 << 5;
     }
 
@@ -362,7 +328,7 @@ mod program {
         }
         let seed = u64::from(seed);
 
-        for round in 0..u64::from(rounds()) {
+        for round in 0..u64::from(ROUNDS) {
             let mut write = [0u64; SLOTS];
             for (index, slot) in write.iter_mut().enumerate() {
                 *slot = pattern(seed, round, index);

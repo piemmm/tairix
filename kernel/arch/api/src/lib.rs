@@ -152,6 +152,7 @@ pub mod platform;
 pub mod quiesce;
 pub mod sidechannel;
 pub mod smp;
+pub mod syscall;
 pub mod tags;
 pub mod takeover;
 pub mod timer;

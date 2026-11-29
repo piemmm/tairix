@@ -251,7 +251,12 @@ state machine:
   for it, and the node's removal (`hw_remove_node`, including as a
   removed subtree descendant) destroys it — no reboot, no parallel
   device list. Both topology changes are audited with the seat and node
-  ids (`SEAT_CREATED` 4053, `SEAT_DESTROYED` 4054).
+  ids (`SEAT_CREATED` 4053, `SEAT_DESTROYED` 4054). The seat and its
+  room in the registry are reserved before the node is published, so a
+  heap refusal fails the publish with `OutOfMemory` and nothing is
+  published, and attaching the reserved seat cannot fail. The seat is
+  built straight into its allocation: its input rings run to kilobytes,
+  too many to stage on a kernel stack.
 - **Seat ids are minted monotonically and never reused**, so a stale
   lease, handle, or record can never alias a later seat — even the same
   display replugged mints a fresh id.

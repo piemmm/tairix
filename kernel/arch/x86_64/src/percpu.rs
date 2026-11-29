@@ -47,11 +47,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use crate::gdt::{self, PerCpuGdt};
 use crate::interrupts::Idt;
 
-/// Size of one IST stack in bytes. 16 KiB matches the BSP bootstrap
-/// stack in `boot.s` and the per-AP stacks in
-/// `scheduler_stress_qemu/src/kernel.rs::AP_STACKS` — keeping the
-/// constants equal lets a future audit of "stack budget at fault time"
-/// reason about one figure instead of three.
+/// Size of one IST stack in bytes: 16 KiB.
 pub const IST_STACK_BYTES: usize = 16 * 1024;
 
 /// IST index used for the `#DF` (Double Fault, vector 8) gate. SDM Vol
@@ -773,10 +769,6 @@ mod tests {
 
     #[test]
     fn ist_stack_bytes_matches_documentation() {
-        // The cross-crate agreement says 16 KiB. If this number ever
-        // changes, the corresponding constant in
-        // `scheduler_stress_qemu/src/kernel.rs::ApStack` must change
-        // in lock-step.
         assert_eq!(IST_STACK_BYTES, 16 * 1024);
     }
 

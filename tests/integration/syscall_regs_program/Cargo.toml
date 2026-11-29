@@ -1,0 +1,23 @@
+[package]
+name = "tairix-test-syscall-regs"
+description = "The syscall-register vertical's (tests/integration/syscall_regs_vertical) probe: sentinels in the argument and callee-saved registers across one syscall, each required back whole with the answer in the result register, on every port. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tairix-test-syscall-regs"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "none")'.dependencies]
+tairix-rt = { path = "../../../lib/rt", version = "=0.0.0" }
+tairix-test-syscall-regs-wire = { path = "../syscall_regs_wire", version = "=0.0.0" }
+
+[build-dependencies]
+tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

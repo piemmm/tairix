@@ -25,11 +25,11 @@
 //!   "the map has real data drawn, not an empty first frame" signal — the
 //!   window on screen wearing the title it takes once its first read lands
 //!   (`WINDOW_RETITLED`).
-//! - The **guest** kernel's audit sink sees kernel audit records only, so it
+//! - The **guest** judges the kernel's audit stream, which no process writes, so it
 //!   gates on those: the bundle a load names, the window channel's create
 //!   reply, and the map's own clean exit — the user's *Quit*, the last gesture
 //!   the host injects, and the only one it injects after reading the dump. What
-//!   the map itself emits reaches the kernel's diagnostic sink alone, so the
+//!   the map itself emits reaches the log stream alone, so the
 //!   probe's finished record is latched there.
 //!
 //! Neither side infers the other's facts, and neither counts a cumulative

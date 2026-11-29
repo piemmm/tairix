@@ -19,7 +19,7 @@
 //! `tairix_desktop_session::WINDOW_SHOWN_MESSAGE` is what says "the window is
 //! there to right-click" and `MENU_SHOWN_MESSAGE` is what says "the plate is
 //! there to photograph and click": the host reads them off the serial
-//! transcript, and the guest's gate off its diagnostic sink, where the kernel
+//! transcript, and the guest's gate off the log stream, where the kernel
 //! delivers what userland emits. The load a bundle names is the kernel's own
 //! audit record.
 

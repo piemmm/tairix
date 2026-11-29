@@ -220,7 +220,7 @@ fn serve<F: ServedFilesystem>(
             &[step("the call buffers could not be allocated")],
         );
     };
-    let timed_out = -i64::from(Errno::TimedOut.as_i32());
+    let timed_out = Errno::TimedOut.to_syscall();
     loop {
         let now = tairix_rt::clock_get();
         if reports.take_due(now) {

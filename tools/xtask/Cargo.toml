@@ -96,6 +96,10 @@ tairix-qemu = { path = "../qemu", version = "=0.0.0" }
 # The fixtures the runner plants for a guest to check are defined once,
 # beside what the guests' witnesses read.
 tairix-itest-witness = { path = "../../tests/integration/witness", version = "=0.0.0" }
+# The D146 fatal-fault verticals' targets and the records they must end on.
+tairix-test-fatal-wire = { path = "../../tests/integration/fatal_wire", version = "=0.0.0" }
+tairix-test-kernel-arch-boot-wire = { path = "../../tests/integration/kernel_arch_boot_wire", version = "=0.0.0" }
+tairix-test-board-wire = { path = "../../tests/integration/board_wire", version = "=0.0.0" }
 # The fatal-fault verticals name the record a fatal report ends with through
 # its one definition rather than restating it.
 tairix-arch-api = { path = "../../kernel/arch/api", version = "=0.0.0" }

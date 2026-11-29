@@ -44,8 +44,8 @@ use tairix_kernel_core::{
     build_identity_table, load_groups_db, load_users_db_source, read_bootstrap_file,
     read_image_system_config, BoundedReadError, ConsoleRead, ConsoleWrite, DriverLock,
     GroupsLoadError, HeldUsersDbSource, ImageConfig, LateGroupsDb, LateIdentity, LateUsersAdmin,
-    LateUsersDb, UserAdminEngine, UsersDbSource, UsersLoadError, VfsError, GROUPS_DB,
-    SYSTEM_CONFIG, USERS_DB,
+    LateUsersDb, UserAdminEngine, UsersAdminAlreadyInstalled, UsersDbSource, UsersLoadError,
+    VfsError, GROUPS_DB, SYSTEM_CONFIG, USERS_DB,
 };
 use tairix_kernel_sec::{GroupId, IdentityTable};
 use tairix_log::{log, Event, EventId, Field, Level, Sink};
@@ -788,6 +788,10 @@ const ROOT_UNLOCK_RETRY: EventId = EventId(4137);
 /// The `cause` field names which check refused, secret-free.
 const ROOT_UNLOCK_GAVE_UP: EventId = EventId(4138);
 
+/// Audit event: the heap could not hold account administration's backing, so
+/// `users_admin` stays closed; the users database is installed regardless.
+const ROOT_UNLOCK_ADMIN_UNAVAILABLE: EventId = EventId(4271);
+
 /// The single source of the encrypted-root filesystem's operator-facing
 /// label. Both the unlock prompt and the post-unlock line are built from
 /// this one token, so renaming the filesystem cannot leave the two
@@ -1059,24 +1063,11 @@ pub(crate) fn finish_install(
         install.storage_gid.install(GroupId(group.gid().0));
     }
     install.groups.publish(groups_text.into_bytes());
-    // With both live cells installed, build and publish the
-    // `CAP_USER_ADMIN` engine over the same verified state
-    // (`plans/CAPABILITY_USE.md` CU4). Fail-soft: a boot path that wires
-    // no admin targets, or a volume that yielded no admin window, leaves
-    // `users_admin` failing closed — never a partial engine.
+    // Fail-soft: a boot path that wires no admin targets, or a volume that
+    // yielded no admin window, leaves `users_admin` failing closed — never a
+    // partial engine.
     if let (Some(admin), Some(fs)) = (&install.admin, admin_fs) {
-        let backing: &'static RootAdminBacking<Box<dyn KernelFs>> =
-            alloc::boxed::Box::leak(alloc::boxed::Box::new(RootAdminBacking::new(fs)));
-        let engine = UserAdminEngine::new(
-            users_db,
-            groups_db,
-            admin.users,
-            admin.identity,
-            admin.groups,
-            backing,
-            admin.audit,
-        );
-        if admin.cell.install(engine).is_err() {
+        if install_admin(admin, fs, users_db, groups_db, audit).is_err() {
             gave_up(audit, "users_admin_already_installed");
             return UnlockOutcome::GaveUp;
         }
@@ -1091,6 +1082,44 @@ pub(crate) fn finish_install(
         },
     );
     UnlockOutcome::Installed
+}
+
+/// Build the `CAP_USER_ADMIN` engine over the verified databases and publish
+/// it (`plans/CAPABILITY_USE.md` CU4).
+///
+/// A heap that cannot hold the engine's backing leaves `users_admin` failing
+/// closed and records why; the users database already installed stays.
+fn install_admin(
+    admin: &AdminInstall,
+    fs: Arc<DriverLock<Box<dyn KernelFs>>>,
+    users_db: UsersDb,
+    groups_db: GroupsDb,
+    audit: &dyn Sink,
+) -> Result<(), UsersAdminAlreadyInstalled> {
+    let Ok(backing) = Box::try_new(RootAdminBacking::new(fs)) else {
+        log(
+            audit,
+            &Event {
+                level: Level::Error,
+                id: ROOT_UNLOCK_ADMIN_UNAVAILABLE,
+                message:
+                    "root-unlock: no memory for account administration; users_admin stays closed",
+                fields: &[],
+            },
+        );
+        return Ok(());
+    };
+    let backing: &'static RootAdminBacking<Box<dyn KernelFs>> =
+        tairix_kernel_core::forever(backing);
+    admin.cell.install(UserAdminEngine::new(
+        users_db,
+        groups_db,
+        admin.users,
+        admin.identity,
+        admin.groups,
+        backing,
+        admin.audit,
+    ))
 }
 
 /// A `lib/supervisor` [`Report`](SupReport) backed by the primary console's
@@ -2663,6 +2692,68 @@ mod tests {
         cell.install(table)
             .expect("a fresh cell accepts the boot table");
         cell
+    }
+
+    /// The one registered driver account administration shares, as the boot
+    /// path's writable view hands it over.
+    fn admin_fs() -> Arc<DriverLock<Box<dyn KernelFs>>> {
+        let driver: Box<dyn KernelFs> =
+            Box::new(tairix_kernel_core::fs::wrapper_conformance::fixture());
+        Arc::new(DriverLock::new(
+            driver,
+            Arc::new(tairix_kernel_core::fs::VolumeNodes::new(1)),
+        ))
+    }
+
+    /// Fresh account-administration targets, kept for the test's life as the
+    /// boot path keeps its own.
+    fn admin_targets() -> AdminInstall {
+        AdminInstall {
+            cell: tairix_kernel_core::forever(Box::new(LateUsersAdmin::new())),
+            users: tairix_kernel_core::forever(Box::new(LateUsersDb::new())),
+            identity: tairix_kernel_core::forever(Box::new(boot_identity())),
+            groups: tairix_kernel_core::forever(Box::new(LateGroupsDb::new())),
+            audit: &crate::test_support::NullSink,
+        }
+    }
+
+    /// The plaintext fixture's verified databases, as an unlock hands them on.
+    fn unlocked_databases() -> (UsersDb, GroupsDb) {
+        let unlocked = mount_disk(&mut plaintext_disk(), b"", &RecordingSink::new())
+            .expect("the plaintext root mounts");
+        (unlocked.users_db, unlocked.groups_db)
+    }
+
+    #[test]
+    fn account_administration_is_published_over_the_unlocked_databases() {
+        let admin = admin_targets();
+        let (users, groups) = unlocked_databases();
+        let sink = RecordingSink::new();
+
+        install_admin(&admin, admin_fs(), users, groups, &sink)
+            .expect("a fresh cell takes the engine");
+
+        assert!(admin.cell.is_installed());
+        assert!(sink.ids().is_empty(), "{:?}", sink.ids());
+    }
+
+    #[test]
+    fn a_heap_refusing_the_admin_backing_leaves_administration_closed_and_says_so() {
+        let admin = admin_targets();
+        let (users, groups) = unlocked_databases();
+        let fs = admin_fs();
+        // Room for the one record, so the sink's own push asks the heap for nothing.
+        let sink = RecordingSink {
+            ids: RefCell::new(Vec::with_capacity(1)),
+        };
+
+        let published = tairix_fuzzseed::meter::refusing_above(0, || {
+            install_admin(&admin, fs, users, groups, &sink)
+        });
+
+        assert!(published.is_ok(), "a refused backing is no logic error");
+        assert!(!admin.cell.is_installed(), "users_admin stays closed");
+        assert_eq!(sink.ids(), [ROOT_UNLOCK_ADMIN_UNAVAILABLE.0]);
     }
 
     #[test]

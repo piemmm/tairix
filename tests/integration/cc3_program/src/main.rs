@@ -1,22 +1,21 @@
 //! CCOMPAT stage CC3 fixture program: a minimal, separately-linked C-ABI
 //! program that proves the spawn round-trip end to end.
 //!
-//! The kernel-side test (`tests/integration/spawn_program_qemu_*`) builds this
-//! program into a fresh user address space with
-//! `tairix_kernel_mem::build_process_image` — passing an argument vector
-//! `["prog", "<N>"]` — and drops into user mode through the Arch HAL
-//! `tairix_arch_api::EnterUser` primitive. Control arrives at crt0's `_start`
+//! The C-ABI vertical (`tests/integration/c_abi_vertical`) spawns it through
+//! the production spawn with the argument vector `["cc3", "<N>"]`. Control
+//! arrives at crt0's `_start`
 //! (`tairix_crt0`), which marshals the kernel's startup vector into C
 //! `argc`/`argv`/`envp`, installs the stack canary, and calls the [`main`]
 //! below. `main` parses `argv[1]` as a decimal integer and returns it; crt0
 //! routes that return value through the `exit` syscall
-//! (`tairix_abi_sys::sys_exit`). The test asserts the kernel-observed `exit`
-//! code equals `N`, proving argv marshalling and program teardown across the
-//! whole curated *System runtime / C ABI* class.
+//! (`tairix_abi_sys::sys_exit`). The vertical requires the reaped status to
+//! be `N`, proving argv marshalling and program teardown across the whole
+//! curated *System runtime / C ABI* class.
 //!
-//! The program links **only** `tairix-crt0` and `tairix-abi-sys` — never an
-//! architecture crate — so its `_start` is crt0's program entry trampoline,
-//! not a kernel boot vector (the two would collide). It is built position-
+//! Its whole system interface is `tairix-crt0` and `tairix-abi-sys`, beside
+//! only `tairix-digits`' pure parsing; it links no architecture crate, so its
+//! `_start` is crt0's program entry trampoline, not a kernel boot vector (the
+//! two would collide). It is built position-
 //! independent and converted to an `rxe` blob by the consuming test's build
 //! script.
 
@@ -27,7 +26,7 @@
 // --- Freestanding C-ABI program -----------------------------------------
 #[cfg(freestanding)]
 mod program {
-    use core::ffi::{c_char, c_int};
+    use core::ffi::{c_char, c_int, CStr};
     use core::panic::PanicInfo;
 
     // The program's entry point is crt0's `_start` (`tairix_crt0`), but the
@@ -80,48 +79,11 @@ mod program {
             return EXIT_MISSING_ARG;
         }
         // SAFETY: `decimal_arg` is a NUL-terminated C string by crt0's
-        // contract.
-        match unsafe { parse_decimal(decimal_arg) } {
-            Some(value) => value,
-            None => EXIT_BAD_ARG,
-        }
-    }
-
-    /// Parse a NUL-terminated C string as a non-negative decimal integer,
-    /// returning `None` on an empty string, a non-digit byte, or overflow of
-    /// the `c_int` range. Panic-free.
-    ///
-    /// # Safety
-    ///
-    /// `s` must point at a NUL-terminated, readable C string.
-    unsafe fn parse_decimal(s: *const c_char) -> Option<c_int> {
-        // C's `char` signedness is target-dependent, so scan the string as
-        // the raw bytes it is rather than through `c_char`.
-        let bytes = s.cast::<u8>();
-        let mut acc: i32 = 0;
-        let mut seen = false;
-        let mut i = 0usize;
-        loop {
-            // SAFETY: the caller guarantees `s` is NUL-terminated, so the scan
-            // stops at or before the terminator; each read is in bounds, and a
-            // `u8` read of a `c_char` byte has the same layout and alignment.
-            let byte = unsafe { *bytes.add(i) };
-            if byte == 0 {
-                break;
-            }
-            if !byte.is_ascii_digit() {
-                return None;
-            }
-            let digit = i32::from(byte - b'0');
-            acc = acc.checked_mul(10)?.checked_add(digit)?;
-            seen = true;
-            i += 1;
-        }
-        if seen {
-            Some(acc)
-        } else {
-            None
-        }
+        // contract, which lives for the program's run.
+        let digits = unsafe { CStr::from_ptr(decimal_arg) }.to_bytes();
+        tairix_digits::decimal::parse(digits)
+            .and_then(|value| c_int::try_from(value).ok())
+            .unwrap_or(EXIT_BAD_ARG)
     }
 
     /// Panic handler: a hosted program has no unwinder, so a panic is an

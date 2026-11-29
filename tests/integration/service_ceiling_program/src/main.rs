@@ -1,8 +1,8 @@
 //! USERS `U4` service-ceiling fixture: a minimal, separately-linked
 //! pure-Rust EL0 program built once and driven in two argv-selected roles.
 //!
-//! The consuming vertical (`tests/integration/service_ceiling_qemu_aarch64`)
-//! registers this one `rxe` under role-selecting argument vectors
+//! The service-ceiling vertical (`tests/integration/service_ceiling_vertical`)
+//! registers this one `rxe` under each role's path and word
 //! (`tairix_rt::arg(1)`); the target service uid arrives through the
 //! vertical's registry argument vector (resolved from the compiled account
 //! set, `tairix_users::DEVMGR_UID`), so no account constant is ever
@@ -44,11 +44,12 @@
 #[cfg(freestanding)]
 mod program {
     use tairix_abi::{Errno, IntrospectDomain, SpawnAttach};
+    use tairix_digits::decimal::parse;
+    use tairix_test_service_ceiling_wire::Role;
 
-    /// Registry path of the `svc` role — the byte string the parent's
-    /// spawn names and the `svc` role's own refused re-spawn targets.
-    /// Both halves agree with the consuming vertical's registry row.
-    const SVC_PATH: &[u8] = b"/bin/sc-svc";
+    /// The `svc` role's path, which the parent's spawn names and the role's
+    /// own refused re-spawn targets.
+    const SVC_PATH: &[u8] = Role::Svc.path().as_bytes();
 
     /// A spawn switched into the account `uid`, on the caller's console.
     const fn as_account(uid: u32) -> SpawnAttach {
@@ -56,27 +57,6 @@ mod program {
             target_uid: uid,
             ..SpawnAttach::INHERIT
         }
-    }
-
-    /// The signed `-errno` value a refused syscall surfaces for `err`.
-    fn neg(err: Errno) -> i64 {
-        -i64::from(err.as_i32())
-    }
-
-    /// Parse a decimal `u32` argument, or `None` on any malformed byte
-    /// (fail closed — a wiring defect must fail the role, never default).
-    fn parse_u32(bytes: &[u8]) -> Option<u32> {
-        if bytes.is_empty() {
-            return None;
-        }
-        let mut acc: u32 = 0;
-        for &b in bytes {
-            if !b.is_ascii_digit() {
-                return None;
-            }
-            acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
-        }
-        Some(acc)
     }
 
     /// The `svc` role body: running as the devmgr service account, the
@@ -96,25 +76,25 @@ mod program {
         //    intersection, so the dispatcher gate denies the spawn before
         //    any child state exists. uid 0 (`system`) is the most
         //    privileged identity to attempt — and it is still refused.
-        if tairix_rt::spawn_in(SVC_PATH, &as_account(0)) != neg(Errno::PermissionDenied) {
+        if tairix_rt::spawn_in(SVC_PATH, &as_account(0)) != Errno::PermissionDenied.to_syscall() {
             return 21;
         }
         // 3. login's `CAP_USERS_READ` was stripped: the credential
         //    database stays unreadable.
         let mut users = [0u8; 64];
-        if tairix_rt::users_db_read(&mut users) != Err(neg(Errno::PermissionDenied)) {
+        if tairix_rt::users_db_read(&mut users) != Err(Errno::PermissionDenied.to_syscall()) {
             return 22;
         }
         // 4. seatmgr's `CAP_SEAT_ADMIN` was stripped: seat administration
         //    is refused before any seat state is touched.
-        if tairix_rt::seat_switch(0, 0) != neg(Errno::PermissionDenied) {
+        if tairix_rt::seat_switch(0, 0) != Errno::PermissionDenied.to_syscall() {
             return 23;
         }
         // 5. sysinfod's `CAP_SYSINFO_INTROSPECT` was stripped: the
         //    privileged introspection primitive is refused.
         let mut info = [0u8; 64];
         if tairix_rt::sysinfo_introspect(IntrospectDomain::Processes.as_u32(), 0, &mut info)
-            != Err(neg(Errno::PermissionDenied))
+            != Err(Errno::PermissionDenied.to_syscall())
         {
             return 24;
         }
@@ -125,7 +105,10 @@ mod program {
     /// account named by the vertical (`arg(2)`, the devmgr uid) through the
     /// production `spawn` syscall, reap it, and propagate its verdict.
     fn parent() -> i32 {
-        let Some(uid) = tairix_rt::arg(2).and_then(parse_u32) else {
+        let Some(uid) = tairix_rt::arg(2)
+            .and_then(parse)
+            .and_then(|uid| u32::try_from(uid).ok())
+        else {
             return 10;
         };
         let pid = tairix_rt::spawn_in(SVC_PATH, &as_account(uid));
@@ -144,10 +127,10 @@ mod program {
     /// pinned (`arg(1)`). An absent or unknown role is a wiring defect and a
     /// distinct failure code (fail closed, never a default role).
     fn main() -> i32 {
-        match tairix_rt::arg(1) {
-            Some(b"parent") => parent(),
-            Some(b"svc") => svc(),
-            _ => 5,
+        match tairix_rt::arg(1).and_then(Role::of_word) {
+            Some(Role::Parent) => parent(),
+            Some(Role::Svc) => svc(),
+            None => 5,
         }
     }
 

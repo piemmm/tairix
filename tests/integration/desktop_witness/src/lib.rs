@@ -3,7 +3,7 @@
 //!
 //! Only the session knows that a served window's first frame, or a menu
 //! chain's plates, reached the display, and it states each in a record of its
-//! own. The kernel delivers what userland emits to a guest's diagnostic sink;
+//! own. The kernel delivers what userland emits on the log stream;
 //! the records' ids are generated from the session's own definitions, so a
 //! guest links none of the desktop.
 //!

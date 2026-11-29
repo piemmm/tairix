@@ -17,7 +17,7 @@
 #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
 use tairix_sync::irq::NopInterruptControl;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-use tairix_sync::irq::{InterruptControl, IrqState};
+use tairix_sync::irq::{InterruptControl, InterruptPark, IrqState};
 
 /// The interrupt-masking primitive host-testable code on this port names.
 ///
@@ -87,7 +87,8 @@ pub struct DaifIrqControl;
 // never takes a lock, so it cannot deadlock against a held critical section.
 // Where the probe found FIQ undeliverable (a secure Group 0 on a
 // two-Security-state GIC-400) FIQ stays masked, so a held section is never
-// exposed to a secure-world Group-0 FIQ the kernel cannot service.
+// exposed to a secure-world Group-0 FIQ the kernel cannot service. No block is
+// `nomem`, so each is the compiler barrier the trait requires.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 unsafe impl InterruptControl for DaifIrqControl {
     type State = DaifState;
@@ -102,7 +103,7 @@ unsafe impl InterruptControl for DaifIrqControl {
                 "msr daifset, #{mask}",
                 out(reg) daif,
                 mask = const (crate::exceptions::daif::I | crate::exceptions::daif::F),
-                options(nomem, nostack, preserves_flags)
+                options(nostack, preserves_flags)
             );
         }
         // The decision is a run-time property of the hardware, not of the
@@ -118,7 +119,7 @@ unsafe impl InterruptControl for DaifIrqControl {
                 core::arch::asm!(
                     "msr daifclr, #{f}",
                     f = const crate::exceptions::daif::F,
-                    options(nomem, nostack, preserves_flags)
+                    options(nostack, preserves_flags)
                 );
             }
         }
@@ -132,9 +133,31 @@ unsafe impl InterruptControl for DaifIrqControl {
             core::arch::asm!(
                 "msr daif, {0}",
                 in(reg) state.0,
-                options(nomem, nostack, preserves_flags)
+                options(nostack, preserves_flags)
             );
         }
+    }
+}
+
+// SAFETY: `mask_irq` sets `DAIF.I`, leaving an IRQ pending; `wfi` wakes on a
+// pending-but-masked IRQ and changes no mask; `enable_irq` clears `DAIF.I`, so
+// the pending IRQ is taken. The helpers' blocks are not `nomem`, so each is a
+// compiler barrier.
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+unsafe impl InterruptPark for DaifIrqControl {
+    unsafe fn mask() {
+        // SAFETY: only `DAIF.I` changes; the caller unmasks.
+        unsafe { crate::exceptions::mask_irq() }
+    }
+
+    unsafe fn wait_masked() {
+        // SAFETY: the caller holds IRQ taking masked, as this park requires.
+        unsafe { crate::exceptions::wait_for_interrupt() }
+    }
+
+    unsafe fn unmask() {
+        // SAFETY: the caller vouches for the handlers a pending IRQ reaches.
+        unsafe { crate::exceptions::enable_irq() }
     }
 }
 

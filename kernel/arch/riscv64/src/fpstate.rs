@@ -479,7 +479,7 @@ pub(crate) unsafe fn set_live_fs(fs: Fs) {
             "csrs sstatus, {b}",
             m = in(reg) FS_MASK,
             b = in(reg) fs.written_into(0),
-            options(nomem, nostack),
+            options(nostack),
         );
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-mmio-map-qemu-aarch64"
-description = "PI P10 chunk 5d-0-ii (b′) QEMU integration test: prove an EL0 driver can map a granted device MMIO window at runtime via abi-v1 mmio_map on the aarch64 virt board. The build script compiles a pure-Rust EL0 program (tests/integration/mmio_map_program) PIE and converts it to an rxe blob; the kernel materialises one hardware-isolated EL0 address space with tairix_kernel_core::spawn_image, retains it live, and admits the program through the production tairix_kernel_core::spawn_user_kthread_with_stack_live so its retained LiveSpace is published on the per-CPU live-space slot, mints the task a grant for a real virtio-MMIO transport window, and routes the program's mmio_map syscall through tairix_kernel_core::with_current_live_space + tairix_kernel_mem::LiveSpace::map_device_window — PASS once the program mapped the window and read the device's MagicValue register back through it."
+description = "PI P10 5d-0-ii QEMU integration test: the mmio vertical (tests/integration/mmio_vertical) on the aarch64 virt board."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,54 +11,13 @@ publish = false
 [lints]
 workspace = true
 
-# This bin is the `plans/PI.md` 5d-0-ii (b′)-2 aarch64 `mmio_map` vertical. The
-# fixture program (`tairix-test-mmio-map`) is built position-independent by
-# `build.rs` and converted to an `rxe` blob (`tairix_itest_harness::elf2rxe`)
-# carrying the kernel's compiled-in syscall CFI tag. On boot the test reads the
-# GICv2 base + timer rate from the embedded `virt` DTB, brings up the EL1
-# vectors + GICv2, builds one isolated EL0 address space via
-# `tairix_kernel_core::spawn_image` (capability-checked + audited), wraps it in
-# the production `tairix_kernel_mem::LiveSpace`, and admits the program through
-# `spawn_user_kthread_with_stack_live` so the retained space is published on the
-# per-CPU live-space slot for the running task. It mints the task a grant for a
-# real `virt` virtio-MMIO transport window and routes the program's `mmio_map`
-# syscall through `with_current_live_space` + `LiveSpace::map_device_window`; the
-# program reads the device's `MagicValue` register back through the mapped
-# window and exits 0, which the dispatch callback reports as PASS. Any shortfall
-# (a refused map, the wrong register value, an unexpected syscall) writes a
-# distinct failure finisher or times out (fail-loud). The
-# registry-backed grant owner-check is host-proven in `kernel/core`;
-# this vertical proves the retained-space mapping mechanism on the board.
-#
-# The `test-hooks` feature is on by default. Release builds that enable it are
-# rejected by the `compile_error!` guard in `src/main.rs` (no
-# hacks; fail closed), mirroring the other EL0 verticals.
-[features]
-default = ["test-hooks"]
-test-hooks = []
-
 [[bin]]
 name = "tairix-test-mmio-map-qemu-aarch64"
 path = "src/main.rs"
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
-# The production direct map the fixture reaches its frames through.
-tairix-kernel = { path = "../../../kernel/tairix-kernel", version = "=0.0.0" }
-tairix-itest-gic = { path = "../gic_topology", version = "=0.0.0" }
-tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
-tairix-arch-api = { path = "../../../kernel/arch/api", version = "=0.0.0" }
-tairix-itest-finisher = { path = "../finisher", version = "=0.0.0" }
-tairix-kalloc = { path = "../../../lib/kalloc", version = "=0.0.0" }
-tairix-arch-aarch64 = { path = "../../../kernel/arch/aarch64", version = "=0.0.0" }
-tairix-fdt = { path = "../../../lib/fdt", version = "=0.0.0" }
-tairix-kernel-core = { path = "../../../kernel/core", version = "=0.0.0" }
-tairix-kernel-mem = { path = "../../../kernel/mem", version = "=0.0.0" }
-tairix-kernel-sched-eevdf = { path = "../../../kernel/sched/eevdf", version = "=0.0.0" }
-tairix-kernel-syscall = { path = "../../../kernel/syscall", version = "=0.0.0" }
-tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
-tairix-sync = { path = "../../../lib/sync", version = "=0.0.0" }
-tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
+tairix-itest-user-chassis = { path = "../user_chassis", version = "=0.0.0" }
+tairix-test-mmio-vertical = { path = "../mmio_vertical", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-itest-harness = { path = "../harness", version = "=0.0.0" }
-tairix-kernel-syscall = { path = "../../../kernel/syscall", version = "=0.0.0" }

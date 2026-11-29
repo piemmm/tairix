@@ -1,0 +1,21 @@
+[package]
+name = "tairix-test-netstack-vertical"
+description = "plans/NETWORK.md: the network verticals' witnesses over the production boot. The bonding vertical passes once the bond's configuration is applied, it fails over from its active link, and an inbound echo is served after the failover. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
+tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+# The service's own record ids; its program body is off by default.
+tairix-netstack = { path = "../../../userland/net/netstack", version = "=0.0.0", default-features = false }

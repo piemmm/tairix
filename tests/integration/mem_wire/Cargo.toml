@@ -1,0 +1,15 @@
+[package]
+name = "tairix-test-mem-wire"
+description = "What the anonymous-memory vertical's kernel hands its program: the size of the region it maps, so the kernel can choose a free FIXED address for it and the two halves cannot drift. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"

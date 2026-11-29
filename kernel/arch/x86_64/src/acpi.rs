@@ -510,11 +510,8 @@ fn decode_entry(ty: u8, body: &[u8]) -> MadtEntry {
 // direct physical map, refusing any the map does not hold, and are
 // therefore gated to the freestanding x86_64 target.
 //
-// Both the `tests/integration/kernel_arch_boot` boot test (Stage 3a
-// (c7-bin)) and the existing `scheduler_stress_qemu`
-// integration test need to find the MADT this way. Centralising the
-// logic here removes the duplication that would otherwise grow with
-// every new bin.
+// The production boot and the x86_64 SMP verticals
+// (`tests/integration/smp_vertical`) find the MADT this way.
 
 /// Length of a single ACPI SDT header (the per-table preamble).
 ///

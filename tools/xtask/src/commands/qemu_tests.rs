@@ -191,6 +191,34 @@ struct QemuTest {
 }
 
 impl QemuTest {
+    /// The enrolment of a vertical that boots, does fixed work and passes:
+    /// `package`'s like-named binary for `target`, on one CPU, within sixty
+    /// seconds, with no device, disk, peer or input beyond the board's own.
+    const fn plain(package: &'static str, target: &'static str) -> Self {
+        Self {
+            package,
+            binary: package,
+            target,
+            cpus: 1,
+            timeout: Duration::from_secs(60),
+            ram_mib: None,
+            disk_sectors: None,
+            netstack_peer: NetPeerMode::None,
+            display: Display::None,
+            crypto: false,
+            fs_disk: FsDisk::None,
+            rtc_base: None,
+            keyboard: None,
+            typed_keys: &[],
+            screendumps: &[],
+            pointer_script: None,
+            bounded_pointer_script: false,
+            cpu: None,
+            serial: &[],
+            expect: Expect::Pass,
+        }
+    }
+
     /// What a run of it is called in its labels and refusals.
     const fn name(&self) -> RunName<'_> {
         RunName(self)
@@ -911,8 +939,8 @@ const ENCRYPTED_ROOT: tairix_test_encrypted_root_image::RootProtection<'static> 
 ///    the REPL exited) → the fixture passphrase, proving a Supervisor session
 ///    is transparent to boot.
 ///
-/// PASS is keyed by the vertical's own audit sink on the unlock-service
-/// install witness (`EventId(4139)`), which can only follow `continue`
+/// PASS is keyed by the vertical's witness on the unlock-service install
+/// record (`EventId(4139)`), which can only follow `continue`
 /// resuming the normal unlock and that unlock mounting the encrypted `ARXFS`
 /// root.
 const SUPERVISOR_ESC_SCRIPT: &[(&str, Duration, &str)] = &[
@@ -1001,7 +1029,8 @@ const SUPERVISOR_MOUNT_SCRIPT: &[(&str, Duration, &str)] = &[
 /// level-triggered, so the assertion is held until the kernel routes+enables
 /// the line on the driver's first park) rather than dropped against an
 /// un-ready device. It is the user-space analogue of the in-kernel
-/// `input_virtio_mmio` vertical's "eventq armed" readiness marker
+/// `input_virtio_mmio` vertical's readiness marker
+/// ([`tairix_itest_witness::VIRTIO_INPUT_READY`])
 /// (inject only once the driver can receive). The typed characters buffer
 /// as console type-ahead in the seat's keyboard queue until the in-kernel
 /// unlock kthread's `ARXFS passphrase:` prompt drains them — the
@@ -1947,7 +1976,7 @@ const IPI_SMP_AARCH64: QemuTest = QemuTest {
     package: "tairix-test-ipi-smp-qemu-aarch64",
     binary: "tairix-test-ipi-smp-qemu-aarch64",
     target: "aarch64-unknown-none",
-    cpus: 4,
+    cpus: tairix_test_board_wire::IPI_CPUS,
     timeout: Duration::from_secs(60),
     ram_mib: None,
     disk_sectors: None,
@@ -1967,28 +1996,10 @@ const IPI_SMP_AARCH64: QemuTest = QemuTest {
 };
 
 /// The aarch64 vertical [`TESTS`] runs on a GICv2 and on a GICv3 board.
-const FIQ_SELFSAMPLE_AARCH64: QemuTest = QemuTest {
-    package: "tairix-test-fiq-selfsample-qemu-aarch64",
-    binary: "tairix-test-fiq-selfsample-qemu-aarch64",
-    target: "aarch64-unknown-none",
-    cpus: 1,
-    timeout: Duration::from_secs(60),
-    ram_mib: None,
-    disk_sectors: None,
-    netstack_peer: NetPeerMode::None,
-    display: Display::None,
-    crypto: false,
-    fs_disk: FsDisk::None,
-    rtc_base: None,
-    keyboard: None,
-    typed_keys: &[],
-    screendumps: &[],
-    pointer_script: None,
-    bounded_pointer_script: false,
-    cpu: None,
-    serial: &[],
-    expect: Expect::Pass,
-};
+const FIQ_SELFSAMPLE_AARCH64: QemuTest = QemuTest::plain(
+    "tairix-test-fiq-selfsample-qemu-aarch64",
+    "aarch64-unknown-none",
+);
 
 /// The aarch64 vertical [`TESTS`] runs on a GICv2 board on the baseline
 /// model, which lacks PAN (the production boot's Warn path), and on a GICv3
@@ -1997,7 +2008,7 @@ const KERNEL_ARCH_BOOT_AARCH64: QemuTest = QemuTest {
     package: "tairix-test-kernel-arch-boot-aarch64",
     binary: "tairix-test-kernel-arch-boot-aarch64",
     target: "aarch64-unknown-none",
-    cpus: 4,
+    cpus: tairix_test_kernel_arch_boot_wire::CPUS,
     timeout: Duration::from_secs(60),
     ram_mib: None,
     disk_sectors: None,
@@ -2041,28 +2052,10 @@ const DMA_TRANSLATION_AARCH64: QemuTest = QemuTest {
 };
 
 /// The riscv64 production boot to `BootCompleted`, single-hart.
-const KERNEL_ARCH_BOOT_RISCV64: QemuTest = QemuTest {
-    package: "tairix-test-kernel-arch-boot-riscv64",
-    binary: "tairix-test-kernel-arch-boot-riscv64",
-    target: "riscv64gc-unknown-none-elf",
-    cpus: 1,
-    timeout: Duration::from_secs(60),
-    ram_mib: None,
-    disk_sectors: None,
-    netstack_peer: NetPeerMode::None,
-    display: Display::None,
-    crypto: false,
-    fs_disk: FsDisk::None,
-    rtc_base: None,
-    keyboard: None,
-    typed_keys: &[],
-    screendumps: &[],
-    pointer_script: None,
-    bounded_pointer_script: false,
-    cpu: None,
-    serial: &[],
-    expect: Expect::Pass,
-};
+const KERNEL_ARCH_BOOT_RISCV64: QemuTest = QemuTest::plain(
+    "tairix-test-kernel-arch-boot-riscv64",
+    "riscv64gc-unknown-none-elf",
+);
 
 /// The RISC-V IOMMU translation vertical, which [`TESTS`] runs once per
 /// stage.
@@ -2131,53 +2124,21 @@ const AUTOLOAD_INPUT_RISCV64: QemuTest = QemuTest {
 // by their index here, found by pointer identity, which a `const`'s inlined
 // copies do not keep.
 static TESTS: &[QemuTest] = &[
-    QemuTest {
-        package: "tairix-test-memory-isolation",
-        binary: "tairix-test-memory-isolation",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    // The memory-isolation vertical (`tests/integration/isolation_vertical`):
+    // a root that does not map the victim's page faults on it.
+    QemuTest::plain("tairix-test-memory-isolation-qemu-x86_64", X86_64_TARGET),
+    QemuTest::plain(
+        "tairix-test-memory-isolation-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    QemuTest::plain(
+        "tairix-test-memory-isolation-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
     // x86_64 floating-point isolation under the FXSAVE64 (`qemu64`, no XSAVE) save flavour
     // (`plans/OPEN-DEFECTS.md` D359). One package, four CPU models, so every
     // XSAVE flavour the port must handle is exercised.
-    QemuTest {
-        package: "tairix-test-fp-isolation-qemu-x86-64",
-        binary: "tairix-test-fp-isolation-qemu-x86-64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain("tairix-test-fp-isolation-qemu-x86-64", X86_64_TARGET),
     // x86_64 floating-point isolation under the XSAVE (`max` without XSAVEOPT) save flavour
     // (`plans/OPEN-DEFECTS.md` D359). One package, four CPU models, so every
     // XSAVE flavour the port must handle is exercised.
@@ -2251,34 +2212,6 @@ static TESTS: &[QemuTest] = &[
         pointer_script: None,
         bounded_pointer_script: false,
         cpu: Some("max,vendor=GenuineIntel,level=2"),
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // ramzip b3 (`plans/SWAPSWAPSWAP.md`, `plans/SWAPSWAPSWAP.md`):
-    // the x86_64 hardware referenced (Accessed) bit read and cleared
-    // through the Arch HAL, driving the cold-page clock scan
-    // (`kernel/mem::coldscan`). Single CPU suffices (the test builds and
-    // probes one address space on the BSP); the 60-second budget matches
-    // `memory_isolation`'s — a strictly bring-up test with no workload.
-    QemuTest {
-        package: "tairix-test-accessed-bit-qemu-x86_64",
-        binary: "tairix-test-accessed-bit-qemu-x86_64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
         serial: &[],
         expect: Expect::Pass,
     },
@@ -2384,16 +2317,6 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // WinterSun's figure engine on aarch64 (`plans/FIGURE.md` FG5). The
-    // shipped rig, the shipped motion set, the skinned meshes, the planting
-    // solve, the projection and the quality measurements all run in the
-    // guest and fold into one number, which must equal the reference
-    // constant the host suite and every sibling target assert. It is
-    // enrolled once per Tier-1 target on purpose: the defect it exists to
-    // catch is one compiler backend lowering the same arithmetic
-    // differently from another, which no single-target run can see. Pure
-    // computation over the boot heap — no device, no disk, one CPU — so the
-    // 90-second inactivity budget is generous for a debug-profile guest.
     // D146 (`plans/OPEN-DEFECTS.md`): a fault in a kernel that links only the
     // port and installs no fault handler is reported, and the run ends on the
     // report's record the moment it lands — never on the inactivity budget.
@@ -2420,15 +2343,7 @@ static TESTS: &[QemuTest] = &[
         bounded_pointer_script: false,
         cpu: None,
         serial: &[],
-        expect: Expect::Fatal(&[
-            tairix_arch_api::fatal::KERNEL_FAULT.message,
-            "cpu=0",
-            "syndrome=0x0000000086000004",
-            "fault_addr=0x3ff0000000000000",
-            "fault_pc=0x3ff0000000000000",
-            "fault_sp=0x",
-            "boot_stack_guard=intact",
-        ]),
+        expect: Expect::Fatal(tairix_test_fatal_wire::AARCH64_RECORD),
     },
     // D1577 and D1590 on aarch64: a store into the boot stack's guard, which
     // the kernel root maps read-only, faults; its frame would land in the
@@ -2454,15 +2369,7 @@ static TESTS: &[QemuTest] = &[
         bounded_pointer_script: false,
         cpu: None,
         serial: &[],
-        expect: Expect::Fatal(&[
-            tairix_arch_api::fatal::KERNEL_FAULT.message,
-            "cpu=0",
-            "syndrome=0x000000009600004f",
-            "fault_addr=0xffffffffc0",
-            "fault_sp=0xffffffffc0",
-            "boot_stack_guard=faulted",
-            "boot_stack_overrun_bytes=0x0000000000000010",
-        ]),
+        expect: Expect::Fatal(tairix_test_fatal_wire::AARCH64_STACK_OVERRUN_RECORD),
     },
     // D146 on riscv64: an `ebreak` with no fault handler installed, which the
     // record must name by its cause, the address `stval` gives a breakpoint,
@@ -2487,14 +2394,7 @@ static TESTS: &[QemuTest] = &[
         bounded_pointer_script: false,
         cpu: None,
         serial: &[],
-        expect: Expect::Fatal(&[
-            tairix_arch_api::fatal::KERNEL_FAULT.message,
-            "hart=0",
-            "syndrome=0x0000000000000003",
-            "fault_addr=0x",
-            "fault_sp=0x",
-            "boot_stack_guard=intact",
-        ]),
+        expect: Expect::Fatal(tairix_test_fatal_wire::RISCV64_RECORD),
     },
     // D146 on x86_64: a read of an unmapped user-half address with no fault
     // handler installed; the record names `#PF` (vector 14, error code 0), the
@@ -2520,14 +2420,7 @@ static TESTS: &[QemuTest] = &[
         bounded_pointer_script: false,
         cpu: None,
         serial: &[],
-        expect: Expect::Fatal(&[
-            tairix_arch_api::fatal::KERNEL_FAULT.message,
-            "apic_id=0",
-            "syndrome=0x0000000e00000000",
-            "fault_addr=0x0000000100000000",
-            "fault_sp=0x",
-            "boot_stack_guard=intact",
-        ]),
+        expect: Expect::Fatal(tairix_test_fatal_wire::X86_64_RECORD),
     },
     // D146 on x86_64, after `percpu::init`: the same read with the kernel's
     // own per-CPU tables loaded, which route every exception as the boot
@@ -2552,14 +2445,7 @@ static TESTS: &[QemuTest] = &[
         bounded_pointer_script: false,
         cpu: None,
         serial: &[],
-        expect: Expect::Fatal(&[
-            tairix_arch_api::fatal::KERNEL_FAULT.message,
-            "apic_id=0",
-            "syndrome=0x0000000e00000000",
-            "fault_addr=0x0000000100000000",
-            "fault_sp=0x",
-            "boot_stack_guard=intact",
-        ]),
+        expect: Expect::Fatal(tairix_test_fatal_wire::X86_64_RECORD),
     },
     // D146 and D1590 on x86_64: a push into the boot stack's guard, which the
     // kernel root maps read-only, faults, and delivering that fault on the
@@ -2587,15 +2473,7 @@ static TESTS: &[QemuTest] = &[
         bounded_pointer_script: false,
         cpu: None,
         serial: &[],
-        expect: Expect::Fatal(&[
-            tairix_arch_api::fatal::KERNEL_FAULT.message,
-            "apic_id=0",
-            "syndrome=0x0000000800000000",
-            "fault_addr=0xffffffff80",
-            "fault_sp=null",
-            "boot_stack_guard=faulted",
-            "boot_stack_overrun_bytes=0x0000000000000008",
-        ]),
+        expect: Expect::Fatal(tairix_test_fatal_wire::X86_64_DOUBLE_FAULT_RECORD),
     },
     // The compositor's per-pixel kernels on aarch64 (`plans/FIX-DESKTOP-SPEEDUP.md`
     // F.2). The host cannot execute their NEON candidates, so the guest
@@ -2625,6 +2503,16 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
+    // WinterSun's figure engine on aarch64 (`plans/FIGURE.md` FG5). The
+    // shipped rig, the shipped motion set, the skinned meshes, the planting
+    // solve, the projection and the quality measurements all run in the
+    // guest and fold into one number, which must equal the reference
+    // constant the host suite and every sibling target assert. It is
+    // enrolled once per Tier-1 target on purpose: the defect it exists to
+    // catch is one compiler backend lowering the same arithmetic
+    // differently from another, which no single-target run can see. Pure
+    // computation over the boot heap — no device, no disk, one CPU — so the
+    // 90-second inactivity budget is generous for a debug-profile guest.
     QemuTest {
         package: "tairix-test-figure-determinism-qemu-aarch64",
         binary: "tairix-test-figure-determinism-qemu-aarch64",
@@ -2903,233 +2791,49 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // ramzip b3 aarch64 (`plans/SWAPSWAPSWAP.md`): the software-managed
-    // Access Flag (the cold-page referenced bit) read and cleared through the
-    // Arch HAL, and an access to a cleared-AF leaf resolved by the
-    // synchronous-exception Access-Flag-fault path (setting AF + retry),
-    // driving the cold-page clock scan (`kernel/mem::coldscan`). Pinned to
-    // the baseline model, which lacks HAFDBS: the port leaves `TCR_EL1.HA`
-    // clear on every part, but only a part without it proves the software
-    // fault path ran. Single CPU suffices (the test builds and probes one
-    // address space on the BSP); the 60-second budget matches
-    // `memory_isolation`'s — a strictly bring-up test with no workload.
+    // The referenced-bit vertical (`tests/integration/accessed_vertical`),
+    // which the cold-page clock scan decides by. aarch64 runs the baseline
+    // model, which lacks hardware Access Flag management, so only the port's
+    // fault path can set the flag; the riscv64 runner pins Svade without
+    // Svadu for the same reason.
     QemuTest {
-        package: "tairix-test-accessed-bit-qemu-aarch64",
-        binary: "tairix-test-accessed-bit-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
         cpu: Some(tairix_qemu::aarch64::BASELINE_CPU),
-        serial: &[],
-        expect: Expect::Pass,
+        ..QemuTest::plain(
+            "tairix-test-accessed-bit-qemu-aarch64",
+            "aarch64-unknown-none",
+        )
     },
-    // ramzip b3 riscv64 (`plans/SWAPSWAPSWAP.md`,
-    // `plans/SWAPSWAPSWAP.md`): the software-managed Accessed bit
-    // (the cold-page referenced bit) read and cleared through the Arch
-    // HAL, and an access to a cleared-A leaf resolved by the trap path's
-    // A/D-setting page-fault handler (setting A + retry), driving the
-    // cold-page clock scan (`kernel/mem::coldscan`). The riscv64 runner
-    // pins the CPU to `svade=true,svadu=false`, so the software A/D fault
-    // path is genuinely exercised. Single CPU suffices (the test builds
-    // and probes one address space on the boot hart); the 60-second budget
-    // matches `memory_isolation`'s — a strictly bring-up test with no
-    // workload.
+    QemuTest::plain(
+        "tairix-test-accessed-bit-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    QemuTest::plain("tairix-test-accessed-bit-qemu-x86_64", X86_64_TARGET),
     // The boot stack's poison guard, on each port. Only a real boot shows
     // that the linker reserved the guard, that the stub's fill survived the
     // `.bss` clear that spans it, and that the port's post-mortem handle
     // names that same reservation; the judgement itself is host-tested in
     // `kernel/arch/api`. Boot-and-check only, so the budget matches the
     // other strictly bring-up verticals.
-    QemuTest {
-        package: "tairix-test-bootguard-qemu-riscv64",
-        binary: "tairix-test-bootguard-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    QemuTest {
-        package: "tairix-test-user-counters-qemu-riscv64",
-        binary: "tairix-test-user-counters-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    QemuTest {
-        package: "tairix-test-bootguard-qemu-aarch64",
-        binary: "tairix-test-bootguard-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    QemuTest {
-        package: "tairix-test-user-counters-qemu-aarch64",
-        binary: "tairix-test-user-counters-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain(
+        "tairix-test-bootguard-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    QemuTest::plain("tairix-test-bootguard-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain("tairix-test-bootguard-qemu-x86_64", X86_64_TARGET),
+    // The user-counters vertical (`tests/integration/counters_vertical`): a
+    // CPU the port holds gives user code none of its counters.
+    QemuTest::plain(
+        "tairix-test-user-counters-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    QemuTest::plain(
+        "tairix-test-user-counters-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
+    QemuTest::plain("tairix-test-user-counters-qemu-x86_64", X86_64_TARGET),
     // The Pi firmware's entry level: the trampoline's EL2 hand-off, which no
     // other vertical enters through.
-    QemuTest {
-        package: "tairix-test-el2-entry-qemu-aarch64",
-        binary: "tairix-test-el2-entry-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    QemuTest {
-        package: "tairix-test-bootguard-qemu-x86_64",
-        binary: "tairix-test-bootguard-qemu-x86_64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    QemuTest {
-        package: "tairix-test-user-counters-qemu-x86_64",
-        binary: "tairix-test-user-counters-qemu-x86_64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    QemuTest {
-        package: "tairix-test-accessed-bit-qemu-riscv64",
-        binary: "tairix-test-accessed-bit-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain("tairix-test-el2-entry-qemu-aarch64", "aarch64-unknown-none"),
     // Stage 3a (b) deliverable: AP bring-up + scheduler stress on real
     // (emulated) cores. The host-side `tairix-test-scheduler-stress`
     // workspace test continues to satisfy the unit / cross-
@@ -3139,7 +2843,7 @@ static TESTS: &[QemuTest] = &[
         package: "tairix-test-scheduler-stress-qemu",
         binary: "tairix-test-scheduler-stress-qemu",
         target: X86_64_TARGET,
-        cpus: 4,
+        cpus: tairix_test_board_wire::STRESS_CPUS,
         timeout: Duration::from_secs(120),
         ram_mib: None,
         disk_sectors: None,
@@ -3157,41 +2861,10 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // Stage 3a (c7-bin) deliverable: boot the production
-    // `tairix-kernel` boot pipeline (Multiboot2 → ACPI/MADT →
-    // `X86_64Arch` → per-CPU init → `BootInfo` →
-    // `kernel_core::kernel_main`) and assert
-    // `AuditEvent::BootCompleted` (`EventId(4004)`) appears on the
-    // audit sink. The test binary `tairix-test-kernel-arch-boot`
-    // wraps the lib half of `tairix-kernel` with an audit-observer
-    // Sink that flips `qemu_exit::exit_success` on observing
-    // `BootCompleted` — see
-    // `tests/integration/kernel_arch_boot/src/main.rs`. Single CPU
-    // suffices: the (c7-bin) scope only brings up the BSP. The
-    // 60-second budget matches `memory_isolation`'s — both are
-    // strictly bring-up tests with no workload.
-    QemuTest {
-        package: "tairix-test-kernel-arch-boot",
-        binary: "tairix-test-kernel-arch-boot",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    // Stage 3a (c7-bin): the production-boot vertical
+    // (`tests/integration/kernel_arch_boot_vertical`) on x86_64: the boot
+    // completes, its heap grows and its fatal-fault slot is filled.
+    QemuTest::plain("tairix-test-kernel-arch-boot", X86_64_TARGET),
     // `plans/OPEN-DEFECTS.md` D55 deliverable: boot the production
     // `tairix-kernel` pipeline on a guest whose RAM tops the boot
     // trampoline's floor of the direct map, and prove the kernel can reach all
@@ -3238,7 +2911,7 @@ static TESTS: &[QemuTest] = &[
         target: "aarch64-unknown-none",
         cpus: 1,
         timeout: Duration::from_secs(120),
-        ram_mib: Some(3072),
+        ram_mib: Some(tairix_test_board_wire::PHYSMAP_RAM_MIB),
         disk_sectors: None,
         netstack_peer: NetPeerMode::None,
         display: Display::None,
@@ -3260,7 +2933,7 @@ static TESTS: &[QemuTest] = &[
         target: "riscv64gc-unknown-none-elf",
         cpus: 1,
         timeout: Duration::from_secs(120),
-        ram_mib: Some(3072),
+        ram_mib: Some(tairix_test_board_wire::PHYSMAP_RAM_MIB),
         disk_sectors: None,
         netstack_peer: NetPeerMode::None,
         display: Display::None,
@@ -3298,516 +2971,43 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // Stage 2.7 follow-up (f6) deliverable: boot the production
-    // `tairix-kernel` boot pipeline and, on observing
-    // `AuditEvent::BootCompleted`, synthesise a Scheduler / CapTable /
-    // KernelSyscallHandlers / Dispatcher quartet locally and drive
-    // `Dispatcher::dispatch` with `(cap_query, CAP_TIME_SET)` then
-    // `(exit, 0)`. The synthesised inner audit sink counts the
-    // `SyscallInvoked` (`EventId(5000)`) record emitted by the
-    // `exit` dispatch (the `cap_query` half is `audit: false` per
-    // the abi-v1 table — observed via the dispatcher's return value
-    // instead). The test bin flips `qemu_exit::exit_success` only
-    // when both halves complete cleanly; anything else trips
-    // `qemu_exit::exit_failure`. Single CPU suffices and the
-    // 60-second budget matches `kernel_arch_boot`'s — same boot
-    // pipeline plus a fixed-size dispatcher exercise.
-    QemuTest {
-        package: "tairix-test-syscall-dispatch-qemu",
-        binary: "tairix-test-syscall-dispatch-qemu",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // CCOMPAT stage CC2 deliverable (`plans/CCOMPAT.md`): the per-native-
-    // target QEMU round-trip for the C-callable syscall stub runtime
-    // (`lib/abi-sys`). Unlike `tairix-test-syscall-dispatch-qemu` (which
-    // drives `Dispatcher::dispatch` directly and never executes a trap),
-    // this test boots the production kernel pipeline and, on
-    // `AuditEvent::BootCompleted`, overrides the syscall dispatch callback
-    // and then *issues* the `abi-sys` `tairix_sys_cap_query` stub — exercising
-    // the real x86_64 `syscall` instruction (`lib/abi-sys/src/trap.rs`) and
-    // the kernel's `IA32_LSTAR` entry stub
-    // (`kernel/arch/x86_64/src/syscall_entry.rs`) together. The installed
-    // callback asserts the kernel-observed `(number, args)` are exactly
-    // what `tairix_sys_cap_query` should have marshalled into the syscall
-    // registers and flips `qemu_exit::exit_success`; any mismatch (or the
-    // `syscall` returning to its caller at all) flips
-    // `qemu_exit::exit_failure`. Single CPU suffices and the 60-second
-    // budget matches the other boot-then-do-fixed-work tests.
-    QemuTest {
-        package: "tairix-test-abi-sys-syscall-qemu",
-        binary: "tairix-test-abi-sys-syscall-qemu",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // CCOMPAT stage CC2 deliverable (`plans/CCOMPAT.md`): the riscv64
-    // half of the `lib/abi-sys` syscall-stub round-trip. riscv64 has no
-    // x86_64-style "trap identically from any privilege" shortcut — the
-    // kernel routes only an `ecall` *from U-mode* to the syscall dispatch
-    // callback (`kernel/arch/riscv64/src/syscall_entry.rs`) — so this test
-    // stands up a minimal U-mode context with the Stage-3 Sv39 primitives:
-    // it identity-maps the kernel (S-mode), aliases the `tairix_sys_cap_query`
-    // stub page at a user virtual address with the U bit set plus a user
-    // stack, installs the dispatch callback, and `sret`s to U-mode. The
-    // stub's real `ecall` (`lib/abi-sys/src/trap.rs`)
-    // then traps into the kernel S-mode trap vector, and the installed
-    // callback asserts the kernel-observed `(number, args)` are exactly
-    // what `tairix_sys_cap_query` should have marshalled into `a7`/`a0` before
-    // writing the `SiFive` Test PASS finisher; any mismatch (or the `ecall`
-    // resuming in U-mode at all) writes a distinct failure finisher. Single
-    // CPU suffices and the 60-second budget matches the other
-    // boot-then-do-fixed-work riscv64 tests.
-    QemuTest {
-        package: "tairix-test-abi-sys-syscall-qemu-riscv64",
-        binary: "tairix-test-abi-sys-syscall-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // CCOMPAT stage CC2 deliverable (`plans/CCOMPAT.md`): the aarch64
-    // half of the `lib/abi-sys` syscall-stub round-trip. Like riscv64,
-    // aarch64 has no x86_64-style "trap identically from any privilege"
-    // shortcut — the kernel routes only an `svc` *from EL0* (a lower-EL
-    // synchronous exception) to the syscall dispatch callback
-    // (`kernel/arch/aarch64/src/exceptions.rs`) — so this test stands up a
-    // minimal EL0 context with the Stage-3 stage-1 primitives: it builds an
-    // empty process root, aliases the `tairix_sys_cap_query` stub
-    // page at a user virtual address with EL0-executable attributes plus
-    // an EL0 stack, installs the dispatch callback and the EL1 vector
-    // table, and `eret`s to EL0. The stub's real `svc`
-    // (`lib/abi-sys/src/trap.rs`) then traps into the EL1 vector, and the
-    // installed callback asserts the kernel-observed `(number, args)` are
-    // exactly what `tairix_sys_cap_query` should have marshalled into
-    // `x8`/`x0` before the ARM semihosting PASS finisher; any mismatch (or
-    // the `svc` resuming in EL0 at all) writes a distinct failure
-    // finisher. Single CPU suffices and the 60-second budget matches the
-    // other boot-then-do-fixed-work aarch64 tests.
-    QemuTest {
-        package: "tairix-test-abi-sys-syscall-qemu-aarch64",
-        binary: "tairix-test-abi-sys-syscall-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // CCOMPAT stage CC3 deliverable (`plans/CCOMPAT.md`): the x86_64
-    // ring-3 exercise for the Arch HAL "enter user mode" primitive
-    // (`kernel/arch/x86_64/src/userentry.rs`, `tairix_arch_api::EnterUser`). Unlike `tairix-test-abi-sys-syscall-qemu`, which
-    // issues the same `abi-sys` stub from ring 0 (the x86_64 `syscall`
-    // traps identically from any privilege level and never crosses a
-    // boundary), this test boots the production kernel and, on
-    // `AuditEvent::BootCompleted`, builds a ring-3 address space — a
-    // user-accessible, executable, non-writable alias of the
-    // `tairix_sys_cap_query` stub page (W^X) plus a USER read/write
-    // stack — switches CR3, and `iretq`s to ring 3 through
-    // `UserMode::new().enter_user(...)`. The stub's real `syscall`
-    // (`lib/abi-sys/src/trap.rs`) then traps back through the kernel's
-    // `IA32_LSTAR` entry stub; reaching the installed dispatch callback
-    // at all proves the `iretq` entry succeeded, and the callback asserts
-    // the kernel-observed `(number, args)` are exactly what
-    // `tairix_sys_cap_query` should have marshalled into the syscall
-    // registers before flipping `qemu_exit::exit_success`; any mismatch
-    // flips `qemu_exit::exit_failure`. Single CPU suffices and the
-    // 60-second budget matches the other boot-then-do-fixed-work tests.
-    QemuTest {
-        package: "tairix-test-enter-user-qemu-x86_64",
-        binary: "tairix-test-enter-user-qemu-x86_64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // x86_64 `syscall` register-preservation regression vertical
-    // (`kernel/arch/x86_64/src/syscall_entry.rs`): the IA32_LSTAR entry
-    // stub once tore its on-stack argument array down with a bare stack
-    // drop instead of popping the values back into rdi/rsi/rdx/r10/r8/r9,
-    // so after `sysretq` those registers held kernel dispatch residue —
-    // miscompiling every syscall wrapper (the user-side trap stub declares
-    // only rax/rcx/r11 clobbered) and leaking kernel register contents to
-    // ring 3. This test enters ring 3 like the enter-user vertical, loads
-    // sentinels into the six argument registers and the six callee-saved
-    // registers, issues a real `syscall` whose callback returns a sentinel
-    // rax, verifies every register survived the round-trip, and reports
-    // the verdict through a second `syscall` (exit_success iff clean).
-    // Single CPU and a 60-second budget match the other
-    // boot-then-do-fixed-work x86_64 tests.
-    QemuTest {
-        package: "tairix-test-syscall-regs-qemu-x86_64",
-        binary: "tairix-test-syscall-regs-qemu-x86_64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // CCOMPAT stage CC3 deliverable (`plans/CCOMPAT.md`): the riscv64
-    // crt0-linked-program spawn round-trip. The build script compiles the
-    // separate fixture program (`tests/integration/cc3_program`, crt0 +
-    // abi-sys) position-independent and converts it to an `rxe` blob
-    // (`tairix_itest_harness::elf2rxe`) carrying the kernel's syscall CFI tag.
-    // On boot the test stands up an Sv39 address space (identity-mapping the
-    // kernel + MMIO), activates it, installs the trap vector and a dispatch
-    // callback, then calls the production capability-checked, audited spawn
-    // caller (`tairix_kernel_core::spawn_and_enter`, gated on `CAP_PROC_SPAWN`)
-    // to build the program's U-mode image — segments mapped + filled, user
-    // stack, startup-vector block — and `sret`s into it through the Arch HAL
-    // `EnterUser` primitive. The program (built via `build_process_image` at a
-    // high `USER_BIAS`) parses `argv[1]`, returns it, and crt0 routes the
-    // return through the `exit` syscall, whose `ecall` traps back through the
-    // kernel S-mode vector to the dispatch callback, which asserts the code
-    // equals the spawned decimal argument before the `SiFive` Test PASS
-    // finisher; any mismatch (or a returning spawn) writes a distinct failure
-    // finisher. Single CPU suffices and the 60-second budget matches the other
-    // boot-then-do-fixed-work riscv64 tests.
-    QemuTest {
-        package: "tairix-test-spawn-program-qemu-riscv64",
-        binary: "tairix-test-spawn-program-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // CCOMPAT stage CC3 deliverable (`plans/CCOMPAT.md`): the aarch64
-    // crt0-linked-program spawn round-trip — the EL0 analogue of the riscv64
-    // test above. The build script compiles the separate fixture program
-    // (`tests/integration/cc3_program`, crt0 + abi-sys) position-independent
-    // and converts it to an `rxe` blob (`tairix_itest_harness::elf2rxe`)
-    // carrying the kernel's syscall CFI tag. On boot the test stands up an
-    // empty process address space,
-    // activates it, installs the EL1 vector table and a dispatch callback, then
-    // calls the production capability-checked, audited spawn caller
-    // (`tairix_kernel_core::spawn_and_enter`, gated on `CAP_PROC_SPAWN`) to
-    // build the program's EL0 image — segments mapped + filled, user stack,
-    // startup-vector block — and `eret`s into it through the Arch HAL
-    // `EnterUser` primitive. The program (built via `build_process_image` at a
-    // high `USER_BIAS`) parses `argv[1]`, returns it, and crt0 routes the
-    // return through the `exit` syscall, whose `svc` traps back through the
-    // kernel EL1 vector to the dispatch callback, which asserts the code equals
-    // the spawned decimal argument before the ARM semihosting PASS finisher;
-    // any mismatch (or a returning spawn) writes a distinct failure finisher.
-    // Single CPU suffices and the 60-second budget matches the other
-    // boot-then-do-fixed-work aarch64 tests.
-    QemuTest {
-        package: "tairix-test-spawn-program-qemu-aarch64",
-        binary: "tairix-test-spawn-program-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // CCOMPAT stage CC3 deliverable (`plans/CCOMPAT.md`): the x86_64
-    // crt0-linked-program spawn round-trip — the ring-3 analogue of the
-    // riscv64/aarch64 tests above, completing CC3. The build script compiles
-    // the separate fixture program (`tests/integration/cc3_program`, crt0 +
-    // abi-sys) position-independent and converts it to an `rxe` blob
-    // (`tairix_itest_harness::elf2rxe`) carrying the kernel's syscall CFI tag.
-    // Because the x86_64 ring-3 transition needs the GDT user selectors, the
-    // TSS, and `syscall`/`IA32_LSTAR` entry installed, the test boots the
-    // production kernel pipeline and, on `AuditEvent::BootCompleted`, enables
-    // `IA32_EFER.NXE`, builds a fresh address space (low 32 MiB identity +
-    // higher-half kernel window), switches CR3, installs a dispatch callback,
-    // then calls the production capability-checked, audited spawn caller
-    // (`tairix_kernel_core::spawn_and_enter`, gated on `CAP_PROC_SPAWN`) to
-    // build the program's ring-3 image — segments mapped + filled W^X (code RX,
-    // data RW-NX, rodata R-NX), user stack, startup-vector block — and `iretq`s
-    // into it through the Arch HAL `EnterUser` primitive. The program (built via
-    // `build_process_image` at a high `USER_BIAS`) parses `argv[1]`, returns it,
-    // and crt0 routes the return through the `exit` syscall, whose `syscall`
-    // traps back through the kernel's `IA32_LSTAR` entry stub to the dispatch
-    // callback, which asserts the code equals the spawned decimal argument
-    // before `qemu_exit::exit_success`; any mismatch (or a returning spawn)
-    // flips `qemu_exit::exit_failure`. Single CPU suffices and the 60-second
-    // budget matches the other boot-then-do-fixed-work x86_64 tests.
-    QemuTest {
-        package: "tairix-test-spawn-program-qemu-x86_64",
-        binary: "tairix-test-spawn-program-qemu-x86_64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // CCOMPAT stage CC5 deliverable (`plans/CCOMPAT.md`): the riscv64
-    // end-to-end C-program round-trip — the headline CC5 work. The build
-    // script builds the Rust crt0 + `tairix_sys_*` runtime shim
-    // (`tests/integration/cc5_program`) as a PIE `staticlib`, compiles the
-    // genuinely C-language program (`cc5_program/csrc/main.c`) with the audited,
-    // version-pinned, checksummed `clang`/`ld.lld` wrapper (`tools/cc`), links them into one PIE image, and converts it to an `rxe`
-    // blob (`tairix_itest_harness::elf2rxe`) carrying the kernel's syscall CFI
-    // tag. On boot the test stands up an Sv39 address space (identity-mapping
-    // the kernel + MMIO), installs the trap vector and a dispatch callback, then
-    // calls the production capability-checked, audited spawn caller
-    // (`tairix_kernel_core::spawn_and_enter`, gated on `CAP_PROC_SPAWN`) to build
-    // the program's U-mode image and `sret` into it. The C program checks a
-    // Time64 value across the pre-1970/post-2038 boundaries, an ipc header,
-    // and a sysinfo header, then issues `cap_query` + `clock_get`; the callback
-    // services those (asserting the marshalled cap id, returning a 64-bit
-    // sentinel) and asserts the `exit` code is 99 before the `SiFive` Test PASS
-    // finisher. Proves the generated C header, the `tairix_sys_*` runtime, and crt0
-    // agree with the Rust side end to end. Single CPU; 60-second run budget.
-    QemuTest {
-        package: "tairix-test-c-program-qemu-riscv64",
-        binary: "tairix-test-c-program-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // CCOMPAT stage CC5 deliverable (`plans/CCOMPAT.md`): the aarch64
-    // end-to-end C-program round-trip — the EL0 analogue of the riscv64
-    // vertical above. The build script builds the Rust crt0 + `tairix_sys_*`
-    // runtime shim (`tests/integration/cc5_program`) as a PIE `staticlib`,
-    // compiles the genuinely C-language program (`cc5_program/csrc/main.c`)
-    // with the audited, version-pinned, checksummed `clang`/`ld.lld` wrapper
-    // (`tools/cc`), links them into one PIE image, and converts
-    // it to an `rxe` blob (`tairix_itest_harness::elf2rxe`) carrying the
-    // kernel's syscall CFI tag. On boot the test stands up the program's
-    // empty address space, installs the EL1 vector table and a dispatch
-    // callback, then calls
-    // the production capability-checked, audited spawn caller
-    // (`tairix_kernel_core::spawn_and_enter`, gated on `CAP_PROC_SPAWN`) to
-    // build the program's EL0 image and `eret` into it. The C program checks a
-    // Time64 value across the pre-1970/post-2038 boundaries, an ipc header,
-    // and a sysinfo header, then issues `cap_query` + `clock_get`; the callback
-    // services those (asserting the marshalled cap id, returning a 64-bit
-    // sentinel) and asserts the `exit` code is 99 before the ARM semihosting
-    // PASS finisher. Single CPU; 60-second run budget.
-    QemuTest {
-        package: "tairix-test-c-program-qemu-aarch64",
-        binary: "tairix-test-c-program-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // CCOMPAT stage CC5 deliverable (`plans/CCOMPAT.md`): the x86_64
-    // end-to-end C-program round-trip — the ring-3 analogue of the
-    // riscv64/aarch64 verticals above, completing CC5. The build script builds
-    // the Rust crt0 + `tairix_sys_*` runtime shim (`tests/integration/cc5_program`)
-    // as a PIE `staticlib`, compiles the genuinely C-language program
-    // (`cc5_program/csrc/main.c`) with the audited, version-pinned, checksummed
-    // `clang`/`ld.lld` wrapper (`tools/cc`), links them into one
-    // PIE image, and converts it to an `rxe` blob (`tairix_itest_harness::elf2rxe`)
-    // carrying the kernel's syscall CFI tag. Because the x86_64 ring-3
-    // transition needs the GDT user selectors, the TSS, and `syscall`/
-    // `IA32_LSTAR` entry installed, the test boots the production kernel pipeline
-    // and, on `AuditEvent::BootCompleted`, enables `IA32_EFER.NXE`, builds a
-    // fresh address space (low 32 MiB identity + higher-half kernel window),
-    // switches CR3, installs a dispatch callback, then calls the production
-    // capability-checked, audited spawn caller
-    // (`tairix_kernel_core::spawn_and_enter`, gated on `CAP_PROC_SPAWN`) to build
-    // the program's ring-3 image (W^X: code RX, data RW-NX, rodata R-NX) and
-    // `iretq` into it. The C program checks a Time64 value across the
-    // pre-1970/post-2038 boundaries, an ipc header, and a sysinfo header, then
-    // issues `cap_query` + `clock_get`; the callback services those (asserting
-    // the marshalled cap id, returning a 64-bit sentinel) and asserts the `exit`
-    // code is 99 before `qemu_exit::exit_success`. Single CPU; 60-second budget.
-    QemuTest {
-        package: "tairix-test-c-program-qemu-x86_64",
-        binary: "tairix-test-c-program-qemu-x86_64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    // Stage 2.7 follow-up (f6): over the x86_64 production boot, a synthesised
+    // dispatcher runs `cap_query` then `exit`, each answered and audited as the
+    // table says.
+    QemuTest::plain("tairix-test-syscall-dispatch-qemu", X86_64_TARGET),
+    // The syscall-register vertical (`tests/integration/syscall_regs_vertical`)
+    // on the user chassis: every general register but the result's must come
+    // back from one syscall as it went in.
+    QemuTest::plain("tairix-test-syscall-regs-qemu-x86_64", X86_64_TARGET),
+    // The aarch64 twin of the syscall-register vertical.
+    QemuTest::plain(
+        "tairix-test-syscall-regs-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
+    // The riscv64 twin of the syscall-register vertical.
+    QemuTest::plain(
+        "tairix-test-syscall-regs-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    // The riscv64 twin of the aarch64 C-ABI vertical.
+    QemuTest::plain(
+        "tairix-test-c-program-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    // CCOMPAT CC3/CC5 (`plans/CCOMPAT.md`): the C-ABI vertical on the user chassis.
+    // A crt0 program must end with the status its argument vector names, and a
+    // program written in C against the generated headers must pass every check it
+    // makes, its capability query marshalled exactly and its clock read answered
+    // with the sentinel it requires.
+    QemuTest::plain("tairix-test-c-program-qemu-aarch64", "aarch64-unknown-none"),
+    // The x86_64 twin of the aarch64 C-ABI vertical.
+    QemuTest::plain("tairix-test-c-program-qemu-x86_64", X86_64_TARGET),
     // Stage 4 deliverable: boot the production kernel pipeline, instantiate
     // `tairix_drvhost::Host`, load a baked-in signed mock `.rxe` image,
     // exercise `load → snapshot → reload → unload`, then flip
     // `qemu_exit::exit_success`. Single CPU suffices and the 60-second budget
     // matches the other Stage 3a boot-then-do-fixed-work tests.
-    QemuTest {
-        package: "tairix-test-drvhost-qemu",
-        binary: "tairix-test-drvhost-qemu",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain("tairix-test-drvhost-qemu", X86_64_TARGET),
     // Stage 4 first-driver vertical: boot the production kernel
     // pipeline, then on `AuditEvent::BootCompleted` load the signed
     // PS/2 input driver (`drivers/input/ps2`) through
@@ -3829,28 +3029,7 @@ static TESTS: &[QemuTest] = &[
     // IO-APIC, so no extra QEMU device is needed. Single CPU suffices
     // and the 60-second budget matches the other Stage-3/4
     // boot-then-do-fixed-work tests.
-    QemuTest {
-        package: "tairix-test-ps2-qemu-x86-64",
-        binary: "tairix-test-ps2-qemu-x86-64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain("tairix-test-ps2-qemu-x86-64", X86_64_TARGET),
     // Stage 4.D Item 2-tail.2 QEMU validation: boot the production
     // kernel pipeline, then drive a real hardware-interrupt round
     // trip on the legacy IRQ-0 GSI through the IO-APIC + PIT. The
@@ -3865,28 +3044,7 @@ static TESTS: &[QemuTest] = &[
     // `qemu_exit::exit_failure`. Single CPU suffices and a 60-second
     // budget matches the other Stage-3/4 boot-then-do-fixed-work
     // tests.
-    QemuTest {
-        package: "tairix-test-irq-qemu-x86-64",
-        binary: "tairix-test-irq-qemu-x86-64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain("tairix-test-irq-qemu-x86-64", X86_64_TARGET),
     // Stage 4.D Item 4: `tairix-test-virtio-blk-pci-x86-64` performs a
     // full real virtio-blk-pci round-trip — boot → `mechanism_one`
     // PCI walk → map the four virtio register windows → route MSI-X →
@@ -3988,14 +3146,8 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // Stage 4.D Item 4: `tairix-test-kernel-arch-boot-riscv64` boots
-    // the riscv64 `virt`-board pipeline (OpenSBI → S-mode entry →
-    // FDT `/memory` parse → `RiscvArch` → `BootInfo` →
-    // `kernel_core::kernel_main`) and asserts `AuditEvent::BootCompleted`
-    // (`EventId(4004)`). The bin's audit sink writes the `SiFive` Test
-    // PASS finisher on observing it. Single CPU suffices (the slice
-    // brings up one hart) and a 60-second budget matches the x86_64
-    // `kernel_arch_boot` bring-up test.
+    // Stage 4.D Item 4: the production-boot vertical
+    // (`tests/integration/kernel_arch_boot_vertical`) on riscv64, its one hart.
     KERNEL_ARCH_BOOT_RISCV64,
     // `plans/NEW-SUPERVISOR.md` §9 Stage E:
     // `tairix-test-supervisor-memtest-takeover-qemu-riscv64` boots the
@@ -4018,76 +3170,27 @@ static TESTS: &[QemuTest] = &[
     // single-hart and the quiesce runs its "no online peers, succeed
     // immediately" path — the same handshake code, with nothing to stop.
     // (Booting `-smp 4` would only expose OpenSBI handing the kernel a non-zero
-    // boot hart it does not support; the genuine multi-core quiesce is proven
-    // by the aarch64 and x86_64 siblings, which do bring up secondaries.) The
+    // boot hart it does not support; the multi-core quiesce is proven by the
+    // aarch64 sibling, whose boot brings up its secondaries.) The
     // 60-second budget is the inactivity window between progress updates, not a
     // total-runtime cap.
-    QemuTest {
-        package: "tairix-test-supervisor-memtest-takeover-qemu-riscv64",
-        binary: "tairix-test-supervisor-memtest-takeover-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain(
+        "tairix-test-supervisor-memtest-takeover-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
     // `plans/NEW-SUPERVISOR.md` §9 Stage E (aarch64 sibling of the riscv64
     // takeover above): `tairix-test-supervisor-memtest-takeover-qemu-aarch64`
-    // boots the production aarch64 `virt` pipeline and, on
-    // `AuditEvent::BootCompleted` (the point where the Supervisor system is
-    // published and the kernel state is fully built), drives the pre-boot
-    // Supervisor's one-way `memtest` takeover through the real
-    // published `SupervisorSystem::memtest_takeover` seam. On the wired aarch64
-    // port the caller first quiesces every other CPU (the bounded cross-CPU
-    // IPI-halt handshake), then the `MachineTakeover` body masks interrupts and
-    // stops the watchdog cadence, flattens paging (MMU off), and tests all of
-    // RAM continuously on a reserved stack (every pattern over all of RAM,
-    // looping until reset). Once the guest completes one full test loop the
-    // harness issues a QEMU-monitor `system_reset`; QEMU (`-no-reboot`) then
-    // exits status 0 and the runner registers `Outcome::Pass`. A boot that
-    // never completes a loop falls silent and times out; a takeover that
-    // *returned* (refused/unsupported) writes a fail finisher — so a regression
-    // that stops the test running fails loud. Single-core (embedded 1-CPU DTB),
-    // so the quiesce runs its no-peers path here (like the riscv64 sibling); the
-    // genuine multi-core quiesce is proven by the x86_64 sibling below, whose
-    // CPUs come from ACPI rather than an embedded DTB. Keeping this
-    // continuous-memtest guest single-core also keeps it a light citizen in the
-    // parallel QEMU matrix. The 60-second budget is the inactivity window
-    // between progress updates, not a total-runtime cap.
+    // runs the pre-boot Supervisor's one-way `memtest` takeover over the
+    // production boot, on the boot CPU once every secondary is online, so the
+    // quiesce must stop running peers before the takeover flattens paging and
+    // tests all of RAM. The harness resets the guest after one full loop; a
+    // takeover that returns fails the run.
     QemuTest {
-        package: "tairix-test-supervisor-memtest-takeover-qemu-aarch64",
-        binary: "tairix-test-supervisor-memtest-takeover-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
+        cpus: tairix_test_kernel_arch_boot_wire::CPUS,
+        ..QemuTest::plain(
+            "tairix-test-supervisor-memtest-takeover-qemu-aarch64",
+            "aarch64-unknown-none",
+        )
     },
     // `plans/NEW-SUPERVISOR.md` §9 Stage E (x86_64 sibling of the riscv64 /
     // aarch64 takeovers above): `tairix-test-supervisor-memtest-takeover-qemu-x86-64`
@@ -4106,53 +3209,14 @@ static TESTS: &[QemuTest] = &[
     // exits and the runner registers `Outcome::Pass`. A boot that never
     // completes a loop falls silent and times out; a takeover that *returned*
     // (refused/unsupported) writes a fail finisher — so a regression that stops
-    // the test running fails loud. Four CPUs so the takeover genuinely stops
-    // its three application processors before tearing the machine down (proving
-    // the quiesce); the 60-second budget is the inactivity window between
-    // progress updates, not a total-runtime cap.
+    // the test running fails loud. One CPU, all the production boot brings
+    // up; the aarch64 sibling proves the quiesce stops running peers. The
+    // 60-second budget is the inactivity window between progress updates, not
+    // a total-runtime cap.
     QemuTest {
         package: "tairix-test-supervisor-memtest-takeover-qemu-x86-64",
         binary: "tairix-test-supervisor-memtest-takeover-qemu-x86-64",
         target: X86_64_TARGET,
-        cpus: 4,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // PI Stage RV-P3 (`plans/PI.md`): `tairix-test-spawn-init-qemu-riscv64`
-    // boots the *production* riscv64 `tairix-kernel` pipeline
-    // (`boot_riscv64::boot`) on the `virt` board, then drops into PID 1
-    // (`init`) in U-mode through the `InitSpawn` seam `boot_riscv64` installs
-    // into the `BootInfo` hand-off. After `kernel_core::kernel_main` emits
-    // `AuditEvent::BootCompleted` it builds the embedded `init` (`Run`)
-    // U-mode image through the capability-checked, audited `spawn_image` +
-    // `admit_init` (emitting `ProcessSpawned`, `EventId(4030)`) and dispatches
-    // it; `init` writes its banner through `stream_write` (over the SBI
-    // console backing) and issues the audited `spawn` syscall, whose `ecall`
-    // traps back through the S-mode vector to the production dispatch callback
-    // (emitting `SyscallInvoked`, `EventId(5000)`). The audit sink reports
-    // PASS through the `SiFive` Test finisher once it has seen `ProcessSpawned`
-    // then `SyscallInvoked` — proving PID 1 reached U-mode, wrote its banner,
-    // and trapped back (the riscv64 sibling of the aarch64 / x86_64
-    // `spawn-init-qemu` verticals). Single CPU and a 60-second budget match
-    // the other boot-then-do-fixed-work riscv64 tests.
-    QemuTest {
-        package: "tairix-test-spawn-init-qemu-riscv64",
-        binary: "tairix-test-spawn-init-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
         cpus: 1,
         timeout: Duration::from_secs(60),
         ram_mib: None,
@@ -4171,40 +3235,18 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // Stage 3c: `tairix-test-timer-preempt-qemu-riscv64` is the riscv64
-    // half of the Stage-3 "timer interrupt drives the scheduler"
-    // per-sub-stage deliverable. It boots the `virt` board, reads the
-    // device-tree `timebase-frequency`, installs a `preempt`
-    // scheduler-tick callback, arms the SBI timer at 100 Hz + enables
-    // `sie.STIE`, and idles on `wfi` until the supervisor-timer trap path
-    // has driven the callback 20 times — proving the timer repeatedly
-    // delivers and re-arms — then writes the `SiFive` Test PASS finisher.
-    // A revert to no-timer scheduling never reaches the count, so the run
-    // times out and the harness reports the failure. Single CPU (the
-    // slice brings up one hart) and a 60-second budget match the other
-    // boot-then-do-fixed-work riscv64 tests.
-    QemuTest {
-        package: "tairix-test-timer-preempt-qemu-riscv64",
-        binary: "tairix-test-timer-preempt-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    // The spawn-init vertical (`tests/integration/spawn_init_vertical`) over the
+    // riscv64 production boot.
+    QemuTest::plain(
+        "tairix-test-spawn-init-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    // The timer vertical (`tests/integration/timer_vertical`) on riscv64: the
+    // re-armed one-shot fires again and again.
+    QemuTest::plain(
+        "tairix-test-timer-preempt-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
     // Stage 3c: `tairix-test-ipi-smp-qemu-riscv64` is the riscv64
     // multi-hart SMP deliverable. It boots the `virt` board with two
     // harts, derives the boot hart id at runtime (OpenSBI may boot on
@@ -4276,203 +3318,33 @@ static TESTS: &[QemuTest] = &[
         binary: "tairix-test-msi-isolation-qemu-riscv64",
         ..KERNEL_ARCH_BOOT_RISCV64
     },
-    // Stage 3c: `tairix-test-sched-drive-qemu-riscv64` is the riscv64
-    // "arch primitives drive the live scheduler" deliverable — the wiring
-    // that connects the `preempt` (timer + IPI) and `context` primitives
-    // into the architecture-neutral `kernel/sched` `Scheduler`, rather
-    // than the test-local counting callbacks the `timer_preempt` /
-    // `ipi_smp` verticals use. It boots the `virt` board, performs a real
-    // bidirectional `context::switch` round-trip (interrupts off), builds
-    // a real `tairix-kernel-sched-mlfq::Scheduler` over `RiscvArch`,
-    // installs the `preempt` timer callback and the IPI software-interrupt
-    // callback so both drive `Scheduler::on_timer_tick`, arms the 100 Hz
-    // SBI timer + IPI, spawns a batch of tasks, sends itself a directed
-    // IPI, and drives the cooperative `step` loop until every task has
-    // run. PASS once the supervisor-timer trap has driven the live
-    // scheduler >= 20 times and the IPI software-interrupt path has driven
-    // it at least once. A regression that fails to switch, dispatch,
-    // tick, or deliver the IPI either trips a dedicated failure finisher
-    // or never reaches PASS, so the run fails loudly. Single CPU (the
-    // slice brings up one hart) and a 60-second budget match the other
-    // boot-then-do-fixed-work riscv64 tests.
-    QemuTest {
-        package: "tairix-test-sched-drive-qemu-riscv64",
-        binary: "tairix-test-sched-drive-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // WIRING Stage W7 (`plans/WIRING.md` §3): the aarch64 "arch
-    // primitives drive the live scheduler" deliverable — the EL1/GICv2
-    // analogue of `sched_drive_qemu_riscv64`. It boots the `virt` board,
-    // performs a real bidirectional `context::switch` round-trip
-    // (interrupts off), builds a real `tairix-kernel-sched-mlfq::Scheduler`
-    // over `Aarch64Arch`, installs the `preempt` generic-timer callback
-    // and the GICv2 IPI (SGI) callback so both drive
-    // `Scheduler::on_timer_tick`, brings up the EL1 vectors + GICv2, arms
-    // the 100 Hz generic timer + IPI, spawns a batch of tasks, sends
-    // itself a directed IPI, and drives the cooperative `step` loop until
-    // every task has run. PASS once the generic-timer IRQ has driven the
-    // live scheduler >= 20 times and the IPI SGI path has driven it at
-    // least once. PI Stage P4 (`plans/PI.md`): the tick interval is sized
-    // from the timer frequency *discovered* from the embedded `virt` DTB
-    // (`kernel_arch::timer_frequency_hz`) and the GICv2 base is poisoned
-    // then rediscovered (`gic::configure_from_fdt`) before `gic::init`, so
-    // both the timer ticks and the IPI run over discovered values, not the
-    // pre-discovery defaults. A regression that fails to switch, dispatch,
-    // tick, or deliver the IPI either trips a dedicated failure finisher or
-    // never reaches PASS, so the run fails loudly. Single CPU (the slice
-    // brings up one core) and a 60-second budget match the other
-    // boot-then-do-fixed-work aarch64 tests.
-    QemuTest {
-        package: "tairix-test-sched-drive-qemu-aarch64",
-        binary: "tairix-test-sched-drive-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // SPAWN Stage SP1 (`plans/SPAWN.md` §1): the `kernel/core` kthread
-    // runtime proven on real silicon — two kernel-thread tasks ping-pong
-    // through the *real* `tairix_arch_api::ContextSwitch::switch` under the
-    // live scheduler, making that primitive a production scheduling path
-    // for the first time (until now it was exercised only by the W7
-    // `sched_drive` round-trip). It boots the `virt` board, reads the
-    // GICv2 base + timer rate from the embedded `virt` DTB and brings up
-    // the EL1 vectors + GICv2 (interrupts stay masked — dispatch is the
-    // cooperative `step` loop, so the kthread switches are the only
-    // mechanism under test), builds a real `tairix-kernel-sched-mlfq`
-    // `Scheduler` over `Aarch64Arch`, spawns two kthreads via
-    // `kernel_core::spawn_kthread` whose bodies `yield_now` back and forth,
-    // and drains the `step` loop. PASS once both kthreads have run their
-    // full ping-pong count and exited; a switch that never resumed its
-    // task stalls the drain and the harness reports a timeout (fail-loud). Single CPU and a 60-second budget match the other
-    // boot-then-do-fixed-work aarch64 tests.
-    QemuTest {
-        package: "tairix-test-kthread-switch-qemu-aarch64",
-        binary: "tairix-test-kthread-switch-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // SPAWN Stage SP1 (`plans/SPAWN.md` §1): the riscv64 sibling of the
-    // aarch64 kthread-switch vertical above — the same "two kthreads
-    // ping-pong through the *real* `tairix_arch_api::ContextSwitch::switch`
-    // under the live scheduler" proof, now on the riscv64 `virt` board, so
-    // the `kernel/core` kthread runtime is a production scheduling path on
-    // riscv64 too. It boots `virt`, reads the generic-timer rate from the
-    // firmware DTB (the verbatim `a1` pointer), builds a real
-    // `tairix-kernel-sched-eevdf` `Scheduler` over `RiscvArch`, spawns two
-    // kthreads via `kernel_core::spawn_kthread` whose bodies `yield_now`
-    // back and forth (interrupts stay masked — dispatch is the cooperative
-    // `step` loop), and drains the loop. PASS once both kthreads have run
-    // their full ping-pong count and exited; a switch that never resumed
-    // its task stalls the drain and the harness reports a timeout
-    // (fail-loud). Single CPU and a 60-second budget match
-    // the other boot-then-do-fixed-work riscv64 tests.
-    QemuTest {
-        package: "tairix-test-kthread-switch-qemu-riscv64",
-        binary: "tairix-test-kthread-switch-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // SPAWN Stage SP1 (`plans/SPAWN.md` §1): the x86_64 sibling of the
-    // kthread-switch vertical — the same "two kthreads ping-pong through
-    // the *real* `tairix_arch_api::ContextSwitch::switch` under the live
-    // scheduler" proof on the multiboot-loaded x86_64 kernel, so the
-    // `kernel/core` kthread runtime is a production scheduling path on
-    // x86_64 too. On the boot CPU it installs the per-CPU GDT/IDT, builds a
-    // real `tairix-kernel-sched-eevdf` `Scheduler` over the production
-    // `X86_64Arch` handle (no AP bring-up, no LAPIC timer — interrupts stay
-    // masked, so the spawn self-IPI is latched and never delivered), spawns
-    // two kthreads via `kernel_core::spawn_kthread` whose bodies `yield_now`
-    // back and forth, and drains the cooperative `step` loop. PASS once both
-    // kthreads have run their full ping-pong count and exited; a switch that
-    // never resumed its task stalls the drain and the harness reports a
-    // timeout (fail-loud). Single CPU and a 60-second budget
-    // match the other boot-then-do-fixed-work x86_64 tests.
-    QemuTest {
-        package: "tairix-test-kthread-switch-qemu-x86-64",
-        binary: "tairix-test-kthread-switch-qemu-x86-64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    // The scheduler-drive vertical (`plans/WIRING.md` W7): a context switch
+    // round-trips, a live MLFQ scheduler dispatches its tasks with the IPI
+    // live, and the timer, re-arming itself, then drives the idle scheduler.
+    // Only timer fires count toward the twenty it needs, so the spawns' own
+    // IPIs cannot stand in for a dead timer.
+    QemuTest::plain(
+        "tairix-test-sched-drive-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    // The same on aarch64, over the timer rate and the GIC the tree names
+    // (`plans/PI.md` P4).
+    QemuTest::plain(
+        "tairix-test-sched-drive-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
+    // The kernel-thread switch vertical: two kernel threads, one holding
+    // interrupt taking masked, hand the CPU back and forth through the
+    // production dispatch loop, each resuming under its own mask.
+    QemuTest::plain(
+        "tairix-test-kthread-switch-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
+    QemuTest::plain(
+        "tairix-test-kthread-switch-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    QemuTest::plain("tairix-test-kthread-switch-qemu-x86-64", X86_64_TARGET),
     // WIRING Stage W6 (`plans/WIRING.md` §3): the cross-CPU TLB-shootdown
     // HAL slice (`tairix_arch_api::CrossCpuTlbShootdown`) proven on real
     // emulated cores, one vertical per bare-metal port. riscv64: the boot
@@ -4485,7 +3357,7 @@ static TESTS: &[QemuTest] = &[
         package: "tairix-test-cross-cpu-tlb-shootdown-qemu-riscv64",
         binary: "tairix-test-cross-cpu-tlb-shootdown-qemu-riscv64",
         target: "riscv64gc-unknown-none-elf",
-        cpus: 2,
+        cpus: tairix_test_board_wire::TLB_CPUS,
         timeout: Duration::from_secs(60),
         ram_mib: None,
         disk_sectors: None,
@@ -4516,7 +3388,7 @@ static TESTS: &[QemuTest] = &[
         package: "tairix-test-cross-cpu-tlb-shootdown-qemu-aarch64",
         binary: "tairix-test-cross-cpu-tlb-shootdown-qemu-aarch64",
         target: "aarch64-unknown-none",
-        cpus: 2,
+        cpus: tairix_test_board_wire::TLB_CPUS,
         timeout: Duration::from_secs(60),
         ram_mib: None,
         disk_sectors: None,
@@ -4551,7 +3423,7 @@ static TESTS: &[QemuTest] = &[
         package: "tairix-test-cross-cpu-tlb-shootdown-qemu-x86-64",
         binary: "tairix-test-cross-cpu-tlb-shootdown-qemu-x86-64",
         target: X86_64_TARGET,
-        cpus: 2,
+        cpus: tairix_test_board_wire::TLB_CPUS,
         timeout: Duration::from_secs(60),
         ram_mib: None,
         disk_sectors: None,
@@ -4577,7 +3449,7 @@ static TESTS: &[QemuTest] = &[
         package: "tairix-test-cross-cpu-tlb-shootdown-qemu-x86-64",
         binary: "tairix-test-cross-cpu-tlb-shootdown-x2apic-qemu-x86-64",
         target: X86_64_TARGET,
-        cpus: 2,
+        cpus: tairix_test_board_wire::TLB_CPUS,
         timeout: Duration::from_secs(60),
         ram_mib: None,
         disk_sectors: None,
@@ -4602,7 +3474,7 @@ static TESTS: &[QemuTest] = &[
         package: "tairix-test-cross-cpu-tlb-shootdown-qemu-x86-64",
         binary: "tairix-test-ap-lacking-smap-qemu-x86-64",
         target: X86_64_TARGET,
-        cpus: 2,
+        cpus: tairix_test_board_wire::TLB_CPUS,
         timeout: Duration::from_secs(60),
         ram_mib: None,
         disk_sectors: None,
@@ -4620,126 +3492,25 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // Stage 3c: `tairix-test-memory-isolation-qemu-riscv64` is the riscv64
-    // half of the Stage-3 "memory-isolation test passes" per-sub-stage
-    // deliverable — the riscv64 analogue of `tairix-test-memory-isolation`
-    // (x86_64). It boots the `virt` board, builds a victim and an attacker
-    // Sv39 `paging::AddressSpace` (each identity-maps the low 4 GiB) that
-    // disagree on a single 64 GiB virtual address, installs a `fault`
-    // handler, switches `satp` to the attacker space, and reads that
-    // address: the MMU raises a load page fault, the handler confirms the
-    // cause / faulting address / victim-intact invariants, and writes the
-    // `SiFive` Test PASS finisher. A regression that fails to isolate the
-    // address never faults and trips the failure finisher instead. Single
-    // CPU (the slice brings up one hart) and a 60-second budget match the
-    // other boot-then-do-fixed-work riscv64 tests.
-    QemuTest {
-        package: "tairix-test-memory-isolation-qemu-riscv64",
-        binary: "tairix-test-memory-isolation-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // `tests/SECURITY.md` §5 / `PLAN.md` Stage 7 item E — the per-port
-    // `copy_from_user` hardware fault fix-up verticals. Each takes a
-    // *real* kernel-mode data fault inside the port's guarded user-copy
-    // window (read side and write side) and PASSes only when the fault
-    // surfaces as an error return from the copy — the trap handler
-    // redirected the saved PC to the window's fix-up — with the CPU
-    // continuing to run; the fatal fault handler reports FAILURE. The
-    // riscv64 member stands up a minimal identity-mapped kernel and the
-    // aarch64 one an empty process root around their trap-vector installers
-    // (which arm the Arch HAL
-    // guarded-copy slot); all three drive the one shared
-    // `tairix_arch_api::uaccess::conformance` checks. Single CPU and a
-    // 60-second budget match the other boot-then-do-fixed-work tests.
-    QemuTest {
-        package: "tairix-test-uaccess-fault-qemu-riscv64",
-        binary: "tairix-test-uaccess-fault-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    // The guarded user-copy verticals (`tests/integration/uaccess_vertical`): over
+    // the production boot, real in-window faults on both sides of the copy
+    // surface as errors, and the protection each port holds every CPU to stops a
+    // guarded copy reading a user page by its user address.
+    QemuTest::plain(
+        "tairix-test-uaccess-fault-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
     // The aarch64 member runs on the default model, which offers PAN: the
     // vertical proves the boot holds a CPU to it, so a kernel read of an EL0
     // page faults.
-    QemuTest {
-        package: "tairix-test-uaccess-fault-qemu-aarch64",
-        binary: "tairix-test-uaccess-fault-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain(
+        "tairix-test-uaccess-fault-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
     // The x86_64 member boots the **production** `tairix-kernel` pipeline
     // (the dedicated `#PF` entry install + guarded-copy arm live on the
     // real boot path) and drives the shared checks on `BootCompleted`.
-    QemuTest {
-        package: "tairix-test-uaccess-fault-qemu-x86_64",
-        binary: "tairix-test-uaccess-fault-qemu-x86_64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain("tairix-test-uaccess-fault-qemu-x86_64", X86_64_TARGET),
     // `plans/OPEN-DEFECTS.md` D83: every kernel-mode exception vector on
     // x86_64 carries a stub that names it and reaches the fatal report.
     // Boots the **production** `tairix-kernel` pipeline (the per-vector
@@ -4747,28 +3518,7 @@ static TESTS: &[QemuTest] = &[
     // executes `ud2`; the vertical's own fatal observer asserts the
     // reported syndrome decodes to vector 6 taken from kernel mode — a
     // check a vector-agnostic thunk could not satisfy.
-    QemuTest {
-        package: "tairix-test-kernel-exception-qemu-x86_64",
-        binary: "tairix-test-kernel-exception-qemu-x86_64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain("tairix-test-kernel-exception-qemu-x86_64", X86_64_TARGET),
     // `plans/OPEN-DEFECTS.md` D42 + D86: a ring-3 exception the kernel
     // cannot resolve kills the faulting task and leaves the CPU running.
     // Boots the **production** bring-up (which installs the user-fault
@@ -4803,59 +3553,15 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // `plans/OPEN-DEFECTS.md` D82, riscv64: the sibling of
-    // `tairix-test-stack-overrun-qemu-aarch64`. It reserves the kernel remap
-    // window, builds an Sv39 identity `AddressSpace` (which installs the
-    // window's shared slots), installs the S-mode trap vector + a `fault`
-    // handler, turns paging on, installs the window-backed stack tier, and
-    // draws one stack from it through the production
-    // `kstack::alloc_kernel_stack`. It checks the stack came from the window
-    // (not the software-canary heap fallback) and that its usable run is
-    // writable, then builds the live `tairix-kernel-sched-eevdf` `Scheduler`
-    // over `RiscvArch`, admits a kthread on that stack via
-    // `kernel_core::spawn_kthread_with_stack`, and drives the cooperative
-    // `step` loop. The body writes the highest byte of its guard slot — the
-    // first byte a contiguous downward overrun crosses — and the unmapped
-    // slot raises a synchronous store page fault *while the kthread runs*;
-    // the handler confirms the cause / faulting address and writes the
-    // `SiFive` Test PASS finisher. A slot left mapped lets the body return
-    // cleanly; the drain loop then reports FAILURE explicitly rather than
-    // passing. Single CPU and a 60-second budget match the other
-    // boot-then-do-fixed-work riscv64 tests.
-    QemuTest {
-        package: "tairix-test-stack-overrun-qemu-riscv64",
-        binary: "tairix-test-stack-overrun-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // Stage 4.D Item 4: `tairix-test-virtio-blk-mmio-riscv64` is the
-    // riscv64 `virt`-board MMIO analogue of the x86_64 virtio-blk-pci
-    // vertical — boot → build the virtio-MMIO bus from the device tree →
-    // provision an `MmioTransport` through the capability-gated
-    // `KernelMmioMapper` → arm the device's PLIC source + S-mode trap
-    // path → mint a `KernelVirtioHost` over a carved per-device DMA pool
-    // → load the signed virtio-blk `.rxe` → read sector 0 (verify the
-    // planted `byte[i] = i mod 256` pattern) → write+read-back sector 1 →
-    // `SiFive` Test PASS. The device-tail round-trip is the same shared
-    // code the x86_64 vertical runs. The 2048-sector backing image gives
-    // the planted sector-0 pattern plus headroom; single CPU and a
-    // 60-second budget match the other boot-then-do-fixed-work tests.
+    // D82: the window-backed kthread stack vertical
+    // (`tests/integration/stack_overrun_vertical`) over the riscv64 production
+    // boot.
+    QemuTest::plain(
+        "tairix-test-stack-overrun-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    // The block vertical (`tests/integration/virtio_qemu_support`) over the
+    // riscv64 production boot.
     QemuTest {
         package: "tairix-test-virtio-blk-mmio-riscv64",
         binary: "tairix-test-virtio-blk-mmio-riscv64",
@@ -4878,19 +3584,9 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // Stage 4 first-driver vertical (display class):
-    // `tairix-test-framebuffer-display-qemu-riscv64` boots the riscv64
-    // `virt`-board pipeline, programs QEMU's `ramfb` over the `fw_cfg`
-    // MMIO DMA interface so a static guest-RAM surface becomes a real
-    // scan-out framebuffer, publishes the geometry as a
-    // `FramebufferConfig` boot hand-off, then loads the signed
-    // framebuffer display `.rxe` through `tairix_drvhost::Host` and
-    // drives it through load -> use -> unload -> reload. "Use" maps the
-    // surface through the capability-gated `KernelMmioMapper` and
-    // `present`s a frame; a second independently-mapped window reads the
-    // pixels back to confirm they reached the scan-out memory. Any
-    // deviation flips the `SiFive` Test failure finisher. Single CPU and
-    // a 60-second budget match the other boot-then-do-fixed-work tests.
+    // The framebuffer-display vertical
+    // (`tests/integration/framebuffer_display_vertical`) over the riscv64
+    // production boot.
     QemuTest {
         package: "tairix-test-framebuffer-display-qemu-riscv64",
         binary: "tairix-test-framebuffer-display-qemu-riscv64",
@@ -4949,28 +3645,8 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // PI Stage P6c-2 (`plans/PI.md`): `tairix-test-kernel-arch-boot-aarch64`
-    // boots the *production* aarch64 `tairix-kernel` pipeline
-    // (`boot_aarch64::boot`) on the `virt` board all the way to
-    // `AuditEvent::BootCompleted` — the aarch64 analogue of the x86_64
-    // `kernel-arch-boot` and the riscv64 `kernel-arch-boot-riscv64` verticals.
-    // It types the direct map from the embedded `virt` device tree (QEMU's
-    // aarch64 `-kernel <ELF>` path passes no `x0` DTB pointer), discovers the
-    // rest of the board, builds the `BootMemoryMap`, installs the
-    // discovered-UART console + `svc` dispatch callback, and hands a validated
-    // `BootInfo` to `kernel_core::kernel_main`; the audit sink reports PASS
-    // through the ARM semihosting finisher — and only with the ramfb
-    // framebuffer boot console active: the run attaches `-device ramfb`, so the
-    // production pre-MMU video bring-up must discover the tree's `fw_cfg` node,
-    // program the scan-out over `lib/fwcfg`, and switch the console to the
-    // screen (`video::is_active`), proving the display path `cargo xtask run`
-    // relies on end to end. The run is `-smp 4` (matching the embedded tree's
-    // `/cpus`): after `EventId(4004)` the sink waits for the production SMP
-    // bring-up to PSCI-start all three secondaries and for each to attest
-    // `SecondaryCpuOnline` (`EventId(4072)`) from the kernel dispatch loop —
-    // the end-to-end multi-core boot proof; a `SecondaryCpuStartFailed`
-    // (`EventId(4071)`) is an immediate FAIL. A 60-second budget matches the
-    // other boot-then-do-fixed-work tests.
+    // PI Stage P6c-2: the production-boot vertical on aarch64, every secondary
+    // its tree declares required online.
     KERNEL_ARCH_BOOT_AARCH64,
     // `plans/IOMMU.md` IOM18.1: the same boot on a GICv3, every secondary
     // finding its redistributor, on the default model, under PAN.
@@ -4979,82 +3655,13 @@ static TESTS: &[QemuTest] = &[
         cpu: None,
         ..KERNEL_ARCH_BOOT_AARCH64
     },
-    // PI Stage P6c-3 (`plans/PI.md`): `tairix-test-spawn-init-qemu-aarch64`
-    // boots the *production* aarch64 `tairix-kernel` pipeline
-    // (`boot_aarch64::boot`) on the `virt` board, then drops into PID 1
-    // (`init`) in EL0 through the `InitSpawn` seam `boot_aarch64` installs
-    // into the `BootInfo` hand-off. After `kernel_core::kernel_main` emits
-    // `AuditEvent::BootCompleted` it builds the embedded `init` (`Run`) EL0
-    // image through the capability-checked, audited `spawn_and_enter`
-    // (emitting `ProcessSpawned`, `EventId(4030)`) and `eret`s into it;
-    // `init` returns and the `tairix-rt` runtime routes the return through
-    // the audited `exit` syscall, whose `svc` traps back through the EL1
-    // vector to the production dispatch callback (emitting `SyscallInvoked`,
-    // `EventId(5000)`). The audit sink reports PASS through the ARM
-    // semihosting finisher once it has seen `ProcessSpawned` then
-    // `SyscallInvoked` — proving PID 1 reached user mode and trapped back.
-    // Single CPU and a 60-second budget match the other
-    // boot-then-do-fixed-work tests.
-    QemuTest {
-        package: "tairix-test-spawn-init-qemu-aarch64",
-        binary: "tairix-test-spawn-init-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // SPAWN Stage SP3b (`plans/SPAWN.md`) + `plans/PI.md` P11:
-    // `tairix-test-spawn-session-qemu-aarch64` boots the *production*
-    // aarch64 `tairix-kernel` pipeline (`boot_aarch64::boot`) on the `virt`
-    // board with both the `InitSpawn` seam and the runtime `ProcessSpawn`
-    // producer installed. The aarch64 production boot embeds no program
-    // rows (`plans/APPS.md` deliverable 8): every service is spawned from
-    // its verified on-disk `/System` store bundle, so this vertical carries
-    // the shared encrypted-root whole-disk image (whose `/System` volume
-    // ships the complete signed bundles). After `kernel_main` emits
-    // `BootCompleted` it spawns PID 1 `init` into EL0 (`ProcessSpawned`,
-    // `EventId(4030)` #1); `init` writes its banner and supervises the
-    // session: it issues the audited `spawn` syscall (`SyscallInvoked`,
-    // `EventId(5000)`) for each service bundle and `wait`s on the children.
-    // The script first answers the root-unlock passphrase prompt; the
-    // unlock loads the volume's users database, so `login` — which waits
-    // for that database — draws its full-screen view (the `Username:`
-    // label inside the login box) and **blocks** in `stream_read` on the
-    // kernel-core `BlockingConsoleRead` backing. The runner then holds the
-    // scripted dialogue below with it: it types `root`, waits for the
-    // `Password` label (the minimal-diff renderer repaints only the
-    // changed cells over `Username:`, proving login read the username
-    // whole and advanced rather than crashing per keystroke), types a
-    // wrong password the authenticator refuses — the view then paints the
-    // red `1 failed attempt` line and returns to the username field — and
-    // finally types one character beyond the account format's shared
-    // `MAX_USERNAME_LEN` validation bound; the view refuses the over-long
-    // username whole (`LengthOutOfRange`), login records the console error
-    // and exits fail-closed; `init` reaps it and relaunches it. The audit sink
-    // reports PASS through the ARM semihosting finisher once it has seen
-    // the expected `ProcessSpawned` and audited-syscall counts — and the
-    // runner fails the run if the guest exits before every scripted prompt
-    // appeared and every line was sent, so a login that dies mid-dialogue
-    // cannot pass on its relaunch alone. Together that proves the
-    // disk-backed spawn path (read + verify + launch off the mounted
-    // volume), the interactive raw-mode read path, and supervision (reap +
-    // restart) end to end. Single CPU; the 120-second budget covers the
-    // unlock's key derivation on top of the boot-then-do-fixed-work
-    // baseline.
+    // The spawn-init vertical (`tests/integration/spawn_init_vertical`) over the
+    // aarch64 production boot.
+    QemuTest::plain(
+        "tairix-test-spawn-init-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
+    // The spawn-session vertical over the aarch64 production boot.
     QemuTest {
         package: "tairix-test-spawn-session-qemu-aarch64",
         binary: "tairix-test-spawn-session-qemu-aarch64",
@@ -5084,7 +3691,7 @@ static TESTS: &[QemuTest] = &[
     },
     // PI Design D P-3 (`plans/PI.md`):
     // `tairix-test-devmgr-hwtree-qemu-aarch64` boots the *production* aarch64
-    // `tairix-kernel` pipeline (`boot_aarch64::boot`) verbatim on the `virt`
+    // `tairix-kernel` pipeline (`aarch64::boot::boot`) verbatim on the `virt`
     // board and proves the **device-manager service's reactive observe loop**
     // end to end. PID 1 `init` now launches the perpetual `devmgr` service
     // (`/System/Services/devmgr`, in `spawn_layout::SPAWN_PROGRAMS`) before the
@@ -5140,258 +3747,29 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // SPAWN Stage SP2c (`plans/SPAWN.md` §1): the aarch64 EL0↔EL0 timeshare
-    // vertical — the first proof that two **user** (EL0) tasks timeshare one
-    // CPU under the live scheduler, on the `virt` board. It reads the GICv2
-    // base + timer rate from the embedded `virt` DTB (P3/P4), brings up the
-    // EL1 vectors + GICv2 (interrupts stay masked — dispatch is the cooperative
-    // `step` loop), and builds **two** hardware-isolated EL0 address spaces from
-    // the pure-Rust `tairix-test-el0-yielder` fixture (built PIE + converted to
-    // `rxe` by `build.rs`) through the capability-checked, audited
-    // `kernel_core::spawn_image`. It admits each as a resumable user kthread via
-    // `spawn_user_kthread` (its `pre_resume` hook reactivates that task's
-    // page-table root) and drains the `step` loop; the dispatch callback
-    // maps each task's `yield`/`exit` `svc` to `reschedule_current`, suspending
-    // the running task back to the dispatcher exactly as the production callback
-    // does. PASS once both tasks yielded their full count and exited; a switch
-    // that never resumes stalls the drain and the harness times out (fail-loud). Single CPU and a 60-second budget match the other
-    // boot-then-do-fixed-work aarch64 tests.
-    QemuTest {
-        package: "tairix-test-spawn-el0-timeshare-qemu-aarch64",
-        binary: "tairix-test-spawn-el0-timeshare-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // PI Stage D2b-2b-A P-1 (`plans/PI.md`): the aarch64 involuntary-preemption
-    // vertical — the proof that the production generic-timer IRQ preempts a
-    // **runaway** EL0 task on the `virt` board (the P-1a behavioural test the
-    // boot matrix only covered by non-regression). It reads the GICv2 base +
-    // timer rate from the embedded `virt` DTB (P3/P4), brings up the EL1 vectors
-    // + GICv2, and builds **one** hardware-isolated EL0 address space from the
-    // pure-Rust `tairix-test-el0-spinner` fixture (a `black_box`-guarded busy
-    // loop that issues no syscall, built PIE + converted to `rxe` by `build.rs`)
-    // through the capability-checked, audited `kernel_core::spawn_image`. It
-    // then arms the **production** preemption path verbatim (the `tairix_arch_aarch64::preempt` surface the bin crate's
-    // `arm_preemption` uses): a per-CPU `PreemptStorage`, an EL0-preemption
-    // callback that `reschedule_current(_, Yield)`s the running task, and the
-    // periodic generic timer; EL0 runs preemptible (`SPSR_EL0T_PREEMPTIBLE`), so
-    // a tick taken while the spinner runs traps to `LOWER_IRQ` and preempts it.
-    // Because the loop never traps, the only way it leaves EL0 before its final
-    // `exit` is an involuntary preemption. PASS once the preempt callback fired
-    // at least once AND the task — resumed mid-loop after each preemption —
-    // still completed and exited; a preemption that never fires (the `step`
-    // spins forever inside EL0) or a botched resume (the task never exits)
-    // times out (fail-loud). Single CPU; a 120-second budget
-    // covers the multi-tick busy loop under QEMU TCG.
-    QemuTest {
-        package: "tairix-test-preempt-el0-qemu-aarch64",
-        binary: "tairix-test-preempt-el0-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(120),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // Regression vertical for the interrupt-return-to-EL0 need-resched fix: prove
-    // a **non-timer** interrupt taken from EL0 involuntarily preempts a **sole**,
-    // CPU-bound EL0 task. Where the sibling above proves the *timer* preempts a
-    // *contended* task, this proves the behaviour the fix adds — the reported
-    // `stress --cpu 1` hang. It brings up the EL1 vectors + GICv2, builds one
-    // hardware-isolated EL0 address space from the same `tairix-test-el0-spinner`
-    // fixture, and wires the **production** preemption surface: the latch-gated
-    // EL0-preemption callback (reschedules only when `take_preempt_pending` is
-    // set — the `on_user_preempt_point` shape) and the shared production
-    // reschedule-IPI callback (`on_reschedule_ipi`). The
-    // spinner is the SOLE runnable task, so the tickless scheduler never arms the
-    // preemption timer; just before entering EL0 its kthread sends itself a
-    // reschedule SGI (a non-timer IRQ), which is taken on the first EL0
-    // instruction, latches need-resched, and — via the fix — drives the
-    // return-to-EL0 preempt point so the latch-gated callback reschedules. PASS
-    // once the callback rescheduled at least once AND the spinner, resumed
-    // mid-loop, still completed and exited. Before the fix the SGI only latched
-    // (the preempt point ran solely for the timer PPI) and the sole spinner ran
-    // unpreempted forever, timing out (fail-loud). Single CPU; a 120-second
-    // budget matches the sibling under QEMU TCG.
-    QemuTest {
-        package: "tairix-test-preempt-wake-qemu-aarch64",
-        binary: "tairix-test-preempt-wake-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(120),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // Deterministic regression for the syscall-return continuation boundary:
-    // a real EL0 parent completes an ordinary `clock_get` with a pending
-    // reschedule, CFQ runs a competing child that parks, and only then may the
-    // parent resume and receive its sentinel result. The child stays parked
-    // until the parent exits, so a missing parent requeue or corrupted saved
-    // exception frame cannot be hidden by another wake; either defect reaches
-    // the bounded harness timeout rather than a raised application deadline.
-    QemuTest {
-        package: "tairix-test-syscall-resume-qemu-aarch64",
-        binary: "tairix-test-syscall-resume-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // PI Stage D2b-2b-A P-1b (`plans/PI.md`): the riscv64 involuntary-preemption
-    // vertical — the cross-port sibling of the aarch64 preempt test, proving the
-    // production supervisor-timer interrupt preempts a **runaway** U-mode task on
-    // the `virt` board. It reads the `timebase-frequency` from the firmware DTB
-    // (the `a1` pointer), installs the S-mode trap vector via
-    // `trap::install_trap_vector` — NOT `init_traps`, so `sstatus.SIE` stays
-    // clear and the kernel itself is never preempted — and builds **one**
-    // hardware-isolated Sv39 U-mode address space from the pure-Rust
-    // `tairix-test-el0-spinner` fixture (a `black_box`-guarded busy loop that
-    // issues no syscall, built PIE + converted to `rxe` by `build.rs`) through
-    // the capability-checked, audited `kernel_core::spawn_image`. It then arms
-    // the **production** preemption path verbatim (the
-    // `tairix_arch_riscv64::preempt` surface the bin crate's `arm_preemption`
-    // uses): a per-hart `PreemptStorage`, a U-mode-preemption callback that
-    // `reschedule_current(_, Yield)`s the running task, and the periodic SBI
-    // timer (`init_local_preempt` sets `sie.STIE`). A supervisor-timer interrupt
-    // is taken while the spinner runs in U-mode by the privilege rule U < S, so
-    // the trap handler's SPP-gated preempt point fires. Because the loop never
-    // traps, the only way it leaves U-mode before its final `exit` is an
-    // involuntary preemption. PASS once the preempt callback fired at least once
-    // AND the task — resumed mid-loop after each preemption — still completed
-    // and exited; a preemption that never fires (the `step` spins forever inside
-    // U-mode) or a botched resume (the task never exits) times out (fail-loud). Single CPU; a 120-second budget covers the multi-tick
-    // busy loop under QEMU TCG.
-    QemuTest {
-        package: "tairix-test-preempt-el0-qemu-riscv64",
-        binary: "tairix-test-preempt-el0-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(120),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // PI Stage D2b-2b-A P-1c (`plans/PI.md`): the x86_64 involuntary-preemption
-    // vertical — the cross-port sibling of the aarch64/riscv64 preempt tests,
-    // proving the production LAPIC-timer interrupt preempts a **runaway**
-    // ring-3 task. Unlike the other ports, the ring-3 transition needs the GDT
-    // ring-3 selectors, the TSS, and `syscall`/`IA32_LSTAR` entry installed, so
-    // the test boots the production `tairix-kernel` pipeline (which also
-    // programs the periodic LAPIC timer in `preempt::init_local_preempt`); only
-    // the audit sink is replaced. On `BootCompleted` it enables
-    // `IA32_EFER.NXE`, builds **one** hardware-isolated ring-3 address space
-    // from the pure-Rust `tairix-test-el0-spinner` fixture (a
-    // `black_box`-guarded busy loop that issues no syscall, built PIE +
-    // converted to `rxe` by `build.rs`) through the capability-checked, audited
-    // `kernel_core::spawn_image`, and admits it as a resumable user kthread
-    // whose `pre_resume` hook reloads CR3 and repoints **both** the per-CPU
-    // `syscall` entry stack (`syscall_entry::set_kernel_rsp0`) and the
-    // `TSS.RSP0` trap stack (`percpu::install_tss_rsp0`) at the task's own
-    // kernel stack. It then arms the **production** ring-3-preemption path
-    // verbatim (the `tairix_arch_x86_64::preempt::set_preempt_callback` surface
-    // the bin crate's `install_irq_dispatch` uses): a callback that
-    // `reschedule_current(_, Yield)`s the running task. Ring 3 runs preemptible
-    // (`userentry`'s `IF`-set `RFLAGS`), so a LAPIC-timer tick taken while the
-    // spinner runs lands on the timer ISR and (gated on the saved `CS` RPL)
-    // drives the preempt point. Because the loop never traps, the only way it
-    // leaves ring 3 before its final `exit` is an involuntary preemption. PASS
-    // once the preempt callback fired at least once AND the task — resumed
-    // mid-loop after each preemption — still completed and exited; a preemption
-    // that never fires (the `step` spins forever inside ring 3) or a botched
-    // resume (the task never exits) times out (fail-loud). Single CPU; a
-    // 120-second budget covers the multi-tick busy loop under QEMU TCG. A
-    // model offering SMEP and UMIP without SMAP, so every entry is taken where
-    // `clac` does not exist under a non-empty set; the guest fails unless the
-    // kernel holds exactly those two.
-    QemuTest {
-        package: "tairix-test-preempt-el0-qemu-x86-64",
-        binary: "tairix-test-preempt-el0-qemu-x86-64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(120),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: Some("qemu64,+smep,+umip"),
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    // The IPI-preemption vertical: a reschedule IPI a lone spinner takes in
+    // user mode, which is not a tick, preempts it exactly once.
+    QemuTest::plain(
+        "tairix-test-preempt-wake-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
+    QemuTest::plain(
+        "tairix-test-preempt-wake-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    QemuTest::plain("tairix-test-preempt-wake-qemu-x86-64", X86_64_TARGET),
+    // The syscall-continuation vertical: a call returning while a preemption
+    // is owed suspends its task with the result on its kernel stack, another
+    // task runs and parks, and the first resumes with its result intact.
+    QemuTest::plain(
+        "tairix-test-syscall-resume-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
+    QemuTest::plain(
+        "tairix-test-syscall-resume-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    QemuTest::plain("tairix-test-syscall-resume-qemu-x86-64", X86_64_TARGET),
     // PLAN.md P-5 (2026-06-23 amendment): the aarch64
     // in-kernel interrupt-delivery / non-preemption vertical — the dual of the
     // `preempt-el0` tests. Where those prove a runaway **EL0** task IS
@@ -5467,284 +3845,59 @@ static TESTS: &[QemuTest] = &[
         binary: "tairix-test-fiq-selfsample-gicv3-qemu-aarch64",
         ..FIQ_SELFSAMPLE_AARCH64
     },
-    // PLAN.md Stage 4.HW: the aarch64 driver-spawn handshake vertical — the
-    // proving slice of the kernel-side production driver spawner. The build
-    // script compiles the pure-Rust driver-stub fixture
-    // (`tairix-test-driver-register-program`) PIE and converts it to an
-    // `rxe` blob carrying the kernel's syscall CFI tag, registered under a
-    // `/System/Drivers/` path. On boot the test discovers the board from the
-    // embedded `virt` DTB, brings up the GIC, builds a
-    // live `kernel/mem` FrameAllocator, binds the reply Port (send-gated on
-    // a driver-class capability) into a live `RwLock<PortRegistry>`,
-    // installs the production `KernelDispatchHook` through a
-    // `DispatchCallbackSlot`, and spawns the stub through the production
-    // parameterised `Aarch64ProcessSpawn` image builder via the exported
-    // `KernelSpawnCtx` admit path — driver-class caps plus the reply
-    // endpoint id in `arg(1)`, exactly the hand-off the driver host gives a
-    // spawned driver. The host side drives the cooperative `step` loop,
-    // polling `Port::recv` under a bounded budget; the stub reads `arg(1)`,
-    // sends `DriverRegisterReply::registered(...)` over the production
-    // `ipc_send` path (caller-context resolution, copy-in, capability-gated
-    // `Port::send`), and exits. PASS once the fail-closed-decoded reply
-    // round-trips the stub's pinned handle; any shortfall writes a distinct
-    // failure finisher or times out (fail-loud). Single CPU
-    // and a 60-second budget match the other boot-then-do-fixed-work
-    // aarch64 tests.
-    QemuTest {
-        package: "tairix-test-driver-spawn-qemu-aarch64",
-        binary: "tairix-test-driver-spawn-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // plans/USB.md U1: the aarch64 driver-*unload* vertical — the symmetric
-    // partner of the driver-spawn handshake above. It reuses the same signed
-    // driver-stub fixture and the production devmgr-driven autoload/spawn path
-    // (discover the `virt` board, build the live registries,
-    // `DeviceManager::autoload` through `SpawnDriverLoader` +
-    // `InitCtxDriverProcessSpawn` over `Aarch64ProcessSpawn` image builder), so
-    // the driver is admitted Ready with its capability record +
-    // address-space-registry entry minted. It then drives the production unload
-    // mechanism `InitSpawnCtx::terminate_driver_process` (the seam the
-    // driver-store server runs for `StoreRequest::Unload`) and asserts the
-    // scheduler task was reaped (live-task count 1→0) and its caps + address
-    // space reclaimed, and that a second unload of the now-gone handle fails
-    // closed with `NotFound` (idempotent). PASS once teardown reclaimed
-    // everything; any shortfall writes a distinct failure finisher or times out
-    // (fail-loud). The driver is never dispatched, so it issues no syscall and
-    // needs no reply port. Single CPU and a 60-second budget match the
-    // driver-spawn vertical.
-    QemuTest {
-        package: "tairix-test-driver-unload-qemu-aarch64",
-        binary: "tairix-test-driver-unload-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // SPAWN Stage SP5b-2 (`plans/SPAWN.md` §1): the aarch64 `mem_map`/
-    // `mem_unmap` vertical — the first proof that an EL0 process obtains and
-    // releases anonymous `RW` memory at runtime via `abi-v1`, on the `virt`
-    // board. It reads the GICv2 base + timer rate from the embedded `virt` DTB
-    // (P3/P4), brings up the EL1 vectors + GICv2, and builds **one** hardware-
-    // isolated EL0 address space from the pure-Rust `tairix-test-mem-map`
-    // fixture (built PIE + converted to `rxe` by `build.rs`) through the
-    // capability-checked, audited `kernel_core::spawn_image`. It **retains** that
-    // space live behind a `kernel_core::MemMap` producer backed by
-    // `kernel_mem::map_anonymous`/`unmap_anonymous`, admits the program as a
-    // resumable user kthread (`spawn_user_kthread`), and routes the
-    // program's `mem_map`/`mem_unmap` `svc`s through the producer. The fixture
-    // maps a region (FIXED), writes+verifies a pattern, unmaps it, then touches
-    // the released range; the fault handler reports the use-after-unmap data
-    // abort as PASS. A verification failure exits early (a distinct finisher)
-    // and a missing fault stalls the drain (fail-loud). Single
-    // CPU and a 60-second budget match the other boot-then-do-fixed-work
-    // aarch64 tests.
-    QemuTest {
-        package: "tairix-test-mem-map-qemu-aarch64",
-        binary: "tairix-test-mem-map-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // M1 file-mapping remainder (`docs/src/architecture/memory.md` §7o): the
-    // aarch64 demand-paged `file_map` vertical — the end-to-end proof of the
-    // **production** `KernelSyscallHandlers` fault path. The chassis installs
-    // the production `KernelDispatchHook` through a `DispatchCallbackSlot`
-    // (production `LiveMemMap` producer for `mem_map` *and* `file_map`, a
-    // read-only in-guest filesystem double serving one fixture file, a real
-    // `KernelProcessWait`, a `ProgramRegistry` carrying the three child
-    // roles) and binds the production user-fault resolver to the same slot.
-    // The four-role fixture program's parent is spawned through the
-    // production `InitSpawnCtx::spawn_driver_process` seam and drives the
-    // children through production `spawn` + `wait`: `verify` demand-faults
-    // the mapping's first/interior/EOF-straddle pages (bytes + zero fill),
-    // proves the mapping survives `fs_close`, hands an untouched mapped page
-    // to `fs_open` as its path buffer (the syscall copy-path fault-resolution
-    // proof), and unmaps (exit 0); `wild` reads after unmap and `store`
-    // writes to the read-only mapping — both fault-killed, exit 139, observed
-    // by the parent through `wait`. PASS once the chassis reaps a parent exit
-    // of 0; every failure site carries a distinct finisher (the parent's
-    // diagnostic exit code is folded in). Single CPU and a 60-second budget
-    // match the other boot-then-do-fixed-work aarch64 tests.
-    QemuTest {
-        package: "tairix-test-file-map-qemu-aarch64",
-        binary: "tairix-test-file-map-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    // PLAN.md Stage 4.HW: the signed stub driver, autoloaded for a discovered
+    // node through the production device manager, signed spawn loader and
+    // driver spawn, finds its reply port by name, checks its one
+    // register-window grant and replies over production IPC. PASS on the
+    // expected handle and a stub exit of 0.
+    QemuTest::plain(
+        "tairix-test-driver-spawn-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
+    QemuTest::plain(
+        "tairix-test-driver-spawn-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    QemuTest::plain("tairix-test-driver-spawn-qemu-x86_64", X86_64_TARGET),
+    // plans/USB.md U1: the same stub, admitted but never run, torn down
+    // through the production unload. PASS once its task and capability record
+    // are reclaimed and a second unload is refused as unknown.
+    QemuTest::plain(
+        "tairix-test-driver-unload-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
+    QemuTest::plain(
+        "tairix-test-driver-unload-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    QemuTest::plain("tairix-test-driver-unload-qemu-x86_64", X86_64_TARGET),
+    // SPAWN Stage SP5b-2 (`plans/SPAWN.md` §1): the anonymous-memory vertical on
+    // the user chassis. The program maps a region where the kernel places it,
+    // releases it, maps the same range `FIXED`, verifies a pattern there and
+    // unmaps it; its read of the released range must kill it, audited as a read
+    // fault.
+    QemuTest::plain("tairix-test-mem-map-qemu-aarch64", "aarch64-unknown-none"),
+    // The file-mapping vertical (`tests/integration/file_map_vertical`) on the
+    // user chassis.
+    QemuTest::plain("tairix-test-file-map-qemu-aarch64", "aarch64-unknown-none"),
     // The riscv64 twin of the file-map vertical above: the same four-role
     // fixture program and production `KernelDispatchHook` chassis, driven on
     // the riscv64 `virt` board through the S-mode trap path (load *and*
     // store/AMO U-mode page faults offered to the production resolver) and
     // the riscv64 production spawn producer.
-    QemuTest {
-        package: "tairix-test-file-map-qemu-riscv64",
-        binary: "tairix-test-file-map-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // The SP11c demand-grown user-stack vertical
-    // (`docs/src/architecture/memory.md` §7c): the end-to-end proof that a
-    // spawned process's stack grows on fault inside its reserved span,
-    // bounded by the settable `StackBytes` limit, with the below-span guard
-    // page staying fatal. The chassis installs the production
-    // `KernelDispatchHook` through a `DispatchCallbackSlot` (production
-    // `LiveMemMap` producer backing both `mem_map` and the stack-growth
-    // fault path, a real `KernelProcessWait`, a `ProgramRegistry` carrying
-    // the three child roles with parameters derived from the one shared
-    // `spawn_layout` policy) and binds the production user-fault resolver
-    // to the same slot. The four-role fixture program's parent is spawned
-    // through the production `InitSpawnCtx::spawn_driver_process` seam and
-    // drives the children through production `spawn` + `wait`: `grow`
-    // recurses far past the eagerly committed stack top, verifying every
-    // frame's bytes survive the fault-driven growth (exit 0); `limit`
-    // lowers its own `StackBytes` soft bound via `rlimit_set` and recurses
-    // past it — fault-killed, exit 139; `guard` reads the unmapped guard
-    // page below the reserved span — fault-killed, exit 139. PASS once the
-    // chassis reaps a parent exit of 0; every failure site carries a
-    // distinct finisher (the parent's diagnostic exit code is folded in).
-    // Single CPU and a 60-second budget match the other
-    // boot-then-do-fixed-work aarch64 tests.
-    QemuTest {
-        package: "tairix-test-stack-grow-qemu-aarch64",
-        binary: "tairix-test-stack-grow-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // The STRESSTEST ST2 memory-pinning plus one-vCPU IPC control: end-to-end
-    // proof of
-    // the `mem_pin`/`mem_unpin` pair through the production
-    // `KernelDispatchHook` on real traps. The five-role fixture program's
-    // parent is spawned through the production
-    // `InitSpawnCtx::spawn_driver_process` seam and drives the children
-    // through production `spawn` + `wait`: `deny` (no `CAP_MEM_PIN`) sees
-    // `mem_pin` refused `PermissionDenied` at the audited dispatcher gate
-    // while the ungated `mem_unpin` still succeeds; `pin` lowers its own
-    // `pinned-memory-bytes` bound via `rlimit_set`, pins itself
-    // (idempotently), sees an over-budget `mem_map` refused `OutOfRange`
-    // and a within-budget one succeed, unpins, and sees the formerly
-    // refused map succeed; `child` is spawned by the *pinned* parent and
-    // its over-budget map succeeds — the pin mark is never inherited even
-    // though the lowered limit is. PASS once the chassis reaps a parent
-    // exit of 0; every failure site carries a distinct finisher (the
-    // parent's diagnostic exit code is folded in). It then performs 64
-    // private call/reply cycles with saved integer/FP/stack/address-space
-    // checks as the one-CPU migration control.
-    QemuTest {
-        package: "tairix-test-mem-pin-qemu-aarch64",
-        binary: "tairix-test-mem-pin-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain(
+        "tairix-test-file-map-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    // The stack-growth vertical (`tests/integration/stack_grow_vertical`) on the
+    // user chassis.
+    QemuTest::plain(
+        "tairix-test-stack-grow-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
+    // The memory-pinning vertical (`tests/integration/mem_pin_vertical`) on the
+    // user chassis.
+    QemuTest::plain("tairix-test-mem-pin-qemu-aarch64", "aarch64-unknown-none"),
     QemuTest {
         package: "tairix-test-mem-pin-migration-qemu-aarch64",
         binary: "tairix-test-mem-pin-migration-qemu-aarch64",
@@ -5767,116 +3920,27 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // The USERS U4 service-ceiling vertical: the end-to-end proof that a
-    // service account's compiled capability ceiling binds a lying manifest
-    // through the production `KernelDispatchHook` on real traps. The
-    // two-role fixture program's parent is spawned through the production
-    // `InitSpawnCtx::spawn_driver_process` seam holding `CAP_PROC_SPAWN` +
-    // `CAP_SPAWN_AS_USER` and switches the `svc` role into the devmgr
-    // account through the production `spawn` syscall, with the real
-    // compiled system identity table resolving the switch. `svc`'s
-    // registered manifest deliberately requests devmgr's ceiling plus every
-    // sibling service's defining capability; running as devmgr, its own
-    // `SYSINFO_HW`-gated `hw_tree_read` succeeds while an identity switch,
-    // `users_db_read`, `seat_switch`, and `sysinfo_introspect` are each
-    // refused `PermissionDenied` at the audited dispatcher gate — a
-    // compromised service cannot borrow a sibling's authority even when its
-    // manifest lies (`plans/USERS.md` U4). PASS once the chassis reaps a
-    // parent exit of 0; every failure site carries a distinct finisher (the
-    // parent's diagnostic exit code is folded in). Single CPU and a
-    // 60-second budget match the other boot-then-do-fixed-work aarch64
-    // tests.
-    QemuTest {
-        package: "tairix-test-service-ceiling-qemu-aarch64",
-        binary: "tairix-test-service-ceiling-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // The FIX-IO IO2 block-transport fault vertical: the live-kernel proof
-    // that the bounded submit/reap block seam contains a wedged device
-    // (`plans/FIX-IO.md` IO2). The host doubles cannot express it, because
-    // the per-request deadline, the `CallReply` wait-set source, and the
-    // ticket lifecycle are all kernel machinery. The chassis installs the
-    // production `KernelDispatchHook` and spawns one EL0 fixture holding only
-    // `CAP_IPC_ENDPOINT`; the fixture stands up a healthy block service
-    // (driven by the shared `blkio::serve_request_recovering` engine over a
-    // fault-injecting device, consumed through the production `RemoteBlock`)
-    // beside a wedged one that is never serviced. It proves a transient blip
-    // is ridden out inside the shared per-class reissue budget, a blip that
-    // outlasts it fails closed as the typed transient class, a bad sector
-    // keeps its own medium-error class, and an outstanding wedged request
-    // neither stalls the healthy device nor completes early before its
-    // elapsed deadline wakes the parked reaper and the claim reaps
-    // `TimedOut`. PASS once the chassis reaps a fixture exit of 0; every
-    // failure site carries a distinct finisher (the fixture's diagnostic exit
-    // code is folded in). Single CPU; the 60-second budget is the usual
-    // inactivity ceiling — the run itself is dominated by the consumer's
-    // reissue pacing, a third of the class's grace window per reissue.
-    QemuTest {
-        package: "tairix-test-blkio-fault-qemu-aarch64",
-        binary: "tairix-test-blkio-fault-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    // USERS U4: the service-ceiling vertical
+    // (`tests/integration/service_ceiling_vertical`) on the user chassis.
+    QemuTest::plain(
+        "tairix-test-service-ceiling-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
+    // The block-I/O fault vertical (`tests/integration/blkio_fault_vertical`) on
+    // the user chassis.
+    QemuTest::plain(
+        "tairix-test-blkio-fault-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
     // The riscv64 twin of the stack-grow vertical above: the same
     // four-role fixture program and production `KernelDispatchHook`
     // chassis, driven on the riscv64 `virt` board through the S-mode trap
     // path (load *and* store/AMO U-mode page faults offered to the
     // production resolver) and the riscv64 production spawn producer.
-    QemuTest {
-        package: "tairix-test-stack-grow-qemu-riscv64",
-        binary: "tairix-test-stack-grow-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain(
+        "tairix-test-stack-grow-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
     // The x86_64 twin of the stack-grow verticals above (SP11e): the same
     // four-role fixture program and production `KernelDispatchHook`
     // composition, driven through the shared production board bring-up
@@ -5886,125 +3950,24 @@ static TESTS: &[QemuTest] = &[
     // `DISPATCH_SLOT`, so ring-3 `#PF`s (reads *and* writes) reach the
     // production stack-growth resolver over the x86_64 dedicated `#PF`
     // entry and the x86_64 production spawn producer.
-    QemuTest {
-        package: "tairix-test-stack-grow-qemu-x86_64",
-        binary: "tairix-test-stack-grow-qemu-x86_64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // The THREADS `T3b-u` lightweight-thread vertical (aarch64): prove threads
-    // end to end over the production `KernelDispatchHook` chassis, which here
-    // also carries a real `KernelProcessSignal` — a group `exit` has to drive
-    // every sibling to its stopping point, and `thread_create` refuses a group
-    // that cannot be stopped. The fixture program's parent is spawned
-    // through the production `InitSpawnCtx::spawn_driver_process` seam and
-    // drives each child through production `spawn` + `wait`: `counter`
-    // (contended futex `Mutex` over one address space), `rendezvous` (a
-    // `Condvar` wait that completes only because it genuinely parked — a spin
-    // would starve the notifier on this single-CPU cooperative drive), `tls`
-    // (each thread reads its own magic through its psABI thread pointer, before
-    // and after a trap), `exitearly` (the kernel's clear-on-exit word releases
-    // a joiner), `reapchild` (a child spawned and reaped from a thread that is
-    // not the group's leader, so the blocking `wait` has to park the calling
-    // thread rather than the leader), `groupexit` (a sibling parked in the
-    // kernel, reapable only because the group exit reached it), and a session
-    // (`docs/src/architecture/sessions.md`): killing its anchor must end its
-    // member, a session nested in it and a member's anchored child — the
-    // pipe they all hold reaches end-of-stream only then — while a process
-    // outside it runs on. PASS once the chassis reaps a parent exit of 0.
-    // Single CPU and a 60-second budget match the sibling boot-then-do-fixed-work
-    // tests.
-    QemuTest {
-        package: "tairix-test-threads-qemu-aarch64",
-        binary: "tairix-test-threads-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain("tairix-test-stack-grow-qemu-x86_64", X86_64_TARGET),
+    // The threads vertical (`tests/integration/threads_vertical`) on the user
+    // chassis.
+    QemuTest::plain("tairix-test-threads-qemu-aarch64", "aarch64-unknown-none"),
     // The riscv64 twin of the threads vertical above: the same fixture
     // program and production chassis, driven on the riscv64 `virt` board through
     // the S-mode trap path, so each thread's `tp` is the port's own per-task
     // thread pointer.
-    QemuTest {
-        package: "tairix-test-threads-qemu-riscv64",
-        binary: "tairix-test-threads-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain(
+        "tairix-test-threads-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
     // The x86_64 twin of the threads verticals above: the same fixture
     // program, driven through the shared production board bring-up
     // (`bring_up_bsp`) with the hook installed into the production
     // `DISPATCH_SLOT`, so each thread's `FS` base is reloaded by the kernel at
     // every switch-in (the register is privileged on this port).
-    QemuTest {
-        package: "tairix-test-threads-qemu-x86_64",
-        binary: "tairix-test-threads-qemu-x86_64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain("tairix-test-threads-qemu-x86_64", X86_64_TARGET),
     // The PC17 / BR26 code-installation vertical (aarch64): the parent of the
     // `code_install_program` fixture, holding `CAP_JIT_MAP_EXEC` over the
     // production `KernelDispatchHook`, has a sandboxed compiler write
@@ -6014,619 +3977,64 @@ static TESTS: &[QemuTest] = &[
     // no part, and the target releases its code with `mem_unmap`. PASS once
     // the chassis reaps a parent exit of 0. Single CPU and a 60-second budget
     // match the sibling boot-then-do-fixed-work tests.
-    QemuTest {
-        package: "tairix-test-code-install-qemu-aarch64",
-        binary: "tairix-test-code-install-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain(
+        "tairix-test-code-install-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
     // The riscv64 twin of the code-installation vertical above: each install
     // fences instruction fetch through the SBI remote `fence.i`.
-    QemuTest {
-        package: "tairix-test-code-install-qemu-riscv64",
-        binary: "tairix-test-code-install-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain(
+        "tairix-test-code-install-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
     // The x86_64 twin of the code-installation verticals above, driven
     // through the shared production board bring-up.
-    QemuTest {
-        package: "tairix-test-code-install-qemu-x86_64",
-        binary: "tairix-test-code-install-qemu-x86_64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // The S8b parser-sandbox vertical (`docs/src/security/sandbox.md`;
-    // `plans/APPS.md` S8b): prove the `lib/sandbox` seam end
-    // to end over the S8a kernel sandbox spawn mode on the aarch64 `virt`
-    // board. The chassis installs the production `KernelDispatchHook`
-    // (LiveMemMap for the `tairix-rt` heaps, a real `KernelProcessWait`, a
-    // `ProgramRegistry` carrying the fixture's four worker paths) and
-    // spawns the five-role fixture program's parent through the production
-    // `InitSpawnCtx::spawn_driver_process` seam. The parent drives the
-    // seam over the real syscalls: container + instruction decode of valid
-    // and malformed inputs through a genuinely sandboxed decode worker
-    // (its own binary spawned via `SpawnAttach::sandbox` over pipes), real
-    // crash containment (a worker that exits without serving yields a
-    // typed error, a logged crash event, and a surviving caller), the
-    // syscall wall probed from inside a live sandbox (`fs_open`/`spawn`
-    // refused while the pipe reply crosses), and the duplex session seam
-    // driven from a wait-set holding `Stream` on the reply descriptor and
-    // `StreamRoom` on the request one, pushing twice a pipe's worth of
-    // frames at a worker that answers none of them — which completes only
-    // if the room wake fires — the supervised session replacing a
-    // stream worker that crashed mid-conversation only after its paced
-    // delay, and a worker that never answers failing its request at its
-    // deadline and being killed and reaped. PASS once the chassis reaps a
-    // parent exit of 0; every failure site carries a distinct finisher
-    // (the parent's diagnostic exit code is folded in). Single CPU and a
-    // 60-second budget match the other boot-then-do-fixed-work aarch64
-    // tests.
-    QemuTest {
-        package: "tairix-test-sandbox-qemu-aarch64",
-        binary: "tairix-test-sandbox-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // PI Stage 5d-0-ii (b′)-2 (`plans/PI.md`): the aarch64 `mmio_map` vertical —
-    // the first proof that an EL0 driver maps a **granted device MMIO window**
-    // at runtime via `abi-v1` `mmio_map` over the per-task **retained live
-    // address space**, on the `virt` board. It reads the GICv2 base + timer
-    // rate from the embedded `virt` DTB (P3/P4), brings up the EL1 vectors +
-    // GICv2, and builds **one** hardware-isolated EL0 address space from the
-    // pure-Rust `tairix-test-mmio-map` fixture (built PIE + converted to `rxe`
-    // by `build.rs`) through the capability-checked, audited
-    // `kernel_core::spawn_image`. It wraps that space in the production
-    // `kernel_mem::LiveSpace` and admits the program through the production
-    // `kernel_core::spawn_user_kthread_with_stack_live`, so the retained space
-    // is published on the per-CPU live-space slot while the program runs
-    // (exactly the production aarch64 spawn path). It mints the task a grant
-    // for the first `virt` virtio-MMIO transport window and routes the
-    // program's `mmio_map` `svc` through `with_current_live_space` +
-    // `LiveSpace::map_device_window`; the program reads the device's
-    // `MagicValue` register (`0x74726976`) back through the mapped, caching-
-    // disabled window and exits 0, which the dispatch callback reports as PASS.
-    // A refused map, the wrong register value, an unexpected syscall, or no
-    // exit trips a distinct finisher or times out (fail-loud).
-    // The registry-backed grant owner-check is host-proven in
-    // `kernel/core`. Single CPU and a 60-second budget match the other
-    // boot-then-do-fixed-work aarch64 tests.
-    QemuTest {
-        package: "tairix-test-mmio-map-qemu-aarch64",
-        binary: "tairix-test-mmio-map-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // SPAWN Stage SP5b-2 (`plans/SPAWN.md` §1): the riscv64 `mem_map`/
-    // `mem_unmap` vertical — the riscv64 sibling of the aarch64 vertical above,
-    // proving a U-mode process obtains and releases anonymous `RW` memory at
-    // runtime via `abi-v1` on the `virt` board. It stands up an Sv39 address
-    // space (identity-mapping the kernel + MMIO), activates `satp`, installs
-    // the trap vector + a dispatch callback + a fault handler, and builds
-    // **one** hardware-isolated U-mode address space from the same pure-Rust
-    // `tairix-test-mem-map` fixture (built PIE + converted to `rxe` by
-    // `build.rs`) through the capability-checked, audited
-    // `kernel_core::spawn_image`. It **retains** that space live behind a
-    // `kernel_core::MemMap` producer backed by
-    // `kernel_mem::map_anonymous`/`unmap_anonymous`, then `sret`s straight into
-    // the program (no scheduler — the single task only direct-returns from its
-    // `ecall`s, so the riscv64 cooperative-switch trap-save path is not on the
-    // critical path); the dispatch callback routes the program's
-    // `mem_map`/`mem_unmap` `ecall`s through the producer. The fixture maps a
-    // region (FIXED), writes+verifies a pattern, unmaps it, then touches the
-    // released range; the fault handler reports the use-after-unmap page fault
-    // as PASS. A verification failure exits early (a distinct finisher) and a
-    // missing fault stalls (fail-loud). Single CPU and a
-    // 60-second budget match the other boot-then-do-fixed-work riscv64 tests.
-    QemuTest {
-        package: "tairix-test-mem-map-qemu-riscv64",
-        binary: "tairix-test-mem-map-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // The riscv64 trap-entry thread-pointer discipline
-    // (`kernel/arch/riscv64/src/trap.s`). `tp` is both the RISC-V psABI thread
-    // pointer U-mode writes freely and this port's per-hart kernel identity
-    // anchor, so a vector that let the U-mode value survive into the handler
-    // would let a task name a *different* hart and steer the kernel onto that
-    // core's per-CPU state (resume handle, dispatch slot, live address space).
-    // The adversarial fixture (`tests/integration/tp_probe_program`) writes a
-    // hostile sentinel into `tp` before every `ecall` and checks its own value
-    // came back; the dispatch callback reads `smp::current_hartid()` on every
-    // `ecall` and fails the run if it is not the true boot hart. PASS needs all
-    // three: the true hart id every time, a zero exit (both round trips
-    // intact), and both rounds actually run — each shortfall has its own
-    // finisher, and a guest that never exits trips the harness timeout.
-    // **Two CPUs** so the sentinel's low-bit `1` names a real sibling CPU: with
-    // one hart a hostile id would fail to map and fall back to the boot CPU,
-    // masking the very defect this test witnesses.
-    QemuTest {
-        package: "tairix-test-tp-isolation-qemu-riscv64",
-        binary: "tairix-test-tp-isolation-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 2,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // PI Stage RV-X1 (`plans/PI.md` §X tail): the riscv64 single-resumable-
-    // user-kthread vertical — the first proof that a U-mode task is admitted as
-    // a *resumable* user kthread on riscv64 and cooperatively parks/resumes
-    // under the live scheduler over the RV1 park-safe trap path, the cross-port
-    // sibling of the x86_64 X1 vertical and the aarch64 SP2c timeshare (one
-    // task; the two-task `sscratch` per-task repointing is RV-X2). On boot it
-    // reads the generic-timer rate from the firmware device tree, stands up an
-    // Sv39 address space (identity-mapping the kernel + MMIO), activates `satp`,
-    // and installs the trap vector + a dispatch callback. It builds **one**
-    // hardware-isolated U-mode address space from the pure-Rust
-    // `tairix-test-el0-yielder` fixture (built PIE + converted to `rxe` by
-    // `build.rs`) through the capability-checked, audited
-    // `kernel_core::spawn_image`, and admits it via `spawn_user_kthread`. The
-    // task's `pre_resume` hook reactivates the task's own `satp` root
-    // (`paging::activate_user_root`, the RV-X1 primitive). The cooperative
-    // `step` loop drives it; the dispatch callback maps each `yield`/`exit`
-    // `ecall` to `reschedule_current`, so it ping-pongs with the dispatcher on
-    // its own kernel stack. PASS once it yielded its full count and exited; a
-    // wrong drain count, an unexpected syscall, or a stall flips
-    // `qemu_exit::exit_failure` or times out (fail-loud). Single
-    // CPU and a 60-second budget match the other boot-then-do-fixed-work
-    // riscv64 tests.
-    QemuTest {
-        package: "tairix-test-spawn-el0-resume-qemu-riscv64",
-        binary: "tairix-test-spawn-el0-resume-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // PI Stage RV-X2 (`plans/PI.md` §X tail): the riscv64 two-task EL0
-    // timeshare vertical — the first proof that TWO U-mode tasks timeshare one
-    // hart as resumable user kthreads on riscv64 under the live scheduler over
-    // the RV1 park-safe trap path, the cross-port sibling of the x86_64 X2
-    // vertical and the aarch64 SP2c timeshare. On boot it reads the
-    // generic-timer rate from the firmware device tree, installs the trap vector
-    // + a dispatch callback, and builds **two** hardware-isolated U-mode address
-    // spaces (two `PageTablePool`s + a shared frame pool) from
-    // the pure-Rust `tairix-test-el0-yielder` fixture (built PIE + converted to
-    // `rxe` by `build.rs`) through the capability-checked, audited
-    // `kernel_core::spawn_image`, and admits each via `spawn_user_kthread`. Each
-    // task's `pre_resume` hook reactivates its own `satp` root
-    // (`paging::activate_user_root`); `sscratch` is per-task hardware state that
-    // `userentry::enter_user` arms on first entry and the RV1 trap vector
-    // re-arms from each task's own kernel-stack frame on every U-return, so no
-    // dispatcher-side stack repointing is needed (unlike x86_64's per-CPU
-    // `set_kernel_rsp0`). The cooperative `step` loop drives both; the dispatch
-    // callback maps each `yield`/`exit` `ecall` to `reschedule_current`, so the
-    // two ping-pong with the dispatcher on their own kernel stacks. PASS once
-    // both yielded their full count and exited; a wrong drain count, an
-    // unexpected syscall, or a stall flips `qemu_exit::exit_failure` or times
-    // out (fail-loud). Single CPU and a 60-second budget match
-    // the other boot-then-do-fixed-work riscv64 tests.
-    QemuTest {
-        package: "tairix-test-spawn-el0-timeshare-qemu-riscv64",
-        binary: "tairix-test-spawn-el0-timeshare-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // The `plans/OPEN-DEFECTS.md` D37 regression witness: two U-mode tasks fill
-    // the whole floating-point register file with different patterns and
-    // timeshare one hart, and neither may see the other's values. The fixture
-    // is the only riscv64 user binary in the tree that emits floating-point
-    // instructions, which is what makes the defect observable: before the
-    // per-task state landed, firmware left `sstatus.FS = Dirty` and the port
-    // saved none of `f0`-`f31`/`fcsr`, so the two patterns mixed. A mismatch,
-    // a short yield count, or a stall flips `qemu_exit::exit_failure` or times
-    // out (fail-loud). Single CPU and the same 60-second budget as its
-    // timeshare sibling above.
-    QemuTest {
-        package: "tairix-test-fp-isolation-qemu-riscv64",
-        binary: "tairix-test-fp-isolation-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // aarch64 floating-point isolation: two probe tasks and one entry-hygiene
-    // task timeshare one CPU, and the kernel computes under a probe's `FPCR`
-    // (`plans/OPEN-DEFECTS.md` D359/D360).
-    QemuTest {
-        package: "tairix-test-fp-isolation-qemu-aarch64",
-        binary: "tairix-test-fp-isolation-qemu-aarch64",
-        target: AARCH64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // PI Stage RV-X3 (`plans/PI.md` §X tail): the riscv64 runtime-`spawn`
-    // concurrent-producer vertical — the cross-port sibling of
-    // `spawn_session_qemu_aarch64` / `_x86_64`, proving a parent task's
-    // `CAP_PROC_SPAWN`-gated `spawn` builds a fresh, hardware-isolated Sv39
-    // child space and admits it Ready concurrently on the riscv64 `virt` board.
-    // The build script compiles the pure-Rust `tairix-test-spawn-session-program`
-    // fixture twice (the parent role and the child/session role, built PIE +
-    // converted to `rxe`). On boot it reads the generic-timer rate from the
-    // firmware device tree, installs the trap vector + a dispatch callback,
-    // builds the parent a hardware-isolated Sv39 U-mode space via
-    // `kernel_core::spawn_image` (capability-checked + audited), and admits it
-    // via `spawn_user_kthread` onto a leaked-`'static` live scheduler. The
-    // parent issues a real `spawn` `ecall`; the dispatch callback routes it to a
-    // riscv64 `ProcessSpawn` producer that builds the child a fresh isolated
-    // Sv39 space THROUGH THE PARENT'S IDENTITY WINDOW WITHOUT switching the
-    // running parent's `satp` and admits it Ready concurrently. The callback
-    // maps each `yield`/`exit` `ecall` to `reschedule_current`, so the parent
-    // and child timeshare the hart on their own kernel stacks (the RV1 park-safe
-    // path). PASS once the producer built the child and both tasks ran to
-    // `exit`; a failed spawn, an unexpected syscall, a wrong drain count, or a
-    // stall flips `qemu_exit::exit_failure` or times out (fail-loud). Single CPU and a 60-second budget match the other
-    // boot-then-do-fixed-work riscv64 tests.
-    QemuTest {
-        package: "tairix-test-spawn-session-qemu-riscv64",
-        binary: "tairix-test-spawn-session-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // SPAWN Stage SP5b-2 (`plans/SPAWN.md` §1): the x86_64 `mem_map`/
-    // `mem_unmap` vertical — the x86_64 sibling of the aarch64/riscv64
-    // verticals above, proving a ring-3 process obtains and releases anonymous
-    // `RW` memory at runtime via `abi-v1`. Unlike those self-contained test
-    // kernels the x86_64 ring-3 transition needs the GDT user selectors, the
-    // TSS, and `syscall`/`IA32_LSTAR` entry, so it boots the production
-    // `tairix-kernel` pipeline (like `spawn_program_qemu_x86_64`); that
-    // pipeline now also installs the dedicated, error-code-aware page-fault
-    // entry (`tairix_arch_x86_64::fault`), so the deliberate use-after-unmap
-    // `#PF` is observable. On `BootCompleted` it enables `IA32_EFER.NXE`,
-    // installs a `fault` observer, builds **one** hardware-isolated user
-    // address space from the same pure-Rust `tairix-test-mem-map` fixture
-    // (built PIE + converted to `rxe` by `build.rs`) through the capability-
-    // checked, audited `kernel_core::spawn_image`, **retains** it live behind a
-    // `kernel_core::MemMap` producer backed by
-    // `kernel_mem::map_anonymous`/`unmap_anonymous`, and `iretq`s into it; the
-    // dispatch callback routes the program's `mem_map`/`mem_unmap` `syscall`s
-    // through the producer. The fixture maps a region (FIXED), writes+verifies
-    // a pattern, unmaps it, then touches the released range; the fault observer
-    // reports the use-after-unmap `#PF` as PASS. A verification failure, an
-    // unexpected syscall, or a missing fault flips `qemu_exit::exit_failure` or
-    // times out (fail-loud). Single CPU and a 60-second budget
-    // match the other boot-then-do-fixed-work x86_64 tests.
-    QemuTest {
-        package: "tairix-test-mem-map-qemu-x86_64",
-        binary: "tairix-test-mem-map-qemu-x86_64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // `plans/OPEN-DEFECTS.md` D82, x86_64: the sibling of
-    // `stack_overrun_qemu_aarch64`. x86_64 long-mode bring-up (GDT, the
-    // error-code-aware `#PF` entry, the bump heap) is the production boot
-    // pipeline's job, so this one boots the real `tairix-kernel` pipeline —
-    // which also installs the remap window and the stack tier — and does the
-    // work on `BootCompleted`: it draws a stack through the production
-    // `kstack::alloc_kernel_stack`, checks it came from the window rather
-    // than the software-canary heap fallback (a fallback here would mean the
-    // production install silently degraded) and that its usable run is
-    // writable, builds the live `tairix-kernel-sched-eevdf` `Scheduler` over
-    // `X86_64Arch`, and admits a kthread on that stack via
-    // `spawn_kthread_with_stack`. The overrun into the unmapped guard slot
-    // raises a supervisor not-present `#PF`; the `tairix_arch_x86_64::fault`
-    // observer confirms the cause + faulting address and reports PASS. A body
-    // that returns without faulting (guard regression) drains the loop and
-    // flips `qemu_exit::exit_failure`, or times out (fail-loud). Single CPU
-    // and a 60-second budget match the other boot-then-do-fixed-work x86_64
-    // tests.
-    QemuTest {
-        package: "tairix-test-stack-overrun-qemu-x86_64",
-        binary: "tairix-test-stack-overrun-qemu-x86_64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // PI Stage X1 (`plans/PI.md` §X): the x86_64 single-resumable-user-kthread
-    // vertical — the first proof that a ring-3 task is admitted as a *resumable*
-    // user kthread on x86_64 and cooperatively parks/resumes under the live
-    // scheduler, the cross-port sibling of the aarch64 SP2c timeshare (one task;
-    // the two-task `gs:8` durable-save hazard is X2). Like the x86_64 `mem_map`
-    // vertical it boots the production `tairix-kernel` pipeline (so the GDT user
-    // selectors, the TSS, and `syscall`/`IA32_LSTAR` entry are installed). On
-    // `BootCompleted` it enables `IA32_EFER.NXE`, builds **one** hardware-
-    // isolated user address space from the pure-Rust `tairix-test-el0-yielder`
-    // fixture (built PIE + converted to `rxe` by `build.rs`) through the
-    // capability-checked, audited `kernel_core::spawn_image`, and admits it via
-    // `spawn_user_kthread`. The task's `pre_resume` hook reloads CR3
-    // (`paging::activate_user_root`) and repoints the per-CPU `syscall` entry
-    // stack at *this* task's own kernel stack (`syscall_entry::set_kernel_rsp0`,
-    // the X1 primitive the kthread seam hands the stack top to). The cooperative
-    // `step` loop drives it; the dispatch callback maps each `yield`/`exit`
-    // `syscall` to `reschedule_current`, so it ping-pongs with the dispatcher on
-    // its own kernel stack. PASS once it yielded its full count and exited; a
-    // wrong drain count, an unexpected syscall, or a stall flips
-    // `qemu_exit::exit_failure` or times out (fail-loud). Single
-    // CPU and a 60-second budget match the other boot-then-do-fixed-work x86_64
-    // tests.
-    QemuTest {
-        package: "tairix-test-spawn-el0-resume-qemu-x86-64",
-        binary: "tairix-test-spawn-el0-resume-qemu-x86-64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // PI Stage X2 (`plans/PI.md` §X): the x86_64 two-task EL0 timeshare — the
-    // cross-port sibling of the aarch64 SP2c timeshare, and the exerciser for
-    // the two X2 structural fixes a concurrent mid-handler park needs: (1) the
-    // durable user-`%rsp` save moved onto each task's own kernel-stack frame in
-    // `syscall_entry_stub` (a concurrent task's syscall entry no longer
-    // clobbers a parked task's saved user stack pointer through the shared
-    // per-CPU `gs:8` slot), and (2) the `ContextSwitch::enter`/
-    // `leave_cooperative_park` `swapgs` balance around the cooperative
-    // mid-handler park in `kernel/core`'s kthread runtime (a parked task's entry
-    // `swapgs` is balanced before the dispatcher enters a *different* task, so
-    // the next ring-3 entry never observes an unbalanced GS-swap and `#DF`s).
-    // Like the x86_64 `mem_map`/X1 verticals it boots the production
-    // `tairix-kernel` pipeline (so the GDT user selectors, the TSS, and
-    // `syscall`/`IA32_LSTAR` entry are installed). On `BootCompleted` it enables
-    // `IA32_EFER.NXE`, builds **two** hardware-isolated user address spaces (two
-    // PML4s, one shared frame pool) from the pure-Rust `tairix-test-el0-yielder`
-    // fixture (built PIE + converted to `rxe` by `build.rs`) through the
-    // capability-checked, audited `kernel_core::spawn_image`, and admits each
-    // via `spawn_user_kthread`. Each task's `pre_resume` hook reloads CR3
-    // (`paging::activate_user_root`) and repoints the per-CPU `syscall` entry
-    // stack at *this* task's own kernel stack (`syscall_entry::set_kernel_rsp0`).
-    // The cooperative `step` loop drives them; the dispatch callback maps each
-    // `yield`/`exit` `syscall` to `reschedule_current`, so the two tasks
-    // ping-pong with the dispatcher on their own kernel stacks. PASS once both
-    // yielded their full count and exited; a wrong drain count, an unexpected
-    // syscall, or a stall flips `qemu_exit::exit_failure` or times out
-    // (fail-loud). Single CPU and a 60-second budget match the
-    // other boot-then-do-fixed-work x86_64 tests.
-    QemuTest {
-        package: "tairix-test-spawn-el0-timeshare-qemu-x86-64",
-        binary: "tairix-test-spawn-el0-timeshare-qemu-x86-64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain("tairix-test-code-install-qemu-x86_64", X86_64_TARGET),
+    // The parser-sandbox vertical (`tests/integration/sandbox_vertical`) on the
+    // user chassis.
+    QemuTest::plain("tairix-test-sandbox-qemu-aarch64", "aarch64-unknown-none"),
+    // The mmio vertical (`plans/PI.md` 5d-0-ii) on each board with a
+    // virtio-MMIO transport: a driver admitted for a seeded node maps its
+    // window and reads the transport's magic through the production
+    // `mmio_map`, carves a zeroed buffer through the production `dma_alloc`
+    // and DMA quarantine, and is refused an escaping sub-window and an
+    // unminted handle.
+    QemuTest::plain("tairix-test-mmio-map-qemu-aarch64", "aarch64-unknown-none"),
+    QemuTest::plain(
+        "tairix-test-mmio-map-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    // The riscv64 twin of the aarch64 anonymous-memory vertical.
+    QemuTest::plain(
+        "tairix-test-mem-map-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    // The riscv64 trap-entry thread-pointer discipline: the probe writes a
+    // hostile `tp` before every trap, and the kernel must read its own hart
+    // identity at each and hand the probe its own value back.
+    QemuTest::plain(
+        "tairix-test-tp-isolation-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    // The riscv64 twin, the `plans/OPEN-DEFECTS.md` D37 regression witness: with no
+    // per-task state, firmware's `sstatus.FS = Dirty` left `f0`-`f31`/`fcsr` unsaved
+    // and the probes' patterns mixed. A probe running an illegal instruction must
+    // also be ended, though the port retries a first one with a zeroed file.
+    QemuTest::plain(
+        "tairix-test-fp-isolation-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    // aarch64 floating-point isolation on the user chassis (`plans/OPEN-DEFECTS.md`
+    // D359/D360): two probes alternate on one CPU, each holding its whole register
+    // file across the other's run; the kernel computes under a probe's FPCR at each
+    // yield; and the entry-hygiene program checks first entry leaks nothing.
+    QemuTest::plain("tairix-test-fp-isolation-qemu-aarch64", AARCH64_TARGET),
+    // The x86_64 twin of the aarch64 anonymous-memory vertical.
+    QemuTest::plain("tairix-test-mem-map-qemu-x86_64", X86_64_TARGET),
+    // D82: the window-backed kthread stack vertical
+    // (`tests/integration/stack_overrun_vertical`) over the x86_64 production
+    // boot.
+    QemuTest::plain("tairix-test-stack-overrun-qemu-x86_64", X86_64_TARGET),
     // PI Stage X3a (`plans/PI.md` §X): the x86_64 PID 1 (`init`) ring-3
     // bring-up vertical — the cross-port sibling of the aarch64
     // `spawn-init-qemu-aarch64` (P6c-3), proving the production x86_64 boot
@@ -6647,28 +4055,7 @@ static TESTS: &[QemuTest] = &[
     // or an unhandled first `syscall` never emits the audited syscall, so the
     // run times out (fail-loud). Single CPU and a 60-second
     // budget match the other boot-then-do-fixed-work x86_64 tests.
-    QemuTest {
-        package: "tairix-test-spawn-init-qemu-x86-64",
-        binary: "tairix-test-spawn-init-qemu-x86-64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain("tairix-test-spawn-init-qemu-x86-64", X86_64_TARGET),
     // PI Stage X3b + X4 follow-on (`plans/PI.md` §X): the x86_64 runtime
     // `spawn` concurrent producer **and** `init` session-supervision vertical —
     // the cross-port sibling of the aarch64 `spawn-session-qemu-aarch64`,
@@ -6728,282 +4115,69 @@ static TESTS: &[QemuTest] = &[
         serial: &[("Username:", Duration::ZERO, OVERLONG_USERNAME)],
         expect: Expect::Pass,
     },
-    // PI Stage P6e-3b prerequisite (`plans/PI.md`): the aarch64 heap-allocator
-    // vertical — the proof that the `tairix-rt` `mem_map`-backed
-    // `#[global_allocator]` works end to end in an EL0 process on the `virt`
-    // board, so a first-party Rust program can use `alloc` (`Box`/`Vec`/
-    // `String`) before the shell REPL is wired in. It reads the GICv2 base +
-    // timer rate from the embedded `virt` DTB (P3/P4), brings up the EL1
-    // vectors + GICv2, and builds **one** hardware-isolated EL0 address space
-    // from the pure-Rust `tairix-test-heap` fixture (built PIE + converted to
-    // `rxe` by `build.rs`) through the capability-checked, audited
-    // `kernel_core::spawn_image`. It **retains** that space live behind a
-    // `kernel_core::MemMap` producer backed by
-    // `kernel_mem::map_anonymous`/`unmap_anonymous`, admits the program as a
-    // resumable user kthread (`spawn_user_kthread`), and routes the
-    // program's allocator-issued `mem_map`/`mem_unmap` `svc`s through the
-    // producer. The fixture Box-allocates, grows a `Vec` across several pages,
-    // reallocates after freeing, drives the pressure-band trim that hands the
-    // arena back, verifies every value, and exits 0 — reported as PASS, but
-    // only if a range also reached `mem_unmap`, since the arena is resized in
-    // granules and a fixture that fits inside one would otherwise leave the
-    // release path untested. A non-zero exit, an unexpected syscall, a fault,
-    // or no unmap writes a distinct failure finisher; a stall times out
-    // (fail-loud). Single CPU and a 60-second budget match the other
-    // boot-then-do-fixed-work aarch64 tests.
+    // The heap vertical on the user chassis: `tairix-rt`'s `mem_map`-backed
+    // allocator through boxes, vectors, reuse, growth and the pressure-band trim.
+    // PASS on an exit of 0 with no unmap refused and at least one range given back,
+    // since the arena is resized in granules and a run that fits in one would
+    // leave the release path untested.
+    QemuTest::plain("tairix-test-heap-qemu-aarch64", "aarch64-unknown-none"),
+    // The riscv64 twin of the heap vertical.
+    QemuTest::plain(
+        "tairix-test-heap-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    // The x86_64 twin of the heap vertical.
+    QemuTest::plain("tairix-test-heap-qemu-x86-64", X86_64_TARGET),
+    // PLAN.md P-1/P-5: the scheduling vertical on the user chassis. Two
+    // yielders share the CPU; a pair of threads that issue no syscall, each
+    // spinning until the other advances, finishes only through involuntary
+    // preemption; then a lone spinner must see no preemption at all, the
+    // tickless kernel leaving the timer unarmed with nothing to switch to.
+    QemuTest::plain("tairix-test-sched-qemu-aarch64", "aarch64-unknown-none"),
+    // The riscv64 twin.
+    QemuTest::plain(
+        "tairix-test-sched-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    // The x86_64 twin, on a model offering SMEP and UMIP but not SMAP, so
+    // every user-mode preemption enters where `clac` does not exist.
     QemuTest {
-        package: "tairix-test-heap-qemu-aarch64",
-        binary: "tairix-test-heap-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
+        cpu: Some("qemu64,+smep,+umip"),
+        ..QemuTest::plain("tairix-test-sched-qemu-x86-64", X86_64_TARGET)
     },
-    // SPAWN Stage SP6b (`plans/SPAWN.md` §1): the aarch64 `wait` vertical —
-    // the proof that a parent process can block on, reap, and read back the
-    // exit code of its own child under the live scheduler on the `virt` board.
-    // It reads the GICv2 base + timer rate from the embedded `virt` DTB
-    // (P3/P4), brings up the EL1 vectors + GICv2, and builds **two** hardware-
-    // isolated EL0 address spaces — a child and a parent — from the pure-Rust
-    // `tairix-test-wait` fixture (built PIE in both roles + converted to `rxe`
-    // by `build.rs`) through the capability-checked, audited
-    // `kernel_core::spawn_image`. It records the parent/child link with a
-    // `kernel_core::KernelProcessWait` producer, admits each as a resumable
-    // user kthread (`spawn_user_kthread`), and routes the child's `exit`
-    // and the parent's `wait`/`exit` `svc`s through the producer +
-    // `reschedule_current`: the producer parks the parent until the child is
-    // reapable, then the kernel copies the reaped exit code out to the parent's
-    // `status` pointer. PASS once the parent reaped the child, read back the
-    // agreed code, and exited 0; a wrong code, a missing reap, an unexpected
-    // syscall, or a stall writes a distinct failure finisher (fail-loud). Single CPU and a 60-second budget match the other
-    // boot-then-do-fixed-work aarch64 tests.
-    QemuTest {
-        package: "tairix-test-wait-qemu-aarch64",
-        binary: "tairix-test-wait-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // SPAWN Stage SP7b (`plans/SPAWN.md` §1): the aarch64 `signal` vertical —
-    // the proof that a parent process can deliver a control signal
-    // (`Signal::Terminate`) to its own child under the live scheduler on the
-    // `virt` board, plus the `plans/STRESSTEST.md` ST3 signal-observation
-    // half. It reads the GICv2 base + timer rate from the embedded `virt`
-    // DTB (P3/P4), brings up the EL1 vectors + GICv2, and builds **three**
-    // hardware-isolated EL0 address spaces — a child, a parent, and an
-    // intake role — from the pure-Rust `tairix-test-signal` fixture (built
-    // PIE per role + converted to `rxe` by `build.rs`) through the
-    // capability-checked, audited `kernel_core::spawn_image`. It admits the
-    // child, threads its scheduler-assigned PID into the parent's startup
-    // arguments, records the parent/child link with a
-    // `kernel_core::KernelProcessWait` producer, installs a
-    // `kernel_core::KernelProcessSignal` producer over that bookkeeping +
-    // the live scheduler (and as the console `ForegroundSignal` hook),
-    // admits the parent as a resumable user kthread (`spawn_user_kthread`),
-    // and routes the fixture `svc`s through the producers +
-    // `reschedule_current`: the signal producer terminates the child on the
-    // scheduler and records the 128+n status, then the parent reaps it and
-    // the kernel copies the status out to the parent's `status` pointer.
-    // The ST3 half marks the opted-in intake role foreground on a real
-    // `ConsoleDevice` and pushes `^C` bytes through the production cooked
-    // line discipline: the first is observed (drained via
-    // `signal_intake(Take)`, not fatal), the second is recorded pending, and
-    // the third escalates the occupied slot to the default terminate, reaped
-    // as 130 under a synthetic supervisor. PASS once the parent script
-    // verified **and** the intake saga completed; a wrong status, a missing
-    // reap, an unexpected syscall, or a stall writes a distinct failure
-    // finisher (fail-loud). Single CPU and a 60-second budget match the
-    // other boot-then-do-fixed-work aarch64 tests.
-    QemuTest {
-        package: "tairix-test-signal-qemu-aarch64",
-        binary: "tairix-test-signal-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // PI Stage X4 (`plans/PI.md`): the x86_64 `wait` vertical — the cross-port
-    // sibling of the aarch64 `wait_qemu_aarch64`, proving a parent ring-3
-    // process can block on, reap, and read back the exit code of its own child
-    // under the live scheduler on x86_64. It boots the production
-    // `tairix-kernel` pipeline (so the GDT ring-3 selectors, the TSS, and
-    // `syscall`/`IA32_LSTAR` entry are installed) and, on
-    // `AuditEvent::BootCompleted`, builds **two** hardware-isolated ring-3
-    // address spaces — a child and a parent — from the pure-Rust
-    // `tairix-test-wait` fixture (built PIE in both roles + converted to `rxe`
-    // by `build.rs`) through the capability-checked, audited
-    // `kernel_core::spawn_image`. It records the parent/child link with a
-    // `kernel_core::KernelProcessWait` producer, admits each as a resumable
-    // user kthread (`spawn_user_kthread`), and routes the child's `exit`
-    // and the parent's `wait`/`exit` syscalls through the producer +
-    // `reschedule_current`: the producer parks the parent until the child is
-    // reapable (exercising the resume-after-cooperative-park return-state path
-    // on the x86_64 trap), then the kernel copies the reaped exit code out to
-    // the parent's `status` pointer. PASS once the parent reaped the child,
-    // read back the agreed code, and exited 0; a wrong code, a missing reap, an
-    // unexpected syscall, or a stall writes a distinct failure finisher
-    // (fail-loud). Single CPU and a 60-second budget match the
-    // other boot-then-do-fixed-work x86_64 tests.
-    QemuTest {
-        package: "tairix-test-wait-qemu-x86-64",
-        binary: "tairix-test-wait-qemu-x86-64",
-        target: X86_64_TARGET,
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // PI Stage RV-X4 (`plans/PI.md` §X tail): the riscv64 `wait` vertical —
-    // the cross-port sibling of the aarch64 `wait_qemu_aarch64` / x86_64
-    // `wait_qemu_x86_64`, proving a parent U-mode process can block on, reap,
-    // and read back the exit code of its own child under the live scheduler on
-    // the riscv64 `virt` board. The build script compiles the pure-Rust
-    // `tairix-test-wait` fixture twice (child + parent roles, built PIE +
-    // converted to `rxe`). On boot it reads the generic-timer rate from the
-    // live OpenSBI device tree, installs the trap vector + a dispatch callback,
-    // and builds **two** hardware-isolated Sv39 U-mode address spaces — a child
-    // and a parent — through the capability-checked, audited
-    // `kernel_core::spawn_image`. It records the parent/child link with a
-    // `kernel_core::KernelProcessWait` producer, admits each as a resumable
-    // user kthread (`spawn_user_kthread`), and routes the child's `exit`
-    // and the parent's `wait`/`exit` `ecall`s through the producer +
-    // `reschedule_current`: the producer parks the parent until the child is
-    // reapable (the RV1 mid-handler-park-safe path), then the kernel copies the
-    // reaped exit code out to the parent's `status` pointer. PASS once the
-    // parent reaped the child, read back the agreed code, and exited 0; a wrong
-    // code, a missing reap, an unexpected syscall, or a stall writes a distinct
-    // failure finisher or times out (fail-loud). Single CPU and
-    // a 60-second budget match the other boot-then-do-fixed-work riscv64 tests.
-    QemuTest {
-        package: "tairix-test-wait-qemu-riscv64",
-        binary: "tairix-test-wait-qemu-riscv64",
-        target: "riscv64gc-unknown-none-elf",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // PI Stage P2 (`plans/PI.md`): `tairix-test-uart-console-qemu-aarch64`
-    // is the runtime proof of the board-discovered console. It boots the
-    // `virt` board through the arch crate's EL1 trampoline, poisons the
-    // console base with a deliberately-wrong value, parses the canonical
-    // QEMU `virt` device tree embedded at build time (QEMU's aarch64
-    // `-kernel <ELF>` path passes no DTB pointer in `x0`), and calls
-    // `console::configure_from_fdt`. It then asserts the base moved off the
-    // poison value to the PL011 the tree advertised and logs two lines over
-    // the *discovered* console before the ARM semihosting PASS finisher —
-    // proving the console MMIO base is now sourced from the firmware device
-    // tree, not a compile-time constant, and that writes reach it. (The
-    // Pi's specific console base is host-unit-tested against the
-    // `raspi_like_arm` fixture and is an on-metal acceptance item: QEMU's
-    // `raspi*` models do not model the GPU-firmware DTB hand-off.) Single
-    // CPU and a 60-second budget match the other boot-then-do-fixed-work
-    // aarch64 tests.
-    QemuTest {
-        package: "tairix-test-uart-console-qemu-aarch64",
-        binary: "tairix-test-uart-console-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // Stage W11 (`plans/WIRING.md` §3):
-    // `tairix-test-virtio-blk-mmio-aarch64` is the aarch64 `virt`-board
-    // MMIO analogue of the riscv64 virtio-blk-mmio vertical — boot the
-    // arch crate's EL1 trampoline → build the virtio-MMIO bus from the
-    // device tree → provision an `MmioTransport` through the capability-
-    // gated `KernelMmioMapper` → arm the device's GICv2 SPI + EL1 IRQ
-    // path → mint a `KernelVirtioHost` over a static per-device DMA pool →
-    // load the signed virtio-blk `.rxe` → read sector 0 (verify the
-    // planted `byte[i] = i mod 256` pattern) → write+read-back sector 1 →
-    // ARM semihosting PASS. The device-tail round-trip is the same shared
-    // code the riscv64 / x86_64 verticals run. The 2048-sector backing
-    // image gives the planted sector-0 pattern plus headroom; single CPU
-    // and a 60-second budget match the other boot-then-do-fixed-work
-    // tests.
+    // SPAWN Stage SP6b (`plans/SPAWN.md` §1): the wait vertical on the user chassis.
+    // The parent spawns its child through the production `spawn` syscall and
+    // blocks in the production `wait` for any child, which must reap that child
+    // with its status intact. PASS once the chassis reaps a parent exit of 0.
+    QemuTest::plain("tairix-test-wait-qemu-aarch64", "aarch64-unknown-none"),
+    // SPAWN SP7 / STRESSTEST ST3: the signal vertical on the user chassis. A parent
+    // stops, continues and terminates its spinning child, reaping each change; then
+    // `^C`s pushed through a console's line discipline reach the intake holding its
+    // foreground: observed, left pending, then escalated to the 130 reap.
+    QemuTest::plain("tairix-test-signal-qemu-aarch64", "aarch64-unknown-none"),
+    // The riscv64 twin of the signal vertical.
+    QemuTest::plain(
+        "tairix-test-signal-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    // The x86_64 twin of the signal vertical.
+    QemuTest::plain("tairix-test-signal-qemu-x86-64", X86_64_TARGET),
+    // The x86_64 twin of the aarch64 wait vertical.
+    QemuTest::plain("tairix-test-wait-qemu-x86-64", X86_64_TARGET),
+    // The riscv64 twin of the aarch64 wait vertical.
+    QemuTest::plain(
+        "tairix-test-wait-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
+    // PI Stage P2: the console base is discovered from the embedded `virt` tree
+    // and must be the PL011 it advertises.
+    QemuTest::plain(
+        "tairix-test-uart-console-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
+    // Stage W11: the block vertical (`tests/integration/virtio_qemu_support`)
+    // over the aarch64 production boot; the 2048-sector image holds the planted
+    // sector-0 pattern plus headroom.
     QemuTest {
         package: "tairix-test-virtio-blk-mmio-aarch64",
         binary: "tairix-test-virtio-blk-mmio-aarch64",
@@ -7026,19 +4200,8 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // `plans/PI.md` P11 (root-volume read path at boot):
-    // `tairix-test-users-db-qemu-aarch64` reuses the exact virtio-blk-mmio
-    // bring-up above, then instead of a raw sector round-trip it mounts
-    // the planted users-root arxfs volume through the real driver and
-    // drives the kernel's boot-time users-database load
-    // (`tairix_kernel_core::load_users_db`) — /System/Security/Users read
-    // off the volume through the-checked VFS delegation — then
-    // proves the parsed database authenticates the planted account and
-    // refuses a wrong password before the ARM semihosting PASS. The
-    // backing image is the fixture's users-root volume
-    // (`FsDisk::UsersRoot`) — authored by the real arxfs driver — so its
-    // geometry is the image's own size. Single CPU and a 60-second
-    // budget match the other boot-then-do-fixed-work tests.
+    // PI P11: the users-database vertical over the aarch64 production boot, on
+    // the fixture's users-root volume (`FsDisk::UsersRoot`).
     QemuTest {
         package: "tairix-test-users-db-qemu-aarch64",
         binary: "tairix-test-users-db-qemu-aarch64",
@@ -7101,25 +4264,9 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // `plans/PI.md` P11 Chunk B-2 (root-mount->login): the
-    // `tairix-test-root-unlock-login-qemu-aarch64` vertical reuses the
-    // exact virtio-blk-mmio bring-up above, then drives the *production*
-    // interactive unlock policy
-    // (`tairix_kernel::root_mount::unlock_root_disk_interactively`) over a
-    // planted **whole-disk** encrypted-root image (`FsDisk::EncryptedRootDisk`
-    // — MBR + FAT boot carrying `root.unlock` + a passphrase-derived
-    // encrypted ARXFS root): it reads the descriptor off the FAT boot
-    // partition, types the fixture passphrase at the prompt over a scripted
-    // console, mounts the encrypted root, installs the loaded users database
-    // into a `LateUsersDb` cell, and proves the planted account authenticates
-    // through the installed cell while a wrong password is refused — before
-    // the ARM semihosting PASS. The backing image is the shared whole-disk
-    // fixture's bytes — authored by the real in-tree drivers and split by the
-    // `root_mount` host tests — so the planted layout and the guest's unlock
-    // cannot drift. The root volume uses the format-floor
-    // PBKDF2 cost so the per-boot key derivation stays bounded under QEMU TCG;
-    // single CPU and a 60-second budget match the other
-    // boot-then-do-fixed-work tests.
+    // PI P11 Chunk B-2: the root-unlock vertical over the aarch64 production
+    // boot, on the shared whole-disk encrypted root, whose format-floor PBKDF2
+    // cost keeps the per-boot key derivation bounded under TCG.
     QemuTest {
         package: "tairix-test-root-unlock-login-qemu-aarch64",
         binary: "tairix-test-root-unlock-login-qemu-aarch64",
@@ -7186,51 +4333,8 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // `plans/PI.md` P11 Chunk B-2 INCREMENT (2): the
-    // `tairix-test-root-unlock-admission-qemu-aarch64` vertical boots the
-    // *production* aarch64 `tairix-kernel` pipeline (`boot_aarch64::boot`)
-    // on the `virt` board with the same planted whole-disk encrypted-root
-    // image (`FsDisk::EncryptedRootDisk`) attached as a virtio-blk-mmio
-    // device — but, unlike `root_unlock_login` (which drives the unlock
-    // *policy* directly), it proves the *kthread admission* path: the
-    // bootstrap-floor virtio-MMIO bus enumeration
-    // (`hwdiscovery::observe_virtio_mmio_block_devices`) probes the slot
-    // and binds the virtio-blk root, the init seam admits the in-kernel
-    // unlock kthread (`unlock_service::spawn_if_present`), and the kthread
-    // brings the device up over the production device-IRQ path, prompts at
-    // `ARXFS passphrase: `, reads the typed passphrase, mounts the encrypted
-    // `ARXFS` root, and installs the users database into `LATE_USERS_DB`.
-    // The kernel-side audit sink reports PASS through the ARM semihosting
-    // finisher the instant it sees the unlock-service install message
-    // (`EventId(4139)`) — the witness that the kthread-admission path
-    // mounted the root end to end. The runner types the fixture passphrase
-    // (verified against the shared fixture at compile time, `is_line_of`)
-    // once the prompt appears; the database *content* authenticating
-    // `root`/`root` is proven by `root_unlock_login`, and the per-console
-    // `login` authenticating end to end into a real shell session is the
-    // session-ceiling vertical's job (below), so both are out of this
-    // vertical's scope.
-    //
-    // The secret prompt's two timed-wake behaviours — the `[input active...]`
-    // animation advancing on the tickless one-shot, and the anti-brute-force
-    // delay park after a wrong attempt expiring on it — are proven
-    // deterministically by the `users_db_wait`/`irq_wait` epilogue host unit
-    // tests (which pin the one-shot staying armed for a console waiter's
-    // deadline across another queue's wait finishing) and the `console`
-    // secret-feedback tick tests. This wall-clock-bounded QEMU run therefore
-    // does *not* re-assert them: doing so keyed the run on guest-time console
-    // delays (a per-second animation tick, then a multi-second wrong-attempt
-    // park) that ballooned under parallel TCG saturation and blew the budget —
-    // the load-dependent flake the charter forbids papering over with a bigger
-    // ceiling. Typing the correct passphrase straight away keeps the vertical's
-    // timing bounded by real work (boot + two bounded PBKDF2 derivations), not
-    // by guest-time waits.
-    //
-    // The 120-second budget matches the session-ceiling vertical below,
-    // which boots the same pipeline and unlocks the same disk before doing
-    // strictly *more* (a full login + multi-command shell session); a
-    // ceiling, never a wait — the run ends the moment the audit witness
-    // fires. Single CPU like the other full-boot verticals.
+    // PI P11 Chunk B-2 INCREMENT (2): the root-unlock admission vertical over the
+    // aarch64 production boot.
     QemuTest {
         package: "tairix-test-root-unlock-admission-qemu-aarch64",
         binary: "tairix-test-root-unlock-admission-qemu-aarch64",
@@ -7280,41 +4384,8 @@ static TESTS: &[QemuTest] = &[
         serial: &[("ARXFS passphrase: ", Duration::ZERO, UNLOCK_PASSPHRASE_LINE)],
         expect: Expect::Pass,
     },
-    // `plans/NEW-SUPERVISOR.md` §7: the pre-boot **Supervisor** ESC vertical.
-    // `tairix-test-supervisor-esc-qemu-aarch64` boots the *production* aarch64
-    // pipeline over the same planted whole-disk encrypted-root image the
-    // admission vertical above uses (`FsDisk::EncryptedRootDisk`), so the real
-    // `SupervisorHost` is installed and the byte-exact ESC boot screen is
-    // drawn. The serial script then walks the frozen boot-screen states in
-    // order — reaching each marker *is* the byte-exact assertion, and the run
-    // fails loud if the guest exits before every step was sent:
-    //
-    //  1. `[Press ESC for supervisor]` (`root_mount::SUPERVISOR_ANNOUNCE`) →
-    //     type a lone `ESC` (`0x1b`). The window disambiguates it from a CSI
-    //     editor sequence with a bounded re-poll; a lone `ESC` drops into the
-    //     REPL. (If the 2 s window elapses before the byte lands, the same
-    //     `ESC` is read as the first byte of the passphrase line and still
-    //     drops in via `PassphraseReadError::Escape` — the `Supervisor` banner
-    //     appears either way, so this step is race-robust.)
-    //  2. `Supervisor` (`root_mount::SUPERVISOR_ENTER_BANNER`, the collapse to
-    //     `ARXFS` then the `Supervisor` banner) → type `help`, exercising a
-    //     real command at the `*` prompt.
-    //  3. `commands:` (the host-independent `Supervisor commands:` header the
-    //     dispatcher's `help` renders) → type `continue`, leaving the REPL.
-    //  4. `ARXFS passphrase: ` (`root_mount::FS_UNLOCK_PROMPT`, redrawn *after*
-    //     the REPL exited) → type the fixture passphrase, proving a Supervisor
-    //     session is transparent to boot.
-    //
-    // The kernel-side audit sink reports PASS through the ARM semihosting
-    // finisher the instant it sees the unlock-service install message
-    // (`EventId(4139)`) — which can only follow `continue` resuming the normal
-    // unlock and that unlock mounting the encrypted `ARXFS` root. A run where
-    // ESC never enters the REPL, `continue` never resumes, or the resumed
-    // unlock never mounts never reaches the message and the harness times out.
-    // The database *content* authenticating `root`/`root` is proven by
-    // `root_unlock_login`, so this vertical keys on the install witness. 120 s
-    // matches the admission vertical it mirrors; single CPU like the other
-    // full-boot verticals.
+    // `plans/NEW-SUPERVISOR.md` §7: the pre-boot Supervisor ESC vertical over the
+    // aarch64 production boot.
     QemuTest {
         package: "tairix-test-supervisor-esc-qemu-aarch64",
         binary: "tairix-test-supervisor-esc-qemu-aarch64",
@@ -7491,27 +4562,8 @@ static TESTS: &[QemuTest] = &[
         serial: &[("ARXFS passphrase: ", Duration::ZERO, UNLOCK_PASSPHRASE_LINE)],
         expect: Expect::Pass,
     },
-    // `plans/NEW-SUPERVISOR.md` §7 / `plans/ARCHSUPPORT.md`: the x86_64 sibling
-    // of the aarch64 pre-boot **Supervisor** ESC vertical above.
-    // `tairix-test-supervisor-esc-qemu-x86-64` boots the *production* x86_64
-    // `tairix-kernel` pipeline (`boot_x86_64::boot`) over the same planted
-    // whole-disk encrypted-root image the x86_64 admission vertical uses
-    // (`FsDisk::EncryptedRootDisk`), so the real `SupervisorHost` is installed
-    // and the byte-exact ESC boot screen is drawn on COM1. It runs the shared
-    // `SUPERVISOR_ESC_SCRIPT` — the one definition of the frozen boot-screen
-    // contract, never a per-arch copy — walking the same ordered states as the
-    // aarch64 sibling: `ESC` at the announcement drops into the REPL, `help`
-    // renders the `Supervisor commands:` header, `continue` leaves the REPL,
-    // and the fixture passphrase then unlocks the redrawn `ARXFS passphrase: `
-    // prompt. The guest audit sink reports PASS through the `isa-debug-exit`
-    // device the instant it sees the unlock-service install message
-    // (`EventId(4139)`) — which can only follow `continue` resuming the normal
-    // unlock and that unlock mounting the encrypted `ARXFS` root, proving a
-    // Supervisor session is transparent to boot on x86_64. A run where ESC
-    // never enters the REPL, `continue` never resumes, or the resumed unlock
-    // never mounts never reaches the message and the harness times out. 120 s
-    // matches the aarch64 sibling; single CPU like the other full-boot
-    // verticals.
+    // `plans/NEW-SUPERVISOR.md` §7: the pre-boot Supervisor ESC vertical over the
+    // x86_64 production boot.
     QemuTest {
         package: "tairix-test-supervisor-esc-qemu-x86-64",
         binary: "tairix-test-supervisor-esc-qemu-x86-64",
@@ -12204,19 +9256,9 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // Stage W11-B (`plans/WIRING.md` §3): the aarch64 display vertical —
-    // the EL1/GICv2 + ramfb analogue of the riscv64 framebuffer-display
-    // vertical. `tairix-test-framebuffer-display-qemu-aarch64` programs
-    // QEMU's `ramfb` over the shared `fw_cfg` MMIO DMA interface so a static guest-RAM surface
-    // becomes a real scan-out framebuffer, assembles the geometry as a
-    // `FramebufferConfig`, then loads the signed framebuffer display
-    // `.rxe` through `tairix_drvhost::Host` and drives it through
-    // load -> use -> unload -> reload. "Use" maps the surface through the
-    // capability-gated `KernelMmioMapper` and `present`s a frame; a second
-    // independently-mapped window reads the pixels back to confirm they
-    // reached the scan-out memory. Any deviation flips the ARM semihosting
-    // failure finisher. Single CPU and a 60-second budget match the other
-    // boot-then-do-fixed-work tests.
+    // Stage W11-B: the framebuffer-display vertical
+    // (`tests/integration/framebuffer_display_vertical`) over the aarch64
+    // production boot.
     QemuTest {
         package: "tairix-test-framebuffer-display-qemu-aarch64",
         binary: "tairix-test-framebuffer-display-qemu-aarch64",
@@ -12247,61 +9289,10 @@ static TESTS: &[QemuTest] = &[
     // driven the `preempt` callback 20 times — proving the timer
     // repeatedly delivers and re-arms — then reports PASS via semihosting.
     // Single CPU and a 60-second budget.
-    QemuTest {
-        package: "tairix-test-timer-preempt-qemu-aarch64",
-        binary: "tairix-test-timer-preempt-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // Stage 3b: `tairix-test-memory-isolation-qemu-aarch64` is the
-    // aarch64 half of the Stage-3 "memory-isolation test passes"
-    // per-sub-stage deliverable — the analogue of the x86_64 and riscv64
-    // verticals. It builds a victim and an attacker process root that
-    // disagree on a single 64 GiB page, installs the EL1 vectors and a
-    // `fault` handler, reads the page under the victim's root, then loads
-    // the attacker's and reads it again: the MMU raises a data abort, the handler
-    // confirms the cause / faulting address, and reports PASS via
-    // semihosting. A regression that fails to isolate the page reads it
-    // without faulting and reports FAILURE explicitly. Single CPU and a
-    // 60-second budget.
-    QemuTest {
-        package: "tairix-test-memory-isolation-qemu-aarch64",
-        binary: "tairix-test-memory-isolation-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain(
+        "tairix-test-timer-preempt-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
     // `plans/FIX-KHEAP.md` slab tier: `tairix-test-kslab-qemu-aarch64` proves
     // the kernel heap's page accounting on real hardware. It builds a
     // `FrameAllocator` over a `.bss` pool,
@@ -12316,113 +9307,25 @@ static TESTS: &[QemuTest] = &[
     // tier. A regression in the routing, the descriptor placement, or the page
     // provenance reports FAILURE explicitly. Single CPU and a 60-second budget
     // match the other boot-then-do-fixed-work aarch64 tests.
-    QemuTest {
-        package: "tairix-test-kslab-qemu-aarch64",
-        binary: "tairix-test-kslab-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // `plans/OPEN-DEFECTS.md` D82: kthread kernel stacks are window-backed
-    // with an unmapped guard slot. `tairix-test-stack-overrun-qemu-aarch64`
-    // proves an overrunning kthread takes a synchronous data abort, not a
-    // next-reschedule canary detection. It reserves the kernel remap window
-    // in the kernel root every CPU carries, installs the window-backed stack tier
-    // over that window, and draws one stack from it through the production
-    // `kstack::alloc_kernel_stack`. It checks the stack came from the window
-    // (not the software-canary heap fallback) and that its usable run is
-    // writable, then builds the live `tairix-kernel-sched-eevdf` `Scheduler`
-    // over `Aarch64Arch`, admits a kthread on that stack via
-    // `kernel_core::spawn_kthread_with_stack`, and drives the cooperative
-    // `step` loop. The body touches the highest byte of its guard slot — the
-    // first byte a contiguous downward overrun crosses — and the unmapped
-    // slot raises a synchronous data abort *while the kthread runs*; the
-    // handler confirms the cause / faulting address and reports PASS via
-    // semihosting. A slot left mapped lets the body return cleanly; the
-    // drain loop then reports FAILURE explicitly rather than passing. Single
-    // CPU and a 60-second budget match the other boot-then-do-fixed-work
-    // aarch64 tests.
-    QemuTest {
-        package: "tairix-test-stack-overrun-qemu-aarch64",
-        binary: "tairix-test-stack-overrun-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // WIRING Stage W3-B (`plans/WIRING.md` §3): the aarch64 device-IRQ
-    // vertical — the EL1/GICv2-SPI analogue of `tairix-test-irq-qemu-x86-64`.
-    // `tairix-test-irq-qemu-aarch64` installs the EL1 vectors, brings up the
-    // GICv2, builds a kernel-neutral `tairix_kernel_irq::IrqTable`, binds the
-    // PL031 RTC's shared-peripheral interrupt (INTID 34), routes that SPI to
-    // CPU 0 through the new `gic::route_spi` (`GICD_ITARGETSR`), installs a
-    // set-once device-IRQ dispatcher (`exceptions::set_device_irq_dispatch`)
-    // that forwards the line to `IrqTable::fire` over a `GicController`
-    // bridge, arms the RTC match, and unmasks IRQs. When the RTC fires, the
-    // GIC delivers the SPI to EL1, the dispatcher masks the line and sets the
-    // wait flag, and the main loop observes `WaitStep::Ready`; it then
-    // re-reads the GIC enable bit and asserts the line is masked (the
-    // mask-before-wake invariant, `docs/src/security/irq.md`) before the ARM
-    // semihosting PASS finisher. A regression that fails to route, deliver,
-    // or mask never reaches PASS, so the run times out. Single CPU and a
-    // 60-second budget match the other boot-then-do-fixed-work aarch64 tests.
-    QemuTest {
-        package: "tairix-test-irq-qemu-aarch64",
-        binary: "tairix-test-irq-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
+    QemuTest::plain("tairix-test-kslab-qemu-aarch64", "aarch64-unknown-none"),
+    // D82: the window-backed kthread stack vertical
+    // (`tests/integration/stack_overrun_vertical`) over the aarch64 production
+    // boot.
+    QemuTest::plain(
+        "tairix-test-stack-overrun-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
+    // WIRING Stage W3-B: the device-IRQ vertical
+    // (`tests/integration/device_irq_vertical`): the PL031's SPI, discovered from
+    // the tree, wakes the boot CPU's masked check-then-wait with the line masked
+    // first.
+    QemuTest::plain("tairix-test-irq-qemu-aarch64", "aarch64-unknown-none"),
     // P11 Chunk B-2 INCREMENT (1) (`plans/PI.md`): the aarch64 device-SPI
     // -> parked-kthread vertical, the proof that the production aarch64
     // device-IRQ subsystem can wake an in-kernel service kthread (the
     // prerequisite for INCREMENT (2)'s root-unlock kthread). Where
     // `tairix-test-irq-qemu-aarch64` proves the device-IRQ *delivery* path
-    // against a hard-coded INTID and a `wfi` poll loop, this vertical proves
+    // against the line the tree names, this vertical proves
     // the two INCREMENT (1) pieces that path serves: (1) DTB SPI discovery
     // (`fdt::gic_device_intid` decodes the PL031 RTC node's `interrupts`
     // triple into its GICv2 INTID from the embedded `virt` tree — no board
@@ -12439,44 +9342,13 @@ static TESTS: &[QemuTest] = &[
     // reaches PASS, so the run times out (fail-loud). Single
     // CPU and a 60-second budget match the other boot-then-do-fixed-work
     // aarch64 tests.
-    QemuTest {
-        package: "tairix-test-irq-kthread-qemu-aarch64",
-        binary: "tairix-test-irq-kthread-qemu-aarch64",
-        target: "aarch64-unknown-none",
-        cpus: 1,
-        timeout: Duration::from_secs(60),
-        ram_mib: None,
-        disk_sectors: None,
-        netstack_peer: NetPeerMode::None,
-        display: Display::None,
-        crypto: false,
-        fs_disk: FsDisk::None,
-        rtc_base: None,
-        keyboard: None,
-        typed_keys: &[],
-        screendumps: &[],
-        pointer_script: None,
-        bounded_pointer_script: false,
-        cpu: None,
-        serial: &[],
-        expect: Expect::Pass,
-    },
-    // Stage W11-B (`plans/WIRING.md` §3): the aarch64 input vertical —
-    // the `virt`-board virtio-input analogue of the x86_64 PS/2 vertical,
-    // completing the `input` row of the QEMU matrix for aarch64.
-    // `tairix-test-input-virtio-mmio-qemu-aarch64` arms the GICv2/EL1 IRQ
-    // path shared from `virtio_qemu_support`, builds the virtio-MMIO bus from
-    // the embedded device tree, provisions an `MmioTransport` through the
-    // capability-gated `KernelMmioMapper`, arms the device's GICv2 SPI,
-    // mints a `KernelVirtioHost`, loads the signed virtio-input `.rxe`
-    // through `tairix_drvhost::Host`, and drives it through
-    // load -> use -> unload -> reload. "Use" is a real injected key: once
-    // the guest logs the event-queue-armed readiness marker, the runner
-    // sends a key through the QEMU monitor (`sendkey`), the eventq IRQ
-    // fires, and the driver decodes the press then (after reload) the
-    // release. The runner attaches the `virtio-keyboard-device` and drives
-    // the injection; the guest never fabricates the event. Single CPU and
-    // a 60-second budget match the other boot-then-do-fixed-work tests.
+    QemuTest::plain(
+        "tairix-test-irq-kthread-qemu-aarch64",
+        "aarch64-unknown-none",
+    ),
+    // Stage W11-B: the keypress vertical over the aarch64 production boot; the
+    // runner injects the key through the monitor once the guest says its event
+    // queue is armed.
     QemuTest {
         package: "tairix-test-input-virtio-mmio-qemu-aarch64",
         binary: "tairix-test-input-virtio-mmio-qemu-aarch64",
@@ -12490,7 +9362,7 @@ static TESTS: &[QemuTest] = &[
         crypto: false,
         fs_disk: FsDisk::None,
         rtc_base: None,
-        keyboard: Some(("virtio-qemu: virtio-input eventq armed", "a")),
+        keyboard: Some((tairix_itest_witness::VIRTIO_INPUT_READY, "a")),
         typed_keys: &[],
         screendumps: &[],
         pointer_script: None,
@@ -12499,18 +9371,9 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // `plans/NEW-SWITCHBOARD.md` D1: the aarch64 **accelerator-class**
-    // vertical — the first member of the accelerator driver class driven on
-    // real (emulated) silicon. It brings the `virt` board up to EL1, builds
-    // the virtio-MMIO bus from the embedded device tree, provisions an
-    // `MmioTransport`, mints a `KernelVirtioHost`, loads the signed
-    // virtio-crypto `.rxe`, and runs a real AES-CBC job on QEMU's
-    // `virtio-crypto-device`. What makes the run meaningful is the oracle:
-    // the cipher text must equal the NIST SP 800-38A F.2 known-answer vector
-    // byte for byte, which no protocol mock can fake, and the decrypt must
-    // return the plain text — so a driver that bound the wrong direction into
-    // its session fails even though it produced bytes. Single CPU and a
-    // 60-second budget match the other boot-then-do-fixed-work verticals.
+    // `plans/NEW-SWITCHBOARD.md` D1: the AES-CBC vertical over the aarch64
+    // production boot, its cipher text held to the NIST SP 800-38A F.2 known
+    // answer and its decrypt to the plain text.
     QemuTest {
         package: "tairix-test-accel-virtio-crypto-qemu-aarch64",
         binary: "tairix-test-accel-virtio-crypto-qemu-aarch64",
@@ -12533,25 +9396,10 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
-    // `plans/NEW-FILEMANAGER.md` FM9-c: the aarch64 virtio-input
-    // **pointer-button** vertical — the mouse-button sibling of the
-    // `input_virtio_mmio` keyboard vertical. It brings the `virt` board up
-    // to EL1, builds the virtio-MMIO bus from the embedded device tree,
-    // provisions an `MmioTransport`, arms the device's GICv2 SPI, mints a
-    // `KernelVirtioHost`, loads the signed virtio-input `.rxe`, and decodes
-    // a real injected **secondary (right) button** press then release. The
-    // runner attaches a `virtio-mouse-device` (implied by the pointer
-    // script) and, once the guest logs the event-queue-armed marker, sends
-    // `mouse_button` presses over the monitor; the eventq IRQ fires and the
-    // shared `virtio_input_button` tail asserts the decoded button is
-    // `BTN_RIGHT` (`0x111`), never the middle button (`0x112`). This guards
-    // the `tools/qemu` fix for QEMU's mislabelled HMP `mouse_button` state
-    // bits: before it, a scripted right-click was delivered as a middle
-    // button and the file manager's right-click context menu was
-    // unreachable in QEMU. No keyboard is attached (a mouse-only topology),
-    // so the guest opens the single virtio-input node — the mouse. Single
-    // CPU and a 60-second budget match the other boot-then-do-fixed-work
-    // input verticals.
+    // The pointer-button vertical over the aarch64 production boot: a scripted
+    // right-click must decode as `BTN_RIGHT`, guarding the runner's fix for
+    // QEMU's mislabelled HMP `mouse_button` state bits. Mouse only, so the guest
+    // opens the single virtio-input node.
     QemuTest {
         package: "tairix-test-pointer-button-virtio-mmio-qemu-aarch64",
         binary: "tairix-test-pointer-button-virtio-mmio-qemu-aarch64",
@@ -12605,7 +9453,7 @@ static TESTS: &[QemuTest] = &[
         crypto: false,
         fs_disk: FsDisk::None,
         rtc_base: None,
-        keyboard: Some(("virtio-qemu: virtio-input eventq armed", "a")),
+        keyboard: Some((tairix_itest_witness::VIRTIO_INPUT_READY, "a")),
         typed_keys: &[],
         screendumps: &[],
         pointer_script: None,
@@ -12667,11 +9515,7 @@ pub fn build_all(ctx: &Context, only: Option<&str>) -> Result<(), String> {
     // lock once per test. The QEMU *runs* then execute concurrently under a
     // host-CPU budget — see [`run_once`] and `commands::parallel`.
     for target in build_targets() {
-        let packages: Vec<&str> = selected
-            .iter()
-            .filter(|t| t.target == target)
-            .map(|t| t.package)
-            .collect();
+        let packages = packages_of(selected.iter().copied(), target);
         if packages.is_empty() {
             continue;
         }
@@ -12697,6 +9541,23 @@ pub fn build_all(ctx: &Context, only: Option<&str>) -> Result<(), String> {
         stores_for(ctx, t)?;
     }
     Ok(())
+}
+
+/// The packages `tests` enrol for `target`, each once, in table order.
+fn packages_of<'t>(tests: impl IntoIterator<Item = &'t QemuTest>, target: &str) -> Vec<&'t str> {
+    let mut packages: Vec<&str> = Vec::new();
+    for t in tests {
+        if t.target == target && !packages.contains(&t.package) {
+            packages.push(t.package);
+        }
+    }
+    packages
+}
+
+/// Every package enrolled for `target`, each once, in table order: what the
+/// QEMU stage builds for it.
+pub(crate) fn packages(target: &str) -> Vec<&'static str> {
+    packages_of(TESTS, target)
 }
 
 /// The distinct target triples across the enrolled tests, in first-seen
@@ -20767,11 +17628,6 @@ fn assert_menu_plate_screendump(t: &QemuTest, path: &Path, _serial: &str) -> Res
 /// `appbar` module declares.
 const TERMINAL_NEW_WINDOW_LABEL: &str = "New window";
 
-/// The virtio-input readiness marker the pointer-button vertical's guest
-/// logs once its (single) mouse driver instance has armed its event
-/// queue — the gate both button steps wait on before the runner injects.
-const POINTER_BUTTON_READY_MARKER: &str = "virtio-qemu: virtio-input eventq armed";
-
 /// Build the pointer-button vertical's injection script: press then
 /// release the **secondary (right)** button, each once the guest's mouse
 /// driver has armed its event queue. Proves a scripted right-click reaches
@@ -20788,12 +17644,12 @@ fn pointer_button_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
     use tairix_qemu::{MouseButton, PointerAction, PointerStep};
     Ok(vec![
         PointerStep {
-            ready_marker: POINTER_BUTTON_READY_MARKER.to_string(),
+            ready_marker: tairix_itest_witness::VIRTIO_INPUT_READY.to_string(),
             ready_occurrences: 1,
             action: PointerAction::Press(MouseButton::Secondary),
         },
         PointerStep {
-            ready_marker: POINTER_BUTTON_READY_MARKER.to_string(),
+            ready_marker: tairix_itest_witness::VIRTIO_INPUT_READY.to_string(),
             ready_occurrences: 1,
             action: PointerAction::Release(MouseButton::Secondary),
         },

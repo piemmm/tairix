@@ -612,11 +612,11 @@ implementation fixed):
   escalation to the 130 reap, foreground path, un-opted tests unchanged),
   waitset add/ready/drain handler tests, dispatcher gate/audit +
   unknown-op tests, fuzz/proptest harness rows, `lib/rt` marshalling
-  tests, and the **extended `signal_qemu_aarch64` vertical** (no second
-  crate): a third fixture role opts in, a real `ConsoleDevice`
-  cooked-mode `^C` is observed and drained, and two further undrained
-  `^C`s escalate to the default terminate reaped as 130 under a synthetic
-  supervisor.
+  tests, and the **signal vertical** (`tests/integration/signal_vertical`,
+  every port): its intake role opts in, a `^C` pushed through a console's
+  production cooked-mode line discipline to the foreground holder is
+  observed and drained, a second is left pending, and a third escalates to
+  the default terminate, reaped as 130.
 
 ### ST4 — `sysmon` — **done**
 
@@ -776,16 +776,18 @@ implementation fixed):
   reads, turn a hard read error or drain panic into an immediate named harness
   failure, and distinguish a serial channel that closes while QEMU remains
   live from a guest timeout; marker-gated login input can never silently stop
-  and masquerade as a guest failure. The aarch64
-  context switch preserves each suspended continuation's `DAIF` in its
-  on-stack native frame; without that state, a blocking syscall could return
-  to the dispatcher with IRQs masked and starve the same service-progress
-  assertion under SMP. `kthread_switch_qemu_aarch64` pins the lower-level
-  invariant with two continuations carrying opposite IRQ-mask states across
-  repeated switches. `syscall_resume_qemu_aarch64` pins the higher-level
-  completion sequence: a successful ordinary syscall suspends its EL0 parent,
-  a second EL0 task parks in a blocking syscall, and the parent resumes with
-  its result intact. The CFQ host suite drives the same parent-yield/child-park
+  and masquerade as a guest failure. Every port's
+  context switch preserves each suspended continuation's interrupt mask in
+  its on-stack native frame; without that state, a blocking syscall could
+  return to the dispatcher with interrupts masked and starve the same
+  service-progress assertion under SMP. The kernel-thread switch vertical
+  (`tests/integration/sched_vertical`) pins the lower-level invariant on
+  every port with two continuations carrying opposite interrupt masks
+  across repeated switches. The syscall-resume vertical
+  (`tests/integration/syscall_resume_vertical`, every port) pins the
+  higher-level completion sequence: an ordinary syscall that wakes a
+  competitor returns owing a reschedule and suspends its caller, the
+  competitor runs and parks, and the caller resumes with its result intact. The CFQ host suite drives the same parent-yield/child-park
   sequence through a cross-CPU steal. Aarch64 publishes each validated dense
   CPU id through `TPIDR_EL1` before IRQ/scheduler use, so sparse firmware MPIDR
   affinities can never index the discovered-sized continuation/preemption

@@ -1,10 +1,9 @@
 //! `PLAN.md` Stage 4.HW fixture program: a minimal, separately-linked
-//! pure-Rust EL0 driver stub completing the spawned-driver register
+//! pure-Rust user-mode driver stub completing the spawned-driver register
 //! handshake.
 //!
-//! The consuming vertical (`tests/integration/driver_spawn_qemu_aarch64`)
-//! spawns this program through the production parameterised spawn path
-//! (`Aarch64ProcessSpawn` image builder) with the argument vector
+//! The driver verticals (`tests/integration/driver_stub_vertical`) autoload
+//! it through the production driver spawn with the argument vector
 //! `[b"drvstub", <reply endpoint id, ASCII decimal>, <reply port name>]`
 //! — exactly the shape the driver host hands a spawned driver process. The
 //! stub:
@@ -26,18 +25,12 @@
 //!    copy-in);
 //! 6. returns 0, which `tairix-rt` routes through the `exit` syscall.
 //!
-//! Each failure path returns a distinct non-zero diagnostic so the
-//! vertical fails loudly: the reply never arrives
-//! and the host-side budget loop reports the failure rather than a silent
-//! pass.
+//! Each failure path exits with a distinct status, which the vertical
+//! reports in place of the reply that never came.
 //!
-//! It is a **pure-Rust** program: it links the Rust
-//! userland runtime `tairix-rt` (which provides `_start`, the stack
-//! canary, the panic handler, and the `ipc_send`/`exit` syscall wrappers),
-//! never the C ABI (`crt0` + `abi-sys`), which exists solely for non-Rust
-//! programs. It is built position-independent and
-//! converted to an `rxe` blob by the consuming test's build script. On the host it is an inert stub so
-//! `cargo build --workspace`, clippy, and fmt still cover the crate.
+//! It links the Rust userland runtime `tairix-rt`, never the C ABI, and is
+//! signed into a driver image by the verticals' build script. On the host it
+//! is an inert stub so the host tooling still covers the crate.
 
 #![cfg_attr(freestanding, no_std)]
 #![cfg_attr(freestanding, no_main)]
@@ -48,28 +41,8 @@
 mod program {
     use tairix_abi::hwtree::{GrantedResource, HwResourceKind};
     use tairix_abi::{DriverHandle, DriverRegisterReply};
-
-    /// Raw value of the informational [`DriverHandle`] this stub reports.
-    /// Any non-zero value works (the host mints its own unforgeable handle
-    /// on success); the consuming vertical pins the same
-    /// constant and asserts the decoded reply round-tripped it.
-    const STUB_HANDLE_RAW: u64 = 0x00D8_0001;
-
-    /// Parse `bytes` as a non-negative decimal `u64`, or `None` on an
-    /// empty string, a non-digit byte, or overflow (fail closed — a malformed endpoint argument never sends).
-    fn parse_u64(bytes: &[u8]) -> Option<u64> {
-        if bytes.is_empty() {
-            return None;
-        }
-        let mut acc: u64 = 0;
-        for &b in bytes {
-            if !b.is_ascii_digit() {
-                return None;
-            }
-            acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-        }
-        Some(acc)
-    }
+    use tairix_digits::decimal::parse;
+    use tairix_test_driver_stub_wire::STUB_HANDLE_RAW;
 
     /// Program entry point. `tairix-rt`'s `_start` calls it once the
     /// runtime is set up and routes its return value through the `exit`
@@ -82,7 +55,7 @@ mod program {
         let Some(raw) = tairix_rt::arg(1) else {
             return 10;
         };
-        let Some(endpoint) = parse_u64(raw) else {
+        let Some(endpoint) = parse(raw) else {
             return 11;
         };
 

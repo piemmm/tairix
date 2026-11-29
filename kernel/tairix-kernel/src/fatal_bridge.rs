@@ -29,7 +29,7 @@ use core::panic::PanicInfo;
 
 use tairix_arch_api::backtrace::CpuStateCapture;
 use tairix_arch_api::fatal::{KernelFault, StackCorruption};
-use tairix_arch_api::fault::{set_fault_handler, SetFaultHandlerError};
+use tairix_arch_api::fault::{set_fault_handler, SlotError};
 use tairix_kernel_core::{
     fault_dump, handle_panic, set_stack_corruption_report, stack_corruption_dump, ConsoleDevice,
     KernelArch, PanicContext, NO_CONSOLES,
@@ -122,10 +122,10 @@ pub fn report_stack_corruption<B: FatalReport>(corruption: StackCorruption) -> !
 ///
 /// # Errors
 ///
-/// [`SetFaultHandlerError::AlreadyInstalled`] when something published either
+/// [`SlotError::AlreadyInstalled`] when something published either
 /// first. The other is installed all the same, and what was there keeps the
 /// machine's fatal policy.
-pub fn install_fatal_reports<B: FatalReport>() -> Result<(), SetFaultHandlerError> {
+pub fn install_fatal_reports<B: FatalReport>() -> Result<(), SlotError> {
     let fault = set_fault_handler(report_kernel_fault::<B>);
     let stack = set_stack_corruption_report(report_stack_corruption::<B>);
     fault.and(stack)
@@ -348,7 +348,7 @@ mod tests {
         assert_eq!(set_fault_handler(foreign), Ok(()));
         assert_eq!(
             install_fatal_reports::<QuietPort>(),
-            Err(SetFaultHandlerError::AlreadyInstalled)
+            Err(SlotError::AlreadyInstalled)
         );
         assert_eq!(
             fault_handler().map(|handler| handler as *const ()),
@@ -356,7 +356,7 @@ mod tests {
         );
         assert_eq!(
             set_stack_corruption_report(report_stack_corruption::<QuietPort>),
-            Err(SetFaultHandlerError::AlreadyInstalled),
+            Err(SlotError::AlreadyInstalled),
             "the corrupt-stack report was installed"
         );
     }

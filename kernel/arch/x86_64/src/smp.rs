@@ -492,7 +492,11 @@ fn outcome(answer: Option<StartAnswer>) -> Result<(), StartCpuError> {
 /// AMD64 ABI.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[repr(C, align(16))]
-struct ApStack([u8; 16 * 1024]);
+struct ApStack([u8; AP_STACK_BYTES]);
+
+/// One application processor's bootstrap stack, in bytes.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+const AP_STACK_BYTES: usize = 16 * 1024;
 
 /// Published base of the registered [`ApStackPool::stacks`] array
 /// (`null` until a pool is registered, so [`start_secondary`] fails
@@ -558,7 +562,7 @@ impl<const N: usize> ApStackPool<N> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            stacks: UnsafeCell::new([const { ApStack([0; 16 * 1024]) }; N]),
+            stacks: UnsafeCell::new([const { ApStack([0; AP_STACK_BYTES]) }; N]),
         }
     }
 

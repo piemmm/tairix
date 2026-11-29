@@ -501,7 +501,7 @@ impl SharedMemFacility for TestFacility {
             let phys = SERVED_WINDOW_PHYS
                 + self.next_served.fetch_add(1, Ordering::Relaxed) * FSSERVE_WINDOW_LEN as u64;
             let window: &'static mut [u8] =
-                Box::leak(vec![0u8; FSSERVE_WINDOW_LEN].into_boxed_slice());
+                tairix_kernel_core::forever(vec![0u8; FSSERVE_WINDOW_LEN].into_boxed_slice());
             self.served
                 .lock()
                 .unwrap()
@@ -1010,7 +1010,9 @@ impl Driver {
     /// endpoint goes; the driver's process then ends, taking its endpoint.
     fn run<S: ServedFilesystem>(self, offered: &mpsc::Sender<()>, open: Open<S>) {
         let host: &'static ServedHost<DriverClock> =
-            Box::leak(Box::new(ServedHost::new(DriverClock { defer: self.defer })));
+            tairix_kernel_core::forever(Box::new(ServedHost::new(DriverClock {
+                defer: self.defer,
+            })));
         HOSTS.lock().unwrap().push((self.node, host));
         let budget = WritebackBudget {
             backing: 1 << 30,
@@ -1581,10 +1583,12 @@ struct Booted {
 
 /// Install the boot statics as production wires them.
 fn boot() -> Booted {
-    let pressure: &'static MemoryPressure = Box::leak(Box::new(MemoryPressure::over(&AMPLE)));
+    let pressure: &'static MemoryPressure =
+        tairix_kernel_core::forever(Box::new(MemoryPressure::over(&AMPLE)));
     // The directory-watch registry production wires, so every volume the
     // scenarios attach claims its change table as a hot-plugged one does.
-    let watches: &'static WatchRegistry = Box::leak(Box::new(WatchRegistry::new()));
+    let watches: &'static WatchRegistry =
+        tairix_kernel_core::forever(Box::new(WatchRegistry::new()));
     let mut port = HwNode::new(REMOVABLE_PORT, HW_NODE_ROOT_ID, HwDeviceClass::Bus);
     port.set_removable(true);
     TREE.seed(vec![
@@ -1607,9 +1611,10 @@ fn boot() -> Booted {
     LATE_IDENTITY
         .install(identity_with_storage_member())
         .expect("install identity once");
-    let window: &'static mut [u8] = Box::leak(vec![0u8; BLK_DATA_LEN].into_boxed_slice());
+    let window: &'static mut [u8] =
+        tairix_kernel_core::forever(vec![0u8; BLK_DATA_LEN].into_boxed_slice());
     let window = window.as_mut_ptr();
-    let facility: &'static TestFacility = Box::leak(Box::new(TestFacility {
+    let facility: &'static TestFacility = tairix_kernel_core::forever(Box::new(TestFacility {
         window,
         served: Mutex::new(Vec::new()),
         next_served: AtomicU64::new(0),
@@ -5137,7 +5142,7 @@ impl NetServer {
             )
             .expect("offered");
         let host: &'static ServedHost<DriverClock> =
-            Box::leak(Box::new(ServedHost::new(DriverClock { defer: false })));
+            tairix_kernel_core::forever(Box::new(ServedHost::new(DriverClock { defer: false })));
         let calls = StdArc::clone(&endpoint);
         let server = HostBoot::current().spawn_until_stopped(move |stopped| {
             let mut server = Server::new(fs, host).expect("a server");

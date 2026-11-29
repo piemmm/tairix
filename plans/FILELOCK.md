@@ -117,8 +117,9 @@ it is the one definition every timed park site reads.
   is the whole path on a running kernel: two hardware-isolated user tasks
   contending, one parking on `FILE_LOCK_WAITQ` and being woken by the
   other's release, and a task's locks releasing when it exits rather than
-  unlocking. `tests/integration/fp_isolation_qemu_riscv64` is the template
-  (two address spaces, two user kthreads, one rxe fixture each).
+  unlocking. The user chassis (`tests/integration/user_chassis`) is the
+  template: each contender a process spawned through the production spawn,
+  in an address space of its own.
 * **`vim`'s consumer.** `plans/VIM.md` V6 names advisory locking as a
   prerequisite for its swap-file and file-change detection work. The seam
   it wanted now exists.

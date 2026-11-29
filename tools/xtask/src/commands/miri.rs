@@ -718,6 +718,42 @@ pub const TARGETS: &[Target] = &[
         spread: Spread::OneProcess,
     },
     Target {
+        package: "tairix-kernel",
+        description: "the trap entry's register frame read through a raw pointer and the fault \
+                      paths' frame hand-off, the boot tree read from the firmware's pointer, \
+                      the shared block device's cross-CPU handle, the floor's register windows \
+                      and DMA slab, and the interrupt controllers' message windows",
+        features: &[],
+        scope: Scope::LibExcept {
+            skip: &[
+                "root_mount::",
+                "program_manifests::tests::appinfo_sources_match_the_embedded_registry",
+                "build_support::tests::every_target_boots_from_the_floor_its_drivers_declare",
+                "build_support::bundles::tests::the_walk_finds_each_crate_holding_the_manifest",
+                "user_admin_backing::tests::persist_rewrites_both_databases_on_a_volume_users_have_filled",
+                "user_admin_backing::tests::provisioning_a_home_on_a_full_volume_is_refused_like_any_user_write",
+                "unlock_orchestrate::tests::a_root_written_to_a_larger_medium_grows_to_fill_it",
+                "writeback_service::tests::a_volume_running_down_to_its_reserve_is_recorded_both_ways",
+                "volume_service::tests::attach_read_detach_lifecycle_over_a_served_fat32_volume",
+            ],
+            reason: "each root-mount test mounts a whole ARXFS root through the driver, and the \
+                     four volume tests fill a volume or grow one to its medium block by block; \
+                     interpreted, any one outlasts a shard's budget, through safe code no other \
+                     test needs. The served-volume lifecycle boots the volume service once and \
+                     runs every served and network scenario over it, as long again; its \
+                     `unsafe` is its stand-in server's view of the shared window, a second \
+                     process's mapping modelled in this one, whose kernel side `kernel/core`'s \
+                     own enrolment interprets. The other three walk the source tree for its \
+                     manifests, which the isolated stage refuses. The library holds every \
+                     other test the crate's host build compiles, and the binary is the \
+                     freestanding kernel",
+        },
+        spread: Spread::Sharded(
+            "six hundred tests, and interpreted they cost two and a quarter hours in one \
+             process",
+        ),
+    },
+    Target {
         package: "tairix-abi",
         description: "the two shared-memory rings' headers: the atomic counters carved out of \
                       a mapped region by `align_to_mut`, the MMIO and port-I/O accessors, and \
@@ -814,6 +850,7 @@ pub const TARGETS: &[Target] = &[
                 "gicv3::tests::a_redistributor_that_never_wakes_is_unresponsive",
                 "its::tests::a_service_firmware_left_on_that_never_stops_is_refused_and_draws_nothing",
                 "sidechannel::sidechannel_tests::",
+                "barrier_tests::every_block_moving_the_interrupt_mask_is_a_compiler_barrier",
             ],
             reason: "the first two spin a whole million-poll wait out through the model's locked \
                      register file — the redistributor wake, then the ITS quiesce — at half an \
@@ -821,7 +858,10 @@ pub const TARGETS: &[Target] = &[
                      `unsafe`, and every other GICv3 and ITS test drives the same driver over \
                      the same model. The side-channel pins scan the port's own sources a \
                      character at a time, nine minutes interpreted, and are text searches that \
-                     reach no `unsafe` at all. The crate's `real_dtb_probe` integration test is \
+                     reach no `unsafe` at all. The barrier pin reads the port's sources from \
+                     disk, which the isolated stage refuses; it is a text search reaching no \
+                     `unsafe`, and its recogniser stays interpreted through its synthetic \
+                     test. The crate's `real_dtb_probe` integration test is \
                      excluded too: it reads the downloaded Pi 4 firmware blob from disk, which \
                      the interpreter refuses under isolation before the test's own absent-file \
                      skip can run",
@@ -841,11 +881,12 @@ pub const TARGETS: &[Target] = &[
             skip: &[
                 "trap::sum_tests::no_write_in_the_port_sets_sum",
                 "flags_tests::no_block_claiming_to_preserve_the_flags_writes_them",
+                "barrier_tests::every_block_moving_the_interrupt_mask_is_a_compiler_barrier",
             ],
             reason: "the first walks and reads the S-mode sources of the port and the kernel \
-                     binary, and the second the port's own, which the isolated stage refuses; \
-                     they are text searches reaching no `unsafe`, and the checks they apply stay \
-                     interpreted through their synthetic tests",
+                     binary, and the other two the port's own, which the isolated stage \
+                     refuses; they are text searches reaching no `unsafe`, and the checks they \
+                     apply stay interpreted through their synthetic tests",
         },
         spread: Spread::OneProcess,
     },
@@ -860,6 +901,7 @@ pub const TARGETS: &[Target] = &[
                 "xstate::tests::a_resume_that_ignores_where_the_area_last_lived_is_caught",
                 "sidechannel::sidechannel_tests::",
                 "interrupts::stub_align_tests::",
+                "barrier_tests::every_block_moving_the_interrupt_mask_is_a_compiler_barrier",
             ],
             reason: "the two sweeps are safe-logic models of the FP-state resume rule, each \
                      interpreting hundreds of thousands of allocating steps; the port's \
@@ -868,7 +910,10 @@ pub const TARGETS: &[Target] = &[
                      and both sweeps run in full under the ordinary test matrix. The \
                      side-channel pins and the entry-stub simulations read the port's own \
                      sources a character at a time, twelve minutes interpreted between them, \
-                     and are text searches that reach no `unsafe` at all. The `fuzz_acpi` \
+                     and are text searches that reach no `unsafe` at all. The barrier pin \
+                     reads the port's sources from disk, which the isolated stage refuses; it \
+                     is a text search reaching no `unsafe`, and its recogniser stays \
+                     interpreted through its synthetic test. The `fuzz_acpi` \
                      harness beside the lib drives only the safe firmware-table parsers, which \
                      the fuzz stage runs",
         },

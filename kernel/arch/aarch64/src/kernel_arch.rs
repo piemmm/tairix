@@ -1039,12 +1039,12 @@ pub fn halt_current_cpu() -> ! {
         // spurious wake. This is the aarch64 form of the
         // "never silently reset" contract.
         unsafe {
-            core::arch::asm!("msr DAIFSet, #0xf", options(nomem, nostack));
+            core::arch::asm!("msr DAIFSet, #0xf", options(nostack));
         }
         loop {
             // SAFETY: `wfi` is a hint with no architectural side effects.
             unsafe {
-                core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
+                core::arch::asm!("wfi", options(nostack, preserves_flags));
             }
         }
     }

@@ -517,20 +517,6 @@ fn reset_preempt_storage_for_tests() {
     PREEMPT_WAKEUP_PTR.store(core::ptr::null_mut(), Ordering::Release);
 }
 
-/// Compute the tick interval, in counter ticks, for `hz` ticks per
-/// second given a `counter_hz` clock. Clamps to at least one tick so a
-/// pathological `hz > counter_hz` cannot arm a zero-interval timer that
-/// re-fires without progress.
-#[must_use]
-pub const fn interval_for_hz(counter_hz: u64, hz: u64) -> u64 {
-    let interval = counter_hz / if hz == 0 { 1 } else { hz };
-    if interval == 0 {
-        1
-    } else {
-        interval
-    }
-}
-
 // --- Freestanding timer programming -------------------------------
 
 /// Arm the EL1 physical generic timer **one-shot** to fire once when the
@@ -767,15 +753,6 @@ mod tests {
     use super::*;
 
     extern "C" fn host_cb(_cpu: CpuId) {}
-
-    #[test]
-    fn interval_clamps_to_at_least_one_tick() {
-        assert_eq!(interval_for_hz(1000, 100), 10);
-        // hz larger than the clock would divide to zero; clamp to 1.
-        assert_eq!(interval_for_hz(10, 100), 1);
-        // hz == 0 must not divide by zero.
-        assert_eq!(interval_for_hz(1000, 0), 1000);
-    }
 
     #[test]
     fn timer_ppi_and_ctl_bits_match_arm_spec() {

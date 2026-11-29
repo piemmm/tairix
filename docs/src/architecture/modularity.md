@@ -51,11 +51,9 @@ is a tracked defect scheduled for the §17 burn-down in `PLAN.md`.
 That list is now empty: the layering is satisfied with no exceptions. The
 final edges were the x86_64 production binary's bring-up dependencies
 (`tairix-kernel → kernel/core`, the arch port, the driver host, and the
-boot-time bus driver). `tairix-kernel` is the image-assembly seam, not a
-kernel subsystem, so it is classified as `Tooling` (outside the product
-layering) rather than grandfathered — the x86_64 analogue of the
-downstream `tests/integration/riscv64_boot` consumer, which wires the
-riscv64 image together the same way.
+boot-time bus driver). `tairix-kernel` is every port's image-assembly
+seam, not a kernel subsystem, so it is classified as `Tooling` (outside
+the product layering) rather than grandfathered.
 
 ## The Arch HAL (`kernel/arch/api`)
 
@@ -89,8 +87,8 @@ is likewise a pure HAL implementation: `RiscvArch` implements
 `SchedulerArch`, and the boot orchestration that used to name concrete
 kernel crates (the `BootInfo` assembly, the `KernelArch` wrapper, the
 boot-state slots, and the `IrqController` bridge over its PLIC) moved
-into the downstream Tooling crate `tests/integration/riscv64_boot` —
-the riscv64 analogue of how x86_64 keeps that pipeline in `tairix-kernel`.
+into the kernel binary (`kernel/tairix-kernel/src/riscv64`), where x86_64
+keeps its pipeline too.
 Both ports now name only `kernel/arch/api` + `lib/*`.
 
 ### Arch HAL conformance vertical

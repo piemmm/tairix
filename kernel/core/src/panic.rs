@@ -30,7 +30,7 @@ use tairix_arch_api::fatal::{
     KernelFault, NestedWords, Processor, StackCorruption, KERNEL_FAULT, KERNEL_PANIC,
     KERNEL_STACK_CORRUPT, MAX_CAUSE_FIELDS,
 };
-use tairix_arch_api::fault::SetFaultHandlerError;
+use tairix_arch_api::fault::SlotError;
 use tairix_arch_api::quiesce::StopOutcome;
 use tairix_arch_api::quiesce_stop_others_best_effort;
 use tairix_arch_api::{BootStackGuard, CpuId, KernelStackRegion};
@@ -445,15 +445,13 @@ static STACK_CORRUPTION_REPORT: FnCell<fn(StackCorruption) -> !> = FnCell::empty
 ///
 /// # Errors
 ///
-/// [`SetFaultHandlerError::AlreadyInstalled`] on a second install: the report
+/// [`SlotError::AlreadyInstalled`] on a second install: the report
 /// published first keeps the machine's fatal policy.
-pub fn set_stack_corruption_report(
-    report: fn(StackCorruption) -> !,
-) -> Result<(), SetFaultHandlerError> {
+pub fn set_stack_corruption_report(report: fn(StackCorruption) -> !) -> Result<(), SlotError> {
     STACK_CORRUPTION_REPORT
         .claim(report)
         .then_some(())
-        .ok_or(SetFaultHandlerError::AlreadyInstalled)
+        .ok_or(SlotError::AlreadyInstalled)
 }
 
 /// Stop the kernel over `corruption` through the installed report.
@@ -1783,7 +1781,7 @@ mod tests {
         assert_eq!(set_stack_corruption_report(report), Ok(()));
         assert_eq!(
             set_stack_corruption_report(report),
-            Err(SetFaultHandlerError::AlreadyInstalled)
+            Err(SlotError::AlreadyInstalled)
         );
         let reported = catch_unwind(|| {
             report_stack_corruption(corruption);

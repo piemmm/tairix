@@ -24,14 +24,8 @@ path = "src/main.rs"
 # the user-space port-I/O trap the driver reads its registers through, and the
 # autoload path -- and only swaps the diagnostic sink for the witness.
 [target.'cfg(all(target_arch = "x86_64", target_os = "none"))'.dependencies]
-tairix-arch-x86_64 = { path = "../../../kernel/arch/x86_64", version = "=0.0.0", features = ["sched-arch"] }
-tairix-kernel = { path = "../../../kernel/tairix-kernel", version = "=0.0.0" }
-tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
-# The witness the guest exits on: the service's own `RTC_CLOCK_SET` event id.
-tairix-timesync = { path = "../../../lib/timesync", version = "=0.0.0" }
-# The window the applied reading must land in, shared with the harness that
-# pins the emulated chip's start instant on the QEMU command line.
-tairix-test-rtc-fixture = { path = "../rtc_fixture", version = "=0.0.0" }
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
+tairix-test-timesync-vertical = { path = "../timesync_vertical", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-itest-harness = { path = "../harness", version = "=0.0.0" }

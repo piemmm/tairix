@@ -53,6 +53,117 @@ macro_rules! fail_point {
     };
 }
 
+/// A failure a test kernel reports: the finisher code it exits with and what
+/// its transcript says. A board whose finisher carries no code logs both.
+pub trait FailurePoint: Copy {
+    /// The finisher code, distinct from every other failure the kernel reports.
+    fn code(self) -> NonZeroU16;
+
+    /// What went wrong, for the transcript.
+    fn describe(self) -> &'static str;
+}
+
+/// The highest code a failure table may assign: one below `u8::MAX`, which
+/// both finishers that carry a code clamp anything larger to, and which a
+/// table code must therefore never equal.
+pub const TABLE_CODE_MAX: u16 = u8::MAX as u16 - 1;
+
+/// An enum of a kernel's failure points implementing [`FailurePoint`], each
+/// variant with its code and description.
+///
+/// Compilation fails if two variants share a code or a code falls outside
+/// `1..=`[`TABLE_CODE_MAX`].
+///
+/// ```
+/// use tairix_itest_finisher::{failure_table, FailurePoint};
+///
+/// failure_table! {
+///     /// Where the vertical stopped.
+///     pub enum Step {
+///         /// The pool was refused.
+///         Pool = 1 => "the frame pool could not be built",
+///         /// The child never ran.
+///         Spawn = 2 => "the child could not be spawned",
+///     }
+/// }
+///
+/// assert_eq!(Step::Spawn.code().get(), 2);
+/// assert_eq!(Step::Pool.describe(), "the frame pool could not be built");
+/// ```
+///
+/// Two failure points sharing a code do not compile:
+///
+/// ```compile_fail,E0080
+/// tairix_itest_finisher::failure_table! {
+///     enum Step {
+///         Pool = 3 => "the frame pool could not be built",
+///         Spawn = 3 => "the child could not be spawned",
+///     }
+/// }
+/// ```
+///
+/// Nor does a code a finisher would clamp:
+///
+/// ```compile_fail,E0080
+/// tairix_itest_finisher::failure_table! {
+///     enum Step {
+///         Pool = 255 => "the frame pool could not be built",
+///     }
+/// }
+/// ```
+#[macro_export]
+macro_rules! failure_table {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $(
+                $(#[$variant_meta:meta])*
+                $variant:ident = $code:literal => $describe:literal
+            ),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        $vis enum $name {
+            $( $(#[$variant_meta])* $variant, )+
+        }
+
+        impl $crate::FailurePoint for $name {
+            fn code(self) -> ::core::num::NonZeroU16 {
+                match self {
+                    $( Self::$variant => $crate::fail_point!($code), )+
+                }
+            }
+
+            fn describe(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $describe, )+
+                }
+            }
+        }
+
+        const _: () = {
+            let codes: &[u16] = &[$($code),+];
+            let mut at = 0;
+            while at < codes.len() {
+                ::core::assert!(
+                    codes[at] >= 1 && codes[at] <= $crate::TABLE_CODE_MAX,
+                    "a failure-table code must lie in 1..=TABLE_CODE_MAX"
+                );
+                let mut later = at + 1;
+                while later < codes.len() {
+                    ::core::assert!(
+                        codes[at] != codes[later],
+                        "two failure points share a finisher code"
+                    );
+                    later += 1;
+                }
+                at += 1;
+            }
+        };
+    };
+}
+
 /// Compose the finisher code reporting `observed` under failure `base`.
 ///
 /// The result never wraps: an `observed` the code space cannot carry saturates
@@ -69,10 +180,25 @@ pub fn fail_code<T: TryInto<u16>>(base: NonZeroU16, observed: T) -> NonZeroU16 {
 
 #[cfg(test)]
 mod tests {
-    use super::fail_code;
+    use super::{fail_code, FailurePoint, TABLE_CODE_MAX};
     use core::num::NonZeroU16;
 
     const BASE: NonZeroU16 = fail_point!(100);
+
+    failure_table! {
+        enum Step {
+            First = 1 => "the first step failed",
+            Last = 254 => "the last step failed",
+        }
+    }
+
+    #[test]
+    fn a_table_entry_reports_its_own_code_and_description() {
+        assert_eq!(Step::First.code(), NonZeroU16::MIN);
+        assert_eq!(Step::Last.code().get(), TABLE_CODE_MAX);
+        assert_eq!(Step::First.describe(), "the first step failed");
+        assert_eq!(Step::Last.describe(), "the last step failed");
+    }
 
     #[test]
     fn a_reportable_observation_is_the_base_plus_itself() {

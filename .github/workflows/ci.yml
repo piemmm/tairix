@@ -68,7 +68,7 @@ jobs:
     timeout-minutes: 360
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # `rust-toolchain.toml` pins the channel, components, and cross targets;
       # rustup picks them up automatically on first invocation.
@@ -127,7 +127,7 @@ jobs:
       # which persists on the runner. `npm ci` installs exactly the lockfile,
       # every package checked against its recorded integrity hash.
       - name: Set up Node.js 24.19.0
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24.19.0'
           # Nothing goes to GitHub's cache from this runner: its disk keeps
@@ -165,7 +165,7 @@ jobs:
 
       - name: Upload QEMU post-mortems
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-logs-${{ github.run_id }}
           path: ${{ runner.temp }}/tairix-ci-logs/
@@ -190,7 +190,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain (from rust-toolchain.toml)
         run: |
@@ -212,7 +212,7 @@ jobs:
         # Logs are the whole point on failure: a crashing input becomes a
         # regression test + corpus entry.
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-soak-logs-${{ github.run_id }}
           path: ${{ runner.temp }}/tairix-soak-logs/

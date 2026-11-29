@@ -1,48 +1,51 @@
-//! QEMU integration test: the aarch64 software-managed Access Flag (the
-//! cold-page referenced bit), read and cleared through the Arch HAL.
-//!
-//! ## What this test asserts
-//!
-//! The compressed-memory tier (`plans/SWAPSWAPSWAP.md`) reclaims a task's
-//! anonymous page only once the page-replacement clock scan
-//! (`kernel/mem::coldscan`) has shown it *genuinely cold* — untouched
-//! across a full scan pass. That decision rests on a per-page referenced
-//! bit exposed through
-//! `tairix_arch_api::mmu::AddressSpace::test_and_clear_accessed`. On
-//! aarch64 that bit is the Access Flag (AF, descriptor bit 10). The QEMU
-//! CPU is `cortex-a72`, which lacks ARMv8.1 HAFDBS hardware AF management,
-//! so the architecture raises an **Access-Flag fault** when a valid leaf
-//! whose AF is clear is accessed — the software referenced-bit mechanism.
-//!
-//! This vertical proves the aarch64 port reports it honestly, on real
-//! (emulated) hardware where the software `HostPageTable` double cannot:
-//!
-//! 1. A freshly-mapped page (eager AF) reads **set**; the probe clears AF
-//!    (and invalidates the TLB entry).
-//! 2. With no access since the clear, the next probe reads **clear** — the
-//!    "genuinely untouched" verdict the scanner acts on.
-//! 3. A genuine read of the page now takes an Access-Flag fault; the
-//!    synchronous-exception path sets AF back and retries, so the read
-//!    succeeds **without** reaching the unexpected-fault handler.
-//! 4. The next probe reads **set** again (the fault handler re-set AF),
-//!    proving the whole clock/second-chance mechanism end to end.
-//!
-//! It also checks the fail-closed edges: a misaligned address is rejected
-//! and an unmapped address reports "not mapped", never a fabricated
-//! verdict, and the port declares `AccessTracking::Supported`.
-//!
-//! Any other outcome is a closed failure reported to QEMU.
+//! The referenced-bit vertical (`tests/integration/accessed_vertical`) on the
+//! aarch64 `virt` board's baseline CPU, which lacks hardware Access Flag
+//! management: an access to a leaf whose Access Flag is clear faults, and the
+//! port's exception path sets the flag and retries.
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]
 #![deny(missing_docs)]
 
 #[cfg(itest_aarch64)]
-mod kernel;
+mod kernel {
+    use tairix_arch_aarch64::exceptions;
+    use tairix_arch_aarch64::paging::{AddressSpace, PageTablePool};
+    use tairix_arch_api::mmu::AddressSpace as _;
+    use tairix_itest_port_kernel::Boot;
+    use tairix_test_accessed_vertical::{run, Port, Step};
 
-// Host stub. The crate is *only* meaningful on the bare-metal aarch64
-// target; on the host we provide a no-op `main` so `cargo build` /
-// `cargo test` against the host triple work for IDE indexing and so
-// `cargo xtask ci` doesn't have to special-case this crate.
+    tairix_itest_port_kernel::heap!(tairix_itest_port_kernel::HEAP_BYTES);
+    tairix_itest_port_kernel::serial_panic!();
+    tairix_itest_port_kernel::entry!(main);
+
+    struct Aarch64;
+
+    impl Port for Aarch64 {
+        type Space = AddressSpace;
+        /// `map_page` sets the Access Flag as it maps.
+        const FRESH_ACCESSED: bool = true;
+
+        fn space() -> Result<AddressSpace, Step> {
+            static PAGE_TABLES: PageTablePool = PageTablePool::new();
+            let space = AddressSpace::new_user(&PAGE_TABLES).ok_or(Step::Space)?;
+            // SAFETY: the kernel runs from `TTBR1_EL1`, which activating a
+            // process root leaves alone, and the root lives in the static
+            // pool. Boot CPU.
+            unsafe { space.activate() };
+            // The fault fix-up walks the active root with no address space in
+            // hand, drawing its tables from the published source.
+            tairix_arch_api::frames::publish_active_frames(&PAGE_TABLES);
+            // SAFETY: the boot CPU, its stack established, interrupts masked.
+            unsafe { exceptions::init_vectors() };
+            Ok(space)
+        }
+    }
+
+    fn main(_boot: Boot) -> ! {
+        run::<Aarch64>()
+    }
+}
+
 #[cfg(not(itest_aarch64))]
 fn main() {}

@@ -36,8 +36,9 @@ tagging). Nothing here may be landed as an `#[ignore]`, `todo!()`, or
   out-of-bounds slice windows.
 - Integration tests `memory_isolation_qemu_aarch64` (plus its `riscv64`
   sibling and the host-level `memory_isolation`), `syscall_dispatch_qemu`, and
-  the ring-3 round-trips `enter_user_qemu_x86_64` and `spawn_program_qemu_*`
-  exist under `tests/integration/`.
+  the user chassis's round-trips on every port — the syscall-register,
+  C-ABI and scheduling verticals among them — exist under
+  `tests/integration/`.
 - `lib/caps`, `kernel/{sec, ipc, syscall}` already carry proptest models and
   fuzz harnesses.
 
@@ -55,8 +56,8 @@ the absence at Warn (`KERNEL_BOOT_PROTECTIONS`, 4115); a software PAN for
 those parts is staged (`PLAN.md` SW-PAN, `plans/OPEN-DEFECTS.md` D1626). KPTI/IBPB are `Pending`
 and tied to **Stage 6** (`sidechannel.rs` states this). A live ring-3 entry path exists —
 the Arch HAL `EnterUser` `iretq` primitive
-(`kernel/arch/x86_64/src/userentry.rs`), exercised end-to-end by
-`enter_user_qemu_x86_64` — as does the per-access `copy_from_user` hardware
+(`kernel/arch/x86_64/src/userentry.rs`), exercised end-to-end by every
+user-chassis vertical — as does the per-access `copy_from_user` hardware
 fault trap (§5). Today we land:
 
 1. host-level invariant tests against code that already exists,
@@ -195,11 +196,12 @@ log. Folds into `cargo xtask proptest --quick`/`--soak` (§19.7).
   immediates and jumps to a checked one
   (`every_gate_entered_assembly_stub_only_forwards`).
 - **Stack-pivot / missing GS swap (CVE-2019-1125, `swapgs`).** *Landed:*
-  `enter_user_qemu_x86_64` drops to ring 3 through the HAL `iretq` primitive
-  and issues a genuine ring-3 → ring-0 `syscall`, exercising the entry stub's
-  `swapgs` and kernel-stack switch end-to-end. Extend it (or a sibling of
-  `syscall_dispatch_qemu`) to assert the kernel ran on `rsp0`, not the user
-  stack, and `gs` was kernel-side during dispatch. Host test:
+  every user-chassis vertical drops to ring 3 through the HAL `iretq`
+  primitive and issues genuine ring-3 → ring-0 `syscall`s, exercising the
+  entry stub's `swapgs` and kernel-stack switch end-to-end. Extend the
+  syscall-register vertical's watch (it runs in the trap's kernel context) to
+  assert the kernel ran on `rsp0`, not the user stack, and `gs` was
+  kernel-side during dispatch. Host test:
   `install_kernel_rsp0` rejects a non-canonical / user-range `rsp0`
   (fail-closed).
 - **`sysret` non-canonical RIP → #GP in ring 0 (CVE-2012-0217).** QEMU test:
@@ -239,9 +241,9 @@ log. Folds into `cargo xtask proptest --quick`/`--soak` (§19.7).
   `CPU`); `uaccess_fault_qemu_x86_64` asserts the `CR4` bits and the boot's
   record of them, and that a guarded copy reading a mapped user page through
   its user address faults while the same bytes copy through the direct map;
-  `preempt_el0_qemu_x86_64` runs a model offering SMEP and UMIP without
-  SMAP, so its entries are taken where `clac` does not exist while a
-  protection is in force, and one `cross_cpu_tlb_shootdown_qemu_x86_64`
+  the scheduling vertical's x86_64 twin (`sched_qemu_x86_64`) runs a model
+  offering SMEP and UMIP without SMAP, so its entries are taken where `clac`
+  does not exist while a protection is in force, and one `cross_cpu_tlb_shootdown_qemu_x86_64`
   enrolment runs plain `qemu64`, so an application processor joins under an
   empty set;
   `tairix-test-ap-lacking-smap-qemu-x86-64` cold-plugs an AP with SMAP off

@@ -1,27 +1,13 @@
-//! `plans/PI.md` P11 QEMU integration test: read `/System/Security/Users`
-//! off a real (emulated) users-root arxfs volume over the aarch64
-//! `virt` board's virtio-MMIO bus, through the kernel's boot-time
-//! users-database load.
-//!
-//! On the host (non-`aarch64-unknown-none`) target the bin is a no-op so
-//! that `cargo build --workspace` does not require the freestanding
-//! toolchain at every check.
+//! `plans/PI.md` P11 QEMU integration test: the users-database vertical
+//! (`tests/integration/virtio_qemu_support`) over the production boot on the
+//! aarch64 `virt` board, over the virtio-MMIO bus.
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]
 #![deny(missing_docs)]
 
 #[cfg(itest_aarch64)]
-mod fixture {
-    //! Build-time generated signed `.rxe` fixture, trust anchor, and the
-    //! embedded `virt` device tree.
-    include!(concat!(env!("OUT_DIR"), "/rxe_fixture.rs"));
-    include!(concat!(env!("OUT_DIR"), "/dtb_fixture.rs"));
-}
+tairix_test_virtio_qemu_support::virtio_kernel!(tairix_test_virtio_qemu_support::USERS_DB);
 
-#[cfg(itest_aarch64)]
-mod kernel;
-
-// --- Host stub -----------------------------------------------------
 #[cfg(not(itest_aarch64))]
 fn main() {}

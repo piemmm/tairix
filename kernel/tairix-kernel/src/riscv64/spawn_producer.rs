@@ -4,7 +4,7 @@
 //! [`RiscvProcessSpawn`] implements the architecture-neutral
 //! [`tairix_kernel_core::ArchImageBuilder`] seam the boot pipeline installs
 //! into the [`tairix_kernel_core::BootInfo`] hand-off
-//! (`boot_riscv64::try_boot` → `BootInfo::with_spawn`). When a task that
+//! (`riscv64::boot::try_boot` → `BootInfo::with_spawn`). When a task that
 //! holds `CAP_PROC_SPAWN` issues the `spawn` syscall, the kernel resolves
 //! the requested path against the shared
 //! [`crate::spawn_layout::PROGRAM_REGISTRY`], admits a parked **loading**
@@ -182,7 +182,7 @@ pub(crate) fn page_table_source(
 }
 
 /// The riscv64 runtime `spawn` producer installed into the
-/// [`tairix_kernel_core::BootInfo`] hand-off by `boot_riscv64::try_boot`.
+/// [`tairix_kernel_core::BootInfo`] hand-off by `riscv64::boot::try_boot`.
 pub struct RiscvProcessSpawn;
 
 /// The single, `'static` [`RiscvProcessSpawn`] the boot path borrows.
@@ -205,7 +205,7 @@ impl ArchImageBuilder for RiscvProcessSpawn {
             .page_table_allocator()
             .ok_or_else(|| refuse_build(ctx, "page_table_allocator_unwired"))?;
         let table_frames = page_table_source(pt_frames)?;
-        let dynamic = spawn_layout::dynamic_windows(pt_frames, &WINDOWS, super::USER_VA_TOP);
+        let dynamic = spawn_layout::dynamic_windows(&WINDOWS, super::USER_VA_TOP);
 
         // Parsed against the kernel's own compiled-in syscall CFI tag (a
         // mismatch fails closed), placed, and given its CPU set before the

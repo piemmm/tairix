@@ -1,0 +1,23 @@
+[package]
+name = "tairix-test-driver-unload-qemu-riscv64"
+description = "U1 QEMU integration test: the driver-unload vertical (tests/integration/driver_stub_vertical) on the riscv64 virt board."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tairix-test-driver-unload-qemu-riscv64"
+path = "src/main.rs"
+
+[target.'cfg(all(target_arch = "riscv64", target_os = "none"))'.dependencies]
+tairix-itest-user-chassis = { path = "../user_chassis", version = "=0.0.0" }
+tairix-test-driver-stub-vertical = { path = "../driver_stub_vertical", version = "=0.0.0" }
+
+[build-dependencies]
+tairix-itest-harness = { path = "../harness", version = "=0.0.0" }

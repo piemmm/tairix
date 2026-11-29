@@ -12,7 +12,7 @@ use tairix_abi::{HwNode, IrqHandle};
 use tairix_arch_api::fdtwalk::FdtPlatform;
 use tairix_arch_riscv64::paging::{AddressSpace as ArchAddressSpace, PageTablePool};
 use tairix_arch_riscv64::platform::Riscv64Fdt;
-use tairix_arch_riscv64::{trap, SERIAL_SINK};
+use tairix_arch_riscv64::SERIAL_SINK;
 use tairix_fdt::{Fdt, Node};
 use tairix_kernel_core::{CooperativeYield, InitSpawnCtx};
 use tairix_kernel_irq::IrqTable;
@@ -79,22 +79,16 @@ unsafe impl MmioFloorPort for RiscvFloor {
     }
 }
 
-/// The park a device wait takes where the scheduler cannot park it: mask
-/// S-mode interrupt taking, re-check the line's ready flag and `wfi` only if
-/// it is still not ready, so a completion landing in that window stays pending
-/// and wakes the `wfi` rather than being lost.
+/// The park a device wait takes where the scheduler cannot park it.
 fn wfi_fallback_park(table: &IrqTable, handle: IrqHandle) {
     // SAFETY: the S-mode trap vector is installed (boot
     // `enable_mmu_and_vectors`) and the production dispatch is published
     // (`irq::install_dispatch`), so a woken external interrupt is handled
-    // rather than faulting; the calls only toggle `sstatus.SIE` and issue the
-    // `wfi` hint.
+    // rather than faulting.
     unsafe {
-        trap::set_supervisor_interrupts(false);
-        if !table.ready_for(handle) {
-            trap::wait_for_interrupt();
-        }
-        trap::set_supervisor_interrupts(true);
+        tairix_sync::irq::wait_unless::<tairix_arch_riscv64::irqmask::PortIrqControl>(|| {
+            table.ready_for(handle)
+        });
     }
 }
 

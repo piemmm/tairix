@@ -122,7 +122,7 @@ impl Fixture {
     /// A leaked fixture with its timer installed, armed as the flusher arms
     /// it once it can park when `armed`.
     fn installed(armed: bool) -> &'static Self {
-        let fixture: &'static Self = Box::leak(Box::new(Self {
+        let fixture: &'static Self = tairix_kernel_core::forever(Box::new(Self {
             mounts: LateFilesystem::new(),
             now_ns: AtomicU64::new(0),
             armed,
@@ -200,7 +200,7 @@ impl Volume {
 }
 
 fn sink() -> &'static TestSink {
-    Box::leak(Box::new(TestSink::new()))
+    tairix_kernel_core::forever(Box::new(TestSink::new()))
 }
 
 #[test]

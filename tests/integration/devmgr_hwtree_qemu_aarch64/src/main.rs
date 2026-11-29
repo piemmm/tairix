@@ -1,192 +1,92 @@
-//! Design D P-3 QEMU integration test (`plans/PI.md`): boot the
-//! production aarch64 `tairix-kernel` pipeline on the `virt`
-//! board, have PID 1 (`init`) launch the **perpetual device-manager service**
-//! (`/System/Services/devmgr.app/Run`), and prove the service's
-//! reactive observe loop end to end: it reads the discovered hardware tree
-//! (`hw_tree_read`), **truly parks** off the run queue in `hw_tree_wait`
-//! (no busy poll), and, on a **real generation
-//! bump**, wakes, re-reads, and re-parks — with no starvation of a
-//! single-CPU system.
+//! Design D P-3 QEMU integration test (`plans/PI.md`): PID 1 launches the
+//! device manager, which reads the discovered hardware tree, parks in
+//! `hw_tree_wait`, and on a real generation bump wakes, re-reads and parks
+//! again — the reactive observe loop end to end, with no busy poll and no
+//! starvation of a single CPU.
 //!
-//! ## What this test asserts — and how it differs from its siblings
-//!
-//! * `spawn_session_qemu_aarch64` proves PID 1 launches *and supervises* the
-//!   login session (and, now, that it launches `devmgr` first). It does not
-//!   exercise `devmgr`'s reactive wake.
-//! * This vertical adds the `devmgr` end-to-end reactive proof: park →
-//!   generation bump → wake → re-read → re-park.
-//!
-//! It reuses `boot_aarch64::boot` **verbatim** — the same production pipeline,
-//! `InitSpawn` seam, runtime `ProcessSpawn` producer + embedded-program
-//! registry (which carries `devmgr` in `spawn_layout::SPAWN_PROGRAMS`), and
-//! `HwTreeStore` — and only swaps the injected hardware-tree *source* for the
-//! observing `WitnessSource` below (the same dependency-injection seam the
-//! boot path already exposes for the log/audit sinks). After
-//! `kernel_core::kernel_main` emits `BootCompleted`, PID 1 `init` launches
-//! `devmgr` first and then a login session per console; `devmgr` reads the
-//! seeded hardware tree (logging it to fd 2) and blocks in
-//! `hw_tree_wait(generation, u64::MAX)`, which **registers it on the kernel's
-//! `HW_TREE_WAITQ` and parks it** (Design D P-2).
-//!
-//! ## How the reactive cycle is driven and witnessed — deterministically
-//!
-//! The witness is driven by `devmgr`'s **own** syscall activity, never by
-//! incidental audit traffic: the `hw_tree_wait` handler calls
-//! `HwTreeSource::generation` on every loop iteration — in the caller's
-//! (`devmgr`'s) context, *after* it has registered on `HW_TREE_WAITQ` and
-//! immediately before it commits to park. `devmgr` is the one and only
-//! `hw_tree_wait` caller, so at that call a non-empty wait-queue is the
-//! unambiguous "devmgr has registered and is about to park" witness. The
-//! injected `WitnessSource` forwards every read to the authoritative
-//! `HW_TREE_SOURCE` and drives a two-phase machine off that hook:
-//!
-//! 1. **Armed → Bumped:** the first `generation()` call at which
-//!    `HW_TREE_WAITQ` is non-empty proves `devmgr` is about to park. The
-//!    source publishes a node into the authoritative `HW_TREE` store — a **real**
-//!    mutation that bumps the generation and calls `hw_tree_wake`, exactly a
-//!    hardware hotplug. `hw_tree_wait` then observes the changed generation
-//!    and returns, so `devmgr` never sleeps through the bump; it re-reads the
-//!    tree and calls `hw_tree_wait` afresh.
-//! 2. **Bumped → PASS:** the next `generation()` call with `HW_TREE_WAITQ`
-//!    non-empty is `devmgr` re-registering for its post-bump wait: it woke on
-//!    the generation change, re-read the tree (logging the new generation to
-//!    fd 2), and re-parked. The full reactive cycle is proven and the source
-//!    reports PASS through the ARM semihosting finisher.
-//!
-//! Because the trigger is `devmgr`'s own read/wait loop, the proof completes
-//! whether or not any other task is producing audit events — there is no
-//! dependence on a login dialogue "keeping events flowing", the race that made
-//! an earlier audit-sink-driven version of this test flaky. A regression where
-//! `devmgr` never spawns, never reads, never parks, or never wakes on the bump
-//! never reaches the second phase, so the run times out and the harness
-//! reports `Outcome::Timeout` — the documented fail-loud behaviour.
-//!
-//! ## Why acting from `generation()` is a safe context
-//!
-//! `generation()` runs inside the `hw_tree_wait` handler **before**
-//! `reschedule_current(Park)`, so no run-queue lock is held — publishing into the
-//! store (which takes the store lock, then `hw_tree_wake` → `wake_all` takes
-//! the wait-queue lock, both released before any `unpark`) is the same safe
-//! task-context hand-off an IPC `send` wakes a receiver from, never re-entrant
-//! on a held scheduler lock. Unparking `devmgr` while it is still running the
-//! syscall only records the scheduler's wake-pending token, which the Park
-//! commit consumes — the same lost-wake interlock the wait path already relies
-//! on.
-//!
-//! ## Embedded `virt` device tree
-//!
-//! QEMU's `-kernel <ELF>` aarch64 path passes no DTB pointer (`x0 = 0`), so
-//! the canonical `virt` device tree is dumped and embedded at build time
-//! (`build.rs`) and its address handed to the boot pipeline, which discovers
-//! the console / GIC / `/memory` / timer / PSCI from it exactly as it would
-//! from real firmware.
+//! The run is driven by the device manager's own syscalls, never by incidental
+//! records: the source the boot serves the tree through forwards to the
+//! production store, and `hw_tree_wait` asks it the generation after
+//! registering its caller on `HW_TREE_WAITQ` and before parking. The device
+//! manager is its one caller, so a non-empty queue there is it about to park.
+//! The first such call publishes a node into the store, a simulated hotplug
+//! that bumps the generation and wakes it; the next is its park after it woke
+//! and re-read, which passes the run. Publishing from there is safe: no
+//! run-queue lock is held before the park commits, and an unpark while the
+//! caller still runs only leaves the wake-pending token its park consumes.
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]
 #![deny(missing_docs)]
-
-// --- Freestanding test bin (`aarch64-unknown-none`) ----------------
 
 #[cfg(itest_aarch64)]
 extern crate alloc;
 
 #[cfg(itest_aarch64)]
 mod kernel {
-    use core::num::NonZeroU16;
-    use core::panic::PanicInfo;
-    use core::sync::atomic::{AtomicU8, Ordering};
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     use alloc::vec::Vec;
 
+    use tairix_abi::blkio::{BlkStatus, FaultDomainState};
     use tairix_abi::hwtree::{HwDeviceClass, HwNode, HW_NODE_ROOT, HW_NODE_ROOT_ID};
     use tairix_abi::Errno;
-    use tairix_arch_aarch64::{handle_panic_via_serial, qemu_exit, SERIAL_SINK};
-    use tairix_kalloc::{Arena, FreeListAllocator, HEAP_BYTES};
-    use tairix_kernel::aarch64::boot as boot_aarch64;
+    use tairix_itest_boot_chassis::{Level, Unjudged};
+    use tairix_itest_port_kernel::{fail, pass};
     use tairix_kernel::hwtree_store::{HW_TREE, HW_TREE_SOURCE};
     use tairix_kernel_core::waitq::HW_TREE_WAITQ;
     use tairix_kernel_core::{HwNodeLiveness, HwTreeSource, NodeEndpoints};
 
-    // The canonical QEMU `virt` device tree, dumped and embedded at build
-    // time (`build.rs`). The boot pipeline discovers the board from it
-    // because QEMU passes no `x0` DTB pointer at an ELF `-kernel` entry.
-    include!(concat!(env!("OUT_DIR"), "/dtb_fixture.rs"));
-
-    /// The global allocator's arena.
-    static HEAP: Arena<HEAP_BYTES> = Arena::ZERO;
-
-    /// Global allocator backed by [`HEAP`].
-    ///
-    /// SAFETY: the page-aligned `HEAP` static outlives the binary and the
-    /// allocator is its only consumer.
-    #[global_allocator]
-    static ALLOCATOR: FreeListAllocator =
-        unsafe { FreeListAllocator::new(HEAP.as_mut_ptr(), HEAP_BYTES) };
-
-    /// Witness state machine: `ARMED` until `devmgr` is observed about to
-    /// park, `BUMPED` after the generation bump is delivered, then PASS.
-    const ARMED: u8 = 0;
-    const BUMPED: u8 = 1;
-    static PHASE: AtomicU8 = AtomicU8::new(ARMED);
-
-    /// The node the witness publishes as the simulated hardware hotplug. Its
-    /// content is irrelevant to the proof — publishing *anything* bumps the
-    /// `HwTreeStore` generation and wakes the parked `devmgr`. Its id and
-    /// parent are placeholders the store overwrites, as for any emitter.
-    fn hotplug_node() -> HwNode {
-        HwNode::new(0, HW_NODE_ROOT, HwDeviceClass::Other)
+    tairix_itest_finisher::failure_table! {
+        /// Where the device-manager vertical failed.
+        enum Step {
+            /// The store refused the hotplug.
+            Publish = 1 => "the hardware-tree store refused the simulated hotplug",
+        }
     }
 
-    /// The store refused the simulated hotplug.
-    const FAIL_PUBLISH: NonZeroU16 = NonZeroU16::MIN;
+    /// The tree source the boot serves: the production store's, driving the
+    /// run off the device manager's own generation reads.
+    struct Hotplug {
+        /// The hotplug is published; the next park passes the run.
+        published: AtomicBool,
+    }
 
-    /// The injected [`HwTreeSource`]: it forwards every read to the
-    /// authoritative [`HW_TREE_SOURCE`] and drives the deterministic
-    /// two-phase reactive proof off the `hw_tree_wait` handler's own
-    /// [`generation`](HwTreeSource::generation) polls (see the module docs).
-    struct WitnessSource;
+    impl Hotplug {
+        /// Nothing published yet.
+        const fn new() -> Self {
+            Self {
+                published: AtomicBool::new(false),
+            }
+        }
 
-    impl HwNodeLiveness for WitnessSource {
+        /// The device manager is about to park: publish the hotplug the first
+        /// time, and pass the run the next.
+        fn parking(&self) {
+            if self.published.load(Ordering::Acquire) {
+                pass("the device manager woke on the hotplug, re-read the tree and parked again");
+            }
+            // Any node bumps the generation; the store assigns its identity.
+            let node = HwNode::new(0, HW_NODE_ROOT, HwDeviceClass::Other);
+            if HW_TREE.publish_child(HW_NODE_ROOT_ID, node).is_err() {
+                fail(Step::Publish);
+            }
+            self.published.store(true, Ordering::Release);
+        }
+    }
+
+    impl HwNodeLiveness for Hotplug {
         fn is_live(&self, node_id: u32) -> bool {
             HW_TREE_SOURCE.is_live(node_id)
         }
     }
 
-    impl HwTreeSource for WitnessSource {
+    impl HwTreeSource for Hotplug {
         fn generation(&self) -> Result<u64, Errno> {
-            // Called by the `hw_tree_wait` handler on each loop iteration,
-            // in `devmgr`'s context, after it has registered on
-            // `HW_TREE_WAITQ` and just before it commits to park. `devmgr`
-            // is the sole `hw_tree_wait` caller, so a non-empty queue here
-            // means it has registered and is about to park. The fast-path
-            // pre-register `generation()` check sees an empty queue and
-            // takes no action.
+            // The fast path's check before the caller registers sees an empty
+            // queue.
             if !HW_TREE_WAITQ.is_empty() {
-                match PHASE.load(Ordering::Acquire) {
-                    ARMED => {
-                        // First park witnessed: deliver a real generation
-                        // bump (simulated hotplug) via the authoritative
-                        // store — the same publish a bus driver's
-                        // `hw_emit_node` reaches, not a test back-channel.
-                        // `hw_tree_wait` then sees the changed generation and
-                        // returns, so `devmgr` wakes, re-reads, and re-parks.
-                        if HW_TREE
-                            .publish_child(HW_NODE_ROOT_ID, hotplug_node())
-                            .is_err()
-                        {
-                            qemu_exit::exit_failure(FAIL_PUBLISH);
-                        }
-                        PHASE.store(BUMPED, Ordering::Release);
-                    }
-                    BUMPED => {
-                        // `devmgr` woke on the bump, re-read the tree, and is
-                        // re-registering for its next wait: the full
-                        // park → bump → wake → re-read → re-park cycle is
-                        // proven.
-                        qemu_exit::exit_success();
-                    }
-                    _ => {}
-                }
+                self.parking();
             }
             HW_TREE_SOURCE.generation()
         }
@@ -197,6 +97,10 @@ mod kernel {
 
         fn node(&self, node_id: u32) -> Result<Option<HwNode>, Errno> {
             HW_TREE_SOURCE.node(node_id)
+        }
+
+        fn ancestor_status(&self, node_id: u32) -> Result<BlkStatus, Errno> {
+            HW_TREE_SOURCE.ancestor_status(node_id)
         }
 
         fn for_each_node(&self, visit: &mut dyn FnMut(&HwNode)) -> Result<(), Errno> {
@@ -215,11 +119,7 @@ mod kernel {
             HW_TREE_SOURCE.remove(parent_id, node_id)
         }
 
-        fn set_health(
-            &self,
-            node_id: u32,
-            health: tairix_abi::blkio::FaultDomainState,
-        ) -> Result<(), Errno> {
+        fn set_health(&self, node_id: u32, health: FaultDomainState) -> Result<(), Errno> {
             HW_TREE_SOURCE.set_health(node_id, health)
         }
 
@@ -232,38 +132,15 @@ mod kernel {
         }
     }
 
-    static WITNESS_SOURCE: WitnessSource = WitnessSource;
+    /// The source the boot serves the tree through.
+    static SOURCE: Hotplug = Hotplug::new();
 
-    /// Forward to the shared aarch64 panic bridge. A panic before the PASS
-    /// finisher parks the CPU, the run times out, and the harness reports
-    /// `Outcome::Timeout` — the documented fail-loud behaviour.
-    #[panic_handler]
-    fn tairix_devmgr_hwtree_qemu_aarch64_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_serial(info)
-    }
-
-    /// Boot entry point — the symbol the arch crate's `boot.s` trampoline
-    /// calls (via `tairix_arch_aarch64_main`).
-    ///
-    /// QEMU hands no DTB pointer (`_dtb == 0`), so the embedded `virt` blob's
-    /// address is forwarded to the production boot pipeline with the observing
-    /// [`WitnessSource`] installed as the hardware-tree source. Both the log
-    /// and audit sinks are the production PL011-backed [`SERIAL_SINK`], so the
-    /// QEMU transcript still records the full boot + spawn + devmgr timeline.
-    #[no_mangle]
-    pub extern "C" fn kernel_main(_dtb: u64) -> ! {
-        let dtb = DTB_BLOB.as_ptr() as u64;
-        boot_aarch64::boot(
-            dtb,
-            &ALLOCATOR,
-            &SERIAL_SINK,
-            &SERIAL_SINK,
-            tairix_log::Level::Info,
-            &WITNESS_SOURCE,
-        )
+    tairix_itest_boot_chassis::observed_kernel! {
+        witness: Unjudged = Unjudged::new(),
+        level: Level::Info,
+        hw_tree: &SOURCE,
     }
 }
 
-// --- Host stub -----------------------------------------------------
 #[cfg(not(itest_aarch64))]
 fn main() {}

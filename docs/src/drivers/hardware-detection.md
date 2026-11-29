@@ -143,10 +143,9 @@ then spawns the verified payload into its own process through the
 architecture `DriverProcessSpawn` seam, minting the new process one
 grant per `resources` entry via `KernelSpawnCtx.grants` (the kernel's
 own discovered requests, §18.3). The
-`tests/integration/driver_spawn_qemu_aarch64` vertical proves the full
-`autoload` → signed gate → spawn → grant-delivery path on the `virt`
-board (a virtio node stands in for the metal controller, since no
-Pi-board QEMU vertical exists).
+`tests/integration/driver_stub_vertical` verticals prove the full
+`autoload` → signed gate → spawn → grant-delivery path on every port, a
+virtio node standing in for a real controller.
 
 ### Recursive, user-space discovery (`hw_emit_node`)
 

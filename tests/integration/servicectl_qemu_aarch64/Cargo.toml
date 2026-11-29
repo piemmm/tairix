@@ -15,19 +15,10 @@ workspace = true
 name = "tairix-test-servicectl-qemu-aarch64"
 path = "src/main.rs"
 
-# Freestanding "boot the production aarch64 kernel pipeline, log in, and drive
-# the real servicectl bundle at the shell" integration test. It reuses the
-# entire production aarch64 boot pipeline through `tairix-kernel`'s library
-# half (`boot_aarch64::boot`) unchanged and only swaps the diagnostic sink for
-# the witness.
 [target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
-tairix-arch-aarch64 = { path = "../../../kernel/arch/aarch64", version = "=0.0.0" }
-tairix-kernel = { path = "../../../kernel/tairix-kernel", version = "=0.0.0" }
-tairix-kalloc = { path = "../../../lib/kalloc", version = "=0.0.0" }
-tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
-# The witness the guest exits on: PID 1's own service-control audit id, so the
-# vertical and the engine cannot disagree on what "the stop was applied" is.
 tairix-init = { path = "../../../userland/system/init", version = "=0.0.0" }
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
+tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-itest-harness = { path = "../harness", version = "=0.0.0" }

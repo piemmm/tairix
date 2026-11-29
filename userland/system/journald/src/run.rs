@@ -114,7 +114,7 @@ mod program {
         if read == buf.len() {
             Ok(())
         } else {
-            Err(-i64::from(Errno::BufferTooSmall.as_i32()))
+            Err(Errno::BufferTooSmall.to_syscall())
         }
     }
 

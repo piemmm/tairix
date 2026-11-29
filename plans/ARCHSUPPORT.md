@@ -90,8 +90,8 @@ in all of them applies here without exception.
   `SecondaryBringup`, `iretq` `EnterUser`, side-channel/memtag profiles —
   is implemented and conformance-gated (`plans/WIRING.md` §1).
 - **Kernel verticals green on x86_64:** memory_isolation, enter_user,
-  preempt_el0, uaccess_fault, syscall_regs, spawn_program/init/session/
-  el0_*, stack_guard/overrun/grow, kthread_switch, c_program, wait,
+  sched, uaccess_fault, syscall_regs, spawn_program/init/session,
+  stack_guard/overrun/grow, kthread_switch, c_program, wait,
   mem_map, cross_cpu_tlb_shootdown, scheduler_stress.
 - **Drivers under test:** `virtio_blk_pci_x86_64`,
   `netstack_autoload_qemu_x86_64` (the two-process network vertical),
@@ -220,8 +220,7 @@ each autoloaded into its own process in the production boot.
 
 Remaining:
 
-- The verticals `devmgr_hwtree_qemu_x86_64`, `driver_spawn_qemu_x86_64` and
-  `driver_unload_qemu_x86_64`.
+- The vertical `devmgr_hwtree_qemu_x86_64`.
 - PS/2: `drivers/input/ps2` has no bind table and discovery emits no i8042
   node, so it is reachable only through the in-kernel host
   (`ps2_input_qemu_x86_64`). Its node comes from the ACPI namespace (`PNP0303`),

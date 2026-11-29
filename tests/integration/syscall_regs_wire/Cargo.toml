@@ -1,0 +1,15 @@
+[package]
+name = "tairix-test-syscall-regs-wire"
+description = "What the syscall-register vertical's watch and its probe program must agree on: the probe's syscall number, the sentinels it loads, and the answer it must find. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"

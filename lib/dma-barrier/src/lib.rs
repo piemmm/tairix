@@ -62,7 +62,7 @@
 /// that covers a non-coherent DMA master (Arm Architecture Reference Manual,
 /// `DMB`). It orders the Normal-Non-Cacheable data stores ahead of the
 /// Device-memory doorbell store.
-#[cfg(dma_barrier_aarch64)]
+#[cfg(dma_barrier_native_aarch64)]
 #[inline(always)]
 pub fn dma_wmb() {
     // SAFETY: a barrier-only instruction. It performs no memory access, takes
@@ -83,7 +83,7 @@ pub fn dma_wmb() {
 /// AArch64: `dmb oshld` — an outer-shareable load barrier, ordering the flag
 /// load ahead of the payload
 /// loads with respect to the non-coherent DMA master's writes.
-#[cfg(dma_barrier_aarch64)]
+#[cfg(dma_barrier_native_aarch64)]
 #[inline(always)]
 pub fn dma_rmb() {
     // SAFETY: a barrier-only instruction (see `dma_wmb`).
@@ -99,7 +99,7 @@ pub fn dma_rmb() {
 /// (writes are not reordered with other writes), so a plain `sfence` —
 /// which also drains any write-combining buffers a mapping might use —
 /// suffices to keep the data stores ahead of the doorbell store.
-#[cfg(dma_barrier_x86_64)]
+#[cfg(dma_barrier_native_x86_64)]
 #[inline(always)]
 pub fn dma_wmb() {
     // SAFETY: a barrier-only instruction; it constrains store ordering only.
@@ -112,7 +112,7 @@ pub fn dma_wmb() {
 /// (x86_64).
 ///
 /// `lfence` serialises load ordering, pairing with [`dma_wmb`]'s `sfence`.
-#[cfg(dma_barrier_x86_64)]
+#[cfg(dma_barrier_native_x86_64)]
 #[inline(always)]
 pub fn dma_rmb() {
     // SAFETY: a barrier-only instruction; it constrains load ordering only.
@@ -131,7 +131,7 @@ pub fn dma_rmb() {
 /// `fence w, o` would suffice on a coherent part; the full fence is chosen
 /// for correctness over a micro-optimisation on a target not yet exercised on
 /// this DMA path.)
-#[cfg(dma_barrier_riscv64)]
+#[cfg(dma_barrier_native_riscv64)]
 #[inline(always)]
 pub fn dma_wmb() {
     // SAFETY: a barrier-only instruction; it constrains access ordering only.
@@ -145,7 +145,7 @@ pub fn dma_wmb() {
 ///
 /// A full `fence iorw, iorw` is used, for the same reason as [`dma_wmb`]:
 /// unambiguously correct on any RISC-V implementation.
-#[cfg(dma_barrier_riscv64)]
+#[cfg(dma_barrier_native_riscv64)]
 #[inline(always)]
 pub fn dma_rmb() {
     // SAFETY: a barrier-only instruction; it constrains access ordering only.

@@ -1,11 +1,11 @@
 //! M1 demand-paged file-mapping fixture: a minimal, separately-linked
-//! pure-Rust EL0 program built once and driven in four argv-selected roles.
+//! pure-Rust user-mode program built once and driven in four argv-selected
+//! roles.
 //!
-//! The consuming verticals (`tests/integration/file_map_qemu_aarch64` /
-//! `…_riscv64`) register this one `rxe` under four registry paths, each with
-//! a distinct role argument (`tairix_rt::arg(1)`), and spawn the **parent**
-//! role through the production spawn path
-//! (`docs/src/architecture/memory.md` §7o):
+//! The file-mapping vertical (`tests/integration/file_map_vertical`)
+//! registers this one `rxe` under each role's path and word
+//! (`tairix_rt::arg(1)`) and spawns the **parent** role through the
+//! production spawn path (`docs/src/architecture/memory.md` §7o):
 //!
 //! * **`parent`** — spawns the three child roles below through the
 //!   production `spawn` syscall and reaps each through the production
@@ -26,11 +26,9 @@
 //!   then stores to it: file mappings are read-only, so the write fault must
 //!   kill the task (exit 139), never spin retrying a resident-page write.
 //!
-//! The consuming vertical's build script is the single source of truth for
-//! the fixture geometry: it computes the fixture bytes once and pins the
-//! file length, path, probe offsets, and expected probe bytes into this
-//! build through the `TAIRIX_FM_*` environment variables, so the program
-//! and the kernel-side filesystem double can never disagree.
+//! The fixture's path, geometry and bytes, and the roles, are
+//! `tairix_test_file_map_wire`'s, which the kernel-side filesystem double
+//! serves from too, so the two can never disagree.
 //!
 //! It is a **pure-Rust** program: it links the Rust userland runtime
 //! `tairix-rt` (`_start`, stack canary, panic handler, syscall wrappers),
@@ -45,76 +43,24 @@
 // --- Pure-Rust program --------------------------------------------------
 #[cfg(freestanding)]
 mod program {
-    use tairix_abi::{OpenFlags, FAULT_EXIT_STATUS};
+    use tairix_abi::{OpenFlags, FAULT_EXIT_STATUS, PAGE_SIZE};
+    use tairix_test_file_map_wire::{byte_at, Role, FILE_LEN, INTERIOR_OFFSET, PATH_OFFSET};
+    use tairix_test_program_support::run_children;
 
-    /// Page size shared by every Tier-1 MMU target this fixture runs on.
-    const PAGE: u64 = 4096;
+    /// The page size, in the width offsets are measured in.
+    const PAGE: u64 = PAGE_SIZE as u64;
 
-    /// Fixture file length in bytes, pinned by the consuming build script.
-    const FILE_LEN: u64 = parse_u64(req_env(option_env!("TAIRIX_FM_FILE_LEN")));
+    /// The fixture's path, as the bytes `fs_open` takes.
+    const FILE_PATH: &[u8] = tairix_test_file_map_wire::FILE_PATH.as_bytes();
 
-    /// Absolute path the filesystem double serves the fixture file under.
-    const FILE_PATH: &[u8] = req_env(option_env!("TAIRIX_FM_PATH"));
+    /// The fixture's first byte.
+    const BYTE_FIRST: u8 = byte_at(0);
 
-    /// Byte offset of the copy of [`FILE_PATH`] inside the fixture content
-    /// (page-aligned, so the whole string lives in one untouched page).
-    const PATH_OFFSET: u64 = parse_u64(req_env(option_env!("TAIRIX_FM_PATH_OFFSET")));
+    /// The fixture's byte at [`INTERIOR_OFFSET`].
+    const BYTE_INTERIOR: u8 = byte_at(INTERIOR_OFFSET);
 
-    /// Interior-page probe offset (inside a page that is neither the first
-    /// nor the end-of-file straddle page).
-    const INTERIOR_OFFSET: u64 = parse_u64(req_env(option_env!("TAIRIX_FM_INTERIOR_OFFSET")));
-
-    /// Expected fixture byte at offset `0`.
-    const BYTE_FIRST: u8 = req_byte(parse_u64(req_env(option_env!("TAIRIX_FM_BYTE_FIRST"))));
-
-    /// Expected fixture byte at [`INTERIOR_OFFSET`].
-    const BYTE_INTERIOR: u8 = req_byte(parse_u64(req_env(option_env!("TAIRIX_FM_BYTE_INTERIOR"))));
-
-    /// Expected fixture byte at `FILE_LEN - 1` (the straddle page).
-    const BYTE_LAST: u8 = req_byte(parse_u64(req_env(option_env!("TAIRIX_FM_BYTE_LAST"))));
-
-    /// The pinned environment variable's bytes. An absent variable is a
-    /// build wiring defect — the consuming vertical's build script is the
-    /// single source of the fixture geometry — so fail the build loudly
-    /// rather than bake a default that could silently diverge from the
-    /// kernel-side fixture.
-    const fn req_env(value: Option<&'static str>) -> &'static [u8] {
-        match value {
-            Some(s) => s.as_bytes(),
-            None => panic!("TAIRIX_FM_* geometry must be pinned by the consuming build script"),
-        }
-    }
-
-    /// The pinned value as the single byte it must be. A wider value is a
-    /// build wiring defect like an absent variable, so fail the build loudly
-    /// rather than bake a truncated byte the fixture could never match; the
-    /// bound makes the low-byte read exact.
-    const fn req_byte(value: u64) -> u8 {
-        assert!(value <= 0xFF, "TAIRIX_FM_BYTE_* value must be one byte");
-        value.to_le_bytes()[0]
-    }
-
-    /// Parse `bytes` as a non-negative decimal `u64` at compile time. Any
-    /// non-digit byte, empty string, or overflow is a build wiring defect;
-    /// fail the build loudly rather than bake a wrong geometry.
-    const fn parse_u64(bytes: &[u8]) -> u64 {
-        assert!(!bytes.is_empty(), "TAIRIX_FM_* value must be non-empty");
-        let mut acc: u64 = 0;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
-            assert!(b >= b'0' && b <= b'9', "TAIRIX_FM_* value must be decimal");
-            acc = match acc.checked_mul(10) {
-                Some(v) => match v.checked_add((b - b'0') as u64) {
-                    Some(v) => v,
-                    None => panic!("TAIRIX_FM_* value overflows u64"),
-                },
-                None => panic!("TAIRIX_FM_* value overflows u64"),
-            };
-            i += 1;
-        }
-        acc
-    }
+    /// The fixture's last byte, in the end-of-file straddle page.
+    const BYTE_LAST: u8 = byte_at(FILE_LEN - 1);
 
     /// Read one mapped byte through a volatile load, so the demand fault the
     /// probe exists to trigger is never optimised away.
@@ -152,7 +98,7 @@ mod program {
             return 23;
         }
         // An interior page.
-        // SAFETY: `INTERIOR_OFFSET < FILE_LEN` (pinned by the build script).
+        // SAFETY: `INTERIOR_OFFSET < FILE_LEN`, checked where both are defined.
         if unsafe { probe(base + INTERIOR_OFFSET) } != BYTE_INTERIOR {
             return 24;
         }
@@ -178,7 +124,7 @@ mod program {
         // the path out of the demand-paged bytes.
         let path_in_map =
             // SAFETY: `[PATH_OFFSET, PATH_OFFSET + FILE_PATH.len())` lies
-            // wholly inside the mapping (pinned by the build script) and the
+            // wholly inside the mapping (checked where both are defined) and the
             // page has not been touched, so the kernel copy-in takes the
             // fault this probe exists to prove resolvable.
             unsafe { core::slice::from_raw_parts((base + PATH_OFFSET) as *const u8, FILE_PATH.len()) };
@@ -245,52 +191,29 @@ mod program {
         53
     }
 
-    /// Spawn the child registered at `path` and reap it, asserting it exited
-    /// with `expected`. Returns `0` on success or `fail_code` on any
-    /// mismatch or syscall failure.
-    fn run_child(path: &[u8], expected: i32, fail_code: i32) -> i32 {
-        let pid = tairix_rt::spawn(path);
-        if pid <= 0 {
-            return fail_code;
-        }
-        let mut code = 0i32;
-        if tairix_rt::wait_exit(pid, &mut code) < 0 {
-            return fail_code + 1;
-        }
-        if code != expected {
-            return fail_code + 2;
-        }
-        0
-    }
-
     /// The `parent` role body: drive the three children through the
-    /// production spawn + wait path and assert their exit codes.
+    /// production spawn + wait path and assert their exit statuses.
     fn parent() -> i32 {
-        let failed = run_child(b"/bin/fm-verify", 0, 10);
-        if failed != 0 {
-            return failed;
-        }
-        let failed = run_child(b"/bin/fm-wild", FAULT_EXIT_STATUS, 13);
-        if failed != 0 {
-            return failed;
-        }
-        let failed = run_child(b"/bin/fm-store", FAULT_EXIT_STATUS, 16);
-        if failed != 0 {
-            return failed;
-        }
-        0
+        run_children(
+            10,
+            &[
+                (Role::Verify.path(), 0),
+                (Role::Wild.path(), FAULT_EXIT_STATUS),
+                (Role::Store.path(), FAULT_EXIT_STATUS),
+            ],
+        )
     }
 
-    /// Program entry point: dispatch on the role argument the registry entry
+    /// Program entry point: dispatch on the role word the registry row
     /// pinned (`arg(1)`). An absent or unknown role is a wiring defect and a
     /// distinct failure code (fail closed, never a default role).
     fn main() -> i32 {
-        match tairix_rt::arg(1) {
-            Some(b"parent") => parent(),
-            Some(b"verify") => verify(),
-            Some(b"wild") => wild(),
-            Some(b"store") => store(),
-            _ => 5,
+        match tairix_rt::arg(1).and_then(Role::of_word) {
+            Some(Role::Parent) => parent(),
+            Some(Role::Verify) => verify(),
+            Some(Role::Wild) => wild(),
+            Some(Role::Store) => store(),
+            None => 5,
         }
     }
 

@@ -198,7 +198,7 @@ impl MockSyscalls {
 
     /// Make `hw_emit_node` fail with `-err` instead of publishing.
     fn fail_emit_node(&self, err: Errno) {
-        self.emit_result.set(-i64::from(err.as_i32()));
+        self.emit_result.set(err.to_syscall());
     }
 
     /// A shared handle to the recorded `hw_emit_node` nodes, read after the
@@ -219,7 +219,7 @@ impl MockSyscalls {
 
     /// Make `irq_bind` fail with `-err` instead of returning a handle.
     fn fail_irq_bind(&self, err: Errno) {
-        self.irq_bind_result.set(-i64::from(err.as_i32()));
+        self.irq_bind_result.set(err.to_syscall());
     }
 
     /// Shared observers a test reads after the mock moves into the host: the
@@ -307,22 +307,20 @@ unsafe impl GrantSyscalls for MockSyscalls {
             // the sub-region's, never the whole window's.
             Some(b) => {
                 let Some(end) = offset.checked_add(len as u64) else {
-                    return Err(-i64::from(Errno::LengthOutOfRange.as_i32()));
+                    return Err(Errno::LengthOutOfRange.to_syscall());
                 };
                 if len == 0 || end > b.buffer.len() as u64 {
-                    return Err(-i64::from(Errno::OutOfRange.as_i32()));
+                    return Err(Errno::OutOfRange.to_syscall());
                 }
                 Ok(b.buffer.at(offset as usize))
             }
-            None => Err(-i64::from(Errno::NotFound.as_i32())),
+            None => Err(Errno::NotFound.to_syscall()),
         }
     }
 
     fn mmio_unmap(&self, base: u64) -> i64 {
         self.unmaps.borrow_mut().push(base);
-        self.unmap_error
-            .get()
-            .map_or(0, |err| -i64::from(err.as_i32()))
+        self.unmap_error.get().map_or(0, Errno::to_syscall)
     }
 
     fn dma_alloc(
@@ -340,8 +338,8 @@ unsafe impl GrantSyscalls for MockSyscalls {
                 *device_out = b.device_base;
                 Ok(b.buffer.base())
             }
-            Some(_) => Err(-i64::from(Errno::OutOfMemory.as_i32())),
-            None => Err(-i64::from(Errno::NotFound.as_i32())),
+            Some(_) => Err(Errno::OutOfMemory.to_syscall()),
+            None => Err(Errno::NotFound.to_syscall()),
         }
     }
 
@@ -360,14 +358,14 @@ unsafe impl GrantSyscalls for MockSyscalls {
 
     fn resource_grants(&self, buf: &mut [u8]) -> i64 {
         if let Some(err) = self.grants_error.get() {
-            return -i64::from(err.as_i32());
+            return err.to_syscall();
         }
         let delivered = self.delivered.borrow();
         let total = delivered.len() * GrantedResource::WIRE_LEN;
         // Never deliver a partial set: fail closed exactly as the kernel
         // handler does.
         if total > buf.len() {
-            return -i64::from(Errno::BufferTooSmall.as_i32());
+            return Errno::BufferTooSmall.to_syscall();
         }
         for (i, grant) in delivered.iter().enumerate() {
             let off = i * GrantedResource::WIRE_LEN;
@@ -395,7 +393,7 @@ unsafe impl GrantSyscalls for MockSyscalls {
         self.ipc_endpoint.set(endpoint);
         *self.ipc_request.borrow_mut() = request.to_vec();
         if let Some(err) = self.ipc_error.get() {
-            return -i64::from(err.as_i32());
+            return err.to_syscall();
         }
         let src = self.ipc_reply.borrow();
         let n = src.len().min(reply.len());
@@ -415,7 +413,7 @@ unsafe impl GrantSyscalls for MockSyscalls {
                 *len_out = self.shm_len.get().unwrap_or(b.buffer.len() as u64);
                 Ok(b.buffer.base())
             }
-            None => Err(-i64::from(Errno::NotFound.as_i32())),
+            None => Err(Errno::NotFound.to_syscall()),
         }
     }
 
@@ -1621,7 +1619,7 @@ fn publishing_a_channel_settles_the_driver_once_it_is_in_the_tree() {
     assert_eq!(tree.calls, ["emit", "settle"]);
     assert_eq!(tree.emitted, [0x55]);
 
-    let mut refused = recorded(-i64::from(Errno::PermissionDenied.as_i32()));
+    let mut refused = recorded(Errno::PermissionDenied.to_syscall());
     assert_eq!(
         publish_channel(
             &mut refused,
@@ -1784,7 +1782,7 @@ fn a_part_the_kernel_will_not_unmap_comes_back_still_mapped() {
 
 #[test]
 fn a_refused_or_baseless_mapping_answer_forms_no_pointer() {
-    let refused = -i64::from(Errno::PermissionDenied.as_i32());
+    let refused = Errno::PermissionDenied.to_syscall();
     assert_eq!(kernel_mapping(refused), Err(refused));
     assert_eq!(kernel_mapping(i64::MIN), Err(i64::MIN));
     assert_eq!(kernel_mapping(0), Err(0), "nothing is mapped at zero");

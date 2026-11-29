@@ -72,7 +72,7 @@ pub mod spinlock;
 pub mod spinwait;
 
 pub use fnptr::FnCell;
-pub use irq::{InterruptControl, IrqState, NopInterruptControl, NopIrqState};
+pub use irq::{InterruptControl, InterruptPark, IrqState, NopInterruptControl, NopIrqState};
 pub use mcs::{McsGuard, McsLock, McsNode};
 pub use once::{AlreadySetError, InitError, Once, OnceCell, PoisonError};
 pub use rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};

@@ -1,0 +1,22 @@
+[package]
+name = "tairix-test-counters-vertical"
+description = "The user-counters vertical on the port alone: the run opens every counter a port's controls can give user code, has the port hold the CPU as it does before user code runs, and reads every one back closed. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[build-dependencies]
+tairix-itest-harness = { path = "../harness", version = "=0.0.0" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+tairix-itest-finisher = { path = "../finisher", version = "=0.0.0" }
+tairix-itest-port-kernel = { path = "../port_kernel", version = "=0.0.0" }

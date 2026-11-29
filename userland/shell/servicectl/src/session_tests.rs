@@ -54,7 +54,7 @@ impl MockChannel {
     /// without the capability sees.
     fn unreachable(err: Errno) -> Self {
         Self {
-            answer: Err(-i64::from(err.as_i32())),
+            answer: Err(err.to_syscall()),
             seen: Vec::new(),
             endpoints: Vec::new(),
         }

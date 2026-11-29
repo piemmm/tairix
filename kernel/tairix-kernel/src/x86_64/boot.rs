@@ -23,10 +23,9 @@
 //!   (the boot trampoline leaves `IF` clear, and we never `sti`
 //!   ourselves — `kernel_core::kernel_main` halts at the end of
 //!   `BootCompleted`).
-//! * `set_dispatch_callback` is invoked **before**
+//! * The production callbacks are installed **before**
 //!   `init_local_syscalls`, satisfying the trampoline's "callback
-//!   installed before `syscall` is enabled" requirement (see
-//!   `tairix_arch_x86_64::syscall_entry` rustdoc and).
+//!   installed before `syscall` is enabled" requirement.
 //! * `init_local_preempt` and `init_local_syscalls` run with
 //!   `cpu_index = 0` on the BSP after `percpu::init(0)`, satisfying their
 //!   per-call SAFETY contracts.
@@ -51,7 +50,6 @@ use alloc::vec::Vec;
 
 use tairix_abi::sysinfo::{DmaUnitFamily, DmaUnitState};
 use tairix_abi::SYSCALL_MAX_ARGS;
-use tairix_arch_api::fault;
 use tairix_arch_x86_64::acpi::{self, MadtEntry};
 use tairix_arch_x86_64::apic::{IoApic, Lapic, LocalApic, VolatileIoApicMmio};
 use tairix_arch_x86_64::apic_timer::{self, Calibration, PolledPit, Rdtsc};
@@ -75,10 +73,8 @@ use tairix_log::{Event, EventId, Field, Level, Sink, TeeSink};
 
 use tairix_arch_x86_64::irqmask::RflagsIrqControl;
 
+use crate::dispatch_core::{install_production_callbacks, DISPATCH_SLOT};
 use crate::x86_64::arch_wrapper::BinArch;
-use crate::x86_64::dispatch::{
-    production_dispatch, production_user_fault, production_user_fault_terminate, DISPATCH_SLOT,
-};
 use crate::x86_64::init_spawn::X86_64_INIT_SPAWN;
 use crate::x86_64::ioapic_controller::IoApicController;
 
@@ -111,14 +107,15 @@ const PREEMPT_CALIBRATION_WINDOW_US: u32 = 10_000;
 /// headroom.
 const KERNEL_STACK_BYTES: usize = 64 * 1024;
 
-/// Number of logical CPUs the production `tairix-kernel` boot path
-/// brings up. It runs **single-CPU** (it never drives the
-/// `SecondaryBringup` HAL method — that handshake is proven by the QEMU
-/// verticals), so every per-CPU backing here is sized to one slot
-/// (capacity matches the machine the caller actually
-/// drives, not a baked-in `MAX_CPUS` ceiling). A future AP-bring-up
-/// commit sizes this from the-discovered MADT processor count.
-const BOOT_CPUS: usize = 1;
+/// The logical CPUs the production boot brings up: the BSP alone, until AP
+/// bring-up sizes this from the discovered MADT (`plans/ARCHSUPPORT.md`
+/// A10). Every per-CPU backing here, and a chassis's, is sized from it.
+pub const BOOT_CPUS: usize = 1;
+
+/// [`BOOT_CPUS`] as the CPU count the boot hand-off carries.
+// A handful of CPUs is far below `u32::MAX`, so the narrowing cannot truncate.
+#[allow(clippy::cast_possible_truncation)]
+const BOOT_CPU_COUNT: u32 = BOOT_CPUS as u32;
 
 /// 16-byte-aligned kernel-stack slot. Matches the System V AMD64
 /// ABI's 16-byte stack-alignment requirement at function entry.
@@ -213,20 +210,11 @@ pub enum BootError {
     /// The boot CPU's APIC id is one its APIC's mode cannot name as a
     /// CPU's: past the eight bits xAPIC names, or x2APIC's broadcast id.
     BspApicIdUnsupported,
-    /// [`fault::set_user_fault_resolver`] refused the production user-fault
-    /// resolver (a resolver was already installed). The single-entry
-    /// bring-up runs once per boot, so a second occupant is a boot-path
-    /// defect — two bring-up attempts, or a caller that installed its own
-    /// resolver before booting — and the boot refuses rather than running
-    /// with an unpredictable fault path.
-    UserFaultResolverInstall,
-    /// [`fault::set_user_fault_terminator`] refused the production
-    /// user-fault terminator (one was already installed). Same
-    /// single-publish contract as the resolver above: without a terminator
-    /// a ring-3 exception the port cannot resolve would park the CPU
-    /// instead of killing the offending task, so the boot refuses rather
-    /// than running with an unpredictable fault path.
-    UserFaultTerminatorInstall,
+    /// The production syscall and user-fault callbacks were already
+    /// installed. The single-entry bring-up runs once per boot, so a second
+    /// occupant is a boot-path defect, and the boot refuses rather than
+    /// running with an unpredictable syscall or fault path.
+    CallbacksInstall,
     /// More than one CPU was about to be brought up on a part whose
     /// CPUID does not advertise an Invariant TSC. `RDTSC` is the
     /// x86_64 monotonic clock source, and without the invariant
@@ -271,8 +259,7 @@ impl BootError {
             Self::IrqIdtInstall => "irq_idt_install_failed",
             Self::IoApicUnrecorded => "io_apic_unrecorded",
             Self::BspApicIdUnsupported => "bsp_apic_id_unsupported",
-            Self::UserFaultResolverInstall => "user_fault_resolver_install_failed",
-            Self::UserFaultTerminatorInstall => "user_fault_terminator_install_failed",
+            Self::CallbacksInstall => "callbacks_install_failed",
             Self::TscNotInvariant => "tsc_not_invariant",
             Self::DirectMapInstall => "direct_map_install_failed",
             Self::CommandLineCopy => "command_line_copy_failed",
@@ -367,6 +354,17 @@ pub fn boot(
     )
 }
 
+/// Make every kernel heap's lock mask this CPU's interrupts for its hold, so
+/// an interrupt never reenters the allocator under a lock its own mainline
+/// holds. Called once, before interrupts are first enabled; the hooks mask
+/// whichever CPU runs them, so one install covers every CPU and every heap.
+pub fn install_heap_irq_control() {
+    tairix_kalloc::install_irq_control(
+        crate::x86_64::com1_rx::kalloc_irq_disable,
+        crate::x86_64::com1_rx::kalloc_irq_restore,
+    );
+}
+
 /// Boot as [`boot`], but with a caller-chosen PID 1 spawn seam `init`.
 ///
 /// [`boot`] passes the production [`X86_64_INIT_SPAWN`]; a QEMU vertical that
@@ -388,20 +386,7 @@ pub fn boot_with_init(
     log_level: Level,
     init: &'static dyn InitSpawn,
 ) -> ! {
-    // Make every kernel heap's lock interrupt-safe before anything can be
-    // interrupted while holding one: install this port's per-CPU `RFLAGS.IF`
-    // mask/restore (`cli`/`sti`). Done at boot entry — before any interrupt
-    // is enabled and before any AP is started — so an interrupt can never
-    // fire on a CPU mid-allocation and reenter the allocator, spinning
-    // forever on the lock its own interrupted mainline holds (a single-CPU
-    // self-deadlock). One install covers every core and every heap the binary
-    // holds: the hooks mask the *current* CPU's interrupts and are read by
-    // the allocator itself, so a heap the boot handover never names is
-    // covered too.
-    tairix_kalloc::install_irq_control(
-        crate::x86_64::com1_rx::kalloc_irq_disable,
-        crate::x86_64::com1_rx::kalloc_irq_restore,
-    );
+    install_heap_irq_control();
     // A masked CPU cannot take the shootdown IPI, so it acknowledges from its
     // spin instead: this is the one port whose cross-CPU TLB invalidation
     // needs a software acknowledge, and the lock above is what masks the
@@ -479,7 +464,7 @@ pub struct BspBringUp {
     /// Dense-CpuId→LAPIC map with only the BSP populated — the one
     /// definition both the production arch handle and a chassis's handles
     /// are built from (single-CPU bring-up; an AP bring-up re-sizes it).
-    pub cpu_to_lapic: [Option<u32>; 1],
+    pub cpu_to_lapic: [Option<u32>; BOOT_CPUS],
     /// LAPIC-timer/TSC calibration measured against the PIT; the unit input
     /// to [`BinArch`]'s `monotonic_ns`.
     pub calibration: Calibration,
@@ -644,7 +629,7 @@ pub fn bring_up_bsp(
     //    machine the caller actually drives, no global `MAX_CPUS`
     //    ceiling baked into the arch crate). The per-CPU kernel-stack
     //    pool keeps its own `MAX_CPUS` secondary-bring-up bound.
-    let cpu_to_lapic: [Option<u32>; 1] = [Some(bsp_lapic_id)];
+    let cpu_to_lapic: [Option<u32>; BOOT_CPUS] = [Some(bsp_lapic_id)];
 
     // 6a. Validate the TSC before trusting `RDTSC` as the cross-CPU
     //     monotonic clock source. The contract is recorded on every
@@ -660,48 +645,16 @@ pub fn bring_up_bsp(
         return Err(BootError::TscNotInvariant);
     }
 
-    // 7. Install the production syscall-dispatch callback **before**
-    //    `init_local_syscalls` enables `syscall` on any CPU. The
-    //    ordering matters per `syscall_entry` rustdoc — the trampoline
-    //    fail-closes if it fires with no callback installed.
-    //
-    //    Stage 2.7 follow-up (f5). `production_dispatch` reads the
-    //    `DISPATCH_SLOT` static (whose hook `kernel_main` publishes
-    //    during the `Syscall` init phase between Sched and Ipc) and
-    //    forwards every syscall through the resident `DispatchHook`.
-    //    If a syscall fires before the slot is published, or if the
-    //    hook signals `NoCallerContext`, the callback halts the CPU
-    //    forever — the same fail-closed posture the (c7-bin) commit
-    //    shipped, now coexisting with the live dispatcher.
-    syscall_entry::set_dispatch_callback(production_dispatch);
-
-    // Arm the task-latency watchdog beside the dispatcher it observes: an
-    // interactive surface that declares a frame budget then gets an overrun
-    // report naming the blocking call and the user code that stalled. The
-    // layout is this port's own frame-pointer convention, the same constant
-    // its fault-path backtrace uses. Debug image only; a shippable image
-    // installs no observer and the entry hook costs one relaxed load.
+    // 7. The production callbacks go in **before** `init_local_syscalls`
+    //    enables `syscall` on any CPU: the trampoline fails closed if it
+    //    fires with none installed.
+    if install_production_callbacks().is_err() {
+        return Err(BootError::CallbacksInstall);
+    }
+    // The task-latency watchdog, beside the dispatcher it observes; debug
+    // image only.
     #[cfg(feature = "watchdog-diagnostics")]
     tairix_kernel_core::latency::install(tairix_arch_x86_64::backtrace::Backtracer::LAYOUT);
-    // Demand-paged file mappings and stack growth resolve their ring-3
-    // `#PF`s through the same resident hook; install the resolver beside
-    // the dispatch callback so both are in place before user space exists.
-    // This single-entry bring-up installs exactly once; a second occupant
-    // is a boot-path defect and refuses the boot with a typed, logged
-    // cause rather than running with an unpredictable fault path.
-    if fault::set_user_fault_resolver(production_user_fault).is_err() {
-        return Err(BootError::UserFaultResolverInstall);
-    }
-    // Beside the resolver, install the terminator the exception entries use
-    // for a ring-3 exception they cannot resolve (a wild jump's
-    // instruction-fetch `#PF`, an invalid opcode, a general-protection
-    // violation): it kills the offending task and keeps the CPU alive, so
-    // one task's bad instruction can never park a core. Installed once,
-    // before user space; a second occupant refuses the boot rather than
-    // running with an unpredictable fault path.
-    if fault::set_user_fault_terminator(production_user_fault_terminate).is_err() {
-        return Err(BootError::UserFaultTerminatorInstall);
-    }
 
     // 7b. Publish the caller-owned per-CPU syscall-TLS arena before
     //     `init_local_syscalls` (which writes this CPU's slot and points
@@ -814,7 +767,7 @@ fn try_boot(
     // The arch handle borrows its per-CPU bookkeeping from this
     // process-static backing; `boot` runs once, so a
     // single `static` is sound and needs no allocator.
-    static ARCH_STORAGE: X86_64ArchStorage<1> = X86_64ArchStorage::new();
+    static ARCH_STORAGE: X86_64ArchStorage<BOOT_CPUS> = X86_64ArchStorage::new();
 
     // The shared BSP/board bring-up: per-CPU tables, `#PF` + user-copy
     // entries, LAPIC calibration, memory map + guard arena, MADT, dispatch
@@ -858,11 +811,11 @@ fn try_boot(
     unsafe {
         crate::x86_64::panic_ctx::publish_arch(Arc::as_ptr(&arch_arc));
     }
-    let scheduler_config = SchedulerConfig::defaults_for(1);
+    let scheduler_config = SchedulerConfig::defaults_for(BOOT_CPU_COUNT);
     let (consoles, seat_registry) = crate::console_layout::console_layout();
     let boot_info: BootInfo<'static, BinArch> = BootInfo::new(
         /* boot_cpu       = */ 0,
-        /* cpu_count      = */ 1,
+        /* cpu_count      = */ BOOT_CPU_COUNT,
         command_line,
         memory_map,
         scheduler_config,
@@ -870,11 +823,6 @@ fn try_boot(
         log_sink,
         audit_sink,
         log_level,
-        // Stage 2.7 follow-up (f4): hand the bin-crate-owned slot to
-        // `kernel_main`'s `Syscall` phase. The arch-level
-        // `set_dispatch_callback` (step 7 above) is unchanged; this
-        // is the *kernel-side* publication point for the eventual
-        // production dispatch hook.
         &DISPATCH_SLOT,
         heap,
     )
@@ -901,7 +849,7 @@ fn try_boot(
     // (`plans/PI.md` X3b): the `spawn` syscall resolves a path against the
     // registry and drives the producer to build a fresh, isolated child PML4,
     // so PID 1 `init` can launch the user's session concurrently — the
-    // cross-port sibling of the aarch64 `boot_aarch64` wiring.
+    // cross-port sibling of the aarch64 `aarch64::boot` wiring.
     .with_spawn(
         &crate::spawn_layout::PROGRAM_REGISTRY,
         &crate::x86_64::spawn_producer::X86_64_PROCESS_SPAWN,
@@ -2197,13 +2145,6 @@ fn verify_bsp_present(madt: &acpi::Madt<'_>, bsp_lapic_id: u32) -> Result<(), Bo
 }
 
 // --- Compile-time invariants ---------------------------------------
-
-// SAFETY-INVARIANT: the production dispatch callback exposes the
-// type `syscall_entry::SyscallDispatchFn` expects. The dispatch
-// module already pins this at compile time; we re-coerce here at the
-// call-site to catch a regression at the `set_dispatch_callback`
-// install rather than only in the dispatch module's own tests.
-const _DISPATCH_CALLBACK_INSTALLABLE: syscall_entry::SyscallDispatchFn = production_dispatch;
 
 // SAFETY-INVARIANT: a 16-KiB per-CPU stack is sufficient to hold a
 // `[u64; SYSCALL_MAX_ARGS]` frame plus the kernel-side trampoline's

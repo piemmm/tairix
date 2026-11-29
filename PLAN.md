@@ -734,7 +734,8 @@ dispatch loop. The cited ids:
 
 - **P-1** — a timer interrupt taken from user mode involuntarily reschedules
   the interrupted task through the context-switch path a syscall trap uses; a
-  tick taken in the kernel never preempts it (`preempt_el0_qemu_*`).
+  tick taken in the kernel never preempts it (`tests/integration/sched_vertical`;
+  `preempt_inkernel_qemu_aarch64` for the tick taken in the kernel).
 - **P-2** — the blocking wait queue: a waiter parks off the run queue and is
   woken by its event or, with a deadline, by the scheduler's one-shot timer.
 - **P-3** — `init` launches the perpetual `devmgr`, which parks on

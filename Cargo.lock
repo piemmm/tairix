@@ -293,9 +293,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures",
@@ -2922,6 +2922,7 @@ dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
  "tairix-cmdres",
+ "tairix-digits",
  "tairix-help",
  "tairix-rt",
  "tairix-util",
@@ -3368,10 +3369,25 @@ name = "tairix-installer"
 version = "0.0.0"
 
 [[package]]
+name = "tairix-itest-boot-chassis"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-finisher",
+ "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+ "tairix-itest-witness",
+ "tairix-kernel",
+ "tairix-log",
+]
+
+[[package]]
 name = "tairix-itest-bootguard"
 version = "0.0.0"
 dependencies = [
  "tairix-arch-api",
+ "tairix-itest-finisher",
+ "tairix-itest-harness",
+ "tairix-itest-port-kernel",
  "tairix-memguard",
 ]
 
@@ -3381,6 +3397,18 @@ version = "0.0.0"
 dependencies = [
  "tairix-desktop-session",
  "tairix-itest-witness",
+ "tairix-log",
+]
+
+[[package]]
+name = "tairix-itest-driver-gate"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-caps",
+ "tairix-crypto",
+ "tairix-drvhost",
+ "tairix-itest-harness",
  "tairix-log",
 ]
 
@@ -3404,6 +3432,7 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
+ "tairix-cc",
  "tairix-crypto",
  "tairix-fdt",
  "tairix-hash",
@@ -3414,16 +3443,67 @@ dependencies = [
 ]
 
 [[package]]
+name = "tairix-itest-heap-frames"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+ "tairix-kernel-mem",
+]
+
+[[package]]
+name = "tairix-itest-port-kernel"
+version = "0.0.0"
+dependencies = [
+ "tairix-arch-aarch64",
+ "tairix-arch-riscv64",
+ "tairix-arch-x86_64",
+ "tairix-itest-finisher",
+ "tairix-itest-harness",
+ "tairix-kalloc",
+ "tairix-log",
+]
+
+[[package]]
 name = "tairix-itest-translation-witness"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
+ "tairix-itest-boot-chassis",
  "tairix-itest-finisher",
  "tairix-itest-witness",
  "tairix-kernel-core",
  "tairix-kernel-iommu-api",
  "tairix-log",
  "tairix-virtio-input",
+]
+
+[[package]]
+name = "tairix-itest-user-chassis"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-arch-aarch64",
+ "tairix-arch-api",
+ "tairix-arch-riscv64",
+ "tairix-arch-x86_64",
+ "tairix-caps",
+ "tairix-fdt",
+ "tairix-itest-finisher",
+ "tairix-itest-harness",
+ "tairix-itest-heap-frames",
+ "tairix-itest-port-kernel",
+ "tairix-kalloc",
+ "tairix-kernel",
+ "tairix-kernel-core",
+ "tairix-kernel-ipc",
+ "tairix-kernel-irq",
+ "tairix-kernel-mem",
+ "tairix-kernel-sched-eevdf",
+ "tairix-kernel-sec",
+ "tairix-kernel-syscall",
+ "tairix-log",
+ "tairix-sync",
 ]
 
 [[package]]
@@ -4579,6 +4659,7 @@ dependencies = [
  "tairix-abi",
  "tairix-arch-api",
  "tairix-binfmt",
+ "tairix-itest-witness",
  "tairix-test-audio-wire",
 ]
 
@@ -5770,52 +5851,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "tairix-test-abi-sys-syscall-qemu"
-version = "0.0.0"
-dependencies = [
- "tairix-abi",
- "tairix-abi-sys",
- "tairix-arch-x86_64",
- "tairix-itest-harness",
- "tairix-kernel",
- "tairix-log",
-]
-
-[[package]]
-name = "tairix-test-abi-sys-syscall-qemu-aarch64"
-version = "0.0.0"
-dependencies = [
- "tairix-abi",
- "tairix-abi-sys",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-itest-finisher",
- "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-log",
-]
-
-[[package]]
-name = "tairix-test-abi-sys-syscall-qemu-riscv64"
-version = "0.0.0"
-dependencies = [
- "tairix-abi",
- "tairix-abi-sys",
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
- "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-log",
-]
-
-[[package]]
 name = "tairix-test-accel-virtio-crypto-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-crypto",
- "tairix-drv-accelerator-virtio-crypto",
  "tairix-itest-harness",
  "tairix-test-virtio-qemu-support",
 ]
@@ -5826,10 +5865,9 @@ version = "0.0.0"
 dependencies = [
  "tairix-arch-aarch64",
  "tairix-arch-api",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-log",
+ "tairix-itest-port-kernel",
+ "tairix-test-accessed-vertical",
 ]
 
 [[package]]
@@ -5838,10 +5876,9 @@ version = "0.0.0"
 dependencies = [
  "tairix-arch-api",
  "tairix-arch-riscv64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-log",
+ "tairix-itest-port-kernel",
+ "tairix-test-accessed-vertical",
 ]
 
 [[package]]
@@ -5851,7 +5888,19 @@ dependencies = [
  "tairix-arch-api",
  "tairix-arch-x86_64",
  "tairix-itest-harness",
- "tairix-kalloc",
+ "tairix-itest-port-kernel",
+ "tairix-test-accessed-vertical",
+]
+
+[[package]]
+name = "tairix-test-accessed-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-arch-api",
+ "tairix-itest-finisher",
+ "tairix-itest-harness",
+ "tairix-itest-heap-frames",
+ "tairix-itest-port-kernel",
 ]
 
 [[package]]
@@ -5869,12 +5918,10 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-appload",
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-desktop-witness",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-log",
 ]
 
@@ -5910,9 +5957,6 @@ name = "tairix-test-arxfs-virtio-blk-pci-x86-64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-crypto",
- "tairix-drv-storage-virtio-blk",
- "tairix-drvhost",
  "tairix-itest-harness",
  "tairix-test-virtio-qemu-support",
 ]
@@ -5921,13 +5965,9 @@ dependencies = [
 name = "tairix-test-audio-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
  "tairix-test-audio-wire",
 ]
 
@@ -5935,13 +5975,9 @@ dependencies = [
 name = "tairix-test-audio-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
  "tairix-test-audio-wire",
 ]
 
@@ -5949,11 +5985,9 @@ dependencies = [
 name = "tairix-test-audio-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kernel",
- "tairix-log",
  "tairix-test-audio-wire",
 ]
 
@@ -5983,10 +6017,10 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-appload",
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
+ "tairix-itest-port-kernel",
+ "tairix-itest-witness",
  "tairix-kernel-core",
  "tairix-kernel-ipc",
  "tairix-log",
@@ -5997,23 +6031,18 @@ dependencies = [
 name = "tairix-test-autoload-input-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
+ "tairix-test-input-vertical",
 ]
 
 [[package]]
 name = "tairix-test-autoload-input-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
+ "tairix-test-input-vertical",
 ]
 
 [[package]]
@@ -6031,27 +6060,24 @@ dependencies = [
 name = "tairix-test-blkio-fault-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-caps",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-api",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
- "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-itest-user-chassis",
+ "tairix-test-blkio-fault-vertical",
 ]
+
+[[package]]
+name = "tairix-test-blkio-fault-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-kernel-syscall",
+]
+
+[[package]]
+name = "tairix-test-board-wire"
+version = "0.0.0"
 
 [[package]]
 name = "tairix-test-bootguard-qemu-aarch64"
@@ -6061,6 +6087,7 @@ dependencies = [
  "tairix-arch-api",
  "tairix-itest-bootguard",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
 ]
 
 [[package]]
@@ -6071,6 +6098,7 @@ dependencies = [
  "tairix-arch-riscv64",
  "tairix-itest-bootguard",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
 ]
 
 [[package]]
@@ -6081,70 +6109,57 @@ dependencies = [
  "tairix-arch-x86_64",
  "tairix-itest-bootguard",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+]
+
+[[package]]
+name = "tairix-test-c-abi-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-digits",
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-kernel-core",
+ "tairix-kernel-syscall",
 ]
 
 [[package]]
 name = "tairix-test-c-program-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-cc",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-syscall",
- "tairix-log",
+ "tairix-itest-user-chassis",
+ "tairix-test-c-abi-vertical",
 ]
 
 [[package]]
 name = "tairix-test-c-program-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-cc",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-syscall",
- "tairix-log",
+ "tairix-itest-user-chassis",
+ "tairix-test-c-abi-vertical",
 ]
 
 [[package]]
 name = "tairix-test-c-program-qemu-x86_64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-x86_64",
- "tairix-cc",
  "tairix-itest-harness",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-syscall",
- "tairix-log",
+ "tairix-itest-user-chassis",
+ "tairix-test-c-abi-vertical",
 ]
 
 [[package]]
 name = "tairix-test-capture-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
  "tairix-desktop-session",
+ "tairix-itest-boot-chassis",
  "tairix-itest-finisher",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-log",
 ]
 
@@ -6154,6 +6169,7 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi-sys",
  "tairix-crt0",
+ "tairix-digits",
  "tairix-itest-harness",
 ]
 
@@ -6171,11 +6187,9 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-appload",
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-log",
  "tairix-test-appbar-qemu-aarch64",
 ]
@@ -6184,34 +6198,27 @@ dependencies = [
 name = "tairix-test-client-frame-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-log",
- "tairix-wintersun-app",
+ "tairix-itest-port-kernel",
+ "tairix-test-determinism-vertical",
 ]
 
 [[package]]
 name = "tairix-test-client-frame-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-log",
- "tairix-wintersun-app",
+ "tairix-itest-port-kernel",
+ "tairix-test-determinism-vertical",
 ]
 
 [[package]]
 name = "tairix-test-client-frame-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-wintersun-app",
+ "tairix-itest-port-kernel",
+ "tairix-test-determinism-vertical",
 ]
 
 [[package]]
@@ -6230,110 +6237,90 @@ dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
  "tairix-rt",
+ "tairix-test-code-install-wire",
 ]
 
 [[package]]
 name = "tairix-test-code-install-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-caps",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-api",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
- "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-itest-user-chassis",
+ "tairix-test-code-install-vertical",
 ]
 
 [[package]]
 name = "tairix-test-code-install-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-caps",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-api",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
- "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-itest-user-chassis",
+ "tairix-test-code-install-vertical",
 ]
 
 [[package]]
 name = "tairix-test-code-install-qemu-x86_64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-x86_64",
- "tairix-caps",
  "tairix-itest-harness",
- "tairix-kernel",
+ "tairix-itest-user-chassis",
+ "tairix-test-code-install-vertical",
+]
+
+[[package]]
+name = "tairix-test-code-install-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
  "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-api",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
  "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-test-code-install-wire",
+]
+
+[[package]]
+name = "tairix-test-code-install-wire"
+version = "0.0.0"
+dependencies = [
+ "tairix-test-roles",
+]
+
+[[package]]
+name = "tairix-test-counters-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-finisher",
+ "tairix-itest-harness",
+ "tairix-itest-port-kernel",
 ]
 
 [[package]]
 name = "tairix-test-cross-cpu-tlb-shootdown-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-log",
+ "tairix-itest-port-kernel",
+ "tairix-test-board-wire",
+ "tairix-test-smp-vertical",
 ]
 
 [[package]]
 name = "tairix-test-cross-cpu-tlb-shootdown-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-log",
+ "tairix-itest-port-kernel",
+ "tairix-test-smp-vertical",
 ]
 
 [[package]]
 name = "tairix-test-cross-cpu-tlb-shootdown-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-api",
- "tairix-arch-x86_64",
  "tairix-itest-harness",
- "tairix-sync",
+ "tairix-itest-port-kernel",
+ "tairix-test-smp-vertical",
 ]
 
 [[package]]
@@ -6342,12 +6329,10 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-appload",
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-desktop-witness",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-log",
 ]
 
@@ -6355,12 +6340,10 @@ dependencies = [
 name = "tairix-test-desktop-hover-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
  "tairix-fwcfg",
+ "tairix-itest-boot-chassis",
  "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-log",
  "tairix-test-framestats",
 ]
@@ -6371,12 +6354,11 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-appload",
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-desktop-witness",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-kernel-core",
  "tairix-log",
  "tairix-reclaim",
@@ -6384,27 +6366,67 @@ dependencies = [
 ]
 
 [[package]]
-name = "tairix-test-devmgr-hwtree-qemu-aarch64"
+name = "tairix-test-determinism-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-inline",
+ "tairix-itest-finisher",
+ "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+ "tairix-log",
+ "tairix-wintersun-app",
+ "tairix-wintersun-figure",
+ "tairix-wintersun-rules",
+ "tairix-wintersun-world",
+]
+
+[[package]]
+name = "tairix-test-device-irq-vertical"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-arch-aarch64",
+ "tairix-arch-api",
+ "tairix-fdt",
+ "tairix-itest-finisher",
+ "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
+ "tairix-kernel-irq",
+ "tairix-kernel-sec",
+ "tairix-sync",
+]
+
+[[package]]
+name = "tairix-test-devmgr-hwtree-qemu-aarch64"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-finisher",
+ "tairix-itest-harness",
+ "tairix-itest-port-kernel",
  "tairix-kernel",
  "tairix-kernel-core",
- "tairix-log",
 ]
 
 [[package]]
 name = "tairix-test-discovery-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
+]
+
+[[package]]
+name = "tairix-test-display-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-appload",
+ "tairix-display",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-witness",
+ "tairix-kernel-ipc",
  "tairix-log",
 ]
 
@@ -6413,11 +6435,13 @@ name = "tairix-test-dma-fault-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-arch-x86_64",
  "tairix-caps",
  "tairix-drv-bus-virtio",
  "tairix-drv-storage-virtio-blk",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-finisher",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
  "tairix-itest-witness",
  "tairix-kernel",
  "tairix-kernel-core",
@@ -6431,23 +6455,20 @@ dependencies = [
 name = "tairix-test-dma-translation-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-translation-witness",
  "tairix-kernel",
- "tairix-log",
 ]
 
 [[package]]
 name = "tairix-test-dma-translation-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-translation-witness",
  "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
 ]
 
 [[package]]
@@ -6455,10 +6476,10 @@ name = "tairix-test-dma-translation-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
  "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-translation-witness",
  "tairix-kernel",
- "tairix-log",
 ]
 
 [[package]]
@@ -6467,63 +6488,92 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
+ "tairix-digits",
  "tairix-rt",
+ "tairix-test-driver-stub-wire",
 ]
 
 [[package]]
 name = "tairix-test-driver-spawn-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-driver-stub-vertical",
+]
+
+[[package]]
+name = "tairix-test-driver-spawn-qemu-riscv64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-driver-stub-vertical",
+]
+
+[[package]]
+name = "tairix-test-driver-spawn-qemu-x86_64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-driver-stub-vertical",
+]
+
+[[package]]
+name = "tairix-test-driver-stub-vertical"
+version = "0.0.0"
+dependencies = [
  "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
  "tairix-caps",
  "tairix-crypto",
  "tairix-devmgr",
+ "tairix-digits",
  "tairix-drvhost",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
+ "tairix-itest-user-chassis",
  "tairix-kernel",
  "tairix-kernel-core",
  "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
+ "tairix-kernel-sched-api",
  "tairix-kernel-sec",
  "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-test-driver-stub-wire",
+ "tairix-test-mmio-wire",
+]
+
+[[package]]
+name = "tairix-test-driver-stub-wire"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
 ]
 
 [[package]]
 name = "tairix-test-driver-unload-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-caps",
- "tairix-crypto",
- "tairix-devmgr",
- "tairix-drvhost",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
- "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-itest-user-chassis",
+ "tairix-test-driver-stub-vertical",
+]
+
+[[package]]
+name = "tairix-test-driver-unload-qemu-riscv64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-driver-stub-vertical",
+]
+
+[[package]]
+name = "tairix-test-driver-unload-qemu-x86_64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-driver-stub-vertical",
 ]
 
 [[package]]
@@ -6531,29 +6581,14 @@ name = "tairix-test-drvhost-qemu"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-arch-x86_64",
  "tairix-caps",
- "tairix-crypto",
- "tairix-drvhost",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-driver-gate",
+ "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kernel",
+ "tairix-itest-port-kernel",
+ "tairix-kernel-core",
  "tairix-log",
-]
-
-[[package]]
-name = "tairix-test-el0-spinner"
-version = "0.0.0"
-dependencies = [
- "tairix-buildcfg",
- "tairix-rt",
-]
-
-[[package]]
-name = "tairix-test-el0-yielder"
-version = "0.0.0"
-dependencies = [
- "tairix-buildcfg",
- "tairix-rt",
 ]
 
 [[package]]
@@ -6563,6 +6598,7 @@ dependencies = [
  "tairix-arch-aarch64",
  "tairix-itest-finisher",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
 ]
 
 [[package]]
@@ -6582,24 +6618,9 @@ dependencies = [
 name = "tairix-test-enrol-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
  "tairix-init",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
-]
-
-[[package]]
-name = "tairix-test-enter-user-qemu-x86_64"
-version = "0.0.0"
-dependencies = [
- "tairix-abi",
- "tairix-abi-sys",
- "tairix-arch-api",
- "tairix-arch-x86_64",
- "tairix-itest-harness",
- "tairix-kernel",
  "tairix-log",
 ]
 
@@ -6625,9 +6646,6 @@ name = "tairix-test-fat32-virtio-blk-pci-x86-64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-crypto",
- "tairix-drv-storage-virtio-blk",
- "tairix-drvhost",
  "tairix-itest-harness",
  "tairix-test-virtio-qemu-support",
 ]
@@ -6636,8 +6654,9 @@ dependencies = [
 name = "tairix-test-fatal-double-fault-qemu-x86_64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-finisher",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
 ]
 
 [[package]]
@@ -6645,73 +6664,81 @@ name = "tairix-test-fatal-fault-percpu-qemu-x86_64"
 version = "0.0.0"
 dependencies = [
  "tairix-arch-x86_64",
+ "tairix-itest-finisher",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+ "tairix-test-fatal-wire",
 ]
 
 [[package]]
 name = "tairix-test-fatal-fault-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+ "tairix-test-fatal-wire",
 ]
 
 [[package]]
 name = "tairix-test-fatal-fault-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
 ]
 
 [[package]]
 name = "tairix-test-fatal-fault-qemu-x86_64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-finisher",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+ "tairix-test-fatal-wire",
 ]
 
 [[package]]
 name = "tairix-test-fatal-stack-overrun-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-finisher",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+ "tairix-test-fatal-wire",
+]
+
+[[package]]
+name = "tairix-test-fatal-wire"
+version = "0.0.0"
+dependencies = [
+ "tairix-arch-api",
 ]
 
 [[package]]
 name = "tairix-test-figure-determinism-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-log",
- "tairix-wintersun-figure",
+ "tairix-itest-port-kernel",
+ "tairix-test-determinism-vertical",
 ]
 
 [[package]]
 name = "tairix-test-figure-determinism-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-log",
- "tairix-wintersun-figure",
+ "tairix-itest-port-kernel",
+ "tairix-test-determinism-vertical",
 ]
 
 [[package]]
 name = "tairix-test-figure-determinism-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-wintersun-figure",
+ "tairix-itest-port-kernel",
+ "tairix-test-determinism-vertical",
 ]
 
 [[package]]
@@ -6730,56 +6757,46 @@ dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
  "tairix-rt",
+ "tairix-test-file-map-wire",
+ "tairix-test-program-support",
 ]
 
 [[package]]
 name = "tairix-test-file-map-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-caps",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-api",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
- "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-itest-user-chassis",
+ "tairix-test-file-map-vertical",
 ]
 
 [[package]]
 name = "tairix-test-file-map-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-caps",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
+ "tairix-itest-user-chassis",
+ "tairix-test-file-map-vertical",
+]
+
+[[package]]
+name = "tairix-test-file-map-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
  "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-api",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
  "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-test-file-map-wire",
+]
+
+[[package]]
+name = "tairix-test-file-map-wire"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-test-roles",
 ]
 
 [[package]]
@@ -6787,11 +6804,9 @@ name = "tairix-test-filepick-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-syscall",
+ "tairix-itest-witness",
  "tairix-log",
 ]
 
@@ -6800,12 +6815,10 @@ name = "tairix-test-filepicks-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-syscall",
  "tairix-log",
  "tairix-test-filepick-qemu-aarch64",
 ]
@@ -6816,64 +6829,38 @@ version = "0.0.0"
 dependencies = [
  "tairix-arch-aarch64",
  "tairix-arch-api",
- "tairix-fdt",
  "tairix-itest-finisher",
  "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-log",
+ "tairix-itest-port-kernel",
+ "tairix-sync",
 ]
 
 [[package]]
 name = "tairix-test-fp-isolation-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-syscall",
- "tairix-log",
+ "tairix-itest-user-chassis",
+ "tairix-test-fp-vertical",
 ]
 
 [[package]]
 name = "tairix-test-fp-isolation-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-syscall",
- "tairix-log",
+ "tairix-itest-user-chassis",
+ "tairix-test-fp-vertical",
 ]
 
 [[package]]
 name = "tairix-test-fp-isolation-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-x86_64",
  "tairix-itest-harness",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-syscall",
- "tairix-log",
+ "tairix-itest-user-chassis",
+ "tairix-test-fp-vertical",
 ]
 
 [[package]]
@@ -6883,7 +6870,26 @@ dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
  "tairix-rt",
+ "tairix-test-fp-wire",
 ]
+
+[[package]]
+name = "tairix-test-fp-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-arch-x86_64",
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-kernel-core",
+ "tairix-kernel-sched-api",
+ "tairix-kernel-syscall",
+ "tairix-test-fp-wire",
+]
+
+[[package]]
+name = "tairix-test-fp-wire"
+version = "0.0.0"
 
 [[package]]
 name = "tairix-test-framebuffer-display-qemu-aarch64"
@@ -6891,21 +6897,13 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-arch-aarch64",
- "tairix-caps",
- "tairix-crypto",
- "tairix-display",
- "tairix-drvhost",
- "tairix-fdt",
  "tairix-fwcfg",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-driver-gate",
  "tairix-itest-harness",
  "tairix-kernel",
- "tairix-kernel-core",
  "tairix-kernel-mem",
- "tairix-kernel-sec",
- "tairix-kernel-virtio",
- "tairix-log",
- "tairix-seat",
- "tairix-test-virtio-qemu-support",
+ "tairix-test-framebuffer-display-vertical",
 ]
 
 [[package]]
@@ -6913,21 +6911,37 @@ name = "tairix-test-framebuffer-display-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-arch-riscv64",
+ "tairix-fwcfg",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-driver-gate",
+ "tairix-itest-harness",
+ "tairix-kernel",
+ "tairix-kernel-mem",
+ "tairix-test-framebuffer-display-vertical",
+]
+
+[[package]]
+name = "tairix-test-framebuffer-display-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
  "tairix-caps",
- "tairix-crypto",
  "tairix-display",
- "tairix-drvhost",
+ "tairix-drv-display-vesa",
  "tairix-fdt",
  "tairix-fwcfg",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-driver-gate",
  "tairix-itest-finisher",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
  "tairix-kalloc",
+ "tairix-kernel-core",
  "tairix-kernel-mem",
  "tairix-kernel-sec",
  "tairix-kernel-virtio",
  "tairix-log",
- "tairix-test-riscv64-boot",
+ "tairix-seat",
 ]
 
 [[package]]
@@ -6937,12 +6951,12 @@ dependencies = [
  "tairix-abi",
  "tairix-arch-wasm32",
  "tairix-caps",
- "tairix-crypto",
  "tairix-display",
- "tairix-drvhost",
+ "tairix-itest-driver-gate",
  "tairix-itest-harness",
  "tairix-kalloc",
  "tairix-log",
+ "tairix-test-framebuffer-display-vertical",
 ]
 
 [[package]]
@@ -6973,11 +6987,10 @@ dependencies = [
 name = "tairix-test-fsmutate-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
  "tairix-browse",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
+ "tairix-itest-witness",
  "tairix-kernel-core",
  "tairix-log",
 ]
@@ -6988,12 +7001,10 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-appload",
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-desktop-witness",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-log",
 ]
 
@@ -7001,11 +7012,9 @@ dependencies = [
 name = "tairix-test-gpucheck-shader-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kernel",
- "tairix-log",
  "tairix-test-shadercheck",
 ]
 
@@ -7013,27 +7022,19 @@ dependencies = [
 name = "tairix-test-greeter-default-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-appload",
- "tairix-arch-aarch64",
- "tairix-display",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-ipc",
- "tairix-log",
+ "tairix-test-display-vertical",
 ]
 
 [[package]]
 name = "tairix-test-handover-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-syscall",
  "tairix-log",
  "tairix-test-autoload-input-qemu-aarch64",
  "tairix-test-filepick-qemu-aarch64",
@@ -7052,20 +7053,27 @@ dependencies = [
 name = "tairix-test-heap-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-syscall",
- "tairix-log",
+ "tairix-itest-user-chassis",
+ "tairix-test-mem-vertical",
+]
+
+[[package]]
+name = "tairix-test-heap-qemu-riscv64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-mem-vertical",
+]
+
+[[package]]
+name = "tairix-test-heap-qemu-x86-64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-mem-vertical",
 ]
 
 [[package]]
@@ -7082,13 +7090,20 @@ dependencies = [
 name = "tairix-test-images-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
  "tairix-test-images",
+]
+
+[[package]]
+name = "tairix-test-input-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-boot-chassis",
+ "tairix-itest-witness",
+ "tairix-kernel-core",
+ "tairix-log",
 ]
 
 [[package]]
@@ -7096,8 +7111,6 @@ name = "tairix-test-input-virtio-mmio-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-crypto",
- "tairix-drv-input-virtio-input",
  "tairix-itest-harness",
  "tairix-test-virtio-qemu-support",
 ]
@@ -7107,8 +7120,6 @@ name = "tairix-test-input-virtio-mmio-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-crypto",
- "tairix-drv-input-virtio-input",
  "tairix-itest-harness",
  "tairix-test-virtio-qemu-support",
 ]
@@ -7117,59 +7128,47 @@ dependencies = [
 name = "tairix-test-ipi-smp-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-log",
+ "tairix-itest-port-kernel",
+ "tairix-test-board-wire",
+ "tairix-test-smp-vertical",
 ]
 
 [[package]]
 name = "tairix-test-ipi-smp-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-log",
+ "tairix-itest-port-kernel",
+ "tairix-test-smp-vertical",
 ]
 
 [[package]]
 name = "tairix-test-irq-kthread-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
  "tairix-arch-aarch64",
  "tairix-arch-api",
- "tairix-fdt",
- "tairix-itest-finisher",
  "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
+ "tairix-itest-port-kernel",
  "tairix-kernel-core",
  "tairix-kernel-irq",
  "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
- "tairix-log",
+ "tairix-sync",
+ "tairix-test-device-irq-vertical",
 ]
 
 [[package]]
 name = "tairix-test-irq-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-itest-finisher",
  "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
+ "tairix-itest-port-kernel",
  "tairix-kernel-irq",
- "tairix-kernel-sec",
- "tairix-log",
+ "tairix-sync",
+ "tairix-test-device-irq-vertical",
 ]
 
 [[package]]
@@ -7177,13 +7176,18 @@ name = "tairix-test-irq-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
+ "tairix-arch-api",
  "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-finisher",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
  "tairix-kernel",
  "tairix-kernel-core",
  "tairix-kernel-irq",
  "tairix-kernel-sec",
  "tairix-log",
+ "tairix-sync",
 ]
 
 [[package]]
@@ -7195,15 +7199,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "tairix-test-kernel-arch-boot"
+name = "tairix-test-isolation-vertical"
 version = "0.0.0"
 dependencies = [
  "tairix-arch-api",
- "tairix-arch-x86_64",
+ "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kernel",
- "tairix-log",
- "tairix-test-kheap-growth",
+ "tairix-itest-heap-frames",
+ "tairix-itest-port-kernel",
+]
+
+[[package]]
+name = "tairix-test-kernel-arch-boot"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-boot-chassis",
+ "tairix-itest-harness",
+ "tairix-test-kernel-arch-boot-vertical",
 ]
 
 [[package]]
@@ -7211,27 +7223,38 @@ name = "tairix-test-kernel-arch-boot-aarch64"
 version = "0.0.0"
 dependencies = [
  "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-itest-finisher",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
+ "tairix-itest-witness",
  "tairix-kernel",
  "tairix-log",
- "tairix-test-kheap-growth",
+ "tairix-test-kernel-arch-boot-vertical",
+ "tairix-test-kernel-arch-boot-wire",
 ]
 
 [[package]]
 name = "tairix-test-kernel-arch-boot-riscv64"
 version = "0.0.0"
 dependencies = [
+ "tairix-itest-boot-chassis",
+ "tairix-itest-harness",
+ "tairix-test-kernel-arch-boot-vertical",
+]
+
+[[package]]
+name = "tairix-test-kernel-arch-boot-vertical"
+version = "0.0.0"
+dependencies = [
  "tairix-arch-api",
- "tairix-arch-riscv64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-finisher",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
  "tairix-kalloc",
+ "tairix-kernel-core",
  "tairix-log",
+ "tairix-test-kernel-arch-boot-wire",
  "tairix-test-kheap-growth",
- "tairix-test-riscv64-boot",
 ]
 
 [[package]]
@@ -7246,13 +7269,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tairix-test-kernel-arch-boot-wire"
+version = "0.0.0"
+
+[[package]]
 name = "tairix-test-kernel-exception-qemu-x86_64"
 version = "0.0.0"
 dependencies = [
  "tairix-arch-api",
  "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kernel",
+ "tairix-itest-port-kernel",
+ "tairix-kernel-core",
  "tairix-log",
 ]
 
@@ -7273,8 +7303,10 @@ dependencies = [
  "tairix-arch-aarch64",
  "tairix-itest-finisher",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
  "tairix-kalloc",
  "tairix-kernel",
+ "tairix-kernel-core",
  "tairix-kernel-mem",
  "tairix-log",
 ]
@@ -7283,42 +7315,27 @@ dependencies = [
 name = "tairix-test-kthread-switch-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-core",
- "tairix-kernel-sched-eevdf",
- "tairix-log",
+ "tairix-itest-user-chassis",
+ "tairix-test-sched-vertical",
 ]
 
 [[package]]
 name = "tairix-test-kthread-switch-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-core",
- "tairix-kernel-sched-eevdf",
- "tairix-log",
+ "tairix-itest-user-chassis",
+ "tairix-test-sched-vertical",
 ]
 
 [[package]]
 name = "tairix-test-kthread-switch-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-api",
- "tairix-arch-x86_64",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-core",
- "tairix-kernel-sched-eevdf",
+ "tairix-itest-user-chassis",
+ "tairix-test-sched-vertical",
 ]
 
 [[package]]
@@ -7327,58 +7344,36 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
+ "tairix-digits",
  "tairix-rt",
+ "tairix-test-mem-wire",
 ]
 
 [[package]]
 name = "tairix-test-mem-map-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-syscall",
- "tairix-log",
+ "tairix-itest-user-chassis",
+ "tairix-test-mem-vertical",
 ]
 
 [[package]]
 name = "tairix-test-mem-map-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-syscall",
- "tairix-log",
+ "tairix-itest-user-chassis",
+ "tairix-test-mem-vertical",
 ]
 
 [[package]]
 name = "tairix-test-mem-map-qemu-x86_64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-x86_64",
  "tairix-itest-harness",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-syscall",
- "tairix-log",
+ "tairix-itest-user-chassis",
+ "tairix-test-mem-vertical",
 ]
 
 [[package]]
@@ -7387,68 +7382,80 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
+ "tairix-digits",
  "tairix-rt",
+ "tairix-test-mem-pin-wire",
+ "tairix-test-program-support",
 ]
 
 [[package]]
 name = "tairix-test-mem-pin-migration-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-caps",
- "tairix-fdt",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-api",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
- "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-itest-user-chassis",
+ "tairix-test-mem-pin-vertical",
 ]
 
 [[package]]
 name = "tairix-test-mem-pin-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-mem-pin-vertical",
+]
+
+[[package]]
+name = "tairix-test-mem-pin-vertical"
+version = "0.0.0"
+dependencies = [
  "tairix-abi",
  "tairix-arch-aarch64",
  "tairix-arch-api",
  "tairix-caps",
- "tairix-fdt",
- "tairix-itest-finisher",
+ "tairix-digits",
  "tairix-itest-harness",
- "tairix-kalloc",
+ "tairix-itest-port-kernel",
+ "tairix-itest-user-chassis",
  "tairix-kernel",
  "tairix-kernel-core",
  "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
  "tairix-kernel-sched-api",
  "tairix-kernel-sched-eevdf",
  "tairix-kernel-sec",
  "tairix-kernel-syscall",
  "tairix-log",
  "tairix-sync",
+ "tairix-test-mem-pin-wire",
 ]
 
 [[package]]
-name = "tairix-test-memory-isolation"
+name = "tairix-test-mem-pin-wire"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-api",
- "tairix-arch-x86_64",
- "tairix-itest-harness",
- "tairix-kalloc",
+ "tairix-test-roles",
 ]
+
+[[package]]
+name = "tairix-test-mem-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-digits",
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-itest-witness",
+ "tairix-kernel",
+ "tairix-kernel-core",
+ "tairix-kernel-syscall",
+ "tairix-log",
+ "tairix-test-mem-wire",
+]
+
+[[package]]
+name = "tairix-test-mem-wire"
+version = "0.0.0"
 
 [[package]]
 name = "tairix-test-memory-isolation-qemu-aarch64"
@@ -7456,10 +7463,9 @@ version = "0.0.0"
 dependencies = [
  "tairix-arch-aarch64",
  "tairix-arch-api",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-log",
+ "tairix-itest-port-kernel",
+ "tairix-test-isolation-vertical",
 ]
 
 [[package]]
@@ -7468,10 +7474,20 @@ version = "0.0.0"
 dependencies = [
  "tairix-arch-api",
  "tairix-arch-riscv64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-log",
+ "tairix-itest-port-kernel",
+ "tairix-test-isolation-vertical",
+]
+
+[[package]]
+name = "tairix-test-memory-isolation-qemu-x86_64"
+version = "0.0.0"
+dependencies = [
+ "tairix-arch-api",
+ "tairix-arch-x86_64",
+ "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+ "tairix-test-isolation-vertical",
 ]
 
 [[package]]
@@ -7488,12 +7504,9 @@ dependencies = [
 name = "tairix-test-memsoak-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
  "tairix-test-memsoak",
 ]
 
@@ -7503,12 +7516,10 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-appload",
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-desktop-witness",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-log",
  "tairix-test-appbar-qemu-aarch64",
 ]
@@ -7519,29 +7530,48 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
+ "tairix-drvrt",
  "tairix-rt",
+ "tairix-test-mmio-wire",
 ]
 
 [[package]]
 name = "tairix-test-mmio-map-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
+ "tairix-itest-user-chassis",
+ "tairix-test-mmio-vertical",
+]
+
+[[package]]
+name = "tairix-test-mmio-map-qemu-riscv64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-mmio-vertical",
+]
+
+[[package]]
+name = "tairix-test-mmio-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-caps",
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
  "tairix-kernel",
  "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
  "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
- "tairix-util",
+ "tairix-test-mmio-wire",
+]
+
+[[package]]
+name = "tairix-test-mmio-wire"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
 ]
 
 [[package]]
@@ -7550,14 +7580,14 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-arch-aarch64",
- "tairix-arch-api",
  "tairix-fdt",
- "tairix-itest-finisher",
  "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
+ "tairix-itest-heap-frames",
+ "tairix-itest-port-kernel",
+ "tairix-kernel-mem",
  "tairix-log",
- "tairix-pci",
+ "tairix-test-msi-vertical",
 ]
 
 [[package]]
@@ -7567,14 +7597,29 @@ dependencies = [
  "tairix-abi",
  "tairix-arch-api",
  "tairix-arch-riscv64",
+ "tairix-itest-harness",
+ "tairix-itest-heap-frames",
+ "tairix-itest-port-kernel",
+ "tairix-kernel-iommu-api",
+ "tairix-kernel-iommu-riscv",
+ "tairix-kernel-mem",
+ "tairix-log",
+ "tairix-test-msi-vertical",
+]
+
+[[package]]
+name = "tairix-test-msi-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
  "tairix-fdt",
  "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-iommu-api",
- "tairix-kernel-iommu-riscv",
+ "tairix-itest-port-kernel",
+ "tairix-itest-witness",
  "tairix-log",
  "tairix-pci",
+ "tairix-sync",
 ]
 
 [[package]]
@@ -7583,14 +7628,11 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-appload",
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-desktop-witness",
  "tairix-itest-finisher",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-syscall",
  "tairix-log",
 ]
 
@@ -7598,151 +7640,108 @@ dependencies = [
 name = "tairix-test-netstack-autoload-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
 ]
 
 [[package]]
 name = "tairix-test-netstack-autoload-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
 ]
 
 [[package]]
 name = "tairix-test-netstack-autoload-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kernel",
- "tairix-log",
 ]
 
 [[package]]
 name = "tairix-test-netstack-bond-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
- "tairix-netstack",
+ "tairix-test-netstack-vertical",
 ]
 
 [[package]]
 name = "tairix-test-netstack-bond-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
- "tairix-netstack",
+ "tairix-test-netstack-vertical",
 ]
 
 [[package]]
 name = "tairix-test-netstack-bond-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kernel",
- "tairix-log",
- "tairix-netstack",
+ "tairix-test-netstack-vertical",
 ]
 
 [[package]]
 name = "tairix-test-netstack-dhcp-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
 ]
 
 [[package]]
 name = "tairix-test-netstack-dhcp-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
 ]
 
 [[package]]
 name = "tairix-test-netstack-dhcp-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kernel",
- "tairix-log",
 ]
 
 [[package]]
 name = "tairix-test-netstack-dhcp6-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
 ]
 
 [[package]]
 name = "tairix-test-netstack-dhcp6-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
 ]
 
 [[package]]
 name = "tairix-test-netstack-dhcp6-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kernel",
- "tairix-log",
 ]
 
 [[package]]
 name = "tairix-test-netstack-ecn-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
  "tairix-test-tcpecho",
 ]
 
@@ -7750,24 +7749,18 @@ dependencies = [
 name = "tairix-test-netstack-icmp-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
 ]
 
 [[package]]
 name = "tairix-test-netstack-listener-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
  "tairix-test-tcpserve",
 ]
 
@@ -7775,46 +7768,33 @@ dependencies = [
 name = "tairix-test-netstack-static-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
 ]
 
 [[package]]
 name = "tairix-test-netstack-static-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
 ]
 
 [[package]]
 name = "tairix-test-netstack-static-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kernel",
- "tairix-log",
 ]
 
 [[package]]
 name = "tairix-test-netstack-stream-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
  "tairix-test-tcpecho",
 ]
 
@@ -7822,12 +7802,9 @@ dependencies = [
 name = "tairix-test-netstack-synflood-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
  "tairix-test-tcpserve",
 ]
 
@@ -7835,12 +7812,18 @@ dependencies = [
 name = "tairix-test-netstack-telnet-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
+]
+
+[[package]]
+name = "tairix-test-netstack-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-boot-chassis",
  "tairix-log",
+ "tairix-netstack",
 ]
 
 [[package]]
@@ -7859,14 +7842,11 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-appload",
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-desktop-witness",
  "tairix-itest-finisher",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-syscall",
  "tairix-log",
 ]
 
@@ -7884,12 +7864,9 @@ dependencies = [
 name = "tairix-test-optical-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
  "tairix-test-optical",
 ]
 
@@ -7912,12 +7889,9 @@ dependencies = [
 name = "tairix-test-pcemu-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
  "tairix-test-pcemu",
 ]
 
@@ -7925,12 +7899,9 @@ dependencies = [
 name = "tairix-test-pcemu-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
  "tairix-test-pcemu",
 ]
 
@@ -7938,11 +7909,9 @@ dependencies = [
 name = "tairix-test-pcemu-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kernel",
- "tairix-log",
  "tairix-test-pcemu",
 ]
 
@@ -7952,11 +7921,11 @@ version = "0.0.0"
 dependencies = [
  "tairix-arch-aarch64",
  "tairix-arch-api",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
  "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
+ "tairix-test-board-wire",
+ "tairix-test-physmap-vertical",
 ]
 
 [[package]]
@@ -7965,10 +7934,10 @@ version = "0.0.0"
 dependencies = [
  "tairix-arch-api",
  "tairix-arch-riscv64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
  "tairix-kernel",
- "tairix-log",
+ "tairix-test-physmap-vertical",
 ]
 
 [[package]]
@@ -7977,8 +7946,21 @@ version = "0.0.0"
 dependencies = [
  "tairix-arch-api",
  "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-kernel",
+ "tairix-test-physmap-vertical",
+]
+
+[[package]]
+name = "tairix-test-physmap-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-boot-chassis",
+ "tairix-itest-finisher",
+ "tairix-itest-witness",
+ "tairix-kernel",
+ "tairix-kernel-core",
  "tairix-log",
 ]
 
@@ -7986,12 +7968,9 @@ dependencies = [
 name = "tairix-test-pipeline-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
 ]
 
 [[package]]
@@ -7999,8 +7978,6 @@ name = "tairix-test-pointer-button-virtio-mmio-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-crypto",
- "tairix-drv-input-virtio-input",
  "tairix-itest-harness",
  "tairix-test-virtio-qemu-support",
 ]
@@ -8018,92 +7995,53 @@ dependencies = [
 ]
 
 [[package]]
-name = "tairix-test-preempt-el0-qemu-aarch64"
-version = "0.0.0"
-dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
- "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-syscall",
- "tairix-log",
-]
-
-[[package]]
-name = "tairix-test-preempt-el0-qemu-riscv64"
-version = "0.0.0"
-dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
- "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-syscall",
- "tairix-log",
-]
-
-[[package]]
-name = "tairix-test-preempt-el0-qemu-x86-64"
-version = "0.0.0"
-dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-x86_64",
- "tairix-itest-harness",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-syscall",
- "tairix-log",
-]
-
-[[package]]
 name = "tairix-test-preempt-inkernel-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
  "tairix-arch-aarch64",
  "tairix-arch-api",
- "tairix-fdt",
  "tairix-itest-finisher",
  "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
+ "tairix-itest-port-kernel",
  "tairix-kernel-core",
  "tairix-kernel-sched-eevdf",
- "tairix-log",
+ "tairix-sync",
 ]
 
 [[package]]
 name = "tairix-test-preempt-wake-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-syscall",
- "tairix-log",
+ "tairix-itest-user-chassis",
+ "tairix-test-sched-vertical",
+]
+
+[[package]]
+name = "tairix-test-preempt-wake-qemu-riscv64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-sched-vertical",
+]
+
+[[package]]
+name = "tairix-test-preempt-wake-qemu-x86-64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-sched-vertical",
+]
+
+[[package]]
+name = "tairix-test-program-support"
+version = "0.0.0"
+dependencies = [
+ "tairix-buildcfg",
+ "tairix-rt",
 ]
 
 [[package]]
@@ -8111,42 +8049,32 @@ name = "tairix-test-ps2-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
+ "tairix-arch-api",
  "tairix-arch-x86_64",
  "tairix-caps",
- "tairix-crypto",
  "tairix-drv-input-ps2",
- "tairix-drvhost",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-driver-gate",
+ "tairix-itest-finisher",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
  "tairix-kernel",
+ "tairix-kernel-core",
  "tairix-kernel-irq",
  "tairix-kernel-sec",
  "tairix-log",
+ "tairix-sync",
 ]
 
 [[package]]
 name = "tairix-test-raster-kernels-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
  "tairix-cpuops",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-log",
+ "tairix-itest-port-kernel",
  "tairix-raster",
-]
-
-[[package]]
-name = "tairix-test-riscv64-boot"
-version = "0.0.0"
-dependencies = [
- "tairix-arch-riscv64",
- "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-mem",
- "tairix-log",
- "tairix-sync",
+ "tairix-test-determinism-vertical",
 ]
 
 [[package]]
@@ -8158,12 +8086,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tairix-test-roles"
+version = "0.0.0"
+
+[[package]]
 name = "tairix-test-root-grow-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
+ "tairix-itest-witness",
  "tairix-kernel",
  "tairix-log",
 ]
@@ -8172,21 +8105,18 @@ dependencies = [
 name = "tairix-test-root-unlock-admission-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
+ "tairix-test-unlock-vertical",
 ]
 
 [[package]]
 name = "tairix-test-root-unlock-admission-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kernel",
- "tairix-log",
+ "tairix-test-unlock-vertical",
 ]
 
 [[package]]
@@ -8194,8 +8124,6 @@ name = "tairix-test-root-unlock-login-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-crypto",
- "tairix-drv-storage-virtio-blk",
  "tairix-itest-harness",
  "tairix-test-virtio-qemu-support",
 ]
@@ -8205,8 +8133,6 @@ name = "tairix-test-root-unlock-login-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-crypto",
- "tairix-drv-storage-virtio-blk",
  "tairix-itest-harness",
  "tairix-test-virtio-qemu-support",
 ]
@@ -8222,74 +8148,54 @@ dependencies = [
 name = "tairix-test-rtc-goldfish-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
- "tairix-test-rtc-fixture",
- "tairix-timesync",
+ "tairix-test-timesync-vertical",
 ]
 
 [[package]]
 name = "tairix-test-rtc-mc146818-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kernel",
- "tairix-log",
- "tairix-test-rtc-fixture",
- "tairix-timesync",
+ "tairix-test-timesync-vertical",
 ]
 
 [[package]]
 name = "tairix-test-rtc-pl031-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
- "tairix-test-rtc-fixture",
- "tairix-timesync",
+ "tairix-test-timesync-vertical",
 ]
 
 [[package]]
 name = "tairix-test-rules-determinism-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-log",
- "tairix-wintersun-rules",
+ "tairix-itest-port-kernel",
+ "tairix-test-determinism-vertical",
 ]
 
 [[package]]
 name = "tairix-test-rules-determinism-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-log",
- "tairix-wintersun-rules",
+ "tairix-itest-port-kernel",
+ "tairix-test-determinism-vertical",
 ]
 
 [[package]]
 name = "tairix-test-rules-determinism-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-wintersun-rules",
+ "tairix-itest-port-kernel",
+ "tairix-test-determinism-vertical",
 ]
 
 [[package]]
@@ -8310,32 +8216,42 @@ dependencies = [
  "tairix-log",
  "tairix-rt",
  "tairix-sandbox",
+ "tairix-test-sandbox-wire",
 ]
 
 [[package]]
 name = "tairix-test-sandbox-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-caps",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
+ "tairix-itest-user-chassis",
+ "tairix-test-sandbox-vertical",
+]
+
+[[package]]
+name = "tairix-test-sandbox-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
  "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-api",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
  "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-test-sandbox-wire",
+]
+
+[[package]]
+name = "tairix-test-sandbox-wire"
+version = "0.0.0"
+
+[[package]]
+name = "tairix-test-sched"
+version = "0.0.0"
+dependencies = [
+ "tairix-buildcfg",
+ "tairix-rt",
+ "tairix-test-program-support",
+ "tairix-test-sched-wire",
 ]
 
 [[package]]
@@ -8344,13 +8260,10 @@ version = "0.0.0"
 dependencies = [
  "tairix-arch-aarch64",
  "tairix-arch-api",
- "tairix-fdt",
- "tairix-itest-finisher",
  "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-sched-mlfq",
- "tairix-log",
+ "tairix-itest-port-kernel",
+ "tairix-test-sched-drive-vertical",
 ]
 
 [[package]]
@@ -8359,11 +8272,73 @@ version = "0.0.0"
 dependencies = [
  "tairix-arch-api",
  "tairix-arch-riscv64",
+ "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+ "tairix-test-sched-drive-vertical",
+]
+
+[[package]]
+name = "tairix-test-sched-drive-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-arch-api",
  "tairix-itest-finisher",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
  "tairix-kalloc",
  "tairix-kernel-sched-mlfq",
- "tairix-log",
+ "tairix-sync",
+]
+
+[[package]]
+name = "tairix-test-sched-qemu-aarch64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-sched-vertical",
+]
+
+[[package]]
+name = "tairix-test-sched-qemu-riscv64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-sched-vertical",
+]
+
+[[package]]
+name = "tairix-test-sched-qemu-x86-64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-sched-vertical",
+]
+
+[[package]]
+name = "tairix-test-sched-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-arch-api",
+ "tairix-arch-x86_64",
+ "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+ "tairix-itest-user-chassis",
+ "tairix-kernel-core",
+ "tairix-kernel-sched-api",
+ "tairix-kernel-syscall",
+ "tairix-sync",
+ "tairix-test-sched-wire",
+]
+
+[[package]]
+name = "tairix-test-sched-wire"
+version = "0.0.0"
+dependencies = [
+ "tairix-test-roles",
 ]
 
 [[package]]
@@ -8379,9 +8354,14 @@ version = "0.0.0"
 dependencies = [
  "tairix-arch-api",
  "tairix-arch-x86_64",
+ "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
+ "tairix-itest-port-kernel",
  "tairix-kernel-sched-mlfq",
+ "tairix-log",
+ "tairix-sync",
+ "tairix-test-board-wire",
+ "tairix-test-smp-vertical",
 ]
 
 [[package]]
@@ -8390,13 +8370,11 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-appload",
- "tairix-arch-aarch64",
  "tairix-desktop-session",
+ "tairix-itest-boot-chassis",
  "tairix-itest-finisher",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-log",
  "tairix-wallpaper",
 ]
@@ -8407,45 +8385,49 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
+ "tairix-digits",
  "tairix-rt",
+ "tairix-test-service-ceiling-wire",
 ]
 
 [[package]]
 name = "tairix-test-service-ceiling-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-caps",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
+ "tairix-itest-user-chassis",
+ "tairix-test-service-ceiling-vertical",
+]
+
+[[package]]
+name = "tairix-test-service-ceiling-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-digits",
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
  "tairix-kernel",
  "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-api",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
  "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-test-service-ceiling-wire",
  "tairix-users",
+]
+
+[[package]]
+name = "tairix-test-service-ceiling-wire"
+version = "0.0.0"
+dependencies = [
+ "tairix-test-roles",
 ]
 
 [[package]]
 name = "tairix-test-servicectl-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
  "tairix-init",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-log",
 ]
 
@@ -8454,13 +8436,10 @@ name = "tairix-test-session-ceiling-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-log",
- "tairix-util",
 ]
 
 [[package]]
@@ -8469,13 +8448,11 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-appload",
- "tairix-arch-aarch64",
  "tairix-confd",
+ "tairix-itest-boot-chassis",
  "tairix-itest-desktop-witness",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-kernel-core",
  "tairix-log",
  "tairix-wallpaper",
@@ -8500,244 +8477,129 @@ dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
  "tairix-rt",
+ "tairix-test-signal-wire",
 ]
 
 [[package]]
 name = "tairix-test-signal-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
+ "tairix-itest-user-chassis",
+ "tairix-test-signal-vertical",
+]
+
+[[package]]
+name = "tairix-test-signal-qemu-riscv64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-signal-vertical",
+]
+
+[[package]]
+name = "tairix-test-signal-qemu-x86-64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-signal-vertical",
+]
+
+[[package]]
+name = "tairix-test-signal-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
  "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
+ "tairix-kernel-sched-api",
  "tairix-kernel-sec",
  "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-test-signal-wire",
+ "tairix-tty",
 ]
 
 [[package]]
-name = "tairix-test-spawn-el0-resume-qemu-riscv64"
+name = "tairix-test-signal-wire"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
- "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-syscall",
- "tairix-log",
+ "tairix-test-roles",
 ]
 
 [[package]]
-name = "tairix-test-spawn-el0-resume-qemu-x86-64"
-version = "0.0.0"
-dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-x86_64",
- "tairix-itest-harness",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-syscall",
- "tairix-log",
-]
-
-[[package]]
-name = "tairix-test-spawn-el0-timeshare-qemu-aarch64"
+name = "tairix-test-smp-vertical"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-arch-aarch64",
  "tairix-arch-api",
+ "tairix-arch-riscv64",
+ "tairix-arch-x86_64",
  "tairix-fdt",
  "tairix-itest-finisher",
  "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-syscall",
+ "tairix-itest-port-kernel",
  "tairix-log",
-]
-
-[[package]]
-name = "tairix-test-spawn-el0-timeshare-qemu-riscv64"
-version = "0.0.0"
-dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
- "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-syscall",
- "tairix-log",
-]
-
-[[package]]
-name = "tairix-test-spawn-el0-timeshare-qemu-x86-64"
-version = "0.0.0"
-dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-x86_64",
- "tairix-itest-harness",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-syscall",
- "tairix-log",
+ "tairix-sync",
+ "tairix-test-board-wire",
 ]
 
 [[package]]
 name = "tairix-test-spawn-init-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
+ "tairix-test-spawn-init-vertical",
 ]
 
 [[package]]
 name = "tairix-test-spawn-init-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
+ "tairix-test-spawn-init-vertical",
 ]
 
 [[package]]
 name = "tairix-test-spawn-init-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
+ "tairix-test-spawn-init-vertical",
+]
+
+[[package]]
+name = "tairix-test-spawn-init-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-boot-chassis",
  "tairix-itest-witness",
- "tairix-kernel",
- "tairix-log",
-]
-
-[[package]]
-name = "tairix-test-spawn-program-qemu-aarch64"
-version = "0.0.0"
-dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-itest-finisher",
- "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-syscall",
  "tairix-log",
-]
-
-[[package]]
-name = "tairix-test-spawn-program-qemu-riscv64"
-version = "0.0.0"
-dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
- "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-syscall",
- "tairix-log",
-]
-
-[[package]]
-name = "tairix-test-spawn-program-qemu-x86_64"
-version = "0.0.0"
-dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-x86_64",
- "tairix-itest-harness",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-syscall",
- "tairix-log",
-]
-
-[[package]]
-name = "tairix-test-spawn-session-program"
-version = "0.0.0"
-dependencies = [
- "tairix-buildcfg",
- "tairix-rt",
 ]
 
 [[package]]
 name = "tairix-test-spawn-session-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
  "tairix-test-spawn-supervision",
-]
-
-[[package]]
-name = "tairix-test-spawn-session-qemu-riscv64"
-version = "0.0.0"
-dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
- "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-syscall",
- "tairix-log",
 ]
 
 [[package]]
 name = "tairix-test-spawn-session-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kernel",
- "tairix-log",
  "tairix-test-spawn-supervision",
 ]
 
@@ -8745,6 +8607,7 @@ dependencies = [
 name = "tairix-test-spawn-supervision"
 version = "0.0.0"
 dependencies = [
+ "tairix-itest-boot-chassis",
  "tairix-kernel-core",
  "tairix-kernel-sec",
  "tairix-kernel-syscall",
@@ -8757,79 +8620,58 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
+ "tairix-digits",
  "tairix-rt",
+ "tairix-test-program-support",
+ "tairix-test-stack-grow-wire",
 ]
 
 [[package]]
 name = "tairix-test-stack-grow-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-caps",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-api",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
- "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-itest-user-chassis",
+ "tairix-test-stack-grow-vertical",
 ]
 
 [[package]]
 name = "tairix-test-stack-grow-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-caps",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-api",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
- "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-itest-user-chassis",
+ "tairix-test-stack-grow-vertical",
 ]
 
 [[package]]
 name = "tairix-test-stack-grow-qemu-x86_64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-x86_64",
- "tairix-caps",
  "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-stack-grow-vertical",
+]
+
+[[package]]
+name = "tairix-test-stack-grow-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-digits",
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
  "tairix-kernel",
  "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-api",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
  "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-test-stack-grow-wire",
+]
+
+[[package]]
+name = "tairix-test-stack-grow-wire"
+version = "0.0.0"
+dependencies = [
+ "tairix-test-roles",
 ]
 
 [[package]]
@@ -8838,16 +8680,9 @@ version = "0.0.0"
 dependencies = [
  "tairix-arch-aarch64",
  "tairix-arch-api",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-log",
+ "tairix-test-stack-overrun-vertical",
 ]
 
 [[package]]
@@ -8856,13 +8691,9 @@ version = "0.0.0"
 dependencies = [
  "tairix-arch-api",
  "tairix-arch-riscv64",
- "tairix-itest-finisher",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-log",
+ "tairix-test-stack-overrun-vertical",
 ]
 
 [[package]]
@@ -8871,11 +8702,25 @@ version = "0.0.0"
 dependencies = [
  "tairix-arch-api",
  "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kernel",
+ "tairix-test-stack-overrun-vertical",
+]
+
+[[package]]
+name = "tairix-test-stack-overrun-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-arch-api",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-finisher",
+ "tairix-itest-harness",
+ "tairix-itest-port-kernel",
  "tairix-kernel-core",
  "tairix-kernel-sched-eevdf",
  "tairix-log",
+ "tairix-sync",
 ]
 
 [[package]]
@@ -8891,11 +8736,10 @@ dependencies = [
 name = "tairix-test-stalltrace-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-finisher",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
  "tairix-kernel",
  "tairix-kernel-core",
  "tairix-log",
@@ -8906,11 +8750,9 @@ dependencies = [
 name = "tairix-test-stress-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-log",
 ]
 
@@ -8918,58 +8760,56 @@ dependencies = [
 name = "tairix-test-supervisor-esc-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
+ "tairix-test-unlock-vertical",
 ]
 
 [[package]]
 name = "tairix-test-supervisor-esc-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kernel",
- "tairix-log",
+ "tairix-test-unlock-vertical",
 ]
 
 [[package]]
 name = "tairix-test-supervisor-memtest-takeover-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
- "tairix-itest-finisher",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
- "tairix-supervisor",
+ "tairix-test-kernel-arch-boot-wire",
+ "tairix-test-supervisor-vertical",
 ]
 
 [[package]]
 name = "tairix-test-supervisor-memtest-takeover-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-core",
- "tairix-log",
- "tairix-supervisor",
- "tairix-test-riscv64-boot",
+ "tairix-test-supervisor-vertical",
 ]
 
 [[package]]
 name = "tairix-test-supervisor-memtest-takeover-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kernel",
+ "tairix-test-supervisor-vertical",
+]
+
+[[package]]
+name = "tairix-test-supervisor-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-boot-chassis",
+ "tairix-itest-finisher",
+ "tairix-itest-harness",
+ "tairix-itest-port-kernel",
  "tairix-kernel-core",
  "tairix-log",
  "tairix-supervisor",
@@ -8992,12 +8832,10 @@ dependencies = [
 name = "tairix-test-svgtext-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-finisher",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-log",
  "tairix-test-svgtext",
 ]
@@ -9009,6 +8847,8 @@ dependencies = [
  "tairix-abi",
  "tairix-arch-x86_64",
  "tairix-caps",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-finisher",
  "tairix-itest-harness",
  "tairix-itest-witness",
  "tairix-kernel",
@@ -9023,16 +8863,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "tairix-test-syscall-regs"
+version = "0.0.0"
+dependencies = [
+ "tairix-buildcfg",
+ "tairix-rt",
+ "tairix-test-syscall-regs-wire",
+]
+
+[[package]]
+name = "tairix-test-syscall-regs-qemu-aarch64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-syscall-regs-vertical",
+]
+
+[[package]]
+name = "tairix-test-syscall-regs-qemu-riscv64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-syscall-regs-vertical",
+]
+
+[[package]]
 name = "tairix-test-syscall-regs-qemu-x86_64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-x86_64",
  "tairix-itest-harness",
- "tairix-kernel",
- "tairix-log",
+ "tairix-itest-user-chassis",
+ "tairix-test-syscall-regs-vertical",
 ]
+
+[[package]]
+name = "tairix-test-syscall-regs-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-kernel-core",
+ "tairix-kernel-syscall",
+ "tairix-test-syscall-regs-wire",
+]
+
+[[package]]
+name = "tairix-test-syscall-regs-wire"
+version = "0.0.0"
 
 [[package]]
 name = "tairix-test-syscall-resume-program"
@@ -9040,38 +8919,60 @@ version = "0.0.0"
 dependencies = [
  "tairix-buildcfg",
  "tairix-rt",
+ "tairix-test-syscall-resume-wire",
 ]
 
 [[package]]
 name = "tairix-test-syscall-resume-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-syscall",
- "tairix-log",
+ "tairix-itest-user-chassis",
+ "tairix-test-syscall-resume-vertical",
 ]
+
+[[package]]
+name = "tairix-test-syscall-resume-qemu-riscv64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-syscall-resume-vertical",
+]
+
+[[package]]
+name = "tairix-test-syscall-resume-qemu-x86-64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-syscall-resume-vertical",
+]
+
+[[package]]
+name = "tairix-test-syscall-resume-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-kernel-core",
+ "tairix-kernel-sched-api",
+ "tairix-kernel-syscall",
+ "tairix-test-syscall-resume-wire",
+]
+
+[[package]]
+name = "tairix-test-syscall-resume-wire"
+version = "0.0.0"
 
 [[package]]
 name = "tairix-test-sysmon-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
 ]
 
 [[package]]
@@ -9102,120 +9003,80 @@ dependencies = [
  "tairix-buildcfg",
  "tairix-parallel",
  "tairix-rt",
+ "tairix-test-threads-wire",
 ]
 
 [[package]]
 name = "tairix-test-threads-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-caps",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-api",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
- "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-itest-user-chassis",
+ "tairix-test-threads-vertical",
 ]
 
 [[package]]
 name = "tairix-test-threads-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-caps",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-api",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
- "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-itest-user-chassis",
+ "tairix-test-threads-vertical",
 ]
 
 [[package]]
 name = "tairix-test-threads-qemu-x86_64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-x86_64",
- "tairix-caps",
  "tairix-itest-harness",
- "tairix-kernel",
+ "tairix-itest-user-chassis",
+ "tairix-test-threads-vertical",
+]
+
+[[package]]
+name = "tairix-test-threads-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
  "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-api",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
  "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-test-threads-wire",
+]
+
+[[package]]
+name = "tairix-test-threads-wire"
+version = "0.0.0"
+dependencies = [
+ "tairix-test-roles",
 ]
 
 [[package]]
 name = "tairix-test-timed-dhcp-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
- "tairix-test-netstack-wire",
- "tairix-timesync",
+ "tairix-test-timesync-vertical",
 ]
 
 [[package]]
 name = "tairix-test-timed-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
- "tairix-test-netstack-wire",
- "tairix-timesync",
+ "tairix-test-timesync-vertical",
 ]
 
 [[package]]
 name = "tairix-test-timed-switch-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-log",
- "tairix-test-netstack-wire",
- "tairix-timesync",
+ "tairix-test-timesync-vertical",
 ]
 
 [[package]]
@@ -9224,10 +9085,10 @@ version = "0.0.0"
 dependencies = [
  "tairix-arch-aarch64",
  "tairix-arch-api",
- "tairix-itest-finisher",
  "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-log",
+ "tairix-itest-port-kernel",
+ "tairix-test-timer-vertical",
 ]
 
 [[package]]
@@ -9237,7 +9098,31 @@ dependencies = [
  "tairix-arch-api",
  "tairix-arch-riscv64",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+ "tairix-test-timer-vertical",
+]
+
+[[package]]
+name = "tairix-test-timer-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-arch-api",
+ "tairix-itest-finisher",
+ "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+ "tairix-sync",
+]
+
+[[package]]
+name = "tairix-test-timesync-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-boot-chassis",
+ "tairix-itest-witness",
  "tairix-log",
+ "tairix-test-netstack-wire",
+ "tairix-test-rtc-fixture",
+ "tairix-timesync",
 ]
 
 [[package]]
@@ -9246,11 +9131,9 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-appload",
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-kernel-core",
  "tairix-log",
  "tairix-test-appbar-qemu-aarch64",
@@ -9260,15 +9143,9 @@ dependencies = [
 name = "tairix-test-tp-isolation-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-syscall",
- "tairix-log",
+ "tairix-itest-user-chassis",
+ "tairix-test-tp-vertical",
 ]
 
 [[package]]
@@ -9277,7 +9154,25 @@ version = "0.0.0"
 dependencies = [
  "tairix-buildcfg",
  "tairix-rt",
+ "tairix-test-tp-wire",
 ]
+
+[[package]]
+name = "tairix-test-tp-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-arch-riscv64",
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-kernel-core",
+ "tairix-kernel-syscall",
+ "tairix-test-tp-wire",
+]
+
+[[package]]
+name = "tairix-test-tp-wire"
+version = "0.0.0"
 
 [[package]]
 name = "tairix-test-twins"
@@ -9297,12 +9192,9 @@ dependencies = [
 name = "tairix-test-twins-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-log",
  "tairix-test-twins",
 ]
 
@@ -9311,32 +9203,45 @@ name = "tairix-test-uaccess-fault-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
  "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-itest-finisher",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-log",
+ "tairix-test-uaccess-vertical",
 ]
 
 [[package]]
 name = "tairix-test-uaccess-fault-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-api",
  "tairix-arch-riscv64",
- "tairix-itest-finisher",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-log",
+ "tairix-test-uaccess-vertical",
 ]
 
 [[package]]
 name = "tairix-test-uaccess-fault-qemu-x86_64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-api",
  "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
+ "tairix-test-uaccess-vertical",
+]
+
+[[package]]
+name = "tairix-test-uaccess-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-arch-api",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-finisher",
+ "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+ "tairix-itest-witness",
  "tairix-kernel",
+ "tairix-kernel-core",
  "tairix-log",
+ "tairix-sync",
 ]
 
 [[package]]
@@ -9344,9 +9249,17 @@ name = "tairix-test-uart-console-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
  "tairix-arch-aarch64",
- "tairix-fdt",
  "tairix-itest-finisher",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+]
+
+[[package]]
+name = "tairix-test-unlock-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-boot-chassis",
+ "tairix-kernel",
  "tairix-log",
 ]
 
@@ -9355,8 +9268,9 @@ name = "tairix-test-user-counters-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
  "tairix-arch-aarch64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+ "tairix-test-counters-vertical",
 ]
 
 [[package]]
@@ -9364,8 +9278,9 @@ name = "tairix-test-user-counters-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
  "tairix-arch-riscv64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+ "tairix-test-counters-vertical",
 ]
 
 [[package]]
@@ -9374,6 +9289,8 @@ version = "0.0.0"
 dependencies = [
  "tairix-arch-x86_64",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
+ "tairix-test-counters-vertical",
 ]
 
 [[package]]
@@ -9381,8 +9298,6 @@ name = "tairix-test-users-db-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-crypto",
- "tairix-drv-storage-virtio-blk",
  "tairix-itest-harness",
  "tairix-test-virtio-qemu-support",
 ]
@@ -9392,8 +9307,6 @@ name = "tairix-test-users-db-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-crypto",
- "tairix-drv-storage-virtio-blk",
  "tairix-itest-harness",
  "tairix-test-virtio-qemu-support",
 ]
@@ -9403,13 +9316,10 @@ name = "tairix-test-value-pipe-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-log",
- "tairix-util",
 ]
 
 [[package]]
@@ -9436,18 +9346,15 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-arch-x86_64",
- "tairix-caps",
- "tairix-crypto",
  "tairix-display",
  "tairix-drv-display-vesa",
- "tairix-drvhost",
  "tairix-fwcfg",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-driver-gate",
  "tairix-itest-harness",
  "tairix-kernel",
  "tairix-kernel-mem",
- "tairix-kernel-sec",
- "tairix-kernel-virtio",
- "tairix-log",
+ "tairix-test-framebuffer-display-vertical",
 ]
 
 [[package]]
@@ -9455,8 +9362,6 @@ name = "tairix-test-virtio-blk-mmio-aarch64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-crypto",
- "tairix-drv-storage-virtio-blk",
  "tairix-itest-harness",
  "tairix-test-virtio-qemu-support",
 ]
@@ -9466,8 +9371,6 @@ name = "tairix-test-virtio-blk-mmio-riscv64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-crypto",
- "tairix-drv-storage-virtio-blk",
  "tairix-itest-harness",
  "tairix-test-virtio-qemu-support",
 ]
@@ -9477,9 +9380,6 @@ name = "tairix-test-virtio-blk-pci-x86-64"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-crypto",
- "tairix-drv-storage-virtio-blk",
- "tairix-drvhost",
  "tairix-itest-harness",
  "tairix-test-virtio-qemu-support",
 ]
@@ -9488,38 +9388,28 @@ dependencies = [
 name = "tairix-test-virtio-gpu-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-appload",
- "tairix-arch-riscv64",
- "tairix-display",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-ipc",
- "tairix-log",
+ "tairix-test-display-vertical",
 ]
 
 [[package]]
 name = "tairix-test-virtio-gpu-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-appload",
- "tairix-arch-x86_64",
- "tairix-display",
+ "tairix-itest-boot-chassis",
  "tairix-itest-harness",
- "tairix-itest-witness",
- "tairix-kernel",
- "tairix-kernel-ipc",
- "tairix-log",
+ "tairix-test-display-vertical",
 ]
 
 [[package]]
 name = "tairix-test-virtio-gpu-venus-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kernel",
+ "tairix-itest-witness",
  "tairix-kernel-core",
  "tairix-log",
  "tairix-test-venus-check",
@@ -9533,22 +9423,22 @@ dependencies = [
  "tairix-arch-aarch64",
  "tairix-arch-api",
  "tairix-arch-riscv64",
- "tairix-arch-x86_64",
  "tairix-caps",
- "tairix-crypto",
  "tairix-drv-accelerator-virtio-crypto",
  "tairix-drv-bus-mmio",
  "tairix-drv-bus-virtio",
  "tairix-drv-fs-arxfs",
  "tairix-drv-fs-fat32",
+ "tairix-drv-input-virtio-input",
  "tairix-drv-storage-virtio-blk",
  "tairix-drvhost",
  "tairix-fdt",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-driver-gate",
  "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
+ "tairix-itest-port-kernel",
  "tairix-itest-witness",
- "tairix-kalloc",
  "tairix-kernel",
  "tairix-kernel-core",
  "tairix-kernel-irq",
@@ -9556,12 +9446,11 @@ dependencies = [
  "tairix-kernel-sec",
  "tairix-kernel-virtio",
  "tairix-log",
- "tairix-pci",
  "tairix-reclaim",
+ "tairix-sync",
  "tairix-test-arxfs-image",
  "tairix-test-encrypted-root-image",
  "tairix-test-fat32-image",
- "tairix-test-riscv64-boot",
  "tairix-users",
  "tairix-virtio",
  "tairix-virtio-input",
@@ -9574,76 +9463,63 @@ dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
  "tairix-rt",
+ "tairix-test-wait-wire",
 ]
 
 [[package]]
 name = "tairix-test-wait-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-aarch64",
- "tairix-arch-api",
- "tairix-fdt",
- "tairix-itest-finisher",
- "tairix-itest-gic",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
- "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-itest-user-chassis",
+ "tairix-test-wait-vertical",
 ]
 
 [[package]]
 name = "tairix-test-wait-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
- "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-itest-user-chassis",
+ "tairix-test-wait-vertical",
 ]
 
 [[package]]
 name = "tairix-test-wait-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-abi",
- "tairix-arch-api",
- "tairix-arch-x86_64",
  "tairix-itest-harness",
- "tairix-kernel",
+ "tairix-itest-user-chassis",
+ "tairix-test-wait-vertical",
+]
+
+[[package]]
+name = "tairix-test-wait-vertical"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
  "tairix-kernel-core",
- "tairix-kernel-mem",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
  "tairix-kernel-syscall",
- "tairix-log",
- "tairix-sync",
+ "tairix-test-wait-wire",
+]
+
+[[package]]
+name = "tairix-test-wait-wire"
+version = "0.0.0"
+dependencies = [
+ "tairix-test-roles",
 ]
 
 [[package]]
 name = "tairix-test-watchdog-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
  "tairix-init",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-log",
  "tairix-test-watchdog-service",
 ]
@@ -9665,28 +9541,41 @@ dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
  "tairix-rt",
+ "tairix-test-program-support",
+ "tairix-test-wild-fault-wire",
 ]
 
 [[package]]
 name = "tairix-test-wild-fault-qemu-x86_64"
 version = "0.0.0"
 dependencies = [
+ "tairix-itest-harness",
+ "tairix-itest-user-chassis",
+ "tairix-test-wild-fault-vertical",
+]
+
+[[package]]
+name = "tairix-test-wild-fault-vertical"
+version = "0.0.0"
+dependencies = [
  "tairix-abi",
  "tairix-arch-api",
  "tairix-arch-x86_64",
- "tairix-caps",
  "tairix-itest-harness",
- "tairix-kernel",
+ "tairix-itest-port-kernel",
+ "tairix-itest-user-chassis",
+ "tairix-itest-witness",
  "tairix-kernel-core",
- "tairix-kernel-ipc",
- "tairix-kernel-irq",
- "tairix-kernel-mem",
- "tairix-kernel-sched-api",
- "tairix-kernel-sched-eevdf",
- "tairix-kernel-sec",
  "tairix-kernel-syscall",
  "tairix-log",
- "tairix-sync",
+ "tairix-test-wild-fault-wire",
+]
+
+[[package]]
+name = "tairix-test-wild-fault-wire"
+version = "0.0.0"
+dependencies = [
+ "tairix-test-roles",
 ]
 
 [[package]]
@@ -9695,12 +9584,10 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-appload",
- "tairix-arch-aarch64",
+ "tairix-itest-boot-chassis",
  "tairix-itest-desktop-witness",
  "tairix-itest-harness",
  "tairix-itest-witness",
- "tairix-kalloc",
- "tairix-kernel",
  "tairix-log",
 ]
 
@@ -9708,34 +9595,27 @@ dependencies = [
 name = "tairix-test-world-determinism-qemu-aarch64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-aarch64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-log",
- "tairix-wintersun-world",
+ "tairix-itest-port-kernel",
+ "tairix-test-determinism-vertical",
 ]
 
 [[package]]
 name = "tairix-test-world-determinism-qemu-riscv64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-riscv64",
- "tairix-itest-finisher",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-log",
- "tairix-wintersun-world",
+ "tairix-itest-port-kernel",
+ "tairix-test-determinism-vertical",
 ]
 
 [[package]]
 name = "tairix-test-world-determinism-qemu-x86-64"
 version = "0.0.0"
 dependencies = [
- "tairix-arch-x86_64",
  "tairix-itest-harness",
- "tairix-kalloc",
- "tairix-wintersun-world",
+ "tairix-itest-port-kernel",
+ "tairix-test-determinism-vertical",
 ]
 
 [[package]]
@@ -10158,6 +10038,7 @@ dependencies = [
  "tairix-appconf",
  "tairix-audio",
  "tairix-colour",
+ "tairix-digits",
  "tairix-fuzzseed",
  "tairix-geometry",
  "tairix-path",
@@ -10532,12 +10413,14 @@ dependencies = [
  "tairix-test-arxfs-image",
  "tairix-test-audio-wire",
  "tairix-test-autoload-input-qemu-aarch64",
+ "tairix-test-board-wire",
  "tairix-test-cinder-qemu-aarch64",
  "tairix-test-datetime-elevate-qemu-aarch64",
  "tairix-test-desktop-hover-qemu-aarch64",
  "tairix-test-desktop-pressure-qemu-aarch64",
  "tairix-test-encrypted-root-image",
  "tairix-test-fat32-image",
+ "tairix-test-fatal-wire",
  "tairix-test-filepick-qemu-aarch64",
  "tairix-test-filepicks-qemu-aarch64",
  "tairix-test-framestats",
@@ -10545,6 +10428,7 @@ dependencies = [
  "tairix-test-handover-qemu-aarch64",
  "tairix-test-images",
  "tairix-test-iso9660-image",
+ "tairix-test-kernel-arch-boot-wire",
  "tairix-test-memsoak",
  "tairix-test-menu-qemu-aarch64",
  "tairix-test-netmap-qemu-aarch64",

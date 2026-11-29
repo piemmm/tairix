@@ -1,221 +1,111 @@
-//! x86_64 QEMU integration test: a deliberate kernel-mode `#UD` reaches
-//! the fatal-fault report and names its own vector.
-//!
-//! ## Why this exists
-//!
-//! Only vector 14 (`#PF`) had a dedicated entry; every other exception
-//! routed through one vector-agnostic thunk that could say neither which
-//! exception fired nor what error code the CPU pushed, and whose whole
-//! body was a write to QEMU's `isa-debug-exit` port followed by a halt.
-//! On real hardware that write does nothing, so a kernel-mode `#GP`,
-//! `#UD`, `#DF` or machine check parked the machine with no diagnosis at
-//! all (`plans/OPEN-DEFECTS.md` D83). This vertical proves the mechanism
-//! that replaced it, live.
-//!
-//! ## What this test asserts
-//!
-//! 1. The **production** boot pipeline (`tairix_kernel::boot`) installs
-//!    the per-vector exception stubs — the mechanism under test lives on
-//!    the real boot path, not a test-only install.
-//! 2. A deliberate `ud2` executed in kernel mode after
-//!    `AuditEvent::BootCompleted` reaches the installed fault handler
-//!    rather than parking the CPU.
-//! 3. The report *names the vector*: the packed syndrome decodes to
-//!    vector 6 (`#UD`, Intel SDM Vol 3A Table 6-1) with no error code and
-//!    the kernel-mode privilege verdict. This is what distinguishes a
-//!    vector-specific stub from "something faulted": a vector-agnostic
-//!    thunk could not report `6`.
-//! 4. The faulting `rip` is non-zero, so the record points at real code.
-//!
-//! ## How it differs from the production `tairix-kernel` binary
-//!
-//! Only the audit sink is replaced (to hook `BootCompleted`) and the
-//! fatal-fault observer installed ahead of `boot` (to inspect the report
-//! and exit QEMU). The QEMU-exit shortcut lives in this dedicated bin,
-//! never behind a Cargo feature on the kernel (fail closed).
+//! x86_64 QEMU integration test: a deliberate kernel-mode `#UD` reaches the
+//! fatal-fault report and names its own vector.
 
 #![cfg_attr(itest_x86_64, no_std)]
 #![cfg_attr(itest_x86_64, no_main)]
 #![deny(missing_docs)]
 
-// --- Freestanding test bin (`x86_64-tairix-none`) -----------------
-
 #[cfg(itest_x86_64)]
 mod kernel {
-    use core::panic::PanicInfo;
-    use core::sync::atomic::{AtomicU32, Ordering};
-
     use tairix_arch_api::fatal::KernelFault;
-    use tairix_arch_x86_64::{fault, qemu_exit};
-    use tairix_kernel::kalloc::{Arena, HEAP_BYTES};
-    use tairix_kernel::{
-        boot, handle_panic_via_kernel_core, FreeListAllocator, SerialSink, SERIAL_SINK,
-    };
-    use tairix_log::{log, Event, EventId, Field, FieldValue, Level, Sink};
+    use tairix_arch_x86_64::fault;
+    use tairix_itest_boot_chassis::{Level, Stream, Verdict, Witness};
+    use tairix_itest_port_kernel::{fail, note, pass};
+    use tairix_kernel_core::AuditEvent;
+    use tairix_log::Event;
 
-    /// Invalid-opcode exception vector (Intel SDM Vol 3A Table 6-1). The
-    /// `ud2` instruction is architecturally guaranteed to raise it.
+    /// The invalid-opcode vector, which `ud2` always raises.
     const INVALID_OPCODE_VECTOR: u8 = 6;
 
-    /// `EventId` emitted when every boot init phase completed. Pinned by
-    /// the `event_ids_are_unique` test in `kernel/core/src/audit.rs`.
-    const BOOT_COMPLETED_EVENT_ID: EventId = EventId(4004);
-
-    /// Stable audit-event ids for the QEMU transcript, clear of the ids
-    /// the sibling verticals use.
-    const KX_TEST_START: EventId = EventId(4344);
-    const KX_TEST_PASS: EventId = EventId(4345);
-    const KX_TEST_FAIL: EventId = EventId(4346);
-
-    /// Set once the deliberate fault has been raised, so a duplicate
-    /// `BootCompleted` cannot re-enter the test logic.
-    static TEST_DRIVEN: AtomicU32 = AtomicU32::new(0);
-
-    /// The global allocator's arena.
-    static HEAP: Arena<HEAP_BYTES> = Arena::ZERO;
-
-    /// Global allocator backed by [`HEAP`].
-    ///
-    /// SAFETY: the page-aligned `HEAP` static outlives the binary and the
-    /// allocator is its only consumer.
-    #[global_allocator]
-    static ALLOCATOR: FreeListAllocator =
-        unsafe { FreeListAllocator::new(HEAP.as_mut_ptr(), HEAP_BYTES) };
-
-    fn note(level: Level, id: EventId, message: &'static str) {
-        log(
-            &SERIAL_SINK,
-            &Event {
-                level,
-                id,
-                message,
-                fields: &[],
-            },
-        );
+    tairix_itest_finisher::failure_table! {
+        /// Where the kernel-exception vertical failed.
+        pub enum Step {
+            /// The fault slot was taken.
+            SlotTaken = 1 => "the fault slot was already claimed",
+            /// A fault was raised somewhere other than the deliberate `ud2`.
+            WrongSite = 2 => "a kernel fault was raised away from the deliberate ud2",
+            /// The report had no syndrome.
+            NoSyndrome = 3 => "the fault report carried no syndrome",
+            /// The report named another vector.
+            WrongVector = 4 => "the fault report named the wrong vector",
+            /// The report carried an error code.
+            ErrorCode = 5 => "#UD pushes no error code, yet one was reported",
+            /// The report said ring 3.
+            FromUser = 6 => "the kernel-mode fault was reported as taken from ring 3",
+            /// The report carried an address.
+            Address = 7 => "#UD supplies no faulting address, yet one was reported",
+            /// The report named no stack.
+            NoStack = 8 => "the kernel-mode fault named no interrupted stack",
+        }
     }
 
-    /// Log a check failure and report it to QEMU. Never returns.
-    fn fail(what: &'static str) -> ! {
-        log(
-            &SERIAL_SINK,
-            &Event {
-                level: Level::Error,
-                id: KX_TEST_FAIL,
-                message: "x86_64 kernel-exception test: failed",
-                fields: &[Field {
-                    key: "stage",
-                    value: FieldValue::Str(what),
-                }],
-            },
-        );
-        qemu_exit::exit_failure();
+    /// The deliberate fault site: nothing but `ud2`, so its address is the faulting instruction's.
+    #[unsafe(naked)]
+    extern "C" fn raise_invalid_opcode() -> ! {
+        core::arch::naked_asm!("ud2")
     }
 
-    /// The fatal observer: the report the deliberate `#UD` must reach.
-    ///
-    /// Every field is checked against what a `#UD` taken in kernel mode
-    /// must carry, so a stub that reported the wrong vector — or a
-    /// vector-agnostic one that could report none — fails the test rather
-    /// than passing on "a fault happened".
+    /// Claim the set-once fault slot before the boot publishes its own reporter there.
+    fn claim_fault_slot() {
+        if tairix_arch_api::fault::set_fault_handler(on_fault).is_err() {
+            fail(Step::SlotTaken);
+        }
+    }
+
+    /// Pass only on what a kernel-mode `#UD` at the deliberate site must report.
     fn on_fault(trap: KernelFault) -> ! {
-        if TEST_DRIVEN.load(Ordering::Acquire) == 0 {
-            fail("fault before the deliberate ud2 — kernel bug");
+        if trap.pc != raise_invalid_opcode as *const () as usize as u64 {
+            fail(Step::WrongSite);
         }
         let Some(syndrome) = trap.syndrome else {
-            fail("report carries no syndrome");
+            fail(Step::NoSyndrome);
         };
         if fault::syndrome_vector(syndrome) != INVALID_OPCODE_VECTOR {
-            fail("report names the wrong vector");
+            fail(Step::WrongVector);
         }
         if fault::syndrome_error_code(syndrome) != 0 {
-            fail("#UD pushes no error code, yet one was reported");
+            fail(Step::ErrorCode);
         }
         if fault::syndrome_from_user(syndrome) {
-            fail("kernel-mode fault reported as taken from ring 3");
+            fail(Step::FromUser);
         }
         if trap.address.is_some() {
-            fail("#UD supplies no faulting address, yet one was reported");
+            fail(Step::Address);
         }
         if trap.sp.is_none() {
-            fail("a kernel-mode fault names no interrupted stack");
+            fail(Step::NoStack);
         }
-        if trap.pc == 0 {
-            fail("report carries no faulting instruction");
-        }
-        note(
-            Level::Info,
-            KX_TEST_PASS,
-            "x86_64 kernel-exception test: #UD reported with its vector",
-        );
-        qemu_exit::exit_success();
+        pass("the deliberate #UD was reported with its vector")
     }
 
-    /// Raise a kernel-mode `#UD` and never come back: the dispatcher
-    /// diverges into [`on_fault`], which exits QEMU.
-    fn raise_invalid_opcode() -> ! {
-        note(
-            Level::Info,
-            KX_TEST_START,
-            "x86_64 kernel-exception test: raising a deliberate kernel-mode #UD",
-        );
-        // SAFETY: `ud2` is the architecturally-defined always-invalid
-        // opcode (Intel SDM Vol 2B). It touches no memory and raises `#UD`
-        // unconditionally, which is precisely what this test provokes; the
-        // exception entry under test diverges, so control never returns.
-        unsafe {
-            core::arch::asm!("ud2", options(nomem, nostack, preserves_flags));
+    /// Raises a kernel-mode `#UD` once the boot completes; `on_fault` judges what it reaches.
+    struct InvalidOpcode;
+
+    impl InvalidOpcode {
+        /// The one witness of its kind.
+        const fn new() -> Self {
+            Self
         }
-        fail("ud2 did not raise #UD")
     }
 
-    /// Sink that forwards every event to the serial log (so the QEMU
-    /// transcript captures the boot timeline) and, on the single
-    /// [`BOOT_COMPLETED_EVENT_ID`], raises the deliberate fault.
-    struct BootCompletedSink;
+    impl Witness for InvalidOpcode {
+        type Step = Step;
 
-    impl Sink for BootCompletedSink {
-        fn write_event(&self, event: &Event<'_>) {
-            SerialSink::new().write_event(event);
-
-            if event.id == BOOT_COMPLETED_EVENT_ID
-                && TEST_DRIVEN
-                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                raise_invalid_opcode();
+        fn observe(&self, event: &Event<'_>, stream: Stream) -> Verdict<Step> {
+            if stream != Stream::Audit || event.id != AuditEvent::BootCompleted.id() {
+                return Verdict::Pending;
             }
+            note("raising a deliberate kernel-mode #UD");
+            raise_invalid_opcode()
         }
     }
 
-    static AUDIT_SINK: BootCompletedSink = BootCompletedSink;
-
-    /// Forward to the shared bridge in `tairix_kernel`.
-    #[panic_handler]
-    fn tairix_kernel_exception_x86_64_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_kernel_core(info)
-    }
-
-    /// The symbol the arch crate's boot trampoline calls.
-    #[no_mangle]
-    pub extern "C" fn kernel_main(multiboot_info: u64) -> ! {
-        // Claim the set-once fatal slot before `boot` publishes the
-        // production reporter into it: this vertical is the observer of
-        // its own deliberate fault, so it owns the machine's fatal policy
-        // for this image and must be first. The production pipeline
-        // installs the per-vector exception stubs itself.
-        if tairix_arch_api::fault::set_fault_handler(on_fault).is_err() {
-            fail("set_fault_handler");
-        }
-        boot(
-            multiboot_info,
-            &ALLOCATOR,
-            &SERIAL_SINK,
-            &AUDIT_SINK,
-            tairix_log::Level::Info,
-        )
+    tairix_itest_boot_chassis::observed_kernel! {
+        witness: InvalidOpcode = InvalidOpcode::new(),
+        level: Level::Info,
+        before: claim_fault_slot,
     }
 }
 
-// --- Host stub -----------------------------------------------------
 #[cfg(not(itest_x86_64))]
 fn main() {}

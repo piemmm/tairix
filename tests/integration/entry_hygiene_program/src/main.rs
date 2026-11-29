@@ -25,46 +25,52 @@ mod program {
     /// is the offending register's index in the capture, plus one so it is
     /// never the success code.
     fn fail(index: usize) -> ! {
-        exit((index + 1) as i32)
+        exit(i32::try_from(index + 1).unwrap_or(i32::MAX))
     }
 
     /// Exit through the raw `abi-v1` `exit` syscall. No runtime, so this is the
     /// only way out.
     #[cfg(entry_hygiene_x86_64)]
     fn exit(code: i32) -> ! {
-        // SAFETY: `exit` is unprivileged and diverges; the number is in `rax`
-        // and the code in `rdi`, the System V syscall ABI.
+        // SAFETY: `exit` is unprivileged and diverges; the number is in `rax`,
+        // the code in `rdi`, and every argument register it does not take is
+        // zero, as the kernel requires.
         unsafe {
             core::arch::asm!(
                 "syscall",
                 in("rax") EXIT,
-                in("rdi") code as i64,
+                in("rdi") i64::from(code),
+                in("rsi") 0_u64, in("rdx") 0_u64, in("r10") 0_u64, in("r8") 0_u64, in("r9") 0_u64,
                 options(noreturn, nostack),
             );
         }
     }
     #[cfg(entry_hygiene_aarch64)]
     fn exit(code: i32) -> ! {
-        // SAFETY: `exit` is unprivileged and diverges; the number is in `x8`
-        // and the code in `x0`.
+        // SAFETY: `exit` is unprivileged and diverges; the number is in `x8`,
+        // the code in `x0`, and every argument register it does not take is
+        // zero, as the kernel requires.
         unsafe {
             core::arch::asm!(
                 "svc #0",
                 in("x8") EXIT,
-                in("x0") code as i64,
+                in("x0") i64::from(code),
+                in("x1") 0_u64, in("x2") 0_u64, in("x3") 0_u64, in("x4") 0_u64, in("x5") 0_u64,
                 options(noreturn, nostack),
             );
         }
     }
     #[cfg(entry_hygiene_riscv64)]
     fn exit(code: i32) -> ! {
-        // SAFETY: `exit` is unprivileged and diverges; the number is in `a7`
-        // and the code in `a0`.
+        // SAFETY: `exit` is unprivileged and diverges; the number is in `a7`,
+        // the code in `a0`, and every argument register it does not take is
+        // zero, as the kernel requires.
         unsafe {
             core::arch::asm!(
                 "ecall",
                 in("a7") EXIT,
-                in("a0") code as i64,
+                in("a0") i64::from(code),
+                in("a1") 0_u64, in("a2") 0_u64, in("a3") 0_u64, in("a4") 0_u64, in("a5") 0_u64,
                 options(noreturn, nostack),
             );
         }

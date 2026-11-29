@@ -1,241 +1,119 @@
-//! QEMU integration test: hold the graphical desktop to its icon artwork
-//! while the machine is under real memory pressure
-//! (`plans/SMARTRAM.md`, `plans/ICONS.md`).
-//!
-//! The production aarch64 boot pipeline runs unchanged — bootstrap-floor
-//! virtio-MMIO discovery, the unlock kthread, the encrypted `ARXFS` root,
-//! driver autoload, the display service and the desktop session — and only
-//! the sinks are swapped, for one gate latching the PASS witnesses. The host logs in as the
-//! seeded fixture account, starts the desktop, launches the terminal from the
-//! program library, and then clicks its icon-bar slot once per further
-//! window, each click gated on the session's own witness that the previous
-//! window reached the screen.
-//!
-//! # What the guest attests
-//!
-//! Three facts, all three required, none of them inferable from the others:
-//!
-//! 1. **The application launched** — an `APP_LOADED` record naming the
-//!    terminal's bundle in the system application store.
-//! 2. **The machine really was under pressure** — the system pressure gauge's
-//!    published band left normal at least once. Read through the kernel's own
-//!    diagnostics registry, so the test observes the production gauge rather
-//!    than steering it: there is no test hook in the pressure path, and a run
-//!    that never left normal cannot pass.
-//! 3. **The desktop kept serving windows there** — its own record of windows
-//!    first shown *after* the band moved. Those records are log records,
-//!    which the kernel delivers to the diagnostic sink, so one gate is both
-//!    sinks.
-//!
-//! # What the host attests
-//!
-//! The pixels. The runner dumps the display on the first revealed desktop
-//! frame and again the moment the guest reports the band leaving normal
-//! (`PRESSURE_LEFT_NORMAL_MARKER`), and requires the icon bar to carry the
-//! same artwork in both frames. A desktop that answered pressure by dropping
-//! its decoded icons draws built-in glyphs in their place, so the two frames
-//! diverge and the assertion fails — which is the defect this vertical exists
-//! to keep fixed.
-//!
-//! The guest outlives that readback because a pending screendump holds every
-//! later pointer step: the click that opens the window completing witness 3 is
-//! the first one the runner releases once the frame has parsed.
-//!
-//! A panic before every witness is in parks the CPU, the guest falls silent,
-//! and the runner reports a timeout — loud failure, never a false pass.
+//! `plans/SMARTRAM.md` and `plans/ICONS.md` QEMU integration test: hold the
+//! graphical desktop to its icon artwork while the machine is under real
+//! memory pressure.
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]
 #![deny(missing_docs)]
 
-// --- Freestanding test bin (`aarch64-unknown-none`) ----------------
-
 #[cfg(itest_aarch64)]
 mod kernel {
-    use core::panic::PanicInfo;
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    use tairix_arch_aarch64::{handle_panic_via_serial, qemu_exit, SerialSink};
+    use tairix_appload::events::APP_LOADED;
+    use tairix_itest_boot_chassis::{Level, NoFailure, Stream, Verdict, Witness};
     use tairix_itest_desktop_witness::{window_shown, ShownWindows};
+    use tairix_itest_port_kernel::SERIAL_SINK;
     use tairix_itest_witness::{field_str, names_bundle};
-    use tairix_kalloc::{Arena, FreeListAllocator, HEAP_BYTES};
-    use tairix_kernel::aarch64::boot as boot_aarch64;
     use tairix_kernel_core::memstats::MEM_STATS;
-    use tairix_log::{Event, EventId, Level, Sink};
+    use tairix_log::{Event, EventId, Sink};
     use tairix_reclaim::PressureBand;
     use tairix_test_desktop_pressure_qemu_aarch64::{
         BAR_APP_NAME, PRESSURE_DEEPENED_EVENT, PRESSURE_DEEPENED_MARKER,
         PRESSURE_LEFT_NORMAL_EVENT, PRESSURE_LEFT_NORMAL_MARKER, WINDOWS_AFTER_PRESSURE,
     };
 
-    // The canonical QEMU `virt` device tree, dumped and embedded at build
-    // time (`build.rs`). The boot pipeline discovers the board from it
-    // because QEMU passes no `x0` DTB pointer at an ELF `-kernel` entry.
-    include!(concat!(env!("OUT_DIR"), "/dtb_fixture.rs"));
-
-    /// The global allocator's arena.
-    static HEAP: Arena<HEAP_BYTES> = Arena::ZERO;
-
-    /// Global allocator backed by [`HEAP`].
-    ///
-    /// SAFETY: the page-aligned `HEAP` static outlives the binary and the
-    /// allocator is its only consumer.
-    #[global_allocator]
-    static ALLOCATOR: FreeListAllocator =
-        unsafe { FreeListAllocator::new(HEAP.as_mut_ptr(), HEAP_BYTES) };
-
-    /// The gate both sinks are handed: it latches the three PASS witnesses
-    /// described in the module docs and replays the whole trail to serial.
-    struct DesktopPressureGate {
-        /// The terminal's bundle was loaded.
-        app_launched: AtomicBool,
-        /// The windows first shown since the band left normal.
-        windows: ShownWindows<WINDOWS_AFTER_PRESSURE>,
-        /// The system pressure gauge has published a band above normal.
-        left_normal_band: AtomicBool,
-        /// The published band has reached severe or critical, where the
-        /// desktop legitimately gives its decoded artwork up.
-        deepened_past_moderate: AtomicBool,
+    /// Say `message` under `id` straight to the console: logging it would re-enter the sink.
+    fn mark(id: u32, message: &'static str) {
+        SERIAL_SINK.write_event(&Event {
+            level: Level::Info,
+            id: EventId(id),
+            message,
+            fields: &[],
+        });
     }
 
-    impl DesktopPressureGate {
-        /// A gate with no witness latched.
+    /// Passes on the terminal's launch, the band leaving normal, and windows opened after it.
+    struct DesktopPressure {
+        /// The terminal's bundle was loaded.
+        launched: AtomicBool,
+        /// The windows first shown since the band left normal.
+        windows: ShownWindows<WINDOWS_AFTER_PRESSURE>,
+        /// The published band has left normal.
+        left_normal: AtomicBool,
+        /// The band has passed moderate, where the desktop may honestly drop its artwork.
+        deepened: AtomicBool,
+    }
+
+    impl DesktopPressure {
+        /// No witness in.
         const fn new() -> Self {
             Self {
-                app_launched: AtomicBool::new(false),
+                launched: AtomicBool::new(false),
                 windows: ShownWindows::new(),
-                left_normal_band: AtomicBool::new(false),
-                deepened_past_moderate: AtomicBool::new(false),
+                left_normal: AtomicBool::new(false),
+                deepened: AtomicBool::new(false),
             }
         }
 
-        /// Latch what `event` itself attests.
-        fn note(&self, event: &Event<'_>) {
-            if event.id.0 == tairix_appload::events::APP_LOADED.0 {
-                let launched = field_str(event, "bundle").is_some_and(|bundle| {
-                    names_bundle(bundle, tairix_abi::SYSTEM_APPLICATION_STORE, BAR_APP_NAME)
-                });
-                if launched {
-                    self.app_launched.store(true, Ordering::Release);
+        /// Latch what `event` itself attests, off the stream that may attest it.
+        fn note(&self, event: &Event<'_>, stream: Stream) {
+            match stream {
+                Stream::Audit if event.id == APP_LOADED => {
+                    if field_str(event, "bundle").is_some_and(|bundle| {
+                        names_bundle(bundle, tairix_abi::SYSTEM_APPLICATION_STORE, BAR_APP_NAME)
+                    }) {
+                        self.launched.store(true, Ordering::Release);
+                    }
                 }
-            } else if let Some(window) = window_shown(event) {
-                self.windows.note(window);
+                Stream::Log => {
+                    if let Some(window) = window_shown(event) {
+                        self.windows.note(window);
+                    }
+                }
+                Stream::Audit => {}
             }
         }
 
-        /// Latch the pressure witness if the published band is above normal.
-        ///
-        /// A peek at the band the production gauge last folded, never a
-        /// reading of its own: taking a reading here would make the observer
-        /// spend the frame-allocator lock inside an audit callback, and the
-        /// band is refreshed by whoever actually spends the memory.
-        ///
-        /// The window tally is armed as the band moves, and the caller notes
-        /// a window *before* peeking here, so one shown by the very event that
-        /// moved the band is below the tally's floor rather than satisfying the
-        /// "after" witness itself. That is what keeps the guest alive until the
-        /// host has read the frame back.
+        /// Latch the band the pressure gauge last published, marking each first crossing.
         fn note_pressure(&self) {
+            // A peek, never a reading: one would take the frame-allocator lock inside a sink.
             let band = MEM_STATS.published_band();
-            if band != PressureBand::Normal && !self.left_normal_band.swap(true, Ordering::AcqRel) {
+            if band != PressureBand::Normal && !self.left_normal.swap(true, Ordering::AcqRel) {
                 self.windows.arm();
-                SerialSink::new().write_event(&Event {
-                    level: Level::Info,
-                    id: EventId(PRESSURE_LEFT_NORMAL_EVENT),
-                    message: PRESSURE_LEFT_NORMAL_MARKER,
-                    fields: &[],
-                });
+                mark(PRESSURE_LEFT_NORMAL_EVENT, PRESSURE_LEFT_NORMAL_MARKER);
             }
             if !matches!(
                 band,
                 PressureBand::Normal | PressureBand::Mild | PressureBand::Moderate
-            ) && !self.deepened_past_moderate.swap(true, Ordering::AcqRel)
+            ) && !self.deepened.swap(true, Ordering::AcqRel)
             {
-                // Straight to the serial sink rather than through the log
-                // macros: this runs inside an audit callback, and emitting an
-                // event there would re-enter the sink that called it.
-                SerialSink::new().write_event(&Event {
-                    level: Level::Info,
-                    id: EventId(PRESSURE_DEEPENED_EVENT),
-                    message: PRESSURE_DEEPENED_MARKER,
-                    fields: &[],
-                });
+                mark(PRESSURE_DEEPENED_EVENT, PRESSURE_DEEPENED_MARKER);
             }
-        }
-
-        /// Whether every witness is in.
-        ///
-        /// The third asks for **two** windows after the band moved, not one,
-        /// because one scripted click can already be in flight when it does:
-        /// the click that opens the next window is gated on the *previous*
-        /// one reaching the screen, so if the band moves just after that
-        /// record is written the click is already away and its window is
-        /// shown regardless. The click after *that* one waits on a record
-        /// written long after the marker, and the host latches every marker
-        /// from one shared transcript — so it cannot release that click
-        /// without having already seen the marker and held it for the frame.
-        /// One window can therefore slip past the marker and a second cannot,
-        /// which is what keeps the guest alive until the host has read the
-        /// frame back.
-        fn passed(&self) -> bool {
-            self.app_launched.load(Ordering::Acquire)
-                && self.left_normal_band.load(Ordering::Acquire)
-                && self.windows.count() >= WINDOWS_AFTER_PRESSURE
         }
     }
 
-    impl Sink for DesktopPressureGate {
-        fn write_event(&self, event: &Event<'_>) {
-            // The event's own subject is noted before the incidental pressure
-            // peek, so a window shown on the event that moved the band stays
-            // below the tally's floor; both are latched before the record
-            // reaches serial, so the line the host acts on cannot precede what
-            // it attests. Replayed so the QEMU transcript records the full
-            // boot → unlock → desktop → windows timeline.
-            self.note(event);
+    impl Witness for DesktopPressure {
+        type Step = NoFailure;
+
+        fn observe(&self, event: &Event<'_>, stream: Stream) -> Verdict<NoFailure> {
+            // The record's own window before the band, so a window shown by the record that
+            // moved the band falls below the tally's floor.
+            self.note(event, stream);
             self.note_pressure();
-            SerialSink::new().write_event(event);
-            if self.passed() {
-                qemu_exit::exit_success();
+            if self.launched.load(Ordering::Acquire)
+                && self.left_normal.load(Ordering::Acquire)
+                && self.windows.count() >= WINDOWS_AFTER_PRESSURE
+            {
+                Verdict::Pass("windows kept opening after the pressure band left normal")
+            } else {
+                Verdict::Pending
             }
         }
     }
 
-    /// The gate the boot pipeline is handed as both its sinks.
-    static GATE: DesktopPressureGate = DesktopPressureGate::new();
-
-    /// Forward to the shared aarch64 panic bridge. A panic before the PASS
-    /// finisher parks the CPU, the run times out, and the harness reports
-    /// `Outcome::Timeout` — the documented fail-loud behaviour.
-    #[panic_handler]
-    fn tairix_desktop_pressure_qemu_aarch64_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_serial(info)
-    }
-
-    /// Boot entry point — the symbol the arch crate's `boot.s` trampoline
-    /// calls (via `tairix_arch_aarch64_main`).
-    ///
-    /// QEMU hands no DTB pointer (`_dtb == 0`), so the embedded `virt` blob's
-    /// address is forwarded to the production boot pipeline with the gate in
-    /// place of both sinks.
-    #[no_mangle]
-    pub extern "C" fn kernel_main(_dtb: u64) -> ! {
-        let dtb = DTB_BLOB.as_ptr() as u64;
-        boot_aarch64::boot(
-            dtb,
-            &ALLOCATOR,
-            &GATE,
-            &GATE,
-            // `SyscallInvoked` (`EventId(5000)`) is `Debug`, below the
-            // default `Info` filter; the host waits for that record's
-            // `sc=irq_bind` marker before typing the unlock passphrase, so
-            // boot with the filter lowered.
-            tairix_log::Level::Debug,
-            &tairix_kernel::hwtree_store::HW_TREE_SOURCE,
-        )
-    }
+    tairix_itest_boot_chassis::observed_kernel!(DesktopPressure, Level::Debug);
 }
 
-// --- Host stub -----------------------------------------------------
 #[cfg(not(itest_aarch64))]
 fn main() {}

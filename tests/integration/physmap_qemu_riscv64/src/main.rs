@@ -2,100 +2,21 @@
 //! **every** usable byte of a guest that has more RAM than the window the
 //! spawn path used to reach frames through, and it reaches it above the
 //! port's user region rather than inside it.
-//!
-//! ## Why this exists
-//!
-//! The kernel reaches a frame by pointer through the port's direct physical
-//! map — the process-image write, the shared-region zero-on-free scrub, the
-//! kernel heap's slab page supply, the page-table walk's own table
-//! recovery. On this port that map was an *identity* map of the low four
-//! gigabytes (`plans/OPEN-DEFECTS.md` D56), so a board with more RAM than
-//! that failed spawn closed for every frame above it, and the boot space's
-//! own identity extent claimed gigabytes that Sv39 sign-extension made an
-//! upper-half address — an identity mapping in neither direction. Nothing
-//! caught either, because every other riscv64 guest in the matrix is small
-//! enough to fit the window.
-//!
-//! ## What this test asserts
-//!
-//! The guest is given enough RAM that its top sits above four gigabytes, so
-//! the firmware tree reports usable RAM the old window could not reach.
-//! Then:
-//!
-//! 1. The boot path sized the map past that window — proof it read the
-//!    discovered tree rather than a build-time constant.
-//! 2. The early-boot RAM self-test left **no** usable byte unreachable:
-//!    each one was written and read back through the direct map. A frame
-//!    the map does not cover is left untested and counted, so a map that
-//!    stopped short shows up here rather than as a silent skip.
-//! 3. The live structure holds: the hardware reads a known frame back
-//!    through the map, the map's root slot is disjoint from every user
-//!    address, a user leaf is refused in it, and a process root resolves
-//!    a high physical address to nothing while the map still reaches it.
-//!
-//! Only when all three hold does `BootCompleted` report success to QEMU.
-//!
-//! ## How it differs from the production `tairix-kernel` binary
-//!
-//! It reuses the whole boot pipeline from `tairix_kernel::riscv64::boot`;
-//! only the sink is replaced. Splitting the observer into its own bin
-//! (rather than gating it behind a Cargo feature on `tairix-kernel`) keeps
-//! feature unification under `cargo build --workspace` from ever leaking
-//! the QEMU-exit behaviour into a real kernel image.
 
 #![cfg_attr(itest_riscv64, no_std)]
 #![cfg_attr(itest_riscv64, no_main)]
 #![deny(missing_docs)]
 
-// --- Freestanding test bin (`riscv64gc-unknown-none-elf`) ----------
-
 #[cfg(itest_riscv64)]
 mod kernel {
-    use core::num::NonZeroU16;
-    use core::panic::PanicInfo;
-    use core::sync::atomic::{AtomicBool, Ordering};
-
     use tairix_arch_api::frames::PageTableFrames as _;
     use tairix_arch_api::mmu::{AddressSpace as _, PageFlags};
     use tairix_arch_riscv64::paging::{self, AddressSpace, PageTablePool};
-    use tairix_arch_riscv64::{handle_panic_via_serial, qemu_exit, SerialSink};
-    use tairix_kalloc::{Arena, FreeListAllocator, HEAP_BYTES};
-    use tairix_kernel::riscv64::boot as boot_riscv64;
-    use tairix_kernel::KERNEL_BOOT_DIRECT_MAP;
-    use tairix_log::{Event, EventId, FieldValue, Sink};
-
-    /// The global allocator's arena, in the NOLOAD `.heap` section so the boot
-    /// trampoline does not spend time zeroing it.
-    #[link_section = ".heap"]
-    static HEAP: Arena<HEAP_BYTES> = Arena::ZERO;
-
-    /// Global allocator backed by [`HEAP`].
-    ///
-    /// SAFETY: the page-aligned `HEAP` static outlives the binary and the
-    /// allocator is its only consumer.
-    #[global_allocator]
-    static ALLOCATOR: FreeListAllocator =
-        unsafe { FreeListAllocator::new(HEAP.as_mut_ptr(), HEAP_BYTES) };
+    use tairix_test_physmap_vertical::{DirectMap, Probe};
 
     /// The window the spawn path used to reach frames through, in bytes.
     /// The guest's RAM tops it, so a map no wider is the defect.
     const OLD_SPAWN_WINDOW_GIB: u64 = 4;
-
-    /// `kernel_core::AuditEvent::RamSelfTest`, carrying the bytes the
-    /// self-test verified and the usable bytes the direct map could not
-    /// reach. Pinned by the `event_ids_are_unique` test in
-    /// `kernel/core/src/audit.rs`.
-    const RAM_SELF_TEST_EVENT_ID: EventId = EventId(4005);
-
-    /// `kernel_core::AuditEvent::BootCompleted`: every init phase succeeded.
-    const BOOT_COMPLETED_EVENT_ID: EventId = EventId(4004);
-
-    /// Set when the boot path reported a direct map wider than the window
-    /// the spawn path used to carry — the guest's RAM forced it.
-    static MAP_SIZED_FROM_RAM: AtomicBool = AtomicBool::new(false);
-
-    /// Set when the RAM self-test reported covering every usable byte.
-    static RAM_FULLY_REACHED: AtomicBool = AtomicBool::new(false);
 
     /// Page-table pages the structural probe's root draws from. A `.bss`
     /// pool, so the probe needs nothing of the live allocator and cannot
@@ -261,112 +182,19 @@ mod kernel {
         Ok(())
     }
 
-    /// Read an unsigned field of `event` by key.
-    fn field_u64(event: &Event<'_>, key: &str) -> Option<u64> {
-        event.fields.iter().find_map(|field| match field.value {
-            FieldValue::UnsignedInt(value) if field.key == key => Some(value),
-            _ => None,
-        })
-    }
+    /// This port's direct map.
+    struct Riscv64;
 
-    /// QEMU exit code for a graded check that did not hold. Any non-zero
-    /// value fails the run; naming it once keeps every exit the same.
-    const FAIL_CODE: NonZeroU16 = NonZeroU16::new(1).expect("1 is non-zero");
+    impl Probe for Riscv64 {
+        const FLOOR_GIB: u64 = OLD_SPAWN_WINDOW_GIB;
 
-    /// Report which check failed on the serial, so the transcript ends at
-    /// the broken check rather than at a timeout.
-    fn fail(why: &'static str) -> ! {
-        SerialSink::new().write_event(&Event {
-            level: tairix_log::Level::Error,
-            id: EventId(0),
-            message: why,
-            fields: &[],
-        });
-        qemu_exit::exit_failure(FAIL_CODE)
-    }
-
-    /// Forwards every record to the serial transcript and grades the two
-    /// records this vertical turns on, exiting the moment one of them fails.
-    struct PhysMapObserver;
-
-    impl Sink for PhysMapObserver {
-        fn write_event(&self, event: &Event<'_>) {
-            SerialSink::new().write_event(event);
-
-            if event.id == KERNEL_BOOT_DIRECT_MAP {
-                match field_u64(event, "gigabytes") {
-                    // The guest is sized so its RAM tops the window the
-                    // spawn path used to carry: a map no wider than that
-                    // means the boot path never read the discovered tree,
-                    // which is the defect. The map is live by the time this
-                    // record is written, so the structural probe runs here.
-                    Some(gib) if gib > OLD_SPAWN_WINDOW_GIB => {
-                        if let Err(why) = structural_probe() {
-                            fail(why);
-                        }
-                        MAP_SIZED_FROM_RAM.store(true, Ordering::Release);
-                    }
-                    _ => fail("the direct map is no wider than the old spawn window"),
-                }
-            }
-
-            if event.id == RAM_SELF_TEST_EVENT_ID {
-                match (
-                    field_u64(event, "verified_bytes"),
-                    field_u64(event, "unreachable_bytes"),
-                ) {
-                    // Every usable byte was written and read back through
-                    // the direct map. A window that stopped short leaves
-                    // the RAM above it unreachable, which is what shows up
-                    // here.
-                    (Some(verified), Some(0)) if verified != 0 => {
-                        RAM_FULLY_REACHED.store(true, Ordering::Release);
-                    }
-                    _ => fail("the self-test left usable RAM outside the direct map"),
-                }
-            }
-
-            if event.id == BOOT_COMPLETED_EVENT_ID {
-                if MAP_SIZED_FROM_RAM.load(Ordering::Acquire)
-                    && RAM_FULLY_REACHED.load(Ordering::Acquire)
-                {
-                    qemu_exit::exit_success();
-                }
-                // Booting without either record having been graded means
-                // the step this vertical exists to watch never ran.
-                fail("boot completed without the direct-map records");
-            }
+        fn structure() -> Result<(), &'static str> {
+            structural_probe()
         }
     }
 
-    static OBSERVER: PhysMapObserver = PhysMapObserver;
-
-    /// Forward to the shared riscv64 panic bridge. A panic before the
-    /// finisher parks the hart, the run times out, and the harness reports
-    /// `Outcome::Timeout` — the documented fail-loud behaviour.
-    #[panic_handler]
-    fn tairix_physmap_qemu_riscv64_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_serial(info)
-    }
-
-    /// Boot entry point — the symbol the arch crate's `boot.s` trampoline
-    /// calls (via `tairix_arch_riscv64_main`).
-    #[no_mangle]
-    pub extern "C" fn kernel_main(hartid: u64, dtb: u64) -> ! {
-        // The observer is *both* sinks: the direct-map record and the RAM
-        // self-test are log records, not audit ones, so grading them needs
-        // the log sink too.
-        boot_riscv64::boot(
-            hartid,
-            dtb,
-            &ALLOCATOR,
-            &OBSERVER,
-            &OBSERVER,
-            tairix_log::Level::Info,
-        )
-    }
+    tairix_itest_boot_chassis::observed_kernel!(DirectMap<Riscv64>);
 }
 
-// --- Host stub -----------------------------------------------------
 #[cfg(not(itest_riscv64))]
 fn main() {}

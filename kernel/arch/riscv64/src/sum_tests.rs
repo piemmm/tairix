@@ -62,8 +62,13 @@ type Listed = (&'static str, &'static str, Puts);
 /// Every write in an S-mode source that puts anything in `sstatus`. One this
 /// does not list fails the check, so a new one is judged against `SUM` here
 /// before it lands.
-fn listed() -> [Listed; 6] {
+fn listed() -> [Listed; 7] {
     [
+        (
+            "arch/context.s",
+            "csrs    sstatus, t0",
+            Puts::Bits(SSTATUS_SIE),
+        ),
         (
             "arch/trap.rs",
             "\"csrs sstatus, {}\", in(reg) SSTATUS_SIE",

@@ -163,12 +163,7 @@ pub const REPEAT_DELAY_DEFAULT: Duration64 = Duration64::from_millis(500);
 /// Decode a bare decimal: ASCII digits only, because a signed, spaced or
 /// radix-prefixed number is a second spelling of the same value.
 pub(crate) fn parse_decimal(value: &str) -> Option<u32> {
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    value.bytes().try_fold(0u32, |total, byte| {
-        total.checked_mul(10)?.checked_add(u32::from(byte - b'0'))
-    })
+    u32::try_from(tairix_digits::decimal::parse(value.as_bytes())?).ok()
 }
 
 /// Decode a span spelled in whole milliseconds, within `min..=max`.

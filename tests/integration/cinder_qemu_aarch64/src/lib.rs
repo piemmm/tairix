@@ -10,7 +10,7 @@
 //! - The **host** reads the serial transcript, so it gates each click and
 //!   screendump on the desktop session's own announcements: the pen on
 //!   screen, the companion's layer surface opened and on screen.
-//! - The **guest** kernel's audit sink sees kernel audit records only, so it
+//! - The **guest** judges the kernel's audit stream, which no process writes, so it
 //!   gates on the bundles the program library loads.
 //!
 //! Neither side infers the other's facts.

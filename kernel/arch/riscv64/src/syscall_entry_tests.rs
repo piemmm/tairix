@@ -53,7 +53,7 @@ static SEEN_NUMBER: AtomicU64 = AtomicU64::new(0);
 static SEEN_ARG0: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn recording_cb(number: u64, args_ptr: *const [u64; SYSCALL_MAX_ARGS]) -> u64 {
-    // SAFETY: `dispatch_ecall` passes a pointer to a live stack array.
+    // SAFETY: `forward` passes a pointer to a live stack array.
     let args = unsafe { &*args_ptr };
     SEEN_NUMBER.store(number, Ordering::SeqCst);
     SEEN_ARG0.store(args[0], Ordering::SeqCst);
@@ -61,47 +61,25 @@ extern "C" fn recording_cb(number: u64, args_ptr: *const [u64; SYSCALL_MAX_ARGS]
 }
 
 #[test]
-fn dispatch_ecall_fails_closed_without_a_callback() {
-    clear_dispatch_for_tests();
+fn an_ecall_with_no_callback_fails_closed_and_leaves_the_frame() {
     let mut frame = TrapFrame {
         a7: 7,
         ..TrapFrame::default()
     };
-    assert!(!dispatch_ecall(&mut frame));
-    // Frame untouched on the fail-closed path.
+    assert!(!forward(None, &mut frame));
     assert_eq!(frame.a0, 0);
 }
 
 #[test]
-fn dispatch_ecall_forwards_number_and_args_and_writes_return() {
-    clear_dispatch_for_tests();
-    set_dispatch_callback(recording_cb);
+fn an_ecall_forwards_its_number_and_arguments_and_lands_the_answer_in_a0() {
     let mut frame = TrapFrame {
         a7: 42,     // syscall number
         a0: 0x1111, // first argument
         a1: 0x2222,
         ..TrapFrame::default()
     };
-    assert!(dispatch_ecall(&mut frame));
+    assert!(forward(Some(recording_cb), &mut frame));
     assert_eq!(SEEN_NUMBER.load(Ordering::SeqCst), 42);
     assert_eq!(SEEN_ARG0.load(Ordering::SeqCst), 0x1111);
-    // Return value landed in a0.
     assert_eq!(frame.a0, 0xABCD);
-    clear_dispatch_for_tests();
-}
-
-#[test]
-fn dispatch_callback_round_trips() {
-    clear_dispatch_for_tests();
-    assert!(dispatch_callback().is_none());
-    // Coerce once: the slot is compared against *this* pointer value,
-    // because two coercions of one `fn` item are not guaranteed to share
-    // an address.
-    let cb: SyscallDispatchFn = recording_cb;
-    set_dispatch_callback(cb);
-    assert_eq!(
-        dispatch_callback().map(|f| f as *const ()),
-        Some(cb as *const ())
-    );
-    clear_dispatch_for_tests();
 }

@@ -558,9 +558,9 @@ impls so non-x86_64 ports inherit the conservative
 
 `tests/integration/irq_qemu_x86_64` is the end-to-end regression
 bound for the x86_64 trap path. The crate is a freestanding
-`x86_64-tairix-none` kernel binary that reuses
-`tairix_kernel::boot` verbatim and installs a custom audit Sink.
-On observing `AuditEvent::BootCompleted` the sink:
+`x86_64-tairix-none` kernel binary: the production boot under the boot
+chassis, whose witness, on observing `AuditEvent::BootCompleted` on the
+audit stream:
 
 1. Reads the published `IrqTable` through
    `tairix_kernel::arch_wrapper::published_irq_table` and the
@@ -573,29 +573,29 @@ On observing `AuditEvent::BootCompleted` the sink:
    gsi: 2 }` mapping) via
    `tairix_arch_x86_64::irq::global_routing().vector_for_gsi(2)`.
 3. Binds GSI 2 in the `IrqTable` against the synthesised
-   `TaskId(0)`, masks the legacy 8259 PIC, unmasks the line via
-   `IoApicController::unmask`, and arms PIT channel 0 in mode 0
-   as a one-shot (architectural 1.193182 MHz × 2000-tick reload
-   ≈ 1.68 ms).
-4. `sti`s, then spin-polls `IrqTable::try_wait_step` with `hlt`
-   between polls and a 1 s deadline. The asm trampoline +
-   `production_external_irq_dispatch` chain delivers the IRQ →
-   the dispatcher calls `IrqTable::fire(2, controller)` → the
-   controller masks the line + SeqCst-fences → `ready` flips →
-   `try_wait_step` observes `WaitStep::Ready`.
-5. `cli`s and re-reads the IO-APIC redirection-entry low half via
-   `IoApicController::read_pin_low(2)`. Asserts `low & (1 << 16)
-   != 0` — the load-bearing evidence that the controller's mask
-   write reached the IO-APIC MMIO window before the wake.
-6. Flips `qemu_exit::exit_success`. Any deviation —
-   missing slot, no vector bound, `WaitStep::TimedOut`,
-   `WaitStep::NotFound`, mask bit clear — flips
-   `qemu_exit::exit_failure` with the QEMU serial log attached
-   by `tools/qemu::Runner`.
+   `TaskId(0)`, unmasks the line via `IoApicController::unmask` (the
+   boot already masked every legacy 8259 line), and arms PIT channel 0
+   in mode 0 as a one-shot (architectural 1.193182 MHz × 2000-tick
+   reload ≈ 1.68 ms).
+4. Parks through `tairix_sync::irq::wait_until`, asking
+   `IrqTable::try_wait_step` with interrupts masked and halting
+   between questions, under a cycle-counter bound. The asm trampoline
+   + `production_external_irq_dispatch` chain delivers the IRQ → the
+   dispatcher calls `IrqTable::fire(2, controller)` → the controller
+   masks the line + SeqCst-fences → `ready` flips → `try_wait_step`
+   observes `WaitStep::Ready`.
+5. Restores the interrupt state it found and re-reads the IO-APIC
+   redirection-entry low half via `IoApicController::read_pin_low(2)`.
+   Asserts `low & (1 << 16) != 0` — the load-bearing evidence that the
+   controller's mask write reached the IO-APIC MMIO window before the
+   wake.
+6. Passes. Any deviation — missing slot, no vector bound,
+   `WaitStep::TimedOut`, `WaitStep::NotFound`, mask bit clear — fails
+   the run with a code of its own.
 
 The crate is enrolled in `tools/xtask::commands::qemu_tests::TESTS`
 with a 60 s budget. `cargo xtask test --qemu` builds and runs it
-alongside the other five freestanding integration crates.
+alongside the other QEMU verticals.
 
 ### x86_64 MSI/MSI-X routing (dedicated vectors, `plans/OPEN-DEFECTS.md` D7)
 
@@ -700,11 +700,9 @@ PLIC, plus the S-mode trap vector that turns a hardware external
 interrupt into an `IrqTable::fire`. The PLIC register driver and trap
 glue are a pure Arch HAL implementation and own no `kernel/irq`
 dependency (`AGENTS.md` §17.2); the `IrqController` bridge
-(`PlicIrqController`) lives downstream in
-`tests/integration/riscv64_boot`. The pieces are implemented and
-host-tested; the boot-to-`BootCompleted` slice does not yet arm them
-(the `virt` board reaches `BootCompleted` with interrupts disabled),
-so the virtio-mmio verticals are the first consumer.
+(`PlicIrqController`) lives in the kernel binary
+(`kernel/tairix-kernel/src/riscv64_plic_irq.rs`), and the production boot
+arms it in its `Irq` phase.
 
 1. **PLIC controller.** `kernel/arch/riscv64::plic::PlicController`
    wraps a `Plic<M>` register driver over the `PlicMmio` access seam
@@ -722,8 +720,8 @@ so the virtio-mmio verticals are the first consumer.
    single-store strategy is lock-free: it never read-modify-writes a
    shared word, so it races neither the trap handler's claim/complete
    nor a concurrent arm/unmask on another source. The host test
-   `mask_before_wake_through_irq_table` (in `tests/integration/riscv64_boot`)
-   drives `IrqTable::fire` with the bridge and asserts the priority-zero
+   `mask_before_wake_through_irq_table`
+   (`kernel/tairix-kernel/src/riscv64_plic_irq_tests.rs`) drives `IrqTable::fire` with the bridge and asserts the priority-zero
    write is the last register write before `fire` returns `Marked`.
 3. **S-mode trap vector.** `kernel/arch/riscv64::trap` publishes
    `tairix_riscv64_trap_vector` (`trap.s`) and installs it into

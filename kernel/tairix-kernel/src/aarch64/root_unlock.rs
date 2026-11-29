@@ -102,22 +102,16 @@ impl HostFloorPort for Aarch64Floor {
     }
 }
 
-/// The park a device wait takes where the scheduler cannot park it: mask IRQ
-/// taking, re-check the line's ready flag and `wfi` only if it is still not
-/// ready, so a completion landing in that window stays pending and wakes the
-/// `wfi` rather than being lost.
+/// The park a device wait takes where the scheduler cannot park it.
 fn wfi_fallback_park(table: &IrqTable, handle: IrqHandle) {
     // SAFETY: the EL1 vector table is installed (boot
     // `exceptions::init_vectors`) and the production device dispatch is
     // published (the kernel-core `irq` phase), so the woken IRQ is handled
-    // rather than faulting; the three calls only manipulate `DAIF.I` and issue
-    // the `wfi` hint.
+    // rather than faulting.
     unsafe {
-        tairix_arch_aarch64::exceptions::mask_irq();
-        if !table.ready_for(handle) {
-            tairix_arch_aarch64::exceptions::wait_for_interrupt();
-        }
-        tairix_arch_aarch64::exceptions::enable_irq();
+        tairix_sync::irq::wait_unless::<tairix_arch_aarch64::irqmask::PortIrqControl>(|| {
+            table.ready_for(handle)
+        });
     }
 }
 

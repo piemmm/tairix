@@ -1,8 +1,8 @@
 //! Hexadecimal places, in either case.
 
-use crate::fill_places;
+use crate::{fill_places, DIGITS};
 
-const DIGITS: &[u8; 16] = b"0123456789abcdef";
+const UPPER_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
 /// The lowercase hex digit spelling the low four bits of `nibble`.
 #[must_use]
@@ -13,7 +13,7 @@ pub const fn digit(nibble: u8) -> u8 {
 /// The uppercase hex digit spelling the low four bits of `nibble`.
 #[must_use]
 pub const fn upper_digit(nibble: u8) -> u8 {
-    digit(nibble).to_ascii_uppercase()
+    UPPER_DIGITS[(nibble & 0x0f) as usize]
 }
 
 /// The two lowercase hex digits spelling `byte`.
@@ -30,13 +30,13 @@ pub const fn upper_digits(byte: u8) -> [u8; 2] {
 
 /// Fills `out` with the lowercase hex digits of `value`'s low nibbles, the
 /// highest first: as many as `out` holds, noughts past the value's own.
-pub fn fill(out: &mut [u8], value: u64) {
-    fill_places(out, value, 16, digit);
+pub const fn fill(out: &mut [u8], value: u64) {
+    fill_places(out, value, 16, DIGITS);
 }
 
 /// As [`fill`], in capitals.
-pub fn fill_upper(out: &mut [u8], value: u64) {
-    fill_places(out, value, 16, upper_digit);
+pub const fn fill_upper(out: &mut [u8], value: u64) {
+    fill_places(out, value, 16, UPPER_DIGITS);
 }
 
 /// How many hex digits `value` takes with its leading noughts dropped: one

@@ -23,6 +23,9 @@ driver-image = ["dep:tairix-crypto"]
 # plus the SHA-256 the canonical bundle content hash uses, both from
 # `lib/crypto`. Opt-in for the same reason as `driver-image`.
 app-image = ["dep:tairix-crypto", "dep:tairix-syshelp"]
+# `c-program` enables the C-program fixture step (`src/c_program.rs`) over the
+# audited host C toolchain, for the one vertical that builds a program from C.
+c-program = ["dep:tairix-cc"]
 
 [dependencies]
 # The one definition of the `freestanding` classification, which the
@@ -46,6 +49,9 @@ tairix-qemu = { path = "../../../tools/qemu", version = "=0.0.0" }
 # store-side verifier go through the same wrapped primitives. `lib/crypto` is
 # the one crate in the workspace that names a cryptographic dependency.
 tairix-crypto = { path = "../../../lib/crypto", version = "=0.0.0", optional = true }
+# The audited, version-pinned host C toolchain the C-program fixture step
+# compiles and links through.
+tairix-cc = { path = "../../../tools/cc", version = "=0.0.0", optional = true }
 # The RFC 6335 service-type grammar a manifest's `browses` entries are held
 # to, from the one crate that defines it.
 tairix-net = { path = "../../../lib/net", version = "=0.0.0" }

@@ -1,7 +1,7 @@
 //! Shared supervision witness for the spawn-session QEMU verticals.
 //!
 //! Both freestanding guests (`tests/integration/spawn_session_qemu_aarch64`
-//! and `..._x86_64`) drive their audit sink through this one state machine,
+//! and `..._x86_64`) judge the audit stream through this one state machine,
 //! so the two ports assert the same property and neither can drift.
 //!
 //! # What it witnesses
@@ -28,6 +28,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+use tairix_itest_boot_chassis::{NoFailure, Stream, Verdict, Witness};
 use tairix_log::{Event, EventId, FieldValue};
 
 /// Process name PID 1 is admitted under.
@@ -119,7 +120,7 @@ impl SupervisionWitness {
     /// Fold one audit record in, returning whether the cycle is now complete.
     ///
     /// Idempotent once complete, so a sink may keep calling it.
-    pub fn observe(&self, event: &Event<'_>) -> bool {
+    pub fn passed(&self, event: &Event<'_>) -> bool {
         if event.id == SYSCALL_INVOKED {
             self.observe_syscall(
                 str_field(event, COMM_FIELD).unwrap_or_default(),
@@ -174,6 +175,23 @@ fn str_field<'a>(event: &Event<'a>, key: &str) -> Option<&'a str> {
             FieldValue::Str(text) => Some(text),
             _ => None,
         })
+}
+
+/// The spawn-session vertical passes once the cycle completes; a supervisor
+/// that never replaces the session leaves the run to its deadline.
+impl Witness for SupervisionWitness {
+    type Step = NoFailure;
+
+    fn observe(&self, event: &Event<'_>, stream: Stream) -> Verdict<NoFailure> {
+        if stream != Stream::Audit {
+            return Verdict::Pending;
+        }
+        if self.passed(event) {
+            Verdict::Pass("PID 1 replaced the login session it saw exit")
+        } else {
+            Verdict::Pending
+        }
+    }
 }
 
 #[cfg(test)]

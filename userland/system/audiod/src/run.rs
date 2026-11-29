@@ -337,7 +337,7 @@ mod program {
         let mut reply = [0u8; AUDIO_MAX_REPLY];
         let mut notify = [0u8; NOTIFY_BUF];
         let mut published = None;
-        let timed_out = -i64::from(Errno::TimedOut.as_i32());
+        let timed_out = Errno::TimedOut.to_syscall();
         let mut member = |op: WaitSetOp, mailbox: u64| {
             tairix_rt::waitset_ctl(set, op, WaitSourceKind::PortRoom, mailbox, ROOM_TOKEN) == 0
         };

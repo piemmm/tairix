@@ -49,6 +49,7 @@ pub extern "C" fn on_user_preempt_point(cpu: CpuId) {
 /// taken in kernel mode is safe; preempting a *user* task is the separate
 /// [`on_user_preempt_point`].
 pub extern "C" fn on_timer_tick(cpu: CpuId) {
+    crate::preempt::count_tick(cpu);
     crate::preempt::note_preempt_tick(cpu);
     crate::waitq::timed_wake_sweep();
     crate::watchdog::check_stall(cpu);

@@ -1,23 +1,15 @@
-//! Architecture-neutral syscall-dispatch helpers shared by every
-//! per-architecture dispatch callback (`crate::x86_64::dispatch` on
-//! x86_64, `crate::aarch64::dispatch` on aarch64).
+//! The production syscall-dispatch and user-fault callbacks, and the slot
+//! they read the resident `DispatchHook` through: the same on every port, so
+//! here once. Only the halt an empty slot falls to is the port's own.
 //!
-//! The per-architecture modules differ only in two arch-specific facts:
-//! the `SyscallDispatchFn` typedef the arch port's syscall trampoline
-//! expects, and the bottom-typed halt the empty-slot branch jumps to.
-//! Everything else — reading the kernel-stack `[u64; SYSCALL_MAX_ARGS]`
-//! frame into a [`RawArgs`], encoding a [`tairix_kernel_syscall::SyscallResult`]
-//! into the syscall-return register, and forwarding one syscall through
-//! a slot's resident `DispatchHook` — is identical across architectures
-//! and lives here exactly once (no duplication).
-//!
-//! The module is host-testable and un-gated: the per-architecture
-//! callbacks are thin wrappers that supply the arch `SyscallDispatchFn`
-//! coercion and the halt, while the substantive logic is unit-tested
-//! here once.
+//! Reading the kernel-stack `[u64; SYSCALL_MAX_ARGS]` frame into a
+//! [`RawArgs`], encoding a [`tairix_kernel_syscall::SyscallResult`] into the
+//! syscall-return register and forwarding one syscall through a slot are
+//! host-tested here.
 
 use tairix_abi::{Errno, SYSCALL_MAX_ARGS};
 use tairix_arch_api::backtrace::UserRegisterFrame;
+use tairix_arch_api::fault::SlotError;
 use tairix_kernel_core::{
     reschedule_current, DispatchCallbackSlot, DispatchOutcome, RescheduleAction, UserFaultOutcome,
 };
@@ -52,36 +44,14 @@ pub unsafe fn read_raw_args(args_ptr: *const [u64; SYSCALL_MAX_ARGS]) -> RawArgs
 }
 
 /// Encode a [`tairix_kernel_syscall::SyscallResult`] into the
-/// architecture's syscall-return register.
-///
-/// `Ok(value)` is returned verbatim. `Err(errno)` is encoded as the
-/// two's-complement negation of the `Errno` discriminant — the
-/// standard userland convention is to check the result as `i64` and,
-/// if negative, recover the errno via `(-(result as i64)) as i32`.
-///
-/// The encoding is part of the user/kernel ABI and is exercised by
-/// the `errno_encoding_round_trips_through_i64` unit test below; every
-/// arch port reuses this helper rather than re-deriving the convention
-/// (no duplication).
+/// architecture's syscall-return register: `Ok(value)` verbatim, a refusal
+/// as [`tairix_abi::Errno::to_syscall`]'s `-errno` bit pattern. Every port
+/// encodes through here.
 #[must_use]
-#[allow(
-    clippy::cast_sign_loss,
-    // Documented: an `Errno` discriminant is always positive (≥ 1), so
-    // negating it and storing the bit-pattern as `u64` is precisely the
-    // userland-facing convention this function exists to encode.
-)]
 pub const fn encode_result(result: tairix_kernel_syscall::SyscallResult) -> u64 {
     match result {
         Ok(v) => v,
-        Err(e) => {
-            // `Errno::as_i32()` returns a positive integer (each
-            // discriminant ≥ 1). Cast through `i64` so the negation
-            // is well-defined for any future discriminant up to
-            // `i32::MAX`; `as u64` then reinterprets the negative
-            // `i64` as the bit-pattern user space inspects.
-            let n = e.as_i32() as i64;
-            (-n) as u64
-        }
+        Err(e) => e.to_syscall().cast_unsigned(),
     }
 }
 
@@ -251,12 +221,110 @@ pub unsafe fn terminate_user_fault_via_slot(
     }
 }
 
+/// The slot the resident `DispatchHook` is published through:
+/// `kernel_core::kernel_main` installs it once, in the `Syscall` phase, and
+/// every callback below reads through it.
+pub static DISPATCH_SLOT: DispatchCallbackSlot = DispatchCallbackSlot::new();
+
+/// The syscall dispatch callback: the trap's argument frame forwarded through
+/// the hook in [`DISPATCH_SLOT`]. Only an empty slot halts the CPU, a
+/// boot-ordering failure the install order rules out once user space runs;
+/// an unattributable caller kills its own user context.
+// A safe `extern "C" fn`, as `SyscallDispatchFn` requires; the trap path
+// upholds the frame contract `read_raw_args` documents.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[must_use = "the dispatch callback's return value is sent back to user space as a syscall result"]
+pub extern "C" fn production_dispatch(
+    number: u64,
+    args_ptr: *const [u64; SYSCALL_MAX_ARGS],
+) -> u64 {
+    // SAFETY: the trap path lays the frame out on the kernel stack and passes
+    // a valid pointer that outlives this call.
+    let args = unsafe { read_raw_args(args_ptr) };
+    match dispatch_via_slot(&DISPATCH_SLOT, number, args) {
+        Some(value) => value,
+        None => halt_fail_closed(),
+    }
+}
+
+/// The user-fault resolver: every user data fault is offered here first,
+/// `write` the trap's write verdict. `true` re-runs the instruction, a
+/// task-fatal fault never returns, and `false` sends the trap handler to its
+/// fatal path.
+#[must_use = "the resolution verdict decides whether the trap handler retries or takes its fatal path"]
+// A safe `extern "C" fn`, as `UserFaultResolveFn` requires.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn production_user_fault(
+    address: u64,
+    write: bool,
+    regs: *const UserRegisterFrame,
+) -> bool {
+    // SAFETY: the trap handler holds the frame live across this call, or
+    // passes null; the slot helper narrows it with `as_ref`.
+    unsafe { resolve_user_fault_via_slot(&DISPATCH_SLOT, address, write, regs) }
+}
+
+/// The user-fault terminator: a user exception that is neither a syscall nor
+/// resolvable ends its task here and the CPU stays alive; `false` sends the
+/// trap handler to its fatal path.
+#[must_use = "the verdict decides whether the trap handler halts or the killed task's suspension carried the CPU away"]
+// A safe `extern "C" fn`, as `UserFaultTerminateFn` requires.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn production_user_fault_terminate(
+    fault_pc: u64,
+    regs: *const UserRegisterFrame,
+) -> bool {
+    // SAFETY: the trap handler holds the frame live across this call, or
+    // passes null; the slot helper narrows it with `as_ref`.
+    unsafe { terminate_user_fault_via_slot(&DISPATCH_SLOT, fault_pc, regs) }
+}
+
+/// Install the production callbacks — the syscall dispatcher, the user-fault
+/// resolver and its terminator — once, before user space can trap.
+///
+/// # Errors
+///
+/// [`SlotError::AlreadyInstalled`] where one was already installed.
+pub fn install_production_callbacks() -> Result<(), SlotError> {
+    tairix_arch_api::syscall::set_dispatch_callback(production_dispatch)?;
+    tairix_arch_api::fault::set_user_fault_resolver(production_user_fault)?;
+    tairix_arch_api::fault::set_user_fault_terminator(production_user_fault_terminate)
+}
+
+#[cfg(all(freestanding, kernel_isa = "aarch64"))]
+fn halt_fail_closed() -> ! {
+    tairix_arch_aarch64::halt_current_cpu()
+}
+
+#[cfg(all(freestanding, kernel_isa = "riscv64"))]
+fn halt_fail_closed() -> ! {
+    tairix_arch_riscv64::halt_current_hart()
+}
+
+#[cfg(all(freestanding, kernel_isa = "x86_64"))]
+fn halt_fail_closed() -> ! {
+    tairix_arch_x86_64::kernel_arch::halt()
+}
+
+/// A host build has no CPU to park, so a test reaching the fail-closed branch
+/// sees a panic it can observe.
+#[cfg(not(freestanding))]
+fn halt_fail_closed() -> ! {
+    panic!("kernel halted (production dispatch fail-closed branch)")
+}
+
+// The callbacks keep the types the arch API's slots take: a drift in ABI,
+// parameters or return type fails to compile here.
+const _: tairix_arch_api::syscall::SyscallDispatchFn = production_dispatch;
+const _: tairix_arch_api::fault::UserFaultResolveFn = production_user_fault;
+const _: tairix_arch_api::fault::UserFaultTerminateFn = production_user_fault_terminate;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::boxed::Box;
     use tairix_abi::Errno;
-    use tairix_kernel_core::{DispatchHook, RescheduleAction};
+    use tairix_kernel_core::{forever, DispatchHook, RescheduleAction};
 
     /// Hook that returns a caller-supplied [`DispatchOutcome`] for
     /// each invocation — and, for the user-fault path, a caller-supplied
@@ -367,7 +435,7 @@ mod tests {
     #[test]
     fn dispatch_via_slot_returns_encoded_ok_when_hook_returns_ok() {
         let slot = DispatchCallbackSlot::new();
-        let hook: &'static StaticHook = Box::leak(Box::new(StaticHook {
+        let hook: &'static StaticHook = forever(Box::new(StaticHook {
             outcome: DispatchOutcome::Returned(Ok(0x42)),
             fault_outcome: UserFaultOutcome::Unhandled,
         }));
@@ -380,7 +448,7 @@ mod tests {
     #[test]
     fn dispatch_via_slot_returns_encoded_err_when_hook_returns_errno() {
         let slot = DispatchCallbackSlot::new();
-        let hook: &'static StaticHook = Box::leak(Box::new(StaticHook {
+        let hook: &'static StaticHook = forever(Box::new(StaticHook {
             outcome: DispatchOutcome::Returned(Err(Errno::PermissionDenied)),
             fault_outcome: UserFaultOutcome::Unhandled,
         }));
@@ -409,7 +477,7 @@ mod tests {
     #[test]
     fn dispatch_via_slot_never_halts_on_no_caller_context() {
         let slot = DispatchCallbackSlot::new();
-        let hook: &'static StaticHook = Box::leak(Box::new(StaticHook {
+        let hook: &'static StaticHook = forever(Box::new(StaticHook {
             outcome: DispatchOutcome::NoCallerContext { cpu: 0 },
             fault_outcome: UserFaultOutcome::Unhandled,
         }));
@@ -433,7 +501,7 @@ mod tests {
         // A `Reschedule` outcome on a CPU with no published user kthread
         // (the host has none) falls back to an ordinary encoded return.
         let slot = DispatchCallbackSlot::new();
-        let hook: &'static StaticHook = Box::leak(Box::new(StaticHook {
+        let hook: &'static StaticHook = forever(Box::new(StaticHook {
             outcome: DispatchOutcome::Reschedule {
                 result: Ok(0x7),
                 action: RescheduleAction::Yield,
@@ -450,7 +518,7 @@ mod tests {
     #[test]
     fn resolve_user_fault_via_slot_reports_a_resolved_fault() {
         let slot = DispatchCallbackSlot::new();
-        let hook: &'static StaticHook = Box::leak(Box::new(StaticHook {
+        let hook: &'static StaticHook = forever(Box::new(StaticHook {
             outcome: DispatchOutcome::NoCallerContext { cpu: 0 },
             fault_outcome: UserFaultOutcome::Resolved,
         }));
@@ -478,7 +546,7 @@ mod tests {
         });
 
         let slot = DispatchCallbackSlot::new();
-        let hook: &'static StaticHook = Box::leak(Box::new(StaticHook {
+        let hook: &'static StaticHook = forever(Box::new(StaticHook {
             outcome: DispatchOutcome::NoCallerContext { cpu: 0 },
             fault_outcome: UserFaultOutcome::Unhandled,
         }));
@@ -496,7 +564,7 @@ mod tests {
         // kthread (the host has none) cannot resume the reclaimed task:
         // the helper reports unresolved so the arch port halts.
         let slot = DispatchCallbackSlot::new();
-        let hook: &'static StaticHook = Box::leak(Box::new(StaticHook {
+        let hook: &'static StaticHook = forever(Box::new(StaticHook {
             outcome: DispatchOutcome::NoCallerContext { cpu: 0 },
             fault_outcome: UserFaultOutcome::Terminated { cpu: 51 },
         }));
@@ -517,7 +585,7 @@ mod tests {
         // host the helper still reports unresolved (the port's fatal path),
         // but the disposition it acted on was the task-fatal one.
         let slot = DispatchCallbackSlot::new();
-        let hook: &'static StaticHook = Box::leak(Box::new(StaticHook {
+        let hook: &'static StaticHook = forever(Box::new(StaticHook {
             outcome: DispatchOutcome::NoCallerContext { cpu: 0 },
             fault_outcome: UserFaultOutcome::Terminated { cpu: 52 },
         }));
@@ -553,7 +621,7 @@ mod tests {
         // disposition it acted on was the task-fatal one — the CPU is never
         // halted while a task could have been killed instead.
         let slot = DispatchCallbackSlot::new();
-        let hook: &'static StaticHook = Box::leak(Box::new(StaticHook {
+        let hook: &'static StaticHook = forever(Box::new(StaticHook {
             outcome: DispatchOutcome::NoCallerContext { cpu: 0 },
             fault_outcome: UserFaultOutcome::Terminated { cpu: 53 },
         }));
@@ -572,7 +640,7 @@ mod tests {
         // "could not terminate" (false → fatal path), never as "retry".
         for outcome in [UserFaultOutcome::Resolved, UserFaultOutcome::Unhandled] {
             let slot = DispatchCallbackSlot::new();
-            let hook: &'static StaticHook = Box::leak(Box::new(StaticHook {
+            let hook: &'static StaticHook = forever(Box::new(StaticHook {
                 outcome: DispatchOutcome::NoCallerContext { cpu: 0 },
                 fault_outcome: outcome,
             }));
@@ -584,5 +652,19 @@ mod tests {
                 "terminate must never return retry for {outcome:?}"
             );
         }
+    }
+
+    /// The one test that claims the process-wide slots, since parallel tests
+    /// claiming them would race.
+    #[test]
+    fn the_production_callbacks_are_installed_once() {
+        assert_eq!(install_production_callbacks(), Ok(()));
+        assert!(tairix_arch_api::syscall::dispatch_callback().is_some());
+        assert!(tairix_arch_api::fault::user_fault_resolver().is_some());
+        assert!(tairix_arch_api::fault::user_fault_terminator().is_some());
+        assert_eq!(
+            install_production_callbacks(),
+            Err(SlotError::AlreadyInstalled)
+        );
     }
 }

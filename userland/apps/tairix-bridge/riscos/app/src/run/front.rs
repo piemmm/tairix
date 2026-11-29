@@ -7,6 +7,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use tairix_abi::origin::ProcId;
 use tairix_abi::process::{DOCUMENT_ROLE_ARG, DOCUMENT_WRITABLE_ROLE_ARG, STDIN};
 use tairix_abi::window_ipc::{DocumentsRefusal, PickPurpose, WindowEvent};
 use tairix_abi::Errno;
@@ -19,8 +20,9 @@ use tairix_geometry::{Region, Scale};
 use tairix_input::InputEvent;
 use tairix_machines::window::{Sheet, SheetEvent, SheetWindow};
 use tairix_raster::Surface;
-use tairix_riscos_app::begin::real_time;
+use tairix_riscos_app::begin::{self, real_time};
 use tairix_riscos_app::events::{LAUNCH_PLACED, SESSION_STARTED};
+use tairix_riscos_app::kept::{Kept, SessionId};
 use tairix_riscos_app::provenance::{placement, Asked as Placed, Documents, Placement, Volume};
 use tairix_riscos_app::settings::{Edited, Form, Settings};
 use tairix_riscos_app::slot::{self, Asked as SlotAsked};
@@ -52,8 +54,8 @@ pub const APP_NAME: &str = "TAIRiXBridge";
 /// The window client.
 pub type Client = WindowClient<app::RtWindowTransport>;
 
-/// A session, by the order it was made in: never used again.
-pub type SessionId = u64;
+/// Said when a file to run could not be handed to its session.
+const LET_GO_UNHANDED: &str = "a file to run was let go: there was no room to hand it over";
 
 /// Wait-set tokens: the workers', then each session's read and write pipes
 /// and its HostFS worker's wake by its id.
@@ -188,7 +190,7 @@ struct App {
     /// Each started session's HostFS worker, until its server is let go.
     hostfs: OrderedMap<SessionId, HostFs>,
     /// Files for a session to run that came before its HostFS started.
-    undelivered: Vec<(SessionId, Handed)>,
+    undelivered: Kept<Handed>,
     next_id: SessionId,
     /// The shared session, where it runs.
     shared: Option<SessionId>,
@@ -205,12 +207,13 @@ struct App {
     quit: bool,
 }
 
-/// The time zones not had, for `why`: said, every session then keeping UTC.
-fn zones_unread(why: &str) {
-    app::report(
-        APP_NAME,
-        format_args!("the time zones could not be read ({why}): sessions keep UTC"),
-    );
+/// `handed` given to `hostfs` to deliver: said where there was no room.
+fn hand_over(hostfs: &HostFs, handed: Handed) {
+    if !hostfs.submit(hostfs::Job::Deliver {
+        handed: Some(handed),
+    }) {
+        app::report(APP_NAME, LET_GO_UNHANDED);
+    }
 }
 
 /// Hand `job` to `worker`, its queue grown where full: false where there
@@ -396,33 +399,12 @@ impl App {
     /// `handed` delivered on `session`'s `Transfer` by its HostFS worker, or
     /// kept for the worker until the session has started.
     fn deliver(&mut self, session: SessionId, handed: Handed) {
-        let let_go = match self.hostfs.get(&session) {
-            Some(hostfs) => !hostfs.submit(hostfs::Job::Deliver {
-                handed: Some(handed),
-            }),
-            None if self.undelivered.try_reserve(1).is_ok() => {
-                self.undelivered.push((session, handed));
-                false
-            }
-            None => true,
-        };
-        if let_go {
-            app::report(
-                APP_NAME,
-                "a file to run was let go: there was no room to hand it over",
-            );
-        }
-    }
-
-    /// The files kept for `session`, in order, each taken out for `each`.
-    fn take_kept(&mut self, session: SessionId, mut each: impl FnMut(&mut Self, Handed)) {
-        let mut at = 0;
-        while let Some(id) = self.undelivered.get(at).map(|(id, _)| *id) {
-            if id == session {
-                let (_, handed) = self.undelivered.remove(at);
-                each(self, handed);
-            } else {
-                at += 1;
+        match self.hostfs.get(&session) {
+            Some(hostfs) => hand_over(hostfs, handed),
+            None => {
+                if self.undelivered.keep(session, handed).is_err() {
+                    app::report(APP_NAME, LET_GO_UNHANDED);
+                }
             }
         }
     }
@@ -468,27 +450,20 @@ impl App {
         }
     }
 
-    /// The zone store asked for: a blocking request, made at bring-up while
-    /// no frame is owed.
-    fn ask_zone(&mut self) {
-        let asked = match (self.client.zone_store(), self.client.session()) {
-            (Ok(handle), Some(grantor)) => {
-                if submit(
-                    &self.files,
-                    files::Job::Zone { handle, grantor },
-                    files::JOBS,
-                ) {
-                    Ok(())
-                } else {
-                    drop(File::from_delegation_by(handle, grantor));
-                    Err(String::from("there was no room to read them"))
-                }
-            }
-            (Err(err), _) => Err(alloc::format!("the desktop refused them ({err})")),
-            (Ok(_), None) => Err(String::from("the desktop named no session")),
+    /// The zone store asked of `grantor`, the desktop's session: a blocking
+    /// request, made at bring-up while no frame is owed.
+    fn ask_zone(&mut self, grantor: ProcId) {
+        let handle = match begin::granted(self.client.zone_store()) {
+            Ok(handle) => handle,
+            Err(said) => return app::report(APP_NAME, said),
         };
-        if let Err(why) = asked {
-            zones_unread(&why);
+        if !submit(
+            &self.files,
+            files::Job::Zone { handle, grantor },
+            files::JOBS,
+        ) {
+            drop(File::from_delegation_by(handle, grantor));
+            app::report(APP_NAME, begin::unread("there was no room to read them"));
         }
     }
 
@@ -585,7 +560,7 @@ impl App {
             }
             files::Done::Documents(Err(why)) => self.documents_refused(&why),
             files::Done::Zone(Ok(store)) => self.zone = Some(store),
-            files::Done::Zone(Err(why)) => zones_unread(&why),
+            files::Done::Zone(Err(why)) => app::report(APP_NAME, begin::unread(why)),
             files::Done::Started { session, started } => self.started(session, started),
             files::Done::Taken { taken, shared } => match taken {
                 Ok((handed, volume)) => self.place(handed, volume, shared),
@@ -651,7 +626,10 @@ impl App {
                         plan.guest.bytes() >> 20
                     ),
                 );
-                self.take_kept(id, |app, handed| app.deliver(id, handed));
+                if let Some(hostfs) = self.hostfs.get(&id) {
+                    self.undelivered
+                        .take(id, |handed| hand_over(hostfs, handed));
+                }
             }
             Err(unstarted) => {
                 let why = match unstarted {
@@ -668,16 +646,16 @@ impl App {
     /// Session `id` did not start, for `why`: said in its window, with each
     /// file kept for it.
     fn unstarted(&mut self, id: SessionId, why: &str) {
-        if let Some(session) = self.session_mut(id) {
-            session.refused(why);
-        }
-        self.take_kept(id, |app, handed| {
-            if let Some(session) = app.session_mut(id) {
-                session.note(alloc::format!(
-                    "{} could not be run: its session did not start.",
-                    handed.name
-                ));
-            }
+        let Some(session) = self.sessions.iter_mut().find(|session| session.id() == id) else {
+            self.undelivered.forget(id);
+            return;
+        };
+        session.refused(why);
+        self.undelivered.take(id, |handed| {
+            session.note(alloc::format!(
+                "{} could not be run: its session did not start.",
+                handed.name
+            ));
         });
     }
 
@@ -931,7 +909,7 @@ impl App {
     /// Session `id`'s files let go, and it the shared session no longer.
     fn files_let_go(&mut self, id: SessionId) {
         self.end_hostfs(id);
-        self.undelivered.retain(|(kept, _)| *kept != id);
+        self.undelivered.forget(id);
         if self.shared == Some(id) {
             self.shared = None;
         }
@@ -1289,7 +1267,7 @@ pub fn run() -> i32 {
         refusals,
         sessions: Vec::new(),
         hostfs: OrderedMap::new(),
-        undelivered: Vec::new(),
+        undelivered: Kept::default(),
         next_id: 0,
         shared: None,
         documents: Documents::Asking,
@@ -1301,7 +1279,7 @@ pub fn run() -> i32 {
         quit: false,
     };
     app.settings_landed();
-    app.ask_zone();
+    app.ask_zone(server);
     app.ask_font();
     app.open_shared();
     app.launched_with();

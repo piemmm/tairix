@@ -41,6 +41,8 @@
 #[cfg(wild_fault_x86_64)]
 mod program {
     use tairix_abi::FAULT_EXIT_STATUS;
+    use tairix_test_program_support::run_children;
+    use tairix_test_wild_fault_wire::{Role, FAULTING};
 
     /// A `static` in the program's own data image, used purely for its
     /// address: the image builder maps data pages No-Execute, so calling
@@ -87,53 +89,23 @@ mod program {
         22
     }
 
-    /// Spawn the child registered at `path` and reap it, asserting it exited
-    /// with [`FAULT_EXIT_STATUS`]. Returns `0` on success or a code derived
-    /// from `fail_code` naming which step failed.
-    fn run_child(path: &[u8], fail_code: i32) -> i32 {
-        let pid = tairix_rt::spawn(path);
-        if pid <= 0 {
-            return fail_code;
-        }
-        let mut code = 0i32;
-        if tairix_rt::wait_exit(pid, &mut code) < 0 {
-            return fail_code + 1;
-        }
-        if code != FAULT_EXIT_STATUS {
-            return fail_code + 2;
-        }
-        0
-    }
-
     /// The `parent` role body: drive the three faulting children through the
     /// production spawn + wait path and assert each was fault-killed.
     /// Reaching the end proves no child's exception took the CPU with it.
     fn parent() -> i32 {
-        let failed = run_child(b"/bin/wf-jump", 10);
-        if failed != 0 {
-            return failed;
-        }
-        let failed = run_child(b"/bin/wf-ud", 13);
-        if failed != 0 {
-            return failed;
-        }
-        let failed = run_child(b"/bin/wf-gp", 16);
-        if failed != 0 {
-            return failed;
-        }
-        0
+        run_children(10, &FAULTING.map(|role| (role.path(), FAULT_EXIT_STATUS)))
     }
 
-    /// Program entry point: dispatch on the role argument the registry entry
+    /// Program entry point: dispatch on the role word the registry row
     /// pinned (`arg(1)`). An absent or unknown role is a wiring defect and a
     /// distinct failure code (fail closed, never a default role).
     fn main() -> i32 {
-        match tairix_rt::arg(1) {
-            Some(b"parent") => parent(),
-            Some(b"jump") => jump(),
-            Some(b"ud") => invalid_opcode(),
-            Some(b"gp") => privileged(),
-            _ => 5,
+        match tairix_rt::arg(1).and_then(Role::of_word) {
+            Some(Role::Parent) => parent(),
+            Some(Role::Jump) => jump(),
+            Some(Role::InvalidOpcode) => invalid_opcode(),
+            Some(Role::Privileged) => privileged(),
+            None => 5,
         }
     }
 

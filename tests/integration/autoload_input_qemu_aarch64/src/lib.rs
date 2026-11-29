@@ -1,6 +1,6 @@
 //! The autoload desktop vertical's **interaction contract**: the shared
 //! readiness markers each stage of the scripted click-through waits on,
-//! which the freestanding test kernel's PASS gate (`src/main.rs`) and the
+//! which the freestanding test kernel's PASS gate (`src/kernel.rs`) and the
 //! host-side runner's screendump keys and step gates (`tools/xtask`
 //! `qemu_tests`) both import, so the script and its observers can never
 //! drift (`plans/APPWIN.md` AW3 + AW4).

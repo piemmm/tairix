@@ -18,6 +18,9 @@
 //! [`TaskCtx::rsp`]. Recovery is the symmetric pop. Caller-saved
 //! registers (rax/rcx/rdx/rsi/rdi/r8..r11) carry no live state across
 //! the call boundary by ABI definition and therefore need not be saved.
+//! `RFLAGS.IF` is processor continuation state: it is saved with each
+//! suspended continuation so one parked masked never hands its mask to
+//! the next.
 //!
 //! The `repr(C)` layout pins the field order so the inline assembly in
 //! `switch` can address the save slot by a fixed offset (`+0x00`).
@@ -85,7 +88,7 @@ impl TaskCtx {
     ///
     /// [`PrepareError::Misaligned`] if the region's top is not 16-byte
     /// aligned (System V AMD64 §3.2.2); [`PrepareError::TooSmall`] if it
-    /// does not have room for the synthesised frame (9 × 8 bytes).
+    /// does not have room for the synthesised frame (10 × 8 bytes).
     pub fn prepare(
         &mut self,
         stack: KernelStackRegion,
@@ -94,31 +97,24 @@ impl TaskCtx {
     ) -> Result<(), PrepareError> {
         // Frame layout the resume half of `switch` expects to pop, in
         // ascending address order from `rsp`. This must match the actual
-        // `popq` order in `context.s` (rdi first, then r15..rbp, then
-        // `ret`), *not* the push order of the suspend half:
+        // `popq` order in `context.s` (the interrupt word, rdi, r15..rbp,
+        // then `ret`), *not* the push order of the suspend half:
         //
-        //   [rsp + 0x00]  rdi  (first SysV arg, seeded to `arg`)
-        //   [rsp + 0x08]  r15  (callee-saved, seeded to 0)
-        //   [rsp + 0x10]  r14  (   "       ", seeded to 0)
-        //   [rsp + 0x18]  r13  (   "       ", seeded to 0)
-        //   [rsp + 0x20]  r12  (   "       ", seeded to 0)
-        //   [rsp + 0x28]  rbx  (   "       ", seeded to 0)
-        //   [rsp + 0x30]  rbp  (   "       ", seeded to 0)
-        //   [rsp + 0x38]  ret  (popped by `ret`, seeded to `entry`)
-        //   [rsp + 0x40]  pad  (16-byte alignment; never read)
-        //
-        // `rdi` is at offset 0 because the resume half's first `popq` is
-        // `popq %rdi`; seeding `arg` anywhere else (e.g. at the suspend
-        // half's *push* offset) would deliver `arg` in the wrong
-        // register and enter `entry` with `%rdi == 0`.
+        //   [rsp + 0x00]  IF   (`u64::MAX` means inherit on first entry)
+        //   [rsp + 0x08]  rdi  (first SysV arg, seeded to `arg`)
+        //   [rsp + 0x10]  r15  (callee-saved, seeded to 0)
+        //   [rsp + 0x18]  r14  (   "       ", seeded to 0)
+        //   [rsp + 0x20]  r13  (   "       ", seeded to 0)
+        //   [rsp + 0x28]  r12  (   "       ", seeded to 0)
+        //   [rsp + 0x30]  rbx  (   "       ", seeded to 0)
+        //   [rsp + 0x38]  rbp  (   "       ", seeded to 0)
+        //   [rsp + 0x40]  ret  (popped by `ret`, seeded to `entry`)
+        //   [rsp + 0x48]  pad  (16-byte alignment; never read)
         //
         // The trailing pad word makes the trampoline land at
-        // `(%rsp + 8) % 16 == 0`: the resume pops 7 words (rdi + 6
-        // callee registers) and then `ret` pops the 8th (the return
-        // address), leaving `%rsp == stack_top - 8`. Because `stack_top`
-        // is 16-byte aligned, the entry then observes the System V
-        // AMD64 §3.2.2 alignment a `call` would have produced. Without
-        // the pad, `entry` would run on a stack misaligned by 8.
+        // `(%rsp + 8) % 16 == 0`: the resume pops nine words, the last the
+        // return address, leaving `%rsp == stack_top - 8`, the System V
+        // AMD64 §3.2.2 alignment a `call` would have produced.
         let frame = stack.seed_frame(FRAME_BYTES)?;
         let p = frame.cast::<u64>();
         // SAFETY: `seed_frame` returned `FRAME_BYTES` of the region, which
@@ -127,15 +123,15 @@ impl TaskCtx {
         // is a multiple of 8, so `p` is aligned for the `u64` writes below
         // and every index stays inside the frame.
         unsafe {
-            // rdi <- arg (popped first by the resume half).
-            p.write(arg as u64);
-            // r15, r14, r13, r12, rbx, rbp <- zero (popped next).
-            for i in 1..7 {
+            p.write(INITIAL_IF_INHERIT);
+            p.add(1).write(arg as u64);
+            // r15, r14, r13, r12, rbx, rbp <- zero.
+            for i in 2..8 {
                 p.add(i).write(0);
             }
             // return address <- entry (consumed by `ret`).
-            p.add(7).write(entry as usize as u64);
-            // p.add(8) is the alignment pad — never read by the resume
+            p.add(8).write(entry as usize as u64);
+            // p.add(9) is the alignment pad — never read by the resume
             // half, so it is left at the stack's existing contents.
         }
         self.rsp = frame.addr().get() as u64;
@@ -144,12 +140,16 @@ impl TaskCtx {
 }
 
 /// Byte size of the initial resume frame [`TaskCtx::prepare`] writes.
-/// Nine 8-byte slots: `rdi`, six callee-saved registers, the initial
-/// return address, and a trailing 16-byte alignment pad so the
-/// trampoline is entered with the System V AMD64 `(%rsp + 8) % 16 == 0`
-/// invariant. The const-asserts below keep this in step with the
-/// `popq` sequence in `context.s`.
-const FRAME_BYTES: usize = 9 * 8;
+/// Ten 8-byte slots: the interrupt word, `rdi`, six callee-saved
+/// registers, the initial return address, and a trailing 16-byte
+/// alignment pad so the trampoline is entered with the System V AMD64
+/// `(%rsp + 8) % 16 == 0` invariant. The const-asserts below keep this in
+/// step with the `popq` sequence in `context.s`.
+const FRAME_BYTES: usize = 10 * 8;
+
+/// The interrupt-word marker that tells the resume half to inherit the
+/// dispatcher's current `IF` on a task's first entry.
+const INITIAL_IF_INHERIT: u64 = u64::MAX;
 
 /// Compile-time pinning of the [`TaskCtx`] layout. The `switch`
 /// inline assembly addresses `TaskCtx::rsp` by the constant offset
@@ -157,13 +157,10 @@ const FRAME_BYTES: usize = 9 * 8;
 #[allow(dead_code)] // const-assert; never referenced at runtime.
 const TASK_CTX_LAYOUT_PINNED: () = {
     assert!(size_of::<TaskCtx>() == 8);
-    // The frame is written as `u64` slots through a pointer whose base is
-    // `STACK_ALIGN`-aligned minus this, so it must keep that base aligned
-    // for `u64`. It is deliberately *not* a multiple of `STACK_ALIGN`: the
-    // trailing pad is what lands `entry` on the System V alignment a `call`
-    // would have produced.
-    assert!(FRAME_BYTES.is_multiple_of(size_of::<u64>()));
-    assert!(!FRAME_BYTES.is_multiple_of(STACK_ALIGN));
+    // The resume pops every slot but the pad, so a frame that is a
+    // multiple of `STACK_ALIGN` lands `entry` at `top - 8`, the alignment a
+    // `call` produces.
+    assert!(FRAME_BYTES.is_multiple_of(STACK_ALIGN));
 };
 
 // --- Context switch primitive ---------------------------------------
@@ -212,14 +209,16 @@ extern "C" {
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub unsafe fn switch(prev: *mut TaskCtx, next: *mut TaskCtx) {
     // SAFETY: forwarded from the caller's contract. The assembly
-    // implementation in `context.s` saves r15/r14/r13/r12/rbx/rbp +
-    // implicit return address to `*prev`'s stack, swaps `rsp`, and
+    // implementation in `context.s` saves rbp/rbx/r12..r15/rdi, `IF` and
+    // the implicit return address to `*prev`'s stack, swaps `rsp`, and
     // restores from `*next`'s stack.
     unsafe { tairix_arch_x86_64_switch(prev, next) }
 }
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use core::mem::{align_of, offset_of};
     use core::ptr::NonNull;
@@ -285,7 +284,7 @@ mod tests {
         );
     }
 
-    /// 16-byte aligned, but well below the 72-byte frame.
+    /// 16-byte aligned, but well below the 80-byte frame.
     #[test]
     fn prepare_rejects_too_small_stack() {
         let mut stack = Stack::new();
@@ -311,18 +310,48 @@ mod tests {
         // guaranteed to share an address.
         let entry: unsafe extern "C" fn(usize) -> ! = host_entry;
         c.prepare(region, entry, 0xCAFE).unwrap();
-        // rsp should be `top - 72` (8 frame words + the alignment pad).
-        assert_eq!(c.rsp, top - 72);
-        // Verify the frame layout the resume epilogue will pop, in the
-        // `context.s` `popq` order: rdi, then r15..rbp, then `ret`.
+        assert_eq!(c.rsp, top - 80);
+        // In the `context.s` `popq` order: the interrupt word, rdi, then
+        // r15..rbp, then `ret`.
         let frame = &stack.0[STACK_WORDS - FRAME_BYTES / size_of::<u64>()..];
-        // rdi <- arg (popped first).
-        assert_eq!(frame[0], 0xCAFE);
-        // r15, r14, r13, r12, rbx, rbp <- zero.
-        for slot in &frame[1..7] {
+        assert_eq!(frame[0], INITIAL_IF_INHERIT);
+        assert_eq!(frame[1], 0xCAFE);
+        for slot in &frame[2..8] {
             assert_eq!(*slot, 0);
         }
-        // return address <- entry (consumed by `ret`).
-        assert_eq!(frame[7], entry as *const () as usize as u64);
+        assert_eq!(frame[8], entry as *const () as usize as u64);
+    }
+
+    /// The suspend half keeps `IF` alone, and the resume half pops it first
+    /// and restores it after every register, inheriting on the first-entry
+    /// marker.
+    #[test]
+    fn the_switch_carries_the_interrupt_flag_alone() {
+        use std::vec::Vec;
+
+        let code: Vec<Vec<&str>> = include_str!("context.s")
+            .lines()
+            .map(|l| {
+                l.split("//")
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .collect()
+            })
+            .filter(|l: &Vec<&str>| !l.is_empty())
+            .collect();
+        let at = |line: &str| {
+            code.iter()
+                .position(|l| l.iter().copied().eq(line.split_whitespace()))
+        };
+        let saved = at("pushfq").expect("IF save");
+        assert_eq!(code[saved + 1], ["andq", "$0x200,", "(%rsp)"]);
+        let resumed = at("movq 0(%rsi), %rsp").expect("stack swap");
+        assert_eq!(code[resumed + 1], ["popq", "%rax"]);
+        let last_pop = at("popq %rbp").expect("last register");
+        let inherit = at("je 1f").expect("inherit test");
+        assert!(at("cmpq $-1, %rax").is_some_and(|cmp| last_pop < cmp && cmp < inherit));
+        assert!(at("sti").is_some_and(|sti| inherit < sti));
+        assert!(at("cli").is_some_and(|cli| inherit < cli));
     }
 }

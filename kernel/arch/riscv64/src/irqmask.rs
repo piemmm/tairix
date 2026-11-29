@@ -17,7 +17,7 @@
 #[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
 use tairix_sync::irq::NopInterruptControl;
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
-use tairix_sync::irq::{InterruptControl, IrqState};
+use tairix_sync::irq::{InterruptControl, InterruptPark, IrqState};
 
 /// The interrupt-masking primitive host-testable code on this port names.
 ///
@@ -77,7 +77,8 @@ pub struct SstatusIrqControl;
 // prior interrupt-enable state; `restore` re-sets `sstatus.SIE` only when it
 // was set before, leaving an already-masked state masked (reentrant), exactly
 // as the trait requires. Both CSR operations are well-defined in S-mode and
-// touch only the interrupt-enable bit.
+// touch only the interrupt-enable bit. Neither block is `nomem`, so each is
+// the compiler barrier the trait requires.
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 unsafe impl InterruptControl for SstatusIrqControl {
     type State = SstatusState;
@@ -88,7 +89,7 @@ unsafe impl InterruptControl for SstatusIrqControl {
         // and reads the prior `sstatus` into `prev`; it touches only the
         // interrupt-enable bit.
         unsafe {
-            core::arch::asm!("csrrci {0}, sstatus, 2", out(reg) prev, options(nomem, nostack));
+            core::arch::asm!("csrrci {0}, sstatus, 2", out(reg) prev, options(nostack));
         }
         SstatusState {
             irqs_were_enabled: prev & crate::trap::SSTATUS_SIE != 0,
@@ -101,9 +102,31 @@ unsafe impl InterruptControl for SstatusIrqControl {
             // S-mode interrupts exactly as they were before the paired
             // disable.
             unsafe {
-                core::arch::asm!("csrs sstatus, {0}", in(reg) crate::trap::SSTATUS_SIE, options(nomem, nostack));
+                core::arch::asm!("csrs sstatus, {0}", in(reg) crate::trap::SSTATUS_SIE, options(nostack));
             }
         }
+    }
+}
+
+// SAFETY: clearing `sstatus.SIE` leaves an interrupt pending; `wfi` wakes on a
+// pending interrupt whatever `SIE` says and changes no mask; setting `SIE`
+// takes the pending interrupt. The helpers' blocks are not `nomem`, so each is
+// a compiler barrier.
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+unsafe impl InterruptPark for SstatusIrqControl {
+    unsafe fn mask() {
+        // SAFETY: only `sstatus.SIE` changes; the caller unmasks.
+        unsafe { crate::trap::set_supervisor_interrupts(false) }
+    }
+
+    unsafe fn wait_masked() {
+        // SAFETY: the caller holds S-mode interrupt taking masked.
+        unsafe { crate::trap::wait_for_interrupt() }
+    }
+
+    unsafe fn unmask() {
+        // SAFETY: the caller vouches for the handlers a pending interrupt reaches.
+        unsafe { crate::trap::set_supervisor_interrupts(true) }
     }
 }
 

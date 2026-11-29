@@ -76,7 +76,7 @@ use tairix_abi::SYSCALL_MAX_ARGS;
 /// (e.g. an IPC or console buffer), so the caller must ensure any pointer/len
 /// pair it marshals into `args` denotes memory it may legitimately expose for
 /// the duration of the call.
-#[cfg(abi_trap_x86_64)]
+#[cfg(abi_trap_native_x86_64)]
 #[inline]
 #[must_use]
 pub unsafe fn raw_syscall(number: u64, args: [u64; SYSCALL_MAX_ARGS]) -> u64 {
@@ -116,7 +116,7 @@ pub unsafe fn raw_syscall(number: u64, args: [u64; SYSCALL_MAX_ARGS]) -> u64 {
 /// # Safety
 ///
 /// See the x86_64 [`raw_syscall`] overload.
-#[cfg(abi_trap_aarch64)]
+#[cfg(abi_trap_native_aarch64)]
 #[inline]
 #[must_use]
 pub unsafe fn raw_syscall(number: u64, args: [u64; SYSCALL_MAX_ARGS]) -> u64 {
@@ -149,7 +149,7 @@ pub unsafe fn raw_syscall(number: u64, args: [u64; SYSCALL_MAX_ARGS]) -> u64 {
 /// # Safety
 ///
 /// See the x86_64 [`raw_syscall`] overload.
-#[cfg(abi_trap_riscv64)]
+#[cfg(abi_trap_native_riscv64)]
 #[inline]
 #[must_use]
 pub unsafe fn raw_syscall(number: u64, args: [u64; SYSCALL_MAX_ARGS]) -> u64 {
@@ -294,7 +294,7 @@ pub mod seam {
     /// The register the kernel answers a refusal of `errno` with: `-errno`.
     #[must_use]
     pub fn refusal(errno: Errno) -> u64 {
-        u64::from_ne_bytes((-i64::from(errno.as_i32())).to_ne_bytes())
+        u64::from_ne_bytes((errno.to_syscall()).to_ne_bytes())
     }
 
     /// Called by `raw_syscall` on the host. Records the call and returns the

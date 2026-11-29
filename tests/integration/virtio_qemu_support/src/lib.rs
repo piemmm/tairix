@@ -1,47 +1,83 @@
-//! Shared bring-up scaffolding for the Stage 4.D Item 4 virtio QEMU
-//! integration tests (no duplication).
+//! The virtio verticals, on every port, over the production boot: once it
+//! completes, the port provisions the device a vertical names — a PCI
+//! function the boot's probe published, or a `virtio,mmio` slot of the device
+//! tree the boot read — binds and arms its interrupt on the production table,
+//! loads the signed driver through the production load gate, reloads it, has
+//! the reloaded driver drive the device through the vertical's tail, and
+//! unloads it.
 //!
-//! Every per-device QEMU vertical (virtio-blk, virtio-input) on every
-//! architecture (x86_64 PCI, riscv64 `virt`-board MMIO) boots the
-//! production kernel pipeline, then on observing
-//! `AuditEvent::BootCompleted` performs an architecture-specific bring-up
-//! (carve a per-device DMA region, provision a transport, wire the device
-//! interrupt, mint a `KernelVirtioHost`, load a signed `.rxe`) and runs
-//! the *shared* device-agnostic `load → reload → device round-trip →
-//! unload` lifecycle. Only the per-device tail differs, and even that is
-//! shared across arches: the `virtio_blk_round_trip` and filesystem/users
-//! tails are generic over the `tairix_virtio::Transport` trait
-//! so the PCI and MMIO verticals run identical device code.
+//! A vertical's kernel is one `virtio_kernel!` naming one of the verticals
+//! here; its build script emits the signed driver image as `rxe_fixture.rs`.
 //!
-//! The crate is freestanding-only: every item is gated to a
-//! `target_os = "none"` target so a host `cargo build --workspace`
-//! compiles it to an empty library (it owns a `#[global_allocator]` and
-//! bridges the freestanding panic handler, both of which would conflict
-//! with `std`).
+//! Every item is freestanding-only, so a host build compiles the crate empty
+//! and these name no item the host documents.
+//!
+//! Test scaffolding: nothing in TAIRiX itself links it.
 
 #![cfg_attr(freestanding, no_std)]
 #![deny(missing_docs)]
 
-// Device-agnostic scaffolding, built for every freestanding vertical.
 #[cfg(freestanding)]
-mod common;
+extern crate alloc;
+
 #[cfg(freestanding)]
-pub use common::*;
+mod scenario;
+#[cfg(freestanding)]
+pub use scenario::{Scenario, Step, Vertical};
 
-// x86_64 PCI bring-up + `define_boot_harness!`.
+#[cfg(freestanding)]
+mod tails;
+#[cfg(freestanding)]
+pub use tails::{AES_CBC, ARXFS_VOLUME, BLOCK, FAT32_VOLUME, KEYPRESS, POINTER_BUTTON, USERS_DB};
+
+#[cfg(freestanding)]
+mod unlock;
+#[cfg(freestanding)]
+pub use unlock::ROOT_UNLOCK;
+
 #[cfg(itest_x86_64)]
-mod imp_pci;
+mod pci;
 #[cfg(itest_x86_64)]
-pub use imp_pci::*;
+use pci as port;
 
-// riscv64 `virt`-board MMIO bring-up + `define_mmio_boot_harness!`.
-#[cfg(itest_riscv64)]
-mod imp_mmio;
-#[cfg(itest_riscv64)]
-pub use imp_mmio::*;
+#[cfg(any(itest_aarch64, itest_riscv64))]
+mod mmio;
+#[cfg(any(itest_aarch64, itest_riscv64))]
+use mmio as port;
 
-// aarch64 `virt`-board MMIO bring-up + `define_mmio_boot_harness_aarch64!`.
 #[cfg(itest_aarch64)]
-mod imp_mmio_aarch64;
+mod board_aarch64;
 #[cfg(itest_aarch64)]
-pub use imp_mmio_aarch64::*;
+use board_aarch64 as board;
+
+#[cfg(itest_riscv64)]
+mod board_riscv64;
+#[cfg(itest_riscv64)]
+use board_riscv64 as board;
+
+#[cfg(freestanding)]
+#[doc(hidden)]
+pub use {tairix_itest_boot_chassis as __boot_chassis, tairix_itest_driver_gate::SignedImage};
+
+/// The kernel of a virtio vertical: the production boot, its `BootCompleted`
+/// running `$vertical` with the signed driver image the crate's build emitted
+/// as `rxe_fixture.rs`.
+#[cfg(freestanding)]
+#[macro_export]
+macro_rules! virtio_kernel {
+    ($vertical:expr) => {
+        include!(concat!(env!("OUT_DIR"), "/rxe_fixture.rs"));
+
+        $crate::__boot_chassis::observed_kernel! {
+            witness: $crate::Scenario = $crate::Scenario::new(
+                $vertical,
+                $crate::SignedImage {
+                    image: RXE_IMAGE,
+                    signer: TRUSTED_SIGNER_PUBKEY,
+                    table_hash: SYSCALL_TABLE_HASH,
+                },
+            ),
+            level: $crate::__boot_chassis::Level::Info,
+        }
+    };
+}

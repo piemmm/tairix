@@ -2,18 +2,18 @@
 //!
 //! The run passes once `InputDelivered` `kind=key` follows `DmaTranslationUnit`
 //! `outcome=translating` keeping its translations where the run asks (the
-//! stage its tables are walked at, or the unit's own) with `stopped=0` and
-//! `refused=0`, the fault routing the run expects, the interrupt routing the
-//! board's unit leads to, and the keyboard's `DmaBusMaster` `master=on`
-//! `outcome=applied`. Any other unit outcome or stage, a `faults_unrouted`
-//! the run does not expect (or one it does that never comes), a routing record
-//! the board should not write, a translation fault, a grant before the unit
-//! translates (and, where routing is recorded, before it is), or a key before
-//! the keyboard was granted fails it.
+//! stage its tables are walked at, or the unit's own), from registers where
+//! the run places them, with `stopped=0` and `refused=0`; the fault routing
+//! the run expects; the interrupt routing the board's unit leads to; and the
+//! keyboard's `DmaBusMaster` `master=on` `outcome=applied`. Any other unit
+//! outcome, stage or register placement, a `faults_unrouted` the run does not
+//! expect (or one it does that never comes), a routing record the board should
+//! not write, a translation fault, a grant before the unit translates (and,
+//! where routing is recorded, before it is), or a key before the keyboard was
+//! granted fails it.
 //!
-//! The keyboard is the lowest-numbered virtio-input node
-//! ([`first_input_node`]), read once the unit reports translating, when the
-//! tree is whole.
+//! The keyboard is the lowest-numbered virtio-input node, read off the tree
+//! once the unit reports translating, when the tree is whole.
 //!
 //! Test scaffolding: nothing in TAIRiX itself links it.
 
@@ -21,30 +21,61 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use core::num::NonZeroU16;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use tairix_abi::{HwNode, HwResourceKind};
-use tairix_itest_finisher::fail_point;
-use tairix_itest_witness::field;
+use tairix_abi::{snapshot_nodes, HwMatchKey, HwNode, HwResourceKind};
+use tairix_itest_boot_chassis::{Stream, Verdict, Witness};
+use tairix_itest_witness::{field_str, field_u64};
 use tairix_kernel_core::{AuditEvent, HwTreeSource};
 pub use tairix_kernel_iommu_api::{Stage, Tables};
-use tairix_log::{Event, FieldValue};
+use tairix_log::Event;
+
+tairix_itest_finisher::failure_table! {
+    /// Where a DMA-translation run failed.
+    pub enum Step {
+        /// The unit reported anything but translating with nothing stopped or
+        /// refused.
+        Unit = 1 => "the unit reported other than translating with nothing stopped or refused",
+        /// Routing was recorded otherwise than the board needs.
+        Remapping = 2 => "interrupt routing was recorded otherwise than the board needs",
+        /// The unit refused a device's access.
+        Fault = 3 => "the unit refused a device's access",
+        /// A key came before the keyboard's grant.
+        EarlyKey = 4 => "a key arrived before the keyboard was granted its domain",
+        /// A grant came before the unit translated, or before routing was
+        /// recorded where it must be.
+        EarlyGrant = 5 =>
+            "a device was granted bus mastering before the unit translated or interrupts were routed",
+        /// The unit translated at another stage.
+        Stage = 6 => "the unit translated at a stage the run did not ask for",
+        /// The unit's registers lie below where the run places them.
+        Registers = 7 =>
+            "the unit translated from registers below where the run places them, or none the tree holds",
+        /// The unit said its faults go unheard other than once, for want of a
+        /// line, after it translated.
+        Unrouted = 8 =>
+            "the unit said its faults go unheard other than once, for want of a line, after it translated",
+        /// The key came before the unit said nothing hears its faults.
+        Unheard = 9 => "a key arrived before the unit said nothing hears its faults",
+        /// A board on wired lines recorded a routing.
+        Routed = 10 => "a board on wired lines recorded an interrupt routing",
+    }
+}
 
 /// How the board's device interrupts reach a CPU.
 #[derive(Copy, Clone)]
 pub enum Interrupts {
     /// Through the unit's remapping, which must report `remapped` before any
-    /// device is granted, with `extended` saying the CPUs take the mode the
-    /// remapping runs in.
+    /// device is granted.
     Remapped {
-        /// Whether the interrupt controller runs in the mode remapping needs.
-        extended: fn() -> bool,
+        /// Whether the CPUs run in the mode the remapping delivers in, where it
+        /// has one; `None` where they take what it delivers in any mode.
+        extended: Option<fn() -> bool>,
     },
     /// As messages no unit can remap, the board's unit having no remapping:
     /// the routing must report `unremapped` before any device is granted.
     Unremapped,
-    /// On wired lines no unit remaps: no remapping record may appear.
+    /// On wired lines no unit remaps: no routing record may appear.
     Wired,
 }
 
@@ -69,43 +100,43 @@ pub enum Faults {
     Unheard,
 }
 
-/// What an event made of the run.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum Verdict {
-    /// Undecided.
-    Pending,
-    /// Every witness appeared, in order.
-    Pass,
-    /// The run failed, at the point the code names.
-    Fail(NonZeroU16),
+/// Where a unit's registers must lie.
+#[derive(Copy, Clone)]
+pub enum Registers {
+    /// Wherever the platform puts them: not judged.
+    Unjudged,
+    /// In the unit's node, which the tree holds, every window at or above this
+    /// address.
+    AtOrAbove(u64),
 }
 
-/// A unit reported anything but translating with nothing stopped or refused.
-pub const FAIL_UNIT: NonZeroU16 = fail_point!(1);
-/// A unit translated at a stage the run did not ask for.
-pub const FAIL_STAGE: NonZeroU16 = fail_point!(6);
-/// Remapping reported otherwise than the board needs.
-pub const FAIL_REMAPPING: NonZeroU16 = fail_point!(2);
-/// A unit refused a device's access.
-pub const FAIL_FAULT: NonZeroU16 = fail_point!(3);
-/// A key arrived before the keyboard was granted its domain.
-pub const FAIL_EARLY_KEY: NonZeroU16 = fail_point!(4);
-/// A device was granted bus mastering before the unit translated, or before
-/// interrupts were remapped where they must be.
-pub const FAIL_EARLY_GRANT: NonZeroU16 = fail_point!(5);
-/// A unit translated from registers below where its run places them, or from
-/// none the tree holds.
-pub const FAIL_REGISTERS: NonZeroU16 = fail_point!(7);
+/// What a run proves of its unit.
+#[derive(Copy, Clone)]
+pub struct Run {
+    /// How the board's interrupts reach a CPU.
+    pub interrupts: Interrupts,
+    /// Where the unit keeps its translations.
+    pub tables: Tables,
+    /// Where the unit's faults reach the kernel.
+    pub faults: Faults,
+    /// Where the unit's registers lie.
+    pub registers: Registers,
+}
 
-/// The witness: the order of the records a run must write.
+/// The witness: the order of the records a run must write, read with the tree
+/// the boot serves.
 pub struct TranslationWitness {
-    interrupts: Interrupts,
-    tables: Tables,
-    faults: Faults,
+    run: Run,
+    tree: &'static dyn HwTreeSource,
+    /// The unit reported translating.
     translating: AtomicBool,
+    /// The unit said nothing hears its faults.
     unheard: AtomicBool,
+    /// The board recorded its routing.
     routed: AtomicBool,
+    /// The keyboard's node, or [`NO_NODE`].
     keyboard: AtomicU32,
+    /// The keyboard was granted bus mastering.
     keyboard_mastered: AtomicBool,
 }
 
@@ -113,15 +144,12 @@ pub struct TranslationWitness {
 const NO_NODE: u32 = u32::MAX;
 
 impl TranslationWitness {
-    /// A witness for a board whose interrupts arrive as `interrupts` says,
-    /// whose unit is to keep its translations as `tables` says and raise its
-    /// faults as `faults` says.
+    /// A witness for `run`, reading the keyboard and the unit off `tree`.
     #[must_use]
-    pub const fn new(interrupts: Interrupts, tables: Tables, faults: Faults) -> Self {
+    pub const fn new(run: Run, tree: &'static dyn HwTreeSource) -> Self {
         Self {
-            interrupts,
-            tables,
-            faults,
+            run,
+            tree,
             translating: AtomicBool::new(false),
             unheard: AtomicBool::new(false),
             routed: AtomicBool::new(false),
@@ -130,108 +158,131 @@ impl TranslationWitness {
         }
     }
 
-    /// Judge `event`, asking `keyboard` for the keyboard's node once the unit
-    /// translates.
-    pub fn observe(&self, event: &Event<'_>, keyboard: impl FnOnce() -> Option<u32>) -> Verdict {
-        let id = event.id.0;
-        if id == AuditEvent::DmaTranslationUnit.id().0
-            && self.faults == Faults::Unheard
-            && matches!(
-                field(event, "outcome"),
-                Some(FieldValue::Str("faults_unrouted"))
-            )
-        {
-            if !matches!(field(event, "reason"), Some(FieldValue::Str("no_line")))
+    /// The unit's report.
+    fn unit(&self, event: &Event<'_>) -> Verdict<Step> {
+        let outcome = field_str(event, "outcome");
+        if self.run.faults == Faults::Unheard && outcome == Some("faults_unrouted") {
+            return if field_str(event, "reason") != Some("no_line")
                 || !self.translating.load(Ordering::Acquire)
                 || self.unheard.swap(true, Ordering::AcqRel)
             {
-                return Verdict::Fail(FAIL_UNIT);
-            }
-        } else if id == AuditEvent::DmaTranslationUnit.id().0 {
-            if !matches!(
-                field(event, "outcome"),
-                Some(FieldValue::Str("translating"))
-            ) || !matches!(field(event, "stopped"), Some(FieldValue::UnsignedInt(0)))
-                || !matches!(field(event, "refused"), Some(FieldValue::UnsignedInt(0)))
-            {
-                return Verdict::Fail(FAIL_UNIT);
-            }
-            if !matches!(field(event, "stage"), Some(FieldValue::Str(stage)) if *stage == self.tables.name())
-            {
-                return Verdict::Fail(FAIL_STAGE);
-            }
-            self.keyboard
-                .store(keyboard().unwrap_or(NO_NODE), Ordering::Release);
-            self.translating.store(true, Ordering::Release);
-        } else if id == AuditEvent::InterruptRemapping.id().0 {
-            let Some(wanted) = self.interrupts.routed() else {
-                return Verdict::Fail(FAIL_REMAPPING);
+                Verdict::Fail(Step::Unrouted)
+            } else {
+                Verdict::Pending
             };
-            let extended = match self.interrupts {
-                Interrupts::Remapped { extended } => extended(),
-                Interrupts::Unremapped | Interrupts::Wired => true,
-            };
-            if !matches!(field(event, "outcome"), Some(FieldValue::Str(outcome)) if *outcome == wanted)
-                || !self.translating.load(Ordering::Acquire)
-                || !extended
-            {
-                return Verdict::Fail(FAIL_REMAPPING);
+        }
+        if outcome != Some("translating") {
+            return Verdict::Fail(Step::Unit);
+        }
+        if !self.registers_placed(event) {
+            return Verdict::Fail(Step::Registers);
+        }
+        if field_u64(event, "stopped") != Some(0) || field_u64(event, "refused") != Some(0) {
+            return Verdict::Fail(Step::Unit);
+        }
+        if field_str(event, "stage") != Some(self.run.tables.name()) {
+            return Verdict::Fail(Step::Stage);
+        }
+        let keyboard = first_input_node(self.tree).unwrap_or(NO_NODE);
+        self.keyboard.store(keyboard, Ordering::Release);
+        self.translating.store(true, Ordering::Release);
+        Verdict::Pending
+    }
+
+    /// Whether the unit `event` reports translating keeps its registers where
+    /// the run places them.
+    fn registers_placed(&self, event: &Event<'_>) -> bool {
+        match self.run.registers {
+            Registers::Unjudged => true,
+            Registers::AtOrAbove(floor) => {
+                registers_from(event, floor, |node| self.tree.node(node).ok().flatten())
             }
-            self.routed.store(true, Ordering::Release);
-        } else if id == AuditEvent::DmaTranslationFault.id().0 {
-            return Verdict::Fail(FAIL_FAULT);
-        } else if id == AuditEvent::DmaBusMaster.id().0
-            && matches!(field(event, "master"), Some(FieldValue::Str("on")))
+        }
+    }
+
+    /// The board's record of how interrupts are routed.
+    fn routing(&self, event: &Event<'_>) -> Verdict<Step> {
+        let Some(wanted) = self.run.interrupts.routed() else {
+            return Verdict::Fail(Step::Routed);
+        };
+        let extended = match self.run.interrupts {
+            Interrupts::Remapped {
+                extended: Some(entered),
+            } => entered(),
+            _ => true,
+        };
+        if field_str(event, "outcome") != Some(wanted)
+            || !self.translating.load(Ordering::Acquire)
+            || !extended
         {
-            let routing = self.interrupts.routed().is_some();
-            if !self.translating.load(Ordering::Acquire)
-                || (routing && !self.routed.load(Ordering::Acquire))
-            {
-                return Verdict::Fail(FAIL_EARLY_GRANT);
-            }
-            let keyboard = u64::from(self.keyboard.load(Ordering::Acquire));
-            if matches!(field(event, "node"), Some(FieldValue::UnsignedInt(node)) if *node == keyboard)
-                && matches!(field(event, "outcome"), Some(FieldValue::Str("applied")))
-            {
-                self.keyboard_mastered.store(true, Ordering::Release);
-            }
-        } else if id == AuditEvent::InputDelivered.id().0
-            && matches!(field(event, "kind"), Some(FieldValue::Str("key")))
+            return Verdict::Fail(Step::Remapping);
+        }
+        self.routed.store(true, Ordering::Release);
+        Verdict::Pending
+    }
+
+    /// A function granted bus mastering.
+    fn granted(&self, event: &Event<'_>) -> Verdict<Step> {
+        let routing = self.run.interrupts.routed().is_some();
+        if !self.translating.load(Ordering::Acquire)
+            || (routing && !self.routed.load(Ordering::Acquire))
         {
-            if !self.keyboard_mastered.load(Ordering::Acquire) {
-                return Verdict::Fail(FAIL_EARLY_KEY);
-            }
-            if self.faults == Faults::Unheard && !self.unheard.load(Ordering::Acquire) {
-                return Verdict::Fail(FAIL_UNIT);
-            }
-            return Verdict::Pass;
+            return Verdict::Fail(Step::EarlyGrant);
+        }
+        let keyboard = u64::from(self.keyboard.load(Ordering::Acquire));
+        if field_u64(event, "node") == Some(keyboard)
+            && field_str(event, "outcome") == Some("applied")
+        {
+            self.keyboard_mastered.store(true, Ordering::Release);
         }
         Verdict::Pending
     }
+
+    /// The first key delivered.
+    fn key(&self) -> Verdict<Step> {
+        if !self.keyboard_mastered.load(Ordering::Acquire) {
+            return Verdict::Fail(Step::EarlyKey);
+        }
+        if self.run.faults == Faults::Unheard && !self.unheard.load(Ordering::Acquire) {
+            return Verdict::Fail(Step::Unheard);
+        }
+        Verdict::Pass("a key arrived through the keyboard's own domain")
+    }
 }
 
-/// Whether the unit `event` reports translating keeps every register window
-/// at or above `floor`, `unit` finding its node; true of any other event. A
-/// unit with no window, or no node, is not.
-#[must_use]
-pub fn registers_from(
-    event: &Event<'_>,
-    floor: u64,
-    unit: impl FnOnce(u32) -> Option<HwNode>,
-) -> bool {
-    if event.id.0 != AuditEvent::DmaTranslationUnit.id().0
-        || !matches!(
-            field(event, "outcome"),
-            Some(FieldValue::Str("translating"))
-        )
-    {
-        return true;
+impl Witness for TranslationWitness {
+    type Step = Step;
+
+    fn observe(&self, event: &Event<'_>, stream: Stream) -> Verdict<Step> {
+        if stream != Stream::Audit {
+            return Verdict::Pending;
+        }
+        if event.id == AuditEvent::DmaTranslationUnit.id() {
+            self.unit(event)
+        } else if event.id == AuditEvent::InterruptRemapping.id() {
+            self.routing(event)
+        } else if event.id == AuditEvent::DmaTranslationFault.id() {
+            Verdict::Fail(Step::Fault)
+        } else if event.id == AuditEvent::DmaBusMaster.id()
+            && field_str(event, "master") == Some("on")
+        {
+            self.granted(event)
+        } else if event.id == AuditEvent::InputDelivered.id()
+            && field_str(event, "kind") == Some("key")
+        {
+            self.key()
+        } else {
+            Verdict::Pending
+        }
     }
-    let Some(FieldValue::UnsignedInt(node)) = field(event, "node") else {
-        return false;
-    };
-    u32::try_from(*node)
-        .ok()
+}
+
+/// Whether the unit `event` names keeps every register window at or above
+/// `floor`, `unit` finding its node. A unit with no window, or no node, does
+/// not.
+fn registers_from(event: &Event<'_>, floor: u64, unit: impl FnOnce(u32) -> Option<HwNode>) -> bool {
+    field_u64(event, "node")
+        .and_then(|node| u32::try_from(node).ok())
         .and_then(unit)
         .is_some_and(|node| {
             let mut windows = node
@@ -245,11 +296,10 @@ pub fn registers_from(
 
 /// The lowest-numbered virtio-input node in `tree`: the keyboard, the first
 /// input function a probe publishes.
-#[must_use]
-pub fn first_input_node(tree: &dyn HwTreeSource) -> Option<u32> {
+fn first_input_node(tree: &dyn HwTreeSource) -> Option<u32> {
     let snapshot = tree.snapshot().ok()?;
-    let key = tairix_abi::HwMatchKey::virtio(tairix_virtio_input::VIRTIO_INPUT_DEVICE_ID);
-    tairix_abi::hwtree::snapshot_nodes(&snapshot)?
+    let key = HwMatchKey::virtio(tairix_virtio_input::VIRTIO_INPUT_DEVICE_ID);
+    snapshot_nodes(&snapshot)?
         .filter(|node| node.match_keys().contains(&key))
         .map(|node| node.id())
         .min()

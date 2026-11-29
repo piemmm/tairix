@@ -285,7 +285,7 @@ fn unlock_caller(
         .ok()
         .and_then(|record| alloc::boxed::Box::try_new(record).ok())
         .ok_or("root-unlock: no memory for the unlock task's capability record")?;
-    Ok(alloc::boxed::Box::leak(record))
+    Ok(tairix_kernel_core::forever(record))
 }
 
 /// Admit the bound floor driver at the signed load gate, then bring its
@@ -688,7 +688,7 @@ fn boot_store<B: Block + 'static>(
     );
     let store = alloc::boxed::Box::try_new(store)
         .map_err(|_| "root-unlock: no memory for the driver store")?;
-    Ok(alloc::boxed::Box::leak(store))
+    Ok(tairix_kernel_core::forever(store))
 }
 
 /// The shared two-task tail both floor block bring-ups feed, turning the one
@@ -1189,7 +1189,7 @@ mod tests {
         let mut disk = RamBlock::new(medium);
         disk.data[..image.len()].copy_from_slice(&image);
         let audit: &'static TestSink =
-            alloc::boxed::Box::leak(alloc::boxed::Box::new(TestSink::new()));
+            tairix_kernel_core::forever(alloc::boxed::Box::new(TestSink::new()));
         let device = MeteredBlock::new(disk, kernel_block_device(0), audit);
         let io = device.io_source();
         let store = DriverStoreService::new(SharedBlock::new(device).expect("geometry"), io);

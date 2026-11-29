@@ -4,7 +4,7 @@
 //! [`RiscvInitSpawn`] implements the architecture-neutral
 //! [`tairix_kernel_core::InitSpawn`] hook the boot pipeline installs into
 //! the [`tairix_kernel_core::BootInfo`] hand-off
-//! (`boot_riscv64::try_boot` → `BootInfo::with_init`). Once every init
+//! (`riscv64::boot::try_boot` → `BootInfo::with_init`). Once every init
 //! phase has succeeded and `kernel_core::kernel_main` has emitted
 //! [`tairix_kernel_core::AuditEvent::BootCompleted`], the core invokes
 //! [`InitSpawn::spawn_init`]; this implementation builds the embedded
@@ -68,7 +68,7 @@ static INIT_PAGE_TABLES: PageTablePool = PageTablePool::new();
 static INIT_SPAWNED: AtomicBool = AtomicBool::new(false);
 
 /// The riscv64 PID 1 spawn seam installed into the
-/// [`tairix_kernel_core::BootInfo`] hand-off by `boot_riscv64::try_boot`.
+/// [`tairix_kernel_core::BootInfo`] hand-off by `riscv64::boot::try_boot`.
 pub struct RiscvInitSpawn;
 
 /// The single, `'static` [`RiscvInitSpawn`] the boot path borrows.
@@ -96,7 +96,7 @@ impl InitSpawn for RiscvInitSpawn {
         let Some(static_frames) = ctx.static_frames() else {
             return;
         };
-        let dynamic = spawn_layout::dynamic_windows(static_frames, &WINDOWS, super::USER_VA_TOP);
+        let dynamic = spawn_layout::dynamic_windows(&WINDOWS, super::USER_VA_TOP);
         let Some(canary) = ctx.canary() else {
             return;
         };

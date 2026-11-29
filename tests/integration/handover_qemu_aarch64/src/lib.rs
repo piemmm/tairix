@@ -32,7 +32,7 @@
 //!   session's own announcement that the surface it aims at is on screen — a
 //!   drawn icon-bar slot for a resident application, a presented window for a
 //!   click into one. Only the session knows either.
-//! - The **guest** kernel's audit sink sees kernel audit records only, so it
+//! - The **guest** judges the kernel's audit stream, which no process writes, so it
 //!   gates on those: the four dispatched syscalls of a relay, each attributed
 //!   to the process the kernel says made it. It reports each step it latches
 //!   ([`RELAY_STEP_MARKERS`]), because a gate that can only pass or time out

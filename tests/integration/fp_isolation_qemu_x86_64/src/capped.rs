@@ -1,15 +1,13 @@
-//! The x86_64 floating-point isolation vertical on a CPU whose basic `CPUID`
-//! leaves stop at 2, as the limit firmware can set leaves them
-//! (`plans/OPEN-DEFECTS.md` D1591): one reporting no leaf 0xD names no XSAVE
-//! layout, so the run requires its state saved with FXSAVE64 before it runs
-//! the whole isolation workload. It fails unless the CPU really stops there.
+//! `D1591` QEMU integration test: the floating-point isolation vertical
+//! (`tests/integration/fp_vertical`) on a QEMU x86_64 model whose basic
+//! `CPUID` leaves stop at 2.
 
 #![cfg_attr(itest_x86_64, no_std)]
 #![cfg_attr(itest_x86_64, no_main)]
 #![deny(missing_docs)]
 
-/// Whether this run's CPU model hides every basic `CPUID` leaf past 2.
-#[cfg(all(itest_x86_64, feature = "test-hooks"))]
-const CAPPED_CPUID: bool = true;
+#[cfg(itest_x86_64)]
+tairix_itest_user_chassis::registry_kernel!(tairix_test_fp_vertical::FpCappedCpuid);
 
-include!("stubs.rs");
+#[cfg(not(itest_x86_64))]
+fn main() {}

@@ -24,6 +24,10 @@ rules, it points to them.
    repetition lives in the time-limited GitHub soaks, not in `ci`.
 4. Update documentation in the same commit as the code it describes —
    rustdoc on every public item and the relevant page in `docs/src/`.
+5. A workflow names each action by its release's full commit SHA, the
+   release in a trailing comment (`actions/checkout@<sha> # v7.0.1`): whoever
+   controls a tag can move it, and the self-hosted runner executes whatever it
+   names. Bump the SHA and the comment together.
 
 ## How long `cargo xtask ci` takes, and how to run it under a tool cap
 
@@ -55,9 +59,9 @@ log never reads as a test that failed. A measured cold run:
 | `loom` (the interleaving oracle over the protocols `commands/loom.rs` enrols) | 112 s | one process per crate, concurrent |
 | `docs-check` (rustdoc + mdBook + link check) | 45 s | sequential |
 | `image` gate | 1041 s | sequential |
-| `clippy` host + 2 feature-lane + 17 target passes | 375 s | sequential |
+| `clippy` host + 2 feature-lane + 26 target passes | 551 s | sequential |
 | `test --qemu --wasm` (host matrix + doctests + the QEMU guests + the wasm32 verticals + the fixture cross-compiles) | 2636 s, its host test targets and guests built first | guests concurrent, `nproc/3` weighted budget |
-| `miri` (the UB oracle over the hand-written `unsafe` cores, the userland runtime, its C stubs and the driver host, the three paging ports, `kernel/mem`, `kernel/core`, the MLFQ run queue, the DMA translation unit families, `lib/virtio` with the drivers that drive its rings, and the GENET frame carve) | 2677 s | one process per crate, concurrent; `lib/collections`'s, `kernel/core`'s, `lib/spirv`'s, `lib/wgsl`'s and `lib/gpu`'s libraries and `lib/wgsl`'s run tests, `kernel/mem`, `lib/abi`, `lib/rt`, the aarch64 and x86_64 ports, the DMA translation API and its RISC-V, AMD-Vi and virtio-iommu families, the virtio-gpu driver's library and GENET dealt across the host's cores, at most 64 tests a shard |
+| `miri` (the UB oracle over the hand-written `unsafe` cores, the userland runtime, its C stubs and the driver host, the three paging ports, `kernel/mem`, `kernel/core`, the kernel binary's library, the MLFQ run queue, the DMA translation unit families, `lib/virtio` with the drivers that drive its rings, and the GENET frame carve) | 2677 s | one process per crate, concurrent; `lib/collections`'s, `kernel/core`'s, the kernel binary's, `lib/spirv`'s, `lib/wgsl`'s and `lib/gpu`'s libraries and `lib/wgsl`'s run tests, `kernel/mem`, `lib/abi`, `lib/rt`, the aarch64 and x86_64 ports, the DMA translation API and its RISC-V, AMD-Vi and virtio-iommu families, the virtio-gpu driver's library and GENET dealt across the host's cores, at most 64 tests a shard |
 
 Miri runs one interpreted thread at a time and reports a single CPU to the
 program, so libtest takes a crate's tests one after another whatever the host
@@ -385,6 +389,29 @@ instance, holding a claimed CPU slot, a virtual clock and a record per task.
 `kernel/core`'s own tests reach it as `crate::test_boot`; the kernel binary's
 tests reach it through the `test-arch` feature.
 
+## How a QEMU vertical is built
+
+A QEMU vertical is a family's one judgement, run on every port that can run
+it. What the ports share lives once, in `tests/integration`; a per-port crate
+holds only what its board makes different — usually a single macro call.
+
+| Layer | Crate | What it gives a kernel |
+|---|---|---|
+| The port | `port_kernel` | `kernel_main` with the board's entry ABI, the panic handler, the heap, the console, and the finisher: `pass`, and `fail` at a failure-table point |
+| The production composition | `user_chassis` | the board brought up and the boot path's scheduler, dispatch hook, producers and spawn services composed as `init` composes them; a `Vertical` runs programs through the production spawn seam and is reaped by the production dispatch loop |
+| The production boot | `boot_chassis` | the board's own boot pipeline, with the device tree, hardware-tree source or PID 1 seam swapped only where a vertical names one; every log and audit record handed to the vertical's `Witness` with the stream it came on and then replayed to the console (only the kernel writes the audit stream, so a kernel record is judged only there); `boot_tree` is the tree the boot read |
+| The judgement | `<family>_vertical` | the family's run, witness or `Port` trait, written once and host-tested where it is pure |
+| The contract | `<family>_wire` | the values a kernel and its program, or the runner and a guest, must agree on, defined once |
+
+A failure point is a `tests/integration/finisher` `failure_table!` variant: each
+site its own code, checked distinct at compile time, and a description the run
+logs beside it. A wait for an interrupt is a masked check-then-halt
+(`tairix_sync::irq::wait_until`), never a flag test followed by a halt an
+interrupt in between would leave asleep.
+
+A check one port runs belongs on every port that can run it: a property only
+one port was ever asked to show is one the others may silently lack.
+
 ## `clippy` lints every target, not just the host
 
 A host-only `cargo clippy --workspace --all-targets` lints almost none of the
@@ -405,17 +432,15 @@ lint them, so a lint in shipped code could not fail CI.
 | each freestanding triple, **the libraries' `program` features** | every `lib/*` crate declaring a `program` feature, with it on: its runtime half is otherwise linted only inside a program that turns it on, so a library no program uses yet would ship a path nothing compiles |
 | each freestanding triple, **the kernel with the debug image's diagnostics** | the kernel stratum again with `KERNEL_DIAGNOSTICS_FEATURES` on, the only configuration those bodies are built in |
 | each freestanding triple, **its backend alone** | `kernel/arch/<target>` with its default features, as a QEMU guest built by itself links it — without the `sched-arch` the kernel pass unifies in, so its always-compiled core must stand on its own |
+| each freestanding triple, **its QEMU guests** | every kernel the QEMU stage enrols for the triple, in the one invocation that stage builds them in |
+| each freestanding triple, **its guest programs** | every image a build script in those kernels' dependency closure names to the harness, so an image is linted exactly where a kernel carries it, and every fixture bundle the stage composes into a disk's stores |
 | `wasm32-unknown-unknown` | `kernel/arch/wasm32` + `kernel/arch/api` (the only product code the browser target builds), and the browser verticals |
 
 Every selection is *derived* — from the workspace member list, the manifests'
-features and the wasm vertical table — so a new crate or vertical is linted
-without being added to a second list. `--all-targets` is absent from the target
+features, the QEMU and wasm vertical tables and the fixtures' build scripts —
+so a new crate or vertical is linted without being added to a second list. `--all-targets` is absent from the target
 passes because a bare-metal target has no test harness to link one against; the
 host passes cover those.
-
-The enrolled **QEMU guests** under `tests/integration/` are test support rather
-than product and are deliberately *not* in this gate; that gap is staged in
-`plans/CODEVERIFY.md`.
 
 The stratum split is load-bearing, not cosmetic. Cargo unifies features across
 every package named in one invocation, so naming the kernel binary alongside

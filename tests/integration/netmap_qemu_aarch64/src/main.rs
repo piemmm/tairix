@@ -1,113 +1,42 @@
-//! QEMU integration vertical: **boot the graphical desktop with a router-
-//! advertising network peer, launch `netmap` from the program library, and
-//! hold the run to the map drawing its interface, subnet and gateway tiers on
-//! screen** (`plans/NETMAP.md` `NM2c`).
-//!
-//! # What this proves that no host test can
-//!
-//! The map is host-tested whole — the model, the ingest, the inference, the
-//! layout, the viewport and the renderer. What only a running machine can show
-//! is that `netmap` is wired to the live system: that launched from the desktop
-//! it reads the real interface state, neighbour cache and routing table of a
-//! booted machine — whose one NIC has autoconfigured a global address and a
-//! default route against the router-advertising peer — through the capability-
-//! checked System Information API, and draws them.
-//!
-//! So the guest boots the **production** aarch64 pipeline (`boot_aarch64::boot`)
-//! against a planted encrypted root carrying the input, framebuffer and
-//! virtio-net driver bundles and the complete app store, with the host
-//! attaching a SLAAC router-advertisement peer to its NIC; the host drives the
-//! desktop blind through the QEMU monitor: unlock, log in, start the desktop,
-//! open the library, click the map's row, photograph the window once it wears
-//! the title it takes on its first read, then *Quit* it. Only the audit and
-//! diagnostic sinks are swapped, for observers that replay to serial and latch
-//! the PASS witnesses below.
-//!
-//! # The PASS gate
-//!
-//! Four latches which must land **in order**. The desktop's and netmap's
-//! records are emitted through `log_emit`, which delivers to the kernel's
-//! diagnostic sink and never its audit sink, so the diagnostic observer
-//! latches those two and the audit observer the kernel's own:
-//!
-//! 1. **The map launched.** An `APP_LOADED` record naming the bundle
-//!    [`NETMAP_APP_NAME`] spells — the library row's own launch.
-//! 2. **Its window opened.** The desktop's record of a window first shown
-//!    after that load. `netmap` opens one window, and the desktop's own
-//!    surfaces never call the window channel.
-//! 3. **Its active probe reached a host.** A netmap record (its id in netmap's
-//!    own event range) carrying a reachable count of at least one, after the
-//!    window opened — the gateway answering the live ICMP-echo sweep. This is
-//!    what no host test can show: the probe actually reaching the real network
-//!    the guest booted onto.
-//! 4. **The map exited cleanly.** A `SyscallInvoked` record naming the exit
-//!    syscall from [`NETMAP_COMM`], after the window opened — the *Quit* the
-//!    host injects as its final gesture, which it gates on the finished probe's
-//!    own line, so the probe is in before the map is quit.
-//!
-//! # Why the guest cannot false-pass
-//!
-//! The screendump the tier assertion reads is gated by the host on the window
-//! on screen wearing its post-first-read title. A map that failed before
-//! drawing data exits too, but no dump is taken, so the tier assertion fails
-//! the run; and a map whose probe reached no host is quit all the same, since
-//! the host gates the quit on the finished probe's line whatever it counted, so
-//! its exit fails the run at once with its own code. A panic parks the CPU and
-//! the runner reports a timeout. None is a false pass.
+//! `plans/NETMAP.md` `NM2c` QEMU integration test: boot the graphical desktop
+//! with a router-advertising network peer, launch `netmap` from the program
+//! library, and hold the run to the map drawing its interface, subnet and
+//! gateway tiers on screen.
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]
 #![deny(missing_docs)]
 
-// --- Freestanding test bin (`aarch64-unknown-none`) ----------------
-
 #[cfg(itest_aarch64)]
 mod kernel {
-    use core::num::NonZeroU16;
-    use core::panic::PanicInfo;
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    use tairix_arch_aarch64::{handle_panic_via_serial, qemu_exit, SerialSink};
+    use tairix_appload::events::APP_LOADED;
+    use tairix_itest_boot_chassis::{Level, Stream, Verdict, Witness};
     use tairix_itest_desktop_witness::{window_shown, ShownWindows};
-    use tairix_itest_finisher::fail_point;
-    use tairix_itest_witness::{field_str, field_u64, names_bundle};
-    use tairix_kalloc::{Arena, FreeListAllocator, HEAP_BYTES};
-    use tairix_kernel::aarch64::boot as boot_aarch64;
-    use tairix_log::{Event, Sink};
+    use tairix_itest_witness::{field_str, field_u64, names_bundle, SYSCALL_INVOKED};
+    use tairix_log::Event;
     use tairix_test_netmap_qemu_aarch64::{EXIT_SYSCALL, NETMAP_APP_NAME, NETMAP_COMM};
 
-    // The canonical QEMU `virt` device tree, dumped and embedded at build time
-    // (`build.rs`). The boot pipeline discovers the board from it because QEMU
-    // passes no `x0` DTB pointer at an ELF `-kernel` entry.
-    include!(concat!(env!("OUT_DIR"), "/dtb_fixture.rs"));
+    tairix_itest_finisher::failure_table! {
+        /// Where the map run failed.
+        pub enum Step {
+            /// The map exited before a probe of its reached a host.
+            ExitedUnreached = 1 => "the map exited with no probe of its having reached a host",
+        }
+    }
 
-    /// Static boot heap, mirroring the production aarch64 kernel binary's
-    /// `.bss`-resident heap (zeroed by the boot trampoline).
-    static HEAP: Arena<HEAP_BYTES> = Arena::ZERO;
-
-    /// Global allocator backed by [`HEAP`].
-    ///
-    /// SAFETY: the page-aligned `HEAP` static outlives the binary and the
-    /// allocator is its only consumer.
-    #[global_allocator]
-    static ALLOCATOR: FreeListAllocator =
-        unsafe { FreeListAllocator::new(HEAP.as_mut_ptr(), HEAP_BYTES) };
-
-    /// The map exited with no probe of its having reached a host.
-    const FAIL_EXITED_UNREACHED: NonZeroU16 = fail_point!(1);
-
-    /// The ordered PASS witnesses described in the module docs.
-    struct Witnesses {
-        /// Armed when the map bundle loads, then the windows first shown: the
-        /// map's.
+    /// The map launched, its window opened, its probe reached a host and it exited, in order.
+    struct MapWitness {
+        /// Armed by the map bundle's load, then the map's window.
         windows: ShownWindows<1>,
-        /// Its active probe reached at least one host after that.
+        /// A probe of its reached a host after its window opened.
         probe_reached: AtomicBool,
-        /// It exited cleanly after that.
+        /// It exited after its window opened.
         exited: AtomicBool,
     }
 
-    impl Witnesses {
+    impl MapWitness {
         /// No witness latched.
         const fn new() -> Self {
             Self {
@@ -117,8 +46,7 @@ mod kernel {
             }
         }
 
-        /// Latch the launch witness from an `APP_LOADED` record naming the map
-        /// bundle.
+        /// Arm the window tally on an `APP_LOADED` naming the map bundle.
         fn note_bundle_loaded(&self, event: &Event<'_>) {
             if field_str(event, "bundle").is_some_and(|bundle| {
                 names_bundle(
@@ -136,127 +64,63 @@ mod kernel {
             self.windows.count() >= 1
         }
 
-        /// Latch the probe witness from a netmap record carrying a
-        /// reachable-host count of at least one, once the window has opened.
-        /// The record is identified by its id falling in netmap's own event
-        /// range and its carrying the `live` field only `PROBE_FINISHED` has, so
-        /// no other service's record matches. Proving a host was reached — not
-        /// merely that a campaign ran — is what witnesses that active probing
-        /// reached the live map (the gateway answers the sweep).
+        /// Latch a netmap record counting a reached host, once the window opened.
         fn note_probe(&self, event: &Event<'_>) {
-            if !self.window_opened() {
-                return;
-            }
-            if field_u64(event, "live").is_some_and(|live| live >= 1) {
+            // Only `PROBE_FINISHED` carries `live`, so no other netmap record matches.
+            if self.window_opened() && field_u64(event, "live").is_some_and(|live| live >= 1) {
                 self.probe_reached.store(true, Ordering::Release);
             }
         }
 
-        /// Latch the exit witness from the map's own `exit` syscall, once its
-        /// window has opened. Both the calling process and the syscall are read
-        /// from the record's kernel-attested fields, so no other principal's
-        /// exit matches (fail closed).
+        /// Latch the map's own `exit`, once its window opened.
         fn note_syscall(&self, event: &Event<'_>) {
-            if !self.window_opened() {
-                return;
-            }
-            if field_str(event, "sc") == Some(EXIT_SYSCALL)
+            if self.window_opened()
+                && field_str(event, "sc") == Some(EXIT_SYSCALL)
                 && field_str(event, "comm") == Some(NETMAP_COMM)
             {
                 self.exited.store(true, Ordering::Release);
             }
         }
 
-        /// End the run once the map has exited: a pass when a probe of its
-        /// reached a host first, a named failure otherwise. The host quits the
-        /// map on the finished probe's line whatever it counted, so a probe
-        /// that reached nothing ends here rather than in a timeout.
-        fn finish(&self) {
+        /// Once the map has exited, whether its probe reached a host first.
+        fn finish(&self) -> Verdict<Step> {
             if !self.exited.load(Ordering::Acquire) {
-                return;
+                return Verdict::Pending;
             }
             if self.probe_reached.load(Ordering::Acquire) {
-                qemu_exit::exit_success();
-            }
-            qemu_exit::exit_failure(FAIL_EXITED_UNREACHED);
-        }
-    }
-
-    static WITNESSES: Witnesses = Witnesses::new();
-
-    /// Audit observer: replays the trail to serial and latches the witnesses
-    /// the kernel attests — the load and the exit.
-    struct AuditObserver;
-
-    impl Sink for AuditObserver {
-        fn write_event(&self, event: &Event<'_>) {
-            // Replay through the serial sink first, so the QEMU transcript
-            // records the full boot → unlock → desktop → map timeline and the
-            // host can gate its injection on it.
-            SerialSink::new().write_event(event);
-            if event.id.0 == tairix_appload::events::APP_LOADED.0 {
-                WITNESSES.note_bundle_loaded(event);
-            } else if event.id.0 == tairix_kernel_syscall::AuditEvent::SyscallInvoked.id().0 {
-                WITNESSES.note_syscall(event);
-                WITNESSES.finish();
+                Verdict::Pass("netmap's probe reached a host before the map was quit")
+            } else {
+                // The host quits the map on the finished probe's line whatever it counted.
+                Verdict::Fail(Step::ExitedUnreached)
             }
         }
     }
 
-    static AUDIT_SINK: AuditObserver = AuditObserver;
+    impl Witness for MapWitness {
+        type Step = Step;
 
-    /// Diagnostic observer: latches the window and probe witnesses, then
-    /// replays the record to serial as the production log sink does. The
-    /// kernel delivers what userland emits here and never to the audit sink,
-    /// and the latch comes first so the line the host acts on cannot precede
-    /// it.
-    struct DiagnosticObserver;
-
-    impl Sink for DiagnosticObserver {
-        fn write_event(&self, event: &Event<'_>) {
-            if let Some(window) = window_shown(event) {
-                WITNESSES.windows.note(window);
-            } else if tairix_log::registry::NETMAP.contains(event.id) {
-                WITNESSES.note_probe(event);
+        fn observe(&self, event: &Event<'_>, stream: Stream) -> Verdict<Step> {
+            match stream {
+                Stream::Audit if event.id == APP_LOADED => self.note_bundle_loaded(event),
+                Stream::Audit if event.id == SYSCALL_INVOKED => {
+                    self.note_syscall(event);
+                    return self.finish();
+                }
+                Stream::Log => {
+                    if let Some(window) = window_shown(event) {
+                        self.windows.note(window);
+                    } else if tairix_log::registry::NETMAP.contains(event.id) {
+                        self.note_probe(event);
+                    }
+                }
+                Stream::Audit => {}
             }
-            SerialSink::new().write_event(event);
+            Verdict::Pending
         }
     }
 
-    static DIAGNOSTIC_SINK: DiagnosticObserver = DiagnosticObserver;
-
-    /// Forward to the shared aarch64 panic bridge. A panic before the PASS
-    /// finisher parks the CPU, the run times out, and the harness reports
-    /// `Outcome::Timeout` — the documented fail-loud behaviour.
-    #[panic_handler]
-    fn tairix_netmap_qemu_aarch64_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_serial(info)
-    }
-
-    /// Boot entry point — the symbol the arch crate's `boot.s` trampoline calls
-    /// (via `tairix_arch_aarch64_main`).
-    ///
-    /// QEMU hands no DTB pointer (`_dtb == 0`), so the embedded `virt` blob's
-    /// address is forwarded to the production boot pipeline with both
-    /// observers in place.
-    #[no_mangle]
-    pub extern "C" fn kernel_main(_dtb: u64) -> ! {
-        let dtb = DTB_BLOB.as_ptr() as u64;
-        boot_aarch64::boot(
-            dtb,
-            &ALLOCATOR,
-            &DIAGNOSTIC_SINK,
-            &AUDIT_SINK,
-            // `SyscallInvoked` (`EventId(5000)`) is `Debug`, below the default
-            // `Info` filter; it carries the exit witness and the host waits for
-            // its `sc=irq_bind` marker before typing the unlock passphrase, so
-            // boot with the filter lowered.
-            tairix_log::Level::Debug,
-            &tairix_kernel::hwtree_store::HW_TREE_SOURCE,
-        )
-    }
+    tairix_itest_boot_chassis::observed_kernel!(MapWitness, Level::Debug);
 }
 
-// --- Host stub -----------------------------------------------------
 #[cfg(not(itest_aarch64))]
 fn main() {}

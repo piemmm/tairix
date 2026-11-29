@@ -923,7 +923,7 @@ pub fn arm_preemption(cpu_count: u32) {
         if counter_hz == 0 {
             return;
         }
-        let interval = preempt::interval_for_hz(counter_hz, PREEMPT_TICK_HZ);
+        let interval = tairix_arch_api::timer::interval_for_hz(counter_hz, PREEMPT_TICK_HZ);
 
         // Probe non-secure FIQ (Group 0) deliverability once on the boot
         // CPU, before arming the cadence. If the self-sample can reach a
@@ -1004,7 +1004,7 @@ pub fn init_secondary_preemption(cpu: tairix_arch_api::CpuId) {
         if counter_hz == 0 {
             return;
         }
-        let interval = preempt::interval_for_hz(counter_hz, PREEMPT_TICK_HZ);
+        let interval = tairix_arch_api::timer::interval_for_hz(counter_hz, PREEMPT_TICK_HZ);
         // SAFETY: runs on `cpu` itself during its bring-up, before it
         // enters the dispatch loop: its EL1 vectors and GIC CPU
         // interface are installed (the secondary entry ran them just

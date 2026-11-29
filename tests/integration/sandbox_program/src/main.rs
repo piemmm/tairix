@@ -82,26 +82,16 @@ mod program {
     use tairix_sandbox::supervise::SupervisedSession;
     use tairix_sandbox::worker::{ServeEnd, Service};
 
-    /// Registry path of the parent role — and of the decode worker the
-    /// seam spawns from it.
-    const SBX_PATH: &[u8] = b"/bin/sbx";
-    /// Registry path whose worker exits without serving (the simulated
-    /// parser crash).
-    const DIE_PATH: &[u8] = b"/bin/sbx-die";
-    /// Registry path whose worker probes the sandbox syscall wall.
-    const PROBE_PATH: &[u8] = b"/bin/sbx-probe";
-    /// Registry path whose worker serves the duplex session.
-    const SESSION_PATH: &[u8] = b"/bin/sbx-session";
-    /// Registry path whose worker echoes a stream and dies on the crash
-    /// frame.
-    const STREAM_PATH: &[u8] = b"/bin/sbx-stream";
-    /// Registry path whose worker never answers and never exits: the
-    /// stand-in for a decoder a hostile file drives round a loop.
-    const HANG_PATH: &[u8] = b"/bin/sbx-hang";
-    /// Registry path whose worker maps as many bytes as a request names:
-    /// the stand-in for a decoder a hostile file makes allocate without
-    /// bound.
-    const HOG_PATH: &[u8] = b"/bin/sbx-hog";
+    use tairix_test_sandbox_wire::{DIE, HANG, HOG, PROBE, SBX, SESSION, STREAM};
+
+    /// The registry paths, as the bytes the runtime takes and answers.
+    const SBX_PATH: &[u8] = SBX.as_bytes();
+    const DIE_PATH: &[u8] = DIE.as_bytes();
+    const PROBE_PATH: &[u8] = PROBE.as_bytes();
+    const SESSION_PATH: &[u8] = SESSION.as_bytes();
+    const STREAM_PATH: &[u8] = STREAM.as_bytes();
+    const HANG_PATH: &[u8] = HANG.as_bytes();
+    const HOG_PATH: &[u8] = HOG.as_bytes();
 
     /// The hog worker's service: fill a buffer of the little-endian length
     /// a request names and answer its last byte. The allocation is

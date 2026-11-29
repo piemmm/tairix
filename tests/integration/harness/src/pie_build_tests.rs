@@ -31,7 +31,6 @@ fn program<'a>(root: &'a Path, floor: &'a [String]) -> PieBuild<'a> {
         recipe: Recipe::Program,
         profile: Profile::Dev,
         floor,
-        env: &[],
     }
 }
 
@@ -176,15 +175,11 @@ fn a_held_directory_cannot_be_taken_until_it_is_let_go() {
 
 /// The command builds in the shared directory, locked to the lockfile, for
 /// the target and sysroot the recipe needs, with the recipe's flags scoped to
-/// the target and the guests' environment.
+/// the target.
 #[test]
 fn the_command_builds_in_the_shared_directory_with_the_recipes_flags() {
     let root = scratch("command");
-    let env = [("TAIRIX_PROBE_ROUNDS", String::from("3"))];
-    let build = PieBuild {
-        env: &env,
-        ..program(&root, &[])
-    };
+    let build = program(&root, &[]);
     let held = build.lock().expect("take the directory");
     let command = held.command(&["tairix-a", "tairix-b"], &["a-run", "b-run"], &["x", "y"]);
     let args: Vec<_> = command
@@ -225,7 +220,6 @@ fn the_command_builds_in_the_shared_directory_with_the_recipes_flags() {
         envs.iter()
             .any(|(key, value)| *key == name && value.is_some_and(|value| value == to))
     };
-    assert!(set("TAIRIX_PROBE_ROUNDS", "3"));
     assert!(set("CARGO_INCREMENTAL", "0"));
     assert!(dir.starts_with(&root.join("guest").to_string_lossy().into_owned()));
     drop(held);

@@ -1,0 +1,29 @@
+[package]
+name = "tairix-test-stack-grow-vertical"
+description = "plans/SPAWN.md SP11c/SP11e (docs/src/architecture/memory.md §7c): the demand-grown user stack vertical every port runs on the user chassis. The tests/integration/stack_grow_program parent spawns and reaps the grow, limit and guard roles through the production spawn and wait syscalls; the vertical passes only on a parent exit of 0. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[build-dependencies]
+tairix-itest-harness = { path = "../harness", version = "=0.0.0" }
+# The kernel's syscall CFI tag, stamped into the program so the production
+# loader admits it.
+tairix-kernel-syscall = { path = "../../../kernel/syscall", version = "=0.0.0" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+tairix-digits = { path = "../../../lib/digits", version = "=0.0.0" }
+tairix-itest-user-chassis = { path = "../user_chassis", version = "=0.0.0" }
+tairix-kernel = { path = "../../../kernel/tairix-kernel", version = "=0.0.0" }
+tairix-kernel-core = { path = "../../../kernel/core", version = "=0.0.0" }
+tairix-test-stack-grow-wire = { path = "../stack_grow_wire", version = "=0.0.0" }

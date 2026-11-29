@@ -1,9 +1,10 @@
-//! The GIC topology an aarch64 test kernel hands `gic::init`: its CPUs'
-//! slots, and a GICv3's redistributor regions read from the board's tree, or
-//! the boot CPU's alone.
+//! The board an aarch64 test kernel reads and the GIC it brings up: the tree
+//! and the counter frequency it gives, the GIC found through it, and the
+//! topology `gic::init` is handed — its CPUs' slots, and a GICv3's
+//! redistributor regions read from the tree, or the boot CPU's alone.
 //!
-//! The production boot collects the regions into the heap; a test kernel has
-//! none, so they are kept here for as long as the kernel runs.
+//! The production boot collects the regions into the heap; a test kernel may
+//! have none, so they are kept here for as long as the kernel runs.
 //!
 //! Test scaffolding: nothing in TAIRiX itself links it.
 
@@ -12,8 +13,10 @@
 
 #[cfg(itest_aarch64)]
 mod kernel {
+    use tairix_arch_aarch64::exceptions;
     use tairix_arch_aarch64::gic::{self, GicCpu, GicTopology};
     use tairix_arch_aarch64::gicv3::RedistributorRegion;
+    use tairix_arch_aarch64::kernel_arch::timer_frequency_hz;
     use tairix_fdt::Fdt;
     use tairix_sync::once::OnceCell;
 
@@ -21,8 +24,80 @@ mod kernel {
     /// past the first region's 123 redistributors.
     const MOST_REGIONS: usize = 2;
 
+    /// A distributor base no board uses, installed before discovery: a GIC
+    /// that answers afterwards was reached through the tree.
+    const POISON_GIC_BASE: usize = 0xdead_0000;
+
     /// The boot CPU's slot, for a test kernel that runs on it alone.
     static BOOT_CPU: [GicCpu; 1] = [GicCpu::new()];
+
+    /// Why a test kernel's board or GIC did not come up.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Refusal {
+        /// The tree could not be read.
+        Tree,
+        /// Neither the tree nor `CNTFRQ_EL0` gave a counter frequency.
+        Clock,
+        /// The tree named no GIC at the board's distributor, or it would not
+        /// come up.
+        Gic,
+    }
+
+    /// `tree`, and the counter frequency it gives: its `/timer` override, else
+    /// `CNTFRQ_EL0`.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Tree`] for a tree that cannot be read, [`Refusal::Clock`]
+    /// for a zero frequency.
+    pub fn board(tree: &'static [u8]) -> Result<(Fdt<'static>, u64), Refusal> {
+        let fdt = Fdt::new(tree).map_err(|_| Refusal::Tree)?;
+        match timer_frequency_hz(&fdt) {
+            0 => Err(Refusal::Clock),
+            counter_hz => Ok((fdt, counter_hz)),
+        }
+    }
+
+    /// The GIC `fdt` names, brought up for `cpus` with the calling CPU's EL1
+    /// vectors installed.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Gic`] when the tree names no GIC at the board's distributor,
+    /// more redistributor regions than a `virt` board has, or `gic::init`
+    /// refuses.
+    ///
+    /// # Safety
+    ///
+    /// As [`gic::init`]: once, on the boot CPU, its stack and MMU up, before
+    /// any interrupt source is armed.
+    pub unsafe fn bring_up(fdt: &Fdt<'_>, cpus: &'static [GicCpu]) -> Result<(), Refusal> {
+        gic::configure(POISON_GIC_BASE, POISON_GIC_BASE);
+        if gic::configure_from_fdt(fdt).is_none() || gic::current().0 != gic::DEFAULT_GICD_BASE {
+            return Err(Refusal::Gic);
+        }
+        let topology = topology(fdt, cpus).ok_or(Refusal::Gic)?;
+        // SAFETY: the caller keeps `gic::init`'s contract, which is the vector
+        // table's too: the boot CPU, its stack up, no source armed.
+        unsafe {
+            exceptions::init_vectors();
+            gic::init(topology).map_err(|_| Refusal::Gic)
+        }
+    }
+
+    /// [`bring_up`] for a test kernel that runs on its boot CPU alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`bring_up`].
+    ///
+    /// # Safety
+    ///
+    /// As [`bring_up`].
+    pub unsafe fn bring_up_boot_cpu(fdt: &Fdt<'_>) -> Result<(), Refusal> {
+        // SAFETY: the caller keeps `bring_up`'s contract.
+        unsafe { bring_up(fdt, &BOOT_CPU) }
+    }
 
     /// Bring the GIC up for a test kernel that runs on its boot CPU alone.
     ///
@@ -82,4 +157,6 @@ mod kernel {
 }
 
 #[cfg(itest_aarch64)]
-pub use kernel::{boot_cpu_topology, init_boot_cpu, topology};
+pub use kernel::{
+    board, boot_cpu_topology, bring_up, bring_up_boot_cpu, init_boot_cpu, topology, Refusal,
+};

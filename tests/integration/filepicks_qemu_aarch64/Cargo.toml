@@ -30,22 +30,11 @@ tairix-test-filepick-qemu-aarch64 = { path = "../filepick_qemu_aarch64", version
 name = "tairix-test-filepicks-qemu-aarch64"
 path = "src/main.rs"
 
-# Freestanding: the production aarch64 boot pipeline through `tairix-kernel`'s
-# library half, unchanged, with only the audit sink swapped for the PASS
-# witnesses. Keeping the QEMU-exit shortcut in a dedicated bin (not a Cargo
-# feature on a production crate) prevents feature unification from leaking it
-# into any production build.
 [target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
-tairix-arch-aarch64 = { path = "../../../kernel/arch/aarch64", version = "=0.0.0" }
-tairix-kernel = { path = "../../../kernel/tairix-kernel", version = "=0.0.0" }
-# The syscall audit vocabulary: the `SyscallInvoked` event id whose `sc`,
-# `comm` and `task` fields attribute a dispatched syscall to the process, and
-# the thread of control, that made it.
-tairix-kernel-syscall = { path = "../../../kernel/syscall", version = "=0.0.0" }
-tairix-kalloc = { path = "../../../lib/kalloc", version = "=0.0.0" }
-tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
-# The ordered syscall chain and progress marker every guest sink shares.
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
+tairix-itest-port-kernel = { path = "../port_kernel", version = "=0.0.0" }
 tairix-itest-witness = { path = "../witness", version = "=0.0.0" }
+tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-itest-harness = { path = "../harness", version = "=0.0.0" }

@@ -164,8 +164,8 @@ rather than an unproven claim:
   by `preempt_inkernel_qemu_aarch64` (enabling device IRQs while an
   in-kernel task runs and taking a tick mid-run without rescheduling — the
   same mechanism the syscall body now uses);
-- interrupt-return preemption / the need-resched latch is proven per arch
-  by `preempt_el0_qemu_{aarch64,riscv64,x86_64}`;
+- interrupt-return preemption / the need-resched latch is proven on every
+  port by the scheduling vertical (`tests/integration/sched_vertical`);
 - the arch-neutral return-to-user decision (drain + latched-tick /
   unparked-task yield) is host-tested via `completion_outcome_*` in
   `kernel/core`.

@@ -26,18 +26,11 @@ path = "src/main.rs"
 # contract names a planted saver by.
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 
-# Freestanding "boot the production aarch64 desktop and host a user's saver"
-# integration test: the whole production boot pipeline through
-# `tairix-kernel`'s library half, with one gate in place of both sinks.
 [target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
-tairix-arch-aarch64 = { path = "../../../kernel/arch/aarch64", version = "=0.0.0" }
-tairix-kernel = { path = "../../../kernel/tairix-kernel", version = "=0.0.0" }
-# The load gate's `APP_LOADED` event id, whose `bundle` field names the bundle.
 tairix-appload = { path = "../../../lib/appload", version = "=0.0.0" }
-tairix-itest-witness = { path = "../witness", version = "=0.0.0" }
-# `fail_point!`, the checked spelling of a finisher's failure code.
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
 tairix-itest-finisher = { path = "../finisher", version = "=0.0.0" }
-tairix-kalloc = { path = "../../../lib/kalloc", version = "=0.0.0" }
+tairix-itest-witness = { path = "../witness", version = "=0.0.0" }
 tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
 
 [build-dependencies]

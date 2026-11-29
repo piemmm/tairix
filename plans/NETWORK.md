@@ -650,7 +650,7 @@ empty interface table and ready to be handed NIC device channels.
 The aarch64 two-process production-boot vertical
 (`tests/integration/netstack_autoload_qemu_aarch64`) proves the whole
 network stack ↔ driver path across **two user processes** on a live guest.
-It boots the production `boot_aarch64::boot` pipeline against the shared
+It boots the production `aarch64::boot::boot` pipeline against the shared
 `AutoloadRootDisk` fixture — now planting the signed `virtio_net_driver`
 bundle at `Drivers/network/virtio_net/Run` beside the input + display
 bundles — as a `ramfb` display world with a virtio-net-device-mmio attached
@@ -671,7 +671,7 @@ improvement, not test scaffolding):
   `root_storage::observe_virtio_mmio_input_devices` and the new
   `observe_virtio_mmio_network_devices` share one
   `observe_virtio_mmio_interrupt_devices(device_id, class, node_base_id)`
-  core (§2.2); `boot_aarch64` calls the network probe beside the input one.
+  core (§2.2); `aarch64::boot` calls the network probe beside the input one.
   `VIRTIO_NET_DEVICE_ID` moved to `lib/virtio_net` (re-exported by the driver
   crate) so the kernel names it without a kernel→driver dependency (§17.4).
 - **An endpoint's owner may advertise the endpoint it created.**
@@ -728,7 +728,7 @@ improvement, not test scaffolding):
   wiring is a thin caller (an injected `FdtDiscovery` + a per-slot arch IRQ
   resolver), not a copy of the walk (§2.2 / §2.21).
   Third foundation in place: the riscv64 boot path now **seeds the hardware
-  tree**. `boot_riscv64::try_boot` runs the port's `FdtDiscovery` into the
+  tree**. `riscv64::boot::try_boot` runs the port's `FdtDiscovery` into the
   shared `kernel/tairix-kernel/src/boot_hwtree.rs` `CollectingHwNodeSink`
   (the one growable boot-tree sink, extracted from the aarch64 boot path so
   neither copies it, §2.2) and publishes it to `HW_TREE`, so the
@@ -736,7 +736,7 @@ improvement, not test scaffolding):
   (root/memory/timer) inventory to user space. This is pure device-tree
   normalisation — no MMIO — so it is safe before the bootstrap-floor bus
   bring-up. Fourth foundation in place: **the riscv64 bootstrap-floor
-  virtio-MMIO `DeviceID` probe is now wired.** `boot_riscv64::seed_hardware_tree`
+  virtio-MMIO `DeviceID` probe is now wired.** `riscv64::boot::seed_hardware_tree`
   builds the MMIO bus from the discovered device tree
   (`tairix_drv_bus_mmio::virtio_mmio_bus_from_dtb`, mapped by the Sv39 identity
   window `boot` enables) and calls the *same* arch-neutral
@@ -805,7 +805,7 @@ improvement, not test scaffolding):
   of the aarch64 N4e-β vertical, reduced to the headless boot world (no display;
   the SBI/NULL-console encrypted-root unlock fails closed by design, but the
   `/System` store binds independently of the passphrase and the virtio-net
-  driver still autoloads). It boots the production `boot_riscv64::boot`
+  driver still autoloads). It boots the production `riscv64::boot::boot`
   pipeline against the shared per-arch `AutoloadRootDisk` (carrying the
   riscv64-cross-compiled signed virtio-net bundle) with a virtio-net-device-mmio
   attached (MAC pinned to `tairix_test_netstack_wire::GUEST_MAC`) and the
@@ -1798,7 +1798,7 @@ unchanged. No production code changed.
 
 `tairix-test-netstack-static-qemu-riscv64` is the riscv64 virtio-**MMIO**
 sibling (the third and last Tier-1 target), over the QEMU `virt` board's PLIC
-device-IRQ path: the same production `boot_riscv64::boot` pipeline,
+device-IRQ path: the same production `riscv64::boot::boot` pipeline,
 `static-net-root` disk, and `V6StaticEcho` peer, differing only in
 `STATIC_NETWORK_CONF_RISCV64`'s `match.node` value — the NIC's virtio-mmio
 transport slot base `0x1000_7000` (slot 6 of the eight `0x1000_1000`-based
@@ -1863,7 +1863,7 @@ already selects per arch.
 
 `tairix-test-netstack-bond-qemu-riscv64` is the riscv64 virtio-**MMIO** sibling
 (the third and last Tier-1 target), over the QEMU `virt` board's PLIC
-device-IRQ path: the same production `boot_riscv64::boot` pipeline,
+device-IRQ path: the same production `riscv64::boot::boot` pipeline,
 `bond-net-root` disk, `Bond` peer, and mid-flow `set_link net0 off` failover
 trigger. The bond binds by `match.mac`, so `BOND_NETWORK_CONF` is arch-neutral
 and reused verbatim; the two NICs and the failover live on the board's

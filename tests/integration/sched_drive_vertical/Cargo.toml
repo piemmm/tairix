@@ -1,0 +1,26 @@
+[package]
+name = "tairix-test-sched-drive-vertical"
+description = "WIRING Stage W7: the scheduler-drive vertical on the port alone. A context switch through the Arch HAL round-trips, then the port's timer and IPI drive a live MLFQ scheduler over the port's arch handle while it dispatches a batch of tasks. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[build-dependencies]
+tairix-itest-harness = { path = "../harness", version = "=0.0.0" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+tairix-arch-api = { path = "../../../kernel/arch/api", version = "=0.0.0" }
+tairix-itest-finisher = { path = "../finisher", version = "=0.0.0" }
+tairix-itest-port-kernel = { path = "../port_kernel", version = "=0.0.0" }
+tairix-kalloc = { path = "../../../lib/kalloc", version = "=0.0.0" }
+tairix-kernel-sched-mlfq = { path = "../../../kernel/sched/mlfq", version = "=0.0.0" }
+tairix-sync = { path = "../../../lib/sync", version = "=0.0.0" }

@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-memory-isolation-qemu-aarch64"
-description = "Stage 3b QEMU integration test: the aarch64 MMU enforces memory isolation between two stage-1 address spaces on the virt board."
+description = "PLAN.md Stage 3 QEMU integration test: the memory-isolation vertical (tests/integration/isolation_vertical) on the aarch64 virt board."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,30 +11,15 @@ publish = false
 [lints]
 workspace = true
 
-# Freestanding "build a victim and an attacker stage-1 address space that
-# disagree on one page, switch to the attacker, and prove the MMU faults
-# the access to the victim-only page" integration test — the aarch64 half
-# of the Stage-3 "memory-isolation test passes" per-sub-stage deliverable
-# (`PLAN.md` Stage 3), the analogue of the x86_64 and riscv64 verticals.
-# It links only the `tairix-arch-aarch64` port and reports the result
-# through the ARM semihosting finisher. Keeping the QEMU-exit shortcut in
-# a dedicated bin (not a Cargo feature on the arch crate) prevents feature
-# unification from leaking it into any production build (fail closed).
-
 [[bin]]
 name = "tairix-test-memory-isolation-qemu-aarch64"
 path = "src/main.rs"
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
 tairix-arch-aarch64 = { path = "../../../kernel/arch/aarch64", version = "=0.0.0" }
-tairix-itest-finisher = { path = "../finisher", version = "=0.0.0" }
-# The Arch HAL MMU surface: the victim/attacker
-# stage-1 spaces are driven through `tairix_arch_api::mmu::AddressSpace`
-# (`map_page` / `activate`) so isolation is proven *through the HAL*
-# (`plans/WIRING.md` W5b).
 tairix-arch-api = { path = "../../../kernel/arch/api", version = "=0.0.0" }
-# The victim page's static storage.
-tairix-kalloc = { path = "../../../lib/kalloc", version = "=0.0.0" }
-tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+tairix-itest-port-kernel = { path = "../port_kernel", version = "=0.0.0" }
+tairix-test-isolation-vertical = { path = "../isolation_vertical", version = "=0.0.0" }
+
 [build-dependencies]
 tairix-itest-harness = { path = "../harness", version = "=0.0.0" }

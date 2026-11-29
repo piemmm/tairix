@@ -14,15 +14,15 @@
 //!    ([`enable_mmu_and_vectors`]) so the `kernel_core` allocator /
 //!    scheduler atomics run on Normal cacheable memory and a fault
 //!    during bring-up is taken to a handler — the riscv64 analogue of
-//!    the aarch64 P6c-2 step. Install the production `ecall` dispatch
-//!    callback ([`crate::riscv64::dispatch::production_dispatch`]) before
-//!    any user thread can run.
+//!    the aarch64 P6c-2 step. Install the production callbacks
+//!    ([`crate::dispatch_core::install_production_callbacks`]) before any
+//!    user thread can run.
 //! 2. Parse the flattened device tree (`a1`) for the first `/memory`
 //!    node and the `/cpus` `timebase-frequency`.
 //! 3. Build a [`tairix_kernel_mem::BootMemoryMap`] that reserves the
 //!    firmware + kernel-image + boot-heap span `[ram_base,
 //!    __kernel_end)` and marks `[__kernel_end, ram_end)` usable
-//!    ([`build_boot_memory_map`]).
+//!    (`memory_map_from_fdt`).
 //! 4. Install the direct physical map over that RAM
 //!    ([`tairix_arch_riscv64::paging::install_boot_physmap`]), before
 //!    anything reaches a frame by pointer, and refuse a board whose
@@ -46,15 +46,13 @@
 //! The arch port (`kernel/arch/riscv64`) is a pure Arch HAL
 //! implementation and names no concrete kernel subsystem. This pipeline names `kernel/{core,mem,sec}` and
 //! `kernel/sched/api`, so it lives here — exactly as x86_64 keeps its
-//! boot pipeline and `BinArch` wrapper, and aarch64 its `boot_aarch64`,
+//! boot pipeline and `BinArch` wrapper, and aarch64 its `aarch64::boot`,
 //! in this crate. [`RiscvBinArch`] is the local `KernelArch` wrapper
 //! around the arch port's [`RiscvArch`] (orphan rules).
 //!
-//! The riscv64 QEMU verticals (`tests/integration/riscv64_boot` and the
-//! virtio-MMIO / framebuffer bins it backs) consume this very pipeline
-//! through that downstream crate — they publish the firmware map for
-//! their device-bring-up observers and then delegate here, so there is
-//! exactly one riscv64 boot orchestration.
+//! The riscv64 QEMU verticals boot this very pipeline through the boot
+//! chassis (`tests/integration/boot_chassis`), so there is exactly one riscv64
+//! boot orchestration.
 //!
 //! # No `unwrap` / `expect` / `panic!`
 //!
@@ -70,9 +68,7 @@ use tairix_arch_riscv64::context_hal::ContextSwitchHal;
 use tairix_arch_riscv64::fdt::Fdt;
 use tairix_arch_riscv64::irqmask::{SstatusIrqControl, SstatusState};
 use tairix_arch_riscv64::paging::{self, AddressSpace, PageTablePool};
-use tairix_arch_riscv64::{
-    halt_current_hart, serial, syscall_entry, trap, RiscvArch, RiscvArchStorage,
-};
+use tairix_arch_riscv64::{halt_current_hart, serial, trap, RiscvArch, RiscvArchStorage};
 use tairix_kernel_core::boot_audit_ring::{
     boot_audit_clock, BootAuditRing, BOOT_AUDIT_RING_CAPACITY,
 };
@@ -84,9 +80,7 @@ use tairix_kernel_sched_api::SchedulerConfig;
 use tairix_log::{log, Event, EventId, Field, Level, Sink, TeeSink};
 use tairix_sync::InterruptControl;
 
-use crate::riscv64::dispatch::{
-    production_dispatch, production_user_fault, production_user_fault_terminate, DISPATCH_SLOT,
-};
+use crate::dispatch_core::{install_production_callbacks, DISPATCH_SLOT};
 
 /// Audit event id emitted on a boot-init failure. Shares the
 /// `4000..5000` `kernel/core` range and the top-of-range slot the
@@ -500,14 +494,10 @@ const PREEMPT_TICK_HZ: u64 = tairix_arch_api::timer::DEFAULT_PREEMPT_QUANTUM_HZ;
 
 /// Caller-owned per-hart preemption backing for the production boot hart.
 ///
-/// The production riscv64 image is single-hart (`BootInfo::new(BOOT_CPU,
-/// 1, …)`), so a `PreemptStorage<1>` covers it; secondary-hart preemption
-/// is sized from the discovered hart count when SMP bring-up lands
-/// (the per-hart timer bookkeeping is the discovered
-/// hart count, never a baked-in ceiling). Published once by
+/// Sized to the harts the boot brings up, [`BOOT_HARTS`]. Published once by
 /// [`arm_preemption`].
 #[cfg(all(freestanding, kernel_isa = "riscv64"))]
-static PREEMPT_STORAGE: tairix_arch_riscv64::preempt::PreemptStorage<1> =
+static PREEMPT_STORAGE: tairix_arch_riscv64::preempt::PreemptStorage<BOOT_HARTS> =
     tairix_arch_riscv64::preempt::PreemptStorage::new();
 
 /// Set up tickless supervisor-timer preemption on the boot hart: register
@@ -564,7 +554,7 @@ fn arm_preemption(timebase_hz: u64) {
         // delivered trap already has a handler.
         crate::riscv64_preempt_wiring::install_callbacks();
 
-        let interval = preempt::interval_for_hz(timebase_hz, PREEMPT_TICK_HZ);
+        let interval = tairix_arch_api::timer::interval_for_hz(timebase_hz, PREEMPT_TICK_HZ);
 
         // SAFETY: this is the boot hart (id 0); the callbacks are installed
         // (above), the per-hart storage is registered (above), and the trap
@@ -721,7 +711,7 @@ pub static RISCV_UART_CONSOLES: [tairix_kernel_core::ConsoleDevice; 1] =
         &GATED_RISCV_CONSOLE_READ,
     )];
 
-/// Failure modes of [`boot`] and [`build_boot_memory_map`].
+/// Failure modes of [`boot`] and [`enable_paging_and_direct_map`].
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum BootError {
     /// The boot hart was not hart 0; the single-hart slice only brings
@@ -776,17 +766,15 @@ impl BootError {
 /// reserve everything from RAM base through the end of the kernel image
 /// + boot heap (`__kernel_end`), then mark the remainder usable.
 ///
-/// This is the single riscv64 boot memory-map builder: [`try_boot`] uses it to assemble the `kernel_core` hand-off,
-/// and the downstream `tests/integration/riscv64_boot` consumer uses it
-/// to publish the same map to its device-bring-up observers before
-/// delegating here.
+/// [`try_boot`] builds the same map through [`memory_map_from_fdt`], from the
+/// tree it has already parsed.
 ///
 /// # SAFETY-INVARIANT
 ///
 /// `dtb` must be the verbatim `a1` value OpenSBI handed the boot hart —
 /// a pointer to a valid flattened device tree readable for the life of
 /// the kernel. The arch port's `boot.s` forwards it unchanged.
-pub fn build_boot_memory_map(dtb: u64) -> Result<BootMemoryMap, BootError> {
+fn build_boot_memory_map(dtb: u64) -> Result<BootMemoryMap, BootError> {
     // SAFETY: `dtb` is the verbatim `a1` pointer from OpenSBI (see the
     // SAFETY-INVARIANT above); it addresses a valid flattened device
     // tree that lives for the life of the guest. `Fdt::from_ptr`
@@ -959,6 +947,24 @@ pub fn enable_paging_and_direct_map(dtb: u64) -> Result<(), BootError> {
     install_direct_physical_map(&map, &fdt)
 }
 
+/// The harts the production boot brings up: the boot hart alone, since no
+/// secondary is started yet (`plans/OPEN-DEFECTS.md` D2039). Every per-hart
+/// backing here, and a chassis's, is sized from it.
+pub const BOOT_HARTS: usize = 1;
+
+/// [`BOOT_HARTS`] as the CPU count the boot hand-off carries.
+// A handful of harts is far below `u32::MAX`, so the narrowing cannot truncate.
+#[allow(clippy::cast_possible_truncation)]
+const BOOT_HART_COUNT: u32 = BOOT_HARTS as u32;
+
+/// Make every kernel heap's lock mask this CPU's interrupts for its hold, so
+/// an interrupt never reenters the allocator under a lock its own mainline
+/// holds. Called once, before interrupts are first enabled; the hooks mask
+/// whichever CPU runs them, so one install covers every CPU and every heap.
+pub fn install_heap_irq_control() {
+    tairix_kalloc::install_irq_control(kalloc_irq_disable, kalloc_irq_restore);
+}
+
 /// Boot the kernel on the boot hart and forward to
 /// [`tairix_kernel_core::kernel_main`].
 ///
@@ -998,17 +1004,7 @@ pub fn boot(
     audit_sink: &'static (dyn Sink + Sync),
     log_level: Level,
 ) -> ! {
-    // Make every kernel heap's lock interrupt-safe before anything can be
-    // interrupted while holding one: install this port's per-hart
-    // `sstatus.SIE` mask/restore. Done at boot entry — before interrupts are
-    // ever enabled and before any secondary hart is started — so an interrupt
-    // can never fire on a hart mid-allocation and reenter the allocator,
-    // spinning forever on the lock its own interrupted mainline holds (a
-    // single-CPU self-deadlock). One install covers every hart and every heap
-    // the binary holds: the hooks mask the *current* hart's interrupts and
-    // are read by the allocator itself, so a heap the boot handover never
-    // names is covered too.
-    tairix_kalloc::install_irq_control(kalloc_irq_disable, kalloc_irq_restore);
+    install_heap_irq_control();
 
     // RV-P2: enable the Sv39 identity MMU + S-mode trap vector before
     // any allocator/scheduler work, then install the production `ecall`
@@ -1030,35 +1026,16 @@ pub fn boot(
     // succeeded. Either way the machine has exactly one fatal policy.
     let _ = crate::riscv64::panic_ctx::install_fatal_reports();
 
-    syscall_entry::set_dispatch_callback(production_dispatch);
-
-    // Arm the task-latency watchdog beside the dispatcher it observes: an
-    // interactive surface that declares a frame budget then gets an overrun
-    // report naming the blocking call and the user code that stalled. The
-    // layout is this port's own frame-pointer convention, the same constant
-    // its fault-path backtrace uses. Debug image only; a shippable image
-    // installs no observer and the entry hook costs one relaxed load.
+    // The production callbacks go in before any user thread can trap; a
+    // second install is a programmer error that parks fail-closed rather than
+    // running with an unpredictable syscall or fault path.
+    if install_production_callbacks().is_err() {
+        halt_current_hart()
+    }
+    // The task-latency watchdog, beside the dispatcher it observes; debug
+    // image only.
     #[cfg(feature = "watchdog-diagnostics")]
     tairix_kernel_core::latency::install(tairix_arch_riscv64::backtrace::Backtracer::LAYOUT);
-    // Demand-paged file mappings resolve their U-mode data page faults
-    // through the same resident hook; install the resolver beside the
-    // dispatch callback so both are in place before user space exists.
-    // This single-entry boot path installs exactly once; a second publish
-    // would be a programmer error, so it parks fail-closed rather than
-    // running with an unpredictable fault path.
-    if tairix_arch_api::fault::set_user_fault_resolver(production_user_fault).is_err() {
-        halt_current_hart()
-    }
-    // Beside the resolver, install the terminator the trap handler uses for a
-    // U-mode exception it cannot resolve (a wild jump's instruction page
-    // fault, an illegal instruction, a misaligned access): it kills the
-    // offending task and keeps the hart alive, so one task's bad instruction
-    // can never park a core. Installed once, before user space; a second
-    // publish is a programmer error that parks fail-closed rather than
-    // running with an unpredictable fault path.
-    if tairix_arch_api::fault::set_user_fault_terminator(production_user_fault_terminate).is_err() {
-        halt_current_hart()
-    }
 
     log_reached(log_sink, hartid, dtb, mmu_on);
 
@@ -1153,7 +1130,7 @@ fn log_reached(sink: &(dyn Sink + Sync), hartid: u64, dtb: u64, mmu_on: bool) {
                 Field {
                     key: "dispatch_installed",
                     value: tairix_log::FieldValue::Str(yes_no(
-                        syscall_entry::dispatch_callback().is_some(),
+                        tairix_arch_api::syscall::dispatch_callback().is_some(),
                     )),
                 },
                 Field {
@@ -1189,7 +1166,7 @@ fn log_init_failure(sink: &(dyn Sink + Sync), err: BootError) {
 ///
 /// As [`boot`]: `dtb` is the verbatim `a1` device-tree pointer OpenSBI
 /// handed the boot hart.
-pub fn try_boot(
+fn try_boot(
     hartid: u64,
     dtb: u64,
     heap: &'static tairix_kalloc::FreeListAllocator,
@@ -1197,9 +1174,7 @@ pub fn try_boot(
     audit_sink: &'static (dyn Sink + Sync),
     log_level: Level,
 ) -> Result<BootInfo<'static, RiscvBinArch>, BootError> {
-    // Single-hart boot slice: one per-CPU slot, owned by an
-    // allocator-free `static` backing.
-    static STORAGE: RiscvArchStorage<1> = RiscvArchStorage::new();
+    static STORAGE: RiscvArchStorage<BOOT_HARTS> = RiscvArchStorage::new();
 
     if hartid != u64::from(BOOT_CPU) {
         return Err(BootError::UnexpectedHart);
@@ -1274,10 +1249,10 @@ pub fn try_boot(
     let (consoles, seat_registry) = crate::console_layout::console_layout();
     let boot_info = BootInfo::new(
         BOOT_CPU,
-        1,
+        BOOT_HART_COUNT,
         "",
         memory_map,
-        SchedulerConfig::defaults_for(1),
+        SchedulerConfig::defaults_for(BOOT_HART_COUNT),
         arch,
         log_sink,
         audit_sink,

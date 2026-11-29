@@ -89,10 +89,7 @@ runs this same `Host::load` gate on the discovered `kind = UserSpace`
 image, and spawns the verified payload through the architecture
 `DriverProcessSpawn` seam — minting the new process one device-resource
 grant per `HwResource` its matched hardware-tree node requested
-(`KernelSpawnCtx.grants`, `AGENTS.md` §18.3) and nothing more. The
-`tests/integration/driver_spawn_qemu_aarch64` vertical proves that full
-devmgr → signed-gate → spawn → grant path on the `virt` board (a virtio
-node stands in for the metal controller).
+(`KernelSpawnCtx.grants`, `AGENTS.md` §18.3) and nothing more.
 
 The IPC half of that handshake is defined: the spawned driver reads
 the reply endpoint id from its startup arguments (`tairix_rt::arg`),
@@ -102,30 +99,26 @@ encodes a
 `tairix-rt` `ipc_send` wrapper; the host decodes it fail-closed and
 treats the reported handle as informational only (it mints its own).
 
-The kernel-side spawn path behind that handshake is in place on
-aarch64: the parameterised driver spawn is the `kernel/core`
-`ProcessSpawn::spawn_with(rxe, ctx, caps, args)` trait method — the
-driver-spawn analogue of `spawn(EmbeddedProgram, ctx)`, taking the
-verified image bytes, the manifest∩caller capability set, and the
-matched node's grants riding on `ctx` (§18.3). Exposing it on the trait
-lets a scheduler-agnostic caller (a generic `kernel_main` holding `&dyn
-ProcessSpawn`) spawn a driver without naming the port's spawn mechanism
-or the selected scheduler (`AGENTS.md` §17.1 / §17.4); the default fails
-closed with `Errno::NotImplemented` (§2.9). The aarch64 producer
-(`kernel/tairix-kernel/src/aarch64/spawn_producer.rs`) implements it —
-the `spawn` syscall path delegates to it with the fixed session grant —
-and `kernel/core` exports `KernelSpawnCtx`, the same admit context the
-`spawn` syscall
-handler uses (scheduler admit, capability-record insert, address-space
-+ standard-stream + resource-limit registration, parent/child wait
-link) — so a kernel-side (host-driven) driver spawn drives the
-identical production path. The
-`tests/integration/driver_spawn_qemu_aarch64` vertical proves the full
-chain on the `virt` board: a verified `/System/Drivers/` payload is
-spawned with driver-class capabilities and the reply endpoint id in
-`arg(1)`; the stub completes the register reply over the production,
-capability-gated `ipc_send` path while the host side polls
-`Port::recv` under a bounded cooperative budget.
+The loader reaches the kernel through `InitCtxDriverProcessSpawn`, an
+adapter over `kernel/core`'s `InitSpawnCtx::spawn_driver_process`, so it
+names neither the port's spawn mechanism nor the selected scheduler
+(`AGENTS.md` §17.1 / §17.4); a context that wires no scheduler fails it
+closed with `Errno::NotImplemented`. The implementation admits the driver
+through `KernelSpawnCtx`, the admit context the `spawn` syscall uses
+(scheduler admit, capability record, stream and limit registration, the
+parent/child wait link), as a loading task: the port's `ArchImageBuilder`
+builds the verified image on the driver's own first slice, so the
+autoloading service never waits on the build. The driver is given the
+closed descriptor table, the system credential, and a name attested from
+its store path rather than its arguments.
+
+The `tests/integration/driver_stub_vertical` verticals prove the chain on
+every port. A signed stub is autoloaded for a discovered node (a virtio
+node standing in for a real controller), finds the reply port it was
+handed by name, checks its one register-window grant and replies over the
+production, capability-gated `ipc_send` path; an admitted stub is torn
+down whole by `terminate_driver_process`, which then refuses the handle as
+unknown.
 
 The spawner is *only* invoked after every other verification gate has
 cleared (`AGENTS.md` §5.4 — fail closed): a misbehaving spawner

@@ -11,39 +11,13 @@ publish = false
 [lints]
 workspace = true
 
-# Freestanding "boot the riscv64 kernel pipeline, then drive the confirmed
-# `memtest` machine-takeover seam" integration test. It links the
-# production riscv64 boot pipeline and only supplies its own audit Sink — one
-# that, on observing `EventId(4004)` (`AuditEvent::BootCompleted`, the
-# point where the Supervisor system is published and the kernel state is
-# fully built), drives `supervisor_system().memtest_takeover(...)`. On the
-# wired riscv64 port that never returns: it quiesces (single-hart, so no
-# peers), masks interrupts, flattens paging, and tests all of RAM continuously
-# on a reserved stack. The takeover never resets the board itself; once the
-# guest completes one test loop the harness issues a QEMU-monitor
-# `system_reset`, so QEMU (`-no-reboot`) exits with status 0 and the runner
-# registers `Outcome::Pass`. If the takeover ever *returns* (refused/
-# unsupported) the sink writes a fail finisher, so a regression that stops the
-# test running fails loud. Keeping the observer behaviour in a separate bin (not a Cargo
-# feature on a production crate) prevents feature unification from leaking
-# the takeover trigger into any production build (fail closed).
-
 [[bin]]
 name = "tairix-test-supervisor-memtest-takeover-qemu-riscv64"
 path = "src/main.rs"
 
 [target.'cfg(all(target_arch = "riscv64", target_os = "none"))'.dependencies]
-tairix-arch-riscv64 = { path = "../../../kernel/arch/riscv64", version = "=0.0.0" }
-tairix-itest-finisher = { path = "../finisher", version = "=0.0.0" }
-# The production riscv64 boot pipeline (`boot()`) the vertical reuses.
-tairix-test-riscv64-boot = { path = "../riscv64_boot", version = "=0.0.0" }
-# The published live `SupervisorSystem` provider the takeover is driven
-# through (`memtest_takeover`).
-tairix-kernel-core = { path = "../../../kernel/core", version = "=0.0.0" }
-# The `Report` sink trait the takeover renders its progress/outcome to.
-tairix-supervisor = { path = "../../../lib/supervisor", version = "=0.0.0" }
-tairix-kalloc = { path = "../../../lib/kalloc", version = "=0.0.0" }
-tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
+tairix-test-supervisor-vertical = { path = "../supervisor_vertical", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-itest-harness = { path = "../harness", version = "=0.0.0" }

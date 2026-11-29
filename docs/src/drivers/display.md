@@ -319,46 +319,28 @@ already a four-byte move per pixel with no shuffle left to remove.
 
 #### QEMU integration vertical
 
-`tests/integration/framebuffer_display_qemu_riscv64`
-(`tairix-test-framebuffer-display-qemu-riscv64`, enrolled in `cargo
-xtask test --qemu`) drives the driver against a **real** emulated
-framebuffer on the riscv64 `virt` board, closing the `load → use →
-unload → reload` loop for a display driver.
+The framebuffer-display vertical (`tests/integration/framebuffer_display_vertical`)
+drives the driver against a **real** emulated framebuffer over the
+production boot, on every port with a `ramfb`: its shells are
+`framebuffer_display_qemu_riscv64`, `framebuffer_display_qemu_aarch64`
+and, for the VESA driver below, `vesa_display_qemu_x86_64`, each enrolled
+in `cargo xtask test --qemu`.
 
-The boot hand-off is synthesised the way QEMU exposes one: the test
-harness attaches a QEMU `ramfb` device (`-device ramfb`) and programs
-a static, page-aligned guest-RAM scan-out surface into it over the
-`fw_cfg` MMIO DMA interface (find `etc/ramfb` in the file directory,
-DMA-write the big-endian `RAMFBCfg`). The resulting geometry is the
-`FramebufferConfig` boot hand-off. The harness then loads the signed
-framebuffer `.rxe` through `tairix_drvhost::Host` (the §8 load gate)
-and, for the "use" step, maps the surface through the
-capability-gated `tairix_kernel_virtio::KernelMmioMapper` — the same
-real kernel MMIO-map facility the bus drivers use — and calls
-`present`. A second window mapped over the same physical range reads
-the pixels back to confirm they reached the scan-out memory QEMU
-consumes, before and after the reload. The `ramfb`/`fw_cfg` bring-up
-is test-harness code, mirroring how the virtio verticals own their
-PLIC/trap bring-up rather than placing it in the production kernel.
-The `fw_cfg` DMA protocol itself lives once in the shared
-`lib/fwcfg` crate (`tairix-fwcfg`, which also serves the aarch64
-framebuffer boot console's ramfb path); this vertical supplies only
-the riscv64 MMIO transport (`AGENTS.md` §2.2).
-
-`tests/integration/framebuffer_display_qemu_aarch64`
-(`tairix-test-framebuffer-display-qemu-aarch64`, enrolled in `cargo
-xtask test --qemu`) is the aarch64 `virt`-board sibling of the riscv64
-vertical, driving the same driver against a **real** emulated `ramfb`
-framebuffer over the EL1/GICv2 path. It reuses the shared aarch64
-bring-up (`tairix-test-virtio-qemu-support`'s FP-enable + 2 GiB identity
-MMU + EL1 vectors) and the **same** shared `fw_cfg` MMIO transport
-(`tairix-fwcfg`'s `MmioDma`) the riscv64 vertical uses — the two
-`virt` boards expose `fw_cfg` identically, so there is one transport,
-not two (`AGENTS.md` §2.2). Because QEMU's aarch64 `-kernel <ELF>` path
-passes no DTB pointer, the vertical embeds the canonical `virt` device
-tree (dumped at build time) to discover the `fw_cfg` base. The driver
-lifecycle, `ramfb` programming, and pixel read-back are otherwise the
-riscv64 scenario's siblings.
+Once the boot completes, the vertical programs QEMU's `ramfb`
+(`-device ramfb`) over `fw_cfg` DMA so a static, page-aligned surface in
+the kernel image becomes the board's scan-out, finding `fw_cfg` through
+the tree the boot read on a device-tree board. It loads the signed `.rxe`
+through the production load gate (`tests/integration/driver_gate`) and
+drives `load → use → reload → use → unload`, mapping the surface through
+the capability-gated `tairix_kernel_virtio::KernelMmioMapper` and reading
+every presented frame back through a second window over the same physical
+range. Then the present right follows the live seat lease (an
+administrative revoke has the next present refused before the surface is
+touched, and the new foreground's fresh lease presents), and a
+hot-attached display mints a seat of its own that its detach destroys
+(`plans/DISPLAY.md` D4, D6). The `fw_cfg` DMA protocol lives once in
+`lib/fwcfg` (`tairix-fwcfg`); each port supplies only its transport, the
+MMIO one on both `virt` boards and the IOport one on x86_64.
 
 `tests/integration/framebuffer_display_wasm32`
 (`tairix-test-framebuffer-display-wasm32`, enrolled in `cargo xtask test
@@ -373,9 +355,10 @@ through the new `tairix_host_present_framebuffer` host import, which
 paints the surface onto an HTML `<canvas>` and returns the count of
 pixels that survived the canvas round-trip — so the vertical proves the
 pixels reach a genuine display surface, not just memory. The signed
-`.rxe` load gate and the `load → use → unload → reload` lifecycle are the
-bare-metal verticals' siblings (`AGENTS.md` §2.2); the driver itself is
-byte-for-byte the same. See `docs/src/platform/wasm32.md` for the host
+`.rxe` goes through the same production load gate
+(`tests/integration/driver_gate`) and `load → use → reload → use → unload`
+lifecycle as the bare-metal verticals, over the shared surface geometry;
+the driver itself is byte-for-byte the same. See `docs/src/platform/wasm32.md` for the host
 loader and harness.
 
 ### `tairix-drv-display-vesa`
@@ -408,29 +391,13 @@ releases the window (unload), and calling `open` again reloads.
 
 #### QEMU integration vertical
 
-`tests/integration/vesa_display_qemu_x86_64`
-(`tairix-test-vesa-qemu-x86-64`, enrolled in `cargo xtask test --qemu`)
-is the x86_64 sibling of the framebuffer vertical: it drives the driver
-against a **real** emulated framebuffer, closing the `load → use →
-unload → reload` loop on x86_64.
-
-The harness attaches a QEMU `ramfb` device (`-device ramfb`) and
-programs a static, page-aligned guest-RAM scan-out surface into it over
-the `fw_cfg` **IOport** DMA interface (registers `0x514`/`0x518`). It
-then synthesises the bootloader-captured VBE `ModeInfoBlock` describing
-that surface — the shape a real VBE mode query (`0x4F01`) would produce
-— as the boot hand-off, loads the signed vesa `.rxe` through
-`tairix_drvhost::Host` (the §8 load gate), and for the "use" step decodes
-the block with `open`, maps the surface through the
-capability-gated `tairix_kernel_virtio::KernelMmioMapper`, and calls
-`present`. A second window mapped over the same physical range reads the
-pixels back to confirm they reached the scan-out memory, before and
-after the reload.
-
-The `fw_cfg` DMA protocol lives once in the shared `lib/fwcfg` crate
-(`tairix-fwcfg`); this vertical supplies only the x86_64 IOport
-transport, the deliberate sibling of the riscv64 MMIO transport
-(`AGENTS.md` §2.2).
+`tests/integration/vesa_display_qemu_x86_64` (`tairix-test-vesa-qemu-x86-64`)
+is the x86_64 shell of the framebuffer-display vertical above, through the
+VESA driver: the surface reaches the driver as the VBE `ModeInfoBlock` a
+bootloader's mode query (`0x4F01`) would report, which the vertical
+synthesises from the surface's geometry and the driver decodes with
+`open`. The block's encoder is host-tested by decoding it back through
+this driver's `parse_mode_info`.
 
 ### `tairix-drv-display-gpu-virtio`
 

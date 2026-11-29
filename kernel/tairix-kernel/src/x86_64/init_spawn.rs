@@ -16,9 +16,8 @@
 //!
 //! The image, its relocation bias ([`INIT_USER_BIAS`]), and the kernel's
 //! syscall CFI tag are baked at build time (`build.rs` →
-//! `tairix_itest_harness::elf2rxe`), exactly like the aarch64 seam and the
-//! proven `spawn_el0_resume_qemu_x86_64` fixture, so there is one conversion
-//! path. Spawning `init` is *not* a privileged bypass: the
+//! `tairix_itest_harness::elf2rxe`), exactly like the aarch64 seam, so there
+//! is one conversion path. Spawning `init` is *not* a privileged bypass: the
 //! program receives only the authority its manifest requests intersected with
 //! its user's grants; this seam only authorises the
 //! *act* of spawning under `CAP_PROC_SPAWN`.
@@ -134,7 +133,7 @@ impl InitSpawn for X86_64InitSpawn {
         let Some(static_frames) = ctx.static_frames() else {
             return;
         };
-        let dynamic = spawn_layout::dynamic_windows(static_frames, &WINDOWS, super::USER_VA_TOP);
+        let dynamic = spawn_layout::dynamic_windows(&WINDOWS, super::USER_VA_TOP);
         let Ok(table_frames) = page_table_source(static_frames) else {
             return;
         };

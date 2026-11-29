@@ -1,0 +1,18 @@
+[package]
+name = "tairix-test-driver-stub-wire"
+description = "What the driver verticals and their stub driver (tests/integration/driver_register_program) must agree on: the capabilities the stub's signed manifest requests and the handle its register reply reports. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }

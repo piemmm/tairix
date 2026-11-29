@@ -15,7 +15,9 @@
 //! ("RISC-V ABIs Specification") lists `ra` (x1) and `s0`–`s11`
 //! (x8, x9, x18–x27) as the registers that must survive a call;
 //! `switch` saves those plus the first argument register `a0` (x10) so
-//! the first-run frame can deliver the task's argument.
+//! the first-run frame can deliver the task's argument. `sstatus.SIE` is
+//! processor continuation state too: it is saved with each suspended
+//! continuation so one parked masked never hands its mask to the next.
 //!
 //! The `repr(C)` layout pins the field order so the assembly in
 //! `context.s` can address the save slot by a fixed offset (`+0x00`).
@@ -94,6 +96,8 @@ impl TaskCtx {
         //   [sp + 0x68]  a0   (first-run argument, seeded to `arg`)
         //   [sp + 0x70]  fs0  (callee-saved, seeded to +0.0)
         //   ...                (fs1..fs11, seeded to +0.0)
+        //   [sp + 0xd0]  SIE  (`u64::MAX` means inherit on first entry)
+        //   [sp + 0xd8]  pad  (16-byte alignment; never read)
         let frame = stack.seed_frame(FRAME_BYTES)?;
         let p = frame.cast::<u64>();
         // SAFETY: `seed_frame` returned `FRAME_BYTES` of the region, which
@@ -111,9 +115,10 @@ impl TaskCtx {
             // a0 <- arg
             p.add(13).write(arg as u64);
             // fs0..fs11 <- +0.0
-            for i in 14..FRAME_BYTES / 8 {
+            for i in 14..INTERRUPT_SLOT {
                 p.add(i).write(0);
             }
+            p.add(INTERRUPT_SLOT).write(INITIAL_SIE_INHERIT);
         }
         self.sp = frame.addr().get() as u64;
         Ok(())
@@ -121,11 +126,18 @@ impl TaskCtx {
 }
 
 /// Byte size of the initial resume frame [`TaskCtx::prepare`] writes:
-/// twenty-six 8-byte slots — `ra`, `s0`–`s11`, `a0`, and `fs0`–`fs11`.
-/// Kept in step with the assembly in `context.s` by the const-asserts below
-/// and `the_switch_frame_is_the_prepared_frame`; 208 is a multiple of 16 so
-/// the stack stays ABI-aligned.
-const FRAME_BYTES: usize = 26 * 8;
+/// twenty-eight 8-byte slots — `ra`, `s0`–`s11`, `a0`, `fs0`–`fs11`, the
+/// `SIE` word, and a pad keeping the stack ABI-aligned. Kept in step with
+/// the assembly in `context.s` by the const-asserts below and
+/// `the_switch_frame_is_the_prepared_frame`.
+const FRAME_BYTES: usize = 28 * 8;
+
+/// The frame slot holding the suspended continuation's `sstatus.SIE`.
+const INTERRUPT_SLOT: usize = 26;
+
+/// The [`INTERRUPT_SLOT`] marker that tells the resume half to inherit the
+/// dispatcher's current `SIE` on a task's first entry.
+const INITIAL_SIE_INHERIT: u64 = u64::MAX;
 
 /// Compile-time pinning of the [`TaskCtx`] layout. The `switch`
 /// assembly addresses `TaskCtx::sp` by the constant offset `0x00`.
@@ -235,7 +247,7 @@ mod tests {
         assert_eq!(c.sp, 0, "a refused prepare must leave the context unseeded");
     }
 
-    /// 16-byte aligned, but below the 208-byte frame.
+    /// 16-byte aligned, but below the 224-byte frame.
     #[test]
     fn prepare_rejects_too_small_stack() {
         let mut stack = Stack::new();
@@ -269,7 +281,8 @@ mod tests {
         // a0 <- arg
         assert_eq!(frame[13], 0xCAFE);
         // fs0..fs11 <- +0.0
-        assert!(frame[14..].iter().all(|slot| *slot == 0));
+        assert!(frame[14..INTERRUPT_SLOT].iter().all(|slot| *slot == 0));
+        assert_eq!(frame[INTERRUPT_SLOT], INITIAL_SIE_INHERIT);
     }
 
     /// `context.s` reserves, saves and restores exactly the frame
@@ -314,5 +327,46 @@ mod tests {
             assert!(has(format!("fsd fs{i}, {offset}(sp)")), "fs{i}");
             assert!(has(format!("fld fs{i}, {offset}(sp)")), "fs{i}");
         }
+        let interrupts = INTERRUPT_SLOT * 8;
+        assert!(has(format!("sd t0, {interrupts}(sp)")));
+        assert!(has(format!("ld t0, {interrupts}(sp)")));
+    }
+
+    /// The suspend half keeps `SIE` alone, and the resume half restores it
+    /// alone after the stack is released, inheriting on the first-entry
+    /// marker.
+    #[test]
+    fn the_switch_carries_the_interrupt_enable_bit_alone() {
+        use std::vec::Vec;
+
+        let code: Vec<Vec<&str>> = include_str!("context.s")
+            .lines()
+            .map(|l| {
+                l.split('#')
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .collect()
+            })
+            .filter(|l: &Vec<&str>| !l.is_empty())
+            .collect();
+        let at = |line: &str| {
+            code.iter()
+                .position(|l| l.iter().copied().eq(line.split_whitespace()))
+        };
+        let read = at("csrr t0, sstatus").expect("SIE read");
+        assert_eq!(code[read + 1], ["andi", "t0,", "t0,", "2"]);
+        let release = at(&std::format!("addi sp, sp, {FRAME_BYTES}")).expect("frame release");
+        let inherit = at("beq t0, t1, 1f").expect("inherit test");
+        // Spelled apart, so the source audit counting writes to the CSR
+        // does not count this needle.
+        let set = code
+            .iter()
+            .position(|l| l.first() == Some(&"csrs") && l.last() == Some(&"t0"))
+            .expect("SIE restore");
+        assert!(release < inherit && inherit < set);
+        assert_eq!(code[set - 2], ["andi", "t0,", "t0,", "2"]);
+        assert_eq!(code[set - 1], ["csrci", "sstatus,", "2"]);
+        assert!(at("li t1, -1").is_some_and(|li| li < inherit));
     }
 }

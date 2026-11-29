@@ -1,50 +1,54 @@
-//! QEMU integration test: the riscv64 software-managed Accessed bit (the
-//! cold-page referenced bit), read and cleared through the Arch HAL.
-//!
-//! ## What this test asserts
-//!
-//! The compressed-memory tier (`plans/SWAPSWAPSWAP.md`) reclaims a task's
-//! anonymous page only once the page-replacement clock scan
-//! (`kernel/mem::coldscan`) has shown it *genuinely cold* — untouched
-//! across a full scan pass. That decision rests on a per-page referenced
-//! bit exposed through
-//! `tairix_arch_api::mmu::AddressSpace::test_and_clear_accessed`. On
-//! riscv64 that bit is the Accessed bit (A, PTE bit 6). RISC-V leaves A/D
-//! update implementation-defined; the riscv64 QEMU runner pins the CPU to
-//! `svade=true,svadu=false`, so the hardware raises a page fault when A
-//! must be set — the software referenced-bit mechanism the kernel must
-//! carry for conservative silicon.
-//!
-//! This vertical proves the riscv64 port reports it honestly, on real
-//! (emulated) Svade hardware where the software `HostPageTable` double
-//! cannot:
-//!
-//! 1. A freshly-mapped page (eager A) reads **set**; the probe clears A
-//!    (and invalidates the TLB entry).
-//! 2. With no access since the clear, the next probe reads **clear** — the
-//!    "genuinely untouched" verdict the scanner acts on.
-//! 3. A genuine read of the page now takes a load page fault; the trap
-//!    path sets A back and retries, so the read succeeds **without**
-//!    reaching the unexpected-fault handler.
-//! 4. The next probe reads **set** again (the fault path re-set A),
-//!    proving the whole clock/second-chance mechanism end to end.
-//!
-//! It also checks the fail-closed edges: a misaligned address is rejected
-//! and an unmapped address reports "not mapped", never a fabricated
-//! verdict, and the port declares `AccessTracking::Supported`.
-//!
-//! Any other outcome is a closed failure reported to QEMU.
+//! The referenced-bit vertical (`tests/integration/accessed_vertical`) on the
+//! riscv64 `virt` board, its hart pinned to Svade without Svadu: an access to
+//! a leaf whose Accessed bit is clear raises a page fault, and the port's trap
+//! path sets the bit and retries.
 
 #![cfg_attr(itest_riscv64, no_std)]
 #![cfg_attr(itest_riscv64, no_main)]
 #![deny(missing_docs)]
 
 #[cfg(itest_riscv64)]
-mod kernel;
+mod kernel {
+    use tairix_arch_riscv64::paging::{AddressSpace, PageTablePool, KERNEL_IDENTITY_GIGAPAGES};
+    use tairix_arch_riscv64::trap;
+    use tairix_itest_port_kernel::Boot;
+    use tairix_test_accessed_vertical::{run, Port, Step};
 
-// Host stub. The crate is *only* meaningful on the bare-metal riscv64
-// target; on the host we provide a no-op `main` so `cargo build` /
-// `cargo test` against the host triple work for IDE indexing and so
-// `cargo xtask ci` doesn't have to special-case this crate.
+    tairix_itest_port_kernel::heap!(tairix_itest_port_kernel::HEAP_BYTES);
+    tairix_itest_port_kernel::serial_panic!();
+    tairix_itest_port_kernel::entry!(main);
+
+    struct Riscv64;
+
+    impl Port for Riscv64 {
+        type Space = AddressSpace;
+        /// `map_page` sets the Accessed bit as it maps.
+        const FRESH_ACCESSED: bool = true;
+
+        fn space() -> Result<AddressSpace, Step> {
+            static PAGE_TABLES: PageTablePool = PageTablePool::new();
+            let space =
+                AddressSpace::new_identity_gigapages(&PAGE_TABLES, KERNEL_IDENTITY_GIGAPAGES)
+                    .ok_or(Step::Space)?;
+            // SAFETY: the identity map covers this kernel's code, stack and
+            // heap, the page-table pool and the board's devices, so the
+            // `satp` switch moves nothing the running code stands on. Boot
+            // hart.
+            unsafe { space.switch() };
+            // The fault fix-up walks the active root with no address space in
+            // hand, drawing its tables from the published source.
+            tairix_arch_api::frames::publish_active_frames(&PAGE_TABLES);
+            // SAFETY: once, on the boot hart with its stack established; only
+            // the run's own accesses reach the vector.
+            unsafe { trap::init_traps() };
+            Ok(space)
+        }
+    }
+
+    fn main(_boot: Boot) -> ! {
+        run::<Riscv64>()
+    }
+}
+
 #[cfg(not(itest_riscv64))]
 fn main() {}

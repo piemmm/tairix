@@ -17,7 +17,7 @@
 //! so `tairix_desktop_session::WINDOW_SHOWN_MESSAGE` is what says "there is
 //! now something on screen worth reading" — a screendump taken on anything
 //! earlier is a race against the frame. The host reads it off the serial
-//! transcript, and the guest's gate off its diagnostic sink, where the kernel
+//! transcript, and the guest's gate off the log stream, where the kernel
 //! delivers what userland emits; the load a bundle names is the kernel's own
 //! audit record.
 

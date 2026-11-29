@@ -154,11 +154,8 @@ pub fn take_boot() -> UnlockBoot {
 /// # Errors
 ///
 /// No tree was handed over, or its header is not a tree's.
-#[cfg(any(
-    test,
-    all(freestanding, any(kernel_isa = "aarch64", kernel_isa = "riscv64"))
-))]
-pub(crate) unsafe fn boot_tree(dtb: *const u8) -> Result<&'static [u8], &'static str> {
+#[cfg(any(test, freestanding))]
+pub unsafe fn boot_tree(dtb: *const u8) -> Result<&'static [u8], &'static str> {
     if dtb.is_null() {
         return Err("root-unlock: no device tree; root unbound");
     }

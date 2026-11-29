@@ -5,6 +5,8 @@
 //! - [`bar`]: a screen window's bar and its menu.
 //! - [`begin`]: what a session is started with beside its memory.
 //! - [`events`]: the diagnostic records.
+//! - [`kept`]: files handed over for a session before its HostFS worker
+//!   started.
 //! - [`memory`]: how a session's memory is divided between its guest and
 //!   its worker.
 //! - [`provenance`]: which session a launch runs in.
@@ -25,6 +27,7 @@ pub mod bar;
 pub mod begin;
 pub mod events;
 pub mod input;
+pub mod kept;
 pub mod memory;
 pub mod provenance;
 pub mod screen;

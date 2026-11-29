@@ -222,6 +222,8 @@ pub(crate) struct CpuState {
     pub(crate) gate: SpinLock<Option<Arc<ThreadGate>>>,
     pub(crate) preempt_pending: AtomicBool,
     pub(crate) preemptions: AtomicU64,
+    /// Timer interrupts this CPU has taken, in kernel mode as well as user.
+    pub(crate) ticks: AtomicU64,
     /// Watchdog **scheduler-progress** heartbeat: the monotonic-ns
     /// timestamp of the last observed scheduler progress on this CPU — the
     /// dispatch loop stamps it once per iteration (`crate::watchdog`). `0`
@@ -481,6 +483,7 @@ impl CpuState {
             gate: SpinLock::new(None),
             preempt_pending: AtomicBool::new(false),
             preemptions: AtomicU64::new(0),
+            ticks: AtomicU64::new(0),
             last_progress_ns: AtomicU64::new(0),
             stall_reported: AtomicBool::new(false),
             kernel_hold_seen: AtomicU64::new(0),

@@ -82,19 +82,12 @@
 //! `tairix-abi`, see `Cargo.toml`). Pulling in `kernel/syscall` here
 //! would invert the layering — the dispatcher already depends on
 //! `kernel/sec`, `kernel/sched`, `lib/log`, and `lib/crypto`. The
-//! arch port instead exposes a single atomic callback slot
-//! ([`set_dispatch_callback`]); the binary (Stage 3a (c7)) installs
-//! a thin shim that constructs a `RawArgs` from the
-//! `[u64; SYSCALL_MAX_ARGS]` the stub builds (the two are
-//! `#[repr(transparent)]`-compatible) and forwards into
-//! `Dispatcher::dispatch`. Argument validation, capability checks,
-//! and audit emission all stay in `kernel/syscall`.
+//! trampoline instead forwards to the callback the binary publishes through
+//! [`tairix_arch_api::syscall`]; argument validation, capability checks and
+//! audit emission all stay in `kernel/syscall`.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
-
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-use tairix_sync::FnCell;
 
 use tairix_abi::SYSCALL_MAX_ARGS;
 
@@ -654,69 +647,6 @@ pub fn set_kernel_rsp0(cpu_index: usize, stack_top: u64) -> Result<(), crate::pe
     Ok(())
 }
 
-// --- Dispatcher callback storage ------------------------------------
-
-/// Signature of the Rust callback the syscall trampoline forwards
-/// each `syscall` instruction to.
-///
-/// `number` is the value the user placed in `%rax`; `args_ptr` is
-/// a pointer to a `[u64; SYSCALL_MAX_ARGS]` on the kernel stack
-/// (laid out by [`pack_raw_args`]). The callback must read up to
-/// `args_ptr` synchronously — the array lives only for the duration
-/// of the call. The return value is placed in `%rax` and returned to
-/// user space by `sysretq`.
-pub type SyscallDispatchFn =
-    extern "C" fn(number: u64, args_ptr: *const [u64; SYSCALL_MAX_ARGS]) -> u64;
-
-/// Atomically-stored function pointer for the dispatch callback.
-///
-/// An empty slot makes the trampoline refuse the call and report why (see
-/// [`tairix_arch_x86_64_syscall_dispatch`]'s rustdoc); a silent return
-/// would be the open-by-default failure the charter forbids. Storage is
-/// gated to the freestanding target — the
-/// host build never reads or writes it (matches the
-/// [`crate::preempt::set_timer_callback`] pattern).
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-static SYSCALL_DISPATCH_CALLBACK: FnCell<SyscallDispatchFn> = FnCell::empty();
-
-/// Install the per-binary dispatch callback. Called once during
-/// kernel boot, before `init_local_syscalls` enables `syscall`
-/// on any CPU.
-///
-/// Storing a `fn` pointer (not a closure) keeps the callback safe
-/// to invoke from a freshly-switched kernel stack — there is no
-/// captured environment that could be `Drop`-ped from under us.
-///
-/// On the host target this function is an explicit no-op: the
-/// callback storage is gated to `target_os = "none"`. Host unit
-/// tests that need to verify the install path do so against the
-/// pure-Rust [`dispatch_callback`] getter, which mirrors the same
-/// gating.
-pub fn set_dispatch_callback(cb: SyscallDispatchFn) {
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    SYSCALL_DISPATCH_CALLBACK.install(cb);
-    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-    let _ = cb;
-}
-
-/// Read back the currently-installed dispatch callback. Test-only;
-/// used by the (c7) binary commit to verify its install.
-///
-/// Always returns `None` on the host target — the callback storage
-/// is gated to `target_os = "none"`; the round-trip is exercised by
-/// the QEMU integration test in the (c7) binary commit.
-#[must_use]
-pub fn dispatch_callback() -> Option<SyscallDispatchFn> {
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    {
-        SYSCALL_DISPATCH_CALLBACK.load()
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-    {
-        None
-    }
-}
-
 // --- Rust trampoline (called from the naked stub) -------------------
 
 /// The registers [`syscall_entry_stub`] saves on the task's kernel stack,
@@ -746,9 +676,9 @@ pub(crate) struct SyscallFrame {
 /// Rust trampoline called by the naked assembly entry stub.
 ///
 /// The dispatch callback **must** be installed via
-/// [`set_dispatch_callback`] before [`init_local_syscalls`] enables
-/// `syscall` on any CPU — this is part of the safety contract of
-/// `init_local_syscalls`. If the trampoline is nevertheless reached
+/// [`tairix_arch_api::syscall::set_dispatch_callback`] before
+/// [`init_local_syscalls`] enables `syscall` on any CPU — this is part of
+/// the safety contract of `init_local_syscalls`. If the trampoline is nevertheless reached
 /// without a callback, the port reports the broken boot order and parks
 /// the CPU.
 ///
@@ -775,7 +705,7 @@ unsafe extern "C" fn tairix_arch_x86_64_syscall_dispatch(
             true,
         );
     }
-    let Some(cb) = SYSCALL_DISPATCH_CALLBACK.load() else {
+    let Some(cb) = tairix_arch_api::syscall::dispatch_callback() else {
         // SAFETY-INVARIANT: the dispatcher is installed before any task can
         // reach ring 3 to issue a syscall.
         crate::panic::refuse("a syscall arrived before the kernel installed its dispatcher");
@@ -1103,23 +1033,6 @@ mod tests {
         // 16-byte alignment ensures the kernel stack pointer the
         // stub loads inherits the System V ABI requirement.
         assert_eq!(align_of::<SyscallTls>(), 16);
-    }
-
-    /// Module-level callback used by `dispatch_callback_on_host_is_none`.
-    /// Hoisted out of the test body so `extern "C" fn` items don't
-    /// trigger `clippy::items_after_statements`.
-    extern "C" fn host_dispatch_noop(_n: u64, _a: *const [u64; SYSCALL_MAX_ARGS]) -> u64 {
-        0
-    }
-
-    #[test]
-    fn dispatch_callback_on_host_is_none() {
-        // The freestanding-target storage is `cfg`-gated out on the
-        // host, so `set_dispatch_callback` is a no-op stub there; the
-        // getter must consistently report "none" so a future regression
-        // that quietly enables host-side storage is caught.
-        set_dispatch_callback(host_dispatch_noop);
-        assert!(dispatch_callback().is_none());
     }
 
     // kernel-RSP0 stack-pivot validation (CVE-2019-1125) ----

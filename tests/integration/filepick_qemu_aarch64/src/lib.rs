@@ -33,7 +33,7 @@
 //!   nothing about it, and the viewer learns only that its request was
 //!   *accepted* — which is not the same as "there is a row to click", because
 //!   the listing arrives on a worker.
-//! - The **guest** kernel's audit sink sees kernel audit records only, so it
+//! - The **guest** judges the kernel's audit stream, which no process writes, so it
 //!   gates on those: the two dispatched syscalls below, each attributed to the
 //!   process the kernel says made it.
 //!

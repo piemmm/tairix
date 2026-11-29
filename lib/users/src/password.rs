@@ -15,6 +15,7 @@ use alloc::string::String;
 
 use tairix_crypto::{pbkdf2_sha256, pbkdf2_sha256_verify, PasswordHash, PASSWORD_HASH_LEN};
 use tairix_util::fallible::written;
+use tairix_util::secret::wipe;
 
 use crate::ParseError;
 
@@ -44,11 +45,28 @@ pub const DEFAULT_ITERATIONS: u32 = 600_000;
 pub use tairix_abi::account::MAX_PASSWORD_LEN;
 
 /// A decoded, validated stored-password record.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct PasswordRecord {
     iterations: NonZeroU32,
     salt: Salt,
     hash: PasswordHash,
+}
+
+impl fmt::Debug for PasswordRecord {
+    /// Redacted: the salt and hash are a credential verifier, so they never
+    /// reach a log or a panic message.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordRecord")
+            .field("iterations", &self.iterations)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PasswordRecord {
+    fn drop(&mut self) {
+        wipe(&mut self.salt);
+        wipe(&mut self.hash);
+    }
 }
 
 impl PasswordRecord {
@@ -266,6 +284,19 @@ mod tests {
 
     fn record() -> PasswordRecord {
         PasswordRecord::new(b"byron", SALT, MIN_ITERATIONS).expect("valid record")
+    }
+
+    #[test]
+    fn a_record_s_debug_shows_its_cost_and_never_its_salt_or_hash() {
+        assert_eq!(
+            alloc::format!("{:?}", record()),
+            alloc::format!("PasswordRecord {{ iterations: {MIN_ITERATIONS}, .. }}")
+        );
+    }
+
+    #[test]
+    fn a_record_erases_its_salt_and_hash_when_dropped() {
+        assert!(core::mem::needs_drop::<PasswordRecord>());
     }
 
     #[test]

@@ -141,11 +141,10 @@ public `spawn_kthread` / `spawn_kthread_with_stack` layered over
 happens once, fail-closed `Exit` on a bad stack, terminal `Exit`, the
 `Yielder` action+switch, a live-`Scheduler` spawn+step smoke test, and the
 slab-backed stack reclaim + `SlabError::TagMismatch` UAF check, §19.10). The
-two-kthread ping-pong vertical is enrolled in `cargo xtask test --qemu` and
-QEMU-green on **every** bare-metal port —
-`tests/integration/kthread_switch_qemu_{aarch64,riscv64,x86_64}` — so two
-kthreads ping-pong N times through the **real** `ContextSwitch::switch`,
-making it a *production* scheduling path for the first time on each arch.
+kernel-thread switch vertical (`tests/integration/sched_vertical`) runs on
+**every** bare-metal port: two kthreads, one holding interrupts masked,
+hand the CPU back and forth through the production dispatch loop and the
+**real** `ContextSwitch::switch`, each resuming under its own mask.
 `cargo xtask ci`, `fuzz --secs 5`, the QEMU matrix, and the soak are all
 green. wasm32 has no EL0/MMU model — n/a (declared, §0.9).
 
@@ -283,44 +282,16 @@ producer is wired arch-neutrally:
   `spawn-init-qemu-aarch64` reaching EL0 through the production hook +
   producer and all three `kthread-switch` verticals).
 
-#### SP2c — `-M virt` EL0↔EL0 timeshare vertical `[x]`
+#### SP2c — user↔user timeshare vertical `[x]`
 
-**Done.** The new `tests/integration/spawn_el0_timeshare_qemu_aarch64`
-vertical (mirrors `kthread_switch_qemu_aarch64` + the `spawn_program` EL0
-recipe) proves two EL0 user tasks timeshare one CPU under the live
-scheduler on the `virt` board:
+**Done.** The scheduling vertical (`tests/integration/sched_vertical`, on
+every port) proves user tasks timeshare one CPU under the live scheduler,
+each in its own address space: two yielder processes share the CPU through
+`tairix_rt::yield_now()` and end with status 0, and a pair of threads that
+issues no syscall finishes only through involuntary preemption.
 
-- A new pure-Rust EL0 fixture program `tairix-test-el0-yielder`
-  (`tests/integration/el0_yielder_program`) links `tairix-rt` (§1) and
-  yields `TAIRIX_EL0_YIELDS` times then exits 0. The new
-  `tairix_rt::yield_now()` wrapper (over the existing `abi-v1` `yield`
-  syscall) is its cooperative reschedule point; the vertical's `build.rs`
-  owns the yield count, injecting it into the program build *and* emitting
-  the matching `YIELDS_PER_TASK` constant the kernel asserts against, so the
-  two halves can never disagree (§2.2).
-- The freestanding test kernel reads the GICv2 base + timer rate from the
-  embedded `virt` DTB (P3/P4), brings up the EL1 vectors + GICv2, and builds
-  **two** hardware-isolated EL0 address spaces (two `PageTablePool`s, a
-  shared monotonic `FRAME_POOL`, §4) from the same `rxe` through the
-  production capability-checked, audited `spawn_image`. It admits each as a
-  resumable user kthread via `spawn_user_kthread` — each task's `pre_resume`
-  hook reactivates *its* page-table root before every switch-in — and drains
-  the cooperative `step` loop. A dispatch callback maps each task's
-  `yield`/`exit` `svc` to `reschedule_current`, suspending the running task
-  back to the dispatcher exactly as the production bin callback does.
-- PASS once both tasks yielded their full count (`2 × YIELDS_PER_TASK`) and
-  exited (`live_task_count() == 0`); distinct failure finishers and the
-  harness timeout keep it fail-loud (§7). **Verified green under QEMU on
-  this host** (two `ProcessSpawned` into two isolated spaces → drain → PASS).
-  Enrolled in `tools/xtask/src/commands/qemu_tests.rs`.
-
-**Done when (SP2 overall):** two EL0 user tasks timeshare one CPU under
-the live scheduler on aarch64 `-M virt`, each isolated; siblings follow;
-`virt` and the headless build stay green. (SP2a is the host-proven core;
-SP2b wires aarch64 EL0 + the producer; SP2c is the QEMU proof.) **SP2a +
-SP2b + SP2c are landed, so SP2 is complete on aarch64; the x86_64 +
-riscv64 sibling EL0 ports follow when their `spawn_program_*` verticals
-gain the second-task capability (§0.8).**
+**Done when (SP2 overall):** two user tasks timeshare one CPU under the live
+scheduler, each isolated, on every port, and the headless build stays green.
 
 ### SP3 — `spawn` syscall + embedded-program registry `[x]`
 
@@ -387,7 +358,7 @@ running — the build writes through the direct-map `physmap`, so the child
 space need not be active), parses the `rxe` against
 `SYSCALL_TABLE_HASH`, calls `spawn_image` (re-asserts `CAP_PROC_SPAWN`,
 audits), freezes, builds the `pre_resume`/`enter` closures, and calls
-`ctx.admit_process`. `boot_aarch64` wires `.with_spawn(&spawn_layout::PROGRAM_REGISTRY,
+`ctx.admit_process`. `aarch64::boot` wires `.with_spawn(&spawn_layout::PROGRAM_REGISTRY,
 &AARCH64_PROCESS_SPAWN)` (the registry is the one shared `spawn_layout`
 definition every port installs, §2.2); `kernel_core` threads
 `programs`/`spawn_service` +
@@ -567,39 +538,13 @@ landing):**
   allocator exhaustion onto one OOM type. The per-page
   TLB flush rides the existing `AddressSpace::map`/`unmap` (`TlbShootdown`
   slice). Host-proven over `HostPageTable` + `SimPhysMap`.
-- **SP5b-2 — `-M virt` EL0 vertical `[x]`.** **Landed.** The SP5b-1
-  producer is wired through the `kernel/core` `MemMap` seam in a
-  self-contained aarch64 `-M virt` vertical
-  (`tests/integration/mem_map_qemu_aarch64`): the test builds one isolated
-  EL0 space with `spawn_image`, **retains** it live behind a `MemMap`
-  producer (an `UnsafeCell<Option<LiveSpace>>` reached only from the
-  single-CPU cooperative dispatch path) backed by `map_anonymous` /
-  `unmap_anonymous` over its frame pool + `DirectPhysMap`, admits the
-  program as a resumable user kthread, and routes the program's `mem_map` /
-  `mem_unmap` `svc`s through the producer. The pure-Rust EL0 fixture
-  (`tests/integration/mem_map_program`, linking the new `tairix_rt::mem_map`
-  / `mem_unmap` wrappers) `mem_map`s a region (FIXED), writes and reads back
-  a pattern, `mem_unmap`s it, then touches the released range; the fault
-  handler reports the use-after-unmap data abort as PASS (id 4282), and a
-  verification failure exits early with a distinct finisher (fail-loud,
-  `AGENTS.md` §7). Verified green under QEMU on `-M virt`. The **riscv64
-  sibling** (`tests/integration/mem_map_qemu_riscv64`) is now landed: it
-  reuses the same pure-Rust `mem_map_program` fixture and the same SP5b-1
-  `kernel/mem` producer (its own `AnonProducer` over an Sv39 U-mode space),
-  but — having a single task that only direct-returns from its `ecall`s —
-  drops into the program through `spawn_image` + a direct
-  `EnterUser::enter_user` rather than the scheduler, keeping the riscv64
-  cooperative-switch trap-save path off the critical path; its fault handler
-  reports the use-after-unmap page fault as PASS on `-M virt` (ids 4284–4287,
-  verified green on this host). The **x86_64 sibling**
-  (`tests/integration/mem_map_qemu_x86_64`) is now landed: it reuses the same
-  pure-Rust `mem_map_program` fixture and SP5b-1 producer (its own
-  `AnonProducer` over an x86_64 four-level space), but — needing the GDT
-  ring-3 selectors, the TSS, and `syscall`/`IA32_LSTAR` entry — boots the
-  production `tairix-kernel` pipeline (like `spawn_program_qemu_x86_64`), then
-  `iretq`s into the program through `EnterUser::enter_user`; its `fault`
-  observer reports the use-after-unmap `#PF` as PASS on the QEMU boot
-  (ids 4274–4277, verified green on this host). Reaching it required closing a
+- **SP5b-2 — the anonymous-memory vertical `[x]`.** The memory vertical
+  (`tests/integration/mem_vertical`, every port) drives a process's `mem_map`
+  / `mem_unmap` through the production live-space producer: the program maps
+  a placed region, verifies and releases it, then maps a region `FIXED` in
+  the gap below the device window, verifies and releases it, and must be
+  killed by its read of the released range, audited as a read fault. Ring-3
+  fault delivery on x86_64 required closing a
   **production x86_64 gap**: a ring-3 CPU exception (or a hardware IRQ that
   preempts a user task) is delivered through the IDT, for which the CPU loads
   `TSS.RSP0` — but boot only ever set the *syscall* entry stack (loaded via
@@ -717,14 +662,10 @@ landing).
   the recorded code (it was previously dropped), and the `spawn` admit path
   records the parent→child link. Host-proven (9 `ProcessTable`/producer
   tests + the `exit`→`record_exit` and spawn-admit→`register_child` wiring
-  tests). The aarch64 `-M virt` vertical (`tests/integration/wait_qemu_aarch64`
-  + the two-role `tests/integration/wait_program` fixture, `build.rs` the §2.2
-  source of truth for `CHILD_EXIT_CODE`) builds an isolated child + parent EL0
-  space, registers the link with a live `KernelProcessWait`, and drives the
-  cooperative `step` loop: the child `exit`s with the agreed code, the
-  parent's `wait` parks then reaps it, the kernel copies the code out to the
-  parent's `status`, and the parent verifies it and exits 0 — PASS.
-  **Verified green under QEMU on `-M virt`.** This unblocks the P6e-3b shell
+  tests). The wait vertical (`tests/integration/wait_vertical`, every port)
+  proves it: a parent spawns its child, finds it running, and blocks in
+  `wait`, which parks it until the child exits and then reaps the child with
+  its status intact. This unblocks the P6e-3b shell
   REPL + `init` supervision.
 
 **Done when (SP6 overall):** a parent process can block on, reap, and read
@@ -828,22 +769,18 @@ Split into two increments, exactly as SP6 was (surface+seam, then producer):
   `state.scheduler` and threaded through a hook-level `with_process_signal`
   forwarder. Six host tests cover it over a real `Scheduler<TestArch>`
   (non-child fail-closed, Terminate/Kill status, Continue no-op, no
-  double-signal). The aarch64 `-M virt` vertical
-  (`tests/integration/signal_qemu_aarch64` + the two-role
-  `tests/integration/signal_program` fixture) builds an isolated child + parent
-  EL0 space, admits the child, threads its scheduler-assigned PID into the
-  parent's startup arguments, installs the wait + signal producers, and drives
-  the cooperative `step` loop: the child yields forever, and since SP9 the
-  parent drives the full job-control sequence (`Stop` → `STOPPED` wait
-  observes the stop → `Continue` → `Terminate` → reap, verifying the 143
-  status) and exits 0 — verified green under QEMU on `-M virt`.
+  double-signal). The signal vertical (`tests/integration/signal_vertical`,
+  every port) proves it through the production syscalls: a parent spawns a
+  spinning child and drives the full job-control sequence (`Stop` →
+  `STOPPED` wait observes the stop → `Continue` → `Terminate` → reap,
+  verifying the 143 status).
 
 **Done when (SP7):** a first-party program can issue `signal` through `abi-v1`
 and terminate its own child under the live scheduler on aarch64 `-M virt`;
 signalling a non-child fails closed; the C header, `abi-check`, `deps-check`,
 `cfg-check`, the host test matrix, and the QEMU matrix stay green. **SP7a
 landed the surface + fail-closed seam; SP7b landed the scheduler-side producer
-+ the `-M virt` vertical.**
++ the vertical.**
 
 ---
 

@@ -13,8 +13,9 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use tairix_abi::Errno;
 use tairix_log::{Event, EventId, FieldValue, Level};
-use tairix_util::fmt::format_hex_u64;
+use tairix_util::fmt::{format_hex_u64, format_i32};
 
 /// The value `event` carries under `key`: the first field so named.
 #[must_use]
@@ -36,11 +37,30 @@ pub fn field_u64(event: &Event<'_>, key: &str) -> Option<u64> {
     })
 }
 
+/// The signed integer `event` carries under `key`: the first such field
+/// holding one, or `None`.
+#[must_use]
+pub fn field_i64(event: &Event<'_>, key: &str) -> Option<i64> {
+    event.fields.iter().find_map(|field| match field.value {
+        FieldValue::SignedInt(value) if field.key == key => Some(value),
+        _ => None,
+    })
+}
+
 /// Byte `i` of the sector the runner plants at the start of a scratch disk.
 #[must_use]
 pub const fn sector0_byte(i: usize) -> u8 {
     i.to_le_bytes()[0]
 }
+
+/// The PCI slot the runner plants the first `edu` message source in, the next
+/// ones in the slots after it.
+pub const MESSAGE_SOURCE_SLOT: u8 = 2;
+
+/// The note a virtio-input vertical prints once its device's event queue has
+/// buffers posted, the cue the runner injects input on: QEMU holds an event
+/// until the first buffer is there.
+pub const VIRTIO_INPUT_READY: &str = "virtio-qemu: virtio-input eventq armed";
 
 /// The text `event` carries under `key`: the first such field holding a
 /// string, or `None`.
@@ -70,6 +90,16 @@ pub const LOGIN_SHELL: &str = "elsh";
 /// The kernel's audited record of a dispatched syscall, which a vertical
 /// reads a program's calls and its exit off.
 pub const SYSCALL_INVOKED: EventId = tairix_kernel_syscall::AuditEvent::SyscallInvoked.id();
+
+/// Whether `event` is the kernel's audit of `call` rejected with `errno`,
+/// which the dispatcher names in decimal under `err`.
+#[must_use]
+pub fn rejected(event: &Event<'_>, call: &str, errno: Errno) -> bool {
+    let mut digits = [0u8; 12];
+    event.id == tairix_kernel_syscall::AuditEvent::SyscallHandlerRejected.id()
+        && field_str(event, "sc") == Some(call)
+        && field_str(event, "err") == Some(format_i32(errno.as_i32(), &mut digits))
+}
 
 /// A scripted vertical's end: the login shell's audited exit after a fixture's.
 ///
@@ -280,6 +310,16 @@ pub struct GreeterFrame {
 /// No process is known to serve the display endpoint.
 const NO_SERVER: u64 = u64::MAX;
 
+/// Which of the boot's two streams a record arrived on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stream {
+    /// The audit stream, which only the kernel writes.
+    Audit,
+    /// The diagnostic stream, which a process may write to as well, naming any
+    /// record id.
+    Log,
+}
+
 /// The records a [`GreeterFrame`] reads.
 #[derive(Copy, Clone, Debug)]
 pub struct GreeterRecords {
@@ -302,17 +342,19 @@ impl GreeterFrame {
         }
     }
 
-    /// Read `event`, an audit record or a process's own record as the kernel
-    /// passes it on, answering whether both witnesses are in.
-    pub fn observe(&self, event: &Event<'_>, records: GreeterRecords) -> bool {
-        if event.id == records.app_loaded {
+    /// Read `event`, off `stream`, answering whether both witnesses are in.
+    /// The load and the endpoint count only off the audit stream, which no
+    /// process can write; the frame is the display service's own record.
+    pub fn observe(&self, event: &Event<'_>, stream: Stream, records: GreeterRecords) -> bool {
+        let audited = stream == Stream::Audit;
+        if audited && event.id == records.app_loaded {
             let greeter = tairix_abi::GREETER_RUN_PATH
                 .rsplit_once('/')
                 .map(|(bundle, _)| bundle);
             if greeter.is_some() && field_str(event, "bundle") == greeter {
                 self.loaded.store(true, Ordering::Release);
             }
-        } else if event.id == records.endpoint_created {
+        } else if audited && event.id == records.endpoint_created {
             let mut hex = [0u8; 16];
             let endpoint = format_hex_u64(tairix_abi::display_ipc::DISPLAY_ENDPOINT, &mut hex);
             if let (Some(bound), Some(process)) =
@@ -322,7 +364,10 @@ impl GreeterFrame {
                     self.display.store(process, Ordering::Release);
                 }
             }
-        } else if event.id == records.first_present && self.loaded.load(Ordering::Acquire) {
+        } else if !audited
+            && event.id == records.first_present
+            && self.loaded.load(Ordering::Acquire)
+        {
             let server = self.display.load(Ordering::Acquire);
             // The kernel stamps a process's record with its emitter first.
             if server != NO_SERVER && field_u64(event, "task") == Some(server) {
@@ -346,10 +391,11 @@ mod tests {
     use std::format;
 
     use super::{
-        field, field_str, field_u64, marker, names_bundle, sector0_byte, ChainNote, ChainStep,
-        FixtureExit, GreeterFrame, GreeterRecords, SyscallChain, LOGIN_SHELL, SYSCALL_INVOKED,
+        field, field_i64, field_str, field_u64, marker, names_bundle, rejected, sector0_byte,
+        ChainNote, ChainStep, FixtureExit, GreeterFrame, GreeterRecords, Stream, SyscallChain,
+        LOGIN_SHELL, SYSCALL_INVOKED,
     };
-    use tairix_abi::{SYSTEM_APPLICATION_STORE, SYSTEM_SERVICE_STORE};
+    use tairix_abi::{Errno, SYSTEM_APPLICATION_STORE, SYSTEM_SERVICE_STORE};
     use tairix_log::{Event, EventId, Field, FieldValue, Level};
 
     /// The audited exit of the process running as `comm`.
@@ -375,6 +421,49 @@ mod tests {
             message: "",
             fields: &fields,
         });
+    }
+
+    #[test]
+    fn a_rejection_is_read_off_the_dispatcher_s_record_of_that_call_and_errno_alone() {
+        let mut digits = [0u8; 12];
+        let denied = tairix_util::fmt::format_i32(Errno::PermissionDenied.as_i32(), &mut digits);
+        let fields = [
+            Field {
+                key: "sc",
+                value: FieldValue::Str("rlimit_set"),
+            },
+            Field {
+                key: "err",
+                value: FieldValue::Str(denied),
+            },
+        ];
+        let record = |id| Event {
+            level: Level::Error,
+            id,
+            message: "",
+            fields: &fields,
+        };
+        let rejection = tairix_kernel_syscall::AuditEvent::SyscallHandlerRejected.id();
+        assert!(rejected(
+            &record(rejection),
+            "rlimit_set",
+            Errno::PermissionDenied
+        ));
+        assert!(!rejected(
+            &record(rejection),
+            "rlimit_set",
+            Errno::NotSupported
+        ));
+        assert!(!rejected(
+            &record(rejection),
+            "resource_open",
+            Errno::PermissionDenied
+        ));
+        assert!(!rejected(
+            &record(SYSCALL_INVOKED),
+            "rlimit_set",
+            Errno::PermissionDenied
+        ));
     }
 
     #[test]
@@ -464,6 +553,32 @@ mod tests {
         };
         assert_eq!(field_str(&event, "kind"), Some("touch"));
         assert_eq!(field_str(&event, "bundle"), None);
+    }
+
+    #[test]
+    fn a_signed_value_reads_as_the_first_signed_integer_under_its_key() {
+        let fields = [
+            Field {
+                key: "wall_secs",
+                value: FieldValue::UnsignedInt(7),
+            },
+            Field {
+                key: "wall_secs",
+                value: FieldValue::SignedInt(-3),
+            },
+            Field {
+                key: "wall_secs",
+                value: FieldValue::SignedInt(9),
+            },
+        ];
+        let event = Event {
+            level: Level::Info,
+            id: EventId(1),
+            message: "",
+            fields: &fields,
+        };
+        assert_eq!(field_i64(&event, "wall_secs"), Some(-3));
+        assert_eq!(field_i64(&event, "absent"), None);
     }
 
     #[test]
@@ -568,7 +683,28 @@ mod tests {
             }])
         };
         let witness = GreeterFrame::new();
-        let observe = |id, fields| witness.observe(&event(id, fields), RECORDS);
+        let stream_of = |id| {
+            if id == RECORDS.first_present {
+                Stream::Log
+            } else {
+                Stream::Audit
+            }
+        };
+        let observe = |id, fields| witness.observe(&event(id, fields), stream_of(id), RECORDS);
+        assert!(
+            !witness.observe(&event(RECORDS.app_loaded, loaded), Stream::Log, RECORDS)
+                && !witness.observe(
+                    &event(RECORDS.endpoint_created, bound(display, 39)),
+                    Stream::Log,
+                    RECORDS
+                )
+                && !witness.observe(
+                    &event(RECORDS.first_present, shown_by(39)),
+                    Stream::Log,
+                    RECORDS
+                ),
+            "a process's own load and endpoint records prove nothing"
+        );
         assert!(!observe(RECORDS.endpoint_created, bound(display, 40)));
         assert!(
             !observe(RECORDS.first_present, shown_by(40)),

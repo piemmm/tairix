@@ -124,6 +124,24 @@ pub fn emit_freestanding() {
     std::println!("cargo:rerun-if-changed=build.rs");
 }
 
+/// Declare `{prefix}` and `{prefix}_{arch}` for every native Tier-1
+/// instruction set, and enable both for the one cargo is building a
+/// bare-metal target for, where it is one. A crate's own instruction-set
+/// choice then lives in its build glue, never in target-conditional
+/// compilation. Call from a build script's `main`.
+#[cfg(feature = "std")]
+pub fn emit_native_arch(prefix: &str) {
+    std::println!("cargo:rustc-check-cfg=cfg({prefix})");
+    for arch in NATIVE_ARCHES {
+        std::println!("cargo:rustc-check-cfg=cfg({prefix}_{arch})");
+    }
+    if let Some(arch) = native_arch() {
+        std::println!("cargo:rustc-cfg={prefix}");
+        std::println!("cargo:rustc-cfg={prefix}_{arch}");
+    }
+    std::println!("cargo:rerun-if-changed=build.rs");
+}
+
 /// The target fact cargo hands a build script under `key`, empty when unset.
 #[cfg(feature = "std")]
 fn target(key: &str) -> std::string::String {

@@ -157,25 +157,16 @@ pub fn bring_up_virtio_pci(
     Ok(FloorDevice { transport, host })
 }
 
-/// Race-free CPU park for a device wait whose context cannot be
-/// scheduler-parked — a kthread bringing the device up before the dispatch
-/// loop runs its first task ([`IrqParkWaiter`]'s fallback).
-///
-/// Mask maskable interrupts, re-check the line's ready flag, and only if it is
-/// still not ready enter the atomic `sti; hlt`, which enables interrupts
-/// exactly as the halt begins, so a completion landing in the check-park
-/// window is taken during the halt and no edge is lost.
+/// The park a device wait takes where its context cannot be scheduler-parked
+/// — a kthread bringing the device up before the dispatch loop runs its first
+/// task ([`IrqParkWaiter`]'s fallback).
 fn hlt_fallback_park(table: &IrqTable, handle: IrqHandle) {
-    // SAFETY: the IDT and LAPIC are installed by this point (the boot
-    // pipeline's per-CPU init), and the device's MSI-X vector is the routed
-    // wake source, so a taken interrupt dispatches through a valid handler.
-    // `cli`/`sti`/`hlt` are privileged but well-defined in ring 0 and touch
-    // only `IF`.
+    // SAFETY: the IDT and LAPIC are installed by this point and the device's
+    // MSI-X vector is the routed wake source, so a taken interrupt dispatches
+    // through a valid handler.
     unsafe {
-        core::arch::asm!("cli", options(nomem, nostack));
-        if !table.ready_for(handle) {
-            core::arch::asm!("sti; hlt; cli", options(nomem, nostack));
-        }
-        core::arch::asm!("sti", options(nomem, nostack));
+        tairix_sync::irq::wait_unless::<tairix_arch_x86_64::irqmask::PortIrqControl>(|| {
+            table.ready_for(handle)
+        });
     }
 }

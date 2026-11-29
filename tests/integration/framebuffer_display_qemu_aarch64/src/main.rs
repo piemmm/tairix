@@ -1,39 +1,43 @@
-//! Stage W11-B display vertical: drive a real (emulated) linear
-//! framebuffer display end-to-end on the aarch64 `virt` board — the
-//! EL1/GICv2 analogue of the riscv64 framebuffer-display vertical.
-//!
-//! The vertical runs on the kernel root the port entry builds, its vectors
-//! and FP armed there, and synthesises a genuine framebuffer
-//! device with QEMU's `ramfb` — a scan-out surface in guest RAM whose
-//! geometry is programmed into the device over the shared `fw_cfg` MMIO
-//! DMA interface (`src/kernel.rs`) — assembles the geometry as a
-//! `tairix_display::FramebufferConfig`, then loads the
-//! signed framebuffer display `.rxe` through `tairix_drvhost::Host` and
-//! drives it through `load -> use -> unload -> reload`: "use" maps the
-//! surface through the capability-gated `KernelMmioMapper` and `present`s
-//! a frame, which a second independently-mapped window reads back to
-//! confirm the pixels landed in the `ramfb` scan-out memory the device
-//! consumes.
-//!
-//! On the host (non-`aarch64-unknown-none`) target the bin is a no-op so
-//! that `cargo build --workspace` does not require the freestanding
-//! toolchain at every check.
+//! Stage W11-B display QEMU vertical: the framebuffer-display vertical
+//! (`tests/integration/framebuffer_display_vertical`) over the production boot
+//! on the aarch64 `virt` board.
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]
 #![deny(missing_docs)]
 
 #[cfg(itest_aarch64)]
-mod fixture {
-    //! Build-time generated signed `.rxe` fixture, trust anchor, and the
-    //! embedded `virt` device tree.
+mod kernel {
+    use tairix_arch_aarch64::video;
+    use tairix_fwcfg::MmioDma;
+    use tairix_itest_driver_gate::SignedImage;
+    use tairix_kernel_mem::PhysMap;
+    use tairix_test_framebuffer_display_vertical::{tree, Board, Shown, Step};
+
     include!(concat!(env!("OUT_DIR"), "/fb_fixture.rs"));
-    include!(concat!(env!("OUT_DIR"), "/dtb_fixture.rs"));
+
+    /// The aarch64 `virt` board, its `fw_cfg` registers in the direct map.
+    struct Aarch64;
+
+    impl Board for Aarch64 {
+        type FwCfg = MmioDma;
+        const IMAGE: SignedImage = SignedImage {
+            image: FB_IMAGE,
+            signer: TRUSTED_SIGNER_PUBKEY,
+            table_hash: SYSCALL_TABLE_HASH,
+        };
+
+        fn fw_cfg() -> Result<MmioDma, Step> {
+            video::fw_cfg(&tree()?).ok_or(Step::FwCfg)
+        }
+
+        fn ram() -> &'static dyn PhysMap {
+            &tairix_kernel::aarch64::spawn_producer::SPAWN_TABLE_PHYSMAP
+        }
+    }
+
+    tairix_itest_boot_chassis::observed_kernel!(Shown<Aarch64>);
 }
 
-#[cfg(itest_aarch64)]
-mod kernel;
-
-// --- Host stub -----------------------------------------------------
 #[cfg(not(itest_aarch64))]
 fn main() {}

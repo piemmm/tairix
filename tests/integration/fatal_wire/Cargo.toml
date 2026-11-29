@@ -1,0 +1,18 @@
+[package]
+name = "tairix-test-fatal-wire"
+description = "What the D146 fatal-fault verticals fault on and the record each must end on: the kernels take their target from here and the runner its expectation, so the two cannot drift. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tairix-arch-api = { path = "../../../kernel/arch/api", version = "=0.0.0" }

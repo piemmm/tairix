@@ -16,38 +16,27 @@
 
 #[cfg(itest_x86_64)]
 mod kernel {
-    use core::fmt::Write as _;
-    use core::panic::PanicInfo;
+    use tairix_itest_finisher::failure_table;
+    use tairix_itest_port_kernel::Boot;
+    use tairix_test_fatal_wire::X86_64_UNMAPPED;
 
-    use tairix_arch_x86_64::panic::handle_panic_via_serial;
-    use tairix_arch_x86_64::{qemu_exit, serial};
-
-    /// An address of the user half, which the kernel root leaves unmapped.
-    /// The harness expects this address in the record, so a change here is
-    /// a change to the expectation.
-    const UNMAPPED: u64 = 0x1_0000_0000;
-
-    #[panic_handler]
-    fn fatal_fault_qemu_x86_64_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_serial(info)
+    failure_table! {
+        enum Step {
+            ReadReturned = 1 => "the read of an unmapped address returned instead of faulting",
+        }
     }
 
-    /// Entry point for the freestanding kernel.
-    #[no_mangle]
-    pub extern "C" fn kernel_main(_boot_info: u64) -> ! {
-        let mut com1 = serial::Serial::init(serial::COM1_BASE);
-        let _ = writeln!(com1, "[fatal_fault] x86_64: reading {UNMAPPED:#x}");
+    tairix_itest_port_kernel::serial_panic!();
+    tairix_itest_port_kernel::entry!(run);
+
+    fn run(_boot: Boot) -> ! {
+        tairix_itest_port_kernel::note("fatal_fault: reading an unmapped user-half address");
         // SAFETY: nothing maps the address, so the read raises a `#PF` the
         // boot tables route to the fatal path, which parks the CPU.
-        let byte = unsafe { core::ptr::read_volatile(UNMAPPED as *const u8) };
-        let _ = writeln!(
-            com1,
-            "[fatal_fault] FAIL: the read returned {byte:#x} instead of faulting"
-        );
-        qemu_exit::exit_failure()
+        let _ = unsafe { core::ptr::read_volatile(X86_64_UNMAPPED as *const u8) };
+        tairix_itest_port_kernel::fail(Step::ReadReturned)
     }
 }
 
-// Host stub. The crate is only meaningful on the bare-metal target.
 #[cfg(not(itest_x86_64))]
 fn main() {}

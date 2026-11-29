@@ -7,11 +7,10 @@ use alloc::vec::Vec;
 
 use tairix_abi::desktop::DesktopText;
 use tairix_abi::font_ipc::FontRequest;
+use tairix_riscos_app::kept::SessionId;
 use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_rt::work::Worker;
 use tairix_util::defer::JobQueue;
-
-use crate::front::SessionId;
 
 /// The font worker.
 pub type FontWorker = Worker<Vec<u8>, Job, Done, JobQueue<Job, Done>>;

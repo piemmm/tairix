@@ -18,7 +18,7 @@
 //!   names, and each commit of the desktop's published settings document,
 //!   attributed by the path it replaced rather than by how many writes have
 //!   gone by (`plans/OPEN-DEFECTS.md` D19/D20) — and on the desktop's record of
-//!   the Settings window first shown, off its diagnostic sink, where the
+//!   the Settings window first shown, off the log stream, where the
 //!   kernel delivers what userland emits.
 //!
 //! Neither side infers the other's facts.

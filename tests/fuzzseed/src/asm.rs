@@ -3,6 +3,8 @@
 //! so no port re-derives where a block ends.
 
 use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
 
 /// The `name!(…)` invocations in `source` — `asm`, `naked_asm` or
 /// `global_asm` — each from its name to its closing parenthesis. A longer
@@ -197,6 +199,54 @@ pub fn bindings(invocation: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// The `asm!` blocks of the crate sources under `root` whose template runs an
+/// instruction `runs` picks: how many there are, and each declaring `nomem`,
+/// which the compiler may move a memory access across, as `path: block`.
+///
+/// # Errors
+///
+/// The first directory or file that cannot be read.
+pub fn crossable_blocks_running(
+    root: &Path,
+    runs: impl Fn(&str) -> bool,
+) -> io::Result<(usize, Vec<String>)> {
+    let mut running = 0;
+    let mut crossable = Vec::new();
+    for source in crate::sources::crate_sources(root)? {
+        for block in invocations(source.text(), "asm") {
+            if !template_instructions(block).iter().any(|i| runs(i)) {
+                continue;
+            }
+            running += 1;
+            if options(block).iter().any(|option| option == "nomem") {
+                crossable.push(format!("{}: {block}", source.relative()));
+            }
+        }
+    }
+    Ok((running, crossable))
+}
+
+/// The options `invocation` declares (`nomem`, `nostack`, …), in order.
+#[must_use]
+pub fn options(invocation: &str) -> Vec<String> {
+    arguments(invocation)
+        .into_iter()
+        .map(without_comments)
+        .filter_map(|argument| {
+            let inner = argument.trim().strip_prefix("options")?.trim_start();
+            Some(String::from(inner.strip_prefix('(')?.strip_suffix(')')?))
+        })
+        .flat_map(|inner| {
+            inner
+                .split(',')
+                .map(str::trim)
+                .filter(|option| !option.is_empty())
+                .map(String::from)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// The instructions an invocation's template spells, whitespace-normalised,
 /// without the registers its operands are pinned to (`in("dx") port`): each
 /// literal's escapes decoded, then split at every line break and `;`.
@@ -306,7 +356,7 @@ pub fn mnemonic(instruction: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{arguments, bindings, invocations, mnemonic, template_instructions};
+    use super::{arguments, bindings, invocations, mnemonic, options, template_instructions};
 
     #[test]
     fn an_invocation_ends_at_its_own_parenthesis_whatever_its_literals_and_comments_hold() {
@@ -369,6 +419,19 @@ mod tests {
         assert_eq!(template_instructions(raw), ["mov rax, 1", "add rax, rbx"]);
         let quoted = "asm!(\".ascii \\\"xy\\\"\", \"nop\")";
         assert_eq!(template_instructions(quoted), [".ascii \"xy\"", "nop"]);
+    }
+
+    #[test]
+    fn the_options_are_read_from_their_own_argument_alone() {
+        let block = "asm!(\"cli\", // options(nomem) is no option\n options( nomem, nostack ))";
+        assert_eq!(options(block), ["nomem", "nostack"]);
+        let multi =
+            "asm!(\"msr daif, {0}\", in(reg) d, options(nostack), options(preserves_flags))";
+        assert_eq!(options(multi), ["nostack", "preserves_flags"]);
+        assert!(
+            options("asm!(\"options(nomem)\")").is_empty(),
+            "a template is no option"
+        );
     }
 
     #[test]

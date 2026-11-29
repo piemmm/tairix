@@ -11,14 +11,14 @@
 //! # Where the cross-CPU quiesce lives
 //!
 //! Stopping every *other* CPU is **not** done here: it is architecture-neutral
-//! (a stop request, the directed IPI on `TIMER_VECTOR`, the boot-published
+//! (a stop request, the directed IPI on `RESCHEDULE_VECTOR`, the boot-published
 //! liveness/ack tables) and is driven by the caller before this body runs —
 //! the Supervisor's `drive_takeover` calls `tairix_arch_api::quiesce_others`,
 //! which returns [`TakeoverError::CpuQuiesceTimeout`] fail-closed if a peer
 //! will not halt, so this body is only ever reached once this CPU is the sole
 //! one running. The one per-silicon half of quiesce — *parking* a stopped
 //! CPU — lives in the reschedule-IPI receive path
-//! (`crate::preempt`'s timer dispatch), not here.
+//! (`crate::preempt`'s reschedule dispatch), not here.
 //!
 //! # The x86_64 sequence
 //!
@@ -128,7 +128,7 @@ impl MachineTakeover for X86MachineTakeover {
         // SAFETY: `cli` clears only `RFLAGS.IF`; this is the deliberate,
         // confirmed tear-down the caller's `TakeoverGrant` authorises.
         unsafe {
-            core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
+            core::arch::asm!("cli", options(nostack, preserves_flags));
         }
 
         // 3. Switch onto the reserved stack and run the sweep, which never
@@ -174,7 +174,7 @@ unsafe extern "C" fn tairix_arch_x86_64_takeover_continue(thin: usize) -> ! {
         // SAFETY: interrupts are masked; `hlt` merely idles the parked CPU
         // until the operator resets the machine.
         unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+            core::arch::asm!("hlt", options(nostack, preserves_flags));
         }
     }
 }

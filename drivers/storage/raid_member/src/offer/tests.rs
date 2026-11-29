@@ -68,7 +68,7 @@ impl Grants {
     /// or `-errno` when `from` holds no grant for it.
     fn shm_grant(&mut self, from: usize, region: u64, to: usize) -> i64 {
         if !self.held[from].contains(&region) {
-            return -i64::from(Errno::NotFound.as_i32());
+            return Errno::NotFound.to_syscall();
         }
         i64::try_from(self.mint(to, region)).expect("a handle fits")
     }

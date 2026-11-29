@@ -282,9 +282,9 @@ nothing of the VL805's own behaviour.
   real `KernelState` registries; server serve; store unload round-trip;
   `unload_vanished` vanish/present/shared-last-node/fail-soft; service-level
   vanish→unload, no-vanish→none, vanish-then-reattach→reload) and the
-  `tests/integration/driver_unload_qemu_aarch64` `-M virt` vertical
-  (autoload → `terminate_driver_process` → assert live-task count 1→0 + caps
-  /aspace reclaimed + idempotent `NotFound`). Whole gate green.
+  `tests/integration/driver_stub_vertical` unload vertical on every port
+  (autoload → `terminate_driver_process` → task and capability record
+  reclaimed, no address space left, a second unload `NotFound`).
 - **U2 — the transport ABI and `lib/usb`'s transport server and client.**
   `lib/abi/src/usb_urb.rs` carries `UsbRequest` — a URB, an interface
   operation or an isochronous stream operation, each decoded only from its

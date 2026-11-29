@@ -61,7 +61,7 @@ pub const SYSROOT_BUILD_STD: &str = "build-std=core,compiler_builtins,alloc";
 pub const X86_64_TARGET_SPEC_RELPATH: &str = ".cargo/x86_64-tairix-none.json";
 
 /// The workspace root, from this crate's own place in the tree.
-fn workspace_root() -> &'static Path {
+pub(crate) fn workspace_root() -> &'static Path {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     // `tests/integration/harness` is three levels below the root.
     manifest_dir.ancestors().nth(3).unwrap_or(manifest_dir)

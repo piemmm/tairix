@@ -42,13 +42,13 @@ pub fn park_cpu() -> ! {
     // Intel SDM Vol 2B (CLI) and Vol 2A (HLT). They touch no memory and
     // have no calling-convention side effects.
     unsafe {
-        core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
+        core::arch::asm!("cli", options(nostack, preserves_flags));
     }
     loop {
         // SAFETY: as above. `IF` is masked, so only `NMI`/`SMI` wake the
         // CPU; both land back here and re-execute `hlt`.
         unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+            core::arch::asm!("hlt", options(nostack, preserves_flags));
         }
     }
 }

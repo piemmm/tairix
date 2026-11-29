@@ -247,7 +247,7 @@ pub fn serve<A: Audio>(audio: A, wakes: &[DeviceWake]) -> i32 {
 /// room for what the mixer is owed for the life of the driver. Never returns
 /// on the success path; a wait-set fault exits fail-closed.
 fn serve_loop<A: Audio>(mut channel: Channel<A>, set: u64) -> i32 {
-    let timed_out = -i64::from(Errno::TimedOut.as_i32());
+    let timed_out = Errno::TimedOut.to_syscall();
     let mut member = |op: WaitSetOp, port: u64| {
         tairix_rt::waitset_ctl(set, op, WaitSourceKind::PortRoom, port, ROOM_TOKEN) == 0
     };

@@ -1,7 +1,8 @@
 //! PC17 / BR26 fixture: a separately-linked pure-Rust user-mode program built
-//! once and run in two argv-selected roles (`tairix_rt::arg(1)`), so the
-//! consuming verticals (`tests/integration/code_install_qemu_{aarch64,riscv64,
-//! x86_64}`) prove code installation end to end on every native port.
+//! once and run in two argv-selected roles (`tairix_rt::arg(1)`,
+//! `tairix_test_code_install_wire`), so the code-install vertical
+//! (`tests/integration/code_install_vertical`) proves code installation end to
+//! end on every native port.
 //!
 //! * **`parent`** — holding `CAP_JIT_MAP_EXEC`, starts sandboxed `worker`s as
 //!   a compiler and two targets, and a `worker` that is not sandboxed, each
@@ -21,13 +22,8 @@
 
 #[cfg(freestanding)]
 mod program {
-    use tairix_abi::{Errno, SpawnAttach, STDIN, STDOUT};
-
-    /// The page the workers' requests are measured in.
-    const PAGE: usize = 4096;
-
-    /// The registry path the parent starts every worker from.
-    const PATH_WORKER: &[u8] = b"/bin/ci-worker";
+    use tairix_abi::{Errno, SpawnAttach, PAGE_SIZE, STDIN, STDOUT};
+    use tairix_test_code_install_wire::Role;
 
     /// The address space a sandboxed worker is held to.
     const WORKER_CEILING: u64 = 8 * 1024 * 1024;
@@ -75,9 +71,9 @@ mod program {
     /// `movz x0, #low; movk x0, #high, lsl #16; ret`.
     #[cfg(code_install_aarch64)]
     fn returning(value: u32) -> [u8; 12] {
-        let movz = 0xD280_0000 | ((value & 0xFFFF) << 5);
-        let movk = 0xF2A0_0000 | ((value >> 16) << 5);
-        words([movz, movk, 0xD65F_03C0])
+        let low = 0xD280_0000 | ((value & 0xFFFF) << 5);
+        let high = 0xF2A0_0000 | ((value >> 16) << 5);
+        words([low, high, 0xD65F_03C0])
     }
 
     /// The function returning `value`, below `0x8000_0000` so `lui` does not
@@ -96,8 +92,8 @@ mod program {
     #[cfg(any(code_install_aarch64, code_install_riscv64))]
     fn words(words: [u32; 3]) -> [u8; 12] {
         let mut bytes = [0; 12];
-        for (chunk, word) in bytes.chunks_exact_mut(4).zip(words) {
-            chunk.copy_from_slice(&word.to_le_bytes());
+        for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *chunk = word.to_le_bytes();
         }
         bytes
     }
@@ -124,18 +120,19 @@ mod program {
     impl Worker {
         /// Start a worker, sandboxed when `sandboxed`.
         fn start(sandboxed: bool) -> Option<Self> {
-            let args: [&[u8]; 2] = [PATH_WORKER, b"worker"];
-            let (pid, requests, replies) = tairix_rt::spawn_piped(PATH_WORKER, &args, |wires| {
-                if sandboxed {
-                    SpawnAttach::sandbox(wires, WORKER_CEILING)
-                } else {
-                    SpawnAttach {
-                        wires,
-                        ..SpawnAttach::INHERIT
+            let worker = Role::Worker;
+            let (pid, requests, replies) =
+                tairix_rt::spawn_piped(worker.path().as_bytes(), &worker.args(), |wires| {
+                    if sandboxed {
+                        SpawnAttach::sandbox(wires, WORKER_CEILING)
+                    } else {
+                        SpawnAttach {
+                            wires,
+                            ..SpawnAttach::INHERIT
+                        }
                     }
-                }
-            })
-            .ok()?;
+                })
+                .ok()?;
             Some(Self {
                 pid,
                 requests,
@@ -176,7 +173,7 @@ mod program {
         let base = compiler
             .ask(OP_WRITE, u64::from(value))
             .ok_or(FAIL_ANSWER)?;
-        tairix_rt::code_install(compiler.pid, target.pid, base, PAGE).map_err(|_| FAIL_INSTALL)
+        tairix_rt::code_install(compiler.pid, target.pid, base, PAGE_SIZE).map_err(|_| FAIL_INSTALL)
     }
 
     /// Require `target` to run the function at `at` and get `value`.
@@ -200,12 +197,12 @@ mod program {
         runs(target, at, first)?;
 
         let base = compiler.ask(OP_WRITE, 0x0C0D_E002).ok_or(FAIL_ANSWER)?;
-        if tairix_rt::code_install(compiler.pid, other.pid, base, PAGE)
+        if tairix_rt::code_install(compiler.pid, other.pid, base, PAGE_SIZE)
             != Err(Errno::PermissionDenied)
         {
             return Err(FAIL_PAIR);
         }
-        let second = tairix_rt::code_install(compiler.pid, target.pid, base, PAGE)
+        let second = tairix_rt::code_install(compiler.pid, target.pid, base, PAGE_SIZE)
             .map_err(|_| FAIL_INSTALL)?;
         if second == at {
             return Err(FAIL_INSTALL);
@@ -217,12 +214,13 @@ mod program {
 
         let base = compiler.ask(OP_WRITE, 0x0C0D_E003).ok_or(FAIL_ANSWER)?;
         for (from, to) in [(open, target), (compiler, open)] {
-            if tairix_rt::code_install(from.pid, to.pid, base, PAGE) != Err(Errno::PermissionDenied)
+            if tairix_rt::code_install(from.pid, to.pid, base, PAGE_SIZE)
+                != Err(Errno::PermissionDenied)
             {
                 return Err(FAIL_OPEN);
             }
         }
-        let third = tairix_rt::code_install(compiler.pid, target.pid, base, PAGE)
+        let third = tairix_rt::code_install(compiler.pid, target.pid, base, PAGE_SIZE)
             .map_err(|_| FAIL_INSTALL)?;
         runs(target, third, 0x0C0D_E003)?;
 
@@ -245,9 +243,11 @@ mod program {
             return FAIL_SPAWN;
         };
         let checked = checks(&compiler, &target, &other, &open);
-        let finished = [compiler, target, other, open]
-            .into_iter()
-            .fold(true, |all, worker| worker.finish() && all);
+        // Every worker is finished, whichever of them fails.
+        let mut finished = true;
+        for worker in [compiler, target, other, open] {
+            finished &= worker.finish();
+        }
         match checked {
             Err(code) => code,
             Ok(()) if !finished => FAIL_EXIT,
@@ -261,13 +261,18 @@ mod program {
         tairix_rt::stage_code(&returning(value)).ok()
     }
 
-    /// Call the function the kernel installed at `at`.
+    /// Call the function the kernel installed at `at`, or answer `u64::MAX`,
+    /// which no function `returning` writes returns, for an address this
+    /// target cannot hold.
     fn call(at: u64) -> u64 {
+        let Ok(at) = usize::try_from(at) else {
+            return u64::MAX;
+        };
         // SAFETY: the parent sends only an address `code_install` answered
         // for this process, where the kernel mapped read-execute a whole
         // function, written by `returning`, that takes nothing and returns in
         // the platform's C calling convention.
-        let function: extern "C" fn() -> u64 = unsafe { core::mem::transmute(at as usize) };
+        let function: extern "C" fn() -> u64 = unsafe { core::mem::transmute(at) };
         function()
     }
 
@@ -284,7 +289,7 @@ mod program {
                     None => return FAIL_WORKER,
                 },
                 OP_CALL => call(arg),
-                OP_UNMAP => tairix_rt::mem_unmap(arg, PAGE).cast_unsigned(),
+                OP_UNMAP => tairix_rt::mem_unmap(arg, PAGE_SIZE).cast_unsigned(),
                 _ => return FAIL_ROLE,
             };
             if tairix_rt::fs_write(STDOUT, 0, &reply.to_le_bytes()) != Ok(8) {
@@ -296,10 +301,10 @@ mod program {
 
     /// Program entry point: dispatch on the role the registry row pinned.
     fn main() -> i32 {
-        match tairix_rt::arg(1) {
-            Some(b"parent") => parent(),
-            Some(b"worker") => worker(),
-            _ => FAIL_ROLE,
+        match tairix_rt::arg(1).and_then(Role::of_word) {
+            Some(Role::Parent) => parent(),
+            Some(Role::Worker) => worker(),
+            None => FAIL_ROLE,
         }
     }
 

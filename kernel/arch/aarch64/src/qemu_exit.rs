@@ -96,7 +96,7 @@ unsafe fn semihosting_exit(subcode: u64) -> ! {
         // SAFETY: `wfi` is a well-defined wait-for-interrupt hint with no
         // architectural side effects; looping defends against a wake-up.
         unsafe {
-            core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
+            core::arch::asm!("wfi", options(nostack, preserves_flags));
         }
     }
 }

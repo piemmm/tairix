@@ -49,11 +49,14 @@ impl FreeMemorySource for TestSource {
 
 /// A gauge plus its adjustable source, starting with `free` bytes free.
 fn pressured(free: usize) -> (&'static TestSource, &'static MemoryPressure) {
-    let source: &'static TestSource = Box::leak(Box::new(TestSource {
+    let source: &'static TestSource = tairix_kernel_core::forever(Box::new(TestSource {
         free: AtomicUsize::new(free),
         readings: AtomicUsize::new(0),
     }));
-    (source, Box::leak(Box::new(MemoryPressure::over(source))))
+    (
+        source,
+        tairix_kernel_core::forever(Box::new(MemoryPressure::over(source))),
+    )
 }
 
 /// A gauge pinned at plentiful free memory: normal pressure.
@@ -79,7 +82,7 @@ fn budget() -> CacheBudget {
 
 /// A leaked capturing sink for the cache's audit records.
 fn sink() -> &'static tairix_kernel_core::test_sink::TestSink {
-    Box::leak(Box::new(tairix_kernel_core::test_sink::TestSink::new()))
+    tairix_kernel_core::forever(Box::new(tairix_kernel_core::test_sink::TestSink::new()))
 }
 
 /// The test device block size: 512-byte blocks, so one cached block
@@ -520,7 +523,7 @@ fn a_cache_that_can_retain_nothing_does_not_speculate() {
     // admissible — here the operator has switched the block class off — the
     // prefetched blocks are discarded as fast as they arrive, so the wider
     // device read is pure waste and must not be issued.
-    let control: &'static CacheControl = Box::leak(Box::new(CacheControl::new()));
+    let control: &'static CacheControl = tairix_kernel_core::forever(Box::new(CacheControl::new()));
     let (store, disk) = MemDisk::with_geometry(BS, 256);
     let mut cache = BlockCache::new(disk, BOOT_DISK_OWNER, roomy_budget(), unpressured(), sink())
         .expect("geometry queried")
@@ -1178,7 +1181,7 @@ fn a_stream_nearing_a_bad_block_reads_it_once_ahead_not_once_per_request() {
 /// (`cache.block off`), for the switch tests below. Its own instance, so
 /// it never touches the process-global control other tests rely on.
 fn block_disabled_control() -> &'static CacheControl {
-    let control: &'static CacheControl = Box::leak(Box::new(CacheControl::new()));
+    let control: &'static CacheControl = tairix_kernel_core::forever(Box::new(CacheControl::new()));
     control.set(CacheClass::Block, tairix_kernel_core::CacheMode::Off);
     control
 }
@@ -1210,7 +1213,7 @@ fn a_disabled_block_cache_admits_nothing_and_always_reads_the_device() {
 #[test]
 fn flipping_the_block_switch_off_purges_the_held_blocks() {
     // Start enabled: the cache fills as usual.
-    let control: &'static CacheControl = Box::leak(Box::new(CacheControl::new()));
+    let control: &'static CacheControl = tairix_kernel_core::forever(Box::new(CacheControl::new()));
     let (store, disk) = MemDisk::new();
     let mut cache = BlockCache::new(disk, BOOT_DISK_OWNER, budget(), unpressured(), sink())
         .expect("geometry queried")

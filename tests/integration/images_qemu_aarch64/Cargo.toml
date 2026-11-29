@@ -19,11 +19,7 @@ path = "src/main.rs"
 # library half, unchanged, with an audit-stream observer that ends the run once
 # the fixture and then the scripted shell have exited.
 [target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
-tairix-arch-aarch64 = { path = "../../../kernel/arch/aarch64", version = "=0.0.0" }
-tairix-kernel = { path = "../../../kernel/tairix-kernel", version = "=0.0.0" }
-tairix-kalloc = { path = "../../../lib/kalloc", version = "=0.0.0" }
-tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
-# The audit-record reading every guest sink shares.
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
 tairix-itest-witness = { path = "../witness", version = "=0.0.0" }
 tairix-test-images = { path = "../images_program", version = "=0.0.0", default-features = false }
 

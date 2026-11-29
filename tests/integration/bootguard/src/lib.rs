@@ -8,81 +8,36 @@
 //! ports share these checks rather than each restating them.
 
 #![no_std]
-
-use core::num::NonZeroU16;
+#![deny(missing_docs)]
 
 use tairix_arch_api::{BootStackGuard, BootStackGuardRegion};
 use tairix_memguard::{CANARY_BYTES, GUARD_BYTE};
 
-/// A way the guard can be wrong on real hardware.
-///
-/// Distinct per check so a failing transcript names the step, and non-zero
-/// so it can carry straight into a `SiFive`-Test exit code.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum GuardDefect {
-    /// The port reports no guard: the linker reserved none, or the handle
-    /// does not know about it.
-    NotReserved,
-    /// The port's region does not end at the stack's lowest byte, so the
-    /// handle and the linker script disagree about where the guard is.
-    WrongStackBottom,
-    /// The reservation is smaller than the window that gets checked.
-    TooSmall,
-    /// A byte of the reservation is not the sentinel: either the stub
-    /// never filled it, or the `.bss` clear ran afterwards and erased it.
-    NotPoisoned,
-    /// A freshly booted, untouched guard did not read as intact.
-    FreshNotIntact,
-    /// A byte written through the canary was not detected.
-    DisturbanceMissed,
-    /// The guard did not read as intact again after the test restored it.
-    RestoreNotIntact,
-    /// A stack pointer below the stack's lowest byte was not reported as
-    /// an overrun.
-    BelowStackMissed,
-    /// A fault inside the guard was not reported as an overrun.
-    FaultedMissed,
-}
-
-impl GuardDefect {
-    /// Stable code for the QEMU exit status, distinct per check.
-    ///
-    /// Non-zero by construction, so a port whose finisher takes a failure
-    /// code needs no fallible conversion at the call site.
-    #[must_use]
-    pub const fn code(self) -> NonZeroU16 {
-        let raw = match self {
-            Self::NotReserved => 1,
-            Self::WrongStackBottom => 2,
-            Self::TooSmall => 3,
-            Self::NotPoisoned => 4,
-            Self::FreshNotIntact => 5,
-            Self::DisturbanceMissed => 6,
-            Self::RestoreNotIntact => 7,
-            Self::BelowStackMissed => 8,
-            Self::FaultedMissed => 9,
-        };
-        match NonZeroU16::new(raw) {
-            Some(code) => code,
-            // Unreachable: every arm above is a non-zero literal.
-            None => NonZeroU16::MIN,
-        }
-    }
-
-    /// Terse description for the run's transcript.
-    #[must_use]
-    pub const fn describe(self) -> &'static str {
-        match self {
-            Self::NotReserved => "the port reserves no boot-stack guard",
-            Self::WrongStackBottom => "the guard does not end at the stack's lowest byte",
-            Self::TooSmall => "the guard is shorter than the checked window",
-            Self::NotPoisoned => "a guard byte is not the sentinel",
-            Self::FreshNotIntact => "a freshly booted guard did not read as intact",
-            Self::DisturbanceMissed => "a write through the canary went undetected",
-            Self::RestoreNotIntact => "the restored guard did not read as intact",
-            Self::BelowStackMissed => "a stack pointer below the stack was not an overrun",
-            Self::FaultedMissed => "a fault inside the guard was not an overrun",
-        }
+tairix_itest_finisher::failure_table! {
+    /// A way the guard can be wrong on real hardware.
+    pub enum GuardDefect {
+        /// The port reports no guard: the linker reserved none, or the
+        /// handle does not know about it.
+        NotReserved = 1 => "the port reserves no boot-stack guard",
+        /// The port's region does not end at the stack's lowest byte, so the
+        /// handle and the linker script disagree about where the guard is.
+        WrongStackBottom = 2 => "the guard does not end at the stack's lowest byte",
+        /// The reservation is smaller than the window that gets checked.
+        TooSmall = 3 => "the guard is shorter than the checked window",
+        /// A byte of the reservation is not the sentinel: either the stub
+        /// never filled it, or the `.bss` clear ran afterwards and erased it.
+        NotPoisoned = 4 => "a guard byte is not the sentinel",
+        /// A freshly booted, untouched guard did not read as intact.
+        FreshNotIntact = 5 => "a freshly booted guard did not read as intact",
+        /// A byte written through the canary was not detected.
+        DisturbanceMissed = 6 => "a write through the canary went undetected",
+        /// The guard did not read as intact again after the test restored it.
+        RestoreNotIntact = 7 => "the restored guard did not read as intact",
+        /// A stack pointer below the stack's lowest byte was not reported as
+        /// an overrun.
+        BelowStackMissed = 8 => "a stack pointer below the stack was not an overrun",
+        /// A fault inside the guard was not reported as an overrun.
+        FaultedMissed = 9 => "a fault inside the guard was not an overrun",
     }
 }
 
@@ -213,4 +168,26 @@ pub unsafe fn check(
         return Err(GuardDefect::FaultedMissed);
     }
     Ok(())
+}
+
+/// [`check`] the port's guard, then pass or fail the run on its verdict.
+///
+/// # Safety
+///
+/// As [`check`].
+#[cfg(freestanding)]
+pub unsafe fn run(
+    region: Option<BootStackGuardRegion>,
+    guard_low: u64,
+    stack_bottom: u64,
+    sp: u64,
+    writable_bottom: u64,
+) -> ! {
+    // SAFETY: forwarded from the caller.
+    match unsafe { check(region, guard_low, stack_bottom, sp, writable_bottom) } {
+        Ok(()) => {
+            tairix_itest_port_kernel::pass("the boot-stack guard is reserved, poisoned and judged")
+        }
+        Err(defect) => tairix_itest_port_kernel::fail(defect),
+    }
 }

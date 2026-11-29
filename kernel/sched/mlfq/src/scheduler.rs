@@ -196,9 +196,8 @@ pub struct Scheduler<A: SchedulerArch> {
     /// running on one CPU is stopped or exited by another CPU.
     ///
     /// The slot is the publication point read by the syscall entry
-    /// path (`kernel/tairix-kernel::dispatch::production_dispatch`,
-    /// Stage 2.7 follow-up (f5)). Per the `tairix_sync::RwLock`
-    /// process-context rule, readers must run in
+    /// path (`tairix_kernel::dispatch_core::production_dispatch`). Per the
+    /// `tairix_sync::RwLock` process-context rule, readers must run in
     /// process context on the issuing CPU — which is how syscall
     /// entry is reached on every architecture. There is no global
     /// mutable state: every CPU has its own atomic word.

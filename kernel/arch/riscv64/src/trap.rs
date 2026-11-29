@@ -328,7 +328,7 @@ extern "C" {
 /// while it runs S-mode code. Writing `stvec`/`sscratch` has no memory side
 /// effects beyond the named CSRs.
 /// The caller must have installed the syscall dispatch callback
-/// ([`crate::syscall_entry::set_dispatch_callback`]) before user code
+/// ([`tairix_arch_api::syscall::set_dispatch_callback`]) before user code
 /// can `ecall`, or the handler fails closed.
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 pub unsafe fn install_trap_vector() {
@@ -391,8 +391,8 @@ pub unsafe fn init_traps() {
     // beyond the named CSRs, and the caller asserts the dispatcher is
     // installed before any source is armed.
     unsafe {
-        core::arch::asm!("csrs sie, {}", in(reg) SIE_SEIE, options(nomem, nostack));
-        core::arch::asm!("csrs sstatus, {}", in(reg) SSTATUS_SIE, options(nomem, nostack));
+        core::arch::asm!("csrs sie, {}", in(reg) SIE_SEIE, options(nostack));
+        core::arch::asm!("csrs sstatus, {}", in(reg) SSTATUS_SIE, options(nostack));
     }
 }
 
@@ -421,9 +421,9 @@ pub unsafe fn set_supervisor_interrupts(enabled: bool) {
     // memory side effects beyond the named CSR.
     unsafe {
         if enabled {
-            core::arch::asm!("csrs sstatus, {}", in(reg) SSTATUS_SIE, options(nomem, nostack));
+            core::arch::asm!("csrs sstatus, {}", in(reg) SSTATUS_SIE, options(nostack));
         } else {
-            core::arch::asm!("csrc sstatus, {}", in(reg) SSTATUS_SIE, options(nomem, nostack));
+            core::arch::asm!("csrc sstatus, {}", in(reg) SSTATUS_SIE, options(nostack));
         }
     }
 }
@@ -452,7 +452,7 @@ pub unsafe fn wait_for_interrupt() {
     // SAFETY: `wfi` suspends until a pending interrupt and has no memory
     // side effects; it leaves `sstatus.SIE` unchanged (masked as found).
     unsafe {
-        core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
+        core::arch::asm!("wfi", options(nostack, preserves_flags));
     }
 }
 

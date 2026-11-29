@@ -418,8 +418,9 @@ pub struct Yielder<C: ContextSwitch + Copy> {
 }
 
 impl<C: ContextSwitch + Copy> Yielder<C> {
-    /// Cooperatively yield: re-enqueue this task at its current priority
-    /// and run something else, resuming here on the next dispatch.
+    /// Cooperatively yield: re-enqueue this task at its current priority, so
+    /// the policy may run a task due the CPU first, resuming here on the next
+    /// dispatch.
     pub fn yield_now(&mut self) {
         self.suspend(TaskAction::Yield);
     }

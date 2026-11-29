@@ -1,10 +1,10 @@
-//! Pure-Rust EL0 fixture for the syscall-continuation regression vertical.
+//! The syscall-continuation vertical's program
+//! (`tests/integration/syscall_resume_vertical`): two ordinary `clock_get`
+//! calls, the first held at the vertical's barrier and the second suspended
+//! at its return while another task runs. Each must return the kernel's
+//! answer; exit 0 is a pass and each stale result has a status of its own.
 //!
-//! The program issues one ordinary `clock_get` syscall. Its test kernel
-//! deliberately suspends the caller after computing the successful result,
-//! dispatches a competing child that parks, and only then resumes this frame.
-//! Returning zero proves the result register survived that round trip; any
-//! other value returns a distinct non-zero process status.
+//! On the host it is an inert stub.
 
 #![cfg_attr(freestanding, no_std)]
 #![cfg_attr(freestanding, no_main)]
@@ -12,20 +12,25 @@
 
 #[cfg(freestanding)]
 mod program {
-    /// Sentinel the test kernel returns from the ordinary syscall.
-    const EXPECTED_READING: u64 = 0x51a7_c011_71a0_0001;
+    use tairix_test_syscall_resume_wire::{AT_THE_BARRIER, COMPETING, FIRST, HELD, SECOND};
 
-    /// Exit code reported when the syscall's result did not survive the
-    /// suspend/resume round trip.
-    const FAIL_STALE_RESULT: i32 = 1;
+    const STALE_AT_THE_BARRIER: i32 = 1;
+    const STALE_AFTER_SUSPENSION: i32 = 2;
+    const NO_ROLE: i32 = 3;
 
-    /// Issue the ordinary syscall and report whether its result survived the
-    /// scheduler round trip.
     fn main() -> i32 {
-        if tairix_rt::clock_get() == EXPECTED_READING {
-            return 0;
+        let second_reading = match tairix_rt::arg(1) {
+            Some(FIRST) => HELD,
+            Some(SECOND) => COMPETING,
+            _ => return NO_ROLE,
+        };
+        if tairix_rt::clock_get() != AT_THE_BARRIER {
+            return STALE_AT_THE_BARRIER;
         }
-        FAIL_STALE_RESULT
+        if tairix_rt::clock_get() != second_reading {
+            return STALE_AFTER_SUSPENSION;
+        }
+        0
     }
 
     tairix_rt::entry!(main);

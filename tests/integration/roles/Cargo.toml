@@ -1,0 +1,15 @@
+[package]
+name = "tairix-test-roles"
+description = "The roles a QEMU vertical's one program image runs in, declared once for its kernel and its program: each role's word and registry path, distinct by construction. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"

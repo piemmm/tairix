@@ -533,10 +533,11 @@ copy. The copy shape is per-port: `rep movsb` on x86_64, a 16-byte
 `ldp`/`stp` loop on aarch64, and an alignment-safe doubleword loop on
 riscv64 (a misaligned `ld`/`sd` may trap on real silicon, so the window
 only ever absorbs page faults). Three QEMU verticals
-(`tests/integration/uaccess_fault_qemu_{riscv64,aarch64,x86_64}`) take
-real in-window faults on both the read and write side through the one
-shared `tairix_arch_api::uaccess::conformance` checks and PASS only
-when each surfaces as an error with the CPU still running.
+(`tests/integration/uaccess_fault_qemu_{riscv64,aarch64,x86_64}`, the
+shells of `tests/integration/uaccess_vertical`) take, over the production
+boot that armed the copy, real in-window faults on both the read and write
+side through the one shared `tairix_arch_api::uaccess::conformance` checks
+and PASS only when each surfaces as an error with the CPU still running.
 
 This module is the foundational primitive of the staged user-memory
 work: the per-task address-space registry, the syscall wiring of
@@ -1178,25 +1179,14 @@ This is staged (`plans/SPAWN.md` SP5):
   frame is zeroed and freed only once no other CPU and no snapshot can reach
   it (see *Releasing what an unmap cleared* above). Host-proven over
   `HostPageTable` + `SimPhysMap`.
-- **SP5b-2 (landed).** The aarch64 EL0 `-M virt` vertical
-  (`tests/integration/mem_map_qemu_aarch64`) wires the SP5b-1 producer
-  through the `kernel/core` `MemMap` seam: it builds one isolated EL0 space
-  with `spawn_image`, **retains** it live behind a `MemMap` producer backed
-  by `map_anonymous` / `unmap_anonymous`, and routes the program's
-  `mem_map` / `mem_unmap` `svc`s through it. A pure-Rust EL0 fixture
-  (`tests/integration/mem_map_program`) `mem_map`s a region (FIXED), writes
-  and reads back a pattern (proving the pages are real `RW` memory),
-  `mem_unmap`s it, then touches the released range — the data abort the
-  fault handler reports as PASS. The `tairix_rt::mem_map` / `mem_unmap`
-  wrappers are the program's interface. The **riscv64 sibling**
-  (`tests/integration/mem_map_qemu_riscv64`) is now landed too: it reuses the
-  same pure-Rust `mem_map_program` fixture and the same `kernel/mem` producer
-  over an Sv39 U-mode space, drops into the program through `spawn_image` + a
-  direct `EnterUser::enter_user` (no scheduler — a single task only
-  direct-returns from its `ecall`s, so the cooperative-switch trap-save path is
-  off the critical path), and reports the use-after-unmap page fault as PASS on
-  `-M virt`. The x86_64 sibling and the production per-task live-space retention
-  follow; wasm32's linear-memory model is an honest n/a.
+- **SP5b-2 (landed).** The memory vertical (`tests/integration/mem_vertical`)
+  drives a process's `mem_map` / `mem_unmap` through the production
+  live-space producer on every port: its program
+  (`tests/integration/mem_map_program`) maps a placed region and a `FIXED`
+  one in the gap below the device window, writes and reads back a pattern in
+  each (proving the pages are real `RW` memory), releases them, and must be
+  killed by its read of the released range, audited as a read fault. wasm32's
+  linear-memory model is an honest n/a.
 
 The binding invariants the producer must honour (settled here as the SP5
 design note, `AGENTS.md` §15.2):
@@ -1248,7 +1238,7 @@ under one hold of one space, never two at once:
   refusal part-way — only a page-table defect makes one — scrubs and frees
   what had left, so nothing is handed over unless everything is.
 - **`reserve_code`** places the pages in the target's **code window**, a
-  RAM-sized window of its own (§7f) that no anonymous, file or caller-placed
+  window of its own (§7f) that no anonymous, file or caller-placed
   call reaches, so the installer can refuse a full window before anything
   leaves the compiler.
 - **`map_code`** maps the frames over exactly that empty placement with
@@ -1355,14 +1345,14 @@ The pure free-span bookkeeping is host-unit-tested over a fake pager, and
 interpreted under miri: the pager names every arena pointer it hands out — the
 syscall pager with exposed provenance, since the kernel maps the arena outside
 the abstract machine, the fake with none, since its addresses are never
-dereferenced. The aarch64 `-M virt` vertical `tests/integration/heap_qemu_aarch64` proves it end
-to end — a pure-Rust EL0 fixture (`tests/integration/heap_program`)
-Box-allocates, grows a `Vec` across several pages, reallocates after freeing,
-verifies every value, and exits 0, with the program's allocator-issued
-`mem_map` / `mem_unmap` `svc`s routed through the live `MemMap` producer
-(`plans/PI.md` P6e-3b prerequisite). The vertical fails the run if a release
-the heap asked for was *refused* as well as if none arrived: a refusal is a
-silently unshrinking arena, and the fixture's own values cannot see it.
+dereferenced. The heap vertical (`tests/integration/mem_vertical`, every
+port) proves it end to end — its program (`tests/integration/heap_program`)
+boxes, grows a `Vec` across several pages, reallocates after freeing,
+verifies every value, and exits 0, with the allocator's `mem_map` /
+`mem_unmap` served by the production live `MemMap` producer (`plans/PI.md`
+P6e-3b prerequisite). The vertical's watch fails the run if a release the
+heap asked for was *refused* as well as if none arrived: a refusal is a
+silently unshrinking arena, and the program's own values cannot see it.
 
 ## 7e. The process address space (`ProcessSpace`) and the production producers
 
@@ -1446,12 +1436,13 @@ space. `LiveSpace::new` tears down the space it is handed when it refuses a
 window. A device window a user-space driver maps through
 `mmio_map` is given the EL0-accessible device leaf
 (`kernel/arch/aarch64::el0_device_leaf_attrs`, `AP_RW_EL0`) so the driver can
-read its own register without a permission fault (§5.2). The aarch64
-`mmio_map_qemu_aarch64` `-M virt` vertical proves the chain end to end (a
-spawned EL0 program maps a minted virtio-MMIO window grant, reads its
-`MagicValue` register, **and** round-trips a non-`FIXED` `mem_map`: map →
-write a sentinel → read it back → `mem_unmap`). The `dma_alloc` DMA half is
-the remaining staged 5d-0-ii (c) follow-on.
+read its own register without a permission fault (§5.2). The mmio vertical
+(`tests/integration/mmio_vertical`, on the aarch64 and riscv64 `virt` boards)
+proves the chain end to end through the production grants: a driver admitted
+for a seeded node maps its virtio-MMIO window and reads the `MagicValue`
+register, carves a zeroed DMA buffer through `dma_alloc` and the DMA
+quarantine, and is refused a sub-window escaping its grant and a handle it was
+never minted.
 
 ## 7e-t. A thread's user stack
 
@@ -1493,34 +1484,33 @@ allocator over one configured heap window, driven against a borrowed live
   window, and a placement whose record the heap cannot hold is refused as
   `AnonError::OutOfMemory` with nothing placed. The
   window is *address space*, not a physical resource, and its size is
-  **derived from discovered RAM, never a hard-wired constant** (`AGENTS.md`
-  §24.1): each port places it as the topmost *fixed-anchor* user region
-  (4 GiB above the image bias, `spawn_layout::ANON_WINDOW_OFFSET`, above the
-  device, DMA, and shared-memory windows) and splits the address space above
-  it through `user_windows::user_windows(total_frames, base, USER_VA_TOP)` —
-  the heap window tracks physical RAM (the true upper bound on backable
-  pages), clamped to a sixth of the addressable user VA above the base and
-  floored at `ANON_WINDOW_MIN_PAGES` (16 MiB) for a tiny machine; the **heap
-  region** the runtime's heap grows in sits directly above it at the same
-  size, outside every window, and is named in the startup vector; the
-  **code window** installed code lands in (§7c-i) sits above that at the same
-  size; and the demand-paged **file-mapping window** (§7o) takes every
+  **derived from the port's paging mode, never a hard-wired constant**
+  (`AGENTS.md` §24.1): each port places it as the topmost *fixed-anchor* user
+  region (4 GiB above the image bias, `spawn_layout::ANON_WINDOW_OFFSET`,
+  above the device, DMA, and shared-memory windows) and splits the address
+  space above it through `user_windows::user_windows(base, USER_VA_TOP)` —
+  the anonymous window takes a sixth of the addressable user VA above the
+  base, floored at `ANON_WINDOW_MIN_PAGES` (16 MiB) where a sixth is less;
+  the **heap region** the runtime's heap grows in sits directly above it at
+  the same size, outside every window, and is named in the startup vector;
+  the **code window** installed code lands in (§7c-i) sits above that at the
+  same size; and the demand-paged **file-mapping window** (§7o) takes every
   remaining page up to the per-port user-VA ceiling, at least half of it. One
-  split per spawn
-  (`spawn_layout::dynamic_windows`) feeds both the live space and the
-  startup vector, so the two cannot disagree. A 1 GiB machine gets the same 1 GiB heap
-  window the former fixed constant gave; a large server scales up instead of
-  being capped at 1 GiB. The window costs no RAM until the frame allocator
-  backs a mapping — and that backing fails closed as a deterministic OOM
-  (§4), so a 20 GiB request on a 1 GiB machine is refused (at the virtual
-  reservation if it exceeds the window, else at frame exhaustion), never
-  over-committed.
+  split per spawn (`spawn_layout::dynamic_windows`) feeds both the live space
+  and the startup vector, so the two cannot disagree. No window is sized by
+  RAM, because RAM is bounded where it is spent: a `mem_map` commits its
+  whole extent against the no-overcommit budget when it is placed, so a 20 GiB
+  request on a 1 GiB machine is refused there, never over-committed, while a
+  thread's stack reserves its whole `stack-bytes` bound and commits a page
+  per growth step. A RAM-sized window would bound only that address — capping
+  a process at RAM over the stack bound in threads.
 - **Tested.** `AnonWindowMap` host-unit tests (bump/no-overlap, exhaustion,
   release+reuse, fail-closed release), `LiveSpace` placement tests (real
   `HostPageTable` map + zero-on-map + reuse + fail-closed wrong-extent
   unmap), the `LiveMemMap` routing test, the `user_windows` split tests
-  (small/large RAM, half-split cap, degenerate spans), and the extended
-  `mmio_map_qemu_aarch64` `-M virt` vertical's `mem_map` round-trip.
+  (the sixth split, thread stacks on the smallest span, the floor, degenerate
+  spans), and the mem vertical's placed `mem_map` round-trip
+  (`tests/integration/mem_vertical`, every port).
 
 ## 7g. Reclaimable-memory model (`tairix_reclaim`) and the filesystem cache
 
@@ -2481,11 +2471,10 @@ and its architecture-neutral core lands here (staged in
   referenced bit fails closed), the
   per-port paging host tests (the clock round-trip and the AF/A
   fault-fix-up + permission gating on aarch64 and riscv64), and a QEMU
-  vertical per live port —
-  `tests/integration/accessed_bit_qemu_{x86_64,aarch64,riscv64}`. Each
-  drives the full clock transition on real (emulated) hardware — a fresh
-  mapping's bit, a clear making the page read cold, a genuine access
-  re-setting it (through the software fault path on aarch64/riscv64,
+  vertical run on every live port — the referenced-bit vertical
+  (`tests/integration/accessed_vertical`). It drives the full clock
+  transition on real (emulated) hardware — a fresh mapping's bit, a clear
+  making the page read cold, a genuine access re-setting it (through the software fault path on aarch64/riscv64,
   proven because the aarch64 run is pinned to cortex-a72, without HAFDBS, and the
   riscv64 run pins `svade=true,svadu=false`), and a re-access after the
   next clear — plus the misaligned / unmapped fail-closed rejects and the

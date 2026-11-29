@@ -1,193 +1,65 @@
-//! QEMU integration vertical: **activate a document in the file manager's own
-//! window, and watch its authority cross three principals into the viewer that
-//! was already running** (`plans/VIEW.md`, `plans/APPWIN.md` AW5).
-//!
-//! # What this proves that no host test can
-//!
-//! Every layer is host-tested: the `HandOverLaunch` and open-target wire
-//! shapes and their refusals, the window engine's per-client queue and its
-//! wake, the session's launch resolution and the relay's fail-closed paths,
-//! the kernel's non-widening pass-through of a *held* delegation, and the
-//! viewer's drain. What only a real machine can show is that they are **wired
-//! to each other across three principals**: activating an item in a window the
-//! *file manager* owns makes the manager mint a delegation for a file it
-//! opened under the user's identity, the *session* redeem that delegation and
-//! grant the same authority on — never its own larger reach — and the
-//! *viewer*, which holds no filesystem capability at all, redeem what arrives.
-//!
-//! So the guest boots the **production** aarch64 pipeline
-//! (`boot_aarch64::boot`) against a planted encrypted root, and the host drives
-//! the desktop blind through the QEMU monitor: unlock, log in, start the
-//! desktop, open a file-manager window from its icon-bar slot, and activate the
-//! planted picture in it — once per relay, plus the first activation, which
-//! finds no viewer and makes the *manager* start one. Only the audit sink is
-//! swapped, for the PASS witnesses below.
-//!
-//! Nothing pre-launches the viewer, deliberately: the instance every later
-//! document must reach is then one the **desktop never spawned**, so the only
-//! thing that can name it is the identity the kernel attested. While the script
-//! launched it from the program library first, the desktop's own launch table
-//! knew it and this vertical could not have failed.
-//!
-//! # The PASS gate
-//!
-//! [`RELAY_ROUNDS`] complete relays. One relay is the four dispatched
-//! syscalls of [`RELAY_CHAIN`], which must land **in that order**, each
-//! attributed by the kernel to the principal that made it:
-//!
-//! 1. the manager mints (`fd_grant` from `files`),
-//! 2. the session redeems it, bound to the manager (`fd_redeem_from` from
-//!    `desktop`),
-//! 3. the session mints the same authority on (`fd_grant` from `desktop`),
-//! 4. the viewer redeems it (`fd_redeem` from `view`).
-//!
-//! Unrelated records between the steps are ignored rather than breaking the
-//! chain — thousands of syscalls separate them — so what the gate asserts is
-//! the *relative* order of the four, which is the claim: read as a set they
-//! would be consistent with three processes touching descriptors of their own;
-//! read as a sequence they can only be one authority travelling to a principal
-//! with no authority to open the file itself.
-//!
-//! Each latched step prints its own marker
-//! ([`RELAY_STEP_MARKERS`](tairix_test_handover_qemu_aarch64::RELAY_STEP_MARKERS)),
-//! so a run that does not pass states how far the authority travelled rather
-//! than only falling silent — the difference between "the gesture never
-//! reached an item" and "the desktop never redeemed what it was handed".
-//!
-//! Every relay after the first additionally requires the viewer's redeem to
-//! come from the **same kernel-attested task**. That is what makes this "one
-//! viewer process, three documents" rather than "a viewer per document": a task
-//! belongs to one process for its whole life, so the same task redeeming each
-//! means the desktop's single-instance funnel reached the instance that was
-//! already running, and the viewer opened another window rather than another
-//! viewer being started. A redeem from any other task resets the chain instead
-//! of completing it (fail closed) — which is exactly what a desktop resolving a
-//! slot's application from its own launch bookkeeping produced, because the
-//! manager, not the desktop, started the viewer.
-//!
-//! # Why the guest latches no frame
-//!
-//! Reading the screen is the host's job. The guest deliberately claims nothing
-//! about pixels: what it can attest is which principal called which syscall,
-//! from which thread of control, and that is the whole security claim here.
-//!
-//! # Why the guest cannot exit early
-//!
-//! Each relay is caused by one activation in the manager's window, and both of
-//! that activation's gestures are gated on the session's own announcement that
-//! the surface they aim at is ready for them — the window on screen (raised
-//! back to the front, for every activation after the first) for the press that
-//! opens the item's menu, the drawn plate for the press on its *Open* row. So
-//! the records that complete the PASS cannot happen before the gestures that
-//! cause them.
-//!
-//! A panic before the gate parks the CPU, the guest falls silent, and the
-//! runner reports a timeout — loud failure, never a false pass.
+//! `plans/VIEW.md` and `plans/APPWIN.md` AW5 QEMU integration test: a document
+//! activated in the file manager's own window carries its authority across
+//! three principals into the viewer already running.
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]
 #![deny(missing_docs)]
 
-// --- Freestanding test bin (`aarch64-unknown-none`) ----------------
-
 #[cfg(itest_aarch64)]
 mod kernel {
-    use core::panic::PanicInfo;
-
-    use tairix_arch_aarch64::{handle_panic_via_serial, qemu_exit, SerialSink, SERIAL_SINK};
-    use tairix_itest_witness::{marker, ChainNote, SyscallChain};
-    use tairix_kalloc::{Arena, FreeListAllocator, HEAP_BYTES};
-    use tairix_kernel::aarch64::boot as boot_aarch64;
+    use tairix_itest_boot_chassis::{Level, NoFailure, Stream, Verdict, Witness};
+    use tairix_itest_port_kernel::SERIAL_SINK;
+    use tairix_itest_witness::{marker, ChainNote, SyscallChain, SYSCALL_INVOKED};
     use tairix_log::{Event, Sink};
     use tairix_test_handover_qemu_aarch64::{
         FOREIGN_VIEWER_MARKER, RELAY_CHAIN, RELAY_ROUNDS, RELAY_STEP_MARKERS, VIEWER_REDEEM_STEP,
     };
 
-    // The canonical QEMU `virt` device tree, dumped and embedded at build
-    // time (`build.rs`). The boot pipeline discovers the board from it
-    // because QEMU passes no `x0` DTB pointer at an ELF `-kernel` entry.
-    include!(concat!(env!("OUT_DIR"), "/dtb_fixture.rs"));
+    /// Passes once [`RELAY_ROUNDS`] relays landed, every viewer redeem from one attested task.
+    struct HandOver {
+        /// The relays completed so far.
+        relays: SyscallChain,
+    }
 
-    /// The global allocator's arena.
-    static HEAP: Arena<HEAP_BYTES> = Arena::ZERO;
-
-    /// Global allocator backed by [`HEAP`].
-    ///
-    /// SAFETY: the page-aligned `HEAP` static outlives the binary and the
-    /// allocator is its only consumer.
-    #[global_allocator]
-    static ALLOCATOR: FreeListAllocator =
-        unsafe { FreeListAllocator::new(HEAP.as_mut_ptr(), HEAP_BYTES) };
-
-    /// The relays the gate watches: [`RELAY_CHAIN`] in order, the viewer's
-    /// redeem made by one kernel-attested task in every relay.
-    static RELAYS: SyscallChain = SyscallChain::new(&RELAY_CHAIN, VIEWER_REDEEM_STEP);
-
-    /// Audit observer that replays the whole trail to serial and latches the
-    /// ordered relay chains described in the module docs.
-    struct HandOverSink;
-
-    impl Sink for HandOverSink {
-        fn write_event(&self, event: &Event<'_>) {
-            // Replay through the serial sink first, so the QEMU transcript
-            // records the full boot → unlock → desktop → hand-over timeline
-            // and the host can gate its injection on it.
-            SerialSink::new().write_event(event);
-            if event.id.0 != tairix_kernel_syscall::AuditEvent::SyscallInvoked.id().0 {
-                return;
+    impl HandOver {
+        /// No relay seen yet.
+        const fn new() -> Self {
+            Self {
+                relays: SyscallChain::new(&RELAY_CHAIN, VIEWER_REDEEM_STEP),
             }
-            // A redeem by some other viewer says nothing about the funnel
-            // reaching the instance already running, so it restarts the relay
-            // rather than completing it, and says so.
-            let said = match RELAYS.note(event) {
+        }
+    }
+
+    impl Witness for HandOver {
+        type Step = NoFailure;
+
+        fn observe(&self, event: &Event<'_>, stream: Stream) -> Verdict<NoFailure> {
+            if stream != Stream::Audit {
+                return Verdict::Pending;
+            }
+            if event.id != SYSCALL_INVOKED {
+                return Verdict::Pending;
+            }
+            // Each hop is said, so a run that does not pass shows how far the authority travelled.
+            let said = match self.relays.note(event) {
                 ChainNote::Latched { step, .. } => RELAY_STEP_MARKERS.get(step).copied(),
                 ChainNote::Foreign => Some(FOREIGN_VIEWER_MARKER),
                 ChainNote::Unrelated => None,
             };
             if let Some(said) = said {
-                SerialSink::new().write_event(&marker(said));
+                SERIAL_SINK.write_event(&marker(said));
             }
-            if RELAYS.rounds() >= RELAY_ROUNDS {
-                qemu_exit::exit_success();
+            if self.relays.rounds() >= RELAY_ROUNDS {
+                Verdict::Pass("every relay reached the viewer already running")
+            } else {
+                Verdict::Pending
             }
         }
     }
 
-    /// The audit observer the boot pipeline is handed.
-    static AUDIT_SINK: HandOverSink = HandOverSink;
-
-    /// Forward to the shared aarch64 panic bridge. A panic before the PASS
-    /// finisher parks the CPU, the run times out, and the harness reports
-    /// `Outcome::Timeout` — the documented fail-loud behaviour.
-    #[panic_handler]
-    fn tairix_handover_qemu_aarch64_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_serial(info)
-    }
-
-    /// Boot entry point — the symbol the arch crate's `boot.s` trampoline
-    /// calls (via `tairix_arch_aarch64_main`).
-    ///
-    /// QEMU hands no DTB pointer (`_dtb == 0`), so the embedded `virt` blob's
-    /// address is forwarded to the production boot pipeline with the audit
-    /// observer in place.
-    #[no_mangle]
-    pub extern "C" fn kernel_main(_dtb: u64) -> ! {
-        let dtb = DTB_BLOB.as_ptr() as u64;
-        boot_aarch64::boot(
-            dtb,
-            &ALLOCATOR,
-            &SERIAL_SINK,
-            &AUDIT_SINK,
-            // `SyscallInvoked` (`EventId(5000)`) is `Debug`, below the
-            // default `Info` filter, and it carries every PASS witness; the
-            // host also waits for that record's `sc=irq_bind` marker before
-            // typing the unlock passphrase, so boot with the filter lowered.
-            tairix_log::Level::Debug,
-            &tairix_kernel::hwtree_store::HW_TREE_SOURCE,
-        )
-    }
+    tairix_itest_boot_chassis::observed_kernel!(HandOver, Level::Debug);
 }
 
-// --- Host stub -----------------------------------------------------
 #[cfg(not(itest_aarch64))]
 fn main() {}

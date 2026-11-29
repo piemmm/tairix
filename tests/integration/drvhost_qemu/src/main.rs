@@ -1,186 +1,112 @@
-//! Stage 4 QEMU integration test: boot the production `tairix-kernel`
-//! pipeline to `AuditEvent::BootCompleted`, instantiate
-//! `tairix_drvhost::Host`, drive a baked-in signed mock `.rxe`
-//! image through `load → snapshot → unload → reload`, and signal QEMU
-//! success.
-//!
-//! The boot pipeline reuse pattern mirrors `tests/integration/
-//! kernel_arch_boot/src/main.rs` (Stage 3a (c7-bin)): the audit sink
-//! is the integration test's hook point, the rest of the kernel is
-//! production code.
-//!
-//! On the host (non-`x86_64-tairix-none`) target the bin is a no-op
-//! so that `cargo build --workspace` does not require the
-//! `x86_64-tairix-none` toolchain at every check.
+//! Stage 4 QEMU integration test: once the production boot completes,
+//! the production load gate drives a baked-in signed mock `.rxe` image through
+//! load, reload and unload.
 
 #![cfg_attr(itest_x86_64, no_std)]
 #![cfg_attr(itest_x86_64, no_main)]
 #![deny(missing_docs)]
 
 #[cfg(itest_x86_64)]
-mod fixture {
-    //! Pull in the build-time generated mock driver fixture.
-    include!(concat!(env!("OUT_DIR"), "/mock_fixture.rs"));
-}
-
-// --- Freestanding test bin (`x86_64-tairix-none`) -----------------
-
-#[cfg(itest_x86_64)]
 mod kernel {
-    extern crate alloc;
-
-    use core::panic::PanicInfo;
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    use alloc::vec::Vec;
-    use tairix_abi::{CapabilityId, DriverError, DriverHandle, DriverHost, Errno};
-    use tairix_arch_x86_64::qemu_exit;
+    use tairix_abi::{CapabilityId, DriverError, DriverHandle, DriverHost};
     use tairix_caps::CapabilitySet;
-    use tairix_crypto::Ed25519PublicKey;
-    use tairix_drvhost::{
-        DriverSpawner, Host, HostConfig, ImageSource, SpawnContext, SpawnRegisterError,
-    };
-    use tairix_kernel::kalloc::{Arena, HEAP_BYTES};
-    use tairix_kernel::{
-        boot, handle_panic_via_kernel_core, FreeListAllocator, SerialSink, SERIAL_SINK,
-    };
-    use tairix_log::{Event, EventId, Sink};
+    use tairix_itest_boot_chassis::{Level, Stream, Verdict, Witness};
+    use tairix_itest_driver_gate::{Checks, FixedSpawner, Gate, Loaded, SignedImage};
+    use tairix_itest_port_kernel::SERIAL_SINK;
+    use tairix_kernel_core::AuditEvent;
+    use tairix_log::Event;
 
-    use crate::fixture::{MOCK_IMAGE, SYSCALL_TABLE_HASH, TRUSTED_SIGNER_PUBKEY};
+    use fixture::{MOCK_IMAGE, SYSCALL_TABLE_HASH, TRUSTED_SIGNER_PUBKEY};
 
-    /// The global allocator's arena.
-    static HEAP: Arena<HEAP_BYTES> = Arena::ZERO;
+    mod fixture {
+        //! The build's signed mock driver image, its signer's key and its syscall-table hash.
+        include!(concat!(env!("OUT_DIR"), "/mock_fixture.rs"));
+    }
 
-    /// Global allocator backed by [`HEAP`]. The pointer to `HEAP`
-    /// outlives the binary, and the allocator is the only consumer
-    /// (deterministic OOM via `FreeListAllocator`).
-    #[global_allocator]
-    static ALLOCATOR: FreeListAllocator =
-        unsafe { FreeListAllocator::new(HEAP.as_mut_ptr(), HEAP_BYTES) };
-
-    /// `EventId(4004)` — `AuditEvent::BootCompleted`. Pinned by the
-    /// `event_ids_are_unique` test in `kernel/core/src/audit.rs`.
-    const BOOT_COMPLETED_EVENT_ID: EventId = EventId(4004);
-
-    /// Latch so the drvhost exercise runs exactly once.
-    static DRVHOST_RAN: AtomicBool = AtomicBool::new(false);
-
-    // ---- Mock fixtures (no_std) ----
-
-    /// Always returns the baked-in `MOCK_IMAGE` regardless of path.
-    struct BakedSource;
-
-    impl ImageSource for BakedSource {
-        fn read(&self, _path: &str, buf: &mut Vec<u8>) -> Result<(), Errno> {
-            buf.extend_from_slice(MOCK_IMAGE);
-            Ok(())
+    tairix_itest_finisher::failure_table! {
+        /// Where the driver-host exercise failed.
+        pub enum Step {
+            /// The trust anchor did not parse.
+            TrustAnchor = 1 => "the signer's public key did not parse",
+            /// The load was refused.
+            Load = 2 => "the host refused to load the signed mock driver",
+            /// The load left other than the one driver it loaded.
+            Loaded = 3 => "the host did not hold exactly the driver it loaded",
+            /// The reload was refused.
+            Reload = 4 => "the host refused to reload the driver",
+            /// The reload kept its handle or changed the count.
+            Reloaded = 5 => "the reload kept the old handle or changed the driver count",
+            /// The unload was refused or left a driver loaded.
+            Unload = 6 => "the unload failed or left a driver loaded",
         }
     }
 
+    /// What each lifecycle check reports as.
+    const CHECKS: Checks<Step> = Checks {
+        load: Step::Load,
+        loaded: Step::Loaded,
+        reload: Step::Reload,
+        reloaded: Step::Reloaded,
+        unload: Step::Unload,
+    };
+
+    /// Registration that succeeds: the host mints its own handle, so any non-zero one serves.
     fn mock_register(_host: &dyn DriverHost) -> Result<DriverHandle, DriverError> {
-        // The freshly-minted handle is the host's own; the value
-        // returned here is informational. Pick any non-zero u64.
         DriverHandle::from_raw(0x00C0_FFEE)
     }
 
-    /// Spawner that registers every manifest in-process through
-    /// [`mock_register`].
-    struct AlwaysOk;
-    impl DriverSpawner for AlwaysOk {
-        fn spawn_and_register(
-            &self,
-            ctx: &SpawnContext<'_>,
-        ) -> Result<DriverHandle, SpawnRegisterError> {
-            mock_register(ctx.host).map_err(SpawnRegisterError::Register)
-        }
-    }
-
-    /// Exercise the drvhost public surface on the boot completion edge.
-    fn drive_drvhost() {
-        // Build the host's trust anchor list.
-        let Ok(pubkey) = Ed25519PublicKey::from_bytes(&TRUSTED_SIGNER_PUBKEY) else {
-            qemu_exit::exit_failure();
-        };
-        let trusted = [pubkey];
-
-        // Caller capability set: hold CAP_DRV_LOAD only.
+    /// Take the mock driver through load, reload and unload.
+    fn drive_drvhost() -> Result<(), Step> {
+        let gate = Gate::new(SignedImage {
+            image: MOCK_IMAGE,
+            signer: TRUSTED_SIGNER_PUBKEY,
+            table_hash: SYSCALL_TABLE_HASH,
+        })
+        .ok_or(Step::TrustAnchor)?;
+        let spawner = FixedSpawner::new(mock_register);
         let mut caller = CapabilitySet::empty();
         caller.insert(CapabilityId::DRV_LOAD);
-
-        let source = BakedSource;
-        let spawner = AlwaysOk;
-        let cfg = HostConfig {
-            trusted_signers: &trusted,
-            syscall_table_hash: SYSCALL_TABLE_HASH,
-            accepted_abi_version: tairix_abi::ABI_VERSION_CURRENT,
-            source: &source,
-            spawner: &spawner,
-            sink: &SerialSink::new(),
-        };
-        let mut host = Host::new(cfg);
-
-        // load → snapshot → unload → reload — every transition flips
-        // `qemu_exit::exit_failure` on any error so a misbehaving host
-        // is loud, not silent (no flaky tests).
-        let Ok(h1) = host.load("/d/mock", &caller) else {
-            qemu_exit::exit_failure();
-        };
-        if host.loaded_count() != 1 {
-            qemu_exit::exit_failure();
-        }
-        if host.snapshot()[0].handle != h1 {
-            qemu_exit::exit_failure();
-        }
-        let Ok(h2) = host.reload(h1, &caller) else {
-            qemu_exit::exit_failure();
-        };
-        if h2 == h1 || host.loaded_count() != 1 {
-            qemu_exit::exit_failure();
-        }
-        if host.unload(h2).is_err() {
-            qemu_exit::exit_failure();
-        }
-        if host.loaded_count() != 0 {
-            qemu_exit::exit_failure();
-        }
+        let mut driver = Loaded::load(&gate, &spawner, &SERIAL_SINK, &caller, CHECKS)?;
+        driver.reload(&caller)?;
+        driver.unload()
     }
 
-    /// Audit observer sink. Forwards every event to [`SerialSink`] and,
-    /// on observing `BootCompleted`, exercises the driver host then
-    /// flips QEMU to `exit_success`.
-    struct BootObserverSink;
-    impl Sink for BootObserverSink {
-        fn write_event(&self, event: &Event<'_>) {
-            SerialSink::new().write_event(event);
-            if event.id == BOOT_COMPLETED_EVENT_ID && !DRVHOST_RAN.swap(true, Ordering::SeqCst) {
-                drive_drvhost();
-                qemu_exit::exit_success();
+    /// Runs the driver-host exercise once the boot completes.
+    struct DrvhostRun {
+        /// The exercise has run.
+        ran: AtomicBool,
+    }
+
+    impl DrvhostRun {
+        /// Not yet run.
+        const fn new() -> Self {
+            Self {
+                ran: AtomicBool::new(false),
             }
         }
     }
 
-    static AUDIT_SINK: BootObserverSink = BootObserverSink;
+    impl Witness for DrvhostRun {
+        type Step = Step;
 
-    /// Panic handler — forwards through `tairix_kernel`'s shared bridge.
-    #[panic_handler]
-    fn drvhost_qemu_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_kernel_core(info)
+        fn observe(&self, event: &Event<'_>, stream: Stream) -> Verdict<Step> {
+            if stream != Stream::Audit
+                || event.id != AuditEvent::BootCompleted.id()
+                || self.ran.swap(true, Ordering::AcqRel)
+            {
+                return Verdict::Pending;
+            }
+            match drive_drvhost() {
+                Ok(()) => Verdict::Pass("the mock driver loaded, reloaded and unloaded"),
+                Err(step) => Verdict::Fail(step),
+            }
+        }
     }
 
-    /// Boot entry point — same surface the production `tairix-kernel`
-    /// bin exposes, but with our audit sink in place.
-    #[no_mangle]
-    pub extern "C" fn kernel_main(multiboot_info: u64) -> ! {
-        boot(
-            multiboot_info,
-            &ALLOCATOR,
-            &SERIAL_SINK,
-            &AUDIT_SINK,
-            tairix_log::Level::Info,
-        )
-    }
+    tairix_itest_boot_chassis::observed_kernel!(DrvhostRun, Level::Info);
 }
 
-// --- Host stub -----------------------------------------------------
 #[cfg(not(itest_x86_64))]
 fn main() {}

@@ -24,11 +24,13 @@ use tairix_arch_api::PlatformEntropy;
 use tairix_arch_x86_64::apic_timer::{Calibration, Rdtsc, TscReader};
 use tairix_arch_x86_64::context_hal::ContextSwitchHal;
 use tairix_arch_x86_64::entropy::PlatformRng as X86PlatformEntropy;
+use tairix_arch_x86_64::irqmask::PortIrqControl;
 use tairix_arch_x86_64::kernel_arch::{halt as arch_halt, X86_64Arch};
 use tairix_arch_x86_64::pio::{X86PortIo, X86PortIo8};
 use tairix_kernel_core::{IrqRouting, KernelArch};
 use tairix_kernel_irq::{IrqController, IrqTable};
 use tairix_kernel_sched_api::{CpuId, SchedulerArch};
+use tairix_sync::irq::InterruptPark;
 use tairix_sync::once::OnceCell;
 
 /// Set-once slot for the `'static` [`IrqTable`] published by
@@ -450,59 +452,29 @@ impl KernelArch for BinArch {
     }
 
     fn wait_for_interrupt(&self) {
-        // The tickless idle wait: the ring-0 dispatch
-        // loop runs with `RFLAGS.IF == 0` (the kernel is non-preemptible — it issues no `sti`), so a wake delivered between the loop's
-        // `step` and here stays *pending* rather than being taken, and no
-        // edge is lost (the race-free park). The `sti; hlt` pair is
-        // atomic with respect to interrupt delivery — `sti` enables `IF`
-        // only *after* the following instruction, so the pending interrupt
-        // is taken during `hlt` (waking it), the timer/IRQ handler unparks
-        // a waiter, and `cli` then restores the masked loop invariant
-        // before returning so the loop re-steps. On a host build there is
-        // no ring 0, so this is a benign no-op.
-        #[cfg(all(freestanding, kernel_isa = "x86_64"))]
-        {
-            // SAFETY: `sti; hlt; cli` is the canonical race-free idle wait;
-            // the IDT and LAPIC are installed by this point, so a taken
-            // interrupt dispatches through a valid handler, and `cli`
-            // leaves `IF` clear exactly as the dispatch loop expects after
-            // the park (the loop re-enables it with `set_device_irqs`).
-            // `hlt` only wakes with `IF == 1`, so unlike the aarch64/riscv64
-            // `wfi` this primitive must itself enable interrupts across the
-            // halt; the `sti`-then-`hlt` pair is atomic so a pending
-            // interrupt is taken during `hlt` and no wake is lost.
-            unsafe {
-                core::arch::asm!("sti; hlt; cli", options(nomem, nostack, preserves_flags));
-            }
-        }
+        // The dispatch loop runs with `RFLAGS.IF` clear, so a wake delivered
+        // between its `step` and here stays pending and ends the halt.
+        //
+        // SAFETY: the IDT and LAPIC are installed by the time the dispatch
+        // loop runs, so the interrupt taken during the halt dispatches through
+        // a valid handler; taking is masked on entry, as the park requires.
+        unsafe { <PortIrqControl as InterruptPark>::wait_masked() }
     }
 
     fn set_device_irqs(&self, enabled: bool) {
-        // Toggle this CPU's maskable-interrupt flag (`RFLAGS.IF`) so the
-        // ring-0 dispatch loop runs in-kernel tasks/kthreads with device
-        // interrupts enabled (the fully preemptive
-        // kernel), masking them only around the idle park and before halt.
-        // Enabling `IF` in ring 0 is safe: the LAPIC-timer ISR gates
-        // preemption on the interrupted `CS` (a ring-0 tick runs lock-free
-        // accounting but never reschedules the kernel), and an IO-APIC
-        // device IRQ forwards to the lock-free dispatcher. On a host build
-        // there is no ring 0, so this is a benign no-op.
-        #[cfg(all(freestanding, kernel_isa = "x86_64"))]
-        {
-            // SAFETY: `sti`/`cli` toggle only `RFLAGS.IF`; the IDT and LAPIC
-            // are installed by the time the dispatch loop runs, so a taken
-            // interrupt dispatches through a valid handler.
-            unsafe {
-                if enabled {
-                    core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
-                } else {
-                    core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
-                }
+        // The dispatch loop runs in-kernel tasks with device interrupts on and
+        // masks them only around the idle park and before halt; a ring-0 tick
+        // never reschedules the kernel, and a device IRQ forwards to the
+        // lock-free dispatcher.
+        //
+        // SAFETY: only `RFLAGS.IF` changes, and the IDT and LAPIC are
+        // installed by the time the dispatch loop runs.
+        unsafe {
+            if enabled {
+                <PortIrqControl as InterruptPark>::unmask();
+            } else {
+                <PortIrqControl as InterruptPark>::mask();
             }
-        }
-        #[cfg(not(all(freestanding, kernel_isa = "x86_64")))]
-        {
-            let _ = enabled;
         }
     }
 
@@ -708,11 +680,10 @@ mod tests {
     const TEST_CPUS: usize = 8;
 
     fn arch_with_boot_cpu(boot_cpu: u32, lapic: u32) -> X86_64Arch {
-        // Each construction leaks its own per-CPU backing so no two
-        // handles share IPI counters under the parallel test runner; the leak is bounded (one per host test) and
-        // the bin crate already has an allocator (allocator-having callers may provide leaked storage).
+        // Each construction keeps its own per-CPU backing, so no two handles
+        // share IPI counters under the parallel test runner.
         let storage: &'static X86_64ArchStorage<TEST_CPUS> =
-            Box::leak(Box::new(X86_64ArchStorage::new()));
+            tairix_kernel_core::forever(Box::new(X86_64ArchStorage::new()));
         let mut map = [None; TEST_CPUS];
         map[boot_cpu as usize] = Some(lapic);
         X86_64Arch::new(storage, boot_cpu, lapic, &map).expect("valid X86_64Arch")
@@ -761,7 +732,8 @@ mod tests {
 
     #[test]
     fn send_ipi_delegates_to_inner_host_counter() {
-        let storage: &'static X86_64ArchStorage<2> = Box::leak(Box::new(X86_64ArchStorage::new()));
+        let storage: &'static X86_64ArchStorage<2> =
+            tairix_kernel_core::forever(Box::new(X86_64ArchStorage::new()));
         let arch = X86_64Arch::new(storage, 0, 0xA0, &[Some(0xA0), Some(0xA1)]).unwrap();
         let bin = BinArch::new(arch, test_calibration(), IrqRouting::unsupported());
         bin.send_ipi(1);

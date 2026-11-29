@@ -158,6 +158,8 @@ pub const OPENMICRO: EventRange = EventRange::new(37_000, 38_000);
 pub const BROWSE: EventRange = EventRange::new(38_000, 38_100);
 /// TAIRiX Bridge's RISC OS front end.
 pub const RISCOS: EventRange = EventRange::new(39_000, 40_000);
+/// The freestanding QEMU test kernels' own records.
+pub const TEST_KERNEL: EventRange = EventRange::new(40_000, 41_000);
 
 /// Every range and the crates that take identifiers from it.
 pub const OWNERS: &[Owner] = &[
@@ -388,6 +390,10 @@ pub const OWNERS: &[Owner] = &[
     Owner {
         range: RISCOS,
         crates: &["userland/apps/tairix-bridge/riscos/app"],
+    },
+    Owner {
+        range: TEST_KERNEL,
+        crates: &["tests/integration/port_kernel"],
     },
 ];
 

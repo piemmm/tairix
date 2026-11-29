@@ -278,7 +278,7 @@ user to type.
 `src/build_support.rs` (host-unit-tested) and emits a build-glue
 `kernel_isa` cfg + the per-board linker script — no `cfg(target_arch)` in
 the crate body (cfg-check clean). The crate's x86_64 boot pipeline is
-gated `kernel_isa="x86_64"`; the new freestanding `boot_aarch64` module +
+gated `kernel_isa="x86_64"`; the new freestanding `aarch64::boot` module +
 the aarch64 `kernel_main(dtb)` in `main.rs` construct `Aarch64Arch` (the
 §17 selection point), bring up the console, log a boot line, and park
 fail-closed. `cargo build -p tairix-kernel --target aarch64-unknown-none`
@@ -313,7 +313,7 @@ port entry's, on every CPU before any code beyond it runs.
 - `platform::FdtDiscovery` emits a `serial`-class `HwNode` carrying the
   discovered UART `compatible` bind key + its `reg` as a capability-gated
   MMIO resource, so the console base is discovered, not assumed.
-- `boot_aarch64::boot` calls `console::configure_from_fdt` from the `x0`
+- `aarch64::boot::boot` calls `console::configure_from_fdt` from the `x0`
   DTB before its first log line (MMU-off-safe: the `lib/fdt` reader is
   byte-wise, no multi-byte Device-memory load — W17).
 - Discovery alone leaves real silicon silent: `uart_init::init_from_fdt`
@@ -385,7 +385,7 @@ The `lib/fdt` `virt_like_arm` and the aarch64 port's `raspi_like_arm` fixtures c
 node (virt `arm,cortex-a15-gic` at the root; Pi `arm,gic-400` under
 `/soc` with the real four bus-address regions); host tests cover the
 GIC discovery, the `HwNode`, and the fail-closed no-GIC path.
-`boot_aarch64` parses the `x0` DTB and points the console **and** the
+`aarch64::boot` parses the `x0` DTB and points the console **and** the
 GIC driver at their discovered bases MMU-off, then reads the `/memory`
 window once the MMU is on, logging `gic_discovered` / `ram_discovered`
 (the live allocator + `kernel_core::kernel_main` hand-off over that map is
@@ -419,7 +419,7 @@ mis-programmed) and the pure, host-tested `fdt::effective_timer_hz`
 selects it over `CNTFRQ_EL0` when present and non-zero, else falls back to
 the register (a zero override is treated as absent — never a 0 Hz timer,
 §2.9). The freestanding `kernel_arch::timer_frequency_hz(&fdt)` composes
-the two; `boot_aarch64` seeds the `Aarch64Arch` clock/preempt interval
+the two; `aarch64::boot` seeds the `Aarch64Arch` clock/preempt interval
 from it and logs `timer_hz_from_tree` plus the resolved rate itself as
 `timer_hz_hex`. That rate also drives every `kernel_arch::busy_delay_us`
 settle the in-kernel bring-up uses. The metal capture read
@@ -506,7 +506,7 @@ early-return walk (matching the `/psci` node by an `arm,psci`
 `compatible` prefix and reading `method` from that node only), the same
 byte-safe traversal `gic::configure_from_fdt` /
 `fdt::timer_clock_frequency` use (§2.2) — safe on the MMU-off bring-up
-path where a full-tree scan faults. `boot_aarch64` reads the mechanism
+path where a full-tree scan faults. `aarch64::boot` reads the mechanism
 from the `x0` DTB — the `/psci` conduit when declared, else each
 `/cpus/cpu@*` node's spin-table release word
 (`tairix_fdt::CpuNode::spin_table_release`, dense-aligned by
@@ -537,7 +537,7 @@ published affinity table (`smp::register_secondary_affinities`, swept
 to PoC by `prepare_secondary_bringup`), and joins the common PSCI
 trampoline path; an undescribed affinity parks fail-closed. The
 **production multi-core bring-up rides the discovered mechanism end to
-end**: `boot_aarch64` sizes every per-CPU backing from the validated
+end**: `aarch64::boot` sizes every per-CPU backing from the validated
 `/cpus` dense map, `kernel_core::kernel_main` starts each secondary
 after `BootCompleted` (audited
 `SecondaryCpuStarted`/`StartFailed`/`Online`), and each core adopts the
@@ -662,28 +662,27 @@ on its own before the next.
     `build_memory_map` analogue. The bounds/overflow arithmetic lives in a
     host-tested `tairix_kernel::mem_map` module (8 unit tests; gated to the
     aarch64 build and `cargo test` so it is never dead code, §2.3) because
-    the bare-metal `boot_aarch64` cannot be host-compiled. The boot audit
+    the bare-metal `aarch64::boot` cannot be host-compiled. The boot audit
     line now records `mem_map_built` / `mem_map_status` /
     `usable_bytes_hex` / `reserved_bytes_hex`, failing closed to a status
     string (never a panic, §2.9) on an absent or malformed window.
   - **P6c-2 — `kernel_main` hand-off `[x]`.** Translation is on before
-    any Rust runs (`plans/FIX-AARCH64-KERNEL-MAP.md`); `boot_aarch64`
+    any Rust runs (`plans/FIX-AARCH64-KERNEL-MAP.md`); `aarch64::boot`
     types the direct map from the discovered board — registers first
     (`virt`: GiB 0, Pi 4: GiB 3), then RAM — before bringing a device up.
     The boot audit line records `device_gigapages_hex` (`virt`: `0x1`;
     Pi 4: `0x8`). It adds the local `Aarch64BinArch`
     `KernelArch` wrapper (orphan-rule sibling of the x86_64 `BinArch` /
-    riscv64 `RiscvBinArch`), a slot-based aarch64 `production_dispatch` +
-    `DISPATCH_SLOT` (the shared arch-neutral frame-read / errno-encode /
-    slot-forward logic factored into a host-tested `dispatch_core` module,
-    §2.2), a `UartConsole` `ConsoleWrite` over the discovered UART
+    riscv64 `RiscvBinArch`), installs the production callbacks every port
+    shares (`dispatch_core`: `production_dispatch` over one `DISPATCH_SLOT`),
+    a `UartConsole` `ConsoleWrite` over the discovered UART
     (`serial::write_console_bytes`), and hands a validated `BootInfo`
     (`.with_console(&UART_CONSOLE)`) to `kernel_core::kernel_main` — so the
     aarch64 production kernel reaches `BootCompleted` like x86_64/riscv64,
     or parks fail-closed (§2.9) on an unsound hand-off. `kernel/core` grew
     a `BootInfo.console` field + `with_console` builder (default
     fail-closed `NULL_CONSOLE`) threaded into `KernelDispatchHook::new`. The
-    `kernel_arch_boot_aarch64` vertical now boots the *production* pipeline
+    `kernel_arch_aarch64::boot` vertical now boots the *production* pipeline
     to `AuditEvent::BootCompleted` on `-M virt` (embedded `virt` DTB; QEMU
     passes no `x0`). `boot.rs::main` passes `&SERIAL_SINK` as both sinks.
   - **P6c-3 — embed `init` rxe + spawn PID 1 into EL0 `[x]`.** The
@@ -747,10 +746,10 @@ on its own before the next.
   landed, so SP2 is complete on aarch64:** the SP0 design note is
   `docs/src/architecture/multitasking.md`, and the `kernel/core::kthread`
   runtime (`spawn_kthread`, the `Yielder`, the per-task kernel stack) is
-  host-tested and proven on `-M virt` by
-  `tests/integration/kthread_switch_qemu_{aarch64,riscv64,x86_64}` — two
-  kthreads ping-pong through the real `ContextSwitch::switch`, now a
-  production scheduling path on every arch. (The x86_64 sibling was the
+  host-tested and proven on `-M virt` by the kernel-thread switch vertical
+  (`tests/integration/sched_vertical`) — two kthreads hand the CPU back and
+  forth through the production dispatch loop and the real
+  `ContextSwitch::switch` on every arch. (The x86_64 sibling was the
   first on-metal first-resume into a real Rust trampoline and surfaced a
   latent `TaskCtx::prepare` rdi-slot + stack-alignment bug, now fixed.)
   SP2a added the arch-neutral EL0-reschedule machinery, and **SP2b makes
@@ -761,14 +760,8 @@ on its own before the next.
   `KernelDispatchHook` producer maps `yield`/`exit` to a `Reschedule`
   outcome (the handlers no longer drive the scheduler directly). The
   production `spawn_init_qemu_aarch64` vertical reaches EL0 through that
-  full path. **SP2c then proves two EL0 user tasks timeshare one CPU**:
-  the new `tests/integration/spawn_el0_timeshare_qemu_aarch64` vertical
-  builds two hardware-isolated EL0 address spaces from the pure-Rust
-  `tairix-test-el0-yielder` fixture (it links the new `tairix_rt::yield_now`
-  wrapper), admits each as a resumable user kthread via `spawn_user_kthread`,
-  and drains the cooperative `step` loop while a dispatch callback maps each
-  task's `yield`/`exit` to `reschedule_current` — verified green on `-M
-  virt`. **SP3 (the `spawn` syscall #12 + embedded-program registry) is
+  full path. **SP2c then proves user tasks timeshare one CPU**: the
+  scheduling vertical (`tests/integration/sched_vertical`). **SP3 (the `spawn` syscall #12 + embedded-program registry) is
   staged SP3a/SP3b; SP3a is landed:** the `abi-v1` `spawn` syscall #12
   (`CAP_PROC_SPAWN`, audited) is wired end to end — `lib/abi` row + frozen
   tests, the `tairix_sys_spawn` C stub + regenerated header, the
@@ -841,7 +834,7 @@ on its own before the next.
     caller's buffer and stop at the first absent byte — no busy-wait
     (§2.1), so an empty read is a valid zero-length short read. The
     zero-sized `UartConsole` now implements `ConsoleRead` (`Ok(0)` inert
-    on host), and `boot_aarch64::enter_kernel_core` installs it through
+    on host), and `aarch64::boot::enter_kernel_core` installs it through
     `BootInfo::with_console_read(&UART_CONSOLE)` beside the existing
     `.with_console`; kernel-core's init pipeline wraps whatever device the
     boot path installed in `BlockingConsoleRead`
@@ -970,9 +963,9 @@ on its own before the next.
       only when a handler returns directly — but a parked `wait`/`yield`
       (SP2) suspends the task **mid-handler** and switches to another task,
       whose own trap/`eret` clobbers those registers, so the resuming
-      exception `eret`ed `init` to the session's PC/stack. (The SP2c
-      `spawn_el0_timeshare` vertical masked it: two *identical* programs at
-      identical VAs resume "correctly" at the wrong-but-equal PC.) Fix: the
+      exception `eret`ed `init` to the session's PC/stack; two *identical*
+      programs at identical VAs would resume "correctly" at the
+      wrong-but-equal PC, which is how it hid. Fix: the
       common trampoline now saves `ELR_EL1`/`SPSR_EL1`/`SP_EL0` into an
       enlarged 288-byte per-exception frame (GP-register offsets unchanged —
       the `[u64; SAVED_GPRS]` syscall view is intact) and writes them back
@@ -993,13 +986,12 @@ on its own before the next.
       first-fit with alignment-padding return + neighbour coalescing, real
       free, deterministic-OOM-to-null (`AGENTS.md` §4/§2.9), no re-zero on
       free (the kernel already zeroes on map/free, §2.16). The pure free-span
-      bookkeeping is host-unit-tested over a fake pager; the aarch64 `-M virt`
-      vertical `tests/integration/heap_qemu_aarch64` proves it end to end — a
-      pure-Rust EL0 fixture (`tests/integration/heap_program`) Box-allocates,
-      grows a `Vec` across pages, reallocates after freeing, verifies every
-      value, and exits 0 (PASS), with the allocator-issued `mem_map`/
-      `mem_unmap` `svc`s routed through the live `MemMap` producer.
-      **Verified green under QEMU on `-M virt`.** Design note:
+      bookkeeping is host-unit-tested over a fake pager; the heap vertical
+      (`tests/integration/mem_vertical`, every port) proves it end to end
+      through the production live `MemMap` producer — the program
+      (`tests/integration/heap_program`) boxes, grows a `Vec` across pages,
+      reallocates after freeing and trims, and must exit 0 having given a
+      range back and been refused no map. Design note:
       `docs/src/architecture/memory.md` §7d. This unblocks the REPL; the REPL
       itself + `init` supervision (which also needs a process-wait syscall)
       remain.
@@ -1020,11 +1012,9 @@ on its own before the next.
       Yield)` until a child is reapable (fail-closed `NotImplemented` if no
       user kthread is published — never a busy-spin), `exit` records the code,
       the `spawn` admit path registers the parent→child link, and `run_phases`
-      installs the producer via the hook's new `with_process_wait`. The
-      aarch64 `-M virt` vertical `tests/integration/wait_qemu_aarch64` (+ the
-      two-role `tests/integration/wait_program` fixture) proves a parent reaps
-      a child that exited with a known code and reads it back, exiting 0 —
-      **verified green under QEMU on `-M virt`**. This unblocks the REPL +
+      installs the producer via the hook's new `with_process_wait`. The wait
+      vertical (`tests/integration/wait_vertical`) proves a parent's blocking
+      reap of its child's status on every port. This unblocks the REPL +
       `init` supervision.
 
 **Done when:** under `-M raspi4b`, the kernel reaches `init` in EL0 and
@@ -1056,25 +1046,9 @@ the dispatcher arms, and `kernel/core`'s `MemMap` seam (`NULL_MEM_MAP` /
 live-address-space producer (`map_anonymous`/`unmap_anonymous` — zero on
 map/free, W^X `RW|USER`, deterministic OOM, fail-closed all-or-nothing
 reclaim, per-page TLB flush). **SP5b-2 is also landed (SP5 complete):** the
-aarch64 `-M virt` EL0 vertical `tests/integration/mem_map_qemu_aarch64`
-wires the producer through the `kernel/core` `MemMap` seam — it builds one
-isolated EL0 space with `spawn_image`, **retains** it live behind a `MemMap`
-producer over `map_anonymous`/`unmap_anonymous`, admits the program as a
-resumable user kthread, and routes the program's `mem_map`/`mem_unmap`
-`svc`s through it; the pure-Rust EL0 fixture
-`tests/integration/mem_map_program` (linking the new
-`tairix_rt::mem_map`/`mem_unmap` wrappers) maps a region (FIXED),
-writes+verifies a pattern, unmaps it, then faults on use — the fault handler
-reports PASS, **verified green under QEMU on `-M virt`**. The **riscv64
-sibling `tests/integration/mem_map_qemu_riscv64` is now landed too**: it
-reuses the same pure-Rust `mem_map_program` fixture and the same
-`kernel/mem::anon` producer over an Sv39 U-mode space, but drops into the
-program through `spawn_image` + a direct `EnterUser::enter_user` (a single
-task that only direct-returns from its `ecall`s, so the riscv64
-cooperative-switch trap-save path stays off the critical path) and reports
-the use-after-unmap page fault as PASS on `-M virt` (ids 4284–4287, **verified
-green on this host**). The x86_64 sibling + production per-task live-space
-retention still follow.
+memory vertical (`tests/integration/mem_vertical`) drives `mem_map`/`mem_unmap`
+through the production live-space producer on every port, placed and
+`FIXED`, and requires the read of a released range to kill the process.
 
 **P6 follow-on — kthread kernel-stack guard page.** The deep-`wait`-handler
 overrun that silently corrupted the next task's snapshot (P6e-3b-ii) is now
@@ -1138,7 +1112,7 @@ cooperative mid-handler park can work at all.
 
 The X1–X4 chunks (below) were staged lowest-risk-first because the x86_64
 machinery already existed: ring-3 entry (`tairix_arch_x86_64::userentry`), the
-`mem_map` producer path (`mem_map_qemu_x86_64`), a `syscall`/`sysret` stub that
+`mem_map` producer path, a `syscall`/`sysret` stub that
 already switches to a kernel stack, an `X86_64Arch: SchedulerArch`, and an
 x86_64 `ContextSwitchHal`.
 
@@ -1184,25 +1158,16 @@ copy is added on the syscall hot path (§2.16).
   now takes the task's own kernel-stack top (`PreResume = FnMut(u64)`; the
   dispatcher passes `stack.top()`) — closing the gap aarch64 fills implicitly
   via `SP_EL1` (§2.4, not interface creep). The aarch64 hooks ignore the arg.
-  Proven by `tests/integration/spawn_el0_resume_qemu_x86_64`: boots the
-  production pipeline, builds one isolated ring-3 space via `spawn_image`,
-  admits it via `spawn_user_kthread` whose `pre_resume` reloads CR3 +
-  `set_kernel_rsp0`, drives `Scheduler::step`, and PASSes once the task yielded
-  its full count and exited (dispatch maps `yield`/`exit` to
-  `reschedule_current`). The durable user-`%rsp` `gs:8` hazard is **not**
-  exercised by one task; its structural fix lands with its two-task exerciser
-  in X2. Host tests cover `set_kernel_rsp0`'s validation; docs in
-  `docs/src/platform/x86_64.md` ("Resumable ring-3 user kthread").
+  Proven by the scheduling vertical (`tests/integration/sched_vertical`), whose
+  yielders resume across every yield; host tests cover `set_kernel_rsp0`'s
+  validation; docs in `docs/src/platform/x86_64.md` ("Resumable ring-3 user
+  kthread").
 
-- **X2 — x86_64 return-state survives a concurrent park + two-task EL0
+- **X2 — x86_64 return-state survives a concurrent park + two-task user
   timeshare `[x]`.** Two x86_64 tasks timeshare one CPU as resumable user
-  kthreads, proven by `tests/integration/spawn_el0_timeshare_qemu_x86_64` (the
-  SP2c sibling: two hardware-isolated ring-3 spaces — two PML4s, one shared
-  frame pool, §4 — each admitted as a resumable user kthread whose `pre_resume`
-  reloads its CR3 + `kernel_rsp0`, driven by the cooperative `step` loop
-  mapping each `yield`/`exit` to `reschedule_current`; PASS once both yielded
-  their full count and exited). It required **two** independent structural
-  fixes, both shipped here (a one-task X1 run exposes neither):
+  kthreads, proven by the scheduling vertical
+  (`tests/integration/sched_vertical`). It rests on **two** independent
+  structural fixes (one task exposes neither):
   - **(1) Durable user-`%rsp` save on the per-task kernel frame.**
     `syscall_entry_stub` now `pushq %gs:8`s the just-stashed user `%rsp` onto
     *this task's* kernel-stack frame (beside the frame-resident `%rcx`/`%r11`)
@@ -1303,26 +1268,11 @@ copy is added on the syscall hot path (§2.16).
   the x86_64 `wait` validation (X4). **No ABI change.**
 
 - **X4 — x86_64 `wait` sibling `[x]`.** The `KernelProcessWait` producer is
-  already installed on every production pipeline by `kernel/core`'s `run_phases`
-  (so `register_child` on the spawn-admit path and `record_exit` in `exit`
-  fire), so X4 added the proving vertical:
-  `tests/integration/wait_qemu_x86_64` (enrolled in
-  `tools/xtask/src/commands/qemu_tests.rs`), the cross-port sibling of
-  `wait_qemu_aarch64`. It boots the production `tairix-kernel` pipeline (GDT
-  ring-3 selectors / TSS / `syscall` entry), and on `BootCompleted` builds a
-  **parent** and a **child** hardware-isolated ring-3 space (two PML4s, one
-  shared frame pool) from the cross-arch `wait_program` fixture (built PIE in
-  both roles + converted to `rxe`), installs a `KernelProcessWait<X86_64Arch>`,
-  registers the link, and drives the cooperative `step` loop. It admits the
-  **parent first**, so the parent's `wait` runs while the child is still
-  registered-but-unexited and the producer **parks** it (`Reap::Blocked` →
-  `reschedule_current`); the child then runs, exits, and the parent is
-  re-dispatched to reap it and copy the reaped code out to its `status` pointer
-  — exercising the resume-after-cooperative-park return-state path on the x86_64
-  trap, then exiting 0. PASS verified under QEMU. The
-  resume-after-park path the X4 note flagged is therefore **proven sound on
-  x86_64** (X1/X2's durable user-`%rsp` save + `swapgs` balance cover it). **No
-  ABI change.**
+  installed on every production pipeline by `kernel/core`'s `run_phases`, and
+  the wait vertical (`tests/integration/wait_vertical`) proves the
+  resume-after-park return-state path on the x86_64 trap: the parent's `wait`
+  parks mid-handler and resumes once its child exits (X1/X2's durable
+  user-`%rsp` save and `swapgs` balance cover it). **No ABI change.**
 
 - **X4 follow-on — x86_64 `init` supervision cycle (relaunch-`spawn`) `[x]`.**
   `spawn_session_qemu_x86_64` now asserts the **full** `wait`→reap→relaunch
@@ -1382,7 +1332,8 @@ parity with the aarch64 and x86_64 ports.
   alone would let a task name another hart and steer the kernel onto that
   core's per-CPU state. It also makes the thread pointer per-task, the
   platform contract thread-local storage needs;
-  `tests/integration/tp_isolation_qemu_riscv64` is the adversarial witness.
+  the thread-pointer vertical (`tests/integration/tp_vertical`) is the
+  adversarial witness.
   The vector saves `sepc`/`sstatus`/the interrupted `sp`/the interrupted `tp`
   into a 256-byte `trap::TrapFrame` (GP-register offsets unchanged, so the
   `[u64; …]` syscall view is intact) and reloads them before `sret`, picking
@@ -1394,7 +1345,7 @@ parity with the aarch64 and x86_64 ports.
   (`trap_layout_tests.rs` parses every `.equ` out of `trap.s` and pins it
   against the `TrapFrame` field or Rust constant it addresses) and
   every line of the redesigned vector is exercised by the existing riscv64
-  matrix: U-mode `ecall`s/faults (`mem_map`/`spawn_program`/`abi_sys`/
+  matrix: U-mode `ecall`s/faults (`mem_map`/`c_program`/
   `memory_isolation`) drive the from-U swap + U-return path, and S-mode
   timer/IPI traps (`sched_drive`/`ipi_smp`/`timer_preempt`) drive the nested-S
   recovery + S-return path — all green under QEMU. No ABI/C-header impact
@@ -1407,72 +1358,30 @@ parity with the aarch64 and x86_64 ports.
   reprograms `satp` (`satp_sv39(root_phys)` + `sfence.vma`) on a hart whose
   paging is already on — a free function over the raw `u64` root (so the hook
   stays `Send`), lighter than `AddressSpace::switch`, with a bare-metal arm and
-  an inert host arm presenting one `unsafe` API. The
-  `tests/integration/spawn_el0_resume_qemu_riscv64` vertical (reusing the
-  arch-neutral `el0_yielder` fixture) reads the timer rate from the firmware
-  tree, builds one isolated Sv39 U-mode space via `kernel_core::spawn_image`,
-  admits it as a **resumable user kthread** via `spawn_user_kthread` (its
-  `pre_resume` hook calls `activate_user_root`; the handed kernel-stack top is
-  unused on riscv64 — `sscratch` is armed by `userentry::enter_user` and
-  preserved across a park by RV1, with per-task `sscratch` repointing deferred
-  to RV-X2), and drives the cooperative `Scheduler::step` loop while the
-  dispatch callback maps each `yield`/`exit` `ecall` to `reschedule_current`.
-  PASS once the task yielded its full count and exited — the first chunk that
-  *exercises* RV1's mid-handler-park safety on a user task. Doc:
-  `docs/src/platform/riscv64.md` ("Resumable U-mode user kthread").
-- **RV-X2 — two-task EL0 timeshare `[x]`** (SP2c sibling).
-  `tests/integration/spawn_el0_timeshare_qemu_riscv64` proves **two**
-  hardware-isolated U-mode tasks timeshare one hart as resumable user kthreads
-  on `-M virt`: two Sv39 spaces (two `PageTablePool`s + a shared frame pool, §4)
-  built from the one `el0_yielder` `rxe` via `kernel_core::spawn_image`, each
-  admitted via `spawn_user_kthread`, driven by the cooperative `Scheduler::step`
-  loop with the dispatch callback mapping each `yield`/`exit` `ecall` to
-  `reschedule_current`. **No new structural code was needed** (the vertical
-  only): unlike x86_64's per-CPU `set_kernel_rsp0`, riscv64 `sscratch` is
-  per-task hardware state — `userentry::enter_user` arms it on first entry and
-  the RV1 trap vector re-arms it from each task's own kernel-stack frame on
-  every U-return (`trap.s`: `sscratch = sp + TRAP_FRAME_SIZE`), so each
-  `pre_resume` hook only reactivates its `satp` root and ignores the
-  kernel-stack-top argument (the predicted per-task `sscratch` repointing is
-  unnecessary, as aarch64 SP2c needed nothing over SP2b). Doc:
-  `docs/src/platform/riscv64.md` ("Two-task U-mode timeshare (RV-X2)").
-- **RV-X3 — `spawn` concurrent producer `[x]`** (SP3b/SP4 sibling).
-  `tests/integration/spawn_session_qemu_riscv64` proves a parent U-mode
-  task's `CAP_PROC_SPAWN`-gated `spawn` builds a fresh, hardware-isolated
-  Sv39 child and admits it **Ready** concurrently on `-M virt`. The
-  `spawn_session_program` fixture is one source in two roles (parent
-  `spawn`s the session then yields; child/session yields then exits,
-  `AGENTS.md` §2.2). The mini-kernel admits the parent as a resumable user
-  kthread; its `spawn` `ecall` is routed by the dispatch callback to a
-  riscv64 `ProcessSpawn` producer (the cross-port equal of
-  `Aarch64ProcessSpawn` / the x86_64 producer) that builds the child its
-  own Sv39 space over a separate `PageTablePool` (data frames from the same
-  monotonic pool, never aliasing, §4) **through the parent's identity
-  window without switching the running parent's `satp`**, admits it Ready
-  via `spawn_user_kthread`, and returns its PID — the parent keeps running
-  (a true concurrent spawn). The child's own root is installed by its
-  `pre_resume` hook (`activate_user_root`) on first resume. PASS once the
-  producer built the child and both tasks yielded their full count and
-  exited (two `ProcessSpawned`). Doc: `docs/src/platform/riscv64.md`
-  ("Runtime `spawn` concurrent producer (RV-X3)").
-- **RV-X4 — `wait` `[x]`** (SP6 sibling): the riscv64 cross-port equal of
-  `wait_qemu_aarch64` / `_x86_64`. `tests/integration/wait_qemu_riscv64`
-  proves a parent U-mode task `wait`s on its spawned child, parks until the
-  child exits, reaps it, and reads back its code on `-M virt`. It reuses the
-  arch-neutral `wait_program` two-role fixture (child exits with a
-  build-pinned code; parent `wait`s + verifies), builds a child + parent as
-  isolated Sv39 spaces (the RV-X3 mini-kernel shape) via
-  `kernel_core::spawn_image`, installs the shared
-  `kernel_core::KernelProcessWait<RiscvArch>` producer, registers the
-  parent→child link, and drives the cooperative `step` loop: the child
-  `exit`s, the parent's `wait` parks (`reschedule_current`, no busy-spin §2.1)
-  then reaps it, the kernel copies the reaped code out to the parent's
-  `status` through the retained frozen parent space (`copy_out`), and the
-  parent verifies it and exits 0 (PASS, ids 4332-4334). The first riscv64
-  exerciser of the resume-after-cooperative-park return-state path on a
-  *user* task (RV1's per-task kernel stack + frame-resident return state).
-  No ABI change. Doc: `docs/src/platform/riscv64.md` ("`wait`: blocking reap
-  of a child (RV-X4)").
+  an inert host arm presenting one `unsafe` API; the handed kernel-stack top
+  is unused on riscv64, `sscratch` being armed by `userentry::enter_user` and
+  preserved across a park by RV1. Doc: `docs/src/platform/riscv64.md`
+  ("Resumable U-mode user kthread").
+- **RV-X2 — two-task user timeshare `[x]`** (SP2c sibling). No structural code
+  beyond RV-X1: `sscratch` is per-task hardware state, re-armed from each
+  task's own kernel-stack frame on every U-return (`trap.s`: `sscratch = sp +
+  TRAP_FRAME_SIZE`), so each `pre_resume` hook only reactivates its `satp`
+  root. The scheduling vertical (`tests/integration/sched_vertical`) proves it.
+  Doc: `docs/src/platform/riscv64.md` ("Two-task U-mode timeshare (RV-X2)").
+- **RV-X3 — `spawn` concurrent producer `[x]`** (SP3b/SP4 sibling). The
+  production `RiscvProcessSpawn` (`kernel/tairix-kernel/src/riscv64/spawn_producer.rs`)
+  builds a `spawn`ed child its own Sv39 space without switching the running
+  parent's `satp` and admits it Ready, the parent running on; the child's root
+  is installed by its `pre_resume` hook on first resume. The scheduling and
+  wait verticals spawn every child through it. Doc:
+  `docs/src/platform/riscv64.md` ("Runtime `spawn` concurrent producer
+  (RV-X3)").
+- **RV-X4 — `wait` `[x]`** (SP6 sibling): the wait vertical
+  (`tests/integration/wait_vertical`) proves the resume-after-park
+  return-state path on a riscv64 *user* task — RV1's per-task kernel stack and
+  frame-resident return state carry the parent's trap state across its park in
+  `wait`. No ABI change. Doc: `docs/src/platform/riscv64.md` ("`wait`:
+  blocking reap of a child (RV-X4)").
 
 **riscv64 production boot path (RV-P series).** The riscv64 spawn/wait
 arc above proved the concurrent-user-mode *mechanism* in test mini-kernels;
@@ -1483,7 +1392,7 @@ riscv64, mirroring the aarch64 P-stage arc.
   `tairix-kernel` binary now boots the QEMU `virt` / SiFive board
   (`riscv64gc-unknown-none-elf`, linked with the arch port's
   `riscv64-virt.ld`) to `AuditEvent::BootCompleted`. The boot pipeline is
-  the new `tairix_kernel::boot_riscv64` (`RiscvBinArch` `KernelArch`
+  the new `tairix_kernel::riscv64::boot` (`RiscvBinArch` `KernelArch`
   adapter, `build_boot_memory_map`, `try_boot`, `boot`): it parses the
   OpenSBI-handed device tree for the RAM window + `timebase-frequency`,
   builds the two-region `BootMemoryMap` (`[ram_base, __kernel_end)`
@@ -1491,37 +1400,34 @@ riscv64, mirroring the aarch64 P-stage arc.
   `kernel_core::BootInfo` to `kernel_core::kernel_main` with `satp = 0`
   (the `virt` board's atomics are well-defined MMU-off, so no Sv39 bring-up
   is needed to reach `BootCompleted`). This pipeline is the **single**
-  riscv64 boot orchestration (§2.2): the `tests/integration/riscv64_boot`
-  wrapper re-exports it and only adds the test-side firmware-map/DTB
-  observers before delegating, so every riscv64 QEMU vertical
-  (`kernel_arch_boot_riscv64`, the virtio/framebuffer/input bins) runs the
-  production code. Proven by `kernel_arch_boot_riscv64` (`id=4004 kernel
+  riscv64 boot orchestration (§2.2): every riscv64 QEMU vertical
+  (`kernel_arch_riscv64::boot`, the virtio/framebuffer/input bins) boots it
+  under the boot chassis, so each runs the production code. Proven by `kernel_arch_riscv64::boot` (`id=4004 kernel
   boot completed` → SiFive PASS). **No ABI change** (the `lib/abi` types,
   syscall table, and C header are untouched). Doc:
   `docs/src/platform/riscv64.md` ("Kernel boot pipeline").
 - **RV-P2 — Sv39 MMU enable + trap vector + syscall dispatch `[x]`.** The
-  production `boot_riscv64::boot` now runs **paged**:
+  production `riscv64::boot::boot` now runs **paged**:
   `enable_mmu_and_vectors` identity-maps the whole low Sv39 window
   (`[0, 512 GiB)`, 1 GiB leaves over a `.bss` `PageTablePool`), writes
   `satp`, and points `stvec` at the S-mode trap vector via the new
   `trap::install_trap_vector` (the vector-only half factored out of
   `init_traps`, so the boot installs the vector **without** enabling
   asynchronous interrupts — `sie`/`sstatus.SIE` stay clear). The
-  production `ecall` dispatch callback `riscv64::dispatch::production_dispatch`
-  (the riscv64 sibling of `x86_64::dispatch`/`aarch64::dispatch` over the shared
-  `dispatch_core`) is installed before any user thread can run; a pool that
+  production callbacks (`dispatch_core::install_production_callbacks`) are
+  installed before any user thread can run; a pool that
   cannot satisfy the identity map fails closed. Because the map is identity
   (physical == virtual) and full-window, every board address — kernel
   image, DTB, PLIC, MMIO, the device-bring-up DMA carves — keeps its
   address under translation, so every riscv64 vertical runs under the paged
-  boot. Proven by `kernel_arch_boot_riscv64` (`mmu_enabled=true
+  boot. Proven by `kernel_arch_riscv64::boot` (`mmu_enabled=true
   dispatch_installed=true` → `id=4004` → SiFive PASS) and the
   virtio-blk/net + framebuffer verticals (device bring-up MMU-on). **No ABI
   change.** Doc: `docs/src/platform/riscv64.md` ("Kernel boot pipeline").
 - **RV-P3 — user-mode drop + kthread-spawning seam `[x]`.** The riscv64
   `InitSpawn`/`ProcessSpawn` production seams (`riscv64::init_spawn` /
   `riscv64::spawn_producer`, the aarch64 `init_spawn`/`spawn_producer`
-  analogue) are installed by `boot_riscv64::try_boot` via
+  analogue) are installed by `riscv64::boot::try_boot` via
   `BootInfo::with_init`/`with_spawn`, alongside the SBI-console
   `with_console` backing (`RiscvUartConsole` over the new verbatim
   `serial::write_console_bytes`). After `BootCompleted`, `kernel_main`
@@ -1602,7 +1508,7 @@ console".
   fragmented at every line feed; scheduling relies on preemption between
   syscalls, not an output-path yield.
 - Bring-up runs on the boot CPU before SMP, in
-  `tairix-kernel::boot_aarch64`, the property buffer cleaned and invalidated
+  `tairix-kernel::aarch64::boot`, the property buffer cleaned and invalidated
   around each exchange. Rendering serialises on a DAIF-masking `IrqSafeSpinLock` over the port's one masking
   primitive (`irqmask::DaifIrqControl`) and cleans the touched
   scanlines (`dc cvac` + `dsb`) so the firmware scan-out sees them. The
@@ -2168,7 +2074,7 @@ two users — or the same user twice — can be logged in concurrently.
   authenticate path (which parses a delivered database) still needs
   SP5b and the P8 root mount.
 - **Beacon + bring-up debug removal** (former increment 2): the
-  boot-progress beacons (`boot_aarch64`/`serial`/`video`) and the
+  boot-progress beacons (`aarch64::boot`/`serial`/`video`) and the
   serial bring-up mirror in `kernel/arch/aarch64/src/serial.rs` are
   deleted. The **boot-log** path routes by build profile
   (`serial::ConsoleWriter`): a **release build** is video-first with the
@@ -2707,7 +2613,7 @@ two users — or the same user twice — can be logged in concurrently.
          `tairix_drv_storage_virtio_blk::VIRTIO_BLK_DEVICE_ID` (§2.2).
          Host-tested (7 `root_storage` cases over a fake `Bus`).
        - The **admission vertical** `tairix-test-root-unlock-admission-qemu-
-         aarch64` boots the production pipeline (`boot_aarch64::boot`) on
+         aarch64` boots the production pipeline (`aarch64::boot::boot`) on
          `-M virt` with the planted `tairix-test-encrypted-root-image`
          virtio-blk disk: the enumeration binds the root, `spawn_if_present`
          admits the kthread, and it brings the device up over the device-IRQ

@@ -3637,8 +3637,9 @@ one writes a second.
   not rely on the allocator to scrub freed heap bytes.
 - **Documented and tested.** The design lives in `lib/rt/src/heap.rs` rustdoc
   and `lib/rt/README.md`; the pure bookkeeping is host-unit-tested and the end
-  to end path (including `realloc` grow/shrink with data preservation) is a
-  QEMU vertical (`tests/integration/heap_program` + `heap_qemu_aarch64`).
+  to end path (including `realloc` grow/shrink with data preservation) is the
+  heap vertical on every port (`tests/integration/heap_program` under
+  `tests/integration/mem_vertical`).
 
 ---
 

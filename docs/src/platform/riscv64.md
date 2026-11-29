@@ -15,17 +15,14 @@ monotonic clock, the hart-park primitive, the PLIC register driver, and
 the S-mode trap glue, but it names no concrete kernel subsystem. The
 boot pipeline that *does* name `kernel/{core,mem,sec}` and
 `kernel/sched/api` lives in the production `tairix-kernel` crate
-(`tairix_kernel::boot_riscv64`), exactly as x86_64 / aarch64 keep their
+(`tairix_kernel::riscv64::boot`), exactly as x86_64 / aarch64 keep their
 boot pipeline and `BinArch` wrapper there. `kernel_main(hartid, dtb)` in
 the `tairix-kernel` binary forwards to it. It boots to
 `AuditEvent::BootCompleted` and is exercised by the
-`tests/integration/kernel_arch_boot_riscv64` QEMU test — the riscv64
-analogue of the x86_64 / aarch64 `kernel_arch_boot` bins. That test
-crate (`tairix-test-riscv64-boot`) is a thin test-side wrapper over the
-same pipeline: it publishes the firmware map + DTB for the device
-verticals (see *Boot-state publication*) and delegates to
-`tairix_kernel::boot_riscv64::boot`, so there is exactly one riscv64
-boot orchestration (`AGENTS.md` §2.2).
+`tests/integration/kernel_arch_riscv64::boot` QEMU test, which boots it
+under the boot chassis and is judged as the x86_64 and aarch64
+`kernel_arch_boot` bins are, on its one hart: the production boot starts
+no secondary (`plans/OPEN-DEFECTS.md` D2039).
 
 Boot sequence:
 
@@ -40,7 +37,7 @@ Boot sequence:
    `/cpus` `timebase-frequency`. It is host-tested against a hand-built
    DTB fixture.
 3. **Sv39 MMU + trap vector + dispatch (RV-P2,
-   `boot_riscv64::enable_mmu_and_vectors`).** Identity-maps Sv39's whole
+   `riscv64::boot::enable_mmu_and_vectors`).** Identity-maps Sv39's whole
    canonical lower half (`[0, 256 GiB)`, 1 GiB leaves — the widest extent
    where a root slot's virtual address *is* the physical address it maps)
    over a `.bss`-resident
@@ -48,11 +45,11 @@ Boot sequence:
    vector (`trap::install_trap_vector`, no asynchronous interrupts
    enabled yet) so the `kernel_core` allocator/scheduler atomics run on
    Normal cacheable memory and a fault during bring-up is taken to a
-   handler. The production `ecall` dispatch callback
-   (`riscv64::dispatch::production_dispatch`) is installed before any user
-   thread can run. A pool that cannot satisfy the identity map fails
+   handler. The production callbacks
+   (`dispatch_core::install_production_callbacks`) are installed before any
+   user thread can run. A pool that cannot satisfy the identity map fails
    closed (the boot parks rather than running `kernel_main` unpaged).
-4. **Boot pipeline (`tairix_kernel::boot_riscv64::boot`).** Builds a
+4. **Boot pipeline (`tairix_kernel::riscv64::boot::boot`).** Builds a
    `BootMemoryMap` reserving `[ram_base, __kernel_end)` (firmware +
    kernel image + boot heap) and marking `[__kernel_end, ram_end)`
    usable, installs the direct physical map over the discovered RAM
@@ -105,7 +102,7 @@ is what the test bin uses to report its result.
 After `kernel_core::kernel_main` emits `AuditEvent::BootCompleted`, the
 production riscv64 boot drops PID 1 `init` into U-mode and lets it
 supervise the `Shell` session — the riscv64 analogue of the aarch64
-`init_spawn`/`spawn_producer` seams. `boot_riscv64::try_boot` installs
+`init_spawn`/`spawn_producer` seams. `riscv64::boot::try_boot` installs
 three things on the `BootInfo` hand-off:
 
 - **Console backing (`with_consoles`).** `RiscvUartConsole` — a zero-sized
@@ -330,10 +327,10 @@ The vector therefore:
   freshly entered task a zeroed `tp` rather than leaking the kernel's hart
   id into U-mode. `trap_layout_tests.rs` pins the ordering and every
   frame/anchor offset against `trap.s` itself, and
-  `tests/integration/tp_isolation_qemu_riscv64` is the adversarial
-  witness: a U-mode fixture writes a hostile `tp` before every `ecall` on
-  a two-CPU guest, and the run fails unless the kernel still reads its own
-  hart id and the fixture gets its own value back.
+  the thread-pointer vertical (`tests/integration/tp_vertical`) is the
+  adversarial witness: a U-mode program writes a hostile `tp` before every
+  `ecall`, and the run fails unless the identity the kernel reads at each
+  trap is still the boot hart's and the program gets its own value back.
 - **Saves `sepc`/`sstatus`/`sp` into the per-trap frame** (256 bytes since
   the callee-saved set joined it, the GP-register offsets unchanged so the
   `[u64; …]` syscall view is
@@ -345,12 +342,12 @@ The vector therefore:
   in `syscall_entry_tests.rs` pin every field offset against `trap.s`.
 
 The whole riscv64 QEMU matrix exercises every line of the redesigned
-vector — U-mode `ecall`s and faults (`mem_map`/`spawn_program`/
-`abi_sys`/`memory_isolation`) drive the from-U swap and the U-return
-path, and S-mode timer/IPI traps (`sched_drive`/`ipi_smp`/
-`timer_preempt`) drive the nested-S recovery and the S-return path. The
-mid-handler-park safety the frame-resident return state guarantees is
-consumed by the resumable-user-kthread bring-up that follows.
+vector — U-mode `ecall`s and faults (`mem_map`/`c_program`/
+`memory_isolation`) drive the from-U swap and the U-return path, and
+S-mode timer/IPI traps (`sched_drive`/`ipi_smp`/`timer_preempt`) drive the
+nested-S recovery and the S-return path. The mid-handler-park safety the
+frame-resident return state guarantees is consumed by the
+resumable-user-kthread bring-up that follows.
 
 ### Resumable U-mode user kthread (RV-X1)
 
@@ -372,123 +369,47 @@ raw `u64` root rather than the owned (`!Send`) `AddressSpace`, so the
 per-task hook captures a plain word and stays `Send`; the `satp` write is
 otherwise identical, because Sv39 has a single translation regime.
 
-`tests/integration/spawn_el0_resume_qemu_riscv64` proves the resumable
-path on `-M virt`, the sibling of the x86_64 X1 vertical and the aarch64
-SP2c timeshare (one task). It reads the generic-timer rate from the
-firmware device tree, stands up an Sv39 address space, installs the trap
-vector + a syscall-dispatch callback, builds one isolated U-mode space
-from the pure-Rust `el0_yielder` fixture through the audited
-`kernel_core::spawn_image`, and admits it as a resumable user kthread via
-`kernel_core::spawn_user_kthread`. The task's `pre_resume` hook calls
-`activate_user_root`; the cooperative `Scheduler::step` loop drives it,
-and the dispatch callback maps each `yield`/`exit` `ecall` to
-`reschedule_current`, so it ping-pongs with the dispatcher across the
-park-safe trap path above — the first exerciser of that safety on a user
-task. PASS once the task yielded its full count and exited.
-
 The kernel-stack top `spawn_user_kthread` hands the `pre_resume` hook
-(`FnMut(u64)`, the X1 cross-port argument) is unused on riscv64, and
-stays unused for *concurrent* tasks too (see RV-X2 below): `sscratch` is
-per-task hardware state, not a per-CPU field, so no dispatcher-side
-repointing is required.
+(`FnMut(u64)`, the X1 cross-port argument) is unused on riscv64, for
+concurrent tasks too: `sscratch` is per-task hardware state, not a per-CPU
+field, so no dispatcher-side repointing is required.
 
 ### Two-task U-mode timeshare (RV-X2)
 
-`tests/integration/spawn_el0_timeshare_qemu_riscv64` proves **two**
-isolated U-mode tasks timeshare one hart as resumable user kthreads on
-`-M virt` — the riscv64 sibling of the x86_64 X2 and aarch64 SP2c
-timeshares. It reads the generic-timer rate from the firmware device
-tree, builds two hardware-isolated Sv39 address spaces (two
-`PageTablePool`s + a shared frame pool, `AGENTS.md` §4) from the one
-`el0_yielder` `rxe` through the audited `kernel_core::spawn_image`,
-admits each as a resumable user kthread via
-`kernel_core::spawn_user_kthread`, installs the trap vector + dispatch
-callback, and drains the cooperative `Scheduler::step` loop while the
-callback maps each task's `yield`/`exit` `ecall` to `reschedule_current`.
-PASS once both tasks yielded their full count and exited.
-
-Unlike x86_64 — where the syscall entry stub switches to a *per-CPU*
-kernel stack that the dispatcher must repoint per task with
-`set_kernel_rsp0` — riscv64 needs **no** dispatcher-side stack
-repointing, so RV-X2 added only the vertical, no new structural code (as
-aarch64 SP2c added nothing over SP2b). `sscratch` is per-task hardware
-state: `userentry::enter_user` arms it with a task's own trap anchor on
-first entry, and the trap vector's U-return path re-arms it from that
-task's own kernel-stack frame on every return to U-mode (`trap.s`:
-`sscratch = sp + TRAP_FRAME_SIZE`, where `sp` is the resuming task's
-frame base). A trap from whichever task resumes therefore always lands
-on *its* kernel stack, so each `pre_resume` hook only reactivates its
-`satp` root and ignores the kernel-stack-top argument.
+Unlike x86_64 — where the syscall entry stub switches to a *per-CPU* kernel
+stack the dispatcher must repoint per task with `set_kernel_rsp0` — riscv64
+needs **no** dispatcher-side stack repointing. `userentry::enter_user` arms
+`sscratch` with a task's own trap anchor on first entry, and the trap
+vector's U-return path re-arms it from that task's own kernel-stack frame on
+every return to U-mode (`trap.s`: `sscratch = sp + TRAP_FRAME_SIZE`, where
+`sp` is the resuming task's frame base). A trap from whichever task resumes
+therefore lands on *its* kernel stack, so each `pre_resume` hook only
+reactivates its `satp` root. The scheduling vertical
+(`tests/integration/sched_vertical`) proves it on this port: two yielder
+processes timeshare the hart, and a thread pair that issues no syscall
+finishes only through involuntary preemption.
 
 ### Runtime `spawn` concurrent producer (RV-X3)
 
-`tests/integration/spawn_session_qemu_riscv64` proves a parent U-mode
-task's `CAP_PROC_SPAWN`-gated `spawn` builds a fresh, hardware-isolated
-Sv39 child and admits it **Ready** concurrently on `-M virt` — the
-riscv64 sibling of `spawn_session_qemu_aarch64` / `_x86_64`. The
-pure-Rust `spawn_session_program` fixture is built in two roles from one
-source (`AGENTS.md` §2.2): the **parent** issues a `spawn` for the
-session, then yields; the **child** (session) yields and exits.
-
-On boot the test reads the timer rate, builds the parent a hardware-
-isolated Sv39 space through the audited `kernel_core::spawn_image`,
-admits it as a resumable user kthread, and drains the cooperative
-`Scheduler::step` loop. When the parent's `spawn` `ecall` reaches the
-dispatch callback it is routed to a riscv64 `ProcessSpawn` producer (the
-cross-port equal of `Aarch64ProcessSpawn` / the x86_64 producer): the
-producer builds the child its own Sv39 space over a separate
-`PageTablePool` (drawing data frames from the same monotonic pool, so the
-two spaces never alias, §4), then admits it Ready via
-`spawn_user_kthread` — returning the child's PID to the parent, which
-keeps running (a true concurrent spawn, not an `exec` hand-off, §4). The
-callback maps `yield`/`exit` to `reschedule_current` as in RV-X2, so the
-parent and child timeshare the hart on their own kernel stacks. PASS once
-the producer built the child and both tasks yielded their full count and
-exited.
-
-The crux mirrors the other ports: the producer builds the child's tables
-**without switching the running parent's `satp`**. It captures the
-child's Sv39 root but never activates the child space; instead it writes
-every child mapping through the parent's identity window (the child's
-`PageTablePool` and the data frames both live in the low 4 GiB the parent
-identity-maps), so the build touches only physical addresses the parent
-already maps and never moves the running parent out from under itself.
-The child's own root is installed by its `pre_resume` hook
-(`activate_user_root`) the first time the scheduler resumes it.
+The production `RiscvProcessSpawn`
+(`kernel/tairix-kernel/src/riscv64/spawn_producer.rs`) builds a `spawn`ed
+child a fresh, hardware-isolated Sv39 space and admits it **Ready**; the
+parent keeps running (a true concurrent spawn, not an `exec` hand-off). The
+build never switches the running parent's `satp`: it writes the child's
+tables through the kernel's direct map, and the child's own root is
+installed by its `pre_resume` hook (`activate_user_root`) the first time
+the scheduler resumes it. Every child the scheduling and wait verticals
+start is spawned through it.
 
 ### `wait`: blocking reap of a child (RV-X4)
 
-`tests/integration/wait_qemu_riscv64` proves a parent U-mode task can
-`wait` on, reap, and read back the exit code of its own child under the
-live scheduler on `-M virt` — the riscv64 sibling of `wait_qemu_aarch64`
-/ `_x86_64`. The pure-Rust `wait_program` fixture is built in two roles
-from one source (`AGENTS.md` §2.2): the **child** exits with a
-build-pinned code; the **parent** calls `wait`, reaps the child, and
-verifies the reaped code before exiting 0.
-
-On boot the test reads the timer rate from the live OpenSBI device tree,
-builds a child and a parent hardware-isolated Sv39 space through the
-audited `kernel_core::spawn_image`, and admits each as a resumable user
-kthread. It records the parent/child link with a
-`kernel_core::KernelProcessWait` producer (the shared `ProcessWait` seam)
-and drains the cooperative `Scheduler::step` loop. The dispatch callback
-routes the child's `exit` and the parent's `wait`/`exit` `ecall`s through
-the producer + `reschedule_current`, exactly as the production handler
-does: the producer parks the parent (via `reschedule_current(cpu,
-Yield)`) until the child is reapable — never busy-spinning (§2.1) — then
-the kernel copies the reaped exit code out to the parent's `status`
-pointer through the retained frozen parent space (`copy_out`, fail-closed
-on a faulting pointer, §5.4). PASS once the parent reaped the child, read
-back the agreed code, and exited 0.
-
-This exercises the resume-after-cooperative-park return-state path on a
-*user* task: the parent is parked mid-handler by `wait` and re-dispatched
-once the child has exited, so RV1's per-task kernel-stack + frame-resident
-return state (the `sscratch` swap and the frame `sepc`/`sstatus`/`sp`
-save) must round-trip the parent's trap state across the park. No new
-structural code was needed beyond the vertical — the `KernelProcessWait`
-producer, `reschedule_current`, and the RV1 trap path are all already in
-place.
+The wait vertical (`tests/integration/wait_vertical`) runs on this port as
+on the others: a parent spawns its child through the production `spawn`
+syscall, finds it still running, and blocks in the production `wait`. The
+parent is parked mid-handler and re-dispatched once the child has exited, so
+the per-task kernel stack and frame-resident return state (the `sscratch`
+swap and the frame `sepc`/`sstatus`/`sp` save) must carry the parent's trap
+state across the park; it then reaps the child with its status intact.
 
 ## Stage 3 architecture primitives
 
@@ -524,13 +445,16 @@ only the CSR/assembly operations to the freestanding riscv64 target.
   to the port's own report, so a kernel slice or test can decide what an
   otherwise-fatal fault means. A second publish fails closed.
 - **Context switch (`context.rs` + `context.s`).** `TaskCtx { sp }` plus
-  `tairix_arch_riscv64_switch`, which saves `ra` + `s0`–`s11` + `a0`
-  onto the outgoing kernel stack, swaps `sp` through `TaskCtx`, and
-  restores symmetrically. `TaskCtx::prepare` seeds a first-run frame
-  (`ra = entry`, `a0 = arg`) into the `KernelStackRegion` it is handed, so
-  the write carries provenance for the bytes it lands in; a `const _`
-  assert pins the 112-byte frame to a 16-byte multiple and `TaskCtx` to a
-  single `sp` field at offset 0.
+  `tairix_arch_riscv64_switch`, which saves `ra`, `s0`–`s11`, `a0`,
+  `fs0`–`fs11` and the continuation's `sstatus.SIE` onto the outgoing
+  kernel stack, swaps `sp` through `TaskCtx`, and restores symmetrically,
+  the interrupt bit last. A first-run frame inherits the dispatcher's
+  current `SIE`; every suspended continuation restores its own, so one
+  parked masked never hands its mask to the next. `TaskCtx::prepare`
+  seeds a first-run frame (`ra = entry`, `a0 = arg`) into the
+  `KernelStackRegion` it is handed, so the write carries provenance for
+  the bytes it lands in; a `const _` assert pins the 224-byte frame to a
+  16-byte multiple and `TaskCtx` to a single `sp` field at offset 0.
 - **Supervisor-timer preemption (`preempt.rs`).** A set-once tick
   callback (`set_timer_callback`), the `sie.STIE` enable and the
   supervisor-timer `scause` decode, `interval_for_hz` (timebase →
@@ -539,9 +463,9 @@ only the CSR/assembly operations to the freestanding riscv64 target.
   `set_timer`, which acknowledges `sip.STIP`). The kernel-side run-queue
   mutation stays in `kernel/sched::Scheduler::on_timer_tick`; this module
   only wires the riscv64 timer to it. The
-  `tests/integration/timer_preempt_qemu_riscv64` QEMU vertical proves the
-  path end-to-end: it arms the timer at 100 Hz and confirms the callback
-  is driven repeatedly before reporting PASS.
+  timer vertical (`tests/integration/timer_vertical`, here and on aarch64)
+  proves the path end-to-end: it arms the one-shot to the HAL's quantum and
+  confirms each fire's callback re-arms the next before reporting PASS.
 - **`ecall` syscall entry (`syscall_entry.rs`).** riscv64 has no
   dedicated syscall instruction pair; a U-mode `ecall` raises a
   synchronous exception the trap handler routes here. `pack_raw_args`
@@ -556,30 +480,13 @@ only the CSR/assembly operations to the freestanding riscv64 target.
 
 ## Memory-isolation QEMU vertical
 
-`tests/integration/memory_isolation_qemu_riscv64` is the riscv64
-analogue of the x86_64 `tests/integration/memory_isolation` vertical and
-the Stage-3 "memory-isolation test passes" deliverable (`AGENTS.md` §4).
-It links only the arch port and supplies its own `kernel_main`:
-
-1. Builds a **victim** and an **attacker** `paging::AddressSpace`, each
-   identity-mapping the low 4 GiB (the board MMIO plus the RAM base at
-   `0x8000_0000`). The victim additionally maps a 4 KiB secret frame at a
-   virtual address (64 GiB) far above that window; the attacker does not.
-2. Switches `satp` to the victim and reads the secret VA, confirming the
-   mapping is genuine.
-3. Installs an `on_fault` handler through
-   `tairix_arch_api::fault::set_fault_handler`,
-   calls `trap::init_traps`, switches `satp` to the attacker, and reads
-   the same VA.
-4. The MMU raises a **load page fault** (`scause` 13); the trap vector
-   routes it to `on_fault`, which asserts the cause is a load page fault,
-   `stval` equals the secret VA, and the victim's frame is still intact
-   at its physical address — then writes the `SiFive` Test PASS finisher.
-
-A regression that fails to isolate the address never faults and trips a
-per-site failure finisher instead (`AGENTS.md` §5.4.5 — fail closed).
-The test is enrolled in `tools/xtask/src/commands/qemu_tests.rs` (single
-CPU, 60 s budget).
+The memory-isolation vertical (`tests/integration/isolation_vertical`) runs
+here as `memory_isolation_qemu_riscv64`, the Stage-3 "memory-isolation test
+passes" deliverable. It links only the port. A victim and an attacker Sv39
+root each carry the kernel's identity window; the victim alone maps a frame at
+64 GiB. The victim's root reads the frame back, and the attacker's read of the
+same address must raise a load page fault (`scause` 13) at that address, the
+victim's frame still intact; a read that returns fails the run.
 
 ## Cross-CPU TLB-shootdown HAL slice
 
@@ -642,53 +549,23 @@ The per-stack size (`SECONDARY_STACK_BYTES`, 16 KiB) stays a fixed
 verticals register a `SecondaryStackPool<2>`; the single-hart
 `timer_preempt_qemu_riscv64` registers a `PreemptStorage<1>`.
 
-## CC2 `abi-sys` `ecall` round-trip QEMU vertical
+## CC2 `abi-sys` `ecall` round-trip
 
-`tests/integration/abi_sys_syscall_qemu_riscv64` is the riscv64 half of
-the `plans/CCOMPAT.md` stage CC2 per-native-target round-trip for the
-C-callable syscall stub runtime (`lib/abi-sys`). Where x86_64 can drive
-the stub straight from ring 0 (its `syscall` traps identically from any
-privilege level), a riscv64 `ecall` only reaches the kernel's U-mode
-syscall path when raised from U-mode (`is_ecall_from_user` matches only
-`SCAUSE_ECALL_FROM_U`). The test therefore stands up a minimal U-mode
-context with the Stage-3 Sv39 primitives:
-
-1. Identity-maps the low 4 GiB (kernel code/stack, trap vector, MMIO) as
-   S-mode-only.
-2. Aliases the `tairix_sys_cap_query` stub page at a high user VA with the
-   `U` bit set (`flags::USER | READ | EXEC`) and maps a small user stack
-   (`USER | READ | WRITE`). The stub is a self-contained leaf, so a
-   single-page code alias is sufficient; the identity pages carry no `U`
-   bit, so U-mode can reach only the aliased stub and its stack.
-3. Installs the syscall dispatch callback (`syscall_entry::set_dispatch_callback`),
-   points `stvec` at the trap vector (`trap::init_traps`, which also
-   clears `sstatus.SUM`), and `sret`s to U-mode at the aliased stub entry
-   with the capability id in `a0`.
-
-The stub's `ecall` raises an environment-call-from-U exception into the
-S-mode trap vector, which marshals `a7`/`a0`–`a5` and calls the
-callback; the callback asserts the dispatched `(number, args)` are
-exactly what `tairix_sys_cap_query` should have placed in the registers
-before writing the `SiFive` Test PASS finisher. Any mismatch (or the
-`ecall` resuming in U-mode at all) trips a distinct failure finisher
-(`AGENTS.md` §5.4.5). Enrolled in `tools/xtask/src/commands/qemu_tests.rs`
-(single CPU, 60 s budget); it runs under `cargo xtask test --qemu`, not
-the host-only `cargo xtask ci` gate.
+A riscv64 `ecall` reaches the kernel's syscall path only when raised from
+U-mode (`is_ecall_from_user` matches only `SCAUSE_ECALL_FROM_U`). The C-ABI
+vertical (`tests/integration/c_abi_vertical`) raises it there through the
+production spawn: its C program's `tairix_sys_cap_query` stub traps from
+U-mode, and the vertical's watch requires exactly the argument the stub
+placed in `a0`, with `a1`–`a5` zero. The syscall-register vertical requires
+every register but `a0` back whole across the trap.
 
 ## Boot-state publication
 
-`riscv64_boot::publish` exposes the boot-state a driver-bring-up
-observer needs as set-once slots, the riscv64 analogue of the
-`tairix-kernel` bin crate's `arch_wrapper` slots on x86_64. They are a
-test-only affordance, so they live in the test-side `riscv64_boot`
-wrapper crate (not in the production `boot_riscv64` pipeline, which
-never carries a test-observer side channel, and not in the HAL-only arch
-port, which must not name `kernel/mem` — `AGENTS.md` §17.2 / §5.4.5):
-
-- `publish_dtb` / `published_dtb` — the flattened-device-tree pointer
-  (`a1`), so a vertical can walk the `virtio_mmio` slots, the PLIC base,
-  and each device's `interrupts` cell when it builds the MMIO transport
-  and the external-IRQ path.
+A QEMU vertical that drives a device after the production boot reads the
+board through the boot chassis: `tairix_itest_boot_chassis::boot_tree` is
+the device tree the boot read, from the record the boot keeps for its own
+late bring-up, so a vertical walks the `virtio_mmio` slots and each
+device's `interrupts` cell from the same tree the kernel discovered.
 
 No memory map is published: a vertical's DMA draws on the kernel's own
 frame allocator (`installed_spawn_services().frames()`), never on a second
@@ -701,9 +578,9 @@ hart's IMSIC file) where it has one, else the single-context S-mode PLIC —
 sizes and publishes the kernel-core `IrqTable` to its sources and the
 message lines the boot planned (`irq::routing`), installs the S-mode
 external-interrupt dispatch, and enables `sie.SEIE` in its `Irq` phase
-(leaving `sstatus.SIE` to the task the scheduler runs). `riscv64_boot`
-re-exports the kernel accessors (`published_irq_table` / `controller`) so
-a vertical binds its device source into that one published path rather
+(leaving `sstatus.SIE` to the task the scheduler runs). A vertical binds
+its device source into that one published path
+(`tairix_kernel::riscv64::irq::{published_irq_table, controller}`) rather
 than standing up a second controller and table: the trap dispatch is
 set-once per boot and the controller one per boot.
 
@@ -715,36 +592,34 @@ pipeline and, on `AuditEvent::BootCompleted`, drives a real virtio-blk
 device over the `virt` board's virtio-mmio bus end-to-end. The
 device-agnostic lifecycle and the per-device tails are shared with the
 x86_64 verticals through the `tests/integration/virtio_qemu_support`
-crate (`AGENTS.md` §2.2); only the arch-specific bring-up differs
-(`imp_mmio` vs. `imp_pci`). The riscv64 network path is exercised by the
+crate; only the bring-up differs (its `mmio` module, not `pci`). The riscv64 network path is exercised by the
 **two-process** production-boot `netstack_autoload_qemu_riscv64` vertical
 (`plans/NETWORK.md` N4e-riscv64), not a single-process engine test.
 
-The riscv64 bring-up (`imp_mmio`):
+The riscv64 bring-up (the harness's `mmio` module over its riscv64 board):
 
-1. Reads `published_dtb` (see *Boot-state publication*).
+1. Reads the tree the boot read (`tairix_itest_boot_chassis::boot_tree`).
 2. Builds the `virt`-board virtio-MMIO bus via the public
    `tairix_drv_bus_mmio::virtio_mmio_bus_from_dtb` constructor (the MMIO
    analogue of `tairix_pci::mechanism_one`; the concrete bus
    type stays crate-private behind `impl VirtioMmioBus`, §8) and
    provisions an `MmioTransport` through the `CAP_MMIO_MAP`-gated
    `KernelMmioMapper` (`kernel/virtio::provision_virtio_mmio`).
-3. Walks the DTB for the device's `interrupts` source, binds it into the
-   kernel `IrqTable` the boot pipeline published, and `arm`s the source
-   through the published `PlicIrqController`. The production S-mode trap
+3. Binds the device's `interrupts` source on the kernel `IrqTable` the
+   boot pipeline published, through the kernel's `floor_irq::LineHost`,
+   which arms it at the published controller. The production S-mode trap
    dispatch (PLIC claim → `IrqTable::fire` → complete → wake) and
    `sie.SEIE` are already installed by the boot pipeline, so the vertical
    installs no dispatch of its own and calls no `init_traps`.
-4. Mints a `KernelVirtioHost` over a DMA pool drawing on the kernel's own
-   frame allocator and runs the
-   shared `drive_driver_lifecycle` (`load → reload → device round-trip →
-   unload`).
+4. Draws its DMA from the kernel's own frame allocator through the
+   production direct map and runs the shared lifecycle (load → reload →
+   device round-trip → unload).
 
-The completion park is a race-free `wfi`: the waiter unmasks the PLIC
-source, clears `sstatus.SIE`, re-checks the line's ready flag, parks on
-`wfi` only if still not ready, then restores `SIE`. Clearing `SIE` holds
-a completion that lands in the check/`wfi` window *pending* (not taken)
-so `wfi` observes it — no lost wake-up, no bounding timer. The
+The completion park is the kernel's `IrqParkWaiter`. In the boot context,
+where the scheduler cannot park the caller, it is a masked check-then-wait
+(`tairix_sync::irq::wait_unless`): a completion landing between the check
+and the halt ends the halt instead of being slept through, so no wake-up
+is lost and no bounding timer is needed. The
 device-level virtio-MMIO `InterruptACK` is the loaded driver's job (its
 transport acknowledges the source as it drains the used ring), so a
 level-high virtio-mmio source deasserts before the waiter re-arms it —
@@ -761,13 +636,12 @@ riscv64 (MMIO) verticals reuse the same code; it depends on no
 `tests/integration/input_virtio_mmio_qemu_riscv64` is the `input`-class
 sibling of the blk/net MMIO verticals — the riscv64 analogue of the
 aarch64 `input_virtio_mmio_qemu_aarch64` vertical and the MMIO analogue
-of the x86_64 PS/2 vertical. It reuses the exact `imp_mmio` bring-up
-above, then instead of a storage or network round-trip it loads the
-signed virtio-input `.rxe` and decodes a real injected key. The
-device-id (`18`, virtio-input) and the spawner registering the loaded image
-through `tairix_drv_input_virtio_input::register` are the only per-vertical
-specifics; the `virtio_input_keypress` key-decode tail is the same shared
-`virtio_qemu_support` code the aarch64 vertical runs (`AGENTS.md` §2.2).
+of the x86_64 PS/2 vertical. It reuses the bring-up above, then instead of
+a storage or network round-trip it loads the signed virtio-input `.rxe`
+and decodes a real injected key. Its vertical (`KEYPRESS`: the device id
+`18`, the driver entry `tairix_drv_input_virtio_input::register`, and the
+key-decode tail) is the same shared `virtio_qemu_support` vertical the
+aarch64 kernel runs.
 
 "Use" is a **real injected key**, the device-side analogue of the PS/2
 vertical's `0xD2` output-buffer injection. A `no_std`, non-interactive
@@ -777,8 +651,8 @@ attaches a `virtio-keyboard-device` (`Spec::with_virtio_keyboard`),
 drains the serial console on a background thread, and — once the guest
 logs its event-queue-armed readiness marker — sends `sendkey` through a
 QEMU monitor on a private unix socket. The injected key raises the
-device's PLIC source, the guest's S-mode trap path wakes, and the driver
-decodes the press and — after reload — the matching release. The runner
+device's PLIC source, the guest's S-mode trap path wakes, and the
+reloaded driver decodes the press and then the matching release. The runner
 monitor-injection path is architecture-neutral; only the riscv64 argv
 builder's `virtio-keyboard-device` attach is new here.
 
@@ -1068,8 +942,8 @@ in one place (§2.2); the SBI `set_timer` re-arm and the `sie.STIE` enable
 stay in `preempt` (§2.4). On the host build the handle forwards to the
 same static, so the `passes_timer_conformance` host test runs
 `timer::conformance::run_all` over a real `TimerHal`. The
-`timer_preempt_qemu_riscv64` vertical installs its tick callback through
-`TimerHal` and stays green through the HAL.
+timer vertical installs its tick callback through `TimerHal` and re-arms
+through it.
 
 ## Context switch (`ContextSwitch`)
 
@@ -1077,7 +951,8 @@ The riscv64 port implements the Arch HAL `ContextSwitch` slice
 (`AGENTS.md` §17.2 / `plans/WIRING.md` Stage W5) in
 `kernel/arch/riscv64::context_hal` (struct `ContextSwitchHal`) over the
 bare-metal task-switch primitive in `kernel/arch/riscv64::context`
-(`TaskCtx { sp }` + `context.s`'s `ra`/`s0`–`s11`/`a0` save/restore).
+(`TaskCtx { sp }` + `context.s`'s save and restore of the callee-saved
+registers, `a0` and `sstatus.SIE`).
 `ContextSwitchHal::prepare` seeds a never-run task's first frame and
 `switch` performs the S-mode switch. The neutral `TaskContext` and the
 port's `TaskCtx` are both a single `#[repr(C)]` `u64`, so the handle
@@ -1085,8 +960,9 @@ reinterprets the pointer and forwards to `context` (a const-assert pins
 the layout equality); the switch invoke lives in one place (§2.2). The
 `prepare` contract is host-tested via `context::conformance::run_all`
 (`passes_context_switch_conformance`); the switch itself is proven on the
-bare-metal target by `sched_drive_qemu_riscv64`, so it carries no host
-check (§2.1 — no fake primitive).
+bare-metal target by the kernel-thread switch vertical
+(`tests/integration/sched_vertical`), so it carries no host check (§2.1 —
+no fake primitive).
 
 ## MMU / page-table (`AddressSpace`)
 
@@ -1106,9 +982,9 @@ physical address a parent entry holds — the whole `map_page` path is
 host-runnable:
 `passes_mmu_conformance` drives `mmu::conformance::run_all` over a real
 `AddressSpace`, and a companion host test asserts the flag translation and
-the resulting leaf bits. The `satp` write itself is proven by
-`memory_isolation_qemu_riscv64`, which now builds its victim/attacker
-spaces through this trait.
+the resulting leaf bits. The `satp` write itself is proven by the
+memory-isolation vertical (`tests/integration/isolation_vertical`), which
+builds its victim and attacker roots through this trait.
 
 A user leaf is refused outright in any kernel root slot
 (`is_kernel_slot` — the direct physical map and the remap window above
@@ -1247,28 +1123,22 @@ exactly the installed run — see the cross-CPU shootdown section.
 
 ### Proving the overrun fault-form
 
-`stack_overrun_qemu_riscv64` (the sibling of
-`stack_overrun_qemu_{aarch64,x86_64}`) proves the production fault-form: an
-overrunning kthread takes a **synchronous store page fault while running**
-under the live scheduler, not the deferred next-reschedule poison-canary
-detection a heap-backed `tairix_kernel_core::kthread::BoxStack` falls back
-to.
+`stack_overrun_qemu_riscv64`, the riscv64 shell of
+`tests/integration/stack_overrun_vertical`, proves the production
+fault-form over the production boot: an overrunning kthread takes a
+**synchronous store page fault while running** under the live scheduler,
+not the deferred next-reschedule poison-canary detection a heap-backed
+`tairix_kernel_core::kthread::BoxStack` falls back to.
 
-It reserves the kernel remap window, builds an Sv39 `AddressSpace`
-identity-mapping the low 4 GiB (which installs the window's shared slots),
-installs the S-mode trap vector + a `fault` handler, turns paging on,
-installs the window-backed stack tier, and draws one stack from it through
-the production `kstack::alloc_kernel_stack` — checking the run came from the
-window (a `BoxStack` fallback would have handed back heap memory) and that
-its usable run is writable. It then builds the live
-`tairix-kernel-sched-eevdf` `Scheduler` over `RiscvArch` and admits a kthread
-on that stack via `kernel_core::spawn_kthread_with_stack` — the production
-runtime path, not a bare call. The body overruns by writing the highest byte
-of its guard slot (the first byte a contiguous downward overrun crosses);
-because that slot is unmapped the access raises a synchronous store page
-fault (`scause` 15) *while the kthread runs* — the trap is taken on the
-still-healthy usable stack above the guard, so the S-mode trap vector does
-not nest-fault. The handler confirms the cause and that `stval` lies in the
-guard slot, and writes the `SiFive` Test PASS finisher. A slot left mapped
-lets the body return cleanly; the cooperative `step` loop then drains the
-task and the test reports FAILURE explicitly rather than passing.
+The boot reserves the remap window and installs the stack tier; on
+`BootCompleted` the vertical draws a stack through the production
+`kstack::alloc_kernel_stack`, requires its guard slot and last usable byte
+inside the window the boot reserved and its usable run writable, and admits
+a kthread on it via `kernel_core::spawn_kthread_with_stack` under its own
+eevdf scheduler, timed from the tree the boot read. The body writes the
+highest byte of its guard slot; because the slot is unmapped the access
+raises a synchronous store page fault (`scause` 15) *while the kthread
+runs*, taken on the still-healthy usable stack above the guard. The fault
+handler, claimed before the boot, passes only when `stval` is exactly that
+byte and the stack pointer is on the kthread's usable run. A slot left
+mapped lets the body return, and the run fails at that step explicitly.

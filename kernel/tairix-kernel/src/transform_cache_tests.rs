@@ -38,10 +38,13 @@ impl FreeMemorySource for TestSource {
 
 /// A gauge plus its adjustable source, starting with `free` bytes free.
 fn pressured(free: usize) -> (&'static TestSource, &'static MemoryPressure) {
-    let source: &'static TestSource = Box::leak(Box::new(TestSource {
+    let source: &'static TestSource = tairix_kernel_core::forever(Box::new(TestSource {
         free: AtomicUsize::new(free),
     }));
-    (source, Box::leak(Box::new(MemoryPressure::over(source))))
+    (
+        source,
+        tairix_kernel_core::forever(Box::new(MemoryPressure::over(source))),
+    )
 }
 
 /// A gauge pinned at plentiful free memory: normal pressure.
@@ -71,7 +74,7 @@ fn owner() -> ReclaimOwner {
 
 /// A leaked capturing sink for the cache's audit records.
 fn sink() -> &'static tairix_kernel_core::test_sink::TestSink {
-    Box::leak(Box::new(tairix_kernel_core::test_sink::TestSink::new()))
+    tairix_kernel_core::forever(Box::new(tairix_kernel_core::test_sink::TestSink::new()))
 }
 
 fn cache() -> TransformClusterCache {
@@ -720,7 +723,7 @@ fn both_cache_layers_share_one_gauge_and_drain_before_the_ramzip_handoff() {
 /// (`cache.transform off`), its own instance so it never touches the
 /// process-global control other tests rely on.
 fn transform_disabled_control() -> &'static CacheControl {
-    let control: &'static CacheControl = Box::leak(Box::new(CacheControl::new()));
+    let control: &'static CacheControl = tairix_kernel_core::forever(Box::new(CacheControl::new()));
     control.set(CacheClass::Transform, tairix_kernel_core::CacheMode::Off);
     control
 }
@@ -736,7 +739,7 @@ fn a_disabled_transform_cache_admits_nothing() {
 
 #[test]
 fn flipping_the_transform_switch_off_purges_the_held_clusters() {
-    let control: &'static CacheControl = Box::leak(Box::new(CacheControl::new()));
+    let control: &'static CacheControl = tairix_kernel_core::forever(Box::new(CacheControl::new()));
     let mut cache = cache().with_cache_control(control);
     cache.put(10, 3, &payload(0xAB));
     assert_eq!(

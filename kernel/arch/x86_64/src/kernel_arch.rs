@@ -481,7 +481,7 @@ impl SchedulerArch for X86_64Arch {
             lapic.send_ipi(
                 target_apic_id,
                 crate::apic::DeliveryMode::Fixed,
-                crate::preempt::TIMER_VECTOR,
+                crate::preempt::RESCHEDULE_VECTOR,
             );
         }
 
@@ -866,8 +866,7 @@ mod tests {
     /// no INIT-SIPI-SIPI hardware, so the vertical asserts the observable
     /// half — starting an unstartable id fails closed and never panics.
     /// The real handshake is proven by the multi-core QEMU verticals
-    /// (`scheduler_stress_qemu`, `ipi_smp_qemu_x86_64`,
-    /// `cross_cpu_tlb_shootdown_qemu_x86_64`).
+    /// (`scheduler_stress_qemu`, `cross_cpu_tlb_shootdown_qemu_x86_64`).
     #[test]
     fn passes_secondary_bringup_conformance() {
         static S: X86_64ArchStorage<2> = X86_64ArchStorage::new();

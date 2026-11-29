@@ -1,216 +1,121 @@
-//! Stage 4 QEMU integration test: boot the production `tairix-kernel`
-//! pipeline to `AuditEvent::BootCompleted`, load the signed PS/2 input
-//! driver through `tairix_drvhost::Host`, then drive a real
-//! `tairix_drv_input_ps2::Ps2Keyboard` over the emulated i8042
-//! controller through `load -> use -> unload -> reload`, and signal
-//! QEMU success.
-//!
-//! The boot pipeline reuse pattern mirrors `tests/integration/
-//! drvhost_qemu/src/main.rs`: the audit sink is the integration test's
-//! hook point, the rest of the kernel is production code.
-//!
-//! "Use the device" is **interrupt-driven**, not polled: the test binds
-//! the keyboard line (ISA IRQ-1 → GSI 1), activated through the published
-//! composite controller as `irq_bind` activates one, in the production
-//! `tairix_kernel_irq::IrqTable`, enables the i8042's keyboard-interrupt
-//! config bit, masks the legacy 8259 PIC, and unmasks GSI 1 through the
-//! published `IoApicController`. It then makes a keypress deterministic
-//! without physical hardware via the controller's `0xD2` ("write
-//! keyboard output buffer") command — writing `0xD2` to the command
-//! port and a scancode to the data port presents the byte on the output
-//! buffer exactly as if the keyboard had produced it, which asserts the
-//! IRQ-1 line. After `sti`, the test waits on `IrqTable::try_wait_step`
-//! until the real IO-APIC → LAPIC → IDT → dispatcher → `IrqTable::fire`
-//! round-trip reports `WaitStep::Ready`, then drains the byte through
-//! the driver's `poll` and decodes it into an `InputEvent`. The driver
-//! itself only ever *reads* the controller; the interrupt merely tells
-//! the test *when* a byte is waiting. The injection, mask, and drain
-//! paths all use the same `PortIo8` backend the driver reads through, so
-//! the whole round trip exercises real port I/O and the real external-
-//! IRQ trap glue (the same path `tests/integration/irq_qemu_x86_64`
-//! validates against the PIT).
-//!
-//! On the host (non-`x86_64-tairix-none`) target the bin is a no-op so
-//! that `cargo build --workspace` does not require the
-//! `x86_64-tairix-none` toolchain at every check.
+//! Stage 4 QEMU integration test: once the production boot completes, the
+//! signed PS/2 input driver loads through the production load gate and a real
+//! `tairix_drv_input_ps2::Ps2Keyboard` decodes interrupt-driven keystrokes
+//! from the emulated i8042 across a reload.
 
 #![cfg_attr(itest_x86_64, no_std)]
 #![cfg_attr(itest_x86_64, no_main)]
 #![deny(missing_docs)]
 
 #[cfg(itest_x86_64)]
-mod fixture {
-    //! Pull in the build-time generated PS/2 driver fixture.
-    include!(concat!(env!("OUT_DIR"), "/ps2_fixture.rs"));
-}
-
-// --- Freestanding test bin (`x86_64-tairix-none`) -----------------
-
-#[cfg(itest_x86_64)]
 mod kernel {
-    extern crate alloc;
-
-    use core::panic::PanicInfo;
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    use alloc::vec::Vec;
     use tairix_abi::driver::input::{Input, InputEvent, InputEventKind};
-    use tairix_abi::{CapabilityId, DriverHandle, Errno, IrqHandle, PortIo8};
+    use tairix_abi::{CapabilityId, IrqHandle, PortIo8};
+    use tairix_arch_api::cpucycles::CpuCycles;
+    use tairix_arch_x86_64::cpufeatures::CpuCycleCounter;
     use tairix_arch_x86_64::irq as arch_irq;
     use tairix_arch_x86_64::pio::{x86_port_io8, X86PortIo8};
-    use tairix_arch_x86_64::qemu_exit;
     use tairix_caps::CapabilitySet;
-    use tairix_crypto::Ed25519PublicKey;
     use tairix_drv_input_ps2::Ps2Keyboard;
-    use tairix_drvhost::{
-        DriverSpawner, Host, HostConfig, ImageSource, SpawnContext, SpawnRegisterError,
-    };
-    use tairix_kernel::kalloc::{Arena, HEAP_BYTES};
+    use tairix_itest_boot_chassis::{Level, Stream, Verdict, Witness};
+    use tairix_itest_driver_gate::{Checks, FixedSpawner, Gate, Loaded, SignedImage};
+    use tairix_itest_port_kernel::{Interrupts, SERIAL_SINK};
     use tairix_kernel::x86_64::arch_wrapper::published_irq_table;
     use tairix_kernel::x86_64::ioapic_controller::published_typed;
     use tairix_kernel::x86_64::msi::published_composite;
-    use tairix_kernel::{
-        boot, handle_panic_via_kernel_core, FreeListAllocator, SerialSink, SERIAL_SINK,
-    };
+    use tairix_kernel_core::AuditEvent;
     use tairix_kernel_irq::{IrqController, WaitStep};
     use tairix_kernel_sec::ProcessId;
-    use tairix_log::{Event, EventId, Sink};
+    use tairix_log::Event;
+    use tairix_sync::irq::InterruptControl;
 
-    use crate::fixture::{PS2_IMAGE, SYSCALL_TABLE_HASH, TRUSTED_SIGNER_PUBKEY};
+    use fixture::{PS2_IMAGE, SYSCALL_TABLE_HASH, TRUSTED_SIGNER_PUBKEY};
 
-    /// The global allocator's arena.
-    static HEAP: Arena<HEAP_BYTES> = Arena::ZERO;
+    mod fixture {
+        //! The build's signed PS/2 driver image, its signer's key and its syscall-table hash.
+        include!(concat!(env!("OUT_DIR"), "/ps2_fixture.rs"));
+    }
 
-    /// Global allocator backed by [`HEAP`]. The pointer to `HEAP`
-    /// outlives the binary, and the allocator is the only consumer
-    /// (deterministic OOM via `FreeListAllocator`).
-    #[global_allocator]
-    static ALLOCATOR: FreeListAllocator =
-        unsafe { FreeListAllocator::new(HEAP.as_mut_ptr(), HEAP_BYTES) };
-
-    /// `EventId(4004)` — `AuditEvent::BootCompleted`. Pinned by the
-    /// `event_ids_are_unique` test in `kernel/core/src/audit.rs`.
-    const BOOT_COMPLETED_EVENT_ID: EventId = EventId(4004);
-
-    /// Latch so the exercise runs exactly once.
-    static PS2_RAN: AtomicBool = AtomicBool::new(false);
-
-    // ---- i8042 controller constants ----
-
-    /// Status (read) / command (write) register.
+    /// i8042 status (read) and command (write) register.
     const STATUS_PORT: u16 = 0x64;
-    /// Data register.
+    /// i8042 data register.
     const DATA_PORT: u16 = 0x60;
     /// Status bit: the output buffer holds a byte for the host.
     const STATUS_OUTPUT_FULL: u8 = 1 << 0;
-    /// Status bit: the input buffer still holds a byte for the
-    /// controller (a fresh command/data write must wait for it to
-    /// clear).
+    /// Status bit: the input buffer still holds a byte for the controller.
     const STATUS_INPUT_FULL: u8 = 1 << 1;
-    /// Controller command: the next data-port byte is placed into the
-    /// keyboard output buffer as though the keyboard had sent it.
+    /// Command: the next data byte enters the keyboard output buffer as if the keyboard sent it.
     const CMD_WRITE_OUTPUT_BUFFER: u8 = 0xD2;
-    /// Scancode-set-1 make code for the `A` key.
-    const SCANCODE_A_MAKE: u8 = 0x1E;
-    /// Scancode-set-1 break code for the `A` key (make | release bit).
-    const SCANCODE_A_BREAK: u8 = 0x9E;
-    /// Iteration ceiling for every controller busy-wait, so a wedged
-    /// controller can never make the test spin; the
-    /// QEMU wall-clock budget is the backstop if a bound is ever hit.
-    const SPIN_BUDGET: u32 = 1_000_000;
-    /// Controller command: copy the next data-port byte into the
-    /// controller's command/config byte.
+    /// Command: the next data byte becomes the config byte.
     const CMD_WRITE_CONFIG: u8 = 0x60;
-    /// Controller command: present the current command/config byte on
-    /// the output buffer for the host to read.
+    /// Command: present the config byte on the output buffer.
     const CMD_READ_CONFIG: u8 = 0x20;
-    /// Config-byte bit 0: assert IRQ-1 whenever the keyboard output
-    /// buffer fills. The test sets it so the injected scancode raises a
-    /// real interrupt; every other config bit (notably bit 6, scancode-
-    /// set translation, which the driver relies on) is preserved by the
-    /// read-modify-write in [`enable_keyboard_interrupts`].
+    /// Config bit: assert IRQ-1 whenever the keyboard output buffer fills.
     const CONFIG_KEYBOARD_INTERRUPT: u8 = 1 << 0;
-
-    // ---- External-IRQ wiring ----
-
-    /// GSI the keyboard delivers on. QEMU's q35/PIIX firmware leaves the
-    /// legacy ISA IRQ-1 (i8042 keyboard) identity-mapped to GSI 1 — only
-    /// the timer (IRQ-0) carries an MADT `InterruptSourceOverride`
-    /// (`source = 0 → gsi = 2`). The boot pipeline programs every
-    /// IO-APIC pin masked with a vector from the `0x30..=0xFE` range, so
-    /// GSI 1 is left bound to a vector and `masked = true`.
+    /// Scancode-set-1 make code for `A`.
+    const SCANCODE_A_MAKE: u8 = 0x1E;
+    /// Scancode-set-1 break code for `A`.
+    const SCANCODE_A_BREAK: u8 = 0x9E;
+    /// Iteration ceiling for each controller busy-wait, so a wedged controller fails, not spins.
+    const SPIN_BUDGET: u32 = 1_000_000;
+    /// The GSI the keyboard's ISA IRQ-1 is identity-mapped to.
     const KEYBOARD_GSI: u32 = 1;
-    /// Synthesised owner for the keyboard IRQ binding. No real task runs
-    /// in this test; the bind only needs an opaque owner identity.
+    /// The binding's opaque owner: no task runs here.
     const IRQ_OWNER: ProcessId = ProcessId(0);
-    /// Polling deadline for the [`WaitStep`] loop, in nanoseconds against
-    /// the synthetic 1 GHz [`rdtsc_ns`] clock. One second is three orders
-    /// of magnitude longer than the sub-millisecond IRQ latency, so a
-    /// healthy run never observes `WaitStep::TimedOut`; the deadline only
-    /// exists so a wedged line fails loud instead of hanging.
-    const WAIT_DEADLINE_NS: u64 = 1_000_000_000;
-    /// Master-PIC command/data port pair used to mask the legacy 8259s.
-    const PIC_MASTER_DATA: u16 = 0x21;
-    /// Slave-PIC data port.
-    const PIC_SLAVE_DATA: u16 = 0xA1;
-    /// "All lines masked" OCW1 image written to both PIC data ports.
-    const PIC_MASK_ALL: u8 = 0xFF;
+    /// The wait's bound in cycle-counter ticks, so a wedged line fails rather than hangs.
+    const WAIT_BUDGET_CYCLES: u64 = 1_000_000_000;
 
-    // ---- Mock fixtures (no_std) ----
-
-    /// Always returns the baked-in [`PS2_IMAGE`] regardless of path.
-    struct BakedSource;
-
-    impl ImageSource for BakedSource {
-        fn read(&self, _path: &str, buf: &mut Vec<u8>) -> Result<(), Errno> {
-            buf.extend_from_slice(PS2_IMAGE);
-            Ok(())
+    tairix_itest_finisher::failure_table! {
+        /// Where the PS/2 exercise failed.
+        pub enum Step {
+            /// The trust anchor did not parse.
+            TrustAnchor = 1 => "the signer's public key did not parse",
+            /// The load was refused.
+            Load = 2 => "the host refused to load the signed PS/2 driver",
+            /// The load left other than the one driver it loaded.
+            Loaded = 3 => "the host did not hold exactly the loaded driver",
+            /// The keyboard line could not be armed.
+            IrqSetup = 4 => "the keyboard IRQ could not be bound and armed",
+            /// The press did not decode.
+            Press = 5 => "the injected key press did not arrive by interrupt and decode",
+            /// The reload was refused.
+            Reload = 6 => "the host refused to reload the driver",
+            /// The reload kept its handle or changed the count.
+            Reloaded = 7 => "the reload kept the old handle or changed the driver count",
+            /// The release did not decode.
+            Release = 8 => "the injected key release did not arrive by interrupt and decode",
+            /// The unload failed or left a driver.
+            Unload = 9 => "the unload failed or left a driver loaded",
         }
     }
 
-    /// Spawner that registers every manifest in-process through the real
-    /// PS/2 driver entry point, so the host's load path runs the
-    /// production `tairix_drv_input_ps2::register` capability gate.
-    struct ResolvePs2;
-    impl DriverSpawner for ResolvePs2 {
-        fn spawn_and_register(
-            &self,
-            ctx: &SpawnContext<'_>,
-        ) -> Result<DriverHandle, SpawnRegisterError> {
-            tairix_drv_input_ps2::register(ctx.host).map_err(SpawnRegisterError::Register)
-        }
+    /// What each lifecycle check reports as.
+    const CHECKS: Checks<Step> = Checks {
+        load: Step::Load,
+        loaded: Step::Loaded,
+        reload: Step::Reload,
+        reloaded: Step::Reloaded,
+        unload: Step::Unload,
+    };
+
+    /// Spin, within [`SPIN_BUDGET`] reads, until the status register satisfies `ready`.
+    fn wait_status(io: X86PortIo8, ready: impl Fn(u8) -> bool) -> bool {
+        (0..SPIN_BUDGET).any(|_| ready(io.read8(STATUS_PORT)))
     }
 
-    /// Spin until the controller's input buffer is empty (ready to
-    /// accept a command/data byte). Returns `false` if the bound is
-    /// exhausted first.
+    /// Spin until the input buffer is empty; `false` if the budget runs out first.
     fn wait_input_clear(io: X86PortIo8) -> bool {
-        let mut budget = SPIN_BUDGET;
-        while budget > 0 {
-            if io.read8(STATUS_PORT) & STATUS_INPUT_FULL == 0 {
-                return true;
-            }
-            budget -= 1;
-        }
-        false
+        wait_status(io, |status| status & STATUS_INPUT_FULL == 0)
     }
 
-    /// Spin until the controller's output buffer holds a byte. Returns
-    /// `false` if the bound is exhausted first.
+    /// Spin until the output buffer holds a byte; `false` if the budget runs out first.
     fn wait_output_full(io: X86PortIo8) -> bool {
-        let mut budget = SPIN_BUDGET;
-        while budget > 0 {
-            if io.read8(STATUS_PORT) & STATUS_OUTPUT_FULL != 0 {
-                return true;
-            }
-            budget -= 1;
-        }
-        false
+        wait_status(io, |status| status & STATUS_OUTPUT_FULL != 0)
     }
 
-    /// Discard any bytes already sitting in the output buffer (firmware
-    /// self-test results, etc.) so the subsequently injected scancode is
-    /// the only event the driver sees.
+    /// Discard whatever the output buffer holds, so the injected scancode is the only byte.
     fn drain_controller(io: X86PortIo8) {
         let mut budget = 64u32;
         while budget > 0 && io.read8(STATUS_PORT) & STATUS_OUTPUT_FULL != 0 {
@@ -219,8 +124,7 @@ mod kernel {
         }
     }
 
-    /// Inject `scancode` into the keyboard output buffer via the `0xD2`
-    /// controller command. Returns `false` if any wait bound is hit.
+    /// Put `scancode` in the keyboard output buffer with `0xD2`; `false` if a wait runs out.
     fn inject_scancode(io: X86PortIo8, scancode: u8) -> bool {
         if !wait_input_clear(io) {
             return false;
@@ -233,16 +137,12 @@ mod kernel {
         wait_output_full(io)
     }
 
-    /// Set the keyboard-interrupt bit in the i8042 command/config byte,
-    /// preserving every other bit (read-modify-write through the `0x20` /
-    /// `0x60` command pair). Without it the controller fills the output
-    /// buffer but never asserts IRQ-1, so the interrupt-driven wait below
-    /// would never wake. Returns `false` if any controller wait bound is
-    /// hit.
+    /// Set the keyboard-interrupt config bit, so a full buffer raises IRQ-1; `false` on a timeout.
     fn enable_keyboard_interrupts(io: X86PortIo8) -> bool {
         if !wait_input_clear(io) {
             return false;
         }
+        // Read-modify-write: the driver relies on bit 6, scancode translation.
         io.write8(STATUS_PORT, CMD_READ_CONFIG);
         if !wait_output_full(io) {
             return false;
@@ -256,114 +156,26 @@ mod kernel {
             return false;
         }
         io.write8(DATA_PORT, config | CONFIG_KEYBOARD_INTERRUPT);
-        // The `0x20` response left the config byte in the output buffer;
-        // drop it (and anything else stale) so the first injected
-        // scancode is the only byte the driver sees.
+        // Drop anything stale the config exchange left.
         drain_controller(io);
         true
     }
 
-    /// Mask every line on the legacy 8259 PIC pair so the keyboard pulse
-    /// only delivers through the IO-APIC (QEMU leaves the PIC in its
-    /// power-on state). Uses the same `PortIo8` backend the driver reads
-    /// through rather than a raw `outb`.
-    fn mask_legacy_pic(io: X86PortIo8) {
-        io.write8(PIC_MASTER_DATA, PIC_MASK_ALL);
-        io.write8(PIC_SLAVE_DATA, PIC_MASK_ALL);
-    }
-
-    /// Enable maskable interrupts on the current CPU.
-    ///
-    /// SAFETY: `Phase::Irq` of the boot pipeline fully populated the IDT
-    /// (every external-vector slot points at the asm trampoline) and
-    /// installed the production external-IRQ dispatcher; the legacy PIC
-    /// is masked and only GSI 1 has been unmasked at the IO-APIC. A
-    /// delivery here is routed through the same Rust dispatcher every
-    /// production interrupt uses. `sti` itself only sets `EFLAGS.IF`.
-    #[inline]
-    unsafe fn sti() {
-        unsafe {
-            core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
-        }
-    }
-
-    /// Disable maskable interrupts on the current CPU.
-    ///
-    /// SAFETY: `cli` only clears `EFLAGS.IF`; a well-defined privileged
-    /// instruction with no other side effects at CPL 0.
-    #[inline]
-    unsafe fn cli() {
-        unsafe {
-            core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
-        }
-    }
-
-    /// Park the CPU until the next interrupt fires.
-    ///
-    /// SAFETY: `hlt` requires CPL 0 and waits for the next unmasked
-    /// interrupt. After the keyboard pulse is armed and `sti` has run the
-    /// line is guaranteed to fire; the `hlt` returns when its ISR exits
-    /// (or when the always-on LAPIC timer ticks), and the deadline bound
-    /// in the wait loop is the backstop.
-    #[inline]
-    unsafe fn hlt() {
-        unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
-        }
-    }
-
-    /// Read the TSC and convert to nanoseconds against a synthetic 1 GHz
-    /// frequency. The `WaitStep` deadline is three orders of magnitude
-    /// longer than the real IRQ latency, so the exact TSC frequency does
-    /// not affect the pass/fail decision (mirrors the `irq_qemu_x86_64`
-    /// vertical, which cannot reach the boot-measured `Calibration` from
-    /// outside `KernelState`).
-    fn rdtsc_ns() -> u64 {
-        // SAFETY: RDTSC at CPL 0 has no architectural side effect beyond
-        // producing the timestamp.
-        unsafe {
-            let lo: u32;
-            let hi: u32;
-            core::arch::asm!(
-                "rdtsc",
-                out("eax") lo,
-                out("edx") hi,
-                options(nomem, nostack, preserves_flags),
-            );
-            (u64::from(hi) << 32) | u64::from(lo)
-        }
-    }
-
-    /// Bind the keyboard line in the production `IrqTable`, mask the
-    /// legacy PIC, and enable the controller's keyboard-interrupt bit.
-    ///
-    /// Returns the minted [`IrqHandle`] on success, or `None` on any
-    /// environment defect (no published table/controller, GSI 1 left
-    /// inactive, bind rejected, or a wedged controller) — the caller
-    /// fails closed.
+    /// Bind and arm the keyboard line; `None` on a missing piece, refusal or wedged controller.
     fn setup_keyboard_irq() -> Option<IrqHandle> {
         let table = published_irq_table()?;
         published_typed()?;
         published_composite()?.activate(KEYBOARD_GSI).ok()?;
         arch_irq::global_routing().vector_for_gsi(KEYBOARD_GSI)?;
-
-        let outcome = table.bind(KEYBOARD_GSI, ProcessId(IRQ_OWNER.0)).ok()?;
-
-        let io = x86_port_io8();
-        mask_legacy_pic(io);
-        if !enable_keyboard_interrupts(io) {
+        let outcome = table.bind(KEYBOARD_GSI, IRQ_OWNER).ok()?;
+        // The boot masked every legacy 8259 line, so the keyboard delivers through the IO-APIC.
+        if !enable_keyboard_interrupts(x86_port_io8()) {
             return None;
         }
         Some(outcome.handle)
     }
 
-    /// Inject one scancode, wait for the keyboard IRQ to drive
-    /// `IrqTable::fire`, then drain and decode the byte through a fresh
-    /// `Ps2Keyboard`, confirming exactly one `Key` event with the
-    /// expected `code`/`value`.
-    ///
-    /// Activation (and `IrqTable::fire`'s mask-before-wake step) leave GSI 1
-    /// masked, so each call re-unmasks it before arming the pulse.
+    /// Inject `scancode`, await its interrupt, and decode it as the one key event `code`, `value`.
     fn await_keypress_and_expect(handle: IrqHandle, scancode: u8, code: u16, value: i32) -> bool {
         let Some(table) = published_irq_table() else {
             return false;
@@ -372,37 +184,32 @@ mod kernel {
             return false;
         };
         let io = x86_port_io8();
-
-        // Clear any stale byte, then unmask the line and arm the pulse.
         drain_controller(io);
+        // Activation, and `IrqTable::fire` after every wake, leave the line masked.
         if controller.unmask(KEYBOARD_GSI).is_err() {
             return false;
         }
         if !inject_scancode(io, scancode) {
             return false;
         }
-
-        // Enable interrupts and wait for the IO-APIC → LAPIC → IDT →
-        // dispatcher → `IrqTable::fire` round-trip to report `Ready`.
-        // SAFETY: see `sti`.
-        unsafe { sti() };
-        let deadline_ns = rdtsc_ns().saturating_add(WAIT_DEADLINE_NS);
-        let ready = loop {
-            match table.try_wait_step(handle, ProcessId(IRQ_OWNER.0), rdtsc_ns(), deadline_ns) {
-                WaitStep::Ready => break true,
-                // SAFETY: see `hlt`.
-                WaitStep::Continue => unsafe { hlt() },
-                WaitStep::TimedOut | WaitStep::NotFound | WaitStep::Quarantined => break false,
-            }
+        let clock = CpuCycleCounter::new();
+        let deadline = clock.cpu_cycles().saturating_add(WAIT_BUDGET_CYCLES);
+        let prior = Interrupts::disable();
+        // SAFETY: every handler the wait's unmask can run is one the boot installed.
+        let step = unsafe {
+            tairix_sync::irq::wait_until::<Interrupts, _>(|| {
+                match table.try_wait_step(handle, IRQ_OWNER, clock.cpu_cycles(), deadline) {
+                    WaitStep::Continue => None,
+                    answer => Some(answer),
+                }
+            })
         };
-        // SAFETY: see `cli`.
-        unsafe { cli() };
-        if !ready {
+        // SAFETY: `prior` is this CPU's own state from the `disable` above.
+        unsafe { Interrupts::restore(prior) };
+        if step != WaitStep::Ready {
             return false;
         }
-
-        // The dispatcher only EOIs and flips the ready flag; the scancode
-        // is still in the output buffer for the driver's polled drain.
+        // The dispatcher only acknowledges the line: the byte waits for the driver's drain.
         let mut keyboard = Ps2Keyboard::new(x86_port_io8());
         let mut events = [InputEvent {
             kind: InputEventKind::Key,
@@ -419,109 +226,66 @@ mod kernel {
         }
     }
 
-    /// Exercise the PS/2 driver end to end on the boot-completion edge.
-    fn drive_ps2() {
-        // Build the host's trust anchor list.
-        let Ok(pubkey) = Ed25519PublicKey::from_bytes(&TRUSTED_SIGNER_PUBKEY) else {
-            qemu_exit::exit_failure();
-        };
-        let trusted = [pubkey];
-
-        // Caller capability set: hold CAP_DRV_LOAD only — the PS/2
-        // driver requests no further capabilities.
+    /// Load the driver, decode a press, reload it, decode the release, and unload it.
+    fn drive_ps2() -> Result<(), Step> {
+        let gate = Gate::new(SignedImage {
+            image: PS2_IMAGE,
+            signer: TRUSTED_SIGNER_PUBKEY,
+            table_hash: SYSCALL_TABLE_HASH,
+        })
+        .ok_or(Step::TrustAnchor)?;
+        // The driver's entry runs its own capability gate.
+        let spawner = FixedSpawner::new(tairix_drv_input_ps2::register);
+        // The driver requests nothing beyond the load capability.
         let mut caller = CapabilitySet::empty();
         caller.insert(CapabilityId::DRV_LOAD);
-
-        let source = BakedSource;
-        let spawner = ResolvePs2;
-        let cfg = HostConfig {
-            trusted_signers: &trusted,
-            syscall_table_hash: SYSCALL_TABLE_HASH,
-            accepted_abi_version: tairix_abi::ABI_VERSION_CURRENT,
-            source: &source,
-            spawner: &spawner,
-            sink: &SerialSink::new(),
-            // The PS/2 driver consumes no virtio transport.
-        };
-        let mut host = Host::new(cfg);
-
-        // load: the signed PS/2 `.rxe` clears the load gate through
-        // the real `tairix_drv_input_ps2::register`.
-        let Ok(h1) = host.load("/d/ps2", &caller) else {
-            qemu_exit::exit_failure();
-        };
-        if host.loaded_count() != 1 || host.snapshot()[0].handle != h1 {
-            qemu_exit::exit_failure();
-        }
-
-        // Bind the keyboard line in the production IrqTable and arm the
-        // controller + PIC so the injected scancode delivers a real IRQ.
-        let Some(irq_handle) = setup_keyboard_irq() else {
-            qemu_exit::exit_failure();
-        };
-
-        // use: inject a key *press* and decode it once the keyboard IRQ
-        // reports `WaitStep::Ready`.
+        let mut driver = Loaded::load(&gate, &spawner, &SERIAL_SINK, &caller, CHECKS)?;
+        let irq_handle = setup_keyboard_irq().ok_or(Step::IrqSetup)?;
         if !await_keypress_and_expect(irq_handle, SCANCODE_A_MAKE, u16::from(SCANCODE_A_MAKE), 1) {
-            qemu_exit::exit_failure();
+            return Err(Step::Press);
         }
-
-        // unload -> reload through the host.
-        let Ok(h2) = host.reload(h1, &caller) else {
-            qemu_exit::exit_failure();
-        };
-        if h2 == h1 || host.loaded_count() != 1 {
-            qemu_exit::exit_failure();
-        }
-
-        // use again after reload: inject the matching *release* and
-        // decode it (same keycode, value 0) on the next keyboard IRQ.
+        driver.reload(&caller)?;
+        // A break code decodes to its make code's key.
         if !await_keypress_and_expect(irq_handle, SCANCODE_A_BREAK, u16::from(SCANCODE_A_MAKE), 0) {
-            qemu_exit::exit_failure();
+            return Err(Step::Release);
         }
-
-        // unload: tear the driver down cleanly.
-        if host.unload(h2).is_err() || host.loaded_count() != 0 {
-            qemu_exit::exit_failure();
-        }
+        driver.unload()
     }
 
-    /// Audit observer sink. Forwards every event to [`SerialSink`] and,
-    /// on observing `BootCompleted`, exercises the PS/2 driver then
-    /// flips QEMU to `exit_success`.
-    struct BootObserverSink;
-    impl Sink for BootObserverSink {
-        fn write_event(&self, event: &Event<'_>) {
-            SerialSink::new().write_event(event);
-            if event.id == BOOT_COMPLETED_EVENT_ID && !PS2_RAN.swap(true, Ordering::SeqCst) {
-                drive_ps2();
-                qemu_exit::exit_success();
+    /// Runs the PS/2 exercise once the boot completes.
+    struct Ps2Run {
+        /// The exercise has run.
+        ran: AtomicBool,
+    }
+
+    impl Ps2Run {
+        /// Not yet run.
+        const fn new() -> Self {
+            Self {
+                ran: AtomicBool::new(false),
             }
         }
     }
 
-    static AUDIT_SINK: BootObserverSink = BootObserverSink;
+    impl Witness for Ps2Run {
+        type Step = Step;
 
-    /// Panic handler — forwards through `tairix_kernel`'s shared bridge.
-    #[panic_handler]
-    fn ps2_qemu_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_kernel_core(info)
+        fn observe(&self, event: &Event<'_>, stream: Stream) -> Verdict<Step> {
+            if stream != Stream::Audit
+                || event.id != AuditEvent::BootCompleted.id()
+                || self.ran.swap(true, Ordering::AcqRel)
+            {
+                return Verdict::Pending;
+            }
+            match drive_ps2() {
+                Ok(()) => Verdict::Pass("the PS/2 driver decoded both keys across a reload"),
+                Err(step) => Verdict::Fail(step),
+            }
+        }
     }
 
-    /// Boot entry point — same surface the production `tairix-kernel`
-    /// bin exposes, but with our audit sink in place.
-    #[no_mangle]
-    pub extern "C" fn kernel_main(multiboot_info: u64) -> ! {
-        boot(
-            multiboot_info,
-            &ALLOCATOR,
-            &SERIAL_SINK,
-            &AUDIT_SINK,
-            tairix_log::Level::Info,
-        )
-    }
+    tairix_itest_boot_chassis::observed_kernel!(Ps2Run, Level::Info);
 }
 
-// --- Host stub -----------------------------------------------------
 #[cfg(not(itest_x86_64))]
 fn main() {}

@@ -56,6 +56,9 @@
 #[cfg(test)]
 extern crate std;
 
+#[cfg(test)]
+mod barrier_tests;
+
 // The EL1 boot trampoline is only meaningful on the bare-metal target;
 // host `cargo test` omits it so the crate builds on the host. What it writes
 // — the image header's fields, the boot-stack guard's sentinel, the

@@ -144,10 +144,7 @@ fn publish_raid_node(
         .and_then(|key| node.push_match_key(key))
         .and_then(|()| node.push_resource(HwResource::endpoint(endpoint)))
         .and_then(|()| node.push_resource(HwResource::shared(window_id)))
-        .map_or_else(
-            |err| -i64::from(err.as_i32()),
-            |()| tairix_rt::hw_emit_node(&node),
-        );
+        .map_or_else(Errno::to_syscall, |()| tairix_rt::hw_emit_node(&node));
     if published < 0 {
         log_hex_event(
             refused,

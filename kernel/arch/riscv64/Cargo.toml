@@ -20,8 +20,8 @@ path = "src/lib.rs"
 # subsystem. `RiscvArch` implements `tairix_arch_api::SchedulerArch`;
 # the `kernel/core::KernelArch` wrapper, the `BootInfo` assembly, the
 # set-once boot-state slots, and the `IrqController` bridge over
-# `plic::PlicController` all live in the downstream boot consumer
-# (`tests/integration/riscv64_boot`), so this crate acquires no edge to
+# `plic::PlicController` all live in the kernel binary's riscv64 boot
+# (`kernel/tairix-kernel/src/riscv64`), so this crate acquires no edge to
 # `kernel/{core,mem,sec,irq}` or `kernel/sched/api`.
 #
 # The boot/SBI/serial/entry/panic modules are gated to

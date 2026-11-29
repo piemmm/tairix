@@ -1,20 +1,7 @@
-//! Build script: enable the `tp_probe` cfg when the adversarial thread-pointer
-//! fixture is built for the freestanding riscv64 target, so `src/main.rs`
-//! compiles as a real U-mode program there and as an inert host stub
-//! everywhere else.
-//!
-//! Unlike the portable fixtures (`el0_yielder_program`, `mem_map_program`)
-//! this one must *write the psABI thread pointer* to act as a hostile program,
-//! and `tp` (x4) has no architecture-neutral spelling. The instruction-set
-//! decision therefore lives here, in build glue, exactly as
-//! `lib/abi-trap/build.rs` and `lib/crt0/build.rs` confine their per-target
-//! trap and startup selection — so `cargo xtask cfg-check` stays clean and the
-//! choice is auditable in one place.
+//! `tp_probe_riscv64` on the riscv64 target, where the program writes the
+//! psABI thread pointer as a hostile program would; elsewhere it is an inert
+//! host stub.
 
 fn main() {
-    println!("cargo:rustc-check-cfg=cfg(tp_probe)");
-    if tairix_buildcfg::native_arch() == Some("riscv64") {
-        println!("cargo:rustc-cfg=tp_probe");
-    }
-    println!("cargo:rerun-if-changed=build.rs");
+    tairix_buildcfg::emit_native_arch("tp_probe");
 }

@@ -1,27 +1,14 @@
-//! QEMU integration test: drive a real (emulated) virtio-crypto accelerator
-//! over the aarch64 `virt` board's virtio-MMIO bus end-to-end, and require
-//! the bytes it produces to be the NIST SP 800-38A AES-128-CBC known-answer
-//! cipher text.
-//!
-//! On the host (non-`aarch64-unknown-none`) target the bin is a no-op so that
-//! `cargo build --workspace` does not require the freestanding toolchain at
-//! every check.
+//! QEMU integration test: the AES-CBC vertical
+//! (`tests/integration/virtio_qemu_support`) over the production boot on the
+//! aarch64 `virt` board, the device's cipher text held to the NIST
+//! SP 800-38A known answer.
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]
 #![deny(missing_docs)]
 
 #[cfg(itest_aarch64)]
-mod fixture {
-    //! Build-time generated signed `.rxe` fixture, trust anchor, and the
-    //! embedded `virt` device tree.
-    include!(concat!(env!("OUT_DIR"), "/rxe_fixture.rs"));
-    include!(concat!(env!("OUT_DIR"), "/dtb_fixture.rs"));
-}
+tairix_test_virtio_qemu_support::virtio_kernel!(tairix_test_virtio_qemu_support::AES_CBC);
 
-#[cfg(itest_aarch64)]
-mod kernel;
-
-// --- Host stub -----------------------------------------------------
 #[cfg(not(itest_aarch64))]
 fn main() {}

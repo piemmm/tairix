@@ -1,0 +1,18 @@
+[package]
+name = "tairix-test-wild-fault-wire"
+description = "What the wild-fault vertical's kernel registers and its program spawns: the roles of the one program image and their registry paths and role words, so the two halves cannot drift. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tairix-test-roles = { path = "../roles", version = "=0.0.0" }

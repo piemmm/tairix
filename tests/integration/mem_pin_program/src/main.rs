@@ -1,11 +1,11 @@
 //! STRESSTEST `ST2` memory-pinning fixture: a minimal, separately-linked
 //! pure-Rust EL0 program built once and driven in five argv-selected roles.
 //!
-//! The consuming vertical (`tests/integration/mem_pin_qemu_aarch64`)
-//! registers this one `rxe` under role-selecting argument vectors
-//! (`tairix_rt::arg(1)`) whose numeric parameters it derives from the one
-//! shared stack policy (`spawn_layout`), so no policy constant is ever
-//! duplicated into this program:
+//! The memory-pinning vertical (`tests/integration/mem_pin_vertical`)
+//! registers this one `rxe` under each role's path and word
+//! (`tairix_rt::arg(1)`, `tairix_test_mem_pin_wire`), the pinning roles'
+//! byte counts derived from the kernel's one stack policy (`spawn_layout`),
+//! so no policy constant is duplicated into this program:
 //!
 //! * **`parent`** — reaps the `deny` and `pin` children through the
 //!   production `spawn` + `wait` syscalls, then lowers its **own**
@@ -24,8 +24,8 @@
 //! * **`child <over>`** — maps `over` bytes (past the parent's pinned
 //!   budget) and exits `0`: the pin mark is process-scoped state a spawn
 //!   never inherits.
-//! * **`ipc <endpoint> <rounds>`** — blocks `rounds` times on the migration
-//!   test's private call endpoint, validates each echoed reply, and checks
+//! * **`ipc`** — blocks round after round on the kernel's private call
+//!   endpoint, validates each echoed reply, and checks
 //!   callee-saved integer, FP, stack, control-flow, and address-space-local
 //!   state across every return.
 //!
@@ -45,43 +45,25 @@ mod program {
     use core::sync::atomic::{AtomicU64, Ordering};
 
     use tairix_abi::{Errno, LimitKind, MapFlags, ResourceLimit};
+    use tairix_digits::decimal::parse;
+    use tairix_test_mem_pin_wire::{Role, IPC_MESSAGE, IPC_ROUNDS, MIGRATION_ENDPOINT};
+    use tairix_test_program_support::{run_child, run_children};
 
     /// Address-space-local state that must survive every migration.
     static IPC_STATE: AtomicU64 = AtomicU64::new(0);
-
-    /// The signed `-errno` value a refused syscall surfaces for `err`.
-    fn neg(err: Errno) -> i64 {
-        -i64::from(err.as_i32())
-    }
-
-    /// Parse a decimal `u64` argument, or `None` on any malformed byte
-    /// (fail closed — a wiring defect must fail the role, never default).
-    fn parse_u64(bytes: &[u8]) -> Option<u64> {
-        if bytes.is_empty() {
-            return None;
-        }
-        let mut acc: u64 = 0;
-        for &b in bytes {
-            if !b.is_ascii_digit() {
-                return None;
-            }
-            acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-        }
-        Some(acc)
-    }
 
     /// Parse a decimal byte-count argument as the pointer-width length the
     /// map syscall takes, or `None` when it is malformed or larger than this
     /// target's address space can express (fail closed — never truncated).
     fn parse_len(bytes: &[u8]) -> Option<usize> {
-        usize::try_from(parse_u64(bytes)?).ok()
+        usize::try_from(parse(bytes)?).ok()
     }
 
     /// The `deny` role body: with no `CAP_MEM_PIN` the pin must be refused
     /// by the dispatcher gate, while the ungated unpin still answers
     /// success (it only narrows the caller's own state).
     fn deny() -> i32 {
-        if tairix_rt::mem_pin() != neg(Errno::PermissionDenied) {
+        if tairix_rt::mem_pin() != Errno::PermissionDenied.to_syscall() {
             return 20;
         }
         if tairix_rt::mem_unpin() != 0 {
@@ -93,7 +75,7 @@ mod program {
     /// The `pin` role body: the full bound/pin/map/unpin dance under a
     /// self-lowered `pinned-memory-bytes` budget.
     fn pin() -> i32 {
-        let Some(bound) = tairix_rt::arg(2).and_then(parse_u64) else {
+        let Some(bound) = tairix_rt::arg(2).and_then(parse) else {
             return 30;
         };
         let Some(within) = tairix_rt::arg(3).and_then(parse_len) else {
@@ -118,7 +100,7 @@ mod program {
         }
         // Past the budget: refused closed by the bound, before the
         // producer is reached.
-        if tairix_rt::mem_map(over, MapFlags::empty(), 0) != neg(Errno::OutOfRange) {
+        if tairix_rt::mem_map(over, MapFlags::empty(), 0) != Errno::OutOfRange.to_syscall() {
             return 37;
         }
         // Inside the budget: a genuine mapping.
@@ -156,7 +138,7 @@ mod program {
             return 61;
         }
         let request = round.to_le_bytes();
-        let mut reply = [0u8; 8];
+        let mut reply = [0u8; IPC_MESSAGE];
         let Ok(len) = tairix_rt::ipc_call(endpoint, &request, &mut reply) else {
             return 62;
         };
@@ -228,15 +210,9 @@ mod program {
         result
     }
 
-    /// Repeated blocking-IPC migration role: `arg(2)` is the chassis's call
-    /// endpoint and `arg(3)` the number of rounds to make on it.
+    /// Repeated blocking-IPC migration role.
     fn ipc() -> i32 {
-        let (Some(endpoint), Some(rounds)) = (
-            tairix_rt::arg(2).and_then(parse_u64),
-            tairix_rt::arg(3).and_then(parse_u64),
-        ) else {
-            return 66;
-        };
+        let (endpoint, rounds) = (MIGRATION_ENDPOINT, IPC_ROUNDS);
         for round in 0..rounds {
             #[cfg(mem_pin_aarch64)]
             let result = checked_ipc_roundtrip(round, endpoint);
@@ -260,35 +236,13 @@ mod program {
         0
     }
 
-    /// Spawn the child registered at `path` and reap it, asserting it
-    /// exited with `0`. Returns `0` on success or `fail_code` (+1/+2) on a
-    /// spawn, wait, or exit-code failure.
-    fn run_child(path: &[u8], fail_code: i32) -> i32 {
-        let pid = tairix_rt::spawn(path);
-        if pid <= 0 {
-            return fail_code;
-        }
-        let mut code = 0i32;
-        if tairix_rt::wait_exit(pid, &mut code) < 0 {
-            return fail_code + 1;
-        }
-        if code != 0 {
-            return fail_code + 2;
-        }
-        0
-    }
-
     /// The `parent` role body: drive `deny` and `pin`, then pin itself
     /// under a lowered bound and prove a spawned child starts unpinned.
     fn parent() -> i32 {
-        let Some(bound) = tairix_rt::arg(2).and_then(parse_u64) else {
+        let Some(bound) = tairix_rt::arg(2).and_then(parse) else {
             return 6;
         };
-        let failed = run_child(b"/bin/mp-deny", 10);
-        if failed != 0 {
-            return failed;
-        }
-        let failed = run_child(b"/bin/mp-pin", 13);
+        let failed = run_children(10, &[(Role::Deny.path(), 0), (Role::Pin.path(), 0)]);
         if failed != 0 {
             return failed;
         }
@@ -306,9 +260,8 @@ mod program {
         if tairix_rt::mem_pin() != 0 {
             return 9;
         }
-        let failed = run_child(b"/bin/mp-child", 16);
-        if failed != 0 {
-            return failed;
+        if let Err(failure) = run_child(Role::Child.path(), 0) {
+            return failure.code(16);
         }
         if tairix_rt::mem_unpin() != 0 {
             return 19;
@@ -320,13 +273,13 @@ mod program {
     /// pinned (`arg(1)`). An absent or unknown role is a wiring defect and a
     /// distinct failure code (fail closed, never a default role).
     fn main() -> i32 {
-        match tairix_rt::arg(1) {
-            Some(b"parent") => parent(),
-            Some(b"deny") => deny(),
-            Some(b"pin") => pin(),
-            Some(b"child") => child(),
-            Some(b"ipc") => ipc(),
-            _ => 5,
+        match tairix_rt::arg(1).and_then(Role::of_word) {
+            Some(Role::Parent) => parent(),
+            Some(Role::Deny) => deny(),
+            Some(Role::Pin) => pin(),
+            Some(Role::Child) => child(),
+            Some(Role::Ipc) => ipc(),
+            None => 5,
         }
     }
 

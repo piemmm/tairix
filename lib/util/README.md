@@ -40,7 +40,8 @@ nothing from here: the rule for a hidden character it needs is `lib/visible`'s.
   `collected`, `grow_to`, `reserve`, `read_snapshot`), so an allocation the
   machine refuses is a typed refusal rather than an abort; `zeroed` asks for
   its integers zeroed, so a buffer filled only in part costs only the pages
-  written; `trim` moves a
+  written; `record_page` is the one paging of a record list into a wire
+  page; `trim` moves a
   buffer kept long after it was filled into an allocation of exactly its
   length where one is granted, leaving it as it is otherwise; `held` counts
   the bytes a buffer's allocation holds, for charging them to a budget.

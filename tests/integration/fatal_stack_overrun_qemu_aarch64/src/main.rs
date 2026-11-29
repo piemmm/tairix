@@ -1,8 +1,9 @@
-//! A store just below the boot stack lands in its guard, which the kernel
-//! root maps read-only. The fault cannot be taken on the stack that overran —
-//! its frame would land in the guard and fault again — so the EL1 vector
-//! takes it on the reserve stack, and the report names the overrun
-//! (`boot_stack_guard=faulted`) with the interrupted stack pointer.
+//! `plans/OPEN-DEFECTS.md` D1577 and D1590 on aarch64: a store just below the
+//! boot stack lands in its guard, which the kernel root maps read-only. The
+//! fault cannot be taken on the stack that overran, whose frame would land in
+//! the guard and fault again, so the EL1 vector takes it on the reserve stack
+//! and the report names the overrun (`boot_stack_guard=faulted`) with the
+//! interrupted stack pointer.
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]
@@ -10,32 +11,31 @@
 
 #[cfg(itest_aarch64)]
 mod kernel {
-    use core::fmt::Write as _;
-    use core::panic::PanicInfo;
+    use tairix_itest_finisher::failure_table;
+    use tairix_itest_port_kernel::{fail, note, Boot};
 
-    use tairix_arch_aarch64::serial::ConsoleWriter;
-    use tairix_arch_aarch64::{handle_panic_via_serial, qemu_exit};
+    failure_table! {
+        /// Why the run ended other than on its fatal record.
+        enum Step {
+            /// The guard took the store.
+            StoreReturned = 1 => "the store into the boot stack's guard returned instead of faulting",
+        }
+    }
 
     extern "C" {
         /// The boot stack's lowest byte.
         static __boot_stack_bottom: u8;
     }
 
-    #[panic_handler]
-    fn fatal_stack_overrun_qemu_aarch64_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_serial(info)
-    }
+    tairix_itest_port_kernel::serial_panic!();
+    tairix_itest_port_kernel::entry!(run);
 
-    /// Entry point for the freestanding kernel.
-    #[no_mangle]
-    pub extern "C" fn kernel_main(_tree: u64) -> ! {
+    /// Store one pair below the boot stack.
+    fn run(_boot: Boot) -> ! {
+        note("fatal_stack_overrun: storing below the boot stack");
         // Taking the extern's address is a link-time constant; it is never
         // dereferenced here.
         let bottom = core::ptr::addr_of!(__boot_stack_bottom) as u64;
-        let _ = writeln!(
-            ConsoleWriter,
-            "[fatal_stack_overrun] aarch64: storing below the boot stack at {bottom:#x}"
-        );
         // SAFETY: moves `sp` to the boot stack's lowest byte, stores one pair
         // into the guard below it and restores `sp`. The guard is read-only,
         // so the store faults and the CPU takes the fatal path, which parks;
@@ -45,20 +45,16 @@ mod kernel {
             core::arch::asm!(
                 "mov {saved}, sp",
                 "mov sp, {bottom}",
-                "stp {saved}, {saved}, [sp, #-16]!",
+                "stp {saved}, {saved}, [sp, #-{overrun}]!",
                 "mov sp, {saved}",
                 bottom = in(reg) bottom,
                 saved = out(reg) _,
+                overrun = const tairix_test_fatal_wire::AARCH64_OVERRUN_BYTES,
             );
         }
-        let _ = writeln!(
-            ConsoleWriter,
-            "[fatal_stack_overrun] aarch64 FAILED: the boot stack's guard took a write"
-        );
-        qemu_exit::exit_failure(core::num::NonZeroU16::MIN)
+        fail(Step::StoreReturned)
     }
 }
 
-// Host stub. The crate is only meaningful on the bare-metal target.
 #[cfg(not(itest_aarch64))]
 fn main() {}

@@ -167,15 +167,15 @@ off and the port does not offer `V`.
 
 The host engine owns the register state.
 
-The regression witnesses are `tests/integration/fp_isolation_qemu_x86_64` —
-under three CPU models, one per save flavour — `fp_isolation_qemu_aarch64`
-and `fp_isolation_qemu_riscv64`: tasks fill their register files with
-different patterns across yields, faults and preemption while the kernel
-computes under a hostile user environment, and each run passes only if no task
-observes another's values, the kernel's results are correctly rounded, and a
-freshly entered process finds no register the kernel wrote. The riscv64 run
-also starts a task on an illegal instruction ahead of any floating point and
-passes only if it is ended exactly once.
+The regression witness is the floating-point vertical
+(`tests/integration/fp_vertical`), on every port and, on x86_64, under one CPU
+model per save flavour: two probes fill their register files with different
+patterns and take strict turns on one CPU, each holding its file across the
+other's run, while the kernel computes under a probe's hostile control
+register at every turn. It passes only if no probe observes the other's
+values, the kernel's results are correctly rounded, and a freshly entered
+process finds no register the kernel wrote. On riscv64 a probe that runs an
+illegal instruction ahead of any floating point must also be ended.
 
 ## Aliasing discipline across the switch
 
@@ -318,30 +318,29 @@ The arch-neutral half lives in `kernel/core` and is host-proven:
   driving it directly). A non-rescheduling syscall returns to the same task
   exactly as today.
 
-### Two EL0 tasks timeshare a CPU (SP2c — proven)
+### User tasks timeshare a CPU (SP2c — proven)
 
-The model is proven end to end on the aarch64 `virt` board by
-`tests/integration/spawn_el0_timeshare_qemu_aarch64`: it builds **two**
-hardware-isolated EL0 address spaces from a pure-Rust fixture program (which
-yields then exits through the `tairix_rt::yield_now` / `exit` wrappers),
-admits each as a resumable user kthread via `spawn_user_kthread`, and drives
-the cooperative `step` loop. Each task's `yield` / `exit` `svc` traps to a
-dispatch callback that calls `reschedule_current`, suspending the running
-task back to the dispatcher so the scheduler interleaves the two through real
-EL0→EL0 context switches — each switching back into its own page-table root
-via its `pre_resume` hook. The run passes once both tasks have yielded their
-full count and exited, with no task left live.
+The scheduling vertical (`tests/integration/sched_vertical`) proves the model
+end to end on every port, through the production spawn, dispatch and
+scheduler: two yielder processes, each in its own address space, run to
+completion through real user→user context switches, each switching back into
+its own page-table root via its `pre_resume` hook, while their parent stays
+parked mid-handler in `wait`; a pair of threads that issues no syscall then
+finishes only through involuntary preemption. A `yield` is a hint the policy
+weighs against what each task is due, not a hand-off: under EEVDF a yielder
+still owed CPU is resumed at once.
 
-The syscall-completion boundary has a separate aarch64 proof in
-`tests/integration/syscall_resume_qemu_aarch64`. A real EL0 parent completes
-an ordinary syscall with a pending reschedule; its successful result remains
-on the parent kernel stack while a second EL0 task enters its own address
-space and parks from a blocking syscall. The parent then resumes the suspended
-handler, receives the original result, and exits cleanly. A CFQ host regression
-adds the SMP half: after the parent yields and the child parks on another CPU,
-an idle sibling steals and resumes the parent with its closure state intact.
-These tests pin that a runnable continuation always has exactly one scheduler
-owner across park and migration.
+The syscall-completion boundary has its own proof on every port,
+`tests/integration/syscall_resume_vertical`. Two programs park at a barrier and
+the first is released alone; its next call wakes the second, so it returns
+owing a reschedule, and the production return path suspends it with its
+result held on its kernel stack while the second runs and parks. The first
+then resumes, receives the original result, and exits cleanly, and the
+suspension counts as a preemption. A CFQ host regression adds the SMP half:
+after the parent yields and the child parks on another CPU, an idle sibling
+steals and resumes the parent with its closure state intact. These tests pin
+that a runnable continuation always has exactly one scheduler owner across
+park and migration.
 
 The production-dispatch control/migration siblings extend that proof through
 real synchronous IPC: the one-vCPU run is the control, while the four-vCPU run
@@ -376,8 +375,7 @@ save also moves onto each task's own kernel-stack frame so a parked task's
 saved user stack pointer is not clobbered by another task's syscall through
 the shared per-CPU slot. Both fixes are detailed on [the x86_64 platform
 page](../platform/x86_64.md) ("Two-task ring-3 timeshare") and proven by
-`tests/integration/spawn_el0_timeshare_qemu_x86_64`, the x86_64 sibling of
-the aarch64 vertical above.
+the scheduling vertical on that port.
 
 ## Asynchronous process launch (admit-then-load)
 

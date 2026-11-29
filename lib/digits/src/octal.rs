@@ -1,12 +1,11 @@
 //! Octal places.
 
-use crate::decimal::digit;
-use crate::fill_places;
+use crate::{fill_places, DIGITS};
 
 /// Fills `out` with the octal digits of `value`'s low places, the highest
 /// first: as many as `out` holds, noughts past the value's own.
-pub fn fill(out: &mut [u8], value: u64) {
-    fill_places(out, value, 8, digit);
+pub const fn fill(out: &mut [u8], value: u64) {
+    fill_places(out, value, 8, DIGITS);
 }
 
 /// How many octal digits `value` takes with its leading noughts dropped: one

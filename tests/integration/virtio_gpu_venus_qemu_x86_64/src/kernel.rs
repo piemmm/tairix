@@ -1,87 +1,79 @@
-//! The guest kernel every Venus vertical boots: the production x86_64
-//! pipeline, observed by a sink that ends the run on what became of the GPU,
-//! judged against what the board the binary boots must do with it: serve its
-//! channel (`crate::GPU_SERVED`), or refuse it to a node no unit translates
-//! on a platform declaring one, the kernel auditing the refusal and the check
-//! reporting the GPU unserved once the device's 3D work has run.
+//! The witness every Venus vertical's kernel observes the production boot
+//! with: the Venus check's verdict, held to what the board the binary boots
+//! must do with the GPU — serve its channel, or refuse it, audited, to a node
+//! no unit translates on a platform declaring one.
 
-use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use tairix_arch_x86_64::qemu_exit;
-use tairix_kernel::kalloc::{Arena, HEAP_BYTES};
-use tairix_kernel::{boot, handle_panic_via_kernel_core, FreeListAllocator, SerialSink};
+use tairix_itest_boot_chassis::{Stream, Verdict, Witness};
+use tairix_itest_witness::field_str;
 use tairix_kernel_core::iommu::DmaPath;
 use tairix_kernel_core::AuditEvent;
-use tairix_log::{Event, FieldValue, Sink};
+use tairix_log::Event;
 use tairix_test_venus_check::{FAILED, PASSED, UNSERVED};
 
-/// Replays every event to the serial line and ends the run on the check's
-/// verdict.
-struct VerdictSink {
+tairix_itest_finisher::failure_table! {
+    /// Why a Venus vertical failed.
+    pub enum Step {
+        /// The check recorded a failure.
+        Check = 1 => "the Venus check failed",
+        /// The check passed on a board that must refuse the GPU's channel.
+        Served = 2 => "the GPU was served on a board whose unit translates no PCI function",
+        /// The check reported the GPU unserved on a board that must serve it.
+        Unserved = 3 => "the GPU went unserved on a board that must serve it",
+        /// The check reported the GPU unserved with no refusal audited.
+        Unaudited = 4 => "the GPU went unserved with no refusal audited for its node",
+    }
+}
+
+/// The Venus check's verdict, held to whether the board serves the GPU.
+pub struct GpuVerdict {
+    served: bool,
     refusal_audited: AtomicBool,
 }
 
-impl Sink for VerdictSink {
-    fn write_event(&self, event: &Event<'_>) {
-        SerialSink::new().write_event(event);
-        if event.id == AuditEvent::DeviceChannelUnconfined.id() && untranslated(event) {
-            self.refusal_audited.store(true, Ordering::Release);
-        }
-        let met = if crate::GPU_SERVED {
-            event.id == PASSED
-        } else {
-            event.id == UNSERVED && self.refusal_audited.load(Ordering::Acquire)
-        };
-        if met {
-            qemu_exit::exit_success();
-        }
-        if [PASSED, FAILED, UNSERVED].contains(&event.id) {
-            qemu_exit::exit_failure();
+impl GpuVerdict {
+    /// Nothing seen yet, on a board that serves the GPU when `served`.
+    #[must_use]
+    pub const fn new(served: bool) -> Self {
+        Self {
+            served,
+            refusal_audited: AtomicBool::new(false),
         }
     }
 }
 
-/// Whether a refusal names a node whose DMA bypasses every unit.
-fn untranslated(event: &Event<'_>) -> bool {
-    event.fields.iter().any(|field| {
-        field.key == "dma"
-            && matches!(field.value, FieldValue::Str(path) if path == DmaPath::Untranslated.name())
-    })
-}
+impl Witness for GpuVerdict {
+    type Step = Step;
 
-static AUDIT_SINK: VerdictSink = VerdictSink {
-    refusal_audited: AtomicBool::new(false),
-};
-
-/// The global allocator's arena.
-static HEAP: Arena<HEAP_BYTES> = Arena::ZERO;
-
-/// Global allocator backed by [`HEAP`].
-///
-/// SAFETY: the page-aligned `HEAP` static outlives the binary and the
-/// allocator is its only consumer.
-#[global_allocator]
-static ALLOCATOR: FreeListAllocator =
-    unsafe { FreeListAllocator::new(HEAP.as_mut_ptr(), HEAP_BYTES) };
-
-/// Forward to the shared panic bridge. A panic halts the guest and the run
-/// times out: loud failure, never a false pass.
-#[panic_handler]
-fn tairix_virtio_gpu_venus_qemu_x86_64_panic(info: &PanicInfo<'_>) -> ! {
-    handle_panic_via_kernel_core(info)
-}
-
-/// The symbol the arch crate's boot trampoline calls, forwarding to the
-/// production boot pipeline with the witness observing both streams.
-#[no_mangle]
-pub extern "C" fn kernel_main(multiboot_info: u64) -> ! {
-    boot(
-        multiboot_info,
-        &ALLOCATOR,
-        // The check's verdict reaches the diagnostic stream.
-        &AUDIT_SINK,
-        &AUDIT_SINK,
-        tairix_log::Level::Info,
-    )
+    fn observe(&self, event: &Event<'_>, stream: Stream) -> Verdict<Step> {
+        match stream {
+            Stream::Audit => {
+                if event.id == AuditEvent::DeviceChannelUnconfined.id()
+                    && field_str(event, "dma") == Some(DmaPath::Untranslated.name())
+                {
+                    self.refusal_audited.store(true, Ordering::Release);
+                }
+                Verdict::Pending
+            }
+            Stream::Log if event.id == PASSED => {
+                if self.served {
+                    Verdict::Pass("the Venus check passed with the GPU served")
+                } else {
+                    Verdict::Fail(Step::Served)
+                }
+            }
+            Stream::Log if event.id == UNSERVED => {
+                if self.served {
+                    Verdict::Fail(Step::Unserved)
+                } else if self.refusal_audited.load(Ordering::Acquire) {
+                    Verdict::Pass("the GPU's channel was refused, audited, and its 3D work ran")
+                } else {
+                    Verdict::Fail(Step::Unaudited)
+                }
+            }
+            Stream::Log if event.id == FAILED => Verdict::Fail(Step::Check),
+            Stream::Log => Verdict::Pending,
+        }
+    }
 }

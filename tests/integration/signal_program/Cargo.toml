@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-signal"
-description = "SPAWN stage SP7b fixture: a minimal, separately-linked pure-Rust EL0 program built in two roles (parent / child) from one source. The child runs forever, giving up the CPU with the yield syscall, so it only ever ends when it is signalled; the parent reads the child's PID from its inherited startup argument, delivers Signal::Terminate through the signal syscall, then waits for and reaps the child and verifies the reaped status is the signal's 128+n termination status, so the signal_qemu vertical can prove a parent terminates its own child under the live scheduler. Built PIE for a native Tier-1 target and converted to an rxe blob by the consuming test's build script."
+description = "SPAWN stage SP7 / plans/STRESSTEST.md ST3 fixture: the signal vertical's (tests/integration/signal_vertical) one program image. Its parent stops, continues and terminates a spinning child through the production signal and wait syscalls; its intake role opts in to signal intake, takes the first interrupt a console delivers and leaves the rest undrained."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -25,6 +25,7 @@ path = "src/main.rs"
 [target.'cfg(target_os = "none")'.dependencies]
 tairix-rt = { path = "../../../lib/rt", version = "=0.0.0" }
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+tairix-test-signal-wire = { path = "../signal_wire", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

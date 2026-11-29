@@ -67,7 +67,7 @@ QEMU integration on a live controller is exercised by
 `tests/integration/ps2_input_qemu_x86_64` (`tairix-test-ps2-qemu-x86-64`,
 enrolled in `cargo xtask test --qemu`). It boots the production kernel,
 loads this driver's signed `.rxe` through `tairix_drvhost::Host`, and
-drives it through load → use → unload → reload. The boot hand-off it
+drives it through load → press → reload → release → unload. The boot hand-off it
 needed is the x86_64 8-bit port seam
 `tairix_arch_x86_64::pio::X86PortIo8` — the byte-wide sibling of the PCI
 bus driver's 32-bit `X86PortIo`, supplying the only in-tree
@@ -75,13 +75,14 @@ bus driver's 32-bit `X86PortIo`, supplying the only in-tree
 
 "Use" is **interrupt-driven**. The vertical binds the keyboard line
 (ISA IRQ-1 → GSI 1) in the production `tairix_kernel_irq::IrqTable`,
-sets the i8042 keyboard-interrupt config bit, masks the legacy 8259
-PIC, and unmasks GSI 1 through the published `IoApicController`. It then
+sets the i8042 keyboard-interrupt config bit, and unmasks GSI 1
+through the published `IoApicController` (the boot already masked every
+legacy 8259 line). It then
 makes a keypress deterministic without physical hardware via the i8042
 `0xD2` ("write keyboard output buffer") command — injecting a scancode
 through the same `PortIo8` backend the driver reads through asserts the
-real IRQ-1 line. After `sti` the test waits on `IrqTable::try_wait_step`
-until the IO-APIC → LAPIC → IDT → dispatcher → `IrqTable::fire`
+real IRQ-1 line. Parked with interrupts enabled, the test waits on
+`IrqTable::try_wait_step` until the IO-APIC → LAPIC → IDT → dispatcher → `IrqTable::fire`
 round-trip reports `WaitStep::Ready`, then drains the byte through the
 driver's `poll`, confirming the decoded press and — after reload — the
 matching release. The driver itself stays read-only and polled; the
@@ -161,7 +162,7 @@ load → use → unload → reload. "Use" is a **real injected key**: once the
 guest logs its event-queue-armed readiness marker, the QEMU runner
 (`tools/qemu`) attaches a `virtio-keyboard-device` and sends a key
 through the QEMU monitor (`sendkey`); the eventq IRQ fires and the
-driver decodes the press and, after reload, the matching release — the
+reloaded driver decodes the press and then the matching release — the
 virtio-input analogue of the PS/2 vertical's `0xD2` injection, with the
 event originating device-side rather than guest-side.
 

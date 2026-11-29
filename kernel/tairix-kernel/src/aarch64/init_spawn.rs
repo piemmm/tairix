@@ -4,7 +4,7 @@
 //! [`Aarch64InitSpawn`] implements the architecture-neutral
 //! [`tairix_kernel_core::InitSpawn`] hook the boot pipeline installs into
 //! the [`tairix_kernel_core::BootInfo`] hand-off
-//! (`boot_aarch64::enter_kernel_core` → `BootInfo::with_init`). Once every
+//! (`aarch64::boot::enter_kernel_core` → `BootInfo::with_init`). Once every
 //! init phase has succeeded and `kernel_core::kernel_main` has emitted
 //! [`tairix_kernel_core::AuditEvent::BootCompleted`], the core invokes
 //! [`InitSpawn::spawn_init`]; this implementation builds the embedded
@@ -17,8 +17,8 @@
 //!
 //! The image, its relocation bias ([`INIT_USER_BIAS`]), and the kernel's
 //! syscall CFI tag are baked at build time (`build.rs` →
-//! `tairix_itest_harness::elf2rxe`), exactly like the proven
-//! `spawn_program_qemu_aarch64` fixture, so there is one conversion path. Spawning `init` is *not* a privileged bypass: the
+//! `tairix_itest_harness::elf2rxe`), the one conversion path every program
+//! image takes. Spawning `init` is *not* a privileged bypass: the
 //! program receives only the authority its `rxe` manifest requests
 //! intersected with its user's grants; this seam
 //! only authorises the *act* of spawning under `CAP_PROC_SPAWN`.
@@ -61,7 +61,7 @@ static INIT_PAGE_TABLES: PageTablePool = PageTablePool::new();
 static INIT_SPAWNED: AtomicBool = AtomicBool::new(false);
 
 /// The aarch64 PID 1 spawn seam installed into the [`tairix_kernel_core::BootInfo`]
-/// hand-off by `boot_aarch64::enter_kernel_core`.
+/// hand-off by `aarch64::boot::enter_kernel_core`.
 pub struct Aarch64InitSpawn;
 
 /// The single, `'static` [`Aarch64InitSpawn`] the boot path borrows.
@@ -89,7 +89,7 @@ impl InitSpawn for Aarch64InitSpawn {
         let Some(static_frames) = ctx.static_frames() else {
             return;
         };
-        let dynamic = spawn_layout::dynamic_windows(static_frames, &WINDOWS, super::USER_VA_TOP);
+        let dynamic = spawn_layout::dynamic_windows(&WINDOWS, super::USER_VA_TOP);
         let Some(canary) = ctx.canary() else {
             return;
         };

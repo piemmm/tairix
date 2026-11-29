@@ -31,9 +31,11 @@
 //! the walk cleanly and the kernel never takes a fault inside the fault
 //! handler.
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use tairix_abi::sysinfo::CrashRecord;
+use tairix_abi::Errno;
 use tairix_arch_api::backtrace::StackReader;
 use tairix_kernel_mem::{copy_in, PhysMap, UserAddressSpace, VirtAddr};
 use tairix_sync::RwLock;
@@ -55,7 +57,7 @@ pub const MAX_CRASH_RECORDS: usize = 64;
 /// same shape the kernel's other kernel-held introspection sources use. All
 /// access is serialised by one [`RwLock`]; a read never blocks a read.
 pub struct CrashStore {
-    log: RwLock<Vec<CrashRecord>>,
+    log: RwLock<VecDeque<CrashRecord>>,
 }
 
 impl CrashStore {
@@ -66,7 +68,7 @@ impl CrashStore {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            log: RwLock::new(Vec::new()),
+            log: RwLock::new(VecDeque::new()),
         }
     }
 
@@ -78,8 +80,12 @@ impl CrashStore {
     /// task that will never execute another instruction.
     pub fn record(&self, rec: CrashRecord) {
         let mut log = self.log.write();
-        log.insert(0, rec);
-        log.truncate(MAX_CRASH_RECORDS);
+        log.truncate(MAX_CRASH_RECORDS - 1);
+        // Dropped when the heap refuses it: reporting one dying task must
+        // never abort the kernel. A full ring has its room already.
+        if log.try_reserve(1).is_ok() {
+            log.push_front(rec);
+        }
     }
 
     /// Encode up to `max_records` [`CrashRecord`]s beginning at record index
@@ -87,18 +93,17 @@ impl CrashStore {
     ///
     /// An `offset` past the end returns an empty `Vec` — the paging
     /// terminator, never an error.
-    #[must_use]
-    pub fn page(&self, offset: u64, max_records: usize) -> Vec<u8> {
-        let log = self.log.read();
-        let mut out = Vec::new();
-        for rec in log
-            .iter()
-            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-            .take(max_records)
-        {
-            out.extend_from_slice(&rec.to_le_bytes());
-        }
-        out
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfMemory`] when the page cannot be held.
+    pub fn page(&self, offset: u64, max_records: usize) -> Result<Vec<u8>, Errno> {
+        tairix_util::fallible::record_page(
+            self.log.read().iter(),
+            offset,
+            max_records,
+            CrashRecord::to_le_bytes,
+        )
     }
 
     /// Number of records currently held. Test-only observer.
@@ -119,7 +124,7 @@ impl CrashStore {
     #[cfg(test)]
     #[must_use]
     pub fn latest(&self) -> Option<CrashRecord> {
-        self.log.read().first().copied()
+        self.log.read().front().copied()
     }
 }
 
@@ -215,7 +220,7 @@ mod tests {
         store.record(record(2));
         assert_eq!(store.len(), 2);
         // Newest first: pid 2 then pid 1.
-        let page = store.page(0, 8);
+        let page = store.page(0, 8).expect("a page");
         let first = CrashRecord::from_bytes(&page[..CrashRecord::WIRE_LEN]).unwrap();
         assert_eq!(first.pid, 2);
         let second =
@@ -234,7 +239,7 @@ mod tests {
         assert_eq!(store.len(), MAX_CRASH_RECORDS);
         // The newest is the last recorded; the oldest five were evicted.
         assert_eq!(store.latest().unwrap().pid, MAX_CRASH_RECORDS as u64 + 4);
-        let page = store.page(0, MAX_CRASH_RECORDS);
+        let page = store.page(0, MAX_CRASH_RECORDS).expect("a page");
         let oldest_kept =
             CrashRecord::from_bytes(&page[(MAX_CRASH_RECORDS - 1) * CrashRecord::WIRE_LEN..])
                 .unwrap();
@@ -245,6 +250,41 @@ mod tests {
     fn an_offset_past_the_end_is_the_empty_terminator() {
         let store = CrashStore::new();
         store.record(record(1));
-        assert!(store.page(5, 8).is_empty());
+        assert!(store.page(5, 8).expect("a page").is_empty());
+    }
+
+    #[test]
+    fn a_record_the_heap_refuses_is_dropped_not_fatal() {
+        let store = CrashStore::new();
+        let refused = record(1);
+        crate::test_alloc::refuse_allocations_on_current_thread(true);
+        store.record(refused);
+        crate::test_alloc::refuse_allocations_on_current_thread(false);
+        assert!(store.is_empty(), "the refused record is dropped");
+        store.record(record(2));
+        assert_eq!(store.latest().map(|rec| rec.pid), Some(2));
+    }
+
+    #[test]
+    fn a_full_ring_records_with_no_room_to_grow() {
+        let store = CrashStore::new();
+        for pid in 0..MAX_CRASH_RECORDS as u64 {
+            store.record(record(pid));
+        }
+        let newest = record(100);
+        crate::test_alloc::refuse_allocations_on_current_thread(true);
+        store.record(newest);
+        crate::test_alloc::refuse_allocations_on_current_thread(false);
+        assert_eq!(store.len(), MAX_CRASH_RECORDS);
+        assert_eq!(store.latest().map(|rec| rec.pid), Some(100));
+    }
+
+    #[test]
+    fn a_crash_page_the_heap_refuses_is_answered() {
+        let store = CrashStore::new();
+        store.record(record(1));
+        let page =
+            crate::test_alloc::past_each_refusal(&Err(Errno::OutOfMemory), || store.page(0, 8));
+        assert_eq!(page.map(|bytes| bytes.len()), Ok(CrashRecord::WIRE_LEN));
     }
 }

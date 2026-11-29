@@ -617,6 +617,20 @@ pub fn preemption_count(cpu: CpuId) -> u64 {
     cpu_state::get(cpu).map_or(0, |state| state.preemptions.load(Ordering::Relaxed))
 }
 
+/// Count one timer interrupt taken on `cpu`.
+pub(crate) fn count_tick(cpu: CpuId) {
+    if let Some(state) = cpu_state::get(cpu) {
+        state.ticks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The timer interrupts `cpu` has taken: none while a tickless CPU runs a lone
+/// task, which nothing could be switched in for.
+#[must_use]
+pub fn tick_count(cpu: CpuId) -> u64 {
+    cpu_state::get(cpu).map_or(0, |state| state.ticks.load(Ordering::Relaxed))
+}
+
 /// The sum of [`preemption_count`] across every CPU slot.
 #[must_use]
 pub fn total_preemption_count() -> u64 {
@@ -722,6 +736,16 @@ mod tests {
 
     fn drain_runs() -> u32 {
         DRAIN.with(|drain| drain.get().1)
+    }
+
+    #[test]
+    fn only_the_timer_counts_a_tick() {
+        let cpu = crate::test_boot::claim_cpu();
+        let before = tick_count(cpu);
+        note_preempt_tick(cpu);
+        assert_eq!(tick_count(cpu), before, "a device wake is no tick");
+        crate::traps::on_timer_tick(cpu);
+        assert_eq!(tick_count(cpu), before + 1);
     }
 
     #[test]

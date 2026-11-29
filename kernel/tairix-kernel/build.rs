@@ -650,7 +650,6 @@ fn emit_program_rxes(target: &str, embed_spawn_rows: bool) {
         recipe: Recipe::Program,
         profile,
         floor: &[],
-        env: &[],
     };
     let shared = build.lock().unwrap_or_else(|e| panic!("{e}"));
     let packages: Vec<&str> = programs.iter().map(|program| program.pkg).collect();

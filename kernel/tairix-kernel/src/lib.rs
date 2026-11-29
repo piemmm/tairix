@@ -19,12 +19,12 @@
 //! | Module          | Role                                                                              |
 //! | --------------- | --------------------------------------------------------------------------------- |
 //! | [`kalloc`]      | Freeing (coalescing free-list) `GlobalAlloc` impl shared by every bin.        |
-//! | `dispatch_core` | Arch-neutral syscall-dispatch helpers shared by every port (host-tested).         |
+//! | `dispatch_core` | The production syscall and user-fault callbacks and their slot, for every port.   |
 //! | `fatal_bridge` | The one panic/kernel-fault bridge into `kernel_core`'s fatal-report path.         |
 //! | `spawn_layout` | Shared user-space layout constants for every port's spawn seam/producer. |
-//! | `x86_64`        | The x86_64 port: `arch_wrapper`, `dispatch`, `boot`, `init_spawn`, `spawn_producer`, `ioapic_controller`, `msi`, `root_unlock`, `panic_ctx`, `serial_sink`. |
-//! | `aarch64`       | The aarch64 port: `arch_wrapper`, `dispatch`, `boot`, `init_spawn`, `spawn_producer` (`plans/PI.md` P1). |
-//! | `riscv64`       | The riscv64 port: `dispatch`, `boot`, `init_spawn`, `spawn_producer` (`plans/PI.md` RV-P1). |
+//! | `x86_64`        | The x86_64 port: `arch_wrapper`, `boot`, `init_spawn`, `spawn_producer`, `ioapic_controller`, `msi`, `root_unlock`, `panic_ctx`, `serial_sink`. |
+//! | `aarch64`       | The aarch64 port: `arch_wrapper`, `boot`, `init_spawn`, `spawn_producer` (`plans/PI.md` P1). |
+//! | `riscv64`       | The riscv64 port: `boot`, `init_spawn`, `spawn_producer` (`plans/PI.md` RV-P1). |
 //! | `mem_map`       | aarch64 `/memory` → `BootMemoryMap` builder (host-tested; `plans/PI.md` P6c-1).    |
 //!
 //! # Why this is a library, not a `[[bin]]`
@@ -67,9 +67,7 @@
 #[allow(unused_extern_crates)]
 extern crate alloc;
 
-// Host tests need `std` for `Box::leak` (`TestSink`) and friends. The
-// crate itself remains `no_std` for production builds
-// (no hacks).
+// Host tests use `std`; the crate itself stays `no_std`.
 #[cfg(test)]
 extern crate std;
 
@@ -93,11 +91,8 @@ static ALLOC: tairix_fuzzseed::meter::Metered = tairix_fuzzseed::meter::Metered;
 // so its host unit tests run under `cargo test`.
 pub mod kalloc;
 
-// The architecture-neutral syscall-dispatch helpers (frame read, errno
-// encoding, slot forwarding) shared by every port's `production_dispatch`
-// callback. Un-gated: it names only unconditional
-// `kernel/*` + `lib/abi` deps, so it compiles on every target and the CI
-// host, where its unit tests run.
+// The production syscall and user-fault callbacks every port installs.
+// Un-gated, so its unit tests run on the CI host.
 pub mod dispatch_core;
 
 // The one bridge from a port's fatal entry points — its `#[panic_handler]`
@@ -484,31 +479,26 @@ pub mod console_uart;
 pub mod console_layout;
 
 // The architecture ports, one subtree per instruction set, each gated on its
-// `kernel_isa` build-script name rather than an inline `target_arch`, and on
-// every host's test build, so one host runs all three ports' tests. Code the
-// ports share stays at the crate root; each gates its bare-metal-only modules
-// on `freestanding` inside its root.
+// `kernel_isa` build-script name rather than an inline `target_arch`. The two
+// with host-testable modules are also built in every host's test build, so one
+// host runs both ports' tests. Code the ports share stays at the crate root;
+// each gates its bare-metal-only modules on `freestanding` inside its root.
 #[cfg(any(kernel_isa = "x86_64", test))]
 pub mod x86_64;
 
 #[cfg(any(kernel_isa = "aarch64", test))]
 pub mod aarch64;
 
-#[cfg(any(kernel_isa = "riscv64", test))]
+#[cfg(kernel_isa = "riscv64")]
 pub mod riscv64;
 
 // Narrowing a port back to its own ISA fails the host test build here, rather
-// than silently dropping two ports' tests from every host.
+// than silently dropping its tests from every host.
 #[cfg(test)]
-const _EVERY_PORT_IN_EVERY_HOST_TEST_BUILD: (
-    tairix_arch_x86_64::syscall_entry::SyscallDispatchFn,
-    tairix_arch_aarch64::syscall_entry::SyscallDispatchFn,
-    tairix_arch_riscv64::syscall_entry::SyscallDispatchFn,
-) = (
-    x86_64::dispatch::production_dispatch,
-    aarch64::dispatch::production_dispatch,
-    riscv64::dispatch::production_dispatch,
-);
+const _: (
+    Option<&x86_64::arch_wrapper::BinArch>,
+    Option<&aarch64::arch_wrapper::Aarch64BinArch>,
+) = (None, None);
 
 // The riscv64 PLIC `IrqController` bridge (`plans/NETWORK.md` N4e-riscv64): the
 // smallest local newtype implementing `kernel/irq`'s `IrqController` over the
@@ -697,19 +687,18 @@ pub use kalloc::FreeListAllocator;
 pub use aarch64::arch_wrapper::{Aarch64BinArch, UartConsole, UART_CONSOLE};
 #[cfg(kernel_isa = "x86_64")]
 pub use x86_64::arch_wrapper::BinArch;
-#[cfg(kernel_isa = "x86_64")]
-pub use x86_64::dispatch::{production_dispatch, DISPATCH_SLOT};
 // The boot paths and the QEMU verticals provision devices through these.
 pub use tairix_kernel_virtio::{
     provision_virtio_mmio, provision_virtio_pci, VirtioMmioProvision, VirtioMmioWalkError,
     VirtioPciWalkError, VirtioProvision, MAX_SLOTS,
 };
 
+#[cfg(all(freestanding, kernel_isa = "aarch64"))]
+pub use aarch64::panic_ctx::handle_panic_via_kernel_core;
 #[cfg(all(freestanding, kernel_isa = "riscv64"))]
-pub use riscv64::boot::{
-    boot, build_boot_memory_map, try_boot, BootError, RiscvBinArch, RiscvUartConsole,
-    RISCV_UART_CONSOLE,
-};
+pub use riscv64::boot::boot;
+#[cfg(all(freestanding, kernel_isa = "riscv64"))]
+pub use riscv64::panic_ctx::handle_panic_via_kernel_core;
 #[cfg(all(freestanding, kernel_isa = "x86_64"))]
 pub use tairix_arch_x86_64::serial::{SerialSink, SERIAL_SINK};
 #[cfg(all(freestanding, kernel_isa = "x86_64"))]

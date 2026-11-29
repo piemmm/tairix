@@ -1,0 +1,24 @@
+[package]
+name = "tairix-test-sched"
+description = "The scheduling vertical's (tests/integration/sched_vertical) one program image: yielders run side by side, a pair of threads that can each finish only once an involuntary preemption has let the other run, and a lone spinner that issues no syscall, once after a single call for the IPI vertical to strike at. Test scaffolding: nothing in TAIRiX itself links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tairix-test-sched"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "none")'.dependencies]
+tairix-rt = { path = "../../../lib/rt", version = "=0.0.0" }
+tairix-test-program-support = { path = "../program_support", version = "=0.0.0" }
+tairix-test-sched-wire = { path = "../sched_wire", version = "=0.0.0" }
+
+[build-dependencies]
+tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

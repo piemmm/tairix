@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-mem-map"
-description = "SPAWN stage SP5b-2 fixture: a minimal, separately-linked pure-Rust EL0 program that maps a fresh anonymous RW region with mem_map (FIXED placement), writes and reads back a pattern to prove the pages are real read/write memory, releases it with mem_unmap, then touches the released range so the MMU raises a data abort — the fault-on-use-after-unmap the consuming vertical asserts. Built PIE for a native Tier-1 target and converted to an rxe blob by the consuming test's build script."
+description = "SPAWN stage SP5b-2 fixture: the memory vertical's (tests/integration/mem_vertical) anonymous-memory program. It maps, verifies and releases a placed region, then a FIXED one at the address it is handed, and must be killed by its read of the released range."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,6 +24,8 @@ path = "src/main.rs"
 [target.'cfg(target_os = "none")'.dependencies]
 tairix-rt = { path = "../../../lib/rt", version = "=0.0.0" }
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+tairix-digits = { path = "../../../lib/digits", version = "=0.0.0" }
+tairix-test-mem-wire = { path = "../mem_wire", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

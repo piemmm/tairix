@@ -8,7 +8,7 @@
 //! given, and the content of the inputs it fingerprints only by path — the
 //! link script and the x86_64 target spec. Builds differing in any of them
 //! never share a directory; within one, cargo's own fingerprints decide what
-//! is fresh, the values a guest reads through `env!` among them.
+//! is fresh.
 //!
 //! A build holds its directory's lock from its `cargo` invocation to the last
 //! read of what that produced, so no other build relinks an artefact in
@@ -91,8 +91,6 @@ pub struct PieBuild<'a> {
     pub profile: Profile,
     /// CPU-floor flags, ahead of the recipe's own; empty for none.
     pub floor: &'a [String],
-    /// Environment the guests read through `env!`.
-    pub env: &'a [(&'a str, String)],
 }
 
 impl PieBuild<'_> {
@@ -232,7 +230,6 @@ impl Locked<'_> {
         if !features.is_empty() {
             command.arg("--features").arg(features.join(","));
         }
-        command.envs(build.env.iter().map(|(key, value)| (key, value)));
         command
     }
 

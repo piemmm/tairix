@@ -59,9 +59,9 @@ pub type UserFaultResolveFn =
 pub type UserFaultTerminateFn =
     extern "C" fn(fault_pc: u64, regs: *const UserRegisterFrame) -> bool;
 
-/// Why a slot refused an install.
+/// Why a callback slot refused an install.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum SetFaultHandlerError {
+pub enum SlotError {
     /// The slot was already claimed; each is set once per boot.
     AlreadyInstalled,
 }
@@ -74,9 +74,9 @@ static USER_FAULT_TERMINATOR: FnCell<UserFaultTerminateFn> = FnCell::empty();
 ///
 /// # Errors
 ///
-/// [`SetFaultHandlerError::AlreadyInstalled`] on a second install: the handler
+/// [`SlotError::AlreadyInstalled`] on a second install: the handler
 /// already published keeps the machine's fatal policy.
-pub fn set_fault_handler(handler: FaultHandlerFn) -> Result<(), SetFaultHandlerError> {
+pub fn set_fault_handler(handler: FaultHandlerFn) -> Result<(), SlotError> {
     installed(FAULT_HANDLER.claim(handler))
 }
 
@@ -90,8 +90,8 @@ pub fn fault_handler() -> Option<FaultHandlerFn> {
 ///
 /// # Errors
 ///
-/// [`SetFaultHandlerError::AlreadyInstalled`] on a second install.
-pub fn set_user_fault_resolver(resolver: UserFaultResolveFn) -> Result<(), SetFaultHandlerError> {
+/// [`SlotError::AlreadyInstalled`] on a second install.
+pub fn set_user_fault_resolver(resolver: UserFaultResolveFn) -> Result<(), SlotError> {
     installed(USER_FAULT_RESOLVER.claim(resolver))
 }
 
@@ -105,10 +105,8 @@ pub fn user_fault_resolver() -> Option<UserFaultResolveFn> {
 ///
 /// # Errors
 ///
-/// [`SetFaultHandlerError::AlreadyInstalled`] on a second install.
-pub fn set_user_fault_terminator(
-    terminator: UserFaultTerminateFn,
-) -> Result<(), SetFaultHandlerError> {
+/// [`SlotError::AlreadyInstalled`] on a second install.
+pub fn set_user_fault_terminator(terminator: UserFaultTerminateFn) -> Result<(), SlotError> {
     installed(USER_FAULT_TERMINATOR.claim(terminator))
 }
 
@@ -118,10 +116,9 @@ pub fn user_fault_terminator() -> Option<UserFaultTerminateFn> {
     USER_FAULT_TERMINATOR.load()
 }
 
-fn installed(claimed: bool) -> Result<(), SetFaultHandlerError> {
-    claimed
-        .then_some(())
-        .ok_or(SetFaultHandlerError::AlreadyInstalled)
+/// A claim's answer as an install result.
+pub(crate) fn installed(claimed: bool) -> Result<(), SlotError> {
+    claimed.then_some(()).ok_or(SlotError::AlreadyInstalled)
 }
 
 #[cfg(test)]
@@ -180,17 +177,14 @@ mod tests {
             Some(terminator as *const ())
         );
 
-        assert_eq!(
-            set_fault_handler(handler),
-            Err(SetFaultHandlerError::AlreadyInstalled)
-        );
+        assert_eq!(set_fault_handler(handler), Err(SlotError::AlreadyInstalled));
         assert_eq!(
             set_user_fault_resolver(resolver),
-            Err(SetFaultHandlerError::AlreadyInstalled)
+            Err(SlotError::AlreadyInstalled)
         );
         assert_eq!(
             set_user_fault_terminator(terminator),
-            Err(SetFaultHandlerError::AlreadyInstalled)
+            Err(SlotError::AlreadyInstalled)
         );
 
         FAULT_HANDLER.clear();

@@ -1094,7 +1094,9 @@ collision would mint the wrong driver's grants, and the DMA quarantine's reset
 and removal proofs speak for the device an id named, so a reissued id would
 let one device's proof free another's memory (`AGENTS.md` §4 / §5.4 —
 identity is kernel-provided, never caller-supplied). Once every id has been
-issued a publish fails with `NoSpace` rather than reusing one. A caller whose
+issued a publish fails with `NoSpace` rather than reusing one, and a
+display-class node whose seat the heap refuses fails with `OutOfMemory` before
+anything is published ([seats](../desktop/seat.md)). A caller whose
 own node has left the tree — a driver whose device was removed, running until
 the device manager unloads it — publishes nothing (`NotFound`): the store
 checks the parent atomically with the append, since a child under an absent

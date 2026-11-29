@@ -72,6 +72,11 @@ hidden character it needs is `lib/visible`'s (`docs/src/lib/visible.md`).
   needs — the hardware tree — doubling its buffer from a starting size on
   each `BufferTooSmall`, so the device manager, the System Information
   service and the cooling service read a tree of any size the one way.
+  `record_page` pages a record list into one wire page of exactly its
+  length, so every kernel list the System Information API pages — its
+  snapshot domains, the seats, the IRQ table, the crash records — ends on
+  the same empty page past its last record and answers a refused page as
+  `OutOfMemory`.
   `held` counts the bytes a buffer's allocation holds — its capacity, not
   its length — so the GPU seam charges a context for the host memory its
   objects keep, and the validator reports what an admitted module keeps,

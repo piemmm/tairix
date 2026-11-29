@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-wait-qemu-riscv64"
-description = "plans/PI.md stage RV-X4 QEMU integration test (riscv64 sibling of wait_qemu_aarch64 / _x86_64): prove a parent process can wait on, reap, and read the exit code of its own child under the live scheduler on the riscv64 virt board. The build script compiles the pure-Rust EL0 program (tests/integration/wait_program) twice (child + parent roles) PIE and converts each to an rxe blob; the kernel materialises two hardware-isolated Sv39 U-mode address spaces with tairix_kernel_core::spawn_image, registers the parent/child link with a KernelProcessWait producer, admits each as a resumable user kthread, and drains the cooperative step loop while a dispatch callback routes wait/exit through the producer and reschedule_current — PASS once the parent reaped the child, read back its exit code, and exited 0; a wrong code, a missing reap, an unexpected syscall, or a stall flips qemu_exit::exit_failure or times out (fail-loud)."
+description = "SP6b QEMU integration test: the wait vertical (tests/integration/wait_vertical) on the riscv64 virt board."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,31 +11,13 @@ publish = false
 [lints]
 workspace = true
 
-# The `test-hooks` feature is on by default. Release builds that enable it are
-# rejected by the `compile_error!` guard in `src/main.rs` (no
-# hacks; fail closed), mirroring the other EL0 verticals.
-[features]
-default = ["test-hooks"]
-test-hooks = []
-
 [[bin]]
 name = "tairix-test-wait-qemu-riscv64"
 path = "src/main.rs"
 
 [target.'cfg(all(target_arch = "riscv64", target_os = "none"))'.dependencies]
-tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
-tairix-arch-api = { path = "../../../kernel/arch/api", version = "=0.0.0" }
-tairix-arch-riscv64 = { path = "../../../kernel/arch/riscv64", version = "=0.0.0" }
-tairix-itest-finisher = { path = "../finisher", version = "=0.0.0" }
-tairix-kalloc = { path = "../../../lib/kalloc", version = "=0.0.0" }
-tairix-kernel-core = { path = "../../../kernel/core", version = "=0.0.0" }
-tairix-kernel-mem = { path = "../../../kernel/mem", version = "=0.0.0" }
-tairix-kernel-sched-eevdf = { path = "../../../kernel/sched/eevdf", version = "=0.0.0" }
-tairix-kernel-sec = { path = "../../../kernel/sec", version = "=0.0.0" }
-tairix-kernel-syscall = { path = "../../../kernel/syscall", version = "=0.0.0" }
-tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
-tairix-sync = { path = "../../../lib/sync", version = "=0.0.0" }
+tairix-itest-user-chassis = { path = "../user_chassis", version = "=0.0.0" }
+tairix-test-wait-vertical = { path = "../wait_vertical", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-itest-harness = { path = "../harness", version = "=0.0.0" }
-tairix-kernel-syscall = { path = "../../../kernel/syscall", version = "=0.0.0" }

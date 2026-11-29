@@ -16,9 +16,7 @@ name = "tairix-test-pcemu-qemu-x86-64"
 path = "src/main.rs"
 
 [target.'cfg(all(target_arch = "x86_64", target_os = "none"))'.dependencies]
-tairix-arch-x86_64 = { path = "../../../kernel/arch/x86_64", version = "=0.0.0", features = ["sched-arch"] }
-tairix-kernel = { path = "../../../kernel/tairix-kernel", version = "=0.0.0" }
-tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
 tairix-itest-witness = { path = "../witness", version = "=0.0.0" }
 tairix-test-pcemu = { path = "../pcemu_program", version = "=0.0.0", default-features = false }
 

@@ -22,6 +22,9 @@ path = "src/main.rs"
 # (`target_os = "none"`); on the host it is an inert stub so
 # `cargo build --workspace` / clippy still cover it.
 [target.'cfg(target_os = "none")'.dependencies]
+tairix-digits = { path = "../../../lib/digits", version = "=0.0.0" }
+tairix-test-mem-pin-wire = { path = "../mem_pin_wire", version = "=0.0.0" }
+tairix-test-program-support = { path = "../program_support", version = "=0.0.0" }
 tairix-rt = { path = "../../../lib/rt", version = "=0.0.0" }
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 

@@ -161,7 +161,7 @@ frame's `user_tp` slot and reloads the kernel's before any other register is
 touched, and the U-return path publishes the current hart's value and restores
 the user's. That also makes the thread pointer per-task, which is decision 7's
 prerequisite on riscv64. Write-up: `plans/OPEN-DEFECTS.md` D43; witness
-`tests/integration/tp_isolation_qemu_riscv64`.
+the thread-pointer vertical (`tests/integration/tp_vertical`).
 
 ### T2 — the process/thread-group split in the kernel state model
 

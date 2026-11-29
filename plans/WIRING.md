@@ -432,9 +432,9 @@ through the trait: riscv64 (`on_timer_interrupt`), aarch64
 tick handler through `TimerHal::dispatch_tick`, so the invoke lives in
 one place (§2.2); x86_64's vectored ISR keeps its LAPIC-ID/EOI dispatch
 and `TimerHal` is its HAL-facing surface. The *hardware* arming/re-arming
-stays in each port's `preempt` (§2.4). The `timer_preempt_qemu_{aarch64,
-riscv64}` verticals install the callback through `TimerHal` and stay
-green through the HAL. Driven per-port (not folded into
+stays in each port's `preempt` (§2.4). The timer vertical
+(`tests/integration/timer_vertical`, on aarch64 and riscv64) installs its
+callback through `TimerHal` and re-arms through it. Driven per-port (not folded into
 `conformance::run_all`) for the same reason as `irq` — the handle is
 constructed per port and reaches a port-private callback slot. Docs:
 `docs/src/architecture/modularity.md`, platform pages, `PLAN.md`.
@@ -442,9 +442,8 @@ constructed per port and reaches a port-private callback slot. Docs:
 - Define `Timer`; migrate the LAPIC-timer, generic-timer, SBI-timer, and
   `requestAnimationFrame` tick sources behind it, each driving the same
   scheduler-tick callback.
-- **Deliverable:** `timer_preempt_qemu_*` verticals still green on
-  aarch64 + riscv64 through the HAL; conformance asserts the callback
-  fires.
+- **Deliverable:** the timer vertical drives the callback through the HAL
+  on aarch64 + riscv64; conformance asserts the callback fires.
 
 ### Stage W5 — Context switch + MMU/paging + TLB shootdown HAL
 
@@ -469,14 +468,15 @@ build `unreachable!`. Each carries a host `passes_context_switch_
 conformance` test. wasm32 is an honest **n/a** (no register file/stack to
 swap; each "CPU" is a separate Web Worker module instance), no
 `ContextSwitchHal` (§2.1). The switch itself, like `enter_user`, is proven
-only under QEMU (the scheduler-drive verticals). The aarch64 native frame
-also carries the continuation's exact `DAIF`: first entry inherits the
-dispatcher's mask, while every resumed task/dispatcher restores its own
-saved mask after the stack and register restore. The
-`kthread_switch_qemu_aarch64` vertical runs two continuations with opposite
-IRQ-mask states through repeated real switches, preventing a blocking
-syscall from leaving a dispatcher IRQ-masked or inheriting another CPU's
-mask after migration. Docs:
+only under QEMU (the scheduler-drive verticals). Every port's native frame
+also carries the continuation's exact interrupt mask (`DAIF`,
+`sstatus.SIE`, `RFLAGS.IF`): first entry inherits the dispatcher's mask,
+while every resumed task/dispatcher restores its own saved mask after the
+stack and register restore. The kernel-thread switch vertical
+(`tests/integration/sched_vertical`) runs two continuations with opposite
+interrupt masks through repeated real switches on every port, preventing a
+blocking syscall from leaving a dispatcher masked or inheriting another
+CPU's mask after migration. Docs:
 `docs/src/architecture/modularity.md`,
 `docs/src/platform/{x86_64,aarch64,riscv64,wasm32}.md`, `PLAN.md`.
 
@@ -835,20 +835,20 @@ stricter `is_release_ready` gate rejects any `Pending`.
   all three arches went two-process; the aarch64 network path is now the
   two-process `netstack_autoload_qemu_aarch64`, `plans/NETWORK.md` N4e.)
 - **Shared bring-up (`tests/integration/virtio_qemu_support`).** The
-  `imp_mmio_aarch64` module behind `cfg(itest_aarch64)` reaches the
-  apertures through the kernel's register map and its DMA frames through
-  the RAM map, provisions the transport through the capability-gated
-  `KernelMmioMapper`, walks the DTB for the device's GICv2 SPI, wires the
-  EL1 device-IRQ dispatch to a `kernel/irq` `IrqTable` over a
-  `GicController` bridge, and parks on a race-free `wfi` (DAIF-masked).
-  The device-agnostic lifecycle and the device round-trip tails are the
-  *same* shared code the riscv64 / x86_64 verticals run (§2.2);
-  `dtb_total_size` moved into the shared `common` module.
+  verticals boot the production pipeline under the boot chassis. The
+  harness's `mmio` module over its aarch64 board reaches the apertures
+  through the kernel's register map and its DMA frames through the RAM
+  map, provisions the transport through the capability-gated
+  `KernelMmioMapper`, binds the slot's GIC SPI on the production IRQ table
+  through `floor_irq::LineHost`, and parks through `IrqParkWaiter`. The
+  lifecycle and the device round-trip tails are the same shared code the
+  riscv64 / x86_64 verticals run.
 - **DTB hand-off.** QEMU's `-kernel <ELF>` aarch64 path treats the image
   as bare firmware and passes no DTB pointer (x0 = 0), so each vertical
   embeds the canonical `virt` DTB, dumped at build time by
   `qemu-system-aarch64 ... dumpdtb` (gated to the aarch64-none target),
-  and hands those bytes to the scenario. The transport bases and SPIs in
+  which the production boot reads and records (`boot_tree`). The transport
+  bases and SPIs in
   that blob are the stable `virt`-board layout, independent of which slot
   the backing device lands on.
 - **Verified:** the vertical exits `0` under `qemu-system-aarch64 -M virt`
@@ -860,35 +860,33 @@ stricter `is_release_ready` gate rejects any `Pending`.
   vertical, the EL1/GICv2 analogue of `framebuffer_display_qemu_riscv64`:
   `tests/integration/framebuffer_display_qemu_aarch64`
   (`tairix-test-framebuffer-display-qemu-aarch64`) programs QEMU's `ramfb`
-  over `fw_cfg`, assembles the geometry as a `FramebufferConfig`, loads
-  the signed framebuffer `.rxe` through `tairix_drvhost::Host`, and drives
-  `load → use → unload → reload` (mapping the surface through the
-  capability-gated `KernelMmioMapper` and reading the presented pixels
-  back through an independent window). QEMU-green and enrolled in
-  `tools/xtask/src/commands/qemu_tests.rs` (`ramfb: true`).
-- **Shared, not duplicated (§2.2).** The port entry arms FP/SIMD, the
-  vectors and the kernel root before either vertical runs, and both reach
-  the direct map through the kernel's own register and RAM maps; the
-  serial/semihosting env is the one public `AArch64QemuEnv`. The `fw_cfg`
-  MMIO transport (`MmioDma`) is byte-identical on
-  the riscv64 and aarch64 `virt` boards, so it was moved into the shared
-  `lib/fwcfg` crate (`tairix-fwcfg`) and now serves both display verticals (the
-  riscv64 vertical's local copy was deleted); only the x86_64 IOport
-  transport stays distinct. The display driver lifecycle is the per-arch
-  sibling of the riscv64/x86_64 display scenarios (the established
-  per-vertical pattern), differing only in the EL1 bring-up + embedded DTB.
+  over `fw_cfg`, loads the signed framebuffer `.rxe` through the production
+  load gate (`tests/integration/driver_gate`), and drives
+  `load → use → reload → use → unload` (mapping the surface through the
+  capability-gated `KernelMmioMapper` and reading every presented frame
+  back through an independent window), then the seat-lease and multi-seat
+  phases. Enrolled in `tools/xtask/src/commands/qemu_tests.rs`
+  (`ramfb: true`).
+- **Shared, not duplicated.** The display scenario is one vertical
+  (`tests/integration/framebuffer_display_vertical`) every `ramfb` port runs
+  over its production boot, each shell supplying only its `fw_cfg`
+  transport and RAM map. The `fw_cfg` MMIO transport (`MmioDma`) is
+  byte-identical on the riscv64 and aarch64 `virt` boards and lives in
+  `lib/fwcfg` (`tairix-fwcfg`); only the x86_64 IOport transport stays
+  distinct.
 - **Input (landed).** aarch64 now runs the virtio-input vertical, the
   `virt`-board analogue of the x86 PS/2 vertical, filling the `input` row
   of the §1 QEMU matrix: `tests/integration/input_virtio_mmio_qemu_aarch64`
-  (`tairix-test-input-virtio-mmio-qemu-aarch64`) reuses the same
-  embedded-DTB path, builds the virtio-MMIO
-  transport, arms the GICv2 SPI, loads the signed virtio-input `.rxe`, and
-  drives `load → use → unload → reload`. Enrolled with `keyboard: Some(..)`.
+  (`tairix-test-input-virtio-mmio-qemu-aarch64`) is the shared harness's
+  `KEYPRESS` vertical over the production boot: it provisions the slot,
+  binds its SPI on the production table, loads the signed virtio-input
+  `.rxe` through the load gate, and drives `load → reload → use → unload`.
+  Enrolled with `keyboard: Some(..)`.
 - **New driver + shared tail (§2.2).** `drivers/input/virtio_input`
   (`tairix-drv-input-virtio-input`) implements the `Input` trait over the
-  bus-agnostic `lib/virtio` transport; the device round-trip tail
-  `virtio_input_keypress` lives in the shared `virtio_qemu_support` crate,
-  so a riscv64 MMIO sibling is a thin new bin. The driver **pre-posts a
+  bus-agnostic `lib/virtio` transport; the key-decode tail lives in the
+  shared `virtio_qemu_support` crate's `KEYPRESS` vertical, so every port's
+  sibling is a one-line shell. The driver **pre-posts a
   pool of eventq buffers** — QEMU's virtio-input completes a buffer per
   event of a report, so a keypress's `EV_KEY` *and* its `EV_SYN` each need
   one in flight — and negotiates `VIRTIO_F_VERSION_1`.
@@ -915,17 +913,12 @@ is now full.
 
 - **New vertical, thin by design (§2.2).**
   `tests/integration/input_virtio_mmio_qemu_riscv64`
-  (`tairix-test-input-virtio-mmio-qemu-riscv64`) reuses the exact
-  `imp_mmio` bring-up the riscv64 blk vertical runs (DTB virtio-MMIO
-  walk, `CAP_MMIO_MAP`-gated `MmioTransport`, PLIC source + S-mode trap
-  dispatch, `KernelVirtioHost`), then loads the signed virtio-input `.rxe`
-  and drives `load → use → unload → reload`. It differs from the blk
-  vertical only in the device id (`18`, virtio-input) and the resolver
-  binding the image to `tairix_drv_input_virtio_input::register`; the
-  `virtio_input_keypress` key-decode tail is the same shared
-  `virtio_qemu_support` code the aarch64 vertical runs. No new driver and
-  no new shared scaffolding were needed — the W11-B work left this a thin
-  bin, exactly as planned. Enrolled with `keyboard: Some(..)`.
+  (`tairix-test-input-virtio-mmio-qemu-riscv64`) is the same shared
+  `KEYPRESS` vertical over the riscv64 production boot: the harness's
+  riscv64 bring-up (the tree's virtio-MMIO slot, a `CAP_MMIO_MAP`-gated
+  `MmioTransport`, its PLIC source bound on the production table), then
+  the signed virtio-input `.rxe` through the load gate,
+  `load → reload → use → unload`. Enrolled with `keyboard: Some(..)`.
 - **Real injected key (`tools/qemu`).** The runner's monitor key-injection
   path (drain serial → on readiness marker `sendkey` over a private-socket
   QEMU monitor held open until run end) is architecture-neutral; the only
@@ -966,14 +959,11 @@ is deleted.
   fail-closed).
 - **All consumers migrated; duplicate deleted (§2.2).**
   `drivers/bus/mmio` (`enumerate`/`lib`/`tests`) and the verticals
-  `virtio_qemu_support` (`imp_mmio` riscv64 PLIC + `imp_mmio_aarch64`
-  GICv2 SPI), `fwcfg`, and `framebuffer_display_qemu_{aarch64,riscv64}`
+  `virtio_qemu_support` (each slot's PLIC source or GIC SPI), `fwcfg`, and
+  `framebuffer_display_vertical`
   now parse through `tairix_fdt::Fdt`; their `tairix-util` dependency was
   swapped for `tairix-fdt`. `lib/util/src/dtb.rs` and `pub mod dtb` are
-  removed (`lib/util` retains only `fmt`). The aarch64 IPI/SMP vertical's
-  named `hvc` conduit is unaffected — that is QEMU's no-DTB-pointer ELF
-  boot, not a parser gap, and the production path already discovers the
-  conduit through `lib/fdt`.
+  removed (`lib/util` retains only `fmt`).
 - **Verified:** `lib/fdt` (17) and `tairix-drv-bus-mmio` (13) host tests
   pass; every migrated vertical compiles for `aarch64-unknown-none` and
   `riscv64gc-unknown-none-elf` (the `itest_*` cfgs under which the code is
@@ -1178,12 +1168,10 @@ DTB-embedding device verticals had grown.
   parse the full ARM `virt` tree at runtime through `tairix_fdt::Fdt` (e.g.
   `device_spi_number` walks `virtio,mmio` `reg`/`interrupts`; the display
   vertical reads the `fw_cfg` base).
-- **The PSCI conduit.** `ipi_smp_qemu_aarch64` reads it from its embedded
-  tree with `fdt::psci_method` and refuses one other than the board's
-  `hvc`. `cross_cpu_tlb_shootdown_qemu_aarch64` embeds no tree, so it names
-  the board's conduit directly — test-environment knowledge on par with
-  the fixed two-core MPIDR layout — and the production discovery path
-  (`fdt::psci_method`) stays host-tested + conformance-gated (W1).
+- **The PSCI conduit.** The SMP verticals (`tests/integration/smp_vertical`)
+  read it from their embedded tree with `fdt::psci_method` and refuse one
+  other than the board's `hvc`, and take every core's MPIDR and the boot
+  core from the same tree.
 - **One `dumpdtb` path.** An aarch64 vertical's device-tree fixture comes
   from the harness (`tairix_itest_harness::aarch64_virt_guest_build` and its
   siblings, over the unit-testable `dump_virt_dtb_args`), whatever else its

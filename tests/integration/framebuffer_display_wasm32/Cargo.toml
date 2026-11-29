@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-framebuffer-display-wasm32"
-description = "Stage W (plans/WIRING.md) wasm32 display vertical: boot the wasm32 Arch HAL in a real browser, load the signed generic framebuffer display `.rxe` through tairix_drvhost::Host, and drive it through load -> use (Framebuffer::open + present over a capability-gated linear-memory MmioMapper) -> unload -> reload, presenting each frame to an HTML canvas and proving the pixels survive the canvas round-trip. The wasm32 analogue of the framebuffer_display_qemu_{riscv64,aarch64} verticals."
+description = "Stage W (plans/WIRING.md) wasm32 display vertical: boot the wasm32 Arch HAL in a real browser, load the signed generic framebuffer display `.rxe` through the production load gate, and drive it through load -> use (Framebuffer::open + present over a capability-gated linear-memory MmioMapper) -> reload -> use -> unload, presenting each frame to an HTML canvas and proving the pixels survive the canvas round-trip. The wasm32 analogue of the framebuffer_display_qemu_{riscv64,aarch64} verticals."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -26,21 +26,16 @@ workspace = true
 crate-type = ["cdylib"]
 path = "src/lib.rs"
 
-# The wasm32 port, the driver host, and the framebuffer driver are
-# linked only when building for the browser target; a host build has no
-# dependencies and an empty body (the `itest_wasm32`
-# cfg, not a raw target predicate, selects the kernel body in source).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 tairix-arch-wasm32 = { path = "../../../kernel/arch/wasm32", version = "=0.0.0" }
-tairix-kalloc = { path = "../../../lib/kalloc", version = "=0.0.0" }
 tairix-caps = { path = "../../../lib/caps", version = "=0.0.0" }
-tairix-crypto = { path = "../../../lib/crypto", version = "=0.0.0" }
-tairix-drvhost = { path = "../../../userland/system/drvhost", version = "=0.0.0" }
 tairix-display = { path = "../../../lib/display", version = "=0.0.0", features = ["test-support"] }
+tairix-itest-driver-gate = { path = "../driver_gate", version = "=0.0.0" }
+tairix-kalloc = { path = "../../../lib/kalloc", version = "=0.0.0" }
 tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+tairix-test-framebuffer-display-vertical = { path = "../framebuffer_display_vertical", version = "=0.0.0" }
 
 [build-dependencies]
-tairix-crypto = { path = "../../../lib/crypto", version = "=0.0.0" }
-tairix-itest-harness = { path = "../harness", version = "=0.0.0" }
+tairix-itest-harness = { path = "../harness", version = "=0.0.0", features = ["driver-image"] }
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }

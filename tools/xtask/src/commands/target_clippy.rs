@@ -69,13 +69,16 @@
 //! browser verticals from `wasm_tests`' own table. Without it the `wasm32`
 //! backend would be the one Tier-1 configuration nothing ever lints.
 //!
-//! ## What is *not* here: the QEMU guests
+//! ## The QEMU guest passes
 //!
-//! The enrolled QEMU guests under `tests/integration/` are test support, not
-//! product, and they are **not** linted by this stage. That is a known gap,
-//! staged in `plans/CODEVERIFY.md` with the commands and counts: the
-//! guests are near-identical triplicates per architecture, so cleaning them
-//! means first hoisting their shared logic into `tests/integration/harness`.
+//! The QEMU guests are test support rather than product, but their kernels
+//! and the programs those kernels embed are freestanding code no host pass
+//! can see. Per target, one pass lints every kernel the QEMU stage enrols
+//! for it — the same selection, in one invocation, as that stage builds —
+//! and another the guest programs: every image a build script in those
+//! kernels' dependency closure names to the harness, so an image is linted
+//! exactly where a kernel carries it, and every fixture bundle the stage
+//! composes into a disk's stores, which runs on any target.
 //!
 //! `--all-targets` is deliberately absent throughout: a bare-metal target has
 //! no test harness, so the unit-test targets cannot link there. The host pass
@@ -87,7 +90,7 @@ use std::path::Path;
 use tairix_itest_harness::pie::PieArch;
 
 use super::deps_check::{self, Crate};
-use super::wasm_tests;
+use super::{qemu_tests, wasm_tests};
 use crate::{Context, LONG_BUILD_COMMAND_TIMEOUT};
 
 /// Lint the shipped product tree for every Tier-1 target.
@@ -136,6 +139,10 @@ pub fn run(ctx: &Context, args: &[OsString]) -> Result<(), String> {
             super::KERNEL_DIAGNOSTICS_FEATURES,
             args,
         )?;
+        let guests = qemu_tests::packages(arch.target_triple());
+        lint(ctx, arch.target_triple(), "qemu guests", &guests, args)?;
+        let programs = guest_programs(&ctx.workspace_root, &crates, &guests)?;
+        lint(ctx, arch.target_triple(), "guest programs", &programs, args)?;
     }
     let (wasm_target, wasm_verticals) = wasm_tests::packages();
     lint(ctx, wasm_target, "arch", &wasm_arch(&crates), args)?;
@@ -157,6 +164,82 @@ fn lib_programs<'a>(root: &Path, crates: &'a [Crate]) -> Result<Vec<&'a str>, St
         }
     }
     Ok(programs)
+}
+
+/// The guest programs `kernels` run: every package a build script in their
+/// dependency closure names to the harness as an image, and every fixture
+/// bundle — a program on the user runtime no build script names, which the
+/// QEMU stage composes into a disk's stores for whichever target it boots.
+fn guest_programs<'a>(
+    root: &Path,
+    crates: &'a [Crate],
+    kernels: &[&str],
+) -> Result<Vec<&'a str>, String> {
+    let fixtures: Vec<&str> = crates
+        .iter()
+        .filter(|c| c.rel_dir.starts_with("tests/"))
+        .map(|c| c.name.as_str())
+        .collect();
+    let images = images_of(root, crates, &fixtures)?;
+    let mut programs = images_of(root, crates, kernels)?;
+    for bundle in crates.iter().filter(|c| {
+        c.rel_dir.starts_with("tests/")
+            && c.deps.iter().any(|dep| dep == "tairix-rt")
+            && !images.contains(&c.name.as_str())
+    }) {
+        programs.push(bundle.name.as_str());
+    }
+    programs.sort_unstable();
+    programs.dedup();
+    Ok(programs)
+}
+
+/// The packages a build script in the dependency closure of `seeds` names to
+/// the harness to cross-build as an image.
+fn images_of<'a>(root: &Path, crates: &'a [Crate], seeds: &[&str]) -> Result<Vec<&'a str>, String> {
+    let mut closure: Vec<&Crate> = Vec::new();
+    let mut pending: Vec<&str> = seeds.to_vec();
+    while let Some(name) = pending.pop() {
+        if closure.iter().any(|c| c.name == name) {
+            continue;
+        }
+        let Some(member) = crates.iter().find(|c| c.name == name) else {
+            continue;
+        };
+        closure.push(member);
+        pending.extend(member.deps.iter().map(String::as_str));
+    }
+    let mut images: Vec<&str> = Vec::new();
+    for member in closure.iter().filter(|c| c.rel_dir.starts_with("tests/")) {
+        let script = root.join(&member.rel_dir).join("build.rs");
+        let Ok(text) = std::fs::read_to_string(&script) else {
+            continue;
+        };
+        for name in named_guests(&text) {
+            let image = crates.iter().find(|c| c.name == name).ok_or_else(|| {
+                format!(
+                    "target-clippy: {} cross-builds `{name}`, which is no workspace member",
+                    script.display()
+                )
+            })?;
+            if !images.contains(&image.name.as_str()) {
+                images.push(image.name.as_str());
+            }
+        }
+    }
+    Ok(images)
+}
+
+/// The packages a fixture build script hands the harness to cross-build: an
+/// image's `package` and a C program's `runtime`.
+fn named_guests(script: &str) -> impl Iterator<Item = &str> {
+    script.lines().filter_map(|line| {
+        let line = line.trim();
+        let quoted = line
+            .strip_prefix("package: \"")
+            .or_else(|| line.strip_prefix("runtime: \""))?;
+        quoted.split_once('"').map(|(name, _)| name)
+    })
 }
 
 /// `arch`'s own architecture backend, by itself.
@@ -446,6 +529,72 @@ mod tests {
             // No bare-metal triple can compile the browser backend.
             assert!(!dirs.contains(&WASM_BACKEND_DIR));
         }
+    }
+
+    /// The guest programs of `arch`'s enrolled kernels.
+    fn programs_of(crates: &[Crate], arch: PieArch) -> Vec<&str> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("the workspace root");
+        let kernels = qemu_tests::packages(arch.target_triple());
+        guest_programs(root, crates, &kernels).expect("every named guest is a member")
+    }
+
+    /// Every program a guest kernel runs on the user runtime is linted on a
+    /// target that carries it, so none ships unlinted.
+    #[test]
+    fn every_guest_program_is_linted_where_a_kernel_embeds_it() {
+        let crates = graph();
+        let linted: Vec<&str> = PieArch::ALL
+            .iter()
+            .flat_map(|&arch| programs_of(&crates, arch))
+            .collect();
+        let programs = crates.iter().filter(|c| {
+            c.rel_dir.starts_with("tests/integration/") && c.deps.iter().any(|d| d == "tairix-rt")
+        });
+        for program in programs {
+            assert!(
+                linted.contains(&program.name.as_str()),
+                "{} is linted on no target",
+                program.name
+            );
+        }
+    }
+
+    /// A program built for one architecture alone is linted there and nowhere
+    /// else, where it is not a program at all.
+    #[test]
+    fn a_program_is_linted_only_where_a_kernel_carries_it() {
+        let crates = graph();
+        let tp = "tairix-test-tp-probe";
+        assert!(programs_of(&crates, PieArch::Riscv64).contains(&tp));
+        assert!(!programs_of(&crates, PieArch::Aarch64).contains(&tp));
+        assert!(!programs_of(&crates, PieArch::X86_64).contains(&tp));
+    }
+
+    /// The kernel pass is the QEMU stage's own selection, whole.
+    #[test]
+    fn the_guest_pass_lints_every_kernel_the_qemu_stage_builds() {
+        let crates = graph();
+        for &arch in PieArch::ALL {
+            let kernels = qemu_tests::packages(arch.target_triple());
+            assert!(!kernels.is_empty(), "{}", arch.target_triple());
+            for kernel in &kernels {
+                assert!(crates.iter().any(|c| c.name == *kernel), "{kernel}");
+            }
+        }
+    }
+
+    /// A build script names a guest by the field the harness takes it in.
+    #[test]
+    fn a_guest_is_read_off_its_image_or_runtime_field() {
+        let script =
+            "Image {\n    package: \"tairix-a\",\n}\nruntime: \"tairix-b\",\n// package: x\n";
+        assert_eq!(
+            named_guests(script).collect::<Vec<_>>(),
+            ["tairix-a", "tairix-b"]
+        );
     }
 
     /// The browser backend is the one Tier-1 configuration no other pass can

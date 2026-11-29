@@ -1,12 +1,11 @@
 //! `SP11c` demand-grown stack fixture: a minimal, separately-linked pure-Rust
-//! EL0 program built once and driven in four argv-selected roles.
+//! user-mode program built once and driven in four argv-selected roles.
 //!
-//! The consuming verticals (`tests/integration/stack_grow_qemu_aarch64` /
-//! `…_riscv64`; the x86_64 twin is staged, `plans/SPAWN.md` `SP11e`)
-//! register this one `rxe` under role-selecting
-//! argument vectors (`tairix_rt::arg(1)`) whose numeric parameters they
-//! derive from the one shared stack policy (`spawn_layout`), so no policy
-//! constant is ever duplicated into this program:
+//! The stack-growth vertical (`tests/integration/stack_grow_vertical`)
+//! registers this one `rxe` under each role's path and word
+//! (`tairix_test_stack_grow_wire`), with numeric parameters it derives from
+//! the kernel's one stack policy (`spawn_layout`), so no policy constant is
+//! duplicated into this program:
 //!
 //! * **`parent`** — spawns the three child roles below through the
 //!   production `spawn` syscall and reaps each through the production
@@ -42,31 +41,18 @@
 // --- Pure-Rust program --------------------------------------------------
 #[cfg(freestanding)]
 mod program {
-    use tairix_abi::{LimitKind, ResourceLimit, FAULT_EXIT_STATUS};
+    use tairix_abi::{LimitKind, ResourceLimit, FAULT_EXIT_STATUS, PAGE_SIZE};
+    use tairix_digits::decimal::parse;
+    use tairix_test_program_support::run_children;
+    use tairix_test_stack_grow_wire::Role;
 
-    /// Page size shared by every Tier-1 MMU target this fixture runs on.
-    const PAGE: u64 = 4096;
+    /// The page size, in the width the address arithmetic below works in.
+    const PAGE: u64 = PAGE_SIZE as u64;
 
     /// Stack bytes one `burn` frame occupies (its buffer; the true frame is
     /// slightly larger with the saved registers, so recursing
     /// `target / FRAME_BYTES` frames touches *at least* `target` bytes).
     const FRAME_BYTES: usize = 2048;
-
-    /// Parse a decimal `u64` argument, or `None` on any malformed byte
-    /// (fail closed — a wiring defect must fail the role, never default).
-    fn parse_u64(bytes: &[u8]) -> Option<u64> {
-        if bytes.is_empty() {
-            return None;
-        }
-        let mut acc: u64 = 0;
-        for &b in bytes {
-            if !b.is_ascii_digit() {
-                return None;
-            }
-            acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-        }
-        Some(acc)
-    }
 
     /// Recurse `frames` levels, each touching a [`FRAME_BYTES`] buffer with
     /// per-frame sentinel bytes and re-verifying them on unwind — so a page
@@ -108,7 +94,7 @@ mod program {
     /// The `grow` role body: recurse past the committed top to at least
     /// `arg(2)` bytes of live stack and verify every frame survived.
     fn grow() -> i32 {
-        let Some(target) = tairix_rt::arg(2).and_then(parse_u64) else {
+        let Some(target) = tairix_rt::arg(2).and_then(parse) else {
             return 20;
         };
         let frames = target / FRAME_BYTES as u64;
@@ -126,10 +112,10 @@ mod program {
     /// the bound must kill the task (exit 139); every return here is a
     /// distinct failure the parent will surface.
     fn limit() -> i32 {
-        let Some(limit) = tairix_rt::arg(2).and_then(parse_u64) else {
+        let Some(limit) = tairix_rt::arg(2).and_then(parse) else {
             return 30;
         };
-        let Some(target) = tairix_rt::arg(3).and_then(parse_u64) else {
+        let Some(target) = tairix_rt::arg(3).and_then(parse) else {
             return 31;
         };
         let Ok(bound) = ResourceLimit::new(limit, limit) else {
@@ -150,7 +136,7 @@ mod program {
     /// fault-kill the task (exit 139); every return here is a distinct
     /// failure the parent will surface.
     fn guard() -> i32 {
-        let Some(reserve) = tairix_rt::arg(2).and_then(parse_u64) else {
+        let Some(reserve) = tairix_rt::arg(2).and_then(parse) else {
             return 40;
         };
         // The startup path (`_start` → the runtime driver → this frame)
@@ -172,52 +158,29 @@ mod program {
         42
     }
 
-    /// Spawn the child registered at `path` and reap it, asserting it exited
-    /// with `expected`. Returns `0` on success or `fail_code` on any
-    /// mismatch or syscall failure.
-    fn run_child(path: &[u8], expected: i32, fail_code: i32) -> i32 {
-        let pid = tairix_rt::spawn(path);
-        if pid <= 0 {
-            return fail_code;
-        }
-        let mut code = 0i32;
-        if tairix_rt::wait_exit(pid, &mut code) < 0 {
-            return fail_code + 1;
-        }
-        if code != expected {
-            return fail_code + 2;
-        }
-        0
-    }
-
     /// The `parent` role body: drive the three children through the
-    /// production spawn + wait path and assert their exit codes.
+    /// production spawn + wait path and assert their exit statuses.
     fn parent() -> i32 {
-        let failed = run_child(b"/bin/sg-grow", 0, 10);
-        if failed != 0 {
-            return failed;
-        }
-        let failed = run_child(b"/bin/sg-limit", FAULT_EXIT_STATUS, 13);
-        if failed != 0 {
-            return failed;
-        }
-        let failed = run_child(b"/bin/sg-guard", FAULT_EXIT_STATUS, 16);
-        if failed != 0 {
-            return failed;
-        }
-        0
+        run_children(
+            10,
+            &[
+                (Role::Grow.path(), 0),
+                (Role::Limit.path(), FAULT_EXIT_STATUS),
+                (Role::Guard.path(), FAULT_EXIT_STATUS),
+            ],
+        )
     }
 
-    /// Program entry point: dispatch on the role argument the registry entry
+    /// Program entry point: dispatch on the role word the registry row
     /// pinned (`arg(1)`). An absent or unknown role is a wiring defect and a
     /// distinct failure code (fail closed, never a default role).
     fn main() -> i32 {
-        match tairix_rt::arg(1) {
-            Some(b"parent") => parent(),
-            Some(b"grow") => grow(),
-            Some(b"limit") => limit(),
-            Some(b"guard") => guard(),
-            _ => 5,
+        match tairix_rt::arg(1).and_then(Role::of_word) {
+            Some(Role::Parent) => parent(),
+            Some(Role::Grow) => grow(),
+            Some(Role::Limit) => limit(),
+            Some(Role::Guard) => guard(),
+            None => 5,
         }
     }
 

@@ -4,7 +4,6 @@
 //! the port's sources; the needles live here, where none can match itself.
 
 use std::path::Path;
-use std::vec::Vec;
 
 use tairix_fuzzseed::asm::{invocations, mnemonic, template_instructions};
 
@@ -54,27 +53,34 @@ fn accrues_fflags(op: &str) -> bool {
     )
 }
 
+/// The CSR operand a Zicsr instruction writes, as spelled, or `None` for an
+/// instruction that is not one.
+pub(crate) fn written_csr(instruction: &str) -> Option<&str> {
+    let op = mnemonic(instruction)?.to_ascii_lowercase();
+    let mut operands = instruction
+        .split_once(' ')
+        .map_or("", |(_, operands)| operands)
+        .split(',')
+        .map(str::trim);
+    match op.as_str() {
+        "csrw" | "csrs" | "csrc" | "csrwi" | "csrsi" | "csrci" => operands.next(),
+        "csrrw" | "csrrs" | "csrrc" | "csrrwi" | "csrrsi" | "csrrci" => operands.nth(1),
+        _ => None,
+    }
+}
+
 /// Whether `instruction` may write `fflags` or the vector status.
 fn writes_covered_state(instruction: &str) -> bool {
     let Some(op) = mnemonic(instruction) else {
         return false;
     };
     let op = op.to_ascii_lowercase();
-    let operands: Vec<&str> = instruction
-        .split_once(' ')
-        .map_or("", |(_, operands)| operands)
-        .split(',')
-        .collect();
-    match op.as_str() {
-        "fscsr" | "fsflags" | "fsflagsi" => true,
-        "csrw" | "csrs" | "csrc" | "csrwi" | "csrsi" | "csrci" => {
-            operands.first().is_some_and(|csr| names_covered_csr(csr))
-        }
-        "csrrw" | "csrrs" | "csrrc" | "csrrwi" | "csrrsi" | "csrrci" => {
-            operands.get(1).is_some_and(|csr| names_covered_csr(csr))
-        }
-        _ => op.starts_with("vset") || accrues_fflags(&op),
+    if let Some(csr) = written_csr(instruction) {
+        return names_covered_csr(csr);
     }
+    matches!(op.as_str(), "fscsr" | "fsflags" | "fsflagsi")
+        || op.starts_with("vset")
+        || accrues_fflags(&op)
 }
 
 #[test]

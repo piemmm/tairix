@@ -64,10 +64,10 @@ impl Doorbell for &'static Hart {
 type Controller = AiaIrqController<&'static Hart, &'static Hart, &'static Hart>;
 
 fn controller(sources: u32, ids: u32) -> (&'static Hart, &'static Controller) {
-    let hart: &'static Hart = Box::leak(Box::default());
+    let hart: &'static Hart = tairix_kernel_core::forever(Box::default());
     let aplic = Aplic::take_msi(hart, sources).unwrap();
     let imsic = Imsic::take(hart, ids).unwrap();
-    let controller = Box::leak(Box::new(
+    let controller = tairix_kernel_core::forever(Box::new(
         AiaIrqController::new(aplic, imsic, hart, 2).unwrap(),
     ));
     (hart, controller)
@@ -79,7 +79,7 @@ fn files(count: usize) -> &'static [Mrif] {
             words: core::array::from_fn(|_| AtomicU64::new(u64::MAX)),
         })
         .collect();
-    Box::leak(files.into_boxed_slice())
+    tairix_kernel_core::forever(files.into_boxed_slice())
 }
 
 #[test]

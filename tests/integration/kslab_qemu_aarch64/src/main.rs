@@ -1,40 +1,8 @@
-//! `plans/FIX-KHEAP.md` slab-tier QEMU integration test: the kernel heap
-//! serves a page-sized allocation out of **exactly one physical frame**,
-//! addressed through the live direct map, and gives its pages back.
-//!
-//! ## Why this exists
-//!
-//! The slab tier's whole claim is arithmetic that only holds if the frame it
-//! draws is genuinely usable memory: one frame per page-sized object, no
-//! header, no remap-window slot, and the frame returned when the page drains.
-//! Host tests prove the bookkeeping over a simulated physical map; this proves
-//! it against a real frame allocator and a real MMU, where a mistranslated or
-//! non-invertible direct map would silently strand every page.
-//!
-//! ## What this test asserts
-//!
-//! 1. Before a page supply is installed, the slab carves its pages out of the
-//!    bootstrap `.bss` region, so the kernel has a working heap from the first
-//!    allocation.
-//! 2. With the production `kernel/mem::FramePages` supply installed, a `PAGE_SIZE`
-//!    allocation costs exactly one frame, starts at a page boundary (so it
-//!    carries no header), and comes from the frame pool rather than the
-//!    bootstrap region.
-//! 3. That page is genuinely writable end to end under the live MMU: the whole
-//!    page is scribbled and read back.
-//! 4. A drained page is kept back once — the next allocation reuses it without
-//!    touching the frame allocator — and the one after that is returned, so an
-//!    idle class holds a single page.
-//! 5. Every size class round-trips: each is aligned to its own width, and a
-//!    freed object is handed straight back out.
-//! 6. A request above the granule still comes from the byte-granular tier.
-//!
-//! ## How it differs from a production kernel
-//!
-//! It links the arch port, `kernel/mem`, and the allocator, and supplies its
-//! own `kernel_main` and a page-only heap source — the shape a port with a
-//! direct map but no remap window presents. The QEMU-exit shortcut lives in
-//! this dedicated bin, never behind a Cargo feature on a production crate.
+//! `plans/FIX-KHEAP.md` slab tier on the aarch64 `virt` board: the kernel heap
+//! serves a page-sized allocation out of exactly one frame, addressed through
+//! the live direct map, and gives its pages back. Host tests prove the
+//! bookkeeping over a simulated map; only a real frame allocator and MMU show
+//! a mistranslated or non-invertible direct map stranding every page.
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]
@@ -43,66 +11,56 @@
 #[cfg(itest_aarch64)]
 extern crate alloc;
 
-// --- Freestanding test bin (`aarch64-unknown-none`) ----------------
-
 #[cfg(itest_aarch64)]
 mod kernel {
     use core::alloc::{GlobalAlloc, Layout};
-    use core::num::NonZeroU16;
-    use core::panic::PanicInfo;
     use core::ptr::NonNull;
 
     use alloc::boxed::Box;
 
-    use tairix_abi::PAGE_SIZE;
+    use tairix_abi::{PAGE_SHIFT, PAGE_SIZE};
     use tairix_arch_aarch64::paging;
-    use tairix_arch_aarch64::{handle_panic_via_serial, qemu_exit, SERIAL_SINK};
-    use tairix_itest_finisher::fail_point;
-    use tairix_kalloc::{Arena, FreeListAllocator, HeapSource};
+    use tairix_itest_port_kernel::{fail_with, frame_phys, note, pass, Boot};
+    use tairix_kalloc::{Arena, HeapSource};
     use tairix_kernel::aarch64::spawn_producer::SPAWN_TABLE_PHYSMAP;
+    use tairix_kernel_core::forever;
     use tairix_kernel_mem::{
         BootMemoryMap, FrameAllocator, FramePages, MemoryRegion, PhysAddr, RegionKind,
     };
-    use tairix_log::{log, Event, Field, FieldValue, Level};
+    use tairix_log::{Field, FieldValue};
 
-    /// Stable audit-event ids for the QEMU transcript.
-    const TEST_START: tairix_log::EventId = tairix_log::EventId(4370);
-    const TEST_PASS: tairix_log::EventId = tairix_log::EventId(4371);
-    const TEST_FAIL: tairix_log::EventId = tairix_log::EventId(4372);
-    /// Failure finisher code. One site: every check reports through `fail`.
-    const FAIL_CHECK: NonZeroU16 = fail_point!(2);
-
-    /// The test's heap, in bytes.
+    /// The heap's bootstrap region, in bytes: what the slab carves pages from
+    /// before a supply is installed.
     const HEAP_BYTES: usize = 2 * 1024 * 1024;
 
-    /// The global allocator's arena.
-    static HEAP: Arena<HEAP_BYTES> = Arena::ZERO;
-
-    /// The allocator under test, registered exactly as a real image does.
-    ///
-    /// SAFETY: the page-aligned `HEAP` static outlives the binary and the
-    /// allocator is its only consumer.
-    #[global_allocator]
-    static ALLOCATOR: FreeListAllocator =
-        unsafe { FreeListAllocator::new(HEAP.as_mut_ptr(), HEAP_BYTES) };
-
-    /// Frames the test's physical pool holds (1 MiB), plenty for a handful of
-    /// slab pages per class.
+    /// Frames the physical pool holds: plenty for a few slab pages per class.
     const POOL_PAGES: usize = 256;
 
-    /// Page-aligned pool the frame allocator is built over.
-    static FRAME_POOL: Arena<{ PAGE_SIZE * POOL_PAGES }> = Arena::ZERO;
+    /// The physical pool, in bytes.
+    const POOL_BYTES: usize = PAGE_SIZE * POOL_PAGES;
 
-    /// Where [`FRAME_POOL`] lies in physical memory.
-    fn pool_phys() -> u64 {
-        paging::image_phys(FRAME_POOL.as_mut_ptr() as u64)
+    tairix_itest_finisher::failure_table! {
+        /// Why the slab-tier vertical failed.
+        enum Step {
+            /// A check failed; the `check` field names it.
+            Check = 2 => "a slab-tier check failed",
+        }
     }
 
-    /// A heap source that supplies **pages only** — the shape a port with a
-    /// direct map but no kernel remap window presents. Its byte-granular tier
-    /// then stays on the bootstrap region, which is what this vertical wants:
+    // Defines `HEAP` and `ALLOCATOR`, the allocator under test, registered as
+    // every image registers it.
+    tairix_itest_port_kernel::heap!(HEAP_BYTES);
+    tairix_itest_port_kernel::serial_panic!();
+    tairix_itest_port_kernel::entry!(main);
+
+    /// The pool the frame allocator is built over.
+    static FRAME_POOL: Arena<POOL_BYTES> = Arena::ZERO;
+
+    /// A source of pages only, the shape of a port with a direct map and no
+    /// remap window: the byte-granular tier stays on the bootstrap region, so
     /// every frame the pool loses is one the slab took.
     struct PageOnlySource {
+        /// The production page supply.
         pages: FramePages,
     }
 
@@ -122,235 +80,215 @@ mod kernel {
         }
     }
 
-    /// Forward to the shared aarch64 panic bridge (parks the CPU; the run then
-    /// times out and the harness reports the failure).
-    #[panic_handler]
-    fn tairix_kslab_aarch64_panic(info: &PanicInfo<'_>) -> ! {
-        handle_panic_via_serial(info)
+    /// Run every slab-tier check, in the order a boot meets them.
+    fn main(_boot: Boot) -> ! {
+        note("proving one frame per page-sized allocation");
+        early();
+        let frames = supply();
+        pages(frames);
+        classes();
+        above_granule();
+        pass("one frame per page, reused and returned")
     }
 
-    /// Log a failed check and report it to QEMU. Never returns.
-    fn fail(what: &str) -> ! {
-        log(
-            &SERIAL_SINK,
-            &Event {
-                level: Level::Error,
-                id: TEST_FAIL,
-                message: "aarch64 kslab test: check failed",
-                fields: &[Field {
-                    key: "check",
-                    value: FieldValue::Str(what),
-                }],
-            },
-        );
-        qemu_exit::exit_failure(FAIL_CHECK)
-    }
-
-    /// Assert `cond`, reporting `what` to QEMU when it does not hold.
-    fn check(cond: bool, what: &str) {
-        if !cond {
-            fail(what);
-        }
-    }
-
-    /// Allocate `layout` through the global allocator, failing the run rather
-    /// than handing back null.
-    fn alloc(layout: Layout, what: &str) -> *mut u8 {
-        // SAFETY: every layout here has a non-zero size.
-        let p = unsafe { ALLOCATOR.alloc(layout) };
-        if p.is_null() {
-            fail(what);
-        }
-        p
-    }
-
-    /// Write `byte` over `len` bytes at `p` and read every one of them back.
-    fn scribble(p: *mut u8, len: usize, byte: u8, what: &str) {
-        for i in 0..len {
-            // SAFETY: `p` owns `len` writable bytes per the alloc contract.
-            unsafe { core::ptr::write_volatile(p.add(i), byte) };
-        }
-        for i in 0..len {
-            // SAFETY: as above; the bytes were just written.
-            if unsafe { core::ptr::read_volatile(p.add(i)) } != byte {
-                fail(what);
-            }
-        }
-    }
-
-    /// Boot entry point — the symbol the arch crate's `boot.s` trampoline
-    /// calls (via `tairix_arch_aarch64_main`).
-    #[no_mangle]
-    pub extern "C" fn kernel_main(_dtb: u64) -> ! {
-        log(
-            &SERIAL_SINK,
-            &Event {
-                level: Level::Info,
-                id: TEST_START,
-                message: "aarch64 kslab test: proving one frame per page-sized allocation",
-                fields: &[],
-            },
-        );
-
-        // The slab has no supply yet, so it carves its pages out of the
-        // bootstrap region — the kernel has a heap from the first allocation.
-        let heap_base = HEAP.as_mut_ptr().addr();
-        let early = alloc(layout(64), "early allocation before any page supply");
+    /// With no supply installed the slab carves its pages from the bootstrap
+    /// region, so the kernel has a heap from its first allocation.
+    fn early() {
+        let small = layout(64);
+        let early = allocate(small, "an allocation before any page supply");
         check(
-            (early as usize).wrapping_sub(heap_base) < HEAP_BYTES,
+            in_heap(early),
             "an early page must come from the bootstrap region",
         );
-        // SAFETY: `early` came from this allocator with the same layout.
-        unsafe { ALLOCATOR.dealloc(early, layout(64)) };
+        // SAFETY: `early` came from this allocator with this layout.
+        unsafe { ALLOCATOR.dealloc(early, small) };
+    }
 
-        let (frames, source) = build_supply();
+    /// Build the frame allocator over the pool and install the production page
+    /// supply over the direct map, both kept for the kernel's life as a boot's
+    /// are.
+    fn supply() -> &'static FrameAllocator {
+        let mut map = BootMemoryMap::new();
+        map.push(MemoryRegion {
+            kind: RegionKind::Usable,
+            start: PhysAddr::new(pool_phys()),
+            length: POOL_BYTES as u64,
+        });
+        let Ok(frames) = FrameAllocator::new(&map) else {
+            refuse("a frame allocator over the pool")
+        };
+        let frames: &'static FrameAllocator = forever(Box::new(frames));
+        check(frames.free_frames() > 0, "the pool holds usable frames");
+        let source: &'static PageOnlySource = forever(Box::new(PageOnlySource {
+            pages: FramePages::new(frames, &SPAWN_TABLE_PHYSMAP),
+        }));
         ALLOCATOR.install_source(source);
-        // The slab hands out its frames at their direct-map addresses.
-        let pool_base = paging::physmap_virt(pool_phys()) as usize;
+        frames
+    }
 
-        // 1. A page-sized allocation costs exactly one frame, carries no
-        //    header, and comes from the pool.
+    /// A page-sized allocation costs exactly one frame, has no header, comes
+    /// from the pool and is writable end to end through the live direct map;
+    /// a drained page is kept back once, and an idle class holds one page.
+    fn pages(frames: &FrameAllocator) {
+        let page_layout = layout(PAGE_SIZE);
+        let pool_base = paging::physmap_virt(pool_phys());
         let before = frames.free_frames();
-        let page = alloc(layout(PAGE_SIZE), "page-sized allocation");
+        let held = |taken: usize| before.checked_sub(taken) == Some(frames.free_frames());
+
+        let page = allocate(page_layout, "a page-sized allocation");
         check(
-            frames.free_frames() == before - 1,
+            held(1),
             "a page-sized allocation must cost exactly one frame",
         );
         check(
-            page as usize % PAGE_SIZE == 0,
+            page.addr().is_multiple_of(PAGE_SIZE),
             "a page-sized object starts at a page boundary, so it has no header",
         );
         check(
-            (page as usize).wrapping_sub(pool_base) < PAGE_SIZE * POOL_PAGES,
+            (page.addr() as u64).wrapping_sub(pool_base) < POOL_BYTES as u64,
             "the page must come from the frame pool, not the bootstrap region",
         );
+        scribble(page, PAGE_SIZE, 0x5A, "the page is not writable end to end");
 
-        // 2. The whole page is writable through the live direct map.
-        scribble(page, PAGE_SIZE, 0x5A, "page not writable end to end");
-
-        // 3. A drained page is kept back once and reused without a draw.
-        // SAFETY: `page` came from this allocator with the same layout.
-        unsafe { ALLOCATOR.dealloc(page, layout(PAGE_SIZE)) };
+        // SAFETY: `page` came from this allocator with this layout.
+        unsafe { ALLOCATOR.dealloc(page, page_layout) };
         check(
-            frames.free_frames() == before - 1,
+            held(1),
             "the drained page is kept back, so its frame is still held",
         );
-        let again = alloc(layout(PAGE_SIZE), "reallocation of the retained page");
+        let again = allocate(page_layout, "a reallocation of the retained page");
         check(
             again == page,
             "the retained page must serve the next request",
         );
         check(
-            frames.free_frames() == before - 1,
+            held(1),
             "reusing the retained page must not draw another frame",
         );
 
-        // 4. A second live page draws a second frame; releasing both leaves
-        //    exactly one held.
-        let second = alloc(layout(PAGE_SIZE), "second page-sized allocation");
-        check(
-            frames.free_frames() == before - 2,
-            "a second live page costs a second frame",
-        );
+        let second = allocate(page_layout, "a second page-sized allocation");
+        check(held(2), "a second live page costs a second frame");
         check(second != again, "two live pages must be distinct");
-        // SAFETY: both came from this allocator with the same layout.
+        // SAFETY: both came from this allocator with this layout.
         unsafe {
-            ALLOCATOR.dealloc(second, layout(PAGE_SIZE));
-            ALLOCATOR.dealloc(again, layout(PAGE_SIZE));
+            ALLOCATOR.dealloc(second, page_layout);
+            ALLOCATOR.dealloc(again, page_layout);
         }
-        check(
-            frames.free_frames() == before - 1,
-            "an idle class keeps one page and returns the rest",
-        );
+        check(held(1), "an idle class keeps one page and returns the rest");
+    }
 
-        // 5. Every width up to the granule round-trips — whichever tier the
-        //    routing picks for it — honouring the alignment it asked for.
-        let mut size = 1usize;
-        while size <= PAGE_SIZE {
-            let l = layout(size);
-            let a = alloc(l, "size-class allocation");
+    /// Every width up to the granule round-trips, aligned as it asked, a freed
+    /// object is handed straight back out, and a page-aligned request lands
+    /// on a page boundary.
+    fn classes() {
+        for shift in 0..=PAGE_SHIFT {
+            let class = layout(1 << shift);
+            let first = allocate(class, "a size-class allocation");
             check(
-                a as usize % l.align() == 0,
+                first.addr().is_multiple_of(class.align()),
                 "an allocation honours its requested alignment",
             );
-            scribble(a, size, 0xC3, "size-class object not writable");
-            // SAFETY: `a` came from this allocator with `l`.
-            unsafe { ALLOCATOR.dealloc(a, l) };
-            let b = alloc(l, "size-class reallocation");
-            check(a == b, "a freed object must be handed back out");
-            // SAFETY: `b` came from this allocator with `l`.
-            unsafe { ALLOCATOR.dealloc(b, l) };
-            size *= 2;
+            scribble(
+                first,
+                class.size(),
+                0xC3,
+                "a size-class object is not writable",
+            );
+            // SAFETY: `first` came from this allocator with `class`.
+            unsafe { ALLOCATOR.dealloc(first, class) };
+            let again = allocate(class, "a size-class reallocation");
+            check(again == first, "a freed object must be handed back out");
+            // SAFETY: `again` came from this allocator with `class`.
+            unsafe { ALLOCATOR.dealloc(again, class) };
         }
-
-        // Page-aligned requests are the slab's whatever their size, and an
-        // object of a page-aligned class starts on a page boundary.
         let aligned = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE)
-            .unwrap_or_else(|_| fail("page-aligned layout"));
-        let pa = alloc(aligned, "page-aligned allocation");
+            .unwrap_or_else(|_| refuse("a page-aligned layout"));
+        let page = allocate(aligned, "a page-aligned allocation");
         check(
-            pa as usize % PAGE_SIZE == 0,
+            page.addr().is_multiple_of(PAGE_SIZE),
             "a page-aligned request lands on a page boundary",
         );
-        // SAFETY: `pa` came from this allocator with `aligned`.
-        unsafe { ALLOCATOR.dealloc(pa, aligned) };
+        // SAFETY: `page` came from this allocator with `aligned`.
+        unsafe { ALLOCATOR.dealloc(page, aligned) };
+    }
 
-        // 6. Above the granule the byte-granular tier serves, out of the
-        //    bootstrap region (this source grows no regions).
+    /// Above the granule the byte-granular tier serves, from the bootstrap
+    /// region, since this source grows none.
+    fn above_granule() {
         let big = layout(4 * PAGE_SIZE);
-        let block = alloc(big, "byte-granular allocation above the granule");
+        let block = allocate(big, "a byte-granular allocation above the granule");
         check(
-            (block as usize).wrapping_sub(heap_base) < HEAP_BYTES,
+            in_heap(block),
             "a byte-granular block comes from the bootstrap region",
         );
         scribble(
             block,
-            4 * PAGE_SIZE,
+            big.size(),
             0x3C,
-            "byte-granular block not writable",
+            "the byte-granular block is not writable",
         );
         // SAFETY: `block` came from this allocator with `big`.
         unsafe { ALLOCATOR.dealloc(block, big) };
+    }
 
-        log(
-            &SERIAL_SINK,
-            &Event {
-                level: Level::Info,
-                id: TEST_PASS,
-                message: "aarch64 kslab test: one frame per page, reused and returned",
-                fields: &[],
+    /// Where the pool lies in physical memory.
+    fn pool_phys() -> u64 {
+        frame_phys(FRAME_POOL.as_mut_ptr().addr() as u64)
+    }
+
+    /// Whether `ptr` lies in the heap's bootstrap region.
+    fn in_heap(ptr: *mut u8) -> bool {
+        ptr.addr().wrapping_sub(HEAP.as_mut_ptr().addr()) < HEAP_BYTES
+    }
+
+    /// Fail the run at `check`.
+    fn refuse(check: &str) -> ! {
+        fail_with(
+            Step::Check,
+            Field {
+                key: "check",
+                value: FieldValue::Str(check),
             },
-        );
-        qemu_exit::exit_success()
+        )
     }
 
-    /// A `size`-byte, word-aligned layout.
+    /// Fail the run at `what` unless `holds`.
+    fn check(holds: bool, what: &str) {
+        if !holds {
+            refuse(what);
+        }
+    }
+
+    /// `size` bytes, word-aligned.
     fn layout(size: usize) -> Layout {
-        Layout::from_size_align(size, 8).unwrap_or_else(|_| fail("layout"))
+        Layout::from_size_align(size, 8).unwrap_or_else(|_| refuse("a layout"))
     }
 
-    /// Build the frame allocator over [`FRAME_POOL`] and the production page
-    /// supply over the direct map, both leaked `'static` as they are in a real
-    /// boot.
-    fn build_supply() -> (&'static FrameAllocator, &'static PageOnlySource) {
-        let mut map = BootMemoryMap::new();
-        map.push(MemoryRegion {
-            kind: RegionKind::Usable,
-            start: PhysAddr::new(pool_phys()),
-            length: (PAGE_SIZE * POOL_PAGES) as u64,
-        });
-        let Ok(allocator) = FrameAllocator::new(&map) else {
-            fail("frame allocator over the pool");
-        };
-        let frames: &'static FrameAllocator = Box::leak(Box::new(allocator));
-        let source: &'static PageOnlySource = Box::leak(Box::new(PageOnlySource {
-            pages: FramePages::new(frames, &SPAWN_TABLE_PHYSMAP),
-        }));
-        check(frames.free_frames() > 0, "the pool holds usable frames");
-        (frames, source)
+    /// Allocate `layout` from the heap under test, failing the run on null.
+    fn allocate(layout: Layout, what: &str) -> *mut u8 {
+        // SAFETY: every layout here has a non-zero size.
+        let ptr = unsafe { ALLOCATOR.alloc(layout) };
+        if ptr.is_null() {
+            refuse(what);
+        }
+        ptr
+    }
+
+    /// Write `byte` over the `len` bytes at `ptr` and read every one back.
+    fn scribble(ptr: *mut u8, len: usize, byte: u8, what: &str) {
+        for i in 0..len {
+            // SAFETY: `ptr` owns `len` writable bytes per the allocation
+            // contract.
+            unsafe { ptr.add(i).write_volatile(byte) };
+        }
+        for i in 0..len {
+            // SAFETY: as above; the bytes were just written.
+            if unsafe { ptr.add(i).read_volatile() } != byte {
+                refuse(what);
+            }
+        }
     }
 }
 
-// --- Host stub -----------------------------------------------------
 #[cfg(not(itest_aarch64))]
 fn main() {}

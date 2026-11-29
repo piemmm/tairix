@@ -1665,7 +1665,7 @@ impl Reap {
     /// reported without the stopped-report flag, so it reads as still running.
     #[must_use]
     pub fn of_wait(ret: i64, status: WaitStatus) -> Self {
-        if ret == -i64::from(Errno::WouldBlock.as_i32()) {
+        if ret == Errno::WouldBlock.to_syscall() {
             return Self::Running;
         }
         if ret < 0 {
@@ -2211,7 +2211,7 @@ mod tests {
             Reap::of_wait(9, WaitStatus::Stopped(Signal::Stop)),
             Reap::Running
         );
-        let refused = |errno: Errno| Reap::of_wait(-i64::from(errno.as_i32()), exited);
+        let refused = |errno: Errno| Reap::of_wait(errno.to_syscall(), exited);
         assert_eq!(refused(Errno::WouldBlock), Reap::Running);
         assert_eq!(refused(Errno::NotFound), Reap::Gone);
         assert_eq!(refused(Errno::BadAddress), Reap::Gone);

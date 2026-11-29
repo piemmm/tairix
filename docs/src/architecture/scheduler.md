@@ -233,7 +233,9 @@ deadline rather than at a fixed frequency. The
 while `ticks_now()` never moves and `on_timer_tick` is never called (a
 zero-tick run is charged one tick), and
 `equal_weights_share_time_not_dispatches` that two equal-weight tasks
-spending their quanta differently still split the CPU's time evenly.
+spending their quanta differently still split the CPU's time evenly. The
+kernel counts every timer interrupt a CPU takes (`tick_count`), and the
+`sched` QEMU vertical requires a lone spinning task to see none.
 
 ### Per-CPU queues + work-stealing
 

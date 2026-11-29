@@ -167,7 +167,7 @@ resulting split (`mem_map_built` / `mem_map_status` / `usable_bytes_hex` /
 `reserved_bytes_hex`), failing closed to a status string (never a panic,
 `AGENTS.md` §2.9) on an absent or malformed discovery. The arithmetic is
 the host-tested `tairix_kernel::mem_map` module (the analogue of the
-riscv64 boot pipeline's `tairix_kernel::boot_riscv64::build_boot_memory_map`).
+riscv64 boot pipeline's `tairix_kernel::riscv64::boot::build_boot_memory_map`).
 
 ### Production kernel image (P1)
 
@@ -461,7 +461,7 @@ coincide on both models. `serial::read_console_bytes` drains whatever
 input is immediately available into the caller's buffer and stops at the
 first byte that is not yet present — it **never busy-waits** for input
 (`AGENTS.md` §2.1), so a read with no pending byte is a valid zero-length
-short read at the device level. `boot_aarch64` lists this through the
+short read at the device level. `aarch64::boot` lists this through the
 same zero-sized `UartConsole` device (it implements both `ConsoleWrite`
 and `ConsoleRead`) in the `BootInfo::with_consoles` console list; the
 kernel-core init pipeline then wraps every listed read half in
@@ -632,7 +632,7 @@ the `fw_cfg`/`ramfb` fallback on the QEMU `virt` board. On the Pi:
   user-facing session; with no UART discovered the bounded transmit
   drops the bytes and the screen is never the debug log's sink. The
   **stream** path installs one console (`plans/PI.md`
-  P11): `boot_aarch64` installs `[VideoConsole]` through
+  P11): `aarch64::boot` installs `[VideoConsole]` through
   `BootInfo::with_consoles` when the framebuffer console is active — the
   UART is then the debug log line only, with no console and no session
   that would draw over the log stream — else `[UartConsole]`.
@@ -828,7 +828,7 @@ and the pure, host-tested `fdt::effective_timer_hz` prefers it when
 present and non-zero, otherwise falls back to `CNTFRQ_EL0` (a zero
 override is treated as absent — never a 0 Hz timer, `AGENTS.md` §2.9).
 The freestanding `kernel_arch::timer_frequency_hz(&fdt)` composes the
-two, and `boot_aarch64` seeds the `Aarch64Arch` monotonic clock and the
+two, and `aarch64::boot` seeds the `Aarch64Arch` monotonic clock and the
 live-timer interval from it, logging `timer_hz_from_tree` and the
 resolved rate itself as `timer_hz_hex`. So the QEMU `virt` board's
 host-derived rate and the Raspberry Pi 4's 54 MHz crystal both flow
@@ -1217,7 +1217,7 @@ through the semihosting finisher. They are enrolled in
 
 - `tairix-test-kernel-arch-boot-aarch64` — **boots the production
   pipeline to `BootCompleted`** (PI Stage P6c-2): drives the real
-  `tairix_kernel::boot_aarch64::boot`, which types the direct map from the
+  `tairix_kernel::aarch64::boot::boot`, which types the direct map from the
   embedded `virt` device tree — the console's, the GIC's and the other
   discovered register gigabytes first, then the `/memory` RAM left to it —
   discovers the rest of the board (timer, PSCI), builds the
@@ -1239,9 +1239,10 @@ through the semihosting finisher. They are enrolled in
   read from the board's embedded device tree and that writes reach that
   base (it prints two lines over the *discovered* console before the PASS
   finisher).
-- `tairix-test-timer-preempt-qemu-aarch64` — **timer interrupt drives
-  the scheduler**: arms the EL1 physical timer at 100 Hz and confirms the
-  GICv2 IRQ path drives the `preempt` callback ≥ 20 times.
+- `tairix-test-timer-preempt-qemu-aarch64` — **the one-shot timer drives
+  its tick callback**: the timer vertical (`tests/integration/timer_vertical`)
+  arms `TimerHal` to the preemption quantum and confirms twenty fires arrive
+  through the GIC, each one's callback re-arming the next.
 - `tairix-test-irq-qemu-aarch64` — **a device IRQ reaches a Rust
   handler** (Stage W3-B): binds the PL031 RTC's GICv2 SPI (INTID 34) in a
   kernel-neutral `tairix_kernel_irq::IrqTable`, routes that SPI to CPU 0
@@ -1253,9 +1254,11 @@ through the semihosting finisher. They are enrolled in
   asserts the GIC enable bit re-reads masked (mask-before-wake,
   `docs/src/security/irq.md`) before the PASS finisher.
 - `tairix-test-memory-isolation-qemu-aarch64` — **memory-isolation test
-  passes**: a victim and an attacker process root disagree on one page;
-  the victim's root reads it back, and with the attacker's loaded the same
-  read raises a data abort the `fault` handler confirms.
+  passes**: the memory-isolation vertical
+  (`tests/integration/isolation_vertical`); a victim and an attacker
+  process root disagree on one page, the victim's root reads it back, and
+  with the attacker's loaded the same read raises a data abort at that
+  address.
 - `tairix-test-stack-overrun-qemu-aarch64` — **the kthread guard slot
   faults**: a kthread admitted on a window-backed kernel stack overruns into
   the stack's unmapped guard slot and takes a synchronous data abort the
@@ -1286,19 +1289,6 @@ through the semihosting finisher. They are enrolled in
   rediscovered (`gic::configure_from_fdt`) before `gic::init`, so the
   ticks + IPI run over the *discovered* base and rate, not the
   pre-discovery defaults. Single CPU.
-- `tairix-test-abi-sys-syscall-qemu-aarch64` — **CC2 `svc` round-trip**
-  (`plans/CCOMPAT.md`): stands up a minimal EL0 context — an empty process
-  root aliasing the `lib/abi-sys` `tairix_sys_cap_query` stub page at a
-  user VA with EL0-executable attributes
-  (`paging::el0_code_leaf_attrs`, mapped via `map_4k_with_attrs`) plus an
-  EL0 stack (`el0_data_leaf_attrs`), installs the dispatch callback and
-  the EL1 vector table, and `eret`s to EL0. The stub's real `svc` then
-  traps into the EL1 vector and the callback asserts the kernel-observed
-  `(number, args)` are exactly what `tairix_sys_cap_query` should have
-  marshalled into `x8`/`x0` before the semihosting PASS finisher; any
-  mismatch (or the `svc` resuming in EL0) trips a distinct failure
-  finisher. This exercises the real `svc` (`lib/abi-sys/src/trap.rs`) and
-  the EL0 dispatch wiring together.
 
 ## Building and running
 
@@ -1587,7 +1577,7 @@ The boot path's only role is discovery and Device-typing the windows:
   (`BusWindow`) — and the VideoCore mailbox node carrying its DMA property
   buffer. A tree with no such node (the QEMU `virt` shape) emits neither and
   the chain simply never autoloads (§18.4).
-- **Register typing.** `boot_aarch64` types the discovered controller-register
+- **Register typing.** `aarch64::boot` types the discovered controller-register
   and outbound-MMIO-window gigabytes as registers in the direct map before
   any device is brought up (the user-space driver maps them into its own
   address space through `mmio_map`).
@@ -2642,7 +2632,7 @@ W15, `ipi_smp_qemu_aarch64` — rather than calling the port-private
 
 Since `plans/PI.md` **P5** the mechanism `with_secondary_start` installs
 is a *discovered* board fact, not a constant. The production
-`boot_aarch64` path reads `/psci` `method` from the `x0` DTB
+`aarch64::boot` path reads `/psci` `method` from the `x0` DTB
 (`fdt::psci_method`) when the node exists, else collects each
 `/cpus/cpu@*` node's `enable-method`/`cpu-release-addr`
 (`tairix_fdt::CpuNode::spin_table_release`, aligned to the dense ids by
@@ -2718,8 +2708,8 @@ place (§2.2); the `CNTP_TVAL_EL0` / `CNTP_CTL_EL0` re-arm and the GIC
 PPI enable stay in `preempt` (§2.4). On the host build the handle
 forwards to the same static, so the `passes_timer_conformance` host test
 runs `timer::conformance::run_all` over a real `TimerHal`. The
-`timer_preempt_qemu_aarch64` vertical installs its tick callback through
-`TimerHal` and stays green through the HAL.
+timer vertical (`tests/integration/timer_vertical`) installs its tick
+callback through `TimerHal` and re-arms through it.
 
 ## Context switch (`ContextSwitch`)
 
@@ -2912,31 +2902,25 @@ closed.
 
 `tests/integration/stack_overrun_qemu_aarch64` proves the payoff on the
 `virt` board: a live, scheduled kthread that overruns its kernel stack takes
-a **synchronous data abort the instant the overrun crosses the guard slot**,
-rather than the next-reschedule poison-canary detection the heap-backed
-`BoxStack` falls back to. It:
+a **synchronous same-EL write data abort the instant the overrun crosses the
+guard slot**, rather than the next-reschedule poison-canary detection the
+heap-backed `BoxStack` falls back to. It is the aarch64 shell of
+`tests/integration/stack_overrun_vertical`, which every port runs over its
+production boot.
 
-- reserves the kernel remap window in the kernel root every CPU carries;
-- installs the window-backed stack tier over that window and draws one stack
-  from it through the production `kstack::alloc_kernel_stack`, checking the
-  run came from the window — a `BoxStack` fallback would have handed back
-  heap memory — and that its usable run is mapped and writable;
-- builds the live `tairix-kernel-sched-eevdf` `Scheduler` over `Aarch64Arch`
-  and admits a kthread on that stack through
-  `kernel_core::spawn_kthread_with_stack` (the production runtime path), then
-  drives the cooperative `step` loop;
-- the kthread body overruns by touching the highest byte of its guard slot —
-  the first byte a contiguous downward overrun crosses. Because that slot is
-  unmapped the access faults synchronously *while the kthread runs*; the
-  abort is taken on the still-healthy usable stack above the guard, so the
-  EL1 trampoline does not nest-fault. The handler confirms the cause
-  (`ESR_EL1` is an abort) and the faulting address (`FAR_EL1` inside the
-  guard slot) and reports PASS via the semihosting finisher.
-
-A regression that left the guard slot mapped lets the body return cleanly;
-the drain loop then reports FAILURE explicitly rather than passing. The
-vertical is enrolled in `tools/xtask/src/commands/qemu_tests.rs` (single CPU,
-60 s).
+The boot reserves the remap window and installs the stack tier; on
+`BootCompleted` the vertical draws a stack through the production
+`kstack::alloc_kernel_stack`, requires its guard slot and last usable byte
+inside that window and its usable run writable, admits a kthread on it
+through `kernel_core::spawn_kthread_with_stack` under its own eevdf
+scheduler, and drives the `step` loop with interrupts masked. The body
+touches the highest byte of its guard slot; because the slot is unmapped
+the access faults synchronously *while the kthread runs*, taken on the
+still-healthy usable stack above the guard, so the EL1 trampoline does not
+nest-fault. The fault handler, claimed before the boot, passes only on a
+same-EL write abort whose `FAR_EL1` is exactly that byte, with the stack
+pointer on the kthread's usable run. A regression that left the slot mapped
+lets the body return, and the run fails at that step explicitly.
 
 ## Cross-CPU TLB shootdown (`CrossCpuTlbShootdown`)
 
@@ -3009,12 +2993,11 @@ N4e-β), where the virtio-net driver runs in its own user process and the
 netstack-engine vertical it replaced was removed once all three arches
 became two-process.
 
-The device-agnostic bring-up lives in the shared
-`tests/integration/virtio_qemu_support` crate's `imp_mmio_aarch64` module
-(behind `cfg(itest_aarch64)`), and the device round-trip *tails* are the
-same shared code the riscv64 and x86_64 verticals run (`AGENTS.md` §2.2).
-The port entry has already armed the vectors and FP/SIMD and loaded the
-kernel root, so the module owns only what is unique to a device scenario:
+The verticals boot the production pipeline under the boot chassis and run
+on `BootCompleted`. The bring-up is the shared
+`tests/integration/virtio_qemu_support` crate's `mmio` module over its
+aarch64 board, and the device round-trip *tails* are the same shared code
+the riscv64 and x86_64 verticals run:
 
 - **Two physical maps, as production has.** The MMIO map reaches the
   virtio-MMIO apertures through the kernel's register map
@@ -3022,16 +3005,16 @@ kernel root, so the module owns only what is unique to a device scenario:
   gigabytes) and the DMA pool reaches its frames through the RAM map
   (`SPAWN_TABLE_PHYSMAP`), so no register is reached through a Normal alias
   and no frame through a Device one.
-- **IRQ path.** It walks the device tree for the provisioned slot's GICv2
-  SPI, wires the EL1 device-IRQ dispatch (`exceptions::set_device_irq_dispatch`)
-  to a `kernel/irq` `IrqTable` over a `GicController` bridge (the bridge
-  lives in the test crate, since §17.4 forbids the arch crate depending on
-  `kernel/irq`), and parks the boot CPU on a race-free DAIF-masked `wfi`.
+- **IRQ path.** It reads the provisioned slot's GIC SPI from the tree the
+  boot read (`tairix_itest_boot_chassis::boot_tree`), binds it on the
+  production IRQ table through the kernel's `floor_irq::LineHost`, as the
+  production floor binds its devices, and parks through `IrqParkWaiter`: in
+  the boot context, a masked check-then-wait no completion can slip past.
 
 QEMU's `-kernel <ELF>` aarch64 path treats the image as bare firmware and
 passes no DTB pointer (`x0 == 0`), unlike the riscv64 OpenSBI `a1`
-hand-off. Each vertical therefore embeds the canonical `virt` DTB and
-hands those bytes to the scenario; the virtio-MMIO transport bases and
+hand-off. Each vertical therefore embeds the canonical `virt` DTB, which
+the production boot reads and records; the virtio-MMIO transport bases and
 SPIs in that blob are the stable `virt`-board layout, independent of
 which transport slot the backing device lands on.
 
@@ -3054,21 +3037,19 @@ runtime.
 `tests/integration/framebuffer_display_qemu_aarch64`
 (`tairix-test-framebuffer-display-qemu-aarch64`, enrolled in
 `tools/xtask/src/commands/qemu_tests.rs` with `display: Display::Ramfb`)
-drives the framebuffer display driver end-to-end on the `virt` board — the EL1/GICv2
-+ `ramfb` analogue of the riscv64 framebuffer-display vertical. It reaches `fw_cfg` as the port
-does (`video::fw_cfg`, its registers through the direct map) over the
-**same** shared `fw_cfg` MMIO transport (`tairix-fwcfg`'s `MmioDma`) the
-riscv64 vertical uses — the two `virt` boards expose `fw_cfg` identically,
-so there is one transport, not two (`AGENTS.md` §2.2). The vertical
-programs QEMU's `ramfb` over `fw_cfg` so a static guest-RAM surface
-becomes a real scan-out framebuffer, assembles the geometry as a
-`FramebufferConfig`, loads the signed framebuffer `.rxe` through
-`tairix_drvhost::Host`, and drives `load → use → unload → reload`,
-mapping the surface through the capability-gated `KernelMmioMapper` and
-reading the presented pixels back through an independent window. It
-embeds the canonical `virt` DTB (build-time `dumpdtb`) to discover the
-`fw_cfg` base, since QEMU's aarch64 `-kernel <ELF>` path passes no DTB
-pointer.
+drives the framebuffer display driver end-to-end on the `virt` board over
+the production boot, the shared framebuffer-display vertical
+(`tests/integration/framebuffer_display_vertical`) every `ramfb` port runs.
+It reaches `fw_cfg` through the tree the boot read, over the same shared
+`fw_cfg` MMIO transport (`tairix-fwcfg`'s `MmioDma`) the riscv64 vertical
+uses, programs QEMU's `ramfb` so a static guest-RAM surface becomes a real
+scan-out framebuffer, loads the signed framebuffer `.rxe` through the
+production load gate (`tests/integration/driver_gate`), and drives
+`load → use → reload → use → unload`, mapping the surface through the
+capability-gated `KernelMmioMapper` and reading every presented frame back
+through an independent window; then the present right follows the live seat
+lease, and a hot-attached display's seat lives and dies with it
+(`plans/DISPLAY.md` D4, D6).
 
 ## Input vertical (Stage W11-B)
 
@@ -3077,10 +3058,11 @@ pointer.
 `tools/xtask/src/commands/qemu_tests.rs` with `keyboard: Some(..)`)
 drives the virtio-input driver end-to-end on the `virt` board — the
 virtio-input analogue of the x86 PS/2 vertical, completing the `input`
-row of the QEMU matrix for aarch64. It builds the virtio-MMIO transport
-from the embedded `virt` DTB, arms the device's GICv2 SPI, loads the signed
-virtio-input `.rxe` through `tairix_drvhost::Host`, and drives
-`load → use → unload → reload`.
+row of the QEMU matrix for aarch64. It is the shared harness's `KEYPRESS`
+vertical over the production boot: it provisions the slot from the tree the
+boot read, binds its SPI on the production table, loads the signed
+virtio-input `.rxe` through the production load gate, and drives
+`load → reload → use → unload`.
 
 "Use" is a **real injected key**, the device-side analogue of the PS/2
 vertical's `0xD2` output-buffer injection. A `no_std`, non-interactive
@@ -3093,8 +3075,8 @@ readiness marker — sends `sendkey` through a QEMU monitor on a private
 unix socket. The runner holds that monitor connection open until the run
 ends, because a readline monitor discards a command if the peer
 disconnects before it is processed. The injected key raises the eventq
-SPI, the guest's IRQ path wakes, and the driver decodes the press and —
-after reload — the matching release. Two driver-side facts make this
+SPI, the guest's IRQ path wakes, and the reloaded driver decodes the press
+and then the matching release. Two driver-side facts make this
 work: the driver pre-posts a *pool* of eventq buffers (QEMU needs a free
 buffer for both the `EV_KEY` and its trailing `EV_SYN`), and it
 negotiates `VIRTIO_F_VERSION_1` (one of `lib/virtio`'s transport features).

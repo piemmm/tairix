@@ -238,6 +238,11 @@ cannot race.
   `Acquire` ordering; the guard's `Drop` performs a `Release` store.
   Every release-acquire edge orders the prior critical section's writes
   before the next holder's reads.
+- **The interrupt mask** — a port's `InterruptControl` and `InterruptPark`
+  operations are compiler barriers: none is a `nomem` block, so no access of
+  an `IrqSafeSpinLock` section or of a park's masked question moves to where
+  this CPU's own handlers can run. Each port pins it from its sources
+  (`barrier_tests.rs`).
 - **`RwLock`** — reader entry CAS is `Acquire`; reader exit is a
   `Release` decrement. Writer entry CAS is `Acquire` and writer exit
   clears the writer bit with `Release`. The lock is **writer-preference**:
