@@ -39,7 +39,8 @@
 //!   `wasm32` over the browser verticals. A host-only pass lints none of the
 //!   `freestanding` bodies that actually ship — see `commands::target_clippy`
 //! - `fmt`          — `cargo fmt --all -- --check` (pass `--fix` to apply)
-//! - `docs-check`   — rustdoc (deny warnings) + mdBook build + link check
+//! - `docs-check`   — rustdoc (deny warnings), host and per freestanding
+//!   target + mdBook build + link check
 //! - `abi-check`    — verifies the generated kernel syscall table matches
 //!   its source of truth in `lib/abi`
 //! - `c-header`     — generates (`--write`) or verifies the C ABI
@@ -143,6 +144,8 @@
 //!   reports one as skipped under a green gate
 //! - `static-mut-check` — reject a `static mut`, state with no owner and no
 //!   synchronisation
+//! - `nanos-check`  — reject nanoseconds per second spelled as a number or
+//!   copied rather than named
 //! - `bench`        — host microbenchmarks for the per-pixel desktop paths:
 //!   `Surface::blit`, rounded-rect fill, `box_blur`/`frost_region`/
 //!   `frost_halved_from`,
@@ -154,12 +157,13 @@
 //!   so this is evidence for a completion report and is deliberately **not**
 //!   a `ci` gate; CI may run it only as a smoke check that every family still
 //!   produces a number
-//! - `ci`           — the full pipeline a PR must pass, each stage cheaper
-//!   than the next so a failing PR fails fast: `fmt --check`; `static gates`,
-//!   the read-only, non-compiling checks run at once so their costs overlap;
-//!   `deny`; `proptest --once`; `crypto-constant-time`, the crypto tests under
-//!   release optimisation; `fuzz --once`; `loom`, the interleaving oracle;
-//!   `docs-check`; `image`, every delivered image profile; `clippy`;
+//! - `ci`           — the full pipeline a PR must pass, cheapest stage first
+//!   so a failing PR fails fast: `deny`; `static gates`, the read-only,
+//!   non-compiling checks run at once so their costs overlap; `fmt --check`;
+//!   `crypto-constant-time`, the crypto tests under release optimisation;
+//!   `proptest --once`; `loom`, the interleaving oracle;
+//!   `fuzz --once`;
+//!   `docs-check`; `clippy`; `image`, every delivered image profile;
 //!   `test --qemu --wasm`, each test once in a shuffled order; and `miri`,
 //!   the undefined-behaviour oracle
 //! - `ci-long`      — the same checks as `ci`, but for a dedicated long-lived
@@ -189,10 +193,10 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, ExitStatus, Output, Stdio};
-use std::sync::{mpsc, Arc};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitCode, ExitStatus, Output, Stdio};
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Writes `text` to stderr, waiting out a full stream and giving up on a dead
 /// one: a hung-up terminal or a closed pipe must not end xtask while children
@@ -481,34 +485,36 @@ impl Context {
 }
 
 /// Runs `cmd` as the leader of its own group in `children` within `budget`,
-/// answering what `wait` makes of the child where `exited` reads a success
-/// from it, and otherwise why not, with whatever the wait yielded.
-pub(crate) fn run_within<T: Send + 'static>(
+/// answering its exit status and what `collect` made of what it wrote where
+/// it succeeded, and otherwise why not, with whatever the wait yielded.
+pub(crate) fn run_within<C: Send + 'static>(
     children: &Children,
     label: &str,
     cmd: &mut Command,
     budget: Duration,
-    wait: impl FnOnce(Child) -> std::io::Result<T> + Send + 'static,
-    exited: impl FnOnce(&T) -> ExitStatus,
-) -> Result<T, WaitFailure<T>> {
+    collect: impl FnOnce(Option<ChildStdout>, Option<ChildStderr>) -> std::io::Result<C>
+        + Send
+        + 'static,
+) -> Result<(ExitStatus, C), WaitFailure<(ExitStatus, C)>> {
     let child = children.spawn(cmd).map_err(|err| WaitFailure {
         message: format!("{label} could not be spawned: {err}"),
         reaped: None,
         overran: false,
     })?;
-    let pid = child.id();
-    let waited = await_within(label, pid, budget, children::KILL_REAP_GRACE, move || {
-        wait(child)
-    });
-    children.release(pid);
-    let value = waited?;
-    let status = exited(&value);
+    let (status, collected) = await_within(
+        children,
+        label,
+        child,
+        budget,
+        children::KILL_REAP_GRACE,
+        collect,
+    )?;
     if status.success() {
-        Ok(value)
+        Ok((status, collected))
     } else {
         Err(WaitFailure {
             message: format!("{label} failed with {status}"),
-            reaped: Some(value),
+            reaped: Some((status, collected)),
             overran: false,
         })
     }
@@ -525,14 +531,42 @@ pub(crate) fn output_within(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    run_within(
-        children,
-        label,
-        cmd,
-        budget,
-        Child::wait_with_output,
-        |output| output.status,
-    )
+    let output = |(status, (stdout, stderr))| Output {
+        status,
+        stdout,
+        stderr,
+    };
+    run_within(children, label, cmd, budget, read_both)
+        .map(output)
+        .map_err(|failure| failure.map(output))
+}
+
+/// Everything a child writes to `stdout` and `stderr`, each read on a thread
+/// of its own so that neither fills while the other is read.
+fn read_both(
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    use std::io::Read as _;
+    let errors = stderr
+        .map(|mut stderr| {
+            thread::Builder::new().spawn(move || {
+                let mut errors = Vec::new();
+                stderr.read_to_end(&mut errors).map(|_| errors)
+            })
+        })
+        .transpose()?;
+    let mut out = Vec::new();
+    if let Some(mut stdout) = stdout {
+        stdout.read_to_end(&mut out)?;
+    }
+    let errors = match errors {
+        Some(reading) => reading
+            .join()
+            .map_err(|_| std::io::Error::other("the stderr reader panicked"))??,
+        None => Vec::new(),
+    };
+    Ok((out, errors))
 }
 
 /// [`output_within`], failing with why and then what the child wrote to
@@ -569,83 +603,87 @@ pub(crate) struct WaitFailure<T> {
     pub(crate) overran: bool,
 }
 
-/// Races `wait` against `budget`, killing the process group led by `pid` when
-/// the budget expires first and then waiting at most `reap_grace` for its
-/// reap.
+impl<T> WaitFailure<T> {
+    /// The same failure, with `yielded` made of what it yielded.
+    pub(crate) fn map<U>(self, yielded: impl FnOnce(T) -> U) -> WaitFailure<U> {
+        WaitFailure {
+            message: self.message,
+            reaped: self.reaped.map(yielded),
+            overran: self.overran,
+        }
+    }
+}
+
+/// Waits for `child`, the leader of a group of its own in `children`,
+/// within `budget`, `collect`ing what it writes; kills its group when the
+/// budget runs out first, the child's exit or the end of its group's output,
+/// then waits at most `reap_grace` for its reap.
 ///
-/// `std::process::Child` has no timed wait, so the blocking wait runs on a
-/// dedicated thread while this thread races it against the deadline with
-/// `Receiver::recv_timeout` — no polling loop, no sleeping and re-checking
-/// `try_wait()`.
-///
-/// Generic over what the wait yields so the one implementation serves both a
-/// step that inherits the terminal (waiting for an exit status) and one whose
-/// output is captured for orderly printing (waiting for the output too);
-/// a second copy of this race would be a second thing to get wrong.
-fn await_within<T: Send + 'static>(
+/// The child is held unreaped until its group has been signalled for the last
+/// time and released (`children::Watched`), so neither the kill nor a
+/// terminating signal passed on can reach a group that took its id over. One
+/// implementation serves a step on the terminal and one whose output is
+/// captured; a second copy of this race would be a second thing to get wrong.
+fn await_within<C: Send + 'static>(
+    children: &Children,
     label: &str,
-    pid: u32,
+    child: Child,
     budget: Duration,
     reap_grace: Duration,
-    wait: impl FnOnce() -> std::io::Result<T> + Send + 'static,
-) -> Result<T, WaitFailure<T>> {
+    collect: impl FnOnce(Option<ChildStdout>, Option<ChildStderr>) -> std::io::Result<C>
+        + Send
+        + 'static,
+) -> Result<(ExitStatus, C), WaitFailure<(ExitStatus, C)>> {
+    let pid = child.id();
+    let started = Instant::now();
     let failure = |message: String| WaitFailure {
         message,
         reaped: None,
         overran: false,
     };
-    let (done_tx, done_rx) = mpsc::channel();
-    let waiter = thread::Builder::new().spawn(move || {
-        // The receiver may already have moved on past a timeout; a send with
-        // no one listening is simply discarded.
-        let _ = done_tx.send(wait());
-    });
-    let waiter = match waiter {
-        Ok(handle) => handle,
-        Err(err) => {
-            children::kill(pid);
+    let held = match children::Watched::start(child, collect, || {}) {
+        Ok(held) => held,
+        Err((err, child)) => {
+            children::kill_unheld(&child);
+            children.release(pid);
             return Err(failure(format!(
                 "{label}: could not start the wait thread ({err}); \
                  pid {pid} was killed and is not waited for"
             )));
         }
     };
-
-    match done_rx.recv_timeout(budget) {
-        Ok(Ok(value)) => {
-            let _ = waiter.join();
-            Ok(value)
-        }
-        Ok(Err(err)) => {
-            let _ = waiter.join();
-            Err(failure(format!("{label} could not be awaited: {err}")))
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            let _ = waiter.join();
-            Err(failure(format!(
+    let exited = held.exits_within(budget);
+    if exited && held.collected_within(budget.saturating_sub(started.elapsed())) {
+        children.release(pid);
+        return match held.reap(None) {
+            Some(Ok(value)) => Ok(value),
+            Some(Err(err)) => Err(failure(format!("{label} could not be awaited: {err}"))),
+            None => Err(failure(format!(
                 "{label}: the wait thread ended without reporting a status"
-            )))
-        }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            children::kill(pid);
-            // A further bounded wait for the background thread to reap the
-            // killed process, which one wedged in the kernel never is.
-            let answer = done_rx.recv_timeout(reap_grace);
-            let unreaped = if answer.is_err() {
-                format!("; pid {pid} was not reaped within {reap_grace:?}")
-            } else {
-                String::new()
-            };
-            Err(WaitFailure {
-                message: format!(
-                    "{label} exceeded its {budget:?} timeout and was killed \
-                     (SIGTERM, then SIGKILL, to its process group){unreaped}"
-                ),
-                reaped: answer.ok().and_then(Result::ok),
-                overran: true,
-            })
-        }
+            ))),
+        };
     }
+    held.kill();
+    children.release(pid);
+    let answer = held.reap(Some(reap_grace));
+    let unreaped = if answer.is_none() {
+        format!("; pid {pid} was not reaped within {reap_grace:?}")
+    } else {
+        String::new()
+    };
+    let overran = if exited {
+        "exited, but its process group held its output open past"
+    } else {
+        "exceeded"
+    };
+    Err(WaitFailure {
+        message: format!(
+            "{label} {overran} its {budget:?} timeout and was killed \
+             (SIGTERM, then SIGKILL, to its process group){unreaped}"
+        ),
+        reaped: answer.and_then(Result::ok),
+        overran: true,
+    })
 }
 
 /// Wall-clock budget [`Context::run`] grants an ordinary step: a `cargo`
@@ -801,6 +839,8 @@ fn is_workspace_root(dir: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
     use crate::process::WHILE_ITS_PARENT_RUNS;
 
@@ -858,7 +898,8 @@ mod tests {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = Children::default().spawn(&mut cmd).expect("sh spawns");
+        let children = Children::default();
+        let mut child = children.spawn(&mut cmd).expect("sh spawns");
         // Wait on the child's own word that the line is in the pipe, so the
         // budget below cannot expire before it is written however busy the
         // host is.
@@ -868,13 +909,13 @@ mod tests {
             .expect("the child reports that it started");
         assert_eq!(started.trim(), "started");
 
-        let pid = child.id();
         let failure = await_within(
+            &children,
             "unit-test-partial-output",
-            pid,
+            child,
             Duration::from_millis(200),
             children::KILL_REAP_GRACE,
-            move || child.wait_with_output(),
+            read_both,
         )
         .expect_err("a command that outlives its budget must fail, never pass");
         assert!(
@@ -884,12 +925,12 @@ mod tests {
             failure.message
         );
         assert!(failure.overran, "killed for its budget");
-        let output = failure
+        let (_, (stdout, _)) = failure
             .reaped
             .expect("a killed group is reaped within the grace");
         assert!(
-            String::from_utf8_lossy(&output.stdout).contains("test reached::the_hang ..."),
-            "the output before the kill must survive it: {output:?}"
+            String::from_utf8_lossy(&stdout).contains("test reached::the_hang ..."),
+            "the output before the kill must survive it: {stdout:?}"
         );
     }
 
@@ -971,22 +1012,58 @@ mod tests {
         // afterwards only if the kill reached the whole group.
         cmd.args(["-c", &with_a_grandchild()]);
         cmd.stdin(Stdio::null()).stdout(Stdio::piped());
-        let mut child = Children::default().spawn(&mut cmd).expect("sh spawns");
+        let children = Children::default();
+        let mut child = children.spawn(&mut cmd).expect("sh spawns");
         // Read before the budget below starts, so the grandchild exists however
         // busy the host is.
         let grandchild: u32 = first_line(&mut child).parse().expect("a pid");
         assert!(running(grandchild), "the grandchild runs before the kill");
 
-        let leader = child.id();
         let failure = await_within(
+            &children,
             "unit-test-grandchild",
-            leader,
+            child,
             Duration::from_millis(200),
             children::KILL_REAP_GRACE,
-            move || child.wait(),
+            |_, _| Ok(()),
         )
         .expect_err("a command that outlives its budget must fail, never pass");
         assert!(failure.message.contains("killed"), "{}", failure.message);
+        assert!(
+            !running(grandchild),
+            "grandchild {grandchild} outlived its group's kill"
+        );
+    }
+
+    /// A step that exits while something it started still holds its output
+    /// open is killed at its budget as one that overran it is, never waited on
+    /// for good.
+    #[test]
+    fn an_exited_step_whose_group_holds_its_output_is_killed_at_its_budget() {
+        let mut cmd = Command::new("sh");
+        // The script exits at once; its grandchild holds the pipe open for as
+        // long as this test runs.
+        cmd.args(["-c", &format!("({WHILE_ITS_PARENT_RUNS}) & echo $!")]);
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+        let children = Children::default();
+        let mut child = children.spawn(&mut cmd).expect("sh spawns");
+        let grandchild: u32 = first_line(&mut child).parse().expect("a pid");
+        let failure = crate::process::within(move || {
+            await_within(
+                &children,
+                "unit-test-held-output",
+                child,
+                Duration::from_millis(200),
+                children::KILL_REAP_GRACE,
+                read_both,
+            )
+            .map(|_| ())
+            .map_err(|failure| (failure.message, failure.overran))
+        })
+        .expect("the wait ends within a minute");
+        let (message, overran) = failure.expect_err("output held past the budget fails the step");
+        assert!(overran, "killed for its budget: {message}");
+        assert!(message.contains("held its output open"), "{message}");
         assert!(
             !running(grandchild),
             "grandchild {grandchild} outlived its group's kill"
@@ -999,23 +1076,24 @@ mod tests {
     fn a_kill_never_reaped_names_the_pid_it_left() {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", WHILE_ITS_PARENT_RUNS]).stdin(Stdio::null());
-        let mut child = Children::default().spawn(&mut cmd).expect("sh spawns");
+        let children = Children::default();
+        let child = children.spawn(&mut cmd).expect("sh spawns");
         let pid = child.id();
         let (unwedge, wedged) = mpsc::channel::<()>();
         let reap_grace = Duration::from_millis(200);
         let failure = await_within(
+            &children,
             "unit-test-wedged",
-            pid,
+            child,
             Duration::from_millis(200),
             reap_grace,
-            move || {
+            move |_, _| {
                 let _ = wedged.recv();
                 Ok(())
             },
         )
         .expect_err("a command that outlives its budget must fail, never pass");
         drop(unwedge);
-        let _ = child.wait();
         assert!(
             failure
                 .message
@@ -1184,8 +1262,7 @@ mod tests {
                 label,
                 &mut Command::new(program),
                 process::MINUTE,
-                |mut child| child.wait(),
-                |status| *status,
+                |_, _| Ok(()),
             )
         };
         assert!(status("unit-test-ok", "true").is_ok());
@@ -1197,7 +1274,7 @@ mod tests {
         );
         assert!(!failed.overran, "failing on its own");
         assert!(
-            failed.reaped.is_some_and(|status| !status.success()),
+            failed.reaped.is_some_and(|(status, ())| !status.success()),
             "with the status it exited with"
         );
         let unspawned = status("unit-test-missing", "/nonexistent/xtask-unit-test")

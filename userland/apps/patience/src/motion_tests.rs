@@ -5,12 +5,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::*;
+use tairix_abi::time::NANOS_PER_MILLI as MS;
 
 /// One frame of the desktop the motion is paced on.
 const FRAME_NS: u64 = RefreshRate::ASSUMED.frame_ns();
 
 const SIZE: (u32, u32) = (80, 112);
-const MS: u64 = 1_000_000;
 
 fn card(index: usize) -> CardId {
     CardId::new(index).expect("a card")

@@ -600,7 +600,7 @@ mod tests {
         kb.press(Scan::plain(0x10), 0);
         let mut bytes = alloc::vec::Vec::new();
         let mut now = 0;
-        while now < 1_000_000_000 {
+        while now < crate::time::NANOS_PER_SEC_U64 {
             if kb.advance(now) {
                 bytes.push((now, kb.data()));
                 kb.set_lines(true, true, now);

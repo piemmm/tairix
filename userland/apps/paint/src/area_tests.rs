@@ -76,7 +76,7 @@ impl Window {
         let mut window = Self {
             view,
             registry,
-            now: 1_000_000_000,
+            now: tairix_abi::time::NANOS_PER_SEC_U64,
         };
         window.settle();
         window

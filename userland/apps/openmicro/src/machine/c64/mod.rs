@@ -18,6 +18,7 @@ pub mod vic;
 
 use alloc::vec::{Drain, Vec};
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_crypto::FINGERPRINT_LEN;
 
 use crate::cpu::{Bus, Cpu, CpuState};
@@ -293,7 +294,7 @@ const RESTORE_PULSE_NANOS: u64 = 18_612;
 
 /// [`RESTORE_PULSE_NANOS`] in cycles of `standard`'s clock.
 const fn restore_pulse(standard: Standard) -> u64 {
-    (RESTORE_PULSE_NANOS * standard.clock()).div_ceil(1_000_000_000)
+    (RESTORE_PULSE_NANOS * standard.clock()).div_ceil(NANOS_PER_SEC_U64)
 }
 
 /// The VIC-II's view: its bank of memory, the character ROM where the PLA

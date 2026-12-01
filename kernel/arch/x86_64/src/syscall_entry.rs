@@ -577,7 +577,7 @@ unsafe fn install_kernel_rsp0(
 /// `user_rsp_save` slot.
 ///
 /// This is the per-resume half of the user-kthread `pre_resume` hook
-/// (`plans/PI.md` §X, D2b-2b-A P-1c). [`install_kernel_rsp0`] runs once per
+/// (`plans/PI.md` §X, D2b-2b-A P-1c). `install_kernel_rsp0` runs once per
 /// CPU at boot and returns the address to load into `IA32_KERNEL_GS_BASE`;
 /// thereafter the `gs:` base is fixed and only the *value* in the slot must
 /// change. When the scheduler is about to resume a user kthread, the kernel
@@ -710,8 +710,9 @@ unsafe extern "C" fn tairix_arch_x86_64_syscall_dispatch(
         // reach ring 3 to issue a syscall.
         crate::panic::refuse("a syscall arrived before the kernel installed its dispatcher");
     };
-    // SAFETY: as above; the argument array is the frame's first field.
-    cb(number, unsafe { &raw const (*frame).args })
+    // SAFETY: as above; the argument array is the frame's first field, live on
+    // this kernel stack for the call.
+    unsafe { cb(number, &raw const (*frame).args) }
 }
 
 // --- Naked entry stub ----------------------------------------------
@@ -737,7 +738,7 @@ pub(crate) const SYSCALL_ABOVE_FP_FRAME: usize = 8 + core::mem::size_of::<Syscal
 /// 1. `swapgs` — `%gs` now points at this CPU's [`SyscallTls`].
 /// 2. Transiently stash the user `%rsp` into `gs:USER_RSP_SAVE_OFFSET`
 ///    and load `RSP0` from `gs:KERNEL_RSP0_OFFSET`.
-/// 3. Build the [`SyscallFrame`]: the user `%rsp` (read straight back out
+/// 3. Build the `SyscallFrame`: the user `%rsp` (read straight back out
 ///    of `gs:8`, so its durable save is *this task's* frame rather than a
 ///    per-CPU slot a concurrent task's syscall would clobber across a
 ///    cooperative mid-handler park, `plans/PI.md` X2), `%rcx` and `%r11`,
@@ -746,7 +747,7 @@ pub(crate) const SYSCALL_ABOVE_FP_FRAME: usize = 8 + core::mem::size_of::<Syscal
 ///    general-purpose register so no user value is live in Rust, and save
 ///    the task's SSE state under the kernel `MXCSR` (`crate::fp_frame_save`).
 ///    One pad word keeps the frame, and the `call`, 16-byte aligned.
-/// 5. Call [`tairix_arch_x86_64_syscall_dispatch`] with device interrupts
+/// 5. Call `tairix_arch_x86_64_syscall_dispatch` with device interrupts
 ///    deliverable; its return value stays in `%rax`.
 /// 6. With interrupts masked again, load the task's extended state if its
 ///    park left it pending (`crate::xstate`), then restore its SSE state.
@@ -860,13 +861,13 @@ pub unsafe extern "C" fn syscall_entry_stub() {
 ///
 /// Programs `IA32_EFER.SCE`, `IA32_STAR`, `IA32_LSTAR`, `IA32_FMASK`
 /// and `IA32_KERNEL_GS_BASE` from the [`encode_star`] /
-/// [`fmask_value`] / [`syscall_entry_addr`] / [`install_kernel_rsp0`]
+/// [`fmask_value`] / [`syscall_entry_addr`] / `install_kernel_rsp0`
 /// outputs.
 ///
 /// # Errors
 ///
-/// The errors of [`install_kernel_rsp0`], and of
-/// [`crate::percpu::install_tss_rsp0`] for a CPU whose descriptor tables
+/// The errors of `install_kernel_rsp0`, and of
+/// `percpu::install_tss_rsp0` for a CPU whose descriptor tables
 /// are not finalised.
 ///
 /// # Safety
@@ -874,7 +875,7 @@ pub unsafe extern "C" fn syscall_entry_stub() {
 /// * `cpu_index` must equal this CPU's [`crate::percpu::init`] index.
 /// * `kernel_cs` and `sysret_user_base` must be valid GDT selectors
 ///   (see [`encode_star`]).
-/// * `stack_top` must satisfy [`install_kernel_rsp0`]'s contract, and the
+/// * `stack_top` must satisfy `install_kernel_rsp0`'s contract, and the
 ///   stack must be mapped in every address space this CPU runs.
 /// * Must run with interrupts disabled and *before* this CPU
 ///   transitions to user space.

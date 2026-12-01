@@ -230,16 +230,16 @@ pub static DISPATCH_SLOT: DispatchCallbackSlot = DispatchCallbackSlot::new();
 /// the hook in [`DISPATCH_SLOT`]. Only an empty slot halts the CPU, a
 /// boot-ordering failure the install order rules out once user space runs;
 /// an unattributable caller kills its own user context.
-// A safe `extern "C" fn`, as `SyscallDispatchFn` requires; the trap path
-// upholds the frame contract `read_raw_args` documents.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
+///
+/// # Safety
+///
+/// `args_ptr` addresses the trap's argument words, live for the call.
 #[must_use = "the dispatch callback's return value is sent back to user space as a syscall result"]
-pub extern "C" fn production_dispatch(
+pub unsafe extern "C" fn production_dispatch(
     number: u64,
     args_ptr: *const [u64; SYSCALL_MAX_ARGS],
 ) -> u64 {
-    // SAFETY: the trap path lays the frame out on the kernel stack and passes
-    // a valid pointer that outlives this call.
+    // SAFETY: the caller's contract.
     let args = unsafe { read_raw_args(args_ptr) };
     match dispatch_via_slot(&DISPATCH_SLOT, number, args) {
         Some(value) => value,
@@ -251,31 +251,35 @@ pub extern "C" fn production_dispatch(
 /// `write` the trap's write verdict. `true` re-runs the instruction, a
 /// task-fatal fault never returns, and `false` sends the trap handler to its
 /// fatal path.
+///
+/// # Safety
+///
+/// `regs` is null or addresses a frame live for the call.
 #[must_use = "the resolution verdict decides whether the trap handler retries or takes its fatal path"]
-// A safe `extern "C" fn`, as `UserFaultResolveFn` requires.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn production_user_fault(
+pub unsafe extern "C" fn production_user_fault(
     address: u64,
     write: bool,
     regs: *const UserRegisterFrame,
 ) -> bool {
-    // SAFETY: the trap handler holds the frame live across this call, or
-    // passes null; the slot helper narrows it with `as_ref`.
+    // SAFETY: the caller's contract; the slot helper narrows `regs` with
+    // `as_ref`.
     unsafe { resolve_user_fault_via_slot(&DISPATCH_SLOT, address, write, regs) }
 }
 
 /// The user-fault terminator: a user exception that is neither a syscall nor
 /// resolvable ends its task here and the CPU stays alive; `false` sends the
 /// trap handler to its fatal path.
+///
+/// # Safety
+///
+/// `regs` is null or addresses a frame live for the call.
 #[must_use = "the verdict decides whether the trap handler halts or the killed task's suspension carried the CPU away"]
-// A safe `extern "C" fn`, as `UserFaultTerminateFn` requires.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn production_user_fault_terminate(
+pub unsafe extern "C" fn production_user_fault_terminate(
     fault_pc: u64,
     regs: *const UserRegisterFrame,
 ) -> bool {
-    // SAFETY: the trap handler holds the frame live across this call, or
-    // passes null; the slot helper narrows it with `as_ref`.
+    // SAFETY: the caller's contract; the slot helper narrows `regs` with
+    // `as_ref`.
     unsafe { terminate_user_fault_via_slot(&DISPATCH_SLOT, fault_pc, regs) }
 }
 
@@ -376,23 +380,27 @@ mod tests {
 
     #[test]
     fn read_raw_args_round_trips_through_extern_c_shim() {
-        extern "C" fn shim(
+        unsafe extern "C" fn shim(
             _number: u64,
             args_ptr: *const [u64; SYSCALL_MAX_ARGS],
             out: *mut [u64; SYSCALL_MAX_ARGS],
         ) {
-            // SAFETY: both pointers address disjoint host-side
+            // SAFETY: the caller's contract: both pointers address disjoint
             // storage that lives for the duration of the call.
             let args = unsafe { read_raw_args(args_ptr) };
+            // SAFETY: as above.
             unsafe { core::ptr::write(out, *args.as_array()) };
         }
         let frame: [u64; SYSCALL_MAX_ARGS] = [9, 8, 7, 6, 5, 4];
         let mut out: [u64; SYSCALL_MAX_ARGS] = [0; SYSCALL_MAX_ARGS];
-        shim(
-            0xAB,
-            core::ptr::addr_of!(frame),
-            core::ptr::addr_of_mut!(out),
-        );
+        // SAFETY: `frame` and `out` are disjoint locals live across the call.
+        unsafe {
+            shim(
+                0xAB,
+                core::ptr::addr_of!(frame),
+                core::ptr::addr_of_mut!(out),
+            );
+        }
         assert_eq!(out, frame);
     }
 

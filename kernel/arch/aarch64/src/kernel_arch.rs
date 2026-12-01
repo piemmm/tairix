@@ -502,7 +502,7 @@ impl SchedulerArch for Aarch64Arch {
     }
 
     fn quantum_ticks(&self) -> u64 {
-        crate::preempt::timer_interval_ticks(self.current_cpu())
+        crate::preempt::ONE_SHOTS.interval_ticks(self.current_cpu())
     }
 
     fn core_class(&self, cpu: CpuId) -> CoreClass {
@@ -562,12 +562,12 @@ impl SchedulerArch for Aarch64Arch {
         {
             let cpu = self.current_cpu();
             let deadline = if armed {
-                let quantum = crate::preempt::timer_interval_ticks(cpu);
+                let quantum = crate::preempt::ONE_SHOTS.interval_ticks(cpu);
                 Some(read_cntpct().wrapping_add(quantum.max(1)))
             } else {
                 None
             };
-            crate::preempt::record_quantum_deadline(cpu, deadline);
+            crate::preempt::ONE_SHOTS.record_quantum(cpu, deadline);
         }
         #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
         {
@@ -590,7 +590,7 @@ impl SchedulerArch for Aarch64Arch {
             let cpu = self.current_cpu();
             let deadline =
                 deadline_ns.map(|ns| tairix_arch_api::wakeup::ns_to_ticks(ns, self.timer_hz));
-            crate::preempt::record_wakeup_deadline(cpu, deadline);
+            crate::preempt::ONE_SHOTS.record_wakeup(cpu, deadline);
         }
         #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
         {
@@ -643,8 +643,10 @@ impl SecondaryBringup for Aarch64Arch {
         #[cfg(all(target_arch = "aarch64", target_os = "none"))]
         {
             let asked = self.monotonic_ns();
-            let out_of_time =
-                || self.monotonic_ns().saturating_sub(asked) >= crate::smp::START_ANSWER_BUDGET_NS;
+            let out_of_time = || {
+                self.monotonic_ns().saturating_sub(asked)
+                    >= tairix_arch_api::smp::START_ANSWER_BUDGET_NS
+            };
             let started = match start {
                 // SAFETY: the caller of this HAL method guarantees `.bss`
                 // is zeroed (clear secondary-stack pool), the secondary
@@ -1018,8 +1020,8 @@ pub(crate) unsafe fn enable_fp_el1() {
 }
 
 /// Park the calling CPU forever (the panic bridge and the downstream
-/// `KernelArch` wrapper's `halt` both forward here). Masks interrupts
-/// and spins on `wfi`.
+/// `KernelArch` wrapper's `halt` both forward here). Masks interrupts,
+/// disarms its timer and silences its GIC interface, and sleeps on `wfi`.
 ///
 /// Available on every target — the bare-metal build parks on `wfi`, the
 /// host build spin-waits — so the host-compiled `KernelArch` wrapper and
@@ -1034,13 +1036,15 @@ pub(crate) unsafe fn enable_fp_el1() {
 pub fn halt_current_cpu() -> ! {
     #[cfg(all(target_arch = "aarch64", target_os = "none"))]
     {
-        // SAFETY: `msr DAIFSet, #0xf` masks all interrupts; `wfi` is a
-        // well-defined wait-for-interrupt hint. The loop defends against a
-        // spurious wake. This is the aarch64 form of the
-        // "never silently reset" contract.
+        // SAFETY: `msr DAIFSet, #0xf` masks all interrupts, touching no
+        // memory.
         unsafe {
             core::arch::asm!("msr DAIFSet, #0xf", options(nostack));
         }
+        // `wfi` wakes for a pending interrupt whatever `PSTATE` masks, so a
+        // CPU left a timer or a signalling interface would spin.
+        crate::preempt::disarm();
+        crate::gic::silence_local_cpu_interface();
         loop {
             // SAFETY: `wfi` is a hint with no architectural side effects.
             unsafe {
@@ -1064,6 +1068,30 @@ pub fn halt_current_cpu() -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A halted CPU silences its timer and its GIC interface before it
+    /// waits: `wfi` heeds a pending interrupt whatever `PSTATE` masks.
+    #[test]
+    fn a_halted_cpu_silences_every_source_before_it_waits() {
+        // Compiled in, so the isolated interpreter reads it too.
+        let source = include_str!("kernel_arch.rs");
+        let body = source
+            .split_once("pub fn halt_current_cpu() -> ! {")
+            .and_then(|(_, rest)| rest.split_once("\n}\n"))
+            .map(|(body, _)| body)
+            .expect("the halt's body");
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("halt: {needle}"))
+        };
+        let waits = at("loop {");
+        assert!(at("DAIFSet") < at("preempt::disarm()"), "masked first");
+        assert!(at("preempt::disarm()") < waits, "the timer disarmed first");
+        assert!(
+            at("gic::silence_local_cpu_interface()") < waits,
+            "the interface silenced first"
+        );
+    }
 
     #[test]
     fn cpu_count_conversion_rejects_values_outside_cpu_id() {

@@ -32,7 +32,8 @@ mod program {
         encode_status, FanPolicy, ThermalRequest, THERMAL_ENDPOINT, THERMAL_MAX_REPLY,
         THERMAL_REQUEST_LEN,
     };
-    use tairix_abi::waitset::{WaitSourceKind, WAITSET_TIMEOUT_NONE};
+    use tairix_abi::time::NO_TIMEOUT_NS;
+    use tairix_abi::waitset::WaitSourceKind;
     use tairix_abi::{Errno, FieldValue};
     use tairix_caps::CapabilitySet;
     use tairix_log::{EventId, Field, Level};
@@ -101,7 +102,7 @@ mod program {
         let mut token = 0u64;
         loop {
             let now = machine.now_us();
-            let timeout = service.deadline_us().map_or(WAITSET_TIMEOUT_NONE, |due| {
+            let timeout = service.deadline_us().map_or(NO_TIMEOUT_NS, |due| {
                 due.saturating_sub(now).saturating_mul(1_000)
             });
             let waited = tairix_rt::waitset_wait(set.handle(), timeout, &mut token);

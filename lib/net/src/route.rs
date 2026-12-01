@@ -14,6 +14,8 @@ use alloc::vec::Vec;
 
 use tairix_abi::time::{Duration64, NANOS_PER_SEC};
 
+use crate::timeutil::nanos;
+
 use crate::addr::{Ipv4Addr, Ipv6Addr, Ipv6Scope};
 use crate::ipv6::IPV6_MIN_MTU;
 
@@ -665,12 +667,6 @@ fn better_source(
     // Rule 8: longest matching prefix.
     common_prefix_len(a.addr, destination, a.prefix_len)
         > common_prefix_len(b.addr, destination, b.prefix_len)
-}
-
-/// Nanoseconds of a non-negative monotonic duration.
-fn nanos(d: Duration64) -> u128 {
-    let secs = u128::try_from(d.secs()).unwrap_or(0);
-    secs * u128::from(NANOS_PER_SEC) + u128::from(d.subsec_nanos())
 }
 
 #[cfg(test)]

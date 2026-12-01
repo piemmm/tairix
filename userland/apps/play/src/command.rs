@@ -11,6 +11,7 @@ use core::num::NonZeroU32;
 
 use tairix_abi::audio::AudioGain;
 use tairix_abi::driver::audio::StreamDirection;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_audio::target::AudioTarget;
 use tairix_audio::volume::{typed_level, LevelError};
 use tairix_player::{Extent, List, Passes, Settings, Span};
@@ -321,7 +322,7 @@ fn span(value: &str, option: &'static str) -> Result<Span, UsageError> {
         scale /= 10;
     }
     total
-        .checked_mul(1_000_000_000)
+        .checked_mul(NANOS_PER_SEC_U64)
         .and_then(|whole| whole.checked_add(nanos))
         .map(Span::from_nanos)
         .ok_or(invalid)

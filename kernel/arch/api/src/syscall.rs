@@ -13,8 +13,11 @@ use crate::fault::{installed, SlotError};
 /// The callback a port forwards each syscall to: the syscall `number` and the
 /// arguments the trap gathered on its stack. Its answer goes back to user
 /// space in the port's return register.
+///
+/// Unsafe to call: `args_ptr` addresses the trap's argument words, live for
+/// the call.
 pub type SyscallDispatchFn =
-    extern "C" fn(number: u64, args_ptr: *const [u64; SYSCALL_MAX_ARGS]) -> u64;
+    unsafe extern "C" fn(number: u64, args_ptr: *const [u64; SYSCALL_MAX_ARGS]) -> u64;
 
 static DISPATCH: FnCell<SyscallDispatchFn> = FnCell::empty();
 

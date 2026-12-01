@@ -5,7 +5,7 @@ use super::{
     NtpTimestamp, Outcome, RejectReason, Reply, Transaction, BACKOFF_BASE, BACKOFF_CAP,
     MAX_ROOT_DISTANCE, MAX_ROUND_TRIP, MAX_SERVERS, MIN_POLL, PACKET_LEN, RESPONSE_TIMEOUT,
 };
-use tairix_abi::time::{Duration64, Time64};
+use tairix_abi::time::{Duration64, Time64, NANOS_PER_SEC_U64};
 use tairix_abi::{is_plausible_wall_time, RELEASE_EPOCH_SECS};
 
 /// Seconds from the NTP epoch to the Unix epoch, restated here so a sign
@@ -91,7 +91,7 @@ fn txn() -> Transaction {
 
 /// Received 20 ms after the request went out.
 fn received_at() -> Duration64 {
-    Duration64::from_nanos(100 * 1_000_000_000 + 20_000_000)
+    Duration64::from_nanos(100 * NANOS_PER_SEC_U64 + 20_000_000)
 }
 
 // --- Timestamp conversion and the NTP era ----------------------------------

@@ -30,7 +30,7 @@
 //! [`DeviceInputSource`]: crate::DeviceInputSource
 
 use tairix_abi::input::{KeyInput, Modifiers, PhysicalKey};
-use tairix_abi::time::Duration64;
+use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
 use tairix_abi::Errno;
 use tairix_input::wire::key_input_event;
 use tairix_wm::{InputEvent, Key, NamedKey, WindowId};
@@ -67,7 +67,7 @@ pub struct KeyRepeat {
 
 /// How long a modifier may be held and still be a tap: past it, one let go on
 /// its own is a shortcut abandoned half-way, not a request.
-const TAP_HOLD_MAX_NS: u64 = 1_000_000_000;
+const TAP_HOLD_MAX_NS: u64 = NANOS_PER_SEC_U64;
 
 /// Which modifier a lone tap was of.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

@@ -69,7 +69,7 @@ use tairix_abi::{
     ViewBindingRecord, WaitFlags, WaitSetOp, WaitSourceKind, ABI_VERSION_V1, APPINFO_MAGIC,
     APPINFO_MAX_BROWSE, APPINFO_MAX_CAPABILITIES, APPINFO_MAX_MIME, BROWSE_ENTRY_LEN,
     BUNDLE_AUTHOR_MAX, BUNDLE_ID_MAX, BUNDLE_NAME_MAX, BUNDLE_PURPOSE_MAX, BUNDLE_TITLE_MAX,
-    BUNDLE_VERSION_MAX, BUTTON_NONE, CALL_DEADLINE_NONE, CALL_TICKET_NONE, CAPABILITY_ID_MAX,
+    BUNDLE_VERSION_MAX, BUTTON_NONE, CALL_TICKET_NONE, CAPABILITY_ID_MAX,
     COARSE_CLOCK_GRANULARITY_NS, CONSOLE_INHERIT, DIR_WATCH_LATENCY_MAX_NS, DOCUMENTS_FOLDER_MAX,
     DRIVER_MANIFEST_MAGIC, DRIVER_MANIFEST_MAX_BIND_KEYS, DRIVER_MANIFEST_MAX_CAPABILITIES,
     DRIVER_REGISTER_REPLY_MAGIC, DRIVER_REGISTER_STATUS_OK, DRIVER_SIGNATURE_LEN,
@@ -84,17 +84,17 @@ use tairix_abi::{
     LOG_MESSAGE_MAX, LOG_RECORD_HEADER_LEN, LOG_RECORD_MAX, MACHINE_ID_LEN, MANIFEST_MAGIC,
     MANIFEST_MAX_CAPABILITIES, MEMORY_CLASS_COUNT, MIME_ENTRY_LEN, MIME_TYPE_MAX, MOD_ALT,
     MOD_CTRL, MOD_MASK, MOD_META, MOD_SHIFT, MOUNT_FSTYPE_MAX, MOUNT_SOURCE_MAX, MOUNT_TARGET_MAX,
-    NANOS_PER_SEC, NOTICE_PAYLOAD_MAX, PAGE_SIZE, PLAUSIBLE_FUTURE_SECS, POINTER_EDGE_UNTIMED,
-    POINTER_INPUT_MAGIC, PORT_NAME_MAX_LEN, PROCESS_CPU_NONE, PROCESS_FLAG_SANDBOXED,
-    PROCESS_NAME_MAX, PROCESS_START_MAGIC, PROCESS_START_MAX_STRINGS, PROCESS_START_MAX_STRING_LEN,
-    PROCESS_START_MAX_TOTAL_LEN, RANDOM_REQUEST_MAX_BYTES, RANDOM_RESERVE_DEFAULT_BYTES,
-    READDIR_BATCH_MAX, RELEASE_EPOCH_SECS, RESOURCE_LIMITS_REPORT_LEN, RLIMIT_INFINITY,
-    RXE_PAGE_SIZE, SEG_FLAG_EXEC, SEG_FLAG_READ, SEG_FLAG_WRITE, SPAWN_UID_INHERIT, STDINFO_FD,
-    STDINFO_VERSION_CURRENT, STDINFO_VERSION_V1, SYSCALLS, SYSCALL_MAX_ARGS,
-    SYSCALL_TABLE_HASH_LEN, SYSINFO_MAX_PAYLOAD_LEN, SYSINFO_QUERY_NAME_MAX,
-    SYSINFO_QUERY_RECORD_LEN, SYSINFO_REPLY_PAYLOAD_MAX, SYSINFO_REPLY_STATUS_LEN,
-    SYSINFO_REQUEST_MAGIC, SYSINFO_VERSION_CURRENT, SYSINFO_VERSION_V1, SYSTEM_LIBRARIES_DIR,
-    THREAD_STACK_DEFAULT, VOLUME_ID_LEN, WAITSET_CHILD_ANY, WAITSET_TIMEOUT_NONE,
+    NANOS_PER_SEC, NOTICE_PAYLOAD_MAX, NO_TIMEOUT_NS, PAGE_SIZE, PLAUSIBLE_FUTURE_SECS,
+    POINTER_EDGE_UNTIMED, POINTER_INPUT_MAGIC, PORT_NAME_MAX_LEN, PROCESS_CPU_NONE,
+    PROCESS_FLAG_SANDBOXED, PROCESS_NAME_MAX, PROCESS_START_MAGIC, PROCESS_START_MAX_STRINGS,
+    PROCESS_START_MAX_STRING_LEN, PROCESS_START_MAX_TOTAL_LEN, RANDOM_REQUEST_MAX_BYTES,
+    RANDOM_RESERVE_DEFAULT_BYTES, READDIR_BATCH_MAX, RELEASE_EPOCH_SECS,
+    RESOURCE_LIMITS_REPORT_LEN, RLIMIT_INFINITY, RXE_PAGE_SIZE, SEG_FLAG_EXEC, SEG_FLAG_READ,
+    SEG_FLAG_WRITE, SPAWN_UID_INHERIT, STDINFO_FD, STDINFO_VERSION_CURRENT, STDINFO_VERSION_V1,
+    SYSCALLS, SYSCALL_MAX_ARGS, SYSCALL_TABLE_HASH_LEN, SYSINFO_MAX_PAYLOAD_LEN,
+    SYSINFO_QUERY_NAME_MAX, SYSINFO_QUERY_RECORD_LEN, SYSINFO_REPLY_PAYLOAD_MAX,
+    SYSINFO_REPLY_STATUS_LEN, SYSINFO_REQUEST_MAGIC, SYSINFO_VERSION_CURRENT, SYSINFO_VERSION_V1,
+    SYSTEM_LIBRARIES_DIR, THREAD_STACK_DEFAULT, VOLUME_ID_LEN, WAITSET_CHILD_ANY,
 };
 
 /// Default on-disk location of the generated C ABI header set, relative to
@@ -3175,6 +3175,15 @@ fn generate_syscall() -> String {
         );
     }
     out.push('\n');
+    out.push_str(
+        "/* The timeout_ns, or call_post() deadline_ns, that never elapses: the wait\n\
+         * lasts until it is answered. */\n",
+    );
+    let _ = writeln!(
+        out,
+        "#define TAIRIX_NO_TIMEOUT_NS ((uint64_t){NO_TIMEOUT_NS:#x}ull)"
+    );
+    out.push('\n');
 
     emit_wait_contract(&mut out);
     emit_fs_contract(&mut out);
@@ -3253,17 +3262,12 @@ fn emit_filelock_contract(out: &mut String) {
     out.push_str(
         "/* A `len` of TAIRIX_LOCK_LEN_TO_END runs from `start` to the end of the\n\
          * address space, so a lock over a growing file needs no relocking. A\n\
-         * `timeout_ns` of TAIRIX_LOCK_WAIT_FOREVER waits indefinitely. */\n",
+         * `timeout_ns` of TAIRIX_NO_TIMEOUT_NS waits indefinitely. */\n",
     );
     let _ = writeln!(
         out,
         "#define TAIRIX_LOCK_LEN_TO_END {}ull",
         filelock::LOCK_LEN_TO_END
-    );
-    let _ = writeln!(
-        out,
-        "#define TAIRIX_LOCK_WAIT_FOREVER {}ull",
-        filelock::LOCK_WAIT_FOREVER
     );
     out.push_str(
         "/* The record fs_lock_query() writes: the first lock that would block the\n\
@@ -3531,9 +3535,7 @@ fn emit_waitset_contract(out: &mut String) {
     }
     let _ = writeln!(
         out,
-        "/* waitset_wait() timeout_ns that parks until a member is ready, and the\n\
-         * child-member id that observes any child. */\n\
-         #define TAIRIX_WAITSET_TIMEOUT_NONE ((uint64_t){WAITSET_TIMEOUT_NONE:#x}ull)\n\
+        "/* waitset_wait() child-member id that observes any child. */\n\
          #define TAIRIX_WAITSET_CHILD_ANY ((uint64_t){WAITSET_CHILD_ANY:#x}ull)"
     );
     out.push('\n');
@@ -4078,14 +4080,6 @@ fn emit_grant_contract(out: &mut String) {
 /// read from `lib/abi`.
 fn emit_call_contract(out: &mut String) {
     use std::fmt::Write as _;
-    out.push_str(
-        "/* call_post() deadline_ns that never passes: the request is answered only\n\
-         * by its server or by the endpoint's end. */\n",
-    );
-    let _ = writeln!(
-        out,
-        "#define TAIRIX_CALL_DEADLINE_NONE ((uint64_t){CALL_DEADLINE_NONE:#x}ull)"
-    );
     out.push_str(
         "/* call_reap() ticket that names no call: reaping it takes nothing and\n\
          * answers whether the endpoint can still answer (-BrokenPipe once gone). */\n",
@@ -4904,6 +4898,15 @@ mod tests {
         assert!(
             h.contains("uint64_t tairix_sys_fs_watch_read(uint32_t a0, void * a1, uintptr_t a2);")
         );
+    }
+
+    /// The no-timeout value every timed syscall takes is defined once, read
+    /// from `lib/abi`.
+    #[test]
+    fn syscall_header_defines_no_timeout_once() {
+        let h = body("tairix_syscall.h");
+        let define = format!("#define TAIRIX_NO_TIMEOUT_NS ((uint64_t){NO_TIMEOUT_NS:#x}ull)");
+        assert_eq!(h.matches(&define).count(), 1, "{h}");
     }
 
     /// Every filesystem flag word the header publishes is read from

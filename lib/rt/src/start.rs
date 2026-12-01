@@ -39,7 +39,7 @@ use core::panic::PanicInfo;
 use tairix_abi::process::{ProcessStart, ProcessStartHeader};
 use tairix_abi::Errno;
 
-use crate::exit;
+use crate::{exit, EXIT_PANIC};
 
 /// Exit code the runtime terminates with when the kernel-supplied startup
 /// vector cannot be validated. A non-zero, reserved code (a fail-closed
@@ -100,15 +100,6 @@ extern "C" fn __stack_chk_fail() -> ! {
     write_stderr_best_effort(b"fatal: stack smashing detected\n");
     exit(EXIT_BAD_STARTUP)
 }
-
-/// Exit code the runtime terminates with on a panic — the same `101` the
-/// hosted Rust runtime uses, distinct from the startup-validation failure.
-///
-/// **Reserved: no program may use it for a condition of its own.** A program
-/// that does makes its own fail-loud exit indistinguishable from a panic in
-/// the status alone, which is exactly the reading a diagnosis starts from.
-/// Public so a program choosing its own codes can see that this one is taken.
-pub const EXIT_PANIC: i32 = 101;
 
 /// The largest panic report written to stderr, in bytes. A fixed bound keeps
 /// the panic path allocation-free (the panic may itself be an out-of-memory

@@ -22,6 +22,14 @@ host-seam = []
 
 [dependencies]
 tairix-abi = { path = "../abi", version = "=0.0.0" }
+# The const-or-lazy shims the host futex's table is built through, so the
+# loom models drive the real table over loom's own primitives.
+tairix-sync = { path = "../sync", version = "=0.0.0" }
+
+# Loom is pulled in only by `RUSTFLAGS="--cfg loom" cargo test ...`
+# (`cargo xtask loom`), for `tests/loom.rs`; never a runtime dependency.
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
 
 [build-dependencies]
 tairix-buildcfg = { path = "../buildcfg", version = "=0.0.0", features = ["std"] }

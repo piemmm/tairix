@@ -20,7 +20,7 @@ use tairix_abi::bounded_text::BoundedText;
 use tairix_abi::driver_store::SystemConfigFile;
 use tairix_abi::fs::DirChangeBatch;
 use tairix_abi::saver_ipc::WallReading;
-use tairix_abi::time::{WallClockReading, NANOS_PER_SEC, SECS_PER_MINUTE};
+use tairix_abi::time::{WallClockReading, NANOS_PER_SEC_U64, SECS_PER_MINUTE};
 use tairix_abi::zone::ZoneName;
 use tairix_abi::Errno;
 use tairix_taskbar::clock::{ClockLines, UNSET_LABEL};
@@ -80,7 +80,7 @@ pub fn moves_machine_zone(bytes: &[u8]) -> (bool, bool) {
 
 /// A minute in nanoseconds: how long a tick waits when its next minute
 /// cannot be had.
-const MINUTE_NS: u64 = SECS_PER_MINUTE.unsigned_abs() * NANOS_PER_SEC as u64;
+const MINUTE_NS: u64 = SECS_PER_MINUTE.unsigned_abs() * NANOS_PER_SEC_U64;
 
 /// The zone store the session read at bring-up, and the descriptor it read
 /// it through, held open for the life of the session.

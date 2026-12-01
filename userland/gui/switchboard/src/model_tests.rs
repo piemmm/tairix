@@ -24,6 +24,7 @@ use crate::view::resources::{DeviceId, Trace};
 use crate::view::{
     Reading, RecoveryControl, SwitchboardAction, TaskControl, TaskRefusal, Unmeasured,
 };
+use tairix_abi::time::NANOS_PER_SEC_U64 as ONE_SECOND_NS;
 use tairix_theme::SignalRole;
 
 /// A binary-unit byte count with one decimal digit; kept alongside the test
@@ -659,11 +660,6 @@ fn a_task_id_beyond_the_syscall_width_is_refused_never_truncated() {
     assert_eq!(signal_pid(beyond), None);
     assert_eq!(signal_pid(u64::MAX), None);
 }
-
-/// One second in nanoseconds — the interval the disk-rate fixtures sample
-/// over, so a byte count and the per-second rate it produces read as the
-/// same figure and the arithmetic is checkable by eye.
-const ONE_SECOND_NS: u64 = 1_000_000_000;
 
 /// One running process carrying storage counters, so a test can move a
 /// task's I/O between samples and read the rate that produces.

@@ -30,7 +30,7 @@ use tairix_abi::driver::filesystem::{
     NodeTimes, StampField, Unpinned, VolumeHost, VolumeStats, VolumeTitle,
 };
 use tairix_abi::driver::{DriverError, DriverHandle};
-use tairix_abi::time::Time64;
+use tairix_abi::time::{Time64, NANOS_PER_SEC};
 use tairix_abi::{SeekRegion, TimesChange, TimesKept};
 use tairix_collections::{OrderedMap, OrderedSet, RadixTree};
 use tairix_fsmeta::{AttrFlags, AttrSet};
@@ -456,7 +456,7 @@ impl RwMockFs {
     const NANOSECOND_STAMPS: StampField = StampField::new(
         Time64::from_secs(-(1 << 31)),
         1,
-        0..(1 << 32) * 1_000_000_000,
+        0..(1 << 32) * NANOS_PER_SEC as u128,
     );
 
     /// Refuse a link operation on a format that keeps none.

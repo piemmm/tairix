@@ -1,7 +1,9 @@
 //! When the file manager reads the desktop's settings document.
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
+
 /// The first wait before a refused read is asked again.
-pub const FIRST_RETRY_NS: u64 = 1_000_000_000;
+pub const FIRST_RETRY_NS: u64 = NANOS_PER_SEC_U64;
 
 /// The longest such wait: each refusal doubles it, up to this, so a document
 /// that stays unreadable costs a read every few minutes.

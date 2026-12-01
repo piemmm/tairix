@@ -516,6 +516,16 @@ fn the_cpu_interface_comes_up_open_with_group1_and_combined_end_of_interrupt() {
 }
 
 #[test]
+fn a_masked_cpu_interface_signals_nothing() {
+    let model = Model::new(1);
+    let cpu = Cpu::default();
+    let gic = Gicv3::new(&model, &cpu);
+    gic.init_cpu_interface().unwrap();
+    gic.mask_cpu_interface();
+    assert_eq!(cpu.0.lock().unwrap().priority_mask, 0);
+}
+
+#[test]
 fn a_system_register_interface_a_higher_level_holds_off_is_refused() {
     let model = Model::new(1);
     let cpu = Cpu::default();

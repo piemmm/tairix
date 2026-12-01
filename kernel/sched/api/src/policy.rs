@@ -31,7 +31,7 @@ use crate::task::{Priority, SchedClass, TaskAction, TaskContext, TaskId, TaskSta
 ///
 /// `A` is the [`SchedulerArch`] surface the policy drives for current-CPU,
 /// tick, and IPI access; it is a type parameter so a host test can plug in
-/// [`crate::TestArch`] while a production image plugs in its arch port.
+/// the `test-arch` feature's `TestArch` while a production image plugs in its arch port.
 ///
 /// Implementations are required to honour the lifecycle state machine in
 /// [`crate::task`] and the cancellation-safety guarantees documented on

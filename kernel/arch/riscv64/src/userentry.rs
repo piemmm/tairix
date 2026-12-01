@@ -16,7 +16,7 @@
 //!
 //! `sscratch` points at a [`crate::trap::TRAP_ANCHOR_BYTES`]-wide kernel-only
 //! region whose first word carries the kernel `tp` — this port's per-hart
-//! identity anchor ([`crate::smp::current_hartid`]) — so the trap vector can
+//! identity anchor ([`crate::smp::current_cpu`]) — so the trap vector can
 //! restore it the instant a U-mode trap arrives. `tp` is also the RISC-V psABI
 //! thread pointer, which U-mode code writes freely; without the anchor the
 //! kernel would resolve its per-CPU state from whatever value the trapping

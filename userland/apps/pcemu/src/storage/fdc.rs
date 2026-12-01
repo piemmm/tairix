@@ -18,7 +18,7 @@ use super::floppy::{Density, Encoding, Floppy, Sector, SectorId, Track, MAX_SECT
 use crate::chips::dma::{Cycle, Dma, DmaMemory};
 use crate::cpu::OPEN_BUS;
 use crate::snapshot::{restore_bytes, save_bytes, In, Out, State, Torn};
-use crate::time::{Nanos, NANOS_PER_MILLISECOND as MS, NANOS_PER_SECOND};
+use crate::time::{Nanos, NANOS_PER_MILLI as MS, NANOS_PER_SEC_U64};
 
 /// The DMA channel the controller requests.
 pub const DMA_CHANNEL: usize = 2;
@@ -26,7 +26,7 @@ pub const DMA_CHANNEL: usize = 2;
 pub const IRQ: u8 = 6;
 
 /// A drive's speed is in revolutions a minute.
-const MINUTE: u128 = 60 * NANOS_PER_SECOND as u128;
+const MINUTE: u128 = 60 * NANOS_PER_SEC_U64 as u128;
 
 /// The adapter the controller sits on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -2228,16 +2228,16 @@ pub fn timed_wake_sweep() {
 }
 
 /// The absolute monotonic deadline a relative `timeout_ns` names, or
-/// [`NO_DEADLINE`] when the caller asked for none.
+/// [`NO_DEADLINE`] for [`NO_TIMEOUT_NS`](tairix_abi::NO_TIMEOUT_NS).
 ///
-/// [`u64::MAX`] is the ABI's "no timeout" spelling. Every other value is
-/// added to `now_ns` and clamped one nanosecond short of that sentinel, so a
-/// span long enough to saturate still names a *deadline* the sweep fires
-/// rather than silently becoming an indefinite wait. One definition, shared
-/// by every timed park site.
+/// Every other value is added to `now_ns` and clamped one nanosecond short of
+/// [`NO_DEADLINE`], so a span long enough to saturate still names a *deadline*
+/// the sweep fires rather than silently becoming an indefinite wait. The one
+/// definition every timed park is to take; the sites still adding by hand are
+/// `plans/OPEN-DEFECTS.md` D455.
 #[must_use]
 pub fn deadline_for(now_ns: u64, timeout_ns: u64) -> u64 {
-    if timeout_ns == u64::MAX {
+    if timeout_ns == tairix_abi::NO_TIMEOUT_NS {
         return NO_DEADLINE;
     }
     now_ns.saturating_add(timeout_ns).min(NO_DEADLINE - 1)

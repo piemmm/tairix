@@ -137,7 +137,7 @@ fn read_keys(port: u64, room: &WaitSet, hands: &WaitSet, pause: &WaitSet) {
             }
             Err(err) if err.errno() == Some(Errno::NotForeground) => {
                 let mut token = 0;
-                if crate::waitset_wait(hands.handle(), u64::MAX, &mut token) != 0 {
+                if crate::waitset_wait(hands.handle(), tairix_abi::NO_TIMEOUT_NS, &mut token) != 0 {
                     break;
                 }
             }

@@ -15,6 +15,7 @@
 //! host reads through [`supervisor_system`]. Every method is read-only except
 //! the explicitly audited `reboot`/`poweroff`, and none panics on any input.
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::ABI_VERSION_CURRENT;
 use tairix_arch_api::TakeoverError;
 use tairix_kalloc::FreeListAllocator;
@@ -410,7 +411,7 @@ impl<A: KernelArch> TakeoverObserver<'_, A> {
         self.arch
             .monotonic_ns(self.cpu)
             .saturating_sub(self.start_ns)
-            / 1_000_000_000
+            / NANOS_PER_SEC_U64
     }
 }
 
@@ -523,7 +524,7 @@ impl<A: KernelArch + 'static> SupervisorSystem for KernelSupervisorSystem<A> {
         // The one arch-neutral monotonic clock (the wait-queue clock); an
         // honest zero before it is installed.
         let ns = crate::waitq::wait_now_ns().unwrap_or(0);
-        let secs = ns / 1_000_000_000;
+        let secs = ns / NANOS_PER_SEC_U64;
         out.write_str("up ");
         out.write_u64(secs);
         out.write_str(" s");

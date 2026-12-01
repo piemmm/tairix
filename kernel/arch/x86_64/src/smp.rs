@@ -648,9 +648,14 @@ unsafe fn trampoline_frame_mut() -> &'static mut [u8] {
 /// the page under a CPU still executing it. An AP that lacks a protection in
 /// force answers which, still on the start-up root and held to nothing,
 /// and stops: that root maps no user page, and it takes no interrupt.
+///
+/// # Safety
+///
+/// Called once, by the AP trampoline on the CPU started as `cpu`, at CPL 0
+/// with interrupts masked and `AC` clear, on the start-up root.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[no_mangle]
-extern "C" fn tairix_arch_x86_64_ap_entry(cpu: CpuId) -> ! {
+unsafe extern "C" fn tairix_arch_x86_64_ap_entry(cpu: CpuId) -> ! {
     // SAFETY: CPL 0. The AP has no IDT yet, but the lift touches its
     // register only where the limit can be set, an Intel part, on which the
     // register is architectural.
@@ -715,9 +720,14 @@ impl Delay for PitDelay {
 
 /// Run by each AP's trampoline before its entry, while nothing has reached
 /// its local APIC: put the APIC in the mode the boot CPU chose.
+///
+/// # Safety
+///
+/// Called only by the AP trampoline, at ring 0 with interrupts masked, before
+/// anything reaches this CPU's local APIC.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[no_mangle]
-extern "C" fn tairix_arch_x86_64_ap_apic_mode() {
+unsafe extern "C" fn tairix_arch_x86_64_ap_apic_mode() {
     if crate::apic::x2apic() {
         // SAFETY: an AP starts at ring 0 with interrupts masked, before
         // anything reaches its local APIC; the boot CPU chose x2APIC mode

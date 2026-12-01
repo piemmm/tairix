@@ -39,6 +39,8 @@
 //! [`Init`](tairix_init::Init) engine; the per-console session table is a fixed
 //! stack array, so the session half itself allocates nothing.
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
+
 /// Most consoles PID 1 supervises in the bootstrap (allocation-free)
 /// supervisor.
 ///
@@ -94,7 +96,7 @@ pub trait Services {
     fn any_running(&self) -> bool;
 
     /// Nanoseconds until the engine's soonest armed one-shot, or
-    /// `WAITSET_TIMEOUT_NONE` when nothing is armed.
+    /// `NO_TIMEOUT_NS` when nothing is armed.
     ///
     /// The loop passes this straight to [`Sessions::wait_next`], so a manager
     /// with no pending linger, grace, restart, or watchdog deadline waits
@@ -166,7 +168,7 @@ pub trait Sessions {
     /// table), returning the PID or `-errno`.
     fn spawn_at(&mut self, path: &[u8], console: u32, uid: u32) -> i64;
     /// Wait for whichever supervised event happens next, parking for at most
-    /// `timeout_ns` (`WAITSET_TIMEOUT_NONE` to park indefinitely).
+    /// `timeout_ns` (`NO_TIMEOUT_NS` to park indefinitely).
     ///
     /// PID 1 has three kinds of thing to wake for — a child exiting, a
     /// request on one of the manager's endpoints, and a lapsed one-shot
@@ -196,7 +198,7 @@ pub const FIRST_REST_NS: u64 = 10_000_000;
 
 /// The longest: each refusal in a row doubles the rest up to this, so a
 /// machine that stays short costs PID 1 one attempt a second.
-pub const LONGEST_REST_NS: u64 = 1_000_000_000;
+pub const LONGEST_REST_NS: u64 = NANOS_PER_SEC_U64;
 
 /// What one [`Sessions::wait_next`] park observed.
 ///
@@ -467,7 +469,7 @@ pub fn supervise<E: Services, S: Sessions>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tairix_abi::WAITSET_TIMEOUT_NONE;
+    use tairix_abi::NO_TIMEOUT_NS;
 
     /// The session's fixture uid (the `login` service account's band).
     const LOGIN_UID: u32 = 13;
@@ -525,7 +527,7 @@ mod tests {
                 cued: 0,
                 mounted: 0,
                 timeouts: Vec::new(),
-                timeout: WAITSET_TIMEOUT_NONE,
+                timeout: NO_TIMEOUT_NS,
             }
         }
         fn perpetual() -> Self {
@@ -932,8 +934,8 @@ mod tests {
             supervise(&mut idle, &mut sys, session(b"login")),
             Outcome::WaitFailed
         );
-        assert_eq!(sys.parks, vec![WAITSET_TIMEOUT_NONE]);
-        assert_eq!(idle.timeouts, vec![WAITSET_TIMEOUT_NONE]);
+        assert_eq!(sys.parks, vec![NO_TIMEOUT_NS]);
+        assert_eq!(idle.timeouts, vec![NO_TIMEOUT_NS]);
 
         // A deadline armed: the loop parks for exactly that span rather than a
         // fixed tick of its own.

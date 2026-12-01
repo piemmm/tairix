@@ -139,7 +139,7 @@ mod program {
     ///
     /// The kernel wakes the wait the instant the unlock reaches a terminal
     /// outcome, so this is only a safety net: should a wake ever be missed,
-    /// the wait returns `TimedOut` and [`supervise`] re-reads and re-parks
+    /// the wait returns `TimedOut` and [`supervise()`] re-reads and re-parks
     /// rather than blocking forever. Five seconds is far longer than an
     /// unlock takes yet short enough to recover promptly; the wait parks the
     /// CPU throughout, so a long bound costs nothing.
@@ -1647,7 +1647,7 @@ mod program {
     }
 
     /// Read the user database through the capability-gated `users_db_read`
-    /// syscall and classify it for [`supervise`] as a [`DbLoad`].
+    /// syscall and classify it for [`supervise()`] as a [`DbLoad`].
     ///
     /// * `WouldBlock` (the kernel's pending signal) → [`DbLoad::Pending`]:
     ///   the root is still being mounted, so `login` waits without prompting
@@ -1667,7 +1667,7 @@ mod program {
     /// console would never reach `login:`. The pending and absent paths
     /// allocate nothing; parsing a *successfully delivered* database
     /// allocates, which is only reachable once the root that holds it is
-    /// mounted (`plans/PI.md` P11). [`supervise`] calls this
+    /// mounted (`plans/PI.md` P11). [`supervise()`] calls this
     /// before each round, so a database installed after `login` started —
     /// the design-B order, where `login` is spawned before the in-kernel
     /// unlock kthread mounts the root — is picked up by the next round
@@ -1987,8 +1987,8 @@ mod program {
     /// Program entry point. `tairix-rt`'s `_start` calls it once the runtime
     /// is set up and routes its return value through the `exit` syscall.
     ///
-    /// [`supervise`] reloads the user database (and so re-wires the
-    /// [`UsersAuthenticator`] or the fail-closed deny-all authenticator)
+    /// [`supervise()`] reloads the user database (and so re-wires the
+    /// [`tairix_login::UsersAuthenticator`] or the fail-closed deny-all authenticator)
     /// before every round, so a database installed after this process
     /// started — design B spawns `login` before the root is mounted — is
     /// picked up by the next round rather than a stale

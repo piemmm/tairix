@@ -3,13 +3,13 @@
 use alloc::format;
 use alloc::string::String;
 
+use tairix_abi::time::{NANOS_PER_SEC, NANOS_PER_SEC_U64};
+
 /// A span of time, to the nanosecond.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Span {
     nanos: u64,
 }
-
-const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
 impl Span {
     /// No time at all.
@@ -30,7 +30,7 @@ impl Span {
     /// The whole frames this span holds at `hz`, rounded down.
     #[must_use]
     pub fn frames_at(self, hz: u32) -> u64 {
-        let frames = u128::from(self.nanos) * u128::from(hz) / NANOS_PER_SECOND;
+        let frames = u128::from(self.nanos) * u128::from(hz) / u128::from(NANOS_PER_SEC);
         u64::try_from(frames).unwrap_or(u64::MAX)
     }
 
@@ -40,14 +40,14 @@ impl Span {
         if hz == 0 {
             return Self::ZERO;
         }
-        let nanos = u128::from(frames) * NANOS_PER_SECOND / u128::from(hz);
+        let nanos = u128::from(frames) * u128::from(NANOS_PER_SEC) / u128::from(hz);
         Self::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
     }
 
     /// Whole seconds.
     #[must_use]
     pub const fn seconds(self) -> u64 {
-        self.nanos / 1_000_000_000
+        self.nanos / NANOS_PER_SEC_U64
     }
 
     /// This span and `other` together, saturating.

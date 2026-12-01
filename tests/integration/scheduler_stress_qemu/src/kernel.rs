@@ -6,6 +6,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use tairix_arch_api::cpucycles::CpuCycles;
+use tairix_arch_api::wakeup::OneShot;
 use tairix_arch_api::{CpuId, BOOT_CPU};
 use tairix_arch_x86_64::apic::{self, Lapic, LocalApic};
 use tairix_arch_x86_64::apic_timer::{self, Calibration, PolledPit, Rdtsc};
@@ -89,9 +90,8 @@ tairix_itest_finisher::failure_table! {
     }
 }
 
-/// The scheduler's arch: each CPU arms its own LAPIC one-shot to the
-/// calibrated quantum. The production handle records one quantum deadline for
-/// the whole machine, which serves a single CPU.
+/// The scheduler's arch: each CPU records its quantum on its own one-shot,
+/// which arms its LAPIC as the production handle's does.
 struct SmpArch;
 
 impl SchedulerArch for SmpArch {
@@ -104,7 +104,7 @@ impl SchedulerArch for SmpArch {
     }
 
     fn quantum_ticks(&self) -> u64 {
-        preempt::quantum_tsc()
+        preempt::ONE_SHOTS.interval_ticks(self.current_cpu())
     }
 
     /// Every CPU is already stepping the scheduler, so a reschedule IPI would
@@ -112,11 +112,12 @@ impl SchedulerArch for SmpArch {
     fn send_ipi(&self, _target: CpuId) {}
 
     fn set_preemption(&self, armed: bool) {
-        if armed {
-            preempt::arm_oneshot(preempt::quantum_count());
-        } else {
-            preempt::disarm();
-        }
+        let cpu = self.current_cpu();
+        let deadline = armed.then(|| {
+            let quantum = preempt::ONE_SHOTS.interval_ticks(cpu);
+            self.ticks_now().wrapping_add(quantum.max(1))
+        });
+        preempt::ONE_SHOTS.record_quantum(cpu, deadline);
     }
 }
 
@@ -205,6 +206,7 @@ fn scheduler(cpus: CpuId) -> &'static Scheduler<SmpArch> {
 }
 
 fn main(boot: Boot) -> ! {
+    static PREEMPT: [OneShot; MOST_CPUS] = [const { OneShot::new() }; MOST_CPUS];
     let machine = board(boot).unwrap_or_else(|refusal| fail_with(Step::Board, refused(refusal)));
     if machine.cpus < MIN_CPUS {
         fail_with(Step::Cpus, observed("cpus", u64::from(machine.cpus)));
@@ -226,6 +228,9 @@ fn main(boot: Boot) -> ! {
         fail(Step::Scheduler);
     }
     preempt::set_timer_callback(on_tick);
+    if preempt::ONE_SHOTS.register(&PREEMPT).is_err() {
+        fail(Step::Preempt);
+    }
     if smp::set_secondary_entry(ap_entry).is_err() {
         fail(Step::Entry);
     }
@@ -251,7 +256,7 @@ fn main(boot: Boot) -> ! {
     while shared.stepping.load(Ordering::Acquire) < aps {
         core::hint::spin_loop();
     }
-    if preempt::quantum_tsc() != calibration.quantum_tsc()
+    if preempt::ONE_SHOTS.interval_ticks(BOOT_CPU) != calibration.quantum_tsc()
         || preempt::tsc_hz() != calibration.tsc_per_second
     {
         fail(Step::Calibrated);

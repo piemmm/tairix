@@ -41,13 +41,11 @@
 //!
 //! # Hart contexts
 //!
-//! The PLIC exposes one interrupt *context* per (hart, privilege)
-//! pair. On the `virt` board the contexts are laid out
-//! `M(hart0), S(hart0), M(hart1), S(hart1), …`, so hart `h`'s
-//! supervisor context is `2 * h + 1` ([`s_mode_context`]). The
-//! boot-to-`BootCompleted` slice is single-hart, so the controller is
-//! built for the boot hart's S-mode context; SMP bring-up extends the
-//! context set with the rest of the harts.
+//! The PLIC exposes one interrupt *context* per (hart, privilege) pair,
+//! numbered as its `interrupts-extended` lists them, which boards lay out
+//! their own way; the boot hart's supervisor context is read from the tree
+//! ([`crate::fdt::plic_supervisor_context`]). Device interrupts are taken on
+//! the boot hart alone, so the controller drives that one context.
 
 use core::sync::atomic::{fence, Ordering};
 
@@ -103,18 +101,31 @@ pub mod regs {
     pub const fn claim(context: usize) -> usize {
         CONTEXT_BASE + context * CONTEXT_STRIDE + CLAIM_OFFSET
     }
-}
 
-/// PLIC supervisor-context index for hart `hartid` on a `virt`-style
-/// layout (`M, S, M, S, …` interleaving — supervisor context is the
-/// odd member of each hart's pair).
-///
-/// `hartid` is taken as `usize` because it indexes the PLIC's context
-/// table (a `usize`-domain quantity); the boot pipeline converts the
-/// SBI-provided hart id once at the call site.
-#[must_use]
-pub const fn s_mode_context(hartid: usize) -> usize {
-    2 * hartid + 1
+    /// The contexts a PLIC may have.
+    pub const MOST_CONTEXTS: usize = 15872;
+    /// The sources a PLIC may have; source 0 is reserved.
+    pub const MOST_SOURCES: u32 = 1023;
+
+    /// Whether a PLIC of `sources` sources whose registers span `len` bytes
+    /// holds every register the kernel touches for `context`.
+    #[must_use]
+    pub const fn fits(len: usize, context: usize, sources: u32) -> bool {
+        context < MOST_CONTEXTS
+            && sources <= MOST_SOURCES
+            && within(len, claim(context))
+            && within(len, source_priority(sources))
+    }
+
+    /// Whether the register at `offset` lies in registers spanning `len`
+    /// bytes.
+    #[must_use]
+    pub const fn within(len: usize, offset: usize) -> bool {
+        match offset.checked_add(4) {
+            Some(end) => end <= len,
+            None => false,
+        }
+    }
 }
 
 /// Source priority installed for an armed line. Any non-zero value
@@ -396,37 +407,42 @@ impl<M: PlicMmio + Send + Sync> tairix_arch_api::InterruptEntry for PlicControll
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 pub struct VolatilePlicMmio {
     base: usize,
+    len: usize,
 }
 
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 impl VolatilePlicMmio {
-    /// Construct an accessor over the PLIC register window at physical
-    /// (identity-mapped) address `base`.
+    /// Construct an accessor over the PLIC register window of `len` bytes
+    /// at `base`; no access leaves it.
     ///
     /// # Safety
     ///
-    /// `base` must be the PLIC register-block base for the running
-    /// platform (read from the device tree), identity-mapped and
-    /// readable/writable for the life of the kernel. Nothing else may
-    /// alias the window.
+    /// `[base, base + len)` must be the running platform's PLIC registers
+    /// (read from the device tree), mapped readable and writable for the
+    /// life of the kernel. Nothing else may alias the window.
     #[must_use]
-    pub const unsafe fn new(base: usize) -> Self {
-        Self { base }
+    pub const unsafe fn new(base: usize, len: usize) -> Self {
+        Self { base, len }
     }
 }
 
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 impl PlicMmio for VolatilePlicMmio {
     fn read32(&self, offset: usize) -> u32 {
-        // SAFETY: `base + offset` addresses a 32-bit PLIC register
-        // inside the window the constructor's caller guaranteed is
-        // valid; PLIC registers are 4-byte aligned by construction.
+        if !regs::within(self.len, offset) {
+            return 0;
+        }
+        // SAFETY: `base + offset` addresses a 4-byte-aligned PLIC register
+        // inside the window the constructor's caller mapped, `within` having
+        // refused any other.
         unsafe { core::ptr::read_volatile((self.base + offset) as *const u32) }
     }
 
     fn write32(&self, offset: usize, value: u32) {
-        // SAFETY: as `read32`; the write targets a 4-byte-aligned PLIC
-        // register inside the validated window.
+        if !regs::within(self.len, offset) {
+            return;
+        }
+        // SAFETY: as `read32`.
         unsafe { core::ptr::write_volatile((self.base + offset) as *mut u32, value) }
     }
 }

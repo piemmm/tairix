@@ -5,6 +5,7 @@ use crate::canvas::{Canvas, Kind, OutOfMemory, Sample};
 use crate::colour::Ink;
 use crate::shape::{Point, FX};
 use crate::stroke::{Blend, Coat, Stroke};
+use tairix_abi::time::NANOS_PER_MILLI as MS;
 
 fn tip(size: u32, hardness: u8, flow: u8) -> Tip {
     Tip {
@@ -285,8 +286,6 @@ fn held(spray: &mut Spray, at: Point, now_ns: u64) -> Vec<(Point, u32)> {
         spray.held(at, now_ns, dab).expect("room");
     })
 }
-
-const MS: u64 = 1_000_000;
 
 #[test]
 fn a_moving_airbrush_lays_its_dabs_along_the_way_it_went() {

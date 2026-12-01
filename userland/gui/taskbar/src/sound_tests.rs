@@ -4,6 +4,7 @@
 use alloc::string::String;
 
 use tairix_abi::audio::AudioGain;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_audio::volume::permille_of_level;
 use tairix_controls::SelectionState;
 use tairix_geometry::{Point, Scale};
@@ -16,7 +17,7 @@ use crate::notifications::StatusKind;
 use crate::repaint::TaskbarRepaint;
 use crate::taskbar::{Taskbar, TaskbarConfig};
 
-const NOW_NS: u64 = 1_000_000_000;
+const NOW_NS: u64 = NANOS_PER_SEC_U64;
 
 fn bar() -> Taskbar {
     let mut bar = Taskbar::new(

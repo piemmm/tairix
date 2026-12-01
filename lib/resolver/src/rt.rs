@@ -2,7 +2,7 @@
 //! [`resolve`] entry point.
 //!
 //! [`RtDnsTransport`] drives the pure engine's
-//! [`DnsTransport`](tairix_net::dns::DnsTransport) over the `netsock-v1` UDP
+//! [`DnsTransport`] over the `netsock-v1` UDP
 //! datagram socket (`tairix_rt::net`): it draws query ids from a generator
 //! keyed once from the kernel CSPRNG, binds a process-private delivery
 //! port ([`tairix_rt::PrivatePort`] — the kernel's port registry is
@@ -34,7 +34,7 @@ use alloc::vec::Vec;
 use tairix_abi::discovery_ipc::Families;
 use tairix_abi::net::{SocketAddr, SocketDatagram, SocketDelivery, SocketId};
 use tairix_abi::net_ipc::NetAddrFamily;
-use tairix_abi::time::Duration64;
+use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
 use tairix_abi::waitset::WaitSourceKind;
 use tairix_abi::Errno;
 use tairix_discovery::DiscoveryError;
@@ -51,7 +51,7 @@ use crate::{nothing, pointer_name, resolve_name, resolve_pointer, LinkLookup, Re
 /// How long a lookup the link answers waits for its first answer: the
 /// question's first transmission and the one a second later (RFC 6762 §5.2),
 /// with time for a responder's answer to each.
-const LINK_WINDOW_NS: u64 = 3 * ONE_SEC_NANOS;
+const LINK_WINDOW_NS: u64 = 3 * NANOS_PER_SEC_U64;
 
 /// The lookups the link answers, through `discoveryd`.
 ///
@@ -122,11 +122,6 @@ const DELIVER_CAPACITY: usize = 8;
 /// Wait-set token for the delivery port (one source, so any non-zero token
 /// identifies it).
 const DELIVER_TOKEN: u64 = 1;
-
-/// One second in nanoseconds — the widening used to turn a monotonic
-/// [`Duration64`] deadline into the `u64` nanosecond count the wait-set and
-/// clock syscalls speak.
-const ONE_SEC_NANOS: u64 = 1_000_000_000;
 
 /// A socket-backed resolver: the [`DnsTransport`] the engine drives, and the
 /// generator its query ids and retransmit jitter are drawn from.
@@ -311,7 +306,7 @@ impl DnsTransport for Sockets {
     }
 
     fn wait(&mut self, deadline: Duration64, buf: &mut [u8]) -> Result<Wait, Errno> {
-        let deadline_ns = deadline_nanos(deadline);
+        let deadline_ns = deadline.saturating_total_nanos();
         loop {
             let now = tairix_rt::clock_get();
             if now >= deadline_ns {
@@ -403,14 +398,4 @@ fn server_socket_addr(server: IpAddr) -> SocketAddr {
         addr,
         port: PORT,
     }
-}
-
-/// Widen a non-negative monotonic [`Duration64`] deadline to the `u64`
-/// nanosecond count the clock and wait-set syscalls use, saturating rather
-/// than wrapping at the extremes (a negative or overflowing value the
-/// monotonic clock never produces clamps to a safe bound).
-fn deadline_nanos(deadline: Duration64) -> u64 {
-    let secs = u64::try_from(deadline.secs()).unwrap_or(0);
-    secs.saturating_mul(ONE_SEC_NANOS)
-        .saturating_add(u64::from(deadline.subsec_nanos()))
 }

@@ -143,7 +143,7 @@ The production boot composes the shared storage pipeline and is proven on
 live guest boots. What it guarantees:
 
 - `boot_x86_64::seed_hardware_tree` returns the collected tree by value;
-  `try_boot` hands it to `unlock_service::record_boot(/* dtb */ 0, tree, log)`,
+  `try_boot` hands it to `unlock_service::record_boot(None, tree, log)`,
   which resolves the bootstrap root block binding through
   `root_storage::resolve_root_block_driver`, stashes it, and moves the tree
   into `HW_TREE`. The dtb is `0` because the x86_64 bring-up re-resolves the

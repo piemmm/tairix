@@ -29,7 +29,7 @@
 //! ([`ScreenFade::set_awaiting_backdrop`]).
 
 use tairix_abi::driver::display::RefreshRate;
-use tairix_abi::WAITSET_TIMEOUT_NONE;
+use tairix_abi::NO_TIMEOUT_NS;
 use tairix_display::{FrameRing, Presenter};
 use tairix_log::{log, Event, EventId, Level, Sink};
 use tairix_theme::{Fade, MotionInteraction};
@@ -247,7 +247,7 @@ pub fn fade_to_black<R: Presenter + FrameRing>(
         if compositor.present(ring).is_err() || fade.settled() {
             return;
         }
-        park(fade.park_deadline_ns(now(), WAITSET_TIMEOUT_NONE, compositor.refresh_rate()));
+        park(fade.park_deadline_ns(now(), NO_TIMEOUT_NS, compositor.refresh_rate()));
         fade.advance(now(), compositor);
     }
 }

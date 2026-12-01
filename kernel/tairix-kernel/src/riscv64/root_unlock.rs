@@ -28,7 +28,7 @@ use crate::unlock_orchestrate::{
     finish_virtio_unlock, spawn_unlock, Console0, FloorEnv, KeySource, UnlockConsole, UnlockEnv,
     UnlockPort,
 };
-use crate::unlock_service::{boot_tree, CONSOLE0_GATE};
+use crate::unlock_service::CONSOLE0_GATE;
 
 /// Identity extent, in GiB, a bookkeeping space maps: enough for the kernel
 /// image and low RAM, and below both window bases.
@@ -151,10 +151,7 @@ impl UnlockPort for RiscvUnlock {
         floor: FloorEnv,
         env: UnlockEnv,
     ) -> Result<Infallible, &'static str> {
-        // SAFETY: `floor.dtb` is the pointer the boot recorded from the
-        // firmware's hand-off (`a1`, preserved by the arch trampoline),
-        // identity-mapped and immutable for the life of the kernel.
-        let tree = unsafe { boot_tree(floor.dtb as *const u8) }?;
+        let tree = floor.tree()?;
         let device = bring_up_virtio_mmio::<RiscvFloor>(
             env.ctx,
             node,

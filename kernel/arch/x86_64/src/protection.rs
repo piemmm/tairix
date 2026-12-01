@@ -155,7 +155,7 @@ pub(crate) fn to_hold(uncapped: &crate::cpuid::Uncapped) -> Result<Protections, 
 /// # Safety
 ///
 /// CPL 0 with interrupts disabled and `RFLAGS.AC` clear, `protections` what
-/// [`to_hold`] answered `Ok` on this CPU, and no user page mapped in the
+/// `to_hold` answered `Ok` on this CPU, and no user page mapped in the
 /// active root.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub unsafe fn hold(protections: Protections) {

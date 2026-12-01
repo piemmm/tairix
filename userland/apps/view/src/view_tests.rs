@@ -12,6 +12,7 @@ use alloc::vec;
 
 use tairix_abi::driver::audio::ChannelMap;
 use tairix_abi::driver::input::SCROLL_UNITS_PER_DETENT;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_controls::{damage, ScrollPart, WHEEL_STEP};
 use tairix_font::BitmapFont;
 use tairix_geometry::{Point, Rect, Region, Scale};
@@ -1850,8 +1851,6 @@ fn a_document_opens_stopped_whatever_was_playing_before_it() {
 
 // ---- movies -------------------------------------------------------------
 
-const SECOND: u64 = 1_000_000_000;
-
 /// A recording as its playback describes it once open: stereo, and indexed
 /// where its length is stated.
 fn recording_info(duration_ns: Option<u64>) -> MovieInfo {
@@ -1902,7 +1901,7 @@ fn seek_at(view: &mut View, layout: &Layout, theme: &Theme, share: i32) -> Regio
 
 #[test]
 fn a_movie_opens_with_its_transport_and_asks_its_playback_nothing_yet() {
-    let (mut view, layout, _registry) = movie_opened(recording_info(Some(10 * SECOND)));
+    let (mut view, layout, _registry) = movie_opened(recording_info(Some(10 * NANOS_PER_SEC_U64)));
     assert!(view.bands().transport && !layout.seek_bar().is_empty());
     assert_eq!(
         view.next_request(),
@@ -1914,7 +1913,7 @@ fn a_movie_opens_with_its_transport_and_asks_its_playback_nothing_yet() {
 
 #[test]
 fn space_plays_and_pauses_a_movie_through_its_playback() {
-    let (mut view, layout, _registry) = movie_opened(recording_info(Some(10 * SECOND)));
+    let (mut view, layout, _registry) = movie_opened(recording_info(Some(10 * NANOS_PER_SEC_U64)));
     let _ = view.take_orders();
     let mut region = damage::sink();
     let outcome = view.on_key(Key::Char(' '), Modifiers::default(), &layout, &mut region);
@@ -1934,7 +1933,7 @@ fn space_plays_and_pauses_a_movie_through_its_playback() {
 
 #[test]
 fn the_seek_bar_shows_where_a_drag_points_and_seeks_where_it_is_let_go() {
-    let (mut view, layout, registry) = movie_opened(recording_info(Some(10 * SECOND)));
+    let (mut view, layout, registry) = movie_opened(recording_info(Some(10 * NANOS_PER_SEC_U64)));
     let theme = registry.active();
     let _ = view.take_orders();
     let bar = layout.seek_bar();
@@ -1956,14 +1955,17 @@ fn the_seek_bar_shows_where_a_drag_points_and_seeks_where_it_is_let_go() {
     assert_eq!(view.scrub_ns(), None);
     let [seek, _] = view.take_orders();
     assert_eq!(seek, Some(Order::Seek(pointed)), "letting go seeks there");
-    assert!(pointed > 3 * SECOND && pointed < 7 * SECOND, "{pointed}");
+    assert!(
+        pointed > 3 * NANOS_PER_SEC_U64 && pointed < 7 * NANOS_PER_SEC_U64,
+        "{pointed}"
+    );
     let shown = view.movie().expect("open").status.position_ns;
     assert_eq!(shown, pointed, "and shows it at once");
 }
 
 #[test]
 fn a_position_from_before_the_latest_seek_is_not_adopted() {
-    let (mut view, layout, registry) = movie_opened(recording_info(Some(10 * SECOND)));
+    let (mut view, layout, registry) = movie_opened(recording_info(Some(10 * NANOS_PER_SEC_U64)));
     let _ = view.take_orders();
     seek_at(&mut view, &layout, registry.active(), 750);
     let [Some(Order::Seek(target)), _] = view.take_orders() else {
@@ -1971,7 +1973,7 @@ fn a_position_from_before_the_latest_seek_is_not_adopted() {
     };
     let stale = Status {
         transport: Transport::Paused,
-        position_ns: SECOND,
+        position_ns: NANOS_PER_SEC_U64,
         late: 0,
         seeks: 0,
     };
@@ -1979,13 +1981,16 @@ fn a_position_from_before_the_latest_seek_is_not_adopted() {
     let held = view.movie().expect("open").status.position_ns;
     assert_eq!(held, target, "the seek bar holds where it was put");
     let landed = Status {
-        position_ns: 7 * SECOND,
+        position_ns: 7 * NANOS_PER_SEC_U64,
         seeks: 1,
         ..stale
     };
     let mut region = damage::sink();
     assert!(view.movie_status(landed, &layout, &mut region));
-    assert_eq!(view.movie().expect("open").status.position_ns, 7 * SECOND);
+    assert_eq!(
+        view.movie().expect("open").status.position_ns,
+        7 * NANOS_PER_SEC_U64
+    );
     assert!(
         covers(&region, layout.seek_bar()),
         "on the keyframe it landed on"
@@ -1994,13 +1999,13 @@ fn a_position_from_before_the_latest_seek_is_not_adopted() {
 
 #[test]
 fn a_movie_that_stops_says_why_and_plays_again_from_the_play_tool() {
-    let (mut view, layout, _registry) = movie_opened(recording_info(Some(10 * SECOND)));
+    let (mut view, layout, _registry) = movie_opened(recording_info(Some(10 * NANOS_PER_SEC_U64)));
     let _ = view.take_orders();
     let (_, _) = run(&mut view, &layout, Command::TogglePlayback);
     let _ = view.take_orders();
     let stopped = Status {
         transport: Transport::Stopped(Stop::CutShort),
-        position_ns: 4 * SECOND,
+        position_ns: 4 * NANOS_PER_SEC_U64,
         late: 0,
         seeks: 0,
     };
@@ -2032,7 +2037,7 @@ fn slot_picture(size: (u32, u32), value: u8) -> movie::Picture {
 
 #[test]
 fn a_picture_is_copied_out_of_its_slot_and_drawn_again_where_the_canvas_moves() {
-    let (mut view, layout, _registry) = movie_opened(recording_info(Some(10 * SECOND)));
+    let (mut view, layout, _registry) = movie_opened(recording_info(Some(10 * NANOS_PER_SEC_U64)));
     let picture = slot_picture((640, 360), 0x80);
     let mut region = damage::sink();
     assert!(view.show_frame(&picture, &layout, &mut region));
@@ -2079,7 +2084,7 @@ fn a_movie_that_would_not_open_states_why() {
 
 #[test]
 fn a_replaced_decoder_and_a_lost_sound_are_stated() {
-    let (mut view, layout, _registry) = movie_opened(recording_info(Some(10 * SECOND)));
+    let (mut view, layout, _registry) = movie_opened(recording_info(Some(10 * NANOS_PER_SEC_U64)));
     let mut region = damage::sink();
     assert!(view.movie_note(Note::Replaced, &layout, &mut region));
     assert!(view.movie_note(Note::SoundLost(Failure::DeviceLost), &layout, &mut region));
@@ -2106,7 +2111,7 @@ fn a_recording_whose_length_is_not_stated_plays_but_cannot_be_sought() {
 
 #[test]
 fn a_movie_states_what_it_is() {
-    let (view, _layout, _registry) = movie_opened(recording_info(Some(75 * SECOND)));
+    let (view, _layout, _registry) = movie_opened(recording_info(Some(75 * NANOS_PER_SEC_U64)));
     let stated: vec::Vec<(String, String)> = crate::paint::facts(&view)
         .iter()
         .map(|fact| (String::from(fact.label()), String::from(fact.value())))

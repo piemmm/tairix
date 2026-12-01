@@ -3,7 +3,7 @@
 //! A scheduler is architecture-neutral — it never reaches for an APIC, a
 //! GIC, a CLINT or `requestAnimationFrame` directly. Every architecture
 //! port implements [`SchedulerArch`]; the host conformance suite and the
-//! implementations' unit tests use [`TestArch`], gated behind the
+//! implementations' unit tests use `TestArch`, gated behind the
 //! `test-arch` Cargo feature (no hacks: production code
 //! never carries a fake IPI/timer implementation).
 //!

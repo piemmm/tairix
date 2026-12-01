@@ -7,12 +7,13 @@
 //! holds no clock and issues no command; the serve loop supplies the time and
 //! runs the test, so the whole policy is proven host-side.
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::Errno;
 
 use crate::scsi::Sense;
 
 /// How long a unit that is coming ready is left before it is tested again.
-pub const READY_POLL_NS: u64 = 1_000_000_000;
+pub const READY_POLL_NS: u64 = NANOS_PER_SEC_U64;
 
 /// How often a unit with no medium is tested for one being inserted: short
 /// enough that a card shows up promptly, long enough that an empty slot costs

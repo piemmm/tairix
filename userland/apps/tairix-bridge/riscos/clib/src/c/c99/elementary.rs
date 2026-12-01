@@ -1,7 +1,7 @@
 //! The C99 elementary functions, as RISC OS 5.30's library computes them:
 //! the float ones that are single-precision FPA instructions, `exp2` and
-//! `log2` over the FPA's power and logarithm — `log2f` with RISC OS 5.30's
-//! misreading of an exact power of two — the cube root, the float
+//! `log2` over the FPA's power and logarithm, an exact power of two read from
+//! its own fields, the cube root, the float
 //! hyperbolics as the library's double ones narrowed, the inverse
 //! hyperbolics, `expm1` and `log1p` in RISC OS 5.30's forms, the error
 //! functions, and the gamma functions with RISC OS 5.30's products,
@@ -15,7 +15,8 @@ use core::f64::consts::{FRAC_PI_4, LN_2, PI};
 use tairix_riscos_arm::fpa::{fpsr, Exception, Precision, Rounding};
 use tairix_riscos_arm::instruction::{FpaDyadicOp, FpaMonadicOp};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
-use tairix_softfloat::Binary;
+use tairix_softfloat::extended::INTEGER;
+use tairix_softfloat::{Binary, Unpacked};
 
 use super::{as_client, give_double, give_single, overflows_a_float, FRAC_3_PI_4};
 use crate::c::errno::ERANGE;
@@ -139,28 +140,24 @@ fn logarithm_base_two(unit: &mut Unit, x: f64) -> Result<f64, Exception> {
     unit.take(0)
 }
 
-/// The base-two logarithm of `x`, whose bits in `format` are `bits`, where
-/// its fields give it at once: a normal power of two's power as it stands,
-/// an infinity an infinity.
-fn logarithm_read(x: f64, bits: u64, format: Binary) -> Option<f64> {
-    let fraction_bits = format.fraction_bits();
-    let field = bits >> fraction_bits & format.exp_mask();
-    let power_of_two = x > 0.0 && bits & ((1 << fraction_bits) - 1) == 0 && field != 0;
-    power_of_two.then(|| {
-        if x.is_infinite() {
-            x
-        } else {
-            f64::from(i32::try_from(field).unwrap_or(0) - format.bias())
+/// The base-two logarithm of the value whose bits in `format` are `bits`,
+/// where its fields give it at once: a positive normal power of two's power,
+/// a positive infinity itself.
+fn logarithm_read(bits: u64, format: Binary) -> Option<f64> {
+    match format.unpack(bits) {
+        Unpacked::Finite { parts, .. } if !parts.negative && parts.sig == INTEGER => {
+            Some(f64::from(parts.exp))
         }
-    })
+        Unpacked::Infinity { negative: false } => Some(f64::INFINITY),
+        _ => None,
+    }
 }
 
 /// `log2(x)`.
 pub(super) fn log2(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let x = double(regs, 0);
     give_double(os, |unit| {
-        logarithm_read(x, x.to_bits(), Binary::DOUBLE)
-            .map_or_else(|| logarithm_base_two(unit, x), Ok)
+        logarithm_read(x.to_bits(), Binary::DOUBLE).map_or_else(|| logarithm_base_two(unit, x), Ok)
     })
 }
 
@@ -169,7 +166,7 @@ pub(super) fn log2(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 pub(super) fn log2f(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let x = double(regs, 0);
     give_single(os, |unit| {
-        logarithm_read(x, u64::from(single_bits(x)), Binary::SINGLE)
+        logarithm_read(u64::from(single_bits(x)), Binary::SINGLE)
             .map_or_else(|| logarithm_base_two(unit, x), Ok)
     })
 }

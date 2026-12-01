@@ -15,6 +15,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_sandbox::decode::{
     self, CodeWindow, DecodeFailure, Isa, Region, RegionKind, Summarise, SymbolRecord, MAX_INPUT,
     MAX_WINDOW_INSNS,
@@ -184,7 +185,7 @@ pub fn list_code<L: Launcher, S: tairix_log::Sink>(
         ))),
         Some(Stop::Time) => lines.push(plain(format!(
             "\u{2026} the listing stops here, after {} seconds of decoding",
-            LISTING_BUDGET_NS / 1_000_000_000
+            LISTING_BUDGET_NS / NANOS_PER_SEC_U64
         ))),
         None => {}
     }

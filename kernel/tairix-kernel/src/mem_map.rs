@@ -21,10 +21,10 @@
 //! the bare-metal production builds (where `aarch64::boot` / `x86_64::boot` /
 //! `riscv64::boot` consume it) and on any host `cargo test` build (where the
 //! tests below consume it), and on no other configuration, so it is never
-//! dead code. The single-window [`build_memory_map`] (aarch64), the direct
-//! physical map's sizing and boot record [`direct_map_gib`] /
-//! [`log_direct_map`] (x86_64 and riscv64), and the page-table carve
-//! [`carve_frames_from_map`] (x86_64, whose four-level map needs tables
+//! dead code. The single-window `build_memory_map` (aarch64), the direct
+//! physical map's sizing and boot record `direct_map_gib` /
+//! `log_direct_map` (x86_64 and riscv64), and the page-table carve
+//! `carve_frames_from_map` (x86_64, whose four-level map needs tables
 //! where an Sv39 root leaf needs none) are each gated to the port(s) that
 //! use them.
 
@@ -115,6 +115,34 @@ pub(crate) fn reserve_blob_frames(map: &mut BootMemoryMap, base: u64, len: u64) 
         return;
     };
     map.reserve_range(PhysAddr::new(frame_start), PhysAddr::new(frame_end));
+}
+
+/// What no device window may name on the machine `fdt` describes: every
+/// `/memory` range, which holds the kernel image, with `dedicated` the parts
+/// the kernel gave a device. Undescribed where the tree's memory cannot be
+/// read or held.
+#[cfg(any(
+    all(freestanding, any(kernel_isa = "aarch64", kernel_isa = "riscv64")),
+    test
+))]
+#[must_use]
+pub fn fdt_system_memory(
+    fdt: &tairix_fdt::Fdt<'_>,
+    dedicated: alloc::vec::Vec<core::ops::Range<u64>>,
+) -> tairix_kernel_core::sysmem::SystemMemory {
+    use tairix_kernel_core::sysmem::SystemMemory;
+    let mut memory = alloc::vec::Vec::new();
+    let mut held = true;
+    let read = fdt.each_memory_region(|base, len| {
+        held &= memory.try_reserve(1).is_ok();
+        if held {
+            memory.push(base..base.saturating_add(len));
+        }
+    });
+    if read.is_err() || !held {
+        return SystemMemory::undescribed();
+    }
+    SystemMemory::new(memory, dedicated)
 }
 
 #[cfg(any(all(freestanding, kernel_isa = "aarch64"), test))]
@@ -490,6 +518,35 @@ mod tests {
         window_byte_total, MemoryMapError,
     };
     use tairix_kernel_mem::{RegionKind, PAGE_SIZE};
+
+    /// Every bank a tree's `/memory` names is memory no window may name,
+    /// but for what the kernel gave a device.
+    #[test]
+    fn a_tree_s_every_memory_bank_is_system_memory() {
+        let mut b = tairix_fdt::write::FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.begin_node("memory@40000000");
+        b.prop_str("device_type", "memory");
+        b.prop_cells(
+            "reg",
+            &[0, 0x4000_0000, 0, 0x4000_0000, 1, 0, 0, 0x1000_0000],
+        );
+        b.end_node();
+        b.end_node();
+        let blob = b.build();
+        let fdt = tairix_fdt::Fdt::new(&blob).expect("tree");
+        let surface = 0x4200_0000..0x4230_0000;
+        let memory = super::fdt_system_memory(&fdt, alloc::vec![surface.clone()]);
+        assert_eq!(
+            memory.ranges(),
+            Some(&[0x4000_0000..0x8000_0000, 0x1_0000_0000..0x1_1000_0000][..])
+        );
+        assert!(!memory.admits(0x1_0800_0000, 0x1000), "the second bank");
+        assert!(memory.admits(surface.start, surface.end - surface.start));
+        assert!(memory.admits(0x0900_0000, 0x1000));
+    }
 
     /// The QEMU `virt` board's RAM base (GiB 1).
     const VIRT_RAM_BASE: u64 = 0x4000_0000;

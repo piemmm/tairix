@@ -6,9 +6,10 @@ extern crate std;
 use alloc::vec::Vec;
 
 use tairix_abi::saver_ipc::Start;
+use tairix_abi::time::NANOS_PER_SEC_U64 as SEC;
 use tairix_geometry::{Point, Rect, Region};
 use tairix_raster::{Color, Surface};
-use tairix_saver::testing::{self, Screen, FRAME_NS, SEC};
+use tairix_saver::testing::{self, Screen, FRAME_NS};
 use tairix_saver::{NextFrame, SaverValue};
 use tairix_theme::motion::{seconds, SceneClock};
 use tairix_util::mathf;

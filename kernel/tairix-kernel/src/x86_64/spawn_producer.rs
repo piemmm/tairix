@@ -142,7 +142,7 @@ pub static SPAWN_TABLE_PHYSMAP: ConfiguredPhysMap = ConfiguredPhysMap;
 /// [`Errno::NoSpace`] only when physical RAM is genuinely exhausted
 /// (deterministic OOM, never a panic). The frames live exactly as long as
 /// the child: its retained live space returns every table frame through
-/// [`FrameTableSource::free_table`] when the task exits and the space is
+/// [`FrameTableSource`] when the task exits and the space is
 /// dropped at reap (`plans/APPS.md` I2), so spawn/exit cycles hold the
 /// allocator steady. Mirrors the aarch64 producer.
 ///

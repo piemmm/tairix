@@ -21,7 +21,7 @@ use tairix_pcemu::bios::{self, Firmware};
 use tairix_pcemu::chips::keyboard::Scan;
 use tairix_pcemu::cpu::{gpr, Bus, Seg};
 use tairix_pcemu::machine::{Machine, Template};
-use tairix_pcemu::time::{Nanos, NANOS_PER_SECOND};
+use tairix_pcemu::time::{Nanos, NANOS_PER_SEC_U64};
 use tairix_pcemu::video::monitor::{Monitor, Phosphor};
 use tairix_pcemu::video::Adapter;
 
@@ -30,8 +30,8 @@ const SMOKE_ITERATIONS: u64 = 4;
 /// Calls a run makes.
 const CALLS: usize = 150;
 /// The longest a call may take.
-const LONGEST: Nanos = 60 * NANOS_PER_SECOND;
-const SECOND: Nanos = NANOS_PER_SECOND;
+const LONGEST: Nanos = 60 * NANOS_PER_SEC_U64;
+const SECOND: Nanos = NANOS_PER_SEC_U64;
 /// Where the stub that makes each call lies: `INT n`, then a jump to itself.
 const STUB: u16 = 0x0060;
 /// The stack's segment.

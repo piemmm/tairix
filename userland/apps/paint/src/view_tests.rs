@@ -2,6 +2,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use tairix_abi::driver::input::SCROLL_UNITS_PER_DETENT;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 
 use tairix_abi::window_ipc::{
     AppMenuItemId, AppMenuRowView, CursorShape, DialogModality, WindowSizing,
@@ -67,7 +68,7 @@ impl Window {
         let mut window = Self {
             view,
             registry: ThemeRegistry::with_builtins(),
-            now: 1_000_000_000,
+            now: NANOS_PER_SEC_U64,
         };
         window.relayout();
         window
@@ -563,7 +564,7 @@ fn airbrush_at(width: u32, height: u32, at: (u32, u32), at_ns: u64) -> Window {
 
 #[test]
 fn a_held_airbrush_builds_paint_once_it_is_known_to_be_still() {
-    let start = 1_000_000_000;
+    let start = NANOS_PER_SEC_U64;
     let mut window = airbrush_at(80, 80, (40, 40), start);
     let middle = |window: &Window| window.colour(40, 40)[0];
     let pressed = middle(&window);
@@ -591,7 +592,7 @@ fn a_held_airbrush_builds_paint_once_it_is_known_to_be_still() {
 
 #[test]
 fn a_hold_too_short_to_vouch_for_is_sprayed_when_it_is_let_go() {
-    let start = 1_000_000_000;
+    let start = NANOS_PER_SEC_U64;
     let mut window = airbrush_at(80, 80, (40, 40), start);
     let pressed = window.colour(40, 40)[0];
     let let_go = start + AIRBRUSH_STILL_NS / 2;
@@ -612,7 +613,7 @@ fn a_hold_too_short_to_vouch_for_is_sprayed_when_it_is_let_go() {
 /// in a blob at each report.
 #[test]
 fn an_airbrush_sweep_reported_sparsely_lays_no_blob_at_its_reports() {
-    let start = 1_000_000_000;
+    let start = NANOS_PER_SEC_U64;
     let gap = 80_000_000;
     let mut window = airbrush_at(130, 40, (10, 20), start);
     let mut at_ns = start;
@@ -5333,7 +5334,7 @@ fn a_held_palette_arrow_goes_on_scrolling() {
     window.press(PointerButton::Primary);
     let stepped = window.view.palette_bar.model().range().offset();
     assert!(stepped > 0, "the press steps once");
-    window.run_until(window.now + 1_000_000_000);
+    window.run_until(window.now + NANOS_PER_SEC_U64);
     assert!(
         window.view.palette_bar.model().range().offset() > stepped,
         "and the hold steps on"

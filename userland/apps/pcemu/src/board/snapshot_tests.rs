@@ -93,19 +93,19 @@ fn takes(board: &Board, config: &BoardConfig) -> Result<(), Torn> {
 fn a_board_owed_bus_time_past_a_second_or_its_devices_far_behind_is_refused() {
     let config = Template::Workstation186.config();
     let mut board = Board::new(&config).unwrap();
-    board.settle(2 * NANOS_PER_SECOND);
+    board.settle(2 * NANOS_PER_SEC_U64);
     assert_eq!(takes(&board, &config), Ok(()), "settled, it is taken back");
     let mut owed = Board::new(&config).unwrap();
-    owed.settle(2 * NANOS_PER_SECOND);
-    owed.stolen = owed.clock.rate().ticks_at(2 * NANOS_PER_SECOND);
+    owed.settle(2 * NANOS_PER_SEC_U64);
+    owed.stolen = owed.clock.rate().ticks_at(2 * NANOS_PER_SEC_U64);
     assert_eq!(
         takes(&owed, &config),
         Err(Torn::Malformed),
         "two seconds of bus"
     );
     let mut ahead = Board::new(&config).unwrap();
-    ahead.settle(2 * NANOS_PER_SECOND);
-    ahead.planar.now = 4 * NANOS_PER_SECOND;
+    ahead.settle(2 * NANOS_PER_SEC_U64);
+    ahead.planar.now = 4 * NANOS_PER_SEC_U64;
     assert_eq!(
         takes(&ahead, &config),
         Err(Torn::Malformed),

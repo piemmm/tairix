@@ -454,6 +454,48 @@ pub fn trim_fdt_to_extent(bytes: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// Every chassis and port-kernel entry is unsafe to call: it trusts the
+    /// registers the trampoline hands it. Those crates build only for a
+    /// freestanding target, so this host suite reads their sources.
+    #[test]
+    fn every_fixture_entry_is_unsafe_to_call() {
+        for (crate_port, source) in [
+            (
+                "boot_chassis x86_64",
+                include_str!("../../boot_chassis/src/port_x86_64.rs"),
+            ),
+            (
+                "boot_chassis aarch64",
+                include_str!("../../boot_chassis/src/port_aarch64.rs"),
+            ),
+            (
+                "boot_chassis riscv64",
+                include_str!("../../boot_chassis/src/port_riscv64.rs"),
+            ),
+            (
+                "port_kernel x86_64",
+                include_str!("../../port_kernel/src/port_x86_64.rs"),
+            ),
+            (
+                "port_kernel aarch64",
+                include_str!("../../port_kernel/src/port_aarch64.rs"),
+            ),
+            (
+                "port_kernel riscv64",
+                include_str!("../../port_kernel/src/port_riscv64.rs"),
+            ),
+        ] {
+            assert!(
+                source.contains("pub unsafe extern \"C\" fn kernel_main("),
+                "{crate_port}"
+            );
+            assert!(
+                !source.contains("pub extern \"C\" fn kernel_main("),
+                "{crate_port}"
+            );
+        }
+    }
+
     /// The size is stated before the layout is included, because the shared
     /// layout reads `BOOT_STACK_BYTES` as it lays the stack out.
     #[test]

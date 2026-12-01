@@ -217,7 +217,7 @@ pub static NULL_WALL_CLOCK: NullWallClock = NullWallClock;
 #[cfg(test)]
 mod tests {
     use super::{KernelWallClock, NullWallClock, WallClockSource, NULL_WALL_CLOCK};
-    use tairix_abi::{Errno, Time64, WallTimeState, NANOS_PER_SEC};
+    use tairix_abi::{Errno, Time64, WallTimeState, NANOS_PER_SEC_U64};
 
     fn secs(t: i64) -> Time64 {
         Time64::from_secs(t)
@@ -239,7 +239,7 @@ mod tests {
             .set(secs(1_000), 500, WallTimeState::Trusted)
             .expect("settable state");
         // One full second of monotonic elapses.
-        let r = clock.read(500 + u64::from(NANOS_PER_SEC));
+        let r = clock.read(500 + NANOS_PER_SEC_U64);
         assert_eq!(r.state(), WallTimeState::Trusted);
         assert_eq!(r.time().secs(), 1_001);
         assert_eq!(r.time().subsec_nanos(), 0);

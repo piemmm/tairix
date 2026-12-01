@@ -138,38 +138,34 @@ pub fn asid_bits(readback: u64) -> u8 {
     u8::try_from(field.count_ones()).unwrap_or(0)
 }
 
+/// The ASID width no hart reported: above every width one can, so the first
+/// probe's minimum is its own.
+pub(crate) const UNPROBED_ASID_BITS: u8 = u8::MAX;
+
 /// The fewest ASID bits any hart implements, each noting its own when it
 /// first turns translation on. Every hart tags by the narrowest, so none is
-/// handed an ASID its `satp` would truncate onto another.
+/// handed an ASID its `satp` would truncate onto another; none tags until one
+/// ran.
 struct AsidWidth(AtomicU8);
 
 impl AsidWidth {
-    /// Above every width a hart can report, so the first probe's minimum is
-    /// its own: no hart tags until one ran.
-    const UNPROBED: u8 = u8::MAX;
-
     const fn new() -> Self {
-        Self(AtomicU8::new(Self::UNPROBED))
+        Self(AtomicU8::new(UNPROBED_ASID_BITS))
     }
 
-    /// Fold in the `satp` a hart read back after writing every ASID bit.
+    /// Fold in the ASID bits a hart keeps, or none for a hart that had no root
+    /// to probe with: no width it never showed can be trusted, so no hart
+    /// tags.
     #[cfg(any(test, all(target_arch = "riscv64", target_os = "none")))]
-    fn note(&self, readback: u64) {
-        self.0.fetch_min(asid_bits(readback), Ordering::AcqRel);
-    }
-
-    /// A hart that had no root to probe with shows no width, and no width it
-    /// never showed can be trusted: no hart tags.
-    #[cfg(any(test, all(target_arch = "riscv64", target_os = "none")))]
-    fn note_unprobed(&self) {
-        self.0.fetch_min(0, Ordering::AcqRel);
+    fn admit(&self, bits: Option<u8>) {
+        self.0.fetch_min(bits.unwrap_or(0), Ordering::AcqRel);
     }
 
     /// Every ASID but `0`, the park root's, that the narrowest hart keeps;
     /// none before any hart probed, or when one keeps no ASID bit.
     fn user_tags(&self) -> u16 {
         match self.0.load(Ordering::Acquire) {
-            Self::UNPROBED | 0 => 0,
+            UNPROBED_ASID_BITS | 0 => 0,
             bits => u16::try_from((1u32 << bits.min(16)) - 1).unwrap_or(u16::MAX),
         }
     }
@@ -177,7 +173,7 @@ impl AsidWidth {
 
 static ASID_WIDTH: AsidWidth = AsidWidth::new();
 
-/// Load `root_phys` under ASID `0` on the calling hart, noting first how many
+/// Load `root_phys` under ASID `0` on the calling hart, answering how many
 /// ASID bits the hart keeps: `satp` is written with every ASID bit set and
 /// read back, the field being WARL, then written under ASID `0`, and every
 /// entry is then discarded so neither the probe nor any earlier regime
@@ -189,7 +185,8 @@ static ASID_WIDTH: AsidWidth = AsidWidth::new();
 /// `root_phys` must map the running `pc` and `sp` as the regime in force
 /// does.
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
-pub(crate) unsafe fn load_probing_asids(root_phys: u64) {
+#[must_use]
+pub(crate) unsafe fn load_probing_asids(root_phys: u64) -> u8 {
     let satp = satp_sv39(root_phys, 0);
     let probe = satp_sv39(root_phys, u16::MAX);
     let readback: u64;
@@ -207,7 +204,14 @@ pub(crate) unsafe fn load_probing_asids(root_phys: u64) {
             options(nostack, preserves_flags),
         );
     }
-    ASID_WIDTH.note(readback);
+    asid_bits(readback)
+}
+
+/// Narrow the width every hart tags by to the ASID bits a hart keeps, as
+/// [`join_boot_translation`] found them.
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+pub(crate) fn admit_hart_asids(bits: Option<u8>) {
+    ASID_WIDTH.admit(bits);
 }
 
 /// One page-table page: 512 × u64, naturally aligned.
@@ -486,7 +490,8 @@ impl AddressSpace {
         // dead user root is never left active (see [`park_kernel_root`]).
         PARK_ROOT.publish(self.root_phys);
         // SAFETY: the caller asserts this space maps `pc` and `sp`.
-        unsafe { load_probing_asids(self.root_phys) };
+        let bits = unsafe { load_probing_asids(self.root_phys) };
+        ASID_WIDTH.admit(Some(bits));
     }
 
     /// Physical address of the root table (the PPN that goes into
@@ -1180,23 +1185,23 @@ fn invalidate_all_local() {
 /// The boot space's root, which [`park_kernel_root`] parks on.
 static PARK_ROOT: ParkRoot = ParkRoot::new();
 
-/// Bring a secondary hart's translation in line with the boot hart's before
-/// anything can hand it a tag: join the boot space's root, noting the ASID
-/// bits the hart keeps, or, where the boot hart runs untranslated and has
-/// published none, stay untranslated with no hart tagging.
+/// Bring a secondary hart's translation in line with the boot hart's: join
+/// the boot space's root, answering the ASID bits the hart keeps, or, where
+/// the boot hart runs untranslated and has published none, stay untranslated
+/// with none. The hart's bits are admitted only once its start stands
+/// ([`admit_hart_asids`]), so one given up on narrows nothing.
 ///
 /// # Safety
 ///
 /// The hart runs on the kernel image and a stack inside it, which the boot
 /// root identity-maps.
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
-pub(crate) unsafe fn join_boot_translation() {
-    match PARK_ROOT.published() {
-        // SAFETY: the caller's contract: the boot root maps the running `pc`
-        // and `sp`.
-        Some(root) => unsafe { load_probing_asids(root) },
-        None => ASID_WIDTH.note_unprobed(),
-    }
+pub(crate) unsafe fn join_boot_translation() -> Option<u8> {
+    // SAFETY: the caller's contract: the boot root maps the running `pc` and
+    // `sp`.
+    PARK_ROOT
+        .published()
+        .map(|root| unsafe { load_probing_asids(root) })
 }
 
 /// Park the calling hart's translation regime on the published boot

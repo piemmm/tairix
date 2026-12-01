@@ -1,8 +1,8 @@
 //! Bare-metal boot pipeline for the x86_64 `tairix-kernel` binary.
 //!
 //! [`boot`] is the single entry point. It is called from each
-//! binary's `extern "C" fn kernel_main(boot_info: u64)` after the
-//! arch crate's [`tairix_arch_x86_64::entry`] trampoline has validated
+//! binary's `unsafe extern "C" fn kernel_main(boot_info: u64)` after the
+//! arch crate's `entry` trampoline has validated
 //! the boot magic (multiboot2 or PVH) and recorded the protocol. It
 //! performs the BSP bring-up
 //! sequence the prompt for Stage 3a (c7-bin) lays out — boot info →
@@ -65,6 +65,7 @@ use tairix_arch_x86_64::{percpu, preempt, syscall_entry};
 use tairix_kernel_core::boot_audit_ring::{
     boot_audit_clock, BootAuditRing, BOOT_AUDIT_RING_CAPACITY,
 };
+use tairix_kernel_core::sysmem::SystemMemory;
 use tairix_kernel_core::{kernel_main, BootInfo, InitSpawn, IrqRouting};
 use tairix_kernel_irq::IrqController;
 use tairix_kernel_mem::{BootMemoryMap, MemoryRegion, PhysAddr, RegionKind};
@@ -73,6 +74,7 @@ use tairix_log::{Event, EventId, Field, Level, Sink, TeeSink};
 
 use tairix_arch_x86_64::irqmask::RflagsIrqControl;
 
+use crate::boot_record::BOOT_INIT_FAILED;
 use crate::dispatch_core::{install_production_callbacks, DISPATCH_SLOT};
 use crate::x86_64::arch_wrapper::BinArch;
 use crate::x86_64::init_spawn::X86_64_INIT_SPAWN;
@@ -189,6 +191,9 @@ pub enum BootError {
     SyscallTlsStorageRegister,
     /// LAPIC-timer calibration against the PIT failed.
     TimerCalibration,
+    /// The per-CPU preemption one-shots could not be published: no memory,
+    /// or published already.
+    OneShotsPublish,
     /// `preempt::init_local_preempt` rejected the BSP.
     PreemptInit,
     /// `syscall_entry::init_local_syscalls` rejected the BSP.
@@ -251,6 +256,7 @@ impl BootError {
             Self::PercpuInit => "percpu_init_failed",
             Self::SyscallTlsStorageRegister => "syscall_tls_storage_register_failed",
             Self::TimerCalibration => "timer_calibration_failed",
+            Self::OneShotsPublish => "one_shots_publish_failed",
             Self::PreemptInit => "preempt_init_failed",
             Self::SyscallInit => "syscall_init_failed",
             Self::ArchInit => "arch_init_failed",
@@ -267,22 +273,11 @@ impl BootError {
     }
 }
 
-/// Audit event the boot pipeline emits on failure. Kept separate from
-/// the `kernel/core` audit catalogue because the failure happens
-/// *before* `kernel_core::kernel_main` is ever entered (and therefore
-/// before its phase events have any meaning).
-///
-/// `EventId(4099)` sits in the `4000..5000` range owned by `kernel/core`
-/// (per `lib/log`'s subsystem ranges) but at the top of the range so
-/// it cannot collide with any phase-numbered event. The id is part of
-/// the audit contract with external consumers and may not be renumbered.
-const KERNEL_BOOT_INIT_FAILED: EventId = EventId(4099);
-
 /// Security-relevant boot decision: whether the BSP's CPUID advertises
 /// an Invariant TSC. Logged on every boot so the
 /// TSC contract is recorded rather than silently assumed. Sits in the
 /// `kernel/core`-owned `4000..5000` range, just below
-/// [`KERNEL_BOOT_INIT_FAILED`]; the id is part of the audit contract
+/// [`BOOT_INIT_FAILED`]; the id is part of the audit contract
 /// and may not be renumbered.
 const KERNEL_BOOT_TSC_INVARIANCE: EventId = EventId(4098);
 
@@ -330,28 +325,38 @@ pub static AUDIT_SINK: TeeSink<'static, 2> =
 /// `SyscallInvoked`, `EventId(5000)`) passes [`Level::Debug`].
 ///
 /// Returns the bottom type. On every failure the function logs one
-/// [`KERNEL_BOOT_INIT_FAILED`] record (with the stable cause string
+/// [`BOOT_INIT_FAILED`] record (with the stable cause string
 /// from [`BootError::as_str`]) and parks the CPU forever via
 /// [`tairix_arch_x86_64::kernel_arch::halt`] (fail
 /// closed, no silent reset).
 ///
 /// Installs the production PID 1 spawn seam; see [`boot_with_init`] to supply
-/// a different one, and for the `boot_info` SAFETY-INVARIANT.
-pub fn boot(
+/// a different one.
+///
+/// # Safety
+///
+/// Called exactly once, on the BSP, from the arch crate's trampoline with
+/// interrupts disabled (`IF=0`). `boot_info` is the verbatim physical address
+/// the trampoline received in `%ebx` (`boot.s` SAFETY-INVARIANT 7), and nothing
+/// writes the record or a table it leads to while the boot reads them.
+pub unsafe fn boot(
     boot_info: u64,
     heap: &'static tairix_kalloc::FreeListAllocator,
     log_sink: &'static (dyn Sink + Sync),
     audit_sink: &'static (dyn Sink + Sync),
     log_level: Level,
 ) -> ! {
-    boot_with_init(
-        boot_info,
-        heap,
-        log_sink,
-        audit_sink,
-        log_level,
-        &X86_64_INIT_SPAWN,
-    )
+    // SAFETY: the caller's contract, which `boot_with_init` shares.
+    unsafe {
+        boot_with_init(
+            boot_info,
+            heap,
+            log_sink,
+            audit_sink,
+            log_level,
+            &X86_64_INIT_SPAWN,
+        )
+    }
 }
 
 /// Make every kernel heap's lock mask this CPU's interrupts for its hold, so
@@ -373,12 +378,10 @@ pub fn install_heap_irq_control() {
 /// built with its own pre-dispatch. Every other caller uses [`boot`] and is
 /// unaffected by this seam.
 ///
-/// # SAFETY-INVARIANT
+/// # Safety
 ///
-/// `boot_info` must be the verbatim physical address the arch crate's boot
-/// trampoline received in `%ebx` (`boot.s` SAFETY-INVARIANT 7), exactly as
-/// [`boot`] requires.
-pub fn boot_with_init(
+/// As [`boot`].
+pub unsafe fn boot_with_init(
     boot_info: u64,
     heap: &'static tairix_kalloc::FreeListAllocator,
     log_sink: &'static (dyn Sink + Sync),
@@ -394,7 +397,8 @@ pub fn boot_with_init(
     // any interrupt is enabled or any AP started, so no shootdown can be in
     // flight while a spinning CPU still has no way to answer it.
     tairix_sync::spinwait::install_service(tairix_arch_x86_64::tlb_shootdown::serve_pending);
-    match try_boot(boot_info, heap, log_sink, audit_sink, log_level, init) {
+    // SAFETY: the caller's contract, which `try_boot` shares.
+    match unsafe { try_boot(boot_info, heap, log_sink, audit_sink, log_level, init) } {
         Ok(boot_info) => kernel_main(boot_info),
         Err(err) => {
             log_init_failure(log_sink, err);
@@ -435,7 +439,7 @@ fn log_init_failure(sink: &(dyn Sink + Sync), err: BootError) {
         sink,
         &Event {
             level: Level::Error,
-            id: KERNEL_BOOT_INIT_FAILED,
+            id: BOOT_INIT_FAILED,
             message: "kernel boot init failed",
             fields: &[Field {
                 key: "cause",
@@ -478,10 +482,13 @@ pub struct BspBringUp {
     /// before the kernel-image and guard-arena carves — the figure the
     /// ungated `boot_facts_get` syscall reports.
     pub installed_memory_bytes: u64,
+    /// What no device window may name: every kind of memory the firmware map
+    /// describes, and the kernel image.
+    pub system_memory: SystemMemory,
     /// The MADT-discovered IO-APIC routing, every pin programmed masked.
     pub irq_routing: IrqRouting,
     /// The discovered hardware tree: the ACPI platform inventory plus the
-    /// enumerated virtio-PCI block/network nodes. The production [`try_boot`]
+    /// enumerated virtio-PCI block/network nodes. The production `try_boot`
     /// hands it to the boot record, which moves it into
     /// [`crate::hwtree_store::HW_TREE`]; a QEMU chassis that composes its own
     /// boot ignores it.
@@ -507,13 +514,13 @@ pub struct BspBringUp {
 /// installs are never forked. Runs exactly once per boot; every set-once
 /// install fails closed with a typed [`BootError`] on a second attempt.
 ///
-/// # SAFETY-INVARIANT
+/// # Safety
 ///
-/// `boot_info` must be the verbatim physical address the arch crate's boot
-/// trampoline received (the [`boot`] contract), nothing may write the record
-/// or a table it points at while the boot reads them, and interrupts are
-/// disabled (`IF=0`) for the whole call.
-pub fn bring_up_bsp(
+/// Called once, on the BSP, with interrupts disabled (`IF=0`) for the whole
+/// call. `boot_info` is the verbatim physical address the arch crate's boot
+/// trampoline received, and nothing writes the record or a table it leads to
+/// while the bring-up reads them.
+pub unsafe fn bring_up_bsp(
     boot_info: u64,
     log_sink: &'static (dyn Sink + Sync),
 ) -> Result<BspBringUp, BootError> {
@@ -558,13 +565,14 @@ pub fn bring_up_bsp(
     //     of the firmware map first, so the frame allocator never hands them
     //     out.
     //
-    // SAFETY: `boot_info` is the verbatim trampoline address (the
-    // documented invariant of [`boot`]), and nothing writes the loader's
-    // blob while the boot reads it.
+    // SAFETY: this function's contract makes `boot_info` the verbatim
+    // trampoline address, and nothing writes the loader's blob while the boot
+    // reads it.
     let boot_data = unsafe { BootData::load(boot_info) }.map_err(|_| BootError::BootInfoParse)?;
     // SAFETY: same contract, for the loader's command line.
     let command_line = kept(unsafe { boot_data.command_line() }.unwrap_or(""))?;
     let (mut memory_map, installed_memory_bytes) = build_memory_map(&boot_data)?;
+    let system_memory = system_memory(&boot_data);
     let direct_map_gib = crate::mem_map::direct_map_gib(
         &memory_map,
         paging::BOOT_PHYSMAP_GIB,
@@ -664,11 +672,10 @@ pub fn bring_up_bsp(
         .register()
         .map_err(|_| BootError::SyscallTlsStorageRegister)?;
 
-    // 8. Install the LAPIC timer ISR + program the period. No timer
-    //    callback is registered: the timer ISR's null-callback branch
-    //    issues the EOI and returns, which is exactly what we want
-    //    until the scheduler dispatch loop lands in Stage 2.7.
-    //
+    // 8. Each CPU's preemption one-shot, then the BSP's LAPIC timer ISR,
+    //    its one-shot started and the timer left disarmed.
+    crate::cpu_topology::publish_one_shots(&preempt::ONE_SHOTS, BOOT_CPU_COUNT)
+        .map_err(|_| BootError::OneShotsPublish)?;
     // SAFETY: this is the BSP whose `percpu::init(0)` ran above,
     // interrupts are disabled, and `lapic` is the BSP's LAPIC because
     // it was constructed from the architectural LAPIC base.
@@ -726,7 +733,7 @@ pub fn bring_up_bsp(
     // SAFETY: `madt_bytes` and `rsdp` were validated above, and the
     // boot-time ACPI tables they lead to are never rewritten.
     let (tree, malformed_units, console) =
-        unsafe { seed_hardware_tree(madt_bytes, &rsdp, &boot_data, command_line, log_sink) };
+        unsafe { seed_hardware_tree(madt_bytes, &rsdp, &system_memory, command_line, log_sink) };
 
     Ok(BspBringUp {
         bsp_lapic_id,
@@ -735,6 +742,7 @@ pub fn bring_up_bsp(
         command_line,
         memory_map,
         installed_memory_bytes,
+        system_memory,
         irq_routing,
         tree,
         malformed_units,
@@ -756,7 +764,10 @@ fn install_fault_entries() {
     let _ = crate::x86_64::panic_ctx::install_fatal_reports();
 }
 
-fn try_boot(
+/// # Safety
+///
+/// As [`boot`].
+unsafe fn try_boot(
     boot_info: u64,
     heap: &'static tairix_kalloc::FreeListAllocator,
     log_sink: &'static (dyn Sink + Sync),
@@ -772,11 +783,12 @@ fn try_boot(
     // The shared BSP/board bring-up: per-CPU tables, `#PF` + user-copy
     // entries, LAPIC calibration, memory map + guard arena, MADT, dispatch
     // callback + user-fault resolver, `syscall`/TSS entry, IO-APIC routing.
-    let board = bring_up_bsp(boot_info, log_sink)?;
+    // SAFETY: the caller's contract, `boot`'s, covers the bring-up's.
+    let board = unsafe { bring_up_bsp(boot_info, log_sink) }?;
 
     // No device tree to stash: the root bring-up re-resolves its transport
     // from PCI configuration space.
-    crate::unlock_service::record_boot(0, board.tree, log_sink);
+    crate::unlock_service::record_boot(None, board.tree, log_sink);
 
     let arch = X86_64Arch::new(&ARCH_STORAGE, 0, board.bsp_lapic_id, &board.cpu_to_lapic)
         .map_err(|_| BootError::ArchInit)?;
@@ -785,6 +797,7 @@ fn try_boot(
         command_line,
         memory_map,
         installed_memory_bytes,
+        system_memory,
         irq_routing,
         malformed_units,
         console,
@@ -818,6 +831,7 @@ fn try_boot(
         /* cpu_count      = */ BOOT_CPU_COUNT,
         command_line,
         memory_map,
+        system_memory,
         scheduler_config,
         arch_arc,
         log_sink,
@@ -949,7 +963,7 @@ fn try_boot(
 unsafe fn seed_hardware_tree(
     madt_bytes: &[u8],
     rsdp: &acpi::Rsdp,
-    firmware: &BootData<'_>,
+    memory: &SystemMemory,
     command_line: &str,
     log: &'static (dyn Sink + Sync),
 ) -> (
@@ -977,7 +991,7 @@ unsafe fn seed_hardware_tree(
     };
     // SAFETY: forwarded.
     let platform = unsafe { platform_registers(madt_bytes, rsdp, &table, sink.nodes()) };
-    match platform.and_then(|platform| bar_apertures(firmware, platform)) {
+    match platform.and_then(|platform| bar_apertures(memory, platform)) {
         // SAFETY: forwarded.
         Some(apertures) => unsafe { seed_pci(rsdp, &table, malformed, &apertures, &mut sink, log) },
         None => crate::pci_probe::log_discovery(
@@ -992,30 +1006,16 @@ unsafe fn seed_hardware_tree(
 }
 
 /// Where a firmware-assigned BAR may decode: anywhere the physical address
-/// space reaches but memory of any kind firmware describes — RAM, and RAM
-/// firmware keeps for itself — the kernel image, and the `platform`'s own
+/// space reaches but the system's `memory` and the `platform`'s own
 /// registers, so no device aims the kernel's writes or a driver's mapping at
 /// memory or at the devices the kernel itself drives.
 fn bar_apertures(
-    data: &BootData<'_>,
+    memory: &SystemMemory,
     mut forbidden: Vec<core::ops::Range<u64>>,
 ) -> Option<tairix_pci::Apertures> {
-    let mut held = true;
-    firmware_regions(data, &mut |region| {
-        if let Some(memory) = region.memory() {
-            held &= forbidden.try_reserve(1).is_ok();
-            if held {
-                forbidden.push(memory);
-            }
-        }
-    })
-    .ok()?;
-    if !held {
-        return None;
-    }
-    let (kernel_start, kernel_end) = kernel_image_phys_bounds();
-    forbidden.try_reserve(1).ok()?;
-    forbidden.push(kernel_start.as_u64()..kernel_end.as_u64());
+    let memory = memory.ranges()?;
+    forbidden.try_reserve(memory.len()).ok()?;
+    forbidden.extend_from_slice(memory);
     let mut windows = Vec::new();
     windows.try_reserve_exact(1).ok()?;
     windows.push(tairix_pci::Aperture::identity(
@@ -1879,11 +1879,12 @@ fn build_memory_map(data: &BootData<'_>) -> Result<(BootMemoryMap, u64), BootErr
         .filter(|region| region.kind == RegionKind::Usable)
         .fold(0u64, |acc, region| acc.saturating_add(region.length));
 
-    // The loader places the kernel in memory the firmware map reports usable,
-    // and the frame an AP starts at is usable too; the allocator handing out
-    // either would corrupt it under the running kernel.
+    // The loader places the kernel and its own record in memory the firmware
+    // map reports usable, and the frame an AP starts at is usable too; the
+    // allocator handing out any of them would corrupt it under the boot.
     let (kstart, kend) = kernel_image_phys_bounds();
-    for range in bootmemory::boot_reservations(kstart.as_u64()..kend.as_u64()) {
+    let image = kstart.as_u64()..kend.as_u64();
+    for range in bootmemory::boot_reservations(image, data.record_ranges()) {
         map.reserve_range(PhysAddr::new(range.start), PhysAddr::new(range.end));
     }
 
@@ -1915,6 +1916,29 @@ extern "C" {
     static __kernel_phys_end: u8;
 }
 
+/// Memory of any kind the firmware map `data` describes — RAM the kernel
+/// takes, RAM firmware keeps, defective or persistent memory, a type the
+/// kernel does not know — and the kernel image: what no device window may
+/// name. Undescribed where the map cannot be read or held.
+fn system_memory(data: &BootData<'_>) -> SystemMemory {
+    let mut memory = Vec::new();
+    let mut held = true;
+    let read = firmware_regions(data, &mut |region| {
+        if let Some(range) = region.memory() {
+            held &= memory.try_reserve(1).is_ok();
+            if held {
+                memory.push(range);
+            }
+        }
+    });
+    if read.is_err() || !held || memory.try_reserve(1).is_err() {
+        return SystemMemory::undescribed();
+    }
+    let (start, end) = kernel_image_phys_bounds();
+    memory.push(start.as_u64()..end.as_u64());
+    SystemMemory::new(memory, Vec::new())
+}
+
 /// Visit every region of the memory map firmware gave: the UEFI map where the
 /// loader passed one, else the BIOS one, or the PVH one.
 fn firmware_regions(
@@ -1923,7 +1947,7 @@ fn firmware_regions(
 ) -> Result<(), BootError> {
     use bootmemory::FirmwareRegion;
     match data {
-        BootData::Multiboot2(mb2) => {
+        BootData::Multiboot2 { info: mb2, .. } => {
             if let Some(uefi) = mb2.efi_memory_map() {
                 uefi.entries().map(FirmwareRegion::Uefi).for_each(visit);
             } else if let Some(bios) = mb2.memory_map() {

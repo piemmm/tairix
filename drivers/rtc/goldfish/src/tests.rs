@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::ptr::NonNull;
 
 use tairix_abi::driver::rtc::Rtc;
-use tairix_abi::time::{Duration64, Time64};
+use tairix_abi::time::{Duration64, Time64, NANOS_PER_SEC_U64};
 use tairix_abi::{
     CapabilityId, DriverError, DriverHost, DriverKind, HwMatchKey, RegisterWindow,
     HW_COMPATIBLE_MAX,
@@ -182,7 +182,7 @@ fn a_sub_second_counter_keeps_its_nanoseconds() {
         "the last instant below one second does not carry"
     );
 
-    block.set_counter(1_000_000_000);
+    block.set_counter(NANOS_PER_SEC_U64);
     assert_eq!(
         rtc.read(),
         Ok(Some(Time64::from_secs(1))),
@@ -194,7 +194,7 @@ fn a_sub_second_counter_keeps_its_nanoseconds() {
 fn an_instant_past_2038_reads_without_wrapping() {
     // 2049-03-22T09:46:40Z. A 32-bit signed seconds field would report 1901.
     let mut block = Block::new(REGISTER_BLOCK_LEN);
-    let mut rtc = bound(&mut block, 2_500_000_000 * 1_000_000_000);
+    let mut rtc = bound(&mut block, 2_500_000_000 * NANOS_PER_SEC_U64);
     assert_eq!(rtc.read(), Ok(Some(Time64::from_secs(2_500_000_000))));
 }
 

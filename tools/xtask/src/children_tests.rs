@@ -13,7 +13,7 @@ use tairix_qemu::Launch;
 
 use super::{
     announce_or_die, mask, send_signal, send_signal_to_group, signal_child, signal_name,
-    spawn_clean, supervise, terminating, Children, Live, Starting,
+    spawn_clean, supervise, terminating, Children, Live, Starting, Watched, GRACE,
 };
 use crate::process::{answered, answering, ended_by, within, Lines, MINUTE, WHILE_ITS_PARENT_RUNS};
 use crate::tests::{fill, first_line, running, this_test, with_a_grandchild, NO_ANSWER};
@@ -227,6 +227,125 @@ fn a_child_that_outlasts_its_wait_is_killed_with_everything_it_leads() {
         Some(true),
         "its grandchild {grandchild} killed with it"
     );
+}
+
+/// Whether `pid` is a child of this process that has exited and awaits its
+/// reap.
+fn awaits_its_reap(pid: u32) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: `waitid` writes only `info`, which outlives the call; with
+    // `WNOWAIT` it reaps nothing and with `WNOHANG` it never blocks.
+    let waited = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    // SAFETY: `waitid` answered, so `info` is initialised, its pid nought
+    // where no child was waiting.
+    waited == 0 && unsafe { info.assume_init().si_pid() } == group_of(pid)
+}
+
+/// A held child that has exited is still this process's to reap, so neither
+/// its pid nor its group's id can be taken over until its hold reaps it.
+#[test]
+fn a_held_child_that_exits_stays_unreaped_until_its_hold_reaps_it() {
+    let children = Arc::new(Children::default());
+    let child = children
+        .spawn(&mut script("exit 7", libc::SIGTERM))
+        .expect("sh spawns");
+    let pid = child.id();
+    let held = Watched::start(child, |_, _| Ok(()), || {})
+        .map_err(|(err, _)| err)
+        .expect("held");
+    assert!(held.exits_within(MINUTE));
+    assert!(awaits_its_reap(pid), "exited, and not reaped");
+    let (status, ()) = held.reap(None).expect("reaped").expect("a status");
+    assert_eq!(status.code(), Some(7));
+    assert!(!awaits_its_reap(pid), "reaped by its hold");
+    children.release(pid);
+}
+
+/// A kill waits only until the group's leader has exited, then kills what it
+/// left behind.
+#[test]
+fn a_kill_ends_its_grace_once_the_leader_exits_and_kills_what_is_left() {
+    let children = Arc::new(Children::default());
+    let mut leader = script(
+        "sh -c 'trap \"\" TERM; echo $$; while :; do sleep 1 & wait $!; done' & wait",
+        libc::SIGTERM,
+    );
+    leader.stdout(Stdio::piped());
+    let mut leader = children.spawn(&mut leader).expect("sh spawns");
+    let deaf: u32 = first_line(&mut leader).parse().expect("a pid");
+    let pid = leader.id();
+    let held = Watched::start(leader, |_, _| Ok(()), || {})
+        .map_err(|(err, _)| err)
+        .expect("held");
+    assert!(
+        held.kill(),
+        "the leader exited on SIGTERM, within the grace"
+    );
+    let (status, ()) = held.reap(Some(MINUTE)).expect("reaped").expect("a status");
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
+    assert!(!running(deaf), "{deaf}, deaf to SIGTERM, outlived the kill");
+    children.release(pid);
+}
+
+/// A step whose output is read to its end is seen to exit while a member of
+/// its group still holds the pipe open, so the kill's grace ends with the
+/// leader rather than running out.
+#[test]
+fn a_kill_sees_the_leader_exit_while_a_survivor_holds_its_output() {
+    let children = Arc::new(Children::default());
+    let mut leader = script(
+        "sh -c 'trap \"\" TERM; echo $$; while :; do sleep 1 & wait $!; done' & wait",
+        libc::SIGTERM,
+    );
+    leader.stdout(Stdio::piped());
+    let mut leader = children.spawn(&mut leader).expect("sh spawns");
+    let deaf: u32 = first_line(&mut leader).parse().expect("a pid");
+    let pid = leader.id();
+    let read_to_end = |stdout: Option<std::process::ChildStdout>, _| {
+        let mut rest = Vec::new();
+        if let Some(mut stdout) = stdout {
+            stdout.read_to_end(&mut rest)?;
+        }
+        Ok(rest)
+    };
+    let held = Watched::start(leader, read_to_end, || {})
+        .map_err(|(err, _)| err)
+        .expect("held");
+    let asked = Instant::now();
+    assert!(held.kill(), "the leader's exit was seen within the grace");
+    assert!(asked.elapsed() < GRACE, "the grace ended with the leader");
+    let (status, _) = held.reap(Some(MINUTE)).expect("reaped").expect("a status");
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
+    assert!(!running(deaf), "{deaf}, deaf to SIGTERM, outlived the kill");
+    children.release(pid);
+}
+
+/// A leader deaf to `SIGTERM` is killed once the grace has passed.
+#[test]
+fn a_leader_deaf_to_sigterm_is_killed_once_the_grace_has_passed() {
+    let children = Arc::new(Children::default());
+    let mut leader = script(
+        &format!("trap '' TERM; echo deaf; {WHILE_ITS_PARENT_RUNS}"),
+        libc::SIGTERM,
+    );
+    leader.stdout(Stdio::piped());
+    let mut leader = children.spawn(&mut leader).expect("sh spawns");
+    assert_eq!(first_line(&mut leader), "deaf");
+    let pid = leader.id();
+    let held = Watched::start(leader, |_, _| Ok(()), || {})
+        .map_err(|(err, _)| err)
+        .expect("held");
+    assert!(!held.kill(), "SIGTERM left it running");
+    let (status, ()) = held.reap(Some(MINUTE)).expect("reaped").expect("a status");
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    children.release(pid);
 }
 
 #[test]

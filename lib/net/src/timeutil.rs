@@ -3,8 +3,8 @@
 //! Several engines in this crate keep internal timers as a `u128`
 //! nanosecond count so a deadline can be compared and offset without the
 //! [`Duration64`] type needing addition or ordering. The widening, the
-//! narrowing, and the "no deadline" sentinel live here so no two engines
-//! carry their own copy of the same three-line conversion.
+//! narrowing, the second in that unit and the "no deadline" sentinel live
+//! here, so no two engines carry their own copy.
 
 use tairix_abi::time::{Duration64, NANOS_PER_SEC};
 
@@ -12,18 +12,14 @@ use tairix_abi::time::{Duration64, NANOS_PER_SEC};
 pub(crate) const NEVER: u128 = u128::MAX;
 
 /// One second, in the `u128` nanoseconds the engines' internal deadlines use.
-///
-/// Defined once here so no engine carries its own copy of the same universal
-/// constant (the charter's one-definition rule).
-pub(crate) const ONE_SEC_NANOS: u128 = 1_000_000_000;
+pub(crate) const ONE_SEC_NANOS: u128 = NANOS_PER_SEC as u128;
 
 /// Widen a non-negative monotonic [`Duration64`] to nanoseconds.
 ///
 /// A negative input (which monotonic time never produces) saturates to
 /// zero rather than wrapping, so deadline arithmetic can never underflow.
 pub(crate) fn nanos(d: Duration64) -> u128 {
-    let secs = u128::try_from(d.secs()).unwrap_or(0);
-    secs * u128::from(NANOS_PER_SEC) + u128::from(d.subsec_nanos())
+    u128::try_from(d.total_nanos()).unwrap_or(0)
 }
 
 /// Narrow an internal nanosecond deadline back to a [`Duration64`],

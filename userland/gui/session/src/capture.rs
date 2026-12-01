@@ -34,7 +34,7 @@ use tairix_abi::home::{
 };
 use tairix_abi::input::KeyInput;
 use tairix_abi::recorder_ipc::RecordSound;
-use tairix_abi::time::NANOS_PER_SEC;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::window_ipc::{AppMenuItemId, AppMenuSymbol};
 use tairix_controls::{ChainModel, ChainRow, MenuItem, MenuMark, PlatePlacement, PlateSide};
 use tairix_log::{Event, EventId, Field, FieldValue, Level};
@@ -881,7 +881,7 @@ impl CaptureController {
     ) {
         let seconds = u64::from(self.live.timer.seconds());
         if timed && seconds > 0 {
-            let due_ns = now_ns.saturating_add(seconds * u64::from(NANOS_PER_SEC));
+            let due_ns = now_ns.saturating_add(seconds * NANOS_PER_SEC_U64);
             let countdown = Countdown::start(due_ns, shot.recording, now_ns, shell, compositor);
             self.holding = Holding::Counting { countdown, shot };
         } else {
@@ -916,7 +916,7 @@ impl CaptureController {
                     .live
                     .duration
                     .seconds()
-                    .map(|seconds| u64::from(seconds) * u64::from(NANOS_PER_SEC)),
+                    .map(|seconds| u64::from(seconds) * NANOS_PER_SEC_U64),
                 folder: KeptFolder::of(self.live.save_to, true),
             }));
             return;

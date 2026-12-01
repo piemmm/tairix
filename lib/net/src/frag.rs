@@ -28,7 +28,9 @@
 
 use alloc::vec::Vec;
 
-use tairix_abi::time::{Duration64, NANOS_PER_SEC};
+use tairix_abi::time::Duration64;
+
+use crate::timeutil::nanos;
 
 use crate::addr::IpAddr;
 
@@ -405,12 +407,6 @@ fn insert_range(ranges: &mut Vec<Range>, range: Range) {
             i += 1;
         }
     }
-}
-
-/// Nanoseconds of a non-negative monotonic duration.
-fn nanos(d: Duration64) -> u128 {
-    let secs = u128::try_from(d.secs()).unwrap_or(0);
-    secs * u128::from(NANOS_PER_SEC) + u128::from(d.subsec_nanos())
 }
 
 #[cfg(test)]

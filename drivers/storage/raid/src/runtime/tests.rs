@@ -27,6 +27,7 @@ use tairix_abi::blkio::{
 use tairix_abi::driver::block::Block;
 use tairix_abi::raid::{ArrayHealth, MemberState, RaidLevel};
 use tairix_abi::sysinfo::{BlkHealthTransition, MountAvailability};
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::DriverError;
 use tairix_raid::{ArraySuperblock, MaintenanceAction, RaidError};
 use tairix_raidmeta::{ArrayProgress, MaintenanceRecord, RESERVED_METADATA_BLOCKS};
@@ -36,7 +37,7 @@ use tairix_raidmeta::{ArrayProgress, MaintenanceRecord, RESERVED_METADATA_BLOCKS
 /// Two readings bracket each maintenance turn, so a turn costs twice this —
 /// comfortably past the checkpoint interval below, which is what lets a short
 /// test observe a position actually being written down.
-const TICK_NS: u64 = 20 * 1_000_000_000;
+const TICK_NS: u64 = 20 * NANOS_PER_SEC_U64;
 
 /// The block-service, window and node ids every runtime here is published on.
 const ENDPOINT: u64 = 0x7001;

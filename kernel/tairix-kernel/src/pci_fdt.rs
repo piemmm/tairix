@@ -18,6 +18,7 @@ use tairix_abi::{DmaCoherence, HwResource, MmioMapError, MmioMapper, RegisterWin
 use tairix_fdt::pci::{each_pci_host, InterruptSpec, PciHost, PciSpace};
 use tairix_fdt::Fdt;
 use tairix_kernel_core::iommu::{InterruptRouting, InterruptSource, RemapError};
+use tairix_kernel_core::sysmem::SystemMemory;
 use tairix_log::{Level, Sink};
 use tairix_pci::topology::Topology;
 use tairix_pci::{Aperture, Apertures, EcamRegion, PciResources, Windows};
@@ -145,7 +146,8 @@ const INTERRUPT_REGISTERS: u16 = 0x3C;
 
 /// Read the translation topology `fdt` describes, completing the platform
 /// masters already collected into `sink`, then take every generic ECAM host
-/// it describes as the kernel's own: map it, set its resources out where
+/// it describes as the kernel's own, its registers and BARs clear of the
+/// system's `memory`: map it, set its resources out where
 /// firmware set none, probe it, publish what the probe hands to drivers into
 /// `sink`, each interrupt-driven function's raised by the message `router`
 /// offers where it takes one and otherwise on the line `intx` resolves its
@@ -154,6 +156,7 @@ const INTERRUPT_REGISTERS: u16 = 0x3C;
 /// is left unprobed, logged.
 pub fn seed(
     fdt: &Fdt<'_>,
+    memory: &SystemMemory,
     port: &'static dyn FdtPort,
     intx: &dyn IntxLines,
     router: &mut dyn MessageRouter,
@@ -161,7 +164,7 @@ pub fn seed(
     log: &dyn Sink,
 ) {
     let mut units = FdtUnits::read(fdt, sink, log);
-    let Some(memory) = memory_of(fdt) else {
+    let Some(memory) = memory.ranges() else {
         log_discovery(log, Level::Error, "memory unrecorded; pci unprobed");
         return;
     };
@@ -176,7 +179,7 @@ pub fn seed(
             log_discovery(log, Level::Error, "pci segment named twice; host unprobed");
             return;
         }
-        if let Some(segment) = segment_of(&host, port, &memory, log) {
+        if let Some(segment) = segment_of(&host, port, memory, log) {
             hosts.push(host);
             segments.push(segment);
         }
@@ -257,20 +260,6 @@ pub fn seed(
     };
     let owned = crate::pci_probe::probe(segments, &mut units, &external, &mut publish, sink, log);
     crate::pci_host::publish(owned, Box::new(PortRegisters(port)), log);
-}
-
-/// Every memory range `fdt` names, which no BAR may decode over.
-fn memory_of(fdt: &Fdt<'_>) -> Option<Vec<Range<u64>>> {
-    let mut memory = Vec::new();
-    let mut held = true;
-    fdt.each_memory_region(|base, len| {
-        held &= memory.try_reserve(1).is_ok();
-        if held {
-            memory.push(base..base.saturating_add(len));
-        }
-    })
-    .ok()?;
-    held.then_some(memory)
 }
 
 /// The probe's view of `host`: its configuration region mapped, its

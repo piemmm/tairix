@@ -22,6 +22,7 @@
     reason = "the generators narrow lengths and counts they keep small"
 )]
 
+use tairix_abi::time::NANOS_PER_MILLI as MS;
 use tairix_abi::Errno;
 use tairix_fscopy::Target;
 use tairix_fuzzseed::meter::{metered, refusing_after, Metered};
@@ -47,8 +48,6 @@ const SEEK_EVERY: usize = 32;
 /// element read whole while it grows, the tracks' codec data, the index and
 /// lace buffers, and the allocator's rounding.
 const PEAK_BOUND: usize = 4 * MAX_READ + 256 * 1024;
-
-const MS: u64 = 1_000_000;
 
 /// Bytes a supplied page holds.
 const PAGE: usize = 64;

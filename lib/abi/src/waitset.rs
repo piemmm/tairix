@@ -64,14 +64,6 @@ impl WaitSetOp {
 /// child by its PID.
 pub const WAITSET_CHILD_ANY: u64 = u64::MAX;
 
-/// `timeout_ns` value meaning "no deadline": park until a member is ready.
-///
-/// Named because every reactor that folds a set of armed deadlines needs a
-/// spelling for "nothing is armed", and two callers writing the bare
-/// saturating value could drift from what the syscall actually treats as
-/// unbounded.
-pub const WAITSET_TIMEOUT_NONE: u64 = u64::MAX;
-
 /// The kind of event source a wait-set member observes.
 ///
 /// Every kind names a resource the calling task already holds; the kernel
@@ -451,6 +443,5 @@ mod tests {
         assert_eq!(WaitSourceKind::HardwareTree.as_u32(), 15);
         assert_eq!(WaitSourceKind::ConsoleDamage.as_u32(), 16);
         assert_eq!(WAITSET_CHILD_ANY, u64::MAX);
-        assert_eq!(WAITSET_TIMEOUT_NONE, u64::MAX);
     }
 }

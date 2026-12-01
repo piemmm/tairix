@@ -16,7 +16,7 @@
 use super::{BlockDevice, SECTOR};
 use crate::chips::dma::{Cycle, Dma, DmaMemory};
 use crate::snapshot::{check, restore_fitted, save_fitted, In, Out, State, Torn};
-use crate::time::{Hertz, Nanos, NANOS_PER_MILLISECOND as MS, NANOS_PER_SECOND};
+use crate::time::{Hertz, Nanos, NANOS_PER_MILLI as MS, NANOS_PER_SEC_U64};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -25,10 +25,10 @@ pub const DMA_CHANNEL: usize = 3;
 /// The IRQ the adapter raises.
 pub const IRQ: u8 = 5;
 
-const US: Nanos = NANOS_PER_SECOND / 1_000_000;
+const US: Nanos = NANOS_PER_SEC_U64 / 1_000_000;
 /// The drives turn at 3600 RPM.
 const RPM: u128 = 3600;
-const MINUTE: u128 = 60 * NANOS_PER_SECOND as u128;
+const MINUTE: u128 = 60 * NANOS_PER_SEC_U64 as u128;
 /// The most sectors a track holds: RLL's 26.
 const MAX_SECTORS: usize = 26;
 /// The ECC READ LONG and WRITE LONG carry after a sector.
@@ -1289,7 +1289,7 @@ fn possible(phase: &Phase, now: Nanos, sectors: u8) -> bool {
                             && len <= SECTOR + ECC
                             && match request {
                                 Request::Dma { start, first } => {
-                                    first <= done && start <= now.saturating_add(NANOS_PER_SECOND)
+                                    first <= done && start <= now.saturating_add(NANOS_PER_SEC_U64)
                                 }
                                 Request::Unanswered | Request::Port => true,
                             }

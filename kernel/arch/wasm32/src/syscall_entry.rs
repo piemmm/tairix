@@ -67,7 +67,8 @@ fn forward(
     args: [u64; SYSCALL_MAX_ARGS],
 ) -> Option<u64> {
     let callback = callback?;
-    Some(callback(number, &raw const args))
+    // SAFETY: `args` is this call's own copy, live for the call.
+    Some(unsafe { callback(number, &raw const args) })
 }
 
 #[cfg(test)]

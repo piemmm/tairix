@@ -61,8 +61,8 @@ pub trait VirtioHost: DmaHost {
     /// * A driver waiting for an **unsolicited event** (an idle keyboard's
     ///   next keystroke, a NIC's next inbound frame) legitimately has
     ///   nothing outstanding and no deadline to apply: it passes
-    ///   [`u64::MAX`], the "no timeout" spelling the `irq_wait` and
-    ///   `waitset_wait` seams already use, and parks until the device has
+    ///   [`NO_TIMEOUT_NS`](crate::NO_TIMEOUT_NS), as the `irq_wait` and
+    ///   `waitset_wait` seams take it, and parks until the device has
     ///   something to say. A [`CompletionSignal::TimedOut`] then can only
     ///   mean the wait could not be made, and waiting again would spin.
     ///

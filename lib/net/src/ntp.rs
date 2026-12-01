@@ -46,7 +46,7 @@
 //! Kiss-o'-Death obeyed ([`KissCode::Rate`] widens this server's interval,
 //! [`KissCode::Deny`] / [`KissCode::Restrict`] retire it).
 
-use tairix_abi::time::{Duration64, Time64, NANOS_PER_SEC};
+use tairix_abi::time::{Duration64, Time64, NANOS_PER_SEC_U64};
 use tairix_abi::{is_plausible_wall_time, MAX_TIME_SERVERS, RELEASE_EPOCH_SECS};
 
 use crate::timeutil::{from_nanos, nanos, NEVER};
@@ -277,7 +277,7 @@ impl NtpTimestamp {
     /// Fraction field widened to nanoseconds, always below one second.
     #[must_use]
     fn fraction_nanos(self) -> u64 {
-        (u64::from(self.frac) * u64::from(NANOS_PER_SEC)) >> 32
+        (u64::from(self.frac) * NANOS_PER_SEC_U64) >> 32
     }
 
     #[must_use]
@@ -311,9 +311,9 @@ fn fixed_to_duration(fixed: u64) -> Option<Duration64> {
     if secs > MAX_FIXED_SECS {
         return None;
     }
-    let frac_nanos = ((fixed & 0xFFFF_FFFF) * u64::from(NANOS_PER_SEC)) >> 32;
+    let frac_nanos = ((fixed & 0xFFFF_FFFF) * NANOS_PER_SEC_U64) >> 32;
     Some(Duration64::from_nanos(
-        secs * u64::from(NANOS_PER_SEC) + frac_nanos,
+        secs * NANOS_PER_SEC_U64 + frac_nanos,
     ))
 }
 
@@ -321,8 +321,8 @@ fn fixed_to_duration(fixed: u64) -> Option<Duration64> {
 /// delay and root dispersion fields — to a [`Duration64`].
 fn short_to_duration(short: u32) -> Duration64 {
     let secs = u64::from(short >> 16);
-    let frac_nanos = (u64::from(short & 0xFFFF) * u64::from(NANOS_PER_SEC)) >> 16;
-    Duration64::from_nanos(secs * u64::from(NANOS_PER_SEC) + frac_nanos)
+    let frac_nanos = (u64::from(short & 0xFFFF) * NANOS_PER_SEC_U64) >> 16;
+    Duration64::from_nanos(secs * NANOS_PER_SEC_U64 + frac_nanos)
 }
 
 /// A decoded NTP header.

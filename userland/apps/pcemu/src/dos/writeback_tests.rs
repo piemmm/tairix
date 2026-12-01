@@ -189,7 +189,7 @@ fn a_process_that_ends_with_a_file_unclosed_has_its_writes_on_the_disk() {
         asm.jmp_short(&here);
     }));
     let now = dos.m.now();
-    crate::bios::run_until(&mut dos.m, now + 5 * crate::time::NANOS_PER_SECOND);
+    crate::bios::run_until(&mut dos.m, now + 5 * crate::time::NANOS_PER_SEC_U64);
     assert!(
         !on_disk(&disk),
         "a running program's record is still in the buffers"

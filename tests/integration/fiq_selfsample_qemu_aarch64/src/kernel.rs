@@ -85,7 +85,11 @@ fn sample() -> &'static Sample {
 
 /// The cadence callback: a live snapshot of the interrupted context, as the
 /// production watchdog dispatch reads it.
-extern "C" fn on_fiq(_cpu: CpuId, frame: *const u64) {
+///
+/// # Safety
+///
+/// `frame` is the live saved frame the FIQ dispatcher forwards.
+unsafe extern "C" fn on_fiq(_cpu: CpuId, frame: *const u64) {
     let sample = sample();
     sample.pc.store(watchdog::read_elr_el1(), Ordering::Relaxed);
     sample

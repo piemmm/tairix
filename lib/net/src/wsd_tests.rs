@@ -5,7 +5,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use tairix_abi::time::Duration64;
+use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
 use tairix_hash::HashSeed;
 
 use super::vectors::{
@@ -26,7 +26,7 @@ const OTHER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 21));
 const ENDPOINT: &str = "urn:uuid:1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9";
 
 fn secs(secs: u64) -> Duration64 {
-    Duration64::from_nanos(secs * 1_000_000_000)
+    Duration64::from_nanos(secs * NANOS_PER_SEC_U64)
 }
 
 /// An envelope as `wsdd` writes one, with `body` inside and `header_extra`

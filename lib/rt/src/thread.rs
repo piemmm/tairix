@@ -540,11 +540,9 @@ impl<T> JoinHandle<T> {
             if observed == DEAD {
                 break;
             }
-            // SAFETY: `alive` is a naturally aligned `u32` in a cell this
-            // runtime never frees, so it is live for the call. A refusal is a
-            // re-test, not a failure: `WouldBlock` means the word already
-            // changed, and a spurious wake costs one loop.
-            let outcome = unsafe { crate::futex_wait(word_of(&cell.alive), observed, u64::MAX) };
+            // A refusal is a re-test, not a failure: `WouldBlock` means the
+            // word already changed, and a spurious wake costs one loop.
+            let outcome = crate::futex_wait(&cell.alive, observed, tairix_abi::NO_TIMEOUT_NS);
             if outcome < 0 && Errno::from_syscall(outcome) == Errno::Interrupted {
                 // This thread is being terminated; do not loop against a wait
                 // that can no longer complete. The cell is left retired so the
@@ -598,11 +596,6 @@ impl<T> Drop for JoinHandle<T> {
         // for the kernel's write: retire it rather than freeing or reusing it.
         retire_cell(self.cell);
     }
-}
-
-/// The address of a rendezvous word, in the form the futex syscalls take.
-fn word_of(word: &AtomicU32) -> u64 {
-    core::ptr::from_ref(word) as usize as u64
 }
 
 #[cfg(test)]

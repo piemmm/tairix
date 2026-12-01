@@ -5,12 +5,13 @@
 extern crate std;
 
 use tairix_abi::saver_ipc::Start;
+use tairix_abi::time::NANOS_PER_SEC_U64 as SEC;
 use tairix_abi::Errno;
 use tairix_geometry::{Point, Rect, Region, Scale};
 use tairix_parallel::{Reversed, Threaded, SERIAL};
 use tairix_raster::{Color, Surface};
 use tairix_rng::NonCryptoRng;
-use tairix_saver::testing::{self, Screen, FRAME_NS as TEST_SCENE_FRAME_NS, SEC};
+use tairix_saver::testing::{self, Screen, FRAME_NS as TEST_SCENE_FRAME_NS};
 use tairix_saver::NextFrame;
 use tairix_theme::motion::{seconds, SceneClock};
 

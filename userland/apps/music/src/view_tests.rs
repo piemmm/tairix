@@ -12,7 +12,7 @@ use tairix_abi::driver::audio::{
     AudioName, ChannelMap, JackState, Rate, RateSupport, SampleFormat, SampleFormats,
     StreamDirection,
 };
-use tairix_abi::time::Duration64;
+use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
 use tairix_abi::window_ipc::{
     AppMenu, AppMenuRowView, AppMenuSymbol, PickPurpose, MENU_OPEN_REVISION,
 };
@@ -232,7 +232,7 @@ fn a_new_track_repaints_what_names_it_and_asks_for_its_cover() {
 fn the_lists_length_follows_each_reading_rereading_and_removal() {
     let (mut player, added, layout, _registry) = player_with(&["a.flac", "b.flac", "c.flac"]);
     let untagged = Metadata::default();
-    let seconds = |count: u64| Span::from_nanos(count * 1_000_000_000);
+    let seconds = |count: u64| Span::from_nanos(count * NANOS_PER_SEC_U64);
     for (entry, read) in added.iter().zip([Some(90), Some(150), None]) {
         player.probed(
             *entry,

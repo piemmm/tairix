@@ -2,7 +2,7 @@
 //! `plans/PI.md` Stage P1.
 //!
 //! [`boot`] is the single entry point. It is called from the binary's
-//! `extern "C" fn kernel_main(tree: u64)` after the arch crate's
+//! `unsafe extern "C" fn kernel_main(tree: u64)` after the arch crate's
 //! [`tairix_arch_aarch64::entry`] trampoline (`boot.s` → `entry.rs`) has
 //! dropped to EL1, parked the non-boot CPUs, turned translation on, zeroed
 //! `.bss`, and moved the boot CPU onto the kernel root with the firmware's
@@ -20,7 +20,6 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use core::sync::atomic::{AtomicU64, AtomicU8};
 use tairix_arch_aarch64::kernel_arch::{read_cntfrq, timer_frequency_hz, SecondaryStart};
 use tairix_arch_aarch64::paging::{
     gigapage_mask_from_extents, reveal, FirmwareTree, GIGAPAGE_MASK_WORDS,
@@ -35,6 +34,7 @@ use tairix_fdt::Fdt;
 use tairix_kernel_core::boot_audit_ring::{
     boot_audit_clock, BootAuditRing, BOOT_AUDIT_RING_CAPACITY,
 };
+use tairix_kernel_core::sysmem::SystemMemory;
 use tairix_kernel_core::{kernel_main, BootInfo};
 use tairix_kernel_mem::{PhysAddr, PhysMap};
 use tairix_kernel_sched_api::SchedulerConfig;
@@ -44,7 +44,9 @@ use tairix_arch_aarch64::irqmask::DaifIrqControl;
 use tairix_util::fmt::{format_hex_u64, format_u64};
 
 use crate::aarch64::arch_wrapper::Aarch64BinArch;
+use crate::boot_record::{flag, BOOT_REACHED, SECONDARY_PARKED};
 use crate::console_layout::console_layout;
+use crate::cpu_topology::per_cpu_slots;
 use crate::dispatch_core::{install_production_callbacks, DISPATCH_SLOT};
 use crate::mem_map::{build_memory_map, region_byte_totals};
 
@@ -52,13 +54,6 @@ use crate::mem_map::{build_memory_map, region_byte_totals};
 // `build.rs` and logged once on the boot line so a serial capture proves
 // which build is running (measure, don't guess).
 include!(concat!(env!("OUT_DIR"), "/build_id.rs"));
-
-/// Audit event: the aarch64 production kernel reached its Stage-P1 boot
-/// init point. Sits in the `kernel/core`-owned `4000..5000` range (per
-/// `lib/log`'s subsystem ranges), just below the x86_64 boot pipeline's
-/// `4098`/`4099`; the id is part of the audit contract and may not be
-/// renumbered.
-const KERNEL_BOOT_AARCH64_REACHED: EventId = EventId(4097);
 
 /// Audit event: the boot path discovered the platform PCIe root complex the
 /// port describes and recorded its address windows. Logged once, so a metal
@@ -75,24 +70,6 @@ const KERNEL_PCIE_DISCOVERED: EventId = EventId(4100);
 /// clear of the ids above; the id is part of the audit contract and may not
 /// be renumbered.
 const KERNEL_CPU_CLOCK_RAISED: EventId = EventId(4101);
-
-/// Audit event: a started secondary CPU left the kernel dispatch loop
-/// (hand-off refused or scheduler stopped) and is parking fail-closed.
-/// Sits in the `kernel/core`-owned `4000..5000` range, clear of the ids
-/// above and of `kernel/core`'s own `40xx` block; the id is part of the
-/// audit contract and may not be renumbered.
-const KERNEL_SECONDARY_PARKED: EventId = EventId(4102);
-
-/// Stable `"true"`/`"false"` audit-field value for a boolean condition.
-/// Keeping the boot log to `&'static str` fields means the path takes no
-/// allocation and cannot panic.
-const fn yes_no(value: bool) -> &'static str {
-    if value {
-        "true"
-    } else {
-        "false"
-    }
-}
 
 extern "C" {
     /// First byte of the kernel image, at its link address, defined by the
@@ -191,8 +168,9 @@ pub fn install_heap_irq_control() {
 /// observer vertical that must see the `Debug`-level allow records (e.g.
 /// `SyscallInvoked`, `EventId(5000)`) passes [`Level::Debug`].
 ///
-/// `hw_tree` is the [`HwTreeSource`] the `hw_tree_read` / `hw_tree_wait`
-/// syscalls serve. In production it is the authoritative
+/// `hw_tree` is the [`HwTreeSource`](tairix_kernel_core::hwtree::HwTreeSource)
+/// the `hw_tree_read` / `hw_tree_wait` syscalls serve. In production it is the
+/// authoritative
 /// [`crate::hwtree_store::HW_TREE_SOURCE`]; it is injected here — the same
 /// dependency-injection seam the `log_sink`/`audit_sink` use — so the
 /// device-manager reactive vertical can install a source that observes
@@ -208,13 +186,14 @@ pub fn install_heap_irq_control() {
 /// `BootInfo::validate` rejects the hand-off) it records the boot line
 /// and parks the CPU forever via [`halt_current_cpu`] (fail closed).
 ///
-/// # SAFETY-INVARIANT
+/// # Safety
 ///
 /// Called exactly once, on the boot CPU, from the arch trampoline after
 /// `boot.s`'s invariants hold and the port entry moved it onto the kernel
 /// root (EL1, interrupts masked, stack established, `.bss` zeroed, FP/SIMD
-/// enabled with the vectors).
-pub fn boot(
+/// enabled with the vectors). `tree` is `0` or the address of a device tree
+/// readable, and unchanged, for the kernel's life.
+pub unsafe fn boot(
     tree: u64,
     heap: &'static tairix_kalloc::FreeListAllocator,
     log_sink: &'static (dyn Sink + Sync),
@@ -229,14 +208,18 @@ pub fn boot(
     // vertical observing its own faults installed first and keeps its own.
     let _ = crate::aarch64::panic_ctx::install_fatal_reports();
 
+    // SAFETY: by this function's contract, `tree` is `0` or a lasting tree.
+    let fdt = unsafe { crate::unlock_service::boot_tree(tree as *const u8) };
+    let fdt = fdt.as_ref();
+
     // Type the direct map from the board the tree describes before any
     // device is brought up: registers first, so no RAM ever shares a
     // gigabyte with them.
-    let typed = type_direct_map(tree);
+    let typed = type_direct_map(fdt);
 
     // P2 + P3: point the console and the GIC at what the tree describes and
     // bring the framebuffer boot console's surface up.
-    let early = configure_mmio_from_dtb(tree);
+    let early = configure_mmio_from_dtb(fdt);
     if !typed.ram_windows.is_empty() {
         // Every gigabyte is one L1 block descriptor but the image's own.
         crate::mem_map::log_direct_map(log_sink, paging::physmap_gigapages(), true);
@@ -261,15 +244,14 @@ pub fn boot(
         log_cpu_clock_raised(log_sink, early.cpu_clock_hz);
     }
 
-    // The timer rate, the PSCI conduit and the CPUs (P4 + P5). A null,
-    // unreadable, or incomplete tree leaves the `virt` defaults in place
-    // (fail closed).
-    let discovered = configure_from_dtb(tree);
+    // The timer rate, the PSCI conduit and the CPUs (P4 + P5); without a
+    // usable tree the `virt` defaults stand.
+    let discovered = configure_from_dtb(fdt);
     let installed_memory_bytes = typed.installed_bytes;
     let ram_windows = typed.ram_windows;
     let direct_map = !ram_windows.is_empty();
 
-    let (arch, cpu_mpidrs) = build_cpu_topology_and_arch(&discovered, tree);
+    let (arch, cpu_mpidrs) = build_cpu_topology_and_arch(&discovered, fdt);
     let (arch, smp_start_method) = select_secondary_start(arch, &discovered, &cpu_mpidrs);
 
     // Sanity-check that the constructed handle reports the boot CPU, and
@@ -306,27 +288,27 @@ pub fn boot(
         log_sink,
         &BootStatus {
             level: if ready { Level::Info } else { Level::Warn },
-            boot_cpu_ok: yes_no(boot_cpu_ok),
-            timer_present: yes_no(timer_present),
-            dtb_present: yes_no(tree != 0),
-            console_discovered: yes_no(early.console),
-            gic_discovered: yes_no(early.gic),
-            video_console: yes_no(video_console),
+            boot_cpu_ok: flag(boot_cpu_ok),
+            timer_present: flag(timer_present),
+            dtb_present: flag(tree != 0),
+            console_discovered: flag(early.console),
+            gic_discovered: flag(early.gic),
+            video_console: flag(video_console),
             fb_base: early.video.map_or(0, |v| v.fb_base),
             fb_len: early.video.map_or(0, |v| v.fb_len_bytes),
             boot_root: tairix_arch_aarch64::paging::park_root().unwrap_or(0),
             device_gigapages: typed.registers[0],
-            ram_discovered: yes_no(!ram_windows.is_empty()),
-            mem_map_built: yes_no(mem_map_built),
-            direct_map: yes_no(direct_map),
+            ram_discovered: flag(!ram_windows.is_empty()),
+            mem_map_built: flag(mem_map_built),
+            direct_map: flag(direct_map),
             mem_status,
             usable_bytes,
             reserved_bytes,
-            timer_hz_from_tree: yes_no(discovered.timer_hz_from_tree),
+            timer_hz_from_tree: flag(discovered.timer_hz_from_tree),
             timer_hz: discovered.timer_hz,
             smp_start_method,
             cpu_count: cpu_mpidrs.len(),
-            smp_prepared: yes_no(smp_prepared),
+            smp_prepared: flag(smp_prepared),
         },
     );
 
@@ -335,16 +317,12 @@ pub fn boot(
     // moved into `BootInfo` here, so it is built exactly once.
     if ready {
         if let Ok(map) = layout_result {
+            let system_memory = system_memory(fdt, early.video);
             // Record the discovered tree and the root block binding before
             // entering the core. The early-discovered video facts ride along
             // so the boot display joins the same tree (`plans/DISPLAY.md` D7d).
-            let placement = audit_root_storage_binding(
-                tree,
-                early.video,
-                &discovered.gic_redistributors,
-                discovered.gic_redistributor_stride,
-                log_sink,
-            );
+            let placement =
+                audit_root_storage_binding(fdt, early.video, &system_memory, &discovered, log_sink);
             place_video_console(placement, video_console, early.video);
             let gic_redistributors: &'static [gicv3::RedistributorRegion] =
                 Box::leak(discovered.gic_redistributors.into_boxed_slice());
@@ -356,6 +334,7 @@ pub fn boot(
                 BootMemory {
                     map,
                     installed_bytes: installed_memory_bytes,
+                    system: system_memory,
                 },
                 heap,
                 log_sink,
@@ -385,8 +364,8 @@ struct TypedRam {
     installed_bytes: u64,
 }
 
-/// Point the console and the interrupt controller at what `tree` describes,
-/// and type the direct map from the board: the gigabytes those, the
+/// Point the console and the interrupt controller at what the firmware tree
+/// describes, and type the direct map from the board: the gigabytes those, the
 /// firmware's doorbell, `fw_cfg` and the PCIe root complex lie in as
 /// registers, a generic ECAM host's configuration regions as such, and then
 /// what is left of the `/memory` windows as RAM.
@@ -396,23 +375,17 @@ struct TypedRam {
 /// while QEMU, which answers every address, stayed green. That RAM is lost to
 /// the allocator until the map is typed at a finer grain (`plans/APPS.md`
 /// I4). The image's own gigabyte is RAM, typed by the port entry, so no
-/// register a board reports there can retype it. A null, unreadable, or
-/// incomplete tree leaves the `virt` defaults in place (fail closed).
+/// register a board reports there can retype it. No tree, or an unreadable
+/// or incomplete one, leaves the `virt` defaults in place (fail closed).
 ///
 /// The boot records how wide the RAM map came out once the console is up
 /// ([`TypedRam::ram_windows`]), so a machine whose RAM outruns the
 /// architectural ceiling is visible in the transcript rather than found later
 /// as a fail-closed allocation.
-fn type_direct_map(tree: u64) -> TypedRam {
+fn type_direct_map(fdt: Option<&Fdt<'static>>) -> TypedRam {
     let mut asked = [0u64; GIGAPAGE_MASK_WORDS];
     let mut config = [0u64; GIGAPAGE_MASK_WORDS];
     let mut windows = Vec::new();
-    // SAFETY: `tree` is null or the firmware tree the port entry mapped read
-    // only for the kernel's life; `Fdt::from_ptr` checks its magic and bounds
-    // the blob by its own `totalsize` before any further read.
-    let fdt = (tree != 0)
-        .then(|| unsafe { Fdt::from_ptr(tree as *const u8) }.ok())
-        .flatten();
     let mut add = |base: u64, len: u64| {
         for (word, extent) in asked
             .iter_mut()
@@ -421,7 +394,7 @@ fn type_direct_map(tree: u64) -> TypedRam {
             *word |= extent;
         }
     };
-    if let Some(fdt) = &fdt {
+    if let Some(fdt) = fdt {
         let _ = console::configure_from_fdt(fdt);
         let _ = gic::configure_from_fdt(fdt);
         gic::for_each_window(fdt, &mut add);
@@ -560,7 +533,10 @@ fn log_pcie_discovery(log_sink: &'static (dyn Sink + Sync), pcie: &platform::Pci
 /// The core-class walk (`capacity-dmips-mhz`) lets the scheduler place
 /// background work on efficiency cores; a missing or malformed tree leaves
 /// the homogeneous Performance default.
-fn build_cpu_topology_and_arch(discovered: &Discovered, tree: u64) -> (Aarch64Arch, Vec<u64>) {
+fn build_cpu_topology_and_arch(
+    discovered: &Discovered,
+    fdt: Option<&Fdt<'static>>,
+) -> (Aarch64Arch, Vec<u64>) {
     let cpu_mpidrs =
         match crate::cpu_topology::order_cpus(&discovered.cpu_mpidrs, smp::current_affinity()) {
             Ok(cpus) => cpus,
@@ -575,28 +551,23 @@ fn build_cpu_topology_and_arch(discovered: &Discovered, tree: u64) -> (Aarch64Ar
         };
     smp::install_current_cpu_index(BOOT_CPU);
     let arch = build_arch_handle(&cpu_mpidrs, discovered.timer_hz);
-    if tree != 0 {
-        // SAFETY: `tree` is the device tree mapped read only for the
-        // kernel's life; `Fdt::from_ptr` checks its magic and bounds it by
-        // its own `totalsize`.
-        if let Ok(fdt) = unsafe { Fdt::from_ptr(tree as *const u8) } {
-            arch.classify_from_fdt(&fdt);
-            // The firmware boot seed is the only usable entropy source on an
-            // emulated core without `FEAT_RNG` (its cycle counter is
-            // deterministic), so without it the CSPRNG would never seed. Input
-            // material only, XOR-mixed and DRBG-conditioned kernel-side.
-            if let Some(seed) = fdt.chosen_rng_seed() {
-                tairix_kernel_core::random::capture_boot_entropy_seed(seed);
-            }
-            // CoreSight external debug is the one live observation a GIC-400
-            // (secure-world FIQ) leaves reachable for a hard-wedged core
-            // (`plans/WATCHDOG.md`). A base is installed only when its window
-            // is *already* device-mapped, so a read on the lockup path can
-            // never fault; with none discovered the sampler reports
-            // `Unsupported` and the buddy detector runs unchanged.
-            #[cfg(feature = "watchdog-diagnostics")]
-            install_debug_component_bases(&fdt, &cpu_mpidrs);
+    if let Some(fdt) = fdt {
+        arch.classify_from_fdt(fdt);
+        // The firmware boot seed is the only usable entropy source on an
+        // emulated core without `FEAT_RNG` (its cycle counter is
+        // deterministic), so without it the CSPRNG would never seed. Input
+        // material only, XOR-mixed and DRBG-conditioned kernel-side.
+        if let Some(seed) = fdt.chosen_rng_seed() {
+            tairix_kernel_core::random::capture_boot_entropy_seed(seed);
         }
+        // CoreSight external debug is the one live observation a GIC-400
+        // (secure-world FIQ) leaves reachable for a hard-wedged core
+        // (`plans/WATCHDOG.md`). A base is installed only when its window
+        // is *already* device-mapped, so a read on the lockup path can
+        // never fault; with none discovered the sampler reports
+        // `Unsupported` and the buddy detector runs unchanged.
+        #[cfg(feature = "watchdog-diagnostics")]
+        install_debug_component_bases(fdt, &cpu_mpidrs);
     }
     (arch, cpu_mpidrs)
 }
@@ -807,30 +778,11 @@ fn log_boot_line(log_sink: &'static (dyn Sink + Sync), status: &BootStatus) {
         log_sink,
         &Event {
             level: status.level,
-            id: KERNEL_BOOT_AARCH64_REACHED,
+            id: BOOT_REACHED,
             message: "tairix-kernel aarch64: reached stage-p1 boot init point",
             fields: &fields,
         },
     );
-}
-
-/// Leak a zeroed `&'static [AtomicU64]` of `count` slots for the arch
-/// handle's per-CPU bookkeeping, alive for the kernel's lifetime like
-/// the leaked console grids.
-fn leak_u64_slots(count: usize) -> Option<&'static [AtomicU64]> {
-    let mut slots = Vec::new();
-    slots.try_reserve_exact(count).ok()?;
-    slots.resize_with(count, || AtomicU64::new(0));
-    Some(Box::leak(slots.into_boxed_slice()))
-}
-
-/// Leak a zeroed `&'static [AtomicU8]` of `count` slots (the per-CPU
-/// core-class table).
-fn leak_u8_slots(count: usize) -> Option<&'static [AtomicU8]> {
-    let mut slots = Vec::new();
-    slots.try_reserve_exact(count).ok()?;
-    slots.resize_with(count, || AtomicU8::new(0));
-    Some(Box::leak(slots.into_boxed_slice()))
 }
 
 /// The [`Aarch64Arch`] handle over per-CPU slices kept for the kernel's
@@ -844,11 +796,11 @@ fn leak_u8_slots(count: usize) -> Option<&'static [AtomicU8]> {
 pub fn arch_handle(cpu_mpidrs: &[u64], counter_hz: u64) -> Result<Aarch64Arch, &'static str> {
     let count = cpu_mpidrs.len();
     let cpu_to_mpidr =
-        leak_u64_slots(count).ok_or("pi-boot: CPU affinity slots allocation FAILED, parking")?;
+        per_cpu_slots(count).ok_or("pi-boot: CPU affinity slots allocation FAILED, parking")?;
     let host_ipi_count =
-        leak_u64_slots(count).ok_or("pi-boot: IPI counter slots allocation FAILED, parking")?;
+        per_cpu_slots(count).ok_or("pi-boot: IPI counter slots allocation FAILED, parking")?;
     let core_classes =
-        leak_u8_slots(count).ok_or("pi-boot: core-class slots allocation FAILED, parking")?;
+        per_cpu_slots(count).ok_or("pi-boot: core-class slots allocation FAILED, parking")?;
     Aarch64Arch::with_cpu_slices(
         cpu_to_mpidr,
         host_ipi_count,
@@ -867,36 +819,6 @@ fn build_arch_handle(cpu_mpidrs: &[u64], counter_hz: u64) -> Aarch64Arch {
         serial::beacon(beacon);
         halt_current_cpu()
     })
-}
-
-/// A zeroed secondary-stack region of `count` slots (one per dense CPU id;
-/// slot 0 belongs to the never-started boot CPU), zeroed in place in the heap
-/// — never built on the boot stack, whose budget a 64 KiB-per-slot array
-/// would blow — and kept for the kernel's life, as the `smp.s` trampoline
-/// requires. `None` when the heap cannot give it.
-fn zeroed_secondary_stacks(count: usize) -> Option<&'static [smp::SecondaryStack]> {
-    // Reserving as `Vec<SecondaryStack>` makes the slots' writeback-granule
-    // alignment a property of the allocation itself rather than of a
-    // byte-pointer cast, and keeps the out-of-memory path a value.
-    let mut stacks: Vec<smp::SecondaryStack> = Vec::new();
-    stacks.try_reserve_exact(count).ok()?;
-    let spare = stacks.spare_capacity_mut();
-    let spare_bytes = core::mem::size_of_val(spare);
-    let spare_start = spare.as_mut_ptr().cast::<u8>();
-    // SAFETY: `spare_start`/`spare_bytes` describe exactly `stacks`' own
-    // uninitialised capacity, which the reservation above made at least
-    // `count` slots long; all-zero is a valid `SecondaryStack` (two zero
-    // words and a byte array), so writing zeros over it initialises every
-    // slot `set_len` then exposes. Zeroing in place never materialises a
-    // 64 KiB value on the boot stack, whose budget that would blow.
-    unsafe {
-        core::ptr::write_bytes(spare_start, 0, spare_bytes);
-        stacks.set_len(count);
-    }
-    // Leaked, not boxed: the `smp.s` trampoline reads the region for the
-    // kernel's lifetime, and leaking the reservation as-is avoids a
-    // shrink-to-fit copy of the whole stack pool.
-    Some(Vec::leak(stacks))
 }
 
 /// Why the secondaries could not be readied.
@@ -928,7 +850,11 @@ pub fn prepare_secondaries(
     if cpu_count <= 1 {
         return Ok(());
     }
-    let stacks = zeroed_secondary_stacks(cpu_count).ok_or(SecondaryPrepError::StackAllocation)?;
+    // SAFETY: all-zero bytes are a valid `SecondaryStack`: two zero words and
+    // a byte array.
+    let stacks =
+        unsafe { crate::cpu_topology::zeroed_per_cpu_slots::<smp::SecondaryStack>(cpu_count) }
+            .ok_or(SecondaryPrepError::StackAllocation)?;
     smp::register_secondary_stacks(stacks).map_err(|_| SecondaryPrepError::AlreadyPublished)?;
     let mut affinities = Vec::new();
     affinities
@@ -1023,7 +949,7 @@ extern "C" fn production_secondary_entry(cpu: u32) -> ! {
             &crate::console_layout::LOG_SINK,
             &Event {
                 level: Level::Warn,
-                id: KERNEL_SECONDARY_PARKED,
+                id: SECONDARY_PARKED,
                 message: "aarch64: secondary cpu's GIC interface did not come up; parking",
                 fields: &[Field {
                     key: "cause",
@@ -1035,7 +961,18 @@ extern "C" fn production_secondary_entry(cpu: u32) -> ! {
     }
     // Per-CPU tickless preemption + IPI arming (the callbacks and the
     // per-CPU backing were installed by the boot CPU before `CPU_ON`).
-    crate::aarch64::gic_irq::init_secondary_preemption(cpu);
+    if crate::aarch64::gic_irq::init_secondary_preemption(cpu).is_err() {
+        log(
+            &crate::console_layout::LOG_SINK,
+            &Event {
+                level: Level::Warn,
+                id: SECONDARY_PARKED,
+                message: "aarch64: secondary cpu has no per-CPU timer; parking",
+                fields: &[],
+            },
+        );
+        halt_current_cpu()
+    }
 
     // Join the live kernel. Returns only when this core must stop.
     let exit = tairix_kernel_core::run_secondary(cpu);
@@ -1043,7 +980,7 @@ extern "C" fn production_secondary_entry(cpu: u32) -> ! {
         &crate::console_layout::LOG_SINK,
         &Event {
             level: Level::Warn,
-            id: KERNEL_SECONDARY_PARKED,
+            id: SECONDARY_PARKED,
             message: "aarch64: secondary cpu left the dispatch loop; parking",
             fields: &[Field {
                 key: "cause",
@@ -1059,36 +996,29 @@ extern "C" fn production_secondary_entry(cpu: u32) -> ! {
 /// the boot record ([`crate::unlock_service::record_boot`]), which resolves
 /// the root block binding from it and moves it into the live inventory.
 ///
-/// A null or unreadable tree, or a malformed walk, records nothing: the
+/// No tree, an unreadable one, or a malformed walk records nothing: the
 /// root stays unbound and the boot carries on.
 ///
 /// `video` carries the scan-out facts of a surface the firmware lit, if any;
 /// where the console is shown is decided from it and the display engine the
-/// tree enables, and answered (`plans/DISPLAY.md` D7d). A GICv3's
-/// redistributor regions, `gic_redistributor_stride` apart, say whether the
-/// boot CPU can take the LPIs a PCI function's messages would raise.
+/// tree enables, and answered (`plans/DISPLAY.md` D7d). The GICv3
+/// redistributors `discovered` found say whether the boot CPU can take the
+/// LPIs a PCI function's messages would raise.
 fn audit_root_storage_binding(
-    tree: u64,
+    fdt: Option<&Fdt<'static>>,
     video: Option<video::DiscoveredVideo>,
-    gic_redistributors: &[gicv3::RedistributorRegion],
-    gic_redistributor_stride: Option<gicv3::RedistributorStride>,
+    memory: &SystemMemory,
+    discovered: &Discovered,
     log_sink: &'static (dyn Sink + Sync),
 ) -> crate::boot_display::ConsolePlacement {
-    if tree == 0 {
-        return crate::boot_display::ConsolePlacement::Nowhere;
-    }
-    // SAFETY: `tree` is the device tree mapped read only for the kernel's
-    // life; `Fdt::from_ptr` checks its magic and bounds it by its own
-    // `totalsize` before any further read.
-    let Ok(fdt) = (unsafe { Fdt::from_ptr(tree as *const u8) }) else {
+    let Some(dtb_bytes) = fdt.map(Fdt::blob) else {
         return crate::boot_display::ConsolePlacement::Nowhere;
     };
-    // The validated blob's own length, captured before the walk consumes
-    // the reader, so the virtio-MMIO probe below can reborrow the same
-    // firmware bytes the bus builder needs.
-    let total = fdt.total_size();
+    let Ok(walked) = Fdt::new(dtb_bytes) else {
+        return crate::boot_display::ConsolePlacement::Nowhere;
+    };
     let mut sink = crate::boot_hwtree::CollectingHwNodeSink::new();
-    if platform::FdtDiscovery::new(fdt)
+    if platform::FdtDiscovery::new(walked)
         .discover(&mut sink)
         .is_err()
     {
@@ -1106,12 +1036,9 @@ fn audit_root_storage_binding(
     // tree that describes no `virtio,mmio` node makes
     // `virtio_mmio_bus_from_dtb` return `NotFound`, so this is a no-op there
     // — it is the QEMU `virt`-board path, additive and metal-neutral.
-    // SAFETY: `tree`/`total` bound the blob `Fdt::from_ptr` validated above,
-    // mapped read only and immutable for the kernel's life; the virtio-MMIO
-    // aperture it describes is reached where the direct map types it as
-    // registers, which the probe alone reads (side-effect-free `DeviceID`
-    // registers).
-    let dtb_bytes = unsafe { core::slice::from_raw_parts(tree as *const u8, total) };
+    // SAFETY: the virtio-MMIO aperture the tree describes is reached where the
+    // direct map types it as registers, which the probe alone reads
+    // (side-effect-free `DeviceID` registers).
     let probe = unsafe {
         tairix_drv_bus_mmio::virtio_mmio_bus_from_dtb(dtb_bytes, |base, len| {
             paging::registers_virt(base, len).map(|at| at as *const u32)
@@ -1147,29 +1074,25 @@ fn audit_root_storage_binding(
 
     // Every generic ECAM host the tree describes becomes the kernel's own,
     // its functions raising LPIs where an ITS can take their messages.
-    // SAFETY: as above — `tree` bounds the blob validated at boot, mapped
-    // read only and immutable for the kernel's life.
-    if let Ok(fdt) = unsafe { Fdt::from_ptr(tree as *const u8) } {
+    if let Some(fdt) = fdt {
         let mut lpis = crate::aarch64_messages::discover(
-            &fdt,
-            gic_redistributors,
-            gic_redistributor_stride,
+            fdt,
+            &discovered.gic_redistributors,
+            discovered.gic_redistributor_stride,
             crate::aarch64_messages::first_lpi_line(
                 crate::aarch64::gic_irq::msi_mux().map(tairix_kernel_core::MsiMuxLines::lines),
             ),
         );
-        let intx = IntxOnGic(gic::find_gic(&fdt).and_then(|gic| gic.phandle));
-        crate::pci_fdt::seed(&fdt, &PciPort, &intx, &mut lpis, &mut sink, log_sink);
+        let intx = IntxOnGic(gic::find_gic(fdt).and_then(|gic| gic.phandle));
+        crate::pci_fdt::seed(fdt, memory, &PciPort, &intx, &mut lpis, &mut sink, log_sink);
         crate::aarch64_messages::publish(lpis.into_routes());
     }
 
     // The console is shown on a display engine the tree enables or a virtio
     // GPU, either of which takes the screen over, else on the surface the
     // firmware lit.
-    // SAFETY: as above.
-    let engine = unsafe { Fdt::from_ptr(tree as *const u8) }
-        .ok()
-        .and_then(|fdt| platform::display_engine(&fdt))
+    let engine = fdt
+        .and_then(platform::display_engine)
         .or_else(|| crate::boot_display::virtio_gpu(&sink));
     let scanout = video.map(|video| crate::boot_display::BootScanout {
         base: video.fb_base,
@@ -1181,7 +1104,7 @@ fn audit_root_storage_binding(
     });
     let placement = crate::boot_display::place_console(&mut sink, engine, scanout.as_ref());
 
-    crate::unlock_service::record_boot(tree, sink.into_vec(), log_sink);
+    crate::unlock_service::record_boot(Some(dtb_bytes), sink.into_vec(), log_sink);
     placement
 }
 
@@ -1284,6 +1207,25 @@ impl crate::pci_fdt::IntxLines for IntxOnGic {
 struct BootMemory {
     map: tairix_kernel_mem::BootMemoryMap,
     installed_bytes: u64,
+    system: SystemMemory,
+}
+
+/// What no device window may name: the memory the firmware tree describes, with the
+/// boot surface given the display where the surface is the kernel's own.
+fn system_memory(
+    fdt: Option<&Fdt<'static>>,
+    video: Option<video::DiscoveredVideo>,
+) -> SystemMemory {
+    let Some(fdt) = fdt else {
+        return SystemMemory::undescribed();
+    };
+    let mut dedicated = Vec::new();
+    if let Some(video) = video.filter(|video| video.kernel_owned) {
+        if dedicated.try_reserve_exact(1).is_ok() {
+            dedicated.push(video.fb_base..video.fb_base.saturating_add(video.fb_len_bytes));
+        }
+    }
+    crate::mem_map::fdt_system_memory(fdt, dedicated)
 }
 
 /// Assemble the validated [`BootInfo`] hand-off and enter
@@ -1349,6 +1291,7 @@ fn enter_kernel_core(
         cpu_count,
         "",
         memory.map,
+        memory.system,
         SchedulerConfig::defaults_for(cpu_count),
         arch,
         log_sink,
@@ -1480,10 +1423,10 @@ fn publish_boot_surface(video: &video::DiscoveredVideo) -> bool {
 
 /// Bring up the console UART and the framebuffer boot console, raise the
 /// cores to their full rate, and find the PCIe root complex, on the board
-/// [`type_direct_map`] typed. A null pointer, an unreadable/invalid blob, or
-/// a tree missing a fact leaves the corresponding pre-discovery default
+/// [`type_direct_map`] typed. No tree, an invalid one, or a tree missing a
+/// fact leaves the corresponding pre-discovery default
 /// untouched — for video, the UART console (fail closed).
-fn configure_mmio_from_dtb(tree: u64) -> EarlyDiscovered {
+fn configure_mmio_from_dtb(fdt: Option<&Fdt<'static>>) -> EarlyDiscovered {
     let mut out = EarlyDiscovered {
         console: false,
         gic: false,
@@ -1491,22 +1434,16 @@ fn configure_mmio_from_dtb(tree: u64) -> EarlyDiscovered {
         pcie: None,
         cpu_clock_hz: 0,
     };
-    if tree == 0 {
-        return out;
-    }
-    // SAFETY: `tree` is the device tree mapped read only for the kernel's
-    // life; `Fdt::from_ptr` checks its magic and bounds it by its own
-    // `totalsize` before any further read.
-    let Ok(fdt) = (unsafe { Fdt::from_ptr(tree as *const u8) }) else {
+    let Some(fdt) = fdt else {
         return out;
     };
-    out.console = console::find_console(&fdt).is_some();
+    out.console = console::find_console(fdt).is_some();
     // Bring the discovered console's line up before the first log byte:
     // on real silicon a UART can stay silent until its pins are muxed to it
     // and its line registers are programmed — QEMU's powered-up PL011 masks
     // the omission (`uart_init`).
-    uart_init::init_from_fdt(&fdt);
-    out.gic = gic::find_gic(&fdt).is_some();
+    uart_init::init_from_fdt(fdt);
+    out.gic = gic::find_gic(fdt).is_some();
     // Ask the firmware for full speed before anything else runs. Where the
     // ARM clock is the firmware's, it leaves it at `arm_freq_min` — 600 MHz
     // on a board rated at 1.5 GHz — until an OS driver asks otherwise, so
@@ -1514,17 +1451,17 @@ fn configure_mmio_from_dtb(tree: u64) -> EarlyDiscovered {
     // run at 40% of the machine's speed. The frequency driver `devmgr`
     // autoloads takes over from here; this is the floor beneath it, and it
     // fails closed to whatever rate the firmware had chosen.
-    match firmware::find_mailbox(&fdt) {
+    match firmware::find_mailbox(fdt) {
         Some(mailbox) => {
             let _ = firmware::with_transport(mailbox, |transport| {
                 out.cpu_clock_hz = firmware::raise_over(transport).map_or(0, u64::from);
-                out.video = video::configure(&fdt, Some((mailbox, transport)));
+                out.video = video::configure(fdt, Some((mailbox, transport)));
             });
         }
-        None => out.video = video::configure(&fdt, None),
+        None => out.video = video::configure(fdt, None),
     }
     out.video = out.video.filter(publish_boot_surface);
-    out.pcie = platform::pcie_bringup(&fdt);
+    out.pcie = platform::pcie_bringup(fdt);
     out
 }
 
@@ -1576,13 +1513,12 @@ struct Discovered {
     gic_redistributor_stride: Option<gicv3::RedistributorStride>,
 }
 
-/// Discover the timer rate, the PSCI conduit and the CPUs from the device
-/// tree at `tree`.
+/// Discover the timer rate, the PSCI conduit and the CPUs from the firmware
+/// tree.
 ///
-/// A null pointer, an unreadable/invalid blob, or a tree missing a fact
-/// leaves the corresponding pre-discovery `virt` default untouched (fail
-/// closed).
-fn configure_from_dtb(tree: u64) -> Discovered {
+/// No tree, an invalid one, or a tree missing a fact leaves the
+/// corresponding pre-discovery `virt` default untouched (fail closed).
+fn configure_from_dtb(fdt: Option<&Fdt<'static>>) -> Discovered {
     let mut out = Discovered {
         // With no usable tree the register is the only counter-rate
         // source; P4's tree override (if any) overwrites this below.
@@ -1594,24 +1530,18 @@ fn configure_from_dtb(tree: u64) -> Discovered {
         gic_redistributors: Vec::new(),
         gic_redistributor_stride: None,
     };
-    if tree == 0 {
-        return out;
-    }
-    // SAFETY: `tree` is the device tree mapped read only for the kernel's
-    // life; `Fdt::from_ptr` checks its magic and bounds it by its own
-    // `totalsize` before any further read.
-    let Ok(fdt) = (unsafe { Fdt::from_ptr(tree as *const u8) }) else {
+    let Some(fdt) = fdt else {
         return out;
     };
     // P4: prefer the board's `/timer` `clock-frequency` over the
     // `CNTFRQ_EL0` register, so the crystal the firmware tree declares is
     // honoured (no `cfg(board)` fork).
-    out.timer_hz_from_tree = fdt::timer_clock_frequency(&fdt).is_some_and(|hz| hz != 0);
-    out.timer_hz = timer_frequency_hz(&fdt);
+    out.timer_hz_from_tree = fdt::timer_clock_frequency(fdt).is_some_and(|hz| hz != 0);
+    out.timer_hz = timer_frequency_hz(fdt);
     // P5: discover the PSCI conduit (`hvc`/`smc`) the firmware tree
     // declares, so secondary-core bring-up issues `CPU_ON` over the
     // board's conduit rather than an assumed one.
-    out.psci_method = fdt::psci_method(&fdt);
+    out.psci_method = fdt::psci_method(fdt);
     // Collect every `/cpus/cpu@*` affinity so the bring-up starts the
     // cores the board *declares*, never an assumed count — along with each
     // node's spin-table release word, the PSCI-less start channel. A
@@ -1636,7 +1566,7 @@ fn configure_from_dtb(tree: u64) -> Discovered {
     out.cpu_mpidrs = cpus;
     out.cpu_spin_releases = spin_releases;
     let mut regions = Vec::new();
-    if let Some(stride) = gic::redistributor_regions(&fdt, |region| regions.push(region)) {
+    if let Some(stride) = gic::redistributor_regions(fdt, |region| regions.push(region)) {
         out.gic_redistributors = regions;
         out.gic_redistributor_stride = stride;
     }
@@ -1648,14 +1578,14 @@ fn configure_from_dtb(tree: u64) -> Discovered {
     // representable console interrupt leaves `login` on the polled path (fail
     // closed — `login` then keeps re-polling, never errors).
     if let Some(intid) =
-        tairix_arch_aarch64::console::find_console(&fdt).and_then(|console| console.intid)
+        tairix_arch_aarch64::console::find_console(fdt).and_then(|console| console.intid)
     {
         crate::aarch64::gic_irq::set_uart_console_intid(intid);
     }
     // The chained message multiplexer the tree describes, if any, backs
     // `msi_alloc`; with none, `msi_alloc` fails closed (the QEMU `virt`
     // shape).
-    if let Some(mux) = tairix_arch_aarch64::msimux::configure_from_fdt(&fdt) {
+    if let Some(mux) = tairix_arch_aarch64::msimux::configure_from_fdt(fdt) {
         crate::aarch64::gic_irq::install_msi_mux(mux);
     }
     out

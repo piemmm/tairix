@@ -1,6 +1,6 @@
 use super::*;
 use crate::bios::modes::CRTC_MONO as MONO_80X25;
-use crate::time::NANOS_PER_MILLISECOND as MS;
+use crate::time::NANOS_PER_MILLI as MS;
 use alloc::vec::Vec;
 
 /// The Hercules BIOS's graphics programming.

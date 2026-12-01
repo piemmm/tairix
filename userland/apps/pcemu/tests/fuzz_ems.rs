@@ -18,7 +18,7 @@ use tairix_fuzzseed::Prng;
 use tairix_pcemu::bios::{self, Firmware};
 use tairix_pcemu::cpu::{gpr, Bus, Regs, Seg};
 use tairix_pcemu::machine::{Machine, Template};
-use tairix_pcemu::time::{Nanos, NANOS_PER_SECOND};
+use tairix_pcemu::time::{Nanos, NANOS_PER_SEC_U64};
 
 /// Fixed-iteration sweep run once by a plain `cargo test` (no budget set).
 const SMOKE_ITERATIONS: u64 = 3;
@@ -26,7 +26,7 @@ const SMOKE_ITERATIONS: u64 = 3;
 const CALLS: usize = 150;
 const MS: Nanos = 1_000_000;
 /// The longest a call may take: an exchange of the whole megabyte.
-const LONGEST: Nanos = 3 * NANOS_PER_SECOND;
+const LONGEST: Nanos = 3 * NANOS_PER_SEC_U64;
 /// The caller: STI, INT 67h, then halted with interrupts off.
 const CALLER: u16 = 0x0600;
 const CALLER_CODE: [u8; 7] = [0xFB, 0xCD, 0x67, 0xFA, 0xF4, 0xEB, 0xFD];
@@ -58,7 +58,7 @@ impl Run {
             .unwrap()
             .install(machine.board_mut())
             .unwrap();
-        bios::run_until(&mut machine, 3 * NANOS_PER_SECOND);
+        bios::run_until(&mut machine, 3 * NANOS_PER_SEC_U64);
         let mut run = Self {
             machine,
             handles: Vec::new(),

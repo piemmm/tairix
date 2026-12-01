@@ -55,7 +55,7 @@ use tairix_abi::sysinfo::{
     ReclaimClassRecord, ResourceLimitRecord, SysinfoQueryId, SystemIdentity, Uptime,
     PRESSURE_BAND_NAMES, RESOURCE_LIMITS_REPORT_LEN,
 };
-use tairix_abi::time::{Duration64, Time64};
+use tairix_abi::time::{Duration64, Time64, NANOS_PER_MILLI, NANOS_PER_SEC_U64};
 use tairix_abi::{CapabilityId, Errno, LimitKind, ResourceLimit};
 use tairix_resref::{KnownNamespace, Op, ResourceRef};
 use tairix_util::join::join_within;
@@ -1657,13 +1657,13 @@ fn rate_window(reference: &ResourceRef) -> Result<Duration64, ResolveInfoError> 
 /// non-numeric, or overflowing value fails closed as `None`.
 fn parse_window(text: &str) -> Option<Duration64> {
     let (digits, scale_ns): (&str, u64) = if let Some(n) = text.strip_suffix("ms") {
-        (n, 1_000_000)
+        (n, NANOS_PER_MILLI)
     } else if let Some(n) = text.strip_suffix('s') {
-        (n, 1_000_000_000)
+        (n, NANOS_PER_SEC_U64)
     } else if let Some(n) = text.strip_suffix('m') {
-        (n, 60_000_000_000)
+        (n, 60 * NANOS_PER_SEC_U64)
     } else {
-        (text, 1_000_000_000)
+        (text, NANOS_PER_SEC_U64)
     };
     let count: u64 = digits.parse().ok()?;
     if count == 0 {

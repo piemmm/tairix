@@ -866,7 +866,9 @@ pub fn admit_errno(err: AdmitError) -> Errno {
         AdmitError::OutOfMemory => Errno::OutOfMemory,
         AdmitError::NodeBusy => Errno::Busy,
         AdmitError::NodeGone => Errno::DeviceOffline,
-        AdmitError::GrantsWithoutNode | AdmitError::ShareNotHeld => Errno::PermissionDenied,
+        AdmitError::GrantsWithoutNode | AdmitError::ShareNotHeld | AdmitError::WindowOverMemory => {
+            Errno::PermissionDenied
+        }
         AdmitError::NotForeground => Errno::NotForeground,
     }
 }
@@ -1104,6 +1106,9 @@ pub enum AdmitError {
     /// The spawner holds no live grant for the region it asked to hand a
     /// drawing sandbox.
     ShareNotHeld,
+    /// A window the driver's node names lies over memory the kernel never
+    /// gave a device.
+    WindowOverMemory,
 }
 
 /// The hardware-tree node a driver is loaded for, and the tree that must
@@ -2191,6 +2196,10 @@ mod tests {
         assert_eq!(admit_errno(AdmitError::NotForeground), Errno::NotForeground);
         assert_eq!(
             admit_errno(AdmitError::ShareNotHeld),
+            Errno::PermissionDenied
+        );
+        assert_eq!(
+            admit_errno(AdmitError::WindowOverMemory),
             Errno::PermissionDenied
         );
     }

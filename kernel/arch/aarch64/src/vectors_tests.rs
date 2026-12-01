@@ -92,7 +92,7 @@ fn far_is_read_once_before_anything_can_take_a_nested_exception() {
         "let dispatched = crate::syscall_entry::dispatch_svc(&mut syscall_frame);",
         "&& crate::paging::set_accessed_flag_in_active(address)",
         "(tairix_arch_api::fault::user_fault_resolver(), far)",
-        "fatal_exception(kind, Some(esr), far, frame);",
+        "unsafe { fatal_exception(kind, Some(esr), far, frame) };",
     ] {
         assert!(
             read < line_of(&lines, can_nest),

@@ -272,6 +272,7 @@ fn simple(a: &mut Asm, model: Model) {
     a.lda(imm(0x32));
     a.sta(abs(var::REPEAT_DELAY));
     a.ldx(imm(0x08));
+    a.stx(zp(os::CALL_X));
     a.here("osbyte_12_period");
     a.lda(imm(0xC5));
     a.bne("osbyte_write_variable");

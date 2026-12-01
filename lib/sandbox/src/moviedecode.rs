@@ -57,6 +57,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use tairix_abi::driver::audio::{ChannelMap, Rate, CHANNEL_MAP_WIRE_LEN, MAX_CHANNELS};
+use tairix_abi::time::NANOS_PER_SEC;
 use tairix_hash::HashSeed;
 use tairix_raster::{resample_window_in, Region, ResampleScratch, Rgba8Image};
 use tairix_sound::{DecodeError, DecodeLimits, InputError, OpusPackets, SoundInput, MAX_READ};
@@ -143,8 +144,6 @@ const SOUND_LIMITS: DecodeLimits = DecodeLimits::new(SOUND_CHANNELS, 0, 0);
 const MAX_SOUND_BYTES: usize = MAX_SOUND_FRAMES * MAX_CHANNELS * 4;
 
 const _: () = assert!(MAX_NEED_PAGES <= CACHE_PAGES);
-
-const NS_PER_SECOND: u128 = 1_000_000_000;
 
 const TO_OPEN: u8 = 1;
 const TO_NEXT: u8 = 2;
@@ -1029,20 +1028,21 @@ fn kept(frame: &Frame, samples: usize, delay_ns: u64) -> Option<(usize, usize, u
 /// The fewest samples at the decode's rate that span `ns` nanoseconds.
 fn frames_at_least(ns: u128) -> usize {
     let rate = u128::from(OpusPackets::RATE.hz());
-    usize::try_from((ns * rate).div_ceil(NS_PER_SECOND)).unwrap_or(usize::MAX)
+    usize::try_from((ns * rate).div_ceil(u128::from(NANOS_PER_SEC))).unwrap_or(usize::MAX)
 }
 
 /// The samples at the decode's rate nearest `ns` nanoseconds.
 fn frames_nearest(ns: u64) -> usize {
     let rate = u128::from(OpusPackets::RATE.hz());
-    let frames = (u128::from(ns) * rate + NS_PER_SECOND / 2) / NS_PER_SECOND;
+    let frames =
+        (u128::from(ns) * rate + u128::from(NANOS_PER_SEC) / 2) / u128::from(NANOS_PER_SEC);
     usize::try_from(frames).unwrap_or(usize::MAX)
 }
 
 /// The nanoseconds `frames` samples at the decode's rate span, rounded down.
 fn ns_of(frames: usize) -> u128 {
     let rate = u128::from(OpusPackets::RATE.hz());
-    (frames as u128) * NS_PER_SECOND / rate
+    (frames as u128) * u128::from(NANOS_PER_SEC) / rate
 }
 
 /// The worker side of a sandboxed movie decode: one file at a time, held in

@@ -44,6 +44,7 @@ use crate::seat::{SeatRegistry, NULL_SEAT_REGISTRY};
 use crate::spawn::{
     ArchImageBuilder, InitSpawn, ProgramRegistry, EMPTY_PROGRAM_REGISTRY, NULL_ARCH_IMAGE_BUILDER,
 };
+use crate::sysmem::SystemMemory;
 use crate::useradmin::{UsersAdmin, NULL_USERS_ADMIN};
 use crate::users::{UsersDbSource, NULL_USERS_DB};
 
@@ -950,6 +951,11 @@ where
     /// that can vouch for this and is reviewed accordingly.
     pub memory_map: BootMemoryMap,
 
+    /// Every range that is memory of any kind, as firmware describes it with
+    /// the kernel image, and the parts the kernel gave a device: what no
+    /// device window grant may name.
+    pub system_memory: SystemMemory,
+
     /// Static scheduler configuration.
     ///
     /// # SAFETY-INVARIANT
@@ -1269,6 +1275,7 @@ where
         cpu_count: u32,
         command_line: &'a str,
         memory_map: BootMemoryMap,
+        system_memory: SystemMemory,
         scheduler_config: SchedulerConfig,
         arch: Arc<A>,
         log_sink: &'static (dyn Sink + Sync),
@@ -1282,6 +1289,7 @@ where
             cpu_count,
             command_line,
             memory_map,
+            system_memory,
             scheduler_config,
             arch,
             log_sink,
@@ -1736,6 +1744,7 @@ mod tests {
             1,
             "",
             BootMemoryMap::new(),
+            SystemMemory::undescribed(),
             SchedulerConfig::defaults_for(1),
             arch,
             empty_sink(),

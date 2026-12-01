@@ -29,6 +29,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_controls::damage;
 use tairix_controls::{
     plate_border, ControlState, PointerState, ScrollAction, ScrollBar, ScrollModel,
@@ -61,7 +62,7 @@ const CELL_HEIGHT: u32 = 118;
 /// does not feel stuck. It is also the budget the embedder scales the
 /// windows' thumbnails in, so an ordinary application's picker is fully
 /// drawn by the time it appears.
-pub const PICKER_OPEN_DELAY_NS: u64 = 1_000_000_000;
+pub const PICKER_OPEN_DELAY_NS: u64 = NANOS_PER_SEC_U64;
 
 /// How long an open picker survives the pointer resting on neither its
 /// application's slot nor the panel itself, in monotonic nanoseconds.

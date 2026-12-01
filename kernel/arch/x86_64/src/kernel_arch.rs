@@ -433,9 +433,11 @@ impl SchedulerArch for X86_64Arch {
     }
 
     fn quantum_ticks(&self) -> u64 {
+        // One calibration serves every CPU, so the boot CPU's quantum is each
+        // CPU's, read without the APIC id lookup finding a CPU's own costs.
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         {
-            crate::preempt::quantum_tsc()
+            crate::preempt::ONE_SHOTS.interval_ticks(tairix_arch_api::BOOT_CPU)
         }
         // No LAPIC off the freestanding target, so no quantum is calibrated.
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
@@ -503,25 +505,18 @@ impl SchedulerArch for X86_64Arch {
     }
 
     fn set_preemption(&self, armed: bool) {
-        // Tickless preemption: `armed` records the
-        // running task's quantum deadline (the current TSC plus one quantum
-        // in TSC ticks, the single stored copy); `!armed` clears it.
-        // The deadline combiner then programs the single LAPIC-timer
-        // one-shot to the *earlier* of this quantum and any pending
-        // blocking-wait wakeup ([`Self::set_wakeup`]), so neither suppresses
-        // the other. Off the freestanding target there is no LAPIC, so the
-        // arming is inert.
+        // `armed` records the running task's quantum deadline on this CPU's
+        // one-shot, which arms its LAPIC to the earlier of it and any pending
+        // wakeup ([`Self::set_wakeup`]), so neither suppresses the other.
+        // Off the freestanding target there is no LAPIC to arm.
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         {
-            let deadline = if armed {
-                Some(
-                    self.ticks_now()
-                        .wrapping_add(crate::preempt::quantum_tsc().max(1)),
-                )
-            } else {
-                None
-            };
-            crate::preempt::record_quantum_deadline(deadline);
+            let cpu = self.current_cpu();
+            let deadline = armed.then(|| {
+                let quantum = crate::preempt::ONE_SHOTS.interval_ticks(cpu);
+                self.ticks_now().wrapping_add(quantum.max(1))
+            });
+            crate::preempt::ONE_SHOTS.record_quantum(cpu, deadline);
         }
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
         {
@@ -530,20 +525,15 @@ impl SchedulerArch for X86_64Arch {
     }
 
     fn set_wakeup(&self, deadline_ns: Option<u64>) {
-        // The timed half of the tickless one-shot: a
-        // blocking wait with a finite timeout records its soonest waiter
-        // deadline here so the parked waiter is woken on time even when the
-        // CPU has no runnable task to preempt. Convert the absolute
-        // monotonic-ns deadline to an absolute TSC tick against the
-        // calibrated TSC rate (the same rate `monotonic_ns` reads ns *out*
-        // of), then record it; the combiner rebases the chosen TSC
-        // duration onto the LAPIC clock to arm the one-shot. Off the
-        // freestanding target the arming is inert.
+        // A blocking wait's soonest deadline, so its waiter is woken on time
+        // even when the CPU has no task to preempt: converted to an absolute
+        // TSC tick at the rate `monotonic_ns` reads nanoseconds out of. Off
+        // the freestanding target there is no LAPIC to arm.
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         {
             let deadline = deadline_ns
                 .map(|ns| tairix_arch_api::wakeup::ns_to_ticks(ns, crate::preempt::tsc_hz()));
-            crate::preempt::record_wakeup_deadline(deadline);
+            crate::preempt::ONE_SHOTS.record_wakeup(self.current_cpu(), deadline);
         }
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
         {

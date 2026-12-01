@@ -6,6 +6,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::Errno;
 use tairix_fscopy::Target;
 use tairix_sound::opus_encode::{Encoder, FRAME_SAMPLES, PRE_SKIP};
@@ -68,7 +69,7 @@ impl Target for Disk {
 /// encoder's pre-skip at 48 kHz.
 #[must_use]
 pub fn codec_delay_ns() -> u64 {
-    u64::from(PRE_SKIP) * 1_000_000_000 / 48_000
+    u64::from(PRE_SKIP) * NANOS_PER_SEC_U64 / 48_000
 }
 
 /// `count` pictures of [`SIZE`] [`PICTURE_NS`] apart, a keyframe every

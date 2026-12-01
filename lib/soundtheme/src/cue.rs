@@ -12,6 +12,7 @@ use tairix_abi::sound_cue::{
     decode_cue_reply, Answer, CueOutcome, CueRequest, SoundEvent, CUE_REPLY_LEN, CUE_REQUEST_LEN,
     CUE_REQUEST_MAX,
 };
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::Errno;
 
 use crate::catalog::MAX_CUE_SECONDS;
@@ -88,13 +89,13 @@ pub const POLICY_ANSWER_DEADLINE_NS: u64 = 5_000_000_000;
 
 /// How long past its own length a sound may take to play out before the
 /// authority stops it: room for the device's latency and a loaded machine.
-pub const DRAIN_SLACK_NS: u64 = 1_000_000_000;
+pub const DRAIN_SLACK_NS: u64 = NANOS_PER_SEC_U64;
 
 /// How long a caller that must not outlast its sound — the machine powering
 /// off — waits for one asked to be answered once played out: the longest a
 /// cue may sound and its slack. A sound a slow decode started late is cut
 /// short rather than holding the machine up.
-pub const PLAYED_OUT_WAIT_NS: u64 = MAX_CUE_SECONDS as u64 * 1_000_000_000 + DRAIN_SLACK_NS;
+pub const PLAYED_OUT_WAIT_NS: u64 = MAX_CUE_SECONDS as u64 * NANOS_PER_SEC_U64 + DRAIN_SLACK_NS;
 
 /// Cues one caller may have unanswered at once: as many as may sound at
 /// once, so one more could only be dropped.

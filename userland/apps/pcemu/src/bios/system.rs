@@ -7,7 +7,7 @@ use super::layout::BOOTSTRAP;
 use super::{bda, clock, video};
 use crate::asm::{Reg16, Reg8};
 use crate::cpu::{flag, Seg};
-use crate::time::{Nanos, NANOS_PER_SECOND};
+use crate::time::{Nanos, NANOS_PER_SEC_U64};
 use tairix_fat::boot::{at as boot_at, SIGNATURE};
 
 /// Ticks in a day: the PIT's 1,193,182 Hz over 65,536, times 86,400.
@@ -28,7 +28,7 @@ pub(super) fn set_ticks(g: &mut Guest<'_>, ticks: u32) {
 pub fn resumed(g: &mut Guest<'_>, away: Nanos) {
     let ticks = u32::from(g.bda16(bda::TICKS + 2)) << 16 | u32::from(g.bda16(bda::TICKS));
     let day = u128::from(TICKS_PER_DAY);
-    let gone = u128::from(away) * day / (86_400 * u128::from(NANOS_PER_SECOND));
+    let gone = u128::from(away) * day / (86_400 * u128::from(NANOS_PER_SEC_U64));
     let total = u128::from(ticks) + gone;
     set_ticks(g, u32::try_from(total % day).unwrap_or(0));
     let midnights = u8::try_from(total / day).unwrap_or(u8::MAX);

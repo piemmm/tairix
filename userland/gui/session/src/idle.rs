@@ -7,7 +7,7 @@
 //! so a desktop asleep behind a locked screen arms no timer at all, and one
 //! whose policy names nothing never wakes for idleness.
 
-use tairix_abi::time::Duration64;
+use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
 use tairix_util::retry::RestartPacer;
 use tairix_wallpaper::DesktopSettings;
 
@@ -15,7 +15,7 @@ use crate::switchuser::park_within;
 
 /// How soon a refused lock is asked for again: a second, doubling while it
 /// keeps failing, up to a minute, and never abandoned.
-const LOCK_RETRY_BASE_NS: u64 = 1_000_000_000;
+const LOCK_RETRY_BASE_NS: u64 = NANOS_PER_SEC_U64;
 const LOCK_RETRY_CAP_NS: u64 = 60_000_000_000;
 
 /// When the idle actions happen, as spans of idleness.
@@ -202,7 +202,7 @@ impl IdleClock {
 
 #[cfg(test)]
 mod tests {
-    use tairix_abi::time::Duration64;
+    use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
     use tairix_wallpaper::{DesktopSettings, DisplayOffAfter, IdleAfter};
 
     use super::{IdleAction, IdleClock, IdlePolicy};
@@ -309,21 +309,32 @@ mod tests {
 
     #[test]
     fn a_refused_lock_is_asked_for_again_on_a_paced_retry_never_at_once() {
-        const SEC: u64 = 1_000_000_000;
         let mut clock = IdleClock::new(0);
         clock.set_policy(policy(None, Some(15)));
         assert_eq!(clock.due(15 * MIN), Some(IdleAction::Lock));
 
         clock.lock_refused(15 * MIN);
         assert_eq!(clock.due(15 * MIN), None, "no retry in the same instant");
-        assert_eq!(clock.park_deadline_ns(15 * MIN, u64::MAX), SEC);
-        assert_eq!(clock.due(15 * MIN + SEC), Some(IdleAction::Lock));
+        assert_eq!(
+            clock.park_deadline_ns(15 * MIN, u64::MAX),
+            NANOS_PER_SEC_U64
+        );
+        assert_eq!(
+            clock.due(15 * MIN + NANOS_PER_SEC_U64),
+            Some(IdleAction::Lock)
+        );
 
         // Refused again, it waits longer, and it never gives up.
-        clock.lock_refused(15 * MIN + SEC);
-        assert_eq!(clock.park_deadline_ns(15 * MIN + SEC, u64::MAX), 2 * SEC);
-        assert_eq!(clock.due(15 * MIN + 2 * SEC), None);
-        assert_eq!(clock.due(15 * MIN + 3 * SEC), Some(IdleAction::Lock));
+        clock.lock_refused(15 * MIN + NANOS_PER_SEC_U64);
+        assert_eq!(
+            clock.park_deadline_ns(15 * MIN + NANOS_PER_SEC_U64, u64::MAX),
+            2 * NANOS_PER_SEC_U64
+        );
+        assert_eq!(clock.due(15 * MIN + 2 * NANOS_PER_SEC_U64), None);
+        assert_eq!(
+            clock.due(15 * MIN + 3 * NANOS_PER_SEC_U64),
+            Some(IdleAction::Lock)
+        );
     }
 
     /// The display goes dark only behind a screensaver already up, and the

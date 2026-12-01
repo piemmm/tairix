@@ -1686,6 +1686,7 @@ fn a_pass_of_many_draws_binding_distinct_sets_gathers_their_memories_once() {
 fn a_draw_of_no_primitive_in_any_instance_is_passed_over_whole() {
     use alloc::sync::Arc;
     use core::sync::atomic::Ordering;
+    use tairix_abi::time::NANOS_PER_SEC_U64;
     let clock = Arc::new(crate::device_tests::Clock::default());
     let device = crate::device_tests::software(32 << 20, Arc::clone(&clock) as Arc<_>);
     let context = context(&device);
@@ -1754,7 +1755,7 @@ fn a_draw_of_no_primitive_in_any_instance_is_passed_over_whole() {
             .expect("recorded");
         // Every look at the clock passes the deadline: instances counted one
         // by one would overrun it.
-        clock.step.store(10 * 1_000_000_000, Ordering::SeqCst);
+        clock.step.store(10 * NANOS_PER_SEC_U64, Ordering::SeqCst);
         submit(&queue(&context), &commands).expect("submitted");
         clock.step.store(0, Ordering::SeqCst);
         read(&context, &drawn);

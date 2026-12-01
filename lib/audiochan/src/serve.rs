@@ -46,7 +46,8 @@ use tairix_abi::driver::audio_channel::{
 };
 use tairix_abi::driver::DeviceWake;
 use tairix_abi::ipc::MemoryPause;
-use tairix_abi::waitset::{WaitSetOp, WaitSourceKind, WAITSET_TIMEOUT_NONE};
+use tairix_abi::time::NO_TIMEOUT_NS;
+use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
 use tairix_abi::{CapabilityId, DriverError, Errno, HwDeviceClass, ProcId};
 use tairix_log::{log, Event, EventId, Field, FieldValue, Level};
 use tairix_rt::{LogSink, ServedCall};
@@ -257,7 +258,7 @@ fn serve_loop<A: Audio>(mut channel: Channel<A>, set: u64) -> i32 {
             channel.on_room();
         }
         pause.keep(channel.rooms(&mut member), tairix_rt::clock_get);
-        let timeout = pause.bound(WAITSET_TIMEOUT_NONE, tairix_rt::clock_get);
+        let timeout = pause.bound(NO_TIMEOUT_NS, tairix_rt::clock_get);
         let mut token = 0u64;
         let woke = tairix_rt::waitset_wait(set, timeout, &mut token);
         if woke == timed_out {

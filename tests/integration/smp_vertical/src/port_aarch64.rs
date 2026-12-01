@@ -8,6 +8,7 @@ use tairix_arch_aarch64::timer_hal::TimerHal;
 use tairix_arch_aarch64::{
     exceptions, paging, preempt, protection, smp, Aarch64Arch, Aarch64ArchStorage,
 };
+use tairix_arch_api::wakeup::OneShot;
 use tairix_arch_api::CpuId;
 use tairix_fdt::Fdt;
 use tairix_itest_port_kernel::fail;
@@ -56,7 +57,7 @@ impl Ipi for Aarch64 {
         unsafe {
             gic::init_secondary().map_err(|_| Refusal::Interrupts)?;
             preempt::enable_ipi();
-            preempt::init_local_preempt(cpu, interval);
+            preempt::init_local_preempt(cpu, interval).map_err(|_| Refusal::Storage)?;
         }
         Ok(())
     }
@@ -145,7 +146,7 @@ fn board(tree: &'static [u8]) -> Result<(Board<Aarch64Arch>, Fdt<'static>, u64),
 /// The IPI vertical on the board `tree` describes, through the GIC it names.
 pub fn ipi(tree: &'static [u8]) -> ! {
     static GIC_CPUS: [GicCpu; MOST_CPUS] = [const { GicCpu::new() }; MOST_CPUS];
-    static PREEMPT: preempt::PreemptStorage<MOST_CPUS> = preempt::PreemptStorage::new();
+    static PREEMPT: [OneShot; MOST_CPUS] = [const { OneShot::new() }; MOST_CPUS];
 
     let brought_up = board(tree).and_then(|(board, fdt, counter_hz)| {
         let cpus = usize::try_from(board.cpus)
@@ -154,7 +155,9 @@ pub fn ipi(tree: &'static [u8]) -> ! {
             .ok_or(Refusal::Topology)?;
         // SAFETY: once, on the boot core, before any interrupt source is armed.
         unsafe { tairix_itest_gic::bring_up(&fdt, cpus) }?;
-        PREEMPT.register().map_err(|_| Refusal::Storage)?;
+        preempt::ONE_SHOTS
+            .register(&PREEMPT)
+            .map_err(|_| Refusal::Storage)?;
         Ok((board, counter_hz))
     });
     match brought_up {

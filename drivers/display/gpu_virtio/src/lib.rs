@@ -67,7 +67,10 @@ use tairix_abi::driver::display::{
 use tairix_abi::driver::dma::DmaSlab;
 use tairix_abi::driver::virtio::{VirtioHost, VIRTIO_GPU_DEVICE_ID};
 use tairix_abi::seat::ReleaseSurface;
-use tairix_abi::{CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, HwMatchKey};
+use tairix_abi::{
+    CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, HwMatchKey,
+    NANOS_PER_SEC_U64,
+};
 use tairix_display::{
     copy_rows, frames_budget, BufferIds, BufferMemory, DeviceBuffer, SharedBuffer,
 };
@@ -122,7 +125,7 @@ const CURSOR_BYTES: u32 = CURSOR_SIDE * CURSOR_SIDE * 4;
 
 /// How long one batch of commands may take before it is failed closed: far
 /// past any 2D command, and short of a user noticing a hang.
-const COMMAND_TIMEOUT_NS: u64 = 1_000_000_000;
+const COMMAND_TIMEOUT_NS: u64 = NANOS_PER_SEC_U64;
 
 /// Commands one batch carries at most: a fresh frame's creation and backing,
 /// a transfer per damage rectangle, the scan-out switch, the unreference of

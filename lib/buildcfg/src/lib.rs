@@ -39,6 +39,10 @@ const TARGET_ARCH_KEY: &str = "CARGO_CFG_TARGET_ARCH";
 #[cfg(feature = "std")]
 const TARGET_FEATURE_KEY: &str = "CARGO_CFG_TARGET_FEATURE";
 
+/// Cargo's environment key listing the target's families, comma-separated.
+#[cfg(feature = "std")]
+const TARGET_FAMILY_KEY: &str = "CARGO_CFG_TARGET_FAMILY";
+
 /// A vector extension packed candidates are written for.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum VectorUnit {
@@ -63,6 +67,15 @@ pub fn native_arch_of(os: &str, arch: &str) -> Option<&'static str> {
         return None;
     }
     NATIVE_ARCHES.into_iter().find(|&native| native == arch)
+}
+
+/// Whether a thread of a target whose operating system is `os` and whose
+/// families are `families` (cargo's comma-separated spelling) can block on
+/// its host's primitives: a hosted target, but for WebAssembly, whose `std`
+/// has no thread to block.
+#[must_use]
+pub fn host_can_block(os: &str, families: &str) -> bool {
+    !is_freestanding(os) && !families.split(',').any(|family| family == "wasm")
 }
 
 /// The vector unit a target of instruction set `arch` carries in its own
@@ -142,6 +155,18 @@ pub fn emit_native_arch(prefix: &str) {
     std::println!("cargo:rerun-if-changed=build.rs");
 }
 
+/// Declare `cfg` to the compiler and enable it when cargo is building for a
+/// target whose threads can block on its host's primitives, as
+/// [`host_can_block`]. Call from a build script's `main`.
+#[cfg(feature = "std")]
+pub fn emit_host_can_block(cfg: &str) {
+    std::println!("cargo:rustc-check-cfg=cfg({cfg})");
+    if host_can_block(&target(TARGET_OS_KEY), &target(TARGET_FAMILY_KEY)) {
+        std::println!("cargo:rustc-cfg={cfg}");
+    }
+    std::println!("cargo:rerun-if-changed=build.rs");
+}
+
 /// The target fact cargo hands a build script under `key`, empty when unset.
 #[cfg(feature = "std")]
 fn target(key: &str) -> std::string::String {
@@ -169,6 +194,16 @@ mod tests {
         assert_eq!(native_arch_of("unknown", "wasm32"), None);
         assert_eq!(native_arch_of("none", "wasm32"), None);
         assert_eq!(native_arch_of("none", "arm"), None);
+    }
+
+    #[test]
+    fn only_a_hosted_target_other_than_webassembly_can_block() {
+        assert!(host_can_block("linux", "unix"));
+        assert!(host_can_block("macos", "unix"));
+        assert!(!host_can_block("none", ""), "bare metal");
+        assert!(!host_can_block("unknown", "wasm"), "the browser");
+        assert!(!host_can_block("wasi", "wasm,wasi"));
+        assert!(host_can_block("linux", "unix,wasmlike"));
     }
 
     #[test]

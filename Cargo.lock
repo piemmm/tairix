@@ -1027,8 +1027,10 @@ dependencies = [
 name = "tairix-abi-trap"
 version = "0.0.0"
 dependencies = [
+ "loom",
  "tairix-abi",
  "tairix-buildcfg",
+ "tairix-sync",
 ]
 
 [[package]]
@@ -10025,6 +10027,7 @@ name = "tairix-vt"
 version = "0.0.0"
 dependencies = [
  "proptest",
+ "tairix-abi",
  "tairix-digits",
  "tairix-fuzzseed",
  "tairix-visible",

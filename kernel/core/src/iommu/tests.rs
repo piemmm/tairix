@@ -1233,7 +1233,7 @@ fn field<'a>(event: &'a CapturedEvent, key: &str) -> Option<&'a str> {
 }
 
 const SMALL: FaultLimits = FaultLimits {
-    window_ns: 1_000_000_000,
+    window_ns: tairix_abi::time::NANOS_PER_SEC_U64,
     stream_records: 1,
     unit_records: 8,
     storm: 3,

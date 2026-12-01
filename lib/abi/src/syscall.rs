@@ -52,13 +52,6 @@ pub const GRANT_FILE_ONLY: u64 = 1;
 /// trusted picker hands an application a folder to work in with.
 pub const GRANT_SUBTREE: u64 = 2;
 
-/// The [`SyscallNumber::CALL_POST`] deadline that never passes: the posted
-/// request is answered only by its server or by the endpoint's end.
-///
-/// What a consumer waiting on an event that may never come posts with, such
-/// as a display engine waiting for its connector to move.
-pub const CALL_DEADLINE_NONE: u64 = u64::MAX;
-
 /// The [`SyscallNumber::CALL_REAP`] ticket that names no call: no endpoint
 /// ever issues it. Reaping it takes nothing and answers whether the endpoint
 /// can still answer at all — `NotFound` while it lives, `BrokenPipe` once it
@@ -617,7 +610,7 @@ impl SyscallNumber {
     ///
     /// Arguments: `last_generation: u64` (the generation the caller last
     /// observed through [`SyscallNumber::HW_TREE_READ`]'s header) and
-    /// `timeout_ns: u64` (`u64::MAX` for an effectively unbounded wait).
+    /// `timeout_ns: u64` ([`crate::NO_TIMEOUT_NS`] for none).
     /// Returns `Ok(0)` once the store's generation differs from
     /// `last_generation` — a node was seeded, appended, or removed — so the
     /// caller re-reads the tree and re-matches; returns
@@ -744,8 +737,8 @@ impl SyscallNumber {
     /// `plans/PI.md` P11 — the reactive companion to
     /// [`SyscallNumber::USERS_DB_READ`]).
     ///
-    /// Argument: `timeout_ns: u64` (`u64::MAX` for an effectively unbounded
-    /// wait). Under design B `login` is spawned **before** the in-kernel
+    /// Argument: `timeout_ns: u64` ([`crate::NO_TIMEOUT_NS`] for none).
+    /// Under design B `login` is spawned **before** the in-kernel
     /// unlock kthread mounts the root, so an early
     /// [`SyscallNumber::USERS_DB_READ`] reports [`crate::Errno::WouldBlock`]
     /// — the live-but-not-ready signal. Rather than re-reading in a yield
@@ -999,7 +992,7 @@ impl SyscallNumber {
     /// (`plans/USB.md`).
     ///
     /// Arguments: `set: u64` — the wait-set handle; `timeout_ns: u64` — a
-    /// relative timeout, or [`u64::MAX`] for "no timeout" (block until a
+    /// relative timeout, or [`NO_TIMEOUT_NS`](crate::NO_TIMEOUT_NS) for none (block until a
     /// member is ready); `token_out: *mut u64` — a non-null user pointer the
     /// kernel writes the ready member's caller-chosen token to on success.
     /// Returns `0` (a member was ready, its token written to `token_out`), or
@@ -2071,7 +2064,8 @@ impl SyscallNumber {
     /// and `request_len: usize` — the request payload; `ticket_out: *mut u64`
     /// — receives the minted ticket; `deadline_ns: u64` — the relative
     /// timeout after which the reap reports [`crate::Errno::TimedOut`], or
-    /// [`CALL_DEADLINE_NONE`].
+    /// [`NO_TIMEOUT_NS`](crate::NO_TIMEOUT_NS) for a request answered only by
+    /// its server or by the endpoint's end.
     /// Returns `0`, or `-errno`.
     ///
     /// The same capability, per-endpoint grant, and size checks as
@@ -2346,7 +2340,7 @@ impl SyscallNumber {
     /// Arguments: `uaddr: *const u32` — a naturally aligned word in the
     /// caller's own address space; `expected: u32` — the value the caller
     /// observed before deciding to block; `timeout_ns: u64` — a relative
-    /// timeout, or [`u64::MAX`] for "no timeout". Returns `0` when woken by
+    /// timeout, or [`NO_TIMEOUT_NS`](crate::NO_TIMEOUT_NS) for none. Returns `0` when woken by
     /// [`Self::FUTEX_WAKE`], or `-errno`: [`crate::Errno::WouldBlock`] when the
     /// word does not hold `expected` (the caller re-tests and retries — this is
     /// the lost-wake-up race closing, not a failure),
@@ -2553,7 +2547,7 @@ impl SyscallNumber {
     /// timeout_ns: u64)`: a [`crate::LockMode`], [`crate::LockFlags`], the
     /// [`crate::LockRange`] spelling (`len` of [`crate::LOCK_LEN_TO_END`]
     /// runs to the end of the file), and a deadline
-    /// ([`crate::LOCK_WAIT_FOREVER`] to wait indefinitely).
+    /// ([`crate::NO_TIMEOUT_NS`] to wait indefinitely).
     ///
     /// The lock belongs to the descriptor's **open file description**, so
     /// duplicated and spawn-inherited descriptors share it while a second

@@ -22,7 +22,7 @@
 use tairix_abi::driver::audio::{AudioInterrupt, AudioServiced, Frames, Rate, SampleFormat};
 use tairix_abi::driver::audio_ring::PcmRing;
 use tairix_abi::driver::dmaengine::{WaitEnd, WaitReport};
-use tairix_abi::time::Time64;
+use tairix_abi::time::{Time64, NANOS_PER_SEC_U64};
 use tairix_abi::DriverError;
 
 /// Periods the buffer holds.
@@ -502,7 +502,7 @@ impl<D: DmaPort, C: FrameCodec> CyclicPlayback<D, C> {
         }
         self.halt()?;
         self.stream = None;
-        let period_ns = u64::from(period_frames) * 1_000_000_000 / u64::from(rate.hz());
+        let period_ns = u64::from(period_frames) * NANOS_PER_SEC_U64 / u64::from(rate.hz());
         self.deadline_ns = period_ns * u64::from(PERIODS) * 2;
         self.dma.prepare(period_bytes, PERIODS)?;
         self.fill_parked();

@@ -180,7 +180,7 @@ fn pacing_waits_for_the_next_token() {
     assert_eq!(
         probe.poll(0),
         ProbeAction::Wait {
-            until_ns: 1_000_000_000
+            until_ns: tairix_abi::time::NANOS_PER_SEC_U64
         }
     );
 }

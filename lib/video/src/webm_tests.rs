@@ -17,8 +17,7 @@ use super::{
     id, Codec, DemuxError, Demuxer, Ending, Finished, Frame, Layout, Media, MuxError, Muxer,
     OpusChannels, OpusTrack, Placement, MAX_FRAME_BYTES, MAX_INDEX_POINTS,
 };
-
-const MS: u64 = 1_000_000;
+use tairix_abi::time::NANOS_PER_MILLI as MS;
 
 const STEREO: OpusTrack = OpusTrack {
     channels: OpusChannels::Stereo,

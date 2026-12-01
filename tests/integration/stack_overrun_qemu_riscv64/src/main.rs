@@ -9,9 +9,10 @@
 #[cfg(itest_riscv64)]
 mod kernel {
     use tairix_arch_api::frames::active_frames;
-    use tairix_arch_api::{KernelWindow, BOOT_CPU};
+    use tairix_arch_api::KernelWindow;
     use tairix_arch_riscv64::context_hal::ContextSwitchHal;
     use tairix_arch_riscv64::fdt::Fdt;
+    use tairix_arch_riscv64::sbi::HartId;
     use tairix_arch_riscv64::{fault, paging, RiscvArch, RiscvArchStorage};
     use tairix_itest_boot_chassis::{boot_tree, Level};
     use tairix_test_stack_overrun_vertical::{Overrun, Port};
@@ -27,7 +28,11 @@ mod kernel {
             static STORAGE: RiscvArchStorage<1> = RiscvArchStorage::new();
             // No register reports the timebase: only the firmware's tree does.
             let timebase = Fdt::new(boot_tree()?).ok()?.timebase_frequency()?;
-            (timebase != 0).then(|| RiscvArch::new(&STORAGE, BOOT_CPU, timebase))
+            if timebase == 0 {
+                return None;
+            }
+            // The run gives the board one hart, which `virt` numbers 0.
+            STORAGE.arch(timebase, &[HartId::new(0)])
         }
 
         fn switch() -> ContextSwitchHal {

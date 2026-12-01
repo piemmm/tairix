@@ -20,18 +20,31 @@ boot pipeline and `BinArch` wrapper there. `kernel_main(hartid, dtb)` in
 the `tairix-kernel` binary forwards to it. It boots to
 `AuditEvent::BootCompleted` and is exercised by the
 `tests/integration/kernel_arch_riscv64::boot` QEMU test, which boots it
-under the boot chassis and is judged as the x86_64 and aarch64
-`kernel_arch_boot` bins are, on its one hart: the production boot starts
-no secondary (`plans/OPEN-DEFECTS.md` D2039).
+under the boot chassis on four harts and is judged as the aarch64
+`kernel_arch_boot` bin is: every secondary hart must come online.
+
+The boot takes whichever hart the firmware started it on. It discovers the
+harts the kernel runs on from the tree (`fdt::each_hart`: a `cpu` node that
+may be started, translates Sv39, runs the image's `rv64gc` base and has a
+local interrupt controller, so a SiFive board's FPU-less monitor core is
+passed over), orders them with the boot hart first
+(`tairix_kernel::cpu_topology::order_cpus`), and numbers CPUs by that
+order: the dense id is what `tp` holds, and the hart id the SBI calls name
+(`sbi::HartId`) stays in the arch handle's map. Every per-CPU table is
+sized from that list, each CPU's ISA extensions come from its own hart's
+`riscv,isa` (`cpufeatures::CpuFeatureDetect::per_cpu`), and the boot
+hart's PLIC context from the controller's own numbering.
 
 Boot sequence:
 
 1. **Entry (`boot.s` → `entry.rs`).** OpenSBI enters the ELF in S-mode
    with paging off (`satp = 0`, bare addressing), `a0 = hartid`, and
    `a1 =` the flattened device tree pointer. The `_start` trampoline
-   sets up the boot stack, zeroes `.bss`, and tail-calls
+   sets up the boot stack, zeroes `.bss`, and calls
    `tairix_arch_riscv64_main(hartid, dtb)`, which forwards to the
-   binary-supplied `kernel_main`.
+   binary-supplied `kernel_main`. Both are `unsafe` entries: each holds
+   only when its caller enters it once, on the boot hart, with OpenSBI's
+   `a0` and `a1`.
 2. **Device-tree parse (`fdt.rs`).** A minimal, bounds-checked FDT
    reader extracts the first `/memory` node's `reg` (base/size) and the
    `/cpus` `timebase-frequency`. It is host-tested against a hand-built
@@ -194,9 +207,11 @@ below — publishes it beside the `IrqTable`, installs its dispatcher and sets
 
 - **PLIC.** `plic::PlicController` wraps a `Plic<M>` register driver
   over the `PlicMmio` access seam (`VolatilePlicMmio` on the
-  freestanding target). It targets the boot hart's S-mode context
-  (`s_mode_context(hartid) = 2 * hartid + 1` on the `virt` layout),
-  `arm`s a source (enable bit + zero threshold + delivering priority),
+  freestanding target). It targets the boot hart's S-mode context, the
+  entry the PLIC's `interrupts-extended` lists for the boot hart's local
+  controller with the supervisor cause (`fdt::plic_supervisor_context`;
+  boards number contexts their own way), `arm`s a source (enable bit +
+  zero threshold + delivering priority),
   and `claim`/`complete`s through the per-context claim register.
 - **Mask-before-wake.** `PlicController::mask` (inherent) masks a source
   by writing its PLIC priority register to zero (a single lock-free
@@ -302,8 +317,8 @@ The vector therefore:
 - **Restores the kernel `tp` from the anchor before anything reads it.**
   `tp` (x4) is simultaneously the RISC-V psABI thread pointer U-mode code
   writes freely and this port's per-hart kernel identity anchor —
-  `smp::current_hartid` and the Arch-HAL per-CPU slice read the running
-  hart's identity out of it. A vector that left `tp` alone would therefore
+  `smp::current_cpu` reads the running hart's dense CPU id out of it
+  through the Arch-HAL per-CPU slice. A vector that left `tp` alone would therefore
   hand the kernel a caller-chosen CPU identity on every `ecall`, letting a
   task name a *different* hart and steer the kernel onto that core's
   per-CPU state (its resume handle, dispatch slot, live address space) —
@@ -513,41 +528,37 @@ under `cargo xtask test --qemu`.
 
 riscv64 implements the Arch HAL `SecondaryBringup` slice
 (`tairix_arch_api::smp`, `plans/WIRING.md` Stage W14) on `RiscvArch`.
-`start_secondary(cpu)` resolves the dense `CpuId` to its hart id through
-the handle's map (failing closed with `SmpError::InvalidCpu` for the boot
-hart or an unmapped id) and delegates to `kernel/arch/riscv64::smp::start_secondary`,
-the SBI HSM `hart_start` firmware call that starts the parked hart at the
-`smp.s` trampoline. The host `passes_secondary_bringup_conformance` test
-runs `smp::conformance::run_all` over a real handle (object-safe, fails
-closed, never panics); the real `hart_start` is proven by the two-hart
-QEMU verticals. Those verticals start their secondary hart through this
-HAL trait — `cross_cpu_tlb_shootdown_qemu_riscv64` and, since
-`plans/WIRING.md` Stage W15, `ipi_smp_qemu_riscv64` — rather than
-calling the port-private `smp::start_secondary` directly.
+`start_secondary(cpu)` resolves the dense `CpuId` to its `sbi::HartId`
+through the handle's map, failing closed with `SmpError::InvalidCpu` for
+the boot CPU, a CPU the handle does not have, or one with no published
+slot, and delegates to `smp::start_secondary`: SBI HSM `hart_start` at the
+`smp.s` trampoline, the hart's own `smp::SecondaryStack` passed as the
+call's opaque value. The trampoline loads the slot's dense id into `tp`,
+sets the stack pointer to the slot's end, and calls the Rust entry, which
+arms the trap vector, joins the boot root and answers its start on the
+slot's start word (`tairix_arch_api::answer_start`). The boot hart waits
+for that answer for `START_ANSWER_BUDGET_NS` and withdraws a start it gave
+up on through the compare-and-swap the answer races on (`settle_start`),
+so a hart answering late stops rather than run; a start that never answers
+fails `smp_start_rejected` with status 0, as on aarch64 and x86_64. A slot
+outside the identity window every root carries is refused, since the hart
+runs on it with translation off and keeps it once translation is on.
 
-The freshly-started hart has no stack until the `smp.s` trampoline gives
-it one, and that stack pool is **not** a fixed `.bss` reserve keyed to a
-hand-picked hart count (`AGENTS.md` §24.1). The boot hart registers a
-caller-sized `smp::SecondaryStackPool<N>` (`N` = the hart count it sizes
-for its machine; a `static` for the allocator-free bins per the §24.1
-watch-out), and `register` publishes the pool base and the per-hart
-slice's log2 byte size into the globals the trampoline reads. The
-trampoline computes each started hart's stack top as
-`base + (hartid + 1) << shift` — a left shift, since the freestanding
-stub avoids the `M` multiply extension — and `register` orders the
-publish ahead of any SBI `hart_start` with a `fence`. Registration is
-set-once and an unstarted system fails closed: `is_valid_hartid` reports
-every id invalid until a pool is registered, so a `hart_start` for an
-unbacked hart is refused (`AGENTS.md` §2.9 / §5.4.5). Each slice's bytes
-are an `UnsafeCell`, so a `static` pool lies in writable memory, not the
-read-only data an immutable static would be. The per-hart
-preemption timer slots are likewise a caller-sized
-`preempt::PreemptStorage<N>` published as `&'static [AtomicU64]` slices.
-The per-stack size (`SECONDARY_STACK_BYTES`, 16 KiB) stays a fixed
-*bound*, not a hart-count capacity (`AGENTS.md` §24.4). The two-hart
-`ipi_smp_qemu_riscv64` and `cross_cpu_tlb_shootdown_qemu_riscv64`
-verticals register a `SecondaryStackPool<2>`; the single-hart
-`timer_preempt_qemu_riscv64` registers a `PreemptStorage<1>`.
+The production boot readies the secondaries before the hand-off
+(`prepare_secondaries`): one slot per dense id (slot 0, the boot CPU's,
+unused), zeroed in place in the heap and published once
+(`smp::register_secondary_stacks`), and the entry they run
+(`production_secondary_entry`), which disables every interrupt source the
+firmware left, arms the hart's own timer and reschedule IPI, and joins the
+kernel's dispatch loop. Device interrupts stay the boot hart's. The
+allocator-free verticals publish a `static` array of slots instead. The
+per-stack size (`tairix_arch_api::SECONDARY_STACK_BYTES`, 64 KiB, the one
+aarch64's stacks are) is a bound, not a capacity (`AGENTS.md` §24.4).
+
+Each hart's timer state is the shared `tairix_arch_api::wakeup::OneShot`,
+published once per CPU (`preempt::ONE_SHOTS`, a
+`tairix_arch_api::wakeup::PortOneShots` over the SBI timer) and a cache line
+from its neighbours, since each CPU rewrites its own on every dispatch.
 
 ## CC2 `abi-sys` `ecall` round-trip
 
@@ -840,30 +851,16 @@ in-handle cell solely for the round-trip + isolation conformance
 verticals (`percpu::conformance`), folded into the port's
 `passes_arch_hal_conformance_suite`.
 
-### Per-CPU bookkeeping storage (`RiscvArchStorage`)
+### Per-CPU bookkeeping storage
 
-`RiscvArch` keeps two pieces of per-CPU bookkeeping — the dense-`CpuId` →
-hart-id map and a host-only IPI ledger — but it does **not** size them
-with a fixed `MAX_HARTS` array (`AGENTS.md` §24.1, the resource-scaling
-charter). Instead the handle borrows two `&'static [AtomicU64]` slices
-from a caller-provided `RiscvArchStorage<N>`, where `N` is the
-logical-CPU count the *caller* sizes for its machine: a single-hart
-vertical declares `static S: RiscvArchStorage<1>`, a two-hart vertical
-`<2>`, and a multi-hart boot path would size `N` from the device-tree
-hart count. The backing is a plain `static` (the allocator-free pattern
-every QEMU vertical uses) or a leaked allocation, so the arch crate
-itself never names `alloc` and the allocator-free Stage-2 paging-only
-bins (which never construct the handle) are untouched.
-
-An unpopulated map slot is the `u64::MAX` (`NO_HARTID`) sentinel — a real
-hart id is a `u32`, so it can never collide — and `RiscvArch::new` /
-`with_harts` populate the map through the shared `&'static` borrow with
-atomic stores, so no `&'static mut` is needed. Every accessor and the
-cross-CPU shootdown / IPI loops bound their indices by the slice length,
-so the handle carries no CPU ceiling. (The `smp::MAX_HARTS` constant is
-gone: the secondary-stack pool is now a caller-sized
-`smp::SecondaryStackPool<N>` and the per-hart timer slots a caller-sized
-`preempt::PreemptStorage<N>` — see *Secondary-CPU bring-up HAL slice*.)
+`RiscvArch` keeps two per-CPU tables — the dense-`CpuId` → hart map and a
+host-only IPI ledger — borrowed as `&'static [AtomicU64]` slices exactly as
+long as the harts it maps (`RiscvArch::with_cpu_slices`), so the handle
+carries no CPU ceiling (`AGENTS.md` §24.1). The production boot sizes them
+from the discovered harts; the allocator-free verticals take the first
+slots of a `static` `RiscvArchStorage<N>` (`RiscvArchStorage::arch`). An
+unmapped slot is the `u64::MAX` (`NO_HARTID`) sentinel, never a hart id.
+`current_cpu` needs no table: it is one read of `tp`.
 
 ## External-interrupt controller (AIA)
 

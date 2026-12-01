@@ -3,6 +3,7 @@ use alloc::string::ToString;
 use core::net::{IpAddr, Ipv4Addr};
 
 use tairix_abi::driver::display::RefreshRate;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::window_ipc::AppMenuRowView;
 use tairix_input::Modifiers;
 use tairix_theme::ThemeRegistry;
@@ -13,7 +14,7 @@ use crate::model::{EdgeKind, Endpoint, Map, NodeKey, NodeKind};
 
 const CANVAS: Rect = Rect::new(0, 0, 800, 600);
 /// The instant the tests' gestures arrive at, well clear of zero.
-const NOW: u64 = 1_000_000_000;
+const NOW: u64 = NANOS_PER_SEC_U64;
 
 fn host(n: u8) -> NodeKey {
     NodeKey::Neighbour(IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)))

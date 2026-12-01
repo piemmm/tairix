@@ -29,6 +29,7 @@
 
 use crate::driver::display::{DamageRect, DamageRects, DisplayFormat, DisplayMode, NO_RECT};
 use crate::le::{exact_len, read_i32, read_u16, read_u32, read_u64};
+use crate::time::NANOS_PER_SEC_U64;
 use crate::Errno;
 
 /// The entry point of the recorder component, which only the desktop session
@@ -51,7 +52,7 @@ pub type RecorderDamage = DamageRects<RECORDER_DAMAGE_RECTS>;
 
 /// The soonest one frame follows another: thirty a second, rounded up so no
 /// second holds a thirty-first.
-pub const RECORDER_FRAME_SPACING_NS: u64 = 1_000_000_000 / 30 + 1;
+pub const RECORDER_FRAME_SPACING_NS: u64 = NANOS_PER_SEC_U64 / 30 + 1;
 
 /// How long a recorder has from its start to its `Ready` before the session
 /// ends it.

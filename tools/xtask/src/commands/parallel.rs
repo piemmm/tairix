@@ -461,14 +461,7 @@ fn run_live(
         "xtask: [{label}] {command:?} (timeout {budget:?})\n"
     ));
     let started = Instant::now();
-    let outcome = run_within(
-        runtime.children,
-        label,
-        &mut command,
-        budget,
-        |mut child| child.wait(),
-        |status| *status,
-    );
+    let outcome = run_within(runtime.children, label, &mut command, budget, |_, _| Ok(()));
     let failure = outcome.err().map(|failure| failure.message);
     runtime.say(&verdict(
         label,
@@ -503,16 +496,10 @@ fn run_relayed(
         label,
         &mut command,
         budget,
-        move |mut child| {
-            let errors = child
-                .stderr
-                .take()
-                .map(|stderr| thread::spawn(move || relay_lines(stderr, Stream::Err, relay)));
-            let relayed = child
-                .stdout
-                .take()
-                .map(|stdout| relay_lines(stdout, Stream::Out, relay));
-            let status = child.wait()?;
+        move |stdout, stderr| {
+            let errors =
+                stderr.map(|stderr| thread::spawn(move || relay_lines(stderr, Stream::Err, relay)));
+            let relayed = stdout.map(|stdout| relay_lines(stdout, Stream::Out, relay));
             let mut relayed = relayed.transpose()?.unwrap_or_default();
             if let Some(errors) = errors {
                 let errors = errors
@@ -520,9 +507,8 @@ fn run_relayed(
                     .map_err(|_| std::io::Error::other("the stderr relay panicked"))??;
                 relayed.logged.push_str(&errors.logged);
             }
-            Ok((status, relayed))
+            Ok(relayed)
         },
-        |(status, _)| *status,
     );
     let (relayed, failure) = match outcome {
         Ok((_, relayed)) => {

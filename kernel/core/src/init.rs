@@ -2203,6 +2203,7 @@ fn run_phases<A: KernelArch>(
     let BootInfo {
         cpu_count,
         memory_map,
+        system_memory,
         scheduler_config,
         arch,
         dispatcher_callback_slot,
@@ -2388,6 +2389,8 @@ fn run_phases<A: KernelArch>(
             .write()
             .set_default_limits(LimitSet::derived_from_memory(installed_memory_bytes));
     }
+    // Before any driver can be admitted, so no window grant ever predates it.
+    state.aspaces.write().set_system_memory(system_memory);
 
     // Hand the arch port a `'static` reference to the freshly
     // constructed IrqTable so its external-IRQ trap dispatcher can
@@ -3556,6 +3559,7 @@ mod tests {
             1,
             "",
             memory_map,
+            crate::sysmem::SystemMemory::undescribed(),
             SchedulerConfig::defaults_for(1),
             arch,
             log_sink,
@@ -3564,6 +3568,35 @@ mod tests {
             slot,
             crate::test_heap::leak_heap().expect("host test heap"),
         )
+    }
+
+    /// The machine's memory reaches the grant registry before any driver can
+    /// be admitted, so no window over it is ever granted.
+    #[test]
+    fn the_boot_s_memory_keeps_every_window_grant_clear_of_it() {
+        let log_sink: &'static TestSink = crate::forever(Box::new(TestSink::new()));
+        let audit_sink: &'static TestSink = crate::forever(Box::new(TestSink::new()));
+        let mut boot = bootinfo_with(log_sink, audit_sink, make_memory_map());
+        boot.system_memory =
+            crate::sysmem::SystemMemory::new(alloc::vec![0..PAGE_SIZE as u64 * 64], alloc::vec![]);
+        let (state, _process_wait) =
+            run_phases(boot, log_sink, audit_sink).expect("phases succeed");
+        let mut aspaces = state.aspaces.write();
+        assert_eq!(
+            aspaces.mint_node_grant(
+                SecProcessId(2),
+                tairix_abi::HwResource::mmio(PAGE_SIZE as u64, 0x10),
+                7
+            ),
+            Err(tairix_abi::Errno::PermissionDenied)
+        );
+        aspaces
+            .mint_node_grant(
+                SecProcessId(2),
+                tairix_abi::HwResource::mmio(0x0900_0000, 0x1000),
+                7,
+            )
+            .expect("a window clear of it");
     }
 
     #[test]

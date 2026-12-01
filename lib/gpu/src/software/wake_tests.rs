@@ -156,7 +156,7 @@ fn a_worker_is_parked_only_while_it_waits() {
     let (there, unflagged) = worker.join().expect("the worker");
     assert!(parked, "the worker never parked");
     assert!(there, "the device still there");
-    // The host's waits return at once, so the worker made many.
+    // However many waits spurious wakes cost it, each was made flagged.
     assert_eq!(unflagged, 0, "a wait made unflagged, which a poke skips");
     assert!(!wake.state.lock().parked, "not parked once it leaves");
 }

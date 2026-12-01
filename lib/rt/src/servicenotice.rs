@@ -29,7 +29,7 @@
 //! costs an unwatched service exactly one call at startup.
 
 use tairix_abi::service_control::{decode_notice_reply, NOTICE_REPLY_LEN, SERVICE_NOTICE_ENDPOINT};
-use tairix_abi::waitset::WAITSET_TIMEOUT_NONE;
+use tairix_abi::time::NO_TIMEOUT_NS;
 use tairix_abi::{Duration64, Errno, LifecycleSignal, ServiceNotice, ServiceState};
 
 /// Send one notice to the service manager and decode its answer.
@@ -172,7 +172,7 @@ impl Watchdog {
     }
 
     /// The park timeout, in nanoseconds, that reaches the next renewal —
-    /// or [`WAITSET_TIMEOUT_NONE`] when this service is unwatched, so an
+    /// or [`NO_TIMEOUT_NS`] when this service is unwatched, so an
     /// unwatched one still parks indefinitely and takes no timer.
     ///
     /// Combine with whatever other deadline the caller has by taking the
@@ -183,7 +183,7 @@ impl Watchdog {
     #[must_use]
     pub fn timeout_ns(&self, now_ns: u64) -> u64 {
         if !self.is_watched() {
-            return WAITSET_TIMEOUT_NONE;
+            return NO_TIMEOUT_NS;
         }
         self.due_ns.saturating_sub(now_ns)
     }
@@ -220,15 +220,15 @@ impl Watchdog {
 #[cfg(test)]
 mod tests {
     use super::Watchdog;
-    use tairix_abi::waitset::WAITSET_TIMEOUT_NONE;
-    use tairix_abi::Duration64;
+    use tairix_abi::time::NO_TIMEOUT_NS;
+    use tairix_abi::{Duration64, NANOS_PER_SEC_U64};
 
     #[test]
     fn an_unwatched_clock_arms_nothing() {
         let clock = Watchdog::UNWATCHED;
         assert!(!clock.is_watched());
-        assert_eq!(clock.timeout_ns(0), WAITSET_TIMEOUT_NONE);
-        assert_eq!(clock.timeout_ns(u64::MAX), WAITSET_TIMEOUT_NONE);
+        assert_eq!(clock.timeout_ns(0), NO_TIMEOUT_NS);
+        assert_eq!(clock.timeout_ns(u64::MAX), NO_TIMEOUT_NS);
         // A zero interval is the manager's "I am not watching you", so it
         // must not read as "renew immediately, forever".
         assert_eq!(Watchdog::new(Duration64::ZERO, 10), Watchdog::UNWATCHED);
@@ -238,7 +238,7 @@ mod tests {
     fn renewal_falls_due_at_half_the_interval() {
         let clock = Watchdog::new(Duration64::from_secs(30), 1_000);
         assert!(clock.is_watched());
-        assert_eq!(clock.timeout_ns(1_000), 15 * 1_000_000_000);
+        assert_eq!(clock.timeout_ns(1_000), 15 * NANOS_PER_SEC_U64);
         // Part-way through, the timeout is the remainder, never the whole
         // interval again — a park that re-armed from scratch each wake would
         // never renew.

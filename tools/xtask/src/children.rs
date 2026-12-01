@@ -20,16 +20,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::{AsRawFd as _, RawFd};
 use std::os::unix::net::UnixDatagram;
-use std::process::{Child, Command};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::DEFAULT_COMMAND_TIMEOUT;
 
-/// How long a process group is given to exit on `SIGTERM` before a budget's
-/// kill sends `SIGKILL`: short, as the step has already failed, but long
-/// enough for a well-behaved child to exit cleanly.
+/// How long a process group's leader is given to exit on `SIGTERM` before a
+/// budget's kill sends the group `SIGKILL`: short, as the step has already
+/// failed, but long enough for a well-behaved child to exit cleanly.
 const GRACE: Duration = Duration::from_secs(2);
 
 /// How long a child sent `SIGKILL` is given to be reaped. Bounded, as a
@@ -433,12 +433,173 @@ fn announce_or_die(line: RawFd) -> io::Result<()> {
 /// `SIGKILL`, which no child can block, ignore or catch.
 const KILL: i32 = libc::SIGKILL;
 
-/// Kills the process group `leader` leads: `SIGTERM`, the [`GRACE`], then
-/// `SIGKILL`.
-pub(crate) fn kill(leader: u32) {
-    send_signal_to_group(leader, libc::SIGTERM);
-    std::thread::sleep(GRACE);
-    send_signal_to_group(leader, libc::SIGKILL);
+/// A child leading a process group of its own, its exit seen on a thread of
+/// its own without reaping it: until [`Watched::reap`], its pid, and with it the
+/// group's id, stays reserved, so no signal sent the group can reach another
+/// one that took the id over.
+pub(crate) struct Watched<C> {
+    pid: u32,
+    exit: Arc<Seen>,
+    collected: Arc<Seen>,
+    may_reap: mpsc::Sender<()>,
+    reaped: mpsc::Receiver<io::Result<(ExitStatus, C)>>,
+}
+
+/// Whether one moment of a held child, its exit or the end of its output, has
+/// been seen.
+#[derive(Default)]
+struct Seen {
+    seen: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Seen {
+    fn mark(&self) {
+        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.changed.notify_all();
+    }
+
+    /// Whether the moment is seen within `wait`.
+    fn within(&self, wait: Duration) -> bool {
+        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        *self
+            .changed
+            .wait_timeout_while(seen, wait, |seen| !*seen)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+    }
+}
+
+impl<C: Send + 'static> Watched<C> {
+    /// Hold `child`: on a thread of its own, `collect` what it writes, see it
+    /// exit and tell `exited`, then reap it once [`Self::reap`] allows. Where
+    /// the thread cannot start, `child` comes back unwaited for.
+    pub(crate) fn start(
+        child: Child,
+        collect: impl FnOnce(Option<ChildStdout>, Option<ChildStderr>) -> io::Result<C> + Send + 'static,
+        exited: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, (io::Error, Child)> {
+        let pid = child.id();
+        let exit = Arc::new(Seen::default());
+        let collected = Arc::new(Seen::default());
+        let (give, take) = mpsc::channel::<Child>();
+        let (may_reap, reap_allowed) = mpsc::channel::<()>();
+        let (answer, reaped) = mpsc::channel();
+        let seen = Arc::clone(&exit);
+        let output_seen = Arc::clone(&collected);
+        let holding = std::thread::Builder::new()
+            .name(format!("xtask-hold-{pid}"))
+            .spawn(move || {
+                let Ok(mut child) = take.recv() else {
+                    return;
+                };
+                let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+                // The exit is seen while the output is still read: a member
+                // of the group holding a pipe open must not hide it.
+                let collected = std::thread::scope(|scope| {
+                    let collecting = std::thread::Builder::new()
+                        .name(format!("xtask-collect-{pid}"))
+                        .spawn_scoped(scope, || collect(stdout, stderr));
+                    let _ = exit_seen(pid);
+                    seen.mark();
+                    exited();
+                    collecting.and_then(|collecting| {
+                        collecting
+                            .join()
+                            .unwrap_or_else(|_| Err(io::Error::other("the output reader panicked")))
+                    })
+                });
+                output_seen.mark();
+                let _ = reap_allowed.recv();
+                let _ = answer.send(
+                    child
+                        .wait()
+                        .and_then(|status| collected.map(|collected| (status, collected))),
+                );
+            });
+        if let Err(err) = holding {
+            return Err((err, child));
+        }
+        give.send(child).map_err(|unsent| {
+            (
+                io::Error::other("the holding thread ended before it took the child"),
+                unsent.0,
+            )
+        })?;
+        Ok(Self {
+            pid,
+            exit,
+            collected,
+            may_reap,
+            reaped,
+        })
+    }
+
+    /// Whether the child exits within `wait`.
+    pub(crate) fn exits_within(&self, wait: Duration) -> bool {
+        self.exit.within(wait)
+    }
+
+    /// Whether everything the child's output carried is collected within
+    /// `wait`: another member of its group holding a pipe open keeps it from
+    /// ending with the child.
+    pub(crate) fn collected_within(&self, wait: Duration) -> bool {
+        self.collected.within(wait)
+    }
+
+    /// Kill the group the child leads: `SIGTERM`, then `SIGKILL` once the
+    /// child has exited or the [`GRACE`] has passed, for whatever else of the
+    /// group is left. Answers whether the child exited within the grace.
+    pub(crate) fn kill(&self) -> bool {
+        send_signal_to_group(self.pid, libc::SIGTERM);
+        let exited = self.exit.within(GRACE);
+        send_signal_to_group(self.pid, KILL);
+        exited
+    }
+
+    /// Reap the child once it has exited, waiting at most `grace` for that
+    /// where one is given: its exit status and what was collected from it, or
+    /// `None` where it is not reaped in time, as one wedged in the kernel
+    /// never is, or the holding thread ended without it.
+    pub(crate) fn reap(self, grace: Option<Duration>) -> Option<io::Result<(ExitStatus, C)>> {
+        drop(self.may_reap);
+        match grace {
+            Some(grace) => self.reaped.recv_timeout(grace).ok(),
+            None => self.reaped.recv().ok(),
+        }
+    }
+}
+
+/// Block until `pid`, a child of this process, has exited, leaving it
+/// unreaped.
+fn exit_seen(pid: u32) -> io::Result<()> {
+    let id = libc::id_t::try_from(pid).map_err(io::Error::other)?;
+    loop {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: `waitid` writes only `info`, which outlives the call; with
+        // `WNOWAIT` it leaves the child waitable, so the pid stays reserved.
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if waited == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// Kill the group `leader` leads at once, where it cannot be held: its leader
+/// is unreaped, so its id names it alone.
+pub(crate) fn kill_unheld(leader: &Child) {
+    send_signal_to_group(leader.id(), KILL);
 }
 
 /// Send `signal` to `pid`, or to the whole group it leads unless `attached`.

@@ -12,7 +12,7 @@ use crate::machine::{Machine, Template};
 use crate::storage::floppy::Floppy;
 use crate::storage::hdc::{DiskType, LowLevel};
 use crate::storage::{BlockDevice, MediaError, MemoryDisk};
-use crate::time::{Nanos, NANOS_PER_MILLISECOND, NANOS_PER_SECOND};
+use crate::time::{Nanos, NANOS_PER_MILLI, NANOS_PER_SEC_U64};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
@@ -21,7 +21,7 @@ use tairix_fat::boot::{Bpb, Kind};
 use tairix_fat::format::{self, Medium, Shape};
 use tairix_partition::mbr::Geometry;
 
-pub(crate) const SECOND: Nanos = NANOS_PER_SECOND;
+pub(crate) const SECOND: Nanos = NANOS_PER_SEC_U64;
 
 /// A 360 KiB diskette's volume.
 pub(crate) fn diskette() -> Bpb {
@@ -402,8 +402,8 @@ pub(crate) fn machine_of(
 pub(crate) const FIXED_DISK: DiskType = DiskType {
     cylinders: 64,
     heads: 2,
-    track_to_track: 3 * NANOS_PER_MILLISECOND,
-    average_seek: 85 * NANOS_PER_MILLISECOND,
+    track_to_track: 3 * NANOS_PER_MILLI,
+    average_seek: 85 * NANOS_PER_MILLI,
 };
 /// Its sectors, and where its one partition starts: the second track.
 const FIXED_SECTORS: u32 = 64 * 2 * 17;

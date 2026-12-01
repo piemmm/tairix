@@ -151,7 +151,7 @@ impl FramePacer {
     /// `park_ns` shortened to when an animation stepped only on a
     /// [`due`](Self::due) frame at `refresh` takes the step it owes `step_ns`
     /// from now — none at
-    /// [`WAITSET_TIMEOUT_NONE`](tairix_abi::WAITSET_TIMEOUT_NONE) — but never
+    /// [`NO_TIMEOUT_NS`](tairix_abi::NO_TIMEOUT_NS) — but never
     /// to before that frame, so one left overdue between frames waits for it
     /// rather than spinning the loop.
     #[must_use]

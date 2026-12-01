@@ -8,8 +8,8 @@
 
 #[cfg(itest_riscv64)]
 mod kernel {
+    use tairix_arch_api::wakeup::OneShot;
     use tairix_arch_api::BOOT_CPU;
-    use tairix_arch_riscv64::fdt::Fdt;
     use tairix_arch_riscv64::timer_hal::TimerHal;
     use tairix_arch_riscv64::{preempt, trap};
     use tairix_itest_port_kernel::Boot;
@@ -18,12 +18,11 @@ mod kernel {
     tairix_itest_port_kernel::serial_panic!();
     tairix_itest_port_kernel::entry!(main);
 
-    static PREEMPT_STORAGE: preempt::PreemptStorage<1> = preempt::PreemptStorage::new();
+    static PREEMPT_STORAGE: [OneShot; 1] = [const { OneShot::new() }; 1];
 
     fn main(boot: Boot) -> ! {
-        // SAFETY: `a1` addresses the tree the firmware keeps for the guest's
-        // life.
-        let timebase = unsafe { Fdt::from_ptr(boot.dtb as *const u8) }
+        let timebase = boot
+            .tree()
             .ok()
             .and_then(|fdt| fdt.timebase_frequency())
             .unwrap_or(0);
@@ -31,9 +30,12 @@ mod kernel {
             // SAFETY: once, on the boot hart, with its stack established and
             // the tick callback installed.
             unsafe { trap::init_traps() };
-            PREEMPT_STORAGE.register().map_err(|_| Step::Storage)?;
+            preempt::ONE_SHOTS
+                .register(&PREEMPT_STORAGE)
+                .map_err(|_| Step::Storage)?;
             // SAFETY: the trap vector and the per-hart storage are in place.
-            unsafe { preempt::init_local_preempt(BOOT_CPU, interval) };
+            unsafe { preempt::init_local_preempt(BOOT_CPU, interval) }
+                .map_err(|_| Step::Storage)?;
             Ok(())
         })
     }

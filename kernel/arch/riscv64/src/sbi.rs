@@ -28,8 +28,6 @@
 //! return a typed [`SbiRet`], so the bring-up path observes failures
 //! (fail closed) instead of a blind legacy call.
 
-use tairix_arch_api::CpuId;
-
 /// SBI legacy extension id for `set_timer`. Only the freestanding
 /// build issues the call, so the constant is gated with it.
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
@@ -116,44 +114,77 @@ impl SbiRet {
     }
 }
 
+/// A hart as the SBI and the device tree's `cpu` nodes name it, never the
+/// dense [`tairix_arch_api::CpuId`] the kernel numbers CPUs by: the
+/// two coincide only on a board that numbers its harts from zero and boots
+/// the first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HartId(u32);
+
+impl HartId {
+    /// The hart numbered `id`.
+    #[must_use]
+    pub const fn new(id: u32) -> Self {
+        Self(id)
+    }
+
+    /// The hart's number.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
 /// Compute the `(hart_mask, hart_mask_base)` pair the SBI IPI / HSM
-/// extensions take to address the single hart `hartid`.
+/// extensions take to address the single hart `hart`.
 ///
 /// The SBI v0.2 hart-mask convention selects hart `hart_mask_base + i`
-/// for every set bit `i` of `hart_mask`. Basing the mask at `hartid`
+/// for every set bit `i` of `hart_mask`. Basing the mask at the hart
 /// itself means a single set bit (`1`) addresses exactly that hart,
 /// regardless of how large the hart id is — there is no `1 << hartid`
 /// shift to overflow for a high-numbered hart.
 #[must_use]
-pub const fn hart_mask_for(hartid: CpuId) -> (usize, usize) {
-    (1, hartid as usize)
+pub const fn hart_mask_for(hart: HartId) -> (usize, usize) {
+    (1, hart.as_usize())
 }
 
 /// Fold hart ids into the fewest `(hart_mask, hart_mask_base)` windows the
 /// SBI hart-mask convention can address, so one firmware call fences up to
 /// `usize::BITS` harts instead of one.
 ///
-/// A window starts at a hart and takes each following hart that lies within
-/// `usize::BITS` above it; ascending ids pack best, and an id out of order
-/// only opens a new window, never drops a hart.
+/// A window takes each following hart while every hart it holds lies within
+/// `usize::BITS` of the lowest, rebasing at a lower one: the boot hart first,
+/// as the dense order has it, shares the call. A hart no window can take
+/// opens the next, and none is dropped.
 pub fn hart_windows<I>(harts: I) -> impl Iterator<Item = (usize, usize)>
 where
-    I: Iterator<Item = CpuId>,
+    I: Iterator<Item = HartId>,
 {
     let mut harts = harts.peekable();
     core::iter::from_fn(move || {
-        let base = harts.next()?;
-        let mut mask = 1usize;
-        while let Some(offset) = harts
-            .peek()
-            .and_then(|hart| hart.checked_sub(base))
-            .filter(|offset| *offset < usize::BITS)
-        {
-            mask |= 1 << offset;
+        let first = harts.next()?;
+        let mut window = (first.0, 1usize);
+        while let Some(wider) = harts.peek().and_then(|hart| widened(window, hart.0)) {
+            window = wider;
             harts.next();
         }
-        Some((mask, base as usize))
+        Some((window.1, window.0 as usize))
     })
+}
+
+/// The window `(base, mask)` taking `hart` too, or `None` where its harts
+/// would span more than a mask's bits.
+fn widened((base, mask): (u32, usize), hart: u32) -> Option<(u32, usize)> {
+    if let Some(offset) = hart.checked_sub(base) {
+        return (offset < usize::BITS).then(|| (base, mask | 1 << offset));
+    }
+    let shift = base - hart;
+    let highest = usize::BITS - 1 - mask.leading_zeros();
+    (highest.checked_add(shift)? < usize::BITS).then(|| (hart, mask << shift | 1))
 }
 
 /// `hart_mask_base` selecting every available hart, whatever the mask.
@@ -262,20 +293,20 @@ pub fn send_ipi(hart_mask: usize, hart_mask_base: usize) -> SbiRet {
     sbi_call2(SBI_EXT_IPI, SBI_FID_SEND_IPI, hart_mask, hart_mask_base)
 }
 
-/// Start the secondary hart `hartid` at `start_addr` via the SBI v0.2
+/// Start the secondary hart `hart` at `start_addr` via the SBI v0.2
 /// HSM extension.
 ///
 /// On success the target hart begins executing in S-mode at
-/// `start_addr` with `a0 = hartid` and `a1 = opaque` (the SBI HSM
+/// `start_addr` with `a0` its hart id and `a1 = opaque` (the SBI HSM
 /// hand-off convention). Returns the [`SbiRet`]; the caller inspects
 /// [`SbiRet::is_success`] and fails closed on error rather than assuming the hart came up.
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 #[must_use]
-pub fn hart_start(hartid: CpuId, start_addr: usize, opaque: usize) -> SbiRet {
+pub fn hart_start(hart: HartId, start_addr: usize, opaque: usize) -> SbiRet {
     sbi_call3(
         SBI_EXT_HSM,
         SBI_FID_HART_START,
-        hartid as usize,
+        hart.as_usize(),
         start_addr,
         opaque,
     )
@@ -439,21 +470,21 @@ mod tests {
 
     #[test]
     fn harts_within_one_window_share_a_call() {
-        let windows: Vec<_> = hart_windows([0u32, 1, 5, 63].into_iter()).collect();
+        let windows: Vec<_> = hart_windows([0, 1, 5, 63].into_iter().map(HartId::new)).collect();
         assert_eq!(windows, [(1 | 1 << 1 | 1 << 5 | 1 << 63, 0)]);
     }
 
     #[test]
     fn a_hart_past_the_window_opens_the_next_one_at_itself() {
         // 66 is the last hart a window based at 3 reaches; 67 is past it.
-        let windows: Vec<_> = hart_windows([3u32, 66, 67, 68, 200].into_iter()).collect();
+        let windows: Vec<_> =
+            hart_windows([3, 66, 67, 68, 200].into_iter().map(HartId::new)).collect();
         assert_eq!(windows, [(1 | 1 << 63, 3), (0b11, 67), (1, 200)]);
     }
 
-    #[test]
-    fn an_out_of_order_hart_is_never_dropped() {
-        let windows: Vec<_> = hart_windows([10u32, 2, 11].into_iter()).collect();
-        let fenced: Vec<u32> = windows
+    /// Every hart the windows fence, lowest first.
+    fn fenced(windows: &[(usize, usize)]) -> Vec<u32> {
+        let mut harts: Vec<u32> = windows
             .iter()
             .flat_map(|&(mask, base)| {
                 (0..usize::BITS)
@@ -461,7 +492,30 @@ mod tests {
                     .map(move |bit| u32::try_from(base).expect("a hart id") + bit)
             })
             .collect();
-        assert_eq!(fenced, [10, 2, 11]);
+        harts.sort_unstable();
+        harts
+    }
+
+    #[test]
+    fn an_out_of_order_hart_is_never_dropped_and_shares_its_span_s_call() {
+        let windows: Vec<_> = hart_windows([10, 2, 11].into_iter().map(HartId::new)).collect();
+        assert_eq!(windows, [(1 | 1 << 8 | 1 << 9, 2)]);
+        let boot_first: Vec<_> = hart_windows([1, 0, 2, 3].into_iter().map(HartId::new)).collect();
+        assert_eq!(
+            boot_first,
+            [(0b1111, 0)],
+            "the boot hart first shares the call"
+        );
+    }
+
+    #[test]
+    fn a_hart_no_window_can_take_opens_the_next_and_none_is_dropped() {
+        let windows: Vec<_> = hart_windows([70, 0, 6, 69].into_iter().map(HartId::new)).collect();
+        assert_eq!(windows, [(1, 70), (1 | 1 << 6, 0), (1, 69)]);
+        assert_eq!(fenced(&windows), [0, 6, 69, 70]);
+        let wide: Vec<_> = hart_windows([63, 0, 64].into_iter().map(HartId::new)).collect();
+        assert_eq!(fenced(&wide), [0, 63, 64]);
+        assert_eq!(wide.len(), 2, "0 and 63 share one; 64 is past it");
     }
 
     #[test]
@@ -499,9 +553,9 @@ mod tests {
     fn hart_mask_addresses_a_single_hart_at_its_own_base() {
         // A single set bit based at the hart id selects exactly that
         // hart, with no shift that could overflow for a high id.
-        assert_eq!(hart_mask_for(0), (1, 0));
-        assert_eq!(hart_mask_for(1), (1, 1));
-        assert_eq!(hart_mask_for(u32::MAX), (1, u32::MAX as usize));
+        assert_eq!(hart_mask_for(HartId::new(0)), (1, 0));
+        assert_eq!(hart_mask_for(HartId::new(1)), (1, 1));
+        assert_eq!(hart_mask_for(HartId::new(u32::MAX)), (1, u32::MAX as usize));
     }
 
     #[test]

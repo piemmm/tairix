@@ -20,6 +20,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use tairix_abi::blkio::{BlkMedium, BlkRotation, BlkRotationEvidence, BlkTransport};
 use tairix_abi::fs::STORAGE_CATALOG;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::Errno;
 use tairix_font::BitmapFont;
 use tairix_geometry::{Rect, Scale};
@@ -11891,7 +11892,7 @@ use crate::render::{
 };
 use tairix_controls::state::ActivityState;
 
-const SEC_NS: u64 = 1_000_000_000;
+use tairix_abi::time::NANOS_PER_SEC_U64 as SEC_NS;
 
 fn reading(done: Tally, total: Option<Tally>, preparing: bool) -> Reading {
     Reading {
@@ -14511,7 +14512,7 @@ fn read_drive(free: u64) -> Drive {
     drive.adopt(&DriveSample {
         mount: Some(record(free)),
         service: Some(service(8 << 20)),
-        at_ns: 1_000_000_000,
+        at_ns: NANOS_PER_SEC_U64,
     });
     drive
 }

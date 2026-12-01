@@ -126,6 +126,8 @@ const ROMS: u8 = 16;
 
 const INPUT_HANDLE: u8 = 1;
 const OUTPUT_HANDLE: u8 = 2;
+// A handle opened sets its own bit in the status.
+const _: () = assert!(state::INPUT == INPUT_HANDLE && state::OUTPUT == OUTPUT_HANDLE);
 
 /// The filing system's zero page.
 mod z {
@@ -395,7 +397,6 @@ fn select_tape(a: &mut Asm, model: Model) {
     a.sty(abs(cfs::GAP));
     a.rts();
     a.here("cfs_opt_field");
-    a.cpx(imm(3));
     a.bcs("cfs_opt_bad");
     a.cpy(imm(3));
     a.bcs("cfs_opt_bad");
@@ -573,8 +574,7 @@ fn cfs_save_file(a: &mut Asm) {
     a.beq("cfs_save_length");
     a.here("cfs_save_full");
     a.ldx(imm(0));
-    a.lda(imm(0));
-    a.sta(zp(z::COUNT));
+    a.stx(zp(z::COUNT));
     a.lda(imm(1));
     a.sta(zp(z::COUNT + 1));
     a.bne("cfs_save_length");
@@ -685,11 +685,8 @@ fn sequential(a: &mut Asm) {
     a.sta(abs(cfs::BGET_BLOCK));
     a.sta(abs(cfs::BGET_BLOCK + 1));
     a.jsr("cfs_bget_block");
-    a.lda(zp(os::CFS_STATUS));
-    a.ora(imm(state::INPUT));
-    a.sta(zp(os::CFS_STATUS));
     a.lda(imm(INPUT_HANDLE));
-    a.rts();
+    a.bne("cfs_opened");
     a.here("cfs_open_write_or_update");
     a.asl(Acc);
     a.bmi("cfs_open_read");
@@ -711,10 +708,13 @@ fn sequential(a: &mut Asm) {
     a.jsr("cfs_options_file");
     a.jsr("cfs_record");
     a.jsr("cfs_read_off");
-    a.lda(zp(os::CFS_STATUS));
-    a.ora(imm(state::OUTPUT));
-    a.sta(zp(os::CFS_STATUS));
     a.lda(imm(OUTPUT_HANDLE));
+    // A, the handle opened, whose bit in the status is the same.
+    a.here("cfs_opened");
+    a.pha();
+    a.ora(zp(os::CFS_STATUS));
+    a.sta(zp(os::CFS_STATUS));
+    a.pla();
     a.rts();
     cfs_bget(a);
     cfs_bget_block(a);
@@ -738,9 +738,10 @@ fn cfs_bget(a: &mut Asm) {
     a.dec(abs(BGET_LEFT + 1));
     a.here("cfs_bget_taken");
     a.dec(abs(BGET_LEFT));
+    a.clc();
+    a.here("cfs_bget_restore");
     a.ldx(zp(z::CALLER));
     a.ldy(zp(z::CALLER + 1));
-    a.clc();
     a.rts();
     a.here("cfs_bget_past_end");
     a.lda(zp(os::CFS_STATUS));
@@ -748,10 +749,8 @@ fn cfs_bget(a: &mut Asm) {
     a.ora(imm(state::EOF_WARNED));
     a.sta(zp(os::CFS_STATUS));
     a.lda(imm(0xFE));
-    a.ldx(zp(z::CALLER));
-    a.ldy(zp(z::CALLER + 1));
     a.sec();
-    a.rts();
+    a.bcs("cfs_bget_restore");
     a.here("cfs_eof_error");
     a.error(error::EOF, b"EOF");
 
@@ -766,6 +765,8 @@ fn cfs_bget(a: &mut Asm) {
     a.here("cfs_channel");
     a.error(error::CHANNEL, b"Channel");
 
+    a.here("cfs_bget_ready_more");
+    a.jsr("cfs_bget_block");
     // C set if the open file has nothing more to read; otherwise the
     // buffer holds its next byte, the next block read if need be.
     a.here("cfs_bget_ready");
@@ -775,9 +776,6 @@ fn cfs_bget(a: &mut Asm) {
     a.bpl("cfs_bget_ready_more");
     a.sec();
     a.rts();
-    a.here("cfs_bget_ready_more");
-    a.jsr("cfs_bget_block");
-    a.jmp("cfs_bget_ready");
     // Z set and C clear if the buffer has no bytes left.
     a.here("cfs_input_exhausted");
     a.clc();
@@ -856,10 +854,8 @@ fn cfs_bget_block(a: &mut Asm) {
     a.lda(imm(0));
     a.jsr("cfs_bput_flush");
     a.here("cfs_bput_done");
-    a.ldx(zp(z::CALLER));
-    a.ldy(zp(z::CALLER + 1));
     a.pla();
-    a.rts();
+    a.jmp("cfs_bget_restore");
     a.here("cfs_bput_channel");
     a.pla();
     a.jmp("cfs_channel");
@@ -870,11 +866,10 @@ fn cfs_bget_block(a: &mut Asm) {
 fn cfs_bput_flush(a: &mut Asm) {
     a.here("cfs_bput_flush");
     a.sta(abs(cfs::BPUT_HEADER + header::FLAG));
+    a.ldx(imm(0));
     a.lda(abs(cfs::BPUT_OFFSET));
     a.sta(abs(cfs::BPUT_HEADER + header::LENGTH));
     a.sta(zp(z::COUNT));
-    a.ldx(imm(0));
-    a.ora(imm(0));
     a.bne("cfs_bput_flush_length");
     a.lda(abs(cfs::BPUT_HEADER + header::FLAG));
     a.bmi("cfs_bput_flush_length");
@@ -1131,7 +1126,6 @@ fn cfs_read_header(a: &mut Asm) {
     a.here("cfs_read_header_name");
     a.jsr("cfs_byte_crc");
     a.sta(abs(cfs::HEADER).y());
-    a.ora(imm(0));
     a.beq("cfs_read_header_named");
     a.iny();
     a.cpy(imm(header::NAME_LENGTH + 1));
@@ -1273,9 +1267,8 @@ fn cfs_write_block(a: &mut Asm, model: Model) {
     a.here("cfs_write_block");
     match model {
         Model::ModelB => {
-            a.lda(imm(WRITING));
-            a.ora(zp(fs::BAUD));
-            a.sta(abs(sheila::ACIA_CONTROL));
+            a.ldx(imm(WRITING));
+            a.jsr("cassette_speed");
         }
         Model::Electron => {
             ula_cassette(a, WRITING_BITS);
@@ -1289,7 +1282,6 @@ fn cfs_write_block(a: &mut Asm, model: Model) {
     a.here("cfs_write_name");
     a.lda(abs(cfs::BPUT_HEADER).y());
     a.jsr("cfs_write_crc");
-    a.lda(abs(cfs::BPUT_HEADER).y());
     a.beq("cfs_write_fields_start");
     a.iny();
     a.bne("cfs_write_name");
@@ -1318,10 +1310,9 @@ fn cfs_write_block(a: &mut Asm, model: Model) {
     a.jsr("cfs_address_from_pointer");
     a.jsr("cfs_write_crc_bytes");
     a.here("cfs_write_end");
-    for _ in 0..2 {
-        a.lda(zp(z::LAST));
-        a.jsr("cfs_write_byte");
-    }
+    a.lda(zp(z::LAST));
+    a.jsr("cfs_write_byte");
+    a.jsr("cfs_write_byte");
     if model == Model::ModelB {
         a.lda(imm(control::MASTER_RESET));
         a.sta(abs(sheila::ACIA_CONTROL));
@@ -1338,9 +1329,7 @@ fn cfs_write_block(a: &mut Asm, model: Model) {
 
     // A to the tape and into the CRC. Y is kept.
     a.here("cfs_write_crc");
-    a.pha();
     a.jsr("cfs_crc_add");
-    a.pla();
     // A to the tape once the 6850 or the ULA can take it. Y is kept.
     a.here("cfs_write_byte");
     a.sta(zp(z::LAST));
@@ -1370,22 +1359,24 @@ fn cfs_write_block(a: &mut Asm, model: Model) {
 /// it.
 fn cfs_crc_add(a: &mut Asm) {
     a.here("cfs_crc_add");
+    a.pha();
     a.eor(zp(z::CRC_HIGH));
-    a.sta(zp(z::CRC_HIGH));
     a.ldx(imm(8));
     a.here("cfs_crc_bit");
     a.asl(zp(z::CRC_LOW));
-    a.rol(zp(z::CRC_HIGH));
+    a.rol(Acc);
     a.bcc("cfs_crc_shifted");
-    a.lda(zp(z::CRC_HIGH));
     a.eor(imm(0x10));
-    a.sta(zp(z::CRC_HIGH));
+    a.pha();
     a.lda(zp(z::CRC_LOW));
     a.eor(imm(0x21));
     a.sta(zp(z::CRC_LOW));
+    a.pla();
     a.here("cfs_crc_shifted");
     a.dex();
     a.bne("cfs_crc_bit");
+    a.sta(zp(z::CRC_HIGH));
+    a.pla();
     a.rts();
 
     a.later(|a| {
@@ -1400,10 +1391,7 @@ fn cfs_crc_add(a: &mut Asm) {
     a.later(|a| {
         a.here("cfs_byte_crc");
         a.jsr("cfs_byte");
-        a.pha();
-        a.jsr("cfs_crc_add");
-        a.pla();
-        a.rts();
+        a.jmp("cfs_crc_add");
     });
 }
 
@@ -1418,9 +1406,10 @@ fn devices(a: &mut Asm, model: Model) {
     a.bmi("cfs_escape");
     match model {
         Model::ModelB => {
+            const _: () = assert!(status::RDRF == 1);
             a.lda(abs(sheila::ACIA_CONTROL));
-            a.and(imm(status::RDRF));
-            a.beq("cassette_byte");
+            a.lsr(Acc);
+            a.bcc("cassette_byte");
             a.lda(abs(sheila::ACIA_DATA));
         }
         Model::Electron => {
@@ -1456,10 +1445,6 @@ fn devices(a: &mut Asm, model: Model) {
     a.here("rfs_byte_next_rom");
     a.jsr("rfs_next_rom");
     a.jmp("rfs_byte_again");
-    // The ROM after this one that has data.
-    a.here("rfs_next_rom");
-    a.inc(zp(os::RFS_ROM));
-    a.jmp("rfs_start_rom");
     a.here("rfs_exhausted");
     a.lda(zp(os::CFS_STATUS));
     a.and(imm(state::CATALOGUE));
@@ -1468,6 +1453,10 @@ fn devices(a: &mut Asm, model: Model) {
     a.here("file_not_found");
     a.error(error::NOT_FOUND, b"File not found");
 
+    // The ROM after this one that has data.
+    a.here("rfs_next_rom");
+    a.inc(zp(os::RFS_ROM));
+    a.fall_into("rfs_start_rom");
     // From the ROM &F5 counts to, the first that answers service call 13,
     // and so has data.
     a.here("rfs_start_rom");
@@ -1514,6 +1503,8 @@ fn cassette_take(a: &mut Asm, model: Model) {
             a.sta(abs(sheila::ACIA_CONTROL));
             a.lda(imm(ULA_CASSETTE));
             a.sta(abs(sheila::SERIAL_ULA));
+            // X's direction and the speed into the 6850's control.
+            a.here("cassette_speed");
             a.txa();
             a.ora(zp(fs::BAUD));
             a.sta(abs(sheila::ACIA_CONTROL));
@@ -1666,8 +1657,7 @@ fn osrdrm(a: &mut Asm, model: Model) {
     a.txs();
     a.cli();
     a.jsr("error_text");
-    a.jsr("osnewl");
-    a.jsr("osnewl");
+    a.jsr("osnewl_twice");
     a.here("boot_restore");
     a.lda(imm(0));
     a.sta(abs(var::CFS_OR_RFS));

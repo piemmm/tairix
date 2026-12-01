@@ -70,7 +70,7 @@ mod hw {
     /// a retry-until-it-works loop), after which the draw fails closed.
     const RNDR_RETRIES: u32 = 64;
 
-    /// `true` if `ID_AA64ISAR0_EL1.RNDR` (bits [63:60]) reports `FEAT_RNG`.
+    /// `true` if `ID_AA64ISAR0_EL1.RNDR` (bits 63:60) reports `FEAT_RNG`.
     fn feat_rng() -> bool {
         let isar0: u64;
         // SAFETY: `ID_AA64ISAR0_EL1` is an EL1-readable, side-effect-free

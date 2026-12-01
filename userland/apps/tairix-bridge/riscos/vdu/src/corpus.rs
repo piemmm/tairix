@@ -3,7 +3,10 @@
 //! what each left — the readings it took and the screen memory it drew —
 //! which the replay holds the drivers to.
 //!
-//! A case opens `case NAME`; its numbered lines follow, from 10 to 8999.
+//! A case opens `case NAME`; its numbered lines follow, from 10 to 8999,
+//! and a case that reads the machine itself, through what the replay's
+//! drivers do not give, ends `reference REASON`: it is recorded, and a test
+//! of its own holds the drivers to its answers, but it is never replayed.
 //! [`program`] frames them: it defines every character from 32 to 255 as
 //! `lib/vdu`'s first-party font draws it, so no RISC OS glyph is drawn, then
 //! runs the case, then records. The frame gives a case `PROCmode(n)` and
@@ -27,7 +30,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use tairix_riscos_kernel::corpus::{answers_head, hex_bytes, listings};
+use tairix_riscos_kernel::corpus::{answers_head, hex_bytes, listings, Trailer};
 use tairix_riscos_kernel::os::len32;
 
 /// The case's lines: the first and last numbers a case may use.
@@ -45,24 +48,43 @@ pub struct Case {
     pub name: String,
     /// Its numbered lines, a newline ending each.
     pub text: String,
+    /// Whether it reads the machine itself, so it is never replayed.
+    pub reference: bool,
 }
 
 /// The cases `corpus` holds.
 ///
+/// Reference cases come last: a case finds what the one before it left, and
+/// the replay, never running a reference case, would run the next without it.
+///
 /// # Errors
 ///
 /// The line of the corpus that is neither a case's name nor one of its
-/// lines, and why.
+/// lines, and why; or the first case a reference case is followed by.
 pub fn cases(corpus: &str) -> Result<Vec<Case>, String> {
-    Ok(
-        listings::<()>(corpus, "case", FIRST_LINE..=LAST_LINE, None)?
-            .into_iter()
-            .map(|listing| Case {
-                name: listing.name,
-                text: listing.text,
-            })
-            .collect(),
-    )
+    let reference = Trailer {
+        keyword: "reference",
+        what: "a reference case's reason",
+        read: &|reason: &str| (!reason.is_empty()).then_some(()),
+    };
+    let cases: Vec<Case> = listings(corpus, "case", FIRST_LINE..=LAST_LINE, Some(&reference))?
+        .into_iter()
+        .map(|listing| Case {
+            reference: !listing.trailers.is_empty(),
+            name: listing.name,
+            text: listing.text,
+        })
+        .collect();
+    if let Some(after) = cases
+        .windows(2)
+        .find(|pair| pair[0].reference && !pair[1].reference)
+    {
+        return Err(format!(
+            "case {}: follows reference case {}, which the replay does not run",
+            after[1].name, after[0].name
+        ));
+    }
+    Ok(cases)
 }
 
 /// The HostFS name case `index`'s program is staged under.

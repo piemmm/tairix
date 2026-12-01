@@ -178,18 +178,18 @@ pub(crate) fn timer(deadline_us: Option<u64>, now_us: u64) -> Timer {
     match deadline_us {
         Some(at) if at <= now_us => Timer::Due,
         Some(at) => Timer::Wait((at - now_us).saturating_mul(1_000)),
-        None => Timer::Wait(tairix_abi::waitset::WAITSET_TIMEOUT_NONE),
+        None => Timer::Wait(tairix_abi::time::NO_TIMEOUT_NS),
     }
 }
 
 #[cfg(test)]
 mod timer_tests {
     use super::{timer, Timer};
-    use tairix_abi::waitset::WAITSET_TIMEOUT_NONE;
+    use tairix_abi::time::NO_TIMEOUT_NS;
 
     #[test]
     fn a_deadline_comes_at_its_instant_and_is_waited_for_until_then() {
-        assert_eq!(timer(None, 5), Timer::Wait(WAITSET_TIMEOUT_NONE));
+        assert_eq!(timer(None, 5), Timer::Wait(NO_TIMEOUT_NS));
         assert_eq!(timer(Some(5), 5), Timer::Due);
         assert_eq!(timer(Some(4), 5), Timer::Due, "a deadline passed");
         assert_eq!(timer(Some(1_005), 5), Timer::Wait(1_000_000));

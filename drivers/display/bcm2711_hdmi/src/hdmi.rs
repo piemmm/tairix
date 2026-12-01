@@ -6,7 +6,7 @@ use tairix_abi::driver::clock;
 use tairix_abi::driver::display::{Polarity, Scan, Timing};
 use tairix_abi::driver::encoder::{Connector, Encoder, Phase, PipeLimits};
 use tairix_abi::driver::mmio::RegisterBlock;
-use tairix_abi::{Delay, DriverError, Errno, CALL_DEADLINE_NONE};
+use tairix_abi::{Delay, DriverError, Errno, NO_TIMEOUT_NS};
 use tairix_audiochan::cyclic::DmaPort;
 use tairix_drvrt::Recorder;
 use tairix_edid::{
@@ -298,7 +298,7 @@ where
         let floor = HSM_MIN_HZ.max(running_hz);
         floored(hsm.floor(floor))?;
         for line in &mut hotplug {
-            line.post_wait(CALL_DEADLINE_NONE)
+            line.post_wait(NO_TIMEOUT_NS)
                 .map_err(DriverError::from_errno)?;
         }
         let running = regs.hd.read32(variant.vid_ctl)? & hd::VID_CTL_ENABLE != 0;
@@ -742,7 +742,7 @@ where
                 continue;
             }
             fired = true;
-            line.post_wait(CALL_DEADLINE_NONE)
+            line.post_wait(NO_TIMEOUT_NS)
                 .map_err(DriverError::from_errno)?;
         }
         if !fired {

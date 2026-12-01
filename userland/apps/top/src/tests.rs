@@ -29,7 +29,7 @@ struct FakeService {
     records: RefCell<Vec<ProcessRecord>>,
     deny_global: bool,
     /// Monotonic "now" served to `UPTIME`; `None` fails the query.
-    uptime_ns: RefCell<Option<u64>>,
+    since_boot: RefCell<Option<Duration64>>,
     load: Option<LoadAverage>,
     memory: Option<KernelMemoryStats>,
     deny_memory: bool,
@@ -48,7 +48,7 @@ impl FakeService {
             records: RefCell::new(records),
             interrupt: core::cell::Cell::new(false),
             deny_global: false,
-            uptime_ns: RefCell::new(Some(1_000_000_000)),
+            since_boot: RefCell::new(Some(Duration64::from_secs(1))),
             load: None,
             memory: None,
             deny_memory: false,
@@ -60,7 +60,7 @@ impl FakeService {
     /// Advance the served monotonic clock and replace the record set, as a
     /// live system would between two refreshes.
     fn tick(&self, now_ns: u64, records: Vec<ProcessRecord>) {
-        *self.uptime_ns.borrow_mut() = Some(now_ns);
+        *self.since_boot.borrow_mut() = Some(Duration64::from_nanos(now_ns));
         *self.records.borrow_mut() = records;
     }
 
@@ -78,11 +78,11 @@ impl Transport for FakeService {
             return Err(Errno::PermissionDenied);
         }
         if header.query == SysinfoQueryId::UPTIME {
-            let Some(ns) = *self.uptime_ns.borrow() else {
+            let Some(since_boot) = *self.since_boot.borrow() else {
                 return Err(Errno::NotFound);
             };
             let uptime = Uptime {
-                since_boot: Duration64::from_nanos(ns),
+                since_boot,
                 ..Uptime::default()
             };
             return Ok(uptime.to_le_bytes().to_vec());
@@ -478,8 +478,13 @@ fn wcpu_smooths_across_refreshes_and_decays_when_idle() {
     // One busy interval: 100% of the 1s window. WCPU averages the previous
     // smoothed value (0) with the new sample (1000 tenths).
     service.tick(
-        2_000_000_000,
-        vec![record_with(1, b"burst", 1_000_000_000, 0)],
+        2 * tairix_abi::time::NANOS_PER_SEC_U64,
+        vec![record_with(
+            1,
+            b"burst",
+            tairix_abi::time::NANOS_PER_SEC_U64,
+            0,
+        )],
     );
     model.refresh(&service).expect("second sample");
     assert_eq!(model.rows()[0].pct_cpu_tenths, 1000);
@@ -488,8 +493,13 @@ fn wcpu_smooths_across_refreshes_and_decays_when_idle() {
     // An idle interval: %CPU drops straight to zero, WCPU only halves —
     // the weighted column decays instead of whipsawing.
     service.tick(
-        3_000_000_000,
-        vec![record_with(1, b"burst", 1_000_000_000, 0)],
+        3 * tairix_abi::time::NANOS_PER_SEC_U64,
+        vec![record_with(
+            1,
+            b"burst",
+            tairix_abi::time::NANOS_PER_SEC_U64,
+            0,
+        )],
     );
     model.refresh(&service).expect("third sample");
     assert_eq!(model.rows()[0].pct_cpu_tenths, 0);
@@ -520,12 +530,29 @@ fn a_reused_pid_with_a_new_proc_id_starts_its_statistics_afresh() {
 }
 
 #[test]
+fn an_uptime_past_the_nanosecond_count_is_absent_rather_than_wrapped() {
+    let service = FakeService::new(records(1));
+    let mut model = Model::new(Scope::Own);
+    let longest = Duration64::new(18_446_744_073, 709_551_615).expect("canonical");
+    *service.since_boot.borrow_mut() = Some(longest);
+    model.refresh(&service).expect("ok");
+    assert_eq!(model.summary().uptime_ns, Some(u64::MAX));
+    let past = Duration64::new(18_446_744_073, 999_999_999).expect("canonical");
+    *service.since_boot.borrow_mut() = Some(past);
+    model.refresh(&service).expect("ok");
+    assert_eq!(model.summary().uptime_ns, None);
+}
+
+#[test]
 fn summary_records_uptime_and_the_denied_memory_query() {
     let mut service = FakeService::new(records(1));
     service.deny_memory = true;
     let mut model = Model::new(Scope::Own);
     model.refresh(&service).expect("ok");
-    assert_eq!(model.summary().uptime_ns, Some(1_000_000_000));
+    assert_eq!(
+        model.summary().uptime_ns,
+        Some(tairix_abi::time::NANOS_PER_SEC_U64)
+    );
     assert!(model.summary().memory.is_none());
     assert!(model.summary().memory_denied);
     assert!(model.summary().load.is_none());

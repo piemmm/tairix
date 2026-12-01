@@ -4,7 +4,7 @@ use crate::asm::{Reg16, Reg8};
 use crate::chips::keyboard::Scan;
 use crate::cpu::{flag, Bus};
 use crate::machine::{Machine, Template};
-use crate::time::NANOS_PER_SECOND;
+use crate::time::NANOS_PER_SEC_U64;
 use alloc::vec;
 
 fn xt() -> Machine {
@@ -124,7 +124,7 @@ fn ctrl_alt_del_restarts_the_machine_keeping_its_memory() {
     chord(&mut m, &[0x1D, 0x38], &[0x53]);
     start(&mut m, |asm| wait_ticks(asm, 4), |_| {});
     let now = m.now();
-    run_until(&mut m, now + 3 * NANOS_PER_SECOND);
+    run_until(&mut m, now + 3 * NANOS_PER_SEC_U64);
     assert!(stopped_at(&m, 0, 0x7C00..0x7E00), "booted again");
     let kept: [u8; 4] =
         core::array::from_fn(|i| m.board().peek(0x9000 + u32::try_from(i).unwrap()));
@@ -177,15 +177,15 @@ fn keys_pressed_into_a_full_buffer_never_nest_the_handler() {
     for _ in 0..20 {
         for down in [true, false] {
             let now = m.now();
-            run_until(&mut m, now + NANOS_PER_SECOND / 50);
+            run_until(&mut m, now + NANOS_PER_SEC_U64 / 50);
             m.board_mut().key(Scan::plain(0x30), down);
         }
     }
     let begun = m.now();
     while !stopped_at(&m, 0, end.clone()) {
-        assert!(m.now() - begun < 5 * NANOS_PER_SECOND, "the program ended");
+        assert!(m.now() - begun < 5 * NANOS_PER_SEC_U64, "the program ended");
         let now = m.now();
-        run_until(&mut m, now + NANOS_PER_SECOND / 20);
+        run_until(&mut m, now + NANOS_PER_SEC_U64 / 20);
     }
     let reach = stack_reach(&m, 0xEE);
     assert!(reach < 0x80, "one handler at a time: {reach} bytes deep");
@@ -228,17 +228,17 @@ fn a_pause_ended_returns_whatever_its_stack_held() {
     let in_program = |m: &Machine| m.cpu().regs().sreg(crate::cpu::Seg::Cs) == 0;
     chord(&mut m, &[0x1D], &[0x45]);
     let now = m.now();
-    run_until(&mut m, now + NANOS_PER_SECOND / 2);
+    run_until(&mut m, now + NANOS_PER_SEC_U64 / 2);
     assert!(!in_program(&m), "paused");
     chord(&mut m, &[], &[0x1E]);
     let resumed = m.now();
     while !in_program(&m) {
         assert!(
-            m.now() - resumed < 2 * NANOS_PER_SECOND,
+            m.now() - resumed < 2 * NANOS_PER_SEC_U64,
             "the program went on once the pause ended"
         );
         let now = m.now();
-        run_until(&mut m, now + NANOS_PER_SECOND / 20);
+        run_until(&mut m, now + NANOS_PER_SEC_U64 / 20);
     }
 }
 
@@ -251,8 +251,8 @@ fn a_key_pressed_while_the_board_leads_the_cpu_is_taken() {
     let end = start(&mut m, |asm| wait_ticks(asm, 1), |_| {});
     chord(&mut m, &[], &[0x1E]);
     let begun = m.now();
-    run_until(&mut m, begun + NANOS_PER_SECOND);
-    assert!(m.now() >= begun + NANOS_PER_SECOND, "time went on");
+    run_until(&mut m, begun + NANOS_PER_SEC_U64);
+    assert!(m.now() >= begun + NANOS_PER_SEC_U64, "time went on");
     assert!(stopped_at(&m, 0, end), "the program ran to its end");
     assert_eq!(read_key(&mut m), 0x1E61);
 }

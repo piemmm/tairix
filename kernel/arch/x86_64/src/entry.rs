@@ -1,4 +1,4 @@
-//! `extern "C" fn tairix_arch_x86_64_main` — the Rust side of the boot
+//! `unsafe extern "C" fn tairix_arch_x86_64_main` — the Rust side of the boot
 //! trampoline.
 //!
 //! The 32-bit assembly in `boot.s` finishes by `call`ing this symbol with
@@ -10,8 +10,8 @@
 //!
 //! This function validates the magic, records which protocol delivered
 //! the boot info (`crate::bootinfo`), and then transfers control to a
-//! binary-supplied `extern "C" fn kernel_main() -> !`. Every test binary
-//! defines that symbol exactly once.
+//! binary-supplied `unsafe extern "C" fn kernel_main(boot_info) -> !`. Every
+//! test binary defines that symbol exactly once.
 
 use crate::panic::refuse;
 use crate::{bootinfo, pic, pio, pvh, MULTIBOOT2_BOOTLOADER_MAGIC};
@@ -61,11 +61,12 @@ extern "C" {
 ///
 /// # Safety
 ///
-/// Implicitly safe to call from the asm trampoline because the
-/// invariants in `boot.s` are upheld. Calling from anywhere else is a
-/// kernel bug.
+/// Called once, by `boot.s` on the boot CPU with its invariants holding
+/// (interrupts disabled, `AC` clear, on its identity window), with the
+/// loader's magic and `boot_info` as it received them and `boot_tables` the
+/// reservation `linker.ld` sizes for the boot descriptor tables.
 #[no_mangle]
-pub extern "C" fn tairix_arch_x86_64_main(
+pub unsafe extern "C" fn tairix_arch_x86_64_main(
     magic: u64,
     boot_info: u64,
     boot_tables: *mut crate::percpu::BootTables,
@@ -110,8 +111,8 @@ pub extern "C" fn tairix_arch_x86_64_main(
     if let Err(reason) = unsafe { crate::paging::enter_kernel_root(&uncapped) } {
         refuse(reason);
     }
-    // SAFETY: `kernel_main` is provided by the linked test binary and is
-    // documented as `-> !` (see `extern` block above). Calling it once
-    // with the verbatim boot-info pointer is the entire contract.
+    // SAFETY: the binary's `kernel_main` is called once, here, on the boot
+    // CPU with interrupts still disabled, with the verbatim boot-info
+    // address: the contract it states.
     unsafe { kernel_main(boot_info) }
 }

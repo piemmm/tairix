@@ -13,9 +13,10 @@ pub(crate) use tairix_kernel::aarch64::boot::install_heap_irq_control;
 use tairix_kernel::aarch64::spawn_producer::AARCH64_PROCESS_SPAWN;
 use tairix_kernel::cpu_topology::order_cpus;
 use tairix_kernel::dispatch_core::install_production_callbacks;
+use tairix_kernel::fdt_system_memory;
 use tairix_kernel_core::{ArchImageBuilder, ConsoleDevice};
 
-use crate::Step;
+use crate::{Board, Step};
 
 /// The production arch handle on this board.
 pub type PortArch = Aarch64BinArch;
@@ -26,9 +27,9 @@ pub(crate) const PROCESS_SPAWN: &(dyn ArchImageBuilder + 'static) = &AARCH64_PRO
 pub(crate) type Entry = &'static [u8];
 
 /// The board from its embedded `tree`, with the production callbacks
-/// installed, as the arch handle over the CPUs the tree declares and their
-/// count. The GIC itself comes up with the interrupt dispatch.
-pub(crate) fn bring_up(tree: Entry) -> Result<(PortArch, u32), Step> {
+/// installed, as the arch handle over the CPUs the tree declares. The GIC
+/// itself comes up with the interrupt dispatch.
+pub(crate) fn bring_up(tree: Entry) -> Result<Board, Step> {
     let fdt = Fdt::new(tree).map_err(|_| Step::Tree)?;
     if let Some(seed) = fdt.chosen_rng_seed() {
         tairix_kernel_core::random::capture_boot_entropy_seed(seed);
@@ -52,7 +53,11 @@ pub(crate) fn bring_up(tree: Entry) -> Result<(PortArch, u32), Step> {
     let count = arch.cpu_count();
 
     install_production_callbacks().map_err(|_| Step::Callbacks)?;
-    Ok((Aarch64BinArch::new(arch), count))
+    Ok(Board {
+        arch: Aarch64BinArch::new(arch),
+        cpus: count,
+        memory: fdt_system_memory(&fdt, Vec::new()),
+    })
 }
 
 /// `-kernel` hands an ELF no tree, so the board's is the one the vertical's

@@ -23,10 +23,10 @@
 //! # Contract with test binaries
 //!
 //! A binary that links this crate provides a single
-//! `#[no_mangle] extern "C" fn kernel_main() -> !` function. The boot
-//! stub calls into `tairix_arch_x86_64_main` (this crate's `extern "C"`
-//! entry), which validates the multiboot magic, brings the platform up
-//! to a sane minimum, then transfers to `kernel_main`. If `kernel_main`
+//! `#[no_mangle] unsafe extern "C" fn kernel_main(boot_info: u64) -> !`
+//! function. The boot stub calls into `tairix_arch_x86_64_main` (this
+//! crate's `extern "C"` entry), which validates the multiboot magic, brings
+//! the platform up to a sane minimum, then transfers to `kernel_main`. If `kernel_main`
 //! ever returns the arch port halts the CPU.
 //!
 //! # Why no Rust crate dependencies on `kernel/core` here?
@@ -270,11 +270,6 @@ pub mod paging;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod panic;
 
-/// x86_64 machine-takeover mechanism (`plans/NEW-SUPERVISOR.md` §9): the Arch
-/// HAL [`tairix_arch_api::MachineTakeover`] body driving the pre-boot
-/// Supervisor's one-way whole-RAM `memtest`. Freestanding
-/// only — it is all control-register/assembly and destroys the machine, so it
-/// is proven by the memtest-takeover QEMU vertical, never a host test.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod takeover;
 

@@ -129,6 +129,7 @@ mod tests {
     extern crate std;
 
     use super::{fold, power, LoadTracker, DECAY, ONE, PERIOD_NS};
+    use tairix_abi::time::NANOS_PER_SEC_U64;
 
     #[test]
     fn each_factor_is_its_window_s_decay_rounded() {
@@ -210,7 +211,7 @@ mod tests {
     fn an_idle_system_decays_to_nothing() {
         let tracker = LoadTracker::new();
         assert!(tracker.observe(PERIOD_NS, 8)[0] > 0);
-        assert_eq!(tracker.observe(3 * 3600 * 1_000_000_000, 0), [0, 0, 0]);
+        assert_eq!(tracker.observe(3 * 3600 * NANOS_PER_SEC_U64, 0), [0, 0, 0]);
     }
 
     /// Two observers that claim consecutive spans each fold theirs in: a

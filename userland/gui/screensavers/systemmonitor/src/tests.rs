@@ -7,9 +7,10 @@ extern crate std;
 use tairix_abi::bounded_text::BoundedText;
 use tairix_abi::saver_ipc::Start;
 use tairix_abi::switchboard_ipc::{MachineInterface, MachineInterfaceName, MachineNetwork};
+use tairix_abi::time::NANOS_PER_SEC_U64 as SEC;
 use tairix_geometry::Rect;
 use tairix_raster::{Color, Surface};
-use tairix_saver::testing::{self, Screen, SEC};
+use tairix_saver::testing::{self, Screen};
 use tairix_saver::{NextFrame, Scene, WallReading};
 use tairix_theme::Theme;
 

@@ -68,14 +68,14 @@
 use alloc::vec::Vec;
 use core::hash::{BuildHasher, Hash, Hasher};
 
-use tairix_abi::time::{Duration64, NANOS_PER_SEC};
+use tairix_abi::time::Duration64;
 use tairix_collections::{HashMap, IndexedHeap};
 use tairix_hash::{BuildFastHash, BuildSipHash13, HashSeed};
 use tairix_inline::{IntrusiveList, Link, LinkStore};
 
 use crate::addr::IpAddr;
 use crate::dns::{Name, RecordType};
-use crate::timeutil::{nanos, NEVER};
+use crate::timeutil::{nanos, NEVER, ONE_SEC_NANOS};
 
 use super::{
     QuestionId, RData, Record, MAX_RECORDS, MAX_RECORDS_PER_KEY, MAX_RECORDS_PER_SOURCE,
@@ -913,10 +913,7 @@ impl RecordCache {
         let Some(Some(slot)) = self.slots.get_mut(index) else {
             return;
         };
-        slot.times.expires = slot
-            .times
-            .expires
-            .min(now_ns.saturating_add(u128::from(NANOS_PER_SEC)));
+        slot.times.expires = slot.times.expires.min(now_ns.saturating_add(ONE_SEC_NANOS));
         slot.times.refresh_at = NEVER;
         let key = slot.key;
         self.deadlines.set(index, slot.times.next());
@@ -940,7 +937,6 @@ impl RecordCache {
     /// several records at one name arrives as several messages, and the
     /// second's grace is what keeps the first from flushing the rest.
     fn flush_others(&mut self, now_ns: u128, key: RecordKey, record: &Record) {
-        let one_second = u128::from(NANOS_PER_SEC);
         let mut next = self
             .flushable
             .get(&key)
@@ -952,7 +948,7 @@ impl RecordCache {
                 break;
             };
             // Everything nearer the front arrived later still.
-            if now_ns.saturating_sub(slot.received) < one_second {
+            if now_ns.saturating_sub(slot.received) < ONE_SEC_NANOS {
                 break;
             }
             next = slot.flush_link.prev();
@@ -1471,7 +1467,7 @@ fn offered(expires: u128, ttl: u32, now_ns: u128) -> bool {
 
 /// When a record received at `now_ns` with `ttl` seconds expires.
 pub(super) fn expires_at(now_ns: u128, ttl: u32) -> u128 {
-    now_ns.saturating_add(u128::from(ttl) * u128::from(NANOS_PER_SEC))
+    now_ns.saturating_add(u128::from(ttl) * ONE_SEC_NANOS)
 }
 
 /// The instant a watched record's `stage`-th re-query is due, or [`NEVER`]

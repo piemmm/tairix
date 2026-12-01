@@ -32,7 +32,7 @@
 
 #[cfg(freestanding)]
 mod program {
-    use tairix_abi::{WaitSetOp, WaitSourceKind, WAITSET_TIMEOUT_NONE};
+    use tairix_abi::{WaitSetOp, WaitSourceKind, NO_TIMEOUT_NS};
     use tairix_log::{Event, EventId, Field, FieldValue, Level};
     use tairix_rt::servicenotice::Watchdog;
     use tairix_rt::LogSink;
@@ -111,7 +111,7 @@ mod program {
             // Nothing can make the member ready, so this never returns. The
             // loop is here only so a spurious wake cannot turn the wedge
             // back into a running service and silently pass the run.
-            let _ = tairix_rt::waitset_wait(set, WAITSET_TIMEOUT_NONE, &mut token);
+            let _ = tairix_rt::waitset_wait(set, NO_TIMEOUT_NS, &mut token);
         }
     }
 

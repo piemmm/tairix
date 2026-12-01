@@ -44,6 +44,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use super::source_lex::{lex, Lex, Lexed, Syntax};
 use super::source_tree;
 use crate::children::Children;
 
@@ -56,85 +57,6 @@ const SELF_FILE: &str = "charter_cite.rs";
 /// The banner every in-tree generator stamps onto what it emits.
 const GENERATED: &str = "GENERATED FILE";
 
-/// The comment and literal spelling of a scanned file type.
-///
-/// One variant per spelling rather than per extension: the CI shell scripts
-/// and the workflow YAML share a comment and string grammar, so they share a
-/// scan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Syntax {
-    /// `//`, nesting `/* … */`, `"…"` and `r#"…"#` strings, `'c'` chars.
-    Rust,
-    /// The LLVM integrated assembler: `//` and `/* … */` whatever the target,
-    /// plus `#` where a target spells its comment that way.
-    Asm,
-    /// `#` to the end of the line, `'…'`/`"…"` and their triple-quoted forms.
-    Toml,
-    /// `#` at the start of a word, `'…'`/`"…"` scalars. Shell and YAML.
-    Script,
-}
-
-impl Syntax {
-    /// The syntax a file named `name` is scanned with, or `None` to skip it.
-    fn of(name: &str) -> Option<Self> {
-        let (_, ext) = name.rsplit_once('.')?;
-        match ext {
-            "rs" => Some(Self::Rust),
-            "s" => Some(Self::Asm),
-            "toml" => Some(Self::Toml),
-            "sh" | "yml" | "yaml" => Some(Self::Script),
-            _ => None,
-        }
-    }
-
-    /// Whether `//` opens a comment and `/* … */` a block.
-    fn slash_comments(self) -> bool {
-        matches!(self, Self::Rust | Self::Asm)
-    }
-
-    /// Whether a `#` with these neighbours opens a comment.
-    ///
-    /// TOML spells one with `#` outside a string unconditionally. Shell and
-    /// YAML need it at the start of a word, so `${#list[@]}` and `"$#"` stay
-    /// code. The assembler needs whitespace after it, which is what tells a
-    /// comment marker from the AArch64 immediate prefix that binds to its
-    /// value with none.
-    fn hash_comment(self, prev: Option<char>, next: Option<char>) -> bool {
-        match self {
-            Self::Rust => false,
-            Self::Toml => true,
-            Self::Script => prev.is_none_or(char::is_whitespace),
-            Self::Asm => next.is_none_or(char::is_whitespace),
-        }
-    }
-
-    /// Whether `quote` opens a string rather than a character constant.
-    ///
-    /// Rust and the assembler spell a character constant with single quotes,
-    /// so only the double quote opens a string there; TOML, shell, and YAML
-    /// take both.
-    fn opens_string(self, quote: char) -> bool {
-        match quote {
-            '"' => true,
-            '\'' => matches!(self, Self::Toml | Self::Script),
-            _ => false,
-        }
-    }
-
-    /// Whether an unterminated `"…"` stays open across the newline.
-    ///
-    /// Rust and the assembler continue one only through a trailing `\`; TOML
-    /// forbids a raw newline in either single-line form; a shell or YAML
-    /// quoted scalar simply carries on.
-    fn string_spans_lines(self, line: &str) -> bool {
-        match self {
-            Self::Rust | Self::Asm => line.trim_end().ends_with('\\'),
-            Self::Toml => false,
-            Self::Script => true,
-        }
-    }
-}
-
 /// Whether `src` declares itself generated.
 ///
 /// Every in-tree generator writes the banner as the emitted file's *first*
@@ -146,10 +68,10 @@ fn is_generated(src: &str, syntax: Syntax) -> bool {
         return false;
     };
     let opens = match syntax {
-        Syntax::Rust | Syntax::Asm => {
+        Syntax::Rust | Syntax::Asm | Syntax::Aarch64Asm => {
             first.starts_with("//") && !first.starts_with("///") && !first.starts_with("//!")
         }
-        Syntax::Toml | Syntax::Script => first.starts_with('#'),
+        Syntax::Toml | Syntax::Shell | Syntax::Yaml => first.starts_with('#'),
     };
     opens && first.contains(GENERATED)
 }
@@ -344,131 +266,6 @@ fn leading_label(s: &str) -> Option<String> {
     Some(label.to_string())
 }
 
-/// Where a source scan is when it reaches a line boundary.
-///
-/// A section number inside a string literal is program output, which the
-/// charter permits to name the rule a developer violated — a `compile_error!`
-/// message, or the provenance banner a generator emits into a generated file.
-/// Those literals span lines, so the scanner has to carry its state across
-/// them rather than judging each line alone.
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum Lex {
-    #[default]
-    Code,
-    /// Inside a single-line quoted literal, holding its delimiter.
-    Str(char),
-    /// Inside a triple-quoted literal, holding its delimiter.
-    Triple(char),
-    /// Inside an `r#"…"#` literal, holding its hash count.
-    Raw(usize),
-    /// Inside a `/* … */` comment, holding its nesting depth.
-    Block(usize),
-}
-
-/// Advance `state` across `line`, returning the line's line-comment body.
-fn comment_body<'a>(line: &'a str, state: &mut Lex, syntax: Syntax) -> Option<&'a str> {
-    let chars: Vec<(usize, char)> = line.char_indices().collect();
-    let mut k = 0;
-    let at = |k: usize| chars.get(k).map(|(_, c)| *c);
-    let byte = |k: usize| chars.get(k).map_or(line.len(), |(i, _)| *i);
-    while k < chars.len() {
-        match *state {
-            // Only a double-quoted literal takes backslash escapes; every
-            // single-quoted form the scan meets is literal.
-            Lex::Str(quote) => {
-                match at(k) {
-                    Some('\\') if quote == '"' => k += 1,
-                    Some(c) if c == quote => *state = Lex::Code,
-                    _ => {}
-                }
-                k += 1;
-            }
-            Lex::Triple(quote) => {
-                if (0..3).all(|d| at(k + d) == Some(quote)) {
-                    *state = Lex::Code;
-                    k += 3;
-                } else {
-                    k += 1;
-                }
-            }
-            Lex::Raw(h) => {
-                if at(k) == Some('"') && (1..=h).all(|d| at(k + d) == Some('#')) {
-                    *state = Lex::Code;
-                    k += 1 + h;
-                } else {
-                    k += 1;
-                }
-            }
-            Lex::Block(depth) => {
-                if at(k) == Some('*') && at(k + 1) == Some('/') {
-                    *state = if depth == 1 {
-                        Lex::Code
-                    } else {
-                        Lex::Block(depth - 1)
-                    };
-                    k += 2;
-                } else if at(k) == Some('/') && at(k + 1) == Some('*') {
-                    *state = Lex::Block(depth + 1);
-                    k += 2;
-                } else {
-                    k += 1;
-                }
-            }
-            Lex::Code => match at(k) {
-                Some('/') if syntax.slash_comments() && at(k + 1) == Some('/') => {
-                    return Some(&line[byte(k)..]);
-                }
-                Some('/') if syntax.slash_comments() && at(k + 1) == Some('*') => {
-                    *state = Lex::Block(1);
-                    k += 2;
-                }
-                Some('#') if syntax.hash_comment(k.checked_sub(1).and_then(at), at(k + 1)) => {
-                    return Some(&line[byte(k)..]);
-                }
-                Some(quote) if syntax.opens_string(quote) => {
-                    *state = if (1..3).all(|d| at(k + d) == Some(quote)) {
-                        k += 2;
-                        Lex::Triple(quote)
-                    } else {
-                        Lex::Str(quote)
-                    };
-                    k += 1;
-                }
-                Some('r') if syntax == Syntax::Rust => {
-                    let h = (1..chars.len() - k)
-                        .take_while(|d| at(k + d) == Some('#'))
-                        .count();
-                    if at(k + 1 + h) == Some('"') {
-                        *state = Lex::Raw(h);
-                        k += 2 + h;
-                    } else {
-                        k += 1;
-                    }
-                }
-                // A character constant cannot open a string, so skip its body:
-                // a quote between the ticks must not read as one.
-                Some('\'') => {
-                    let len = if at(k + 1) == Some('\\') { 2 } else { 1 };
-                    k += if at(k + 1 + len) == Some('\'') {
-                        2 + len
-                    } else {
-                        1
-                    };
-                }
-                _ => k += 1,
-            },
-        }
-    }
-    if let Lex::Str(quote) = *state {
-        // A single-quoted literal never carries an escape, so nothing can
-        // continue it past the newline.
-        if quote == '\'' || !syntax.string_spans_lines(line) {
-            *state = Lex::Code;
-        }
-    }
-    None
-}
-
 /// Where `text` has a full stop followed by a dash and a lower-case word: a
 /// sentence whose opening citation was stripped.
 fn stranded_dash(text: &str) -> Option<usize> {
@@ -556,7 +353,7 @@ pub fn scan(root: &Path, children: &Children) -> Result<Vec<Violation>, String> 
     let mut out = Vec::new();
     source_tree::for_each_file(root, children, "charter-cite", |path, rel, name| {
         if name != SELF_FILE {
-            if let Some(syntax) = Syntax::of(name) {
+            if let Some(syntax) = Syntax::of(rel) {
                 scan_file(path, rel, syntax, &labels, &mut out)?;
             }
         }
@@ -584,13 +381,10 @@ fn scan_file(
     let mut paragraphs: Vec<Vec<(usize, &str)>> = Vec::new();
     let mut para: Vec<(usize, &str)> = Vec::new();
     for (idx, line) in src.lines().enumerate() {
-        let body = comment_body(line, &mut state, syntax)
-            .map(comment_text)
-            .filter(|b| !b.is_empty());
-        match body {
-            Some(b) => para.push((idx + 1, b)),
-            None if !para.is_empty() => paragraphs.push(std::mem::take(&mut para)),
-            None => {}
+        let before = para.len();
+        para.extend(comment_bodies(lex(line, &mut state, syntax)).map(|b| (idx + 1, b)));
+        if para.len() == before && !para.is_empty() {
+            paragraphs.push(std::mem::take(&mut para));
         }
     }
     if !para.is_empty() {
@@ -625,6 +419,26 @@ fn scan_file(
         }
     }
     Ok(())
+}
+
+/// The prose of every comment on a lexed line, block parts first.
+fn comment_bodies(lexed: Lexed<'_>) -> impl Iterator<Item = &str> {
+    lexed
+        .blocks
+        .into_iter()
+        .map(block_text)
+        .chain(lexed.comment.map(comment_text))
+        .filter(|body| !body.is_empty())
+}
+
+/// A block comment's part of one line stripped of its markers, a
+/// continuation line's leading `*` among them.
+fn block_text(part: &str) -> &str {
+    part.trim()
+        .trim_start_matches("/*")
+        .trim_end_matches("*/")
+        .trim_start_matches('*')
+        .trim()
 }
 
 /// A comment body stripped of its marker, so the citation scan sees prose.
@@ -830,7 +644,7 @@ mod tests {
     fn bodies_of(src: &str, syntax: Syntax) -> Vec<&str> {
         let mut state = Lex::default();
         src.lines()
-            .filter_map(|l| comment_body(l, &mut state, syntax))
+            .filter_map(|l| lex(l, &mut state, syntax).comment)
             .collect()
     }
 
@@ -1036,10 +850,13 @@ mod tests {
         for (name, want) in [
             ("lib.rs", Some(Syntax::Rust)),
             ("boot.s", Some(Syntax::Asm)),
+            ("kernel/arch/riscv64/src/boot.s", Some(Syntax::Asm)),
+            ("kernel/arch/aarch64/src/boot.s", Some(Syntax::Aarch64Asm)),
+            ("lib/abi-trap/src/aarch64.s", Some(Syntax::Aarch64Asm)),
             ("Cargo.toml", Some(Syntax::Toml)),
-            ("soak.sh", Some(Syntax::Script)),
-            ("ci.yml", Some(Syntax::Script)),
-            ("action.yaml", Some(Syntax::Script)),
+            ("soak.sh", Some(Syntax::Shell)),
+            ("ci.yml", Some(Syntax::Yaml)),
+            ("action.yaml", Some(Syntax::Yaml)),
         ] {
             assert_eq!(Syntax::of(name), want, "{name}");
         }
@@ -1073,26 +890,41 @@ mod tests {
         let src = "n=${#list[@]} # fail closed (§5.4)\n\
                    rc=${pid#done:}\n\
                    echo \"$#\"\n";
-        assert_eq!(bodies_of(src, Syntax::Script), vec!["# fail closed (§5.4)"]);
+        assert_eq!(bodies_of(src, Syntax::Shell), vec!["# fail closed (§5.4)"]);
     }
 
     #[test]
     fn an_assembler_comment_is_scanned_but_an_immediate_prefix_is_not() {
-        // AArch64 spells an immediate `#0xff`, with no space; a comment marker
-        // is followed by its text. Both `//` and `/* … */` are comments on
-        // every target the integrated assembler serves.
-        let src = "    mov     x5, #0xffff             // one definition (§2.2)\n\
-                   /* fail closed (§5.4) */\n\
-                   # one definition (§2.2)\n\
+        // AArch64 spells an immediate `#0xff` and no comment with `#`; x86-64
+        // and RISC-V spell their comment `#`, a blank after it or none.
+        let aarch64 = "    mov     x5, #0xffff             // one definition (§2.2)\n\
                        ldp     x21, x22, [sp, #16]\n";
         assert_eq!(
-            bodies_of(src, Syntax::Asm),
-            vec!["// one definition (§2.2)", "# one definition (§2.2)"]
+            bodies_of(aarch64, Syntax::Aarch64Asm),
+            vec!["// one definition (§2.2)"]
+        );
+        let hash = "    li      t0, 1               #one definition (§2.2)\n\
+                    # fail closed (§5.4)\n";
+        assert_eq!(
+            bodies_of(hash, Syntax::Asm),
+            vec!["#one definition (§2.2)", "# fail closed (§5.4)"]
         );
         assert_eq!(
             reasons("// one definition (§2.2)"),
             vec!["section number with no source named beside it"]
         );
+    }
+
+    /// A block comment is a comment like a line comment, a citation in one
+    /// refused on the line that holds it.
+    #[test]
+    fn a_citation_in_a_block_comment_is_refused() {
+        let src = "fn f() {} /* see\n * one definition (§2.2) */ fn g() {}\n";
+        let lines: Vec<usize> = scan_source("block", "lib.rs", src, Syntax::Rust)
+            .iter()
+            .map(|found| found.line)
+            .collect();
+        assert_eq!(lines, [2]);
     }
 
     /// Scan one file body of `syntax`, as the workspace walk would.
@@ -1207,7 +1039,14 @@ mod tests {
             ")",
             "[",
         ];
-        let syntaxes = [Syntax::Rust, Syntax::Asm, Syntax::Toml, Syntax::Script];
+        let syntaxes = [
+            Syntax::Rust,
+            Syntax::Asm,
+            Syntax::Aarch64Asm,
+            Syntax::Toml,
+            Syntax::Shell,
+            Syntax::Yaml,
+        ];
         let labels = labels();
         // Fixed seed: a failure reproduces without one being recorded.
         let mut rng = tairix_fuzzseed::Prng::new(0x2545_F491_4F6C_DD1D);
@@ -1222,8 +1061,8 @@ mod tests {
             for syntax in syntaxes {
                 let mut state = Lex::default();
                 for line in src.lines() {
-                    if let Some(body) = comment_body(line, &mut state, syntax) {
-                        scan_paragraph(comment_text(body), &labels);
+                    for body in comment_bodies(lex(line, &mut state, syntax)) {
+                        scan_paragraph(body, &labels);
                     }
                 }
             }

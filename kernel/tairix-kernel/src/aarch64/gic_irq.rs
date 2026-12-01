@@ -568,7 +568,7 @@ static UART_RX_GATE: IrqSafeSpinLock<(), DaifIrqControl> = IrqSafeSpinLock::new(
 /// Invoked from interrupt context by [`production_device_irq_dispatch`] when
 /// the console's receive interrupt fires. Each `push` enqueues the bytes and
 /// wakes any reader parked in kernel-core's `BlockingConsoleRead`
-/// ([`tairix_kernel_core::ConsoleInputQueue::push`] →
+/// ([`ConsoleInput::push`](tairix_kernel_core::ConsoleInput::push) →
 /// `crate::waitq::console_wake`). It is **bounded** by the console queue's
 /// free space (at most one queue capacity per interrupt) and **lossless**:
 /// it dequeues from the FIFO only what the queue can accept and leaves any
@@ -617,9 +617,9 @@ fn drain_uart_locked() {
 /// Synchronously drain the console UART's hardware receive FIFO into the
 /// receive queue and read from that queue, all from the **reader's** own
 /// context (a `stream_read` syscall or the unlock kthread) under one
-/// [`UART_RX_GATE`] hold.
+/// `UART_RX_GATE` hold.
 ///
-/// Called by [`crate::aarch64::arch_wrapper::UartConsoleRead::read`]. It
+/// Called by [`UartConsoleRead`](crate::aarch64::arch_wrapper::UartConsoleRead)'s read. It
 /// makes console input **poll-backed**, not solely interrupt-driven: the
 /// reader pulls any byte already sitting in the hardware FIFO directly, so
 /// it only ever parks when the FIFO *and* the software queue are genuinely
@@ -633,7 +633,7 @@ fn drain_uart_locked() {
 ///
 /// Reader-context code runs with IRQs **deliverable** (the kernel takes
 /// interrupts while in-kernel code runs), so this drain genuinely races
-/// the RX ISR without the gate; holding [`UART_RX_GATE`] across the FIFO
+/// the RX ISR without the gate; holding `UART_RX_GATE` across the FIFO
 /// drain *and* the queue read makes the whole step atomic against it — no
 /// reordering, no stale duplicate byte, no ISR spin on an interrupted
 /// ring-lock holder. The shared drain body is the one definition both
@@ -652,7 +652,7 @@ pub fn poll_and_read_uart(buf: &mut [u8]) -> Result<usize, tairix_abi::Errno> {
 }
 
 /// Re-enable the console UART's receive line if the ISR masked it on a full
-/// queue ([`drain_uart_into_console_queue`]).
+/// queue (`drain_uart_into_console_queue`).
 ///
 /// Called from the reader's drain path
 /// ([`crate::aarch64::arch_wrapper::UartConsoleRead`]) after it frees queue
@@ -678,7 +678,7 @@ pub fn rearm_uart_rx_if_masked() {
 /// Idempotent, and called at the start of the interactive session: the
 /// in-kernel root-unlock kthread calls it before its passphrase prompt (so
 /// the parked `KthreadConsoleRead` is woken by RX), and the `login` handoff
-/// ([`crate::aarch64::root_unlock::release_console0_to_login`]) calls it
+/// (the root unlock's `release_console0_to_login`) calls it
 /// again — a second call is a harmless re-enable, and the fail-closed paths
 /// that open the gate without ever running the unlock kthread still enable it
 /// here for `login`. A console whose interrupt the boot path could not
@@ -729,9 +729,10 @@ pub fn install_device_irq_dispatch(
         {
             tairix_arch_aarch64::halt_current_cpu();
         }
-        let topology =
-            tairix_arch_aarch64::gic::GicTopology::new(leak_per_cpu_slots(cpus.max(1) as usize))
-                .with_redistributors(redistributors, stride);
+        let interfaces = crate::cpu_topology::per_cpu_slots(cpus.max(1) as usize)
+            .ok_or("gic_interface_slots_allocation_failed")?;
+        let topology = tairix_arch_aarch64::gic::GicTopology::new(interfaces)
+            .with_redistributors(redistributors, stride);
         // SAFETY: the bases were configured from the device tree before the
         // MMU came on, the MMU is on (this runs in the kernel-core `irq`
         // phase), and this is the one boot-CPU bring-up.
@@ -755,17 +756,6 @@ pub fn install_device_irq_dispatch(
     Ok(())
 }
 
-/// Leak a zeroed `&'static [T]` of `count` slots — per-CPU backing sized
-/// to the *discovered* core count (never a baked-in ceiling), alive for
-/// the kernel's lifetime like the other boot-leaked state. Each consumer
-/// resets the slots to its own sentinel as it publishes them.
-#[cfg(all(freestanding, kernel_isa = "aarch64"))]
-fn leak_per_cpu_slots<T: Default>(count: usize) -> &'static [T] {
-    let mut slots = alloc::vec::Vec::with_capacity(count);
-    slots.resize_with(count, T::default);
-    alloc::boxed::Box::leak(slots.into_boxed_slice())
-}
-
 /// The cadence callback the lockup-watchdog's virtual-timer IRQ path
 /// invokes on every ~1 Hz sample (installed via
 /// [`tairix_arch_aarch64::watchdog::set_watchdog_callback`]).
@@ -781,8 +771,12 @@ fn leak_per_cpu_slots<T: Default>(count: usize) -> &'static [T] {
 /// they hold the interrupted state throughout the handler, until the
 /// `eret`. Before the monotonic clock hook is installed the sample is
 /// skipped (fail-safe).
+///
+/// # Safety
+///
+/// `frame` is the live saved register frame the trap handler forwarded.
 #[cfg(all(freestanding, kernel_isa = "aarch64"))]
-extern "C" fn production_watchdog_dispatch(cpu: tairix_arch_api::CpuId, frame: *const u64) {
+unsafe extern "C" fn production_watchdog_dispatch(cpu: tairix_arch_api::CpuId, frame: *const u64) {
     let Some(now_ns) = tairix_kernel_core::wait_now_ns() else {
         return;
     };
@@ -853,27 +847,16 @@ extern "C" fn production_watchdog_dispatch(cpu: tairix_arch_api::CpuId, frame: *
 /// A zero `CNTFRQ_EL0` reading (a board that does not report the counter
 /// frequency) leaves the kernel cooperative rather than arming a nonsense
 /// interval — fail-safe.
-pub fn arm_preemption(cpu_count: u32) {
+pub fn arm_preemption(cpu_count: u32) -> Result<(), &'static str> {
     #[cfg(all(freestanding, kernel_isa = "aarch64"))]
     {
         use tairix_arch_aarch64::preempt;
 
-        // Per-CPU backing sized to the discovered core count and leaked
-        // for the kernel's lifetime (the heap is live: this runs post-MMU
-        // inside the kernel-core init phases). Set-once per boot; a stray
-        // re-call or mismatched sizing fails closed by halting rather
-        // than re-pointing the live per-CPU slices.
-        let count = cpu_count.max(1) as usize;
-        if preempt::register_preempt_slices(
-            leak_per_cpu_slots(count),
-            leak_per_cpu_slots(count),
-            leak_per_cpu_slots(count),
-            leak_per_cpu_slots(count),
-        )
-        .is_err()
-        {
-            tairix_arch_aarch64::halt_current_cpu();
-        }
+        // Per-CPU backing sized to the discovered core count, for the
+        // kernel's lifetime. Set-once per boot; a stray re-call or a heap
+        // that cannot give the slots fails the phase rather than re-point
+        // the live per-CPU slices.
+        crate::cpu_topology::publish_one_shots(&preempt::ONE_SHOTS, cpu_count)?;
 
         // Give each CPU a slot to publish the interrupt it has
         // acknowledged but not yet completed, before any core can take one.
@@ -885,7 +868,12 @@ pub fn arm_preemption(cpu_count: u32) {
         // leaves the read `unsupported`, which the report renders honestly
         // instead of claiming an idle core. Debug image only.
         #[cfg(feature = "watchdog-diagnostics")]
-        let _ = tairix_arch_api::watchdog::in_flight::register_slots(leak_per_cpu_slots(count));
+        if let Some(slots) = usize::try_from(cpu_count.max(1))
+            .ok()
+            .and_then(crate::cpu_topology::per_cpu_slots)
+        {
+            let _ = tairix_arch_api::watchdog::in_flight::register_slots(slots);
+        }
 
         // Install the shared trap callbacks before arming the timer and
         // before any core — this one included — can receive the
@@ -921,7 +909,7 @@ pub fn arm_preemption(cpu_count: u32) {
         // fail-safe skip.
         let counter_hz = tairix_arch_aarch64::kernel_arch::read_cntfrq();
         if counter_hz == 0 {
-            return;
+            return Ok(());
         }
         let interval = tairix_arch_api::timer::interval_for_hz(counter_hz, PREEMPT_TICK_HZ);
 
@@ -973,7 +961,8 @@ pub fn arm_preemption(cpu_count: u32) {
         // discovered frequency the preempt interval derives from.
         unsafe {
             preempt::enable_ipi();
-            preempt::init_local_preempt(0, interval);
+            preempt::init_local_preempt(0, interval)
+                .map_err(|_| "the boot CPU has no per-CPU timer")?;
             tairix_arch_aarch64::watchdog::init_local_watchdog(counter_hz);
         }
     }
@@ -981,6 +970,7 @@ pub fn arm_preemption(cpu_count: u32) {
     {
         let _ = cpu_count;
     }
+    Ok(())
 }
 
 /// Arm tickless timer-driven preemption on a freshly-started secondary
@@ -995,14 +985,21 @@ pub fn arm_preemption(cpu_count: u32) {
 /// purely the per-core half. A zero counter frequency leaves the core
 /// cooperative rather than arming a nonsense interval (fail-safe, same
 /// as the boot CPU).
-pub fn init_secondary_preemption(cpu: tairix_arch_api::CpuId) {
+///
+/// # Errors
+///
+/// [`NoOneShot`](tairix_arch_api::wakeup::NoOneShot) where the core has no
+/// published per-CPU timer.
+pub fn init_secondary_preemption(
+    cpu: tairix_arch_api::CpuId,
+) -> Result<(), tairix_arch_api::wakeup::NoOneShot> {
     #[cfg(all(freestanding, kernel_isa = "aarch64"))]
     {
         use tairix_arch_aarch64::preempt;
 
         let counter_hz = tairix_arch_aarch64::kernel_arch::read_cntfrq();
         if counter_hz == 0 {
-            return;
+            return Ok(());
         }
         let interval = tairix_arch_api::timer::interval_for_hz(counter_hz, PREEMPT_TICK_HZ);
         // SAFETY: runs on `cpu` itself during its bring-up, before it
@@ -1012,7 +1009,7 @@ pub fn init_secondary_preemption(cpu: tairix_arch_api::CpuId) {
         // the boot CPU before it issued `CPU_ON` for this core.
         unsafe {
             preempt::enable_ipi();
-            preempt::init_local_preempt(cpu, interval);
+            preempt::init_local_preempt(cpu, interval)?;
             // Arm this secondary's lockup-watchdog cadence too (the boot
             // CPU installed the shared callback before `CPU_ON`).
             tairix_arch_aarch64::watchdog::init_local_watchdog(counter_hz);
@@ -1022,6 +1019,7 @@ pub fn init_secondary_preemption(cpu: tairix_arch_api::CpuId) {
     {
         let _ = cpu;
     }
+    Ok(())
 }
 
 /// The lock-diagnostics current-CPU resolver: the running core's dense id,

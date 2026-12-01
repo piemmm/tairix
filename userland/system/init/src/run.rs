@@ -426,7 +426,7 @@ mod program {
                 .next_deadline()
                 .map(|d| d.saturating_total_nanos())
             else {
-                return tairix_abi::WAITSET_TIMEOUT_NONE;
+                return tairix_abi::NO_TIMEOUT_NS;
             };
             // The deadlines are absolute monotonic instants and the park takes
             // a relative span, so an already-lapsed deadline is a zero-length
@@ -1249,7 +1249,7 @@ impl supervisor::Services for StubServices {
         false
     }
     fn next_timeout_ns(&mut self) -> u64 {
-        tairix_abi::WAITSET_TIMEOUT_NONE
+        tairix_abi::NO_TIMEOUT_NS
     }
     fn serve_control(&mut self) {
         self.control += 1;

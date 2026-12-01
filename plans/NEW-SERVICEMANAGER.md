@@ -875,9 +875,9 @@ it does not.
     budget, and exhaustion policy are unchanged and still host-tested; the
     engine calls live in the `Services` backing.
   - **The park length is the engine's, so PID 1 is tickless.** Nothing armed
-    means `WAITSET_TIMEOUT_NONE` — an indefinite park and no timer interrupt.
-    That sentinel is now named once in `lib/abi::waitset` beside
-    `WAITSET_CHILD_ANY` rather than spelled `u64::MAX` per reactor.
+    means `NO_TIMEOUT_NS` — an indefinite park and no timer interrupt.
+    That sentinel is named once in `lib/abi::time`, the one no-timeout every
+    timed wait takes, rather than spelled `u64::MAX` per reactor.
   - **A child member's readiness is a peek, so the reap is non-blocking.**
     `lib/rt` gained `try_wait_exit` beside `wait_exit` over one shared
     status-to-code path; a blocking reap would park the loop that owes the

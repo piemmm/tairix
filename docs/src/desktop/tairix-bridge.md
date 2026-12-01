@@ -2204,9 +2204,17 @@ module that describes the mode.
     palette's nearest colour by plain squares, the last of equally near.
   - A colour mapping's colours, and a JPEG's, are found in the 32K table.
 - **Pointer shapes** (36): a sprite of 256 colours or fewer, its pixels
-  through the table to the pointer's four colours, scaled by the eigen
-  factors where no factors are given, cut to 32 by 32; its palette entries 1
-  to 3 set the pointer's colours as `VDU 19` sets them.
+  through the table to the pointer's four colours, or without one a
+  four-colour sprite's as they stand and any other's clear, scaled by the
+  factors given or by the eigen factors, its rows sampled from the bottom as
+  a scaled plot's are, and cut to 32 by 32. As in RISC OS 5.30, no mask
+  clears a pixel, and a sprite with a one-bit or old-format mask and no left
+  wastage takes its first clear pixel, a row at a time from the top left and
+  seen in the scaled image or not, as the active point in place of R4 and
+  R5. The active point is in the sprite's pixels and scales with it, by R6
+  or the eigen factors; one outside the cut image defines no shape, though
+  R3 still selects the shape. Its palette entries 1 to 3 set the pointer's
+  colours as `VDU 19` sets them.
 - **Screen save and load** (2, 3) save the graphics window as `screendump`,
   and plot a file's first sprite at the window's corner in its mode and
   palette.
@@ -2711,8 +2719,9 @@ chunks built: a stub naming one it does not hold is refused (&800E81).
   an overflow, which never trap, where an underflow or an inexact result
   traps as the client enables it. `ldexp` answers an underflow as a range
   error, then raises its underflow or inexact result as the client enables
-  it, so an exact answer, however small, raises nothing; `fmod`'s remainder
-  takes the client's underflow trap where it is subnormal.
+  it, so an exact answer, however small, raises nothing; `fmod(x, y)`
+  answers `x` where its exponent is below a finite `y`'s, and otherwise takes
+  the client's underflow trap where its remainder is subnormal.
 - **`time.h`** keeps an unsigned word of seconds since 1970, every fourth
   year a leap year; `localtime` takes the zone from CMOS, `strftime` a
   territory's names and forms through the Territory Manager in its locale.

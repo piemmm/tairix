@@ -42,10 +42,10 @@ pub const X86_64_RECORD: &[&str] = &[
 ];
 
 /// The record the riscv64 vertical must end on: a breakpoint (`scause` 3),
-/// named by the hart's own id.
+/// named by the hart's dense CPU id.
 pub const RISCV64_RECORD: &[&str] = &[
     KERNEL_FAULT.message,
-    "hart=0",
+    "cpu=0",
     "syndrome=0x0000000000000003",
     "fault_addr=0x",
     "fault_sp=0x",

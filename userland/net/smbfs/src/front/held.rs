@@ -13,7 +13,7 @@ use tairix_abi::driver::filesystem::NodeId;
 use tairix_abi::fsserve::{Answer, Span};
 use tairix_abi::netattach::OfferId;
 use tairix_abi::netshare_ipc::MountState;
-use tairix_abi::time::NANOS_PER_SEC;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::DriverError;
 use tairix_collections::{HashMap, IndexedHeap};
 use tairix_hash::{BuildFastHash, BuildSipHash13};
@@ -43,7 +43,7 @@ const PAGE_LEN: u32 = 64 << 10;
 const _: () = assert!(PAGE_LEN as usize == PAGE);
 
 /// How long written bytes wait before they are sent.
-pub const WRITE_BACK_NS: u64 = NANOS_PER_SEC as u64;
+pub const WRITE_BACK_NS: u64 = NANOS_PER_SEC_U64;
 
 /// The most writes of one file's bytes in flight at once, so a file sent
 /// whole never queues more than this toward its worker.

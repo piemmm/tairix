@@ -3094,3 +3094,92 @@ case mode_change_and_the_pointer_and_border_colours
 20 PROCmode(28):SYS "OS_ReadPalette",1,25 TO ,,a%:PROCr("pointer1",a%):SYS "OS_ReadPalette",0,24 TO ,,b%:PROCr("border",b%)
 30 VDU 20:SYS "OS_ReadPalette",1,25 TO ,,a%:PROCr("pointer1_vdu20",a%):SYS "OS_ReadPalette",0,24 TO ,,b%:PROCr("border_vdu20",b%)
 40 VDU 19,0,24,0,0,0:PROCmode(25):GOTO 9000
+
+case pointer_active_point_of_a_masked_sprite
+10 PROCmode(28):o%=FNp:DIM A% 8192:!A%=8192:A%!8=16:SYS "XOS_SpriteOp",256+9,A%
+20 PROCn("u",26,16,16):PROCn("m",26,16,16):PROCn("s",26,16,16):PROCn("t",26,8,4)
+30 SYS "XOS_SpriteOp",256+29,A%,"m":SYS "XOS_SpriteOp",256+29,A%,"s":SYS "XOS_SpriteOp",256+29,A%,"t"
+40 FOR y%=12 TO 15:FOR x%=0 TO 15:IF y%>12 OR x%<5 THEN SYS "XOS_SpriteOp",256+44,A%,"m",x%,y%,0
+50 NEXT:NEXT
+60 FOR x%=0 TO 7:SYS "XOS_SpriteOp",256+44,A%,"t",x%,3,0:NEXT:SYS "XOS_SpriteOp",256+44,A%,"t",0,2,0
+70 SYS "OS_Module",6,,,512 TO ,,C%:G%=C%+192
+80 FOR q%=0 TO 2 STEP 2:P%=C%:[OPT q%
+90 STMFD R13!,{R9}:AND R9,R4,#&FF:TEQ R9,#5:BNE k1:STMIA R12,{R0-R2}:TST R0,#2:BEQ k1
+100 LDR R9,[R3]:STR R9,[R12,#12]:LDR R9,[R3,#4]:STR R9,[R12,#16]
+110 .k1 LDMFD R13!,{R9}:MOV PC,R14
+120 .k2 SWI "OS_EnterOS":LDR R0,[R6,#16]:LDRB R1,[R6,#12]:LDRB R2,[R6,#13]:MUL R3,R1,R2:CMP R3,#256:MOVHI R3,#256:ADD R4,R6,#32
+130 .k3 SUBS R3,R3,#1:LDRPLB R1,[R0,R3]:STRPLB R1,[R4,R3]:BPL k3:MSR CPSR_c,#&10:MOV PC,R14
+150 ]:NEXT
+160 SYS "OS_SynchroniseCodeAreas",1,C%,C%+188:SYS "OS_Claim",&2A,C%,G%:DIM B% 8:B%?0=3:B%?1=&80:B%?2=2:B%?3=&E0:B%?4=1:SYS "OS_Word",21,B%
+165 s%=0:DIM S% 16:S%!0=2:S%!4=2:S%!8=1:S%!12=1:DIM T% 16:T%!0=1:T%!4=1:T%!8=2:T%!12=2:DIM U% 16
+167 t%=0:DIM V% 4:V%?0=0:V%?1=2:V%?2=3:V%?3=1:DIM W% 16:FOR i%=0 TO 15:W%?i%=i% AND 3:NEXT
+170 PROCs("u","u",2,1):PROCs("v","u",4,3):PROCs("m","m",2,1):PROCs("m2","m",4,3):PROCs("m3","m",0,0)
+180 PROCs("s","s",2,1):PROCs("t","t",2,1)
+190 PROCk("w4",26,4,4,0,0,2,1):PROCk("w8",26,8,4,0,0,2,1):PROCk("w12",26,12,4,0,0,2,1):PROCk("w16",26,16,4,0,0,2,1)
+195 PROCk("w20",26,20,4,0,0,2,1):PROCk("w24",26,24,4,0,0,2,1):PROCk("w32",26,32,4,0,0,2,1)
+200 PROCk("p70",26,8,4,7,0,2,1):PROCk("p03",26,8,4,0,3,2,1):PROCk("p73",26,8,4,7,3,2,1):PROCk("p31",26,8,4,3,1,2,1)
+210 PROCk("h1",26,8,1,0,0,2,1):PROCk("h2",26,8,2,0,0,2,1):PROCk("h7",26,8,7,0,0,2,1)
+220 PROCk("a52",26,8,4,0,0,5,2):PROCk("a00",26,8,4,0,0,0,0):PROCk("d1",25,8,4,0,0,2,1):PROCk("d4",27,8,4,0,0,2,1)
+222 PROCj("j4",26,4,4,0,0,2,1,0):PROCj("j8",26,8,4,0,0,2,1,0):PROCj("j20",26,20,4,0,0,2,1,0):PROCj("j32",26,32,4,0,0,2,1,0)
+224 PROCj("q8",26,8,4,0,0,2,1,1):PROCj("z31",26,8,4,3,1,2,1,2):PROCj("y31",26,8,4,3,1,2,1,3)
+226 PROCj("su",26,8,4,0,0,3,1,4):PROCj("sc",26,8,4,3,1,2,1,13):PROCw("n0",0):PROCw("n31",1)
+228 PROCl("lu",0):PROCl("l0",1):PROCl("l31",3):PROCc("c1",25,8,2):PROCc("c4",27,16,1):PROCc("c8",28,32,8)
+229 PROCj("hs",26,8,4,0,0,3,1,16):PROCj("hc",26,8,4,3,1,2,1,25):PROCj("hd",26,8,4,2,0,2,1,25):PROCj("w6",26,6,4,3,1,2,1,9):PROCj("w6u",26,6,4,0,0,2,1,0):PROCa("aa0",0):PROCa("aa31",1):PROCa("ah31",2)
+231 PROCj("hd2",26,8,4,2,0,6,3,25):PROCg("g32",3,2):PROCg("g12",1,2):PROCg("g23",2,3)
+232 PROCf("f23a",6,3,2,2,3,3):PROCf("f34",8,4,3,3,4,4):PROCf("f35",8,4,3,3,5,5):PROCf("f53",8,4,5,5,3,3):PROCf("f2x",8,4,2,1,1,1):PROCf("f23y",8,3,1,2,1,3)
+233 PROCj("o1",26,8,4,0,0,7,3,0):PROCj("o2",26,8,4,0,0,8,1,0):PROCj("o3",26,8,4,0,0,2,4,0):PROCj("o4",26,8,4,3,1,9,9,9):PROCj("o5",26,8,4,0,0,40,1,0):PROCj("o6",26,6,4,0,0,6,1,0)
+234 PROCv("so1",5,0,0,2):PROCv("so2",6,1,2,3):PROCj("cu31",26,40,4,0,0,31,1,0):PROCj("cu35",26,40,4,0,0,35,1,0):PROCj("ei",1,8,4,0,0,3,1,0)
+236 t%=V%:PROCk("tb31",26,8,4,3,1,2,1):t%=W%:PROCc("tc4",27,16,1):t%=0:PROCp
+239 SYS "OS_Release",&2A,C%,G%:SYS "OS_Module",7,,C%:SYS "OS_Byte",106,o%:PROCmode(25):GOTO 9000
+8000 DEFFNp:LOCAL o%:SYS "OS_Byte",106,0 TO ,o%:SYS "OS_Byte",106,o%:=o%
+8010 DEFPROCn(n$,m%,w%,h%):LOCAL x%,y%:SYS "XOS_SpriteOp",256+15,A%,n$,0,w%,h%,m%
+8020 FOR y%=0 TO h%-1:FOR x%=0 TO w%-1:SYS "XOS_SpriteOp",256+42,A%,n$,x%,y%,1,0:NEXT:NEXT:ENDPROC
+8030 DEFPROCs(r$,n$,x%,y%):LOCAL r0%,f%,w%
+8040 G%!12=-1:SYS "XOS_SpriteOp",256+36,A%,n$,&21,x%,y%,s%,t% TO r0%;f%:PROCr("ptr "+r$,FNe(r0%,f%))
+8050 G%!0=-1:G%!4=&7FFFFFFF:G%!8=&7FFFFFFF:SYS "OS_Byte",106,1:FOR w%=1 TO 4:SYS "OS_Byte",19:NEXT
+8060 PROCr(" "+r$+" flags",G%!0):PROCr(" "+r$+" x",G%!4):PROCr(" "+r$+" y",G%!8):PROCb(r$):ENDPROC
+8070 DEFPROCk(r$,m%,w%,h%,c%,l%,x%,y%):SYS "XOS_SpriteOp",256+25,A%,"k":PROCn("k",m%,w%,h%)
+8080 SYS "XOS_SpriteOp",256+29,A%,"k":SYS "XOS_SpriteOp",256+44,A%,"k",c%,h%-1-l%,0:PROCs(r$,"k",x%,y%):ENDPROC
+8090 DEFPROCb(r$):LOCAL w%,h%,n%
+8100 w%=G%?12:h%=G%?13:PROCr(" "+r$+" shape",G%!12):IF w%>8 OR h%>32 THEN ENDPROC
+8110 CALL k2:FOR n%=0 TO (w%*h%+3) DIV 4-1:PROCr(" "+r$+" d"+STR$n%,G%!(32+4*n%)):NEXT:ENDPROC
+8180 DEFPROCj(r$,m%,w%,h%,c%,l%,x%,y%,k%):LOCAL s%:SYS "XOS_SpriteOp",256+25,A%,"k":PROCn("k",m%,w%,h%)
+8190 IF k% AND 1 THEN SYS "XOS_SpriteOp",256+29,A%,"k"
+8200 IF k% AND 2 THEN SYS "XOS_SpriteOp",256+42,A%,"k",c%,h%-1-l%,0,0
+8205 IF k% AND 8 THEN SYS "XOS_SpriteOp",256+44,A%,"k",c%,h%-1-l%,0
+8208 IF k% AND 4 THEN s%=S%
+8209 IF k% AND 16 THEN s%=T%
+8210 PROCs(r$,"k",x%,y%):ENDPROC
+8220 DEFPROCw(r$,k%):SYS "XOS_SpriteOp",256+25,A%,"k":PROCn("k",&101680B5,8,4):SYS "XOS_SpriteOp",256+29,A%,"k"
+8230 IF k% THEN SYS "XOS_SpriteOp",256+44,A%,"k",3,2,0
+8240 PROCs(r$,"k",2,1):ENDPROC
+8250 DEFPROCl(r$,k%):LOCAL a%,x%,y%:SYS "XOS_SpriteOp",256+25,A%,"k":SYS "XOS_SpriteOp",256+15,A%,"k",0,8,4,26
+8260 SYS "XOS_SpriteOp",256+24,A%,"k" TO ,,a%:a%!24=2:a%!28=17
+8270 FOR y%=0 TO 3:FOR x%=0 TO 7:SYS "XOS_SpriteOp",256+42,A%,"k",x%,y%,1,0:NEXT:NEXT
+8280 IF k% AND 1 THEN SYS "XOS_SpriteOp",256+29,A%,"k"
+8290 IF k% AND 2 THEN SYS "XOS_SpriteOp",256+44,A%,"k",3,2,0
+8300 PROCs(r$,"k",2,1):ENDPROC
+8310 DEFPROCc(r$,m%,w%,h%):LOCAL a%,b%,i%:SYS "XOS_SpriteOp",256+25,A%,"k":SYS "XOS_SpriteOp",256+15,A%,"k",0,w%,h%,m%
+8320 SYS "XOS_SpriteOp",256+24,A%,"k" TO ,,a%:b%=a%+a%!32
+8330 IF m%=25 THEN b%?0=&AA:b%?4=&55
+8340 IF m%=27 THEN FOR i%=0 TO 7:b%?i%=2*i%+(2*i%+1)*16:NEXT
+8350 IF m%=28 THEN FOR i%=0 TO 255:b%?i%=i%:NEXT
+8360 PROCs(r$,"k",0,0):ENDPROC
+8370 DEFPROCa(r$,k%):LOCAL a%,f%,m%:SYS "XOS_SpriteOp",256+25,A%,"k":PROCn("k",&901680B5,8,4):SYS "XOS_SpriteOp",256+29,A%,"k"
+8380 SYS "XOS_SpriteOp",256+24,A%,"k" TO ,,a%;f%:IF f% AND 1 THEN PROCr(" "+r$+" made",0):ENDPROC
+8390 PROCr(" "+r$+" mask",a%!0-a%!36):m%=a%+a%!36:IF k%=1 THEN m%?11=0
+8400 IF k%=2 THEN m%?11=128
+8410 PROCs(r$,"k",2,1):ENDPROC
+8420 DEFPROCg(r$,m%,d%):LOCAL s%,x%,y%:SYS "XOS_SpriteOp",256+25,A%,"k":SYS "XOS_SpriteOp",256+15,A%,"k",0,8,4,26
+8430 FOR y%=0 TO 3:FOR x%=0 TO 7:SYS "XOS_SpriteOp",256+42,A%,"k",x%,y%,(x%+y%) MOD 4,0:NEXT:NEXT
+8440 s%=U%:U%!0=m%:U%!4=m%:U%!8=d%:U%!12=d%:PROCs(r$,"k",5,3):ENDPROC
+8450 DEFPROCf(r$,w%,h%,a%,b%,c%,d%):LOCAL s%,x%,y%:SYS "XOS_SpriteOp",256+25,A%,"k":SYS "XOS_SpriteOp",256+15,A%,"k",0,w%,h%,26
+8460 FOR y%=0 TO h%-1:FOR x%=0 TO w%-1:SYS "XOS_SpriteOp",256+42,A%,"k",x%,y%,(x%+y%) MOD 4,0:NEXT:NEXT
+8470 s%=U%:U%!0=a%:U%!4=b%:U%!8=c%:U%!12=d%:PROCs(r$,"k",2,1):ENDPROC
+8480 DEFPROCv(r$,a%,b%,c%,d%):SYS "XOS_SpriteOp",256+25,A%,"k":PROCn("k",26,8,4):SYS "XOS_SpriteOp",256+29,A%,"k"
+8490 SYS "XOS_SpriteOp",256+44,A%,"k",a%,3-b%,0:SYS "XOS_SpriteOp",256+44,A%,"k",c%,3-d%,0:PROCs(r$,"k",2,1):ENDPROC
+8500 DEFPROCp:LOCAL r0%,f%,w%:SYS "XOS_SpriteOp",256+25,A%,"two":PROCn("two",26,4,4):SYS "XOS_SpriteOp",256+36,A%,"two",&22,0,0,0,0
+8510 SYS "OS_Byte",106,1:FOR w%=1 TO 4:SYS "OS_Byte",19:NEXT:SYS "XOS_SpriteOp",256+25,A%,"k":PROCn("k",26,8,4)
+8520 G%!12=-1:SYS "XOS_SpriteOp",256+36,A%,"k",&22,9,9,0,0 TO r0%;f%:PROCr("ptr sel",FNe(r0%,f%))
+8530 G%!0=-1:FOR w%=1 TO 4:SYS "OS_Byte",19:NEXT:PROCr(" sel flags",G%!0):PROCr(" sel x",G%!4):PROCr(" sel y",G%!8):PROCb("sel"):SYS "OS_Byte",106,1:ENDPROC
+reference GraphicsV's pointer position, which the replay's drivers do not give

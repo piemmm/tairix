@@ -692,7 +692,7 @@ extern "C" fn default_interrupt(_saved_regs: *mut SavedRegs) -> ! {
 }
 
 /// The single fail-closed thunk every default IDT slot points at: it saves
-/// the 15 GPRs in the [`SavedRegs`] order and reaches [`default_interrupt`]
+/// the 15 GPRs in the [`SavedRegs`] order and reaches `default_interrupt`
 /// with a pointer to them under the kernel `MXCSR`, aligned whatever the
 /// delivery left. The callee diverges, so nothing is restored.
 ///

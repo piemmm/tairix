@@ -279,11 +279,12 @@ impl Motion {
 fn overshoot(t: u8) -> u16 {
     // The classic back-out constants, carried in per-mille so the whole curve
     // is integer arithmetic.
+    const MILLE: i64 = 1000;
     const TENSION: i64 = 1702;
     const CUBIC: i64 = 2702;
-    let progress = i64::from(t) * 1000 / 255;
-    let d = progress - 1000;
-    let value = 1000 + (CUBIC * d * d * d) / 1_000_000_000 + (TENSION * d * d) / 1_000_000;
+    let progress = i64::from(t) * MILLE / 255;
+    let d = progress - MILLE;
+    let value = MILLE + (CUBIC * d * d * d) / MILLE.pow(3) + (TENSION * d * d) / MILLE.pow(2);
     u16::try_from(value.max(0)).unwrap_or(u16::MAX)
 }
 

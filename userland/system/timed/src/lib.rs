@@ -45,7 +45,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::rtc_ipc::RtcReading;
-use tairix_abi::time::{Duration64, Time64};
+use tairix_abi::time::{Duration64, Time64, NANOS_PER_SEC_U64};
 use tairix_abi::{Errno, FieldValue, WallClockReading, WallTimeState};
 use tairix_log::{Event, Field, Level, Sink};
 use tairix_net::addr::IpAddr;
@@ -1017,7 +1017,7 @@ pub const CONFIG_RETRY_ATTEMPTS: u32 = 8;
 /// userland event for "that driver bound", so the read climbs the same
 /// bounded ladder the configuration read does — a one-shot timer folded into
 /// the reactor's own deadline, never a spin.
-pub const RTC_RETRY_BASE_NANOS: u64 = 1_000_000_000;
+pub const RTC_RETRY_BASE_NANOS: u64 = NANOS_PER_SEC_U64;
 
 /// How many rungs the RTC ladder climbs before giving up.
 ///

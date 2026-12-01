@@ -66,7 +66,7 @@ mod tests {
         // The defect this split exists to stop: a caller one second into a
         // frame's wait must be left a frame's worth of budget, not a reading
         // the size of the machine's uptime.
-        let uptime = 3_600 * 1_000_000_000;
+        let uptime = 3_600 * tairix_abi::time::NANOS_PER_SEC_U64;
         let frame = 16_666_666;
         assert_eq!(remaining_ns(uptime + frame, uptime), frame);
     }

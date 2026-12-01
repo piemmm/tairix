@@ -83,7 +83,12 @@ fn statistics_without_replies_carry_no_rtt_line_and_no_errors_field() {
         received: 0,
         errors: 0,
     };
-    let text = statistics("host", summary, &RttStats::default(), 1_000_000_000);
+    let text = statistics(
+        "host",
+        summary,
+        &RttStats::default(),
+        tairix_abi::time::NANOS_PER_SEC_U64,
+    );
     assert!(text.contains("2 packets transmitted, 0 received, 100% packet loss, time 1000ms"));
     assert!(!text.contains("errors"));
     assert!(!text.contains("rtt"));

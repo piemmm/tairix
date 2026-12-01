@@ -20,7 +20,7 @@ use crate::bios::PowerError;
 use crate::dos::setup::{default_disk, SetupError};
 use crate::machine::{Machine, Template};
 use crate::storage::hdc::AttachError;
-use crate::time::{Nanos, NANOS_PER_SECOND};
+use crate::time::{Nanos, NANOS_PER_SEC_U64};
 
 /// The digest of [`reference_run`] on every Tier-1 target.
 ///
@@ -40,7 +40,7 @@ const FINGERPRINT: &[u8] = b"the reference run";
 
 /// The emulated time between checkpoints, and the checkpoints: to four
 /// seconds, past DOS's prompt.
-const STEP: Nanos = NANOS_PER_SECOND / 2;
+const STEP: Nanos = NANOS_PER_SEC_U64 / 2;
 const CHECKPOINTS: u64 = 8;
 
 /// Why the reference run could not be made.

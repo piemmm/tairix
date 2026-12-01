@@ -293,11 +293,23 @@ mod metal {
     const RAMFB_PIXEL_COUNT: usize =
         super::RAMFB_WIDTH_PX as usize * super::RAMFB_HEIGHT_PX as usize;
 
+    /// Bytes the ramfb surface's pixels fill.
+    const RAMFB_BYTES: usize = RAMFB_PIXEL_COUNT * core::mem::size_of::<u32>();
+
     /// The QEMU `virt` ramfb scan-out surface: `ramfb` scans guest RAM
     /// directly, so the kernel supplies the surface itself, as zero-filled
     /// BSS that keeps the pre-heap bring-up allocation-free. Written only
     /// through the console, under its discipline.
+    #[repr(C, align(4096))]
     struct RamfbSurface(UnsafeCell<[u32; RAMFB_PIXEL_COUNT]>);
+
+    // Page-aligned, and its pixels whole pages: a display driver granted the
+    // surface maps no kernel data beside it, and the memory dedicated to it is
+    // never refused for a partial page.
+    const _: () = assert!(
+        core::mem::align_of::<RamfbSurface>() == super::PAGE_SIZE
+            && RAMFB_BYTES.is_multiple_of(super::PAGE_SIZE)
+    );
 
     // SAFETY: reached only through the hosted console, whose slot discipline
     // serialises every access (written once pre-publication on the boot CPU,
@@ -313,7 +325,7 @@ mod metal {
         let doorbell_base = dma.base();
         let geometry = ramfb_geometry()?;
         let fb_base = crate::paging::image_phys(RAMFB_SURFACE.0.get().addr() as u64);
-        let fb_len_bytes = (RAMFB_PIXEL_COUNT * 4) as u64;
+        let fb_len_bytes = RAMFB_BYTES as u64;
         FwCfg::new(dma)
             .program_ramfb(&RamfbConfig {
                 phys_base: fb_base,

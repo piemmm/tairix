@@ -11,6 +11,7 @@ use crate::device_tests::{context, device, Clock};
 use crate::pipeline::tests::{rig, run, words, Rig};
 use crate::software::WORK_PER_CHECK;
 use crate::{Context, Error, Loss};
+use tairix_abi::time::NANOS_PER_MILLI as MILLISECOND;
 
 /// What every shader here starts with: a storage buffer of words at
 /// binding 0 and each invocation's global id.
@@ -59,8 +60,6 @@ fn timed(clock: &Clock, context: &Context, rig: &Rig, step: u64) -> (Result<(), 
     let readings = clock.readings.load(Ordering::SeqCst);
     (submitted.and_then(|()| context.status()), readings)
 }
-
-const MILLISECOND: u64 = 1_000_000;
 
 /// A device with room for the large programs some tests lower: each
 /// keeps host memory charged to its context.

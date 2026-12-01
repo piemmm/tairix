@@ -12,7 +12,7 @@ use tairix_abi::driver::encoder::{
     EncoderRequest, EncoderState, Phase, PipeLimits, ENCODER_ENDPOINTS,
 };
 use tairix_abi::hwlink::LinkRequest;
-use tairix_abi::{DriverError, Errno, CALL_DEADLINE_NONE};
+use tairix_abi::{DriverError, Errno, NO_TIMEOUT_NS};
 
 use crate::{EncoderClient, LinkCall};
 
@@ -169,7 +169,7 @@ fn a_posted_wait_has_no_deadline_and_is_reaped_once_the_connector_moves() {
     assert!(!client.is_waiting());
     assert_eq!(client.reap_wait(), Ok(None), "spent");
     let part = encoder.0.borrow();
-    assert_eq!(part.deadlines, [CALL_DEADLINE_NONE]);
+    assert_eq!(part.deadlines, [NO_TIMEOUT_NS]);
     assert_eq!(
         part.requests[0],
         EncoderRequest::Wait {

@@ -38,7 +38,7 @@ use tairix_abi::window_ipc::{
     AlertSeverity, DialogModality, LayerDepth, WindowEvent, WindowSizing, WindowTitle, WindowView,
     WINDOW_ENDPOINT,
 };
-use tairix_abi::{Errno, WaitSetOp, WaitSourceKind, CALL_DEADLINE_NONE};
+use tairix_abi::{Errno, WaitSetOp, WaitSourceKind, NO_TIMEOUT_NS};
 use tairix_raster::Surface;
 use tairix_rt::shm::SharedRegion;
 use tairix_rt::work::{Desk, Worker};
@@ -290,8 +290,7 @@ impl WindowTransport for RtWindowTransport {
     }
 
     fn post(&mut self, request: &[u8]) -> Result<u64, Errno> {
-        tairix_rt::call_post(WINDOW_ENDPOINT, request, CALL_DEADLINE_NONE)
-            .map_err(Errno::from_syscall)
+        tairix_rt::call_post(WINDOW_ENDPOINT, request, NO_TIMEOUT_NS).map_err(Errno::from_syscall)
     }
 
     fn reap(&mut self, ticket: u64, reply: &mut [u8]) -> Result<Option<usize>, Errno> {

@@ -4,7 +4,7 @@ use crate::cpu::bus::Escape;
 use crate::cpu::{linear, Bus, CpuModel, Seg};
 use crate::debug::probe::{Access, Direction, Hit};
 use crate::machine::{Exit, Machine, Template};
-use crate::time::NANOS_PER_MILLISECOND as MS;
+use crate::time::NANOS_PER_MILLI as MS;
 
 fn probed(template: Template) -> Board {
     let config = template.config();

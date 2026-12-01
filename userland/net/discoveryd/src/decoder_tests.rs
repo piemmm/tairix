@@ -18,8 +18,8 @@ use tairix_net::{IpAddr, Ipv4Addr};
 use tairix_sandbox::proto::ProtoError;
 use tairix_sandbox::session::{FrameOut, SessionService, SessionStep};
 
-const SEC: u64 = 1_000_000_000;
-const MS: u64 = 1_000_000;
+use tairix_abi::time::NANOS_PER_MILLI as MS;
+use tairix_abi::time::NANOS_PER_SEC_U64 as SEC;
 
 /// Collects every frame the decoder emits.
 #[derive(Default)]

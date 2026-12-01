@@ -42,7 +42,7 @@ use crate::storage::floppy::Floppy;
 use crate::storage::hdc::{DiskType, LowLevel};
 use crate::storage::imd::Image;
 use crate::storage::SECTOR;
-use crate::time::{CpuClock, Nanos, NANOS_PER_MILLISECOND as MS};
+use crate::time::{CpuClock, Nanos, NANOS_PER_MILLI as MS};
 use crate::video::raster::Area;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;

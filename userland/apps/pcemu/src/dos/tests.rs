@@ -1277,7 +1277,7 @@ fn a_machine_resumed_days_later_has_moved_on_to_the_day_and_time() {
         r.gpr[gpr::DX] = 0x0000;
     });
     // Suspended for two days, an hour and a half.
-    let away = (2 * 86_400 + 5_400) * crate::time::NANOS_PER_SECOND;
+    let away = (2 * 86_400 + 5_400) * crate::time::NANOS_PER_SEC_U64;
     crate::bios::resumed(&mut dos.m, away);
     let date = dos.call(|r| r.gpr[gpr::AX] = 0x2A00);
     assert_eq!(

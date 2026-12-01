@@ -12,6 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+tairix-abi = { path = "../abi", version = "=0.0.0" }
 # The decimal digits a sequence's parameters are written in, from a crate that
 # links no allocator, as this one links none.
 tairix-digits = { path = "../digits", version = "=0.0.0" }

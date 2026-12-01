@@ -6,13 +6,11 @@ use core::panic::PanicInfo;
 pub use tairix_arch_aarch64::irqmask::PortIrqControl as Interrupts;
 pub use tairix_arch_aarch64::SERIAL_SINK;
 
-/// What the boot trampoline hands `kernel_main`.
+/// What a vertical takes from the boot trampoline: nothing it reads, for
+/// QEMU's `-kernel` hands `kernel_main` no tree and a vertical reads the one
+/// its build embedded.
 #[derive(Clone, Copy, Debug)]
-pub struct Boot {
-    /// `x0`, the device tree's address: zero under QEMU's `-kernel`, so a
-    /// vertical reads the tree its build embedded.
-    pub dtb: u64,
-}
+pub struct Boot;
 
 pub(crate) fn exit_success() -> ! {
     tairix_arch_aarch64::qemu_exit::exit_success()
@@ -58,9 +56,13 @@ pub fn __serial_panic(info: &PanicInfo<'_>) -> ! {
 macro_rules! __port_entry {
     ($run:path) => {
         /// The boot trampoline's entry.
+        ///
+        /// # Safety
+        ///
+        /// Called once, by the trampoline on the boot CPU.
         #[no_mangle]
-        pub extern "C" fn kernel_main(dtb: u64) -> ! {
-            $run($crate::Boot { dtb })
+        pub unsafe extern "C" fn kernel_main(_tree: u64) -> ! {
+            $run($crate::Boot)
         }
     };
 }

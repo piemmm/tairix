@@ -130,8 +130,9 @@ static WATCHDOG_CALLBACK_FN: FnCell<WatchdogCallbackFn> = FnCell::empty();
 /// `SP_EL0`). The frame lets the callback unwind the *interrupted* context
 /// (its `x29`/`ELR`), which the live registers no longer hold once the
 /// handler is running — the source of the pre-silence backtrace a
-/// hard-lockup report renders.
-pub type WatchdogCallbackFn = extern "C" fn(CpuId, *const u64);
+/// hard-lockup report renders. Unsafe to call: the frame is live for the
+/// call.
+pub type WatchdogCallbackFn = unsafe extern "C" fn(CpuId, *const u64);
 
 /// Install the watchdog cadence callback.
 ///
@@ -292,14 +293,13 @@ fn in_kernel_text(addr: u64) -> bool {
 /// validated caller's return address), returning how many entries were
 /// written.
 ///
-/// Runs on the sampled CPU itself, over the kernel stack the interrupted
-/// context was executing on. The interrupted PC (`ELR_EL1`) is recorded
-/// verbatim; each caller frame is followed and validated by [`walk_frames`]
-/// — mapped (`AT S1E1R`, [`el1_readable`]), aligned, strictly above the
-/// exception frame and strictly increasing, with a return address inside
-/// the kernel's executable text ([`in_kernel_text`]) — so the walk is
-/// **fail-closed and bounded**, never faults inside the interrupt handler,
-/// and never emits a stack data word as if it were a caller.
+/// Runs on the sampled CPU, over the kernel stack the interrupted context
+/// was executing on. The interrupted PC (`ELR_EL1`) is recorded verbatim; a
+/// caller frame is followed only while it is mapped (`AT S1E1R`), aligned,
+/// strictly above the exception frame and the frame before it, with a return
+/// address inside the kernel's text, so the walk is bounded, never faults
+/// inside the interrupt handler, and never reports a stack data word as a
+/// caller.
 ///
 /// # Safety
 ///
@@ -422,7 +422,7 @@ fn arm(interval: u64) {
 /// first one-shot.
 ///
 /// Unlike the tickless preemption timer this stays armed for the CPU's
-/// lifetime — each sample re-arms the next ([`on_watchdog_interrupt`]) —
+/// lifetime — each sample re-arms the next (`on_watchdog_interrupt`) —
 /// so every online CPU keeps a fresh liveness heartbeat and runs the
 /// cross-CPU scan even when idle. The ~1 Hz cadence costs one timer
 /// interrupt per second per core, negligible against normal execution.
@@ -557,11 +557,17 @@ impl FiqPe for LocalPe {
 /// before the GIC end-of-interrupt handshake. Re-arming first guarantees
 /// the cadence continues even if the callback path is heavy. An absent
 /// callback re-arms and returns (fail-safe).
+///
+/// # Safety
+///
+/// `frame` is the live saved register frame the trap trampoline built for
+/// this interrupt.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub(crate) fn on_watchdog_interrupt(cpu: CpuId, frame: *const u64) {
+pub(crate) unsafe fn on_watchdog_interrupt(cpu: CpuId, frame: *const u64) {
     arm(WATCHDOG_INTERVAL_TICKS.load(Ordering::Relaxed));
     if let Some(cb) = WATCHDOG_CALLBACK_FN.load() {
-        cb(cpu, frame);
+        // SAFETY: the caller's contract makes `frame` live for the call.
+        unsafe { cb(cpu, frame) };
     }
 }
 
@@ -755,10 +761,9 @@ const MAX_PROBE_SPINS: u64 = 100_000_000;
 /// so this *measures* it: it routes the cadence PPI to Group 0, enables
 /// Group 0 as FIQ, arms a short one-shot, deliberately masks `DAIF.I`
 /// (leaving `DAIF.F` clear) so only a non-maskable FIQ can fire in the
-/// window, and waits a **bounded** interval (a counter deadline backed by
-/// [`MAX_PROBE_SPINS`]) for an FIQ to actually be taken
-/// ([`note_fiq_taken`]). This is a hardware-handshake spin with a bounded
-/// budget, not a steady-state busy-loop.
+/// window, and waits a bounded interval (a counter deadline with a spin
+/// ceiling) for an FIQ to actually be taken. This is a hardware-handshake
+/// spin with a bounded budget, not a steady-state busy-loop.
 ///
 /// **Fail closed:** if no FIQ arrives (the secure-world case) the perturbed
 /// group/enable state is restored *verbatim* from the values saved before

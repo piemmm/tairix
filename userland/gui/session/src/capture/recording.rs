@@ -29,7 +29,7 @@ use tairix_abi::recorder_ipc::{
     RECORDER_MESSAGE_MAX, RECORDER_RUN_PATH, RECORDER_SESSION_MESSAGE_MAX, RECORDER_SLOTS,
     RECORDER_START_DEADLINE_NS,
 };
-use tairix_abi::time::CivilTime;
+use tairix_abi::time::{CivilTime, NANOS_PER_SEC_U64};
 use tairix_abi::{load_failure_reason, Errno, ProcId};
 use tairix_display::fitted_damage;
 use tairix_geometry::{StaleFrames, Tiles, DAMAGE_TILE};
@@ -63,7 +63,7 @@ const INBOUND_BYTES: usize = 8 * (RECORDER_MESSAGE_MAX + 4);
 /// How long a recorder gone before it recorded anything is waited for to be
 /// reaped: its pipes can close before its exit can be read, and its exit says
 /// whether its program ever loaded.
-const EXIT_WAIT_NS: u64 = 1_000_000_000;
+const EXIT_WAIT_NS: u64 = NANOS_PER_SEC_U64;
 
 /// What a recorder is started and its slots granted through.
 pub trait RecorderHost {

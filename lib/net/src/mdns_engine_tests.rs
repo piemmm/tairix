@@ -5,6 +5,7 @@ use crate::addr::{Ipv4Addr, Ipv6Addr};
 use crate::mdns::{Service, TxtRecord, MAX_RECORDS_PER_KEY, TTL_HOST_SECS};
 use alloc::string::String;
 use alloc::vec::Vec;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 
 /// A buffer comfortably larger than anything these tests build.
 const BUF: usize = 4096;
@@ -1539,7 +1540,7 @@ fn a_cached_answer_about_to_expire_pulls_its_question_forward() {
         poll(&mut engine, point).is_none(),
         "gathered to a whole second"
     );
-    let second = at(point.saturating_total_nanos().div_ceil(1_000_000_000) * 1000);
+    let second = at(point.saturating_total_nanos().div_ceil(NANOS_PER_SEC_U64) * 1000);
     assert_eq!(engine.next_deadline(), Some(second));
     let (_, bytes) = poll(&mut engine, second).expect("the refreshing query");
     assert_eq!(questions(&bytes)[0].name, name("_ipp._tcp.local"));

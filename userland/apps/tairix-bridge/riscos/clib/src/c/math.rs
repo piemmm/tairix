@@ -25,7 +25,7 @@ use tairix_riscos_kernel::os::{Fail, Os, Regs};
 use tairix_softfloat::fpa_words;
 
 use super::errno::{self, EDOM, ERANGE};
-use super::fpa::{answer, biased_exponent, double, quietly, Unit, FRACTION};
+use super::fpa::{answer, answer_as_client, biased_exponent, double, quietly, Unit, FRACTION};
 use crate::kernel::context;
 
 /// `HUGE_VAL`: the largest double, as RISC OS 5.30's library has it.
@@ -133,21 +133,17 @@ fn give_settled_then_raised(
 ) -> Result<(), Fail> {
     let (value, raised) = quiet(work);
     let value = settled(os, regs, value, raised, Tiny::RangeError)?;
-    let rounding = [Exception::Underflow, Exception::Inexact]
+    let Some(rounding) = [Exception::Underflow, Exception::Inexact]
         .into_iter()
-        .find(|exception| raised & exception.flag() != 0);
-    let trapped = rounding.and_then(|exception| {
-        let mut unit = Unit::client(os);
-        let trapped = unit.raise(exception).err();
-        os.set_fpsr(unit.fpsr());
-        trapped
-    });
-    if let Some(exception) = trapped {
-        os.floating_point(exception)?;
-    } else {
+        .find(|exception| raised & exception.flag() != 0)
+    else {
         answer(os, value);
-    }
-    Ok(())
+        return Ok(());
+    };
+    answer_as_client(os, |unit| {
+        unit.raise(rounding)?;
+        Ok(value)
+    })
 }
 
 /// A function worked as the client's FPA, answered in F0, or its value for

@@ -147,6 +147,16 @@ impl GicMmio for MockGicMmio {
     }
 }
 
+/// A masked interface's priority mask lets no interrupt through, whatever it
+/// was opened to.
+#[test]
+fn a_masked_cpu_interface_signals_nothing() {
+    let gic = Gicv2::new(MockGicMmio::new());
+    gic.init_cpu_interface();
+    gic.mask_cpu_interface();
+    assert_eq!(gic.mmio.gicc_read(GICC_PMR), 0);
+}
+
 /// A line whose configuration ignores the write — a Secure one — is
 /// refused, not reported configured.
 #[test]

@@ -18,7 +18,7 @@ use tairix_digits::hex::digit;
 
 use crate::driver::filesystem::NodeTimes;
 use crate::le::{put_i64, put_u32, put_u64, read_i64, read_u32, read_u64};
-use crate::time::Time64;
+use crate::time::{Time64, NANOS_PER_SEC_U64};
 use crate::Errno;
 
 /// The entries of the default root view `/`, and the machine aliases of the
@@ -1945,7 +1945,7 @@ impl ReaddirFrom {
 /// The longest latency [`SyscallNumber::FS_WATCH`](crate::SyscallNumber::FS_WATCH)
 /// accepts: a watcher that wants changes less often than this wants a
 /// periodic re-read, not a watch.
-pub const DIR_WATCH_LATENCY_MAX_NS: u64 = 60 * 1_000_000_000;
+pub const DIR_WATCH_LATENCY_MAX_NS: u64 = 60 * NANOS_PER_SEC_U64;
 
 /// What one [`DirChangeBatch`] says about its watch.
 #[repr(u8)]
@@ -2212,7 +2212,7 @@ mod tests {
         StampChange, TimesChange, TimesKept, UnlinkFlags, FD_CWD, FS_MODE_MASK, FS_NAME_MAX,
         FS_PATH_MAX, FS_SYMLINK_MAX, FS_UMASK_BITS, FS_UMASK_QUERY,
     };
-    use crate::time::Time64;
+    use crate::time::{Time64, NANOS_PER_SEC};
     use crate::Errno;
     use alloc::vec;
 
@@ -2239,7 +2239,7 @@ mod tests {
         assert_eq!(refused(32, 2), Err(Errno::OutOfRange), "an unknown flag");
         assert_eq!(refused(36, 1), Err(Errno::OutOfRange), "the reserved word");
         assert_eq!(
-            refused(16, 1_000_000_000),
+            refused(16, NANOS_PER_SEC),
             Err(Errno::TimestampOutOfRange),
             "nanoseconds that are not canonical"
         );
@@ -2553,7 +2553,7 @@ mod tests {
         assert_eq!(&raw[60..64], &1u32.to_le_bytes());
         assert_eq!(NodeExpect::from_le_bytes(&raw), Ok(expect));
         let mut torn = raw;
-        torn[56..60].copy_from_slice(&1_000_000_000u32.to_le_bytes());
+        torn[56..60].copy_from_slice(&NANOS_PER_SEC.to_le_bytes());
         assert_eq!(
             NodeExpect::from_le_bytes(&torn),
             Err(Errno::TimestampOutOfRange)
@@ -2964,7 +2964,7 @@ mod tests {
         let mut buf = [0u8; DirEntry::HEADER_LEN + 1];
         entry.encode_into(&mut buf).expect("fits");
         // Corrupt the stamp's nanosecond field past its canonical bound.
-        buf[28..32].copy_from_slice(&1_000_000_000u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&NANOS_PER_SEC.to_le_bytes());
         assert_eq!(DirEntry::decode(&buf), Err(Errno::TimestampOutOfRange));
     }
 
@@ -3333,7 +3333,7 @@ mod tests {
             Err(Errno::BufferTooSmall)
         );
         let mut late = bytes;
-        late[16..20].copy_from_slice(&1_000_000_000u32.to_le_bytes());
+        late[16..20].copy_from_slice(&NANOS_PER_SEC.to_le_bytes());
         assert_eq!(
             DocumentStamp::from_bytes(&late),
             Err(Errno::TimestampOutOfRange)

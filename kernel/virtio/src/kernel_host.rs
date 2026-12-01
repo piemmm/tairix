@@ -291,7 +291,7 @@ impl<P: PageTable, S: Sink + Sync + ?Sized> VirtioHost for KernelVirtioHost<'_, 
         // One line serves every queue, so the driver re-scans every used ring
         // on a wake and the queue is no part of the wait. A finite budget
         // means a request is outstanding, which makes a quiet line a fault.
-        let outcome = if timeout_ns == u64::MAX {
+        let outcome = if timeout_ns == tairix_abi::NO_TIMEOUT_NS {
             self.line.await_event(timeout_ns)
         } else {
             self.line.await_completion(timeout_ns)

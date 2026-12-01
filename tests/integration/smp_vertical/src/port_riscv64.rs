@@ -1,9 +1,10 @@
-//! The riscv64 `virt` board: its harts from the tree the firmware hands the
-//! boot hart, numbered from zero so a hart's id is its dense id, and started
-//! through SBI HSM.
+//! The riscv64 `virt` board: the harts the kernel runs on from the tree the
+//! firmware hands the boot hart, the boot hart dense CPU 0 and the rest in
+//! the tree's order, started through SBI HSM.
 
-use tairix_arch_api::CpuId;
-use tairix_arch_riscv64::fdt::Fdt;
+use tairix_arch_api::wakeup::OneShot;
+use tairix_arch_api::{CpuId, BOOT_CPU};
+use tairix_arch_riscv64::sbi::HartId;
 use tairix_arch_riscv64::timer_hal::TimerHal;
 use tairix_arch_riscv64::{paging, preempt, sbi, smp, trap, RiscvArch, RiscvArchStorage};
 use tairix_itest_port_kernel::{fail, Boot};
@@ -14,6 +15,9 @@ use crate::interrupts::Ipi;
 use crate::tlb::{Shootdown, SHOOTDOWN_VADDR};
 use crate::{Refusal, Step};
 
+/// The board's arch handle, kept for the run.
+static ARCH: OnceCell<RiscvArch> = OnceCell::new();
+
 /// The riscv64 port.
 struct Riscv64;
 
@@ -21,7 +25,7 @@ impl Port for Riscv64 {
     type Arch = RiscvArch;
 
     fn current_cpu() -> CpuId {
-        smp::current_hartid()
+        smp::current_cpu()
     }
 
     fn set_secondary_entry(entry: extern "C" fn(CpuId) -> !) -> Result<(), Refusal> {
@@ -48,7 +52,7 @@ impl Ipi for Riscv64 {
         // place.
         unsafe {
             preempt::enable_ipi();
-            preempt::init_local_preempt(cpu, interval);
+            preempt::init_local_preempt(cpu, interval).map_err(|_| Refusal::Storage)?;
         }
         Ok(())
     }
@@ -58,7 +62,13 @@ impl Shootdown for Riscv64 {
     /// The firmware honours a remote fence rather than no-op an extension it
     /// lacks: its answer for a live hart is success.
     fn boot_holds(secondary: CpuId) -> Result<(), Step> {
-        let (mask, base) = sbi::hart_mask_for(secondary);
+        let hart = ARCH
+            .get()
+            .ok()
+            .flatten()
+            .and_then(|arch| arch.hart_of(secondary))
+            .ok_or(Step::Fence)?;
+        let (mask, base) = sbi::hart_mask_for(hart);
         let page = usize::try_from(SHOOTDOWN_VADDR).map_err(|_| Step::Fence)?;
         if sbi::remote_sfence_vma(mask, base, page, paging::PAGE_SIZE).is_success() {
             Ok(())
@@ -71,56 +81,53 @@ impl Shootdown for Riscv64 {
 /// The board `boot` hands over, and its timebase.
 fn board(boot: Boot) -> Result<(Board<RiscvArch>, u64), Refusal> {
     static STORAGE: RiscvArchStorage<MOST_CPUS> = RiscvArchStorage::new();
-    static STACKS: smp::SecondaryStackPool<MOST_CPUS> = smp::SecondaryStackPool::new();
-    static ARCH: OnceCell<RiscvArch> = OnceCell::new();
+    static STACKS: [smp::SecondaryStack; MOST_CPUS] =
+        [const { smp::SecondaryStack::new() }; MOST_CPUS];
 
-    // SAFETY: `a1` addresses the tree the firmware keeps for the guest's life.
-    let fdt = unsafe { Fdt::from_ptr(boot.dtb as *const u8) }.map_err(|_| Refusal::Board)?;
+    let fdt = boot.tree().map_err(|_| Refusal::Board)?;
     let timebase = fdt
         .timebase_frequency()
         .filter(|&hz| hz != 0)
         .ok_or(Refusal::Clock)?;
-    let mut harts: [CpuId; MOST_CPUS] = [0; MOST_CPUS];
-    let mut declared = 0;
-    let mut numbered = true;
-    fdt.each_cpu(|cpu| {
-        let hart = CpuId::try_from(cpu.reg)
-            .ok()
-            .filter(|&hart| usize::try_from(hart) == Ok(declared));
-        match (harts.get_mut(declared), hart) {
-            (Some(slot), Some(hart)) => {
-                *slot = hart;
-                declared += 1;
-            }
-            _ => numbered = false,
+    let boot_hart = boot.hart().ok_or(Refusal::BootCpu)?;
+    let mut harts = [boot_hart; MOST_CPUS];
+    let (mut count, mut boot_named, mut fits) = (1, false, true);
+    tairix_arch_riscv64::fdt::each_hart(&fdt, |hart| {
+        if hart.id == boot_hart {
+            boot_named = true;
+        } else if let Some(slot) = harts.get_mut(count) {
+            *slot = hart.id;
+            count += 1;
+        } else {
+            fits = false;
         }
     })
     .map_err(|_| Refusal::Board)?;
-    let harts = harts
-        .get(..declared)
-        .filter(|harts| numbered && harts.len() >= 2)
+    if !boot_named {
+        return Err(Refusal::BootCpu);
+    }
+    let harts: &[HartId] = harts
+        .get(..count)
+        .filter(|harts| fits && harts.len() >= 2)
         .ok_or(Refusal::Topology)?;
-    let boot_hart = CpuId::try_from(boot.hartid)
-        .ok()
-        .filter(|&hart| usize::try_from(hart).is_ok_and(|hart| hart < harts.len()))
-        .ok_or(Refusal::BootCpu)?;
-    let arch = RiscvArch::with_harts(&STORAGE, boot_hart, timebase, harts);
-    STACKS.register().map_err(|_| Refusal::Storage)?;
-    let cpus = CpuId::try_from(harts.len()).map_err(|_| Refusal::Topology)?;
+    let arch = STORAGE.arch(timebase, harts).ok_or(Refusal::Arch)?;
+    smp::register_secondary_stacks(&STACKS).map_err(|_| Refusal::Storage)?;
     let board = Board {
+        cpus: arch.cpu_count(),
         arch: keep(&ARCH, arch)?,
-        boot: boot_hart,
-        cpus,
+        boot: BOOT_CPU,
     };
     Ok((board, timebase))
 }
 
 /// The IPI vertical on the board `boot` hands over.
 pub fn ipi(boot: Boot) -> ! {
-    static PREEMPT: preempt::PreemptStorage<MOST_CPUS> = preempt::PreemptStorage::new();
+    static PREEMPT: [OneShot; MOST_CPUS] = [const { OneShot::new() }; MOST_CPUS];
 
     let brought_up = board(boot).and_then(|ready| {
-        PREEMPT.register().map_err(|_| Refusal::Storage)?;
+        preempt::ONE_SHOTS
+            .register(&PREEMPT)
+            .map_err(|_| Refusal::Storage)?;
         Ok(ready)
     });
     match brought_up {

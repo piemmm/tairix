@@ -109,7 +109,8 @@ fn forward(callback: Option<SyscallDispatchFn>, frame: &mut SyscallFrame) -> boo
         return false;
     };
     let args = frame.args;
-    frame.args[0] = callback(frame.number, &raw const args);
+    // SAFETY: `args` is this frame's local copy, live for the call.
+    frame.args[0] = unsafe { callback(frame.number, &raw const args) };
     true
 }
 
@@ -155,7 +156,10 @@ mod tests {
     static LAST_NUMBER: AtomicU64 = AtomicU64::new(0);
     static LAST_ARG0: AtomicU64 = AtomicU64::new(0);
 
-    extern "C" fn host_dispatch(number: u64, args_ptr: *const [u64; SYSCALL_MAX_ARGS]) -> u64 {
+    unsafe extern "C" fn host_dispatch(
+        number: u64,
+        args_ptr: *const [u64; SYSCALL_MAX_ARGS],
+    ) -> u64 {
         // SAFETY: `args_ptr` points at the live `args` array `forward` built
         // from the frame; reading it for the duration of the call is sound.
         let args = unsafe { &*args_ptr };

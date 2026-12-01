@@ -2,7 +2,7 @@
 //! `tairix-kernel` binary — `plans/PI.md` RV-P1 / RV-P2.
 //!
 //! [`boot`] is the single entry point. The binary's
-//! `extern "C" fn kernel_main(hartid, dtb)` (called from the arch
+//! `unsafe extern "C" fn kernel_main(hartid, dtb)` (called from the arch
 //! port's [`tairix_arch_riscv64::entry`] trampoline, `boot.s` →
 //! `entry.rs`) forwards to it after `boot.s` has established the boot
 //! stack and zeroed `.bss` on the boot hart. It performs the BSP
@@ -11,7 +11,7 @@
 //! [`tairix_kernel_core::kernel_main`]:
 //!
 //! 1. Enable the Sv39 identity MMU and install the S-mode trap vector
-//!    ([`enable_mmu_and_vectors`]) so the `kernel_core` allocator /
+//!    (`enable_mmu_and_vectors`) so the `kernel_core` allocator /
 //!    scheduler atomics run on Normal cacheable memory and a fault
 //!    during bring-up is taken to a handler — the riscv64 analogue of
 //!    the aarch64 P6c-2 step. Install the production callbacks
@@ -61,14 +61,17 @@
 //! [`tairix_arch_riscv64::halt_current_hart`] (fail closed).
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use tairix_arch_api::fdtwalk::FdtPlatform;
-use tairix_arch_api::{CpuId, SchedulerArch, BOOT_CPU};
+use tairix_arch_api::{CpuFeatureSet, CpuId, SchedulerArch, BOOT_CPU};
 use tairix_arch_riscv64::context_hal::ContextSwitchHal;
+use tairix_arch_riscv64::cpufeatures::CpuFeatureDetect;
 use tairix_arch_riscv64::fdt::Fdt;
 use tairix_arch_riscv64::irqmask::{SstatusIrqControl, SstatusState};
 use tairix_arch_riscv64::paging::{self, AddressSpace, PageTablePool};
-use tairix_arch_riscv64::{halt_current_hart, serial, trap, RiscvArch, RiscvArchStorage};
+use tairix_arch_riscv64::sbi::HartId;
+use tairix_arch_riscv64::{halt_current_hart, serial, smp, trap, RiscvArch};
 use tairix_kernel_core::boot_audit_ring::{
     boot_audit_clock, BootAuditRing, BOOT_AUDIT_RING_CAPACITY,
 };
@@ -77,24 +80,12 @@ use tairix_kernel_core::{
 };
 use tairix_kernel_mem::{BootMemoryMap, MemoryRegion, PhysAddr, RegionKind, PAGE_SIZE};
 use tairix_kernel_sched_api::SchedulerConfig;
-use tairix_log::{log, Event, EventId, Field, Level, Sink, TeeSink};
+use tairix_log::{log, Event, Field, Level, Sink, TeeSink};
 use tairix_sync::InterruptControl;
 
+use crate::boot_record::{flag, BOOT_INIT_FAILED, BOOT_REACHED, SECONDARY_PARKED};
+use crate::cpu_topology::per_cpu_slots;
 use crate::dispatch_core::{install_production_callbacks, DISPATCH_SLOT};
-
-/// Audit event id emitted on a boot-init failure. Shares the
-/// `4000..5000` `kernel/core` range and the top-of-range slot the
-/// x86_64 pipeline uses for the same "init failed before `kernel_main`"
-/// signal, so external audit consumers decode one stable id across
-/// arches.
-const KERNEL_BOOT_INIT_FAILED: EventId = EventId(4099);
-
-/// Audit event: the riscv64 production kernel reached its RV-P2 paged
-/// boot init point (Sv39 MMU enabled, trap vector + `ecall` dispatch
-/// installed). Shares the `kernel/core`-owned `4000..5000` range and the
-/// `4097` "reached" slot the aarch64 boot pipeline uses; only one arch's
-/// boot module compiles per image, so the id never collides at runtime.
-const KERNEL_BOOT_RISCV64_REACHED: EventId = EventId(4097);
 
 /// Boot-time page-table frame source for the boot root.
 ///
@@ -106,17 +97,6 @@ const KERNEL_BOOT_RISCV64_REACHED: EventId = EventId(4097);
 /// monotonic and never freed). The real per-process page tables are
 /// built over the `kernel/mem` frame allocator at a later stage.
 static BOOT_PAGE_TABLES: PageTablePool = PageTablePool::new();
-
-/// Stable `"true"`/`"false"` audit-field value for a boolean condition.
-/// Keeping the boot log to `&'static str` fields means the path takes no
-/// allocation and cannot panic.
-const fn yes_no(value: bool) -> &'static str {
-    if value {
-        "true"
-    } else {
-        "false"
-    }
-}
 
 extern "C" {
     /// One byte past the end of the kernel image (including the boot
@@ -145,6 +125,8 @@ fn kernel_end_addr() -> u64 {
 #[derive(Debug)]
 pub struct RiscvBinArch {
     arch: RiscvArch,
+    /// Each CPU's extensions, read from its own hart's device-tree node.
+    features: CpuFeatureDetect,
     /// The boot CPU's model name, discovered once at boot from the
     /// device tree's cpu `compatible` (S-mode cannot read the M-mode
     /// identity CSRs, so the tree is the only source); `None` when the
@@ -153,11 +135,19 @@ pub struct RiscvBinArch {
 }
 
 impl RiscvBinArch {
-    /// Wrap `arch` (and the boot-discovered CPU name) so it can be
-    /// handed to `kernel_core::kernel_main`.
+    /// Wrap `arch`, each CPU's extensions, and the boot-discovered CPU name
+    /// so they can be handed to `kernel_core::kernel_main`.
     #[must_use]
-    pub const fn new(arch: RiscvArch, cpu_name: Option<tairix_abi::CpuName>) -> Self {
-        Self { arch, cpu_name }
+    pub const fn new(
+        arch: RiscvArch,
+        features: CpuFeatureDetect,
+        cpu_name: Option<tairix_abi::CpuName>,
+    ) -> Self {
+        Self {
+            arch,
+            features,
+            cpu_name,
+        }
     }
 }
 
@@ -263,13 +253,9 @@ impl KernelArch for RiscvBinArch {
     }
 
     fn cpu_features(&self) -> Option<&dyn tairix_arch_api::CpuFeatures> {
-        // The riscv64 `misa` + device-tree `riscv,isa` detector; each hart
-        // folds its own detected set into the migration-safe common set
-        // delivered to every process (`kernel/core::cpuops`). The detector is a
-        // stateless `const` value, so a `'static` reference to it is sound.
-        const DETECT: tairix_arch_riscv64::cpufeatures::CpuFeatureDetect =
-            tairix_arch_riscv64::cpufeatures::CpuFeatureDetect::new();
-        Some(&DETECT)
+        // Each hart folds its own set into the migration-safe common set
+        // delivered to every process (`kernel/core::cpuops`).
+        Some(&self.features)
     }
 
     fn core_clock(&self) -> Option<&dyn tairix_arch_api::CoreClock> {
@@ -291,6 +277,12 @@ impl KernelArch for RiscvBinArch {
         // generic (`riscv`) compatible stays an honest `None` (the boot
         // facts record "unknown"), never a guessed name.
         self.cpu_name
+    }
+
+    fn secondary_bringup(&self) -> Option<&dyn tairix_arch_api::SecondaryBringup> {
+        // SBI HSM `hart_start`; a hart the boot could not ready fails its
+        // start closed inside `start_secondary`, which `kernel_main` audits.
+        Some(&self.arch)
     }
 
     fn ticks_to_ns(&self, ticks: u64) -> u64 {
@@ -376,7 +368,7 @@ impl KernelArch for RiscvBinArch {
         // running a sole task takes no timer ticks. The kernel keeps
         // `sstatus.SIE == 0`, so a tick is *taken* only while a U-mode task
         // runs (the privilege rule U < S).
-        arm_preemption(self.arch.timebase_hz());
+        arm_preemption(self.arch.timebase_hz(), self.arch.cpu_count())?;
         // Every source stays masked until a driver arms its own line.
         #[cfg(all(freestanding, kernel_isa = "riscv64"))]
         crate::riscv64::irq::install_dispatch(table);
@@ -492,16 +484,8 @@ const _RISCV_BIN_ARCH_HALT_RETURNS_NEVER: fn(&RiscvBinArch) -> ! =
 #[cfg(all(freestanding, kernel_isa = "riscv64"))]
 const PREEMPT_TICK_HZ: u64 = tairix_arch_api::timer::DEFAULT_PREEMPT_QUANTUM_HZ;
 
-/// Caller-owned per-hart preemption backing for the production boot hart.
-///
-/// Sized to the harts the boot brings up, [`BOOT_HARTS`]. Published once by
-/// [`arm_preemption`].
-#[cfg(all(freestanding, kernel_isa = "riscv64"))]
-static PREEMPT_STORAGE: tairix_arch_riscv64::preempt::PreemptStorage<BOOT_HARTS> =
-    tairix_arch_riscv64::preempt::PreemptStorage::new();
-
-/// Set up tickless supervisor-timer preemption on the boot hart: register
-/// the per-hart preempt storage, install the trap callbacks
+/// Set up tickless supervisor-timer preemption on the boot hart: publish
+/// a one-shot for each of the `cpu_count` harts, install the trap callbacks
 /// ([`crate::riscv64_preempt_wiring::install_callbacks`]), record the
 /// per-quantum interval from [`PREEMPT_TICK_HZ`], and enable the timer and
 /// reschedule-IPI sources (`sie.STIE` / `sie.SSIE`) — but leave the timer
@@ -535,20 +519,19 @@ static PREEMPT_STORAGE: tairix_arch_riscv64::preempt::PreemptStorage<BOOT_HARTS>
 /// fail-safe. The boot pipeline already refuses a
 /// zero/absent `timebase-frequency` (`BootError::NoTimebase`), so this is
 /// defence-in-depth.
-fn arm_preemption(timebase_hz: u64) {
+fn arm_preemption(timebase_hz: u64, cpu_count: u32) -> Result<(), &'static str> {
     #[cfg(all(freestanding, kernel_isa = "riscv64"))]
     {
         use tairix_arch_riscv64::preempt;
 
         if timebase_hz == 0 {
-            return;
+            return Ok(());
         }
 
-        // Set-once per boot; a stray re-call fails closed by halting rather
-        // than re-pointing the live per-hart slices.
-        if PREEMPT_STORAGE.register().is_err() {
-            halt_current_hart();
-        }
+        // Set-once per boot; a stray re-call, or a heap that cannot give the
+        // slots, fails the phase rather than run harts whose quanta nothing
+        // would honour.
+        crate::cpu_topology::publish_one_shots(&preempt::ONE_SHOTS, cpu_count)?;
 
         // Install every trap callback before any source is unmasked, so a
         // delivered trap already has a handler.
@@ -556,24 +539,26 @@ fn arm_preemption(timebase_hz: u64) {
 
         let interval = tairix_arch_api::timer::interval_for_hz(timebase_hz, PREEMPT_TICK_HZ);
 
-        // SAFETY: this is the boot hart (id 0); the callbacks are installed
-        // (above), the per-hart storage is registered (above), and the trap
-        // vector is installed (`enable_mmu_and_vectors`, before
-        // `kernel_main`). Neither call sets `sstatus.SIE`, so no trap is
-        // taken until a U-mode task runs.
+        // SAFETY: this is the boot hart; the callbacks are installed
+        // (above), the one-shots published (above), and the trap vector
+        // installed (`enable_mmu_and_vectors`, before `kernel_main`).
+        // Neither call sets `sstatus.SIE`, so no trap is taken until a
+        // U-mode task runs.
         //
         // `enable_ipi` is not optional: `wfi` resumes only for *locally*
         // enabled sources, so without `sie.SSIE` a `send_ipi` neither wakes
         // the idle park nor ever traps to be acknowledged.
         unsafe {
             preempt::enable_ipi();
-            preempt::init_local_preempt(0, interval);
+            preempt::init_local_preempt(BOOT_CPU, interval)
+                .map_err(|_| "the boot hart has no per-CPU timer")?;
         }
     }
     #[cfg(not(all(freestanding, kernel_isa = "riscv64")))]
     {
-        let _ = timebase_hz;
+        let _ = (timebase_hz, cpu_count);
     }
+    Ok(())
 }
 
 /// The system console device the riscv64 boot path installs on
@@ -625,7 +610,7 @@ const SBI_CONSOLE_POLL_INTERVAL_NS: u64 = 1_000_000;
 /// short-read contract this trait is written to. Unlike aarch64's
 /// `UartConsoleRead` and x86_64's `Com1ConsoleRead` there is no receive
 /// interrupt behind it, so this backing declares
-/// [`SBI_CONSOLE_POLL_INTERVAL_NS`] and the shared blocking reader parks on
+/// `SBI_CONSOLE_POLL_INTERVAL_NS` and the shared blocking reader parks on
 /// a one-shot timer for that long rather than forever. Without a read half
 /// at all the port could write a prompt but never read the answer, which
 /// left the interactive root unlock unreachable on this port alone.
@@ -714,9 +699,18 @@ pub static RISCV_UART_CONSOLES: [tairix_kernel_core::ConsoleDevice; 1] =
 /// Failure modes of [`boot`] and [`enable_paging_and_direct_map`].
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum BootError {
-    /// The boot hart was not hart 0; the single-hart slice only brings
-    /// up logical CPU 0 on the boot hart.
-    UnexpectedHart,
+    /// The boot hart's id is wider than a device-tree `cpu` node names.
+    BootHartOutOfRange,
+    /// The heap could not give the discovered harts' list.
+    CpuTopology,
+    /// The heap could not give the per-CPU tables the discovered harts are
+    /// run over.
+    CpuSlots,
+    /// The heap could not give the secondary harts' slots.
+    SecondaryStacks,
+    /// The secondaries' slots or entry were already published: the boot ran
+    /// twice.
+    SecondariesPublished,
     /// The device tree at `a1` could not be parsed.
     Fdt,
     /// The device tree advertised no `/memory` node.
@@ -749,7 +743,11 @@ impl BootError {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::UnexpectedHart => "unexpected_boot_hart",
+            Self::BootHartOutOfRange => "boot_hart_out_of_range",
+            Self::CpuTopology => "cpu_topology_allocation_failed",
+            Self::CpuSlots => "cpu_slots_allocation_failed",
+            Self::SecondaryStacks => "secondary_stacks_allocation_failed",
+            Self::SecondariesPublished => "secondaries_already_published",
             Self::Fdt => "fdt_parse_failed",
             Self::NoMemoryMap => "no_memory_map",
             Self::NoTimebase => "no_timebase_frequency",
@@ -762,29 +760,8 @@ impl BootError {
     }
 }
 
-/// Build the physical-memory map from the device tree at `dtb`:
-/// reserve everything from RAM base through the end of the kernel image
-/// + boot heap (`__kernel_end`), then mark the remainder usable.
-///
-/// [`try_boot`] builds the same map through [`memory_map_from_fdt`], from the
-/// tree it has already parsed.
-///
-/// # SAFETY-INVARIANT
-///
-/// `dtb` must be the verbatim `a1` value OpenSBI handed the boot hart —
-/// a pointer to a valid flattened device tree readable for the life of
-/// the kernel. The arch port's `boot.s` forwards it unchanged.
-fn build_boot_memory_map(dtb: u64) -> Result<BootMemoryMap, BootError> {
-    // SAFETY: `dtb` is the verbatim `a1` pointer from OpenSBI (see the
-    // SAFETY-INVARIANT above); it addresses a valid flattened device
-    // tree that lives for the life of the guest. `Fdt::from_ptr`
-    // validates the magic and bounds the blob before any further read.
-    let fdt = unsafe { Fdt::from_ptr(dtb as *const u8) }.map_err(|_| BootError::Fdt)?;
-    memory_map_from_fdt(&fdt, dtb)
-}
-
-/// Build the [`BootMemoryMap`] from an already-parsed `fdt` whose blob lives
-/// at physical `dtb_base`.
+/// Build the [`BootMemoryMap`] from `fdt`, whose blob the identity map
+/// reaches at its physical address.
 ///
 /// The kernel image + boot heap `[ram_base, __kernel_end]` is reserved, the
 /// remainder is usable — and the device-tree blob itself is reserved out of
@@ -794,7 +771,7 @@ fn build_boot_memory_map(dtb: u64) -> Result<BootMemoryMap, BootError> {
 /// (`tairix_kernel_mem::ramtest`) would write into, destroying the tree every later
 /// consumer (device discovery, the QEMU scenarios) still reads. The blob is
 /// live for the life of the kernel, so it is reserved like the kernel image.
-fn memory_map_from_fdt(fdt: &Fdt<'_>, dtb_base: u64) -> Result<BootMemoryMap, BootError> {
+fn memory_map_from_fdt(fdt: &Fdt<'_>) -> Result<BootMemoryMap, BootError> {
     let (ram_base, ram_size) = fdt.first_memory_region().ok_or(BootError::NoMemoryMap)?;
     let ram_end = ram_base
         .checked_add(ram_size)
@@ -818,7 +795,12 @@ fn memory_map_from_fdt(fdt: &Fdt<'_>, dtb_base: u64) -> Result<BootMemoryMap, Bo
     // Reserve the whole frames the DTB blob occupies out of the usable
     // window, so the tree survives both the allocator and the RAM self-test
     // — the one shared reservation both DTB-bearing ports call.
-    crate::mem_map::reserve_blob_frames(&mut memory_map, dtb_base, fdt.total_size() as u64);
+    let blob = fdt.blob();
+    crate::mem_map::reserve_blob_frames(
+        &mut memory_map,
+        blob.as_ptr().addr() as u64,
+        blob.len() as u64,
+    );
     Ok(memory_map)
 }
 
@@ -913,7 +895,7 @@ fn install_direct_physical_map(map: &BootMemoryMap, fdt: &Fdt<'_>) -> Result<(),
 
 /// Bring this hart's paging up exactly as the production boot does: the Sv39
 /// boot identity space over the reserved boot pool, then the direct physical
-/// map sized from the RAM the tree at `dtb` describes.
+/// map sized from the RAM `fdt` describes.
 ///
 /// Exposed because this port's spawn producer reaches a child's page tables
 /// *through* that map, so an integration chassis that drives the production
@@ -932,30 +914,14 @@ fn install_direct_physical_map(map: &BootMemoryMap, fdt: &Fdt<'_>) -> Result<(),
 /// ends above the window every process root carries. On any of them the
 /// caller fails closed rather than spawning through a map it does not have.
 ///
-/// # SAFETY-INVARIANT
-///
-/// `dtb` is the verbatim `a1` device-tree pointer OpenSBI handed the boot
-/// hart, and this runs once on that hart before any secondary is started.
-pub fn enable_paging_and_direct_map(dtb: u64) -> Result<(), BootError> {
+/// Runs once, on the boot hart, before any secondary is started.
+pub fn enable_paging_and_direct_map(fdt: &Fdt<'static>) -> Result<(), BootError> {
     if !enable_boot_mmu() {
         return Err(BootError::MmuEnableFailed);
     }
-    let map = build_boot_memory_map(dtb)?;
-    // SAFETY: `dtb` is the firmware tree the memory map was just read from,
-    // identity-mapped and immutable for the kernel's life.
-    let fdt = unsafe { Fdt::from_ptr(dtb as *const u8) }.map_err(|_| BootError::Fdt)?;
-    install_direct_physical_map(&map, &fdt)
+    let map = memory_map_from_fdt(fdt)?;
+    install_direct_physical_map(&map, fdt)
 }
-
-/// The harts the production boot brings up: the boot hart alone, since no
-/// secondary is started yet (`plans/OPEN-DEFECTS.md` D2039). Every per-hart
-/// backing here, and a chassis's, is sized from it.
-pub const BOOT_HARTS: usize = 1;
-
-/// [`BOOT_HARTS`] as the CPU count the boot hand-off carries.
-// A handful of harts is far below `u32::MAX`, so the narrowing cannot truncate.
-#[allow(clippy::cast_possible_truncation)]
-const BOOT_HART_COUNT: u32 = BOOT_HARTS as u32;
 
 /// Make every kernel heap's lock mask this CPU's interrupts for its hold, so
 /// an interrupt never reenters the allocator under a lock its own mainline
@@ -963,6 +929,155 @@ const BOOT_HART_COUNT: u32 = BOOT_HARTS as u32;
 /// whichever CPU runs them, so one install covers every CPU and every heap.
 pub fn install_heap_irq_control() {
     tairix_kalloc::install_irq_control(kalloc_irq_disable, kalloc_irq_restore);
+}
+
+/// The harts the kernel runs on, in dense-id order — the boot hart first —
+/// and the extensions each one's own `riscv,isa` names.
+#[derive(Debug)]
+pub struct BootHarts {
+    ids: Vec<HartId>,
+    features: Vec<CpuFeatureSet>,
+}
+
+impl BootHarts {
+    /// The harts `fdt` describes that the kernel runs on
+    /// ([`tairix_arch_riscv64::fdt::each_hart`]), ordered by
+    /// [`crate::cpu_topology::order_cpus`]: a tree that names none, or not
+    /// the boot hart `boot`, runs `boot` alone.
+    ///
+    /// # Errors
+    ///
+    /// [`BootError::CpuTopology`] when the heap cannot give the list.
+    pub fn discover(fdt: &Fdt<'_>, boot: HartId) -> Result<Self, BootError> {
+        let mut named = 0;
+        let walk = tairix_arch_riscv64::fdt::each_hart(fdt, |_| named += 1);
+        let mut found = Vec::new();
+        found
+            .try_reserve_exact(named)
+            .map_err(|_| BootError::CpuTopology)?;
+        if walk.is_ok() {
+            // Reserved above, so no push reallocates.
+            let _ = tairix_arch_riscv64::fdt::each_hart(fdt, |hart| found.push(hart));
+        }
+        let mut found_ids = Vec::new();
+        found_ids
+            .try_reserve_exact(found.len())
+            .map_err(|_| BootError::CpuTopology)?;
+        found_ids.extend(found.iter().map(|hart| hart.id));
+        let ids = crate::cpu_topology::order_cpus(&found_ids, boot)
+            .map_err(|_| BootError::CpuTopology)?;
+        let mut features = Vec::new();
+        features
+            .try_reserve_exact(ids.len())
+            .map_err(|_| BootError::CpuTopology)?;
+        // The order is the boot hart, then the rest as the tree lists them
+        // (or the boot hart alone), so one pass pairs each with its node.
+        let mut rest = found.iter().filter(|hart| hart.id != boot);
+        for &id in &ids {
+            let node = if id == boot {
+                found.iter().find(|hart| hart.id == boot)
+            } else {
+                rest.next().filter(|hart| hart.id == id)
+            };
+            features.push(node.map_or(CpuFeatureSet::EMPTY, |hart| hart.features));
+        }
+        Ok(Self { ids, features })
+    }
+
+    /// The arch handle over per-CPU tables exactly as long as the harts.
+    ///
+    /// # Errors
+    ///
+    /// [`BootError::CpuSlots`] when the heap cannot give the tables.
+    pub fn arch(&self, timebase_hz: u64) -> Result<RiscvArch, BootError> {
+        let count = self.ids.len();
+        let cpu_to_hartid = per_cpu_slots(count).ok_or(BootError::CpuSlots)?;
+        // No IPI is counted beyond the host's own tests.
+        RiscvArch::with_cpu_slices(cpu_to_hartid, &[], timebase_hz, &self.ids)
+            .ok_or(BootError::CpuSlots)
+    }
+
+    /// The feature detector reporting each CPU's own extensions, kept for the
+    /// kernel's life.
+    ///
+    /// # Errors
+    ///
+    /// [`BootError::CpuSlots`] when the heap cannot give the table.
+    pub fn features(self) -> Result<CpuFeatureDetect, BootError> {
+        let mut per_cpu = Vec::new();
+        per_cpu
+            .try_reserve_exact(self.features.len())
+            .map_err(|_| BootError::CpuSlots)?;
+        per_cpu.extend_from_slice(&self.features);
+        Ok(CpuFeatureDetect::per_cpu(Vec::leak(per_cpu)))
+    }
+}
+
+/// Ready every secondary of a `cpu_count`-CPU machine to be started into
+/// [`production_secondary_entry`]: their slots, kept for the kernel's life,
+/// and the entry. A single CPU readies nothing.
+fn prepare_secondaries(cpu_count: u32) -> Result<(), BootError> {
+    if cpu_count <= 1 {
+        return Ok(());
+    }
+    let count = usize::try_from(cpu_count).map_err(|_| BootError::CpuSlots)?;
+    // SAFETY: all-zero bytes are a valid `SecondaryStack`: zero atomics and a
+    // byte array.
+    let stacks = unsafe { crate::cpu_topology::zeroed_per_cpu_slots::<smp::SecondaryStack>(count) }
+        .ok_or(BootError::SecondaryStacks)?;
+    smp::register_secondary_stacks(stacks).map_err(|_| BootError::SecondariesPublished)?;
+    smp::set_secondary_entry(production_secondary_entry)
+        .map_err(|_| BootError::SecondariesPublished)
+}
+
+/// The entry every started secondary hart runs, on its own slot with
+/// translation on: its timer and reschedule IPI armed, and no device
+/// interrupt, which the boot hart alone takes; then the live kernel's
+/// dispatch loop.
+///
+/// The kernel-core hand-off was published before the hart was started, so a
+/// refusal from `run_secondary` is a genuine fault: it is logged and the hart
+/// parks, failing closed.
+extern "C" fn production_secondary_entry(cpu: CpuId) -> ! {
+    #[cfg(all(freestanding, kernel_isa = "riscv64"))]
+    {
+        use tairix_arch_riscv64::preempt;
+        // SAFETY: on `cpu`, its trap vector installed by the port's
+        // secondary entry; the boot hart published the one-shots and
+        // installed every trap callback before starting any hart, and set
+        // the quantum this hart takes.
+        let armed = unsafe {
+            trap::disable_interrupt_sources();
+            preempt::enable_ipi();
+            preempt::init_local_preempt(cpu, preempt::ONE_SHOTS.interval_ticks(BOOT_CPU))
+        };
+        if armed.is_err() {
+            log(
+                &crate::console_layout::LOG_SINK,
+                &Event {
+                    level: Level::Warn,
+                    id: SECONDARY_PARKED,
+                    message: "riscv64: secondary hart has no per-CPU timer; parking",
+                    fields: &[],
+                },
+            );
+            halt_current_hart()
+        }
+    }
+    let exit = tairix_kernel_core::run_secondary(cpu);
+    log(
+        &crate::console_layout::LOG_SINK,
+        &Event {
+            level: Level::Warn,
+            id: SECONDARY_PARKED,
+            message: "riscv64: secondary hart left the dispatch loop; parking",
+            fields: &[Field {
+                key: "cause",
+                value: tairix_log::FieldValue::Str(exit.as_str()),
+            }],
+        },
+    );
+    halt_current_hart()
 }
 
 /// Boot the kernel on the boot hart and forward to
@@ -988,15 +1103,16 @@ pub fn install_heap_irq_control() {
 /// path fails closed rather than running `kernel_main` unpaged.
 ///
 /// Returns the bottom type. On failure it logs one
-/// `KERNEL_BOOT_INIT_FAILED` record and parks the hart forever
+/// `BOOT_INIT_FAILED` record and parks the hart forever
 /// (fail closed).
 ///
-/// # SAFETY-INVARIANT
+/// # Safety
 ///
 /// Called exactly once, on the boot hart, from the arch trampoline
 /// after `boot.s`'s invariants hold (S-mode, stack established, `.bss`
-/// zeroed, valid `a0`/`a1`).
-pub fn boot(
+/// zeroed, valid `a0`). `dtb` is `0` or the address of a device tree the
+/// identity map reaches, readable and unchanged for the kernel's life.
+pub unsafe fn boot(
     hartid: u64,
     dtb: u64,
     heap: &'static tairix_kalloc::FreeListAllocator,
@@ -1046,7 +1162,9 @@ pub fn boot(
         halt_current_hart()
     }
 
-    match try_boot(hartid, dtb, heap, log_sink, audit_sink, log_level) {
+    // SAFETY: by this function's contract, `dtb` is `0` or a lasting tree.
+    let fdt = unsafe { crate::unlock_service::boot_tree(dtb as *const u8) };
+    match try_boot(hartid, fdt, heap, log_sink, audit_sink, log_level) {
         Ok(boot_info) => kernel_main(boot_info),
         Err(err) => {
             log_init_failure(log_sink, err);
@@ -1112,24 +1230,24 @@ fn log_reached(sink: &(dyn Sink + Sync), hartid: u64, dtb: u64, mmu_on: bool) {
         sink,
         &Event {
             level,
-            id: KERNEL_BOOT_RISCV64_REACHED,
+            id: BOOT_REACHED,
             message: "tairix-kernel riscv64: reached rv-p2 paged boot init point",
             fields: &[
                 Field {
-                    key: "boot_hart_ok",
-                    value: tairix_log::FieldValue::Str(yes_no(hartid == u64::from(BOOT_CPU))),
+                    key: "boot_hart",
+                    value: tairix_log::FieldValue::UnsignedInt(hartid),
                 },
                 Field {
                     key: "dtb_present",
-                    value: tairix_log::FieldValue::Str(yes_no(dtb != 0)),
+                    value: tairix_log::FieldValue::Str(flag(dtb != 0)),
                 },
                 Field {
                     key: "mmu_enabled",
-                    value: tairix_log::FieldValue::Str(yes_no(mmu_on)),
+                    value: tairix_log::FieldValue::Str(flag(mmu_on)),
                 },
                 Field {
                     key: "dispatch_installed",
-                    value: tairix_log::FieldValue::Str(yes_no(
+                    value: tairix_log::FieldValue::Str(flag(
                         tairix_arch_api::syscall::dispatch_callback().is_some(),
                     )),
                 },
@@ -1147,7 +1265,7 @@ fn log_init_failure(sink: &(dyn Sink + Sync), err: BootError) {
         sink,
         &Event {
             level: Level::Error,
-            id: KERNEL_BOOT_INIT_FAILED,
+            id: BOOT_INIT_FAILED,
             message: "kernel boot init failed",
             fields: &[Field {
                 key: "cause",
@@ -1161,32 +1279,20 @@ fn log_init_failure(sink: &(dyn Sink + Sync), err: BootError) {
 ///
 /// Split out from [`boot`] so the failure path is a plain `Result` with
 /// no `unwrap`/`panic`.
-///
-/// # SAFETY-INVARIANT
-///
-/// As [`boot`]: `dtb` is the verbatim `a1` device-tree pointer OpenSBI
-/// handed the boot hart.
 fn try_boot(
     hartid: u64,
-    dtb: u64,
+    fdt: Option<Fdt<'static>>,
     heap: &'static tairix_kalloc::FreeListAllocator,
     log_sink: &'static (dyn Sink + Sync),
     audit_sink: &'static (dyn Sink + Sync),
     log_level: Level,
 ) -> Result<BootInfo<'static, RiscvBinArch>, BootError> {
-    static STORAGE: RiscvArchStorage<BOOT_HARTS> = RiscvArchStorage::new();
+    let boot_hart = u32::try_from(hartid)
+        .map(HartId::new)
+        .map_err(|_| BootError::BootHartOutOfRange)?;
 
-    if hartid != u64::from(BOOT_CPU) {
-        return Err(BootError::UnexpectedHart);
-    }
-
-    // 1. Parse the device tree once for RAM extent and the timer
-    //    frequency.
-    //
-    // SAFETY: `dtb` is the verbatim `a1` pointer from OpenSBI (see the
-    // `boot` SAFETY-INVARIANT); it addresses a valid flattened device
-    // tree that lives for the life of the guest.
-    let fdt = unsafe { Fdt::from_ptr(dtb as *const u8) }.map_err(|_| BootError::Fdt)?;
+    // 1. The device tree, read once for RAM extent and the timer frequency.
+    let fdt = fdt.ok_or(BootError::Fdt)?;
     let timebase_hz = fdt.timebase_frequency().ok_or(BootError::NoTimebase)?;
 
     // Capture the firmware-provided boot seed (`/chosen/rng-seed`) before the
@@ -1204,7 +1310,7 @@ fn try_boot(
     //    installed-RAM total is the device tree's whole `/memory` window —
     //    the figure the ungated `boot_facts_get` syscall reports.
     let installed_memory_bytes = fdt.first_memory_region().map_or(0, |(_base, size)| size);
-    let memory_map = memory_map_from_fdt(&fdt, dtb)?;
+    let memory_map = memory_map_from_fdt(&fdt)?;
 
     // 2a. Install the direct physical map over the discovered RAM, before
     //     anything reaches a *frame* by pointer.
@@ -1214,8 +1320,8 @@ fn try_boot(
 
     // 3. Assemble the hand-off and validate it before handing control
     //    to the architecture-neutral kernel core.
-    let cpu_name = fdt
-        .boot_cpu_compatible()
+    let harts = BootHarts::discover(&fdt, boot_hart)?;
+    let cpu_name = tairix_arch_riscv64::fdt::hart_compatible(&fdt, boot_hart)
         .and_then(tairix_arch_riscv64::cpuname::name_for_compatible)
         .and_then(tairix_abi::CpuName::new);
 
@@ -1225,18 +1331,20 @@ fn try_boot(
     // block binding from it and moves it into the authoritative `HW_TREE`
     // the `hw_tree_read` / `hw_tree_wait` syscalls read (Design D). It
     // consumes the parsed `fdt`, which no later step needs.
-    let (tree, placement) = seed_hardware_tree(fdt, dtb, log_sink);
-    crate::unlock_service::record_boot(dtb, tree, log_sink);
+    let system_memory = crate::mem_map::fdt_system_memory(&fdt, alloc::vec::Vec::new());
+    let blob = fdt.blob();
+    let (tree, placement) = seed_hardware_tree(fdt, &system_memory, log_sink, boot_hart);
+    crate::unlock_service::record_boot(Some(blob), tree, log_sink);
     // The port lights no surface of its own, so the framebuffer console is
     // console 0 only where a display will host it.
     if placement == crate::boot_display::ConsolePlacement::Hosted {
         let _ = crate::console_layout::CONSOLE.attach(Some(tairix_fbcon::Geometry::UNHOSTED));
     }
 
-    let arch = Arc::new(RiscvBinArch::new(
-        RiscvArch::new(&STORAGE, BOOT_CPU, timebase_hz),
-        cpu_name,
-    ));
+    let arch = harts.arch(timebase_hz)?;
+    let cpu_count = arch.cpu_count();
+    prepare_secondaries(cpu_count)?;
+    let arch = Arc::new(RiscvBinArch::new(arch, harts.features()?, cpu_name));
     // Publish the arch handle for the panic-handler bridge before it is
     // moved into `BootInfo` (a panic after this point carries registers +
     // a backtrace; before it, the pre-init SBI path runs).
@@ -1249,10 +1357,11 @@ fn try_boot(
     let (consoles, seat_registry) = crate::console_layout::console_layout();
     let boot_info = BootInfo::new(
         BOOT_CPU,
-        BOOT_HART_COUNT,
+        cpu_count,
         "",
         memory_map,
-        SchedulerConfig::defaults_for(BOOT_HART_COUNT),
+        system_memory,
+        SchedulerConfig::defaults_for(cpu_count),
         arch,
         log_sink,
         audit_sink,
@@ -1362,38 +1471,36 @@ fn try_boot(
 /// an over-full/erroring bus leaves whatever was already collected and seeds
 /// that, so the syscalls report the devices that *were* discovered rather
 /// than failing the boot. The collected tree is returned by value for the
-/// boot record to move into the live inventory.
+/// boot record to move into the live inventory, and the interrupt controller
+/// it found is recorded with the boot hart `boot_hart`'s own context in it.
 ///
-/// # SAFETY-INVARIANT
-///
-/// `dtb` is the verbatim `a1` device-tree pointer OpenSBI handed the boot
-/// hart (as [`boot`]); it addresses the identity-mapped firmware blob that
-/// lives for the kernel's life, so the per-slot re-parse and the bus builder
-/// read valid, immutable bytes.
 fn seed_hardware_tree(
     fdt: Fdt<'_>,
-    dtb: u64,
+    memory: &tairix_kernel_core::sysmem::SystemMemory,
     log_sink: &'static (dyn Sink + Sync),
+    boot_hart: HartId,
 ) -> (
     alloc::vec::Vec<tairix_abi::HwNode>,
     crate::boot_display::ConsolePlacement,
 ) {
     use tairix_arch_api::PlatformDiscovery;
-    // The validated blob's own length, captured before the discovery walk
-    // consumes the `fdt` reader, so the virtio-MMIO probe below can reborrow
-    // the same firmware bytes the bus builder needs.
-    let total = fdt.total_size();
-    let hart = u64::from(tairix_arch_riscv64::smp::current_hartid());
+    // Kept before the discovery walk consumes the reader, for the
+    // virtio-MMIO probe's bus builder below.
+    let dtb_bytes = fdt.blob();
+
     // The walk decodes specifiers for the APLIC wherever one delivers by MSI,
     // so an AIA whose hart file cannot be found leaves no controller rather
     // than a PLIC the tree's devices do not name.
     let controller = match (
         tairix_arch_riscv64::fdt::supervisor_aplic(&fdt),
-        tairix_arch_riscv64::fdt::supervisor_aia(&fdt, hart),
+        tairix_arch_riscv64::fdt::supervisor_aia(&fdt, boot_hart),
     ) {
         (Some(_), aia) => aia.map(Ok),
         (None, _) => tairix_arch_riscv64::fdt::plic_window(&fdt)
             .zip(tairix_arch_riscv64::fdt::plic_ndev(&fdt))
+            .zip(tairix_arch_riscv64::fdt::plic_supervisor_context(
+                &fdt, boot_hart,
+            ))
             .map(Err),
     };
     let mut sink = crate::boot_hwtree::CollectingHwNodeSink::new();
@@ -1403,14 +1510,9 @@ fn seed_hardware_tree(
     // Bootstrap-floor virtio-MMIO probe. Build the bus from the discovered
     // device tree and enumerate each populated slot's probed identity.
     //
-    // SAFETY: `dtb`/`total` bound the firmware blob validated by the
-    // `try_boot` `Fdt::from_ptr`; it is identity-mapped and immutable for
-    // the kernel's life, and the virtio-MMIO aperture it describes is
-    // identity-mapped Device memory the probe alone reads (side-effect-free
-    // `DeviceID` registers, MMU on — `boot` enabled it before `try_boot`).
-    let dtb_bytes = unsafe { core::slice::from_raw_parts(dtb as *const u8, total) };
-    // SAFETY: as above — the aperture is identity-mapped Device memory the
-    // probe alone reads.
+    // SAFETY: the virtio-MMIO aperture the tree describes is identity-mapped
+    // Device memory the probe alone reads (side-effect-free `DeviceID`
+    // registers, MMU on — `boot` enabled it before `try_boot`).
     let probe = unsafe {
         tairix_drv_bus_mmio::virtio_mmio_bus_from_dtb(dtb_bytes, |at, _| Some(at as *const u32))
     };
@@ -1454,13 +1556,22 @@ fn seed_hardware_tree(
         match controller {
             Some(Ok(aia)) => {
                 let mut planner = crate::riscv64_messages::discover(&fdt, &aia, sink.nodes());
-                crate::pci_fdt::seed(&fdt, &PciPort, &intx, &mut planner, &mut sink, log_sink);
+                crate::pci_fdt::seed(
+                    &fdt,
+                    memory,
+                    &PciPort,
+                    &intx,
+                    &mut planner,
+                    &mut sink,
+                    log_sink,
+                );
                 let nodes = planner.into_nodes();
                 files = u32::try_from(nodes.len()).unwrap_or(0);
                 crate::riscv64_messages::publish(nodes);
             }
             _ => crate::pci_fdt::seed(
                 &fdt,
+                memory,
                 &PciPort,
                 &intx,
                 &mut crate::pci_fdt::NoMessages,
@@ -1473,11 +1584,12 @@ fn seed_hardware_tree(
         Some(Ok(aia)) => {
             crate::riscv64::irq::record(crate::riscv64::irq::Discovered::Aia { aia, files });
         }
-        Some(Err(((base, len), sources))) => {
+        Some(Err((((base, len), sources), context))) => {
             crate::riscv64::irq::record(crate::riscv64::irq::Discovered::Plic {
                 base,
                 len,
                 sources,
+                context,
             });
         }
         None => {}

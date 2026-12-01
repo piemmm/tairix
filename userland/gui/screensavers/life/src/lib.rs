@@ -28,6 +28,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use tairix_abi::saver_ipc::SAVER_DAMAGE_RECTS;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::Errno;
 use tairix_geometry::{Rect, Region, Tiles};
 use tairix_parallel::{JobRunner, Pool};
@@ -186,7 +187,7 @@ impl Life {
         let pixels = u64::from(width) * u64::from(height);
         let bound = u32::try_from(pixels.div_ceil(MAX_CELLS).isqrt() + 1).unwrap_or(u32::MAX);
         let cell = setup.scale.scale_length(side).max(bound).max(3);
-        let generation_ns = 100 * 1_000_000_000 / (GENERATIONS_PER_SECOND * percent);
+        let generation_ns = 100 * NANOS_PER_SEC_U64 / (GENERATIONS_PER_SECOND * percent);
         let too_small = || Errno::OutOfRange;
         let cols = usize::try_from(width / cell).map_err(|_| too_small())?;
         let rows = usize::try_from(height / cell).map_err(|_| too_small())?;

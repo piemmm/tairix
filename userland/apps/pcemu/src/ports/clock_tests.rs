@@ -1,5 +1,6 @@
 use super::*;
-use crate::time::NANOS_PER_MILLISECOND as MS;
+use crate::time::NANOS_PER_MILLI as MS;
+use crate::time::NANOS_PER_SEC_U64 as SECOND;
 use tairix_abi::time::SECS_PER_DAY;
 
 const US: Nanos = 1_000;

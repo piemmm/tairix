@@ -28,6 +28,7 @@
 
 use tairix_abi::blkio::{fault_domain_wait_timeout, FaultDomain, FaultDomainState};
 use tairix_abi::sysinfo::BlkHealthTransition;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 
 /// The controller's recovery **grace window** in nanoseconds: how long a
 /// controller that has faulted is held [`FaultDomainState::Recovering`] —
@@ -212,7 +213,7 @@ impl ControllerHealth {
 /// settling, a device slow to answer its first descriptor read — has finished
 /// coming up, and short enough that a user does not notice. A one-shot
 /// recovery delay, not a capacity or a poll interval.
-const SKIPPED_PORT_RETRY_NS: u64 = 1_000_000_000;
+const SKIPPED_PORT_RETRY_NS: u64 = NANOS_PER_SEC_U64;
 
 /// How long a path whose endpoint recovery failed is left to settle before
 /// its recovery is retried (`UsbHost::retry_owed_recoveries`).

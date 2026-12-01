@@ -52,6 +52,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::Errno;
 use tairix_help::{own_short_help, HelpSource};
 use tairix_util::getopt::{Arg, Opt, Order, Refusal, Scan, Takes};
@@ -86,16 +87,13 @@ pub const EXIT_NOT_EXECUTABLE: i32 = 126;
 /// The conflict status `-E` defaults to.
 pub const DEFAULT_CONFLICT_CODE: i32 = 1;
 
-/// Nanoseconds in one second, for the `-w` operand's conversion.
-const NANOS_PER_SECOND: u64 = tairix_abi::time::NANOS_PER_SEC as u64;
-
 /// The largest `-w` operand accepted, in whole seconds.
 ///
 /// A wait is expressed to the kernel in nanoseconds, so a longer span would
 /// not survive the conversion. A century is past any legitimate script's
 /// patience, and refusing rather than saturating keeps a typo from reading
 /// as "wait forever".
-const MAX_TIMEOUT_SECONDS: u64 = u64::MAX / NANOS_PER_SECOND;
+const MAX_TIMEOUT_SECONDS: u64 = u64::MAX / NANOS_PER_SEC_U64;
 
 /// Which lock a run asks for.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -312,7 +310,7 @@ fn parse_seconds(value: &str) -> Result<u64, FlockError> {
     if seconds > MAX_TIMEOUT_SECONDS {
         return Err(FlockError::Usage);
     }
-    Ok(seconds * NANOS_PER_SECOND)
+    Ok(seconds * NANOS_PER_SEC_U64)
 }
 
 /// Parse an `-E` operand: an exit status, which the process ABI carries in

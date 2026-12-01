@@ -436,8 +436,9 @@ fn read_far() -> u64 {
     far
 }
 
-/// Build the faulting-thread [`UserRegisterFrame`] from the saved EL0
-/// trampoline `frame`.
+/// Build the faulting-thread
+/// [`UserRegisterFrame`](tairix_arch_api::backtrace::UserRegisterFrame) from
+/// the saved EL0 trampoline `frame`.
 ///
 /// The saved frame carries `x0`..`x30` (indices `0..=30`), the faulting
 /// `ELR_EL1` (pc) at [`ELR_FRAME_INDEX`], and `SP_EL0` (the interrupted
@@ -483,12 +484,17 @@ unsafe fn user_register_frame(frame: *const u64) -> tairix_arch_api::backtrace::
 /// (a nested FIQ inside the FIQ handler is unsafe) and **never** preempts
 /// (it may have interrupted an IRQ-masked critical section the kernel must
 /// not abandon).
+///
+/// # Safety
+///
+/// `frame` is the live saved register frame the trampoline built for this
+/// FIQ.
 #[cfg(all(
     target_arch = "aarch64",
     target_os = "none",
     feature = "watchdog-diagnostics"
 ))]
-fn handle_fiq(frame: *const u64) {
+unsafe fn handle_fiq(frame: *const u64) {
     let Some(acknowledged) = crate::gic::acknowledge_fiq() else {
         return;
     };
@@ -503,7 +509,9 @@ fn handle_fiq(frame: *const u64) {
     // probe FIQ that fires on a bare cadence PPI is still observed.
     crate::watchdog::note_fiq_taken();
     if intid == crate::watchdog::WATCHDOG_PPI {
-        crate::watchdog::on_watchdog_interrupt(cpu, frame);
+        // SAFETY: this function's contract makes `frame` the interrupt's live
+        // frame.
+        unsafe { crate::watchdog::on_watchdog_interrupt(cpu, frame) };
     }
     crate::gic::end_of_fiq(acknowledged);
     tairix_arch_api::watchdog::in_flight::restore(cpu, displaced);
@@ -524,8 +532,13 @@ fn handle_fiq(frame: *const u64) {
 /// reschedule is instead latched and honoured at the interrupted syscall's
 /// completion. Only a tick taken from EL0 preempts immediately, and only
 /// when the need-resched latch the preempt callback consults is set.
+///
+/// # Safety
+///
+/// `frame` is the live saved register frame the trampoline built for this
+/// IRQ.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-fn handle_irq(from_el0: bool, frame: *const u64) {
+unsafe fn handle_irq(from_el0: bool, frame: *const u64) {
     let Some(acknowledged) = crate::gic::acknowledge() else {
         return;
     };
@@ -550,7 +563,9 @@ fn handle_irq(from_el0: bool, frame: *const u64) {
         // from EL0 or EL1 alike — it never preempts, so it is not gated on
         // `from_el0`. The saved `frame` is forwarded so the sample can
         // unwind the interrupted context for the pre-silence backtrace.
-        crate::watchdog::on_watchdog_interrupt(cpu, frame);
+        // SAFETY: this function's contract makes `frame` the interrupt's live
+        // frame.
+        unsafe { crate::watchdog::on_watchdog_interrupt(cpu, frame) };
     } else if intid < crate::gic::MIN_SPI_INTID {
         // INTIDs 0..32 are SGIs/PPIs; INTID 0..16 are the inter-processor
         // SGIs. A delivered directed IPI (`crate::kernel_arch` `send_ipi`
@@ -624,7 +639,8 @@ unsafe extern "C" fn tairix_aarch64_trap_handler(kind: u64, frame: *mut u64) {
         // `LOWER_IRQ` is the only IRQ entry whose interrupted context was
         // EL0 user mode; `CUR_SP0_IRQ`/`CUR_SPX_IRQ` interrupted EL1
         // kernel code, which is never preempted (see [`handle_irq`]).
-        handle_irq(kind == kind::LOWER_IRQ, frame);
+        // SAFETY: the caller's contract makes `frame` this IRQ's live frame.
+        unsafe { handle_irq(kind == kind::LOWER_IRQ, frame) };
         return;
     }
 
@@ -634,7 +650,8 @@ unsafe extern "C" fn tairix_aarch64_trap_handler(kind: u64, frame: *mut u64) {
     // there falls through to the park below (never silently `eret`-looped).
     #[cfg(feature = "watchdog-diagnostics")]
     if is_fiq(kind) {
-        handle_fiq(frame);
+        // SAFETY: the caller's contract makes `frame` this FIQ's live frame.
+        unsafe { handle_fiq(frame) };
         return;
     }
 
@@ -788,11 +805,14 @@ unsafe extern "C" fn tairix_aarch64_trap_handler(kind: u64, frame: *mut u64) {
                 // full GP set plus ELR/SPSR/SP_EL0 (`vectors.s`); every index
                 // read is within it.
                 let user_frame = unsafe { user_register_frame(frame) };
-                if resolver(
-                    address,
-                    crate::fault::is_write_data_abort(esr),
-                    &raw const user_frame,
-                ) {
+                // SAFETY: `user_frame` lives on this stack across the call.
+                if unsafe {
+                    resolver(
+                        address,
+                        crate::fault::is_write_data_abort(esr),
+                        &raw const user_frame,
+                    )
+                } {
                     return;
                 }
             }
@@ -832,7 +852,9 @@ unsafe extern "C" fn tairix_aarch64_trap_handler(kind: u64, frame: *mut u64) {
         // fault, an unresolved instruction abort). Route it to the shared
         // fatal path, which terminates the offending task for a lower-EL
         // (EL0) exception and only halts on a same-EL kernel fault.
-        fatal_exception(kind, Some(esr), far, frame);
+        // SAFETY: the caller's contract makes `frame` this exception's live
+        // frame.
+        unsafe { fatal_exception(kind, Some(esr), far, frame) };
     }
 
     // FIQ / SError / AArch32 entries. These are not resolved here, but a
@@ -840,7 +862,8 @@ unsafe extern "C" fn tairix_aarch64_trap_handler(kind: u64, frame: *mut u64) {
     // route it through the same shared fatal path so an EL0-sourced SError
     // kills only that task rather than parking the core.
     let syndrome = has_syndrome(kind).then(read_esr);
-    fatal_exception(kind, syndrome, syndrome.and_then(far_of), frame);
+    // SAFETY: as above.
+    unsafe { fatal_exception(kind, syndrome, syndrome.and_then(far_of), frame) };
 }
 
 /// Whether `frame` lies on the reserve stack, which the EL1 vector moves to
@@ -890,7 +913,12 @@ fn far_of(esr: u64) -> Option<u64> {
 /// trampoline built for this exception (so [`user_register_frame`] reads
 /// only in-range slots); it is only read here.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-fn fatal_exception(kind: u64, syndrome: Option<u64>, address: Option<u64>, frame: *const u64) -> ! {
+unsafe fn fatal_exception(
+    kind: u64,
+    syndrome: Option<u64>,
+    address: Option<u64>,
+    frame: *const u64,
+) -> ! {
     // SAFETY: the caller's contract guarantees `frame` is the live saved
     // register frame, which holds the saved `ELR_EL1` and `SP_EL0`.
     let (pc, saved_sp_el0) =
@@ -908,7 +936,8 @@ fn fatal_exception(kind: u64, syndrome: Option<u64>, address: Option<u64>, frame
             // returns here (control switches to the dispatcher); a return
             // means the exception could not be attributed to a running task,
             // so fall through to the unrecoverable path below.
-            let _ = terminate(pc, &raw const user_frame);
+            // SAFETY: `user_frame` lives on this stack across the call.
+            let _ = unsafe { terminate(pc, &raw const user_frame) };
         }
     }
     // A same-EL (kernel) exception, or a lower-EL one with no task to

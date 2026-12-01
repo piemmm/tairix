@@ -1615,3 +1615,595 @@ fn a_sprite_in_a_mode_a_module_describes_shows_as_that_mode() {
         "mode 12's, as the module says"
     );
 }
+
+/// The reference case genuine RISC OS 5.30 set the pointer from sprites in
+/// (`tests/riscos5/screens.txt`), and the answers it recorded: for each
+/// sprite, the pointer image's top left `GraphicsV` was given and its shape.
+const POINTER_CASE: &str = "pointer_active_point_of_a_masked_sprite";
+const DRAWN: &str = include_str!("riscos5/drawn.txt");
+/// Where the case's `OS_Word` 21,3 put the mouse, (640, 480), in mode 28's
+/// pixels from the top left.
+const MOUSE: (i64, i64) = (320, 239);
+/// The pixels across of every shape `GraphicsV` was given, the image at the
+/// right of each row.
+const GIVEN_ACROSS: u32 = 32;
+/// Where the test keeps the scale factors R6 names.
+const FACTORS_AT: u32 = 0x9200;
+/// Where the test keeps the translation table R7 names.
+const TABLE_AT: u32 = 0x9280;
+/// A new-format sprite's mode word: four colours at 90 dpi each way.
+const NEW_FOUR_COLOURS: u32 = 0x1016_80B5;
+/// The same with a mask of eight bits of alpha a pixel.
+const ALPHA_FOUR_COLOURS: u32 = NEW_FOUR_COLOURS | 1 << 31;
+
+const DOUBLE: [u32; 4] = [2, 2, 1, 1];
+const HALF: [u32; 4] = [1, 1, 2, 2];
+/// Four colours turned each into the next but colour 0.
+const ROTATE: &[u8] = &[0, 2, 3, 1];
+/// Sixteen colours turned each into its low two bits.
+const LOW_BITS: &[u8] = &[0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
+
+/// A sprite's image as the case made it: each pixel painted the colour the
+/// function gives its column and its row from the bottom, or its bytes poked
+/// by offset.
+#[derive(Clone, Copy)]
+enum Image {
+    Painted(fn(u32, u32) -> u32),
+    Poked(fn(u32) -> Option<u8>),
+}
+
+/// A sprite's mask as the case made it: the pixels it makes clear, from the
+/// top left, or an alpha mask with one byte at an offset set.
+#[derive(Clone, Copy)]
+enum Mask {
+    Clear(fn(u32, u32) -> bool),
+    Alpha(Option<(u32, u8)>),
+}
+
+/// A sprite the case set the pointer from, made as its procedures make it.
+struct PointerSprite {
+    name: &'static str,
+    /// A mode number, or a new-format sprite's mode word.
+    mode: u32,
+    size: (u32, u32),
+    image: Image,
+    mask: Option<Mask>,
+    /// Whether its rows begin two bits into their first word.
+    wastage: bool,
+    /// R6's factors, across then down multiplied and then divided; none for
+    /// an R6 of nought.
+    factors: Option<[u32; 4]>,
+    /// R7's translation table; none for an R7 of nought.
+    table: Option<&'static [u8]>,
+    /// The factors the eigen factors of its mode and the screen's give with
+    /// no R6, where they are not one to one.
+    eig: Option<[u32; 4]>,
+    /// R4 and R5.
+    asked: (u32, u32),
+}
+
+const fn sprite(
+    name: &'static str,
+    mode: u32,
+    size: (u32, u32),
+    asked: (u32, u32),
+) -> PointerSprite {
+    PointerSprite {
+        name,
+        mode,
+        size,
+        image: Image::Painted(colour_one),
+        mask: None,
+        wastage: false,
+        factors: None,
+        table: None,
+        eig: None,
+        asked,
+    }
+}
+
+impl PointerSprite {
+    const fn masked(self, clear: fn(u32, u32) -> bool) -> Self {
+        Self {
+            mask: Some(Mask::Clear(clear)),
+            ..self
+        }
+    }
+
+    const fn alpha(self, poke: Option<(u32, u8)>) -> Self {
+        Self {
+            mask: Some(Mask::Alpha(poke)),
+            ..self
+        }
+    }
+
+    const fn painted(self, colour: fn(u32, u32) -> u32) -> Self {
+        Self {
+            image: Image::Painted(colour),
+            ..self
+        }
+    }
+
+    const fn poked(self, bytes: fn(u32) -> Option<u8>) -> Self {
+        Self {
+            image: Image::Poked(bytes),
+            ..self
+        }
+    }
+
+    const fn wasted(self) -> Self {
+        Self {
+            wastage: true,
+            ..self
+        }
+    }
+
+    const fn scaled(self, factors: [u32; 4]) -> Self {
+        Self {
+            factors: Some(factors),
+            ..self
+        }
+    }
+
+    const fn eig_scaled(self, eig: [u32; 4]) -> Self {
+        Self {
+            eig: Some(eig),
+            ..self
+        }
+    }
+
+    const fn translated(self, table: &'static [u8]) -> Self {
+        Self {
+            table: Some(table),
+            ..self
+        }
+    }
+
+    /// The pixels across of the image it is scaled to, cut to the pointer's
+    /// width.
+    fn scaled_across(&self) -> u32 {
+        let across = self
+            .factors
+            .or(self.eig)
+            .map_or(self.size.0, |[mul, _, div, _]| self.size.0 * mul / div);
+        across.min(GIVEN_ACROSS)
+    }
+}
+
+fn colour_one(_: u32, _: u32) -> u32 {
+    1
+}
+
+/// Colour 1 but the pixel three across and two up of four rows, which the
+/// case paints colour 0.
+fn nought_at_three_one(x: u32, up: u32) -> u32 {
+    u32::from((x, up) != (3, 2))
+}
+
+fn gradient(x: u32, up: u32) -> u32 {
+    (x + up) % 4
+}
+
+fn nowhere(_: u32, _: u32) -> bool {
+    false
+}
+
+fn top_left(x: u32, y: u32) -> bool {
+    (x, y) == (0, 0)
+}
+
+fn three_one(x: u32, y: u32) -> bool {
+    (x, y) == (3, 1)
+}
+
+fn two_nought(x: u32, y: u32) -> bool {
+    (x, y) == (2, 0)
+}
+
+fn top_rows(x: u32, y: u32) -> bool {
+    y < 3 || (y == 3 && x < 5)
+}
+
+fn top_row(x: u32, y: u32) -> bool {
+    y == 0 || (y == 1 && x == 0)
+}
+
+/// Clear pixels a row-major, a column-major and a corner reading take apart.
+fn five_nought_and_nought_two(x: u32, y: u32) -> bool {
+    (x, y) == (5, 0) || (x, y) == (0, 2)
+}
+
+fn six_one_and_two_three(x: u32, y: u32) -> bool {
+    (x, y) == (6, 1) || (x, y) == (2, 3)
+}
+
+/// Two rows of one bit a pixel, alternate pixels set.
+fn alternate_bits(offset: u32) -> Option<u8> {
+    match offset {
+        0 => Some(0xAA),
+        4 => Some(0x55),
+        _ => None,
+    }
+}
+
+/// One row of four bits a pixel, colours 0 to 15 in turn.
+fn sixteen_colours(offset: u32) -> Option<u8> {
+    u8::try_from(offset)
+        .ok()
+        .filter(|&offset| offset < 8)
+        .map(|offset| (2 * offset) | ((2 * offset + 1) << 4))
+}
+
+/// Eight rows of 32 pixels of eight bits, colours 0 to 255 in turn.
+fn every_colour(offset: u32) -> Option<u8> {
+    u8::try_from(offset).ok()
+}
+
+/// In the order the case set them: a sprite genuine RISC OS left the
+/// pointer unchanged for is checked against the last one it took.
+const POINTER_SPRITES: &[PointerSprite] = &[
+    sprite("u", 26, (16, 16), (2, 1)),
+    sprite("v", 26, (16, 16), (4, 3)),
+    sprite("m", 26, (16, 16), (2, 1)).masked(top_rows),
+    sprite("m2", 26, (16, 16), (4, 3)).masked(top_rows),
+    sprite("m3", 26, (16, 16), (0, 0)).masked(top_rows),
+    sprite("s", 26, (16, 16), (2, 1)).masked(nowhere),
+    sprite("t", 26, (8, 4), (2, 1)).masked(top_row),
+    sprite("w4", 26, (4, 4), (2, 1)).masked(top_left),
+    sprite("w8", 26, (8, 4), (2, 1)).masked(top_left),
+    sprite("w12", 26, (12, 4), (2, 1)).masked(top_left),
+    sprite("w16", 26, (16, 4), (2, 1)).masked(top_left),
+    sprite("w20", 26, (20, 4), (2, 1)).masked(top_left),
+    sprite("w24", 26, (24, 4), (2, 1)).masked(top_left),
+    sprite("w32", 26, (32, 4), (2, 1)).masked(top_left),
+    sprite("p70", 26, (8, 4), (2, 1)).masked(|x, y| (x, y) == (7, 0)),
+    sprite("p03", 26, (8, 4), (2, 1)).masked(|x, y| (x, y) == (0, 3)),
+    sprite("p73", 26, (8, 4), (2, 1)).masked(|x, y| (x, y) == (7, 3)),
+    sprite("p31", 26, (8, 4), (2, 1)).masked(three_one),
+    sprite("h1", 26, (8, 1), (2, 1)).masked(top_left),
+    sprite("h2", 26, (8, 2), (2, 1)).masked(top_left),
+    sprite("h7", 26, (8, 7), (2, 1)).masked(top_left),
+    sprite("a52", 26, (8, 4), (5, 2)).masked(top_left),
+    sprite("a00", 26, (8, 4), (0, 0)).masked(top_left),
+    sprite("d1", 25, (8, 4), (2, 1)).masked(top_left),
+    sprite("d4", 27, (8, 4), (2, 1)).masked(top_left),
+    sprite("j4", 26, (4, 4), (2, 1)),
+    sprite("j8", 26, (8, 4), (2, 1)),
+    sprite("j20", 26, (20, 4), (2, 1)),
+    sprite("j32", 26, (32, 4), (2, 1)),
+    sprite("q8", 26, (8, 4), (2, 1)).masked(nowhere),
+    sprite("z31", 26, (8, 4), (2, 1)).painted(nought_at_three_one),
+    sprite("y31", 26, (8, 4), (2, 1))
+        .painted(nought_at_three_one)
+        .masked(nowhere),
+    sprite("su", 26, (8, 4), (3, 1)).scaled(DOUBLE),
+    sprite("sc", 26, (8, 4), (2, 1))
+        .masked(three_one)
+        .scaled(DOUBLE),
+    sprite("n0", NEW_FOUR_COLOURS, (8, 4), (2, 1)).masked(nowhere),
+    sprite("n31", NEW_FOUR_COLOURS, (8, 4), (2, 1)).masked(three_one),
+    sprite("lu", 26, (8, 4), (2, 1)).wasted(),
+    sprite("l0", 26, (8, 4), (2, 1)).wasted().masked(nowhere),
+    sprite("l31", 26, (8, 4), (2, 1)).wasted().masked(three_one),
+    sprite("c1", 25, (8, 2), (0, 0)).poked(alternate_bits),
+    sprite("c4", 27, (16, 1), (0, 0)).poked(sixteen_colours),
+    sprite("c8", 28, (32, 8), (0, 0)).poked(every_colour),
+    sprite("hs", 26, (8, 4), (3, 1)).scaled(HALF),
+    sprite("hc", 26, (8, 4), (2, 1))
+        .masked(three_one)
+        .scaled(HALF),
+    sprite("hd", 26, (8, 4), (2, 1))
+        .masked(two_nought)
+        .scaled(HALF),
+    sprite("w6", 26, (6, 4), (2, 1)).masked(three_one),
+    sprite("w6u", 26, (6, 4), (2, 1)),
+    sprite("aa0", ALPHA_FOUR_COLOURS, (8, 4), (2, 1)).alpha(None),
+    sprite("aa31", ALPHA_FOUR_COLOURS, (8, 4), (2, 1)).alpha(Some((11, 0))),
+    sprite("ah31", ALPHA_FOUR_COLOURS, (8, 4), (2, 1)).alpha(Some((11, 128))),
+    sprite("hd2", 26, (8, 4), (6, 3))
+        .masked(two_nought)
+        .scaled(HALF),
+    sprite("g32", 26, (8, 4), (5, 3))
+        .painted(gradient)
+        .scaled([3, 3, 2, 2]),
+    sprite("g12", 26, (8, 4), (5, 3))
+        .painted(gradient)
+        .scaled(HALF),
+    sprite("g23", 26, (8, 4), (5, 3))
+        .painted(gradient)
+        .scaled([2, 2, 3, 3]),
+    sprite("f23a", 26, (6, 3), (2, 1))
+        .painted(gradient)
+        .scaled([2, 2, 3, 3]),
+    sprite("f34", 26, (8, 4), (2, 1))
+        .painted(gradient)
+        .scaled([3, 3, 4, 4]),
+    sprite("f35", 26, (8, 4), (2, 1))
+        .painted(gradient)
+        .scaled([3, 3, 5, 5]),
+    sprite("f53", 26, (8, 4), (2, 1))
+        .painted(gradient)
+        .scaled([5, 5, 3, 3]),
+    sprite("f2x", 26, (8, 4), (2, 1))
+        .painted(gradient)
+        .scaled([2, 1, 1, 1]),
+    sprite("f23y", 26, (8, 3), (2, 1))
+        .painted(gradient)
+        .scaled([1, 2, 1, 3]),
+    sprite("o1", 26, (8, 4), (7, 3)),
+    sprite("o2", 26, (8, 4), (8, 1)),
+    sprite("o3", 26, (8, 4), (2, 4)),
+    sprite("o4", 26, (8, 4), (9, 9)).masked(three_one),
+    sprite("o5", 26, (8, 4), (40, 1)),
+    sprite("o6", 26, (6, 4), (6, 1)),
+    sprite("so1", 26, (8, 4), (2, 1)).masked(five_nought_and_nought_two),
+    sprite("so2", 26, (8, 4), (2, 1)).masked(six_one_and_two_three),
+    sprite("cu31", 26, (40, 4), (31, 1)),
+    sprite("cu35", 26, (40, 4), (35, 1)),
+    sprite("ei", 1, (8, 4), (3, 1)).eig_scaled(DOUBLE),
+    sprite("tb31", 26, (8, 4), (2, 1))
+        .masked(three_one)
+        .translated(ROTATE),
+    sprite("tc4", 27, (16, 1), (0, 0))
+        .poked(sixteen_colours)
+        .translated(LOW_BITS),
+];
+
+/// What `GraphicsV` was given for one sprite: the pointer image's top left in
+/// screen pixels, its shape block's first word (all ones where it was given
+/// no new shape), and the words of its image; and the bytes of the sprite's
+/// mask where the case read them.
+#[derive(Default)]
+struct Given {
+    at: (i64, i64),
+    shape: u32,
+    words: Vec<u32>,
+    mask: Option<u32>,
+}
+
+/// What the case recorded `GraphicsV` was given, by the sprite's name.
+fn recorded_pointers() -> std::collections::HashMap<String, Given> {
+    let answers = tairix_riscos_vdu::corpus::parse_answers(DRAWN).expect("the answers");
+    let case = answers
+        .iter()
+        .find(|answer| answer.name == POINTER_CASE)
+        .expect("the case recorded");
+    let mut given: std::collections::HashMap<String, Given> = std::collections::HashMap::new();
+    for line in &case.recorded.lines {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let [name, field, value] = words[..] else {
+            continue;
+        };
+        let value = u32::from_str_radix(value, 16).expect("hexadecimal");
+        if name == "ptr" {
+            assert_eq!(value, u32::MAX, "{field}: the pointer set without an error");
+            continue;
+        }
+        let entry = given.entry(name.to_string()).or_default();
+        match field {
+            "x" => entry.at.0 = i64::from(value.cast_signed()),
+            "y" => entry.at.1 = i64::from(value.cast_signed()),
+            "shape" => entry.shape = value,
+            "mask" => entry.mask = Some(value),
+            _ => {
+                if let Some(index) = field.strip_prefix('d') {
+                    let index: usize = index.parse().expect("an image word's index");
+                    assert_eq!(index, entry.words.len(), "{name}: image words in order");
+                    entry.words.push(value);
+                }
+            }
+        }
+    }
+    given
+}
+
+/// Makes sprite `k` as the case's procedures made `sprite`, answering its
+/// mask's bytes.
+fn make_pointer_sprite(session: &mut Session, sprite: &PointerSprite) -> u32 {
+    put_name(session, NAME, b"k");
+    let _ = op(session, [USER + 25, AREA, NAME, 0, 0, 0, 0, 0]);
+    let (width, height) = sprite.size;
+    make(session, b"k", width, height, sprite.mode, false);
+    if sprite.wastage {
+        let at = address(session, b"k");
+        common::write_words(session, at + 24, &[2, 17]);
+    }
+    match sprite.image {
+        Image::Painted(colour) => {
+            for up in 0..height {
+                for column in 0..width {
+                    let colour = colour(column, up);
+                    op(session, [USER + 42, AREA, NAME, column, up, colour, 0, 0])
+                        .expect("painted");
+                }
+            }
+        }
+        Image::Poked(byte) => {
+            let at = address(session, b"k");
+            let mut os = session.kernel.os();
+            let image = at + os.read_word(at + 32).expect("its image");
+            for offset in 0..256 {
+                if let Some(byte) = byte(offset) {
+                    os.write_byte(image + offset, byte).expect("poked");
+                }
+            }
+        }
+    }
+    if let Some(mask) = sprite.mask {
+        op(session, [USER + 29, AREA, NAME, 0, 0, 0, 0, 0]).expect("masked");
+        match mask {
+            Mask::Clear(clear) => {
+                for row in 0..height {
+                    for column in 0..width {
+                        if clear(column, row) {
+                            let up = height - 1 - row;
+                            op(session, [USER + 44, AREA, NAME, column, up, 0, 0, 0])
+                                .expect("cleared");
+                        }
+                    }
+                }
+            }
+            Mask::Alpha(poke) => {
+                if let Some((offset, alpha)) = poke {
+                    let at = address(session, b"k");
+                    let mut os = session.kernel.os();
+                    let mask = at + os.read_word(at + 36).expect("its mask");
+                    os.write_byte(mask + offset, alpha).expect("poked");
+                }
+            }
+        }
+    }
+    let at = address(session, b"k");
+    let [size, .., mask, _] = header(session, at);
+    size - mask
+}
+
+/// A pointer as the test reads it back: its size, active point and pixels.
+#[derive(Debug, PartialEq)]
+struct Seen {
+    width: u32,
+    height: u32,
+    active: (u32, u32),
+    pixels: Vec<u8>,
+}
+
+/// Each sprite makes the pointer genuine RISC OS 5.30 gave `GraphicsV`: the
+/// same pixels, and the same active point, the mouse less the image's top
+/// left; and one genuine RISC OS defined no shape for leaves the pointer as
+/// the last made it.
+#[test]
+fn each_pointer_shape_is_the_one_genuine_risc_os_5_gave() {
+    let recorded = recorded_pointers();
+    let mut session = with_area();
+    common::select_depth(&mut session, 3).expect("256 colours, as the case's mode 28");
+    let mut pixels = Vec::new();
+    let mut last: Option<Seen> = None;
+    for sprite in POINTER_SPRITES {
+        let name = sprite.name;
+        let given = recorded
+            .get(name)
+            .unwrap_or_else(|| panic!("{name}: recorded"));
+        let mask_bytes = make_pointer_sprite(&mut session, sprite);
+        if let Some(bytes) = given.mask {
+            assert_eq!(mask_bytes, bytes, "{name}: the mask's bytes");
+        }
+        let (x, y) = sprite.asked;
+        let factors = sprite.factors.map_or(0, |factors| {
+            common::write_words(&mut session, FACTORS_AT, &factors);
+            FACTORS_AT
+        });
+        let table = sprite.table.map_or(0, |table| {
+            session
+                .kernel
+                .os()
+                .write_bytes(TABLE_AT, table)
+                .expect("written");
+            TABLE_AT
+        });
+        op(
+            &mut session,
+            [USER + 36, AREA, NAME, 0x21, x, y, factors, table],
+        )
+        .expect("the pointer set");
+        let view = tairix_riscos_vdu::display::pointer(&mut session.kernel.os(), &mut pixels)
+            .expect("read")
+            .expect("a pointer");
+        let seen = Seen {
+            width: view.width,
+            height: view.height,
+            active: view.active,
+            pixels: pixels.clone(),
+        };
+        if given.shape == u32::MAX {
+            assert_eq!(
+                Some(&seen),
+                last.as_ref(),
+                "{name}: the pointer left as it was"
+            );
+            continue;
+        }
+        assert_given(name, given, &seen, sprite.scaled_across());
+        last = Some(seen);
+    }
+    assert_selection_outlives_a_refused_shape(&mut session, &recorded, &mut pixels);
+}
+
+/// Genuine RISC OS's shape `given`, its image `across` pixels wide, is the
+/// pointer the test `seen`: the same rows and pixels, the active point the
+/// mouse less the image's top left.
+fn assert_given(name: &str, given: &Given, seen: &Seen, across: u32) {
+    let given_bytes = GIVEN_ACROSS / 4;
+    assert_eq!(
+        (given.shape & 0xFF, (given.shape >> 8) & 0xFF),
+        (given_bytes, seen.height),
+        "{name}: the shape's bytes across and rows"
+    );
+    let left = GIVEN_ACROSS - across;
+    let active = (i64::from(seen.active.0), i64::from(seen.active.1));
+    assert_eq!(
+        active,
+        (
+            MOUSE.0 - (given.at.0 + i64::from(left)),
+            MOUSE.1 - given.at.1
+        ),
+        "{name}: the active point"
+    );
+    let image: Vec<u8> = given
+        .words
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    for row in 0..seen.height {
+        for column in 0..GIVEN_ACROSS {
+            let byte = image[(row * given_bytes + column / 4) as usize];
+            let genuine = (byte >> (2 * (column % 4))) & 3;
+            let ours = column
+                .checked_sub(left)
+                .map_or(0, |i| seen.pixels[(row * seen.width + i) as usize]);
+            assert_eq!(ours, genuine, "{name}: pixel {column} of row {row}");
+        }
+        for i in across..seen.width {
+            assert_eq!(
+                seen.pixels[(row * seen.width + i) as usize],
+                0,
+                "{name}: padding"
+            );
+        }
+    }
+}
+
+/// R3's selection stands where its shape is refused: the case defines shape
+/// 2, selects shape 1, then asks for shape 2 from a sprite whose active point
+/// lies outside it, and genuine RISC OS showed shape 2 as first defined.
+fn assert_selection_outlives_a_refused_shape(
+    session: &mut Session,
+    recorded: &std::collections::HashMap<String, Given>,
+    pixels: &mut Vec<u8>,
+) {
+    const SHAPE_2_SELECTED: u32 = 0x22;
+    let given = recorded.get("sel").expect("sel: recorded");
+    let two = sprite("two", 26, (4, 4), (0, 0));
+    make_pointer_sprite(session, &two);
+    op(
+        session,
+        [USER + 36, AREA, NAME, SHAPE_2_SELECTED, 0, 0, 0, 0],
+    )
+    .expect("shape 2 set");
+    swi(session, BYTE, [106, 1, 0, 0, 0, 0, 0, 0]).expect("shape 1 selected");
+    make_pointer_sprite(session, &sprite("k", 26, (8, 4), (9, 9)));
+    op(
+        session,
+        [USER + 36, AREA, NAME, SHAPE_2_SELECTED, 9, 9, 0, 0],
+    )
+    .expect("asked");
+    let view = tairix_riscos_vdu::display::pointer(&mut session.kernel.os(), pixels)
+        .expect("read")
+        .expect("a pointer");
+    let seen = Seen {
+        width: view.width,
+        height: view.height,
+        active: view.active,
+        pixels: pixels.clone(),
+    };
+    assert_given("sel", given, &seen, two.scaled_across());
+}

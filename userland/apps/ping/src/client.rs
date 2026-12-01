@@ -551,7 +551,7 @@ mod tests {
             payload: PayloadKind::Random,
             count,
             interval_ns: 0,
-            timeout_ns: 1_000_000_000,
+            timeout_ns: tairix_abi::time::NANOS_PER_SEC_U64,
             deadline_ns: None,
             size: 4,
             quiet,

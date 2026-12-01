@@ -7,8 +7,8 @@ use tairix_abi::driver::display::{
 };
 use tairix_abi::input::{PointerButtonCode, PointerInput};
 use tairix_abi::session_ipc::{SessionRequest, SessionVerdict};
-use tairix_abi::time::{Duration64, Time64};
-use tairix_abi::{DriverError, Errno, WAITSET_TIMEOUT_NONE};
+use tairix_abi::time::{Duration64, Time64, NANOS_PER_SEC_U64};
+use tairix_abi::{DriverError, Errno, NO_TIMEOUT_NS};
 use tairix_cursor::{CursorImage, PlacedCursor};
 use tairix_display::ChannelOrder;
 use tairix_display::Presenter;
@@ -27,6 +27,7 @@ use crate::frame::{rect_of, Present, Scanout};
 use crate::test_courier::Inline;
 use crate::verify::Answer;
 use crate::wait::ENERGY_SAVING_AFTER_NS;
+use tairix_abi::time::NANOS_PER_SEC_U64 as SEC;
 
 const SECRET: &str = "open-sesame";
 
@@ -900,12 +901,12 @@ fn a_lockout_counts_down_on_the_screen_and_clears() {
     login.repaint();
     offer(&mut login, "wrong", 0);
 
-    let after_ten = 10 * 1_000_000_000;
+    let after_ten = 10 * NANOS_PER_SEC_U64;
     let step = refreshed(&mut login, after_ten, None);
     assert_ne!(step.present, Present::Nothing, "the countdown repainted");
     assert!(login.notice().contains("10"));
 
-    let expired = 21 * 1_000_000_000;
+    let expired = 21 * NANOS_PER_SEC_U64;
     refreshed(&mut login, expired, None);
     assert!(
         !login.notice().contains("10"),
@@ -1008,8 +1009,8 @@ fn a_running_lockout_is_the_nearer_deadline() {
     // The lockout began with the refusal at 0; its shown second next turns
     // over once what is left of it is a whole second count.
     let left = Duration64::from_secs(20).saturating_total_nanos() - settled_ns();
-    let turnover = match left % 1_000_000_000 {
-        0 => 1_000_000_000,
+    let turnover = match left % NANOS_PER_SEC_U64 {
+        0 => NANOS_PER_SEC_U64,
         part => part,
     };
     assert_eq!(
@@ -1280,7 +1281,7 @@ fn a_verdict_and_the_countdown_it_starts_each_rebuild_the_surface() {
     assert_ne!(kept(&login, centre()), Some(MARK), "a verdict");
 
     stamp(&mut login, centre());
-    let counted = refreshed(&mut login, 10 * 1_000_000_000, None);
+    let counted = refreshed(&mut login, 10 * NANOS_PER_SEC_U64, None);
     assert_ne!(counted.present, Present::Nothing);
     assert_ne!(
         kept(&login, centre()),
@@ -1599,9 +1600,6 @@ fn a_focus_change_arms_motion_and_settles_cleanly() {
     assert_eq!(quiet.present, Present::Nothing);
 }
 
-/// A second of the monotonic clock.
-const SEC: u64 = 1_000_000_000;
-
 /// When a screen whose last input came at zero is owed its sleep.
 const SLEPT: u64 = ENERGY_SAVING_AFTER_NS;
 
@@ -1763,7 +1761,7 @@ fn a_screen_left_alone_puts_its_display_to_sleep_after_thirty_minutes() {
     );
     assert_eq!(
         login.park_timeout(SLEPT, None),
-        WAITSET_TIMEOUT_NONE,
+        NO_TIMEOUT_NS,
         "and arms nothing"
     );
     let noon = Time64::from_secs(1_700_000_060);
@@ -1922,7 +1920,7 @@ fn a_display_that_cannot_switch_off_sleeps_black() {
             .all(|pixel| pixel[..3] == [0, 0, 0]),
         "the whole frame is black"
     );
-    assert_eq!(login.park_timeout(SLEPT, None), WAITSET_TIMEOUT_NONE);
+    assert_eq!(login.park_timeout(SLEPT, None), NO_TIMEOUT_NS);
     assert_eq!(
         refreshed(
             &mut login,
@@ -1976,7 +1974,7 @@ fn a_display_that_will_not_wake_stays_asleep_and_the_next_input_asks_again() {
     );
     assert!(login.is_asleep());
     assert_eq!(login.wake(&mut panel, woke, None), Ok(Present::Nothing));
-    assert_eq!(login.park_timeout(woke, None), WAITSET_TIMEOUT_NONE);
+    assert_eq!(login.park_timeout(woke, None), NO_TIMEOUT_NS);
 
     panel.refuse = None;
     input(&mut login, &key(NamedKey::Enter), woke + SEC);

@@ -578,15 +578,18 @@ its single physical one-shot to the *earlier* of the quantum arming and the
 wakeup, and a parked waiter fires on time even on an otherwise-idle CPU
 that has no task to preempt (`AGENTS.md` §17.1).
 
-Each port realises this with a small per-CPU **deadline combiner**
-alongside its preemption state: `set_preemption` records the running
+Every port keeps this **deadline combiner** in the one shared per-CPU
+`tairix_arch_api::wakeup::OneShot`, published once per boot as the port's
+`preempt::ONE_SHOTS` (`PortOneShots`): `set_preemption` records the running
 task's quantum deadline (now + one quantum) and `set_wakeup` records the
 nearest waiter deadline, both as absolute ticks of the port's free-running
 counter (`CNTPCT_EL0` on aarch64, the `time` CSR on riscv64, the TSC on
-x86_64); a shared `reprogram` arms the single one-shot to the earlier of
-the two via the host-tested `tairix_arch_api::wakeup::earliest` helper, or
-disarms when neither is pending. A **fired** one-shot re-points itself the
-same way (`consume_fired_quantum`), but only at deadlines still *ahead* of
+x86_64), and the one-shot arms the CPU's timer to the earlier of the two, or
+disarms it when neither is pending. aarch64 and riscv64 write that deadline
+to an absolute compare; x86_64's LAPIC counts an interval down, so its port
+rebases the deadline from the TSC onto the LAPIC clock. A **fired** one-shot
+re-points itself the same way (`PortOneShots::fire`), but only at deadlines
+still *ahead* of
 the counter value it fired at. It consumes the quantum, which is spent by
 definition, and a recorded wakeup at or before that value, which fired with
 it; then it arms the remainder. Arming the remainder is what keeps a future

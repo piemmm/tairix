@@ -27,6 +27,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::window_ipc::{
     AppMenu, AppMenuIconView, AppMenuItemId, AppMenuMark, AppMenuRole, AppMenuRowView,
     AppMenuSymbol,
@@ -895,7 +896,7 @@ pub struct Menu {
 
 /// How long after one key the next still extends the label prefix being
 /// sought, in nanoseconds; a slower key starts a new one.
-pub const SEEK_PAUSE_NS: u64 = 1_000_000_000;
+pub const SEEK_PAUSE_NS: u64 = NANOS_PER_SEC_U64;
 
 /// The most characters a sought prefix holds: a bound on typed input, past
 /// any label a reader would type out.

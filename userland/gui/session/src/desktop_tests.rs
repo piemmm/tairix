@@ -1775,7 +1775,7 @@ fn the_icons_pair_clicks_under_the_chosen_interval() {
         &layout,
         Scale::ONE,
         &theme(),
-        1_000_000_000,
+        tairix_abi::time::NANOS_PER_SEC_U64,
         &[],
         &mut Region::new(),
     );

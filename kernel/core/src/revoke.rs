@@ -438,7 +438,7 @@ mod tests {
         fn new() -> Self {
             EVENTS.with(|events| events.borrow_mut().clear());
             Self {
-                aspaces: RwLock::new(AddressSpaceRegistry::new()),
+                aspaces: RwLock::new(AddressSpaceRegistry::over_test_memory()),
                 irq: IrqTable::new(63),
                 kills: Kills::default(),
             }

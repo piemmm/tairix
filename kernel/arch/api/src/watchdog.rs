@@ -43,6 +43,8 @@
 //! still works from the ordinary timer path, and hard-lockup detection is
 //! inert rather than wrong (fail closed).
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
+
 use crate::CpuId;
 
 /// The non-maskable watchdog cadence, in nanoseconds (1 second).
@@ -55,7 +57,7 @@ use crate::CpuId;
 /// per-fire cost (one heartbeat store plus a bounded scan) is negligible
 /// against a whole second of CPU time — the watchdog does not perturb
 /// normal execution.
-pub const CADENCE_NS: u64 = 1_000_000_000;
+pub const CADENCE_NS: u64 = NANOS_PER_SEC_U64;
 
 /// The two kinds of CPU lockup the watchdog distinguishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -872,7 +874,10 @@ mod tests {
 
     #[test]
     fn cadence_is_one_second() {
-        assert_eq!(CADENCE_NS, 1_000_000_000);
+        assert_eq!(
+            core::time::Duration::from_nanos(CADENCE_NS),
+            core::time::Duration::from_secs(1)
+        );
     }
 
     #[test]

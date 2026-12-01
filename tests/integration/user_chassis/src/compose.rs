@@ -11,6 +11,7 @@ use tairix_itest_heap_frames::heap_pool;
 use tairix_itest_port_kernel::{fail, fail_with, pass, NOTED, SERIAL_SINK};
 use tairix_kernel::dispatch_core::DISPATCH_SLOT;
 use tairix_kernel::hwtree_store::HW_TREE_SOURCE;
+use tairix_kernel_core::sysmem::SystemMemory;
 use tairix_kernel_core::{
     build_dma_quarantine, forever, publish_scheduler_hooks, AddressSpaceRegistry, DispatchHook,
     InitSpawnCtx, KernelArch, KernelDispatchHook, KernelInitSpawner, KernelProcessSignal,
@@ -206,8 +207,8 @@ failure_table! {
         ProgramExit = 21 => "a program exited non-zero",
         /// The dispatch loop ended with a program unreaped.
         Unreaped = 22 => "the dispatch loop ended before a program was reaped",
-        /// The firmware entered the kernel on a secondary hart.
-        Hart = 23 => "the kernel was entered on a hart other than the boot hart",
+        /// The firmware entered the kernel on a hart it named past a `u32`.
+        Hart = 23 => "the kernel was entered on a hart no device tree can name",
         /// The vertical's own composition refused; the `refused` field says
         /// what.
         Vertical = 24 => "the vertical's composition refused",
@@ -261,9 +262,17 @@ pub fn __run<V: Vertical>(entry: crate::Entry) -> ! {
     crate::install_heap_irq_control();
     V::before_board();
     match crate::bring_up(entry) {
-        Ok((arch, cpus)) => run::<V>(arch, cpus),
+        Ok(board) => run::<V>(board),
         Err(step) => fail(step),
     }
+}
+
+/// What a port's bring-up found: the production arch handle, the CPUs it
+/// discovered, and the machine's memory, which no window grant may name.
+pub(crate) struct Board {
+    pub(crate) arch: PortArch,
+    pub(crate) cpus: u32,
+    pub(crate) memory: SystemMemory,
 }
 
 /// `kernel_main`, handing what the boot trampoline passed to the chassis.
@@ -280,10 +289,9 @@ macro_rules! __registry_kernel {
     };
 }
 
-/// Run vertical `V`'s kernel over the brought-up board's `arch` handle and
-/// the `cpus` it discovered.
-fn run<V: Vertical>(arch: PortArch, cpus: u32) -> ! {
-    match drive::<V>(arch, cpus) {
+/// Run vertical `V`'s kernel over the brought-up `board`.
+fn run<V: Vertical>(board: Board) -> ! {
+    match drive::<V>(board) {
         Ok(()) => pass("the vertical's run passed"),
         Err(Failure::At(step)) => fail(step),
         Err(Failure::Refused(why)) => refuse(why),
@@ -304,10 +312,11 @@ fn run<V: Vertical>(arch: PortArch, cpus: u32) -> ! {
     }
 }
 
-fn drive<V: Vertical>(arch: PortArch, cpus: u32) -> Result<(), Failure> {
+fn drive<V: Vertical>(board: Board) -> Result<(), Failure> {
     announce::<V>("the chassis is composing the production kernel");
     let frames = heap_pool(V::FRAMES).ok_or(Step::Frames)?.frames();
-    let state = state(arch, cpus)?;
+    let cpus = board.cpus;
+    let state = state(board)?;
     let audit = V::audit();
     let watch = V::watch();
     let Services {
@@ -510,8 +519,10 @@ struct State {
     aspaces: &'static RwLock<AddressSpaceRegistry>,
 }
 
-/// [`State`] over `arch`, in the order of `tairix_kernel_core::init`'s phases.
-fn state(arch: PortArch, cpus: u32) -> Result<State, Step> {
+/// [`State`] over `board`, in the order of `tairix_kernel_core::init`'s
+/// phases.
+fn state(board: Board) -> Result<State, Step> {
+    let Board { arch, cpus, memory } = board;
     let arch = Arc::new(arch);
     let sched = Scheduler::new(SchedulerConfig::defaults_for(cpus), Arc::clone(&arch))
         .map_err(|_| Step::Scheduler)?;
@@ -543,8 +554,16 @@ fn state(arch: PortArch, cpus: u32) -> Result<State, Step> {
         caps: forever(Box::new(RwLock::new(CapTable::new()))),
         peer_watch: forever(Box::new(PeerWatch::new())),
         ipc: forever(Box::new(RwLock::new(PortRegistry::new()))),
-        aspaces: forever(Box::new(RwLock::new(AddressSpaceRegistry::new()))),
+        aspaces: forever(Box::new(RwLock::new(registry_over(memory)))),
     })
+}
+
+/// A grant registry holding window grants clear of `memory`, as the boot path
+/// installs it before any driver is admitted.
+fn registry_over(memory: SystemMemory) -> AddressSpaceRegistry {
+    let mut registry = AddressSpaceRegistry::new();
+    registry.set_system_memory(memory);
+    registry
 }
 
 /// What the services the boot path installs hand the run.

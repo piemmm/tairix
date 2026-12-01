@@ -36,7 +36,7 @@
 
 use alloc::vec::Vec;
 
-use tairix_abi::time::{Duration64, NANOS_PER_MILLI, NANOS_PER_SEC};
+use tairix_abi::time::{Duration64, NANOS_PER_MILLI};
 use tairix_collections::{HashMap, IndexedHeap};
 use tairix_hash::{BuildFastHash, HashSeed};
 use tairix_inline::{ArrayVec, BitSet256, IntrusiveList, Link, LinkStore};
@@ -44,7 +44,7 @@ use tairix_inline::{ArrayVec, BitSet256, IntrusiveList, Link, LinkStore};
 use crate::addr::IpAddr;
 use crate::dns::{Name, RecordType};
 use crate::rate::{PeerBudgets, TokenBucket};
-use crate::timeutil::{from_nanos, nanos, NEVER};
+use crate::timeutil::{from_nanos, nanos, NEVER, ONE_SEC_NANOS};
 
 use super::cache::{CachedRecord, KeyedRecord, Learned, RecordCache, RecordKey};
 use super::codec::{Message, MessageWriter, Question, Section};
@@ -69,8 +69,8 @@ const PROBE_DEFENCE_INTERVAL: u128 = 250 * MS;
 /// Conflicts within [`CONFLICT_WINDOW`] past which each further probe a
 /// conflict forces waits [`CONFLICT_BACKOFF`] (RFC 6762 §8.1).
 const CONFLICT_STORM: usize = 15;
-const CONFLICT_WINDOW: u128 = 10 * NANOS_PER_SEC as u128;
-const CONFLICT_BACKOFF: u128 = 5 * NANOS_PER_SEC as u128;
+const CONFLICT_WINDOW: u128 = 10 * ONE_SEC_NANOS;
+const CONFLICT_BACKOFF: u128 = 5 * ONE_SEC_NANOS;
 
 /// The random delay before the first probe, so hosts powering up together do
 /// not probe in lockstep (RFC 6762 §8.1).
@@ -81,7 +81,7 @@ const ANNOUNCE_COUNT: u8 = 2;
 
 /// Interval before the second announcement, doubling thereafter (RFC 6762
 /// §8.3).
-const ANNOUNCE_INTERVAL: u128 = NANOS_PER_SEC as u128;
+const ANNOUNCE_INTERVAL: u128 = ONE_SEC_NANOS;
 
 /// Goodbyes sent when a publication is withdrawn (RFC 6762 §10.1).
 const GOODBYE_COUNT: u8 = 2;
@@ -91,7 +91,7 @@ const GOODBYE_INTERVAL: u128 = 250 * MS;
 
 /// How long a host that loses a simultaneous-probe tiebreak waits before
 /// probing again (RFC 6762 §8.2).
-const TIEBREAK_DEFER: u128 = NANOS_PER_SEC as u128;
+const TIEBREAK_DEFER: u128 = ONE_SEC_NANOS;
 
 /// The multicast response delay window for a shared record (RFC 6762 §6).
 const RESPONSE_JITTER_MIN: u128 = 20 * MS;
@@ -124,14 +124,14 @@ const QUERY_FIRST_DELAY_MAX: u128 = 120 * MS;
 
 /// The least time between two queries for one question a refresh asks for,
 /// and the quantum refreshes are gathered to.
-const REFRESH_SPACING: u128 = NANOS_PER_SEC as u128;
+const REFRESH_SPACING: u128 = ONE_SEC_NANOS;
 
 /// The first retransmission interval of a continuous query, doubling to
 /// [`QUERY_MAX_INTERVAL`] (RFC 6762 §5.2).
-const QUERY_INITIAL_INTERVAL: u128 = NANOS_PER_SEC as u128;
+const QUERY_INITIAL_INTERVAL: u128 = ONE_SEC_NANOS;
 
 /// The interval a continuous query settles at: one hour (RFC 6762 §5.2).
-const QUERY_MAX_INTERVAL: u128 = 3600 * NANOS_PER_SEC as u128;
+const QUERY_MAX_INTERVAL: u128 = 3600 * ONE_SEC_NANOS;
 
 /// The TTL ceiling on a legacy unicast reply (RFC 6762 §6.7), which a
 /// resolver with no mDNS cache coherency must not hold for long.
@@ -1998,7 +1998,7 @@ fn jitter(rng: &mut dyn FnMut() -> u32, min: u128, span: u128) -> u128 {
 /// segment's caches, and any conflict detection passively listening, are
 /// owed the record as well (RFC 6762 §5.4).
 fn multicast_lately(published: &Published, now_ns: u128) -> bool {
-    let quarter = u128::from(published.record.ttl) * u128::from(NANOS_PER_SEC) / 4;
+    let quarter = u128::from(published.record.ttl) * ONE_SEC_NANOS / 4;
     published
         .last_sent
         .is_some_and(|sent| now_ns.saturating_sub(sent) < quarter)
@@ -2007,7 +2007,7 @@ fn multicast_lately(published: &Published, now_ns: u128) -> bool {
 /// Seconds of lifetime left, rounded down, saturating at zero.
 fn remaining_secs(expires: Duration64, now_ns: u128) -> u32 {
     let left = nanos(expires).saturating_sub(now_ns);
-    u32::try_from(left / u128::from(NANOS_PER_SEC)).unwrap_or(u32::MAX)
+    u32::try_from(left / ONE_SEC_NANOS).unwrap_or(u32::MAX)
 }
 
 /// The RFC 6762 §8.2 comparison key of a record: class (which is always

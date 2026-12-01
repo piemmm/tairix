@@ -163,7 +163,7 @@ pub use crate::spawn_paths::{
 /// (`build.rs`).
 ///
 /// Each row's request is the shared, pinned manifest list from
-/// [`crate::program_manifests`] (`plans/CAPABILITY_USE.md` CU2): the shell
+/// `crate::program_manifests` (`plans/CAPABILITY_USE.md` CU2): the shell
 /// requests the session baseline; login is the one privileged
 /// spawn-as-user holder; each service and tool requests exactly what it
 /// exercises. The rationale for every list lives on the manifest constant
@@ -342,7 +342,7 @@ impl CapabilityQuery for SpawnAuthority {
 pub const INIT_ARGS: &[&[u8]] = &[b"init"];
 
 /// PID 1 `init`'s effective capability set, built from the shared, pinned
-/// [`crate::program_manifests::INIT_MANIFEST`] (`plans/PI.md` P6a/P6b,
+/// `crate::program_manifests::INIT_MANIFEST` (`plans/PI.md` P6a/P6b,
 /// `plans/SPAWN.md` `SP3b`). The boot path passes this as both the user
 /// grant and the manifest request, so the intersection the kernel derives
 /// is the same set — `init` is granted no more. Spawning is not ambient
@@ -615,7 +615,7 @@ pub const SHARED_WINDOW_PAGES: usize = WINDOW_SPAN_PAGES;
 /// fixed-size sibling — the room that lets the heap window scale with
 /// discovered RAM and the demand-paged file-mapping window take every
 /// remaining page above the heap window's top (the
-/// [`crate::user_windows::user_windows`] split). The `mem_map` placement
+/// `crate::user_windows::user_windows` split). The `mem_map` placement
 /// allocator hands each non-`FIXED` request a base out of
 /// `[bias + ANON_WINDOW_OFFSET, … + anon_pages·4 KiB)`, and `file_map`
 /// reservations land in the window from there up to the user-VA ceiling.
@@ -644,7 +644,7 @@ pub struct WindowBases {
     /// Topmost window: the non-`FIXED` anonymous-heap region `mem_map`
     /// places out of, whose page count scales with discovered RAM and
     /// above which the file-mapping reservations run to the user-VA
-    /// ceiling ([`crate::user_windows::user_windows`]).
+    /// ceiling (`crate::user_windows::user_windows`).
     pub anon: u64,
 }
 

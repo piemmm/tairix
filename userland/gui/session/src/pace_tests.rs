@@ -7,7 +7,7 @@
 //! zero-length one.
 
 use tairix_abi::driver::display::RefreshRate;
-use tairix_abi::WAITSET_TIMEOUT_NONE;
+use tairix_abi::NO_TIMEOUT_NS;
 use tairix_theme::Timeline;
 
 use super::FramePacer;
@@ -44,8 +44,8 @@ fn the_first_damaged_frame_is_admitted_at_once() {
         "a desktop coming up draws its first frame immediately"
     );
     assert_eq!(
-        pacer.park_deadline_ns(0, WAITSET_TIMEOUT_NONE, RATE),
-        WAITSET_TIMEOUT_NONE,
+        pacer.park_deadline_ns(0, NO_TIMEOUT_NS, RATE),
+        NO_TIMEOUT_NS,
         "a frame that was admitted holds nothing, so it arms nothing"
     );
 }
@@ -101,7 +101,7 @@ fn a_held_frame_arms_exactly_the_time_left_of_its_period() {
         "the screen cannot show it yet"
     );
     assert_eq!(
-        pacer.park_deadline_ns(SAMPLE_NS, WAITSET_TIMEOUT_NONE, RATE),
+        pacer.park_deadline_ns(SAMPLE_NS, NO_TIMEOUT_NS, RATE),
         RATE.frame_ns() - SAMPLE_NS,
         "an indefinite park is bounded to the moment the held frame comes due"
     );
@@ -110,7 +110,7 @@ fn a_held_frame_arms_exactly_the_time_left_of_its_period() {
     for step in 2..8 {
         let now = SAMPLE_NS * step;
         assert!(!pacer.admit(now, true, true, RATE));
-        let park = pacer.park_deadline_ns(now, WAITSET_TIMEOUT_NONE, RATE);
+        let park = pacer.park_deadline_ns(now, NO_TIMEOUT_NS, RATE);
         assert_eq!(park, RATE.frame_ns() - now);
         assert!(park > 0, "a deadline of nothing would be a busy poll");
     }
@@ -138,8 +138,8 @@ fn admitting_the_held_frame_folds_the_park_back_to_indefinite() {
         "the deadline elapsed, so the accumulated damage is composited"
     );
     assert_eq!(
-        pacer.park_deadline_ns(RATE.frame_ns(), WAITSET_TIMEOUT_NONE, RATE),
-        WAITSET_TIMEOUT_NONE
+        pacer.park_deadline_ns(RATE.frame_ns(), NO_TIMEOUT_NS, RATE),
+        NO_TIMEOUT_NS
     );
 }
 
@@ -147,8 +147,8 @@ fn admitting_the_held_frame_folds_the_park_back_to_indefinite() {
 fn an_idle_session_arms_no_timer() {
     let mut pacer = FramePacer::new();
     assert_eq!(
-        pacer.park_deadline_ns(0, WAITSET_TIMEOUT_NONE, RATE),
-        WAITSET_TIMEOUT_NONE,
+        pacer.park_deadline_ns(0, NO_TIMEOUT_NS, RATE),
+        NO_TIMEOUT_NS,
         "a session that has composited nothing owes nothing"
     );
     assert!(pacer.admit(0, true, true, RATE));
@@ -161,8 +161,8 @@ fn an_idle_session_arms_no_timer() {
             "an undamaged frame is never held"
         );
         assert_eq!(
-            pacer.park_deadline_ns(now, WAITSET_TIMEOUT_NONE, RATE),
-            WAITSET_TIMEOUT_NONE
+            pacer.park_deadline_ns(now, NO_TIMEOUT_NS, RATE),
+            NO_TIMEOUT_NS
         );
     }
 }
@@ -225,8 +225,8 @@ fn a_clock_that_jumped_backwards_admits_rather_than_stalling() {
         "a jump behind the last frame must not freeze the screen for its length"
     );
     assert_eq!(
-        pacer.park_deadline_ns(0, WAITSET_TIMEOUT_NONE, RATE),
-        WAITSET_TIMEOUT_NONE
+        pacer.park_deadline_ns(0, NO_TIMEOUT_NS, RATE),
+        NO_TIMEOUT_NS
     );
 }
 
@@ -262,12 +262,12 @@ fn an_animation_overdue_between_frames_parks_until_its_frame() {
     assert!(pacer.admit(0, true, true, RATE));
     let now = SAMPLE_NS;
     assert_eq!(
-        pacer.step_deadline_ns(now, WAITSET_TIMEOUT_NONE, 0, RATE),
+        pacer.step_deadline_ns(now, NO_TIMEOUT_NS, 0, RATE),
         RATE.frame_ns() - now,
         "an overdue step waits for the frame rather than spinning"
     );
     assert_eq!(
-        pacer.step_deadline_ns(now, WAITSET_TIMEOUT_NONE, RATE.frame_ns() * 3, RATE),
+        pacer.step_deadline_ns(now, NO_TIMEOUT_NS, RATE.frame_ns() * 3, RATE),
         RATE.frame_ns() * 3,
         "a step owed after the frame is left where it is"
     );
@@ -277,12 +277,12 @@ fn an_animation_overdue_between_frames_parks_until_its_frame() {
         "a shorter park stands"
     );
     assert_eq!(
-        pacer.step_deadline_ns(now, WAITSET_TIMEOUT_NONE, WAITSET_TIMEOUT_NONE, RATE),
-        WAITSET_TIMEOUT_NONE,
+        pacer.step_deadline_ns(now, NO_TIMEOUT_NS, NO_TIMEOUT_NS, RATE),
+        NO_TIMEOUT_NS,
         "nothing owed arms nothing"
     );
     assert_eq!(
-        pacer.step_deadline_ns(RATE.frame_ns(), WAITSET_TIMEOUT_NONE, 0, RATE),
+        pacer.step_deadline_ns(RATE.frame_ns(), NO_TIMEOUT_NS, 0, RATE),
         0,
         "a frame that is due takes the step at once"
     );
@@ -298,8 +298,8 @@ fn a_frame_the_display_cannot_take_waits_for_its_latch_with_no_deadline() {
         "the display still reads the last frame"
     );
     assert_eq!(
-        pacer.park_deadline_ns(RATE.frame_ns() * 2, WAITSET_TIMEOUT_NONE, RATE),
-        WAITSET_TIMEOUT_NONE,
+        pacer.park_deadline_ns(RATE.frame_ns() * 2, NO_TIMEOUT_NS, RATE),
+        NO_TIMEOUT_NS,
         "the latch wakes the session, so nothing is armed for it"
     );
 }
@@ -329,13 +329,13 @@ fn damage_laid_after_the_frame_wakes_the_park_at_the_next_period() {
     pacer.presented(false);
     pacer.hold(true, true);
     assert_eq!(
-        pacer.park_deadline_ns(SAMPLE_NS, WAITSET_TIMEOUT_NONE, RATE),
+        pacer.park_deadline_ns(SAMPLE_NS, NO_TIMEOUT_NS, RATE),
         RATE.frame_ns() - SAMPLE_NS
     );
     assert!(pacer.admit(RATE.frame_ns(), true, true, RATE));
     assert_eq!(
-        pacer.park_deadline_ns(RATE.frame_ns(), WAITSET_TIMEOUT_NONE, RATE),
-        WAITSET_TIMEOUT_NONE
+        pacer.park_deadline_ns(RATE.frame_ns(), NO_TIMEOUT_NS, RATE),
+        NO_TIMEOUT_NS
     );
 }
 
@@ -348,13 +348,13 @@ fn late_damage_waits_for_a_flipping_displays_latch_and_none_holds_nothing() {
     pacer.presented(true);
     pacer.hold(false, false);
     assert_eq!(
-        pacer.park_deadline_ns(SAMPLE_NS, WAITSET_TIMEOUT_NONE, RATE),
-        WAITSET_TIMEOUT_NONE
+        pacer.park_deadline_ns(SAMPLE_NS, NO_TIMEOUT_NS, RATE),
+        NO_TIMEOUT_NS
     );
     pacer.hold(true, false);
     assert_eq!(
-        pacer.park_deadline_ns(SAMPLE_NS, WAITSET_TIMEOUT_NONE, RATE),
-        WAITSET_TIMEOUT_NONE,
+        pacer.park_deadline_ns(SAMPLE_NS, NO_TIMEOUT_NS, RATE),
+        NO_TIMEOUT_NS,
         "the latch wakes it"
     );
     assert!(
@@ -375,7 +375,7 @@ fn a_dark_screen_answers_held_presents_once_a_period() {
         "the next waits for the period"
     );
     assert_eq!(
-        pacer.answers_deadline_ns(SAMPLE_NS, WAITSET_TIMEOUT_NONE, RATE, true),
+        pacer.answers_deadline_ns(SAMPLE_NS, NO_TIMEOUT_NS, RATE, true),
         RATE.frame_ns() - SAMPLE_NS,
         "its one shot is the period's end"
     );
@@ -388,8 +388,8 @@ fn a_dark_screen_holding_nothing_arms_no_timer() {
     let mut pacer = FramePacer::new();
     assert!(pacer.answers_due(0, RATE));
     assert_eq!(
-        pacer.answers_deadline_ns(SAMPLE_NS, WAITSET_TIMEOUT_NONE, RATE, false),
-        WAITSET_TIMEOUT_NONE
+        pacer.answers_deadline_ns(SAMPLE_NS, NO_TIMEOUT_NS, RATE, false),
+        NO_TIMEOUT_NS
     );
 }
 

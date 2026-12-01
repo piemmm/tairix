@@ -34,18 +34,11 @@ impl PlicMmio for MockPlicMmio {
     }
 }
 
-fn controller(max_source: u32) -> PlicController<MockPlicMmio> {
-    PlicController::new(
-        Plic::new(MockPlicMmio::new(), s_mode_context(0)),
-        max_source,
-    )
-}
+/// QEMU `virt`'s hart-0 supervisor context.
+const CONTEXT: usize = 1;
 
-#[test]
-fn s_mode_context_interleaves_per_hart() {
-    assert_eq!(s_mode_context(0), 1);
-    assert_eq!(s_mode_context(1), 3);
-    assert_eq!(s_mode_context(3), 7);
+fn controller(max_source: u32) -> PlicController<MockPlicMmio> {
+    PlicController::new(Plic::new(MockPlicMmio::new(), CONTEXT), max_source)
 }
 
 #[test]
@@ -111,7 +104,7 @@ fn mask_rejects_source_zero_and_out_of_range() {
 
 #[test]
 fn enable_then_disable_source_toggles_the_bitmap_bit() {
-    let plic = Plic::new(MockPlicMmio::new(), s_mode_context(0));
+    let plic = Plic::new(MockPlicMmio::new(), CONTEXT);
     plic.enable_source(8);
     let off = regs::enable_word(1, 8);
     assert_eq!(
@@ -145,4 +138,40 @@ fn plic_controller_passes_arch_hal_irq_conformance() {
     let c = controller(31);
     tairix_arch_api::irq::conformance::run_controller(&c, 8, 32);
     tairix_arch_api::irq::conformance::run_entry(&c);
+}
+
+/// QEMU `virt`'s PLIC: 1024 contexts' registers in its six megabytes.
+const VIRT_WINDOW: usize = 0x60_0000;
+
+#[test]
+fn a_context_or_source_the_window_cannot_hold_does_not_fit() {
+    assert!(regs::fits(VIRT_WINDOW, 1, 95));
+    assert!(regs::fits(VIRT_WINDOW, 1023, regs::MOST_SOURCES));
+    assert!(
+        !regs::fits(VIRT_WINDOW, 1024, 95),
+        "a context past the window"
+    );
+    assert!(
+        !regs::fits(usize::MAX, regs::MOST_CONTEXTS, 95),
+        "past the PLIC's contexts"
+    );
+    assert!(
+        !regs::fits(usize::MAX, 1, regs::MOST_SOURCES + 1),
+        "past its sources"
+    );
+    assert!(
+        !regs::fits(0x20_0004, 0, 95),
+        "a claim register cut off by the window"
+    );
+}
+
+#[test]
+fn no_register_access_leaves_the_window() {
+    assert!(regs::within(8, 4));
+    assert!(!regs::within(8, 5));
+    assert!(!regs::within(8, 8));
+    assert!(
+        !regs::within(usize::MAX, usize::MAX - 2),
+        "an end past the address space"
+    );
 }

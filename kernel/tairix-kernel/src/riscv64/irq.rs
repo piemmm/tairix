@@ -13,7 +13,7 @@ use alloc::boxed::Box;
 use tairix_arch_riscv64::aplic::{Aplic, VolatileAplicMmio};
 use tairix_arch_riscv64::fdt::Aia;
 use tairix_arch_riscv64::imsic::{HartFile, Imsic};
-use tairix_arch_riscv64::plic::{s_mode_context, Plic, PlicController, VolatilePlicMmio};
+use tairix_arch_riscv64::plic::{Plic, PlicController, VolatilePlicMmio};
 use tairix_arch_riscv64::{halt_current_hart, trap};
 use tairix_kernel_core::IrqRouting;
 use tairix_kernel_irq::{IrqController, IrqTable};
@@ -36,6 +36,8 @@ pub enum Discovered {
         len: u64,
         /// Its sources, `1..=sources`.
         sources: u32,
+        /// The boot hart's supervisor context, which takes every source.
+        context: usize,
     },
     /// An APLIC and the boot hart's IMSIC file, and the device message files
     /// the boot planned.
@@ -119,13 +121,21 @@ fn ensure_controller() -> Option<Controller> {
         return Some(controller);
     }
     let controller = match discovered()? {
-        Discovered::Plic { base, len, sources } => {
+        Discovered::Plic {
+            base,
+            len,
+            sources,
+            context,
+        } => {
+            let span = usize::try_from(len).ok()?;
+            if !tairix_arch_riscv64::plic::regs::fits(span, context, sources) {
+                return None;
+            }
             let base = registers(base, len)?;
             // SAFETY: the PLIC's registers from the firmware tree, mapped in
-            // every root, driven by this controller alone. `s_mode_context(0)`
-            // is the boot hart's supervisor context.
-            let mmio = unsafe { VolatilePlicMmio::new(base) };
-            let plic = PlicController::new(Plic::new(mmio, s_mode_context(0)), sources);
+            // every root, driven by this controller alone.
+            let mmio = unsafe { VolatilePlicMmio::new(base, span) };
+            let plic = PlicController::new(Plic::new(mmio, context), sources);
             Controller::Plic(Box::leak(Box::new(PlicIrqController::new(plic))))
         }
         Discovered::Aia { aia, .. } => {
@@ -202,7 +212,7 @@ extern "C" fn aia_dispatch() {
 /// preemption point so the woken work runs.
 fn woke() {
     tairix_kernel_core::irq_wake();
-    tairix_kernel_core::note_preempt_tick(tairix_arch_riscv64::smp::current_hartid());
+    tairix_kernel_core::note_preempt_tick(tairix_arch_riscv64::smp::current_cpu());
 }
 
 /// Publish `table` and wire the discovered controller's dispatcher, then

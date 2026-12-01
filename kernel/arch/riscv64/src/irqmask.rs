@@ -1,6 +1,6 @@
 //! This port's interrupt-masking primitive: the `sstatus.SIE` implementation
-//! of `lib/sync`'s [`InterruptControl`](tairix_sync::irq::InterruptControl), plugged into every lock a handler and
-//! a normal path both touch.
+//! of [`tairix_sync::irq::InterruptControl`], plugged into every lock a
+//! handler and a normal path both touch.
 //!
 //! Masking belongs to the architecture because only the architecture can do
 //! it. It lives here — rather than beside one of its users — so the console

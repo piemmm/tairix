@@ -7,7 +7,7 @@ use crate::chips::pcb186::{Pcb, Space};
 use crate::ems;
 use crate::snapshot::{check, restore_fitted, save_fitted, In, Out, State, Torn};
 use crate::sound::TICKS_PER_SAMPLE;
-use crate::time::{CpuClock, Hertz, Nanos, NANOS_PER_SECOND};
+use crate::time::{CpuClock, Hertz, Nanos, NANOS_PER_SEC_U64};
 
 crate::snapshot::state!(Blaster { dsp } as built { base, irq });
 
@@ -218,7 +218,7 @@ impl State for Board {
 /// How far from the board's time a restored device may stand: further than
 /// any part of a running machine ever falls behind, near enough that
 /// catching one up is bounded work.
-const REACH: Nanos = NANOS_PER_SECOND;
+const REACH: Nanos = NANOS_PER_SEC_U64;
 
 impl Board {
     /// Whether every device a restore set stands within [`REACH`] of the

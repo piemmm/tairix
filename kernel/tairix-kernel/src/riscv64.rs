@@ -26,7 +26,7 @@ pub mod spawn_producer;
 /// must sign-extend bit 38, so the canonical *lower* (user) half is
 /// `[0, 2^38)` = 256 GiB. `2^38` is therefore the first address a user
 /// mapping can never reach, and the ceiling the dynamic heap and
-/// file-mapping windows ([`crate::user_windows::user_windows`]) size
+/// file-mapping windows (`crate::user_windows::user_windows`) size
 /// themselves below so they can
 /// never run past addressable user space. Genuinely target-specific — the
 /// paging mode dictates it — so it lives beside the port, not in the

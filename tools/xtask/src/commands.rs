@@ -45,6 +45,7 @@ mod linkcheck;
 mod loom;
 mod miri;
 mod model_check;
+mod nanos_check;
 mod netpeer;
 mod openmicro;
 pub(crate) mod parallel;
@@ -63,6 +64,7 @@ mod seed;
 mod shaders;
 mod soak;
 mod sound_encode;
+mod source_lex;
 mod source_text;
 mod source_tree;
 mod spec_review;
@@ -117,6 +119,7 @@ pub enum Command {
     SpecReview,
     IgnoreCheck,
     StaticMutCheck,
+    NanosCheck,
     SourceText,
     CharterCite,
     Bench,
@@ -170,6 +173,7 @@ impl Command {
         Command::SpecReview,
         Command::IgnoreCheck,
         Command::StaticMutCheck,
+        Command::NanosCheck,
         Command::SourceText,
         Command::CharterCite,
         Command::Bench,
@@ -222,6 +226,7 @@ impl Command {
             "spec-review" => Command::SpecReview,
             "ignore-check" => Command::IgnoreCheck,
             "static-mut-check" => Command::StaticMutCheck,
+            "nanos-check" => Command::NanosCheck,
             "source-text" => Command::SourceText,
             "charter-cite" => Command::CharterCite,
             "bench" => Command::Bench,
@@ -276,6 +281,7 @@ impl Command {
             Command::SpecReview => "spec-review",
             Command::IgnoreCheck => "ignore-check",
             Command::StaticMutCheck => "static-mut-check",
+            Command::NanosCheck => "nanos-check",
             Command::SourceText => "source-text",
             Command::CharterCite => "charter-cite",
             Command::Bench => "bench",
@@ -386,6 +392,7 @@ impl Command {
             Command::SpecReview => "Reject unreviewed AI draft markers in source (§19.7).",
             Command::IgnoreCheck => "Reject an ignored test: the gate runs every test it builds.",
             Command::StaticMutCheck => "Reject a `static mut`: state with no owner and no synchronisation.",
+            Command::NanosCheck => "Reject nanoseconds per second spelled as a number or copied rather than named.",
             Command::SourceText => "Reject control bytes in source text.",
             Command::CharterCite => {
                 "Reject a comment or description citing a charter section, not the reason (§2.11)."
@@ -447,6 +454,7 @@ impl Command {
             Command::SpecReview => run_spec_review(ctx),
             Command::IgnoreCheck => run_ignore_check(ctx),
             Command::StaticMutCheck => run_static_mut_check(ctx),
+            Command::NanosCheck => run_nanos_check(ctx),
             Command::SourceText => run_source_text(ctx),
             Command::CharterCite => run_charter_cite(ctx),
             Command::Bench => run_bench(args),
@@ -1263,6 +1271,7 @@ fn run_docs_check(ctx: &Context, _args: &[OsString]) -> Result<(), String> {
     ])
     .env("RUSTDOCFLAGS", DOCS_RUSTDOCFLAGS);
     ctx.run("docs-check (rustdoc)", doc)?;
+    target_clippy::document(ctx)?;
 
     // mdBook build. The book lives in `docs/`.
     probe_version(ctx, "mdbook")
@@ -1542,6 +1551,11 @@ fn run_static_mut_check(ctx: &Context) -> Result<(), String> {
     static_mut::run(&ctx.workspace_root, &ctx.children)
 }
 
+fn run_nanos_check(ctx: &Context) -> Result<(), String> {
+    noteln!("xtask: [nanos-check] {}", ctx.workspace_root.display());
+    nanos_check::run(&ctx.workspace_root, &ctx.children)
+}
+
 fn run_source_text(ctx: &Context) -> Result<(), String> {
     noteln!("xtask: [source-text] {}", ctx.workspace_root.display());
     source_text::run(&ctx.workspace_root, &ctx.children)
@@ -1580,36 +1594,38 @@ fn stage(
 /// One stage of `ci`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CiStage {
-    /// The first and cheapest gate. It streams `cargo fmt` output, so it runs
-    /// alone rather than with the static gates.
-    FmtCheck,
-    /// [`STATIC_GATES`], run at once: none compiles, so their wall-clock costs
-    /// overlap instead of summing, and they still gate every compiling stage.
-    StaticGates,
     /// `cargo deny check` reads `Cargo.lock` and the advisory database and
     /// compiles nothing; it streams its output, so it runs alone.
     Deny,
-    /// One iteration of each stateful capability model with a fresh logged
-    /// seed. The wall-clock coverage is `proptest --soak`, outside `ci`.
-    Proptest,
+    /// [`STATIC_GATES`], run at once: none compiles, so their wall-clock costs
+    /// overlap instead of summing, and they still gate every compiling stage.
+    StaticGates,
+    /// It streams `cargo fmt` output, so it runs alone rather than with the
+    /// static gates. It costs what `crypto-constant-time` does, and fails more
+    /// often, so it runs first of the two.
+    FmtCheck,
     /// `lib/crypto`'s tests under release optimisation, which can break
     /// constant time where the debug profile the matrix uses cannot.
     CryptoConstantTime,
-    /// One iteration of each fuzz harness with a fresh logged seed. The
-    /// wall-clock coverage is `fuzz --soak`, outside `ci`.
-    Fuzz,
+    /// One iteration of each stateful capability model with a fresh logged
+    /// seed. The wall-clock coverage is `proptest --soak`, outside `ci`.
+    Proptest,
     /// The interleaving oracle: the matrix runs whichever ordering the host
     /// scheduler picked, and only the model checker covers the rest.
     Loom,
-    /// Only a doc build, so a broken link or a denied rustdoc warning surfaces
-    /// before any compile-heavy stage.
+    /// One iteration of each fuzz harness with a fresh logged seed. The
+    /// wall-clock coverage is `fuzz --soak`, outside `ci`.
+    Fuzz,
+    /// Doc builds alone, the host's and every target stratum's, so a broken
+    /// link or a denied rustdoc warning surfaces before a target is linted or
+    /// an image linked.
     DocsCheck,
+    /// Every target, warnings denied.
+    Clippy,
     /// Every delivered image profile is built, so an image-breaking change
     /// cannot land green. It needs the pinned Pi firmware blobs, staged
     /// (`--firmware`, `$TAIRIX_PI_FIRMWARE`) or fetched by `curl`.
     Image,
-    /// Every target, warnings denied.
-    Clippy,
     /// The whole test matrix once, the host passes in a freshly seeded order so
     /// an order-dependent suite fails. The QEMU tests need QEMU for every
     /// Tier-1 target (`docs/src/platform/x86_64.md`), the wasm32 ones Node.js
@@ -1618,25 +1634,26 @@ enum CiStage {
     /// stages it; the repetition lives in the soaks.
     Test,
     /// The undefined-behaviour oracle over the crates with a hand-written
-    /// `unsafe` core. With the matrix it is the dearest stage, so it closes
-    /// the pipeline.
+    /// `unsafe` core. It costs what the matrix does, and fails less often, so
+    /// it closes the pipeline.
     Miri,
 }
 
-/// Every stage `ci` runs, in order: each is cheaper than the next by measured
-/// wall clock (`grep 'stage:'` over a run's log), so a failing PR fails as
-/// early as its cost allows.
+/// Every stage `ci` runs, in order: cheapest first by measured wall clock
+/// (`grep 'stage:'` over a run's log), so a failing PR fails as early as its
+/// cost allows. Of two whose costs overlap from run to run, the likelier to
+/// fail goes first.
 const CI_STAGES: [CiStage; 12] = [
-    CiStage::FmtCheck,
-    CiStage::StaticGates,
     CiStage::Deny,
-    CiStage::Proptest,
+    CiStage::StaticGates,
+    CiStage::FmtCheck,
     CiStage::CryptoConstantTime,
-    CiStage::Fuzz,
+    CiStage::Proptest,
     CiStage::Loom,
+    CiStage::Fuzz,
     CiStage::DocsCheck,
-    CiStage::Image,
     CiStage::Clippy,
+    CiStage::Image,
     CiStage::Test,
     CiStage::Miri,
 ];
@@ -1725,6 +1742,8 @@ const STATIC_GATES: &[(&str, StaticGate)] = &[
     ("ignore-check", run_ignore_check),
     // No `static mut`: state with no owner and no synchronisation.
     ("static-mut-check", run_static_mut_check),
+    // Nanoseconds per second named, never spelled as a number or copied.
+    ("nanos-check", run_nanos_check),
     // No comment cites a charter section number in place of the reason.
     ("charter-cite", run_charter_cite),
     // No control byte in source text, which tools then misread as binary.
@@ -2807,7 +2826,7 @@ mod tests {
         );
     }
 
-    /// Both oracles are in the pipeline, each stage once, the dearest last.
+    /// Both oracles are in the pipeline, each stage once, `miri` last.
     ///
     /// A reordering once dropped the `miri` call while keeping its comment,
     /// so `ci` passed with nothing interpreting any `unsafe`.
@@ -2827,7 +2846,7 @@ mod tests {
         assert_eq!(
             CI_STAGES.last(),
             Some(&CiStage::Miri),
-            "the most expensive stage runs last"
+            "miri, as dear as the matrix and the less likely to fail, closes the pipeline"
         );
     }
 
@@ -2853,6 +2872,56 @@ mod tests {
             .map_or(rest, |(bullet, _)| bullet);
         let labels: Vec<&str> = CI_STAGES.iter().map(|s| s.label()).collect();
         assert_eq!(stage_spans(bullet), labels);
+    }
+
+    /// The contributing page's measured run lists the stages in the order `ci`
+    /// runs them, each costing no less than every stage before it but for the
+    /// pairs whose costs overlap from run to run, `fmt --check` with
+    /// `crypto-constant-time` and the matrix with `miri`.
+    #[test]
+    fn the_stages_run_cheapest_first_by_the_measured_run() {
+        const PAGE: &str = include_str!("../../../docs/src/contributing.md");
+        const OVERLAPPING: [(CiStage, CiStage); 2] = [
+            (CiStage::FmtCheck, CiStage::CryptoConstantTime),
+            (CiStage::Test, CiStage::Miri),
+        ];
+        let (_, rest) = PAGE
+            .split_once("A measured cold run:\n\n")
+            .expect("the page measures a cold run");
+        let table = rest.split_once("\n\n").map_or(rest, |(table, _)| table);
+        let measured: Vec<(CiStage, u64)> = table
+            .lines()
+            .skip(2)
+            .map(|row| {
+                let mut cells = row.split('|').skip(1);
+                let (stage, cost) = (cells.next().unwrap_or(""), cells.next().unwrap_or(""));
+                let label = if stage.trim_start().starts_with("static gates") {
+                    CiStage::StaticGates.label()
+                } else {
+                    stage.split('`').nth(1).unwrap_or(stage)
+                };
+                let stage = *CI_STAGES
+                    .iter()
+                    .find(|s| s.label() == label)
+                    .unwrap_or_else(|| panic!("{label:?} is no ci stage"));
+                let seconds = cost
+                    .trim()
+                    .split_once(" s")
+                    .and_then(|(seconds, _)| seconds.parse().ok())
+                    .unwrap_or_else(|| panic!("{label} costs {cost:?}"));
+                (stage, seconds)
+            })
+            .collect();
+        let order: Vec<CiStage> = measured.iter().map(|(stage, _)| *stage).collect();
+        assert_eq!(order, CI_STAGES);
+        for (i, (before, cost)) in measured.iter().enumerate() {
+            for (after, next) in &measured[i + 1..] {
+                assert!(
+                    cost <= next || OVERLAPPING.contains(&(*before, *after)),
+                    "{before:?} ({cost} s) runs before the cheaper {after:?} ({next} s)"
+                );
+            }
+        }
     }
 
     /// The contributing page describes every `ci` stage and static gate, and

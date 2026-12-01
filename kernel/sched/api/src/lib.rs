@@ -9,7 +9,7 @@
 //!   [`TaskAction`], [`TaskContext`], [`TaskId`], [`SchedError`],
 //!   [`StepOutcome`], [`SchedulerConfig`]);
 //! * the re-exported scheduler-facing Arch HAL surface ([`CpuId`],
-//!   [`SchedulerArch`]) and the host [`TestArch`] double;
+//!   [`SchedulerArch`]) and the host `TestArch` double;
 //! * [`StealScan`], the per-CPU work-stealing scan start every per-CPU-queue
 //!   policy shares;
 //! * the [`park`] handshake — the park/unpark window, its wake token, the

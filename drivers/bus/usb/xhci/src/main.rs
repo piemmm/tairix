@@ -98,8 +98,9 @@ fn waitset_ctl_result(ret: i64) -> Result<(), i64> {
 #[cfg(freestanding)]
 mod program {
     use tairix_abi::hwtree::HW_NODE_ROOT;
+    use tairix_abi::time::NO_TIMEOUT_NS;
     use tairix_abi::usb_urb::{IsoNotify, UsbTransferType, USB_REPLY_MAX_LEN, USB_REQUEST_MAX_LEN};
-    use tairix_abi::waitset::{WaitSetOp, WaitSourceKind, WAITSET_TIMEOUT_NONE};
+    use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
     use tairix_abi::{CapabilityId, DriverError, Errno, HwNode, ProcId, RegisterWindow};
     use tairix_caps::CapabilitySet;
     use tairix_drv_bus_usb::bringup::{
@@ -1275,7 +1276,7 @@ mod program {
             .into_iter()
             .flatten()
             .min()
-            .unwrap_or(WAITSET_TIMEOUT_NONE);
+            .unwrap_or(NO_TIMEOUT_NS);
             let mut token = 0u64;
             let wait_ret = tairix_rt::waitset_wait(live.set, timeout, &mut token);
             if wait_ret >= 0 {

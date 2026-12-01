@@ -170,8 +170,8 @@ const TASK_CTX_LAYOUT_PINNED: () = {
 // behaviour spec live above the Rust-side safe wrapper `switch` below.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 extern "C" {
-    /// Defined in `context.s` (included via `global_asm!` in
-    /// [`crate::lib`]). The Rust-side declaration here gives the symbol
+    /// Defined in `context.s` (included via `global_asm!` in the crate
+    /// root). The Rust-side declaration here gives the symbol
     /// the correct `extern "C"` ABI so callers can pass `TaskCtx`
     /// pointers as the System V AMD64 first/second argument registers
     /// (`rdi`, `rsi`).

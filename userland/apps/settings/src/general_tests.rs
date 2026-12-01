@@ -10,7 +10,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use tairix_abi::sysinfo::{SystemIdentity, Uptime};
-use tairix_abi::time::{Duration64, Time64, WallClockReading, WallTimeState};
+use tairix_abi::time::{Duration64, Time64, WallClockReading, WallTimeState, NANOS_PER_SEC_U64};
 use tairix_geometry::{to_i32, Point, Scale};
 use tairix_icon::NoArtwork;
 use tairix_input::{InputEvent, PointerButton};
@@ -328,7 +328,7 @@ fn the_about_pane_states_every_reading_it_could_not_take() {
             SystemIdentity::new(*b"0123456789abcdef", 0, 1, 0, b"tairix").expect("an identity"),
         ),
         uptime: Some(Uptime {
-            since_boot: Duration64::from_nanos(90 * 60 * 1_000_000_000),
+            since_boot: Duration64::from_nanos(90 * 60 * NANOS_PER_SEC_U64),
             boot_time: Time64::UNIX_EPOCH,
         }),
         cpus: Vec::new(),

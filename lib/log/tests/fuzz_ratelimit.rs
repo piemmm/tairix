@@ -20,6 +20,7 @@
 //! Seed selection, the start-of-test seed log, and the smoke / soak loop are
 //! the shared `tairix_fuzzseed` seam (one definition).
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::Duration64;
 use tairix_log::{RateDecision, RateLimit, RateLimiter, Stream};
 
@@ -60,7 +61,7 @@ fn rate_limiter_accounts_every_drop_and_never_panics() {
             // but keep independent buckets and tallies.
             let rate = 1 + (prng.next_u64() % 4096) as u32;
             let burst = 1 + (prng.next_u64() % 256) as u32;
-            let report_interval_nanos = 1 + prng.next_u64() % 1_000_000_000;
+            let report_interval_nanos = 1 + prng.next_u64() % NANOS_PER_SEC_U64;
             let mut rl = RateLimiter::new(
                 RateLimit::per_second(rate, burst),
                 RateLimit::per_second(rate, burst),
@@ -89,9 +90,7 @@ fn rate_limiter_accounts_every_drop_and_never_panics() {
                         let i = gated_index(stream).expect("only gated streams report");
                         assert_eq!(report.stream, stream, "report names its stream");
                         assert!(report.count > 0, "a report never coalesces zero drops");
-                        let window = u64::try_from(report.window.secs()).unwrap_or(0)
-                            * 1_000_000_000
-                            + u64::from(report.window.subsec_nanos());
+                        let window = report.window.saturating_total_nanos();
                         assert!(
                             window >= report_interval_nanos,
                             "a report only fires once the interval elapsed"

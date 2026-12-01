@@ -14,9 +14,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::vec::Vec;
 
-use tairix_arch_riscv64::plic::{regs, s_mode_context, Plic, PlicController, PlicMmio};
+use tairix_arch_riscv64::plic::{regs, Plic, PlicController, PlicMmio};
 use tairix_kernel_irq::{FireOutcome, IrqController, IrqTable};
 use tairix_kernel_sec::captable::ProcessId;
+
+/// QEMU `virt`'s hart-0 supervisor context.
+const CONTEXT: usize = 1;
 
 /// In-memory PLIC register file. Serves the last value written to a register
 /// on a subsequent read and records every write in order through a shared log
@@ -52,8 +55,7 @@ impl PlicMmio for MockPlicMmio {
 fn mask_before_wake_through_irq_table() {
     let writes = Arc::new(Mutex::new(Vec::new()));
     let mock = MockPlicMmio::new(Arc::clone(&writes));
-    let controller =
-        PlicIrqController::new(PlicController::new(Plic::new(mock, s_mode_context(0)), 31));
+    let controller = PlicIrqController::new(PlicController::new(Plic::new(mock, CONTEXT), 31));
 
     // Arm the source; it now delivers (non-zero priority).
     controller.arm(8).expect("arm");
@@ -78,8 +80,7 @@ fn mask_before_wake_through_irq_table() {
 fn rearm_restores_the_delivering_priority() {
     let writes = Arc::new(Mutex::new(Vec::new()));
     let mock = MockPlicMmio::new(Arc::clone(&writes));
-    let controller =
-        PlicIrqController::new(PlicController::new(Plic::new(mock, s_mode_context(0)), 31));
+    let controller = PlicIrqController::new(PlicController::new(Plic::new(mock, CONTEXT), 31));
 
     // Arm then mask (as `IrqTable::fire` does), leaving the source masked.
     controller.arm(8).expect("arm");
@@ -105,15 +106,13 @@ fn rearm_restores_the_delivering_priority() {
 fn rearm_enables_a_source_no_one_armed() {
     let writes = Arc::new(Mutex::new(Vec::new()));
     let mock = MockPlicMmio::new(Arc::clone(&writes));
-    let controller =
-        PlicIrqController::new(PlicController::new(Plic::new(mock, s_mode_context(0)), 31));
+    let controller = PlicIrqController::new(PlicController::new(Plic::new(mock, CONTEXT), 31));
 
     // No `arm` — the source starts masked (priority 0) and disabled (enable
     // bit clear), exactly the state a user-space-bound line is in when its
     // driver first parks on `irq_wait`.
     assert_eq!(controller.source_priority(8), 0);
-    let context = s_mode_context(0);
-    let enable_off = regs::enable_word(context, 8);
+    let enable_off = regs::enable_word(CONTEXT, 8);
     let enable_bit = regs::enable_bit(8);
 
     IrqController::rearm(&controller, 8).expect("rearm");
@@ -140,8 +139,7 @@ fn rearm_enables_a_source_no_one_armed() {
 fn mask_rejects_out_of_range_source() {
     let writes = Arc::new(Mutex::new(Vec::new()));
     let mock = MockPlicMmio::new(writes);
-    let controller =
-        PlicIrqController::new(PlicController::new(Plic::new(mock, s_mode_context(0)), 15));
+    let controller = PlicIrqController::new(PlicController::new(Plic::new(mock, CONTEXT), 15));
     // Source 0 is reserved and 16 is above `max_source`; both map onto
     // `MaskError::OutOfRange` through the bridge.
     assert!(IrqController::mask(&controller, 0).is_err());

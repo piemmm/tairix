@@ -4,7 +4,7 @@ use super::*;
 use crate::board::BoardConfig;
 use crate::cpu::Bus;
 use crate::machine::{Machine, Template};
-use crate::time::NANOS_PER_SECOND;
+use crate::time::NANOS_PER_SEC_U64;
 use crate::video::monitor::Phosphor;
 use alloc::vec::Vec;
 
@@ -543,7 +543,7 @@ fn the_egas_monochrome_graphics_shows_each_byte_where_it_is() {
     config.video = [Some(Adapter::Ega(Monitor::Mono(Phosphor::Green))), None];
     let mut m = crate::bios::machine(&config, [None, None]).unwrap();
     m.board_mut().insert_floppy(0, marked(1440)).unwrap();
-    run_until(&mut m, 3 * NANOS_PER_SECOND);
+    run_until(&mut m, 3 * NANOS_PER_SEC_U64);
     assert_eq!(
         m.board().peek(0x449),
         7,
@@ -566,7 +566,7 @@ fn the_egas_monochrome_graphics_shows_each_byte_where_it_is() {
         });
     }
     let now = m.now();
-    run_until(&mut m, now + NANOS_PER_SECOND / 10);
+    run_until(&mut m, now + NANOS_PER_SEC_U64 / 10);
     let frame = m.board_mut().frame(0).expect("a frame");
     let width = usize::try_from(frame.width).unwrap();
     let lit: Vec<(usize, usize)> = (0..)

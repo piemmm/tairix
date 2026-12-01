@@ -34,6 +34,7 @@ use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime};
 
+use crate::children::{kill_unheld, Watched, KILL_REAP_GRACE};
 use tairix_openbasic::program::{self, Line};
 use tairix_openbasic::tokenise::{tokenise, Start};
 use tairix_openbasic::Dialect;
@@ -759,25 +760,39 @@ fn emulate(ctx: &Context, dir: &Path, pipe: &DonePipe) -> Result<Ended, String> 
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let ended = match ctx.children.spawn(&mut emulator) {
-        Ok(mut child) => {
+        Ok(child) => {
             let pid = child.id();
-            let waiting = std::thread::Builder::new().spawn(move || {
-                let _ = child.wait();
-                let _ = said.send(Ended::Exited);
-            });
-            let ended = match waiting {
-                Ok(_) => Ok(heard.recv_timeout(DEADLINE).unwrap_or(Ended::Overdue)),
-                Err(e) => Err(format!(
-                    "riscos: could not start the wait for the emulator ({e}); pid {pid} was \
-                     killed and is not waited for"
-                )),
-            };
-            // The emulator runs until it is stopped, unless it already has.
-            if !matches!(ended, Ok(Ended::Exited)) {
-                crate::children::kill(pid);
+            match Watched::start(
+                child,
+                |_, _| Ok(()),
+                move || {
+                    let _ = said.send(Ended::Exited);
+                },
+            ) {
+                Ok(held) => {
+                    let ended = heard.recv_timeout(DEADLINE).unwrap_or(Ended::Overdue);
+                    // The emulator runs until it is stopped, unless it already has.
+                    if !matches!(ended, Ended::Exited) {
+                        held.kill();
+                    }
+                    ctx.children.release(pid);
+                    if held.reap(Some(KILL_REAP_GRACE)).is_none() {
+                        noteln!(
+                            "xtask: [riscos] the emulator, pid {pid}, was not reaped within \
+                             {KILL_REAP_GRACE:?}"
+                        );
+                    }
+                    Ok(ended)
+                }
+                Err((e, child)) => {
+                    kill_unheld(&child);
+                    ctx.children.release(pid);
+                    Err(format!(
+                        "riscos: could not start the wait for the emulator ({e}); pid {pid} \
+                         was killed and is not waited for"
+                    ))
+                }
             }
-            ctx.children.release(pid);
-            ended
         }
         Err(e) => Err(format!("riscos: {}: {e}", dir.join(EMULATOR).display())),
     };

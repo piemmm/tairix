@@ -6,9 +6,9 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use tairix_abi::driver::msix::MsiMessage;
-use tairix_abi::{MmioMapError, MmioMapper, RegisterWindow};
+use tairix_abi::{MmioMapError, MmioMapper, RegisterWindow, NANOS_PER_SEC};
 use tairix_arch_api::PageTableFrames;
-use tairix_arch_riscv64::fdt::{supervisor_aia, Fdt};
+use tairix_arch_riscv64::fdt::supervisor_aia;
 use tairix_arch_riscv64::imsic::{HartFile, Imsic, InterruptFile};
 use tairix_arch_riscv64::trap;
 use tairix_itest_heap_frames::heap_pool;
@@ -61,7 +61,8 @@ impl Clock for Time {
         let ticks: u64;
         // SAFETY: `rdtime` reads the time CSR and nothing else.
         unsafe { core::arch::asm!("rdtime {}", out(reg) ticks, options(nomem, nostack)) };
-        u64::try_from(u128::from(ticks) * 1_000_000_000 / u128::from(self.0)).unwrap_or(u64::MAX)
+        u64::try_from(u128::from(ticks) * u128::from(NANOS_PER_SEC) / u128::from(self.0))
+            .unwrap_or(u64::MAX)
     }
 }
 
@@ -103,9 +104,11 @@ fn main(boot: Boot) -> ! {
 fn run(boot: Boot) -> Result<(), Refusal> {
     let discovery = |what| (Step::Discovery, Some(what));
     let bring_up = |what| (Step::BringUp, Some(what));
-    // SAFETY: `a1` addresses the tree the firmware keeps for the guest's life.
-    let fdt = unsafe { Fdt::from_ptr(boot.dtb as *const u8) }.map_err(|_| discovery("tree"))?;
-    let aia = supervisor_aia(&fdt, boot.hartid).ok_or_else(|| discovery("aia"))?;
+    let fdt = boot.tree().map_err(|_| discovery("tree"))?;
+    let aia = boot
+        .hart()
+        .and_then(|hart| supervisor_aia(&fdt, hart))
+        .ok_or_else(|| discovery("aia"))?;
     Imsic::take(HartFile, aia.imsic.ids).ok_or_else(|| bring_up("the hart's file"))?;
     trap::set_trap_dispatch(dispatch).map_err(|_| bring_up("dispatcher"))?;
     // SAFETY: once, on the boot hart, the dispatcher installed before any

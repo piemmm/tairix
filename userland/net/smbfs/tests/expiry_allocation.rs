@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tairix_abi::fsserve::{decode_reply, Request};
 use tairix_abi::netshare_ipc::NetshareRequest;
-use tairix_abi::time::NANOS_PER_SEC;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::DriverError;
 use tairix_fuzzseed::meter::{refusing_above, Metered};
 use tairix_smb::peer::DISK_SHARE;
@@ -39,7 +39,7 @@ fn a_call_past_its_deadline_is_answered_with_no_memory_to_spare() {
         let (_, offer) = bench.mounted(mounting);
         // Past what the mount cached of the root, so the call goes to the
         // server, which holds its answer back.
-        bench.pass(2 * u64::from(NANOS_PER_SEC));
+        bench.pass(2 * NANOS_PER_SEC_U64);
         bench.world().hold(true);
         let request = Request::NodeInfo { node: ROOT };
         let ticket = bench.serve(offer, &request);

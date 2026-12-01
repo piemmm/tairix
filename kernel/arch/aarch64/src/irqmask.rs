@@ -1,6 +1,6 @@
 //! This port's interrupt-masking primitive: the `DAIF` implementation of
-//! `lib/sync`'s [`InterruptControl`](tairix_sync::irq::InterruptControl), plugged into every lock a handler and a
-//! normal path both touch.
+//! [`tairix_sync::irq::InterruptControl`], plugged into every lock a handler
+//! and a normal path both touch.
 //!
 //! Masking belongs to the architecture because only the architecture can do
 //! it. It lives here — rather than beside one of its users — so the console
@@ -68,7 +68,7 @@ impl DaifState {
 /// self-sample can observe a core wedged inside a section
 /// (`plans/WATCHDOG.md`) — but **only** where the boot probe proved a
 /// non-maskable FIQ is deliverable to this kernel
-/// ([`crate::watchdog::fiq_cadence_enabled`]). Where the probe found FIQ
+/// (`crate::watchdog::fiq_cadence_enabled`). Where the probe found FIQ
 /// undeliverable (a two-Security-state GIC-400, a Raspberry Pi 4, whose Group
 /// 0 belongs to the secure world) FIQ stays masked exactly as in a shippable
 /// build.

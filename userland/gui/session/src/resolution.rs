@@ -11,7 +11,7 @@ use alloc::format;
 use alloc::string::String;
 
 use tairix_abi::input::KeyInput;
-use tairix_abi::time::NANOS_PER_SEC;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::window_ipc::{AlertButtonRole, AlertSpec};
 use tairix_log::{EventId, Field, FieldValue};
 use tairix_theme::Theme;
@@ -300,7 +300,7 @@ impl ResolutionPrompt {
             .filter(|active| active.due_ns.is_none())
         {
             active.prompt.stamp(now_ns);
-            active.due_ns = Some(now_ns.saturating_add(TRIAL_SECONDS * u64::from(NANOS_PER_SEC)));
+            active.due_ns = Some(now_ns.saturating_add(TRIAL_SECONDS * NANOS_PER_SEC_U64));
         }
     }
 
@@ -444,15 +444,13 @@ impl ResolutionPrompt {
 
 /// Whole seconds left before `due_ns`, counting a part second as one.
 pub(crate) fn seconds_left(due_ns: u64, now_ns: u64) -> u64 {
-    due_ns
-        .saturating_sub(now_ns)
-        .div_ceil(u64::from(NANOS_PER_SEC))
+    due_ns.saturating_sub(now_ns).div_ceil(NANOS_PER_SEC_U64)
 }
 
 /// When the countdown shown at `now_ns` next drops a second.
 pub(crate) fn next_step(due_ns: u64, now_ns: u64) -> u64 {
     let left = seconds_left(due_ns, now_ns);
-    due_ns.saturating_sub(left.saturating_sub(1) * u64::from(NANOS_PER_SEC))
+    due_ns.saturating_sub(left.saturating_sub(1) * NANOS_PER_SEC_U64)
 }
 
 /// The countdown sentence for `seconds` left.

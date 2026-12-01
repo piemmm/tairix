@@ -3,7 +3,7 @@ use crate::video::monitor::CGA_COLOURS;
 use alloc::vec::Vec;
 
 use crate::bios::modes::{CRTC_40 as TEXT_40, CRTC_80 as TEXT_80, CRTC_GRAPHICS as GRAPHICS};
-use crate::time::NANOS_PER_MILLISECOND as MS;
+use crate::time::NANOS_PER_MILLI as MS;
 
 /// Where display dot 0 of line 0 falls in the frame.
 const ORIGIN: (usize, usize) = (912 - 720 - 128, 262 - 224 - 22);

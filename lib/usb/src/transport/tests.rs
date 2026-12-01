@@ -43,7 +43,7 @@ fn frozen_clock() -> u64 {
 
 /// A deadline a second away on [`frozen_clock`].
 fn deadline() -> Deadline {
-    Deadline::after(1_000_000_000, frozen_clock)
+    Deadline::after(tairix_abi::time::NANOS_PER_SEC_U64, frozen_clock)
 }
 
 /// The scope of a node governing `interfaces` with `endpoints`.

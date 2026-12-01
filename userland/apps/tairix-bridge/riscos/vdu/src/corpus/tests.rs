@@ -9,7 +9,8 @@ fn a_case_s_lines_lie_between_the_frame_s_and_ascend() {
         cases("case a\n10 MODE 1\n20 PRINT\n"),
         Ok(vec![Case {
             name: "a".into(),
-            text: "10 MODE 1\n20 PRINT\n".into()
+            text: "10 MODE 1\n20 PRINT\n".into(),
+            reference: false,
         }])
     );
     for refused in [
@@ -20,9 +21,35 @@ fn a_case_s_lines_lie_between_the_frame_s_and_ascend() {
         "case A\n10 PRINT\n",
         "10 PRINT\n",
         "case a\n",
+        "case a\n10 PRINT\nreference\n",
+        "case a\n10 PRINT\nreference \n",
+        "case a\n10 PRINT\nreference why\n20 MODE 1\n",
     ] {
         assert!(cases(refused).is_err(), "{refused:?}");
     }
+}
+
+#[test]
+fn a_case_ending_reference_and_its_reason_is_marked_and_keeps_its_lines() {
+    let marked = cases("case a\n10 MODE 1\ncase b\n10 PRINT\nreference what it reads\n");
+    assert_eq!(
+        marked.map(|cases| cases
+            .into_iter()
+            .map(|case| (case.name, case.text, case.reference))
+            .collect::<Vec<_>>()),
+        Ok(vec![
+            ("a".into(), "10 MODE 1\n".into(), false),
+            ("b".into(), "10 PRINT\n".into(), true),
+        ])
+    );
+}
+
+#[test]
+fn no_replayed_case_follows_a_reference_case() {
+    let after = cases("case a\n10 PRINT\nreference what it reads\ncase b\n10 MODE 1\n");
+    assert!(after.is_err_and(|why| why.starts_with("case b:")));
+    let two = "case a\n10 PRINT\nreference one\ncase b\n10 MODE 1\nreference two\n";
+    assert!(cases(two).is_ok());
 }
 
 #[test]
@@ -30,6 +57,7 @@ fn the_program_defines_every_character_runs_the_case_then_records() {
     let case = Case {
         name: "a".into(),
         text: "10 CLS\n".into(),
+        reference: false,
     };
     let program = program(&case, 3);
     let lines: alloc::vec::Vec<&str> = program.lines().collect();
@@ -97,6 +125,7 @@ fn what_a_case_recorded_goes_to_the_answers_and_comes_back() {
     let case = Case {
         name: "a".into(),
         text: "10 CLS\n".into(),
+        reference: false,
     };
     let text = answers(
         &[String::from("version 530")],

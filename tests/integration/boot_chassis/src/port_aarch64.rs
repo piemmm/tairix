@@ -25,17 +25,27 @@ macro_rules! __boot_entry {
     };
     ($log:expr, $audit:expr, $level:expr, [$tree:expr], [$hw_tree:expr], [], [$($before:path)?]) => {
         /// The boot trampoline's entry.
+        ///
+        /// # Safety
+        ///
+        /// Called once, on the boot CPU, by the arch entry once it has the
+        /// CPU on the kernel root.
         #[no_mangle]
-        pub extern "C" fn kernel_main(_dtb: u64) -> ! {
+        pub unsafe extern "C" fn kernel_main(_dtb: u64) -> ! {
             $($before();)?
-            $crate::__kernel::aarch64::boot::boot(
-                $tree.as_ptr() as u64,
-                &ALLOCATOR,
-                $log,
-                $audit,
-                $level,
-                $hw_tree,
-            )
+            let tree: &'static [u8] = $tree;
+            // SAFETY: this entry's own contract is the state `boot` requires,
+            // and `tree` is a tree the vertical embeds in its own image.
+            unsafe {
+                $crate::__kernel::aarch64::boot::boot(
+                    tree.as_ptr() as u64,
+                    &ALLOCATOR,
+                    $log,
+                    $audit,
+                    $level,
+                    $hw_tree,
+                )
+            }
         }
     };
 }

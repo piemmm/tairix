@@ -2,7 +2,6 @@
 //! nothing but *Keep Changes* keeps.
 
 use tairix_abi::input::{KeyInput, KeyValue, Modifiers, NamedKeyCode, PhysicalKey};
-use tairix_abi::time::NANOS_PER_SEC;
 
 use tairix_wallpaper::Resolution;
 
@@ -12,6 +11,7 @@ use super::{
 };
 use crate::alert::ALERT_ARM_NS;
 use crate::tests::headless_desktop;
+use tairix_abi::time::NANOS_PER_SEC_U64 as SECOND;
 
 const OUTPUT: (u32, u32) = (1024, 768);
 const SMALL: Resolution = Resolution::Size {
@@ -54,8 +54,6 @@ fn a_new_size_is_never_put_up_behind_a_lock_or_a_screensaver() {
         "what changes no size is no trial, covered or not"
     );
 }
-
-const SECOND: u64 = NANOS_PER_SEC as u64;
 
 fn trial() -> Trial {
     Trial {

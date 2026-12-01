@@ -490,8 +490,7 @@ impl KernelArch for Aarch64BinArch {
         // handler context exists — additive and non-regressing. A tick taken in EL1 never preempts (non-preemptible
         // kernel); a tick taken in EL0 round-robin-preempts the running
         // user task back to the scheduler.
-        crate::aarch64::gic_irq::arm_preemption(self.arch.cpu_count());
-        Ok(())
+        crate::aarch64::gic_irq::arm_preemption(self.arch.cpu_count())
     }
 
     fn cpu_features(&self) -> Option<&dyn tairix_arch_api::CpuFeatures> {

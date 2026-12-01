@@ -16,7 +16,7 @@ use tairix_abi::net::SOCKET_MAX_DATAGRAM;
 use tairix_abi::net_ipc::{
     address_parts, ip_from_parts, validate_if_name, NetAddrFamily, IF_NAME_LEN,
 };
-use tairix_abi::time::NANOS_PER_SEC;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_net::dns::RecordType;
 use tairix_net::http::{HostName, MAX_HOST_NAME};
 use tairix_net::mdns::{Destination, MAX_MESSAGE_LEN, MAX_QUESTIONS};
@@ -995,9 +995,8 @@ impl Budgets {
 
     /// Whether each budget holds no more than its burst.
     fn are_levels(self) -> bool {
-        let at_most = |level: BucketLevel, burst: u32| {
-            level.scaled <= u64::from(burst) * u64::from(NANOS_PER_SEC)
-        };
+        let at_most =
+            |level: BucketLevel, burst: u32| level.scaled <= u64::from(burst) * NANOS_PER_SEC_U64;
         at_most(self.group, GROUP_BURST) && at_most(self.wsd, WSD_BURST)
     }
 }

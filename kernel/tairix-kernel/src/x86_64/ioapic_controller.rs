@@ -75,7 +75,7 @@ pub trait PinRemapping {
 
 /// Set-once typed publication of the production
 /// `IoApicController<VolatileIoApicMmio>` constructed by
-/// [`crate::x86_64::boot::try_boot`].
+/// the boot's `try_boot`.
 ///
 /// Bare-metal only because the `VolatileIoApicMmio` type used in the
 /// slot's `'static` reference is itself gated to `target_os = "none"`
@@ -93,9 +93,9 @@ static PUBLISHED_TYPED: tairix_sync::once::OnceCell<
     &'static IoApicController<tairix_arch_x86_64::apic::VolatileIoApicMmio>,
 > = tairix_sync::once::OnceCell::new();
 
-/// Publish the production controller into [`PUBLISHED_TYPED`].
+/// Publish the production controller into `PUBLISHED_TYPED`.
 ///
-/// Called once during [`crate::x86_64::boot::try_boot`]'s
+/// Called once during the boot's `try_boot`'s
 /// `discover_and_program_io_apics` step. A second publish is silently
 /// ignored — production code reaches this path exactly once.
 #[cfg(freestanding)]
@@ -105,7 +105,7 @@ pub fn publish_typed(
     let _ = PUBLISHED_TYPED.set(controller);
 }
 
-/// Read the controller published into [`PUBLISHED_TYPED`].
+/// Read the controller published into `PUBLISHED_TYPED`.
 ///
 /// Returns `None` until [`publish_typed`] has run. The
 /// `tests/integration/irq_qemu_x86_64` integration test calls this

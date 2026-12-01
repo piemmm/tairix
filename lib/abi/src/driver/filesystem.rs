@@ -12,7 +12,7 @@
 
 use super::{DriverError, DriverHandle};
 use crate::fs::{SeekRegion, StampChange, TimesChange, TimesKept};
-use crate::time::Time64;
+use crate::time::{Time64, NANOS_PER_SEC};
 use crate::CapabilityId;
 
 /// Mount-flag bitmap, frozen at `abi-v1`.
@@ -1402,8 +1402,6 @@ pub struct StampField {
 }
 
 impl StampField {
-    const NANOS: i128 = 1_000_000_000;
-
     /// The field holding the ticks `held` of a counter `resolution_ns` (at
     /// least one) apart from `epoch`.
     #[must_use]
@@ -1425,7 +1423,6 @@ impl StampField {
     /// [`DriverError::OutOfRange`] for an instant the field does not hold
     /// exactly, without `nearest`, and for a field holding no instant.
     pub fn fit(&self, at: Time64, nearest: bool) -> Result<(Time64, TimesKept), DriverError> {
-        let nanos = |t: Time64| i128::from(t.secs()) * Self::NANOS + i128::from(t.subsec_nanos());
         let step = i128::from(self.resolution_ns);
         let first = i128::try_from(self.first).map_err(|_| DriverError::OutOfRange)?;
         let last = self
@@ -1434,7 +1431,7 @@ impl StampField {
             .filter(|&last| last >= self.first)
             .and_then(|last| i128::try_from(last).ok())
             .ok_or(DriverError::OutOfRange)?;
-        let offset = nanos(at) - nanos(self.epoch);
+        let offset = at.total_nanos() - self.epoch.total_nanos();
         if offset.rem_euclid(step) == 0 && (first..=last).contains(&offset.div_euclid(step)) {
             return Ok((at, TimesKept::Exactly));
         }
@@ -1444,13 +1441,9 @@ impl StampField {
         let index = (offset + step / 2).div_euclid(step).clamp(first, last);
         let held = index
             .checked_mul(step)
-            .and_then(|span| span.checked_add(nanos(self.epoch)))
+            .and_then(|span| span.checked_add(self.epoch.total_nanos()))
+            .and_then(Time64::from_total_nanos)
             .ok_or(DriverError::OutOfRange)?;
-        let secs =
-            i64::try_from(held.div_euclid(Self::NANOS)).map_err(|_| DriverError::OutOfRange)?;
-        let subsec =
-            u32::try_from(held.rem_euclid(Self::NANOS)).map_err(|_| DriverError::OutOfRange)?;
-        let held = Time64::new(secs, subsec).map_err(|_| DriverError::OutOfRange)?;
         Ok((held, TimesKept::Nearest))
     }
 
@@ -1459,18 +1452,16 @@ impl StampField {
     /// forward. `None` before the field's first instant or past its last.
     #[must_use]
     pub fn floor(&self, at: Time64) -> Option<Time64> {
-        let nanos = |t: Time64| i128::from(t.secs()) * Self::NANOS + i128::from(t.subsec_nanos());
         let step = i128::from(self.resolution_ns);
-        let index = (nanos(at) - nanos(self.epoch)).div_euclid(step);
+        let index = (at.total_nanos() - self.epoch.total_nanos()).div_euclid(step);
         let held = u128::try_from(index)
             .ok()
             .filter(|index| (self.first..self.end).contains(index))?;
         let held = i128::try_from(held)
             .ok()?
             .checked_mul(step)?
-            .checked_add(nanos(self.epoch))?;
-        let secs = i64::try_from(held.div_euclid(Self::NANOS)).ok()?;
-        Time64::new(secs, u32::try_from(held.rem_euclid(Self::NANOS)).ok()?).ok()
+            .checked_add(self.epoch.total_nanos())?;
+        Time64::from_total_nanos(held)
     }
 
     /// `change` with its instant, if it carries one, as [`Self::fit`] holds
@@ -1496,8 +1487,11 @@ impl StampField {
 }
 
 /// What a field keeping any [`Time64`] holds: every nanosecond of it.
-pub const EVERY_INSTANT: StampField =
-    StampField::new(Time64::from_secs(i64::MIN), 1, 0..(1 << 64) * 1_000_000_000);
+pub const EVERY_INSTANT: StampField = StampField::new(
+    Time64::from_secs(i64::MIN),
+    1,
+    0..(1 << 64) * NANOS_PER_SEC as u128,
+);
 
 /// What a DOS date and time — FAT's, zip's, ARC's — holds: two seconds,
 /// from [`DosTime::EARLIEST`](crate::time::DosTime::EARLIEST) to
@@ -2028,6 +2022,7 @@ mod tests {
 
     use super::*;
     use crate::driver::DriverHandle;
+    use crate::time::NANOS_PER_SEC_U64;
 
     #[test]
     fn every_write_refusal_round_trips_its_code_and_spells_distinctly() {
@@ -2637,7 +2632,7 @@ mod tests {
     const NANOSECOND: StampField = StampField::new(
         Time64::from_secs(-(1 << 31)),
         1,
-        0..((1 << 34) + (1 << 31) + 1) * 1_000_000_000,
+        0..((1 << 34) + (1 << 31) + 1) * NANOS_PER_SEC as u128,
     );
 
     fn at(secs: i64, nanos: u32) -> Time64 {
@@ -2691,7 +2686,7 @@ mod tests {
             Ok((at(4_354_819_198, 0), TimesKept::Nearest)),
             "beyond it its end"
         );
-        let second = StampField::new(at(-100, 0), 1_000_000_000, 0..201);
+        let second = StampField::new(at(-100, 0), NANOS_PER_SEC_U64, 0..201);
         assert_eq!(
             nearest(&second, at(-2, 400_000_000)),
             Ok((at(-2, 0), TimesKept::Nearest)),
@@ -2720,7 +2715,7 @@ mod tests {
             Ok((at(1, 10_000_005), TimesKept::Nearest)),
             "a tick the field does not hold, its epoch's, is not kept"
         );
-        let none = StampField::new(at(1, 0), 1_000_000_000, 3..3);
+        let none = StampField::new(at(1, 0), NANOS_PER_SEC_U64, 3..3);
         assert_eq!(none.fit(at(1, 0), true), Err(DriverError::OutOfRange));
     }
 

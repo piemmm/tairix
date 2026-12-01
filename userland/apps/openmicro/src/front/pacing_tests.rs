@@ -1,8 +1,8 @@
 use super::*;
 use crate::machine::c64::Standard;
 use crate::machine::CLOCK;
+use tairix_abi::time::NANOS_PER_MILLI as MS;
 
-const MS: u64 = 1_000_000;
 const ACORN: Timing = Timing::ACORN;
 
 const fn ring(queued: u32) -> Ring {
@@ -122,7 +122,7 @@ fn a_commodore_64_is_paced_in_its_own_cycles() {
     );
     assert_eq!(
         pacer.next(MS, None, false),
-        Next::At(19_704 * NANOS / 985_248),
+        Next::At(19_704 * NANOS_PER_SEC_U64 / 985_248),
         "due when those cycles have passed"
     );
     let mut pacer = Pacer::new(ntsc);
@@ -147,7 +147,11 @@ fn a_clock_whose_second_does_not_divide_keeps_its_pace() {
     for _ in 0..10_000 {
         match pacer.next(now, None, false) {
             Next::Run { cycles, .. } => {
-                assert_eq!(now, ran * NANOS / timing.clock(), "on time after {ran}");
+                assert_eq!(
+                    now,
+                    ran * NANOS_PER_SEC_U64 / timing.clock(),
+                    "on time after {ran}"
+                );
                 ran += u64::from(cycles);
             }
             Next::At(at) => now = at,
@@ -163,8 +167,8 @@ fn the_clock_keeps_its_pace_however_long_the_machine_runs() {
     let mut pacer = Pacer::new(ACORN);
     pacer.set_speed(Speed::Double);
     let slice = u64::from(pacer.slice(CLOCK_SLICES));
-    let slice_ns = slice * NANOS / (2 * CLOCK);
-    let past_overflow = u64::MAX / NANOS / slice + 1_000;
+    let slice_ns = slice * NANOS_PER_SEC_U64 / (2 * CLOCK);
+    let past_overflow = u64::MAX / NANOS_PER_SEC_U64 / slice + 1_000;
     let (mut now, mut run) = (0, 0);
     while run < past_overflow {
         match pacer.next(now, None, false) {

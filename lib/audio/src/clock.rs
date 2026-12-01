@@ -25,7 +25,7 @@
 
 use tairix_abi::audio::ClockReport;
 use tairix_abi::driver::audio::{Frames, Rate};
-use tairix_abi::time::Time64;
+use tairix_abi::time::{Time64, NANOS_PER_SEC};
 use tairix_abi::Errno;
 
 /// Observations the fit is computed over.
@@ -104,9 +104,9 @@ impl ClockModel {
     /// against the last accepted pair, or when the two together imply a rate
     /// no converter runs at. The pair is discarded rather than fitted.
     pub fn observe(&mut self, position: Frames, at: Time64) -> Result<(), Errno> {
-        let nanos = time_nanos(at);
+        let nanos = at.total_nanos();
         if let Some((last_position, last_time)) = self.latest {
-            let elapsed = nanos - time_nanos(last_time);
+            let elapsed = nanos - last_time.total_nanos();
             let advanced = position.since(last_position).ok_or(Errno::OutOfRange)?;
             if elapsed < 0 {
                 return Err(Errno::OutOfRange);
@@ -190,8 +190,8 @@ impl ClockModel {
     #[must_use]
     pub fn position_at(&self, when: Time64) -> Option<Frames> {
         let (position, sampled_at) = self.latest?;
-        let elapsed = nanos_f64(time_nanos(when) - time_nanos(sampled_at));
-        let advanced = elapsed * self.rate_f64() / 1e9;
+        let elapsed = nanos_f64(when.total_nanos() - sampled_at.total_nanos());
+        let advanced = elapsed * self.rate_f64() / f64::from(NANOS_PER_SEC);
         let target = position_f64(position.get()) + advanced;
         if !target.is_finite() || target < 0.0 {
             return None;
@@ -207,12 +207,12 @@ impl ClockModel {
     pub fn time_at(&self, position: Frames) -> Option<Time64> {
         let (last_position, sampled_at) = self.latest?;
         let ahead = position_f64(position.get()) - position_f64(last_position.get());
-        let nanos = ahead * 1e9 / self.rate_f64();
+        let nanos = ahead * f64::from(NANOS_PER_SEC) / self.rate_f64();
         if !nanos.is_finite() {
             return None;
         }
-        let total = time_nanos(sampled_at).checked_add(round_i128(nanos))?;
-        time_from_nanos(total)
+        let total = sampled_at.total_nanos().checked_add(round_i128(nanos))?;
+        Time64::from_total_nanos(total)
     }
 
     /// The rate the map is drawn with, in frames per second.
@@ -243,7 +243,7 @@ impl ClockModel {
         if variance <= 0.0 {
             return None;
         }
-        Some(covariance / variance * 1e9)
+        Some(covariance / variance * f64::from(NANOS_PER_SEC))
     }
 
     /// The observations, oldest first, as one contiguous scratch copy.
@@ -270,21 +270,8 @@ fn plausible_step(advanced: u64, elapsed: i128) -> bool {
     let Ok(elapsed) = u128::try_from(elapsed) else {
         return false;
     };
-    let rate = u128::from(advanced) * 1_000_000_000 / elapsed.max(1);
+    let rate = u128::from(advanced) * u128::from(NANOS_PER_SEC) / elapsed.max(1);
     rate <= u128::from(Rate::MAX_HZ) * 10
-}
-
-/// `time` as whole nanoseconds since the epoch.
-fn time_nanos(time: Time64) -> i128 {
-    i128::from(time.secs()) * 1_000_000_000 + i128::from(time.subsec_nanos())
-}
-
-/// A whole-nanosecond count back into a time, or [`None`] outside the range a
-/// [`Time64`] holds.
-fn time_from_nanos(total: i128) -> Option<Time64> {
-    let secs = total.div_euclid(1_000_000_000);
-    let nanos = total.rem_euclid(1_000_000_000);
-    Time64::new(i64::try_from(secs).ok()?, u32::try_from(nanos).ok()?).ok()
 }
 
 /// A nanosecond span as a real number. Spans here are the window's, so they

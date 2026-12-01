@@ -31,6 +31,10 @@ pub const TIME_STATE_DIR: &str = "/System/Settings/Time";
 /// kept in `0..NANOS_PER_SEC`.
 pub const NANOS_PER_SEC: u32 = 1_000_000_000;
 
+/// [`NANOS_PER_SEC`] as a `u64`, the width of every nanosecond deadline, span
+/// and clock reading.
+pub const NANOS_PER_SEC_U64: u64 = NANOS_PER_SEC as u64;
+
 /// Nanoseconds in one millisecond.
 ///
 /// Here beside [`NANOS_PER_SEC`] so a millisecond-valued setting or budget has
@@ -190,6 +194,24 @@ impl Time64 {
         self.nanos
     }
 
+    /// Nanoseconds from the epoch, exactly: an `i128` holds every instant.
+    #[must_use]
+    pub const fn total_nanos(&self) -> i128 {
+        whole_nanos(self.secs, self.nanos)
+    }
+
+    /// The instant `total` nanoseconds from the epoch, the inverse of
+    /// [`total_nanos`](Self::total_nanos), or `None` beyond the instants a
+    /// `Time64` holds.
+    #[must_use]
+    pub fn from_total_nanos(total: i128) -> Option<Self> {
+        let per_sec = i128::from(NANOS_PER_SEC);
+        Some(Self {
+            secs: i64::try_from(total.div_euclid(per_sec)).ok()?,
+            nanos: u32::try_from(total.rem_euclid(per_sec)).ok()?,
+        })
+    }
+
     /// The instant as signed decimal seconds: whether it falls before the
     /// epoch, its whole seconds' magnitude and its fraction in nanoseconds,
     /// counted back from the epoch where it falls before it, so −1.5 s, held
@@ -246,55 +268,25 @@ impl Time64 {
         Self::new(read_i64(bytes, 0), read_u32(bytes, 8))
     }
 
-    /// Add a [`Duration64`] span, saturating the seconds at the `i64`
-    /// bounds rather than wrapping.
-    ///
-    /// The nanosecond fields of both operands are canonical (`0..NANOS_PER_SEC`),
-    /// so their sum is below `2 * NANOS_PER_SEC` and at most one whole second
-    /// is carried into the seconds. This is the arithmetic the kernel wall
-    /// clock uses to project a stored instant forward by an elapsed monotonic
-    /// span; saturating (never wrapping) keeps a runaway span deterministic
-    /// instead of silently rolling the year over.
+    /// Move on by a [`Duration64`] span, clamping at the earliest or latest
+    /// instant rather than wrapping, so a runaway span cannot roll the year
+    /// over.
     #[must_use]
     pub fn saturating_add(self, span: Duration64) -> Self {
-        let mut secs = self.secs.saturating_add(span.secs());
-        // Both nanos fields are `< NANOS_PER_SEC`, so the sum is
-        // `< 2 * NANOS_PER_SEC` and fits a `u32` (which tops out above
-        // `4 * NANOS_PER_SEC`); at most one second carries.
-        let mut nanos = self.nanos + span.subsec_nanos();
-        if nanos >= NANOS_PER_SEC {
-            nanos -= NANOS_PER_SEC;
-            secs = secs.saturating_add(1);
-        }
+        let (secs, nanos) = carried_sum(self.secs, self.nanos, span);
         Self { secs, nanos }
     }
 
-    /// Subtract a [`Duration64`] span, saturating the seconds at the `i64`
-    /// bounds rather than wrapping.
-    ///
-    /// The exact complement of [`saturating_add`](Self::saturating_add): both
-    /// nanosecond fields are canonical (`0..NANOS_PER_SEC`), so at most one
-    /// second is borrowed. Its first user is projecting a wall-clock reading
-    /// *back* to the boot instant (`wall_now - since_boot`) for the System
-    /// Information uptime feed; keeping the arithmetic here means the forward
-    /// and backward projections share one tested definition.
+    /// Move back by a [`Duration64`] span, clamping at the earliest or latest
+    /// instant rather than wrapping.
     #[must_use]
     pub fn saturating_sub(self, span: Duration64) -> Self {
-        let mut secs = self.secs.saturating_sub(span.secs());
-        let mut nanos = self.nanos;
-        if nanos < span.subsec_nanos() {
-            // Borrow one whole second to cover the nanosecond underflow; both
-            // fields are `< NANOS_PER_SEC`, so one borrow always suffices.
-            nanos = nanos + NANOS_PER_SEC - span.subsec_nanos();
-            secs = secs.saturating_sub(1);
-        } else {
-            nanos -= span.subsec_nanos();
-        }
+        let (secs, nanos) = borrowed_difference((self.secs, self.nanos), (span.secs, span.nanos));
         Self { secs, nanos }
     }
 
-    /// The span from `earlier` to `self`, saturating the seconds at the `i64`
-    /// bounds rather than wrapping.
+    /// The span from `earlier` to `self`, clamping at the longest span either
+    /// way rather than wrapping.
     ///
     /// The difference of two instants, completing the pair with
     /// [`saturating_add`](Self::saturating_add) and
@@ -310,16 +302,8 @@ impl Time64 {
     /// [`saturating_add`]: Self::saturating_add
     #[must_use]
     pub fn saturating_duration_since(self, earlier: Self) -> Duration64 {
-        let mut secs = self.secs.saturating_sub(earlier.secs);
-        let nanos = if self.nanos < earlier.nanos {
-            // Borrow one whole second to cover the nanosecond underflow; both
-            // fields are `< NANOS_PER_SEC`, so one borrow always suffices and
-            // the result stays canonical.
-            secs = secs.saturating_sub(1);
-            self.nanos + NANOS_PER_SEC - earlier.nanos
-        } else {
-            self.nanos - earlier.nanos
-        };
+        let (secs, nanos) =
+            borrowed_difference((self.secs, self.nanos), (earlier.secs, earlier.nanos));
         Duration64 { secs, nanos }
     }
 }
@@ -539,10 +523,9 @@ impl Duration64 {
     /// always below `NANOS_PER_SEC`, so neither fallback below is reachable.
     #[must_use]
     pub fn from_nanos(total_nanos: u64) -> Self {
-        let per = u64::from(NANOS_PER_SEC);
         Self {
-            secs: i64::try_from(total_nanos / per).unwrap_or(i64::MAX),
-            nanos: u32::try_from(total_nanos % per).unwrap_or(0),
+            secs: i64::try_from(total_nanos / NANOS_PER_SEC_U64).unwrap_or(i64::MAX),
+            nanos: u32::try_from(total_nanos % NANOS_PER_SEC_U64).unwrap_or(0),
         }
     }
 
@@ -563,6 +546,20 @@ impl Duration64 {
     #[must_use]
     pub const fn secs_rounded_up(&self) -> i64 {
         self.secs.saturating_add(if self.nanos > 0 { 1 } else { 0 })
+    }
+
+    /// The span in nanoseconds, exactly: an `i128` holds every span.
+    #[must_use]
+    pub const fn total_nanos(&self) -> i128 {
+        whole_nanos(self.secs, self.nanos)
+    }
+
+    /// The two spans together, clamping at the longest span either way rather
+    /// than wrapping.
+    #[must_use]
+    pub fn saturating_add(self, span: Self) -> Self {
+        let (secs, nanos) = carried_sum(self.secs, self.nanos, span);
+        Self { secs, nanos }
     }
 
     /// Encode `self` little-endian.
@@ -600,10 +597,49 @@ impl Duration64 {
         let Ok(secs) = u64::try_from(self.secs) else {
             return 0;
         };
-        secs.saturating_mul(u64::from(NANOS_PER_SEC))
+        secs.saturating_mul(NANOS_PER_SEC_U64)
             .saturating_add(u64::from(self.nanos))
     }
 }
+
+/// `secs` and a canonical `nanos` as one nanosecond count.
+const fn whole_nanos(secs: i64, nanos: u32) -> i128 {
+    secs as i128 * NANOS_PER_SEC as i128 + nanos as i128
+}
+
+/// `secs` and a canonical `nanos` moved on by `span`, clamped. Two canonical
+/// fields sum below `2 * NANOS_PER_SEC`, so at most one second carries.
+fn carried_sum(secs: i64, nanos: u32, span: Duration64) -> (i64, u32) {
+    let (nanos, carry) = match nanos + span.nanos {
+        sum if sum >= NANOS_PER_SEC => (sum - NANOS_PER_SEC, 1),
+        sum => (sum, 0),
+    };
+    clamped(i128::from(secs) + i128::from(span.secs) + carry, nanos)
+}
+
+/// Canonical `from` less canonical `back`, clamped. A canonical nanosecond
+/// field is below `NANOS_PER_SEC`, so at most one second is borrowed.
+fn borrowed_difference(from: (i64, u32), back: (i64, u32)) -> (i64, u32) {
+    let (nanos, borrow) = match from.1.checked_sub(back.1) {
+        Some(left) => (left, 0),
+        None => (from.1 + NANOS_PER_SEC - back.1, 1),
+    };
+    clamped(i128::from(from.0) - i128::from(back.0) - borrow, nanos)
+}
+
+/// Whole seconds and a canonical `nanos`, or the bound they lie beyond: the
+/// seconds are summed wide so a carry can bring a sum back into range.
+fn clamped(secs: i128, nanos: u32) -> (i64, u32) {
+    match i64::try_from(secs) {
+        Ok(secs) => (secs, nanos),
+        Err(_) if secs < 0 => (i64::MIN, 0),
+        Err(_) => (i64::MAX, NANOS_PER_SEC - 1),
+    }
+}
+
+/// The relative timeout in nanoseconds that never elapses: the ABI's "no
+/// timeout", which every timed wait and call deadline takes.
+pub const NO_TIMEOUT_NS: u64 = u64::MAX;
 
 /// Seconds in one UTC day.
 pub const SECS_PER_DAY: i64 = 86_400;
@@ -863,7 +899,7 @@ mod tests {
     use super::{
         civil_from_days, coarsen_clock_ns, days_from_civil, days_in_month, is_plausible_wall_time,
         weekday_from_days, CivilTime, Duration64, Time64, COARSE_CLOCK_GRANULARITY_NS,
-        NANOS_PER_SEC, PLAUSIBLE_FUTURE_SECS, RELEASE_EPOCH_SECS,
+        NANOS_PER_SEC, NANOS_PER_SEC_U64, PLAUSIBLE_FUTURE_SECS, RELEASE_EPOCH_SECS,
     };
     use super::{DosTime, WallClockReading, WallTimeState};
     use crate::Errno;
@@ -997,7 +1033,7 @@ mod tests {
     fn a_monotonic_reading_is_the_instant_that_far_past_the_epoch() {
         assert_eq!(Time64::from_nanos(0), Time64::UNIX_EPOCH);
         assert_eq!(
-            Time64::from_nanos(3 * u64::from(NANOS_PER_SEC) + 7),
+            Time64::from_nanos(3 * NANOS_PER_SEC_U64 + 7),
             Time64::new(3, 7).expect("canonical")
         );
         let last = Time64::from_nanos(u64::MAX);
@@ -1217,6 +1253,83 @@ mod tests {
     }
 
     #[test]
+    fn moving_an_instant_clamps_at_its_bounds_and_never_loses_a_second_near_them() {
+        let at = |secs, nanos| Time64::new(secs, nanos).unwrap();
+        let span = |secs, nanos| Duration64::new(secs, nanos).unwrap();
+        let latest = at(i64::MAX, 999_999_999);
+        let earliest = at(i64::MIN, 0);
+        assert_eq!(latest.saturating_add(span(0, 1)), latest);
+        assert_eq!(at(i64::MAX, 0).saturating_add(span(1, 0)), latest);
+        assert_eq!(earliest.saturating_add(span(-1, 999_999_999)), earliest);
+        assert_eq!(earliest.saturating_sub(span(0, 1)), earliest);
+        assert_eq!(at(i64::MAX, 0).saturating_sub(span(-1, 0)), latest);
+        assert_eq!(
+            at(i64::MIN, 999_999_999).saturating_add(span(-1, 999_999_999)),
+            at(i64::MIN, 999_999_998)
+        );
+        assert_eq!(
+            at(i64::MAX, 0).saturating_sub(span(-1, 999_999_999)),
+            at(i64::MAX, 1)
+        );
+    }
+
+    #[test]
+    fn spans_add_carrying_a_whole_second_and_saturating_at_either_bound() {
+        let sum = Duration64::new(1, 800_000_000)
+            .unwrap()
+            .saturating_add(Duration64::new(2, 500_000_000).unwrap());
+        assert_eq!((sum.secs(), sum.subsec_nanos()), (4, 300_000_000));
+        let back = Duration64::new(-2, 500_000_000)
+            .unwrap()
+            .saturating_add(Duration64::new(1, 0).unwrap());
+        assert_eq!((back.secs(), back.subsec_nanos()), (-1, 500_000_000));
+        let longest = Duration64::new(i64::MAX, 999_999_999).unwrap();
+        assert_eq!(
+            longest.saturating_add(Duration64::new(0, 1).unwrap()),
+            longest
+        );
+        let low = Duration64::from_secs(i64::MIN).saturating_add(Duration64::from_secs(-1));
+        assert_eq!(low, Duration64::from_secs(i64::MIN));
+    }
+
+    #[test]
+    fn total_nanos_is_exact_across_the_whole_range() {
+        let exact = |secs: i64, nanos: u32| {
+            i128::from(secs) * i128::from(NANOS_PER_SEC) + i128::from(nanos)
+        };
+        for (secs, nanos) in [
+            (0, 0),
+            (-1, 500_000_000),
+            (-(1 << 31) - 1, 999_999_999),
+            (1 << 31, 1),
+            (1 << 34, 0),
+            (i64::MAX, 999_999_999),
+            (i64::MIN, 0),
+        ] {
+            let at = Time64::new(secs, nanos).unwrap();
+            let span = Duration64::new(secs, nanos).unwrap();
+            assert_eq!(at.total_nanos(), exact(secs, nanos), "{secs}.{nanos}");
+            assert_eq!(span.total_nanos(), exact(secs, nanos), "{secs}.{nanos}");
+        }
+        assert_eq!(
+            Time64::new(-1, 500_000_000).unwrap().total_nanos(),
+            -500_000_000
+        );
+        for (secs, nanos) in [(-1, 500_000_000), (i64::MAX, 999_999_999), (i64::MIN, 0)] {
+            let at = Time64::new(secs, nanos).unwrap();
+            assert_eq!(Time64::from_total_nanos(at.total_nanos()), Some(at));
+        }
+        let latest = Time64::new(i64::MAX, 999_999_999).unwrap().total_nanos();
+        let earliest = Time64::from_secs(i64::MIN).total_nanos();
+        assert_eq!(Time64::from_total_nanos(latest + 1), None);
+        assert_eq!(Time64::from_total_nanos(earliest - 1), None);
+        for ns in [0u64, 1, NANOS_PER_SEC_U64 + 7, u64::MAX] {
+            assert_eq!(Duration64::from_nanos(ns).total_nanos(), i128::from(ns));
+            assert_eq!(Time64::from_nanos(ns).total_nanos(), i128::from(ns));
+        }
+    }
+
+    #[test]
     fn saturating_sub_borrows_a_whole_second() {
         let base = Time64::new(102, 100_000_000).unwrap();
         let diff = base.saturating_sub(super::Duration64::new(1, 300_000_000).unwrap());
@@ -1339,7 +1452,7 @@ mod tests {
 
     #[test]
     fn duration64_orders_chronologically() {
-        assert!(Duration64::from_nanos(1) < Duration64::from_nanos(u64::from(NANOS_PER_SEC)));
+        assert!(Duration64::from_nanos(1) < Duration64::from_nanos(NANOS_PER_SEC_U64));
         assert!(Duration64::from_secs(-1) < Duration64::ZERO);
     }
 
@@ -1389,9 +1502,27 @@ mod tests {
     }
 
     #[test]
-    fn duration_since_saturates_instead_of_wrapping() {
-        let span = Time64::from_secs(i64::MAX).saturating_duration_since(Time64::from_secs(-1));
-        assert_eq!(span.secs(), i64::MAX);
+    fn the_span_between_instants_clamps_whole_at_either_bound() {
+        let parts = |span: Duration64| (span.secs(), span.subsec_nanos());
+        let latest = (i64::MAX, NANOS_PER_SEC - 1);
+        let since =
+            |later: Time64, earlier: Time64| parts(later.saturating_duration_since(earlier));
+        let just_after_earliest = Time64::new(i64::MIN, 1).unwrap();
+        assert_eq!(
+            since(Time64::from_secs(0), just_after_earliest),
+            latest,
+            "exact, and it fits"
+        );
+        assert_eq!(
+            since(Time64::from_secs(i64::MAX), Time64::from_secs(i64::MIN)),
+            latest
+        );
+        assert_eq!(
+            since(Time64::from_secs(i64::MAX), Time64::from_secs(-1)),
+            latest
+        );
+        let earliest_but_one = Time64::new(i64::MIN, NANOS_PER_SEC - 1).unwrap();
+        assert_eq!(since(earliest_but_one, Time64::from_secs(1)), (i64::MIN, 0));
     }
 
     #[test]
@@ -1584,7 +1715,7 @@ mod tests {
 
     #[test]
     fn total_nanos_round_trips_from_nanos_and_saturates() {
-        for ns in [0u64, 1, 999_999_999, 1_000_000_000, 2_500_000_001] {
+        for ns in [0u64, 1, 999_999_999, NANOS_PER_SEC_U64, 2_500_000_001] {
             assert_eq!(Duration64::from_nanos(ns).saturating_total_nanos(), ns);
         }
         // A span far beyond what a nanosecond count can express saturates at
@@ -1593,5 +1724,15 @@ mod tests {
             Duration64::from_secs(i64::MAX).saturating_total_nanos(),
             u64::MAX
         );
+    }
+
+    /// A span half a second back counts as exactly that, signed, and as no
+    /// nanoseconds at all where only an unsigned count can be handed on.
+    #[test]
+    fn a_negative_span_counts_back_exactly_and_hands_on_none() {
+        let back = Duration64::new(-1, 500_000_000).expect("a canonical span");
+        assert_eq!(back.total_nanos(), -500_000_000);
+        assert_eq!(back.saturating_total_nanos(), 0);
+        assert_eq!(Duration64::from_secs(-1).saturating_total_nanos(), 0);
     }
 }

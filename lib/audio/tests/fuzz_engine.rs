@@ -31,7 +31,7 @@ use tairix_abi::audio::{decode_clock_reply, encode_clock_reply};
 use tairix_abi::driver::audio::{
     ChannelMap, ChannelPosition, Frames, GainRange, Rate, SampleFormat,
 };
-use tairix_abi::time::Time64;
+use tairix_abi::time::{Time64, NANOS_PER_SEC_U64};
 use tairix_audio::channel::ChannelMatrix;
 use tairix_audio::clock::ClockModel;
 use tairix_audio::convert::{self, Dither, DitherSource};
@@ -366,7 +366,7 @@ fn exercise_clock(rng: &mut Prng) {
     for _ in 0..16 {
         let position = Frames::new(rng.next_u64() >> rng.at_most(40));
         let secs = i64::try_from(rng.next_u64() >> 40).unwrap_or(0) - 8_000;
-        let nanos = u32::try_from(rng.next_u64() % 1_000_000_000).unwrap_or(0);
+        let nanos = u32::try_from(rng.next_u64() % NANOS_PER_SEC_U64).unwrap_or(0);
         let Ok(when) = Time64::new(secs, nanos) else {
             continue;
         };

@@ -58,6 +58,7 @@
 
 extern crate alloc;
 
+use core::sync::atomic::AtomicU32;
 use tairix_abi::cpufreq::{CpuFreqLimits, CpuFreqTarget};
 use tairix_abi::driver::{DmaReach, RegionCaching};
 use tairix_abi::elevate::{elevate_endpoint, ElevateReply, ElevateRequest, ELEVATE_MAX_REQUEST};
@@ -590,12 +591,6 @@ const NUM_THREAD_CREATE: u64 = SyscallNumber::THREAD_CREATE.as_u16() as u64;
 /// `thread_exit` syscall number (as above).
 const NUM_THREAD_EXIT: u64 = SyscallNumber::THREAD_EXIT.as_u16() as u64;
 
-/// `futex_wait` syscall number (as above).
-const NUM_FUTEX_WAIT: u64 = SyscallNumber::FUTEX_WAIT.as_u16() as u64;
-
-/// `futex_wake` syscall number (as above).
-const NUM_FUTEX_WAKE: u64 = SyscallNumber::FUTEX_WAKE.as_u16() as u64;
-
 /// `cpufreq_bind` syscall number (as above).
 const NUM_CPUFREQ_BIND: u64 = SyscallNumber::CPUFREQ_BIND.as_u16() as u64;
 
@@ -623,6 +618,13 @@ const fn i32_arg(value: i32) -> u64 {
 const fn i64_arg(value: i64) -> u64 {
     value.cast_unsigned()
 }
+
+/// The exit code a panic ends a program with: `101`, as the hosted Rust
+/// runtime's, distinct from the startup-validation failure.
+///
+/// **Reserved: no program may use it for a condition of its own**, or its
+/// fail-loud exit reads as a panic in the status alone.
+pub const EXIT_PANIC: i32 = 101;
 
 /// Terminate the calling process with exit code `code` (`SyscallNumber::EXIT`).
 ///
@@ -1494,11 +1496,9 @@ const NANOS_PER_MICRO: u64 = 1_000;
 /// next frame, a timed retry, [`ClockDelay`]'s `delay_us` — waits here.
 pub fn park_ns(duration_ns: u64) {
     let deadline = clock_get().saturating_add(duration_ns);
-    let word = core::sync::atomic::AtomicU32::new(0);
+    let word = AtomicU32::new(0);
     park_until_ns(deadline, clock_get, |remaining_ns| {
-        // SAFETY: `word` is a naturally aligned `u32` of this frame, live for
-        // the whole wait, and the kernel only reads it.
-        let ret = unsafe { futex_wait(word.as_ptr() as usize as u64, 0, remaining_ns) };
+        let ret = futex_wait(&word, 0, remaining_ns);
         // The timeout, or a stray wake of this address, parks again; any
         // refusal — the thread being torn down — would only repeat at once.
         ret == 0 || Errno::try_from_syscall(ret) == Some(Errno::TimedOut)
@@ -2119,65 +2119,41 @@ pub fn thread_exit() -> ! {
     }
 }
 
-/// Block until the 32-bit word at `uaddr` is woken, unless it no longer holds
-/// `expected` (`SyscallNumber::FUTEX_WAIT`, `plans/THREADS.md` decision 5).
+/// Block until `word` is woken, unless it no longer holds `expected`
+/// (`SyscallNumber::FUTEX_WAIT`, `plans/THREADS.md` decision 5).
 ///
-/// `timeout_ns` is a relative timeout, [`u64::MAX`] for none. Returns `0` when
-/// woken, or `-errno`: [`tairix_abi::Errno::WouldBlock`] when the word does not
-/// hold `expected` (the caller re-tests and retries — the lost-wake-up race
-/// closing, not a failure), [`tairix_abi::Errno::TimedOut`] when the timeout
-/// elapses, and [`tairix_abi::Errno::Interrupted`] when the thread is being
-/// terminated.
+/// `timeout_ns` is a relative timeout, [`NO_TIMEOUT_NS`](tairix_abi::NO_TIMEOUT_NS)
+/// for none. Returns `0` when woken, or `-errno`:
+/// [`tairix_abi::Errno::WouldBlock`] when the word does not hold `expected`
+/// (the caller re-tests and retries — the lost-wake-up race closing, not a
+/// failure), [`tairix_abi::Errno::TimedOut`] when the timeout elapses, and
+/// [`tairix_abi::Errno::Interrupted`] when the thread is being terminated.
 ///
 /// A wake is **advisory**: the caller always re-tests its own condition, so a
 /// spurious wake costs one loop iteration. This is the one blocking primitive
 /// [`sync::Mutex`], [`sync::Condvar`], and [`thread::JoinHandle::join`] are
 /// built over, which is what keeps an uncontended lock pure user-space atomics.
-///
-/// # Safety
-///
-/// `uaddr` must name a naturally aligned, live `u32` in this process's own
-/// address space for the duration of the call: the kernel reads that word to
-/// decide whether to park.
+/// On the host the wait parks on the host's own futex (`tairix_abi_trap::futex`).
 #[must_use]
 #[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 errno-result encoding (0, else -errno).
-pub unsafe fn futex_wait(uaddr: u64, expected: u32, timeout_ns: u64) -> i64 {
-    // SAFETY: `raw_syscall` is always safe to invoke; the kernel validates
-    // `uaddr`'s alignment and resolves it against this process's own space
-    // before reading it. Keeping the word live for the call is the caller's
-    // obligation, stated above.
-    let ret = unsafe {
-        raw_syscall(
-            NUM_FUTEX_WAIT,
-            [uaddr, u64::from(expected), timeout_ns, 0, 0, 0],
-        )
-    };
-    ret as i64
+pub fn futex_wait(word: &AtomicU32, expected: u32, timeout_ns: u64) -> i64 {
+    tairix_abi_trap::futex::wait(word, expected, timeout_ns) as i64
 }
 
 /// Wake up to `count` threads of the calling process blocked in
-/// [`futex_wait`] on `uaddr` (`SyscallNumber::FUTEX_WAKE`), returning how many
+/// [`futex_wait`] on `word` (`SyscallNumber::FUTEX_WAKE`), returning how many
 /// were woken or `-errno`.
 ///
 /// Waiters are released oldest-first, so a `count` of 1 is a genuine wake-one
 /// rather than a thundering herd, and repeated contention cannot move an older
 /// waiter behind newer arrivals. [`u32::MAX`] wakes all of them. Waking nobody
-/// is success: a waiter that has not parked yet re-tests the word itself.
-///
-/// # Safety
-///
-/// `uaddr` must be a naturally aligned address in this process's own address
-/// space — the same word the waiters named. The kernel dereferences nothing
-/// here (the key is `(process, address)`), so an address naming no live word
-/// simply wakes no one.
+/// is success: a waiter that has not parked yet re-tests the word itself. The
+/// key is the calling process and the word's address, so a wake can never
+/// reach another principal's waiters.
 #[must_use]
 #[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 count-result encoding (count >= 0, else -errno).
-pub unsafe fn futex_wake(uaddr: u64, count: u32) -> i64 {
-    // SAFETY: `raw_syscall` is always safe to invoke; the futex key is
-    // `(this process, uaddr)`, resolved from the caller's kernel-attested
-    // record, so a wake can never reach another principal's waiters.
-    let ret = unsafe { raw_syscall(NUM_FUTEX_WAKE, [uaddr, u64::from(count), 0, 0, 0, 0]) };
-    ret as i64
+pub fn futex_wake(word: &AtomicU32, count: u32) -> i64 {
+    tairix_abi_trap::futex::wake(word, count) as i64
 }
 
 /// Clear the calling process's [`mem_pin`] mark, restoring its anonymous
@@ -3130,11 +3106,12 @@ pub fn irq_bind(line: u32) -> i64 {
 /// (`SyscallNumber::IRQ_WAIT`).
 ///
 /// `handle` is the [`tairix_abi::IrqHandle`] a prior [`irq_bind`] minted for
-/// this task; the kernel re-checks the binding owner-side on every call and parks the task off the run queue between polls (no
-/// busy-wait). Pass `u64::MAX` for an effectively unbounded
-/// wait. The kernel re-arms the bound line on the driver's behalf across the
-/// park (the driver holds no controller access), so an interrupt-driven
-/// driver loops `irq_wait` → drain → `irq_wait` without touching hardware
+/// this task; the kernel re-checks the binding owner-side on every call and
+/// parks the task off the run queue between polls (no busy-wait). Pass
+/// [`NO_TIMEOUT_NS`](tairix_abi::NO_TIMEOUT_NS) to wait unbounded. The kernel
+/// re-arms the bound line on the driver's behalf across the park (the driver
+/// holds no controller access), so an interrupt-driven driver loops
+/// `irq_wait` → drain → `irq_wait` without touching hardware
 /// interrupt-controller state.
 ///
 /// The kernel encodes the result as a signed register following the standard
@@ -4075,7 +4052,7 @@ pub fn hw_tree_read(buf: &mut [u8]) -> Result<usize, i64> {
 ///
 /// `last_generation` is the generation the caller last observed through
 /// [`hw_tree_read`]'s header; `timeout_ns` bounds the wait
-/// (`u64::MAX` for an effectively unbounded block). The kernel blocks the
+/// ([`NO_TIMEOUT_NS`](tairix_abi::NO_TIMEOUT_NS) for none). The kernel blocks the
 /// caller cooperatively until the store's generation differs — a node was
 /// seeded, appended, or removed — then returns `0`, so the caller
 /// re-reads the tree and re-matches. Gated kernel-side on
@@ -4195,7 +4172,7 @@ fn random_get(buf: &mut [u8], flags: RandomFlags) -> Result<usize, i64> {
 /// wakes it the instant the unlock reaches a terminal outcome (a database is
 /// installed, or the unlock gives up), so the next [`users_db_read`] returns
 /// the database or the inert `NotImplemented`. `timeout_ns` bounds the wait
-/// (`u64::MAX` for an effectively unbounded block). Gated kernel-side on
+/// ([`NO_TIMEOUT_NS`](tairix_abi::NO_TIMEOUT_NS) for none). Gated kernel-side on
 /// [`tairix_abi::CapabilityId::USERS_READ`], the same privilege as reading
 /// the database; the wrapper adds no authority.
 ///
@@ -4270,7 +4247,7 @@ pub fn ipc_call(endpoint: u64, request: &[u8], reply: &mut [u8]) -> Result<usize
 /// of [`ipc_call`]).
 ///
 /// `deadline_ns` is the relative timeout after which [`call_reap`] reports a
-/// timeout, or [`tairix_abi::CALL_DEADLINE_NONE`]. The caller multiplexes many
+/// timeout, or [`tairix_abi::NO_TIMEOUT_NS`]. The caller multiplexes many
 /// outstanding requests on a wait-set ([`waitset_ctl`] with
 /// [`tairix_abi::WaitSourceKind::CallReply`]) and reaps each with
 /// [`call_reap`], so one wedged device never parks the caller (the head-of-line
@@ -5879,7 +5856,7 @@ impl WaitSet {
     /// The wait itself failing.
     pub fn wait_until(&self, deadline_ns: u64) -> Result<Option<u64>, Errno> {
         let timeout_ns = if deadline_ns == u64::MAX {
-            u64::MAX
+            tairix_abi::NO_TIMEOUT_NS
         } else {
             let now = clock_get();
             if now >= deadline_ns {
@@ -5963,10 +5940,10 @@ pub fn waitset_ctl(set: u64, op: WaitSetOp, kind: WaitSourceKind, id: u64, token
 /// `plans/USB.md` U3a3).
 ///
 /// `set` is the handle [`waitset_create`] minted; `timeout_ns` is the relative
-/// deadline in nanoseconds (`u64::MAX` for no timeout). The kernel parks the
-/// caller off the run queue (never busy-spinning), re-arms each IRQ member's
-/// line, and — on the first ready member — writes that member's `token` to
-/// `token_out` and returns. An IRQ member's fired edge is consumed exactly
+/// deadline in nanoseconds ([`NO_TIMEOUT_NS`](tairix_abi::NO_TIMEOUT_NS) for
+/// none). The kernel parks the caller off the run queue (never busy-spinning),
+/// re-arms each IRQ member's line, and — on the first ready member — writes
+/// that member's `token` to `token_out` and returns. An IRQ member's fired edge is consumed exactly
 /// like [`irq_wait`]; an endpoint member's readiness is a non-consuming peek
 /// drained by [`call_recv`].
 ///
@@ -5999,11 +5976,9 @@ pub fn waitset_wait(set: u64, timeout_ns: u64, token_out: &mut u64) -> i64 {
 /// spin.
 #[must_use = "park_forever returning means the park failed; the caller must exit fail-loud"]
 pub fn park_forever() -> i64 {
-    let word = core::sync::atomic::AtomicU32::new(0);
+    let word = AtomicU32::new(0);
     loop {
-        // SAFETY: `word` is a naturally aligned `u32` of this frame, live for
-        // the whole wait, and the kernel only reads it.
-        let ret = unsafe { futex_wait(word.as_ptr() as usize as u64, 0, u64::MAX) };
+        let ret = futex_wait(&word, 0, tairix_abi::NO_TIMEOUT_NS);
         if ret < 0 {
             return ret;
         }
@@ -7571,7 +7546,7 @@ impl File {
             mode,
             LockFlags::empty(),
             range,
-            tairix_abi::LOCK_WAIT_FOREVER,
+            tairix_abi::NO_TIMEOUT_NS,
         )
     }
 
@@ -7588,7 +7563,7 @@ impl File {
             mode,
             LockFlags::NONBLOCK,
             range,
-            tairix_abi::LOCK_WAIT_FOREVER,
+            tairix_abi::NO_TIMEOUT_NS,
         )
     }
 
@@ -7624,7 +7599,7 @@ impl File {
             LockMode::Unlock,
             LockFlags::empty(),
             range,
-            tairix_abi::LOCK_WAIT_FOREVER,
+            tairix_abi::NO_TIMEOUT_NS,
         )
     }
 
@@ -10861,7 +10836,11 @@ mod tests {
         assert_eq!(number, NUM_CLOCK_GET, "only the clock was read");
         let (number, args) = capture(0, || assert_eq!(set.wait_until(u64::MAX), Ok(Some(0))));
         assert_eq!(number, NUM_WAITSET_WAIT);
-        assert_eq!(args[1], u64::MAX, "no deadline waits without a timeout");
+        assert_eq!(
+            args[1],
+            tairix_abi::NO_TIMEOUT_NS,
+            "no deadline waits without a timeout"
+        );
         seam::arm(refusal(Errno::TimedOut));
         assert_eq!(set.wait_until(u64::MAX), Ok(None));
         seam::arm(refusal(Errno::NotFound));
@@ -10889,9 +10868,9 @@ mod tests {
         let ret = park_forever();
         assert_eq!(Errno::from_syscall(ret), Errno::NotImplemented);
         let (number, args) = seam::last_call().expect("the park trapped");
-        assert_eq!(number, NUM_FUTEX_WAIT);
+        assert_eq!(number, u64::from(SyscallNumber::FUTEX_WAIT.as_u16()));
         assert_eq!(args[1], 0, "the word the wait expects");
-        assert_eq!(args[2], u64::MAX, "no timeout");
+        assert_eq!(args[2], tairix_abi::NO_TIMEOUT_NS, "no timeout");
     }
 
     #[test]
@@ -10899,7 +10878,7 @@ mod tests {
         // The armed clock reads 5, so the park asks for the whole window; the
         // same register then answers the wait as a non-timeout, which ends it.
         let (number, args) = capture(5, || park_ns(100));
-        assert_eq!(number, NUM_FUTEX_WAIT);
+        assert_eq!(number, u64::from(SyscallNumber::FUTEX_WAIT.as_u16()));
         assert_eq!(args[1], 0, "the word the wait expects");
         assert_eq!(args[2], 100, "the whole remaining window");
         assert_eq!(args[0] % 4, 0, "a naturally aligned word");

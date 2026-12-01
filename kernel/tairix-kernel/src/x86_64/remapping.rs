@@ -311,7 +311,7 @@ mod live {
         }
     }
 
-    /// The one [`LivePinRemapping`] the composite controller activates pins through.
+    /// The one `LivePinRemapping` the composite controller activates pins through.
     pub static LIVE_PIN_REMAPPING: LivePinRemapping = LivePinRemapping;
 
     /// A function's MSI-X entry routed to a vector of its own: the vector,

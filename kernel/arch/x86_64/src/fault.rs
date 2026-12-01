@@ -214,7 +214,7 @@ pub fn page_fault_isr_addr() -> u64 {
 /// architectural GPRs in the [`crate::interrupts::SavedRegs`] order
 /// (the same order `define_isr!` pins), marshals `(error_code, CR2,
 /// rip, &frame.rip)` into the `SysV` argument registers, and calls
-/// [`tairix_arch_x86_64_page_fault_dispatch`]. The dispatcher *returns
+/// `tairix_arch_x86_64_page_fault_dispatch`. The dispatcher *returns
 /// only when the fault was dealt with* — a resolved ring-3 demand-paging
 /// fault (the frame's untouched `RIP` re-runs the faulting instruction,
 /// which now succeeds) or a kernel-mode fault inside the guarded
@@ -355,9 +355,14 @@ pub unsafe extern "C" fn page_fault_isr() {
 /// `interrupted_rsp` is the `RSP` the CPU pushed: in 64-bit mode it pushes the
 /// interrupted stack pointer for every delivery, so it is the user's for a
 /// ring-3 fault and the faulting kernel code's otherwise.
+///
+/// # Safety
+///
+/// Called only by the `#PF` stub, with `rip_slot` its live interrupt frame's
+/// RIP word and `saved` its live saved GPR block, both on this kernel stack.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[no_mangle]
-extern "C" fn tairix_arch_x86_64_page_fault_dispatch(
+unsafe extern "C" fn tairix_arch_x86_64_page_fault_dispatch(
     error_code: u64,
     faulting_addr: u64,
     rip: u64,
@@ -381,7 +386,8 @@ extern "C" fn tairix_arch_x86_64_page_fault_dispatch(
         // SAFETY: `saved` is the stub-provided address of the live 15-GPR
         // `SavedRegs` block on this kernel stack, and the gate above proved
         // the fault came from ring 3, so the callback runs on this task's
-        // own trap control flow under the in-handler GS convention.
+        // own trap control flow under the in-handler GS convention, with a
+        // frame live for the call.
         unsafe {
             match resolver {
                 Some(resolve) => {

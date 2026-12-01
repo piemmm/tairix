@@ -21,6 +21,7 @@ mod kernel {
     use tairix_arch_aarch64::timer_hal::TimerHal;
     use tairix_arch_aarch64::{preempt, Aarch64Arch, Aarch64ArchStorage};
     use tairix_arch_api::timer::{interval_for_hz, DEFAULT_PREEMPT_QUANTUM_HZ};
+    use tairix_arch_api::wakeup::OneShot;
     use tairix_arch_api::{CpuId, Timer, BOOT_CPU};
     use tairix_itest_gic::Refusal;
     use tairix_itest_port_kernel::{finish, note, Boot, Interrupts};
@@ -133,18 +134,20 @@ mod kernel {
 
     fn spin() -> Result<(), Step> {
         static STORAGE: Aarch64ArchStorage<1> = Aarch64ArchStorage::new();
-        static PREEMPT: preempt::PreemptStorage<1> = preempt::PreemptStorage::new();
+        static PREEMPT: [OneShot; 1] = [const { OneShot::new() }; 1];
 
         let (fdt, counter_hz) = tairix_itest_gic::board(DTB_BLOB).map_err(refused)?;
         // SAFETY: once, on the boot CPU, before any interrupt source is armed.
         unsafe { tairix_itest_gic::bring_up_boot_cpu(&fdt) }.map_err(refused)?;
-        PREEMPT.register().map_err(|_| Step::Storage)?;
+        preempt::ONE_SHOTS
+            .register(&PREEMPT)
+            .map_err(|_| Step::Storage)?;
         preempt::set_preempt_callback(on_el0_preempt);
         TimerHal::default().set_tick_callback(on_tick);
         let interval = interval_for_hz(counter_hz, DEFAULT_PREEMPT_QUANTUM_HZ);
         // SAFETY: the boot CPU, with the callbacks, the per-CPU storage, the
         // vectors and the GIC in place; the timer is left disarmed.
-        unsafe { preempt::init_local_preempt(BOOT_CPU, interval) };
+        unsafe { preempt::init_local_preempt(BOOT_CPU, interval) }.map_err(|_| Step::Storage)?;
         let arch = Arc::new(Aarch64Arch::new(&STORAGE, BOOT_CPU, counter_hz));
         let sched =
             Scheduler::new(SchedulerConfig::defaults_for(1), arch).map_err(|_| Step::Scheduler)?;

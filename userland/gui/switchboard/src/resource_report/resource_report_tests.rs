@@ -25,6 +25,7 @@ use tairix_abi::sysinfo::{
     MountVolumeState, VolumeHealth, VolumeIoHealthRecord, VolumeIoQueueRecord, VolumeIoStatsRecord,
     VOLUME_ID_LEN,
 };
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::{CapabilityId, CapabilityQuery, MemoryClass, MEMORY_CLASS_COUNT};
 use tairix_controls::{CompositionBar, CompositionError, CompositionSegment, PressureKind};
 use tairix_theme::SignalRole;
@@ -362,7 +363,7 @@ fn volumes_sharing_one_served_device_are_one_rail_entry() {
             VolumeIoStatsRecord::new(root, DEV, counters, DEVICE_NAME),
             VolumeIoStatsRecord::new(system, DEV, counters, DEVICE_NAME),
         ]),
-        elapsed_ns: Some(1_000_000_000),
+        elapsed_ns: Some(NANOS_PER_SEC_U64),
         ..permitted()
     };
     let report = report_of(&sample);
@@ -496,7 +497,7 @@ fn a_device_folds_its_counters_once_however_many_mounts_project_it() {
             mount("/System/Settings", 4_096, 100, 40),
         ]),
         volume_io_stats: Some(alloc::vec![stats]),
-        elapsed_ns: Some(1_000_000_000),
+        elapsed_ns: Some(NANOS_PER_SEC_U64),
         ..permitted()
     };
     let first = projected(io_stats(0, 0, 0, 0, 0, 0, 0));
@@ -785,7 +786,7 @@ fn volume_sample(stats: VolumeIoStatsRecord, queue: Option<VolumeIoQueueRecord>)
         mounts: Some(alloc::vec![mount("System:", 4_096, 100, 40)]),
         volume_io_stats: Some(alloc::vec![stats]),
         volume_io_queue: queue.map(|queue| alloc::vec![queue]),
-        elapsed_ns: Some(1_000_000_000),
+        elapsed_ns: Some(NANOS_PER_SEC_U64),
         ..permitted()
     }
 }
@@ -996,11 +997,11 @@ fn the_graphics_utilisation_is_an_interval_share_and_breaks_on_a_gap() {
         folded_report(sample, meters, &SessionReport::HEALTHY)
     };
 
-    let _ = step(&mut meters, &graphics(1_000_000_000, None, true));
+    let _ = step(&mut meters, &graphics(NANOS_PER_SEC_U64, None, true));
     // A quarter of a one-second interval spent busy.
     let report = step(
         &mut meters,
-        &graphics(1_250_000_000, Some(1_000_000_000), true),
+        &graphics(1_250_000_000, Some(NANOS_PER_SEC_U64), true),
     );
     assert_eq!(
         fact(device(&report, DeviceId::Graphics), "Device utilisation"),
@@ -1014,7 +1015,7 @@ fn the_graphics_utilisation_is_an_interval_share_and_breaks_on_a_gap() {
 
     // The query does not answer, then answers a far larger total: the share
     // must be absent both times rather than deltaing over the gap.
-    let report = step(&mut meters, &graphics(0, Some(1_000_000_000), false));
+    let report = step(&mut meters, &graphics(0, Some(NANOS_PER_SEC_U64), false));
     assert_eq!(
         fact(device(&report, DeviceId::Graphics), "Device utilisation"),
         &Reading::Absent(Unmeasured::Unavailable),
@@ -1022,7 +1023,7 @@ fn the_graphics_utilisation_is_an_interval_share_and_breaks_on_a_gap() {
     );
     let report = step(
         &mut meters,
-        &graphics(9_000_000_000, Some(1_000_000_000), true),
+        &graphics(9_000_000_000, Some(NANOS_PER_SEC_U64), true),
     );
     assert_eq!(
         fact(device(&report, DeviceId::Graphics), "Device utilisation"),
@@ -1066,7 +1067,7 @@ fn the_graphics_utilisation_names_what_it_counts() {
             engine_load,
             ..graphics_device()
         }]),
-        elapsed_ns: Some(1_000_000_000),
+        elapsed_ns: Some(NANOS_PER_SEC_U64),
         ..permitted()
     };
     for (engine_load, measure) in [(true, "compositing load"), (false, "time presenting")] {
@@ -1139,7 +1140,7 @@ fn interface_sample(rx: u64, tx: u64) -> Sample {
                 ..NetCounters::default()
             },
         }]),
-        elapsed_ns: Some(1_000_000_000),
+        elapsed_ns: Some(NANOS_PER_SEC_U64),
         ..permitted()
     }
 }
@@ -1387,7 +1388,7 @@ fn rebuilding_a_report_never_advances_a_trace() {
         net_facts: Some(alloc::vec![iface("eth0")]),
         gpu_stats: Some(alloc::vec![graphics_device()]),
         cpu_load: Some(alloc::vec![load(0, 1_000, 10)]),
-        elapsed_ns: Some(1_000_000_000),
+        elapsed_ns: Some(NANOS_PER_SEC_U64),
         ..permitted()
     };
     // Two samples, so the scheduler's trace holds a point, then a handful of
@@ -2018,7 +2019,7 @@ fn load(cpu: u32, switches: u64, preemptions: u64) -> tairix_abi::sysinfo::CpuLo
 fn loads_sample(loads: Vec<tairix_abi::sysinfo::CpuLoadRecord>) -> Sample {
     Sample {
         cpu_load: Some(loads),
-        elapsed_ns: Some(1_000_000_000),
+        elapsed_ns: Some(NANOS_PER_SEC_U64),
         ..permitted()
     }
 }

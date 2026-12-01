@@ -132,8 +132,6 @@ core::arch::global_asm!(
 core::arch::global_asm!(include_str!("takeover.s"));
 
 pub mod backtrace;
-/// The BCM2711 PCIe root complex's internal MSI controller, which the binary
-/// reaches only as `msimux`'s Arch HAL multiplexer, never by name.
 #[cfg(any(test, all(target_arch = "aarch64", target_os = "none")))]
 mod brcm_msi;
 /// Board-discovered console model + runtime MMIO base (`plans/PI.md` P2):
@@ -272,19 +270,11 @@ pub mod watchdog;
 
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod entry;
-/// The chained message-interrupt multiplexer the firmware tree describes, as
-/// the Arch HAL [`tairix_arch_api::MsiMultiplexer`] slice (freestanding
-/// only).
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod msimux;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod panic;
 pub mod serial;
-/// aarch64 machine-takeover mechanism (`plans/NEW-SUPERVISOR.md` §9): the
-/// Arch HAL [`tairix_arch_api::MachineTakeover`] body driving the pre-boot
-/// Supervisor's one-way whole-RAM `memtest`. Freestanding
-/// only — it is all system-register/assembly and destroys the machine, so it
-/// is proven by the memtest-takeover QEMU vertical, never a host test.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod takeover;
 

@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tairix_abi::time::Duration64;
+use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
 use tairix_fuzzseed::Prng;
 use tairix_hash::HashSeed;
 use tairix_net::http::read_response;
@@ -180,7 +180,7 @@ fn spelled_in(datagrams: &[Vec<u8>], name: &str) -> bool {
 fn exercise_engine(rng: &mut Prng) -> usize {
     let mut engine = WsdEngine::new(SEED);
     let mut ledger = Ledger::default();
-    let mut now = 1_000_000_000u64;
+    let mut now = NANOS_PER_SEC_U64;
     let mut draw = {
         let mut state = rng.next_u32() | 1;
         move || {

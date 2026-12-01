@@ -45,7 +45,7 @@ mod program {
     use tairix_abi::settings_ipc::{
         decode_reply, encode_set, set_request_len, SETTINGS_ENDPOINT, SETTINGS_REPLY_MAX,
     };
-    use tairix_abi::time::{Time64, WallTimeState, NANOS_PER_SEC};
+    use tairix_abi::time::{Time64, WallTimeState, NANOS_PER_SEC_U64};
     use tairix_abi::window_ipc::{
         AlertButton, AlertButtonRole, AlertOutcome, AlertSeverity, AlertSpec, DialogModality,
         WindowEvent, WindowSizing,
@@ -1047,7 +1047,7 @@ mod program {
                 Clock::Unreadable => 0,
             };
             tairix_rt::clock_get()
-                .saturating_add(u64::from(NANOS_PER_SEC).saturating_sub(into))
+                .saturating_add(NANOS_PER_SEC_U64.saturating_sub(into))
                 .saturating_add(TICK_SLACK_NS)
         }
     }

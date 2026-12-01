@@ -6,6 +6,7 @@ use tairix_abi::driver::display::{
     DamageRect, DisplayFormat, DisplayMode, DisplayPower, RefreshRate, MAX_DAMAGE_RECTS,
 };
 use tairix_abi::driver::input::SCROLL_UNITS_PER_DETENT;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::DriverError;
 use tairix_display::{winframe, DrawInPlace, FrameRegion, Presenter, SharedFrame};
 
@@ -6690,9 +6691,9 @@ fn an_abandoned_move_is_owed_only_once_it_moved_the_window() {
     );
     assert!(!router.is_moving());
 
-    router.handle(moved(bar.x, bar.y), &mut c, 1_000_000_000);
-    router.handle(press_primary(), &mut c, 1_000_000_000);
-    router.handle(moved(bar.x + 30, bar.y + 10), &mut c, 1_000_000_000);
+    router.handle(moved(bar.x, bar.y), &mut c, NANOS_PER_SEC_U64);
+    router.handle(press_primary(), &mut c, NANOS_PER_SEC_U64);
+    router.handle(moved(bar.x + 30, bar.y + 10), &mut c, NANOS_PER_SEC_U64);
     let dragged = Point::new(start.x + 30, start.y + 10);
     assert_eq!(c.window(id).unwrap().origin(), dragged);
     assert_eq!(
@@ -12561,7 +12562,7 @@ fn stepped(c: &mut Compositor, now_ns: u64) {
 }
 
 /// Long past any ease the built-in themes run.
-pub(crate) const SETTLED_NS: u64 = 1_000_000_000;
+pub(crate) const SETTLED_NS: u64 = NANOS_PER_SEC_U64;
 
 #[test]
 fn the_family_in_front_stands_lifted_and_every_other_window_rests() {

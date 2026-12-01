@@ -138,6 +138,15 @@ pub const TARGETS: &[Target] = &[
                       holder made from another keeps it as the first lets go",
     },
     Target {
+        package: "tairix-abi-trap",
+        dir: "lib/abi-trap",
+        harness: "loom",
+        build: Build::SwappedAtomics,
+        description: "the host futex's wait table: a wake after its word \
+                      changes is never lost, and wakes of one reach as many \
+                      waiters",
+    },
+    Target {
         package: "tairix-parallel",
         dir: "lib/parallel",
         harness: "loom",

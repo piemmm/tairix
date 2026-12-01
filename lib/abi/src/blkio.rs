@@ -29,6 +29,7 @@ pub use medium::{
 use crate::driver::block::{Block, DiscLayout};
 use crate::le::{put_i32, put_u32, put_u64, read_i32, read_u32, read_u64};
 use crate::sysinfo::MountAvailability;
+use crate::time::NANOS_PER_SEC_U64;
 use crate::{DriverError, Errno};
 
 /// Length of the shared-memory data window a block-service endpoint
@@ -1211,8 +1212,10 @@ impl CommandBudget {
         let bytes = bytes as u64;
         // Whole seconds and the remainder apart, so no length overflows
         // before it saturates.
-        let whole = (bytes / rate).saturating_mul(1_000_000_000);
-        let part = (bytes % rate).saturating_mul(1_000_000_000).div_ceil(rate);
+        let whole = (bytes / rate).saturating_mul(NANOS_PER_SEC_U64);
+        let part = (bytes % rate)
+            .saturating_mul(NANOS_PER_SEC_U64)
+            .div_ceil(rate);
         base.saturating_add(whole.saturating_add(part))
     }
 
@@ -1353,7 +1356,7 @@ impl IoBudget {
 /// comfortably bridges the gap between the requests of one burst, so a
 /// background pass does not read an inter-request lull as an idle device and
 /// grab full bandwidth from a workload that is still running.
-const FOREGROUND_IDLE_NS: u64 = 1_000_000_000;
+const FOREGROUND_IDLE_NS: u64 = NANOS_PER_SEC_U64;
 
 /// How long a storage element goes between proactive verification passes.
 ///
@@ -1363,7 +1366,7 @@ const FOREGROUND_IDLE_NS: u64 = 1_000_000_000;
 /// cadence a general-purpose desktop and a server both tolerate — long enough
 /// that the pass is unobtrusive, short enough that a second fault rarely
 /// arrives first.
-const SCRUB_PERIOD_NS: u64 = 7 * 24 * 60 * 60 * 1_000_000_000;
+const SCRUB_PERIOD_NS: u64 = 7 * 24 * 60 * 60 * NANOS_PER_SEC_U64;
 
 /// How often an advancing background pass writes its position down.
 ///
@@ -1373,7 +1376,7 @@ const SCRUB_PERIOD_NS: u64 = 7 * 24 * 60 * 60 * 1_000_000_000;
 /// interval, so even a pass measured in days costs a few thousand writes
 /// rather than one per chunk. Half a minute leaves both sides comfortably
 /// small at any device size.
-const CHECKPOINT_PERIOD_NS: u64 = 30 * 1_000_000_000;
+const CHECKPOINT_PERIOD_NS: u64 = 30 * NANOS_PER_SEC_U64;
 
 /// The **background-maintenance budget** a storage consumer paces its own
 /// autonomous passes by, derived from the device's discovered
@@ -4001,7 +4004,7 @@ mod tests {
         assert!(large > small);
         assert_eq!(
             large - small,
-            ((BLK_DATA_LEN - 4096) as u64 * 1_000_000_000).div_ceil(command.min_bytes_per_s),
+            ((BLK_DATA_LEN - 4096) as u64 * NANOS_PER_SEC_U64).div_ceil(command.min_bytes_per_s),
             "the difference is the extra bytes at the slowest throughput"
         );
         assert_eq!(command.exchange_ns(CommandKind::Media, 0), command.media_ns);

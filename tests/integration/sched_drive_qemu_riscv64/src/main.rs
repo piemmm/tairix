@@ -8,9 +8,9 @@
 
 #[cfg(itest_riscv64)]
 mod kernel {
+    use tairix_arch_api::wakeup::OneShot;
     use tairix_arch_api::{CpuId, BOOT_CPU};
     use tairix_arch_riscv64::context_hal::ContextSwitchHal;
-    use tairix_arch_riscv64::fdt::Fdt;
     use tairix_arch_riscv64::timer_hal::TimerHal;
     use tairix_arch_riscv64::{preempt, trap, RiscvArch, RiscvArchStorage};
     use tairix_itest_port_kernel::Boot;
@@ -31,14 +31,11 @@ mod kernel {
         fn board(boot: Boot) -> Result<(RiscvArch, u64), Step> {
             static STORAGE: RiscvArchStorage<{ CPUS as usize }> = RiscvArchStorage::new();
 
-            if boot.hartid != u64::from(BOOT_CPU) {
-                return Err(Step::BootCpu);
-            }
-            // SAFETY: `a1` addresses the tree the firmware keeps for the
-            // guest's life.
-            let fdt = unsafe { Fdt::from_ptr(boot.dtb as *const u8) }.map_err(|_| Step::Tree)?;
+            let hart = boot.hart().ok_or(Step::BootCpu)?;
+            let fdt = boot.tree().map_err(|_| Step::Tree)?;
             let timebase = fdt.timebase_frequency().ok_or(Step::Clock)?;
-            Ok((RiscvArch::new(&STORAGE, BOOT_CPU, timebase), timebase))
+            let arch = STORAGE.arch(timebase, &[hart]).ok_or(Step::BootCpu)?;
+            Ok((arch, timebase))
         }
 
         fn set_ipi_callback(callback: extern "C" fn(CpuId)) {
@@ -46,16 +43,17 @@ mod kernel {
         }
 
         unsafe fn enable(interval: u64) -> Result<(), Step> {
-            static PREEMPT: preempt::PreemptStorage<{ CPUS as usize }> =
-                preempt::PreemptStorage::new();
+            static PREEMPT: [OneShot; CPUS as usize] = [const { OneShot::new() }; CPUS as usize];
 
-            PREEMPT.register().map_err(|_| Step::Storage)?;
+            preempt::ONE_SHOTS
+                .register(&PREEMPT)
+                .map_err(|_| Step::Storage)?;
             // SAFETY: the caller's contract: the boot hart, once, both
             // callbacks installed.
             unsafe {
                 trap::init_traps();
                 preempt::enable_ipi();
-                preempt::init_local_preempt(BOOT_CPU, interval);
+                preempt::init_local_preempt(BOOT_CPU, interval).map_err(|_| Step::Storage)?;
             }
             Ok(())
         }

@@ -5,9 +5,10 @@ extern crate std;
 
 use tairix_abi::bounded_text::BoundedText;
 use tairix_abi::saver_ipc::Start;
+use tairix_abi::time::NANOS_PER_SEC_U64 as SEC;
 use tairix_geometry::Rect;
 use tairix_raster::Surface;
-use tairix_saver::testing::{self, Screen, FRAME_NS, SEC};
+use tairix_saver::testing::{self, Screen, FRAME_NS};
 use tairix_saver::{footprint, NextFrame, SaverValue, Told, WallReading};
 
 use super::{identity_line, ClockFace};

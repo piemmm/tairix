@@ -174,16 +174,27 @@ impl FirmwareRegion {
     }
 }
 
-/// The physical ranges the port claims before the frame allocator exists:
-/// the running kernel `image`, and the frame an application processor starts
-/// at, which the firmware reports usable and every launch overwrites.
+/// The physical ranges the port claims before the frame allocator exists: the
+/// running kernel `image`; the frame an application processor starts at,
+/// which the firmware reports usable and every launch overwrites; and the
+/// loader's `record`, which the boot reads after carving page tables out of
+/// usable memory, rounded out to whole frames.
 #[must_use]
-pub fn boot_reservations(image: Range<u64>) -> [Range<u64>; 2] {
+pub fn boot_reservations(image: Range<u64>, record: [Range<u64>; 2]) -> [Range<u64>; 4] {
+    let page = crate::paging::PAGE_SIZE as u64;
     let trampoline = crate::smp::AP_TRAMPOLINE_PHYS;
-    [
-        image,
-        trampoline..trampoline + crate::paging::PAGE_SIZE as u64,
-    ]
+    let [stream, table] = record.map(|range| whole_frames(range, page));
+    [image, trampoline..trampoline + page, stream, table]
+}
+
+/// `range` rounded out to the frames of `page` bytes it touches; an empty one
+/// stays empty.
+fn whole_frames(range: Range<u64>, page: u64) -> Range<u64> {
+    if range.is_empty() {
+        return range;
+    }
+    let start = range.start - range.start % page;
+    start..range.end.div_ceil(page).saturating_mul(page)
 }
 
 #[cfg(test)]
@@ -195,6 +206,22 @@ mod tests {
     use crate::multiboot2::{EfiMemoryDescriptor, Mb2MemoryEntry, Mb2MemoryKind};
     use tairix_kernel_mem::{MemoryRegion as KMemRegion, RegionKind as KRegionKind};
 
+    /// The loader's record is claimed in whole frames, so the page tables the
+    /// boot carves out of usable memory before it reads the record never land
+    /// on it.
+    #[test]
+    fn the_loaders_record_is_reserved_in_whole_frames() {
+        let page = crate::paging::PAGE_SIZE as u64;
+        let [_, _, stream, none] =
+            boot_reservations(0x10_0000..0x21E_6000, [0x9_0123..0x9_1456, 0..0]);
+        assert_eq!(stream, 0x9_0000..0x9_2000);
+        assert!(none.is_empty());
+        let [_, _, start_info, table] =
+            boot_reservations(0..0, [0x8_0000..0x8_0038, 0x7_F001..0x7_F002]);
+        assert_eq!(start_info, 0x8_0000..0x8_0000 + page);
+        assert_eq!(table, 0x7_F000..0x8_0000);
+    }
+
     /// The frame an AP starts at is claimed beside the image, so a firmware
     /// map reporting low memory usable never hands it to the allocator.
     #[test]
@@ -202,8 +229,8 @@ mod tests {
         let image = 0x10_0000..0x21E_6000;
         let trampoline = crate::smp::AP_TRAMPOLINE_PHYS;
         let page = crate::paging::PAGE_SIZE as u64;
-        let reserved = boot_reservations(image.clone());
-        assert_eq!(reserved, [image, trampoline..trampoline + page]);
+        let reserved = boot_reservations(image.clone(), [0..0, 0..0]);
+        assert_eq!(reserved, [image, trampoline..trampoline + page, 0..0, 0..0]);
 
         let mut map = tairix_kernel_mem::BootMemoryMap::new();
         map.push(KMemRegion {

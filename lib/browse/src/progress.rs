@@ -22,6 +22,7 @@ use alloc::format;
 use alloc::string::String;
 use core::fmt::Write;
 
+use tairix_abi::time::NANOS_PER_SEC;
 use tairix_util::utf8::shown;
 
 use crate::format::format_size;
@@ -123,7 +124,7 @@ impl Pace {
         if elapsed == 0 || units < before {
             return;
         }
-        let instant = u128::from(units - before) * 1_000_000_000 / u128::from(elapsed);
+        let instant = u128::from(units - before) * u128::from(NANOS_PER_SEC) / u128::from(elapsed);
         let instant = u64::try_from(instant).unwrap_or(u64::MAX);
         if now_ns.saturating_sub(started) <= elapsed {
             self.per_second = instant;

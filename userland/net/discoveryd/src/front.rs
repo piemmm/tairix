@@ -48,7 +48,7 @@ use tairix_abi::net::{
 };
 use tairix_abi::net_ipc::{address_parts, ip_from_parts, IF_NAME_LEN};
 use tairix_abi::reply::encode_status_reply;
-use tairix_abi::time::Duration64;
+use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
 use tairix_abi::{CapabilityId, Errno, FieldValue, Origin, ProcId};
 use tairix_hash::HashSeed;
 use tairix_inline::{ArrayString, ArrayVec};
@@ -155,7 +155,7 @@ const ASKERS: usize = 32;
 
 /// How long after a relayed datagram its sender may be answered directly:
 /// past the half-second a responder may hold an answer back (RFC 6762 §6).
-const ASKER_WINDOW_NS: u64 = 1_000_000_000;
+const ASKER_WINDOW_NS: u64 = NANOS_PER_SEC_U64;
 
 /// Direct replies one sender can be owed at once.
 const ASKER_CREDITS: u8 = 4;

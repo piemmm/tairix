@@ -58,7 +58,7 @@ mod program {
     use tairix_abi::sound_cue::SoundEvent;
     use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
     use tairix_abi::OpenFlags;
-    use tairix_abi::{Errno, HwNode, HwTreeHeader, WAITSET_TIMEOUT_NONE};
+    use tairix_abi::{Errno, HwNode, HwTreeHeader, NO_TIMEOUT_NS};
     use tairix_devmgr::audiobind::{AudioBaselineSource, AudiodBind};
     use tairix_devmgr::{
         events, DriverStoreCall, HwTreeService, NetstackBind, NetworkConfigSource,
@@ -169,10 +169,10 @@ mod program {
             // fails closed on, `TimedOut` included — the loop reads that as
             // "re-react". A cue's answer is collected and the park resumed,
             // since it moves nothing the loop reacts to.
-            let deadline = (timeout_ns != WAITSET_TIMEOUT_NONE)
+            let deadline = (timeout_ns != NO_TIMEOUT_NS)
                 .then(|| tairix_rt::clock_get().saturating_add(timeout_ns));
             loop {
-                let left = deadline.map_or(WAITSET_TIMEOUT_NONE, |at| {
+                let left = deadline.map_or(NO_TIMEOUT_NS, |at| {
                     at.saturating_sub(tairix_rt::clock_get())
                 });
                 let mut token = 0u64;

@@ -44,8 +44,11 @@ const VOLUME_BLOCK: u32 = 512;
 const VOLUME_BLOCKS: u64 = 1 << 16;
 
 /// What a [`Tree::whole_second_volume`]'s times hold.
-const WHOLE_SECONDS: StampField =
-    StampField::new(Time64::from_secs(i64::MIN), 1_000_000_000, 0..1 << 64);
+const WHOLE_SECONDS: StampField = StampField::new(
+    Time64::from_secs(i64::MIN),
+    tairix_abi::time::NANOS_PER_SEC_U64,
+    0..1 << 64,
+);
 use tairix_path::{dir_name, join, leaf_name, parse, root_len};
 
 use crate::data::{Source, Target};

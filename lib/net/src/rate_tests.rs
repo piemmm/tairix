@@ -5,7 +5,7 @@ use super::{
     MAX_WINDOW_NANOS, MIN_SAMPLE_GAP_NANOS,
 };
 use crate::addr::{IpAddr, Ipv4Addr};
-use tairix_abi::time::Duration64;
+use tairix_abi::time::{Duration64, NANOS_PER_SEC, NANOS_PER_SEC_U64};
 
 /// Nanoseconds as a monotonic instant.
 fn at(ns: u64) -> Duration64 {
@@ -36,7 +36,7 @@ fn rx(packets: u64, bytes: u64) -> RateCounters {
 fn no_history_reports_zero_over_a_zero_window() {
     let meter = RateMeter::new();
     let reading = meter.rate(
-        at(1_000_000_000),
+        at(NANOS_PER_SEC_U64),
         rx(100, 200_000),
         Duration64::from_secs(1),
         RateSelector::RxPackets,
@@ -51,7 +51,7 @@ fn packet_rate_is_the_average_over_the_measured_window() {
     // Baseline at t=0, then read one second later with 1000 more packets.
     meter.record(at(0), rx(0, 0));
     let reading = meter.rate(
-        at(1_000_000_000),
+        at(NANOS_PER_SEC_U64),
         rx(1000, 0),
         Duration64::from_secs(1),
         RateSelector::RxPackets,
@@ -80,7 +80,7 @@ fn a_counter_that_goes_backwards_saturates_to_zero() {
     let mut meter = RateMeter::new();
     meter.record(at(0), rx(1000, 0));
     let reading = meter.rate(
-        at(1_000_000_000),
+        at(NANOS_PER_SEC_U64),
         rx(10, 0),
         Duration64::from_secs(1),
         RateSelector::RxPackets,
@@ -101,7 +101,7 @@ fn sub_gap_records_coalesce_and_keep_the_long_baseline() {
     }
     // A one-second window still resolves against the t=0 baseline.
     let reading = meter.rate(
-        at(1_000_000_000),
+        at(NANOS_PER_SEC_U64),
         rx(1000, 0),
         Duration64::from_secs(1),
         RateSelector::RxPackets,
@@ -133,7 +133,7 @@ fn window_shorter_than_history_picks_the_nearest_baseline() {
 #[test]
 fn window_beyond_history_reports_the_actual_shorter_span() {
     let mut meter = RateMeter::new();
-    meter.record(at(1_000_000_000), rx(0, 0));
+    meter.record(at(NANOS_PER_SEC_U64), rx(0, 0));
     // Request a window far longer than the single 1 s-old baseline covers.
     let reading = meter.rate(
         at(2_000_000_000),
@@ -171,14 +171,14 @@ fn the_ring_drops_the_oldest_when_full() {
     // Over the (HISTORY - 1) surviving gaps the packet total rose by
     // (HISTORY - 1), so the rate is exactly (HISTORY - 1) packets over
     // MAX_WINDOW_NANOS = 4 pps for the default resolution.
-    let expected = (HISTORY as u128 - 1) * 1_000_000_000 / MAX_WINDOW_NANOS;
+    let expected = (HISTORY as u128 - 1) * u128::from(NANOS_PER_SEC) / MAX_WINDOW_NANOS;
     assert_eq!(u128::from(reading.value), expected);
 }
 
 #[test]
 fn a_non_advancing_record_never_corrupts_the_baseline() {
     let mut meter = RateMeter::new();
-    meter.record(at(1_000_000_000), rx(100, 0));
+    meter.record(at(NANOS_PER_SEC_U64), rx(100, 0));
     // A stray record with an earlier timestamp is ignored.
     meter.record(at(500_000_000), rx(9999, 0));
     let reading = meter.rate(
@@ -317,7 +317,7 @@ fn budgets_hold_any_key_to_its_own_rate() {
     assert!(!budgets.allow(at(0), 1000), "1000 spent its burst");
     assert!(budgets.allow(at(0), 1001), "and 1001 has its own");
     assert!(
-        budgets.allow(at(1_000_000_000), 1000),
+        budgets.allow(at(NANOS_PER_SEC_U64), 1000),
         "refilled a second on"
     );
 }
@@ -338,7 +338,7 @@ fn readiness_spends_nothing_and_says_when_it_comes() {
         Some(at(500_000_000)),
         "one event at 2/s"
     );
-    assert_eq!(bucket.ready_at(1), Some(at(1_000_000_000)));
+    assert_eq!(bucket.ready_at(1), Some(at(NANOS_PER_SEC_U64)));
     assert!(!bucket.ready(at(499_999_999), 0));
     assert!(bucket.ready(at(500_000_000), 0));
     assert!(

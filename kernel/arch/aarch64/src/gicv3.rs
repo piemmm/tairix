@@ -597,6 +597,12 @@ impl<M: Gicv3Mmio, C: CpuInterface> Gicv3<M, C> {
         Ok(())
     }
 
+    /// Signal this CPU nothing: a priority mask no interrupt passes.
+    pub fn mask_cpu_interface(&self) {
+        self.cpu.set_priority_mask(0);
+        self.cpu.synchronize();
+    }
+
     fn read(&self, rd: usize, intid: u32, off: usize) -> u32 {
         if intid < MIN_SPI_INTID {
             self.mmio.redistributor_read(rd, SGI_FRAME + off)

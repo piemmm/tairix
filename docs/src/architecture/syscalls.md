@@ -822,6 +822,18 @@ mapping (`AGENTS.md` §2.9). Both are now landed: the live-mapping producer
 `KernelSpawnCtx` mints one grant per the matched node's requested
 `HwResource` at admission — `plans/PI.md` P10 chunk 5d-2-ii).
 
+No window grant names memory. The registry holds the machine's memory as the
+boot found it (`kernel/core::sysmem::SystemMemory`: every range firmware
+describes as memory of any kind, and the kernel image) and refuses a window
+any page of which holds some, unless all of them lie in memory the kernel
+itself gave a device — the QEMU `virt` ramfb surface the boot display
+publishes, which is whole pages. A driver whose node names such a window is
+refused admission with `PermissionDenied` and the refusal is audited
+(`DEVICE_WINDOW_OVER_MEMORY`, 4315), so neither a firmware description nor a
+bus driver's child placing a device over RAM can hand a driver the kernel's
+frames or another process's. A boot that cannot describe its memory grants
+no window at all.
+
 `mmio_unmap` (no. 175) takes back a window `mmio_map` mapped, so a
 device's memory region larger than the driver's device window is used a
 part at a time. It names the window by the base `mmio_map` returned and

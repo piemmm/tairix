@@ -104,7 +104,7 @@ mod program {
     use tairix_pcemu::roles::{self, HeldCompiler, Interpret};
     use tairix_pcemu::storage::hdc::Recording;
     use tairix_pcemu::storage::{MediaError, SECTOR};
-    use tairix_pcemu::time::{CpuClock, NANOS_PER_SECOND};
+    use tairix_pcemu::time::{CpuClock, NANOS_PER_SEC_U64};
     use tairix_pcemu::video::Unread;
     use tairix_raster::resample::Region as Target;
     use tairix_raster::{Color, Surface};
@@ -3200,7 +3200,7 @@ mod program {
                         .at
                         .zip(kept::calendar_secs())
                         .and_then(|(then, now)| u64::try_from(now.saturating_sub(then)).ok())
-                        .map_or(0, |secs| secs.saturating_mul(NANOS_PER_SECOND));
+                        .map_or(0, |secs| secs.saturating_mul(NANOS_PER_SEC_U64));
                     let drawing = drawing(&self.pool, &self.desktop);
                     let window = &mut self.machines[n].window;
                     if window

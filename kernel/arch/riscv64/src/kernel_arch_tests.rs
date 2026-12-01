@@ -9,17 +9,33 @@ use super::*;
 // per-CPU bookkeeping under the parallel test runner (no flaky shared state). Every test constructs exactly one handle, so a
 // single local `static` per test suffices.
 
+/// The handle over `storage` for the harts numbered `harts`, the boot hart
+/// first.
+fn handle<const N: usize>(
+    storage: &'static RiscvArchStorage<N>,
+    timebase_hz: u64,
+    harts: &[u32],
+) -> RiscvArch {
+    let mut ids = [HartId::new(0); N];
+    for (id, &hart) in ids.iter_mut().zip(harts) {
+        *id = HartId::new(hart);
+    }
+    storage
+        .arch(timebase_hz, &ids[..harts.len()])
+        .expect("a handle for the harts")
+}
+
 #[test]
 fn current_cpu_returns_boot_cpu() {
     static S: RiscvArchStorage<1> = RiscvArchStorage::new();
-    let arch = RiscvArch::new(&S, 0, 10_000_000);
-    assert_eq!(arch.current_cpu(), 0);
+    let arch = handle(&S, 10_000_000, &[0]);
+    assert_eq!(arch.current_cpu(), BOOT_CPU);
 }
 
 #[test]
 fn ticks_now_is_monotonic_on_host() {
     static S: RiscvArchStorage<1> = RiscvArchStorage::new();
-    let arch = RiscvArch::new(&S, 0, 10_000_000);
+    let arch = handle(&S, 10_000_000, &[0]);
     let a = arch.ticks_now();
     let b = arch.ticks_now();
     assert!(b > a);
@@ -30,7 +46,7 @@ fn monotonic_ns_is_non_decreasing_on_host() {
     // The host clock counts ticks 1, 2, 3, …; at 1 GHz a tick is one
     // nanosecond, so the readings are strictly increasing.
     static S: RiscvArchStorage<1> = RiscvArchStorage::new();
-    let arch = RiscvArch::new(&S, 0, 1_000_000_000);
+    let arch = handle(&S, 1_000_000_000, &[0]);
     let a = arch.monotonic_ns();
     let b = arch.monotonic_ns();
     let c = arch.monotonic_ns();
@@ -41,7 +57,7 @@ fn monotonic_ns_is_non_decreasing_on_host() {
 #[test]
 fn timebase_is_round_tripped() {
     static S: RiscvArchStorage<4> = RiscvArchStorage::new();
-    let arch = RiscvArch::new(&S, 3, 24_000_000);
+    let arch = handle(&S, 24_000_000, &[3]);
     assert_eq!(arch.timebase_hz(), 24_000_000);
 }
 
@@ -50,38 +66,53 @@ fn zero_timebase_does_not_divide_by_zero() {
     // A malformed (zero) frequency must not trap; `monotonic_ns` clamps
     // the divisor to 1 (fail safe).
     static S: RiscvArchStorage<1> = RiscvArchStorage::new();
-    let arch = RiscvArch::new(&S, 0, 0);
+    let arch = handle(&S, 0, &[0]);
     let _ = arch.monotonic_ns();
 }
 
+/// Dense ids are positional, whatever the harts' own numbers: a board that
+/// boots hart 1 of `1..=4`, as a SiFive FU740 does, runs it as CPU 0.
 #[test]
-fn single_hart_new_maps_boot_cpu_to_its_own_hartid() {
-    static S: RiscvArchStorage<2> = RiscvArchStorage::new();
-    let arch = RiscvArch::new(&S, 0, 10_000_000);
-    assert_eq!(arch.hartid_of(0), Some(0));
-    assert_eq!(arch.hartid_of(1), None);
-    assert_eq!(arch.cpu_for_hartid(0), Some(0));
-    assert_eq!(arch.cpu_for_hartid(7), None);
+fn dense_ids_name_the_harts_in_order_from_the_boot_hart() {
+    static S: RiscvArchStorage<4> = RiscvArchStorage::new();
+    let arch = handle(&S, 10_000_000, &[2, 1, 3, 4]);
+    assert_eq!(arch.cpu_count(), 4);
+    assert_eq!(arch.hart_of(BOOT_CPU), Some(HartId::new(2)));
+    assert_eq!(arch.hart_of(1), Some(HartId::new(1)));
+    assert_eq!(arch.hart_of(3), Some(HartId::new(4)));
+    assert_eq!(arch.hart_of(4), None);
+    assert_eq!(arch.hart_of(CpuId::MAX), None);
 }
 
+/// A handle is built only over per-CPU slices exactly as long as its harts.
 #[test]
-fn with_harts_builds_a_dense_cpu_to_hartid_map() {
-    // Logical CPU 0 → hart 0, CPU 1 → hart 1 (the multi-hart vertical's
-    // identity layout), plus a non-identity third entry.
-    static S: RiscvArchStorage<3> = RiscvArchStorage::new();
-    let arch = RiscvArch::with_harts(&S, 0, 10_000_000, &[0, 1, 5]);
-    assert_eq!(arch.hartid_of(0), Some(0));
-    assert_eq!(arch.hartid_of(1), Some(1));
-    assert_eq!(arch.hartid_of(2), Some(5));
-    assert_eq!(arch.cpu_for_hartid(5), Some(2));
-    assert_eq!(arch.cpu_for_hartid(1), Some(1));
-    assert_eq!(arch.cpu_for_hartid(3), None);
+fn a_handle_of_the_wrong_shape_is_refused() {
+    static S: RiscvArchStorage<2> = RiscvArchStorage::new();
+    static ONE: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+    static TWO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let three = [HartId::new(0), HartId::new(1), HartId::new(2)];
+    assert!(S.arch(10_000_000, &three).is_none());
+    assert!(S.arch(10_000_000, &[]).is_none());
+    assert!(RiscvArch::with_cpu_slices(&ONE, &TWO, 10_000_000, &three[..1]).is_none());
+    assert!(RiscvArch::with_cpu_slices(&TWO, &TWO, 10_000_000, &three[..1]).is_none());
+}
+
+/// The boot counts no IPI: an empty accounting slice is taken, and counts
+/// nothing.
+#[test]
+fn a_handle_counting_no_ipis_takes_no_accounting_slice() {
+    static CPUS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let harts = [HartId::new(0), HartId::new(1)];
+    let arch = RiscvArch::with_cpu_slices(&CPUS, &[], 10_000_000, &harts).expect("a handle");
+    assert_eq!(arch.cpu_count(), 2);
+    SchedulerArch::send_ipi(&arch, 1);
+    assert_eq!(arch.host_ipi_count(1), 0);
 }
 
 #[test]
 fn send_ipi_counts_mapped_targets_on_host() {
     static S: RiscvArchStorage<2> = RiscvArchStorage::new();
-    let arch = RiscvArch::with_harts(&S, 0, 10_000_000, &[0, 1]);
+    let arch = handle(&S, 10_000_000, &[0, 1]);
     arch.send_ipi(1);
     arch.send_ipi(1);
     arch.send_ipi(0);
@@ -93,10 +124,8 @@ fn send_ipi_counts_mapped_targets_on_host() {
 #[test]
 fn send_ipi_drops_unmapped_target_into_stray_counter() {
     static S: RiscvArchStorage<1> = RiscvArchStorage::new();
-    let arch = RiscvArch::new(&S, 0, 10_000_000);
-    // CPU 4 is unmapped in the single-hart map.
+    let arch = handle(&S, 10_000_000, &[0]);
     arch.send_ipi(4);
-    // u32::MAX is out of range of the hart pool.
     arch.send_ipi(u32::MAX);
     assert_eq!(arch.host_stray_ipi_count(), 2);
     assert_eq!(arch.host_ipi_count(4), 0);
@@ -109,10 +138,10 @@ fn send_ipi_drops_unmapped_target_into_stray_counter() {
 #[test]
 fn passes_arch_hal_conformance_suite() {
     static S: RiscvArchStorage<1> = RiscvArchStorage::new();
-    // The quantum is the calling hart's interval slot, which the preempt
-    // suite writes.
+    // The quantum is the calling hart's one-shot, which the preempt suite
+    // writes.
     let _guard = crate::preempt::test_state_lock();
-    let arch = RiscvArch::new(&S, 0, 10_000_000);
+    let arch = handle(&S, 10_000_000, &[0]);
     let blob = crate::fdt::tests::virt_like(0x8000_0000, 0x1000_0000, 10_000_000);
     let fdt = crate::fdt::Fdt::new(&blob).expect("valid fdt");
     let discovery = crate::platform::FdtDiscovery::new(fdt);
@@ -138,7 +167,7 @@ fn passes_arch_hal_conformance_suite() {
 #[test]
 fn passes_cross_cpu_tlb_shootdown_conformance() {
     static S: RiscvArchStorage<2> = RiscvArchStorage::new();
-    let arch = RiscvArch::with_harts(&S, 0, 10_000_000, &[0, 1]);
+    let arch = handle(&S, 10_000_000, &[0, 1]);
     tairix_arch_api::xtlb::conformance::run_all(&arch, 100u64 << 30);
     let erased: &dyn CrossCpuTlbShootdown = &arch;
     tairix_arch_api::xtlb::conformance::run_all(erased, 100u64 << 30);
@@ -153,7 +182,7 @@ fn passes_cross_cpu_tlb_shootdown_conformance() {
 #[test]
 fn passes_secondary_bringup_conformance() {
     static S: RiscvArchStorage<2> = RiscvArchStorage::new();
-    let arch = RiscvArch::with_harts(&S, 0, 10_000_000, &[0, 1]);
+    let arch = handle(&S, 10_000_000, &[0, 1]);
     tairix_arch_api::smp::conformance::run_all(&arch, CpuId::MAX);
     let erased: &dyn SecondaryBringup = &arch;
     tairix_arch_api::smp::conformance::run_all(erased, CpuId::MAX);
@@ -166,16 +195,15 @@ fn passes_secondary_bringup_conformance() {
 #[test]
 fn start_secondary_rejects_boot_and_unmapped_ids() {
     static S: RiscvArchStorage<2> = RiscvArchStorage::new();
-    let arch = RiscvArch::with_harts(&S, 0, 10_000_000, &[0, 1]);
+    let arch = handle(&S, 10_000_000, &[0, 1]);
     // SAFETY: the host build of `start_secondary` issues no SBI call; it
     // only validates the id. Both ids below are refused before the
     // entry-slot check, so this test touches no shared global state.
     unsafe {
         // Boot hart: already running.
         assert_eq!(arch.start_secondary(0), Err(SmpError::InvalidCpu));
-        // Unmapped dense id.
+        // A dense id the handle does not have.
         assert_eq!(arch.start_secondary(5), Err(SmpError::InvalidCpu));
-        // Out-of-range id (beyond the hart pool).
         assert_eq!(arch.start_secondary(u32::MAX), Err(SmpError::InvalidCpu));
     }
 }

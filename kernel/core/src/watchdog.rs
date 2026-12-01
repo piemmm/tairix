@@ -85,7 +85,7 @@
 //! never panics (fail closed).
 
 use core::sync::atomic::{AtomicBool, Ordering};
-use tairix_abi::time::NANOS_PER_MILLI;
+use tairix_abi::time::{NANOS_PER_MILLI, NANOS_PER_SEC_U64};
 // `AtomicU64` backs only the debug-diagnostics kernel-image-base seam, so
 // it is imported only when that facility is compiled in.
 #[cfg(feature = "watchdog-diagnostics")]
@@ -163,7 +163,7 @@ pub const DEFAULT_HARD_LOCKUP_THRESHOLD_NS: u64 = 10_000_000_000;
 /// capacity, and not a scheduler quantum: it is evaluated on interrupts
 /// already firing on the CPU (the ~1 Hz watchdog cadence and the preemption
 /// tick) and arms no new timer, so the tickless invariant is preserved.
-pub const DEFAULT_MONOPOLY_YIELD_THRESHOLD_NS: u64 = 1_000_000_000;
+pub const DEFAULT_MONOPOLY_YIELD_THRESHOLD_NS: u64 = NANOS_PER_SEC_U64;
 
 /// The watchdog activity class a CPU publishes so a cross-CPU check can
 /// tell a CPU that *owes* progress apart from one that legitimately does
@@ -2356,7 +2356,7 @@ mod tests {
     #[test]
     fn an_unarmed_heartbeat_is_never_judged() {
         let latch = AtomicBool::new(false);
-        assert_eq!(evaluate(0, &latch, 1_000_000_000, 10), Sample::Unarmed);
+        assert_eq!(evaluate(0, &latch, NANOS_PER_SEC_U64, 10), Sample::Unarmed);
     }
 
     #[test]

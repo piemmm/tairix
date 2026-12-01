@@ -20,7 +20,7 @@
 //! | [`fault`]     | Set-once synchronous-exception (page-fault) handler hook.       |
 //! | [`preempt`]   | Supervisor-timer scheduler-tick callback + SBI-timer arming.    |
 //! | [`syscall_entry`] | `ecall` argument marshalling + dispatch callback.           |
-//! | [`smp`]       | Multi-hart bring-up: `tp` hart identity, SBI HSM hart start.     |
+//! | [`smp`]       | Multi-hart bring-up: `tp`'s dense CPU id, SBI HSM hart start.    |
 //! | [`plic`]      | PLIC register driver (inherent mask/arm/claim).                 |
 //! | [`trap`]      | S-mode trap vector + ecall/timer/software/external dispatch.     |
 //! | [`qemu_exit`] | `SiFive` Test finisher used by the integration tests.           |
@@ -57,27 +57,23 @@
 //! # Multi-hart SMP
 //!
 //! [`smp`] owns secondary-hart start (SBI HSM `hart_start` via the
-//! `smp.s` trampoline, which seeds each hart's `tp` and stack) and the
-//! `tp`-derived hart identity [`RiscvArch`] reverse-maps to a dense
-//! `CpuId`. `RiscvArch`'s `send_ipi` raises a supervisor software
-//! interrupt on the target hart through the SBI IPI extension; the
-//! `preempt` software-interrupt handler acknowledges (`sip.SSIP`) and
-//! runs the IPI callback. Per-hart timer intervals live in [`preempt`]'s
-//! per-hart slots.
+//! `smp.s` trampoline, which seeds each hart's `tp` with its dense `CpuId`
+//! and its stack from its slot) and the handshake that settles each start;
+//! [`RiscvArch`] maps a `CpuId` to its hart id. `RiscvArch`'s `send_ipi`
+//! raises a supervisor software interrupt on the target hart through the SBI
+//! IPI extension; the `preempt` software-interrupt handler acknowledges
+//! (`sip.SSIP`) and runs the IPI callback. Per-hart timer state lives in
+//! [`preempt`]'s one-shots.
 //!
-//! # Not yet here
+//! # Proven in QEMU
 //!
-//! Wiring the [`paging::AddressSpace`] / [`context`] switch and the
-//! `preempt`/`smp` primitives into the *live* `kernel/sched` scheduler
-//! (so a real `Scheduler` drives `on_timer_tick` and a real task switch
-//! runs) remains a riscv64 follow-up. The
-//! `tests/integration/memory_isolation_qemu_riscv64` QEMU vertical
-//! proves the [`paging::AddressSpace`] / [`fault`] path enforces
-//! hardware memory isolation (an attacker space faults on a victim-only
-//! address). The [`plic`] controller and the [`trap`] S-mode vector
-//! land the external-IRQ foundation the virtio-mmio verticals build on;
-//! the boot-to-`BootCompleted` slice runs with paging off on a single
-//! hart and does not arm them — the verticals do.
+//! `tests/integration/kernel_arch_boot_riscv64` boots the production kernel
+//! on every hart the tree describes, and
+//! `tests/integration/memory_isolation_qemu_riscv64` proves the
+//! [`paging::AddressSpace`] / [`fault`] path enforces hardware memory
+//! isolation (an attacker space faults on a victim-only address). The
+//! [`plic`] controller and the [`trap`] S-mode vector carry the virtio-mmio
+//! verticals' external interrupts.
 #![no_std]
 #![deny(missing_docs)]
 
@@ -103,6 +99,7 @@ mod barrier_tests;
 core::arch::global_asm!(
     include_str!("boot.s"),
     GUARD_BYTE = const tairix_memguard::GUARD_BYTE,
+    BOOT_CPU = const tairix_arch_api::BOOT_CPU,
 );
 
 // The context-switch primitive's body is assembly defined only on the
@@ -110,12 +107,6 @@ core::arch::global_asm!(
 // math without it.
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 core::arch::global_asm!(include_str!("context.s"));
-
-// The secondary-hart entry trampoline (`smp.s`) is meaningful only on
-// the bare-metal target; host `cargo test` exercises the `smp` module's
-// pure hart-id/callback logic without it.
-#[cfg(all(target_arch = "riscv64", target_os = "none"))]
-core::arch::global_asm!(include_str!("smp.s"));
 
 // The machine-takeover stack-switch trampoline and relocatable
 // kernel-image self-test + reset stub (`plans/NEW-SUPERVISOR.md` §9) are
@@ -210,11 +201,6 @@ pub mod video;
 pub mod entry;
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 pub mod panic;
-/// riscv64 machine-takeover mechanism (`plans/NEW-SUPERVISOR.md` §9): the
-/// Arch HAL [`tairix_arch_api::MachineTakeover`] body driving the pre-boot
-/// Supervisor's one-way whole-RAM `memtest`. Freestanding
-/// only — it is all CSR/assembly and destroys the machine, so it is proven
-/// by the memtest-takeover QEMU vertical, never a host test.
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 pub mod takeover;
 

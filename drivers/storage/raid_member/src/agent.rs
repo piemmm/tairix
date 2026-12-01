@@ -7,6 +7,7 @@
 //! or polls, so the whole lifecycle is proven host-side.
 
 use tairix_abi::raid_ipc::MembershipEnd;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_raid::{RetryCadence, RetryState};
 
 /// How long the agent waits before its first re-offer.
@@ -17,7 +18,7 @@ use tairix_raid::{RetryCadence, RetryState};
 /// `devmgr` to load it, and one that has crashed will not be back sooner than
 /// a fresh load either. A second absorbs the boot race in a single retry
 /// without any device class needing to be consulted or guessed at.
-pub const REOFFER_BASE_NS: u64 = 1_000_000_000;
+pub const REOFFER_BASE_NS: u64 = NANOS_PER_SEC_U64;
 
 /// How far the re-offer delay escalates.
 ///

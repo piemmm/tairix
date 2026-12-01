@@ -12,7 +12,7 @@
 use alloc::vec::Vec;
 
 use tairix_abi::driver::filesystem::{StampField, WriteRefusal, DOS_TIME, EVERY_INSTANT};
-use tairix_abi::time::Time64;
+use tairix_abi::time::{Time64, NANOS_PER_SEC_U64};
 use tairix_abi::volume::{ArchiveName, FormatName, VolumeFsType, ARCHIVE_REGION, ARCHIVE_STAGING};
 use tairix_abi::DriverError;
 use tairix_fsmeta::preset::acorn;
@@ -45,7 +45,7 @@ impl MemberTimes {
 /// tells apart.
 const ZIP_MODIFIED: StampField = StampField::new(
     Time64::from_secs(-(1 << 31)),
-    1_000_000_000,
+    NANOS_PER_SEC_U64,
     0..(1 << 31) + (1 << 32),
 );
 

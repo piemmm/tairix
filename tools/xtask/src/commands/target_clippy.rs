@@ -100,11 +100,7 @@ use crate::{Context, LONG_BUILD_COMMAND_TIMEOUT};
 pub fn run(ctx: &Context, args: &[OsString]) -> Result<(), String> {
     let crates = deps_check::build_graph(&ctx.workspace_root)?;
     let programs = lib_programs(&ctx.workspace_root, &crates)?;
-    let program_features = programs
-        .iter()
-        .map(|name| format!("{name}/program"))
-        .collect::<Vec<_>>()
-        .join(",");
+    let program_features = program_features(&programs);
     for &arch in PieArch::ALL {
         for stratum in Stratum::ALL {
             let packages = selection(&crates, arch, stratum);
@@ -147,6 +143,79 @@ pub fn run(ctx: &Context, args: &[OsString]) -> Result<(), String> {
     let (wasm_target, wasm_verticals) = wasm_tests::packages();
     lint(ctx, wasm_target, "arch", &wasm_arch(&crates), args)?;
     lint(ctx, wasm_target, "verticals", &wasm_verticals, args)
+}
+
+/// Build the product's rustdoc for every freestanding Tier-1 target,
+/// warnings denied: each stratum, the `lib/*` crates with their `program`
+/// feature on, the kernel with the debug image's diagnostics on, and the
+/// browser target's backend. The host docs pass never compiles what only a
+/// freestanding build does — each port's own crate, the kernel's per-port
+/// modules, the programs' bodies, a library's runtime half — so a broken link
+/// there would otherwise never fail CI. The lint's backend-alone and QEMU
+/// guest passes have none of their own: a backend is documented in its kernel
+/// stratum, and a guest is a test fixture.
+pub fn document(ctx: &Context) -> Result<(), String> {
+    let crates = deps_check::build_graph(&ctx.workspace_root)?;
+    let programs = lib_programs(&ctx.workspace_root, &crates)?;
+    let program_features = program_features(&programs);
+    for &arch in PieArch::ALL {
+        let target = arch.target_triple();
+        for stratum in Stratum::ALL {
+            let packages = selection(&crates, arch, stratum);
+            document_with_features(ctx, target, stratum.label(), &packages, "")?;
+        }
+        document_with_features(ctx, target, "lib+program", &programs, &program_features)?;
+        let kernel = selection(&crates, arch, Stratum::Kernel);
+        document_with_features(
+            ctx,
+            target,
+            "kernel+diagnostics",
+            &kernel,
+            super::KERNEL_DIAGNOSTICS_FEATURES,
+        )?;
+    }
+    let (wasm_target, _) = wasm_tests::packages();
+    document_with_features(ctx, wasm_target, "arch", &wasm_arch(&crates), "")
+}
+
+/// One warnings-denied rustdoc build of `packages` for `target`, with
+/// `features` (empty for none) enabled on the selection.
+fn document_with_features(
+    ctx: &Context,
+    target: &str,
+    what: &str,
+    packages: &[&str],
+    features: &str,
+) -> Result<(), String> {
+    let mut cmd = ctx.cargo();
+    cmd.args([
+        "doc",
+        "--no-deps",
+        "--locked",
+        "--document-private-items",
+        "-Z",
+        "rustdoc-mergeable-info",
+    ]);
+    cmd.args(tairix_itest_harness::pie::cargo_target_args(target));
+    if !features.is_empty() {
+        cmd.args(["--features", features]);
+    }
+    cmd.arg("--keep-going");
+    for package in packages {
+        cmd.args(["-p", package]);
+    }
+    cmd.env("RUSTDOCFLAGS", super::DOCS_RUSTDOCFLAGS);
+    let label = format!("docs-check ({target} {what}: {} pkg)", packages.len());
+    ctx.run_with_timeout(&label, cmd, LONG_BUILD_COMMAND_TIMEOUT)
+}
+
+/// The feature list turning on each of `programs`' `program` feature.
+fn program_features(programs: &[&str]) -> String {
+    programs
+        .iter()
+        .map(|name| format!("{name}/program"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// The `lib/*` crates declaring a `program` feature.

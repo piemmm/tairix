@@ -119,7 +119,6 @@ scenario reserved-pages
 4 v=0
 5 r1=&00000000 v=1 error=&000001CA
 6 v=0
-6 $pm1+&8:4=B2001000
 7 v=0
 8 v=0
 9 r1=&00001000 v=0

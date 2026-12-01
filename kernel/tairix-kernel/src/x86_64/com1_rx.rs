@@ -21,7 +21,7 @@
 //! Reader-context code (a `stream_read` syscall, the unlock kthread) runs
 //! with interrupts deliverable, so the reader's own poll-and-read genuinely
 //! races the receive ISR — both destructively read the same FIFO.
-//! [`COM1_RX_GATE`] serialises the whole drain-and-read against the ISR by
+//! `COM1_RX_GATE` serialises the whole drain-and-read against the ISR by
 //! masking this CPU's interrupts for the hold (`cli`/`sti` via
 //! the port's one masking primitive), the x86_64 analogue of the aarch64
 //! `UART_RX_GATE`. The hold is short (one FIFO drain) and the wake it publishes
@@ -159,7 +159,7 @@ fn drain_com1_locked() {
 }
 
 /// Synchronously drain COM1's FIFO into the queue and read from the queue,
-/// all from the **reader's** own context under one [`COM1_RX_GATE`] hold.
+/// all from the **reader's** own context under one `COM1_RX_GATE` hold.
 ///
 /// Makes console input **poll-backed**: the reader pulls any byte already in
 /// the hardware FIFO directly, so it only parks when the FIFO *and* the

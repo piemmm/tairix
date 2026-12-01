@@ -50,18 +50,18 @@ log never reads as a test that failed. A measured cold run:
 
 | Stage | Cost | Shape |
 | --- | --- | --- |
-| `fmt --check` | 15 s | sequential, streams live |
-| static gates (`deps-check`, `cfg-check`, `board-check`, `event-ids`, `driver-exits`, `charter-cite`, `source-text`, `spec-review`, `ignore-check`, `static-mut-check`, `help-lint`, `devids`, `unicode`, `spirv`, `shaders`, `c-header`, `font-atlas`, `icons`, `abi-check`, `model-check`, …) | 4 s makespan | concurrent group |
 | `deny` | 1 s | sequential; reads `Cargo.lock`, compiles nothing |
-| `proptest --once` | 46 s | one iteration, logged seed |
-| `crypto-constant-time` | 14 s | `lib/crypto` re-run under release |
-| `fuzz --once` | 296 s | one iteration per harness, logged seed |
-| `loom` (the interleaving oracle over the protocols `commands/loom.rs` enrols) | 112 s | one process per crate, concurrent |
-| `docs-check` (rustdoc + mdBook + link check) | 45 s | sequential |
-| `image` gate | 1041 s | sequential |
-| `clippy` host + 2 feature-lane + 26 target passes | 551 s | sequential |
-| `test --qemu --wasm` (host matrix + doctests + the QEMU guests + the wasm32 verticals + the fixture cross-compiles) | 2636 s, its host test targets and guests built first | guests concurrent, `nproc/3` weighted budget |
-| `miri` (the UB oracle over the hand-written `unsafe` cores, the userland runtime, its C stubs and the driver host, the three paging ports, `kernel/mem`, `kernel/core`, the kernel binary's library, the MLFQ run queue, the DMA translation unit families, `lib/virtio` with the drivers that drive its rings, and the GENET frame carve) | 2677 s | one process per crate, concurrent; `lib/collections`'s, `kernel/core`'s, the kernel binary's, `lib/spirv`'s, `lib/wgsl`'s and `lib/gpu`'s libraries and `lib/wgsl`'s run tests, `kernel/mem`, `lib/abi`, `lib/rt`, the aarch64 and x86_64 ports, the DMA translation API and its RISC-V, AMD-Vi and virtio-iommu families, the virtio-gpu driver's library and GENET dealt across the host's cores, at most 64 tests a shard |
+| static gates (`deps-check`, `cfg-check`, `board-check`, `event-ids`, `driver-exits`, `charter-cite`, `source-text`, `spec-review`, `ignore-check`, `static-mut-check`, `nanos-check`, `help-lint`, `devids`, `unicode`, `spirv`, `shaders`, `c-header`, `font-atlas`, `icons`, `abi-check`, `model-check`, …) | 5 s makespan | concurrent group |
+| `fmt --check` | 17 s | sequential, streams live |
+| `crypto-constant-time` | 17 s | `lib/crypto` re-run under release |
+| `proptest --once` | 49 s | one iteration, logged seed |
+| `loom` (the interleaving oracle over the protocols `commands/loom.rs` enrols) | 133 s | one process per crate, concurrent |
+| `fuzz --once` | 304 s | one iteration per harness, logged seed |
+| `docs-check` (rustdoc for the host and each target stratum + mdBook + link check) | 427 s | sequential |
+| `clippy` host + 2 feature-lane + 26 target passes | 527 s | sequential |
+| `image` gate | 1066 s | sequential |
+| `test --qemu --wasm` (host matrix + doctests + the QEMU guests + the wasm32 verticals + the fixture cross-compiles) | 2889 s, its host test targets and guests built first | guests concurrent, `nproc/3` weighted budget |
+| `miri` (the UB oracle over the hand-written `unsafe` cores, the userland runtime, its C stubs and the driver host, the three paging ports, `kernel/mem`, `kernel/core`, the kernel binary's library, the MLFQ run queue, the DMA translation unit families, `lib/virtio` with the drivers that drive its rings, and the GENET frame carve) | 2386 s | one process per crate, concurrent; `lib/collections`'s, `kernel/core`'s, the kernel binary's, `lib/spirv`'s, `lib/wgsl`'s and `lib/gpu`'s libraries and `lib/wgsl`'s run tests, `kernel/mem`, `lib/abi`, `lib/rt`, the aarch64 and x86_64 ports, the DMA translation API and its RISC-V, AMD-Vi and virtio-iommu families, the virtio-gpu driver's library and GENET dealt across the host's cores, at most 64 tests a shard |
 
 Miri runs one interpreted thread at a time and reports a single CPU to the
 program, so libtest takes a crate's tests one after another whatever the host
@@ -152,8 +152,10 @@ The order is that table, cheapest first, and it is maintained against
 *measured* cost rather than a guess about which gate usually trips. A cheap
 stage placed behind an expensive one makes every one of its failures pay the
 expensive stage first for nothing: `deny` at one second once sat behind the
-417-second test phase. Re-measure before reordering; that is what the
-`stage:` lines are for.
+417-second test phase. Where two stages' costs overlap from run to run —
+`fmt --check` and `crypto-constant-time`, and the matrix and `miri` — the
+likelier to fail runs first, so one run's figures can read out of order there.
+Re-measure before reordering; that is what the `stage:` lines are for.
 
 The `image` gate's position is the one that looks like an exception and is
 not. It reads like terminal assembly — the thing you do once what it packages
@@ -225,7 +227,7 @@ concurrently as the one `static gates` stage:
 
 | Step | What it does |
 | --- | --- |
-| `fmt --check` | `cargo fmt --all -- --check` |
+| `deny`        | `cargo deny --all-features check` (license + advisory)      |
 | `deps-check`  | Enforces the [§17.4 modularity graph][modularity]           |
 | `cfg-check`   | Rejects target-conditional `cfg` outside the arch ports, inside a freestanding port one that omits `target_os`, and anywhere but `tools/xtask/` an attribute `cfg` naming `miri` |
 | `board-check` | Rejects a board, SoC or board part named in generic code: the Rust sources and crate READMEs under `lib/`, `kernel/`, `drivers/` and `userland/`, outside the ports, each device's own crate and the Settings application's Raspberry Pi category |
@@ -235,6 +237,7 @@ concurrently as the one `static gates` stage:
 | `spec-review` | Rejects an unreviewed AI-drafted-artefact marker that reached the tree |
 | `ignore-check` | Rejects an ignored test in any spelling — `#[ignore]`, a `cfg_attr` that ignores, a doc example fenced `ignore` — since libtest reports one as skipped under a green gate |
 | `static-mut-check` | Rejects a `static mut` declaration, state with no owner and no synchronisation: storage reached by address is a plain `static` over interior mutability (`tairix_kalloc::Arena`) |
+| `nanos-check` | Rejects, wherever they stand, a power of ten worth a billion, the `u64` twin `tairix_abi::time::NANOS_PER_SEC_U64` derived again from the `u32` `NANOS_PER_SEC`, and either name declared anew; and a billion literal, integer or float, as an operand of arithmetic, read through brackets, conversions, casts, `?` and a wrapped line, and for an integer as the whole value of a binding, an assignment or a field or an element of a one-line tuple, array or match arm. A call's argument, a comparison, a negated or bitwise operand and a table across lines are not examined. A billion refused that is no conversion, a gigahertz rate or an instant in seconds, is listed with its reason in the check's exemptions; each entry keeps one line, and one no line reads any more fails the check |
 | `charter-cite`| Rejects a comment or package description citing a charter section instead of the reason ([§2.11][cite]) |
 | `source-text` | Rejects a control byte other than tab and newline in source and documents, outside the planning and charter files |
 | `supply-chain`| Source-hash allow-list + RUSTSEC advisory SLA ([§19.3][sc]) |
@@ -250,18 +253,18 @@ concurrently as the one `static gates` stage:
 | `openmicro-roms` | Rebuilds each clean-room ROM image `OpenMicro.app` carries and compares it with its committed file in the crate's `firmware/`, refusing any other image there |
 | `riscos-sprites` | Redraws TAIRiX Bridge's file-type sprites from the icon masters and compares them with the committed `Wimp/Sprites22` |
 | `model-check` | Exhaustively model-checks the capability + IPC state machine and the hand-on of freed room, failing on any invariant counterexample |
-| `deny`        | `cargo deny --all-features check` (license + advisory)      |
-| `proptest --once` | Runs one iteration of each stateful capability model, fresh logged seed |
+| `fmt --check` | `cargo fmt --all -- --check` |
 | `crypto-constant-time` | Re-runs `lib/crypto`'s tests under release optimisation, where the optimiser can break constant time |
-| `fuzz --once` | Runs each fuzz harness once, fresh+logged seed ([§19.6][fz]) |
+| `proptest --once` | Runs one iteration of each stateful capability model, fresh logged seed |
 | `loom` | Model-checks every protocol `commands/loom.rs`'s `TARGETS` enrols over every thread interleaving, building the code only it compiles with warnings denied |
-| `docs-check`  | `cargo doc` (deny warnings) + `mdbook build` (link checked) |
-| `image`       | Builds every delivered image profile end-to-end (`debug` and `installer` for each image platform), so an image-breaking change cannot land green |
+| `fuzz --once` | Runs each fuzz harness once, fresh+logged seed ([§19.6][fz]) |
+| `docs-check`  | `cargo doc` (deny warnings) for the host and, for every freestanding Tier-1 target, each stratum the `clippy` passes select, the `lib/*` crates with their `program` features on and the kernel with the debug image's diagnostics on, and the browser target's backend, so docs only a freestanding build compiles are checked too + `mdbook build` (link checked) |
 | `clippy`      | `-D warnings` for the host **and once per Tier-1 target** (see below) |
+| `image`       | Builds every delivered image profile end-to-end (`debug` and `installer` for each image platform), so an image-breaking change cannot land green |
 | `test --qemu --wasm` | the host test targets and the QEMU guests built first, under the two-hour build budget, so a run's own budget goes on running; then `cargo test --workspace --all-targets`, then the workspace's doctests, then the packages the debug image's kernel diagnostics turn a feature on in, with those features (read from the manifests), then the QEMU matrix and the wasm32 verticals, run once ([§7][test]); each host pass starts in a randomised order, seed logged (see below), and is held to having run every test, none ignored (`commands/libtest.rs`); the device-tree tests read the pinned Raspberry Pi firmware, which the stage verifies against `tools/mkimage/firmware.lock` once, fetching what the cache lacks unless `TAIRIX_PI_FIRMWARE` names a directory, and names to every host pass; the scene tier is left to `ci-long` (see below) |
 | `miri` | Interprets every crate `commands/miri.rs`'s `TARGETS` enrols under the undefined-behaviour oracle |
 
-The tree scans (`cfg-check`, `board-check`, `charter-cite`, `source-text`, `spec-review`, `ignore-check`, `static-mut-check`)
+The tree scans (`cfg-check`, `board-check`, `charter-cite`, `source-text`, `spec-review`, `ignore-check`, `static-mut-check`, `nanos-check`)
 walk what a change can carry: `target/`, `.git` and every untracked path git
 ignores (fetched tooling, the generated book, built images) are passed over,
 and a tracked file is scanned even where an ignore pattern names it.
@@ -453,9 +456,13 @@ the kernel and the programs separately for the same reason.
 
 No pipeline step can run forever. Every external command a pipeline step
 spawns but a QEMU guest, down to a `--version` probe, is given a wall-clock
-budget; when a step overruns it, its whole process group is signalled —
-`SIGTERM`, a short grace period, then `SIGKILL` — and the step fails, naming
-itself, its budget, and any process the kill could not reap.
+budget; when a step overruns it, or exits leaving something it started holding
+its output open past it, its whole process group is signalled — `SIGTERM`,
+then `SIGKILL` once the step has exited or a short grace period has passed,
+for whatever it left — and the step fails, naming itself, its budget, and any
+process the kill could not reap. The step is not reaped until the
+group has been signalled for the last time, so its pid, which is the group's
+id, cannot be taken over by another process the kill would then reach.
 
 Killing the *group* rather than the direct child is the point: a `cargo` step
 is really the rustc, test-binary and QEMU processes it spawns, and killing only

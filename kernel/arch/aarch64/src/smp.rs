@@ -79,25 +79,16 @@
 //! gated to the freestanding aarch64 target.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 #[cfg(any(test, all(target_arch = "aarch64", target_os = "none")))]
 use tairix_arch_api::StartAnswer;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 use tairix_arch_api::StartVerdict;
-use tairix_arch_api::{CpuId, PerCpu, SmpError};
+use tairix_arch_api::{CpuId, CpuSlots, CpuSlotsError, PerCpu, SmpError, SECONDARY_STACK_BYTES};
 
 use crate::percpu_hal::PerCpuStorage;
 use tairix_sync::FnCell;
-
-/// Per-secondary-core kernel stack size, in bytes (64 KiB).
-///
-/// This is a fixed *per-stack bound* (like the kthread kernel stack), not
-/// a CPU-count capacity, so it is a constant and not subject to the
-/// "no fixed ceiling" rule — that rule governs the *number* of cores, not
-/// the size of one core's stack. The number of cores
-/// the pool covers is the caller-sized `N` of [`SecondaryStackPool`].
-pub const SECONDARY_STACK_BYTES: usize = 1 << 16;
 
 /// Pool base address published to the `smp.s` trampoline (`0` until a
 /// [`SecondaryStackPool`] is registered). Read by the trampoline by symbol
@@ -118,21 +109,10 @@ static SECONDARY_STACK_BASE: AtomicPtr<SecondaryStack> = AtomicPtr::new(core::pt
 #[used]
 static SECONDARY_STACK_STRIDE: AtomicU64 = AtomicU64::new(0);
 
-/// Number of logical CPUs the registered pool covers (`0` until a pool
-/// is registered, so an unstarted system fails closed — every id is
-/// invalid).
-static SECONDARY_STACK_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-/// Set-once guard so a second [`SecondaryStackPool::register`] is refused
-/// rather than silently re-pointing the trampoline at a different pool.
-static SECONDARY_STACKS_REGISTERED: AtomicBool = AtomicBool::new(false);
-
-/// Failure mode of [`SecondaryStackPool::register`].
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum SecondaryStackError {
-    /// A pool was already registered; the slot is set-once per boot
-    /// (no silent re-pointing of the live trampoline).
-    AlreadyRegistered,
+tairix_sync::global! {
+    /// The registered pool's slots, one per dense id, published once so a
+    /// second pool is refused rather than re-pointing the live trampoline.
+    static SLOTS: CpuSlots<SecondaryStack> = CpuSlots::new();
 }
 
 /// One secondary core's slot: its answer to the CPU that starts it, the
@@ -222,9 +202,9 @@ impl<const N: usize> SecondaryStackPool<N> {
     ///
     /// # Errors
     ///
-    /// [`SecondaryStackError::AlreadyRegistered`] on the second publish
-    /// (set-once per boot — never silently re-points the live trampoline).
-    pub fn register(&'static self) -> Result<usize, SecondaryStackError> {
+    /// What [`CpuSlots::publish`] refuses: never a second pool, which would
+    /// re-point the live trampoline.
+    pub fn register(&'static self) -> Result<usize, CpuSlotsError> {
         register_secondary_stacks(&self.stacks)
     }
 }
@@ -245,39 +225,24 @@ impl<const N: usize> SecondaryStackPool<N> {
 ///
 /// # Errors
 ///
-/// [`SecondaryStackError::AlreadyRegistered`] on the second publish
-/// (set-once per boot — never silently re-points the live trampoline).
+/// What [`CpuSlots::publish`] refuses: never a second pool, which would
+/// re-point the live trampoline.
 pub fn register_secondary_stacks(
     stacks: &'static [SecondaryStack],
-) -> Result<usize, SecondaryStackError> {
-    if SECONDARY_STACKS_REGISTERED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err(SecondaryStackError::AlreadyRegistered);
-    }
+) -> Result<usize, CpuSlotsError> {
+    let count = SLOTS.publish(stacks)?;
     SECONDARY_STACK_BASE.store(stacks.as_ptr().cast_mut(), Ordering::Release);
     SECONDARY_STACK_STRIDE.store(
         core::mem::size_of::<SecondaryStack>() as u64,
         Ordering::Release,
     );
-    SECONDARY_STACK_COUNT.store(stacks.len(), Ordering::Release);
-    Ok(stacks.len())
+    Ok(count)
 }
 
 /// `cpu`'s slot in the registered pool, or `None` for an id outside it.
 #[cfg(any(test, all(target_arch = "aarch64", target_os = "none")))]
 fn slot(cpu: CpuId) -> Option<&'static SecondaryStack> {
-    if !is_valid_cpu(cpu) {
-        return None;
-    }
-    let base = SECONDARY_STACK_BASE.load(Ordering::Acquire);
-    // SAFETY: `register_secondary_stacks` published `base`, the start of a
-    // `&'static [SecondaryStack]`, ahead of its length. `cpu` is below that
-    // length, so the slot is an element of a slice that lives as long as the
-    // kernel, and its live stack is an `UnsafeCell` a shared reference may
-    // span.
-    Some(unsafe { &*base.add(cpu as usize) })
+    SLOTS.get(cpu)
 }
 
 impl<const N: usize> Default for SecondaryStackPool<N> {
@@ -292,15 +257,7 @@ impl<const N: usize> Default for SecondaryStackPool<N> {
 /// registered (fail closed).
 #[must_use]
 pub fn is_valid_cpu(cpu: CpuId) -> bool {
-    (cpu as usize) < SECONDARY_STACK_COUNT.load(Ordering::Acquire)
-}
-
-#[cfg(test)]
-fn reset_secondary_stacks_for_tests() {
-    SECONDARY_STACKS_REGISTERED.store(false, Ordering::Release);
-    SECONDARY_STACK_COUNT.store(0, Ordering::Release);
-    SECONDARY_STACK_BASE.store(core::ptr::null_mut(), Ordering::Release);
-    SECONDARY_STACK_STRIDE.store(0, Ordering::Release);
+    SLOTS.get(cpu).is_some()
 }
 
 /// The secondary-core entry the trampoline runs, read without a lock.
@@ -516,12 +473,6 @@ impl From<StartCpuError> for SmpError {
         }
     }
 }
-
-/// How long the boot CPU waits for a started core's answer: orders of
-/// magnitude above a core's microsecond start, short enough that a dead core
-/// does not stall the boot perceptibly.
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub(crate) const START_ANSWER_BUDGET_NS: u64 = 500_000_000;
 
 /// Wake every core waiting in `wfe`.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
@@ -770,7 +721,7 @@ pub unsafe fn start_secondary(
 /// **The release is one core at a time.** The firmware `release_addr` is
 /// already per-core, but the kernel park word is *shared* — a single
 /// `sev` wakes every core parked in `_start`. So the boot CPU also
-/// publishes `target_affinity` into [`SECONDARY_KERNEL_RELEASE_TARGET`],
+/// publishes `target_affinity` into `SECONDARY_KERNEL_RELEASE_TARGET`,
 /// and the park loop only lets the core whose affinity matches proceed;
 /// the rest re-park. This is a correctness requirement, not a nicety:
 /// waking all secondaries at once would race them through the concurrent
@@ -891,9 +842,14 @@ fn spintable_trampoline_addr() -> usize {
 /// was given up on, or one started with no callback installed (the
 /// `start_secondary` guard makes that unreachable in practice), parks rather
 /// than run, fail closed.
+///
+/// # Safety
+///
+/// Called once, by `smp.s` on the core `start_secondary` started as `cpu`,
+/// on the kernel root with that core's private stack.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[no_mangle]
-extern "C" fn tairix_arch_aarch64_secondary_main(cpu: CpuId) -> ! {
+unsafe extern "C" fn tairix_arch_aarch64_secondary_main(cpu: CpuId) -> ! {
     // SAFETY: this core's first act, on its own stack with interrupts masked,
     // before any code the compiler may lower to FP/SIMD and before anything
     // that can fault, so a fault is reported rather than taken through the

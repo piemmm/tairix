@@ -163,11 +163,10 @@ add. Every fatal report therefore ends on one of the records
 the moment one lands rather than waiting out its inactivity budget.
 
 `cpu` always means the kernel's dense CPU id. A port's own report names the
-processor that way only where it holds the id — aarch64 seeds the boot
-CPU's at entry — and otherwise by its hardware identity under that
-identity's own key: `hart=` on riscv64, whose dense map lives in the
-kernel's arch handle, and `apic_id=` on x86_64 before the kernel maps LAPIC
-ids to dense ones.
+processor that way where it holds the id — aarch64 and riscv64 seed it in
+each CPU's per-CPU word at entry — and otherwise by its hardware identity
+under that identity's own key: `apic_id=` on x86_64 before the kernel maps
+LAPIC ids to dense ones.
 
 ### Why the report names the active root and re-probes
 

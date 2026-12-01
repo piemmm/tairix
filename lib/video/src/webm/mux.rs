@@ -3,6 +3,7 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::Errno;
 use tairix_fscopy::Target;
 use tairix_util::fallible;
@@ -36,12 +37,10 @@ const OPUS_RATE: u32 = 48_000;
 /// The Opus mapping's seek pre-roll: 80 ms.
 const SEEK_PRE_ROLL_NS: u64 = 80_000_000;
 
-const NS_PER_SECOND: u64 = 1_000_000_000;
-
 /// How far a held frame may fall behind the newest before it is written
 /// whatever the other track does: past a second of skew, order gives way to
 /// bounded memory.
-const INTERLEAVE_WINDOW_NS: u64 = NS_PER_SECOND;
+const INTERLEAVE_WINDOW_NS: u64 = NANOS_PER_SEC_U64;
 
 /// Most frames held back for interleaving at once.
 const MAX_HELD: usize = 512;
@@ -1148,5 +1147,5 @@ fn opus_head(opus: OpusTrack) -> [u8; 19] {
 /// mapping's `CodecDelay`.
 fn codec_delay_ns(pre_skip: u16) -> u64 {
     let rate = u64::from(OPUS_RATE);
-    (u64::from(pre_skip) * NS_PER_SECOND + rate / 2) / rate
+    (u64::from(pre_skip) * NANOS_PER_SEC_U64 + rate / 2) / rate
 }

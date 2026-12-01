@@ -36,8 +36,8 @@
 #
 # # Why the anchor carries the kernel `tp`
 #
-# `tp` (x4) is this port's per-hart anchor — `smp::current_hartid` and the
-# Arch-HAL per-CPU slice read the running hart's identity out of it — and it
+# `tp` (x4) is this port's per-hart anchor — `smp::current_cpu` and the
+# Arch-HAL per-CPU slice read the running hart's dense id out of it — and it
 # is also an ordinary *unprivileged* register U-mode code may write at will
 # (it is the RISC-V psABI thread pointer). A vector that left `tp` alone
 # would therefore hand the kernel a caller-chosen CPU identity on every

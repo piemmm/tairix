@@ -82,17 +82,17 @@ fn the_narrowest_hart_sets_how_many_tags_every_hart_gives_out() {
     let keeps = |bits: u32| (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (((1u64 << bits) - 1) << 44);
     let width = AsidWidth::new();
     assert_eq!(width.user_tags(), 0, "no hart probed");
-    width.note(keeps(16));
+    width.admit(Some(asid_bits(keeps(16))));
     assert_eq!(width.user_tags(), u16::MAX);
-    width.note(keeps(9));
+    width.admit(Some(asid_bits(keeps(9))));
     assert_eq!(width.user_tags(), 511);
-    width.note(keeps(16));
+    width.admit(Some(asid_bits(keeps(16))));
     assert_eq!(width.user_tags(), 511, "a wider hart does not widen it");
-    width.note(keeps(0));
+    width.admit(Some(asid_bits(keeps(0))));
     assert_eq!(width.user_tags(), 0, "a hart keeping none tags nothing");
     let shown = AsidWidth::new();
-    shown.note(keeps(16));
-    shown.note_unprobed();
+    shown.admit(Some(asid_bits(keeps(16))));
+    shown.admit(None);
     assert_eq!(
         shown.user_tags(),
         0,

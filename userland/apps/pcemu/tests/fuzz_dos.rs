@@ -31,15 +31,15 @@ use tairix_pcemu::folder::{DosName, Share};
 use tairix_pcemu::machine::{Machine, Template};
 use tairix_pcemu::storage::floppy::Floppy;
 use tairix_pcemu::storage::MemoryDisk;
-use tairix_pcemu::time::{Nanos, NANOS_PER_SECOND};
+use tairix_pcemu::time::{Nanos, NANOS_PER_SEC_U64};
 
 /// Fixed-iteration sweep run once by a plain `cargo test` (no budget set).
 const SMOKE_ITERATIONS: u64 = 2;
 /// Calls a run makes.
 const CALLS: usize = 120;
 /// The longest a call may take: every retry of a failing diskette read.
-const LONGEST: Nanos = 30 * NANOS_PER_SECOND;
-const SECOND: Nanos = NANOS_PER_SECOND;
+const LONGEST: Nanos = 30 * NANOS_PER_SEC_U64;
+const SECOND: Nanos = NANOS_PER_SEC_U64;
 /// Where the call stub lies in the shell's segment.
 const STUB: u16 = 0x0200;
 /// The area calls point into, and its size.

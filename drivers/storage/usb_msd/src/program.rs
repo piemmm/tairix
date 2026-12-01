@@ -10,8 +10,9 @@ use tairix_abi::blkio::{
 };
 use tairix_abi::hwtree::HW_NODE_ROOT;
 use tairix_abi::sysinfo::BlkHealthTransition;
+use tairix_abi::time::NO_TIMEOUT_NS;
 use tairix_abi::usb_urb::ENDPOINT_ADDRESS_IN;
-use tairix_abi::waitset::{WaitSetOp, WaitSourceKind, WAITSET_TIMEOUT_NONE};
+use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
 use tairix_abi::{CapabilityId, Errno, HwDeviceClass, HwMatchKey, HwNode, HwProperty, HwResource};
 use tairix_caps::CapabilitySet;
 use tairix_drv_storage_usb_msd::bot::{Bot, MsdTransport};
@@ -1123,7 +1124,7 @@ fn wait_timeout(luns: &[Lun], domain: &FaultDomain, now_ns: u64) -> u64 {
     .into_iter()
     .flatten()
     .min()
-    .unwrap_or(WAITSET_TIMEOUT_NONE)
+    .unwrap_or(NO_TIMEOUT_NS)
 }
 
 /// Run the test a unit is waiting on: START STOP UNIT when `start`, else

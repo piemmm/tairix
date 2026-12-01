@@ -1429,7 +1429,7 @@ impl<A: DocumentApp> Host<A> {
 
     /// Show `view` in window `index` in place of what it showed, its document
     /// from `handle`, or from nowhere yet — in a window of its own when the
-    /// document shown is not [`replaceable`](DocWindow::replaceable).
+    /// document shown is not replaceable (`DocWindow::replaceable`).
     pub fn show(&mut self, index: usize, view: A::View, handle: Option<Arc<Handle>>) {
         if !self.windows[index].replaceable() {
             if let Some(index) = self.open_view(view) {
@@ -1478,7 +1478,7 @@ impl<A: DocumentApp> Host<A> {
     /// nothing; one that showed a document before stays — untitled, where a
     /// new document can be made, since an empty window under the file's name
     /// would read as an empty file — and a document that is not
-    /// [`replaceable`](DocWindow::replaceable) stays as it was.
+    /// replaceable (`DocWindow::replaceable`) stays as it was.
     pub fn not_opened(&mut self, index: usize, name: &str, why: &dyn Display) {
         let headline = refusal_headline(name, "opened");
         let detail = format!("{why}");

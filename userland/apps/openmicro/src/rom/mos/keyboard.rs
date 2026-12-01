@@ -617,8 +617,9 @@ fn keyv(a: &mut Asm, model: Model) {
     a.jsr("key_down");
     match model {
         Model::ModelB => {
+            const _: () = assert!(Key::SHIFT.number() + 1 == Key::CTRL.number());
             a.sta(zp(os::SCRATCH + 1));
-            a.ldx(imm(Key::SHIFT.number()));
+            a.dex();
             a.jsr("key_down");
             a.lsr(Acc);
         }
@@ -1269,10 +1270,15 @@ fn rdch(a: &mut Asm, model: Model) {
     a.here("rdch_input");
     a.bit(zp(os::ESCAPE));
     a.bmi("rdch_escape");
-    a.jsr("interrupt_window");
     a.ldx(abs(var::INPUT_SOURCE));
     a.jsr("buffer_remove");
     a.bcc("rdch_interpret");
+    // Waited for only when the buffer is empty: a code expanding to nothing
+    // leaves the rest of the input to be read at once. C is kept.
+    a.jsr(match model {
+        Model::ModelB => "interrupt_window",
+        Model::Electron => "interrupt_pass",
+    });
     a.bcs("rdch_again");
     a.here("rdch_escape");
     a.lda(imm(ESCAPE));
@@ -1685,23 +1691,7 @@ fn editing(a: &mut Asm) {
     a.jsr("edit_begin");
     a.pla();
     a.here("edit_moving");
-    a.cmp(imm(0x8C));
-    a.bne("edit_not_left");
-    a.jsr("edit_back");
-    a.jmp("edit_moved");
-    a.here("edit_not_left");
-    a.cmp(imm(0x8D));
-    a.bne("edit_not_right");
-    a.jsr("edit_forward");
-    a.jmp("edit_moved");
-    a.here("edit_not_right");
-    a.cmp(imm(0x8E));
-    a.bne("edit_up");
-    a.jsr("edit_down");
-    a.jmp("edit_moved");
-    a.here("edit_up");
-    a.jsr("edit_up_row");
-    a.here("edit_moved");
+    a.jsr("edit_move");
     a.jsr("vdu_cursor_update");
     a.clc();
     a.rts();
@@ -1726,7 +1716,16 @@ fn editing(a: &mut Asm) {
     a.clc();
     a.rts();
 
-    // The copy cursor moves within the text window, wrapping at its edges.
+    // The copy cursor moves within the text window, wrapping at its edges:
+    // &8C left, &8D right, &8E down and &8F up.
+    a.here("edit_move");
+    a.cmp(imm(0x8C));
+    a.beq("edit_back");
+    a.cmp(imm(0x8D));
+    a.beq("edit_forward");
+    a.cmp(imm(0x8E));
+    a.beq("edit_down");
+    a.bne("edit_up_row");
     a.here("edit_back");
     a.lda(abs(vdu::CURSOR_X));
     a.cmp(abs(vdu::TEXT_LEFT));

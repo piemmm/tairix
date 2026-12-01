@@ -491,13 +491,13 @@ untouched.
 
 **riscv64 (`RiscvArch`) — done.** `RiscvArch` no longer holds
 `[T; MAX_HARTS]` arrays; it borrows two `&'static [AtomicU64]` slices — the
-dense-`CpuId` → hart-id map and the host-only IPI ledger — from a
-caller-provided `RiscvArchStorage<N>` backing, where `N` is the logical-CPU
-count the caller sizes for its machine (a single-hart vertical uses
-`RiscvArchStorage<1>`, a two-hart vertical `<2>`, a multi-hart boot path sizes
-`N` from the device-tree hart count). The storage is a `static` (the
-allocator-free pattern every QEMU vertical uses) or a leaked allocation, so the
-arch crate stays `alloc`-free and the Stage-2 paging-only bins are untouched.
+dense-`CpuId` → hart-id map and the host-only IPI ledger — sized by the
+caller for its machine. The production boot builds the handle through
+`RiscvArch::with_cpu_slices` over the hart map `cpu_topology::per_cpu_slots`
+allocates for the harts the device tree lists; a QEMU vertical that builds its
+own uses a `static RiscvArchStorage<N>` (a single-hart vertical `<1>`, a
+two-hart one `<2>`), the allocator-free pattern, so the arch crate stays
+`alloc`-free and the Stage-2 paging-only bins are untouched.
 The map encodes an unpopulated slot as the `u64::MAX` (`NO_HARTID`) sentinel —
 a real hart id is a `u32`, so it can never collide — and the constructor
 populates the map through the shared borrow with atomic stores (no `&'static
@@ -506,8 +506,7 @@ and the cross-CPU shootdown / IPI loops iterate that length, so there is no
 `MAX_HARTS` ceiling in the handle. (riscv64 no longer has a `MAX_HARTS`
 constant at all — the secondary-bring-up stack pool and per-CPU `preempt`
 statics are *also* now caller-sized; see *Per-arch secondary-bring-up bound*
-below.) The host suite and all nine riscv64 QEMU verticals (single- and
-two-hart) construct through the new backing.
+below.)
 
 **aarch64 (`Aarch64Arch`) — done.** `Aarch64Arch` no longer holds
 `[T; MAX_CPUS]` arrays; it borrows three `&'static` slices — the dense-`CpuId`
@@ -524,9 +523,11 @@ core in two device-tree passes (the pure `hetcore::class_for_capacity`) with no
 fixed-size buffer, so there is no `MAX_CPUS` ceiling in the handle. (The
 aarch64 secondary-bring-up pool and per-CPU `preempt` statics are *also* now
 caller-sized — see *Per-arch secondary-bring-up bound* below — so aarch64 no
-longer has a `MAX_CPUS` constant at all.) The production boot path supplies a
-`static Aarch64ArchStorage<1>` (the boot slice brings up the boot core only)
-and every aarch64 QEMU vertical constructs through a right-sized `static`.
+longer has a `MAX_CPUS` constant at all.) The production boot builds the
+handle through `Aarch64Arch::with_cpu_slices` over slices
+`cpu_topology::per_cpu_slots` allocates for every CPU the device tree lists,
+and a QEMU vertical that builds its own constructs through a right-sized
+`static`.
 
 **x86_64 (`X86_64Arch`) — done.** `X86_64Arch` no longer holds
 `[T; MAX_CPUS]` arrays; it borrows three `&'static` slices — the dense-`CpuId`
@@ -563,50 +564,23 @@ cannot be sized from runtime discovery at all, so closing this is a genuine
 SMP-bring-up redesign rather than a bookkeeping resize.
 
 **aarch64 — done.** The fixed `.bss` pool and the `MAX_CPUS` constant are
-gone. The secondary-stack pool is now a caller-provided
-`smp::SecondaryStackPool<N>` (`N` = the core count the caller sizes for its
-machine, a `static` for the allocator-free bins per the §24.1 watch-out); its
-`register` publishes the pool base and per-core stride to the `smp.s`
-trampoline (which now computes each started core's stack top as
-`base + (cpuid + 1) * stride` from those runtime globals rather than indexing a
-baked-in array) and the covered count to `is_valid_cpu`, ordered ahead of any
-PSCI `CPU_ON` by a `dsb sy`. Registration is set-once and an unstarted system
-fails closed — every id is invalid until a pool is registered, so a `CPU_ON`
-for an unbacked core is refused (§2.9 / §5.4.5). The per-CPU timer slots are
-likewise a caller-provided `preempt::PreemptStorage<N>`, published as
-`&'static [AtomicU64]` slices (interval + recorded `CpuId`) through a set-once
-`register`; `init_local_preempt` and the timer IRQ path index the published
-slices and fail closed (no arm, no dispatch) when none is registered or the id
-is out of range. The per-stack size (`SECONDARY_STACK_BYTES`, 64 KiB) stays a
-fixed *bound* — that is a per-stack quantity, not a CPU-count capacity, so it
-is correctly a constant (§24.4). The two-core `ipi_smp_qemu_aarch64` and
-`cross_cpu_tlb_shootdown_qemu_aarch64` verticals register a
-`SecondaryStackPool<2>`; the single-CPU `timer_preempt_qemu_aarch64` and
-`sched_drive_qemu_aarch64` verticals register a `PreemptStorage<1>`; all four
-still bring up and drive their cores on the `virt` board. Production
-`tairix-kernel` runs single-CPU and starts no secondaries, so it registers
-neither.
+gone. Each secondary core's stack is a slot of a table sized from the
+discovered cores and zeroed in place in the heap (a `static`
+`smp::SecondaryStackPool<N>` in the allocator-free bins), published once to
+the `smp.s` trampoline with its stride; before that every start is refused
+(§2.9 / §5.4.5). Each CPU's timer state is the shared
+`tairix_arch_api::wakeup::OneShot`, one per discovered CPU, published once
+(`preempt::ONE_SHOTS`); a CPU without one takes no tick. The per-stack
+size (`SECONDARY_STACK_BYTES`, 64 KiB) is a bound, not a capacity (§24.4).
 
-**riscv64 — done.** The fixed `.bss` pool (`smp.s` `.equ SECONDARY_MAX_HARTS`
-+ `.skip`) and the `smp::MAX_HARTS` constant are gone, exactly as on aarch64.
-The secondary-stack pool is a caller-provided `smp::SecondaryStackPool<N>` (a
-`static` for the allocator-free bins); its `register` publishes the pool base
-and the per-hart slice's log2 size to the `smp.s` trampoline (which computes
-each started hart's stack top as `base + (hartid + 1) << shift` from those
-runtime globals — a left shift, since the freestanding stub avoids the `M`
-multiply extension) and the covered count to `is_valid_hartid`, ordered ahead
-of any SBI `hart_start` by a `fence`. Registration is set-once and an unstarted
-system fails closed (every id invalid until a pool is registered, so a
-`hart_start` for an unbacked hart is refused, §2.9 / §5.4.5). The per-hart
-timer slots are likewise a caller-provided `preempt::PreemptStorage<N>`,
-published as `&'static [AtomicU64]` slices (interval + recorded `CpuId`) through
-a set-once `register`; `init_local_preempt` and the timer trap path index the
-published slices and fail closed when none is registered or the id is out of
-range. The per-stack size (`SECONDARY_STACK_BYTES`, 16 KiB) stays a fixed
-*bound* (§24.4). The two-hart `ipi_smp_qemu_riscv64` and
-`cross_cpu_tlb_shootdown_qemu_riscv64` verticals register a
-`SecondaryStackPool<2>`; the single-hart `timer_preempt_qemu_riscv64` registers
-a `PreemptStorage<1>`.
+**riscv64 — done.** The fixed `.bss` pool and the `smp::MAX_HARTS` constant
+are gone. Each secondary hart's stack is its own `smp::SecondaryStack`, a slot
+of a table sized from the discovered harts and zeroed in place in the heap (a
+`static` array in the allocator-free bins), published once
+(`smp::register_secondary_stacks`). The boot hart hands each hart its slot as
+SBI HSM's opaque argument, so the trampoline indexes nothing, and refuses a
+hart with no slot. Each hart's timer state is the same shared `OneShot`.
+`SECONDARY_STACK_BYTES` is 64 KiB, a bound (§24.4).
 
 **x86_64 — done.** The `percpu::MAX_CPUS` constant is gone, and the three
 per-CPU `[T; MAX_CPUS]` `static` arenas it sized are now caller-provided,
@@ -632,12 +606,14 @@ first use, each failing closed (every index out of range → `CpuIndexOutOfRange
 per-AP boot slot the BSP stamps, so the *Rust* `start_secondary` computes it —
 no assembly `.bss` reserve and no asm change.) Production `tairix-kernel` runs
 single-CPU: it registers `PerCpuStorage<1>` + `SyscallTlsStorage<1>` and no AP
-pool. The single-CPU x86_64 verticals register a `PerCpuStorage<1>` (when they
+pool. Each CPU's timer state is the same shared `OneShot` the other ports
+keep, one per CPU the boot runs, published once (`preempt::ONE_SHOTS`);
+`init_local_preempt` refuses a CPU without one. The single-CPU x86_64 verticals register a `PerCpuStorage<1>` (when they
 drive `percpu::init` directly) and size their arch handle / TLS to one slot; the
 two-CPU `cross_cpu_tlb_shootdown_qemu_x86_64` registers `PerCpuStorage<2>` +
 `ApStackPool<1>`, and `scheduler_stress_qemu` registers a
-`PerCpuStorage<MAX_CPUS>` + `ApStackPool<MAX_CPUS - 1>` sized to its own test
-capacity (the old `MAX_CPUS <= percpu::MAX_CPUS` agreement const-assert is
+`PerCpuStorage<MAX_CPUS>` + `ApStackPool<MAX_CPUS - 1>` and a `OneShot` per
+CPU, sized to its own test capacity (the old `MAX_CPUS <= percpu::MAX_CPUS` agreement const-assert is
 deleted). (wasm32 has no secondary-stack pool; its worker contexts are
 host-provided.)
 
@@ -674,10 +650,9 @@ host-provided.)
   per-arch
   **secondary-bring-up** bound is now converted on **aarch64** *and*
   **riscv64** (the `.bss`/`SECONDARY_MAX_*` pool and the `MAX_CPUS` /
-  `MAX_HARTS` constant are gone; the secondary stack is a caller-sized
-  `SecondaryStackPool<N>` published to the `smp.s` trampoline and the timer
-  slots a caller-sized `PreemptStorage<N>` — see *Per-arch secondary-bring-up
-  bound* above), preserving the §17.2 break-before-make and §4 guard-page
+  `MAX_HARTS` constant are gone; the secondary stacks are slot tables sized
+  from discovery and the timer state one shared `OneShot` per CPU — see
+  *Per-arch secondary-bring-up bound* above), preserving the §17.2 break-before-make and §4 guard-page
   invariants. The same conversion is now also done on **x86_64**: the
   `percpu::MAX_CPUS` constant is gone and the per-CPU GDT/IDT/IST arena, the
   `syscall`-entry TLS, and the AP bootstrap-stack pool are caller-provided

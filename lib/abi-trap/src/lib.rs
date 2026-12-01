@@ -32,9 +32,10 @@
 //! rather than a target-architecture predicate, so the instruction-set choice
 //! stays out of the source tree the `cfg-check` guards. `wasm32` has no
 //! trap instruction and is out of scope (`plans/CCOMPAT.md` §1). On the host
-//! there is no kernel: [`raw_syscall`] fails closed with [`HOST_NO_TRAP`],
+//! there is no kernel: [`raw_syscall`] fails closed with `HOST_NO_TRAP`,
 //! optionally routed through the `seam` test scaffolding (the `host-seam`
-//! feature).
+//! feature), but for the [`futex`] calls, which a host whose threads can
+//! block serves from a wait table of its own.
 //!
 //! # Calling convention
 //!
@@ -51,13 +52,15 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_docs)]
 
-// The host trap seam is test scaffolding that needs thread-local storage, and
-// thus `std`. It is compiled only on the host path (never a native target) and
-// only under the `host-seam` feature, which is reached solely through a
-// `dev-dependencies` edge — so a shipping build is unaffected and stays
-// `no_std`.
-#[cfg(all(not(abi_trap_native), feature = "host-seam"))]
+// The host trap seam needs thread-local storage and the host futex the host's
+// own blocking, both `std`; neither is compiled for a native target, so a
+// shipping build stays `no_std`.
+#[cfg(any(abi_trap_host_futex, all(not(abi_trap_native), feature = "host-seam")))]
 extern crate std;
+
+pub mod futex;
+#[cfg(abi_trap_host_futex)]
+mod host_futex;
 
 use tairix_abi::SYSCALL_MAX_ARGS;
 
@@ -186,6 +189,12 @@ pub unsafe fn raw_syscall(number: u64, args: [u64; SYSCALL_MAX_ARGS]) -> u64 {
 // the trap instruction itself is exercised only under QEMU
 // (`kernel/arch/*/src/syscall_entry.rs`).
 
+/// The register the kernel answers a refusal of `errno` with: `-errno`.
+#[cfg(any(abi_trap_host_futex, all(not(abi_trap_native), feature = "host-seam")))]
+fn refusal(errno: tairix_abi::Errno) -> u64 {
+    u64::from_ne_bytes(errno.to_syscall().to_ne_bytes())
+}
+
 /// Sentinel returned by [`raw_syscall`] on the host when no trap seam is
 /// installed. There is no kernel to service the call, so the primitive fails
 /// closed with an all-ones value rather than fabricating a plausible result. Production builds never reach this path: the trap
@@ -294,7 +303,7 @@ pub mod seam {
     /// The register the kernel answers a refusal of `errno` with: `-errno`.
     #[must_use]
     pub fn refusal(errno: Errno) -> u64 {
-        u64::from_ne_bytes((errno.to_syscall()).to_ne_bytes())
+        crate::refusal(errno)
     }
 
     /// Called by `raw_syscall` on the host. Records the call and returns the

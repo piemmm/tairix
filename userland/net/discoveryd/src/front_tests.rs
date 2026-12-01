@@ -34,6 +34,7 @@ use tairix_abi::net::{
 use tairix_abi::net_ipc::{NetAddrFamily, IF_NAME_LEN};
 use tairix_abi::reply::decode_status_reply;
 use tairix_abi::time::NANOS_PER_MILLI as MS;
+use tairix_abi::time::NANOS_PER_SEC_U64 as SEC;
 use tairix_abi::{
     AppIdentity, CapabilityId, CapabilitySummary, Errno, Origin, ProcId, PublisherId, TrustDomain,
 };
@@ -54,7 +55,6 @@ use tairix_sandbox::session::{
 };
 use tairix_sandbox::supervise::SessionLauncher;
 
-const SEC: u64 = 1_000 * MS;
 const V4: u32 = 1;
 const V6: u32 = 2;
 const WSD_V4: u32 = 3;

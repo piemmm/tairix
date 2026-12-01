@@ -2517,8 +2517,8 @@ two users — or the same user twice — can be logged in concurrently.
        - `unlock_service` (top-level module, host-tested on the CI host): the
          **arch-neutral, device-independent core every port shares** (§2.2 /
          §17.2 — it names no architecture). It holds the post-MMU boot stash
-         `record_boot`/`take_boot` (`RootBlockBinding` + the firmware DTB
-         pointer + the discovered `&[HwNode]`, filled by
+         `record_boot`/`take_boot` (`RootBlockBinding` + the device tree the
+         boot read + the discovered `&[HwNode]`, filled by
          `boot::audit_root_storage_binding`), the **console-0 ownership gate**
          (`Console0Gate`/`CONSOLE0_GATE`/`GatedConsoleRead`) that resolves the
          two-readers-of-one-queue concurrency note (item 5: the primary

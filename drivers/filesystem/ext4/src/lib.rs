@@ -41,7 +41,7 @@ use tairix_abi::driver::filesystem::{
 use tairix_abi::fs::{
     is_component, SeekRegion, StampChange, TimesChange, TimesKept, FS_SYMLINK_MAX,
 };
-use tairix_abi::time::Time64;
+use tairix_abi::time::{Time64, NANOS_PER_SEC, NANOS_PER_SEC_U64};
 use tairix_abi::{CapabilityId, DriverError, DriverHandle, DriverHost};
 use tairix_collections::RadixTree;
 use tairix_reclaim::{CacheBudget, PinnedAccounting, PressureGauge};
@@ -250,12 +250,12 @@ fn encode_inode_time(time: Time64, extended: bool) -> Option<(u32, u32)> {
 const EXTENDED_STAMPS: StampField = StampField::new(
     Time64::from_secs(-(1 << 31)),
     1,
-    0..(1 << 34) * 1_000_000_000,
+    0..(1 << 34) * NANOS_PER_SEC as u128,
 );
 
 /// What a classic seconds field holds alone: the second, 1901 to 2038.
 const CLASSIC_STAMPS: StampField =
-    StampField::new(Time64::from_secs(-(1 << 31)), 1_000_000_000, 0..1 << 32);
+    StampField::new(Time64::from_secs(-(1 << 31)), NANOS_PER_SEC_U64, 0..1 << 32);
 
 /// What `stamp` holds in record `raw`.
 fn stamp_field(raw: &[u8], stamp: Stamp) -> &'static StampField {

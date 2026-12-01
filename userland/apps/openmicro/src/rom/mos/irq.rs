@@ -55,29 +55,49 @@ pub fn emit(a: &mut Asm, model: Model) {
     }
     tick(a, model);
     vsync(a, model);
-    window(a);
+    window(a, "interrupt_window", true);
+    if model == Model::Electron {
+        window(a, "interrupt_pass", false);
+    }
     match model {
         Model::ModelB => hardware(a),
         Model::Electron => electron_hardware(a),
     }
 }
 
-/// `interrupt_window`: take any interrupt waiting, for an OS call waiting on
-/// one. An interrupt routine's own OS calls overwrite the interrupted A and
-/// the call registers, which this call may be relying on, as an interrupt
-/// routine making it is; they are kept, and so are the registers and flags.
-fn window(a: &mut Asm) {
+/// `interrupt_window`: wait for the next interrupt, for an OS call waiting on
+/// one, interrupts let in the whole while, so one is taken as soon as it is
+/// raised; `interrupt_pass`, the Electron's, lets in any interrupt waiting
+/// and returns, for the OSRDCH wait whose every pass draws noise. An
+/// interrupt routine's own OS calls overwrite the interrupted A and the call
+/// registers, which this call may be relying on, as an interrupt routine
+/// making it is; they are kept, and so are the registers and flags.
+fn window(a: &mut Asm, label: &'static str, until_taken: bool) {
     const KEPT: [u16; 4] = [os::IRQ_A, os::CALL_A, os::CALL_X, os::CALL_Y];
-    a.here("interrupt_window");
+    // Held in A while waiting: the IRQ entry stores A at IRQ_A, so the value
+    // appearing there says an interrupt has been taken.
+    const WAITING: u8 = 0xFF;
+    a.here(label);
     a.php();
     a.pha();
     for at in KEPT {
         a.lda(zp(at));
         a.pha();
     }
-    a.cli();
-    // An interrupt is taken only after the instruction after CLI.
-    a.nop();
+    if until_taken {
+        // Set before interrupts are let in, so none taken is missed.
+        a.lda(imm(!WAITING));
+        a.sta(zp(os::IRQ_A));
+        a.lda(imm(WAITING));
+        a.cli();
+        let wait = a.here_local();
+        a.cmp(zp(os::IRQ_A));
+        a.bne(wait);
+    } else {
+        a.cli();
+        // An interrupt is taken only after the instruction after CLI.
+        a.nop();
+    }
     a.sei();
     for at in KEPT.into_iter().rev() {
         a.pla();

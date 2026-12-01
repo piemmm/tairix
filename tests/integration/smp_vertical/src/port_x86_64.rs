@@ -77,11 +77,11 @@ pub unsafe fn join(cpu: CpuId) -> Result<(), Refusal> {
 }
 
 /// Every enabled processor the MADT names, by APIC id, and how many.
-fn processors(boot_info: u64) -> Result<([u32; MOST_CPUS], usize), Refusal> {
-    // SAFETY: `boot_info` is the pointer the boot trampoline handed
+fn processors(boot: Boot) -> Result<([u32; MOST_CPUS], usize), Refusal> {
+    // SAFETY: a `Boot` holds the address the boot trampoline handed
     // `kernel_main`, and nothing writes the blob or the tables it leads to;
     // each is read through the direct map, which refuses a span it lacks.
-    let data = unsafe { BootData::load(boot_info) }.map_err(|_| Refusal::Board)?;
+    let data = unsafe { BootData::load(boot.boot_info()) }.map_err(|_| Refusal::Board)?;
     // SAFETY: as above.
     let rsdp = unsafe { data.validated_rsdp() }.ok_or(Refusal::Board)?;
     // SAFETY: the boot-time ACPI tables are never modified.
@@ -117,7 +117,7 @@ pub fn board(boot: Boot) -> Result<Board<X86_64Arch>, Refusal> {
         tlb_shootdown::init_local_tlb_shootdown(0).map_err(|_| Refusal::Join)?;
     }
     tairix_sync::spinwait::install_service(tlb_shootdown::serve_pending);
-    let (ids, count) = processors(boot.boot_info)?;
+    let (ids, count) = processors(boot)?;
     let ids = ids.get(..count).ok_or(Refusal::Topology)?;
     // xAPIC's eight bits cannot start a CPU past them: the boot CPU takes
     // x2APIC mode first and each AP follows; one firmware left in it stays.

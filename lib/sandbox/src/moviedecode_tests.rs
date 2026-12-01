@@ -33,6 +33,7 @@ use crate::session::{FrameOut, SessionError, SessionService, SessionStep, Share}
 use crate::supervise::{send_waiting, Sent, SupervisedSession};
 use crate::testing::NullSink;
 use crate::wire::Writer;
+use tairix_abi::time::NANOS_PER_MILLI as MS;
 
 const SEED: HashSeed = HashSeed::from_words(0x0123_4567, 0x89ab_cdef);
 
@@ -49,8 +50,6 @@ fn a_recording_is_known_by_its_signature() {
 
 /// A ceiling no recording here comes near.
 const ROOMY: u64 = 1 << 30;
-
-const MS: u64 = 1_000_000;
 
 /// A ring whose slots hold the recordings' pictures at their own size.
 fn screen() -> RingLayout {

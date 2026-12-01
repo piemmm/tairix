@@ -38,7 +38,7 @@ mod program {
     use tairix_abi::net_ipc::NetAddrFamily;
     use tairix_abi::notice::NoticeTopic;
     use tairix_abi::waitset::WaitSourceKind;
-    use tairix_abi::{Errno, InputMode, TerminalSize};
+    use tairix_abi::{Errno, InputMode, TerminalSize, NANOS_PER_SEC_U64};
     use tairix_help::BundleHelp;
     use tairix_net::IpAddr;
     use tairix_rt::io::{write_stderr_line, Stderr, Stdout};
@@ -66,7 +66,7 @@ mod program {
     /// How long `connect` waits for an interface to come up at boot, when the
     /// NIC driver may not be bound to the stack yet and it answers
     /// `NetworkUnreachable`.
-    const CONNECT_PATIENCE_NANOS: u64 = 5 * NANOS_PER_SEC;
+    const CONNECT_PATIENCE_NANOS: u64 = 5 * NANOS_PER_SEC_U64;
 
     /// Bytes offered per `stream_send` call, so one marshalled request stays
     /// modest however much the operator pasted.
@@ -75,10 +75,7 @@ mod program {
     /// How long the handshake may take before it is declared dead: generous
     /// for an emulated link, bounded so a wedged stack fails loud with a
     /// reason instead of hanging the terminal.
-    const HANDSHAKE_TIMEOUT_NANOS: u64 = 60 * NANOS_PER_SEC;
-
-    /// Nanoseconds in a second.
-    const NANOS_PER_SEC: u64 = tairix_abi::time::NANOS_PER_SEC as u64;
+    const HANDSHAKE_TIMEOUT_NANOS: u64 = 60 * NANOS_PER_SEC_U64;
 
     /// The conventional fallback grid for a console whose true size the kernel
     /// cannot attest — the terminal-library policy, applied here rather than

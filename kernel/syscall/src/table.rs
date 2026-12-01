@@ -2703,8 +2703,9 @@ pub trait SyscallHandlers {
     /// member's caller-chosen token to `token_out` (`plans/USB.md`).
     ///
     /// `set` is the wait-set handle; `timeout_ns` is a relative timeout
-    /// ([`u64::MAX`] = no timeout); `token_out` is the non-null user pointer the
-    /// token is written to. The implementation owner-checks the set, parks the
+    /// ([`NO_TIMEOUT_NS`](tairix_abi::NO_TIMEOUT_NS) for none); `token_out` is
+    /// the non-null user pointer the token is written to. The implementation
+    /// owner-checks the set, parks the
     /// caller off the run queue between readiness checks (woken by an IPC post
     /// to a member endpoint, a member IRQ firing, or the timeout — never a busy
     /// spin), re-checks each member against the caller as it scans, and on a
@@ -3090,7 +3091,7 @@ pub trait SyscallHandlers {
     /// exclusive one write access.
     ///
     /// `timeout_ns` bounds a blocking request
-    /// ([`LOCK_WAIT_FOREVER`](tairix_abi::LOCK_WAIT_FOREVER) to wait
+    /// ([`NO_TIMEOUT_NS`](tairix_abi::NO_TIMEOUT_NS) to wait
     /// indefinitely) and is ignored by a
     /// [`LockFlags::NONBLOCK`](tairix_abi::LockFlags::NONBLOCK) one.
     ///
@@ -3823,7 +3824,7 @@ pub trait SyscallHandlers {
     /// Returns `Ok(0)` when woken, [`Errno::WouldBlock`] when the word already
     /// holds something else (the caller re-tests and retries — this is the race
     /// closing, not a failure), [`Errno::TimedOut`] when the relative
-    /// `timeout_ns` elapses ([`u64::MAX`] means no timeout), and
+    /// `timeout_ns` elapses ([`NO_TIMEOUT_NS`](tairix_abi::NO_TIMEOUT_NS) for none), and
     /// [`Errno::Interrupted`] when the thread is being terminated.
     ///
     /// The default implementation fails closed with [`Errno::NotImplemented`].
@@ -4411,12 +4412,12 @@ impl<'a, H: SyscallHandlers + ?Sized, S: Sink + ?Sized> Dispatcher<'a, H, S> {
             }
             SyscallNumber::HW_TREE_WAIT => {
                 // args[0] is the last observed generation, args[1] the
-                // timeout in nanoseconds (`u64::MAX` for unbounded).
+                // timeout in nanoseconds (`NO_TIMEOUT_NS` for none).
                 self.handlers.hw_tree_wait(caller, args.0[0], args.0[1])
             }
             SyscallNumber::USERS_DB_WAIT => {
-                // args[0] is the timeout in nanoseconds (`u64::MAX` for an
-                // effectively unbounded wait).
+                // args[0] is the timeout in nanoseconds (`NO_TIMEOUT_NS` for
+                // none).
                 self.handlers.users_db_wait(caller, args.0[0])
             }
             SyscallNumber::CPUFREQ_BIND => {
@@ -4510,7 +4511,7 @@ impl<'a, H: SyscallHandlers + ?Sized, S: Sink + ?Sized> Dispatcher<'a, H, S> {
                 // args[0] is the endpoint id; args[1] is a non-null request
                 // `UserPtr` (dispatcher-checked); args[2] the request length;
                 // args[3] a non-null ticket-out `UserPtr`; args[4] the
-                // relative deadline in nanoseconds (`u64::MAX` = none).
+                // relative deadline in nanoseconds (`NO_TIMEOUT_NS` for none).
                 let request_len = decode_len(args.0[2])?;
                 self.handlers.call_post(
                     caller,
@@ -4640,7 +4641,7 @@ impl<'a, H: SyscallHandlers + ?Sized, S: Sink + ?Sized> Dispatcher<'a, H, S> {
             }
             SyscallNumber::WAITSET_WAIT => {
                 // args[0] is the wait-set handle; args[1] is the relative
-                // timeout (`u64::MAX` = no timeout); args[2] is the non-null
+                // timeout (`NO_TIMEOUT_NS` for none); args[2] is the non-null
                 // `token_out` `UserPtr` (dispatcher-checked).
                 self.handlers
                     .waitset_wait(caller, args.0[0], args.0[1], args.0[2])
@@ -8576,7 +8577,7 @@ mod tests {
 
         let mut args = RawArgs::ZERO;
         args.0[0] = 0xCAFE_F00D_DEAD_BEEF; // handle
-        args.0[1] = 1_000_000_000; // timeout_ns
+        args.0[1] = tairix_abi::time::NANOS_PER_SEC_U64; // timeout_ns
         assert!(d
             .dispatch(&ctx, u64::from(SyscallNumber::IRQ_WAIT.as_u16()), args)
             .is_ok());

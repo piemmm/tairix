@@ -506,6 +506,11 @@ impl<M: GicMmio> Gicv2<M> {
         self.mmio.gicc_write(GICC_CTLR, 1);
     }
 
+    /// Signal this CPU nothing: a priority mask no interrupt passes.
+    pub fn mask_cpu_interface(&self) {
+        self.mmio.gicc_write(GICC_PMR, 0);
+    }
+
     /// This CPU's interface mask, read from its banked `GICD_ITARGETSR0`.
     /// A uniprocessor GIC reads zero there and targets its one interface
     /// whatever a target list says.
@@ -1255,6 +1260,25 @@ impl GicOps for ActiveGic {
         match version() {
             GicVersion::V2 => v2().end_of_interrupt(token),
             GicVersion::V3 => v3().end_of_interrupt(token),
+        }
+    }
+}
+
+/// Mask every interrupt at the calling CPU's interface, so none wakes its
+/// `wfi`, which wakes for an interrupt the interface signals whatever
+/// `PSTATE` masks. An interface not yet brought up signals none, and a
+/// GICv3 one cannot be reached until it is, so it is left alone.
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub fn silence_local_cpu_interface() {
+    if topology().is_err() {
+        return;
+    }
+    match version() {
+        GicVersion::V2 => v2().mask_cpu_interface(),
+        GicVersion::V3 => {
+            if local_redistributor().is_some() {
+                v3().mask_cpu_interface();
+            }
         }
     }
 }

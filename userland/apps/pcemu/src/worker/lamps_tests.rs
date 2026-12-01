@@ -1,6 +1,6 @@
 use super::*;
 
-const MS: Nanos = NANOS_PER_MILLISECOND;
+const MS: Nanos = NANOS_PER_MILLI;
 
 fn fixed(bits: u8) -> Lights {
     Lights {

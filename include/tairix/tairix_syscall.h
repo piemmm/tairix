@@ -202,6 +202,10 @@ extern "C" {
 #define TAIRIX_SYS_MMIO_UNMAP 175u
 #define TAIRIX_SYS_CALL_DESTROY 176u
 
+/* The timeout_ns, or call_post() deadline_ns, that never elapses: the wait
+* lasts until it is answered. */
+#define TAIRIX_NO_TIMEOUT_NS ((uint64_t)0xffffffffffffffffull)
+
 /* wait() flag bits (uint32_t). Every undefined bit is reserved and must be zero;
 * with the NONBLOCK bit set, wait() polls and returns TAIRIX_E_WOULD_BLOCK when a
 * matching child has nothing to report; with the STOPPED bit set, wait() also
@@ -659,9 +663,6 @@ typedef struct tairix_image_attach_reply {
 * written. Anything but a directory fails with TAIRIX_E_OUT_OF_RANGE. */
 #define TAIRIX_GRANT_SUBTREE ((uint64_t)0x2ull)
 
-/* call_post() deadline_ns that never passes: the request is answered only
-* by its server or by the endpoint's end. */
-#define TAIRIX_CALL_DEADLINE_NONE ((uint64_t)0xffffffffffffffffull)
 /* call_reap() ticket that names no call: reaping it takes nothing and
 * answers whether the endpoint can still answer (-BrokenPipe once gone). */
 #define TAIRIX_CALL_TICKET_NONE ((uint64_t)0xffffffffffffffffull)
@@ -685,9 +686,8 @@ typedef struct tairix_image_attach_reply {
 #define TAIRIX_LOCK_FLAG_NONBLOCK 0x1u
 /* A `len` of TAIRIX_LOCK_LEN_TO_END runs from `start` to the end of the
 * address space, so a lock over a growing file needs no relocking. A
-* `timeout_ns` of TAIRIX_LOCK_WAIT_FOREVER waits indefinitely. */
+* `timeout_ns` of TAIRIX_NO_TIMEOUT_NS waits indefinitely. */
 #define TAIRIX_LOCK_LEN_TO_END 0ull
-#define TAIRIX_LOCK_WAIT_FOREVER 18446744073709551615ull
 /* The record fs_lock_query() writes: the first lock that would block the
 * request. Writing 0 bytes is the answer "the request would be granted", not
 * an error. `pid` is the process whose request established the record. The
@@ -771,9 +771,7 @@ typedef struct tairix_lock_conflict {
 #define TAIRIX_WAIT_SOURCE_FOREGROUND 14u
 #define TAIRIX_WAIT_SOURCE_HARDWARE_TREE 15u
 #define TAIRIX_WAIT_SOURCE_CONSOLE_DAMAGE 16u
-/* waitset_wait() timeout_ns that parks until a member is ready, and the
-* child-member id that observes any child. */
-#define TAIRIX_WAITSET_TIMEOUT_NONE ((uint64_t)0xffffffffffffffffull)
+/* waitset_wait() child-member id that observes any child. */
 #define TAIRIX_WAITSET_CHILD_ANY ((uint64_t)0xffffffffffffffffull)
 
 /* System notice topics (the `topic` argument of notice_read() and

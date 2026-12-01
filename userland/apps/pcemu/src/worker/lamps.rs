@@ -3,11 +3,11 @@
 //! and told only when what they show changes.
 
 use crate::board::Lights;
-use crate::time::{Nanos, NANOS_PER_MILLISECOND};
+use crate::time::{Nanos, NANOS_PER_MILLI};
 
 /// How long a lamp stays lit after its drive stops working: long enough to
 /// be seen.
-pub const HOLD: Nanos = 60 * NANOS_PER_MILLISECOND;
+pub const HOLD: Nanos = 60 * NANOS_PER_MILLI;
 
 /// Diskette drives a board has, then fixed disks.
 const FLOPPIES: usize = 4;

@@ -19,7 +19,7 @@ use crate::ports::serial::{Model, Plug};
 use crate::snapshot::{check, In, Out, State, Torn};
 use crate::storage::fdc::{DriveKind, Interface};
 use crate::storage::hdc::Recording;
-use crate::time::{CpuClock, Nanos, NANOS_PER_SECOND};
+use crate::time::{CpuClock, Nanos, NANOS_PER_SEC_U64};
 use crate::video::monitor::Monitor;
 use crate::video::Adapter;
 
@@ -33,7 +33,7 @@ const SNAPSHOT_VERSION: u16 = 2;
 pub const MAX_FINGERPRINT: usize = 1024;
 
 /// The longest a machine a snapshot is taken of can have run: a century.
-const MAX_AGE: Nanos = 100 * 365 * 86_400 * NANOS_PER_SECOND;
+const MAX_AGE: Nanos = 100 * 365 * 86_400 * NANOS_PER_SEC_U64;
 
 /// The audio stream rate a template's machine renders for; the front-end
 /// sets its own device's.
@@ -387,7 +387,7 @@ impl Machine {
         // keeps them within a slice of each other, and both are of a machine
         // run for less than a lifetime.
         let (cpu, devices) = (self.now(), self.board.devices_now());
-        check(cpu.abs_diff(devices) <= NANOS_PER_SECOND && devices < MAX_AGE)
+        check(cpu.abs_diff(devices) <= NANOS_PER_SEC_U64 && devices < MAX_AGE)
     }
 
     /// Runs the CPU at `rate` from now on, as the turbo switch does. The

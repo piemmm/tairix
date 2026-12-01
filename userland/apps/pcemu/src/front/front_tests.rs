@@ -16,7 +16,7 @@ use crate::link::{FixedDisk, Installed, Setup, QUEUE_MOST, RELEASES_KEPT, WORKER
 use crate::machine::Template;
 use crate::storage::hdc::Recording;
 use crate::storage::BlockDevice;
-use crate::time::{Nanos, NANOS_PER_SECOND as SECOND};
+use crate::time::{Nanos, NANOS_PER_SEC_U64 as SECOND};
 use crate::video::ShownText;
 use crate::worker::port::End;
 use crate::worker::testing::{memory, TestMemory, DISCARD};

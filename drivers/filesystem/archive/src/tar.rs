@@ -16,7 +16,7 @@ use core::ops::Range;
 
 use tairix_abi::driver::filesystem::{NameMatching, NodeTimes, WriteRefusal};
 use tairix_abi::fs::FS_SYMLINK_MAX;
-use tairix_abi::time::Time64;
+use tairix_abi::time::{Time64, NANOS_PER_SEC};
 use tairix_abi::volume::{ArchiveName, FormatName, ARCHIVE_REGION};
 use tairix_abi::DriverError;
 use tairix_fsmeta::preset::acorn;
@@ -324,7 +324,7 @@ fn pax_time(value: &[u8]) -> Result<Time64, DriverError> {
     // A fraction of a negative time counts back from its whole seconds.
     if negative && nanos > 0 {
         let secs = secs.checked_sub(1).ok_or(DriverError::BadMagic)?;
-        return Time64::new(secs, 1_000_000_000 - nanos).map_err(|_| DriverError::BadMagic);
+        return Time64::new(secs, NANOS_PER_SEC - nanos).map_err(|_| DriverError::BadMagic);
     }
     Time64::new(secs, nanos).map_err(|_| DriverError::BadMagic)
 }

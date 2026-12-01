@@ -733,9 +733,9 @@ mod tests {
             "an elapsed timeout is due at once"
         );
         assert_eq!(
-            crate::waitq::deadline_for(1_000, u64::MAX),
+            crate::waitq::deadline_for(1_000, tairix_abi::NO_TIMEOUT_NS),
             NO_DEADLINE,
-            "the ABI's u64::MAX means explicit wake only"
+            "no timeout means explicit wake only"
         );
         // A span that saturates must still name a real deadline: rounding up to
         // the sentinel would turn a timed wait into an indefinite one.

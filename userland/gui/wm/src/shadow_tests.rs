@@ -177,12 +177,18 @@ fn a_shadow_eases_to_its_new_level_and_then_asks_for_nothing() {
 
     // Turned back part-way, it rises from where it is drawn.
     lift.aim(Elevation::LIFTED, false);
-    lift.step(1_000_000_000, 120);
+    lift.step(tairix_abi::time::NANOS_PER_SEC_U64, 120);
     let from = lift.drawn().0;
-    lift.step(1_000_000_000 + 60 * 1_000_000, 120);
+    lift.step(
+        tairix_abi::time::NANOS_PER_SEC_U64 + 60 * tairix_abi::time::NANOS_PER_MILLI,
+        120,
+    );
     let midway = lift.drawn().0;
     lift.aim(Elevation::RESTING, false);
-    lift.step(1_000_000_000 + 61 * 1_000_000, 120);
+    lift.step(
+        tairix_abi::time::NANOS_PER_SEC_U64 + 61 * tairix_abi::time::NANOS_PER_MILLI,
+        120,
+    );
     assert!(lift.drawn().0 <= midway && lift.drawn().0 > from);
 }
 

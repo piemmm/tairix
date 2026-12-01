@@ -222,6 +222,7 @@ pub fn build(model: Model) -> Result<Image, AsmError> {
         adc::emit(&mut a);
     }
     cfs::emit(&mut a, model);
+    reset::emit_twin(&mut a, model);
     if model == Model::ModelB {
         keyboard::emit_keyv(&mut a, model);
     }

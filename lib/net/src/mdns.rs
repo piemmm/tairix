@@ -193,7 +193,7 @@ pub const TTL_HELD_MAX_SECS: u32 = TTL_OTHER_SECS;
 
 /// The most often a responder multicasts any one record (RFC 6762 §6), in
 /// nanoseconds.
-pub const PER_RECORD_INTERVAL_NS: u64 = tairix_abi::time::NANOS_PER_SEC as u64;
+pub const PER_RECORD_INTERVAL_NS: u64 = tairix_abi::time::NANOS_PER_SEC_U64;
 
 /// The `IN` class value (RFC 1035 §3.2.4), the only class mDNS uses.
 pub(crate) const CLASS_IN: u16 = 1;

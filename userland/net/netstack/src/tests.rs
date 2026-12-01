@@ -7081,10 +7081,6 @@ fn a_released_member_holds_exactly_the_groups_sockets_hold_when_it_leaves() {
     );
 }
 
-fn nanos(at: Duration64) -> i128 {
-    i128::from(at.secs()) * 1_000_000_000 + i128::from(at.subsec_nanos())
-}
-
 #[test]
 fn an_enrolled_members_own_engine_never_holds_the_park_deadline() {
     // Joined while plain, so each member's engine owes a repeat report when
@@ -7111,7 +7107,7 @@ fn an_enrolled_members_own_engine_never_holds_the_park_deadline() {
         stack.advance_bonds(due);
         let next = stack.next_deadline();
         assert!(
-            next.is_none_or(|next| nanos(next) > nanos(due)),
+            next.is_none_or(|next| next > due),
             "{next:?} is still due after the table was serviced at {due:?}"
         );
     }

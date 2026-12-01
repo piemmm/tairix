@@ -15,7 +15,7 @@
 //! never the *meaning* of a state (spec §6, §14, §15).
 
 use tairix_abi::driver::display::RefreshRate;
-use tairix_abi::time::NANOS_PER_MILLI;
+use tairix_abi::time::{NANOS_PER_MILLI, NANOS_PER_SEC};
 
 /// One animated interaction, keyed to a spec §9 timing target.
 ///
@@ -663,5 +663,5 @@ pub const fn work_slice_ns(refresh: RefreshRate) -> u64 {
     reason = "a monotonic span; microsecond precision is ample for motion"
 )]
 pub fn seconds(whole: u64) -> f64 {
-    whole as f64 / 1e9
+    whole as f64 / f64::from(NANOS_PER_SEC)
 }

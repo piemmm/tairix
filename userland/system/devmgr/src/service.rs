@@ -1774,7 +1774,7 @@ mod tests {
         }
 
         fn wait_for_change(&mut self, timeout_ns: u64) -> Result<Woken, Errno> {
-            if timeout_ns == u64::MAX {
+            if timeout_ns == tairix_abi::NO_TIMEOUT_NS {
                 return Err(Errno::WouldBlock);
             }
             Err(Errno::TimedOut)

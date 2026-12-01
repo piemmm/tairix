@@ -14,6 +14,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::Errno;
 use tairix_geometry::{Rect, Region};
 use tairix_raster::Surface;
@@ -78,7 +79,7 @@ impl Slideshow {
             next: 0,
             shuffled,
             rng: NonCryptoRng::seed_from_u64(setup.seed),
-            interval_ns: interval_s * 1_000_000_000,
+            interval_ns: interval_s * NANOS_PER_SEC_U64,
             due_ns: start.now_ns,
             wanted: None,
             arrived: false,

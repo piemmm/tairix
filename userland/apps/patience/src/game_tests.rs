@@ -135,11 +135,11 @@ fn the_clock_runs_from_the_first_move_and_wakes_on_each_second() {
     let wake = game
         .deadline_ns(rested)
         .expect("the clock owes its next second");
-    assert!(wake <= now + SECOND_NS);
-    assert_eq!(game.secs(now + 3 * SECOND_NS + 1), 3);
-    game.set_visible(false, now + 3 * SECOND_NS);
+    assert!(wake <= now + NANOS_PER_SEC_U64);
+    assert_eq!(game.secs(now + 3 * NANOS_PER_SEC_U64 + 1), 3);
+    game.set_visible(false, now + 3 * NANOS_PER_SEC_U64);
     assert_eq!(
-        game.secs(now + 90 * SECOND_NS),
+        game.secs(now + 90 * NANOS_PER_SEC_U64),
         3,
         "a hidden game's clock stands"
     );
@@ -147,8 +147,8 @@ fn the_clock_runs_from_the_first_move_and_wakes_on_each_second() {
         game.store_job().is_some_and(|job| job.saved.is_some()),
         "and the game is kept"
     );
-    game.set_visible(true, now + 90 * SECOND_NS);
-    assert_eq!(game.secs(now + 92 * SECOND_NS), 5);
+    game.set_visible(true, now + 90 * NANOS_PER_SEC_U64);
+    assert_eq!(game.secs(now + 92 * NANOS_PER_SEC_U64), 5);
 }
 
 #[test]
@@ -158,7 +158,13 @@ fn dealing_again_concedes_a_started_game_but_not_an_unstarted_one() {
     assert_eq!(game.stats().record(KLONDIKE).played, 0);
     let action = a_move(game.table().expect("a table"));
     assert!(game.act(action, Pace::Slide, &[], 0, &mut Region::new()));
-    game.new_game(KLONDIKE, None, SECOND_NS, &mut rng(), &mut Region::new());
+    game.new_game(
+        KLONDIKE,
+        None,
+        NANOS_PER_SEC_U64,
+        &mut rng(),
+        &mut Region::new(),
+    );
     let record = game.stats().record(KLONDIKE);
     assert_eq!((record.played, record.won, record.streak), (1, 0, -1));
 }
@@ -364,9 +370,9 @@ fn a_resumed_game_stands_where_it_was_left_with_its_clock() {
     let fingerprint = play.table().fingerprint();
     let game = Game::new(setup(plain(KLONDIKE), Some((play, 125))), 0, &mut rng());
     assert_eq!(game.fingerprint(), Some(fingerprint));
-    assert_eq!(game.secs(2 * SECOND_NS), 127);
+    assert_eq!(game.secs(2 * NANOS_PER_SEC_U64), 127);
     assert_eq!(
-        game.deadline_ns(0).map(|due| due <= SECOND_NS),
+        game.deadline_ns(0).map(|due| due <= NANOS_PER_SEC_U64),
         Some(true),
         "nothing animates a resume"
     );

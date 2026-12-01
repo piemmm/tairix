@@ -73,6 +73,8 @@ extern crate std;
 
 #[cfg(test)]
 mod aarch64_boot_order_tests;
+#[cfg(test)]
+mod boot_entry_tests;
 
 // Metered, so a host test can refuse what an exhausted kernel heap would.
 #[cfg(test)]
@@ -123,6 +125,9 @@ pub mod root_mount;
 // `/cpus` and ACPI MADT consumers alike), so it is un-gated and its
 // fail-closed rules are host-unit-tested.
 pub mod cpu_topology;
+
+// The boot record's ids and field spelling, which every port's boot shares.
+pub mod boot_record;
 
 // The bootstrap floor's registry, which `build.rs` generates from the floor
 // drivers' own manifests. It names `tairix-drvhost` types, so it compiles
@@ -625,6 +630,8 @@ mod user_windows;
     test
 ))]
 mod mem_map;
+#[cfg(all(freestanding, any(kernel_isa = "aarch64", kernel_isa = "riscv64")))]
+pub use mem_map::fdt_system_memory;
 
 // The boot's record of the supervisor protections in force, on the ports
 // whose protections depend on what the CPU offers.

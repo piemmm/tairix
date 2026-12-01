@@ -29,7 +29,7 @@ const PLACES: core::ops::RangeInclusive<i64> = -4952..=4932;
 
 /// Digits taken out of an expansion at a time, and the power of ten that is.
 const CHUNK_DIGITS: u32 = 9;
-const CHUNK: u32 = 1_000_000_000;
+const CHUNK: u32 = 10u32.pow(CHUNK_DIGITS);
 
 /// A decimal value: `±significand × 10^exponent`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

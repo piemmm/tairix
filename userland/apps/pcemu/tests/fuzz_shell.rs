@@ -35,7 +35,7 @@ use tairix_pcemu::folder::{DosName, Share};
 use tairix_pcemu::machine::{Machine, Template};
 use tairix_pcemu::storage::floppy::Floppy;
 use tairix_pcemu::storage::MemoryDisk;
-use tairix_pcemu::time::{Nanos, NANOS_PER_SECOND};
+use tairix_pcemu::time::{Nanos, NANOS_PER_SEC_U64};
 
 /// Fixed-iteration sweep run once by a plain `cargo test` (no budget set).
 const SMOKE_ITERATIONS: u64 = 1;
@@ -44,7 +44,7 @@ const LINES: usize = 24;
 const PROBE_EVERY: usize = 6;
 /// Questions one line may ask before the next line is typed.
 const ROUNDS: usize = 12;
-const SECOND: Nanos = NANOS_PER_SECOND;
+const SECOND: Nanos = NANOS_PER_SEC_U64;
 /// What `FILE.TXT` holds.
 const FILE_TEXT: &[u8] = b"the file's line\r\n";
 /// Past every disk's slowest retries.

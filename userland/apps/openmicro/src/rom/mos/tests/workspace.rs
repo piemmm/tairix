@@ -7,9 +7,10 @@ use alloc::format;
 use alloc::vec::Vec;
 
 use super::electron_sound::sound_busy;
-use super::{page2, run, var};
+use super::{boot, finish, page2, program, run, sound, var, BUDGET};
 use crate::machine::electron::keyboard::Key;
 use crate::machine::electron::{control, Machine};
+use crate::rom::asm::{abs, imm, zp};
 use crate::rom::harness::{electron, last_number, press, press_break, screen, type_text, wait};
 use crate::rom::mos::vdu::status;
 use crate::rom::mos::ws::vdu_zp;
@@ -30,6 +31,11 @@ fn osbyte_aa_gives_the_rom_table_where_electron_os_1_00_keeps_it() {
         screen(&machine, &os)
     );
     assert_ne!(machine.peek(page2::ELECTRON.rom_types + 11), 0, "BASIC");
+    assert_eq!(
+        machine.peek(page2::ELECTRON.rom_types + 10),
+        0,
+        "BASIC's copy in the lower slot"
+    );
 }
 
 /// OSWORD 0's limits and the event flags, an enabled event's flag its own
@@ -175,4 +181,125 @@ fn the_cursor_stays_off_in_the_status_until_mode() {
     type_text(&mut machine, "MODE6\r");
     wait(&mut machine, 5);
     assert!(!off(&machine));
+}
+
+/// The Model B's slots holding a counted ROM after a reset with `roms`
+/// fitted, the test language in slot 15 apart.
+fn counted_on_model_b(roms: &[(usize, &[u8])]) -> Vec<usize> {
+    let mut machine = boot(&[], &[]);
+    for &(slot, image) in roms {
+        machine.insert_rom(slot, image).expect("a sideways slot");
+    }
+    finish(&mut machine, BUDGET);
+    (0..15)
+        .filter(|&slot| {
+            machine.peek(page2::MODEL_B.rom_types + u16::try_from(slot).expect("a slot")) != 0
+        })
+        .collect()
+}
+
+/// The regression: an image fitted in two slots was counted in both, where
+/// MOS 1.20 counts it once, in the higher slot, calling two images the same
+/// where their first &400 bytes and as many more as the higher slot's number
+/// agree, whether or not that slot is counted itself.
+#[test]
+fn an_image_in_two_slots_is_counted_once_in_the_higher() {
+    let image = program(Some("service"), |a| {
+        a.jmp("language");
+        a.here("service");
+        a.rts();
+        a.here("language");
+    });
+    let unlike = |offset: usize| {
+        let mut copy = image.clone();
+        copy[offset] ^= 0x55;
+        copy
+    };
+    // Slot 13 compares &40D bytes, slot 1 &401.
+    let (last_for_13, past_13) = (unlike(0x40C), unlike(0x40D));
+    let (last_for_1, past_1) = (unlike(0x400), unlike(0x401));
+    assert_eq!(counted_on_model_b(&[(13, &image), (12, &image)]), [13]);
+    assert_eq!(
+        counted_on_model_b(&[(13, &image), (12, &last_for_13)]),
+        [12, 13]
+    );
+    assert_eq!(counted_on_model_b(&[(13, &image), (12, &past_13)]), [13]);
+    assert_eq!(
+        counted_on_model_b(&[(13, &image), (5, &last_for_13)]),
+        [5, 13]
+    );
+    assert_eq!(
+        counted_on_model_b(&[(13, &image), (12, &past_13), (5, &last_for_13)]),
+        [13],
+        "the copy in 5 matches the uncounted one in 12 as far as 12 compares"
+    );
+    assert_eq!(counted_on_model_b(&[(1, &image), (0, &last_for_1)]), [0, 1]);
+    assert_eq!(counted_on_model_b(&[(1, &image), (0, &past_1)]), [1]);
+}
+
+/// Every reset fills the Model B's page 2 from the buffers' flags up with &FF
+/// but for the sound queues' flags, which start clear, as MOS 1.20's does,
+/// every buffer empty at its last slot; a hard reset's bell then leaves its
+/// queue, channel 3's, where its note left it. The keyboard's carries the
+/// reset's BREAK code, whoever reads it.
+#[test]
+fn a_reset_leaves_the_model_b_s_page_2_as_mos_1_20_does() {
+    let p2 = &page2::MODEL_B;
+    let sound_flags = p2.buffer_busy + u16::from(SOUND)..p2.buffer_busy + u16::from(SOUND) + 4;
+    let keyboard = [p2.buffer_start, p2.buffer_end].map(|at| at + u16::from(KEYBOARD));
+    let channel_3 = [p2.buffer_start, p2.buffer_end].map(|at| at + u16::from(SOUND) + 3);
+    let check = |machine: &crate::machine::bbc::Machine, bell: u8| {
+        for at in p2.buffer_busy..0x300 {
+            let set = match at {
+                _ if keyboard.contains(&at) => continue,
+                _ if sound_flags.contains(&at) => 0,
+                _ if channel_3.contains(&at) => bell,
+                _ => 0xFF,
+            };
+            assert_eq!(machine.peek(at), set, "&{at:03X}");
+        }
+    };
+    let mut machine = run(&[], &[]);
+    crate::scenario::wait(&mut machine, 100);
+    check(&machine, 0xF2);
+    crate::scenario::press_break(&mut machine, &[]);
+    check(&machine, 0xFF);
+}
+
+/// A flush empties a Model B buffer where it stands and marks each sound
+/// queue it flushes &80, and SOUND clears its queue's mark, as MOS 1.20's do.
+#[test]
+fn a_model_b_flush_empties_a_buffer_where_it_stands() {
+    const STOOD: u16 = 0x0090;
+    let p2 = &page2::MODEL_B;
+    let queue = |at: u16, channel: u16| at + u16::from(SOUND) + channel;
+    let rom = program(None, |a| {
+        for _ in 0..3 {
+            sound(a, 2, -15, 100, 200);
+        }
+        // Three frames, for the first note to be taken.
+        for _ in 0..3 {
+            a.lda(imm(19));
+            a.jsr(crate::rom::os::entry::OSBYTE);
+        }
+        a.lda(abs(queue(p2.buffer_start, 2)));
+        a.sta(zp(STOOD));
+        a.lda(imm(15));
+        a.ldx(imm(0));
+        a.jsr(crate::rom::os::entry::OSBYTE);
+        sound(a, 1, -15, 100, 20);
+    });
+    let mut machine = super::boot_rom(&rom);
+    finish(&mut machine, BUDGET);
+    let stood = machine.peek(STOOD);
+    assert_ne!(stood, 0xFF, "the queue had moved on from its last slot");
+    assert_eq!(
+        [queue(p2.buffer_start, 2), queue(p2.buffer_end, 2)].map(|at| machine.peek(at)),
+        [stood; 2],
+        "emptied where it stood"
+    );
+    assert_eq!(
+        [0, 1, 2, 3].map(|channel| machine.peek(queue(p2.buffer_busy, channel))),
+        [0x80, 0, 0x80, 0x80]
+    );
 }

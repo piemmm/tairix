@@ -10,7 +10,7 @@ use super::{
 use crate::machine::bbc::latch;
 use crate::machine::bbc::sheila;
 use crate::machine::via::reg;
-use crate::rom::asm::{abs, hi, imm, lo, zp, Asm};
+use crate::rom::asm::{abs, hi, imm, lo, zp, Acc, Asm};
 use crate::rom::mos::high::DEFAULTS_DESCRIPTOR;
 use crate::rom::mos::modes::ROWS_640;
 use crate::rom::mos::reset::VECTOR_DEFAULTS_AT;
@@ -559,4 +559,92 @@ fn vdu_20_from_an_interrupt_routine_leaves_text_being_drawn_alone() {
     );
     assert_eq!(vectors, interrupted.1, "the vectors");
     assert_eq!((suppressed, interrupted.2), (0, 0), "sound suppression");
+}
+
+/// The regression: an OS call waiting for an interrupt let one in for a
+/// single instruction a pass, interrupts off for the rest of it, so one
+/// raised mid-pass waited as long as 75 µs: the split screen *Escape From
+/// Jail* times by its interrupts dropped a character row every quarter of a
+/// second. Raised at fifty points of an INKEY wait, with every other source
+/// off, the User VIA's timer is answered within a few cycles of the soonest.
+#[test]
+fn an_interrupt_raised_while_an_os_call_waits_is_taken_at_once() {
+    const OLD: u16 = 0x0076;
+    const PHASE: u16 = 0x0078;
+    const ELAPSED: u16 = 0x0900;
+    const PHASES: u8 = 50;
+    const FIRST_COUNT: u16 = 2000;
+    const T1: u8 = 0x40;
+    let user = sheila::user_via;
+    let rom = program(None, |a| {
+        claim(a, vector::IRQ1, "timer_routine", OLD);
+        a.sei();
+        a.lda(imm(0x7F));
+        a.sta(abs(sheila::system_via(reg::IER)));
+        a.lda(imm(0));
+        a.sta(abs(user(reg::ACR)));
+        a.sta(zp(PHASE));
+        a.lda(imm(0x80 | T1));
+        a.sta(abs(user(reg::IER)));
+        // A count three microseconds longer each time.
+        a.here("phase");
+        a.lda(zp(PHASE));
+        a.asl(Acc);
+        a.adc(zp(PHASE));
+        a.adc(imm(lo(FIRST_COUNT)));
+        a.sta(abs(user(reg::T1C_L)));
+        a.lda(imm(hi(FIRST_COUNT)));
+        a.adc(imm(0));
+        a.sta(abs(user(reg::T1C_H)));
+        a.cli();
+        a.lda(imm(0x81));
+        a.ldx(imm(0xFF));
+        a.ldy(imm(0x7F));
+        a.jsr(OSBYTE);
+        a.sei();
+        a.inc(zp(PHASE));
+        a.lda(zp(PHASE));
+        a.cmp(imm(PHASES));
+        a.bne("phase");
+        a.jmp("measured");
+        // How long since the timer ran out, by its counter counting down
+        // again from the count, the low byte enough for so short a time; and
+        // a key to end the wait.
+        a.here("timer_routine");
+        a.bit(abs(user(reg::IFR)));
+        a.bvs("timer_ran_out");
+        a.jmp(abs(OLD).ind());
+        a.here("timer_ran_out");
+        a.txa();
+        a.pha();
+        a.tya();
+        a.pha();
+        a.ldx(zp(PHASE));
+        a.lda(abs(user(reg::T1C_L)));
+        a.sta(abs(ELAPSED).x());
+        a.lda(imm(0x8A));
+        a.ldx(imm(0));
+        a.ldy(imm(b'A'));
+        a.jsr(OSBYTE);
+        a.pla();
+        a.tay();
+        a.pla();
+        a.tax();
+        a.lda(zp(ws::os::IRQ_A));
+        a.rti();
+        a.here("measured");
+    });
+    let machine = run_rom(&rom);
+    let elapsed: Vec<u8> = (0..u16::from(PHASES))
+        .map(|phase| {
+            let count = (FIRST_COUNT + 3 * phase).to_le_bytes()[0];
+            count.wrapping_sub(machine.peek(ELAPSED + phase))
+        })
+        .collect();
+    let soonest = elapsed.iter().min().copied().unwrap_or_default();
+    let latest = elapsed.iter().max().copied().unwrap_or_default();
+    assert!(
+        latest - soonest <= 4,
+        "answered {soonest} to {latest} µs after the timer ran out: {elapsed:?}"
+    );
 }

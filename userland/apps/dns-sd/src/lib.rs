@@ -32,6 +32,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use tairix_abi::discovery_ipc::{Answer, Change, Entry, Families, Query, ServiceTypeField};
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::Errno;
 use tairix_discovery::{DiscoveryError, Waited};
 use tairix_help::{own_short_help, HelpSource};
@@ -330,8 +331,9 @@ pub fn run(
         Command::Ask { request, seconds } => (*request, seconds),
     };
     let started = discovery.now();
-    let until = seconds
-        .map(|seconds| started.saturating_add(u64::from(seconds).saturating_mul(1_000_000_000)));
+    let until = seconds.map(|seconds| {
+        started.saturating_add(u64::from(seconds).saturating_mul(NANOS_PER_SEC_U64))
+    });
     let query = query_of(&request);
     out.write_all(header(&request).as_bytes())?;
     if let Err(error) = discovery.start(&query) {

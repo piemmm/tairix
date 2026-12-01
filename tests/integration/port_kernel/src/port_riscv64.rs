@@ -3,16 +3,50 @@
 use core::num::NonZeroU16;
 use core::panic::PanicInfo;
 
+use tairix_arch_riscv64::fdt::{Fdt, FdtError};
 pub use tairix_arch_riscv64::irqmask::PortIrqControl as Interrupts;
 pub use tairix_arch_riscv64::SERIAL_SINK;
 
-/// What the boot trampoline hands `kernel_main`.
+/// What the boot trampoline hands `kernel_main`: the hart SBI started and the
+/// device tree it passed.
 #[derive(Clone, Copy, Debug)]
 pub struct Boot {
-    /// `a0`, the hart SBI started.
-    pub hartid: u64,
-    /// `a1`, the device tree's physical address.
-    pub dtb: u64,
+    hartid: u64,
+    dtb: u64,
+}
+
+impl Boot {
+    /// `a0` and `a1` as the trampoline handed them to `kernel_main`.
+    ///
+    /// # Safety
+    ///
+    /// `dtb` is `0` or the address of a device tree the identity map reaches,
+    /// readable and unchanged for the image's life, as OpenSBI's `a1` is.
+    #[doc(hidden)]
+    #[must_use]
+    pub const unsafe fn from_trampoline(hartid: u64, dtb: u64) -> Self {
+        Self { hartid, dtb }
+    }
+
+    /// The boot hart, or `None` for an id no device-tree `cpu` node can
+    /// carry.
+    #[must_use]
+    pub fn hart(&self) -> Option<tairix_arch_riscv64::sbi::HartId> {
+        u32::try_from(self.hartid)
+            .ok()
+            .map(tairix_arch_riscv64::sbi::HartId::new)
+    }
+
+    /// The device tree the firmware passed.
+    ///
+    /// # Errors
+    ///
+    /// [`Fdt::from_ptr`]'s refusals, a null address among them.
+    pub fn tree(&self) -> Result<Fdt<'static>, FdtError> {
+        // SAFETY: `from_trampoline`'s contract makes `dtb` null or a tree
+        // readable and unchanged for the image's life.
+        unsafe { Fdt::from_ptr(self.dtb as *const u8) }
+    }
 }
 
 pub(crate) fn exit_success() -> ! {
@@ -61,9 +95,15 @@ pub fn __serial_panic(info: &PanicInfo<'_>) -> ! {
 macro_rules! __port_entry {
     ($run:path) => {
         /// The boot trampoline's entry.
+        ///
+        /// # Safety
+        ///
+        /// Called once, by the trampoline on the boot hart, with `a0` and `a1`
+        /// as OpenSBI handed them.
         #[no_mangle]
-        pub extern "C" fn kernel_main(hartid: u64, dtb: u64) -> ! {
-            $run($crate::Boot { hartid, dtb })
+        pub unsafe extern "C" fn kernel_main(hartid: u64, dtb: u64) -> ! {
+            // SAFETY: this entry's own contract makes `dtb` OpenSBI's tree.
+            $run(unsafe { $crate::Boot::from_trampoline(hartid, dtb) })
         }
     };
 }

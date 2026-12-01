@@ -5,8 +5,7 @@
 //! unit suffix. A value is bounded to a year, so its nanosecond form cannot
 //! overflow and a typo cannot become a multi-day wait.
 
-/// Nanoseconds in a second.
-const NANOS_PER_SEC: u64 = tairix_abi::time::NANOS_PER_SEC as u64;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 
 /// The largest operand, in whole seconds.
 pub const MAX_SECONDS: u64 = 31_536_000;
@@ -36,12 +35,12 @@ pub fn parse_seconds(value: &str) -> Option<u64> {
         return None;
     }
     let mut nanos: u64 = 0;
-    let mut scale = NANOS_PER_SEC;
+    let mut scale = NANOS_PER_SEC_U64;
     for digit in fraction.bytes() {
         scale /= 10;
         nanos += u64::from(digit - b'0') * scale;
     }
-    whole.checked_mul(NANOS_PER_SEC)?.checked_add(nanos)
+    whole.checked_mul(NANOS_PER_SEC_U64)?.checked_add(nanos)
 }
 
 #[cfg(test)]
@@ -50,7 +49,7 @@ mod tests {
 
     #[test]
     fn whole_and_fractional_seconds_become_nanoseconds() {
-        assert_eq!(parse_seconds("1"), Some(1_000_000_000));
+        assert_eq!(parse_seconds("1"), Some(NANOS_PER_SEC_U64));
         assert_eq!(parse_seconds("0.5"), Some(500_000_000));
         assert_eq!(parse_seconds(".25"), Some(250_000_000));
         assert_eq!(parse_seconds("2."), Some(2_000_000_000));
@@ -78,7 +77,10 @@ mod tests {
 
     #[test]
     fn a_value_past_a_year_is_refused() {
-        assert_eq!(parse_seconds("31536000"), Some(MAX_SECONDS * NANOS_PER_SEC));
+        assert_eq!(
+            parse_seconds("31536000"),
+            Some(MAX_SECONDS * NANOS_PER_SEC_U64)
+        );
         assert_eq!(parse_seconds("31536001"), None);
         assert_eq!(parse_seconds("99999999999999999999999"), None);
     }

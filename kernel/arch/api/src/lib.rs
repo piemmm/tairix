@@ -230,8 +230,8 @@ pub use xtlb::{conformance as xtlb_conformance, CpuMask, CrossCpuTlbShootdown};
 
 pub use smp::{
     answer_start, await_start_answer, await_start_verdict, awaiting_answer,
-    conformance as smp_conformance, settle_start, SecondaryBringup, SmpError, StartAnswer,
-    StartVerdict, StartWord,
+    conformance as smp_conformance, settle_start, CpuSlots, CpuSlotsError, SecondaryBringup,
+    SmpError, StartAnswer, StartVerdict, StartWord, SECONDARY_STACK_BYTES,
 };
 
 pub use tags::{conformance as tags_conformance, AddressTag, AddressTags, ParkRoot, MAX_USER_TAGS};
@@ -250,6 +250,8 @@ pub use watchdog::{
     conformance as watchdog_conformance, InFlightInterrupt, RecoveryOutcome, RemotePcSample,
     StuckInterrupt, WatchdogArch, WatchdogKind, WatchdogSample, CADENCE_NS as WATCHDOG_CADENCE_NS,
 };
+
+use tairix_abi::time::NANOS_PER_SEC;
 
 /// Identifier for a logical CPU (hardware thread) the kernel manages.
 ///
@@ -446,7 +448,7 @@ pub trait SchedulerArch: Send + Sync {
 
 /// Convert a tick span from a counter running at `hz` into nanoseconds.
 ///
-/// The one definition of the `ticks * 1e9 / hz` conversion the ports whose
+/// The one definition of the `ticks * NANOS_PER_SEC / hz` conversion the ports whose
 /// tick source is a raw frequency-known counter (aarch64 `CNTPCT`, riscv64
 /// `time`) build both their `monotonic_ns` and their tick-span conversion
 /// on, so the tick source and the conversion factor can never diverge.
@@ -455,7 +457,7 @@ pub trait SchedulerArch: Send + Sync {
 /// result beyond `u64` saturates rather than wrapping.
 #[must_use]
 pub fn ticks_to_ns(ticks: u64, hz: u64) -> u64 {
-    let ns = u128::from(ticks).saturating_mul(1_000_000_000) / u128::from(hz.max(1));
+    let ns = u128::from(ticks).saturating_mul(u128::from(NANOS_PER_SEC)) / u128::from(hz.max(1));
     u64::try_from(ns).unwrap_or(u64::MAX)
 }
 

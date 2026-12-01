@@ -104,7 +104,7 @@ mod program {
         command_endpoint_for, CommandSection, SwitchboardCommand, SEAT_REPORT_OWNERS_MAX,
         SWITCHBOARD_ENDPOINT, SWITCHBOARD_MAX_REQUEST, SWITCHBOARD_PUBLISH_REPLY_LEN,
     };
-    use tairix_abi::time::WallTimeState;
+    use tairix_abi::time::{WallTimeState, NANOS_PER_SEC_U64};
     use tairix_abi::window_ipc::LandingStep;
     use tairix_abi::window_ipc::{
         event_endpoint_for, AlertSeverity, AlertSpec, AuthorisedOutcome, DocumentName,
@@ -114,7 +114,7 @@ mod program {
     use tairix_abi::{
         CapabilityId, Errno, FdWire, Notice, NoticeTopic, Origin, ProcId, WaitFlags, WaitSetOp,
         WaitSourceKind, WaitStatus, DATETIME_RUN_PATH, ENV_SHOWN_NAME, FILES_RUN_PATH,
-        ORIGIN_WIRE_LEN, SETTINGS_RUN_PATH, STDIN, WAITSET_TIMEOUT_NONE, WAIT_PID_ANY,
+        NO_TIMEOUT_NS, ORIGIN_WIRE_LEN, SETTINGS_RUN_PATH, STDIN, WAIT_PID_ANY,
     };
     use tairix_appdata::RtHost;
     use tairix_audio::live::{live_captures, RtAudio};
@@ -576,7 +576,7 @@ mod program {
     /// How often the user's screensaver store's watch may report: a bundle
     /// copied in costs one read of the stores, and is most often whole by
     /// the time it is read.
-    const SAVER_STORE_WATCH_LATENCY_NS: u64 = 1_000_000_000;
+    const SAVER_STORE_WATCH_LATENCY_NS: u64 = NANOS_PER_SEC_U64;
 
     /// The most change batches one read of the stores drains from the user
     /// store's watch before it reads them, so a store changing without pause
@@ -2855,7 +2855,7 @@ mod program {
                 io::write_stderr_line("desktop: no display output is connected; waiting for one");
             }
             let mut token = 0u64;
-            if tairix_rt::waitset_wait(set, WAITSET_TIMEOUT_NONE, &mut token) != 0 {
+            if tairix_rt::waitset_wait(set, NO_TIMEOUT_NS, &mut token) != 0 {
                 return Err((EXIT_WAIT_FAILED, "display output wait failed"));
             }
         }
@@ -2925,7 +2925,7 @@ mod program {
         let (ring, OutputMode { mode, refresh }) = loop {
             if moved {
                 let mut token = 0u64;
-                if tairix_rt::waitset_wait(set, WAITSET_TIMEOUT_NONE, &mut token) != 0 {
+                if tairix_rt::waitset_wait(set, NO_TIMEOUT_NS, &mut token) != 0 {
                     return app::fail(APP_NAME, EXIT_WAIT_FAILED, "display output wait failed");
                 }
             }
@@ -4593,7 +4593,7 @@ mod program {
                 park = park_within(park, sink.retry_in(now_ns));
                 // Exactly what `animate` steps, which it steps only on a
                 // frame the pacer has due.
-                let mut step = WAITSET_TIMEOUT_NONE;
+                let mut step = NO_TIMEOUT_NS;
                 step = shell.backdrop_park_deadline_ns(now_ns, step, refresh);
                 step = shell.library_park_deadline_ns(now_ns, step, refresh);
                 step = shell.pointer_aids_park_deadline_ns(now_ns, step, refresh);
@@ -4609,8 +4609,8 @@ mod program {
                 let recording_park = recorder
                     .recording
                     .as_ref()
-                    .map_or(WAITSET_TIMEOUT_NONE, |recording| {
-                        recording.park_deadline_ns(now_ns, WAITSET_TIMEOUT_NONE)
+                    .map_or(NO_TIMEOUT_NS, |recording| {
+                        recording.park_deadline_ns(now_ns, NO_TIMEOUT_NS)
                     });
                 let park =
                     serve_park_ns(&switch, departure.as_ref(), now_ns, (park, recording_park));

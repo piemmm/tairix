@@ -63,7 +63,7 @@
 //! MMU on leaves the mappings Normal cacheable and alignment-safe;
 //! the arch-neutral engine still tests genuine DRAM cells because it flushes
 //! each tested word to the point of coherency between the write and the
-//! read-back through [`PhysMap::clean_invalidate`](tairix_kernel_mem::PhysMap),
+//! read-back through `kernel/mem`'s `PhysMap::clean_invalidate`,
 //! which this port backs with real `dc civac` cache maintenance.
 //!
 //! The one region the sweep cannot test is the memory it executes from — the

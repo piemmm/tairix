@@ -819,6 +819,7 @@ pub const MDNS_HOST_MARKER: &str = "fe80::2 ";
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tairix_abi::time::NANOS_PER_SEC_U64;
 
     #[test]
     fn link_local_derivation_places_the_iid_in_the_low_half() {
@@ -1390,7 +1391,7 @@ mod tests {
         // the engine can apply is the base plus half that ceiling.
         let widest_nanos = tairix_net::ntp::MAX_ROUND_TRIP.saturating_total_nanos() / 2;
         let widest_secs = NTP_FIXTURE_SECS
-            + i64::try_from(widest_nanos / 1_000_000_000).expect("sub-second-scale ceiling");
+            + i64::try_from(widest_nanos / NANOS_PER_SEC_U64).expect("sub-second-scale ceiling");
         assert!(
             applied_is_fixture_sample(widest_secs),
             "the widest compensated instant ({widest_secs}) must still be the fixture's"

@@ -801,10 +801,10 @@ impl DhcpClient {
     /// random value in [-1s, +1s] (RFC 2131 §4.1), floored at one second.
     fn backoff_nanos(&self, rng: &mut dyn FnMut() -> u32) -> u128 {
         let base = u128::from(self.backoff_secs) * ONE_SEC_NANOS;
-        // A jitter in the closed range [-1s, +1s], in nanoseconds. The
-        // draw is a u32 in [0, 2e9]; subtracting 1e9 (both well within i64)
-        // yields the signed offset without any lossy cast.
-        let jitter = i64::from(rng() % 2_000_000_001) - 1_000_000_000;
+        // A jitter in the closed range [-1s, +1s], in nanoseconds: a draw in
+        // [0, 2s] less a second, both well within i64, so no cast is lossy.
+        let second = tairix_abi::time::NANOS_PER_SEC;
+        let jitter = i64::from(rng() % (2 * second + 1)) - i64::from(second);
         let delayed = base.saturating_add_signed(i128::from(jitter));
         delayed.max(ONE_SEC_NANOS)
     }

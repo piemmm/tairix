@@ -1,17 +1,14 @@
 //! riscv64 per-CPU storage ("per-CPU storage").
 //!
 //! Implements the Arch HAL [`PerCpu`](tairix_arch_api::PerCpu) surface
-//! for riscv64 over the **`tp`** (thread-pointer) register. `tp` is the
-//! conventional RISC-V per-hart anchor: `boot.s` (boot hart) and `smp.s`
-//! (secondary harts) seed it with the SBI-handed hart id before entering
-//! Rust, and [`crate::smp::current_hartid`] already reads it as the
-//! per-CPU identity. This slice generalises that read/write into the one
-//! HAL trait the architecture-neutral kernel reaches through, so the
-//! `tp` access lives in exactly one place.
+//! for riscv64 over the **`tp`** (thread-pointer) register, the conventional
+//! RISC-V per-hart anchor: `boot.s` (boot hart) and `smp.s` (secondary
+//! harts) seed it with the hart's dense CPU id before entering Rust, which
+//! [`crate::smp::current_cpu`] reads through this surface, so the `tp`
+//! access lives in exactly one place.
 //!
-//! The stored word is opaque to this surface: the kernel decides whether
-//! `tp` holds the hart id or the address of a per-hart control block (see
-//! the [`PerCpu`](tairix_arch_api::PerCpu) trait docs). On the host build
+//! The stored word is opaque to this surface (see the
+//! [`PerCpu`](tairix_arch_api::PerCpu) trait docs). On the host build
 //! there is no `tp`, so the handle backs the word with an in-handle cell
 //! solely for the unit tests; it is never linked into a kernel image.
 
@@ -51,7 +48,7 @@ impl PerCpu for PerCpuStorage {
             let tp: usize;
             // SAFETY: reading `tp` has no side effects and cannot fault;
             // it returns whatever per-hart word the kernel installed
-            // (the boot/secondary trampolines seed it with the hart id).
+            // (the boot/secondary trampolines seed it with the dense id).
             unsafe {
                 core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack, preserves_flags));
             }

@@ -3,12 +3,12 @@
 //! value survives each trap.
 //!
 //! `tp` is simultaneously the RISC-V thread pointer U-mode code may write
-//! freely and the riscv64 kernel port's per-hart identity anchor
-//! (`tairix_arch_riscv64::smp::current_hartid`). A trap vector that let the
+//! freely and the riscv64 kernel port's per-hart identity anchor, the dense
+//! CPU id (`tairix_arch_riscv64::smp::current_cpu`). A trap vector that let the
 //! U-mode value survive into the handler would let this program name a
-//! *different* hart and steer the kernel onto that core's per-CPU state. The
+//! *different* CPU and steer the kernel onto that core's per-CPU state. The
 //! vertical (`tests/integration/tp_vertical`) checks at every trap that the
-//! kernel still reads its own hart identity while this program writes a
+//! kernel still reads its own CPU identity while this program writes a
 //! hostile one; the program checks it gets its own value back, which is what
 //! makes the register usable as a per-thread pointer at all.
 //!

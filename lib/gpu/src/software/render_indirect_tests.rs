@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::Ordering;
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_spirv::assemble::admit;
 
 use super::tests::ADD;
@@ -543,7 +544,7 @@ fn an_indirect_draw_s_records_are_counted_against_its_deadline() {
         stride: DRAW_RECORD_BYTES,
     };
     // Every look at the clock passes the deadline.
-    clock.step.store(10 * 1_000_000_000, Ordering::SeqCst);
+    clock.step.store(10 * NANOS_PER_SEC_U64, Ordering::SeqCst);
     rig.drawn(&context, &|drawer, draw| {
         drawer.draw_indirect(draw, &read_records(1024))
     })

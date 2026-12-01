@@ -76,7 +76,9 @@ extern "C" fn secondary(cpu: CpuId) -> ! {
     if unsafe { gic::init_secondary() }.is_err() {
         refuse("a secondary's GIC interface did not come up");
     }
-    init_secondary_preemption(cpu);
+    if init_secondary_preemption(cpu).is_err() {
+        refuse("a secondary has no per-CPU timer");
+    }
     let migration = shared();
     // SAFETY: this core's vectors and GIC interface are live.
     unsafe { exceptions::enable_irq() };

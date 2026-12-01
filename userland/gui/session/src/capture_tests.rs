@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use tairix_abi::input::{KeyInput, KeyValue, Modifiers, NamedKeyCode, PhysicalKey};
 use tairix_abi::recorder_ipc::RecordSound;
-use tairix_abi::time::Time64;
+use tairix_abi::time::{Time64, NANOS_PER_SEC_U64};
 use tairix_log::{Event, EventId, FieldValue, Sink};
 use tairix_raster::{Color, Surface};
 use tairix_taskbar::TaskbarConfig;
@@ -30,8 +30,6 @@ use crate::menu::{ChainAnswer, ChainOutcome};
 use crate::shell::{DesktopShell, ShellOutcome};
 use crate::tests::{compositor, moved, shell, shell_audited, PRIMARY_PRESS, PRIMARY_RELEASE};
 use tairix_controls::AuthorityState;
-
-const SECOND: u64 = 1_000_000_000;
 
 /// Counts the events of one id it is handed.
 struct Count(AtomicUsize, EventId);
@@ -400,18 +398,23 @@ fn the_countdown_is_a_park_deadline_and_takes_the_capture_when_it_runs_out() {
     controller.chord(ask(ChordAsk::Bar), 0, &mut shell, &mut comp);
     press_part(&mut controller, BarPart::Primary, &mut shell, &mut comp);
     assert_eq!(controller.holding_name(), "counting");
-    assert_eq!(controller.park_deadline_ns(0, u64::MAX), SECOND);
-    controller.tick(SECOND, &mut shell, &mut comp);
+    assert_eq!(controller.park_deadline_ns(0, u64::MAX), NANOS_PER_SEC_U64);
+    controller.tick(NANOS_PER_SEC_U64, &mut shell, &mut comp);
     assert_eq!(controller.holding_name(), "counting");
     assert!(stills(&mut controller).is_empty());
-    controller.tick(5 * SECOND, &mut shell, &mut comp);
+    controller.tick(5 * NANOS_PER_SEC_U64, &mut shell, &mut comp);
     assert_eq!(controller.holding_name(), "idle");
     assert_eq!(stills(&mut controller).len(), 1);
 
-    controller.chord(ask(ChordAsk::Bar), 6 * SECOND, &mut shell, &mut comp);
+    controller.chord(
+        ask(ChordAsk::Bar),
+        6 * NANOS_PER_SEC_U64,
+        &mut shell,
+        &mut comp,
+    );
     press_part(&mut controller, BarPart::Primary, &mut shell, &mut comp);
-    controller.key(&escape(), 7 * SECOND, &mut shell, &mut comp);
-    controller.tick(20 * SECOND, &mut shell, &mut comp);
+    controller.key(&escape(), 7 * NANOS_PER_SEC_U64, &mut shell, &mut comp);
+    controller.tick(20 * NANOS_PER_SEC_U64, &mut shell, &mut comp);
     assert!(
         stills(&mut controller).is_empty(),
         "Escape while counting discards it"
@@ -461,7 +464,7 @@ fn a_window_gone_before_its_countdown_ends_is_refused_and_said() {
     }
     assert_eq!(controller.holding_name(), "counting");
     comp.remove(window);
-    controller.tick(5 * SECOND, &mut shell, &mut comp);
+    controller.tick(5 * NANOS_PER_SEC_U64, &mut shell, &mut comp);
     assert!(matches!(
         controller.take_work().as_slice(),
         [CaptureWork::Notice(CaptureNotice::Gone {
@@ -693,7 +696,7 @@ fn a_recording_takes_the_floating_thumbnail_down() {
     let _ = controller.take_work();
     let chrome = controller.chrome_windows();
     assert_eq!(chrome.len(), 1, "the floating thumbnail");
-    controller.chord(ask(ChordAsk::Bar), SECOND, &mut shell, &mut comp);
+    controller.chord(ask(ChordAsk::Bar), NANOS_PER_SEC_U64, &mut shell, &mut comp);
     press_part(&mut controller, BarPart::Mode(3), &mut shell, &mut comp);
     press_part(&mut controller, BarPart::Primary, &mut shell, &mut comp);
     assert!(matches!(
@@ -721,7 +724,7 @@ fn an_applications_tooltip_is_shown_in_a_still() {
         "nothing shows until the pointer rests"
     );
     shell.tooltip_pointer(Point::new(150, 150), 0, &comp);
-    assert!(shell.tooltip_tick(10 * SECOND));
+    assert!(shell.tooltip_tick(10 * NANOS_PER_SEC_U64));
     shell.present_tooltip(&mut comp);
     let tip: Vec<WindowId> = shell.floating_windows().collect();
     assert_eq!(tip.len(), 1, "the tip's plate");
@@ -750,14 +753,14 @@ fn a_countdown_plate_refused_its_repaint_stays_the_countdowns() {
     let plate = controller.chrome_windows();
     assert_eq!(plate.len(), 1, "the countdown's plate");
     tairix_fuzzseed::meter::refusing_above(4096, || {
-        controller.tick(9 * SECOND, &mut shell, &mut comp);
+        controller.tick(9 * NANOS_PER_SEC_U64, &mut shell, &mut comp);
     });
     assert_eq!(
         controller.chrome_windows(),
         plate,
         "still the countdown's own"
     );
-    controller.key(&escape(), 9 * SECOND, &mut shell, &mut comp);
+    controller.key(&escape(), 9 * NANOS_PER_SEC_U64, &mut shell, &mut comp);
     assert!(comp.window(plate[0]).is_none(), "and taken down with it");
 }
 

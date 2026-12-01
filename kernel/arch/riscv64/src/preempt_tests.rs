@@ -1,9 +1,9 @@
 //! Host unit tests for the supervisor-timer preemption surface.
 //!
-//! The callback storage, the interval/`CpuId` slots, the `scause`
-//! decode, and the interval arithmetic build and run on the host; the
-//! SBI re-arm and the `sie.STIE` CSR write are exercised by the
-//! timer-drives-scheduler QEMU vertical.
+//! The callback storage, each hart's one-shot, the `scause` decode, and the
+//! interval arithmetic build and run on the host; the SBI re-arm and the
+//! `sie.STIE` CSR write are exercised by the timer-drives-scheduler QEMU
+//! vertical.
 
 use super::*;
 
@@ -50,115 +50,6 @@ fn callback_round_trips() {
         Some(cb as *const ())
     );
     clear_for_tests();
-}
-
-#[test]
-fn diagnostic_slots_start_clear() {
-    let _guard = test_state_lock();
-    clear_for_tests();
-    assert_eq!(timer_interval_ticks(), 0);
-    assert_eq!(timer_cpu_id(), u32::MAX);
-    assert!(ipi_callback().is_none());
-}
-
-#[test]
-fn per_hart_slots_track_the_registered_storage() {
-    // A caller-sized backing covers exactly its `N` slots (the
-    // capacity is the discovered hart count, not a baked-in `MAX_HARTS`);
-    // a second backing proves registration is set-once. Declared first so
-    // they precede the statements that drive them.
-    static STORAGE: PreemptStorage<4> = PreemptStorage::new();
-    static STORAGE2: PreemptStorage<2> = PreemptStorage::new();
-
-    let _guard = test_state_lock();
-    reset_preempt_storage_for_tests();
-
-    // Before any storage is registered the per-hart observers fail closed
-    // (`0` / `u32::MAX`) instead of dereferencing a null base.
-    assert_eq!(per_cpu_index(0), None);
-    assert_eq!(timer_interval_ticks(), 0);
-    assert_eq!(timer_cpu_id(), u32::MAX);
-
-    assert_eq!(STORAGE.register(), Ok(4));
-    assert_eq!(per_cpu_index(0), Some(0));
-    assert_eq!(per_cpu_index(3), Some(3));
-    // An out-of-range id clamps to the last slot rather than indexing past
-    // the slice end.
-    assert_eq!(per_cpu_index(4), Some(3));
-    assert_eq!(per_cpu_index(u32::MAX), Some(3));
-
-    // Recording the calling hart's (host hart 0) interval/id round-trips
-    // through the published slices (the bare-metal `init_local_preempt`
-    // writes the same slots).
-    let idx = per_cpu_index(current_hartid()).expect("registered slot");
-    interval_slot(idx).store(99, Ordering::Relaxed);
-    cpu_id_slot(idx).store(u64::from(0u32), Ordering::Relaxed);
-    assert_eq!(timer_interval_ticks(), 99);
-    assert_eq!(timer_cpu_id(), 0);
-
-    // The tickless one-shot combiner's per-hart deadline bookkeeping
-    // (Design D P-2): recording a quantum and/or a wakeup round-trips
-    // through `recorded_deadlines`, and clearing with `None` removes it.
-    // (The SBI-timer arming inside `reprogram` is cfg-gated to the
-    // freestanding target, so on the host only the bookkeeping runs.)
-    assert_eq!(recorded_deadlines(), (None, None));
-    record_quantum_deadline(Some(5_000));
-    assert_eq!(recorded_deadlines(), (Some(5_000), None));
-    record_wakeup_deadline(Some(3_000));
-    assert_eq!(recorded_deadlines(), (Some(5_000), Some(3_000)));
-    record_quantum_deadline(None);
-    record_wakeup_deadline(None);
-    assert_eq!(recorded_deadlines(), (None, None));
-
-    // Registration is set-once: a second backing is refused rather than
-    // silently re-pointing the live slices.
-    assert_eq!(
-        STORAGE2.register(),
-        Err(PreemptStorageError::AlreadyRegistered)
-    );
-
-    clear_for_tests();
-    assert_eq!(timer_interval_ticks(), 0);
-    assert_eq!(timer_cpu_id(), u32::MAX);
-    reset_preempt_storage_for_tests();
-}
-
-/// A fired quantum must leave the hart's *blocking-wait* deadline armed.
-/// The wakeup outlives the quantum, and after the fire nothing else
-/// reprograms this hart when the tick owes no context switch under a
-/// tickless policy — so dropping the arming here silently loses the timeout
-/// until the lockup watchdog forces a yield.
-#[test]
-fn a_fired_quantum_re_arms_a_still_pending_wakeup() {
-    static STORAGE: PreemptStorage<1> = PreemptStorage::new();
-
-    let _guard = test_state_lock();
-    reset_preempt_storage_for_tests();
-    assert_eq!(STORAGE.register(), Ok(1));
-
-    // Fired at the quantum: the wakeup is still ahead and stays armed.
-    record_wakeup_deadline(Some(5_000));
-    record_quantum_deadline(Some(1_000));
-    assert_eq!(consume_fired_quantum(1_000), Some(5_000));
-    assert_eq!(recorded_deadlines(), (None, Some(5_000)));
-
-    // Fired past the wakeup: it fired too, so it is consumed and the timer
-    // is left disarmed. Re-arming an elapsed deadline would fire immediately
-    // and re-trap without ever reaching the dispatch loop that retires it —
-    // an interrupt livelock, not a late wakeup.
-    record_wakeup_deadline(Some(5_000));
-    record_quantum_deadline(Some(1_000));
-    assert_eq!(consume_fired_quantum(6_000), None);
-    assert_eq!(recorded_deadlines(), (None, None));
-
-    // With nothing else pending the fire leaves the timer disarmed.
-    record_wakeup_deadline(None);
-    record_quantum_deadline(Some(1_000));
-    assert_eq!(consume_fired_quantum(1_000), None);
-    assert_eq!(recorded_deadlines(), (None, None));
-
-    clear_for_tests();
-    reset_preempt_storage_for_tests();
 }
 
 #[test]

@@ -17,7 +17,7 @@ use tairix_abi::input::{PointerButtonCode, PointerInput};
 use tairix_abi::time::Time64;
 use tairix_abi::touch::TouchFrame;
 use tairix_abi::window_ipc::PointerAction;
-use tairix_abi::{DriverError, WAITSET_TIMEOUT_NONE};
+use tairix_abi::{DriverError, NO_TIMEOUT_NS};
 use tairix_controls::damage;
 use tairix_cursor::{CursorImage, PlacedCursor};
 use tairix_display::{DisplaySleep, Presenter, SwitchedOff};
@@ -590,7 +590,7 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
     #[must_use]
     pub fn park_timeout(&self, now_ns: u64, wall: Option<Time64>) -> u64 {
         if !self.sleep.is_awake() {
-            return WAITSET_TIMEOUT_NONE;
+            return NO_TIMEOUT_NS;
         }
         let remaining = self
             .cooldown

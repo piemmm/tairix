@@ -4,9 +4,8 @@
 //! base plus the index; the start index is the next to remove, the end the
 //! next to fill, equal when empty, and a full buffer leaves one slot unused.
 //! A busy flag of &FF marks a buffer empty, which wakes an output buffer's
-//! driver when something is put in it. The Electron's flush empties a buffer
-//! where it stands, as Electron OS 1.00's does; the Model B's sets it back to
-//! its last slot.
+//! driver when something is put in it. A flush empties a buffer where it
+//! stands, as MOS 1.20's and Electron OS 1.00's do.
 
 use super::ws::{buffer, os, page2, var, vector};
 use super::Model;
@@ -197,15 +196,9 @@ pub(super) fn count_purge(a: &mut Asm, model: Model) {
     a.here("cnpv_purge");
     a.php();
     a.sei();
-    if model == Model::Electron {
-        a.lda(abs(p2.buffer_start).x());
-        a.sta(abs(p2.buffer_end).x());
-        a.lda(imm(0xFF));
-    } else {
-        a.lda(imm(0xFF));
-        a.sta(abs(p2.buffer_start).x());
-        a.sta(abs(p2.buffer_end).x());
-    }
+    a.lda(abs(p2.buffer_start).x());
+    a.sta(abs(p2.buffer_end).x());
+    a.lda(imm(0xFF));
     a.sta(abs(p2.buffer_busy).x());
     a.cpx(imm(number::KEYBOARD));
     a.bne("cnpv_not_keyboard");

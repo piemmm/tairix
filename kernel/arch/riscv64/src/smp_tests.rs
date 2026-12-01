@@ -1,13 +1,13 @@
 //! Host unit tests for the SMP bring-up surface.
 //!
-//! The caller-sized stack pool, the hart-id validity check, the set-once
-//! secondary-entry slot, and the `StartHartError` decode build and run on
-//! the host. The `tp` read, the SBI HSM call, and the secondary
-//! trampoline are exercised by the multi-hart QEMU vertical.
+//! The slot registry, the set-once secondary-entry slot, and the
+//! `StartHartError` decode build and run on the host. The `tp` read, the SBI
+//! HSM call, and the secondary trampoline are exercised by the multi-hart
+//! QEMU verticals.
 
 use super::*;
 
-extern "C" fn host_entry(_hartid: CpuId) -> ! {
+extern "C" fn host_entry(_cpu: CpuId) -> ! {
     // Never invoked on the host: the tests only round-trip its address
     // through the set-once slot. Parking keeps the `-> !` signature
     // honest if it ever were called.
@@ -17,48 +17,59 @@ extern "C" fn host_entry(_hartid: CpuId) -> ! {
 }
 
 #[test]
-fn hartid_validity_tracks_the_registered_pool() {
-    // A caller-sized pool covers exactly its `N` slots (the capacity
-    // is the discovered hart count, not a baked-in `MAX_HARTS`); a second
-    // pool proves registration is set-once. Declared first so they precede
-    // the statements that drive them.
-    static POOL: SecondaryStackPool<3> = SecondaryStackPool::new();
-    static POOL2: SecondaryStackPool<2> = SecondaryStackPool::new();
+fn slots_are_published_once_and_bound_the_startable_cpus() {
+    static STACKS: [SecondaryStack; 3] = [const { SecondaryStack::new() }; 3];
+    static LATE: [SecondaryStack; 1] = [const { SecondaryStack::new() }; 1];
 
-    reset_secondary_stacks_for_tests();
-
-    // Before any pool is registered every id is invalid (fail closed).
-    assert!(!is_valid_hartid(0));
-    assert!(!is_valid_hartid(u32::MAX));
-
-    assert_eq!(POOL.register(), Ok(3));
-    assert!(is_valid_hartid(0));
-    assert!(is_valid_hartid(2));
-    assert!(!is_valid_hartid(3));
-    assert!(!is_valid_hartid(u32::MAX));
-
-    // Registration is set-once: a second pool is refused rather than
-    // silently re-pointing the live trampoline.
+    assert_eq!(register_secondary_stacks(&STACKS), Ok(3));
+    assert!(is_valid_cpu(0));
+    assert!(is_valid_cpu(2));
+    assert!(!is_valid_cpu(3));
+    assert!(!is_valid_cpu(CpuId::MAX));
+    assert!(slot(2).is_some_and(|slot| core::ptr::eq(slot, &raw const STACKS[2])));
     assert_eq!(
-        POOL2.register(),
-        Err(SecondaryStackError::AlreadyRegistered)
+        register_secondary_stacks(&LATE),
+        Err(CpuSlotsError::AlreadyPublished)
     );
-
-    reset_secondary_stacks_for_tests();
-    // Cleared again: every id fails closed.
-    assert!(!is_valid_hartid(0));
 }
 
-/// A `static` pool lies in writable memory: a started hart's first push, at
-/// the end of its slice, writes through a pointer carrying the pool's own
-/// provenance, as the base the trampoline reads does.
+/// A slot carries the ASID bits its hart probed to the boot hart, and a hart
+/// that probed nothing reads as such rather than as a width.
 #[test]
-fn a_static_pool_takes_a_harts_stack_writes() {
-    static POOL: SecondaryStackPool<2> = SecondaryStackPool::new();
-    let base = POOL.stacks.as_ptr().cast::<u8>().cast_mut();
-    // SAFETY: hart 1's slice ends two slots into the two-slot pool.
-    let top = unsafe { base.add(2 * core::mem::size_of::<SecondaryStackSlot>() - 1) };
-    // SAFETY: `top` is the last byte of hart 1's slice, and nothing else
+fn a_slot_carries_the_asid_bits_its_hart_probed() {
+    static SLOT: SecondaryStack = SecondaryStack::new();
+    assert_eq!(SLOT.recorded_asids(), None, "unprobed");
+    for bits in [0, 9, 16] {
+        SLOT.record_asids(Some(bits));
+        assert_eq!(SLOT.recorded_asids(), Some(bits));
+    }
+    SLOT.record_asids(None);
+    assert_eq!(SLOT.recorded_asids(), None);
+}
+
+/// The trampoline sets a started hart's stack pointer to its slot's end, so
+/// the stack runs to that end, which is aligned for a stack pointer.
+#[test]
+fn a_slots_stack_runs_to_its_end_which_is_a_stack_pointer() {
+    const STACK_POINTER_ALIGN: usize = 16;
+    let size = core::mem::size_of::<SecondaryStack>();
+    assert_eq!(
+        core::mem::offset_of!(SecondaryStack, bytes) + SECONDARY_STACK_BYTES,
+        size
+    );
+    assert!(size.is_multiple_of(STACK_POINTER_ALIGN));
+}
+
+/// A `static` slot lies in writable memory: a started hart's first push, at
+/// the end of its slot, writes through a pointer carrying the slot's own
+/// provenance, as the address the trampoline is handed does.
+#[test]
+fn a_static_slot_takes_a_harts_stack_writes() {
+    static STACKS: [SecondaryStack; 2] = [const { SecondaryStack::new() }; 2];
+    let slot = core::ptr::from_ref(&STACKS[1]).cast::<u8>().cast_mut();
+    // SAFETY: the last byte of the slot, inside its stack bytes.
+    let top = unsafe { slot.add(core::mem::size_of::<SecondaryStack>() - 1) };
+    // SAFETY: `top` is the last byte of the slot's stack, and nothing else
     // reaches it.
     unsafe {
         top.write(0xA5);
@@ -84,20 +95,27 @@ fn secondary_entry_round_trips_and_is_set_once() {
 }
 
 #[test]
-fn current_hartid_is_boot_hart_on_host() {
-    // The host build has no `tp`; it reports the single boot hart.
-    assert_eq!(current_hartid(), 0);
+fn the_host_runs_the_boot_cpu() {
+    assert_eq!(current_cpu(), tairix_arch_api::BOOT_CPU);
 }
 
 #[test]
 fn start_hart_error_cause_strings_are_stable() {
     assert_eq!(
-        StartHartError::HartIdOutOfRange.as_str(),
-        "hartid_out_of_range"
+        StartHartError::CpuIdOutOfRange.as_str(),
+        "cpu_id_out_of_range"
     );
     assert_eq!(
         StartHartError::NoEntryInstalled.as_str(),
         "no_secondary_entry_installed"
     );
+    assert_eq!(
+        StartHartError::SlotUnreachable.as_str(),
+        "secondary_slot_unreachable"
+    );
     assert_eq!(StartHartError::Sbi(-3).as_str(), "sbi_hart_start_failed");
+    assert_eq!(
+        StartHartError::StartTimedOut.as_str(),
+        "hart_start_timed_out"
+    );
 }

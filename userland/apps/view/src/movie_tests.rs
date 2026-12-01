@@ -35,8 +35,7 @@ use tairix_sandbox::session::{FrameOut, SessionService, SessionStep, Share};
 use tairix_sandbox::supervise::SessionLauncher;
 
 use super::{Note, Order, Picture, Player, Stop, Transport};
-
-const MS: u64 = 1_000_000;
+use tairix_abi::time::NANOS_PER_MILLI as MS;
 
 /// A ceiling no movie here comes near.
 const ROOMY: u64 = 1 << 30;

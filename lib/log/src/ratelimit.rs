@@ -23,6 +23,7 @@
 //! them. It is `Copy`, `no_std`, and allocation-free, so a [`crate::Journal`]
 //! holds one directly with no allocator and no lock.
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::Duration64;
 
 use crate::stream::Stream;
@@ -35,9 +36,6 @@ const GATED_STREAMS: [Stream; 2] = [Stream::Runtime, Stream::Debug];
 /// Number of rate-limitable streams — the width of the per-stream state arrays.
 const GATED: usize = GATED_STREAMS.len();
 
-/// Nanoseconds per second, for the token-bucket arithmetic.
-const NANOS_PER_SEC: u64 = tairix_abi::time::NANOS_PER_SEC as u64;
-
 /// The index into the per-stream state arrays for `stream`, or `None` if the
 /// stream is not rate-limitable.
 fn gated_index(stream: Stream) -> Option<usize> {
@@ -47,17 +45,6 @@ fn gated_index(stream: Stream) -> Option<usize> {
         return None;
     }
     GATED_STREAMS.iter().position(|&s| s == stream)
-}
-
-/// Convert a monotonic [`Duration64`] to a whole nanosecond count, saturating.
-///
-/// Monotonic readings are non-negative and, as a since-boot span, fit a `u64`
-/// nanosecond count for centuries; a pathological value saturates rather than
-/// wrapping so the bucket arithmetic stays monotonic.
-fn to_nanos(d: Duration64) -> u64 {
-    let secs = u64::try_from(d.secs()).unwrap_or(0);
-    secs.saturating_mul(NANOS_PER_SEC)
-        .saturating_add(u64::from(d.subsec_nanos()))
 }
 
 /// A rate policy: a sustained rate plus a burst allowance, for one stream.
@@ -87,10 +74,9 @@ impl RateLimit {
     pub const fn per_second(rate_per_sec: u32, burst: u32) -> Self {
         let rate = if rate_per_sec == 0 { 1 } else { rate_per_sec };
         let burst = if burst == 0 { 1 } else { burst };
-        let cost_nanos = NANOS_PER_SEC / rate as u64;
-        // `rate <= 1_000_000_000`, so `cost_nanos >= 1`; guard anyway so the
-        // capacity below and the admit arithmetic can never divide or scale by
-        // zero.
+        let cost_nanos = NANOS_PER_SEC_U64 / rate as u64;
+        // A rate above a billion a second costs under a nanosecond; floored at
+        // one, the capacity and the admit arithmetic never scale by zero.
         let cost_nanos = if cost_nanos == 0 { 1 } else { cost_nanos };
         Self {
             cost_nanos,
@@ -233,7 +219,7 @@ impl RateLimiter {
         Self {
             buckets: Some(buckets),
             tallies: [Tally::empty(); GATED],
-            report_interval_nanos: to_nanos(report_interval),
+            report_interval_nanos: report_interval.saturating_total_nanos(),
         }
     }
 
@@ -250,7 +236,7 @@ impl RateLimiter {
         let Some(i) = gated_index(stream) else {
             return RateDecision::Admit;
         };
-        let now_nanos = to_nanos(now);
+        let now_nanos = now.saturating_total_nanos();
         if buckets[i].take(now_nanos) {
             RateDecision::Admit
         } else {
@@ -282,7 +268,7 @@ impl RateLimiter {
         if tally.count == 0 {
             return None;
         }
-        let now_nanos = to_nanos(now);
+        let now_nanos = now.saturating_total_nanos();
         let elapsed = now_nanos.saturating_sub(tally.since_nanos);
         if elapsed < self.report_interval_nanos {
             return None;
@@ -307,6 +293,7 @@ impl Default for RateLimiter {
 mod tests {
     use super::{gated_index, DropReport, RateDecision, RateLimit, RateLimiter, GATED_STREAMS};
     use crate::stream::Stream;
+    use tairix_abi::time::NANOS_PER_SEC_U64;
     use tairix_abi::Duration64;
 
     fn at(ns: u64) -> Duration64 {
@@ -409,7 +396,7 @@ mod tests {
         let mut rl = RateLimiter::new(
             RateLimit::per_second(1000, 1),
             RateLimit::per_second(1000, 1),
-            at(1_000_000_000),
+            at(NANOS_PER_SEC_U64),
         );
         // Spend the token, then drop three records at the same instant — the
         // window starts at the first drop (t=0).
@@ -422,14 +409,14 @@ mod tests {
         // Once the full interval has elapsed since the first drop, one report
         // coalesces all three drops.
         let report = rl
-            .take_due_report(Stream::Runtime, at(1_000_000_000))
+            .take_due_report(Stream::Runtime, at(NANOS_PER_SEC_U64))
             .expect("report due");
         assert_eq!(
             report,
             DropReport {
                 stream: Stream::Runtime,
                 count: 3,
-                window: Duration64::from_nanos(1_000_000_000),
+                window: Duration64::from_nanos(NANOS_PER_SEC_U64),
             }
         );
         // Draining resets the window: nothing pending now.
@@ -458,5 +445,16 @@ mod tests {
             at(1),
         );
         assert_eq!(rl.admit(Stream::Runtime, at(0)), RateDecision::Admit);
+    }
+
+    #[test]
+    fn a_rate_past_a_billion_a_second_still_charges_each_record() {
+        let mut rl = RateLimiter::new(
+            RateLimit::per_second(u32::MAX, 1),
+            RateLimit::per_second(u32::MAX, 1),
+            at(1),
+        );
+        assert_eq!(rl.admit(Stream::Runtime, at(0)), RateDecision::Admit);
+        assert_eq!(rl.admit(Stream::Runtime, at(0)), RateDecision::Drop);
     }
 }

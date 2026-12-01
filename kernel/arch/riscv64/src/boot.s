@@ -58,12 +58,9 @@ _start:
     j       .Lpoison_guard
 .Lpoison_guard_done:
 
-    # Record the boot hartid in `tp` so `smp::current_hartid` recovers
-    # this hart's identity from a per-CPU register, exactly as the
-    # secondary stub (`smp.s`) does for every other hart. `a0` still
-    # holds the SBI-handed hartid here (the bss loop touched only
-    # `t0`/`t1`).
-    mv      tp, a0
+    # tp = the boot CPU's dense id, which `smp::current_cpu` reads back as
+    # the secondary stub (`smp.s`) arranges for every other hart.
+    li      tp, {BOOT_CPU}
 
     # Hand (hartid, dtb) to the Rust entry. `a0`/`a1` already hold the
     # SBI hand-off values, so they pass straight through. It does not

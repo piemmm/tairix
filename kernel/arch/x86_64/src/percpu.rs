@@ -26,10 +26,9 @@
 //! [`PerCpuStorage::register`] before the first `init`. The per-CPU
 //! entry points then index the registered slices, bounds-checked against
 //! the published length; before registration — or for an out-of-range
-//! index — they fail closed with [`InitError::CpuIndexOutOfRange`]. This mirrors the aarch64
-//! `smp::SecondaryStackPool` / riscv64 `smp::SecondaryStackPool`
-//! caller-sized secondary-bring-up pools and the crate's own
-//! `crate::kernel_arch::X86_64ArchStorage`.
+//! index — they fail closed with [`InitError::CpuIndexOutOfRange`], as the
+//! other ports' caller-sized secondary stacks (`tairix_arch_api::CpuSlots`)
+//! and the crate's own `crate::kernel_arch::X86_64ArchStorage` do.
 //!
 //! # Why one IDT per CPU?
 //!
@@ -587,7 +586,7 @@ pub unsafe fn install_vector(cpu_index: usize, vector: u8, handler: u64) -> Resu
 /// Install the ring-0 stack the CPU loads into `RSP` on a ring-3 → ring-0
 /// CPU exception or hardware interrupt — the `TSS.RSP0` the hardware reads
 /// on every privilege-raising transition, distinct from the `syscall`
-/// entry stack [`crate::syscall_entry::install_kernel_rsp0`] keeps in the
+/// entry stack the `syscall` entry's `install_kernel_rsp0` keeps in the
 /// per-CPU TLS.
 ///
 /// [`init`] does **not** set `RSP0`: the `syscall` path pivots onto its own

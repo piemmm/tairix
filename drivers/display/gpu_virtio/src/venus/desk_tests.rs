@@ -1,5 +1,5 @@
-//! The desk's turns, held white-box on one thread: the host's locks never
-//! park, so a waiting thread would only spin.
+//! The desk's turns, held white-box on one thread, so each step a turn takes is
+//! seen as it is taken.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;

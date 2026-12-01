@@ -17,11 +17,10 @@ use tairix_input::{Key, Modifiers, NamedKey};
 use super::{Drive, DriveChange, DrivePanels, DriveSample, TitleKeyed};
 use crate::mount::{MountAct, Titling};
 use crate::places::Retitler;
+use tairix_abi::time::NANOS_PER_SEC_U64 as SECOND;
 
 /// An `NVMe` namespace.
 const NVME: BlkMedium = BlkMedium::of_transport(BlkTransport::Nvme);
-
-const SECOND: u64 = 1_000_000_000;
 
 /// A volume mounted at `/Storage/Backup`, `free` of its 1000 4 KiB blocks
 /// unallocated.

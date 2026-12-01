@@ -1,10 +1,12 @@
 //! How long a controller waits on its bus before giving a transaction up.
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
+
 /// The longest a target may hold the bus still before its controller gives
 /// the transaction up. UM10204 §3.1.9 puts no bound on a stretch; one second
 /// is nearly thirty times `SMBus` 3.1's longest (`tTIMEOUT`, 35 ms), so only a
 /// wedged target outlasts it.
-pub const STALL_ALLOWANCE_NS: u64 = 1_000_000_000;
+pub const STALL_ALLOWANCE_NS: u64 = NANOS_PER_SEC_U64;
 
 /// Bit periods one byte costs on the wire: eight data bits and the
 /// acknowledge.
@@ -13,8 +15,6 @@ const BITS_PER_BYTE: u64 = 9;
 /// Byte periods a message's START and address byte, and a STOP, add.
 const FRAMING_BYTES: u64 = 2;
 
-const NS_PER_S: u64 = 1_000_000_000;
-
 /// How long `bytes` bytes and one message's framing take on a bus clocked at
 /// `scl_hz`; a stopped clock is taken as the slowest one.
 #[must_use]
@@ -22,7 +22,7 @@ pub fn wire_ns(bytes: u64, scl_hz: u64) -> u64 {
     bytes
         .saturating_add(FRAMING_BYTES)
         .saturating_mul(BITS_PER_BYTE)
-        .saturating_mul(NS_PER_S)
+        .saturating_mul(NANOS_PER_SEC_U64)
         .div_ceil(scl_hz.max(1))
 }
 

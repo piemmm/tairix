@@ -4,7 +4,7 @@
 //!
 //! The binary is a thin wrapper around [`tairix_kernel::boot`]: it
 //! supplies the `#[global_allocator]`, the `#[panic_handler]`, the
-//! `extern "C" fn kernel_main` symbol the arch trampoline calls, and
+//! `unsafe extern "C" fn kernel_main` symbol the arch trampoline calls, and
 //! the production COM1-backed log/audit sinks. Everything else — the
 //! Multiboot2/ACPI parse, the `X86_64Arch` construction, per-CPU
 //! init, the fail-closed syscall dispatch callback — lives in the
@@ -58,21 +58,29 @@ mod kernel {
     /// console (the audit sink is intercepted by the QEMU
     /// integration test's bin only — see
     /// `tests/integration/kernel_arch_boot`).
+    ///
+    /// # Safety
+    ///
+    /// Called once, by the trampoline on the BSP with interrupts disabled,
+    /// with the address it received: the state and record `boot` requires.
     #[no_mangle]
-    pub extern "C" fn kernel_main(boot_info: u64) -> ! {
+    pub unsafe extern "C" fn kernel_main(boot_info: u64) -> ! {
         // Log stream: the raw COM1 sink. Audit stream: the fan-out that both
         // renders to COM1 and retains the trail in the tail-able boot audit
         // ring the pre-boot Supervisor reads (`plans/NEW-SUPERVISOR.md`).
         let _ = tairix_kernel_core::install_boot_log_tail(
             &tairix_kernel::x86_64::boot::BOOT_AUDIT_RING,
         );
-        boot(
-            boot_info,
-            &ALLOCATOR,
-            &tairix_kernel::console_layout::LOG_SINK,
-            &tairix_kernel::x86_64::boot::AUDIT_SINK,
-            tairix_log::Level::Info,
-        )
+        // SAFETY: this entry's own contract is `boot`'s.
+        unsafe {
+            boot(
+                boot_info,
+                &ALLOCATOR,
+                &tairix_kernel::console_layout::LOG_SINK,
+                &tairix_kernel::x86_64::boot::AUDIT_SINK,
+                tairix_log::Level::Info,
+            )
+        }
     }
 }
 
@@ -81,7 +89,7 @@ mod kernel {
 // `plans/PI.md` Stage P1. A thin wrapper around
 // [`tairix_kernel::aarch64::boot::boot`]: it supplies the
 // `#[global_allocator]`, the `#[panic_handler]`, and the
-// `extern "C" fn kernel_main(dtb)` symbol the aarch64 boot trampoline
+// `unsafe extern "C" fn kernel_main(dtb)` symbol the aarch64 boot trampoline
 // (`tairix_arch_aarch64`'s `boot.s` → `entry.rs`) calls, then hands off
 // to the boot pipeline with the port's PL011-backed console sink.
 #[cfg(all(freestanding, kernel_isa = "aarch64"))]
@@ -123,20 +131,29 @@ mod kernel {
     /// `tests/integration/kernel_arch_boot_aarch64`) and the device-manager
     /// vertical replaces the hardware-tree source (see
     /// `tests/integration/devmgr_hwtree_qemu_aarch64`).
+    ///
+    /// # Safety
+    ///
+    /// Called once, on the boot CPU, by the arch entry once it has the CPU on
+    /// the kernel root, with the tree it mapped read only for the kernel's
+    /// life, or `0`: the state and tree `boot::boot` requires.
     #[no_mangle]
-    pub extern "C" fn kernel_main(dtb: u64) -> ! {
+    pub unsafe extern "C" fn kernel_main(dtb: u64) -> ! {
         // Log stream: the raw PL011 sink. Audit stream: the fan-out that both
         // renders to the PL011 and retains the trail in the tail-able boot
         // audit ring the pre-boot Supervisor reads (`plans/NEW-SUPERVISOR.md`).
         let _ = tairix_kernel_core::install_boot_log_tail(&boot::BOOT_AUDIT_RING);
-        boot::boot(
-            dtb,
-            &ALLOCATOR,
-            &tairix_kernel::console_layout::LOG_SINK,
-            &boot::AUDIT_SINK,
-            tairix_log::Level::Info,
-            &tairix_kernel::hwtree_store::HW_TREE_SOURCE,
-        )
+        // SAFETY: this entry's own contract is `boot`'s.
+        unsafe {
+            boot::boot(
+                dtb,
+                &ALLOCATOR,
+                &tairix_kernel::console_layout::LOG_SINK,
+                &boot::AUDIT_SINK,
+                tairix_log::Level::Info,
+                &tairix_kernel::hwtree_store::HW_TREE_SOURCE,
+            )
+        }
     }
 }
 
@@ -145,7 +162,7 @@ mod kernel {
 // `plans/PI.md` RV-P1. A thin wrapper around
 // [`tairix_kernel::riscv64::boot::boot`]: it supplies the
 // `#[global_allocator]`, the `#[panic_handler]`, and the
-// `extern "C" fn kernel_main(hartid, dtb)` symbol the riscv64 boot
+// `unsafe extern "C" fn kernel_main(hartid, dtb)` symbol the riscv64 boot
 // trampoline (`tairix_arch_riscv64`'s `boot.s` → `entry.rs`) calls, then
 // hands off to the boot pipeline with the port's SBI-backed console sink.
 #[cfg(all(freestanding, kernel_isa = "riscv64"))]
@@ -186,21 +203,29 @@ mod kernel {
     /// streams go to the same serial console; the boot-completed QEMU
     /// vertical replaces the audit sink (see
     /// `tests/integration/kernel_arch_boot_riscv64`).
+    ///
+    /// # Safety
+    ///
+    /// Called once, by the trampoline on the boot hart, with `a0` and `a1` as
+    /// OpenSBI handed them: the state and tree `boot::boot` requires.
     #[no_mangle]
-    pub extern "C" fn kernel_main(hartid: u64, dtb: u64) -> ! {
+    pub unsafe extern "C" fn kernel_main(hartid: u64, dtb: u64) -> ! {
         // Log stream: the raw SBI sink. Audit stream: the fan-out that both
         // renders to the SBI console and retains the trail in the tail-able
         // boot audit ring the pre-boot Supervisor reads
         // (`plans/NEW-SUPERVISOR.md`).
         let _ = tairix_kernel_core::install_boot_log_tail(&boot::BOOT_AUDIT_RING);
-        boot::boot(
-            hartid,
-            dtb,
-            &ALLOCATOR,
-            &tairix_kernel::console_layout::LOG_SINK,
-            &boot::AUDIT_SINK,
-            tairix_log::Level::Info,
-        )
+        // SAFETY: this entry's own contract is `boot`'s.
+        unsafe {
+            boot::boot(
+                hartid,
+                dtb,
+                &ALLOCATOR,
+                &tairix_kernel::console_layout::LOG_SINK,
+                &boot::AUDIT_SINK,
+                tairix_log::Level::Info,
+            )
+        }
     }
 }
 

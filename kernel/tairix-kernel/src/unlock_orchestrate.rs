@@ -125,8 +125,8 @@ pub trait UnlockConsole: Sync {
 }
 
 /// What every floor bring-up runs with: the unlock kthread's capability
-/// context, the frames the device's DMA is carved from, and the firmware's
-/// device-tree pointer (`0` where none was handed over).
+/// context, the frames the device's DMA is carved from, and the device tree
+/// the boot read.
 #[derive(Clone, Copy)]
 pub struct FloorEnv {
     /// The unlock kthread's capability context, which every map and carve
@@ -134,8 +134,19 @@ pub struct FloorEnv {
     pub caller: &'static TaskCapabilities,
     /// The frames the device's DMA is carved from.
     pub frames: &'static FrameAllocator,
-    /// The firmware's device-tree pointer.
-    pub dtb: u64,
+    /// The device tree the boot read, if it was handed one.
+    pub dtb: Option<&'static [u8]>,
+}
+
+impl FloorEnv {
+    /// The device tree the bring-up walks, or why the unlock cannot go on.
+    ///
+    /// # Errors
+    ///
+    /// The boot was handed no tree.
+    pub fn tree(&self) -> Result<&'static [u8], &'static str> {
+        self.dtb.ok_or("root-unlock: no device tree; root unbound")
+    }
 }
 
 /// What a port supplies the shared root unlock: its console, the log its
@@ -295,7 +306,7 @@ fn run_unlock<P: UnlockPort>(
     port: &'static P,
     yielder: &mut dyn YieldHandle,
     binding: &RootBlockBinding,
-    dtb: u64,
+    dtb: Option<&'static [u8]>,
     frames: &'static FrameAllocator,
     caps: CapabilitySet,
     env: UnlockEnv,

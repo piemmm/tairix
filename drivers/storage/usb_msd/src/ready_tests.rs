@@ -1,8 +1,7 @@
 use alloc::vec::Vec;
 
 use super::*;
-
-const SECOND: u64 = 1_000_000_000;
+use tairix_abi::time::NANOS_PER_SEC_U64 as SECOND;
 
 fn sense(key: u8, asc: u8, ascq: u8) -> Sense {
     Sense { key, asc, ascq }

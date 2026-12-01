@@ -9,13 +9,13 @@
 
 use tairix_abi::fs::{DirChangeBatch, DirWatchStatus};
 use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
-use tairix_abi::{Errno, NoticeTopic};
+use tairix_abi::{Errno, NoticeTopic, NANOS_PER_SEC_U64};
 
 use crate::{Dir, WaitSet};
 
 /// The shortest time between two reports of a storm of changes to a followed
 /// file's directory; an isolated change reports at once.
-const STORM_LATENCY_NS: u64 = 1_000_000_000;
+const STORM_LATENCY_NS: u64 = NANOS_PER_SEC_U64;
 
 /// Change batches one drain reads before the file is read anyway, so a
 /// directory changing without pause cannot hold its follower.

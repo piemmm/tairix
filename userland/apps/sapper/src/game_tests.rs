@@ -93,7 +93,11 @@ fn a_new_game_is_ready_with_the_clock_at_zero() {
     let game = game();
     assert_eq!(game.board().phase(), Phase::Ready);
     assert_eq!(game.elapsed_secs(0), 0);
-    assert_eq!(game.elapsed_secs(60 * SECOND_NS), 0, "not started yet");
+    assert_eq!(
+        game.elapsed_secs(60 * NANOS_PER_SEC_U64),
+        0,
+        "not started yet"
+    );
     assert_eq!(
         game.deadline_ns(0, RATE),
         None,
@@ -104,12 +108,12 @@ fn a_new_game_is_ready_with_the_clock_at_zero() {
 #[test]
 fn the_first_click_starts_the_clock_and_the_game() {
     let mut game = game();
-    let start = 5 * SECOND_NS;
+    let start = 5 * NANOS_PER_SEC_U64;
     let reaction = click(&mut game, Coord::new(4, 4), PointerButton::Primary, start);
     assert!(reaction.changed);
     assert_eq!(game.board().phase(), Phase::Playing);
     assert_eq!(game.elapsed_secs(start), 0);
-    assert_eq!(game.elapsed_secs(start + 3 * SECOND_NS), 3);
+    assert_eq!(game.elapsed_secs(start + 3 * NANOS_PER_SEC_U64), 3);
 }
 
 #[test]
@@ -119,7 +123,7 @@ fn a_mark_alone_does_not_start_the_clock() {
     let mut game = game();
     click(&mut game, Coord::new(4, 4), PointerButton::Secondary, 0);
     assert_eq!(game.board().phase(), Phase::Ready);
-    assert_eq!(game.elapsed_secs(9 * SECOND_NS), 0);
+    assert_eq!(game.elapsed_secs(9 * NANOS_PER_SEC_U64), 0);
 }
 
 // --- The wake deadline --------------------------------------------------
@@ -130,10 +134,13 @@ fn a_running_game_asks_only_for_its_next_whole_second() {
     let start = 1_000;
     click(&mut game, Coord::new(15, 8), PointerButton::Primary, start);
     // Past the reveal cascade, the clock is the only thing left to wake for.
-    let quiet = start + 10 * SECOND_NS;
+    let quiet = start + 10 * NANOS_PER_SEC_U64;
     let mut region = damage::sink();
     game.tick(quiet, &mut region);
-    assert_eq!(game.deadline_ns(quiet, RATE), Some(start + 11 * SECOND_NS));
+    assert_eq!(
+        game.deadline_ns(quiet, RATE),
+        Some(start + 11 * NANOS_PER_SEC_U64)
+    );
 }
 
 #[test]
@@ -154,7 +161,7 @@ fn a_finished_game_owes_no_wake_once_its_animation_ends() {
     let mine = first_mine(&mut game, 4);
     click(&mut game, mine, PointerButton::Primary, 0);
     assert_eq!(game.board().phase(), Phase::Lost);
-    let settled = 10 * SECOND_NS;
+    let settled = 10 * NANOS_PER_SEC_U64;
     let mut region = damage::sink();
     game.tick(settled, &mut region);
     assert_eq!(
@@ -171,17 +178,17 @@ fn a_tick_reports_the_clock_only_when_the_reading_moves() {
     click(&mut game, Coord::new(4, 4), PointerButton::Primary, start);
     // Past the cascade so the animation is not what reports.
     let mut region = damage::sink();
-    game.tick(start + 5 * SECOND_NS, &mut region);
+    game.tick(start + 5 * NANOS_PER_SEC_U64, &mut region);
 
     let mut quiet = damage::sink();
     assert!(
-        !game.tick(start + 5 * SECOND_NS + 1, &mut quiet),
+        !game.tick(start + 5 * NANOS_PER_SEC_U64 + 1, &mut quiet),
         "the same second reports nothing"
     );
     assert!(quiet.is_empty());
 
     let mut moved = damage::sink();
-    assert!(game.tick(start + 6 * SECOND_NS, &mut moved));
+    assert!(game.tick(start + 6 * NANOS_PER_SEC_U64, &mut moved));
     assert!(covers(&moved, game.layout.clock));
 }
 
@@ -192,7 +199,7 @@ fn a_clock_at_its_last_reading_stops_asking_to_be_woken() {
     let mut game = game();
     let start = 0;
     click(&mut game, Coord::new(4, 4), PointerButton::Primary, start);
-    let capped = u64::from(MAX_TIME_SECS) * SECOND_NS;
+    let capped = u64::from(MAX_TIME_SECS) * NANOS_PER_SEC_U64;
     let mut region = damage::sink();
     game.tick(capped, &mut region);
     assert_eq!(game.elapsed_secs(capped), MAX_TIME_SECS);
@@ -204,7 +211,7 @@ fn a_clock_at_its_last_reading_stops_asking_to_be_woken() {
     assert_eq!(game.deadline_ns(capped * 2, RATE), None);
 
     // One second short of the cap it is still ticking.
-    let short = capped - SECOND_NS;
+    let short = capped - NANOS_PER_SEC_U64;
     assert!(game.deadline_ns(short, RATE).is_some());
 }
 
@@ -337,7 +344,7 @@ fn clicking_the_new_game_button_starts_a_fresh_board() {
     let (reaction, _) = click_at(&mut game, face, PointerButton::Primary, 0);
     assert!(reaction.changed);
     assert_eq!(game.board().phase(), Phase::Ready);
-    assert_eq!(game.elapsed_secs(9 * SECOND_NS), 0);
+    assert_eq!(game.elapsed_secs(9 * NANOS_PER_SEC_U64), 0);
 }
 
 #[test]
@@ -567,22 +574,26 @@ fn play_to_win(game: &mut Game, seed: u64, now_ns: u64) -> Reaction {
 #[test]
 fn winning_records_a_best_time_and_freezes_the_clock() {
     let mut game = game();
-    let finish = 42 * SECOND_NS;
+    let finish = 42 * NANOS_PER_SEC_U64;
     let reaction = play_to_win(&mut game, 7, finish);
     assert_eq!(game.board().phase(), Phase::Won);
     assert!(reaction.record, "a first win is always a best time");
     assert_eq!(game.best_times().best(Difficulty::Beginner), Some(42));
-    assert_eq!(game.elapsed_secs(finish + 60 * SECOND_NS), 42, "frozen");
+    assert_eq!(
+        game.elapsed_secs(finish + 60 * NANOS_PER_SEC_U64),
+        42,
+        "frozen"
+    );
 }
 
 #[test]
 fn a_slower_second_win_is_not_recorded() {
     let mut game = game();
-    play_to_win(&mut game, 7, 20 * SECOND_NS);
+    play_to_win(&mut game, 7, 20 * NANOS_PER_SEC_U64);
     let best = game.best_times();
     let mut region = damage::sink();
     game.restart(&mut region);
-    let reaction = play_to_win(&mut game, 8, 90 * SECOND_NS);
+    let reaction = play_to_win(&mut game, 8, 90 * NANOS_PER_SEC_U64);
     assert_eq!(game.board().phase(), Phase::Won);
     assert!(!reaction.record, "slower than the standing best");
     assert_eq!(game.best_times(), best);
@@ -592,7 +603,7 @@ fn a_slower_second_win_is_not_recorded() {
 fn a_win_on_a_custom_board_records_nothing() {
     let custom = Difficulty::Custom(Dimensions::new(5, 5, 1).expect("legal"));
     let mut game = game_of(custom);
-    let reaction = play_to_win(&mut game, 7, 3 * SECOND_NS);
+    let reaction = play_to_win(&mut game, 7, 3 * NANOS_PER_SEC_U64);
     assert_eq!(game.board().phase(), Phase::Won);
     assert!(!reaction.record);
     assert_eq!(game.best_times(), BestTimes::default());
@@ -823,12 +834,12 @@ fn a_game_renders_at_every_stage_without_panicking() {
         let font = BitmapFont::monospace(14);
         game.render(&mut surface, &theme, font, 0);
         click(&mut game, Coord::new(4, 4), PointerButton::Primary, 0);
-        for now in [0, 50_000_000, 400_000_000, 5 * SECOND_NS] {
+        for now in [0, 50_000_000, 400_000_000, 5 * NANOS_PER_SEC_U64] {
             game.render(&mut surface, &theme, font, now);
         }
         let mine = first_mine(&mut game, 4);
         click(&mut game, mine, PointerButton::Primary, 0);
-        for now in [0, 200_000_000, 2 * SECOND_NS] {
+        for now in [0, 200_000_000, 2 * NANOS_PER_SEC_U64] {
             game.render(&mut surface, &theme, font, now);
         }
     }

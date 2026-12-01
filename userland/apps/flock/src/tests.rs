@@ -4,6 +4,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::Errno;
 use tairix_help::{HelpSource, SourceError};
 
@@ -165,7 +166,7 @@ fn a_malformed_value_is_a_usage_error_rather_than_a_guess() {
 fn a_timeout_too_large_to_express_in_nanoseconds_is_refused_not_saturated() {
     // Saturating would turn a typo into an unbounded wait, which is the one
     // thing a `-w` caller asked not to happen.
-    let huge = alloc::format!("{}", u64::MAX / 1_000_000_000 + 1);
+    let huge = alloc::format!("{}", u64::MAX / NANOS_PER_SEC_U64 + 1);
     assert_eq!(parse(&["-w", &huge, "f", "c"]), Err(FlockError::Usage));
 }
 

@@ -7,11 +7,7 @@
 /// Nanoseconds since power-on.
 pub type Nanos = u64;
 
-/// Nanoseconds in a second.
-pub const NANOS_PER_SECOND: u64 = 1_000_000_000;
-
-/// Nanoseconds in a millisecond.
-pub const NANOS_PER_MILLISECOND: u64 = NANOS_PER_SECOND / 1000;
+pub use tairix_abi::time::{NANOS_PER_MILLI, NANOS_PER_SEC_U64};
 
 /// The largest denominator a rate is held with: any tick count times it
 /// and a second's nanoseconds stays within `u128`, so every conversion is
@@ -95,7 +91,7 @@ impl Hertz {
     #[must_use]
     pub fn ticks_at(self, t: Nanos) -> u64 {
         let ticks = u128::from(t) * u128::from(self.num)
-            / (u128::from(self.den) * u128::from(NANOS_PER_SECOND));
+            / (u128::from(self.den) * u128::from(NANOS_PER_SEC_U64));
         u64::try_from(ticks).unwrap_or(u64::MAX)
     }
 
@@ -103,7 +99,7 @@ impl Hertz {
     /// nanosecond, so `ticks_at(time_of(n)) >= n`.
     #[must_use]
     pub fn time_of(self, ticks: u64) -> Nanos {
-        let scaled = u128::from(ticks) * u128::from(self.den) * u128::from(NANOS_PER_SECOND);
+        let scaled = u128::from(ticks) * u128::from(self.den) * u128::from(NANOS_PER_SEC_U64);
         let t = scaled.div_ceil(u128::from(self.num));
         u64::try_from(t).unwrap_or(u64::MAX)
     }
@@ -235,7 +231,7 @@ impl Clock {
     pub fn first_tick_at(&self, t: Nanos) -> u64 {
         let elapsed = t.saturating_sub(self.base_time);
         let ticks = u128::from(elapsed) * u128::from(self.rate.num);
-        let per = u128::from(self.rate.den) * u128::from(NANOS_PER_SECOND);
+        let per = u128::from(self.rate.den) * u128::from(NANOS_PER_SEC_U64);
         let ticks = ticks.div_ceil(per);
         self.base_ticks
             .saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX))
@@ -336,10 +332,10 @@ mod tests {
     #[test]
     fn ticks_and_times_round_trip_without_drift() {
         let pit = Hertz::PIT;
-        assert_eq!(pit.ticks_at(NANOS_PER_SECOND), 1_193_181);
+        assert_eq!(pit.ticks_at(NANOS_PER_SEC_U64), 1_193_181);
         // A day of 18.2 Hz timer ticks lands on the same instant however it
         // is reached.
-        let day = 86_400 * NANOS_PER_SECOND;
+        let day = 86_400 * NANOS_PER_SEC_U64;
         let ticks = pit.ticks_at(day);
         assert!(pit.time_of(ticks) <= day);
         assert_eq!(pit.ticks_at(pit.time_of(ticks)), ticks);
@@ -384,11 +380,14 @@ mod tests {
         let at = clock.time_of(4_772_727);
         clock.set_rate(Hertz::whole(10_000_000).unwrap(), 4_772_727);
         assert_eq!(clock.time_of(4_772_727), at);
-        assert_eq!(clock.time_of(4_772_727 + 10_000_000), at + NANOS_PER_SECOND);
+        assert_eq!(
+            clock.time_of(4_772_727 + 10_000_000),
+            at + NANOS_PER_SEC_U64
+        );
         let second = 4_772_727 + 10_000_000;
-        assert_eq!(clock.first_tick_at(at + NANOS_PER_SECOND), second);
-        assert_eq!(clock.ticks_by(at + NANOS_PER_SECOND), second);
-        assert_eq!(clock.ticks_by(at + NANOS_PER_SECOND - 1), second - 1);
+        assert_eq!(clock.first_tick_at(at + NANOS_PER_SEC_U64), second);
+        assert_eq!(clock.ticks_by(at + NANOS_PER_SEC_U64), second);
+        assert_eq!(clock.ticks_by(at + NANOS_PER_SEC_U64 - 1), second - 1);
     }
 
     #[test]

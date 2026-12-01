@@ -23,7 +23,7 @@ use tairix_abi::sysinfo::{
     ResourceLimitRecord, SeatRecord, SysinfoQueryId, SysinfoRequestHeader, SystemIdentity, Uptime,
     VolumeIoHealthRecord, CPU_INFO_FLAG_FREQ_MEASURED, MACHINE_ID_LEN, VOLUME_ID_LEN,
 };
-use tairix_abi::{Duration64, Errno, ProcId, SchedPriority, Time64};
+use tairix_abi::{Duration64, Errno, ProcId, SchedPriority, Time64, NANOS_PER_SEC_U64};
 use tairix_procinfo::Transport;
 
 use super::{probe_scopes, Absence, DegradedField, Sampler, ScopeVerdicts};
@@ -295,8 +295,6 @@ fn granted() -> ScopeVerdicts {
     }
 }
 
-const NS: u64 = 1_000_000_000;
-
 /// A system identity carrying `hostname`, otherwise unremarkable.
 fn identity(hostname: &[u8]) -> SystemIdentity {
     SystemIdentity::new([7u8; MACHINE_ID_LEN], 1, 2, 3, hostname).expect("a valid identity")
@@ -350,7 +348,7 @@ fn sampled(fixture: &Fixture, ticks: u64) -> super::Sample {
     let mut sampler = Sampler::new(granted());
     let mut last = None;
     for i in 0..ticks {
-        last = Some(sampler.sample(fixture, i * NS));
+        last = Some(sampler.sample(fixture, i * NANOS_PER_SEC_U64));
     }
     last.expect("at least one sample")
 }
@@ -691,7 +689,7 @@ fn second_sample_picks_the_highest_delta_task() {
         process(1, a, ProcessState::Running, 100 + 200_000_000, b"alpha"),
         process(2, b, ProcessState::Running, 100 + 900_000_000, b"beta"),
     ]);
-    let sample = sampler.sample(&fixture, NS);
+    let sample = sampler.sample(&fixture, NANOS_PER_SEC_U64);
     let top = sample.top_task.expect("a top task after two samples");
     assert_eq!(top.name.as_slice(), b"beta");
     // 0.9s of CPU-time delta over a 1s interval -> 900 permille.
@@ -758,7 +756,7 @@ fn a_sandbox_worker_is_folded_into_the_program_that_started_it() {
     // The desktop itself does little, its decoder a lot, the editor in between:
     // together the desktop is the busiest program.
     fixture.set_processes(at(100_000_000, 500_000_000, 400_000_000));
-    let sample = sampler.sample(&fixture, NS);
+    let sample = sampler.sample(&fixture, NANOS_PER_SEC_U64);
     let names: alloc::vec::Vec<&[u8]> = sample
         .processes
         .iter()
@@ -829,7 +827,7 @@ fn a_pid_reused_across_lifetimes_is_not_confused_via_proc_id() {
         5,
         b"new"
     )]);
-    let sample = sampler.sample(&fixture, NS);
+    let sample = sampler.sample(&fixture, NANOS_PER_SEC_U64);
     // The only candidate has a zero delta (first sight), so it is still the
     // (uninteresting) top task at 0 permille.
     let top = sample.top_task.expect("a candidate exists");
@@ -846,13 +844,13 @@ fn process_list_failure_degrades_once_and_leaves_history_intact() {
     let _ = sampler.sample(&fixture, 0);
 
     fixture.process_answer = Answer::Fail;
-    let sample = sampler.sample(&fixture, NS);
+    let sample = sampler.sample(&fixture, NANOS_PER_SEC_U64);
     assert_eq!(sample.stopped_count, 0);
     assert!(sample.top_task.is_none());
     assert_eq!(sample.degradations, alloc::vec![DegradedField::ProcessList]);
 
     // A second consecutive failure does not repeat the notice.
-    let sample = sampler.sample(&fixture, 2 * NS);
+    let sample = sampler.sample(&fixture, 2 * NANOS_PER_SEC_U64);
     assert!(sample.degradations.is_empty());
 }
 
@@ -909,7 +907,7 @@ fn cpu_busy_permille_is_a_delta_on_later_samples() {
         busy_ns: 100 + 750,
         idle_ns: 100 + 250,
     }]);
-    let sample = sampler.sample(&fixture, NS);
+    let sample = sampler.sample(&fixture, NANOS_PER_SEC_U64);
     assert_eq!(sample.cpu_busy_permille, Some(750));
 }
 
@@ -921,7 +919,7 @@ fn cpu_time_failure_degrades_once() {
     let sample = sampler.sample(&fixture, 0);
     assert_eq!(sample.cpu_busy_permille, None);
     assert_eq!(sample.degradations, alloc::vec![DegradedField::CpuTime]);
-    let sample = sampler.sample(&fixture, NS);
+    let sample = sampler.sample(&fixture, NANOS_PER_SEC_U64);
     assert!(sample.degradations.is_empty());
 }
 
@@ -953,7 +951,7 @@ fn memory_pressure_is_queried_only_every_fifth_sample() {
     });
     let mut sampler = Sampler::new(granted());
     for i in 0..7u64 {
-        let _ = sampler.sample(&fixture, i * NS);
+        let _ = sampler.sample(&fixture, i * NANOS_PER_SEC_U64);
     }
     let memory_queries = fixture
         .seen
@@ -988,7 +986,7 @@ fn memory_pressure_reading_is_carried_forward_between_queries() {
         ..MemoryPressureStats::default()
     });
     for i in 1..5u64 {
-        let sample = sampler.sample(&fixture, i * NS);
+        let sample = sampler.sample(&fixture, i * NANOS_PER_SEC_U64);
         let reading = sample.memory_pressure.expect("carried forward");
         assert_eq!(reading.band, 3);
     }
@@ -1010,7 +1008,7 @@ fn memory_pressure_failure_degrades_once_and_keeps_the_last_reading() {
     // Advance to the next memory-query cycle (sample index 5).
     let mut sample = None;
     for i in 1..6u64 {
-        sample = Some(sampler.sample(&fixture, i * NS));
+        sample = Some(sampler.sample(&fixture, i * NANOS_PER_SEC_U64));
     }
     let sample = sample.expect("at least one sample");
     assert_eq!(
@@ -1240,7 +1238,7 @@ fn a_core_first_seen_this_sample_reports_no_busy_share() {
     assert_eq!(first.core_busy[0].permille, None);
 
     fixture.set_cpu(alloc::vec![cpu_time(0, 1_500, 500)]);
-    let second = sampler.sample(&fixture, NS);
+    let second = sampler.sample(&fixture, NANOS_PER_SEC_U64);
     assert_eq!(second.core_busy[0].permille, Some(750));
 }
 
@@ -1261,7 +1259,7 @@ fn a_cores_share_follows_its_own_cpu_index_not_its_position() {
         cpu_time(1, 1_750, 1_250),
         cpu_time(0, 1_000, 1_000)
     ]);
-    let second = sampler.sample(&fixture, NS);
+    let second = sampler.sample(&fixture, NANOS_PER_SEC_U64);
     let share = |cpu: u32| {
         second
             .core_busy
@@ -1518,7 +1516,7 @@ fn the_cpu_inventorys_clock_is_a_live_reading_not_a_boot_fact() {
             r.to_le_bytes().to_vec()
         }),
     );
-    let second = sampler.sample(&fixture, NS);
+    let second = sampler.sample(&fixture, NANOS_PER_SEC_U64);
     let cpus = second.cpu_info.expect("inventory re-read");
     assert_eq!(cpus[0].current_freq_hz, 3_900_000_000);
     assert!(cpus[0].freq_measured());
@@ -1540,7 +1538,7 @@ fn an_unreadable_cpu_inventory_is_absent_rather_than_a_stale_clock() {
     // previous clock forward: a stale live figure is worse than an honest
     // absence, which the surface states as one.
     fixture.answer(SysinfoQueryId::CPU_INFO, Answer::Fail);
-    let second = sampler.sample(&fixture, NS);
+    let second = sampler.sample(&fixture, NANOS_PER_SEC_U64);
     assert!(second.cpu_info.is_none());
     assert_eq!(second.degradations, alloc::vec![DegradedField::CpuInfo]);
 }
@@ -1556,17 +1554,17 @@ fn a_static_reading_that_was_unavailable_is_retried_until_it_arrives() {
     assert_eq!(first.degradations, alloc::vec![DegradedField::Identity]);
 
     // Still unavailable: retried (it is not cached), and not re-announced.
-    let second = sampler.sample(&fixture, NS);
+    let second = sampler.sample(&fixture, NANOS_PER_SEC_U64);
     assert!(second.identity.is_none());
     assert!(second.degradations.is_empty());
     assert_eq!(fixture.count_of(SysinfoQueryId::SYSTEM_IDENTITY), 2);
 
     // Once the service answers, the retry lands it and it is then cached.
     fixture.answer(SysinfoQueryId::SYSTEM_IDENTITY, Answer::Serve);
-    let third = sampler.sample(&fixture, 2 * NS);
+    let third = sampler.sample(&fixture, 2 * NANOS_PER_SEC_U64);
     assert!(third.identity.is_some());
     assert_eq!(fixture.count_of(SysinfoQueryId::SYSTEM_IDENTITY), 3);
-    let fourth = sampler.sample(&fixture, 3 * NS);
+    let fourth = sampler.sample(&fixture, 3 * NANOS_PER_SEC_U64);
     assert!(fourth.identity.is_some());
     assert_eq!(fixture.count_of(SysinfoQueryId::SYSTEM_IDENTITY), 3);
 }
@@ -1596,7 +1594,7 @@ fn the_cadence_issues_only_the_fast_readings_on_the_second_sample() {
     let fixture = Fixture::new();
     let mut sampler = Sampler::new(granted());
     let _ = sampler.sample(&fixture, 0);
-    let _ = sampler.sample(&fixture, NS);
+    let _ = sampler.sample(&fixture, NANOS_PER_SEC_U64);
 
     for query in EVERY_SAMPLE {
         assert_eq!(fixture.count_of(query), 2, "{query:?} is a per-sample read");
@@ -1623,7 +1621,7 @@ fn the_interfaces_are_read_again_once_per_network_edge() {
     let mut sampler = Sampler::new(granted());
     let _ = sampler.sample(&fixture, 0);
     assert!(sampler.take_network_read(), "the start reads them");
-    let _ = sampler.sample(&fixture, NS);
+    let _ = sampler.sample(&fixture, NANOS_PER_SEC_U64);
     assert!(
         !sampler.take_network_read(),
         "a quiet sample reads nothing new"
@@ -1632,7 +1630,7 @@ fn the_interfaces_are_read_again_once_per_network_edge() {
     let mut degradations = Vec::new();
     sampler.refresh_network(&fixture, &mut degradations);
     assert!(sampler.take_network_read(), "the edge reads them again");
-    let _ = sampler.sample(&fixture, 2 * NS);
+    let _ = sampler.sample(&fixture, 2 * NANOS_PER_SEC_U64);
     assert!(!sampler.take_network_read());
     for query in ON_NOTICE {
         assert_eq!(
@@ -1651,7 +1649,7 @@ fn the_cadence_brings_the_slower_readings_round_again_on_their_own_cycles() {
     // Sixteen samples: indices 0..=15, so the memory cadence comes round at
     // 5, 10 and 15, and the inventory cadence at 15.
     for i in 0..16u64 {
-        let _ = sampler.sample(&fixture, i * NS);
+        let _ = sampler.sample(&fixture, i * NANOS_PER_SEC_U64);
     }
 
     for query in EVERY_SAMPLE {

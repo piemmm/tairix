@@ -29,6 +29,7 @@ use tairix_abi::driver::filesystem::{
     FilesystemRead, FilesystemStats, FilesystemWrite, NodeKind, NodeSecurity, VolumeHost,
 };
 use tairix_abi::driver::{DriverError, DriverHandle};
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_drv_fs_arxfs::{EntropySource, Keying, ARXFS};
 use tairix_kernel_core::fs::writeback;
 use tairix_kernel_core::fs::{LateFilesystem, NodeRef};
@@ -48,9 +49,6 @@ const VOLUME: u64 = 0x5742_0001;
 
 /// The window a removable volume is served — the class [`RamBlock`] declares.
 const REMOVABLE_WINDOW_NS: u64 = 30_000_000_000;
-
-/// One second, the spacing between the crowded-machine fixture's volumes.
-const ONE_SECOND_NS: u64 = 1_000_000_000;
 
 /// Deterministic entropy: the image never leaves the test, so a counter is
 /// the right source.
@@ -325,7 +323,7 @@ fn several_volumes_dirty_at_once_are_each_published_at_their_own_window() {
     for n in 1..=3u64 {
         // Each volume's transaction opens at a different reading, so each
         // takes its own deadline a second apart.
-        fixture.set_now(n * ONE_SECOND_NS);
+        fixture.set_now(n * NANOS_PER_SEC_U64);
         let volume = fixture.attach(VOLUME + n, u8::try_from(n).expect("small"));
         fixture.create(&volume, b"dirty");
         volumes.push(volume);
@@ -333,23 +331,23 @@ fn several_volumes_dirty_at_once_are_each_published_at_their_own_window() {
 
     assert_eq!(
         fixture.mounts.earliest_writeback_due(),
-        Some(ONE_SECOND_NS + REMOVABLE_WINDOW_NS),
+        Some(NANOS_PER_SEC_U64 + REMOVABLE_WINDOW_NS),
         "the volume that has waited longest is the one the flusher parks for"
     );
 
     // The first volume's window elapses; the other two are untouched.
-    let first_due = ONE_SECOND_NS + REMOVABLE_WINDOW_NS;
+    let first_due = NANOS_PER_SEC_U64 + REMOVABLE_WINDOW_NS;
     fixture.set_now(first_due);
     assert_eq!(
         writeback::publish_due(&fixture.mounts, sink(), first_due),
-        Some(2 * ONE_SECOND_NS + REMOVABLE_WINDOW_NS)
+        Some(2 * NANOS_PER_SEC_U64 + REMOVABLE_WINDOW_NS)
     );
     assert!(volumes[0].published(b"dirty"));
     assert!(!volumes[1].published(b"dirty"));
     assert!(!volumes[2].published(b"dirty"));
 
     // Then the rest, in one pass.
-    let last_due = 3 * ONE_SECOND_NS + REMOVABLE_WINDOW_NS;
+    let last_due = 3 * NANOS_PER_SEC_U64 + REMOVABLE_WINDOW_NS;
     fixture.set_now(last_due);
     assert_eq!(
         writeback::publish_due(&fixture.mounts, sink(), last_due),

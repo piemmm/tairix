@@ -1492,7 +1492,7 @@ fn announce_lease(seat_id: u64) {
 mod tests {
     /// Monotonic time the seat tests inject at. Well past any configured
     /// chatter window, so no test edge is judged against a stale release.
-    const TEST_NOW_NS: u64 = 1_000_000_000;
+    const TEST_NOW_NS: u64 = NANOS_PER_SEC_U64;
 
     /// The process every seat test injects pointer records as.
     const TEST_INJECTOR: u64 = 0x5EA7;
@@ -1501,7 +1501,7 @@ mod tests {
     const TEST_WINDOW_NS: u64 = DEFAULT_CLICK_DEBOUNCE_MS as u64 * MS;
 
     use tairix_abi::input::PointerButtonCode;
-    use tairix_abi::time::NANOS_PER_MILLI as MS;
+    use tairix_abi::time::{NANOS_PER_MILLI as MS, NANOS_PER_SEC_U64};
 
     /// A read checks the lease and takes its record under one hold of the
     /// seat's state, the hold a revoke and a new owner's input also take, so

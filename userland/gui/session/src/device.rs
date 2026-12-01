@@ -46,6 +46,7 @@ use alloc::collections::VecDeque;
 
 use tairix_abi::driver::input::SCROLL_UNITS_PER_DETENT;
 use tairix_abi::input::{PointerButtonCode, PointerInput, TimedPointer};
+use tairix_abi::time::NANOS_PER_SEC;
 use tairix_abi::touch::TouchFrame;
 use tairix_abi::Errno;
 use tairix_touch::{Gesture, Recogniser, SurfacePoint, TouchPress, TouchSettings};
@@ -557,7 +558,7 @@ impl WheelAxis {
             .saturating_sub(u128::from(first_units));
         let steady =
             u128::from(WHEEL_STEADY_RATE) * u128::from(SCROLL_UNITS_PER_DETENT.unsigned_abs());
-        let gain = since_first * 1_000_000_000 * 100 / (u128::from(span) * steady);
+        let gain = since_first * u128::from(NANOS_PER_SEC) * 100 / (u128::from(span) * steady);
         u16::try_from(gain.clamp(100, u128::from(WHEEL_MAX_GAIN_PERCENT))).unwrap_or(100)
     }
 }

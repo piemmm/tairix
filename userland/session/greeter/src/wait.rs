@@ -6,19 +6,13 @@
 //! enough puts its display to sleep; this module times those three.
 
 use tairix_abi::driver::display::RefreshRate;
-use tairix_abi::time::Duration64;
-use tairix_abi::WAITSET_TIMEOUT_NONE;
+use tairix_abi::time::{Duration64, NANOS_PER_MILLI, NANOS_PER_SEC_U64};
+use tairix_abi::NO_TIMEOUT_NS;
 use tairix_greeter::Cooldown;
-
-/// Nanoseconds in one second.
-const NANOS_PER_SEC: u64 = tairix_abi::time::NANOS_PER_SEC as u64;
-
-/// Milliseconds in one second, the unit a theme authors a duration in.
-const MILLIS_PER_SEC: u64 = 1_000;
 
 /// How long the login screen waits without input before it puts its display
 /// to sleep.
-pub const ENERGY_SAVING_AFTER_NS: u64 = 30 * 60 * NANOS_PER_SEC;
+pub const ENERGY_SAVING_AFTER_NS: u64 = 30 * 60 * NANOS_PER_SEC_U64;
 
 /// When the login screen last saw input, and so when it puts its display to
 /// sleep.
@@ -63,14 +57,14 @@ impl Idle {
 ///
 /// `clock` is the nanoseconds until the clock next changes, or `None` where
 /// it shows nothing that will: no trusted wall time is held, or the range
-/// holds no later minute. [`WAITSET_TIMEOUT_NONE`] means nothing either draws
+/// holds no later minute. [`NO_TIMEOUT_NS`] means nothing either draws
 /// changes until an input event arrives.
 #[must_use]
 pub fn park_timeout(clock: Option<u64>, cooldown_remaining: Duration64) -> u64 {
     match (clock, Cooldown::tick_of(cooldown_remaining)) {
         (Some(clock), Some(tick)) => clock.min(tick),
         (Some(only), None) | (None, Some(only)) => only,
-        (None, None) => WAITSET_TIMEOUT_NONE,
+        (None, None) => NO_TIMEOUT_NS,
     }
 }
 
@@ -83,7 +77,7 @@ pub fn park_timeout(clock: Option<u64>, cooldown_remaining: Duration64) -> u64 {
 /// frame that lands exactly on the end is still drawn.
 #[must_use]
 pub fn frame_budget(duration_ms: u16, refresh: RefreshRate) -> u32 {
-    let span = u64::from(duration_ms).saturating_mul(NANOS_PER_SEC / MILLIS_PER_SEC);
+    let span = u64::from(duration_ms).saturating_mul(NANOS_PER_MILLI);
     u32::try_from(span / refresh.frame_ns())
         .unwrap_or(u32::MAX)
         .saturating_add(1)

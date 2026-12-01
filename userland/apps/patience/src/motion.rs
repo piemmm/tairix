@@ -18,6 +18,7 @@
 use alloc::vec::Vec;
 
 use tairix_abi::driver::display::RefreshRate;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_geometry::{to_i32, Point, Rect, Region};
 use tairix_rng::{NonCryptoRng, RandU64};
 use tairix_theme::motion::ease_out;
@@ -219,7 +220,7 @@ pub struct Cascade {
 
 /// Nanoseconds per physics step: fine enough that a bounce is the same
 /// however the frames fall.
-const STEP_NS: u64 = 1_000_000_000 / 240;
+const STEP_NS: u64 = NANOS_PER_SEC_U64 / 240;
 /// The same step in seconds.
 const STEP: f64 = 1.0 / 240.0;
 /// The most steps one frame catches up: a frame that arrives very late jumps

@@ -10,6 +10,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_sync::SpinLock;
 
 use crate::memory::{Table, TableMemory};
@@ -18,7 +19,7 @@ use crate::{Clock, IommuError};
 /// The longest a family waits on its unit: a command batch, a register
 /// handshake. Generous, because a unit that answers late is not stuck, and
 /// fail closed past it.
-pub const COMMAND_BUDGET_NS: u64 = 1_000_000_000;
+pub const COMMAND_BUDGET_NS: u64 = NANOS_PER_SEC_U64;
 
 /// One command: two 64-bit words.
 pub type Command = [u64; 2];

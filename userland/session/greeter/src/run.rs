@@ -59,7 +59,7 @@ mod program {
     use tairix_abi::touch::TouchFrame;
     use tairix_abi::DriverError;
     use tairix_abi::NoticeTopic;
-    use tairix_abi::{Errno, WaitSetOp, WaitSourceKind, WAITSET_TIMEOUT_NONE};
+    use tairix_abi::{Errno, WaitSetOp, WaitSourceKind, NO_TIMEOUT_NS};
     use tairix_display::{
         establish_display, DisplayClient, FrameRing, FramesRefused, Presenter, RtDisplay,
         RtDisplayTransport, SwitchedOff,
@@ -485,7 +485,7 @@ mod program {
         loop {
             if wait {
                 let mut token = 0u64;
-                if tairix_rt::waitset_wait(set, WAITSET_TIMEOUT_NONE, &mut token) < 0 {
+                if tairix_rt::waitset_wait(set, NO_TIMEOUT_NS, &mut token) < 0 {
                     return Err(fail(EXIT_NO_WAITSET, "the display output's wait failed"));
                 }
             }

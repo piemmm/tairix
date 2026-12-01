@@ -133,7 +133,7 @@ pub struct TrapFrame {
     ///
     /// `tp` is both the RISC-V psABI thread pointer U-mode code may write
     /// freely and this port's per-hart kernel anchor
-    /// ([`crate::smp::current_hartid`]), so the vector spills the
+    /// ([`crate::smp::current_cpu`]), so the vector spills the
     /// interrupted value here and reloads the kernel's from the task's trap
     /// anchor before the handler runs. Making it frame-resident is what lets
     /// U-mode keep a thread pointer of its own across every trap and every
@@ -404,7 +404,7 @@ pub unsafe fn init_traps() {
 /// dispatch loop enables S-mode interrupts so it runs every in-kernel
 /// task/kthread preemptively, and masks them only
 /// around the idle park and before halt. Enabling `sstatus.SIE` in S-mode
-/// is safe because [`tairix_riscv64_trap_handler`] gates preemption on the
+/// is safe because `tairix_riscv64_trap_handler` gates preemption on the
 /// saved `SPP` — a timer tick taken in S-mode runs its (lock-free)
 /// accounting but never reschedules the kernel, and a supervisor
 /// external interrupt forwards to the lock-free PLIC dispatcher.
@@ -425,6 +425,24 @@ pub unsafe fn set_supervisor_interrupts(enabled: bool) {
         } else {
             core::arch::asm!("csrc sstatus, {}", in(reg) SSTATUS_SIE, options(nostack));
         }
+    }
+}
+
+/// Disable every interrupt source on this hart (`sie = 0`), whatever its
+/// firmware left: a secondary hart enables its own timer and reschedule IPI
+/// after this, and no device source, whose interrupts the boot hart alone
+/// claims.
+///
+/// # Safety
+///
+/// On the hart being armed, before it enables its own sources; it writes
+/// `sie` alone.
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+pub unsafe fn disable_interrupt_sources() {
+    // SAFETY: writing `sie` changes only which sources this hart takes. Not
+    // `nomem`: no memory access may move across a change to what interrupts it.
+    unsafe {
+        core::arch::asm!("csrw sie, zero", options(nostack));
     }
 }
 
@@ -629,7 +647,7 @@ unsafe fn trap_body(
                 // vector passed, valid for the duration of this read.
                 let f = unsafe { &*frame };
                 tairix_arch_api::userentry::note_user_entry(
-                    crate::smp::current_hartid(),
+                    crate::smp::current_cpu(),
                     f.sepc,
                     f.s0,
                     true,
@@ -744,7 +762,8 @@ unsafe fn trap_body(
                     // asm vector passed, which now saves the callee-saved
                     // set (incl. s0=fp) as well as the caller-saved GPRs.
                     let user_frame = unsafe { user_register_frame(frame) };
-                    if resolver(stval, write_fault, &raw const user_frame) {
+                    // SAFETY: `user_frame` lives on this stack across the call.
+                    if unsafe { resolver(stval, write_fault, &raw const user_frame) } {
                         return;
                     }
                 }
@@ -799,12 +818,12 @@ unsafe fn trap_body(
     if crate::preempt::is_supervisor_timer_interrupt(scause) {
         // Supervisor timer interrupt: drive the scheduler tick and
         // re-arm the SBI timer (which acknowledges `sip.STIP`).
-        crate::preempt::on_timer_interrupt();
+        crate::preempt::on_timer_interrupt(crate::smp::current_cpu());
     } else if crate::preempt::is_supervisor_software_interrupt(scause) {
         // Supervisor software interrupt: a directed IPI raised by the
         // SBI IPI extension. Acknowledge it (clear `sip.SSIP`) and run
         // the installed IPI callback.
-        crate::preempt::on_software_interrupt();
+        crate::preempt::on_software_interrupt(crate::smp::current_cpu());
     } else if is_supervisor_external_interrupt(scause) {
         if let Some(cb) = TRAP_DISPATCH_FN.load() {
             cb();
@@ -834,7 +853,7 @@ unsafe fn trap_body(
     // `sstatus.SIE` is ever enabled in S-mode; its reschedule is latched
     // and honoured at the interrupted syscall's completion instead.
     if from_user && (scause & SCAUSE_INTERRUPT_BIT) != 0 {
-        crate::preempt::on_u_mode_preempt_point(crate::smp::current_hartid());
+        crate::preempt::on_u_mode_preempt_point(crate::smp::current_cpu());
     }
 }
 
@@ -870,7 +889,8 @@ unsafe fn fatal_exception(scause: u64, stval: u64, frame: *const TrapFrame) -> !
             // backtrace.
             // SAFETY: as above.
             let user_frame = unsafe { user_register_frame(frame) };
-            let _ = terminate(sepc, &raw const user_frame);
+            // SAFETY: `user_frame` lives on this stack across the call.
+            let _ = unsafe { terminate(sepc, &raw const user_frame) };
         }
     }
     let fault = tairix_arch_api::fatal::KernelFault {

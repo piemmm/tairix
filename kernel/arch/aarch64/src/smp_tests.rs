@@ -53,7 +53,6 @@ fn cpu_validity_tracks_the_registered_pool() {
     static POOL: SecondaryStackPool<3> = SecondaryStackPool::new();
     static POOL2: SecondaryStackPool<2> = SecondaryStackPool::new();
 
-    reset_secondary_stacks_for_tests();
     // Fail closed before any pool is registered: every id is invalid, so
     // a `start_secondary` cannot select an unbacked stack slice.
     assert!(!is_valid_cpu(0));
@@ -80,12 +79,7 @@ fn cpu_validity_tracks_the_registered_pool() {
 
     // A second pool is refused rather than silently re-pointing the live
     // trampoline.
-    assert_eq!(
-        POOL2.register(),
-        Err(SecondaryStackError::AlreadyRegistered)
-    );
-
-    reset_secondary_stacks_for_tests();
+    assert_eq!(POOL2.register(), Err(CpuSlotsError::AlreadyPublished));
 }
 
 #[test]

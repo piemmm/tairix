@@ -10,7 +10,7 @@
 use alloc::vec::Vec;
 
 use tairix_abi::driver::filesystem::{NameMatching, NodeKind, NodeTimes, StampField};
-use tairix_abi::time::Time64;
+use tairix_abi::time::{Time64, NANOS_PER_SEC_U64};
 use tairix_abi::volume::{ArchiveName, FormatName};
 use tairix_abi::DriverError;
 use tairix_compress::squash::{self, FileHeader as SquashHeader};
@@ -89,7 +89,7 @@ impl Lone {
         match self.packing {
             Packing::Gzip { .. } => Some(StampField::new(
                 Time64::UNIX_EPOCH,
-                1_000_000_000,
+                NANOS_PER_SEC_U64,
                 1..1 << 32,
             )),
             Packing::Bzip2 { .. } => None,

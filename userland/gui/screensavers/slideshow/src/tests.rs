@@ -7,9 +7,10 @@ use alloc::vec::Vec;
 
 use tairix_abi::saver::SaverFeeds;
 use tairix_abi::saver_ipc::{SaverMessage, Start};
+use tairix_abi::time::NANOS_PER_SEC_U64 as SEC;
 use tairix_abi::{Errno, APPINFO_FLAG_FEED_SLIDES};
 use tairix_raster::{Color, Surface};
-use tairix_saver::testing::{self, Screen, SEC};
+use tairix_saver::testing::{self, Screen};
 use tairix_saver::NextFrame;
 
 use super::Slideshow;

@@ -31,7 +31,7 @@ use crate::model::{Action, Focus, Gauge, Model, PinState};
 /// issues from fixed data, decoding each request exactly as the real
 /// service; each gated query can be independently denied or failed.
 struct FakeService {
-    uptime_ns: RefCell<Option<u64>>,
+    since_boot: RefCell<Option<Duration64>>,
     load: Option<LoadAverage>,
     memory: Option<KernelMemoryStats>,
     pressure: RefCell<Option<MemoryPressureStats>>,
@@ -50,7 +50,7 @@ impl FakeService {
     /// A service serving a full, healthy snapshot.
     fn healthy() -> Self {
         Self {
-            uptime_ns: RefCell::new(Some(1_000_000_000)),
+            since_boot: RefCell::new(Some(Duration64::from_secs(1))),
             load: Some(LoadAverage {
                 load1: 1 << tairix_abi::sysinfo::LOAD_FIXED_SHIFT,
                 ..LoadAverage::default()
@@ -131,7 +131,7 @@ impl FakeService {
 
     /// Advance the served monotonic clock and replace the process set.
     fn tick(&self, now_ns: u64, records: Vec<ProcessRecord>) {
-        *self.uptime_ns.borrow_mut() = Some(now_ns);
+        *self.since_boot.borrow_mut() = Some(Duration64::from_nanos(now_ns));
         *self.processes.borrow_mut() = records;
     }
 
@@ -170,11 +170,11 @@ impl Transport for FakeService {
             ..SysinfoRequestHeader::WIRE_LEN + header.payload_len as usize];
         match header.query {
             SysinfoQueryId::UPTIME => {
-                let Some(ns) = *self.uptime_ns.borrow() else {
+                let Some(since_boot) = *self.since_boot.borrow() else {
                     return Err(Errno::NotFound);
                 };
                 let uptime = Uptime {
-                    since_boot: Duration64::from_nanos(ns),
+                    since_boot,
                     ..Uptime::default()
                 };
                 Ok(uptime.to_le_bytes().to_vec())
@@ -597,6 +597,20 @@ fn help_documents_the_parser_switches() {
 }
 
 // ---- Model: sampling and degradation ------------------------------------
+
+#[test]
+fn an_uptime_past_the_nanosecond_count_is_absent_rather_than_wrapped() {
+    let service = FakeService::healthy();
+    let mut model = Model::new(DEFAULT_DELAY_TENTHS);
+    let longest = Duration64::new(18_446_744_073, 709_551_615).expect("canonical");
+    *service.since_boot.borrow_mut() = Some(longest);
+    model.refresh(&service);
+    assert_eq!(model.snapshot().uptime_ns, Some(u64::MAX));
+    let past = Duration64::new(18_446_744_073, 999_999_999).expect("canonical");
+    *service.since_boot.borrow_mut() = Some(past);
+    model.refresh(&service);
+    assert_eq!(model.snapshot().uptime_ns, None);
+}
 
 #[test]
 fn a_healthy_refresh_populates_every_panel() {

@@ -11,7 +11,7 @@
 //! written out of range counts on as if it held its last value. Epson's
 //! RTC-62421 manual, the chip's second source, describes all of it.
 
-use crate::time::Nanos;
+use crate::time::{Nanos, NANOS_PER_SEC_U64};
 use tairix_abi::time::{days_from_civil, days_in_month, weekday_from_days, CivilTime};
 
 /// The card's first port.
@@ -21,10 +21,9 @@ pub const PORTS: u16 = 16;
 /// The years its two digits stand for: those below 80 are this century's.
 pub const YEARS: core::ops::RangeInclusive<i64> = 1980..=2079;
 
-const SECOND: Nanos = 1_000_000_000;
-const MINUTE: Nanos = 60 * SECOND;
+const MINUTE: Nanos = 60 * NANOS_PER_SEC_U64;
 /// The divider's 64 Hz step, and the fixed-period pulse: half of it.
-const TICK: Nanos = SECOND / 64;
+const TICK: Nanos = NANOS_PER_SEC_U64 / 64;
 const PULSE: Nanos = TICK / 2;
 /// How long a carry keeps the counter busy, and the 30-second adjustment.
 const CARRYING: Nanos = 190_000;
@@ -156,7 +155,7 @@ impl ClockCard {
             cf: cf::HOURS_24,
             hours_24: true,
             divider: Divider::Running {
-                next: t + SECOND,
+                next: t + NANOS_PER_SEC_U64,
                 since: t,
             },
             periods: [None; 4],
@@ -184,10 +183,12 @@ impl ClockCard {
         }
         self.divider = match self.divider {
             Divider::Running { .. } => Divider::Running {
-                next: t + SECOND,
+                next: t + NANOS_PER_SEC_U64,
                 since: t,
             },
-            Divider::Stopped { .. } => Divider::Stopped { left: SECOND },
+            Divider::Stopped { .. } => Divider::Stopped {
+                left: NANOS_PER_SEC_U64,
+            },
         };
         true
     }
@@ -314,14 +315,14 @@ impl ClockCard {
         self.divider = match (self.divider, running) {
             (Divider::Running { .. }, true) => self.divider,
             (Divider::Running { next, .. }, false) => Divider::Stopped {
-                left: if reset { SECOND } else { next - t },
+                left: if reset { NANOS_PER_SEC_U64 } else { next - t },
             },
             (Divider::Stopped { left }, true) => Divider::Running {
                 next: t + left,
                 since: t,
             },
             (Divider::Stopped { left }, false) => Divider::Stopped {
-                left: if reset { SECOND } else { left },
+                left: if reset { NANOS_PER_SEC_U64 } else { left },
             },
         };
     }
@@ -342,9 +343,9 @@ impl ClockCard {
             return;
         };
         if t >= next {
-            let carries = 1 + (t - next) / SECOND;
-            let last = next + (carries - 1) * SECOND;
-            next += carries * SECOND;
+            let carries = 1 + (t - next) / NANOS_PER_SEC_U64;
+            let last = next + (carries - 1) * NANOS_PER_SEC_U64;
+            next += carries * NANOS_PER_SEC_U64;
             match &mut self.hold {
                 Hold::On { held, .. } => *held = true,
                 Hold::Off => self.count(carries, last),
@@ -363,7 +364,10 @@ impl ClockCard {
         self.set_field(digit::SECONDS, second);
         self.periods[period::SECOND] = Some(last);
         self.counted = Some(last);
-        self.carry_minutes(minutes, last.saturating_sub(u64::from(second) * SECOND));
+        self.carry_minutes(
+            minutes,
+            last.saturating_sub(u64::from(second) * NANOS_PER_SEC_U64),
+        );
     }
 
     /// Carries `n` minutes in, a minute apart, the last at `at`.
@@ -443,10 +447,12 @@ impl ClockCard {
         self.adjusting_until = t + ADJUSTING;
         self.divider = match self.divider {
             Divider::Running { .. } => Divider::Running {
-                next: t + SECOND,
+                next: t + NANOS_PER_SEC_U64,
                 since: t,
             },
-            Divider::Stopped { .. } => Divider::Stopped { left: SECOND },
+            Divider::Stopped { .. } => Divider::Stopped {
+                left: NANOS_PER_SEC_U64,
+            },
         };
     }
 

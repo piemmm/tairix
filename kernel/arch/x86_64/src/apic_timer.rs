@@ -37,6 +37,7 @@
 //! * Intel 8254 Programmable Interval Timer datasheet.
 
 use crate::apic::{lapic_reg, Lapic, LapicMmio};
+use tairix_abi::time::NANOS_PER_SEC;
 
 /// PIT base frequency (Hz). This is fixed by the 8254 part — the
 /// classical 14.31818 MHz / 12.
@@ -137,8 +138,8 @@ impl Calibration {
     /// Convert a TSC-tick count into nanoseconds, saturating on
     /// overflow.
     ///
-    /// Computed as `ticks * 1_000_000_000 / tsc_per_second`. The
-    /// numerator overflows above `u64::MAX / 1_000_000_000 ≈ 1.84e10`
+    /// Computed as `ticks * NANOS_PER_SEC / tsc_per_second`. The
+    /// numerator overflows above `u64::MAX / NANOS_PER_SEC ≈ 1.84e10`
     /// ticks; we promote through `u128` to avoid a panic and saturate
     /// at `u64::MAX` on the (theoretical) overflow path. A
     /// `tsc_per_second` of zero (host-only mock; should never appear
@@ -152,7 +153,7 @@ impl Calibration {
         if self.tsc_per_second == 0 {
             return 0;
         }
-        let numerator = u128::from(ticks).saturating_mul(1_000_000_000);
+        let numerator = u128::from(ticks).saturating_mul(u128::from(NANOS_PER_SEC));
         let ns = numerator / u128::from(self.tsc_per_second);
         // `u64::try_from` saturates via `unwrap_or` so the function
         // never panics on the overflow path;
@@ -328,12 +329,11 @@ pub fn calibrate<L: LapicMmio, P: PortIo, T: TscReader>(
 /// `vector` (the divisor and mode persist across one-shot fires, so the
 /// later `crate::preempt::arm_oneshot` only has to rewrite the
 /// initial-count), and writes an initial-count of `0` to halt the timer
-/// (SDM §11.5.4). TAIRiX is tickless: the scheduler
-/// arms the one-shot to one quantum (`calibration.initial_count` ticks)
-/// only when a CPU is contended, and disarms otherwise — there is no
-/// periodic auto-reload. The calibration is consumed by the caller
-/// (`crate::preempt::init_local_preempt`) to record that per-quantum
-/// count.
+/// (SDM §11.5.4). TAIRiX is tickless: the CPU's one-shot
+/// (`crate::preempt::ONE_SHOTS`) arms the timer to the earlier of a quantum
+/// ([`Calibration::quantum_tsc`], rebased onto the LAPIC count as it is
+/// armed) and a pending wakeup, and disarms it when owed neither — there is
+/// no periodic auto-reload.
 ///
 /// `vector` is the CPU interrupt vector the timer LVT fires on.
 pub fn program_oneshot_disarmed<L: LapicMmio>(lapic: &mut Lapic<L>, vector: u8) {
@@ -413,6 +413,7 @@ mod tests {
     extern crate std;
     use crate::apic::tests_support::MockLapicMmio;
     use std::vec::Vec;
+    use tairix_abi::time::NANOS_PER_SEC_U64;
 
     /// Mock PIT that "completes" channel-2 after a fixed number of
     /// polls; each poll increments a wall-clock-like counter that
@@ -578,7 +579,7 @@ mod tests {
         // 1_000 ticks at 1 GHz -> 1_000 ns.
         assert_eq!(cal.tsc_ticks_to_ns(1_000), 1_000);
         // 1e9 ticks at 1 GHz -> 1e9 ns (exactly 1 s).
-        assert_eq!(cal.tsc_ticks_to_ns(1_000_000_000), 1_000_000_000);
+        assert_eq!(cal.tsc_ticks_to_ns(1_000_000_000), NANOS_PER_SEC_U64);
         // u64::MAX ticks must not panic and must saturate.
         let _ = cal.tsc_ticks_to_ns(u64::MAX);
 

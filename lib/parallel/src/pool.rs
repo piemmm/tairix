@@ -74,9 +74,6 @@ use tairix_rt::thread::{JoinHandle, Thread};
 
 use crate::JobRunner;
 
-/// `futex_wait`'s "no timeout" spelling.
-const NO_TIMEOUT: u64 = u64::MAX;
-
 /// The work one dispatch is running, borrowed from the dispatching thread's own
 /// frame for exactly as long as that dispatch lasts.
 ///
@@ -560,24 +557,15 @@ fn work(shared: &Shared) {
     }
 }
 
-/// The address of an atomic word, in the form the futex syscalls take.
-fn word_of(word: &AtomicU32) -> u64 {
-    core::ptr::from_ref(word) as usize as u64
-}
-
 /// Park until `word` is woken, unless it no longer holds `expected`.
 pub(crate) fn wait(word: &AtomicU32, expected: u32) {
-    // SAFETY: `word` is a live, naturally aligned `AtomicU32` the caller borrows
-    // for the call, so it is valid while the kernel reads it; the kernel resolves
-    // the address against this process's own space.
-    let _ = unsafe { tairix_rt::futex_wait(word_of(word), expected, NO_TIMEOUT) };
+    let _ = tairix_rt::futex_wait(word, expected, tairix_abi::NO_TIMEOUT_NS);
 }
 
-/// Wake up to `count` participants parked on `word`.
+/// Wake up to `count` participants parked on `word`; a word with no waiters
+/// wakes no one.
 pub(crate) fn wake(word: &AtomicU32, count: u32) {
-    // SAFETY: as `wait`. The futex key is `(this process, address)` and the kernel
-    // dereferences nothing, so a word with no waiters wakes no one.
-    let _ = unsafe { tairix_rt::futex_wake(word_of(word), count) };
+    let _ = tairix_rt::futex_wake(word, count);
 }
 
 #[cfg(test)]

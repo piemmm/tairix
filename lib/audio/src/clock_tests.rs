@@ -8,23 +8,15 @@ use super::{ClockModel, MIN_SAMPLES, PLAUSIBLE_PPM, WINDOW};
 use tairix_abi::audio::decode_clock_reply;
 use tairix_abi::audio::encode_clock_reply;
 use tairix_abi::driver::audio::{Frames, Rate};
-use tairix_abi::time::Time64;
+use tairix_abi::time::{Time64, NANOS_PER_SEC};
 use tairix_abi::Errno;
 
 fn rate(hz: u32) -> Rate {
     Rate::new(hz).expect("a rate inside the vocabulary")
 }
 
-/// Whole nanoseconds since the epoch, so a test's own arithmetic cannot
-/// quietly drop a sub-second part the model kept.
-fn nanos_of(time: Time64) -> i128 {
-    i128::from(time.secs()) * 1_000_000_000 + i128::from(time.subsec_nanos())
-}
-
 fn at(nanos: i128) -> Time64 {
-    let secs = i64::try_from(nanos.div_euclid(1_000_000_000)).expect("in range");
-    let sub = u32::try_from(nanos.rem_euclid(1_000_000_000)).expect("in range");
-    Time64::new(secs, sub).expect("a canonical time")
+    Time64::from_total_nanos(nanos).expect("a time in range")
 }
 
 /// The whole frame count a device running at `rate` frames per second has
@@ -37,7 +29,7 @@ fn at(nanos: i128) -> Time64 {
               rate, where a double is exact and the product is far inside u64"
 )]
 fn position_of(rate: f64, nanos: i128) -> u64 {
-    (rate * (nanos as f64) / 1e9) as u64
+    (rate * (nanos as f64) / f64::from(NANOS_PER_SEC)) as u64
 }
 
 /// Feed `periods` reports from a device whose real rate is `actual` frames
@@ -166,7 +158,7 @@ fn the_exported_map_runs_both_ways_and_agrees_with_itself() {
     let model = run(48_000, 48_000.0, WINDOW);
     let (position, sampled_at) = model.latest().expect("observed");
     // A second later the device has advanced by its measured rate.
-    let later = at(nanos_of(sampled_at) + 1_000_000_000);
+    let later = at(sampled_at.total_nanos() + i128::from(NANOS_PER_SEC));
     let ahead = model.position_at(later).expect("mappable");
     assert!(
         ahead.get().abs_diff(position.get() + 48_000) < 50,
@@ -174,7 +166,7 @@ fn the_exported_map_runs_both_ways_and_agrees_with_itself() {
     );
     // And back again.
     let when = model.time_at(ahead).expect("mappable");
-    let drift = nanos_of(when) - nanos_of(later);
+    let drift = when.total_nanos() - later.total_nanos();
     assert!(drift.abs() < 2_000_000, "the map disagreed by {drift} ns");
 }
 

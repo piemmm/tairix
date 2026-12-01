@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use tairix_abi::sysinfo::{IrqRecord, IRQ_FLAG_QUARANTINED};
-use tairix_abi::{Errno, IrqHandle};
+use tairix_abi::{Errno, IrqHandle, NANOS_PER_SEC_U64};
 use tairix_collections::HashMap;
 use tairix_hash::BuildFastHash;
 use tairix_kernel_sec::ProcessId;
@@ -314,7 +314,7 @@ pub trait MonotonicClock: Sync {
 /// Length of the sliding window over which a line's fires are counted, in
 /// nanoseconds (1 second). Chosen with [`STORM_FIRE_BUDGET`] so the trip
 /// threshold is a sustained *rate* no correctly-serviced device reaches.
-pub(crate) const STORM_WINDOW_NS: u64 = 1_000_000_000;
+pub(crate) const STORM_WINDOW_NS: u64 = NANOS_PER_SEC_U64;
 
 /// Maximum fires one line may take within a [`STORM_WINDOW_NS`] window before
 /// it is quarantined.

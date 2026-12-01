@@ -13,7 +13,7 @@ use tairix_abi::window_ipc::{
     AppBarClick, AppMenu, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuMark, AppMenuReason,
     AppMenuRole, AppMenuRow, AppMenuShortcut, AppMenuSymbol, APP_MENU_MAX_ROWS,
 };
-use tairix_abi::{BundleId, Errno, ProcId};
+use tairix_abi::{BundleId, Errno, ProcId, NANOS_PER_SEC_U64};
 use tairix_colour::Rgba;
 use tairix_controls::damage::Repaint;
 use tairix_controls::testkit::beyond_round_rect;
@@ -215,7 +215,7 @@ use crate::tray::derive_signal;
 /// module happens "instantly" at this one instant, well under
 /// [`crate::input::LONG_PRESS_AFTER_NS`], so it always resolves as a quick
 /// click. The long-press tests advance past it explicitly.
-pub(crate) const NOW_NS: u64 = 1_000_000_000;
+pub(crate) const NOW_NS: u64 = NANOS_PER_SEC_U64;
 
 /// Long past every animation the bar starts, so a step this far after one
 /// lands it at its end.

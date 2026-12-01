@@ -7,7 +7,7 @@
 //! the raw byte losslessly, and bounds the comment to the `AmigaDOS` limit.
 
 use tairix_abi::driver::filesystem::StampField;
-use tairix_abi::time::Time64;
+use tairix_abi::time::{Time64, NANOS_PER_SEC};
 
 use crate::MetadataError;
 
@@ -20,7 +20,7 @@ const AMIGA_EPOCH_SECS: i64 = 2922 * 86_400;
 /// Date-stamp ticks a second.
 pub const TICKS_PER_SECOND: u32 = 50;
 
-const NANOS_PER_TICK: u32 = 1_000_000_000 / TICKS_PER_SECOND;
+const NANOS_PER_TICK: u32 = NANOS_PER_SEC / TICKS_PER_SECOND;
 
 /// What a date stamp holds: every tick of its 2³² days from 1978 but the
 /// zero stamp, which a volume that knew no time leaves.

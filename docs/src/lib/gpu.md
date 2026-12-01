@@ -917,12 +917,11 @@ fill of the whole heap runs far past a deadline.
   a locker waits for every turn given before its own, parked in its turn's
   place, a turn's end and a waiter parking wake the next turn's place alone,
   and only where a locker waits there, and a waiter parks with its turn and
-  the value given up. The host parks no thread
-  — `lib/rt`'s futex calls fail closed there — so a lock's waiters spin in
-  these tests; where a turn's end wakes is checked in the lock's own state, a
-  test sees each wake its thread asks of the kernel through `lib/abi-trap`'s
-  seam, and a memory or program let go under a fair lock is noted on the
-  thread that let it go.
+  the value given up. The host's futex is `lib/abi-trap`'s own wait table,
+  so a lock's waiters park in these tests as they do on a machine; where a
+  turn's end wakes is checked in the lock's own state, a test sees each wake
+  its thread asks of the kernel through `lib/abi-trap`'s seam, and a memory or
+  program let go under a fair lock is noted on the thread that let it go.
 - The format, texel, layout, image, sampler and image-device tests hold every
   format's texels to a round trip through its encoding, the sRGB tables to
   `lib/colour`'s transfer, the packed and shared-exponent encodings to their

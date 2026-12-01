@@ -72,7 +72,7 @@ use tairix_abi::driver::audio_channel::{ConfigureGrant, ConfigureParams};
 use tairix_abi::driver::audio_ring::PcmRing;
 use tairix_abi::driver::virtio::VirtioHost;
 use tairix_abi::driver::BufferClass;
-use tairix_abi::time::{MonotonicClock, Time64};
+use tairix_abi::time::{MonotonicClock, Time64, NANOS_PER_SEC_U64};
 use tairix_abi::{CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, HwMatchKey};
 use tairix_virtio::{
     BounceBuffer, ChainSegment, Direction, RequestQueue, SplitQueue, Status, Transport, UsedToken,
@@ -228,7 +228,7 @@ const MAX_RING_FRAMES: u32 = ring_bounds::MAX_FRAMES;
 /// answers its control queue must not wedge the mixer's synchronous call. One
 /// second is far past any real response and far short of a user noticing a
 /// hang.
-const CONTROL_TIMEOUT_NS: u64 = 1_000_000_000;
+const CONTROL_TIMEOUT_NS: u64 = NANOS_PER_SEC_U64;
 
 /// One period buffer in flight, or waiting to be filled.
 struct PeriodBuffer {

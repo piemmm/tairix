@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 use tairix_abi::audio::{CaptureSource, ClockReport};
 use tairix_abi::driver::audio::{ChannelMap, Rate, SampleFormat, MAX_CHANNELS, STANDARD_RATES};
 use tairix_abi::recorder_ipc::RecordSound;
+use tairix_abi::time::NANOS_PER_SEC;
 use tairix_abi::Errno;
 use tairix_audio::clock::PLAUSIBLE_PPM;
 use tairix_audio::convert;
@@ -654,7 +655,7 @@ fn nominal_millihertz(measured: u32) -> u32 {
 
 /// `frames` at [`RATE`], in nanoseconds.
 fn frames_ns(frames: u64) -> u64 {
-    let nanos = u128::from(frames) * 1_000_000_000 / u128::from(RATE.hz());
+    let nanos = u128::from(frames) * u128::from(NANOS_PER_SEC) / u128::from(RATE.hz());
     u64::try_from(nanos).unwrap_or(u64::MAX)
 }
 

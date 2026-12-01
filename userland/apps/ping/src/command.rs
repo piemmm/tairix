@@ -30,6 +30,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use tairix_abi::net_ipc::NetAddrFamily;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_util::getopt::{Arg, Opt, Order, Refusal, Scan};
 use tairix_util::quote::quote;
 
@@ -40,14 +41,11 @@ pub const DEFAULT_SIZE: usize = 56;
 /// Largest payload the tool will send: the inline socket transport bound.
 pub const MAX_SIZE: usize = tairix_abi::net::SOCKET_MAX_DATAGRAM;
 
-/// Nanoseconds in one second.
-const NANOS_PER_SEC: u64 = tairix_abi::time::NANOS_PER_SEC as u64;
-
 /// Default seconds between echo requests, as nanoseconds.
-pub const DEFAULT_INTERVAL_NS: u64 = NANOS_PER_SEC;
+pub const DEFAULT_INTERVAL_NS: u64 = NANOS_PER_SEC_U64;
 
 /// Default per-reply wait, as nanoseconds.
-pub const DEFAULT_TIMEOUT_NS: u64 = NANOS_PER_SEC;
+pub const DEFAULT_TIMEOUT_NS: u64 = NANOS_PER_SEC_U64;
 
 /// The target operand as typed, with any family the command line forced.
 ///
@@ -488,7 +486,7 @@ mod tests {
 
     #[test]
     fn fractional_seconds_parse_to_nanoseconds() {
-        assert_eq!(parse_seconds("1", "-i"), Ok(1_000_000_000));
+        assert_eq!(parse_seconds("1", "-i"), Ok(NANOS_PER_SEC_U64));
         assert_eq!(parse_seconds("0.25", "-i"), Ok(250_000_000));
         assert_eq!(parse_seconds("2.5", "-i"), Ok(2_500_000_000));
         assert_eq!(parse_seconds(".001", "-i"), Ok(1_000_000));

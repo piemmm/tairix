@@ -84,8 +84,8 @@ impl ProbeProfile {
         echo_burst: 10,
         echo_in_flight: 8,
         connect_in_flight: 8,
-        probe_wait_ns: 1_000_000_000,
-        connect_deadline_ns: 1_000_000_000,
+        probe_wait_ns: tairix_abi::time::NANOS_PER_SEC_U64,
+        connect_deadline_ns: tairix_abi::time::NANOS_PER_SEC_U64,
         sweep_host_cap: 256,
     };
 

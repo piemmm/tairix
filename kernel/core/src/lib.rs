@@ -151,6 +151,7 @@ pub mod spawn;
 pub mod spawn_services;
 pub mod syscalls;
 pub mod syscfg;
+pub mod sysmem;
 pub mod threads;
 pub mod traps;
 pub mod useradmin;

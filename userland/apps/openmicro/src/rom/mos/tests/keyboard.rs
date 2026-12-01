@@ -4,7 +4,7 @@
 
 use alloc::vec::Vec;
 
-use super::{boot_offer_rom, boot_rom, page2, var, BOOT_OFFER};
+use super::{boot_offer_rom, boot_rom, page2, run, var, BOOT_OFFER};
 use crate::machine::bbc::keyboard::Key;
 use crate::machine::bbc::Machine;
 use crate::rom::asm::{abs, imm, zp};
@@ -370,4 +370,16 @@ fn break_records_shift_and_ctrl_in_the_status_the_boot_reads() {
         press_break(&mut machine, &[Key::CTRL]);
         assert_eq!(offer(&machine), (plain, 0x60), "CTRL-BREAK");
     }
+}
+
+/// The regression: *FX12,0 set the auto-repeat period to 0, as its 8 went
+/// to the register the variable's write does not read, where MOS 1.20 sets
+/// both settings back, the delay to 50 and the period to 8.
+#[test]
+fn fx12_0_sets_both_auto_repeat_settings_back() {
+    let machine = run(&[], &["FX11,20", "FX12,3", "FX12,0"]);
+    assert_eq!(
+        [var::REPEAT_DELAY, var::REPEAT_PERIOD].map(|at| machine.peek(at)),
+        [50, 8]
+    );
 }

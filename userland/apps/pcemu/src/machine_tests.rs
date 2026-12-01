@@ -2,7 +2,7 @@ use super::*;
 use crate::board::ConfigError;
 use crate::chips::keyboard::Scan;
 use crate::cpu::{gpr, Bus, Seg};
-use crate::time::{Hertz, NANOS_PER_MILLISECOND as MS, NANOS_PER_SECOND};
+use crate::time::{Hertz, NANOS_PER_MILLI as MS, NANOS_PER_SEC_U64};
 use crate::video::monitor::Monitor;
 use crate::video::Adapter;
 use alloc::vec;
@@ -68,13 +68,13 @@ fn the_bios_tick_counts_18_2_times_a_second_while_the_cpu_sleeps() {
     let mut m = machine(Template::IbmXt, &program);
     vector(&mut m, 8, 0x0500);
     load(&mut m, 0x0500, &COUNTING_HANDLER);
-    assert_eq!(m.run_until(10 * NANOS_PER_SECOND), Exit::Deadline);
+    assert_eq!(m.run_until(10 * NANOS_PER_SEC_U64), Exit::Deadline);
     assert_eq!(
         counter(&m),
         182,
         "1 193 182 Hz over 65 536, for ten seconds"
     );
-    assert!(m.now() >= 10 * NANOS_PER_SECOND);
+    assert!(m.now() >= 10 * NANOS_PER_SEC_U64);
 }
 
 #[test]
@@ -124,7 +124,7 @@ fn timed_loop(
     if let Some(rate) = rate {
         m.set_cpu_rate(rate);
     }
-    assert_eq!(m.run_until(NANOS_PER_SECOND), Exit::HostCall(7));
+    assert_eq!(m.run_until(NANOS_PER_SEC_U64), Exit::HostCall(7));
     (m.cpu().cycles(), m.now())
 }
 
@@ -198,10 +198,10 @@ fn turbo_runs_the_cpu_faster_against_unchanged_time() {
 #[test]
 fn a_halted_cpu_with_interrupts_off_sleeps_to_the_deadline() {
     let mut m = machine(Template::TurboXt, &[0xFA, 0xF4]);
-    assert_eq!(m.run_until(NANOS_PER_SECOND), Exit::Deadline);
+    assert_eq!(m.run_until(NANOS_PER_SEC_U64), Exit::Deadline);
     assert!(m.cpu().halted());
-    assert_eq!(m.run_until(2 * NANOS_PER_SECOND), Exit::Deadline);
-    assert!(m.now() >= 2 * NANOS_PER_SECOND);
+    assert_eq!(m.run_until(2 * NANOS_PER_SEC_U64), Exit::Deadline);
+    assert!(m.now() >= 2 * NANOS_PER_SEC_U64);
 }
 
 /// `MOV AX,(value << 8) | index` and `OUT DX,AX` for each 6845 register.

@@ -85,7 +85,6 @@ fn conversions(a: &mut Asm) {
     a.ldx(abs(var::ADC_MAXIMUM));
     a.here("adc_next");
     a.stx(abs(var::ADC_CHANNEL));
-    a.txa();
     a.bne("adc_start");
     a.rts();
 }

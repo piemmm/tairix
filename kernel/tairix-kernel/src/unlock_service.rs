@@ -46,11 +46,11 @@ pub const USERS_DB_INSTALLED_MESSAGE: &str =
     "root-unlock: users database installed; login can authenticate";
 
 /// The boot facts the init seam hands the unlock kthread: which discovered
-/// node bound the root block driver, and the firmware device-tree pointer
-/// the live bring-up walks.
+/// node bound the root block driver, and the device tree the live bring-up
+/// walks.
 ///
 /// Carried by value (a [`RootBlockBinding`] is a fixed-size record and the
-/// DTB pointer is a `u64`) so the init seam reads it once without holding a
+/// tree a borrowed slice) so the init seam reads it once without holding a
 /// lock across the kthread admission.
 #[derive(Copy, Clone)]
 pub struct UnlockBoot {
@@ -58,17 +58,17 @@ pub struct UnlockBoot {
     /// device was bound (headless / no disk / ambiguous — the unlock is a
     /// no-op and `login` finds no accounts).
     pub binding: Option<RootBlockBinding>,
-    /// The firmware/loader device-tree pointer (`0` when none was handed
-    /// over), used by the live bring-up to construct the virtio-MMIO bus
-    /// and resolve the device's GIC SPI.
-    pub dtb: u64,
+    /// The device tree the boot read, or [`None`] when none was handed over,
+    /// from which the live bring-up builds the virtio-MMIO bus and resolves
+    /// the device's interrupt.
+    pub dtb: Option<&'static [u8]>,
 }
 
 impl UnlockBoot {
-    /// The empty stash: nothing bound, no DTB.
+    /// The empty stash: nothing bound, no tree.
     const EMPTY: Self = Self {
         binding: None,
-        dtb: 0,
+        dtb: None,
     };
 }
 
@@ -81,7 +81,7 @@ impl UnlockBoot {
 static UNLOCK_BOOT: SpinLock<UnlockBoot> = SpinLock::new(UnlockBoot::EMPTY);
 
 /// Resolve the bootstrap root binding from the discovered `tree`, stash it
-/// with the firmware DTB pointer for the init seam, and move `tree` — plus
+/// with the boot's device tree `dtb` for the init seam, and move `tree` — plus
 /// the kernel's two synthetic parents every machine has — into the
 /// authoritative hardware inventory
 /// ([`crate::hwtree_store::HW_TREE`]), which then holds the kernel's one
@@ -109,7 +109,7 @@ static UNLOCK_BOOT: SpinLock<UnlockBoot> = SpinLock::new(UnlockBoot::EMPTY);
 ///
 /// MUST be called **after** the MMU is enabled (see `UNLOCK_BOOT` and
 /// [`crate::hwtree_store`]).
-pub fn record_boot(dtb: u64, mut tree: Vec<HwNode>, audit: &dyn Sink) {
+pub fn record_boot(dtb: Option<&'static [u8]>, mut tree: Vec<HwNode>, audit: &dyn Sink) {
     let binding = crate::root_storage::resolve_root_block_driver(&tree, audit);
     *UNLOCK_BOOT.lock() = UnlockBoot { binding, dtb };
     tairix_kernel_core::callreg::install_link_observer(&crate::hwtree_store::LINK_SERVICE);
@@ -144,29 +144,20 @@ pub fn take_boot() -> UnlockBoot {
     *UNLOCK_BOOT.lock()
 }
 
-/// The device tree `dtb` points at, as the bytes its own header bounds.
+/// The device tree at `dtb`, bounded by its own header, or [`None`] for none
+/// or a blob that is no tree.
 ///
 /// # Safety
 ///
-/// `dtb` is null or the tree the firmware handed the boot, mapped there and
-/// immutable for the life of the kernel.
-///
-/// # Errors
-///
-/// No tree was handed over, or its header is not a tree's.
+/// `dtb` is null or the address of a tree readable, and unchanged, for the
+/// life of the kernel.
 #[cfg(any(test, freestanding))]
-pub unsafe fn boot_tree(dtb: *const u8) -> Result<&'static [u8], &'static str> {
-    if dtb.is_null() {
-        return Err("root-unlock: no device tree; root unbound");
-    }
-    // SAFETY: the caller's contract makes `dtb` the handed-over tree;
-    // `Fdt::from_ptr` checks its magic and bounds it by its own `totalsize`
-    // before any read past the header.
-    let fdt = unsafe { tairix_fdt::Fdt::from_ptr(dtb) }
-        .map_err(|_| "root-unlock: device tree unreadable; root unbound")?;
-    // SAFETY: `dtb` and the size bound the blob `Fdt::from_ptr` validated,
-    // which the caller's contract keeps for the life of the kernel.
-    Ok(unsafe { core::slice::from_raw_parts(dtb, fdt.total_size()) })
+#[must_use]
+pub unsafe fn boot_tree(dtb: *const u8) -> Option<tairix_fdt::Fdt<'static>> {
+    // SAFETY: as the caller promises; `from_ptr` refuses a null `dtb`, checks
+    // the magic and bounds the tree by its own `totalsize` before reading past
+    // the header.
+    unsafe { tairix_fdt::Fdt::from_ptr(dtb) }.ok()
 }
 
 /// The console-0 input ownership gate (`plans/PI.md` P11 Chunk B-2 item 5).
@@ -890,10 +881,10 @@ mod tests {
         // SAFETY: the blob is kept for the rest of the test binary, mapped and
         // unchanged.
         let tree = unsafe { boot_tree(blob.as_ptr()) }.expect("a tree");
-        assert_eq!(tree, blob);
+        assert_eq!(tree.blob(), blob);
         // SAFETY: null names no tree, which `boot_tree` refuses before any
         // read.
-        assert!(unsafe { boot_tree(core::ptr::null()) }.is_err());
+        assert!(unsafe { boot_tree(core::ptr::null()) }.is_none());
     }
 
     /// A console read source that hands out a fixed byte once per poll and
@@ -1029,6 +1020,9 @@ mod tests {
 
     #[test]
     fn the_boot_stash_and_inventory_round_trip_through_seed_and_snapshot() {
+        // The trees the two boot records stash, told apart by address.
+        static FIRST: [u8; 2] = [0xD7, 0xB1];
+        static SECOND: [u8; 2] = [0xD7, 0xB2];
         use tairix_abi::hwtree::{
             HwDeviceClass, HwMatchKey, HwNode, HW_NODE_ROOT, HW_NODE_ROOT_ID,
             HW_VIRTUAL_BUS_COMPATIBLE,
@@ -1050,11 +1044,13 @@ mod tests {
             HwNode::new(audio, HW_NODE_ROOT_ID, HwDeviceClass::Audio),
         ];
         let log = CapturingSink::new();
-        record_boot(0xDEAD_0000, seed.to_vec(), &log);
+        record_boot(Some(&FIRST), seed.to_vec(), &log);
         assert!(log.refusals().is_empty(), "the boot tree seeded");
         let boot = take_boot();
         assert!(boot.binding.is_none(), "the tree holds no block device");
-        assert_eq!(boot.dtb, 0xDEAD_0000);
+        assert!(boot
+            .dtb
+            .is_some_and(|dtb| core::ptr::eq(dtb, FIRST.as_slice())));
 
         // The live inventory snapshot reflects the seeded tree plus the one
         // node firmware can never describe: the synthetic virtual bus a
@@ -1121,9 +1117,11 @@ mod tests {
         // A second boot record cannot re-seed, which would drop the child; it
         // says so under its own id with the store's cause, and still stashes
         // what it was handed.
-        record_boot(0xBEEF_0000, seed.to_vec(), &log);
+        record_boot(Some(&SECOND), seed.to_vec(), &log);
         assert_eq!(log.refusals(), [Errno::AlreadyExists]);
-        assert_eq!(take_boot().dtb, 0xBEEF_0000);
+        assert!(take_boot()
+            .dtb
+            .is_some_and(|dtb| core::ptr::eq(dtb, SECOND.as_slice())));
         assert_eq!(inventory(), snap);
     }
 

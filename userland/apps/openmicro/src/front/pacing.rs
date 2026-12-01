@@ -5,6 +5,7 @@
 
 use alloc::vec::Vec;
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::Errno;
 
 use crate::front::library::FULL_VOLUME;
@@ -35,7 +36,6 @@ const LEAST_FRAMES: u32 = 240;
 /// How far behind the clock the machine may fall before it gives the time up
 /// rather than racing to make it back.
 const MOST_BEHIND_NS: u64 = 100_000_000;
-const NANOS: u64 = 1_000_000_000;
 
 /// The audio stream's ring, as the pacer is told of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,7 +241,7 @@ impl Pacer {
         let second = self.timing.clock() * rate;
         let due = anchor
             .at_ns
-            .saturating_add(anchor.cycles.saturating_mul(NANOS) / second);
+            .saturating_add(anchor.cycles.saturating_mul(NANOS_PER_SEC_U64) / second);
         if now_ns < due {
             self.anchor = Some(anchor);
             return Next::At(due);
@@ -256,7 +256,7 @@ impl Pacer {
         let slice = self.slice(CLOCK_SLICES);
         let cycles = anchor.cycles + u64::from(slice);
         self.anchor = Some(Anchor {
-            at_ns: anchor.at_ns + cycles / second * NANOS,
+            at_ns: anchor.at_ns + cycles / second * NANOS_PER_SEC_U64,
             cycles: cycles % second,
             rate,
         });

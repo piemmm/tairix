@@ -48,3 +48,29 @@ fn every_block_moving_the_interrupt_mask_is_a_compiler_barrier() {
     assert!(running > 0, "the scan found no block to check");
     assert_eq!(crossable, Vec::<String>::new());
 }
+
+/// A parked hart enables no source and leaves no timer armed before it
+/// waits: `wfi` heeds `sie`, so one left enabled would wake it for ever.
+#[test]
+fn a_parked_hart_disables_every_source_before_it_waits() {
+    // Compiled in, so the isolated interpreter reads it too.
+    let source = include_str!("kernel_arch.rs");
+    let body = source
+        .split_once("fn park() -> ! {")
+        .and_then(|(_, rest)| rest.split_once("\n}\n"))
+        .map(|(body, _)| body)
+        .expect("park's body");
+    let at = |needle: &str| {
+        body.find(needle)
+            .unwrap_or_else(|| panic!("park: {needle}"))
+    };
+    let waits = at("loop {");
+    assert!(
+        at("disable_interrupt_sources()") < waits,
+        "sie cleared first"
+    );
+    assert!(
+        at("set_timer(u64::MAX)") < waits,
+        "the timer disarmed first"
+    );
+}

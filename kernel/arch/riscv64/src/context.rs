@@ -151,8 +151,8 @@ const TASK_CTX_LAYOUT_PINNED: () = {
 
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 extern "C" {
-    /// Defined in `context.s` (included via `global_asm!` in
-    /// [`crate::lib`]). The `extern "C"` declaration gives the symbol
+    /// Defined in `context.s` (included via `global_asm!` in the crate
+    /// root). The `extern "C"` declaration gives the symbol
     /// the correct ABI so callers pass `TaskCtx` pointers in `a0`/`a1`.
     pub fn tairix_arch_riscv64_switch(prev: *mut TaskCtx, next: *mut TaskCtx);
 }

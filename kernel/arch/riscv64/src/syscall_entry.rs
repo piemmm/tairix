@@ -85,7 +85,8 @@ fn forward(callback: Option<SyscallDispatchFn>, frame: &mut TrapFrame) -> bool {
         return false;
     };
     let args = pack_raw_args(frame.a0, frame.a1, frame.a2, frame.a3, frame.a4, frame.a5);
-    frame.a0 = callback(frame.a7, &raw const args);
+    // SAFETY: `args` is this frame's local copy, live for the call.
+    frame.a0 = unsafe { callback(frame.a7, &raw const args) };
     true
 }
 

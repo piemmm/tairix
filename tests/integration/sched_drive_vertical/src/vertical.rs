@@ -37,8 +37,8 @@ tairix_itest_finisher::failure_table! {
     pub enum Step {
         /// The board gave no counter frequency.
         Clock = 1 => "the board gave no counter frequency",
-        /// The boot CPU is not CPU 0.
-        BootCpu = 2 => "the boot CPU is not CPU 0",
+        /// The boot CPU could not be named, or given an arch handle.
+        BootCpu = 2 => "the boot CPU could not be named or given an arch handle",
         /// The round trip never ran its worker.
         Switch = 3 => "the context switch never ran the inbound task",
         /// The scheduler could not be built.

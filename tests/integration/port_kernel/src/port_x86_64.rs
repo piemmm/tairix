@@ -6,11 +6,31 @@ use core::panic::PanicInfo;
 pub use tairix_arch_x86_64::irqmask::PortIrqControl as Interrupts;
 pub use tairix_arch_x86_64::serial::SERIAL_SINK;
 
-/// What the boot trampoline hands `kernel_main`.
+/// What the boot trampoline hands `kernel_main`: the boot information's
+/// address.
 #[derive(Clone, Copy, Debug)]
 pub struct Boot {
-    /// The boot information's address.
-    pub boot_info: u64,
+    boot_info: u64,
+}
+
+impl Boot {
+    /// The address the trampoline handed `kernel_main`.
+    ///
+    /// # Safety
+    ///
+    /// `boot_info` is the verbatim address the arch crate's boot trampoline
+    /// received, and nothing writes the record or a table it leads to.
+    #[doc(hidden)]
+    #[must_use]
+    pub const unsafe fn from_trampoline(boot_info: u64) -> Self {
+        Self { boot_info }
+    }
+
+    /// The boot information's address, as the trampoline received it.
+    #[must_use]
+    pub const fn boot_info(&self) -> u64 {
+        self.boot_info
+    }
 }
 
 pub(crate) fn exit_success() -> ! {
@@ -63,9 +83,16 @@ pub fn __serial_panic(info: &PanicInfo<'_>) -> ! {
 macro_rules! __port_entry {
     ($run:path) => {
         /// The boot trampoline's entry.
+        ///
+        /// # Safety
+        ///
+        /// Called once, by the trampoline on the boot CPU, with the address it
+        /// received.
         #[no_mangle]
-        pub extern "C" fn kernel_main(boot_info: u64) -> ! {
-            $run($crate::Boot { boot_info })
+        pub unsafe extern "C" fn kernel_main(boot_info: u64) -> ! {
+            // SAFETY: this entry's own contract makes `boot_info` the
+            // trampoline's.
+            $run(unsafe { $crate::Boot::from_trampoline(boot_info) })
         }
     };
 }

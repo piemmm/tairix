@@ -23,9 +23,10 @@ pub static MODULES: LazyLock<Vec<&'static Builtin>> = LazyLock::new(|| {
     ])
 });
 
-/// How each case of `cases` ran in a session of `modules` differs from
-/// `answers`, genuine RISC OS's recording of them, its disc holding `files`
-/// besides the cases: each one's path on the disc and its bytes.
+/// How each case of `cases` but a reference case ran in a session of
+/// `modules` differs from `answers`, genuine RISC OS's recording of them, its
+/// disc holding `files` besides the cases: each one's path on the disc and
+/// its bytes.
 pub fn differences(
     cases: &str,
     answers: &str,
@@ -58,6 +59,9 @@ pub fn differences(
     let mut wrong = Vec::new();
     for (n, (case, answer)) in cases.iter().zip(&answers).enumerate() {
         assert_eq!(case.name, answer.name, "the answers in the cases' order");
+        if case.reference {
+            continue;
+        }
         let entered = command(
             &mut session.kernel.os(),
             &corpus::run_command(&corpus::program_name(n)),

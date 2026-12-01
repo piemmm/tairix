@@ -102,6 +102,7 @@ use core::ops::{Deref, DerefMut};
 use core::panic::Location;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_kernel_sched_api::TaskId;
 use tairix_log::{Field, FieldValue, Level, Sink};
 use tairix_sync::SpinLock;
@@ -823,7 +824,7 @@ struct Acquired {
 /// How long a contended acquire may wait before it is recorded: a sleeping
 /// lock serialises single operations, which take milliseconds, and a wait
 /// may span several holders queued ahead.
-const LOCK_WAIT_NS: u64 = 1_000_000_000;
+const LOCK_WAIT_NS: u64 = NANOS_PER_SEC_U64;
 
 /// Record through `sink` a contended release of the lock taken at `site`
 /// that took `release_ns`, [`LATE_WAKE_NS`] or more, with the releasing

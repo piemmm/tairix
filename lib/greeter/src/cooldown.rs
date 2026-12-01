@@ -3,7 +3,7 @@
 
 use alloc::string::{String, ToString};
 
-use tairix_abi::time::{Duration64, NANOS_PER_SEC};
+use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
 
 /// The authority's lockout on one account, counted down against the monotonic
 /// clock.
@@ -63,9 +63,8 @@ impl Cooldown {
     #[must_use]
     pub fn tick_of(remaining: Duration64) -> Option<u64> {
         let left = remaining.saturating_total_nanos();
-        let second = u64::from(NANOS_PER_SEC);
-        (left > 0).then(|| match left % second {
-            0 => second,
+        (left > 0).then_some(match left % NANOS_PER_SEC_U64 {
+            0 => NANOS_PER_SEC_U64,
             part => part,
         })
     }
@@ -74,9 +73,7 @@ impl Cooldown {
 #[cfg(test)]
 mod tests {
     use super::Cooldown;
-    use tairix_abi::time::{Duration64, NANOS_PER_SEC};
-
-    const SECOND: u64 = NANOS_PER_SEC as u64;
+    use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
 
     /// The account every lockout below is reported for.
     const ANN: Option<&str> = Some("ann");
@@ -89,7 +86,7 @@ mod tests {
         cooldown.start(1_000, Duration64::from_secs(2), "ann");
         assert_eq!(cooldown.remaining(1_000, ANN), Duration64::from_secs(2));
         assert_eq!(
-            cooldown.remaining(1_000 + SECOND, ANN),
+            cooldown.remaining(1_000 + NANOS_PER_SEC_U64, ANN),
             Duration64::from_secs(1)
         );
     }
@@ -98,7 +95,10 @@ mod tests {
     fn a_lockout_that_has_run_out_reports_zero() {
         let mut cooldown = Cooldown::default();
         cooldown.start(0, Duration64::from_secs(2), "ann");
-        assert_eq!(cooldown.remaining(3 * SECOND, ANN), Duration64::ZERO);
+        assert_eq!(
+            cooldown.remaining(3 * NANOS_PER_SEC_U64, ANN),
+            Duration64::ZERO
+        );
     }
 
     #[test]
@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn a_clock_that_ran_backwards_never_lengthens_a_lockout() {
         let mut cooldown = Cooldown::default();
-        cooldown.start(10 * SECOND, Duration64::from_secs(1), "ann");
+        cooldown.start(10 * NANOS_PER_SEC_U64, Duration64::from_secs(1), "ann");
         assert_eq!(cooldown.remaining(0, ANN), Duration64::from_secs(11));
         assert_eq!(cooldown.remaining(u64::MAX, ANN), Duration64::ZERO);
     }
@@ -149,7 +149,10 @@ mod tests {
     #[test]
     fn a_countdown_ticks_when_its_shown_second_turns_over() {
         assert_eq!(Cooldown::tick_of(Duration64::ZERO), None);
-        assert_eq!(Cooldown::tick_of(Duration64::from_secs(30)), Some(SECOND));
+        assert_eq!(
+            Cooldown::tick_of(Duration64::from_secs(30)),
+            Some(NANOS_PER_SEC_U64)
+        );
         assert_eq!(
             Cooldown::tick_of(Duration64::from_nanos(2_900_000_000)),
             Some(900_000_000),

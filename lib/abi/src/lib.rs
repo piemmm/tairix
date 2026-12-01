@@ -143,9 +143,7 @@ pub use field::{
     FIELD_BYTES_MAX, FIELD_LIST_MAX, FIELD_NAME_MAX, FIELD_STR_MAX, IPV4_LEN, IPV6_LEN,
     NAMED_FIELD_KEY_PREFIX_LEN, RESERVED_PREFIXES, UUID_LEN,
 };
-pub use filelock::{
-    LockConflict, LockFlags, LockMode, LockRange, LOCK_LEN_TO_END, LOCK_WAIT_FOREVER,
-};
+pub use filelock::{LockConflict, LockFlags, LockMode, LockRange, LOCK_LEN_TO_END};
 pub use fs::{
     stored_root_entries, Access, AtFlags, DirChange, DirChangeBatch, DirChanges, DirEntry,
     DirWatchStatus, FileId, FileKind, FileStat, LinkFlags, NodeExpect, OpenFlags, PathAt,
@@ -247,9 +245,9 @@ pub use stdinfo::{
     STDINFO_VERSION_V1,
 };
 pub use syscall::{
-    IrqHandle, SyscallNumber, WaitFlags, CALL_DEADLINE_NONE, CALL_TICKET_NONE,
-    FD_GRANT_PENDING_MAX, GRANT_EXTENT_INHERIT, GRANT_FILE_ONLY, GRANT_SUBTREE, RESOURCE_REF_MAX,
-    SHM_GRANT_TO_MAX, SYSCALL_TABLE_HASH_LEN, WAIT_PID_ANY,
+    IrqHandle, SyscallNumber, WaitFlags, CALL_TICKET_NONE, FD_GRANT_PENDING_MAX,
+    GRANT_EXTENT_INHERIT, GRANT_FILE_ONLY, GRANT_SUBTREE, RESOURCE_REF_MAX, SHM_GRANT_TO_MAX,
+    SYSCALL_TABLE_HASH_LEN, WAIT_PID_ANY,
 };
 pub use syscalls::{
     encoded_table, i32_from_register, i32_register_is_canonical, i64_from_register, spec_for,
@@ -274,14 +272,14 @@ pub use terminal::{InputMode, TerminalSize, TERMINAL_SIZE_WIRE_LEN};
 pub use time::{
     civil_from_days, coarsen_clock_ns, days_from_civil, days_in_month, is_plausible_wall_time,
     weekday_from_days, CivilTime, Duration64, Time64, WallClockReading, WallTimeState,
-    COARSE_CLOCK_GRANULARITY_NS, MAX_TIME_SERVERS, NANOS_PER_SEC, PLAUSIBLE_FUTURE_SECS,
-    RELEASE_EPOCH_SECS, SECS_PER_DAY,
+    COARSE_CLOCK_GRANULARITY_NS, MAX_TIME_SERVERS, NANOS_PER_SEC, NANOS_PER_SEC_U64, NO_TIMEOUT_NS,
+    PLAUSIBLE_FUTURE_SECS, RELEASE_EPOCH_SECS, SECS_PER_DAY,
 };
 pub use volume::{
     validate_volume_name, DetachMode, VolumeAttachRequest, VolumeDetachRequest, VolumeFsType,
     VOLUME_ATTACH_MAX_LEN, VOLUME_DETACH_LEN, VOLUME_ID_LEN, VOLUME_NAME_MAX,
 };
-pub use waitset::{WaitSetOp, WaitSourceKind, WAITSET_CHILD_ANY, WAITSET_TIMEOUT_NONE};
+pub use waitset::{WaitSetOp, WaitSourceKind, WAITSET_CHILD_ANY};
 
 /// ABI version tag for the frozen `abi-v1` interface.
 ///

@@ -13,14 +13,12 @@ use alloc::vec::Vec;
 use tairix_abi::discovery_ipc::{Answer, Change, Entry};
 use tairix_abi::net::SOCKET_MAX_DATAGRAM;
 use tairix_abi::net_ipc::IF_NAME_LEN;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_net::http::MAX_HOST_NAME;
 use tairix_net::mdns::{Destination, MAX_MESSAGE_LEN, MAX_QUESTIONS};
 use tairix_net::rate::BucketLevel;
 use tairix_net::wsd::{MAX_ENDPOINT, MAX_METADATA, MAX_PATH};
 use tairix_net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-/// One second in nanoseconds, the scale a bucket's tokens are held at.
-const NANOS: u64 = tairix_abi::time::NANOS_PER_SEC as u64;
 use tairix_sandbox::wire::WireError;
 
 fn iface(name: &[u8]) -> [u8; IF_NAME_LEN] {
@@ -79,11 +77,11 @@ fn every_front_frame_round_trips() {
             interface: iface(b"eth1"),
             edge: Edge::Up(Budgets {
                 group: BucketLevel {
-                    scaled: u64::from(GROUP_BURST) * NANOS,
+                    scaled: u64::from(GROUP_BURST) * NANOS_PER_SEC_U64,
                     at: 7,
                 },
                 wsd: BucketLevel {
-                    scaled: u64::from(WSD_BURST) * NANOS,
+                    scaled: u64::from(WSD_BURST) * NANOS_PER_SEC_U64,
                     at: 6,
                 },
             }),
@@ -434,11 +432,11 @@ fn a_link_edge_carries_a_budget_only_coming_up_and_only_one_a_group_holds() {
         assert_eq!(ToDecoder::decode(&dirty), Err(WireError::Malformed));
     }
     let over_group = BucketLevel {
-        scaled: u64::from(GROUP_BURST) * NANOS + 1,
+        scaled: u64::from(GROUP_BURST) * NANOS_PER_SEC_U64 + 1,
         at: 0,
     };
     let over_wsd = BucketLevel {
-        scaled: u64::from(WSD_BURST) * NANOS + 1,
+        scaled: u64::from(WSD_BURST) * NANOS_PER_SEC_U64 + 1,
         at: 0,
     };
     for (budgets, field) in [

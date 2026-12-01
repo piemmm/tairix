@@ -6,7 +6,7 @@ use tairix_abi::driver::encoder::{
     ENCODER_MAX_REPLY, ENCODER_MAX_REQUEST,
 };
 use tairix_abi::hwlink::LinkRequest;
-use tairix_abi::{DriverError, Errno, CALL_DEADLINE_NONE};
+use tairix_abi::{DriverError, Errno, NO_TIMEOUT_NS};
 
 use crate::call::ask;
 use crate::LinkCall;
@@ -137,7 +137,7 @@ impl<C: LinkCall> EncoderClient<C> {
         .encode(&mut frame)
         .map_err(refusal)?;
         let frame = frame.get(..len).ok_or(DriverError::OutOfRange)?;
-        self.waiting = Some(self.call.post(frame, CALL_DEADLINE_NONE).map_err(refusal)?);
+        self.waiting = Some(self.call.post(frame, NO_TIMEOUT_NS).map_err(refusal)?);
         Ok(())
     }
 

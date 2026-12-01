@@ -41,7 +41,7 @@
 #![deny(missing_docs)]
 
 use tairix_abi::driver::rtc::{Rtc, RtcStatus};
-use tairix_abi::time::{Duration64, Time64, NANOS_PER_SEC};
+use tairix_abi::time::{Duration64, Time64};
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
     RegisterWindow,
@@ -204,11 +204,7 @@ impl Rtc for Goldfish {
         // 1970-01-01 through 2554-07-21 and nothing else. An instant outside
         // that is refused whole rather than wrapped or clamped into a
         // different time.
-        let nanos = u64::try_from(time.secs())
-            .ok()
-            .and_then(|secs| secs.checked_mul(u64::from(NANOS_PER_SEC)))
-            .and_then(|whole| whole.checked_add(u64::from(time.subsec_nanos())))
-            .ok_or(DriverError::OutOfRange)?;
+        let nanos = u64::try_from(time.total_nanos()).map_err(|_| DriverError::OutOfRange)?;
         let (low, high) = counter_halves(nanos);
         // Low half first: the device commits the pair on the `TIME_HIGH`
         // store, so the high half must be the last write.

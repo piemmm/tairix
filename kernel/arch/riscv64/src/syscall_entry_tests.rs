@@ -52,7 +52,7 @@ fn trap_frame_gpr_layout_matches_trap_s_offsets() {
 static SEEN_NUMBER: AtomicU64 = AtomicU64::new(0);
 static SEEN_ARG0: AtomicU64 = AtomicU64::new(0);
 
-extern "C" fn recording_cb(number: u64, args_ptr: *const [u64; SYSCALL_MAX_ARGS]) -> u64 {
+unsafe extern "C" fn recording_cb(number: u64, args_ptr: *const [u64; SYSCALL_MAX_ARGS]) -> u64 {
     // SAFETY: `forward` passes a pointer to a live stack array.
     let args = unsafe { &*args_ptr };
     SEEN_NUMBER.store(number, Ordering::SeqCst);

@@ -29,8 +29,7 @@ use crate::tests::{
     bottom_bar, catalog, centre_of, dark_with_contrast, identity, office_and_games, open_library,
     owes, painted_library, press_at, press_key, test_icon_cache, NOW_NS, SETTLED_NS,
 };
-
-const MS: u64 = 1_000_000;
+use tairix_abi::time::NANOS_PER_MILLI as MS;
 
 fn id(stem: &str) -> EntryId {
     EntryId::new(&format!("os.tairix.{stem}")).expect("id")

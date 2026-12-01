@@ -644,11 +644,11 @@ fn with_no_home_no_recorder_is_started() {
 fn the_duration_stops_the_recording_when_it_runs_out() {
     let (mut comp, records, mut host) = (compositor(), Records::default(), FakeRecorder::default());
     let timed = RecordPlan {
-        duration_ns: Some(1_000_000_000),
+        duration_ns: Some(tairix_abi::time::NANOS_PER_SEC_U64),
         ..plan()
     };
     let mut recording = running(&mut host, &mut comp, &records, timed);
-    assert!(recording.park_deadline_ns(4, u64::MAX) <= 1_000_000_000);
+    assert!(recording.park_deadline_ns(4, u64::MAX) <= tairix_abi::time::NANOS_PER_SEC_U64);
     assert_eq!(
         turn(&mut recording, &mut host, &mut comp, 1_000_000_003),
         None

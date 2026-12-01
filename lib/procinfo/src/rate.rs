@@ -5,8 +5,7 @@
 //! them. This is that division, once, so a device reads at one rate on every
 //! surface that samples it over the same interval.
 
-/// Nanoseconds in a second, at the width the division is done in.
-const NANOS_PER_SEC: u128 = tairix_abi::time::NANOS_PER_SEC as u128;
+use tairix_abi::time::NANOS_PER_SEC;
 
 /// A per-second rate from two readings of one cumulative counter and the
 /// interval between them, or `None` when the interval is unmeasured or zero:
@@ -29,7 +28,8 @@ pub fn rate_per_sec(now: u64, previous: u64, elapsed_ns: Option<u64>) -> Option<
 #[must_use]
 pub fn per_sec(delta: u64, elapsed_ns: Option<u64>) -> Option<u64> {
     let elapsed_ns = elapsed_ns.filter(|ns| *ns > 0)?;
-    let per_sec = u128::from(delta).saturating_mul(NANOS_PER_SEC) / u128::from(elapsed_ns);
+    let per_sec =
+        u128::from(delta).saturating_mul(u128::from(NANOS_PER_SEC)) / u128::from(elapsed_ns);
     Some(u64::try_from(per_sec).unwrap_or(u64::MAX))
 }
 
@@ -37,7 +37,7 @@ pub fn per_sec(delta: u64, elapsed_ns: Option<u64>) -> Option<u64> {
 mod tests {
     use super::{per_sec, rate_per_sec};
 
-    const SECOND: u64 = 1_000_000_000;
+    use tairix_abi::time::NANOS_PER_SEC_U64 as SECOND;
 
     #[test]
     fn a_rate_is_the_delta_over_the_interval() {

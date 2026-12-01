@@ -28,7 +28,7 @@ use super::audio_channel::{ConfigureGrant, ConfigureParams};
 use super::audio_ring::PcmRing;
 use crate::bounded_text::BoundedText;
 use crate::le::{put_i32, put_u16, put_u32, read_i32, read_u16, read_u32};
-use crate::time::{Duration64, Time64};
+use crate::time::{Duration64, Time64, NANOS_PER_SEC, NANOS_PER_SEC_U64};
 use crate::{DriverError, Errno};
 
 /// Channels one stream or device endpoint may carry.
@@ -771,7 +771,7 @@ impl Frames {
     #[must_use]
     pub fn duration(self, rate: Rate) -> Duration64 {
         let hz = u64::from(rate.hz());
-        let nanos = (self.0 % hz) * 1_000_000_000 / hz;
+        let nanos = (self.0 % hz) * NANOS_PER_SEC_U64 / hz;
         Duration64::new(
             i64::try_from(self.0 / hz).unwrap_or(i64::MAX),
             u32::try_from(nanos).unwrap_or(0),
@@ -786,7 +786,7 @@ impl Frames {
         let secs = u64::try_from(span.secs()).ok()?;
         let hz = u128::from(rate.hz());
         let whole = u128::from(secs).checked_mul(hz)?;
-        let partial = u128::from(span.subsec_nanos()) * hz / 1_000_000_000;
+        let partial = u128::from(span.subsec_nanos()) * hz / u128::from(NANOS_PER_SEC);
         u64::try_from(whole.checked_add(partial)?).ok().map(Self)
     }
 }

@@ -565,6 +565,9 @@ pub enum AuditEvent {
     /// windows onto its registers and mappings of its shared regions. A
     /// non-zero `killed` records at `Warn`.
     HwNodeGrantsRevoked,
+    /// A driver for `node` was refused because one of its windows, `len`
+    /// bytes at `base`, lies over memory the kernel never gave a device.
+    DeviceWindowOverMemory,
     /// A function behind a translation unit is denied DMA because it would
     /// not, or could not, be confined by the unit.
     ///
@@ -848,6 +851,7 @@ pub enum AuditEvent {
 impl AuditEvent {
     /// Stable numeric identifier carried by the emitted log record.
     #[must_use]
+    #[expect(clippy::too_many_lines, reason = "one arm per event")]
     pub const fn id(self) -> EventId {
         EventId(match self {
             Self::BootStarted => 4000,
@@ -913,6 +917,7 @@ impl AuditEvent {
             Self::DmaQuarantined => 4091,
             Self::DmaQuarantineReleased => 4092,
             Self::HwNodeGrantsRevoked => 4093,
+            Self::DeviceWindowOverMemory => 4315,
             Self::DmaTranslationBypass => 4087,
             Self::DmaTranslationFault => 4088,
             Self::DmaTranslationStorm => 4089,
@@ -955,6 +960,7 @@ impl AuditEvent {
     /// [`tairix_log::Event`]. Kept under the 120-character convention
     /// described in `lib/log` so a single record fits one terminal line.
     #[must_use]
+    #[expect(clippy::too_many_lines, reason = "one arm per event")]
     pub const fn message(self) -> &'static str {
         match self {
             Self::BootStarted => "kernel boot started",
@@ -1020,6 +1026,7 @@ impl AuditEvent {
             Self::DmaQuarantined => "dead driver's dma memory quarantined",
             Self::DmaQuarantineReleased => "quarantined dma memory released",
             Self::HwNodeGrantsRevoked => "removed node's grants revoked",
+            Self::DeviceWindowOverMemory => "device window over memory refused",
             Self::DmaTranslationBypass => "function bypassing its translation unit refused",
             Self::DmaTranslationFault => "dma translation fault",
             Self::DmaTranslationStorm => "dma translation fault storm silenced",
@@ -1163,6 +1170,7 @@ mod tests {
         AuditEvent::DmaQuarantined,
         AuditEvent::DmaQuarantineReleased,
         AuditEvent::HwNodeGrantsRevoked,
+        AuditEvent::DeviceWindowOverMemory,
         AuditEvent::DmaTranslationBypass,
         AuditEvent::DmaTranslationFault,
         AuditEvent::DmaTranslationStorm,
@@ -1205,7 +1213,7 @@ mod tests {
         // A guard on the list itself: the count is the one thing neither
         // exhaustive match can enforce, so it is asserted rather than
         // assumed.
-        assert_eq!(ALL.len(), 98, "a new event belongs in `ALL`");
+        assert_eq!(ALL.len(), 99, "a new event belongs in `ALL`");
     }
 
     #[test]

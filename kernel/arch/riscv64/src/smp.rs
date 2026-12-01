@@ -1,220 +1,141 @@
-//! Multi-hart (SMP) bring-up primitives for the riscv64 `virt` board.
+//! Multi-hart (SMP) bring-up for riscv64.
 //!
-//! This module owns the architecture side of starting a secondary hart
-//! and recovering a running hart's identity:
+//! * [`current_cpu`] reads the running hart's dense [`CpuId`] out of `tp`,
+//!   which `boot.s` seeds with the boot CPU's and the `smp.s` trampoline with
+//!   a started hart's. The hart id the SBI calls name is kept in the arch
+//!   handle's map, so the hot paths never look one up.
+//! * A secondary is started through SBI HSM `hart_start` at the `smp.s`
+//!   trampoline, handed its own [`SecondaryStack`] as the call's opaque
+//!   value: the slot carries its dense id, its kernel stack, and the word it
+//!   answers its start on. The trampoline does no arithmetic on what the
+//!   firmware passes it.
+//! * The starting hart waits, bounded, for that answer and withdraws a start
+//!   it gave up on through the compare-and-swap the answer races on
+//!   ([`tairix_arch_api::settle_start`]), so a hart answering late never
+//!   runs.
 //!
-//! * [`current_hartid`] reads the hart id back out of the `tp` register,
-//!   which both the boot trampoline (`boot.s`) and the secondary stub
-//!   (`smp.s`) seed with the SBI-handed hartid. The architecture-neutral
-//!   kernel never reads `tp`; it works in dense [`CpuId`]s, and the
-//!   [`crate::kernel_arch::RiscvArch`] handle maps between the two.
-//! * [`set_secondary_entry`] installs the set-once `extern "C" fn(CpuId)
-//!   -> !` a freshly-started secondary hart runs, and `start_secondary`
-//!   asks SBI HSM to start a parked hart at the `smp.s` trampoline,
-//!   which sets up that hart's stack and `tp` before invoking the
-//!   installed entry. Storing a `fn` (not a closure) keeps
-//!   the hand-off lock-free and free of a captured environment, exactly
-//!   as [`crate::preempt`] does for the timer callback.
-//!
-//! # Why a set-once callback rather than an `extern` symbol
-//!
-//! The secondary trampoline must call *something* Rust-side, but binding
-//! a mandatory `extern "C" fn secondary_main` would force every consumer
-//! that links this crate (including the single-hart boot pipeline and
-//! the Stage-2 freestanding test bins) to define that symbol or fail to
-//! link. A set-once callback (parking until installed) keeps secondary
-//! bring-up opt-in without a Cargo feature gate (no
-//! hacks — no feature-flag silencing).
+//! The entry a started hart runs is a set-once callback
+//! ([`set_secondary_entry`]) rather than an `extern` symbol, so a binary that
+//! never starts a secondary need not define one.
 //!
 //! # Host testability
 //!
-//! [`SecondaryStackPool`], [`is_valid_hartid`], the callback slot, and
-//! the [`StartHartError`] decode build and are unit-tested on the host.
-//! The `tp` read, the SBI HSM call, and the secondary trampoline are
-//! gated to the freestanding riscv64 target.
+//! The slot registry, the entry slot, and the [`StartHartError`] decode build
+//! and are unit-tested on the host; the `tp` read, the SBI HSM call, and the
+//! trampoline are exercised by the multi-hart QEMU verticals.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8};
 
-use tairix_arch_api::CpuId;
+use tairix_arch_api::{CpuId, CpuSlots, CpuSlotsError, SECONDARY_STACK_BYTES};
 use tairix_sync::FnCell;
 
-/// Base-2 logarithm of the per-secondary-hart kernel stack size, so the
-/// `smp.s` trampoline can index a hart's slice with a left shift rather
-/// than the `M` multiply extension (which the freestanding stub avoids).
+/// One secondary hart's slot: the word it answers its start on, its dense id,
+/// and its kernel stack, growing down from the slot's end.
 ///
-/// A per-stack size is a fixed *bound* (like the kthread kernel stack),
-/// not a hart-count capacity, so it is a constant and not subject to the
-/// "no fixed ceiling" rule — that rule governs the *number* of
-/// harts, not the size of one hart's stack. The
-/// number of harts the pool covers is the caller-sized `N` of
-/// [`SecondaryStackPool`].
-pub const SECONDARY_STACK_SHIFT: u32 = 14;
-
-/// Per-secondary-hart kernel stack size, in bytes (16 KiB). A power of
-/// two so the `smp.s` slice index is a shift (see [`SECONDARY_STACK_SHIFT`]).
-pub const SECONDARY_STACK_BYTES: usize = 1 << SECONDARY_STACK_SHIFT;
-
-/// Pool base address published to the `smp.s` trampoline (`0` until a
-/// [`SecondaryStackPool`] is registered). Read by the paging-off
-/// secondary stub by symbol; written once by
-/// [`SecondaryStackPool::register`].
-///
-/// The exported name is port-qualified like this crate's other exported
-/// symbols: the aarch64 port publishes the same pool base to its own
-/// trampoline, so an unmangled `SECONDARY_STACK_BASE` collides in any
-/// build that links both ports.
-#[export_name = "tairix_arch_riscv64_secondary_stack_base"]
-#[used]
-static SECONDARY_STACK_BASE: AtomicU64 = AtomicU64::new(0);
-
-/// Per-hart slice log2 byte size published to the `smp.s` trampoline
-/// (`0` until a pool is registered). Read by the secondary stub by
-/// symbol; written once by [`SecondaryStackPool::register`] (always
-/// [`SECONDARY_STACK_SHIFT`]).
-#[no_mangle]
-#[used]
-static SECONDARY_STACK_SHIFT_BITS: AtomicU64 = AtomicU64::new(0);
-
-/// Number of harts the registered pool covers (`0` until a pool is
-/// registered, so an unstarted system fails closed — every id is
-/// invalid).
-static SECONDARY_STACK_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-/// Set-once guard so a second [`SecondaryStackPool::register`] is refused
-/// rather than silently re-pointing the live trampoline at a different
-/// pool.
-static SECONDARY_STACKS_REGISTERED: AtomicBool = AtomicBool::new(false);
-
-/// Failure mode of [`SecondaryStackPool::register`].
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum SecondaryStackError {
-    /// A pool was already registered; the slot is set-once per boot
-    /// (no silent re-pointing of the live trampoline).
-    AlreadyRegistered,
+/// Handed to its hart through `hart_start` with translation off, so it must
+/// lie where every root the kernel runs under maps it at its physical
+/// address (`start_secondary` refuses one that does not).
+#[repr(C)]
+pub struct SecondaryStack {
+    /// [`tairix_arch_api::StartAnswer::word`], raced on with the starting
+    /// hart's withdrawal.
+    start: AtomicU64,
+    /// The dense id the trampoline loads into `tp`, written before the start.
+    cpu: AtomicU32,
+    /// The ASID bits the hart keeps, written before it answers: what the
+    /// boot hart admits once it takes the answer.
+    asids: AtomicU8,
+    /// The live stack, written through its hart's stack pointer alone.
+    bytes: Stack,
 }
 
-/// One secondary hart's kernel stack: a [`SECONDARY_STACK_BYTES`] buffer
-/// aligned for a riscv64 stack pointer (16 bytes).
+/// A hart's kernel stack, aligned so the slot ends where it does, on a stack
+/// pointer, however long the slot's header.
 #[repr(C, align(16))]
-struct SecondaryStackSlot {
-    /// Written by its hart through its stack pointer, so a `static` pool
-    /// must lie in writable memory, not read-only data.
-    bytes: UnsafeCell<[u8; SECONDARY_STACK_BYTES]>,
-}
+struct Stack(UnsafeCell<[u8; SECONDARY_STACK_BYTES]>);
 
-// SAFETY: the stack bytes are reached only by the hart whose stack they are,
-// through the stack pointer the trampoline derives from the published base,
-// never through a reference to the slot, so sharing the pool races on nothing.
-unsafe impl Sync for SecondaryStackSlot {}
+// SAFETY: the start word, the id and the ASID record are atomics, and the stack
+// bytes are reached only by the hart whose stack they are, through the stack
+// pointer the trampoline derives from the slot, never through a reference to
+// the slot.
+unsafe impl Sync for SecondaryStack {}
 
-impl SecondaryStackSlot {
-    // A 16 KiB zero array is a deliberately large *static* backing (a
-    // secondary hart's whole kernel stack), only ever const-evaluated
-    // into a `static SecondaryStackPool` — never materialised on a
-    // runtime stack — so the large-array lint does not apply.
-    #[allow(clippy::large_stack_arrays)]
-    const fn new() -> Self {
-        Self {
-            bytes: UnsafeCell::new([0u8; SECONDARY_STACK_BYTES]),
-        }
-    }
-}
-
-/// Caller-owned, `&'static` secondary-hart stack pool, sized by the
-/// constructing caller for its machine (the
-/// secondary-bring-up stack count is derived from the-discovered hart
-/// count, never a fixed `const` ceiling baked into the arch crate).
-///
-/// The const parameter `N` is the number of harts the caller intends to
-/// bring up: a single-hart boot path needs no pool, a two-hart vertical
-/// uses `SecondaryStackPool<2>`, and a multi-hart boot path sizes `N`
-/// from the device-tree hart count. The arch crate stays allocator-free
-/// (watch-out — no `alloc` in a bare-metal arch crate,
-/// which would force a heap into every freestanding bin that links it),
-/// so the caller provides the storage as a `static` (allocator-free bins)
-/// or a leaked allocation (allocator-having callers) and registers it
-/// through [`SecondaryStackPool::register`].
-///
-/// Each secondary hart `h` runs on `h`'s [`SECONDARY_STACK_BYTES`] slice;
-/// the `smp.s` trampoline computes the slice top from the registered base
-/// and log2 size, so the pool memory is reached only by the freshly-
-/// started hart that owns it.
-#[repr(C, align(16))]
-pub struct SecondaryStackPool<const N: usize> {
-    stacks: [SecondaryStackSlot; N],
-}
-
-impl<const N: usize> SecondaryStackPool<N> {
-    /// A zeroed pool of `N` per-hart stacks. `const` so the
-    /// allocator-free bins can place it in a `static`.
+impl SecondaryStack {
+    /// An unstarted slot.
+    // A whole stack is only ever const-evaluated into a `static` or zeroed in
+    // place in the heap, never materialised on a running stack, so it has no
+    // `Default` for generic code to make one there with.
+    #[allow(clippy::large_stack_arrays, clippy::new_without_default)]
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            stacks: [const { SecondaryStackSlot::new() }; N],
+            start: AtomicU64::new(0),
+            cpu: AtomicU32::new(0),
+            asids: AtomicU8::new(crate::paging::UNPROBED_ASID_BITS),
+            bytes: Stack(UnsafeCell::new([0; SECONDARY_STACK_BYTES])),
         }
     }
 
-    /// Publish this pool to the secondary-hart trampoline and the
-    /// [`is_valid_hartid`] bound, then return the covered hart count `N`.
-    ///
-    /// Must be called on the boot hart, exactly once, before any
-    /// `start_secondary`. The trampoline reads the published base and
-    /// log2 size with paging off, so the pool must stay mapped at its
-    /// physical address for the lifetime of the kernel — the `&'static`
-    /// receiver pins that.
-    ///
-    /// # Errors
-    ///
-    /// [`SecondaryStackError::AlreadyRegistered`] on the second publish
-    /// (set-once per boot — never silently re-points the live trampoline).
-    pub fn register(&'static self) -> Result<usize, SecondaryStackError> {
-        if SECONDARY_STACKS_REGISTERED
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(SecondaryStackError::AlreadyRegistered);
+    /// Record the ASID bits this slot's hart probed, `None` where it had no
+    /// root to probe with. Ordered by the start answer it precedes.
+    #[cfg(any(test, all(target_arch = "riscv64", target_os = "none")))]
+    fn record_asids(&self, bits: Option<u8>) {
+        self.asids.store(
+            bits.unwrap_or(crate::paging::UNPROBED_ASID_BITS),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// The ASID bits this slot's hart recorded, read once its answer is taken.
+    #[cfg(any(test, all(target_arch = "riscv64", target_os = "none")))]
+    fn recorded_asids(&self) -> Option<u8> {
+        match self.asids.load(core::sync::atomic::Ordering::Relaxed) {
+            crate::paging::UNPROBED_ASID_BITS => None,
+            bits => Some(bits),
         }
-        let base = self.stacks.as_ptr() as u64;
-        SECONDARY_STACK_BASE.store(base, Ordering::Release);
-        SECONDARY_STACK_SHIFT_BITS.store(u64::from(SECONDARY_STACK_SHIFT), Ordering::Release);
-        SECONDARY_STACK_COUNT.store(N, Ordering::Release);
-        // Order the pool publish ahead of any secondary hart's paging-off
-        // read of the globals. The SBI `hart_start` firmware call that
-        // starts a hart is itself a barrier, but the explicit `fence`
-        // makes the ordering local and unconditional (explicit synchronisation for cross-CPU shared state).
-        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
-        // SAFETY: `fence rw, rw` orders prior stores ahead of later
-        // memory accesses; it has no operands and no effect beyond
-        // ordering, and is always valid in S-mode.
-        unsafe {
-            core::arch::asm!("fence rw, rw", options(nostack, preserves_flags));
-        }
-        Ok(N)
     }
 }
 
-impl<const N: usize> Default for SecondaryStackPool<N> {
-    fn default() -> Self {
-        Self::new()
-    }
+// The trampoline reads the dense id and sets the stack top from the slot it
+// is handed, so the layout it addresses is this type's own.
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+core::arch::global_asm!(
+    include_str!("smp.s"),
+    SLOT_CPU = const core::mem::offset_of!(SecondaryStack, cpu),
+    SLOT_TOP = const core::mem::size_of::<SecondaryStack>(),
+);
+
+tairix_sync::global! {
+    /// The secondaries' slots, one per dense id; slot `0`, the never-started
+    /// boot CPU's, is unused.
+    static STACKS: CpuSlots<SecondaryStack> = CpuSlots::new();
 }
 
-/// `true` iff `hartid` indexes a slot inside the registered secondary-
-/// stack pool, so the `smp.s` trampoline selects a stack slice that lies
-/// inside it. Returns `false` for every id until a [`SecondaryStackPool`]
-/// is registered (fail closed).
+/// Publish `stacks`, one [`SecondaryStack`] per dense CPU id, answering how
+/// many CPUs they cover: on the boot hart, once, before any
+/// `start_secondary`.
+///
+/// # Errors
+///
+/// What [`CpuSlots::publish`] refuses.
+pub fn register_secondary_stacks(
+    stacks: &'static [SecondaryStack],
+) -> Result<usize, CpuSlotsError> {
+    STACKS.publish(stacks)
+}
+
+/// `cpu`'s slot, or `None` before publication and for a CPU past the
+/// published slots.
+fn slot(cpu: CpuId) -> Option<&'static SecondaryStack> {
+    STACKS.get(cpu)
+}
+
+/// Whether `cpu` has a published slot: `false` for every CPU before
+/// publication.
 #[must_use]
-pub fn is_valid_hartid(hartid: CpuId) -> bool {
-    (hartid as usize) < SECONDARY_STACK_COUNT.load(Ordering::Acquire)
-}
-
-#[cfg(test)]
-fn reset_secondary_stacks_for_tests() {
-    SECONDARY_STACKS_REGISTERED.store(false, Ordering::Release);
-    SECONDARY_STACK_COUNT.store(0, Ordering::Release);
-    SECONDARY_STACK_BASE.store(0, Ordering::Release);
-    SECONDARY_STACK_SHIFT_BITS.store(0, Ordering::Release);
+pub fn is_valid_cpu(cpu: CpuId) -> bool {
+    slot(cpu).is_some()
 }
 
 /// The secondary-hart entry the trampoline runs, read without a lock.
@@ -228,19 +149,22 @@ pub enum SetEntryError {
     AlreadyInstalled,
 }
 
-/// Failure modes of `start_secondary`.
+/// Why a secondary hart was not started, or did not join.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum StartHartError {
-    /// `hartid` was outside the registered [`SecondaryStackPool`]'s hart
-    /// count, so the trampoline would select a stack slice outside it.
-    HartIdOutOfRange,
-    /// No secondary entry was installed via [`set_secondary_entry`];
-    /// starting a hart that would immediately park is refused so the
-    /// failure is loud at the call site, not silent on the new hart.
+    /// `cpu` has no published [`SecondaryStack`].
+    CpuIdOutOfRange,
+    /// No entry was installed via [`set_secondary_entry`]; a hart that would
+    /// only park is not started.
     NoEntryInstalled,
-    /// The SBI HSM `hart_start` call returned an error (the hart was
-    /// already started, the id is invalid to SBI, etc.).
+    /// The hart's slot lies where translation-off code cannot reach it at its
+    /// address, so the trampoline could not run on it.
+    SlotUnreachable,
+    /// The SBI HSM `hart_start` call returned this error (the hart already
+    /// started, an id SBI does not know, and so on).
     Sbi(isize),
+    /// The hart was started but gave no answer within the wait.
+    StartTimedOut,
 }
 
 impl StartHartError {
@@ -248,9 +172,11 @@ impl StartHartError {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::HartIdOutOfRange => "hartid_out_of_range",
+            Self::CpuIdOutOfRange => "cpu_id_out_of_range",
             Self::NoEntryInstalled => "no_secondary_entry_installed",
+            Self::SlotUnreachable => "secondary_slot_unreachable",
             Self::Sbi(_) => "sbi_hart_start_failed",
+            Self::StartTimedOut => "hart_start_timed_out",
         }
     }
 }
@@ -284,69 +210,92 @@ fn clear_secondary_entry_for_tests() {
     SECONDARY_ENTRY_FN.clear();
 }
 
-/// Read the calling hart's id from the `tp` register.
+/// The calling hart's dense id, from its per-CPU word (`tp`).
 ///
-/// Both `boot.s` (boot hart) and `smp.s` (secondary harts) seed `tp`
-/// with the SBI-handed hartid before entering Rust, so this is a
-/// side-effect-free per-CPU identity read.
-#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+/// Only `boot.s` and the `smp.s` trampoline seed it in the kernel, the
+/// latter from the slot its hart was started with, and the trap vector
+/// restores it on every entry from user mode. The host runs the boot CPU
+/// alone.
 #[must_use]
-pub fn current_hartid() -> CpuId {
-    let tp: u64;
-    // SAFETY: reading `tp` has no side effects. The boot/secondary
-    // trampolines guarantee it holds this hart's id (inside the
-    // registered pool's hart count), which fits a `CpuId` (`u32`).
-    unsafe {
-        core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack, preserves_flags));
+pub fn current_cpu() -> CpuId {
+    #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+    {
+        use tairix_arch_api::PerCpu;
+        // Seeded from a `CpuId`, so the low half is the whole value.
+        #[allow(clippy::cast_possible_truncation)]
+        let cpu = crate::percpu_hal::PerCpuStorage::new().read_self_base() as CpuId;
+        cpu
     }
-    // The trampolines seed `tp` with the SBI hartid, which is inside the
-    // registered pool's hart count and so fits a `CpuId`.
-    #[allow(clippy::cast_possible_truncation)]
-    let id = tp as u32;
-    id
+    #[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
+    {
+        tairix_arch_api::BOOT_CPU
+    }
 }
 
-/// Host substitute for the `tp` hart-identity read: the single-hart
-/// host build always reports hart `0`. Never linked into a kernel image
-/// (the riscv64 build uses the `tp` read above).
-#[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
-#[must_use]
-pub fn current_hartid() -> CpuId {
-    0
-}
-
-/// Start the parked secondary hart `hartid` at the `smp.s` trampoline.
-///
-/// Validates the id against the stack pool and confirms an entry is
-/// installed, then issues the SBI HSM `hart_start` call. On success the
-/// target hart runs the trampoline, which sets up its stack and `tp`
-/// and tail-calls the [`set_secondary_entry`] callback.
+/// Start dense CPU `cpu`, the parked hart `hart`, at the `smp.s` trampoline
+/// on its published slot, and settle its start on the answer it gives before
+/// `out_of_time`.
 ///
 /// # Errors
 ///
-/// See [`StartHartError`]. The launcher fails closed rather than assuming the hart came up.
+/// See [`StartHartError`]. A start given up on is withdrawn, so the hart
+/// stops if it answers late.
 ///
 /// # Safety
 ///
-/// Must be called from the boot hart after a [`SecondaryStackPool`] has
-/// been registered (the trampoline reads its published base/shift) and
-/// after the secondary entry is installed. `hartid` must name a real,
-/// parked hart distinct from the caller.
+/// On the boot hart, after the slots are published and the entry installed;
+/// `hart` names a real, parked hart other than the caller's.
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
-pub unsafe fn start_secondary(hartid: CpuId) -> Result<(), StartHartError> {
-    if !is_valid_hartid(hartid) {
-        return Err(StartHartError::HartIdOutOfRange);
-    }
+pub unsafe fn start_secondary(
+    cpu: CpuId,
+    hart: crate::sbi::HartId,
+    out_of_time: impl FnMut() -> bool,
+) -> Result<(), StartHartError> {
+    use core::sync::atomic::Ordering;
+    use tairix_arch_api::StartAnswer;
+
+    let slot = slot(cpu).ok_or(StartHartError::CpuIdOutOfRange)?;
     if secondary_entry_addr() == 0 {
         return Err(StartHartError::NoEntryInstalled);
     }
-    let entry = secondary_trampoline_addr();
-    let ret = crate::sbi::hart_start(hartid, entry, 0);
-    if ret.is_success() {
-        Ok(())
-    } else {
-        Err(StartHartError::Sbi(ret.error))
+    let opaque = reachable_untranslated(slot).ok_or(StartHartError::SlotUnreachable)?;
+    slot.cpu.store(cpu, Ordering::Relaxed);
+    slot.start
+        .store(tairix_arch_api::awaiting_answer(cpu), Ordering::Relaxed);
+    // The hart reads its slot with translation off, before any acquire of
+    // its own.
+    // SAFETY: `fence rw, rw` only orders this hart's memory accesses.
+    unsafe {
+        core::arch::asm!("fence rw, rw", options(nostack, preserves_flags));
     }
+    let ret = crate::sbi::hart_start(hart, secondary_trampoline_addr(), opaque);
+    let settled = if ret.is_success() {
+        tairix_arch_api::settle_start(&slot.start, cpu, out_of_time)
+    } else {
+        // Withdrawn at once, so a hart the firmware started regardless halts.
+        tairix_arch_api::settle_start(&slot.start, cpu, || true)
+    };
+    match settled {
+        Some(StartAnswer::Joined) => {
+            // Before any tag the hart's own `satp` would truncate is handed out.
+            crate::paging::admit_hart_asids(slot.recorded_asids());
+            Ok(())
+        }
+        _ if !ret.is_success() => Err(StartHartError::Sbi(ret.error)),
+        // This port's harts never refuse, so a refusal is no answer it gives.
+        Some(StartAnswer::Refused(_)) | None => Err(StartHartError::StartTimedOut),
+    }
+}
+
+/// `slot`'s address where translation-off code reaches it: inside the
+/// identity window every root the kernel runs under carries, so the stack the
+/// trampoline sets up stays mapped at it once the hart turns translation on.
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+fn reachable_untranslated(slot: &'static SecondaryStack) -> Option<usize> {
+    let start = core::ptr::from_ref(slot).addr();
+    let end = start.checked_add(core::mem::size_of::<SecondaryStack>())?;
+    let window = crate::paging::KERNEL_IDENTITY_GIGAPAGES.checked_mul(1 << 30)?;
+    (end <= window).then_some(start)
 }
 
 /// Address of the `_start_secondary` trampoline published by `smp.s`.
@@ -358,26 +307,36 @@ fn secondary_trampoline_addr() -> usize {
     _start_secondary as *const () as usize
 }
 
-/// Rust side of the secondary trampoline.
+/// Rust side of the secondary trampoline, on the hart's own slot.
 ///
-/// `smp.s` jumps here, once per secondary hart, after seeding `tp` and a
-/// private stack. It arms the trap vector, joins the boot root, turning
-/// translation on, and runs the installed [`set_secondary_entry`] callback; with no root published or
-/// no callback installed it parks the hart (the [`start_secondary`] guard
-/// makes the latter unreachable in practice, but a freshly-started hart must
-/// never fall through to undefined instructions, fail closed).
+/// It arms the trap vector, joins the boot root, turning translation on, and
+/// answers its start; it runs the installed [`set_secondary_entry`] callback
+/// only if that answer stands, and parks otherwise: a start withdrawn first,
+/// or no callback installed, which `start_secondary` makes unreachable.
+///
+/// # Safety
+///
+/// Called once, by `smp.s` on the hart `start_secondary` started, with
+/// `slot` the slot it was started on.
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 #[no_mangle]
-extern "C" fn tairix_arch_riscv64_secondary_main(hartid: CpuId) -> ! {
+unsafe extern "C" fn tairix_arch_riscv64_secondary_main(slot: &'static SecondaryStack) -> ! {
     // SAFETY: this hart's first act, on its own stack with no interrupt
     // source armed — the contract `install_trap_vector` states — so it holds
     // `SUM` and the counters closed whatever its callback does.
     unsafe { crate::trap::install_trap_vector() };
-    // SAFETY: this hart runs on the kernel image and its secondary stack,
-    // both inside the identity window the boot root maps.
-    unsafe { crate::paging::join_boot_translation() };
-    if let Some(entry) = SECONDARY_ENTRY_FN.load() {
-        entry(hartid);
+    // SAFETY: this hart runs on the kernel image and its slot, both inside the
+    // identity window the boot root maps (`start_secondary` checked the slot).
+    let asids = unsafe { crate::paging::join_boot_translation() };
+    slot.record_asids(asids);
+    let cpu = current_cpu();
+    if tairix_arch_api::answer_start(&slot.start, cpu, tairix_arch_api::StartAnswer::Joined) {
+        // Ahead of any task this hart could run; a hart given up on narrows
+        // nothing.
+        crate::paging::admit_hart_asids(asids);
+        if let Some(entry) = SECONDARY_ENTRY_FN.load() {
+            entry(cpu);
+        }
     }
     crate::kernel_arch::halt_current_hart()
 }

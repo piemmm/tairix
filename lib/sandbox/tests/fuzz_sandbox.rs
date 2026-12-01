@@ -1897,7 +1897,7 @@ fn fuzz_movie_iteration(templates: &[Vec<u8>], noise: &[u8], rng: &mut Prng) {
         }
         let sounded = client.info().is_some_and(|info| info.sound.is_some());
         let asked = match rng.below(8) {
-            0 => client.seek(rng.next_u64() % 1_000_000_000),
+            0 => client.seek(rng.next_u64() % tairix_abi::time::NANOS_PER_SEC_U64),
             1..=3 if sounded => client.sound(),
             _ => client.next(0),
         };

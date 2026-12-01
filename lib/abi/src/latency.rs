@@ -33,6 +33,8 @@
 //! answers every call with `0`, so a surface reads back the budget actually
 //! armed rather than branching on the image it runs in.
 
+use crate::time::NANOS_PER_SEC_U64;
+
 /// Default frame budget an interactive surface declares, in nanoseconds.
 ///
 /// A quarter of a second is far past any frame period a display runs at, so
@@ -56,7 +58,7 @@ pub const MIN_FRAME_BUDGET_NS: u64 = 1_000_000;
 /// so this bounds the *rate* at which a thread that parks and wakes in a
 /// tight cycle can produce them. A fixed containment bound on an
 /// append-only log, not a capacity.
-pub const MIN_REPORT_INTERVAL_NS: u64 = 1_000_000_000;
+pub const MIN_REPORT_INTERVAL_NS: u64 = NANOS_PER_SEC_U64;
 
 /// Maximum number of user stack frames one overrun report carries.
 ///
@@ -69,7 +71,7 @@ pub const MAX_STALL_FRAMES: usize = 16;
 /// any real frame period so ordinary jitter on a loaded machine can never
 /// reach it — 250 ms is over thirty times a 144 Hz frame.
 const _: () = assert!(DEFAULT_FRAME_BUDGET_NS > MIN_FRAME_BUDGET_NS);
-const _: () = assert!(DEFAULT_FRAME_BUDGET_NS > 30 * (1_000_000_000 / 144));
+const _: () = assert!(DEFAULT_FRAME_BUDGET_NS > 30 * (NANOS_PER_SEC_U64 / 144));
 
 /// Budget argument that disarms the calling thread's frame budget.
 ///

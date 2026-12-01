@@ -1,11 +1,11 @@
-//! `extern "C" fn tairix_arch_aarch64_main` — the Rust side of the boot
+//! `unsafe extern "C" fn tairix_arch_aarch64_main` — the Rust side of the boot
 //! trampoline.
 //!
 //! `boot.s` turns translation on under its early map of the image and
 //! `bl`s this symbol from the high half with the device tree's physical
 //! address and the length its header gives (AAPCS64). This function moves the
 //! boot CPU onto the kernel root, then hands over to the binary-supplied
-//! `extern "C" fn kernel_main(tree) -> !`, mirroring the riscv64 port's
+//! `unsafe extern "C" fn kernel_main(tree) -> !`, mirroring the riscv64 port's
 //! `tairix_arch_riscv64_main` seam: each test binary (and the production
 //! kernel binary) defines `kernel_main` exactly once.
 
@@ -32,11 +32,12 @@ extern "C" {
 ///
 /// # Safety
 ///
-/// Implicitly safe to call from the asm trampoline because `boot.s`'s
-/// SAFETY-INVARIANTs hold (EL1, interrupts masked, the early map and the
-/// boot stack live). Calling from anywhere else is a kernel bug.
+/// Called once, by `boot.s` on the boot CPU with its invariants holding
+/// (EL1, interrupts masked, the early map and the boot stack live), with
+/// `tree_phys` and `tree_len` the tree's address and the length its header
+/// gives, or `0` without one.
 #[no_mangle]
-pub extern "C" fn tairix_arch_aarch64_main(tree_phys: u64, tree_len: u64) -> ! {
+pub unsafe extern "C" fn tairix_arch_aarch64_main(tree_phys: u64, tree_len: u64) -> ! {
     // SAFETY: the boot CPU, a stack established, interrupts masked — the
     // contract `init_vectors` states.
     unsafe { crate::exceptions::init_vectors() };
@@ -53,7 +54,8 @@ pub extern "C" fn tairix_arch_aarch64_main(tree_phys: u64, tree_len: u64) -> ! {
         let _ = crate::protection::hold();
         crate::paging::hold_translation_controls();
     }
-    // SAFETY: `kernel_main` is provided by the linked binary and is
-    // documented `-> !` (see the `extern` block).
+    // SAFETY: the binary's `kernel_main` is called once, here, on the boot
+    // CPU now on the kernel root, with the tree `enter_kernel_root` mapped
+    // read only for the kernel's life, or `0`: the contract it states.
     unsafe { kernel_main(tree) }
 }

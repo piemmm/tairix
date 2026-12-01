@@ -5,7 +5,7 @@ use super::super::tests::{
 use crate::asm::{Asm, Reg16};
 use crate::cpu::{Bus, Regs, Seg};
 use crate::machine::{Machine, Template};
-use crate::time::NANOS_PER_MILLISECOND as MS;
+use crate::time::NANOS_PER_MILLI as MS;
 use alloc::vec::Vec;
 
 /// The registers as `Regs` numbers them.

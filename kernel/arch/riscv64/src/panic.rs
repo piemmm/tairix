@@ -77,12 +77,8 @@ pub fn report_stack_corruption(corruption: &StackCorruption) -> ! {
     halt_current_hart()
 }
 
-/// The running hart, by the SBI id `tp` holds: the map to a dense CPU id
-/// lives in the kernel's arch handle, which a report from below it cannot
-/// reach.
+/// The running hart, by the dense id `tp` holds: the `cpu` every other
+/// record names.
 fn processor() -> Processor {
-    Processor::Hardware {
-        key: "hart",
-        id: u64::from(crate::smp::current_hartid()),
-    }
+    Processor::Cpu(crate::smp::current_cpu())
 }

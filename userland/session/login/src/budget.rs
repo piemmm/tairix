@@ -20,7 +20,7 @@
 //!   capacity that grows on demand.
 
 use tairix_abi::session_ipc::SESSION_LOGIN_NAME_MAX;
-use tairix_abi::time::{Duration64, NANOS_PER_SEC};
+use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
 
 /// Refusals an account may collect before any cooldown applies.
 ///
@@ -261,7 +261,7 @@ fn cooldown_secs(failures: u32) -> u64 {
 fn after(now: Duration64, secs: u64) -> Duration64 {
     Duration64::from_nanos(
         now.saturating_total_nanos()
-            .saturating_add(secs.saturating_mul(u64::from(NANOS_PER_SEC))),
+            .saturating_add(secs.saturating_mul(NANOS_PER_SEC_U64)),
     )
 }
 

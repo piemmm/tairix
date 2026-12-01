@@ -229,15 +229,24 @@ pub mod page2 {
     /// On the Model B: *TV's vertical shift and interlace setting.
     pub const TV_SHIFT: u16 = 0x0290;
     pub const TV_INTERLACE: u16 = 0x0291;
-    /// On the Electron: page 2 from its buffers' busy flags up, which every
-    /// reset sets to &FF, as Electron OS 1.00's does, before setting these
-    /// two and its buffers' flags as a flush leaves them.
-    pub const ELECTRON_FILLED: u16 = ELECTRON.buffer_busy;
+    /// Page 2 from the buffers' busy flags up, which every reset sets to &FF,
+    /// as MOS 1.20 and Electron OS 1.00 do, before the flush leaves the
+    /// buffers' flags; on the Electron, before setting its field and last
+    /// ADC channel.
+    #[must_use]
+    pub const fn filled(model: Model) -> u16 {
+        layout(model).buffer_busy
+    }
     const _: () = assert!(
-        ELECTRON.buffer_busy < ELECTRON.buffer_start
+        MODEL_B.buffer_busy < MODEL_B.buffer_start
+            && MODEL_B.buffer_start < MODEL_B.buffer_end
+            && MODEL_B.buffer_end < MODEL_B.osfile_block
+            && MODEL_B.adc_last < MODEL_B.buffer_busy
+            && MODEL_B.first_repeat < MODEL_B.buffer_busy
+            && ELECTRON.buffer_busy < ELECTRON.buffer_start
             && ELECTRON.buffer_start < ELECTRON.buffer_end
-            && ELECTRON_FILLED < ULA_FIELD
-            && ELECTRON_FILLED < ELECTRON.adc_last
+            && ELECTRON.buffer_busy < ULA_FIELD
+            && ELECTRON.buffer_busy < ELECTRON.adc_last
     );
     /// On the Electron: the `&FE07` field the OS last set, as Electron OS
     /// 1.00 records it: a mode's bits as MODE sets them, or the motor and

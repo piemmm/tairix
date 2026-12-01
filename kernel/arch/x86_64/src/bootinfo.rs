@@ -12,6 +12,7 @@
 //! booted the machine. This is the one place the two protocols are told
 //! apart; a third copy of the dispatch is forbidden duplication.
 
+use core::ops::Range;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::{acpi, multiboot2, paging, pvh};
@@ -93,7 +94,14 @@ pub enum BootDataError {
 #[derive(Debug, Clone, Copy)]
 pub enum BootData<'a> {
     /// Multiboot2 tag stream.
-    Multiboot2(multiboot2::BootInfo<'a>),
+    Multiboot2 {
+        /// The validated tag stream.
+        info: multiboot2::BootInfo<'a>,
+        /// Where the stream lies, physically.
+        at: u64,
+        /// The stream's length in bytes, its `total_size`.
+        len: u64,
+    },
     /// PVH start-info record plus its memory-map table (QEMU `-kernel`
     /// path).
     Pvh {
@@ -101,6 +109,8 @@ pub enum BootData<'a> {
         start_info: pvh::StartInfo,
         /// The validated memory-map table the record points at.
         memmap: pvh::MemoryMap<'a>,
+        /// Where the start-info record lies, physically.
+        at: u64,
     },
 }
 
@@ -128,15 +138,18 @@ impl BootData<'static> {
                 // SAFETY: the caller's contract above.
                 let header = unsafe { paging::physmap_slice(boot_info, 8) }
                     .ok_or(BootDataError::Unmapped)?;
-                let total_size =
-                    u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+                let total_size = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
                 // SAFETY: same contract; `total_size` is the loader's
                 // stated length of its own record, which the validator
                 // re-bounds.
-                let bytes = unsafe { paging::physmap_slice(boot_info, total_size) }
+                let bytes = unsafe { paging::physmap_slice(boot_info, total_size as usize) }
                     .ok_or(BootDataError::Unmapped)?;
                 multiboot2::BootInfo::parse(bytes)
-                    .map(BootData::Multiboot2)
+                    .map(|info| BootData::Multiboot2 {
+                        info,
+                        at: boot_info,
+                        len: u64::from(total_size),
+                    })
                     .map_err(BootDataError::Multiboot2)
             }
             BootProtocol::Pvh => {
@@ -155,7 +168,11 @@ impl BootData<'static> {
                     .ok_or(BootDataError::Unmapped)?;
                 let memmap = pvh::MemoryMap::parse(table, start_info.memmap_entries)
                     .map_err(BootDataError::Pvh)?;
-                Ok(BootData::Pvh { start_info, memmap })
+                Ok(BootData::Pvh {
+                    start_info,
+                    memmap,
+                    at: boot_info,
+                })
             }
         }
     }
@@ -167,8 +184,8 @@ impl<'a> BootData<'a> {
     /// bytes of RAM the loader's own memory map reports, inside the direct
     /// map.
     ///
-    /// The text lies in loader memory the frame allocator later reuses, so a
-    /// caller that keeps it keeps a copy.
+    /// A PVH loader's text lies in memory the frame allocator later reuses,
+    /// so a caller that keeps it keeps a copy.
     ///
     /// # Safety
     ///
@@ -176,8 +193,10 @@ impl<'a> BootData<'a> {
     #[must_use]
     pub unsafe fn command_line(&self) -> Option<&'a str> {
         match self {
-            BootData::Multiboot2(info) => info.command_line(),
-            BootData::Pvh { start_info, memmap } => {
+            BootData::Multiboot2 { info, .. } => info.command_line(),
+            BootData::Pvh {
+                start_info, memmap, ..
+            } => {
                 let start = start_info.cmdline_paddr;
                 if start == 0 {
                     return None;
@@ -198,6 +217,28 @@ impl<'a> BootData<'a> {
 }
 
 impl BootData<'_> {
+    /// The physical ranges of loader memory the view reads: the multiboot2
+    /// tag stream, or the PVH start-info record and its memory-map table. A
+    /// firmware map reports that memory usable, so the boot reserves it before
+    /// it hands any frame out.
+    #[must_use]
+    pub fn record_ranges(&self) -> [Range<u64>; 2] {
+        match *self {
+            BootData::Multiboot2 { at, len, .. } => [at..at.saturating_add(len), 0..0],
+            BootData::Pvh { start_info, at, .. } => {
+                let start_info_len = u64::try_from(pvh::START_INFO_V1_LEN).unwrap_or(u64::MAX);
+                let table = start_info
+                    .memmap_len_bytes()
+                    .and_then(|len| u64::try_from(len).ok())
+                    .unwrap_or(0);
+                [
+                    at..at.saturating_add(start_info_len),
+                    start_info.memmap_paddr..start_info.memmap_paddr.saturating_add(table),
+                ]
+            }
+        }
+    }
+
     /// Locate and validate the ACPI RSDP, whichever protocol delivered
     /// it. A PVH loader that publishes no usable `rsdp_paddr` (QEMU's
     /// direct-boot start-info stopped carrying one) falls back to the
@@ -214,7 +255,7 @@ impl BootData<'_> {
     #[must_use]
     pub unsafe fn validated_rsdp(&self) -> Option<acpi::Rsdp> {
         match self {
-            BootData::Multiboot2(info) => acpi::Rsdp::validate(info.rsdp()?).ok(),
+            BootData::Multiboot2 { info, .. } => acpi::Rsdp::validate(info.rsdp()?).ok(),
             BootData::Pvh { start_info, .. } => {
                 if start_info.rsdp_paddr != 0 {
                     // SAFETY: the function contract; the v2 length is the
@@ -256,9 +297,48 @@ mod tests {
                 memmap_entries: 1,
             },
             memmap: pvh::MemoryMap::parse(&memmap, 1).unwrap(),
+            at: 0x9_D000,
         };
         // SAFETY: the map reports no RAM, so no byte is read.
         assert_eq!(unsafe { boot.command_line() }, None);
+    }
+
+    /// The view names the loader memory it reads, so the boot can reserve it.
+    #[test]
+    fn the_record_ranges_are_the_loader_memory_the_view_reads() {
+        // The parser refuses a stream off the 8-byte boundary a loader places it on.
+        #[repr(C, align(8))]
+        struct Stream([u8; 64]);
+        let mut buf = Stream([0; 64]);
+        let stream = tairix_multiboot2::InfoBuilder::new(&mut buf.0)
+            .unwrap()
+            .finish();
+        let len = u64::try_from(stream.len()).unwrap();
+        let boot = BootData::Multiboot2 {
+            info: multiboot2::BootInfo::parse(stream).unwrap(),
+            at: 0x1_0000,
+            len,
+        };
+        assert_eq!(boot.record_ranges(), [0x1_0000..0x1_0000 + len, 0..0]);
+
+        let memmap = [0u8; 2 * pvh::MEMMAP_ENTRY_LEN];
+        let boot = BootData::Pvh {
+            start_info: pvh::StartInfo {
+                version: 1,
+                cmdline_paddr: 0,
+                rsdp_paddr: 0,
+                memmap_paddr: 0x9_E000,
+                memmap_entries: 2,
+            },
+            memmap: pvh::MemoryMap::parse(&memmap, 2).unwrap(),
+            at: 0x9_D000,
+        };
+        let table = u64::try_from(2 * pvh::MEMMAP_ENTRY_LEN).unwrap();
+        let start_info = u64::try_from(pvh::START_INFO_V1_LEN).unwrap();
+        assert_eq!(
+            boot.record_ranges(),
+            [0x9_D000..0x9_D000 + start_info, 0x9_E000..0x9_E000 + table]
+        );
     }
 
     #[test]

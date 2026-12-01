@@ -7,7 +7,7 @@ use crate::chips::keyboard::{Scan, SHIFT};
 use crate::dos::harness::{bare_on, boot_image, idle, prompted, settle, SECOND};
 use crate::link::TYPE_WINDOW;
 use crate::machine::{Machine, Template};
-use crate::time::{Nanos, NANOS_PER_MILLISECOND as MS};
+use crate::time::{Nanos, NANOS_PER_MILLI as MS};
 use alloc::vec::Vec;
 
 /// Runs `m` for `span`, feeding `typist` between slices as the worker does.

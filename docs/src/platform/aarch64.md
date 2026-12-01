@@ -347,9 +347,11 @@ The trampoline:
    (big-endian data) or `WXN` bit otherwise wrecks the boot the moment
    it is exercised. The secondary-core trampoline (`smp.s`) does the
    same at its PSCI `CPU_ON` entry.
-4. Establishes the boot stack, zeroes `.bss`, and tail-calls
-   `tairix_arch_aarch64_main(dtb)`, which forwards to the
-   binary-supplied `kernel_main`.
+4. Establishes the boot stack, zeroes `.bss`, and calls
+   `tairix_arch_aarch64_main(tree, length)`, which moves the boot CPU onto
+   the kernel root and forwards to the binary-supplied `kernel_main`. Both
+   are `unsafe` entries: each holds only when its caller enters it once,
+   on the boot CPU, in the state the trampoline leaves.
 
 The console (`serial.rs`) routes the boot log by build profile. A
 **release build** writes it to the **video display when one is

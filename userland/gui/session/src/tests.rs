@@ -28,7 +28,7 @@ use tairix_abi::window_ipc::{
 };
 use tairix_abi::{
     manifest_header, AppIdentity as AttestedApp, AppInfoHeader, DriverError, Errno, ProcId,
-    WAITSET_TIMEOUT_NONE,
+    NANOS_PER_SEC_U64, NO_TIMEOUT_NS,
 };
 use tairix_controls::damage::Repaint;
 use tairix_controls::{ChainModel, ChainRow, ControlState, Fact, FactList, MenuItem, PointerState};
@@ -2886,7 +2886,7 @@ fn second_title_press(gap_ns: u64) -> ShellOutcome {
         (PRIMARY_RELEASE, 1),
         (PRIMARY_PRESS, gap_ns),
     ]);
-    let wake_ns = gap_ns + 1_000_000_000;
+    let wake_ns = gap_ns + NANOS_PER_SEC_U64;
     let mut outcomes = Vec::new();
     while source.remaining() > 0 {
         shell
@@ -12897,8 +12897,8 @@ fn the_frame_report_park_deadline_arms_only_while_a_change_is_held_back() {
     let mut gate = FrameReportGate::new();
 
     assert_eq!(
-        gate.park_deadline_ns(0, WAITSET_TIMEOUT_NONE),
-        WAITSET_TIMEOUT_NONE,
+        gate.park_deadline_ns(0, NO_TIMEOUT_NS),
+        NO_TIMEOUT_NS,
         "a session that has reported nothing arms no timer"
     );
 
@@ -12912,8 +12912,8 @@ fn the_frame_report_park_deadline_arms_only_while_a_change_is_held_back() {
     );
     assert_eq!(mailbox.sent.len(), 1);
     assert_eq!(
-        gate.park_deadline_ns(0, WAITSET_TIMEOUT_NONE),
-        WAITSET_TIMEOUT_NONE,
+        gate.park_deadline_ns(0, NO_TIMEOUT_NS),
+        NO_TIMEOUT_NS,
         "a report that went out holds nothing back"
     );
 
@@ -12929,7 +12929,7 @@ fn the_frame_report_park_deadline_arms_only_while_a_change_is_held_back() {
     );
     assert_eq!(mailbox.sent.len(), 1, "held back inside the interval");
     assert_eq!(
-        gate.park_deadline_ns(held_at, WAITSET_TIMEOUT_NONE),
+        gate.park_deadline_ns(held_at, NO_TIMEOUT_NS),
         MIN_FRAME_REPORT_INTERVAL_NS - held_at,
         "the park tightens to exactly when the held-back report may go"
     );
@@ -12948,8 +12948,8 @@ fn the_frame_report_park_deadline_arms_only_while_a_change_is_held_back() {
     );
     assert_eq!(mailbox.sent.len(), 2, "the held-back change goes out");
     assert_eq!(
-        gate.park_deadline_ns(MIN_FRAME_REPORT_INTERVAL_NS, WAITSET_TIMEOUT_NONE),
-        WAITSET_TIMEOUT_NONE,
+        gate.park_deadline_ns(MIN_FRAME_REPORT_INTERVAL_NS, NO_TIMEOUT_NS),
+        NO_TIMEOUT_NS,
         "the flush must not re-arm: a desktop gone quiet stays quiet"
     );
 }
@@ -13690,7 +13690,6 @@ fn a_lockout_the_broker_reports_counts_down_and_holds_every_password_back() {
     let mut lock = ScreenLock::new();
     assert!(lock.engage(("ann", "ann"), &shell, &mut comp));
     let mut unlocker = ScriptedUnlocker::scripted(Vec::new());
-    let second = 1_000_000_000;
     for ch in "wrong".chars() {
         lock.handle(
             &key_press(Key::Char(ch)),
@@ -13733,15 +13732,15 @@ fn a_lockout_the_broker_reports_counts_down_and_holds_every_password_back() {
     );
 
     // The lock wakes when the second it shows turns over, not a second late.
-    let settled = LOCK_EVENT_NS + 2 * second;
+    let settled = LOCK_EVENT_NS + 2 * NANOS_PER_SEC_U64;
     lock.advance(settled, &shell, &mut comp);
     assert!(
-        lock.park_deadline_ns(settled, u64::MAX, RefreshRate::ASSUMED) <= second / 2,
+        lock.park_deadline_ns(settled, u64::MAX, RefreshRate::ASSUMED) <= NANOS_PER_SEC_U64 / 2,
         "2.5 s left shows as 3 until 2 s are left"
     );
 
     // Once it has run out, a password is checked again.
-    let after = LOCK_EVENT_NS + 5 * second;
+    let after = LOCK_EVENT_NS + 5 * NANOS_PER_SEC_U64;
     lock.advance(after, &shell, &mut comp);
     for ch in "secret".chars() {
         lock.handle(
@@ -14033,8 +14032,8 @@ fn a_lock_refused_its_frame_over_a_grown_screen_stays_uncovered_without_spinning
         "the old frame covers the old screen only"
     );
     assert_eq!(
-        lock.park_deadline_ns(LOCK_EVENT_NS, WAITSET_TIMEOUT_NONE, RefreshRate::ASSUMED),
-        WAITSET_TIMEOUT_NONE,
+        lock.park_deadline_ns(LOCK_EVENT_NS, NO_TIMEOUT_NS, RefreshRate::ASSUMED),
+        NO_TIMEOUT_NS,
         "and the refused frame arms no wake"
     );
     lock.keep_topmost(&shell, &mut comp, None);
@@ -14160,7 +14159,7 @@ fn a_burst_of_keys_at_the_lock_is_painted_once_at_the_frame_and_only_the_field()
     assert!(!comp.has_damage(), "no key paints or damages anything");
     assert!(lock_content(&comp) == before, "the kept frame is untouched");
     assert_eq!(
-        lock.park_deadline_ns(LOCK_EVENT_NS, WAITSET_TIMEOUT_NONE, RefreshRate::ASSUMED),
+        lock.park_deadline_ns(LOCK_EVENT_NS, NO_TIMEOUT_NS, RefreshRate::ASSUMED),
         0,
         "an owed frame wakes the loop for the next frame"
     );
@@ -18393,7 +18392,7 @@ fn a_flood_of_pointer_samples_inside_one_period_is_one_composite() {
     // armed for it, not on some later unrelated wake — and the park folds back
     // to indefinite once it has.
     let last_ns = 16 * step;
-    let due = pacer.park_deadline_ns(last_ns, WAITSET_TIMEOUT_NONE, RefreshRate::ASSUMED);
+    let due = pacer.park_deadline_ns(last_ns, NO_TIMEOUT_NS, RefreshRate::ASSUMED);
     assert!(due > 0, "a deadline of nothing would be a busy poll");
     assert!(
         due < RefreshRate::ASSUMED.frame_ns(),
@@ -18405,8 +18404,8 @@ fn a_flood_of_pointer_samples_inside_one_period_is_one_composite() {
         "the held frame reached the screen having drawn nothing"
     );
     assert_eq!(
-        pacer.park_deadline_ns(last_ns + due, WAITSET_TIMEOUT_NONE, RefreshRate::ASSUMED),
-        WAITSET_TIMEOUT_NONE
+        pacer.park_deadline_ns(last_ns + due, NO_TIMEOUT_NS, RefreshRate::ASSUMED),
+        NO_TIMEOUT_NS
     );
 }
 
@@ -18546,7 +18545,7 @@ fn the_desktop_reveals_from_black_over_the_themes_session_fade() {
         "the desktop starts from the black the login screen left behind"
     );
     assert_eq!(
-        fade.park_deadline_ns(SESSION_START_NS, WAITSET_TIMEOUT_NONE, RefreshRate::ASSUMED),
+        fade.park_deadline_ns(SESSION_START_NS, NO_TIMEOUT_NS, RefreshRate::ASSUMED),
         RefreshRate::ASSUMED.frame_ns(),
         "an indefinite park is bounded to the fade's next frame"
     );
@@ -18574,8 +18573,8 @@ fn the_desktop_reveals_from_black_over_the_themes_session_fade() {
         "a settled fade is no further work"
     );
     assert_eq!(
-        fade.park_deadline_ns(end, WAITSET_TIMEOUT_NONE, RefreshRate::ASSUMED),
-        WAITSET_TIMEOUT_NONE,
+        fade.park_deadline_ns(end, NO_TIMEOUT_NS, RefreshRate::ASSUMED),
+        NO_TIMEOUT_NS,
         "and arms no further timer"
     );
 }
@@ -18627,7 +18626,7 @@ fn a_fade_that_ended_while_its_frame_was_presented_still_tightens_the_park() {
     assert!(comp.reveal() < u8::MAX, "a step short of the desktop");
 
     let asked = end + 1;
-    for park in [WAITSET_TIMEOUT_NONE, OTHER_PARK_NS] {
+    for park in [NO_TIMEOUT_NS, OTHER_PARK_NS] {
         assert_eq!(
             fade.park_deadline_ns(asked, park, RefreshRate::ASSUMED),
             0,
@@ -18637,7 +18636,7 @@ fn a_fade_that_ended_while_its_frame_was_presented_still_tightens_the_park() {
 
     assert!(fade.advance(asked, &mut comp), "and drawing it finishes");
     assert_eq!(comp.reveal(), u8::MAX);
-    for park in [WAITSET_TIMEOUT_NONE, OTHER_PARK_NS] {
+    for park in [NO_TIMEOUT_NS, OTHER_PARK_NS] {
         assert_eq!(
             fade.park_deadline_ns(asked, park, RefreshRate::ASSUMED),
             park,
@@ -18658,7 +18657,7 @@ fn an_idle_desktop_parks_exactly_as_it_would_without_a_fade() {
 
     fade.advance(end, &mut comp);
 
-    for park in [WAITSET_TIMEOUT_NONE, OTHER_PARK_NS] {
+    for park in [NO_TIMEOUT_NS, OTHER_PARK_NS] {
         assert_eq!(
             fade.park_deadline_ns(end, park, RefreshRate::ASSUMED),
             park,
@@ -18691,8 +18690,8 @@ fn reduced_motion_shows_the_desktop_at_once_with_no_frame_and_no_timer() {
         "and no frame is owed"
     );
     assert_eq!(
-        fade.park_deadline_ns(SESSION_START_NS, WAITSET_TIMEOUT_NONE, RefreshRate::ASSUMED),
-        WAITSET_TIMEOUT_NONE,
+        fade.park_deadline_ns(SESSION_START_NS, NO_TIMEOUT_NS, RefreshRate::ASSUMED),
+        NO_TIMEOUT_NS,
         "nor a timer"
     );
 }
@@ -18727,8 +18726,8 @@ fn a_refused_present_mid_fade_still_reaches_a_fully_revealed_desktop() {
         "time finishes the fade, never a present that succeeded"
     );
     assert_eq!(
-        fade.park_deadline_ns(end, WAITSET_TIMEOUT_NONE, RefreshRate::ASSUMED),
-        WAITSET_TIMEOUT_NONE,
+        fade.park_deadline_ns(end, NO_TIMEOUT_NS, RefreshRate::ASSUMED),
+        NO_TIMEOUT_NS,
         "and it stops asking for frames"
     );
 }
@@ -18819,7 +18818,7 @@ fn the_desktop_dissolves_back_to_black_when_it_gives_the_screen_up() {
     assert_eq!(comp.reveal(), u8::MAX, "the departure starts from the lit");
     assert!(!fade.settled(), "and has a span to run");
     assert_eq!(
-        fade.park_deadline_ns(arrived, WAITSET_TIMEOUT_NONE, RefreshRate::ASSUMED),
+        fade.park_deadline_ns(arrived, NO_TIMEOUT_NS, RefreshRate::ASSUMED),
         RefreshRate::ASSUMED.frame_ns(),
         "which the park is bounded to"
     );
@@ -18839,10 +18838,10 @@ fn the_desktop_dissolves_back_to_black_when_it_gives_the_screen_up() {
     assert_eq!(
         fade.park_deadline_ns(
             arrived + (arrived - SESSION_START_NS),
-            WAITSET_TIMEOUT_NONE,
+            NO_TIMEOUT_NS,
             RefreshRate::ASSUMED
         ),
-        WAITSET_TIMEOUT_NONE,
+        NO_TIMEOUT_NS,
         "and no timer armed"
     );
 }
@@ -18936,8 +18935,8 @@ fn reduced_motion_blacks_the_screen_at_once_with_no_frame_and_no_timer() {
     assert_eq!(comp.reveal(), 0, "black immediately");
     assert!(fade.settled(), "with no frame owed");
     assert_eq!(
-        fade.park_deadline_ns(SESSION_START_NS, WAITSET_TIMEOUT_NONE, RefreshRate::ASSUMED),
-        WAITSET_TIMEOUT_NONE,
+        fade.park_deadline_ns(SESSION_START_NS, NO_TIMEOUT_NS, RefreshRate::ASSUMED),
+        NO_TIMEOUT_NS,
         "nor a timer"
     );
 }
@@ -18956,8 +18955,8 @@ fn a_refused_unlock_animates_on_the_sessions_clock() {
     assert!(lock.engage(("ann", "ann"), &shell, &mut comp));
     let mut unlocker = ScriptedUnlocker::refusing();
     assert_eq!(
-        lock.park_deadline_ns(LOCK_EVENT_NS, WAITSET_TIMEOUT_NONE, RefreshRate::ASSUMED),
-        WAITSET_TIMEOUT_NONE,
+        lock.park_deadline_ns(LOCK_EVENT_NS, NO_TIMEOUT_NS, RefreshRate::ASSUMED),
+        NO_TIMEOUT_NS,
         "an idle lock screen arms no timer"
     );
 
@@ -18971,7 +18970,7 @@ fn a_refused_unlock_animates_on_the_sessions_clock() {
     );
 
     assert_eq!(
-        lock.park_deadline_ns(LOCK_EVENT_NS, WAITSET_TIMEOUT_NONE, RefreshRate::ASSUMED),
+        lock.park_deadline_ns(LOCK_EVENT_NS, NO_TIMEOUT_NS, RefreshRate::ASSUMED),
         0,
         "the refusal owes its frame at once"
     );
@@ -18981,8 +18980,8 @@ fn a_refused_unlock_animates_on_the_sessions_clock() {
     let mut repainted = comp.has_damage();
     let mut frames = 0u32;
     loop {
-        let due = lock.park_deadline_ns(at, WAITSET_TIMEOUT_NONE, RefreshRate::ASSUMED);
-        if due == WAITSET_TIMEOUT_NONE {
+        let due = lock.park_deadline_ns(at, NO_TIMEOUT_NS, RefreshRate::ASSUMED);
+        if due == NO_TIMEOUT_NS {
             break;
         }
         assert!(
@@ -19005,8 +19004,8 @@ fn a_refused_unlock_animates_on_the_sessions_clock() {
     assert!(repainted, "and redrew the lock while it did");
     assert!(lock.is_locked(), "a refusal never unlocks");
     assert_eq!(
-        lock.park_deadline_ns(at, WAITSET_TIMEOUT_NONE, RefreshRate::ASSUMED),
-        WAITSET_TIMEOUT_NONE,
+        lock.park_deadline_ns(at, NO_TIMEOUT_NS, RefreshRate::ASSUMED),
+        NO_TIMEOUT_NS,
         "a settled lock screen is back to arming no timer"
     );
 }

@@ -1,14 +1,14 @@
 use tairix_abi::driver::display::RefreshRate;
-use tairix_abi::time::Duration64;
-use tairix_abi::WAITSET_TIMEOUT_NONE;
+use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
+use tairix_abi::NO_TIMEOUT_NS;
 
-use super::{frame_budget, park_timeout, Idle, ENERGY_SAVING_AFTER_NS, NANOS_PER_SEC};
+use super::{frame_budget, park_timeout, Idle, ENERGY_SAVING_AFTER_NS};
 
 #[test]
 fn a_frame_budget_covers_the_whole_span_and_one_frame_more() {
     let a_second = frame_budget(1_000, RefreshRate::ASSUMED);
     let cadences =
-        u32::try_from(NANOS_PER_SEC / RefreshRate::ASSUMED.frame_ns()).expect("a small count");
+        u32::try_from(NANOS_PER_SEC_U64 / RefreshRate::ASSUMED.frame_ns()).expect("a small count");
     assert_eq!(a_second, cadences + 1, "the frame on the end is drawn too");
 
     // An animation the theme has done away with still leaves room for the
@@ -28,27 +28,27 @@ fn a_faster_display_is_budgeted_its_own_frames() {
 
 #[test]
 fn an_idle_screen_arms_no_timer() {
-    assert_eq!(park_timeout(None, Duration64::ZERO), WAITSET_TIMEOUT_NONE);
+    assert_eq!(park_timeout(None, Duration64::ZERO), NO_TIMEOUT_NS);
 }
 
 #[test]
 fn the_clock_alone_wakes_when_it_next_changes() {
     assert_eq!(
-        park_timeout(Some(40 * NANOS_PER_SEC), Duration64::ZERO),
-        40 * NANOS_PER_SEC
+        park_timeout(Some(40 * NANOS_PER_SEC_U64), Duration64::ZERO),
+        40 * NANOS_PER_SEC_U64
     );
 }
 
 #[test]
 fn a_running_lockout_ticks_once_a_second() {
-    let timeout = park_timeout(Some(40 * NANOS_PER_SEC), Duration64::from_secs(30));
-    assert_eq!(timeout, NANOS_PER_SEC);
+    let timeout = park_timeout(Some(40 * NANOS_PER_SEC_U64), Duration64::from_secs(30));
+    assert_eq!(timeout, NANOS_PER_SEC_U64);
 }
 
 #[test]
 fn the_last_of_a_lockout_wakes_exactly_when_it_ends() {
     let nearly_done = Duration64::new(0, 400_000_000).expect("a canonical field");
-    let timeout = park_timeout(Some(40 * NANOS_PER_SEC), nearly_done);
+    let timeout = park_timeout(Some(40 * NANOS_PER_SEC_U64), nearly_done);
     assert_eq!(timeout, 400_000_000);
 }
 
@@ -79,33 +79,33 @@ fn a_lockout_wakes_when_its_shown_second_turns_over() {
 #[test]
 fn a_lockout_with_no_clock_still_ticks() {
     let timeout = park_timeout(None, Duration64::from_secs(5));
-    assert_eq!(timeout, NANOS_PER_SEC);
+    assert_eq!(timeout, NANOS_PER_SEC_U64);
 }
 
 #[test]
 fn the_display_sleeps_thirty_minutes_after_the_last_input() {
-    assert_eq!(ENERGY_SAVING_AFTER_NS, 30 * 60 * NANOS_PER_SEC);
+    assert_eq!(ENERGY_SAVING_AFTER_NS, 30 * 60 * NANOS_PER_SEC_U64);
     let mut idle = Idle::new(0);
     assert_eq!(idle.timeout(0), ENERGY_SAVING_AFTER_NS);
     assert!(!idle.is_due(ENERGY_SAVING_AFTER_NS - 1));
     assert!(idle.is_due(ENERGY_SAVING_AFTER_NS));
     assert_eq!(idle.timeout(ENERGY_SAVING_AFTER_NS + 5), 0);
 
-    idle.input(10 * NANOS_PER_SEC);
+    idle.input(10 * NANOS_PER_SEC_U64);
     assert!(
         !idle.is_due(ENERGY_SAVING_AFTER_NS),
         "input starts the wait again"
     );
-    assert_eq!(idle.timeout(ENERGY_SAVING_AFTER_NS), 10 * NANOS_PER_SEC);
+    assert_eq!(idle.timeout(ENERGY_SAVING_AFTER_NS), 10 * NANOS_PER_SEC_U64);
 }
 
 #[test]
 fn an_older_input_does_not_bring_the_sleep_forward() {
     let mut idle = Idle::new(0);
-    idle.input(10 * NANOS_PER_SEC);
-    idle.input(9 * NANOS_PER_SEC);
+    idle.input(10 * NANOS_PER_SEC_U64);
+    idle.input(9 * NANOS_PER_SEC_U64);
     assert_eq!(
-        idle.timeout(10 * NANOS_PER_SEC),
+        idle.timeout(10 * NANOS_PER_SEC_U64),
         ENERGY_SAVING_AFTER_NS,
         "a pointer report timed before the key already read"
     );

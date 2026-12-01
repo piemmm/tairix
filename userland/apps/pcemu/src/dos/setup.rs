@@ -9,7 +9,7 @@ use crate::asm::AsmError;
 use crate::storage::hdc::{DiskType, LowLevel, Recording};
 use crate::storage::sparse::{Region, SparseDisk};
 use crate::storage::{BlockDevice, SECTOR};
-use crate::time::NANOS_PER_MILLISECOND as MS;
+use crate::time::NANOS_PER_MILLI as MS;
 use alloc::string::String;
 use alloc::vec::Vec;
 use tairix_abi::time::{CivilTime, DosTime};

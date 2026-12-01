@@ -35,7 +35,7 @@ use tairix_abi::netshare_ipc::{
     Pin, Records, ShareEntry, Shares, HOST_MAX, MOUNTS_MAX, SHARES_MAX, SHARE_NAME_BYTES,
 };
 use tairix_abi::sysinfo::MOUNT_SOURCE_MAX;
-use tairix_abi::time::NANOS_PER_SEC;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::volume::FormatName;
 use tairix_abi::{Errno, FieldValue, ProcId};
 use tairix_collections::{HashMap, IndexedHeap, SlotMap, TryReserveError};
@@ -78,15 +78,15 @@ pub(crate) struct Lie;
 
 /// How long a call may wait for its answer: connecting, signing in, and the
 /// server's reply included.
-pub const CALL_DEADLINE_NS: u64 = 30 * NANOS_PER_SEC as u64;
+pub const CALL_DEADLINE_NS: u64 = 30 * NANOS_PER_SEC_U64;
 
 /// How long a connection may take to be resolved, connected, negotiated and
 /// signed in.
-pub const SETUP_DEADLINE_NS: u64 = 30 * NANOS_PER_SEC as u64;
+pub const SETUP_DEADLINE_NS: u64 = 30 * NANOS_PER_SEC_U64;
 
 /// How long a connection nothing needs is kept, so the mount that follows a
 /// listing finds it open.
-pub const LINGER_NS: u64 = 30 * NANOS_PER_SEC as u64;
+pub const LINGER_NS: u64 = 30 * NANOS_PER_SEC_U64;
 
 /// How long a connection its mounts rest on may go unheard before the server
 /// is asked whether it still serves it, and the ask unanswered before the
@@ -96,11 +96,11 @@ pub const ECHO_AFTER_NS: u64 = CALL_DEADLINE_NS / 3;
 
 /// How long a dropped connection's mounts wait for it when the server made
 /// none of their files durable: MS-SMB2's default durable timeout.
-pub const DEFAULT_GRACE_NS: u64 = 60 * NANOS_PER_SEC as u64;
+pub const DEFAULT_GRACE_NS: u64 = 60 * NANOS_PER_SEC_U64;
 
 /// The wait before a dropped connection is tried again after an attempt
 /// fails, doubling with each failure up to a call's deadline.
-pub const RETRY_FIRST_NS: u64 = NANOS_PER_SEC as u64;
+pub const RETRY_FIRST_NS: u64 = NANOS_PER_SEC_U64;
 
 /// The longest wait between attempts.
 pub const RETRY_MAX_NS: u64 = CALL_DEADLINE_NS;

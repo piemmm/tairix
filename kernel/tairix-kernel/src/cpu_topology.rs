@@ -27,7 +27,7 @@ fn reserve<T>(slots: &mut Vec<T>, count: usize) -> Result<(), CpuTopologyError> 
         .map_err(|_| CpuTopologyError::AllocationFailed)
 }
 
-fn boot_only(boot_affinity: u64) -> Result<Vec<u64>, CpuTopologyError> {
+fn boot_only<T>(boot_affinity: T) -> Result<Vec<T>, CpuTopologyError> {
     let mut ordered = Vec::new();
     reserve(&mut ordered, 1)?;
     ordered.push(boot_affinity);
@@ -45,7 +45,10 @@ fn boot_only(boot_affinity: u64) -> Result<Vec<u64>, CpuTopologyError> {
 ///   one), or a list that does not contain the running core at all (a
 ///   tree describing some *other* machine must not size this one's
 ///   bring-up).
-pub fn order_cpus(discovered: &[u64], boot_affinity: u64) -> Result<Vec<u64>, CpuTopologyError> {
+pub fn order_cpus<T: Copy + Ord>(
+    discovered: &[T],
+    boot_affinity: T,
+) -> Result<Vec<T>, CpuTopologyError> {
     if u32::try_from(discovered.len()).is_err() {
         return Err(CpuTopologyError::TooManyCpus);
     }
@@ -75,6 +78,63 @@ pub fn order_cpus(discovered: &[u64], boot_affinity: u64) -> Result<Vec<u64>, Cp
     Ok(ordered)
 }
 
+/// A per-CPU table of `count` default slots, kept for the kernel's life:
+/// the backing every per-CPU slice a port publishes is sized from the
+/// discovered CPUs with. `None` when the heap cannot give it.
+#[must_use]
+pub fn per_cpu_slots<T: Default + 'static>(count: usize) -> Option<&'static [T]> {
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(count).ok()?;
+    slots.resize_with(count, T::default);
+    Some(tairix_kernel_core::forever(slots.into_boxed_slice()))
+}
+
+/// Publish one-shots for `cpu_count` CPUs, kept for the kernel's life, to
+/// `port`.
+///
+/// # Errors
+///
+/// No memory for them, or `port`'s published already: set once per boot.
+pub fn publish_one_shots(
+    port: &tairix_arch_api::wakeup::PortOneShots,
+    cpu_count: u32,
+) -> Result<(), &'static str> {
+    let slots = usize::try_from(cpu_count.max(1))
+        .ok()
+        .and_then(per_cpu_slots)
+        .ok_or("no memory for the per-CPU timers")?;
+    port.register(slots)
+        .map(drop)
+        .map_err(|_| "the per-CPU timers were registered already")
+}
+
+/// A per-CPU table of `count` all-zero `T`, kept for the kernel's life and
+/// zeroed in place in the heap, never built on the stack: what a table of
+/// whole secondary kernel stacks needs, whose slots the boot stack could not
+/// hold. `None` when the heap cannot give it.
+///
+/// # Safety
+///
+/// All-zero bytes must be a valid `T`.
+#[must_use]
+pub unsafe fn zeroed_per_cpu_slots<T: 'static>(count: usize) -> Option<&'static [T]> {
+    // Reserving as `Vec<T>` makes the slots' alignment a property of the
+    // allocation itself rather than of a byte-pointer cast.
+    let mut slots: Vec<T> = Vec::new();
+    slots.try_reserve_exact(count).ok()?;
+    let spare = slots.spare_capacity_mut();
+    let spare_bytes = core::mem::size_of_val(spare);
+    // SAFETY: the pointer and length describe exactly `slots`' own
+    // uninitialised capacity, which the reservation made at least `count`
+    // slots long, and the caller vouches all-zero bytes are a valid `T`, so
+    // zeroing it initialises every slot `set_len` exposes.
+    unsafe {
+        core::ptr::write_bytes(spare.as_mut_ptr().cast::<u8>(), 0, spare_bytes);
+        slots.set_len(count);
+    }
+    Some(tairix_kernel_core::forever(slots.into_boxed_slice()))
+}
+
 /// Align the discovered per-CPU spin-table release addresses with the
 /// dense-id order [`order_cpus`] produced, returning one release-word
 /// address per dense id (`0` = the tree declared none for that CPU —
@@ -102,7 +162,7 @@ pub fn align_release_addrs(
 
 #[cfg(test)]
 mod tests {
-    use super::{align_release_addrs, order_cpus};
+    use super::{align_release_addrs, order_cpus, publish_one_shots, zeroed_per_cpu_slots};
 
     #[test]
     fn boot_core_is_moved_to_dense_id_zero_preserving_the_rest() {
@@ -162,6 +222,49 @@ mod tests {
         assert_eq!(
             align_release_addrs(&[0, 1], &[(1, 0xe0), (1, 0xf0)]).unwrap(),
             &[0, 0xe0]
+        );
+    }
+
+    #[test]
+    fn one_shots_are_published_once_one_a_cpu() {
+        fn disarmed(_: Option<u64>) {}
+        let port = tairix_arch_api::wakeup::PortOneShots::new(disarmed);
+        assert_eq!(publish_one_shots(&port, 3), Ok(()));
+        assert_eq!(port.start(2, 1), Ok(()), "the last CPU's");
+        assert_eq!(
+            port.start(3, 1),
+            Err(tairix_arch_api::wakeup::NoOneShot(3)),
+            "none past them"
+        );
+        assert!(publish_one_shots(&port, 3).is_err(), "set once");
+        let lone = tairix_arch_api::wakeup::PortOneShots::new(disarmed);
+        assert_eq!(
+            publish_one_shots(&lone, 0),
+            Ok(()),
+            "the boot CPU's at least"
+        );
+        assert_eq!(lone.start(0, 1), Ok(()));
+    }
+
+    /// A slot over-aligned as a secondary's stack slot is, and larger than
+    /// its alignment.
+    #[repr(C, align(64))]
+    struct Slot([u64; 9]);
+
+    #[test]
+    fn zeroed_slots_are_as_many_as_asked_all_zero_and_aligned_as_their_type() {
+        // SAFETY: all-zero bytes are a valid `Slot`, an array of integers.
+        let slots = unsafe { zeroed_per_cpu_slots::<Slot>(3) }.expect("the heap gives them");
+        assert_eq!(slots.len(), 3);
+        assert!(slots.iter().all(|slot| slot.0 == [0; 9]));
+        assert!(slots
+            .as_ptr()
+            .addr()
+            .is_multiple_of(core::mem::align_of::<Slot>()));
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { zeroed_per_cpu_slots::<Slot>(0) }.map(<[Slot]>::len),
+            Some(0)
         );
     }
 }

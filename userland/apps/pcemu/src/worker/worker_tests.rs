@@ -19,7 +19,7 @@ use crate::link::{
 use crate::machine::Template;
 use crate::storage::hdc::{LowLevel, Recording};
 use crate::storage::{BlockDevice, MediaError, MemoryDisk, SECTOR};
-use crate::time::NANOS_PER_SECOND as SECOND;
+use crate::time::NANOS_PER_SEC_U64 as SECOND;
 use crate::video::{ShownText, Unread};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;

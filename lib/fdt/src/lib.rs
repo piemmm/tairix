@@ -86,6 +86,8 @@ const MAX_DEPTH: usize = 32;
 /// Reasons the FDT reader rejected a blob.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum FdtError {
+    /// The tree's address was null: a boot protocol's spelling of no tree.
+    Absent,
     /// The header magic did not match the FDT magic (`0xd00dfeed`).
     BadMagic,
     /// The blob is shorter than the fixed 40-byte header.
@@ -163,20 +165,24 @@ impl<'a> Fdt<'a> {
     ///
     /// # Safety
     ///
-    /// `ptr` must point at the first byte of a flattened device tree whose
-    /// `totalsize` header field truthfully describes its length, and the
-    /// whole `totalsize` range must be readable for the lifetime `'a`. On
+    /// `ptr` is null or points at the first byte of a flattened device tree
+    /// whose `totalsize` header field truthfully describes its length, the
+    /// whole `totalsize` range readable for the lifetime `'a`. On
     /// the `virt` boards this is the pointer firmware hands the kernel,
     /// which lives in firmware-reserved RAM for the life of the guest.
     ///
     /// # Errors
     ///
-    /// Propagates [`Fdt::new`]'s validation errors.
+    /// [`FdtError::Absent`] for a null `ptr`, and [`Fdt::new`]'s validation
+    /// errors.
     pub unsafe fn from_ptr(ptr: *const u8) -> Result<Self, FdtError> {
+        if ptr.is_null() {
+            return Err(FdtError::Absent);
+        }
         // Read the 8-byte prefix (magic + totalsize) to learn the length
         // before forming the full slice.
-        // SAFETY: the caller guarantees `ptr` addresses a valid FDT; the
-        // first 8 bytes (magic + totalsize) are always present in a
+        // SAFETY: the caller guarantees a non-null `ptr` addresses a valid FDT;
+        // the first 8 bytes (magic + totalsize) are always present in a
         // well-formed blob.
         let header = unsafe { core::slice::from_raw_parts(ptr, 8) };
         if be_u32(header, 0) != Some(FDT_MAGIC) {
@@ -199,6 +205,13 @@ impl<'a> Fdt<'a> {
     #[must_use]
     pub fn total_size(&self) -> usize {
         self.blob.len()
+    }
+
+    /// The blob this reader covers: for a [`Fdt::from_ptr`] reader, the
+    /// header's `totalsize` bytes.
+    #[must_use]
+    pub fn blob(&self) -> &'a [u8] {
+        self.blob
     }
 
     /// Locate the first `/memory` node's first `reg` entry, returning
@@ -1331,6 +1344,25 @@ mod tests {
         let blob = virt_like(0x8000_0000, 0x1000_0000, 10_000_000);
         let fdt = Fdt::new(&blob).expect("valid fdt");
         assert_eq!(fdt.total_size(), blob.len());
+    }
+
+    #[test]
+    fn a_reader_from_a_pointer_covers_its_headers_totalsize() {
+        let blob = virt_like(0x8000_0000, 0x1000_0000, 10_000_000);
+        let mut padded = blob.clone();
+        padded.extend_from_slice(&[0xA5; 64]);
+        // SAFETY: `padded` holds a whole tree, then bytes it does not claim.
+        let fdt = unsafe { Fdt::from_ptr(padded.as_ptr()) }.expect("valid fdt");
+        assert_eq!(fdt.blob(), &blob[..]);
+    }
+
+    /// A boot protocol hands over no tree as address zero, which the reader
+    /// refuses rather than reading a header there.
+    #[test]
+    fn a_null_address_is_no_tree() {
+        // SAFETY: a null pointer is one the contract admits.
+        let refused = unsafe { Fdt::from_ptr(core::ptr::null()) }.err();
+        assert_eq!(refused, Some(FdtError::Absent));
     }
 
     #[test]

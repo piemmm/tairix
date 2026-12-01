@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use tairix_abi::driver::display::RefreshRate;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_appdata::Refusal;
 use tairix_geometry::{Point, Rect, Region, Scale};
 use tairix_raster::Surface;
@@ -42,13 +43,11 @@ use crate::store::{Answer, Job, Ledger};
 use crate::table::{Action, Table};
 use crate::variant::{PileId, Role, Rules, Variant};
 
-/// A second, in nanoseconds.
-const SECOND_NS: u64 = 1_000_000_000;
 /// How long after a move the game in play is kept, so a burst of moves costs
 /// one write.
-const AUTOSAVE_NS: u64 = 4 * SECOND_NS;
+const AUTOSAVE_NS: u64 = 4 * NANOS_PER_SEC_U64;
 /// How long a passing note stays on the status line.
-const NOTE_NS: u64 = 5 * SECOND_NS;
+const NOTE_NS: u64 = 5 * NANOS_PER_SEC_U64;
 /// How long each move the game makes itself waits behind the one before.
 const STEP_NS: u64 = 85_000_000;
 /// How long each card of a deal waits behind the one before.
@@ -149,7 +148,7 @@ struct Clock {
 impl Clock {
     fn secs(self, now_ns: u64) -> u32 {
         let running = self.since.map_or(0, |since| now_ns.saturating_sub(since));
-        let secs = self.banked_ns.saturating_add(running) / SECOND_NS;
+        let secs = self.banked_ns.saturating_add(running) / NANOS_PER_SEC_U64;
         u32::try_from(secs)
             .unwrap_or(u32::MAX)
             .min(crate::stats::MOST_SECS)
@@ -314,7 +313,7 @@ impl Game {
         };
         let mut sink = Region::new();
         if let Some((play, secs)) = setup.resume {
-            game.clock.banked_ns = u64::from(secs) * SECOND_NS;
+            game.clock.banked_ns = u64::from(secs) * NANOS_PER_SEC_U64;
             if play.started() && !play.table().won() {
                 game.clock.run(now_ns);
             }
@@ -431,7 +430,7 @@ impl Game {
                 .clock
                 .banked_ns
                 .saturating_add(now_ns.saturating_sub(since));
-            now_ns.saturating_add(SECOND_NS - total % SECOND_NS)
+            now_ns.saturating_add(NANOS_PER_SEC_U64 - total % NANOS_PER_SEC_U64)
         });
         let note = self.note.and_then(|(_, until)| until);
         let hand = self

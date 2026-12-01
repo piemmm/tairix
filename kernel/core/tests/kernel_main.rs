@@ -72,6 +72,7 @@ where
         1,
         "",
         make_usable_map(),
+        tairix_kernel_core::sysmem::SystemMemory::undescribed(),
         SchedulerConfig::defaults_for(1),
         Arc::clone(&arch),
         log_sink,

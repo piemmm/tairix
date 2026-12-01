@@ -42,7 +42,7 @@ use crate::control;
 
 /// The animation cadence, in nanoseconds: the dots advance every second
 /// while the animation is running.
-pub const SECRET_TICK_NS: u64 = 1_000_000_000;
+pub const SECRET_TICK_NS: u64 = tairix_abi::time::NANOS_PER_SEC_U64;
 
 /// The minimum time, in nanoseconds, the dots keep animating after the most
 /// recent keystroke before the animation freezes. A later keystroke restarts

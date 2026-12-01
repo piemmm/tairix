@@ -50,6 +50,7 @@ use tairix_abi::gpu::{
     MAX_CLIENT_CONTEXTS,
 };
 use tairix_abi::reply::decode_status_reply;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::Duration64;
 use tairix_fuzzseed::Prng;
 use tairix_gpu::testing::{Answered, Loopback, Step};
@@ -68,7 +69,7 @@ const REQUEST_ROUNDS: u32 = 4;
 /// How far the clock moves at each reading once a journal is changed: work a
 /// change made endless, a pass of billions of instances say, stops within as
 /// many readings as its deadline has seconds.
-const CHANGED_CLOCK_STEP: u64 = 1_000_000_000;
+const CHANGED_CLOCK_STEP: u64 = NANOS_PER_SEC_U64;
 
 /// A served software device whose room for contexts is already what two
 /// clients at their bound take, so a round that leaves the heap above where

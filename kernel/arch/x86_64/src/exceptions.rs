@@ -197,7 +197,8 @@ unsafe fn fatal_exception(
             // task, so fall through to the unrecoverable path below.
             // SAFETY: the caller's contract gives us the live saved block,
             // and `from_user` proved the exception came from ring 3, so the
-            // helper's GS bracket is balanced.
+            // helper's GS bracket is balanced; the frame it lends the
+            // terminator is live for the call.
             let _ = unsafe {
                 crate::fault::with_ring3_context(saved, rip, interrupted_rsp, |regs| {
                     terminate(rip, regs)
@@ -234,9 +235,14 @@ unsafe fn fatal_exception(
 /// hardware error code or a synthetic zero, faulting `rip`, saved `cs`,
 /// the saved GPR block, the interrupted `rsp`)`. Diverges, so the stubs
 /// need no epilogue.
+///
+/// # Safety
+///
+/// Called only by an exception stub, with `saved` its live saved GPR block
+/// on this kernel stack.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[no_mangle]
-extern "C" fn tairix_arch_x86_64_exception_dispatch(
+unsafe extern "C" fn tairix_arch_x86_64_exception_dispatch(
     vector: u64,
     error_code: u64,
     rip: u64,

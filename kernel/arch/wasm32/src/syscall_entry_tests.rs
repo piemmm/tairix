@@ -9,7 +9,10 @@ static LAST_NUMBER: AtomicU64 = AtomicU64::new(0);
 static LAST_ARG0: AtomicU64 = AtomicU64::new(0);
 static LAST_ARG5: AtomicU64 = AtomicU64::new(0);
 
-extern "C" fn recording_dispatch(number: u64, args_ptr: *const [u64; SYSCALL_MAX_ARGS]) -> u64 {
+unsafe extern "C" fn recording_dispatch(
+    number: u64,
+    args_ptr: *const [u64; SYSCALL_MAX_ARGS],
+) -> u64 {
     // SAFETY: `forward` passes a pointer to a live, fully initialised
     // `[u64; SYSCALL_MAX_ARGS]` on its stack; the callback reads it before
     // returning, so the referent outlives this access.

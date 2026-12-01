@@ -16,6 +16,7 @@ use crate::ports::parallel::Device;
 use crate::ports::serial::{Model, Plug};
 use crate::storage::fdc::{DriveKind, Interface};
 use crate::storage::hdc::{Recording, MAX_TRACKS};
+use crate::time::NANOS_PER_SEC_U64;
 use crate::video::monitor::{Monitor, Phosphor};
 use crate::video::Adapter;
 use alloc::vec;
@@ -74,7 +75,7 @@ fn setup(config: BoardConfig) -> Setup {
         }),
         resume: Some(Resume {
             len: 3_000_000,
-            away: 86_400 * 1_000_000_000,
+            away: 86_400 * NANOS_PER_SEC_U64,
         }),
     }
 }

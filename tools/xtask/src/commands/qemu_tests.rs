@@ -2051,11 +2051,14 @@ const DMA_TRANSLATION_AARCH64: QemuTest = QemuTest {
     expect: Expect::Pass,
 };
 
-/// The riscv64 production boot to `BootCompleted`, single-hart.
-const KERNEL_ARCH_BOOT_RISCV64: QemuTest = QemuTest::plain(
-    "tairix-test-kernel-arch-boot-riscv64",
-    "riscv64gc-unknown-none-elf",
-);
+/// The riscv64 production boot to `BootCompleted`, every hart online.
+const KERNEL_ARCH_BOOT_RISCV64: QemuTest = QemuTest {
+    cpus: tairix_test_kernel_arch_boot_wire::CPUS,
+    ..QemuTest::plain(
+        "tairix-test-kernel-arch-boot-riscv64",
+        "riscv64gc-unknown-none-elf",
+    )
+};
 
 /// The RISC-V IOMMU translation vertical, which [`TESTS`] runs once per
 /// stage.
@@ -3313,11 +3316,10 @@ static TESTS: &[QemuTest] = &[
     // `plans/IOMMU.md` IOM18.4: on an AIA board behind the RISC-V IOMMU, one
     // `edu` function writes the identity of the other's notice, which lands in
     // its own interrupt file and raises nothing, while that notice stays live.
-    QemuTest {
-        package: "tairix-test-msi-isolation-qemu-riscv64",
-        binary: "tairix-test-msi-isolation-qemu-riscv64",
-        ..KERNEL_ARCH_BOOT_RISCV64
-    },
+    QemuTest::plain(
+        "tairix-test-msi-isolation-qemu-riscv64",
+        "riscv64gc-unknown-none-elf",
+    ),
     // The scheduler-drive vertical (`plans/WIRING.md` W7): a context switch
     // round-trips, a live MLFQ scheduler dispatches its tasks with the IPI
     // live, and the timer, re-arming itself, then drives the idle scheduler.
@@ -3781,8 +3783,8 @@ static TESTS: &[QemuTest] = &[
     // (the kernel is non-preemptible), so the EL0-preemption callback never
     // fires. It reads the GICv2 base + timer rate from the embedded `virt` DTB,
     // brings up the EL1 vectors + GICv2, registers the production
-    // `tairix_arch_aarch64::preempt` surface verbatim (a
-    // per-CPU `PreemptStorage`, the EL0-preemption callback, a timer-tick
+    // `tairix_arch_aarch64::preempt` surface verbatim (its per-CPU
+    // one-shots, the EL0-preemption callback, a timer-tick
     // callback, and the enabled generic-timer PPI), builds a live eevdf
     // `Scheduler`, admits one in-kernel kthread that arms the timer one-shot and
     // busy-loops, and enables device IRQs at the PE (`exceptions::enable_irq`,

@@ -13,9 +13,9 @@
 //! The heap owns one contiguous virtual arena that starts at the base of the
 //! heap region the kernel names in the startup vector ([`HeapRegion`]) and
 //! grows upward, one or more whole pages at a time, by `mem_map`ping with
-//! [`MapFlags::FIXED`] at the arena's current top, never past the region's
-//! end. The region is in none of the process's placement windows, which a
-//! `FIXED` map may not claim. Freed
+//! [`MapFlags::FIXED`](tairix_abi::MapFlags::FIXED) at the arena's current
+//! top, never past the region's end. The region is in none of the process's
+//! placement windows, which a `FIXED` map may not claim. Freed
 //! regions are tracked as a coalesced, address-sorted list of free **spans**
 //! held *in the allocator itself* (not as intrusive links inside the freed
 //! memory), so the bookkeeping never dereferences user memory and every

@@ -1066,6 +1066,16 @@ fn clearing(a: &mut Asm) {
     a.jmp("vdu_30");
 }
 
+/// VDU 18's colours as VDU 17 and 18 index the four colours, each set a
+/// foreground then a background, text's first.
+const GRAPHICS_SET: u8 = 2;
+const _: () = assert!(
+    vdu::TEXT_BACKGROUND == vdu::TEXT_FOREGROUND + 1
+        && vdu::GRAPHICS_FOREGROUND == vdu::TEXT_FOREGROUND + GRAPHICS_SET as u16
+        && vdu::GRAPHICS_BACKGROUND == vdu::GRAPHICS_FOREGROUND + 1
+        && vdu::BACKGROUND_ACTION == vdu::FOREGROUND_ACTION + 1
+);
+
 /// Colours: COLOUR, GCOL, the palette, and the defaults VDU 20 restores.
 fn colours(a: &mut Asm, model: Model) {
     // A logical colour's byte: every pixel of a byte that colour.
@@ -1088,16 +1098,26 @@ fn colours(a: &mut Asm, model: Model) {
     a.lda(abs("expand_16_colours").x());
     a.rts();
 
+    // VDU 17 and 18: Y the colour set, text's or graphics', and the side,
+    // the colour's top bit choosing the background.
+    a.here("vdu_18");
+    a.ldy(imm(GRAPHICS_SET));
+    a.bne("colour_set");
     a.here("vdu_17");
+    a.ldy(imm(0));
+    a.here("colour_set");
     return_in_teletext(a, model);
     a.lda(abs(QUEUE_LAST));
-    a.bmi("vdu_17_background");
+    a.bpl("colour_side");
+    a.iny();
+    a.here("colour_side");
     a.jsr("colour_byte");
-    a.sta(abs(vdu::TEXT_FOREGROUND));
-    a.jmp("text_masks");
-    a.here("vdu_17_background");
-    a.jsr("colour_byte");
-    a.sta(abs(vdu::TEXT_BACKGROUND));
+    a.sta(abs(vdu::TEXT_FOREGROUND).y());
+    a.cpy(imm(GRAPHICS_SET));
+    a.bcc("text_masks");
+    a.lda(abs(QUEUE_LAST - 1));
+    a.sta(abs(vdu::FOREGROUND_ACTION - u16::from(GRAPHICS_SET)).y());
+    a.rts();
 
     // The masks a glyph's pixels are drawn through, as MOS 1.20 sets them:
     // a set pixel is the EOR mask inverted, a clear one the two masks EORed.
@@ -1107,22 +1127,6 @@ fn colours(a: &mut Asm, model: Model) {
     a.sta(zp(vdu_zp::TEXT_EOR));
     a.eor(abs(vdu::TEXT_BACKGROUND));
     a.sta(zp(vdu_zp::TEXT_OR));
-    a.rts();
-
-    a.here("vdu_18");
-    return_in_teletext(a, model);
-    a.lda(abs(QUEUE_LAST));
-    a.bmi("vdu_18_background");
-    a.jsr("colour_byte");
-    a.sta(abs(vdu::GRAPHICS_FOREGROUND));
-    a.lda(abs(QUEUE_LAST - 1));
-    a.sta(abs(vdu::FOREGROUND_ACTION));
-    a.rts();
-    a.here("vdu_18_background");
-    a.jsr("colour_byte");
-    a.sta(abs(vdu::GRAPHICS_BACKGROUND));
-    a.lda(abs(QUEUE_LAST - 1));
-    a.sta(abs(vdu::BACKGROUND_ACTION));
     a.rts();
 
     // VDU 19, logical, physical: the palette entry, then the ULA's entries

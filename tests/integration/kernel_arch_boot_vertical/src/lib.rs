@@ -72,8 +72,7 @@ pub trait KernelChecks: Sync {
 }
 
 /// A port whose production boot runs its boot CPU alone and asks nothing of
-/// its own: x86_64 until `plans/ARCHSUPPORT.md` A10, riscv64 until
-/// `plans/OPEN-DEFECTS.md` D2039.
+/// its own: x86_64 until `plans/ARCHSUPPORT.md` A10.
 pub struct BootCpuAlone;
 
 impl Port for BootCpuAlone {

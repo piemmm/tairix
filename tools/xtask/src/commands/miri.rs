@@ -815,6 +815,15 @@ pub const TARGETS: &[Target] = &[
         spread: Spread::OneProcess,
     },
     Target {
+        package: "tairix-abi-trap",
+        description: "the host futex's wait queues, whose waiters are nodes on their own \
+                      threads' stacks, linked and unlinked through raw pointers under their \
+                      bucket's lock",
+        features: &["host-seam"],
+        scope: Scope::AllTargets,
+        spread: Spread::OneProcess,
+    },
+    Target {
         package: "tairix-drvrt",
         description: "the driver host's register windows, memory parts, DMA slabs and shared \
                       buffer, each formed over a base its syscall seam answers, and a carve's \
@@ -1089,23 +1098,19 @@ pub const TARGETS: &[Target] = &[
         scope: Scope::LibExcept {
             skip: &[
                 "venus::backend::tests::render_tests::records_outrunning_their_slot_split_their_pass_into_rendering_instances",
-                "venus::backend::tests::image_tests::a_host_slower_than_any_deadline_is_waited_for",
             ],
             reason: "the library holds all but the crate's two fuzz harnesses, enrolled beside \
-                     it, and naming it is what lets its tests be dealt across cores. Each test \
-                     skipped is its own extent. A pass splits only once it checks more records \
+                     it, and naming it is what lets its tests be dealt across cores. The test \
+                     skipped is its own extent: a pass splits only once it checks more records \
                      than a slot holds, each read by the pinned check the test's renderer runs \
                      on the software device's interpreter, and interpreted it took twenty-seven \
-                     minutes. A host held eleven seconds is held eleven seconds of the \
-                     interpreter's clock, which counts them out a step at a time while the \
-                     driver's waits spin. Neither carries `unsafe`, the job streams, blobs, \
-                     checks and wait they reach are the kept tests' too, and both run in full \
-                     under the ordinary test matrix",
+                     minutes. It carries no `unsafe`, the job streams, blobs and checks it \
+                     reaches are the kept tests' too, and it runs in full under the ordinary \
+                     test matrix",
         },
         spread: Spread::Sharded(
-            "interpreted, its tests cost twenty-six minutes in one process, each Venus test \
-             bringing a host up on a thread beside the driver's, whose waits on it spin where \
-             no kernel parks them",
+            "interpreted, its tests cost tens of minutes in one process, each Venus test \
+             bringing a host up on a thread beside the driver's",
         ),
     },
     Target {

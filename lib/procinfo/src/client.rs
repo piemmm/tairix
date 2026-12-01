@@ -4,7 +4,7 @@
 //! owns them, not this client — and the standard streams are already
 //! [`Output`](crate::Output)s.)
 //!
-//! This is the concrete implementation of the [`Transport`](crate::Transport)
+//! This is the concrete implementation of the [`Transport`]
 //! seam the tools' request/render logic runs against. Keeping it here, rather
 //! than in each tool's `Run` binary, is what stops identical copies of the IPC
 //! call and the reply-frame unwrap from being pasted into sibling crates.
@@ -31,7 +31,7 @@ use crate::Transport;
 
 /// The production [`Transport`]: carry a framed `sysinfo-v1` request to the
 /// `sysinfod` service over the synchronous
-/// [`SYSINFO_ENDPOINT`](tairix_abi::sysinfo::SYSINFO_ENDPOINT) IPC call and
+/// [`SYSINFO_ENDPOINT`] IPC call and
 /// return the served payload.
 ///
 /// The transport adds no authority and enforces no policy: the kernel checks

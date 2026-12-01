@@ -39,9 +39,6 @@ use crate::Errno;
 /// space", so a range that grows with the file needs no relocking.
 pub const LOCK_LEN_TO_END: u64 = 0;
 
-/// The `timeout_ns` spelling meaning "wait indefinitely".
-pub const LOCK_WAIT_FOREVER: u64 = u64::MAX;
-
 /// What a request asks of a range.
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]

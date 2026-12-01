@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::touch::{
     Contact, ContactKind, ContactPhase, PinchPhase, TouchButtons, TouchExtent, TouchFrame,
     TouchSurface, TOUCH_CONTACTS_MAX,
@@ -218,8 +219,8 @@ fn step(rng: &mut Prng, fingers: &mut Vec<Down>) -> Vec<Contact> {
 fn advance(rng: &mut Prng, now: u64) -> u64 {
     match rng.below(20) {
         0 => now.saturating_sub(rng.next_u64() % 50_000_000),
-        1 => now.saturating_add(rng.next_u64() % 1_000_000_000),
-        2 if rng.below(50) == 0 => u64::MAX - rng.next_u64() % 1_000_000_000,
+        1 => now.saturating_add(rng.next_u64() % NANOS_PER_SEC_U64),
+        2 if rng.below(50) == 0 => u64::MAX - rng.next_u64() % NANOS_PER_SEC_U64,
         3 => now,
         _ => now.saturating_add(4_000_000 + rng.next_u64() % 12_000_000),
     }

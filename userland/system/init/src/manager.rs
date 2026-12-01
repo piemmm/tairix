@@ -15,7 +15,6 @@ use core::fmt::{self, Write as _};
 use tairix_abi::{
     Duration64, EnrolOutcome, Errno, LifecycleSignal, ReadinessKind, ReadyCondition,
     ServiceControlOp, ServiceControlRequest, ServiceEnrolRequest, ServiceEnrolment, ServiceState,
-    NANOS_PER_SEC,
 };
 use tairix_caps::CapabilitySet;
 use tairix_log::{log, Event, EventId, Field, Level, Sink};
@@ -1030,7 +1029,7 @@ impl<'a> Init<'a> {
                 .activation()
                 .linger()
                 .unwrap_or(Duration64::ZERO);
-            self.services[idx].linger_deadline = Some(add_duration(now, linger));
+            self.services[idx].linger_deadline = Some(now.saturating_add(linger));
             self.audit(events::SERVICE_LINGER_ARMED, Level::Info, name, "idle");
         }
         Ok(())
@@ -1190,7 +1189,7 @@ impl<'a> Init<'a> {
             if !watched || self.services[idx].watchdog_deadline.is_some() {
                 continue;
             }
-            self.services[idx].watchdog_deadline = Some(add_duration(now, interval));
+            self.services[idx].watchdog_deadline = Some(now.saturating_add(interval));
             self.audit(
                 events::SERVICE_WATCHDOG_ARMED,
                 Level::Info,
@@ -1233,7 +1232,7 @@ impl<'a> Init<'a> {
         if !watched {
             return false;
         }
-        self.services[idx].watchdog_deadline = Some(add_duration(now, interval));
+        self.services[idx].watchdog_deadline = Some(now.saturating_add(interval));
         true
     }
 
@@ -1645,7 +1644,7 @@ impl<'a> Init<'a> {
         }
         self.services[idx].state = ServiceState::Stopping;
         let grace = self.services[idx].spec.stop_grace();
-        self.services[idx].grace_deadline = Some(add_duration(now, grace));
+        self.services[idx].grace_deadline = Some(now.saturating_add(grace));
         self.audit(
             events::SERVICE_STOPPING,
             Level::Info,
@@ -2825,25 +2824,6 @@ fn event_message(id: EventId) -> &'static str {
     }
 }
 
-/// Add two spans, saturating the seconds at [`i64::MAX`] and keeping the
-/// nanosecond field canonical.
-///
-/// Used to turn "now plus the linger/grace span" into the absolute
-/// monotonic deadline the manager arms its one-shot timers against. Both
-/// operands' sub-second fields are already in `0..NANOS_PER_SEC`, so their
-/// sum needs at most one carry into the seconds.
-fn add_duration(a: Duration64, b: Duration64) -> Duration64 {
-    let mut secs = a.secs().saturating_add(b.secs());
-    let mut nanos = a.subsec_nanos() + b.subsec_nanos();
-    if nanos >= NANOS_PER_SEC {
-        nanos -= NANOS_PER_SEC;
-        secs = secs.saturating_add(1);
-    }
-    // `nanos` is now below `NANOS_PER_SEC`, so this never fails; the
-    // saturated-seconds fallback keeps the function total without a panic.
-    Duration64::new(secs, nanos).unwrap_or_else(|_| Duration64::from_secs(secs))
-}
-
 /// Fixed-capacity text an audit field's value is formatted into, so a field
 /// needs no allocator: room for the widest integer and the longest errno
 /// message.
@@ -2887,10 +2867,9 @@ impl fmt::Write for FieldWriter<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        add_duration, event_message, ActivateError, ActivationOutcome, AuthorityScope,
-        ControlError, FieldBuf, Init, InitConfig, InitError, NoticeAnswer, NotifyError,
-        ParkOutcome, ReleasedClient, ServiceId, ServiceSpec, MAX_PENDING_PER_SERVICE,
-        MAX_RESTART_ATTEMPTS,
+        event_message, ActivateError, ActivationOutcome, AuthorityScope, ControlError, FieldBuf,
+        Init, InitConfig, InitError, NoticeAnswer, NotifyError, ParkOutcome, ReleasedClient,
+        ServiceId, ServiceSpec, MAX_PENDING_PER_SERVICE, MAX_RESTART_ATTEMPTS,
     };
     use crate::events;
     use crate::service::{ClientId, Pid, ReapedChild, Reaper, ServiceSender, Spawner, Stopper};
@@ -4632,18 +4611,6 @@ mod tests {
         assert_eq!(sink.count(events::ACTIVATION_DENIED), 1);
     }
 
-    #[test]
-    fn add_duration_carries_nanos_and_saturates_seconds() {
-        let a = Duration64::new(1, 800_000_000).unwrap();
-        let b = Duration64::new(2, 500_000_000).unwrap();
-        let sum = add_duration(a, b);
-        assert_eq!(sum.secs(), 4);
-        assert_eq!(sum.subsec_nanos(), 300_000_000);
-
-        let saturated = add_duration(Duration64::from_secs(i64::MAX), Duration64::from_secs(10));
-        assert_eq!(saturated.secs(), i64::MAX);
-    }
-
     // --- SVC-7: restart policy + reverse-dependency stop/shutdown -------
 
     /// A permanent, immediate service with the given restart policy.
@@ -4777,7 +4744,7 @@ mod tests {
             sink.forget();
             init.expire_restart_backoff("svc", deadline);
             assert_eq!(sink.started(), ["svc"]);
-            now = add_duration(deadline, Duration64::new(0, 500_000_000).unwrap());
+            now = deadline.saturating_add(Duration64::new(0, 500_000_000).unwrap());
         }
 
         // One more crash inside the window exhausts the budget: the service
@@ -4816,19 +4783,14 @@ mod tests {
         // Second crash long after the relaunch (past the stable window):
         // the budget resets, so the backoff is the base again, not doubled.
         let pid = init.running_pid("svc").unwrap();
-        let much_later = add_duration(
-            deadline,
-            Duration64::from_nanos(super::RESTART_STABLE_WINDOW_NS),
-        );
-        let much_later = add_duration(much_later, Duration64::from_secs(1));
+        let much_later = deadline
+            .saturating_add(Duration64::from_nanos(super::RESTART_STABLE_WINDOW_NS))
+            .saturating_add(Duration64::from_secs(1));
         reaper.push(ReapedChild { pid, exit_code: 1 });
         init.reap(much_later);
         assert_eq!(
             init.restart_deadline("svc"),
-            Some(add_duration(
-                much_later,
-                Duration64::new(0, 100_000_000).unwrap()
-            ))
+            Some(much_later.saturating_add(Duration64::new(0, 100_000_000).unwrap()))
         );
     }
 
@@ -5096,7 +5058,7 @@ mod tests {
         init.arm_watchdogs(armed_at);
         assert_eq!(
             init.watchdog_deadline("svc"),
-            Some(add_duration(armed_at, init.watchdog_of("svc"))),
+            Some(armed_at.saturating_add(init.watchdog_of("svc"))),
         );
     }
 

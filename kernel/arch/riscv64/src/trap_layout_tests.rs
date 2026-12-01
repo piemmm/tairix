@@ -9,7 +9,7 @@
 //!    definition — the assembly — instead of being hand-copied into a test.
 //! 2. **The `tp` discipline.** `tp` is simultaneously the RISC-V psABI thread
 //!    pointer that U-mode writes freely and this port's per-hart kernel
-//!    identity anchor ([`crate::smp::current_hartid`]). A vector that let a
+//!    identity anchor ([`crate::smp::current_cpu`]). A vector that let a
 //!    U-mode-supplied `tp` survive into the handler would let a task steer the
 //!    kernel onto another hart's per-CPU state. The from-U prologue must
 //!    therefore spill the user's value and reload the kernel's from the task's

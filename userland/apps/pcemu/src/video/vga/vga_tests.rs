@@ -1,6 +1,6 @@
 use super::*;
 use crate::bios::modes::{self, Mode};
-use crate::time::NANOS_PER_MILLISECOND as MS;
+use crate::time::NANOS_PER_MILLI as MS;
 use crate::video::font::VGA as FONT;
 use alloc::vec::Vec;
 

@@ -260,6 +260,7 @@ pub fn emit(a: &mut Asm, model: Model) {
 }
 
 fn commands(a: &mut Asm, model: Model) {
+    let p2 = page2::layout(model);
     // OSWORD 7: the block at (&F0) holds the channel word, amplitude,
     // pitch and duration. The note waits for room in its queue, or until
     // an Escape; any of F's bits flushes the queue first, as MOS 1.20's do.
@@ -323,10 +324,13 @@ fn commands(a: &mut Asm, model: Model) {
     a.here("sound_buffer");
     a.ldy(imm(0));
     a.lda(zp(os::CALL_X).ind_y());
+    // Its busy flag is cleared, as the queue is about to be filled.
     a.here("sound_channel_buffer");
     a.and(imm(3));
     a.ora(imm(number::SOUND));
     a.tax();
+    a.lda(imm(0));
+    a.sta(abs(p2.buffer_busy).x());
     a.rts();
 
     // OSWORD 8: envelope N's thirteen bytes.
@@ -376,9 +380,9 @@ fn init(a: &mut Asm, model: Model) {
         // first note.
         a.jsr("sound_period");
         a.sta(abs(field::COUNTER).x());
-        a.lda(imm(0));
-        a.sta(abs(p2.buffer_busy + u16::from(number::SOUND)).x());
     }
+    a.lda(imm(0));
+    a.sta(abs(p2.buffer_busy + u16::from(number::SOUND)).x());
     a.jsr("sound_output");
     a.dex();
     a.bpl("sound_init_channel");
@@ -398,10 +402,9 @@ fn flushing(a: &mut Asm, model: Model) {
     a.here("sound_purge");
     a.txa();
     a.pha();
+    a.lda(imm(FLUSHED));
+    a.sta(abs(p2.buffer_busy).x());
     if model == Model::Electron {
-        // A flushed queue's busy flag, as Electron OS 1.00 leaves it.
-        a.lda(imm(FLUSHED));
-        a.sta(abs(p2.buffer_busy).x());
         a.lda(abs(var::EXTERNAL_SOUND));
         a.beq("sound_purge_own");
         a.lda(imm(service::SOUND_FLUSH));
@@ -410,8 +413,8 @@ fn flushing(a: &mut Asm, model: Model) {
         a.tax();
         a.rts();
         a.here("sound_purge_own");
-        a.txa();
     }
+    a.txa();
     a.and(imm(3));
     a.tax();
     a.lda(imm(phase::IDLE));
@@ -440,10 +443,7 @@ fn flushing(a: &mut Asm, model: Model) {
         a.pla();
         a.sta(abs(tick::ADDRESSED));
         a.here("sound_addressed");
-        a.jsr("sound_channel_buffer");
-        a.lda(imm(0));
-        a.sta(abs(p2.buffer_busy).x());
-        a.rts();
+        a.jmp("sound_channel_buffer");
     }
 }
 
@@ -483,7 +483,7 @@ fn bell(a: &mut Asm, model: Model) {
     a.jmp("sound_channel_buffer");
 }
 
-/// A flushed sound queue's busy flag on the Electron.
+/// A flushed sound queue's busy flag.
 const FLUSHED: u8 = 0x80;
 
 /// The centisecond tick, from the 100 Hz interrupt.

@@ -6,9 +6,9 @@ use crate::board::ParallelPort;
 use crate::cpu::{Bus, Regs};
 use crate::machine::{Machine, Template};
 use crate::ports::parallel::Device;
-use crate::time::{Nanos, NANOS_PER_MILLISECOND as MS, NANOS_PER_SECOND};
+use crate::time::{Nanos, NANOS_PER_MILLI as MS, NANOS_PER_SEC_U64};
 
-const SECOND: Nanos = NANOS_PER_SECOND;
+const SECOND: Nanos = NANOS_PER_SEC_U64;
 
 fn word(m: &Machine, at: u32) -> u16 {
     u16::from_le_bytes([m.board().peek(at), m.board().peek(at + 1)])

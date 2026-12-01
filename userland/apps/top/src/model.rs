@@ -321,11 +321,7 @@ impl Model {
         let uptime_ns = call(transport, SysinfoQueryId::UPTIME, &[])
             .ok()
             .and_then(|bytes| Uptime::from_bytes(&bytes).ok())
-            .and_then(|uptime| {
-                let secs = u64::try_from(uptime.since_boot.secs()).ok()?;
-                secs.checked_mul(1_000_000_000)
-                    .map(|ns| ns + u64::from(uptime.since_boot.subsec_nanos()))
-            });
+            .and_then(|uptime| u64::try_from(uptime.since_boot.total_nanos()).ok());
         let load = call(transport, SysinfoQueryId::LOAD_AVERAGE, &[])
             .ok()
             .and_then(|bytes| LoadAverage::from_bytes(&bytes).ok());

@@ -15,6 +15,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_util::argv::choose;
 use tairix_util::cnum::scan_double;
 use tairix_util::count::{parse_decimal, parse_suffixed};
@@ -24,7 +25,7 @@ use crate::error::TailError;
 
 /// The default `--sleep-interval`, one second, in nanoseconds — the GNU
 /// default `--pid`/rotation re-check cadence.
-pub const DEFAULT_SLEEP_NS: u64 = 1_000_000_000;
+pub const DEFAULT_SLEEP_NS: u64 = NANOS_PER_SEC_U64;
 
 /// The default `--max-unchanged-stats`: after this many consecutive
 /// re-check cycles with no change, a `--follow=name` source is reopened by
@@ -277,7 +278,7 @@ fn parse_sleep(text: &str) -> Result<u64, TailError> {
         clippy::cast_sign_loss
     )]
     let nanos = {
-        let scaled = secs * 1_000_000_000.0;
+        let scaled = secs * f64::from(tairix_abi::time::NANOS_PER_SEC);
         if scaled >= u64::MAX as f64 {
             u64::MAX
         } else {

@@ -2129,6 +2129,7 @@ fn syntax_role_indices_round_trip_and_close_the_set() {
 /// moves it, and that a still scene asks for none.
 mod scene_clock {
     use tairix_abi::driver::display::RefreshRate;
+    use tairix_abi::time::NANOS_PER_SEC_U64;
 
     use super::RATE;
     use crate::motion::{seconds, SceneClock, CAP_SLACK_DIVISOR};
@@ -2205,7 +2206,7 @@ mod scene_clock {
     fn a_late_wake_moves_the_scene_no_more_than_a_few_frames() {
         let mut clock = SceneClock::new(0, false, RATE);
         clock.advance(frame(), RATE);
-        let late = 50 * 1_000_000_000;
+        let late = 50 * NANOS_PER_SEC_U64;
         let moved = clock.advance(late, RATE);
         let most = seconds((1 + SceneClock::MOST_FRAMES) * frame());
         assert!((moved - most).abs() < 1e-9, "{moved} s moved");

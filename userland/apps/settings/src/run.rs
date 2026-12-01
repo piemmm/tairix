@@ -62,7 +62,7 @@ mod program {
     use tairix_abi::thermal_ipc::{
         decode_status, ThermalRequest, THERMAL_ENDPOINT, THERMAL_MAX_REPLY, THERMAL_REQUEST_LEN,
     };
-    use tairix_abi::time::{Time64, NANOS_PER_SEC};
+    use tairix_abi::time::{Time64, NANOS_PER_SEC_U64};
     use tairix_abi::window_ipc::{
         AuthorisedOutcome, DialogModality, PreviewOutcome, PreviewSubject, SystemTask, WindowEvent,
     };
@@ -2828,9 +2828,9 @@ mod program {
                 .owe(&mode, Repaint::reported_if(!damage.is_empty()), &damage);
             let into = u64::try_from(now.secs().rem_euclid(60))
                 .unwrap_or(0)
-                .saturating_mul(u64::from(NANOS_PER_SEC))
+                .saturating_mul(NANOS_PER_SEC_U64)
                 .saturating_add(u64::from(now.subsec_nanos()));
-            let minute = 60 * u64::from(NANOS_PER_SEC);
+            let minute = 60 * NANOS_PER_SEC_U64;
             Some(tairix_rt::clock_get().saturating_add(minute.saturating_sub(into)))
         }
 

@@ -319,12 +319,14 @@ impl Cubic {
         self.w_max_seg_at_epoch =
             (u64::from(self.w_max) + u64::from(self.mss) - 1) / u64::from(self.mss).max(1);
         // K = cbrt(W_max · (1 − beta) / C) seconds, C = 0.4, (1−beta) = 0.3.
-        // (1−beta)/C = 0.75 = 3/4; scale by 1e9 = 1000³ so the cube root is
-        // directly in milliseconds.
+        // (1−beta)/C = 0.75 = 3/4; scale by (milliseconds a second)³ so the
+        // cube root is directly in milliseconds.
+        let millis_a_second =
+            tairix_abi::time::NANOS_PER_SEC_U64 / tairix_abi::time::NANOS_PER_MILLI;
         let arg = self
             .w_max_seg_at_epoch
             .saturating_mul(3)
-            .saturating_mul(1_000_000_000)
+            .saturating_mul(millis_a_second.pow(3))
             / 4;
         self.k_ms = icbrt(arg);
         self.w_est = self.cwnd;

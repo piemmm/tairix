@@ -52,7 +52,8 @@ use tairix_abi::driver::net_channel::{
     NET_CHANNEL_ENDPOINTS, NET_CHANNEL_MAX_REPLY, NET_CHANNEL_MAX_REQUEST,
 };
 use tairix_abi::reply::{encode_status_reply, STATUS_REPLY_LEN};
-use tairix_abi::waitset::{WaitSetOp, WaitSourceKind, WAITSET_TIMEOUT_NONE};
+use tairix_abi::time::NO_TIMEOUT_NS;
+use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
 use tairix_abi::{CapabilityId, DriverError, Errno, HwDeviceClass, ProcId, PROC_ID_HEX_LEN};
 use tairix_log::{log, Event, EventId, Field, FieldValue, Level};
 use tairix_rt::room::RoomMember;
@@ -227,9 +228,9 @@ fn serve_loop<N: Net>(mut server: NetChannelServer<N>, set: u64, endpoint: u64) 
         let timeout = if notifier.starved() {
             notifier
                 .retry_starved(tairix_rt::clock_get(), server.reported_filtered(), post)
-                .unwrap_or(WAITSET_TIMEOUT_NONE)
+                .unwrap_or(NO_TIMEOUT_NS)
         } else {
-            WAITSET_TIMEOUT_NONE
+            NO_TIMEOUT_NS
         };
         if !room.keep_on(notifier.room()) {
             // It waits on the timed retry instead, timed on the next turn.

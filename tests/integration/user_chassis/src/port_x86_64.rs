@@ -10,7 +10,7 @@ use tairix_kernel::x86_64::serial_sink::COM1_CONSOLES;
 use tairix_kernel::x86_64::spawn_producer::X86_64_PROCESS_SPAWN;
 use tairix_kernel_core::{ArchImageBuilder, ConsoleDevice};
 
-use crate::Step;
+use crate::{Board, Step};
 
 /// The production arch handle on this board.
 pub type PortArch = BinArch;
@@ -23,10 +23,13 @@ pub(crate) type Entry = Boot;
 static ARCH_STORAGE: X86_64ArchStorage<BOOT_CPUS> = X86_64ArchStorage::new();
 
 /// The production bring-up, which installs the production callbacks itself,
-/// as the arch handle over the board it found. The rest of its report is
-/// dropped at once, off the boot stack.
-pub(crate) fn bring_up(boot: Entry) -> Result<(PortArch, u32), Step> {
-    let board = bring_up_bsp(boot.boot_info, &SERIAL_SINK).map_err(|_| Step::Board)?;
+/// as the board it found. The rest of its report is dropped at once, off the
+/// boot stack.
+pub(crate) fn bring_up(boot: Entry) -> Result<Board, Step> {
+    // SAFETY: a `Boot` holds the address the trampoline received, which nothing
+    // writes, and the chassis brings the board up once, first, on the BSP
+    // before anything enables interrupts.
+    let board = unsafe { bring_up_bsp(boot.boot_info(), &SERIAL_SINK) }.map_err(|_| Step::Board)?;
     let arch = X86_64Arch::new(
         &ARCH_STORAGE,
         BOOT_CPU,
@@ -35,8 +38,9 @@ pub(crate) fn bring_up(boot: Entry) -> Result<(PortArch, u32), Step> {
     )
     .map_err(|_| Step::Arch)?;
     let cpus = u32::try_from(BOOT_CPUS).map_err(|_| Step::Arch)?;
-    Ok((
-        BinArch::new(arch, board.calibration, board.irq_routing),
+    Ok(Board {
+        arch: BinArch::new(arch, board.calibration, board.irq_routing),
         cpus,
-    ))
+        memory: board.system_memory,
+    })
 }

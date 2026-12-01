@@ -5,12 +5,12 @@ use crate::cpu::Bus;
 use crate::machine::Template;
 use crate::storage::floppy::Floppy;
 use crate::storage::MemoryDisk;
-use crate::time::NANOS_PER_SECOND;
+use crate::time::NANOS_PER_SEC_U64;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 
-const SECOND: Nanos = NANOS_PER_SECOND;
+const SECOND: Nanos = NANOS_PER_SEC_U64;
 
 pub(super) fn machine(template: Template) -> Machine {
     crate::bios::machine(&template.config(), [None, None]).unwrap()

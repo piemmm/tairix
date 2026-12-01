@@ -22,7 +22,7 @@ mod program {
     use tairix_abi::input::{KeyInput, PointerInput, TimedPointer};
     use tairix_abi::seat::{ReleaseSurface, SEAT_PRIMARY};
     use tairix_abi::touch::TouchFrame;
-    use tairix_abi::{Errno, WaitSetOp, WaitSourceKind, WAITSET_TIMEOUT_NONE};
+    use tairix_abi::{Errno, WaitSetOp, WaitSourceKind, NO_TIMEOUT_NS};
     use tairix_blendcheck::{pattern, USAGE};
     use tairix_display::{
         establish_display, Base, BaseFrame, DisplayClient, Presenter, RtDisplayTransport,
@@ -166,7 +166,7 @@ mod program {
     fn wait_for_dismissal(set: u64) -> bool {
         loop {
             let mut token = 0u64;
-            if tairix_rt::waitset_wait(set, WAITSET_TIMEOUT_NONE, &mut token) < 0 {
+            if tairix_rt::waitset_wait(set, NO_TIMEOUT_NS, &mut token) < 0 {
                 return false;
             }
             let keyboard = drain::<{ KeyInput::WIRE_LEN }>(tairix_rt::keyboard_read, |wire| {

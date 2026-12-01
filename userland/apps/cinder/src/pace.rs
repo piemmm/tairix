@@ -57,7 +57,7 @@ impl Pace {
     reason = "clamped to a few seconds, which a u64 of nanoseconds holds exactly"
 )]
 fn nanos(whole: f64) -> u64 {
-    (whole.clamp(0.0, RECONSIDER_SECONDS) * 1e9) as u64
+    (whole.clamp(0.0, RECONSIDER_SECONDS) * f64::from(tairix_abi::time::NANOS_PER_SEC)) as u64
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-/// The hostile thread pointers, one per round. The first names hart 1 in its
+/// The hostile thread pointers, one per round. The first names CPU 1 in its
 /// low word, so a kernel that took it as an identity would reach a plausible
 /// sibling; the second differs from it in every byte, so a vector that zeroed
 /// `tp` or restored a stale value fails its round.

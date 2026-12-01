@@ -2,10 +2,10 @@ use super::super::run_until;
 use super::super::tests::{booted, call, carry, machine, stop, stopped_at};
 use crate::cpu::Bus;
 use crate::machine::{Machine, Template};
-use crate::time::{Nanos, NANOS_PER_SECOND};
+use crate::time::{Nanos, NANOS_PER_SEC_U64};
 use tairix_abi::time::CivilTime;
 
-const SECOND: Nanos = NANOS_PER_SECOND;
+const SECOND: Nanos = NANOS_PER_SEC_U64;
 
 fn civil(year: i64, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> CivilTime {
     CivilTime {

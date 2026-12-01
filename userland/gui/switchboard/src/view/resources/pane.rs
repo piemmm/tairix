@@ -23,6 +23,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::sysinfo::{CpuCoreClass, VolumeHealth};
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_geometry::{to_i32, Rect, Scale};
 use tairix_icon::IconArtwork;
 use tairix_raster::{Color, Surface};
@@ -1185,7 +1186,7 @@ fn render_axis(
 /// minute, which would label a 128-second window `2m`.
 fn trace_window_label() -> String {
     let seconds = u64::try_from(MAX_CHART_SAMPLES).unwrap_or(0)
-        * (crate::schedule::SAMPLE_PERIOD_NS / 1_000_000_000).max(1);
+        * (crate::schedule::SAMPLE_PERIOD_NS / NANOS_PER_SEC_U64).max(1);
     format!("-{seconds} s")
 }
 

@@ -767,7 +767,12 @@ fn a_saver_is_recorded_when_first_shown_and_when_dismissed() {
         "laid, but not yet on the screen"
     );
     saver.shown(&mut comp);
-    present(&mut saver, &pipes, (2, 1_000_000_000), &mut comp);
+    present(
+        &mut saver,
+        &pipes,
+        (2, tairix_abi::time::NANOS_PER_SEC_U64),
+        &mut comp,
+    );
     saver.shown(&mut comp);
     let mut shown = naming("os.tairix.saver.waves");
     shown.push((String::from("preview"), String::from("false")));

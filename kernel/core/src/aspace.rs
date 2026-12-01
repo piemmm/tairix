@@ -92,6 +92,7 @@ use crate::pty::{PtyMasterEnd, PtySlaveEnd};
 use crate::resource::ResourceBacking;
 use crate::rlimit::LimitSet;
 use crate::sleeplock::SleepLock;
+use crate::sysmem::SystemMemory;
 use crate::waitq::{WaitQueue, WakeKey};
 
 /// One thread's reserved user-stack span, with the process that owns it.
@@ -208,6 +209,10 @@ pub struct AddressSpaceRegistry {
     /// consumer — `limits`, inheritance, `rlimit_get` — reads one
     /// definition and none can drift.
     default_limits: LimitSet,
+    /// The physical memory no window grant may name but for what the kernel
+    /// gave a device. Starts undescribed, admitting no window, until the boot
+    /// path installs the machine's, before any driver is admitted.
+    system_memory: SystemMemory,
     /// The tasks whose entire anonymous memory is pinned — exempt from
     /// the compressed `ramzip` tier and any future lower swap tier
     /// (`mem_pin`, `plans/STRESSTEST.md` ST2). Process-scoped state: a
@@ -1992,6 +1997,7 @@ impl AddressSpaceRegistry {
             sent: OrderedMap::new(),
             load_bases: OrderedMap::new(),
             default_limits: LimitSet::DEFAULT,
+            system_memory: SystemMemory::undescribed(),
             pinned: OrderedSet::new(),
         }
     }
@@ -2509,6 +2515,16 @@ impl AddressSpaceRegistry {
         }
     }
 
+    /// Whether `resource` is a window over memory the kernel gave no device,
+    /// which no grant may be minted for.
+    #[must_use]
+    pub fn is_over_memory(&self, resource: &HwResource) -> bool {
+        resource.kind().is_some_and(HwResourceKind::is_window)
+            && !self
+                .system_memory
+                .admits(resource.base(), resource.length())
+    }
+
     /// Mint `task` a grant for `resource` that no device removal ends,
     /// returning the unforgeable, owner-bound handle it presents to reach
     /// exactly `resource` (a region or endpoint it made itself).
@@ -2520,9 +2536,10 @@ impl AddressSpaceRegistry {
     ///
     /// # Errors
     ///
-    /// [`Errno::OutOfMemory`] when a fresh grant cannot be recorded, and
-    /// [`Errno::OutOfRange`] once `task`'s handles are spent; nothing is
-    /// minted either way.
+    /// [`Errno::PermissionDenied`] for a window over memory the kernel did not
+    /// give a device, [`Errno::OutOfMemory`] when a fresh grant cannot be
+    /// recorded, and [`Errno::OutOfRange`] once `task`'s handles are spent;
+    /// nothing is minted in any case.
     pub fn mint_grant(&mut self, task: ProcessId, resource: HwResource) -> Result<u64, Errno> {
         self.mint_with_origin(task, resource, None, None)
     }
@@ -2547,6 +2564,10 @@ impl AddressSpaceRegistry {
     /// Mint `task` a grant for `resource` from `grantor`. One grantor's
     /// repeated delegation of a resource is one grant; two grantors' are two,
     /// so each names only its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mint_grant`].
     fn mint_with_origin(
         &mut self,
         task: ProcessId,
@@ -2554,6 +2575,9 @@ impl AddressSpaceRegistry {
         origin: Option<u32>,
         grantor: Option<ProcId>,
     ) -> Result<u64, Errno> {
+        if self.is_over_memory(&resource) {
+            return Err(Errno::PermissionDenied);
+        }
         let grant = Grant {
             resource,
             origin,
@@ -3244,6 +3268,20 @@ impl AddressSpaceRegistry {
     /// intersected at spawn and stand on their own.
     pub fn set_default_limits(&mut self, default: LimitSet) {
         self.default_limits = default;
+    }
+
+    /// A registry over the test machine's memory.
+    #[cfg(test)]
+    pub(crate) fn over_test_memory() -> Self {
+        let mut registry = Self::new();
+        registry.set_system_memory(crate::sysmem::test_memory());
+        registry
+    }
+
+    /// Install the machine's memory, which every later window grant is held
+    /// clear of.
+    pub fn set_system_memory(&mut self, memory: SystemMemory) {
+        self.system_memory = memory;
     }
 
     /// Mark `task`'s entire anonymous memory — current and future — as
@@ -5794,9 +5832,87 @@ mod tests {
         HwResource::mmio(0xFE98_0000, 0x4000)
     }
 
+    /// RAM at 1 GiB..2 GiB, with the surface at 1056 MiB given a display.
+    fn machine_memory() -> SystemMemory {
+        SystemMemory::new(
+            alloc::vec![0x4000_0000..0x8000_0000],
+            alloc::vec![0x4200_0000..0x4230_0000],
+        )
+    }
+
+    /// A firmware description, or a bus driver's child, naming a device
+    /// window over RAM would hand its driver the kernel's frames and every
+    /// other process's.
+    #[test]
+    fn no_window_over_memory_is_granted_whatever_its_kind() {
+        let mut reg = AddressSpaceRegistry::new();
+        reg.set_system_memory(machine_memory());
+        let mode = tairix_abi::driver::display::DisplayMode {
+            width_px: 1024,
+            height_px: 768,
+            stride_bytes: 4096,
+            format: tairix_abi::driver::display::DisplayFormat::Bgra8888,
+        };
+        let over_ram = [
+            HwResource::mmio(0x4100_0000, 0x1000),
+            HwResource::bus_window(0x7000_0000, 0x2000_0000, 0),
+            HwResource::framebuffer(
+                0x5000_0000,
+                &mode,
+                tairix_abi::hwtree::FramebufferMemory::WriteCombine,
+            )
+            .expect("valid mode"),
+            HwResource::memory_region(0x3FFF_F000, 0x2000, 1),
+        ];
+        for resource in over_ram {
+            assert!(reg.is_over_memory(&resource), "{resource:?}");
+            assert_eq!(
+                reg.mint_node_grant(ProcessId(2), resource, 7),
+                Err(Errno::PermissionDenied),
+                "{resource:?}"
+            );
+            assert_eq!(
+                reg.mint_grant(ProcessId(2), resource),
+                Err(Errno::PermissionDenied)
+            );
+        }
+        assert_eq!(reg.grant(ProcessId(2), 1), None, "nothing was minted");
+        assert!(!reg.is_over_memory(&window()));
+        reg.mint_node_grant(ProcessId(2), window(), 7)
+            .expect("a window clear of memory is granted");
+        let line = HwResource::irq(0x4100_0000, 1);
+        assert!(!reg.is_over_memory(&line));
+        reg.mint_node_grant(ProcessId(2), line, 7)
+            .expect("a line is no window, whatever its number");
+    }
+
+    #[test]
+    fn a_window_within_memory_given_a_device_is_granted_and_one_past_it_is_not() {
+        let mut reg = AddressSpaceRegistry::new();
+        reg.set_system_memory(machine_memory());
+        reg.mint_node_grant(ProcessId(2), HwResource::mmio(0x4200_0000, 0x30_0000), 7)
+            .expect("the surface the kernel gave the display");
+        assert_eq!(
+            reg.mint_node_grant(ProcessId(2), HwResource::mmio(0x4200_0000, 0x30_1000), 7),
+            Err(Errno::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn memory_the_boot_could_not_describe_grants_no_window() {
+        let mut reg = AddressSpaceRegistry::new();
+        reg.set_system_memory(SystemMemory::undescribed());
+        assert_eq!(
+            reg.mint_node_grant(ProcessId(2), window(), 7),
+            Err(Errno::PermissionDenied)
+        );
+        reg.mint_grant(ProcessId(2), HwResource::shared(0x81))
+            .expect("a region is no window");
+    }
+
     #[test]
     fn a_delegation_mints_only_what_the_donor_holds_to_a_registered_task() {
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         reg.register(ProcessId(11), user_space(1, 1), sim())
             .expect("registers");
         reg.mint_grant(ProcessId(2), window()).unwrap();
@@ -5898,7 +6014,7 @@ mod tests {
 
     /// A registry with `tasks` registered, so delegations can land on them.
     fn registry_with(tasks: &[u64]) -> AddressSpaceRegistry {
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         for &task in tasks {
             reg.register(ProcessId(task), user_space(1, 1), sim())
                 .expect("registers");
@@ -5962,7 +6078,7 @@ mod tests {
     /// since its last sweep, and of nothing else.
     #[test]
     fn grants_of_released_regions_are_swept_once_the_table_has_doubled() {
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         let task = ProcessId(5);
         let window = window();
         reg.mint_grant(task, window).unwrap();
@@ -6044,7 +6160,7 @@ mod tests {
     #[test]
     fn a_child_is_covered_only_by_its_emitters_own_node_or_by_no_device() {
         let window = HwResource::mmio(0xFE00_0000, 0x1000);
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         reg.mint_node_grant(ProcessId(2), window, 17).unwrap();
         assert!(
             !reg.grant_covers_for_child(ProcessId(2), &window, 9),
@@ -6078,7 +6194,7 @@ mod tests {
         let window = window();
         let line = HwResource::irq(40, 1);
         let port = HwResource::port(0x70, 2);
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         let w = reg.mint_node_grant(ProcessId(2), window, 7).unwrap();
         let l = reg.mint_node_grant(ProcessId(2), line, 7).unwrap();
         let p = reg.mint_node_grant(ProcessId(2), port, 8).unwrap();
@@ -6132,7 +6248,7 @@ mod tests {
 
     #[test]
     fn revoked_grants_are_visited_holder_by_holder_until_retired() {
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         let low = reg
             .mint_node_grant(ProcessId(2), HwResource::mmio(0x1000, 0x1000), 7)
             .unwrap();
@@ -6191,7 +6307,7 @@ mod tests {
 
     #[test]
     fn a_window_is_authorised_only_while_a_live_window_grant_contains_it() {
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         reg.mint_node_grant(ProcessId(2), HwResource::mmio(0x1000, 0x2000), 7)
             .unwrap();
         reg.mint_node_grant(
@@ -6299,7 +6415,7 @@ mod tests {
 
     #[test]
     fn mint_then_grant_returns_the_resource_for_its_owner() {
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         let handle = reg.mint_grant(ProcessId(2), window()).unwrap();
         // The first minted handle is 1 (handle 0 stays reserved-invalid).
         assert_eq!(handle, 1);
@@ -6310,7 +6426,7 @@ mod tests {
 
     #[test]
     fn handles_are_unique_per_task_and_name_distinct_resources() {
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         let a = HwResource::mmio(0xFE98_0000, 0x4000);
         let b = HwResource::bus_window(0x6000_0000, 0x40_0000, 0xF800_0000);
         let h_a = reg.mint_grant(ProcessId(2), a).unwrap();
@@ -6322,7 +6438,7 @@ mod tests {
 
     #[test]
     fn grant_is_owner_bound_against_handle_forgery() {
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         let handle = reg.mint_grant(ProcessId(2), window()).unwrap();
         // The owner resolves its grant; an unknown handle value does not.
         assert_eq!(reg.grant(ProcessId(2), handle), Some(window()));
@@ -6335,7 +6451,7 @@ mod tests {
 
     #[test]
     fn withdraw_reclaims_every_grant() {
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         let handle = reg.mint_grant(ProcessId(4), window()).unwrap();
         assert_eq!(reg.grant(ProcessId(4), handle), Some(window()));
         // Withdrawing a task with grants but no address space still reports
@@ -6355,7 +6471,7 @@ mod tests {
     /// issued.
     #[test]
     fn granting_a_held_resource_again_returns_the_same_handle() {
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         let first = reg.mint_grant(ProcessId(2), window()).unwrap();
         for _ in 0..1_000 {
             assert_eq!(
@@ -6383,7 +6499,7 @@ mod tests {
     /// delegation said.
     #[test]
     fn a_narrower_resource_is_not_suppressed_by_a_wider_held_one() {
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         let wide = HwResource::mmio(0xFE98_0000, 0x4000);
         let narrow = HwResource::mmio(0xFE98_0000, 0x1000);
         assert!(wide.covers(&narrow), "the wider window covers the narrower");
@@ -6402,7 +6518,7 @@ mod tests {
     /// ids — and only those.
     #[test]
     fn revoking_a_destroyed_endpoint_withdraws_only_the_grants_naming_it() {
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         let doomed = HwResource::endpoint(0xCA11_0001);
         let survivor = HwResource::endpoint(0xCA11_0002);
         let holder_a = reg.mint_grant(ProcessId(2), doomed).unwrap();
@@ -6439,7 +6555,7 @@ mod tests {
     /// stale handle value cannot have it alias a later grant.
     #[test]
     fn a_revoked_handle_number_is_not_reissued() {
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         let revoked = reg
             .mint_grant(ProcessId(2), HwResource::endpoint(0xCA11_0003))
             .unwrap();
@@ -7296,7 +7412,7 @@ mod tests {
 
     #[test]
     fn reused_task_id_starts_from_an_empty_grant_set() {
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         let old = reg.mint_grant(ProcessId(5), window()).unwrap();
         assert!(reg.withdraw(ProcessId(5)).was_present());
         // A new task reusing the id mints from handle 1 again and never
@@ -8554,14 +8670,14 @@ mod tests {
     fn a_grant_refused_for_want_of_memory_is_not_minted() {
         let (t, oom) = (ProcessId(21), Err(Errno::OutOfMemory));
         let minted = refused_at_each_allocation(
-            &mut AddressSpaceRegistry::new(),
+            &mut AddressSpaceRegistry::over_test_memory(),
             &oom,
             |reg| reg.mint_grant(t, window()),
             unrecorded(t),
         );
         assert_eq!(minted, Ok(1));
         let minted = refused_at_each_allocation(
-            &mut AddressSpaceRegistry::new(),
+            &mut AddressSpaceRegistry::over_test_memory(),
             &oom,
             |reg| reg.mint_node_grant(t, window(), 7),
             unrecorded(t),
@@ -8772,7 +8888,7 @@ mod tests {
     #[test]
     fn a_table_whose_handles_are_spent_mints_no_more() {
         let t = ProcessId(28);
-        let mut reg = AddressSpaceRegistry::new();
+        let mut reg = AddressSpaceRegistry::over_test_memory();
         reg.mint_grant(t, window()).unwrap();
         if let Some(grants) = reg.grants.get_mut(&t) {
             grants.next_handle = u64::MAX;

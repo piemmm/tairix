@@ -40,7 +40,7 @@
 //! closed.
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 // Bare-metal-only imports — host builds carry neither
 // `init_local_preempt` nor the timer dispatcher (the static callback
@@ -51,6 +51,7 @@ use crate::apic::{Lapic, LapicMmio};
 use crate::apic_timer::{self, Calibration};
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 use crate::interrupts::{InterruptStackFrame, SavedRegs};
+use tairix_arch_api::wakeup::PortOneShots;
 use tairix_sync::FnCell;
 
 /// IDT vector the LAPIC timer fires on.
@@ -110,22 +111,6 @@ static IPI_CALLBACK_FN: FnCell<extern "C" fn(u32)> = FnCell::empty();
 /// can never accidentally preempt the kernel.
 static PREEMPT_CALLBACK_FN: FnCell<extern "C" fn(u32)> = FnCell::empty();
 
-/// The LAPIC one-shot initial-count for a single scheduling quantum,
-/// recorded by [`init_local_preempt`] from the boot calibration.
-///
-/// The scheduler arms the one-shot to this many LAPIC ticks via
-/// [`arm_oneshot`] when a CPU is contended (tickless);
-/// `0` until calibration runs, in which case [`arm_oneshot`] clamps to one
-/// tick so a degenerate deadline cannot wedge the CPU.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-static PREEMPT_QUANTUM_COUNT: AtomicU32 = AtomicU32::new(0);
-
-/// Sentinel meaning "no deadline pending" in the quantum / wakeup
-/// deadline slots below. A real TSC reading never reaches [`u64::MAX`] in
-/// any realistic uptime, so it is unambiguous.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-const NO_DEADLINE: u64 = u64::MAX;
-
 /// The TSC frequency (`Calibration::tsc_per_second`), recorded by
 /// [`init_local_preempt`]. The free-running TSC is the absolute clock the
 /// tickless one-shot combiner reasons in (unlike the LAPIC counter, which
@@ -142,26 +127,12 @@ static PREEMPT_TSC_HZ: AtomicU64 = AtomicU64::new(0);
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 static PREEMPT_LAPIC_HZ: AtomicU64 = AtomicU64::new(0);
 
-/// One preemption quantum expressed in **TSC** ticks (the quantum the
-/// LAPIC `initial_count` represents, rebased onto the TSC clock), recorded
-/// by [`init_local_preempt`]. `set_preemption` adds it to the current TSC
-/// to form the quantum's absolute deadline. `0` until calibration runs.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-static PREEMPT_QUANTUM_TSC: AtomicU64 = AtomicU64::new(0);
-
-/// Absolute **TSC** tick at which the running task's preemption quantum
-/// expires, or [`NO_DEADLINE`] when none is armed (the CPU runs a sole
-/// task / is idle). One half of the tickless one-shot combiner. Production x86_64 is single-CPU, so a single slot
-/// suffices — sized per-CPU when SMP preemption lands, exactly as
-/// the single [`PREEMPT_QUANTUM_COUNT`] already is.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-static PREEMPT_QUANTUM_ABS_TSC: AtomicU64 = AtomicU64::new(NO_DEADLINE);
-
-/// Absolute **TSC** tick of the nearest pending blocking-wait timeout, or
-/// [`NO_DEADLINE`] when none is pending (the nearest
-/// armed wakeup). The other half of the combiner.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-static PREEMPT_WAKEUP_ABS_TSC: AtomicU64 = AtomicU64::new(NO_DEADLINE);
+tairix_sync::global! {
+    /// Each CPU's one-shot, indexed by its dense id: its quantum in TSC ticks
+    /// and its deadlines as absolute TSC ticks, armed through this port's
+    /// LAPIC timer.
+    pub static ONE_SHOTS: PortOneShots = PortOneShots::new(arm);
+}
 
 /// Install the per-CPU timer callback.
 ///
@@ -300,25 +271,9 @@ pub fn cpu_id_for_lapic(lapic_id: u32) -> u32 {
 unsafe extern "C" fn tairix_arch_x86_64_timer_dispatch(regs: *mut SavedRegs) {
     let cpu_id = current_cpu_id_from_lapic();
 
-    // The LAPIC one-shot fired, so the quantum (if one was armed) is
-    // consumed: clear its recorded deadline, and clear a recorded wakeup that
-    // fired with it, then re-point the one-shot at whatever is still ahead.
-    // Re-arming a *future* wakeup is the point — it outlives the quantum, and
-    // nothing reprograms this CPU afterwards when the tick owes no context
-    // switch under a tickless policy. Re-arming an *elapsed* one is not: the
-    // count would expire immediately and re-trap forever, without ever
-    // reaching the dispatch loop whose sweep is what retires it. A ring-3
-    // tick re-arms a fresh quantum via the preempt callback's reschedule
-    // below.
-    PREEMPT_QUANTUM_ABS_TSC.store(NO_DEADLINE, Ordering::Relaxed);
-    if slot_deadline(PREEMPT_WAKEUP_ABS_TSC.load(Ordering::Relaxed))
-        .is_some_and(|abs| abs <= crate::tsc::read_tsc())
-    {
-        PREEMPT_WAKEUP_ABS_TSC.store(NO_DEADLINE, Ordering::Relaxed);
-    }
-    reprogram();
-
-    if cpu_id != u32::MAX {
+    // A ring-3 tick re-arms a fresh quantum through the preempt callback's
+    // reschedule below.
+    if ONE_SHOTS.fire(cpu_id, crate::tsc::read_tsc()) {
         if let Some(cb) = TIMER_CALLBACK_FN.load() {
             cb(cpu_id);
         }
@@ -514,25 +469,6 @@ pub fn disarm() {
     crate::apic::local_write(crate::apic::lapic_reg::TIMER_INITIAL_COUNT, 0);
 }
 
-/// The recorded per-quantum LAPIC initial-count, or `0` before
-/// calibration. The scheduler arms the one-shot to this value via
-/// [`crate::kernel_arch::X86_64Arch`]'s `set_preemption` (the single
-/// stored copy).
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-#[must_use]
-pub fn quantum_count() -> u64 {
-    u64::from(PREEMPT_QUANTUM_COUNT.load(Ordering::Relaxed))
-}
-
-/// One preemption quantum in **TSC** ticks (the value `set_preemption`
-/// adds to the current TSC to form the quantum's absolute deadline), or
-/// `0` before calibration. The single stored copy.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-#[must_use]
-pub fn quantum_tsc() -> u64 {
-    PREEMPT_QUANTUM_TSC.load(Ordering::Relaxed)
-}
-
 /// The recorded TSC frequency (`Calibration::tsc_per_second`), or `0`
 /// before calibration. Used by `set_wakeup` to convert an absolute
 /// monotonic-ns deadline into an absolute TSC tick.
@@ -542,71 +478,28 @@ pub fn tsc_hz() -> u64 {
     PREEMPT_TSC_HZ.load(Ordering::Relaxed)
 }
 
-/// Decode a stored deadline slot value into [`Option`] form
-/// ([`NO_DEADLINE`] ⇒ `None`).
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-const fn slot_deadline(raw: u64) -> Option<u64> {
-    if raw == NO_DEADLINE {
-        None
-    } else {
-        Some(raw)
+/// Arm this CPU's LAPIC one-shot to the absolute TSC deadline `due`, or
+/// disarm it for none. The LAPIC counts an interval down rather than
+/// comparing a free-running count, so the deadline is rebased onto it.
+/// Inert off the freestanding target.
+fn arm(due: Option<u64>) {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        let tsc_hz = PREEMPT_TSC_HZ.load(Ordering::Relaxed);
+        let lapic_hz = PREEMPT_LAPIC_HZ.load(Ordering::Relaxed);
+        match due {
+            // Uncalibrated, a count would be nonsense that could wedge the CPU.
+            Some(abs) if tsc_hz != 0 && lapic_hz != 0 => {
+                let rel_tsc = abs.saturating_sub(crate::tsc::read_tsc());
+                // `arm_oneshot` clamps to the register's width and to one tick.
+                let count = u128::from(rel_tsc) * u128::from(lapic_hz) / u128::from(tsc_hz);
+                arm_oneshot(u64::try_from(count).unwrap_or(u64::MAX));
+            }
+            _ => disarm(),
+        }
     }
-}
-
-/// Record the running task's preemption-quantum deadline (absolute TSC
-/// ticks), or clear it with `None`, then reprogram the one-shot to the
-/// earlier of the quantum and any pending wakeup.
-/// Called from [`crate::kernel_arch::X86_64Arch`]'s `set_preemption`.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub fn record_quantum_deadline(deadline: Option<u64>) {
-    PREEMPT_QUANTUM_ABS_TSC.store(deadline.unwrap_or(NO_DEADLINE), Ordering::Relaxed);
-    reprogram();
-}
-
-/// Record the nearest blocking-wait deadline (absolute TSC ticks), or
-/// clear it with `None`, then reprogram the one-shot to the earlier of
-/// this wakeup and any armed quantum. Called from
-/// `set_wakeup`.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub fn record_wakeup_deadline(deadline: Option<u64>) {
-    PREEMPT_WAKEUP_ABS_TSC.store(deadline.unwrap_or(NO_DEADLINE), Ordering::Relaxed);
-    reprogram();
-}
-
-/// Reprogram the LAPIC one-shot to fire at the earlier of the recorded
-/// quantum and wakeup TSC deadlines, or disarm it when neither is pending
-/// (the tickless one-shot is armed only for a real
-/// pending event).
-///
-/// The earliest-of selection is the shared, host-tested
-/// [`tairix_arch_api::wakeup`] helper. The chosen relative TSC duration is
-/// rebased onto the LAPIC clock (`rel_tsc * lapic_hz / tsc_hz`) to obtain
-/// the initial-count the LAPIC one-shot counts down — the x86_64 analogue
-/// of the aarch64/riscv64 "arm the same counter the deadline is in", made
-/// necessary because the LAPIC counter (which resets on each arm) is not a
-/// free-running absolute clock the way the TSC is.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-fn reprogram() {
-    let quantum = slot_deadline(PREEMPT_QUANTUM_ABS_TSC.load(Ordering::Relaxed));
-    let wakeup = slot_deadline(PREEMPT_WAKEUP_ABS_TSC.load(Ordering::Relaxed));
-    let Some(target) = tairix_arch_api::wakeup::earliest(quantum, wakeup) else {
-        disarm();
-        return;
-    };
-    let rel_tsc = tairix_arch_api::wakeup::ticks_from_now(target, crate::tsc::read_tsc());
-    let tsc_hz = PREEMPT_TSC_HZ.load(Ordering::Relaxed);
-    let lapic_hz = PREEMPT_LAPIC_HZ.load(Ordering::Relaxed);
-    if tsc_hz == 0 || lapic_hz == 0 {
-        // Uncalibrated: arming a nonsense count would wedge the CPU, so
-        // fail closed by leaving the timer disarmed.
-        disarm();
-        return;
-    }
-    // lapic_count = rel_tsc * lapic_hz / tsc_hz, in 128-bit space so the
-    // product cannot overflow; `arm_oneshot` clamps to the 32-bit register
-    // width and to at least one tick.
-    let lapic_count = u128::from(rel_tsc).saturating_mul(u128::from(lapic_hz)) / u128::from(tsc_hz);
-    arm_oneshot(u64::try_from(lapic_count).unwrap_or(u64::MAX));
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    let _ = due;
 }
 
 // --- Per-CPU init --------------------------------------------------
@@ -618,8 +511,8 @@ fn reprogram() {
 /// 1. Install the timer ISR stub in the calling CPU's per-CPU IDT at
 ///    [`TIMER_VECTOR`].
 /// 2. Program the LAPIC timer in **one-shot** mode and leave it disarmed
-///    (tickless), and record the per-quantum
-///    initial-count from `calibration` for the scheduler to arm.
+///    (tickless), and start the CPU's one-shot with the calibrated quantum
+///    for the scheduler to arm.
 ///
 /// The function does *not* enable interrupts — the caller is
 /// responsible for `sti` once it is ready to accept ticks. This split
@@ -629,7 +522,8 @@ fn reprogram() {
 /// # Errors
 ///
 /// * [`crate::percpu::InitError::CpuIndexOutOfRange`] if `cpu_index`
-///   is outside the registered [`crate::percpu::PerCpuStorage`].
+///   is outside the registered [`crate::percpu::PerCpuStorage`] or has no
+///   published one-shot in [`ONE_SHOTS`].
 /// * [`crate::percpu::InitError::NotInitialised`] if
 ///   [`crate::percpu::init`] has not yet run for `cpu_index`.
 ///
@@ -648,6 +542,13 @@ pub unsafe fn init_local_preempt<M: LapicMmio>(
     lapic: &mut Lapic<M>,
     calibration: Calibration,
 ) -> Result<(), crate::percpu::InitError> {
+    // A CPU with no one-shot would take ticks dispatched to no one.
+    let started = tairix_arch_api::CpuId::try_from(cpu_index)
+        .is_ok_and(|cpu| ONE_SHOTS.start(cpu, calibration.quantum_tsc()).is_ok());
+    if !started {
+        return Err(crate::percpu::InitError::CpuIndexOutOfRange);
+    }
+
     // 1. Install the timer and reschedule-IPI ISRs in this CPU's IDT.
     // SAFETY: caller's contract guarantees this is the CPU whose
     // index was passed to `percpu::init`, and interrupts are
@@ -657,21 +558,14 @@ pub unsafe fn init_local_preempt<M: LapicMmio>(
         crate::percpu::install_vector(cpu_index, RESCHEDULE_VECTOR, reschedule_isr_addr())?;
     }
 
-    // 2. Program the LAPIC timer one-shot and leave it disarmed; record
-    //    the per-quantum initial-count for the scheduler to arm to
-    //    (tickless — no periodic auto-reload).
+    // 2. Program the LAPIC timer one-shot and leave it disarmed (tickless:
+    //    no periodic auto-reload).
     apic_timer::program_oneshot_disarmed(lapic, TIMER_VECTOR);
-    PREEMPT_QUANTUM_COUNT.store(calibration.initial_count, Ordering::Relaxed);
 
-    // Record the calibration the tickless one-shot combiner needs: the TSC
-    // and LAPIC rates (so a monotonic-ns wakeup deadline and the LAPIC
-    // one-shot count can be derived from the free-running TSC), and one
-    // quantum rebased onto the TSC clock (`initial_count` LAPIC ticks ->
-    // TSC ticks) so `set_preemption` can form the quantum's absolute TSC
-    // deadline.
+    // The rates a monotonic-ns wakeup and a LAPIC count are derived from the
+    // free-running TSC by.
     PREEMPT_TSC_HZ.store(calibration.tsc_per_second, Ordering::Relaxed);
     PREEMPT_LAPIC_HZ.store(calibration.ticks_per_second, Ordering::Relaxed);
-    PREEMPT_QUANTUM_TSC.store(calibration.quantum_tsc(), Ordering::Relaxed);
 
     Ok(())
 }

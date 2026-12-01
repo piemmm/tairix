@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::driver::input::SCROLL_UNITS_PER_DETENT;
-use tairix_abi::time::Duration64;
+use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
 use tairix_abi::window_ipc::{AppMenuItemId, AppMenuMark, AppMenuRowView, DialogModality};
 use tairix_controls::WHEEL_STEP;
 use tairix_font::BitmapFont;
@@ -50,7 +50,7 @@ impl Harness {
         let mut harness = Self {
             view,
             registry,
-            now: 1_000_000_000,
+            now: NANOS_PER_SEC_U64,
         };
         harness.relayout();
         harness
@@ -994,7 +994,7 @@ fn a_store_is_checked_once_its_edits_pause() {
     );
 
     harness.press(Key::Char('x'));
-    let typed = 1_000_000_000;
+    let typed = NANOS_PER_SEC_U64;
     assert_eq!(harness.view.check_due(typed), Some(typed + CHECK_SETTLE_NS));
     assert_eq!(
         harness.view.check_due(typed + 1_000),

@@ -32,6 +32,22 @@ drivers therefore preserve the widest range and precision their on-disk
 format supports and surface an out-of-range exact-preservation write as
 an error rather than corrupting the stored time.
 
+## Arithmetic
+
+[`Time64::total_nanos`] and [`Duration64::total_nanos`] give the exact
+nanosecond count as an `i128`, which holds every value either type can, and
+[`Time64::from_total_nanos`] turns one back, refusing a count past the range.
+Moving an instant by a span ([`Time64::saturating_add`] and
+`saturating_sub`), or adding two spans, carries the nanoseconds into the
+seconds before it clamps, so a result past the range is its earliest or latest
+value and a sum the carry brings back into range is exact. A conversion or a
+one-second span names [`NANOS_PER_SEC_U64`], the `u64` twin of
+`NANOS_PER_SEC`, rather than spelling the number, and a wider type's
+conversion widens `NANOS_PER_SEC`. `cargo xtask nanos-check` refuses the
+number wherever it scales or stands for a span, but for a call's argument and
+a comparison, which it cannot tell from a value; a billion that is no
+conversion is listed in its exemptions with the reason it stays.
+
 ## MS-DOS stamps
 
 [`DosTime`] is the one MS-DOS date and time, as FAT, zip and RAR records
@@ -54,4 +70,9 @@ checked narrowing at both ends. Both decoders are also driven by the
 [`Time64::secs_i32`]: ../../tairix_abi/time/struct.Time64.html#method.secs_i32
 [`Time64::secs_u32`]: ../../tairix_abi/time/struct.Time64.html#method.secs_u32
 [`NANOS_PER_SEC`]: ../../tairix_abi/time/constant.NANOS_PER_SEC.html
+[`NANOS_PER_SEC_U64`]: ../../tairix_abi/time/constant.NANOS_PER_SEC_U64.html
+[`Time64::total_nanos`]: ../../tairix_abi/time/struct.Time64.html#method.total_nanos
+[`Duration64::total_nanos`]: ../../tairix_abi/time/struct.Duration64.html#method.total_nanos
+[`Time64::from_total_nanos`]: ../../tairix_abi/time/struct.Time64.html#method.from_total_nanos
+[`Time64::saturating_add`]: ../../tairix_abi/time/struct.Time64.html#method.saturating_add
 [`Errno::TimestampOutOfRange`]: ../../tairix_abi/error/enum.Errno.html

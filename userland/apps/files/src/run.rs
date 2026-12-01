@@ -120,7 +120,7 @@ mod program {
     use core::cell::{Cell, RefCell};
 
     use tairix_abi::latency::DEFAULT_FRAME_BUDGET_NS;
-    use tairix_abi::time::Duration64;
+    use tairix_abi::time::{Duration64, NANOS_PER_SEC, NANOS_PER_SEC_U64};
     use tairix_abi::STORAGE_CATALOG;
 
     use crate::landing::{DropLanding, LandingSink, OwedEnds};
@@ -384,10 +384,10 @@ mod program {
     ///
     /// The process holds a list of these rather than one window's worth of
     /// locals, because a component's slot opens a window per place the user
-    /// chooses and an empty list is a perfectly good state for it to be in
-    /// (see [`Role`](command::Role)). What *is* shared sits outside: the
-    /// artwork cache (one decode serves every window), the launched-bundle
-    /// bookkeeping, and the desktop's own theme and density.
+    /// chooses and an empty list is a perfectly good state for it to be in.
+    /// What *is* shared sits outside: the artwork cache (one decode serves
+    /// every window), the launched-bundle bookkeeping, and the desktop's own
+    /// theme and density.
     struct OpenWindow {
         /// This window's channel-side state: its id, its shared frame region,
         /// and the layout both are shaped as.
@@ -745,7 +745,7 @@ mod program {
 
     /// How often a drive window on show reads its drive again: the trace's
     /// one point a second, the rate a person reads a throughput at.
-    const DRIVE_SAMPLE_NS: u64 = 1_000_000_000;
+    const DRIVE_SAMPLE_NS: u64 = NANOS_PER_SEC_U64;
 
     /// What a Properties window has to show.
     enum PropertiesState {
@@ -8940,8 +8940,8 @@ mod program {
             };
             let speed = marquee::autoscroll(browser, frame, &self.marquee);
             self.carry += i128::from(speed) * i128::from(now - since);
-            let whole = self.carry / 1_000_000_000;
-            self.carry -= whole * 1_000_000_000;
+            let whole = self.carry / i128::from(NANOS_PER_SEC);
+            self.carry -= whole * i128::from(NANOS_PER_SEC);
             self.stepped_at = Some(now);
             let moved = i64::try_from(whole).is_ok_and(|delta| {
                 delta != 0 && marquee::step(browser, frame, &mut self.marquee, delta)

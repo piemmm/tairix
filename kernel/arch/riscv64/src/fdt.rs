@@ -19,8 +19,14 @@
 //! device node carries the PLIC line its interrupt-driven user-space driver
 //! parks on — a discovered value, never a board constant.
 
+use tairix_arch_api::CpuFeatureSet;
 use tairix_fdt::Node;
 pub use tairix_fdt::{Fdt, FdtError};
+
+use crate::cpufeatures::{
+    features_from_isa_extensions, features_from_isa_string, runs_image, runs_image_listed,
+};
+use crate::sbi::HartId;
 
 /// PLIC interrupt source `0` is the reserved "no interrupt" sentinel: a
 /// device whose `interrupts` cell is `0` routes to no line. The RISC-V
@@ -205,14 +211,17 @@ pub fn supervisor_aplic(fdt: &Fdt<'_>) -> Option<AplicDomain> {
 /// [`supervisor_aplic`] and the hart's file in the IMSIC it delivers to,
 /// when its files are in one group.
 #[must_use]
-pub fn supervisor_aia(fdt: &Fdt<'_>, hart: u64) -> Option<Aia> {
+pub fn supervisor_aia(fdt: &Fdt<'_>, hart: HartId) -> Option<Aia> {
     let aplic = supervisor_aplic(fdt)?;
     let parent = fdt
         .node_by_phandle(aplic.phandle)?
         .property("msi-parent")?
         .read_be_u32(0)
         .ok()?;
-    let imsic = imsic_file(&fdt.node_by_phandle(parent)?, hart_intc(fdt, hart)?)?;
+    let imsic = imsic_file(
+        &fdt.node_by_phandle(parent)?,
+        hart_intc(fdt, u64::from(hart.get()))?,
+    )?;
     Some(Aia { aplic, imsic })
 }
 
@@ -270,6 +279,140 @@ fn imsic_file(node: &Node<'_>, intc: u32) -> Option<ImsicFile> {
         ids,
         hart_index: u32::try_from(hart_index).ok()?,
     })
+}
+
+/// The PLIC context in which hart `hart` takes supervisor external
+/// interrupts: the index, in the PLIC's `interrupts-extended`, of the entry
+/// naming the hart's local controller with the supervisor external cause.
+/// Boards number contexts their own way (a SiFive FU740's hart 0 has a
+/// machine context alone), so it is never derived from the hart id.
+#[must_use]
+pub fn plic_supervisor_context(fdt: &Fdt<'_>, hart: HartId) -> Option<usize> {
+    let intc = hart_intc(fdt, u64::from(hart.get()))?;
+    let contexts = plic_node(fdt)?.property("interrupts-extended")?;
+    let (pairs, rest) = contexts.value().as_chunks::<8>();
+    if !rest.is_empty() {
+        return None;
+    }
+    pairs
+        .iter()
+        .position(|&pair| be_cell(pair, 0) == intc && be_cell(pair, 1) == SUPERVISOR_EXTERNAL)
+}
+
+/// A hart the kernel can run on, as the firmware tree describes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hart {
+    /// Its id: the `cpu` node's `reg`.
+    pub id: HartId,
+    /// The extensions its ISA names that the kernel gates on.
+    pub features: CpuFeatureSet,
+}
+
+/// The `mmu-type`s of a hart that translates Sv39, which the kernel runs
+/// under: an Sv48 or Sv57 hart implements Sv39 as well.
+const SV39_CAPABLE: [&[u8]; 3] = [b"riscv,sv39", b"riscv,sv48", b"riscv,sv57"];
+
+/// The hart a `cpu` node describes, if the kernel can run on it: one that
+/// may be started, translates Sv39, and runs the image's base ISA. Whether
+/// it has a local interrupt controller is its children's to say.
+fn runnable_hart(node: &Node<'_>) -> Option<Hart> {
+    if !node.is_operational() {
+        return None;
+    }
+    let mmu = node.property("mmu-type")?.iter_strings().next()?;
+    if !SV39_CAPABLE.contains(&mmu) {
+        return None;
+    }
+    let features = isa_features(node)?;
+    let id = u32::try_from(cell_value(node.property("reg")?.value())?).ok()?;
+    Some(Hart {
+        id: HartId::new(id),
+        features,
+    })
+}
+
+/// The extensions the kernel gates on of a hart that runs the image's base
+/// ISA, as its `riscv,isa-base` and `riscv,isa-extensions` state it or, in an
+/// older tree, its `riscv,isa`; `None` for any other hart.
+fn isa_features(node: &Node<'_>) -> Option<CpuFeatureSet> {
+    fn text(bytes: &[u8]) -> Option<&str> {
+        core::str::from_utf8(bytes).ok()
+    }
+    if let Some(extensions) = node.property("riscv,isa-extensions") {
+        let base = text(node.property("riscv,isa-base")?.iter_strings().next()?)?;
+        let names = || extensions.iter_strings().filter_map(text);
+        return runs_image_listed(base, names()).then(|| features_from_isa_extensions(names()));
+    }
+    let isa = text(node.property("riscv,isa")?.iter_strings().next()?)?;
+    runs_image(isa).then(|| features_from_isa_string(isa))
+}
+
+/// Hand `visit` each hart the kernel can run on, in tree order: a `/cpus`
+/// `cpu` node that may be started, translates Sv39, runs the image's base
+/// ISA, and has the local interrupt controller its interrupts arrive
+/// through. A hart it cannot run on, such as a board's FPU-less monitor
+/// core, is passed over.
+///
+/// # Errors
+///
+/// [`FdtError::Malformed`] for a malformed tree, after which `visit` is
+/// called no more.
+pub fn each_hart(fdt: &Fdt<'_>, mut visit: impl FnMut(Hart)) -> Result<(), FdtError> {
+    let mut in_cpus = false;
+    // The hart whose node is open, and whether a local controller was met
+    // among its children.
+    let mut open: Option<(Hart, bool)> = None;
+    for node in fdt.nodes() {
+        let node = node?;
+        let depth = node.depth();
+        if depth <= 2 {
+            if let Some((hart, true)) = open.take() {
+                visit(hart);
+            }
+        }
+        match depth {
+            1 => in_cpus = tairix_fdt::name_stem(node.name()) == b"cpus",
+            2 if in_cpus && tairix_fdt::name_stem(node.name()) == b"cpu" => {
+                open = runnable_hart(&node).map(|hart| (hart, false));
+            }
+            3 if node.is_compatible("riscv,cpu-intc") => {
+                if let Some((_, intc)) = open.as_mut() {
+                    *intc = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some((hart, true)) = open {
+        visit(hart);
+    }
+    Ok(())
+}
+
+/// The first `compatible` of hart `hart`'s `cpu` node: what names the part.
+/// A board's first `cpu` node may be another core than the one that boots,
+/// as a SiFive FU740's monitor core is.
+#[must_use]
+pub fn hart_compatible<'a>(fdt: &Fdt<'a>, hart: HartId) -> Option<&'a str> {
+    let mut in_cpus = false;
+    for node in fdt.nodes() {
+        let node = node.ok()?;
+        match node.depth() {
+            1 => in_cpus = tairix_fdt::name_stem(node.name()) == b"cpus",
+            2 if in_cpus
+                && tairix_fdt::name_stem(node.name()) == b"cpu"
+                && node.property("reg").and_then(|reg| cell_value(reg.value()))
+                    == Some(u64::from(hart.get())) =>
+            {
+                let first = node.property("compatible")?.iter_strings().next()?;
+                return core::str::from_utf8(first)
+                    .ok()
+                    .filter(|name| !name.is_empty());
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The phandle of hart `hart`'s local interrupt controller: the
@@ -349,6 +492,286 @@ pub(crate) mod tests {
     use crate::platform::Riscv64Fdt;
     use tairix_arch_api::fdtwalk::FdtPlatform;
 
+    use crate::sbi::HartId;
+    use tairix_arch_api::{CpuFeature, CpuFeatureSet};
+
+    /// One `cpu` node of a [`harts_tree`].
+    struct Cpu {
+        reg: u32,
+        status: Option<&'static str>,
+        mmu: Option<&'static str>,
+        isa: Option<&'static str>,
+        /// `riscv,isa-base` and `riscv,isa-extensions`, as a newer tree has.
+        listed: Option<(&'static str, &'static [&'static str])>,
+        intc: bool,
+    }
+
+    /// A hart the kernel runs on, as QEMU's `virt` board describes one.
+    const fn runnable(reg: u32) -> Cpu {
+        Cpu {
+            reg,
+            status: Some("okay"),
+            mmu: Some("riscv,sv39"),
+            isa: Some("rv64imafdc_zicsr_zifencei"),
+            listed: None,
+            intc: true,
+        }
+    }
+
+    /// A tree of `cpus`, each local controller phandle `0x10 + reg`, and a
+    /// PLIC whose contexts are `(hart, cause)`.
+    fn harts_tree(cpus: &[Cpu], contexts: &[(u32, u32)]) -> std::vec::Vec<u8> {
+        let mut b = tairix_fdt::write::FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.begin_node("cpus");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 0);
+        b.prop_u32("timebase-frequency", 10_000_000);
+        for cpu in cpus {
+            b.begin_node(&std::format!("cpu@{}", cpu.reg));
+            b.prop("device_type", b"cpu\0");
+            b.prop_u32("reg", cpu.reg);
+            if let Some(status) = cpu.status {
+                b.prop_str("status", status);
+            }
+            if let Some(mmu) = cpu.mmu {
+                b.prop_str("mmu-type", mmu);
+            }
+            if let Some(isa) = cpu.isa {
+                b.prop_str("riscv,isa", isa);
+            }
+            if let Some((base, extensions)) = cpu.listed {
+                b.prop_str("riscv,isa-base", base);
+                b.prop_strs("riscv,isa-extensions", extensions);
+            }
+            if cpu.intc {
+                b.begin_node("interrupt-controller");
+                b.prop_str("compatible", "riscv,cpu-intc");
+                b.prop("interrupt-controller", &[]);
+                b.prop_u32("#interrupt-cells", 1);
+                b.prop_u32("phandle", 0x10 + cpu.reg);
+                b.end_node();
+            }
+            b.end_node();
+        }
+        b.begin_node("cpu-map");
+        b.end_node();
+        b.end_node();
+        b.begin_node("plic@c000000");
+        b.prop_str("compatible", "riscv,plic0");
+        let mut reg = std::vec::Vec::new();
+        reg.extend_from_slice(&0x0c00_0000u64.to_be_bytes());
+        reg.extend_from_slice(&0x60_0000u64.to_be_bytes());
+        b.prop("reg", &reg);
+        b.prop_u32("riscv,ndev", 53);
+        let extended: std::vec::Vec<u8> = contexts
+            .iter()
+            .flat_map(|&(hart, cause)| [0x10 + hart, cause])
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        b.prop("interrupts-extended", &extended);
+        b.end_node();
+        b.end_node();
+        b.build()
+    }
+
+    fn harts(blob: &[u8]) -> std::vec::Vec<super::Hart> {
+        let fdt = Fdt::new(blob).expect("valid fdt");
+        let mut harts = std::vec::Vec::new();
+        super::each_hart(&fdt, |hart| harts.push(hart)).expect("a well-formed tree");
+        harts
+    }
+
+    fn ids(blob: &[u8]) -> std::vec::Vec<u32> {
+        harts(blob).iter().map(|hart| hart.id.get()).collect()
+    }
+
+    /// A SiFive FU740: hart 0 is a monitor core with no MMU or FPU, and the
+    /// four application cores are harts 1–4.
+    #[test]
+    fn the_harts_are_those_the_kernel_runs_on() {
+        let monitor = Cpu {
+            reg: 0,
+            status: Some("disabled"),
+            mmu: None,
+            isa: Some("rv64imac"),
+            listed: None,
+            intc: true,
+        };
+        let blob = harts_tree(
+            &[monitor, runnable(1), runnable(2), runnable(3), runnable(4)],
+            &[],
+        );
+        assert_eq!(ids(&blob), [1, 2, 3, 4]);
+    }
+
+    /// A newer tree states the ISA as a base and a list, which wins over an
+    /// older string beside it.
+    #[test]
+    fn a_hart_s_isa_listed_as_the_newer_binding_has_it_is_read() {
+        const RV64GCV_ZBB: &[&str] = &["i", "m", "a", "f", "d", "c", "v", "zicsr", "zbb"];
+        let listed = Cpu {
+            isa: None,
+            listed: Some(("rv64i", RV64GCV_ZBB)),
+            ..runnable(1)
+        };
+        let fpu_less = Cpu {
+            isa: Some("rv64imafdc"),
+            listed: Some(("rv64i", &["i", "m", "a", "c"])),
+            ..runnable(2)
+        };
+        let rv32 = Cpu {
+            isa: None,
+            listed: Some(("rv32i", RV64GCV_ZBB)),
+            ..runnable(3)
+        };
+        let found = harts(&harts_tree(&[listed, fpu_less, rv32], &[]));
+        assert_eq!(
+            found
+                .iter()
+                .map(|hart| hart.id.get())
+                .collect::<std::vec::Vec<_>>(),
+            [1]
+        );
+        let features = found[0].features;
+        assert!(features.contains(CpuFeature::VectorV) && features.contains(CpuFeature::Zbb));
+    }
+
+    #[test]
+    fn a_hart_is_passed_over_for_each_thing_it_lacks() {
+        let quiescent = Cpu {
+            status: Some("disabled"),
+            ..runnable(1)
+        };
+        let failed = Cpu {
+            status: Some("fail"),
+            ..runnable(2)
+        };
+        let reserved = Cpu {
+            status: Some("reserved"),
+            ..runnable(3)
+        };
+        let untranslating = Cpu {
+            mmu: Some("riscv,none"),
+            ..runnable(4)
+        };
+        let unnamed_mmu = Cpu {
+            mmu: None,
+            ..runnable(5)
+        };
+        let fpu_less = Cpu {
+            isa: Some("rv64imac"),
+            ..runnable(6)
+        };
+        let no_isa = Cpu {
+            isa: None,
+            ..runnable(7)
+        };
+        let no_intc = Cpu {
+            intc: false,
+            ..runnable(8)
+        };
+        let sv57 = Cpu {
+            mmu: Some("riscv,sv57"),
+            ..runnable(9)
+        };
+        let blob = harts_tree(
+            &[
+                runnable(0),
+                quiescent,
+                failed,
+                reserved,
+                untranslating,
+                unnamed_mmu,
+                fpu_less,
+                no_isa,
+                no_intc,
+                sv57,
+            ],
+            &[],
+        );
+        assert_eq!(ids(&blob), [0, 1, 9]);
+    }
+
+    #[test]
+    fn a_harts_features_are_its_own_isa_strings() {
+        let zbb = Cpu {
+            isa: Some("rv64imafdc_zbb"),
+            ..runnable(1)
+        };
+        let blob = harts_tree(&[runnable(0), zbb], &[]);
+        let harts = harts(&blob);
+        assert_eq!(harts[0].features, CpuFeatureSet::EMPTY);
+        assert_eq!(
+            harts[1].features,
+            CpuFeatureSet::EMPTY.with(CpuFeature::Zbb)
+        );
+    }
+
+    #[test]
+    fn a_harts_part_is_its_own_nodes_compatible() {
+        let mut b = tairix_fdt::write::FdtWriter::new();
+        b.begin_node("");
+        b.begin_node("cpus");
+        for (reg, part) in [(0, "sifive,bullet0"), (1, "sifive,u74-mc")] {
+            b.begin_node(&std::format!("cpu@{reg}"));
+            b.prop("device_type", b"cpu\0");
+            b.prop_u32("reg", reg);
+            b.prop_strs("compatible", &[part, "riscv"]);
+            b.end_node();
+        }
+        b.end_node();
+        b.end_node();
+        let blob = b.build();
+        let fdt = Fdt::new(&blob).expect("valid fdt");
+        assert_eq!(
+            super::hart_compatible(&fdt, HartId::new(1)),
+            Some("sifive,u74-mc")
+        );
+        assert_eq!(
+            super::hart_compatible(&fdt, HartId::new(0)),
+            Some("sifive,bullet0")
+        );
+        assert_eq!(super::hart_compatible(&fdt, HartId::new(2)), None);
+    }
+
+    /// QEMU `virt` interleaves each hart's machine and supervisor contexts; an
+    /// FU740 gives its monitor core a machine context alone.
+    #[test]
+    fn a_harts_supervisor_context_is_the_plics_own_numbering() {
+        let blob = harts_tree(
+            &[runnable(0), runnable(1)],
+            &[(0, 11), (0, 9), (1, 11), (1, 9)],
+        );
+        let fdt = Fdt::new(&blob).expect("valid fdt");
+        assert_eq!(
+            super::plic_supervisor_context(&fdt, HartId::new(0)),
+            Some(1)
+        );
+        assert_eq!(
+            super::plic_supervisor_context(&fdt, HartId::new(1)),
+            Some(3)
+        );
+        assert_eq!(super::plic_supervisor_context(&fdt, HartId::new(2)), None);
+
+        let blob = harts_tree(
+            &[runnable(0), runnable(1), runnable(2)],
+            &[(0, 11), (1, 11), (1, 9), (2, 11), (2, 9)],
+        );
+        let fdt = Fdt::new(&blob).expect("valid fdt");
+        assert_eq!(super::plic_supervisor_context(&fdt, HartId::new(0)), None);
+        assert_eq!(
+            super::plic_supervisor_context(&fdt, HartId::new(1)),
+            Some(2)
+        );
+        assert_eq!(
+            super::plic_supervisor_context(&fdt, HartId::new(2)),
+            Some(4)
+        );
+    }
+
     #[test]
     fn the_supervisor_aia_is_the_aplic_whose_msis_reach_a_harts_supervisor_file() {
         use tairix_fdt::fixture::{
@@ -357,7 +780,7 @@ pub(crate) mod tests {
         };
         let blob = virt_like_aia(2, &[]);
         let fdt = Fdt::new(&blob).expect("valid fdt");
-        let aia = super::supervisor_aia(&fdt, 1).expect("an AIA");
+        let aia = super::supervisor_aia(&fdt, HartId::new(1)).expect("an AIA");
         assert_eq!(aia.aplic.phandle, VIRT_APLIC_PHANDLE);
         assert_eq!(aia.aplic.base, VIRT_APLIC_S_BASE);
         assert_eq!(aia.aplic.len, 0x8000);
@@ -366,10 +789,18 @@ pub(crate) mod tests {
         assert_eq!(aia.imsic.ids, 255);
         assert_eq!(aia.imsic.hart_index, 1, "the second hart's file");
         assert_eq!(aia.imsic.page, VIRT_IMSIC_S_BASE + 0x1000);
-        assert_eq!(super::supervisor_aia(&fdt, 2), None, "no such hart");
+        assert_eq!(
+            super::supervisor_aia(&fdt, HartId::new(2)),
+            None,
+            "no such hart"
+        );
         let blob = virt_like(0x8000_0000, 0x1000_0000, 10_000_000);
         let fdt = Fdt::new(&blob).expect("valid fdt");
-        assert_eq!(super::supervisor_aia(&fdt, 0), None, "a tree with no AIA");
+        assert_eq!(
+            super::supervisor_aia(&fdt, HartId::new(0)),
+            None,
+            "a tree with no AIA"
+        );
     }
 
     /// A hart's file lies past the guest files of the harts before it, and a
@@ -380,13 +811,13 @@ pub(crate) mod tests {
         use tairix_fdt::fixture::{virt_like_aia_with_guest_bits, VIRT_IMSIC_S_BASE};
         let blob = virt_like_aia_with_guest_bits(2, 2);
         let fdt = Fdt::new(&blob).expect("valid fdt");
-        let aia = super::supervisor_aia(&fdt, 1).expect("an AIA");
+        let aia = super::supervisor_aia(&fdt, HartId::new(1)).expect("an AIA");
         assert_eq!(aia.imsic.page, VIRT_IMSIC_S_BASE + 4 * 0x1000);
         for bits in [7, 52, 63] {
             let blob = virt_like_aia_with_guest_bits(2, bits);
             let fdt = Fdt::new(&blob).expect("valid fdt");
             assert_eq!(
-                super::supervisor_aia(&fdt, 1),
+                super::supervisor_aia(&fdt, HartId::new(1)),
                 None,
                 "{bits} guest index bits"
             );

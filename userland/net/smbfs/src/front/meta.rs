@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use tairix_abi::driver::filesystem::NodeId;
 use tairix_abi::netattach::OfferId;
-use tairix_abi::time::NANOS_PER_SEC;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_hash::BuildSipHash13;
 use tairix_log::Sink;
 use tairix_reclaim::{
@@ -24,7 +24,7 @@ use crate::wire::Stat;
 use tairix_smb::file::name::SharePath;
 
 /// How long what the server said of a node stands.
-pub const FRESH_NS: u64 = NANOS_PER_SEC as u64;
+pub const FRESH_NS: u64 = NANOS_PER_SEC_U64;
 
 /// The most entries a listing kept whole holds: past it, the listing is
 /// read from the server each time.

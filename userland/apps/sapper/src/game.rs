@@ -17,6 +17,7 @@
 use alloc::vec::Vec;
 
 use tairix_abi::driver::display::RefreshRate;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_font::BitmapFont;
 use tairix_geometry::{Point, Rect, Region, Scale};
 use tairix_input::{InputEvent, Key, Modifiers, NamedKey, PointerButton};
@@ -29,9 +30,6 @@ use crate::board::{Board, Coord, Cover, Difficulty, Move, Outcome, Phase, Step};
 use crate::layout::{Layout, WindowGeometry};
 use crate::paint::{self, Focus, Skin};
 use crate::scores::{BestTimes, MAX_TIME_SECS};
-
-/// A second, in nanoseconds — the clock's own tick.
-const SECOND_NS: u64 = 1_000_000_000;
 
 /// What one delivered event concluded, for the caller's loop.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -163,7 +161,7 @@ impl Game {
         let Some(started) = self.started_ns else {
             return 0;
         };
-        let elapsed = now_ns.saturating_sub(started) / SECOND_NS;
+        let elapsed = now_ns.saturating_sub(started) / NANOS_PER_SEC_U64;
         u32::try_from(elapsed)
             .unwrap_or(MAX_TIME_SECS)
             .min(MAX_TIME_SECS)
@@ -188,7 +186,7 @@ impl Game {
             .and_then(|started| {
                 let shown = self.elapsed_secs(now_ns);
                 (shown < MAX_TIME_SECS)
-                    .then(|| started.saturating_add(u64::from(shown + 1) * SECOND_NS))
+                    .then(|| started.saturating_add(u64::from(shown + 1) * NANOS_PER_SEC_U64))
             });
         match (animation, clock) {
             (Some(a), Some(b)) => Some(a.min(b)),

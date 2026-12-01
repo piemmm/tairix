@@ -13,11 +13,9 @@ use tairix_tz::{CivilClock, Decided, ZoneInfo};
 use tairix_wallpaper::{DesktopSettings, RegionCode, ZoneName};
 
 use super::{moves_machine_zone, read_machine_zone, SessionClock, UNSET_LABEL};
-use tairix_abi::WAITSET_TIMEOUT_NONE;
+use tairix_abi::time::NANOS_PER_SEC_U64 as SEC;
+use tairix_abi::NO_TIMEOUT_NS;
 use tairix_wallpaper::civil_clock;
-
-/// Nanoseconds in one second, for readable deadlines.
-const SEC: u64 = 1_000_000_000;
 
 /// A trusted reading at `secs` past the epoch, `nanos` into that second.
 fn at(secs: i64, nanos: u32) -> WallClockReading {
@@ -36,13 +34,10 @@ fn a_failed_read_waits_a_minute_rather_than_spinning() {
     assert!(clock.adopt(at(1_709_214_367, 0), 0));
     let stale = 53 * SEC;
     assert!(clock.is_due(stale));
-    assert_eq!(clock.park_deadline_ns(stale, WAITSET_TIMEOUT_NONE), 0);
+    assert_eq!(clock.park_deadline_ns(stale, NO_TIMEOUT_NS), 0);
     clock.missed(stale);
     assert!(!clock.is_due(stale), "not asked again at once");
-    assert_eq!(
-        clock.park_deadline_ns(stale, WAITSET_TIMEOUT_NONE),
-        60 * SEC
-    );
+    assert_eq!(clock.park_deadline_ns(stale, NO_TIMEOUT_NS), 60 * SEC);
     assert!(clock.is_due(stale + 60 * SEC));
 }
 
@@ -163,7 +158,7 @@ fn the_next_tick_is_the_local_clocks_minute() {
     let (london, _) = civil_clock(Some(zones()), &settings(None, None), None);
     let mut clock = SessionClock::new(london);
     clock.adopt(at(-5_364_662_370, 0), 0);
-    assert_eq!(clock.park_deadline_ns(0, WAITSET_TIMEOUT_NONE), 45 * SEC);
+    assert_eq!(clock.park_deadline_ns(0, NO_TIMEOUT_NS), 45 * SEC);
 }
 
 #[test]
@@ -174,7 +169,7 @@ fn a_change_of_zone_is_due_at_once() {
     let (london, _) = civil_clock(Some(zones()), &settings(None, None), None);
     clock.set_civil(london);
     assert!(clock.is_due(SEC), "not left until the minute turns");
-    assert_eq!(clock.park_deadline_ns(SEC, WAITSET_TIMEOUT_NONE), 0);
+    assert_eq!(clock.park_deadline_ns(SEC, NO_TIMEOUT_NS), 0);
 }
 
 #[test]
@@ -244,18 +239,18 @@ fn the_tick_is_armed_at_the_next_minute_boundary_and_never_at_zero() {
     let mut clock = SessionClock::new(CivilClock::UTC);
     // 7 seconds into the minute: 53 to go.
     clock.adopt(at(1_709_214_367, 0), 0);
-    assert_eq!(clock.park_deadline_ns(0, WAITSET_TIMEOUT_NONE), 53 * SEC);
+    assert_eq!(clock.park_deadline_ns(0, NO_TIMEOUT_NS), 53 * SEC);
     // Sub-second precision is spent too, so the wake lands on the boundary
     // rather than a fraction past it.
     clock.adopt(at(1_709_214_367, 250_000_000), 0);
     assert_eq!(
-        clock.park_deadline_ns(0, WAITSET_TIMEOUT_NONE),
+        clock.park_deadline_ns(0, NO_TIMEOUT_NS),
         53 * SEC - 250_000_000
     );
     // Exactly on the boundary waits a whole minute, never zero — a deadline
     // of zero would spin the park.
     clock.adopt(at(1_709_214_360, 0), 0);
-    assert_eq!(clock.park_deadline_ns(0, WAITSET_TIMEOUT_NONE), 60 * SEC);
+    assert_eq!(clock.park_deadline_ns(0, NO_TIMEOUT_NS), 60 * SEC);
 }
 
 /// The tick is the zone's own: local mean time turns its minutes on its own
@@ -271,10 +266,10 @@ fn the_tick_follows_the_zones_own_minute() {
     // 00:00:30 UT on 1 January 1800 reads 23:59:15 local mean time.
     let mean = tairix_tz::testkit::utc(1800, 1, 1, 0, 0) + 30;
     london.adopt(at(mean, 0), 0);
-    assert_eq!(london.park_deadline_ns(0, WAITSET_TIMEOUT_NONE), 45 * SEC);
+    assert_eq!(london.park_deadline_ns(0, NO_TIMEOUT_NS), 45 * SEC);
     let mut clock = SessionClock::new(CivilClock::UTC);
     clock.adopt(at(i64::MAX, 5), 0);
-    assert_eq!(clock.park_deadline_ns(0, WAITSET_TIMEOUT_NONE), 60 * SEC);
+    assert_eq!(clock.park_deadline_ns(0, NO_TIMEOUT_NS), 60 * SEC);
 }
 
 #[test]
@@ -282,10 +277,7 @@ fn a_clock_that_has_read_nothing_arms_no_deadline() {
     // An idle desktop must not wake a core for a clock that has never been
     // read: the park is left exactly as it was.
     let clock = SessionClock::new(CivilClock::UTC);
-    assert_eq!(
-        clock.park_deadline_ns(0, WAITSET_TIMEOUT_NONE),
-        WAITSET_TIMEOUT_NONE
-    );
+    assert_eq!(clock.park_deadline_ns(0, NO_TIMEOUT_NS), NO_TIMEOUT_NS);
     assert_eq!(clock.park_deadline_ns(12_345, 7 * SEC), 7 * SEC);
 }
 
@@ -295,8 +287,8 @@ fn a_stale_label_shortens_the_park_to_nothing_because_the_tick_is_owed() {
     clock.adopt(at(1_709_214_367, 0), 0);
     // The deadline has passed while the loop was busy elsewhere: the tick is
     // still owed, so the next park does not wait for it a second time.
-    assert_eq!(clock.park_deadline_ns(53 * SEC, WAITSET_TIMEOUT_NONE), 0);
-    assert_eq!(clock.park_deadline_ns(600 * SEC, WAITSET_TIMEOUT_NONE), 0);
+    assert_eq!(clock.park_deadline_ns(53 * SEC, NO_TIMEOUT_NS), 0);
+    assert_eq!(clock.park_deadline_ns(600 * SEC, NO_TIMEOUT_NS), 0);
 }
 
 #[test]
@@ -333,14 +325,14 @@ fn the_read_is_due_exactly_when_the_park_it_armed_has_elapsed() {
     for now in [0, SEC, 52 * SEC, 53 * SEC - 1] {
         assert!(!clock.is_due(now), "read early at {now}");
         assert!(
-            clock.park_deadline_ns(now, WAITSET_TIMEOUT_NONE) > 0,
+            clock.park_deadline_ns(now, NO_TIMEOUT_NS) > 0,
             "parked for nothing at {now}"
         );
     }
     for now in [53 * SEC, 53 * SEC + 1, 600 * SEC] {
         assert!(clock.is_due(now), "read owed but not due at {now}");
         assert_eq!(
-            clock.park_deadline_ns(now, WAITSET_TIMEOUT_NONE),
+            clock.park_deadline_ns(now, NO_TIMEOUT_NS),
             0,
             "owed a tick but still parking at {now}"
         );

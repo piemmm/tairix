@@ -1068,7 +1068,11 @@ interface creep).
     on) and gives back the `StartVerdict` the core waits on
     before it runs; a refusal is `SmpError::LacksProtection`. x86_64 settles
     its AP's answer on one compare-and-swap (`settle_start`).
-  - **riscv64** delegates to the SBI HSM `hart_start` `smp::start_secondary`.
+  - **riscv64** starts the hart with SBI HSM `hart_start`, handing it its
+    own slot (dense id, stack, start word) as the call's opaque value, and
+    settles its answer on one compare-and-swap (`settle_start`), as x86_64
+    does. The production boot starts every hart the tree lists that the
+    kernel runs on, the boot hart CPU 0 whichever hart it is.
   - **wasm32** delegates to `smp::start_worker` (Web Worker spawn); it
     has no settable entry, so it never reports `NotReady`.
 - **Verified:** the four host `passes_secondary_bringup_conformance`
@@ -1091,9 +1095,9 @@ not §2.2 duplication) but asymmetric. W15 finishes the symmetry: every
 SMP vertical now starts its secondary through the neutral HAL trait, so
 the bring-up surface the tests exercise matches the one the kernel uses.
 
-- **riscv64** (`ipi_smp_qemu_riscv64`): the `RiscvArch::with_harts`
-  handle is built up front and `arch.start_secondary(secondary_hartid)`
-  replaces the bare `smp::start_secondary(hartid)`.
+- **riscv64** (`ipi_smp_qemu_riscv64`): the `RiscvArch` handle over the
+  tree's harts is built up front and `arch.start_secondary(cpu)` starts
+  each secondary.
 - **aarch64** (`ipi_smp_qemu_aarch64`): the `Aarch64Arch::with_cpus`
   handle now also carries `.with_secondary_start(SecondaryStart::Psci(…))`
   over the tree-discovered conduit so `arch.start_secondary(SECONDARY_CPU)`

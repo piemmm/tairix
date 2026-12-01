@@ -161,39 +161,24 @@ mod program {
         Duration64::from_nanos(tairix_rt::clock_get())
     }
 
-    /// A span as whole nanoseconds. A negative span is not a reachable
-    /// deadline, so it reads as zero, and the widening saturates rather than
-    /// wrapping past `u64::MAX`.
-    fn span_nanos(span: Duration64) -> u64 {
-        u64::try_from(span.secs())
-            .unwrap_or(0)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(u64::from(span.subsec_nanos()))
-    }
-
     /// Nanoseconds from `now` until the engines' earliest deadline —
     /// folding the per-interface deadlines and every connected stream's
-    /// TCP timer — or [`tairix_abi::WAITSET_TIMEOUT_NONE`] (park
+    /// TCP timer — or [`tairix_abi::NO_TIMEOUT_NS`] (park
     /// indefinitely) when nothing is armed.
     fn timeout_ns(stack: &Netstack, sockets: &SocketService, watchdog: &Watchdog) -> u64 {
         // The liveness renewal is a deadline like any other: folded in
         // here, so an idle stack still proves it is alive without a second
         // timer and without ever polling. An unwatched stack contributes
-        // `WAITSET_TIMEOUT_NONE` and the park stays indefinite.
-        let renewal = watchdog.timeout_ns(span_nanos(now()));
+        // `NO_TIMEOUT_NS` and the park stays indefinite.
+        let renewal = watchdog.timeout_ns(now().saturating_total_nanos());
         let deadline = match (stack.next_deadline(), sockets.stream_next_deadline()) {
-            (Some(a), Some(b)) => {
-                if (a.secs(), a.subsec_nanos()) <= (b.secs(), b.subsec_nanos()) {
-                    a
-                } else {
-                    b
-                }
-            }
+            (Some(a), Some(b)) => a.min(b),
             (Some(d), None) | (None, Some(d)) => d,
             (None, None) => return renewal,
         };
-        let engines = span_nanos(deadline)
-            .saturating_sub(span_nanos(now()))
+        let engines = deadline
+            .saturating_total_nanos()
+            .saturating_sub(now().saturating_total_nanos())
             .max(1);
         engines.min(renewal)
     }
@@ -326,7 +311,7 @@ mod program {
         // Every endpoint is bound, so announce readiness: it establishes
         // `network-up` for the services that run only while the stack does,
         // and the reply carries the liveness interval this stack is held to.
-        let mut watchdog = Watchdog::announce_ready(span_nanos(now()));
+        let mut watchdog = Watchdog::announce_ready(now().saturating_total_nanos());
         let mut rooms: Vec<u64> = Vec::new();
         loop {
             // Whatever the last event was, a link it moved is told to the
@@ -352,7 +337,7 @@ mod program {
             // Renew before computing the park, so a deadline that has just
             // lapsed is renewed now rather than yielding a zero timeout the
             // loop would spin on.
-            watchdog.renew_if_due(span_nanos(now()));
+            watchdog.renew_if_due(now().saturating_total_nanos());
             // Park until a request arrives, a driver rings a notify port,
             // the engines' one-shot deadline lapses, the next liveness
             // renewal falls due, or a delivery the kernel had no memory for

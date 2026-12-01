@@ -8,7 +8,7 @@ use crate::cpu::jit::cache::Cache;
 use crate::cpu::jit::interpreted::{Compiler, Interpreted};
 use crate::cpu::{gpr, CpuModel};
 use crate::machine::{Machine, Template};
-use crate::time::{Nanos, NANOS_PER_MILLISECOND as MS};
+use crate::time::{Nanos, NANOS_PER_MILLI as MS};
 
 /// Where a program is loaded and runs from, as `0000:0400`.
 const ORIGIN: u16 = 0x0400;

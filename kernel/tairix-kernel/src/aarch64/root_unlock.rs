@@ -36,7 +36,7 @@ use crate::unlock_orchestrate::{
     finish_unlock, finish_virtio_unlock, spawn_unlock, Console0, FloorEnv, KeySource,
     UnlockConsole, UnlockEnv, UnlockPort,
 };
-use crate::unlock_service::{boot_tree, CONSOLE0_GATE};
+use crate::unlock_service::CONSOLE0_GATE;
 
 /// The page-table frames the floor's bookkeeping spaces take their tables
 /// from, apart from the boot and init pools so the unlock never contends them.
@@ -128,7 +128,8 @@ pub(crate) fn device_spi(fdt: &Fdt<'_>, slot_base: u64) -> Option<u32> {
 /// The two always happen together — both mean "the unlock window is over,
 /// `login` may take the console now" — so they are flipped through one
 /// helper to keep them from diverging. Opening the gate
-/// lets `login`'s gated console reads through ([`GatedConsoleRead`]);
+/// lets `login`'s gated console reads through
+/// ([`GatedConsoleRead`](crate::unlock_service::GatedConsoleRead));
 /// [`LateUsersDb::resolve`](tairix_kernel_core::LateUsersDb::resolve) flips
 /// a `login` parked on the pending (`WouldBlock`) `users_db_read` into its
 /// prompt — against the installed database if the unlock succeeded
@@ -206,9 +207,7 @@ impl UnlockPort for Aarch64Unlock {
         floor: FloorEnv,
         env: UnlockEnv,
     ) -> Result<Infallible, &'static str> {
-        // SAFETY: `floor.dtb` is the tree the boot recorded, mapped read only
-        // and immutable for the life of the kernel.
-        let tree = unsafe { boot_tree(floor.dtb as *const u8) }?;
+        let tree = floor.tree()?;
         let device = bring_up_virtio_mmio::<Aarch64Floor>(
             env.ctx,
             node,
@@ -229,8 +228,7 @@ impl UnlockPort for Aarch64Unlock {
         floor: FloorEnv,
         env: UnlockEnv,
     ) -> Result<Infallible, &'static str> {
-        // SAFETY: as for `virtio_unlock`.
-        let tree = unsafe { boot_tree(floor.dtb as *const u8) }?;
+        let tree = floor.tree()?;
         let disk = bring_up_host_floor::<Aarch64Floor>(
             env.ctx,
             node,

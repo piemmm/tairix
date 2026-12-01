@@ -9,7 +9,7 @@ use crate::dos::setup::default_disk;
 use crate::dos::Diskette;
 use crate::storage::sparse::SparseDisk;
 use crate::storage::{BlockDevice, MediaError, SECTOR};
-use crate::time::NANOS_PER_SECOND as SECOND;
+use crate::time::NANOS_PER_SEC_U64 as SECOND;
 
 const FINGERPRINT: &[u8] = b"a machine of the tests";
 

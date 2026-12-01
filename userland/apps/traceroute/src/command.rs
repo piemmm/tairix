@@ -20,7 +20,7 @@ pub const DEFAULT_QUERIES: u8 = 3;
 /// Probes outstanding at once by default.
 pub const DEFAULT_SIM_QUERIES: u8 = 16;
 /// How long a probe is awaited by default.
-pub const DEFAULT_WAIT_NS: u64 = 5 * tairix_abi::time::NANOS_PER_SEC as u64;
+pub const DEFAULT_WAIT_NS: u64 = 5 * tairix_abi::time::NANOS_PER_SEC_U64;
 
 /// What the command line asked for.
 #[derive(Clone, Debug, Eq, PartialEq)]

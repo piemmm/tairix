@@ -38,7 +38,7 @@
 
 use core::fmt::{self, Write};
 
-use tairix_abi::time::Duration64;
+use tairix_abi::time::{Duration64, NANOS_PER_SEC};
 use tairix_abi::Errno;
 use tairix_visible::Faithful;
 
@@ -1384,7 +1384,7 @@ impl DnsResolver {
         // A jitter in [0, 1s) desynchronises retransmissions across many
         // resolvers (the CSPRNG draw keeps it unpredictable to an off-path
         // observer trying to guess the send instant).
-        let jitter = u128::from(rng() % 1_000_000_000);
+        let jitter = u128::from(rng() % NANOS_PER_SEC);
         let delay = u128::from(self.timeout_secs) * ONE_SEC_NANOS + jitter;
         self.retransmit = nanos(now).saturating_add(delay);
         self.phase = Phase::Waiting;

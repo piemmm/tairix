@@ -107,12 +107,11 @@ use tairix_abi::{
     ProcessStart, RandomFlags, ReaddirFrom, RenameFlags, ResourceLimit, SchedPriority, Signal,
     SignalIntakeOp, SpawnAttach, SpawnSession, StampChange, StreamMode, SyscallNumber,
     TerminalSize, Time64, TimesChange, TimesKept, UnlinkFlags, WaitFlags, WaitSetOp,
-    WaitSourceKind, WallClockReading, WallTimeState, BOOT_ID_LEN, CALL_DEADLINE_NONE,
-    CONSOLE_INHERIT, DIR_WATCH_LATENCY_MAX_NS, FD_CWD, FS_ATTR_KEY_MAX, FS_ATTR_VALUE_MAX,
-    FS_IO_MAX, FS_PATH_MAX, FS_SYMLINK_MAX, LOG_FIELDS_MAX, LOG_RECORD_MAX, PORT_NAME_MAX_LEN,
-    PROCESS_START_MAX_TOTAL_LEN, PROC_ID_HEX_LEN, PROC_ID_LEN, RANDOM_REQUEST_MAX_BYTES,
-    READDIR_BATCH_MAX, RESOURCE_REF_MAX, SPAWN_ATTACH_LEN, SPAWN_UID_INHERIT,
-    TERMINAL_SIZE_WIRE_LEN, WAITSET_CHILD_ANY, WAIT_PID_ANY,
+    WaitSourceKind, WallClockReading, WallTimeState, BOOT_ID_LEN, CONSOLE_INHERIT,
+    DIR_WATCH_LATENCY_MAX_NS, FD_CWD, FS_ATTR_KEY_MAX, FS_ATTR_VALUE_MAX, FS_IO_MAX, FS_PATH_MAX,
+    FS_SYMLINK_MAX, LOG_FIELDS_MAX, LOG_RECORD_MAX, PORT_NAME_MAX_LEN, PROCESS_START_MAX_TOTAL_LEN,
+    PROC_ID_HEX_LEN, PROC_ID_LEN, RANDOM_REQUEST_MAX_BYTES, READDIR_BATCH_MAX, RESOURCE_REF_MAX,
+    SPAWN_ATTACH_LEN, SPAWN_UID_INHERIT, TERMINAL_SIZE_WIRE_LEN, WAITSET_CHILD_ANY, WAIT_PID_ANY,
 };
 use tairix_arch_api::backtrace::{walk, StackBounds, UserRegisterFrame};
 use tairix_caps::CapabilitySet;
@@ -2285,7 +2284,7 @@ where
                 (sched_task, Collector::Poster),
                 request,
                 reply_cap,
-                CALL_DEADLINE_NONE,
+                crate::waitq::NO_DEADLINE,
                 limit,
                 self.audit,
             )
@@ -12180,14 +12179,8 @@ where
         let mut payload = alloc_sensitive(request_len).map_err(AllocError::as_errno)?;
         self.copy_in_user(caller, request, payload.as_bytes_mut())?;
 
-        // The endpoint stores an absolute deadline; the add saturates so a
-        // huge relative one never wraps to a tiny absolute one.
         let cpu = SchedulerArch::current_cpu(self.arch);
-        let deadline_abs = if deadline_ns == CALL_DEADLINE_NONE {
-            CALL_DEADLINE_NONE
-        } else {
-            self.arch.monotonic_ns(cpu).saturating_add(deadline_ns)
-        };
+        let deadline_abs = crate::waitq::deadline_for(self.arch.monotonic_ns(cpu), deadline_ns);
 
         let ticket = ep.post(
             caller.caps,
@@ -16643,6 +16636,14 @@ impl LoadPlan {
     }
 }
 
+/// Why a driver's node grants were not minted.
+enum NodeGrantRefusal {
+    /// A window the node names lies over memory the kernel gave no device.
+    OverMemory(HwResource),
+    /// The registry could not record a grant.
+    Unrecorded,
+}
+
 /// The kernel-resolved inputs [`derive_task_record`] needs, captured at
 /// admit so the placeholder (empty-request) record installed synchronously
 /// and the effective record the loading body installs after verification
@@ -17550,7 +17551,7 @@ where
             return Err(refusal);
         }
 
-        if let Err(err) = self.install_child_grants(sec_id) {
+        if let Err(err) = self.install_child_grants(sec_id, &seed) {
             if err == AdmitError::ShareNotHeld {
                 audit_admission_refused(self.audit, "spawn_share_not_held", sec_id, &seed);
             }
@@ -17606,19 +17607,22 @@ where
     ///
     /// # Errors
     ///
-    /// [`AdmitError::ShareNotHeld`] when the spawner no longer holds the
-    /// region, and [`AdmitError::OutOfMemory`] when a grant cannot be
-    /// recorded.
-    fn install_child_grants(&self, child: ProcessId) -> Result<(), AdmitError> {
-        if !self.grants.is_empty() {
-            let mut aspaces = self.aspaces.write();
-            for resource in self.grants {
-                let minted = match self.node {
-                    Some(node) => aspaces.mint_node_grant(child, *resource, node.id),
-                    None => aspaces.mint_grant(child, *resource),
-                };
-                minted.map_err(|_| AdmitError::OutOfMemory)?;
+    /// [`AdmitError::WindowOverMemory`], audited, when a window the node names
+    /// lies over memory, [`AdmitError::ShareNotHeld`] when the spawner no
+    /// longer holds the region, and [`AdmitError::OutOfMemory`] when a grant
+    /// cannot be recorded.
+    fn install_child_grants(
+        &self,
+        child: ProcessId,
+        seed: &ChildRecordSeed,
+    ) -> Result<(), AdmitError> {
+        match self.mint_node_grants(child) {
+            Ok(()) => {}
+            Err(NodeGrantRefusal::OverMemory(window)) => {
+                self.audit_window_over_memory(&window, seed);
+                return Err(AdmitError::WindowOverMemory);
             }
+            Err(NodeGrantRefusal::Unrecorded) => return Err(AdmitError::OutOfMemory),
         }
         match self.share {
             Some((region, grantor)) => self
@@ -17632,6 +17636,53 @@ where
                 }),
             None => Ok(()),
         }
+    }
+
+    /// Mint `child` its node's grants, or answer why the first refused was.
+    fn mint_node_grants(&self, child: ProcessId) -> Result<(), NodeGrantRefusal> {
+        if self.grants.is_empty() {
+            return Ok(());
+        }
+        let mut aspaces = self.aspaces.write();
+        for resource in self.grants {
+            if aspaces.is_over_memory(resource) {
+                return Err(NodeGrantRefusal::OverMemory(*resource));
+            }
+            match self.node {
+                Some(node) => aspaces.mint_node_grant(child, *resource, node.id),
+                None => aspaces.mint_grant(child, *resource),
+            }
+            .map_err(|_| NodeGrantRefusal::Unrecorded)?;
+        }
+        Ok(())
+    }
+
+    fn audit_window_over_memory(&self, window: &HwResource, seed: &ChildRecordSeed) {
+        crate::audit::emit(
+            self.audit,
+            Level::Warn,
+            AuditEvent::DeviceWindowOverMemory,
+            &[
+                Field {
+                    key: "node",
+                    value: self.node.map_or(tairix_log::FieldValue::Null, |node| {
+                        tairix_log::FieldValue::UnsignedInt(u64::from(node.id))
+                    }),
+                },
+                Field {
+                    key: "base",
+                    value: tairix_log::FieldValue::UnsignedInt(window.base()),
+                },
+                Field {
+                    key: "len",
+                    value: tairix_log::FieldValue::UnsignedInt(window.length()),
+                },
+                Field {
+                    key: "comm",
+                    value: tairix_log::FieldValue::Str(seed.name.as_str()),
+                },
+            ],
+        );
     }
 
     /// Make a child whose every other piece of state is installed reachable
@@ -25154,7 +25205,7 @@ mod tests {
         let arch = Arc::new(TestArch::with_cpus(1));
         let sched = make_sched(arch.clone());
         let table = RwLock::new(CapTable::new());
-        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::over_test_memory());
 
         // The matched node's two requested resources: a register window and
         // a DMA constraint. These originate kernel-side (the driver-spawn
@@ -25408,7 +25459,7 @@ mod tests {
         let arch = Arc::new(TestArch::with_cpus(1));
         let sched = make_sched(arch.clone());
         let table = RwLock::new(CapTable::new());
-        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::over_test_memory());
         let requested = [HwResource::mmio(0xFE00_0000, 0x1000)];
         let driver_for = |node| {
             KernelSpawnCtx::new(
@@ -25586,6 +25637,69 @@ mod tests {
             Err(AdmitError::GrantsWithoutNode)
         );
         assert_eq!(table.read().len(), records);
+    }
+
+    /// A node naming a window over RAM, by a firmware error or a bus driver's
+    /// child, never gets a driver: one would map the kernel's frames.
+    #[test]
+    fn a_driver_whose_node_names_a_window_over_memory_is_refused_and_audited() {
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let table = RwLock::new(CapTable::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        aspaces
+            .write()
+            .set_system_memory(crate::sysmem::SystemMemory::new(
+                alloc::vec![0x4000_0000..0x8000_0000],
+                Vec::new(),
+            ));
+        let requested = [
+            HwResource::mmio(0x0a00_0000, 0x1000),
+            HwResource::mmio(0x4100_0000, 0x1000),
+        ];
+        let ctx = KernelSpawnCtx::new(
+            sink,
+            &sched,
+            &table,
+            &aspaces,
+            arch.as_ref(),
+            ProcessId::KERNEL,
+            &NULL_PROCESS_WAIT,
+            DescriptorTable::standard(),
+            Vec::new(),
+            &requested,
+            Some(crate::spawn::DriverNode::matched(0x63)),
+            tairix_abi::ProcId::from_raw([0x18; 16]),
+            ProcName::from_bytes_truncating(b"driverproc"),
+            SPAWN_PATH.to_vec(),
+            SpawnCredential::system(),
+            false,
+        );
+        let program = EmbeddedProgram {
+            path: SPAWN_PATH,
+            rxe: SPAWN_RXE,
+            caps: &[],
+            args: &[],
+        };
+        let records = table.read().len();
+        assert_eq!(
+            admit_prebuilt_child(&ctx, &program),
+            Err(AdmitError::WindowOverMemory)
+        );
+        assert_eq!(table.read().len(), records, "no record survives");
+        assert!(sink.snapshot().iter().any(|event| {
+            event.id == AuditEvent::DeviceWindowOverMemory.id()
+                && [
+                    ("node", "99"),
+                    ("base", "1090519040"),
+                    ("len", "4096"),
+                    ("comm", "driverproc"),
+                ]
+                .iter()
+                .all(|&(key, value)| event.fields.iter().any(|(k, v)| k == key && v == value))
+        }));
     }
 
     /// A share the spawner no longer holds by the time its child is admitted
@@ -30250,10 +30364,11 @@ mod tests {
     #[test]
     fn a_bounded_console_read_waits_for_another_readers_turn_within_its_bound() {
         let _g = crate::procsignal::running_kill_test_lock();
-        let (answer, _) = read_behind_a_holder(1_000_000_000, |boot, _, _, hold| {
-            boot.advance_clock(1_000_000_000);
-            Some(hold)
-        });
+        let (answer, _) =
+            read_behind_a_holder(tairix_abi::time::NANOS_PER_SEC_U64, |boot, _, _, hold| {
+                boot.advance_clock(tairix_abi::time::NANOS_PER_SEC_U64);
+                Some(hold)
+            });
         assert_eq!(answer, Err(Errno::TimedOut));
     }
 
@@ -30262,11 +30377,12 @@ mod tests {
     #[test]
     fn input_another_reader_leaves_held_reaches_a_bounded_reader() {
         let _g = crate::procsignal::running_kill_test_lock();
-        let (answer, landed) = read_behind_a_holder(1_000_000_000, |_, _, _, mut hold| {
-            hold.room(2).copy_from_slice(b"hi");
-            hold.took(2);
-            None
-        });
+        let (answer, landed) =
+            read_behind_a_holder(tairix_abi::time::NANOS_PER_SEC_U64, |_, _, _, mut hold| {
+                hold.room(2).copy_from_slice(b"hi");
+                hold.took(2);
+                None
+            });
         assert_eq!(answer, Ok(2));
         assert_eq!(&landed[..2], b"hi");
     }
@@ -34438,7 +34554,7 @@ mod tests {
                 mode,
                 LockFlags::empty(),
                 range,
-                tairix_abi::LOCK_WAIT_FOREVER,
+                tairix_abi::NO_TIMEOUT_NS,
             )
         };
         assert_eq!(lock(holder, LockMode::Exclusive), Ok(0));
@@ -34480,7 +34596,7 @@ mod tests {
                 LockMode::Exclusive,
                 LockFlags::empty(),
                 LockRange::new(start, len).expect("range"),
-                tairix_abi::LOCK_WAIT_FOREVER,
+                tairix_abi::NO_TIMEOUT_NS,
             ),
             Ok(0)
         );
@@ -34493,7 +34609,7 @@ mod tests {
                 LockMode::Shared,
                 LockFlags::NONBLOCK,
                 LockRange::new(start, len).expect("range"),
-                tairix_abi::LOCK_WAIT_FOREVER,
+                tairix_abi::NO_TIMEOUT_NS,
             ),
             Err(Errno::WouldBlock)
         );
@@ -34505,7 +34621,7 @@ mod tests {
                 LockMode::Unlock,
                 LockFlags::empty(),
                 LockRange::new(start, len).expect("range"),
-                tairix_abi::LOCK_WAIT_FOREVER,
+                tairix_abi::NO_TIMEOUT_NS,
             ),
             Ok(0)
         );
@@ -34516,7 +34632,7 @@ mod tests {
                 LockMode::Shared,
                 LockFlags::NONBLOCK,
                 LockRange::new(start, len).expect("range"),
-                tairix_abi::LOCK_WAIT_FOREVER,
+                tairix_abi::NO_TIMEOUT_NS,
             ),
             Ok(0)
         );
@@ -34529,7 +34645,7 @@ mod tests {
                 LockMode::Unlock,
                 LockFlags::empty(),
                 LockRange::new(start, len).expect("range"),
-                tairix_abi::LOCK_WAIT_FOREVER,
+                tairix_abi::NO_TIMEOUT_NS,
             ),
             Ok(0)
         );
@@ -34548,7 +34664,7 @@ mod tests {
                 LockMode::Exclusive,
                 LockFlags::empty(),
                 LockRange::new(start, len).expect("range"),
-                tairix_abi::LOCK_WAIT_FOREVER,
+                tairix_abi::NO_TIMEOUT_NS,
             ),
             Ok(0)
         );
@@ -34563,7 +34679,7 @@ mod tests {
                 LockMode::Exclusive,
                 LockFlags::NONBLOCK,
                 LockRange::new(start, len).expect("range"),
-                tairix_abi::LOCK_WAIT_FOREVER,
+                tairix_abi::NO_TIMEOUT_NS,
             ),
             Ok(0)
         );
@@ -34582,7 +34698,7 @@ mod tests {
                 LockMode::Exclusive,
                 LockFlags::NONBLOCK,
                 LockRange::new(start, len).expect("range"),
-                tairix_abi::LOCK_WAIT_FOREVER,
+                tairix_abi::NO_TIMEOUT_NS,
             ),
             Err(Errno::PermissionDenied),
             "an exclusive lock asserts a writer's right, so it needs a \
@@ -34596,7 +34712,7 @@ mod tests {
                 LockMode::Shared,
                 LockFlags::NONBLOCK,
                 LockRange::new(start, len).expect("range"),
-                tairix_abi::LOCK_WAIT_FOREVER,
+                tairix_abi::NO_TIMEOUT_NS,
             ),
             Err(Errno::PermissionDenied),
             "and a shared lock needs read access"
@@ -34608,7 +34724,7 @@ mod tests {
                 LockMode::Shared,
                 LockFlags::NONBLOCK,
                 LockRange::new(start, len).expect("range"),
-                tairix_abi::LOCK_WAIT_FOREVER,
+                tairix_abi::NO_TIMEOUT_NS,
             ),
             Ok(0)
         );
@@ -34626,7 +34742,7 @@ mod tests {
                 LockMode::Shared,
                 LockFlags::NONBLOCK,
                 LockRange::new(start, len).expect("range"),
-                tairix_abi::LOCK_WAIT_FOREVER,
+                tairix_abi::NO_TIMEOUT_NS,
             ),
             Err(Errno::NotFound),
             "an unopened descriptor is refused without naming why"
@@ -34643,7 +34759,7 @@ mod tests {
                     LockMode::Shared,
                     LockFlags::NONBLOCK,
                     LockRange::new(start, len).expect("range"),
-                    tairix_abi::LOCK_WAIT_FOREVER,
+                    tairix_abi::NO_TIMEOUT_NS,
                 ),
                 Err(Errno::NotSupported),
                 "a pipe names no file two participants could agree on"
@@ -34665,7 +34781,7 @@ mod tests {
                 LockMode::Shared,
                 LockFlags::NONBLOCK,
                 LockRange::new(start, len).expect("range"),
-                tairix_abi::LOCK_WAIT_FOREVER,
+                tairix_abi::NO_TIMEOUT_NS,
             )
         };
         let frozen = |grant| {
@@ -34717,7 +34833,7 @@ mod tests {
                 LockMode::Shared,
                 LockFlags::NONBLOCK,
                 LockRange::new(start, len).expect("range"),
-                tairix_abi::LOCK_WAIT_FOREVER,
+                tairix_abi::NO_TIMEOUT_NS,
             )
         };
         let conferred = crate::fs::Authority::Frozen(crate::fs::FrozenAuthority {
@@ -34793,7 +34909,7 @@ mod tests {
                 mode,
                 LockFlags::NONBLOCK,
                 LockRange::new(0, tairix_abi::LOCK_LEN_TO_END).expect("range"),
-                tairix_abi::LOCK_WAIT_FOREVER,
+                tairix_abi::NO_TIMEOUT_NS,
             )
         };
         assert_eq!(lock(LockMode::Exclusive), Ok(0));
@@ -34840,7 +34956,7 @@ mod tests {
                 LockMode::Exclusive,
                 LockFlags::empty(),
                 LockRange::new(16, 32).expect("range"),
-                tairix_abi::LOCK_WAIT_FOREVER,
+                tairix_abi::NO_TIMEOUT_NS,
             ),
             Ok(0)
         );
@@ -38060,7 +38176,7 @@ mod tests {
             arch,
             RwLock::new(CapTable::new()),
             RwLock::new(PortRegistry::new()),
-            RwLock::new(AddressSpaceRegistry::new()),
+            RwLock::new(AddressSpaceRegistry::over_test_memory()),
             unseeded_rng(),
             IrqTable::new(31),
         )
@@ -38349,8 +38465,9 @@ mod tests {
         let rng = unseeded_rng();
         let irq = IrqTable::new(31);
         let ctl = UnsupportedController;
-        let aspaces: &'static RwLock<AddressSpaceRegistry> =
-            crate::forever(Box::new(RwLock::new(AddressSpaceRegistry::new())));
+        let aspaces: &'static RwLock<AddressSpaceRegistry> = crate::forever(Box::new(RwLock::new(
+            AddressSpaceRegistry::over_test_memory(),
+        )));
         let driver = crate::test_boot::claim_task();
         let caps = make_caps_record(driver, &[], sink);
         let ctx = CallerContext {
@@ -39977,7 +40094,7 @@ mod tests {
         let table = RwLock::new(CapTable::new());
         let ipc = RwLock::new(PortRegistry::new());
         let (space, physmap) = send_aspace(MapFlags::READ | MapFlags::WRITE | MapFlags::USER, &[]);
-        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::over_test_memory());
         aspaces
             .write()
             .register(ProcessId(2), space, physmap)
@@ -40088,7 +40205,7 @@ mod tests {
         let sched = make_sched(arch.clone());
         let table = RwLock::new(CapTable::new());
         let ipc = RwLock::new(PortRegistry::new());
-        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::over_test_memory());
         let rng = unseeded_rng();
         let irq = IrqTable::new(31);
         let ctl = UnsupportedController;
@@ -40125,7 +40242,7 @@ mod tests {
         let table = RwLock::new(CapTable::new());
         let ipc = RwLock::new(PortRegistry::new());
         let (space, physmap) = send_aspace(MapFlags::READ | MapFlags::WRITE | MapFlags::USER, &[]);
-        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::over_test_memory());
         aspaces
             .write()
             .register(ProcessId(3), space, physmap)
@@ -43894,7 +44011,7 @@ mod tests {
         let node = emit_child_node();
         let bytes = node.to_le_bytes();
         let (space, physmap) = send_aspace(MapFlags::READ | MapFlags::USER, &bytes);
-        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::over_test_memory());
         let rng = unseeded_rng();
         aspaces
             .write()
@@ -43955,7 +44072,7 @@ mod tests {
         let node = emit_child_node();
         let bytes = node.to_le_bytes();
         let (space, physmap) = send_aspace(MapFlags::READ | MapFlags::USER, &bytes);
-        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::over_test_memory());
         let rng = unseeded_rng();
         aspaces
             .write()
@@ -44007,7 +44124,7 @@ mod tests {
         let node = emit_child_node();
         let bytes = node.to_le_bytes();
         let (space, physmap) = send_aspace(MapFlags::READ | MapFlags::USER, &bytes);
-        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::over_test_memory());
         let rng = unseeded_rng();
         aspaces
             .write()
@@ -44119,7 +44236,7 @@ mod tests {
         let node = emit_child_node();
         let bytes = node.to_le_bytes();
         let (space, physmap) = send_aspace(MapFlags::READ | MapFlags::USER, &bytes);
-        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::over_test_memory());
         let rng = unseeded_rng();
         let covering = tairix_abi::HwResource::mmio(0xFE98_0000, 0x1_0000);
         {
@@ -44576,7 +44693,7 @@ mod tests {
             .expect("resource fits");
         let bytes = child.to_le_bytes();
         let (space, physmap) = send_aspace(MapFlags::READ | MapFlags::USER, &bytes);
-        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::over_test_memory());
         {
             let mut aspaces = aspaces.write();
             aspaces
@@ -44645,7 +44762,7 @@ mod tests {
             .expect("resource fits");
         let bytes = node.to_le_bytes();
         let (space, physmap) = send_aspace(MapFlags::READ | MapFlags::USER, &bytes);
-        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::over_test_memory());
         let rng = unseeded_rng();
         aspaces
             .write()
@@ -46151,7 +46268,7 @@ mod tests {
             .expect("resource fits");
         let bytes = node.to_le_bytes();
         let (space, physmap) = send_aspace(MapFlags::READ | MapFlags::USER, &bytes);
-        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::over_test_memory());
         let rng = unseeded_rng();
         aspaces
             .write()
@@ -46256,7 +46373,7 @@ mod tests {
         let node = emit_child_node();
         let bytes = node.to_le_bytes();
         let (space, physmap) = send_aspace(MapFlags::READ | MapFlags::USER, &bytes);
-        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::over_test_memory());
         let rng = unseeded_rng();
         aspaces
             .write()
@@ -46649,7 +46766,7 @@ mod tests {
             let sched = make_sched(arch.clone());
             let table = RwLock::new(CapTable::new());
             let ipc = RwLock::new(PortRegistry::new());
-            let aspaces = RwLock::new(AddressSpaceRegistry::new());
+            let aspaces = RwLock::new(AddressSpaceRegistry::over_test_memory());
             let rng = unseeded_rng();
             let (space, physmap) = send_aspace(MapFlags::READ | MapFlags::USER, &[]);
             let (bus, child_driver, grandchild_driver, delegate, bystander) = (
@@ -48864,6 +48981,21 @@ mod tests {
         crate::callreg::unregister(EndpointId(id));
     }
 
+    /// A finite call deadline long enough to saturate the clock stays a
+    /// deadline, where the call path's own add once made it read as none.
+    #[test]
+    fn a_saturating_call_deadline_stays_a_deadline() {
+        let deadline_ns = tairix_abi::NO_TIMEOUT_NS - 1;
+        with_await_endpoint(0xCA11_2108, deadline_ns, |h, ctx, ep, post, _| {
+            h.arch.set_monotonic_ns(1_000);
+            let _ticket = post();
+            assert_eq!(
+                ep.next_deadline_for(ctx.caps.process().0),
+                crate::waitq::NO_DEADLINE - 1
+            );
+        });
+    }
+
     /// `call_cancel` withdraws the caller's own outstanding request (a later
     /// reap is `NotFound`); a foreign ticket cancels nothing.
     #[test]
@@ -50469,7 +50601,7 @@ mod tests {
         let sched = make_sched(arch.clone());
         let table = RwLock::new(CapTable::new());
         let ipc = RwLock::new(PortRegistry::new());
-        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::over_test_memory());
         let rng = unseeded_rng();
         let driver = crate::test_boot::claim_task();
         let irq = IrqTable::new(31);
@@ -56626,7 +56758,7 @@ mod tests {
                     (WORKER, Collector::Poster),
                     b"q",
                     16,
-                    CALL_DEADLINE_NONE,
+                    crate::waitq::NO_DEADLINE,
                     tairix_abi::RLIMIT_INFINITY,
                     &NULL_LOG_SINK,
                 )
@@ -64194,9 +64326,8 @@ mod tests {
         let holder =
             open_path(&h, &ctx, "/Storage/vol/db", rw.union(OpenFlags::CREATE)).expect("o");
         let range = LockRange::new(0, tairix_abi::LOCK_LEN_TO_END).expect("range");
-        let lock = |fd, mode, flags| {
-            h.fs_lock(&ctx, fd, mode, flags, range, tairix_abi::LOCK_WAIT_FOREVER)
-        };
+        let lock =
+            |fd, mode, flags| h.fs_lock(&ctx, fd, mode, flags, range, tairix_abi::NO_TIMEOUT_NS);
         assert_eq!(lock(holder, LockMode::Exclusive, LockFlags::empty()), Ok(0));
         fx.svc
             .rename(
@@ -64359,7 +64490,7 @@ mod tests {
         let h = fx.handlers(&sched, &arch, sink);
         let ctx = fx.context();
         let fd = open_watch_dir(&h, &ctx, "/Storage/vol");
-        let set = watched_set(&h, &ctx, fd, 1_000_000_000, 0xD2);
+        let set = watched_set(&h, &ctx, fd, tairix_abi::time::NANOS_PER_SEC_U64, 0xD2);
         fx.create("/Storage/vol/first");
         assert_eq!(h.waitset_wait(&ctx, set, 0, 0x1080), Ok(0));
         fx.create("/Storage/vol/second");

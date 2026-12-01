@@ -5,9 +5,12 @@
 //! `futex_wait` / `futex_wake` over a 32-bit word in the process's own memory —
 //! so an **uncontended** lock is a pair of atomic operations and never enters
 //! the kernel at all, while a thread that must genuinely wait gives the CPU up
-//! and is woken by the release. Nothing here spins, except on the host, whose
-//! trap refuses every futex call: there a contended lock retries at once and a
-//! wait returns as a spurious wake.
+//! and is woken by the release. Nothing here spins where there is a futex to
+//! wait on: on the host it is the host's own (`tairix_abi_trap::futex`), so a
+//! host test's threads park and wake as a program's do. Without one — a
+//! WebAssembly host build, whose threads cannot block, or a test thread whose
+//! trap seam answers the call — a contended lock retries at once and a wait
+//! returns as a spurious wake.
 //!
 //! # No poisoning
 //!
@@ -23,15 +26,13 @@ use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use tairix_abi::time::NO_TIMEOUT_NS;
 use tairix_abi::{Duration64, Errno};
 
-/// `futex_wait`'s "no timeout" spelling.
-const NO_TIMEOUT: u64 = u64::MAX;
-
 /// The longest finite timeout the futex ABI can express: one nanosecond short
-/// of the "no timeout" sentinel, so a caller asking for an absurd span still
-/// gets a *timeout* rather than an indefinite wait.
-const MAX_TIMEOUT_NS: u64 = u64::MAX - 1;
+/// of no timeout, so a caller asking for an absurd span still gets a
+/// *timeout* rather than an indefinite wait.
+const MAX_TIMEOUT_NS: u64 = NO_TIMEOUT_NS - 1;
 
 /// [`Mutex::state`]: free.
 const UNLOCKED: u32 = 0;
@@ -42,7 +43,7 @@ const LOCKED: u32 = 1;
 const CONTENDED: u32 = 2;
 
 /// Relative nanoseconds a `Duration64` names, clamped so it can never be
-/// mistaken for [`NO_TIMEOUT`]. A negative span is already elapsed and is
+/// mistaken for [`NO_TIMEOUT_NS`]. A negative span is already elapsed and is
 /// expressed as zero.
 fn timeout_nanos(timeout: Duration64) -> u64 {
     timeout.saturating_total_nanos().min(MAX_TIMEOUT_NS)
@@ -56,33 +57,15 @@ fn futex_error(ret: i64) -> Option<Errno> {
     (ret < 0).then(|| Errno::from_syscall(ret))
 }
 
-/// Park until the word at `addr` is woken, unless it no longer holds `expected`.
-///
-/// # Safety
-///
-/// `addr` must be the address of a live, naturally aligned [`AtomicU32`] this
-/// process owns.
-unsafe fn wait_on(addr: u64, expected: u32, timeout_ns: u64) -> Option<Errno> {
-    // SAFETY: the caller guarantees `addr` names a live aligned word of this
-    // process; the kernel validates the alignment and resolves the address
-    // against this process's own space before reading it.
-    futex_error(unsafe { crate::futex_wait(addr, expected, timeout_ns) })
+/// Park until `word` is woken, unless it no longer holds `expected`.
+fn wait_on(word: &AtomicU32, expected: u32, timeout_ns: u64) -> Option<Errno> {
+    futex_error(crate::futex_wait(word, expected, timeout_ns))
 }
 
-/// Wake up to `count` threads parked on the word at `addr`.
-///
-/// # Safety
-///
-/// As [`wait_on`].
-unsafe fn wake_on(addr: u64, count: u32) {
-    // SAFETY: as `wait_on`. The kernel dereferences nothing: the wait key is
-    // `(this process, addr)`, so a word with no waiters simply wakes no one.
-    let _ = unsafe { crate::futex_wake(addr, count) };
-}
-
-/// The address of an atomic word, in the form the futex syscalls take.
-fn word_addr(word: &AtomicU32) -> u64 {
-    core::ptr::from_ref(word) as usize as u64
+/// Wake up to `count` threads parked on `word`; a word with no waiters wakes
+/// no one.
+fn wake_on(word: &AtomicU32, count: u32) {
+    let _ = crate::futex_wake(word, count);
 }
 
 /// A mutual-exclusion lock guarding a `T`, whose uncontended acquire and
@@ -175,9 +158,7 @@ impl<T> Mutex<T> {
         // A holder with no recorded waiter must learn there is one now.
         let mut seen = self.state.swap(CONTENDED, Ordering::Acquire);
         while seen != UNLOCKED {
-            // SAFETY: `state` is a live, naturally aligned `AtomicU32` field of
-            // `self`, which outlives this call.
-            let _ = unsafe { wait_on(word_addr(&self.state), CONTENDED, NO_TIMEOUT) };
+            let _ = wait_on(&self.state, CONTENDED, NO_TIMEOUT_NS);
             seen = self.state.swap(CONTENDED, Ordering::Acquire);
         }
     }
@@ -187,8 +168,7 @@ impl<T> Mutex<T> {
         if self.state.swap(UNLOCKED, Ordering::Release) == CONTENDED {
             // Wake exactly one: a `wake_all` here would be a thundering herd
             // where all but one thread immediately re-park.
-            // SAFETY: as `lock_contended`.
-            unsafe { wake_on(word_addr(&self.state), 1) };
+            wake_on(&self.state, 1);
         }
     }
 }
@@ -285,7 +265,7 @@ impl Condvar {
 
     /// Release `guard`, park until notified, then re-acquire and return it.
     pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
-        self.park(guard, NO_TIMEOUT).0
+        self.park(guard, NO_TIMEOUT_NS).0
     }
 
     /// As [`Self::wait`], but give up after `timeout`.
@@ -307,16 +287,13 @@ impl Condvar {
     /// notification cannot leave an older waiter behind newer arrivals.
     pub fn notify_one(&self) {
         self.bump();
-        // SAFETY: `notifications` is a live, naturally aligned `AtomicU32`
-        // field of `self`, which outlives this call.
-        unsafe { wake_on(word_addr(&self.notifications), 1) };
+        wake_on(&self.notifications, 1);
     }
 
     /// Wake every waiting thread.
     pub fn notify_all(&self) {
         self.bump();
-        // SAFETY: as `notify_one`.
-        unsafe { wake_on(word_addr(&self.notifications), u32::MAX) };
+        wake_on(&self.notifications, u32::MAX);
     }
 
     /// Publish a notification. `Release` pairs with the `Acquire` load a waiter
@@ -337,9 +314,7 @@ impl Condvar {
         let observed = self.notifications.load(Ordering::Acquire);
         let mutex = guard.mutex();
         drop(guard);
-        // SAFETY: `notifications` is a live, naturally aligned `AtomicU32`
-        // field of `self`, which outlives this call.
-        let outcome = unsafe { wait_on(word_addr(&self.notifications), observed, timeout_ns) };
+        let outcome = wait_on(&self.notifications, observed, timeout_ns);
         // Only `TimedOut` is a genuine deadline expiry. `WouldBlock` means a
         // notification already landed, and any other refusal is reported to the
         // caller as a plain (spurious) wake — it re-tests its predicate anyway,
@@ -507,7 +482,7 @@ mod tests {
         // timeout, never the "no timeout" sentinel.
         let huge = timeout_nanos(Duration64::from_secs(i64::MAX));
         assert_eq!(huge, MAX_TIMEOUT_NS);
-        assert_ne!(huge, NO_TIMEOUT);
+        assert_ne!(huge, NO_TIMEOUT_NS);
         // A negative span is already elapsed.
         assert_eq!(timeout_nanos(Duration64::from_secs(-1)), 0);
     }
@@ -532,5 +507,40 @@ mod tests {
     fn only_a_real_deadline_expiry_reads_as_timed_out() {
         assert!(WaitTimeoutResult(true).timed_out());
         assert!(!WaitTimeoutResult(false).timed_out());
+    }
+
+    /// A waiting thread stays parked until it is notified, where a host that
+    /// refused every futex call returned it at once.
+    #[test]
+    fn a_wait_parks_until_it_is_notified() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        const WAITING: u32 = 1;
+        const NOTIFIED: u32 = 2;
+        let pair = Arc::new((Mutex::new(0), Condvar::new()));
+        let (said, heard) = mpsc::channel();
+        let waiter = {
+            let pair = Arc::clone(&pair);
+            std::thread::spawn(move || {
+                let (stage, notice) = &*pair;
+                let mut held = stage.lock();
+                *held = WAITING;
+                let _ = said.send(*held);
+                let held = notice.wait(held);
+                let _ = said.send(*held);
+            })
+        };
+        assert_eq!(heard.recv_timeout(Duration::from_secs(60)), Ok(WAITING));
+        assert_eq!(
+            heard.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "still parked"
+        );
+        let (stage, notice) = &*pair;
+        *stage.lock() = NOTIFIED;
+        notice.notify_one();
+        assert_eq!(heard.recv_timeout(Duration::from_secs(60)), Ok(NOTIFIED));
+        waiter.join().expect("the waiter ends");
     }
 }

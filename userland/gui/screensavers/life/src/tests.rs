@@ -8,11 +8,12 @@ use alloc::vec::Vec;
 
 use tairix_abi::driver::display::RefreshRate;
 use tairix_abi::saver_ipc::{Start, SAVER_DAMAGE_RECTS};
+use tairix_abi::time::NANOS_PER_SEC_U64 as SEC;
 use tairix_abi::Errno;
 use tairix_geometry::Point;
 use tairix_raster::Color;
 use tairix_rng::{NonCryptoRng, RandU64};
-use tairix_saver::testing::{self, Screen, SEC};
+use tairix_saver::testing::{self, Screen};
 use tairix_saver::NextFrame;
 
 use super::{

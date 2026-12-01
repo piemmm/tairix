@@ -1,10 +1,10 @@
-//! `extern "C" fn tairix_arch_riscv64_main` — the Rust side of the boot
+//! `unsafe extern "C" fn tairix_arch_riscv64_main` — the Rust side of the boot
 //! trampoline.
 //!
 //! The assembly in `boot.s` finishes by `call`ing this symbol with the
 //! SBI hand-off registers preserved (`a0 = hartid`, `a1 = DTB pointer`;
 //! System V riscv64 calling convention). This function transfers
-//! control to the binary-supplied `extern "C" fn kernel_main(hartid,
+//! control to the binary-supplied `unsafe extern "C" fn kernel_main(hartid,
 //! dtb) -> !`, mirroring the x86_64 port's `tairix_arch_x86_64_main`
 //! seam: each test binary (and the production kernel binary) defines
 //! `kernel_main` exactly once.
@@ -30,17 +30,16 @@ extern "C" {
 ///
 /// # Safety
 ///
-/// Implicitly safe to call from the asm trampoline because `boot.s`'s
-/// SAFETY-INVARIANTs hold (S-mode, paging off, valid `a0`/`a1`, stack
-/// established). Calling from anywhere else is a kernel bug.
+/// Called once, by `boot.s` on the boot hart with its invariants holding
+/// (S-mode, paging off, stack established), with `hartid` and `dtb` as
+/// OpenSBI handed them.
 #[no_mangle]
-pub extern "C" fn tairix_arch_riscv64_main(hartid: u64, dtb: u64) -> ! {
+pub unsafe extern "C" fn tairix_arch_riscv64_main(hartid: u64, dtb: u64) -> ! {
     // SAFETY: the boot hart with a stack established, before any interrupt
     // source is armed — the contract `install_trap_vector` states, which
     // `boot.s` guarantees here.
     unsafe { crate::trap::install_trap_vector() };
-    // SAFETY: `kernel_main` is provided by the linked binary and is
-    // documented `-> !` (see the `extern` block). Forwarding the
-    // verbatim hand-off values once is the entire contract.
+    // SAFETY: the binary's `kernel_main` is called once, here, on the boot
+    // hart with OpenSBI's `a0` and `a1`: the contract it states.
     unsafe { kernel_main(hartid, dtb) }
 }

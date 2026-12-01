@@ -458,9 +458,9 @@ fn fold_wait_deadline_ns_with(
 /// the two, never the larger.
 ///
 /// Every publisher parks on its own wait-set with its own reasons for the
-/// timeout it would otherwise pass — an indefinite wait (`u64::MAX`) when it
-/// has nothing else to time, or a real deadline of its own (a redraw, a
-/// refresh). Folding this in must never *lengthen* that: a suppressed report
+/// timeout it would otherwise pass — an indefinite wait
+/// ([`NO_TIMEOUT_NS`](tairix_abi::NO_TIMEOUT_NS)) when it has nothing else to
+/// time, or a real deadline of its own (a redraw, a refresh). Folding this in must never *lengthen* that: a suppressed report
 /// with nothing pending returns `loop_timeout_ns` unchanged (an indefinite
 /// wait stays indefinite), and a pending report only *tightens* the wait to
 /// whichever of the two is sooner. This is the one place every publisher

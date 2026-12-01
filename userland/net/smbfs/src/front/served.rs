@@ -24,7 +24,7 @@ use tairix_abi::fsserve::{
 };
 use tairix_abi::netattach::OfferId;
 use tairix_abi::netshare_ipc::MountState;
-use tairix_abi::time::{Time64, NANOS_PER_SEC};
+use tairix_abi::time::{Time64, NANOS_PER_SEC_U64};
 use tairix_abi::DriverError;
 
 use tairix_inline::{ArrayString, ArrayVec};
@@ -46,7 +46,7 @@ use crate::wire::{Durability, FileOp, Order, Report, Space, Stat, CHUNK_MAX, IO_
 pub const ALIVE_EVERY_NS: u64 = SERVED_IDLE_NS / 4;
 
 /// How long a listing nothing reads keeps its directory open.
-pub const LISTING_IDLE_NS: u64 = 30 * NANOS_PER_SEC as u64;
+pub const LISTING_IDLE_NS: u64 = 30 * NANOS_PER_SEC_U64;
 
 /// The most listings one volume keeps open at once.
 pub const LISTINGS_MAX: usize = 8;
@@ -298,7 +298,7 @@ pub const DIR_LEASES_MAX: usize = 16;
 
 /// How long a directory lease is kept unused: CIFS's `dir_cache_timeout`
 /// default, so a mount left idle holds nothing open and costs nothing.
-pub const DIR_LEASE_IDLE_NS: u64 = 30 * NANOS_PER_SEC as u64;
+pub const DIR_LEASE_IDLE_NS: u64 = 30 * NANOS_PER_SEC_U64;
 
 /// One mounted share's volume.
 pub(super) struct Volume {

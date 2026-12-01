@@ -15,7 +15,7 @@ use crate::switchuser::{
     ResumeFailure, SeatDeparture, SeatReturn, SessionAuthority, SwitchRefusal, SwitchUser,
     WakeRefusal,
 };
-use tairix_abi::WAITSET_TIMEOUT_NONE;
+use tairix_abi::NO_TIMEOUT_NS;
 
 const WAKE_ENDPOINT: u64 = 0x5345_0000_0000_002a;
 const CONSOLE: u64 = 3;
@@ -234,8 +234,8 @@ fn a_background_session_that_is_leaving_wakes_for_its_grace() {
     assert_eq!(switch.step_aside(&mut authority, &mut screen), Ok(()));
 
     assert_eq!(
-        serve_park_ns(&switch, None, NOW, (1_000, WAITSET_TIMEOUT_NONE)),
-        WAITSET_TIMEOUT_NONE
+        serve_park_ns(&switch, None, NOW, (1_000, NO_TIMEOUT_NS)),
+        NO_TIMEOUT_NS
     );
     assert_eq!(
         serve_park_ns(&switch, None, NOW, (1_000, 2_000)),
@@ -244,7 +244,7 @@ fn a_background_session_that_is_leaving_wakes_for_its_grace() {
     );
     let leaving = Departure::begin(NOW, 0);
     assert_eq!(
-        serve_park_ns(&switch, Some(&leaving), NOW, (1_000, WAITSET_TIMEOUT_NONE)),
+        serve_park_ns(&switch, Some(&leaving), NOW, (1_000, NO_TIMEOUT_NS)),
         tairix_abi::session_ipc::SESSION_CLOSE_GRACE.saturating_total_nanos()
     );
 }
@@ -333,8 +333,8 @@ fn a_background_session_parks_with_no_deadline() {
     assert_eq!(switch.step_aside(&mut authority, &mut screen), Ok(()));
 
     // Background: no timer whatsoever, whatever the loop would have armed.
-    assert_eq!(switch.park_deadline_ns(HELD_BACK_NS), WAITSET_TIMEOUT_NONE);
-    assert_eq!(switch.park_deadline_ns(0), WAITSET_TIMEOUT_NONE);
+    assert_eq!(switch.park_deadline_ns(HELD_BACK_NS), NO_TIMEOUT_NS);
+    assert_eq!(switch.park_deadline_ns(0), NO_TIMEOUT_NS);
 }
 
 #[test]

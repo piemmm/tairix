@@ -43,9 +43,10 @@ pub type FaultHandlerFn = fn(KernelFault) -> !;
 ///
 /// `regs` is the faulting user register frame, or null, for the task's
 /// post-mortem crash record; the callee narrows it and never dereferences
-/// null. Like every trap-path callback it captures no environment.
+/// null. Like every trap-path callback it captures no environment. Unsafe to
+/// call: a non-null `regs` addresses a frame live for the call.
 pub type UserFaultResolveFn =
-    extern "C" fn(address: u64, write: bool, regs: *const UserRegisterFrame) -> bool;
+    unsafe extern "C" fn(address: u64, write: bool, regs: *const UserRegisterFrame) -> bool;
 
 /// The terminator a user-mode exception that can be neither a syscall nor
 /// resolved is charged to — an illegal instruction, an alignment fault, a wild
@@ -55,9 +56,10 @@ pub type UserFaultResolveFn =
 /// it with an exit action, never returning for it. A `false` return means the
 /// exception could not be attributed to a running task, which sends the port
 /// down its fatal path. `fault_pc` is the offending instruction and `regs` the
-/// faulting user register frame, or null.
+/// faulting user register frame, or null. Unsafe to call: a non-null `regs`
+/// addresses a frame live for the call.
 pub type UserFaultTerminateFn =
-    extern "C" fn(fault_pc: u64, regs: *const UserRegisterFrame) -> bool;
+    unsafe extern "C" fn(fault_pc: u64, regs: *const UserRegisterFrame) -> bool;
 
 /// Why a callback slot refused an install.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]

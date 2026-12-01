@@ -58,7 +58,7 @@ mod program {
 
     impl RtPingIo {
         /// Seed the payload generator. The socket itself is opened by
-        /// [`PingIo::connect`](tairix_ping::PingIo::connect), once the target
+        /// [`PingIo::connect`], once the target
         /// has resolved.
         fn open() -> Result<Self, PingError> {
             Ok(Self {

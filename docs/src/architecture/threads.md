@@ -143,7 +143,10 @@ loading and the per-arch variant layouts — is the next layer up.
 ## The futex
 
 `futex_wait(uaddr, expected, timeout_ns)` / `futex_wake(uaddr, count)` (syscalls
-111 and 112) are the one generic blocking primitive userland builds its mutex,
+111 and 112; `lib/rt` takes the word by reference, which makes the calls safe,
+and on the host serves them from `lib/abi-trap`'s own wait table, so a host
+test's threads park as a program's do) are the one generic blocking primitive
+userland builds its mutex,
 condition variable, and thread join over. A userland lock is a word in the
 process's own memory: while it is uncontended, acquiring and releasing it is a
 pair of atomic operations and the kernel never hears about it at all. Only a

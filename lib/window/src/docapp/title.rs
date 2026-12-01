@@ -9,7 +9,7 @@ use alloc::string::String;
 /// simply answering and wants saying. A read that lands sooner shows the
 /// document's own window and nothing before it; a slower one shows that it
 /// is opening.
-pub(super) const OPENING_SHOWN_AFTER_NS: u64 = 1_000_000_000;
+pub(super) const OPENING_SHOWN_AFTER_NS: u64 = tairix_abi::time::NANOS_PER_SEC_U64;
 
 /// The status a window shows while `name` opens, the name as shown.
 pub(super) fn opening(name: &str) -> String {

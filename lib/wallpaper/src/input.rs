@@ -8,7 +8,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 
-use tairix_abi::time::Duration64;
+use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
 
 /// Which physical button acts as the primary one.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -122,7 +122,7 @@ impl RepeatRate {
         match self {
             Self::Off => None,
             Self::PerSecond(rate) => Some(Duration64::from_nanos(
-                1_000_000_000 / u64::from(rate.max(1)),
+                NANOS_PER_SEC_U64 / u64::from(rate.max(1)),
             )),
         }
     }

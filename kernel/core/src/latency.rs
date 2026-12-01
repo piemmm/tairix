@@ -544,18 +544,14 @@ pub fn on_syscall_exit(cpu: u32, task: TaskId, now: impl FnOnce() -> u64) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_boot::{claim_cpu, claimed_cpus};
     use tairix_abi::latency::{DEFAULT_FRAME_BUDGET_NS, MIN_FRAME_BUDGET_NS};
 
     /// The registry and the per-CPU slots are process-global, so each case
-    /// owns its own thread id *and* its own CPU and never observes another
-    /// test thread's watch or publication.
+    /// owns its own thread id, and claims its CPUs, so that it never observes
+    /// another test thread's watch or publication.
     const fn task(n: u64) -> TaskId {
         0x1a7e_0000 + n
-    }
-
-    /// The CPU case `n` runs on, distinct per case for the same reason.
-    const fn cpu(n: u32) -> u32 {
-        n
     }
 
     /// A watch armed on `c` with the default budget, with its span already
@@ -563,6 +559,7 @@ mod tests {
     /// publishes to `c` itself, as it does for a thread arming while it
     /// runs.
     fn armed(c: u32, t: TaskId) -> u64 {
+        assert!(claimed_cpus().contains(&c), "a case's CPU is its own");
         let budget = arm(c, t, DEFAULT_FRAME_BUDGET_NS).expect("armed");
         open_span(c, t, 0);
         budget
@@ -572,7 +569,7 @@ mod tests {
     #[test]
     fn a_watch_the_heap_cannot_hold_is_refused_and_arms_nothing() {
         let t = task(24);
-        let c = cpu(24);
+        let c = claim_cpu();
         crate::test_alloc::refuse_allocations_on_current_thread(true);
         let refused = arm(c, t, DEFAULT_FRAME_BUDGET_NS);
         crate::test_alloc::refuse_allocations_on_current_thread(false);
@@ -589,7 +586,7 @@ mod tests {
     #[test]
     fn arming_answers_the_clamped_budget_and_disarming_answers_zero() {
         let t = task(1);
-        let c = cpu(1);
+        let c = claim_cpu();
         assert_eq!(
             arm(c, t, DEFAULT_FRAME_BUDGET_NS),
             Ok(DEFAULT_FRAME_BUDGET_NS)
@@ -604,7 +601,7 @@ mod tests {
     #[test]
     fn an_unwatched_thread_is_never_reported() {
         let t = task(2);
-        let c = cpu(2);
+        let c = claim_cpu();
         assert!(on_syscall_entry(c, t, 1, || 0).is_none());
         assert!(on_syscall_exit(c, t, || u64::MAX).is_none());
     }
@@ -612,7 +609,7 @@ mod tests {
     #[test]
     fn a_span_within_budget_reports_nothing() {
         let t = task(3);
-        let c = cpu(3);
+        let c = claim_cpu();
         let budget = armed(c, t);
         assert!(on_syscall_entry(c, t, 7, || 1_000).is_none());
         assert!(on_syscall_exit(c, t, || budget - 1).is_none());
@@ -621,7 +618,7 @@ mod tests {
     #[test]
     fn the_syscall_that_crosses_the_budget_is_the_one_reported() {
         let t = task(4);
-        let c = cpu(4);
+        let c = claim_cpu();
         let budget = armed(c, t);
         // Two short calls, then one that carries the span over.
         assert!(on_syscall_entry(c, t, 11, || 0).is_none());
@@ -641,7 +638,7 @@ mod tests {
     #[test]
     fn one_span_produces_one_report_however_many_boundaries_follow() {
         let t = task(5);
-        let c = cpu(5);
+        let c = claim_cpu();
         let budget = armed(c, t);
         assert!(on_syscall_entry(c, t, 21, || 0).is_none());
         assert!(on_syscall_exit(c, t, || budget + 1).is_some());
@@ -653,7 +650,7 @@ mod tests {
     #[test]
     fn a_fresh_span_can_report_again_once_the_rate_floor_has_passed() {
         let t = task(6);
-        let c = cpu(6);
+        let c = claim_cpu();
         let budget = armed(c, t);
         assert!(on_syscall_entry(c, t, 31, || 0).is_none());
         assert!(on_syscall_exit(c, t, || budget).is_some());
@@ -667,7 +664,7 @@ mod tests {
     #[test]
     fn the_rate_floor_suppresses_a_thread_cycling_through_spans() {
         let t = task(7);
-        let c = cpu(7);
+        let c = claim_cpu();
         let budget = armed(c, t);
         assert!(on_syscall_entry(c, t, 41, || 0).is_none());
         assert!(on_syscall_exit(c, t, || budget).is_some());
@@ -681,7 +678,7 @@ mod tests {
     #[test]
     fn an_overrun_spent_in_user_mode_reports_at_the_next_entry_and_blames_no_call() {
         let t = task(8);
-        let c = cpu(8);
+        let c = claim_cpu();
         let budget = armed(c, t);
         // No syscall at all until well past the budget: the span was spent
         // running user code.
@@ -696,7 +693,7 @@ mod tests {
     #[test]
     fn a_closed_span_owes_nothing_however_long_the_wait() {
         let t = task(9);
-        let c = cpu(9);
+        let c = claim_cpu();
         armed(c, t);
         close_span(c, t);
         // The wait itself is what the surface is allowed to spend.
@@ -707,7 +704,7 @@ mod tests {
     #[test]
     fn closing_a_span_discards_the_wait_it_is_entering() {
         let t = task(10);
-        let c = cpu(10);
+        let c = claim_cpu();
         let budget = armed(c, t);
         // The park's own entry is recorded, then dropped by the close, so
         // the fresh span is not charged for the time spent parked.
@@ -724,7 +721,7 @@ mod tests {
     #[test]
     fn a_watch_armed_but_never_opened_reports_nothing() {
         let t = task(11);
-        let c = cpu(11);
+        let c = claim_cpu();
         arm(c, t, DEFAULT_FRAME_BUDGET_NS).expect("armed");
         // The budget takes effect from the first event the surface answers,
         // so bring-up work between arming and the first wait is not a
@@ -736,7 +733,7 @@ mod tests {
     #[test]
     fn re_arming_replaces_the_budget_and_abandons_the_open_span() {
         let t = task(12);
-        let c = cpu(12);
+        let c = claim_cpu();
         armed(c, t);
         assert!(on_syscall_entry(c, t, 81, || 0).is_none());
         let tighter = arm(c, t, MIN_FRAME_BUDGET_NS).expect("re-armed");
@@ -752,7 +749,7 @@ mod tests {
     #[test]
     fn forget_leaves_no_accounting_behind() {
         let t = task(13);
-        let c = cpu(13);
+        let c = claim_cpu();
         armed(c, t);
         forget(c, t);
         assert!(with_watch(c, t, |w| *w).is_none());
@@ -763,7 +760,7 @@ mod tests {
     #[test]
     fn a_report_with_no_published_frame_says_so_rather_than_implying_one() {
         let t = task(14);
-        let c = cpu(14);
+        let c = claim_cpu();
         let budget = armed(c, t);
         // No port has published a frame for this CPU in a host test.
         assert!(on_syscall_entry(c, t, 101, || 0).is_none());
@@ -777,7 +774,7 @@ mod tests {
     #[test]
     fn a_slot_naming_another_thread_is_no_watch_at_all() {
         let t = task(17);
-        let c = cpu(17);
+        let c = claim_cpu();
         let budget = armed(c, t);
         // A second thread is switched in on the same CPU without a watch of
         // its own: the publication is replaced, so the first thread's watch
@@ -798,8 +795,8 @@ mod tests {
     #[test]
     fn a_watch_follows_its_thread_to_another_cpu() {
         let t = task(19);
-        let from = cpu(19);
-        let to = cpu(20);
+        let from = claim_cpu();
+        let to = claim_cpu();
         let budget = armed(from, t);
         assert!(on_syscall_entry(from, t, 141, || 0).is_none());
         // The scheduler moves it: the source slot is cleared and the
@@ -820,7 +817,7 @@ mod tests {
     #[test]
     fn an_unpublished_cpu_reaches_no_watch() {
         let t = task(21);
-        let c = cpu(21);
+        let c = claim_cpu();
         let budget = armed(c, t);
         unpublish(c);
         assert!(on_syscall_entry(c, t, 151, || budget * 4).is_none());
@@ -833,10 +830,10 @@ mod tests {
     #[test]
     fn forgetting_a_sibling_leaves_the_running_thread_watched() {
         let t = task(22);
-        let c = cpu(22);
+        let c = claim_cpu();
         let budget = armed(c, t);
         let sibling = task(23);
-        arm(cpu(23), sibling, DEFAULT_FRAME_BUDGET_NS).expect("armed");
+        arm(claim_cpu(), sibling, DEFAULT_FRAME_BUDGET_NS).expect("armed");
         forget(c, sibling);
         assert!(on_syscall_entry(c, t, 161, || 0).is_none());
         assert!(
@@ -848,7 +845,7 @@ mod tests {
     #[test]
     fn a_published_frame_is_attributed_to_the_blocking_call() {
         let t = task(15);
-        let c = cpu(15);
+        let c = claim_cpu();
         let budget = armed(c, t);
         install(FrameLayout {
             saved_fp_offset: 0,
@@ -867,7 +864,7 @@ mod tests {
     #[test]
     fn a_frame_published_after_the_overrun_names_the_running_code() {
         let t = task(16);
-        let c = cpu(16);
+        let c = claim_cpu();
         let budget = armed(c, t);
         install(FrameLayout {
             saved_fp_offset: 0,
@@ -936,7 +933,7 @@ mod tests {
     /// otherwise one busy frame would name every frame after it.
     #[test]
     fn a_fresh_span_counts_from_nothing() {
-        let (c, t) = (cpu(20), task(20));
+        let (c, t) = (claim_cpu(), task(20));
         armed(c, t);
         on_syscall_entry(c, t, 42, || 1);
         on_syscall_exit(c, t, || 2);

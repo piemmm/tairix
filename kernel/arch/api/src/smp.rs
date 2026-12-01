@@ -49,7 +49,9 @@
 //!   caches off, and gives a [`StartVerdict`] the core waits on before it
 //!   runs: a core whose start was given up on stops.
 //! * **riscv64** issues the SBI HSM `hart_start` firmware call targeting
-//!   the CPU's hart id.
+//!   the CPU's hart id, its slot as the call's opaque value, and settles the
+//!   start on the hart's answer or withdraws it ([`settle_start`]): a hart
+//!   answering late halts.
 //! * **wasm32** asks its JavaScript host to spawn a Web Worker that
 //!   instantiates the same module as a new logical CPU.
 //!
@@ -70,7 +72,72 @@
 
 use core::num::NonZeroU8;
 
+use tairix_sync::once::OnceCell;
+
 use crate::CpuId;
+
+/// The bytes of one secondary CPU's kernel stack: a bound on one stack, not a
+/// capacity, for how many there are is the discovered CPU count.
+pub const SECONDARY_STACK_BYTES: usize = 1 << 16;
+
+/// Per-CPU slots, one per dense CPU id, published once: a port's secondary
+/// stacks, its one-shots.
+pub struct CpuSlots<T: 'static> {
+    slots: OnceCell<&'static [T]>,
+}
+
+/// Why [`CpuSlots::publish`] refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuSlotsError {
+    /// Slots were already published; they are published once per boot.
+    AlreadyPublished,
+    /// The slice covers no CPU.
+    Empty,
+}
+
+impl<T: 'static> CpuSlots<T> {
+    tairix_sync::const_fn! {
+        /// None published yet: every CPU's lookup fails closed.
+        #[must_use]
+        pub fn new() -> Self {
+            Self {
+                slots: OnceCell::new(),
+            }
+        }
+    }
+
+    /// Publish `slots` for dense ids `0..slots.len()`, answering how many
+    /// CPUs they cover.
+    ///
+    /// # Errors
+    ///
+    /// [`CpuSlotsError::Empty`] for an empty slice, and
+    /// [`CpuSlotsError::AlreadyPublished`] once published, the published
+    /// slots untouched.
+    pub fn publish(&self, slots: &'static [T]) -> Result<usize, CpuSlotsError> {
+        if slots.is_empty() {
+            return Err(CpuSlotsError::Empty);
+        }
+        self.slots
+            .set(slots)
+            .map_err(|_| CpuSlotsError::AlreadyPublished)?;
+        Ok(slots.len())
+    }
+
+    /// `cpu`'s slot, or `None` before publication and for a CPU past the
+    /// published ones.
+    #[must_use]
+    pub fn get(&self, cpu: CpuId) -> Option<&'static T> {
+        let slots: &'static [T] = self.slots.get().ok().flatten()?;
+        slots.get(usize::try_from(cpu).ok()?)
+    }
+}
+
+impl<T: 'static> Default for CpuSlots<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Why a [`SecondaryBringup::start_secondary`] request was refused.
 ///
@@ -290,6 +357,11 @@ pub fn settle_start(
         Err(raced) => StartAnswer::from_word(raced, cpu),
     }
 }
+
+/// How long a CPU that starts another waits for its answer, where the starting
+/// CPU has a clock: orders of magnitude above a CPU's microsecond start, short
+/// enough that a dead one does not stall the boot perceptibly.
+pub const START_ANSWER_BUDGET_NS: u64 = 500_000_000;
 
 /// `cpu`'s answer, re-`load`ed until it is one or `out_of_time` says the
 /// wait is over: the bounded spin of a hardware handshake, `None` once it

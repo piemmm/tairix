@@ -18,8 +18,8 @@ use alloc::vec::Vec;
 
 use tairix_abi::{
     Errno, Signal, SignalIntakeOp, WaitFlags, WaitSetOp, WaitSourceKind, WaitStatus,
-    CONSOLE_INHERIT, SPAWN_SELF, SPAWN_UID_INHERIT, SYSTEM_COMMAND_STORE, WAITSET_CHILD_ANY,
-    WAIT_PID_ANY,
+    CONSOLE_INHERIT, NANOS_PER_SEC_U64, SPAWN_SELF, SPAWN_UID_INHERIT, SYSTEM_COMMAND_STORE,
+    WAITSET_CHILD_ANY, WAIT_PID_ANY,
 };
 use tairix_procinfo::{IpcTransport, Namespace, VolumeBytes};
 use tairix_rt::io::{write_stderr_line, StdInfo, Stdout, Write};
@@ -149,12 +149,12 @@ pub fn run(spec: &RunSpec) -> i32 {
 
     let deadline_ns = spec
         .timeout_secs
-        .map(|secs| started_ns.saturating_add(secs.saturating_mul(1_000_000_000)));
+        .map(|secs| started_ns.saturating_add(secs.saturating_mul(NANOS_PER_SEC_U64)));
     drive(&mut machine, intake, deadline_ns, None, started_ns);
 
     cleanup_scratch(spec, &scratch);
 
-    let elapsed_secs = tairix_rt::clock_get().saturating_sub(started_ns) / 1_000_000_000;
+    let elapsed_secs = tairix_rt::clock_get().saturating_sub(started_ns) / NANOS_PER_SEC_U64;
     let code = machine.exit_code();
     if !spec.quiet {
         let tally = machine.tally();

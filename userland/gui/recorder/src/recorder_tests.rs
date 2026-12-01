@@ -19,16 +19,14 @@ use super::{client_of, Exit, Reason, Recorder, EXIT_ENDED, EXIT_FINISHED};
 use crate::sound::PERIOD;
 use crate::testing::{FakeHost, Pipes, Records, STARTED_NS};
 use crate::{RECORDER_ENDED, RECORDER_REFUSED, RECORDER_UNSTARTED};
+use tairix_abi::time::NANOS_PER_MILLI as MS;
+use tairix_abi::time::NANOS_PER_SEC_U64 as SECOND;
 
 /// The handle the session delegated the output under.
 const OUTPUT: u64 = 0x0F11_E000;
 
 /// The handles the session granted the slots under, in slot order.
 const SLOTS: [u64; RECORDER_SLOTS] = [0x5107_0001, 0x5107_0002];
-
-const MS: u64 = 1_000_000;
-
-const SECOND: u64 = 1_000 * MS;
 
 type TestRecorder = Recorder<Pipes, Records, FakeHost>;
 

@@ -6653,7 +6653,7 @@ mod tests {
         );
         // A processor the port could not number is no vCPU index.
         assert_eq!(
-            fault_site("[ERROR] id=4011 fatal kernel fault hart=3 fault_sp=0xffffffc000123000"),
+            fault_site("[ERROR] id=4011 fatal kernel fault apic_id=3 fault_sp=0xffffffc000123000"),
             Some(FaultSite {
                 cpu: None,
                 sp: 0xffff_ffc0_0012_3000

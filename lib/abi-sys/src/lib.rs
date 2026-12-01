@@ -406,7 +406,7 @@ pub extern "C" fn sys_thread_exit() -> ! {
 /// `TAIRIX_E_*` code — `TAIRIX_E_WOULD_BLOCK` when the word already changed
 /// (re-test and retry), `TAIRIX_E_TIMED_OUT` when `timeout_ns` elapses.
 ///
-/// `timeout_ns` is relative; `UINT64_MAX` means "no timeout". This is the one
+/// `timeout_ns` is relative; `TAIRIX_NO_TIMEOUT_NS` means none. This is the one
 /// blocking primitive a userland mutex, condition variable, and thread join are
 /// built over, so an uncontended lock never enters the kernel.
 #[must_use]
@@ -1505,7 +1505,7 @@ pub extern "C" fn sys_latency_watch(budget_ns: u64) -> u64 {
 /// `mode` is a `TAIRIX_LOCK_MODE_*` value, `flags` a `TAIRIX_LOCK_FLAG_*`
 /// bitmap, `(start, len)` the range — `len` of `TAIRIX_LOCK_LEN_TO_END`
 /// runs to the end of the file — and `timeout_ns` the wait bound, with
-/// `TAIRIX_LOCK_WAIT_FOREVER` to wait indefinitely.
+/// `TAIRIX_NO_TIMEOUT_NS` to wait indefinitely.
 ///
 /// The lock belongs to the descriptor's **open file description**, not to
 /// the process: a duplicated or spawn-inherited descriptor shares it, a
@@ -2215,8 +2215,8 @@ pub extern "C" fn sys_hw_tree_read(buf: *mut c_void, len: usize) -> u64 {
 /// (still-being-unlocked) state (`SyscallNumber::USERS_DB_WAIT`) — the blocking companion to `tairix_sys_users_db_read`.
 /// Returns a `TAIRIX_E_*` code.
 ///
-/// `timeout_ns` bounds the wait (`UINT64_MAX` for an effectively unbounded
-/// block). Returns `0` once the database is no longer pending (the caller
+/// `timeout_ns` bounds the wait (`TAIRIX_NO_TIMEOUT_NS` for none). Returns
+/// `0` once the database is no longer pending (the caller
 /// re-reads it with `tairix_sys_users_db_read`), or `TAIRIX_E_TIMED_OUT` if the
 /// deadline elapses first. Gated kernel-side on `TAIRIX_CAP_USERS_READ`, the
 /// same privilege as reading the database; a build with no users-database
@@ -2235,7 +2235,7 @@ pub extern "C" fn sys_users_db_wait(timeout_ns: u64) -> i32 {
 ///
 /// `last_generation` is the generation last observed through
 /// `tairix_sys_hw_tree_read`'s header; `timeout_ns` bounds the wait
-/// (`UINT64_MAX` for an effectively unbounded block). Returns `0` once the
+/// (`TAIRIX_NO_TIMEOUT_NS` for none). Returns `0` once the
 /// tree has changed, `TAIRIX_E_TIMED_OUT` if the deadline elapses first, or
 /// `TAIRIX_E_NOT_IMPLEMENTED` if no hardware-tree store is wired. Gated
 /// kernel-side on `TAIRIX_CAP_SYSINFO_HW`, the same privilege as reading the
@@ -2391,7 +2391,7 @@ pub extern "C" fn sys_call_reply(
 /// correlating ticket to `*ticket_out` (`SyscallNumber::CALL_POST`; the
 /// asynchronous half of `tairix_sys_ipc_call`). `deadline_ns` is the relative
 /// timeout after which `tairix_sys_call_reap` reports a timeout
-/// (`UINT64_MAX` = no deadline). Returns a `TAIRIX_E_*` code (`0` on success).
+/// (`TAIRIX_NO_TIMEOUT_NS` for none). Returns a `TAIRIX_E_*` code (`0` on success).
 ///
 /// The kernel enforces the endpoint's send capability and per-endpoint grant
 /// against the caller (no new authority). The caller reaps the reply with
@@ -3308,7 +3308,7 @@ pub extern "C" fn sys_waitset_ctl(set: u64, op: u32, kind: u32, id: u64, token: 
 /// (`SyscallNumber::WAITSET_WAIT`). Returns a `TAIRIX_E_*` code (`0` on a ready
 /// member, `TAIRIX_E_TIMED_OUT` when `timeout_ns` elapses first).
 ///
-/// `timeout_ns` is a relative timeout, or `UINT64_MAX` for "no timeout". The
+/// `timeout_ns` is a relative timeout, or `TAIRIX_NO_TIMEOUT_NS` for none. The
 /// caller parks off the run queue between readiness checks — woken by an IPC
 /// post to a member endpoint, a member IRQ firing, or the timeout — so an idle
 /// service burns no CPU. Needs no capability.

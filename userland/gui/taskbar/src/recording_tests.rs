@@ -4,6 +4,7 @@
 
 use alloc::vec::Vec;
 
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_geometry::Scale;
 use tairix_input::{InputEvent, PointerButton};
 use tairix_theme::Theme;
@@ -13,7 +14,7 @@ use crate::notifications::StatusKind;
 use crate::sound::SoundState;
 use crate::taskbar::{Taskbar, TaskbarConfig};
 
-const NOW_NS: u64 = 1_000_000_000;
+const NOW_NS: u64 = NANOS_PER_SEC_U64;
 
 fn bar() -> Taskbar {
     let mut bar = Taskbar::new(

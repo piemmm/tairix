@@ -11,8 +11,7 @@ use tairix_audio::{ChannelMatrix, Ratio};
 
 use super::{drift_between, Sound, BATCH_PACKETS, JOIN_AFTER_FRAMES, JOIN_BY_FRAMES, PERIOD};
 use crate::testing::{clock_report, FakeSound};
-
-const MS: u64 = 1_000_000;
+use tairix_abi::time::NANOS_PER_MILLI as MS;
 
 /// The sound `choice` hears over fake streams, and each stream with what it
 /// hears.

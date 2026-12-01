@@ -1,5 +1,5 @@
 use super::*;
-use crate::time::{NANOS_PER_MILLISECOND as MS, NANOS_PER_SECOND};
+use crate::time::{NANOS_PER_MILLI as MS, NANOS_PER_SEC_U64};
 
 /// No sound card.
 const QUIET: SoundConfig = SoundConfig {
@@ -161,12 +161,12 @@ fn refresh_takes_the_bus_once_per_timer_period() {
         b.output(port, value, 0);
     }
     b.take_wait_states(0);
-    b.advance_to(NANOS_PER_SECOND);
-    let refreshes = (Hertz::PIT.ticks_at(NANOS_PER_SECOND) - 1) / 18;
+    b.advance_to(NANOS_PER_SEC_U64);
+    let refreshes = (Hertz::PIT.ticks_at(NANOS_PER_SEC_U64) - 1) / 18;
     assert_eq!(u64::from(b.take_wait_states(0)), refreshes * DMA_CYCLES);
     b.output(0x0A, 0x04, 0);
     b.take_wait_states(0);
-    b.advance_to(2 * NANOS_PER_SECOND);
+    b.advance_to(2 * NANOS_PER_SEC_U64);
     assert_eq!(
         b.take_wait_states(0),
         0,
@@ -579,12 +579,12 @@ fn the_speaker_sounds_timer_2_through_port_61h() {
     d.out(0x42, 0x04);
     let b = d.input(0x61);
     d.out(0x61, b | 0x03);
-    d.after(NANOS_PER_SECOND);
+    d.after(NANOS_PER_SEC_U64);
     let tone = heard(&mut d);
     let rate = crate::sound::testing::cycles(&tone[4_800..]) * 48_000 / (tone.len() - 4_800);
     assert!((995..=1_005).contains(&rate), "{rate} Hz");
     d.out(0x61, b & !0x03);
-    d.after(2 * NANOS_PER_SECOND);
+    d.after(2 * NANOS_PER_SEC_U64);
     let quiet = heard(&mut d);
     assert!(
         quiet[24_000..].iter().all(|x| x.abs() < 1e-3),
@@ -757,7 +757,7 @@ fn the_clock_card_keeps_the_time_the_front_end_sets() {
         second: 0,
     };
     assert!(d.board.set_clock(&now));
-    d.after(61 * NANOS_PER_SECOND);
+    d.after(61 * NANOS_PER_SEC_U64);
     assert_eq!(
         d.board.clock(),
         Some(CivilTime {

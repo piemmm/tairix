@@ -128,13 +128,14 @@ fn reset(a: &mut Asm, model: Model) {
     a.here("reset_settings_done");
     a.stx(abs(var::LAST_BREAK));
     a.jsr("hardware_init");
+    let filled = page2::filled(model);
+    a.ldx(imm(byte(usize::from(0x0300 - filled - 1))));
+    a.lda(imm(0xFF));
+    a.here("reset_filled");
+    a.sta(abs(filled).x());
+    a.dex();
+    a.bpl("reset_filled");
     if model == Model::Electron {
-        a.ldx(imm(byte(usize::from(0x0300 - page2::ELECTRON_FILLED - 1))));
-        a.lda(imm(0xFF));
-        a.here("reset_filled");
-        a.sta(abs(page2::ELECTRON_FILLED).x());
-        a.dex();
-        a.bpl("reset_filled");
         a.lda(imm(0));
         a.sta(abs(page2::ELECTRON.adc_last));
         a.sta(abs(page2::ELECTRON.first_repeat));
@@ -192,6 +193,7 @@ fn banner(a: &mut Asm, model: Model) {
         a.lda(imm(0x08));
         a.jsr("oswrch");
     }
+    a.here("osnewl_twice");
     a.jsr("osnewl");
     a.jmp("osnewl");
 }
@@ -224,8 +226,8 @@ fn clear_memory(a: &mut Asm) {
 }
 
 /// Build the ROM type table: a ROM is one whose copyright pointer finds
-/// "\0(C)"; BASIC is the highest with no service entry. Then the ROMs'
-/// workspace claims.
+/// "\0(C)" and whose image no higher slot holds; BASIC is the highest with no
+/// service entry. Then the ROMs' workspace claims.
 fn rom_scan(a: &mut Asm, model: Model) {
     let p2 = page2::layout(model);
     a.here("rom_scan");
@@ -244,6 +246,8 @@ fn rom_scan(a: &mut Asm, model: Model) {
     a.inx();
     a.cpx(imm(4));
     a.bne("rom_scan_copyright");
+    a.jsr("rom_twin");
+    a.bcc("rom_scan_none");
     a.ldx(zp(os::ROM));
     a.lda(abs(header::TYPE));
     a.sta(abs(p2.rom_types).x());
@@ -273,6 +277,72 @@ fn rom_scan(a: &mut Asm, model: Model) {
         a.here("copyright_signature");
         a.bytes(b"\0(C)");
     });
+}
+
+/// C clear if a higher slot holds the paged ROM's image, which is then not
+/// counted: as MOS 1.20 and Electron OS 1.00 are observed to, two images are
+/// the same where their first &400 bytes and as many more as the higher
+/// slot's number agree, whether or not that slot is counted itself. The
+/// slots are switched at the paging register alone, &F4 keeping this ROM's
+/// number, so each byte costs a few cycles where every reset of an Electron
+/// compares its two copies of BASIC. The paged ROM is kept; X and Y are
+/// lost.
+pub(super) fn emit_twin(a: &mut Asm, model: Model) {
+    use crate::machine::bbc::sheila::ROMSEL;
+    use crate::machine::electron::FREE_ROM;
+    const POINTER: u16 = os::RFS_POINTER;
+    // One of the keyboard's and BASIC's numbers may only be left for another
+    // of 8–15, and any may be left from 12.
+    let page_x = |a: &mut Asm| match model {
+        Model::ModelB => a.stx(abs(ROMSEL)),
+        Model::Electron => {
+            a.lda(imm(FREE_ROM));
+            a.sta(abs(ula::PAGING));
+            a.stx(abs(ula::PAGING));
+        }
+    };
+    let page_back = |a: &mut Asm| match model {
+        Model::ModelB => {
+            a.lda(zp(os::ROM));
+            a.sta(abs(ROMSEL));
+        }
+        Model::Electron => {
+            a.lda(imm(FREE_ROM));
+            a.sta(abs(ula::PAGING));
+            a.lda(zp(os::ROM));
+            a.sta(abs(ula::PAGING));
+        }
+    };
+    a.here("rom_twin");
+    a.ldx(zp(os::ROM));
+    a.ldy(imm(0));
+    a.here("rom_twin_next");
+    a.inx();
+    a.cpx(imm(16));
+    a.bcs(RTS);
+    // Compared from the last byte down, the pointer &400 above the slot.
+    a.stx(zp(POINTER));
+    a.lda(imm(hi(SIDEWAYS_BASE + 0x400)));
+    a.sta(zp(POINTER + 1));
+    a.here("rom_twin_byte");
+    a.lda(zp(POINTER));
+    a.bne("rom_twin_low");
+    a.dec(zp(POINTER + 1));
+    a.here("rom_twin_low");
+    a.dec(zp(POINTER));
+    a.bit(zp(POINTER + 1));
+    a.bpl("rom_twin_found");
+    page_x(a);
+    a.lda(zp(POINTER).ind_y());
+    a.pha();
+    page_back(a);
+    a.pla();
+    a.cmp(zp(POINTER).ind_y());
+    a.beq("rom_twin_byte");
+    a.bne("rom_twin_next");
+    a.here("rom_twin_found");
+    a.clc();
+    a.rts();
 }
 
 /// Offer service call A, with Y its parameter, to each ROM with a service
@@ -376,8 +446,7 @@ fn enter_language(a: &mut Asm, model: Model) {
     a.iny();
     a.bne("enter_title");
     a.here("enter_titled");
-    a.jsr("osnewl");
-    a.jsr("osnewl");
+    a.jsr("osnewl_twice");
     a.ldx(imm(0xFF));
     a.txs();
     // The Electron's OS is not observed against its original, so it keeps

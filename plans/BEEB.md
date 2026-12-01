@@ -543,8 +543,11 @@ its scenario in the corpus:
   and by OSBYTE 142 — so it must enable them itself, as BASIC does.
 - OSBYTE and OSWORD run with interrupts disabled and return with the
   caller's interrupt state; a call that waits (INKEY, *FX19, a full printer
-  or RS423 buffer, SOUND on a full queue) lets interrupts in between its
-  tests, keeping &FC and the call registers &EF–&F1 across them. OSWORD 0
+  or RS423 buffer, SOUND on a full queue) waits for the next interrupt with
+  interrupts enabled, keeping &FC and the call registers &EF–&F1 across it,
+  so an interrupt routine timed to the display is answered within a few
+  cycles wherever the wait stands, as under MOS 1.20; OSRDCH waits only once
+  its buffer is empty. OSWORD 0
   reads its line with interrupts enabled, as MOS 1.20's does, so an EXEC
   file's disc reads lose no clock ticks, and masks them again before it
   leaves its results. An event's routine may use &FC: OSEVEN keeps the
@@ -574,6 +577,14 @@ its scenario in the corpus:
   of scrolling it, as the copy cursor does.
 - A service call a ROM claims returns X 0, and one none claims X &FF, through
   OSBYTE &8F and OSBYTE &8C and &8D's call to the ROMs alike.
+- An image fitted in two slots is counted once, in the higher: two images
+  are the same where their first &400 bytes and as many more as the higher
+  slot's number agree, whether or not that slot is counted itself.
+- A flush empties a buffer where it stands and marks a flushed sound queue
+  &80, SOUND and the bell clearing their queue's; every reset fills page 2
+  from the buffers' flags up with &FF, the four sound queues' flags clear.
+- *FX12,0 sets both auto-repeat settings back, the delay to 50 and the
+  period to 8.
 
 Deliberate divergences: the character set is this ROM's own design,
 `lib/vdu`'s BBC arrangement, so a glyph's pixels differ from MOS 1.20's;
@@ -585,9 +596,8 @@ MOS 1.20, so a program *RUN is entered with S two higher. The 16 KiB image
 has no room for the rest:
 MOS 1.20 writes a silenced channel's attenuation twice more and steps a
 finished release's pitch twice while silent, which nothing hears; the
-workspace MOS 1.20 keeps for rollover and sound (&2CB–&2CE, the sound
-buffers' flags at &2D3–&2D6) and the &FF it leaves at &2EA–&2FF are this
-ROM's own; and, against MOS 1.20's speed with BASIC II driving each, text
+workspace MOS 1.20 keeps for rollover and sound at &2CB–&2CE is this ROM's
+own; and, against MOS 1.20's speed with BASIC II driving each, text
 output, scrolling and triangles are within a few percent, a window's clear
 is a tenth faster and a VDU 5 cell a fifth faster, its unlit pixels costing
 nothing, but a whole-screen clear takes 1.7 times as long, a horizontal
@@ -648,12 +658,12 @@ where the Guide says otherwise:
   in a range each tick and at each pass while OSRDCH waits. With the
   external sound flag (OSBYTE &DB) set, BEL and a flush are service calls
   &16 and &17 instead.
-- A flush empties a buffer where it stands and marks a flushed sound queue
-  &80, SOUND and the bell clearing their queue's. Every reset fills page 2
-  from the buffers' flags up with &FF but for `&2F4`, the `&FE07` field the
-  OS last set (a mode's bits, or the motor and counter's use as a cassette
-  read or a block's writing starts), and the last ADC channel; it clears
-  the first repeat's count, and starts with no printer chosen.
+- Every reset's fill of page 2 leaves `&2F4`, the `&FE07` field the OS last
+  set (a mode's bits, or the motor and counter's use as a cassette read or a
+  block's writing starts), and the last ADC channel; it clears the first
+  repeat's count, and starts with no printer chosen. Each pass of OSRDCH's
+  wait lets in any interrupt waiting rather than waiting for one, as each
+  draws noise.
 - RS423, the printer and the ADC are the expansions': a byte for one is a
   service call (&13, &14), and an unclaimed RS423 byte is purged.
 - It announces itself as `OpenMOS Electron`.

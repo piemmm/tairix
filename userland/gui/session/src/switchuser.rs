@@ -44,7 +44,7 @@
 
 use tairix_abi::driver::display::{DisplayMode, OutputMode};
 use tairix_abi::session_ipc::{SessionVerdict, SessionWake};
-use tairix_abi::{CapabilityId, Errno, Origin, WAITSET_TIMEOUT_NONE};
+use tairix_abi::{CapabilityId, Errno, Origin, NO_TIMEOUT_NS};
 
 /// `park_ns` shortened to `due`, or left exactly as it is when nothing is
 /// due.
@@ -317,7 +317,7 @@ impl SwitchUser {
     #[must_use]
     pub const fn park_deadline_ns(&self, foreground_ns: u64) -> u64 {
         if self.background {
-            WAITSET_TIMEOUT_NONE
+            NO_TIMEOUT_NS
         } else {
             foreground_ns
         }

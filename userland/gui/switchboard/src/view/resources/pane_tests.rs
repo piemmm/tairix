@@ -7,6 +7,7 @@
 use alloc::vec::Vec;
 
 use tairix_abi::sysinfo::CpuCoreClass;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_colour::Rgba;
 use tairix_controls::PressureKind;
 use tairix_geometry::{Rect, Scale};
@@ -408,7 +409,7 @@ fn hero_tile(items: &[super::PaneItem]) -> &tairix_controls::MetricTile {
 fn a_traces_axis_row_states_its_own_span_and_that_its_edge_is_now() {
     let label = super::trace_window_label();
     let seconds = tairix_controls::MAX_CHART_SAMPLES as u64
-        * (crate::schedule::SAMPLE_PERIOD_NS / 1_000_000_000);
+        * (crate::schedule::SAMPLE_PERIOD_NS / NANOS_PER_SEC_U64);
     assert_eq!(label, alloc::format!("-{seconds} s"));
     assert!(
         seconds > 60,

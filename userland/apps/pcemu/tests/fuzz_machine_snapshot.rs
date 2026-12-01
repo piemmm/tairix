@@ -18,7 +18,7 @@ use tairix_fuzzseed::Prng;
 use tairix_pcemu::bios;
 use tairix_pcemu::dos::setup::{default_disk, DefaultDisk};
 use tairix_pcemu::machine::{Machine, Template};
-use tairix_pcemu::time::{Nanos, NANOS_PER_MILLISECOND as MS, NANOS_PER_SECOND};
+use tairix_pcemu::time::{Nanos, NANOS_PER_MILLI as MS, NANOS_PER_SEC_U64};
 
 /// Snapshots changed and restored by a plain `cargo test`, per template.
 const SMOKE_ITERATIONS: u64 = 24;
@@ -92,7 +92,7 @@ fn a_changed_snapshot_is_refused_or_restores_a_machine_that_runs() {
                 .fixed
                 .map(|adapter| default_disk(adapter.recording, 0x2026_1111).unwrap());
             let mut m = machine(template, disk.as_ref());
-            bios::run_until(&mut m, 3 * NANOS_PER_SECOND);
+            bios::run_until(&mut m, 3 * NANOS_PER_SEC_U64);
             let snapshot = m.snapshot(FINGERPRINT).unwrap();
             (template, disk, snapshot)
         })

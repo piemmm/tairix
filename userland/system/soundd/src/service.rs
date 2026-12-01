@@ -41,6 +41,7 @@ use tairix_abi::sound_cue::{
     encode_cue_reply, names_policy, Answer, CueAuthority as Class, CueOutcome, CueRequest, Silence,
     SoundEvent, CUE_REPLY_LEN,
 };
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::Errno;
 use tairix_appconf::{Document, Registry, MAX_DOCUMENT_LEN};
 use tairix_log::{log, Event, Field, FieldValue, Level, Sink};
@@ -68,7 +69,7 @@ const MAX_REFUSED: usize = 16;
 // posts with, so only an authority that stopped answering meets it.
 const _: () = assert!(
     MAX_CONCURRENT_CUES as u64 * DECODE_BUDGET_NS
-        + MAX_CUE_SECONDS as u64 * 1_000_000_000
+        + MAX_CUE_SECONDS as u64 * NANOS_PER_SEC_U64
         + DRAIN_SLACK_NS
         < CUE_ANSWER_DEADLINE_NS
 );

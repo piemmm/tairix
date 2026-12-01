@@ -12,6 +12,7 @@ mod kernel {
     use tairix_arch_aarch64::context_hal::ContextSwitchHal;
     use tairix_arch_aarch64::timer_hal::TimerHal;
     use tairix_arch_aarch64::{preempt, Aarch64Arch, Aarch64ArchStorage};
+    use tairix_arch_api::wakeup::OneShot;
     use tairix_arch_api::{CpuId, BOOT_CPU};
     use tairix_itest_gic::Refusal;
     use tairix_itest_port_kernel::Boot;
@@ -46,15 +47,16 @@ mod kernel {
         }
 
         unsafe fn enable(interval: u64) -> Result<(), Step> {
-            static PREEMPT: preempt::PreemptStorage<{ CPUS as usize }> =
-                preempt::PreemptStorage::new();
+            static PREEMPT: [OneShot; CPUS as usize] = [const { OneShot::new() }; CPUS as usize];
 
-            PREEMPT.register().map_err(|_| Step::Storage)?;
+            preempt::ONE_SHOTS
+                .register(&PREEMPT)
+                .map_err(|_| Step::Storage)?;
             // SAFETY: the caller's contract; the vectors and the GIC came up
             // with the board.
             unsafe {
                 preempt::enable_ipi();
-                preempt::init_local_preempt(BOOT_CPU, interval);
+                preempt::init_local_preempt(BOOT_CPU, interval).map_err(|_| Step::Storage)?;
             }
             Ok(())
         }

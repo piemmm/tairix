@@ -280,9 +280,17 @@ fn the_secure_attention_key_answers_on_the_band_and_takes_the_keyboard_to_the_pa
     );
     let at = bounds(&sheet);
     let mut owed = damage::sink();
-    sheet.advance(1_000_000_000, at, SCALE, &theme(), &mut owed);
+    sheet.advance(
+        tairix_abi::time::NANOS_PER_SEC_U64,
+        at,
+        SCALE,
+        &theme(),
+        &mut owed,
+    );
     assert!(
-        sheet.next_frame_in(1_000_000_000, RATE).is_none(),
+        sheet
+            .next_frame_in(tairix_abi::time::NANOS_PER_SEC_U64, RATE)
+            .is_none(),
         "and settles"
     );
 }

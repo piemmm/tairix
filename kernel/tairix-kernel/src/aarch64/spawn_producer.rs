@@ -159,11 +159,11 @@ pub static SPAWN_TABLE_PHYSMAP: ConfiguredPhysMap = ConfiguredPhysMap;
 /// **scales with discovered RAM and grows on demand**: each child draws
 /// only the handful of stage-1 tables it needs, and the system spawns
 /// processes until physical RAM is genuinely exhausted, when
-/// [`FrameTableSource::alloc_table`] returns `None` and the build fails
+/// its table allocation returns `None` and the build fails
 /// closed with [`Errno::NoSpace`] (deterministic
 /// OOM, never a panic). The frames live exactly as long as the child: its
 /// retained live space returns every table frame through
-/// [`FrameTableSource::free_table`] when the task exits and the space is
+/// [`FrameTableSource`] when the task exits and the space is
 /// dropped at reap (`plans/APPS.md` I2), so spawn/exit cycles hold the
 /// allocator steady.
 ///

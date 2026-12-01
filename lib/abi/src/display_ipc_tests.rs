@@ -502,7 +502,7 @@ fn a_rate_s_frame_is_its_period() {
     );
     assert_eq!(
         RefreshRate::from_mhz(RefreshRate::MIN_MHZ).map(RefreshRate::frame_ns),
-        Some(1_000_000_000)
+        Some(crate::time::NANOS_PER_SEC_U64)
     );
     assert_eq!(
         RefreshRate::from_mhz(RefreshRate::MAX_MHZ).map(RefreshRate::frame_ns),

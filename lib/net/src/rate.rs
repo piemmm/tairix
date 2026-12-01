@@ -27,7 +27,7 @@
 //! they are a measurement fidelity choice, not a per-device capacity that a
 //! larger machine outgrows, so they are deliberately constant.
 
-use tairix_abi::time::{Duration64, NANOS_PER_SEC};
+use tairix_abi::time::{Duration64, NANOS_PER_SEC, NANOS_PER_SEC_U64};
 use tairix_inline::ArrayVec;
 
 use crate::timeutil::nanos;
@@ -270,7 +270,7 @@ pub struct TokenBucket {
 }
 
 /// One scaled token: the cost of one event.
-const TOKEN: u64 = NANOS_PER_SEC as u64;
+const TOKEN: u64 = NANOS_PER_SEC_U64;
 
 /// A bucket's state, so another holder can spend exactly as it would.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
