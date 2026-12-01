@@ -20,7 +20,7 @@
 //! freestanding Stage-2 QEMU test bins.
 
 use tairix_abi::{PortIo, PortIo8, PortValue, PortWidth};
-use tairix_arch_api::PlatformEntropy;
+use tairix_arch_api::{CounterRate, PlatformEntropy};
 use tairix_arch_x86_64::apic_timer::{Calibration, Rdtsc, TscReader};
 use tairix_arch_x86_64::context_hal::ContextSwitchHal;
 use tairix_arch_x86_64::entropy::PlatformRng as X86PlatformEntropy;
@@ -78,9 +78,7 @@ pub extern "C" fn production_external_irq_dispatch(vector: u8) {
     if crate::x86_64::com1_rx::com1_console_gsi() == Some(gsi) {
         crate::x86_64::com1_rx::drain_com1_into_console();
         // The drain may have made a parked reader runnable.
-        tairix_kernel_core::note_preempt_tick(
-            tairix_arch_x86_64::preempt::current_cpu_id_from_lapic(),
-        );
+        tairix_kernel_core::note_preempt_tick(tairix_arch_x86_64::percpu::current_cpu());
         return;
     }
     let Ok(Some(table)) = IRQ_TABLE_SLOT.get() else {
@@ -112,7 +110,7 @@ pub extern "C" fn production_external_irq_dispatch(vector: u8) {
     // store), safe from interrupt context; the arch-side external-IRQ
     // dispatch drives the (latch-gated) ring-3 preempt point after EOI.
     #[cfg(all(freestanding, kernel_isa = "x86_64"))]
-    tairix_kernel_core::note_preempt_tick(tairix_arch_x86_64::preempt::current_cpu_id_from_lapic());
+    tairix_kernel_core::note_preempt_tick(tairix_arch_x86_64::percpu::current_cpu());
 }
 
 /// Read the [`IrqTable`] published into `IRQ_TABLE_SLOT` by
@@ -162,12 +160,10 @@ pub fn published_irq_controller() -> Option<&'static (dyn IrqController + Send +
 /// `SchedulerArch` super-trait still delegates verbatim to
 /// `X86_64Arch`. `KernelArch::monotonic_ns` reads RDTSC through the
 /// arch crate's [`Rdtsc`] reader and converts the tick count into
-/// nanoseconds via [`Calibration::tsc_ticks_to_ns`] — the same TSC
-/// frequency the boot path measured against the PIT
-/// (no parallel measurement, no interface creep).
+/// nanoseconds at the TSC frequency the boot path measured against the PIT.
 pub struct BinArch {
     arch: X86_64Arch,
-    calibration: Calibration,
+    tsc: CounterRate,
     irq_routing: IrqRouting,
 }
 
@@ -175,7 +171,7 @@ impl core::fmt::Debug for BinArch {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("BinArch")
             .field("arch", &self.arch)
-            .field("calibration", &self.calibration)
+            .field("tsc", &self.tsc)
             .field("irq_routing", &self.irq_routing)
             .finish()
     }
@@ -215,7 +211,7 @@ impl BinArch {
         let _ = IRQ_CONTROLLER_SLOT.set(irq_routing.controller);
         Self {
             arch,
-            calibration,
+            tsc: CounterRate::new(calibration.tsc_per_second),
             irq_routing,
         }
     }
@@ -224,12 +220,6 @@ impl BinArch {
     #[must_use]
     pub const fn arch(&self) -> &X86_64Arch {
         &self.arch
-    }
-
-    /// Boot-time calibration captured during `kernel_main`.
-    #[must_use]
-    pub const fn calibration(&self) -> Calibration {
-        self.calibration
     }
 }
 
@@ -479,25 +469,17 @@ impl KernelArch for BinArch {
     }
 
     fn monotonic_ns(&self, _cpu: CpuId) -> u64 {
-        // Read RDTSC through the same arch-crate reader the calibration
-        // path used so the tick source and the conversion factor share
-        // the same time base. The `cpu` argument is currently unused on
-        // x86_64 — the production target assumes the invariant-TSC
-        // contract QEMU and modern Intel/AMD parts provide. A future
-        // arch port that needs per-CPU offset compensation would feed
-        // it into a `cpu_to_tsc_offset` table read here; nothing in the
-        // current SMP bring-up populates such a table, so reading it
-        // would be a stub and is omitted.
+        // The reader calibration measured with, so the ticks and their rate
+        // share a time base; the TSC is invariant, so no CPU differs.
         let mut rdtsc = Rdtsc;
-        let ticks = rdtsc.read();
-        self.calibration.tsc_ticks_to_ns(ticks)
+        self.tsc.ticks_to_ns(rdtsc.read())
     }
 
     fn ticks_to_ns(&self, ticks: u64) -> u64 {
         // `ticks_now` is raw RDTSC, so the identity default would
         // misreport CPU time; convert through the same boot-time TSC
         // calibration `monotonic_ns` uses.
-        self.calibration.tsc_ticks_to_ns(ticks)
+        self.tsc.ticks_to_ns(ticks)
     }
 
     fn cross_cpu_tlb_shootdown(
@@ -748,7 +730,7 @@ mod tests {
     #[test]
     fn monotonic_ns_is_non_decreasing_on_host() {
         // On the host build path, `BinArch::monotonic_ns` reads RDTSC
-        // (via `Rdtsc`) and converts through `Calibration::tsc_ticks_to_ns`.
+        // (via `Rdtsc`) and converts at the calibrated TSC rate.
         // RDTSC is monotonically non-decreasing on every x86_64 CPU
         // TAIRiX is built on, including the CI host, so two
         // consecutive reads must satisfy `a <= b` (no flaky tests; we assert a non-strict ordering because
@@ -762,11 +744,24 @@ mod tests {
         assert!(c >= b, "expected c >= b, got b={b} c={c}");
     }
 
+    /// A TSC span converts at the calibrated rate, rounded down.
     #[test]
-    fn calibration_is_round_tripped_through_constructor() {
-        let cal = test_calibration();
-        let arch = BinArch::new(arch_with_boot_cpu(0, 0xA0), cal, IrqRouting::unsupported());
-        assert_eq!(arch.calibration(), cal);
+    fn tsc_spans_convert_at_the_calibrated_rate() {
+        let calibration = Calibration {
+            tsc_per_second: 3_000_000_000,
+            ..test_calibration()
+        };
+        let arch = BinArch::new(
+            arch_with_boot_cpu(0, 0xA0),
+            calibration,
+            IrqRouting::unsupported(),
+        );
+        assert_eq!(
+            arch.ticks_to_ns(3_000_000_000),
+            tairix_abi::time::NANOS_PER_SEC_U64
+        );
+        assert_eq!(arch.ticks_to_ns(3), 1);
+        assert_eq!(arch.ticks_to_ns(2), 0);
     }
 
     /// Stage 4.D Item 2-tail.2 — [`BinArch::irq_routing`] returns the

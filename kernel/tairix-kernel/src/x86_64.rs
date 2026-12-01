@@ -38,17 +38,11 @@ pub mod spawn_producer;
 
 /// First non-addressable user virtual address on this port.
 ///
-/// The x86_64 port runs 4-level paging: a 48-bit virtual address space
-/// whose canonical *lower* (user) half is `[0, 2^47)` — the same
-/// `0x0000_8000_0000_0000` boundary the syscall-entry canonicality check
-/// guards. `2^47` is therefore the first address a user mapping can never
-/// reach, and the ceiling the dynamic heap and file-mapping windows
-/// (`crate::user_windows::user_windows`) size themselves below so they can
-/// never run past addressable user space. Genuinely target-specific — the
-/// paging mode dictates it — so it lives beside the port, not in the
-/// architecture-neutral layout module.
+/// The port's own: 4-level paging and `sysretq` dictate it. The dynamic heap
+/// and file-mapping windows (`crate::user_windows::user_windows`) size
+/// themselves below it.
 #[cfg(freestanding)]
-pub const USER_VA_TOP: u64 = 1 << 47;
+pub use tairix_arch_x86_64::syscall_entry::USER_VA_TOP;
 
 /// The user region and the kernel's direct physical map must share no
 /// PML4 slot, and the map must reach past the user image bias.

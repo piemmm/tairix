@@ -709,6 +709,7 @@ where
         dynamic.file_pages,
         VirtAddr::new(dynamic.code_base),
         dynamic.code_pages,
+        VirtAddr::new(dynamic.user_va_top),
     )
     .ok()?;
     // Dropped on a refusal, the live space returns the image's frames.

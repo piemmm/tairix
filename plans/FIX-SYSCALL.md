@@ -110,9 +110,9 @@ save + frame-resident return state (aarch64 `ELR/SPSR/SP_EL0`, riscv64
 - `kernel/arch/x86_64/src/syscall_entry.rs`: `sti` / `cli` around the
   `call {dispatch}` in `syscall_entry_stub` (entry still clears
   `IF`/`IOPL`/`AC`/… via `IA32_FMASK`; only `IF` is re-enabled, in kernel
-  context after `swapgs`+pivot). The ISRs identify the CPU via the LAPIC,
-  not GS, and gate preemption on the saved ring-3 `CS`, so a body-taken
-  IRQ runs at ring 0 with kernel GS and never reschedules.
+  context after `swapgs`+pivot). Ring 0 runs on the CPU's own GS block
+  throughout, so a body-taken IRQ needs no swap of its own, and the ISRs
+  gate preemption on the saved ring-3 `CS`, so it never reschedules.
 - `kernel/arch/wasm32`: no-op (no hardware interrupts) — documented in
   `syscall_entry.rs`.
 

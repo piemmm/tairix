@@ -24,7 +24,8 @@ use std::vec::Vec;
 
 use crate::fpu::{FP_FRAME_BYTES, FP_FRAME_MXCSR};
 use crate::interrupts::{
-    SavedRegs, ISR_FRAME_CS, ISR_FRAME_TOP, WORD_ISR_FRAME_CS, WORD_ISR_FRAME_TOP,
+    SavedRegs, ENTRY_CS, ISR_FRAME_CS, ISR_FRAME_TOP, WORD_ENTRY_CS, WORD_ISR_FRAME_CS,
+    WORD_ISR_FRAME_TOP,
 };
 use crate::sidechannel::sidechannel_tests::{assembly_line, instructions, ASM_SOURCES};
 use crate::syscall_entry::SYSCALL_ABOVE_FP_FRAME;
@@ -66,7 +67,7 @@ fn only_definition(needle: &str) -> (&'static str, usize) {
 }
 
 /// The instructions of the template macro `name`, from its definition.
-fn macro_instructions(name: &str) -> Vec<String> {
+pub(crate) fn macro_instructions(name: &str) -> Vec<String> {
     let header = format!("macro_rules! {name} {{");
     let (source, at) = only_definition(&header);
     source[at..]
@@ -105,7 +106,7 @@ const FP_MXCSR: Bound = (
     "const crate::fpu::FP_FRAME_MXCSR",
     FP_FRAME_MXCSR,
 );
-const ISR_FRAME: [Bound; 2] = [
+const ISR_FRAME: [Bound; 3] = [
     (
         "frame_cs",
         "const crate::interrupts::ISR_FRAME_CS",
@@ -116,8 +117,9 @@ const ISR_FRAME: [Bound; 2] = [
         "const crate::interrupts::ISR_FRAME_TOP",
         ISR_FRAME_TOP,
     ),
+    ("entry_cs", "const crate::interrupts::ENTRY_CS", ENTRY_CS),
 ];
-const WORD_ISR_FRAME: [Bound; 2] = [
+const WORD_ISR_FRAME: [Bound; 3] = [
     (
         "frame_cs",
         "const crate::interrupts::WORD_ISR_FRAME_CS",
@@ -128,6 +130,11 @@ const WORD_ISR_FRAME: [Bound; 2] = [
         "const crate::interrupts::WORD_ISR_FRAME_TOP",
         WORD_ISR_FRAME_TOP,
     ),
+    (
+        "entry_cs",
+        "const crate::interrupts::WORD_ENTRY_CS",
+        WORD_ENTRY_CS,
+    ),
 ];
 const VECTOR: Bound = (
     "vector",
@@ -136,8 +143,8 @@ const VECTOR: Bound = (
 );
 
 /// The constants every returning stub binds, for its frame.
-fn frame_consts(frame: [Bound; 2]) -> Vec<Bound> {
-    std::vec![FP_FRAME, FP_MXCSR, frame[0], frame[1]]
+fn frame_consts(frame: [Bound; 3]) -> Vec<Bound> {
+    std::vec![FP_FRAME, FP_MXCSR, frame[0], frame[1], frame[2]]
 }
 
 /// Whether `anchor` names an assembly definition: a label, or the macro a
@@ -262,8 +269,9 @@ struct Trace {
     kernel_mxcsr_at: Option<usize>,
     xstate_load_at: Option<usize>,
     first_restore_at: Option<usize>,
-    /// Slots read by `testb`/`cmpb`/`leaq` on the way out.
-    cs_read: Option<i64>,
+    /// Slots read by `testb` on the way in and out, in order, and by
+    /// `cmpb`/`leaq` on the way out.
+    cs_reads: Vec<Option<i64>>,
     pending_read: Option<i64>,
     area_lea: Option<i64>,
     /// `%rsp` at the `iretq`.
@@ -311,8 +319,8 @@ fn simulate(instructions: &[String], entry: Option<i64>) -> Trace {
                 rsp = None;
                 aligned = Some(0);
             }
-            // `%gs:0` is `RSP0`, the frame top of the entry about to be built.
-            ["movq", "%gs:0,", "%rsp"] => {
+            // `RSP0` is the frame top of the entry about to be built.
+            ["movq", "%gs:{rsp0},", "%rsp"] => {
                 rsp = Some(0);
                 aligned = Some(0);
             }
@@ -347,7 +355,9 @@ fn simulate(instructions: &[String], entry: Option<i64>) -> Trace {
                 trace.first_restore_at.get_or_insert(index);
                 trace.mxcsr_restored = at(rsp_offset(operand).expect("a slot"));
             }
-            ["testb", "$3,", operand] => trace.cs_read = at(rsp_offset(operand).expect("a slot")),
+            ["testb", "$3,", operand] => trace
+                .cs_reads
+                .push(at(rsp_offset(operand).expect("a slot"))),
             ["cmpb", "$0,", operand] => {
                 trace.pending_read = at(rsp_offset(operand).expect("a slot"));
             }
@@ -400,7 +410,11 @@ fn assert_returning(name: &str, trace: &Trace, reads_cs: bool) {
     );
     assert_eq!(trace.area_lea, Some(0), "{name}: the area is the frame top");
     if reads_cs {
-        assert_eq!(trace.cs_read, Some(-CS_BELOW_TOP), "{name}: the saved CS");
+        assert_eq!(
+            trace.cs_reads,
+            [Some(-CS_BELOW_TOP); 3],
+            "{name}: the saved CS, at the GS swap, the extended-state load and the return"
+        );
         assert_eq!(
             trace.iret_at,
             Some(-CPU_FRAME),
@@ -573,7 +587,7 @@ pub(crate) fn reached_by(reached: Reached) -> impl Iterator<Item = &'static str>
 }
 
 /// The label `line` defines, if it is one: the text before its first `:`,
-/// non-empty and holding no space, so `movq %gs:0, %rsp` defines none.
+/// non-empty and holding no space, so `movq %gs:{rsp0}, %rsp` defines none.
 fn label(line: &str) -> Option<&str> {
     let (name, rest) = line.split_once(':')?;
     (!name.is_empty() && !name.contains(char::is_whitespace) && rest.trim().is_empty())
@@ -845,12 +859,13 @@ const SHARED_OPERANDS: &[(&str, &str)] = &[
     ("in_force", "sym crate::protection::IN_FORCE"),
     ("kernel_mxcsr", "sym crate::fpu::KERNEL_MXCSR"),
     ("verw_sel", "sym crate::sidechannel::VERW_SELECTOR"),
+    ("gs_base", "const crate::percpu::IA32_GS_BASE"),
     (FP_FRAME.0, FP_FRAME.1),
     (FP_MXCSR.0, FP_MXCSR.1),
 ];
 
 /// The template macros the port's sources define, by name.
-fn template_macros() -> Vec<&'static str> {
+pub(crate) fn template_macros() -> Vec<&'static str> {
     ASM_SOURCES
         .iter()
         .filter(|(name, _)| !is_assembly(name))

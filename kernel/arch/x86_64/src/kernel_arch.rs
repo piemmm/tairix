@@ -164,15 +164,6 @@ pub struct X86_64Arch {
     /// the handle imposes no compile-time CPU ceiling. Populated once at construction; never mutated thereafter.
     cpu_to_lapic: &'static [AtomicU32],
 
-    /// Reverse mapping: the CPU each LAPIC ID names, built once at
-    /// construction from the forward one.
-    // Only bare metal has a local APIC to read the running CPU's id from.
-    #[cfg_attr(
-        not(any(test, all(target_arch = "x86_64", target_os = "none"))),
-        allow(dead_code)
-    )]
-    apic_map: ApicMap<'static>,
-
     /// Dense `CpuId` of the boot processor.
     boot_cpu_id: CpuId,
 
@@ -305,14 +296,17 @@ impl X86_64Arch {
                 dst.store(*lapic, Ordering::Relaxed);
             }
         }
+        // The map is built everywhere for its refusals, and published only
+        // where a fatal report can read it.
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         {
             crate::cpumap::publish(apic_map);
             crate::tlb_shootdown::install(&storage.shootdown, &storage.cpu_to_lapic);
         }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        let _ = apic_map;
         let this = Self {
             cpu_to_lapic: &storage.cpu_to_lapic,
-            apic_map,
             boot_cpu_id,
             boot_cpu_lapic_id,
             host_tick_counter: AtomicU64::new(0),
@@ -404,13 +398,9 @@ impl X86_64Arch {
 
 impl SchedulerArch for X86_64Arch {
     fn current_cpu(&self) -> CpuId {
-        // Every CPU the handle starts is in its map, so only the boot CPU
-        // before the handle existed could read as unmapped.
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         {
-            self.apic_map
-                .cpu_of(crate::apic::local_apic_id())
-                .unwrap_or(self.boot_cpu_id)
+            crate::percpu::current_cpu()
         }
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
         {
@@ -433,11 +423,9 @@ impl SchedulerArch for X86_64Arch {
     }
 
     fn quantum_ticks(&self) -> u64 {
-        // One calibration serves every CPU, so the boot CPU's quantum is each
-        // CPU's, read without the APIC id lookup finding a CPU's own costs.
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         {
-            crate::preempt::ONE_SHOTS.interval_ticks(tairix_arch_api::BOOT_CPU)
+            crate::preempt::ONE_SHOTS.interval_ticks(self.current_cpu())
         }
         // No LAPIC off the freestanding target, so no quantum is calibrated.
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
@@ -531,8 +519,7 @@ impl SchedulerArch for X86_64Arch {
         // the freestanding target there is no LAPIC to arm.
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         {
-            let deadline = deadline_ns
-                .map(|ns| tairix_arch_api::wakeup::ns_to_ticks(ns, crate::preempt::tsc_hz()));
+            let deadline = deadline_ns.and_then(crate::preempt::ns_to_tsc);
             crate::preempt::ONE_SHOTS.record_wakeup(self.current_cpu(), deadline);
         }
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
@@ -694,11 +681,11 @@ mod tests {
     fn a_later_handle_names_the_boot_s_machine_from_its_own_storage() {
         static BOOT: X86_64ArchStorage<2> = X86_64ArchStorage::new();
         static LATER: X86_64ArchStorage<2> = X86_64ArchStorage::new();
-        let boot = X86_64Arch::new(&BOOT, 0, 0xA0, &[Some(0xA0), Some(0xA1)]).unwrap();
         let same = [(0, 0xA0), (1, 0xA1)];
-        assert_eq!(beside_boot(boot.apic_map, &LATER.by_apic, same), Ok(()));
+        let boot = ApicMap::build(&BOOT.by_apic, same).expect("the boot's map");
+        assert_eq!(beside_boot(boot, &LATER.by_apic, same), Ok(()));
         assert_eq!(
-            beside_boot(boot.apic_map, &BOOT.by_apic, same),
+            beside_boot(boot, &BOOT.by_apic, same),
             Err(ArchInitError::StorageInUse)
         );
         for other in [
@@ -707,7 +694,7 @@ mod tests {
             &[(1, 0xA0), (0, 0xA1)],
         ] {
             assert_eq!(
-                beside_boot(boot.apic_map, &LATER.by_apic, other.iter().copied()),
+                beside_boot(boot, &LATER.by_apic, other.iter().copied()),
                 Err(ArchInitError::MachineDiffers),
                 "{other:?}"
             );
@@ -894,17 +881,16 @@ mod tests {
         );
     }
 
-    /// The handle maps every CPU of its storage back from its APIC id, and
-    /// a CPU past the storage's capacity from neither side.
+    /// The handle holds every CPU of its storage under its APIC id, and a CPU
+    /// past the storage's capacity not at all.
     #[test]
-    fn every_held_cpu_is_mapped_back_from_its_apic_id() {
+    fn every_held_cpu_keeps_its_apic_id() {
         static STORAGE: X86_64ArchStorage<2> = X86_64ArchStorage::new();
         let arch = X86_64Arch::new(&STORAGE, 0, 0x30, &[Some(0x30), Some(0x07), Some(0x55)])
             .expect("a valid map");
-        assert_eq!(arch.apic_map.cpu_of(0x30), Some(0));
-        assert_eq!(arch.apic_map.cpu_of(0x07), Some(1));
-        assert_eq!(arch.apic_map.cpu_of(0x55), None, "past the storage");
-        assert_eq!(arch.lapic_id_of(2), None);
+        assert_eq!(arch.lapic_id_of(0), Some(0x30));
+        assert_eq!(arch.lapic_id_of(1), Some(0x07));
+        assert_eq!(arch.lapic_id_of(2), None, "past the storage");
     }
 
     /// The boot CPU and any unmapped dense id are refused before any

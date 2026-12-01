@@ -16,11 +16,10 @@
 //! 1. **Pure MSR-value math** ([`encode_star`], [`efer_with_sce`],
 //!    [`fmask_value`], [`pack_raw_args`]). Host-testable, no
 //!    architectural side effects.
-//! 2. **Per-CPU state** — a fixed-size table of
-//!    [`SyscallTls`] blocks (the kernel-stack top and a per-CPU save
-//!    slot for the user `%rsp`). `IA32_KERNEL_GS_BASE` on each CPU
-//!    points at *that CPU's* slot, so the assembly entry path can
-//!    swap stacks with two `gs:`-relative moves.
+//! 2. **Per-CPU state** — the CPU's [`crate::percpu::CpuLocal`] block,
+//!    which ring 0 runs with as its GS base and ring 3 holds in
+//!    `IA32_KERNEL_GS_BASE`, so the entry's `swapgs` brings it back and two
+//!    `gs:`-relative moves swap stacks.
 //! 3. **Bare-metal entry path** — the naked `syscall_entry_stub` and
 //!    its Rust trampoline `tairix_arch_x86_64_syscall_dispatch`,
 //!    both gated to `target_os = "none"`. The trampoline forwards
@@ -31,8 +30,8 @@
 //!
 //! # MSR programming
 //!
-//! `init_local_syscalls` writes five MSRs (Intel SDM Vol 3A §5.8.8,
-//! §2.7):
+//! `init_local_syscalls` writes four MSRs (Intel SDM Vol 3A §5.8.8,
+//! §2.7); the GS bases are [`crate::percpu`]'s:
 //!
 //! | MSR | Address | Purpose |
 //! | --- | --- | --- |
@@ -40,7 +39,6 @@
 //! | [`IA32_STAR`] | `0xC000_0081` | Encodes the kernel CS/SS pair (entry) and the user CS/SS triplet (sysret). |
 //! | [`IA32_LSTAR`] | `0xC000_0082` | Linear address of the syscall entry stub. |
 //! | [`IA32_FMASK`] | `0xC000_0084` | Bits to clear in `RFLAGS` on entry (`IF`/`TF`/`DF`/`AC`/`NT`/`RF`/`VM`/`IOPL`). |
-//! | [`IA32_KERNEL_GS_BASE`] | `0xC000_0102` | Per-CPU [`SyscallTls`] address (swapped in by `swapgs`). |
 //!
 //! `STAR[47:32]` is loaded into `CS` on entry (and `STAR[47:32] + 8`
 //! into `SS`). On 64-bit `sysret`, `STAR[63:48] + 16` is loaded into
@@ -86,9 +84,6 @@
 //! [`tairix_arch_api::syscall`]; argument validation, capability checks and
 //! audit emission all stay in `kernel/syscall`.
 
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
-
 use tairix_abi::SYSCALL_MAX_ARGS;
 
 // --- MSR addresses (Intel SDM Vol 3A §2.7, §5.8.8) ------------------
@@ -101,8 +96,6 @@ pub const IA32_STAR: u32 = 0xC000_0081;
 pub const IA32_LSTAR: u32 = 0xC000_0082;
 /// RFLAGS bits cleared on syscall entry.
 pub const IA32_FMASK: u32 = 0xC000_0084;
-/// Per-CPU GS base swapped in by `swapgs`.
-pub const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
 
 // --- Bit constants --------------------------------------------------
 
@@ -186,104 +179,24 @@ pub const fn pack_raw_args(
     [rdi, rsi, rdx, r10, r8, r9]
 }
 
-// --- Per-CPU TLS layout ---------------------------------------------
-
-/// Per-CPU thread-local-storage block addressed via `IA32_KERNEL_GS_BASE`.
-///
-/// `swapgs` on syscall entry exposes this block as `gs:`. The stub
-/// loads the kernel stack pointer from `gs:0` and stashes the user
-/// `%rsp` into `gs:8` only **transiently** — it is read straight back
-/// out and pushed onto *this task's* kernel-stack frame (beside the
-/// frame-resident saved RIP `%rcx`/RFLAGS `%r11`) before any
-/// cooperative switch can occur. The durable user-`%rsp` save is the
-/// per-task frame slot, not `gs:8`: a task parked mid-handler by a
-/// cooperative `yield`/`wait` would otherwise have a *shared* per-CPU
-/// `gs:8` overwritten by another task's syscall entry before it
-/// resumed (`plans/PI.md` X2). `gs:8` is therefore live only in the
-/// window between the entry `swapgs` and the first kernel-stack push.
-///
-/// `#[repr(C, align(16))]` ensures the offsets are stable across
-/// targets and that the field addresses inherit 16-byte alignment
-/// for the System V stack the trampoline calls Rust on.
-#[repr(C, align(16))]
-#[derive(Debug)]
-pub struct SyscallTls {
-    /// `RSP0`: the running task's kernel-stack entry point, directly below
-    /// its extended-state area (`crate::xstate::rsp0_below`).
-    pub kernel_rsp0: u64,
-    /// Transient stash for the user `%rsp`, live only between the entry
-    /// `swapgs` and the first kernel-stack push (the durable save is the
-    /// per-task kernel-stack frame — see the type docs).
-    pub user_rsp_save: u64,
-    /// This block's own address, so Rust reaches it through one `gs:` load.
-    pub self_ptr: u64,
-    /// The CPU this block belongs to.
-    pub cpu_index: u64,
-    /// The area whose extended state this CPU's registers hold, or zero.
-    pub xstate_owner: u64,
-}
-
-impl SyscallTls {
-    /// Zero-initialised TLS slot. Used as the initial value of the
-    /// static `PER_CPU_TLS` arena.
-    pub const ZERO: Self = Self {
-        kernel_rsp0: 0,
-        user_rsp_save: 0,
-        self_ptr: 0,
-        cpu_index: 0,
-        xstate_owner: 0,
-    };
-}
-
-/// Offset of [`SyscallTls::kernel_rsp0`] — the entry stub uses
-/// `gs:0` to load the kernel stack pointer.
-pub const KERNEL_RSP0_OFFSET: usize = 0;
-/// Offset of [`SyscallTls::user_rsp_save`] — the entry stub uses
-/// `gs:8` to transiently stash the user `%rsp` before pushing it onto
-/// the per-task kernel-stack frame.
-pub const USER_RSP_SAVE_OFFSET: usize = 8;
-/// Offset of [`SyscallTls::self_ptr`].
-#[cfg(any(
-    test,
-    all(target_arch = "x86_64", target_os = "none", feature = "sched-arch")
-))]
-const SELF_PTR_OFFSET: usize = core::mem::offset_of!(SyscallTls, self_ptr);
-
-/// The calling CPU's TLS block.
-///
-/// # Safety
-///
-/// Only in the in-handler GS convention (between an entry's `swapgs` and its
-/// exit's), where `GS` is the calling CPU's block.
-#[cfg(all(target_arch = "x86_64", target_os = "none", feature = "sched-arch"))]
-pub(crate) unsafe fn this_cpu_tls() -> *mut SyscallTls {
-    let tls: u64;
-    // SAFETY: the caller's convention makes `gs:` this CPU's registered
-    // block, whose `self_ptr` `install_kernel_rsp0` wrote.
-    unsafe {
-        core::arch::asm!(
-            "mov {tls}, gs:[{off}]",
-            tls = out(reg) tls,
-            off = const SELF_PTR_OFFSET,
-            options(nostack, preserves_flags, readonly),
-        );
-    }
-    tls as *mut SyscallTls
-}
-
 /// First non-canonical address above the lower (user) half of the
 /// x86_64 48-bit virtual address space.
 ///
-/// Gated to the bare-metal target or host tests: only
-/// [`validate_kernel_rsp0`] consumes it, and that in turn is only wired
-/// into the freestanding [`install_kernel_rsp0`] (mirrors the
-/// `crate::percpu` stack-top helpers' gating).
+/// Gated to the bare-metal target or host tests, as its consumers
+/// [`validate_kernel_rsp0`] and [`validate_user_buffer`] are.
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 const CANONICAL_LOWER_LIMIT: u64 = 0x0000_8000_0000_0000;
 /// First address of the canonical higher half (kernel space); also the
 /// lowest valid kernel `RSP0`.
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 const CANONICAL_HIGHER_BASE: u64 = 0xFFFF_8000_0000_0000;
+
+/// The end of user space: the lower half less its last page. A `syscall`
+/// ending in that page would hand `sysretq` the non-canonical address past
+/// it, whose `#GP` Intel raises in ring 0 on the user's stack
+/// (CVE-2012-0217).
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+pub const USER_VA_TOP: u64 = CANONICAL_LOWER_LIMIT - tairix_abi::PAGE_SIZE as u64;
 
 /// `true` if `addr` is a canonical 48-bit x86_64 virtual address — bits
 /// `63:47` are all equal (Intel SDM Vol 1 §3.3.7.1). The CPU `#GP`s (or,
@@ -401,250 +314,25 @@ pub const fn validate_user_buffer(ptr: u64, len: u64) -> Result<(), UserBufferEr
     Ok(())
 }
 
-// --- Caller-provided per-CPU syscall TLS storage --------------------
+// --- Per-resume entry stack -----------------------------------------
 
-/// Published base of the registered [`SyscallTlsStorage::tls`] array
-/// (`null` until a storage is registered, so the per-CPU TLS entry
-/// points fail closed before registration).
-static SYSCALL_TLS_BASE: AtomicPtr<SyscallTls> = AtomicPtr::new(core::ptr::null_mut());
-
-/// Number of logical-CPU TLS slots the registered storage covers (`0`
-/// until a storage is registered — every index is out of range, so an
-/// unregistered system fails closed).
-static SYSCALL_TLS_LEN: AtomicUsize = AtomicUsize::new(0);
-
-/// Set-once guard so a second [`SyscallTlsStorage::register`] is refused
-/// rather than silently re-pointing the live TLS slice.
-static SYSCALL_TLS_REGISTERED: AtomicBool = AtomicBool::new(false);
-
-/// Failure mode of [`SyscallTlsStorage::register`].
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum SyscallTlsStorageError {
-    /// Storage was already registered; the slot is set-once per boot
-    /// (no silent re-pointing of the live arena).
-    AlreadyRegistered,
-}
-
-/// Caller-owned, `&'static` per-CPU [`SyscallTls`] arena, sized by the
-/// constructing caller for its machine (the per-CPU
-/// syscall-TLS arena is derived from the-discovered logical-CPU
-/// count, never a fixed `const` ceiling baked into the arch crate).
+/// Repoint the calling CPU's two ring-3 entry stacks — the one `syscall`
+/// pivots onto (`gs:0`) and the trap one (`TSS.RSP0`) — at the `RSP0` below
+/// `stack_top`, the kernel stack of the task about to run.
 ///
-/// The const parameter `N` is the number of logical CPUs the caller
-/// sizes for, matching the [`crate::percpu::PerCpuStorage`] it registers
-/// alongside. The arch crate stays allocator-free, so the caller places
-/// the storage in a `static` (allocator-free bins) or a leaked
-/// allocation and publishes it through [`SyscallTlsStorage::register`]
-/// before the first `install_kernel_rsp0`.
-#[repr(C, align(16))]
-pub struct SyscallTlsStorage<const N: usize> {
-    /// Per-CPU syscall TLS blocks, one slot per logical CPU. The
-    /// `UnsafeCell` is load-bearing: `install_kernel_rsp0` /
-    /// `set_kernel_rsp0` and the `swapgs`-relative entry stub mutate a
-    /// slot through the published base while the storage is only
-    /// borrowed `&'static` (shared), so the interior mutability is what
-    /// makes those writes sound *and* keeps the `static` in writable
-    /// memory rather than read-only `.rodata`.
-    tls: UnsafeCell<[SyscallTls; N]>,
-}
-
-// SAFETY: the `UnsafeCell<[SyscallTls; N]>` is mutated only through the
-// published base, and each CPU owns its own slot (the `cpu_index` it was
-// brought up with); no slot is shared mutably across threads/CPUs, so the
-// storage is `Sync`.
-unsafe impl<const N: usize> Sync for SyscallTlsStorage<N> {}
-
-impl<const N: usize> SyscallTlsStorage<N> {
-    /// A zeroed arena of `N` syscall-TLS blocks. `const` so the
-    /// allocator-free bins can place it in a `static`.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            tls: UnsafeCell::new([const { SyscallTls::ZERO }; N]),
-        }
-    }
-
-    /// Publish this arena to the per-CPU syscall-TLS entry points, then
-    /// return the covered CPU count `N`. Must be called on the boot CPU,
-    /// exactly once, before any `install_kernel_rsp0`.
-    ///
-    /// # Errors
-    ///
-    /// [`SyscallTlsStorageError::AlreadyRegistered`] on the second
-    /// publish (set-once per boot — never silently re-points the live
-    /// arena).
-    pub fn register(&'static self) -> Result<usize, SyscallTlsStorageError> {
-        if SYSCALL_TLS_REGISTERED
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(SyscallTlsStorageError::AlreadyRegistered);
-        }
-        SYSCALL_TLS_BASE.store(self.tls.get().cast::<SyscallTls>(), Ordering::Release);
-        SYSCALL_TLS_LEN.store(N, Ordering::Release);
-        Ok(N)
-    }
-}
-
-impl<const N: usize> Default for SyscallTlsStorage<N> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Number of logical-CPU TLS slots the registered [`SyscallTlsStorage`]
-/// covers (`0` until a storage is registered). Diagnostic observer.
-#[must_use]
-pub fn registered_syscall_cpu_count() -> usize {
-    SYSCALL_TLS_LEN.load(Ordering::Acquire)
-}
-
-/// Raw pointer to the registered per-CPU [`SyscallTls`] slot for
-/// `cpu_index`, or `None` if `cpu_index` is out of range or no storage
-/// is registered yet (fail closed).
-#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
-pub(crate) fn syscall_tls_ptr(cpu_index: usize) -> Option<*mut SyscallTls> {
-    if cpu_index >= SYSCALL_TLS_LEN.load(Ordering::Acquire) {
-        return None;
-    }
-    let base = SYSCALL_TLS_BASE.load(Ordering::Acquire);
-    if base.is_null() {
-        return None;
-    }
-    // SAFETY: a non-zero `SYSCALL_TLS_LEN` (checked above) is published
-    // in the same `register` call that stores the non-null base from a
-    // `&'static SyscallTlsStorage`'s `tls` array of that length, and
-    // `cpu_index < len`, so `base.add(cpu_index)` is in bounds.
-    Some(unsafe { base.add(cpu_index) })
-}
-
-#[cfg(test)]
-fn reset_syscall_tls_storage_for_tests() {
-    SYSCALL_TLS_REGISTERED.store(false, Ordering::Release);
-    SYSCALL_TLS_LEN.store(0, Ordering::Release);
-    SYSCALL_TLS_BASE.store(core::ptr::null_mut(), Ordering::Release);
-}
-
-/// Initialise the per-CPU [`SyscallTls`] slot for `cpu_index` with the
-/// `RSP0` below `stack_top`, and return the slot's linear address — the
-/// value the caller writes to `IA32_KERNEL_GS_BASE` on that CPU.
+/// The per-resume half of the user-kthread `pre_resume` hook (`plans/PI.md`
+/// §X). Both entry kinds read a per-CPU field rather than the stack they
+/// interrupt, so they move together and neither can land one task on
+/// another's stack; the CPU is whichever is resuming the task.
 ///
 /// # Errors
 ///
-/// * [`crate::percpu::InitError::CpuIndexOutOfRange`] if `cpu_index` is
-///   outside the registered [`SyscallTlsStorage`] (or no storage is
-///   registered).
-/// * The errors of `crate::xstate::rsp0_below` for `stack_top`.
-///
-/// # Safety
-///
-/// * `cpu_index` must be unique to *this* CPU and equal to the index
-///   passed to [`crate::percpu::init`], which has run.
-/// * `stack_top` must point one byte past the top of a kernel stack
-///   reserved for entries on this CPU (16-byte aligned, at least one full
-///   page).
-/// * The function must run before this CPU's first user-space
-///   transition (otherwise a syscall would see a zero `kernel_rsp0`
-///   and triple-fault).
+/// The errors of `crate::xstate::rsp0_below` for `stack_top`, and
+/// [`crate::percpu::InitError::NotInitialised`] before the CPU's
+/// [`crate::percpu::init`].
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-unsafe fn install_kernel_rsp0(
-    cpu_index: usize,
-    stack_top: u64,
-) -> Result<(u64, u64), crate::percpu::InitError> {
-    // Fail closed before registration or for an out-of-range index: the registered storage's published
-    // length is the only bound, not a baked-in `MAX_CPUS`.
-    let slot = syscall_tls_ptr(cpu_index).ok_or(crate::percpu::InitError::CpuIndexOutOfRange)?;
-    let rsp0 = crate::xstate::rsp0_below(stack_top)?;
-    // SAFETY: caller's contract pins `cpu_index` to this CPU; no
-    // other CPU writes to the same slot. `slot` points inside the
-    // `&'static` registered storage (proved by `syscall_tls_ptr`).
-    unsafe {
-        slot.write_volatile(SyscallTls {
-            kernel_rsp0: rsp0,
-            user_rsp_save: 0,
-            self_ptr: slot as u64,
-            cpu_index: cpu_index as u64,
-            xstate_owner: 0,
-        });
-    }
-    Ok((slot as u64, rsp0))
-}
-
-/// Repoint *both* per-CPU kernel-entry stacks for `cpu_index` — the
-/// `syscall` entry stack ([`SyscallTls::kernel_rsp0`], `gs:0`) **and** the
-/// trap entry stack (`TSS.RSP0`) — at the `RSP0` below `stack_top`, the top
-/// of the task about to run, without touching `IA32_KERNEL_GS_BASE` or the
-/// `user_rsp_save` slot.
-///
-/// This is the per-resume half of the user-kthread `pre_resume` hook
-/// (`plans/PI.md` §X, D2b-2b-A P-1c). `install_kernel_rsp0` runs once per
-/// CPU at boot and returns the address to load into `IA32_KERNEL_GS_BASE`;
-/// thereafter the `gs:` base is fixed and only the *value* in the slot must
-/// change. When the scheduler is about to resume a user kthread, the kernel
-/// stack the next entry from that task must pivot onto is **that task's
-/// own** kernel stack — on aarch64 the EL1 trap reuses the running
-/// kthread's `SP_EL1` implicitly, but on x86_64 a user→kernel transition
-/// reads a per-CPU field: `syscall`/`sysret` reads `gs:0` (this module's
-/// TLS) and an **interrupt or exception** (e.g. the P-1c preemption timer,
-/// a `#PF`/`#GP`) reads `TSS.RSP0`. The two are one and the same per-task
-/// stack, so they are repointed **together** here — one
-/// definition that cannot diverge, rather than each
-/// resume site repeating two writes. Repointing only one would let an
-/// involuntary preemption (or fault) of one task land on another task's —
-/// or the boot — kernel stack and corrupt it (a correctness *and* isolation
-/// defect).
-///
-/// The stack top and the `RSP0` carved below it are validated
-/// (`crate::xstate::rsp0_below`: non-null, aligned, canonical, kernel half)
-/// before either field is written, so a hostile or buggy stack top is
-/// rejected fail-closed rather than installed as a
-/// stack-pivot vector. The `TSS.RSP0` repoint is freestanding-only (the TSS
-/// is real hardware state); a host test exercises the `gs:0` path and the
-/// shared validator.
-///
-/// # Errors
-///
-/// * [`crate::percpu::InitError::CpuIndexOutOfRange`] if `cpu_index` is
-///   outside the registered [`SyscallTlsStorage`] (or no storage is
-///   registered).
-/// * The errors of `crate::xstate::rsp0_below` for `stack_top`.
-/// * [`crate::percpu::InitError::NotInitialised`] (freestanding) if the
-///   per-CPU `TSS` slot for `cpu_index` has not been finalised by
-///   [`crate::percpu::init`] — never the case at resume time.
-///
-/// Indexes the registered [`SyscallTlsStorage`] on every target: a host
-/// test registers a backing first, so the same bound-then-validate-then-
-/// write path the bare-metal resume takes is exercised on the host.
-#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
-pub fn set_kernel_rsp0(cpu_index: usize, stack_top: u64) -> Result<(), crate::percpu::InitError> {
-    // Fail closed before registration or for an out-of-range index.
-    let slot = syscall_tls_ptr(cpu_index).ok_or(crate::percpu::InitError::CpuIndexOutOfRange)?;
-    let kernel_rsp0 = crate::xstate::rsp0_below(stack_top)?;
-    // SAFETY: the resume runs on the dispatcher's context on this CPU, which
-    // is the only writer of its own slot, so the write does not race. Only
-    // the `kernel_rsp0` field is touched; `user_rsp_save` is left to the
-    // entry stub. `slot` points inside the `&'static` registered storage.
-    unsafe {
-        core::ptr::write_volatile(core::ptr::addr_of_mut!((*slot).kernel_rsp0), kernel_rsp0);
-    }
-    // Repoint the trap entry stack (`TSS.RSP0`) at the *same* per-task kernel
-    // stack, so an interrupt/exception taken from ring 3 (the P-1c preemption
-    // timer, a `#PF`/`#GP`) lands on this task's own kernel stack — not the
-    // boot-time `TSS.RSP0` a concurrently parked task would also use. The two
-    // user→kernel entry paths share one stack, so they are
-    // repointed in lock-step here.
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    {
-        // SAFETY: this runs on the dispatcher's context on `cpu_index` (the
-        // resuming CPU) with interrupts disabled (the kernel issues no `sti`),
-        // so no ring-3→ring-0 delivery races the `TSS.RSP0` write;
-        // `install_tss_rsp0` re-validates the (already-validated) stack top and
-        // fails closed if this CPU's `percpu::init` has not finalised the slot.
-        unsafe {
-            crate::percpu::install_tss_rsp0(cpu_index, kernel_rsp0)?;
-        }
-    }
-    Ok(())
+pub fn set_kernel_rsp0(stack_top: u64) -> Result<(), crate::percpu::InitError> {
+    crate::percpu::set_entry_stacks(crate::xstate::rsp0_below(stack_top)?)
 }
 
 // --- Rust trampoline (called from the naked stub) -------------------
@@ -693,17 +381,10 @@ unsafe extern "C" fn tairix_arch_x86_64_syscall_dispatch(
     number: u64,
     frame: *const SyscallFrame,
 ) -> u64 {
-    // The observer is consulted first: resolving this CPU's dense id costs
-    // a LAPIC id read no image without an observer should pay per syscall.
     if let Some(observe) = tairix_arch_api::userentry::user_entry_observer() {
         // SAFETY: the caller's contract makes `frame` this call's live frame.
         let (user_pc, user_frame_ptr) = unsafe { ((*frame).rip, (*frame).rbp) };
-        observe(
-            crate::preempt::cpu_id_for_lapic(crate::apic::local_apic_id()),
-            user_pc,
-            user_frame_ptr,
-            true,
-        );
+        observe(crate::percpu::current_cpu(), user_pc, user_frame_ptr, true);
     }
     let Some(cb) = tairix_arch_api::syscall::dispatch_callback() else {
         // SAFETY-INVARIANT: the dispatcher is installed before any task can
@@ -735,11 +416,12 @@ pub(crate) const SYSCALL_ABOVE_FP_FRAME: usize = 8 + core::mem::size_of::<Syscal
 ///
 /// Sequence:
 ///
-/// 1. `swapgs` — `%gs` now points at this CPU's [`SyscallTls`].
-/// 2. Transiently stash the user `%rsp` into `gs:USER_RSP_SAVE_OFFSET`
-///    and load `RSP0` from `gs:KERNEL_RSP0_OFFSET`.
+/// 1. `swapgs` — `%gs` now points at this CPU's
+///    [`CpuLocal`](crate::percpu::CpuLocal) block.
+/// 2. Transiently stash the user `%rsp` in the block's `user_rsp_save` and
+///    load `RSP0` from its `kernel_rsp0`.
 /// 3. Build the `SyscallFrame`: the user `%rsp` (read straight back out
-///    of `gs:8`, so its durable save is *this task's* frame rather than a
+///    of the block, so its durable save is *this task's* frame rather than a
 ///    per-CPU slot a concurrent task's syscall would clobber across a
 ///    cooperative mid-handler park, `plans/PI.md` X2), `%rcx` and `%r11`,
 ///    the callee-saved registers, and the argument array.
@@ -772,10 +454,10 @@ pub unsafe extern "C" fn syscall_entry_stub() {
         // 1. Switch to kernel GS.
         "swapgs",
         // 2. Transiently stash user rsp, load kernel rsp.
-        "movq %rsp, %gs:8",
-        "movq %gs:0, %rsp",
+        "movq %rsp, %gs:{user_rsp}",
+        "movq %gs:{rsp0}, %rsp",
         // 3. The `SyscallFrame`, top field first.
-        "pushq %gs:8",
+        "pushq %gs:{user_rsp}",
         "pushq %rcx",
         "pushq %r11",
         "pushq %rbx",
@@ -844,6 +526,8 @@ pub unsafe extern "C" fn syscall_entry_stub() {
         "sysretq",
         "int3",
         dispatch = sym tairix_arch_x86_64_syscall_dispatch,
+        user_rsp = const crate::percpu::USER_RSP_SAVE_OFFSET,
+        rsp0 = const crate::percpu::KERNEL_RSP0_OFFSET,
         fp_frame = const crate::fpu::FP_FRAME_BYTES,
         fp_mxcsr = const crate::fpu::FP_FRAME_MXCSR,
         kernel_mxcsr = sym crate::fpu::KERNEL_MXCSR,
@@ -856,54 +540,43 @@ pub unsafe extern "C" fn syscall_entry_stub() {
 // --- Init ----------------------------------------------------------
 
 /// Initialise `syscall`/`sysret` on the calling CPU, with both of its
-/// ring-3 entry stacks — the `syscall` one in its TLS and `TSS.RSP0` for
-/// traps and interrupts — at the `RSP0` below `stack_top`.
+/// ring-3 entry stacks — the `syscall` one in its GS block and `TSS.RSP0`
+/// for traps and interrupts — at the `RSP0` below `stack_top`.
 ///
-/// Programs `IA32_EFER.SCE`, `IA32_STAR`, `IA32_LSTAR`, `IA32_FMASK`
-/// and `IA32_KERNEL_GS_BASE` from the [`encode_star`] /
-/// [`fmask_value`] / [`syscall_entry_addr`] / `install_kernel_rsp0`
+/// Programs `IA32_EFER.SCE`, `IA32_STAR`, `IA32_LSTAR` and `IA32_FMASK`
+/// from the [`encode_star`] / [`fmask_value`] / [`syscall_entry_addr`]
 /// outputs.
 ///
 /// # Errors
 ///
-/// The errors of `install_kernel_rsp0`, and of
-/// `percpu::install_tss_rsp0` for a CPU whose descriptor tables
-/// are not finalised.
+/// The errors of [`set_kernel_rsp0`].
 ///
 /// # Safety
 ///
-/// * `cpu_index` must equal this CPU's [`crate::percpu::init`] index.
 /// * `kernel_cs` and `sysret_user_base` must be valid GDT selectors
 ///   (see [`encode_star`]).
-/// * `stack_top` must satisfy `install_kernel_rsp0`'s contract, and the
-///   stack must be mapped in every address space this CPU runs.
+/// * `stack_top` must be one past the top of a kernel stack reserved for
+///   entries on this CPU and mapped in every address space it runs.
 /// * Must run with interrupts disabled and *before* this CPU
 ///   transitions to user space.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub unsafe fn init_local_syscalls(
-    cpu_index: usize,
     kernel_cs: u16,
     sysret_user_base: u16,
     stack_top: u64,
 ) -> Result<(), crate::percpu::InitError> {
-    // SAFETY: forwarded — caller's contract guarantees uniqueness of
-    // `cpu_index` to this CPU and the validity of `stack_top`.
-    let (tls_addr, rsp0) = unsafe { install_kernel_rsp0(cpu_index, stack_top)? };
-    // SAFETY: as above; interrupts are disabled per the contract.
-    unsafe { crate::percpu::install_tss_rsp0(cpu_index, rsp0)? };
-
+    set_kernel_rsp0(stack_top)?;
     // SAFETY: each `wrmsr` writes a fixed, host-tested constant or a
-    // caller-checked value. The MSRs touched (EFER/STAR/LSTAR/FMASK
-    // /KERNEL_GS_BASE) are documented in Intel SDM Vol 3A §2.7,
-    // §5.8.8 and have no cross-CPU side effects. Reading and ORing
-    // EFER preserves bits (LME/LMA/NXE/…) the firmware set up.
+    // caller-checked value. The MSRs touched (EFER/STAR/LSTAR/FMASK) are
+    // documented in Intel SDM Vol 3A §2.7, §5.8.8 and have no cross-CPU side
+    // effects. Reading and ORing EFER preserves bits (LME/LMA/NXE/…) the
+    // firmware set up.
     unsafe {
         let efer = rdmsr(IA32_EFER);
         wrmsr(IA32_EFER, efer_with_sce(efer));
         wrmsr(IA32_STAR, encode_star(kernel_cs, sysret_user_base));
         wrmsr(IA32_LSTAR, syscall_entry_addr());
         wrmsr(IA32_FMASK, fmask_value());
-        wrmsr(IA32_KERNEL_GS_BASE, tls_addr);
     }
 
     Ok(())
@@ -919,7 +592,6 @@ use crate::msr::{read as rdmsr, write as wrmsr};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::mem::{align_of, offset_of, size_of};
 
     #[test]
     fn msr_addresses_match_intel_sdm() {
@@ -928,7 +600,6 @@ mod tests {
         assert_eq!(IA32_STAR, 0xC000_0081);
         assert_eq!(IA32_LSTAR, 0xC000_0082);
         assert_eq!(IA32_FMASK, 0xC000_0084);
-        assert_eq!(IA32_KERNEL_GS_BASE, 0xC000_0102);
     }
 
     #[test]
@@ -1022,28 +693,25 @@ mod tests {
         assert_eq!(a.len(), SYSCALL_MAX_ARGS);
     }
 
-    #[test]
-    fn syscall_tls_layout_is_pinned() {
-        // The naked entry stub uses literal `gs:0` and `gs:8`. The
-        // offsets must match this struct's layout exactly or the
-        // stub would corrupt user state.
-        assert_eq!(offset_of!(SyscallTls, kernel_rsp0), KERNEL_RSP0_OFFSET);
-        assert_eq!(offset_of!(SyscallTls, user_rsp_save), USER_RSP_SAVE_OFFSET);
-        assert_eq!(SELF_PTR_OFFSET, 16);
-        assert_eq!(size_of::<SyscallTls>(), 48);
-        // 16-byte alignment ensures the kernel stack pointer the
-        // stub loads inherits the System V ABI requirement.
-        assert_eq!(align_of::<SyscallTls>(), 16);
-    }
-
     // kernel-RSP0 stack-pivot validation (CVE-2019-1125) ----
     //
-    // `install_kernel_rsp0` itself is freestanding-only (it writes the
-    // per-CPU TLS arena), but its input check is the pure, host-testable
-    // `validate_kernel_rsp0`. These pin the fail-closed behaviour the
-    // QEMU stack-pivot test (tests/SECURITY.md §5) gates on.
+    // The repoint itself writes the CPU's GS block and TSS, but its input
+    // check is the pure, host-testable `validate_kernel_rsp0`. These pin the
+    // fail-closed behaviour the QEMU stack-pivot test (tests/SECURITY.md §5)
+    // gates on.
 
     use crate::percpu::InitError;
+
+    /// A `syscall` whose last byte is the last of user space returns to the
+    /// ceiling itself, which `sysretq` must find canonical; and only the one
+    /// page below the hole is given up for it.
+    #[test]
+    fn no_user_syscall_returns_through_sysret_to_a_non_canonical_address() {
+        let page = tairix_abi::PAGE_SIZE as u64;
+        assert!(is_canonical(USER_VA_TOP));
+        assert!(!is_canonical(USER_VA_TOP + page));
+        assert!(USER_VA_TOP.is_multiple_of(page));
+    }
 
     #[test]
     fn validate_kernel_rsp0_accepts_a_canonical_aligned_kernel_stack() {
@@ -1093,100 +761,6 @@ mod tests {
         assert!(!is_canonical(CANONICAL_HIGHER_BASE - 1));
         assert!(is_canonical(CANONICAL_HIGHER_BASE));
         assert!(is_canonical(u64::MAX));
-    }
-
-    // -- X1 per-resume kernel-RSP0 repoint (plans/PI.md §X) --------------
-    //
-    // `set_kernel_rsp0` indexes the registered `SyscallTlsStorage` and, for
-    // an in-range slot, applies the same fail-closed stack-pivot check as
-    // `install_kernel_rsp0` before it repoints the slot. Driving it through
-    // a host-registered backing exercises the bound-then-validate-then-write
-    // path the bare-metal resume takes. Registration is global set-once, so
-    // all the per-resume assertions live in one test that owns it.
-    #[test]
-    fn set_kernel_rsp0_indexes_registered_storage_and_validates_stack_top() {
-        // Declared first so the static precedes the statements that drive it.
-        static STORAGE: SyscallTlsStorage<4> = SyscallTlsStorage::new();
-        static STORAGE2: SyscallTlsStorage<2> = SyscallTlsStorage::new();
-
-        reset_syscall_tls_storage_for_tests();
-
-        // Before any storage is registered the repoint fails closed rather
-        // than dereferencing a null base — even
-        // for an otherwise-valid stack top.
-        assert_eq!(registered_syscall_cpu_count(), 0);
-        assert_eq!(
-            set_kernel_rsp0(0, 0xFFFF_8000_0010_0000),
-            Err(InitError::CpuIndexOutOfRange)
-        );
-
-        assert_eq!(STORAGE.register(), Ok(4));
-        assert_eq!(registered_syscall_cpu_count(), 4);
-
-        // No area can be carved before the extended-state layout is known.
-        crate::xstate::reset_published_for_tests();
-        assert_eq!(
-            set_kernel_rsp0(0, 0xFFFF_8000_0010_0000),
-            Err(InitError::NotInitialised)
-        );
-        let config = crate::xstate::Config::new(
-            crate::xstate::Flavour::Xsaveopt,
-            crate::xstate::X87 | crate::xstate::SSE | crate::xstate::AVX,
-            832,
-        )
-        .expect("an AVX image");
-        assert_eq!(crate::xstate::publish(config), Ok(()));
-
-        // `RSP0` is the 64-byte-aligned base of the area below the top.
-        let rsp0 = |cpu: usize| {
-            let slot = syscall_tls_ptr(cpu).expect("registered slot");
-            // SAFETY: the slot lives in the registered static above.
-            unsafe { (*slot).kernel_rsp0 }
-        };
-        assert_eq!(set_kernel_rsp0(0, 0xFFFF_8000_0010_0000), Ok(()));
-        assert_eq!(rsp0(0), 0xFFFF_8000_0010_0000 - config.area_bytes());
-        assert_eq!(set_kernel_rsp0(3, 0xFFFF_8000_0010_0010), Ok(()));
-        assert_eq!(rsp0(3), 0xFFFF_8000_0010_0000 - config.area_bytes());
-        assert_eq!(rsp0(3) % 64, 0);
-        // A top at the very base of the kernel half has no room for one.
-        assert_eq!(
-            set_kernel_rsp0(3, CANONICAL_HIGHER_BASE),
-            Err(InitError::InvalidKernelStackPointer)
-        );
-
-        // Null / misaligned / user-range / non-canonical tops are rejected
-        // fail-closed for an in-range slot (the stack-pivot guard).
-        assert_eq!(
-            set_kernel_rsp0(0, 0),
-            Err(InitError::InvalidKernelStackPointer)
-        );
-        assert_eq!(
-            set_kernel_rsp0(0, 0xFFFF_8000_0010_0008),
-            Err(InitError::InvalidKernelStackPointer)
-        );
-        assert_eq!(
-            set_kernel_rsp0(0, 0x0000_7FFF_FFF0_0000),
-            Err(InitError::InvalidKernelStackPointer)
-        );
-        assert_eq!(
-            set_kernel_rsp0(0, 0x0001_0000_0000_0000),
-            Err(InitError::InvalidKernelStackPointer)
-        );
-
-        // An out-of-range index is rejected before the stack-top check.
-        assert_eq!(
-            set_kernel_rsp0(4, 0xFFFF_8000_0010_0000),
-            Err(InitError::CpuIndexOutOfRange)
-        );
-
-        // Registration is set-once: a second backing is refused.
-        assert_eq!(
-            STORAGE2.register(),
-            Err(SyscallTlsStorageError::AlreadyRegistered)
-        );
-
-        crate::xstate::reset_published_for_tests();
-        reset_syscall_tls_storage_for_tests();
     }
 
     // copy_from_user user-buffer validation (CWE-367 / CWE-822) ----

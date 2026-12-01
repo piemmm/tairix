@@ -491,3 +491,36 @@ fn a_zeroed_header_is_resident_nowhere() {
     resume(&mut header, area, 0, area, slot_of(0));
     assert_eq!(header.load_pending, 1);
 }
+
+/// `RSP0` is the 64-byte-aligned base of the area carved below a kernel stack
+/// top, and no area is carved before the layout is known or below a top unfit
+/// for a kernel stack.
+#[test]
+fn rsp0_is_the_area_base_below_a_kernel_stack_top() {
+    use crate::percpu::InitError;
+    let top = 0xFFFF_8000_0010_0000;
+    reset_published_for_tests();
+    assert_eq!(rsp0_below(top), Err(InitError::NotInitialised));
+    let config = Config::new(Flavour::Xsaveopt, X87 | SSE | AVX, 832).expect("an AVX image");
+    assert_eq!(publish(config), Ok(()));
+    assert_eq!(rsp0_below(top), Ok(top - config.area_bytes()));
+    assert_eq!(
+        rsp0_below(top + 0x10),
+        Ok(top - config.area_bytes()),
+        "rounded down"
+    );
+    for refused in [
+        0xFFFF_8000_0000_0000,
+        0,
+        top + 8,
+        0x0000_7FFF_FFF0_0000,
+        0x0001_0000_0000_0000,
+    ] {
+        assert_eq!(
+            rsp0_below(refused),
+            Err(InitError::InvalidKernelStackPointer),
+            "{refused:#x}"
+        );
+    }
+    reset_published_for_tests();
+}

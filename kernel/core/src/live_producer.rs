@@ -40,14 +40,16 @@ use crate::memmap::MemMap;
 
 /// Fold an [`AnonError`] onto a stable [`Errno`]:
 /// allocator exhaustion is [`Errno::OutOfMemory`], a not-mapped range
-/// is [`Errno::NotFound`] (fail closed), a misalignment/overflow
-/// is [`Errno::OutOfRange`], and a caller-placed range over held memory is
-/// [`Errno::AlreadyExists`].
+/// is [`Errno::NotFound`] (fail closed), a misalignment, an overflow or a
+/// range outside the user address space is [`Errno::OutOfRange`], and a
+/// caller-placed range over held memory is [`Errno::AlreadyExists`].
 #[must_use]
 pub fn anon_errno(err: AnonError) -> Errno {
     match err {
         AnonError::ZeroLength => Errno::LengthOutOfRange,
-        AnonError::Unaligned | AnonError::Overflow => Errno::OutOfRange,
+        AnonError::Unaligned | AnonError::Overflow | AnonError::OutsideUserSpace => {
+            Errno::OutOfRange
+        }
         AnonError::OutOfMemory => Errno::OutOfMemory,
         AnonError::NotMapped => Errno::NotFound,
         AnonError::Overlap => Errno::AlreadyExists,
@@ -622,6 +624,26 @@ mod tests {
         assert_eq!(mmio_errno(MmioError::OutOfMemory), Errno::OutOfMemory);
         assert_eq!(mmio_errno(MmioError::NoVirtualSpace), Errno::OutOfMemory);
         assert_eq!(mmio_errno(MmioError::DirectMap), Errno::BadAddress);
+    }
+
+    /// Each refusal of an anonymous mapping reaches the program as its
+    /// stable errno: a placement outside the user address space reads as out
+    /// of range, as a misaligned one does.
+    #[test]
+    fn every_anonymous_refusal_folds_onto_its_stable_errno() {
+        for (refusal, errno) in [
+            (AnonError::ZeroLength, Errno::LengthOutOfRange),
+            (AnonError::Unaligned, Errno::OutOfRange),
+            (AnonError::Overflow, Errno::OutOfRange),
+            (AnonError::OutsideUserSpace, Errno::OutOfRange),
+            (AnonError::OutOfMemory, Errno::OutOfMemory),
+            (AnonError::NotMapped, Errno::NotFound),
+            (AnonError::Overlap, Errno::AlreadyExists),
+            (AnonError::InstructionFence, Errno::DeviceFault),
+            (AnonError::PhysUnmapped, Errno::BadAddress),
+        ] {
+            assert_eq!(anon_errno(refusal), errno, "{refusal:?}");
+        }
     }
 
     /// A port that cannot map memory for a device that does not snoop says

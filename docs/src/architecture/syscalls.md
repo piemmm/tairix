@@ -3049,8 +3049,9 @@ ship a monotonic clock cannot silently leak that flaw into the
 `clock_get` syscall (`AGENTS.md` §5.4.5 — fail closed). The x86_64
 port wires it through `apic_timer::Calibration`'s `tsc_per_second`
 field, sampled across the same PIT calibration window the LAPIC is
-measured over; the conversion goes through
-`Calibration::tsc_ticks_to_ns` (saturating).
+measured over; the conversion is the shared exact
+`tairix_arch_api::CounterRate` (rounded down and saturating, by a reciprocal
+worked out once rather than a division per read).
 
 ### Clock resolution and side channels
 
@@ -3253,7 +3254,7 @@ The stub never duplicates the validation surface in
 the canonical order (matching `RawArgs`'s `#[repr(transparent)]`
 layout) and hands it to a binary-installed callback that forwards
 to `Dispatcher::dispatch`. The full description of the x86_64 stub
-— MSR programming, `SyscallTls` layout, and the naked entry
+— MSR programming, the per-CPU block it reads, and the naked entry
 sequence — lives in
 [the x86_64 platform page](../platform/x86_64.md#stage-3a-c6--syscallsysret-entry).
 
@@ -3273,7 +3274,7 @@ them before restoring the user frame:
 
 The interrupts are enabled *once, uniformly, in the arch trap glue* after
 the trampoline has saved the full user register frame and established a
-well-defined kernel context (kernel stack, `swapgs`/per-CPU, and on the
+well-defined kernel context (kernel stack, the CPU's own GS block, and on the
 out-of-order ports the saved registers scrubbed). There is **no** per-syscall
 "runs uninterruptible" flag: the axis that must be uninterruptible is the
 *critical section*, not the syscall, and a genuine critical section masks

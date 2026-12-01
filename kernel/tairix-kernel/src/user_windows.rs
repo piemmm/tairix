@@ -61,6 +61,9 @@ pub struct UserWindows {
     /// configuration with no room (the live space then refuses file
     /// mappings fail-closed rather than refusing to spawn).
     pub file_pages: usize,
+    /// The port's user-VA ceiling the split was made below, which bounds every
+    /// caller-placed reservation too.
+    pub user_va_top: u64,
 }
 
 /// Split the user address space above `anon_window_base`, up to the port's
@@ -95,6 +98,7 @@ pub fn user_windows(anon_window_base: u64, user_va_top: u64) -> UserWindows {
         code_pages: share_pages,
         file_base: code_base + share * page,
         file_pages: usize::try_from(file_pages).unwrap_or(usize::MAX),
+        user_va_top,
     }
 }
 

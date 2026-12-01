@@ -6,7 +6,10 @@
 //! the descriptor-table and machine-status registers (`CR4.UMIP`). User code
 //! reads neither the time-stamp counter nor the performance counters
 //! (`CR4.TSD` set, `CR4.PCE` clear, whatever firmware left), so the clock the
-//! kernel coarsens is the only one it has.
+//! kernel coarsens is the only one it has. Nor can it write its own FS or GS
+//! base (`CR4.FSGSBASE` clear): the kernel owns the thread pointer, and a GS
+//! base ring 3 chose could pass for a CPU's own block where an entry judges
+//! the base rather than the interrupted privilege.
 //!
 //! The kernel reaches user memory only through the direct map, so it never
 //! sets `RFLAGS.AC` to open a user page to itself. What is left is the `AC`
@@ -149,8 +152,9 @@ pub(crate) fn to_hold(uncapped: &crate::cpuid::Uncapped) -> Result<Protections, 
     in_force().held_by(offered_here(uncapped))
 }
 
-/// Hold the calling CPU to `protections`, with supervisor write protection
-/// and the time-stamp and performance counters closed to user code.
+/// Hold the calling CPU to `protections`, with supervisor write protection,
+/// the time-stamp and performance counters closed to user code, and the FS
+/// and GS bases beyond its reach.
 ///
 /// # Safety
 ///
@@ -160,40 +164,74 @@ pub(crate) fn to_hold(uncapped: &crate::cpuid::Uncapped) -> Result<Protections, 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub unsafe fn hold(protections: Protections) {
     const CR0_WP: u64 = 1 << 16;
+    let firmware: u64;
+    // SAFETY: reading `CR4` at CPL 0 touches no memory and changes nothing
+    // but the status flags, which a move from a control register leaves
+    // undefined.
+    unsafe {
+        core::arch::asm!("mov {}, cr4", out(reg) firmware, options(nomem, nostack));
+    }
     // SAFETY: the CPU offers every bit set here; `CR0.WP` only makes a
     // supervisor write honour a read-only leaf, which nothing the kernel runs
     // writes through, and with `AC` clear and no user page mapped the `CR4`
     // bits fault nothing the kernel does. `TSD` and `PCE` only make a user
-    // `rdtsc`, `rdtscp` or `rdpmc` fault.
+    // `rdtsc`, `rdtscp` or `rdpmc` fault, and the kernel writes the FS and GS
+    // bases through their MSRs, never with the instructions `FSGSBASE` gates.
     unsafe {
         core::arch::asm!(
             "mov {t}, cr0",
             "or {t}, {wp}",
             "mov cr0, {t}",
-            "mov {t}, cr4",
-            "or {t}, {cr4}",
-            "and {t}, {keep}",
-            "mov cr4, {t}",
+            "mov cr4, {cr4}",
             t = out(reg) _,
             wp = const CR0_WP,
-            cr4 = in(reg) protections.cr4() | CR4_TSD,
-            keep = in(reg) !CR4_PCE,
+            cr4 = in(reg) held_cr4(firmware, protections),
             options(nostack),
         );
     }
 }
 
+/// The `CR4` a CPU runs the kernel under, from the `cr4` firmware left it:
+/// `protections` and `TSD` set, `PCE` and `FSGSBASE` clear, the rest as was.
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+const fn held_cr4(cr4: u64, protections: Protections) -> u64 {
+    (cr4 | protections.cr4() | CR4_TSD) & !(CR4_PCE | CR4_FSGSBASE)
+}
+
 /// `CR4.TSD`: set, `rdtsc` and `rdtscp` run at CPL 0 alone.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 pub const CR4_TSD: u64 = 1 << 2;
 
 /// `CR4.PCE`: set, `rdpmc` runs at any privilege level.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 pub const CR4_PCE: u64 = 1 << 8;
+
+/// `CR4.FSGSBASE`: set, `rdfsbase`, `rdgsbase`, `wrfsbase` and `wrgsbase`
+/// run at any privilege level.
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+pub const CR4_FSGSBASE: u64 = 1 << 16;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever firmware left, user code reads no counter and writes no FS or
+    /// GS base, and the rest of `CR4` stands.
+    #[test]
+    fn the_held_cr4_closes_the_counters_and_the_base_writes_to_user_code() {
+        const PAE: u64 = 1 << 5;
+        for firmware in [0, CR4_PCE | CR4_FSGSBASE | PAE, !0] {
+            let held = held_cr4(firmware, Protections::ALL);
+            assert_eq!(held & (CR4_PCE | CR4_FSGSBASE), 0, "{firmware:#x}");
+            assert_eq!(held & CR4_TSD, CR4_TSD, "{firmware:#x}");
+            assert_eq!(
+                held & Protections::ALL.cr4(),
+                Protections::ALL.cr4(),
+                "{firmware:#x}"
+            );
+            assert_eq!(held & PAE, firmware & PAE, "{firmware:#x}");
+        }
+    }
 
     #[test]
     fn each_protection_is_read_from_its_own_cpuid_bit() {

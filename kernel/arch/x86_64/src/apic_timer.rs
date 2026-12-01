@@ -37,7 +37,6 @@
 //! * Intel 8254 Programmable Interval Timer datasheet.
 
 use crate::apic::{lapic_reg, Lapic, LapicMmio};
-use tairix_abi::time::NANOS_PER_SEC;
 
 /// PIT base frequency (Hz). This is fixed by the 8254 part — the
 /// classical 14.31818 MHz / 12.
@@ -71,7 +70,17 @@ pub enum CalibrationError {
     /// window — strongly suggests the LAPIC is not actually running
     /// (timer LVT still masked, divisor mis-programmed, or no MMIO).
     NoLapicTickDetected,
+    /// The PIT's output never rose: its clock does not run, as where
+    /// firmware gates the 8254's.
+    NoPitTickDetected,
+    /// The TSC did not advance across the window.
+    NoTscTickDetected,
 }
+
+/// The polls of the PIT's output a window may take, per microsecond, before
+/// the PIT is judged not to count: one every 7 ns, where a port read of the
+/// PIT takes hundreds.
+const PIT_POLLS_PER_MICROSECOND: u64 = 150;
 
 /// PIT I/O port abstraction. Production uses [`PolledPit`]; tests use
 /// an in-memory mock (see the `tests` module, `#[cfg(test)]`-only).
@@ -126,41 +135,12 @@ pub struct Calibration {
     /// Time-stamp-counter ticks observed per second, sampled across
     /// the same PIT window as `ticks_per_second`.
     ///
-    /// Consumed by `BinArch::monotonic_ns` (Stage 2.7 follow-up (f3))
-    /// to convert an `rdtsc` reading into nanoseconds-since-boot for
-    /// the `clock_get` syscall. The conversion goes through
-    /// [`Self::tsc_ticks_to_ns`]; callers must use that helper instead
-    /// of open-coding the math so saturation behaviour is consistent.
+    /// The rate an `rdtsc` reading becomes nanoseconds since boot at, and a
+    /// deadline becomes a TSC reading at ([`tairix_arch_api::CounterRate`]).
     pub tsc_per_second: u64,
 }
 
 impl Calibration {
-    /// Convert a TSC-tick count into nanoseconds, saturating on
-    /// overflow.
-    ///
-    /// Computed as `ticks * NANOS_PER_SEC / tsc_per_second`. The
-    /// numerator overflows above `u64::MAX / NANOS_PER_SEC ≈ 1.84e10`
-    /// ticks; we promote through `u128` to avoid a panic and saturate
-    /// at `u64::MAX` on the (theoretical) overflow path. A
-    /// `tsc_per_second` of zero (host-only mock; should never appear
-    /// on bare metal because [`calibrate`] returns
-    /// [`CalibrationError::NoLapicTickDetected`] long before we'd
-    /// observe a zero TSC delta) returns `0` to keep the call site
-    /// from panicking (no `unwrap` in production
-    /// paths).
-    #[must_use]
-    pub fn tsc_ticks_to_ns(self, ticks: u64) -> u64 {
-        if self.tsc_per_second == 0 {
-            return 0;
-        }
-        let numerator = u128::from(ticks).saturating_mul(u128::from(NANOS_PER_SEC));
-        let ns = numerator / u128::from(self.tsc_per_second);
-        // `u64::try_from` saturates via `unwrap_or` so the function
-        // never panics on the overflow path;
-        // (no `expect`/`unwrap` in production paths).
-        u64::try_from(ns).unwrap_or(u64::MAX)
-    }
-
     /// One `initial_count` quantum rebased from LAPIC ticks onto the TSC, so
     /// it can be added to an `rdtsc` reading; `0` when either rate is unknown.
     #[must_use]
@@ -243,7 +223,8 @@ pub fn compute_pit_reload(period_micros: u32) -> Result<u16, CalibrationError> {
 /// # Errors
 ///
 /// Returns [`CalibrationError`] if the PIT reload would not fit in
-/// 16 bits or the LAPIC counter showed no progress during the window.
+/// 16 bits, or the PIT, the LAPIC counter or the TSC showed no progress
+/// during the window.
 pub fn calibrate<L: LapicMmio, P: PortIo, T: TscReader>(
     lapic: &mut Lapic<L>,
     pit: &mut P,
@@ -281,14 +262,10 @@ pub fn calibrate<L: LapicMmio, P: PortIo, T: TscReader>(
         .write(lapic_reg::TIMER_INITIAL_COUNT, u32::MAX);
     let tsc_start = tsc.read();
 
-    // Busy-wait until PIT channel 2 OUT goes high (port 0x61 bit 5
-    // mirrors channel 2 OUT). The mock advances this bit
-    // deterministically after a fixed number of polls.
-    loop {
-        if (pit.inb(0x61) & 0x20) != 0 {
-            break;
-        }
-    }
+    // Port 0x61 bit 5 mirrors channel 2's OUT, which rises as the window
+    // ends; a PIT that never counts must not hang the boot.
+    let budget = u64::from(calibration_window_us) * PIT_POLLS_PER_MICROSECOND;
+    let ended = (0..budget).any(|_| (pit.inb(0x61) & 0x20) != 0);
     let tsc_end = tsc.read();
 
     // Stop the LAPIC counter by writing 0 to initial-count (SDM
@@ -296,6 +273,9 @@ pub fn calibrate<L: LapicMmio, P: PortIo, T: TscReader>(
     let current = lapic.mmio_mut().read(lapic_reg::TIMER_CURRENT_COUNT);
     lapic.mmio_mut().write(lapic_reg::TIMER_INITIAL_COUNT, 0);
 
+    if !ended {
+        return Err(CalibrationError::NoPitTickDetected);
+    }
     if current == u32::MAX {
         return Err(CalibrationError::NoLapicTickDetected);
     }
@@ -313,6 +293,9 @@ pub fn calibrate<L: LapicMmio, P: PortIo, T: TscReader>(
     // be defensive against an arch port that ever wires up a
     // non-monotonic mock without violating the calibration contract.
     let tsc_observed = tsc_end.saturating_sub(tsc_start);
+    if tsc_observed == 0 {
+        return Err(CalibrationError::NoTscTickDetected);
+    }
     let tsc_per_second = tsc_observed.saturating_mul(1_000_000) / u64::from(calibration_window_us);
 
     Ok(Calibration {
@@ -413,7 +396,6 @@ mod tests {
     extern crate std;
     use crate::apic::tests_support::MockLapicMmio;
     use std::vec::Vec;
-    use tairix_abi::time::NANOS_PER_SEC_U64;
 
     /// Mock PIT that "completes" channel-2 after a fixed number of
     /// polls; each poll increments a wall-clock-like counter that
@@ -566,31 +548,42 @@ mod tests {
         );
     }
 
+    /// A PIT that never counts ends the window as a refusal, its LAPIC
+    /// counter stopped, rather than a boot spinning for ever.
     #[test]
-    fn tsc_ticks_to_ns_is_saturating_and_handles_zero_rate() {
-        let cal = Calibration {
-            ticks_per_second: 100_000,
-            initial_count: 100,
-            period_micros: 1_000,
-            tsc_per_second: 1_000_000_000, // 1 GHz
-        };
-        // 1 tick at 1 GHz -> 1 ns.
-        assert_eq!(cal.tsc_ticks_to_ns(1), 1);
-        // 1_000 ticks at 1 GHz -> 1_000 ns.
-        assert_eq!(cal.tsc_ticks_to_ns(1_000), 1_000);
-        // 1e9 ticks at 1 GHz -> 1e9 ns (exactly 1 s).
-        assert_eq!(cal.tsc_ticks_to_ns(1_000_000_000), NANOS_PER_SEC_U64);
-        // u64::MAX ticks must not panic and must saturate.
-        let _ = cal.tsc_ticks_to_ns(u64::MAX);
+    fn calibrate_fails_closed_on_a_pit_that_never_counts() {
+        let mut lapic = Lapic::new(MockLapicMmio::default());
+        lapic
+            .mmio_mut()
+            .regs
+            .insert(lapic_reg::TIMER_CURRENT_COUNT, u32::MAX - 1_000);
+        let mut pit = MockPortIo::new(u32::MAX);
+        let mut tsc = MockTsc::new(0, 1);
+        assert_eq!(
+            calibrate(&mut lapic, &mut pit, &mut tsc, 100, 10).err(),
+            Some(CalibrationError::NoPitTickDetected),
+        );
+        // The gate's read, then the window's budget.
+        assert_eq!(u64::from(pit.polls), 1 + 100 * PIT_POLLS_PER_MICROSECOND);
+        assert_eq!(
+            lapic.mmio_mut().regs.get(&lapic_reg::TIMER_INITIAL_COUNT),
+            Some(&0)
+        );
+    }
 
-        let zero = Calibration {
-            ticks_per_second: 0,
-            initial_count: 0,
-            period_micros: 0,
-            tsc_per_second: 0,
-        };
-        // A zero rate must not panic; `0` is the documented fallback.
-        assert_eq!(zero.tsc_ticks_to_ns(123_456), 0);
+    #[test]
+    fn calibrate_detects_a_tsc_that_never_advances() {
+        let mut lapic = Lapic::new(MockLapicMmio::default());
+        lapic
+            .mmio_mut()
+            .regs
+            .insert(lapic_reg::TIMER_CURRENT_COUNT, u32::MAX - 1_000);
+        let mut pit = MockPortIo::new(1);
+        let mut tsc = MockTsc::new(7, 0);
+        assert_eq!(
+            calibrate(&mut lapic, &mut pit, &mut tsc, 10_000, 1_000).err(),
+            Some(CalibrationError::NoTscTickDetected),
+        );
     }
 
     #[test]

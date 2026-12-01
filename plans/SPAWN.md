@@ -544,18 +544,14 @@ landing):**
   a placed region, verifies and releases it, then maps a region `FIXED` in
   the gap below the device window, verifies and releases it, and must be
   killed by its read of the released range, audited as a read fault. Ring-3
-  fault delivery on x86_64 required closing a
-  **production x86_64 gap**: a ring-3 CPU exception (or a hardware IRQ that
-  preempts a user task) is delivered through the IDT, for which the CPU loads
-  `TSS.RSP0` — but boot only ever set the *syscall* entry stack (loaded via
-  `swapgs`), leaving `TSS.RSP0 = 0`, so a user fault's frame-push faulted and
-  escalated to `#DF` (the trap was *undeliverable*, a security gap, §2.9/§2.17).
-  Boot now installs the dedicated, error-code-aware `#PF` entry
-  (`tairix_arch_x86_64::fault`, the x86_64 analogue of the riscv64/aarch64
-  `fault` hooks) **and** programs `TSS.RSP0` (`percpu::install_tss_rsp0`, reusing
-  the one shared stack-pivot validator `validate_kernel_rsp0`, §2.2) to the
-  same already-mapped per-CPU kernel stack the syscall path uses, bringing
-  x86_64 to the ring-3 fault-delivery parity the other ports already had.
+  fault delivery on x86_64 rests on `TSS.RSP0`, which the CPU loads for an
+  exception or interrupt taken from ring 3: boot installs the dedicated,
+  error-code-aware `#PF` entry (`tairix_arch_x86_64::fault`, the x86_64
+  analogue of the riscv64/aarch64 `fault` hooks), and `set_kernel_rsp0`
+  points `TSS.RSP0` and the `syscall` entry stack together at the same
+  already-mapped per-CPU kernel stack, behind the one shared stack-pivot
+  validator `validate_kernel_rsp0` — the ring-3 fault-delivery parity the
+  other ports have.
   Production per-task live-space retention is wired on **every** bare-metal
   port: each port's `init_spawn` (PID 1) and `spawn_producer` (the `spawn`
   syscall's children) retains the just-built arch space as a `LiveSpace`
@@ -1292,8 +1288,9 @@ this plan.
   shared board bring-up (per-CPU/GDT/TSS/IDT ordering, the dedicated
   `#PF` entry + uaccess window, NXE, park root, LAPIC calibration, the
   firmware memory map + guard-arena carve, the MADT walk, the production
-  dispatch callback **and** user-fault resolver, syscall TLS + `syscall`/
-  TSS entry, masked IO-APIC routing; every set-once install lives here,
+  dispatch callback **and** user-fault resolver, the `syscall` entry and
+  both ring-3 entry stacks, masked IO-APIC routing; every set-once install
+  lives here,
   and a second resolver occupant now refuses the boot with the typed
   `BootError::UserFaultResolverInstall` instead of a silent park) —
   returning the discovered facts (`bsp_lapic_id`, `cpu_to_lapic`,

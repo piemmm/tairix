@@ -26,30 +26,15 @@
 //!
 //! # Interrupt and GS state on entry
 //!
-//! `RFLAGS` is built with `IF` **set**, so ring 3 runs with interrupts
-//! enabled and is therefore preemptible: the periodic LAPIC-timer IRQ the
-//! production boot arms (`crate::preempt::init_local_preempt`) is taken in
-//! user mode and drives the ring-3 preempt point
-//! (`plans/PI.md` D2b-2b-A P-1c) — the x86_64 analogue of aarch64's
-//! preemptible-EL0 `SPSR` and riscv64's U-mode supervisor-timer rule. The
-//! *kernel* stays non-preemptible: it never executes `sti`, so it always
-//! runs with `IF == 0`, and a maskable timer IRQ is only ever *taken* once
-//! this `iretq` lands in ring 3 (the dispatcher gates the preempt point on
-//! the interrupted `CS` regardless). Only the LAPIC timer is unmasked at
-//! boot; device IRQs stay masked at the IO-APIC until a driver binds, so
-//! enabling `IF` in ring 3 admits no other interrupt source yet.
+//! `RFLAGS` is built with `IF` **set**, so ring 3 is preemptible: the LAPIC
+//! one-shot drives the ring-3 preempt point (`plans/PI.md` D2b-2b-A P-1c), as
+//! aarch64's preemptible-EL0 `SPSR` and riscv64's U-mode timer rule do. The
+//! kernel itself is never preempted: an interrupt taken in ring 0 only
+//! latches a reschedule, honoured on the way back to ring 3.
 //!
-//! `iretq` does **not** swap `GS`. The production syscall entry stub
-//! (`crate::syscall_entry::syscall_entry_stub`) `swapgs`es on entry and
-//! again on exit, so during normal ring-0 execution the per-CPU
-//! [`SyscallTls`](crate::syscall_entry::SyscallTls) block lives in
-//! `IA32_KERNEL_GS_BASE` (programmed by
-//! `syscall_entry::init_local_syscalls`, freestanding-only)
-//! while the active `GS` base holds the user value. Entering ring 3
-//! therefore leaves `IA32_KERNEL_GS_BASE` untouched and already correct:
-//! the next `syscall`'s `swapgs` recovers the kernel TLS exactly as it
-//! does for a ring-3 program that the kernel never re-entered. This
-//! port adds no `swapgs` of its own.
+//! Ring 0 runs with the CPU's [`CpuLocal`](crate::percpu::CpuLocal) block as
+//! its GS base, so this entry `swapgs`es the user's base back in just before
+//! its `iretq`, as every return to ring 3 does.
 
 use tairix_arch_api::{EnterUser, UserEntry};
 
@@ -154,9 +139,8 @@ pub unsafe fn set_user_thread_pointer(tls_base: u64) {
 /// Drop to ring 3 at `entry` with stack pointer `sp` and `rdi` set, and no
 /// other register holding anything the kernel left there.
 ///
-/// The transition runs on this CPU's `RSP0`, found through its TLS slot by
-/// its LAPIC id so it does not depend on the GS convention of the caller:
-/// the header of the task's extended-state area directly above is zeroed —
+/// The transition runs on this CPU's `RSP0`, read from its GS block: the
+/// header of the task's extended-state area directly above is zeroed —
 /// and under XSAVE its image's own header too, which the stack beneath it
 /// left dirty and the first XRSTOR from the area would fault on — every
 /// enabled state component is loaded from its initial state
@@ -184,21 +168,18 @@ unsafe fn enter_ring3(entry: u64, sp: u64, arg0: u64) -> ! {
         "each header is zeroed in eight stores"
     );
 
-    let cpu = crate::preempt::cpu_id_for_lapic(crate::apic::local_apic_id());
-    let tls = usize::try_from(cpu)
-        .ok()
-        .and_then(crate::syscall_entry::syscall_tls_ptr);
-    let (Some(tls), Some(config)) = (tls, crate::xstate::published()) else {
-        // SAFETY-INVARIANT: a CPU admits a user task only once it has
-        // registered its entry stack and the boot CPU has published the
-        // extended-state layout.
-        crate::panic::refuse("user mode entered on a CPU with no entry stack or extended state");
-    };
-    // SAFETY: `tls` is this CPU's registered slot, named by its own LAPIC
-    // id, which nothing else writes while this CPU runs kernel code.
+    let tls = crate::percpu::this_cpu();
+    // SAFETY: `tls` is this CPU's block, which nothing else writes while
+    // this CPU runs kernel code.
     let rsp0 = unsafe {
         (*tls).xstate_owner = 0;
         (*tls).kernel_rsp0
+    };
+    let Some(config) = crate::xstate::published().filter(|_| rsp0 != 0) else {
+        // SAFETY-INVARIANT: a CPU admits a user task only once it has set
+        // its entry stack and the boot CPU has published the extended-state
+        // layout.
+        crate::panic::refuse("user mode entered on a CPU with no entry stack or extended state");
     };
     let (xcr0_lo, xcr0_hi) = crate::msr::halves(config.xcr0());
     let fxsave = u64::from(config.flavour() == Flavour::Fxsave);
@@ -216,8 +197,10 @@ unsafe fn enter_ring3(entry: u64, sp: u64, arg0: u64) -> ! {
     // build the long-mode `iretq`
     // frame in the order the CPU pops it (SDM Vol 3A §6.14.3). The caller's
     // safety contract guarantees the mapped entry/stack and the installed
-    // selectors/TSS. `verw` reads the static selector and clears the
-    // microarchitectural buffers before ring 3 runs. `options(noreturn)`
+    // selectors/TSS. `swapgs` hands ring 3 the user's GS base and parks this
+    // CPU's block for the next entry; nothing after it reads `gs:`. `verw`
+    // reads the static selector and clears the microarchitectural buffers
+    // before ring 3 runs. `options(noreturn)`
     // matches the divergence, which is also what lets the block zero
     // registers it names no operand for.
     unsafe {
@@ -270,6 +253,7 @@ unsafe fn enter_ring3(entry: u64, sp: u64, arg0: u64) -> ! {
             "xor r13d, r13d",
             "xor r14d, r14d",
             "xor r15d, r15d",
+            "swapgs",
             "verw word ptr [rip + {verw_sel}]",
             "iretq",
             "int3",

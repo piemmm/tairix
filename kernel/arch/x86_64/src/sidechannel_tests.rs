@@ -14,7 +14,10 @@ use std::string::String;
 use std::vec::Vec;
 
 use super::SideChannel;
-use crate::interrupts::stub_align_tests::{literal, reached_by, stub, Reached};
+use crate::interrupts::stub_align_tests::{
+    literal, macro_instructions, reached_by, stub, template_macros, Reached,
+};
+use tairix_fuzzseed::asm::{invocations, template_instructions};
 
 /// Every source of the port that carries assembly.
 pub(crate) const ASM_SOURCES: &[(&str, &str)] = &[
@@ -169,11 +172,12 @@ fn the_scan_finds_each_known_return_to_user() {
     }
 }
 
-/// `verw` is the last instruction before each return that reaches ring 3:
-/// unconditionally before a return that always does, and behind the saved
-/// `CS` test in the template every interrupt stub returns through.
+/// Each return that reaches ring 3 swaps the user's GS base back in and then
+/// clears the buffers, the clear its last instruction: unconditionally
+/// before a return that always reaches ring 3, and behind the saved `CS`
+/// test in the template every interrupt stub returns through.
 #[test]
-fn every_return_to_user_clears_the_buffers_last() {
+fn every_return_to_user_restores_its_gs_base_and_clears_the_buffers_last() {
     if !SideChannel::declared_profile()
         .user_return_buffer_clear
         .is_applied()
@@ -181,31 +185,40 @@ fn every_return_to_user_clears_the_buffers_last() {
         return;
     }
     for (name, lines, at) in user_returns() {
-        let clear = match lines[..at].split_last() {
+        let (path, label) = match lines[..at].split_last() {
             Some((label, rest)) if label.ends_with(':') => {
-                let label = label.trim_end_matches(':');
-                let (clear, rest) = rest.split_last().expect("an instruction before the label");
-                let (jump, rest) = rest.split_last().expect("a branch to the label");
-                assert_eq!(
-                    jump,
-                    &format!("jz {label}f"),
-                    "{name}: only a return to ring 0 may skip the clear"
-                );
-                let (test, _) = rest.split_last().expect("the saved CS test");
-                assert_eq!(
-                    test, "testb $3, 8(%rsp)",
-                    "{name}: the branch tests the saved CS"
-                );
-                clear
+                (rest, Some(label.trim_end_matches(':')))
             }
-            Some((clear, _)) => clear,
-            None => panic!("{name}: a return with nothing before it"),
+            _ => (&lines[..at], None),
+        };
+        let [.., swap, clear] = path else {
+            panic!("{name}: a return with too little before it");
         };
         assert!(
             clear.starts_with("verw ") && clear.contains("{verw_sel}"),
-            "{name}: `{}` returns to user without clearing the buffers first",
+            "{name}: `{}` returns to user without clearing the buffers last",
             lines[at]
         );
+        assert_eq!(
+            swap.as_str(),
+            "swapgs",
+            "{name}: `{}` returns to user under this CPU's GS base",
+            lines[at]
+        );
+        if let Some(label) = label {
+            let [.., test, jump, _, _] = path else {
+                panic!("{name}: a branch with nothing to decide it");
+            };
+            assert_eq!(
+                jump,
+                &format!("jz {label}f"),
+                "{name}: only a return to ring 0 may skip the swap and the clear"
+            );
+            assert_eq!(
+                test, "testb $3, 8(%rsp)",
+                "{name}: the branch tests the saved CS"
+            );
+        }
     }
 }
 
@@ -331,39 +344,104 @@ fn every_entry_stub_zeroes_what_it_saved_before_rust_runs() {
     }
 }
 
-/// The body of the function whose header contains `header`.
-fn function_body<'a>(source: &'a str, header: &str) -> &'a str {
-    let start = source
-        .find(header)
-        .unwrap_or_else(|| panic!("no `{header}`"));
-    let rest = &source[start..];
-    &rest[..rest.find("\n}\n").expect("the function's closing brace")]
-}
-
-/// Each GS swap whose execution depends on the interrupted privilege opens
-/// with a fence, so no gs-relative access runs under a mispredicted test.
+/// Every way into the kernel runs Rust on this CPU's own GS block: the
+/// `syscall` entry swaps first, and each gate-entered stub swaps before it
+/// first calls Rust on a decision — the saved `CS` where it returns, the GS
+/// base where it diverges — fenced where the paths join, so no `gs:` access
+/// runs under a mispredicted one.
 #[test]
-fn every_privilege_dependent_gs_swap_is_fenced() {
+fn every_entry_takes_this_cpus_gs_block_before_rust_runs() {
     if !SideChannel::declared_profile()
         .user_entry_hardening
         .is_applied()
     {
         return;
     }
-    for (source, header) in [
-        (
-            include_str!("preempt.rs"),
-            "unsafe fn preempt_ring3_if_pending(",
-        ),
-        (include_str!("fault.rs"), "unsafe fn with_ring3_context<"),
-    ] {
-        let body = function_body(source, header);
-        let swap = body
-            .find("asm!(\"swapgs\"")
-            .unwrap_or_else(|| panic!("{header}: no swap"));
-        assert!(
-            body[swap..].starts_with("asm!(\"swapgs\", \"lfence\""),
-            "{header}: the privilege-dependent swap is not fenced"
+    for anchor in reached_by(Reached::Syscall) {
+        let body = stub(anchor, &[]);
+        assert_eq!(
+            body.first().map(String::as_str),
+            Some("swapgs"),
+            "{anchor}: the entry runs under the user's GS base"
         );
     }
+    for anchor in reached_by(Reached::Gate) {
+        let body = stub(anchor, &[]);
+        let call = body
+            .iter()
+            .position(|i| i.starts_with("call {"))
+            .unwrap_or_else(|| panic!("{anchor}: no call into Rust"));
+        let swap = body[..call]
+            .iter()
+            .position(|i| i == "swapgs")
+            .unwrap_or_else(|| panic!("{anchor}: Rust runs under the interrupted GS base"));
+        let jump = &body[swap - 1];
+        let label = jump
+            .strip_prefix("jz ")
+            .or_else(|| jump.strip_prefix("js "))
+            .and_then(|target| target.strip_suffix('f'))
+            .unwrap_or_else(|| panic!("{anchor}: the swap follows no decision"));
+        assert_eq!(
+            body[swap + 1],
+            format!("{label}:"),
+            "{anchor}: the paths join"
+        );
+        assert_eq!(
+            body[swap + 2],
+            "lfence",
+            "{anchor}: the decision is unfenced"
+        );
+        let decided_by: Vec<&str> = if jump.starts_with("jz ") {
+            std::vec!["testb $3, {entry_cs}(%rsp)"]
+        } else {
+            std::vec!["movl ${gs_base}, %ecx", "rdmsr", "testl %edx, %edx"]
+        };
+        assert_eq!(
+            &body[swap - 1 - decided_by.len()..swap - 1],
+            &decided_by[..],
+            "{anchor}: the swap is decided by neither the saved CS nor the GS base"
+        );
+    }
+}
+
+/// A `swapgs` stands only where the privilege changes: first in the
+/// `syscall` entry, behind an entry stub's decision, or just before a return
+/// to ring 3 clears the buffers. One anywhere else would leave ring 0 on the
+/// user's GS base.
+#[test]
+fn every_gs_swap_sits_at_a_ring_boundary() {
+    let mut runs: Vec<(String, Vec<String>)> = Vec::new();
+    for &(name, source) in ASM_SOURCES {
+        if tairix_fuzzseed::sources::is_assembly(name) {
+            runs.push((String::from(name), instructions(name, source)));
+            continue;
+        }
+        for kind in ["asm", "naked_asm", "global_asm"] {
+            for block in invocations(source, kind) {
+                runs.push((format!("{name}: {kind}!"), template_instructions(block)));
+            }
+        }
+    }
+    for template in template_macros() {
+        runs.push((format!("{template}!"), macro_instructions(template)));
+    }
+    let mut swaps = 0;
+    for (name, lines) in &runs {
+        for (at, _) in lines.iter().enumerate().filter(|(_, i)| *i == "swapgs") {
+            swaps += 1;
+            let next = lines.get(at + 1).map_or("", String::as_str);
+            let after = lines.get(at + 2).map_or("", String::as_str);
+            let entry = next == "movq %rsp, %gs:{user_rsp}";
+            let decided = at > 0
+                && (lines[at - 1].starts_with("jz ") || lines[at - 1].starts_with("js "))
+                && next.ends_with(':')
+                && after == "lfence";
+            let returning = next.starts_with("verw ");
+            assert!(
+                entry || decided || returning,
+                "{name}: a `swapgs` before `{next}` is at no ring boundary"
+            );
+        }
+    }
+    assert!(swaps >= 6, "the scan found only {swaps} swaps");
 }

@@ -8,14 +8,15 @@
 //!   registers it saved before its first call into Rust, leaving only the
 //!   arguments it chose; the syscall stub hands its trampoline a pointer
 //!   to the saved frame rather than the user's `rip`/`rbp` in registers.
-//!   The one GS swap that depends on the interrupted privilege (the
-//!   preemption path) and the ring-3 fault context's swap are each
-//!   followed by `lfence`, so a mispredicted privilege test cannot run
-//!   kernel code against the user's GS base (the SWAPGS variant).
+//!   Every gate-entered stub decides its GS swap — by the saved `CS` where
+//!   it returns, by the GS base where it diverges — and fences the join
+//!   with `lfence`, so a mispredicted decision cannot run kernel code
+//!   under the wrong GS base (the SWAPGS variant).
 //! * **Return-to-user buffer clear.** `verw` against a writable data
 //!   selector is the last instruction before every `sysretq` and every
-//!   `iretq` to ring 3. On an `MD_CLEAR` part it overwrites the store,
-//!   fill and load-port buffers; elsewhere it is a cheap segment check.
+//!   `iretq` to ring 3, just after the `swapgs` that hands ring 3 its own
+//!   GS base. On an `MD_CLEAR` part it overwrites the store, fill and
+//!   load-port buffers; elsewhere it is a cheap segment check.
 //! * **Return-to-user speculation barrier.** An `int3` follows every
 //!   `sysretq` and `iretq`, so straight-line speculation past the return
 //!   stops at a trap instead of running the kernel bytes behind it.
@@ -114,17 +115,60 @@ macro_rules! clear_entry_flags {
     };
 }
 
-/// Template text for an interrupt return with `%rsp` at the CPU frame:
-/// clear the buffers when the frame goes back to ring 3, `iretq`, and trap
-/// straight-line speculation behind it. The `naked_asm!` it is spliced
-/// into binds `verw_sel`.
+/// Template text for a returning gate stub's entry, before anything reads
+/// `gs:`: an entry from ring 3, by the saved `CS` at `{entry_cs}(%rsp)`,
+/// swaps the user's GS base out for this CPU's block. An entry from ring 0
+/// already runs on it, since every way out to ring 3 swaps back. The
+/// `naked_asm!` it is spliced into binds `entry_cs`.
 #[doc(hidden)]
 #[macro_export]
-macro_rules! iret_clearing_for_ring3 {
+macro_rules! kernel_gs_from_ring3 {
+    () => {
+        concat!(
+            "testb $3, {entry_cs}(%rsp)\n",
+            "jz 5f\n",
+            "swapgs\n",
+            "5:\n",
+            "lfence\n",
+        )
+    };
+}
+
+/// Template text for a diverging gate stub's entry, after its saves: swap
+/// in this CPU's block unless the GS base already names one. An `#NMI` or
+/// `#MC` taken between an exit's `swapgs` and its return, or a `#GP` from
+/// the return itself, arrives at CPL 0 under the user's base, so the saved
+/// `CS` cannot decide. A block's kernel-half address has its sign bit set;
+/// the user's base is zero, the only one ring 3 can load. Clobbers `%eax`,
+/// `%ecx` and `%edx`. The `naked_asm!` it is spliced into binds `gs_base`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! kernel_gs_by_base {
+    () => {
+        concat!(
+            "movl ${gs_base}, %ecx\n",
+            "rdmsr\n",
+            "testl %edx, %edx\n",
+            "js 6f\n",
+            "swapgs\n",
+            "6:\n",
+            "lfence\n",
+        )
+    };
+}
+
+/// Template text for an interrupt return with `%rsp` at the CPU frame:
+/// when the frame goes back to ring 3, hand it its GS base and clear the
+/// buffers; then `iretq`, and trap straight-line speculation behind it. The
+/// `naked_asm!` it is spliced into binds `verw_sel`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! iret_restoring_ring3 {
     () => {
         concat!(
             "testb $3, 8(%rsp)\n",
             "jz 3f\n",
+            "swapgs\n",
             "verw {verw_sel}(%rip)\n",
             "3:\n",
             "iretq\n",

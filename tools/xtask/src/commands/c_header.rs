@@ -82,13 +82,13 @@ use tairix_abi::{
     LIBRARY_ICON_MAX, LIBREF_MAX, LOAD_FLAG_PIE, LOAD_MAGIC, LOAD_MAX_NEEDED, LOAD_MAX_SEGMENTS,
     LOG_FIELDS_MAX, LOG_FIELDS_PAYLOAD_MAX, LOG_FIELD_KEY_MAX, LOG_FIELD_VALUE_MAX, LOG_LEVEL_MAX,
     LOG_MESSAGE_MAX, LOG_RECORD_HEADER_LEN, LOG_RECORD_MAX, MACHINE_ID_LEN, MANIFEST_MAGIC,
-    MANIFEST_MAX_CAPABILITIES, MEMORY_CLASS_COUNT, MIME_ENTRY_LEN, MIME_TYPE_MAX, MOD_ALT,
-    MOD_CTRL, MOD_MASK, MOD_META, MOD_SHIFT, MOUNT_FSTYPE_MAX, MOUNT_SOURCE_MAX, MOUNT_TARGET_MAX,
-    NANOS_PER_SEC, NOTICE_PAYLOAD_MAX, NO_TIMEOUT_NS, PAGE_SIZE, PLAUSIBLE_FUTURE_SECS,
-    POINTER_EDGE_UNTIMED, POINTER_INPUT_MAGIC, PORT_NAME_MAX_LEN, PROCESS_CPU_NONE,
-    PROCESS_FLAG_SANDBOXED, PROCESS_NAME_MAX, PROCESS_START_MAGIC, PROCESS_START_MAX_STRINGS,
-    PROCESS_START_MAX_STRING_LEN, PROCESS_START_MAX_TOTAL_LEN, RANDOM_REQUEST_MAX_BYTES,
-    RANDOM_RESERVE_DEFAULT_BYTES, READDIR_BATCH_MAX, RELEASE_EPOCH_SECS,
+    MANIFEST_MAX_CAPABILITIES, MAP_FLOOR, MEMORY_CLASS_COUNT, MIME_ENTRY_LEN, MIME_TYPE_MAX,
+    MOD_ALT, MOD_CTRL, MOD_MASK, MOD_META, MOD_SHIFT, MOUNT_FSTYPE_MAX, MOUNT_SOURCE_MAX,
+    MOUNT_TARGET_MAX, NANOS_PER_SEC, NOTICE_PAYLOAD_MAX, NO_TIMEOUT_NS, PAGE_SIZE,
+    PLAUSIBLE_FUTURE_SECS, POINTER_EDGE_UNTIMED, POINTER_INPUT_MAGIC, PORT_NAME_MAX_LEN,
+    PROCESS_CPU_NONE, PROCESS_FLAG_SANDBOXED, PROCESS_NAME_MAX, PROCESS_START_MAGIC,
+    PROCESS_START_MAX_STRINGS, PROCESS_START_MAX_STRING_LEN, PROCESS_START_MAX_TOTAL_LEN,
+    RANDOM_REQUEST_MAX_BYTES, RANDOM_RESERVE_DEFAULT_BYTES, READDIR_BATCH_MAX, RELEASE_EPOCH_SECS,
     RESOURCE_LIMITS_REPORT_LEN, RLIMIT_INFINITY, RXE_PAGE_SIZE, SEG_FLAG_EXEC, SEG_FLAG_READ,
     SEG_FLAG_WRITE, SPAWN_UID_INHERIT, STDINFO_FD, STDINFO_VERSION_CURRENT, STDINFO_VERSION_V1,
     SYSCALLS, SYSCALL_MAX_ARGS, SYSCALL_TABLE_HASH_LEN, SYSINFO_MAX_PAYLOAD_LEN,
@@ -586,10 +586,11 @@ fn generate_rlimit() -> String {
 /// `tairix_memory.h` — the page granule and the anonymous-memory `mem_map`
 /// flag bits (`plans/SPAWN.md` SP5).
 ///
-/// Declares the granule a mapping length rounds up to (`TAIRIX_PAGE_SIZE`) and
-/// the single defined `mem_map` flag bit (`TAIRIX_MAP_FLAG_*`, read from
-/// [`MapFlags`]). The flag register is a `uint32_t`, matching the `U32`
-/// argument the `tairix_sys_mem_map` prototype carries.
+/// Declares the granule a mapping length rounds up to (`TAIRIX_PAGE_SIZE`), the
+/// lowest address a mapping may occupy (`TAIRIX_MAP_FLOOR`) and the single
+/// defined `mem_map` flag bit (`TAIRIX_MAP_FLAG_*`, read from [`MapFlags`]).
+/// The flag register is a `uint32_t`, matching the `U32` argument the
+/// `tairix_sys_mem_map` prototype carries.
 fn generate_memory() -> String {
     use std::fmt::Write as _;
     let mut out = banner("Page granule and mem_map flag bits (plans/SPAWN.md SP5).");
@@ -598,6 +599,10 @@ fn generate_memory() -> String {
 
     out.push_str("/* Page granule: mem_map rounds a mapping length up to this. */\n");
     let _ = writeln!(out, "#define TAIRIX_PAGE_SIZE ((uintptr_t){PAGE_SIZE}u)");
+    out.push('\n');
+
+    out.push_str("/* The lowest address a mapping may occupy: a FIXED map below it fails. */\n");
+    let _ = writeln!(out, "#define TAIRIX_MAP_FLOOR ((uintptr_t){MAP_FLOOR:#x}u)");
     out.push('\n');
 
     out.push_str(
@@ -5511,6 +5516,12 @@ mod tests {
                 "#define TAIRIX_PAGE_SIZE ((uintptr_t){PAGE_SIZE}u)"
             )),
             "page granule: {h}"
+        );
+        assert!(
+            h.contains(&format!(
+                "#define TAIRIX_MAP_FLOOR ((uintptr_t){MAP_FLOOR:#x}u)"
+            )),
+            "mapping floor: {h}"
         );
         // The flag bit value is read from lib/abi, never re-typed.
         assert!(

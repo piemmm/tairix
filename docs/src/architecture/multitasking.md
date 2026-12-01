@@ -355,25 +355,21 @@ starve the very continuation the scheduler correctly readied.
 ### Two ring-3 tasks timeshare a CPU on x86_64 (`plans/PI.md` X2)
 
 The same two-task timeshare on x86_64 needs one extra, x86_64-specific piece
-of the kthread runtime, because the x86_64 `syscall` entry flips a per-CPU
-register convention (`swapgs`) that stays flipped for the duration of a
-handler. When a user kthread parks *mid-handler*, the dispatcher may enter a
-**different** task whose own `enter_user` path does no `swapgs`, so that
-task's next `syscall` would observe an unbalanced GS-swap and fault. The
-arch-neutral fix is a cooperative-park hook pair on
-`tairix_arch_api::ContextSwitch` — `enter_cooperative_park` /
+of the kthread runtime: a task that parks *mid-handler* leaves user state in
+the CPU's registers — its extended (FPU and SIMD) state — that the next task
+to run would overwrite. The arch-neutral seam is a cooperative-park hook pair
+on `tairix_arch_api::ContextSwitch` — `enter_cooperative_park` /
 `leave_cooperative_park`, both **default no-op** — that the kthread runtime
 calls around the suspend switch of a thread that has entered user mode (a
-mid-handler park; body code never entered the convention and skips it).
-They are the exact
-analogue of the `pre_resume`
-stack-top argument: a seam ports that need nothing (aarch64 saves its return
-state in the trap frame; riscv64 has no cooperative mid-handler park yet)
-leave at the default, and only x86_64 overrides — there with a `swapgs` that
-balances the GS convention across the park. The x86_64 durable user-`%rsp`
-save also moves onto each task's own kernel-stack frame so a parked task's
-saved user stack pointer is not clobbered by another task's syscall through
-the shared per-CPU slot. Both fixes are detailed on [the x86_64 platform
+mid-handler park; body code has no user state and skips it). They are the
+exact analogue of the `pre_resume` stack-top argument: a seam ports that need
+nothing (aarch64 saves its return state in the trap frame; riscv64 has no
+cooperative mid-handler park yet) leave at the default, and only x86_64
+overrides — there to save the parking task's extended state and mark it for
+loading on its way back to ring 3. The x86_64 durable user-`%rsp` save lives
+on each task's own kernel-stack frame, so a parked task's saved user stack
+pointer is never clobbered by another task's syscall through the per-CPU
+slot. Both are detailed on [the x86_64 platform
 page](../platform/x86_64.md) ("Two-task ring-3 timeshare") and proven by
 the scheduling vertical on that port.
 

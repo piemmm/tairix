@@ -2,18 +2,11 @@
 //!
 //! Implements the Arch HAL [`PerCpu`](tairix_arch_api::PerCpu) surface
 //! for x86_64 over the **GS base** — the `IA32_GS_BASE` MSR
-//! (`0xC000_0101`). While running in the kernel the active GS base is the
-//! per-CPU anchor (the syscall stub's `swapgs` makes the kernel's per-CPU
-//! TLS the active base on entry; see [`crate::syscall_entry`]), so
-//! reading and writing `IA32_GS_BASE` reads and writes the calling CPU's
-//! per-CPU word. This slice keeps that MSR access in one place so the
-//! architecture-neutral kernel reaches the per-CPU word through the one
-//! HAL trait.
-//!
-//! This is distinct from [`crate::percpu`], which owns the per-CPU GDT /
-//! IDT / IST-stack bring-up; that module's `SyscallTls` block is *what*
-//! the GS base points at, while this slice is the generic read/write of
-//! the base register itself.
+//! (`0xC000_0101`). Throughout ring 0 the GS base is the calling CPU's
+//! anchor, its [`crate::percpu::CpuLocal`] block: every entry from ring 3
+//! `swapgs`es the user's base out and every return swaps it back. This
+//! slice is the generic read and write of that register, which
+//! [`crate::percpu`]'s bring-up owns.
 //!
 //! The stored word is opaque to this surface (see the
 //! [`PerCpu`](tairix_arch_api::PerCpu) trait docs). On the host build
@@ -24,10 +17,8 @@ use core::sync::atomic::AtomicUsize;
 
 use tairix_arch_api::PerCpu;
 
-/// The `IA32_GS_BASE` MSR (Intel SDM Vol 4 §2.1): the base address the
-/// `gs:` segment prefix adds while in kernel mode.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub const IA32_GS_BASE: u32 = 0xC000_0101;
+use crate::percpu::IA32_GS_BASE;
 
 /// x86_64 implementation of the Arch HAL per-CPU storage surface.
 ///

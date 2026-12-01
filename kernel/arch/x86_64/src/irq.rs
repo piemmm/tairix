@@ -254,10 +254,12 @@ pub fn msi_message(vector: u8, destination: u8) -> MsiMessage {
 ///      the next delivery on the same vector can stack.
 ///
 /// The shared trampoline every per-vector stub in `external_irq.s` pushes its
-/// vector and jumps to: save the GPRs and the SSE state, zero the registers
-/// it passes no argument in, dispatch under the kernel `MXCSR`, load a
-/// pending extended state on the way back to ring 3, restore, drop the
-/// vector word, and return through [`crate::iret_clearing_for_ring3`].
+/// vector and jumps to: take this CPU's GS block if the interrupt came from
+/// ring 3 ([`crate::kernel_gs_from_ring3`]), save the GPRs and the SSE state,
+/// zero the registers it passes no argument in, dispatch under the kernel
+/// `MXCSR`, load a pending extended state on the way back to ring 3,
+/// restore, drop the vector word, and return through
+/// [`crate::iret_restoring_ring3`].
 ///
 /// On entry the vector word sits on the CPU frame, which leaves `%rsp`
 /// 16-byte aligned, so after the fifteen GPRs a pad word re-aligns it for the
@@ -271,6 +273,7 @@ pub fn msi_message(vector: u8, destination: u8) -> MsiMessage {
 #[no_mangle]
 pub unsafe extern "C" fn tairix_arch_x86_64_external_irq_common() {
     core::arch::naked_asm!(
+        crate::kernel_gs_from_ring3!(),
         "pushq %rax",
         "pushq %rcx",
         "pushq %rdx",
@@ -316,9 +319,10 @@ pub unsafe extern "C" fn tairix_arch_x86_64_external_irq_common() {
         "popq %rcx",
         "popq %rax",
         "addq $8, %rsp",
-        crate::iret_clearing_for_ring3!(),
+        crate::iret_restoring_ring3!(),
         vector = const core::mem::size_of::<SavedRegs>(),
         dispatch = sym tairix_arch_x86_64_external_irq_dispatch,
+        entry_cs = const crate::interrupts::WORD_ENTRY_CS,
         fp_frame = const crate::fpu::FP_FRAME_BYTES,
         fp_mxcsr = const crate::fpu::FP_FRAME_MXCSR,
         kernel_mxcsr = sym crate::fpu::KERNEL_MXCSR,
@@ -365,15 +369,11 @@ unsafe extern "C" fn tairix_arch_x86_64_external_irq_dispatch(regs: *mut SavedRe
     // *after* the EOI above so the in-service bit is released before any
     // context switch. This is what lets a device IRQ (e.g. a keystroke)
     // preempt a CPU-bound ring-3 task that issues no syscall.
-    let cpu_id = crate::preempt::current_cpu_id_from_lapic();
-    // Locate the CPU-pushed `InterruptStackFrame`. Unlike the timer stub,
-    // the external-IRQ trampoline's per-vector stub pushed the synthetic
-    // **vector qword** between the `SavedRegs` block and the CPU frame, so
-    // the frame sits one extra qword above `regs`. Passing the raw `regs`
-    // (as the timer path does) would read that vector qword as the frame's
-    // `rip`/`cs` and mis-decide ring-3, running an unbalanced `swapgs` — the
-    // D7 triple fault. Account for the vector qword here so
-    // `preempt_ring3_if_pending` reads the true interrupted `CS`.
+    let cpu_id = crate::percpu::current_cpu();
+    // Unlike the timer stub's, this trampoline's per-vector stub pushed a
+    // vector qword between the `SavedRegs` block and the CPU frame, so the
+    // frame sits one qword higher; reading the qword as `CS` (the D7 triple
+    // fault) would preempt the kernel.
     //
     // SAFETY: `regs` is the live saved-regs block the trampoline pushed at
     // the current `%rsp`; the vector qword lies at `regs +
@@ -419,9 +419,9 @@ mod tests {
     /// `tairix_arch_x86_64_external_irq_dispatch` must locate the frame at
     /// `regs + size_of::<SavedRegs>() + EXTERNAL_VECTOR_QWORD_BYTES`. Reading
     /// it one qword too low (as the timer path, which pushes no vector
-    /// qword, correctly does) mis-decoded the interrupted `CS` and ran an
-    /// unbalanced `swapgs` — the triple fault. Pin the two sizes the offset
-    /// is built from so a layout change can't silently reintroduce it.
+    /// qword, correctly does) mis-decodes the interrupted `CS`. Pin the two
+    /// sizes the offset is built from so a layout change can't silently
+    /// reintroduce it.
     #[test]
     fn external_irq_frame_sits_one_vector_qword_above_saved_regs() {
         use crate::interrupts::{InterruptStackFrame, SavedRegs};

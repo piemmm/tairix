@@ -445,6 +445,14 @@ pub(crate) const WORD_ISR_FRAME_CS: usize = ISR_FRAME_CS + 16;
 /// [`ISR_FRAME_TOP`] for the same stub.
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 pub(crate) const WORD_ISR_FRAME_TOP: usize = ISR_FRAME_TOP + 16;
+/// Offset from a stub's `%rsp` at its first instruction to the saved `CS`,
+/// for a stub the CPU frame alone was pushed for.
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+pub(crate) const ENTRY_CS: usize = core::mem::offset_of!(InterruptStackFrame, cs);
+/// [`ENTRY_CS`] for a stub entered with one word — an error code or a vector
+/// — below the CPU frame.
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+pub(crate) const WORD_ENTRY_CS: usize = ENTRY_CS + 8;
 
 /// Emit a vector-specific ISR stub.
 ///
@@ -452,8 +460,10 @@ pub(crate) const WORD_ISR_FRAME_TOP: usize = ISR_FRAME_TOP + 16;
 /// `pub unsafe extern "C" fn my_handler()` that the IDT can address
 /// directly. On entry the stub:
 ///
-/// 1. Saves the 15 architectural GPRs in the exact order pinned by
-///    [`SavedRegs`], and passes their block to the dispatcher in `%rdi`.
+/// 1. Swaps in this CPU's GS block if the interrupt came from ring 3
+///    ([`crate::kernel_gs_from_ring3`]), then saves the 15 architectural
+///    GPRs in the exact order pinned by [`SavedRegs`], and passes their
+///    block to the dispatcher in `%rdi`.
 /// 2. Saves the interrupted SSE state and runs the dispatcher under the
 ///    kernel `MXCSR` (`crate::fp_frame_save`). Long mode aligns `%rsp` to
 ///    16 before it pushes the five-word frame, so after the fifteen GPRs it
@@ -464,7 +474,7 @@ pub(crate) const WORD_ISR_FRAME_TOP: usize = ISR_FRAME_TOP + 16;
 ///    `unsafe extern "C" fn(*mut SavedRegs)`.
 /// 4. Returning to ring 3, loads the task's extended state if its park left
 ///    it pending (`crate::xstate`); then restores the SSE state and the
-///    GPRs, and `iretq`s through [`crate::iret_clearing_for_ring3`].
+///    GPRs, and `iretq`s through [`crate::iret_restoring_ring3`].
 ///
 /// The macro is the only sanctioned way to produce a per-vector stub
 /// (no convenience wrappers — no shoe-
@@ -500,6 +510,7 @@ macro_rules! define_isr {
         #[no_mangle]
         pub unsafe extern "C" fn $name() {
             core::arch::naked_asm!(
+                $crate::kernel_gs_from_ring3!(),
                 "pushq %rax",
                 "pushq %rcx",
                 "pushq %rdx",
@@ -542,8 +553,9 @@ macro_rules! define_isr {
                 "popq %rdx",
                 "popq %rcx",
                 "popq %rax",
-                $crate::iret_clearing_for_ring3!(),
+                $crate::iret_restoring_ring3!(),
                 dispatch = sym $dispatch,
+                entry_cs = const $crate::interrupts::ENTRY_CS,
                 fp_frame = const $crate::fpu::FP_FRAME_BYTES,
                 fp_mxcsr = const $crate::fpu::FP_FRAME_MXCSR,
                 kernel_mxcsr = sym $crate::fpu::KERNEL_MXCSR,
@@ -599,6 +611,7 @@ macro_rules! exception_isr_body {
                 "pushq %r13",
                 "pushq %r14",
                 "pushq %r15",
+                $crate::kernel_gs_by_base!(),
                 // Above the 15 saved GPRs (120 bytes) sit the error code,
                 // then the CPU-pushed frame: rip, cs, rflags, rsp, ss.
                 "movq ${vector}, %rdi",
@@ -629,6 +642,7 @@ macro_rules! exception_isr_body {
                 "ud2",
                 vector = const $vector,
                 dispatch = sym $dispatch,
+                gs_base = const $crate::percpu::IA32_GS_BASE,
                 kernel_mxcsr = sym $crate::fpu::KERNEL_MXCSR,
                 smap = const $crate::protection::Protections::SMAP.bits(),
                 in_force = sym $crate::protection::IN_FORCE,
@@ -649,8 +663,9 @@ macro_rules! exception_isr_body {
 ///
 /// The `error_code` marker is written for the vectors the CPU pushes one
 /// for (`8`, `10`–`14`, `17`, `21` — Intel SDM Vol 3A §6.13); a stub
-/// without it pushes a synthetic zero so the frame layout is uniform. The
-/// dispatcher must be
+/// without it pushes a synthetic zero so the frame layout is uniform. After
+/// its saves the stub takes this CPU's GS block by the GS base
+/// ([`crate::kernel_gs_by_base`]). The dispatcher must be
 /// `extern "C" fn(u64, u64, u64, u64, *const SavedRegs, u64) -> !`; this is
 /// the exception counterpart of [`crate::define_isr`], whose stubs resume
 /// through `iretq` and therefore cannot carry an error code.
@@ -692,9 +707,11 @@ extern "C" fn default_interrupt(_saved_regs: *mut SavedRegs) -> ! {
 }
 
 /// The single fail-closed thunk every default IDT slot points at: it saves
-/// the 15 GPRs in the [`SavedRegs`] order and reaches `default_interrupt`
-/// with a pointer to them under the kernel `MXCSR`, aligned whatever the
-/// delivery left. The callee diverges, so nothing is restored.
+/// the 15 GPRs in the [`SavedRegs`] order, takes this CPU's GS block as an
+/// exception stub does ([`crate::kernel_gs_by_base`]), and reaches
+/// `default_interrupt` with a pointer to them under the kernel `MXCSR`,
+/// aligned whatever the delivery left. The callee diverges, so nothing is
+/// restored.
 ///
 /// # Safety
 ///
@@ -720,6 +737,7 @@ pub unsafe extern "C" fn tairix_arch_x86_64_isr_default() {
         "pushq %r13",
         "pushq %r14",
         "pushq %r15",
+        crate::kernel_gs_by_base!(),
         "movq %rsp, %rdi",
         "andq $-16, %rsp",
         "ldmxcsr {kernel_mxcsr}(%rip)",
@@ -733,6 +751,7 @@ pub unsafe extern "C" fn tairix_arch_x86_64_isr_default() {
         "call {handler}",
         "ud2",
         handler = sym default_interrupt,
+        gs_base = const crate::percpu::IA32_GS_BASE,
         kernel_mxcsr = sym crate::fpu::KERNEL_MXCSR,
         smap = const crate::protection::Protections::SMAP.bits(),
         in_force = sym crate::protection::IN_FORCE,

@@ -509,8 +509,8 @@ pub(crate) unsafe fn init_cpu() -> Result<(), InitError> {
 ///
 /// # Safety
 ///
-/// On the parking user task's own control flow in the in-handler GS
-/// convention, with this CPU's `RSP0` the task's.
+/// On the parking user task's own control flow, with this CPU's `RSP0` the
+/// task's.
 #[cfg(all(target_arch = "x86_64", target_os = "none", feature = "sched-arch"))]
 pub(crate) unsafe fn park_current() {
     let Some(config) = published() else {
@@ -519,10 +519,9 @@ pub(crate) unsafe fn park_current() {
         // the task's registers to the next one.
         crate::panic::refuse("a user task parked before the extended-state layout was published");
     };
-    // SAFETY: the in-handler convention puts this CPU's TLS block in GS.
-    let tls = unsafe { crate::syscall_entry::this_cpu_tls() };
-    // SAFETY: `tls` is this CPU's registered block, and its `RSP0` is the
-    // running task's area base, carved by `rsp0_below`.
+    let tls = crate::percpu::this_cpu();
+    // SAFETY: `tls` is this CPU's block, and its `RSP0` is the running
+    // task's area base, carved by `rsp0_below`.
     unsafe {
         let area = (*tls).kernel_rsp0;
         if !park(&mut *(area as *mut AreaHeader), (*tls).cpu_index) {
@@ -541,9 +540,9 @@ pub(crate) unsafe fn park_current() {
 /// As `park_current`, on the resumed task's control flow.
 #[cfg(all(target_arch = "x86_64", target_os = "none", feature = "sched-arch"))]
 pub(crate) unsafe fn resume_current() {
+    let tls = crate::percpu::this_cpu();
     // SAFETY: as in `park_current`.
     unsafe {
-        let tls = crate::syscall_entry::this_cpu_tls();
         let area = (*tls).kernel_rsp0;
         let owner_slot = core::ptr::addr_of_mut!((*tls).xstate_owner);
         resume(

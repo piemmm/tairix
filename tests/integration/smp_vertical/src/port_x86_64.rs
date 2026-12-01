@@ -54,12 +54,14 @@ impl Port for X86_64 {
 
 impl Shootdown for X86_64 {}
 
-/// Make the calling AP `cpu` fit to run the kernel: its per-CPU GDT and IDT,
-/// the shootdown handler in that IDT, and its LAPIC software-enabled.
+/// Make the calling AP `cpu` fit to run the kernel: its per-CPU GS block,
+/// GDT and IDT, the shootdown handler in that IDT, and its LAPIC
+/// software-enabled.
 ///
 /// # Errors
 ///
-/// [`Refusal::Join`] when its tables or the handler cannot be installed.
+/// [`Refusal::Join`] when its tables or the handler cannot be installed, or
+/// its GS block names another CPU than the one its APIC id does.
 ///
 /// # Safety
 ///
@@ -71,6 +73,9 @@ pub unsafe fn join(cpu: CpuId) -> Result<(), Refusal> {
     unsafe {
         percpu::init(index).map_err(|_| Refusal::Join)?;
         tlb_shootdown::init_local_tlb_shootdown(index).map_err(|_| Refusal::Join)?;
+    }
+    if percpu::current_cpu() != cpu {
+        return Err(Refusal::Join);
     }
     Lapic::new(LocalApic).software_enable(LAPIC_SWENABLE);
     Ok(())

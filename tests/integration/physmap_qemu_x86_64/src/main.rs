@@ -111,7 +111,9 @@ mod kernel {
         // The user address an identity map would have collided with maps an
         // *unrelated* frame, and it lies in a different root slot from the
         // map's own address.
-        let alias_va = (tairix_kernel::x86_64::USER_VA_TOP >> 1) + probe_phys;
+        let alias_va = (tairix_kernel::x86_64::USER_VA_TOP / 2)
+            .next_multiple_of(paging::PAGE_SIZE as u64)
+            + probe_phys;
         let other_phys = probe_phys + 4096;
         if process
             .map_page(alias_va, other_phys, PageFlags::READ | PageFlags::USER)

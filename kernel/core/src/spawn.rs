@@ -1474,6 +1474,7 @@ mod tests {
             8,
             VirtAddr::new(0),
             0,
+            VirtAddr::new(crate::procspace::HOST_USER_VA_TOP),
         )
         .expect("windows are valid")
     }

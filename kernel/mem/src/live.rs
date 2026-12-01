@@ -37,6 +37,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{Range, RangeInclusive};
 
+use tairix_abi::MAP_FLOOR;
 use tairix_collections::{OrderedSet, RangeSet};
 use tairix_inline::ArrayVec;
 use tairix_log::Sink;
@@ -237,7 +238,9 @@ pub trait LiveUserSpace: Send {
     /// # Errors
     ///
     /// [`LiveSpaceError::Anon`] — [`AnonError::ZeroLength`] for a zero page
-    /// count, [`AnonError::Unaligned`] for a misaligned base.
+    /// count, [`AnonError::Unaligned`] for a misaligned base, and
+    /// [`AnonError::OutsideUserSpace`] for a region that leaves the user
+    /// address space.
     fn reserve_anonymous_at(
         &mut self,
         base_va: u64,
@@ -778,6 +781,9 @@ pub struct LiveSpace<P: PageTable, M: PhysMap> {
     /// tear down, so a release by extent never reaches a frame another kind
     /// of mapping owns.
     fixed: RangeSet<u64>,
+    /// The first address past the user address space, which every window and
+    /// caller-placed reservation lies below.
+    user_va_top: u64,
 }
 
 /// Where the anonymous range a release names is held.
@@ -899,14 +905,14 @@ impl<P: PageTable, M: PhysMap> LiveSpace<P, M> {
     /// Whether `extent`, the `page_count` pages from `base_va`, touches a
     /// window, a caller-placed reservation, or a mapped page of this space.
     fn overlaps_held(&self, base_va: u64, page_count: u64, extent: &Range<u64>) -> bool {
-        let windows = [
-            Some(self.mmio.span()),
-            Some(self.anon.span()),
-            Some(self.dma.span()),
-            Some(self.shared.span()),
-            self.file.as_ref().map(AnonWindowMap::span),
-            self.code.as_ref().map(AnonWindowMap::span),
-        ];
+        let windows = window_spans(
+            &self.mmio,
+            &self.anon,
+            &self.dma,
+            &self.shared,
+            self.file.as_ref(),
+            self.code.as_ref(),
+        );
         if windows
             .into_iter()
             .flatten()
@@ -936,16 +942,19 @@ impl<P: PageTable, M: PhysMap> LiveSpace<P, M> {
     /// the range non-`FIXED` anonymous mappings are placed into
     /// ([`AnonWindowMap`]), and
     /// `[dma_window_base, dma_window_base + dma_window_pages * PAGE_SIZE)` the
-    /// range guarded DMA buffers are carved into ([`DmaWindowMap`]). All
-    /// three windows must lie in the task's own free user virtual space,
-    /// clear of each other, its image, and its stack.
+    /// range guarded DMA buffers are carved into ([`DmaWindowMap`]), and so on
+    /// for the shared, file and code windows. Every window must lie in the
+    /// task's own free user virtual space, clear of each other, its image, and
+    /// its stack, between [`tairix_abi::MAP_FLOOR`] and `user_va_top`, the
+    /// first address past the port's user address space.
     ///
     /// # Errors
     ///
     /// [`MmioError::InvalidMapConfig`] if any window is misconfigured
-    /// (zero pages, a base that is not page-aligned, or a size that
-    /// overflows the address space). The space is torn down first, so the
-    /// frames and page tables it holds go back rather than with it.
+    /// (zero pages, a base that is not page-aligned, a size that overflows
+    /// the address space, or a span outside the user address space). The
+    /// space is torn down first, so the frames and page tables it holds go
+    /// back rather than with it.
     // Each argument is a *distinct* piece of the retained space the
     // architecture spawn producer threads explicitly — the live arch space,
     // the direct map, the frame allocator, and the three guarded windows'
@@ -971,6 +980,7 @@ impl<P: PageTable, M: PhysMap> LiveSpace<P, M> {
         file_window_pages: usize,
         code_window_base: VirtAddr,
         code_window_pages: usize,
+        user_va_top: VirtAddr,
     ) -> Result<Self, MmioError> {
         // Every window is checked before the space is retained, each refusal
         // the one configuration fault the spawn producer handles. The
@@ -995,7 +1005,19 @@ impl<P: PageTable, M: PhysMap> LiveSpace<P, M> {
                 AnonWindowMap::new(code_window_base, code_window_pages).map(Some)
             },
         );
-        let (Ok(mmio), Ok(anon), Ok(dma), Ok(shared), Ok(file), Ok(code)) = windows else {
+        let user_va_top = user_va_top.as_u64();
+        let windows = match windows {
+            (Ok(mmio), Ok(anon), Ok(dma), Ok(shared), Ok(file), Ok(code))
+                if window_spans(&mmio, &anon, &dma, &shared, file.as_ref(), code.as_ref())
+                    .into_iter()
+                    .flatten()
+                    .all(|span| span.start >= MAP_FLOOR && span.end <= user_va_top) =>
+            {
+                Some((mmio, anon, dma, shared, file, code))
+            }
+            _ => None,
+        };
+        let Some((mmio, anon, dma, shared, file, code)) = windows else {
             // SAFETY: the space was handed over by value and nothing retains
             // it, so nothing can make it active again or reach into its
             // tables; every entry is flushed here before its frame goes, and a
@@ -1023,6 +1045,7 @@ impl<P: PageTable, M: PhysMap> LiveSpace<P, M> {
             committed_unbacked: 0,
             growable: OrderedSet::new(),
             fixed: RangeSet::new(),
+            user_va_top,
         })
     }
 
@@ -1254,6 +1277,9 @@ where
         // tears it down by extent can only reach pages the anonymous path
         // backed there. Validate first, before charging the commitment.
         let extent = fixed_extent(base_va, page_count)?;
+        if extent.start < MAP_FLOOR || extent.end > self.user_va_top {
+            return Err(LiveSpaceError::Anon(AnonError::OutsideUserSpace));
+        }
         if self.overlaps_held(base_va, page_count, &extent) {
             return Err(LiveSpaceError::Anon(AnonError::Overlap));
         }
@@ -1753,6 +1779,26 @@ fn page_span(span: &Range<u64>) -> Option<RangeInclusive<Page>> {
     Some(first..=last)
 }
 
+/// The address ranges a live space's windows span; the two optional ones are
+/// absent where the space has none.
+fn window_spans(
+    mmio: &MmioWindowMap,
+    anon: &AnonWindowMap,
+    dma: &DmaWindowMap,
+    shared: &MmioWindowMap,
+    file: Option<&AnonWindowMap>,
+    code: Option<&AnonWindowMap>,
+) -> [Option<Range<u64>>; 6] {
+    [
+        Some(mmio.span()),
+        Some(anon.span()),
+        Some(dma.span()),
+        Some(shared.span()),
+        file.map(AnonWindowMap::span),
+        code.map(AnonWindowMap::span),
+    ]
+}
+
 /// The byte extent of the `page_count` pages from `base_va`, checked.
 fn fixed_extent(base_va: u64, page_count: u64) -> Result<Range<u64>, LiveSpaceError> {
     if page_count == 0 {
@@ -1902,6 +1948,7 @@ mod tests {
     use crate::test_fixture::{custody, frame_backing};
     use crate::uaccess::{copy_in, copy_out};
     use crate::vmm::{AddressSpace, HostPageTable, Page, VirtAddr};
+    use tairix_abi::MAP_FLOOR;
     use tairix_sync::Once;
 
     extern crate std;
@@ -2007,6 +2054,9 @@ mod tests {
     const CODE_WINDOW_BASE: u64 = 0x4_0000_0000;
     const CODE_WINDOW_PAGES: usize = 64;
 
+    /// The first address past the test space's user address space.
+    const USER_VA_TOP: u64 = 1 << 39;
+
     macro_rules! live_space {
         () => {{
             let (frames, _simmap) = backing!();
@@ -2027,6 +2077,7 @@ mod tests {
                 FILE_WINDOW_PAGES,
                 VirtAddr::new(0),
                 0,
+                VirtAddr::new(USER_VA_TOP),
             )
             .expect("a page-aligned, non-zero window is valid")
         }};
@@ -2050,7 +2101,7 @@ mod tests {
     #[test]
     fn unmap_anonymous_releases_the_whole_region() {
         let mut live = live_space!();
-        let base = 0x4000;
+        let base = MAP_FLOOR;
         live.reserve_anonymous_at(base, 4).expect("reserve");
         live.map_anonymous(base, 4).expect("map");
         assert_eq!(live.space().mapped_pages(), 4);
@@ -2062,7 +2113,7 @@ mod tests {
     #[test]
     fn unmap_of_a_sparsely_resident_range_reclaims_only_the_resident_pages() {
         let mut live = live_space!();
-        let base = 0x4000;
+        let base = MAP_FLOOR;
         // A demand-paged region: two of the three pages ever faulted in (the
         // fault path backs one page at a time via `map_anonymous`), so the
         // third is a never-touched reservation page.
@@ -2084,9 +2135,10 @@ mod tests {
         let mut live = live_space!();
         let page = PAGE_SIZE as u64;
         let overlap = Err(LiveSpaceError::Anon(AnonError::Overlap));
-        live.reserve_anonymous_at(0x4000, 2)
+        let free = MAP_FLOOR + 4 * page;
+        live.reserve_anonymous_at(free, 2)
             .expect("free address space");
-        for (at, pages) in [(0x4000, 1), (0x5000, 4), (0x3000, 2)] {
+        for (at, pages) in [(free, 1), (free + page, 4), (free - page, 2)] {
             assert_eq!(live.reserve_anonymous_at(at, pages), overlap, "{at:#x}");
         }
         let image = 0x10_0000;
@@ -2108,8 +2160,8 @@ mod tests {
             );
         }
         assert_eq!(
-            live.reserve_anonymous_at(0x6000, 2),
-            Ok(0x6000),
+            live.reserve_anonymous_at(free + 2 * page, 2),
+            Ok(free + 2 * page),
             "beside one is free"
         );
     }
@@ -2154,18 +2206,19 @@ mod tests {
         let not_mapped = Err(LiveSpaceError::Anon(AnonError::NotMapped));
         assert_eq!(live.unmap_anonymous(image, 2, &mut Unpublished), not_mapped);
         assert_eq!(live.space().mapped_pages(), 2, "nothing was torn down");
-        live.reserve_anonymous_at(0x4000, 2).expect("reserved");
+        let page = PAGE_SIZE as u64;
+        live.reserve_anonymous_at(MAP_FLOOR, 2).expect("reserved");
         assert_eq!(
-            live.unmap_anonymous(0x4000, 3, &mut Unpublished),
+            live.unmap_anonymous(MAP_FLOOR, 3, &mut Unpublished),
             not_mapped
         );
-        live.unmap_anonymous(0x4000, 1, &mut Unpublished)
+        live.unmap_anonymous(MAP_FLOOR, 1, &mut Unpublished)
             .expect("part of it");
         assert_eq!(
-            live.unmap_anonymous(0x4000, 1, &mut Unpublished),
+            live.unmap_anonymous(MAP_FLOOR, 1, &mut Unpublished),
             not_mapped
         );
-        live.unmap_anonymous(0x5000, 1, &mut Unpublished)
+        live.unmap_anonymous(MAP_FLOOR + page, 1, &mut Unpublished)
             .expect("the rest");
         assert_eq!(live.space().mapped_pages(), 2);
     }
@@ -2383,7 +2436,7 @@ mod tests {
     #[test]
     fn reserve_anonymous_at_validates_shape_and_commits_nothing() {
         let mut live = live_space!();
-        let base = 0x8000;
+        let base = MAP_FLOOR;
         assert_eq!(live.reserve_anonymous_at(base, 2), Ok(base));
         assert_eq!(live.space().mapped_pages(), 0, "FIXED reserve maps nothing");
         assert_eq!(
@@ -2394,6 +2447,77 @@ mod tests {
             live.reserve_anonymous_at(base + 1, 1),
             Err(LiveSpaceError::Anon(AnonError::Unaligned))
         );
+    }
+
+    /// A caller-placed reservation lies in the user address space, from the
+    /// mapping floor up to the port's ceiling: nowhere a null pointer's
+    /// dereference reaches, and nowhere past the space a page could back.
+    #[test]
+    fn a_fixed_reservation_outside_user_space_is_refused() {
+        let mut live = live_space!();
+        let page = PAGE_SIZE as u64;
+        let outside = Err(LiveSpaceError::Anon(AnonError::OutsideUserSpace));
+        for (at, pages) in [
+            (0, 1),
+            (MAP_FLOOR - page, 1),
+            (MAP_FLOOR - page, 2),
+            (USER_VA_TOP - page, 2),
+            (USER_VA_TOP, 1),
+            (1 << 48, 1),
+        ] {
+            assert_eq!(
+                live.reserve_anonymous_at(at, pages),
+                outside,
+                "{pages} at {at:#x}"
+            );
+        }
+        assert_eq!(live.reserve_anonymous_at(MAP_FLOOR, 1), Ok(MAP_FLOOR));
+        assert_eq!(
+            live.reserve_anonymous_at(USER_VA_TOP - page, 1),
+            Ok(USER_VA_TOP - page),
+            "the last page below the ceiling"
+        );
+    }
+
+    /// Every window lies in the user address space too, so a layout reaching
+    /// below the mapping floor or past the ceiling is a configuration fault.
+    #[test]
+    fn a_window_outside_user_space_is_a_configuration_fault() {
+        let (frames, simmap) = backing!();
+        let page = PAGE_SIZE as u64;
+        let laid_out = |mmio_base: u64, file_base: u64| {
+            LiveSpace::new(
+                AddressSpace::new(HostPageTable::new()),
+                host_tlb(),
+                SharedSim(simmap),
+                frames,
+                VirtAddr::new(mmio_base),
+                MMIO_WINDOW_PAGES,
+                VirtAddr::new(ANON_WINDOW_BASE),
+                ANON_WINDOW_PAGES,
+                VirtAddr::new(DMA_WINDOW_BASE),
+                DMA_WINDOW_PAGES,
+                VirtAddr::new(SHARED_WINDOW_BASE),
+                SHARED_WINDOW_PAGES,
+                VirtAddr::new(file_base),
+                FILE_WINDOW_PAGES,
+                VirtAddr::new(0),
+                0,
+                VirtAddr::new(USER_VA_TOP),
+            )
+            .err()
+        };
+        let refused = |error| matches!(error, Some(crate::mmio::MmioError::InvalidMapConfig));
+        assert!(
+            refused(laid_out(MAP_FLOOR - page, FILE_WINDOW_BASE)),
+            "below the floor"
+        );
+        assert!(
+            refused(laid_out(MMIO_WINDOW_BASE, USER_VA_TOP - page)),
+            "past the ceiling"
+        );
+        let ending_at_the_ceiling = USER_VA_TOP - FILE_WINDOW_PAGES as u64 * page;
+        assert!(laid_out(MMIO_WINDOW_BASE, ending_at_the_ceiling).is_none());
     }
 
     #[test]
@@ -2603,6 +2727,7 @@ mod tests {
             FILE_WINDOW_PAGES,
             VirtAddr::new(0),
             0,
+            VirtAddr::new(USER_VA_TOP),
         )
         .expect("windows are valid");
 
@@ -2701,6 +2826,7 @@ mod tests {
                 FILE_WINDOW_PAGES,
                 VirtAddr::new(CODE_WINDOW_BASE),
                 $code_pages,
+                VirtAddr::new(USER_VA_TOP),
             )
             .expect("windows are valid")
         }};
@@ -2973,6 +3099,7 @@ mod tests {
                 FILE_WINDOW_PAGES,
                 VirtAddr::new(0),
                 0,
+                VirtAddr::new(USER_VA_TOP),
             )
             .expect("windows are valid");
 
@@ -3084,6 +3211,7 @@ mod tests {
             FILE_WINDOW_PAGES,
             VirtAddr::new(0),
             0,
+            VirtAddr::new(USER_VA_TOP),
         );
         assert!(matches!(
             refused,
@@ -3122,6 +3250,7 @@ mod tests {
             FILE_WINDOW_PAGES,
             VirtAddr::new(0),
             0,
+            VirtAddr::new(USER_VA_TOP),
         )
         .expect("windows are valid");
 
@@ -3447,7 +3576,7 @@ mod tests {
             ANON_WINDOW_BASE, ANON_WINDOW_PAGES, CODE_WINDOW_BASE, CODE_WINDOW_PAGES,
             DMA_WINDOW_BASE, DMA_WINDOW_PAGES, FILE_WINDOW_BASE, FILE_WINDOW_PAGES,
             MMIO_WINDOW_BASE, MMIO_WINDOW_PAGES, SHARED_WINDOW_BASE, SHARED_WINDOW_PAGES, SIM_BASE,
-            SIM_PAGES,
+            SIM_PAGES, USER_VA_TOP,
         };
         use crate::anon::{page_at, AnonError};
         use crate::frame::{Frame, FrameAllocator, MemoryClass, PhysAddr, PAGE_SIZE};
@@ -3825,7 +3954,7 @@ mod tests {
     }
 
     mod ramzip {
-        use super::{host_tlb, SharedSim, ANON_WINDOW_BASE};
+        use super::{host_tlb, SharedSim, ANON_WINDOW_BASE, USER_VA_TOP};
         use crate::frame::{FrameAllocator, MemoryClass, PAGE_SIZE};
         use crate::live::{LiveSpace, LiveUserSpace};
         use crate::phys::SimPhysMap;
@@ -3906,6 +4035,7 @@ mod tests {
                 64,
                 VirtAddr::new(0),
                 0,
+                VirtAddr::new(USER_VA_TOP),
             )
             .expect("windows valid");
             (live, frames, pressure, simmap)
@@ -4390,7 +4520,7 @@ mod tests {
             ANON_WINDOW_BASE, ANON_WINDOW_PAGES, CODE_WINDOW_BASE, CODE_WINDOW_PAGES,
             DMA_WINDOW_BASE, DMA_WINDOW_PAGES, FILE_WINDOW_BASE, FILE_WINDOW_PAGES,
             MMIO_WINDOW_BASE, MMIO_WINDOW_PAGES, SHARED_WINDOW_BASE, SHARED_WINDOW_PAGES, SIM_BASE,
-            SIM_PAGES,
+            SIM_PAGES, USER_VA_TOP,
         };
         use crate::frame::{Frame, FrameAllocator, MemoryClass, PhysAddr, PAGE_SIZE};
         use crate::live::{LiveSpace, LiveUserSpace};
@@ -4698,6 +4828,7 @@ mod tests {
                 file_pages,
                 VirtAddr::new(CODE_WINDOW_BASE),
                 CODE_WINDOW_PAGES,
+                VirtAddr::new(USER_VA_TOP),
             )
             .expect("windows are valid")
         }

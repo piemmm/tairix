@@ -932,6 +932,27 @@ pub const TARGETS: &[Target] = &[
         ),
     },
     Target {
+        package: "tairix-arch-wasm32",
+        description: "the syscall entry's call through the published dispatch callback with the \
+                      argument block it lends",
+        features: &[],
+        scope: Scope::AllTargets,
+        spread: Spread::OneProcess,
+    },
+    Target {
+        package: "tairix-fdt",
+        description: "a device tree taken from the bare address the firmware hands over: its \
+                      header read in place before the length it declares is trusted, then the \
+                      whole blob",
+        features: &[],
+        scope: Scope::LibOnly(
+            "the library's tests drive `from_ptr`, the crate's one `unsafe`; the `fuzz_fdt` \
+             harness beside them drives only the safe parser, over a hundred thousand random \
+             trees, which the fuzz stage runs",
+        ),
+        spread: Spread::OneProcess,
+    },
+    Target {
         package: "tairix-kernel-iommu-api",
         description: "the I/O page-table engine's volatile entry reads and writes through the \
                       pointers its frame source hands out, and the host frame arena's boxed \

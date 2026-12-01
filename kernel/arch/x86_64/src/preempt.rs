@@ -24,23 +24,14 @@
 //!
 //! # LAPIC-timer-calibration policy
 //!
-//! Calibration on x86 derives from busy-waiting against the i8254 PIT
-//! (see [`crate::apic_timer::calibrate`]), which is a single global
-//! device. Doing it concurrently on every CPU would corrupt PIT
-//! channel 2. The QEMU integration test
-//! (`tests/integration/scheduler_stress_qemu`) therefore calibrates
-//! exactly once on the BSP and reuses the resulting `Calibration`
-//! on every AP. This is correct on QEMU (one bus clock) and on
-//! homogeneous single-package SMP Intel systems where the LAPIC
-//! timer's source frequency is shared across logical CPUs. Multi-
-//! socket asymmetric hardware would need per-package re-calibration;
-//! the scheduler-side `Scheduler::preemption_count` assertion in the
-//! integration test trips loudly if any CPU's LAPIC fails to
-//! advance, so a future port that violates the assumption fails
-//! closed.
+//! The PIT that [`crate::apic_timer::calibrate`] times against is one
+//! global device, so the BSP calibrates once and every CPU arms by that
+//! result: `init_local_preempt` publishes its rates on the first CPU and
+//! refuses a later one calibrated otherwise, since one deadline would
+//! otherwise fire at different instants on different CPUs.
 
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+use core::num::NonZeroU64;
 
 // Bare-metal-only imports — host builds carry neither
 // `init_local_preempt` nor the timer dispatcher (the static callback
@@ -48,10 +39,14 @@ use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 use crate::apic::{Lapic, LapicMmio};
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-use crate::apic_timer::{self, Calibration};
+use crate::apic_timer;
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+use crate::apic_timer::Calibration;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 use crate::interrupts::{InterruptStackFrame, SavedRegs};
 use tairix_arch_api::wakeup::PortOneShots;
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+use tairix_arch_api::{CounterRate, Ratio};
 use tairix_sync::FnCell;
 
 /// IDT vector the LAPIC timer fires on.
@@ -111,21 +106,38 @@ static IPI_CALLBACK_FN: FnCell<extern "C" fn(u32)> = FnCell::empty();
 /// can never accidentally preempt the kernel.
 static PREEMPT_CALLBACK_FN: FnCell<extern "C" fn(u32)> = FnCell::empty();
 
-/// The TSC frequency (`Calibration::tsc_per_second`), recorded by
-/// [`init_local_preempt`]. The free-running TSC is the absolute clock the
-/// tickless one-shot combiner reasons in (unlike the LAPIC counter, which
-/// resets on each arm), so a blocking-wait deadline in monotonic ns is
-/// converted to an absolute TSC tick against this rate. `0` until
-/// calibration runs (the combiner then arms nothing — fail closed).
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-static PREEMPT_TSC_HZ: AtomicU64 = AtomicU64::new(0);
+/// The rates the one-shot combiner reasons by. The free-running TSC is its
+/// absolute clock (the LAPIC counter restarts on each arm), so a deadline in
+/// monotonic nanoseconds becomes a TSC reading, and a TSC span the LAPIC
+/// count it is armed to.
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rates {
+    tsc: CounterRate,
+    tsc_to_lapic: Ratio,
+}
 
-/// The LAPIC-timer frequency (`Calibration::ticks_per_second`), recorded
-/// by [`init_local_preempt`]. The combiner converts a relative TSC
-/// duration into the LAPIC initial-count the one-shot is armed to via the
-/// `lapic_hz / tsc_hz` ratio. `0` until calibration runs.
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+impl Rates {
+    /// `calibration`'s rates, or `None` where it measured no tick of either.
+    fn of(calibration: Calibration) -> Option<Self> {
+        let tsc_hz = NonZeroU64::new(calibration.tsc_per_second)?;
+        (calibration.ticks_per_second != 0).then(|| Self {
+            tsc: CounterRate::new(tsc_hz.get()),
+            tsc_to_lapic: Ratio::new(calibration.ticks_per_second, tsc_hz),
+        })
+    }
+}
+
+/// The rates every CPU's one-shot runs on, published by the first
+/// [`init_local_preempt`]; the combiner arms nothing before them.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-static PREEMPT_LAPIC_HZ: AtomicU64 = AtomicU64::new(0);
+static RATES: tairix_sync::once::OnceCell<Rates> = tairix_sync::once::OnceCell::new();
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn rates() -> Option<&'static Rates> {
+    RATES.get().ok().flatten()
+}
 
 tairix_sync::global! {
     /// Each CPU's one-shot, indexed by its dense id: its quantum in TSC ticks
@@ -243,7 +255,7 @@ pub fn cpu_id_for_lapic(lapic_id: u32) -> u32 {
 ///
 /// Steps (in order):
 ///
-/// 1. Read the LAPIC ID from MMIO and look up the dense `CpuId`.
+/// 1. Read the dense `CpuId` from this CPU's GS block.
 /// 2. Invoke the installed tick callback (if any) with that `CpuId`.
 /// 3. Write `0` to the LAPIC EOI register, releasing the in-service bit
 ///    for the timer vector so the next tick can be delivered — done
@@ -251,9 +263,7 @@ pub fn cpu_id_for_lapic(lapic_id: u32) -> u32 {
 ///    the in-service bit while another task runs.
 /// 4. If the tick was taken from **ring 3** and a ring-3-preemption
 ///    callback is installed, invoke it (it suspends the running user task
-///    back to the scheduler), bracketed by the `swapgs` pair that
-///    establishes the in-handler GS convention for the kthread
-///    cooperative-park balance and restores the user GS before `iretq`.
+///    back to the scheduler).
 ///
 /// A tick taken in ring 0 never preempts: the kernel is non-preemptible. The callback runs with interrupts disabled (the CPU
 /// clears `IF` on interrupt-gate delivery), so the dispatcher is
@@ -269,7 +279,7 @@ pub fn cpu_id_for_lapic(lapic_id: u32) -> u32 {
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[no_mangle]
 unsafe extern "C" fn tairix_arch_x86_64_timer_dispatch(regs: *mut SavedRegs) {
-    let cpu_id = current_cpu_id_from_lapic();
+    let cpu_id = crate::percpu::current_cpu();
 
     // A ring-3 tick re-arms a fresh quantum through the preempt callback's
     // reschedule below.
@@ -299,7 +309,7 @@ unsafe extern "C" fn tairix_arch_x86_64_timer_dispatch(regs: *mut SavedRegs) {
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[no_mangle]
 unsafe extern "C" fn tairix_arch_x86_64_reschedule_dispatch(regs: *mut SavedRegs) {
-    let cpu_id = current_cpu_id_from_lapic();
+    let cpu_id = crate::percpu::current_cpu();
     // Two callers stop peers: the pre-boot Supervisor's whole-RAM takeover and
     // a fatal kernel report. The machine does not resume either way, so the
     // CPU leaves the APIC clean, acknowledges, and never returns. The stop
@@ -310,10 +320,8 @@ unsafe extern "C" fn tairix_arch_x86_64_reschedule_dispatch(regs: *mut SavedRegs
         tairix_arch_api::quiesce_acknowledge(cpu_id);
         crate::kernel_arch::halt();
     }
-    if cpu_id != u32::MAX {
-        if let Some(cb) = IPI_CALLBACK_FN.load() {
-            cb(cpu_id);
-        }
+    if let Some(cb) = IPI_CALLBACK_FN.load() {
+        cb(cpu_id);
     }
     crate::apic::local_eoi();
     // SAFETY: as `tairix_arch_x86_64_timer_dispatch`'s.
@@ -333,15 +341,6 @@ unsafe fn preempt_ring3_above(regs: *mut SavedRegs, cpu_id: u32) {
     // SAFETY: the caller passed a `define_isr!` stub's block, so `frame` is
     // the live CPU-pushed frame.
     unsafe { preempt_ring3_if_pending(frame, cpu_id) };
-}
-
-/// The running CPU's dense id, read from its LAPIC ID register through
-/// [`cpu_id_for_lapic`]. Shared by every ISR that needs the CPU id (the
-/// timer and external-IRQ paths).
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-#[must_use]
-pub fn current_cpu_id_from_lapic() -> u32 {
-    cpu_id_for_lapic(crate::apic::local_apic_id())
 }
 
 /// Drive the installed ring-3 preemption callback iff the interrupted
@@ -365,54 +364,20 @@ pub fn current_cpu_id_from_lapic() -> u32 {
 /// context (whichever stack offset the calling stub placed it at — the
 /// timer stub places it immediately above [`SavedRegs`], the external-IRQ
 /// stub one qword higher because it also pushed the vector). `cpu_id` is
-/// the running CPU's dense id (or [`u32::MAX`] when unmapped, making this a
-/// no-op).
+/// the running CPU's dense id.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub(crate) unsafe fn preempt_ring3_if_pending(frame: *const InterruptStackFrame, cpu_id: u32) {
     let Some(cb) = PREEMPT_CALLBACK_FN.load() else {
         return;
     };
-    if cpu_id == u32::MAX {
-        return;
-    }
-    // `frame.cs` is the selector of the interrupted context, decoded to
-    // ring 3 vs ring 0. The caller located `frame` at the correct stack
-    // offset for its own stub — this function must never assume a fixed
-    // distance from a saved-regs block, because the two ISR stubs push
-    // different amounts before the CPU frame (the external-IRQ stub adds a
-    // vector qword the timer stub does not). Reading the wrong slot here as
-    // the `CS` was the D7 triple fault: it mis-decided ring-3 and ran an
-    // unbalanced `swapgs`.
+    // The caller located `frame` for its own stub, because the stubs push
+    // different amounts before the CPU frame: a wrong slot read as `CS` (the
+    // D7 triple fault) would preempt the kernel itself.
     // SAFETY: `frame` is the live CPU-pushed interrupt frame per the
     // function's contract; reading its `cs` is in bounds.
     let from_ring3 = unsafe { cs_is_ring3((*frame).cs) };
-    if !from_ring3 {
-        return;
-    }
-    // Establish the in-handler GS convention (current GS = kernel TLS) the
-    // kthread cooperative-park balance expects, exactly as the `syscall`
-    // entry stub's `swapgs` does (`plans/PI.md` X2): an interrupt gate
-    // taken from ring 3 does *not* swap GS, so on entry the current GS is
-    // still the user value. The callback's `reschedule_current` flips GS to
-    // the between-handler convention for the dispatcher
-    // (`enter_cooperative_park`) and back on resume
-    // (`leave_cooperative_park`); the closing `swapgs` then restores the
-    // user GS before the stub's `iretq` returns to ring 3.
-    // SAFETY: `swapgs` is privileged and runs in ring 0 here; it touches
-    // only the GS-base/`KERNEL_GS_BASE` swap, no memory or flags. The two
-    // swaps bracket exactly one preempt callback on this task's own ISR
-    // control flow, so they pair. `lfence` keeps the callback from running
-    // speculatively before the ring-3 test above resolves, which a
-    // mispredicted test would do against the user's GS base; the block
-    // claims memory so the compiler cannot hoist an access above it.
-    unsafe {
-        core::arch::asm!("swapgs", "lfence", options(nostack, preserves_flags));
-    }
-    cb(cpu_id);
-    // SAFETY: as above — the matching swap restoring the user GS the
-    // `iretq` returns into.
-    unsafe {
-        core::arch::asm!("swapgs", options(nomem, nostack, preserves_flags));
+    if from_ring3 {
+        cb(cpu_id);
     }
 }
 
@@ -469,13 +434,19 @@ pub fn disarm() {
     crate::apic::local_write(crate::apic::lapic_reg::TIMER_INITIAL_COUNT, 0);
 }
 
-/// The recorded TSC frequency (`Calibration::tsc_per_second`), or `0`
-/// before calibration. Used by `set_wakeup` to convert an absolute
-/// monotonic-ns deadline into an absolute TSC tick.
+/// The calibrated TSC frequency, or `0` before calibration.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[must_use]
 pub fn tsc_hz() -> u64 {
-    PREEMPT_TSC_HZ.load(Ordering::Relaxed)
+    rates().map_or(0, |rates| rates.tsc.hz())
+}
+
+/// The TSC reading at monotonic nanosecond `ns`, or `None` before
+/// calibration.
+#[cfg(all(target_arch = "x86_64", target_os = "none", feature = "sched-arch"))]
+#[must_use]
+pub(crate) fn ns_to_tsc(ns: u64) -> Option<u64> {
+    rates().map(|rates| rates.tsc.ns_to_ticks(ns))
 }
 
 /// Arm this CPU's LAPIC one-shot to the absolute TSC deadline `due`, or
@@ -484,19 +455,14 @@ pub fn tsc_hz() -> u64 {
 /// Inert off the freestanding target.
 fn arm(due: Option<u64>) {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    {
-        let tsc_hz = PREEMPT_TSC_HZ.load(Ordering::Relaxed);
-        let lapic_hz = PREEMPT_LAPIC_HZ.load(Ordering::Relaxed);
-        match due {
-            // Uncalibrated, a count would be nonsense that could wedge the CPU.
-            Some(abs) if tsc_hz != 0 && lapic_hz != 0 => {
-                let rel_tsc = abs.saturating_sub(crate::tsc::read_tsc());
-                // `arm_oneshot` clamps to the register's width and to one tick.
-                let count = u128::from(rel_tsc) * u128::from(lapic_hz) / u128::from(tsc_hz);
-                arm_oneshot(u64::try_from(count).unwrap_or(u64::MAX));
-            }
-            _ => disarm(),
+    match (due, rates()) {
+        // Uncalibrated, a count would be nonsense that could wedge the CPU.
+        (Some(abs), Some(rates)) => {
+            let rel_tsc = abs.saturating_sub(crate::tsc::read_tsc());
+            // `arm_oneshot` clamps to the register's width and to one tick.
+            arm_oneshot(rates.tsc_to_lapic.scale(rel_tsc));
         }
+        _ => disarm(),
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
     let _ = due;
@@ -521,6 +487,9 @@ fn arm(due: Option<u64>) {
 ///
 /// # Errors
 ///
+/// * [`crate::percpu::InitError::Calibration`] if `calibration` measured
+///   no tick of the LAPIC timer or the TSC, or differs from the one a CPU
+///   already runs on.
 /// * [`crate::percpu::InitError::CpuIndexOutOfRange`] if `cpu_index`
 ///   is outside the registered [`crate::percpu::PerCpuStorage`] or has no
 ///   published one-shot in [`ONE_SHOTS`].
@@ -542,6 +511,16 @@ pub unsafe fn init_local_preempt<M: LapicMmio>(
     lapic: &mut Lapic<M>,
     calibration: Calibration,
 ) -> Result<(), crate::percpu::InitError> {
+    // Every CPU arms by one set of rates, or a deadline would fire at
+    // different instants on different CPUs.
+    let rates = Rates::of(calibration).ok_or(crate::percpu::InitError::Calibration)?;
+    let published = RATES
+        .get_or_try_init(|| Ok::<_, core::convert::Infallible>(rates))
+        .map_err(|_| crate::percpu::InitError::Calibration)?;
+    if *published != rates {
+        return Err(crate::percpu::InitError::Calibration);
+    }
+
     // A CPU with no one-shot would take ticks dispatched to no one.
     let started = tairix_arch_api::CpuId::try_from(cpu_index)
         .is_ok_and(|cpu| ONE_SHOTS.start(cpu, calibration.quantum_tsc()).is_ok());
@@ -562,11 +541,6 @@ pub unsafe fn init_local_preempt<M: LapicMmio>(
     //    no periodic auto-reload).
     apic_timer::program_oneshot_disarmed(lapic, TIMER_VECTOR);
 
-    // The rates a monotonic-ns wakeup and a LAPIC count are derived from the
-    // free-running TSC by.
-    PREEMPT_TSC_HZ.store(calibration.tsc_per_second, Ordering::Relaxed);
-    PREEMPT_LAPIC_HZ.store(calibration.ticks_per_second, Ordering::Relaxed);
-
     Ok(())
 }
 
@@ -575,6 +549,35 @@ pub unsafe fn init_local_preempt<M: LapicMmio>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A LAPIC count and a TSC deadline come out at the calibration's rates,
+    /// and a calibration missing either rate has none to arm by.
+    #[test]
+    fn the_rates_are_the_calibrations_or_none() {
+        let calibration = Calibration {
+            ticks_per_second: 100_000_000,
+            initial_count: 100,
+            period_micros: 1_000,
+            tsc_per_second: 3_000_000_000,
+        };
+        let rates = Rates::of(calibration).expect("both rates measured");
+        assert_eq!(rates.tsc.hz(), 3_000_000_000);
+        assert_eq!(rates.tsc.ns_to_ticks(1_000), 3_000);
+        assert_eq!(rates.tsc_to_lapic.scale(3_000), 100);
+        assert_eq!(rates.tsc_to_lapic.scale(2_999), 99);
+        for missing in [
+            Calibration {
+                tsc_per_second: 0,
+                ..calibration
+            },
+            Calibration {
+                ticks_per_second: 0,
+                ..calibration
+            },
+        ] {
+            assert_eq!(Rates::of(missing), None);
+        }
+    }
 
     #[test]
     fn timer_vector_is_first_user_vector() {

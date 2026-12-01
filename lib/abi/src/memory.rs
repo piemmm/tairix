@@ -156,7 +156,13 @@ pub const PAGE_SIZE: usize = 4096;
 /// Bit-shift such that `1 << PAGE_SHIFT == PAGE_SIZE`.
 pub const PAGE_SHIFT: u32 = PAGE_SIZE.trailing_zeros();
 
+/// The lowest address a mapping may occupy: [`MapFlags::FIXED`] refuses a
+/// placement below it, so a kernel null-pointer dereference at any offset
+/// under it can never reach memory a program chose.
+pub const MAP_FLOOR: u64 = 0x1_0000;
+
 const _: () = assert!(PAGE_SIZE.is_power_of_two());
+const _: () = assert!(MAP_FLOOR.is_multiple_of(PAGE_SIZE as u64));
 
 /// Flags accepted by [`mem_map`](crate::SyscallNumber::MEM_MAP).
 ///

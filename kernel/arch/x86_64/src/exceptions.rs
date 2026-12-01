@@ -195,10 +195,8 @@ unsafe fn fatal_exception(
             // returns here (control switches to the dispatcher); a return
             // means the exception could not be attributed to a running
             // task, so fall through to the unrecoverable path below.
-            // SAFETY: the caller's contract gives us the live saved block,
-            // and `from_user` proved the exception came from ring 3, so the
-            // helper's GS bracket is balanced; the frame it lends the
-            // terminator is live for the call.
+            // SAFETY: the caller's contract gives us the live saved block;
+            // the frame the helper lends the terminator is live for the call.
             let _ = unsafe {
                 crate::fault::with_ring3_context(saved, rip, interrupted_rsp, |regs| {
                     terminate(rip, regs)

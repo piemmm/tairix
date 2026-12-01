@@ -150,6 +150,7 @@ pub mod msimux;
 pub mod percpu;
 pub mod platform;
 pub mod quiesce;
+pub mod rate;
 pub mod sidechannel;
 pub mod smp;
 pub mod syscall;
@@ -205,6 +206,7 @@ pub use percpu::{conformance as percpu_conformance, PerCpu};
 
 pub use irq::{conformance as irq_conformance, InterruptEntry, IrqControlError, IrqController};
 
+pub use rate::{CounterRate, Ratio};
 pub use timer::{conformance as timer_conformance, TickFn, Timer};
 
 pub use context::{
@@ -250,8 +252,6 @@ pub use watchdog::{
     conformance as watchdog_conformance, InFlightInterrupt, RecoveryOutcome, RemotePcSample,
     StuckInterrupt, WatchdogArch, WatchdogKind, WatchdogSample, CADENCE_NS as WATCHDOG_CADENCE_NS,
 };
-
-use tairix_abi::time::NANOS_PER_SEC;
 
 /// Identifier for a logical CPU (hardware thread) the kernel manages.
 ///
@@ -444,21 +444,6 @@ pub trait SchedulerArch: Send + Sync {
     /// port overrides it to reprogram its [`crate::Timer`] one-shot. An
     /// implementation must never panic.
     fn set_wakeup(&self, _deadline_ns: Option<u64>) {}
-}
-
-/// Convert a tick span from a counter running at `hz` into nanoseconds.
-///
-/// The one definition of the `ticks * NANOS_PER_SEC / hz` conversion the ports whose
-/// tick source is a raw frequency-known counter (aarch64 `CNTPCT`, riscv64
-/// `time`) build both their `monotonic_ns` and their tick-span conversion
-/// on, so the tick source and the conversion factor can never diverge.
-/// The 128-bit intermediate cannot overflow for any realistic uptime, and
-/// the `max(1)` defends a malformed frequency from a division trap; a
-/// result beyond `u64` saturates rather than wrapping.
-#[must_use]
-pub fn ticks_to_ns(ticks: u64, hz: u64) -> u64 {
-    let ns = u128::from(ticks).saturating_mul(u128::from(NANOS_PER_SEC)) / u128::from(hz.max(1));
-    u64::try_from(ns).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

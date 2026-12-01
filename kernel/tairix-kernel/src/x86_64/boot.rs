@@ -26,9 +26,9 @@
 //! * The production callbacks are installed **before**
 //!   `init_local_syscalls`, satisfying the trampoline's "callback
 //!   installed before `syscall` is enabled" requirement.
-//! * `init_local_preempt` and `init_local_syscalls` run with
-//!   `cpu_index = 0` on the BSP after `percpu::init(0)`, satisfying their
-//!   per-call SAFETY contracts.
+//! * `init_local_preempt` (with `cpu_index = 0`) and `init_local_syscalls`
+//!   run on the BSP after `percpu::init(0)`, satisfying their per-call
+//!   SAFETY contracts.
 //! * The boot-info pointer is dereferenced only through the audited
 //!   `bootinfo::BootData::load` validator, which bounds every slice
 //!   before parsing (the multiboot2 `total_size`, the PVH stated
@@ -133,15 +133,10 @@ unsafe impl Sync for KernelStack {}
 static KERNEL_STACKS: [KernelStack; BOOT_CPUS] =
     [const { KernelStack(core::cell::UnsafeCell::new([0; KERNEL_STACK_BYTES])) }; BOOT_CPUS];
 
-/// Per-CPU GDT/IDT/IST arena the arch crate's [`percpu`] entry points
-/// index, sized to [`BOOT_CPUS`] and published once by [`try_boot`]
-/// before [`percpu::init`].
+/// Per-CPU GS block, GDT, IDT and IST arena the arch crate's [`percpu`]
+/// entry points index, sized to [`BOOT_CPUS`] and published once by
+/// [`try_boot`] before [`percpu::init`].
 static PER_CPU_STORAGE: percpu::PerCpuStorage<BOOT_CPUS> = percpu::PerCpuStorage::new();
-
-/// Per-CPU `syscall`-entry TLS arena, sized to [`BOOT_CPUS`] and published
-/// once by [`try_boot`] before [`syscall_entry::init_local_syscalls`].
-static SYSCALL_TLS_STORAGE: syscall_entry::SyscallTlsStorage<BOOT_CPUS> =
-    syscall_entry::SyscallTlsStorage::new();
 
 /// One byte past the top of `KERNEL_STACKS[cpu_index]`.
 ///
@@ -186,9 +181,6 @@ pub enum BootError {
     PercpuStorageRegister,
     /// `percpu::init` rejected the BSP.
     PercpuInit,
-    /// [`syscall_entry::SyscallTlsStorage::register`] refused the per-CPU
-    /// syscall-TLS arena (already registered — a boot-path defect).
-    SyscallTlsStorageRegister,
     /// LAPIC-timer calibration against the PIT failed.
     TimerCalibration,
     /// The per-CPU preemption one-shots could not be published: no memory,
@@ -254,7 +246,6 @@ impl BootError {
             Self::BspLapicMissing => "bsp_lapic_missing",
             Self::PercpuStorageRegister => "percpu_storage_register_failed",
             Self::PercpuInit => "percpu_init_failed",
-            Self::SyscallTlsStorageRegister => "syscall_tls_storage_register_failed",
             Self::TimerCalibration => "timer_calibration_failed",
             Self::OneShotsPublish => "one_shots_publish_failed",
             Self::PreemptInit => "preempt_init_failed",
@@ -452,9 +443,9 @@ fn log_init_failure(sink: &(dyn Sink + Sync), err: BootError) {
 /// Board facts the shared BSP bring-up ([`bring_up_bsp`]) discovered and
 /// hands back to its caller.
 ///
-/// The bring-up owns every set-once install (per-CPU GDT/IDT/IST arena,
-/// syscall TLS arena, dispatch callback, user-fault resolver, LAPIC timer,
-/// IO-APIC routing); the caller owns what varies per composition — the
+/// The bring-up owns every set-once install (per-CPU GS block, GDT, IDT and
+/// IST arena, dispatch callback, user-fault resolver, LAPIC timer, IO-APIC
+/// routing); the caller owns what varies per composition — the
 /// arch handle(s) it builds from these facts and whatever it wires into the
 /// [`DISPATCH_SLOT`] the installed callbacks resolve through. The production
 /// pipeline assembles a [`BootInfo`] and enters `kernel_main` (which
@@ -664,14 +655,6 @@ pub unsafe fn bring_up_bsp(
     #[cfg(feature = "watchdog-diagnostics")]
     tairix_kernel_core::latency::install(tairix_arch_x86_64::backtrace::Backtracer::LAYOUT);
 
-    // 7b. Publish the caller-owned per-CPU syscall-TLS arena before
-    //     `init_local_syscalls` (which writes this CPU's slot and points
-    //     `IA32_KERNEL_GS_BASE` at it). Runtime-sized, set-once, fails
-    //     closed on a second publish.
-    SYSCALL_TLS_STORAGE
-        .register()
-        .map_err(|_| BootError::SyscallTlsStorageRegister)?;
-
     // 8. Each CPU's preemption one-shot, then the BSP's LAPIC timer ISR,
     //    its one-shot started and the timer left disarmed.
     crate::cpu_topology::publish_one_shots(&preempt::ONE_SHOTS, BOOT_CPU_COUNT)
@@ -698,7 +681,7 @@ pub unsafe fn bring_up_bsp(
     // mapped in every address space; the dispatch callback was installed
     // above.
     unsafe {
-        syscall_entry::init_local_syscalls(0, sel.kernel_cs, sysret_user_base, kernel_stack_top(0))
+        syscall_entry::init_local_syscalls(sel.kernel_cs, sysret_user_base, kernel_stack_top(0))
             .map_err(|_| BootError::SyscallInit)?;
     }
 

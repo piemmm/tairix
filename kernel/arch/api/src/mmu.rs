@@ -167,8 +167,9 @@ pub enum MapError {
     /// walk met a large-page leaf it would have to shatter); the port
     /// refuses to overwrite it rather than silently clobber.
     AlreadyMapped,
-    /// The requested [`PageFlags`] are not representable on this port
-    /// (e.g. a W^X-violating write+exec leaf).
+    /// No leaf with the requested [`PageFlags`] can exist at `vaddr` on this
+    /// port: a W^X-violating write+exec leaf, a user leaf in the kernel half,
+    /// or any leaf at an address the space does not translate.
     InvalidFlags,
     /// The target virtual address has no live 4 KiB leaf to operate on
     /// (reported by [`AddressSpace::unmap`] when asked to tear down an

@@ -583,10 +583,10 @@ const fn to_task_action(action: RescheduleAction) -> TaskAction {
 ///
 /// A thread that has entered user mode runs kernel code only inside a trap
 /// handler, so its suspension is bracketed with the port's cooperative-park
-/// hook: x86_64's entry `swapgs` is balanced across the park and reinstated
-/// on resume (`plans/PI.md` X2). Before that — a kernel kthread always, a user
-/// one until its first entry — it suspends from plain body code, which holds
-/// no flipped convention to balance, so an unpaired flip would corrupt it.
+/// hooks, which keep the user state the handler left in the registers
+/// (x86_64's extended state) across the park. Before that — a kernel kthread
+/// always, a user one until its first entry — it has no user state, nor an
+/// area to save one in, so it suspends without them.
 ///
 /// # Safety
 ///
@@ -609,9 +609,9 @@ where
         let cs = yielder.cs;
         // SAFETY: the thread runs inside a trap handler, on its own control
         // flow; the two calls bracket exactly one `Yielder::suspend`, so they
-        // pair on this task. `Exit` never returns from `suspend`, leaving the
-        // CPU in the balanced between-handler convention `enter` restored —
-        // correct, since the task never resumes.
+        // pair on this task. `Exit` never returns from `suspend`, so what
+        // `enter` saved is never loaded — correct, since the task never
+        // resumes.
         unsafe {
             cs.enter_cooperative_park();
             yielder.suspend(action);
@@ -813,7 +813,8 @@ struct ThreadControl<C: ContextSwitch + Copy, S: KernelStack> {
 /// syscall entry does not implicitly land on the running task's kernel
 /// stack can repoint its per-CPU entry stack at it before the switch-in.
 /// aarch64 reuses `SP_EL1` implicitly and ignores the argument; x86_64
-/// uses it to set the per-CPU `SyscallTls.kernel_rsp0` (`plans/PI.md` §X).
+/// uses it to set the resuming CPU's two ring-3 entry stacks (`plans/PI.md`
+/// §X).
 type PreResume = Box<dyn FnMut(u64, AddressTag) + Send + 'static>;
 
 /// A deposited request to upgrade a currently kernel-form **loading** task
@@ -2934,10 +2935,10 @@ mod tests {
         crate::procsignal::clear_kill_gate(task);
     }
 
-    /// A suspension brackets the port's privilege-entry convention (x86_64's
-    /// `swapgs`) only once the thread has entered user mode. Before that — a
-    /// kernel kthread always, a user one until its first entry — it suspends
-    /// from body code, where an unpaired flip corrupts the convention.
+    /// A suspension runs the port's park hooks (x86_64's extended-state save)
+    /// only once the thread has entered user mode. Before that — a kernel
+    /// kthread always, a user one until its first entry — it has no user
+    /// state to save.
     #[test]
     fn only_a_thread_that_entered_user_mode_suspends_through_the_entry_bracket() {
         let rec = recorder!();

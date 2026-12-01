@@ -37,7 +37,8 @@
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use tairix_arch_api::{
-    CoreClass, CpuId, CpuMask, CrossCpuTlbShootdown, SchedulerArch, SecondaryBringup, SmpError,
+    CoreClass, CounterRate, CpuId, CpuMask, CrossCpuTlbShootdown, SchedulerArch, SecondaryBringup,
+    SmpError,
 };
 
 use crate::fdt::PsciMethod;
@@ -123,7 +124,7 @@ impl<const N: usize> Default for Aarch64ArchStorage<N> {
 #[derive(Debug)]
 pub struct Aarch64Arch {
     boot_cpu: CpuId,
-    timer_hz: u64,
+    timer: CounterRate,
 
     /// Forward map: dense `CpuId` index → `MPIDR_EL1` affinity of that
     /// CPU, `NO_MPIDR` for unpopulated slots. Borrowed from the
@@ -192,7 +193,7 @@ impl Aarch64Arch {
     ///
     /// `timer_hz` must be non-zero; the boot pipeline reads it from
     /// `CNTFRQ_EL0` (see `read_cntfrq`) and refuses to boot when it is
-    /// zero, so [`Self::monotonic_ns`] never divides by zero.
+    /// zero.
     ///
     /// The per-CPU bookkeeping is borrowed from the caller-provided
     /// `storage`; a single-CPU caller sizes it
@@ -242,7 +243,7 @@ impl Aarch64Arch {
     ) -> Self {
         Self {
             boot_cpu,
-            timer_hz,
+            timer: CounterRate::new(timer_hz),
             cpu_to_mpidr: &storage.cpu_to_mpidr,
             host_ipi_count: &storage.host_ipi_count,
             host_stray_ipi: AtomicU64::new(0),
@@ -294,7 +295,7 @@ impl Aarch64Arch {
         }
         Some(Self {
             boot_cpu,
-            timer_hz,
+            timer: CounterRate::new(timer_hz),
             cpu_to_mpidr,
             host_ipi_count,
             host_stray_ipi: AtomicU64::new(0),
@@ -434,7 +435,7 @@ impl Aarch64Arch {
     /// The counter frequency this handle converts against.
     #[must_use]
     pub const fn timer_hz(&self) -> u64 {
-        self.timer_hz
+        self.timer.hz()
     }
 
     /// Host-test accessor: total IPIs dispatched to `target`.
@@ -466,14 +467,13 @@ impl Aarch64Arch {
     }
 
     /// Convert a `CNTPCT_EL0` tick span into nanoseconds against this
-    /// handle's `timer_hz` — the same frequency [`Self::monotonic_ns`]
-    /// converts through (one conversion definition, shared with the
-    /// riscv64 port via `tairix_arch_api::ticks_to_ns`). The downstream
-    /// `KernelArch` wrapper forwards its `ticks_to_ns` here so the
-    /// scheduler's per-task tick accounting reads in real time.
+    /// handle's `timer_hz` — the same rate [`Self::monotonic_ns`] converts
+    /// through. The downstream `KernelArch` wrapper forwards its
+    /// `ticks_to_ns` here so the scheduler's per-task tick accounting reads
+    /// in real time.
     #[must_use]
     pub fn ticks_to_ns(&self, ticks: u64) -> u64 {
-        tairix_arch_api::ticks_to_ns(ticks, self.timer_hz)
+        self.timer.ticks_to_ns(ticks)
     }
 }
 
@@ -588,8 +588,7 @@ impl SchedulerArch for Aarch64Arch {
         #[cfg(all(target_arch = "aarch64", target_os = "none"))]
         {
             let cpu = self.current_cpu();
-            let deadline =
-                deadline_ns.map(|ns| tairix_arch_api::wakeup::ns_to_ticks(ns, self.timer_hz));
+            let deadline = deadline_ns.map(|ns| self.timer.ns_to_ticks(ns));
             crate::preempt::ONE_SHOTS.record_wakeup(cpu, deadline);
         }
         #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
@@ -1118,7 +1117,7 @@ mod tests {
     fn zero_frequency_does_not_divide_by_zero() {
         static S: Aarch64ArchStorage<1> = Aarch64ArchStorage::new();
         let arch = Aarch64Arch::new(&S, 0, 0);
-        // Must not panic; `max(1)` guards the divide.
+        // Must not panic: a counter reporting no rate converts as 1 Hz.
         let _ = arch.monotonic_ns();
     }
 

@@ -9,6 +9,11 @@
 //! the per-CPU slot in the static `PerCpu` arena, populates the IST
 //! stack tops, finalises the GDT, installs it, and loads the IDT.
 //!
+//! A slot holds the CPU's [`CpuLocal`] block, which its GS base names
+//! throughout ring 0: every entry from ring 3 `swapgs`es the user's base out
+//! and every return swaps it back, so a `gs:` access in the kernel always
+//! reaches the running CPU's own block. That makes `current_cpu` one load.
+//!
 //! # Why caller-provided storage and not a fixed `.bss` arena?
 //!
 //! `kernel/arch/x86_64` is deliberately `alloc`-free: the freestanding
@@ -57,14 +62,17 @@ pub const IST_INDEX_DF: u8 = 1;
 /// IST index used for the `#NMI` (vector 2) gate.
 pub const IST_INDEX_NMI: u8 = 2;
 
+/// IST index used for the `#MC` (Machine Check, vector 18) gate.
+pub const IST_INDEX_MC: u8 = 3;
+
 /// The IST index vector `vector`'s gate must carry, or `0` for a gate
 /// that runs on the interrupted stack.
 ///
-/// `#DF` and `#NMI` are the two vectors Intel SDM Vol 3A §6.14.5 says a
-/// production long-mode kernel must give a dedicated stack: `#DF` because
-/// it is precisely the exception raised when the current stack cannot be
-/// used, `#NMI` because it can arrive on any stack at any time. Every
-/// other vector is fine on the interrupted stack.
+/// `#DF` is the exception raised when the current stack cannot be used,
+/// and `#NMI` and `#MC` can arrive at any instruction — among them the few
+/// in which the `syscall` entry and exit run in ring 0 on the user's stack,
+/// where a frame pushed in place would land in user memory. Every other
+/// vector is fine on the interrupted stack.
 ///
 /// One definition, read by both `init` (which populates the whole table)
 /// and `install_vector` (which overwrites individual slots later), so an
@@ -74,6 +82,7 @@ pub const fn ist_for_vector(vector: u8) -> u8 {
     match vector {
         2 => IST_INDEX_NMI,
         8 => IST_INDEX_DF,
+        18 => IST_INDEX_MC,
         _ => 0,
     }
 }
@@ -105,6 +114,10 @@ pub enum InitError {
     /// differs from the boot CPU's, so a task could not migrate between them,
     /// or CPUID describes no layout a save fits.
     Xstate(crate::xstate::InitError),
+    /// This CPU's timer calibration measured no tick of the LAPIC timer or
+    /// the TSC, or differs from the one another CPU already runs on, so a
+    /// deadline would fire at a different instant here.
+    Calibration,
 }
 
 impl From<gdt::IstError> for InitError {
@@ -112,6 +125,52 @@ impl From<gdt::IstError> for InitError {
         Self::Ist(e)
     }
 }
+
+// --- The GS block ---------------------------------------------------
+
+/// The block a CPU's GS base names throughout ring 0.
+#[repr(C, align(16))]
+#[derive(Debug)]
+pub struct CpuLocal {
+    /// `RSP0`: the running task's kernel-stack entry point, directly below
+    /// its extended-state area (`crate::xstate::rsp0_below`).
+    pub kernel_rsp0: u64,
+    /// The user `%rsp`, held only from the `syscall` entry's `swapgs` to its
+    /// first push: a task parked mid-handler keeps its own on its frame.
+    pub user_rsp_save: u64,
+    /// This block's own address, so Rust reaches it through one `gs:` load.
+    pub self_ptr: u64,
+    /// The dense id of the CPU this block belongs to.
+    pub cpu_index: u64,
+    /// The area whose extended state this CPU's registers hold, or zero.
+    pub xstate_owner: u64,
+}
+
+impl CpuLocal {
+    /// A block belonging to no CPU yet.
+    pub const ZERO: Self = Self {
+        kernel_rsp0: 0,
+        user_rsp_save: 0,
+        self_ptr: 0,
+        cpu_index: 0,
+        xstate_owner: 0,
+    };
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub(crate) const KERNEL_RSP0_OFFSET: usize = core::mem::offset_of!(CpuLocal, kernel_rsp0);
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub(crate) const USER_RSP_SAVE_OFFSET: usize = core::mem::offset_of!(CpuLocal, user_rsp_save);
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+const SELF_PTR_OFFSET: usize = core::mem::offset_of!(CpuLocal, self_ptr);
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+const CPU_INDEX_OFFSET: usize = core::mem::offset_of!(CpuLocal, cpu_index);
+
+/// The base the `gs:` prefix adds (Intel SDM Vol 4 §2.1).
+pub const IA32_GS_BASE: u32 = 0xC000_0101;
+/// The base `swapgs` exchanges with [`IA32_GS_BASE`]: the user's while the
+/// CPU runs the kernel, the CPU's block while it runs ring 3.
+pub const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
 
 // --- Per-CPU bundle -------------------------------------------------
 
@@ -124,6 +183,8 @@ impl From<gdt::IstError> for InitError {
 /// pointer manually.
 #[repr(C, align(16))]
 pub struct PerCpu {
+    /// The CPU's GS block.
+    pub local: CpuLocal,
     /// Per-CPU GDT + TSS bundle.
     pub gdt: PerCpuGdt,
     /// Per-CPU IDT.
@@ -132,6 +193,8 @@ pub struct PerCpu {
     pub df_stack: [u8; IST_STACK_BYTES],
     /// IST 2: `#NMI` stack.
     pub nmi_stack: [u8; IST_STACK_BYTES],
+    /// IST 3: `#MC` (Machine Check) stack.
+    pub mc_stack: [u8; IST_STACK_BYTES],
 }
 
 impl PerCpu {
@@ -140,11 +203,29 @@ impl PerCpu {
     #[must_use]
     pub const fn new_zeroed() -> Self {
         Self {
+            local: CpuLocal::ZERO,
             gdt: PerCpuGdt::new(),
             idt: Idt::empty(),
             df_stack: [0; IST_STACK_BYTES],
             nmi_stack: [0; IST_STACK_BYTES],
+            mc_stack: [0; IST_STACK_BYTES],
         }
+    }
+
+    /// Point both ring-3 entry stacks — the `syscall` one in the block and
+    /// the trap one in the TSS — at `rsp0`, which must be a kernel stack top
+    /// fit for either.
+    ///
+    /// # Errors
+    ///
+    /// [`InitError::InvalidKernelStackPointer`] for a null, misaligned,
+    /// non-canonical or user-half `rsp0`, before either is written.
+    #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+    fn set_entry_stacks(&mut self, rsp0: u64) -> Result<(), InitError> {
+        crate::syscall_entry::validate_kernel_rsp0(rsp0)?;
+        self.gdt.set_privilege_stack(0, rsp0)?;
+        self.local.kernel_rsp0 = rsp0;
+        Ok(())
     }
 
     /// Linear address of the byte one-past-the-end of `df_stack` (i.e.
@@ -163,6 +244,13 @@ impl PerCpu {
     #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
     fn nmi_stack_top(&self) -> u64 {
         let base = core::ptr::addr_of!(self.nmi_stack) as u64;
+        base + IST_STACK_BYTES as u64
+    }
+
+    /// Linear address of the byte one-past-the-end of `mc_stack`.
+    #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+    fn mc_stack_top(&self) -> u64 {
+        let base = core::ptr::addr_of!(self.mc_stack) as u64;
         base + IST_STACK_BYTES as u64
     }
 }
@@ -334,6 +422,8 @@ fn reset_per_cpu_storage_for_tests() {
 ///   vector to the fail-closed default thunk,
 /// * `#DF` (vector 8) is routed through IST 1 backed by `df_stack`,
 /// * `#NMI` (vector 2) is routed through IST 2 backed by `nmi_stack`,
+/// * `#MC` (vector 18) is routed through IST 3 backed by `mc_stack`,
+/// * the CPU's GS base names the slot's [`CpuLocal`] block,
 /// * the CPU's extended state is set up and its configuration published or
 ///   matched (`crate::xstate`), ahead of its feature detection.
 ///
@@ -388,12 +478,18 @@ pub unsafe fn init(cpu_index: usize) -> Result<(), InitError> {
     let ists = [
         (IST_INDEX_DF, slot.df_stack_top()),
         (IST_INDEX_NMI, slot.nmi_stack_top()),
+        (IST_INDEX_MC, slot.mc_stack_top()),
     ];
     slot.idt = exception_table(ist_for_vector);
-    let PerCpu { gdt, idt, .. } = slot;
+    let PerCpu {
+        local, gdt, idt, ..
+    } = slot;
     // SAFETY: the slot is this CPU's alone for the whole call and lives for
     // `'static`, and the caller's contract keeps interrupts disabled.
-    unsafe { load(gdt, idt, &ists)? };
+    unsafe {
+        load(gdt, idt, &ists)?;
+        install_local(local, cpu_index);
+    }
     // After the tables, so a fault here is reported rather than a triple
     // fault. SAFETY: CPL 0 on the CPU being brought up, interrupts disabled.
     unsafe { crate::xstate::init_cpu() }.map_err(InitError::Xstate)?;
@@ -464,13 +560,15 @@ unsafe fn load(
 /// Only `#DF` gets a stack of its own: a double fault is what an exception
 /// raised on an unusable stack becomes, and nothing at boot can take an
 /// `#NMI` onto a stack it cannot trust. The stack comes first so the
-/// struct's own alignment is the stack top's.
+/// struct's own alignment is the stack top's. The boot CPU's first GS block
+/// lives here too, so `gs:` names it from the entry on.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[repr(C, align(16))]
 pub(crate) struct BootTables {
     df_stack: [u8; IST_STACK_BYTES],
     gdt: PerCpuGdt,
     idt: Idt,
+    local: CpuLocal,
 }
 
 // The linker sizes the trampoline's reservation from this symbol, so the one
@@ -493,7 +591,8 @@ const fn boot_ist_for_vector(vector: u8) -> u8 {
 }
 
 /// Install the boot CPU's descriptor tables in `tables`: every exception
-/// routed to the fatal path, `#DF` on a stack of its own.
+/// routed to the fatal path, `#DF` on a stack of its own, and the GS base on
+/// the boot CPU's first block.
 ///
 /// The boot entry calls this before `kernel_main`, so no binary takes an
 /// exception through the invalid IDTR `boot.s` leaves — a triple fault that
@@ -516,13 +615,85 @@ pub(crate) unsafe fn install_boot_tables(tables: *mut BootTables) -> Result<(), 
     let tables: &'static mut BootTables = unsafe {
         core::ptr::addr_of_mut!((*tables).gdt).write(PerCpuGdt::new());
         core::ptr::addr_of_mut!((*tables).idt).write(exception_table(boot_ist_for_vector));
+        core::ptr::addr_of_mut!((*tables).local).write(CpuLocal::ZERO);
         &mut *tables
     };
-    let BootTables { df_stack, gdt, idt } = tables;
+    let BootTables {
+        df_stack,
+        gdt,
+        idt,
+        local,
+    } = tables;
     let df_top = df_stack.as_ptr_range().end as u64;
-    // SAFETY: the boot CPU's own `'static` tables, with interrupts disabled
-    // per the caller's contract.
-    unsafe { load(gdt, idt, &[(IST_INDEX_DF, df_top)]) }
+    // SAFETY: the boot CPU's own `'static` tables and block, with interrupts
+    // disabled per the caller's contract; the boot CPU is dense id 0.
+    unsafe {
+        load(gdt, idt, &[(IST_INDEX_DF, df_top)])?;
+        install_local(local, tairix_arch_api::BOOT_CPU as usize);
+    }
+    Ok(())
+}
+
+/// Make `local` the calling CPU's GS block for `cpu_index`, with the user's
+/// base, zero, parked in [`IA32_KERNEL_GS_BASE`] for the first return to
+/// ring 3 to swap in.
+///
+/// # Safety
+///
+/// CPL 0 with interrupts disabled, on the CPU `cpu_index` names, with
+/// `local` that CPU's block from now on.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+unsafe fn install_local(local: &'static mut CpuLocal, cpu_index: usize) {
+    let address = core::ptr::addr_of_mut!(*local) as u64;
+    *local = CpuLocal {
+        self_ptr: address,
+        cpu_index: cpu_index as u64,
+        ..CpuLocal::ZERO
+    };
+    // SAFETY: both MSRs exist in long mode and take any canonical base; the
+    // block's address is the kernel half's, so the base test the diverging
+    // entries make reads it as the kernel's.
+    unsafe {
+        crate::msr::write(IA32_GS_BASE, address);
+        crate::msr::write(IA32_KERNEL_GS_BASE, 0);
+    }
+}
+
+/// The calling CPU's dense id: one `gs:` load, since ring 0 always runs on
+/// its CPU's own block, the boot CPU's from its entry and every other's from
+/// its [`init`].
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[must_use]
+pub fn current_cpu() -> tairix_arch_api::CpuId {
+    let cpu: u32;
+    // SAFETY: GS names this CPU's live block, whose `cpu_index` the install
+    // wrote; the id fits its low half, which is all the load reads.
+    unsafe {
+        core::arch::asm!(
+            "mov {cpu:e}, gs:[{off}]",
+            cpu = out(reg) cpu,
+            off = const CPU_INDEX_OFFSET,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    cpu
+}
+
+/// The calling CPU's GS block.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[must_use]
+pub(crate) fn this_cpu() -> *mut CpuLocal {
+    let block: u64;
+    // SAFETY: as in `current_cpu`; `self_ptr` holds the block's own address.
+    unsafe {
+        core::arch::asm!(
+            "mov {block}, gs:[{off}]",
+            block = out(reg) block,
+            off = const SELF_PTR_OFFSET,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    block as *mut CpuLocal
 }
 
 /// Install a per-CPU IDT vector after `init` has finalised the CPU.
@@ -583,67 +754,34 @@ pub unsafe fn install_vector(cpu_index: usize, vector: u8, handler: u64) -> Resu
     Ok(())
 }
 
-/// Install the ring-0 stack the CPU loads into `RSP` on a ring-3 → ring-0
-/// CPU exception or hardware interrupt — the `TSS.RSP0` the hardware reads
-/// on every privilege-raising transition, distinct from the `syscall`
-/// entry stack the `syscall` entry's `install_kernel_rsp0` keeps in the
-/// per-CPU TLS.
+/// Point the calling CPU's two ring-3 entry stacks at `rsp0`: the one
+/// `syscall` pivots onto (its block's `kernel_rsp0`) and the `TSS.RSP0` an
+/// exception or interrupt taken from ring 3 loads.
 ///
-/// [`init`] does **not** set `RSP0`: the `syscall` path pivots onto its own
-/// TLS stack via `swapgs`, so a kernel that only ever leaves ring 3 through
-/// `syscall`/`sysret` never reads `TSS.RSP0`. The first time a ring-3 task
-/// takes a CPU exception (`#PF`, `#GP`, …) or is preempted by a hardware
-/// IRQ, the CPU loads `TSS.RSP0`; a zero (or unmapped) value makes the
-/// interrupt-frame push fault and escalate to `#DF`. Installing a valid
-/// `RSP0` makes a ring-3 trap *deliverable* to the kernel — a user fault
-/// the kernel cannot field is a security gap, not a feature. This is the x86_64 counterpart of the single kernel trap
-/// stack the riscv64/aarch64 ports already program.
-///
-/// The CPU re-reads `TSS.RSP0` from memory on every transition, so writing
-/// it after the `ltr` [`init`] issued takes effect immediately; the caller
-/// must keep interrupts disabled across the write so a delivery cannot
-/// observe a half-written field.
+/// Only an entry from ring 3 reads either, and none can reach this CPU while
+/// it runs kernel code, so the writes race nothing. `rsp0` must be the top
+/// of a kernel stack mapped in every address space the CPU runs.
 ///
 /// # Errors
 ///
-/// * [`InitError::CpuIndexOutOfRange`] if `cpu_index` is outside the
-///   registered [`PerCpuStorage`] (or no storage is registered).
-/// * [`InitError::NotInitialised`] if [`init`] has not finalised
-///   `cpu_index` (fail-closed).
-/// * [`InitError::InvalidKernelStackPointer`] if `rsp0` is null, not
-///   16-byte aligned, non-canonical, or in the user half — the same
-///   stack-pivot guard the syscall stack uses.
-///
-/// # Safety
-///
-/// * Interrupts on the calling CPU must be disabled.
-/// * `cpu_index` must be this CPU's index (the one passed to [`init`]).
-/// * `rsp0` must be one byte past the top of a kernel stack reserved for
-///   ring-3 trap entry on this CPU and mapped in **every** address space
-///   this CPU runs (including each user address space), so the
-///   interrupt-frame push always lands on mapped memory.
+/// * [`InitError::CpuIndexOutOfRange`] or [`InitError::NotInitialised`] if
+///   [`init`] has not finalised the calling CPU's slot.
+/// * [`InitError::InvalidKernelStackPointer`] for a null, misaligned,
+///   non-canonical or user-half `rsp0`, before either stack is written.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub(crate) unsafe fn install_tss_rsp0(cpu_index: usize, rsp0: u64) -> Result<(), InitError> {
+pub(crate) fn set_entry_stacks(rsp0: u64) -> Result<(), InitError> {
+    // SAFETY: the block GS names is the calling CPU's, and its id is
+    // written once, at install.
+    let cpu_index = usize::try_from(unsafe { (*this_cpu()).cpu_index })
+        .map_err(|_| InitError::CpuIndexOutOfRange)?;
     let slot_ptr = per_cpu_ptr(cpu_index).ok_or(InitError::CpuIndexOutOfRange)?;
     let latch = per_cpu_initialised(cpu_index).ok_or(InitError::CpuIndexOutOfRange)?;
     if !latch.load(Ordering::Acquire) {
         return Err(InitError::NotInitialised);
     }
-    // Strong stack-pivot guard, shared with the syscall-entry stack so the
-    // two kernel-stack-top validators stay one definition. It is a superset of `set_privilege_stack`'s alignment/null
-    // check, additionally rejecting non-canonical / user-half tops.
-    crate::syscall_entry::validate_kernel_rsp0(rsp0)?;
-    // SAFETY: the latch above is `true`, so `init` finalised this slot and
-    // the only writer from here on is the CPU it belongs to; the caller's
-    // contract keeps interrupts disabled so a delivery cannot race the
-    // write. The in-memory `TSS.RSP0` the CPU re-reads on each transition
-    // lives in this slot's GDT bundle. `slot_ptr` points inside the
-    // `&'static` registered storage.
-    unsafe {
-        let gdt = &mut (*slot_ptr).gdt;
-        gdt.set_privilege_stack(0, rsp0)?;
-    }
-    Ok(())
+    // SAFETY: `init` finalised the slot, which only its own CPU writes from
+    // then on, and `slot_ptr` points inside the `'static` registered storage.
+    unsafe { (*slot_ptr).set_entry_stacks(rsp0) }
 }
 
 // --- Host-test surface ---------------------------------------------
@@ -660,18 +798,44 @@ pub(crate) unsafe fn install_tss_rsp0(cpu_index: usize, rsp0: u64) -> Result<(),
 mod tests {
     use super::*;
 
+    /// The three vectors that can arrive with the current stack unusable or
+    /// user-chosen run on stacks of their own, and every other on the
+    /// interrupted one. The populator and the later overwrites share the
+    /// mapping, so an overwrite cannot silently drop a stack swap.
     #[test]
-    fn only_the_double_fault_and_nmi_gates_carry_an_ist() {
-        // Intel SDM Vol 3A §6.14.5: those two must run on a dedicated
-        // stack. Every other vector runs on the interrupted stack, and the
-        // mapping is shared by the table populator and the later per-vector
-        // overwrites so an overwrite cannot silently drop the stack swap.
+    fn only_the_double_fault_nmi_and_machine_check_gates_carry_an_ist() {
         assert_eq!(ist_for_vector(8), IST_INDEX_DF);
         assert_eq!(ist_for_vector(2), IST_INDEX_NMI);
-        for vector in 0u8..=255 {
-            if vector != 2 && vector != 8 {
-                assert_eq!(ist_for_vector(vector), 0, "vector {vector}");
-            }
+        assert_eq!(ist_for_vector(18), IST_INDEX_MC);
+        for vector in (0u8..=255).filter(|vector| ![2, 8, 18].contains(vector)) {
+            assert_eq!(ist_for_vector(vector), 0, "vector {vector}");
+        }
+    }
+
+    #[test]
+    fn the_gs_msrs_match_intel_sdm() {
+        assert_eq!(IA32_GS_BASE, 0xC000_0101);
+        assert_eq!(IA32_KERNEL_GS_BASE, 0xC000_0102);
+    }
+
+    /// Both ring-3 entry stacks move together, and a top fit for neither
+    /// moves neither.
+    #[test]
+    fn the_entry_stacks_are_repointed_together_or_not_at_all() {
+        let mut slot = PerCpu::new_zeroed();
+        let trap_stack = |slot: &PerCpu| { slot.gdt.tss.privilege_stack }[0];
+        let top = 0xFFFF_8000_0010_0000;
+        assert_eq!(slot.set_entry_stacks(top), Ok(()));
+        assert_eq!(slot.local.kernel_rsp0, top);
+        assert_eq!(trap_stack(&slot), top);
+        for refused in [0, top + 8, 0x0000_7FFF_FFF0_0000, 0x0001_0000_0000_0000] {
+            assert_eq!(
+                slot.set_entry_stacks(refused),
+                Err(InitError::InvalidKernelStackPointer),
+                "{refused:#x}"
+            );
+            assert_eq!(slot.local.kernel_rsp0, top, "{refused:#x}");
+            assert_eq!(trap_stack(&slot), top, "{refused:#x}");
         }
     }
 
@@ -751,19 +915,21 @@ mod tests {
         assert_eq!(core::mem::align_of::<PerCpu>() % 16, 0);
         // The IDT alone is 16 × 256 = 4096 bytes; sanity check that
         // the bundle is at least that big.
-        assert!(core::mem::size_of::<PerCpu>() >= 16 * 256 + 2 * IST_STACK_BYTES);
+        assert!(core::mem::size_of::<PerCpu>() >= 16 * 256 + 3 * IST_STACK_BYTES);
     }
 
     #[test]
     fn ist_stack_tops_are_above_slot_base_and_aligned() {
         let slot = PerCpu::new_zeroed();
         let base = core::ptr::addr_of!(slot) as u64;
-        let df_top = slot.df_stack_top();
-        let nmi_top = slot.nmi_stack_top();
-        assert!(df_top > base);
-        assert!(nmi_top > df_top);
-        assert_eq!(df_top % 16, 0);
-        assert_eq!(nmi_top % 16, 0);
+        let tops = [
+            slot.df_stack_top(),
+            slot.nmi_stack_top(),
+            slot.mc_stack_top(),
+        ];
+        assert!(tops[0] > base);
+        assert!(tops.windows(2).all(|pair| pair[1] > pair[0]), "{tops:x?}");
+        assert!(tops.iter().all(|top| top % 16 == 0), "{tops:x?}");
     }
 
     #[test]
@@ -775,6 +941,7 @@ mod tests {
     fn ist_indices_use_documented_slots() {
         assert_eq!(IST_INDEX_DF, 1);
         assert_eq!(IST_INDEX_NMI, 2);
+        assert_eq!(IST_INDEX_MC, 3);
     }
 
     #[test]

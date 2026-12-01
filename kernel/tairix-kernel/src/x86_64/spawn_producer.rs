@@ -281,10 +281,8 @@ impl ArchImageBuilder for X86_64ProcessSpawn {
                 // kernel stack serves both entry kinds. A rejected
                 // value (validated canonical/aligned/kernel-half) leaves the slots
                 // unchanged and the next entry faults loudly (fail closed).
-                // The one CPU production x86_64 runs; a second needs the resuming
-                // CPU named here (`plans/OPEN-DEFECTS.md` D378).
-                let _ =
-                    syscall_entry::set_kernel_rsp0(tairix_arch_api::BOOT_CPU as usize, stack_top);
+                // The CPU is whichever is resuming the thread.
+                let _ = syscall_entry::set_kernel_rsp0(stack_top);
                 // The `FS` base is privileged on this port, so the kernel — not
                 // the thread — maintains it: every switch-in reinstalls the
                 // switching-in thread's own value (`plans/THREADS.md` decision 7).

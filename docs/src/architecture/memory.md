@@ -1410,7 +1410,11 @@ process's threads (`plans/PI.md` 5d-0-ii (b′); `plans/THREADS.md` decision 4).
   placement (the caller names `addr_hint`) and **non-`FIXED`** placement
   (the kernel chooses the base out of the per-task heap window via
   `LiveSpace::map_anonymous_placed`, §7f) — never a guessed base. A `FIXED`
-  reservation claims only address space nothing else holds — no mapped
+  reservation lies in the user address space, from `tairix_abi::MAP_FLOOR`
+  (64 KiB, so no null-pointer dereference in the kernel reaches memory a
+  program chose) up to the port's user-VA ceiling, refused with `OutOfRange`
+  anywhere else; every window the live space is given obeys the same bounds.
+  It claims only address space nothing else holds — no mapped
   page, no window, no other reservation, refused with `AlreadyExists` — and
   the live space records it, so a release outside the heap window tears down
   only a recorded reservation held whole: it can never reach a frame a shared
@@ -2249,8 +2253,8 @@ costs only the pages actually touched, `AGENTS.md` §26.7):
   dispatch callback: the aarch64 lower-EL data-abort branch, the riscv64
   U-mode load-page-fault branch, and the x86_64 resumable `#PF` entry —
   which saves the interrupted GPRs, offers a user/not-present/read/data
-  fault to the resolver under the timer path's `swapgs` convention, and
-  on success restores and `iretq`s into a retry). The resolver attributes
+  fault to the resolver, and on success restores and `iretq`s into a
+  retry). The resolver attributes
   the fault to the scheduler's current task, looks up the covering
   `FileRegion`, reads the single covering page of its node as a read through
   the descriptor would — as the process's **live** identity for a descriptor

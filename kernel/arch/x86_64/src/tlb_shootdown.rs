@@ -211,13 +211,6 @@ fn per_cpu() -> Option<PerCpu> {
     PER_CPU.get().ok().flatten().copied()
 }
 
-/// The calling CPU's dense id, [`u32::MAX`] where it has none, which no
-/// target is.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-fn own_cpu() -> u32 {
-    crate::preempt::cpu_id_for_lapic(crate::apic::local_apic_id())
-}
-
 /// Global, lock-serialised shootdown descriptor.
 ///
 /// There is at most one in-flight cross-CPU shootdown system-wide; the
@@ -289,7 +282,7 @@ where
         }
         return;
     };
-    let own = own_cpu();
+    let own = crate::percpu::current_cpu();
     let take = || {
         // Acquire the descriptor, serving any request already in flight: this
         // spin is reached with interrupts masked (the kernel-heap teardown is
@@ -358,7 +351,7 @@ pub fn serve_pending() {
     let Some(PerCpu { owed, .. }) = per_cpu() else {
         return;
     };
-    if !claim(owed, own_cpu()) {
+    if !claim(owed, crate::percpu::current_cpu()) {
         return;
     }
 

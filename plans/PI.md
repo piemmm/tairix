@@ -1119,23 +1119,17 @@ x86_64 `ContextSwitchHal`.
 **Binding design findings** (from the x86_64 `syscall` stub,
 `kernel/arch/x86_64/src/syscall_entry.rs::syscall_entry_stub`):
 
-- The stub loads the kernel stack from the **per-CPU** `SyscallTls.kernel_rsp0`
-  (`gs:0`) and saves the user `%rsp` into the **per-CPU** `user_rsp_save`
-  (`gs:8`); the saved user RIP (`%rcx`) and RFLAGS (`%r11`) are **pushed onto
-  the kernel stack** (already frame-resident, so they survive a park).
+- The stub loads the kernel stack from the **per-CPU** block's `kernel_rsp0`
+  and holds the user `%rsp` in its `user_rsp_save` only until its first push;
+  the saved user `%rsp`, RIP (`%rcx`) and RFLAGS (`%r11`) are **pushed onto
+  the kernel stack**, so they survive a park — the x86_64 analogue of the
+  aarch64 `ELR_EL1`/`SPSR_EL1`/`SP_EL0` trap-frame save.
 - Unlike aarch64 — where an EL1 trap implicitly reuses the running kthread's
   `SP_EL1`, so each user kthread's syscall lands on its own kernel stack with
-  no extra work — x86_64 must **explicitly** point `kernel_rsp0` at the
-  **current** user-kthread's own kernel stack on each resume, or two tasks'
-  syscall handlers collide on one stack (a correctness *and* isolation defect,
-  §4).
-- The per-CPU `user_rsp_save` (`gs:8`) is the x86_64 analogue of the aarch64
-  `ELR_EL1`/`SPSR_EL1`/`SP_EL0` errata (4c780bc): a task parked **mid-handler**
-  by a cooperative `yield`/`wait` (SP2) has its saved user `%rsp` overwritten
-  by another task's syscall before it resumes, so the durable save must move
-  onto the **per-task kernel-stack frame** (where `%rcx`/`%r11` already live).
-  This is a real structural fix — never a limit bump or a "works for one task"
-  shortcut (§2.17 / §2.1).
+  no extra work — x86_64 must **explicitly** point the CPU's ring-3 entry
+  stacks at the **current** user-kthread's own kernel stack on each resume,
+  or two tasks' handlers collide on one stack (a correctness *and* isolation
+  defect, §4).
 
 **Security / correctness / performance invariants (all chunks).** Every
 syscall stays capability-checked **kernel-side** in `kernel/syscall` (§5.4);
@@ -1151,13 +1145,14 @@ copy is added on the syscall hot path (§2.16).
   the live scheduler on x86_64. Two primitives, the siblings of the aarch64
   `activate_user_root`: `tairix_arch_x86_64::paging::activate_user_root(root_phys)`
   reloads CR3 (free `mov cr3`, host no-op; the load flushes non-global TLB
-  entries so no `invlpg`), and `syscall_entry::set_kernel_rsp0(cpu, top)`
-  repoints only the per-CPU `SyscallTls.kernel_rsp0` field (no MSR rewrite, no
-  `user_rsp_save` touch) after the same fail-closed `validate_kernel_rsp0`
+  entries so no `invlpg`), and `syscall_entry::set_kernel_rsp0(top)`
+  repoints the resuming CPU's two ring-3 entry stacks — its block's
+  `kernel_rsp0` and `TSS.RSP0` — after the fail-closed `validate_kernel_rsp0`
   stack-pivot check. The arch-neutral `kernel/core::kthread` `pre_resume` hook
-  now takes the task's own kernel-stack top (`PreResume = FnMut(u64)`; the
-  dispatcher passes `stack.top()`) — closing the gap aarch64 fills implicitly
-  via `SP_EL1` (§2.4, not interface creep). The aarch64 hooks ignore the arg.
+  takes the task's own kernel-stack top and its address-space tag
+  (`PreResume = FnMut(u64, AddressTag)`) — closing the gap aarch64 fills
+  implicitly via `SP_EL1` (§2.4, not interface creep). The aarch64 hooks
+  ignore the stack top.
   Proven by the scheduling vertical (`tests/integration/sched_vertical`), whose
   yielders resume across every yield; host tests cover `set_kernel_rsp0`'s
   validation; docs in `docs/src/platform/x86_64.md` ("Resumable ring-3 user
@@ -1166,48 +1161,23 @@ copy is added on the syscall hot path (§2.16).
 - **X2 — x86_64 return-state survives a concurrent park + two-task user
   timeshare `[x]`.** Two x86_64 tasks timeshare one CPU as resumable user
   kthreads, proven by the scheduling vertical
-  (`tests/integration/sched_vertical`). It rests on **two** independent
-  structural fixes (one task exposes neither):
-  - **(1) Durable user-`%rsp` save on the per-task kernel frame.**
-    `syscall_entry_stub` now `pushq %gs:8`s the just-stashed user `%rsp` onto
-    *this task's* kernel-stack frame (beside the frame-resident `%rcx`/`%r11`)
-    and restores it with a single `popq %rsp`. The user-`%rsp` slot doubles as
-    the System V alignment pad, so the frame size — hence alignment — is
-    unchanged (no hot-path cost). `gs:8` is now a transient temp held only
-    between the entry `swapgs` and the first kernel-stack push, before any
-    cooperative switch can occur, so a task parked mid-handler no longer has
-    its saved user `%rsp` clobbered by a *different* task's syscall through the
-    shared per-CPU slot. The x86_64 analogue of the aarch64
-    `ELR_EL1`/`SPSR_EL1`/`SP_EL0` errata (4c780bc); structural, never a limit
-    bump (§2.17).
-  - **(2) `swapgs` balance across a cooperative mid-handler park (the blocker,
-    not anticipated by the original X2 text).** Fix (1) is necessary but **not
-    sufficient**: the two-task vertical (and the *original* pre-(1) stub)
-    double-faults identically — a `v=08` #DF with `rsp=0` at
-    `syscall_entry_stub`, CR2=-8 — because the per-CPU GS-swap state is left
-    unbalanced across a park. The kernel's convention outside the stub's
-    swapgs window is current GS = user value, `KERNEL_GS_BASE` = kernel TLS
-    (`enter_user` relies on it). When task A's `syscall` runs the entry
-    `swapgs` then parks mid-handler via `reschedule_current`, the dispatcher
-    enters task B through `enter_user`/`iretq` (no `swapgs`), so B runs ring-3
-    with kernel GS still active; B's first `syscall` `swapgs` flips GS the
-    wrong way → `movq %gs:0,%rsp` reads address 0 → push faults → #PF on a
-    null stack → #DF. X1 never exposes it because the same task always does the
-    matching exit `swapgs`. Fix: a HAL cooperative-park hook pair on
-    `tairix_arch_api::ContextSwitch` — `enter_cooperative_park` /
-    `leave_cooperative_park`, default no-op (aarch64/riscv64 need nothing) —
-    that `kernel/core`'s kthread `suspend_thunk` calls around the suspend
-    switch of a thread that has entered user mode (a mid-handler park; body
-    code skips the bracket). x86_64 implements
-    them as a `swapgs` back to the between-handler convention immediately before
-    the park and back into the stub-window convention immediately after resume;
-    both are on the *task's* control flow and pair exactly, and the first
-    trampoline→`enter_user` entry, with any suspension its body makes before
-    it, runs no bracket, so it correctly does no swapgs. Structural, fail-closed, no limit bump (§2.17),
-    capability checks unchanged (§5.4), per-PML4 isolation intact (§4). No ABI
-    change. Stub rustdoc + the `SyscallTls` (transient-`gs:8`) docs updated;
-    the host stub-layout test still pins the 16-byte two-word layout. Docs in
-    `docs/src/platform/x86_64.md` + `docs/src/architecture/multitasking.md`.
+  (`tests/integration/sched_vertical`). A task parked mid-handler keeps its
+  own:
+  - **User `%rsp`**, on its own kernel-stack frame beside `%rcx`/`%r11`,
+    restored by a single `popq %rsp`; the slot doubles as the System V
+    alignment pad, so the frame costs nothing extra.
+  - **GS convention, with no work.** Ring 0 runs on the CPU's own GS block
+    throughout and `swapgs` runs only at a ring boundary, so the next task the
+    CPU runs sees the same convention as the one that parked.
+  - **Extended state**, which the cooperative-park hook pair on
+    `tairix_arch_api::ContextSwitch` (`enter_cooperative_park` /
+    `leave_cooperative_park`, default no-op) saves before the park and marks
+    for loading on the way back to ring 3; `kernel/core`'s kthread
+    `suspend_thunk` runs them only around the suspend switch of a thread that
+    has entered user mode.
+  Structural and fail-closed; capability checks unchanged (§5.4), per-PML4
+  isolation intact (§4). Docs in `docs/src/platform/x86_64.md` +
+  `docs/src/architecture/multitasking.md`.
 
 - **X3a — x86_64 PID 1 (`init`) reaches ring 3 (production path) `[x]`.** The
   prerequisite for the x86_64 `spawn` producer: the **production**
@@ -1272,7 +1242,7 @@ copy is added on the syscall hot path (§2.16).
   the wait vertical (`tests/integration/wait_vertical`) proves the
   resume-after-park return-state path on the x86_64 trap: the parent's `wait`
   parks mid-handler and resumes once its child exits (X1/X2's durable
-  user-`%rsp` save and `swapgs` balance cover it). **No ABI change.**
+  user-`%rsp` save covers it). **No ABI change.**
 
 - **X4 follow-on — x86_64 `init` supervision cycle (relaunch-`spawn`) `[x]`.**
   `spawn_session_qemu_x86_64` now asserts the **full** `wait`→reap→relaunch

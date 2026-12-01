@@ -75,11 +75,6 @@ const EXEMPT: &[Exemption] = &[
         reason: "an instant a billion seconds in, an hour and a half west",
     },
     Exemption {
-        file: "kernel/arch/x86_64/src/apic_timer.rs",
-        line: "tsc_per_second: 1_000_000_000, // 1 GHz",
-        reason: "a gigahertz rate",
-    },
-    Exemption {
         file: "kernel/core/src/cpufreq/tests.rs",
         line: "const SCRIPTED_REFERENCE_HZ: u64 = 1_000_000_000;",
         reason: "a gigahertz rate",

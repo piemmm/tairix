@@ -636,9 +636,9 @@ timer stub (`define_isr!`) does not. `preempt::preempt_ring3_if_pending`
 therefore takes the `InterruptStackFrame` pointer explicitly — each ISR
 computes it at its own offset (`regs + size_of::<SavedRegs>()` for the
 timer, one `EXTERNAL_VECTOR_QWORD_BYTES` more for the external path).
-Reading it one qword too low mis-decoded the interrupted `CS`, ran an
-unbalanced `swapgs`, and triple-faulted a later `syscall` (`kernel_rsp0`
-loaded from a null GS base). The host guard
+Reading it one qword too low mis-decodes the interrupted `CS`, so a tick
+taken in ring 0 would preempt the kernel itself (D7, which triple-faulted).
+The host guard
 `irq::tests::external_irq_frame_sits_one_vector_qword_above_saved_regs`
 pins the two sizes the offset is built from; the QEMU regression is
 `tests/integration/root_unlock_admission_qemu_x86_64` (a D7 regression

@@ -161,9 +161,10 @@ the architecture-neutral `UserEntry` register state, `AGENTS.md` §17.2).
 All three native ports implement it: riscv64 (the `sret` sequence),
 aarch64 (the EL0 `eret` sequence), and x86_64 (the `iretq`-to-ring-3
 sequence — it builds the interrupt-return frame from the ring-3 GDT
-selectors with `RFLAGS.IF` clear, and adds no `swapgs` because the
-production syscall entry stub keeps the per-CPU TLS in
-`IA32_KERNEL_GS_BASE` during ring-0 execution). Each port owns the one
+selectors with `RFLAGS.IF` set, so ring 3 is preemptible, and `swapgs`es
+the user's GS base back in just before its `iretq`, as every return to
+ring 3 does, since ring 0 runs on the CPU's own GS block). Each port owns
+the one
 definition of its privilege-transition `asm!`, so the CC2/CC3 QEMU
 verticals reach it through the HAL rather than copying the sequence
 (§2.2). The transition is only meaningful on bare metal, so it carries

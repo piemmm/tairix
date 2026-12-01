@@ -210,7 +210,8 @@ pub fn page_fault_isr_addr() -> u64 {
 /// On entry the CPU has pushed the hardware error code and the 5-word
 /// [`crate::interrupts::InterruptStackFrame`] on the destination stack
 /// (RSP0 for a ring-3 fault), so `%rsp` points at the error code and
-/// `[%rsp + 8]` at the faulting `rip`. The stub saves the 15
+/// `[%rsp + 8]` at the faulting `rip`. The stub takes this CPU's GS block if
+/// the fault came from ring 3 ([`crate::kernel_gs_from_ring3`]), saves the 15
 /// architectural GPRs in the [`crate::interrupts::SavedRegs`] order
 /// (the same order `define_isr!` pins), marshals `(error_code, CR2,
 /// rip, &frame.rip)` into the `SysV` argument registers, and calls
@@ -251,6 +252,7 @@ pub fn page_fault_isr_addr() -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn page_fault_isr() {
     core::arch::naked_asm!(
+        crate::kernel_gs_from_ring3!(),
         "pushq %rax",
         "pushq %rcx",
         "pushq %rdx",
@@ -309,8 +311,9 @@ pub unsafe extern "C" fn page_fault_isr() {
         "popq %rcx",
         "popq %rax",
         "addq $8, %rsp",
-        crate::iret_clearing_for_ring3!(),
+        crate::iret_restoring_ring3!(),
         dispatch = sym tairix_arch_x86_64_page_fault_dispatch,
+        entry_cs = const crate::interrupts::WORD_ENTRY_CS,
         fp_frame = const crate::fpu::FP_FRAME_BYTES,
         fp_mxcsr = const crate::fpu::FP_FRAME_MXCSR,
         kernel_mxcsr = sym crate::fpu::KERNEL_MXCSR,
@@ -386,8 +389,7 @@ unsafe extern "C" fn tairix_arch_x86_64_page_fault_dispatch(
         // SAFETY: `saved` is the stub-provided address of the live 15-GPR
         // `SavedRegs` block on this kernel stack, and the gate above proved
         // the fault came from ring 3, so the callback runs on this task's
-        // own trap control flow under the in-handler GS convention, with a
-        // frame live for the call.
+        // own trap control flow with a frame live for the call.
         unsafe {
             match resolver {
                 Some(resolve) => {
@@ -432,19 +434,9 @@ unsafe extern "C" fn tairix_arch_x86_64_page_fault_dispatch(
     crate::panic::report_unclaimed_fault(&fault)
 }
 
-/// Run `call` on the faulting ring-3 register frame under the in-handler
-/// GS convention — the one bracket every user-fault callback is invoked
-/// through, from the dedicated `#PF` entry and from the ring-3 tail of
-/// every other exception vector ([`crate::exceptions`]).
-///
-/// An interrupt gate taken from ring 3 does *not* swap GS, and every
-/// user-fault callback may reschedule (park on filesystem I/O, or suspend a
-/// killed task with an exit action), which requires the kernel GS base — so
-/// the pair brackets exactly one call. A callback that suspends the task
-/// never returns here and the park machinery owns the convention from that
-/// point, exactly as on the LAPIC-timer preemption path; otherwise the user
-/// GS is restored, so the `iretq` or the fatal tail proceeds under the same
-/// GS it would have without a callback.
+/// Run `call` on the faulting ring-3 register frame — the one way every
+/// user-fault callback is invoked, from the dedicated `#PF` entry and from
+/// the ring-3 tail of every other exception vector ([`crate::exceptions`]).
 ///
 /// The register frame is built from the saved GPR block, the faulting
 /// `rip`, and the interrupt frame's user `rsp`, and lives on this kernel
@@ -453,11 +445,8 @@ unsafe extern "C" fn tairix_arch_x86_64_page_fault_dispatch(
 ///
 /// # Safety
 ///
-/// * `saved` must point to the live 15-GPR
-///   [`crate::interrupts::SavedRegs`] block the exception stub persisted on
-///   this kernel stack.
-/// * The exception must have been taken from ring 3, so each `swapgs` is
-///   balanced against the gate that performed none.
+/// `saved` must point to the live 15-GPR [`crate::interrupts::SavedRegs`]
+/// block the exception stub persisted on this kernel stack.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub(crate) unsafe fn with_ring3_context<R>(
     saved: *const crate::interrupts::SavedRegs,
@@ -465,22 +454,9 @@ pub(crate) unsafe fn with_ring3_context<R>(
     user_rsp: u64,
     call: impl FnOnce(*const UserRegisterFrame) -> R,
 ) -> R {
-    // SAFETY: `swapgs` is privileged and runs in ring 0 here; it touches
-    // only the GS-base/`KERNEL_GS_BASE` swap, no memory or flags. `lfence`
-    // keeps `call` from running speculatively before the caller's ring-3
-    // test resolves, which a mispredicted test would do against the user's
-    // GS base; the block claims memory so no access is hoisted above it.
-    unsafe {
-        core::arch::asm!("swapgs", "lfence", options(nostack, preserves_flags));
-    }
     // SAFETY: the caller guarantees `saved` addresses the live saved block.
     let frame = unsafe { user_register_frame(saved, rip, user_rsp) };
-    let out = call(&raw const frame);
-    // SAFETY: as above — the matching swap restoring the user GS.
-    unsafe {
-        core::arch::asm!("swapgs", options(nomem, nostack, preserves_flags));
-    }
-    out
+    call(&raw const frame)
 }
 
 /// Build the faulting user register frame from the saved GPR block, the

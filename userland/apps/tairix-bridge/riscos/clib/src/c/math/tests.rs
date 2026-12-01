@@ -251,6 +251,21 @@ fn frexp_takes_every_finite_double_apart_exactly() {
     }
 }
 
+/// D2032: with the client's underflow trap enabled, `fmod` of a subnormal by
+/// a number of greater exponent is that subnormal and takes no trap; where
+/// the exponent is not below, a subnormal remainder takes the trap.
+#[test]
+fn fmod_answers_a_subnormal_of_lower_exponent_and_traps_a_subnormal_remainder() {
+    const UNDERFLOW_TRAPPED: &str = "\
+2.153 R=00001268,8B70E62B,3FF00000,00000000 T=0F -> F0=000012688B70E62B errno=0 trap=0 flags=00
+2.153 R=80000000,00000001,00100000,00000000 T=0F -> F0=8000000000000001 errno=0 trap=0 flags=00
+2.153 R=00001268,8B70E62B,00003739,A252B281 T=0F -> errno=0 trap=1 flags=00
+2.153 R=3FF00000,00000000,00001268,8B70E62B T=0F -> errno=0 trap=1 flags=00
+";
+    let found = disagreements(UNDERFLOW_TRAPPED, |_, _, _, _| false);
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
 #[test]
 fn fmod_and_the_roundings_are_the_host_s_exact_answers() {
     let mut prng = Prng::new(tairix_fuzzseed::start(

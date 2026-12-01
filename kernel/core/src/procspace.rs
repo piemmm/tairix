@@ -179,6 +179,10 @@ pub fn new_space_tlb(
     )
 }
 
+/// The first address past a host test space's user address space.
+#[cfg(test)]
+pub(crate) const HOST_USER_VA_TOP: u64 = 1 << 39;
+
 /// A host [`LiveSpace`](tairix_kernel_mem::LiveSpace) over simulated RAM — the
 /// production space over the host page-table and physical-map doubles, so a
 /// test exercises the real thing rather than a bespoke stub.
@@ -225,6 +229,7 @@ pub(crate) fn host_test_space_over(
         8,
         VirtAddr::new(0x9000_0000),
         8,
+        VirtAddr::new(crate::procspace::HOST_USER_VA_TOP),
     )
     .expect("windows are valid");
     Box::new(live)

@@ -588,15 +588,13 @@ runtime-sized storages published through set-once `register` calls before the
 first use, each failing closed (every index out of range → `CpuIndexOutOfRange`
 / `CpuIdOutOfRange`, no panic) before registration (§2.9 / §24.1):
 
-- `percpu::PerCpuStorage<N>` — the per-CPU GDT/TSS/IST + IDT arena `percpu::init`
-  finalises and `install_vector`/`install_tss_rsp0` mutate. Its payload is held
-  in an `UnsafeCell` so the `static` lands in writable memory and the
-  through-the-published-base writes are sound (the GDT/IDT are mutated by Rust
-  and reached by `gs`-relative / computed addressing, not atomics).
-- `syscall_entry::SyscallTlsStorage<N>` — the per-CPU `syscall`-entry TLS
-  (`kernel_rsp0` + transient user-`rsp` save) `install_kernel_rsp0` /
-  `set_kernel_rsp0` write and the `swapgs`-relative stub reaches; also
-  `UnsafeCell`-backed.
+- `percpu::PerCpuStorage<N>` — the per-CPU arena of GS blocks, GDT/TSS/IST
+  stacks and IDTs that `percpu::init` finalises and `install_vector` /
+  `set_kernel_rsp0` mutate. A CPU's GS block holds the `syscall` entry's
+  `kernel_rsp0` and transient user-`rsp` save, which the stub reaches
+  `gs`-relative. The payload is held in an `UnsafeCell` so the `static`
+  lands in writable memory and the through-the-published-base writes are
+  sound.
 - `smp::ApStackPool<N>` — the AP bootstrap-stack pool `start_secondary` computes
   each AP's stack top from (`base + (cpu - 1) * stride`, in-bounds-checked
   against the published length). Slot `idx` backs the AP with dense `CpuId`
@@ -605,17 +603,17 @@ first use, each failing closed (every index out of range → `CpuIndexOutOfRange
 (Unlike aarch64/riscv64, the x86_64 AP trampoline reads its stack top from the
 per-AP boot slot the BSP stamps, so the *Rust* `start_secondary` computes it —
 no assembly `.bss` reserve and no asm change.) Production `tairix-kernel` runs
-single-CPU: it registers `PerCpuStorage<1>` + `SyscallTlsStorage<1>` and no AP
-pool. Each CPU's timer state is the same shared `OneShot` the other ports
-keep, one per CPU the boot runs, published once (`preempt::ONE_SHOTS`);
-`init_local_preempt` refuses a CPU without one. The single-CPU x86_64 verticals register a `PerCpuStorage<1>` (when they
-drive `percpu::init` directly) and size their arch handle / TLS to one slot; the
-two-CPU `cross_cpu_tlb_shootdown_qemu_x86_64` registers `PerCpuStorage<2>` +
-`ApStackPool<1>`, and `scheduler_stress_qemu` registers a
-`PerCpuStorage<MAX_CPUS>` + `ApStackPool<MAX_CPUS - 1>` and a `OneShot` per
-CPU, sized to its own test capacity (the old `MAX_CPUS <= percpu::MAX_CPUS` agreement const-assert is
-deleted). (wasm32 has no secondary-stack pool; its worker contexts are
-host-provided.)
+single-CPU: it registers `PerCpuStorage<BOOT_CPUS>` (one) and no AP pool.
+Each CPU's timer state is the same shared `OneShot` the other ports keep,
+one per CPU the boot runs, published once (`preempt::ONE_SHOTS`);
+`init_local_preempt` refuses a CPU without one. The single-CPU x86_64
+verticals register a `PerCpuStorage<1>` (when they drive `percpu::init`
+directly) and size their arch handle to one slot; the multi-CPU ones
+(`cross_cpu_tlb_shootdown_qemu_x86_64` and `scheduler_stress_qemu`) share
+`smp_vertical`'s x86_64 board, which registers a `PerCpuStorage<MOST_CPUS>`
+and an `ApStackPool<{ MOST_CPUS - 1 }>` sized to its own test capacity, and
+the stress chassis a `OneShot` per CPU beside it. (wasm32 has no
+secondary-stack pool; its worker contexts are host-provided.)
 
 ## Status
 
@@ -654,9 +652,9 @@ host-provided.)
   from discovery and the timer state one shared `OneShot` per CPU — see
   *Per-arch secondary-bring-up bound* above), preserving the §17.2 break-before-make and §4 guard-page
   invariants. The same conversion is now also done on **x86_64**: the
-  `percpu::MAX_CPUS` constant is gone and the per-CPU GDT/IDT/IST arena, the
-  `syscall`-entry TLS, and the AP bootstrap-stack pool are caller-provided
-  `PerCpuStorage<N>` / `SyscallTlsStorage<N>` / `ApStackPool<N>` storages
+  `percpu::MAX_CPUS` constant is gone and the per-CPU arena (GS blocks,
+  GDT/IDT/IST) and the AP bootstrap-stack pool are caller-provided
+  `PerCpuStorage<N>` / `ApStackPool<N>` storages
   (`UnsafeCell`-backed where Rust writes them), fail-closed before their
   set-once `register`. No per-arch secondary-bring-up bound remains.
 - **L4a — `ulimit` shell command (landed).** The `ulimit` builtin in the

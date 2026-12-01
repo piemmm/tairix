@@ -36,7 +36,8 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use tairix_arch_api::{
-    CpuId, CpuMask, CrossCpuTlbShootdown, SchedulerArch, SecondaryBringup, SmpError, BOOT_CPU,
+    CounterRate, CpuId, CpuMask, CrossCpuTlbShootdown, SchedulerArch, SecondaryBringup, SmpError,
+    BOOT_CPU,
 };
 
 use crate::sbi::HartId;
@@ -97,7 +98,7 @@ impl<const N: usize> Default for RiscvArchStorage<N> {
 /// per-CPU slices exactly as long as the discovered harts.
 #[derive(Debug)]
 pub struct RiscvArch {
-    timebase_hz: u64,
+    timebase: CounterRate,
 
     /// Dense id → hart id, [`NO_HARTID`] for none.
     cpu_to_hartid: &'static [AtomicU64],
@@ -125,7 +126,7 @@ impl RiscvArch {
     ///
     /// `timebase_hz` must be non-zero; the boot pipeline reads it from the
     /// device tree's `/cpus` `timebase-frequency` and refuses to boot when it
-    /// is absent, so [`Self::monotonic_ns`] never divides by zero.
+    /// is absent.
     #[must_use]
     pub fn with_cpu_slices(
         cpu_to_hartid: &'static [AtomicU64],
@@ -148,7 +149,7 @@ impl RiscvArch {
             counter.store(0, Ordering::Relaxed);
         }
         Some(Self {
-            timebase_hz,
+            timebase: CounterRate::new(timebase_hz),
             cpu_to_hartid,
             host_ipi_count,
             host_stray_ipi: AtomicU64::new(0),
@@ -165,7 +166,7 @@ impl RiscvArch {
     /// The `time` CSR frequency this handle converts against.
     #[must_use]
     pub const fn timebase_hz(&self) -> u64 {
-        self.timebase_hz
+        self.timebase.hz()
     }
 
     /// The hart dense id `cpu` maps to, or `None` for a CPU the handle does
@@ -209,14 +210,13 @@ impl RiscvArch {
     }
 
     /// Convert a `time`-CSR tick span into nanoseconds against this
-    /// handle's `timebase_hz` — the same frequency [`Self::monotonic_ns`]
-    /// converts through (one conversion definition, shared with the
-    /// aarch64 port via `tairix_arch_api::ticks_to_ns`). The downstream
-    /// `KernelArch` wrapper forwards its `ticks_to_ns` here so the
-    /// scheduler's per-task tick accounting reads in real time.
+    /// handle's `timebase_hz` — the same rate [`Self::monotonic_ns`]
+    /// converts through. The downstream `KernelArch` wrapper forwards its
+    /// `ticks_to_ns` here so the scheduler's per-task tick accounting reads
+    /// in real time.
     #[must_use]
     pub fn ticks_to_ns(&self, ticks: u64) -> u64 {
-        tairix_arch_api::ticks_to_ns(ticks, self.timebase_hz)
+        self.timebase.ticks_to_ns(ticks)
     }
 }
 
@@ -308,8 +308,7 @@ impl SchedulerArch for RiscvArch {
         // the freestanding target the arming is inert.
         #[cfg(all(target_arch = "riscv64", target_os = "none"))]
         {
-            let deadline =
-                deadline_ns.map(|ns| tairix_arch_api::wakeup::ns_to_ticks(ns, self.timebase_hz));
+            let deadline = deadline_ns.map(|ns| self.timebase.ns_to_ticks(ns));
             crate::preempt::ONE_SHOTS.record_wakeup(self.current_cpu(), deadline);
         }
         #[cfg(not(all(target_arch = "riscv64", target_os = "none")))]

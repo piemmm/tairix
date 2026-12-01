@@ -603,7 +603,13 @@ compare at once, re-traps forever, and so never reaches the dispatch loop
 whose sweep is the only thing that would retire it. The conversion from monotonic-ns deadline
 to counter ticks, and (on x86_64) the rebase of the chosen TSC duration
 onto the LAPIC count, use the same calibrated frequency `monotonic_ns`
-reads the other way (`AGENTS.md` §2.4). The per-tick timer callback is
+reads the other way: the port's `tairix_arch_api::CounterRate`, or on
+x86_64 the rates its first CPU publishes, which a later CPU calibrated
+differently is refused against. Each conversion is an exact
+`tairix_arch_api::Ratio` — the ratio's whole part and its fraction rounded
+up to 128 bits, worked out once, so a conversion is three multiplications
+and no division, with the floor of `v · num / den` exactly for every
+64-bit `v`. The per-tick timer callback is
 **one shared definition** every port installs
 (`kernel/core::traps::on_timer_tick`), not a body each port writes: it
 latches the fired tick as the CPU's **pending preemption**

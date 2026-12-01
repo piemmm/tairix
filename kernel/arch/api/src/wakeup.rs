@@ -11,8 +11,6 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use tairix_abi::time::NANOS_PER_SEC;
-
 use crate::{CpuId, CpuSlots, CpuSlotsError};
 
 /// A deadline slot holding no deadline. No counter reaches it in any
@@ -283,30 +281,6 @@ pub const fn earliest(quantum: Option<u64>, wakeup: Option<u64>) -> Option<u64> 
     }
 }
 
-/// Absolute counter ticks for an absolute monotonic-nanoseconds deadline
-/// against a `hz` counter frequency (`deadline_ns * hz / NANOS_PER_SEC`).
-///
-/// Computed in 128-bit space and saturated to [`u64::MAX`] so no realistic
-/// deadline overflows, and `hz == 0` is treated as `1` so a malformed
-/// frequency cannot divide-by-zero. This is the
-/// `set_wakeup` half of the conversion the monotonic clock performs in the
-/// other direction (`ticks * NANOS_PER_SEC / hz`), kept on the same one frequency.
-#[must_use]
-pub const fn ns_to_ticks(deadline_ns: u64, hz: u64) -> u64 {
-    let hz = if hz == 0 { 1 } else { hz };
-    let ticks = (deadline_ns as u128 * hz as u128) / NANOS_PER_SEC as u128;
-    if ticks > u64::MAX as u128 {
-        u64::MAX
-    } else {
-        // The `> u64::MAX` guard above proves the value fits, so the
-        // narrowing cast is lossless (the cast cannot
-        // truncate on this branch).
-        #[allow(clippy::cast_possible_truncation)]
-        let narrowed = ticks as u64;
-        narrowed
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,7 +365,6 @@ mod tests {
         assert!(!port.fire(1, 1_000));
         assert_eq!(arms(), [None]);
     }
-    use tairix_abi::time::NANOS_PER_SEC_U64;
 
     #[test]
     fn a_one_shot_is_owed_the_earlier_of_its_deadlines() {
@@ -472,19 +445,5 @@ mod tests {
         assert_eq!(earliest(Some(90), Some(40)), Some(40));
         // A tie resolves to the same value either way.
         assert_eq!(earliest(Some(40), Some(40)), Some(40));
-    }
-
-    #[test]
-    fn ns_to_ticks_converts_against_the_counter_frequency() {
-        // 1 ms at 1 MHz is 1000 ticks.
-        assert_eq!(ns_to_ticks(1_000_000, 1_000_000), 1_000);
-        // 1 s at 24 MHz (a typical aarch64 CNTFRQ) is 24M ticks.
-        assert_eq!(ns_to_ticks(NANOS_PER_SEC_U64, 24_000_000), 24_000_000);
-        // A zero frequency cannot divide by zero: it is treated as 1 Hz,
-        // so the result is small but the call never traps. The value is immaterial — a zero-frequency clock is a
-        // malformed input the combiner never arms against in practice.
-        assert_eq!(ns_to_ticks(NANOS_PER_SEC_U64, 0), 1);
-        // A pathologically large deadline saturates rather than wrapping.
-        assert_eq!(ns_to_ticks(u64::MAX, 1_000_000_000), u64::MAX);
     }
 }

@@ -201,18 +201,25 @@ log. Folds into `cargo xtask proptest --quick`/`--soak` (§19.7).
   entry stub's `swapgs` and kernel-stack switch end-to-end. Extend the
   syscall-register vertical's watch (it runs in the trap's kernel context) to
   assert the kernel ran on `rsp0`, not the user stack, and `gs` was
-  kernel-side during dispatch. Host test:
-  `install_kernel_rsp0` rejects a non-canonical / user-range `rsp0`
-  (fail-closed).
-- **`sysret` non-canonical RIP → #GP in ring 0 (CVE-2012-0217).** QEMU test:
-  return to user with a non-canonical saved RIP; assert the fault is taken in
-  user context / handled, never as a user-controlled kernel #GP. *Dedicated
-  integration test before Stage-6 user mode lands.*
+  kernel-side during dispatch. Host tests: `validate_kernel_rsp0` rejects a
+  non-canonical / user-range `rsp0` before either entry stack is written
+  (fail-closed); `every_gs_swap_sits_at_a_ring_boundary` pins every `swapgs`
+  to a ring transition, and the side-channel tests pin the `lfence` that
+  fences each conditional one.
+- **`sysret` non-canonical RIP → #GP in ring 0 (CVE-2012-0217).** *Landed,
+  structurally:* user space ends a page below the canonical hole
+  (`syscall_entry::USER_VA_TOP`), so no `syscall` user code makes returns
+  through `sysretq` to a non-canonical address, and the one other return
+  address the kernel takes from a program — a new thread's entry — must name
+  mapped memory in its own space. Host test:
+  `no_user_syscall_returns_through_sysret_to_a_non_canonical_address`.
 - **GDT/TSS/IDT integrity (call-gate / IST CVEs).** Host tests in
   `gdt.rs`/`idt.rs`: kernel CS is DPL0; user CS/SS are DPL3; TSS `rsp0`/IST
   point at guard-paged kernel stacks; `Idt::load` rejects a malformed table;
-  double-fault/NMI use a separate IST stack (a kernel-stack overflow cannot
-  recurse).
+  double-fault, NMI and machine-check each use a separate IST stack (a
+  kernel-stack overflow cannot recurse, and an NMI or machine check taken
+  while the `syscall` entry or exit runs on the user's stack never pushes
+  its frame there).
 - **Kernel W^X and `CR0.WP` (CWE-123 / CWE-787; write-what-where into kernel
   text).** *Landed on x86_64* (`plans/OPEN-DEFECTS.md` D1571): every CPU runs
   on the kernel root, which maps nothing physical as itself, maps the image per

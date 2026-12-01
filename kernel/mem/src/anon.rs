@@ -65,6 +65,9 @@ pub enum AnonError {
     /// A caller-placed range overlaps memory the space already maps, a
     /// reservation it holds, or one of its windows.
     Overlap,
+    /// A caller-placed range leaves the user address space: it starts below
+    /// [`tairix_abi::MAP_FLOOR`] or ends past the port's user-VA ceiling.
+    OutsideUserSpace,
     /// Code could not be made visible to every CPU's instruction fetch
     /// ([`crate::phys::PhysMap::fence_instruction_fetch`]).
     InstructionFence,

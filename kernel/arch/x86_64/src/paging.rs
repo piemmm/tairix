@@ -378,20 +378,39 @@ impl LeafPolicy {
     }
 
     /// Why no 4 KiB leaf of this policy may map `paddr` at `vaddr`: an
-    /// unaligned page, a leaf both writable and executable, or a user leaf in
-    /// a kernel-half slot. `None` where it may.
+    /// unaligned page, a non-canonical address, a leaf both writable and
+    /// executable, or a user leaf in a kernel-half slot. `None` where it may.
     fn refusal(self, vaddr: u64, paddr: u64) -> Option<MapError> {
         if vaddr & (PAGE_SIZE as u64 - 1) != 0 || paddr & (PAGE_SIZE as u64 - 1) != 0 {
             return Some(MapError::Misaligned);
         }
+        let Some([slot, ..]) = indices(vaddr) else {
+            return Some(MapError::InvalidFlags);
+        };
         // A user leaf in a kernel-half slot would hand ring 3 the direct
         // physical map, the kernel heap's remap window, or the kernel image.
-        let kernel_half = is_kernel_half_slot(((vaddr >> 39) & 0x1FF) as usize);
+        let kernel_half = is_kernel_half_slot(slot);
         if (self.writable && !self.no_execute) || (self.user && kernel_half) {
             return Some(MapError::InvalidFlags);
         }
         None
     }
+}
+
+/// The PML4, PDPT, PD and PT indices of `vaddr`, or [`None`] for an address
+/// whose bits 63..=47 are not all one value: the CPU faults such an address
+/// before it walks, and a walk by index would reach its canonical alias.
+const fn indices(vaddr: u64) -> Option<[usize; 4]> {
+    let high = vaddr >> 47;
+    if high != 0 && high != u64::MAX >> 47 {
+        return None;
+    }
+    Some([
+        ((vaddr >> 39) & 0x1FF) as usize,
+        ((vaddr >> 30) & 0x1FF) as usize,
+        ((vaddr >> 21) & 0x1FF) as usize,
+        ((vaddr >> 12) & 0x1FF) as usize,
+    ])
 }
 
 /// One page-table page: 512 × u64, naturally aligned.
@@ -587,10 +606,9 @@ impl AddressSpace {
     /// exactly as [`ensure_child`] does, so an entry the source cannot
     /// reach reads as "no leaf here".
     fn leaf_present(&self, vaddr: u64) -> bool {
-        let i4 = ((vaddr >> 39) & 0x1FF) as usize;
-        let i3 = ((vaddr >> 30) & 0x1FF) as usize;
-        let i2 = ((vaddr >> 21) & 0x1FF) as usize;
-        let i1 = ((vaddr >> 12) & 0x1FF) as usize;
+        let Some([i4, i3, i2, i1]) = indices(vaddr) else {
+            return false;
+        };
         let Some(root) = self.root_table() else {
             return false;
         };
@@ -685,11 +703,7 @@ impl AddressSpace {
             return Err(refused);
         }
         let flags_ = leaf.pte_flags();
-
-        let i4 = ((vaddr >> 39) & 0x1FF) as usize;
-        let i3 = ((vaddr >> 30) & 0x1FF) as usize;
-        let i2 = ((vaddr >> 21) & 0x1FF) as usize;
-        let i1 = ((vaddr >> 12) & 0x1FF) as usize;
+        let [i4, i3, i2, i1] = indices(vaddr).ok_or(MapError::InvalidFlags)?;
 
         // SAFETY: `pml4_phys` names this space's live PML4, drawn from
         // `self.frames`; `&mut self` makes the exclusive borrow sound.
@@ -1312,7 +1326,7 @@ fn active_root_phys() -> u64 {
 ///
 /// Paging must already be enabled, and the PML4 at `root_phys` must map the
 /// currently-executing kernel `rip`, `rsp`, and the data the code touches
-/// (the per-CPU `swapgs` TLS, the dispatcher's stack) identically to the
+/// (the per-CPU GS block, the dispatcher's stack) identically to the
 /// outgoing root — every root this port builds carries the shared kernel
 /// half those lie in, but a `root_phys` that does not faults the CPU on its
 /// next access.
@@ -1382,10 +1396,7 @@ impl MmuAddressSpace for AddressSpace {
     }
 
     fn translate(&self, vaddr: u64) -> Option<(u64, PageFlags)> {
-        let i4 = ((vaddr >> 39) & 0x1FF) as usize;
-        let i3 = ((vaddr >> 30) & 0x1FF) as usize;
-        let i2 = ((vaddr >> 21) & 0x1FF) as usize;
-        let i1 = ((vaddr >> 12) & 0x1FF) as usize;
+        let [i4, i3, i2, i1] = indices(vaddr)?;
         // SAFETY: `pml4_phys` names this space's live PML4, drawn from
         // `self.frames`; `&self` keeps the read shared.
         let e4 = unsafe { &*self.root_table()? }[i4];
@@ -1430,10 +1441,7 @@ impl MmuAddressSpace for AddressSpace {
         if (vaddr & (PAGE_SIZE as u64 - 1)) != 0 {
             return Err(MapError::Misaligned);
         }
-        let i4 = ((vaddr >> 39) & 0x1FF) as usize;
-        let i3 = ((vaddr >> 30) & 0x1FF) as usize;
-        let i2 = ((vaddr >> 21) & 0x1FF) as usize;
-        let i1 = ((vaddr >> 12) & 0x1FF) as usize;
+        let [i4, i3, i2, i1] = indices(vaddr).ok_or(MapError::NotMapped)?;
         // Navigate to the 4 KiB PT leaf without allocating. A missing
         // level or a huge-page leaf means there is no 4 KiB leaf to tear
         // down here — fail closed (per-page unmap never shatters a huge
@@ -1491,10 +1499,7 @@ impl MmuAddressSpace for AddressSpace {
         if (vaddr & (PAGE_SIZE as u64 - 1)) != 0 {
             return Err(MapError::Misaligned);
         }
-        let i4 = ((vaddr >> 39) & 0x1FF) as usize;
-        let i3 = ((vaddr >> 30) & 0x1FF) as usize;
-        let i2 = ((vaddr >> 21) & 0x1FF) as usize;
-        let i1 = ((vaddr >> 12) & 0x1FF) as usize;
+        let [i4, i3, i2, i1] = indices(vaddr).ok_or(MapError::NotMapped)?;
         // Navigate to the 4 KiB PT leaf without allocating, exactly as
         // `unmap` does. A missing level or a huge-page leaf means there is
         // no 4 KiB leaf whose referenced bit this reports — fail closed
@@ -1877,6 +1882,45 @@ mod tests {
             ),
             Err(MapError::InvalidFlags)
         );
+    }
+
+    /// A non-canonical address names no page, so no walk reaches the
+    /// canonical page whose indices it shares.
+    #[test]
+    fn a_non_canonical_alias_reaches_no_page() {
+        static POOL: PageTablePool = PageTablePool::new();
+        let mut space = AddressSpace::new_process_root(&POOL).expect("a root");
+        let user = PageFlags::READ | PageFlags::WRITE | PageFlags::USER;
+        mmu::AddressSpace::map_page(&mut space, FINE_VA, FINE_PA, user)
+            .expect("the canonical page");
+        let page = PAGE_SIZE as u64;
+        for alias in [FINE_VA | (1 << 48), (!0 << 48) | FINE_VA] {
+            assert!(
+                mmu::AddressSpace::translate(&space, alias).is_none(),
+                "{alias:#x}"
+            );
+            assert_eq!(
+                mmu::AddressSpace::map_page(&mut space, alias + page, FINE_PA, user),
+                Err(MapError::InvalidFlags),
+                "{alias:#x}"
+            );
+            assert_eq!(
+                mmu::AddressSpace::test_and_clear_accessed(&mut space, alias),
+                Err(MapError::NotMapped),
+                "{alias:#x}"
+            );
+            assert_eq!(
+                mmu::AddressSpace::unmap(&mut space, alias),
+                Err(MapError::NotMapped),
+                "{alias:#x}"
+            );
+        }
+        assert_eq!(
+            mmu::AddressSpace::translate(&space, FINE_VA).map(|(pa, _)| pa),
+            Some(FINE_PA),
+            "the page is still mapped"
+        );
+        assert!(mmu::AddressSpace::translate(&space, FINE_VA + page).is_none());
     }
 
     #[test]

@@ -20,6 +20,9 @@
 /* Page granule: mem_map rounds a mapping length up to this. */
 #define TAIRIX_PAGE_SIZE ((uintptr_t)4096u)
 
+/* The lowest address a mapping may occupy: a FIXED map below it fails. */
+#define TAIRIX_MAP_FLOOR ((uintptr_t)0x10000u)
+
 /* mem_map flags (uint32_t). Every undefined bit is reserved and must be zero. */
 #define TAIRIX_MAP_FLAG_FIXED 0x1u
 

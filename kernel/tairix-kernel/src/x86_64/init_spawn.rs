@@ -181,7 +181,7 @@ impl InitSpawn for X86_64InitSpawn {
 
         // SAFETY: the new space maps the higher-half kernel window and the
         // direct physical map, so the executing RIP, the current kernel
-        // stack, the per-CPU `swapgs` TLS, the page-table pool, the live
+        // stack, the per-CPU GS block, the page-table pool, the live
         // frame allocator's frames, the heap, the dispatch path, and every
         // LAPIC access stay mapped across the CR3 switch — exactly
         // `AddressSpace::switch`'s contract. Called once on the boot CPU.
@@ -247,10 +247,8 @@ impl InitSpawn for X86_64InitSpawn {
                 // (one per-task kernel stack for both entry
                 // kinds). A rejected value leaves the slots unchanged and the next
                 // entry faults loudly (fail closed).
-                // The one CPU production x86_64 runs; a second needs the resuming
-                // CPU named here (`plans/OPEN-DEFECTS.md` D378).
-                let _ =
-                    syscall_entry::set_kernel_rsp0(tairix_arch_api::BOOT_CPU as usize, stack_top);
+                // The CPU is whichever is resuming the thread.
+                let _ = syscall_entry::set_kernel_rsp0(stack_top);
                 // The `FS` base is privileged on this port, so the kernel — not
                 // the thread — maintains it: every switch-in reinstalls the
                 // switching-in thread's own value (`plans/THREADS.md` decision 7).

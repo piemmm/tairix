@@ -189,8 +189,8 @@ pub use manifest::{
     decode_capability_ids, ManifestHeader, MANIFEST_MAGIC, MANIFEST_MAX_CAPABILITIES,
 };
 pub use memory::{
-    memory_class_from_name, MapFlags, MemoryClass, MEMORY_CLASS_COUNT, MEMORY_CLASS_NAMES,
-    PAGE_SHIFT, PAGE_SIZE,
+    memory_class_from_name, MapFlags, MemoryClass, MAP_FLOOR, MEMORY_CLASS_COUNT,
+    MEMORY_CLASS_NAMES, PAGE_SHIFT, PAGE_SIZE,
 };
 pub use net::{
     decode_bind_reply, decode_socket_reply, encode_bind_reply, encode_socket_reply, ShutdownHow,

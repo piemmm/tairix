@@ -422,8 +422,8 @@ replacing the old test-only block builder (§2.2) and enrolled in the
 defines the architecture-neutral `UserEntry { entry, stack_pointer, arg0 }`
 and the object-safe `EnterUser` trait, whose diverging `enter_user` drops a
 built image into user mode: riscv64 with `sret`, aarch64 with an EL0 `eret`,
-x86_64 with an `iretq` from the ring-3 GDT selectors and no `swapgs` (the
-syscall entry stub balances its own). Each sequence has one definition, and
+x86_64 with a `swapgs` and an `iretq` from the ring-3 GDT selectors. Each
+sequence has one definition, and
 every program the user chassis spawns enters through it.
 
 **The program and its image.** `tests/integration/cc3_program` links only

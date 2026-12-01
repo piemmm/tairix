@@ -535,6 +535,7 @@ fn a_dead_space_surrenders_to_the_quarantine_and_its_successor_frees_it() {
             8,
             VirtAddr::new(0),
             0,
+            VirtAddr::new(crate::procspace::HOST_USER_VA_TOP),
         )
         .expect("windows are valid");
         live.alloc_dma(PAGE_SIZE, 0, custodian)
