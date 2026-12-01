@@ -516,6 +516,19 @@ fn both_of_two_fixed_disks_are_counted_and_reported() {
 }
 
 #[test]
+fn a_whole_drive_format_is_waited_for_rather_than_timed_out() {
+    // Its deadline, an hour of ticks, lay past the half of the tick count's
+    // range a deadline was told apart in, so it read as already passed.
+    let mut m = with_fixed_disk(stop);
+    run_until(&mut m, 12 * SECOND);
+    let formatted = call(&mut m, 0x13, |r| {
+        r.set16(0, 0x0703);
+        r.set16(2, 0x0080);
+    });
+    assert!(!carry(&formatted), "status {:02X}", formatted.get8(4));
+}
+
+#[test]
 fn a_fixed_disks_parameters_with_no_fixed_disk_bios_say_there_is_none() {
     let mut m = booted(Template::IbmPc, None);
     let asked = call(&mut m, 0x13, |r| {
@@ -765,4 +778,71 @@ fn the_bell_sounds_for_half_a_second() {
     assert!((8 * tick..=10 * tick).contains(&took), "{took} ns");
     let at = m.board().cycles_at(m.now());
     assert_eq!(m.board_mut().input(0x61, at) & 0x03, 0, "and stops");
+}
+
+/// Waits for a tick, then sets the tick count to `ticks` through INT 1Ah, as
+/// a program setting the time does: a wait the program starts next starts
+/// well before the tick after.
+pub(super) fn set_ticks_after_a_tick(asm: &mut Asm, ticks: u32) {
+    asm.sti();
+    // MOV AX, [046Ch]; then HLT until [046Ch] differs from AX.
+    asm.bytes(&[0xA1, 0x6C, 0x04, 0xF4, 0x3B, 0x06, 0x6C, 0x04, 0x74, 0xF9]);
+    let [low, high] = [ticks & 0xFFFF, ticks >> 16].map(|half| u16::try_from(half).unwrap());
+    asm.mov_imm16(Reg16::Ax, 0x0100);
+    asm.mov_imm16(Reg16::Cx, high);
+    asm.mov_imm16(Reg16::Dx, low);
+    asm.int(0x1A);
+}
+
+/// Tick counts that a wait timed by the count's low word outlasts, as the
+/// next tick puts the count back to zero: a tick short of the day's end, and
+/// one a program set past it.
+const ROLLING_TICKS: [u32; 2] = [TICKS_PER_DAY - 1, 0x0018_167A];
+
+#[test]
+fn the_bell_ends_on_time_wherever_the_tick_count_stands() {
+    for ticks in ROLLING_TICKS {
+        let mut m = booted(Template::IbmXt, None);
+        let end = start(
+            &mut m,
+            |asm| {
+                set_ticks_after_a_tick(asm, ticks);
+                asm.mov_imm16(Reg16::Ax, 0x0E07);
+                asm.mov_imm16(Reg16::Bx, 0x0000);
+                asm.int(0x10);
+            },
+            |_| {},
+        );
+        let begun = m.now();
+        while !stopped_at(&m, 0, end.clone()) {
+            let now = m.now();
+            run_until(&mut m, now + SECOND / 100);
+            assert!(m.now() - begun < 2 * SECOND, "{ticks:#X}: the bell ended");
+        }
+    }
+}
+
+#[test]
+fn an_empty_drive_times_out_on_time_wherever_the_tick_count_stands() {
+    for ticks in ROLLING_TICKS {
+        let mut m = booted(Template::IbmXt, None);
+        m.board_mut().eject_floppy(0);
+        let begun = m.now();
+        let read = run(
+            &mut m,
+            |asm| {
+                set_ticks_after_a_tick(asm, ticks);
+                asm.mov_imm16(Reg16::Ax, 0x0201);
+                asm.mov_imm16(Reg16::Cx, 0x0001);
+                asm.mov_imm16(Reg16::Dx, 0x0000);
+                asm.mov_imm16(Reg16::Bx, 0x6000);
+                asm.int(0x13);
+            },
+            |_| {},
+        );
+        assert!(carry(&read));
+        assert_eq!(read.get8(4), 0x80, "{ticks:#X}: a timeout");
+        let took = m.now() - begun;
+        assert!(took < 5 * SECOND, "{ticks:#X}: {took} ns");
+    }
 }

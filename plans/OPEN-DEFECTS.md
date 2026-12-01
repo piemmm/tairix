@@ -22,7 +22,7 @@ Index only. Each defect's own section — or, for the entries that have no
 section, its Scope bullet below, and for those with neither, its row here —
 is authoritative if they ever disagree. The record spells closure as DONE,
 FIXED, and CLOSED interchangeably; this table normalises all three to
-**closed**, and a partial fix stays **open**. 526 open, 1533 closed, 2059 total.
+**closed**, and a partial fix stays **open**. 526 open, 1539 closed, 2065 total.
 
 ### Open (526)
 
@@ -555,7 +555,7 @@ FIXED, and CLOSED interchangeably; this table normalises all three to
 | D2042 | WinterSun and the ray tracer still spell nanoseconds per second themselves: WinterSun's `app/src/budget.rs:49` and `pacing.rs:33` each keep `NS_PER_SEC`, `pacing_tests.rs:6` keeps `NS`, `tests/proptest_model.rs:232` divides by the bare number and `figure/src/actor.rs:632` divides by `1e9`, and the ray tracer's `engine.rs:40` spells `STRETCH_NS` as it, where every other tree names `tairix_abi::time::NANOS_PER_SEC_U64` | **low**; logged only, their work being taken elsewhere; `cargo xtask nanos-check` scans both trees and exempts exactly these lines, so a new copy there fails it and a fixed one's exemption must go |
 | D2072 | x86_64 measures the LAPIC timer and the TSC against the 8254 PIT alone, so a machine whose firmware gates the PIT's clock refuses to boot (`NoPitTickDetected`) rather than calibrating from another source | **medium**; needs a second source: `CPUID` leaf 15H's crystal ratio and leaf 16H where enumerated, else the ACPI PM timer or HPET; `kernel/arch/x86_64/src/apic_timer.rs` |
 
-### Closed (1533)
+### Closed (1539)
 
 | ID | Subject |
 |---|---|
@@ -2092,6 +2092,12 @@ FIXED, and CLOSED interchangeably; this table normalises all three to
 | D2073 | x86_64's user space ran to the canonical hole itself, so a `syscall` in its last page would return through `sysretq` to the non-canonical address past it, a `#GP` Intel raises in ring 0 on the user's stack (CVE-2012-0217); only the window layout kept code out of that page — closed: user space ends a page below the hole, at the port's own `USER_VA_TOP` (`no_user_syscall_returns_through_sysret_to_a_non_canonical_address`) |
 | D2074 | x86_64's `BinArch` exposed its boot calibration through a `calibration()` accessor that nothing but its own round-trip test read — closed: the handle keeps only the TSC rate it converts by (`tsc_spans_convert_at_the_calibrated_rate`) |
 | D2075 | `MapError::InvalidFlags` was documented as flags no leaf can carry, but every port also answers it for an address no leaf may occupy: aarch64 outside a root's regime, riscv64 and x86_64 for a non-canonical address, x86_64 for a user leaf in the kernel half — closed: the variant states that contract (`a_root_refuses_every_address_outside_its_own_regime`, `a_non_canonical_address_names_no_page`, `a_user_page_in_the_kernel_half_is_refused_as_invalid`, `a_non_canonical_alias_reaches_no_page`) |
+| D2076 | `fuzz_cli` held every line to setting a variable afterwards, but RISC OS gives User mode its system heap, which holds the variables (RISC OS 5 makes area 0 with no flags), and enters module code with R12 inside it, so a `*GO` program storing through R12 broke the store the check reads and failed the soak nightly — closed: a line sets a variable until one leaves the machine to a program of the guest's own, an application started from code outside the kernel's read-only host pages, and the kernel answers a SWI after every line (`only_a_program_of_the_guest_s_own_lifts_the_variable_check`; the soak's three seeds replay clean) |
+| D2077 | `lib/drawing`'s SVG reader folded a run covering a whole text into the text's own style before it joined runs, so spans set alike that between them covered the text stayed a run, which the writer wrote as one span that the next read folded: a second round trip changed the document — closed: the runs are joined before the fold (`spans_set_alike_that_cover_a_text_fold_into_it_and_reopen_as_written`) |
+| D2078 | the PC emulator's BIOS timed its waits — the bell, the full buffer's beep, the diskette's interrupt and motor, the fixed disk's command — by the data area's tick count, which a program sets and a day's end resets, so a wait begun before a reset lasted until the count came round again, up to an hour, a beep's with the keyboard's line masked; and the fixed disk's format deadline, an hour of ticks, read as already passed — closed: each stub keeps one deadline on the machine's own clock, and the snapshot version moves with the stubs' state (`the_bell_ends_on_time_wherever_the_tick_count_stands`, `a_full_buffer_s_beep_ends_on_time_wherever_the_tick_count_stands`, `an_empty_drive_times_out_on_time_wherever_the_tick_count_stands`, `a_whole_drive_format_is_waited_for_rather_than_timed_out`) |
+| D2079 | the sandbox vertical's session leg ended its session as soon as the worker's report arrived, before the worker had exited, so ending it raced the worker's clean exit with a kill and the leg failed with status 55 whenever the kill won — closed: the leg drains the session to the end of the worker's stream, which the kernel gives only once the worker's death is recorded, and the worker lingers before it exits, so ending at the report fails every time (`tairix-test-sandbox-qemu-aarch64`) |
+| D2080 | the wait vertical's child ended on a 10 ms timer, so a parent kept off the CPU longer than that found it already gone (status 14) — closed: the child is held by a pipe until its parent, which takes longer than that before it looks, has found it running, and lingers once let go, so the parent's `wait` normally parks (`tairix-test-wait-qemu-*`) |
+| D2081 | TAIRiX Bridge made its system heap and RMA not user-draggable, where RISC OS 5 makes both with no flags, so `OS_DynamicArea` 2 read their flags otherwise than the reference machine — closed: they are made with none, and the corpus records the flags (`kernel-area-bases`) |
 
 ## Scope
 

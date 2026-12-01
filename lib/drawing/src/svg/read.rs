@@ -43,8 +43,8 @@ use crate::style::{
     Stroke, Style,
 };
 use crate::text::{
-    canonical, Baseline, Run, RunPaint, RunStyle, Text, TextAlign, TextPath, DEFAULT_FAMILY,
-    DEFAULT_LINE_HEIGHT,
+    canonical, join_runs, Baseline, Run, RunPaint, RunStyle, Text, TextAlign, TextPath,
+    DEFAULT_FAMILY, DEFAULT_LINE_HEIGHT,
 };
 use crate::unkept::{Lost, Unkept};
 use crate::{DrawingError, Read, ReadError};
@@ -1880,11 +1880,13 @@ impl TextLines {
 
 /// Give `text` its runs, a run over the whole content folded into the text's
 /// own style; what that run paints its glyphs with, which the object's style
-/// takes.
+/// takes. The runs are joined first, so spans set alike that between them
+/// cover the whole content fold as the one run they are.
 fn promote(
     text: &mut Text,
     mut runs: Vec<Run>,
 ) -> Result<(Option<RunPaint>, Option<RunPaint>), ReadError> {
+    join_runs(&mut runs);
     let whole = match runs.as_slice() {
         [run] if run.start == 0 && run.end == text.content.len() => Some(Arc::clone(&run.style)),
         _ => None,

@@ -413,7 +413,8 @@ impl Memory {
 
     /// Makes one of the kernel's own areas — the system heap or the RMA —
     /// numbered `number` over `range`, which the layout keeps for it, grown
-    /// to `size` with `handler` called as for any grow.
+    /// to `size` with `handler` called as for any grow. RISC OS 5 makes both
+    /// with no flags at all, User mode reading and writing them.
     pub fn create_system_area<G: Guest + ?Sized>(
         &mut self,
         number: u32,
@@ -424,7 +425,7 @@ impl Memory {
         guest: &mut G,
     ) -> Result<(), AreaError> {
         let max = range.end - range.start;
-        let flags = AreaFlags(AreaFlags::NOT_USER_DRAGGABLE);
+        let flags = AreaFlags(0);
         let request = Create {
             number: Some(number),
             size,

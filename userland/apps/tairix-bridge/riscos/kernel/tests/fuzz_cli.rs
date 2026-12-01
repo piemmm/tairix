@@ -9,7 +9,10 @@
 //! * nothing panics, and every refusal is a value;
 //! * nothing runs for ever: the host's word stops it;
 //! * the kernel still answers a SWI;
-//! * the interpreter is left as it was found: a line sets a variable.
+//! * until a line leaves the machine to a program of the guest's own, the
+//!   interpreter is left as it was found: a line sets a variable. Such a
+//!   program may write the variables themselves, as RISC OS gives User mode
+//!   the system heap they live in and enters module code with R12 in it.
 //!
 //! Inputs are drawn from a per-run-seeded `Prng`; the smoke sweep runs on a
 //! plain `cargo test` and `cargo xtask fuzz --soak` extends it to a
@@ -23,7 +26,8 @@ mod still;
 use tairix_fuzzseed::Prng;
 use tairix_riscos_kernel::memory::layout::APPLICATION;
 use tairix_riscos_kernel::os::{Fail, Kernel, Regs};
-use tairix_riscos_kernel::swi::os::CLI;
+use tairix_riscos_kernel::swi::os::environment::CURRENT_ACTIVE_OBJECT;
+use tairix_riscos_kernel::swi::os::{CHANGE_ENVIRONMENT, CLI};
 use tairix_riscos_kernel::swi::X;
 
 /// Fixed-iteration sweep run once by a plain `cargo test` (no budget set).
@@ -179,12 +183,16 @@ fn line(rng: &mut Prng) -> Vec<u8> {
     text
 }
 
-/// The kernel still answers, and its interpreter runs a line.
-fn still_sound(kernel: &mut Kernel, step: usize) {
+/// The kernel still answers a SWI.
+fn still_answers(kernel: &mut Kernel, step: usize) {
     assert!(
         swi(kernel, 0x42, [0; 13]).0.is_ok(),
         "OS_ReadMonotonicTime after line {step}"
     );
+}
+
+/// Its interpreter runs a line, which sets a variable that reads back.
+fn still_interprets(kernel: &mut Kernel, step: usize) {
     let _ = kernel.os().write_bytes(CHECK, b"Set Fz$Alive yes\r");
     let (set, _) = swi(kernel, CLI, [CHECK, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert!(set.is_ok(), "the interpreter runs a line after line {step}");
@@ -198,6 +206,51 @@ fn still_sound(kernel: &mut Kernel, step: usize) {
     let mut bytes = vec![0; length as usize];
     let _ = kernel.os().read_bytes(CHECK + 0x40, &mut bytes);
     assert_eq!(bytes, b"yes", "after line {step}");
+}
+
+/// Whether the line just interpreted left the machine to a program of the
+/// guest's own: the current active object, which starting an application
+/// names, lies outside the kernel's read-only host pages. Read before the
+/// program runs, so nothing it does can hide it.
+fn leaves_for_a_program(kernel: &mut Kernel) -> bool {
+    let mut active = [0; 13];
+    active[0] = CURRENT_ACTIVE_OBJECT;
+    let object = swi(kernel, CHANGE_ENVIRONMENT, active)
+        .0
+        .expect("the active object reads")
+        .r[1];
+    !kernel.memory().layout().host.contains(&object)
+}
+
+/// A program storing eight registers through R12, which `*GO` leaves
+/// pointing at its module's private word in the system heap, then leaving by
+/// `OS_Exit`: the store a soak's garbage once made.
+const STORE_THROUGH_R12: [u32; 2] = [0xE98C_8697, 0xEF00_0011];
+
+#[test]
+fn only_a_program_of_the_guest_s_own_lifts_the_variable_check() {
+    let mut rng = Prng::new(0);
+    let (mut kernel, _) = still::boot(&mut rng);
+    for text in [&b"Quit\r"[..], b"Error 1 x\r", b"GOS\r"] {
+        let _ = kernel.os().write_bytes(LINE, text);
+        let (_, unwound) = swi(&mut kernel, CLI, [LINE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        if unwound {
+            assert!(!leaves_for_a_program(&mut kernel), "{text:?}");
+            let _ = kernel.run(BUDGET);
+        }
+        still_answers(&mut kernel, 0);
+        still_interprets(&mut kernel, 0);
+    }
+    let code: Vec<u8> = STORE_THROUGH_R12
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let _ = kernel.os().write_bytes(APPLICATION, &code);
+    let _ = kernel.os().write_bytes(LINE, b"GO\r");
+    let (_, unwound) = swi(&mut kernel, CLI, [LINE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(unwound && leaves_for_a_program(&mut kernel));
+    let _ = kernel.run(BUDGET);
+    still_answers(&mut kernel, 0);
 }
 
 #[test]
@@ -215,15 +268,20 @@ fn any_line_answers_as_a_value() {
             _ => {}
         }
         let (mut kernel, _) = still::boot(&mut rng);
+        let mut programmed = false;
         for step in 0..STEPS {
             let text = line(&mut rng);
             let _ = kernel.os().write_bytes(LINE, &text);
             let (_, unwound) = swi(&mut kernel, CLI, [LINE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
             // A program a line started, or a handler it unwound to, runs.
             if unwound {
+                programmed |= leaves_for_a_program(&mut kernel);
                 let _ = kernel.run(BUDGET);
             }
-            still_sound(&mut kernel, step);
+            still_answers(&mut kernel, step);
+            if !programmed {
+                still_interprets(&mut kernel, step);
+            }
         }
         runs += 1;
     }

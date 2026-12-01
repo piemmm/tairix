@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-wait"
-description = "SPAWN stage SP6b fixture: the wait vertical's (tests/integration/wait_vertical) one program image. Its parent role spawns the child role through the production spawn syscall and blocks in wait for any child, which must reap the child it spawned with the status the child ended with."
+description = "SPAWN stage SP6b fixture: the wait vertical's (tests/integration/wait_vertical) one program image. Its parent role spawns the child role through the production spawn syscall, holding it by a pipe until it has found it running, and waits for any child, which must reap the child it spawned with the status the child ended with."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

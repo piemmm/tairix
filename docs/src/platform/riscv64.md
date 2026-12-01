@@ -420,7 +420,8 @@ start is spawned through it.
 
 The wait vertical (`tests/integration/wait_vertical`) runs on this port as
 on the others: a parent spawns its child through the production `spawn`
-syscall, finds it still running, and blocks in the production `wait`. The
+syscall, holding it by a pipe, finds it still running, lets it go, and blocks
+in the production `wait`. The
 parent is parked mid-handler and re-dispatched once the child has exited, so
 the per-task kernel stack and frame-resident return state (the `sscratch`
 swap and the frame `sepc`/`sstatus`/`sp` save) must carry the parent's trap

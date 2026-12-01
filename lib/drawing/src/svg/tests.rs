@@ -1405,6 +1405,30 @@ fn a_span_styled_otherwise_is_a_run_and_one_over_everything_the_text_s_own() {
 }
 
 #[test]
+fn spans_set_alike_that_cover_a_text_fold_into_it_and_reopen_as_written() {
+    let document = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <defs><path id="p" d="M5 50 H95"/></defs>
+      <text font-size="8"><textPath href="#p"><tspan font-size="12" fill="#00aa00">on</tspan><tspan font-size="12" fill="#00aa00">ce</tspan></textPath></text>
+      <text x="5" y="20" font-size="8"><tspan font-size="12" fill="#00aa00">tw</tspan><tspan font-size="12" fill="#00aa00">ice</tspan></text>
+    </svg>"##;
+    let (texts, unkept) = texts(document);
+    assert!(unkept.is_empty(), "{unkept:?}");
+    for (text, style) in &texts {
+        assert!(
+            text.runs.is_empty(),
+            "folded into the text: {:?}",
+            text.runs
+        );
+        assert_eq!(text.size, 12.0);
+        assert_eq!(style.fill, Paint::Colour(Rgba::new(0, 0xAA, 0, 255)));
+    }
+    let mut ids = Ids::new();
+    let saved = written(&read(document.as_bytes(), &mut ids).expect("read").drawing);
+    let reopened = read(saved.as_bytes(), &mut ids).expect("reread");
+    assert_eq!(written(&reopened.drawing), saved);
+}
+
+#[test]
 fn baseline_shifts_add_up_through_nested_spans() {
     let (texts, _) = texts(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">

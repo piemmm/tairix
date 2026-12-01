@@ -1,5 +1,7 @@
 use super::super::run_until;
-use super::super::tests::{booted, call, poke, run, start, stopped_at, wait_ticks};
+use super::super::tests::{
+    booted, call, poke, run, set_ticks_after_a_tick, start, stopped_at, wait_ticks,
+};
 use crate::asm::{Reg16, Reg8};
 use crate::chips::keyboard::Scan;
 use crate::cpu::{flag, Bus};
@@ -163,6 +165,48 @@ fn stack_reach(m: &Machine, fill: u8) -> u32 {
     (0x6000u32..0x7000)
         .find(|&at| m.board().peek(at) != fill)
         .map_or(0, |at| 0x7000 - at)
+}
+
+#[test]
+fn a_full_buffer_s_beep_ends_on_time_wherever_the_tick_count_stands() {
+    // A count set past the day's end goes back to zero at the next tick, and
+    // a beep timed by its low word then sounded, the keyboard's line masked,
+    // until the low word came round again.
+    let mut m = xt();
+    for n in 0..15u16 {
+        call(&mut m, 0x16, |r| {
+            r.set16(0, 0x0500);
+            r.set16(1, 0x1E61 + n);
+        });
+    }
+    // The key waits at the masked line until the count is set.
+    start(
+        &mut m,
+        |asm| {
+            asm.in_al(0x21);
+            asm.bytes(&[0x0C, 0x02]);
+            asm.out_al(0x21);
+            set_ticks_after_a_tick(asm, 0x0018_167A);
+            asm.in_al(0x21);
+            asm.bytes(&[0x24, 0xFD]);
+            asm.out_al(0x21);
+            wait_ticks(asm, 40);
+        },
+        |_| {},
+    );
+    m.board_mut().key(Scan::plain(0x30), true);
+    let sounding = |m: &mut Machine| m.board_mut().input(0x61, 0) & 0x03 != 0;
+    let begun = m.now();
+    while !sounding(&mut m) {
+        let now = m.now();
+        run_until(&mut m, now + NANOS_PER_SEC_U64 / 100);
+        assert!(m.now() - begun < NANOS_PER_SEC_U64 / 2, "the beep began");
+    }
+    while sounding(&mut m) || m.board_mut().input(0x21, 0) & 0x02 != 0 {
+        let now = m.now();
+        run_until(&mut m, now + NANOS_PER_SEC_U64 / 100);
+        assert!(m.now() - begun < NANOS_PER_SEC_U64, "the beep ended");
+    }
 }
 
 #[test]

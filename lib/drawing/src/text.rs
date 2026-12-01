@@ -24,7 +24,7 @@ mod layout;
 mod runs;
 
 pub use layout::{Caret, Painted, Pen, TextFace};
-pub(crate) use runs::canonical;
+pub(crate) use runs::{canonical, join_runs};
 pub use runs::{Run, RunPaint, RunStyle};
 
 /// The advance a character whose glyph is not yet known is laid out with, in

@@ -571,7 +571,10 @@ impl<T: SessionTransport, S: Sink> SandboxSession<T, S> {
 
     /// Close the transport and reap the worker, reporting its exit code
     /// when one is known. A contained session has already been reaped and
-    /// reports `None`.
+    /// reports `None`. A worker still running is ended first, so an owner
+    /// after the worker's own code ends the session once its stream has
+    /// ([`Self::peer_finished`]): the kernel releases a process's
+    /// descriptors only once its death is recorded.
     #[must_use]
     pub fn end(mut self) -> Option<i32> {
         self.transport.take().and_then(SessionTransport::dispose)

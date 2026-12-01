@@ -19,7 +19,8 @@
 //!   inside the sandbox* and reports the denials over its reply pipe;
 //! * **session worker** (`/bin/sbx-session` + session marker) — serves the
 //!   duplex seam, silently counting every frame it is sent and answering
-//!   only the final report, then closing the session itself;
+//!   only the final report, then closing the session itself and lingering
+//!   before it exits;
 //! * **stream worker** (`/bin/sbx-stream` + session marker) — echoes every
 //!   frame, and dies through its panic path on the crash frame: the
 //!   real-process stand-in for a streaming decoder a crafted input kills;
@@ -134,6 +135,10 @@ mod program {
     /// Per-wait deadline: a wedged session fails loudly with its
     /// diagnostic code rather than hanging out the harness budget.
     const SESSION_TIMEOUT_NS: u64 = 30_000_000_000;
+    /// How long the session worker lingers between closing the session and
+    /// exiting, as one tidying up does: an owner that ended the session at
+    /// the report, rather than at the end of the worker's stream, killed it.
+    const SESSION_LINGER_NS: u64 = 50_000_000;
 
     /// A minimal valid wasm module with two empty function bodies: one
     /// `code` section region plus `func[0]` / `func[1]` code regions.
@@ -246,7 +251,10 @@ mod program {
     /// Serve the session over the wired standard streams.
     fn run_session_worker() -> i32 {
         match serve_session_stdio(&mut CountingService { seen: 0 }) {
-            ServeEnd::Finished | ServeEnd::Ended => 0,
+            ServeEnd::Finished | ServeEnd::Ended => {
+                tairix_rt::park_ns(SESSION_LINGER_NS);
+                0
+            }
             ServeEnd::Failed(_) => FAIL_SERVE,
         }
     }
@@ -308,7 +316,9 @@ mod program {
         let mut asked = false;
         let mut reported: Option<u32> = None;
 
-        while reported.is_none() {
+        // The report is not the end: the worker's exit is, which its stream
+        // ending tells.
+        while reported.is_none() || !session.peer_finished() {
             // Refill the outbound queue: a full queue refuses transiently,
             // and the room wake below is the only thing that lets the rest
             // through.
@@ -369,7 +379,8 @@ mod program {
         if reported != Some(SESSION_FRAMES) {
             return 54;
         }
-        // The worker closed the session itself and exits cleanly.
+        // The worker closed the session itself and exited cleanly, so
+        // ending the session reaps it rather than killing it.
         if session.end() != Some(0) {
             return 55;
         }

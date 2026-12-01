@@ -328,20 +328,23 @@ fn push_run(
     .map_err(|_| DrawingError::OutOfMemory)
 }
 
-/// Runs in order, those overriding nothing dropped and neighbours that touch
-/// and set the same joined: the one form a text holds them in.
-pub(crate) fn canonical(runs: Vec<Run>) -> Result<SharedSlice<Run>, DrawingError> {
-    let mut joined: Vec<Run> = Vec::new();
-    if !fallible::reserve(&mut joined, runs.len()) {
-        return Err(DrawingError::OutOfMemory);
-    }
-    for run in runs.into_iter().filter(|run| !run.style.is_empty()) {
-        match joined.last_mut() {
-            Some(last) if last.end == run.start && last.style == run.style => last.end = run.end,
-            _ => joined.push(run),
+/// Runs in order, joined ([`join_runs`]): the one form a text holds them in.
+pub(crate) fn canonical(mut runs: Vec<Run>) -> Result<SharedSlice<Run>, DrawingError> {
+    join_runs(&mut runs);
+    Ok(SharedSlice::try_from_vec(runs)?)
+}
+
+/// Drops the runs, in order, that override nothing, and joins neighbours that
+/// touch and set the same.
+pub(crate) fn join_runs(runs: &mut Vec<Run>) {
+    runs.retain(|run| !run.style.is_empty());
+    runs.dedup_by(|next, kept| {
+        let joins = kept.end == next.start && kept.style == next.style;
+        if joins {
+            kept.end = next.end;
         }
-    }
-    Ok(SharedSlice::try_from_vec(joined)?)
+        joins
+    });
 }
 
 #[cfg(test)]

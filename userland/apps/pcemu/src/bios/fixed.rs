@@ -4,7 +4,7 @@
 //! for the drives the machine has, where INT 41h and 46h point.
 
 use super::disk_status as status;
-use super::guest::Guest;
+use super::guest::{ticks, Guest, DEADLINE_BYTES};
 use super::layout::{waiting, Image};
 use super::{bda, call, BuildError};
 use crate::asm::{Cond, Reg16, Reg8};
@@ -29,10 +29,11 @@ const IRQ: u16 = 0x0200;
 /// The two drives' parameter tables.
 const PARAMETERS: u16 = 0x0300;
 
-/// The stub's state: the stage, then the tick a wait gives up at.
-pub const STATE: u8 = 4;
+/// The stub's state: the stage, then when a wait gives up.
+pub const STATE: u8 = 10;
 const STAGE: u16 = 0;
 const DEADLINE: u16 = 2;
+const _: () = assert!(DEADLINE + DEADLINE_BYTES == STATE as u16);
 const FLAGS: u16 = STATE as u16 + 4;
 
 mod stage {
@@ -328,10 +329,8 @@ pub fn start(g: &mut Guest<'_>) {
     }
     g.set_local(STAGE, stage::RUNNING);
     // A format of the whole drive runs for minutes; anything else seconds.
-    let ticks: u16 = if opcode == 0x04 { 0xFFFF } else { 182 };
-    let [low, high] = g.bda16(bda::TICKS).wrapping_add(ticks).to_le_bytes();
-    g.set_local(DEADLINE, low);
-    g.set_local(DEADLINE + 1, high);
+    let count = if opcode == 0x04 { 0xFFFF } else { 182 };
+    g.set_deadline(DEADLINE, ticks(count));
     g.done(false);
 }
 
@@ -339,8 +338,7 @@ pub fn start(g: &mut Guest<'_>) {
 /// an error, the controller's sense.
 pub fn step(g: &mut Guest<'_>) {
     if g.bda8(INTERRUPTED) == 0 {
-        let deadline = u16::from_le_bytes([g.local(DEADLINE), g.local(DEADLINE + 1)]);
-        if g.bda16(bda::TICKS).wrapping_sub(deadline) < 0x8000 {
+        if g.past_deadline(DEADLINE) {
             return answer(g, status::TIMEOUT);
         }
         return g.done(false);

@@ -27,7 +27,7 @@ use crate::video::Adapter;
 /// changes what any part keeps changes the version, and a snapshot of
 /// another is refused rather than misread.
 const SNAPSHOT_MAGIC: [u8; 4] = *b"PCSN";
-const SNAPSHOT_VERSION: u16 = 2;
+const SNAPSHOT_VERSION: u16 = 3;
 
 /// The most bytes a snapshot names its machine's build in.
 pub const MAX_FINGERPRINT: usize = 1024;

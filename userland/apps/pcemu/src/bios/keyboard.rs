@@ -3,7 +3,7 @@
 //! keypad's Alt codes, Ctrl+Break, Pause, print screen and Ctrl+Alt+Del.
 
 use super::bda;
-use super::guest::Guest;
+use super::guest::{ticks, Guest, DEADLINE_BYTES};
 use super::layout::{entry, SEGMENT};
 use crate::asm::{Reg16, Reg8};
 use crate::chips::keyboard::{us_key, Scan, SHIFT};
@@ -41,16 +41,17 @@ mod then {
 }
 
 /// The stub's state: whether the buffer-full beep is sounding, whether it
-/// masked the keyboard's interrupt, and the tick it stops at.
-pub const STATE: u8 = 4;
+/// masked the keyboard's interrupt, and when it stops.
+pub const STATE: u8 = 10;
 const BEEPING: u16 = 0;
 const MASKED: u16 = 1;
 const BEEP_END: u16 = 2;
+const _: () = assert!(BEEP_END + DEADLINE_BYTES == STATE as u16);
 /// The interrupt controller's mask register, and the keyboard's line in it.
 const MASK_PORT: u16 = 0x21;
 const KEYBOARD_LINE: u8 = 0x02;
 /// The beep a full buffer makes, two ticks.
-const BEEP_TICKS: u16 = 2;
+const BEEP_TICKS: u64 = 2;
 
 const NONE: u16 = 0xFFFF;
 /// What Ctrl+C puts in the buffer: the C key's scan code and the character.
@@ -529,11 +530,8 @@ fn key(g: &mut Guest<'_>, scan: u8, flags: u8, held: u8) -> u8 {
 fn beep(g: &mut Guest<'_>) -> u8 {
     let on = g.input(0x61) | port_b::TIMER2_GATE | port_b::SPEAKER_DATA;
     g.output(0x61, on);
-    let end = g.bda16(bda::TICKS).wrapping_add(BEEP_TICKS);
     g.set_local(BEEPING, 1);
-    let [low, high] = end.to_le_bytes();
-    g.set_local(BEEP_END, low);
-    g.set_local(BEEP_END + 1, high);
+    g.set_deadline(BEEP_END, ticks(BEEP_TICKS));
     let mask = g.input(MASK_PORT);
     if mask & KEYBOARD_LINE == 0 {
         g.output(MASK_PORT, mask | KEYBOARD_LINE);
@@ -549,8 +547,7 @@ pub fn paused(g: &mut Guest<'_>) {
         return;
     }
     if g.local(BEEPING) != 0 {
-        let end = u16::from_le_bytes([g.local(BEEP_END), g.local(BEEP_END + 1)]);
-        if g.bda16(bda::TICKS).wrapping_sub(end) >= 0x8000 {
+        if !g.past_deadline(BEEP_END) {
             g.done(false);
             return;
         }

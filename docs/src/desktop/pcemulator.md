@@ -549,7 +549,9 @@ transfer past 64 KiB is the DMA-boundary error.
   16h (with the enhanced keyboard's functions), 17h (printing once Busy
   clears, initialising, status), 18h, 19h, and 1Ah: the tick count, and the
   time and date read and set on the clock card, for years 1980 to 2079; the
-  card has no alarm.
+  card has no alarm. A service that waits — the bell, the beep, a disk's
+  command — times the wait on the machine's own clock, never the tick count,
+  which a program may set and the day's end resets.
 - **The expanded memory manager** answers INT 67h on a machine with the
   board, LIM EMS 4.0 complete, with its device header named `EMMXXXX0` where
   programs look for one. It has 255 handles, with names, saved maps and

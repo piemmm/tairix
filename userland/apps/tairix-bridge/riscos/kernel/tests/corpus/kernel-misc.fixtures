@@ -84,8 +84,8 @@ scenario read-sys-info-chips
 1 r0=&FFFFFF00 r1=&00000000 r2=&00000000 r3=&00000000 r4=&00000000 v=0
 
 scenario kernel-area-bases
-1 r3=&30000000 v=0
-2 r3=&20000000 v=0
+1 r3=&30000000 r4=&00000000 v=0
+2 r3=&20000000 r4=&00000000 v=0
 3 r0=&00008000 r2=&1FFF8000 v=0
 
 scenario cmos-reset-values

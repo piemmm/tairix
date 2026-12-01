@@ -6,12 +6,21 @@ use crate::asm::{Reg16, Reg8};
 use crate::cpu::{flag, linear, Bus, Regs, Seg};
 use crate::machine::Machine;
 use crate::ports::mouse::HostPointer;
-use crate::time::Nanos;
+use crate::time::{Hertz, Nanos};
 
 /// The first gap between a poll's reads, about a turn of the PC BIOS's
 /// status loop at 4.77 MHz, and the longest the gap doubles to.
 const POLL_FIRST: Nanos = 8_000;
 const POLL_LONGEST: Nanos = 1_000_000;
+
+/// The bytes of a stub's state a deadline takes.
+pub const DEADLINE_BYTES: u16 = 8;
+
+/// The span of `count` ticks of the timer the power-on self test sets: the
+/// PIT's channel 0 counting down from 65,536.
+pub fn ticks(count: u64) -> Nanos {
+    Hertz::PIT.time_of(count << 16)
+}
 
 /// How a poll ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +201,26 @@ impl<'a> Guest<'a> {
     pub fn set_local(&mut self, index: u16, value: u8) {
         let (ss, sp) = (self.seg(Seg::Ss), self.r16(Reg16::Sp));
         self.write8(ss, sp.wrapping_add(index), value);
+    }
+
+    /// Sets the deadline kept at `index` of the stub's state to `span` from
+    /// now, on the machine's own clock: the data area's tick count is the
+    /// program's to set, and a day's end resets it, so a wait timed by it
+    /// could last an hour.
+    pub fn set_deadline(&mut self, index: u16, span: Nanos) {
+        let at = self.now().saturating_add(span);
+        for (local, byte) in (index..).zip(at.to_le_bytes()) {
+            self.set_local(local, byte);
+        }
+    }
+
+    /// Whether the deadline kept at `index` of the stub's state has passed.
+    pub fn past_deadline(&mut self, index: u16) -> bool {
+        let mut at = [0; DEADLINE_BYTES as usize];
+        for (local, byte) in (index..).zip(&mut at) {
+            *byte = self.local(local);
+        }
+        self.now() >= Nanos::from_le_bytes(at)
     }
 
     /// Sets or clears `mask` in the FLAGS the stub's IRET restores, `frame`

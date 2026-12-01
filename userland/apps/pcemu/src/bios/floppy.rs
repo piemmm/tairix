@@ -9,21 +9,23 @@
 
 use super::bda;
 use super::disk_status as status;
-use super::guest::Guest;
+use super::guest::{Guest, DEADLINE_BYTES};
 use super::layout::{diskette, table, SEGMENT};
 use crate::asm::{Reg16, Reg8};
 use crate::chips::dma::channel_setup;
 use crate::cpu::{flag, Seg};
 use crate::storage::fdc;
+use crate::time::{Nanos, NANOS_PER_SEC_U64};
 use tairix_fat::format::FIXED_DRIVE;
 
-/// The stub's state: the stage, recalibrate tries left, the tick a wait
-/// gives up at, and the media rate being tried.
-pub const STATE: u8 = 8;
+/// The stub's state: the stage, recalibrate tries left, the media rate being
+/// tried, and when a wait gives up.
+pub const STATE: u8 = 12;
 const STAGE: u16 = 0;
 const TRIES: u16 = 1;
-const DEADLINE: u16 = 2;
-const CANDIDATE: u16 = 4;
+const CANDIDATE: u16 = 2;
+const DEADLINE: u16 = 4;
+const _: () = assert!(DEADLINE + DEADLINE_BYTES == STATE as u16);
 /// Where the CPU's flags lie above the stack pointer.
 const FLAGS: u16 = STATE as u16 + 4;
 
@@ -46,7 +48,7 @@ const DIR: u16 = 0x3F7;
 /// The interrupt has come, in the seek status.
 const INTERRUPTED: u8 = 0x80;
 /// Two seconds for the controller to interrupt.
-const TIMEOUT_TICKS: u16 = 37;
+const TIMEOUT: Nanos = 2 * NANOS_PER_SEC_U64;
 
 /// The media state at `40:90`: its data rate in bits 6–7, double stepping
 /// and established, and the candidate it came from.
@@ -241,21 +243,14 @@ fn interrupted(g: &mut Guest<'_>) -> bool {
 /// service runs, so a flag already set is a stale one.
 fn await_interrupt(g: &mut Guest<'_>, stage: u8) {
     interrupted(g);
-    let deadline = g.bda16(bda::TICKS).wrapping_add(TIMEOUT_TICKS);
-    wait(g, stage, deadline);
+    wait(g, stage, TIMEOUT);
 }
 
-fn wait(g: &mut Guest<'_>, stage: u8, deadline: u16) {
+/// Hands back to the stub in `stage`, which gives up `span` from now.
+fn wait(g: &mut Guest<'_>, stage: u8, span: Nanos) {
     g.set_local(STAGE, stage);
-    let [low, high] = deadline.to_le_bytes();
-    g.set_local(DEADLINE, low);
-    g.set_local(DEADLINE + 1, high);
+    g.set_deadline(DEADLINE, span);
     g.done(false);
-}
-
-fn past_deadline(g: &mut Guest<'_>) -> bool {
-    let deadline = u16::from_le_bytes([g.local(DEADLINE), g.local(DEADLINE + 1)]);
-    g.bda16(bda::TICKS).wrapping_sub(deadline) < 0x8000
 }
 
 /// Ends the call: the status in AH and the data area, the carry if it
@@ -496,11 +491,9 @@ fn spin_up(g: &mut Guest<'_>, drive: u8, writes: bool) {
     if turning {
         return motor_ready(g, drive);
     }
+    // The motor start time is in eighths of a second.
     let start = parameters(g).motor_start;
-    // The motor start time is in eighths of a second; a tick is 1/18.2 s.
-    let ticks = (u16::from(start) * 91).div_ceil(40);
-    let deadline = g.bda16(bda::TICKS).wrapping_add(ticks.max(1));
-    wait(g, stage::MOTOR, deadline);
+    wait(g, stage::MOTOR, u64::from(start) * NANOS_PER_SEC_U64 / 8);
 }
 
 /// The DMA count and bytes the request moves: sectors of the table's size,
@@ -763,13 +756,13 @@ pub fn step(g: &mut Guest<'_>) {
     let drive = g.r8(Reg8::Dl) & 3;
     let stage = g.local(STAGE);
     if stage == stage::MOTOR {
-        if past_deadline(g) {
+        if g.past_deadline(DEADLINE) {
             return motor_ready(g, drive);
         }
         return g.done(false);
     }
     if !interrupted(g) {
-        if past_deadline(g) {
+        if g.past_deadline(DEADLINE) {
             let seek = g.bda8(bda::SEEK_STATUS);
             g.set_bda8(bda::SEEK_STATUS, seek & 0x70);
             return conclude_transfer(g, status::TIMEOUT, 0);

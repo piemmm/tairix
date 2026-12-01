@@ -153,12 +153,12 @@ scenario read-sys-info-chips ours
 call XOS_ReadSysInfo r0=2
 show r0 r1 r2 r3 r4 v
 
-# The system heap's and RMA's bases, and application space's limit.
+# The system heap's and RMA's bases and flags, and application space's limit.
 scenario kernel-area-bases
 call XOS_DynamicArea r0=2 r1=0
-show r3 v
+show r3 r4 v
 call XOS_DynamicArea r0=2 r1=1
-show r3 v
+show r3 r4 v
 call XOS_ReadDynamicArea r0=-1
 show r0 r2 v
 

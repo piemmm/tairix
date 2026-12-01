@@ -659,9 +659,9 @@ landing).
   records the parent→child link. Host-proven (9 `ProcessTable`/producer
   tests + the `exit`→`record_exit` and spawn-admit→`register_child` wiring
   tests). The wait vertical (`tests/integration/wait_vertical`, every port)
-  proves it: a parent spawns its child, finds it running, and blocks in
-  `wait`, which parks it until the child exits and then reaps the child with
-  its status intact. This unblocks the P6e-3b shell
+  proves it: a parent spawns its child held by a pipe, finds it running,
+  lets it go, and blocks in `wait`, which parks it until the child exits and
+  then reaps the child with its status intact. This unblocks the P6e-3b shell
   REPL + `init` supervision.
 
 **Done when (SP6 overall):** a parent process can block on, reap, and read

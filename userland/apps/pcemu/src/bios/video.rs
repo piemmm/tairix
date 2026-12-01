@@ -4,17 +4,19 @@
 //! out. The EGA's and VGA's own services are their ROM's.
 
 use super::bda;
-use super::guest::Guest;
+use super::guest::{ticks, Guest, DEADLINE_BYTES};
 use super::layout::{table, BUFFER_LENGTHS, MODE_COLUMNS, MODE_REGISTERS, SEGMENT};
 use super::modes::Layout;
 use super::vga;
 use crate::asm::{Reg16, Reg8};
 use crate::chips::ppi::port_b;
 
-/// The stub's state: the tick the bell stops at.
-pub const STATE: u8 = 2;
+/// The stub's state: when the bell stops.
+pub const STATE: u8 = 8;
+const BELL_END: u16 = 0;
+const _: () = assert!(BELL_END + DEADLINE_BYTES == STATE as u16);
 /// The bell lasts nine ticks, half a second.
-const BELL_TICKS: u16 = 9;
+const BELL_TICKS: u64 = 9;
 
 /// The current mode, as the data area describes it.
 #[derive(Clone, Copy, Debug)]
@@ -790,18 +792,14 @@ pub fn common(g: &mut Guest<'_>) {
         _ => {}
     }
     if bell {
-        let end = g.bda16(bda::TICKS).wrapping_add(BELL_TICKS);
-        let [low, high] = end.to_le_bytes();
-        g.set_local(0, low);
-        g.set_local(1, high);
+        g.set_deadline(BELL_END, ticks(BELL_TICKS));
     }
     g.done(!bell);
 }
 
 /// The bell's tick: once its time is up the tone stops and INT 10h returns.
 pub fn wait(g: &mut Guest<'_>) {
-    let end = u16::from_le_bytes([g.local(0), g.local(1)]);
-    if g.bda16(bda::TICKS).wrapping_sub(end) >= 0x8000 {
+    if !g.past_deadline(BELL_END) {
         g.done(false);
         return;
     }
