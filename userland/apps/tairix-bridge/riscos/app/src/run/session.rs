@@ -262,8 +262,8 @@ pub struct Session {
     unshown: Vec<Context>,
     /// Its speaker, once its stream is had.
     speaker: Option<Speaker>,
-    /// A stream let go, for the file worker to close off the window loop.
-    closing: Option<Playback>,
+    /// The streams let go, for the file worker to close off the window loop.
+    closing: Vec<Playback>,
     /// Its debugger's window, while open.
     debugging: Option<DebugWindow>,
 }
@@ -314,34 +314,26 @@ impl Session {
             screens_most: 0,
             unshown: Vec::new(),
             speaker: None,
-            closing: None,
+            closing: Vec::new(),
             debugging: None,
         })
     }
 
-    /// Its speaker adopted and told to the worker; one for a session no
-    /// longer running is let go.
+    /// Its speaker adopted, any it had let go, and the worker told; one for
+    /// a session no longer running is let go.
     pub fn sounding(&mut self, speaker: Speaker) {
-        if self.running() {
-            self.speaker = Some(speaker);
-            self.tell_speaker();
-        } else {
-            self.close_later(speaker.release());
+        if !self.running() {
+            self.closing.push(speaker.release());
+            return;
         }
+        self.let_speaker_go();
+        self.speaker = Some(speaker);
+        self.tell_speaker();
     }
 
-    /// `playback` kept for the file worker to close.
-    fn close_later(&mut self, playback: Playback) {
-        // A session has one stream at a time; a second let go before the
-        // first is taken is closed here rather than lost.
-        if let Some(older) = self.closing.replace(playback) {
-            older.close();
-        }
-    }
-
-    /// The stream it let go, for the file worker to close.
-    pub const fn take_closing(&mut self) -> Option<Playback> {
-        self.closing.take()
+    /// The streams it let go, for the file worker to close.
+    pub fn take_closing(&mut self) -> Vec<Playback> {
+        core::mem::take(&mut self.closing)
     }
 
     /// Its speaker's notices came: what waits played, and the worker told how
@@ -386,7 +378,7 @@ impl Session {
 
     fn let_speaker_go(&mut self) {
         if let Some(speaker) = self.speaker.take() {
-            self.close_later(speaker.release());
+            self.closing.push(speaker.release());
         }
     }
 
@@ -563,14 +555,13 @@ impl Session {
     /// Everything the worker sent taken; what the front end must do for it
     /// pushed onto `needs`.
     pub fn pump(&mut self, around: &mut Around<'_>, needs: &mut Vec<Need>) {
-        let looks = around.looks();
         let mut relaying = None;
         loop {
             let Stage::Running(host) = &mut self.stage else {
                 return;
             };
             if let (Some(ask), Some(win)) = (relaying.take(), self.debugging.as_mut()) {
-                debugging::relay(win, ask, host, around.client, looks);
+                debugging::relay(win, ask, Some(&mut **host));
             }
             let shown = host.debugging();
             let telling = match host.told() {
@@ -607,7 +598,7 @@ impl Session {
                             .debugging
                             .as_mut()
                             .filter(|_| shown)
-                            .and_then(|win| debugging::heard(win, said, looks));
+                            .and_then(|win| debugging::heard(win, said));
                         continue;
                     }
                     ref event => Telling::of(event),
@@ -913,13 +904,13 @@ impl Session {
     }
 
     /// The session ended by the user: its worker let go, its windows closed;
-    /// the stream it let go, for the file worker to close.
+    /// the streams it let go, for the file worker to close.
     #[must_use]
-    pub fn close(mut self, client: &mut Client) -> Option<Playback> {
+    pub fn close(mut self, client: &mut Client) -> Vec<Playback> {
         self.end(None);
         self.close_screens(client);
         let _ = self.pane.close(client);
-        self.closing.take()
+        self.closing
     }
 
     /// When a screen next has timed work.
@@ -1034,8 +1025,9 @@ impl Session {
             ));
             return;
         };
+        let looks = around.looks();
         let opened = debugging::open(
-            (around.client, around.endpoint, around.desktop),
+            (around.client, around.endpoint, around.desktop, looks),
             &self.tasks.title(),
             host,
         );
@@ -1238,11 +1230,19 @@ impl Session {
         }
     }
 
-    /// The desktop's look changed: everything painted again.
-    pub fn relook(&mut self) {
+    /// The desktop's look changed: everything painted again, and the
+    /// debugger's look asked again where it reads more or less.
+    pub fn relook(&mut self, client: &mut Client, looks: (Scale, &Theme)) {
         self.owed = true;
-        if let Some(win) = self.debugging.as_mut() {
-            win.relook();
+        let Some(win) = self.debugging.as_mut() else {
+            return;
+        };
+        if let Some(ask) = win.relook(client, looks) {
+            let host = match &mut self.stage {
+                Stage::Running(host) => Some(&mut **host),
+                Stage::Starting | Stage::Ended(_) => None,
+            };
+            debugging::relay(win, ask, host);
         }
     }
 }

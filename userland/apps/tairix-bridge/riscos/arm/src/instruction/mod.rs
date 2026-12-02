@@ -36,10 +36,11 @@ mod op;
 mod simdfp;
 mod text;
 
+pub(crate) use listing::Reading;
 pub use op::*;
 pub use simdfp::*;
 pub use text::Text;
-pub(crate) use text::{columned, fpa_spelt, two_registers, unknown_system, Narrow};
+pub(crate) use text::{columned, need_of, two_registers, unknown_system, Narrow};
 
 /// An instruction set.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -71,6 +72,7 @@ impl Instruction {
             address,
             set,
             narrow: None,
+            reading: Reading::Debugger,
         }
     }
 
@@ -84,6 +86,7 @@ impl Instruction {
             address,
             set: Set::T32,
             narrow: form,
+            reading: Reading::Debugger,
         }
     }
 }

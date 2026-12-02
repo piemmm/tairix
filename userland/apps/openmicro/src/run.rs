@@ -37,7 +37,6 @@ mod program {
     use tairix_abi::input::PointerButtonCode;
     use tairix_abi::latency::DEFAULT_FRAME_BUDGET_NS;
     use tairix_abi::process::{DOCUMENT_ROLE_ARG, DOCUMENT_WRITABLE_ROLE_ARG, STDIN};
-    use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
     use tairix_abi::window_ipc::{
         AlertOutcome, AppMenu, AppMenuItemId, ClipboardKind, DocumentName, MenuOutcome,
         PickPurpose, PointerAction, WindowEvent, WindowRegion,
@@ -82,6 +81,7 @@ mod program {
     use crate::files::{self, FileDone, FileJob, FileWorker, Speaker};
     use crate::machine::{self, Event, Life, MachineWindow, Pending};
     use crate::store::{self, Done, Job, Keeping, StoreWorker};
+    use tairix_audio::live::Playback;
 
     /// The name this program states its refusals under: its manifest's.
     pub(crate) const APP_NAME: &str = "OpenMicro";
@@ -125,17 +125,6 @@ mod program {
 
     /// The headline of a machine's folder not shown.
     const NOT_SHOWN: &str = "The machine's folder could not be shown";
-
-    /// Stop watching `sound`'s notices.
-    pub(crate) fn unwatch_sound(set: u64, sound: &Speaker, token: u64) {
-        let _ = tairix_rt::waitset_ctl(
-            set,
-            WaitSetOp::Del,
-            WaitSourceKind::Port,
-            sound.port(),
-            token,
-        );
-    }
 
     /// The bit of the wake word `token` is.
     const fn member_bit(token: u64) -> u64 {
@@ -452,19 +441,19 @@ mod program {
             taken
         }
 
-        /// Ask the file worker for `job`; refused, the user is told under
-        /// `headline` and any delegation it carries is let go.
-        /// `speaker` closed on the file worker, so the window loop never
+        /// `playback` closed on the file worker, so the window loop never
         /// waits on the audio service; here only where the worker has no
         /// room.
-        fn close_off_loop(&self, speaker: Speaker) {
-            if let Err(FileJob::Close(Some(speaker))) =
-                self.files.submit(FileJob::Close(Some(speaker)))
+        fn close_off_loop(&self, playback: Playback) {
+            if let Err(FileJob::Close(Some(playback))) =
+                self.files.submit(FileJob::Close(Some(playback)))
             {
-                speaker.close();
+                playback.close();
             }
         }
 
+        /// Ask the file worker for `job`; refused, the user is told under
+        /// `headline` and any delegation it carries is let go.
         fn file(&mut self, job: FileJob, headline: &str) {
             if let Err(job) = self.files.submit(job) {
                 if let FileJob::Take { grant, .. } | FileJob::SaveTo { grant, .. } = job {
@@ -1528,11 +1517,10 @@ mod program {
         /// held: its media's, and the file a picker gave it.
         fn retire(&mut self, window: &mut MachineWindow) {
             report_unsaved(window);
-            let (_, _, sound_token) = machine_tokens(window.slot);
-            let work = window.retire(self.set, sound_token);
+            let work = window.retire();
             self.file_work(work);
-            if let Some(speaker) = window.take_closing() {
-                self.close_off_loop(speaker);
+            for playback in window.take_closing() {
+                self.close_off_loop(playback);
             }
             if let Some((handle, _)) = window.picked.take() {
                 drop(File::from_delegation(handle));
@@ -2044,35 +2032,28 @@ mod program {
 
         /// Machine `id`'s start `ticket`'s sound stream, or why it has none,
         /// which its window says.
-        fn sounded(&mut self, id: u32, ticket: u64, speaker: Result<Speaker, String>) {
+        fn sounded(&mut self, id: u32, ticket: u64, speaker: Result<Box<Speaker>, String>) {
             let Some(n) = self
                 .index(id)
                 .filter(|&n| self.machines[n].ticket == ticket)
             else {
                 if let Ok(speaker) = speaker {
-                    self.close_off_loop(speaker);
+                    self.close_off_loop(speaker.release());
                 }
                 return;
             };
-            let speaker = match speaker {
-                Ok(speaker) => speaker,
+            let mut speaker = match speaker {
+                Ok(speaker) => *speaker,
                 Err(why) => {
                     self.machines[n].say(why, StatusTone::Warning);
                     return;
                 }
             };
             let (_, _, token) = machine_tokens(self.machines[n].slot);
-            let watched = tairix_rt::waitset_ctl(
-                self.set,
-                WaitSetOp::Add,
-                WaitSourceKind::Port,
-                speaker.port(),
-                token,
-            );
-            if watched == 0 {
+            if speaker.watch(self.set, token).is_ok() {
                 self.machines[n].sound = Some(speaker);
             } else {
-                self.close_off_loop(speaker);
+                self.close_off_loop(speaker.release());
                 self.machines[n].say(
                     "The sound stream cannot be waited on; the machine is silent.",
                     StatusTone::Warning,
@@ -2946,8 +2927,8 @@ mod program {
                 );
                 let id = self.machines[n].id;
                 let (frames, lost) = self.machines[n].serve(now, ready);
-                if let Some(speaker) = self.machines[n].take_closing() {
-                    self.close_off_loop(speaker);
+                for playback in self.machines[n].take_closing() {
+                    self.close_off_loop(playback);
                 }
                 for frame in frames {
                     // An answer may end the machine's window.
@@ -3032,7 +3013,7 @@ mod program {
                 let _ = win.present(&mut self.client);
             }
             if let Some(win) = &mut self.sheet {
-                let _ = win.present(&mut self.client);
+                let _ = win.present(&mut self.client, (desktop.scale(), theme));
             }
         }
 
@@ -3072,14 +3053,11 @@ mod program {
                     None => break,
                 }
             }
+            // A stream opened meanwhile goes with the program, whose streams
+            // the audio service retires as it ends.
             while self.files.outstanding() {
-                match self.files.wait_until(deadline) {
-                    Some(FileDone::Sound {
-                        speaker: Ok(speaker),
-                        ..
-                    }) => speaker.close(),
-                    Some(_) => {}
-                    None => break,
+                if self.files.wait_until(deadline).is_none() {
+                    break;
                 }
             }
             if !self.keeping.is_empty() {

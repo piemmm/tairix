@@ -1,6 +1,6 @@
 //! The form dialog's routing: a press goes to the part it began in, an open
-//! list is modal, Escape dismisses, an Enter no field takes presses the
-//! trailing action, and a switch shows what its owner took.
+//! list is modal, Escape dismisses, Enter in a text field or one no field
+//! takes presses the trailing action, and a switch shows what its owner took.
 
 use alloc::string::String;
 use alloc::vec;
@@ -18,6 +18,7 @@ use crate::form::{FieldAction, FieldControl, FieldGroup, FieldLayout, FieldRow};
 use crate::selector::Toggle;
 use crate::state::ControlRole;
 use crate::testkit::keystroke;
+use crate::text::TextField;
 
 const WIDTH: u32 = 480;
 const MODEL: usize = 0;
@@ -112,6 +113,31 @@ fn escape_dismisses_and_enter_presses_the_trailing_action() {
         key(&mut form, Key::Named(NamedKey::Escape), &theme),
         Some(FormAction::Dismissed)
     );
+    assert_eq!(
+        key(&mut form, Key::Named(NamedKey::Enter), &theme),
+        Some(FormAction::Action(1))
+    );
+}
+
+#[test]
+fn enter_in_a_text_field_presses_the_trailing_action() {
+    tairix_font::install_test_transport();
+    let theme = Theme::light();
+    let group = FieldGroup::new(
+        "NAME",
+        vec![FieldRow::new("Name", FieldControl::Text(TextField::new()))],
+    );
+    let dialog = Dialog::new("Form").in_window().with_actions(vec![
+        Button::labelled("Cancel"),
+        Button::new(
+            ButtonContent::Label(String::from("Apply")),
+            ControlRole::Recommended,
+        ),
+    ]);
+    let mut form = FormDialog::new(dialog, FieldColumn::new(vec![group]), WIDTH);
+    let field = control_centre(&form, 0, &theme);
+    let _ = click(&mut form, field, &theme);
+    let _ = key(&mut form, Key::Char('a'), &theme);
     assert_eq!(
         key(&mut form, Key::Named(NamedKey::Enter), &theme),
         Some(FormAction::Action(1))

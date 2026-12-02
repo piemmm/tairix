@@ -10,9 +10,11 @@ new-machine dialog over an application's models), `menu` (a card's menu,
 the icon-bar row and a menu kept up), `input` (input held past a worker's
 credit, with places kept for releases), `title` (a machine window's title
 held to the title bound, and the hint a window holding the pointer carries)
-and `debugger` (a debugger window's frame — its controls, fields, panes,
-keys and one look out at a time — and the dialog a breakpoint is added
-through, over an emulator's kinds).
+and `debugger` (one debugger window for every emulator over its
+`Machine` — the controls, fields, panes and keys, the breakpoint list and
+what a refusal undoes, one look out at a time with turns of the wheel adding
+up — and the dialog a breakpoint is added through, over an emulator's
+kinds).
 An application implements
 `record::Kept` for its own machine and gives its models and bounds.
 

@@ -4,8 +4,8 @@
 //! A press goes to the part it began in, the fields or the actions, and its
 //! release follows it there, so a press that takes an open list away presses
 //! nothing beneath it. An open list is modal and keeps every key until it
-//! closes; otherwise Escape dismisses the dialog and an Enter no field takes
-//! activates the trailing, recommended action.
+//! closes; otherwise Escape dismisses the dialog, and Enter — in a text field,
+//! or one no field takes — activates the trailing, recommended action.
 
 use tairix_geometry::{Point, Rect, Region, Scale};
 use tairix_input::{InputEvent, Key, NamedKey};
@@ -14,8 +14,8 @@ use tairix_theme::Theme;
 
 use crate::column::{ColumnAction, ColumnPlace, FieldColumn};
 use crate::decision::{Dialog, DialogAction};
-use crate::form::{FieldControl, FieldRow};
-use crate::text::Keystroke;
+use crate::form::{FieldAction, FieldControl, FieldRow};
+use crate::text::{Keystroke, TextAction};
 
 /// What a [`FormDialog`] was asked.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -178,8 +178,16 @@ impl FormDialog {
         if stroke.key == Key::Named(NamedKey::Escape) && !listing {
             return Some(FormAction::Dismissed);
         }
+        let trailing = self.dialog.actions().len().checked_sub(1);
         if let Some(action) = self.column.on_key(stroke, place, damage) {
-            return Some(FormAction::Field(action));
+            let submitted = matches!(
+                action.action.action,
+                FieldAction::Text(TextAction::Submitted)
+            );
+            return Some(match trailing.filter(|_| submitted) {
+                Some(trailing) => FormAction::Action(trailing),
+                None => FormAction::Field(action),
+            });
         }
         if listing {
             return None;
@@ -187,8 +195,7 @@ impl FormDialog {
         if let Some(DialogAction::ActionActivated { index }) = self.dialog.on_key(stroke.key) {
             return Some(FormAction::Action(index));
         }
-        let trailing = self.dialog.actions().len().checked_sub(1)?;
-        (stroke.key == Key::Named(NamedKey::Enter)).then_some(FormAction::Action(trailing))
+        (stroke.key == Key::Named(NamedKey::Enter)).then_some(FormAction::Action(trailing?))
     }
 
     /// Show the switch at `group`'s `row` as `on`: a switch only asks, so the

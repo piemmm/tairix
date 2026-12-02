@@ -14,6 +14,7 @@ use crate::instruction::{
 use crate::isa::Feature;
 use crate::psr;
 use crate::reg::Reg;
+use crate::t32;
 use crate::word::{high, low};
 
 /// `value`'s low 32 bits, as the architecture's arithmetic wraps.
@@ -466,7 +467,7 @@ impl Cpu {
                 Flow::Next
             }
             Op::IfThen { firstcond, mask } => {
-                self.set_itstate((firstcond.bits().to_le_bytes()[0] << 4) | (mask & 15));
+                self.set_itstate(t32::begun(firstcond, mask));
                 Flow::Next
             }
             Op::TableBranch { half, rn, rm } => self.table_branch(bus, half, rn, rm),
@@ -552,13 +553,13 @@ impl Cpu {
             } => self.return_from_exception(bus, rn, mode, writeback),
             Op::CoprocessorRegister {
                 op,
-                cp,
                 opc1,
                 rt,
                 crn,
                 crm,
                 opc2,
-            } if cp == 15 && matches!(op, CoRegisterOp::Mcr | CoRegisterOp::Mrc) => {
+                ..
+            } if instruction.op.served(self.profile.isa) => {
                 self.system(op == CoRegisterOp::Mcr, [opc1, crn, crm, opc2], rt)
             }
             Op::FpaDyadic { .. }
@@ -616,7 +617,7 @@ impl Cpu {
                 index,
                 offset,
             } => self.fpa_multiple(bus, op, fd, count, rn, up, index, offset),
-            Op::SimdFp(op) if self.profile.isa.has(Feature::Vfp) => self.simdfp(bus, &op),
+            Op::SimdFp(op) if instruction.op.served(self.profile.isa) => self.simdfp(bus, &op),
             // No profile has PAN, so its decoder never yields `SETPAN`; were
             // one to, the core it models would not have the instruction.
             Op::SimdFp(_)

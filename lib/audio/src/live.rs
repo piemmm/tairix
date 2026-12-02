@@ -96,7 +96,7 @@ impl RtAudio {
         if self.watching == Some(mailbox) {
             self.watching = None;
             if let Some(set) = self.parked {
-                let _ = watch(set, WaitSetOp::Del, mailbox);
+                let _ = watch(set, WaitSetOp::Del, mailbox, NOTIFY_TOKEN);
             }
         }
         tairix_rt::port_unbind(mailbox)
@@ -126,17 +126,17 @@ impl RtAudio {
         }
         // A mailbox left watched would wake every wait on what it holds.
         if let Some(old) = self.watching.take() {
-            watch(set, WaitSetOp::Del, old)?;
+            watch(set, WaitSetOp::Del, old, NOTIFY_TOKEN)?;
         }
-        watch(set, WaitSetOp::Add, port)?;
+        watch(set, WaitSetOp::Add, port, NOTIFY_TOKEN)?;
         self.watching = Some(port);
         Ok(set)
     }
 }
 
-/// Add `port` to wait-set `set`, or take it out.
-fn watch(set: u64, op: WaitSetOp, port: u64) -> Result<(), Errno> {
-    match tairix_rt::waitset_ctl(set, op, WaitSourceKind::Port, port, NOTIFY_TOKEN) {
+/// Add `port` to wait-set `set` under `token`, or take it out.
+fn watch(set: u64, op: WaitSetOp, port: u64, token: u64) -> Result<(), Errno> {
+    match tairix_rt::waitset_ctl(set, op, WaitSourceKind::Port, port, token) {
         0 => Ok(()),
         refused => Err(Errno::from_syscall(refused)),
     }
@@ -197,9 +197,8 @@ impl LiveStream {
                 geometry,
             }),
             Err(failure) => {
-                let mailbox = client.grant().notify_endpoint;
+                let _ = transport.release(client.grant().notify_endpoint);
                 let _ = client.close(transport);
-                let _ = transport.release(mailbox);
                 Err(failure)
             }
         }
@@ -314,9 +313,10 @@ impl LiveStream {
     /// The service's refusal, or the transport's; the mailbox is let go
     /// either way.
     pub fn close(self, transport: &mut RtAudio) -> Result<(), Errno> {
-        let mailbox = self.notify_port();
+        // Let go first: the service hands the closed stream's mailbox to the
+        // next stream opened, which may be this process's on another thread.
+        let released = transport.release(self.notify_port());
         let closed = self.client.close(transport);
-        let released = transport.release(mailbox);
         closed.and(released)
     }
 }
@@ -342,6 +342,8 @@ pub struct PlaybackRequest {
 pub enum PlaybackRefusal {
     /// The rate asked for is none.
     Rate(Errno),
+    /// There is no memory for the frames kept waiting.
+    Memory,
     /// The audio service would not give a stream.
     Open(OpenFailure),
     /// The stream granted is not signed 16-bit at the channels asked, or not
@@ -349,6 +351,18 @@ pub enum PlaybackRefusal {
     Shape,
     /// The stream would not start.
     Start(Errno),
+}
+
+impl core::fmt::Display for PlaybackRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Rate(err) => write!(f, "the sound rate was refused ({err})"),
+            Self::Memory => f.write_str("there is no memory for its sound"),
+            Self::Open(why) => write!(f, "no sound stream could be had ({why})"),
+            Self::Shape => f.write_str("the sound stream given is not the shape asked for"),
+            Self::Start(err) => write!(f, "the sound stream would not start ({err})"),
+        }
+    }
 }
 
 /// A playback stream a program writes as it goes: what its ring has no room
@@ -370,6 +384,10 @@ impl Playback {
     pub fn open(request: &PlaybackRequest) -> Result<Self, PlaybackRefusal> {
         let mut audio = RtAudio::new();
         let rate = Rate::new(request.rate).map_err(PlaybackRefusal::Rate)?;
+        let frame_bytes =
+            SampleFormat::S16.bytes_per_sample() * usize::from(request.channels.channels());
+        let backlog = Backlog::new(frame_bytes, request.backlog_frames)
+            .map_err(|_| PlaybackRefusal::Memory)?;
         let params = OpenParams {
             device_id: 0,
             direction: StreamDirection::Playback,
@@ -397,7 +415,6 @@ impl Playback {
             let _ = stream.close(&mut audio);
             return Err(refusal);
         }
-        let backlog = Backlog::new(stream.geometry().frame_bytes(), request.backlog_frames);
         Ok(Self {
             audio,
             stream,
@@ -411,11 +428,25 @@ impl Playback {
         self.stream.client().grant()
     }
 
-    /// The mailbox the stream's notices arrive in, for the program's own
-    /// wait-set.
+    /// The frames to keep queued so the stream plays on without a gap: the
+    /// latency granted, at least `least`, never more than its ring holds.
     #[must_use]
-    pub const fn notify_port(&self) -> u64 {
-        self.stream.notify_port()
+    pub fn target(&self, least: u32) -> u32 {
+        let grant = self.grant();
+        grant
+            .granted_latency_frames
+            .max(least)
+            .min(grant.ring_frames)
+    }
+
+    /// The stream's notices watched on the program's wait-set `set` under
+    /// `token`, or watched no longer, as `op` says.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal.
+    pub fn watch(&self, set: u64, op: WaitSetOp, token: u64) -> Result<(), Errno> {
+        watch(set, op, self.stream.notify_port(), token)
     }
 
     /// The frames queued and not yet played, the backlog's counted; none
@@ -456,11 +487,13 @@ impl Playback {
     ///
     /// [`Errno::DeviceOffline`] where one says the device went away, and
     /// [`Errno::BrokenPipe`] where one says the service stopped reading the
-    /// stream: either way it moves no frame again, and is to be closed.
+    /// stream: either way it moves no frame again, and is to be closed. A
+    /// notice that cannot be taken is the mailbox's error, and the stream is
+    /// to be closed too: what it says is no longer known.
     pub fn drain_notices(&mut self) -> Result<(), Errno> {
         let ours = self.stream.client().grant().stream_id;
         let mut fate = Ok(());
-        while let Ok(Some(notice)) = self.stream.take_notify(&mut self.audio) {
+        while let Some(notice) = self.stream.take_notify(&mut self.audio)? {
             match notice {
                 AudioNotify::StateChanged {
                     stream_id,

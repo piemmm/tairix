@@ -9,16 +9,21 @@ mod table;
 pub(crate) use table::unconditional;
 
 use crate::cond::Condition;
-use crate::encoding::layout;
-use crate::instruction::listing::{Listing, Phrase, SwiNames};
+use crate::encoding::form::Kind;
+use crate::encoding::layout::Field;
+use crate::encoding::simdfp::SimdFpKind;
+use crate::instruction::listing::{Listing, Phrase, SwiNames, LISTED};
 use crate::instruction::{EncodeError, Instruction, Set};
 use crate::isa::{Feature, Isa};
+use crate::profile::{Profile, Unpredictable};
 
 /// A decoded word and whether its should-be bits held their required
 /// values; a word whose did not is UNPREDICTABLE.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Decoded {
+pub struct Decoded {
+    /// The instruction.
     pub instruction: Instruction,
+    /// Whether its should-be bits held the values they should.
     pub canonical: bool,
 }
 
@@ -39,6 +44,32 @@ pub(crate) fn decode_detail(word: u32, isa: Isa) -> Option<Decoded> {
     })
 }
 
+/// The coprocessor operation `word` is on a core with `isa` but no FPA, and
+/// what its row needs: how an FPA form its syntax cannot spell is listed.
+pub(crate) fn generic(word: u32, isa: Isa) -> Option<(Feature, Instruction)> {
+    first_decoding(table::rows_matching(word), word, isa.without(Feature::Fpa))
+        .map(|(row, instruction, _)| (row.since, instruction))
+}
+
+/// What `word` executes as on `profile`, or the condition under which it
+/// takes the undefined instruction exception: where the profile has no such
+/// instruction, where no unit serves it, and where the architecture leaves
+/// its encoding UNPREDICTABLE and the profile takes those as undefined.
+///
+/// # Errors
+///
+/// The condition under which it takes the exception.
+pub fn executed(word: u32, profile: &Profile) -> Result<Decoded, Condition> {
+    let undefined = Condition::field(word >> 28);
+    let decoded = decode_detail(word, profile.isa).ok_or(undefined)?;
+    let refused = profile.unpredictable == Unpredictable::Undefined
+        && (!decoded.canonical || unpredictable(&decoded.instruction, profile.isa));
+    if refused || !decoded.instruction.op.served(profile.isa) {
+        return Err(undefined);
+    }
+    Ok(decoded)
+}
+
 /// The generic coprocessor instruction `word` is, by A32's rows for them
 /// alone: the encodings T32's coprocessor space shares.
 pub(crate) fn decode_coprocessor(word: u32, isa: Isa) -> Option<Decoded> {
@@ -56,61 +87,47 @@ fn first_decoding(
     word: u32,
     isa: Isa,
 ) -> Option<(&'static table::Row, Instruction, bool)> {
-    let unconditional_space = word >> 28 == 0xF && !isa.has(Feature::ConditionNever);
-    rows.filter(|row| {
-        isa.has(row.since)
-            && (row.unconditional() || !unconditional_space)
-            && !(row.kind.generic_coprocessor() && isa.claims_coprocessor(word >> 8))
-    })
-    .find_map(|row| {
+    rows.filter(|row| reads(row, word, isa)).find_map(|row| {
         let op = row.kind.build(&row.layout, &row.layout.extract(word))?;
         let instruction = Instruction {
             cond: Condition::field(word >> 28),
             op,
         };
-        let canonical = word & row.layout.should_mask == row.layout.should_bits;
-        Some((row, instruction, canonical))
+        Some((row, instruction, row.layout.canonical(word)))
     })
 }
 
-/// The line the A32 `word` lists as at `address` in Debugger 2.08's
-/// spelling, decoded as a core with `isa` reads it —
-/// [`LISTED`](crate::instruction::listing::LISTED) for Debugger 2.08's own
-/// reading — a SWI named by `names`.
-#[must_use]
-pub fn listing(word: u32, address: u32, isa: Isa, names: &mut dyn SwiNames) -> Listing {
-    listing_in(word, Set::A32, address, isa, names)
+/// Whether a core with `isa` reads `word`, whose fixed bits are `row`'s, by
+/// `row`.
+fn reads(row: &table::Row, word: u32, isa: Isa) -> bool {
+    let unconditional_space = word >> 28 == 0xF && !isa.has(Feature::ConditionNever);
+    isa.has(row.since)
+        && (row.unconditional() || !unconditional_space)
+        && !(row.kind.generic_coprocessor() && isa.claims_coprocessor(word >> 8))
 }
 
-/// The line `word`, of A32's encodings, lists as in `set` at `address` on a
-/// core with `isa`: an A32 instruction, or a T32 floating-point, Advanced
-/// SIMD or coprocessor one, whose encodings are A32's.
-pub(crate) fn listing_in(
-    word: u32,
-    set: Set,
-    address: u32,
-    isa: Isa,
-    names: &mut dyn SwiNames,
-) -> Listing {
+/// The line the A32 `word` lists as at `address` as Debugger 2.08 reads
+/// it, a SWI named by `names`.
+#[must_use]
+pub fn listing(word: u32, address: u32, names: &mut dyn SwiNames) -> Listing {
     // Debugger 2.08 reads as a coprocessor's generic instruction what the
     // FPA or VFP has no spelling for: an FPA word whose should-be bits are
     // not, a transfer of a scalar to the PC.
     let generic = |isa: Isa| first_decoding(table::rows_matching(word), word, isa);
-    let no_vfp = isa.without(Feature::Vfp).without(Feature::Simd);
+    let no_vfp = LISTED.without(Feature::Vfp).without(Feature::Simd);
     // A unit's word is the unit's only where its every bit is the
     // operation's: what encodes back to it.
     let exact = |instruction: &Instruction| encode(instruction) == Ok(word);
-    let decoded = match generic(isa) {
-        Some((row, instruction, _))
-            if row.since == Feature::Fpa
-                && (!exact(&instruction) || !crate::instruction::fpa_spelt(&instruction.op)) =>
-        {
-            generic(isa.without(Feature::Fpa))
+    let decoded = match generic(LISTED) {
+        Some((row, instruction, _)) if row.since == Feature::Fpa && !exact(&instruction) => {
+            generic(LISTED.without(Feature::Fpa))
         }
         Some((_, instruction, _)) if scalar_to_pc(&instruction) => generic(no_vfp),
-        Some((_, instruction, _)) if vfp_space(word) && !exact(&instruction) => generic(no_vfp),
-        None if vfp_space(word) => {
-            if let Some(listing) = crate::instruction::unknown_system(word) {
+        Some((_, instruction, _)) if claimed(word, LISTED) && !exact(&instruction) => {
+            generic(no_vfp)
+        }
+        None if claimed(word, LISTED) => {
+            if let Some(listing) = unknown_system(word) {
                 return listing;
             }
             generic(no_vfp)
@@ -118,26 +135,59 @@ pub(crate) fn listing_in(
         other => other,
     };
     match decoded {
-        Some((row, instruction, canonical)) => {
-            // T32 gives one a block's condition, a listing's none.
-            let instruction = match set {
-                Set::A32 => instruction,
-                Set::T32 => Instruction {
-                    cond: Condition::Al,
-                    ..instruction
-                },
-            };
-            instruction
-                .text(set, address)
-                .listing(row.since, canonical, names)
-        }
+        Some((row, instruction, canonical)) => instruction
+            .text(Set::A32, address)
+            .listing(row.since, canonical, names),
         None => Listing::Phrase(Phrase::Undefined),
     }
 }
 
-/// Whether `word` lies in coprocessors 10 and 11's space, VFP's.
-const fn vfp_space(word: u32) -> bool {
-    matches!((word >> 24) & 0xF, 0xC..=0xE) && (word >> 9) & 7 == 0b101
+/// The line `word` is listed as at `address` read as `profile`'s processor
+/// executes it: undefined where [`executed`] finds no instruction, otherwise
+/// spelt whatever its should-be bits hold and warned of where the
+/// architecture leaves its effect unpredictable; a SWI named by `names`.
+#[must_use]
+pub fn processor_listing(
+    word: u32,
+    address: u32,
+    profile: &Profile,
+    names: &mut dyn SwiNames,
+) -> Listing {
+    match executed(word, profile) {
+        Ok(decoded) => {
+            let defined = decoded.canonical && !unpredictable(&decoded.instruction, profile.isa);
+            decoded
+                .instruction
+                .text(Set::A32, address)
+                .executed(profile.isa, defined, names)
+        }
+        Err(_) => Listing::Phrase(Phrase::Undefined),
+    }
+}
+
+/// Whether `word` is a coprocessor instruction on a coprocessor a unit of
+/// `isa` claims.
+fn claimed(word: u32, isa: Isa) -> bool {
+    isa.claims_coprocessor(word >> 8)
+        && table::rows_matching(word).any(|row| row.kind.generic_coprocessor())
+}
+
+/// The line Debugger 2.08 lists `word` as if it is a `VMRS` or `VMSR` that
+/// builds no instruction: one of a special register neither unit has, or a
+/// write to one that may not be written.
+fn unknown_system(word: u32) -> Option<Listing> {
+    let row = table::simdfp_matching(word)
+        .find(|row| row.kind == Kind::SimdFp(SimdFpKind::System) && reads(row, word, LISTED))?;
+    if !row.layout.canonical(word) {
+        return None;
+    }
+    let fields = row.layout.extract(word);
+    crate::instruction::unknown_system(
+        Condition::field(word >> 28),
+        fields.bit(Field::L),
+        fields.byte(Field::CRn),
+        fields.reg(Field::Rt),
+    )
 }
 
 /// Whether `instruction` moves a word scalar to the PC.
@@ -212,7 +262,7 @@ fn encode_among(
 ) -> Result<u32, EncodeError> {
     let kind = instruction.op.kind();
     let mut fields = instruction.op.fields();
-    fields.set(layout::Field::Cond, instruction.cond.bits());
+    fields.set(Field::Cond, instruction.cond.bits());
     let mut too_large = false;
     for row in table::all().filter(|row| row.kind == kind) {
         let Some(word) = row.layout.deposit(&fields) else {

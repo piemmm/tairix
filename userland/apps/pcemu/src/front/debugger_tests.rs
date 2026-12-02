@@ -290,3 +290,37 @@ fn what_was_said_before_a_reset_or_a_detach_was_taken_is_dropped() {
         Some(Ending::Violation("a reset never sent"))
     );
 }
+
+#[test]
+fn a_detach_the_queue_has_no_room_for_is_sent_once_it_has() {
+    let (mut host, pipes) = attached();
+    while host.held() < QUEUE_MOST {
+        host.key(Scan::plain(0x1F), false);
+    }
+    assert_eq!(
+        host.detach_debugger(),
+        Ok(()),
+        "never refused for a full queue"
+    );
+    assert_eq!(
+        host.attach_debugger(),
+        Err(Refused::Full),
+        "not ahead of the detach owed"
+    );
+    let mut detaches = 0;
+    for _ in 0..QUEUE_MOST {
+        if host.held() == 0 {
+            break;
+        }
+        from_worker(&pipes, &Event::Credit { applied: host.sent });
+        take_events(&mut host);
+        let frames = sent(&mut host, &pipes);
+        detaches += decoded(&frames)
+            .iter()
+            .filter(|command| **command == Command::Debug(Debug::Detach))
+            .count();
+    }
+    assert_eq!(host.held(), 0, "the queue drained as the worker took it");
+    assert_eq!(detaches, 1, "sent once the queue had room");
+    assert_eq!(host.attach_debugger(), Ok(()));
+}

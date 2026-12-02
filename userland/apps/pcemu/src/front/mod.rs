@@ -470,10 +470,8 @@ pub struct Host<T: SessionTransport, S: Sink> {
     /// The answers to blocks not yet sent.
     compiled: VecDeque<(u32, Option<Installed>)>,
     interpreting: Interpreting,
-    /// The debugger, while one is attached, and the detaches the worker has
-    /// yet to say it took.
-    debugging: Option<debugger::Debugging>,
-    detaching: u32,
+    /// The debugger's probe as the host holds it.
+    probe: debugger::Probe,
 }
 
 /// The processor a machine is built around, and whether an 8087 is fitted.
@@ -624,8 +622,7 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
                 model: setup.config.cpu,
                 coprocessor: setup.config.coprocessor,
             },
-            debugging: None,
-            detaching: 0,
+            probe: debugger::Probe::default(),
             blocks,
             next_block: 0,
             compiled,
@@ -764,6 +761,7 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
                 Ok(()) => {
                     self.held.pop_front();
                     self.sent = self.sent.wrapping_add(1);
+                    self.settle_detach();
                 }
                 Err(SessionError::OutboundFull) => return,
                 Err(_) => return self.lose("the front-end could not frame a command"),

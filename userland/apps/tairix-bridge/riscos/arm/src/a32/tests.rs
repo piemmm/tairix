@@ -713,22 +713,7 @@ fn a32_line(
     address: u32,
     names: &mut dyn crate::instruction::listing::SwiNames,
 ) -> String {
-    a32_line_on(word, address, crate::instruction::listing::LISTED, names)
-}
-
-/// The line of `word` at `address` as a core with `isa` reads it.
-fn a32_line_on(
-    word: u32,
-    address: u32,
-    isa: Isa,
-    names: &mut dyn crate::instruction::listing::SwiNames,
-) -> String {
-    use crate::instruction::listing::Kind;
-    let mut out = alloc::vec::Vec::new();
-    listing(word, address, isa, names).write(&mut out, &|kind: Kind, sink| {
-        sink.put(format!("<{}>", kind.name()).as_bytes());
-    });
-    String::from_utf8(out).expect("ASCII")
+    listing(word, address, names).written()
 }
 
 #[test]
@@ -785,37 +770,59 @@ fn an_fpa_form_with_no_spelling_reads_alike_in_the_listing_and_the_text() {
 }
 
 #[test]
-fn a_listing_reads_a_word_as_the_core_it_is_listed_for_reads_it() {
-    use crate::instruction::listing::{SwiNumbers, LISTED};
-    use crate::profile::{BIT26, BIT32};
-    let line = |word, isa| a32_line_on(word, 0x8000, isa, &mut SwiNumbers);
-    assert_eq!(line(0xF1A0_0000, LISTED), "<undefined>");
+fn the_debugger_reads_a_word_as_its_own_architecture_has_it() {
+    use crate::instruction::listing::SwiNumbers;
+    let line = |word| a32_line(word, 0x8000, &mut SwiNumbers);
+    assert_eq!(line(0xF1A0_0000), "<undefined>");
+    assert_eq!(line(0xF5D0_F000), "PLD     [R0,#0]            ; <v5te>");
+    assert_eq!(line(0xE12F_FF1E), "BX      R14");
+    assert_eq!(line(0xF3B0_0302), "<undefined>", "it knows no AESE");
+}
+
+#[test]
+fn a_processor_lists_what_it_executes_and_warns_of_what_it_leaves_unpredictable() {
+    use crate::instruction::listing::SwiNumbers;
+    use crate::profile::{Profile, BIT26, BIT32};
+    let line = |word, profile: &Profile| {
+        processor_listing(word, 0x8000, profile, &mut SwiNumbers).written()
+    };
+    for (word, executed) in [
+        (0xE151_5002, "CMP     R1,R2              ; <!unpred>"),
+        (0xE1A1_0002, "MOV     R0,R2              ; <!unpred>"),
+        (0xE8B0_0003, "LDMIA   R0!,{R0,R1}        ; <!rn-in-list>"),
+    ] {
+        assert_eq!(line(word, &BIT26), executed, "{word:08X}");
+        assert_eq!(line(word, &BIT32), "<undefined>", "{word:08X}");
+    }
     assert_eq!(
-        line(0xF1A0_0000, BIT26.isa),
+        line(0xEC10_0100, &BIT26),
+        "LDFS    F0,[R0],{0}        ; <!unpred>",
+        "an FPA form no syntax spells, nor any coprocessor operation"
+    );
+    assert_eq!(
+        line(0xEE00_0710, &BIT32),
+        "<undefined>",
+        "no unit serves CP7"
+    );
+    assert_eq!(
+        line(0xEE07_0F15, &BIT32),
+        "MCR     CP15,0,R0,C7,C5    ; <cp15-cache>"
+    );
+    for word in [0xEEB9_0A40, 0xEEF2_0A10] {
+        assert_eq!(line(word, &BIT32), "<undefined>", "VFP's: {word:08X}");
+    }
+    assert_eq!(line(0xE7F0_00F0, &BIT32), "UDF     #0");
+    assert_eq!(line(0xF3B0_0302, &BIT32), "AESE.8  Q0,Q1", "no needs");
+    assert_eq!(line(0xE16F_0F11, &BIT32), "CLZ     R0,R1");
+    assert_eq!(line(0xE16F_0F11, &BIT26), "<undefined>");
+    assert_eq!(line(0xE12F_FF1E, &BIT26), "<undefined>", "no BX before v4T");
+    assert_eq!(
+        line(0xF1A0_0000, &BIT26),
         "MOVNV   R0,R0",
-        "never, before ARMv5"
+        "never, before v5"
     );
     assert_eq!(
-        line(0xF5D0_F000, LISTED),
-        "PLD     [R0,#0]            ; <v5te>"
-    );
-    assert_eq!(
-        line(0xF5D0_F000, BIT26.isa),
+        line(0xF5D0_F000, &BIT26),
         "LDRNVB  PC,[R0,#0]         ; <!byte-pc>"
-    );
-    assert_eq!(line(0xE12F_FF1E, LISTED), "BX      R14");
-    assert_eq!(
-        line(0xE12F_FF1E, BIT26.isa),
-        "<undefined>",
-        "no BX before ARMv4T"
-    );
-    assert_eq!(
-        line(0xF3B0_0302, LISTED),
-        "<undefined>",
-        "Debugger 2.08 knows no AESE"
-    );
-    assert_eq!(
-        line(0xF3B0_0302, BIT32.isa),
-        "AESE.8  Q0,Q1              ; <crypto>"
     );
 }

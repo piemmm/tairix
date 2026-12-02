@@ -15,7 +15,7 @@ use tairix_appdata::{
     collect_published, see_out_published, submit_published, Opening, Publication, PublishWorker,
     Refusal as StoreRefusal, RtHost, Settings as Store,
 };
-use tairix_audio::live::Playback;
+use tairix_audio::live::{Playback, PlaybackRefusal};
 use tairix_collections::OrderedMap;
 use tairix_geometry::{Region, Scale};
 use tairix_input::InputEvent;
@@ -280,16 +280,15 @@ impl App {
         let offers = !self.live().isolate_all && kind == Kind::Shared;
         let (mut around, sessions) = self.around(tairix_rt::clock_get());
         match Session::open(&mut around, (id, kind), offers, members) {
-            Ok(session) => {
-                if sessions.try_reserve(1).is_err() {
-                    // A session just opened has asked for no stream yet.
-                    if let Some(playback) = session.close(around.client) {
-                        playback.close();
-                    }
-                    return None;
-                }
+            Ok(session) if sessions.try_reserve(1).is_ok() => {
                 sessions.push(session);
                 Some(id)
+            }
+            Ok(session) => {
+                for playback in session.close(around.client) {
+                    self.close_off_loop(playback);
+                }
+                None
             }
             Err(why) => {
                 app::refuse(
@@ -590,41 +589,34 @@ impl App {
         }
     }
 
-    /// Session `id`'s sound stream adopted, or why it has none said; a
-    /// session closed meanwhile has its stream closed.
-    fn sounded(&mut self, id: SessionId, playback: Result<Playback, String>) {
+    /// Session `id`'s sound stream adopted, or why it has none said; one for
+    /// a session closed meanwhile is closed.
+    fn sounded(&mut self, id: SessionId, playback: Result<Playback, PlaybackRefusal>) {
         let set = self.set;
-        let playback = match (playback, self.session_mut(id)) {
-            (Ok(playback), None) => return self.close_off_loop(playback),
-            (Err(_), None) => return,
-            (Ok(playback), Some(_)) => playback,
-            (Err(why), Some(session)) => {
-                return session.note(alloc::format!("The session plays silently: {why}."));
+        let Some(session) = self.sessions.iter_mut().find(|session| session.id() == id) else {
+            if let Ok(playback) = playback {
+                self.close_off_loop(playback);
             }
+            return;
         };
-        let mut speaker = Speaker::new(playback, set, session_tokens(id).sound);
-        match speaker.listen() {
-            Ok(()) => {
-                if let Some(session) = self.session_mut(id) {
-                    session.sounding(speaker);
-                }
-                self.close_let_go(id);
+        match playback {
+            Ok(playback) => {
+                session.sounding(Speaker::new(playback, set, session_tokens(id).sound));
             }
-            Err(err) => {
-                self.close_off_loop(speaker.release());
-                if let Some(session) = self.session_mut(id) {
-                    session.note(alloc::format!(
-                        "The session plays silently: its sound's notices could not be watched \
-                         ({err})."
-                    ));
-                }
+            Err(refusal) => {
+                session.note(alloc::format!("The session plays silently: {refusal}."));
             }
         }
+        self.close_let_go(id);
     }
 
-    /// The stream session `id` let go closed on the file worker.
+    /// The streams session `id` let go closed on the file worker.
     fn close_let_go(&mut self, id: SessionId) {
-        if let Some(playback) = self.session_mut(id).and_then(Session::take_closing) {
+        let closing = self
+            .session_mut(id)
+            .map(Session::take_closing)
+            .unwrap_or_default();
+        for playback in closing {
             self.close_off_loop(playback);
         }
     }
@@ -680,12 +672,13 @@ impl App {
         let plan = started.plan;
         match host {
             Ok(host) => {
-                let asked =
-                    submit(&self.files, files::Job::Sound { session: id }, files::JOBS).is_ok();
-                let Some(session) = self.session_mut(id) else {
+                let Some(session) = self.sessions.iter_mut().find(|session| session.id() == id)
+                else {
                     self.end_hostfs(id);
                     return;
                 };
+                let asked =
+                    submit(&self.files, files::Job::Sound { session: id }, files::JOBS).is_ok();
                 session.started(alloc::boxed::Box::new(host), &plan, started.line);
                 if !asked {
                     session.note(String::from(
@@ -937,7 +930,7 @@ impl App {
         let closing: Vec<Playback> = self
             .sessions
             .iter_mut()
-            .filter_map(Session::take_closing)
+            .flat_map(Session::take_closing)
             .collect();
         for playback in closing {
             self.close_off_loop(playback);
@@ -980,7 +973,7 @@ impl App {
             self.close_sheet();
         }
         let id = session.id();
-        if let Some(playback) = session.close(&mut self.client) {
+        for playback in session.close(&mut self.client) {
             self.close_off_loop(playback);
         }
         self.files_let_go(id);
@@ -991,10 +984,9 @@ impl App {
         self.close_sheet();
         while let Some(session) = self.sessions.pop() {
             let id = session.id();
-            // Closed here: the program ends with this turn.
-            if let Some(playback) = session.close(&mut self.client) {
-                playback.close();
-            }
+            // The program ends with this turn, and the audio service retires
+            // the streams of a program gone.
+            drop(session.close(&mut self.client));
             self.files_let_go(id);
         }
         self.quit = true;
@@ -1241,8 +1233,9 @@ impl App {
     fn desktop_moved(&mut self) {
         match app::adopt_desktop(&mut self.desktop, &mut self.themes) {
             Ok(true) => {
+                let looks = (self.desktop.scale(), self.themes.active());
                 for session in &mut self.sessions {
-                    session.relook();
+                    session.relook(&mut self.client, looks);
                 }
                 self.ask_font();
             }
@@ -1288,7 +1281,8 @@ impl App {
             }
         }
         if let Some((_, sheet)) = self.sheet.as_mut() {
-            if let Err(err) = sheet.present(&mut self.client) {
+            let looks = (self.desktop.scale(), self.themes.active());
+            if let Err(err) = sheet.present(&mut self.client, looks) {
                 app::report(
                     APP_NAME,
                     alloc::format!("the settings could not be presented ({err})"),

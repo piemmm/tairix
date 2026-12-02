@@ -2,6 +2,7 @@
 //! the application's documents folder and each machine's folder in it, and
 //! each machine's sound stream, opened off the loop.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -10,8 +11,9 @@ use tairix_abi::driver::audio::ChannelMap;
 use tairix_abi::fs::{
     FileKind, NodeExpect, OpenFlags, UnlinkFlags, FS_NEW_DIR_MODE, FS_NEW_FILE_MODE,
 };
+use tairix_abi::waitset::WaitSetOp;
 use tairix_abi::{Errno, LockMode, LockRange, ProcId};
-use tairix_audio::live::{Playback, PlaybackRefusal, PlaybackRequest};
+use tairix_audio::live::{Playback, PlaybackRequest};
 use tairix_fscopy::{DataCopy, Sparse};
 use tairix_openmicro::front::folder::{self, MOST_NAMES};
 use tairix_openmicro::front::media::{self, Purpose};
@@ -170,7 +172,7 @@ pub enum FileJob {
         name: String,
     },
     /// A sound stream closed, taken from the job as it is served.
-    Close(Option<Speaker>),
+    Close(Option<Playback>),
 }
 
 /// What the file worker answers.
@@ -220,7 +222,7 @@ pub enum FileDone {
         /// The start.
         ticket: u64,
         /// The stream, or why the machine is silent.
-        speaker: Result<Speaker, String>,
+        speaker: Result<Box<Speaker>, String>,
     },
     /// Machine `id`'s folder made, or why not.
     FolderMade {
@@ -333,11 +335,11 @@ pub fn serve(held: &mut Held, job: &mut FileJob) -> FileDone {
         FileJob::Sound { id, ticket } => FileDone::Sound {
             id: *id,
             ticket: *ticket,
-            speaker: Speaker::open(),
+            speaker: Speaker::open().map(Box::new),
         },
-        FileJob::Close(speaker) => {
-            if let Some(speaker) = speaker.take() {
-                speaker.close();
+        FileJob::Close(playback) => {
+            if let Some(playback) = playback.take() {
+                playback.close();
             }
             FileDone::Nothing
         }
@@ -726,6 +728,8 @@ pub struct Speaker {
     playback: Playback,
     target: u32,
     scaled: Vec<u8>,
+    /// The wait-set and token its notices are watched under.
+    watched: Option<(u64, u64)>,
 }
 
 impl Speaker {
@@ -739,33 +743,34 @@ impl Speaker {
             latency_frames: LATENCY_FRAMES,
             backlog_frames: BACKLOG_FRAMES,
         };
-        let playback = Playback::open(&request).map_err(|refusal| match refusal {
-            PlaybackRefusal::Rate(err) => {
-                format!("No sound at 48 kHz ({err}); the machine is silent.")
-            }
-            PlaybackRefusal::Open(why) => format!("No sound: {why}. The machine is silent."),
-            PlaybackRefusal::Shape => {
-                String::from("The sound stream is not 48 kHz 16-bit mono; the machine is silent.")
-            }
-            PlaybackRefusal::Start(err) => {
-                format!("The sound stream would not start ({err}); the machine is silent.")
-            }
-        })?;
-        let grant = playback.grant();
-        let target = grant
-            .granted_latency_frames
-            .max(LEAST_RING)
-            .min(grant.ring_frames);
+        let playback = Playback::open(&request)
+            .map_err(|refusal| format!("The machine is silent: {refusal}."))?;
         Ok(Self {
+            target: playback.target(LEAST_RING),
             playback,
-            target,
             scaled: Vec::new(),
+            watched: None,
         })
     }
 
-    /// The port the stream's notices arrive on.
-    pub fn port(&self) -> u64 {
-        self.playback.notify_port()
+    /// Its notices watched on wait-set `set` under `token`.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal.
+    pub fn watch(&mut self, set: u64, token: u64) -> Result<(), Errno> {
+        self.playback.watch(set, WaitSetOp::Add, token)?;
+        self.watched = Some((set, token));
+        Ok(())
+    }
+
+    /// Its notices watched no longer: the stream, for the file worker to
+    /// close off the window loop.
+    pub fn release(self) -> Playback {
+        if let Some((set, token)) = self.watched {
+            let _ = self.playback.watch(set, WaitSetOp::Del, token);
+        }
+        self.playback
     }
 
     /// How full the ring is, what waits for it counted, and how full it is
@@ -801,10 +806,5 @@ impl Speaker {
     /// Where one says the stream moves no frame again.
     pub fn drain(&mut self) -> Result<(), Errno> {
         self.playback.drain_notices()
-    }
-
-    /// The stream closed.
-    pub fn close(self) {
-        self.playback.close();
     }
 }

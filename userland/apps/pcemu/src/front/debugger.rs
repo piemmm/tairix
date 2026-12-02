@@ -19,6 +19,18 @@ use crate::link::debug::{Debug, Listing, Look, Said, Seen};
 use tairix_log::Sink;
 use tairix_sandbox::session::SessionTransport;
 
+/// The debugger's probe as the host holds it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Probe {
+    /// The debugger, while one is attached.
+    on: Option<Debugging>,
+    /// The detaches sent that the worker has yet to say it took.
+    detaching: u32,
+    /// A detach the queue had no room for, held back until it has: a probe
+    /// that is on is always taken off.
+    owed: bool,
+}
+
 /// What the host holds of a debugger attached.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Debugging {
@@ -58,41 +70,58 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
     ///
     /// [`Refused`] when the worker is gone or not taking input.
     pub fn attach_debugger(&mut self) -> Result<(), Refused> {
-        if self.debugging.is_none() {
+        if self.probe.on.is_none() {
+            if !self.settle_detach() {
+                return Err(Refused::Full);
+            }
             self.hold(Held::Debug(Debug::Attach))?;
-            self.debugging = Some(Debugging::default());
+            self.probe.on = Some(Debugging::default());
         }
         Ok(())
     }
 
-    /// Takes the probe off, the machine going on from any stop.
+    /// Takes the probe off, the machine going on from any stop; a queue with
+    /// no room holds the detach back until it has.
     ///
     /// # Errors
     ///
-    /// As [`Self::attach_debugger`].
+    /// [`Refused`] when the worker is gone.
     pub fn detach_debugger(&mut self) -> Result<(), Refused> {
-        if self.debugging.is_some() {
-            self.hold(Held::Debug(Debug::Detach))?;
-            self.debugging = None;
-            self.detaching = self.detaching.saturating_add(1);
+        if self.probe.on.is_some() {
+            match self.hold(Held::Debug(Debug::Detach)) {
+                Err(Refused::Full) => self.probe.owed = true,
+                held => held?,
+            }
+            self.probe.on = None;
+            self.probe.detaching = self.probe.detaching.saturating_add(1);
         }
         Ok(())
+    }
+
+    /// A detach owed held where the queue has room for it now: whether none
+    /// is owed still.
+    pub(super) fn settle_detach(&mut self) -> bool {
+        if self.probe.owed && self.held.push(Held::Debug(Debug::Detach)) {
+            self.probe.owed = false;
+        }
+        !self.probe.owed
     }
 
     /// Whether the processor is stopped under the debugger.
     #[must_use]
     pub fn stopped(&self) -> bool {
-        self.debugging
+        self.probe
+            .on
             .as_ref()
             .is_some_and(|debugging| debugging.stopped)
     }
 
     fn attached(&self) -> Result<&Debugging, Refused> {
-        self.debugging.as_ref().ok_or(Refused::Detached)
+        self.probe.on.as_ref().ok_or(Refused::Detached)
     }
 
     fn debugging(&mut self) -> Option<&mut Debugging> {
-        self.debugging.as_mut()
+        self.probe.on.as_mut()
     }
 
     /// Has the probe hold `breakpoint` too.
@@ -208,14 +237,15 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
         said: Said<'_>,
     ) -> Result<Option<Kind>, &'static str> {
         let chips = self.chips;
-        let gone = self.detaching > 0;
-        let debugging = self.debugging.as_mut();
+        let gone = self.probe.detaching > 0;
+        let debugging = self.probe.on.as_mut();
         let resetting = debugging
             .as_ref()
             .is_some_and(|debugging| debugging.resetting > 0);
         let kind = match (said, debugging) {
             (Said::Detached, _) => {
-                self.detaching = self
+                self.probe.detaching = self
+                    .probe
                     .detaching
                     .checked_sub(1)
                     .ok_or("a detach never asked")?;

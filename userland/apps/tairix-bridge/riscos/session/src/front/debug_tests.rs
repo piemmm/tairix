@@ -157,7 +157,7 @@ fn no_more_requests_are_sent_than_the_worker_keeps_until_it_tells_them_taken() {
     let mut debugger = Debugger::default();
     assert!(debugger.ask(Request::Attach));
     let set = Breakpoint::Code(0);
-    for n in 1..DEBUG_MOST {
+    for n in 1..DEBUG_MOST - 1 {
         let toggle = if n % 2 == 1 {
             Request::Add(set)
         } else {
@@ -166,14 +166,18 @@ fn no_more_requests_are_sent_than_the_worker_keeps_until_it_tells_them_taken() {
         assert!(debugger.ask(toggle), "request {n} within the room");
     }
     let next = Request::Add(Breakpoint::Code(8));
-    assert!(!debugger.ask(next), "past the room the worker keeps");
+    assert!(!debugger.ask(next), "the last of the room is kept");
+    assert!(
+        debugger.ask(Request::Detach),
+        "for a detach, so the probe can always be taken off"
+    );
     let past = u32::try_from(DEBUG_MOST + 1).expect("a count");
     assert!(
         debugger.believe(&Said::Taken(past)).is_err(),
         "more taken than sent"
     );
-    assert_eq!(debugger.believe(&Said::Taken(1)), Ok(()));
-    assert!(debugger.ask(next), "room again");
+    assert_eq!(debugger.believe(&Said::Taken(2)), Ok(()));
+    assert!(debugger.ask(Request::Attach), "room again");
     assert!(
         debugger.believe(&Said::Taken(0)).is_err(),
         "fewer than told before"

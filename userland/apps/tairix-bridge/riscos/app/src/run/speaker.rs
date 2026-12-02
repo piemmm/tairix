@@ -2,15 +2,12 @@
 //! file worker so the window loop never waits on the audio service, the
 //! worker's sound played into it, and its standing told to the worker as it
 //! changes, so the stream's clock paces the guest's sound
-//! (`plans/RISCOS-EMULATOR.md` §11.1). While the guest is silent and the
-//! stream has played all it held, its notices go unwatched, so an idle
+//! (`plans/RISCOS-EMULATOR.md` §11.1). Until the guest sounds, and while it
+//! is silent with nothing left to play, its notices go unwatched, so an idle
 //! session wakes neither process.
 
-use alloc::format;
-use alloc::string::String;
-
 use tairix_abi::driver::audio::ChannelMap;
-use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
+use tairix_abi::waitset::WaitSetOp;
 use tairix_abi::Errno;
 use tairix_audio::live::{Playback, PlaybackRefusal, PlaybackRequest};
 use tairix_riscos_session::protocol::{self, SOUND_FRAME};
@@ -25,19 +22,13 @@ const LEAST_TARGET: u32 = 960;
 const BACKLOG_FRAMES: u32 = RATE / 2;
 
 /// A stream for a session, started, or why the session is silent.
-pub fn open() -> Result<Playback, String> {
-    let request = PlaybackRequest {
+pub fn open() -> Result<Playback, PlaybackRefusal> {
+    Playback::open(&PlaybackRequest {
         rate: RATE,
         exact_rate: false,
         channels: ChannelMap::STEREO,
         latency_frames: LATENCY_FRAMES,
         backlog_frames: BACKLOG_FRAMES,
-    };
-    Playback::open(&request).map_err(|refusal| match refusal {
-        PlaybackRefusal::Rate(err) => format!("its sound rate was refused ({err})"),
-        PlaybackRefusal::Open(why) => format!("no sound stream could be had ({why})"),
-        PlaybackRefusal::Shape => String::from("the sound stream given is not 16-bit stereo"),
-        PlaybackRefusal::Start(err) => format!("the sound stream would not start ({err})"),
     })
 }
 
@@ -52,30 +43,26 @@ pub struct Speaker {
     token: u64,
     /// The standing the worker was last told.
     told: Option<protocol::Speaker>,
-    /// The worker said its sound fell silent, and none has come since.
+    /// No sound has come from the worker since it said its sound fell
+    /// silent, or since the speaker was had.
     silent: bool,
     /// Its notices go unwatched: silent, with nothing left to play.
     resting: bool,
 }
 
 impl Speaker {
-    /// `playback`, its notices to be watched on `set` under `token` once it
-    /// listens.
+    /// `playback`, silent, its notices watched on `set` under `token` once
+    /// the worker's sound comes.
     #[must_use]
     pub fn new(playback: Playback, set: u64, token: u64) -> Self {
-        let grant = playback.grant();
-        let target = grant
-            .granted_latency_frames
-            .max(LEAST_TARGET)
-            .min(grant.ring_frames);
         Self {
+            target: playback.target(LEAST_TARGET),
             playback,
-            target,
             received: 0,
             set,
             token,
             told: None,
-            silent: false,
+            silent: true,
             resting: true,
         }
     }
@@ -87,19 +74,14 @@ impl Speaker {
     /// Why its notices cannot be watched, or a notice saying the stream
     /// will play no more: without its notices nothing would tell the worker
     /// it wants more.
-    pub fn listen(&mut self) -> Result<(), Errno> {
+    fn listen(&mut self) -> Result<(), Errno> {
         self.watch(WaitSetOp::Add)?;
         self.resting = false;
         self.playback.drain_notices()
     }
 
     fn watch(&self, op: WaitSetOp) -> Result<(), Errno> {
-        let port = self.playback.notify_port();
-        let done = tairix_rt::waitset_ctl(self.set, op, WaitSourceKind::Port, port, self.token);
-        if done < 0 {
-            return Err(Errno::from_syscall(done));
-        }
-        Ok(())
+        self.playback.watch(self.set, op, self.token)
     }
 
     /// How it stands, where the worker has not been told so already.

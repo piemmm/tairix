@@ -10,7 +10,8 @@
 //! earlier one.
 //!
 //! A core with Thumb but not Thumb-2 runs `BL` and `BLX` as two 16-bit
-//! halves. No profile here is one, so the table holds them as Thumb-2 does.
+//! halves. The table holds each pair as Thumb-2 does, and the pairs such a
+//! core has, both `J` bits set, in rows of their own.
 
 use super::form::{Base, Block, Branch, Flags, Rd, Rn, Shape, Source};
 use crate::encoding::form::Kind;
@@ -396,8 +397,8 @@ static NARROW_100: &[Row] = &[
 
 /// 16-bit rows whose top three bits are `101`.
 static NARROW_101: &[Row] = &[
-    narrow("1010 0ddd iiii iiii", Kind::Data(DataOp::Add), ADR, V4T).spelt(Narrow::Adr),
-    narrow("1010 1ddd iiii iiii", Kind::Data(DataOp::Add), ADD_SP, V4T).spelt(Narrow::AddSp),
+    narrow("1010 0ddd iiii iiii", Kind::Data(DataOp::Add), ADR, V4T),
+    narrow("1010 1ddd iiii iiii", Kind::Data(DataOp::Add), ADD_SP, V4T),
     narrow(
         "1011 0000 0iii iiii",
         Kind::Data(DataOp::Add),
@@ -1131,10 +1132,22 @@ static WIDE_BRANCH: &[Row] = &[
         V6T2,
     ),
     wide(
+        "1111 0Hee eeee eeee 1110 1iii iiii iii0",
+        Kind::Branch(BranchOp::Blx),
+        Shape::Branch(Branch::Blx22),
+        V5,
+    ),
+    wide(
         "1111 0Hee eeee eeee 11J0 Kiii iiii iii0",
         Kind::Branch(BranchOp::Blx),
         Shape::Branch(Branch::Blx),
         V6T2,
+    ),
+    wide(
+        "1111 0Hee eeee eeee 1111 1iii iiii iiii",
+        Kind::Branch(BranchOp::Bl),
+        Shape::Branch(Branch::Imm22),
+        V4T,
     ),
     wide(
         "1111 0Hee eeee eeee 11J1 Kiii iiii iiii",

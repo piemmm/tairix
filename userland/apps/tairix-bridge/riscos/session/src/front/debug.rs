@@ -31,9 +31,15 @@ impl Debugger {
     /// Whether `request` may be sent, noted where it may: one the probe
     /// would refuse never is, nor one past the room the worker keeps for
     /// requests not yet taken, nor an attach the front end has no room to
-    /// mirror the breakpoints of.
+    /// mirror the breakpoints of. The last of that room is kept for a
+    /// detach, so a probe that is on can always be taken off.
     pub(super) fn ask(&mut self, request: Request) -> bool {
-        let sendable = self.outstanding() < DEBUG_MOST && self.allows(request);
+        let room = if matches!(request, Request::Detach) {
+            DEBUG_MOST
+        } else {
+            DEBUG_MOST - 1
+        };
+        let sendable = self.outstanding() < room && self.allows(request);
         if sendable {
             self.sent = self.sent.wrapping_add(1);
         }

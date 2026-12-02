@@ -22,7 +22,6 @@ NeedsSIMDFP:needs ASIMD floating point
 NeedsSIMD2FP:needs ASIMDv2 floating point
 NeedsSIMDHalf:needs ASIMD half precision
 NeedsEither:needs VFP or ASIMD
-NeedsCrypto:needs the Cryptographic Extension
 CP15ID:CP15 identification
 CP15Control:CP15 control
 CP15TTB:CP15 translation table base

@@ -116,7 +116,7 @@ an application's own documents folder, the reference harness);
 | RO30.1 | The disassembler as Debugger 2.08 spells it, `Debugger_Disassemble` and `Debugger_DisassembleThumb`, held to the recorded `disassembly` corpus | done |
 | RO30.2 | The Debugger module's commands: memory shown, altered and listed, `*InitStore`, `*Where`, the register dumps, breakpoints and the `Debug*` prompt | done |
 | RO30.3 | The probe: breakpoints and watches, SWI and service breakpoints, the trace, stepping, stops at boundaries and in nested calls, the look, the protocol's debugger commands and events | done |
-| RO30.4 | The debugger window, on `lib/machines`' debugger frame, which PCEmulator's window moves onto | done |
+| RO30.4 | The debugger window, on `lib/machines`' `Debugger` over the session's `Machine`, which PCEmulator's window shares | done |
 | RO31 | Machine mode, tier 1: the Archimedes running RISC OS 3.1 (its layout and version answers), VIDC1's colour registers and MEMC's video and cursor addresses on the frame clock, the boundary table, the refusal, and the offer to run again in machine mode | planned |
 | RO32 | `!App` activation and the RISC OS application registry: double-click runs an application, directories are handed over as subtrees, declared types appear in Open With, resources are handed over at launch, isolation follows provenance | planned |
 | RO33 | The window model the Wimp needs: borderless and attached windows, client-initiated move and resize, relative moves and move deltas, restacking among one's own windows, root-viewport scroll bars, furniture selection, the work area | planned |
@@ -2296,13 +2296,16 @@ session from outside it as an in-circuit emulator would.
     `Debugger_DisassembleThumb` a Thumb halfword's: R0's low halfword alone,
     a Thumb-2 halfword read as Debugger 2.08 reads it, as half of an ARMv4T
     `BL`. Both answer R1 the text in the module's buffer and R2 its length.
-  - The session's debugger lists Thumb-2's 32-bit encodings in the same
-    spelling, which Debugger 2.08 never shows, and decodes every word as the
-    stopped context's processor profile does: a 26-bit context's condition
-    `1111` is never, an instruction the profile lacks is undefined, and the
-    Cryptographic Extension's instructions, which Debugger 2.08 never lists,
-    carry a remark of their own. The Debugger module decodes as Debugger 2.08
-    does (`listing::LISTED`).
+  - The session's debugger lists what the stopped context's processor
+    executes, in the same spelling (`a32::processor_listing`,
+    `t32::processor_line`): a word is undefined exactly where the profile's
+    own decode (`a32::executed`, `t32::executed`) finds no instruction, and
+    any other is spelt whatever its should-be bits hold, warned where the
+    architecture leaves it unpredictable, with no remark of what it needs.
+    Thumb lines follow the IT state, Thumb-2's 32-bit encodings included,
+    which Debugger 2.08 never shows. What depends on state, not encoding
+    (an FPA context not started, CP15 privilege), is not reflected. The
+    Debugger module decodes as Debugger 2.08 does (`listing::LISTED`).
   - **The corpus.** `kernel/tests/riscos5/disassembly.txt` holds every word
     BASIC's assembler corpus laid down, six of every A32 row's words, eight
     Thumb halfwords of each top byte and the address space's edges; the
@@ -2392,12 +2395,16 @@ session from outside it as an in-circuit emulator would.
   Continue, Break, Step, Step Over, Step Out and *Add Breakpoint…*; the
   status; the listing with its current line and breakpoint marks; memory,
   the registers with what changed marked, the stack, the breakpoints and the
-  trace. Its frame — the panes, the controls, the keys, one look out at a time
-  with the latest winning, damage scoped to the panes a change reaches and
-  painted once a turn, a refusal undone and said in the status line — is
-  `lib/machines`' debugger frame, hosted in its `DebugWindow`, and *Add
-  Breakpoint…* its dialog, all of which PCEmulator's window is built on
-  too.
+  trace. All but what is a session's alone (`app::debugger::Riscos`, its
+  `Machine`: the instruction set a look reads in, the stack, the trace, the
+  floating point units marked against the stop before) is `lib/machines`'
+  `Debugger` — the panes, the controls, the keys, one look out at a time with
+  the latest winning and turns of the wheel adding up, each part a change
+  reaches painted once a turn, a refusal undone and said in the status
+  line — hosted in its `DebugWindow`, with *Add Breakpoint…* its dialog, as
+  PCEmulator's window is too. The front end keeps the last of the worker's
+  request room for a detach, so closing the window always takes the probe
+  off.
 
 ## 16. The translator (RO52–RO54)
 

@@ -5,7 +5,6 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use tairix_riscos_arm::instruction::listing::LISTED;
 use tairix_riscos_arm::mmu::{to_page_end, Frame, PAGE_SIZE};
 use tairix_riscos_arm::psr;
 use tairix_riscos_arm::reg::Reg;
@@ -410,7 +409,7 @@ fn memory_listing(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         let listing = if thumb {
             tairix_riscos_arm::t32::thumb_listing((word & 0xFFFF) as u16, at, &mut names)
         } else {
-            tairix_riscos_arm::a32::listing(word, at, LISTED, &mut names)
+            tairix_riscos_arm::a32::listing(word, at, &mut names)
         };
         if let Some(unwind) = names.unwound {
             return Err(Fail::Unwind(unwind));

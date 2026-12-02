@@ -4,6 +4,7 @@
 use super::SimdFp;
 use crate::cond::Condition;
 use crate::fpa::{Format, Precision, Rounding};
+use crate::isa::{Feature, Isa};
 use crate::reg::{Reg, RegList};
 
 // Every decoded page slot holds one; past 16 bytes the interpreter measurably
@@ -1366,4 +1367,26 @@ pub enum Op {
     },
     /// A floating-point or Advanced SIMD instruction.
     SimdFp(SimdFp),
+}
+
+impl Op {
+    /// Whether a unit of a processor with `isa` serves the instruction: what
+    /// none does takes the undefined instruction exception. Beyond the core
+    /// and the FPA, only the system control coprocessor's register transfers
+    /// and VFP and Advanced SIMD are served.
+    #[must_use]
+    pub(crate) const fn served(&self, isa: Isa) -> bool {
+        match *self {
+            Self::Coprocessor { .. }
+            | Self::CoprocessorRegisters { .. }
+            | Self::CoprocessorTransfer { .. }
+            | Self::SetPan { .. }
+            | Self::ExceptionReturn => false,
+            Self::CoprocessorRegister { op, cp, .. } => {
+                cp == 15 && matches!(op, CoRegisterOp::Mcr | CoRegisterOp::Mrc)
+            }
+            Self::SimdFp(_) => isa.has(Feature::Vfp),
+            _ => true,
+        }
+    }
 }

@@ -11,6 +11,17 @@ use crate::isa::{Feature, Isa};
 /// but the Cryptographic Extension.
 pub const LISTED: Isa = Isa::ALL.without(Feature::Crypto);
 
+/// Whose reading of an instruction a line gives.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Reading {
+    /// Debugger 2.08's, as its corpus records it.
+    Debugger,
+    /// A processor's with these instructions: the instruction it executes,
+    /// spelt whatever its should-be bits hold, and warned of where the
+    /// architecture leaves its effect unpredictable.
+    Processor(Isa),
+}
+
 /// The column a line's first remark starts in.
 pub const REMARK_COLUMN: usize = 27;
 /// The fewest spaces before a core instruction's remark.
@@ -92,8 +103,6 @@ pub enum Need {
     AsimdHalf,
     /// Either VFP or Advanced SIMD.
     VfpOrAsimd,
-    /// The Cryptographic Extension, which Debugger 2.08 never lists.
-    Crypto,
 }
 
 /// The CP15 register an access names.
@@ -209,7 +218,6 @@ impl Kind {
                 Need::Asimd2Fp => "asimd2-fp",
                 Need::AsimdHalf => "asimd-half",
                 Need::VfpOrAsimd => "vfp|asimd",
-                Need::Crypto => "crypto",
             },
             Self::Register(register) => match register {
                 Register::Id => "cp15-id",
@@ -356,5 +364,16 @@ impl Listing {
                 (None, _) => {}
             }
         }
+    }
+
+    /// The line with each phrase and remark of a kind written as `<name>`,
+    /// as the corpus writes them.
+    #[cfg(test)]
+    pub(crate) fn written(&self) -> alloc::string::String {
+        let mut out = alloc::vec::Vec::new();
+        self.write(&mut out, &|kind, sink| {
+            sink.put(alloc::format!("<{}>", kind.name()).as_bytes());
+        });
+        alloc::string::String::from_utf8(out).expect("ASCII")
     }
 }

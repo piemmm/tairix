@@ -879,12 +879,9 @@ impl Cpu {
     /// block after its last.
     const fn advance_itstate(&mut self) {
         let itstate = self.itstate();
-        if itstate.trailing_zeros() >= 3 {
-            if itstate != 0 {
-                self.put_itstate(0);
-            }
-        } else {
-            self.put_itstate((itstate & 0xE0) | ((itstate << 1) & 0x1F));
+        let next = t32::advanced(itstate);
+        if next != itstate {
+            self.put_itstate(next);
         }
     }
 

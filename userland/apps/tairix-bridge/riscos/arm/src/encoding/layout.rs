@@ -276,6 +276,11 @@ impl Layout {
         word & self.mask == self.bits
     }
 
+    /// Whether `word`'s should-be bits hold the values they should.
+    pub const fn canonical(&self, word: u32) -> bool {
+        word & self.should_mask == self.should_bits
+    }
+
     /// The fields of `word`.
     pub fn extract(&self, word: u32) -> Fields {
         let mut values = [0; FIELDS];

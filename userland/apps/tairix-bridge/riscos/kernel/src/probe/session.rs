@@ -697,27 +697,30 @@ impl Os<'_> {
         memory
     }
 
-    /// The line at `address`, in ARM or Thumb, if it can be read.
-    fn line_at(&mut self, address: u32, thumb: bool) -> Option<Line> {
+    /// The line at `address`, in ARM or Thumb, as the processor executes it,
+    /// if it can be read: a Thumb line at IT state `itstate`, which moves on
+    /// to the next line's.
+    fn line_at(&mut self, address: u32, thumb: bool, itstate: &mut u8) -> Option<Line> {
         let mut text = Text(Vec::new());
-        let isa = self.world.processor.cpu().profile().isa;
+        let profile = self.world.processor.cpu().profile();
         let (length, encoding, listing): (u8, u32, Listing) = if thumb {
-            let (first, second) = self.thumb_halves(address)?;
+            let halves = self.thumb_halves(address)?;
             let names = &mut LookNames(self);
-            let (wide, listing) =
-                tairix_riscos_arm::t32::wide_listing(first, second, address, isa, names);
-            if wide {
-                (4, (u32::from(first) << 16) | u32::from(second), listing)
+            let (length, listing, after) =
+                tairix_riscos_arm::t32::processor_line(halves, address, (profile, *itstate), names);
+            *itstate = after;
+            let (first, second) = halves;
+            let encoding = if length == 4 {
+                (u32::from(first) << 16) | u32::from(second)
             } else {
-                (2, u32::from(first), listing)
-            }
+                u32::from(first)
+            };
+            (length, encoding, listing)
         } else {
             let word = self.peek_word(address)?;
-            (
-                4,
-                word,
-                tairix_riscos_arm::a32::listing(word, address, isa, &mut LookNames(self)),
-            )
+            let names = &mut LookNames(self);
+            let listing = tairix_riscos_arm::a32::processor_listing(word, address, profile, names);
+            (4, word, listing)
         };
         listing.write(&mut text, &|kind, out| out.put(kind.name().as_bytes()));
         Some(Line {
@@ -730,7 +733,9 @@ impl Os<'_> {
 
     /// The listing around `code`: up to `before` lines ending there and
     /// `after` from it; how many lie before it, and the lines. Lines before
-    /// an unreadable one are dropped.
+    /// an unreadable one are dropped. Thumb lines are read at the IT state
+    /// the instructions before them leave, from the stopped context's own at
+    /// its PC.
     fn listing(&mut self, code: u32, thumb: bool, (before, after): (u8, u8)) -> (u8, Vec<Line>) {
         let unit: u32 = if thumb { 2 } else { 4 };
         let code = code & !(unit - 1);
@@ -744,21 +749,27 @@ impl Os<'_> {
         if lines.try_reserve_exact(wanted).is_err() {
             return (0, lines);
         }
+        let mut itstate = 0;
         let mut at = start;
         while at.wrapping_sub(start) < code.wrapping_sub(start) {
-            if let Some(line) = self.line_at(at, thumb) {
+            if let Some(line) = self.line_at(at, thumb, &mut itstate) {
                 at = at.wrapping_add(u32::from(line.length));
                 lines.push(line);
             } else {
                 lines.clear();
+                itstate = 0;
                 at = at.wrapping_add(unit);
             }
         }
         let found = u8::try_from(lines.len()).unwrap_or(before).min(before);
         lines.truncate(usize::from(found));
+        let cpu = self.world.processor.cpu();
+        if cpu.pc() == code {
+            itstate = psr::itstate(cpu.cpsr());
+        }
         let mut at = code;
         while lines.len() < usize::from(found) + usize::from(after) {
-            let Some(line) = self.line_at(at, thumb) else {
+            let Some(line) = self.line_at(at, thumb, &mut itstate) else {
                 break;
             };
             at = at.wrapping_add(u32::from(line.length));

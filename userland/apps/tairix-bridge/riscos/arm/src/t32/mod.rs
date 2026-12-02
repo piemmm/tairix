@@ -13,10 +13,13 @@ mod table;
 use crate::cond::Condition;
 use crate::encoding::layout::Field;
 use crate::instruction::listing::{
-    Listing, Need, Phrase, Remark, Spelt, SwiNames, CORE_GAP, MOST_REMARKS,
+    Listing, Phrase, Remark, Spelt, SwiNames, CORE_GAP, MOST_REMARKS,
 };
-use crate::instruction::{columned, two_registers, CallOp, EncodeError, Instruction, Narrow, Op};
+use crate::instruction::{
+    columned, need_of, two_registers, CallOp, EncodeError, Instruction, Narrow, Op, Set,
+};
 use crate::isa::{Feature, Isa};
+use crate::profile::{Profile, Unpredictable};
 use crate::word::low16;
 
 use form::Shape;
@@ -81,6 +84,44 @@ pub struct Decoded {
     /// stands: its should-be bits, its registers, or its place in an `IT`
     /// block. What depends on the mode or the data is judged as it executes.
     pub unpredictable: bool,
+}
+
+/// What the instruction whose first halfword is `first`, followed by
+/// `second`, executes as on `profile` at `position`, or the condition under
+/// which it takes the undefined instruction exception, as
+/// [`crate::a32::executed`] judges it.
+///
+/// # Errors
+///
+/// The condition under which it takes the exception.
+pub fn executed(
+    first: u16,
+    second: u16,
+    profile: &Profile,
+    position: Position,
+) -> Result<Decoded, Condition> {
+    let decoded = decode(first, second, profile.isa, position).ok_or(position.condition())?;
+    let refused = decoded.unpredictable && profile.unpredictable == Unpredictable::Undefined;
+    if refused || !decoded.instruction.op.served(profile.isa) {
+        return Err(decoded.instruction.cond);
+    }
+    Ok(decoded)
+}
+
+/// The IT state the instruction after one executed at `itstate` stands at.
+#[must_use]
+pub const fn advanced(itstate: u8) -> u8 {
+    if itstate.trailing_zeros() >= 3 {
+        0
+    } else {
+        (itstate & 0xE0) | ((itstate << 1) & 0x1F)
+    }
+}
+
+/// The IT state an `IT` of `firstcond` and `mask` begins its block at.
+#[must_use]
+pub const fn begun(firstcond: Condition, mask: u8) -> u8 {
+    (firstcond.bits().to_le_bytes()[0] << 4) | (mask & 15)
 }
 
 /// The instruction whose first halfword is `first`, followed by `second`,
@@ -230,7 +271,7 @@ fn decode_row(row: &'static Row, word: u32, position: Position) -> Option<Detail
     Some(Detail {
         instruction: Instruction { cond, op },
         row,
-        canonical: word & row.layout.should_mask == row.layout.should_bits && twice_agrees,
+        canonical: row.layout.canonical(word) && twice_agrees,
     })
 }
 
@@ -249,21 +290,11 @@ const ARMV5T: Isa = Isa::of(&[
 /// what it does by itself, a SWI named by `names`.
 #[must_use]
 pub fn thumb_listing(halfword: u16, address: u32, names: &mut dyn SwiNames) -> Listing {
-    let offset = u32::from(halfword & 0x7FF);
-    let mut text = Spelt::new();
-    let mut remarks = [None; MOST_REMARKS];
-    let written = match halfword >> 11 {
-        0b1_1110 => {
-            let high = ((offset << 21).cast_signed() >> 9).cast_unsigned();
-            let target = address.wrapping_add(4).wrapping_add(high);
-            columned(&mut text, "ADR", format_args!("R14,&{target:08X}"))
-        }
-        0b1_1111 => columned(&mut text, "BL", format_args!("R14,#&{:03X}", offset << 1)),
-        0b1_1101 if halfword & 1 == 0 => {
-            remarks[0] = Some(Remark::Needs(Need::V5));
-            columned(&mut text, "BLX", format_args!("R14,#&{:03X}", offset << 1))
-        }
-        0b1_1101 => return Listing::Phrase(Phrase::Undefined),
+    // A half alone does what its pair does where the other half adds nothing
+    // to the offset.
+    let (pair, prefix) = match halfword >> 11 {
+        0b1_1110 => ((halfword, 0xF800), true),
+        0b1_1111 | 0b1_1101 => ((0xF000, halfword), false),
         _ => {
             return match decode_detail(halfword, 0, ARMV5T, Position::Outside) {
                 Some(detail) if !detail.canonical || armv5t_unpredictable(&detail) => {
@@ -277,6 +308,27 @@ pub fn thumb_listing(halfword: u16, address: u32, names: &mut dyn SwiNames) -> L
             };
         }
     };
+    let Some(Detail {
+        instruction:
+            Instruction {
+                op: Op::Branch { op, offset },
+                ..
+            },
+        row,
+        ..
+    }) = decode_detail(pair.0, pair.1, ARMV5T, Position::Outside)
+    else {
+        return Listing::Phrase(Phrase::Undefined);
+    };
+    let mut text = Spelt::new();
+    let written = if prefix {
+        let target = address.wrapping_add(4).wrapping_add_signed(offset);
+        columned(&mut text, "ADR", format_args!("R14,&{target:08X}"))
+    } else {
+        columned(&mut text, op.name(), format_args!("R14,#&{offset:03X}"))
+    };
+    let mut remarks = [None; MOST_REMARKS];
+    remarks[0] = need_of(row.since).map(Remark::Needs);
     match written {
         Ok(()) => Listing::Instruction {
             text,
@@ -287,46 +339,35 @@ pub fn thumb_listing(halfword: u16, address: u32, names: &mut dyn SwiNames) -> L
     }
 }
 
-/// The line the Thumb-2 instruction whose halfwords begin `first` and
-/// `second` is listed as at `address`, in Debugger 2.08's spelling, decoded
-/// as a core with `isa` reads it, a SWI named by `names`; and whether it
-/// takes both halfwords. An encoding the core does not define is listed as
-/// undefined, as long as its first halfword says.
+/// The line the Thumb instruction whose halfwords begin `first` and
+/// `second` is listed as at `address`, read as `profile`'s processor executes
+/// it at IT state `itstate` ([`executed`]), a SWI named by `names`: the bytes
+/// it takes, the line, and the IT state the instruction after it stands at.
 #[must_use]
-pub fn wide_listing(
-    first: u16,
-    second: u16,
+pub fn processor_line(
+    (first, second): (u16, u16),
     address: u32,
-    isa: Isa,
+    (profile, itstate): (&Profile, u8),
     names: &mut dyn SwiNames,
-) -> (bool, Listing) {
-    let wide = is_wide(first);
-    if wide {
-        let word = (u32::from(first) << 16) | u32::from(second);
-        let shared = simdfp_word(word, isa)
-            .or_else(|| (isa.has(Feature::V6T2) && is_coprocessor(word)).then_some(word));
-        if let Some(shared) = shared {
-            return (
-                true,
-                crate::a32::listing_in(shared, crate::instruction::Set::T32, address, isa, names),
-            );
-        }
-    }
-    match decode_detail(first, second, isa, Position::Outside) {
-        Some(detail) => {
-            let text = if wide {
-                detail
-                    .instruction
-                    .text(crate::instruction::Set::T32, address)
-            } else {
-                detail.instruction.narrow_text(address, detail.row.thumb1)
+) -> (u8, Listing, u8) {
+    match executed(first, second, profile, Position::of(itstate)) {
+        Ok(decoded) => {
+            let after = match decoded.instruction.op {
+                Op::IfThen { firstcond, mask } => begun(firstcond, mask),
+                _ => advanced(itstate),
             };
-            (
-                wide,
-                text.listing(detail.row.since, detail.canonical, names),
-            )
+            let listing = decoded.instruction.text(Set::T32, address).executed(
+                profile.isa,
+                !decoded.unpredictable,
+                names,
+            );
+            (if decoded.wide { 4 } else { 2 }, listing, after)
         }
-        None => (wide, Listing::Phrase(Phrase::Undefined)),
+        Err(_) => (
+            if is_wide(first) { 4 } else { 2 },
+            Listing::Phrase(Phrase::Undefined),
+            advanced(itstate),
+        ),
     }
 }
 

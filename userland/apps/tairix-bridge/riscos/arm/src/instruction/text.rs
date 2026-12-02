@@ -6,14 +6,13 @@
 use core::fmt::{self, Display, Formatter, Write};
 
 use super::listing::{
-    Listing, Need, Phrase, Register, Remark, Spelt, SwiNames, SwiNumbers, Warning, CORE_GAP,
-    MOST_REMARKS, SIMDFP_GAP,
+    Listing, Need, Phrase, Reading, Register, Remark, Spelt, SwiNames, SwiNumbers, Warning,
+    CORE_GAP, LISTED, MOST_REMARKS, SIMDFP_GAP,
 };
 use super::op::{
     ArithmeticOp, BarrierOp, BitfieldOp, BlockMode, BlockOp, BranchOp, CallOp, CoIndex,
-    CoRegisterOp, CoRegistersOp, DataOp, ExclusiveOp, FpaOperand, FpaRegisterOp, HintOp, Index,
-    Instruction, LongOp, MoveOp, MultiplyOp, Offset, Op, Operand, SaturateOp, Shift, Source,
-    SwapOp,
+    CoRegisterOp, DataOp, ExclusiveOp, FpaOperand, FpaRegisterOp, HintOp, Index, Instruction,
+    LongOp, MoveOp, MultiplyOp, Offset, Op, Operand, SaturateOp, Shift, Source, SwapOp,
 };
 use super::Set;
 
@@ -34,6 +33,8 @@ pub struct Text {
     /// A 16-bit Thumb instruction's ARMv5T format, where it is spelt as
     /// Thumb was before unified syntax.
     pub(super) narrow: Option<Narrow>,
+    /// Whose reading of the instruction the text gives.
+    pub(super) reading: Reading,
 }
 
 /// An ARMv5T Thumb format, as the T32 table names its 16-bit rows', whose
@@ -53,10 +54,6 @@ pub(crate) enum Narrow {
     Alu,
     /// An add, compare or move that may name a high register: `ADD Rd,Rm`.
     High,
-    /// An address from the PC: `ADR Rd,&address`.
-    Adr,
-    /// An address from R13: `ADD Rd,R13,#n`.
-    AddSp,
     /// A block transfer writing back: `LDMIA Rn!,{list}`.
     Multiple,
     /// `PUSH` and `POP`.
@@ -425,6 +422,8 @@ pub(super) struct Remarks {
     pub(super) constant: Option<Remark>,
     pub(super) need: Option<Need>,
     pub(super) warning: Option<Warning>,
+    /// The instruction spelt in the text's place, which its warnings are of.
+    pub(super) spelt: Option<Instruction>,
 }
 
 impl Remarks {
@@ -445,7 +444,7 @@ impl Remarks {
 
 /// What a row of `since` needs, as Debugger 2.08 says it: nothing for what
 /// ARMv4T and the FPA have, and nothing for what it judges per form.
-const fn need_of(since: Feature) -> Option<Need> {
+pub(crate) const fn need_of(since: Feature) -> Option<Need> {
     match since {
         Feature::V5 => Some(Need::V5),
         Feature::V5TE => Some(Need::V5te),
@@ -457,7 +456,6 @@ const fn need_of(since: Feature) -> Option<Need> {
         Feature::Virtualization => Some(Need::V7ve),
         Feature::V8 | Feature::Crc32 | Feature::FpV8 => Some(Need::V8),
         Feature::Pan => Some(Need::V8_1),
-        Feature::Crypto => Some(Need::Crypto),
         _ => None,
     }
 }
@@ -465,38 +463,75 @@ const fn need_of(since: Feature) -> Option<Need> {
 impl Text {
     /// The line Debugger 2.08 lists the instruction as: decoded by a row of
     /// `since`, its should-be bits as they should be where `canonical`, a
-    /// SWI named by `names`.
+    /// SWI named by `names`. A core instruction whose should-be bits are not
+    /// is undefined.
     #[must_use]
-    pub fn listing(&self, since: Feature, canonical: bool, names: &mut dyn SwiNames) -> Listing {
+    pub(crate) fn listing(
+        &self,
+        since: Feature,
+        canonical: bool,
+        names: &mut dyn SwiNames,
+    ) -> Listing {
+        let text = Self {
+            reading: Reading::Debugger,
+            ..*self
+        };
+        text.line(need_of(since), canonical, names)
+    }
+
+    /// The line the instruction is listed as read as a processor with `isa`
+    /// executes it, a SWI named by `names`: spelt whatever its should-be
+    /// bits hold, warned of where the architecture leaves its effect
+    /// unpredictable unless `defined`, and what it needs unsaid, as the
+    /// processor has it.
+    #[must_use]
+    pub(crate) fn executed(&self, isa: Isa, defined: bool, names: &mut dyn SwiNames) -> Listing {
+        let text = Self {
+            reading: Reading::Processor(isa),
+            ..*self
+        };
+        text.line(None, defined, names)
+    }
+
+    /// The line read as the text's reading reads it, needing `need`.
+    fn line(&self, need: Option<Need>, canonical: bool, names: &mut dyn SwiNames) -> Listing {
         let op = self.instruction.op;
-        // Debugger 2.08 calls a core instruction whose should-be bits are
-        // not undefined.
-        let core = !matches!(op, Op::SimdFp(_));
-        if matches!(
+        let processor = matches!(self.reading, Reading::Processor(_));
+        // Debugger 2.08 calls a permanently undefined encoding undefined, and
+        // a core instruction whose should-be bits are not.
+        let undefined = matches!(
             op,
             Op::Call {
                 op: CallOp::Udf,
                 ..
             }
-        ) || (core && !canonical)
-        {
+        ) || (!canonical && !matches!(op, Op::SimdFp(_)));
+        if undefined && !processor {
             return Listing::Phrase(Phrase::Undefined);
         }
         let mut text = Spelt::new();
         let mut remarks = Remarks {
-            need: need_of(since),
+            need,
             ..Remarks::default()
         };
         if let Err(fmt::Error) = self.spell(&mut text, names, &mut remarks) {
             return Listing::Phrase(Phrase::Undefined);
         }
-        if let (Op::SimdFp(op), None) = (self.instruction.op, remarks.need) {
-            remarks.need = Some(simdfp::need(&op));
-        }
+        let spelt = remarks.spelt.unwrap_or(self.instruction);
         if self.set == Set::A32 {
-            remarks.warning = warning::warning(&self.instruction, self.address);
+            remarks.warning = warning::warning(&spelt, self.address).or(remarks.warning);
+        }
+        if processor {
+            remarks.need = None;
+            if remarks.warning.is_none() && !canonical {
+                remarks.warning = Some(Warning::Unpredictable);
+            }
+        } else {
+            if let (Op::SimdFp(op), None) = (spelt.op, remarks.need) {
+                remarks.need = Some(simdfp::need(&op));
+            }
             // A warning stands in for what an integer instruction needs.
-            if remarks.warning.is_some() && !matches!(self.instruction.op, Op::SimdFp(_)) {
+            if remarks.warning.is_some() && !matches!(spelt.op, Op::SimdFp(_)) {
                 remarks.need = None;
             }
         }
@@ -511,24 +546,31 @@ impl Text {
         }
     }
 
-    /// Writes an FPA form its syntax has no spelling for as the generic
-    /// coprocessor operation its word is, as the RISC OS Debugger shows it.
+    /// Writes an FPA form its syntax cannot spell as the coprocessor
+    /// operation its word is on the reading's core, as Debugger 2.08 lists
+    /// it, read as the text's reading reads that operation; none where the
+    /// word is no such operation.
     fn generic(
         &self,
         c: &str,
         written: (&mut Buffer, &mut Buffer),
         names: &mut dyn SwiNames,
         remarks: &mut Remarks,
-    ) -> fmt::Result {
-        let generic = a32::encode(&self.instruction)
-            .ok()
-            .and_then(|word| a32::decode(word, Isa::ALL.without(Feature::Fpa)));
-        match generic {
-            Some(generic) => generic
-                .text(self.set, self.address)
-                .form(generic.op, c, written, names, remarks),
-            None => Err(fmt::Error),
+    ) -> Option<fmt::Result> {
+        let isa = match self.reading {
+            Reading::Debugger => LISTED,
+            Reading::Processor(isa) => isa,
+        };
+        let (since, generic) = a32::generic(a32::encode(&self.instruction).ok()?, isa)?;
+        if self.reading == Reading::Debugger {
+            remarks.need = need_of(since);
         }
+        remarks.spelt = Some(generic);
+        let text = Self {
+            instruction: generic,
+            ..*self
+        };
+        Some(text.form(generic.op, c, written, names, remarks))
     }
 
     /// The PC as the instruction reads it.
@@ -548,10 +590,15 @@ impl Text {
     }
 }
 
+/// The instruction's own text, as a processor executes it.
 impl Display for Text {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let mut text = Spelt::new();
-        match self.spell(&mut text, &mut SwiNumbers, &mut Remarks::default()) {
+        let executed = Self {
+            reading: Reading::Processor(Isa::ALL),
+            ..*self
+        };
+        match executed.spell(&mut text, &mut SwiNumbers, &mut Remarks::default()) {
             Ok(()) => f.write_str(text.as_str()),
             Err(fmt::Error) => f.write_str("(unrepresentable)"),
         }
@@ -614,13 +661,23 @@ impl Text {
             | Op::CoprocessorTransfer { cp, .. } => Some(cp),
             _ => None,
         };
+        let debugger = self.reading == Reading::Debugger;
         // Debugger 2.08 leaves coprocessor 0's conditional space undefined.
-        if self.set == Set::A32 && coprocessor == Some(0) && self.instruction.cond != Condition::Nv
+        if debugger
+            && self.set == Set::A32
+            && coprocessor == Some(0)
+            && self.instruction.cond != Condition::Nv
         {
             return Err(fmt::Error);
         }
         if !fpa_spelt(&op) {
-            return self.generic(c, (m, operands), names, remarks);
+            if let Some(spelt) = self.generic(c, (m, operands), names, remarks) {
+                return spelt;
+            }
+            if debugger {
+                return Err(fmt::Error);
+            }
+            remarks.warning = Some(Warning::Unpredictable);
         }
         match op {
             Op::SimdFp(op) => simdfp::write(&op, c, self.literal_pc(), m, operands)?,
@@ -670,7 +727,10 @@ impl Text {
                 // Rd should be nought, or R15 for a 26-bit flags write:
                 // Debugger 2.08 calls any other undefined.
                 if self.set == Set::A32 && rd.number() != 0 && rd != Reg::PC {
-                    return Err(fmt::Error);
+                    if debugger {
+                        return Err(fmt::Error);
+                    }
+                    remarks.warning = Some(Warning::Unpredictable);
                 }
                 m.push(op.name())?;
                 m.push(c)?;
@@ -701,7 +761,7 @@ impl Text {
                 ra,
             } => {
                 // SMMLS has no accumulator-less form for R15 to stand for.
-                if op == MultiplyOp::Smmls && ra == Some(Reg::PC) {
+                if debugger && op == MultiplyOp::Smmls && ra == Some(Reg::PC) {
                     return Err(fmt::Error);
                 }
                 m.push(op.name())?;
@@ -923,7 +983,8 @@ impl Text {
                     CallOp::Bkpt if narrow => write!(operands, "&{value:02X}")?,
                     CallOp::Bkpt | CallOp::Hvc => write!(operands, "&{value:04X}")?,
                     CallOp::Smc => write!(operands, "{value}")?,
-                    // Never in a Debugger 2.08 listing, which calls it undefined.
+                    // Only in a processor's listing: Debugger 2.08 calls it
+                    // undefined.
                     CallOp::Udf => write!(operands, "#{}", Immediate(value))?,
                 }
             }
@@ -1013,7 +1074,7 @@ impl Text {
                 // offset from the PC's register, it calls undefined. T32's
                 // second register is any.
                 let pc_offset = matches!(offset, Offset::Register { rm, .. } if rm == Reg::PC);
-                if self.set == Set::A32 && (rt.number() & 1 != 0 || pc_offset) {
+                if debugger && self.set == Set::A32 && (rt.number() & 1 != 0 || pc_offset) {
                     return Err(fmt::Error);
                 }
                 let (base, suffix) = transfer_parts(op.name());
@@ -1231,10 +1292,6 @@ impl Text {
                 m.push(op.name())?;
                 m.push(c)?;
                 write!(operands, "CP{cp},{opc1},{rt},{rt2},C{crm}")?;
-                remarks.need = Some(match op {
-                    CoRegistersOp::Mcrr | CoRegistersOp::Mrrc => Need::V5te,
-                    CoRegistersOp::Mcrr2 | CoRegistersOp::Mrrc2 => Need::V6,
-                });
             }
             Op::FpaDyadic {
                 op,
@@ -1416,32 +1473,6 @@ impl Text {
                 m.push(name)?;
                 write!(operands, "{rd},{rm}")?;
             }
-            (
-                Narrow::Adr,
-                Op::Data {
-                    rd,
-                    operand: Operand::Literal(value),
-                    ..
-                },
-            ) => {
-                m.push("ADR")?;
-                let reached = self.literal_pc().wrapping_add(u32::from(value));
-                write!(operands, "{rd},&{reached:08X}")?;
-            }
-            (
-                Narrow::AddSp,
-                Op::Data {
-                    op,
-                    rd,
-                    rn,
-                    operand: Operand::Literal(value),
-                    ..
-                },
-            ) => {
-                m.push(op.name())?;
-                write!(operands, "{rd},{rn},#{}", Immediate(u32::from(value)))?;
-                remarks.constant = constant(u32::from(value), MOST_TOLD);
-            }
             (Narrow::Multiple, Op::Block { op, rn, list, .. }) => {
                 m.push(op.name())?;
                 m.push(block_suffix(BlockMode::IncrementAfter))?;
@@ -1540,31 +1571,32 @@ pub(crate) const fn fpa_spelt(op: &Op) -> bool {
     }
 }
 
-/// The line Debugger 2.08 lists a `VMRS` or `VMSR` of a special register
-/// neither unit has as, if `word` is one.
-pub(crate) fn unknown_system(word: u32) -> Option<Listing> {
-    if word & 0x0FE0_0FFF != 0x0EE0_0A10 || word >> 28 == 0xF {
-        return None;
-    }
-    let cond = Condition::field(word >> 28).suffix();
-    let register = (word >> 16) & 15;
-    let rt = Reg::field(word >> 12);
+/// The line Debugger 2.08 lists a `VMRS` (`read`) or `VMSR` under `cond`
+/// of special register `register`, which no unit has or may write, to or
+/// from `rt` as.
+pub(crate) fn unknown_system(
+    cond: Condition,
+    read: bool,
+    register: u8,
+    rt: Reg,
+) -> Option<Listing> {
     let mut mnemonic = Buffer::new();
     let mut text = Spelt::new();
-    if word & (1 << 20) == 0 {
-        write!(mnemonic, "VMSR{cond}").ok()?;
-        columned(
-            &mut text,
-            mnemonic.as_str(),
-            format_args!("c{register},{rt}"),
-        )
-        .ok()?;
-    } else {
-        write!(mnemonic, "VMRS{cond}").ok()?;
+    let suffix = cond.suffix();
+    if read {
+        write!(mnemonic, "VMRS{suffix}").ok()?;
         columned(
             &mut text,
             mnemonic.as_str(),
             format_args!("{rt},c{register}"),
+        )
+        .ok()?;
+    } else {
+        write!(mnemonic, "VMSR{suffix}").ok()?;
+        columned(
+            &mut text,
+            mnemonic.as_str(),
+            format_args!("c{register},{rt}"),
         )
         .ok()?;
     }

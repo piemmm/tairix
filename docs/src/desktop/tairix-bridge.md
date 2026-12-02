@@ -31,7 +31,9 @@ clear.
 - `t32` holds Thumb's 16-bit encodings from ARMv4T and Thumb-2's 32-bit
   encodings from ARMv6T2, through the same additions. Its encodings cut
   across one another, a register field holding the PC naming another
-  instruction, so its rows may overlap and the first match decides.
+  instruction, so its rows may overlap and the first match decides. A core
+  with Thumb but not Thumb-2 runs `BL` and `BLX` as two halves; the pairs it
+  has, both `J` bits set, are rows of their own from ARMv4T and ARMv5T.
 
 `a32` also holds the FPA's encodings on coprocessors 1 and 2 (see *The
 FPA*), ahead of the generic coprocessor forms, and every VFP, Advanced SIMD
@@ -79,7 +81,15 @@ From the tables:
 - `a32::unpredictable(&instruction, isa)` says whether the architecture leaves
   an A32 encoding's effect UNPREDICTABLE, and `t32::Decoded::unpredictable`
   the same of a T32 one where it stands in an `IT` block;
-- the interpreter dispatches on the decoded `Instruction`.
+- `a32::executed(word, profile)` and `t32::executed(first, second, profile,
+  position)` give what a profile's processor executes, or the condition
+  under which it takes the undefined instruction exception: where the
+  profile lacks the instruction, no unit serves it, or the profile takes an
+  UNPREDICTABLE encoding as undefined;
+- `a32::listing` and `t32::thumb_listing` list an instruction as Debugger
+  2.08 reads it, and `a32::processor_listing` and `t32::processor_line` as
+  `executed` decides (see *The debugger*);
+- the interpreter dispatches on the `Instruction` `executed` gives.
 
 A word whose should-be bits are not their required values still decodes, as
 an UNPREDICTABLE one; the encoder writes them canonically.
@@ -3046,35 +3056,46 @@ it takes the probe off and the session goes on from any stop.
   the caller's address and R0 to R3.
 - **A look** is answered from the session as it stands, reading memory
   without telling the watches and naming SWIs without running guest code:
-  up to 16 lines before the code address and 48 from it, Thumb-2's 32-bit
-  encodings in the disassembler's spelling, Thumb's lines before found by the
-  earliest start that decodes on to the code address; up to 2048 bytes of
-  memory, 64 stack words, the stopped context's trace, and the FPA's and
-  VFP's registers. The lines decode as the stopped context's processor does,
-  where Debugger 2.08 reads every word as ARMv5 and later cores do: a 26-bit
-  context's condition `1111` is never (`MOVNV`), an instruction its profile
-  lacks is undefined, and the Cryptographic Extension's instructions, which
-  Debugger 2.08 never lists, are listed with their own remark.
+  up to 16 lines before the code address and 48 from it, Thumb's lines before
+  found by the earliest start that decodes on to the code address; up to 2048
+  bytes of memory, 64 stack words, the stopped context's trace, and the FPA's
+  and VFP's registers. The lines are what the stopped context's processor
+  executes, in Debugger 2.08's spelling: a word it has no instruction for —
+  one its profile lacks, an encoding no unit serves, an UNPREDICTABLE one on
+  the 32-bit profile — is undefined, and any other is spelt whatever its
+  should-be bits hold, `UDF` included, warned of where the architecture
+  leaves its effect unpredictable. A 26-bit context's condition `1111` is
+  never (`MOVNV`), no line says what its instruction needs, and Thumb lines
+  take the IT state the lines before them leave, the stopped context's own
+  from its PC. What the encoding does not decide — an FPA context not yet
+  started, a CP15 access from User mode — is not shown.
 - **The protocol.** The requests travel as `Command::Debug`, a few bytes each
   in order with the credited input; the reports as `Event::Debug`, a look's
   lists encoded and every field bounded as it is decoded. The worker keeps at
   most `DEBUG_MOST` (64) requests unapplied and tells how many it has taken
-  as it takes them, so the front end never sends past that room. The front
+  as it takes them, so the front end never sends past that room, the last of
+  which it keeps for a detach: closing the window always takes the probe
+  off. The front
   end mirrors the probe's set so it never sends what the probe would refuse —
   a break while one is out or the session stopped, a go while it runs —
   believes a stop only while attached and running, an answer only to the
   look out and no larger, every line printable, and drops what was said of a
   probe taken off until each detach sent is told, however many overlap.
-- **The window** is the machine library's debugger frame and window
-  (`lib/machines`), as PCEmulator's are: the controls, the status, the
-  listing with its current line and breakpoint marks, memory labelled with
-  where it was read, the registers — the core's, then the FPA's or VFP's
-  status and registers — with what changed marked, the stack, the
-  breakpoints, scrolled with the wheel, and the trace. *Add Breakpoint…* is
-  the library's dialog, over the kinds above; addresses are typed in hex,
-  `&` allowed, or once the session has stopped as register names. What the
-  window refuses, and what the front end would not send, is undone and said
-  in the status line until the next key or press.
+- **The window** is the machine library's debugger and window
+  (`lib/machines`), as PCEmulator's are, over what is a session's alone: the
+  controls, the status, the listing with its current line and breakpoint
+  marks, memory labelled with where it was read, the registers — the
+  core's, then the FPA's or VFP's status and registers — with what changed
+  since the stop before marked, however many looks the stop is given, the
+  stack, the breakpoints, scrolled with the wheel, and the trace. Turns of
+  the wheel made while a look is out add up; memory moves whenever, the
+  listing only while the session is stopped. *Add Breakpoint…* is the
+  library's dialog, over the kinds above, Enter in a field adding; addresses
+  are typed in hex, `&` allowed, or once the session has stopped as register
+  names. What the window refuses, and what the front end would not send — a
+  look it is too busy to take among them, which reads again from what is
+  shown — is undone and said in the status line until the next key or
+  press.
 
 ## Support modules
 
@@ -3582,10 +3603,14 @@ font; the settings writer commits the settings.
   notices watched on the window loop. The worker's sound is played into it as
   it comes, what its ring has no room for waiting in a backlog of half a
   second played first; each notice offers that backlog again and tells the
-  worker how the speaker stands. While the worker's sound is silent and the
-  worker was last told the stream holds nothing, its notices go unwatched, so
-  an idle session wakes neither process. A session the service gives no
-  stream, or whose stream fails, plays silently and says so in its window.
+  worker how the speaker stands. Until the worker's sound comes, and while it
+  is silent and the worker was last told the stream holds nothing, its
+  notices go unwatched, so an idle session wakes neither process. Every
+  stream a session lets go is closed on the file worker, and one the session
+  is gone before it opens is closed there too; *Quit* closes none, since the
+  service retires a program's streams as it ends. A session the service
+  gives no stream, or whose stream fails, plays silently and says so in its
+  window.
 
 ## The reference harness
 

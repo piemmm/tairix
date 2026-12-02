@@ -1222,17 +1222,24 @@ stop, its breakpoints, and the controls that stop it and send it on.
   code and memory panes go where an address typed in their fields says —
   `segment:offset`, an offset alone, a physical address, or register names
   such as `DS:SI` — and scroll with the wheel, a turn short of a line carried
-  to the next. A register name, or an offset alone, names an address once the
-  machine has stopped; before, `segment:offset` and a physical address say
-  where memory is first read. What the window refuses, and what the machine
-  would not take — a breakpoint past the 32, a step from a stop it has left —
-  is undone and said in the status line until the next key or press. Memory
-  is labelled with where it was read, not where the next look reads. Each
-  look the window asks for is answered before the next is asked, the latest
-  view winning, and each change repaints only the panes it reaches, once a
-  turn. The frame, the window it is hosted in and the *Add Breakpoint*
-  dialog are the machine library's (`lib/machines`), which TAIRiX Bridge's
-  debugger is built on too.
+  to the next and turns made while a look is out adding up. Memory may be
+  moved whenever, read from there at the next stop; the listing only while
+  the machine is stopped, as each stop shows where it stopped. A register
+  name, or an offset alone, names an address once the machine has stopped;
+  before, `segment:offset` and a physical address say where memory is first
+  read. A listing line, and a breakpoint toggled on it, lie in the segment
+  the listing was read in, not one typed since. What the window refuses, and
+  what the machine would not take — a breakpoint past the 32, a step from a
+  stop it has left, a look while it is busy — is undone and said in the
+  status line until the next key or press. Memory is labelled with where it
+  was read, not where the next look reads. Each look the window asks for is
+  answered before the next is asked, the latest view winning, and each
+  change repaints only the panes it reaches, each once, once a turn.
+  Closing the window always takes the probe off: a detach the machine's full
+  input queue has no room for is held back until it has. The window, the
+  *Add Breakpoint* dialog — Enter in a field adds — and all of this
+  behaviour are the machine library's (`lib/machines`), which TAIRiX
+  Bridge's debugger is built on too.
 
 ## Conformance against the hardware
 

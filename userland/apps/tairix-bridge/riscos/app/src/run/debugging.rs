@@ -4,43 +4,46 @@
 //! sends nothing the probe would refuse, and what the worker reports is
 //! shown.
 
-use alloc::format;
 use alloc::string::String;
 
 use tairix_abi::window_ipc::WindowEvent;
 use tairix_geometry::Scale;
+use tairix_machines::debugger::{self, Ask};
 use tairix_machines::window::{DebugEvent, DebugWindow as Hosted};
-use tairix_riscos_app::debugger::{self, Ask, Debugger};
-use tairix_riscos_kernel::probe::session::Request;
+use tairix_riscos_app::debugger::{Riscos, SHAPE};
+use tairix_riscos_kernel::probe::session::{Go, Request};
 use tairix_riscos_session::protocol::Said;
 use tairix_theme::Theme;
-use tairix_window::{app, Desktop};
+use tairix_window::Desktop;
 
-use crate::front::{Client, APP_NAME};
+use crate::front::Client;
 use crate::session::SessionHost;
 
 /// The window's first size and the least it may be made, in logical
 /// pixels.
 const SIZES: ((u32, u32), (u32, u32)) = ((1000, 720), (640, 440));
-/// The most characters a dialog field holds.
-const MOST_TYPED: usize = 16;
 
 /// A session's debugger window.
-pub type DebugWindow = Hosted<Debugger>;
+pub type DebugWindow = Hosted<Riscos, 3>;
 
-/// The debugger window of the session titled `title`, its probe put on
+/// The debugger window of the session named `name`, its probe put on
 /// through `host`.
 ///
 /// # Errors
 ///
 /// Why it could not be opened, as the user is told.
 pub fn open(
-    (client, endpoint, desktop): (&mut Client, u64, &Desktop),
-    title: &str,
+    (client, endpoint, desktop, looks): (&mut Client, u64, &Desktop, (Scale, &Theme)),
+    name: &str,
     host: &mut SessionHost,
 ) -> Result<DebugWindow, String> {
-    let title = format!("{title} \u{2014} {}", debugger::TITLE);
-    let win = DebugWindow::open(client, (endpoint, desktop), &title, SIZES, Debugger::new)?;
+    let win = DebugWindow::open(
+        client,
+        (endpoint, desktop, looks),
+        name,
+        SIZES,
+        (Riscos::default(), SHAPE),
+    )?;
     if !host.debug(Request::Attach) {
         win.close(client);
         return Err(String::from("its debugger could not be attached"));
@@ -49,38 +52,31 @@ pub fn open(
 }
 
 /// A report the worker made, noted to be shown: what the window asks next.
-pub fn heard(win: &mut DebugWindow, said: &Said<'_>, looks: (Scale, &Theme)) -> Option<Ask> {
-    let (debugger, damage) = win.view_mut();
+pub fn heard(win: &mut DebugWindow, said: &Said<'_>) -> Option<Ask<Riscos>> {
     match *said {
-        Said::Stopped { reason, registers } => debugger.stopped(reason, registers, looks, damage),
-        Said::Seen(ref answer) => debugger.seen(answer, looks, damage),
+        Said::Stopped { reason, registers } => win.stopped(reason, registers),
+        Said::Seen(ref answer) => win.seen(answer),
         Said::Detached | Said::Taken(_) => None,
     }
 }
 
-/// `ask` handed to `host`, or the dialog opened where it asks for it.
-pub fn relay(
-    win: &mut DebugWindow,
-    ask: Ask,
-    host: &mut SessionHost,
-    client: &mut Client,
-    looks: (Scale, &Theme),
-) {
-    match ask {
-        Ask::Request(request) => {
-            if !host.debug(request) {
-                let (debugger, damage) = win.view_mut();
-                debugger.refused(request, looks, damage);
-            }
-        }
-        Ask::AddBreakpoint => {
-            if let Err(why) = win.open_adding(client, looks, MOST_TYPED) {
-                app::report(
-                    APP_NAME,
-                    format_args!("the breakpoint dialog could not open ({why})"),
-                );
-            }
-        }
+/// `ask` handed to `host`, or, where it would not send it or the session no
+/// longer runs, undone in the window and why said.
+pub fn relay(win: &mut DebugWindow, ask: Ask<Riscos>, host: Option<&mut SessionHost>) {
+    let request = match ask {
+        Ask::Break => Request::Break,
+        Ask::Go(go) => Request::Go(match go {
+            debugger::Go::Continue => Go::Continue,
+            debugger::Go::Step => Go::Step,
+            debugger::Go::StepOver => Go::Over,
+            debugger::Go::StepOut => Go::Out,
+        }),
+        Ask::Add(set) => Request::Add(set),
+        Ask::Remove(set) => Request::Remove(set),
+        Ask::Look(look) => Request::Look(look),
+    };
+    if !host.is_some_and(|host| host.debug(request)) {
+        win.refused(ask);
     }
 }
 
@@ -93,33 +89,18 @@ pub fn event(
     looks: (Scale, &Theme),
     host: Option<&mut SessionHost>,
 ) -> bool {
-    let ask = match win.event(client, event, looks) {
-        DebugEvent::Nothing => return false,
-        DebugEvent::Closed => return true,
-        DebugEvent::Ask(ask) => Some(ask),
-        DebugEvent::Adding(kind, at, detail) => {
-            let registers = win.view().registers();
-            match debugger::breakpoint(kind, &at, &detail, registers.as_ref()) {
-                Ok(set) => {
-                    win.close_adding(client);
-                    let (debugger, damage) = win.view_mut();
-                    debugger.add(set, looks, damage)
-                }
-                Err(why) => {
-                    win.refuse_adding(client, looks, why);
-                    None
-                }
-            }
+    match win.event(client, event, looks) {
+        DebugEvent::Nothing => false,
+        DebugEvent::Closed => true,
+        DebugEvent::Ask(ask) => {
+            relay(win, ask, host);
+            false
         }
-    };
-    if let (Some(ask), Some(host)) = (ask, host) {
-        relay(win, ask, host, client, looks);
     }
-    false
 }
 
 /// The windows closed, the probe taken off through `host` where the session
-/// still runs.
+/// still runs: a detach is never refused while the probe is on.
 pub fn close(win: DebugWindow, client: &mut Client, host: Option<&mut SessionHost>) {
     win.close(client);
     if let Some(host) = host {

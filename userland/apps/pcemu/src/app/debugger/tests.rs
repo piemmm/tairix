@@ -1,10 +1,11 @@
 use super::*;
 use crate::cpu::Regs;
-use crate::debug::Activity;
+use crate::debug::{Activity, Coprocessor};
 use crate::link::debug::Listing;
-use tairix_geometry::{Point, Scale};
-use tairix_input::{Key, Modifiers, NamedKey, PointerButton};
-use tairix_raster::Pixel;
+use tairix_geometry::{Region, Scale};
+use tairix_input::{InputEvent, Key, Modifiers, NamedKey};
+use tairix_machines::debugger::{Ask, Go, Reply, MEMORY_ROW_BYTES};
+use tairix_theme::Theme;
 
 const SIZE: (u32, u32) = (1100, 800);
 
@@ -13,15 +14,11 @@ fn theme() -> Theme {
     Theme::light()
 }
 
-/// Whether `pixel` is the colour of channels `rgb`.
-fn is(pixel: Option<Pixel>, rgb: (u8, u8, u8)) -> bool {
-    pixel.is_some_and(|p| (p.r, p.g, p.b) == rgb)
-}
-
 fn registers(cs: u16, ip: u16) -> Registers {
     let mut regs = Regs::default();
     regs.set_sreg(Seg::Cs, cs);
     regs.set_sreg(Seg::Ds, 0x0040);
+    regs.set_sreg(Seg::Ss, 0x0030);
     regs.ip = ip;
     Registers {
         regs,
@@ -32,35 +29,33 @@ fn registers(cs: u16, ip: u16) -> Registers {
     }
 }
 
-fn press(debugger: &mut Debugger, at: Point, looks: (Scale, &Theme)) -> Option<Ask> {
-    let mut damage = Region::new();
-    debugger.on_input(&InputEvent::PointerMoved { to: at }, 0, looks, &mut damage);
-    let pressed = InputEvent::PointerPressed {
-        button: PointerButton::Primary,
-    };
-    let ask = debugger.on_input(&pressed, 0, looks, &mut damage);
-    let released = InputEvent::PointerReleased {
-        button: PointerButton::Primary,
-    };
-    ask.or_else(|| debugger.on_input(&released, 0, looks, &mut damage))
+fn debugger(fitted: bool, looks: (Scale, &Theme)) -> Debugger {
+    Debugger::new(Pc::default(), shape(fitted), SIZE, looks)
 }
 
-fn key(debugger: &mut Debugger, key: Key, shift: bool, looks: (Scale, &Theme)) -> Option<Ask> {
-    let modifiers = Modifiers {
-        shift,
-        ..Modifiers::default()
+/// What function key `number`, Shift held where `shift`, asks.
+fn function(
+    debugger: &mut Debugger,
+    number: u8,
+    shift: bool,
+    looks: (Scale, &Theme),
+) -> Option<Ask<Pc>> {
+    let event = InputEvent::KeyPressed {
+        key: Key::Named(NamedKey::Function { number }),
+        modifiers: Modifiers {
+            shift,
+            ..Modifiers::default()
+        },
     };
-    let event = InputEvent::KeyPressed { key, modifiers };
-    debugger.on_input(&event, 0, looks, &mut Region::new())
+    match debugger.on_input(&event, 0, looks, &mut Region::new()) {
+        Some(Reply::Ask(ask)) => Some(ask),
+        _ => None,
+    }
 }
 
-fn function(number: u8) -> Key {
-    Key::Named(NamedKey::Function { number })
-}
-
-/// The stopped window's look answered with lines at each of `ips`, the
-/// first `before` of them ahead of the code address.
-fn answer(debugger: &mut Debugger, ips: &[u16], before: u8, looks: (Scale, &Theme)) -> Option<Ask> {
+/// The look out answered with lines at each of `ips`, the first `before`
+/// of them ahead of the code address.
+fn answer(debugger: &mut Debugger, ips: &[u16], before: u8) -> Option<Ask<Pc>> {
     let lines: Vec<crate::debug::disasm::Line> = ips
         .iter()
         .map(|&ip| crate::debug::disasm::Line {
@@ -74,336 +69,135 @@ fn answer(debugger: &mut Debugger, ips: &[u16], before: u8, looks: (Scale, &Them
         number: 0,
         listing: Listing::new(before, after, &encoded),
         memory: &[0; 32],
-        stack: &[0; 4],
+        stack: &[0x34, 0x12, 0x78, 0x56],
     };
-    debugger.seen(&seen, looks, &mut Region::new())
+    debugger.seen(&seen, &mut Region::new())
+}
+
+fn look(ask: Option<Ask<Pc>>) -> Look {
+    match ask {
+        Some(Ask::Look(look)) => look,
+        other => panic!("not a look: {other:?}"),
+    }
 }
 
 #[test]
-fn a_stop_asks_for_what_the_panes_show_and_a_second_waits_for_the_first() {
+fn a_stop_asks_for_its_code_from_cs_ip_and_memory_first_from_ds_0000() {
     let theme = theme();
     let looks = (Scale::ONE, &theme);
-    let mut debugger = Debugger::new(false, SIZE);
-    assert!(debugger.running());
-    let Some(Ask::Look(look)) = debugger.stopped(
-        Reason::Break,
-        registers(0xF000, 0xE05B),
-        looks,
-        &mut Region::new(),
-    ) else {
-        panic!("no look asked");
-    };
-    assert_eq!(look.code, (0xF000, 0xE05B));
-    assert_eq!(look.memory, (0x0040, 0), "DS:0000 first");
+    let mut debugger = debugger(false, looks);
+    let stopped = debugger.stopped(Reason::Break, registers(0xF000, 0xE05B), &mut Region::new());
+    let asked = look(stopped);
+    assert_eq!(asked.code, (0xF000, 0xE05B));
+    assert_eq!(asked.memory, (0x0040, 0));
     assert!(
-        look.lines.0 > 0 && look.lines.1 > look.lines.0,
+        asked.lines.0 > 0 && asked.lines.1 > asked.lines.0,
         "most lines after"
     );
-    assert!(look.bytes > 0 && look.bytes % MEMORY_ROW_BYTES == 0 && look.stack > 0);
+    assert!(asked.bytes > 0 && asked.bytes.is_multiple_of(MEMORY_ROW_BYTES) && asked.stack > 0);
+    assert_eq!(answer(&mut debugger, &[0xE05B], 0), None);
     assert_eq!(
-        debugger.stopped(
-            Reason::Stepped,
-            registers(0xF000, 0xE05C),
-            looks,
-            &mut Region::new()
-        ),
-        None,
-        "asked again once the first is answered"
+        debugger.machine().stack_at,
+        (0x0030, 0),
+        "the stack read from SS:SP"
     );
-    let Some(Ask::Look(again)) = answer(&mut debugger, &[0xE05B], 0, looks) else {
-        panic!("the wanted look was not asked");
-    };
-    assert_eq!(again.code, (0xF000, 0xE05C));
-    assert_eq!(answer(&mut debugger, &[0xE05C], 0, looks), None);
+    assert_eq!(debugger.machine().stack, [0x34, 0x12, 0x78, 0x56]);
 }
 
 #[test]
-fn the_controls_send_the_machine_on_only_from_a_stop() {
-    let theme = theme();
-    let looks = (Scale::ONE, &theme);
-    let mut debugger = Debugger::new(false, SIZE);
+fn a_line_lies_in_the_segment_its_listing_was_read_in() {
+    let line = Shown {
+        ip: 0x0101,
+        bytes: alloc::vec![0x90],
+        text: String::from("NOP"),
+    };
+    assert_eq!(Pc::line_at(&line, (0x1000, 0x0100)), (0x1000, 0x0101));
     assert_eq!(
-        key(&mut debugger, function(10), false, looks),
-        None,
-        "running"
+        Pc::code_entry((0x1000, 0x0101)),
+        Entry {
+            breakpoint: Breakpoint::Code(0x1_0101),
+            at: String::from("1000:0101"),
+        }
     );
     assert_eq!(
-        key(&mut debugger, function(5), false, looks),
-        Some(Ask::Break)
-    );
-    debugger.stopped(Reason::Break, registers(0, 0), looks, &mut Region::new());
-    assert_eq!(
-        key(&mut debugger, function(11), true, looks),
-        Some(Ask::Go(Go::StepOut))
-    );
-    assert!(debugger.running(), "sent on");
-    debugger.stopped(Reason::Stepped, registers(0, 1), looks, &mut Region::new());
-    let layout = debugger.layout(looks);
-    let centre = |rect: Rect| Point::new(rect.left() + 4, rect.top() + 4);
-    assert_eq!(
-        press(&mut debugger, centre(layout.buttons[1]), looks),
-        None,
-        "Break is off"
-    );
-    assert_eq!(
-        press(&mut debugger, centre(layout.buttons[3]), looks),
-        Some(Ask::Go(Go::StepOver))
-    );
-    assert_eq!(
-        press(&mut debugger, centre(layout.buttons[5]), looks),
-        Some(Ask::AddBreakpoint)
+        Pc::code_row(&line, (0x1000, 0x0100)),
+        shown::code_row(0x1000, 0x0101, &[0x90], "NOP")
     );
 }
 
 #[test]
-fn a_press_in_the_gutter_toggles_a_breakpoint_on_its_line() {
-    let theme = theme();
-    let looks = (Scale::ONE, &theme);
-    let mut debugger = Debugger::new(false, SIZE);
-    debugger.stopped(
-        Reason::Break,
-        registers(0xF000, 0xE05B),
-        looks,
-        &mut Region::new(),
-    );
-    answer(&mut debugger, &[0xE05A, 0xE05B, 0xE05C], 1, looks);
-    let layout = debugger.layout(looks);
-    let second = layout.row(layout.code, 1);
-    let gutter = Point::new(second.left() + 1, second.top() + 1);
-    let breakpoint = Breakpoint::Code(0xF_E05B);
-    assert_eq!(
-        press(&mut debugger, gutter, looks),
-        Some(Ask::Add(breakpoint))
-    );
-    let entry = debugger.entries()[0].clone();
-    assert_eq!(entry.at, "F000:E05B");
-    assert_eq!(
-        press(&mut debugger, gutter, looks),
-        Some(Ask::Remove(entry))
-    );
-    assert!(debugger.entries().is_empty());
-    assert_eq!(
-        key(&mut debugger, function(9), false, looks),
-        Some(Ask::Add(breakpoint))
-    );
+fn memory_steps_wrap_within_its_segment() {
+    assert_eq!(Pc::step((0xB800, 0xFFF0), 32), (0xB800, 0x0010));
+    assert_eq!(Pc::step((0xB800, 0x0010), -32), (0xB800, 0xFFF0));
+    assert_eq!(Pc::step((0xB800, 0x8000), i32::MAX), (0xB800, 0x7FFF));
 }
 
 #[test]
-fn the_wheel_moves_the_listing_and_memory_by_lines() {
-    let theme = theme();
-    let looks = (Scale::ONE, &theme);
-    let mut debugger = Debugger::new(false, SIZE);
-    debugger.stopped(
-        Reason::Break,
-        registers(0x1000, 0x0100),
-        looks,
-        &mut Region::new(),
-    );
-    answer(
-        &mut debugger,
-        &[0xFE, 0xFF, 0x100, 0x101, 0x102, 0x103, 0x104],
-        2,
-        looks,
-    );
-    let layout = debugger.layout(looks);
-    let mut damage = Region::new();
-    let over = |rect: Rect| InputEvent::PointerMoved {
-        to: Point::new(rect.left() + 40, rect.top() + 40),
-    };
-    let detent = tairix_abi::driver::input::SCROLL_UNITS_PER_DETENT;
-    debugger.on_input(&over(layout.code), 0, looks, &mut damage);
-    let down = InputEvent::PointerScrolled { dx: 0, dy: detent };
-    let Some(Ask::Look(look)) = debugger.on_input(&down, 0, looks, &mut damage) else {
-        panic!("no look");
-    };
-    assert_eq!(look.code, (0x1000, 0x103), "three lines on");
-    answer(&mut debugger, &[0x101, 0x102, 0x103, 0x104], 2, looks);
-    debugger.on_input(&over(layout.memory), 0, looks, &mut damage);
-    let up = InputEvent::PointerScrolled { dx: 0, dy: -detent };
-    let Some(Ask::Look(look)) = debugger.on_input(&up, 0, looks, &mut damage) else {
-        panic!("no look");
-    };
+fn an_address_named_in_part_is_read_in_the_segment_shown() {
+    let at = registers(0x1000, 0x0100);
+    assert_eq!(Pc::parse("b800:20", Some(&at), None), Ok((0xB800, 0x0020)));
     assert_eq!(
-        look.memory,
-        (0x0040, 0u16.wrapping_sub(3 * MEMORY_ROW_BYTES))
+        Pc::parse("20", Some(&at), Some((0x2000, 0))),
+        Ok((0x2000, 0x0020))
     );
-}
-
-#[test]
-fn an_address_typed_is_where_its_pane_reads_from() {
-    let theme = theme();
-    let looks = (Scale::ONE, &theme);
-    let mut debugger = Debugger::new(false, SIZE);
-    debugger.stopped(
-        Reason::Break,
-        registers(0x1000, 0x0100),
-        looks,
-        &mut Region::new(),
+    assert_eq!(
+        Pc::parse("IP", Some(&at), Some((0x1000, 0))),
+        Ok((0x1000, 0x0100))
     );
-    answer(&mut debugger, &[0x100], 0, looks);
-    let layout = debugger.layout(looks);
-    let field = layout.fields[1];
-    press(
-        &mut debugger,
-        Point::new(field.left() + 2, field.top() + 2),
-        looks,
-    );
-    for ch in "b800:10".chars() {
-        key(&mut debugger, Key::Char(ch), false, looks);
-    }
-    let Some(Ask::Look(look)) = key(&mut debugger, Key::Named(NamedKey::Enter), false, looks)
-    else {
-        panic!("no look");
-    };
-    assert_eq!(look.memory, (0xB800, 0x0010));
-    press(
-        &mut debugger,
-        Point::new(field.left() + 2, field.top() + 2),
-        looks,
-    );
-    for ch in "nowhere".chars() {
-        key(&mut debugger, Key::Char(ch), false, looks);
-    }
-    let mut damage = Region::new();
-    let enter = InputEvent::KeyPressed {
-        key: Key::Named(NamedKey::Enter),
-        modifiers: Modifiers::default(),
-    };
-    assert_eq!(debugger.on_input(&enter, 0, looks, &mut damage), None);
-    assert!(damage.intersects(layout.status), "refused, and why said");
-}
-
-#[test]
-fn before_a_stop_an_address_naming_no_register_is_where_memory_is_first_read() {
-    let theme = theme();
-    let looks = (Scale::ONE, &theme);
-    let mut debugger = Debugger::new(false, SIZE);
-    let layout = debugger.layout(looks);
-    let field = layout.fields[1];
-    press(
-        &mut debugger,
-        Point::new(field.left() + 2, field.top() + 2),
-        looks,
-    );
-    for ch in "si".chars() {
-        key(&mut debugger, Key::Char(ch), false, looks);
-    }
-    let mut damage = Region::new();
-    let enter = InputEvent::KeyPressed {
-        key: Key::Named(NamedKey::Enter),
-        modifiers: Modifiers::default(),
-    };
-    assert_eq!(debugger.on_input(&enter, 0, looks, &mut damage), None);
+    assert_eq!(Pc::parse("B8000", None, None), Ok((0xB800, 0)));
     assert!(
-        damage.intersects(layout.status),
-        "a register is refused, and why said"
+        Pc::parse("SI", None, None).is_err(),
+        "a register needs a stop"
     );
-    key(&mut debugger, Key::Named(NamedKey::Backspace), false, looks);
-    key(&mut debugger, Key::Named(NamedKey::Backspace), false, looks);
-    for ch in "b800:20".chars() {
-        key(&mut debugger, Key::Char(ch), false, looks);
-    }
-    assert_eq!(
-        key(&mut debugger, Key::Named(NamedKey::Enter), false, looks),
-        None,
-        "nothing is read while it runs"
-    );
-    let Some(Ask::Look(look)) = debugger.stopped(
-        Reason::Break,
-        registers(0x1000, 0x0100),
-        looks,
-        &mut Region::new(),
-    ) else {
-        panic!("no look asked");
-    };
-    assert_eq!(look.memory, (0xB800, 0x0020), "not DS:0000");
+    assert!(Pc::parse("nowhere", Some(&at), None).is_err());
+    assert_eq!(Pc::spell((0xB800, 0x0020)), "B800:0020");
 }
 
 #[test]
-fn memory_is_labelled_with_where_it_was_read_not_where_it_is_wanted() {
-    let theme = theme();
-    let looks = (Scale::ONE, &theme);
-    let mut debugger = Debugger::new(false, SIZE);
-    debugger.stopped(
-        Reason::Break,
-        registers(0x1000, 0x0100),
-        looks,
-        &mut Region::new(),
-    );
-    let layout = debugger.layout(looks);
-    let mut damage = Region::new();
-    debugger.on_input(
-        &InputEvent::PointerMoved {
-            to: Point::new(layout.memory.left() + 40, layout.memory.top() + 40),
-        },
-        0,
-        looks,
-        &mut damage,
-    );
-    let down = InputEvent::PointerScrolled {
-        dx: 0,
-        dy: tairix_abi::driver::input::SCROLL_UNITS_PER_DETENT,
-    };
-    assert_eq!(
-        debugger.on_input(&down, 0, looks, &mut damage),
-        None,
-        "one look is out"
-    );
-    let Some(Ask::Look(next)) = answer(&mut debugger, &[0x100], 0, looks) else {
-        panic!("the wanted look was not asked");
-    };
-    assert_eq!(debugger.bytes_at, (0x0040, 0), "where the answer was read");
-    assert_eq!(next.memory, (0x0040, 3 * MEMORY_ROW_BYTES));
+fn a_physical_address_is_written_in_the_segment_a_watch_named() {
+    let entries = [Entry {
+        breakpoint: Breakpoint::Code(0x1_0100),
+        at: String::from("1000:0100"),
+    }];
+    assert_eq!(place(&entries, 0x1_0234), "1000:0234");
+    assert_eq!(place(&entries, 0x0_0234), "00234h", "below the segment");
+    assert_eq!(place(&[], 0xB_8000), "B8000h");
 }
 
 #[test]
-fn what_the_machine_refuses_is_undone_and_said() {
+fn what_the_machine_refuses_is_undone_and_said_its_entry_named_as_it_was() {
     let theme = theme();
     let looks = (Scale::ONE, &theme);
-    let mut debugger = Debugger::new(false, SIZE);
-    debugger.stopped(
-        Reason::Break,
-        registers(0xF000, 0xE05B),
-        looks,
-        &mut Region::new(),
-    );
-    answer(&mut debugger, &[0xE05A, 0xE05B, 0xE05C], 1, looks);
-    let layout = debugger.layout(looks);
-    let Some(add) = key(&mut debugger, function(9), false, looks) else {
-        panic!("nothing asked");
-    };
-    let mut damage = Region::new();
-    debugger.refused(add, looks, &mut damage);
+    let mut debugger = debugger(false, looks);
+    debugger.stopped(Reason::Break, registers(0xF000, 0xE05B), &mut Region::new());
+    answer(&mut debugger, &[0xE05A, 0xE05B, 0xE05C], 1);
+    let add = function(&mut debugger, 9, false, looks).expect("an add");
+    debugger.refused(add, &mut Region::new());
     assert!(debugger.entries().is_empty(), "the add undone");
-    assert!(damage.intersects(layout.status));
-    key(&mut debugger, function(9), false, looks);
-    let Some(remove) = key(&mut debugger, function(9), false, looks) else {
-        panic!("nothing asked");
-    };
+    function(&mut debugger, 9, false, looks);
+    let remove = function(&mut debugger, 9, false, looks).expect("a removal");
     assert!(debugger.entries().is_empty());
-    debugger.refused(remove, looks, &mut Region::new());
+    debugger.refused(remove, &mut Region::new());
     assert_eq!(debugger.entries().len(), 1, "the removal undone");
     assert_eq!(debugger.entries()[0].at, "F000:E05B", "named as it was");
-    let Some(go) = key(&mut debugger, function(10), false, looks) else {
-        panic!("nothing asked");
-    };
+    let go = function(&mut debugger, 10, false, looks).expect("a go");
     assert!(debugger.running());
-    debugger.refused(go, looks, &mut Region::new());
+    debugger.refused(go, &mut Region::new());
     assert!(!debugger.running(), "still stopped");
     assert_eq!(
-        key(&mut debugger, function(10), false, looks),
+        function(&mut debugger, 10, false, looks),
         Some(Ask::Go(Go::StepOver)),
         "and offered again"
     );
 }
 
 #[test]
-fn a_stop_s_state_paints_and_what_a_change_damages_is_painted_alone() {
+fn a_stop_with_an_8087_paints_its_registers() {
     let theme = theme();
     let looks = (Scale::ONE, &theme);
-    let mut debugger = Debugger::new(true, SIZE);
+    let mut debugger = debugger(true, looks);
     let mut stopped = registers(0x1000, 0x0100);
-    stopped.coprocessor = Some(crate::debug::Coprocessor {
+    stopped.coprocessor = Some(Coprocessor {
         control: 0x037F,
         status: 0,
         tags: 0xFFFF,
@@ -412,27 +206,18 @@ fn a_stop_s_state_paints_and_what_a_change_damages_is_painted_alone() {
         dp: 0,
         stack: [tairix_inline::ArrayString::from_str_truncating("Empty"); 8],
     });
-    debugger.stopped(Reason::Break, stopped, looks, &mut Region::new());
-    answer(&mut debugger, &[0x100, 0x101], 0, looks);
-    let mut surface = Surface::new(SIZE.0, SIZE.1).unwrap();
-    debugger.render(&mut surface, Rect::new(0, 0, SIZE.0, SIZE.1), looks);
-    let layout = debugger.layout(looks);
+    debugger.stopped(Reason::Break, stopped, &mut Region::new());
+    answer(&mut debugger, &[0x100, 0x101], 0);
+    let mut surface = Surface::new(SIZE.0, SIZE.1).expect("a surface");
+    let mut damage = Region::new();
+    damage.add(debugger.whole());
+    debugger.paint(&mut surface, &mut damage, looks);
     let plate = theme.palette().surface_raised;
-    let plate = (plate.r, plate.g, plate.b);
-    let corner = |surface: &Surface, rect: Rect| {
-        let (x, y) = (rect.right() - 1, rect.bottom() - 1);
-        surface.get(u32::try_from(x).unwrap(), u32::try_from(y).unwrap())
-    };
-    assert!(
-        is(corner(&surface, layout.lower[STACK]), plate),
-        "the stack's plate painted"
-    );
-    let mut blank = Surface::new(SIZE.0, SIZE.1).unwrap();
-    debugger.render(&mut blank, layout.lower[BREAKPOINTS], looks);
-    assert!(is(corner(&blank, layout.lower[BREAKPOINTS]), plate));
-    assert!(
-        !is(corner(&blank, layout.code), plate),
-        "the code pane left alone"
+    let painted = surface.get(SIZE.0 - 12, SIZE.1 - 12).expect("within");
+    assert_eq!(
+        (painted.r, painted.g, painted.b),
+        (plate.r, plate.g, plate.b),
+        "the lower panes' plates painted"
     );
 }
 
@@ -440,22 +225,12 @@ fn a_stop_s_state_paints_and_what_a_change_damages_is_painted_alone() {
 fn a_reset_lets_go_of_the_look_out_at_the_stop() {
     let theme = theme();
     let looks = (Scale::ONE, &theme);
-    let mut debugger = Debugger::new(false, SIZE);
-    let first = debugger.stopped(
-        Reason::Break,
-        registers(0xF000, 0xE05B),
-        looks,
-        &mut Region::new(),
-    );
+    let mut debugger = debugger(false, looks);
+    let first = debugger.stopped(Reason::Break, registers(0xF000, 0xE05B), &mut Region::new());
     assert!(matches!(first, Some(Ask::Look(_))));
     debugger.runs(&mut Region::new());
     assert!(debugger.running());
-    let again = debugger.stopped(
-        Reason::Break,
-        registers(0xFFFF, 0),
-        looks,
-        &mut Region::new(),
-    );
+    let again = debugger.stopped(Reason::Break, registers(0xFFFF, 0), &mut Region::new());
     assert!(
         matches!(again, Some(Ask::Look(_))),
         "asked at once: the first goes unanswered"

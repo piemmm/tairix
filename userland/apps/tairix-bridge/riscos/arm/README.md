@@ -13,9 +13,10 @@ Its notices are [the bridge's](../../README.md).
 
 Stability: `experimental`.
 
-- `a32`, `t32` — each instruction set's table, `decode`, `encode` and the
-  UNPREDICTABLE judgement; T32's take the instruction's place in an `IT`
-  block.
+- `a32`, `t32` — each instruction set's table, `decode`, `encode`, the
+  UNPREDICTABLE judgement and what a profile executes; T32's take the
+  instruction's place in an `IT` block. Each lists an instruction as
+  Debugger 2.08 reads it and as a profile's processor executes it.
 - `instruction` — the vocabulary both decode to, and `Instruction::text`.
 - `isa`, `profile` — the features an encoding needs, and the profiles that
   fix every implementation-defined choice.

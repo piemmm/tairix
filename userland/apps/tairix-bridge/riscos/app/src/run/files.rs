@@ -13,7 +13,7 @@ use core::num::NonZeroUsize;
 use tairix_abi::origin::ProcId;
 use tairix_abi::zone::ZoneName;
 use tairix_abi::{Errno, LimitKind, RLIMIT_INFINITY, SPAWN_SELF};
-use tairix_audio::live::Playback;
+use tairix_audio::live::{Playback, PlaybackRefusal};
 use tairix_collections::shared::try_box;
 use tairix_riscos_app::begin;
 use tairix_riscos_app::kept::SessionId;
@@ -168,7 +168,7 @@ pub enum Done {
         /// Which.
         session: SessionId,
         /// The stream.
-        playback: Result<Playback, String>,
+        playback: Result<Playback, PlaybackRefusal>,
     },
     /// A stream closed.
     Closed,

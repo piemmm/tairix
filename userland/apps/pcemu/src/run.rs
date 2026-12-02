@@ -44,7 +44,7 @@ mod program {
 
     use tairix_abi::appdata_ipc::BlobMode;
     use tairix_abi::driver::audio::ChannelMap;
-    use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
+    use tairix_abi::waitset::WaitSetOp;
     use tairix_abi::window_ipc::{
         AlertOutcome, AlertSeverity, AlertSpec, AppMenu, AppMenuItem, AppMenuItemId, AppMenuLabel,
         AppMenuRow, AppMenuSymbol, ClipboardKind, CursorShape, DocumentName, KeyboardMode,
@@ -53,7 +53,7 @@ mod program {
     };
     use tairix_abi::{Errno, SPAWN_SELF};
     use tairix_appdata::open_blob;
-    use tairix_audio::live::{Playback, PlaybackRefusal, PlaybackRequest};
+    use tairix_audio::live::{Playback, PlaybackRequest};
     use tairix_browse::media::save_format;
     use tairix_browse::MediaType;
     use tairix_crt::screen::{fit, screenshot, thumbnail, Drawing, Picture, Screen};
@@ -61,6 +61,7 @@ mod program {
     use tairix_geometry::{Rect, Region, Scale};
     use tairix_input::InputEvent;
     use tairix_machines::assistant::{self as assistance, Assistant};
+    use tairix_machines::debugger::{self as machine_debugger, Ask};
     use tairix_machines::keeping::{Ended, Suspends};
     use tairix_machines::menu::{card_command, card_menu, CardCommand, Followed};
     use tairix_machines::record::Kept;
@@ -73,10 +74,9 @@ mod program {
         LibraryEvent, LibraryWindow, SheetEvent, SheetWindow,
     };
     use tairix_machines::{Found, Library, Record, Standing, Writes};
-    use tairix_pcemu::app::address::MOST_TYPED;
     use tairix_pcemu::app::assistant;
     use tairix_pcemu::app::bar::{MachineBar, Menu, MenuRequest, Shared as ShareShown};
-    use tairix_pcemu::app::debugger::{self as debugging, Ask, Debugger};
+    use tairix_pcemu::app::debugger::{self as debugging, Pc};
     use tairix_pcemu::app::disk::{self, Medium};
     use tairix_pcemu::app::input::{ctrl_alt_delete, Asks, Input, Over};
     use tairix_pcemu::app::library::{self, Machine, StoredDisk, STATE_BOUNDS};
@@ -89,6 +89,7 @@ mod program {
     use tairix_pcemu::cpu::jit::compiler::Compile;
     use tairix_pcemu::cpu::jit::dispatch::Execute;
     use tairix_pcemu::cpu::jit::native::Native;
+    use tairix_pcemu::debug::probe::Go;
     use tairix_pcemu::dos::setup::default_disk;
     use tairix_pcemu::folder::server::Server;
     use tairix_pcemu::folder::{
@@ -599,18 +600,7 @@ mod program {
             latency_frames: LATENCY_FRAMES,
             backlog_frames: SOUND_WAITING_FRAMES,
         };
-        Playback::open(&request).map_err(|refusal| match refusal {
-            PlaybackRefusal::Rate(err) => {
-                format!("Its sound rate was refused ({err}); it plays silently.")
-            }
-            PlaybackRefusal::Open(why) => format!("No sound: {why}. It plays silently."),
-            PlaybackRefusal::Shape => {
-                String::from("Its sound stream is not 16-bit stereo; it plays silently.")
-            }
-            PlaybackRefusal::Start(err) => {
-                format!("Its sound stream would not start ({err}); it plays silently.")
-            }
-        })
+        Playback::open(&request).map_err(|refusal| format!("It plays silently: {refusal}."))
     }
 
     /// One folder a running machine shares.
@@ -1535,58 +1525,39 @@ mod program {
     }
 
     /// A machine's debugger window.
-    type DebugWindow = Hosted<Debugger>;
+    type DebugWindow = Hosted<Pc, 2>;
 
     /// The debugger's report `heard`, noted in `win` to be shown: what the
     /// window asks next.
-    fn debugger_heard(
-        win: &mut DebugWindow,
-        heard: HostEvent<'_>,
-        looks: (Scale, &Theme),
-    ) -> Option<Ask> {
-        let (debugger, damage) = win.view_mut();
+    fn debugger_heard(win: &mut DebugWindow, heard: HostEvent<'_>) -> Option<Ask<Pc>> {
         match heard {
-            HostEvent::Stopped { reason, registers } => {
-                debugger.stopped(reason, registers, looks, damage)
-            }
-            HostEvent::Seen(seen) => debugger.seen(&seen, looks, damage),
+            HostEvent::Stopped { reason, registers } => win.stopped(reason, registers),
+            HostEvent::Seen(seen) => win.seen(&seen),
             _ => None,
         }
     }
 
-    /// Hand `ask` of the debugger in `win` to its machine's `host`, or open
-    /// the dialog that adds a breakpoint where it asks for that; what the
+    /// Hand `ask` of the debugger in `win` to its machine's `host`; what the
     /// host refuses is undone in the window and said there.
-    fn relay(
-        host: &mut Host<RtSessionChannel, LogSink>,
-        win: &mut DebugWindow,
-        ask: Ask,
-        client: &mut Client,
-        looks: (Scale, &Theme),
-    ) {
+    fn relay(host: &mut Host<RtSessionChannel, LogSink>, win: &mut DebugWindow, ask: Ask<Pc>) {
         let sent = match &ask {
             Ask::Break => host.debug_break(),
-            Ask::Go(go) => host.debug_go(*go),
-            Ask::Add(breakpoint) => host.add_breakpoint(*breakpoint),
+            Ask::Go(go) => host.debug_go(match go {
+                machine_debugger::Go::Continue => Go::Continue,
+                machine_debugger::Go::Step => Go::Step,
+                machine_debugger::Go::StepOver => Go::StepOver,
+                machine_debugger::Go::StepOut => Go::StepOut,
+            }),
+            Ask::Add(entry) => host.add_breakpoint(entry.breakpoint),
             Ask::Remove(entry) => host.remove_breakpoint(entry.breakpoint),
             Ask::Look(look) => host.look(*look).map(|_| ()),
-            Ask::AddBreakpoint => {
-                if let Err(why) = win.open_adding(client, looks, MOST_TYPED) {
-                    app::report(
-                        APP_NAME,
-                        format_args!("the breakpoint dialog could not be opened ({why})"),
-                    );
-                }
-                return;
-            }
         };
         if let Err(why) = sent {
             app::report(
                 APP_NAME,
                 format_args!("the debugger's request was refused ({why:?})"),
             );
-            let (debugger, damage) = win.view_mut();
-            debugger.refused(ask, looks, damage);
+            win.refused(ask);
         }
     }
 
@@ -3022,15 +2993,7 @@ mod program {
         /// Machine `n` playing on `playback`, the loop woken under `token` by
         /// its notices; one already gone silent closed, and said.
         fn sounding(&mut self, n: usize, mut playback: Playback, token: u64) {
-            let watched = tairix_rt::waitset_ctl(
-                self.set,
-                WaitSetOp::Add,
-                WaitSourceKind::Port,
-                playback.notify_port(),
-                token,
-            );
-            if watched < 0 {
-                let err = Errno::from_syscall(watched);
+            if let Err(err) = playback.watch(self.set, WaitSetOp::Add, token) {
                 app::report(
                     APP_NAME,
                     format_args!("the sound's wake was refused ({err}); it plays as frames arrive"),
@@ -3048,7 +3011,9 @@ mod program {
             }
         }
 
-        /// run it.
+        /// Machine `id`'s start `ticket` answered: its sound, disks and session
+        /// set going, or why not said; one its window no longer waits for lets
+        /// its stream go.
         fn started(&mut self, id: u32, ticket: u64, launched: Result<Launched, String>) {
             let current = self
                 .machine_index(id)
@@ -3232,7 +3197,7 @@ mod program {
             }
             if let Some(playback) = sound {
                 let [_, _, sounding] = machine_tokens(slot);
-                unwatch_sound(self.set, &playback, sounding);
+                let _ = playback.watch(self.set, WaitSetOp::Del, sounding);
                 close_off_loop(&self.store, playback);
             }
             let _ = self.disks.submit(DiskJob::Forget { id, medium: None });
@@ -3920,8 +3885,7 @@ mod program {
             } else if command == Command::Reset {
                 // The host has let go of the stop, and of any look at it.
                 if let Some(win) = self.machines[n].debugger.as_deref_mut() {
-                    let (debugger, damage) = win.view_mut();
-                    debugger.runs(damage);
+                    win.runs();
                 }
             }
         }
@@ -3949,13 +3913,13 @@ mod program {
                 .library
                 .machine(machine.id)
                 .is_some_and(|held| held.config.coprocessor);
-            let title = format!("{} \u{2014} {}", machine.name, debugging::TITLE);
+            let looks = (self.desktop.scale(), self.themes.active());
             let opened = DebugWindow::open(
                 &mut self.client,
-                (self.event_endpoint, &self.desktop),
-                &title,
+                (self.event_endpoint, &self.desktop, looks),
+                &machine.name,
                 (DEBUGGER_SIZE, DEBUGGER_LEAST),
-                |size| Debugger::new(fitted, size),
+                (Pc::default(), debugging::shape(fitted)),
             );
             let win = match opened {
                 Ok(win) => win,
@@ -3981,6 +3945,7 @@ mod program {
             };
             win.close(&mut self.client);
             if let Some(run) = machine.run.as_mut() {
+                // Refused only by a worker gone, whose probe went with it.
                 let _ = run.host.detach_debugger();
             }
         }
@@ -4015,24 +3980,11 @@ mod program {
                     self.close_debugger(n);
                     return;
                 }
-                DebugEvent::Ask(ask) => Some(ask),
-                DebugEvent::Adding(kind, at, detail) => {
-                    let registers = win.view().registers();
-                    match debugging::entry(kind, &at, &detail, registers.as_ref()) {
-                        Ok(entry) => {
-                            win.close_adding(client);
-                            let (debugger, damage) = win.view_mut();
-                            debugger.add(entry, looks, damage)
-                        }
-                        Err(why) => {
-                            win.refuse_adding(client, looks, why);
-                            None
-                        }
-                    }
-                }
+                DebugEvent::Ask(ask) => ask,
             };
-            if let (Some(ask), Some(run)) = (ask, machine.run.as_mut()) {
-                relay(&mut run.host, win, ask, client, looks);
+            match machine.run.as_mut() {
+                Some(run) => relay(&mut run.host, win, ask),
+                None => win.refused(ask),
             }
         }
 
@@ -4294,8 +4246,8 @@ mod program {
                     HostEvent::TextShown(shown) => machine.clipboard.copyable = shown,
                     heard @ (HostEvent::Stopped { .. } | HostEvent::Seen(_)) => {
                         if let Some(win) = machine.debugger.as_deref_mut() {
-                            if let Some(ask) = debugger_heard(win, heard, looks) {
-                                relay(&mut run.host, win, ask, client, looks);
+                            if let Some(ask) = debugger_heard(win, heard) {
+                                relay(&mut run.host, win, ask);
                             }
                         }
                     }
@@ -4386,13 +4338,13 @@ mod program {
             }
             self.follow_menus();
             let client = &mut self.client;
+            let looks = (self.desktop.scale(), self.themes.active());
             if let Some(win) = &mut self.shelf {
                 win.present(client)?;
             }
             if let Some(win) = &mut self.sheet {
-                win.present(client)?;
+                win.present(client, looks)?;
             }
-            let looks = (self.desktop.scale(), self.themes.active());
             let mut lost = Vec::new();
             for (n, machine) in self.machines.iter_mut().enumerate() {
                 if let Some(win) = machine.debugger.as_deref_mut() {
@@ -4629,8 +4581,14 @@ mod program {
             let drawing = drawing(&self.pool, &self.desktop);
             for machine in &mut self.machines {
                 machine.window.redraw((scale, theme), drawing);
-                if let Some(win) = machine.debugger.as_deref_mut() {
-                    win.relook();
+                let Some(win) = machine.debugger.as_deref_mut() else {
+                    continue;
+                };
+                if let Some(ask) = win.relook(&mut self.client, (scale, theme)) {
+                    match machine.run.as_mut() {
+                        Some(run) => relay(&mut run.host, win, ask),
+                        None => win.refused(ask),
+                    }
                 }
             }
         }
@@ -4802,7 +4760,7 @@ mod program {
     ) {
         if let Some(playback) = sound.take() {
             let [_, _, sounding] = machine_tokens(slot);
-            unwatch_sound(set, &playback, sounding);
+            let _ = playback.watch(set, WaitSetOp::Del, sounding);
             close_off_loop(store, playback);
         }
         notes.push((
@@ -4833,17 +4791,6 @@ mod program {
             return false;
         };
         change(&mut held).is_some() && library.replace(held).is_ok()
-    }
-
-    /// Take a stream's notifications off wait-set `set`.
-    fn unwatch_sound(set: u64, playback: &Playback, token: u64) {
-        let _ = tairix_rt::waitset_ctl(
-            set,
-            WaitSetOp::Del,
-            WaitSourceKind::Port,
-            playback.notify_port(),
-            token,
-        );
     }
 
     /// Bring up the desktop, the workers and the library window, and read the

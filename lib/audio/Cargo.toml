@@ -36,6 +36,9 @@ tairix-rng = { path = "../rng", version = "=0.0.0" }
 tairix-resref = { path = "../resref", version = "=0.0.0" }
 # The set-once cell holding the resolved conversion kernel for the process.
 tairix-sync = { path = "../sync", version = "=0.0.0" }
+# The bounded byte queue a stream's backlog waits in: committed when the
+# stream opens, and one contiguous run however it is fed.
+tairix-collections = { path = "../collections", version = "=0.0.0" }
 # The runtime the live transport issues its IPC, mailbox and region syscalls
 # through (feature `rt` only).
 tairix-rt = { path = "../rt", version = "=0.0.0", optional = true }

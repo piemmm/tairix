@@ -49,7 +49,8 @@ use tairix_window::{
 };
 
 use crate::files::Speaker;
-use crate::program::{unwatch_sound, Client, APP_NAME};
+use crate::program::{Client, APP_NAME};
+use tairix_audio::live::Playback;
 use tairix_openmicro::front::images::Images;
 
 /// The least a key is held, in the OS's keyboard scans, halves counted: two
@@ -339,8 +340,8 @@ pub struct MachineWindow {
     images: Option<Box<Images>>,
     /// Its sound stream.
     pub sound: Option<Speaker>,
-    /// A stream let go, for the file worker to close off the window loop.
-    closing: Option<Speaker>,
+    /// The streams let go, for the file worker to close off the window loop.
+    closing: Vec<Playback>,
     slots: Vec<u8>,
     expansion: Expansion,
     /// The canvas rows changed since the window's view was last presented.
@@ -476,7 +477,7 @@ impl MachineWindow {
             cartridge: None,
             images: None,
             sound: None,
-            closing: None,
+            closing: Vec::new(),
             slots: alloc::vec![0; CANVAS_WIDTH],
             expansion: Expansion::default(),
             view_rows: None,
@@ -620,7 +621,7 @@ impl MachineWindow {
     /// Its sound stream failed: let go, the machine silent, and said.
     pub fn sound_failed(&mut self, err: Errno) {
         if let Some(sound) = self.sound.take() {
-            self.close_later(sound);
+            self.closing.push(sound.release());
         }
         self.say(
             format!("The sound stream failed ({err}); the machine is silent."),
@@ -628,18 +629,9 @@ impl MachineWindow {
         );
     }
 
-    /// `speaker` kept for the file worker to close.
-    fn close_later(&mut self, speaker: Speaker) {
-        // A machine has one stream at a time; a second let go before the
-        // first is taken is closed here rather than lost.
-        if let Some(older) = self.closing.replace(speaker) {
-            older.close();
-        }
-    }
-
-    /// The stream it let go, for the file worker to close.
-    pub const fn take_closing(&mut self) -> Option<Speaker> {
-        self.closing.take()
+    /// The streams it let go, for the file worker to close.
+    pub fn take_closing(&mut self) -> Vec<Playback> {
+        core::mem::take(&mut self.closing)
     }
 
     /// `text` shown in the status strip, and recorded.
@@ -1415,12 +1407,11 @@ impl MachineWindow {
 
     /// The worker and the sound let go, the window kept: the files of every
     /// medium it held or was to put in answered, to be let go.
-    pub fn retire(&mut self, set: u64, sound_token: u64) -> Vec<FileWork> {
+    pub fn retire(&mut self) -> Vec<FileWork> {
         self.link = None;
         self.share = None;
         if let Some(sound) = self.sound.take() {
-            unwatch_sound(set, &sound, sound_token);
-            self.close_later(sound);
+            self.closing.push(sound.release());
         }
         let mut work = self.give_up_waiting();
         work.extend(self.asked.take().and_then(Pending::forgotten));

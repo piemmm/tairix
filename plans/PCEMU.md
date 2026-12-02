@@ -1046,7 +1046,9 @@ are silent the 80387 reference's lists of how it differs from them decide.
   one before. A reset sent lets go of the stop and any look at it; what the
   worker said before it took a reset or a detach the host sent is dropped
   until it says it took it, so a stop already on its way is never mistaken
-  for one of the machine after, and Go waits for a new stop.
+  for one of the machine after, and Go waits for a new stop. A detach the
+  queue has no room for is held back until it has, so closing the window
+  always takes the probe off.
 - **The window** (`app::debugger`) is a top-level window of the machine,
   opened from the machine's menu: Continue, Break, Step, Step Over, Step Out
   and *Add Breakpoint…*; the status; the listing with its current line and
@@ -1056,13 +1058,15 @@ are silent the 80387 reference's lists of how it differs from them decide.
   toggles a breakpoint on the line the listing is read at, F10 steps over,
   F11 steps and Shift+F11 steps out. Addresses are typed as
   `segment:offset`, an offset alone, a physical address or register names, a
-  register name or an offset alone only once the machine has stopped. Each
-  look waits for the one out to be answered, the latest winning; memory is
-  labelled with where it was read; each change repaints only the panes it
-  reaches, once a turn. A request the host refuses is undone in the window
-  and said in its status line. *Add Breakpoint…* is an owner-modal dialog of
-  the shared controls. The frame, the window that hosts it and the dialog
-  are `lib/machines`' (`debugger`, `window::DebugWindow`,
+  register name or an offset alone only once the machine has stopped; a
+  listing line lies in the segment its listing was read in. Each look waits
+  for the one out to be answered, the latest winning, turns of the wheel
+  made meanwhile adding up; memory is labelled with where it was read; each
+  change repaints only the panes it reaches, each once, once a turn. A
+  request the host refuses is undone in the window and said in its status
+  line. *Add Breakpoint…* is an owner-modal dialog of the shared controls.
+  All but what is a PC's alone (`app::debugger::Pc`, its `Machine`) is
+  `lib/machines`' (`debugger::Debugger`, `window::DebugWindow`,
   `debugger::adding`), shared with TAIRiX Bridge's debugger.
 
 ## 4. Acceleration (PC17, PC18)

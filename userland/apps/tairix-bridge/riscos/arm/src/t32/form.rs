@@ -105,6 +105,12 @@ pub(super) enum Branch {
     Imm24,
     /// `BLX`: `S:I1:I2:imm10H:imm10L:'00'`.
     Blx,
+    /// `BL` as a core without Thumb-2 pairs its halves: [`Self::Imm24`]
+    /// with both `J` bits set.
+    Imm22,
+    /// `BLX` as such a core pairs its halves: [`Self::Blx`] with both `J`
+    /// bits set.
+    Blx22,
 }
 
 impl Branch {
@@ -116,7 +122,18 @@ impl Branch {
             Self::Imm11 => (-(1 << 11), (1 << 11) - 2),
             Self::Cond20 => (-(1 << 20), (1 << 20) - 2),
             Self::Imm24 | Self::Blx => (-(1 << 24), (1 << 24) - 2),
+            Self::Imm22 | Self::Blx22 => (-(1 << 22), (1 << 22) - 2),
         }
+    }
+
+    /// Whether the shape's `J` bits are fixed, both set: a pair of halves'.
+    const fn paired(self) -> bool {
+        matches!(self, Self::Imm22 | Self::Blx22)
+    }
+
+    /// Whether the shape's offset is of words: a `BLX`'s.
+    const fn words(self) -> bool {
+        matches!(self, Self::Blx | Self::Blx22)
     }
 
     /// Whether the shape is a conditional branch's.
@@ -508,7 +525,11 @@ pub(super) fn build(
 
 fn branch_offset(branch: Branch, f: &Fields) -> i32 {
     let sign = f.get(Field::H);
-    let (j1, j2) = (f.get(Field::J1), f.get(Field::J2));
+    let (j1, j2) = if branch.paired() {
+        (1, 1)
+    } else {
+        (f.get(Field::J1), f.get(Field::J2))
+    };
     match branch {
         Branch::Cond8 => sign_extend(f.get(Field::Imm) << 1, 9),
         Branch::Imm11 => sign_extend(f.get(Field::Imm) << 1, 12),
@@ -520,8 +541,8 @@ fn branch_offset(branch: Branch, f: &Fields) -> i32 {
                 | (f.get(Field::Imm) << 1),
             21,
         ),
-        Branch::Imm24 | Branch::Blx => {
-            let low = if branch == Branch::Blx {
+        Branch::Imm24 | Branch::Blx | Branch::Imm22 | Branch::Blx22 => {
+            let low = if branch.words() {
                 f.get(Field::Imm) << 2
             } else {
                 f.get(Field::Imm) << 1
@@ -798,12 +819,14 @@ fn set_branch(f: &mut Fields, branch: Branch, offset: i32) {
             f.set(Field::Msb, (bits >> 12) & 0x3F);
             f.set(Field::Imm, (bits >> 1) & 0x7FF);
         }
-        Branch::Imm24 | Branch::Blx => {
+        Branch::Imm24 | Branch::Blx | Branch::Imm22 | Branch::Blx22 => {
             f.set(Field::H, sign);
-            f.set(Field::J1, relative((bits >> 23) & 1, sign));
-            f.set(Field::J2, relative((bits >> 22) & 1, sign));
+            if !branch.paired() {
+                f.set(Field::J1, relative((bits >> 23) & 1, sign));
+                f.set(Field::J2, relative((bits >> 22) & 1, sign));
+            }
             f.set(Field::Msb, (bits >> 12) & 0x3FF);
-            if branch == Branch::Blx {
+            if branch.words() {
                 f.set(Field::Imm, (bits >> 2) & 0x3FF);
             } else {
                 f.set(Field::Imm, (bits >> 1) & 0x7FF);

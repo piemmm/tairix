@@ -6,32 +6,35 @@
 //! less than the whole. The rest waits here and is offered again before the
 //! next block. Past its bound the oldest waiting frames are let go: a client
 //! that far ahead of its stream is one its pacing must steer back, and holding
-//! more would only lengthen its latency.
+//! more would only lengthen its latency. Its storage is committed when it is
+//! made, so holding sound never allocates.
 
-use alloc::collections::VecDeque;
+use tairix_collections::{ByteQueue, TryReserveError};
 
 /// Sound waiting for room in a stream's ring.
 #[derive(Debug)]
 pub struct Backlog {
-    waiting: VecDeque<u8>,
+    /// Whole frames only, its bound a whole number of them.
+    waiting: ByteQueue,
     frame: usize,
-    most: usize,
 }
 
 impl Backlog {
     /// A backlog of frames of `frame_bytes` bytes, at most `most_frames` of
     /// them waiting.
-    #[must_use]
-    pub fn new(frame_bytes: usize, most_frames: u32) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// [`TryReserveError`] where there is no memory for that many.
+    pub fn new(frame_bytes: usize, most_frames: u32) -> Result<Self, TryReserveError> {
         let frame = frame_bytes.max(1);
         let most = usize::try_from(most_frames)
             .unwrap_or(usize::MAX)
             .saturating_mul(frame);
-        Self {
-            waiting: VecDeque::new(),
+        Ok(Self {
+            waiting: ByteQueue::committed(most - most % frame)?,
             frame,
-            most,
-        }
+        })
     }
 
     /// The frames waiting: queued, as far as a client's pacing is concerned.
@@ -45,9 +48,10 @@ impl Backlog {
         self.waiting.clear();
     }
 
-    /// The whole frames of `samples` played after what waits: offered
-    /// straight to `append` where nothing waits, and what it does not take
-    /// kept. `append` answers the bytes the ring took.
+    /// The whole frames of `samples` played after what waits, which is
+    /// offered first: offered straight to `append` where nothing is left
+    /// waiting, and what it does not take kept. `append` answers the bytes
+    /// the ring took.
     ///
     /// # Errors
     ///
@@ -57,30 +61,24 @@ impl Backlog {
         samples: &[u8],
         mut append: impl FnMut(&[u8]) -> Result<usize, E>,
     ) -> Result<(), E> {
-        let whole = samples.len() - samples.len() % self.frame;
-        let mut rest = &samples[..whole];
+        let mut rest = &samples[..self.whole(samples.len())];
+        self.feed(&mut append)?;
         if self.waiting.is_empty() {
             let taken = self.whole(append(rest)?).min(rest.len());
             rest = &rest[taken..];
         }
         self.keep(rest);
-        self.feed(append)
+        Ok(())
     }
 
-    /// `rest` kept, the oldest let go past the bound; where there is no room
-    /// for it at all it is let go too, as a ring that far behind would be.
-    fn keep(&mut self, mut rest: &[u8]) {
-        if rest.len() >= self.most {
-            self.waiting.clear();
-            rest = &rest[rest.len() - self.most..];
-        } else {
-            let over = (self.waiting.len() + rest.len()).saturating_sub(self.most);
-            self.waiting
-                .drain(..self.whole_up(over).min(self.waiting.len()));
-        }
-        if self.waiting.try_reserve(rest.len()).is_ok() {
-            self.waiting.extend(rest);
-        }
+    /// `rest`, whole frames, kept behind what waits, the oldest let go to
+    /// make room; of a block larger than the bound only its last frames.
+    fn keep(&mut self, rest: &[u8]) {
+        let rest = &rest[rest.len().saturating_sub(self.waiting.bound())..];
+        let over = rest.len().saturating_sub(self.waiting.room());
+        self.waiting.consume(over);
+        // Within the room of committed storage, which a push never grows.
+        let _ = self.waiting.push_slice(rest);
     }
 
     /// What waits offered to `append`, as much as its ring takes.
@@ -93,12 +91,9 @@ impl Backlog {
         if self.waiting.is_empty() {
             return Ok(());
         }
-        // Whole, so no frame is split across the two halves of the queue.
-        let waiting = self.waiting.make_contiguous();
-        match append(waiting) {
+        match append(self.waiting.pending()) {
             Ok(taken) => {
-                let taken = (taken - taken % self.frame).min(waiting.len());
-                self.waiting.drain(..taken);
+                self.waiting.consume(self.whole(taken));
                 Ok(())
             }
             Err(error) => {
@@ -111,11 +106,6 @@ impl Backlog {
     /// `bytes` rounded down to whole frames.
     const fn whole(&self, bytes: usize) -> usize {
         bytes - bytes % self.frame
-    }
-
-    /// `bytes` rounded up to whole frames.
-    const fn whole_up(&self, bytes: usize) -> usize {
-        bytes.div_ceil(self.frame) * self.frame
     }
 }
 

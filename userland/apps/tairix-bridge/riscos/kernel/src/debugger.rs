@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::fmt::{self, Write};
 
 use tairix_riscos_arm::instruction::listing::{
-    Kind, Listing, Need, Phrase, Register, Sink, SwiNames, Warning, LISTED, MOST_REMARKS,
+    Kind, Listing, Need, Phrase, Register, Sink, SwiNames, Warning, MOST_REMARKS,
 };
 
 use crate::module::{Builtin, Resource, Swis, SWI_OUT_OF_RANGE};
@@ -112,7 +112,7 @@ fn swi(os: &mut Os<'_>, offset: u32, regs: &mut Regs) -> Result<(), Fail> {
     let [word, address, ..] = regs.r;
     let mut names = Names::new(os, workspace);
     let listing = match offset {
-        0 => tairix_riscos_arm::a32::listing(word, address, LISTED, &mut names),
+        0 => tairix_riscos_arm::a32::listing(word, address, &mut names),
         1 => tairix_riscos_arm::t32::thumb_listing((word & 0xFFFF) as u16, address, &mut names),
         _ => return Err(os.error_with(SWI_OUT_OF_RANGE, &[DEBUGGER.title.as_bytes()])),
     };
@@ -200,7 +200,6 @@ const fn token(kind: Kind) -> &'static str {
             Need::Asimd2Fp => "NeedsSIMD2FP",
             Need::AsimdHalf => "NeedsSIMDHalf",
             Need::VfpOrAsimd => "NeedsEither",
-            Need::Crypto => "NeedsCrypto",
         },
         Kind::Register(register) => match register {
             Register::Id => "CP15ID",

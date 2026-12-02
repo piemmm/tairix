@@ -15,7 +15,7 @@ use crate::a32;
 use crate::cond::Condition;
 use crate::instruction::Instruction;
 use crate::mmu::PAGE_BITS;
-use crate::profile::{Profile, Unpredictable};
+use crate::profile::Profile;
 use crate::t32::{self, Position};
 use crate::word::low16;
 
@@ -29,35 +29,21 @@ pub(super) enum Decoded {
 }
 
 impl Decoded {
-    /// What the A32 `word` does on `profile`: undefined where the profile
-    /// has no such instruction, and where the architecture leaves its
-    /// encoding UNPREDICTABLE and the profile takes those as undefined.
+    /// What the A32 `word` does on `profile` ([`a32::executed`]).
     pub(super) fn arm(word: u32, profile: &Profile) -> Self {
-        let undefined = Self::Undefined(Condition::field(word >> 28));
-        let Some(decoded) = a32::decode_detail(word, profile.isa) else {
-            return undefined;
-        };
-        let refused = profile.unpredictable == Unpredictable::Undefined
-            && (!decoded.canonical || a32::unpredictable(&decoded.instruction, profile.isa));
-        if refused {
-            undefined
-        } else {
-            Self::Execute(decoded.instruction)
+        match a32::executed(word, profile) {
+            Ok(decoded) => Self::Execute(decoded.instruction),
+            Err(cond) => Self::Undefined(cond),
         }
     }
 
-    /// What the T32 instruction `key` names does on `profile`, as
-    /// [`Decoded::arm`] judges it.
+    /// What the T32 instruction `key` names does on `profile`
+    /// ([`t32::executed`]).
     pub(super) fn thumb(key: Thumb, profile: &Profile) -> Self {
         let [first, second] = key.split();
-        match t32::decode(first, second, profile.isa, key.position) {
-            Some(decoded)
-                if !decoded.unpredictable || profile.unpredictable == Unpredictable::Execute =>
-            {
-                Self::Execute(decoded.instruction)
-            }
-            Some(decoded) => Self::Undefined(decoded.instruction.cond),
-            None => Self::Undefined(key.position.condition()),
+        match t32::executed(first, second, profile, key.position) {
+            Ok(decoded) => Self::Execute(decoded.instruction),
+            Err(cond) => Self::Undefined(cond),
         }
     }
 }

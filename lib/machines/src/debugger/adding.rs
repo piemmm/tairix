@@ -7,16 +7,16 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use tairix_controls::{
-    Button, ButtonContent, ControlRole, ControlState, Dialog, DialogAction, FieldAction,
-    FieldControl, FieldGroup, FieldGroupAction, FieldLayout, FieldRow, Keystroke, TextField,
+    Button, ButtonContent, ColumnAction, ControlRole, ControlState, Dialog, FieldAction,
+    FieldColumn, FieldControl, FieldGroup, FieldRow, FormAction, FormDialog, TextAction, TextField,
 };
-use tairix_geometry::{Point, Rect, Region, Scale};
-use tairix_input::{InputEvent, Key, NamedKey};
+use tairix_geometry::{Rect, Region, Scale};
+use tairix_input::InputEvent;
 use tairix_raster::Surface;
 use tairix_theme::Theme;
 
 /// The dialog's title.
-pub const TITLE: &str = "Add Breakpoint";
+pub(crate) const TITLE: &str = "Add Breakpoint";
 
 const WIDTH: u32 = 460;
 
@@ -49,15 +49,10 @@ pub enum Asked<K> {
 /// The dialog's state.
 #[derive(Debug)]
 pub struct Adding<K: Kind> {
-    dialog: Dialog,
-    group: FieldGroup,
+    form: FormDialog,
     kind: K,
     /// The most a field holds.
     most: usize,
-    pointer: Point,
-    /// The press under way began on an open choice list, so none of it is
-    /// the actions'.
-    list_press: bool,
 }
 
 impl<K: Kind> Adding<K> {
@@ -67,78 +62,38 @@ impl<K: Kind> Adding<K> {
     pub fn new(most: usize) -> Option<Self> {
         let &(kind, _) = K::ALL.first()?;
         let names: Vec<&str> = K::ALL.iter().map(|(_, name)| *name).collect();
+        let (at, detail) = kind.labels();
         let group = FieldGroup::new(
             "STOP WHEN",
             vec![
                 FieldRow::choice("Kind", &names, 0),
-                text_row(kind.labels().0, most),
-                detail_row(kind, most),
+                text_row(at, most, ""),
+                detail_row(detail, most, ""),
             ],
         );
-        let actions = vec![
+        let dialog = Dialog::new(TITLE).in_window().with_actions(vec![
             Button::labelled("Cancel"),
             Button::new(
                 ButtonContent::Label(String::from("Add")),
                 ControlRole::Recommended,
             ),
-        ];
+        ]);
         Some(Self {
-            dialog: Dialog::new(TITLE).in_window().with_actions(actions),
-            group,
+            form: FormDialog::new(dialog, FieldColumn::new(vec![group]), WIDTH),
             kind,
             most,
-            pointer: Point::ORIGIN,
-            list_press: false,
         })
     }
 
     /// The window's extent: its width, and as tall as what it holds.
     #[must_use]
     pub fn extent(&self, scale: Scale, theme: &Theme) -> (u32, u32) {
-        let width = scale.scale_length(WIDTH);
-        let band = self.dialog.content_width(width, scale, theme);
-        let column =
-            FieldGroup::shared_column(core::slice::from_ref(&self.group), band, scale, theme);
-        let content = self.group.measured_height(band, column, scale, theme);
-        (
-            width,
-            self.dialog.height_for_content(content, width, scale, theme),
-        )
-    }
-
-    fn layout(&self, scale: Scale, theme: &Theme) -> (Rect, FieldLayout) {
-        let (width, height) = self.extent(scale, theme);
-        let bounds = Rect::new(0, 0, width, height);
-        let content = self
-            .dialog
-            .content_rect(bounds, scale, theme)
-            .unwrap_or(Rect::EMPTY);
-        let column = FieldGroup::shared_column(
-            core::slice::from_ref(&self.group),
-            content.width,
-            scale,
-            theme,
-        );
-        let height = self
-            .group
-            .measured_height(content.width, column, scale, theme);
-        let rect = Rect::new(content.left(), content.top(), content.width, height);
-        // A choice list may hang anywhere in the client, over the actions
-        // included, since it is modal.
-        let layout = FieldLayout::new(rect, column).within(bounds);
-        (bounds, self.group.place_popup(layout, scale, theme))
+        self.form.extent(scale, theme)
     }
 
     /// Paints the whole client.
     pub fn render(&self, surface: &mut Surface, scale: Scale, theme: &Theme) {
-        let (bounds, layout) = self.layout(scale, theme);
-        self.dialog.render(surface, bounds, scale, theme);
-        self.group.render(surface, layout, scale, theme);
-        self.group.render_popup(surface, layout.popup, scale, theme);
-    }
-
-    fn listing(&self) -> bool {
-        self.group.rows().iter().any(FieldRow::popup_open)
+        self.form.render(surface, scale, theme);
     }
 
     /// Takes `event` at monotonic `at_ns`: the answer, once there is one.
@@ -146,81 +101,89 @@ impl<K: Kind> Adding<K> {
         &mut self,
         event: &InputEvent,
         at_ns: u64,
-        (scale, theme): (Scale, &Theme),
+        looks: (Scale, &Theme),
         damage: &mut Region,
     ) -> Option<Asked<K>> {
-        let (bounds, layout) = self.layout(scale, theme);
-        let listing = self.listing();
-        if let Some(stroke) = Keystroke::pressed(*event, at_ns) {
-            if stroke.key == Key::Named(NamedKey::Escape) && !listing {
-                return Some(Asked::Cancel);
+        match self.form.on_input(event, at_ns, looks, damage)? {
+            FormAction::Field(acted) => {
+                self.take(&acted, looks, damage);
+                None
             }
-            if let Some(action) = self.group.on_key(stroke, layout, scale, theme, damage) {
-                self.take(&action, bounds, damage);
-                return None;
-            }
-            if listing {
-                return None;
-            }
-            return match self.dialog.on_key(stroke.key) {
-                Some(DialogAction::ActionActivated { index }) => Some(self.answer(index)),
-                _ => None,
-            };
-        }
-        if let InputEvent::PointerMoved { to } = event {
-            self.pointer = *to;
-        }
-        if matches!(event, InputEvent::PointerPressed { .. }) {
-            // A press that takes an open list away is not also a press on
-            // whatever the list hung over.
-            self.list_press = listing;
-        }
-        if let Some(action) = self.group.on_pointer(event, layout, scale, theme, damage) {
-            self.take(&action, bounds, damage);
-        }
-        let to_actions = !listing && !self.list_press;
-        if matches!(
-            event,
-            InputEvent::PointerReleased { .. } | InputEvent::PointerCancelled
-        ) {
-            self.list_press = false;
-        }
-        if !to_actions {
-            return None;
-        }
-        match self.dialog.on_pointer(event, bounds, scale, theme, damage) {
-            Some(DialogAction::ActionActivated { index }) => Some(self.answer(index)),
-            _ => None,
+            FormAction::Action(index) => Some(self.answer(index)),
+            FormAction::Dismissed => Some(Asked::Cancel),
         }
     }
 
     /// What the fields held could not be held: `why`, said under them.
-    pub fn refuse(&mut self, why: &str, (scale, theme): (Scale, &Theme), damage: &mut Region) {
-        self.dialog = self.dialog.clone().with_message(why);
-        damage.add(self.layout(scale, theme).0);
+    pub fn refuse(&mut self, why: &str, looks: (Scale, &Theme), damage: &mut Region) {
+        self.say(Some(String::from(why)), looks, damage);
     }
 
-    fn take(&mut self, action: &FieldGroupAction, whole: Rect, damage: &mut Region) {
-        if let (row::KIND, FieldAction::Selected { index }) = (action.row, &action.action) {
-            let Some(&(kind, _)) = K::ALL.get(*index) else {
-                return;
-            };
-            self.kind = kind;
-            let most = self.most;
-            let rows = self.group.rows_mut();
-            if let Some(at) = rows.get_mut(row::AT) {
-                *at = text_row(kind.labels().0, most);
+    /// `reason` said under the fields, or none; the dialog redrawn where
+    /// that changed.
+    fn say(&mut self, reason: Option<String>, looks: (Scale, &Theme), damage: &mut Region) {
+        if self.form.dialog_mut().set_reason(reason) {
+            damage.add(self.whole(looks));
+        }
+    }
+
+    /// The whole client, as damage.
+    fn whole(&self, (scale, theme): (Scale, &Theme)) -> Rect {
+        let (width, height) = self.extent(scale, theme);
+        Rect::new(0, 0, width, height)
+    }
+
+    fn take(&mut self, acted: &ColumnAction, looks: (Scale, &Theme), damage: &mut Region) {
+        match (acted.action.row, &acted.action.action) {
+            (row::KIND, FieldAction::Selected { index }) => {
+                if let Some(&(kind, _)) = K::ALL.get(*index) {
+                    self.choose(kind);
+                    self.say(None, looks, damage);
+                    damage.add(self.whole(looks));
+                }
             }
-            if let Some(detail) = rows.get_mut(row::DETAIL) {
-                *detail = detail_row(kind, most);
+            (_, FieldAction::Text(TextAction::Edited)) => self.say(None, looks, damage),
+            _ => {}
+        }
+    }
+
+    /// `kind` chosen: each field its label, keeping what was typed where the
+    /// label stays the same.
+    fn choose(&mut self, kind: K) {
+        let (was_at, was_detail) = self.kind.labels();
+        let (at, detail) = kind.labels();
+        self.kind = kind;
+        let most = self.most;
+        let kept = |row: usize, keep: bool, typed: &Self| {
+            if keep {
+                String::from(typed.typed(row))
+            } else {
+                String::new()
             }
-            damage.add(whole);
+        };
+        let at_text = kept(row::AT, was_at == at, self);
+        let detail_text = kept(row::DETAIL, detail.is_some() && was_detail == detail, self);
+        let Some(group) = self.form.column_mut().groups_mut().first_mut() else {
+            return;
+        };
+        let rows = group.rows_mut();
+        if let Some(row) = rows.get_mut(row::AT) {
+            *row = text_row(at, most, &at_text);
+        }
+        if let Some(row) = rows.get_mut(row::DETAIL) {
+            *row = detail_row(detail, most, &detail_text);
         }
     }
 
     /// The text of row `n`.
     fn typed(&self, n: usize) -> &str {
-        match self.group.rows().get(n).map(FieldRow::control) {
+        let row = self
+            .form
+            .column()
+            .groups()
+            .first()
+            .and_then(|group| group.rows().get(n));
+        match row.map(FieldRow::control) {
             Some(FieldControl::Text(field)) => field.text(),
             _ => "",
         }
@@ -238,17 +201,17 @@ impl<K: Kind> Adding<K> {
     }
 }
 
-fn text_row(label: &str, most: usize) -> FieldRow {
+fn text_row(label: &str, most: usize, text: &str) -> FieldRow {
     FieldRow::new(
         label,
-        FieldControl::Text(TextField::new().with_max_len(most)),
+        FieldControl::Text(TextField::new().with_max_len(most).with_text(text)),
     )
 }
 
-/// The detail row of `kind`: a field, or one standing disabled.
-fn detail_row<K: Kind>(kind: K, most: usize) -> FieldRow {
-    let (_, detail) = kind.labels();
-    let mut row = text_row(detail.unwrap_or("\u{2014}"), most);
+/// The detail row labelled `detail`: a field, or one standing disabled for a
+/// kind with none.
+fn detail_row(detail: Option<&str>, most: usize, text: &str) -> FieldRow {
+    let mut row = text_row(detail.unwrap_or("\u{2014}"), most, text);
     if detail.is_none() {
         row.set_state(ControlState::disabled());
     }

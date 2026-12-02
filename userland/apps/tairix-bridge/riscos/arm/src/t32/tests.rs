@@ -583,6 +583,28 @@ fn an_instruction_a_profile_lacks_is_undefined_there() {
 }
 
 #[test]
+fn a_core_without_thumb_2_pairs_the_halves_whose_j_bits_are_set() {
+    let branch = |first, second, isa| decode(first, second, isa, OUTSIDE).map(|d| d.instruction.op);
+    let bl = |offset| Op::Branch {
+        op: BranchOp::Bl,
+        offset,
+    };
+    assert_eq!(branch(0xF7FF, 0xFFFE, ARMV5T), Some(bl(-4)));
+    assert_eq!(
+        branch(0xF000, 0xE808, ARMV5T),
+        Some(Op::Branch {
+            op: BranchOp::Blx,
+            offset: 0x10
+        })
+    );
+    assert_eq!(branch(0xF000, 0xD000, ARMV5T), None, "Thumb-2's reach");
+    assert_eq!(branch(0xF000, 0xD000, Isa::ALL), Some(bl(0x00C0_0000)));
+    let armv4t = ARMV5T.without(crate::isa::Feature::V5);
+    assert_eq!(branch(0xF000, 0xF800, armv4t), Some(bl(0)));
+    assert_eq!(branch(0xF000, 0xE808, armv4t), None, "BLX from ARMv5T");
+}
+
+#[test]
 fn operands_no_encoding_holds_are_refused() {
     let at = |op| Instruction {
         cond: Condition::Al,
@@ -689,12 +711,8 @@ fn encodings_the_architecture_leaves_undefined_decode_to_nothing() {
 /// A Debugger 2.08 Thumb line, its remarks by kind as the corpus writes
 /// them.
 fn thumb_line(halfword: u16, address: u32) -> String {
-    use crate::instruction::listing::{Kind, SwiNumbers};
-    let mut out = alloc::vec::Vec::new();
-    thumb_listing(halfword, address, &mut SwiNumbers).write(&mut out, &|kind: Kind, sink| {
-        sink.put(format!("<{}>", kind.name()).as_bytes());
-    });
-    String::from_utf8(out).expect("ASCII")
+    use crate::instruction::listing::SwiNumbers;
+    thumb_listing(halfword, address, &mut SwiNumbers).written()
 }
 
 #[test]
@@ -732,22 +750,20 @@ fn the_debugger_s_thumb_is_armv5t_s_read_a_halfword_at_a_time() {
     assert_eq!(thumb_line(0xF7FF, 0), "ADR     R14,&FFFFF004");
 }
 
-/// A line the session's debugger lists the Thumb-2 halfwords as, its remarks
-/// by kind as the corpus writes them.
-fn wide_line(first: u16, second: u16, address: u32) -> String {
-    use crate::instruction::listing::{Kind, SwiNumbers, LISTED};
-    let (wide, listing) = wide_listing(first, second, address, LISTED, &mut SwiNumbers);
-    assert!(wide, "{first:04X} {second:04X}");
-    let mut out = alloc::vec::Vec::new();
-    listing.write(&mut out, &|kind: Kind, sink| {
-        sink.put(format!("<{}>", kind.name()).as_bytes());
-    });
-    String::from_utf8(out).expect("ASCII")
+/// The line the 32-bit processor lists the Thumb halfwords as at IT state
+/// `itstate`, and the IT state after it.
+fn executed_line(first: u16, second: u16, address: u32, itstate: u8) -> (String, u8) {
+    use crate::instruction::listing::SwiNumbers;
+    use crate::profile::BIT32;
+    let (_, listing, after) =
+        processor_line((first, second), address, (&BIT32, itstate), &mut SwiNumbers);
+    (listing.written(), after)
 }
 
 #[test]
-fn thumb_2_s_floating_point_simd_and_coprocessor_lines_spell_as_a32_s() {
-    use crate::instruction::listing::{Kind, SwiNumbers, LISTED};
+fn thumb_2_s_floating_point_simd_and_coprocessor_lines_read_as_a32_s() {
+    use crate::instruction::listing::SwiNumbers;
+    use crate::profile::BIT32;
     for (first, second) in [
         (0xEE30, 0x0A81),
         (0xEE11, 0x0F10),
@@ -756,19 +772,48 @@ fn thumb_2_s_floating_point_simd_and_coprocessor_lines_spell_as_a32_s() {
         (0xFE40, 0x8110),
     ] {
         let word = (u32::from(first) << 16) | u32::from(second);
-        let a32_word = simdfp_word(word, LISTED).unwrap_or(word);
-        let mut a32_line = alloc::vec::Vec::new();
-        crate::a32::listing(a32_word, 0x8000, LISTED, &mut SwiNumbers).write(
-            &mut a32_line,
-            &|kind: Kind, sink| {
-                sink.put(format!("<{}>", kind.name()).as_bytes());
-            },
-        );
-        let line = wide_line(first, second, 0x8000);
-        assert!(
-            !line.contains("undefined"),
-            "{first:04X} {second:04X}: {line}"
-        );
-        assert_eq!(line.as_bytes(), a32_line, "{first:04X} {second:04X}");
+        let a32_word = simdfp_word(word, BIT32.isa).unwrap_or(word);
+        let a32_line =
+            crate::a32::processor_listing(a32_word, 0x8000, &BIT32, &mut SwiNumbers).written();
+        let (line, _) = executed_line(first, second, 0x8000, 0);
+        assert_eq!(line, a32_line, "{first:04X} {second:04X}");
     }
+}
+
+#[test]
+fn a_processor_lists_what_it_executes_in_thumb() {
+    use crate::instruction::listing::SwiNumbers;
+    use crate::profile::BIT32;
+    for (first, second) in [(0xEE00, 0x0100), (0xED90, 0x0100), (0xEE40, 0x8110)] {
+        assert_eq!(
+            executed_line(first, second, 0x8000, 0).0,
+            "<undefined>",
+            "no FPA in Thumb: {first:04X} {second:04X}"
+        );
+        let (length, _, _) = processor_line((first, second), 0x8000, (&BIT32, 0), &mut SwiNumbers);
+        assert_eq!(length, 4, "both halfwords passed over");
+    }
+    assert_eq!(executed_line(0x4508, 0, 0x8000, 0).0, "<undefined>");
+    assert_eq!(
+        executed_line(0xC80F, 0, 0x8000, 0).0,
+        "LDMIA   R0,{R0-R3}",
+        "the base listed, so not written back"
+    );
+    assert_eq!(executed_line(0xDE63, 0, 0x8000, 0).0, "UDF     #&63");
+    assert_eq!(
+        executed_line(0xF000, 0xF800, 0x8000, 0).0,
+        "BL      &00008004"
+    );
+}
+
+#[test]
+fn a_processor_s_listing_follows_an_it_block() {
+    let (ite, state) = executed_line(0xBF0C, 0, 0x8000, 0);
+    assert_eq!(ite, "ITE     EQ");
+    let (then, state) = executed_line(0x2001, 0, 0x8002, state);
+    assert_eq!(then, "MOVEQ   R0,#1", "the flags kept within the block");
+    let (otherwise, state) = executed_line(0x2002, 0, 0x8004, state);
+    assert_eq!(otherwise, "MOVNE   R0,#2");
+    assert_eq!(state, 0, "the block ended");
+    assert_eq!(executed_line(0x2003, 0, 0x8006, state).0, "MOVS    R0,#3");
 }

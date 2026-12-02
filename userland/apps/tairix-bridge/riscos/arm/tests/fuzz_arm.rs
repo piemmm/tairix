@@ -9,10 +9,12 @@
 //!   decodes has an encoding that decodes back to it exactly, in a T32
 //!   instruction's own width and in the narrowest, a text of bounded length,
 //!   and an answer to whether it is UNPREDICTABLE;
-//! * listing any word or halfwords never panics, as Debugger 2.08 reads
-//!   them or as a profile does: a listed text is bounded, a Thumb-2 line
-//!   takes the halfwords its first says, and no instruction a core defines
-//!   in full is listed as undefined;
+//! * listing any word or halfwords never panics: as Debugger 2.08 reads
+//!   them a listed text is bounded and no instruction a core defines in full
+//!   is listed as undefined; as a profile's processor executes them, at any
+//!   place in an `IT` block, a line is listed undefined exactly when the
+//!   profile's decode finds no instruction, and takes the halfwords its first
+//!   says;
 //! * running any words from any state, ARM or Thumb, never panics, never
 //!   leaves the processor in a mode its profile lacks, and leaves a state
 //!   that loads back as itself.
@@ -26,7 +28,7 @@ use tairix_riscos_arm::a32::{self, decode};
 use tairix_riscos_arm::bus::{Abort, Bus, Fetch, Width};
 use tairix_riscos_arm::cond::Condition;
 use tairix_riscos_arm::cpu::{Cpu, State};
-use tairix_riscos_arm::instruction::listing::{Listing, Phrase, SwiNumbers, LISTED};
+use tairix_riscos_arm::instruction::listing::{Listing, Phrase, Spelt, SwiNumbers, LISTED};
 use tairix_riscos_arm::instruction::{CallOp, CoIndex, Instruction, Op, Set};
 use tairix_riscos_arm::isa::{Feature, Isa};
 use tairix_riscos_arm::mmu::{
@@ -42,8 +44,6 @@ const SMOKE_ITERATIONS: u64 = 400;
 const WORDS: usize = 256;
 /// Instructions each program runs.
 const STEPS: u64 = 64;
-/// The longest text an instruction has.
-const LONGEST_TEXT: usize = 64;
 /// Every mode a processor may be given.
 const MODES: [Mode; 11] = [
     Mode::User26,
@@ -148,7 +148,7 @@ fn check_decoding(word: u32) {
         let _ = a32::unpredictable(&instruction, isa);
         let text = format!("{}", instruction.text(Set::A32, word));
         assert!(
-            !text.is_empty() && text.len() <= LONGEST_TEXT,
+            !text.is_empty() && text.len() <= Spelt::LONGEST,
             "{word:08X}: {text}"
         );
         let check_isa = if instruction.cond == Condition::Nv && isa.has(Feature::ConditionNever) {
@@ -175,7 +175,7 @@ fn listed(listing: &Listing, what: &str) -> bool {
         Listing::Instruction { text, .. } => {
             let text = text.as_str();
             assert!(
-                !text.is_empty() && text.len() <= LONGEST_TEXT,
+                !text.is_empty() && text.len() <= Spelt::LONGEST,
                 "{what}: {text}"
             );
             true
@@ -210,44 +210,41 @@ fn listed_undefined(word: u32, instruction: &Instruction, isa: Isa) -> bool {
 }
 
 fn check_listing(word: u32) {
-    for isa in [LISTED, BIT26.isa, BIT32.isa] {
-        let what = format!("{word:08X} on {isa:?}");
-        let listing = a32::listing(word, word, isa, &mut SwiNumbers);
-        let whole = decode(word, isa).filter(|instruction| {
-            a32::encode(instruction) == Ok(word)
-                && !a32::unpredictable(instruction, isa)
-                && !listed_undefined(word, instruction, isa)
-        });
-        if listed(&listing, &what) || whole.is_none() {
-            continue;
-        }
-        panic!("{what}: {whole:?} is listed as undefined");
+    let what = format!("{word:08X} as Debugger 2.08 reads it");
+    let listing = a32::listing(word, word, &mut SwiNumbers);
+    let whole = decode(word, LISTED).filter(|instruction| {
+        a32::encode(instruction) == Ok(word)
+            && !a32::unpredictable(instruction, LISTED)
+            && !listed_undefined(word, instruction, LISTED)
+    });
+    assert!(
+        listed(&listing, &what) || whole.is_none(),
+        "{what}: {whole:?} is listed as undefined"
+    );
+    for profile in [&BIT26, &BIT32] {
+        let what = format!("{word:08X} on {}", profile.name);
+        let listing = a32::processor_listing(word, word, profile, &mut SwiNumbers);
+        assert_eq!(
+            listed(&listing, &what),
+            a32::executed(word, profile).is_ok(),
+            "{what}: listed as the processor executes it"
+        );
     }
 }
 
-fn check_thumb_listing(bits: u32) {
+fn check_thumb_listing(bits: u32, itstate: u8) {
     let [a, b, c, d] = bits.to_le_bytes();
     let (first, second) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
     listed(&t32::thumb_listing(first, bits, &mut SwiNumbers), "ARMv5T");
-    for isa in [LISTED, BIT32.isa] {
-        let what = format!("{bits:08X} on {isa:?}");
-        let (wide, listing) = t32::wide_listing(first, second, bits, isa, &mut SwiNumbers);
-        assert_eq!(wide, t32::is_wide(first), "{what}");
-        let whole = t32::decode(first, second, isa, Position::Outside).filter(|decoded| {
-            !decoded.unpredictable
-                && !matches!(
-                    decoded.instruction.op,
-                    Op::Call {
-                        op: CallOp::Udf,
-                        ..
-                    }
-                )
-        });
-        if listed(&listing, &what) || whole.is_none() {
-            continue;
-        }
-        panic!("{what}: {whole:?} is listed as undefined");
-    }
+    let what = format!("{bits:08X} at IT state {itstate:02X} on {}", BIT32.name);
+    let (length, listing, _) =
+        t32::processor_line((first, second), bits, (&BIT32, itstate), &mut SwiNumbers);
+    assert_eq!(length == 4, t32::is_wide(first), "{what}");
+    assert_eq!(
+        listed(&listing, &what),
+        t32::executed(first, second, &BIT32, Position::of(itstate)).is_ok(),
+        "{what}: listed as the processor executes it"
+    );
 }
 
 /// A T32 instruction's halfwords, the first in the low half: anything, a
@@ -302,7 +299,7 @@ fn check_thumb_decoding(bits: u32, position: Position) {
         };
         let text = format!("{}", decoded.instruction.text(Set::T32, bits));
         assert!(
-            !text.is_empty() && text.len() <= LONGEST_TEXT,
+            !text.is_empty() && text.len() <= Spelt::LONGEST,
             "{bits:08X}: {text}"
         );
         let own = if decoded.wide {
@@ -478,7 +475,7 @@ fn any_word_decodes_encodes_and_runs_within_the_architecture() {
             check_listing(word);
             let halfwords = drawn_halfwords(&mut rng);
             check_thumb_decoding(halfwords, drawn_position(&mut rng));
-            check_thumb_listing(halfwords);
+            check_thumb_listing(halfwords, rng.next_u32().to_le_bytes()[0]);
         }
         check_running(&mut rng, &BIT26);
         check_running(&mut rng, &BIT32);
