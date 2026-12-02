@@ -1052,12 +1052,18 @@ are silent the 80387 reference's lists of how it differs from them decide.
   and *Add Breakpoint…*; the status; the listing with its current line and
   breakpoint marks, a press in its gutter toggling one; memory, the
   registers and the 8087 with what changed since the stop before marked, the
-  stack and the breakpoints. F5 continues or breaks, F9 toggles the current
-  line's breakpoint, F10 steps over, F11 steps and Shift+F11 steps out.
-  Addresses are typed as `segment:offset`, an offset alone, a physical
-  address or register names. Each look waits for the one out to be answered,
-  the latest winning, and each change repaints only the panes it reaches.
-  *Add Breakpoint…* is an owner-modal dialog of the shared controls.
+  stack and the breakpoints, the list scrolling. F5 continues or breaks, F9
+  toggles a breakpoint on the line the listing is read at, F10 steps over,
+  F11 steps and Shift+F11 steps out. Addresses are typed as
+  `segment:offset`, an offset alone, a physical address or register names, a
+  register name or an offset alone only once the machine has stopped. Each
+  look waits for the one out to be answered, the latest winning; memory is
+  labelled with where it was read; each change repaints only the panes it
+  reaches, once a turn. A request the host refuses is undone in the window
+  and said in its status line. *Add Breakpoint…* is an owner-modal dialog of
+  the shared controls. The frame, the window that hosts it and the dialog
+  are `lib/machines`' (`debugger`, `window::DebugWindow`,
+  `debugger::adding`), shared with TAIRiX Bridge's debugger.
 
 ## 4. Acceleration (PC17, PC18)
 

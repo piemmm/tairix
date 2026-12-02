@@ -43,18 +43,17 @@ mod program {
     use core::num::NonZeroUsize;
 
     use tairix_abi::appdata_ipc::BlobMode;
-    use tairix_abi::audio::{OpenParams, StreamRole, Tenancy};
-    use tairix_abi::driver::audio::{ChannelMap, Frames, Rate, SampleFormat, StreamDirection};
+    use tairix_abi::driver::audio::ChannelMap;
     use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
     use tairix_abi::window_ipc::{
         AlertOutcome, AlertSeverity, AlertSpec, AppMenu, AppMenuItem, AppMenuItemId, AppMenuLabel,
-        AppMenuRow, AppMenuSymbol, ClipboardKind, CursorShape, DialogModality, DocumentName,
-        KeyboardMode, MenuOutcome, PickPurpose, PointerAction, SaveFormats, WindowEvent,
-        WindowRegion, WindowSizeState,
+        AppMenuRow, AppMenuSymbol, ClipboardKind, CursorShape, DocumentName, KeyboardMode,
+        MenuOutcome, PickPurpose, PointerAction, SaveFormats, WindowEvent, WindowRegion,
+        WindowSizeState,
     };
     use tairix_abi::{Errno, SPAWN_SELF};
     use tairix_appdata::open_blob;
-    use tairix_audio::live::{LiveStream, RtAudio};
+    use tairix_audio::live::{Playback, PlaybackRefusal, PlaybackRequest};
     use tairix_browse::media::save_format;
     use tairix_browse::MediaType;
     use tairix_crt::screen::{fit, screenshot, thumbnail, Drawing, Picture, Screen};
@@ -70,13 +69,14 @@ mod program {
     use tairix_machines::store::{self as kept, Resumable, Shelved};
     use tairix_machines::title::held_title;
     use tairix_machines::window::{
-        self as library_window, event_time, inputs, present, repaint, whole, BarAsk, LibraryEvent,
-        LibraryWindow, SheetEvent, SheetWindow,
+        self as library_window, present, repaint, BarAsk, DebugEvent, DebugWindow as Hosted,
+        LibraryEvent, LibraryWindow, SheetEvent, SheetWindow,
     };
     use tairix_machines::{Found, Library, Record, Standing, Writes};
+    use tairix_pcemu::app::address::MOST_TYPED;
     use tairix_pcemu::app::assistant;
     use tairix_pcemu::app::bar::{MachineBar, Menu, MenuRequest, Shared as ShareShown};
-    use tairix_pcemu::app::debugger::{self as debugging, Added, Adding, Ask, Debugger};
+    use tairix_pcemu::app::debugger::{self as debugging, Ask, Debugger};
     use tairix_pcemu::app::disk::{self, Medium};
     use tairix_pcemu::app::input::{ctrl_alt_delete, Asks, Input, Over};
     use tairix_pcemu::app::library::{self, Machine, StoredDisk, STATE_BOUNDS};
@@ -84,7 +84,6 @@ mod program {
     use tairix_pcemu::app::menu::{self as machine_menu, Clipboard, Command, Shown, Windows};
     use tairix_pcemu::app::screen::{opening_extent, VGA_SCREEN};
     use tairix_pcemu::app::settings::{self, Settings};
-    use tairix_pcemu::app::sound::{Sound, Stream, StreamError};
     use tairix_pcemu::app::text;
     use tairix_pcemu::cpu::jit::cache::Key;
     use tairix_pcemu::cpu::jit::compiler::Compile;
@@ -346,26 +345,12 @@ mod program {
         }
     }
 
-    /// A stream opened, with the transport its notifications are read
-    /// through.
-    struct Opened {
-        stream: LiveStream,
-        audio: RtAudio,
-        rate: u32,
-    }
-
-    impl Opened {
-        fn close(mut self) {
-            let _ = self.stream.close(&mut self.audio);
-        }
-    }
-
     /// What starting a machine gave: its disks, its worker, its sound or why
     /// it has none, and what it resumes.
     struct Launched {
         disks: [Option<FileMedium>; 2],
         session: RtSessionChannel,
-        sound: Result<Opened, String>,
+        sound: Result<Playback, String>,
         resume: Resumable,
     }
 
@@ -426,6 +411,8 @@ mod program {
             share: usize,
             suspended: bool,
         },
+        /// Close a sound stream, taken from the job as it is served.
+        Close { playback: Option<Playback> },
     }
 
     /// What the library worker answers.
@@ -455,6 +442,7 @@ mod program {
             ticket: u64,
             launched: Result<Launched, String>,
         },
+        Closed,
     }
 
     type StoreWorker = Worker<(), Job, Done, JobQueue<Job, Done>>;
@@ -505,6 +493,12 @@ mod program {
                 ticket: *ticket,
                 launched: launch(*id, *sectors, *share, *suspended),
             },
+            Job::Close { playback } => {
+                if let Some(playback) = playback.take() {
+                    playback.close();
+                }
+                Done::Closed
+            }
         }
     }
 
@@ -597,40 +591,25 @@ mod program {
 
     /// The sound stream, or why there is none: a machine plays silently on a
     /// seat with no sound, and says so.
-    fn open_sound() -> Result<Opened, String> {
-        let mut audio = RtAudio::new();
-        let rate = Rate::new(SOUND_RATE)
-            .map_err(|err| format!("Its sound rate was refused ({err}); it plays silently."))?;
-        let params = OpenParams {
-            device_id: 0,
-            direction: StreamDirection::Playback,
-            format: SampleFormat::S16,
-            rate,
-            channel_map: ChannelMap::STEREO,
-            role: StreamRole::Media,
-            latency_target_frames: LATENCY_FRAMES,
-            tenancy: Tenancy::Caller,
+    fn open_sound() -> Result<Playback, String> {
+        let request = PlaybackRequest {
+            rate: SOUND_RATE,
+            exact_rate: false,
+            channels: ChannelMap::STEREO,
+            latency_frames: LATENCY_FRAMES,
+            backlog_frames: SOUND_WAITING_FRAMES,
         };
-        let mut stream = LiveStream::open(&mut audio, &params)
-            .map_err(|why| format!("No sound: {why}. It plays silently."))?;
-        let grant = stream.client().grant();
-        if grant.format != SampleFormat::S16 || grant.channel_map != ChannelMap::STEREO {
-            let _ = stream.close(&mut audio);
-            return Err(String::from(
-                "Its sound stream is not 16-bit stereo; it plays silently.",
-            ));
-        }
-        let rate = grant.rate.hz();
-        if let Err(err) = stream.client_mut().start(&mut audio, Frames::new(0)) {
-            let _ = stream.close(&mut audio);
-            return Err(format!(
-                "Its sound stream would not start ({err}); it plays silently."
-            ));
-        }
-        Ok(Opened {
-            stream,
-            audio,
-            rate,
+        Playback::open(&request).map_err(|refusal| match refusal {
+            PlaybackRefusal::Rate(err) => {
+                format!("Its sound rate was refused ({err}); it plays silently.")
+            }
+            PlaybackRefusal::Open(why) => format!("No sound: {why}. It plays silently."),
+            PlaybackRefusal::Shape => {
+                String::from("Its sound stream is not 16-bit stereo; it plays silently.")
+            }
+            PlaybackRefusal::Start(err) => {
+                format!("Its sound stream would not start ({err}); it plays silently.")
+            }
         })
     }
 
@@ -975,30 +954,6 @@ mod program {
         Ok((FileMedium(file), form))
     }
 
-    /// The opened stream as the sound path appends to it.
-    struct Ring<'a>(&'a mut LiveStream);
-
-    impl Stream for Ring<'_> {
-        fn append(&mut self, samples: &[u8]) -> Result<usize, StreamError> {
-            let at = self
-                .0
-                .ring()
-                .and_then(|ring| ring.producer_position())
-                .map_err(|_| StreamError)?;
-            let written = self.0.write_at(at, samples).map_err(|_| StreamError)?;
-            Ok(usize::try_from(written.sample_frames)
-                .unwrap_or(0)
-                .saturating_mul(tairix_pcemu::link::AUDIO_FRAME))
-        }
-
-        fn queued(&mut self) -> u32 {
-            self.0
-                .ring()
-                .and_then(|ring| ring.readable_frames())
-                .unwrap_or(0)
-        }
-    }
-
     /// The bit a member of the program's own is noted woken under; none for a
     /// token that is not one.
     fn member_bit(token: u64) -> u64 {
@@ -1198,7 +1153,7 @@ mod program {
                 &mut self.surface,
                 &mut self.owed,
                 damage,
-                |surface| {
+                |surface, _| {
                     bar.render(surface, looks);
                 },
             );
@@ -1523,7 +1478,7 @@ mod program {
         slot: usize,
         window: Window,
         run: Option<Running>,
-        sound: Option<(Opened, Sound)>,
+        sound: Option<Playback>,
         /// The menu up, what it is for, and the rows it was last given.
         menu: Option<Followed<Menu>>,
         /// What a pick is for, and then the diskette drive its name is, or
@@ -1579,79 +1534,60 @@ mod program {
         }
     }
 
-    /// A machine's debugger window, and the dialog it adds a breakpoint
-    /// through.
-    struct DebugWindow {
-        pane: WindowPane,
-        surface: Surface,
-        owed: Owed,
-        debugger: Debugger,
-        adding: Option<AddingWindow>,
-    }
+    /// A machine's debugger window.
+    type DebugWindow = Hosted<Debugger>;
 
-    /// The dialog a breakpoint is added through, over its debugger.
-    struct AddingWindow {
-        pane: WindowPane,
-        surface: Surface,
-        owed: Owed,
-        adding: Adding,
-    }
-
-    /// Paint `damage` of a debugger window, and owe it.
-    fn paint_debugger(win: &mut DebugWindow, damage: &Region, looks: (Scale, &Theme)) {
-        if damage.is_empty() {
-            return;
-        }
-        win.debugger.render(&mut win.surface, damage, looks);
-        let mode = *win.pane.mode();
-        win.owed.owe(&mode, Repaint::Reported, damage);
-    }
-
-    /// The debugger's report `heard`, shown in `win`: what the window asks
-    /// next.
+    /// The debugger's report `heard`, noted in `win` to be shown: what the
+    /// window asks next.
     fn debugger_heard(
         win: &mut DebugWindow,
         heard: HostEvent<'_>,
         looks: (Scale, &Theme),
     ) -> Option<Ask> {
-        let mut damage = Region::new();
-        let ask = match heard {
+        let (debugger, damage) = win.view_mut();
+        match heard {
             HostEvent::Stopped { reason, registers } => {
-                win.debugger.stopped(reason, registers, looks, &mut damage)
+                debugger.stopped(reason, registers, looks, damage)
             }
-            HostEvent::Seen(seen) => win.debugger.seen(&seen, looks, &mut damage),
+            HostEvent::Seen(seen) => debugger.seen(&seen, looks, damage),
             _ => None,
-        };
-        paint_debugger(win, &damage, looks);
-        ask
+        }
     }
 
-    /// Hand debugger `debugger`'s `ask` to its machine's `host`: whether it
-    /// asks for the dialog that adds a breakpoint, which the host has no part
-    /// in.
+    /// Hand `ask` of the debugger in `win` to its machine's `host`, or open
+    /// the dialog that adds a breakpoint where it asks for that; what the
+    /// host refuses is undone in the window and said there.
     fn relay(
         host: &mut Host<RtSessionChannel, LogSink>,
-        debugger: &mut Debugger,
+        win: &mut DebugWindow,
         ask: Ask,
-    ) -> bool {
-        let sent = match ask {
+        client: &mut Client,
+        looks: (Scale, &Theme),
+    ) {
+        let sent = match &ask {
             Ask::Break => host.debug_break(),
-            Ask::Go(go) => host.debug_go(go),
-            Ask::Add(breakpoint) => host.add_breakpoint(breakpoint),
-            Ask::Remove(breakpoint) => host.remove_breakpoint(breakpoint),
-            Ask::Look(look) => host
-                .look(look)
-                .map(|_| ())
-                .inspect_err(|_| debugger.unanswered()),
-            Ask::AddBreakpoint => return true,
+            Ask::Go(go) => host.debug_go(*go),
+            Ask::Add(breakpoint) => host.add_breakpoint(*breakpoint),
+            Ask::Remove(entry) => host.remove_breakpoint(entry.breakpoint),
+            Ask::Look(look) => host.look(*look).map(|_| ()),
+            Ask::AddBreakpoint => {
+                if let Err(why) = win.open_adding(client, looks, MOST_TYPED) {
+                    app::report(
+                        APP_NAME,
+                        format_args!("the breakpoint dialog could not be opened ({why})"),
+                    );
+                }
+                return;
+            }
         };
         if let Err(why) = sent {
             app::report(
                 APP_NAME,
                 format_args!("the debugger's request was refused ({why:?})"),
             );
+            let (debugger, damage) = win.view_mut();
+            debugger.refused(ask, looks, damage);
         }
-        false
     }
 
     /// Share `slot` of `shares` is drive `drive`, or took none: `bar` says so.
@@ -2409,6 +2345,7 @@ mod program {
                     ticket,
                     launched,
                 } => self.started(id, ticket, launched),
+                Done::Closed => {}
             }
         }
 
@@ -3082,15 +3019,14 @@ mod program {
             self.show();
         }
 
-        /// Machine `id`'s disks, worker and sound, or why there are none:
-        /// Machine `n` playing on `opened`, the loop woken under `token` by its
-        /// notices.
-        fn sounding(&mut self, n: usize, mut opened: Opened, token: u64) {
+        /// Machine `n` playing on `playback`, the loop woken under `token` by
+        /// its notices; one already gone silent closed, and said.
+        fn sounding(&mut self, n: usize, mut playback: Playback, token: u64) {
             let watched = tairix_rt::waitset_ctl(
                 self.set,
                 WaitSetOp::Add,
                 WaitSourceKind::Port,
-                opened.stream.notify_port(),
+                playback.notify_port(),
                 token,
             );
             if watched < 0 {
@@ -3100,8 +3036,16 @@ mod program {
                     format_args!("the sound's wake was refused ({err}); it plays as frames arrive"),
                 );
             }
-            let _ = opened.stream.take_notify(&mut opened.audio);
-            self.machines[n].sound = Some((opened, Sound::new(SOUND_WAITING_FRAMES)));
+            let fate = playback.drain_notices();
+            self.machines[n].sound = Some(playback);
+            if fate.is_err() {
+                let slot = self.machines[n].slot;
+                silenced(
+                    &mut self.machines[n].sound,
+                    (self.set, slot, &self.store),
+                    &mut self.notes,
+                );
+            }
         }
 
         /// run it.
@@ -3113,7 +3057,7 @@ mod program {
                 // Its window closed while it was starting.
                 if let Ok(launched) = launched {
                     if let Ok(sound) = launched.sound {
-                        sound.close();
+                        close_off_loop(&self.store, sound);
                     }
                 }
                 return;
@@ -3137,9 +3081,11 @@ mod program {
             } = launched;
             let sectors = [machine.disk_sectors(0), machine.disk_sectors(1)];
             let [read, write, sounding] = machine_tokens(self.machines[n].slot);
-            let rate = sound.as_ref().map_or(SOUND_RATE, |opened| opened.rate);
+            let rate = sound
+                .as_ref()
+                .map_or(SOUND_RATE, |playback| playback.grant().rate.hz());
             match sound {
-                Ok(opened) => self.sounding(n, opened, sounding),
+                Ok(playback) => self.sounding(n, playback, sounding),
                 Err(why) => {
                     let window = self.machines[n].window.pane.id();
                     self.warn_over(Some(window), "The machine has no sound", &why);
@@ -3284,10 +3230,10 @@ mod program {
                 let _ = run.members.sync(None, false, false);
                 self.let_go(ticket, run);
             }
-            if let Some((opened, _)) = sound {
+            if let Some(playback) = sound {
                 let [_, _, sounding] = machine_tokens(slot);
-                unwatch_sound(self.set, &opened, sounding);
-                opened.close();
+                unwatch_sound(self.set, &playback, sounding);
+                close_off_loop(&self.store, playback);
             }
             let _ = self.disks.submit(DiskJob::Forget { id, medium: None });
             let screen = LastScreen::of(window.picture.screen());
@@ -3973,11 +3919,9 @@ mod program {
                 self.refuse("The machine did not take that", &why);
             } else if command == Command::Reset {
                 // The host has let go of the stop, and of any look at it.
-                let looks = (self.desktop.scale(), self.themes.active());
                 if let Some(win) = self.machines[n].debugger.as_deref_mut() {
-                    let mut damage = Region::new();
-                    win.debugger.runs(&mut damage);
-                    paint_debugger(win, &damage, looks);
+                    let (debugger, damage) = win.view_mut();
+                    debugger.runs(damage);
                 }
             }
         }
@@ -3987,7 +3931,7 @@ mod program {
         fn open_debugger(&mut self, n: usize) {
             let machine = &mut self.machines[n];
             if let Some(win) = &machine.debugger {
-                let _ = self.client.activate_window(win.pane.id());
+                let _ = self.client.activate_window(win.id());
                 return;
             }
             let Some(run) = machine
@@ -4001,56 +3945,31 @@ mod program {
                 );
                 return;
             };
-            let (width, height) = self.desktop.window_size(DEBUGGER_SIZE.0, DEBUGGER_SIZE.1);
-            let least = self.desktop.window_size(DEBUGGER_LEAST.0, DEBUGGER_LEAST.1);
-            let mode = app::mode_for(width, height);
-            let Some(surface) = Surface::new(mode.width_px, mode.height_px) else {
-                self.refuse(
-                    "The debugger could not be opened",
-                    "there is not enough memory",
-                );
-                return;
-            };
-            let sizing = WindowSizing::Resizable {
-                min_width_px: least.0,
-                min_height_px: least.1,
-                max_width_px: 0,
-                max_height_px: 0,
-            };
-            let title = format!("{} \u{2014} {}", machine.name, debugging::TITLE);
-            let pane = match WindowPane::open(
-                &mut self.client,
-                self.event_endpoint,
-                &mode,
-                &title,
-                sizing,
-            ) {
-                Ok(pane) => pane,
-                Err(err) => {
-                    self.refuse("The debugger could not be opened", &format!("{err}"));
-                    return;
-                }
-            };
-            if let Err(why) = run.host.attach_debugger() {
-                let _ = pane.close(&mut self.client);
-                self.refuse("The debugger could not be opened", &format!("{why:?}"));
-                return;
-            }
             let fitted = self
                 .library
                 .machine(machine.id)
                 .is_some_and(|held| held.config.coprocessor);
-            let mut win = Box::new(DebugWindow {
-                pane,
-                surface,
-                owed: Owed::new(),
-                debugger: Debugger::new(fitted, (mode.width_px, mode.height_px)),
-                adding: None,
-            });
-            let looks = (self.desktop.scale(), self.themes.active());
-            let damage = whole(&win.pane);
-            paint_debugger(&mut win, &damage, looks);
-            machine.debugger = Some(win);
+            let title = format!("{} \u{2014} {}", machine.name, debugging::TITLE);
+            let opened = DebugWindow::open(
+                &mut self.client,
+                (self.event_endpoint, &self.desktop),
+                &title,
+                (DEBUGGER_SIZE, DEBUGGER_LEAST),
+                |size| Debugger::new(fitted, size),
+            );
+            let win = match opened {
+                Ok(win) => win,
+                Err(why) => {
+                    self.refuse("The debugger could not be opened", &why);
+                    return;
+                }
+            };
+            if let Err(why) = run.host.attach_debugger() {
+                win.close(&mut self.client);
+                self.refuse("The debugger could not be opened", &format!("{why:?}"));
+                return;
+            }
+            machine.debugger = Some(Box::new(win));
         }
 
         /// Close machine `n`'s debugger, its probe taken off and its machine
@@ -4060,21 +3979,24 @@ mod program {
             let Some(win) = machine.debugger.take() else {
                 return;
             };
-            if let Some(adding) = win.adding {
-                let _ = adding.pane.close(&mut self.client);
-            }
-            let _ = win.pane.close(&mut self.client);
+            win.close(&mut self.client);
             if let Some(run) = machine.run.as_mut() {
                 let _ = run.host.detach_debugger();
             }
         }
 
-        /// An event of machine `n`'s debugger window.
+        /// Machine `n`'s debugger could not be drawn, `err` the desktop's
+        /// refusal: closed, and why said.
+        fn debugger_lost(&mut self, n: usize, err: Errno) {
+            self.close_debugger(n);
+            self.refuse(
+                "The debugger was closed",
+                &format!("it could not be drawn ({err})"),
+            );
+        }
+
+        /// An event of machine `n`'s debugger window or its dialog.
         fn debug_event(&mut self, n: usize, event: &WindowEvent) {
-            if matches!(event, WindowEvent::CloseRequested { .. }) {
-                self.close_debugger(n);
-                return;
-            }
             let Self {
                 machines,
                 client,
@@ -4087,151 +4009,30 @@ mod program {
             let Some(win) = machine.debugger.as_deref_mut() else {
                 return;
             };
-            let mut damage = Region::new();
-            let mut ask = None;
-            match *event {
-                WindowEvent::Resized {
-                    width_px,
-                    height_px,
-                    ..
-                } => {
-                    let mode = app::mode_for(width_px, height_px);
-                    if win.pane.resize_with(client, &mode, &mut win.surface) == Fitted::Adopted {
-                        ask = win.debugger.resize((mode.width_px, mode.height_px), looks);
-                        damage = whole(&win.pane);
+            let ask = match win.event(client, event, looks) {
+                DebugEvent::Nothing => return,
+                DebugEvent::Closed => {
+                    self.close_debugger(n);
+                    return;
+                }
+                DebugEvent::Ask(ask) => Some(ask),
+                DebugEvent::Adding(kind, at, detail) => {
+                    let registers = win.view().registers();
+                    match debugging::entry(kind, &at, &detail, registers.as_ref()) {
+                        Ok(entry) => {
+                            win.close_adding(client);
+                            let (debugger, damage) = win.view_mut();
+                            debugger.add(entry, looks, damage)
+                        }
+                        Err(why) => {
+                            win.refuse_adding(client, looks, why);
+                            None
+                        }
                     }
                 }
-                WindowEvent::ContentReleased { .. } => {
-                    win.pane.release_frames();
-                    damage = whole(&win.pane);
-                }
-                WindowEvent::RedrawRequested { .. } => win.owed.owe_whole(),
-                _ => {
-                    let at_ns = event_time(event);
-                    let debugger = &mut win.debugger;
-                    inputs(event, |input| {
-                        ask = ask.or(debugger.on_input(input, at_ns, looks, &mut damage));
-                    });
-                }
-            }
-            paint_debugger(win, &damage, looks);
-            let Some(ask) = ask else {
-                return;
             };
-            let opens = match machine.run.as_mut() {
-                Some(run) => relay(&mut run.host, &mut win.debugger, ask),
-                None => false,
-            };
-            if opens {
-                self.open_adding(n);
-            }
-        }
-
-        /// Open the dialog machine `n`'s debugger adds a breakpoint through.
-        fn open_adding(&mut self, n: usize) {
-            let (scale, theme) = (self.desktop.scale(), self.themes.active());
-            let Some(win) = self.machines[n].debugger.as_deref_mut() else {
-                return;
-            };
-            if win.adding.is_some() {
-                return;
-            }
-            let adding = Adding::new(win.debugger.registers().unwrap_or_default());
-            let (width, height) = adding.extent(scale, theme);
-            let mode = app::mode_for(width, height);
-            let Some(surface) = Surface::new(mode.width_px, mode.height_px) else {
-                app::report(APP_NAME, "there is not enough memory to draw the dialog");
-                return;
-            };
-            match WindowPane::open_dialog(
-                &mut self.client,
-                win.pane.id(),
-                self.event_endpoint,
-                &mode,
-                DialogModality::OwnerModal,
-                debugging::ADDING_TITLE,
-            ) {
-                Ok(pane) => {
-                    let mut dialog = AddingWindow {
-                        pane,
-                        surface,
-                        owed: Owed::new(),
-                        adding,
-                    };
-                    dialog.adding.render(&mut dialog.surface, scale, theme);
-                    dialog.owed.owe_whole();
-                    win.adding = Some(dialog);
-                }
-                Err(err) => app::report(
-                    APP_NAME,
-                    format_args!("the breakpoint dialog could not be opened ({err})"),
-                ),
-            }
-        }
-
-        /// An event of machine `n`'s breakpoint dialog.
-        fn adding_event(&mut self, n: usize, event: &WindowEvent) {
-            let Self {
-                machines,
-                client,
-                desktop,
-                themes,
-                ..
-            } = self;
-            let looks = (desktop.scale(), themes.active());
-            let machine = &mut machines[n];
-            let Some(win) = machine.debugger.as_deref_mut() else {
-                return;
-            };
-            let Some(dialog) = win.adding.as_mut() else {
-                return;
-            };
-            let mut answer = None;
-            let mut damage = Region::new();
-            match *event {
-                WindowEvent::CloseRequested { .. } => answer = Some(Added::Cancel),
-                WindowEvent::ContentReleased { .. } => {
-                    dialog.pane.release_frames();
-                    damage = whole(&dialog.pane);
-                }
-                WindowEvent::RedrawRequested { .. } => dialog.owed.owe_whole(),
-                _ => {
-                    let at_ns = event_time(event);
-                    let adding = &mut dialog.adding;
-                    inputs(event, |input| {
-                        answer =
-                            answer
-                                .take()
-                                .or(adding.on_input(input, at_ns, looks, &mut damage));
-                    });
-                }
-            }
-            if !damage.is_empty() {
-                let adding = &dialog.adding;
-                repaint(
-                    &dialog.pane,
-                    &mut dialog.surface,
-                    &mut dialog.owed,
-                    &damage,
-                    |surface| {
-                        adding.render(surface, looks.0, looks.1);
-                    },
-                );
-            }
-            let Some(answer) = answer else {
-                return;
-            };
-            if let Some(dialog) = win.adding.take() {
-                let _ = dialog.pane.close(client);
-            }
-            let Added::Add(entry) = answer else {
-                return;
-            };
-            let mut damage = Region::new();
-            let ask = win.debugger.add(entry, looks, &mut damage);
-            paint_debugger(win, &damage, looks);
             if let (Some(ask), Some(run)) = (ask, machine.run.as_mut()) {
-                relay(&mut run.host, &mut win.debugger, ask);
+                relay(&mut run.host, win, ask, client, looks);
             }
         }
 
@@ -4376,9 +4177,16 @@ mod program {
                     }
                 }
                 if fired & member_bit(sounding) != 0 {
-                    if let Some((opened, waiting)) = &mut machine.sound {
-                        while let Ok(Some(_)) = opened.stream.take_notify(&mut opened.audio) {}
-                        let _ = waiting.feed(&mut Ring(&mut opened.stream));
+                    let fate = machine
+                        .sound
+                        .as_mut()
+                        .map(|playback| playback.drain_notices().and_then(|()| playback.feed()));
+                    if let Some(Err(_)) = fate {
+                        silenced(
+                            &mut machine.sound,
+                            (self.set, machine.slot, &self.store),
+                            &mut self.notes,
+                        );
                     }
                 }
             }
@@ -4428,6 +4236,7 @@ mod program {
                 themes,
                 notes,
                 pool,
+                store,
                 ..
             } = self;
             let (set, looks) = (*set, (desktop.scale(), themes.active()));
@@ -4435,9 +4244,8 @@ mod program {
             let mut damage = Region::new();
             let machine = &mut machines[n];
             let (id, name, ticket) = (machine.id, machine.name.as_str(), machine.ticket);
-            let (run, sound_at) = (machine.run.as_mut()?, (set, machine.slot));
-            let mut settled = Settled::default();
-            let mut leave = None;
+            let (run, sound_at) = (machine.run.as_mut()?, (set, machine.slot, &**store));
+            let (mut settled, mut leave) = (Settled::default(), None);
             let target = blocks.as_ref().map(|blocks| blocks.target);
             while let Some(event) = run.host.event() {
                 match owned(id, &event, target) {
@@ -4487,7 +4295,7 @@ mod program {
                     heard @ (HostEvent::Stopped { .. } | HostEvent::Seen(_)) => {
                         if let Some(win) = machine.debugger.as_deref_mut() {
                             if let Some(ask) = debugger_heard(win, heard, looks) {
-                                relay(&mut run.host, &mut win.debugger, ask);
+                                relay(&mut run.host, win, ask, client, looks);
                             }
                         }
                     }
@@ -4584,14 +4392,13 @@ mod program {
             if let Some(win) = &mut self.sheet {
                 win.present(client)?;
             }
-            for win in self
-                .machines
-                .iter_mut()
-                .filter_map(|machine| machine.debugger.as_deref_mut())
-            {
-                present(&mut win.pane, &win.surface, &mut win.owed, client)?;
-                if let Some(dialog) = &mut win.adding {
-                    present(&mut dialog.pane, &dialog.surface, &mut dialog.owed, client)?;
+            let looks = (self.desktop.scale(), self.themes.active());
+            let mut lost = Vec::new();
+            for (n, machine) in self.machines.iter_mut().enumerate() {
+                if let Some(win) = machine.debugger.as_deref_mut() {
+                    if let Err(err) = win.present(client, looks) {
+                        lost.push((n, err));
+                    }
                 }
             }
             let failed = self
@@ -4604,6 +4411,9 @@ mod program {
                         .err()
                         .map(|err| (n, err))
                 });
+            for (n, err) in lost {
+                self.debugger_lost(n, err);
+            }
             if let Some((n, err)) = failed {
                 self.stop(n, Some(format!("its window could not be drawn ({err})")));
             }
@@ -4740,6 +4550,21 @@ mod program {
             if let Some(win) = self.sheet.as_mut().filter(|win| win.id() == window_id) {
                 return win.present_deferred(client);
             }
+            let debugging = self
+                .machines
+                .iter_mut()
+                .enumerate()
+                .find_map(|(n, machine)| {
+                    let win = machine.debugger.as_deref_mut()?;
+                    win.owns(window_id)
+                        .then(|| (n, win.frame_returned(client, window_id)))
+                });
+            if let Some((n, presented)) = debugging {
+                if let Err(err) = presented {
+                    self.debugger_lost(n, err);
+                }
+                return Ok(());
+            }
             let failed = self
                 .machines
                 .iter()
@@ -4805,8 +4630,7 @@ mod program {
             for machine in &mut self.machines {
                 machine.window.redraw((scale, theme), drawing);
                 if let Some(win) = machine.debugger.as_deref_mut() {
-                    let damage = whole(&win.pane);
-                    paint_debugger(win, &damage, (scale, theme));
+                    win.relook();
                 }
             }
         }
@@ -4862,24 +4686,13 @@ mod program {
                 .position(|machine| machine.window.pane.id() == window_id)
             {
                 self.machine_event(n, event);
-            } else if let Some((n, dialog)) =
-                self.machines.iter().enumerate().find_map(|(n, machine)| {
-                    let win = machine.debugger.as_deref()?;
-                    if win.pane.id() == window_id {
-                        Some((n, false))
-                    } else {
-                        win.adding
-                            .as_ref()
-                            .filter(|adding| adding.pane.id() == window_id)
-                            .map(|_| (n, true))
-                    }
-                })
-            {
-                if dialog {
-                    self.adding_event(n, event);
-                } else {
-                    self.debug_event(n, event);
-                }
+            } else if let Some(n) = self.machines.iter().position(|machine| {
+                machine
+                    .debugger
+                    .as_deref()
+                    .is_some_and(|win| win.owns(window_id))
+            }) {
+                self.debug_event(n, event);
             } else {
                 app::release_carried(event);
             }
@@ -4966,26 +4779,48 @@ mod program {
     /// playing on silently, and `notes` says so; the machine in `slot` had its
     /// notifications on `set`.
     fn play(
-        sound: &mut Option<(Opened, Sound)>,
+        sound: &mut Option<Playback>,
         pcm: &[u8],
-        (set, slot): (u64, usize),
+        (set, slot, store): (u64, usize, &StoreWorker),
         notes: &mut Vec<(String, String)>,
     ) -> Option<u32> {
-        let (opened, waiting) = sound.as_mut()?;
-        let mut ring = Ring(&mut opened.stream);
-        if waiting.take(pcm, &mut ring).is_ok() {
-            return Some(waiting.fill(&mut ring));
+        let playback = sound.as_mut()?;
+        if playback.play(pcm).is_ok() {
+            return Some(playback.queued().unwrap_or(0));
         }
-        if let Some((opened, _)) = sound.take() {
+        silenced(sound, (set, slot, store), notes);
+        None
+    }
+
+    /// A machine's failed sound stream closed, the machine playing on
+    /// silently and `notes` saying so; the machine in `slot` had its
+    /// notifications on `set`, and `store` closes the stream.
+    fn silenced(
+        sound: &mut Option<Playback>,
+        (set, slot, store): (u64, usize, &StoreWorker),
+        notes: &mut Vec<(String, String)>,
+    ) {
+        if let Some(playback) = sound.take() {
             let [_, _, sounding] = machine_tokens(slot);
-            unwatch_sound(set, &opened, sounding);
-            opened.close();
+            unwatch_sound(set, &playback, sounding);
+            close_off_loop(store, playback);
         }
         notes.push((
             String::from("The machine went silent"),
             String::from("Its sound stream failed; it plays on silently."),
         ));
-        None
+    }
+
+    /// `playback` closed on `store`'s worker, so the window loop never waits
+    /// on the audio service; here only where the worker has no room.
+    fn close_off_loop(store: &StoreWorker, playback: Playback) {
+        if let Err(Job::Close {
+            playback: Some(playback),
+        }) = store.submit(Job::Close {
+            playback: Some(playback),
+        }) {
+            playback.close();
+        }
     }
 
     /// Make `change` to machine `id` of `library`: whether it was made.
@@ -5001,12 +4836,12 @@ mod program {
     }
 
     /// Take a stream's notifications off wait-set `set`.
-    fn unwatch_sound(set: u64, opened: &Opened, token: u64) {
+    fn unwatch_sound(set: u64, playback: &Playback, token: u64) {
         let _ = tairix_rt::waitset_ctl(
             set,
             WaitSetOp::Del,
             WaitSourceKind::Port,
-            opened.stream.notify_port(),
+            playback.notify_port(),
             token,
         );
     }

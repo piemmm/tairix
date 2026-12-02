@@ -1,6 +1,6 @@
 [package]
 name = "tairix-machines"
-description = "TAIRiX machine library (plans/BEEB.md §6): the emulators' record of their machines in two alternate blobs, each machine's last screen and snapshot, the library window of machine cards, how a machine stands, the suspends holding a window open until kept, the new-machine assistant, a card's menu and the input held past a worker's credit. no_std + alloc, forbids unsafe."
+description = "TAIRiX machine library (plans/BEEB.md §6): the emulators' record of their machines in two alternate blobs, each machine's last screen and snapshot, the library window of machine cards, how a machine stands, the suspends holding a window open until kept, the new-machine assistant, a card's menu, the input held past a worker's credit and the debugger window's frame. no_std + alloc, forbids unsafe."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -25,6 +25,8 @@ tairix-crt = { path = "../crt", version = "=0.0.0" }
 # The window's controls: the cards, the commands, the scrollbar, the band, the
 # assistant's form.
 tairix-controls = { path = "../controls", version = "=0.0.0" }
+# The debugger frame's panes are written in the monospace face.
+tairix-font = { path = "../font", version = "=0.0.0" }
 tairix-geometry = { path = "../geometry", version = "=0.0.0" }
 tairix-icon = { path = "../icon", version = "=0.0.0" }
 tairix-input = { path = "../input", version = "=0.0.0" }

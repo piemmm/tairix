@@ -9,21 +9,23 @@
 mod adding;
 pub mod shown;
 
-pub use adding::{Adding, Answer as Added, TITLE as ADDING_TITLE};
+pub use adding::{entry, Kind};
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use tairix_controls::{Button, ButtonAction, ControlState, Keystroke, TextAction, TextField};
-use tairix_font::BitmapFont;
-use tairix_geometry::{Point, Rect, Region, Scale};
-use tairix_input::{InputEvent, Key, Modifiers, NamedKey, PointerButton};
-use tairix_raster::{Color, Surface};
-use tairix_theme::{TextRole, Theme};
+use tairix_geometry::{Rect, Region, Scale};
+use tairix_input::InputEvent;
+use tairix_machines::debugger::{
+    self, Action, Field, Frame, Layout, Pane, Scrolled, Shape, View, GUTTER_CELLS, MEMORY_ROW_BYTES,
+};
+use tairix_raster::Surface;
+use tairix_theme::Theme;
 
 use super::address;
 use crate::cpu::{linear, Regs, Seg};
-use crate::debug::probe::{Breakpoint, Go, Reason};
+use crate::debug::probe::{Breakpoint, Go, Reason, MOST_BREAKPOINTS};
 use crate::debug::Registers;
 use crate::link::debug::{Look, Seen, MOST_AFTER, MOST_BEFORE, MOST_MEMORY, MOST_STACK};
 
@@ -31,7 +33,7 @@ use crate::link::debug::{Look, Seen, MOST_AFTER, MOST_BEFORE, MOST_MEMORY, MOST_
 pub const TITLE: &str = "Debugger";
 
 /// What the window asks of the machine it debugs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ask {
     /// Stop it.
     Break,
@@ -39,8 +41,9 @@ pub enum Ask {
     Go(Go),
     /// Hold a breakpoint.
     Add(Breakpoint),
-    /// Hold one no more.
-    Remove(Breakpoint),
+    /// Hold one no more: the entry the list held, put back should the
+    /// machine refuse.
+    Remove(Entry),
     /// Read what the window shows.
     Look(Look),
     /// Open the dialog that adds a breakpoint.
@@ -64,95 +67,12 @@ struct Shown {
     text: String,
 }
 
-/// The controls along the window's top.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Control {
-    Continue,
-    Break,
-    Step,
-    StepOver,
-    StepOut,
-    Add,
-}
-
-const CONTROLS: [(Control, &str); 6] = [
-    (Control::Continue, "Continue"),
-    (Control::Break, "Break"),
-    (Control::Step, "Step"),
-    (Control::StepOver, "Step Over"),
-    (Control::StepOut, "Step Out"),
-    (Control::Add, "Add Breakpoint\u{2026}"),
-];
-
-/// The address fields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Field {
-    Code,
-    Memory,
-}
-
-/// Bytes a memory row shows.
-const ROW_BYTES: u16 = 16;
-/// Lines a wheel's detent scrolls.
-const DETENT_LINES: i32 = 3;
-/// Cells the listing's gutter takes: the breakpoint mark and a space.
-const GUTTER_CELLS: u32 = 2;
-
-/// Where everything lies.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Layout {
-    buttons: [Rect; 6],
-    status: Rect,
-    fields: [Rect; 2],
-    code: Rect,
-    memory: Rect,
-    registers: Rect,
-    stack: Rect,
-    breakpoints: Rect,
-    /// A text line's height and a cell's width.
-    line: u32,
-    cell: u32,
-}
-
-impl Layout {
-    /// The lines `pane` holds below its heading.
-    const fn rows(&self, pane: Rect) -> u32 {
-        pane.height.saturating_sub(self.line) / if self.line == 0 { 1 } else { self.line }
-    }
-
-    /// The rect of line `n` of `pane`'s body.
-    fn row(&self, pane: Rect, n: u32) -> Rect {
-        let top = pane
-            .top()
-            .saturating_add_unsigned(self.line.saturating_mul(n.saturating_add(1)));
-        Rect::new(pane.left(), top, pane.width, self.line)
-    }
-
-    /// The body line of `pane` `point` lies on.
-    fn row_at(&self, pane: Rect, point: Point) -> Option<u32> {
-        if !pane.contains(point) || self.line == 0 {
-            return None;
-        }
-        let down = u32::try_from(point.y - pane.top()).ok()?;
-        (down / self.line).checked_sub(1)
-    }
-}
-
-/// Whether a look is out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Looking {
-    /// None is.
-    Idle,
-    /// One is.
-    Out,
-    /// One is, and another is wanted once it is answered.
-    Stale,
-}
+/// The lower panes: the stack, then the breakpoint list.
+const STACK: usize = 0;
+const BREAKPOINTS: usize = 1;
 
 /// The window's state.
 pub struct Debugger {
-    fitted: bool,
-    running: bool,
     reason: Option<Reason>,
     registers: Option<Registers>,
     /// The registers at the stop before, which what changed is shown against.
@@ -162,19 +82,18 @@ pub struct Debugger {
     listing: Vec<Shown>,
     /// The listing's lines before the one at `code`.
     leading: usize,
-    /// Where memory is read from, and what it held.
+    /// Where memory is read from, where the bytes shown were read from, and
+    /// what they held.
     memory: Option<(u16, u16)>,
+    bytes_at: (u16, u16),
     bytes: Vec<u8>,
     /// SS:SP at the last look, and the words there.
     stack_at: (u16, u16),
     stack: Vec<u8>,
     entries: Vec<Entry>,
-    looking: Looking,
-    buttons: [Button; 6],
-    fields: [TextField; 2],
-    focus: Option<Field>,
-    pointer: Point,
-    size: (u32, u32),
+    /// The look out, or the last one asked.
+    asked: Option<Look>,
+    frame: Frame<2>,
 }
 
 impl Debugger {
@@ -182,9 +101,11 @@ impl Debugger {
     /// large, its machine running.
     #[must_use]
     pub fn new(fitted: bool, size: (u32, u32)) -> Self {
-        let mut debugger = Self {
-            fitted,
-            running: true,
+        let shape = Shape {
+            register_lines: if fitted { 15 } else { 5 },
+            breakpoints: BREAKPOINTS,
+        };
+        Self {
             reason: None,
             registers: None,
             before: None,
@@ -192,22 +113,14 @@ impl Debugger {
             listing: Vec::new(),
             leading: 0,
             memory: None,
+            bytes_at: (0, 0),
             bytes: Vec::new(),
             stack_at: (0, 0),
             stack: Vec::new(),
             entries: Vec::new(),
-            looking: Looking::Idle,
-            buttons: CONTROLS.map(|(_, label)| Button::labelled(label)),
-            fields: [
-                TextField::new().with_placeholder("CS:IP"),
-                TextField::new().with_placeholder("DS:0000"),
-            ],
-            focus: None,
-            pointer: Point::ORIGIN,
-            size,
-        };
-        debugger.enable();
-        debugger
+            asked: None,
+            frame: Frame::new(shape, ["CS:IP", "DS:0000"], size),
+        }
     }
 
     /// The breakpoints held, in the order they were added.
@@ -225,174 +138,40 @@ impl Debugger {
     /// Whether the machine runs, as far as the window knows.
     #[must_use]
     pub const fn running(&self) -> bool {
-        self.running
+        self.frame.running()
     }
 
-    fn enable(&mut self) {
-        for ((control, _), button) in CONTROLS.iter().zip(&mut self.buttons) {
-            let usable = match control {
-                Control::Break => self.running,
-                Control::Add => true,
-                _ => !self.running,
-            };
-            button.set_state(if usable {
-                ControlState::default()
-            } else {
-                ControlState::disabled()
-            });
-        }
+    fn layout(&self, looks: (Scale, &Theme)) -> Layout<2> {
+        self.frame.layout(looks)
     }
 
-    fn font(scale: Scale, theme: &Theme) -> BitmapFont {
-        BitmapFont::for_role(theme.fonts(), TextRole::Monospace, scale)
-    }
-
-    /// Where everything lies at `size`.
-    fn layout(&self, (scale, theme): (Scale, &Theme)) -> Layout {
-        let font = Self::font(scale, theme);
-        let (line, cell) = (font.line_height().max(1), font.cell_width().max(1));
-        let gap = scale.scale_length(theme.metrics().control_gap);
-        let height = Button::height(scale, theme);
-        let (width, tall) = self.size;
-        let mut x = gap;
-        let buttons = core::array::from_fn(|n| {
-            let width = self.buttons[n].measured_width(scale, theme);
-            let rect = Rect::new(
-                i32::try_from(x).unwrap_or(0),
-                i32::try_from(gap).unwrap_or(0),
-                width,
-                height,
-            );
-            x = x.saturating_add(width).saturating_add(gap);
-            rect
-        });
-        let top = gap.saturating_mul(2).saturating_add(height);
-        let status = Rect::new(
-            i32::try_from(x).unwrap_or(0),
-            i32::try_from(gap).unwrap_or(0),
-            width.saturating_sub(x).saturating_sub(gap),
-            height,
-        );
-        let left_width = width.saturating_mul(3) / 5;
-        let below = tall.saturating_sub(top).saturating_sub(gap);
-        let column = |left: u32, width: u32, share: u32, at: u32| {
-            Rect::new(
-                i32::try_from(left).unwrap_or(0),
-                i32::try_from(top.saturating_add(at)).unwrap_or(0),
-                width,
-                below.saturating_mul(share) / 100,
-            )
-        };
-        let left = gap;
-        let lw = left_width.saturating_sub(gap.saturating_mul(2));
-        let right = left_width;
-        let rw = width.saturating_sub(left_width).saturating_sub(gap);
-        let code_share = 62;
-        let code = column(left, lw, code_share, 0);
-        let memory_top = code.height.saturating_add(gap);
-        let memory = Rect::new(
-            code.left(),
-            code.top().saturating_add_unsigned(memory_top),
-            lw,
-            below.saturating_sub(memory_top),
-        );
-        let fpu_lines = if self.fitted { 10 } else { 0 };
-        let registers = Rect::new(
-            i32::try_from(right).unwrap_or(0),
-            code.top(),
-            rw,
-            line.saturating_mul(6 + fpu_lines),
-        );
-        let rest_top = registers.height.saturating_add(gap);
-        let rest = below.saturating_sub(rest_top);
-        let stack = Rect::new(
-            registers.left(),
-            registers.top().saturating_add_unsigned(rest_top),
-            rw,
-            rest / 2,
-        );
-        let breakpoints = Rect::new(
-            registers.left(),
-            stack
-                .top()
-                .saturating_add_unsigned(stack.height.saturating_add(gap)),
-            rw,
-            rest.saturating_sub(stack.height).saturating_sub(gap),
-        );
-        let field = |pane: Rect| {
-            let at = cell.saturating_mul(9);
-            Rect::new(
-                pane.left().saturating_add_unsigned(at),
-                pane.top(),
-                pane.width.saturating_sub(at).min(cell.saturating_mul(18)),
-                line,
-            )
-        };
-        Layout {
-            buttons,
-            status,
-            fields: [field(code), field(memory)],
-            code,
-            memory,
-            registers,
-            stack,
-            breakpoints,
-            line,
-            cell,
-        }
-    }
-
-    /// What a look at the window as it lies asks for.
-    fn look(&self, layout: &Layout) -> Look {
-        let rows = layout.rows(layout.code);
-        let before = u8::try_from(rows / 4)
-            .unwrap_or(MOST_BEFORE)
-            .min(MOST_BEFORE);
-        let after = u8::try_from(rows.saturating_sub(u32::from(before)))
-            .unwrap_or(MOST_AFTER)
-            .clamp(1, MOST_AFTER);
-        let memory_rows = u16::try_from(layout.rows(layout.memory)).unwrap_or(u16::MAX);
-        let bytes = memory_rows.saturating_mul(ROW_BYTES).min(MOST_MEMORY);
-        let stack = u8::try_from(layout.rows(layout.stack))
-            .unwrap_or(MOST_STACK)
-            .min(MOST_STACK);
-        Look {
+    /// What a look at the window as it lies asks for, kept as the look out.
+    fn look(&mut self, layout: &Layout<2>) -> Look {
+        let look = Look {
             number: 0,
             code: self.code,
-            lines: (before, after),
+            lines: layout.listing_lines((MOST_BEFORE, MOST_AFTER)),
             memory: self.memory.unwrap_or_default(),
-            bytes,
-            stack,
-        }
+            bytes: layout.memory_bytes(MOST_MEMORY),
+            stack: layout.rows_within(layout.lower[STACK], MOST_STACK),
+        };
+        self.asked = Some(look);
+        look
     }
 
     /// A look, where the processor is stopped and none is out; one wanted
     /// once the one out is answered otherwise.
     fn want(&mut self, looks: (Scale, &Theme)) -> Option<Ask> {
-        if self.running {
+        if !self.frame.want() {
             return None;
         }
-        if self.looking != Looking::Idle {
-            self.looking = Looking::Stale;
-            return None;
-        }
-        self.looking = Looking::Out;
-        Some(Ask::Look(self.look(&self.layout(looks))))
-    }
-
-    /// The window is `size` pixels large now: a look, if it shows more or
-    /// less than it did.
-    pub fn resize(&mut self, size: (u32, u32), looks: (Scale, &Theme)) -> Option<Ask> {
-        let shown = self.look(&self.layout(looks));
-        self.size = size;
-        (self.look(&self.layout(looks)) != shown)
-            .then(|| self.want(looks))
-            .flatten()
+        let layout = self.layout(looks);
+        Some(Ask::Look(self.look(&layout)))
     }
 
     /// The whole window, as damage.
     fn whole(&self, damage: &mut Region) {
-        damage.add(Rect::new(0, 0, self.size.0, self.size.1));
+        damage.add(self.frame.whole());
     }
 
     /// The processor stopped, `reason` why: the window shows where, asking
@@ -412,23 +191,15 @@ impl Debugger {
         }
         self.before = self.registers.replace(registers);
         self.reason = Some(reason);
-        self.running = false;
-        self.enable();
+        self.frame.stopped();
         self.want(looks)
     }
 
     /// The machine was reset: it runs, and no look at the stop it left is
     /// answered.
     pub fn runs(&mut self, damage: &mut Region) {
-        self.running = true;
-        self.looking = Looking::Idle;
-        self.enable();
+        self.frame.runs();
         self.whole(damage);
-    }
-
-    /// The look asked could not be sent: none is out.
-    pub fn unanswered(&mut self) {
-        self.looking = Looking::Idle;
     }
 
     /// A look's answer: shown, and the look wanted meanwhile asked.
@@ -439,10 +210,9 @@ impl Debugger {
         damage: &mut Region,
     ) -> Option<Ask> {
         let layout = self.layout(looks);
-        for pane in [layout.code, layout.memory, layout.stack] {
+        for pane in [layout.code, layout.memory, layout.lower[STACK]] {
             damage.add(pane);
         }
-        let stale = core::mem::replace(&mut self.looking, Looking::Idle) == Looking::Stale;
         let listing = seen.listing;
         self.listing = listing
             .lines()
@@ -453,15 +223,17 @@ impl Debugger {
             })
             .collect();
         self.leading = usize::from(listing.before);
+        self.bytes_at = self.asked.map(|look| look.memory).unwrap_or_default();
         self.bytes = seen.memory.to_vec();
         if let Some(regs) = self.registers.as_ref().map(|registers| registers.regs) {
             self.stack_at = (regs.sreg(Seg::Ss), regs.sp());
         }
         self.stack = seen.stack.to_vec();
-        if stale {
-            return self.want(looks);
+        if !self.frame.answered() {
+            return None;
         }
-        None
+        let layout = self.layout(looks);
+        Some(Ask::Look(self.look(&layout)))
     }
 
     /// Holds `entry`, the dialog having made it: the breakpoint to add,
@@ -473,17 +245,56 @@ impl Debugger {
         damage: &mut Region,
     ) -> Option<Ask> {
         let layout = self.layout(looks);
-        damage.add(layout.breakpoints);
+        damage.add(layout.lower[BREAKPOINTS]);
         damage.add(layout.code);
         self.hold(entry)
     }
 
-    fn hold(&mut self, entry: Entry) -> Option<Ask> {
-        if self
-            .entries
+    /// The machine's host would not take `ask`: what the window noted of it
+    /// is undone, and why said.
+    pub fn refused(&mut self, ask: Ask, looks: (Scale, &Theme), damage: &mut Region) {
+        let layout = self.layout(looks);
+        let said = match ask {
+            Ask::Add(breakpoint) => {
+                self.entries.retain(|held| held.breakpoint != breakpoint);
+                Some(if self.entries.len() >= MOST_BREAKPOINTS {
+                    format!("No more breakpoints: the machine holds {MOST_BREAKPOINTS} at most")
+                } else {
+                    String::from("The breakpoint was not added: the machine is busy")
+                })
+            }
+            Ask::Remove(entry) => {
+                if !self.held(entry.breakpoint) {
+                    self.entries.push(entry);
+                }
+                Some(String::from(
+                    "The breakpoint was not removed: the machine is busy",
+                ))
+            }
+            Ask::Go(_) => {
+                self.frame.stopped();
+                self.whole(damage);
+                Some(String::from("The machine was not sent on: it is busy"))
+            }
+            Ask::Look(_) => {
+                self.frame.unanswered();
+                None
+            }
+            Ask::Break | Ask::AddBreakpoint => None,
+        };
+        damage.add(layout.lower[BREAKPOINTS]);
+        damage.add(layout.code);
+        self.frame.notify(said, looks, damage);
+    }
+
+    fn held(&self, breakpoint: Breakpoint) -> bool {
+        self.entries
             .iter()
-            .any(|held| held.breakpoint == entry.breakpoint)
-        {
+            .any(|entry| entry.breakpoint == breakpoint)
+    }
+
+    fn hold(&mut self, entry: Entry) -> Option<Ask> {
+        if self.held(entry.breakpoint) {
             return None;
         }
         let ask = Ask::Add(entry.breakpoint);
@@ -492,7 +303,7 @@ impl Debugger {
     }
 
     fn remove(&mut self, at: usize) -> Option<Ask> {
-        (at < self.entries.len()).then(|| Ask::Remove(self.entries.remove(at).breakpoint))
+        (at < self.entries.len()).then(|| Ask::Remove(self.entries.remove(at)))
     }
 
     /// Adds a code breakpoint at listing line `n`, or removes the one there.
@@ -508,7 +319,7 @@ impl Debugger {
             Some(at) => self.remove(at),
             None => self.hold(Entry {
                 breakpoint,
-                at: alloc::format!("{cs:04X}:{ip:04X}"),
+                at: format!("{cs:04X}:{ip:04X}"),
             }),
         }
     }
@@ -524,14 +335,14 @@ impl Debugger {
                 let segment = u16::from_str_radix(segment, 16).ok()?;
                 let offset = addr.checked_sub(u32::from(segment) << 4)?;
                 let offset = u16::try_from(offset).ok()?;
-                Some(alloc::format!("{segment:04X}:{offset:04X}"))
+                Some(format!("{segment:04X}:{offset:04X}"))
             })
-            .unwrap_or_else(|| alloc::format!("{addr:05X}h"))
+            .unwrap_or_else(|| format!("{addr:05X}h"))
     }
 
     /// The status line: running, or why it stopped.
     fn status(&self) -> String {
-        match (&self.reason, &self.registers, self.running) {
+        match (&self.reason, &self.registers, self.running()) {
             (Some(reason), Some(registers), false) => {
                 shown::reason(reason, registers, |addr| self.place(addr))
             }
@@ -539,288 +350,55 @@ impl Debugger {
         }
     }
 
-    /// Sends the machine on as `go` says.
-    fn go(&mut self, go: Go) -> Option<Ask> {
-        if self.running {
-            return None;
-        }
-        self.running = true;
-        self.enable();
-        Some(Ask::Go(go))
-    }
-
-    fn control(&mut self, control: Control) -> Option<Ask> {
-        match control {
-            Control::Continue => self.go(Go::Continue),
-            Control::Step => self.go(Go::Step),
-            Control::StepOver => self.go(Go::StepOver),
-            Control::StepOut => self.go(Go::StepOut),
-            Control::Break => self.running.then_some(Ask::Break),
-            Control::Add => Some(Ask::AddBreakpoint),
-        }
-    }
-
-    /// Takes `event` at monotonic `at_ns`: what it asks of the machine, if
-    /// anything. What it changed is added to `damage`.
-    pub fn on_input(
-        &mut self,
-        event: &InputEvent,
-        at_ns: u64,
-        looks: (Scale, &Theme),
-        damage: &mut Region,
-    ) -> Option<Ask> {
-        let layout = self.layout(looks);
-        if let Some(stroke) = Keystroke::pressed(*event, at_ns) {
-            return self.on_key(stroke.key, stroke.modifiers, &layout, looks, damage);
-        }
-        match *event {
-            InputEvent::PointerMoved { to } => self.pointer = to,
-            InputEvent::PointerScrolled { dy, .. } => {
-                let ask = self.scroll(dy, &layout, looks);
-                return ask;
+    /// The listing or memory moved by `lines`.
+    fn scroll(&mut self, pane: Scrolled, lines: i32, looks: (Scale, &Theme)) -> Option<Ask> {
+        match pane {
+            Scrolled::Code => {
+                self.code.1 = debugger::scrolled(&self.listing, self.leading, lines)?.ip;
             }
-            InputEvent::PointerPressed {
-                button: PointerButton::Primary,
-            } => {
-                if let Some(ask) = self.press(&layout, damage) {
-                    return Some(ask);
-                }
+            Scrolled::Memory => {
+                let (segment, offset) = self.memory?;
+                let step = i32::from(MEMORY_ROW_BYTES).saturating_mul(lines);
+                let offset = offset.wrapping_add_signed(i16::try_from(step).unwrap_or(0));
+                self.memory = Some((segment, offset));
             }
-            _ => {}
-        }
-        for (n, field) in self.fields.iter_mut().enumerate() {
-            field.on_pointer(event, layout.fields[n], looks.0, looks.1, damage);
-        }
-        let mut ask = None;
-        for (n, button) in self.buttons.iter_mut().enumerate() {
-            if button.on_pointer(event, layout.buttons[n], damage) == Some(ButtonAction::Activated)
-            {
-                ask = Some(CONTROLS[n].0);
-            }
-        }
-        let ask = ask.and_then(|control| self.control(control));
-        if ask.is_some() {
-            damage.add(Rect::new(0, 0, self.size.0, self.size.1));
-        }
-        ask
-    }
-
-    /// A press: focuses the field under the pointer, or acts on the pane
-    /// line it lies on.
-    fn press(&mut self, layout: &Layout, damage: &mut Region) -> Option<Ask> {
-        let focus = [Field::Code, Field::Memory]
-            .into_iter()
-            .zip(layout.fields)
-            .find(|(_, rect)| rect.contains(self.pointer))
-            .map(|(field, _)| field);
-        self.set_focus(focus, layout, damage);
-        if focus.is_some() {
-            return None;
-        }
-        let gutter = layout.cell.saturating_mul(GUTTER_CELLS);
-        if let Some(n) = layout.row_at(layout.code, self.pointer) {
-            let x = u32::try_from(self.pointer.x - layout.code.left()).unwrap_or(u32::MAX);
-            if x < gutter {
-                damage.add(layout.code);
-                damage.add(layout.breakpoints);
-                return self.toggle_line(usize::try_from(n).ok()?);
-            }
-        }
-        if let Some(n) = layout.row_at(layout.breakpoints, self.pointer) {
-            let mark = layout.breakpoints.right().saturating_sub_unsigned(gutter);
-            if self.pointer.x >= mark {
-                damage.add(layout.code);
-                damage.add(layout.breakpoints);
-                return self.remove(usize::try_from(n).ok()?);
-            }
-        }
-        None
-    }
-
-    fn set_focus(&mut self, focus: Option<Field>, layout: &Layout, damage: &mut Region) {
-        if self.focus == focus {
-            return;
-        }
-        self.focus = focus;
-        for (n, field) in self.fields.iter_mut().enumerate() {
-            field.set_focused(focus == Some([Field::Code, Field::Memory][n]));
-            damage.add(layout.fields[n]);
-        }
-    }
-
-    /// The wheel turned `dy` scroll units over the pointer: the listing or
-    /// memory moves by lines.
-    fn scroll(&mut self, dy: i32, layout: &Layout, looks: (Scale, &Theme)) -> Option<Ask> {
-        if self.running || dy == 0 {
-            return None;
-        }
-        let detent = tairix_abi::driver::input::SCROLL_UNITS_PER_DETENT.max(1);
-        let lines = (dy.saturating_mul(DETENT_LINES) / detent).clamp(-64, 64);
-        let lines = if lines == 0 { dy.signum() } else { lines };
-        if layout.code.contains(self.pointer) {
-            let target = self
-                .leading
-                .saturating_add_signed(isize::try_from(lines).unwrap_or(0));
-            let line = self.listing.get(target).or_else(|| {
-                if lines < 0 {
-                    self.listing.first()
-                } else {
-                    self.listing.last()
-                }
-            })?;
-            self.code.1 = line.ip;
-        } else if layout.memory.contains(self.pointer) {
-            let (segment, offset) = self.memory?;
-            let step = i32::from(ROW_BYTES).saturating_mul(lines);
-            let offset = offset.wrapping_add_signed(i16::try_from(step).unwrap_or(0));
-            self.memory = Some((segment, offset));
-        } else {
-            return None;
         }
         self.want(looks)
     }
 
-    fn on_key(
-        &mut self,
-        key: Key,
-        modifiers: Modifiers,
-        layout: &Layout,
-        looks: (Scale, &Theme),
-        damage: &mut Region,
-    ) -> Option<Ask> {
-        if let Some(focus) = self.focus {
-            let n = usize::from(focus == Field::Memory);
-            let action = self.fields[n].on_key(key, modifiers, layout.fields[n], damage);
-            return match action {
-                Some(TextAction::Submitted) => self.navigate(focus, layout, looks, damage),
-                Some(TextAction::Cancelled) => {
-                    self.set_focus(None, layout, damage);
-                    None
-                }
-                _ => None,
-            };
-        }
-        let shift = modifiers.shift;
-        let ask = match key {
-            Key::Named(NamedKey::Function { number: 5 }) if self.running => Some(Ask::Break),
-            Key::Named(NamedKey::Function { number: 5 }) => self.go(Go::Continue),
-            Key::Named(NamedKey::Function { number: 10 }) => self.go(Go::StepOver),
-            Key::Named(NamedKey::Function { number: 11 }) if shift => self.go(Go::StepOut),
-            Key::Named(NamedKey::Function { number: 11 }) => self.go(Go::Step),
-            Key::Named(NamedKey::Function { number: 9 }) => self.toggle_line(self.leading),
-            _ => None,
-        };
-        if ask.is_some() {
-            damage.add(Rect::new(0, 0, self.size.0, self.size.1));
-        }
-        ask
-    }
-
-    /// Goes where field `field` names: its pane reads from there.
+    /// Goes where field `field` names: its pane reads from there, once the
+    /// machine has stopped.
     fn navigate(
         &mut self,
         field: Field,
-        layout: &Layout,
         looks: (Scale, &Theme),
         damage: &mut Region,
     ) -> Option<Ask> {
-        let regs = self.registers.as_ref()?.regs;
-        let n = usize::from(field == Field::Memory);
-        let typed = self.fields[n].text();
-        let Some(place) = address::parse(typed, &regs) else {
-            self.fields[n].set_message(Some(String::from("Not an address")));
-            damage.add(layout.fields[n]);
-            return None;
+        let regs = self.registers.as_ref().map(|registers| &registers.regs);
+        let segment = match field {
+            Field::Code => regs.map(|_| self.code.0),
+            Field::Memory => self.memory.map(|(segment, _)| segment),
         };
-        self.fields[n].set_message(None);
-        let at = match field {
-            Field::Code => {
-                self.code = place.resolve(self.code.0);
-                self.code
-            }
-            Field::Memory => {
-                let segment = self
-                    .memory
-                    .map_or(regs.sreg(Seg::Ds), |(segment, _)| segment);
-                let at = place.resolve(segment);
-                self.memory = Some(at);
-                at
+        let place =
+            address::parse(self.frame.text(field), regs).and_then(|place| place.resolve(segment));
+        let at = match place {
+            Ok(at) => at,
+            Err(why) => {
+                self.frame.notify(Some(String::from(why)), looks, damage);
+                return None;
             }
         };
-        self.fields[n].set_text(alloc::format!("{:04X}:{:04X}", at.0, at.1));
-        self.set_focus(None, layout, damage);
+        match field {
+            Field::Code => self.code = at,
+            Field::Memory => self.memory = Some(at),
+        }
+        self.frame
+            .set_text(field, format!("{:04X}:{:04X}", at.0, at.1));
+        self.frame.unfocus(&self.layout(looks), damage);
         self.want(looks)
     }
 
-    /// Paints what `damage` covers.
-    pub fn render(&self, surface: &mut Surface, damage: &Region, (scale, theme): (Scale, &Theme)) {
-        let layout = self.layout((scale, theme));
-        let palette = theme.palette();
-        let font = Self::font(scale, theme);
-        let paints = |rect: Rect| damage.intersects(rect);
-        let whole = Rect::new(0, 0, self.size.0, self.size.1);
-        if paints(whole) {
-            fill(
-                surface,
-                whole.intersection(&damage.bounds()),
-                Color::from(palette.surface),
-            );
-        }
-        for (n, button) in self.buttons.iter().enumerate() {
-            if paints(layout.buttons[n]) {
-                button.render(surface, layout.buttons[n], scale, theme);
-            }
-        }
-        let ink = Color::from(if self.running {
-            palette.on_surface_muted
-        } else {
-            palette.on_surface
-        });
-        if paints(layout.status) {
-            let text = self.status();
-            let shown = font.elide_to_width(&text, layout.status.width).0;
-            let y = font.centred_top(layout.status.top(), layout.status.height);
-            font.draw_text(
-                surface,
-                layout.status.left(),
-                y,
-                shown,
-                Color::from(palette.on_surface),
-            );
-        }
-        let pane = Pane {
-            layout: &layout,
-            font,
-            ink,
-            muted: Color::from(palette.on_surface_muted),
-            changed: Color::from(palette.accent),
-            plate: Color::from(palette.surface_raised),
-            mark: Color::from(palette.danger),
-            current: Color::from(palette.selection_fill),
-        };
-        if paints(layout.code) {
-            self.render_code(surface, &pane);
-        }
-        if paints(layout.memory) {
-            self.render_memory(surface, &pane);
-        }
-        if paints(layout.registers) {
-            self.render_registers(surface, &pane);
-        }
-        if paints(layout.stack) {
-            self.render_stack(surface, &pane);
-        }
-        if paints(layout.breakpoints) {
-            self.render_breakpoints(surface, &pane);
-        }
-        for (n, field) in self.fields.iter().enumerate() {
-            if paints(layout.fields[n]) {
-                field.render(surface, layout.fields[n], scale, theme);
-            }
-        }
-    }
-
-    fn render_code(&self, surface: &mut Surface, pane: &Pane<'_>) {
+    fn render_code(&self, surface: &mut Surface, pane: &Pane<'_, 2>) {
         let rect = pane.layout.code;
         pane.plate(surface, rect, "Code");
         let rows = pane.layout.rows(rect);
@@ -828,14 +406,10 @@ impl Debugger {
         for (n, line) in (0..rows).zip(&self.listing) {
             let row = pane.layout.row(rect, n);
             if Some(line.ip) == current {
-                fill(surface, row, pane.current);
+                pane.current_line(surface, row);
             }
-            if self
-                .entries
-                .iter()
-                .any(|entry| entry.breakpoint == Breakpoint::Code(linear(cs, line.ip)))
-            {
-                pane.text(surface, row, 0, "\u{25cf}", pane.mark);
+            if self.held(Breakpoint::Code(linear(cs, line.ip))) {
+                pane.breakpoint_mark(surface, row);
             }
             let text = shown::code_row(cs, line.ip, &line.bytes, &line.text);
             pane.text(surface, row, GUTTER_CELLS, &text, pane.ink);
@@ -847,23 +421,23 @@ impl Debugger {
     fn current_ip(&self) -> Option<u16> {
         self.registers
             .as_ref()
-            .filter(|registers| !self.running && registers.regs.sreg(Seg::Cs) == self.code.0)
+            .filter(|registers| !self.running() && registers.regs.sreg(Seg::Cs) == self.code.0)
             .map(|registers| registers.regs.ip)
     }
 
-    fn render_memory(&self, surface: &mut Surface, pane: &Pane<'_>) {
+    fn render_memory(&self, surface: &mut Surface, pane: &Pane<'_, 2>) {
         let rect = pane.layout.memory;
         pane.plate(surface, rect, "Memory");
-        let (segment, offset) = self.memory.unwrap_or_default();
-        for (n, chunk) in (0..pane.layout.rows(rect)).zip(self.bytes.chunks(usize::from(ROW_BYTES)))
-        {
-            let at = offset.wrapping_add(u16::try_from(n).unwrap_or(0).wrapping_mul(ROW_BYTES));
-            let text = shown::memory_row(segment, at, chunk);
+        let (segment, offset) = self.bytes_at;
+        let rows = self.bytes.chunks(usize::from(MEMORY_ROW_BYTES));
+        for (n, chunk) in (0..pane.layout.rows(rect)).zip(rows) {
+            let down = u16::try_from(n).unwrap_or(0).wrapping_mul(MEMORY_ROW_BYTES);
+            let text = shown::memory_row(segment, offset.wrapping_add(down), chunk);
             pane.text(surface, pane.layout.row(rect, n), 0, &text, pane.ink);
         }
     }
 
-    fn render_registers(&self, surface: &mut Surface, pane: &Pane<'_>) {
+    fn render_registers(&self, surface: &mut Surface, pane: &Pane<'_, 2>) {
         let rect = pane.layout.registers;
         pane.plate(surface, rect, "Registers");
         let Some(registers) = &self.registers else {
@@ -882,8 +456,8 @@ impl Debugger {
         }
     }
 
-    fn render_stack(&self, surface: &mut Surface, pane: &Pane<'_>) {
-        let rect = pane.layout.stack;
+    fn render_stack(&self, surface: &mut Surface, pane: &Pane<'_, 2>) {
+        let rect = pane.layout.lower[STACK];
         pane.plate(surface, rect, "Stack");
         let (segment, sp) = self.stack_at;
         for (n, pair) in (0..pane.layout.rows(rect)).zip(self.stack.as_chunks::<2>().0) {
@@ -894,74 +468,86 @@ impl Debugger {
         }
     }
 
-    fn render_breakpoints(&self, surface: &mut Surface, pane: &Pane<'_>) {
-        let rect = pane.layout.breakpoints;
+    fn render_breakpoints(&self, surface: &mut Surface, pane: &Pane<'_, 2>) {
+        let rect = pane.layout.lower[BREAKPOINTS];
         pane.plate(surface, rect, "Breakpoints");
-        let mark = rect.width / pane.layout.cell.max(1);
-        for (n, entry) in (0..pane.layout.rows(rect)).zip(&self.entries) {
+        let listed = self.frame.listed(pane.layout, self.entries.len());
+        for (n, entry) in (0..pane.layout.rows(rect)).zip(&self.entries[listed]) {
             let row = pane.layout.row(rect, n);
             let text = shown::breakpoint(&entry.breakpoint, &entry.at);
             pane.text(surface, row, 0, &text, pane.ink);
-            pane.text(
-                surface,
-                row,
-                mark.saturating_sub(GUTTER_CELLS),
-                "\u{2715}",
-                pane.muted,
-            );
+            pane.remove_mark(surface, row);
         }
     }
 }
 
-/// What a pane is painted with.
-struct Pane<'a> {
-    layout: &'a Layout,
-    font: BitmapFont,
-    ink: Color,
-    muted: Color,
-    changed: Color,
-    plate: Color,
-    mark: Color,
-    current: Color,
-}
+impl View for Debugger {
+    type Ask = Ask;
+    type Kind = Kind;
 
-impl Pane<'_> {
-    /// The pane's plate and its heading.
-    fn plate(&self, surface: &mut Surface, rect: Rect, heading: &str) {
-        fill(surface, rect, self.plate);
-        let top = Rect::new(rect.left(), rect.top(), rect.width, self.layout.line);
-        self.text(surface, top, 0, heading, self.muted);
+    /// A look, if the window shows more or less than it did.
+    fn resize(&mut self, size: (u32, u32), looks: (Scale, &Theme)) -> Option<Ask> {
+        let rows = |debugger: &Self| {
+            let layout = debugger.layout(looks);
+            [layout.code, layout.memory, layout.lower[STACK]].map(|pane| layout.rows(pane))
+        };
+        let shown = rows(self);
+        self.frame.resize(size);
+        (rows(self) != shown).then(|| self.want(looks)).flatten()
     }
 
-    /// `text` on `row` from cell `cell`, cut to the row.
-    fn text(&self, surface: &mut Surface, row: Rect, cell: u32, text: &str, color: Color) {
-        let x = row
-            .left()
-            .saturating_add_unsigned(self.layout.cell.saturating_mul(cell));
-        let room = row
-            .width
-            .saturating_sub(self.layout.cell.saturating_mul(cell));
-        let shown = self.font.truncate_to_width(text, room);
-        self.font.draw_text(surface, x, row.top(), shown, color);
-    }
-
-    /// `spans` along `row`, a cell between each, those changed in the
-    /// accent.
-    fn spans(&self, surface: &mut Surface, row: Rect, spans: &[shown::Span]) {
-        let mut cell = 0u32;
-        for span in spans {
-            let color = if span.changed { self.changed } else { self.ink };
-            self.text(surface, row, cell, &span.text, color);
-            let width = u32::try_from(span.text.chars().count()).unwrap_or(u32::MAX);
-            cell = cell.saturating_add(width).saturating_add(2);
+    fn on_input(
+        &mut self,
+        event: &InputEvent,
+        at_ns: u64,
+        looks: (Scale, &Theme),
+        damage: &mut Region,
+    ) -> Option<Ask> {
+        let entries = self.entries.len();
+        let action = self.frame.on_input(event, at_ns, looks, entries, damage)?;
+        match action {
+            Action::Break => Some(Ask::Break),
+            Action::Go(go) => Some(Ask::Go(match go {
+                debugger::Go::Continue => Go::Continue,
+                debugger::Go::Step => Go::Step,
+                debugger::Go::StepOver => Go::StepOver,
+                debugger::Go::StepOut => Go::StepOut,
+            })),
+            Action::AddBreakpoint => Some(Ask::AddBreakpoint),
+            Action::Toggle(n) => self.toggle_line(n),
+            Action::ToggleCurrent => self.toggle_line(self.leading),
+            Action::Remove(n) => self.remove(n),
+            Action::Navigate(field) => self.navigate(field, looks, damage),
+            Action::Scroll(pane, lines) => self.scroll(pane, lines, looks),
         }
     }
-}
 
-/// Fills `rect` of `surface`, the part within it.
-fn fill(surface: &mut Surface, rect: Rect, color: Color) {
-    if let (Ok(x), Ok(y)) = (u32::try_from(rect.left()), u32::try_from(rect.top())) {
-        surface.fill_rect(x, y, rect.width, rect.height, color);
+    fn render(&self, surface: &mut Surface, clip: Rect, looks: (Scale, &Theme)) {
+        let layout = self.layout(looks);
+        if layout.within_field(clip) {
+            self.frame.render_fields(surface, (&layout, clip), looks);
+            return;
+        }
+        self.frame
+            .render(surface, (&layout, clip), looks, &self.status());
+        let pane = self.frame.pane(&layout, looks);
+        let paints = |rect: Rect| !rect.intersection(&clip).is_empty();
+        if paints(layout.code) {
+            self.render_code(surface, &pane);
+        }
+        if paints(layout.memory) {
+            self.render_memory(surface, &pane);
+        }
+        if paints(layout.registers) {
+            self.render_registers(surface, &pane);
+        }
+        if paints(layout.lower[STACK]) {
+            self.render_stack(surface, &pane);
+        }
+        if paints(layout.lower[BREAKPOINTS]) {
+            self.render_breakpoints(surface, &pane);
+        }
+        self.frame.render_fields(surface, (&layout, clip), looks);
     }
 }
 

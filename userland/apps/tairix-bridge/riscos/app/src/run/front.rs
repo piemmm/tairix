@@ -15,6 +15,7 @@ use tairix_appdata::{
     collect_published, see_out_published, submit_published, Opening, Publication, PublishWorker,
     Refusal as StoreRefusal, RtHost, Settings as Store,
 };
+use tairix_audio::live::Playback;
 use tairix_collections::OrderedMap;
 use tairix_geometry::{Region, Scale};
 use tairix_input::InputEvent;
@@ -47,6 +48,7 @@ use crate::files::{self, FileWorker, Handed, Start};
 use crate::fonts::{self, FontWorker};
 use crate::hostfs::{self, HostFs};
 use crate::session::{Around, Need, Session};
+use crate::speaker::Speaker;
 
 /// The name this program states its own refusals under: its manifest's.
 pub const APP_NAME: &str = "TAIRiXBridge";
@@ -57,26 +59,29 @@ pub type Client = WindowClient<app::RtWindowTransport>;
 /// Said when a file to run could not be handed to its session.
 const LET_GO_UNHANDED: &str = "a file to run was let go: there was no room to hand it over";
 
-/// Wait-set tokens: the workers', then each session's read and write pipes
-/// and its HostFS worker's wake by its id.
+/// Wait-set tokens: the workers', then each session's read and write pipes,
+/// its HostFS worker's wake and its speaker's notices by its id.
 const FILES_TOKEN: u64 = app::FIRST_APP_TOKEN;
 const FONTS_TOKEN: u64 = FILES_TOKEN + 1;
 const SETTINGS_TOKEN: u64 = FONTS_TOKEN + 1;
 const FIRST_SESSION_TOKEN: u64 = SETTINGS_TOKEN + 1;
+const TOKENS_PER_SESSION: u64 = 4;
 
 /// Session `id`'s tokens.
 struct SessionTokens {
     read: u64,
     write: u64,
     hostfs: u64,
+    sound: u64,
 }
 
 const fn session_tokens(id: SessionId) -> SessionTokens {
-    let first = FIRST_SESSION_TOKEN + 3 * id;
+    let first = FIRST_SESSION_TOKEN + TOKENS_PER_SESSION * id;
     SessionTokens {
         read: first,
         write: first + 1,
         hostfs: first + 2,
+        sound: first + 3,
     }
 }
 
@@ -216,22 +221,28 @@ fn hand_over(hostfs: &HostFs, handed: Handed) {
     }
 }
 
-/// Hand `job` to `worker`, its queue grown where full: false where there
-/// was no room even so.
+/// Hand `job` to `worker`, its queue grown where full.
+///
+/// # Errors
+///
+/// The job, where there was no room even so.
 pub fn submit<S, J, D>(
     worker: &Worker<S, J, D, tairix_util::defer::JobQueue<J, D>>,
     job: J,
     grow: usize,
-) -> bool
+) -> Result<(), J>
 where
     S: Send + 'static,
     J: Send + 'static,
     D: Send + 'static,
 {
-    match worker.submit(job) {
-        Ok(_) => true,
-        Err(job) => worker.grow(grow).is_ok() && worker.submit(job).is_ok(),
+    let Err(job) = worker.submit(job) else {
+        return Ok(());
+    };
+    if worker.grow(grow).is_err() {
+        return Err(job);
     }
+    worker.submit(job).map(drop)
 }
 
 impl App {
@@ -271,7 +282,10 @@ impl App {
         match Session::open(&mut around, (id, kind), offers, members) {
             Ok(session) => {
                 if sessions.try_reserve(1).is_err() {
-                    session.close(around.client);
+                    // A session just opened has asked for no stream yet.
+                    if let Some(playback) = session.close(around.client) {
+                        playback.close();
+                    }
                     return None;
                 }
                 sessions.push(session);
@@ -300,7 +314,7 @@ impl App {
             setting: self.live().ceiling_bytes(),
             zone: self.desktop.info().zone(),
         });
-        if !submit(&self.files, job, files::JOBS) {
+        if submit(&self.files, job, files::JOBS).is_err() {
             if let Some(session) = self.session_mut(id) {
                 session.refused("there was no room to start it");
             }
@@ -332,7 +346,7 @@ impl App {
             handed: Some(handed),
             shared,
         };
-        if !submit(&self.files, job, files::JOBS) {
+        if submit(&self.files, job, files::JOBS).is_err() {
             app::report(
                 APP_NAME,
                 "a file to run was let go: there was no room to look at it",
@@ -348,7 +362,7 @@ impl App {
             writable,
             shared,
         };
-        if !submit(&self.files, job, files::JOBS) {
+        if submit(&self.files, job, files::JOBS).is_err() {
             drop(File::from_delegation(handle));
             app::report(
                 APP_NAME,
@@ -457,11 +471,13 @@ impl App {
             Ok(handle) => handle,
             Err(said) => return app::report(APP_NAME, said),
         };
-        if !submit(
+        if submit(
             &self.files,
             files::Job::Zone { handle, grantor },
             files::JOBS,
-        ) {
+        )
+        .is_err()
+        {
             drop(File::from_delegation_by(handle, grantor));
             app::report(APP_NAME, begin::unread("there was no room to read them"));
         }
@@ -470,7 +486,7 @@ impl App {
     /// The desktop font worked out from the desktop's text.
     fn ask_font(&mut self) {
         let text = self.desktop.info().text();
-        if !submit(&self.fonts, fonts::Job::Desktop(text), fonts::JOBS) {
+        if submit(&self.fonts, fonts::Job::Desktop(text), fonts::JOBS).is_err() {
             app::report(
                 APP_NAME,
                 "the desktop font could not be worked out: there was no room",
@@ -569,6 +585,61 @@ impl App {
                     alloc::format!("a file to run could not be taken: {why}"),
                 ),
             },
+            files::Done::Sound { session, playback } => self.sounded(session, playback),
+            files::Done::Closed => {}
+        }
+    }
+
+    /// Session `id`'s sound stream adopted, or why it has none said; a
+    /// session closed meanwhile has its stream closed.
+    fn sounded(&mut self, id: SessionId, playback: Result<Playback, String>) {
+        let set = self.set;
+        let playback = match (playback, self.session_mut(id)) {
+            (Ok(playback), None) => return self.close_off_loop(playback),
+            (Err(_), None) => return,
+            (Ok(playback), Some(_)) => playback,
+            (Err(why), Some(session)) => {
+                return session.note(alloc::format!("The session plays silently: {why}."));
+            }
+        };
+        let mut speaker = Speaker::new(playback, set, session_tokens(id).sound);
+        match speaker.listen() {
+            Ok(()) => {
+                if let Some(session) = self.session_mut(id) {
+                    session.sounding(speaker);
+                }
+                self.close_let_go(id);
+            }
+            Err(err) => {
+                self.close_off_loop(speaker.release());
+                if let Some(session) = self.session_mut(id) {
+                    session.note(alloc::format!(
+                        "The session plays silently: its sound's notices could not be watched \
+                         ({err})."
+                    ));
+                }
+            }
+        }
+    }
+
+    /// The stream session `id` let go closed on the file worker.
+    fn close_let_go(&mut self, id: SessionId) {
+        if let Some(playback) = self.session_mut(id).and_then(Session::take_closing) {
+            self.close_off_loop(playback);
+        }
+    }
+
+    /// `playback` closed on the file worker, so the window loop never waits
+    /// on the audio service; here only where the worker has no room.
+    fn close_off_loop(&self, playback: Playback) {
+        let job = files::Job::Close {
+            playback: Some(playback),
+        };
+        if let Err(files::Job::Close {
+            playback: Some(playback),
+        }) = submit(&self.files, job, files::JOBS)
+        {
+            playback.close();
         }
     }
 
@@ -609,11 +680,18 @@ impl App {
         let plan = started.plan;
         match host {
             Ok(host) => {
+                let asked =
+                    submit(&self.files, files::Job::Sound { session: id }, files::JOBS).is_ok();
                 let Some(session) = self.session_mut(id) else {
                     self.end_hostfs(id);
                     return;
                 };
                 session.started(alloc::boxed::Box::new(host), &plan, started.line);
+                if !asked {
+                    session.note(String::from(
+                        "The session plays silently: there was no room to ask for its sound.",
+                    ));
+                }
                 let kind = match session.kind() {
                     Kind::Shared => "the shared",
                     Kind::Isolated => "an isolated",
@@ -714,7 +792,9 @@ impl App {
         let looks = (self.desktop.scale(), self.themes.active());
         if let Some((_, sheet)) = self.sheet.as_mut() {
             if *sheet.sheet().0.settings() != live {
-                sheet.change(looks, |sheet, damage| sheet.0.restate(live, looks, damage));
+                sheet.change(&mut self.client, looks, |sheet, damage| {
+                    sheet.0.restate(live, looks, damage);
+                });
             }
         }
     }
@@ -829,7 +909,8 @@ impl App {
                     request,
                 },
                 fonts::JOBS,
-            ),
+            )
+            .is_ok(),
         };
         if !taken {
             if let Some(session) = self.session_mut(id) {
@@ -852,6 +933,14 @@ impl App {
                 }
                 needs.extend(asked.into_iter().map(|need| (session.id(), need)));
             }
+        }
+        let closing: Vec<Playback> = self
+            .sessions
+            .iter_mut()
+            .filter_map(Session::take_closing)
+            .collect();
+        for playback in closing {
+            self.close_off_loop(playback);
         }
         for (id, need) in needs {
             match need {
@@ -891,7 +980,9 @@ impl App {
             self.close_sheet();
         }
         let id = session.id();
-        session.close(&mut self.client);
+        if let Some(playback) = session.close(&mut self.client) {
+            self.close_off_loop(playback);
+        }
         self.files_let_go(id);
     }
 
@@ -900,7 +991,10 @@ impl App {
         self.close_sheet();
         while let Some(session) = self.sessions.pop() {
             let id = session.id();
-            session.close(&mut self.client);
+            // Closed here: the program ends with this turn.
+            if let Some(playback) = session.close(&mut self.client) {
+                playback.close();
+            }
             self.files_let_go(id);
         }
         self.quit = true;
@@ -938,7 +1032,9 @@ impl App {
             WindowEvent::DocumentsFolder { handle, .. } => {
                 if !self.documents.grant() {
                     drop(tairix_rt::Dir::from_delegation(handle));
-                } else if !submit(&self.files, files::Job::Documents { handle }, files::JOBS) {
+                } else if submit(&self.files, files::Job::Documents { handle }, files::JOBS)
+                    .is_err()
+                {
                     drop(tairix_rt::Dir::from_delegation(handle));
                     self.documents_refused("there was no room to take it");
                 }
@@ -1166,7 +1262,7 @@ impl App {
         }
     }
 
-    /// The pipes that fired served.
+    /// The pipes and speakers that fired served.
     fn serve_tokens(&mut self, tokens: &[u64]) {
         for session in &mut self.sessions {
             let ours = session_tokens(session.id());
@@ -1174,6 +1270,9 @@ impl App {
             let fired_write = tokens.contains(&ours.write);
             if fired_read || fired_write {
                 session.fired(fired_read, fired_write);
+            }
+            if tokens.contains(&ours.sound) {
+                session.speaker_woke();
             }
         }
     }

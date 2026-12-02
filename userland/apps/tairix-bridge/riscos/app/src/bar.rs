@@ -1,7 +1,7 @@
 //! A screen window's bar and its menu (`plans/RISCOS-EMULATOR.md` §15.3): a
 //! strip above the picture whose one button opens the window's menu — Full
-//! Screen, sharp or smooth scaling, Pause and Reset — since the secondary
-//! button is the guest's Menu.
+//! Screen, sharp or smooth scaling, Pause, Reset and the session's Debugger
+//! — since the secondary button is the guest's Menu.
 
 use tairix_abi::window_ipc::{AppMenu, AppMenuItemId, AppMenuMark, AppMenuRow, AppMenuSymbol};
 use tairix_abi::Errno;
@@ -25,6 +25,8 @@ pub enum Command {
     Pause,
     /// End the context and launch its command line again here.
     Reset,
+    /// Open the session's debugger, or bring it forward.
+    Debugger,
 }
 
 /// What a screen's menu shows of it.
@@ -36,6 +38,8 @@ pub struct Shown {
     pub scaling: Scaling,
     /// Its context is paused.
     pub paused: bool,
+    /// Its session's debugger is open.
+    pub debugging: bool,
 }
 
 const FULL_SCREEN: u16 = 1;
@@ -43,6 +47,7 @@ const SHARP: u16 = 2;
 const SMOOTH: u16 = 3;
 const PAUSE: u16 = 4;
 const RESET: u16 = 5;
+const DEBUGGER: u16 = 6;
 
 /// The menu of a screen shown as `shown` says.
 ///
@@ -86,6 +91,13 @@ pub fn menu(shown: &Shown) -> Result<AppMenu, Errno> {
         AppMenuSymbol::Refresh,
         (AppMenuMark::None, Acts::Elsewhere),
     )?)?;
+    menu.push(AppMenuRow::Separator)?;
+    menu.push(item(
+        DEBUGGER,
+        "Debugger",
+        AppMenuSymbol::ViewCode,
+        (marked(shown.debugging, AppMenuMark::Check), Acts::Elsewhere),
+    )?)?;
     Ok(menu)
 }
 
@@ -98,6 +110,7 @@ pub fn command(item: AppMenuItemId) -> Option<Command> {
         SMOOTH => Some(Command::Scaling(Scaling::Smooth)),
         PAUSE => Some(Command::Pause),
         RESET => Some(Command::Reset),
+        DEBUGGER => Some(Command::Debugger),
         _ => None,
     }
 }

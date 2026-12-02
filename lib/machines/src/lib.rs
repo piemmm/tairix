@@ -1,8 +1,9 @@
 //! The machine library the emulators keep their machines in: the record of
 //! every machine, the state each leaves behind, the library window that shows
 //! them, how each stands, the suspends that hold a window open until its
-//! machine is kept, the new-machine assistant and a card's menu
-//! (`plans/BEEB.md` §6, `plans/PCEMU.md` §3).
+//! machine is kept, the new-machine assistant, a card's menu and the
+//! debugger window's frame (`plans/BEEB.md` §6, `plans/PCEMU.md` §3,
+//! `plans/RISCOS-EMULATOR.md` §15.4).
 //!
 //! An application gives what is its own: a machine's fields beyond its
 //! number and name, its blob names, its models and the bounds of its store.
@@ -16,6 +17,7 @@
 extern crate alloc;
 
 pub mod assistant;
+pub mod debugger;
 pub mod input;
 pub mod keeping;
 pub mod menu;

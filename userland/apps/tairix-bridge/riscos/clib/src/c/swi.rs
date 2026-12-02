@@ -76,7 +76,7 @@ fn call(
         Errors::Raised => number & !X,
         Errors::Returned => number | X,
     };
-    match os.perform(swi, &mut regs) {
+    match os.perform_called(swi, &mut regs) {
         Ok(()) => {}
         Err(Fail::Error(block)) if errors == Errors::Returned => return Ok(block),
         Err(Fail::Error(block)) => os.raise(block)?,

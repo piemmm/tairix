@@ -7,18 +7,11 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+pub use tairix_machines::debugger::Span;
+
 use crate::cpu::{flag, gpr, Regs, Seg};
 use crate::debug::probe::{Access, Breakpoint, Cycle, Direction, Hit, Master, Reason};
 use crate::debug::{Activity, Coprocessor, Registers};
-
-/// A run of a line's text, marked where it changed since the stop before.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Span {
-    /// The text.
-    pub text: String,
-    /// Whether what it shows changed.
-    pub changed: bool,
-}
 
 /// A line of spans.
 pub type Row = Vec<Span>;

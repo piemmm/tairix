@@ -108,7 +108,7 @@ impl HostFs {
     /// `job` handed to the worker: false where there was no room even once
     /// its queue grew.
     pub fn submit(&self, job: Job) -> bool {
-        submit(&self.worker, job, JOBS)
+        submit(&self.worker, job, JOBS).is_ok()
     }
 
     /// Its wake drained, on the turn the loop's wait reported its token.

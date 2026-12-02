@@ -12,7 +12,10 @@ mod table;
 
 use crate::cond::Condition;
 use crate::encoding::layout::Field;
-use crate::instruction::{CallOp, EncodeError, Instruction, Op};
+use crate::instruction::listing::{
+    Listing, Need, Phrase, Remark, Spelt, SwiNames, CORE_GAP, MOST_REMARKS,
+};
+use crate::instruction::{columned, two_registers, CallOp, EncodeError, Instruction, Narrow, Op};
 use crate::isa::{Feature, Isa};
 use crate::word::low16;
 
@@ -229,6 +232,110 @@ fn decode_row(row: &'static Row, word: u32, position: Position) -> Option<Detail
         row,
         canonical: word & row.layout.should_mask == row.layout.should_bits && twice_agrees,
     })
+}
+
+/// The Thumb Debugger 2.08 reads: ARMv5T's.
+const ARMV5T: Isa = Isa::of(&[
+    Feature::V2,
+    Feature::V3,
+    Feature::LongMultiply,
+    Feature::V4,
+    Feature::V4T,
+    Feature::V5,
+]);
+
+/// The line Debugger 2.08 lists the Thumb `halfword` as at `address`: an
+/// ARMv5T halfword read alone, so each half of a `BL` or `BLX` is listed as
+/// what it does by itself, a SWI named by `names`.
+#[must_use]
+pub fn thumb_listing(halfword: u16, address: u32, names: &mut dyn SwiNames) -> Listing {
+    let offset = u32::from(halfword & 0x7FF);
+    let mut text = Spelt::new();
+    let mut remarks = [None; MOST_REMARKS];
+    let written = match halfword >> 11 {
+        0b1_1110 => {
+            let high = ((offset << 21).cast_signed() >> 9).cast_unsigned();
+            let target = address.wrapping_add(4).wrapping_add(high);
+            columned(&mut text, "ADR", format_args!("R14,&{target:08X}"))
+        }
+        0b1_1111 => columned(&mut text, "BL", format_args!("R14,#&{:03X}", offset << 1)),
+        0b1_1101 if halfword & 1 == 0 => {
+            remarks[0] = Some(Remark::Needs(Need::V5));
+            columned(&mut text, "BLX", format_args!("R14,#&{:03X}", offset << 1))
+        }
+        0b1_1101 => return Listing::Phrase(Phrase::Undefined),
+        _ => {
+            return match decode_detail(halfword, 0, ARMV5T, Position::Outside) {
+                Some(detail) if !detail.canonical || armv5t_unpredictable(&detail) => {
+                    Listing::Phrase(Phrase::Unpredictable)
+                }
+                Some(detail) => detail
+                    .instruction
+                    .narrow_text(address, detail.row.thumb1)
+                    .listing(detail.row.since, detail.canonical, names),
+                None => Listing::Phrase(Phrase::Unpredictable),
+            };
+        }
+    };
+    match written {
+        Ok(()) => Listing::Instruction {
+            text,
+            remarks,
+            gap: CORE_GAP,
+        },
+        Err(_) => Listing::Phrase(Phrase::Undefined),
+    }
+}
+
+/// The line the Thumb-2 instruction whose halfwords begin `first` and
+/// `second` is listed as at `address`, in Debugger 2.08's spelling, decoded
+/// as a core with `isa` reads it, a SWI named by `names`; and whether it
+/// takes both halfwords. An encoding the core does not define is listed as
+/// undefined, as long as its first halfword says.
+#[must_use]
+pub fn wide_listing(
+    first: u16,
+    second: u16,
+    address: u32,
+    isa: Isa,
+    names: &mut dyn SwiNames,
+) -> (bool, Listing) {
+    let wide = is_wide(first);
+    if wide {
+        let word = (u32::from(first) << 16) | u32::from(second);
+        let shared = simdfp_word(word, isa)
+            .or_else(|| (isa.has(Feature::V6T2) && is_coprocessor(word)).then_some(word));
+        if let Some(shared) = shared {
+            return (
+                true,
+                crate::a32::listing_in(shared, crate::instruction::Set::T32, address, isa, names),
+            );
+        }
+    }
+    match decode_detail(first, second, isa, Position::Outside) {
+        Some(detail) => {
+            let text = if wide {
+                detail
+                    .instruction
+                    .text(crate::instruction::Set::T32, address)
+            } else {
+                detail.instruction.narrow_text(address, detail.row.thumb1)
+            };
+            (
+                wide,
+                text.listing(detail.row.since, detail.canonical, names),
+            )
+        }
+        None => (wide, Listing::Phrase(Phrase::Undefined)),
+    }
+}
+
+/// Whether ARMv5T leaves `detail` UNPREDICTABLE where Thumb-2 defines it:
+/// a high-register `ADD`, `CMP` or `MOV` of two low registers.
+fn armv5t_unpredictable(detail: &Detail) -> bool {
+    detail.row.thumb1 == Some(Narrow::High)
+        && two_registers(detail.instruction.op)
+            .is_some_and(|(_, first, second)| first.number() < 8 && second.number() < 8)
 }
 
 /// A T32 instruction's halfwords.

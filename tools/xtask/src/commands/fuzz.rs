@@ -152,7 +152,7 @@ pub const TARGETS: &[Target] = &[
     Target {
         package: "tairix-riscos-arm",
         test: "fuzz_arm",
-        description: "userland/apps/tairix-bridge/riscos/arm: any word decoded on every profile, encoded back exactly and given its text; any program run from any registers and mode without leaving a mode the profile lacks, and over the guest MMU without writing a host page or storing into a watched granule unreported",
+        description: "userland/apps/tairix-bridge/riscos/arm: any word decoded on every profile, encoded back exactly and given its text; any word and halfwords listed as Debugger 2.08 and each profile read them, bounded, a Thumb-2 line as wide as its first halfword says, no instruction a core defines in full listed as undefined; any program run from any registers and mode without leaving a mode the profile lacks, and over the guest MMU without writing a host page or storing into a watched granule unreported",
     },
     Target {
         package: "tairix-riscos-arm",
@@ -198,6 +198,11 @@ pub const TARGETS: &[Target] = &[
         package: "tairix-riscos-kernel",
         test: "fuzz_modules",
         description: "userland/apps/tairix-bridge/riscos/kernel module chain: module images with random headers, entries, service tables, decoding tables and squeezed data linked through OS_Module, then random reasons, service calls and module SWIs; nothing endless, the kernel answering, the chain walking to its end",
+    },
+    Target {
+        package: "tairix-riscos-kernel",
+        test: "fuzz_debugger",
+        description: "userland/apps/tairix-bridge/riscos/kernel session debugger: random runs of its requests — attach and detach, breakpoints of every kind valid or not, breaks, looks of any size, every way of going on — between calls of a guest routine and at its stops, the Debugger module's breakpoints set and cleared among them; every refusal a value and exactly where a model of the probe says, every stop for a breakpoint or watch held, every answer within its look",
     },
     Target {
         package: "tairix-riscos-kernel",
@@ -248,6 +253,11 @@ pub const TARGETS: &[Target] = &[
         package: "tairix-riscos-clib",
         test: "fuzz_clib",
         description: "userland/apps/tairix-bridge/riscos/clib SharedCLibrary: the LibInit SWIs with hostile stub descriptions — chunks held and not, vectors and statics of any size and place, lists without an end — workspaces and stack requests, then guest code calling each library entry through a sound client's vector with hostile registers, SL above a real stack chunk or anywhere and pointers past the application space; every refusal a value, a guest run stopped at its budget, the kernel still answering, the library re-initialised holding none of the RMA it took",
+    },
+    Target {
+        package: "tairix-riscos-sound",
+        test: "fuzz_sound_swis",
+        description: "userland/apps/tairix-bridge/riscos/sound SoundDMA, SoundChannels, SoundScheduler and SharedSound: every SWI with hostile registers — channels, slots, offsets and reasons past their ranges, pointers anywhere, voice generators and handlers at any address — and the commands on hostile tails; every refusal a value, a pointer off memory aborting as on RISC OS, the volume and the queue still answering, the modules re-initialised holding none of the RMA they took",
     },
     Target {
         package: "tairix-riscos-session",

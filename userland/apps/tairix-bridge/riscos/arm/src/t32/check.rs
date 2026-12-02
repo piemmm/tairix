@@ -234,6 +234,7 @@ fn wide(row: &Row, op: &Op) -> bool {
         | Op::ExceptionReturn
         | Op::Swap { .. }
         | Op::SetEndian { .. }
+        | Op::SetPan { .. }
         | Op::SaveState { .. }
         | Op::FpaDyadic { .. }
         | Op::FpaMonadic { .. }

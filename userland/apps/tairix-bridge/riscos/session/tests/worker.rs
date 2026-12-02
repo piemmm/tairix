@@ -23,10 +23,11 @@ use tairix_riscos_kernel::memory::layout::RISC_OS_5;
 use tairix_riscos_kernel::memory::policy::Ceiling;
 use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{Config, Host};
+use tairix_riscos_kernel::probe::session::{Breakpoint, Go, Look, Reason, Request};
 use tairix_riscos_kernel::relay::Side;
 use tairix_riscos_session::front::Front;
 use tairix_riscos_session::protocol::{
-    Begin, Command, Context, Ending, Event, Screen, WAITING_MOST,
+    Begin, Command, Context, Ending, Event, Said, Screen, Speaker, SOUND_FRAME, WAITING_MOST,
 };
 use tairix_riscos_session::ring::{Placed, RING_BYTES};
 use tairix_riscos_session::worker::{serve, End, Session, Started, Unconfigured};
@@ -40,6 +41,7 @@ static MODULES: LazyLock<Vec<&'static Builtin>> = LazyLock::new(|| {
         &tairix_riscos_filing::MODULES[..],
         &tairix_riscos_vdu::MODULES[..],
         &tairix_riscos_basic::MODULES[..],
+        &tairix_riscos_sound::MODULES[..],
     ]
     .concat()
 });
@@ -77,23 +79,35 @@ enum Seen {
     BootFailed(Context, Vec<u8>, u32),
     BootOmitted(Context, u32),
     Ended(Context, String),
+    /// Sound for the speaker, its frames counted; and its falling silent.
+    Sound(usize),
+    Silent,
     /// The front end's own: the ring's bytes it gave back at last.
     Withheld(u32),
+    /// The session's debugger: a stop and why, a look answered by number,
+    /// the probe taken off, and its requests taken in all.
+    Stopped(Reason),
+    Answered(u32),
+    Detached,
+    Taken(u32),
 }
 
 impl Seen {
     /// Whether it tells only what the front end draws or shows beside a
-    /// screen, which most tests pass over.
+    /// screen, or the debugger's requests taken, which most tests pass over.
     const fn incidental(&self) -> bool {
         matches!(
             self,
-            Self::Relay(..)
+            Self::Taken(..)
+                | Self::Relay(..)
                 | Self::Cursor(..)
                 | Self::Pointer(..)
                 | Self::PointerAt(..)
                 | Self::Hourglass(..)
                 | Self::Own(..)
                 | Self::Shared
+                | Self::Sound(..)
+                | Self::Silent
         )
     }
 }
@@ -129,7 +143,13 @@ impl std::fmt::Debug for Seen {
             ),
             Self::BootOmitted(context, count) => write!(f, "BootOmitted({context}, {count})"),
             Self::Ended(context, ending) => write!(f, "Ended({context}, {ending})"),
+            Self::Sound(frames) => write!(f, "Sound({frames})"),
+            Self::Silent => write!(f, "Silent"),
             Self::Withheld(bytes) => write!(f, "Withheld({bytes})"),
+            Self::Stopped(reason) => write!(f, "Stopped({reason:?})"),
+            Self::Answered(number) => write!(f, "Answered({number})"),
+            Self::Detached => write!(f, "Detached"),
+            Self::Taken(taken) => write!(f, "Taken({taken})"),
         }
     }
 }
@@ -239,6 +259,15 @@ impl Driver {
                 assert!(self.model.input(context), "within its credit");
                 self.queue(&command);
             }
+            Act::Send(Command::Debug(request)) => {
+                if self.model.debug(request) {
+                    self.queue(&Command::Debug(request));
+                }
+            }
+            Act::Send(command @ Command::Speaker(Some(_))) => {
+                self.model.speaker_told();
+                self.queue(&command);
+            }
             Act::Breach(command @ Command::Input { context, .. }) => {
                 // Sent as far as the credit counts it; past that the worker
                 // ends the session.
@@ -316,6 +345,10 @@ impl Driver {
             Event::PointerAt { context, x, y } => Seen::PointerAt(context, x, y),
             Event::PointerSet { context } => Seen::PointerSet(context),
             Event::Hourglass { context, shown } => Seen::Hourglass(context, shown),
+            Event::Debug(Said::Stopped { reason, .. }) => Seen::Stopped(reason),
+            Event::Debug(Said::Seen(answer)) => Seen::Answered(answer.number),
+            Event::Debug(Said::Detached) => Seen::Detached,
+            Event::Debug(Said::Taken(taken)) => Seen::Taken(taken),
             Event::Own {
                 context,
                 slot,
@@ -329,6 +362,8 @@ impl Driver {
             } => Seen::BootFailed(context, line.to_vec(), error.number),
             Event::BootOmitted { context, count } => Seen::BootOmitted(context, count),
             Event::Ended { context, ending: e } => Seen::Ended(context, ending(&e)),
+            Event::Sound { frames } => Seen::Sound(frames.len() / SOUND_FRAME),
+            Event::Silent => Seen::Silent,
         };
         for act in (self.react)(&seen) {
             self.act(act);
@@ -1716,3 +1751,175 @@ fn a_pointer_shape_no_program_defined_shows_nothing_and_ends_nothing() {
         "{seen:?}"
     );
 }
+
+/// A speaker that has played everything it was sent: it wants its whole
+/// latency again.
+const DRAINED: Speaker = Speaker {
+    rate: 48_000,
+    target: 2_048,
+    queued: 0,
+    received: u64::MAX,
+};
+
+/// A speaker drained again whenever sound comes.
+fn drain_on_sound(seen: &Seen) -> Vec<Act> {
+    match seen {
+        Seen::Sound(_) => vec![Act::Send(Command::Speaker(Some(DRAINED)))],
+        _ => Vec::new(),
+    }
+}
+
+/// BASIC's beep at its prompt, the session closed a second on.
+fn beeping(speaker: Option<Speaker>, react: fn(&Seen) -> Vec<Act>) -> Served {
+    let script = [
+        Command::Speaker(speaker),
+        Command::Run,
+        Command::Launch {
+            serial: 0,
+            line: b"BASIC",
+        },
+    ];
+    let fronting = Fronting {
+        keys: b"SOUND 1,-15,53,10\r",
+        close_at: Some(100 * CENTISECOND),
+        react,
+        ..Fronting::default()
+    };
+    served(&script, fronting)
+}
+
+#[test]
+fn sound_reaches_the_speaker_as_it_asks_and_falls_silent_after() {
+    let served = beeping(Some(DRAINED), drain_on_sound);
+    assert_eq!(served.end, End::Closed);
+    let frames: usize = of(&served.seen, |s| match *s {
+        Seen::Sound(frames) => Some(frames),
+        _ => None,
+    })
+    .iter()
+    .sum();
+    assert!(
+        frames > 20_000,
+        "half a second of the beep at 48 kHz: {frames}"
+    );
+    let last_sound = served
+        .seen
+        .iter()
+        .rposition(|s| matches!(s, Seen::Sound(_)));
+    let silent = served.seen.iter().rposition(|s| matches!(s, Seen::Silent));
+    assert!(last_sound < silent, "silent after its last sound");
+}
+
+#[test]
+fn a_speaker_holds_the_sound_to_its_latency() {
+    let unheard = Speaker {
+        received: 0,
+        ..DRAINED
+    };
+    let served = beeping(Some(unheard), nothing);
+    let frames: usize = of(&served.seen, |s| match *s {
+        Seen::Sound(frames) => Some(frames),
+        _ => None,
+    })
+    .iter()
+    .sum();
+    assert!(frames > 0, "{frames}");
+    assert!(
+        frames < 2_048 + 4_096,
+        "a buffer past its latency at most: {frames}"
+    );
+}
+
+#[test]
+fn a_speaker_that_wants_nothing_yet_hears_no_silence() {
+    let unheard = Speaker {
+        received: 0,
+        ..DRAINED
+    };
+    let served = beeping(Some(unheard), nothing);
+    assert!(
+        served.seen.iter().any(|s| matches!(s, Seen::Sound(_))),
+        "{:?}",
+        served.seen
+    );
+    assert!(
+        !served.seen.iter().any(|s| matches!(s, Seen::Silent)),
+        "the beep still sounds, held to a full speaker: {:?}",
+        served.seen
+    );
+}
+
+#[test]
+fn without_a_speaker_no_sound_is_sent() {
+    let served = beeping(None, nothing);
+    assert_eq!(served.end, End::Closed);
+    assert!(
+        !served
+            .seen
+            .iter()
+            .any(|s| matches!(s, Seen::Sound(_) | Seen::Silent)),
+        "{:?}",
+        served.seen
+    );
+}
+
+/// The session's debugger, reacting to what it is told: at a stop it looks,
+/// and once answered it sends the session on.
+fn debugging(seen: &Seen) -> Vec<Act> {
+    match seen {
+        Seen::Stopped(_) => vec![Act::Send(Command::Debug(Request::Look(Look {
+            number: 5,
+            code: 0x8000,
+            thumb: false,
+            lines: (2, 2),
+            memory: 0x8000,
+            bytes: 16,
+            stack: 4,
+        })))],
+        Seen::Answered(5) => vec![Act::Send(Command::Debug(Request::Go(Go::Continue)))],
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn a_service_breakpoint_holds_the_session_where_looks_are_answered_until_it_goes_on() {
+    let script = [
+        Command::Debug(Request::Attach),
+        Command::Debug(Request::Add(Breakpoint::Service(UNKNOWN_COMMAND))),
+        Command::Run,
+        Command::Launch {
+            serial: 0,
+            line: b"NoSuchCommandAnywhere",
+        },
+    ];
+    let (end, seen) = session(&script, b"", None, debugging);
+    assert_eq!(end, End::Closed);
+    let debugged: Vec<&Seen> = seen
+        .iter()
+        .filter(|s| matches!(s, Seen::Stopped(_) | Seen::Answered(_) | Seen::Ended(..)))
+        .collect();
+    assert_eq!(
+        debugged[..2],
+        [
+            &Seen::Stopped(Reason::Breakpoint(Breakpoint::Service(UNKNOWN_COMMAND))),
+            &Seen::Answered(5)
+        ],
+        "{seen:?}"
+    );
+    assert!(
+        matches!(debugged.last(), Some(Seen::Ended(1, ending)) if ending.starts_with("error ")),
+        "{seen:?}"
+    );
+    let taken = seen.iter().rev().find_map(|s| match s {
+        Seen::Taken(taken) => Some(*taken),
+        _ => None,
+    });
+    assert_eq!(
+        taken,
+        Some(4),
+        "the attach, the breakpoint, the look and the go: {seen:?}"
+    );
+}
+
+/// `Service_UKCommand`, which an unknown command is offered as.
+const UNKNOWN_COMMAND: u32 = 4;

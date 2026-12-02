@@ -11,7 +11,8 @@
 //! first has BASIC V type `lib/openbasic`'s programs ([`basic`]), then has
 //! BASIC V and BASIC VI answer `tairix-riscos-basic`'s cases ([`numbers`]),
 //! run its programs ([`language`]), assemble its assembler's lines
-//! ([`assembler`]) and type its sessions ([`session`]), then runs it. Where
+//! ([`assembler`]), has Debugger 2.08 disassemble the kernel's cases
+//! ([`disassembly`]) and type its sessions ([`session`]), then runs it. Where
 //! `<dir>` holds RPCEmu it is run headless until the harness is done: the
 //! harness ends by writing a byte to `Done`, which here is a named pipe the
 //! command waits on. Otherwise the harness is left for the developer to run,
@@ -49,6 +50,7 @@ use crate::Context;
 
 mod assembler;
 mod basic;
+mod disassembly;
 mod language;
 mod numbers;
 mod obey;
@@ -59,9 +61,10 @@ mod sprites;
 pub use sprites::check as check_sprites;
 
 /// Where each crate keeps its corpus, from the workspace's root.
-const CORPORA: [&str; 2] = [
+const CORPORA: [&str; 3] = [
     "userland/apps/tairix-bridge/riscos/kernel/tests/corpus",
     "userland/apps/tairix-bridge/riscos/filing/tests/corpus",
+    "userland/apps/tairix-bridge/riscos/sound/tests/corpus",
 ];
 /// The emulator `<dir>` may hold, run headless.
 const EMULATOR: &str = "rpcemu-recompiler";
@@ -158,6 +161,8 @@ struct Corpora {
     language: Vec<tairix_riscos_basic::corpus::language::Program>,
     assembler_text: String,
     assembler: Vec<tairix_riscos_basic::corpus::assembler::Line>,
+    disassembly_text: String,
+    disassembly: Vec<tairix_riscos_kernel::debugger::corpus::Case>,
     session_text: String,
     sessions: Vec<tairix_riscos_basic::corpus::session::Session>,
     screens: screens::Screens,
@@ -173,18 +178,21 @@ impl Corpora {
         let programs_text = read(basic::PROGRAMS)?;
         let language_text = read(language::PROGRAMS)?;
         let assembler_text = read(assembler::LINES)?;
+        let disassembly_text = read(disassembly::CASES)?;
         let session_text = read(session::SESSIONS)?;
         Ok(Self {
             cases: read(obey::CASES)?,
             programs: basic::programs(&programs_text)?,
             language: language::programs(&language_text)?,
             assembler: assembler::lines(&assembler_text)?,
+            disassembly: disassembly::cases(&disassembly_text)?,
             sessions: session::sessions(&session_text)?,
             screens: screens::Screens::read(&ctx.workspace_root)?,
             numbers: numbers::staged(),
             programs_text,
             language_text,
             assembler_text,
+            disassembly_text,
             session_text,
         })
     }
@@ -197,6 +205,7 @@ impl Corpora {
             .chain(numbers::LEFT.map(String::from))
             .chain(language::left(&self.language))
             .chain(assembler::left(&self.assembler))
+            .chain(disassembly::left(&self.disassembly))
             .chain(session::left(&self.sessions))
             .chain(screens::left(&self.screens))
             .collect()
@@ -213,12 +222,14 @@ fn reference(ctx: &Context, dir: &Path) -> Result<(), String> {
     staged.extend(corpora.numbers.iter().cloned());
     let language_staged = language::staged(&corpora.language);
     let assembler_staged = assembler::staged(&corpora.assembler);
+    let disassembly_staged = disassembly::staged(&corpora.disassembly);
     let session_staged = session::staged(&corpora.sessions);
     let screens_staged = screens::staged(&corpora.screens);
     staged.extend(
         language_staged
             .iter()
             .chain(&assembler_staged)
+            .chain(&disassembly_staged)
             .chain(&session_staged)
             .chain(&screens_staged)
             .map(|(name, bytes)| (name.as_str(), bytes.clone())),
@@ -226,6 +237,7 @@ fn reference(ctx: &Context, dir: &Path) -> Result<(), String> {
     let library = screens::library();
     let mut commands = language::run(&corpora.language);
     commands.extend(assembler::run(&corpora.assembler));
+    commands.extend(disassembly::run(&corpora.disassembly));
     commands.extend(session::run(&corpora.sessions));
     commands.extend(screens::run(&corpora.screens));
     let ours = boot(&commands);
@@ -285,6 +297,7 @@ fn import(
     let counted = numbers::answers(&provenance, &hostfs)?;
     let printed = language::answers(&provenance, &corpora.language, &hostfs)?;
     let assembled = assembler::answers(&provenance, &corpora.assembler, &hostfs)?;
+    let disassembled = disassembly::answers(&provenance, &corpora.disassembly, &hostfs)?;
     let typed = session::answers(&provenance, &corpora.sessions, &hostfs)?;
     let (drawn, readings) = screens::answers(&provenance, &corpora.screens, &hostfs)?;
     let texts: Vec<&str> = [
@@ -292,6 +305,7 @@ fn import(
         &corpora.programs_text,
         &corpora.language_text,
         &corpora.assembler_text,
+        &corpora.disassembly_text,
         &corpora.session_text,
     ]
     .into_iter()
@@ -305,6 +319,7 @@ fn import(
         counted.as_bytes().to_vec(),
         printed.as_bytes().to_vec(),
         assembled.as_bytes().to_vec(),
+        disassembled.as_bytes().to_vec(),
         typed.as_bytes().to_vec(),
         readings.into_bytes(),
     ];
@@ -328,6 +343,7 @@ fn import(
         (numbers::ANSWERS, counted),
         (language::ANSWERS, printed),
         (assembler::ANSWERS, assembled),
+        (disassembly::ANSWERS, disassembled),
         (session::ANSWERS, typed),
     ]
     .into_iter()
@@ -338,7 +354,7 @@ fn import(
     }
     remove_found(&hostfs, corpora.left().iter().map(String::as_str))?;
     outln!(
-        "riscos: {} observations, {} lib/obey answers, {} typed BASIC programs, {} run ones, {} assembler lines, {} sessions and {} screens recorded",
+        "riscos: {} observations, {} lib/obey answers, {} typed BASIC programs, {} run ones, {} assembler lines, {} disassembled words, {} sessions and {} screens recorded",
         observations.len(),
         answers
             .lines()
@@ -347,6 +363,7 @@ fn import(
         corpora.programs.len(),
         corpora.language.len(),
         corpora.assembler.len(),
+        corpora.disassembly.len(),
         corpora.sessions.len(),
         corpora.screens.len()
     )

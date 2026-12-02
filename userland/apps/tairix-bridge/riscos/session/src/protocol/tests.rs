@@ -79,6 +79,19 @@ fn every_command_decodes_to_itself() {
         Command::Pressure(PressureBand::Severe),
         Command::Font(sized),
         Command::Font(DesktopFont::SHIPPED),
+        Command::Speaker(None),
+        Command::Speaker(Some(Speaker {
+            rate: 48_000,
+            target: 2_048,
+            queued: 17,
+            received: u64::MAX,
+        })),
+        Command::Speaker(Some(Speaker {
+            rate: SPEAKER_RATE_MOST,
+            target: SPEAKER_TARGET_MOST,
+            queued: u32::MAX,
+            received: 0,
+        })),
         Command::Run,
         Command::Hold,
         Command::Input {
@@ -133,7 +146,6 @@ fn every_command_decodes_to_itself() {
 fn every_event_decodes_to_itself() {
     let request = vec![1; RELAY_MOST];
     let text = vec![b'e'; tairix_riscos_kernel::error::TEXT];
-    let line = vec![0x7F; LINE_MOST];
     for event in [
         Event::Credit {
             context: 2,
@@ -212,6 +224,17 @@ fn every_event_decodes_to_itself() {
             made: 6,
             free: u32::MAX,
         }),
+    ] {
+        let bytes = event_bytes(&event);
+        assert_eq!(Event::decode(&bytes), Ok(event), "{event:?}");
+    }
+}
+
+#[test]
+fn every_boot_and_sound_event_decodes_to_itself() {
+    let line = vec![0x7F; LINE_MOST];
+    let sound: Vec<u8> = (0..SOUND_MOST).map(|n| n.to_le_bytes()[0]).collect();
+    for event in [
         Event::BootFailed {
             context: 1,
             line: &line,
@@ -224,6 +247,11 @@ fn every_event_decodes_to_itself() {
             context: 1,
             count: 3,
         },
+        Event::Sound { frames: &sound },
+        Event::Sound {
+            frames: &sound[..SOUND_FRAME],
+        },
+        Event::Silent,
     ] {
         let bytes = event_bytes(&event);
         assert_eq!(Event::decode(&bytes), Ok(event), "{event:?}");
@@ -278,6 +306,44 @@ fn every_screen_s_event_decodes_to_itself() {
         let bytes = event_bytes(&event);
         assert_eq!(Event::decode(&bytes), Ok(event), "{event:?}");
     }
+}
+
+#[test]
+fn a_speaker_out_of_bounds_is_refused() {
+    let at = |rate, target| {
+        command_bytes(&Command::Speaker(Some(Speaker {
+            rate,
+            target,
+            queued: 0,
+            received: 0,
+        })))
+    };
+    for bytes in [
+        at(0, 0),
+        at(SPEAKER_RATE_MOST + 1, 0),
+        at(48_000, SPEAKER_TARGET_MOST + 1),
+    ] {
+        assert_eq!(Command::decode(&bytes), Err(WireError::Malformed));
+    }
+    let mut flag = command_bytes(&Command::Speaker(None));
+    *flag.last_mut().expect("its flag") = 2;
+    assert_eq!(Command::decode(&flag), Err(WireError::Malformed));
+}
+
+#[test]
+fn sound_of_no_whole_frame_or_past_its_bound_is_refused() {
+    for frames in [&[][..], &[0; SOUND_FRAME + 1], &[0; 3]] {
+        let bytes = event_bytes(&Event::Sound { frames });
+        assert_eq!(
+            Event::decode(&bytes),
+            Err(WireError::Malformed),
+            "{}",
+            frames.len()
+        );
+    }
+    let too_much = vec![0; SOUND_MOST + SOUND_FRAME];
+    let bytes = event_bytes(&Event::Sound { frames: &too_much });
+    assert!(Event::decode(&bytes).is_err());
 }
 
 const CURSOR: Cursor = Cursor {

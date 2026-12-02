@@ -20,6 +20,10 @@
 //! - **The watch.** A store into a watched 256-byte granule reports it to each
 //!   watcher watching it, once until that watcher takes its reports. A frame
 //!   written by the host, or freed, reports every granule watched in it.
+//! - **A debugger's watches** are virtual ranges in whichever space is
+//!   current. A TLB entry for a page one covers withholds the rights the
+//!   watch could see used, so only accesses to such pages take the slow path,
+//!   which tells the access to the watches.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -27,7 +31,7 @@ use core::ops::Range;
 
 use tairix_collections::{BitVec, OrderedMap};
 
-use crate::bus::{Abort, Bus, Fetch, Width};
+use crate::bus::{self, Abort, Bus, Fetch, Watched, Watching, Width};
 
 /// Bytes in a page.
 pub const PAGE_SIZE: u32 = 1 << PAGE_BITS;
@@ -148,6 +152,8 @@ mod allow {
     pub const PRIVILEGED_READ: u8 = 1 << 3;
     pub const PRIVILEGED_WRITE: u8 = 1 << 4;
     pub const PRIVILEGED_EXECUTE: u8 = 1 << 5;
+    pub const READS: u8 = USER_READ | PRIVILEGED_READ;
+    pub const WRITES: u8 = USER_WRITE | PRIVILEGED_WRITE;
 }
 
 /// A page-table entry: the frame above the low byte, the access in its low
@@ -215,6 +221,40 @@ enum Kind {
     Read,
     Write,
     Execute,
+}
+
+/// What a debugger watches, and the first access the watches saw since the
+/// bus was last asked.
+struct DebugWatches {
+    watches: Vec<bus::Watch>,
+    seen: Option<Watched>,
+}
+
+impl DebugWatches {
+    /// The rights a TLB entry for `page` withholds: those an access a watch
+    /// could see needs.
+    fn withheld(&self, page: u32) -> u8 {
+        self.watches
+            .iter()
+            .filter(|watch| watch.overlaps(page << PAGE_BITS, PAGE_SIZE))
+            .fold(0, |withheld, watch| {
+                withheld
+                    | match watch.watching {
+                        Watching::Writes => allow::WRITES,
+                        Watching::Accesses => allow::WRITES | allow::READS,
+                    }
+            })
+    }
+
+    fn trips(&self, access: Watched) -> bool {
+        self.watches.iter().any(|watch| watch.trips(access))
+    }
+
+    fn tell(&mut self, access: Watched) {
+        if self.seen.is_none() && self.trips(access) {
+            self.seen = Some(access);
+        }
+    }
 }
 
 /// An address space below its extent: a task's, in the session's terms. A
@@ -692,6 +732,7 @@ pub struct Mmu {
     generation: u32,
     /// The highest extent of any space: no global page may lie below it.
     highest: u32,
+    debug: Option<DebugWatches>,
 }
 
 impl Mmu {
@@ -736,7 +777,52 @@ impl Mmu {
             tlb,
             generation: 1,
             highest: 0,
+            debug: None,
         })
+    }
+
+    /// Watches each of `watches` for a debugger, and nothing else, holding
+    /// them in the room they came in: nothing where none has a byte. A
+    /// change drops every TLB entry, so a watched page's next access finds
+    /// its rights withheld. An access seen already is still reported where
+    /// a watch held after the change trips it.
+    pub fn set_watches(&mut self, mut watches: Vec<bus::Watch>) {
+        watches.retain(|watch| watch.length > 0);
+        let current = self
+            .debug
+            .as_ref()
+            .map_or(&[][..], |debug| &debug.watches[..]);
+        if watches == current {
+            return;
+        }
+        let mut changed = DebugWatches {
+            watches,
+            seen: None,
+        };
+        let seen = self.debug.as_ref().and_then(|debug| debug.seen);
+        changed.seen = seen.filter(|&access| changed.trips(access));
+        self.debug = (!changed.watches.is_empty()).then_some(changed);
+        self.tlb.fill(VACANT);
+    }
+
+    /// `seen`, an access code made before it was set aside for other code,
+    /// reported at that code's next boundary where a watch held trips it.
+    pub fn put_watched(&mut self, seen: Option<Watched>) {
+        if let Some(debug) = self.debug.as_mut() {
+            debug.seen = seen.filter(|&access| debug.trips(access));
+        }
+    }
+
+    /// An access the host makes for the guest, of `length` bytes from
+    /// `address`: a debugger's watches see it as the guest's own.
+    pub fn tell_watches(&mut self, address: u32, length: u32, write: bool) {
+        if let Some(debug) = self.debug.as_mut().filter(|_| length > 0) {
+            debug.tell(Watched {
+                address,
+                length,
+                write,
+            });
+        }
     }
 
     /// The most frames that may be in use.
@@ -1257,10 +1343,17 @@ impl Mmu {
         }
     }
 
-    /// The TLB entry for an access of `kind` at `address`: found in the TLB,
-    /// or filled from the tables, or the abort the tables answer.
+    /// The TLB entry for an access of `kind` to `length` bytes at `address`:
+    /// found in the TLB, or filled from the tables, or the abort the tables
+    /// answer.
     #[inline]
-    fn entry(&mut self, address: u32, kind: Kind, privileged: bool) -> Result<Entry, Abort> {
+    fn entry(
+        &mut self,
+        address: u32,
+        kind: Kind,
+        privileged: bool,
+        length: u32,
+    ) -> Result<Entry, Abort> {
         let page = address >> PAGE_BITS;
         let tag = if address < self.extent { self.tag } else { 0 };
         let want = wanted(kind, privileged);
@@ -1268,9 +1361,24 @@ impl Mmu {
         if entry.page == page && entry.tag == tag && entry.allows & want != 0 {
             return Ok(entry);
         }
-        self.fill(page, tag, want)
+        let entry = self.fill(page, tag, want)?;
+        if let Some(debug) = self.debug.as_mut() {
+            let write = match kind {
+                Kind::Read => false,
+                Kind::Write => true,
+                Kind::Execute => return Ok(entry),
+            };
+            debug.tell(Watched {
+                address,
+                length,
+                write,
+            });
+        }
+        Ok(entry)
     }
 
+    /// The entry the tables give `page`, cached withholding the rights a
+    /// debugger's watch on the page could see used.
     #[cold]
     fn fill(&mut self, page: u32, tag: u32, want: u8) -> Result<Entry, Abort> {
         let table = if tag == 0 {
@@ -1290,7 +1398,11 @@ impl Mmu {
             allows: Access::from_bits(raw).allows(),
             host: self.store.frames.slot(frame).is_some_and(|slot| slot.host),
         };
-        self.tlb[page as usize % TLB_ENTRIES] = entry;
+        let withheld = self.debug.as_ref().map_or(0, |debug| debug.withheld(page));
+        self.tlb[page as usize % TLB_ENTRIES] = Entry {
+            allows: entry.allows & !withheld,
+            ..entry
+        };
         if entry.allows & want == 0 {
             return Err(Abort::Permission);
         }
@@ -1326,7 +1438,7 @@ impl Mmu {
 
 impl Bus for Mmu {
     fn fetch(&mut self, address: u32, privileged: bool) -> Result<Fetch, Abort> {
-        let entry = self.entry(address, Kind::Execute, privileged)?;
+        let entry = self.entry(address, Kind::Execute, privileged, 4)?;
         Ok(Fetch {
             word: self.word(entry.frame, address)?,
             host: entry.host,
@@ -1335,7 +1447,7 @@ impl Bus for Mmu {
     }
 
     fn read(&mut self, address: u32, width: Width, privileged: bool) -> Result<u32, Abort> {
-        let entry = self.entry(address, Kind::Read, privileged)?;
+        let entry = self.entry(address, Kind::Read, privileged, width.bytes())?;
         let word = self.word(entry.frame, address)?;
         let lane = word >> (8 * (address & 3));
         Ok(match width {
@@ -1351,7 +1463,9 @@ impl Bus for Mmu {
         value: u32,
         privileged: bool,
     ) -> Result<(), Abort> {
-        let frame = self.entry(address, Kind::Write, privileged)?.frame;
+        let frame = self
+            .entry(address, Kind::Write, privileged, width.bytes())?
+            .frame;
         let slot = self.store.frames.slot_mut(frame).ok_or(Abort::External)?;
         let granule = 1 << ((address % PAGE_SIZE) >> GRANULE_BITS);
         let watched = slot.armed & granule != 0;
@@ -1367,6 +1481,10 @@ impl Bus for Mmu {
             self.store.report(frame, granule);
         }
         Ok(())
+    }
+
+    fn watched(&mut self) -> Option<Watched> {
+        self.debug.as_mut().and_then(|debug| debug.seen.take())
     }
 }
 

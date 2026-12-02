@@ -191,53 +191,22 @@ fn pcm(samples: &[i16]) -> Vec<u8> {
 }
 
 #[test]
-fn sound_the_ring_refuses_waits_and_goes_first_next_time() {
-    let mut backlog = Backlog::default();
-    let mut ring = Vec::new();
-    let room = |ring: &mut Vec<u8>, room: usize, bytes: &[u8]| {
-        let taken = bytes.len().min(room);
-        ring.extend_from_slice(&bytes[..taken]);
-        Ok(taken)
-    };
-    backlog
-        .play(&pcm(&[1, 2, 3]), FULL_VOLUME, |bytes| {
-            room(&mut ring, 4, bytes)
-        })
-        .expect("plays");
-    assert_eq!(ring, pcm(&[1, 2]), "the ring took what fitted");
-    assert_eq!(
-        backlog.frames(),
-        1,
-        "the frame it refused waits, counted queued"
-    );
-    backlog
-        .play(&pcm(&[4, 5]), FULL_VOLUME, |bytes| {
-            room(&mut ring, 64, bytes)
-        })
-        .expect("plays");
-    assert_eq!(ring, pcm(&[1, 2, 3, 4, 5]), "in order, nothing dropped");
-    assert_eq!(backlog.frames(), 0);
-}
-
-#[test]
-fn the_backlog_plays_at_the_volume_and_forgets_a_stopped_sound() {
-    let mut backlog = Backlog::default();
+fn sound_plays_at_the_machines_volume() {
     let mut heard = Vec::new();
-    backlog
-        .play(&pcm(&[1_000, -2_000]), FULL_VOLUME / 2, |bytes| {
-            heard.extend_from_slice(bytes);
-            Ok(0)
-        })
-        .expect("plays");
+    at_volume(&pcm(&[1_000, -2_000]), FULL_VOLUME / 2, &mut heard).expect("scales");
     assert_eq!(heard, pcm(&[500, -1_000]), "half the level");
-    assert_eq!(backlog.frames(), 2);
-    backlog.forget();
-    assert_eq!(backlog.frames(), 0);
+    at_volume(&pcm(&[7, i16::MIN]), FULL_VOLUME, &mut heard).expect("scales");
     assert_eq!(
-        backlog.play(&pcm(&[7]), FULL_VOLUME, |_| Err(Errno::NotConnected)),
-        Err(Errno::NotConnected),
-        "the ring's refusal is the caller's"
+        heard,
+        pcm(&[7, i16::MIN]),
+        "full volume changes nothing, in place of what was"
     );
+    at_volume(&pcm(&[300]), FULL_VOLUME + 1, &mut heard).expect("scales");
+    assert_eq!(heard, pcm(&[300]), "past full is full");
+    let mut odd = pcm(&[40]);
+    odd.push(9);
+    at_volume(&odd, 0, &mut heard).expect("scales");
+    assert_eq!(heard, pcm(&[0]), "silent, the odd byte no sample");
 }
 
 #[test]

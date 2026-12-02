@@ -4810,6 +4810,7 @@ dependencies = [
  "tairix-abi",
  "tairix-appconf",
  "tairix-appdata",
+ "tairix-audio",
  "tairix-buildcfg",
  "tairix-collections",
  "tairix-controls",
@@ -4834,6 +4835,7 @@ dependencies = [
  "tairix-riscos-font",
  "tairix-riscos-kernel",
  "tairix-riscos-session",
+ "tairix-riscos-sound",
  "tairix-riscos-vdu",
  "tairix-rt",
  "tairix-sandbox",
@@ -4998,8 +5000,28 @@ dependencies = [
  "tairix-riscos-basic",
  "tairix-riscos-filing",
  "tairix-riscos-kernel",
+ "tairix-riscos-sound",
  "tairix-riscos-vdu",
  "tairix-sandbox",
+ "tairix-tz",
+ "tairix-util",
+]
+
+[[package]]
+name = "tairix-riscos-sound"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-audio",
+ "tairix-fuzzseed",
+ "tairix-hash",
+ "tairix-log",
+ "tairix-mix",
+ "tairix-obey",
+ "tairix-reclaim",
+ "tairix-riscos-arm",
+ "tairix-riscos-filing",
+ "tairix-riscos-kernel",
  "tairix-tz",
  "tairix-util",
 ]

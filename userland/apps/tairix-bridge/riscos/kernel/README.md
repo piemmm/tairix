@@ -54,5 +54,5 @@ the emulator's own words, and `resources/Wimp/Sprites22`, the
 file-type sprites `cargo xtask riscos --write-sprites` draws from the desktop's
 icon masters. `tests/corpus/` holds the scenarios and their fixtures, which
 `tests/corpus.rs` pairs and replays on the kernel; `fuzz_areas`, `fuzz_swis`,
-`fuzz_modules`, `fuzz_squeeze`, `fuzz_cli` and `fuzz_international` are its
-fuzz harnesses, those that boot a kernel booting it through `tests/support/`.
+`fuzz_modules`, `fuzz_squeeze`, `fuzz_cli`, `fuzz_international` and
+`fuzz_debugger` are its fuzz harnesses, those that boot a kernel booting it through `tests/support/`.

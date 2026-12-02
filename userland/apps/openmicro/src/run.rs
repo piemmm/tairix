@@ -454,6 +454,17 @@ mod program {
 
         /// Ask the file worker for `job`; refused, the user is told under
         /// `headline` and any delegation it carries is let go.
+        /// `speaker` closed on the file worker, so the window loop never
+        /// waits on the audio service; here only where the worker has no
+        /// room.
+        fn close_off_loop(&self, speaker: Speaker) {
+            if let Err(FileJob::Close(Some(speaker))) =
+                self.files.submit(FileJob::Close(Some(speaker)))
+            {
+                speaker.close();
+            }
+        }
+
         fn file(&mut self, job: FileJob, headline: &str) {
             if let Err(job) = self.files.submit(job) {
                 if let FileJob::Take { grant, .. } | FileJob::SaveTo { grant, .. } = job {
@@ -989,7 +1000,8 @@ mod program {
             let Some(socket) = (match win.sheet() {
                 Sheet::Settings { .. } => {
                     let mut asked = None;
-                    win.change((self.desktop.scale(), self.themes.active()), |sheet, _| {
+                    let looks = (self.desktop.scale(), self.themes.active());
+                    win.change(&mut self.client, looks, |sheet, _| {
                         if let Sheet::Settings { settings, .. } = sheet {
                             asked = settings.take_install();
                         }
@@ -1065,7 +1077,7 @@ mod program {
             }
             let looks = (self.desktop.scale(), self.themes.active());
             if let Some(win) = &mut self.sheet {
-                win.change(looks, |sheet, damage| {
+                win.change(&mut self.client, looks, |sheet, damage| {
                     if let Sheet::Settings { settings, .. } = sheet {
                         settings.installed(socket, blob, looks, damage);
                     }
@@ -1519,6 +1531,9 @@ mod program {
             let (_, _, sound_token) = machine_tokens(window.slot);
             let work = window.retire(self.set, sound_token);
             self.file_work(work);
+            if let Some(speaker) = window.take_closing() {
+                self.close_off_loop(speaker);
+            }
             if let Some((handle, _)) = window.picked.take() {
                 drop(File::from_delegation(handle));
             }
@@ -2035,7 +2050,7 @@ mod program {
                 .filter(|&n| self.machines[n].ticket == ticket)
             else {
                 if let Ok(speaker) = speaker {
-                    speaker.close();
+                    self.close_off_loop(speaker);
                 }
                 return;
             };
@@ -2057,7 +2072,7 @@ mod program {
             if watched == 0 {
                 self.machines[n].sound = Some(speaker);
             } else {
-                speaker.close();
+                self.close_off_loop(speaker);
                 self.machines[n].say(
                     "The sound stream cannot be waited on; the machine is silent.",
                     StatusTone::Warning,
@@ -2920,8 +2935,9 @@ mod program {
             for n in (0..self.machines.len()).rev() {
                 let (read, write, sound) = machine_tokens(self.machines[n].slot);
                 if woke.members & member_bit(sound) != 0 {
-                    if let Some(speaker) = self.machines[n].sound.as_mut() {
-                        speaker.drain();
+                    let drained = self.machines[n].sound.as_mut().map(Speaker::drain);
+                    if let Some(Err(err)) = drained {
+                        self.machines[n].sound_failed(err);
                     }
                 }
                 let ready = (
@@ -2930,6 +2946,9 @@ mod program {
                 );
                 let id = self.machines[n].id;
                 let (frames, lost) = self.machines[n].serve(now, ready);
+                if let Some(speaker) = self.machines[n].take_closing() {
+                    self.close_off_loop(speaker);
+                }
                 for frame in frames {
                     // An answer may end the machine's window.
                     let Some(n) = self.index(id) else {

@@ -17,5 +17,4 @@ pub mod media;
 pub mod menu;
 pub mod screen;
 pub mod settings;
-pub mod sound;
 pub mod text;

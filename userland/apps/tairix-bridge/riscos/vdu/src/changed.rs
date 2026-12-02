@@ -21,7 +21,7 @@ const EMPTY: [u32; 4] = [0x7FFF_FFFF, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0000];
 
 /// Widens the box over `rect`, while the box is enabled.
 pub(crate) fn cover(os: &mut Os<'_>, rect: Rect) -> Result<(), Fail> {
-    let (words, at) = os.page_words_mut(BOX)?;
+    let (words, at) = os.page_words_mut(BOX, EMPTY.len() + 1)?;
     if words[at] & ENABLED == 0 {
         return Ok(());
     }

@@ -75,7 +75,7 @@ fn performed(
     regs: &mut Regs,
     answer: impl FnOnce(&Regs) -> u32,
 ) -> Result<u32, Fail> {
-    match os.perform(X | swi, regs) {
+    match os.perform_called(X | swi, regs) {
         Ok(()) => Ok(answer(regs)),
         Err(Fail::Error(block)) => {
             let statics = context::statics_at(os, sl)?;
@@ -134,7 +134,7 @@ fn called(os: &mut Os<'_>, regs: &Regs, carry: Option<u32>) -> Result<u32, Fail>
     } else {
         number | X
     };
-    let error = match os.perform(swi, &mut call) {
+    let error = match os.perform_called(swi, &mut call) {
         Ok(()) => 0,
         Err(Fail::Error(block)) => {
             let statics = context::statics_at(os, sl)?;

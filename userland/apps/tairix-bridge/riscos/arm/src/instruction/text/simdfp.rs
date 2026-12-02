@@ -4,7 +4,8 @@
 
 use core::fmt::{self, Display, Formatter, Write as _};
 
-use super::{Buffer, Number, Signed};
+use super::super::listing::Need;
+use super::{Buffer, Signed};
 use crate::instruction::{
     BlockMode, ConvertRounding, SimdFp, SimdImmediateOp, SimdLongOp, SimdMiscOp, SimdShiftOp,
     SimdThreeOp, StructureLanes, Typing, Width,
@@ -69,7 +70,6 @@ fn data_type(out: &mut Buffer, typing: Typing, unsigned: bool, bits: u32) -> fmt
     }
 }
 
-/// A register list: `{S0}`, `{D0-D3}`.
 /// `base` bits widened `size` times over: a lane's width. A size past any
 /// lane's gives nothing.
 const fn bits(base: u32, size: u8) -> u32 {
@@ -79,14 +79,29 @@ const fn bits(base: u32, size: u8) -> u32 {
     }
 }
 
+/// A VFP register list: `{S0}`, a pair as `{D0,D1}`, and three or more as a
+/// range, `{D0-D3}`.
 fn list(out: &mut Buffer, double: bool, first: u8, count: u8) -> fmt::Result {
     let last = first.saturating_add(count.saturating_sub(1));
     let bank = if double { 'D' } else { 'S' };
-    if count <= 1 {
-        write!(out, "{{{bank}{first}}}")
-    } else {
-        write!(out, "{{{bank}{first}-{bank}{last}}}")
+    match count {
+        0 | 1 => write!(out, "{{{bank}{first}}}"),
+        2 => write!(out, "{{{bank}{first},{bank}{last}}}"),
+        _ => write!(out, "{{{bank}{first}-{bank}{last}}}"),
     }
+}
+
+/// Doubles `first` onwards, `count` of them, each written: Advanced SIMD's
+/// lists, which Debugger 2.08 never writes as a range.
+fn each(out: &mut Buffer, first: u8, count: u8) -> fmt::Result {
+    out.push("{")?;
+    for index in 0..count {
+        if index > 0 {
+            out.push(",")?;
+        }
+        write!(out, "D{}", u32::from(first) + u32::from(index))?;
+    }
+    out.push("}")
 }
 
 /// VFP's eight-bit constant as the decimal it is exactly: ±(16 + efgh)
@@ -113,16 +128,16 @@ fn constant(out: &mut Buffer, imm: u8) -> fmt::Result {
 /// A modified immediate's data type and value, as the expansion gives it.
 fn modified_immediate(out: &mut Buffer, operands: &mut Buffer, cmode: u8, imm: u8) -> fmt::Result {
     let value = u32::from(imm);
-    let (typing, shown) = match cmode & 0xF {
-        0 | 1 => (".I32", value),
-        2 | 3 => (".I32", value << 8),
-        4 | 5 => (".I32", value << 16),
-        6 | 7 => (".I32", value << 24),
-        8 | 9 => (".I16", value),
-        10 | 11 => (".I16", value << 8),
-        12 => (".I32", value << 8 | 0xFF),
-        13 => (".I32", value << 16 | 0xFFFF),
-        14 if cmode & 0x10 == 0 => (".I8", value),
+    let (typing, shown, digits) = match cmode & 0xF {
+        0 | 1 => (".I32", value, 8),
+        2 | 3 => (".I32", value << 8, 8),
+        4 | 5 => (".I32", value << 16, 8),
+        6 | 7 => (".I32", value << 24, 8),
+        8 | 9 => (".I16", value, 4),
+        10 | 11 => (".I16", value << 8, 4),
+        12 => (".I32", value << 8 | 0xFF, 8),
+        13 => (".I32", value << 16 | 0xFFFF, 8),
+        14 if cmode & 0x10 == 0 => (".I8", value, 2),
         14 => {
             out.push(".I64")?;
             let mut mask = 0u64;
@@ -131,7 +146,7 @@ fn modified_immediate(out: &mut Buffer, operands: &mut Buffer, cmode: u8, imm: u
                     mask |= 0xFF << (8 * bit);
                 }
             }
-            return write!(operands, "#&{mask:X}");
+            return write!(operands, "#&{mask:016X}");
         }
         _ => {
             out.push(".F32")?;
@@ -139,16 +154,16 @@ fn modified_immediate(out: &mut Buffer, operands: &mut Buffer, cmode: u8, imm: u
         }
     };
     out.push(typing)?;
-    write!(operands, "#{}", Number(shown))
+    write!(operands, "#&{shown:0digits$X}")
 }
 
-/// A structure transfer's register list: whole registers, as a range where
-/// they follow one another; a lane of each; or each to all lanes.
+/// A structure transfer's register list: whole registers, each written; a
+/// lane of each; or each to all lanes.
 fn structure_list(out: &mut Buffer, d: u8, shape: crate::instruction::Structure) -> fmt::Result {
     let registers = shape.registers();
     let whole = shape.lanes == StructureLanes::Multiple;
     if whole && (shape.parts > 1 || shape.spacing == 1) {
-        return list(out, true, d, u8::try_from(registers).unwrap_or(u8::MAX));
+        return each(out, d, u8::try_from(registers).unwrap_or(u8::MAX));
     }
     out.push("{")?;
     for index in 0..registers {
@@ -167,7 +182,13 @@ fn structure_list(out: &mut Buffer, d: u8, shape: crate::instruction::Structure)
 
 /// The mnemonic and operands of `op` under the condition suffix `c`.
 #[allow(clippy::too_many_lines)] // One arm per form, each its own syntax.
-pub(super) fn write(op: &SimdFp, c: &str, m: &mut Buffer, operands: &mut Buffer) -> fmt::Result {
+pub(super) fn write(
+    op: &SimdFp,
+    c: &str,
+    pc: u32,
+    m: &mut Buffer,
+    operands: &mut Buffer,
+) -> fmt::Result {
     match *op {
         SimdFp::Dyadic {
             op,
@@ -202,6 +223,10 @@ pub(super) fn write(op: &SimdFp, c: &str, m: &mut Buffer, operands: &mut Buffer)
             m.push(op.name())?;
             m.push(c)?;
             m.push(float(double))?;
+            // A rounding names its source's type as well as its result's.
+            if !op.vector() {
+                m.push(float(double))?;
+            }
             write!(operands, "{},{}", Fp { double, n: d }, Fp { double, n: rm })?;
         }
         SimdFp::Compare {
@@ -215,7 +240,7 @@ pub(super) fn write(op: &SimdFp, c: &str, m: &mut Buffer, operands: &mut Buffer)
             m.push(float(double))?;
             match rm {
                 Some(rm) => write!(operands, "{},{}", Fp { double, n: d }, Fp { double, n: rm })?,
-                None => write!(operands, "{},#0", Fp { double, n: d })?,
+                None => write!(operands, "{},#0.0", Fp { double, n: d })?,
             }
         }
         SimdFp::Precision {
@@ -417,11 +442,20 @@ pub(super) fn write(op: &SimdFp, c: &str, m: &mut Buffer, operands: &mut Buffer)
         } => {
             m.push(if load { "VLDR" } else { "VSTR" })?;
             m.push(c)?;
-            let bytes = Signed {
-                up,
-                value: 4 * u32::from(offset),
-            };
-            write!(operands, "{},[{rn},#{bytes}]", Fp { double, n: d })?;
+            let value = 4 * u32::from(offset);
+            // A load from the PC is written as the address it reaches; a
+            // store to it is not.
+            if rn == Reg::PC && load {
+                let reached = if up {
+                    pc.wrapping_add(value)
+                } else {
+                    pc.wrapping_sub(value)
+                };
+                write!(operands, "{},&{reached:08X}", Fp { double, n: d })?;
+            } else {
+                let bytes = Signed { up, value };
+                write!(operands, "{},[{rn},#{bytes}]", Fp { double, n: d })?;
+            }
         }
         SimdFp::Multiple {
             load,
@@ -603,7 +637,6 @@ pub(super) fn write(op: &SimdFp, c: &str, m: &mut Buffer, operands: &mut Buffer)
         } => {
             m.push("VEXT")?;
             m.push(c)?;
-            m.push(".8")?;
             let reg = |d| Vector { q, d };
             write!(operands, "{},{},{},#{start}", reg(d), reg(n), reg(rm))?;
         }
@@ -618,7 +651,7 @@ pub(super) fn write(op: &SimdFp, c: &str, m: &mut Buffer, operands: &mut Buffer)
             m.push(c)?;
             m.push(".8")?;
             write!(operands, "D{d},")?;
-            list(operands, true, n, length)?;
+            each(operands, n, length)?;
             write!(operands, ",D{rm}")?;
         }
         SimdFp::Duplicate {
@@ -646,7 +679,7 @@ pub(super) fn write(op: &SimdFp, c: &str, m: &mut Buffer, operands: &mut Buffer)
             structure_list(operands, d, shape)?;
             write!(operands, ",[{rn}")?;
             if shape.align > 1 {
-                write!(operands, ":{}", 8 * u32::from(shape.align))?;
+                write!(operands, "@{}", 8 * u32::from(shape.align))?;
             }
             operands.push("]")?;
             match rm.number() {
@@ -687,6 +720,10 @@ fn misc(
             m.push(sign)?;
         }
         O::Vrecpe | O::Vrsqrte => m.push(".U32")?,
+        // A rounding names its source's type as well as its result's.
+        O::Vrintn | O::Vrintx | O::Vrinta | O::Vrintz | O::Vrintm | O::Vrintp => {
+            m.push(".F32.F32")?;
+        }
         O::Vmovn | O::Vqmovun | O::Vqmovn => {
             data_type(m, op.typing(), unsigned, bits(16, size))?;
         }
@@ -708,7 +745,58 @@ fn misc(
         | O::Vcge0F
         | O::Vceq0F
         | O::Vcle0F
-        | O::Vclt0F => write!(operands, "{},{},#0", reg(d), reg(rm)),
+        | O::Vclt0F => write!(operands, "{},{}, #0", reg(d), reg(rm)),
         _ => write!(operands, "{},{}", reg(d), reg(rm)),
+    }
+}
+
+/// What Debugger 2.08 says a floating-point or Advanced SIMD instruction
+/// needs: VFP's revisions for VFP's forms, Advanced SIMD's floating point
+/// for its, and either unit for what both have.
+pub(super) fn need(op: &SimdFp) -> Need {
+    use crate::instruction::VfpDyadicOp as Dyadic;
+    match *op {
+        SimdFp::Dyadic {
+            op: Dyadic::Vfma | Dyadic::Vfms | Dyadic::Vfnma | Dyadic::Vfnms,
+            ..
+        } => Need::Vfp4,
+        SimdFp::Half { .. } => Need::Vfp3Half,
+        SimdFp::Fixed { .. } | SimdFp::MoveImmediate { .. } => Need::Vfp3,
+        SimdFp::CoreScalar { size, .. } if size < 2 => Need::Asimd,
+        SimdFp::CorePair { double: true, .. }
+        | SimdFp::Transfer { double: true, .. }
+        | SimdFp::CoreScalar { .. }
+        | SimdFp::System { .. }
+        | SimdFp::Multiple { .. } => Need::VfpOrAsimd,
+        SimdFp::Dyadic { .. }
+        | SimdFp::Select { .. }
+        | SimdFp::Monadic { .. }
+        | SimdFp::Compare { .. }
+        | SimdFp::Precision { .. }
+        | SimdFp::ToInteger { .. }
+        | SimdFp::FromInteger { .. }
+        | SimdFp::CoreSingle { .. }
+        | SimdFp::CorePair { .. }
+        | SimdFp::Transfer { .. } => Need::Vfp,
+        SimdFp::Three {
+            op: SimdThreeOp::Vfma | SimdThreeOp::Vfms,
+            ..
+        } => Need::Asimd2Fp,
+        SimdFp::Misc {
+            op: SimdMiscOp::VcvtToHalf | SimdMiscOp::VcvtFromHalf,
+            ..
+        } => Need::AsimdHalf,
+        SimdFp::Three { op, .. } if op.typing() == Typing::Float => Need::AsimdFp,
+        SimdFp::ByScalar { op, .. } if op.typing() == Typing::Float => Need::AsimdFp,
+        SimdFp::Misc {
+            op: SimdMiscOp::Vrecpe | SimdMiscOp::Vrsqrte,
+            ..
+        } => Need::Asimd,
+        SimdFp::Misc { op, .. } if op.typing() == Typing::Float => Need::AsimdFp,
+        SimdFp::Shift {
+            op: SimdShiftOp::VcvtFromFixed | SimdShiftOp::VcvtToFixed,
+            ..
+        } => Need::AsimdFp,
+        _ => Need::Asimd,
     }
 }

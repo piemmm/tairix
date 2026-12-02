@@ -5,24 +5,36 @@
 
 use alloc::vec::Vec;
 
-use tairix_riscos_arm::mmu::{Frame, FRAME_WORDS, PAGE_SIZE};
+use tairix_riscos_arm::mmu::{to_page_end, Frame, FRAME_WORDS, PAGE_SIZE};
 
-use super::{Fail, Os};
+use super::{len32, Fail, Os};
 
 /// A page's frame and the offset of `address` in it, if the rights reached
-/// with may read it, or write it when `write`.
-fn page_of(os: &Os<'_>, address: u32, write: bool, privileged: bool) -> Option<(Frame, usize)> {
-    os.memory.page_with(address, write, privileged)
+/// with may read it, or write it when `write`. The `length` bytes from
+/// `address` the access touches in the page are the guest's to a debugger's
+/// watches.
+fn page_of(
+    os: &mut Os<'_>,
+    address: u32,
+    length: usize,
+    write: bool,
+    privileged: bool,
+) -> Option<(Frame, usize)> {
+    let found = os.memory.page_with(address, write, privileged)?;
+    let length = len32(length).min(to_page_end(address));
+    os.memory.tell_watches(address, length, write);
+    Some(found)
 }
 
 /// The words of the page holding `address`, if the rights reached with may
-/// read it, and the offset of `address` in them.
+/// read `length` bytes there, and the offset of `address` in them.
 fn readable<'a>(
-    os: &'a Os<'_>,
+    os: &'a mut Os<'_>,
     address: u32,
+    length: usize,
     privileged: bool,
 ) -> Option<(&'a [u32; FRAME_WORDS], usize)> {
-    let (frame, offset) = page_of(os, address, false, privileged)?;
+    let (frame, offset) = page_of(os, address, length, false, privileged)?;
     Some((os.memory.frame_words(frame)?, offset))
 }
 
@@ -31,9 +43,10 @@ fn readable<'a>(
 fn writable<'a>(
     os: &'a mut Os<'_>,
     address: u32,
+    length: usize,
     privileged: bool,
 ) -> Option<(&'a mut [u32; FRAME_WORDS], usize)> {
-    let (frame, offset) = page_of(os, address, true, privileged)?;
+    let (frame, offset) = page_of(os, address, length, true, privileged)?;
     Some((os.memory.frame_words_mut(frame)?, offset))
 }
 
@@ -150,8 +163,8 @@ impl<'a> Reach<'a, '_> {
         let mut at = address;
         let mut done = 0;
         while done < length {
-            let (frame, offset) = page_of(self.os, at, write, self.privileged).ok_or(at)?;
-            let n = (PAGE_SIZE as usize - offset).min(length - done);
+            let n = (to_page_end(at) as usize).min(length - done);
+            let (frame, offset) = page_of(self.os, at, n, write, self.privileged).ok_or(at)?;
             if !each(self.os, frame, offset, done, n) {
                 return Err(at);
             }
@@ -238,14 +251,19 @@ impl<'a> Reach<'a, '_> {
 
     /// The words of the page holding `address`, which the rights may write,
     /// and the index of the word holding `address` among them: a writer of
-    /// many words pays one lookup a page. Whatever watches the page is told
-    /// it is written.
+    /// `words` words there pays one lookup a page. Whatever watches the page
+    /// is told it is written.
     ///
     /// # Errors
     ///
     /// The abort an access there takes.
-    pub fn page_words_mut(self, address: u32) -> Result<(&'a mut [u32; FRAME_WORDS], usize), Fail> {
-        let Some((frame, offset)) = page_of(self.os, address, true, self.privileged)
+    pub fn page_words_mut(
+        self,
+        address: u32,
+        words: usize,
+    ) -> Result<(&'a mut [u32; FRAME_WORDS], usize), Fail> {
+        let length = words.saturating_mul(4);
+        let Some((frame, offset)) = page_of(self.os, address, length, true, self.privileged)
             .filter(|&(frame, _)| self.os.memory.frame_words(frame).is_some())
         else {
             return Err(self.os.aborted(address));
@@ -258,13 +276,19 @@ impl<'a> Reach<'a, '_> {
     }
 
     /// The words of the page holding `address`, which the rights may read,
-    /// and the index of the word holding `address` among them.
+    /// and the index of the word holding `address` among them, for a reader
+    /// of `words` words there.
     ///
     /// # Errors
     ///
     /// The abort an access there takes.
-    pub fn page_words(self, address: u32) -> Result<(&'a [u32; FRAME_WORDS], usize), Fail> {
-        let Some((frame, offset)) = page_of(self.os, address, false, self.privileged)
+    pub fn page_words(
+        self,
+        address: u32,
+        words: usize,
+    ) -> Result<(&'a [u32; FRAME_WORDS], usize), Fail> {
+        let length = words.saturating_mul(4);
+        let Some((frame, offset)) = page_of(self.os, address, length, false, self.privileged)
             .filter(|&(frame, _)| self.os.memory.frame_words(frame).is_some())
         else {
             return Err(self.os.aborted(address));
@@ -282,8 +306,8 @@ impl<'a> Reach<'a, '_> {
     ///
     /// The abort the read takes.
     pub fn read_byte(&mut self, address: u32) -> Result<u8, Fail> {
-        let value =
-            readable(self.os, address, self.privileged).map(|(words, offset)| byte(words, offset));
+        let value = readable(self.os, address, 1, self.privileged)
+            .map(|(words, offset)| byte(words, offset));
         value.ok_or_else(|| self.os.aborted(address))
     }
 
@@ -350,7 +374,7 @@ impl<'a> Reach<'a, '_> {
     /// The abort the read takes.
     pub fn read_word(&mut self, address: u32) -> Result<u32, Fail> {
         if address.is_multiple_of(4) {
-            let value = readable(self.os, address, self.privileged)
+            let value = readable(self.os, address, 4, self.privileged)
                 .map(|(words, offset)| words[offset / 4]);
             return value.ok_or_else(|| self.os.aborted(address));
         }
@@ -419,9 +443,29 @@ impl<'a> Reach<'a, '_> {
         .map_err(|at| self.os.aborted(at))
     }
 
+    /// Fills `out` from guest memory at `address` as far as the rights read
+    /// it, a page at a time and without aborting, stopping at the top of
+    /// memory: how many bytes it filled.
+    pub(crate) fn peek_bytes(&mut self, address: u32, out: &mut [u8]) -> usize {
+        let mut done = 0;
+        while done < out.len() {
+            let at = address.wrapping_add(len32(done));
+            let n = (to_page_end(at) as usize).min(out.len() - done);
+            let Some((words, offset)) = readable(self.os, at, n, self.privileged) else {
+                break;
+            };
+            copy_out(words, offset, &mut out[done..done + n]);
+            done += n;
+            if at.checked_add(len32(n)).is_none() {
+                break;
+            }
+        }
+        done
+    }
+
     /// The byte at `address` if the rights may read it, without aborting.
     pub(crate) fn peek_byte(&mut self, address: u32) -> Option<u8> {
-        readable(self.os, address, self.privileged).map(|(words, offset)| byte(words, offset))
+        readable(self.os, address, 1, self.privileged).map(|(words, offset)| byte(words, offset))
     }
 
     /// The word at `address`, a multiple of four, if the rights may read it,
@@ -431,7 +475,7 @@ impl<'a> Reach<'a, '_> {
         if !address.is_multiple_of(4) {
             return None;
         }
-        readable(self.os, address, self.privileged).map(|(words, offset)| words[offset / 4])
+        readable(self.os, address, 4, self.privileged).map(|(words, offset)| words[offset / 4])
     }
 
     /// Writes the word `value` at `address`, a multiple of four, if the
@@ -440,7 +484,7 @@ impl<'a> Reach<'a, '_> {
         if !address.is_multiple_of(4) {
             return None;
         }
-        let (words, offset) = writable(self.os, address, self.privileged)?;
+        let (words, offset) = writable(self.os, address, 4, self.privileged)?;
         words[offset / 4] = value;
         Some(())
     }
@@ -448,7 +492,7 @@ impl<'a> Reach<'a, '_> {
     /// Writes the byte `value` at `address` if the rights may write it,
     /// without aborting.
     pub(crate) fn poke_byte(&mut self, address: u32, value: u8) -> Option<()> {
-        let (words, offset) = writable(self.os, address, self.privileged)?;
+        let (words, offset) = writable(self.os, address, 1, self.privileged)?;
         set_byte(words, offset, value);
         Some(())
     }
@@ -472,24 +516,33 @@ impl<'a> Reach<'a, '_> {
         let mut at = address;
         loop {
             let room = most - text.len();
-            let Some((words, offset)) = readable(self.os, at, self.privileged) else {
+            let Some((words, offset)) = readable(self.os, at, 0, self.privileged) else {
                 return Err(self.os.aborted(at));
             };
             let span = (PAGE_SIZE as usize - offset).min(room.saturating_add(1));
             if text.try_reserve(span.min(room)).is_err() {
                 return Err(self.os.no_memory());
             }
-            for n in 0..span {
-                let value = byte(words, offset + n);
+            let mut ended = None;
+            let mut read = 0;
+            while read < span {
+                let value = byte(words, offset + read);
+                read += 1;
                 if ends(value) {
-                    return Ok((text, true));
+                    ended = Some(true);
+                    break;
                 }
                 if text.len() == most {
-                    return Ok((text, false));
+                    ended = Some(false);
+                    break;
                 }
                 text.push(value);
             }
-            at = at.wrapping_add(super::len32(span));
+            self.os.memory.tell_watches(at, len32(read), false);
+            if let Some(ended) = ended {
+                return Ok((text, ended));
+            }
+            at = at.wrapping_add(len32(span));
         }
     }
 
@@ -509,14 +562,15 @@ impl<'a> Reach<'a, '_> {
         let mut done = 0;
         while done < most {
             let at = address.wrapping_add(done);
-            let Some((words, offset)) = readable(self.os, at, self.privileged) else {
+            let Some((words, offset)) = readable(self.os, at, 0, self.privileged) else {
                 return Err(self.os.aborted(at));
             };
-            let span = (PAGE_SIZE - super::len32(offset)).min(most - done);
-            for n in 0..span {
-                if ends(byte(words, offset + n as usize)) {
-                    return Ok(Some(done + n));
-                }
+            let span = (PAGE_SIZE - len32(offset)).min(most - done);
+            let found = (0..span).find(|&n| ends(byte(words, offset + n as usize)));
+            let read = found.map_or(span, |n| n + 1);
+            self.os.memory.tell_watches(at, read, false);
+            if let Some(n) = found {
+                return Ok(Some(done + n));
             }
             done += span;
             self.os.yield_point()?;
@@ -663,13 +717,18 @@ impl Os<'_> {
     pub fn page_words_mut(
         &mut self,
         address: u32,
+        words: usize,
     ) -> Result<(&mut [u32; FRAME_WORDS], usize), Fail> {
-        self.privileged().page_words_mut(address)
+        self.privileged().page_words_mut(address, words)
     }
 
     /// [`Reach::page_words`], privileged.
-    pub fn page_words(&mut self, address: u32) -> Result<(&[u32; FRAME_WORDS], usize), Fail> {
-        self.privileged().page_words(address)
+    pub fn page_words(
+        &mut self,
+        address: u32,
+        words: usize,
+    ) -> Result<(&[u32; FRAME_WORDS], usize), Fail> {
+        self.privileged().page_words(address, words)
     }
 
     /// [`Reach::read_byte`], privileged.
@@ -726,6 +785,30 @@ impl Os<'_> {
     /// [`Reach::peek_word`], privileged.
     pub(crate) fn peek_word(&mut self, address: u32) -> Option<u32> {
         self.privileged().peek_word(address)
+    }
+
+    /// [`Reach::peek_bytes`], privileged.
+    pub(crate) fn peek_bytes(&mut self, address: u32, out: &mut [u8]) -> usize {
+        self.privileged().peek_bytes(address, out)
+    }
+
+    /// Fills `out` from physical page `frame` at byte `offset`, as it holds
+    /// them whichever space maps it; none where they run past the page or it
+    /// holds no memory.
+    pub(crate) fn read_frame(&self, frame: Frame, offset: usize, out: &mut [u8]) -> Option<()> {
+        let words = self.memory.frame_words(frame)?;
+        (offset.checked_add(out.len())? <= PAGE_SIZE as usize).then(|| copy_out(words, offset, out))
+    }
+
+    /// Writes `bytes` into physical page `frame` at byte `offset`, whatever
+    /// watches it told; none where they run past the page or it holds no
+    /// memory.
+    pub(crate) fn write_frame(&mut self, frame: Frame, offset: usize, bytes: &[u8]) -> Option<()> {
+        if offset.checked_add(bytes.len())? > PAGE_SIZE as usize {
+            return None;
+        }
+        copy_in(self.memory.frame_words_mut(frame)?, offset, bytes);
+        Some(())
     }
 
     /// [`Reach::poke_word`], privileged.

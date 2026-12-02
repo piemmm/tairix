@@ -1,0 +1,16 @@
+# The sound system's messages, in TAIRiX Bridge's own words.
+BadSoundParameters:The sound command's parameters are not understood
+BadChannel:A sound channel is numbered 1 to 8
+BadStereo:A stereo position is -127 (left) to 127 (right)
+BadVoice:A voice is numbered 0 to 32, or named as *Voices lists it
+BadVoiceIndex:There is no voice slot with that number
+BadGain:The sound gain is 0 to 7
+NoFreeVoice:Every voice slot is taken
+NoVoice:(no voice)
+VoicesHeading:         Voice      Name
+VoicesMap:^^^^^^^^ Channel Allocation Map
+BadHandler:SharedSound has no such handler
+HandlerNotInstalled:That SharedSound handler is not installed
+BadDriver:SharedSound has no such driver
+DriverInUse:SharedSound's driver is in use
+BadSWI:SharedSound has no such call

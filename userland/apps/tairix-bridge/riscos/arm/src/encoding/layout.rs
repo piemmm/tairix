@@ -117,10 +117,12 @@ pub(crate) enum Field {
     Cmode,
     /// `A`: an element transfer's alignment, or its lane and alignment.
     Align,
+    /// `G`: what `SETPAN` sets PAN to.
+    Pan,
 }
 
 /// How many fields there are.
-pub(crate) const FIELDS: usize = Field::Align as usize + 1;
+pub(crate) const FIELDS: usize = Field::Pan as usize + 1;
 // A layout's present fields are a bit each of a `u64`.
 const _: () = assert!(FIELDS <= 64);
 
@@ -175,6 +177,7 @@ impl Field {
             b'Q' => Self::Q,
             b'C' => Self::Cmode,
             b'A' => Self::Align,
+            b'G' => Self::Pan,
             _ => return None,
         })
     }

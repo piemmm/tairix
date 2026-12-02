@@ -1,7 +1,8 @@
 //! The library's windows on the desktop (feature `rt`): the library window of
-//! machine cards and the dialogs over it, each painted into a surface of its
-//! own and presented once a turn, and the icon-bar presence that brings the
-//! library back.
+//! machine cards and the dialogs over it, an emulator's debugger window and
+//! the dialog it adds a breakpoint through, each painted into a surface of
+//! its own and presented once a turn, and the icon-bar presence that brings
+//! the library back.
 
 use alloc::format;
 use alloc::string::String;
@@ -22,6 +23,8 @@ use tairix_window::{
 };
 
 use crate::assistant::{Answer, Assistant};
+use crate::debugger::adding::{Adding, Asked, Kind, TITLE as ADDING};
+use crate::debugger::View;
 use crate::menu::{bar_rows, BAR_CLICK, LIBRARY_ROW};
 use crate::shelf::{Entry, LibraryLook, Pictures, Request, Shelf};
 
@@ -29,17 +32,20 @@ use crate::shelf::{Entry, LibraryLook, Pictures, Request, Shelf};
 pub type Client = WindowClient<app::RtWindowTransport>;
 
 /// Paint `damage` of a window through `render`, each rectangle under its own
-/// clip, and owe it.
+/// clip and handed to it, so it paints only what meets that rectangle, and
+/// owe it.
 pub fn repaint(
     pane: &WindowPane,
     surface: &mut Surface,
     owed: &mut Owed,
     damage: &Region,
-    mut render: impl FnMut(&mut Surface),
+    mut render: impl FnMut(&mut Surface, Rect),
 ) {
-    for rect in damage.rects() {
+    for &rect in damage.rects() {
         if let (Ok(x), Ok(y)) = (u32::try_from(rect.left()), u32::try_from(rect.top())) {
-            surface.with_clip(x, y, rect.width, rect.height, &mut render);
+            surface.with_clip(x, y, rect.width, rect.height, |surface| {
+                render(surface, rect);
+            });
         }
     }
     owed.owe(pane.mode(), Repaint::Reported, damage);
@@ -377,7 +383,7 @@ impl LibraryWindow {
             &mut self.surface,
             &mut self.owed,
             damage,
-            |surface| {
+            |surface, _| {
                 view.render(surface, looks, |id| pictures.get(id));
             },
         );
@@ -425,6 +431,28 @@ impl Sheet for Assistant {
         damage: &mut Region,
     ) -> Option<Answer> {
         Assistant::on_input(self, event, at_ns, looks, damage)
+    }
+}
+
+impl<K: Kind> Sheet for Adding<K> {
+    type Answer = Asked<K>;
+
+    fn extent(&self, scale: Scale, theme: &Theme) -> (u32, u32) {
+        Self::extent(self, scale, theme)
+    }
+
+    fn render(&self, surface: &mut Surface, scale: Scale, theme: &Theme) {
+        Self::render(self, surface, scale, theme);
+    }
+
+    fn on_input(
+        &mut self,
+        event: &InputEvent,
+        at_ns: u64,
+        looks: (Scale, &Theme),
+        damage: &mut Region,
+    ) -> Option<Self::Answer> {
+        Self::on_input(self, event, at_ns, looks, damage)
     }
 }
 
@@ -496,11 +524,20 @@ impl<S: Sheet> SheetWindow<S> {
         &self.sheet
     }
 
-    /// Change the form shown through `change`, repainting what it redrew.
-    pub fn change(&mut self, looks: (Scale, &Theme), change: impl FnOnce(&mut S, &mut Region)) {
+    /// Change the form shown through `change`, repainting what it redrew; a
+    /// form whose extent the change moved is sized again and drawn whole.
+    pub fn change(
+        &mut self,
+        client: &mut Client,
+        looks: (Scale, &Theme),
+        change: impl FnOnce(&mut S, &mut Region),
+    ) {
         let mut damage = Region::new();
         change(&mut self.sheet, &mut damage);
         if !damage.is_empty() {
+            if self.refit(client, looks) {
+                damage = whole(&self.pane);
+            }
             self.paint(&damage, looks);
         }
     }
@@ -523,7 +560,11 @@ impl<S: Sheet> SheetWindow<S> {
             }
             WindowEvent::RedrawRequested { .. } => self.owed.owe_whole(),
             // A size deferred behind an earlier resize is asked again.
-            WindowEvent::Resized { .. } => self.relook(client, looks),
+            WindowEvent::Resized { .. } => {
+                if self.refit(client, looks) {
+                    self.paint(&whole(&self.pane), looks);
+                }
+            }
             _ => {
                 let at_ns = event_time(event);
                 let sheet = &mut self.sheet;
@@ -561,13 +602,11 @@ impl<S: Sheet> SheetWindow<S> {
         self.pane.present_deferred(client, &self.surface)
     }
 
-    /// The desktop's look or scale moved: the dialog sized again, and drawn
-    /// whole where its size changed.
+    /// The desktop's look or scale moved: the dialog sized again and drawn
+    /// whole, its colours being the look's whatever its size.
     pub fn relook(&mut self, client: &mut Client, looks: (Scale, &Theme)) {
-        if self.refit(client, looks) {
-            let damage = whole(&self.pane);
-            self.paint(&damage, looks);
-        }
+        self.refit(client, looks);
+        self.paint(&whole(&self.pane), looks);
     }
 
     /// Size the window to the form's extent, answering whether it took a new
@@ -590,9 +629,280 @@ impl<S: Sheet> SheetWindow<S> {
             &mut self.surface,
             &mut self.owed,
             damage,
-            |surface| {
+            |surface, _| {
                 sheet.render(surface, scale, theme);
             },
         );
+    }
+}
+
+/// What a delivered event asks of a debugger window's owner.
+pub enum DebugEvent<A, K> {
+    /// Nothing further.
+    Nothing,
+    /// The window was closed.
+    Closed,
+    /// What the view asks of its machine.
+    Ask(A),
+    /// The breakpoint dialog's fields, for the owner to read: the kind, then
+    /// the first field's text and the second's. The dialog stays open until
+    /// the owner closes it or says why they name no breakpoint.
+    Adding(K, String, String),
+}
+
+/// An emulator's debugger window: its pane, the view it shows, the
+/// breakpoint dialog over it while one is open, and what changed since it
+/// was last painted, painted once a turn as it presents.
+pub struct DebugWindow<V: View> {
+    pane: WindowPane,
+    /// The endpoint the window's events, and its dialog's, are sent to.
+    endpoint: u64,
+    surface: Surface,
+    owed: Owed,
+    view: V,
+    adding: Option<SheetWindow<Adding<V::Kind>>>,
+    damage: Region,
+    /// The desktop's look changed since the window was last drawn whole.
+    relooked: bool,
+}
+
+impl<V: View> DebugWindow<V> {
+    /// Open a window titled `title` on `desktop`, `size` logical pixels large
+    /// and resizable down to `least`, showing what `view` makes at its size
+    /// in physical pixels.
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be opened, as the user is told.
+    pub fn open(
+        client: &mut Client,
+        (endpoint, desktop): (u64, &Desktop),
+        title: &str,
+        (size, least): ((u32, u32), (u32, u32)),
+        view: impl FnOnce((u32, u32)) -> V,
+    ) -> Result<Self, String> {
+        let (width, height) = desktop.window_size(size.0, size.1);
+        let least = desktop.window_size(least.0, least.1);
+        let mode = app::mode_for(width, height);
+        let surface = Surface::new(mode.width_px, mode.height_px)
+            .ok_or_else(|| String::from("there is not enough memory to draw it"))?;
+        let sizing = WindowSizing::Resizable {
+            min_width_px: least.0,
+            min_height_px: least.1,
+            max_width_px: 0,
+            max_height_px: 0,
+        };
+        let pane = WindowPane::open(client, endpoint, &mode, title, sizing)
+            .map_err(|err| format!("{err}"))?;
+        let damage = whole(&pane);
+        Ok(Self {
+            pane,
+            endpoint,
+            surface,
+            owed: Owed::new(),
+            view: view((mode.width_px, mode.height_px)),
+            adding: None,
+            damage,
+            relooked: false,
+        })
+    }
+
+    /// The window's id.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.pane.id()
+    }
+
+    /// Whether `window` is the window or its dialog.
+    #[must_use]
+    pub fn owns(&self, window: u64) -> bool {
+        window == self.pane.id()
+            || self
+                .adding
+                .as_ref()
+                .is_some_and(|adding| adding.id() == window)
+    }
+
+    /// The view shown.
+    #[must_use]
+    pub const fn view(&self) -> &V {
+        &self.view
+    }
+
+    /// The view, to change, and the damage what it changes is added to.
+    pub const fn view_mut(&mut self) -> (&mut V, &mut Region) {
+        (&mut self.view, &mut self.damage)
+    }
+
+    /// Take a delivered event of the window or its dialog: what it asks.
+    pub fn event(
+        &mut self,
+        client: &mut Client,
+        event: &WindowEvent,
+        looks: (Scale, &Theme),
+    ) -> DebugEvent<V::Ask, V::Kind> {
+        let Some(window) = event.window_id() else {
+            return DebugEvent::Nothing;
+        };
+        if window != self.pane.id() {
+            return self.adding_event(client, event, looks);
+        }
+        let asked = match *event {
+            WindowEvent::CloseRequested { .. } => return DebugEvent::Closed,
+            WindowEvent::Resized {
+                width_px,
+                height_px,
+                ..
+            } => {
+                let mode = app::mode_for(width_px, height_px);
+                let fitted = self.pane.resize_with(client, &mode, &mut self.surface);
+                if fitted != Fitted::Adopted {
+                    return DebugEvent::Nothing;
+                }
+                self.damage = whole(&self.pane);
+                self.view.resize((mode.width_px, mode.height_px), looks)
+            }
+            WindowEvent::ContentReleased { .. } => {
+                self.pane.release_frames();
+                self.damage = whole(&self.pane);
+                None
+            }
+            WindowEvent::RedrawRequested { .. } => {
+                self.owed.owe_whole();
+                None
+            }
+            _ => {
+                let at_ns = event_time(event);
+                let (view, damage) = (&mut self.view, &mut self.damage);
+                let mut asked = None;
+                inputs(event, |input| {
+                    asked = asked.take().or(view.on_input(input, at_ns, looks, damage));
+                });
+                asked
+            }
+        };
+        asked.map_or(DebugEvent::Nothing, DebugEvent::Ask)
+    }
+
+    fn adding_event(
+        &mut self,
+        client: &mut Client,
+        event: &WindowEvent,
+        looks: (Scale, &Theme),
+    ) -> DebugEvent<V::Ask, V::Kind> {
+        let Some(adding) = self.adding.as_mut() else {
+            return DebugEvent::Nothing;
+        };
+        match adding.event(client, event, looks) {
+            SheetEvent::Nothing => DebugEvent::Nothing,
+            SheetEvent::Closed | SheetEvent::Answered(Asked::Cancel) => {
+                self.close_adding(client);
+                DebugEvent::Nothing
+            }
+            SheetEvent::Answered(Asked::Add(kind, at, detail)) => {
+                DebugEvent::Adding(kind, at, detail)
+            }
+        }
+    }
+
+    /// Open the breakpoint dialog over the window, its fields holding at
+    /// most `most` characters, unless it is open.
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be opened, as the user is told.
+    pub fn open_adding(
+        &mut self,
+        client: &mut Client,
+        looks: (Scale, &Theme),
+        most: usize,
+    ) -> Result<(), String> {
+        if self.adding.is_some() {
+            return Ok(());
+        }
+        let form = Adding::new(most)
+            .ok_or_else(|| String::from("there are no breakpoint kinds to offer"))?;
+        let owner = (self.pane.id(), self.endpoint);
+        let opened = SheetWindow::open(client, owner, looks, form, ADDING);
+        self.adding = Some(opened?);
+        Ok(())
+    }
+
+    /// The dialog's fields name no breakpoint: `why`, said in it.
+    pub fn refuse_adding(&mut self, client: &mut Client, looks: (Scale, &Theme), why: &str) {
+        if let Some(adding) = self.adding.as_mut() {
+            adding.change(client, looks, |form, damage| {
+                form.refuse(why, looks, damage);
+            });
+        }
+    }
+
+    /// Close the dialog.
+    pub fn close_adding(&mut self, client: &mut Client) {
+        if let Some(adding) = self.adding.take() {
+            adding.close(client);
+        }
+    }
+
+    /// Paint what changed, each damaged rectangle once, and present what the
+    /// window and its dialog owe.
+    ///
+    /// # Errors
+    ///
+    /// The desktop's refusal of either present.
+    pub fn present(&mut self, client: &mut Client, looks: (Scale, &Theme)) -> Result<(), Errno> {
+        if core::mem::take(&mut self.relooked) {
+            self.damage = whole(&self.pane);
+            if let Some(adding) = self.adding.as_mut() {
+                adding.relook(client, looks);
+            }
+        }
+        let damage = core::mem::take(&mut self.damage);
+        if !damage.is_empty() {
+            let view = &self.view;
+            repaint(
+                &self.pane,
+                &mut self.surface,
+                &mut self.owed,
+                &damage,
+                |surface, clip| view.render(surface, clip, looks),
+            );
+        }
+        let presented = present(&mut self.pane, &self.surface, &mut self.owed, client);
+        let dialog = self
+            .adding
+            .as_mut()
+            .map_or(Ok(()), |adding| adding.present(client));
+        presented.and(dialog)
+    }
+
+    /// Present what window `window`, the debugger's or its dialog's, drew
+    /// while both its frames were the desktop's.
+    ///
+    /// # Errors
+    ///
+    /// The desktop's refusal of the present.
+    pub fn frame_returned(&mut self, client: &mut Client, window: u64) -> Result<(), Errno> {
+        if window == self.pane.id() {
+            return self.pane.present_deferred(client, &self.surface);
+        }
+        match self.adding.as_mut() {
+            Some(adding) if adding.id() == window => adding.present_deferred(client),
+            _ => Ok(()),
+        }
+    }
+
+    /// The desktop's look changed: the window and its dialog are drawn whole
+    /// before they next present.
+    pub const fn relook(&mut self) {
+        self.relooked = true;
+    }
+
+    /// Close the window and its dialog.
+    pub fn close(self, client: &mut Client) {
+        if let Some(adding) = self.adding {
+            adding.close(client);
+        }
+        let _ = self.pane.close(client);
     }
 }

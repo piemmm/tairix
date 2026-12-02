@@ -50,6 +50,7 @@ pub(crate) enum Kind {
     Exclusive(ExclusiveOp),
     ChangeState,
     SetEndian,
+    SetPan,
     SaveState,
     ReturnFromException,
     Coprocessor(CoprocessorOp),
@@ -401,6 +402,9 @@ impl Kind {
             Self::SetEndian => Op::SetEndian {
                 big: f.bit(Field::Endian),
             },
+            Self::SetPan => Op::SetPan {
+                on: f.bit(Field::Pan),
+            },
             Self::SaveState => Op::SaveState {
                 mode: BlockMode::of(f.bit(Field::P), f.bit(Field::U)),
                 writeback: f.bit(Field::W),
@@ -595,6 +599,7 @@ impl Op {
             Self::Exclusive { op, .. } => Kind::Exclusive(op),
             Self::ChangeState { .. } => Kind::ChangeState,
             Self::SetEndian { .. } => Kind::SetEndian,
+            Self::SetPan { .. } => Kind::SetPan,
             Self::SaveState { .. } => Kind::SaveState,
             Self::ReturnFromException { .. } => Kind::ReturnFromException,
             Self::Coprocessor { op, .. } => Kind::Coprocessor(op),
@@ -911,6 +916,7 @@ impl Op {
                 f.set(Field::Mode, u32::from(mode));
             }
             Self::SetEndian { big } => f.flag(Field::Endian, big),
+            Self::SetPan { on } => f.flag(Field::Pan, on),
             Self::SaveState {
                 mode,
                 writeback,

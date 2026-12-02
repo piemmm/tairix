@@ -378,11 +378,19 @@ impl Os<'_> {
         self.link_and_init(shape, Place::End, empty).map(|_| ())
     }
 
+    /// The bytes of the module at `code`, the RMA block's: its size word
+    /// counts itself.
+    fn module_bytes(&mut self, code: u32) -> u32 {
+        self.peek_word(code.wrapping_sub(4))
+            .unwrap_or(0)
+            .saturating_sub(4)
+    }
+
     /// Links the module at `code`, its size the block's, in the place of
     /// any it replaces, initialised with the parameters at `env`; its block
     /// freed if anything refuses before it is linked.
     fn link_new(&mut self, code: u32, env: u32) -> Result<ModuleKey, Fail> {
-        let size = self.peek_word(code.wrapping_sub(4)).unwrap_or(0);
+        let size = self.module_bytes(code);
         let prepared = self.checked_header(code, size).and_then(|(header, bits)| {
             let place = self.admissible(code, &header)?;
             let shape = Shape {
@@ -606,7 +614,7 @@ impl Os<'_> {
             }
             block
         };
-        let size = self.peek_word(code.wrapping_sub(4)).unwrap_or(0);
+        let size = self.module_bytes(code);
         let checked = self.checked_header(code, size).and_then(|(header, bits)| {
             self.admissible(code, &header)?;
             Ok((header, bits))

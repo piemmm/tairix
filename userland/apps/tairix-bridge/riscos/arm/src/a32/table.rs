@@ -19,8 +19,8 @@ use crate::instruction::{
     SaturateOp, SwapOp, TransferOp as T, UnaryOp, WideOp,
 };
 use crate::isa::Feature::{
-    self, Crc32, Divide, Fpa, Jazelle, LongMultiply, Mp, Security, Swp, Virtualization, V2, V3, V4,
-    V4T, V5, V5TE, V6, V6K, V6T2, V7, V8,
+    self, Crc32, Divide, Fpa, Jazelle, LongMultiply, Mp, Pan, Security, Swp, Virtualization, V2,
+    V3, V4, V4T, V5, V5TE, V6, V6K, V6T2, V7, V8,
 };
 
 /// One encoding: what it decodes to, the feature it needs and its layout.
@@ -550,6 +550,7 @@ const GROUP_000: &[Row] = &[
         Kind::SetEndian,
         V6,
     ),
+    row("1111 0001 0001 ---- ---- --G- 0000 ----", Kind::SetPan, Pan),
 ];
 
 /// Rows whose bits 27 to 25 are `001`.

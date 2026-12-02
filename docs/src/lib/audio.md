@@ -287,7 +287,25 @@ and `LiveStream` is an open stream with its shared ring, opened and attached in
 one step that closes the stream again if the ring cannot follow. Each stream reads its own mailbox, named by its grant,
 so one process may hold several at once. A program parking on a wait-set of its
 own adds `LiveStream::notify_port` and takes notifications with `take_notify`,
-which never parks.
+which never parks. `LiveStream::append` publishes frames after what the ring
+holds, binding the ring once, and `queued` reads what it holds unplayed.
+
+A program that makes its sound as it goes — an emulator, a synthesiser — opens
+a `Playback`: a 16-bit stream at the rate and channels asked, started, the rate
+granted the program's to meet unless only the one asked will do. Its frames are
+appended as they come, and what the ring has no room for waits in a `Backlog`,
+played ahead of what follows; past its bound the oldest waiting frames are let
+go, as a program that far ahead must be steered back by the fill it reads. How
+much both hold is what the program paces by; the pacing itself — running a
+machine just ahead of the stream, steering a resampler, reporting a speaker's
+standing to a worker — stays the program's own. `drain_notices` takes every
+notice so the mailbox's readiness is spent, and fails where one says the
+stream will move no frame again — the device gone (`DeviceOffline`) or the
+service no longer reading it (`BrokenPipe`) — so the program closes it and
+goes on silently rather than waiting on sound that will not come. Closing a
+stream is a call to the service, so an interactive program closes it on a
+worker rather than its window loop. `Backlog` is pure, so its rules are
+host-tested.
 
 The service drops no notification for want of room in the mailbox: it holds
 the rest until the client drains, folded so the client learns where its stream

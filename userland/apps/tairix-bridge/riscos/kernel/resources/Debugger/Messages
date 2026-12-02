@@ -1,0 +1,81 @@
+# Debugger's messages: the words its listings use for an encoding that is
+# no instruction and for each kind of remark, in TAIRiX Bridge's own words.
+Undefined:Undefined encoding
+Unpredictable:Unpredictable encoding
+NeedsV5:needs ARMv5
+NeedsV5TE:needs ARMv5TE
+NeedsV6:needs ARMv6
+NeedsV6K:needs ARMv6K
+NeedsV6T2:needs ARMv6T2
+NeedsV7:needs ARMv7
+NeedsV7MP:needs ARMv7 with MP
+NeedsV7VE:needs ARMv7 with VE
+NeedsV8:needs ARMv8
+NeedsV81:needs ARMv8.1
+NeedsV84:needs ARMv8.4
+NeedsVFP:needs VFP
+NeedsVFP3:needs VFPv3
+NeedsVFP3Half:needs VFPv3 half precision
+NeedsVFP4:needs VFPv4
+NeedsSIMD:needs ASIMD
+NeedsSIMDFP:needs ASIMD floating point
+NeedsSIMD2FP:needs ASIMDv2 floating point
+NeedsSIMDHalf:needs ASIMD half precision
+NeedsEither:needs VFP or ASIMD
+NeedsCrypto:needs the Cryptographic Extension
+CP15ID:CP15 identification
+CP15Control:CP15 control
+CP15TTB:CP15 translation table base
+CP15Domains:CP15 domain access
+CP15FaultStatus:CP15 fault status
+CP15FaultAddress:CP15 fault address
+CP15Cache:CP15 cache operation
+CP15TLB:CP15 TLB operation
+Unpredictably:!! unpredictable
+NotR15:!! R15 not allowed
+PCWriteback:!! writes back to R15
+RdIsRn:!! Rd is Rn
+RdIsRm:!! Rd is Rm
+RmIsRn:!! Rm is Rn
+RdLoIsRdHi:!! RdLo is RdHi
+RdLoIsRm:!! RdLo is Rm
+ShiftByR15:!! shift by R15
+StoresPC:!! R15 stored as PC+8 or PC+12
+OddPair:!! pair from an odd register
+RnInList:!! base in list with writeback
+BytePC:!! byte transfer of R15
+WritebackUser:!! writeback with the user bank
+BadSpecial:!! no such VFP or ASIMD register
+# The commands' words.
+Prompt:Debug*
+Reached:Stopped at the breakpoint at %0
+Continuing:Going on from the breakpoint at %0
+NotStopped:No breakpoint has stopped the program.
+NoBreakpoints:No breakpoints are set.
+BreakColumns:Address     Word
+ClearAll:Clear every breakpoint? [Y/N]
+TooMany:No more breakpoints can be set
+NotSet:No breakpoint is set there
+Location:Location
+Characters:Characters
+AlteredByte:The byte at %0 is now %2, from %1
+AlteredHalf:The halfword at %0 is now %2, from %1
+AlteredWord:The word at %0 is now %2, from %1
+AlteredDouble:The doubleword at %0 is now %2, from %1
+Edit:%0 holds %1, now
+Dump:Registers saved at %0:
+Mode:Mode %0, flags %1, PSR %2
+FPDump:Floating point registers saved at %0:
+FPFields:     S Exp  I Fraction
+Infinity:Infinity
+NaN:Not a number
+FPSystem:System:  %0
+FPEnabled:Traps enabled:    %0
+FPControl:Control: %0
+FPCumulative:Raised so far:    %0
+InModule:%0 is %1 into module '%2'
+InKernel:%0 is %1 into the kernel
+InApplication:%0 is %1 into application memory
+InArea:%0 is %1 into dynamic area '%2'
+Workspace:%0 is system workspace
+Nowhere:%0 is in no memory

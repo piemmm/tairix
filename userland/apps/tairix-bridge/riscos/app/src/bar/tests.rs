@@ -11,6 +11,7 @@ const SHOWN: Shown = Shown {
     fullscreen: false,
     scaling: Scaling::Sharp,
     paused: true,
+    debugging: false,
 };
 
 /// Each row's id and mark, in order.
@@ -35,6 +36,7 @@ fn every_row_is_the_command_it_says() {
             Some(Command::Scaling(Scaling::Smooth)),
             Some(Command::Pause),
             Some(Command::Reset),
+            Some(Command::Debugger),
         ]
     );
     assert_eq!(command(AppMenuItemId::new(99).unwrap()), None);
@@ -56,12 +58,14 @@ fn the_rows_are_marked_as_the_screen_stands() {
             AppMenuMark::None,
             AppMenuMark::Check,
             AppMenuMark::None,
+            AppMenuMark::None,
         ]
     );
     let other = Shown {
         fullscreen: true,
         scaling: Scaling::Smooth,
         paused: false,
+        debugging: true,
     };
     assert_eq!(
         marks(&other),
@@ -71,6 +75,7 @@ fn the_rows_are_marked_as_the_screen_stands() {
             AppMenuMark::Radio,
             AppMenuMark::None,
             AppMenuMark::None,
+            AppMenuMark::Check,
         ]
     );
 }

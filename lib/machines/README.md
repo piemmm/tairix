@@ -8,16 +8,20 @@ largest frame and snapshot), `shelf` (the library window's model), `standing`,
 `keeping` (the suspends whose windows stay open until kept), `assistant` (the
 new-machine dialog over an application's models), `menu` (a card's menu,
 the icon-bar row and a menu kept up), `input` (input held past a worker's
-credit, with places kept for releases) and `title` (a machine window's title
-held to the title bound, and the hint a window holding the pointer carries).
+credit, with places kept for releases), `title` (a machine window's title
+held to the title bound, and the hint a window holding the pointer carries)
+and `debugger` (a debugger window's frame — its controls, fields, panes,
+keys and one look out at a time — and the dialog a breakpoint is added
+through, over an emulator's kinds).
 An application implements
 `record::Kept` for its own machine and gives its models and bounds.
 
 The `rt` feature adds the freestanding halves: `store` (the library and each
 machine's state read and written over the application's own store) and
-`window` (the library window and its dialogs over the window channel, and the
-icon-bar presence).
+`window` (the library window and its dialogs, and an emulator's debugger
+window and the dialog it adds a breakpoint through, over the window channel,
+and the icon-bar presence).
 
 Stability: `experimental`. Consumers: `PCEmulator.app`, `OpenMicro.app`, and TAIRiX
-Bridge's session (`input`).
+Bridge's session (`input`) and front end (`debugger`, `window`).
 Documentation: `docs/src/lib/machines.md`.

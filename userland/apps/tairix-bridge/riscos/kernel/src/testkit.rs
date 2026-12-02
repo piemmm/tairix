@@ -23,6 +23,26 @@ use crate::vectors;
 /// Input events and the times they arrive.
 type Arrivals = Rc<RefCell<VecDeque<(u64, InputEvent)>>>;
 
+/// The session's debugger as a test scripts it: the requests it makes at
+/// each stop, in order, and what it was told.
+#[derive(Default)]
+pub(crate) struct Debugging {
+    pub(crate) requests: VecDeque<crate::probe::session::Request>,
+    pub(crate) told: Vec<Told>,
+}
+
+/// A report the scripted debugger was given, kept.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Told {
+    Stopped(
+        crate::probe::session::Reason,
+        crate::probe::session::Registers,
+    ),
+    Seen(alloc::boxed::Box<crate::probe::session::Seen>),
+    Detached,
+    Refused(&'static str),
+}
+
 /// How the test host answers relays: every request asked, with its side
 /// and whether it might park, and for each relay that might, in turn,
 /// whether to leave it pending. A request is answered with its bytes
@@ -43,6 +63,7 @@ struct TestHost {
     stop_without_input: Rc<Cell<bool>>,
     input: Arrivals,
     relays: Rc<RefCell<Relays>>,
+    debugging: Rc<RefCell<Debugging>>,
     /// The real time at the monotonic clock's nought.
     epoch: u64,
 }
@@ -105,6 +126,24 @@ impl Host for TestHost {
         self.clock.set(self.clock.get().max(next));
         self.pulse()
     }
+
+    fn debug_request(&mut self) -> Option<crate::probe::session::Request> {
+        self.debugging.borrow_mut().requests.pop_front()
+    }
+
+    fn debug_report(&mut self, report: crate::probe::session::Report<'_>) {
+        use crate::probe::session::Report;
+        let told = match report {
+            Report::Stopped { reason, registers } => Told::Stopped(reason, *registers),
+            Report::Seen(seen) => Told::Seen(Box::new(seen.clone())),
+            Report::Detached => Told::Detached,
+        };
+        self.debugging.borrow_mut().told.push(told);
+    }
+
+    fn debug_refused(&mut self, why: &'static str) {
+        self.debugging.borrow_mut().told.push(Told::Refused(why));
+    }
 }
 
 /// A booted kernel and the handles its tests drive it by.
@@ -114,6 +153,7 @@ pub(crate) struct Session {
     pub(crate) stop_after: Rc<Cell<Option<u32>>>,
     pub(crate) stop_without_input: Rc<Cell<bool>>,
     pub(crate) relays: Rc<RefCell<Relays>>,
+    pub(crate) debugging: Rc<RefCell<Debugging>>,
     input: Arrivals,
 }
 
@@ -175,12 +215,14 @@ fn boot_made(
     let stop_without_input = Rc::new(Cell::new(false));
     let input = Rc::new(RefCell::new(VecDeque::new()));
     let relays = Rc::new(RefCell::new(Relays::default()));
+    let debugging = Rc::new(RefCell::new(Debugging::default()));
     let host = TestHost {
         clock: Rc::clone(&clock),
         stop_after: Rc::clone(&stop_after),
         stop_without_input: Rc::clone(&stop_without_input),
         input: Rc::clone(&input),
         relays: Rc::clone(&relays),
+        debugging: Rc::clone(&debugging),
         epoch: MILLENNIUM + 100 * seconds,
     };
     let config = Config {
@@ -207,6 +249,7 @@ fn boot_made(
         stop_after,
         stop_without_input,
         relays,
+        debugging,
         input,
     }
 }

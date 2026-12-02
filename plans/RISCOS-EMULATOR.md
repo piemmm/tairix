@@ -112,8 +112,11 @@ an application's own documents folder, the reference harness);
 | RO28.6 | Settings in the application's own store, edited in a form of their own: the button order, the memory ceiling, always-isolate, the screens' scaling | done |
 | RO28.7 | The session window and the sessions: the Task Manager's view of each context's slot and the shared areas, quitting and pausing; launches from the picker, drops and opened documents, each in the shared or an isolated session as its provenance says; a session's end told with why and its contexts; the desktop font kept current; the icon-bar slot, which outlives every window until its Quit | done |
 | RO61 | Hourglass, whole: its SWIs and the pointer it shows, bridged as the desktop's busy cursor | done |
-| RO29 | Sound: SoundDMA, SoundChannels, SoundScheduler, SharedSound, the voices, `audio-v1` | planned |
-| RO30 | The debugger: SWI and service trace, breakpoints and watches, stepping, the listing, the Debugger module | planned |
+| RO29 | Sound: SoundDMA, SoundChannels, SoundScheduler, SharedSound, the voices, `audio-v1` | done |
+| RO30.1 | The disassembler as Debugger 2.08 spells it, `Debugger_Disassemble` and `Debugger_DisassembleThumb`, held to the recorded `disassembly` corpus | done |
+| RO30.2 | The Debugger module's commands: memory shown, altered and listed, `*InitStore`, `*Where`, the register dumps, breakpoints and the `Debug*` prompt | done |
+| RO30.3 | The probe: breakpoints and watches, SWI and service breakpoints, the trace, stepping, stops at boundaries and in nested calls, the look, the protocol's debugger commands and events | done |
+| RO30.4 | The debugger window, on `lib/machines`' debugger frame, which PCEmulator's window moves onto | done |
 | RO31 | Machine mode, tier 1: the Archimedes running RISC OS 3.1 (its layout and version answers), VIDC1's colour registers and MEMC's video and cursor addresses on the frame clock, the boundary table, the refusal, and the offer to run again in machine mode | planned |
 | RO32 | `!App` activation and the RISC OS application registry: double-click runs an application, directories are handed over as subtrees, declared types appear in Open With, resources are handed over at launch, isolation follows provenance | planned |
 | RO33 | The window model the Wimp needs: borderless and attached windows, client-initiated move and resize, relative moves and move deltas, restacking among one's own windows, root-viewport scroll bars, furniture selection, the work area | planned |
@@ -1603,18 +1606,31 @@ is fuzzed.
 
 ### 11.1 Sound (RO29)
 
-- **The modules.**
-  - SoundDMA: its linear handler at the configured rate, with the 8-bit
-    logarithmic channels mixed through the log-to-linear conversion.
-  - SoundChannels: the voices, `Sound_ControlPacked`, tuning and the log tables.
-  - SoundScheduler: queueing, tempo and beats.
-  - SharedSound: its handlers, with rate conversion through
+- **The modules** are the `sound` crate's, held to RISC OS 5.30's recorded
+  answers by the corpus's `sound` group and the probes its unit tests restate.
+  - SoundDMA: the configuration and rates, the 8-bit logarithmic channels
+    converted to 16-bit linear exactly as recorded, the linear handler,
+    oversampling and mono, each buffer carried to the speaker's rate through
     `tairix_audio::resample`.
-- **The voices.** WaveSynth, StringLib and Percussion, authored to their
-  recorded output.
-- **Output.** Mixed in the worker, carried in session frames to the front end's
-  `audio-v1` stream. While sound plays, the stream's clock paces the guest's
-  sound handlers (`plans/BEEB.md` decision 8).
+  - SoundChannels: the tables, the control blocks, `Sound_Control` and
+    `Sound_ControlPacked`, pitch and tuning, the voice slots and the channel
+    handler.
+  - SoundScheduler: the queue and its capacity, tempo, beats and the bar, the
+    three dispatches.
+  - SharedSound: SoundDMA's linear handler; its handlers immediate and called
+    back, their fill routines, and a handler's own rate converted through
+    `tairix_audio::resample` with RISC OS's stepping accounting.
+- **The voices.** WaveSynth's recorded table under its recorded envelope;
+  StringLib's strings and Percussion's drums at their recorded pitch, levels,
+  rates and durations, over noise of our own.
+- **Output.** Mixed in the worker and carried in the session's sound events to
+  the front end, which plays each session through a `tairix_audio::live::Playback`
+  of its own and tells the worker how the speaker stands. The frames the
+  speaker still wants set the sound device's deadline on the worker's clock,
+  so the stream paces the guest's sound handlers (`plans/BEEB.md` decision 8);
+  a session with no speaker fills its buffers by the guest's clock.
+- **Known differences** are the sound section's in
+  `docs/src/desktop/tairix-bridge.md`.
 
 ### 11.2 Network (RO46.1, RO46.2)
 
@@ -2260,6 +2276,128 @@ it (`front::Front`, §15.1).
   it sent, and the isolation chosen at launch; a stop at machine mode's
   boundary joins with RO31 and a refused module replacement with the kernel's
   report of one.
+
+### 15.4 The debugger (RO30)
+
+There are two debuggers: the guest's own, the Debugger module a RISC OS user
+types at, and the session's, a window of the front end that sees the whole
+session from outside it as an in-circuit emulator would.
+
+- **The disassembler (RO30.1)** is `arm`'s instruction text (§2.2) spelt as
+  Debugger 2.08 spells it: block transfers by their IA/IB/DA/DB forms, a
+  PC-relative transfer and `ADR` by the address they reach, a SWI by its name
+  from the session's SWI table, immediates in Debugger 2.08's widths, and
+  ARMv5T's Thumb as it was written before unified syntax. Remarks follow at
+  column 27, each of one kind: the architecture or extension an instruction
+  needs, the CP15 register an access names, a warning about its operands, or
+  the character or number an immediate is. A remark's words, and the words
+  for an undefined or unpredictable encoding, are the emulator's own.
+  - `Debugger_Disassemble` writes an A32 word's text at an address, and
+    `Debugger_DisassembleThumb` a Thumb halfword's: R0's low halfword alone,
+    a Thumb-2 halfword read as Debugger 2.08 reads it, as half of an ARMv4T
+    `BL`. Both answer R1 the text in the module's buffer and R2 its length.
+  - The session's debugger lists Thumb-2's 32-bit encodings in the same
+    spelling, which Debugger 2.08 never shows, and decodes every word as the
+    stopped context's processor profile does: a 26-bit context's condition
+    `1111` is never, an instruction the profile lacks is undefined, and the
+    Cryptographic Extension's instructions, which Debugger 2.08 never lists,
+    carry a remark of their own. The Debugger module decodes as Debugger 2.08
+    does (`listing::LISTED`).
+  - **The corpus.** `kernel/tests/riscos5/disassembly.txt` holds every word
+    BASIC's assembler corpus laid down, six of every A32 row's words, eight
+    Thumb halfwords of each top byte and the address space's edges; the
+    reference harness's `disassembly` part records what Debugger 2.08 wrote
+    for each into `disassembled.txt`. A remark or phrase is recorded by the
+    kind its calibration case shows it to be, never as its text, so neither
+    RISC OS's words nor the emulator's are compared.
+- **The Debugger module's commands (RO30.2)** answer as Debugger 2.08's do,
+  in the emulator's own words: `*Memory` in bytes, halfwords, words or
+  doublewords over a range given by an end, a length forward or back, or a
+  base and two lengths; `*MemoryA`, which alters memory and says what was
+  there, or edits it a unit at a time; `*MemoryI`'s listing; `*InitStore`;
+  `*Where`, which names the area an address lies in; `*ShowRegs`, the
+  register dump the kernel keeps at an exception, and `*ShowFPRegs`,
+  FPEmulator's. `P` reads a physical address through the page map. Error
+  numbers are Debugger 2.08's as probed: `&16B`, `&DC`, `&800`, `&803`.
+  - **Breakpoints** (`kernel::probe`, at most 16) are held by the
+    processor's debug unit (`arm::cpu::debug`), never planted, so memory
+    always holds the program's word; one in application space stops only the
+    task that set it. A breakpoint reached dumps the registers, shows them
+    and enters the `Debug*` prompt, where the commands are typed without
+    their `*`; `*Continue` runs the instruction where it stands, and Escape
+    raises its error in the program.
+- **The probe (RO30.3)** (`kernel::probe::session`) is the session's
+  debugger in the worker, held by the kernel while the window is open and
+  never otherwise.
+  - It holds at most 32 breakpoints, each valid and none twice: code at an
+    address in whichever context reaches it, memory written or accessed in a
+    range, a SWI by number with or without its X bit, and a service by
+    number. A watch withholds from its pages' TLB entries the rights an
+    access it could see needs, so only those pages take the MMU's slow path,
+    which tells the watches (`Mmu::set_watches`); an unwatched access costs
+    nothing. The kernel's accesses for the program are told too
+    (`Mmu::tell_watches`), and stop at the next boundary; a look's are not,
+    nor the kernel's copying of a context's own bytes at a switch.
+  - **Boundaries.** The processor's debug unit checks at each instruction
+    it begins and asks its bus for a watched access (`Bus::watched`); an
+    interrupt due where it has something to judge — a breakpoint gone on
+    from, a step, a stop asked, a return, a watched access — waits for the
+    next boundary (`DebugUnit::holds_interrupts`). The unit is handed between
+    the session's two processors with the register file
+    (`Processor::carry_debug`). A SWI breakpoint stops before the SWI is
+    performed, the PC past it: one called through `OS_CallASWI` or
+    `OS_CallASWIR12` stops as the SWI it names, the shared C library's own
+    SWIs as made at its caller's call (`Os::perform_called`), and one a
+    vector claimant passes on stops once. A service breakpoint stops in the
+    service's dispatch. A stop holds
+    the session where it is: one inside a nested call — a vector claimant, a
+    module's SWI handler — waits in place (`Host::debug_request`), answering
+    the window's looks, until it is sent on. What the unit keeps for the code
+    it runs — the stepping, the breakpoint being passed — and a watched access
+    not yet reported are set aside with their context at a switch
+    (`DebugUnit::park`, `Mmu::put_watched`). Attaching or detaching releases
+    any step or stop asked, parked steps included, which the Debugger
+    module's breakpoints may keep the unit on through.
+  - **Stepping.** *Step* runs one instruction, into a `BL` or a SWI handler
+    of guest code; *Step Over* runs a `BL`, `BLX` or SWI to the instruction
+    after it, in the same mode with R13 at or above where it stood; *Step
+    Out* stops after the first return — `MOV`, `MOVS` or `BX` from R14, a
+    load of the PC based on R13, or an `LDM` restoring R13 with the PC, as an
+    APCS frame's `LDMDB R11,{R11,R13,PC}` does — with R13 at or above the
+    frame. A step ends in the context that asked it and survives a
+    breakpoint passed on the way; a stop of the session's on a Debugger
+    module breakpoint, sent on with *Continue*, then gives the module's
+    prompt.
+  - **The trace** keeps the last 256 SWIs and services each context made,
+    with its caller's address and R0 to R3, while the window shows it; a
+    look answers the stopped context's.
+  - **The look** answers from the session as it stands, running no guest
+    code: the FPA's registers and, when enabled, VFP's; up to 16 lines before
+    the code address and 48 from it, Thumb-2's 32-bit encodings spelt as the
+    disassembler spells them; up to 2048 bytes of memory as far as they
+    read; 64 stack words; and the trace. A stop carries the registers of the
+    mode stopped in with the CPSR and SPSR.
+  - **The protocol.** `Debug` commands carry the attach, breakpoints, a stop
+    request, the sends-on and looks, each a few bytes in order with the
+    credited input; `Stopped` and `Seen` events carry the reason, the
+    registers and the answers, and `Taken` how many requests the worker has
+    taken, so the front end never has more than `DEBUG_MOST` unapplied. The
+    front end mirrors the probe's set to refuse what it would — a second
+    break before a stop, a go while running — believes a stop only while
+    attached and running, an answer only to the look out, no larger than
+    asked, each line printable, and drops what was said of a probe since
+    taken off until each detach sent is told.
+- **The window (RO30.4)** (`app::debugger`, `run/debugging.rs`) is a
+  top-level window of the session, opened from a screen window's menu:
+  Continue, Break, Step, Step Over, Step Out and *Add Breakpoint…*; the
+  status; the listing with its current line and breakpoint marks; memory,
+  the registers with what changed marked, the stack, the breakpoints and the
+  trace. Its frame — the panes, the controls, the keys, one look out at a time
+  with the latest winning, damage scoped to the panes a change reaches and
+  painted once a turn, a refusal undone and said in the status line — is
+  `lib/machines`' debugger frame, hosted in its `DebugWindow`, and *Add
+  Breakpoint…* its dialog, all of which PCEmulator's window is built on
+  too.
 
 ## 16. The translator (RO52–RO54)
 

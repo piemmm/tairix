@@ -75,16 +75,35 @@ pub const FRAME_MOST: usize = PAYLOAD_MOST + FRAME_HEADER_LEN;
 /// The most launches and quits a front end has unanswered: what the worker
 /// keeps while they wait for the session to let them be made.
 pub const WAITING_MOST: usize = 64;
+/// The most debugger requests the worker keeps unapplied: a session stopped
+/// in its debugger applies each as it comes, so these are what a running
+/// session gathers in a turn.
+pub const DEBUG_MOST: usize = 64;
 /// The longest command line a launch carries, its terminator apart.
 pub const LINE_MOST: usize = tairix_obey::command::MOST_LINE - 1;
 /// The most pixels across or down a screen has.
 pub const SCREEN_MOST: u32 = 1 << 14;
 /// The most failures the boot tells: those its report keeps.
 pub const BOOT_FAILURES_MOST: usize = tairix_riscos_filing::boot::FAILURES_MOST;
+/// A sound frame's bytes: signed 16-bit little-endian, left then right.
+pub const SOUND_FRAME: usize = tairix_riscos_kernel::audio::FRAME_BYTES;
+/// The most bytes of sound an [`Event::Sound`] carries; a buffer that comes
+/// to more at the speaker's rate is carried in several.
+pub const SOUND_MOST: usize = 1 << 16;
+/// The fastest speaker a front end reports: the fastest rate the audio
+/// service grants.
+pub const SPEAKER_RATE_MOST: u32 = tairix_abi::driver::audio::Rate::MAX_HZ;
+/// The longest latency a front end's speaker keeps, in frames: a second at
+/// the fastest rate.
+pub const SPEAKER_TARGET_MOST: u32 = SPEAKER_RATE_MOST;
 /// The most a colour word holds: `&RRGGBB`.
 const COLOUR_MOST: u32 = 0xFF_FFFF;
 
 const _: () = assert!(FRAME_MOST <= MAX_FRAME);
+const _: () = assert!(debug::MOST_SAID < PAYLOAD_MOST);
+
+mod debug;
+pub use debug::{Answer, Encoded, Line, Said};
 
 /// Why a worker that ended by itself stopped, beside the ends its sandbox
 /// names, carried as its exit status.
@@ -165,6 +184,22 @@ pub struct Zoned<'a> {
     pub name: &'a str,
 }
 
+/// The front end's speaker as it stands: what the worker reckons the frames
+/// it still wants from, whatever crossed this report on its way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Speaker {
+    /// Its rate, in hertz, from one to [`SPEAKER_RATE_MOST`].
+    pub rate: u32,
+    /// The frames it keeps queued to ride out a late buffer, at most
+    /// [`SPEAKER_TARGET_MOST`].
+    pub target: u32,
+    /// The frames queued in it now.
+    pub queued: u32,
+    /// Every frame the front end has taken from [`Event::Sound`] since the
+    /// session began.
+    pub received: u64,
+}
+
 /// What the front end sends.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Command<'a> {
@@ -232,6 +267,11 @@ pub enum Command<'a> {
     Pressure(PressureBand),
     /// The TAIRiX desktop's interface text is now this.
     Font(DesktopFont),
+    /// The front end's speaker as it now stands, or none where it has none:
+    /// the latest standing is all that counts.
+    Speaker(Option<Speaker>),
+    /// A request of the session's debugger.
+    Debug(tairix_riscos_kernel::probe::session::Request),
 }
 
 /// A context's screen as it stands: what its damage is drawn on.
@@ -474,6 +514,18 @@ pub enum Event<'a> {
         /// How.
         ending: Ending<'a>,
     },
+    /// Sound for the speaker, after what came before: whole
+    /// [`SOUND_FRAME`]s at the rate it last reported, at most
+    /// [`SOUND_MOST`] bytes.
+    Sound {
+        /// The frames.
+        frames: &'a [u8],
+    },
+    /// The session's sound has fallen silent: none follows until the next
+    /// [`Event::Sound`].
+    Silent,
+    /// A report of the session's debugger.
+    Debug(Said<'a>),
 }
 
 mod tag {
@@ -490,6 +542,8 @@ mod tag {
     pub(super) const PAUSE: u8 = 11;
     pub(super) const PRESSURE: u8 = 12;
     pub(super) const FONT: u8 = 13;
+    pub(super) const SPEAKER: u8 = 14;
+    pub(super) const DEBUG: u8 = 15;
 
     pub(super) const CREDIT: u8 = 1;
     pub(super) const LAUNCHED: u8 = 2;
@@ -507,6 +561,9 @@ mod tag {
     pub(super) const BOOT_FAILED: u8 = 14;
     pub(super) const BOOT_OMITTED: u8 = 15;
     pub(super) const HOURGLASS: u8 = 16;
+    pub(super) const SOUND: u8 = 17;
+    pub(super) const SILENT: u8 = 18;
+    pub(super) const DEBUG_SAID: u8 = 19;
 
     pub(super) const KEY: u8 = 1;
     pub(super) const TRANSITION: u8 = 2;
@@ -734,8 +791,38 @@ impl Command<'_> {
                 w.u8(tag::FONT);
                 put_font(w, desktop);
             }
+            Self::Speaker(speaker) => {
+                w.u8(tag::SPEAKER);
+                put_flag(w, speaker.is_some());
+                if let Some(speaker) = speaker {
+                    for word in [speaker.rate, speaker.target, speaker.queued] {
+                        w.u32(word);
+                    }
+                    w.u64(speaker.received);
+                }
+            }
+            Self::Debug(request) => {
+                w.u8(tag::DEBUG);
+                debug::put_request(w, request);
+            }
         }
     }
+}
+
+fn speaker(r: &mut Reader<'_>) -> Result<Option<Speaker>, WireError> {
+    if !flag(r)? {
+        return Ok(None);
+    }
+    let speaker = Speaker {
+        rate: r.u32()?,
+        target: r.u32()?,
+        queued: r.u32()?,
+        received: r.u64()?,
+    };
+    if !(1..=SPEAKER_RATE_MOST).contains(&speaker.rate) || speaker.target > SPEAKER_TARGET_MOST {
+        return Err(WireError::Malformed);
+    }
+    Ok(Some(speaker))
 }
 
 impl<'a> Command<'a> {
@@ -773,6 +860,8 @@ impl<'a> Command<'a> {
                 },
                 tag::PRESSURE => Self::Pressure(pressure(r)?),
                 tag::FONT => Self::Font(font(r)?),
+                tag::SPEAKER => Self::Speaker(speaker(r)?),
+                tag::DEBUG => Self::Debug(debug::request(r)?),
                 _ => return Err(WireError::Malformed),
             })
         })
@@ -1072,6 +1161,15 @@ impl Event<'_> {
                 w.u32(context);
                 put_ending(w, &ending);
             }
+            Self::Sound { frames } => {
+                w.u8(tag::SOUND);
+                w.bytes(frames);
+            }
+            Self::Silent => w.u8(tag::SILENT),
+            Self::Debug(ref said) => {
+                w.u8(tag::DEBUG_SAID);
+                debug::put_said(w, said);
+            }
         }
     }
 
@@ -1208,6 +1306,15 @@ impl<'a> Event<'a> {
                     context: r.u32()?,
                     ending: ending(r)?,
                 },
+                tag::SOUND => {
+                    let frames = r.bytes(SOUND_MOST)?;
+                    if frames.is_empty() || frames.len() % SOUND_FRAME != 0 {
+                        return Err(WireError::Malformed);
+                    }
+                    Self::Sound { frames }
+                }
+                tag::SILENT => Self::Silent,
+                tag::DEBUG_SAID => Self::Debug(debug::said(r)?),
                 _ => return Err(WireError::Malformed),
             })
         })

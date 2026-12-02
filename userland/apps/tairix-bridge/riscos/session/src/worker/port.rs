@@ -12,6 +12,7 @@ use core::cell::RefCell;
 
 use tairix_collections::OrderedMap;
 use tairix_reclaim::PressureBand;
+use tairix_riscos_kernel::audio;
 use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::os::{BootError, Ending, Host, Pulse, CENTISECOND_NS};
@@ -21,7 +22,12 @@ use tairix_sandbox::worker::WorkerExit;
 use tairix_sandbox::{ProtoError, Waited, WorkerPort};
 
 use crate::credit::Inbox;
-use crate::protocol::{Command, Context, Event, Stopped, BOOT, RELAY_MOST, WAITING_MOST};
+use tairix_riscos_kernel::probe::session::{Report, Request};
+
+use crate::protocol::{
+    self, Command, Context, Encoded, Event, Said, Stopped, BOOT, DEBUG_MOST, RELAY_MOST,
+    SOUND_FRAME, SOUND_MOST, WAITING_MOST,
+};
 
 /// Why the worker stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +137,13 @@ pub(super) struct Port<P> {
     /// applied, which may be kept again, so that no command is lost for want
     /// of it.
     pub(super) kept: VecDeque<Kept>,
+    /// The session's debugger's requests not yet applied, in order: room for
+    /// [`DEBUG_MOST`] held from the start.
+    debug: VecDeque<Request>,
+    /// Those taken from it in all, and as the front end was last told,
+    /// modulo 2³²: what frees its room for more.
+    debug_taken: u32,
+    debug_told: u32,
     /// The damage ring's bytes given back since the run loop last took them.
     pub(super) released: u64,
     /// The machine's memory pressure, where it moved since the run loop last
@@ -138,6 +151,13 @@ pub(super) struct Port<P> {
     pub(super) pressure: Option<PressureBand>,
     /// The desktop's text, where it changed since the run loop last took it.
     pub(super) font: Option<DesktopFont>,
+    /// The front end's speaker as it last reported it, whether it reported
+    /// since the run loop last looked, every frame of sound sent, and
+    /// whether any was sent since the sound last fell silent.
+    speaker: Option<protocol::Speaker>,
+    pub(super) speaker_moved: bool,
+    sent: u64,
+    sounding: bool,
     pub(super) end: Option<End>,
 }
 
@@ -159,6 +179,8 @@ impl<P: WorkerPort> Port<P> {
     pub(super) fn new(link: P, origin: u64, real_time: u64) -> Option<Self> {
         let mut kept = VecDeque::new();
         kept.try_reserve_exact(WAITING_MOST + 1).ok()?;
+        let mut debug = VecDeque::new();
+        debug.try_reserve_exact(DEBUG_MOST).ok()?;
         Some(Self {
             link,
             scratch: Vec::new(),
@@ -174,11 +196,70 @@ impl<P: WorkerPort> Port<P> {
             running: false,
             made: BOOT,
             kept,
+            debug,
+            debug_taken: 0,
+            debug_told: 0,
             released: 0,
             pressure: None,
             font: None,
+            speaker: None,
+            speaker_moved: false,
+            sent: 0,
+            sounding: false,
             end: None,
         })
+    }
+
+    /// The speaker, and the frames it still wants: its latency less what it
+    /// holds and what is on its way to it.
+    fn speaker(&self) -> Option<audio::Speaker> {
+        let speaker = self.speaker?;
+        let travelling = self.sent.saturating_sub(speaker.received);
+        let held = u64::from(speaker.queued).saturating_add(travelling);
+        let wanted = u64::from(speaker.target).saturating_sub(held);
+        Some(audio::Speaker {
+            rate: speaker.rate,
+            wanted: u32::try_from(wanted).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// `frames` of sound sent to the speaker.
+    fn play(&mut self, frames: &[u8]) {
+        for chunk in frames.chunks(SOUND_MOST - SOUND_MOST % SOUND_FRAME) {
+            let whole = chunk.len() - chunk.len() % SOUND_FRAME;
+            if whole == 0 {
+                continue;
+            }
+            self.send(&Event::Sound {
+                frames: &chunk[..whole],
+            });
+            self.sent = self.sent.saturating_add((whole / SOUND_FRAME) as u64);
+            self.sounding = true;
+        }
+    }
+
+    /// The session's debugger's next request kept, taken from the queue.
+    pub(super) fn take_debug(&mut self) -> Option<Request> {
+        let request = self.debug.pop_front()?;
+        self.debug_taken = self.debug_taken.wrapping_add(1);
+        Some(request)
+    }
+
+    /// The front end told how many of the debugger's requests are taken,
+    /// where more are since it was last told: its room to send more.
+    pub(super) fn tell_debug_taken(&mut self) {
+        if self.debug_told != self.debug_taken {
+            self.debug_told = self.debug_taken;
+            self.send(&Event::Debug(Said::Taken(self.debug_taken)));
+        }
+    }
+
+    /// The front end told the sound has stopped, where any was sent since it
+    /// last was.
+    fn hush(&mut self) {
+        if core::mem::take(&mut self.sounding) {
+            self.send(&Event::Silent);
+        }
     }
 
     /// The guest's monotonic clock: centiseconds since the session began.
@@ -336,6 +417,10 @@ impl<P: WorkerPort> Port<P> {
             Taken::Running(running) => self.running = running,
             Taken::Pressure(band) => self.pressure = Some(band),
             Taken::Font(font) => self.font = Some(font),
+            Taken::Speaker(speaker) => {
+                self.speaker = speaker;
+                self.speaker_moved = true;
+            }
             Taken::Unheld { serial } => self.send(&Event::Refused {
                 serial,
                 error: None,
@@ -354,6 +439,15 @@ impl<P: WorkerPort> Port<P> {
             }
             // One that has ended: the quit crossed its end.
             Taken::Kept(Kept::Quit { context }) if !self.mailboxes.contains_key(&context) => {}
+            Taken::Debug(request) => {
+                if self.debug.len() >= DEBUG_MOST {
+                    self.finish(End::Violation(
+                        "more debugger requests waiting than are kept",
+                    ));
+                } else {
+                    self.debug.push_back(request);
+                }
+            }
             Taken::Kept(kept) => {
                 if self.kept.len() >= WAITING_MOST {
                     self.finish(End::Violation(
@@ -503,11 +597,13 @@ enum Taken {
     },
     Pressure(PressureBand),
     Font(DesktopFont),
+    Speaker(Option<protocol::Speaker>),
     /// A launch whose line there was no room to keep.
     Unheld {
         serial: u32,
     },
     Kept(Kept),
+    Debug(Request),
 }
 
 impl Taken {
@@ -525,6 +621,7 @@ impl Taken {
             Command::Pause { context, paused } => Self::Pause { context, paused },
             Command::Pressure(band) => Self::Pressure(band),
             Command::Font(font) => Self::Font(font),
+            Command::Speaker(speaker) => Self::Speaker(speaker),
             Command::Boot { serial } => Self::Kept(Kept::Boot { serial }),
             Command::Input { context, event } => Self::Input { context, event },
             Command::Released { bytes } => Self::Released { bytes },
@@ -542,6 +639,7 @@ impl Taken {
                 None => Self::Unheld { serial },
             },
             Command::Quit { context } => Self::Kept(Kept::Quit { context }),
+            Command::Debug(request) => Self::Debug(request),
         }
     }
 }
@@ -589,6 +687,18 @@ impl<P: WorkerPort> Host for WorkerHost<P> {
         self.0.borrow_mut().take_input()
     }
 
+    fn speaker(&mut self) -> Option<audio::Speaker> {
+        self.0.borrow().speaker()
+    }
+
+    fn play(&mut self, frames: &[u8]) {
+        self.0.borrow_mut().play(frames);
+    }
+
+    fn hush(&mut self) {
+        self.0.borrow_mut().hush();
+    }
+
     fn relay(&mut self, side: Side, request: &[u8], reply: &mut Vec<u8>, parking: bool) -> Relayed {
         let mut port = self.0.borrow_mut();
         let Some((serial, parked)) = port.relay(side, request, parking) else {
@@ -602,6 +712,41 @@ impl<P: WorkerPort> Host for WorkerHost<P> {
             Reply::Answered(answer) => appended(reply, answer),
             Reply::Failed => Relayed::Failed,
         }
+    }
+
+    fn debug_request(&mut self) -> Option<Request> {
+        let mut port = self.0.borrow_mut();
+        loop {
+            if port.end.is_some() {
+                return None;
+            }
+            if let Some(request) = port.take_debug() {
+                port.tell_debug_taken();
+                return Some(request);
+            }
+            port.flush();
+            port.take_commands(None);
+        }
+    }
+
+    fn debug_report(&mut self, report: Report<'_>) {
+        let mut port = self.0.borrow_mut();
+        match report {
+            Report::Stopped { reason, registers } => port.send(&Event::Debug(Said::Stopped {
+                reason,
+                registers: *registers,
+            })),
+            Report::Seen(seen) => match Encoded::of(seen) {
+                Some(encoded) => port.send(&Event::Debug(Said::Seen(encoded.answer(seen)))),
+                None => port.finish(End::NoMemory),
+            },
+            Report::Detached => port.send(&Event::Debug(Said::Detached)),
+        }
+        port.flush();
+    }
+
+    fn debug_refused(&mut self, why: &'static str) {
+        self.0.borrow_mut().finish(End::Violation(why));
     }
 }
 

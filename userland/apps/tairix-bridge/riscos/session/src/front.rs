@@ -14,6 +14,10 @@ use alloc::vec::Vec;
 use tairix_collections::{OrderedMap, OrderedSet};
 use tairix_sandbox::WorkerEnd;
 
+mod debug;
+
+use tairix_riscos_kernel::probe::session::{Breakpoint, Request};
+
 use crate::credit::Credit;
 use crate::protocol::{
     carries, Context, Cursor, Event, Screen, Stopped, BOOT, BOOT_FAILURES_MOST, WAITING_MOST,
@@ -89,6 +93,10 @@ pub struct Front {
     made: Context,
     relays: OrderedMap<u32, Unanswered>,
     ring: Ring,
+    /// Whether the worker has been told of a speaker, without which it has
+    /// no rate to send sound at.
+    speaker: bool,
+    debugger: debug::Debugger,
 }
 
 impl Front {
@@ -107,7 +115,39 @@ impl Front {
             made: BOOT,
             relays,
             ring: Ring::new(),
+            speaker: false,
+            debugger: debug::Debugger::default(),
         })
+    }
+
+    /// Whether the session's debugger may send `request`, noted where it
+    /// may: what the probe would refuse is never sent.
+    pub fn debug(&mut self, request: Request) -> bool {
+        self.debugger.ask(request)
+    }
+
+    /// Whether the session's debugger is attached: a report believed while
+    /// it is not, made of a probe since taken off, is not to be shown.
+    #[must_use]
+    pub const fn debugging(&self) -> bool {
+        self.debugger.attached()
+    }
+
+    /// Whether the session stands stopped in its debugger.
+    #[must_use]
+    pub const fn debug_stopped(&self) -> bool {
+        self.debugger.stopped()
+    }
+
+    /// The session's debugger's breakpoints, as asked.
+    #[must_use]
+    pub fn breakpoints(&self) -> &[Breakpoint] {
+        self.debugger.breakpoints()
+    }
+
+    /// The worker told of a speaker.
+    pub fn speaker_told(&mut self) {
+        self.speaker = true;
     }
 
     /// Whether another launch or quit may be asked: the worker keeps no more
@@ -264,7 +304,6 @@ impl Front {
             Event::Own { context, .. } => {
                 self.running_mut(context, "the memory of a context not running")?;
             }
-            Event::Shared(_) => {}
             Event::BootFailed { context, .. } => {
                 let (told, omitted) = self.boot_of(context)?;
                 if *omitted || *told >= BOOT_FAILURES_MOST {
@@ -289,6 +328,15 @@ impl Front {
                     .remove(&context)
                     .ok_or(Unbelievable("an end of a context not running"))?;
                 self.quitting.remove(&context);
+            }
+            Event::Sound { .. } => {
+                if !self.speaker {
+                    return Err(Unbelievable("sound before any speaker was told"));
+                }
+            }
+            Event::Shared(_) | Event::Silent => {}
+            Event::Debug(ref said) => {
+                self.debugger.believe(said)?;
             }
         }
         Ok(None)

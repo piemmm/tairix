@@ -31,6 +31,7 @@ macro_rules! operations {
     };
 }
 
+pub mod listing;
 mod op;
 mod simdfp;
 mod text;
@@ -38,6 +39,7 @@ mod text;
 pub use op::*;
 pub use simdfp::*;
 pub use text::Text;
+pub(crate) use text::{columned, fpa_spelt, two_registers, unknown_system, Narrow};
 
 /// An instruction set.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -68,6 +70,20 @@ impl Instruction {
             instruction: *self,
             address,
             set,
+            narrow: None,
+        }
+    }
+
+    /// [`Instruction::text`] for a 16-bit Thumb instruction, spelt as Thumb
+    /// was before unified syntax where its row's ARMv5T format, `form`,
+    /// differs from the unified one.
+    #[must_use]
+    pub(crate) const fn narrow_text(&self, address: u32, form: Option<Narrow>) -> Text {
+        Text {
+            instruction: *self,
+            address,
+            set: Set::T32,
+            narrow: form,
         }
     }
 }

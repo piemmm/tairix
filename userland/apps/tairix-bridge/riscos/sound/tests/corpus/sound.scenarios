@@ -1,0 +1,264 @@
+# The sound system's calls whose answers do not hang on when a buffer falls:
+# SoundDMA's configuration, rates, stereo and handlers; SoundChannels'
+# volume, tuning, pitches, tables, voices and control blocks; the
+# scheduler's queue, tempo and bar; SharedSound's handlers and drivers; and
+# the commands' refusals. Each scenario leaves the system as it found it.
+
+scenario sound-dma
+call XSound_Configure r0=0 r1=0 r2=0 r3=0 r4=0
+show r0 r1 r2 v
+call XSound_Mode r0=0
+show r0 r1 v
+call XSound_Mode r0=9
+show r0 v
+call XSound_Enable r0=0
+show r0 v
+call XSound_Speaker r0=1
+show r0 v
+call XSound_ReadSysInfo r0=0
+show r0 r1 v
+call XSound_ReadSysInfo r0=1
+show r0 r1 v
+call XSound_SampleRate r0=0
+show r1 v
+call XSound_SampleRate r0=1
+show r1 r2 v
+call XSound_SampleRate r0=2 r1=13
+show r2 v
+call XSound_SampleRate r0=2 r1=21
+show r2 v
+call XSound_SampleRate r0=2 r1=0
+show v
+call XSound_SampleRate r0=2 r1=22
+show v
+call XSound_SampleRate r0=4
+show v
+call XSound_LinearHandler r0=2
+show r0 r1 v
+call XSound_Stereo r0=1 r1=&FFFFFF80
+show r1 v
+call XSound_Stereo r0=9 r1=0
+show r1 v
+call XSound_Stereo r0=2 r1=100
+show r1 v
+call XSound_Stereo r0=2 r1=200
+show r1 v
+call XSound_Stereo r0=2 r1=&FFFFFF80
+show r1 v
+call XSound_Stereo r0=2 r1=0
+show r1 v
+call XSound_Configure r0=2 r1=416 r2=0 r3=0 r4=0
+show r0 r1 r2 v
+call XSound_Configure r0=0 r1=0 r2=0 r3=0 r4=0
+show r0 r1 r2 v
+call XSound_Configure r0=3 r1=16 r2=52 r3=0 r4=0
+call XSound_Configure r0=0 r1=0 r2=0 r3=0 r4=0
+show r0 r1 r2 v
+call XSound_Configure r0=5 r1=1056 r2=19 r3=0 r4=0
+call XSound_Configure r0=0 r1=0 r2=0 r3=0 r4=0
+show r0 r1 r2 v
+call XSound_Configure r0=1 r1=1056 r2=136 r3=0 r4=0
+call XSound_Configure r0=0 r1=0 r2=0 r3=0 r4=0
+show r0 r1 r2 v
+call XSound_SampleRate r0=1
+show r1 r2 v
+call XSound_Configure r0=1 r1=208 r2=48 r3=0 r4=0
+call XSound_Configure r0=0 r1=0 r2=0 r3=0 r4=0
+show r0 r1 r2 v
+
+scenario sound-channels
+call XSound_Volume r0=0
+show r0 v
+call XSound_Volume r0=200
+show r0 v
+call XSound_Volume r0=&100
+show r0 v
+call XSound_Volume r0=127
+show r0 v
+call XSound_Tuning r0=0
+show r0 v
+call XSound_Tuning r0=&4F545541 r1=0
+show r0 r1 v
+call XSound_Tuning r0=&4F545541 r1=3
+show r0 r1 v
+call XSound_Pitch r0=&4000
+show r0 r1 v
+call XSound_Pitch r0=0
+show r0 r1 v
+call XSound_Pitch r0=&7FFC
+show r0 r1 v
+call XSound_Pitch r0=&8001
+show r0 r1 v
+call XSound_SoundLog r0=&10000000
+show r0 v
+call XSound_SoundLog r0=&F0000000
+show r0 v
+call XSound_SoundLog r0=&00080000
+show r0 v
+call XSound_LogScale r0=&FE
+show r0 v
+call XSound_LogScale r0=&31
+show r0 v
+call XSound_InstallVoice r0=0 r1=0
+show r0 r1 v
+call XSound_InstallVoice r0=0 r1=33
+show v
+call XSound_RemoveVoice r0=0 r1=40
+show v
+call XSound_AttachVoice r0=9 r1=1
+show v
+call XSound_AttachVoice r0=0 r1=1
+show v
+call XSound_AttachVoice r0=1 r1=33
+show r1 v
+call XSound_AttachNamedVoice r0=1 r1="TairixNoSuchVoice"
+show v
+call XSound_ReadControlBlock r0=9 r1=0
+show r0 v
+call XSound_ReadControlBlock r0=1 r1=255
+show r0 v
+call XSound_WriteControlBlock r0=1 r1=256 r2=0
+show r0 v
+call XSound_WriteControlBlock r0=0 r1=0 r2=0
+show r0 v
+
+scenario sound-scheduler
+call XSound_QInit
+show r0 v
+call XSound_QFree
+show r0 v
+call XSound_QSchedule r0=30000 r1=0 r2=0 r3=0
+show r0 v
+call XSound_QSchedule r0=30001 r1=0 r2=0 r3=0
+show r0 v
+call XSound_QSchedule r0=&FFFFFFFF r1=0 r2=0 r3=0
+show r0 v
+call XSound_QSchedule r0=30000 r1=0 r2=0 r3=0
+show r0 v
+call XSound_QFree
+show r0 v
+call XSound_QTempo r0=0
+show r0 v
+call XSound_QTempo r0=&10000
+show r0 v
+call XSound_QTempo r0=0
+show r0 v
+call XSound_QTempo r0=&FFFFFFFF
+show r0 v
+call XSound_QTempo r0=&80000000
+show r0 v
+call XSound_QTempo r0=&1000
+show r0 v
+call XSound_QBeat r0=&FFFFFFFF
+show r0 v
+call XSound_QBeat r0=7
+show r0 v
+call XSound_QBeat r0=&10001
+show r0 v
+call XSound_QBeat r0=&FFFFFFFF
+show r0 v
+call XSound_QBeat r0=&7FFFFFFF
+show r0 v
+call XSound_QBeat r0=&FFFFFFFF
+show r0 v
+call XSound_QBeat r0=&7FFFF000
+show r0 v
+call XSound_QBeat r0=&FFFFFFFE
+show r0 v
+call XSound_QRemove
+show r0 r1 v
+call XSound_QSDispatch
+show r0 r1 r2 v
+call XSound_QInit
+show r0 v
+call XSound_QFree
+show r0 v
+
+scenario sharedsound
+block code 8
+write $code w=&E1A0F00E w=&E1A0F00E
+block name 16
+write $name s="TairixProbe" b=0
+call XSharedSound_HandlerInfo r0=0
+show r0 v
+call XSharedSound_InstallHandler r0=$code r1=7 r2=0 r3=$name r4=0
+show v
+keep r0 handler
+call XSharedSound_InstallHandler r0=$code r1=7 r2=0 r3=$name r4=0
+show r0-handler v
+call XSharedSound_HandlerInfo r0=0
+show r0-handler v
+call XSharedSound_HandlerInfo r0=$handler
+show r0 r1 r3 r4 r5 v
+call XSharedSound_HandlerVolume r0=$handler r1=&40008000
+show r0-handler r1 v
+call XSharedSound_HandlerVolume r0=$handler r1=&FFFFFFFF
+show r1 v
+call XSharedSound_SampleRate r0=$handler r1=22050000
+show r1 r2 r3 v
+call XSharedSound_SampleRate r0=$handler r1=0
+show r1 r2 r3 v
+call XSharedSound_SampleRate r0=0 r1=0
+show r1 r2 r3 v
+call XSharedSound_HandlerType r0=$handler
+show r0 r1-code r2 r3 v
+call XSharedSound_HandlerType r0=0
+show v
+call XSharedSound_CheckDriver r0=1
+show r0 v
+call XSharedSound_DriverInfo r0=0
+show v
+call XSharedSound_DriverInfo r0=1
+show r0 r1 r3 v
+call XSharedSound_DriverVolume r0=1
+show r0 r1 r2 r3 v
+call XSharedSound_RemoveDriver r0=1
+show v
+call XSharedSound_RemoveDriver r0=0
+show v
+call XSharedSound_InstallDriver r0=1
+show v
+call XSharedSound_RemoveHandler r0=$handler
+show v
+call XSharedSound_RemoveHandler r0=$handler
+show v
+call XSharedSound_RemoveHandler r0=77
+show v
+call XSharedSound_HandlerInfo r0=0
+show r0 v
+
+scenario sound-commands
+call XOS_CLI r0="Volume 300"
+show v
+call XOS_CLI r0="Volume x"
+show v
+call XOS_CLI r0="Tempo x"
+show v
+call XOS_CLI r0="Tempo 300"
+show v
+call XSound_QTempo r0=0
+show r0 v
+call XOS_CLI r0="Tempo 99999"
+show v
+call XSound_QTempo r0=&1000
+show r0 v
+call XOS_CLI r0="QSound 9 &17F &4000 2 10"
+show v
+call XOS_CLI r0="QSound 1 x 3 4 5"
+show v
+call XOS_CLI r0="SoundGain 8"
+show v
+call XOS_CLI r0="Stereo 9 0"
+show v
+call XOS_CLI r0="Stereo 1 200"
+show v
+call XOS_CLI r0="Audio x"
+show v
+call XOS_CLI r0="Speaker Off"
+show v
+call XOS_CLI r0="ChannelVoice 9 1"
+show v
+call XOS_CLI r0="ChannelVoice 1 TairixNoSuchVoice"
+show v
+call XOS_CLI r0="Tuning 0 1"
+show v

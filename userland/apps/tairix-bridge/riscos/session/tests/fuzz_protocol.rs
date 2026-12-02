@@ -20,15 +20,21 @@
 use tairix_abi::font_ipc::FamilyKey;
 use tairix_fuzzseed::Prng;
 use tairix_reclaim::PressureBand;
+use tairix_riscos_arm::bus::{Watch, Watched, Watching};
 use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::memory::Shared;
+use tairix_riscos_kernel::probe::session::{
+    Breakpoint, Fpa, Go, Line, Look, Reason, Registers, Request, Seen, Traced, Vfp, MOST_AFTER,
+    MOST_BEFORE, MOST_MEMORY, MOST_STACK, SWI_LIMIT,
+};
 use tairix_riscos_kernel::relay::Side;
 use tairix_riscos_session::credit::{Credit, Inbox, INPUT_WINDOW};
 use tairix_riscos_session::front::Front;
 use tairix_riscos_session::protocol::{
-    Begin, Command, Cursor, Ending, Error, Event, Flash, Screen, Shape, Zoned, BOOT,
-    BOOT_FAILURES_MOST, LINE_MOST, MEMO_MOST,
+    Begin, Command, Cursor, Encoded, Ending, Error, Event, Flash, Said, Screen, Shape, Speaker,
+    Zoned, BOOT, BOOT_FAILURES_MOST, LINE_MOST, MEMO_MOST, SOUND_FRAME, SPEAKER_RATE_MOST,
+    SPEAKER_TARGET_MOST,
 };
 use tairix_riscos_session::ring::{Ring, RECORD_MOST, RING_BYTES};
 use tairix_sandbox::wire::Writer;
@@ -103,7 +109,14 @@ fn command(rng: &mut Prng) -> Vec<u8> {
         .map(|_| b' ' + rng.next_u8() % 95)
         .collect();
     let name = zone_name(rng);
-    let command = match rng.below(13) {
+    let command = match rng.below(15) {
+        14 => Command::Debug(debug_request(rng)),
+        13 => Command::Speaker((rng.below(2) == 0).then(|| Speaker {
+            rate: 1 + rng.next_u32() % SPEAKER_RATE_MOST,
+            target: rng.next_u32() % (SPEAKER_TARGET_MOST + 1),
+            queued: rng.next_u32(),
+            received: rng.next_u64(),
+        })),
         8 => Command::Begin(Begin {
             ram_pages: rng.next_u32() % (1 << 20),
             memo_pages: 1 + rng.next_u32() % MEMO_MOST,
@@ -189,14 +202,141 @@ impl Bodies {
 
 fn event(rng: &mut Prng) -> Vec<u8> {
     let bodies = Bodies::drawn(rng);
-    let event = if rng.below(2) == 0 {
-        shown_event(rng, &bodies)
-    } else {
-        told_event(rng, &bodies)
+    let seen = debug_seen(rng);
+    let encoded = Encoded::of(&seen).expect("room");
+    let event = match rng.below(3) {
+        0 => shown_event(rng, &bodies),
+        1 => told_event(rng, &bodies),
+        _ => Event::Debug(debug_said(rng, encoded.answer(&seen))),
     };
     let mut w = Writer::new();
     event.encode(&mut w);
     w.finish()
+}
+
+/// A breakpoint the probe would hold.
+fn breakpoint(rng: &mut Prng) -> Breakpoint {
+    match rng.below(4) {
+        0 => Breakpoint::Code(rng.next_u32() & !1),
+        1 => Breakpoint::Memory(Watch {
+            start: rng.next_u32() >> 1,
+            length: 1 + rng.next_u32() % 0x1000,
+            watching: if rng.below(2) == 0 {
+                Watching::Writes
+            } else {
+                Watching::Accesses
+            },
+        }),
+        2 => {
+            let either = rng.below(2) == 0;
+            let most = if either { 0x2_0000 } else { SWI_LIMIT };
+            Breakpoint::Swi {
+                number: rng.next_u32() % most,
+                either,
+            }
+        }
+        _ => Breakpoint::Service(rng.next_u32()),
+    }
+}
+
+/// A sound request of the session's debugger.
+fn debug_request(rng: &mut Prng) -> Request {
+    match rng.below(7) {
+        0 => Request::Attach,
+        1 => Request::Detach,
+        2 => Request::Add(breakpoint(rng)),
+        3 => Request::Remove(breakpoint(rng)),
+        4 => Request::Break,
+        5 => Request::Go([Go::Continue, Go::Step, Go::Over, Go::Out][rng.below(4)]),
+        _ => Request::Look(Look {
+            number: rng.next_u32(),
+            code: rng.next_u32(),
+            thumb: rng.below(2) == 0,
+            lines: (
+                rng.next_u8() % (MOST_BEFORE + 1),
+                rng.next_u8() % (MOST_AFTER + 1),
+            ),
+            memory: rng.next_u32(),
+            bytes: u16::try_from(rng.next_u32() % (u32::from(MOST_MEMORY) + 1)).expect("a size"),
+            stack: rng.next_u8() % (MOST_STACK + 1),
+        }),
+    }
+}
+
+/// A sound look's answer: consecutive printable lines, and lists within
+/// their bounds.
+fn debug_seen(rng: &mut Prng) -> Seen {
+    let count = rng.at_most(8);
+    let mut address = rng.next_u32() & !1;
+    let lines = (0..count)
+        .map(|_| {
+            let length = if rng.below(2) == 0 { 2 } else { 4 };
+            let line = Line {
+                address,
+                length,
+                encoding: rng.next_u32(),
+                text: (0..rng.at_most(40))
+                    .map(|_| b' ' + rng.next_u8() % 95)
+                    .collect(),
+            };
+            address = address.wrapping_add(u32::from(length));
+            line
+        })
+        .collect();
+    Seen {
+        number: rng.next_u32(),
+        before: u8::try_from(rng.at_most(count)).expect("few"),
+        lines,
+        memory: noise(rng, 64),
+        stack: (0..rng.at_most(8)).map(|_| rng.next_u32()).collect(),
+        trace: (0..rng.at_most(4))
+            .map(|_| Traced {
+                service: rng.below(2) == 0,
+                number: rng.next_u32(),
+                caller: rng.next_u32(),
+                r: [
+                    rng.next_u32(),
+                    rng.next_u32(),
+                    rng.next_u32(),
+                    rng.next_u32(),
+                ],
+            })
+            .collect(),
+        fpa: (rng.below(2) == 0).then(|| Fpa {
+            fpsr: rng.next_u32(),
+            f: [[rng.next_u32(), rng.next_u32(), rng.next_u32()]; 8],
+        }),
+        vfp: (rng.below(2) == 0).then(|| Vfp {
+            fpscr: rng.next_u32(),
+            d: [rng.next_u64(); 32],
+        }),
+    }
+}
+
+/// A sound report of the session's debugger.
+fn debug_said<'a>(rng: &mut Prng, answer: tairix_riscos_session::protocol::Answer<'a>) -> Said<'a> {
+    let set = breakpoint(rng);
+    match rng.below(6) {
+        0 => Said::Seen(answer),
+        1 => Said::Detached,
+        5 => Said::Taken(rng.next_u32()),
+        n => Said::Stopped {
+            reason: match n {
+                2 => Reason::Breakpoint(set),
+                3 => Reason::Watched(Watched {
+                    address: rng.next_u32(),
+                    length: 1 + rng.next_u32() % 8,
+                    write: rng.below(2) == 0,
+                }),
+                _ => [Reason::Stepped, Reason::Requested][rng.below(2)],
+            },
+            registers: Registers {
+                r: [rng.next_u32(); 16],
+                cpsr: rng.next_u32(),
+                spsr: (rng.below(2) == 0).then(|| rng.next_u32()),
+            },
+        },
+    }
 }
 
 /// A sound event of a screen's.
@@ -261,7 +401,18 @@ fn shown_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
 /// A sound event of anything but a screen's.
 fn told_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
     let (bytes, text, line) = (&bodies.bytes, &bodies.text, &bodies.line);
-    match rng.below(9) {
+    match rng.below(11) {
+        9 => {
+            let whole = bytes.len() - bytes.len() % SOUND_FRAME;
+            if whole == 0 {
+                Event::Silent
+            } else {
+                Event::Sound {
+                    frames: &bytes[..whole],
+                }
+            }
+        }
+        10 => Event::Silent,
         0 => Event::Own {
             context: rng.next_u32(),
             slot: rng.next_u32(),
@@ -357,6 +508,19 @@ fn reencodes_event(bytes: &[u8]) {
         event.encode(&mut w);
         assert_eq!(w.finish(), bytes, "{event:?}");
     }
+}
+
+/// The frames the sweep found decoding to what re-encodes otherwise.
+#[test]
+fn the_frames_fuzzing_found_have_one_encoding() {
+    // A debugger's stop whose absent SPSR still carried a word.
+    let mut stop = vec![19, 1, 3];
+    for _ in 0..16 {
+        stop.extend_from_slice(&[203, 210, 233, 226]);
+    }
+    stop.extend_from_slice(&[85, 142, 110, 245, 0, 0, 255, 0, 0]);
+    assert!(Event::decode(&stop).is_err());
+    reencodes_event(&stop);
 }
 
 #[test]

@@ -4,6 +4,7 @@
 //!
 //! - [`bar`]: a screen window's bar and its menu.
 //! - [`begin`]: what a session is started with beside its memory.
+//! - [`debugger`]: a session's debugger window.
 //! - [`events`]: the diagnostic records.
 //! - [`kept`]: files handed over for a session before its HostFS worker
 //!   started.
@@ -25,6 +26,7 @@ extern crate alloc;
 
 pub mod bar;
 pub mod begin;
+pub mod debugger;
 pub mod events;
 pub mod input;
 pub mod kept;

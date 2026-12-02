@@ -103,7 +103,8 @@ impl Cpu {
             self.endian(value, width),
             privileged,
         )
-        .map_err(|abort| aborted(Fault::Bus(abort)))
+        .map_err(|abort| aborted(Fault::Bus(abort)))?;
+        Ok(())
     }
 
     /// `value` as the data's endianness has it: reversed when the CPSR's E

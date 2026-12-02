@@ -1,6 +1,7 @@
 //! Deterministic fuzz harness for the command line: random lines given to
-//! `OS_CLI` — the kernel's commands and their abbreviations with hostile
-//! parameters, aliases with random templates, prefixes, redirection groups,
+//! `OS_CLI` — the kernel's commands and their abbreviations, the Debugger
+//! module's that only read among them, with hostile parameters, aliases
+//! with random templates, prefixes, redirection groups,
 //! GSTrans escapes, conditionals and lines past the longest — under a host
 //! that stops endless work.
 //!
@@ -43,7 +44,7 @@ const BUDGET: u64 = 20_000;
 
 /// The words a line starts with: the kernel's commands and what reaches
 /// them some other way.
-const COMMANDS: [&[u8]; 58] = [
+const COMMANDS: [&[u8]; 65] = [
     b"Echo",
     b"Set",
     b"SetMacro",
@@ -102,9 +103,16 @@ const COMMANDS: [&[u8]; 58] = [
     b"Fz",
     b"Fz.",
     b"FX0",
+    b"Memory",
+    b"MemoryI",
+    b"Where",
+    b"ShowRegs",
+    b"ShowFPRegs",
+    b"BreakSet",
+    b"BreakList",
 ];
 /// Parameters, most often one of these.
-const WORDS: [&[u8]; 26] = [
+const WORDS: [&[u8]; 36] = [
     b"0",
     b"1",
     b"255",
@@ -131,6 +139,16 @@ const WORDS: [&[u8]; 26] = [
     b"{",
     b"}",
     b"Fz$*",
+    b"FFFFFFF4",
+    b"&FFFFFFFF",
+    b"8000",
+    b"+",
+    b"-",
+    b"+10",
+    b"B",
+    b"D",
+    b"P",
+    b"T",
 ];
 /// What ends a line.
 const ENDS: [&[u8]; 3] = [b"\r", b"\n", b"\0"];

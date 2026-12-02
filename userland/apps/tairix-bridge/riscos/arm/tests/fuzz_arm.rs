@@ -9,6 +9,10 @@
 //!   decodes has an encoding that decodes back to it exactly, in a T32
 //!   instruction's own width and in the narrowest, a text of bounded length,
 //!   and an answer to whether it is UNPREDICTABLE;
+//! * listing any word or halfwords never panics, as Debugger 2.08 reads
+//!   them or as a profile does: a listed text is bounded, a Thumb-2 line
+//!   takes the halfwords its first says, and no instruction a core defines
+//!   in full is listed as undefined;
 //! * running any words from any state, ARM or Thumb, never panics, never
 //!   leaves the processor in a mode its profile lacks, and leaves a state
 //!   that loads back as itself.
@@ -22,7 +26,8 @@ use tairix_riscos_arm::a32::{self, decode};
 use tairix_riscos_arm::bus::{Abort, Bus, Fetch, Width};
 use tairix_riscos_arm::cond::Condition;
 use tairix_riscos_arm::cpu::{Cpu, State};
-use tairix_riscos_arm::instruction::Set;
+use tairix_riscos_arm::instruction::listing::{Listing, Phrase, SwiNumbers, LISTED};
+use tairix_riscos_arm::instruction::{CallOp, CoIndex, Instruction, Op, Set};
 use tairix_riscos_arm::isa::{Feature, Isa};
 use tairix_riscos_arm::mmu::{
     Access, FrameKind, Mmu, Rights, Table, Watcher, GRANULE_SIZE, PAGE_BITS, PAGE_SIZE,
@@ -160,6 +165,88 @@ fn check_decoding(word: u32) {
         } else {
             assert_ne!(isa, Isa::ALL, "{word:08X}: every word ALL decodes encodes");
         }
+    }
+}
+
+/// Whether `listing` is an instruction of bounded, non-empty text, answering
+/// whether it is one at all.
+fn listed(listing: &Listing, what: &str) -> bool {
+    match listing {
+        Listing::Instruction { text, .. } => {
+            let text = text.as_str();
+            assert!(
+                !text.is_empty() && text.len() <= LONGEST_TEXT,
+                "{what}: {text}"
+            );
+            true
+        }
+        Listing::Phrase(Phrase::Undefined | Phrase::Unpredictable) => false,
+    }
+}
+
+/// Whether Debugger 2.08 lists `word`, decoded as `instruction` on `isa`, as
+/// undefined whatever its fields: a permanently undefined encoding,
+/// coprocessor 0's conditional space, or an FPA transfer its syntax cannot
+/// spell whose word is no generic coprocessor operation.
+fn listed_undefined(word: u32, instruction: &Instruction, isa: Isa) -> bool {
+    match instruction.op {
+        Op::Call {
+            op: CallOp::Udf, ..
+        } => true,
+        Op::Coprocessor { cp: 0, .. }
+        | Op::CoprocessorRegister { cp: 0, .. }
+        | Op::CoprocessorRegisters { cp: 0, .. }
+        | Op::CoprocessorTransfer { cp: 0, .. } => instruction.cond != Condition::Nv,
+        Op::FpaTransfer {
+            index: CoIndex::Unindexed,
+            ..
+        }
+        | Op::FpaMultiple {
+            index: CoIndex::Unindexed,
+            ..
+        } => decode(word, isa.without(Feature::Fpa)).is_none(),
+        _ => false,
+    }
+}
+
+fn check_listing(word: u32) {
+    for isa in [LISTED, BIT26.isa, BIT32.isa] {
+        let what = format!("{word:08X} on {isa:?}");
+        let listing = a32::listing(word, word, isa, &mut SwiNumbers);
+        let whole = decode(word, isa).filter(|instruction| {
+            a32::encode(instruction) == Ok(word)
+                && !a32::unpredictable(instruction, isa)
+                && !listed_undefined(word, instruction, isa)
+        });
+        if listed(&listing, &what) || whole.is_none() {
+            continue;
+        }
+        panic!("{what}: {whole:?} is listed as undefined");
+    }
+}
+
+fn check_thumb_listing(bits: u32) {
+    let [a, b, c, d] = bits.to_le_bytes();
+    let (first, second) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
+    listed(&t32::thumb_listing(first, bits, &mut SwiNumbers), "ARMv5T");
+    for isa in [LISTED, BIT32.isa] {
+        let what = format!("{bits:08X} on {isa:?}");
+        let (wide, listing) = t32::wide_listing(first, second, bits, isa, &mut SwiNumbers);
+        assert_eq!(wide, t32::is_wide(first), "{what}");
+        let whole = t32::decode(first, second, isa, Position::Outside).filter(|decoded| {
+            !decoded.unpredictable
+                && !matches!(
+                    decoded.instruction.op,
+                    Op::Call {
+                        op: CallOp::Udf,
+                        ..
+                    }
+                )
+        });
+        if listed(&listing, &what) || whole.is_none() {
+            continue;
+        }
+        panic!("{what}: {whole:?} is listed as undefined");
     }
 }
 
@@ -386,9 +473,12 @@ fn any_word_decodes_encodes_and_runs_within_the_architecture() {
     let mut iteration: u64 = 0;
     loop {
         for _ in 0..WORDS {
-            check_decoding(drawn_word(&mut rng));
-            let position = drawn_position(&mut rng);
-            check_thumb_decoding(drawn_halfwords(&mut rng), position);
+            let word = drawn_word(&mut rng);
+            check_decoding(word);
+            check_listing(word);
+            let halfwords = drawn_halfwords(&mut rng);
+            check_thumb_decoding(halfwords, drawn_position(&mut rng));
+            check_thumb_listing(halfwords);
         }
         check_running(&mut rng, &BIT26);
         check_running(&mut rng, &BIT32);

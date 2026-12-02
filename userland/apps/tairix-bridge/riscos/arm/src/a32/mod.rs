@@ -10,7 +10,8 @@ pub(crate) use table::unconditional;
 
 use crate::cond::Condition;
 use crate::encoding::layout;
-use crate::instruction::{EncodeError, Instruction};
+use crate::instruction::listing::{Listing, Phrase, SwiNames};
+use crate::instruction::{EncodeError, Instruction, Set};
 use crate::isa::{Feature, Isa};
 
 /// A decoded word and whether its should-be bits held their required
@@ -70,6 +71,86 @@ fn first_decoding(
         let canonical = word & row.layout.should_mask == row.layout.should_bits;
         Some((row, instruction, canonical))
     })
+}
+
+/// The line the A32 `word` lists as at `address` in Debugger 2.08's
+/// spelling, decoded as a core with `isa` reads it —
+/// [`LISTED`](crate::instruction::listing::LISTED) for Debugger 2.08's own
+/// reading — a SWI named by `names`.
+#[must_use]
+pub fn listing(word: u32, address: u32, isa: Isa, names: &mut dyn SwiNames) -> Listing {
+    listing_in(word, Set::A32, address, isa, names)
+}
+
+/// The line `word`, of A32's encodings, lists as in `set` at `address` on a
+/// core with `isa`: an A32 instruction, or a T32 floating-point, Advanced
+/// SIMD or coprocessor one, whose encodings are A32's.
+pub(crate) fn listing_in(
+    word: u32,
+    set: Set,
+    address: u32,
+    isa: Isa,
+    names: &mut dyn SwiNames,
+) -> Listing {
+    // Debugger 2.08 reads as a coprocessor's generic instruction what the
+    // FPA or VFP has no spelling for: an FPA word whose should-be bits are
+    // not, a transfer of a scalar to the PC.
+    let generic = |isa: Isa| first_decoding(table::rows_matching(word), word, isa);
+    let no_vfp = isa.without(Feature::Vfp).without(Feature::Simd);
+    // A unit's word is the unit's only where its every bit is the
+    // operation's: what encodes back to it.
+    let exact = |instruction: &Instruction| encode(instruction) == Ok(word);
+    let decoded = match generic(isa) {
+        Some((row, instruction, _))
+            if row.since == Feature::Fpa
+                && (!exact(&instruction) || !crate::instruction::fpa_spelt(&instruction.op)) =>
+        {
+            generic(isa.without(Feature::Fpa))
+        }
+        Some((_, instruction, _)) if scalar_to_pc(&instruction) => generic(no_vfp),
+        Some((_, instruction, _)) if vfp_space(word) && !exact(&instruction) => generic(no_vfp),
+        None if vfp_space(word) => {
+            if let Some(listing) = crate::instruction::unknown_system(word) {
+                return listing;
+            }
+            generic(no_vfp)
+        }
+        other => other,
+    };
+    match decoded {
+        Some((row, instruction, canonical)) => {
+            // T32 gives one a block's condition, a listing's none.
+            let instruction = match set {
+                Set::A32 => instruction,
+                Set::T32 => Instruction {
+                    cond: Condition::Al,
+                    ..instruction
+                },
+            };
+            instruction
+                .text(set, address)
+                .listing(row.since, canonical, names)
+        }
+        None => Listing::Phrase(Phrase::Undefined),
+    }
+}
+
+/// Whether `word` lies in coprocessors 10 and 11's space, VFP's.
+const fn vfp_space(word: u32) -> bool {
+    matches!((word >> 24) & 0xF, 0xC..=0xE) && (word >> 9) & 7 == 0b101
+}
+
+/// Whether `instruction` moves a word scalar to the PC.
+const fn scalar_to_pc(instruction: &Instruction) -> bool {
+    matches!(
+        instruction.op,
+        crate::instruction::Op::SimdFp(crate::instruction::SimdFp::CoreScalar {
+            to_core: true,
+            size: 2,
+            rt: crate::reg::Reg::PC,
+            ..
+        })
+    )
 }
 
 /// A floating-point or Advanced SIMD decoding, for T32, whose encodings of

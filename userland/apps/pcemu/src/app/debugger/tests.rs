@@ -2,8 +2,8 @@ use super::*;
 use crate::cpu::Regs;
 use crate::debug::Activity;
 use crate::link::debug::Listing;
-use tairix_geometry::Scale;
-use tairix_input::Modifiers;
+use tairix_geometry::{Point, Scale};
+use tairix_input::{Key, Modifiers, NamedKey, PointerButton};
 use tairix_raster::Pixel;
 
 const SIZE: (u32, u32) = (1100, 800);
@@ -99,7 +99,7 @@ fn a_stop_asks_for_what_the_panes_show_and_a_second_waits_for_the_first() {
         look.lines.0 > 0 && look.lines.1 > look.lines.0,
         "most lines after"
     );
-    assert!(look.bytes > 0 && look.bytes % ROW_BYTES == 0 && look.stack > 0);
+    assert!(look.bytes > 0 && look.bytes % MEMORY_ROW_BYTES == 0 && look.stack > 0);
     assert_eq!(
         debugger.stopped(
             Reason::Stepped,
@@ -175,10 +175,11 @@ fn a_press_in_the_gutter_toggles_a_breakpoint_on_its_line() {
         press(&mut debugger, gutter, looks),
         Some(Ask::Add(breakpoint))
     );
-    assert_eq!(debugger.entries()[0].at, "F000:E05B");
+    let entry = debugger.entries()[0].clone();
+    assert_eq!(entry.at, "F000:E05B");
     assert_eq!(
         press(&mut debugger, gutter, looks),
-        Some(Ask::Remove(breakpoint))
+        Some(Ask::Remove(entry))
     );
     assert!(debugger.entries().is_empty());
     assert_eq!(
@@ -222,7 +223,10 @@ fn the_wheel_moves_the_listing_and_memory_by_lines() {
     let Some(Ask::Look(look)) = debugger.on_input(&up, 0, looks, &mut damage) else {
         panic!("no look");
     };
-    assert_eq!(look.memory, (0x0040, 0u16.wrapping_sub(3 * ROW_BYTES)));
+    assert_eq!(
+        look.memory,
+        (0x0040, 0u16.wrapping_sub(3 * MEMORY_ROW_BYTES))
+    );
 }
 
 #[test]
@@ -260,9 +264,136 @@ fn an_address_typed_is_where_its_pane_reads_from() {
     for ch in "nowhere".chars() {
         key(&mut debugger, Key::Char(ch), false, looks);
     }
+    let mut damage = Region::new();
+    let enter = InputEvent::KeyPressed {
+        key: Key::Named(NamedKey::Enter),
+        modifiers: Modifiers::default(),
+    };
+    assert_eq!(debugger.on_input(&enter, 0, looks, &mut damage), None);
+    assert!(damage.intersects(layout.status), "refused, and why said");
+}
+
+#[test]
+fn before_a_stop_an_address_naming_no_register_is_where_memory_is_first_read() {
+    let theme = theme();
+    let looks = (Scale::ONE, &theme);
+    let mut debugger = Debugger::new(false, SIZE);
+    let layout = debugger.layout(looks);
+    let field = layout.fields[1];
+    press(
+        &mut debugger,
+        Point::new(field.left() + 2, field.top() + 2),
+        looks,
+    );
+    for ch in "si".chars() {
+        key(&mut debugger, Key::Char(ch), false, looks);
+    }
+    let mut damage = Region::new();
+    let enter = InputEvent::KeyPressed {
+        key: Key::Named(NamedKey::Enter),
+        modifiers: Modifiers::default(),
+    };
+    assert_eq!(debugger.on_input(&enter, 0, looks, &mut damage), None);
+    assert!(
+        damage.intersects(layout.status),
+        "a register is refused, and why said"
+    );
+    key(&mut debugger, Key::Named(NamedKey::Backspace), false, looks);
+    key(&mut debugger, Key::Named(NamedKey::Backspace), false, looks);
+    for ch in "b800:20".chars() {
+        key(&mut debugger, Key::Char(ch), false, looks);
+    }
     assert_eq!(
         key(&mut debugger, Key::Named(NamedKey::Enter), false, looks),
-        None
+        None,
+        "nothing is read while it runs"
+    );
+    let Some(Ask::Look(look)) = debugger.stopped(
+        Reason::Break,
+        registers(0x1000, 0x0100),
+        looks,
+        &mut Region::new(),
+    ) else {
+        panic!("no look asked");
+    };
+    assert_eq!(look.memory, (0xB800, 0x0020), "not DS:0000");
+}
+
+#[test]
+fn memory_is_labelled_with_where_it_was_read_not_where_it_is_wanted() {
+    let theme = theme();
+    let looks = (Scale::ONE, &theme);
+    let mut debugger = Debugger::new(false, SIZE);
+    debugger.stopped(
+        Reason::Break,
+        registers(0x1000, 0x0100),
+        looks,
+        &mut Region::new(),
+    );
+    let layout = debugger.layout(looks);
+    let mut damage = Region::new();
+    debugger.on_input(
+        &InputEvent::PointerMoved {
+            to: Point::new(layout.memory.left() + 40, layout.memory.top() + 40),
+        },
+        0,
+        looks,
+        &mut damage,
+    );
+    let down = InputEvent::PointerScrolled {
+        dx: 0,
+        dy: tairix_abi::driver::input::SCROLL_UNITS_PER_DETENT,
+    };
+    assert_eq!(
+        debugger.on_input(&down, 0, looks, &mut damage),
+        None,
+        "one look is out"
+    );
+    let Some(Ask::Look(next)) = answer(&mut debugger, &[0x100], 0, looks) else {
+        panic!("the wanted look was not asked");
+    };
+    assert_eq!(debugger.bytes_at, (0x0040, 0), "where the answer was read");
+    assert_eq!(next.memory, (0x0040, 3 * MEMORY_ROW_BYTES));
+}
+
+#[test]
+fn what_the_machine_refuses_is_undone_and_said() {
+    let theme = theme();
+    let looks = (Scale::ONE, &theme);
+    let mut debugger = Debugger::new(false, SIZE);
+    debugger.stopped(
+        Reason::Break,
+        registers(0xF000, 0xE05B),
+        looks,
+        &mut Region::new(),
+    );
+    answer(&mut debugger, &[0xE05A, 0xE05B, 0xE05C], 1, looks);
+    let layout = debugger.layout(looks);
+    let Some(add) = key(&mut debugger, function(9), false, looks) else {
+        panic!("nothing asked");
+    };
+    let mut damage = Region::new();
+    debugger.refused(add, looks, &mut damage);
+    assert!(debugger.entries().is_empty(), "the add undone");
+    assert!(damage.intersects(layout.status));
+    key(&mut debugger, function(9), false, looks);
+    let Some(remove) = key(&mut debugger, function(9), false, looks) else {
+        panic!("nothing asked");
+    };
+    assert!(debugger.entries().is_empty());
+    debugger.refused(remove, looks, &mut Region::new());
+    assert_eq!(debugger.entries().len(), 1, "the removal undone");
+    assert_eq!(debugger.entries()[0].at, "F000:E05B", "named as it was");
+    let Some(go) = key(&mut debugger, function(10), false, looks) else {
+        panic!("nothing asked");
+    };
+    assert!(debugger.running());
+    debugger.refused(go, looks, &mut Region::new());
+    assert!(!debugger.running(), "still stopped");
+    assert_eq!(
+        key(&mut debugger, function(10), false, looks),
+        Some(Ask::Go(Go::StepOver)),
+        "and offered again"
     );
 }
 
@@ -284,9 +415,7 @@ fn a_stop_s_state_paints_and_what_a_change_damages_is_painted_alone() {
     debugger.stopped(Reason::Break, stopped, looks, &mut Region::new());
     answer(&mut debugger, &[0x100, 0x101], 0, looks);
     let mut surface = Surface::new(SIZE.0, SIZE.1).unwrap();
-    let mut whole = Region::new();
-    whole.add(Rect::new(0, 0, SIZE.0, SIZE.1));
-    debugger.render(&mut surface, &whole, looks);
+    debugger.render(&mut surface, Rect::new(0, 0, SIZE.0, SIZE.1), looks);
     let layout = debugger.layout(looks);
     let plate = theme.palette().surface_raised;
     let plate = (plate.r, plate.g, plate.b);
@@ -295,14 +424,12 @@ fn a_stop_s_state_paints_and_what_a_change_damages_is_painted_alone() {
         surface.get(u32::try_from(x).unwrap(), u32::try_from(y).unwrap())
     };
     assert!(
-        is(corner(&surface, layout.stack), plate),
+        is(corner(&surface, layout.lower[STACK]), plate),
         "the stack's plate painted"
     );
     let mut blank = Surface::new(SIZE.0, SIZE.1).unwrap();
-    let mut only = Region::new();
-    only.add(layout.breakpoints);
-    debugger.render(&mut blank, &only, looks);
-    assert!(is(corner(&blank, layout.breakpoints), plate));
+    debugger.render(&mut blank, layout.lower[BREAKPOINTS], looks);
+    assert!(is(corner(&blank, layout.lower[BREAKPOINTS]), plate));
     assert!(
         !is(corner(&blank, layout.code), plate),
         "the code pane left alone"

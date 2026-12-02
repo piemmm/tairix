@@ -12,7 +12,7 @@ fn vector(exception: Exception) -> u32 {
 /// The privileged code that grants coprocessors 10 and 11 and enables the
 /// unit.
 const GRANT: &[(u32, &str)] = &[
-    (0xE3A0_060F, "MOV     R0,#&F00000"),
+    (0xE3A0_060F, "MOV     R0,#&00F00000"),
     (0xEE01_0F50, "MCR     CP15,0,R0,C1,C0,2"),
     (0xF57F_F06F, "ISB     SY"),
 ];
@@ -76,7 +76,7 @@ fn the_unit_is_refused_until_cpacr_grants_it_and_fpexc_enables_it() {
         &BIT32,
         0x100,
         &[
-            (0xE3A0_0605, "MOV     R0,#&500000"),
+            (0xE3A0_0605, "MOV     R0,#&00500000"),
             (0xEE01_0F50, "MCR     CP15,0,R0,C1,C0,2"),
             (0xE3A0_0101, "MOV     R0,#&40000000"),
             (0xEEE8_0A10, "VMSR    FPEXC,R0"),
@@ -323,8 +323,8 @@ fn structure_loads_interleave_and_fault_the_alignment_they_name() {
         &BIT32,
         0x8000,
         &[
-            (0xF420_084F, "VLD2.16 {D0-D1},[R0]"),
-            (0xF421_279F, "VLD1.32 {D2},[R1:64]"),
+            (0xF420_084F, "VLD2.16 {D0,D1},[R0]"),
+            (0xF421_279F, "VLD1.32 {D2},[R1@64]"),
         ],
     );
     for n in 0..4 {

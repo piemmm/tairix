@@ -64,6 +64,7 @@ impl Os<'_> {
     /// claims it: R1 zero then, and R0 and R2 to R8 as the handlers left
     /// them.
     pub fn service(&mut self, regs: &mut Regs) -> Result<(), Unwind> {
+        self.probe_service(regs)?;
         match regs.r[1] {
             crate::service::CLAIM_FIQ | crate::service::CLAIM_FIQ_IN_BACKGROUND => {
                 self.claim_fiq(regs)

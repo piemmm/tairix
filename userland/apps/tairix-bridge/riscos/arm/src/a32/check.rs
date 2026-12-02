@@ -142,6 +142,7 @@ pub(super) fn unpredictable(instruction: &Instruction, isa: Isa) -> bool {
         | Op::ClearExclusive
         | Op::ExceptionReturn
         | Op::SetEndian { .. }
+        | Op::SetPan { .. }
         | Op::SaveState { .. }
         | Op::Coprocessor { .. }
         | Op::FpaDyadic { .. }

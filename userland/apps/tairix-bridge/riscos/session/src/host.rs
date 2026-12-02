@@ -27,6 +27,7 @@ use tairix_machines::input::{takes_key, InputQueue, Queued};
 use tairix_reclaim::PressureBand;
 use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::input::InputEvent;
+use tairix_riscos_kernel::probe::session::Request;
 use tairix_sandbox::host::WorkerEnd;
 use tairix_sandbox::session::{
     SandboxSession, SessionBounds, SessionDescriptors, SessionError, SessionTransport, Share,
@@ -34,7 +35,9 @@ use tairix_sandbox::session::{
 use tairix_sandbox::wire::Writer;
 
 use crate::front::{Front, Unbelievable, Why};
-use crate::protocol::{Begin, Command, Context, Event, Screen, Stopped, FRAME_MOST, RELAY_MOST};
+use crate::protocol::{
+    Begin, Command, Context, Event, Screen, Speaker, Stopped, FRAME_MOST, RELAY_MOST,
+};
 use crate::ring::{RECORD_MOST, RING_BYTES};
 
 /// What the worker told, believed: the event, and for damage its pixels,
@@ -158,11 +161,21 @@ struct Out<T: SessionTransport, S: Sink> {
     /// The ring's bytes copied out and not yet given back, which `Front`
     /// holds until the `Released` saying so is queued.
     released: u32,
-    /// The pressure band and the desktop font not yet told, the latest of
-    /// each.
+    /// The pressure band, the desktop font and the speaker not yet told, the
+    /// latest of each.
     band: Option<PressureBand>,
     font: Option<DesktopFont>,
+    speaker: SpeakerNews,
     why: Option<Why>,
+}
+
+/// What the worker is yet to be told of the speaker.
+#[derive(Clone, Copy)]
+enum SpeakerNews {
+    /// Nothing since it was last told.
+    None,
+    /// The speaker as it now stands, or that there is none.
+    Now(Option<Speaker>),
 }
 
 impl<T: SessionTransport, S: Sink> Out<T, S> {
@@ -209,7 +222,11 @@ impl<T: SessionTransport, S: Sink> Out<T, S> {
 
     /// Whether anything waits for room in the session's queue.
     fn waits(&self) -> bool {
-        !self.pending.is_empty() || self.released != 0 || self.band.is_some() || self.font.is_some()
+        !self.pending.is_empty()
+            || self.released != 0
+            || self.band.is_some()
+            || self.font.is_some()
+            || matches!(self.speaker, SpeakerNews::Now(_))
     }
 
     /// What waits queued, as far as there is room: the ring's space first,
@@ -250,8 +267,15 @@ impl<T: SessionTransport, S: Sink> Out<T, S> {
         }
         if let Some(font) = self.font {
             self.encode(&Command::Font(font));
+            if !self.offer() {
+                return;
+            }
+            self.font = None;
+        }
+        if let SpeakerNews::Now(speaker) = self.speaker {
+            self.encode(&Command::Speaker(speaker));
             if self.offer() {
-                self.font = None;
+                self.speaker = SpeakerNews::None;
             }
         }
     }
@@ -349,6 +373,7 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
                 released: 0,
                 band: None,
                 font: None,
+                speaker: SpeakerNews::None,
                 why: None,
             },
             front,
@@ -519,6 +544,23 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
         asked
     }
 
+    /// `request` of the session's debugger sent, where the probe would hold
+    /// it: whether it was.
+    pub fn debug(&mut self, request: Request) -> bool {
+        let asked = self.front.debug(request);
+        if asked {
+            self.out.send(&Command::Debug(request));
+        }
+        asked
+    }
+
+    /// Whether the session's debugger is attached, so that a report the
+    /// worker sends is shown: one of a probe since taken off is not.
+    #[must_use]
+    pub const fn debugging(&self) -> bool {
+        self.front.debugging()
+    }
+
     /// `context` held where it stands, or let go on: whether it was asked.
     pub fn pause(&mut self, context: Context, paused: bool) -> bool {
         let asked = self.front.runs(context);
@@ -586,6 +628,16 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
     /// The desktop's text is now `font`, told as a band is.
     pub fn font(&mut self, font: DesktopFont) {
         self.out.font = Some(font);
+        self.out.flush(&mut self.front);
+    }
+
+    /// The speaker now stands as `speaker`, or there is none: told as a band
+    /// is, and from the first speaker told the worker's sound believed.
+    pub fn speaker(&mut self, speaker: Option<Speaker>) {
+        if speaker.is_some() {
+            self.front.speaker_told();
+        }
+        self.out.speaker = SpeakerNews::Now(speaker);
         self.out.flush(&mut self.front);
     }
 }

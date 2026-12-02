@@ -803,6 +803,24 @@ impl Os<'_> {
         })
     }
 
+    /// The module whose code holds `address`, by title, and how far into it
+    /// the address lies: a ROM module's image, or the RMA block a copy or a
+    /// guest module was loaded into.
+    pub(crate) fn module_holding(&mut self, address: u32) -> Result<Option<(Vec<u8>, u32)>, Fail> {
+        let mut index = 0;
+        while let Some(key) = self.world.modules.nth(index) {
+            index += 1;
+            let Some(module) = self.world.modules.get(key) else {
+                continue;
+            };
+            let offset = address.wrapping_sub(module.shape.code);
+            if offset < module.shape.header.size() {
+                return Ok(Some((self.title_of(key)?, offset)));
+            }
+        }
+        Ok(None)
+    }
+
     /// The address of `builtin`'s guest code in its active module; none
     /// while it is not active, or where it has none.
     #[must_use]

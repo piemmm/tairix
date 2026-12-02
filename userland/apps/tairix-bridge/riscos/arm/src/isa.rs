@@ -50,6 +50,10 @@ pub enum Feature {
     Virtualization,
     /// ARMv8's `CRC32` and `CRC32C` instructions.
     Crc32,
+    /// ARMv8.1's privileged access never: `SETPAN`, which no profile here
+    /// has, so a disassembler names it and every core takes it as
+    /// undefined.
+    Pan,
     /// The FPA on coprocessors 1 and 2, as FPEmulator implements it: its
     /// data operations, register transfers, loads and stores.
     Fpa,
@@ -147,6 +151,7 @@ impl Isa {
         Feature::Security,
         Feature::Virtualization,
         Feature::Crc32,
+        Feature::Pan,
         Feature::Fpa,
         Feature::Vfp,
         Feature::Simd,

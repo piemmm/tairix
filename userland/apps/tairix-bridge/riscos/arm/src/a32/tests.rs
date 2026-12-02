@@ -223,14 +223,14 @@ fn instructions_disassemble_as_basic_and_the_debugger_spell_them() {
         (0xE3A0_0001, "MOV     R0,#1"),
         (0xE081_0002, "ADD     R0,R1,R2"),
         (0xE1B0_F00E, "MOVS    PC,R14"),
-        (0xE59F_1004, "LDR     R1,[PC,#4]"),
+        (0xE59F_1004, "LDR     R1,&0000800C"),
         (0x05D2_1003, "LDREQB  R1,[R2,#3]"),
-        (0xE51F_1004, "LDR     R1,[PC,#-4]"),
+        (0xE51F_1004, "LDR     R1,&00008004"),
         (0xE792_1103, "LDR     R1,[R2,R3,LSL #2]"),
         (0xE4B2_1004, "LDRT    R1,[R2],#4"),
         (0xE5B2_1004, "LDR     R1,[R2,#4]!"),
-        (0xE92D_400F, "STMFD   R13!,{R0-R3,R14}"),
-        (0xE8BD_800F, "LDMFD   R13!,{R0-R3,PC}"),
+        (0xE92D_400F, "STMDB   R13!,{R0-R3,R14}"),
+        (0xE8BD_800F, "LDMIA   R13!,{R0-R3,PC}"),
         (0xE8D0_8003, "LDMIA   R0,{R0,R1,PC}^"),
         (0xEF00_0011, "SWI     &000011"),
         (0xE12F_FF1E, "BX      R14"),
@@ -248,15 +248,15 @@ fn instructions_disassemble_as_basic_and_the_debugger_spell_them() {
         (0xE7F0_00F0, "UDF     #0"),
         (0xE1A0_0000, "MOV     R0,R0"),
         (0xE10F_0000, "MRS     R0,CPSR"),
-        (0xE129_F000, "MSR     CPSR_fc,R0"),
+        (0xE129_F000, "MSR     CPSR_cf,R0"),
         (0xE1A0_1102, "MOV     R1,R2,LSL #2"),
         (0xE1A0_1062, "MOV     R1,R2,RRX"),
         (0xE1A0_1312, "MOV     R1,R2,LSL R3"),
         (0xE1A0_1022, "MOV     R1,R2,LSR #32"),
         (0xE1D2_00B4, "LDRH    R0,[R2,#4]"),
-        (0xE1C0_20D0, "LDRD    R2,R3,[R0]"),
-        (0xEE00_0300, "CDP     CP3,0,C0,C0,C0,0"),
-        (0xEE01_0F10, "MCR     CP15,0,R0,C1,C0,0"),
+        (0xE1C0_20D0, "LDRD    R2,[R0,#0]"),
+        (0xEE00_0300, "CDP     CP3,0,C0,C0,C0"),
+        (0xEE01_0F10, "MCR     CP15,0,R0,C1,C0"),
         (0xED90_1301, "LDC     CP3,C1,[R0,#4]"),
         (0xE103_0091, "SWP     R0,R1,[R3]"),
         (0xE191_0F9F, "LDREX   R0,[R1]"),
@@ -265,9 +265,9 @@ fn instructions_disassemble_as_basic_and_the_debugger_spell_them() {
         (0xE6A1_0F32, "SSAT16  R0,#2,R2"),
         (0xE30A_0BCD, "MOVW    R0,#&ABCD"),
         (0xE16F_0F11, "CLZ     R0,R1"),
-        (0xF102_0013, "CPS     #&13"),
-        (0xF10C_0080, "CPSID   I"),
-        (0xE120_0173, "BKPT    #&13"),
+        (0xF102_0013, "CPS     19"),
+        (0xF10C_0080, "CPSID   i"),
+        (0xE120_0173, "BKPT    &0013"),
     ];
     for &(word, expected) in cases {
         assert_eq!(text(word, Isa::ALL, 0x8000), expected, "{word:08X}");
@@ -293,10 +293,10 @@ fn the_fpa_instructions_disassemble_as_basic_spells_them() {
         (0xEEF0_F111, "CNFE    F0,F1"),
         (0xEDB1_8102, "LDFD    F0,[R1,#8]!"),
         (0xEC21_0101, "STFS    F0,[R1],#-4"),
-        (0xEDC1_D103, "STFP    F5,[R1,#&C]"),
-        (0xED9F_2101, "LDFS    F2,[PC,#4]"),
-        (0xED2D_420C, "SFM     F4,4,[R13,#-&30]!"),
-        (0xECBD_4203, "LFM     F4,4,[R13],#&C"),
+        (0xEDC1_D103, "STFP    F5,[R1,#12]"),
+        (0xED9F_2101, "LDFS    F2,&0000800C"),
+        (0xED2D_420C, "SFM     F4,4,[R13,#-48]!"),
+        (0xECBD_4203, "LFM     F4,4,[R13],#12"),
     ];
     for &(word, expected) in cases {
         assert_eq!(text(word, Isa::ALL, 0x8000), expected, "{word:08X}");
@@ -309,14 +309,14 @@ fn the_fpa_instructions_disassemble_as_basic_spells_them() {
 fn the_fpa_claims_its_coprocessors_words_and_leaves_the_rest_generic() {
     let cases: &[(u32, &str)] = &[
         // FPEmulator's: the flags to a register, and at the base unindexed.
-        (0xEE90_3111, "MRC     CP1,4,R3,C0,C1,0"),
+        (0xEE90_3111, "MRC     CP1,4,R3,C0,C1"),
         (0xECD1_1103, "LDCL    CP1,C1,[R1],{3}"),
         (0xEC80_4200, "STC     CP2,C4,[R0],{0}"),
         // Not FPEmulator's: precision 11, dyadic opcode 13, WFC, and
         // another coprocessor.
         (0xEE08_0180, "CDP     CP1,0,C0,C8,C0,4"),
-        (0xEED0_0100, "CDP     CP1,13,C0,C0,C0,0"),
-        (0xEE40_8110, "MCR     CP1,2,R8,C0,C0,0"),
+        (0xEED0_0100, "CDP     CP1,13,C0,C0,C0"),
+        (0xEE40_8110, "WFC     R8"),
         (0xED91_7300, "LDC     CP3,C7,[R1,#0]"),
     ];
     for &(word, expected) in cases {
@@ -397,9 +397,9 @@ fn an_instruction_a_profile_lacks_is_undefined_there() {
 #[test]
 fn the_monitor_and_hypervisor_calls_decode_only_with_their_extensions() {
     let cases: &[(u32, &str, Feature)] = &[
-        (0xE160_0071, "SMC     #1", Feature::Security),
-        (0x0160_007F, "SMCEQ   #&F", Feature::Security),
-        (0xE14F_FF7F, "HVC     #&FFFF", Feature::Virtualization),
+        (0xE160_0071, "SMI     1", Feature::Security),
+        (0x0160_007F, "SMIEQ   15", Feature::Security),
+        (0xE14F_FF7F, "HVC     &FFFF", Feature::Virtualization),
         (0xE160_006E, "ERET", Feature::Virtualization),
     ];
     for &(word, expected, feature) in cases {
@@ -655,24 +655,24 @@ fn floating_point_and_simd_instructions_disassemble_in_ual() {
         (0xEE73_2B30, "VMOV.S8 R2,D3[5]"),
         (0xEEC0_1B10, "VDUP.8  D0,R1"),
         (0xEEF1_FA10, "VMRS    APSR_nzcv,FPSCR"),
-        (0xF420_022D, "VLD1.8  {D0-D3},[R0:128]!"),
+        (0xF420_022D, "VLD1.8  {D0,D1,D2,D3},[R0@128]!"),
         (0xF4A1_0542, "VLD2.16 {D0[1],D1[1]},[R1],R2"),
         (0xF222_0844, "VADD.I32 Q0,Q1,Q2"),
         (0xF202_0401, "VSHL.S8 D0,D1,D2"),
         (0xF221_0111, "VMOV    D0,D1"),
         (0xF291_0C4A, "VQDMULH.S16 D0,D1,D2[1]"),
         (0xF28D_0812, "VSHRN.I16 D0,Q1,#3"),
-        (0xF2B2_0344, "VEXT.8  Q0,Q1,Q2,#3"),
-        (0xF3B1_0A04, "VTBL.8  D0,{D1-D3},D4"),
+        (0xF2B2_0344, "VEXT    Q0,Q1,Q2,#3"),
+        (0xF3B1_0A04, "VTBL.8  D0,{D1,D2,D3},D4"),
         (0xF3BA_0C41, "VDUP.16 Q0,D1[2]"),
         (0xF382_0E3A, "VMOV.I64 D0,#&FF00FF00FF00FF00"),
-        (0xF387_035F, "VORR.I32 Q0,#&FF00"),
+        (0xF387_035F, "VORR.I32 Q0,#&0000FF00"),
         (0xF3B0_0302, "AESE.8  Q0,Q1"),
         (0xF302_0C44, "SHA256H.32 Q0,Q1,Q2"),
         (0xF2A1_0E02, "VMULL.P64 Q0,D1,D2"),
         (0xFE20_0A81, "VSELGE.F32 S0,S1,S2"),
         (0xFEBC_0AE0, "VCVTA.S32.F32 S0,S1"),
-        (0xEEB6_0BC1, "VRINTZ.F64 D0,D1"),
+        (0xEEB6_0BC1, "VRINTZ.F64.F64 D0,D1"),
     ];
     for &(word, expected) in cases {
         assert_eq!(text(word, Isa::ALL, 0x8000), expected, "{word:08X}");
@@ -705,4 +705,117 @@ fn an_advanced_simd_immediate_s_operation_is_its_cmode_s() {
     assert_eq!(O::of(0x10), Some(O::Vmvn));
     assert_eq!(O::of(0x1E), Some(O::Vmov), "the 64-bit form");
     assert_eq!(O::of(0x1F), None, "reserved");
+}
+
+/// A Debugger 2.08 line of `word` at `address`, its SWIs named by `names`.
+fn a32_line(
+    word: u32,
+    address: u32,
+    names: &mut dyn crate::instruction::listing::SwiNames,
+) -> String {
+    a32_line_on(word, address, crate::instruction::listing::LISTED, names)
+}
+
+/// The line of `word` at `address` as a core with `isa` reads it.
+fn a32_line_on(
+    word: u32,
+    address: u32,
+    isa: Isa,
+    names: &mut dyn crate::instruction::listing::SwiNames,
+) -> String {
+    use crate::instruction::listing::Kind;
+    let mut out = alloc::vec::Vec::new();
+    listing(word, address, isa, names).write(&mut out, &|kind: Kind, sink| {
+        sink.put(format!("<{}>", kind.name()).as_bytes());
+    });
+    String::from_utf8(out).expect("ASCII")
+}
+
+#[test]
+fn coprocessor_1_s_unconditional_transfers_are_no_fpa_instructions() {
+    use crate::instruction::listing::SwiNumbers;
+    assert!(
+        a32_line(0xEE40_8110, 0x8000, &mut SwiNumbers).starts_with("WFC     R8"),
+        "the FPA's own"
+    );
+    for (word, expected) in [
+        (0xFE40_8110, "MCR2    CP1,2,R8,C0,C0"),
+        (0xFE50_8110, "MRC2    CP1,2,R8,C0,C0"),
+    ] {
+        let line = a32_line(word, 0x8000, &mut SwiNumbers);
+        assert!(line.starts_with(expected), "{word:08X}: {line}");
+    }
+}
+
+#[test]
+fn a_swi_named_past_the_line_s_room_is_spelt_as_its_number() {
+    use crate::instruction::listing::SwiNames;
+    use core::fmt::{self, Write};
+    struct Named(usize);
+    impl SwiNames for Named {
+        fn write_name(&mut self, _: u32, out: &mut dyn Write) -> Result<bool, fmt::Error> {
+            out.write_str(&"X".repeat(self.0))?;
+            Ok(true)
+        }
+    }
+    assert_eq!(
+        a32_line(0xEF00_0001, 0x8000, &mut Named(8)),
+        "SWI     XXXXXXXX"
+    );
+    assert_eq!(
+        a32_line(0xEF00_0001, 0x8000, &mut Named(60)),
+        "SWI     &000001"
+    );
+}
+
+#[test]
+fn an_fpa_form_with_no_spelling_reads_alike_in_the_listing_and_the_text() {
+    use crate::instruction::listing::SwiNumbers;
+    // CMF naming double precision, which a comparison does not read.
+    let word = 0xEE90_F191;
+    let decoded = decode(word, Isa::ALL).map(|instruction| instruction.op);
+    assert!(
+        matches!(decoded, Some(Op::FpaCompare { .. })),
+        "{decoded:?}"
+    );
+    let spelt = text(word, Isa::ALL, 0x8000);
+    assert_eq!(spelt, "MRC     CP1,4,PC,C0,C1,4");
+    let line = a32_line(word, 0x8000, &mut SwiNumbers);
+    assert!(line.starts_with(&spelt), "{line}");
+}
+
+#[test]
+fn a_listing_reads_a_word_as_the_core_it_is_listed_for_reads_it() {
+    use crate::instruction::listing::{SwiNumbers, LISTED};
+    use crate::profile::{BIT26, BIT32};
+    let line = |word, isa| a32_line_on(word, 0x8000, isa, &mut SwiNumbers);
+    assert_eq!(line(0xF1A0_0000, LISTED), "<undefined>");
+    assert_eq!(
+        line(0xF1A0_0000, BIT26.isa),
+        "MOVNV   R0,R0",
+        "never, before ARMv5"
+    );
+    assert_eq!(
+        line(0xF5D0_F000, LISTED),
+        "PLD     [R0,#0]            ; <v5te>"
+    );
+    assert_eq!(
+        line(0xF5D0_F000, BIT26.isa),
+        "LDRNVB  PC,[R0,#0]         ; <!byte-pc>"
+    );
+    assert_eq!(line(0xE12F_FF1E, LISTED), "BX      R14");
+    assert_eq!(
+        line(0xE12F_FF1E, BIT26.isa),
+        "<undefined>",
+        "no BX before ARMv4T"
+    );
+    assert_eq!(
+        line(0xF3B0_0302, LISTED),
+        "<undefined>",
+        "Debugger 2.08 knows no AESE"
+    );
+    assert_eq!(
+        line(0xF3B0_0302, BIT32.isa),
+        "AESE.8  Q0,Q1              ; <crypto>"
+    );
 }

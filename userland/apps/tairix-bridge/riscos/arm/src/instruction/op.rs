@@ -1179,6 +1179,11 @@ pub enum Op {
         /// Big-endian data.
         big: bool,
     },
+    /// `SETPAN`.
+    SetPan {
+        /// What PAN is set to.
+        on: bool,
+    },
     /// `SRS`.
     SaveState {
         /// Where the two words go relative to the mode's R13.

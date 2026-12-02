@@ -339,6 +339,8 @@ pub struct MachineWindow {
     images: Option<Box<Images>>,
     /// Its sound stream.
     pub sound: Option<Speaker>,
+    /// A stream let go, for the file worker to close off the window loop.
+    closing: Option<Speaker>,
     slots: Vec<u8>,
     expansion: Expansion,
     /// The canvas rows changed since the window's view was last presented.
@@ -474,6 +476,7 @@ impl MachineWindow {
             cartridge: None,
             images: None,
             sound: None,
+            closing: None,
             slots: alloc::vec![0; CANVAS_WIDTH],
             expansion: Expansion::default(),
             view_rows: None,
@@ -612,6 +615,31 @@ impl MachineWindow {
             },
             filter,
         })
+    }
+
+    /// Its sound stream failed: let go, the machine silent, and said.
+    pub fn sound_failed(&mut self, err: Errno) {
+        if let Some(sound) = self.sound.take() {
+            self.close_later(sound);
+        }
+        self.say(
+            format!("The sound stream failed ({err}); the machine is silent."),
+            StatusTone::Warning,
+        );
+    }
+
+    /// `speaker` kept for the file worker to close.
+    fn close_later(&mut self, speaker: Speaker) {
+        // A machine has one stream at a time; a second let go before the
+        // first is taken is closed here rather than lost.
+        if let Some(older) = self.closing.replace(speaker) {
+            older.close();
+        }
+    }
+
+    /// The stream it let go, for the file worker to close.
+    pub const fn take_closing(&mut self) -> Option<Speaker> {
+        self.closing.take()
     }
 
     /// `text` shown in the status strip, and recorded.
@@ -930,13 +958,7 @@ impl MachineWindow {
                 .as_mut()
                 .map(|sound| sound.play(ran.sound, self.volume));
             if let Some(Err(err)) = played {
-                if let Some(sound) = self.sound.take() {
-                    sound.close();
-                }
-                self.say(
-                    format!("The sound stream failed ({err}); the machine is silent."),
-                    StatusTone::Warning,
-                );
+                self.sound_failed(err);
             }
         }
         let filed = self.rack.filed();
@@ -1398,7 +1420,7 @@ impl MachineWindow {
         self.share = None;
         if let Some(sound) = self.sound.take() {
             unwatch_sound(set, &sound, sound_token);
-            sound.close();
+            self.close_later(sound);
         }
         let mut work = self.give_up_waiting();
         work.extend(self.asked.take().and_then(Pending::forgotten));

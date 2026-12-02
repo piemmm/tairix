@@ -421,6 +421,169 @@ fn a_store_into_a_watched_granule_reports_once_until_taken() {
 }
 
 #[test]
+fn a_debugger_s_watch_sees_exactly_the_accesses_it_covers() {
+    use crate::bus::{Watch, Watched, Watching};
+    let (mut mmu, _) = mapped(0x9000, RW);
+    let access = |address, length, write| Watched {
+        address,
+        length,
+        write,
+    };
+    mmu.write(0x9100, Width::Word, 7, true).unwrap();
+    assert_eq!(
+        mmu.read(0x9100, Width::Word, true),
+        Ok(7),
+        "cached before the watch"
+    );
+    mmu.set_watches(alloc::vec![
+        Watch {
+            start: 0x9102,
+            length: 2,
+            watching: Watching::Writes,
+        },
+        Watch {
+            start: 0x9800,
+            length: 0,
+            watching: Watching::Accesses,
+        },
+    ]);
+    assert_eq!(mmu.read(0x9100, Width::Word, true), Ok(7));
+    assert_eq!(mmu.watched(), None, "a read of a write watch");
+    mmu.write(0x9104, Width::Word, 1, false).unwrap();
+    mmu.write(0x9100, Width::Half, 1, true).unwrap();
+    assert_eq!(mmu.watched(), None, "beside the watch");
+    mmu.write(0x9100, Width::Word, 2, true).unwrap();
+    mmu.write(0x9102, Width::Byte, 3, true).unwrap();
+    assert_eq!(mmu.watched(), Some(access(0x9100, 4, true)), "the first");
+    assert_eq!(mmu.watched(), None, "told once");
+    mmu.write(0x9103, Width::Byte, 4, true).unwrap();
+    assert_eq!(mmu.watched(), Some(access(0x9103, 1, true)), "every time");
+    assert_eq!(
+        mmu.fetch(0x9100, true).map(|f| f.word),
+        Ok(0x0403_0002),
+        "fetches are not"
+    );
+    assert_eq!(mmu.watched(), None);
+    mmu.tell_watches(0x9000, 0x103, false);
+    assert_eq!(mmu.watched(), None, "a host read");
+    mmu.tell_watches(0x9000, 0x103, true);
+    assert_eq!(
+        mmu.watched(),
+        Some(access(0x9000, 0x103, true)),
+        "a host write"
+    );
+
+    mmu.set_watches(alloc::vec![Watch {
+        start: 0x9FFF,
+        length: 1,
+        watching: Watching::Accesses,
+    }]);
+    assert_eq!(mmu.read(0x9FFC, Width::Word, false), Ok(0));
+    assert_eq!(mmu.watched(), Some(access(0x9FFC, 4, false)), "reads too");
+    mmu.set_watches(alloc::vec![]);
+    assert_eq!(mmu.read(0x9FFC, Width::Word, false), Ok(0));
+    mmu.tell_watches(0x9FFC, 4, true);
+    assert_eq!(mmu.watched(), None, "nothing watched");
+    mmu.set_watches(alloc::vec![Watch {
+        start: 0x9000,
+        length: 0,
+        watching: Watching::Writes,
+    }]);
+    mmu.write(0x9000, Width::Word, 1, true).unwrap();
+    assert_eq!(mmu.watched(), None, "an empty range watches nothing");
+}
+
+#[test]
+fn a_watched_page_is_slow_only_for_what_its_watch_sees() {
+    use crate::bus::{Watch, Watching};
+    let (mut mmu, _) = mapped(0x9000, RW);
+    mmu.set_watches(alloc::vec![Watch {
+        start: 0x9000,
+        length: 4,
+        watching: Watching::Writes,
+    }]);
+    mmu.read(0x9000, Width::Word, true).unwrap();
+    let entry = mmu.tlb[0x9 % TLB_ENTRIES];
+    assert_eq!(entry.page, 0x9);
+    assert_eq!(entry.allows & allow::WRITES, 0, "writes withheld");
+    assert_eq!(entry.allows & allow::READS, allow::READS, "reads stay fast");
+    mmu.set_watches(alloc::vec![]);
+    mmu.write(0x9000, Width::Word, 1, true).unwrap();
+    assert_eq!(
+        mmu.tlb[0x9 % TLB_ENTRIES].allows & allow::WRITES,
+        allow::WRITES,
+        "nothing withheld once unwatched"
+    );
+}
+
+#[test]
+fn an_access_seen_outlives_a_change_that_still_watches_it() {
+    use crate::bus::{Watch, Watched, Watching};
+    let (mut mmu, _) = mapped(0x9000, RW);
+    let writes = |start| Watch {
+        start,
+        length: 4,
+        watching: Watching::Writes,
+    };
+    mmu.set_watches(alloc::vec![writes(0x9000)]);
+    mmu.write(0x9000, Width::Word, 1, true).unwrap();
+    mmu.set_watches(alloc::vec![writes(0x9000)]);
+    assert_eq!(
+        mmu.tlb[0x9 % TLB_ENTRIES].page,
+        0x9,
+        "the same watches flush nothing"
+    );
+    mmu.set_watches(alloc::vec![writes(0x9000), writes(0xA000)]);
+    assert_eq!(
+        mmu.tlb[0x9 % TLB_ENTRIES].page,
+        VACANT.page,
+        "a change flushes"
+    );
+    assert_eq!(
+        mmu.watched(),
+        Some(Watched {
+            address: 0x9000,
+            length: 4,
+            write: true,
+        }),
+        "still watched after the change"
+    );
+    mmu.write(0x9000, Width::Word, 2, true).unwrap();
+    mmu.set_watches(alloc::vec![writes(0xA000)]);
+    assert_eq!(mmu.watched(), None, "no watch held trips it");
+}
+
+#[test]
+fn an_access_set_aside_is_put_back_while_a_watch_trips_it() {
+    use crate::bus::{Watch, Watched, Watching};
+    let (mut mmu, _) = mapped(0x9000, RW);
+    let writes = |start| Watch {
+        start,
+        length: 4,
+        watching: Watching::Writes,
+    };
+    mmu.set_watches(alloc::vec![writes(0x9000)]);
+    mmu.write(0x9000, Width::Word, 1, true).unwrap();
+    let seen = mmu.watched();
+    assert_eq!(
+        seen,
+        Some(Watched {
+            address: 0x9000,
+            length: 4,
+            write: true,
+        })
+    );
+    mmu.put_watched(seen);
+    assert_eq!(mmu.watched(), seen, "put back");
+    mmu.set_watches(alloc::vec![writes(0xA000)]);
+    mmu.put_watched(seen);
+    assert_eq!(mmu.watched(), None, "no watch held trips it");
+    mmu.set_watches(alloc::vec![]);
+    mmu.put_watched(seen);
+    assert_eq!(mmu.watched(), None, "nothing watched");
+}
+
+#[test]
 fn watchers_are_independent() {
     let (mut mmu, frame) = mapped(0xA000, RW);
     mmu.watch(frame, 0b1, DISPLAY).unwrap();

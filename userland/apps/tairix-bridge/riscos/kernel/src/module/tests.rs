@@ -447,6 +447,26 @@ fn a_guest_module_lives_and_dies_by_its_entries() {
     assert!(gone.flag(psr::V), "its SWIs go with it");
 }
 
+#[test]
+fn a_module_holds_its_own_bytes_and_none_past_them() {
+    let mut s = session();
+    let guest = Guest::new("TestMod");
+    copy_in(&mut s, &guest).expect("linked");
+    let code = named(&mut s, 18, b"TestMod").expect("found").r[3];
+    let length = guest.at();
+    let os = &mut s.kernel.os();
+    let holding = |os: &mut crate::os::Os<'_>, address| os.module_holding(address).expect("read");
+    assert_eq!(
+        holding(os, code + length - 1),
+        Some((b"TestMod".to_vec(), length - 1))
+    );
+    assert_eq!(
+        holding(os, code + length),
+        None,
+        "its block's slack and the next block's header are none of it"
+    );
+}
+
 /// The RMA's bytes in use: its size less the free space `OS_Module` 5
 /// counts, so a claim that grew it is still seen given back.
 fn rma_in_use(s: &mut Session) -> u32 {

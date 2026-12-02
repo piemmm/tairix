@@ -25,7 +25,7 @@ impl Block {
     /// [`workspace::FOREGROUND`], [`workspace::BACKGROUND`] and
     /// [`workspace::BACKGROUND_STORE`].
     pub(crate) fn read(os: &mut Os<'_>, offset: u32) -> Result<Self, Fail> {
-        let (words, at) = os.page_words(HIGH_ZERO_PAGE + offset)?;
+        let (words, at) = os.page_words(HIGH_ZERO_PAGE + offset, 16)?;
         let words: [u32; 16] = core::array::from_fn(|i| words[at + i]);
         Self::of_words(os, words)
     }
@@ -117,9 +117,9 @@ impl Canvas {
         let base = start & !3;
         while word <= last {
             let address = base.wrapping_add(4 * word);
-            let (words, at) = os.page_words_mut(address)?;
             let room = (PAGE_SIZE - (address & (PAGE_SIZE - 1))) / 4;
             let here = (last - word + 1).min(room);
+            let (words, at) = os.page_words_mut(address, here as usize)?;
             for i in 0..here {
                 let bit = 32 * (word + i);
                 let mask = mask_between(first.saturating_sub(bit), (end - bit).min(32));

@@ -46,8 +46,8 @@ const BAD_TIME: Error = Error {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Deadlines {
     /// The session's — the timed calls, the interval timer, the zone's next
-    /// change — which whichever context next takes the clock's interrupt
-    /// does.
+    /// change, the sound device's next buffers — which whichever context
+    /// next takes the clock's interrupt does.
     pub session: Option<u64>,
     /// The current context's own: the key held repeating, its screen's next
     /// frame.
@@ -149,7 +149,8 @@ impl Os<'_> {
     /// Between slices: if the clock has moved on, the interrupt is
     /// asserted, to be taken when the guest's mask allows.
     pub(crate) fn tick(&mut self) {
-        if self.now() > self.world.clock.taken {
+        let now = self.now();
+        if now > self.world.clock.taken || self.sound_due().is_some_and(|due| due <= now) {
             self.world.processor.set_irq(true);
         }
     }
@@ -159,7 +160,10 @@ impl Os<'_> {
     /// has fallen due since another context took this centisecond's.
     pub(crate) fn tick_entering(&mut self) {
         let now = self.now();
-        if now > self.world.clock.taken || self.own_deadline().is_some_and(|due| due <= now) {
+        if now > self.world.clock.taken
+            || self.own_deadline().is_some_and(|due| due <= now)
+            || self.sound_due().is_some_and(|due| due <= now)
+        {
             self.world.processor.set_irq(true);
         }
     }
@@ -175,8 +179,9 @@ impl Os<'_> {
             .map(|(&(due, _), _)| due);
         let interval = self.world.clock.interval_due;
         let zone = self.world.clock.zone_due;
+        let sound = self.sound_due();
         Deadlines {
-            session: soonest([ticker, interval, zone]),
+            session: soonest([ticker, interval, zone, sound]),
             own: self.own_deadline(),
         }
     }
@@ -209,7 +214,8 @@ impl Os<'_> {
 
     /// The work on an interrupt: the keyboard's input, then the clock's —
     /// `MetroGnome`, the interval timer's event, `TickerV` once for each
-    /// centisecond since the last, the timed calls and `UnthreadV`.
+    /// centisecond since the last, the timed calls — then the sound device's
+    /// buffers due, and `UnthreadV`.
     fn interrupt_work(&mut self) -> Result<(), Unwind> {
         self.take_input()?;
         let now = self.now();
@@ -250,6 +256,7 @@ impl Os<'_> {
             (vdu.frames)(self)?;
         }
         self.run_tickers(now)?;
+        self.sound_interrupt(now)?;
         let mut regs = Regs::default();
         self.call_vector(vectors::UNTHREAD, &mut regs, Entry::Irq)
     }

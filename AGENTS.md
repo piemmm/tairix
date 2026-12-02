@@ -702,7 +702,7 @@ tairix/
 │   ├── land/            # Land generator: relief, courses, channels, snow, crops, levels.
 │   ├── linkclient/      # Supplier-link clients: DMA channels, clocks.
 │   ├── log/             # Structured logging.
-│   ├── machines/        # The emulators' machine library: records, states, library window.
+│   ├── machines/        # The emulators' machine library: records, states, library window, debugger frame.
 │   ├── memguard/        # Guard-region poison: the shared sentinel + canary window.
 │   ├── mix/             # Integer finalisers: SplitMix64, lowbias32, stream keys.
 │   ├── multiboot2/      # Shared Multiboot2 information-structure wire layout.
@@ -830,6 +830,7 @@ tairix/
 │   │           ├── draw/   #   Draw and DrawFile: paths filled and stroked, Draw files.
 │   │           ├── font/   #   The Font Manager and the ROM fonts: faces, guest fonts, text.
 │   │           ├── clib/   #   SharedCLibrary: the library kernel and the C library.
+│   │           ├── sound/  #   The sound system: SoundDMA, the channels, the scheduler, the voices.
 │   │           ├── session/ #  The session's protocol between the front end and its worker.
 │   │           └── app/    #   TAIRiXBridge.app: the front end, and a session's worker role.
 │   └── games/           # Games. A leaf subtree: its crates compose each other

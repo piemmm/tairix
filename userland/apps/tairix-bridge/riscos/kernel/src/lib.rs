@@ -24,6 +24,7 @@
 extern crate alloc;
 
 mod amb;
+pub mod audio;
 pub mod buffers;
 pub mod byte;
 mod callaswi;
@@ -37,6 +38,7 @@ mod convert;
 pub mod desktop;
 pub use convert::Decimal;
 pub mod corpus;
+pub mod debugger;
 mod dictionary;
 mod dynamic;
 mod env;
@@ -66,6 +68,7 @@ pub mod mouse;
 pub mod msgtrans;
 pub mod os;
 pub mod output;
+pub mod probe;
 pub mod ramdisc;
 pub mod relay;
 pub mod release;

@@ -209,7 +209,7 @@ fn a_register_shifted_operand_shifts_by_the_bottom_byte() {
         0x8000,
         &[
             (0xE3A0_0001, "MOV     R0,#1"),
-            (0xE3A0_1F42, "MOV     R1,#&108"),
+            (0xE3A0_1F42, "MOV     R1,#&0108"),
             (0xE1B0_2110, "MOVS    R2,R0,LSL R1"),
             (0xE3A0_1020, "MOV     R1,#&20"),
             (0xE1B0_3110, "MOVS    R3,R0,LSL R1"),
@@ -249,7 +249,7 @@ fn the_26_bit_r15_carries_the_psr_where_the_architecture_shows_it() {
         &[
             (0xE1A0_000F, "MOV     R0,PC"),
             (0xE08F_1000, "ADD     R1,PC,R0"),
-            (0xE58F_F000, "STR     PC,[PC]"),
+            (0xE58F_F000, "STR     PC,&00008010"),
             (0xEB00_0000, "BL      &00008014"),
         ],
     );
@@ -306,7 +306,7 @@ fn teqp_and_movs_pc_write_the_26_bit_psr() {
 #[test]
 fn ldm_with_the_s_bit_and_r15_restores_the_26_bit_psr() {
     let mut ram = Ram::new();
-    ram.program(&BIT26, 0x8000, &[(0xE8FD_8000, "LDMFD   R13!,{PC}^")]);
+    ram.program(&BIT26, 0x8000, &[(0xE8FD_8000, "LDMIA   R13!,{PC}^")]);
     ram.put(0x4000, 0x0000_A000 | psr::Z);
     let mut cpu = processor(&BIT26, Mode::Supervisor26, 0x8000);
     cpu.set_reg(r(13), 0x4000);
@@ -416,7 +416,7 @@ fn the_s_bit_transfers_the_user_bank_from_fiq_mode() {
 #[test]
 fn an_exception_return_by_ldm_restores_the_cpsr() {
     let mut ram = Ram::new();
-    ram.program(&BIT32, 0x8000, &[(0xE8FD_8001, "LDMFD   R13!,{R0,PC}^")]);
+    ram.program(&BIT32, 0x8000, &[(0xE8FD_8001, "LDMIA   R13!,{R0,PC}^")]);
     ram.put(0x4000, 7);
     ram.put(0x4004, 0xA000);
     let mut cpu = processor(&BIT32, Mode::User, 0x8000);
@@ -441,7 +441,7 @@ fn branches_and_loads_to_the_pc_interwork_as_the_architecture_version_does() {
         0x8000,
         &[
             (0xE12F_FF10, "BX      R0"),
-            (0xE591_F000, "LDR     PC,[R1]"),
+            (0xE591_F000, "LDR     PC,[R1,#0]"),
             (0xE1A0_F002, "MOV     PC,R2"),
         ],
     );
@@ -468,7 +468,7 @@ fn branches_and_loads_to_the_pc_interwork_as_the_architecture_version_does() {
 #[test]
 fn armv4_loads_to_the_pc_do_not_interwork() {
     let mut ram = Ram::new();
-    ram.program(&BIT26, 0x8000, &[(0xE591_F000, "LDR     PC,[R1]")]);
+    ram.program(&BIT26, 0x8000, &[(0xE591_F000, "LDR     PC,[R1,#0]")]);
     ram.put(0x4000, 0x9003);
     let mut cpu = processor(&BIT26, Mode::User, 0x8000);
     cpu.set_reg(r(1), 0x4000);
@@ -538,10 +538,10 @@ fn halfwords_signed_bytes_and_doublewords_transfer() {
         0x8000,
         &[
             (0xE1D0_20B2, "LDRH    R2,[R0,#2]"),
-            (0xE1D0_30D0, "LDRSB   R3,[R0]"),
+            (0xE1D0_30D0, "LDRSB   R3,[R0,#0]"),
             (0xE1D0_40F2, "LDRSH   R4,[R0,#2]"),
-            (0xE1C0_20F8, "STRD    R2,R3,[R0,#8]"),
-            (0xE1E0_60D8, "LDRD    R6,R7,[R0,#8]!"),
+            (0xE1C0_20F8, "STRD    R2,[R0,#8]"),
+            (0xE1E0_60D8, "LDRD    R6,[R0,#8]!"),
         ],
     );
     let mut cpu = processor(&BIT32, Mode::User, 0x8000);
@@ -794,8 +794,8 @@ fn the_system_coprocessor_answers_privileged_code_and_names_what_it_refuses() {
         &BIT32,
         0x8000,
         &[
-            (0xEE10_0F10, "MRC     CP15,0,R0,C0,C0,0"),
-            (0xEE02_0F10, "MCR     CP15,0,R0,C2,C0,0"),
+            (0xEE10_0F10, "MRC     CP15,0,R0,C0,C0"),
+            (0xEE02_0F10, "MCR     CP15,0,R0,C2,C0"),
         ],
     );
     let mut cpu = processor(&BIT32, Mode::Supervisor, 0x8000);
@@ -1047,9 +1047,9 @@ fn thumb_interworks_with_arm_as_armv7_defines_it() {
     ram.thumb(
         0xA000,
         &[
-            (&[0xBD00], "LDMFD   R13!,{PC}"),
+            (&[0xBD00], "LDMIA   R13!,{PC}"),
             (&[0x4687], "MOV     PC,R0"),
-            (&[0xF8D1, 0xF000], "LDR     PC,[R1]"),
+            (&[0xF8D1, 0xF000], "LDR     PC,[R1,#0]"),
         ],
     );
     ram.put(0x4000, 0x0000_A101);
@@ -1081,8 +1081,8 @@ fn literal_addressing_reads_the_pc_word_aligned() {
     ram.thumb(
         0x8002,
         &[
-            (&[0x4801], "LDR     R0,[PC,#4]"),
-            (&[0xA001], "ADD     R0,PC,#4"),
+            (&[0x4801], "LDR     R0,&00008008"),
+            (&[0xA001], "ADR     R0,&0000800C"),
         ],
     );
     ram.put(0x8008, 0x1234_5678);
@@ -1112,7 +1112,7 @@ fn exceptions_from_thumb_return_to_it() {
     assert_eq!(cpu.mode(), Mode::User);
     assert_eq!(cpu.reg(r(1)), 1, "back in Thumb past the UDF");
 
-    ram.thumb(0x9100, &[(&[0xBE00], "BKPT    #0")]);
+    ram.thumb(0x9100, &[(&[0xBE00], "BKPT    &00")]);
     let mut cpu = thumb(Mode::User, 0x9100);
     run(&mut cpu, &mut ram, 1);
     assert_eq!(cpu.mode(), Mode::Abort);
@@ -1127,7 +1127,7 @@ fn a_swi_in_a_block_leaves_the_block_advanced_for_its_handler() {
         &[
             (&[0x4280], "CMP     R0,R0"),
             (&[0xBF04], "ITT     EQ"),
-            (&[0xDF01], "SWIEQ   &000001"),
+            (&[0xDF01], "SWIEQ   &01"),
             (&[0x2101], "MOVEQ   R1,#1"),
         ],
     );
@@ -1173,7 +1173,7 @@ fn the_unconditional_space_executes_on_the_32_bit_profile() {
         &BIT32,
         0x8000,
         &[
-            (0xF10C_0080, "CPSID   I"),
+            (0xF10C_0080, "CPSID   i"),
             (0xF101_0200, "SETEND  BE"),
             (0xF101_0000, "SETEND  LE"),
             (0xFA00_0000, "BLX     &00008014"),
@@ -1232,7 +1232,7 @@ fn an_exception_return_restores_an_it_state_only_into_thumb_state() {
         &BIT32,
         0x8000,
         &[
-            (0xE16F_F000, "MSR     SPSR_fsxc,R0"),
+            (0xE16F_F000, "MSR     SPSR_cxsf,R0"),
             (0xE1B0_F00E, "MOVS    PC,R14"),
         ],
     );
@@ -1324,7 +1324,7 @@ fn lfm_and_sfm_move_the_internal_format_wrapping_past_f7() {
         0x8000,
         &[
             (0xEDC0_E200, "SFM     F6,3,[R0,#0]"),
-            (0xEDD0_7203, "LFM     F7,2,[R0,#&C]"),
+            (0xEDD0_7203, "LFM     F7,2,[R0,#12]"),
         ],
     );
     let mut cpu = processor(&BIT32, Mode::User, 0x8000);
@@ -1350,7 +1350,7 @@ fn a_trapped_store_writes_nothing_and_a_trapped_packed_load_writes_its_base_back
         &[
             (0xEDA1_0101, "STFS    F0,[R1,#4]!"),
             (0xEDC1_A100, "STFP    F2,[R1,#0]"),
-            (0xECF1_9103, "LDFP    F1,[R1],#&C"),
+            (0xECF1_9103, "LDFP    F1,[R1],#12"),
         ],
     );
     let mut cpu = processor(&BIT32, Mode::User, 0x8000);
@@ -1384,7 +1384,7 @@ fn a_comparison_sets_the_flags_or_writes_them_to_its_register() {
         0x8000,
         &[
             (0xEE90_F111, "CMF     F0,F1"),
-            (0xEE90_3111, "MRC     CP1,4,R3,C0,C1,0"),
+            (0xEE90_3111, "MRC     CP1,4,R3,C0,C1"),
             (0xEE90_F112, "CMF     F0,F2"),
             (0xEE90_F112, "CMF     F0,F2"),
         ],
@@ -1591,7 +1591,7 @@ fn an_exception_return_is_an_event_as_sev_and_a_signal_are() {
         &BIT32,
         0x8000,
         &[
-            (0xE16F_F000, "MSR     SPSR_fsxc,R0"),
+            (0xE16F_F000, "MSR     SPSR_cxsf,R0"),
             (0xE1B0_F00E, "MOVS    PC,R14"),
         ],
     );
@@ -1740,7 +1740,7 @@ fn a_mode_the_32_bit_profile_lacks_is_refused_by_msr_and_by_an_exception_return(
         &BIT32,
         0x8100,
         &[
-            (0xE16F_F000, "MSR     SPSR_fsxc,R0"),
+            (0xE16F_F000, "MSR     SPSR_cxsf,R0"),
             (0xE1B0_F00E, "MOVS    PC,R14"),
         ],
     );
@@ -1772,8 +1772,8 @@ fn srs_saves_a_return_state_that_rfe_returns_to() {
         &BIT32,
         0x8000,
         &[
-            (0xE16F_F000, "MSR     SPSR_fsxc,R0"),
-            (0xF96D_0513, "SRSDB   SP!,#&13"),
+            (0xE16F_F000, "MSR     SPSR_cxsf,R0"),
+            (0xF96D_0513, "SRSDB   R13!,#19"),
             (0xF8BD_0A00, "RFEIA   R13!"),
         ],
     );
@@ -1790,7 +1790,7 @@ fn srs_saves_a_return_state_that_rfe_returns_to() {
     assert_eq!(cpu.cpsr() & psr::C, psr::C);
     assert_eq!(cpu.state().banked[1][0], 0x6000, "SVC's stack popped");
     let mut user = Ram::new();
-    user.program(&BIT32, 0x8000, &[(0xE16F_F000, "MSR     SPSR_fsxc,R0")]);
+    user.program(&BIT32, 0x8000, &[(0xE16F_F000, "MSR     SPSR_cxsf,R0")]);
     let mut cpu = processor(&BIT32, Mode::User, 0x8000);
     run(&mut cpu, &mut user, 1);
     assert_eq!(cpu.mode(), Mode::Undefined, "User mode has no SPSR");

@@ -72,9 +72,10 @@ From the tables:
   to one the architecture leaves UNPREDICTABLE where it stands;
 - `Instruction::text(set, address)` spells it as BBC BASIC's assembler and the
   Debugger do: the condition before an older mnemonic's suffix (`LDREQB`,
-  `ADDEQS`), stack mnemonics on R13 (`STMFD R13!,{R0-R3,R14}`), `&` for hex,
-  and UAL's for the floating-point and SIMD forms, the condition before the
-  data type (`VADDEQ.F32 S0,S1,S2`, `VLD1.8 {D0-D3},[R0:128]!`);
+  `ADDEQS`), a block transfer by its IA, IB, DA or DB form
+  (`STMDB R13!,{R0-R3,R14}`), `&` for hex, and UAL's for the floating-point
+  and SIMD forms, the condition before the data type
+  (`VADDEQ.F32 S0,S1,S2`, `VLD1.8 {D0,D1,D2,D3},[R0@128]!`);
 - `a32::unpredictable(&instruction, isa)` says whether the architecture leaves
   an A32 encoding's effect UNPREDICTABLE, and `t32::Decoded::unpredictable`
   the same of a T32 one where it stands in an `IT` block;
@@ -139,6 +140,8 @@ and writes naturally aligned units with a given privilege and may refuse any
 of them. A step takes a pending interrupt, fetches, and executes: an A32 word,
 or in Thumb state one or two halfwords, the second fetched from the next word
 when the first ends one. A run stops for:
+
+- the debug unit, before an instruction begins (see the session's debugger);
 
 - the budget;
 - a `SWI`, which the session performs or enters through `Cpu::enter`;
@@ -273,9 +276,10 @@ operations; the processor runs FPA instructions through it.
   the condition `1111` where it marks the unconditional instructions, or
   Thumb state. What
   FPEmulator claims it executes, never UNPREDICTABLE; the bits it ignores
-  decode alike. A comparison to a register other than R15 and an unindexed
-  transfer have no FPA spelling, and are shown as the generic coprocessor
-  instruction, as the Debugger shows them.
+  decode alike. A comparison to a register other than R15 or naming a
+  precision other than single, and an unindexed transfer, have no FPA
+  spelling. Each is shown as the generic coprocessor instruction its word
+  is, or as undefined where its word is none, as the Debugger shows them.
 
 Where FPEmulator's answer is whatever its internal paths make of an input
 the FPA's data sheet leaves undefined, the FPA takes the input at its value:
@@ -1230,6 +1234,13 @@ lines, holding the same and that the interpreter runs the next line.
 blocks through every call, the Territory Manager hostile strings, times and
 formats, and the key handler random key sequences in every layout and
 alphabet, holding the same and that nothing is written past a call's room.
+`fuzz_debugger` makes the session's debugger's requests at random — attaches,
+breakpoints of every kind valid or not, breaks, looks of any size, every way
+of going on — between calls of a guest routine and at its stops, with the
+Debugger module's breakpoints set and cleared among them, holding the same,
+that each request is refused exactly where a model of the probe says it must
+be, that each stop is for a breakpoint or watch held, and that each answer
+keeps within its look.
 
 ## Filing
 
@@ -2837,6 +2848,234 @@ Known differences from RISC OS 5.30, each deliberate:
 - `qsort` given a comparison that orders inconsistently sorts no further a
   range its scan ran out of, where RISC OS 5.30's sorts on past the array.
 
+## The sound system
+
+The `userland/apps/tairix-bridge/riscos/sound` crate is RISC OS 5.30's sound
+system: SoundDMA 1.72, SoundChannels 1.43, SoundScheduler 1.34 and SharedSound
+1.20, and the voices of WaveSynth 1.25, StringLib 1.20 and Percussion 1.19,
+over guest memory. Its tables, control blocks and handlers' registers are laid
+as RISC OS lays them, and what they answer is held to recordings of RISC OS
+5.30: the corpus's `sound` scenarios, and the probes its unit tests restate.
+
+- **SoundDMA.** One, two, four or eight 8-bit channels; 32 to 1,024 samples a
+  buffer, at most 4,096 bytes of them, a multiple of four; the 21 rates, a
+  period taking the nearest in period space, the shorter of two as near.
+  Each buffer is filled by the scheduler, then the channel handler, its
+  logarithms converted to 16-bit linear — each channel set in the stereo
+  image by sixths and scaled by the gain's eight steps, exactly as recorded —
+  then handed to the linear handler, before oversampling and mono, which
+  `Sound_Mode` sets; the configured sound system, the speaker, `Sound_Enable`,
+  `Sound_ReadSysInfo` and `Sound_SampleRate` answer as RISC OS 5.30 on IOMD
+  does. The result is carried from its rate to the speaker's through the one
+  resampler.
+- **SoundChannels.** The linear-to-log and log-scale tables at every volume,
+  each channel's control block, the amplitudes, gates and smooth changes
+  `Sound_Control` reads, pitches through `Sound_Pitch` under the tuning — set
+  for each rate while tuning is automatic — and durations through the
+  multiplier that keeps them to five centiseconds a unit. The channel handler
+  calls a voice's gate off, gate on, update or fill as the flags ask, a gate
+  off and the gate on after it in consecutive buffers, and flushes a channel
+  whose voice has finished. Voices are installed, removed, attached and named
+  in 32 slots, and `*Voices` lists them.
+- **SoundScheduler.** The queue holds 444 units: an event takes one and each
+  time events share two more; `Sound_QFree` counts 111 less the events queued.
+  A time of −1 joins the last event's time, −2 the end of the queue; with the
+  beat counter on, a period — `*QSound`'s too — counts from the last bar's
+  start. A packed sound, a SWI (its X bit forced, R2 to R7 nought, its
+  condition ignored) or a routine in IRQ mode is dispatched as it falls due.
+  Each buffer advances the beat by the tempo times the buffer's length in
+  centiseconds under automatic tuning, at most 15 beats a buffer, and by the
+  tempo through a 16-bit accumulator under manual tuning; a bar is held in
+  sixteen bits.
+- **SharedSound** is SoundDMA's linear handler. Its 32 handler numbers go
+  lowest free first, the same code and parameter installed twice answering
+  the one number. Immediate handlers are called each buffer in IRQ mode, each
+  given the flags the one before returned and its own volume's; callback and
+  process handlers on a callback, into a buffer of their own the next buffer
+  takes in. The silence and data fill routines a handler is handed overwrite
+  or mix, scale by a volume's halves and mute as recorded; a step other than
+  unity is carried through the one resampler, the source taken and the
+  fraction left exactly as RISC OS's stepping takes and leaves them. The
+  driver SWIs know the linear driver alone.
+- **The voices.** WaveSynth's beep is its recorded 256-entry logarithmic sine
+  under its envelope: an attack, a decay to &70, a sustain and a release, each
+  moving the same amount a centisecond at a scale of its own, the decay's a
+  sixteenth of the attack's, the sustain's a sixteenth of the decay's and the
+  release's the attack's.
+  StringLib's four strings are delay lines a period long, plucked with noise
+  as bright as the string; Percussion's four drums are noise struck at the
+  recorded level and falling at the recorded rate. A SoundChannels started
+  again has lost every voice until each voice module is started again, as
+  RISC OS 5.30's has.
+
+Known differences from RISC OS 5.30, each deliberate:
+
+- how WaveSynth's level moves within a buffer is our own, so its samples
+  differ from RISC OS's though its table, its envelope's stages and their
+  rates are RISC OS's;
+- StringLib's and Percussion's noise is our own: RISC OS draws theirs from a
+  generator that runs on between notes, so no note of theirs can be
+  reproduced, and ours keep only their pitch, envelope and duration;
+- a SharedSound handler at a rate of its own is carried to the driver's
+  through a band-limited filter rather than by repeating and skipping frames,
+  which delays its first frames by the filter's reach;
+- a driver installed by a table, which RISC OS takes as a sound driver of its
+  own, is refused: the emulator has only SoundDMA to drive.
+
+## The debugger
+
+There are two: the guest's own, Debugger 2.08, which a RISC OS user types
+at, and the session's, a window of the front end that sees the session from
+outside it as an in-circuit emulator would.
+
+### The disassembler
+
+`Debugger_Disassemble` writes an A32 word's text at an address and
+`Debugger_DisassembleThumb` a Thumb halfword's, each answering R1 the text in
+the module's buffer and R2 its length. The text is `arm`'s instruction text
+spelt as Debugger 2.08 spells it: block transfers by their IA/IB/DA/DB forms,
+a PC-relative transfer and `ADR` by the address they reach, a SWI by its name
+(`OS_SWINumberToString`, a SWI no module names as a number), immediates in
+its widths, and Thumb as ARMv5T's, a halfword at a time. Remarks follow at
+column 27: the architecture or extension an instruction needs, the CP15
+register it names, a warning about its operands, or the character or number
+an immediate is. Their words, and the words for an undefined or unpredictable
+encoding, are the module's own (`Resources.Debugger.Messages`).
+
+`kernel/tests/riscos5/disassembly.txt` holds 9,144 words — every word BASIC's
+assembler corpus laid down, six of every A32 row's, eight Thumb halfwords of
+each top byte and the address space's edges — and `disassembled.txt` what
+Debugger 2.08 wrote for each, recorded by the reference harness with every
+remark recorded by its kind, never its text. `kernel/tests/disassembly.rs`
+holds the module to it. Where Debugger 2.08 is wrong, the emulator is right
+instead, each case pinned in the test with its reason: a narrowing shift's
+registers (`VSHRN`), a doubleword transfer with P clear and W set (undefined),
+a fused multiply of quadwords naming an odd doubleword (undefined), and a
+fixed-point conversion with more fraction bits than its size (no VFP
+instruction).
+
+### The commands
+
+- `*Memory [P] [B|H|D] <address> [[+|-] <length> [+ <length>]]` shows memory
+  in bytes, halfwords, words or doublewords: 256 bytes, to an end, a length on
+  or back, or a length from an offset past the address. Each row is 16 bytes,
+  the heading giving each unit's byte offsets highest first, then the bytes as
+  characters, a control character as a dot. `P` takes the address as
+  physical.
+- `*MemoryA [P] [B|H|D] <address> [<value>]` changes a unit and says what it
+  was; without a value it shows each unit in turn, a new value typed changing
+  it, an empty line leaving it, `-` going back and `.` ending.
+- `*MemoryI [P] [T] <address> [range]` lists 24 instructions, ARM or Thumb,
+  as `address : characters : encoding : text`, a breakpoint marked by `*` in
+  place of the last colon.
+- `*InitStore [<word>]` fills application memory, with `&E7FFFFFF`, an
+  undefined instruction, where it is given nothing.
+- `*Where [<address>]` names what an address lies in — a module and the
+  offset into it, the kernel, application memory, a dynamic area, system
+  workspace — or where the last exception stopped.
+- `*ShowRegs` shows the register dump an exception left, its mode and flags;
+  `*ShowFPRegs` FPEmulator's: each register's fields and value, the FPSR, the
+  system, the traps enabled, the control bits and the exceptions raised.
+- `*BreakSet`, `*BreakClr` and `*BreakList` keep up to 16 breakpoints;
+  `*BreakClr` with no address asks before clearing them all. A breakpoint
+  reached dumps the registers, shows them, and stops the program at the
+  `Debug*` prompt, where the commands are typed without their star:
+  `*Continue` goes on from the breakpoint, and Escape raises its error in the
+  program. `*Debug` gives the prompt at the command line.
+
+A bad number in `*BreakSet` is "Bad number" (`&16B`), any other parameter a
+command cannot read its syntax error (`&DC`); a breakpoint cleared that is
+not set is `&800`, a seventeenth `&803`, as Debugger 2.08 numbers them.
+
+Known differences from Debugger 2.08, each deliberate:
+
+- a breakpoint is held by the processor's debug unit rather than planted as
+  a branch, so memory always holds the program's own word, `*Continue` runs
+  the instruction where it is, and nothing asks whether to run it out of
+  line or finds a breakpoint gone bad;
+- a breakpoint in application space stops only the task that set it, which
+  planting gave by having only that task's memory changed;
+- a display in halfwords, words or doublewords starts at its unit's
+  boundary, and doublewords are shown as they are, which Debugger 2.08's are
+  not;
+- a breakpoint at an odd address is taken at the halfword's;
+- `*MemoryA`'s prompt, and how `*ShowFPRegs` writes a value, are our own.
+
+### The session's debugger
+
+*Debugger* in a screen window's menu opens a window on its session; closing
+it takes the probe off and the session goes on from any stop.
+
+- **The probe** is held by the kernel while the window is open and never
+  otherwise. It holds up to 32 breakpoints: code at an address in whichever
+  context reaches it, memory written or accessed over a range, a SWI by
+  number with or without its X bit, and a service by number. A SWI stops as
+  it is about to be performed, the PC past it: one called through
+  `OS_CallASWI` or `OS_CallASWIR12` as the SWI it names, the shared C
+  library's own as made where its caller called it, and one a claimant of
+  the SWI vector passes on once. Code breakpoints and stepping are the
+  processor's debug unit's, which stops a run before an instruction
+  begins. A watch withholds the TLB rights an
+  access it could see needs from its pages, so only accesses to those pages
+  take the MMU's slow path, which tells the watches; the kernel's accesses
+  for the program are told to them too, but not its copying of a context's
+  own bytes as it switches contexts. A watch stops at the instruction
+  boundary after the access, in the context that made it. The unit goes with
+  the processor between its 26-bit and 32-bit programmer's models, so what
+  is set stops either.
+- **Stops wait in place.** A stop — at a boundary, or inside a SWI's or a
+  service's dispatch — holds the session there, answering the window's looks
+  until it is sent on. *Step* runs one instruction, into a call; *Step Over*
+  runs a `BL`, `BLX` or SWI to the instruction after it, in the same mode
+  with R13 at or above where it stood; *Step Out* stops after the first
+  return — `MOV PC,R14`, `BX R14`, a load of the PC from a stack R13
+  addresses, or an APCS frame's `LDMDB R11,{R11,R13,PC}`, which restores R13
+  with the PC — with R13 at or above the frame. A step is the context's it
+  was asked in: set aside with it while other contexts run, it ends there.
+  It goes on through a breakpoint passed on the way; sending the session on
+  afresh, or the window opening or closing, ends it.
+- **Interrupts wait out a judged boundary.** An interrupt due at a boundary
+  where the unit has something to judge — a breakpoint being gone on from, a
+  step, a stop asked, a return or a watched access — is taken at the next, so
+  a stop never lands on an interrupt's entry and a breakpoint gone on from is
+  not met again when the interrupt returns.
+- **The two debuggers meet** where a stop of the session's falls on one of
+  the Debugger module's breakpoints: sent on with *Continue*, the program
+  then stops at the module's prompt, as it would with no window open.
+- **The trace** keeps the last 256 SWIs and services each context made, with
+  the caller's address and R0 to R3.
+- **A look** is answered from the session as it stands, reading memory
+  without telling the watches and naming SWIs without running guest code:
+  up to 16 lines before the code address and 48 from it, Thumb-2's 32-bit
+  encodings in the disassembler's spelling, Thumb's lines before found by the
+  earliest start that decodes on to the code address; up to 2048 bytes of
+  memory, 64 stack words, the stopped context's trace, and the FPA's and
+  VFP's registers. The lines decode as the stopped context's processor does,
+  where Debugger 2.08 reads every word as ARMv5 and later cores do: a 26-bit
+  context's condition `1111` is never (`MOVNV`), an instruction its profile
+  lacks is undefined, and the Cryptographic Extension's instructions, which
+  Debugger 2.08 never lists, are listed with their own remark.
+- **The protocol.** The requests travel as `Command::Debug`, a few bytes each
+  in order with the credited input; the reports as `Event::Debug`, a look's
+  lists encoded and every field bounded as it is decoded. The worker keeps at
+  most `DEBUG_MOST` (64) requests unapplied and tells how many it has taken
+  as it takes them, so the front end never sends past that room. The front
+  end mirrors the probe's set so it never sends what the probe would refuse —
+  a break while one is out or the session stopped, a go while it runs —
+  believes a stop only while attached and running, an answer only to the
+  look out and no larger, every line printable, and drops what was said of a
+  probe taken off until each detach sent is told, however many overlap.
+- **The window** is the machine library's debugger frame and window
+  (`lib/machines`), as PCEmulator's are: the controls, the status, the
+  listing with its current line and breakpoint marks, memory labelled with
+  where it was read, the registers — the core's, then the FPA's or VFP's
+  status and registers — with what changed marked, the stack, the
+  breakpoints, scrolled with the wheel, and the trace. *Add Breakpoint…* is
+  the library's dialog, over the kinds above; addresses are typed in hex,
+  `&` allowed, or once the session has stopped as register names. What the
+  window refuses, and what the front end would not send, is undone and said
+  in the status line until the next key or press.
+
 ## Support modules
 
 ### FPEmulator
@@ -3108,9 +3347,11 @@ ends the session.
   back; a relay's reply, or its failure; the boot, once; a launch, a new
   context running a command line of at most 1,023 characters, none a control
   character, which waits while the session is held; a quit, which ends a
-  context; a context paused or let go on; and the pressure band and the
-  desktop font as they change. No more than `WAITING_MOST` (64) launches and
-  quits are ever unanswered.
+  context; a context paused or let go on; the pressure band and the desktop
+  font as they change; and the speaker as it stands, or none — its rate, the
+  frames it keeps queued, the frames queued now and every frame it has taken
+  — the latest standing all that counts. No more than `WAITING_MOST` (64)
+  launches and quits are ever unanswered.
 - **Events**, from the worker: the input a context has taken in; a launch's
   context, told before its command line runs, or the error that refused a
   launch that made none; a context's screen — its size, eigen factors,
@@ -3123,9 +3364,20 @@ ends the session.
   relay to carry to the files or the font service, of at most a mebibyte,
   naming the context it is for and whether that context is parked on it; the
   boot's failures, at most `BOOT_FAILURES_MOST`, and how many more there were;
-  and a context's end — its exit code, its error and text, a fault, a reset,
+  a context's end — its exit code, its error and text, a fault, a reset,
   an unmodelled instruction, or the front end's quit — told once its end has
-  run, so that nothing of the context follows it.
+  run, so that nothing of the context follows it; and sound for the speaker,
+  whole signed 16-bit stereo frames at its rate, at most 64 KiB an event, and
+  its falling silent. The front end believes sound only once it has told the
+  worker of a speaker.
+- **The speaker's pace.** The worker counts every frame it sends; from a
+  standing it reckons the frames the speaker still wants as its latency less
+  what it holds and what is on its way to it, so a standing that crosses sound
+  in flight neither starves nor overfills it. While the speaker wants frames
+  the next buffer falls due at once; while it wants none, no buffer falls due
+  until a standing says otherwise, so the stream's clock paces the guest's
+  sound handlers. A session with no speaker fills its buffers by the guest's
+  clock and sends nothing.
 - **Relays unanswered.** A relay the worker waits for in place is the only
   one of its kind unanswered: the worker does nothing else until its answer
   comes. A context is parked on one at most; while it is, any other it makes
@@ -3324,6 +3576,16 @@ font; the settings writer commits the settings.
   desktop's text as its desktop font, its size in sixteenths of a point
   through its family's line box. A later desktop font and pressure band follow
   to every session.
+- **Sound.** Each running session has a speaker of its own: a 16-bit stereo
+  `audio-v1` stream the file worker opens and closes, so the window loop
+  never waits on the audio service, at whatever rate the service grants, its
+  notices watched on the window loop. The worker's sound is played into it as
+  it comes, what its ring has no room for waiting in a backlog of half a
+  second played first; each notice offers that backlog again and tells the
+  worker how the speaker stands. While the worker's sound is silent and the
+  worker was last told the stream holds nothing, its notices go unwatched, so
+  an idle session wakes neither process. A session the service gives no
+  stream, or whose stream fails, plays silently and says so in its window.
 
 ## The reference harness
 

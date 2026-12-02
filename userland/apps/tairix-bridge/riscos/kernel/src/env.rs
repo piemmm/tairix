@@ -1035,7 +1035,12 @@ impl Os<'_> {
 
     /// `registers`, `pc` and `psr` written to the exception register dump,
     /// the kernel's own where the one set cannot take them: the words.
-    fn dump_exception_registers(&mut self, registers: &[u32; 15], pc: u32, psr: u32) -> [u32; 17] {
+    pub(crate) fn dump_exception_registers(
+        &mut self,
+        registers: &[u32; 15],
+        pc: u32,
+        psr: u32,
+    ) -> [u32; 17] {
         let slot = self.world.env.slot(EXCEPTION_DUMP);
         let (words, len) = dump_words(registers, pc, psr, slot.bits);
         let size = 4 * len as u64;

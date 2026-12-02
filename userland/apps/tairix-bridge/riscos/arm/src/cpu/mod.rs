@@ -10,6 +10,7 @@
 
 mod alu;
 mod context;
+pub mod debug;
 mod execute;
 mod fpa;
 mod memo;
@@ -17,6 +18,7 @@ mod memory;
 mod simdfp;
 
 pub use context::Context;
+use debug::{DebugUnit, Halt};
 
 use crate::bus::{Abort, Bus};
 use crate::cond::Condition;
@@ -105,6 +107,10 @@ pub enum Unmodelled {
 pub enum Stop {
     /// The instruction budget is spent.
     Budget,
+    /// The debug unit stopped the run; the instruction at the PC has not
+    /// begun, and an interrupt due before it is taken unless the unit holds
+    /// it for the stop.
+    Halted(Halt),
     /// A `SWI` whose condition passed. The PC is past it; the session
     /// performs it, or enters the vector with [`Cpu::enter`].
     Swi {
@@ -206,6 +212,7 @@ pub struct Cpu {
     vfp: Vfp,
     memo: Memo<u32, 2>,
     thumb: Memo<Thumb, 1>,
+    debug: Option<DebugUnit>,
 }
 
 impl Cpu {
@@ -237,9 +244,37 @@ impl Cpu {
             vfp: Vfp::new(),
             memo: Memo::new(memo_pages, 0, Decoded::arm(0, profile)),
             thumb: Memo::new(memo_pages, thumb_zero, Decoded::thumb(thumb_zero, profile)),
+            debug: None,
         };
         cpu.reset();
         cpu
+    }
+
+    /// The debug unit, put on the processor with nothing set where none was.
+    pub fn attach_debug(&mut self) -> &mut DebugUnit {
+        self.debug.get_or_insert_with(DebugUnit::new)
+    }
+
+    /// Takes the debug unit off, if one is on.
+    pub fn detach_debug(&mut self) -> Option<DebugUnit> {
+        self.debug.take()
+    }
+
+    /// Puts `unit` on the processor in place of any: one handed across from
+    /// another programmer's model of the same processor.
+    pub fn put_debug(&mut self, unit: DebugUnit) {
+        self.debug = Some(unit);
+    }
+
+    /// The debug unit, if one is on.
+    pub const fn debug_mut(&mut self) -> Option<&mut DebugUnit> {
+        self.debug.as_mut()
+    }
+
+    /// The debug unit, if one is on.
+    #[must_use]
+    pub const fn debug(&self) -> Option<&DebugUnit> {
+        self.debug.as_ref()
     }
 
     /// Resets the processor: Supervisor mode, interrupts masked, at the
@@ -281,7 +316,12 @@ impl Cpu {
     }
 
     fn step<B: Bus>(&mut self, bus: &mut B) -> Step {
-        if self.lines & !self.cpsr & LINES != 0 {
+        let due = self.lines & !self.cpsr & LINES != 0;
+        if self.debug.is_some() {
+            if let Some(halt) = self.debug_boundary(bus, due) {
+                return Step::stopped(Stop::Halted(halt), false);
+            }
+        } else if due {
             self.interrupt();
         }
         if self.cpsr & psr::T != 0 {
@@ -301,8 +341,37 @@ impl Cpu {
         let decoded = self.memo.decoded(fetched.page, pc, fetched.word, |word| {
             Decoded::arm(word, profile)
         });
+        self.note_return(decoded);
         let flow = self.dispatch(bus, decoded, fetched.host);
         self.finish(flow)
+    }
+
+    /// A boundary under the debug unit: an interrupt that is `due` taken
+    /// unless the unit holds it, then whether the unit stops the run.
+    fn debug_boundary<B: Bus>(&mut self, bus: &mut B, due: bool) -> Option<Halt> {
+        let watched = bus.watched();
+        let held = self
+            .debug
+            .as_ref()
+            .is_some_and(|unit| unit.holds_interrupts(watched.is_some()));
+        if due && !held {
+            self.interrupt();
+        }
+        let (pc, bank, sp) = (self.pc, self.mode.bank(), self.r[13]);
+        self.debug.as_mut()?.begins(pc, bank, sp, watched)
+    }
+
+    /// Tells a debug unit stepping out whether `decoded`, about to be
+    /// executed, returns.
+    fn note_return(&mut self, decoded: Decoded) {
+        let wanted = self.debug.as_ref().is_some_and(DebugUnit::wants_returns);
+        if wanted {
+            let returns = matches!(decoded, Decoded::Execute(instruction)
+                if self.holds(instruction.cond) && debug::returns(&instruction));
+            if let Some(unit) = self.debug.as_mut() {
+                unit.retired(returns);
+            }
+        }
     }
 
     /// A step in Thumb state: one or two halfwords, under the condition the
@@ -334,6 +403,7 @@ impl Cpu {
             },
             |key| Decoded::thumb(key, profile),
         );
+        self.note_return(decoded);
         // A host page's UDF calls the host only from A32 code.
         let flow = self.dispatch(bus, decoded, false);
         if in_block && !self.it_written && !matches!(flow, Flow::Refuse(_)) {

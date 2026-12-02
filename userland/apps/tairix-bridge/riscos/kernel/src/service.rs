@@ -28,6 +28,8 @@ pub const FS_REDECLARE: u32 = 0x40;
 pub const LOOKUP_FILE_TYPE: u32 = 0x42;
 /// `Service_International`, by its reasons in [`international`].
 pub const INTERNATIONAL: u32 = 0x43;
+/// `Service_Sound`, by its reasons in [`sound`].
+pub const SOUND: u32 = 0x54;
 /// `Service_PreReset`.
 pub const PRE_RESET: u32 = 0x45;
 /// `Service_ModeChange`.
@@ -95,6 +97,39 @@ pub const HARDWARE: u32 = 0xD9;
 pub const RTC_SYNCHRONISED: u32 = 0xDD;
 /// `Service_TimeZoneChanged`.
 pub const TIME_ZONE_CHANGED: u32 = 0x8_1080;
+
+/// [`SOUND`]'s reasons, in R0.
+pub mod sound {
+    /// `SoundDMA` starting.
+    pub const DMA_STARTING: u32 = 0;
+    /// `SoundDMA` dying.
+    pub const DMA_DYING: u32 = 1;
+    /// `SoundChannels`, the channel handler, starting.
+    pub const CHANNELS_STARTING: u32 = 2;
+    /// `SoundChannels` dying.
+    pub const CHANNELS_DYING: u32 = 3;
+    /// `SoundScheduler` starting.
+    pub const SCHEDULER_STARTING: u32 = 4;
+    /// `SoundScheduler` dying.
+    pub const SCHEDULER_DYING: u32 = 5;
+    /// `SharedSound` starting.
+    pub const SHARED_STARTING: u32 = 6;
+    /// `SharedSound` dying.
+    pub const SHARED_DYING: u32 = 7;
+    /// The sample rate or the buffer's length changed: R2 the rate in
+    /// 1/1024 Hz, R3 the samples a buffer holds.
+    pub const CONFIG_CHANGING: u32 = 8;
+    /// Sound output starting, before its first buffer.
+    pub const ENABLED: u32 = 9;
+    /// Sound output stopped, after its last buffer.
+    pub const DISABLED: u32 = 10;
+    /// Automatic tuning turned on or off: R2 [`AUTO_OFF`] or [`AUTO_ON`].
+    pub const AUTO_TUNING: u32 = 11;
+    /// Automatic tuning off, as [`AUTO_TUNING`] and `Sound_Tuning` give it.
+    pub const AUTO_OFF: u32 = 1;
+    /// Automatic tuning on, as [`AUTO_TUNING`] and `Sound_Tuning` give it.
+    pub const AUTO_ON: u32 = 2;
+}
 
 /// [`INTERNATIONAL`]'s reasons, in R2.
 pub mod international {

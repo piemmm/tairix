@@ -43,7 +43,8 @@ tairix-riscos-vdu = { path = "../vdu", version = "=0.0.0" }
 tairix-riscos-draw = { path = "../draw", version = "=0.0.0" }
 tairix-riscos-basic = { path = "../basic", version = "=0.0.0" }
 tairix-riscos-clib = { path = "../clib", version = "=0.0.0" }
-tairix-tz = { path = "../../../../../lib/tz", version = "=0.0.0", features = ["keep"] }
+tairix-riscos-sound = { path = "../sound", version = "=0.0.0" }
+tairix-tz ={ path = "../../../../../lib/tz", version = "=0.0.0", features = ["keep"] }
 tairix-reclaim = { path = "../../../../../lib/reclaim", version = "=0.0.0" }
 tairix-hash = { path = "../../../../../lib/hash", version = "=0.0.0" }
 tairix-log = { path = "../../../../../lib/log", version = "=0.0.0" }
@@ -72,6 +73,8 @@ tairix-display = { path = "../../../../../lib/display", version = "=0.0.0" }
 [dev-dependencies]
 # A store of real zones a test's session is started in.
 tairix-tz = { path = "../../../../../lib/tz", version = "=0.0.0", features = ["keep", "test-support"] }
+# The debugger window's text is measured through the shared test transport.
+tairix-font = { path = "../../../../../lib/font", version = "=0.0.0", features = ["test-util"] }
 
 # The package is both the host-tested front end and the `Run` entry-point
 # binary of the on-disk `TAIRiXBridge.app` bundle: a freestanding pure-Rust
@@ -101,3 +104,5 @@ tairix-procinfo = { path = "../../../../../lib/procinfo", version = "=0.0.0", fe
 tairix-font = { path = "../../../../../lib/font", version = "=0.0.0" }
 # The sessions' HostFS servers, kept by session.
 tairix-collections = { path = "../../../../../lib/collections", version = "=0.0.0" }
+# Each session's speaker: its stream, and what its ring had no room for.
+tairix-audio = { path = "../../../../../lib/audio", version = "=0.0.0", features = ["rt"] }

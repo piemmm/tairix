@@ -287,8 +287,8 @@ fn twice(row: &Row) -> u32 {
     }
 }
 
-/// Instructions, as the Debugger spells them at `&8000`, each the only
-/// encoding of its width.
+/// Instructions as unified syntax writes them at `&8000`, the spelling a
+/// 32-bit one is listed in, each the only encoding of its width.
 const DISASSEMBLY: &[(&[u16], &str)] = &[
     (&[0x2001], "MOVS    R0,#1"),
     (&[0x1888], "ADDS    R0,R1,R2"),
@@ -303,51 +303,53 @@ const DISASSEMBLY: &[(&[u16], &str)] = &[
     (&[0x4285], "CMP     R5,R0"),
     (&[0x4770], "BX      R14"),
     (&[0x4788], "BLX     R1"),
-    (&[0x4A01], "LDR     R2,[PC,#4]"),
+    (&[0x4A01], "LDR     R2,&00008008"),
     (&[0x6848], "LDR     R0,[R1,#4]"),
     (&[0x5888], "LDR     R0,[R1,R2]"),
     (&[0x8848], "LDRH    R0,[R1,#2]"),
     (&[0x9001], "STR     R0,[R13,#4]"),
-    (&[0xA001], "ADD     R0,PC,#4"),
+    (&[0xA001], "ADR     R0,&00008008"),
     (&[0xA901], "ADD     R1,R13,#4"),
     (&[0xB082], "SUB     R13,R13,#8"),
-    (&[0xB500], "STMFD   R13!,{R14}"),
-    (&[0xBD00], "LDMFD   R13!,{PC}"),
+    (&[0xB500], "STMDB   R13!,{R14}"),
+    (&[0xBD00], "LDMIA   R13!,{PC}"),
     (&[0xC806], "LDMIA   R0!,{R1,R2}"),
     (&[0xC803], "LDMIA   R0,{R0,R1}"),
     (&[0xB110], "CBZ     R0,&00008008"),
     (&[0xB2C8], "UXTB    R0,R1"),
     (&[0xBA08], "REV     R0,R1"),
-    (&[0xB662], "CPSIE   I"),
+    (&[0xB662], "CPSIE   i"),
     (&[0xB658], "SETEND  BE"),
-    (&[0xBE01], "BKPT    #1"),
+    (&[0xBE01], "BKPT    &01"),
     (&[0xBF00], "NOP"),
     (&[0xBF30], "WFI"),
     (&[0xBF08], "IT      EQ"),
     (&[0xBF0C], "ITE     EQ"),
     (&[0xBF1E], "ITTT    NE"),
     (&[0xD0FE], "BEQ     &00008000"),
-    (&[0xDF01], "SWI     &000001"),
+    (&[0xDF01], "SWI     &01"),
     (&[0xDE00], "UDF     #0"),
     (&[0xE7FE], "B       &00008000"),
     (&[0xF04F, 0x0001], "MOV     R0,#1"),
-    (&[0xF44F, 0x7080], "MOV     R0,#&100"),
-    (&[0xF240, 0x0000], "MOVW    R0,#0"),
+    (&[0xF44F, 0x7080], "MOV     R0,#&0100"),
+    (&[0xF240, 0x0000], "MOVW    R0,#&0000"),
     (&[0xF2C1, 0x2034], "MOVT    R0,#&1234"),
     (&[0xF201, 0x0004], "ADD     R0,R1,#4"),
-    (&[0xF2AF, 0x0004], "SUB     R0,PC,#4"),
+    (&[0xF2AF, 0x0004], "ADR     R0,&00008000"),
+    (&[0xF20F, 0x0104], "ADR     R1,&00008008"),
     (&[0xEA4F, 0x0081], "MOV     R0,R1,LSL #2"),
     (&[0xEB01, 0x0042], "ADD     R0,R1,R2,LSL #1"),
     (&[0xEBB0, 0x0F01], "CMP     R0,R1"),
     (&[0xFA01, 0xF002], "MOV     R0,R1,LSL R2"),
-    (&[0xE92D, 0x4FF0], "STMFD   R13!,{R4-R11,R14}"),
-    (&[0xE8BD, 0x8FF0], "LDMFD   R13!,{R4-R11,PC}"),
+    (&[0xE92D, 0x4FF0], "STMDB   R13!,{R4-R11,R14}"),
+    (&[0xE8BD, 0x8FF0], "LDMIA   R13!,{R4-R11,PC}"),
     (&[0xF8D1, 0x0004], "LDR     R0,[R1,#4]"),
     (&[0xF851, 0x0D04], "LDR     R0,[R1,#-4]!"),
-    (&[0xF85F, 0x0004], "LDR     R0,[PC,#-4]"),
+    (&[0xF85F, 0x0004], "LDR     R0,&00008000"),
     (&[0xF851, 0x0022], "LDR     R0,[R1,R2,LSL #2]"),
     (&[0xF851, 0x0E04], "LDRT    R0,[R1,#4]"),
     (&[0xE9D1, 0x0102], "LDRD    R0,R1,[R1,#8]"),
+    (&[0xE9D0, 0x1200], "LDRD    R1,R2,[R0,#0]"),
     (&[0xE852, 0x1F00], "LDREX   R1,[R2]"),
     (&[0xE842, 0x0100], "STREX   R1,R0,[R2]"),
     (&[0xE8DF, 0xF000], "TBB     [PC,R0]"),
@@ -681,5 +683,92 @@ fn encodings_the_architecture_leaves_undefined_decode_to_nothing() {
         (0xE8D1, 0x0030, "LDRD with neither pre-index nor writeback"),
     ] {
         assert_eq!(decode(first, second, Isa::ALL, OUTSIDE), None, "{what}");
+    }
+}
+
+/// A Debugger 2.08 Thumb line, its remarks by kind as the corpus writes
+/// them.
+fn thumb_line(halfword: u16, address: u32) -> String {
+    use crate::instruction::listing::{Kind, SwiNumbers};
+    let mut out = alloc::vec::Vec::new();
+    thumb_listing(halfword, address, &mut SwiNumbers).write(&mut out, &|kind: Kind, sink| {
+        sink.put(format!("<{}>", kind.name()).as_bytes());
+    });
+    String::from_utf8(out).expect("ASCII")
+}
+
+#[test]
+fn the_debugger_s_thumb_is_armv5t_s_read_a_halfword_at_a_time() {
+    for (halfword, expected) in [
+        (0x2001, "MOV     R0,#1"),
+        (0x1888, "ADD     R0,R1,R2"),
+        (0x0088, "LSL     R0,R1,#2"),
+        (0x1000, "ASR     R0,R0,#32"),
+        (0x3075, "ADD     R0,#&75            ; =\"u\""),
+        (0x424A, "NEG     R2,R1"),
+        (0x444A, "ADD     R2,R9"),
+        (0x4770, "BX      R14"),
+        (0x4801, "LDR     R0,&00008008"),
+        (0xA001, "ADR     R0,&00008008"),
+        (0xA906, "ADD     R1,R13,#&18        ; =24"),
+        (0xB081, "SUB     R13,#4"),
+        (0xB500, "PUSH    {R14}"),
+        (0xBD00, "POP     {PC}"),
+        (0xC80F, "LDMIA   R0!,{R0-R3}"),
+        (0xBE01, "BKPT    &01                ; <v5>"),
+        (0xDF00, "SWI     &00"),
+        (0xF000, "ADR     R14,&00008004"),
+        (0xF800, "BL      R14,#&000"),
+        (0xE808, "BLX     R14,#&010          ; <v5>"),
+        (0x4400, "<unpred>"),
+        (0x4707, "<unpred>"),
+        (0xBF00, "<unpred>"),
+        (0xB110, "<unpred>"),
+        (0xE809, "<undefined>"),
+        (0xDE00, "<undefined>"),
+    ] {
+        assert_eq!(thumb_line(halfword, 0x8000), expected, "{halfword:04X}");
+    }
+    assert_eq!(thumb_line(0xF7FF, 0), "ADR     R14,&FFFFF004");
+}
+
+/// A line the session's debugger lists the Thumb-2 halfwords as, its remarks
+/// by kind as the corpus writes them.
+fn wide_line(first: u16, second: u16, address: u32) -> String {
+    use crate::instruction::listing::{Kind, SwiNumbers, LISTED};
+    let (wide, listing) = wide_listing(first, second, address, LISTED, &mut SwiNumbers);
+    assert!(wide, "{first:04X} {second:04X}");
+    let mut out = alloc::vec::Vec::new();
+    listing.write(&mut out, &|kind: Kind, sink| {
+        sink.put(format!("<{}>", kind.name()).as_bytes());
+    });
+    String::from_utf8(out).expect("ASCII")
+}
+
+#[test]
+fn thumb_2_s_floating_point_simd_and_coprocessor_lines_spell_as_a32_s() {
+    use crate::instruction::listing::{Kind, SwiNumbers, LISTED};
+    for (first, second) in [
+        (0xEE30, 0x0A81),
+        (0xEE11, 0x0F10),
+        (0xF920, 0x070F),
+        (0xEF00, 0x0800),
+        (0xFE40, 0x8110),
+    ] {
+        let word = (u32::from(first) << 16) | u32::from(second);
+        let a32_word = simdfp_word(word, LISTED).unwrap_or(word);
+        let mut a32_line = alloc::vec::Vec::new();
+        crate::a32::listing(a32_word, 0x8000, LISTED, &mut SwiNumbers).write(
+            &mut a32_line,
+            &|kind: Kind, sink| {
+                sink.put(format!("<{}>", kind.name()).as_bytes());
+            },
+        );
+        let line = wide_line(first, second, 0x8000);
+        assert!(
+            !line.contains("undefined"),
+            "{first:04X} {second:04X}: {line}"
+        );
+        assert_eq!(line.as_bytes(), a32_line, "{first:04X} {second:04X}");
     }
 }

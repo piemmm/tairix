@@ -18,9 +18,10 @@ use crate::encoding::layout::Layout;
 use crate::instruction::{
     ArithmeticOp as A, BarrierOp, BitfieldOp, BlockMode, BlockOp, BranchOp, CallOp, CompareOp,
     DataOp, DualOp, ExchangeOp, ExclusiveOp as X, ExtendOp as E, HintOp, LongOp, MoveOp,
-    MultiplyOp as M, PackOp, PreloadOp, SaturateOp, ShiftType, TransferOp as T, UnaryOp, WideOp,
+    MultiplyOp as M, Narrow, PackOp, PreloadOp, SaturateOp, ShiftType, TransferOp as T, UnaryOp,
+    WideOp,
 };
-use crate::isa::Feature::{self, Crc32, Divide, Mp, V4T, V5, V6, V6T2, V7, V8};
+use crate::isa::Feature::{self, Crc32, Divide, Mp, Pan, V4T, V5, V6, V6T2, V7, V8};
 
 /// One encoding: what it decodes to and how, the feature it needs and its
 /// layout.
@@ -34,6 +35,9 @@ pub(super) struct Row {
     pub wide: bool,
     /// Whether the encoding is UNPREDICTABLE in an IT block.
     pub outside: bool,
+    /// The ARMv5T format a 16-bit row's instruction is spelt by, where its
+    /// syntax before unified syntax is not the unified one.
+    pub thumb1: Option<Narrow>,
 }
 
 impl Row {
@@ -41,6 +45,14 @@ impl Row {
     const fn outside(self) -> Self {
         Self {
             outside: true,
+            ..self
+        }
+    }
+
+    /// The row, of ARMv5T's format `form`.
+    const fn spelt(self, form: Narrow) -> Self {
+        Self {
+            thumb1: Some(form),
             ..self
         }
     }
@@ -54,6 +66,7 @@ const fn narrow(pattern: &str, kind: Kind, shape: Shape, since: Feature) -> Row 
         layout: Layout::halfword(pattern),
         wide: false,
         outside: false,
+        thumb1: None,
     }
 }
 
@@ -65,6 +78,7 @@ const fn wide(pattern: &str, kind: Kind, shape: Shape, since: Feature) -> Row {
         layout: Layout::of(pattern),
         wide: true,
         outside: false,
+        thumb1: None,
     }
 }
 
@@ -142,33 +156,37 @@ const PRELOAD_DOWN: Shape = Shape::Preload {
 
 /// 16-bit rows whose top three bits are `000`.
 static NARROW_000: &[Row] = &[
-    narrow("0001 100m mmnn nddd", Kind::Data(DataOp::Add), LOW, V4T),
-    narrow("0001 101m mmnn nddd", Kind::Data(DataOp::Sub), LOW, V4T),
+    narrow("0001 100m mmnn nddd", Kind::Data(DataOp::Add), LOW, V4T).spelt(Narrow::Three),
+    narrow("0001 101m mmnn nddd", Kind::Data(DataOp::Sub), LOW, V4T).spelt(Narrow::Three),
     narrow(
         "0001 110i iinn nddd",
         Kind::Data(DataOp::Add),
         LOW_IMMEDIATE,
         V4T,
-    ),
+    )
+    .spelt(Narrow::Three),
     narrow(
         "0001 111i iinn nddd",
         Kind::Data(DataOp::Sub),
         LOW_IMMEDIATE,
         V4T,
-    ),
+    )
+    .spelt(Narrow::Three),
     narrow(
         "0000 0000 00mm mddd",
         Kind::Move(MoveOp::Mov),
         MOVE_LOW,
         V4T,
     )
-    .outside(),
+    .outside()
+    .spelt(Narrow::ShiftImmediate),
     narrow(
         "000y ykkk kkmm mddd",
         Kind::Move(MoveOp::Mov),
         MOVE_LOW,
         V4T,
-    ),
+    )
+    .spelt(Narrow::ShiftImmediate),
 ];
 
 /// 16-bit rows whose top three bits are `001`.
@@ -178,113 +196,130 @@ static NARROW_001: &[Row] = &[
         Kind::Move(MoveOp::Mov),
         MOVE_IMMEDIATE8,
         V4T,
-    ),
+    )
+    .spelt(Narrow::Immediate8),
     narrow(
         "0010 1nnn iiii iiii",
         Kind::Compare(CompareOp::Cmp),
         TEST_IMMEDIATE8,
         V4T,
-    ),
+    )
+    .spelt(Narrow::Immediate8),
     narrow(
         "0011 0ddd iiii iiii",
         Kind::Data(DataOp::Add),
         RDN_IMMEDIATE,
         V4T,
-    ),
+    )
+    .spelt(Narrow::Immediate8),
     narrow(
         "0011 1ddd iiii iiii",
         Kind::Data(DataOp::Sub),
         RDN_IMMEDIATE,
         V4T,
-    ),
+    )
+    .spelt(Narrow::Immediate8),
 ];
 
 /// 16-bit rows whose top three bits are `010`.
 static NARROW_010: &[Row] = &[
-    narrow("0100 0000 00mm mddd", Kind::Data(DataOp::And), RDN, V4T),
-    narrow("0100 0000 01mm mddd", Kind::Data(DataOp::Eor), RDN, V4T),
+    narrow("0100 0000 00mm mddd", Kind::Data(DataOp::And), RDN, V4T).spelt(Narrow::Alu),
+    narrow("0100 0000 01mm mddd", Kind::Data(DataOp::Eor), RDN, V4T).spelt(Narrow::Alu),
     narrow(
         "0100 0000 10ss sddd",
         Kind::Move(MoveOp::Mov),
         shifted(ShiftType::Lsl),
         V4T,
-    ),
+    )
+    .spelt(Narrow::Alu),
     narrow(
         "0100 0000 11ss sddd",
         Kind::Move(MoveOp::Mov),
         shifted(ShiftType::Lsr),
         V4T,
-    ),
+    )
+    .spelt(Narrow::Alu),
     narrow(
         "0100 0001 00ss sddd",
         Kind::Move(MoveOp::Mov),
         shifted(ShiftType::Asr),
         V4T,
-    ),
-    narrow("0100 0001 01mm mddd", Kind::Data(DataOp::Adc), RDN, V4T),
-    narrow("0100 0001 10mm mddd", Kind::Data(DataOp::Sbc), RDN, V4T),
+    )
+    .spelt(Narrow::Alu),
+    narrow("0100 0001 01mm mddd", Kind::Data(DataOp::Adc), RDN, V4T).spelt(Narrow::Alu),
+    narrow("0100 0001 10mm mddd", Kind::Data(DataOp::Sbc), RDN, V4T).spelt(Narrow::Alu),
     narrow(
         "0100 0001 11ss sddd",
         Kind::Move(MoveOp::Mov),
         shifted(ShiftType::Ror),
         V4T,
-    ),
+    )
+    .spelt(Narrow::Alu),
     narrow(
         "0100 0010 00mm mnnn",
         Kind::Compare(CompareOp::Tst),
         TEST,
         V4T,
-    ),
+    )
+    .spelt(Narrow::Alu),
     narrow(
         "0100 0010 01nn nddd",
         Kind::Data(DataOp::Rsb),
         LOW_IMMEDIATE,
         V4T,
-    ),
+    )
+    .spelt(Narrow::Alu),
     narrow(
         "0100 0010 10mm mnnn",
         Kind::Compare(CompareOp::Cmp),
         TEST,
         V4T,
-    ),
+    )
+    .spelt(Narrow::Alu),
     narrow(
         "0100 0010 11mm mnnn",
         Kind::Compare(CompareOp::Cmn),
         TEST,
         V4T,
-    ),
-    narrow("0100 0011 00mm mddd", Kind::Data(DataOp::Orr), RDN, V4T),
+    )
+    .spelt(Narrow::Alu),
+    narrow("0100 0011 00mm mddd", Kind::Data(DataOp::Orr), RDN, V4T).spelt(Narrow::Alu),
     narrow(
         "0100 0011 01nn nddd",
         Kind::Multiply(M::Mul),
         Shape::Mul16,
         V4T,
-    ),
-    narrow("0100 0011 10mm mddd", Kind::Data(DataOp::Bic), RDN, V4T),
+    )
+    .spelt(Narrow::Alu),
+    narrow("0100 0011 10mm mddd", Kind::Data(DataOp::Bic), RDN, V4T).spelt(Narrow::Alu),
     narrow(
         "0100 0011 11mm mddd",
         Kind::Move(MoveOp::Mvn),
         MOVE_LOW,
         V4T,
-    ),
+    )
+    .spelt(Narrow::Alu),
     narrow(
         "0100 0100 dmmm mddd",
         Kind::Data(DataOp::Add),
         ADD_HIGH,
         V4T,
-    ),
+    )
+    .spelt(Narrow::High),
     narrow(
         "0100 0101 nmmm mnnn",
         Kind::Compare(CompareOp::Cmp),
         TEST,
         V4T,
-    ),
+    )
+    .spelt(Narrow::High),
     narrow(
         "0100 0110 dmmm mddd",
         Kind::Move(MoveOp::Mov),
         MOVE_HIGH,
         V4T,
-    ),
+    )
+    .spelt(Narrow::High),
     narrow(
         "0100 0111 0mmm m---",
         Kind::Exchange(ExchangeOp::Bx),
@@ -361,20 +396,22 @@ static NARROW_100: &[Row] = &[
 
 /// 16-bit rows whose top three bits are `101`.
 static NARROW_101: &[Row] = &[
-    narrow("1010 0ddd iiii iiii", Kind::Data(DataOp::Add), ADR, V4T),
-    narrow("1010 1ddd iiii iiii", Kind::Data(DataOp::Add), ADD_SP, V4T),
+    narrow("1010 0ddd iiii iiii", Kind::Data(DataOp::Add), ADR, V4T).spelt(Narrow::Adr),
+    narrow("1010 1ddd iiii iiii", Kind::Data(DataOp::Add), ADD_SP, V4T).spelt(Narrow::AddSp),
     narrow(
         "1011 0000 0iii iiii",
         Kind::Data(DataOp::Add),
         ADJUST_SP,
         V4T,
-    ),
+    )
+    .spelt(Narrow::Immediate8),
     narrow(
         "1011 0000 1iii iiii",
         Kind::Data(DataOp::Sub),
         ADJUST_SP,
         V4T,
-    ),
+    )
+    .spelt(Narrow::Immediate8),
     narrow("1011 X0i1 iiii innn", Kind::CompareBranch, C, V6T2).outside(),
     narrow("1011 0010 00mm mddd", Kind::Extend(E::Sxth), C, V6),
     narrow("1011 0010 01mm mddd", Kind::Extend(E::Sxtb), C, V6),
@@ -385,8 +422,10 @@ static NARROW_101: &[Row] = &[
         Kind::Block(BlockOp::Stm),
         Shape::Block(Block::Push),
         V4T,
-    ),
+    )
+    .spelt(Narrow::Stack),
     narrow("1011 0110 010+ E---", Kind::SetEndian, C, V6).outside(),
+    narrow("1011 0110 0001 G---", Kind::SetPan, C, Pan).outside(),
     narrow("1011 0110 011I -jjj", Kind::ChangeState, Shape::Cps16, V6).outside(),
     narrow("1011 1010 00mm mddd", Kind::Unary(UnaryOp::Rev), C, V6),
     narrow("1011 1010 01mm mddd", Kind::Unary(UnaryOp::Rev16), C, V6),
@@ -396,7 +435,8 @@ static NARROW_101: &[Row] = &[
         Kind::Block(BlockOp::Ldm),
         Shape::Block(Block::Pop),
         V4T,
-    ),
+    )
+    .spelt(Narrow::Stack),
     narrow("1011 1110 iiii iiii", Kind::Call(CallOp::Bkpt), C, V5),
     narrow("1011 1111 0000 0000", Kind::Hint(HintOp::Nop), C, V6T2),
     narrow("1011 1111 0001 0000", Kind::Hint(HintOp::Yield), C, V7),
@@ -415,13 +455,15 @@ static NARROW_110: &[Row] = &[
         Kind::Block(BlockOp::Stm),
         Shape::Block(Block::Store),
         V4T,
-    ),
+    )
+    .spelt(Narrow::Multiple),
     narrow(
         "1100 1nnn RRRR RRRR",
         Kind::Block(BlockOp::Ldm),
         Shape::Block(Block::Load),
         V4T,
-    ),
+    )
+    .spelt(Narrow::Multiple),
     narrow("1101 1110 iiii iiii", Kind::Call(CallOp::Udf), C, V4T),
     narrow("1101 1111 iiii iiii", Kind::Call(CallOp::Swi), C, V4T),
     narrow(

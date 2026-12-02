@@ -63,6 +63,54 @@ pub struct Fetch {
     pub page: u32,
 }
 
+/// What trips a watch.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Watching {
+    /// A write.
+    Writes,
+    /// A read or a write.
+    Accesses,
+}
+
+/// A range of memory a debugger watches.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Watch {
+    /// Its first byte's address.
+    pub start: u32,
+    /// Its bytes, at least one.
+    pub length: u32,
+    /// What trips it.
+    pub watching: Watching,
+}
+
+impl Watch {
+    /// Whether it shares a byte with the `length` bytes from `address`.
+    #[must_use]
+    pub const fn overlaps(&self, address: u32, length: u32) -> bool {
+        let start = self.start as u64;
+        let first = address as u64;
+        first < start + self.length as u64 && first + length as u64 > start
+    }
+
+    /// Whether `access` trips it.
+    #[must_use]
+    pub const fn trips(&self, access: Watched) -> bool {
+        (access.write || matches!(self.watching, Watching::Accesses))
+            && self.overlaps(access.address, access.length)
+    }
+}
+
+/// An access a watch saw.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Watched {
+    /// The first byte's address.
+    pub address: u32,
+    /// The bytes accessed, at least one.
+    pub length: u32,
+    /// Whether it was a write.
+    pub write: bool,
+}
+
 /// The memory a processor runs in.
 pub trait Bus {
     /// The instruction word at `address`, a multiple of four, fetched with
@@ -80,4 +128,10 @@ pub trait Bus {
         value: u32,
         privileged: bool,
     ) -> Result<(), Abort>;
+
+    /// The first watched access since the last asked; a bus that watches
+    /// nothing has none.
+    fn watched(&mut self) -> Option<Watched> {
+        None
+    }
 }

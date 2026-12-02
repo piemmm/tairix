@@ -617,7 +617,10 @@ impl Cpu {
                 offset,
             } => self.fpa_multiple(bus, op, fd, count, rn, up, index, offset),
             Op::SimdFp(op) if self.profile.isa.has(Feature::Vfp) => self.simdfp(bus, &op),
+            // No profile has PAN, so its decoder never yields `SETPAN`; were
+            // one to, the core it models would not have the instruction.
             Op::SimdFp(_)
+            | Op::SetPan { .. }
             | Op::Coprocessor { .. }
             | Op::CoprocessorRegister { .. }
             | Op::CoprocessorRegisters { .. }

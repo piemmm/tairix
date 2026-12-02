@@ -206,6 +206,40 @@ impl Os<'_> {
         self.call_with(target, regs, entry, Routine::Return, None)
     }
 
+    /// Calls the guest code at `target` as [`Self::call`] does, its return
+    /// address pushed on the entry mode's stack as well as in R14, for code
+    /// that returns by popping it: a voice generator's entries.
+    ///
+    /// # Errors
+    ///
+    /// The abort pushing the address meets, or the unwind leaving the call.
+    pub fn call_stacked(
+        &mut self,
+        target: Target,
+        regs: &mut Regs,
+        entry: Entry,
+    ) -> Result<Returned, crate::os::Fail> {
+        let saved = self.world.processor.state();
+        let bank = if matches!(entry, Entry::Irq) {
+            IRQ
+        } else {
+            SUPERVISOR
+        };
+        let mut sp = saved.banked[bank][0].wrapping_sub(4);
+        let mut return_to = self.world.routine_address(Routine::Return);
+        if target.bits == Bits::Bit26 {
+            let mode = if bank == IRQ {
+                Mode::Irq26
+            } else {
+                Mode::Supervisor26
+            };
+            let cpsr = mode.bits() | (regs.flags & psr::NZCV) | entry.masked(saved.cpsr);
+            return_to = (return_to & psr::R15_PC) | psr::r15_psr(cpsr);
+        }
+        self.write_word(sp, return_to)?;
+        Ok(self.call_with(target, regs, entry, Routine::Return, Some(&mut sp))?)
+    }
+
     /// Calls the code at `address` like a subroutine with `regs`, entered as
     /// `entry` says: a built-in module's routine as its Rust directly, other
     /// code through the processor. V set is its error.
@@ -442,6 +476,7 @@ impl Os<'_> {
                 Stop::WaitForInterrupt | Stop::WaitForEvent => self.idle()?,
                 Stop::Unmodelled(unmodelled) => return Err(Unwind::Unmodelled(unmodelled)),
                 Stop::FloatingPoint { exception } => self.floating_point(exception)?,
+                Stop::Halted(halt) => self.halted(halt)?,
             }
         }
     }

@@ -1,7 +1,7 @@
 //! How far the machine runs next and when: just ahead of the audio device
 //! while its sound is heard, by the clock while it is not, and as fast as the
 //! worker runs it when asked to or while a tape or a disc loads fast in
-//! silence; and the sound the audio ring had no room for.
+//! silence; and its sound at the machine's volume.
 
 use alloc::vec::Vec;
 
@@ -71,58 +71,28 @@ impl Quiet {
     }
 }
 
-/// Sound the audio ring had no room for, played ahead of whatever follows,
-/// so that a slice's last frames are never dropped.
-#[derive(Debug, Default)]
-pub struct Backlog {
-    bytes: Vec<u8>,
-}
-
-impl Backlog {
-    /// Frames waiting for room: queued, as far as the pace is concerned.
-    #[must_use]
-    pub fn frames(&self) -> u32 {
-        u32::try_from(self.bytes.len() / SAMPLE_BYTES).unwrap_or(u32::MAX)
-    }
-
-    /// `samples`, signed 16-bit, at `volume` thousandths of their level,
-    /// after what waits, offered to `write`, which answers the bytes the ring
-    /// took; the rest waits.
-    ///
-    /// # Errors
-    ///
-    /// [`Errno::OutOfMemory`] where the backlog cannot hold `samples`, or what
-    /// `write` refuses.
-    pub fn play(
-        &mut self,
-        samples: &[u8],
-        volume: u16,
-        write: impl FnOnce(&[u8]) -> Result<usize, Errno>,
-    ) -> Result<(), Errno> {
-        self.bytes
-            .try_reserve(samples.len())
-            .map_err(|_| Errno::OutOfMemory)?;
-        let volume = i32::from(volume.min(FULL_VOLUME));
-        self.bytes.extend(
-            samples
-                .as_chunks::<SAMPLE_BYTES>()
-                .0
-                .iter()
-                .flat_map(|&pair| {
-                    let level =
-                        i32::from(i16::from_le_bytes(pair)) * volume / i32::from(FULL_VOLUME);
-                    i16::try_from(level).unwrap_or_default().to_le_bytes()
-                }),
-        );
-        let taken = write(&self.bytes)?.min(self.bytes.len());
-        self.bytes.drain(..taken);
-        Ok(())
-    }
-
-    /// Drop what waits: the sound it belongs to has stopped.
-    pub fn forget(&mut self) {
-        self.bytes.clear();
-    }
+/// `samples`, signed 16-bit, at `volume` thousandths of their level, in
+/// place of what `into` held; a trailing odd byte is no sample and is let go.
+///
+/// # Errors
+///
+/// [`Errno::OutOfMemory`] where `into` cannot hold them.
+pub fn at_volume(samples: &[u8], volume: u16, into: &mut Vec<u8>) -> Result<(), Errno> {
+    into.clear();
+    into.try_reserve(samples.len())
+        .map_err(|_| Errno::OutOfMemory)?;
+    let volume = i32::from(volume.min(FULL_VOLUME));
+    into.extend(
+        samples
+            .as_chunks::<SAMPLE_BYTES>()
+            .0
+            .iter()
+            .flat_map(|&pair| {
+                let level = i32::from(i16::from_le_bytes(pair)) * volume / i32::from(FULL_VOLUME);
+                i16::try_from(level).unwrap_or_default().to_le_bytes()
+            }),
+    );
+    Ok(())
 }
 
 /// What to do next.

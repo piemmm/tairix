@@ -6,21 +6,18 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use tairix_abi::audio::{OpenParams, StreamRole, Tenancy};
-use tairix_abi::driver::audio::{ChannelMap, Frames, Rate, SampleFormat, StreamDirection};
+use tairix_abi::driver::audio::ChannelMap;
 use tairix_abi::fs::{
     FileKind, NodeExpect, OpenFlags, UnlinkFlags, FS_NEW_DIR_MODE, FS_NEW_FILE_MODE,
 };
 use tairix_abi::{Errno, LockMode, LockRange, ProcId};
-use tairix_audio::live::{LiveStream, RtAudio};
+use tairix_audio::live::{Playback, PlaybackRefusal, PlaybackRequest};
 use tairix_fscopy::{DataCopy, Sparse};
 use tairix_openmicro::front::folder::{self, MOST_NAMES};
 use tairix_openmicro::front::media::{self, Purpose};
-use tairix_openmicro::front::pacing::{Backlog, Ring};
+use tairix_openmicro::front::pacing::{self, Ring};
 use tairix_openmicro::machine::Model;
-use tairix_openmicro::worker::protocol::{
-    MAX_BULK, MAX_CARTRIDGE, MAX_ROM, SAMPLE_BYTES, SAMPLE_RATE,
-};
+use tairix_openmicro::worker::protocol::{MAX_BULK, MAX_CARTRIDGE, MAX_ROM, SAMPLE_RATE};
 use tairix_rt::work::Worker;
 use tairix_rt::{Dir, File};
 use tairix_util::defer::JobQueue;
@@ -172,6 +169,8 @@ pub enum FileJob {
         /// The copy's name.
         name: String,
     },
+    /// A sound stream closed, taken from the job as it is served.
+    Close(Option<Speaker>),
 }
 
 /// What the file worker answers.
@@ -336,6 +335,12 @@ pub fn serve(held: &mut Held, job: &mut FileJob) -> FileDone {
             ticket: *ticket,
             speaker: Speaker::open(),
         },
+        FileJob::Close(speaker) => {
+            if let Some(speaker) = speaker.take() {
+                speaker.close();
+            }
+            FileDone::Nothing
+        }
         FileJob::MakeFolder { id, name } => FileDone::FolderMade {
             id: *id,
             folder: make_folder(held, name),
@@ -711,72 +716,63 @@ fn copy_file((from, to): (&Dir, &Dir), name: &str, chunk: &mut [u8]) -> Result<(
         .map_err(|err| format!("{name} could not be copied ({})", errno(err)))
 }
 
-/// An open sound stream, how full its ring is kept, and the sound its ring
-/// had no room for.
+/// The most frames the ring had no room for kept waiting: a second, past
+/// anything the pace lets queue.
+const BACKLOG_FRAMES: u32 = SAMPLE_RATE;
+
+/// An open sound stream, how full its ring is kept, and the room a slice is
+/// set to the machine's volume in.
 pub struct Speaker {
-    audio: RtAudio,
-    stream: LiveStream,
+    playback: Playback,
     target: u32,
-    backlog: Backlog,
+    scaled: Vec<u8>,
 }
 
 impl Speaker {
     /// A 48 kHz 16-bit mono stream, started, or why the machine is silent:
     /// the seat may have none to give.
     fn open() -> Result<Self, String> {
-        let mut audio = RtAudio::new();
-        let rate = Rate::new(SAMPLE_RATE)
-            .map_err(|err| format!("No sound at 48 kHz ({err}); the machine is silent."))?;
-        let params = OpenParams {
-            device_id: 0,
-            direction: StreamDirection::Playback,
-            format: SampleFormat::S16,
-            rate,
-            channel_map: ChannelMap::MONO,
-            role: StreamRole::Media,
-            latency_target_frames: LATENCY_FRAMES,
-            tenancy: Tenancy::Caller,
+        let request = PlaybackRequest {
+            rate: SAMPLE_RATE,
+            exact_rate: true,
+            channels: ChannelMap::MONO,
+            latency_frames: LATENCY_FRAMES,
+            backlog_frames: BACKLOG_FRAMES,
         };
-        let mut stream = LiveStream::open(&mut audio, &params)
-            .map_err(|why| format!("No sound: {why}. The machine is silent."))?;
-        let grant = stream.client().grant();
-        if grant.format != SampleFormat::S16
-            || grant.channel_map != ChannelMap::MONO
-            || grant.rate.hz() != SAMPLE_RATE
-        {
-            let _ = stream.close(&mut audio);
-            return Err(String::from(
-                "The sound stream is not 48 kHz 16-bit mono; the machine is silent.",
-            ));
-        }
+        let playback = Playback::open(&request).map_err(|refusal| match refusal {
+            PlaybackRefusal::Rate(err) => {
+                format!("No sound at 48 kHz ({err}); the machine is silent.")
+            }
+            PlaybackRefusal::Open(why) => format!("No sound: {why}. The machine is silent."),
+            PlaybackRefusal::Shape => {
+                String::from("The sound stream is not 48 kHz 16-bit mono; the machine is silent.")
+            }
+            PlaybackRefusal::Start(err) => {
+                format!("The sound stream would not start ({err}); the machine is silent.")
+            }
+        })?;
+        let grant = playback.grant();
         let target = grant
             .granted_latency_frames
             .max(LEAST_RING)
             .min(grant.ring_frames);
-        if let Err(err) = stream.client_mut().start(&mut audio, Frames::new(0)) {
-            let _ = stream.close(&mut audio);
-            return Err(format!(
-                "The sound stream would not start ({err}); the machine is silent."
-            ));
-        }
         Ok(Self {
-            audio,
-            stream,
+            playback,
             target,
-            backlog: Backlog::default(),
+            scaled: Vec::new(),
         })
     }
 
     /// The port the stream's notices arrive on.
     pub fn port(&self) -> u64 {
-        self.stream.notify_port()
+        self.playback.notify_port()
     }
 
-    /// How full the ring is, the backlog counted, and how full it is kept.
+    /// How full the ring is, what waits for it counted, and how full it is
+    /// kept.
     pub fn ring(&mut self) -> Option<Ring> {
-        let readable = self.stream.ring().ok()?.readable_frames().ok()?;
         Some(Ring {
-            queued: readable.saturating_add(self.backlog.frames()),
+            queued: self.playback.queued()?,
             target: self.target,
         })
     }
@@ -786,31 +782,29 @@ impl Speaker {
     ///
     /// # Errors
     ///
-    /// The stream's refusal, or [`Errno::OutOfMemory`] where the backlog
-    /// cannot hold what the ring has no room for.
+    /// The stream's refusal, or [`Errno::OutOfMemory`] where there is no room
+    /// to set them to the volume.
     pub fn play(&mut self, samples: &[u8], volume: u16) -> Result<(), Errno> {
-        let stream = &mut self.stream;
-        self.backlog.play(samples, volume, |bytes| {
-            let at = stream.ring()?.producer_position()?;
-            let written = stream.write_at(at, bytes)?;
-            usize::try_from(written.sample_frames)
-                .map(|frames| frames * SAMPLE_BYTES)
-                .map_err(|_| Errno::OutOfRange)
-        })
+        pacing::at_volume(samples, volume, &mut self.scaled)?;
+        self.playback.play(&self.scaled)
     }
 
-    /// The backlog dropped: the sound it belongs to has stopped.
+    /// What waits for the ring dropped: the sound it belongs to has stopped.
     pub fn forget(&mut self) {
-        self.backlog.forget();
+        self.playback.forget();
     }
 
     /// Every notice taken, so the port's readiness is spent.
-    pub fn drain(&mut self) {
-        while let Ok(Some(_)) = self.stream.take_notify(&mut self.audio) {}
+    ///
+    /// # Errors
+    ///
+    /// Where one says the stream moves no frame again.
+    pub fn drain(&mut self) -> Result<(), Errno> {
+        self.playback.drain_notices()
     }
 
     /// The stream closed.
-    pub fn close(mut self) {
-        let _ = self.stream.close(&mut self.audio);
+    pub fn close(self) {
+        self.playback.close();
     }
 }

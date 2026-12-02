@@ -13,6 +13,7 @@ use core::num::NonZeroUsize;
 use tairix_abi::origin::ProcId;
 use tairix_abi::zone::ZoneName;
 use tairix_abi::{Errno, LimitKind, RLIMIT_INFINITY, SPAWN_SELF};
+use tairix_audio::live::Playback;
 use tairix_collections::shared::try_box;
 use tairix_riscos_app::begin;
 use tairix_riscos_app::kept::SessionId;
@@ -26,6 +27,8 @@ use tairix_rt::{Dir, File};
 use tairix_sandbox::rt::RtSessionChannel;
 use tairix_sandbox::WorkerMemory;
 use tairix_util::defer::JobQueue;
+
+use crate::speaker;
 
 /// The file worker.
 pub type FileWorker = Worker<Held, Job, Done, JobQueue<Job, Done>>;
@@ -114,6 +117,16 @@ pub enum Job {
         /// The session was asked for by the window's own command.
         shared: bool,
     },
+    /// A sound stream opened for `session`.
+    Sound {
+        /// Which.
+        session: SessionId,
+    },
+    /// A sound stream closed, taken from the job as it is served.
+    Close {
+        /// The stream.
+        playback: Option<Playback>,
+    },
 }
 
 /// A started session.
@@ -150,6 +163,15 @@ pub enum Done {
         /// The session was asked for by the window's own command.
         shared: bool,
     },
+    /// `session`'s sound stream, or why it has none.
+    Sound {
+        /// Which.
+        session: SessionId,
+        /// The stream.
+        playback: Result<Playback, String>,
+    },
+    /// A stream closed.
+    Closed,
 }
 
 /// One job done.
@@ -184,6 +206,16 @@ pub fn serve(held: &mut Held, job: &mut Job) -> Done {
                 }),
             shared: *shared,
         },
+        Job::Sound { session } => Done::Sound {
+            session: *session,
+            playback: speaker::open(),
+        },
+        Job::Close { playback } => {
+            if let Some(playback) = playback.take() {
+                playback.close();
+            }
+            Done::Closed
+        }
     }
 }
 

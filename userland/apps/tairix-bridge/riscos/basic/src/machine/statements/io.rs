@@ -742,11 +742,14 @@ impl Machine<'_, '_> {
             Gathered::Tempo => self.sound_swi(sound::Q_TEMPO, &[a[0]])?,
             Gathered::Voices => self.sound_swi(sound::CONFIGURE, &[a[0], 0, 0, 0, 0])?,
             Gathered::Stereo => self.sound_swi(sound::STEREO, &[a[0], a[1]])?,
-            Gathered::Sound => {
-                let after = if n == 5 { a[4] } else { -1 };
-                let _ = after;
-                self.sound_swi(sound::CONTROL, &[a[0], a[1], a[2], a[3]])?;
+            Gathered::Sound if n == 5 => {
+                let packed = |low: i32, high: i32| (high << 16) | (low & 0xFFFF);
+                self.sound_swi(
+                    sound::Q_SCHEDULE,
+                    &[a[4], 0, packed(a[0], a[1]), packed(a[2], a[3])],
+                )?;
             }
+            Gathered::Sound => self.sound_swi(sound::CONTROL, &[a[0], a[1], a[2], a[3]])?,
             Gathered::Line => {
                 self.plot(plot::MOVE, a[0], a[1])?;
                 self.plot(plot::DRAW, a[2], a[3])?;

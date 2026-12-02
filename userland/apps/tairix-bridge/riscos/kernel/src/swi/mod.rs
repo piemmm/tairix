@@ -132,6 +132,10 @@ pub mod chunk {
     pub const SOUND_CHANNELS: u32 = 0x4_0180;
     /// `SoundScheduler`.
     pub const SOUND_SCHEDULER: u32 = 0x4_01C0;
+    /// `SharedSound`.
+    pub const SHARED_SOUND: u32 = 0x4_B440;
+    /// `Debugger`.
+    pub const DEBUGGER: u32 = 0x4_0380;
     /// `ColourTrans`.
     pub const COLOUR_TRANS: u32 = 0x4_0740;
     /// `Draw`.
@@ -477,6 +481,14 @@ pub mod sound {
     pub const ENABLE: u32 = SOUND_DMA + 1;
     /// `Sound_Stereo`.
     pub const STEREO: u32 = SOUND_DMA + 2;
+    /// `Sound_LinearHandler`.
+    pub const LINEAR_HANDLER: u32 = SOUND_DMA + 5;
+    /// `Sound_SampleRate`.
+    pub const SAMPLE_RATE: u32 = SOUND_DMA + 6;
+    /// `Sound_InstallVoice`.
+    pub const INSTALL_VOICE: u32 = SOUND_CHANNELS + 3;
+    /// `Sound_RemoveVoice`.
+    pub const REMOVE_VOICE: u32 = SOUND_CHANNELS + 4;
     /// `Sound_ControlPacked`.
     pub const CONTROL_PACKED: u32 = SOUND_CHANNELS + 6;
     /// `Sound_Control`.
@@ -485,6 +497,8 @@ pub mod sound {
     pub const ATTACH_NAMED_VOICE: u32 = SOUND_CHANNELS + 10;
     /// `Sound_QInit`.
     pub const Q_INIT: u32 = SOUND_SCHEDULER;
+    /// `Sound_QSchedule`.
+    pub const Q_SCHEDULE: u32 = SOUND_SCHEDULER + 1;
     /// `Sound_QTempo`.
     pub const Q_TEMPO: u32 = SOUND_SCHEDULER + 5;
     /// `Sound_QBeat`.
@@ -1078,6 +1092,12 @@ impl Os<'_> {
         let cpu = self.world.processor.cpu();
         let width = if cpu.cpsr() & psr::T != 0 { 2 } else { 4 };
         let at = cpu.pc().wrapping_sub(width);
+        let mut regs = caller_regs(self);
+        let resolved = through_call_a_swi(number, &regs);
+        // A claimant passing it on brings it back here, probed already.
+        if !self.world.swi_passing && self.world.resume != Some((at, number)) {
+            self.probe_swi(resolved, at, &regs)?;
+        }
         if !self.world.swi_passing && self.swi_vector_claimed() {
             let pc = self.world.processor.cpu().pc();
             self.world.processor.cpu().enter(Exception::Swi, pc);
@@ -1085,7 +1105,6 @@ impl Os<'_> {
         }
         let outer = core::mem::replace(&mut self.world.swi_at, at);
         let outermost = self.world.depth == 0 && self.world.frame.is_none();
-        let mut regs = caller_regs(self);
         if outermost {
             if self.world.resume.take() == Some((at, number)) {
                 self.world.relays.again();
@@ -1101,11 +1120,10 @@ impl Os<'_> {
                 upper: [regs.r[10], regs.r[11], regs.r[12]],
             });
         }
-        let number = through_call_a_swi(number, &regs);
-        let result = self.perform_resolved(number, &mut regs);
+        let result = self.perform_resolved(resolved, &mut regs);
         let waiting = matches!(result, Err(Fail::Unwind(Unwind::Wait(_))));
         self.world.swi_at = outer;
-        let completed = self.complete(number, &regs, result);
+        let completed = self.complete(resolved, &regs, result);
         if outermost {
             self.world.frame = None;
             if !waiting {
@@ -1171,6 +1189,21 @@ impl Os<'_> {
         let result = self.perform_resolved(number, regs);
         self.world.kernel_calls -= 1;
         result
+    }
+
+    /// Performs SWI `number` as [`Self::perform`] does for guest code that
+    /// asked for it through a library routine standing in for a `SWI`
+    /// instruction: the session's debugger sees it as the program's own,
+    /// made by the call the routine returns past.
+    ///
+    /// # Errors
+    ///
+    /// The SWI's error, or what unwinds it.
+    pub fn perform_called(&mut self, number: u32, regs: &mut Regs) -> Result<(), Fail> {
+        let resolved = through_call_a_swi(number, regs);
+        let call = self.world.processor.cpu().reg(Reg::LR).wrapping_sub(4);
+        self.probe_swi(resolved, call, regs).map_err(Fail::Unwind)?;
+        self.perform(number, regs)
     }
 
     /// Performs SWI `number`, any `OS_CallASWI` already resolved, however it

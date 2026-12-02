@@ -205,6 +205,8 @@ pub struct Memory {
     compatibility_on: bool,
     /// Where the next host page goes.
     host_next: u32,
+    /// The host's accesses go untold to a debugger's watches.
+    quiet: bool,
     pages: Pages,
     slots: slots::Slots,
     /// The space no slot's: application space mapping nothing, current
@@ -265,6 +267,7 @@ impl Memory {
             compatibility,
             compatibility_on: true,
             host_next: layout.host.start,
+            quiet: false,
             pages,
             slots: slots::Slots::new(),
             no_slot,
@@ -309,6 +312,53 @@ impl Memory {
             Rights::ReadWrite => true,
         };
         allowed.then_some((frame, (address % PAGE_SIZE) as usize))
+    }
+
+    /// The address space current.
+    pub(crate) const fn current_space(&self) -> tairix_riscos_arm::mmu::Space {
+        self.mmu.current_space()
+    }
+
+    /// The word at `address`, a multiple of four, as `space` maps it,
+    /// whichever space is current; none where it maps nothing there.
+    pub(crate) fn word_in(&self, space: Space, address: u32) -> Option<u32> {
+        let (frame, _) = self.mmu.lookup(Table::Space(space), address)?;
+        let words = self.mmu.words(frame)?;
+        words.get((address % PAGE_SIZE / 4) as usize).copied()
+    }
+
+    /// Watches each of `watches` for a debugger, and nothing else.
+    pub(crate) fn set_debug_watches(
+        &mut self,
+        watches: alloc::vec::Vec<tairix_riscos_arm::bus::Watch>,
+    ) {
+        self.mmu.set_watches(watches);
+    }
+
+    /// An access the host makes for the guest: a debugger's watches see it
+    /// as the guest's own, unless the session's debugger is looking.
+    pub(crate) fn tell_watches(&mut self, address: u32, length: u32, write: bool) {
+        if !self.quiet {
+            self.mmu.tell_watches(address, length, write);
+        }
+    }
+
+    /// Whether the host's accesses go untold to the watches: while the
+    /// session's debugger reads what its window shows, or the kernel moves a
+    /// context's own bytes. Answers the setting before, to be put back.
+    pub(crate) const fn set_quiet(&mut self, quiet: bool) -> bool {
+        core::mem::replace(&mut self.quiet, quiet)
+    }
+
+    /// The watched access seen and not yet reported, taken to be set aside
+    /// with the code that made it.
+    pub(crate) fn take_watched(&mut self) -> Option<tairix_riscos_arm::bus::Watched> {
+        tairix_riscos_arm::bus::Bus::watched(&mut self.mmu)
+    }
+
+    /// `seen` put back as the code that made it runs again.
+    pub(crate) fn put_watched(&mut self, seen: Option<tairix_riscos_arm::bus::Watched>) {
+        self.mmu.put_watched(seen);
     }
 
     /// `frame`'s words, as the SWIs read them.

@@ -1,0 +1,42 @@
+[package]
+name = "tairix-riscos-sound"
+description = "TAIRiX Bridge's sound system: SoundDMA, SoundChannels, SoundScheduler, SharedSound and the WaveSynth, StringLib and Percussion voices as RISC OS 5.30 has them, over guest memory, its output carried to the session's speaker. no_std, forbids unsafe."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The kernel: guest memory, SWIs, services, the module seam and the sound
+# device's interrupt.
+tairix-riscos-kernel = { path = "../kernel", version = "=0.0.0" }
+# The instructions a voice's header is built of.
+tairix-riscos-arm = { path = "../arm", version = "=0.0.0" }
+# The one resampler and the one sample conversion: the speaker's rate, and a
+# SharedSound handler's own.
+tairix-audio = { path = "../../../../../lib/audio", version = "=0.0.0" }
+# The sample formats the conversion is asked for.
+tairix-abi = { path = "../../../../../lib/abi", version = "=0.0.0" }
+# The noise the strings and drums start from.
+tairix-mix = { path = "../../../../../lib/mix", version = "=0.0.0" }
+# The numbers the commands read.
+tairix-obey = { path = "../../../../../lib/obey", version = "=0.0.0" }
+# The fallible buffers sound is carried in.
+tairix-util = { path = "../../../../../lib/util", version = "=0.0.0" }
+
+[dev-dependencies]
+# The seeded generator the fuzz harness draws from.
+tairix-fuzzseed = { path = "../../../../../tests/fuzzseed", version = "=0.0.0" }
+# FileSwitch's modules, which a session the corpus replays on holds.
+tairix-riscos-filing = { path = "../filing", version = "=0.0.0", features = ["test-support"] }
+# What a test's kernel is configured with: its zone, its pressure, its log
+# and its cache key.
+tairix-tz = { path = "../../../../../lib/tz", version = "=0.0.0" }
+tairix-reclaim = { path = "../../../../../lib/reclaim", version = "=0.0.0" }
+tairix-log = { path = "../../../../../lib/log", version = "=0.0.0" }
+tairix-hash = { path = "../../../../../lib/hash", version = "=0.0.0" }

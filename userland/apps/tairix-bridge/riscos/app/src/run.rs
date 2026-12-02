@@ -23,6 +23,9 @@
 extern crate alloc;
 
 #[cfg(freestanding)]
+#[path = "run/debugging.rs"]
+mod debugging;
+#[cfg(freestanding)]
 #[path = "run/files.rs"]
 mod files;
 #[cfg(freestanding)]
@@ -43,6 +46,9 @@ mod screen;
 #[cfg(freestanding)]
 #[path = "run/session.rs"]
 mod session;
+#[cfg(freestanding)]
+#[path = "run/speaker.rs"]
+mod speaker;
 
 #[cfg(freestanding)]
 tairix_rt::entry!(main);

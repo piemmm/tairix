@@ -35,7 +35,7 @@ pub(crate) struct RomModule {
 }
 
 /// The kernel's own built-in modules.
-const KERNEL: [&Builtin; 13] = [
+const KERNEL: [&Builtin; 14] = [
     &utility::UTILITY,
     &crate::resourcefs::RESOURCE_FS,
     &crate::territory::TERRITORY_MANAGER,
@@ -49,6 +49,7 @@ const KERNEL: [&Builtin; 13] = [
     &crate::callaswi::CALL_A_SWI,
     &crate::squash::SQUASH,
     &crate::buffers::BUFFER_MANAGER,
+    &crate::debugger::DEBUGGER,
 ];
 
 /// The first chunk an unplug bit is kept for.
@@ -222,7 +223,7 @@ impl Os<'_> {
         let Some(rom) = self.world.modules.roms.get(place).copied() else {
             return Err(self.no_memory());
         };
-        let (header, bits) = self.checked_header(rom.image, rom.size)?;
+        let (header, bits) = self.checked_header(rom.image, rom.size.saturating_sub(4))?;
         let shape = Shape {
             code: rom.image,
             header,

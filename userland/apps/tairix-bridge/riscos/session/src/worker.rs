@@ -647,6 +647,7 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
             }
             self.port.borrow_mut().take_commands(Some(0));
             self.take_moved();
+            self.apply_debug();
             self.apply_kept();
             let shown = self.show_waiting();
             match self.next_turn() {
@@ -666,13 +667,18 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
         self.port.borrow().running
     }
 
-    /// The machine's memory pressure and the desktop's text taken where they
-    /// moved: the session's caches held to the band, a `Desktop` font found
-    /// from now on set in the text.
+    /// The machine's memory pressure, the desktop's text and the speaker
+    /// taken where they moved: the session's caches held to the band, a
+    /// `Desktop` font found from now on set in the text, and the sound's next
+    /// buffer, which the speaker's demand paces, due as it now stands.
     fn take_moved(&mut self) {
-        let (pressure, font) = {
+        let (pressure, font, speaker) = {
             let mut port = self.port.borrow_mut();
-            (port.pressure.take(), port.font.take())
+            (
+                port.pressure.take(),
+                port.font.take(),
+                core::mem::take(&mut port.speaker_moved),
+            )
         };
         if let Some(band) = pressure {
             self.session.pressure(band);
@@ -681,6 +687,24 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
         if let Some(font) = font {
             self.kernel.os().set_desktop_font(font);
         }
+        if speaker {
+            self.session_due = self.kernel.os().deadlines().session;
+        }
+    }
+
+    /// The session's debugger's requests applied in order; one the probe
+    /// refuses ends the session.
+    fn apply_debug(&mut self) {
+        loop {
+            let Some(request) = self.port.borrow_mut().take_debug() else {
+                break;
+            };
+            if let Err(why) = self.kernel.os().debug(request) {
+                self.end(End::Violation(why));
+                return;
+            }
+        }
+        self.port.borrow_mut().tell_debug_taken();
     }
 
     /// The commands kept applied, as far as the session allows: a launch

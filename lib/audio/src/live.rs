@@ -13,13 +13,17 @@
 
 use alloc::vec::Vec;
 
-use tairix_abi::audio::{AudioNotify, OpenParams, StreamGrant, AUDIO_ENDPOINT, AUDIO_NOTIFY_LEN};
-use tairix_abi::driver::audio::Frames;
+use tairix_abi::audio::{
+    AudioNotify, OpenParams, StreamGrant, StreamRole, StreamState, Tenancy, AUDIO_ENDPOINT,
+    AUDIO_NOTIFY_LEN,
+};
+use tairix_abi::driver::audio::{ChannelMap, Frames, Rate, SampleFormat, StreamDirection};
 use tairix_abi::driver::audio_ring::{PcmGeometry, PcmRing};
 use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
 use tairix_abi::{Errno, Notice, NoticeTopic, ORIGIN_WIRE_LEN};
 use tairix_rt::shm::SharedRegion;
 
+use crate::backlog::Backlog;
 use crate::stream::{AudioTransport, OpenFailure, StreamClient, Written};
 
 /// Notifications a stream's mailbox holds from the service, its one sender,
@@ -269,6 +273,29 @@ impl LiveStream {
         self.client.write_at(&mut ring, at, samples)
     }
 
+    /// Publish `samples` after what the ring already holds: the bytes it
+    /// took, fewer where it filled.
+    ///
+    /// # Errors
+    ///
+    /// As [`StreamClient::write_at`].
+    pub fn append(&mut self, samples: &[u8]) -> Result<usize, Errno> {
+        let mut ring = PcmRing::bind(self.region.bytes_mut(), self.geometry)?;
+        let at = ring.producer_position()?;
+        let written = self.client.write_at(&mut ring, at, samples)?;
+        let frames = usize::try_from(written.sample_frames).map_err(|_| Errno::OutOfRange)?;
+        Ok(frames.saturating_mul(self.geometry.frame_bytes()))
+    }
+
+    /// The frames the ring holds that have not yet played.
+    ///
+    /// # Errors
+    ///
+    /// What the ring refuses when the service has corrupted its header.
+    pub fn queued(&mut self) -> Result<u32, Errno> {
+        self.ring()?.readable_frames()
+    }
+
     /// The next notification for this stream, never parking
     /// ([`StreamClient::take_notify`]).
     ///
@@ -291,6 +318,169 @@ impl LiveStream {
         let closed = self.client.close(transport);
         let released = transport.release(mailbox);
         closed.and(released)
+    }
+}
+
+/// What a program making its sound as it goes opens a stream as.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PlaybackRequest {
+    /// The rate asked for, in hertz.
+    pub rate: u32,
+    /// Whether only that rate will do; otherwise the rate granted is the
+    /// program's to meet.
+    pub exact_rate: bool,
+    /// The channels, signed 16-bit each.
+    pub channels: ChannelMap,
+    /// The latency asked for, in frames.
+    pub latency_frames: u32,
+    /// The most frames the stream's ring had no room for kept waiting.
+    pub backlog_frames: u32,
+}
+
+/// Why a program has no playback stream.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlaybackRefusal {
+    /// The rate asked for is none.
+    Rate(Errno),
+    /// The audio service would not give a stream.
+    Open(OpenFailure),
+    /// The stream granted is not signed 16-bit at the channels asked, or not
+    /// at the one rate that would do.
+    Shape,
+    /// The stream would not start.
+    Start(Errno),
+}
+
+/// A playback stream a program writes as it goes: what its ring has no room
+/// for waits and is played first, and how much both hold is the program's to
+/// pace by.
+pub struct Playback {
+    audio: RtAudio,
+    stream: LiveStream,
+    backlog: Backlog,
+}
+
+impl Playback {
+    /// The stream `request` asks for, started.
+    ///
+    /// # Errors
+    ///
+    /// [`PlaybackRefusal`]; a stream opened before the step that failed is
+    /// closed again first.
+    pub fn open(request: &PlaybackRequest) -> Result<Self, PlaybackRefusal> {
+        let mut audio = RtAudio::new();
+        let rate = Rate::new(request.rate).map_err(PlaybackRefusal::Rate)?;
+        let params = OpenParams {
+            device_id: 0,
+            direction: StreamDirection::Playback,
+            format: SampleFormat::S16,
+            rate,
+            channel_map: request.channels,
+            role: StreamRole::Media,
+            latency_target_frames: request.latency_frames,
+            tenancy: Tenancy::Caller,
+        };
+        let mut stream = LiveStream::open(&mut audio, &params).map_err(PlaybackRefusal::Open)?;
+        let grant = stream.client().grant();
+        let shaped = grant.format == SampleFormat::S16
+            && grant.channel_map == request.channels
+            && (!request.exact_rate || grant.rate.hz() == request.rate);
+        let started = if shaped {
+            stream
+                .client_mut()
+                .start(&mut audio, Frames::new(0))
+                .map_err(PlaybackRefusal::Start)
+        } else {
+            Err(PlaybackRefusal::Shape)
+        };
+        if let Err(refusal) = started {
+            let _ = stream.close(&mut audio);
+            return Err(refusal);
+        }
+        let backlog = Backlog::new(stream.geometry().frame_bytes(), request.backlog_frames);
+        Ok(Self {
+            audio,
+            stream,
+            backlog,
+        })
+    }
+
+    /// What the service granted: the rate, the latency, the ring.
+    #[must_use]
+    pub fn grant(&self) -> StreamGrant {
+        self.stream.client().grant()
+    }
+
+    /// The mailbox the stream's notices arrive in, for the program's own
+    /// wait-set.
+    #[must_use]
+    pub const fn notify_port(&self) -> u64 {
+        self.stream.notify_port()
+    }
+
+    /// The frames queued and not yet played, the backlog's counted; none
+    /// where the ring cannot be read.
+    pub fn queued(&mut self) -> Option<u32> {
+        let ring = self.stream.queued().ok()?;
+        Some(ring.saturating_add(self.backlog.frames()))
+    }
+
+    /// `samples` played after what is queued.
+    ///
+    /// # Errors
+    ///
+    /// The stream's refusal: what waited is let go with it.
+    pub fn play(&mut self, samples: &[u8]) -> Result<(), Errno> {
+        let stream = &mut self.stream;
+        self.backlog.play(samples, |bytes| stream.append(bytes))
+    }
+
+    /// What waits offered to the ring again, as a notice says it has room.
+    ///
+    /// # Errors
+    ///
+    /// The stream's refusal: what waited is let go with it.
+    pub fn feed(&mut self) -> Result<(), Errno> {
+        let stream = &mut self.stream;
+        self.backlog.feed(|bytes| stream.append(bytes))
+    }
+
+    /// What waits let go: the sound it belongs to has stopped.
+    pub fn forget(&mut self) {
+        self.backlog.forget();
+    }
+
+    /// Every notice taken, so the mailbox's readiness is spent.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::DeviceOffline`] where one says the device went away, and
+    /// [`Errno::BrokenPipe`] where one says the service stopped reading the
+    /// stream: either way it moves no frame again, and is to be closed.
+    pub fn drain_notices(&mut self) -> Result<(), Errno> {
+        let ours = self.stream.client().grant().stream_id;
+        let mut fate = Ok(());
+        while let Ok(Some(notice)) = self.stream.take_notify(&mut self.audio) {
+            match notice {
+                AudioNotify::StateChanged {
+                    stream_id,
+                    state: StreamState::DeviceLost,
+                    ..
+                } if stream_id == ours => fate = Err(Errno::DeviceOffline),
+                AudioNotify::StateChanged {
+                    stream_id,
+                    state: StreamState::Faulted,
+                    ..
+                } if stream_id == ours => fate = Err(Errno::BrokenPipe),
+                _ => {}
+            }
+        }
+        fate
+    }
+
+    /// The stream closed and its mailbox let go.
+    pub fn close(mut self) {
+        let _ = self.stream.close(&mut self.audio);
     }
 }
 

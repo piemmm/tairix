@@ -1,10 +1,10 @@
 # `tairix-machines`
 
-The machine library both emulators keep, `PCEmulator.app` and
-`OpenMicro.app`: the record of every machine, each machine's last screen and
-snapshot, the library window of machine cards, how a machine stands, the
-suspends that hold a window open until they are kept, the new-machine
-assistant and a card's menu. An application implements `record::Kept` for its
+The machine library the emulators keep, `PCEmulator.app`, `OpenMicro.app`
+and, for its debugger, `TAIRiXBridge.app`: the record of every machine, each
+machine's last screen and snapshot, the library window of machine cards, how
+a machine stands, the suspends that hold a window open until they are kept,
+the new-machine assistant, a card's menu and the debugger window's frame. An application implements `record::Kept` for its
 own machine and gives its models, its blob names and its bounds; everything
 else is this crate's, so the two emulators keep their machines alike.
 
@@ -31,8 +31,11 @@ store, and `window`, over the window channel.
 | `menu::Followed` | A menu kept up, restated only when what it shows changes. |
 | `menu::Effect` | The tube's effects a machine window's *Display* submenu turns on and off. |
 | `input` | Input held past a worker's credit, which TAIRiX Bridge's session holds its input in too: `INPUT_WINDOW`; an `InputQueue` of at most `QUEUE_MOST` of an application's own events (`Queued`), motion run together; a press taken only below the `RELEASES_KEPT` places a release may take and, refused, dropped with its release (`Dropped`); a release of every key that makes room in a full queue. |
+| `debugger::Frame` | A debugger window's frame: Continue, Break, Step, Step Over, Step Out and *Add Breakpoint…*, the status line and a notice in it until the next key or press (`notify`), the address fields over the listing and memory, the panes (`Shape`, `Layout`, and what a look reads for them), F5, F9, F10, F11 and Shift+F11, the wheel — a turn short of a line carried while it stays over a pane — the breakpoint list scrolled within its entries (`listed`), painting by the clip it is given, and one look out at a time with the latest winning (`want`, `answered`). What the panes say is the emulator's; `Pane` paints them and `Action` is what a press asks. |
+| `debugger::View` | What an emulator's debugger window shows, laid out by a `Frame`: its resize, input and painting, which the library's window hosts. |
+| `debugger::adding::Adding` | The dialog a breakpoint is added through over an emulator's `Kind`s: the kind, then where and what narrows it, answered as `Asked` for the emulator to read and refused under its fields (`refuse`). |
 | `store` (`rt`) | The library read, swept and drawn (`load`), a record or a state kept, a machine's blobs removed or copied, and a resume's snapshot read (`resumable`), all over the application's own store and off the loop. |
-| `window` (`rt`) | `LibraryWindow` and `SheetWindow`, the library window and an owner-modal dialog over it, each painted into a surface of its own and presented once a turn; `declare_bar` and `bar_ask`, the icon-bar presence; `delete_question`, the question a deletion asks first. |
+| `window` (`rt`) | `LibraryWindow` and `SheetWindow`, the library window and an owner-modal dialog over it (the assistant, or a debugger's `Adding`), each painted into a surface of its own and presented once a turn, a dialog redrawn whole when the desktop's look changes; `DebugWindow`, an emulator's debugger window hosting its `View` and the breakpoint dialog over it, what changed painted once a turn and what it asks handed to its owner as a `DebugEvent`; `declare_bar` and `bar_ask`, the icon-bar presence; `delete_question`, the question a deletion asks first. |
 
 ## Bounds
 

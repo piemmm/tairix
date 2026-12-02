@@ -153,6 +153,8 @@ const _: () = assert!(HANDLER_WORKSPACE as usize <= LONGEST);
 /// A context's own while another runs.
 pub(crate) struct Kept {
     processor: Parked,
+    /// A watched access its code made that was not yet reported.
+    watched: Option<tairix_riscos_arm::bus::Watched>,
     slot: Option<Slot>,
     screen: Option<ParkedArea>,
     env: Environment,
@@ -193,6 +195,13 @@ struct Entry {
 pub(crate) struct Contexts {
     entries: Vec<Entry>,
     current: usize,
+}
+
+impl Kept {
+    /// The stepping a debugger set for this context's code let go.
+    pub(crate) const fn release_debug(&mut self) {
+        self.processor.release_debug();
+    }
 }
 
 impl Contexts {
@@ -456,8 +465,10 @@ impl Os<'_> {
             Ok(()) => {
                 let contexts = &mut self.world.contexts;
                 let ended = contexts.current;
+                let gone = contexts.id(ended);
                 contexts.put(ended, Place::Free);
                 contexts.current = index;
+                crate::probe::session::forget(self, gone);
                 Ok(())
             }
             Err(error) => {
@@ -508,6 +519,7 @@ impl Os<'_> {
         let typing = Typing::new().ok_or(ContextError::NoMemory)?;
         let kept = Kept {
             processor: Parked::fresh(self.memory.layout().kernel_bits()),
+            watched: None,
             slot: None,
             screen: None,
             env: self.environment_at_reset(Buffers::NONE),
@@ -578,6 +590,9 @@ impl Os<'_> {
         if switched.is_err() {
             return Err(ContextError::Fault);
         }
+        let watched = self.memory.take_watched();
+        self.memory.put_watched(kept.watched.take());
+        kept.watched = watched;
         let processor = self.world.processor.park();
         self.world
             .processor
@@ -603,8 +618,11 @@ impl Os<'_> {
         world.extensions.exchange_context(&mut kept.extensions);
         let fpa_active = world.fp_emulator.own.active();
         world.processor.cpu().set_fpa_active(fpa_active);
-        self.exchange_guest_bytes(kept)
-            .map_err(|_| ContextError::Fault)
+        // The kernel's own copying, which no watch is to see as the program's.
+        let quiet = self.memory.set_quiet(true);
+        let exchanged = self.exchange_guest_bytes(kept);
+        self.memory.set_quiet(quiet);
+        exchanged.map_err(|_| ContextError::Fault)
     }
 
     /// The context's bytes in the guest exchanged for `kept`'s: its zero

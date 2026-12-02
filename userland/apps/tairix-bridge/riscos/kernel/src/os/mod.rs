@@ -152,6 +152,35 @@ pub trait Host {
         reply: &mut Vec<u8>,
         parking: bool,
     ) -> crate::relay::Relayed;
+
+    /// The speaker the session's sound plays through, if it has one; a host
+    /// with none hears nothing, and the session's sound runs to the clock.
+    fn speaker(&mut self) -> Option<crate::audio::Speaker> {
+        None
+    }
+
+    /// `frames`, signed 16-bit little-endian samples at the speaker's rate,
+    /// left then right, played after those before. A host with no speaker
+    /// drops them.
+    fn play(&mut self, _frames: &[u8]) {}
+
+    /// The session's sound has fallen silent until the next
+    /// [`Self::play`].
+    fn hush(&mut self) {}
+
+    /// The session's debugger's next request, waited for while the guest
+    /// stands stopped; none where the session ends first. A host with no
+    /// debugger has none.
+    fn debug_request(&mut self) -> Option<crate::probe::session::Request> {
+        None
+    }
+
+    /// Tells the session's debugger `report`.
+    fn debug_report(&mut self, _report: crate::probe::session::Report<'_>) {}
+
+    /// The session's debugger asked what it could not have: `why`. The
+    /// session ends.
+    fn debug_refused(&mut self, _why: &'static str) {}
 }
 
 /// What a session is made with.
@@ -411,6 +440,9 @@ pub struct World {
     /// The current context's relays for the SWI it performs.
     pub(crate) relays: crate::relay::Relays,
     pub(crate) show: Option<Show>,
+    /// The sound device `SoundDMA` attached while it is live.
+    pub(crate) sound: Option<&'static crate::audio::SoundDevice>,
+    pub(crate) probe: crate::probe::Probe,
 }
 
 impl World {
@@ -552,6 +584,8 @@ impl Kernel {
             running: false,
             relays: crate::relay::Relays::new(),
             show: config.show,
+            sound: None,
+            probe: crate::probe::Probe::new(),
         };
         let mut kernel = Self { memory, world };
         kernel.world.modules.install(installed)?;

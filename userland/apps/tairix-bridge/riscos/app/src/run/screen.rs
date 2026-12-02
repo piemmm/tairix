@@ -138,6 +138,7 @@ impl ScreenWindow {
                 fullscreen: false,
                 scaling,
                 paused: false,
+                debugging: false,
             },
             frame_damage: whole(width, height),
             border_owed: false,
@@ -216,6 +217,11 @@ impl ScreenWindow {
     /// Its context is paused, or let go on.
     pub const fn paused(&mut self, paused: bool) {
         self.shown.paused = paused;
+    }
+
+    /// Its session's debugger is open, or not.
+    pub const fn debugging(&mut self, open: bool) {
+        self.shown.debugging = open;
     }
 
     /// The picture is scaled `scaling` from now on.

@@ -2,6 +2,7 @@
 //! register file and the FPA handed across at each switch, as one register
 //! file serves both on a processor with both programmer's models.
 
+use tairix_riscos_arm::cpu::debug::{DebugUnit, Thread};
 use tairix_riscos_arm::cpu::{BadState, Context, Cpu, State};
 use tairix_riscos_arm::profile::{Profile, BIT26, BIT32};
 
@@ -11,11 +12,12 @@ use crate::memory::Bits;
 pub(crate) const PROFILES: usize = 2;
 
 /// A context's processors while another context's run: the profile it was
-/// running under, and each processor's context. A processor it never had
-/// is at reset when it next runs.
+/// running under, each processor's context, and what the debug unit kept
+/// for its code. A processor it never had is at reset when it next runs.
 pub(crate) struct Parked {
     current: Bits,
     cpus: [Option<Context>; PROFILES],
+    debug: Thread,
 }
 
 impl Parked {
@@ -24,7 +26,13 @@ impl Parked {
         Self {
             current: bits,
             cpus: [const { None }; PROFILES],
+            debug: Thread::RUNNING,
         }
+    }
+
+    /// The stepping a debugger set for this context's code let go.
+    pub(crate) const fn release_debug(&mut self) {
+        self.debug = self.debug.released();
     }
 }
 
@@ -109,15 +117,34 @@ impl Processor {
         if let Some(previous) = self.cpus[index(self.current)].as_mut() {
             previous.set_irq(false);
         }
-        self.current = bits;
+        let from = core::mem::replace(&mut self.current, bits);
+        self.carry_debug(from);
         Ok(())
     }
 
-    /// The processors' contexts, set aside for another context's.
-    pub(crate) fn park(&self) -> Parked {
+    /// The debug unit handed from the processor of `from` to the current
+    /// one, as the register file is: the two are one processor's two
+    /// programmer's models, so what a debugger set stops either.
+    fn carry_debug(&mut self, from: Bits) {
+        if from == self.current {
+            return;
+        }
+        if let Some(unit) = self.cpus[index(from)].as_mut().and_then(Cpu::detach_debug) {
+            self.cpu().put_debug(unit);
+        }
+    }
+
+    /// The processors' contexts, set aside for another context's, with what
+    /// the debug unit kept for the code they ran.
+    pub(crate) fn park(&mut self) -> Parked {
+        let debug = self
+            .cpu()
+            .debug_mut()
+            .map_or(Thread::RUNNING, DebugUnit::park);
         Parked {
             current: self.current,
             cpus: [&self.cpus[0], &self.cpus[1]].map(|cpu| cpu.as_ref().map(Cpu::context)),
+            debug,
         }
     }
 
@@ -140,7 +167,11 @@ impl Processor {
             cpu.resume(&context)?;
             cpu.set_irq(irq && bits == parked.current);
         }
-        self.current = parked.current;
+        let from = core::mem::replace(&mut self.current, parked.current);
+        self.carry_debug(from);
+        if let Some(unit) = self.cpu().debug_mut() {
+            unit.unpark(parked.debug);
+        }
         Ok(())
     }
 

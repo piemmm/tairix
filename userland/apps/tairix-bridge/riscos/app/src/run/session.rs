@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 
 use tairix_abi::driver::display::MAX_DAMAGE_RECTS;
 use tairix_abi::window_ipc::{CursorShape, WindowEvent, WindowSizing};
+use tairix_abi::Errno;
 use tairix_collections::OrderedMap;
 use tairix_crt::screen::Scaling;
 use tairix_display::fitted_damage;
@@ -34,8 +35,11 @@ use tairix_theme::Theme;
 use tairix_window::app::{self, Fitted, WindowPane};
 use tairix_window::{pointer_input_events, pointer_point, Desktop};
 
+use crate::debugging::{self, DebugWindow};
 use crate::front::{Client, APP_NAME};
 use crate::screen::{Asked, ScreenWindow};
+use crate::speaker::Speaker;
+use tairix_audio::live::Playback;
 
 /// A session's host.
 pub type SessionHost = Host<RtSessionChannel, LogSink>;
@@ -212,7 +216,12 @@ impl Telling {
                 context,
                 ending: ending_said(&ending),
             },
-            Event::Credit { .. } | Event::Damage { .. } | Event::Pointer { .. } => Self::Nothing,
+            Event::Credit { .. }
+            | Event::Damage { .. }
+            | Event::Pointer { .. }
+            | Event::Sound { .. }
+            | Event::Silent
+            | Event::Debug(_) => Self::Nothing,
         })
     }
 }
@@ -251,6 +260,12 @@ pub struct Session {
     screens_most: u64,
     /// The contexts whose screens were too large to show, said once each.
     unshown: Vec<Context>,
+    /// Its speaker, once its stream is had.
+    speaker: Option<Speaker>,
+    /// A stream let go, for the file worker to close off the window loop.
+    closing: Option<Playback>,
+    /// Its debugger's window, while open.
+    debugging: Option<DebugWindow>,
 }
 
 impl Session {
@@ -298,7 +313,81 @@ impl Session {
             busy: false,
             screens_most: 0,
             unshown: Vec::new(),
+            speaker: None,
+            closing: None,
+            debugging: None,
         })
+    }
+
+    /// Its speaker adopted and told to the worker; one for a session no
+    /// longer running is let go.
+    pub fn sounding(&mut self, speaker: Speaker) {
+        if self.running() {
+            self.speaker = Some(speaker);
+            self.tell_speaker();
+        } else {
+            self.close_later(speaker.release());
+        }
+    }
+
+    /// `playback` kept for the file worker to close.
+    fn close_later(&mut self, playback: Playback) {
+        // A session has one stream at a time; a second let go before the
+        // first is taken is closed here rather than lost.
+        if let Some(older) = self.closing.replace(playback) {
+            older.close();
+        }
+    }
+
+    /// The stream it let go, for the file worker to close.
+    pub const fn take_closing(&mut self) -> Option<Playback> {
+        self.closing.take()
+    }
+
+    /// Its speaker's notices came: what waits played, and the worker told how
+    /// it stands.
+    pub fn speaker_woke(&mut self) {
+        let woke = self.speaker.as_mut().map(Speaker::woke);
+        if let Some(Err(err)) = woke {
+            self.speaker_failed(err);
+        } else {
+            self.tell_speaker();
+        }
+    }
+
+    /// The worker told how the speaker stands, where that is news; its
+    /// notices let rest where nothing could be.
+    fn tell_speaker(&mut self) {
+        let rested = match (&mut self.stage, &mut self.speaker) {
+            (Stage::Running(host), Some(speaker)) => {
+                if let Some(standing) = speaker.news() {
+                    host.speaker(Some(standing));
+                }
+                speaker.rest()
+            }
+            _ => Ok(()),
+        };
+        if let Err(err) = rested {
+            self.speaker_failed(err);
+        }
+    }
+
+    /// The speaker's stream refused sound: closed, the worker told there is
+    /// none, and said.
+    fn speaker_failed(&mut self, err: Errno) {
+        self.let_speaker_go();
+        if let Stage::Running(host) = &mut self.stage {
+            host.speaker(None);
+        }
+        self.note(format!(
+            "The session went silent: its sound stream failed ({err})."
+        ));
+    }
+
+    fn let_speaker_go(&mut self) {
+        if let Some(speaker) = self.speaker.take() {
+            self.close_later(speaker.release());
+        }
     }
 
     /// Whether it ended since last asked: once, as its worker was let go.
@@ -474,10 +563,16 @@ impl Session {
     /// Everything the worker sent taken; what the front end must do for it
     /// pushed onto `needs`.
     pub fn pump(&mut self, around: &mut Around<'_>, needs: &mut Vec<Need>) {
+        let looks = around.looks();
+        let mut relaying = None;
         loop {
             let Stage::Running(host) = &mut self.stage else {
                 return;
             };
+            if let (Some(ask), Some(win)) = (relaying.take(), self.debugging.as_mut()) {
+                debugging::relay(win, ask, host, around.client, looks);
+            }
+            let shown = host.debugging();
             let telling = match host.told() {
                 Ok(None) => return,
                 Ok(Some(told)) => match told.event {
@@ -491,6 +586,28 @@ impl Session {
                         if let Some(screen) = self.screens.get_mut(&context) {
                             screen.pointer(around.client, shape.as_ref());
                         }
+                        continue;
+                    }
+                    Event::Sound { frames } => {
+                        let played = self.speaker.as_mut().map(|speaker| speaker.play(frames));
+                        if let Some(Err(err)) = played {
+                            self.speaker_failed(err);
+                        }
+                        continue;
+                    }
+                    Event::Silent => {
+                        if let Some(speaker) = self.speaker.as_mut() {
+                            speaker.silent();
+                        }
+                        self.tell_speaker();
+                        continue;
+                    }
+                    Event::Debug(ref said) => {
+                        relaying = self
+                            .debugging
+                            .as_mut()
+                            .filter(|_| shown)
+                            .and_then(|win| debugging::heard(win, said, looks));
                         continue;
                     }
                     ref event => Telling::of(event),
@@ -670,7 +787,8 @@ impl Session {
 
     /// `window` kept as `context`'s screen, or closed where there is no
     /// room to keep it.
-    fn keep_screen(&mut self, client: &mut Client, context: Context, window: ScreenWindow) {
+    fn keep_screen(&mut self, client: &mut Client, context: Context, mut window: ScreenWindow) {
+        window.debugging(self.debugging.is_some());
         if self.screens.try_reserve(1).is_err() {
             window.close(client);
             self.note(String::from(
@@ -749,6 +867,7 @@ impl Session {
         if self.members.sync(None, false, false).is_err() {
             app::report(APP_NAME, "a session's pipes could not be let go");
         }
+        self.let_speaker_go();
         self.tasks.boot_ended();
         self.tasks.clear_busy();
         if let Some(why) = &why {
@@ -782,6 +901,9 @@ impl Session {
 
     /// Every screen window closed, those waiting for a reset's launch too.
     pub fn close_screens(&mut self, client: &mut Client) {
+        if let Some(win) = self.debugging.take() {
+            win.close(client);
+        }
         while let Some((_, window)) = self.screens.pop_first() {
             window.close(client);
         }
@@ -790,11 +912,14 @@ impl Session {
         }
     }
 
-    /// The session ended by the user: its worker let go, its windows closed.
-    pub fn close(mut self, client: &mut Client) {
+    /// The session ended by the user: its worker let go, its windows closed;
+    /// the stream it let go, for the file worker to close.
+    #[must_use]
+    pub fn close(mut self, client: &mut Client) -> Option<Playback> {
         self.end(None);
         self.close_screens(client);
         let _ = self.pane.close(client);
+        self.closing.take()
     }
 
     /// When a screen next has timed work.
@@ -821,6 +946,17 @@ impl Session {
         };
         if window_id == self.pane.id() {
             self.own_event(around, event, needs);
+            return true;
+        }
+        if let Some(win) = self.debugging.as_mut().filter(|win| win.owns(window_id)) {
+            let looks = around.looks();
+            let host = match &mut self.stage {
+                Stage::Running(host) => Some(&mut **host),
+                Stage::Starting | Stage::Ended(_) => None,
+            };
+            if debugging::event(win, around.client, event, looks, host) {
+                self.close_debugger(around.client);
+            }
             return true;
         }
         let Some(context) = self.screen_of(window_id) else {
@@ -872,6 +1008,7 @@ impl Session {
                 let paused = !self.tasks.is_paused(context);
                 self.pause(context, paused);
             }
+            ScreenCommand::Debugger => self.open_debugger(around),
             ScreenCommand::Reset => {
                 if self.resetting.try_insert(context, ()).is_ok() {
                     self.quit(context);
@@ -881,6 +1018,59 @@ impl Session {
                     ));
                 }
             }
+        }
+    }
+
+    /// Its debugger opened, its probe put on the session; brought forward
+    /// where it is open.
+    fn open_debugger(&mut self, around: &mut Around<'_>) {
+        if let Some(win) = &self.debugging {
+            let _ = around.client.activate_window(win.id());
+            return;
+        }
+        let Stage::Running(host) = &mut self.stage else {
+            self.note(String::from(
+                "The debugger could not open: the session is not running.",
+            ));
+            return;
+        };
+        let opened = debugging::open(
+            (around.client, around.endpoint, around.desktop),
+            &self.tasks.title(),
+            host,
+        );
+        match opened {
+            Ok(win) => {
+                self.debugging = Some(win);
+                for screen in self.screens.values_mut() {
+                    screen.debugging(true);
+                }
+            }
+            Err(why) => self.note(format!("The debugger could not open: {why}.")),
+        }
+    }
+
+    /// Its debugger could not be drawn, `err` the desktop's refusal: closed,
+    /// and why said.
+    fn debugger_lost(&mut self, client: &mut Client, err: Errno) {
+        self.close_debugger(client);
+        self.note(format!(
+            "The debugger was closed: it could not be drawn ({err})."
+        ));
+    }
+
+    /// Its debugger closed, the probe taken off where the session runs.
+    fn close_debugger(&mut self, client: &mut Client) {
+        let Some(win) = self.debugging.take() else {
+            return;
+        };
+        let host = match &mut self.stage {
+            Stage::Running(host) => Some(&mut **host),
+            Stage::Starting | Stage::Ended(_) => None,
+        };
+        debugging::close(win, client, host);
+        for screen in self.screens.values_mut() {
+            screen.debugging(false);
         }
     }
 
@@ -958,6 +1148,12 @@ impl Session {
 
     /// The window `window` held back a present for a frame that came back.
     pub fn frame_returned(&mut self, client: &mut Client, window: u64) {
+        if let Some(win) = self.debugging.as_mut().filter(|win| win.owns(window)) {
+            if let Err(err) = win.frame_returned(client, window) {
+                self.debugger_lost(client, err);
+            }
+            return;
+        }
         if self.pane.id() == window {
             if let Err(err) = self.pane.present_deferred(client, &self.surface) {
                 app::report(
@@ -997,6 +1193,13 @@ impl Session {
         self.settle_pointer(around.client);
         for screen in self.screens.values_mut() {
             screen.paint(around.client, (scale, theme));
+        }
+        let presented = self
+            .debugging
+            .as_mut()
+            .map(|win| win.present(around.client, (scale, theme)));
+        if let Some(Err(err)) = presented {
+            self.debugger_lost(around.client, err);
         }
         if !self.owed && self.damage.is_empty() && !self.tasks.owes() {
             return;
@@ -1038,6 +1241,9 @@ impl Session {
     /// The desktop's look changed: everything painted again.
     pub fn relook(&mut self) {
         self.owed = true;
+        if let Some(win) = self.debugging.as_mut() {
+            win.relook();
+        }
     }
 }
 
