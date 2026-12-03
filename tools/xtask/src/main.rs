@@ -406,11 +406,15 @@ impl Context {
             .map_err(|err| err.to_string())
     }
 
-    /// Builds a `cargo` command rooted at the workspace.
+    /// Builds a `cargo` command rooted at the workspace, compiling without
+    /// incremental state as CI does: incremental compilation splits a crate
+    /// into other codegen units, which changes what is inlined, so a local
+    /// run would test other machine code than CI's.
     #[must_use]
     pub fn cargo(&self) -> Command {
         let mut cmd = Command::new(&self.cargo);
-        cmd.current_dir(&self.workspace_root);
+        cmd.current_dir(&self.workspace_root)
+            .env("CARGO_INCREMENTAL", "0");
         cmd
     }
 
@@ -843,6 +847,24 @@ mod tests {
 
     use super::*;
     use crate::process::WHILE_ITS_PARENT_RUNS;
+
+    /// The regression: a local run compiled guests incrementally where CI
+    /// does not, and an inlined poll loop that failed every CI run passed
+    /// every local one.
+    #[test]
+    fn every_cargo_the_pipeline_runs_compiles_as_ci_does() {
+        let ctx = Context {
+            workspace_root: PathBuf::from("/"),
+            cargo: OsString::from("cargo"),
+            children: Arc::new(Children::new(None)),
+        };
+        let cargo = ctx.cargo();
+        let incremental = cargo
+            .get_envs()
+            .find(|(name, _)| *name == "CARGO_INCREMENTAL")
+            .and_then(|(_, value)| value);
+        assert_eq!(incremental, Some(OsStr::new("0")));
+    }
 
     /// The regression: a step the run's end cut off was reported `FAILED`,
     /// which read as the step's own failure.

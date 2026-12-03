@@ -56,6 +56,7 @@ use core::cell::UnsafeCell;
 use tairix_arch_api::CpuId;
 
 use crate::apic::{DeliveryMode, Lapic, LapicMmio};
+use crate::apic_timer::PitError;
 use crate::protection::Protections;
 use tairix_arch_api::SmpError;
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
@@ -293,8 +294,15 @@ impl<'a> TrampolineFrame<'a> {
 /// `target_os = "none"` are PIT-based (see `apic_timer::PolledPit`);
 /// host tests pass a mock that records every call.
 pub trait Delay {
+    /// Why a delay could not be timed.
+    type Error;
+
     /// Spin for at least `us` microseconds.
-    fn delay_us(&mut self, us: u32);
+    ///
+    /// # Errors
+    ///
+    /// The time source's failure, after which nothing says the time passed.
+    fn delay_us(&mut self, us: u32) -> Result<(), Self::Error>;
 }
 
 /// Drive a single AP through the SDM-mandated INIT-deassert + INIT +
@@ -312,19 +320,28 @@ pub trait Delay {
 ///
 /// `vector` must be the SIPI vector for the trampoline frame — use
 /// [`sipi_vector()`].
+///
+/// # Errors
+///
+/// A gap the delay could not time before the first SIPI, which then leaves
+/// the AP unstarted. Once that SIPI is out the AP may be starting, so a gap
+/// failing after it only leaves out the second, which a started CPU ignores
+/// and one that is not answers no start.
 pub fn init_sipi_sipi<M: LapicMmio, D: Delay>(
     lapic: &mut Lapic<M>,
     delay: &mut D,
     target_apic_id: u32,
     vector: u8,
-) {
+) -> Result<(), D::Error> {
     lapic.send_init_deassert(target_apic_id);
-    delay.delay_us(10_000);
+    delay.delay_us(10_000)?;
     lapic.send_ipi(target_apic_id, DeliveryMode::Init, 0);
-    delay.delay_us(10_000);
+    delay.delay_us(10_000)?;
     lapic.send_ipi(target_apic_id, DeliveryMode::StartUp, vector);
-    delay.delay_us(200);
-    lapic.send_ipi(target_apic_id, DeliveryMode::StartUp, vector);
+    if delay.delay_us(200).is_ok() {
+        lapic.send_ipi(target_apic_id, DeliveryMode::StartUp, vector);
+    }
+    Ok(())
 }
 
 // --- Bare-metal helpers --------------------------------------------
@@ -393,6 +410,9 @@ pub enum StartCpuError {
     /// The AP answered that it does not offer these protections in force,
     /// so it did not join and was sent back to wait for a start-up.
     LacksProtections(Protections),
+    /// The PIT could not time a gap the start-up sequence needs before its
+    /// first SIPI, so the AP was never started.
+    UntimedStart(PitError),
 }
 
 impl StartCpuError {
@@ -405,6 +425,9 @@ impl StartCpuError {
             Self::NoKernelRoot => "no_kernel_root",
             Self::StartTimedOut => "ap_start_timed_out",
             Self::LacksProtections(_) => "ap_lacks_protections",
+            Self::UntimedStart(PitError::Absent) => "ap_start_pit_absent",
+            Self::UntimedStart(PitError::Stopped) => "ap_start_pit_stopped",
+            Self::UntimedStart(PitError::OutputOutOfStep) => "ap_start_pit_output_out_of_step",
         }
     }
 
@@ -421,7 +444,7 @@ impl From<StartCpuError> for SmpError {
         match err {
             StartCpuError::CpuIdOutOfRange => Self::InvalidCpu,
             StartCpuError::NoEntryInstalled | StartCpuError::NoKernelRoot => Self::NotReady,
-            StartCpuError::StartTimedOut => Self::StartRejected(0),
+            StartCpuError::StartTimedOut | StartCpuError::UntimedStart(_) => Self::StartRejected(0),
             StartCpuError::LacksProtections(_) => Self::LacksProtection,
         }
     }
@@ -698,23 +721,10 @@ struct PitDelay {
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 impl Delay for PitDelay {
-    fn delay_us(&mut self, us: u32) {
-        use crate::apic_timer::PortIo as _;
-        // PIT runs at 1.193182 MHz: ticks = us * 1_193_182 / 1_000_000.
-        // For `us` ≤ 54_925 the value fits in 16 bits; the bring-up uses
-        // 10_000 and 200, both well below.
-        #[allow(clippy::cast_possible_truncation)] // bounded by the comment above.
-        let reload = ((u64::from(us) * 1_193_182) / 1_000_000) as u16;
-        if reload == 0 {
-            return;
-        }
-        // Arm channel 2 one-shot, gate it, then poll the OUT bit.
-        let gate = self.pit.inb(0x61);
-        self.pit.outb(0x61, (gate & 0xFC) | 0x01);
-        self.pit.outb(0x43, 0xB0);
-        self.pit.outb(0x42, (reload & 0xFF) as u8);
-        self.pit.outb(0x42, (reload >> 8) as u8);
-        while self.pit.inb(0x61) & 0x20 == 0 {}
+    type Error = PitError;
+
+    fn delay_us(&mut self, us: u32) -> Result<(), PitError> {
+        crate::apic_timer::pit_delay(&mut self.pit, us)
     }
 }
 
@@ -806,7 +816,8 @@ pub unsafe fn start_secondary(target_apic_id: u32, cpu: CpuId) -> Result<(), Sta
     let mut delay = PitDelay {
         pit: crate::apic_timer::PolledPit,
     };
-    init_sipi_sipi(&mut lapic, &mut delay, target_apic_id, sipi_vector());
+    init_sipi_sipi(&mut lapic, &mut delay, target_apic_id, sipi_vector())
+        .map_err(StartCpuError::UntimedStart)?;
 
     // The answer comes once the AP has left the shared frame, so the next
     // start may reuse it.
@@ -852,13 +863,31 @@ mod tests {
         }
     }
 
-    /// Host-side delay mock recording every `delay_us` call in order.
+    /// Host-side delay mock recording every `delay_us` call in order, the
+    /// one at `fails` untimed.
     struct RecordingDelay {
         calls: Vec<u32>,
+        fails: Option<usize>,
+    }
+    impl RecordingDelay {
+        fn new() -> Self {
+            Self {
+                calls: Vec::new(),
+                fails: None,
+            }
+        }
     }
     impl Delay for RecordingDelay {
-        fn delay_us(&mut self, us: u32) {
+        type Error = PitError;
+
+        fn delay_us(&mut self, us: u32) -> Result<(), PitError> {
+            let untimed = self.fails == Some(self.calls.len());
             self.calls.push(us);
+            if untimed {
+                Err(PitError::Stopped)
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -1073,8 +1102,8 @@ mod tests {
     #[test]
     fn init_sipi_sipi_drives_documented_sequence() {
         let mut lapic = Lapic::new(RecordingLapic::new());
-        let mut delay = RecordingDelay { calls: Vec::new() };
-        init_sipi_sipi(&mut lapic, &mut delay, 3, sipi_vector());
+        let mut delay = RecordingDelay::new();
+        init_sipi_sipi(&mut lapic, &mut delay, 3, sipi_vector()).unwrap();
 
         // The sequence is: INIT-deassert, delay(10_000), INIT,
         // delay(10_000), SIPI, delay(200), SIPI.
@@ -1109,6 +1138,46 @@ mod tests {
             let icr_low = writes[i].1;
             assert_eq!(icr_low & 0x700, 0x600);
             assert_eq!(icr_low & 0xFF, u32::from(sipi_vector()));
+        }
+    }
+
+    /// The IPIs `init_sipi_sipi` sends, and what it returns, when the delay
+    /// numbered `fails` cannot be timed.
+    fn sequence_untimed_at(fails: usize) -> (usize, Result<(), PitError>) {
+        let mut lapic = Lapic::new(RecordingLapic::new());
+        let mut delay = RecordingDelay {
+            calls: Vec::new(),
+            fails: Some(fails),
+        };
+        let result = init_sipi_sipi(&mut lapic, &mut delay, 3, sipi_vector());
+        (lapic.mmio_mut().writes.len() / 2, result)
+    }
+
+    /// A gap that cannot be timed before the first SIPI starts nothing: the
+    /// AP, at most INIT-ed, waits for a start-up still.
+    #[test]
+    fn an_untimed_gap_before_the_first_sipi_sends_no_start_up() {
+        assert_eq!(sequence_untimed_at(0), (1, Err(PitError::Stopped)));
+        assert_eq!(sequence_untimed_at(1), (2, Err(PitError::Stopped)));
+    }
+
+    /// After the first SIPI the AP may be starting, so an untimed gap leaves
+    /// out only the second, and the start goes on to wait for its answer.
+    #[test]
+    fn an_untimed_gap_after_the_first_sipi_leaves_out_only_the_second() {
+        assert_eq!(sequence_untimed_at(2), (3, Ok(())));
+    }
+
+    #[test]
+    fn an_untimed_start_is_a_rejected_start_that_keeps_the_cpu() {
+        for error in [
+            PitError::Absent,
+            PitError::Stopped,
+            PitError::OutputOutOfStep,
+        ] {
+            let untimed = StartCpuError::UntimedStart(error);
+            assert!(!untimed.stops_cpu());
+            assert_eq!(SmpError::from(untimed), SmpError::StartRejected(0));
         }
     }
 

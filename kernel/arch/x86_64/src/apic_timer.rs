@@ -18,10 +18,13 @@
 //!
 //! This module exposes:
 //!
-//! * [`PortIo`] — trait wrapping the four PIT I/O ports the calibrator
-//!   uses (`0x40`, `0x42`, `0x43`, `0x61`). Production impl
+//! * [`PortIo`] — trait wrapping the three I/O ports PIT channel 2 is
+//!   driven through (`0x42`, `0x43`, `0x61`). Production impl
 //!   `PolledPit` is `#[cfg(target_os = "none")]`-only and wraps `in`
 //!   /`out` instructions with a documented `// SAFETY:` rationale.
+//! * [`calibrate`] — one window of channel 2, waited out for as long as
+//!   its count is seen to move, so a PIT that stops, or ports nothing
+//!   answers at, fail closed rather than hanging or calibrating nonsense.
 //! * [`compute_initial_count`] — the pure ticks-per-second → initial-
 //!   count math, host-unit-tested.
 //! * [`Calibration`] — the parameters produced by [`calibrate`] and
@@ -59,6 +62,20 @@ pub mod timer_mode {
     pub const ONE_SHOT: u32 = 0b00 << 17;
 }
 
+/// Why PIT channel 2 could not time a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PitError {
+    /// Nothing answers at its ports as an 8254 does, as on a machine built
+    /// without one.
+    Absent,
+    /// Its count did not move: the PIT's clock does not run, as where
+    /// firmware gates the 8254's.
+    Stopped,
+    /// Its count ran on past the window without its output, read through
+    /// port `0x61`, rising.
+    OutputOutOfStep,
+}
+
 /// Errors returned by the calibration helper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalibrationError {
@@ -70,17 +87,66 @@ pub enum CalibrationError {
     /// window — strongly suggests the LAPIC is not actually running
     /// (timer LVT still masked, divisor mis-programmed, or no MMIO).
     NoLapicTickDetected,
-    /// The PIT's output never rose: its clock does not run, as where
-    /// firmware gates the 8254's.
-    NoPitTickDetected,
+    /// The PIT could not time the window.
+    Pit(PitError),
     /// The TSC did not advance across the window.
     NoTscTickDetected,
 }
 
-/// The polls of the PIT's output a window may take, per microsecond, before
-/// the PIT is judged not to count: one every 7 ns, where a port read of the
-/// PIT takes hundreds.
-const PIT_POLLS_PER_MICROSECOND: u64 = 150;
+impl CalibrationError {
+    /// Stable cause string for audit records, naming the check that failed.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PeriodOutOfRange => "timer_calibration_window_out_of_range",
+            Self::NoLapicTickDetected => "timer_calibration_lapic_stopped",
+            Self::Pit(PitError::Absent) => "timer_calibration_pit_absent",
+            Self::Pit(PitError::Stopped) => "timer_calibration_pit_stopped",
+            Self::Pit(PitError::OutputOutOfStep) => "timer_calibration_pit_output_out_of_step",
+            Self::NoTscTickDetected => "timer_calibration_tsc_stopped",
+        }
+    }
+}
+
+impl From<PitError> for CalibrationError {
+    fn from(error: PitError) -> Self {
+        Self::Pit(error)
+    }
+}
+
+/// The 8254's command port.
+const PIT_COMMAND: u16 = 0x43;
+/// PIT channel 2's data port.
+const PIT_CHANNEL_2: u16 = 0x42;
+/// System control port B: bit 0 gates channel 2, bit 1 lets it drive the
+/// speaker, bit 5 reads its output.
+const PORT_B: u16 = 0x61;
+const CHANNEL_2_GATE: u8 = 1 << 0;
+const SPEAKER_ON: u8 = 1 << 1;
+const CHANNEL_2_OUTPUT: u8 = 1 << 5;
+/// Channel 2, its count written low byte then high, mode 0 (interrupt on
+/// terminal count), binary.
+const CHANNEL_2_ONE_SHOT: u8 = 0xB0;
+/// Latches channel 2's count, so its two bytes are read from one instant.
+const LATCH_CHANNEL_2: u8 = 0x80;
+/// Reads back channel 2's status byte, which carries its programming.
+const READ_BACK_STATUS_2: u8 = 0xE8;
+/// The status byte's copy of the command's access, mode and BCD bits.
+const STATUS_PROGRAMMING: u8 = 0x3F;
+
+/// Reads of channel 2's output between two samples of its count: the
+/// window's end is seen to one port read but for the rare sample, three.
+const OUTPUT_READS_PER_SAMPLE: u32 = 64;
+
+/// Unchanged samples in a row that show channel 2's count has stopped. A
+/// counting PIT moves every 838 ns, and the 16,384 port reads between that
+/// many samples take longer than that on any machine, an emulator that times
+/// its guest by the instructions it runs included.
+const STOPPED_SAMPLES: u32 = 256;
+
+/// The 16-bit count's whole range: what a first sample, taken before the
+/// count loaded, can put on the run ahead of the window's own ticks.
+const COUNT_RANGE: u32 = 1 << 16;
 
 /// PIT I/O port abstraction. Production uses [`PolledPit`]; tests use
 /// an in-memory mock (see the `tests` module, `#[cfg(test)]`-only).
@@ -223,8 +289,8 @@ pub fn compute_pit_reload(period_micros: u32) -> Result<u16, CalibrationError> {
 /// # Errors
 ///
 /// Returns [`CalibrationError`] if the PIT reload would not fit in
-/// 16 bits, or the PIT, the LAPIC counter or the TSC showed no progress
-/// during the window.
+/// 16 bits, the PIT could not time the window ([`PitError`]), or the LAPIC
+/// counter or the TSC showed no progress during it.
 pub fn calibrate<L: LapicMmio, P: PortIo, T: TscReader>(
     lapic: &mut Lapic<L>,
     pit: &mut P,
@@ -244,16 +310,7 @@ pub fn calibrate<L: LapicMmio, P: PortIo, T: TscReader>(
         .mmio_mut()
         .write(lapic_reg::TIMER_LVT, lvt_masked_oneshot);
 
-    // Arm PIT channel 2 in one-shot mode: write CW = 0xB0 (chan 2,
-    // access lobyte/hibyte, mode 0, binary), then the reload, low
-    // byte first.
-    // Gate channel 2 via port 0x61 bit 0; ensure the speaker (bit 1)
-    // stays off, and clear the gate before re-arming.
-    let gate = pit.inb(0x61);
-    pit.outb(0x61, (gate & 0xFC) | 0x01);
-    pit.outb(0x43, 0xB0);
-    pit.outb(0x42, (reload & 0xFF) as u8);
-    pit.outb(0x42, (reload >> 8) as u8);
+    arm_channel_2(pit, reload);
 
     // Start the LAPIC counter at its maximum value so we can measure
     // how many ticks pass during the PIT pulse.
@@ -261,11 +318,7 @@ pub fn calibrate<L: LapicMmio, P: PortIo, T: TscReader>(
         .mmio_mut()
         .write(lapic_reg::TIMER_INITIAL_COUNT, u32::MAX);
     let tsc_start = tsc.read();
-
-    // Port 0x61 bit 5 mirrors channel 2's OUT, which rises as the window
-    // ends; a PIT that never counts must not hang the boot.
-    let budget = u64::from(calibration_window_us) * PIT_POLLS_PER_MICROSECOND;
-    let ended = (0..budget).any(|_| (pit.inb(0x61) & 0x20) != 0);
+    let window = await_window(pit, reload);
     let tsc_end = tsc.read();
 
     // Stop the LAPIC counter by writing 0 to initial-count (SDM
@@ -273,17 +326,12 @@ pub fn calibrate<L: LapicMmio, P: PortIo, T: TscReader>(
     let current = lapic.mmio_mut().read(lapic_reg::TIMER_CURRENT_COUNT);
     lapic.mmio_mut().write(lapic_reg::TIMER_INITIAL_COUNT, 0);
 
-    if !ended {
-        return Err(CalibrationError::NoPitTickDetected);
-    }
+    window?;
+    confirm_present(pit)?;
     if current == u32::MAX {
         return Err(CalibrationError::NoLapicTickDetected);
     }
-    let ticks_observed = u64::from(u32::MAX - current);
-    // ticks_per_second = ticks_observed * 1_000_000 / calibration_window_us
-    // (multiply first to keep precision).
-    let ticks_per_second =
-        ticks_observed.saturating_mul(1_000_000) / u64::from(calibration_window_us);
+    let ticks_per_second = per_window(u64::from(u32::MAX - current), reload);
 
     let initial_count = compute_initial_count(ticks_per_second, target_period_us)?;
 
@@ -296,7 +344,7 @@ pub fn calibrate<L: LapicMmio, P: PortIo, T: TscReader>(
     if tsc_observed == 0 {
         return Err(CalibrationError::NoTscTickDetected);
     }
-    let tsc_per_second = tsc_observed.saturating_mul(1_000_000) / u64::from(calibration_window_us);
+    let tsc_per_second = per_window(tsc_observed, reload);
 
     Ok(Calibration {
         ticks_per_second,
@@ -304,6 +352,103 @@ pub fn calibrate<L: LapicMmio, P: PortIo, T: TscReader>(
         period_micros: target_period_us,
         tsc_per_second,
     })
+}
+
+/// `ticks` counted across a window of `reload` PIT ticks, per second: the
+/// window the PIT actually ran, never the period it was asked for, which a
+/// whole number of ticks only approximates.
+fn per_window(ticks: u64, reload: u16) -> u64 {
+    ticks.saturating_mul(PIT_FREQUENCY_HZ) / u64::from(reload)
+}
+
+/// Arms PIT channel 2 one-shot for `reload` ticks, gated on with the speaker
+/// it drives left off.
+fn arm_channel_2<P: PortIo>(pit: &mut P, reload: u16) {
+    let control = pit.inb(PORT_B);
+    pit.outb(
+        PORT_B,
+        (control & !(CHANNEL_2_GATE | SPEAKER_ON)) | CHANNEL_2_GATE,
+    );
+    pit.outb(PIT_COMMAND, CHANNEL_2_ONE_SHOT);
+    let [low, high] = reload.to_le_bytes();
+    pit.outb(PIT_CHANNEL_2, low);
+    pit.outb(PIT_CHANNEL_2, high);
+}
+
+fn channel_2_count<P: PortIo>(pit: &mut P) -> u16 {
+    pit.outb(PIT_COMMAND, LATCH_CHANNEL_2);
+    let low = pit.inb(PIT_CHANNEL_2);
+    let high = pit.inb(PIT_CHANNEL_2);
+    u16::from_le_bytes([low, high])
+}
+
+/// Waits out a window [`arm_channel_2`] armed for `reload` ticks: until
+/// channel 2's output rises as its count runs out, for as long as the count
+/// is seen to move. Its bound is the PIT's own progress, so the wait is the
+/// same however long a port read takes.
+fn await_window<P: PortIo>(pit: &mut P, reload: u16) -> Result<(), PitError> {
+    let limit = u32::from(reload) + COUNT_RANGE;
+    let mut last = channel_2_count(pit);
+    let mut ran: u32 = 0;
+    let mut unchanged = 0;
+    loop {
+        if (0..OUTPUT_READS_PER_SAMPLE).any(|_| pit.inb(PORT_B) & CHANNEL_2_OUTPUT != 0) {
+            return Ok(());
+        }
+        // Those reads followed the last sample, so a count it showed run
+        // past the window is one whose output never rose.
+        if ran > limit {
+            return Err(PitError::OutputOutOfStep);
+        }
+        let count = channel_2_count(pit);
+        let step = last.wrapping_sub(count);
+        last = count;
+        ran = ran.saturating_add(u32::from(step));
+        if step != 0 {
+            unchanged = 0;
+        } else {
+            unchanged += 1;
+            if unchanged == STOPPED_SAMPLES {
+                return Err(PitError::Stopped);
+            }
+        }
+    }
+}
+
+/// Whether an 8254 is what answered: port `0x61` holds the gate and speaker
+/// bits it was given, and channel 2 reports the mode it was programmed with.
+/// Ports nothing answers at read all ones, an output that is always high, so
+/// a window they end is no window at all. Asked after the window, so it
+/// costs the measurement nothing.
+fn confirm_present<P: PortIo>(pit: &mut P) -> Result<(), PitError> {
+    let gated = pit.inb(PORT_B) & (CHANNEL_2_GATE | SPEAKER_ON) == CHANNEL_2_GATE;
+    pit.outb(PIT_COMMAND, READ_BACK_STATUS_2);
+    let programmed =
+        pit.inb(PIT_CHANNEL_2) & STATUS_PROGRAMMING == CHANNEL_2_ONE_SHOT & STATUS_PROGRAMMING;
+    if gated && programmed {
+        Ok(())
+    } else {
+        Err(PitError::Absent)
+    }
+}
+
+/// Spins on PIT channel 2 for at least `us` microseconds, a window of at most
+/// its whole count at a time.
+///
+/// # Errors
+///
+/// The [`PitError`] of the window that could not be timed.
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+pub(crate) fn pit_delay<P: PortIo>(pit: &mut P, us: u32) -> Result<(), PitError> {
+    let mut left = (u64::from(us) * PIT_FREQUENCY_HZ).div_ceil(1_000_000);
+    while left > 0 {
+        let reload = u16::try_from(left).unwrap_or(u16::MAX);
+        arm_channel_2(pit, reload);
+        await_window(pit, reload)?;
+        confirm_present(pit)?;
+        left -= u64::from(reload);
+    }
+    Ok(())
 }
 
 /// Program the LAPIC timer in **one-shot** mode and leave it disarmed.
@@ -343,10 +488,9 @@ impl PortIo for PolledPit {
     fn inb(&mut self, port: u16) -> u8 {
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         {
-            // SAFETY: PIT ports 0x40-0x43 and 0x61 are architecturally
-            // present on every x86 platform TAIRiX targets; reading one
-            // has no side effect beyond the read, touches no memory,
-            // and clobbers nothing outside `al`.
+            // SAFETY: `in` touches no memory and clobbers nothing outside
+            // `al`; a port nothing answers at reads all ones, which the
+            // PIT window refuses.
             unsafe {
                 let value: u8;
                 core::arch::asm!(
@@ -395,74 +539,195 @@ mod tests {
     use super::*;
     extern crate std;
     use crate::apic::tests_support::MockLapicMmio;
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::vec::Vec;
+    use tairix_abi::time::NANOS_PER_SEC_U64;
 
-    /// Mock PIT that "completes" channel-2 after a fixed number of
-    /// polls; each poll increments a wall-clock-like counter that
-    /// also drives the LAPIC's current-count countdown via the
-    /// `LapicAdvancer` callback wired below.
-    pub struct MockPortIo {
-        pub outs: Vec<(u16, u8)>,
-        pub polls_until_done: u32,
-        pub polls: u32,
-        pub gate_state: u8,
+    /// What is wrong with a modelled PIT.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Fault {
+        None,
+        /// Its clock is gated: the count never moves.
+        Stopped,
+        /// Port `0x61` never shows the output rise.
+        OutputUnwired,
+        /// Nothing answers at any of the ports: every read is all ones.
+        Absent,
+        /// Port `0x61` answers, but nothing at channel 2, whose output floats
+        /// high.
+        ChannelAbsent,
     }
-    impl MockPortIo {
-        pub fn new(polls_until_done: u32) -> Self {
+
+    /// PIT channel 2 as an 8254 counts in mode 0, on a clock every port
+    /// access moves on by `ns_per_access`, as a machine that times its guest
+    /// by the instructions it runs does.
+    struct Pit8254 {
+        clock: Rc<Cell<u64>>,
+        ns_per_access: u64,
+        /// How long after its reload is written the count loads.
+        load_ns: u64,
+        /// What the count reads before a reload loads.
+        stale: u16,
+        fault: Fault,
+        /// One stall of the clock: the access it comes at, and its length.
+        stall: Option<(u64, u64)>,
+        accesses: u64,
+        port_b: u8,
+        outs: Vec<(u16, u8)>,
+        programming: u8,
+        low: Option<u8>,
+        armed: Option<(u16, u64)>,
+        latched: Vec<u8>,
+    }
+
+    impl Pit8254 {
+        fn new(clock: &Rc<Cell<u64>>, ns_per_access: u64) -> Self {
             Self {
+                clock: Rc::clone(clock),
+                ns_per_access,
+                load_ns: 0,
+                stale: 0x1234,
+                fault: Fault::None,
+                stall: None,
+                accesses: 0,
+                port_b: 0,
                 outs: Vec::new(),
-                polls_until_done,
-                polls: 0,
-                gate_state: 0,
+                programming: 0,
+                low: None,
+                armed: None,
+                latched: Vec::new(),
             }
         }
-    }
-    /// Test [`TscReader`] returning a deterministic ramp.
-    ///
-    /// Each call increments `current` by `step` and returns the new
-    /// value, so two consecutive samples in [`calibrate`] differ by
-    /// exactly `step` ticks. Tests pass a known `step` and assert on
-    /// the resulting `tsc_per_second` (`step * 1_000_000 /
-    /// calibration_window_us`), keeping the calibration deterministic
-    /// (no flaky tests).
-    pub struct MockTsc {
-        current: u64,
-        step: u64,
-    }
 
-    impl MockTsc {
-        pub fn new(start: u64, step: u64) -> Self {
-            Self {
-                current: start,
-                step,
-            }
+        fn access(&mut self) -> u64 {
+            self.accesses += 1;
+            let stalled = match self.stall {
+                Some((at, ns)) if at == self.accesses => ns,
+                _ => 0,
+            };
+            let now = self.clock.get() + self.ns_per_access + stalled;
+            self.clock.set(now);
+            now
+        }
+
+        /// The count and the output at `now`.
+        fn at(&self, now: u64) -> (u16, bool) {
+            let Some((reload, loads)) = self.armed.filter(|&(_, loads)| now >= loads) else {
+                return (self.stale, false);
+            };
+            let ticks = if self.fault != Fault::Stopped && self.port_b & CHANNEL_2_GATE != 0 {
+                (now - loads) * PIT_FREQUENCY_HZ / NANOS_PER_SEC_U64
+            } else {
+                0
+            };
+            let wrapped =
+                u16::try_from(ticks % u64::from(COUNT_RANGE)).expect("within the count's range");
+            (reload.wrapping_sub(wrapped), ticks >= u64::from(reload))
         }
     }
 
-    impl TscReader for MockTsc {
-        fn read(&mut self) -> u64 {
-            self.current = self.current.wrapping_add(self.step);
-            self.current
-        }
-    }
-
-    impl PortIo for MockPortIo {
+    impl PortIo for Pit8254 {
         fn inb(&mut self, port: u16) -> u8 {
-            if port == 0x61 {
-                self.polls += 1;
-                if self.polls >= self.polls_until_done {
-                    return self.gate_state | 0x20;
+            let now = self.access();
+            if self.fault == Fault::Absent {
+                return 0xFF;
+            }
+            match port {
+                PORT_B => {
+                    let (_, out) = self.at(now);
+                    let high = match self.fault {
+                        Fault::ChannelAbsent => true,
+                        Fault::OutputUnwired => false,
+                        _ => out,
+                    };
+                    self.port_b | if high { CHANNEL_2_OUTPUT } else { 0 }
                 }
-                return self.gate_state;
+                PIT_CHANNEL_2 if self.fault == Fault::ChannelAbsent => 0xFF,
+                PIT_CHANNEL_2 if !self.latched.is_empty() => self.latched.remove(0),
+                _ => 0,
             }
-            0
         }
+
         fn outb(&mut self, port: u16, value: u8) {
+            let now = self.access();
             self.outs.push((port, value));
-            if port == 0x61 {
-                self.gate_state = value & 0x01;
+            match (port, value) {
+                (PORT_B, _) => self.port_b = value & (CHANNEL_2_GATE | SPEAKER_ON),
+                (PIT_COMMAND, CHANNEL_2_ONE_SHOT) => {
+                    self.stale = self.at(now).0;
+                    self.programming = value & STATUS_PROGRAMMING;
+                    self.armed = None;
+                    self.low = None;
+                }
+                (PIT_COMMAND, LATCH_CHANNEL_2) if self.latched.is_empty() => {
+                    self.latched = self.at(now).0.to_le_bytes().to_vec();
+                }
+                (PIT_COMMAND, READ_BACK_STATUS_2) => {
+                    let out = if self.at(now).1 { 0x80 } else { 0 };
+                    self.latched.insert(0, out | self.programming);
+                }
+                (PIT_CHANNEL_2, byte) => match self.low.take() {
+                    None => self.low = Some(byte),
+                    Some(low) => {
+                        let reload = u16::from_le_bytes([low, byte]);
+                        self.armed = Some((reload, now + self.load_ns));
+                    }
+                },
+                _ => {}
             }
         }
+    }
+
+    /// A TSC counting `hz` on the PIT model's clock.
+    struct ClockTsc {
+        clock: Rc<Cell<u64>>,
+        hz: u64,
+    }
+
+    impl TscReader for ClockTsc {
+        fn read(&mut self) -> u64 {
+            let ticks =
+                u128::from(self.clock.get()) * u128::from(self.hz) / u128::from(NANOS_PER_SEC_U64);
+            u64::try_from(ticks).expect("a TSC reading")
+        }
+    }
+
+    const TSC_HZ: u64 = 3_000_000_000;
+    /// The boot's 10 ms window, and its reload.
+    const WINDOW_US: u32 = 10_000;
+    const RELOAD: u16 = 11_931;
+    /// A window short enough that the interpreter steps a nanosecond port
+    /// read through it quickly, and long enough for the old poll budget to
+    /// run out inside it.
+    const SHORT_WINDOW_US: u32 = 100;
+
+    /// A LAPIC whose counter has run `ticks` down.
+    fn lapic_after(ticks: u32) -> Lapic<MockLapicMmio> {
+        let mut lapic = Lapic::new(MockLapicMmio::default());
+        lapic
+            .mmio_mut()
+            .regs
+            .insert(lapic_reg::TIMER_CURRENT_COUNT, u32::MAX - ticks);
+        lapic
+    }
+
+    /// A window of `window_us` on `pit`, timing a 3 GHz TSC and a LAPIC that
+    /// ran 1 000 ticks.
+    fn calibrate_on(pit: &mut Pit8254, window_us: u32) -> Result<Calibration, CalibrationError> {
+        let mut tsc = ClockTsc {
+            clock: Rc::clone(&pit.clock),
+            hz: TSC_HZ,
+        };
+        calibrate(&mut lapic_after(1_000), pit, &mut tsc, window_us, 1_000)
+    }
+
+    fn assert_within_ppm(measured: u64, expected: u64, ppm: u64) {
+        let error = measured.abs_diff(expected);
+        assert!(
+            error * 1_000_000 <= expected * ppm,
+            "{measured} is not within {ppm} ppm of {expected}"
+        );
     }
 
     #[test]
@@ -502,88 +767,212 @@ mod tests {
     }
 
     #[test]
-    fn calibrate_records_pit_program_sequence() {
-        let mut lapic = Lapic::new(MockLapicMmio::default());
-        // Pre-load LAPIC current-count so the calibration sees a decrement.
-        lapic
-            .mmio_mut()
-            .regs
-            .insert(lapic_reg::TIMER_CURRENT_COUNT, u32::MAX - 1_000);
-        let mut pit = MockPortIo::new(1);
-
-        let mut tsc = MockTsc::new(0, 250_000); // 250k ticks between two reads
-        let cal = calibrate(&mut lapic, &mut pit, &mut tsc, 10_000, 1_000).unwrap();
-        // PIT outs must include the 0xB0 control word and the 11_931
-        // reload (low byte 0x9B, high byte 0x2E).
-        let cw = pit.outs.iter().any(|(p, v)| *p == 0x43 && *v == 0xB0);
-        let lo = pit.outs.iter().any(|(p, v)| *p == 0x42 && *v == 0x9B);
-        let hi = pit.outs.iter().any(|(p, v)| *p == 0x42 && *v == 0x2E);
-        assert!(cw && lo && hi, "PIT was not armed: {:?}", pit.outs);
-
-        // ticks_observed=1000 over 10ms -> 100_000 ticks/sec; 1ms -> 100.
-        assert_eq!(cal.ticks_per_second, 100_000);
+    fn calibrate_programs_channel_2_and_rates_the_window_it_ran() {
+        let mut pit = Pit8254::new(&Rc::default(), 500);
+        let cal = calibrate_on(&mut pit, WINDOW_US).unwrap();
+        // Gated on with the speaker off, one-shot, the reload low byte first.
+        assert_eq!(
+            pit.outs[..4],
+            [
+                (PORT_B, CHANNEL_2_GATE),
+                (PIT_COMMAND, CHANNEL_2_ONE_SHOT),
+                (PIT_CHANNEL_2, 0x9B),
+                (PIT_CHANNEL_2, 0x2E),
+            ]
+        );
+        // Over the 11 931 ticks the PIT ran, not the 10 ms asked for.
+        assert_eq!(
+            cal.ticks_per_second,
+            1_000 * PIT_FREQUENCY_HZ / u64::from(RELOAD)
+        );
         assert_eq!(cal.initial_count, 100);
         assert_eq!(cal.period_micros, 1_000);
-        // The MockTsc advances `step` ticks per read, so the two reads
-        // inside `calibrate` yield a delta of exactly one `step`. Over
-        // a 10 ms window that is `step * 100` ticks/sec.
-        assert_eq!(cal.tsc_per_second, 250_000 * 100);
+        assert_within_ppm(cal.tsc_per_second, TSC_HZ, 250);
+    }
+
+    /// The runner's failure: a machine that times its guest by its
+    /// instructions gives a port read a nanosecond, and the window must still
+    /// be waited out.
+    #[test]
+    fn calibrate_waits_out_the_window_however_little_time_a_port_read_takes() {
+        let mut pit = Pit8254::new(&Rc::default(), 1);
+        let cal = calibrate_on(&mut pit, SHORT_WINDOW_US).expect("the window, waited out");
+        assert_within_ppm(cal.tsc_per_second, TSC_HZ, 50);
     }
 
     #[test]
-    fn calibrate_detects_no_lapic_progress() {
-        let mut lapic = Lapic::new(MockLapicMmio::default());
-        // Leave current-count at default u32::MAX so the loop sees no
-        // decrement. (MockLapicMmio::read returns 0 by default; we
-        // pre-load u32::MAX to make the "no decrement" condition real.)
-        lapic
-            .mmio_mut()
-            .regs
-            .insert(lapic_reg::TIMER_CURRENT_COUNT, u32::MAX);
-        let mut pit = MockPortIo::new(1);
-        let mut tsc = MockTsc::new(0, 1);
-        assert_eq!(
-            calibrate(&mut lapic, &mut pit, &mut tsc, 10_000, 1_000).err(),
-            Some(CalibrationError::NoLapicTickDetected),
-        );
+    fn calibrate_rates_the_window_where_a_port_read_is_slow() {
+        let mut pit = Pit8254::new(&Rc::default(), 2_000);
+        let cal = calibrate_on(&mut pit, WINDOW_US).expect("the window");
+        assert_within_ppm(cal.tsc_per_second, TSC_HZ, 1_000);
     }
 
-    /// A PIT that never counts ends the window as a refusal, its LAPIC
-    /// counter stopped, rather than a boot spinning for ever.
+    /// A first sample can come before the count loads, reading what it held.
+    #[test]
+    fn calibrate_takes_a_first_sample_from_before_the_count_loaded() {
+        for stale in [0, 1, RELOAD, 0x8000, u16::MAX] {
+            let mut pit = Pit8254::new(&Rc::default(), 10);
+            pit.load_ns = 838;
+            pit.stale = stale;
+            calibrate_on(&mut pit, SHORT_WINDOW_US)
+                .unwrap_or_else(|error| panic!("{stale:#x}: {error:?}"));
+        }
+    }
+
+    /// A host that takes the CPU away mid-window, as a loaded one running an
+    /// emulator does, stretches the measurement but refuses nothing: not
+    /// before the first sample, inside it, nor among the output's reads.
+    #[test]
+    fn calibrate_rides_out_a_long_stall_between_two_port_reads() {
+        for at in [6, 7, 9, 100] {
+            let mut pit = Pit8254::new(&Rc::default(), 10);
+            pit.stall = Some((at, 60_000_000));
+            calibrate_on(&mut pit, WINDOW_US)
+                .unwrap_or_else(|error| panic!("a stall at access {at}: {error:?}"));
+        }
+    }
+
+    /// Firmware can gate the PIT's clock: the window then fails closed, its
+    /// LAPIC counter stopped, after a bounded wait rather than for ever.
     #[test]
     fn calibrate_fails_closed_on_a_pit_that_never_counts() {
-        let mut lapic = Lapic::new(MockLapicMmio::default());
-        lapic
-            .mmio_mut()
-            .regs
-            .insert(lapic_reg::TIMER_CURRENT_COUNT, u32::MAX - 1_000);
-        let mut pit = MockPortIo::new(u32::MAX);
-        let mut tsc = MockTsc::new(0, 1);
+        let mut pit = Pit8254::new(&Rc::default(), 1);
+        pit.fault = Fault::Stopped;
+        let mut lapic = lapic_after(1_000);
+        let mut tsc = ClockTsc {
+            clock: Rc::clone(&pit.clock),
+            hz: TSC_HZ,
+        };
         assert_eq!(
-            calibrate(&mut lapic, &mut pit, &mut tsc, 100, 10).err(),
-            Some(CalibrationError::NoPitTickDetected),
+            calibrate(&mut lapic, &mut pit, &mut tsc, 10_000, 1_000).err(),
+            Some(CalibrationError::Pit(PitError::Stopped)),
         );
-        // The gate's read, then the window's budget.
-        assert_eq!(u64::from(pit.polls), 1 + 100 * PIT_POLLS_PER_MICROSECOND);
+        // Arming, the first sample, then each unchanged one after its reads.
+        let per_sample = u64::from(OUTPUT_READS_PER_SAMPLE) + 3;
+        assert_eq!(
+            pit.accesses,
+            5 + 3 + u64::from(STOPPED_SAMPLES) * per_sample
+        );
         assert_eq!(
             lapic.mmio_mut().regs.get(&lapic_reg::TIMER_INITIAL_COUNT),
             Some(&0)
         );
     }
 
+    /// Ports nothing answers at read all ones, an output high from the
+    /// start; the window they end is refused, never rated.
+    #[test]
+    fn calibrate_refuses_ports_no_pit_answers_at() {
+        let mut nothing = Pit8254::new(&Rc::default(), 1);
+        nothing.fault = Fault::Absent;
+        assert_eq!(
+            calibrate_on(&mut nothing, WINDOW_US).err(),
+            Some(CalibrationError::Pit(PitError::Absent))
+        );
+        let mut no_channel = Pit8254::new(&Rc::default(), 1);
+        no_channel.fault = Fault::ChannelAbsent;
+        assert_eq!(
+            calibrate_on(&mut no_channel, WINDOW_US).err(),
+            Some(CalibrationError::Pit(PitError::Absent))
+        );
+    }
+
+    /// A count that runs while port 0x61 never shows the output rise is
+    /// given up once it has run past the window, not waited on for ever.
+    #[test]
+    fn calibrate_fails_closed_on_an_output_that_never_rises() {
+        let mut pit = Pit8254::new(&Rc::default(), 1_000);
+        pit.fault = Fault::OutputUnwired;
+        assert_eq!(
+            calibrate_on(&mut pit, WINDOW_US).err(),
+            Some(CalibrationError::Pit(PitError::OutputOutOfStep))
+        );
+        // Past the window and one range of the count, by under a sample's
+        // stride and its reads.
+        let ran = pit.clock.get() * PIT_FREQUENCY_HZ / NANOS_PER_SEC_U64;
+        let limit = u64::from(RELOAD) + u64::from(COUNT_RANGE);
+        assert!((limit..limit + 200).contains(&ran), "{ran} ticks");
+    }
+
+    #[test]
+    fn calibrate_detects_no_lapic_progress() {
+        let mut pit = Pit8254::new(&Rc::default(), 500);
+        let mut tsc = ClockTsc {
+            clock: Rc::clone(&pit.clock),
+            hz: TSC_HZ,
+        };
+        assert_eq!(
+            calibrate(&mut lapic_after(0), &mut pit, &mut tsc, 10_000, 1_000).err(),
+            Some(CalibrationError::NoLapicTickDetected),
+        );
+    }
+
     #[test]
     fn calibrate_detects_a_tsc_that_never_advances() {
-        let mut lapic = Lapic::new(MockLapicMmio::default());
-        lapic
-            .mmio_mut()
-            .regs
-            .insert(lapic_reg::TIMER_CURRENT_COUNT, u32::MAX - 1_000);
-        let mut pit = MockPortIo::new(1);
-        let mut tsc = MockTsc::new(7, 0);
+        let mut pit = Pit8254::new(&Rc::default(), 500);
+        let mut tsc = ClockTsc {
+            clock: Rc::clone(&pit.clock),
+            hz: 0,
+        };
         assert_eq!(
-            calibrate(&mut lapic, &mut pit, &mut tsc, 10_000, 1_000).err(),
+            calibrate(&mut lapic_after(1_000), &mut pit, &mut tsc, 10_000, 1_000).err(),
             Some(CalibrationError::NoTscTickDetected),
         );
+    }
+
+    /// A boot record names the check that refused calibration, so its log
+    /// says which one, never just that one did.
+    #[test]
+    fn every_calibration_refusal_has_its_own_cause() {
+        let causes = [
+            CalibrationError::PeriodOutOfRange,
+            CalibrationError::NoLapicTickDetected,
+            CalibrationError::Pit(PitError::Absent),
+            CalibrationError::Pit(PitError::Stopped),
+            CalibrationError::Pit(PitError::OutputOutOfStep),
+            CalibrationError::NoTscTickDetected,
+        ]
+        .map(CalibrationError::as_str);
+        for (seen, cause) in causes.iter().enumerate() {
+            assert!(cause.starts_with("timer_calibration_"), "{cause}");
+            assert!(!causes[..seen].contains(cause), "{cause} twice");
+        }
+    }
+
+    /// A delay lasts at least its span, in windows of at most the whole
+    /// count; none is no window at all.
+    #[test]
+    fn a_pit_delay_lasts_at_least_its_span() {
+        for us in [0, 1, 200, 10_000, 54_925, 54_926, 120_000] {
+            let mut pit = Pit8254::new(&Rc::default(), 5_000);
+            pit_delay(&mut pit, us).unwrap();
+            assert!(
+                pit.clock.get() >= u64::from(us) * 1_000,
+                "{us} µs took {} ns",
+                pit.clock.get()
+            );
+            let windows = pit
+                .outs
+                .iter()
+                .filter(|&&out| out == (PIT_COMMAND, CHANNEL_2_ONE_SHOT))
+                .count();
+            let ticks = (u64::from(us) * PIT_FREQUENCY_HZ).div_ceil(1_000_000);
+            assert_eq!(
+                u64::try_from(windows).unwrap(),
+                ticks.div_ceil(u64::from(u16::MAX)),
+                "{us} µs"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pit_delay_fails_closed_where_the_pit_cannot_time_it() {
+        let mut stopped = Pit8254::new(&Rc::default(), 10);
+        stopped.fault = Fault::Stopped;
+        assert_eq!(pit_delay(&mut stopped, 10_000), Err(PitError::Stopped));
+        let mut absent = Pit8254::new(&Rc::default(), 10);
+        absent.fault = Fault::Absent;
+        assert_eq!(pit_delay(&mut absent, 10_000), Err(PitError::Absent));
     }
 
     #[test]

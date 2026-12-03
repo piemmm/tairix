@@ -52,7 +52,7 @@ use tairix_abi::sysinfo::{DmaUnitFamily, DmaUnitState};
 use tairix_abi::SYSCALL_MAX_ARGS;
 use tairix_arch_x86_64::acpi::{self, MadtEntry};
 use tairix_arch_x86_64::apic::{IoApic, Lapic, LocalApic, VolatileIoApicMmio};
-use tairix_arch_x86_64::apic_timer::{self, Calibration, PolledPit, Rdtsc};
+use tairix_arch_x86_64::apic_timer::{self, Calibration, CalibrationError, PolledPit, Rdtsc};
 use tairix_arch_x86_64::bootinfo::BootData;
 use tairix_arch_x86_64::bootmemory;
 use tairix_arch_x86_64::cpuid::CpuidLimit;
@@ -181,8 +181,8 @@ pub enum BootError {
     PercpuStorageRegister,
     /// `percpu::init` rejected the BSP.
     PercpuInit,
-    /// LAPIC-timer calibration against the PIT failed.
-    TimerCalibration,
+    /// LAPIC-timer calibration against the PIT failed, for this reason.
+    TimerCalibration(CalibrationError),
     /// The per-CPU preemption one-shots could not be published: no memory,
     /// or published already.
     OneShotsPublish,
@@ -246,7 +246,7 @@ impl BootError {
             Self::BspLapicMissing => "bsp_lapic_missing",
             Self::PercpuStorageRegister => "percpu_storage_register_failed",
             Self::PercpuInit => "percpu_init_failed",
-            Self::TimerCalibration => "timer_calibration_failed",
+            Self::TimerCalibration(error) => error.as_str(),
             Self::OneShotsPublish => "one_shots_publish_failed",
             Self::PreemptInit => "preempt_init_failed",
             Self::SyscallInit => "syscall_init_failed",
@@ -605,7 +605,7 @@ pub unsafe fn bring_up_bsp(
         PREEMPT_CALIBRATION_WINDOW_US,
         PREEMPT_PERIOD_US,
     )
-    .map_err(|_| BootError::TimerCalibration)?;
+    .map_err(BootError::TimerCalibration)?;
 
     // 4. The RSDP, from the boot info parsed in step 1c.
     //

@@ -21,7 +21,11 @@ rules, it points to them.
 3. Run `cargo xtask ci` locally before pushing. The same command runs in
    CI and must be green. It runs each test exactly once, on a developer
    machine and a CI runner alike ([§7][test]); the flake-hunting
-   repetition lives in the time-limited GitHub soaks, not in `ci`.
+   repetition lives in the time-limited GitHub soaks, not in `ci`. Every
+   cargo xtask runs compiles without incremental state, as CI does, so a
+   local run tests the machine code CI tests: incremental compilation
+   inlines differently, and how much guest time a loop takes depends on
+   what was inlined into it.
 4. Update documentation in the same commit as the code it describes —
    rustdoc on every public item and the relevant page in `docs/src/`.
 5. A workflow names each action by its release's full commit SHA, the
