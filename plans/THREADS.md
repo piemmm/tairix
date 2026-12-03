@@ -237,9 +237,10 @@ the machine overcommit.
 the teardown); `futex.rs` (each thread's `FutexWaiter`, made with its gate and
 linked into the arrival-ordered chain of a per-CPU-sized bucket array, so a
 wait needs no memory; timeouts arm the thread's own row on
-`FUTEX_TIMER_WAITQ`; the bucket table is fixed by its first use, so boot sizes
-it before any thread can wait and a later sizing is refused rather than
-stranding a linked waiter in a bucket no waker looks in); the four
+`FUTEX_TIMER_WAITQ`; the bucket table and the hash key it indexes under are
+fixed by its first use, so boot sizes it before any thread can wait, and a
+later sizing or key moves nothing rather than stranding a linked waiter in a
+bucket no waker looks in); the four
 handlers, each validating its addresses through the fault-aware copy boundary;
 and decision 10's group fan-out.
 

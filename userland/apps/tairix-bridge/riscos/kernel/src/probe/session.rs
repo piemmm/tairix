@@ -699,10 +699,19 @@ impl Os<'_> {
 
     /// The line at `address`, in ARM or Thumb, as the processor executes it,
     /// if it can be read: a Thumb line at IT state `itstate`, which moves on
-    /// to the next line's.
-    fn line_at(&mut self, address: u32, thumb: bool, itstate: &mut u8) -> Option<Line> {
+    /// to the next line's, or at the stopped processor's own where `stopped`,
+    /// its PC and IT state, says it stands there.
+    fn line_at(
+        &mut self,
+        address: u32,
+        thumb: bool,
+        (itstate, stopped): (&mut u8, (u32, u8)),
+    ) -> Option<Line> {
         let mut text = Text(Vec::new());
         let profile = self.world.processor.cpu().profile();
+        if address == stopped.0 {
+            *itstate = stopped.1;
+        }
         let (length, encoding, listing): (u8, u32, Listing) = if thumb {
             let halves = self.thumb_halves(address)?;
             let names = &mut LookNames(self);
@@ -734,8 +743,8 @@ impl Os<'_> {
     /// The listing around `code`: up to `before` lines ending there and
     /// `after` from it; how many lie before it, and the lines. Lines before
     /// an unreadable one are dropped. Thumb lines are read at the IT state
-    /// the instructions before them leave, from the stopped context's own at
-    /// its PC.
+    /// the instructions before them leave, and the line at the stopped
+    /// context's PC at its own.
     fn listing(&mut self, code: u32, thumb: bool, (before, after): (u8, u8)) -> (u8, Vec<Line>) {
         let unit: u32 = if thumb { 2 } else { 4 };
         let code = code & !(unit - 1);
@@ -749,10 +758,12 @@ impl Os<'_> {
         if lines.try_reserve_exact(wanted).is_err() {
             return (0, lines);
         }
+        let cpu = self.world.processor.cpu();
+        let stopped = (cpu.pc(), psr::itstate(cpu.cpsr()));
         let mut itstate = 0;
         let mut at = start;
         while at.wrapping_sub(start) < code.wrapping_sub(start) {
-            if let Some(line) = self.line_at(at, thumb, &mut itstate) {
+            if let Some(line) = self.line_at(at, thumb, (&mut itstate, stopped)) {
                 at = at.wrapping_add(u32::from(line.length));
                 lines.push(line);
             } else {
@@ -763,13 +774,9 @@ impl Os<'_> {
         }
         let found = u8::try_from(lines.len()).unwrap_or(before).min(before);
         lines.truncate(usize::from(found));
-        let cpu = self.world.processor.cpu();
-        if cpu.pc() == code {
-            itstate = psr::itstate(cpu.cpsr());
-        }
         let mut at = code;
         while lines.len() < usize::from(found) + usize::from(after) {
-            let Some(line) = self.line_at(at, thumb, &mut itstate) else {
+            let Some(line) = self.line_at(at, thumb, (&mut itstate, stopped)) else {
                 break;
             };
             at = at.wrapping_add(u32::from(line.length));

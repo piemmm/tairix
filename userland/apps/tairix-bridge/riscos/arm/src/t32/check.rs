@@ -161,7 +161,8 @@ fn wide(row: &Row, op: &Op) -> bool {
         | Op::Saturate { .. }
         | Op::Bitfield { .. }
         | Op::StatusWrite { .. }
-        | Op::ReturnFromException { .. } => check::shared(op),
+        | Op::ReturnFromException { .. }
+        | Op::SaveState { .. } => check::shared(op),
         Op::Coprocessor { .. }
         | Op::CoprocessorRegister { .. }
         | Op::CoprocessorRegisters { .. }
@@ -235,7 +236,6 @@ fn wide(row: &Row, op: &Op) -> bool {
         | Op::Swap { .. }
         | Op::SetEndian { .. }
         | Op::SetPan { .. }
-        | Op::SaveState { .. }
         | Op::FpaDyadic { .. }
         | Op::FpaMonadic { .. }
         | Op::FpaRegister { .. }

@@ -44,7 +44,6 @@ mod program {
 
     use tairix_abi::appdata_ipc::BlobMode;
     use tairix_abi::driver::audio::ChannelMap;
-    use tairix_abi::waitset::WaitSetOp;
     use tairix_abi::window_ipc::{
         AlertOutcome, AlertSeverity, AlertSpec, AppMenu, AppMenuItem, AppMenuItemId, AppMenuLabel,
         AppMenuRow, AppMenuSymbol, ClipboardKind, CursorShape, DocumentName, KeyboardMode,
@@ -53,7 +52,10 @@ mod program {
     };
     use tairix_abi::{Errno, SPAWN_SELF};
     use tairix_appdata::open_blob;
-    use tairix_audio::live::{Playback, PlaybackRequest};
+    use tairix_audio::live::{
+        self as audio, AudioDone, AudioWorker, Closings, Pace, Playback, PlaybackRefusal,
+        PlaybackRequest, Unheard, Wakes,
+    };
     use tairix_browse::media::save_format;
     use tairix_browse::MediaType;
     use tairix_crt::screen::{fit, screenshot, thumbnail, Drawing, Picture, Screen};
@@ -70,13 +72,13 @@ mod program {
     use tairix_machines::store::{self as kept, Resumable, Shelved};
     use tairix_machines::title::held_title;
     use tairix_machines::window::{
-        self as library_window, present, repaint, BarAsk, DebugEvent, DebugWindow as Hosted,
-        LibraryEvent, LibraryWindow, SheetEvent, SheetWindow,
+        self as library_window, present, repaint_once, BarAsk, DebugEvent, DebugWindow as Hosted,
+        LibraryEvent, LibraryWindow, Refusal, SheetEvent, SheetWindow,
     };
     use tairix_machines::{Found, Library, Record, Standing, Writes};
     use tairix_pcemu::app::assistant;
     use tairix_pcemu::app::bar::{MachineBar, Menu, MenuRequest, Shared as ShareShown};
-    use tairix_pcemu::app::debugger::{self as debugging, Pc};
+    use tairix_pcemu::app::debugger::{self as debugging, Pc, LOWER};
     use tairix_pcemu::app::disk::{self, Medium};
     use tairix_pcemu::app::input::{ctrl_alt_delete, Asks, Input, Over};
     use tairix_pcemu::app::library::{self, Machine, StoredDisk, STATE_BOUNDS};
@@ -118,8 +120,8 @@ mod program {
     use tairix_window::app::{self, Fitted, LazyPool, Wake, WindowPane};
     use tairix_window::{
         pointer_input_events, pointer_point, Answer as Landed, Desktop, EventDrain, EventError,
-        EventMailbox, EventSource, Owed, Parked, Repaint, WindowClient, WindowEvents, WindowSizing,
-        EVENT_MAILBOX_CAPACITY,
+        EventMailbox, EventSource, Owed, Parked, PresentState, Repaint, WindowClient, WindowEvents,
+        WindowSizing, EVENT_MAILBOX_CAPACITY,
     };
 
     /// The name this program states its own refusals under: its manifest's.
@@ -134,16 +136,20 @@ mod program {
     const STOP_SHARING_ROW: u16 = 1;
 
     /// Wait-set tokens: the library worker's answers, the disk worker's, the
-    /// compile worker's, then each running machine's read pipe, write pipe
-    /// and sound in turn.
+    /// compile worker's, the audio worker's, then each running machine's read
+    /// pipe, write pipe and sound in turn.
     const STORE_TOKEN: u64 = app::FIRST_APP_TOKEN;
     const DISK_TOKEN: u64 = app::FIRST_APP_TOKEN + 1;
     const COMPILE_TOKEN: u64 = app::FIRST_APP_TOKEN + 2;
-    const FIRST_MACHINE_TOKEN: u64 = app::FIRST_APP_TOKEN + 3;
+    const AUDIO_TOKEN: u64 = app::FIRST_APP_TOKEN + 3;
+    const FIRST_MACHINE_TOKEN: u64 = app::FIRST_APP_TOKEN + 4;
     const TOKENS_PER_MACHINE: u64 = 3;
 
     // Every token's wake is a bit of one 64-bit word.
-    const _: () = assert!(3 + TOKENS_PER_MACHINE * Machine::MAX_MACHINES as u64 <= 64);
+    const _: () = assert!(4 + TOKENS_PER_MACHINE * Machine::MAX_MACHINES as u64 <= 64);
+
+    /// Whose stream an audio job is: the machine's id and its start's ticket.
+    type Started = (u32, u64);
 
     /// The least a machine window is made, in logical pixels: the monitor's
     /// shape at half a VGA screen. A machine window opens at its picture's own
@@ -167,11 +173,18 @@ mod program {
     /// is turned off: many times what the largest takes.
     const SUSPEND_GRACE_NS: u64 = 10_000_000_000;
 
+    /// How long a starting machine waits for its sound stream before it starts
+    /// silently: many times what an open takes.
+    const SOUND_GRACE_NS: u64 = 5_000_000_000;
+
     /// Sound the front-end keeps beyond the stream's ring, and the latency it
     /// asks the stream for, in frames at its rate: a few frames' worth of
     /// the machine at sixty a second.
     const SOUND_WAITING_FRAMES: u32 = 16_384;
     const LATENCY_FRAMES: u32 = 2_048;
+    /// The machine's frames a second: the least it is asked to keep queued
+    /// is one of them, at the rate granted.
+    const MACHINE_FRAMES_PER_SECOND: u32 = 60;
 
     /// What a stream is opened at when the service offers nothing better.
     const SOUND_RATE: u32 = 44_100;
@@ -346,12 +359,11 @@ mod program {
         }
     }
 
-    /// What starting a machine gave: its disks, its worker, its sound or why
-    /// it has none, and what it resumes.
+    /// What starting a machine gave: its disks, its worker, and what it
+    /// resumes.
     struct Launched {
         disks: [Option<FileMedium>; 2],
         session: RtSessionChannel,
-        sound: Result<Playback, String>,
         resume: Resumable,
     }
 
@@ -402,9 +414,9 @@ mod program {
         Pictures { ids: Vec<u32>, picture: (u32, u32) },
         /// Keep `screen` as a PNG in the file `grant` hands over.
         Shoot { screen: LastScreen, grant: u64 },
-        /// Open machine `id`'s disks of `sectors` each and its sound, read
-        /// its snapshot where it is `suspended`, and start its worker over a
-        /// share of `share` bytes, for the start `ticket` names.
+        /// Open machine `id`'s disks of `sectors` each, read its snapshot
+        /// where it is `suspended`, and start its worker over a share of
+        /// `share` bytes, for the start `ticket` names.
         Start {
             id: u32,
             ticket: u64,
@@ -412,8 +424,6 @@ mod program {
             share: usize,
             suspended: bool,
         },
-        /// Close a sound stream, taken from the job as it is served.
-        Close { playback: Option<Playback> },
     }
 
     /// What the library worker answers.
@@ -441,9 +451,8 @@ mod program {
         Started {
             id: u32,
             ticket: u64,
-            launched: Result<Launched, String>,
+            launched: Result<Box<Launched>, String>,
         },
-        Closed,
     }
 
     type StoreWorker = Worker<(), Job, Done, JobQueue<Job, Done>>;
@@ -492,14 +501,8 @@ mod program {
             } => Done::Started {
                 id: *id,
                 ticket: *ticket,
-                launched: launch(*id, *sectors, *share, *suspended),
+                launched: launch(*id, *sectors, *share, *suspended).map(Box::new),
             },
-            Job::Close { playback } => {
-                if let Some(playback) = playback.take() {
-                    playback.close();
-                }
-                Done::Closed
-            }
         }
     }
 
@@ -559,8 +562,8 @@ mod program {
         }
     }
 
-    /// Machine `id`'s disks opened, its snapshot read where it is
-    /// `suspended`, its worker started, and its sound.
+    /// Machine `id`'s disks of `sectors` opened, its snapshot read where it
+    /// is `suspended`, and its worker started sharing `share` folders.
     fn launch(
         id: u32,
         sectors: [Option<u64>; 2],
@@ -585,22 +588,22 @@ mod program {
         Ok(Launched {
             disks,
             session,
-            sound: open_sound(),
             resume,
         })
     }
 
-    /// The sound stream, or why there is none: a machine plays silently on a
-    /// seat with no sound, and says so.
-    fn open_sound() -> Result<Playback, String> {
-        let request = PlaybackRequest {
+    /// The sound stream a machine asks for, its notices to wake `wakes` once
+    /// they are watched.
+    const fn sound_request(wakes: Wakes) -> PlaybackRequest {
+        PlaybackRequest {
             rate: SOUND_RATE,
             exact_rate: false,
             channels: ChannelMap::STEREO,
             latency_frames: LATENCY_FRAMES,
             backlog_frames: SOUND_WAITING_FRAMES,
-        };
-        Playback::open(&request).map_err(|refusal| format!("It plays silently: {refusal}."))
+            wakes,
+            pace: Pace::Clock,
+        }
     }
 
     /// One folder a running machine shares.
@@ -975,7 +978,7 @@ mod program {
     struct RtEventSource<'a> {
         mailbox: EventMailbox,
         set: u64,
-        wakes: [&'a WorkerWake; 2],
+        wakes: [&'a WorkerWake; 3],
         /// The compile worker's, where there is one.
         compiles: Option<&'a WorkerWake>,
         woke: &'a Cell<Woke>,
@@ -1001,6 +1004,7 @@ mod program {
                     match token {
                         STORE_TOKEN => self.wakes[0].drain(),
                         DISK_TOKEN => self.wakes[1].drain(),
+                        AUDIO_TOKEN => self.wakes[2].drain(),
                         COMPILE_TOKEN => {
                             if let Some(wake) = self.compiles {
                                 wake.drain();
@@ -1073,6 +1077,17 @@ mod program {
         }
     }
 
+    /// What a machine window's surface owes, painted as the window presents.
+    #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+    enum Owing {
+        #[default]
+        Nothing,
+        /// The picture, which changed.
+        Picture,
+        /// The whole window, laid out again.
+        Whole,
+    }
+
     /// A machine's window: its pane, what it shows and what it owes.
     struct Window {
         pane: WindowPane,
@@ -1087,6 +1102,9 @@ mod program {
         failing: bool,
         /// The drives and the machine's menu along the window's foot.
         bar: MachineBar,
+        /// What changed in the bar since the window last presented.
+        bar_damage: Region,
+        owing: Owing,
     }
 
     impl Window {
@@ -1107,46 +1125,87 @@ mod program {
             })
         }
 
-        /// The whole window laid out, drawn again and owed: black about the
-        /// picture, the picture, and the bar.
-        fn redraw(&mut self, looks: (Scale, &Theme), drawing: Drawing<'_>) {
+        /// `owing` added to what the surface owes.
+        fn owe(&mut self, owing: Owing) {
+            self.owing = self.owing.max(owing);
+        }
+
+        /// The window laid out anew, the bar along its foot and the picture
+        /// above it, at once, so input meets what is to be drawn; the whole
+        /// of it owed.
+        fn lay_out(&mut self, looks: (Scale, &Theme)) {
             let mode = *self.pane.mode();
             let height = MachineBar::height(looks.0, looks.1).min(mode.height_px);
             let top = i32::try_from(mode.height_px - height).unwrap_or(0);
             self.bar
                 .place(Rect::new(0, top, mode.width_px, height), looks);
+            self.owe(Owing::Whole);
+        }
+
+        /// The whole window drawn again and owed: black about the picture,
+        /// the picture, and the bar.
+        fn paint_whole(&mut self, looks: (Scale, &Theme), drawing: Drawing<'_>) {
             self.surface.fill(Color::rgb(0, 0, 0));
             self.picture.invalidate();
             self.draw(drawing);
             self.bar.render(&mut self.surface, looks);
+            self.bar_damage = Region::new();
             self.owed.owe_whole();
         }
 
-        /// Draw the picture through `tube` from now on.
-        fn set_tube(&mut self, tube: Tube, drawing: Drawing<'_>) {
+        /// The picture through `tube` from now on.
+        fn set_tube(&mut self, tube: Tube) {
             self.picture.set_tube(tube);
-            self.draw(drawing);
+            self.owe(Owing::Picture);
         }
 
-        /// Draw the tube's next animation step, if it is due.
-        fn step_tube(&mut self, drawing: Drawing<'_>) {
-            if self.picture.step(drawing.now_ns) {
-                self.draw(drawing);
+        /// The tube's next animation step owed, if it is due at `now_ns`.
+        fn step_tube(&mut self, now_ns: u64) {
+            if self.picture.step(now_ns) {
+                self.owe(Owing::Picture);
             }
         }
 
-        /// Paint `damage` of the bar, and owe it.
-        fn paint_bar(&mut self, damage: &Region, looks: (Scale, &Theme)) {
+        /// `damage` of the bar, to be painted as the window presents.
+        fn owe_bar(&mut self, damage: &Region) {
+            self.bar_damage.add_region(damage);
+        }
+
+        /// Paint what the surface owes, once, and present what the window
+        /// owes: nothing while the desktop holds the window hidden, or while
+        /// its last frame is still the desktop's, what it owes painted once
+        /// the window is seen again or the frame comes back.
+        fn present(
+            &mut self,
+            client: &mut Client,
+            looks: (Scale, &Theme),
+            drawing: Drawing<'_>,
+        ) -> Result<(), Errno> {
+            let window = self.pane.id();
+            if client.is_hidden(window) {
+                return Ok(());
+            }
+            if client.present_state(window) == PresentState::InFlight {
+                client.owe_frame(window);
+                return Ok(());
+            }
+            match core::mem::take(&mut self.owing) {
+                Owing::Whole => self.paint_whole(looks, drawing),
+                Owing::Picture => self.draw(drawing),
+                Owing::Nothing => {}
+            }
             let bar = &self.bar;
-            repaint(
+            repaint_once(
                 &self.pane,
                 &mut self.surface,
                 &mut self.owed,
-                damage,
-                |surface, _| {
+                &self.bar_damage,
+                |surface| {
                     bar.render(surface, looks);
                 },
             );
+            self.bar_damage.clear();
+            present(&mut self.pane, &self.surface, &mut self.owed, client)
         }
 
         /// Draw what the picture changed into the window, and owe it.
@@ -1217,7 +1276,6 @@ mod program {
         window: &mut Window,
         host: Option<&mut Host<RtSessionChannel, LogSink>>,
         (x, y, action): (u32, u32, PointerAction),
-        looks: (Scale, &Theme),
     ) -> (Asks, Option<MenuRequest>) {
         let point = pointer_point(x, y);
         let bars = match action {
@@ -1242,7 +1300,7 @@ mod program {
                 request = request.or(asked);
             });
         if !damage.is_empty() {
-            window.paint_bar(&damage, looks);
+            window.owe_bar(&damage);
         }
         let mut asks = Asks::default();
         if !bars {
@@ -1329,7 +1387,7 @@ mod program {
     fn open_machine_window(
         client: &mut Client,
         (event_endpoint, title, bar, tube): (u64, &str, MachineBar, Tube),
-        (desktop, theme, drawing): (&Desktop, &Theme, Drawing<'_>),
+        (desktop, theme): (&Desktop, &Theme),
     ) -> Result<Window, String> {
         let (width, height) = opening_extent(MachineBar::height(desktop.scale(), theme));
         let (width, height) = (
@@ -1364,8 +1422,10 @@ mod program {
             held_title: false,
             failing: false,
             bar,
+            bar_damage: Region::new(),
+            owing: Owing::Nothing,
         };
-        window.redraw((desktop.scale(), theme), drawing);
+        window.lay_out((desktop.scale(), theme));
         Ok(window)
     }
 
@@ -1428,7 +1488,11 @@ mod program {
     /// Where a machine with a window is in its life.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Life {
-        /// Its disks, worker and sound are being opened.
+        /// Its sound stream is asked for, and waited for until the instant
+        /// held before it starts silently: the machine is built at the rate
+        /// the stream is granted.
+        Sounding(u64),
+        /// Its disks and worker are being opened.
         Starting,
         /// Its worker builds the machine afresh, or takes back its snapshot.
         Opening(Opening),
@@ -1525,7 +1589,7 @@ mod program {
     }
 
     /// A machine's debugger window.
-    type DebugWindow = Hosted<Pc, 2>;
+    type DebugWindow = Hosted<Pc, LOWER>;
 
     /// The debugger's report `heard`, noted in `win` to be shown: what the
     /// window asks next.
@@ -1622,10 +1686,15 @@ mod program {
         }
     }
 
-    /// The setup machine `machine` starts with at a stream of `rate`, its
-    /// disks `sectors` long; none without secure bytes to key its cache
-    /// with, so no guest can choose which of its sectors collide.
-    fn setup(machine: &Machine, sectors: [Option<u64>; 2], rate: u32) -> Option<Setup> {
+    /// The setup machine `machine` starts with at a stream of `rate`, which
+    /// it keeps `target` frames queued in, its disks `sectors` long; none
+    /// without secure bytes to key its cache with, so no guest can choose
+    /// which of its sectors collide.
+    fn setup(
+        machine: &Machine,
+        sectors: [Option<u64>; 2],
+        (rate, target): (u32, u32),
+    ) -> Option<Setup> {
         let mut config = machine.config;
         config.sound.stream_rate = rate;
         let mut seed = [0u8; tairix_hash::HashSeed::LEN];
@@ -1647,7 +1716,7 @@ mod program {
         Some(Setup {
             config,
             fixed,
-            audio_target: LATENCY_FRAMES,
+            audio_target: target,
             room: worker_ceiling(WorkerMemory::Documents),
             seed,
             band: tairix_rt::pressure::gauge().band(),
@@ -1823,7 +1892,11 @@ mod program {
                         None
                     }
                     // A machine closing is kept, not run.
-                    Life::Starting | Life::SettingAside | Life::Running | Life::Suspending => None,
+                    Life::Sounding(_)
+                    | Life::Starting
+                    | Life::SettingAside
+                    | Life::Running
+                    | Life::Suspending => None,
                 },
                 Moment::Resumed(resumed) => {
                     *self.resumed = Some(resumed);
@@ -2128,6 +2201,10 @@ mod program {
         /// When leaving must end, however much is still being kept.
         leaving: Option<u64>,
         quit: bool,
+        /// The streams let go, closed on the audio worker as each turn ends.
+        closings: Closings,
+        /// Opens and closes the machines' sound streams.
+        audio: Arc<AudioWorker<Started>>,
     }
 
     impl App {
@@ -2232,6 +2309,15 @@ mod program {
             for done in compiled {
                 self.compiled(done);
             }
+            let mut heard = Vec::new();
+            self.audio.collect_landed(|done| heard.push(done));
+            for done in heard {
+                match done {
+                    AudioDone::Opened { token, playback } => self.sounded(token, playback),
+                    AudioDone::Closed(Some(refused)) => app::report(APP_NAME, refused),
+                    AudioDone::Closed(None) => {}
+                }
+            }
         }
 
         /// Adopt what the compile worker answered.
@@ -2316,7 +2402,6 @@ mod program {
                     ticket,
                     launched,
                 } => self.started(id, ticket, launched),
-                Done::Closed => {}
             }
         }
 
@@ -2483,7 +2568,6 @@ mod program {
                 Ok(win) => {
                     self.shelf = Some(win);
                     self.show();
-                    self.paint_whole_shelf();
                 }
                 Err(why) => app::report(APP_NAME, why),
             }
@@ -2506,22 +2590,13 @@ mod program {
                 about: library::describe(machine),
                 standing: standing_of(held, machine.id),
             });
-            win.show(entries, (scale, theme), &self.pictures);
+            win.show(entries, (scale, theme));
         }
 
-        /// Repaint the whole library window: its size or its look changed.
-        fn paint_whole_shelf(&mut self) {
-            let looks = (self.desktop.scale(), self.themes.active());
-            if let Some(win) = &mut self.shelf {
-                win.paint_whole(looks, &self.pictures);
-            }
-        }
-
-        /// Machine `id`'s picture was drawn anew: repaint its card.
+        /// Machine `id`'s picture was drawn anew: its card owed.
         fn picture_drawn(&mut self, id: u32) {
-            let looks = (self.desktop.scale(), self.themes.active());
             if let Some(win) = &mut self.shelf {
-                win.picture_drawn(id, looks, &self.pictures);
+                win.picture_drawn(id);
             }
         }
 
@@ -2531,7 +2606,7 @@ mod program {
             let Some(win) = &mut self.shelf else {
                 return;
             };
-            match win.event(&mut self.client, event, (looks, interval), &self.pictures) {
+            match win.event(&mut self.client, event, (looks, interval)) {
                 LibraryEvent::Nothing => {}
                 LibraryEvent::Closed => self.close_shelf(),
                 LibraryEvent::Menu {
@@ -2547,7 +2622,7 @@ mod program {
         fn step_shelf(&mut self) {
             let looks = (self.desktop.scale(), self.themes.active());
             if let Some(win) = &mut self.shelf {
-                win.step(tairix_rt::clock_get(), looks, &self.pictures);
+                win.step(tairix_rt::clock_get(), looks);
             }
         }
 
@@ -2923,7 +2998,6 @@ mod program {
             };
             let name = machine.name.clone();
             let sectors = [machine.disk_sectors(0), machine.disk_sectors(1)];
-            let share = Layout::of(&machine.config.video).len();
             let bar = MachineBar::new(&machine.config, sectors.map(|disk| disk.is_some()));
             let (tube, speed) = (machine.display, machine.config.clock);
             let Some(slot) = (0..Machine::MAX_MACHINES)
@@ -2932,11 +3006,10 @@ mod program {
                 self.refuse(NOT_STARTED, "as many machines as can run are running");
                 return;
             };
-            let drawing = drawing(&self.pool, &self.desktop);
             let window = match open_machine_window(
                 &mut self.client,
                 (self.event_endpoint, &name, bar, tube),
-                (&self.desktop, self.themes.active(), drawing),
+                (&self.desktop, self.themes.active()),
             ) {
                 Ok(window) => window,
                 Err(why) => {
@@ -2951,9 +3024,10 @@ mod program {
             }
             self.tickets += 1;
             let ticket = self.tickets;
+            let grace = tairix_rt::clock_get().saturating_add(SOUND_GRACE_NS);
             self.machines.push(MachineWindow {
                 id,
-                life: Life::Starting,
+                life: Life::Sounding(grace),
                 resumed: None,
                 ran: false,
                 answer_by: None,
@@ -2976,55 +3050,116 @@ mod program {
                 fullscreen: false,
                 clipboard: Clipboard::default(),
             });
-            if !self.ask(Job::Start {
-                id,
-                ticket,
-                sectors,
-                share,
-                suspended: self.suspended.contains(&id),
-            }) {
-                if let Some(n) = self.machine_index(id) {
-                    self.stop(n, Some(String::from("the store is too busy")));
-                }
+            let [_, _, sounding] = machine_tokens(slot);
+            let wakes = Wakes {
+                set: self.set,
+                token: sounding,
+            };
+            if !audio::ask_stream(&self.audio, (id, ticket), sound_request(wakes)) {
+                let why =
+                    String::from("It plays silently: there is no memory to ask for its sound.");
+                self.launch(self.machines.len() - 1, Err(why));
             }
             self.show();
         }
 
-        /// Machine `n` playing on `playback`, the loop woken under `token` by
-        /// its notices; one already gone silent closed, and said.
-        fn sounding(&mut self, n: usize, mut playback: Playback, token: u64) {
-            if let Err(err) = playback.watch(self.set, WaitSetOp::Add, token) {
-                app::report(
-                    APP_NAME,
-                    format_args!("the sound's wake was refused ({err}); it plays as frames arrive"),
-                );
+        /// Machine `n`'s sound adopted, or why it has none said, and its disks
+        /// and worker asked for.
+        fn launch(&mut self, n: usize, sound: Result<Playback, String>) {
+            match sound {
+                Ok(playback) => self.machines[n].sound = Some(playback),
+                Err(why) => {
+                    let window = self.machines[n].window.pane.id();
+                    self.warn_over(Some(window), "The machine has no sound", &why);
+                }
             }
-            let fate = playback.drain_notices();
-            self.machines[n].sound = Some(playback);
-            if fate.is_err() {
-                let slot = self.machines[n].slot;
-                silenced(
-                    &mut self.machines[n].sound,
-                    (self.set, slot, &self.store),
-                    &mut self.notes,
-                );
+            let (id, ticket) = (self.machines[n].id, self.machines[n].ticket);
+            self.machines[n].life = Life::Starting;
+            let Some(machine) = self.library.machine(id) else {
+                self.stop(n, Some(String::from("it is no longer in the library")));
+                return;
+            };
+            let job = Job::Start {
+                id,
+                ticket,
+                sectors: [machine.disk_sectors(0), machine.disk_sectors(1)],
+                share: Layout::of(&machine.config.video).len(),
+                suspended: self.suspended.contains(&id),
+            };
+            if !self.ask(job) {
+                self.stop(n, Some(String::from("the store is too busy")));
             }
+        }
+
+        /// Machine `id`'s start `ticket`'s sound stream, or why it has none:
+        /// its disks and worker asked for while it still waits, the stream let
+        /// go where nothing waits for it any longer.
+        fn sounded(&mut self, (id, ticket): Started, playback: Result<Playback, PlaybackRefusal>) {
+            let waiting = self.machine_index(id).filter(|&n| {
+                let machine = &self.machines[n];
+                machine.ticket == ticket && matches!(machine.life, Life::Sounding(_))
+            });
+            match (waiting, playback) {
+                (Some(n), playback) => {
+                    let sound =
+                        playback.map_err(|refusal| format!("It plays silently: {refusal}."));
+                    self.launch(n, sound);
+                }
+                (None, Ok(playback)) => {
+                    self.closings
+                        .let_go(playback, |why| app::report(APP_NAME, why));
+                }
+                (None, Err(_)) => {}
+            }
+        }
+
+        /// Machines whose sound has not answered in time started silently.
+        fn give_up_sounds(&mut self) {
+            let now = tairix_rt::clock_get();
+            for n in (0..self.machines.len()).rev() {
+                if matches!(self.machines[n].life, Life::Sounding(by) if by <= now) {
+                    let why = String::from("It plays silently: its sound did not answer in time.");
+                    self.launch(n, Err(why));
+                }
+            }
+        }
+
+        /// Each machine's sound's notices watched while it runs, and set
+        /// aside while it is paused or stopped under its debugger; a stream
+        /// to be let go is, and said.
+        fn follow_sound(&mut self) {
+            for machine in &mut self.machines {
+                let listening = machine
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| !machine.paused && !run.host.stopped());
+                let Some(playback) = machine.sound.as_mut() else {
+                    continue;
+                };
+                let report = |why: &dyn core::fmt::Display| app::report(APP_NAME, why);
+                if let Err(why) = playback.set_listening(listening, report) {
+                    silenced(&mut machine.sound, &mut self.closings, &mut self.notes, why);
+                }
+            }
+        }
+
+        /// The streams let go closed on the audio worker, so neither the
+        /// window loop nor the store worker waits on the audio service.
+        fn close_let_go(&mut self) {
+            self.closings
+                .hand_to(&self.audio, |why| app::report(APP_NAME, why));
         }
 
         /// Machine `id`'s start `ticket` answered: its sound, disks and session
         /// set going, or why not said; one its window no longer waits for lets
         /// its stream go.
-        fn started(&mut self, id: u32, ticket: u64, launched: Result<Launched, String>) {
+        fn started(&mut self, id: u32, ticket: u64, launched: Result<Box<Launched>, String>) {
             let current = self
                 .machine_index(id)
                 .filter(|n| self.machines[*n].ticket == ticket);
+            // Its window closed while it was starting: its disks and worker
+            // go with what it launched.
             let Some(n) = current else {
-                // Its window closed while it was starting.
-                if let Ok(launched) = launched {
-                    if let Ok(sound) = launched.sound {
-                        close_off_loop(&self.store, sound);
-                    }
-                }
                 return;
             };
             let launched = match launched {
@@ -3041,21 +3176,20 @@ mod program {
             let Launched {
                 disks,
                 session,
-                sound,
                 resume,
-            } = launched;
+            } = *launched;
             let sectors = [machine.disk_sectors(0), machine.disk_sectors(1)];
-            let [read, write, sounding] = machine_tokens(self.machines[n].slot);
-            let rate = sound
-                .as_ref()
-                .map_or(SOUND_RATE, |playback| playback.grant().rate.hz());
-            match sound {
-                Ok(playback) => self.sounding(n, playback, sounding),
-                Err(why) => {
-                    let window = self.machines[n].window.pane.id();
-                    self.warn_over(Some(window), "The machine has no sound", &why);
-                }
-            }
+            let [read, write, _] = machine_tokens(self.machines[n].slot);
+            // The latency granted, which the stream's clock paces the machine
+            // by: what its sound keeps queued to play on without a gap.
+            let stream =
+                self.machines[n]
+                    .sound
+                    .as_ref()
+                    .map_or((SOUND_RATE, LATENCY_FRAMES), |playback| {
+                        let rate = playback.grant().rate.hz();
+                        (rate, playback.target(MACHINE_FRAMES_PER_SECOND))
+                    });
             for (drive, file) in disks.into_iter().enumerate() {
                 let Some(file) = file else { continue };
                 let job = DiskJob::Attach {
@@ -3068,7 +3202,7 @@ mod program {
                     return;
                 }
             }
-            let Some(setup) = setup(&machine, sectors, rate) else {
+            let Some(setup) = setup(&machine, sectors, stream) else {
                 self.stop(
                     n,
                     Some(String::from(
@@ -3112,13 +3246,12 @@ mod program {
                         .zip(kept::calendar_secs())
                         .and_then(|(then, now)| u64::try_from(now.saturating_sub(then)).ok())
                         .map_or(0, |secs| secs.saturating_mul(NANOS_PER_SEC_U64));
-                    let drawing = drawing(&self.pool, &self.desktop);
                     let window = &mut self.machines[n].window;
                     if window
                         .picture
                         .take(screen.width, screen.height, &screen.pixels)
                     {
-                        window.draw(drawing);
+                        window.owe(Owing::Picture);
                     }
                     Host::resume(session, LogSink, setup, suspended.kept, away)
                         .map(|host| (host, Opening::Resuming))
@@ -3184,7 +3317,6 @@ mod program {
                 id,
                 ticket,
                 name,
-                slot,
                 window,
                 run,
                 sound,
@@ -3196,9 +3328,8 @@ mod program {
                 self.let_go(ticket, run);
             }
             if let Some(playback) = sound {
-                let [_, _, sounding] = machine_tokens(slot);
-                let _ = playback.watch(self.set, WaitSetOp::Del, sounding);
-                close_off_loop(&self.store, playback);
+                self.closings
+                    .let_go(playback, |why| app::report(APP_NAME, why));
             }
             let _ = self.disks.submit(DiskJob::Forget { id, medium: None });
             let screen = LastScreen::of(window.picture.screen());
@@ -3234,13 +3365,12 @@ mod program {
 
         /// Machine `n`'s window asked to close: a machine with a worker is
         /// suspended, its window closing once its snapshot has come, and one
-        /// still opening its disks is turned off.
+        /// still starting is turned off.
         fn close(&mut self, n: usize) {
             if self.machines[n].life == Life::Suspending {
                 return;
             }
             self.close_debugger(n);
-            let looks = (self.desktop.scale(), self.themes.active());
             let machine = &mut self.machines[n];
             let asked = machine
                 .run
@@ -3254,7 +3384,7 @@ mod program {
             machine.answer_by = Some(tairix_rt::clock_get().saturating_add(SUSPEND_GRACE_NS));
             let mut damage = Region::new();
             machine.window.bar.set_saving(&mut damage);
-            machine.window.paint_bar(&damage, looks);
+            machine.window.owe_bar(&damage);
         }
 
         /// Machine `n` stopped and sent `kept`, its snapshot, which is kept
@@ -3524,10 +3654,8 @@ mod program {
                 client,
                 desktop,
                 themes,
-                pool,
                 ..
             } = self;
-            let (looks, drawing) = ((desktop.scale(), themes.active()), drawing(pool, desktop));
             let machine = &mut machines[n];
             let shown = machine.shown();
             let (window, name) = (&mut machine.window, machine.name.as_str());
@@ -3543,13 +3671,10 @@ mod program {
                     let mode = app::mode_for(width_px, height_px);
                     let (pane, surface) = (&mut window.pane, &mut window.surface);
                     if pane.resize_with(client, &mode, surface) == Fitted::Adopted {
-                        window.redraw(looks, drawing);
+                        window.lay_out((desktop.scale(), themes.active()));
                     }
                 }
-                WindowEvent::ContentReleased { .. } => {
-                    window.pane.release_frames();
-                    window.redraw(looks, drawing);
-                }
+                WindowEvent::ContentReleased { .. } => window.pane.release_frames(),
                 WindowEvent::RedrawRequested { .. } => window.owed.owe_whole(),
                 WindowEvent::Key { key, .. } => {
                     if let Some(host) = host {
@@ -3563,7 +3688,7 @@ mod program {
                     }
                 }
                 WindowEvent::Pointer { x, y, action, .. } => {
-                    let request = pointer(window, host, (x, y, action), looks);
+                    let request = pointer(window, host, (x, y, action));
                     window.ask(client, request.0, name);
                     if let Some(request) = request.1 {
                         machine.menu = open_bar_menu(client, window.pane.id(), request, &shown);
@@ -3638,7 +3763,7 @@ mod program {
             let id = machine.id;
             let mut damage = Region::new();
             machine.window.bar.set_share(slot, None, looks, &mut damage);
-            machine.window.paint_bar(&damage, looks);
+            machine.window.owe_bar(&damage);
             if self.disks.submit(DiskJob::Unshare { id, slot }).is_err() {
                 app::report(
                     APP_NAME,
@@ -3775,7 +3900,7 @@ mod program {
                         .window
                         .bar
                         .set_share(slot, Some(shown), looks, &mut damage);
-                    machine.window.paint_bar(&damage, looks);
+                    machine.window.owe_bar(&damage);
                 }
                 Err(why) => {
                     machine.shares[index] = None;
@@ -3789,8 +3914,6 @@ mod program {
 
         /// Do what `command` of machine `n`'s menu says.
         fn machine_command(&mut self, n: usize, command: Command) {
-            let drawing = drawing(&self.pool, &self.desktop);
-            let looks = (self.desktop.scale(), self.themes.active());
             let machine = &mut self.machines[n];
             let window_id = machine.window.pane.id();
             // Only a machine running is run, held or reset: one still opening
@@ -3806,7 +3929,7 @@ mod program {
                 (Command::Debugger, _) => None,
                 (Command::Effect(effect), _) => {
                     let tube = effect.toggled(machine.window.picture.tube());
-                    machine.window.set_tube(tube, drawing);
+                    machine.window.set_tube(tube);
                     let id = machine.id;
                     if remember(&mut self.library, id, |held| {
                         held.display = tube;
@@ -3841,7 +3964,7 @@ mod program {
                             machine.paused = !machine.paused;
                             let mut damage = Region::new();
                             machine.window.bar.set_paused(machine.paused, &mut damage);
-                            machine.window.paint_bar(&damage, looks);
+                            machine.window.owe_bar(&damage);
                             None
                         },
                     )
@@ -3957,6 +4080,35 @@ mod program {
             self.refuse(
                 "The debugger was closed",
                 &format!("it could not be drawn ({err})"),
+            );
+        }
+
+        /// The desktop refused `refused`: a debugger window's create lets that
+        /// debugger go, and why said; its dialog's the window answers; any
+        /// other is said.
+        fn refused(&mut self, refused: &tairix_window::Refused) {
+            for n in 0..self.machines.len() {
+                let refusal = self.machines[n]
+                    .debugger
+                    .as_deref_mut()
+                    .map_or(Refusal::Other, |win| win.desktop_refused(refused));
+                match refusal {
+                    Refusal::Window => {
+                        self.close_debugger(n);
+                        let why = format!("the desktop refused it ({})", refused.errno);
+                        self.refuse("The debugger could not open", &why);
+                        return;
+                    }
+                    Refusal::Dialog => return,
+                    Refusal::Other => {}
+                }
+            }
+            app::report(
+                APP_NAME,
+                format_args!(
+                    "the desktop refused {:?} ({})",
+                    refused.request, refused.errno
+                ),
             );
         }
 
@@ -4129,16 +4281,9 @@ mod program {
                     }
                 }
                 if fired & member_bit(sounding) != 0 {
-                    let fate = machine
-                        .sound
-                        .as_mut()
-                        .map(|playback| playback.drain_notices().and_then(|()| playback.feed()));
-                    if let Some(Err(_)) = fate {
-                        silenced(
-                            &mut machine.sound,
-                            (self.set, machine.slot, &self.store),
-                            &mut self.notes,
-                        );
+                    let fate = machine.sound.as_mut().map(Playback::woke);
+                    if let Some(Err(why)) = fate {
+                        silenced(&mut machine.sound, &mut self.closings, &mut self.notes, why);
                     }
                 }
             }
@@ -4183,20 +4328,17 @@ mod program {
                 disks,
                 blocks,
                 library,
-                set,
                 desktop,
                 themes,
                 notes,
-                pool,
-                store,
+                closings,
                 ..
             } = self;
-            let (set, looks) = (*set, (desktop.scale(), themes.active()));
-            let drawing = drawing(pool, desktop);
+            let looks = (desktop.scale(), themes.active());
             let mut damage = Region::new();
             let machine = &mut machines[n];
             let (id, name, ticket) = (machine.id, machine.name.as_str(), machine.ticket);
-            let (run, sound_at) = (machine.run.as_mut()?, (set, machine.slot, &**store));
+            let run = machine.run.as_mut()?;
             let (mut settled, mut leave) = (Settled::default(), None);
             let target = blocks.as_ref().map(|blocks| blocks.target);
             while let Some(event) = run.host.event() {
@@ -4226,11 +4368,11 @@ mod program {
                         pixels,
                     } => {
                         if machine.window.picture.take(width, height, pixels) {
-                            machine.window.draw(drawing);
+                            machine.window.owe(Owing::Picture);
                         }
                     }
                     HostEvent::Audio(pcm) => {
-                        if let Some(fill) = play(&mut machine.sound, pcm, sound_at, notes) {
+                        if let Some(fill) = play(&mut machine.sound, pcm, closings, notes) {
                             run.host.fill(fill);
                         }
                     }
@@ -4271,7 +4413,7 @@ mod program {
                 }
             }
             if !damage.is_empty() {
-                machine.window.paint_bar(&damage, looks);
+                machine.window.owe_bar(&damage);
             }
             if settled.changed {
                 self.save();
@@ -4294,8 +4436,9 @@ mod program {
             }
         }
 
-        /// Register the machines' pipes as they want them, and present what
-        /// every window owes.
+        /// Register the machines' pipes as they want them, present what every
+        /// window owes, and last follow each machine's sound and close what
+        /// the turn let go, a stream any step before let go among it.
         fn settle(&mut self) -> Result<(), Errno> {
             for machine in &mut self.machines {
                 if let Some(run) = &mut machine.run {
@@ -4340,7 +4483,7 @@ mod program {
             let client = &mut self.client;
             let looks = (self.desktop.scale(), self.themes.active());
             if let Some(win) = &mut self.shelf {
-                win.present(client)?;
+                win.present(client, looks, &self.pictures)?;
             }
             if let Some(win) = &mut self.sheet {
                 win.present(client, looks)?;
@@ -4353,13 +4496,15 @@ mod program {
                     }
                 }
             }
+            let drawing = drawing(&self.pool, &self.desktop);
             let failed = self
                 .machines
                 .iter_mut()
                 .enumerate()
                 .find_map(|(n, machine)| {
-                    let window = &mut machine.window;
-                    present(&mut window.pane, &window.surface, &mut window.owed, client)
+                    machine
+                        .window
+                        .present(client, looks, drawing)
                         .err()
                         .map(|err| (n, err))
                 });
@@ -4369,6 +4514,8 @@ mod program {
             if let Some((n, err)) = failed {
                 self.stop(n, Some(format!("its window could not be drawn ({err})")));
             }
+            self.follow_sound();
+            self.close_let_go();
             Ok(())
         }
 
@@ -4424,7 +4571,6 @@ mod program {
 
         /// The name of the file machine window `window_id` picked.
         fn picked_name(&mut self, window_id: u64, name: Result<String, Errno>) {
-            let looks = (self.desktop.scale(), self.themes.active());
             let Some(n) = self
                 .machines
                 .iter()
@@ -4448,7 +4594,7 @@ mod program {
                 let shown = (shown_name(&held.name), held.read_only);
                 let mut damage = Region::new();
                 machine.window.bar.set_held(unit, Some(shown), &mut damage);
-                machine.window.paint_bar(&damage, looks);
+                machine.window.owe_bar(&damage);
             }
         }
 
@@ -4573,14 +4719,13 @@ mod program {
             }
             let (scale, theme) = (self.desktop.scale(), self.themes.active());
             if let Some(win) = &mut self.shelf {
-                win.relook((scale, theme), &self.pictures);
+                win.relook((scale, theme));
             }
             if let Some(win) = &mut self.sheet {
                 win.relook(&mut self.client, (scale, theme));
             }
-            let drawing = drawing(&self.pool, &self.desktop);
             for machine in &mut self.machines {
-                machine.window.redraw((scale, theme), drawing);
+                machine.window.lay_out((scale, theme));
                 let Some(win) = machine.debugger.as_deref_mut() else {
                     continue;
                 };
@@ -4666,18 +4811,26 @@ mod program {
                 .iter()
                 .filter_map(|machine| machine.window.picture.due());
             let suspends = self.machines.iter().filter_map(|machine| machine.answer_by);
+            let sounds = self
+                .machines
+                .iter()
+                .filter_map(|machine| match machine.life {
+                    Life::Sounding(by) => Some(by),
+                    _ => None,
+                });
             tubes
                 .chain(scroll)
                 .chain(self.leaving)
                 .chain(suspends)
+                .chain(sounds)
                 .min()
         }
 
-        /// Draw every machine's tube whose animation step is due.
+        /// Owe every machine's tube whose animation step is due.
         fn step_tubes(&mut self) {
-            let drawing = drawing(&self.pool, &self.desktop);
+            let now_ns = tairix_rt::clock_get();
             for machine in &mut self.machines {
-                machine.window.step_tube(drawing);
+                machine.window.step_tube(now_ns);
             }
         }
 
@@ -4705,14 +4858,6 @@ mod program {
             while self.store.outstanding() {
                 match self.store.wait_until(deadline) {
                     Some(Done::Recorded(result)) => self.recorded(result),
-                    Some(Done::Started {
-                        launched: Ok(launched),
-                        ..
-                    }) => {
-                        if let Ok(sound) = launched.sound {
-                            sound.close();
-                        }
-                    }
                     Some(Done::Kept {
                         id, why, result, ..
                     }) => self.state_kept(id, why, result),
@@ -4733,52 +4878,39 @@ mod program {
     }
 
     /// Play `pcm` on a machine's sound: the frames the machine should render
-    /// ahead next, if it has sound. A stream that fails is closed, the machine
-    /// playing on silently, and `notes` says so; the machine in `slot` had its
-    /// notifications on `set`.
+    /// ahead next, if it has sound. A stream that fails is let go into
+    /// `closings`, the machine playing on silently, and `notes` says why.
     fn play(
         sound: &mut Option<Playback>,
         pcm: &[u8],
-        (set, slot, store): (u64, usize, &StoreWorker),
+        closings: &mut Closings,
         notes: &mut Vec<(String, String)>,
     ) -> Option<u32> {
         let playback = sound.as_mut()?;
-        if playback.play(pcm).is_ok() {
-            return Some(playback.queued().unwrap_or(0));
+        match playback.play(pcm) {
+            Ok(()) => Some(playback.queued().unwrap_or(0)),
+            Err(why) => {
+                silenced(sound, closings, notes, why);
+                None
+            }
         }
-        silenced(sound, (set, slot, store), notes);
-        None
     }
 
-    /// A machine's failed sound stream closed, the machine playing on
-    /// silently and `notes` saying so; the machine in `slot` had its
-    /// notifications on `set`, and `store` closes the stream.
+    /// A machine's sound stream to be let go, `why`: let go into `closings`,
+    /// the machine playing on silently and `notes` saying why.
     fn silenced(
         sound: &mut Option<Playback>,
-        (set, slot, store): (u64, usize, &StoreWorker),
+        closings: &mut Closings,
         notes: &mut Vec<(String, String)>,
+        why: Unheard,
     ) {
         if let Some(playback) = sound.take() {
-            let [_, _, sounding] = machine_tokens(slot);
-            let _ = playback.watch(set, WaitSetOp::Del, sounding);
-            close_off_loop(store, playback);
+            closings.let_go(playback, |why| app::report(APP_NAME, why));
         }
         notes.push((
             String::from("The machine went silent"),
-            String::from("Its sound stream failed; it plays on silently."),
+            format!("It plays on silently: {why}."),
         ));
-    }
-
-    /// `playback` closed on `store`'s worker, so the window loop never waits
-    /// on the audio service; here only where the worker has no room.
-    fn close_off_loop(store: &StoreWorker, playback: Playback) {
-        if let Err(Job::Close {
-            playback: Some(playback),
-        }) = store.submit(Job::Close {
-            playback: Some(playback),
-        }) {
-            playback.close();
-        }
     }
 
     /// Make `change` to machine `id` of `library`: whether it was made.
@@ -4830,8 +4962,12 @@ mod program {
         )
         .map(Arc::new)
         .map_err(no_room)?;
+        let audio = audio::audio_worker::<Started>(WorkerWake::create())
+            .map(Arc::new)
+            .map_err(no_room)?;
         app::start_worker(APP_NAME, &store, set, STORE_TOKEN, "store");
         app::start_worker(APP_NAME, &disks, set, DISK_TOKEN, "disk");
+        app::start_worker(APP_NAME, &audio, set, AUDIO_TOKEN, "audio");
         let blocks = start_blocks(set);
         let picture = Shelf::picture_size(desktop.scale(), themes.active());
         let mut app = App {
@@ -4869,6 +5005,8 @@ mod program {
             keeping: Suspends::new(),
             leaving: None,
             quit: false,
+            closings: Closings::default(),
+            audio,
         };
         app.open_shelf();
         if app.shelf.is_none() {
@@ -4890,18 +5028,23 @@ mod program {
         let _guards = (
             WorkerGuard::new(&app.store),
             WorkerGuard::new(&app.disks),
+            WorkerGuard::new(&app.audio),
             app.blocks
                 .as_ref()
                 .map(|blocks| WorkerGuard::new(&blocks.relay)),
         );
         let woke = Cell::new(Woke::default());
         let due = Cell::new(None);
-        let (store, disks) = (Arc::clone(&app.store), Arc::clone(&app.disks));
+        let (store, disks, audio) = (
+            Arc::clone(&app.store),
+            Arc::clone(&app.disks),
+            Arc::clone(&app.audio),
+        );
         let relay = app.blocks.as_ref().map(|blocks| Arc::clone(&blocks.relay));
         let mut events = WindowEvents::new(RtEventSource {
             mailbox,
             set: app.set,
-            wakes: [store.wake(), disks.wake()],
+            wakes: [store.wake(), disks.wake(), audio.wake()],
             compiles: relay.as_deref().map(Worker::wake),
             woke: &woke,
             due: &due,
@@ -4921,6 +5064,7 @@ mod program {
                 app.step_shelf();
                 app.step_tubes();
                 app.give_up_suspends();
+                app.give_up_sounds();
                 app.leave_if_due();
             }
             app.pump();
@@ -4947,6 +5091,7 @@ mod program {
                 Ok(Some(event)) => woken = Some(event),
                 Ok(None) => {}
                 Err(EventError::Mailbox(err)) => break lost(err),
+                Err(EventError::Refused(refused)) => app.refused(&refused),
                 Err(other) => app::report(APP_NAME, format_args!("{other:?}")),
             }
         };
@@ -4975,6 +5120,7 @@ mod program {
                 }
                 Ok(None) => return Ok(true),
                 Err(EventError::Mailbox(err)) => return Err(lost(err)),
+                Err(EventError::Refused(refused)) => app.refused(&refused),
                 Err(other) => app::report(APP_NAME, format_args!("{other:?}")),
             }
         }

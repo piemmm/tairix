@@ -73,6 +73,16 @@ impl Instruction {
             set,
             narrow: None,
             reading: Reading::Debugger,
+            word: None,
+        }
+    }
+
+    /// [`Instruction::text`] for the A32 instruction `word` decodes as.
+    #[must_use]
+    pub(crate) const fn word_text(&self, word: u32, address: u32) -> Text {
+        Text {
+            word: Some(word),
+            ..self.text(Set::A32, address)
         }
     }
 
@@ -82,11 +92,8 @@ impl Instruction {
     #[must_use]
     pub(crate) const fn narrow_text(&self, address: u32, form: Option<Narrow>) -> Text {
         Text {
-            instruction: *self,
-            address,
-            set: Set::T32,
             narrow: form,
-            reading: Reading::Debugger,
+            ..self.text(Set::T32, address)
         }
     }
 }

@@ -552,16 +552,14 @@ impl Cpu {
                 writeback,
             } => self.return_from_exception(bus, rn, mode, writeback),
             Op::CoprocessorRegister {
-                op,
+                op: op @ (CoRegisterOp::Mcr | CoRegisterOp::Mrc),
+                cp: 15,
                 opc1,
                 rt,
                 crn,
                 crm,
                 opc2,
-                ..
-            } if instruction.op.served(self.profile.isa) => {
-                self.system(op == CoRegisterOp::Mcr, [opc1, crn, crm, opc2], rt)
-            }
+            } => self.system(op == CoRegisterOp::Mcr, [opc1, crn, crm, opc2], rt),
             Op::FpaDyadic { .. }
             | Op::FpaMonadic { .. }
             | Op::FpaRegister { .. }
@@ -617,11 +615,10 @@ impl Cpu {
                 index,
                 offset,
             } => self.fpa_multiple(bus, op, fd, count, rn, up, index, offset),
-            Op::SimdFp(op) if instruction.op.served(self.profile.isa) => self.simdfp(bus, &op),
-            // No profile has PAN, so its decoder never yields `SETPAN`; were
-            // one to, the core it models would not have the instruction.
-            Op::SimdFp(_)
-            | Op::SetPan { .. }
+            Op::SimdFp(op) => self.simdfp(bus, &op),
+            // Served by no unit, so neither decoder hands one to run; were one
+            // to come, the core would have no such instruction.
+            Op::SetPan { .. }
             | Op::Coprocessor { .. }
             | Op::CoprocessorRegister { .. }
             | Op::CoprocessorRegisters { .. }

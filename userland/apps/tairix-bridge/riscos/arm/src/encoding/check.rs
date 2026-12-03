@@ -2,13 +2,14 @@
 //! instruction's operands alone.
 
 use crate::instruction::{BitfieldOp, CoRegisterOp, CoRegistersOp, Op, SimdFp, Source};
+use crate::psr::Mode;
 use crate::reg::Reg;
 use crate::vfp::System;
 
 /// Whether one of the forms both instruction sets judge alike is
 /// UNPREDICTABLE: a core register the form may not name, `MSR` of no field,
-/// `MRRC` of one register twice, a bitfield past bit 31. Any other form is
-/// its instruction set's to judge.
+/// `MRRC` of one register twice, a bitfield past bit 31, `SRS` to a bank no
+/// 32-bit mode has. Any other form is its instruction set's to judge.
 pub(crate) fn shared(op: &Op) -> bool {
     let pc = Reg::PC;
     match *op {
@@ -28,6 +29,8 @@ pub(crate) fn shared(op: &Op) -> bool {
         } => rd == pc || rn == Some(pc) || bitfield(op, lsb, top),
         Op::StatusWrite { fields, source, .. } => fields == 0 || source == Source::Register(pc),
         Op::ReturnFromException { rn, .. } => rn == pc,
+        // From whatever mode it is executed in: the encoding alone decides.
+        Op::SaveState { bank, .. } => Mode::from_bits_32bit(u32::from(bank)).is_none(),
         Op::CoprocessorRegister { op, rt, .. } => {
             rt == pc && matches!(op, CoRegisterOp::Mcr | CoRegisterOp::Mcr2)
         }

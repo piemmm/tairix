@@ -14,11 +14,11 @@
 //! Saves share the application's queue with whatever else it must order with
 //! them, each job answered in turn: two saves of one file reach it in the
 //! order they were asked. Every window holds [`DocumentApp::JOBS_PER_WINDOW`]
-//! rooms, and its own work past them is refused; a save beyond them grows
-//! the queue by one for as long as it is outstanding, and a save is never
-//! turned away while the memory for it can be had. A window that closes
-//! keeps a room for each job it leaves behind until that job lands, and the
-//! process ends only once every save has.
+//! rooms, and its own work past them is refused; a save beyond them is given
+//! a room of its own until it lands, so it takes no other window's, and a
+//! save is never turned away while the memory for it can be had. A window
+//! that closes keeps one of its rooms for each job it leaves behind until
+//! that job lands, and the process ends only once every save has.
 
 use alloc::borrow::Cow;
 use alloc::format;
@@ -45,7 +45,7 @@ use tairix_raster::Surface;
 use tairix_rt::sync::WorkerWake;
 use tairix_rt::work::{Desk, Worker, WorkerGuard};
 use tairix_theme::{Theme, ThemeRegistry};
-use tairix_util::defer::JobQueue;
+use tairix_util::defer::{Admit, JobQueue};
 
 use super::closing::{
     next_quit_step, reveal_refusal, save_changes_alert, CloseAnswer, QuitStanding, QuitStep,
@@ -173,17 +173,11 @@ struct Save<S> {
     /// What the file written is called: what a refusal is stated under, even
     /// once its window has gone.
     name: String,
-    /// The queue grew its room to take it.
-    grew: bool,
 }
 
 impl<S> Save<S> {
     const fn new(job: SaveJob<Handle, S>, name: String) -> Self {
-        Self {
-            job,
-            name,
-            grew: false,
-        }
+        Self { job, name }
     }
 
     /// Carry the save out through `write`, which is handed the job and the
@@ -198,7 +192,6 @@ impl<S> Save<S> {
             generation: self.job.generation,
             rename: self.job.rename,
             name: self.name,
-            grew: self.grew,
             result,
         }
     }
@@ -210,7 +203,6 @@ struct Saved<E> {
     generation: u64,
     rename: Option<String>,
     name: String,
-    grew: bool,
     result: Result<Option<Cow<'static, str>>, E>,
 }
 
@@ -1200,9 +1192,8 @@ pub struct Host<A: DocumentApp> {
     /// Saves asked for and not yet landed, whichever window asked: the
     /// process does not end under one.
     saves: usize,
-    /// Jobs closed windows left behind with no room kept for them, the room
-    /// to keep having been refused: each lands with none to give back.
-    unroomed: usize,
+    /// The rooms kept for the jobs closed windows left behind.
+    left_behind: super::LeftBehind,
     event_endpoint: u64,
     /// Quit was chosen: the process ends once every window has closed and no
     /// save is left to land.
@@ -1273,46 +1264,25 @@ impl<A: DocumentApp> Host<A> {
         if held >= A::JOBS_PER_WINDOW {
             return false;
         }
-        let taken = self.submit(id, Queued::Own { epoch, work });
+        let taken = self.submit(id, Queued::Own { epoch, work }, Admit::Bound);
         self.windows[index].own_held += usize::from(taken);
         taken
     }
 
-    /// Hand `queued` for window `window` to the queue, answering whether it
-    /// was taken. A save is never turned away while the memory for it can be
-    /// had: the queue grows a room for it, given back when it lands.
-    fn submit(&mut self, window: u64, queued: QueuedOf<A>) -> bool {
+    /// Hand `queued` for window `window` to the queue, admitted as `admit`
+    /// says, answering whether it was taken.
+    fn submit(&mut self, window: u64, queued: QueuedOf<A>, admit: Admit) -> bool {
         let save = matches!(queued, Queued::Save(_));
-        let mut job = Some(Job {
+        let job = Some(Job {
             window,
             work: queued,
         });
-        loop {
-            let mut refused = match self.queue.submit(job) {
-                Ok(answered) => {
-                    self.answered |= answered;
-                    self.saves += usize::from(save);
-                    return true;
-                }
-                Err(refused) => refused,
-            };
-            let Some(Job {
-                work: Queued::Save(save),
-                ..
-            }) = refused.as_mut()
-            else {
-                return false;
-            };
-            if save.grew {
-                self.queue.shrink(1);
-                return false;
-            }
-            if self.queue.grow(1).is_err() {
-                return false;
-            }
-            save.grew = true;
-            job = refused;
-        }
+        let Ok(answered) = self.queue.submit_as(job, admit) else {
+            return false;
+        };
+        self.answered |= answered;
+        self.saves += usize::from(save);
+        true
     }
 
     /// Say `message` on `stderr`, and in the window with the keyboard, else
@@ -1864,9 +1834,8 @@ impl<A: DocumentApp> Host<A> {
     /// A job a closed window left behind landed: give back the room kept for
     /// it, when one was.
     fn give_back_room(&mut self) {
-        match self.unroomed.checked_sub(1) {
-            Some(left) => self.unroomed = left,
-            None => self.queue.shrink(1),
+        if self.left_behind.landed() {
+            self.queue.shrink(1);
         }
     }
 
@@ -1930,23 +1899,18 @@ impl<A: DocumentApp> Host<A> {
         // still wanted.
         let kept = usize::from(window.file.saving()) + window.own_held.saturating_sub(withdrawn);
         let flushed = window.file.close(&window.view);
-        let held = kept + flushed.len();
         let share = A::JOBS_PER_WINDOW;
-        // Each job left behind keeps one room until it lands; the rest of the
-        // window's share is given up now.
-        let room = if held > share && self.queue.grow(held - share).is_err() {
-            share
-        } else {
-            self.queue.shrink(share.saturating_sub(held));
-            held
-        };
-        self.unroomed += kept.saturating_sub(room);
+        let rooms = self.left_behind.close(kept, flushed.len(), share);
+        self.queue.shrink(share - rooms);
         let name = String::from(window.view.name());
         for (queued, job) in flushed.into_iter().enumerate() {
-            let fits = kept + queued < room;
+            let place = kept + queued;
             let target = job.rename.clone().unwrap_or_else(|| name.clone());
-            if !(fits && self.submit(id, Queued::Save(Save::new(job, target.clone())))) {
-                if fits {
+            let admit = super::save_admission(place, rooms);
+            if self.submit(id, Queued::Save(Save::new(job, target.clone())), admit) {
+                self.left_behind.queued(place, rooms);
+            } else {
+                if place < rooms {
                     self.queue.shrink(1);
                 }
                 self.report(format!(
@@ -2100,7 +2064,8 @@ impl<A: DocumentApp> Host<A> {
                     .unwrap_or_else(|| String::from(window.view.name()));
                 let (target, generation, rename) =
                     (Arc::clone(&job.target), job.generation, job.rename.clone());
-                if !self.submit(id, Queued::Save(Save::new(job, name.clone()))) {
+                let admit = super::save_admission(window.own_held, A::JOBS_PER_WINDOW);
+                if !self.submit(id, Queued::Save(Save::new(job, name.clone())), admit) {
                     // Refused as a save the file never saw, so the window says
                     // so and whatever waited on it is given its answer.
                     let refused = Saved {
@@ -2108,7 +2073,6 @@ impl<A: DocumentApp> Host<A> {
                         generation,
                         rename,
                         name,
-                        grew: false,
                         result: Err("there is no room for the save"),
                     };
                     self.saved(index, refused);
@@ -3565,7 +3529,6 @@ impl<A: DocumentApp> Host<A> {
         match answer {
             Answered::Saved(saved) => {
                 self.saves = self.saves.saturating_sub(1);
-                self.queue.shrink(usize::from(saved.grew));
                 if let Some(index) = index {
                     self.saved(index, saved);
                 } else {
@@ -4114,7 +4077,7 @@ pub fn run<A: DocumentApp>() -> i32 {
         text_drawn: tairix_font::text_generation(),
         answered: false,
         saves: 0,
-        unroomed: 0,
+        left_behind: super::LeftBehind::default(),
         event_endpoint: endpoint,
         quitting: false,
         reveals: Vec::new(),

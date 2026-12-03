@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use tairix_geometry::Rect;
 use tairix_machines::debugger::adding::Kind as FormKind;
-use tairix_machines::debugger::{self, Extent, Machine, Pane, Shape, Span};
+use tairix_machines::debugger::{Extent, Machine, Pane, Read, Shape, Span};
 use tairix_raster::Surface;
 use tairix_riscos_arm::bus::{Watch, Watching};
 use tairix_riscos_kernel::debugger::show;
@@ -21,13 +21,13 @@ use tairix_riscos_kernel::probe::session::{
 };
 use tairix_riscos_session::protocol::Answer;
 
-/// A session's debugger.
-pub type Debugger = debugger::Debugger<Riscos, 3>;
-
-/// The lower panes: the stack, the breakpoint list and the trace.
+/// The lower panes: the stack, the breakpoint list and the trace, which is
+/// last.
 const STACK: usize = 0;
 const BREAKPOINTS: usize = 1;
 const TRACE: usize = 2;
+/// How many lower panes there are.
+pub const LOWER: usize = TRACE + 1;
 /// The core registers' rows: four of registers, then the PSRs.
 const CORE_ROWS: u32 = 6;
 /// VFP's doubleword registers shown on a row, and the rows its thirty-two
@@ -41,7 +41,7 @@ const _: () = assert!(VFP_ROWS as usize * VFP_ACROSS == 32);
 const REGISTER_LINES: u32 = CORE_ROWS + 1 + VFP_ROWS;
 
 /// How a session's debugger window is laid out.
-pub const SHAPE: Shape<3> = Shape {
+pub const SHAPE: Shape<LOWER> = Shape {
     register_lines: REGISTER_LINES,
     stack: STACK,
     breakpoints: BREAKPOINTS,
@@ -56,9 +56,17 @@ pub struct Shown {
     text: String,
 }
 
+/// The floating point units as a look read them.
+#[derive(Clone, Copy)]
+struct Units {
+    fpa: Option<Fpa>,
+    vfp: Option<Vfp>,
+}
+
 /// What only a session's debugger knows: the instruction set its listing is
-/// read in, the number of the look out, and what the last look read of the
-/// stack, the trace and the floating point units.
+/// read in, the number of the look out, what the last look read of the stack
+/// and the trace, and the floating point units at this stop and the one
+/// before.
 #[derive(Default)]
 pub struct Riscos {
     thumb: bool,
@@ -67,21 +75,23 @@ pub struct Riscos {
     stack_at: u32,
     stack: Vec<u32>,
     trace: Vec<Traced>,
-    /// The floating point units at the last look, and as they were at the
-    /// stop before, which what changed is shown against.
-    fpa: Option<Fpa>,
-    fpa_before: Option<Fpa>,
-    vfp: Option<Vfp>,
-    vfp_before: Option<Vfp>,
+    /// The stops met.
+    stops: u32,
+    /// The floating point units as a look read them, and the stop it read
+    /// them at: none shown until this stop's are read.
+    units: Option<(u32, Units)>,
+    /// The units as the stop before's looks read them, which what changed
+    /// is shown against.
+    before: Option<Units>,
 }
 
 impl Riscos {
-    fn paint_stack(&self, surface: &mut Surface, pane: &Pane, rect: Rect) {
-        pane.plate(surface, rect, "Stack");
-        for (n, &word) in (0..pane.rows(rect)).zip(&self.stack) {
-            let text = format!("{:08X}  {word:08X}", self.stack_at.wrapping_add(4 * n));
-            pane.write(surface, pane.row(rect, n), 0, &text);
-        }
+    /// The floating point units as this stop's looks read them.
+    fn shown(&self) -> Option<&Units> {
+        self.units
+            .as_ref()
+            .filter(|(stop, _)| *stop == self.stops)
+            .map(|(_, units)| units)
     }
 
     fn paint_trace(&self, surface: &mut Surface, pane: &Pane, rect: Rect) {
@@ -123,8 +133,8 @@ impl Machine for Riscos {
 
     fn stopped(&mut self, registers: &Registers) {
         self.thumb = registers.cpsr & tairix_riscos_arm::psr::T != 0;
-        self.fpa_before = self.fpa;
-        self.vfp_before = self.vfp;
+        self.before = self.shown().copied();
+        self.stops = self.stops.wrapping_add(1);
     }
 
     fn look(&mut self, code: u32, memory: u32, extent: Extent) -> Look {
@@ -146,7 +156,7 @@ impl Machine for Riscos {
         registers: Option<&Registers>,
         listing: &mut Vec<Shown>,
         bytes: &mut Vec<u8>,
-    ) -> usize {
+    ) -> Read {
         listing.clear();
         listing.extend(answer.lines().map(|line| Shown {
             address: line.address,
@@ -164,9 +174,17 @@ impl Machine for Riscos {
         self.stack.extend(answer.stack());
         self.trace.clear();
         self.trace.extend(answer.trace());
-        self.fpa = answer.fpa();
-        self.vfp = answer.vfp();
-        usize::from(answer.before)
+        // Every look at a stop reads its units alike: the first brings them.
+        let fresh = self.shown().is_none();
+        let units = Units {
+            fpa: answer.fpa(),
+            vfp: answer.vfp(),
+        };
+        self.units = Some((self.stops, units));
+        Read {
+            leading: usize::from(answer.before),
+            registers: fresh,
+        }
     }
 
     fn line_at(line: &Shown, _: u32) -> u32 {
@@ -238,21 +256,21 @@ impl Machine for Riscos {
         now: &Registers,
         before: Option<&Registers>,
     ) {
-        let units = Units {
-            fpa: self.fpa.as_ref().map(|now| (now, self.fpa_before.as_ref())),
-            vfp: self.vfp.as_ref().map(|now| (now, self.vfp_before.as_ref())),
-        };
-        let rows = register_rows(now, before, units);
+        let rows = register_rows(now, before, self.shown(), self.before.as_ref());
         for (n, row) in (0..pane.rows(rect)).zip(&rows) {
             pane.spans(surface, pane.row(rect, n), row);
         }
     }
 
+    fn stack_row(&self, n: u32) -> Option<String> {
+        let word = self.stack.get(usize::try_from(n).ok()?)?;
+        let at = self.stack_at.wrapping_add(n.wrapping_mul(4));
+        Some(format!("{at:08X}  {word:08X}"))
+    }
+
     fn paint_lower(&self, n: usize, surface: &mut Surface, pane: &Pane, rect: Rect) {
-        match n {
-            STACK => self.paint_stack(surface, pane, rect),
-            TRACE => self.paint_trace(surface, pane, rect),
-            _ => {}
+        if n == TRACE {
+            self.paint_trace(surface, pane, rect);
         }
     }
 }
@@ -324,17 +342,16 @@ const NAMES: [&str; 16] = [
     "PC",
 ];
 
-/// The floating point units at a look, each with itself at the look before.
-#[derive(Clone, Copy, Default)]
-struct Units<'a> {
-    fpa: Option<(&'a Fpa, Option<&'a Fpa>)>,
-    vfp: Option<(&'a Vfp, Option<&'a Vfp>)>,
-}
-
 /// The registers pane's rows, what changed since `before` marked: the
 /// core's, then the FPA's where its context is active, else VFP's where it
-/// is enabled.
-fn register_rows(now: &Registers, before: Option<&Registers>, units: Units<'_>) -> Vec<Vec<Span>> {
+/// is enabled, as `units` holds them, what changed since `was` marked; no
+/// unit's before this stop's look reads them.
+fn register_rows(
+    now: &Registers,
+    before: Option<&Registers>,
+    units: Option<&Units>,
+    was: Option<&Units>,
+) -> Vec<Vec<Span>> {
     let changed = |n: usize| before.is_some_and(|before| before.r[n] != now.r[n]);
     let mut rows: Vec<Vec<Span>> = (0..4)
         .map(|row| {
@@ -370,15 +387,13 @@ fn register_rows(now: &Registers, before: Option<&Registers>, units: Units<'_>) 
         },
     }]);
     match units {
-        Units {
-            fpa: Some((fpa, was)),
-            ..
-        } => fpa_rows(&mut rows, fpa, was),
-        Units {
-            vfp: Some((vfp, was)),
-            ..
-        } => vfp_rows(&mut rows, vfp, was),
-        Units { .. } => {}
+        Some(Units { fpa: Some(fpa), .. }) => {
+            fpa_rows(&mut rows, fpa, was.and_then(|was| was.fpa.as_ref()));
+        }
+        Some(Units { vfp: Some(vfp), .. }) => {
+            vfp_rows(&mut rows, vfp, was.and_then(|was| was.vfp.as_ref()));
+        }
+        _ => {}
     }
     rows
 }

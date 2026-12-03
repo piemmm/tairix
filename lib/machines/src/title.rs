@@ -10,11 +10,12 @@ use tairix_abi::window_ipc::WINDOW_TITLE_MAX;
 /// What a machine window's title says while the machine holds the pointer.
 pub const HELD_HINT: &str = " \u{2014} tap Meta to release the mouse";
 
+/// What a debugger window's title says after its machine's name.
+#[cfg(any(all(freestanding, feature = "rt"), test))]
+const DEBUGGER: &str = " \u{2014} Debugger";
+
 /// What ends a title shortened to fit.
 const ELLIPSIS: &str = "\u{2026}";
-
-/// The room a held window's title leaves its name.
-const HELD_ROOM: usize = WINDOW_TITLE_MAX - HELD_HINT.len();
 
 /// `name` as a window's title: whole where it fits, else shortened.
 #[must_use]
@@ -26,7 +27,21 @@ pub fn fitted(name: &str) -> String {
 /// name, shortened where the hint would not fit after it, and the hint.
 #[must_use]
 pub fn held_title(name: &str) -> String {
-    format!("{}{HELD_HINT}", shortened(name, HELD_ROOM))
+    suffixed(name, HELD_HINT)
+}
+
+/// The title of the debugger window of `name`'s machine: the name,
+/// shortened where it would not fit, and what the window is.
+#[cfg(any(all(freestanding, feature = "rt"), test))]
+#[must_use]
+pub(crate) fn debugger_title(name: &str) -> String {
+    suffixed(name, DEBUGGER)
+}
+
+/// `name`, shortened where `suffix` would not fit after it, then `suffix`.
+fn suffixed(name: &str, suffix: &str) -> String {
+    let room = WINDOW_TITLE_MAX.saturating_sub(suffix.len());
+    format!("{}{suffix}", shortened(name, room))
 }
 
 /// `name` in `room` bytes: whole, or cut at a character boundary and ended
@@ -56,6 +71,23 @@ mod tests {
             "{title}"
         );
         assert!(WindowTitle::new(&title).is_ok());
+    }
+
+    #[test]
+    fn a_debugger_s_title_names_its_machine_and_always_fits() {
+        assert_eq!(debugger_title("Turbo XT"), "Turbo XT \u{2014} Debugger");
+        for long in [
+            "x".repeat(WINDOW_TITLE_MAX),
+            "\u{e9}".repeat(WINDOW_TITLE_MAX / 2),
+        ] {
+            let title = debugger_title(&long);
+            assert!(title.len() <= WINDOW_TITLE_MAX, "{} bytes", title.len());
+            assert!(
+                title.ends_with(DEBUGGER) && title.contains('\u{2026}'),
+                "{title}"
+            );
+            assert!(WindowTitle::new(&title).is_ok());
+        }
     }
 
     #[test]

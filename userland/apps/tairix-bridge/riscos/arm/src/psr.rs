@@ -45,6 +45,13 @@ pub const fn itstate(psr: u32) -> u8 {
     bits.to_le_bytes()[0]
 }
 
+/// `psr` holding the IT state `itstate`.
+#[must_use]
+pub const fn with_itstate(psr: u32, itstate: u8) -> u32 {
+    let itstate = itstate as u32;
+    (psr & !(IT_LOW | IT_HIGH)) | ((itstate & 3) << 25) | ((itstate >> 2) << 10)
+}
+
 /// R15's PSR bits in a 26-bit mode: the flags, I, F and the mode.
 pub const R15_PSR: u32 = NZCV | R15_I | R15_F | R15_MODE;
 /// R15's program counter bits in a 26-bit mode.
@@ -121,6 +128,15 @@ impl Mode {
             0b11111 => Self::System,
             _ => return None,
         })
+    }
+
+    /// The 32-bit mode the five-bit field `bits` names, if any.
+    #[must_use]
+    pub const fn from_bits_32bit(bits: u32) -> Option<Self> {
+        match Self::from_bits(bits) {
+            Some(mode) if !mode.is_26bit() => Some(mode),
+            _ => None,
+        }
     }
 
     /// The mode field value.
@@ -201,6 +217,22 @@ impl Bank {
             Self::Supervisor => Some(2),
             Self::Abort => Some(3),
             Self::Undefined => Some(4),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Mode;
+
+    #[test]
+    fn only_the_seven_32_bit_modes_are_named_as_32_bit() {
+        let named: alloc::vec::Vec<u32> = (0..32)
+            .filter(|&bits| Mode::from_bits_32bit(bits).is_some())
+            .collect();
+        assert_eq!(named, [0x10, 0x11, 0x12, 0x13, 0x17, 0x1B, 0x1F]);
+        for bits in named {
+            assert_eq!(Mode::from_bits_32bit(bits).map(Mode::bits), Some(bits));
         }
     }
 }

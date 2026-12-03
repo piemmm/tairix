@@ -15,7 +15,9 @@ use tairix_appdata::{
     collect_published, see_out_published, submit_published, Opening, Publication, PublishWorker,
     Refusal as StoreRefusal, RtHost, Settings as Store,
 };
-use tairix_audio::live::{Playback, PlaybackRefusal};
+use tairix_audio::live::{
+    self as audio, AudioDone, AudioWorker, Closings, Playback, PlaybackRefusal, Wakes,
+};
 use tairix_collections::OrderedMap;
 use tairix_geometry::{Region, Scale};
 use tairix_input::InputEvent;
@@ -34,10 +36,11 @@ use tairix_riscos_kernel::USA_COUNTRY;
 use tairix_riscos_session::host::{Host, Unstarted};
 use tairix_riscos_session::protocol::{Begin, Zoned};
 use tairix_rt::sync::WorkerWake;
-use tairix_rt::work::{Worker, WorkerGuard};
+use tairix_rt::work::WorkerGuard;
 use tairix_rt::{File, LogSink};
 use tairix_sandbox::rt::SessionMembers;
 use tairix_theme::{Theme, ThemeRegistry};
+use tairix_util::defer::Admit;
 use tairix_window::app::{self, Wake};
 use tairix_window::{
     Answer, Desktop, EventDrain, EventError, EventMailbox, EventSource, Parked, PostedRequest,
@@ -48,7 +51,7 @@ use crate::files::{self, FileWorker, Handed, Start};
 use crate::fonts::{self, FontWorker};
 use crate::hostfs::{self, HostFs};
 use crate::session::{Around, Need, Session};
-use crate::speaker::Speaker;
+use crate::speaker;
 
 /// The name this program states its own refusals under: its manifest's.
 pub const APP_NAME: &str = "TAIRiXBridge";
@@ -64,7 +67,8 @@ const LET_GO_UNHANDED: &str = "a file to run was let go: there was no room to ha
 const FILES_TOKEN: u64 = app::FIRST_APP_TOKEN;
 const FONTS_TOKEN: u64 = FILES_TOKEN + 1;
 const SETTINGS_TOKEN: u64 = FONTS_TOKEN + 1;
-const FIRST_SESSION_TOKEN: u64 = SETTINGS_TOKEN + 1;
+const AUDIO_TOKEN: u64 = SETTINGS_TOKEN + 1;
+const FIRST_SESSION_TOKEN: u64 = AUDIO_TOKEN + 1;
 const TOKENS_PER_SESSION: u64 = 4;
 
 /// Session `id`'s tokens.
@@ -100,6 +104,7 @@ struct RtEventSource<'a> {
     files: &'a FileWorker,
     fonts: &'a FontWorker,
     writer: &'a PublishWorker<Settings>,
+    audio: &'a AudioWorker<SessionId>,
     due: &'a core::cell::Cell<Option<u64>>,
     woke: &'a RefCell<Woke>,
 }
@@ -122,6 +127,7 @@ impl EventSource for RtEventSource<'_> {
                     FILES_TOKEN => self.files.wake().drain(),
                     FONTS_TOKEN => self.fonts.wake().drain(),
                     SETTINGS_TOKEN => self.writer.wake().drain(),
+                    AUDIO_TOKEN => self.audio.wake().drain(),
                     _ => {}
                 }
                 // A token lost to a full list fires again: the wait-set is
@@ -189,6 +195,8 @@ struct App {
     files: Arc<FileWorker>,
     fonts: Arc<FontWorker>,
     writer: Arc<PublishWorker<Settings>>,
+    /// Opens and closes the sessions' sound streams.
+    audio: Arc<AudioWorker<SessionId>>,
     settings: Publication<Settings>,
     refusals: Vec<StoreRefusal>,
     sessions: Vec<Session>,
@@ -221,28 +229,10 @@ fn hand_over(hostfs: &HostFs, handed: Handed) {
     }
 }
 
-/// Hand `job` to `worker`, its queue grown where full.
-///
-/// # Errors
-///
-/// The job, where there was no room even so.
-pub fn submit<S, J, D>(
-    worker: &Worker<S, J, D, tairix_util::defer::JobQueue<J, D>>,
-    job: J,
-    grow: usize,
-) -> Result<(), J>
-where
-    S: Send + 'static,
-    J: Send + 'static,
-    D: Send + 'static,
-{
-    let Err(job) = worker.submit(job) else {
-        return Ok(());
-    };
-    if worker.grow(grow).is_err() {
-        return Err(job);
-    }
-    worker.submit(job).map(drop)
+/// The streams `closings` holds closed on the audio worker, so neither the
+/// window loop nor the file worker waits on the audio service.
+fn close_off_loop(audio: &AudioWorker<SessionId>, closings: &mut Closings) {
+    closings.hand_to(audio, |why| app::report(APP_NAME, why));
 }
 
 impl App {
@@ -285,9 +275,8 @@ impl App {
                 Some(id)
             }
             Ok(session) => {
-                for playback in session.close(around.client) {
-                    self.close_off_loop(playback);
-                }
+                let mut closings = session.close(around.client);
+                close_off_loop(&self.audio, &mut closings);
                 None
             }
             Err(why) => {
@@ -313,7 +302,7 @@ impl App {
             setting: self.live().ceiling_bytes(),
             zone: self.desktop.info().zone(),
         });
-        if submit(&self.files, job, files::JOBS).is_err() {
+        if self.files.submit_as(job, Admit::BoundElseOwn).is_err() {
             if let Some(session) = self.session_mut(id) {
                 session.refused("there was no room to start it");
             }
@@ -345,7 +334,7 @@ impl App {
             handed: Some(handed),
             shared,
         };
-        if submit(&self.files, job, files::JOBS).is_err() {
+        if self.files.submit_as(job, Admit::BoundElseOwn).is_err() {
             app::report(
                 APP_NAME,
                 "a file to run was let go: there was no room to look at it",
@@ -361,7 +350,7 @@ impl App {
             writable,
             shared,
         };
-        if submit(&self.files, job, files::JOBS).is_err() {
+        if self.files.submit_as(job, Admit::BoundElseOwn).is_err() {
             drop(File::from_delegation(handle));
             app::report(
                 APP_NAME,
@@ -470,12 +459,10 @@ impl App {
             Ok(handle) => handle,
             Err(said) => return app::report(APP_NAME, said),
         };
-        if submit(
-            &self.files,
-            files::Job::Zone { handle, grantor },
-            files::JOBS,
-        )
-        .is_err()
+        if self
+            .files
+            .submit_as(files::Job::Zone { handle, grantor }, Admit::BoundElseOwn)
+            .is_err()
         {
             drop(File::from_delegation_by(handle, grantor));
             app::report(APP_NAME, begin::unread("there was no room to read them"));
@@ -485,7 +472,11 @@ impl App {
     /// The desktop font worked out from the desktop's text.
     fn ask_font(&mut self) {
         let text = self.desktop.info().text();
-        if submit(&self.fonts, fonts::Job::Desktop(text), fonts::JOBS).is_err() {
+        if self
+            .fonts
+            .submit_as(fonts::Job::Desktop(text), Admit::BoundElseOwn)
+            .is_err()
+        {
             app::report(
                 APP_NAME,
                 "the desktop font could not be worked out: there was no room",
@@ -516,6 +507,15 @@ impl App {
         self.files.collect_landed(|done| landed.push(done));
         for done in landed {
             self.landed_file(done);
+        }
+        let mut heard = Vec::new();
+        self.audio.collect_landed(|done| heard.push(done));
+        for done in heard {
+            match done {
+                AudioDone::Opened { token, playback } => self.sounded(token, playback),
+                AudioDone::Closed(Some(refused)) => app::report(APP_NAME, refused),
+                AudioDone::Closed(None) => {}
+            }
         }
         let mut landed = Vec::new();
         self.fonts.collect_landed(|done| landed.push(done));
@@ -584,25 +584,22 @@ impl App {
                     alloc::format!("a file to run could not be taken: {why}"),
                 ),
             },
-            files::Done::Sound { session, playback } => self.sounded(session, playback),
-            files::Done::Closed => {}
         }
     }
 
     /// Session `id`'s sound stream adopted, or why it has none said; one for
     /// a session closed meanwhile is closed.
     fn sounded(&mut self, id: SessionId, playback: Result<Playback, PlaybackRefusal>) {
-        let set = self.set;
         let Some(session) = self.sessions.iter_mut().find(|session| session.id() == id) else {
             if let Ok(playback) = playback {
-                self.close_off_loop(playback);
+                let mut closings = Closings::default();
+                closings.let_go(playback, |why| app::report(APP_NAME, why));
+                close_off_loop(&self.audio, &mut closings);
             }
             return;
         };
         match playback {
-            Ok(playback) => {
-                session.sounding(Speaker::new(playback, set, session_tokens(id).sound));
-            }
+            Ok(playback) => session.sounding(playback),
             Err(refusal) => {
                 session.note(alloc::format!("The session plays silently: {refusal}."));
             }
@@ -610,28 +607,10 @@ impl App {
         self.close_let_go(id);
     }
 
-    /// The streams session `id` let go closed on the file worker.
+    /// The streams session `id` let go closed on the audio worker.
     fn close_let_go(&mut self, id: SessionId) {
-        let closing = self
-            .session_mut(id)
-            .map(Session::take_closing)
-            .unwrap_or_default();
-        for playback in closing {
-            self.close_off_loop(playback);
-        }
-    }
-
-    /// `playback` closed on the file worker, so the window loop never waits
-    /// on the audio service; here only where the worker has no room.
-    fn close_off_loop(&self, playback: Playback) {
-        let job = files::Job::Close {
-            playback: Some(playback),
-        };
-        if let Err(files::Job::Close {
-            playback: Some(playback),
-        }) = submit(&self.files, job, files::JOBS)
-        {
-            playback.close();
+        if let Some(session) = self.sessions.iter_mut().find(|session| session.id() == id) {
+            close_off_loop(&self.audio, session.closings());
         }
     }
 
@@ -677,8 +656,11 @@ impl App {
                     self.end_hostfs(id);
                     return;
                 };
-                let asked =
-                    submit(&self.files, files::Job::Sound { session: id }, files::JOBS).is_ok();
+                let wakes = Wakes {
+                    set: self.set,
+                    token: session_tokens(id).sound,
+                };
+                let asked = audio::ask_stream(&self.audio, id, speaker::request(wakes));
                 session.started(alloc::boxed::Box::new(host), &plan, started.line);
                 if !asked {
                     session.note(String::from(
@@ -894,16 +876,17 @@ impl App {
                 .hostfs
                 .get(&id)
                 .is_some_and(|hostfs| hostfs.submit(hostfs::Job::Relay { serial, request })),
-            Side::Fonts => submit(
-                &self.fonts,
-                fonts::Job::Relay {
-                    session: id,
-                    serial,
-                    request,
-                },
-                fonts::JOBS,
-            )
-            .is_ok(),
+            Side::Fonts => self
+                .fonts
+                .submit_as(
+                    fonts::Job::Relay {
+                        session: id,
+                        serial,
+                        request,
+                    },
+                    Admit::BoundElseOwn,
+                )
+                .is_ok(),
         };
         if !taken {
             if let Some(session) = self.session_mut(id) {
@@ -927,13 +910,9 @@ impl App {
                 needs.extend(asked.into_iter().map(|need| (session.id(), need)));
             }
         }
-        let closing: Vec<Playback> = self
-            .sessions
-            .iter_mut()
-            .flat_map(Session::take_closing)
-            .collect();
-        for playback in closing {
-            self.close_off_loop(playback);
+        for session in &mut self.sessions {
+            session.follow_speaker();
+            close_off_loop(&self.audio, session.closings());
         }
         for (id, need) in needs {
             match need {
@@ -973,9 +952,7 @@ impl App {
             self.close_sheet();
         }
         let id = session.id();
-        for playback in session.close(&mut self.client) {
-            self.close_off_loop(playback);
-        }
+        close_off_loop(&self.audio, &mut session.close(&mut self.client));
         self.files_let_go(id);
     }
 
@@ -1024,7 +1001,9 @@ impl App {
             WindowEvent::DocumentsFolder { handle, .. } => {
                 if !self.documents.grant() {
                     drop(tairix_rt::Dir::from_delegation(handle));
-                } else if submit(&self.files, files::Job::Documents { handle }, files::JOBS)
+                } else if self
+                    .files
+                    .submit_as(files::Job::Documents { handle }, Admit::BoundElseOwn)
                     .is_err()
                 {
                     drop(tairix_rt::Dir::from_delegation(handle));
@@ -1218,6 +1197,9 @@ impl App {
                     self.let_go(at);
                 } else {
                     for session in &mut self.sessions {
+                        if session.debugger_refused(&mut self.client, refused) {
+                            return;
+                        }
                         session.screen_refused(window);
                     }
                 }
@@ -1298,6 +1280,36 @@ impl App {
 
 /// The desktop, the workers and the shared session's window brought up, and
 /// the loop run until the last session's window closes.
+/// The workers a run starts before its first window.
+struct Workers {
+    files: Arc<FileWorker>,
+    fonts: Arc<FontWorker>,
+    audio: Arc<AudioWorker<SessionId>>,
+}
+
+/// The file, font and audio workers, started with their wakes watched on
+/// `set`; none where there is no memory for one.
+fn start_workers(set: u64) -> Option<Workers> {
+    let files = FileWorker::queued(
+        files::serve,
+        files::Held::new(),
+        WorkerWake::create(),
+        files::JOBS,
+    );
+    let files = Arc::new(files.ok()?);
+    app::start_worker(APP_NAME, &files, set, FILES_TOKEN, "files");
+    let fonts = FontWorker::queued(fonts::serve, Vec::new(), WorkerWake::create(), fonts::JOBS);
+    let fonts = Arc::new(fonts.ok()?);
+    app::start_worker(APP_NAME, &fonts, set, FONTS_TOKEN, "fonts");
+    let audio = Arc::new(audio::audio_worker::<SessionId>(WorkerWake::create()).ok()?);
+    app::start_worker(APP_NAME, &audio, set, AUDIO_TOKEN, "audio");
+    Some(Workers {
+        files,
+        fonts,
+        audio,
+    })
+}
+
 pub fn run() -> i32 {
     let mut client = WindowClient::new(app::RtWindowTransport);
     let (desktop, themes) = match app::bring_up_desktop(&mut client) {
@@ -1313,23 +1325,14 @@ pub fn run() -> i32 {
     if let Err(refused) = tairix_window::declare_app_bar(&mut client, slot::declaration(endpoint)) {
         app::report(APP_NAME, format_args!("{refused}"));
     }
-    let no_worker = || app::fail(APP_NAME, app::EXIT_NO_WINDOW, "no memory for the workers");
-    let Ok(files) = FileWorker::queued(
-        files::serve,
-        files::Held::new(),
-        WorkerWake::create(),
-        files::JOBS,
-    ) else {
-        return no_worker();
-    };
-    let files = Arc::new(files);
-    app::start_worker(APP_NAME, &files, set, FILES_TOKEN, "files");
-    let Ok(fonts) = FontWorker::queued(fonts::serve, Vec::new(), WorkerWake::create(), fonts::JOBS)
+    let Some(Workers {
+        files,
+        fonts,
+        audio,
+    }) = start_workers(set)
     else {
-        return no_worker();
+        return app::fail(APP_NAME, app::EXIT_NO_WINDOW, "no memory for the workers");
     };
-    let fonts = Arc::new(fonts);
-    app::start_worker(APP_NAME, &fonts, set, FONTS_TOKEN, "fonts");
     // Read here, before any window: no frame is owed anyone yet.
     let (settings, refusals) =
         tairix_appdata::loaded::<Settings>(&Store::open_without_defaults(&mut RtHost));
@@ -1339,6 +1342,7 @@ pub fn run() -> i32 {
         WorkerGuard::new(&files),
         WorkerGuard::new(&fonts),
         WorkerGuard::new(&writer),
+        WorkerGuard::new(&audio),
     );
     let Some(server) = client.session() else {
         return app::fail(
@@ -1356,6 +1360,7 @@ pub fn run() -> i32 {
         files,
         fonts,
         writer,
+        audio,
         settings: Publication::new(settings),
         refusals,
         sessions: Vec::new(),
@@ -1378,10 +1383,11 @@ pub fn run() -> i32 {
     app.launched_with();
     let due = core::cell::Cell::new(None);
     let woke = RefCell::new(Woke::default());
-    let (files, fonts, writer) = (
+    let (files, fonts, writer, audio) = (
         Arc::clone(&app.files),
         Arc::clone(&app.fonts),
         Arc::clone(&app.writer),
+        Arc::clone(&app.audio),
     );
     let source = RtEventSource {
         mailbox: EventMailbox::new(endpoint, server),
@@ -1389,6 +1395,7 @@ pub fn run() -> i32 {
         files: &files,
         fonts: &fonts,
         writer: &writer,
+        audio: &audio,
         due: &due,
         woke: &woke,
     };

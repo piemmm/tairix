@@ -7,7 +7,7 @@ use alloc::vec;
 
 use tairix_geometry::{to_i32, Point, Rect, Scale};
 use tairix_input::{InputEvent, Key, NamedKey, PointerButton};
-use tairix_theme::Theme;
+use tairix_theme::{Accessibility, Contrast, Density, Theme};
 
 use super::{FormAction, FormDialog};
 use crate::button::{Button, ButtonContent};
@@ -242,4 +242,57 @@ fn the_window_is_as_tall_as_what_it_holds() {
     let band = form.dialog().content_width(width, Scale::ONE, &theme);
     let content = form.column().measured_height(band, Scale::ONE, &theme);
     assert!(height > content, "{height} holds {content} and the actions");
+}
+
+#[test]
+fn the_dialog_is_measured_once_until_what_it_holds_or_its_looks_change() {
+    let light = Theme::light();
+    let mut form = form();
+    let first = form.extent(Scale::ONE, &light);
+    for x in 0..64 {
+        let to = Point::new(x, 20);
+        pointer(&mut form, InputEvent::PointerMoved { to }, &light);
+    }
+    assert_eq!(form.extent(Scale::ONE, &light), first);
+    assert_eq!(form.measures.get(), 1, "every event laid out alike");
+    assert!(!form.set_reason(None), "none said, and none now");
+    assert_eq!(form.extent(Scale::ONE, &light), first);
+    assert_eq!(form.measures.get(), 1, "a reason unchanged changes nothing");
+    form.column_mut().groups_mut().push(FieldGroup::new(
+        "MORE",
+        vec![FieldRow::choice("More", &["A"], 0)],
+    ));
+    assert!(
+        form.extent(Scale::ONE, &light).1 > first.1,
+        "a group taller"
+    );
+    assert_eq!(form.measures.get(), 2);
+    let dark = Theme::dark();
+    let _ = form.extent(Scale::ONE, &dark);
+    assert_eq!(form.measures.get(), 2, "the palette moves nothing");
+    let doubled = Scale::from_percent(200).expect("a scale");
+    let unsaid = form.extent(doubled, &dark);
+    assert_eq!(form.measures.get(), 3, "a scale its own");
+    let heavy = Theme::dark().with_axes(Accessibility {
+        contrast: Contrast::High,
+        ..Accessibility::default()
+    });
+    assert_eq!(heavy.metrics(), dark.metrics(), "the rim alone heavier");
+    assert!(
+        form.extent(doubled, &heavy).1 > unsaid.1,
+        "a heavier rim taller"
+    );
+    assert_eq!(form.measures.get(), 4, "a rim's weight its own");
+    let compact = Theme::dark().with_axes(Accessibility {
+        density: Density::Compact,
+        ..Accessibility::default()
+    });
+    let _ = form.extent(doubled, &compact);
+    assert_eq!(form.measures.get(), 5, "metrics their own");
+    assert!(form.set_reason(Some(String::from("Not that"))));
+    assert!(
+        form.extent(doubled, &dark).1 > unsaid.1,
+        "the reason's band"
+    );
+    assert_eq!(form.measures.get(), 6);
 }

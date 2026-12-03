@@ -459,8 +459,7 @@ impl Cpu {
     /// Whether `cond` holds: `NV` never on a core where it means never, and
     /// always otherwise, where it marks an unconditional instruction.
     fn holds(&self, cond: Condition) -> bool {
-        cond.passes(self.cpsr)
-            || (cond == Condition::Nv && !self.profile.isa.has(Feature::ConditionNever))
+        cond.executes(self.cpsr, self.profile.isa)
     }
 
     /// Moves on past an instruction that did what `flow` says.
@@ -865,10 +864,7 @@ impl Cpu {
     }
 
     const fn put_itstate(&mut self, itstate: u8) {
-        let itstate = itstate as u32;
-        self.cpsr = (self.cpsr & !(psr::IT_LOW | psr::IT_HIGH))
-            | ((itstate & 3) << 25)
-            | ((itstate >> 2) << 10);
+        self.cpsr = psr::with_itstate(self.cpsr, itstate);
     }
 
     const fn itstate(&self) -> u8 {

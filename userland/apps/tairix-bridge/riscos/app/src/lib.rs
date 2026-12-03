@@ -10,6 +10,8 @@
 //!   started.
 //! - [`memory`]: how a session's memory is divided between its guest and
 //!   its worker.
+//! - [`pacing`]: how a session's sound is paced, and when its speaker's
+//!   notices are watched.
 //! - [`provenance`]: which session a launch runs in.
 //! - [`screen`]: a context's screen as its window shows it.
 //! - [`input`]: what a screen's window gives its context.
@@ -31,6 +33,7 @@ pub mod events;
 pub mod input;
 pub mod kept;
 pub mod memory;
+pub mod pacing;
 pub mod provenance;
 pub mod screen;
 pub mod settings;

@@ -34,7 +34,7 @@ use tairix_sandbox::session::{
 };
 use tairix_sandbox::wire::Writer;
 
-use crate::front::{Front, Unbelievable, Why};
+use crate::front::{Asked, Front, Unbelievable, Why};
 use crate::protocol::{
     Begin, Command, Context, Event, Screen, Speaker, Stopped, FRAME_MOST, RELAY_MOST,
 };
@@ -545,10 +545,10 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
     }
 
     /// `request` of the session's debugger sent, where the probe would hold
-    /// it: whether it was.
-    pub fn debug(&mut self, request: Request) -> bool {
+    /// it and does not already: what became of it.
+    pub fn debug(&mut self, request: Request) -> Asked {
         let asked = self.front.debug(request);
-        if asked {
+        if asked == Asked::Sent {
             self.out.send(&Command::Debug(request));
         }
         asked
@@ -559,6 +559,12 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
     #[must_use]
     pub const fn debugging(&self) -> bool {
         self.front.debugging()
+    }
+
+    /// Whether the session stands stopped in its debugger.
+    #[must_use]
+    pub const fn debug_stopped(&self) -> bool {
+        self.front.debug_stopped()
     }
 
     /// `context` held where it stands, or let go on: whether it was asked.

@@ -102,7 +102,7 @@ pub fn executed(
 ) -> Result<Decoded, Condition> {
     let decoded = decode(first, second, profile.isa, position).ok_or(position.condition())?;
     let refused = decoded.unpredictable && profile.unpredictable == Unpredictable::Undefined;
-    if refused || !decoded.instruction.op.served(profile.isa) {
+    if refused || !decoded.instruction.op.served(profile) {
         return Err(decoded.instruction.cond);
     }
     Ok(decoded)
@@ -110,7 +110,7 @@ pub fn executed(
 
 /// The IT state the instruction after one executed at `itstate` stands at.
 #[must_use]
-pub const fn advanced(itstate: u8) -> u8 {
+pub(crate) const fn advanced(itstate: u8) -> u8 {
     if itstate.trailing_zeros() >= 3 {
         0
     } else {
@@ -120,7 +120,7 @@ pub const fn advanced(itstate: u8) -> u8 {
 
 /// The IT state an `IT` of `firstcond` and `mask` begins its block at.
 #[must_use]
-pub const fn begun(firstcond: Condition, mask: u8) -> u8 {
+pub(crate) const fn begun(firstcond: Condition, mask: u8) -> u8 {
     (firstcond.bits().to_le_bytes()[0] << 4) | (mask & 15)
 }
 
@@ -203,17 +203,15 @@ fn decode_simdfp(a32_word: u32, isa: Isa, position: Position) -> Option<Decoded>
 /// A generic coprocessor instruction, decoded by A32's rows and placed by the
 /// `IT` block it stands in.
 fn decode_coprocessor(word: u32, isa: Isa, position: Position) -> Option<Decoded> {
-    let decoded = crate::a32::decode_coprocessor(word, isa)?;
-    let op = decoded.instruction.op;
+    let (instruction, canonical) = crate::a32::decode_coprocessor(word, isa)?;
+    let op = instruction.op;
     Some(Decoded {
         instruction: Instruction {
             cond: position.condition(),
             op,
         },
         wide: true,
-        unpredictable: !decoded.canonical
-            || check::placed(false, &op, position)
-            || check::coprocessor(&op),
+        unpredictable: !canonical || check::placed(false, &op, position) || check::coprocessor(&op),
     })
 }
 

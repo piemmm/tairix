@@ -2,29 +2,22 @@
 //! the application's documents folder and each machine's folder in it, and
 //! each machine's sound stream, opened off the loop.
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use tairix_abi::driver::audio::ChannelMap;
 use tairix_abi::fs::{
     FileKind, NodeExpect, OpenFlags, UnlinkFlags, FS_NEW_DIR_MODE, FS_NEW_FILE_MODE,
 };
-use tairix_abi::waitset::WaitSetOp;
 use tairix_abi::{Errno, LockMode, LockRange, ProcId};
-use tairix_audio::live::{Playback, PlaybackRequest};
 use tairix_fscopy::{DataCopy, Sparse};
 use tairix_openmicro::front::folder::{self, MOST_NAMES};
 use tairix_openmicro::front::media::{self, Purpose};
-use tairix_openmicro::front::pacing::{self, Ring};
 use tairix_openmicro::machine::Model;
-use tairix_openmicro::worker::protocol::{MAX_BULK, MAX_CARTRIDGE, MAX_ROM, SAMPLE_RATE};
+use tairix_openmicro::worker::protocol::{MAX_BULK, MAX_CARTRIDGE, MAX_ROM};
 use tairix_rt::work::Worker;
 use tairix_rt::{Dir, File};
 use tairix_util::defer::JobQueue;
-
-use crate::program::{LATENCY_FRAMES, LEAST_RING};
 
 /// The file worker's own state: the files the media came from and the
 /// documents folder, once granted.
@@ -92,13 +85,6 @@ pub enum FileJob {
     },
     /// The file a medium came from let go.
     Forget(u32),
-    /// A sound stream for machine `id`'s start `ticket`.
-    Sound {
-        /// The machine.
-        id: u32,
-        /// The start.
-        ticket: u64,
-    },
     /// A folder made for machine `id`, called after it.
     MakeFolder {
         /// The machine.
@@ -171,8 +157,6 @@ pub enum FileJob {
         /// The copy's name.
         name: String,
     },
-    /// A sound stream closed, taken from the job as it is served.
-    Close(Option<Playback>),
 }
 
 /// What the file worker answers.
@@ -215,15 +199,6 @@ pub enum FileDone {
     },
     /// A write done, or why not.
     Written(Result<(), String>),
-    /// Machine `id`'s start's sound stream, or why it has none.
-    Sound {
-        /// The machine.
-        id: u32,
-        /// The start.
-        ticket: u64,
-        /// The stream, or why the machine is silent.
-        speaker: Result<Box<Speaker>, String>,
-    },
     /// Machine `id`'s folder made, or why not.
     FolderMade {
         /// The machine.
@@ -330,17 +305,6 @@ pub fn serve(held: &mut Held, job: &mut FileJob) -> FileDone {
         ),
         FileJob::Forget(medium) => {
             held.files.retain(|(id, _)| id != medium);
-            FileDone::Nothing
-        }
-        FileJob::Sound { id, ticket } => FileDone::Sound {
-            id: *id,
-            ticket: *ticket,
-            speaker: Speaker::open().map(Box::new),
-        },
-        FileJob::Close(playback) => {
-            if let Some(playback) = playback.take() {
-                playback.close();
-            }
             FileDone::Nothing
         }
         FileJob::MakeFolder { id, name } => FileDone::FolderMade {
@@ -716,95 +680,4 @@ fn copy_file((from, to): (&Dir, &Dir), name: &str, chunk: &mut [u8]) -> Result<(
     target
         .sync()
         .map_err(|err| format!("{name} could not be copied ({})", errno(err)))
-}
-
-/// The most frames the ring had no room for kept waiting: a second, past
-/// anything the pace lets queue.
-const BACKLOG_FRAMES: u32 = SAMPLE_RATE;
-
-/// An open sound stream, how full its ring is kept, and the room a slice is
-/// set to the machine's volume in.
-pub struct Speaker {
-    playback: Playback,
-    target: u32,
-    scaled: Vec<u8>,
-    /// The wait-set and token its notices are watched under.
-    watched: Option<(u64, u64)>,
-}
-
-impl Speaker {
-    /// A 48 kHz 16-bit mono stream, started, or why the machine is silent:
-    /// the seat may have none to give.
-    fn open() -> Result<Self, String> {
-        let request = PlaybackRequest {
-            rate: SAMPLE_RATE,
-            exact_rate: true,
-            channels: ChannelMap::MONO,
-            latency_frames: LATENCY_FRAMES,
-            backlog_frames: BACKLOG_FRAMES,
-        };
-        let playback = Playback::open(&request)
-            .map_err(|refusal| format!("The machine is silent: {refusal}."))?;
-        Ok(Self {
-            target: playback.target(LEAST_RING),
-            playback,
-            scaled: Vec::new(),
-            watched: None,
-        })
-    }
-
-    /// Its notices watched on wait-set `set` under `token`.
-    ///
-    /// # Errors
-    ///
-    /// The kernel's refusal.
-    pub fn watch(&mut self, set: u64, token: u64) -> Result<(), Errno> {
-        self.playback.watch(set, WaitSetOp::Add, token)?;
-        self.watched = Some((set, token));
-        Ok(())
-    }
-
-    /// Its notices watched no longer: the stream, for the file worker to
-    /// close off the window loop.
-    pub fn release(self) -> Playback {
-        if let Some((set, token)) = self.watched {
-            let _ = self.playback.watch(set, WaitSetOp::Del, token);
-        }
-        self.playback
-    }
-
-    /// How full the ring is, what waits for it counted, and how full it is
-    /// kept.
-    pub fn ring(&mut self) -> Option<Ring> {
-        Some(Ring {
-            queued: self.playback.queued()?,
-            target: self.target,
-        })
-    }
-
-    /// `samples` queued after what is already queued, at `volume`
-    /// thousandths of their level.
-    ///
-    /// # Errors
-    ///
-    /// The stream's refusal, or [`Errno::OutOfMemory`] where there is no room
-    /// to set them to the volume.
-    pub fn play(&mut self, samples: &[u8], volume: u16) -> Result<(), Errno> {
-        pacing::at_volume(samples, volume, &mut self.scaled)?;
-        self.playback.play(&self.scaled)
-    }
-
-    /// What waits for the ring dropped: the sound it belongs to has stopped.
-    pub fn forget(&mut self) {
-        self.playback.forget();
-    }
-
-    /// Every notice taken, so the port's readiness is spent.
-    ///
-    /// # Errors
-    ///
-    /// Where one says the stream moves no frame again.
-    pub fn drain(&mut self) -> Result<(), Errno> {
-        self.playback.drain_notices()
-    }
 }

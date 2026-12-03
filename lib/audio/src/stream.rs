@@ -403,6 +403,19 @@ impl Written {
     }
 }
 
+/// The frames a stream granted `grant` keeps queued to play on without a
+/// gap: the latency granted, at least a `per_second`th of a second's, never
+/// more than its ring holds.
+#[cfg(any(feature = "rt", test))]
+#[must_use]
+pub(crate) fn target_frames(grant: &StreamGrant, per_second: u32) -> u32 {
+    let least = grant.rate.hz().checked_div(per_second).unwrap_or(0);
+    grant
+        .granted_latency_frames
+        .max(least)
+        .min(grant.ring_frames)
+}
+
 /// One open stream.
 ///
 /// Holds the grant and the last state the service reported, and nothing else:
@@ -680,6 +693,40 @@ impl StreamClient {
         let notify = decode_notify(&frame, length)?;
         self.adopt(notify);
         Ok(Some(notify))
+    }
+
+    /// Every notification waiting taken, never parking, so the mailbox's
+    /// readiness is spent.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::DeviceOffline`] where one says the device went away, and
+    /// [`Errno::BrokenPipe`] where one says the service stopped reading the
+    /// stream: either way it moves no frame again. A notification that
+    /// cannot be taken is the transport's error: what it says is not known.
+    #[cfg(any(feature = "rt", test))]
+    pub(crate) fn drain_notices<T: AudioTransport>(
+        &mut self,
+        transport: &mut T,
+    ) -> Result<(), Errno> {
+        let ours = self.grant.stream_id;
+        let mut fate = Ok(());
+        while let Some(notice) = self.take_notify(transport)? {
+            let ended = match notice {
+                AudioNotify::StateChanged {
+                    stream_id, state, ..
+                } if stream_id == ours => match state {
+                    StreamState::DeviceLost => Some(Errno::DeviceOffline),
+                    StreamState::Faulted => Some(Errno::BrokenPipe),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(err) = ended {
+                fate = Err(err);
+            }
+        }
+        fate
     }
 
     /// Adopt a notification's state change, if it is this stream's.

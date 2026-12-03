@@ -254,7 +254,7 @@ fn the_whole_of_a_drawn_mark_removes_its_breakpoint() {
 }
 
 #[test]
-fn a_toggle_or_removal_damages_the_listing_and_the_list() {
+fn a_toggle_asked_damages_nothing_the_debugger_has_not_changed() {
     let theme = theme();
     let looks = (Scale::ONE, &theme);
     let mut frame = frame(looks);
@@ -265,10 +265,66 @@ fn a_toggle_or_removal_damages_the_listing_and_the_list() {
         key: Key::Named(NamedKey::Function { number: 9 }),
         modifiers: Modifiers::default(),
     };
-    frame.on_input(&f9, 0, looks, ENTRIES, &mut damage);
+    assert_eq!(
+        frame.on_input(&f9, 0, looks, ENTRIES, &mut damage),
+        Some(Action::ToggleCurrent)
+    );
     for pane in [layout.code, layout.lower[1]] {
-        assert!(damage.intersects(pane), "{pane:?}");
+        assert!(!damage.intersects(pane), "{pane:?}");
     }
+}
+
+#[test]
+fn a_press_below_the_last_line_drawn_toggles_nothing() {
+    let theme = theme();
+    let looks = (Scale::ONE, &theme);
+    let mut frame = frame(looks);
+    frame.stopped();
+    let layout = *frame.layout();
+    let (code, grid) = (layout.code, layout.grid);
+    let rows = grid.rows(code);
+    let below = grid.row(code, rows);
+    assert!(
+        below.top() < code.bottom(),
+        "a strip short of a line below the last: {below:?} in {code:?}"
+    );
+    let gutter = |row: Rect| Point::new(code.left() + 1, row.top());
+    assert_eq!(press(&mut frame, gutter(below), looks), None);
+    let last = grid.row(code, rows - 1);
+    assert_eq!(
+        press(&mut frame, gutter(last), looks),
+        Some(Action::Toggle(usize::try_from(rows - 1).expect("a row")))
+    );
+}
+
+#[test]
+fn repainting_a_control_over_itself_changes_none_of_its_pixels() {
+    let theme = theme();
+    let looks = (Scale::ONE, &theme);
+    let frame = frame(looks);
+    let layout = *frame.layout();
+    let mut surface = Surface::new(SIZE.0, SIZE.1).expect("a surface");
+    let mut whole = Region::new();
+    whole.add(frame.whole());
+    frame.render(&mut surface, &mut whole, looks, String::new);
+    frame.render_fields(&mut surface, &mut whole, looks);
+    let painted = surface.clone();
+    for field in layout.fields {
+        let mut damage = Region::new();
+        damage.add(field);
+        assert!(layout.within_fields(&damage));
+        frame.render_fields(&mut surface, &mut damage, looks);
+    }
+    // A pixel of a button meets damage: the button is painted whole.
+    let button = layout.buttons[0];
+    let mut damage = Region::new();
+    damage.add(Rect::new(centre(button).x, centre(button).y, 1, 1));
+    frame.render(&mut surface, &mut damage, looks, String::new);
+    let mut unpainted = Region::new();
+    unpainted.add(button);
+    unpainted.subtract_region(&damage);
+    assert!(unpainted.is_empty(), "painted whole");
+    assert!(surface == painted, "edges blended over themselves");
 }
 
 #[test]

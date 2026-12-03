@@ -579,3 +579,13 @@ fn a_running_context_alone_may_be_paused_or_have_its_memory_told() {
         "the shared areas whatever runs"
     );
 }
+
+#[test]
+fn a_break_already_in_hand_is_neither_sent_nor_refused() {
+    let mut front = booted();
+    assert_eq!(front.debug(Request::Break), Asked::Refused, "no probe on");
+    assert_eq!(front.debug(Request::Attach), Asked::Sent);
+    assert_eq!(front.debug(Request::Break), Asked::Sent);
+    assert_eq!(front.debug(Request::Break), Asked::InHand, "one out");
+    assert_eq!(front.debug(Request::Attach), Asked::Refused, "on already");
+}

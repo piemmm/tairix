@@ -205,8 +205,8 @@ fn each_coprocessor_instruction_is_a32_s_generic_one_placed_by_its_block() {
             continue;
         };
         decoded += 1;
-        let a32 = crate::a32::decode_coprocessor(word, Isa::ALL).expect("A32's encoding");
-        assert_eq!(found.instruction.op, a32.instruction.op, "{word:08X}");
+        let (a32, _) = crate::a32::decode_coprocessor(word, Isa::ALL).expect("A32's encoding");
+        assert_eq!(found.instruction.op, a32.op, "{word:08X}");
         assert_eq!(found.instruction.cond, position.condition(), "{word:08X}");
         let encoded = encode(&found.instruction, position, Size::Wide)
             .unwrap_or_else(|e| panic!("{word:08X} {:?}: {e:?}", found.instruction));
@@ -781,6 +781,14 @@ fn thumb_2_s_floating_point_simd_and_coprocessor_lines_read_as_a32_s() {
 }
 
 #[test]
+fn a_thumb_srs_to_a_bank_no_32_bit_mode_has_is_undefined() {
+    for bank in [0x00, 0x13, 0x16, 0x1A] {
+        let (line, _) = executed_line(0xE82D, 0xC000 | bank, 0x8000, 0);
+        assert_eq!(line == "<undefined>", bank != 0x13, "{bank:02X}: {line}");
+    }
+}
+
+#[test]
 fn a_processor_lists_what_it_executes_in_thumb() {
     use crate::instruction::listing::SwiNumbers;
     use crate::profile::BIT32;
@@ -816,4 +824,34 @@ fn a_processor_s_listing_follows_an_it_block() {
     assert_eq!(otherwise, "MOVNE   R0,#2");
     assert_eq!(state, 0, "the block ended");
     assert_eq!(executed_line(0x2003, 0, 0x8006, state).0, "MOVS    R0,#3");
+}
+
+#[test]
+fn a_processor_s_listing_moves_through_an_it_block_whatever_it_meets() {
+    // ITT EQ holding an IT, which no block may hold: still a place in it.
+    let (_, state) = executed_line(0xBF04, 0, 0x8000, 0);
+    let (inner, state) = executed_line(0xBF18, 0, 0x8002, state);
+    assert_eq!(inner, "<undefined>", "an IT within a block");
+    let (last, state) = executed_line(0x2001, 0, 0x8004, state);
+    assert_eq!(last, "MOVEQ   R0,#1", "the block's second place");
+    assert_eq!(state, 0);
+    // ITT EQ ending in one: the block ends with it, beginning none.
+    let (_, state) = executed_line(0xBF04, 0, 0x8000, 0);
+    let (_, state) = executed_line(0x2001, 0, 0x8002, state);
+    let (inner, state) = executed_line(0xBF18, 0, 0x8004, state);
+    assert_eq!(inner, "<undefined>", "an IT as a block's last");
+    assert_eq!(state, 0, "the block ended with it");
+    assert_eq!(executed_line(0x2003, 0, 0x8006, state).0, "MOVS    R0,#3");
+    // ITE EQ: a 32-bit instruction takes one place, and CBZ, which a block
+    // may not hold, another.
+    let (_, state) = executed_line(0xBF0C, 0, 0x8000, 0);
+    let (wide, state) = executed_line(0xF04F, 0x0102, 0x8002, state);
+    assert_eq!(wide, "MOVEQ   R1,#2");
+    assert_eq!(executed_line(0x2002, 0, 0x8006, state).0, "MOVNE   R0,#2");
+    let (_, state) = executed_line(0xBF0C, 0, 0x8000, 0);
+    let (compare, state) = executed_line(0xB100, 0, 0x8002, state);
+    assert_eq!(compare, "<undefined>", "CBZ within a block");
+    let (otherwise, state) = executed_line(0x2002, 0, 0x8004, state);
+    assert_eq!(otherwise, "MOVNE   R0,#2");
+    assert_eq!(state, 0);
 }

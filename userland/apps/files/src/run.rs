@@ -264,6 +264,7 @@ mod program {
     use tairix_fscopy::op::{Conflict, Decision, Operation as TreeOp, Taken, Verb};
     use tairix_fscopy::Omissions;
     use tairix_rt::copy::WorkingDirectory;
+    use tairix_util::defer::{Admit, Room};
     use tairix_util::utf8::refusal_headline;
 
     /// Exit code for a command line the program cannot act on: an unrecognised
@@ -6476,12 +6477,13 @@ mod program {
 
     /// One unit of work the reader took.
     enum Read {
-        /// Open a document the user is waiting to see.
-        Open(DocumentOpen),
+        /// Open a document the user is waiting to see, in the room its
+        /// answer holds.
+        Open(DocumentOpen, Room),
         /// Tell the desktop where a save dropped on a window goes.
-        Save(SaveFolder),
+        Save(SaveFolder, Room),
         /// Carry out a rename the user committed.
-        Write(WriteJob),
+        Write(WriteJob, Room),
         /// List this directory for the browser.
         List(ListingJob<FilesClient>),
         /// Drain a window's watch of the directory it shows.
@@ -6622,23 +6624,26 @@ mod program {
             scratch: &mut [u8],
         ) -> bool {
             match job {
-                Read::Open(job) => {
+                Read::Open(job, room) => {
                     let result = document::open_for(job.file_path.as_bytes(), job.edits());
                     self.work
                         .lock()
                         .opens
-                        .deliver(DocumentOpened { job, result })
+                        .deliver(room, DocumentOpened { job, result })
                 }
-                Read::Save(job) => {
+                Read::Save(job, room) => {
                     let given = job.carry_out();
-                    self.work.lock().saves.deliver(given)
+                    self.work.lock().saves.deliver(room, given)
                 }
-                Read::Write(job) => {
+                Read::Write(job, room) => {
                     let answer = write_now(job.act);
-                    self.work.lock().writes.deliver(WriteDone {
-                        ticket: job.ticket,
-                        answer,
-                    })
+                    self.work.lock().writes.deliver(
+                        room,
+                        WriteDone {
+                            ticket: job.ticket,
+                            answer,
+                        },
+                    )
                 }
                 Read::List(job) => self.read_listing(job),
                 Read::Drain(client, location, dir) => {
@@ -6766,16 +6771,18 @@ mod program {
             match kind {
                 ReadKind::Write => writes
                     .next_job_where(|job| open(job.act.lane(routes)))
-                    .map(|job| (job.act.lane(routes), Read::Write(job))),
+                    .map(|(job, room)| (job.act.lane(routes), Read::Write(job, room))),
                 ReadKind::Settle => ejects
                     .next_settle_where(|act| open(routes.lane_of_act(act)))
                     .map(|act| (routes.lane_of_act(&act), Read::Settle(act))),
                 ReadKind::Open => opens
                     .next_job_where(|job| open(routes.lane_of_path(&job.file_path)))
-                    .map(|job| (routes.lane_of_path(&job.file_path), Read::Open(job))),
+                    .map(|(job, room)| {
+                        (routes.lane_of_path(&job.file_path), Read::Open(job, room))
+                    }),
                 ReadKind::Save => saves
                     .next_job_where(|job| open(routes.lane_of_path(&job.path)))
-                    .map(|job| (routes.lane_of_path(&job.path), Read::Save(job))),
+                    .map(|(job, room)| (routes.lane_of_path(&job.path), Read::Save(job, room))),
                 ReadKind::List => listings
                     .next_job_where(|target| open(routes.lane_of(target)))
                     .map(|job| (routes.lane_of(job.target()), Read::List(job))),
@@ -7334,7 +7341,7 @@ mod program {
                     let result = document::open_for(job.file_path.as_bytes(), job.edits());
                     return Some(DocumentOpened { job, result });
                 }
-                work.opens.submit(job).err()
+                work.opens.submit(job, Admit::Bound).err()
             };
             if let Some(job) = refused {
                 return Some(DocumentOpened {
@@ -7364,7 +7371,7 @@ mod program {
                 // The desktop waits on one dropped save at a time, so a drop
                 // supersedes every folder still waiting to be opened.
                 work.saves.retain_waiting(|_| false);
-                work.saves.submit(job).err()
+                work.saves.submit(job, Admit::Bound).err()
             };
             if let Some(job) = refused {
                 return Some(SaveFolderGiven {
@@ -7403,7 +7410,11 @@ mod program {
             }
             work.write_tickets = work.write_tickets.wrapping_add(1);
             let ticket = work.write_tickets;
-            if work.writes.submit(WriteJob { ticket, act }).is_err() {
+            if work
+                .writes
+                .submit(WriteJob { ticket, act }, Admit::Bound)
+                .is_err()
+            {
                 return WriteSubmit::Unsent;
             }
             drop(work);
@@ -7821,8 +7832,8 @@ mod program {
         /// is done where it is asked.
         fn halt(&mut self) {
             self.stopping = true;
-            drop(self.opens.stop());
-            drop(self.saves.stop());
+            self.opens.stop();
+            self.saves.stop();
             self.listings.stop();
             // Overwrites every decode still held, so one user's rendered
             // pixels do not outlive their window in reusable heap.

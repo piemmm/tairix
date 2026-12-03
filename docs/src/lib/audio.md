@@ -281,40 +281,73 @@ nothing, so it takes no earlier change's confirmation away.
 A program supplies that seam with `live` (feature `rt`): `RtAudio` is the
 service's rendezvous and its streams' notify mailboxes — each bound when a
 grant names it, admitted to the audio service alone, so nobody else can forge a
-stream's state into it, and let go when its stream closes, so the stream the
-service next hands that slot binds it afresh on whichever transport opens it —
-and `LiveStream` is an open stream with its shared ring, opened and attached in
-one step that closes the stream again if the ring cannot follow. Each stream reads its own mailbox, named by its grant,
-so one process may hold several at once. A program parking on a wait-set of its
-own adds `LiveStream::notify_port` and takes notifications with `take_notify`,
-which never parks; one with a `Playback` uses its `watch`. `LiveStream::append` publishes frames after what the ring
-holds, binding the ring once, and `queued` reads what it holds unplayed.
+stream's state into it, one the kernel would not admit let go again at once,
+and let go when its stream closes, so the stream the service next hands that
+slot binds it afresh on whichever transport opens it — and `LiveStream` is an
+open stream with its shared ring, opened and attached in one step that closes
+the stream again if the ring cannot follow. Each stream reads its own mailbox,
+named by its grant, so one process may hold several at once. A program parking
+on a wait-set of its own adds `LiveStream::notify_port` and takes notifications
+with `take_notify`, which never parks.
 
 A program that makes its sound as it goes — an emulator, a synthesiser — opens
 a `Playback`: a 16-bit stream at the rate and channels asked, started, the rate
 granted the program's to meet unless only the one asked will do; `Display`
 says why one was refused, for the program to add what that means for it. Its
-frames are appended as they come, and what the ring has no room for waits in a
-`Backlog`, offered again ahead of each new block; only once the ring has taken
-what it will are the oldest waiting frames let go past the bound, as a program
-that far ahead must be steered back by the fill it reads. The backlog's storage
-is committed when the stream opens and kept in one contiguous run, so holding
-sound neither allocates nor rotates bytes. How much both hold is what the
-program paces by, `target` the fill to keep — the latency granted within the
-program's least and the ring; the pacing itself — running a machine just ahead
-of the stream, steering a resampler, reporting a speaker's standing to a
-worker — stays the program's own. `watch` puts the stream's notices on the
-program's own wait-set, or takes them off. `drain_notices` takes every notice
-so the mailbox's readiness is spent, and fails where one says the stream will
-move no frame again — the device gone (`DeviceOffline`) or the service no
-longer reading it (`BrokenPipe`) — or where a notice cannot be taken at all,
-so the program closes it and goes on silently rather than waiting on sound
-that will not come. Closing a stream is a call to the service, so an
-interactive program closes it on a worker rather than its window loop; its
-mailbox is let go before the call, since the service may hand it to the next
-stream opened. A program about to end needs to close none: the service retires
-the streams of a program gone. `Backlog` is pure, so its rules are
-host-tested.
+frames are appended as they come, and what the ring has no room for waits,
+offered again ahead of each new block; only once the ring has taken what it
+will are the oldest waiting frames let go past the bound, as a program that far
+ahead must be steered back by the fill it reads. That storage is committed
+before the stream opens and kept in one contiguous run, so holding sound
+neither allocates nor rotates bytes, and a program with no memory for it opens
+no stream. How much both hold is what the program paces by, `target` the fill
+to keep — the latency granted, at least the share of a second the program
+names, within the ring; the
+pacing itself — running a machine just ahead of the stream, steering a
+resampler, reporting a speaker's standing to a worker — stays the program's
+own.
+
+A `Playback` is opened for the program's own wait-set and the token its
+notices wake it under (`PlaybackRequest::wakes`, a `Wakes`), and for what
+paces the program (`Pace`): its notices, which wake it to write, or a clock
+of its own. Its notices rest at first: `set_listening` watches them, taking
+what came meanwhile, or sets them aside, and asks the kernel nothing where
+they are as asked already, so a program decides it every turn of its loop
+from what its sound is doing; `woke` takes them as they wake it and offers
+what waits to the ring again. The service tells a live stream its ring moved
+every period, whether or not it holds anything, so a program whose sound has
+stopped — paused, stopped in a debugger, or silent with nothing queued —
+rests it, and an idle program is woken by none. Resting only saves wakes, so
+the kernel's refusal to rest leaves the stream playing, and so does its
+refusal to watch a clock-paced one, which plays on as it is written; either
+is said once until the kernel next makes a change, and asked again only once
+the change is wanted afresh, not every turn it stays wanted. Refusing to watch a stream
+whose program writes it only as its notices wake it would leave nothing to
+wake it, so that stream is let go (`Unheard::Deaf`), as is one a notice says
+will move no frame again — the device gone (`DeviceOffline`), the service no
+longer reading it (`BrokenPipe`), or a notice that cannot be taken at all
+(`Unheard::Ended`) — the program going on silently rather than waiting on
+sound that will not come. `play` and `woke` say why a stream is to be let
+go the same way.
+
+Opening and closing a stream are calls to the service, which may stop
+answering, so an interactive program makes them on an audio worker of its
+own (`AudioWorker`, made by `audio_worker`): never its window loop, and
+never the worker that keeps its state, so a service that stops answering
+holds neither a frame nor a write-back. `ask_stream` asks the worker for a
+stream, under a token the program names it by, and the answer comes back
+under that token (`AudioDone::Opened`). `Closings::let_go` takes a stream's
+notices off the wait-set, lets go of what waited, and holds the stream until
+the loop hands it to the worker (`hand_to`), closing one at once only where
+there is no memory to hold or queue it; the kernel's refusal to set its
+notices aside and the service's to close it are said
+(`AudioDone::Closed`), that stream being the service's until the program
+ends. Its mailbox is let go before the close, since the service may hand it
+to the next stream opened. A program about to end waits on none of its audio
+worker's jobs: the service retires the streams of a program gone. What the
+backlog
+keeps, how a mailbox is bound and admitted and when it is watched (`mailbox`),
+are pure, so their rules are host-tested.
 
 The service drops no notification for want of room in the mailbox: it holds
 the rest until the client drains, folded so the client learns where its stream

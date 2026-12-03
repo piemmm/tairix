@@ -494,6 +494,66 @@ fn a_state_notification_is_adopted_and_another_streams_is_not() {
     assert_eq!(client.state(), StreamState::SeatInactive);
 }
 
+#[test]
+fn draining_takes_every_notice_and_says_what_ended_the_stream() {
+    let mut service = MockService::new();
+    let mut client = open(&mut service);
+    assert_eq!(client.drain_notices(&mut service), Ok(()), "none waiting");
+    for (stream_id, state) in [
+        (STREAM_ID + 1, StreamState::DeviceLost),
+        (STREAM_ID, StreamState::DeviceLost),
+        (STREAM_ID, StreamState::SeatInactive),
+    ] {
+        service.notifications.push_back(AudioNotify::StateChanged {
+            stream_id,
+            state,
+            at: Frames::new(1),
+        });
+    }
+    assert_eq!(
+        client.drain_notices(&mut service),
+        Err(Errno::DeviceOffline),
+        "its own device lost, another's not"
+    );
+    assert!(service.notifications.is_empty(), "every one taken");
+}
+
+#[test]
+fn a_stream_the_service_stopped_reading_ends_the_drain_with_a_broken_pipe() {
+    let mut service = MockService::new();
+    let mut client = open(&mut service);
+    service.notifications.push_back(AudioNotify::StateChanged {
+        stream_id: STREAM_ID,
+        state: StreamState::Faulted,
+        at: Frames::new(1),
+    });
+    assert_eq!(client.drain_notices(&mut service), Err(Errno::BrokenPipe));
+}
+
+#[test]
+fn a_notice_that_cannot_be_taken_ends_the_drain_with_its_error() {
+    /// A service whose mailbox refuses to be read.
+    struct Unreadable(MockService);
+    impl AudioTransport for Unreadable {
+        fn call(&mut self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
+            self.0.call(request, reply)
+        }
+        fn wait_notify(&mut self, _: u64, _: &mut [u8]) -> Result<usize, Errno> {
+            Err(Errno::NotConnected)
+        }
+        fn try_notify(&mut self, _: u64, _: &mut [u8]) -> Result<Option<usize>, Errno> {
+            Err(Errno::NotConnected)
+        }
+    }
+    let mut service = Unreadable(MockService::new());
+    let mut client = open(&mut service.0);
+    assert_eq!(
+        client.drain_notices(&mut service),
+        Err(Errno::NotConnected),
+        "said, not taken as nothing waiting"
+    );
+}
+
 /// A service keeping each stream's notifications in that stream's own
 /// mailbox, granting each open the next slot.
 struct Mailboxes {
@@ -954,4 +1014,29 @@ fn a_change_nobody_hears_leaves_a_heard_one_confirmed() {
             "{quiet:?} confirms nothing of its own"
         );
     }
+}
+
+#[test]
+fn a_stream_keeps_queued_its_latency_or_a_share_of_a_second_within_its_ring() {
+    let grant = StreamGrant {
+        ring_frames: 4_800,
+        granted_latency_frames: 480,
+        ..grant()
+    };
+    assert_eq!(
+        super::target_frames(&grant, 50),
+        960,
+        "a fiftieth of 48 kHz"
+    );
+    assert_eq!(
+        super::target_frames(&grant, 200),
+        480,
+        "the latency granted"
+    );
+    assert_eq!(
+        super::target_frames(&grant, 5),
+        4_800,
+        "no more than the ring"
+    );
+    assert_eq!(super::target_frames(&grant, 0), 480, "no share asked");
 }

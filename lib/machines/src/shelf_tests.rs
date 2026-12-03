@@ -232,6 +232,48 @@ fn every_card_lies_inside_the_window_and_none_overlaps_the_next() {
     shelf.render(&mut surface, (scale, &theme), |_| Some(&blank));
 }
 
+/// `shelf` painted onto `surface` under a clip of `rect`.
+fn render_within(shelf: &Shelf, surface: &mut Surface, rect: Rect, looks: (Scale, &Theme)) {
+    let (w, h) = Shelf::picture_size(looks.0, looks.1).unwrap();
+    let blank = Surface::new(w, h).unwrap();
+    let (x, y) = (
+        u32::try_from(rect.left()).unwrap(),
+        u32::try_from(rect.top()).unwrap(),
+    );
+    surface.with_clip(x, y, rect.width, rect.height, |surface| {
+        shelf.render(surface, looks, |_| Some(&blank));
+    });
+}
+
+#[test]
+fn a_paint_under_a_clip_paints_what_it_meets_as_a_whole_paint_does_and_nothing_else() {
+    let (shelf, scale, theme) = setup();
+    let looks = (scale, &theme);
+    let mut surface = Surface::new(800, 600).unwrap();
+    render_within(&shelf, &mut surface, Rect::new(0, 0, 800, 600), looks);
+    let whole = surface.pixels().to_vec();
+    let layout = shelf.layout();
+    let (first, second, status) = (layout.cards[0], layout.cards[1], layout.status);
+    let half = Rect::new(first.left(), first.top(), first.width / 2, first.height);
+    render_within(&shelf, &mut surface, half, looks);
+    assert!(
+        surface.pixels() == whole.as_slice(),
+        "nothing drawn over itself"
+    );
+    surface.fill(tairix_raster::Color::rgb(255, 0, 255));
+    let at = |x: i32, y: i32| usize::try_from(y * 800 + x).unwrap();
+    let wiped = surface.pixels()[at(first.left() + 1, first.top() + 1)];
+    render_within(&shelf, &mut surface, second, looks);
+    let middle = at(second.left() + 8, second.top() + 8);
+    assert_eq!(surface.pixels()[middle], whole[middle], "the card met");
+    for (x, y) in [
+        (first.left() + 1, first.top() + 1),
+        (status.left() + 1, status.top() + 1),
+    ] {
+        assert_eq!(surface.pixels()[at(x, y)], wiped, "({x}, {y}) left alone");
+    }
+}
+
 #[test]
 fn cards_past_the_window_scroll_into_it_by_wheel_and_by_choice() {
     let (scale, theme) = theme();

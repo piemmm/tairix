@@ -9,6 +9,8 @@ use tairix_theme::Theme;
 
 use super::*;
 
+type Debugger = tairix_machines::debugger::Debugger<Riscos, LOWER>;
+
 const SIZE: (u32, u32) = (1100, 800);
 
 fn theme() -> Theme {
@@ -114,7 +116,7 @@ fn an_answer_brings_the_session_s_own_panes() {
         trace_row(&session.trace[0]),
         "SWI &20000 at &00008004  00000041 00000000 00000000 00000000"
     );
-    assert_eq!(session.fpa, Some(fpa(0)));
+    assert_eq!(session.shown().and_then(|units| units.fpa), Some(fpa(0)));
 }
 
 #[test]
@@ -129,9 +131,45 @@ fn the_units_marks_hold_through_every_look_at_a_stop() {
     let third = look_of(debugger.resize((SIZE.0, SIZE.1 + 160), looks));
     answer(&mut debugger, &third, (&[0x8004], 0), Some(fpa(2)));
     assert_eq!(
-        debugger.machine().fpa_before,
+        debugger.machine().before.and_then(|units| units.fpa),
         Some(fpa(1)),
         "against the stop before, not the look before"
+    );
+}
+
+#[test]
+fn a_stop_s_units_wait_for_its_look_and_are_marked_against_the_stop_before_alone() {
+    let theme = theme();
+    let mut debugger = debugger((Scale::ONE, &theme));
+    let first = look_of(debugger.stopped(Reason::Requested, registers(0x8000), &mut Region::new()));
+    answer(&mut debugger, &first, (&[0x8000], 0), Some(fpa(1)));
+    let second = look_of(debugger.stopped(Reason::Stepped, registers(0x8004), &mut Region::new()));
+    let session = debugger.machine();
+    assert!(
+        session.shown().is_none(),
+        "the last stop's are not this one's"
+    );
+    let rows = register_rows(
+        &registers(0x8004),
+        None,
+        session.shown(),
+        session.before.as_ref(),
+    );
+    assert_eq!(
+        rows.len(),
+        CORE_ROWS as usize,
+        "none shown before the look reads them"
+    );
+    debugger.refused(Ask::Look(second), &mut Region::new());
+    let third = look_of(debugger.stopped(Reason::Stepped, registers(0x8008), &mut Region::new()));
+    assert!(
+        debugger.machine().before.is_none(),
+        "the stop before was never read: nothing to mark against"
+    );
+    answer(&mut debugger, &third, (&[0x8008], 0), Some(fpa(3)));
+    assert_eq!(
+        debugger.machine().shown().and_then(|units| units.fpa),
+        Some(fpa(3))
     );
 }
 
@@ -211,7 +249,7 @@ fn the_registers_mark_what_changed_since_the_stop_before() {
     let before = registers(0x8000);
     let mut now = registers(0x8004);
     now.r[1] = 5;
-    let rows = register_rows(&now, Some(&before), Units::default());
+    let rows = register_rows(&now, Some(&before), None, None);
     assert_eq!(rows[0][1].text, "R1  00000005");
     assert!(rows[0][1].changed && !rows[0][0].changed);
     assert!(rows[3][3].changed, "the PC moved");
@@ -237,10 +275,14 @@ fn the_fpa_s_registers_follow_the_core_s_marked_where_they_changed() {
         d: [0; 32],
     };
     let units = Units {
-        fpa: Some((&fpa, Some(&was))),
-        vfp: Some((&vfp, None)),
+        fpa: Some(fpa),
+        vfp: Some(vfp),
     };
-    let rows = register_rows(&now, None, units);
+    let before = Units {
+        fpa: Some(was),
+        vfp: None,
+    };
+    let rows = register_rows(&now, None, Some(&units), Some(&before));
     assert_eq!(
         rows.len(),
         CORE_ROWS as usize + 1 + 8,
@@ -264,9 +306,13 @@ fn vfp_s_registers_show_two_doublewords_a_row() {
     vfp.d[31] = 0x3FF0_0000_0000_0000;
     let units = Units {
         fpa: None,
-        vfp: Some((&vfp, Some(&was))),
+        vfp: Some(vfp),
     };
-    let rows = register_rows(&now, None, units);
+    let before = Units {
+        fpa: None,
+        vfp: Some(was),
+    };
+    let rows = register_rows(&now, None, Some(&units), Some(&before));
     assert_eq!(rows.len(), REGISTER_LINES as usize, "the most a unit shows");
     assert_eq!(rows[CORE_ROWS as usize][0].text, "FPSCR 03000000");
     assert_eq!(rows[CORE_ROWS as usize + 1][0].text, "D0  0000000000000000");

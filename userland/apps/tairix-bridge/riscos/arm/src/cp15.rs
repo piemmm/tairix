@@ -277,6 +277,22 @@ impl Cp15 {
         }
     }
 
+    /// Whether the coprocessor of `system` on a core with `isa` has the
+    /// register `opc1, crn, crm, opc2` for an `MCR` where `write`, else an
+    /// `MRC`: whether a privileged mode reaches it. The encoding alone decides
+    /// that, as what a privileged mode may not reach no mode may, whatever the
+    /// coprocessor's state; so an access to a register it lacks is undefined
+    /// as it decodes.
+    pub(crate) fn has(system: System, isa: Isa, write: bool, register: [u8; 4]) -> bool {
+        let mut reset = Self::new(system, isa);
+        let outcome = if write {
+            reset.write(register, 0, true)
+        } else {
+            reset.read(register, true)
+        };
+        outcome != Outcome::Undefined
+    }
+
     /// An `MRC` of the register `opc1, crn, crm, opc2`.
     pub(crate) fn read(&self, register: [u8; 4], privileged: bool) -> Outcome {
         match self.system {
@@ -349,7 +365,9 @@ impl Cp15 {
             [0, 1, 0, 2] => self.access,
             [0, 0, 2, 5] => self.isar5,
             [0, 0, 0, 5] => ARMV7_MULTIPROCESSOR,
-            [0, 0, crm @ 1..=2, opc2 @ 0..=7] => {
+            // The CPUID scheme's feature space: what it holds no register for
+            // reads as zero, reserved for the registers later cores add.
+            [0, 0, crm @ 1..=7, opc2 @ 0..=7] => {
                 let index = usize::from((crm - 1) * 8 + opc2);
                 ARMV7_FEATURES.get(index).copied().unwrap_or(0)
             }
@@ -435,11 +453,58 @@ mod tests {
     }
 
     #[test]
+    fn whether_a_register_is_had_is_its_encoding_s_alone() {
+        for (system, isa) in [(System::Armv7, BIT32.isa), (System::Sa110, BIT26.isa)] {
+            // A state unlike reset's: the barriers off, a cache selected, a
+            // fault recorded.
+            let mut moved = Cp15::new(system, isa);
+            moved.control &= !ARMV7_CP15_BARRIERS;
+            moved.cache_selection = 0xE;
+            moved.data_fault(Fault::Alignment, 0x8001, true);
+            for opc1 in 0..8 {
+                for crn in 0..16 {
+                    for crm in 0..16 {
+                        for opc2 in 0..8 {
+                            let register = [opc1, crn, crm, opc2];
+                            for write in [false, true] {
+                                let had = Cp15::has(system, isa, write, register);
+                                for privileged in [true, false] {
+                                    let mut cp15 = moved.clone();
+                                    let outcome = if write {
+                                        cp15.write(register, 0, privileged)
+                                    } else {
+                                        cp15.read(register, privileged)
+                                    };
+                                    let what =
+                                        alloc::format!("{system:?} {register:?} write {write}");
+                                    if privileged {
+                                        assert_eq!(outcome != Outcome::Undefined, had, "{what}");
+                                    } else if !had {
+                                        assert_eq!(outcome, Outcome::Undefined, "{what}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_identity_and_features_are_the_profile_s() {
         let cp15 = Cp15::new(System::Armv7, BIT32.isa);
         assert_eq!(cp15.read([0, 0, 0, 0], true), Outcome::Done(ARMV7_ID));
         assert_eq!(cp15.read([0, 0, 2, 5], true), Outcome::Done(0x0001_1121));
         assert_eq!(cp15.read([0, 0, 2, 0], true), Outcome::Done(0x0214_1110));
+        for crm in 2..=7 {
+            assert_eq!(
+                cp15.read([0, 0, crm, 7], true),
+                Outcome::Done(0),
+                "the feature space reserved past the registers, c{crm}"
+            );
+        }
+        assert!(Cp15::has(System::Armv7, BIT32.isa, false, [0, 0, 3, 4]));
         let sa110 = Cp15::new(System::Sa110, BIT26.isa);
         assert_eq!(sa110.read([0, 0, 0, 0], true), Outcome::Done(SA110_ID));
     }

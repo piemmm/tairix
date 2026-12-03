@@ -191,18 +191,69 @@ const BUCKETS_PER_CPU: usize = 64;
 /// wakes.
 const WAKE_BATCH: usize = 32;
 
-/// The resolved bucket table, published **exactly once** — by
-/// [`init_buckets`] at boot, or by the first resolution that finds none.
-///
-/// An *empty* table is the published "nothing ever sized one" answer, so that
-/// decision costs no allocation and cannot fail; [`buckets`] maps it onto
-/// [`FALLBACK_BUCKET`].
-static BUCKETS: OnceCell<Vec<Bucket>> = OnceCell::new();
+/// The boot's table: its buckets and the hash key their indices are taken
+/// under, both fixed by the first resolution, because a waiter records the
+/// index it was linked at and a change to either would strand it where no
+/// waker looks.
+struct Live {
+    /// The table [`init_buckets`] sized, or the empty "never sized" answer
+    /// the first resolution fixes instead, which costs no allocation and
+    /// cannot fail.
+    buckets: OnceCell<Vec<Bucket>>,
+    /// The hash key published by the first resolution, or none.
+    seed: OnceCell<HashSeed>,
+    /// The single bucket a table never sized uses: a contention choice, not a
+    /// correctness one, so a futex still blocks and wakes exactly as
+    /// specified.
+    fallback: Bucket,
+}
 
-/// The single bucket a build that never sized the table uses: a contention
-/// choice, not a correctness one, so a futex still blocks and wakes exactly
-/// as specified.
-static FALLBACK_BUCKET: Bucket = SpinLock::new(Chain::new());
+static LIVE: Live = Live::new();
+
+impl Live {
+    const fn new() -> Self {
+        Self {
+            buckets: OnceCell::new(),
+            seed: OnceCell::new(),
+            fallback: SpinLock::new(Chain::new()),
+        }
+    }
+
+    fn size(&self, cpu_count: usize) {
+        if self.buckets.is_initialised() {
+            return;
+        }
+        let count = cpu_count.max(1).saturating_mul(BUCKETS_PER_CPU);
+        let mut buckets = Vec::new();
+        if buckets.try_reserve_exact(count).is_err() {
+            // Deterministic OOM, never a panic: the single-bucket table stands.
+            return;
+        }
+        for _ in 0..count {
+            buckets.push(SpinLock::new(Chain::new()));
+        }
+        let _ = self.buckets.set(buckets);
+    }
+
+    /// The table, fixed at the first resolution to the buckets sized by then
+    /// and the hash key `published` answers then.
+    fn table(&self, published: impl FnOnce() -> Option<HashSeed>) -> Table<'_> {
+        let buckets = match self
+            .buckets
+            .get_or_try_init(|| Ok::<Vec<Bucket>, Infallible>(Vec::new()))
+        {
+            Ok(table) if !table.is_empty() => table.as_slice(),
+            _ => core::slice::from_ref(&self.fallback),
+        };
+        let seed = self
+            .seed
+            .get_or_try_init(|| {
+                Ok::<HashSeed, Infallible>(published().unwrap_or(HashSeed::UNKEYED))
+            })
+            .map_or(HashSeed::UNKEYED, |seed| *seed);
+        Table { buckets, seed }
+    }
+}
 
 /// Size the bucket table from the discovered CPU count.
 ///
@@ -211,28 +262,7 @@ static FALLBACK_BUCKET: Bucket = SpinLock::new(Chain::new());
 /// of the bucket it is linked in, and swapping tables would strand it where no
 /// waker looks.
 pub fn init_buckets(cpu_count: usize) {
-    if BUCKETS.is_initialised() {
-        return;
-    }
-    let count = cpu_count.max(1).saturating_mul(BUCKETS_PER_CPU);
-    let mut buckets = Vec::new();
-    if buckets.try_reserve_exact(count).is_err() {
-        // Deterministic OOM, never a panic: the single-bucket table stands.
-        return;
-    }
-    for _ in 0..count {
-        buckets.push(SpinLock::new(Chain::new()));
-    }
-    let _ = BUCKETS.set(buckets);
-}
-
-/// The live bucket table, fixed for the rest of this boot by the first
-/// resolution: boot's sized table, or the empty "never sized" one.
-fn buckets() -> &'static [Bucket] {
-    match BUCKETS.get_or_try_init(|| Ok::<Vec<Bucket>, Infallible>(Vec::new())) {
-        Ok(table) if !table.is_empty() => table.as_slice(),
-        _ => core::slice::from_ref(&FALLBACK_BUCKET),
-    }
+    LIVE.size(cpu_count);
 }
 
 /// The index `key` hashes to in a table of `len` buckets.
@@ -253,23 +283,24 @@ fn bucket_index(seed: HashSeed, key: FutexKey, len: usize) -> usize {
     usize::try_from(hasher.finish() % len.max(1) as u64).unwrap_or(0)
 }
 
-/// A bucket table: the boot's live one, or a host test's own.
+/// A bucket table and the key its indices are taken under: the boot's live
+/// one, or a host test's own.
 #[derive(Clone, Copy)]
 struct Table<'a> {
     /// Never empty: the live table falls back to one bucket.
     buckets: &'a [Bucket],
+    seed: HashSeed,
 }
 
 impl Table<'static> {
     fn live() -> Self {
-        Self { buckets: buckets() }
+        LIVE.table(tairix_hash::published)
     }
 }
 
 impl<'a> Table<'a> {
     fn index_of(self, key: FutexKey) -> usize {
-        let seed = tairix_hash::published().unwrap_or(HashSeed::UNKEYED);
-        bucket_index(seed, key, self.buckets.len())
+        bucket_index(self.seed, key, self.buckets.len())
     }
 
     /// The bucket at `index`, which [`Self::index_of`] keeps in range.
@@ -489,9 +520,17 @@ mod tests {
         (0..len).map(|_| SpinLock::new(Chain::new())).collect()
     }
 
+    /// A fixed hash key for a test's own tables and the pure index
+    /// assertions, so none depends on whether, or when, a sibling test
+    /// publishes one.
+    const TEST_SEED: HashSeed = HashSeed::from_words(0x0f1e_2d3c_4b5a_6978, 0x8796_a5b4_c3d2_e1f0);
+
     fn table(buckets: &[Bucket]) -> Table<'_> {
         assert!(!buckets.is_empty(), "a table holds a bucket");
-        Table { buckets }
+        Table {
+            buckets,
+            seed: TEST_SEED,
+        }
     }
 
     /// A futex wait links only the record its thread was admitted with, so it
@@ -744,10 +783,6 @@ mod tests {
         assert_ne!(saturated, NO_DEADLINE);
     }
 
-    /// A fixed key for the pure index assertions, so they do not depend on
-    /// whether the host test binary ever published one.
-    const TEST_SEED: HashSeed = HashSeed::from_words(0x0f1e_2d3c_4b5a_6978, 0x8796_a5b4_c3d2_e1f0);
-
     /// The key is what stops a caller choosing wait addresses that all crowd
     /// one chain: the same addresses must land differently under a different
     /// key, or the hash is predictable.
@@ -811,19 +846,72 @@ mod tests {
     /// The table is fixed for the boot by its first use: a sizing that arrives
     /// after a key has resolved is refused rather than stranding a linked
     /// waiter in a bucket no waker looks in.
-    ///
-    /// Every sibling test binary resolves a key first, so by the time this runs
-    /// the table is already latched — precisely the state being asserted
-    /// (`plans/OPEN-DEFECTS.md` D45).
     #[test]
     fn a_resolved_table_is_never_swapped_out_from_under_a_live_key() {
         let w = waiter(crate::test_boot::claim_task());
         let k = key(0x900a, 0x4000);
         file(&w, k);
-        let len_before = buckets().len();
+        let len_before = Table::live().buckets.len();
         init_buckets(8);
-        assert_eq!(buckets().len(), len_before, "the live table was replaced");
+        assert_eq!(
+            Table::live().buckets.len(),
+            len_before,
+            "the live table was replaced"
+        );
         assert_eq!(wake(&MockArch::new(), k, 1), 1, "the waiter is still found");
         assert!(!unfile(&w));
+    }
+
+    /// A key published after the first resolution moves no waiter: the table
+    /// keeps the key it resolved under, so a wake looks where the wait was
+    /// linked.
+    ///
+    /// Regression: every resolution read the published key afresh, so a key
+    /// published between a wait and its wake sent the wake to another bucket
+    /// and left the waiter parked.
+    #[test]
+    fn a_key_published_after_a_wait_strands_no_waiter() {
+        let live = Live::new();
+        live.size(1);
+        let k = key(0x900e, 0x4000);
+        let first = live.table(|| None);
+        let len = first.buckets.len();
+        assert_ne!(
+            bucket_index(HashSeed::UNKEYED, k, len),
+            bucket_index(TEST_SEED, k, len),
+            "a key that moves this address"
+        );
+        let w = waiter(31);
+        first.file(&w, k);
+        let arch = MockArch::new();
+        assert_eq!(live.table(|| Some(TEST_SEED)).wake(&arch, k, usize::MAX), 1);
+        assert_eq!(arch.taken(), std::vec![31]);
+    }
+
+    /// The hash key published before the table's first resolution is the
+    /// one its indices are taken under: unkeyed, a caller could choose
+    /// addresses that crowd one chain.
+    #[test]
+    fn the_key_published_before_the_first_resolution_is_the_one_taken() {
+        let live = Live::new();
+        live.size(1);
+        let k = key(0x900e, 0x4000);
+        let first = live.table(|| Some(TEST_SEED));
+        let w = waiter(32);
+        first.file(&w, k);
+        let filed = w.filed().expect("linked");
+        assert_eq!(
+            filed.bucket,
+            bucket_index(TEST_SEED, k, first.buckets.len())
+        );
+        assert_ne!(
+            filed.bucket,
+            bucket_index(HashSeed::UNKEYED, k, first.buckets.len()),
+            "not unkeyed"
+        );
+        assert!(
+            live.table(|| None).seed == TEST_SEED,
+            "kept, whatever is published after"
+        );
     }
 }

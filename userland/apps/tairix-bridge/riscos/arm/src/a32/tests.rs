@@ -17,6 +17,13 @@ fn armv4() -> Isa {
     BIT26.isa.without(Feature::Fpa)
 }
 
+/// What `word` decodes to on `isa`, and whether its should-be bits held
+/// their values.
+fn decoding(word: u32, isa: Isa) -> Option<(Instruction, bool)> {
+    first_decoding(table::rows_matching(word), word, isa)
+        .map(|(_, instruction, held)| (instruction, held))
+}
+
 fn text(word: u32, isa: Isa, address: u32) -> String {
     let instruction = decode(word, isa).expect("decodes");
     format!("{}", instruction.text(Set::A32, address))
@@ -156,10 +163,9 @@ fn each_decoded_word_encodes_to_itself_made_canonical() {
     for _ in 0..200_000 {
         let word = rng.next_u32();
         for isa in [Isa::ALL, armv4()] {
-            let Some(decoded) = decode_detail(word, isa) else {
+            let Some((instruction, held)) = decoding(word, isa) else {
                 continue;
             };
-            let instruction = decoded.instruction;
             let Ok(encoded) = encode(&instruction) else {
                 // ARMv4 reads a few encodings later architectures gave to
                 // other instructions; those have no encoding of their own.
@@ -181,7 +187,7 @@ fn each_decoded_word_encodes_to_itself_made_canonical() {
             let canonical = (word & !(layout.should_mask | layout.ignored)) | layout.should_bits;
             assert_eq!(encoded, canonical, "{word:08X} {encoded:08X}");
             assert_eq!(
-                decoded.canonical,
+                held,
                 word & layout.should_mask == layout.should_bits,
                 "{word:08X}"
             );
@@ -353,9 +359,9 @@ fn bits_fpemulator_ignores_decode_alike_and_encode_clear() {
     // FIX R3,F2 with its unused Fn field, and WFS R0 with every field it
     // ignores set; precision 10 in both.
     for (word, canonical) in [(0xEE1E_3112, 0xEE18_3112), (0xEE2F_017F, 0xEE28_0110)] {
-        let decoded = decode_detail(word, Isa::ALL).expect("decodes");
-        assert!(decoded.canonical, "{word:08X} is no UNPREDICTABLE encoding");
-        assert_eq!(encode(&decoded.instruction), Ok(canonical), "{word:08X}");
+        let (instruction, held) = decoding(word, Isa::ALL).expect("decodes");
+        assert!(held, "{word:08X} is no UNPREDICTABLE encoding");
+        assert_eq!(encode(&instruction), Ok(canonical), "{word:08X}");
     }
 }
 
@@ -421,9 +427,9 @@ fn the_unprivileged_halfword_forms_claim_p_clear_with_w_set_only_from_armv6t2() 
 #[test]
 fn should_be_bits_out_of_place_decode_but_are_not_canonical() {
     let word = 0xE12F_0F1E; // BX with SBO bits 19:16 clear
-    let decoded = decode_detail(word, Isa::ALL).expect("decodes as BX");
-    assert!(!decoded.canonical);
-    assert_eq!(encode(&decoded.instruction), Ok(0xE12F_FF1E));
+    let (instruction, held) = decoding(word, Isa::ALL).expect("decodes as BX");
+    assert!(!held);
+    assert_eq!(encode(&instruction), Ok(0xE12F_FF1E));
 }
 
 #[test]
@@ -779,50 +785,135 @@ fn the_debugger_reads_a_word_as_its_own_architecture_has_it() {
     assert_eq!(line(0xF3B0_0302), "<undefined>", "it knows no AESE");
 }
 
+/// `word` at 0x8000, as `profile`'s processor lists it.
+fn processor_line(word: u32, profile: &crate::profile::Profile) -> String {
+    use crate::instruction::listing::SwiNumbers;
+    processor_listing(word, 0x8000, profile, &mut SwiNumbers).written()
+}
+
 #[test]
 fn a_processor_lists_what_it_executes_and_warns_of_what_it_leaves_unpredictable() {
-    use crate::instruction::listing::SwiNumbers;
-    use crate::profile::{Profile, BIT26, BIT32};
-    let line = |word, profile: &Profile| {
-        processor_listing(word, 0x8000, profile, &mut SwiNumbers).written()
-    };
+    use crate::profile::{BIT26, BIT32};
     for (word, executed) in [
         (0xE151_5002, "CMP     R1,R2              ; <!unpred>"),
         (0xE1A1_0002, "MOV     R0,R2              ; <!unpred>"),
-        (0xE8B0_0003, "LDMIA   R0!,{R0,R1}        ; <!rn-in-list>"),
+        (0xE8B0_0003, "LDMIA   R0!,{R0,R1}        ; <!unpred>"),
     ] {
-        assert_eq!(line(word, &BIT26), executed, "{word:08X}");
-        assert_eq!(line(word, &BIT32), "<undefined>", "{word:08X}");
+        assert_eq!(processor_line(word, &BIT26), executed, "{word:08X}");
+        assert_eq!(processor_line(word, &BIT32), "<undefined>", "{word:08X}");
     }
     assert_eq!(
-        line(0xEC10_0100, &BIT26),
-        "LDFS    F0,[R0],{0}        ; <!unpred>",
-        "an FPA form no syntax spells, nor any coprocessor operation"
+        processor_line(0xEC10_0100, &BIT26),
+        "LDFS    F0,[R0],{0}",
+        "an FPA form no syntax spells, nor any coprocessor operation, which \
+         FPEmulator performs"
     );
     assert_eq!(
-        line(0xEE00_0710, &BIT32),
+        processor_line(0xEE00_0710, &BIT32),
         "<undefined>",
         "no unit serves CP7"
     );
     assert_eq!(
-        line(0xEE07_0F15, &BIT32),
+        processor_line(0xEE07_0F15, &BIT32),
         "MCR     CP15,0,R0,C7,C5    ; <cp15-cache>"
     );
     for word in [0xEEB9_0A40, 0xEEF2_0A10] {
-        assert_eq!(line(word, &BIT32), "<undefined>", "VFP's: {word:08X}");
+        assert_eq!(
+            processor_line(word, &BIT32),
+            "<undefined>",
+            "VFP's: {word:08X}"
+        );
     }
-    assert_eq!(line(0xE7F0_00F0, &BIT32), "UDF     #0");
-    assert_eq!(line(0xF3B0_0302, &BIT32), "AESE.8  Q0,Q1", "no needs");
-    assert_eq!(line(0xE16F_0F11, &BIT32), "CLZ     R0,R1");
-    assert_eq!(line(0xE16F_0F11, &BIT26), "<undefined>");
-    assert_eq!(line(0xE12F_FF1E, &BIT26), "<undefined>", "no BX before v4T");
+    assert_eq!(processor_line(0xE7F0_00F0, &BIT32), "UDF     #0");
     assert_eq!(
-        line(0xF1A0_0000, &BIT26),
+        processor_line(0xF3B0_0302, &BIT32),
+        "AESE.8  Q0,Q1",
+        "no needs"
+    );
+    assert_eq!(processor_line(0xE16F_0F11, &BIT32), "CLZ     R0,R1");
+    assert_eq!(processor_line(0xE16F_0F11, &BIT26), "<undefined>");
+    assert_eq!(
+        processor_line(0xE12F_FF1E, &BIT26),
+        "<undefined>",
+        "no BX before v4T"
+    );
+    assert_eq!(
+        processor_line(0xF1A0_0000, &BIT26),
         "MOVNV   R0,R0",
         "never, before v5"
     );
     assert_eq!(
-        line(0xF5D0_F000, &BIT26),
-        "LDRNVB  PC,[R0,#0]         ; <!byte-pc>"
+        processor_line(0xF5D0_F000, &BIT26),
+        "LDRNVB  PC,[R0,#0]         ; <!unpred>"
     );
+}
+
+#[test]
+fn a_processor_warns_of_nothing_its_architecture_defines() {
+    use crate::profile::{BIT26, BIT32};
+    // Debugger 2.08 warns of each: ARMv6 defined the multiply, an ARMv6K or
+    // later core takes the reserved hint as a NOP, and ARMv4 stores the base
+    // it is told to.
+    assert_eq!(processor_line(0xE000_0190, &BIT32), "MUL     R0,R0,R1");
+    assert_eq!(processor_line(0xE320_F007, &BIT32), "NOP");
+    assert_eq!(processor_line(0xE8A0_0003, &BIT26), "STMIA   R0!,{R0,R1}");
+    assert_eq!(
+        processor_line(0xE000_0190, &BIT26),
+        "MUL     R0,R0,R1           ; <!unpred>",
+        "ARMv4 leaves it unpredictable"
+    );
+}
+
+#[test]
+fn a_speculation_barrier_made_conditional_is_undefined_on_the_32_bit_profile() {
+    use crate::profile::BIT32;
+    assert_eq!(processor_line(0xE320_F014, &BIT32), "CSDB    ");
+    assert_eq!(processor_line(0x0320_F014, &BIT32), "<undefined>");
+    assert!(executed(0x0320_F014, &BIT32).is_err());
+}
+
+#[test]
+fn an_srs_to_a_bank_no_32_bit_mode_has_is_undefined_on_the_32_bit_profile() {
+    use crate::profile::BIT32;
+    for bank in [0x00, 0x13, 0x16, 0x1A] {
+        let word = 0xF96D_0500 | bank;
+        let refused = bank != 0x13;
+        let line = processor_line(word, &BIT32);
+        assert_eq!(line == "<undefined>", refused, "{word:08X}: {line}");
+        assert_eq!(executed(word, &BIT32).is_err(), refused, "{word:08X}");
+    }
+}
+
+#[test]
+fn a_processor_lists_an_access_to_a_system_register_it_lacks_as_undefined() {
+    use crate::profile::{BIT26, BIT32};
+    for (word, profile) in [(0xEE19_0F1C, &BIT32), (0xEE14_0F10, &BIT26)] {
+        assert_eq!(processor_line(word, profile), "<undefined>", "{word:08X}");
+        assert!(executed(word, profile).is_err(), "{word:08X}");
+    }
+    for profile in [&BIT32, &BIT26] {
+        assert_eq!(
+            processor_line(0xEE11_0F10, profile),
+            "MRC     CP15,0,R0,C1,C0    ; <cp15-ctrl>",
+            "the control register, on {}",
+            profile.name
+        );
+    }
+}
+
+#[test]
+fn a_processor_spells_an_fpa_form_with_no_spelling_from_the_word_it_reads() {
+    use crate::instruction::listing::SwiNumbers;
+    use crate::profile::{BIT26, BIT32};
+    // A comparison naming double precision, which it does not read.
+    let word = 0xEE90_F1F1;
+    let debugger = a32_line(word, 0x8000, &mut SwiNumbers);
+    assert!(
+        debugger.starts_with("MRC     CP1,4,PC,C0,C1,7"),
+        "{debugger}"
+    );
+    for profile in [&BIT26, &BIT32] {
+        let line = processor_line(word, profile);
+        assert_eq!(line, "MRC     CP1,4,PC,C0,C1,7", "on {}", profile.name);
+    }
 }

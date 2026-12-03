@@ -23,6 +23,8 @@ use tairix_input::InputEvent;
 use tairix_theme::Theme;
 
 use crate::document::SavedDocument;
+#[cfg(any(test, all(freestanding, feature = "rt")))]
+use tairix_util::defer::Admit;
 
 #[cfg(any(test, all(freestanding, feature = "rt")))]
 mod closing;
@@ -645,6 +647,58 @@ impl<F: Copy> AppView for NoAppView<F> {
     }
 }
 
+/// How a save is admitted to the queue where its window holds `held` jobs of
+/// the `rooms` kept for it: in one of them while one is free, else in a room
+/// of its own, so it takes no other window's.
+#[cfg(any(test, all(freestanding, feature = "rt")))]
+const fn save_admission(held: usize, rooms: usize) -> Admit {
+    if held < rooms {
+        Admit::BoundElseOwn
+    } else {
+        Admit::Own
+    }
+}
+
+/// The rooms of the document host's queue kept for the jobs closed windows
+/// left behind: one a job until it lands, and none for a save past them,
+/// which is in a room of its own.
+#[cfg(any(test, all(freestanding, feature = "rt")))]
+#[derive(Debug, Default)]
+struct LeftBehind {
+    /// Jobs left behind with no room of the bound kept for them: each lands
+    /// with none to give back.
+    unroomed: usize,
+}
+
+#[cfg(any(test, all(freestanding, feature = "rt")))]
+impl LeftBehind {
+    /// A window closing with `kept` jobs on the queue and `saves` to queue
+    /// after them, out of its `share` of rooms: the rooms it keeps, one a job
+    /// while they last, the rest given up now. A save is admitted by its
+    /// place among them ([`save_admission`]).
+    fn close(&mut self, kept: usize, saves: usize, share: usize) -> usize {
+        let rooms = kept.saturating_add(saves).min(share);
+        self.unroomed += kept.saturating_sub(rooms);
+        rooms
+    }
+
+    /// The save at `place` among the `rooms` kept queued.
+    fn queued(&mut self, place: usize, rooms: usize) {
+        self.unroomed += usize::from(place >= rooms);
+    }
+
+    /// A job left behind landed: whether it gives back a room of the bound.
+    fn landed(&mut self) -> bool {
+        match self.unroomed.checked_sub(1) {
+            Some(left) => {
+                self.unroomed = left;
+                false
+            }
+            None => true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tairix_abi::window_ipc::WindowSizing;
@@ -669,6 +723,49 @@ mod tests {
         assert!(!fits(Rect::new(399, 0, 120, 200)), "over its last column");
         assert!(!fits(Rect::new(-1, 400, 120, 200)), "left of the drawing");
         assert!(!fits(Rect::new(400, 0, 0, 200)), "with no pixels");
+    }
+
+    #[test]
+    fn a_save_past_its_windows_rooms_is_given_one_of_its_own() {
+        use tairix_util::defer::Admit;
+        assert_eq!(super::save_admission(0, 2), Admit::BoundElseOwn);
+        assert_eq!(super::save_admission(1, 2), Admit::BoundElseOwn, "one free");
+        assert_eq!(super::save_admission(2, 2), Admit::Own, "all held");
+        assert_eq!(super::save_admission(3, 2), Admit::Own);
+        assert_eq!(super::save_admission(0, 0), Admit::Own, "none kept");
+    }
+
+    /// However many jobs a closing window leaves behind, and however many of
+    /// its saves are refused, it gives back exactly its share of rooms once
+    /// what was queued has landed.
+    #[test]
+    fn a_closed_window_gives_back_its_share_once_what_it_left_has_landed() {
+        for share in 1..=4 {
+            for kept in 0..=share + 1 {
+                for saves in 0..=5 {
+                    for refused in [usize::MAX, 0, 2] {
+                        let mut left = super::LeftBehind::default();
+                        let rooms = left.close(kept, saves, share);
+                        let mut given_back = share - rooms;
+                        let mut landing = kept;
+                        for place in kept..kept + saves {
+                            if place - kept == refused {
+                                given_back += usize::from(place < rooms);
+                            } else {
+                                left.queued(place, rooms);
+                                landing += 1;
+                            }
+                        }
+                        for _ in 0..landing {
+                            given_back += usize::from(left.landed());
+                        }
+                        let case = (share, kept, saves, refused);
+                        assert_eq!(given_back, share, "{case:?}");
+                        assert_eq!(left.unroomed, 0, "{case:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

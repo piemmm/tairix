@@ -188,10 +188,15 @@ fn no_more_requests_are_sent_than_the_worker_keeps_until_it_tells_them_taken() {
 fn a_break_is_sent_once_until_a_stop_is_told() {
     let mut debugger = Debugger::default();
     debugger.ask(Request::Attach);
+    assert!(!debugger.in_hand(Request::Break));
     assert!(debugger.ask(Request::Break));
+    assert!(debugger.in_hand(Request::Break), "one out: in hand");
     assert!(!debugger.ask(Request::Break), "one out at a time");
     assert_eq!(debugger.believe(&STOPPED), Ok(()));
+    assert!(debugger.in_hand(Request::Break), "stopped: in hand");
     assert!(!debugger.ask(Request::Break), "stopped already");
+    assert!(!debugger.in_hand(Request::Go(Go::Continue)));
     assert!(debugger.ask(Request::Go(Go::Continue)));
+    assert!(!debugger.in_hand(Request::Break), "running again");
     assert!(debugger.ask(Request::Break), "running again");
 }

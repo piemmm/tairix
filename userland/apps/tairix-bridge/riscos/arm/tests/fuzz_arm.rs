@@ -15,6 +15,11 @@
 //!   place in an `IT` block, a line is listed undefined exactly when the
 //!   profile's decode finds no instruction, and takes the halfwords its first
 //!   says;
+//! * run alone, privileged with its units open and its registers drawn at
+//!   random, a word or halfwords take the undefined instruction exception
+//!   exactly where that decode finds no instruction on a profile executing
+//!   the unpredictable, and every `SRS` does so on the 32-bit profile, whose
+//!   bank alone decides it;
 //! * running any words from any state, ARM or Thumb, never panics, never
 //!   leaves the processor in a mode its profile lacks, and leaves a state
 //!   that loads back as itself.
@@ -34,9 +39,10 @@ use tairix_riscos_arm::isa::{Feature, Isa};
 use tairix_riscos_arm::mmu::{
     Access, FrameKind, Mmu, Rights, Table, Watcher, GRANULE_SIZE, PAGE_BITS, PAGE_SIZE,
 };
-use tairix_riscos_arm::profile::{Profile, BIT26, BIT32};
+use tairix_riscos_arm::profile::{Profile, Unpredictable, BIT26, BIT32};
 use tairix_riscos_arm::psr::{self, Mode};
 use tairix_riscos_arm::t32::{self, Encoding, Position, Size};
+use tairix_riscos_arm::vfp::{self, fpexc, Vfp};
 
 /// Fixed-iteration sweep run once by a plain `cargo test` (no budget set).
 const SMOKE_ITERATIONS: u64 = 400;
@@ -170,13 +176,14 @@ fn check_decoding(word: u32) {
 
 /// Whether `listing` is an instruction of bounded, non-empty text, answering
 /// whether it is one at all.
-fn listed(listing: &Listing, what: &str) -> bool {
+fn listed(listing: &Listing, what: impl Fn() -> String) -> bool {
     match listing {
         Listing::Instruction { text, .. } => {
             let text = text.as_str();
             assert!(
                 !text.is_empty() && text.len() <= Spelt::LONGEST,
-                "{what}: {text}"
+                "{}: {text}",
+                what()
             );
             true
         }
@@ -210,7 +217,7 @@ fn listed_undefined(word: u32, instruction: &Instruction, isa: Isa) -> bool {
 }
 
 fn check_listing(word: u32) {
-    let what = format!("{word:08X} as Debugger 2.08 reads it");
+    let what = move || format!("{word:08X} as Debugger 2.08 reads it");
     let listing = a32::listing(word, word, &mut SwiNumbers);
     let whole = decode(word, LISTED).filter(|instruction| {
         a32::encode(instruction) == Ok(word)
@@ -218,32 +225,166 @@ fn check_listing(word: u32) {
             && !listed_undefined(word, instruction, LISTED)
     });
     assert!(
-        listed(&listing, &what) || whole.is_none(),
-        "{what}: {whole:?} is listed as undefined"
+        listed(&listing, what) || whole.is_none(),
+        "{}: {whole:?} is listed as undefined",
+        what()
     );
     for profile in [&BIT26, &BIT32] {
-        let what = format!("{word:08X} on {}", profile.name);
+        let what = move || format!("{word:08X} on {}", profile.name);
         let listing = a32::processor_listing(word, word, profile, &mut SwiNumbers);
         assert_eq!(
-            listed(&listing, &what),
+            listed(&listing, what),
             a32::executed(word, profile).is_ok(),
-            "{what}: listed as the processor executes it"
+            "{}: listed as the processor executes it",
+            what()
         );
     }
 }
 
-fn check_thumb_listing(bits: u32, itstate: u8) {
+/// The T32 halfwords `bits` holds, the first in the low half.
+fn split(bits: u32) -> (u16, u16) {
     let [a, b, c, d] = bits.to_le_bytes();
-    let (first, second) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
-    listed(&t32::thumb_listing(first, bits, &mut SwiNumbers), "ARMv5T");
-    let what = format!("{bits:08X} at IT state {itstate:02X} on {}", BIT32.name);
+    (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]))
+}
+
+fn check_thumb_listing(bits: u32, itstate: u8) {
+    let (first, second) = split(bits);
+    listed(
+        &t32::thumb_listing(first, bits, &mut SwiNumbers),
+        move || format!("{bits:08X} on ARMv5T"),
+    );
+    let what = move || format!("{bits:08X} at IT state {itstate:02X} on {}", BIT32.name);
     let (length, listing, _) =
         t32::processor_line((first, second), bits, (&BIT32, itstate), &mut SwiNumbers);
-    assert_eq!(length == 4, t32::is_wide(first), "{what}");
+    assert_eq!(length == 4, t32::is_wide(first), "{}", what());
     assert_eq!(
-        listed(&listing, &what),
+        listed(&listing, what),
         t32::executed(first, second, &BIT32, Position::of(itstate)).is_ok(),
-        "{what}: listed as the processor executes it"
+        "{}: listed as the processor executes it",
+        what()
+    );
+}
+
+/// The 32-bit profile executing what the architecture leaves UNPREDICTABLE,
+/// so that nothing its data or mode decides makes it take the undefined
+/// instruction exception.
+static EXECUTING: Profile = Profile {
+    name: "32-bit, executing the unpredictable",
+    unpredictable: Unpredictable::Execute,
+    ..BIT32
+};
+
+/// Where an instruction run alone lies.
+const ALONE: u32 = 0x1000;
+
+/// Processors each running one instruction afresh, in a privileged 32-bit
+/// mode with the FPA's context started and VFP open: one of each profile.
+struct Alone {
+    memory: Memory,
+    cpus: [Cpu; 3],
+}
+
+impl Alone {
+    fn new() -> Self {
+        Self {
+            memory: Memory {
+                words: [0; 3 * 1024],
+                host: [false; 3],
+            },
+            cpus: [&BIT26, &EXECUTING, &BIT32].map(|profile| Cpu::new(profile, 0)),
+        }
+    }
+
+    /// Whether `profile`'s processor took the undefined instruction
+    /// exception running `bits` alone from `cpsr`, R0 to R12 holding
+    /// `registers`.
+    fn traps(&mut self, profile: &Profile, bits: u32, cpsr: u32, registers: &[u32; 13]) -> bool {
+        self.memory.words[ALONE as usize / 4] = bits;
+        let cpu = self
+            .cpus
+            .iter_mut()
+            .find(|cpu| core::ptr::eq(cpu.profile(), profile))
+            .expect("a processor of each profile");
+        cpu.reset();
+        let mut user = [0; 15];
+        user[..13].copy_from_slice(registers);
+        let state = State {
+            user,
+            pc: ALONE,
+            cpsr,
+            ..State::default()
+        };
+        cpu.set_state(&state).expect("a privileged mode");
+        cpu.set_fpa_active(true);
+        *cpu.vfp_mut() = Vfp::new();
+        cpu.vfp_mut().set_fpexc(fpexc::EN);
+        cpu.grant_simdfp(vfp::Access::Full);
+        let _ = cpu.run(&mut self.memory, 1);
+        // R14 of Undefined mode: the instruction's address, a halfword or a
+        // word on, as the exception left it.
+        let returned = cpu.state().banked[3][1];
+        cpu.mode() == Mode::Undefined && (returned == ALONE + 2 || returned == ALONE + 4)
+    }
+}
+
+/// Whether `executed`, the instruction a decode found or the condition of
+/// its refusal, takes the undefined instruction exception on a core with
+/// `isa` on `flags`: a refusal or a `UDF` whose condition executes.
+fn takes_undefined(executed: Result<Instruction, Condition>, isa: Isa, flags: u32) -> bool {
+    match executed {
+        Err(condition) => condition.executes(flags, isa),
+        Ok(instruction) => {
+            matches!(
+                instruction.op,
+                Op::Call {
+                    op: CallOp::Udf,
+                    ..
+                }
+            ) && instruction.cond.executes(flags, isa)
+        }
+    }
+}
+
+/// `word` run alone over `registers`: a profile executing the unpredictable
+/// takes the undefined instruction exception exactly where its decode finds
+/// no instruction.
+fn check_execution(alone: &mut Alone, word: u32, flags: u32, registers: &[u32; 13]) {
+    let cpsr = flags | Mode::Supervisor.bits();
+    for profile in [&BIT26, &EXECUTING] {
+        let decided = takes_undefined(
+            a32::executed(word, profile).map(|decoded| decoded.instruction),
+            profile.isa,
+            flags,
+        );
+        let trapped = alone.traps(profile, word, cpsr, registers);
+        assert_eq!(
+            trapped, decided,
+            "{word:08X} on {}: decoded undefined {decided}",
+            profile.name
+        );
+    }
+}
+
+/// The T32 halfwords `bits` run alone at IT state `itstate`, as
+/// [`check_execution`] runs a word.
+fn check_thumb_execution(
+    alone: &mut Alone,
+    (bits, itstate): (u32, u8),
+    flags: u32,
+    registers: &[u32; 13],
+) {
+    let (first, second) = split(bits);
+    let cpsr = psr::with_itstate(flags | psr::T | Mode::Supervisor.bits(), itstate);
+    let executed = t32::executed(first, second, &EXECUTING, Position::of(itstate));
+    let decided = takes_undefined(
+        executed.map(|decoded| decoded.instruction),
+        EXECUTING.isa,
+        flags,
+    );
+    let trapped = alone.traps(&EXECUTING, bits, cpsr, registers);
+    assert_eq!(
+        trapped, decided,
+        "{bits:08X} at IT state {itstate:02X}: decoded undefined {decided}"
     );
 }
 
@@ -291,8 +432,7 @@ fn halves(encoding: Encoding) -> (u16, u16) {
 }
 
 fn check_thumb_decoding(bits: u32, position: Position) {
-    let [a, b, c, d] = bits.to_le_bytes();
-    let (first, second) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
+    let (first, second) = split(bits);
     for isa in [BIT32.isa, Isa::ALL] {
         let Some(decoded) = t32::decode(first, second, isa, position) else {
             continue;
@@ -467,15 +607,21 @@ fn any_word_decodes_encodes_and_runs_within_the_architecture() {
         "any_word_decodes_encodes_and_runs_within_the_architecture",
         tairix_fuzzseed::FUZZ_SEED_ENV,
     ));
+    let mut alone = Alone::new();
     let mut iteration: u64 = 0;
     loop {
         for _ in 0..WORDS {
             let word = drawn_word(&mut rng);
             check_decoding(word);
             check_listing(word);
+            let registers: [u32; 13] = core::array::from_fn(|_| rng.next_u32());
+            check_execution(&mut alone, word, rng.next_u32() & psr::NZCV, &registers);
             let halfwords = drawn_halfwords(&mut rng);
             check_thumb_decoding(halfwords, drawn_position(&mut rng));
-            check_thumb_listing(halfwords, rng.next_u32().to_le_bytes()[0]);
+            let itstate = rng.next_u32().to_le_bytes()[0];
+            check_thumb_listing(halfwords, itstate);
+            let flags = rng.next_u32() & psr::NZCV;
+            check_thumb_execution(&mut alone, (halfwords, itstate), flags, &registers);
         }
         check_running(&mut rng, &BIT26);
         check_running(&mut rng, &BIT32);
@@ -486,6 +632,34 @@ fn any_word_decodes_encodes_and_runs_within_the_architecture() {
             None if iteration >= SMOKE_ITERATIONS => break,
             Some(_) if !tairix_fuzzseed::within_budget(deadline) => break,
             _ => {}
+        }
+    }
+}
+
+/// Every `SRS`, A32 and T32, run alone on the 32-bit profile from Supervisor
+/// mode, which holds an SPSR: it takes the undefined instruction exception
+/// exactly where its decode refuses it, its bank deciding that from any mode.
+#[test]
+fn every_srs_traps_on_the_32_bit_profile_exactly_where_its_decode_refuses_it() {
+    let mut alone = Alone::new();
+    let registers = [0; 13];
+    let cpsr = Mode::Supervisor.bits();
+    for form in 0..8 {
+        let (p, u, w) = (form & 1, form >> 1 & 1, form >> 2 & 1);
+        for bank in 0..32 {
+            let word = 0xF84D_0500 | p << 24 | u << 23 | w << 21 | bank;
+            let refused = a32::executed(word, &BIT32).is_err();
+            let trapped = alone.traps(&BIT32, word, cpsr, &registers);
+            assert_eq!(trapped, refused, "{word:08X}");
+        }
+    }
+    for first in [0xE80D, 0xE82D, 0xE98D, 0xE9AD] {
+        for bank in 0..32 {
+            let second = 0xC000 | bank;
+            let refused = t32::executed(first, second, &BIT32, Position::of(0)).is_err();
+            let bits = u32::from(first) | u32::from(second) << 16;
+            let trapped = alone.traps(&BIT32, bits, cpsr | psr::T, &registers);
+            assert_eq!(trapped, refused, "{first:04X} {second:04X}");
         }
     }
 }

@@ -122,7 +122,7 @@ impl<K: Kind> Adding<K> {
     /// `reason` said under the fields, or none; the dialog redrawn where
     /// that changed.
     fn say(&mut self, reason: Option<String>, looks: (Scale, &Theme), damage: &mut Region) {
-        if self.form.dialog_mut().set_reason(reason) {
+        if self.form.set_reason(reason) {
             damage.add(self.whole(looks));
         }
     }

@@ -78,31 +78,38 @@ mod program {
         Refused, Target as Opened, WindowClient, WindowEvents,
     };
 
-    use crate::files::{self, FileDone, FileJob, FileWorker, Speaker};
-    use crate::machine::{self, Event, Life, MachineWindow, Pending};
+    use crate::files::{self, FileDone, FileJob, FileWorker};
+    use crate::machine::{self, Event, Life, MachineWindow, Pending, Speaker};
     use crate::store::{self, Done, Job, Keeping, StoreWorker};
-    use tairix_audio::live::Playback;
+    use tairix_audio::live::{
+        self as audio, AudioDone, AudioWorker, Closings, Playback, PlaybackRefusal, Wakes,
+    };
 
     /// The name this program states its refusals under: its manifest's.
     pub(crate) const APP_NAME: &str = "OpenMicro";
     /// The library window's title.
     const APP_TITLE: &str = "Open Micro Emulator";
 
-    /// The sound asked to be queued ahead of the device, and the least kept.
+    /// The sound asked to be queued ahead of the device, in frames.
     pub(crate) const LATENCY_FRAMES: u32 = 2_400;
-    pub(crate) const LEAST_RING: u32 = 1_920;
+    /// The least kept queued: a twenty-fifth of a second.
+    pub(crate) const LEAST_RING_PER_SECOND: u32 = 25;
 
     /// The window channel the windows are served over.
     pub(crate) type Client = WindowClient<app::RtWindowTransport>;
 
     const STORE_TOKEN: u64 = app::FIRST_APP_TOKEN;
     const FILES_TOKEN: u64 = STORE_TOKEN + 1;
-    const FIRST_MACHINE_TOKEN: u64 = FILES_TOKEN + 1;
+    const AUDIO_TOKEN: u64 = FILES_TOKEN + 1;
+    const FIRST_MACHINE_TOKEN: u64 = AUDIO_TOKEN + 1;
     /// A machine's session's read and write pipes and its sound.
     const TOKENS_PER_MACHINE: u64 = 3;
 
     // Every token is a bit of one word.
-    const _: () = assert!(2 + TOKENS_PER_MACHINE * Machine::MAX_MACHINES as u64 <= 64);
+    const _: () = assert!(3 + TOKENS_PER_MACHINE * Machine::MAX_MACHINES as u64 <= 64);
+
+    /// Whose stream an audio job is: the machine's id and its start's ticket.
+    type Started = (u32, u64);
 
     /// Store and file jobs waiting at once: a few for each machine.
     const STORE_JOBS: usize = 4 * Machine::MAX_MACHINES;
@@ -141,6 +148,12 @@ mod program {
         (first, first + 1, first + 2)
     }
 
+    /// The streams `closings` holds closed on the audio worker, so neither
+    /// the window loop nor the file worker waits on the audio service.
+    fn close_off_loop(audio: &AudioWorker<Started>, closings: &mut Closings) {
+        closings.hand_to(audio, |why| app::report(APP_NAME, why));
+    }
+
     /// What woke the loop.
     #[derive(Clone, Copy, Default)]
     struct Woke {
@@ -153,6 +166,7 @@ mod program {
         set: u64,
         store: &'a StoreWorker,
         files: &'a FileWorker,
+        audio: &'a AudioWorker<Started>,
         due: &'a Cell<Option<u64>>,
         woke: &'a Cell<Woke>,
     }
@@ -174,6 +188,7 @@ mod program {
                     match token {
                         STORE_TOKEN => self.store.wake().drain(),
                         FILES_TOKEN => self.files.wake().drain(),
+                        AUDIO_TOKEN => self.audio.wake().drain(),
                         _ => {}
                     }
                     woke.members |= member_bit(token);
@@ -327,6 +342,8 @@ mod program {
         themes: ThemeRegistry,
         store: Arc<StoreWorker>,
         files: Arc<FileWorker>,
+        /// Opens and closes the machines' sound streams.
+        audio: Arc<AudioWorker<Started>>,
         library: Library<Machine>,
         shelving: Shelving,
         writes: Writes,
@@ -441,17 +458,6 @@ mod program {
             taken
         }
 
-        /// `playback` closed on the file worker, so the window loop never
-        /// waits on the audio service; here only where the worker has no
-        /// room.
-        fn close_off_loop(&self, playback: Playback) {
-            if let Err(FileJob::Close(Some(playback))) =
-                self.files.submit(FileJob::Close(Some(playback)))
-            {
-                playback.close();
-            }
-        }
-
         /// Ask the file worker for `job`; refused, the user is told under
         /// `headline` and any delegation it carries is let go.
         fn file(&mut self, job: FileJob, headline: &str) {
@@ -523,6 +529,15 @@ mod program {
             self.files.collect_landed(|done| filed.push(done));
             for done in filed {
                 self.filed(done);
+            }
+            let mut heard = Vec::new();
+            self.audio.collect_landed(|done| heard.push(done));
+            for done in heard {
+                match done {
+                    AudioDone::Opened { token, playback } => self.sounded(token, playback),
+                    AudioDone::Closed(Some(refused)) => app::report(APP_NAME, refused),
+                    AudioDone::Closed(None) => {}
+                }
             }
         }
 
@@ -628,7 +643,6 @@ mod program {
                     let id = win.id();
                     self.shelf = Some(win);
                     self.show();
-                    self.paint_whole_shelf();
                     self.ask_documents(id);
                 }
                 Err(why) => app::report(APP_NAME, why),
@@ -663,20 +677,12 @@ mod program {
                 about: library::describe(machine),
                 standing: standing_of(held, machine.id),
             });
-            win.show(entries, looks, &self.pictures);
-        }
-
-        fn paint_whole_shelf(&mut self) {
-            let looks = (self.desktop.scale(), self.themes.active());
-            if let Some(win) = &mut self.shelf {
-                win.paint_whole(looks, &self.pictures);
-            }
+            win.show(entries, looks);
         }
 
         fn picture_drawn(&mut self, id: u32) {
-            let looks = (self.desktop.scale(), self.themes.active());
             if let Some(win) = &mut self.shelf {
-                win.picture_drawn(id, looks, &self.pictures);
+                win.picture_drawn(id);
             }
         }
 
@@ -686,7 +692,7 @@ mod program {
             let Some(win) = &mut self.shelf else {
                 return;
             };
-            match win.event(&mut self.client, event, (looks, interval), &self.pictures) {
+            match win.event(&mut self.client, event, (looks, interval)) {
                 LibraryEvent::Nothing => {}
                 LibraryEvent::Closed => self.close_shelf(),
                 LibraryEvent::Menu {
@@ -1331,7 +1337,7 @@ mod program {
             };
             self.tickets = self.tickets.wrapping_add(1);
             let ticket = self.tickets;
-            let (read, write, _) = machine_tokens(slot);
+            let (read, write, sound) = machine_tokens(slot);
             let looks = (&self.desktop, self.themes.active());
             let mut window = match MachineWindow::open(
                 &mut self.client,
@@ -1370,10 +1376,16 @@ mod program {
                 );
                 return;
             }
-            self.file(
-                FileJob::Sound { id, ticket },
-                "The machine's sound could not be opened",
-            );
+            let wakes = Wakes {
+                set: self.set,
+                token: sound,
+            };
+            if !audio::ask_stream(&self.audio, (id, ticket), Speaker::request(wakes)) {
+                self.refuse(
+                    "The machine's sound could not be opened",
+                    "There is not enough memory.",
+                );
+            }
             if let (Some(folder), Documents::Granted) = (machine.folder.clone(), &self.documents) {
                 self.file(
                     FileJob::List { id, folder },
@@ -1519,9 +1531,7 @@ mod program {
             report_unsaved(window);
             let work = window.retire();
             self.file_work(work);
-            for playback in window.take_closing() {
-                self.close_off_loop(playback);
-            }
+            close_off_loop(&self.audio, window.closings());
             if let Some((handle, _)) = window.picked.take() {
                 drop(File::from_delegation(handle));
             }
@@ -1719,11 +1729,6 @@ mod program {
                 } => self.rebound(id, purpose, (name, bytes, medium)),
                 FileDone::Written(Ok(())) | FileDone::Nothing => {}
                 FileDone::Written(Err(why)) => self.refuse("A file could not be saved", &why),
-                FileDone::Sound {
-                    id,
-                    ticket,
-                    speaker,
-                } => self.sounded(id, ticket, speaker),
                 FileDone::FolderMade { id, folder } => self.folder_made(id, folder),
                 FileDone::Listed { id, names } => {
                     if let (Some(n), Ok(names)) = (self.index(id), names) {
@@ -2031,33 +2036,26 @@ mod program {
         }
 
         /// Machine `id`'s start `ticket`'s sound stream, or why it has none,
-        /// which its window says.
-        fn sounded(&mut self, id: u32, ticket: u64, speaker: Result<Box<Speaker>, String>) {
+        /// which its window says; one for a start no window waits for is let
+        /// go.
+        fn sounded(&mut self, (id, ticket): Started, playback: Result<Playback, PlaybackRefusal>) {
             let Some(n) = self
                 .index(id)
                 .filter(|&n| self.machines[n].ticket == ticket)
             else {
-                if let Ok(speaker) = speaker {
-                    self.close_off_loop(speaker.release());
+                if let Ok(playback) = playback {
+                    let mut closings = Closings::default();
+                    closings.let_go(playback, |why| app::report(APP_NAME, why));
+                    close_off_loop(&self.audio, &mut closings);
                 }
                 return;
             };
-            let mut speaker = match speaker {
-                Ok(speaker) => *speaker,
-                Err(why) => {
-                    self.machines[n].say(why, StatusTone::Warning);
-                    return;
-                }
-            };
-            let (_, _, token) = machine_tokens(self.machines[n].slot);
-            if speaker.watch(self.set, token).is_ok() {
-                self.machines[n].sound = Some(speaker);
-            } else {
-                self.close_off_loop(speaker.release());
-                self.machines[n].say(
-                    "The sound stream cannot be waited on; the machine is silent.",
+            match playback {
+                Ok(playback) => self.machines[n].sounding(Speaker::new(playback)),
+                Err(refusal) => self.machines[n].say(
+                    format!("The machine is silent: {refusal}."),
                     StatusTone::Warning,
-                );
+                ),
             }
         }
 
@@ -2746,7 +2744,7 @@ mod program {
                     (width_px, height_px),
                     state.is_fullscreen(),
                 ),
-                WindowEvent::RedrawRequested { .. } => self.machines[n].owe_whole(),
+                WindowEvent::RedrawRequested { .. } => self.machines[n].present_again(),
                 WindowEvent::ContentReleased { .. } => self.machines[n].released(),
                 WindowEvent::FilePicked {
                     handle, writable, ..
@@ -2910,15 +2908,18 @@ mod program {
             if woke.desktop {
                 self.desktop_moved();
             }
-            if woke.members & (member_bit(STORE_TOKEN) | member_bit(FILES_TOKEN)) != 0 {
-                self.collect();
-            }
+            // Every turn, not on a worker's wake alone: a job carried out on
+            // the loop for want of a worker lands with no wake.
+            self.collect();
             for n in (0..self.machines.len()).rev() {
                 let (read, write, sound) = machine_tokens(self.machines[n].slot);
                 if woke.members & member_bit(sound) != 0 {
-                    let drained = self.machines[n].sound.as_mut().map(Speaker::drain);
-                    if let Some(Err(err)) = drained {
-                        self.machines[n].sound_failed(err);
+                    let woke = self.machines[n]
+                        .sound
+                        .as_mut()
+                        .map(|sound| sound.playback.woke());
+                    if let Some(Err(why)) = woke {
+                        self.machines[n].sound_failed(why);
                     }
                 }
                 let ready = (
@@ -2927,9 +2928,6 @@ mod program {
                 );
                 let id = self.machines[n].id;
                 let (frames, lost) = self.machines[n].serve(now, ready);
-                for playback in self.machines[n].take_closing() {
-                    self.close_off_loop(playback);
-                }
                 for frame in frames {
                     // An answer may end the machine's window.
                     let Some(n) = self.index(id) else {
@@ -2949,7 +2947,7 @@ mod program {
             self.give_up(now);
             if let Some(win) = &mut self.shelf {
                 let looks = (self.desktop.scale(), self.themes.active());
-                win.step(now, looks, &self.pictures);
+                win.step(now, looks);
             }
         }
 
@@ -2980,7 +2978,7 @@ mod program {
             }
             let looks = (self.desktop.scale(), self.themes.active());
             if let Some(win) = &mut self.shelf {
-                win.relook(looks, &self.pictures);
+                win.relook(looks);
             }
             if let Some(win) = &mut self.sheet {
                 win.relook(&mut self.client, looks);
@@ -3004,16 +3002,33 @@ mod program {
                     self.stop(n, Some(format!("it cannot be waited on ({err})")));
                 }
             }
+            // Every stream let go this turn is closed off the loop now,
+            // however long a paused machine leaves the loop asleep after.
+            for window in &mut self.machines {
+                window.follow_sound();
+                close_off_loop(&self.audio, window.closings());
+            }
             self.follow_menus();
             let (desktop, theme) = (&self.desktop, self.themes.active());
             for window in &mut self.machines {
                 window.paint(&mut self.client, (desktop, theme), (now, &self.pool));
             }
+            let looks = (desktop.scale(), theme);
             if let Some(win) = &mut self.shelf {
-                let _ = win.present(&mut self.client);
+                if let Err(err) = win.present(&mut self.client, looks, &self.pictures) {
+                    app::report(
+                        APP_NAME,
+                        format_args!("the library could not be drawn ({err})"),
+                    );
+                }
             }
             if let Some(win) = &mut self.sheet {
-                let _ = win.present(&mut self.client, (desktop.scale(), theme));
+                if let Err(err) = win.present(&mut self.client, looks) {
+                    app::report(
+                        APP_NAME,
+                        format_args!("the dialog could not be drawn ({err})"),
+                    );
+                }
             }
         }
 
@@ -3053,8 +3068,6 @@ mod program {
                     None => break,
                 }
             }
-            // A stream opened meanwhile goes with the program, whose streams
-            // the audio service retires as it ends.
             while self.files.outstanding() {
                 if self.files.wait_until(deadline).is_none() {
                     break;
@@ -3136,6 +3149,10 @@ mod program {
         .map(Arc::new)
         .map_err(|_| no_worker())?;
         app::start_worker(APP_NAME, &files, set, FILES_TOKEN, "files");
+        let audio = audio::audio_worker::<Started>(tairix_rt::sync::WorkerWake::create())
+            .map(Arc::new)
+            .map_err(|_| no_worker())?;
+        app::start_worker(APP_NAME, &audio, set, AUDIO_TOKEN, "audio");
         if let Err(why) = library_window::declare_bar(&mut client, endpoint) {
             app::report(APP_NAME, why);
         }
@@ -3151,6 +3168,7 @@ mod program {
             themes,
             store,
             files,
+            audio,
             library: Library::new(),
             shelving: Shelving::Reading,
             writes: Writes::default(),
@@ -3202,8 +3220,10 @@ mod program {
         app.launched_document();
         let store = Arc::clone(&app.store);
         let files = Arc::clone(&app.files);
+        let audio = Arc::clone(&app.audio);
         let _store = WorkerGuard::new(&store);
         let _files = WorkerGuard::new(&files);
+        let _audio = WorkerGuard::new(&audio);
         let due = Cell::new(None);
         let woke = Cell::new(Woke::default());
         let events = WindowEvents::new(RtEventSource {
@@ -3211,6 +3231,7 @@ mod program {
             set: app.set,
             store: &store,
             files: &files,
+            audio: &audio,
             due: &due,
             woke: &woke,
         });

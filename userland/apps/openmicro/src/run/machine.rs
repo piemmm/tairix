@@ -21,7 +21,7 @@ use tairix_openmicro::front::keys::{self, Edges, Keyboard, MachineKey, Mapping, 
 use tairix_openmicro::front::library::Joystick;
 use tairix_openmicro::front::media::{Disc, FileWork, Handover, Holding, Rack, Saving, Tape};
 use tairix_openmicro::front::menu::{Offered, Shown, SHIFT_BREAK};
-use tairix_openmicro::front::pacing::{Next, Pacer, Quiet};
+use tairix_openmicro::front::pacing::{self, Next, Pacer, Quiet, Ring};
 use tairix_openmicro::front::picture::{palette_of, Expansion};
 use tairix_openmicro::front::view::ViewRefusal;
 use tairix_openmicro::front::{events, LEAST_PICTURE, OPEN_PICTURE};
@@ -33,7 +33,7 @@ use tairix_openmicro::machine::{
 };
 use tairix_openmicro::worker::protocol::{
     session_bounds, Change, DeckKey, DiscFormat, Input, Lights, Loaded, Media, ModelKey, Ran,
-    Refusal as Refused, Reply, Request, MAX_INPUTS, SHARE_BYTES,
+    Refusal as Refused, Reply, Request, MAX_INPUTS, SAMPLE_RATE, SHARE_BYTES,
 };
 use tairix_openmicro::worker::{Link, WORKER_THREADS};
 use tairix_raster::resample::Region as Target;
@@ -48,9 +48,9 @@ use tairix_window::{
     pointer_input_events, pointer_point, Desktop, Owed, PresentState, Repaint, WindowSizing,
 };
 
-use crate::files::Speaker;
-use crate::program::{Client, APP_NAME};
-use tairix_audio::live::Playback;
+use crate::program::{Client, APP_NAME, LATENCY_FRAMES, LEAST_RING_PER_SECOND};
+use tairix_abi::driver::audio::ChannelMap;
+use tairix_audio::live::{Closings, Pace, Playback, PlaybackRequest, Unheard, Wakes};
 use tairix_openmicro::front::images::Images;
 
 /// The least a key is held, in the OS's keyboard scans, halves counted: two
@@ -293,6 +293,63 @@ pub enum Event {
     },
 }
 
+/// The most frames the ring had no room for kept waiting: a second, past
+/// anything the pace lets queue.
+const BACKLOG_FRAMES: u32 = SAMPLE_RATE;
+
+/// A machine's sound stream, and the room a slice is set to the machine's
+/// volume in.
+pub struct Speaker {
+    /// The stream.
+    pub playback: Playback,
+    scaled: Vec<u8>,
+}
+
+impl Speaker {
+    /// The 48 kHz 16-bit mono stream a machine asks for, its notices to wake
+    /// `wakes` once they are watched.
+    pub const fn request(wakes: Wakes) -> PlaybackRequest {
+        PlaybackRequest {
+            rate: SAMPLE_RATE,
+            exact_rate: true,
+            channels: ChannelMap::MONO,
+            latency_frames: LATENCY_FRAMES,
+            backlog_frames: BACKLOG_FRAMES,
+            wakes,
+            pace: Pace::Notices,
+        }
+    }
+
+    /// `playback` as a machine's speaker.
+    pub const fn new(playback: Playback) -> Self {
+        Self {
+            playback,
+            scaled: Vec::new(),
+        }
+    }
+
+    /// How full the ring is, what waits for it counted, and how full it is
+    /// kept.
+    pub fn ring(&mut self) -> Option<Ring> {
+        Some(Ring {
+            queued: self.playback.queued()?,
+            target: self.playback.target(LEAST_RING_PER_SECOND),
+        })
+    }
+
+    /// `samples` queued after what is already queued, at `volume`
+    /// thousandths of their level.
+    ///
+    /// # Errors
+    ///
+    /// [`Unheard::Ended`]: the stream refused them, or there is no room to
+    /// set them to the volume.
+    pub fn play(&mut self, samples: &[u8], volume: u16) -> Result<(), Unheard> {
+        pacing::at_volume(samples, volume, &mut self.scaled).map_err(Unheard::Ended)?;
+        self.playback.play(&self.scaled)
+    }
+}
+
 /// A machine and its window.
 pub struct MachineWindow {
     /// Its number.
@@ -340,8 +397,8 @@ pub struct MachineWindow {
     images: Option<Box<Images>>,
     /// Its sound stream.
     pub sound: Option<Speaker>,
-    /// The streams let go, for the file worker to close off the window loop.
-    closing: Vec<Playback>,
+    /// The streams let go, for the audio worker to close off the window loop.
+    closing: Closings,
     slots: Vec<u8>,
     expansion: Expansion,
     /// The canvas rows changed since the window's view was last presented.
@@ -477,7 +534,7 @@ impl MachineWindow {
             cartridge: None,
             images: None,
             sound: None,
-            closing: Vec::new(),
+            closing: Closings::default(),
             slots: alloc::vec![0; CANVAS_WIDTH],
             expansion: Expansion::default(),
             view_rows: None,
@@ -618,20 +675,50 @@ impl MachineWindow {
         })
     }
 
-    /// Its sound stream failed: let go, the machine silent, and said.
-    pub fn sound_failed(&mut self, err: Errno) {
-        if let Some(sound) = self.sound.take() {
-            self.closing.push(sound.release());
+    /// `sound` adopted, its notices watched once the machine runs.
+    pub fn sounding(&mut self, sound: Speaker) {
+        self.sound = Some(sound);
+    }
+
+    /// Its sound's notices watched while the machine runs, and set aside
+    /// while it is starting, paused, or being put away; a stream to be let
+    /// go is, and why said.
+    pub fn follow_sound(&mut self) {
+        let listening = self.life == Life::Running
+            && self.link.is_some()
+            && self.pacer.sound_paced(self.hurried());
+        let Some(sound) = self.sound.as_mut() else {
+            return;
+        };
+        let report = |why: &dyn core::fmt::Display| app::report(APP_NAME, why);
+        if let Err(why) = sound.playback.set_listening(listening, report) {
+            self.sound_failed(why);
         }
+    }
+
+    /// Its sound stream to be let go, `why`: let go, the machine silent, and
+    /// said.
+    pub fn sound_failed(&mut self, why: Unheard) {
+        self.let_sound_go();
         self.say(
-            format!("The sound stream failed ({err}); the machine is silent."),
+            format!("The machine is silent: {why}."),
             StatusTone::Warning,
         );
     }
 
-    /// The streams it let go, for the file worker to close.
-    pub fn take_closing(&mut self) -> Vec<Playback> {
-        core::mem::take(&mut self.closing)
+    /// Its sound let go, the stream held for the audio worker to close;
+    /// closed here only where there is no memory to hold it.
+    fn let_sound_go(&mut self) {
+        let Some(sound) = self.sound.take() else {
+            return;
+        };
+        self.closing
+            .let_go(sound.playback, |why| app::report(APP_NAME, why));
+    }
+
+    /// The streams it let go, for the audio worker to close.
+    pub const fn closings(&mut self) -> &mut Closings {
+        &mut self.closing
     }
 
     /// `text` shown in the status strip, and recorded.
@@ -652,6 +739,13 @@ impl MachineWindow {
     pub fn owe_whole(&mut self) {
         self.owing = Owing::Whole;
         self.picture.invalidate();
+        self.view_rows = Some(0..self.picture.screen().size().1);
+    }
+
+    /// The desktop asked for the window again: what it holds, presented
+    /// whole as it stands, since its surface lost nothing.
+    pub fn present_again(&mut self) {
+        self.owed.owe_whole();
         self.view_rows = Some(0..self.picture.screen().size().1);
     }
 
@@ -942,15 +1036,15 @@ impl MachineWindow {
         }
         if ran.sound.is_empty() {
             if let Some(sound) = self.sound.as_mut() {
-                sound.forget();
+                sound.playback.forget();
             }
         } else {
             let played = self
                 .sound
                 .as_mut()
                 .map(|sound| sound.play(ran.sound, self.volume));
-            if let Some(Err(err)) = played {
-                self.sound_failed(err);
+            if let Some(Err(why)) = played {
+                self.sound_failed(why);
             }
         }
         let filed = self.rack.filed();
@@ -1363,10 +1457,11 @@ impl MachineWindow {
         }
     }
 
-    /// The desktop let go of the window's frames.
+    /// The desktop let go of the window's frames: nothing is drawn for it
+    /// until the desktop asks for a redraw, which it does before the window
+    /// is seen again.
     pub fn released(&mut self) {
         self.pane.release_frames();
-        self.owe_whole();
     }
 
     /// Ask for the machine's snapshot to suspend it, by `by`: its discs
@@ -1410,9 +1505,7 @@ impl MachineWindow {
     pub fn retire(&mut self) -> Vec<FileWork> {
         self.link = None;
         self.share = None;
-        if let Some(sound) = self.sound.take() {
-            self.closing.push(sound.release());
-        }
+        self.let_sound_go();
         let mut work = self.give_up_waiting();
         work.extend(self.asked.take().and_then(Pending::forgotten));
         self.rack.let_go(&mut work);

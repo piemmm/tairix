@@ -136,6 +136,11 @@ impl Grid {
         row.width.saturating_sub(self.cell.saturating_mul(cell))
     }
 
+    /// The width of `cells` cells.
+    pub(super) const fn width(self, cells: u32) -> u32 {
+        self.cell.saturating_mul(cells)
+    }
+
     /// The cell a breakpoint's removing mark takes on `row`, as it is drawn
     /// and as it is pressed.
     pub(super) const fn mark(self, row: Rect) -> u32 {
@@ -175,6 +180,12 @@ impl<const LOWER: usize> Layout<LOWER> {
                 .any(|field| rect.intersection(field) == *rect)
         })
     }
+
+    /// The status line.
+    #[cfg(test)]
+    pub(super) const fn status(&self) -> Rect {
+        self.status
+    }
 }
 
 /// Whether a look is out.
@@ -210,6 +221,11 @@ pub struct Frame<const LOWER: usize> {
 /// The font every pane is written in.
 fn font(scale: Scale, theme: &Theme) -> BitmapFont {
     BitmapFont::for_role(theme.fonts(), TextRole::Monospace, scale)
+}
+
+/// The colour every pane's plate is.
+fn plate(theme: &Theme) -> Color {
+    Color::from(theme.palette().surface_raised)
 }
 
 impl<const LOWER: usize> Frame<LOWER> {
@@ -393,6 +409,23 @@ impl<const LOWER: usize> Frame<LOWER> {
         self.layout.lower.get(self.shape.breakpoints).copied()
     }
 
+    /// Which of the lower panes is the breakpoint list.
+    #[must_use]
+    pub const fn list_pane(&self) -> usize {
+        self.shape.breakpoints
+    }
+
+    /// Which of the lower panes is the stack.
+    #[must_use]
+    pub const fn stack_pane(&self) -> usize {
+        self.shape.stack
+    }
+
+    /// What the status line says changed.
+    pub fn status_changed(&self, damage: &mut Region) {
+        damage.add(self.layout.status);
+    }
+
     /// Takes the focus from the fields.
     pub fn unfocus(&mut self, damage: &mut Region) {
         self.set_focus(None, damage);
@@ -400,7 +433,8 @@ impl<const LOWER: usize> Frame<LOWER> {
 
     /// Takes `event` at monotonic `at_ns`, the breakpoint list holding
     /// `entries`: what it asks of the debugger. What it changed is added to
-    /// `damage`, the panes a toggle or a removal changes among it.
+    /// `damage`; what a toggle or a removal changes, the debugger adds once
+    /// it has made it.
     pub fn on_input(
         &mut self,
         event: &InputEvent,
@@ -416,13 +450,8 @@ impl<const LOWER: usize> Frame<LOWER> {
             self.notify(None, damage);
         }
         let action = self.input(event, at_ns, looks, entries, damage);
-        match action {
-            Some(Action::Go(_)) => damage.add(self.whole()),
-            Some(Action::Toggle(_) | Action::ToggleCurrent | Action::Remove(_)) => {
-                damage.add(self.layout.code);
-                damage.extend(self.list());
-            }
-            _ => {}
+        if let Some(Action::Go(_)) = action {
+            damage.add(self.whole());
         }
         action
     }
@@ -500,7 +529,11 @@ impl<const LOWER: usize> Frame<LOWER> {
             return None;
         }
         let grid = layout.grid;
-        if let Some(n) = grid.row_at(layout.code, self.pointer) {
+        let drawn = grid.rows(layout.code);
+        if let Some(n) = grid
+            .row_at(layout.code, self.pointer)
+            .filter(|&n| n < drawn)
+        {
             if self.pointer.x < grid.at(layout.code, GUTTER_CELLS) {
                 return Some(Action::Toggle(usize::try_from(n).ok()?));
             }
@@ -609,6 +642,9 @@ impl<const LOWER: usize> Frame<LOWER> {
         for (n, button) in self.buttons.iter().enumerate() {
             let rect = self.layout.buttons[n];
             if damage.intersects(rect) {
+                // Painted whole, over its own background: its rounded edges
+                // never blend over themselves.
+                fill(surface, rect, background);
                 button.render(surface, rect, scale, theme);
                 damage.add(rect);
             }
@@ -632,17 +668,21 @@ impl<const LOWER: usize> Frame<LOWER> {
         damage.add(rect);
     }
 
-    /// Paints the fields `damage` meets over their panes, once the panes are
-    /// painted, each whole and added to `damage`.
+    /// Paints the fields `damage` meets over their panes, each whole on its
+    /// pane's plate and added to `damage`.
     pub fn render_fields(
         &self,
         surface: &mut Surface,
         damage: &mut Region,
         (scale, theme): (Scale, &Theme),
     ) {
+        let plate = plate(theme);
         for (n, field) in self.fields.iter().enumerate() {
             let rect = self.layout.fields[n];
             if damage.intersects(rect) {
+                // Its rounded edges blend over the plate, never over
+                // themselves.
+                fill(surface, rect, plate);
                 field.render(surface, rect, scale, theme);
                 damage.add(rect);
             }
@@ -663,7 +703,7 @@ impl<const LOWER: usize> Frame<LOWER> {
             }),
             muted: Color::from(palette.on_surface_muted),
             changed: Color::from(palette.accent),
-            plate: Color::from(palette.surface_raised),
+            plate: plate(theme),
             mark: Color::from(palette.danger),
             current: Color::from(palette.selection_fill),
         }

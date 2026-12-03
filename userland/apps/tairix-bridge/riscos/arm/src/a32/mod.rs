@@ -13,33 +13,34 @@ use crate::encoding::form::Kind;
 use crate::encoding::layout::Field;
 use crate::encoding::simdfp::SimdFpKind;
 use crate::instruction::listing::{Listing, Phrase, SwiNames, LISTED};
-use crate::instruction::{EncodeError, Instruction, Set};
+use crate::instruction::{EncodeError, Instruction};
 use crate::isa::{Feature, Isa};
 use crate::profile::{Profile, Unpredictable};
 
-/// A decoded word and whether its should-be bits held their required
-/// values; a word whose did not is UNPREDICTABLE.
+/// A decoded word and whether its encoding is UNPREDICTABLE.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Decoded {
     /// The instruction.
     pub instruction: Instruction,
-    /// Whether its should-be bits held the values they should.
-    pub canonical: bool,
+    /// Whether the architecture leaves its effect UNPREDICTABLE as it is
+    /// encoded: its should-be bits or its operands. What depends on the mode
+    /// or the data is judged as it executes.
+    pub unpredictable: bool,
 }
 
 /// The instruction `word` encodes on a core with `isa`, or `None` when it
 /// is undefined there.
 #[must_use]
 pub fn decode(word: u32, isa: Isa) -> Option<Instruction> {
-    decode_detail(word, isa).map(|decoded| decoded.instruction)
+    first_decoding(table::rows_matching(word), word, isa).map(|(_, instruction, _)| instruction)
 }
 
-/// [`decode`], with whether the word was canonical.
+/// [`decode`], with whether its encoding is UNPREDICTABLE.
 pub(crate) fn decode_detail(word: u32, isa: Isa) -> Option<Decoded> {
     first_decoding(table::rows_matching(word), word, isa).map(|(_, instruction, canonical)| {
         Decoded {
+            unpredictable: !canonical || unpredictable(&instruction, isa),
             instruction,
-            canonical,
         }
     })
 }
@@ -62,22 +63,19 @@ pub(crate) fn generic(word: u32, isa: Isa) -> Option<(Feature, Instruction)> {
 pub fn executed(word: u32, profile: &Profile) -> Result<Decoded, Condition> {
     let undefined = Condition::field(word >> 28);
     let decoded = decode_detail(word, profile.isa).ok_or(undefined)?;
-    let refused = profile.unpredictable == Unpredictable::Undefined
-        && (!decoded.canonical || unpredictable(&decoded.instruction, profile.isa));
-    if refused || !decoded.instruction.op.served(profile.isa) {
+    let refused = profile.unpredictable == Unpredictable::Undefined && decoded.unpredictable;
+    if refused || !decoded.instruction.op.served(profile) {
         return Err(undefined);
     }
     Ok(decoded)
 }
 
 /// The generic coprocessor instruction `word` is, by A32's rows for them
-/// alone: the encodings T32's coprocessor space shares.
-pub(crate) fn decode_coprocessor(word: u32, isa: Isa) -> Option<Decoded> {
+/// alone: the encodings T32's coprocessor space shares, and whether its
+/// should-be bits held their values, for T32's own rules to judge.
+pub(crate) fn decode_coprocessor(word: u32, isa: Isa) -> Option<(Instruction, bool)> {
     let rows = table::rows_matching(word).filter(|row| row.kind.generic_coprocessor());
-    first_decoding(rows, word, isa).map(|(_, instruction, canonical)| Decoded {
-        instruction,
-        canonical,
-    })
+    first_decoding(rows, word, isa).map(|(_, instruction, canonical)| (instruction, canonical))
 }
 
 /// The first of `rows` a core with `isa` decodes `word` by: the row, what it
@@ -136,7 +134,7 @@ pub fn listing(word: u32, address: u32, names: &mut dyn SwiNames) -> Listing {
     };
     match decoded {
         Some((row, instruction, canonical)) => instruction
-            .text(Set::A32, address)
+            .word_text(word, address)
             .listing(row.since, canonical, names),
         None => Listing::Phrase(Phrase::Undefined),
     }
@@ -154,13 +152,11 @@ pub fn processor_listing(
     names: &mut dyn SwiNames,
 ) -> Listing {
     match executed(word, profile) {
-        Ok(decoded) => {
-            let defined = decoded.canonical && !unpredictable(&decoded.instruction, profile.isa);
-            decoded
-                .instruction
-                .text(Set::A32, address)
-                .executed(profile.isa, defined, names)
-        }
+        Ok(decoded) => decoded.instruction.word_text(word, address).executed(
+            profile.isa,
+            !decoded.unpredictable,
+            names,
+        ),
         Err(_) => Listing::Phrase(Phrase::Undefined),
     }
 }
@@ -250,7 +246,7 @@ pub fn encode(instruction: &Instruction) -> Result<u32, EncodeError> {
 /// As [`encode`].
 pub fn encode_coprocessor(instruction: &Instruction) -> Result<u32, EncodeError> {
     encode_among(instruction, |word, isa| {
-        decode_coprocessor(word, isa).map(|decoded| decoded.instruction)
+        decode_coprocessor(word, isa).map(|(instruction, _)| instruction)
     })
 }
 

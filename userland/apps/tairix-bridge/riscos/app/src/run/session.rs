@@ -15,6 +15,7 @@ use tairix_collections::OrderedMap;
 use tairix_crt::screen::Scaling;
 use tairix_display::fitted_damage;
 use tairix_geometry::{Rect, Region, Scale};
+use tairix_machines::window::Refusal;
 use tairix_raster::Surface;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_app::bar::Command as ScreenCommand;
@@ -33,13 +34,14 @@ use tairix_rt::LogSink;
 use tairix_sandbox::rt::{RtSessionChannel, SessionMembers};
 use tairix_theme::Theme;
 use tairix_window::app::{self, Fitted, WindowPane};
-use tairix_window::{pointer_input_events, pointer_point, Desktop};
+use tairix_window::{pointer_input_events, pointer_point, Desktop, Refused};
 
 use crate::debugging::{self, DebugWindow};
 use crate::front::{Client, APP_NAME};
 use crate::screen::{Asked, ScreenWindow};
-use crate::speaker::Speaker;
-use tairix_audio::live::Playback;
+use crate::speaker;
+use tairix_audio::live::{Closings, Playback, Unheard};
+use tairix_riscos_app::pacing::Pacing;
 
 /// A session's host.
 pub type SessionHost = Host<RtSessionChannel, LogSink>;
@@ -260,10 +262,12 @@ pub struct Session {
     screens_most: u64,
     /// The contexts whose screens were too large to show, said once each.
     unshown: Vec<Context>,
-    /// Its speaker, once its stream is had.
-    speaker: Option<Speaker>,
-    /// The streams let go, for the file worker to close off the window loop.
-    closing: Vec<Playback>,
+    /// Its speaker's stream, once it is had.
+    speaker: Option<Playback>,
+    /// How its run's sound is paced.
+    pacing: Pacing,
+    /// The streams let go, for the audio worker to close off the window loop.
+    closing: Closings,
     /// Its debugger's window, while open.
     debugging: Option<DebugWindow>,
 }
@@ -314,71 +318,83 @@ impl Session {
             screens_most: 0,
             unshown: Vec::new(),
             speaker: None,
-            closing: Vec::new(),
+            pacing: Pacing::new(),
+            closing: Closings::default(),
             debugging: None,
         })
     }
 
-    /// Its speaker adopted, any it had let go, and the worker told; one for
-    /// a session no longer running is let go.
-    pub fn sounding(&mut self, speaker: Speaker) {
+    /// Its speaker's stream adopted, any it had let go, and the worker told;
+    /// one for a session no longer running is let go.
+    pub fn sounding(&mut self, playback: Playback) {
         if !self.running() {
-            self.closing.push(speaker.release());
+            self.close_later(playback);
             return;
         }
         self.let_speaker_go();
-        self.speaker = Some(speaker);
+        self.speaker = Some(playback);
         self.tell_speaker();
     }
 
-    /// The streams it let go, for the file worker to close.
-    pub fn take_closing(&mut self) -> Vec<Playback> {
-        core::mem::take(&mut self.closing)
+    /// The streams it let go, for the audio worker to close.
+    pub const fn closings(&mut self) -> &mut Closings {
+        &mut self.closing
+    }
+
+    /// `playback` let go, held for the audio worker to close.
+    fn close_later(&mut self, playback: Playback) {
+        self.closing
+            .let_go(playback, |why| app::report(APP_NAME, why));
     }
 
     /// Its speaker's notices came: what waits played, and the worker told how
     /// it stands.
     pub fn speaker_woke(&mut self) {
-        let woke = self.speaker.as_mut().map(Speaker::woke);
-        if let Some(Err(err)) = woke {
-            self.speaker_failed(err);
+        let woke = self.speaker.as_mut().map(Playback::woke);
+        if let Some(Err(why)) = woke {
+            self.speaker_failed(why);
         } else {
             self.tell_speaker();
         }
     }
 
-    /// The worker told how the speaker stands, where that is news; its
-    /// notices let rest where nothing could be.
+    /// The worker told how the speaker stands, where that is news.
     fn tell_speaker(&mut self) {
-        let rested = match (&mut self.stage, &mut self.speaker) {
-            (Stage::Running(host), Some(speaker)) => {
-                if let Some(standing) = speaker.news() {
-                    host.speaker(Some(standing));
-                }
-                speaker.rest()
+        if let (Stage::Running(host), Some(playback)) = (&mut self.stage, &mut self.speaker) {
+            if let Some(standing) = self.pacing.news(speaker::standing(playback)) {
+                host.speaker(Some(standing));
             }
-            _ => Ok(()),
-        };
-        if let Err(err) = rested {
-            self.speaker_failed(err);
         }
     }
 
-    /// The speaker's stream refused sound: closed, the worker told there is
-    /// none, and said.
-    fn speaker_failed(&mut self, err: Errno) {
+    /// Its speaker's notices watched while they may be news to the worker:
+    /// the session running and not stopped in its debugger, and its pacing
+    /// not resting them.
+    pub fn follow_speaker(&mut self) {
+        let stopped = matches!(&self.stage, Stage::Running(host) if host.debug_stopped());
+        let listening = self.running() && !stopped && !self.pacing.rests();
+        let Some(playback) = self.speaker.as_mut() else {
+            return;
+        };
+        if let Err(why) = playback.set_listening(listening, |why| app::report(APP_NAME, why)) {
+            self.speaker_failed(why);
+        }
+    }
+
+    /// The speaker's stream to be let go, `why`: closed, the worker told there
+    /// is none, and said.
+    fn speaker_failed(&mut self, why: Unheard) {
         self.let_speaker_go();
         if let Stage::Running(host) = &mut self.stage {
             host.speaker(None);
         }
-        self.note(format!(
-            "The session went silent: its sound stream failed ({err})."
-        ));
+        self.note(format!("The session went silent: {why}."));
     }
 
     fn let_speaker_go(&mut self) {
-        if let Some(speaker) = self.speaker.take() {
-            self.closing.push(speaker.release());
+        self.pacing.let_go();
+        if let Some(playback) = self.speaker.take() {
+            self.close_later(playback);
         }
     }
 
@@ -443,6 +459,7 @@ impl Session {
         self.tasks.ram(plan.guest.bytes());
         self.screens_most = plan.screens_bytes();
         host.run(true);
+        self.pacing = Pacing::new();
         let Some(serial) = host.boot() else {
             self.stage = Stage::Running(host);
             self.end(Some(String::from("its boot could not be asked for")));
@@ -580,16 +597,15 @@ impl Session {
                         continue;
                     }
                     Event::Sound { frames } => {
-                        let played = self.speaker.as_mut().map(|speaker| speaker.play(frames));
-                        if let Some(Err(err)) = played {
-                            self.speaker_failed(err);
+                        self.pacing.taken(frames.len());
+                        let played = self.speaker.as_mut().map(|playback| playback.play(frames));
+                        if let Some(Err(why)) = played {
+                            self.speaker_failed(why);
                         }
                         continue;
                     }
                     Event::Silent => {
-                        if let Some(speaker) = self.speaker.as_mut() {
-                            speaker.silent();
-                        }
+                        self.pacing.fell_silent();
                         self.tell_speaker();
                         continue;
                     }
@@ -904,9 +920,9 @@ impl Session {
     }
 
     /// The session ended by the user: its worker let go, its windows closed;
-    /// the streams it let go, for the file worker to close.
+    /// the streams it let go, for the audio worker to close.
     #[must_use]
-    pub fn close(mut self, client: &mut Client) -> Vec<Playback> {
+    pub fn close(mut self, client: &mut Client) -> Closings {
         self.end(None);
         self.close_screens(client);
         let _ = self.pane.close(client);
@@ -1040,6 +1056,24 @@ impl Session {
             }
             Err(why) => self.note(format!("The debugger could not open: {why}.")),
         }
+    }
+
+    /// The desktop refused `refused`: its debugger window's create lets the
+    /// debugger go, and why said; its dialog's is answered by the window.
+    /// Whether it was either's.
+    pub fn debugger_refused(&mut self, client: &mut Client, refused: &Refused) -> bool {
+        let refusal = self
+            .debugging
+            .as_mut()
+            .map_or(Refusal::Other, |win| win.desktop_refused(refused));
+        if refusal == Refusal::Window {
+            self.close_debugger(client);
+            self.note(format!(
+                "The debugger could not open: the desktop refused it ({}).",
+                refused.errno
+            ));
+        }
+        refusal != Refusal::Other
     }
 
     /// Its debugger could not be drawn, `err` the desktop's refusal: closed,

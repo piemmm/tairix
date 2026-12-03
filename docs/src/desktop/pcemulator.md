@@ -1156,11 +1156,22 @@ still being copied.
   the pointer's own motion until the Meta key is tapped, the title saying
   so. The middle button reaches nothing: the mouse has two.
 - **Sound** plays through a stream of each machine's own, opened at 44.1 kHz,
-  16-bit stereo, the machine mixed to the rate the stream was granted. What
-  the stream's ring cannot yet take waits, bounded, its oldest dropped beyond
-  the bound, and the machine's mix is steered by how much the two hold. A
-  machine with no stream to be had, or whose stream fails, runs silent, and
-  a warning over its window says why.
+  16-bit stereo, the machine mixed to the rate the stream was granted and
+  kept the latency granted ahead of it. Streams are opened and closed on an
+  audio worker of the program's own, so neither the window loop nor the
+  store's worker keeping the machines' states waits on the audio service. A
+  machine is built at its stream's rate, so a starting machine asks for its
+  stream first and opens its disks and worker once the stream answers, or
+  after five seconds without an answer, when it starts silently and says why;
+  a stream answering after that is let go. What the stream's ring cannot yet
+  take waits, bounded, its oldest dropped beyond the bound, and the machine's
+  mix is steered by how much the two hold. The stream of a machine paused, or
+  stopped under its debugger, wakes nobody until it runs again; its own clock
+  paces it, so the kernel's refusal to watch or rest those notices leaves it
+  playing, said once until the kernel next makes a change. A machine with no
+  stream to be had, or whose stream fails, runs silent, and a warning over its
+  window says why; a stream let go is handed to the audio worker as the turn
+  ends.
 - **The clock card** reads the host's clock plus the machine's own offset.
   Setting the time in the guest moves the offset, as a real card's battery
   kept what it was set to, and the library keeps it; the zone a reader is in
@@ -1221,10 +1232,13 @@ stop, its breakpoints, and the controls that stop it and send it on.
   listing is read at, F10 steps over, F11 steps and Shift+F11 steps out. The
   code and memory panes go where an address typed in their fields says —
   `segment:offset`, an offset alone, a physical address, or register names
-  such as `DS:SI` — and scroll with the wheel, a turn short of a line carried
-  to the next and turns made while a look is out adding up. Memory may be
-  moved whenever, read from there at the next stop; the listing only while
-  the machine is stopped, as each stop shows where it stopped. A register
+  such as `DS:SI` — and scroll with the wheel while the machine is stopped,
+  a turn short of a line carried to the next, one past the lines shown run
+  on through those read after, and turns made while a look is out adding
+  up. Memory may be moved to a typed address whenever, read from there at
+  the next stop; the listing only while the machine is stopped, as each
+  stop shows where it stopped. A watched access names its address in the
+  segment the watch was named in. A register
   name, or an offset alone, names an address once the machine has stopped;
   before, `segment:offset` and a physical address say where memory is first
   read. A listing line, and a breakpoint toggled on it, lie in the segment

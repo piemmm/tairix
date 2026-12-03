@@ -10,8 +10,9 @@ use tairix_abi::window_ipc::WindowEvent;
 use tairix_geometry::Scale;
 use tairix_machines::debugger::{self, Ask};
 use tairix_machines::window::{DebugEvent, DebugWindow as Hosted};
-use tairix_riscos_app::debugger::{Riscos, SHAPE};
+use tairix_riscos_app::debugger::{Riscos, LOWER, SHAPE};
 use tairix_riscos_kernel::probe::session::{Go, Request};
+use tairix_riscos_session::front::Asked;
 use tairix_riscos_session::protocol::Said;
 use tairix_theme::Theme;
 use tairix_window::Desktop;
@@ -24,7 +25,7 @@ use crate::session::SessionHost;
 const SIZES: ((u32, u32), (u32, u32)) = ((1000, 720), (640, 440));
 
 /// A session's debugger window.
-pub type DebugWindow = Hosted<Riscos, 3>;
+pub type DebugWindow = Hosted<Riscos, LOWER>;
 
 /// The debugger window of the session named `name`, its probe put on
 /// through `host`.
@@ -44,7 +45,7 @@ pub fn open(
         SIZES,
         (Riscos::default(), SHAPE),
     )?;
-    if !host.debug(Request::Attach) {
+    if host.debug(Request::Attach) != Asked::Sent {
         win.close(client);
         return Err(String::from("its debugger could not be attached"));
     }
@@ -60,8 +61,8 @@ pub fn heard(win: &mut DebugWindow, said: &Said<'_>) -> Option<Ask<Riscos>> {
     }
 }
 
-/// `ask` handed to `host`, or, where it would not send it or the session no
-/// longer runs, undone in the window and why said.
+/// `ask` handed to `host`, or, where it refuses it or the session no longer
+/// runs, undone in the window and why said; one already in hand is neither.
 pub fn relay(win: &mut DebugWindow, ask: Ask<Riscos>, host: Option<&mut SessionHost>) {
     let request = match ask {
         Ask::Break => Request::Break,
@@ -75,7 +76,7 @@ pub fn relay(win: &mut DebugWindow, ask: Ask<Riscos>, host: Option<&mut SessionH
         Ask::Remove(set) => Request::Remove(set),
         Ask::Look(look) => Request::Look(look),
     };
-    if !host.is_some_and(|host| host.debug(request)) {
+    if host.is_none_or(|host| host.debug(request) == Asked::Refused) {
         win.refused(ask);
     }
 }

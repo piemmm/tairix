@@ -11,20 +11,25 @@
 //! the closed one left. Each stream reads its own mailbox, so one process may
 //! hold several streams at once.
 
+use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 
 use tairix_abi::audio::{
-    AudioNotify, OpenParams, StreamGrant, StreamRole, StreamState, Tenancy, AUDIO_ENDPOINT,
-    AUDIO_NOTIFY_LEN,
+    AudioNotify, OpenParams, StreamGrant, StreamRole, Tenancy, AUDIO_ENDPOINT, AUDIO_NOTIFY_LEN,
 };
 use tairix_abi::driver::audio::{ChannelMap, Frames, Rate, SampleFormat, StreamDirection};
 use tairix_abi::driver::audio_ring::{PcmGeometry, PcmRing};
 use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
 use tairix_abi::{Errno, Notice, NoticeTopic, ORIGIN_WIRE_LEN};
 use tairix_rt::shm::SharedRegion;
+use tairix_rt::sync::WorkerWake;
+use tairix_rt::work::Worker;
+use tairix_util::defer::{Admit, JobQueue};
 
 use crate::backlog::Backlog;
-use crate::stream::{AudioTransport, OpenFailure, StreamClient, Written};
+use crate::mailbox::{Bound, Mailboxes, Watch, Watched};
+pub use crate::mailbox::{Pace, Wakes};
+use crate::stream::{target_frames, AudioTransport, OpenFailure, StreamClient, Written};
 
 /// Notifications a stream's mailbox holds from the service, its one sender,
 /// before the service holds its next until this client drains: well past the
@@ -34,11 +39,36 @@ const NOTIFY_CAPACITY: usize = 64;
 /// The wait-set token the blocking wait parks on its mailbox under.
 const NOTIFY_TOKEN: u64 = 1;
 
+/// The kernel, as a stream's mailbox is held through it.
+struct Kernel;
+
+impl Mailboxes for Kernel {
+    fn bind(&mut self, port: u64) -> Result<(), Errno> {
+        let bound = tairix_rt::port_bind(port, AUDIO_NOTIFY_LEN, NOTIFY_CAPACITY);
+        if bound < 0 {
+            return Err(Errno::from_syscall(bound));
+        }
+        Ok(())
+    }
+
+    fn admit(&mut self, port: u64) -> Result<(), Errno> {
+        tairix_rt::port_admit(port, AUDIO_ENDPOINT)
+    }
+
+    fn unbind(&mut self, port: u64) -> Result<(), Errno> {
+        tairix_rt::port_unbind(port)
+    }
+
+    fn watch(&mut self, set: u64, op: WaitSetOp, port: u64, token: u64) -> Result<(), Errno> {
+        watch(set, op, port, token)
+    }
+}
+
 /// The audio service's rendezvous, and the mailboxes its streams'
 /// notifications arrive in.
 pub struct RtAudio {
     /// The mailboxes this process has bound, each admitted to the service.
-    bound: Vec<u64>,
+    bound: Bound,
     /// The wait-set the blocking wait parks on.
     parked: Option<u64>,
     /// The mailbox that wait-set watches.
@@ -56,7 +86,7 @@ impl RtAudio {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            bound: Vec::new(),
+            bound: Bound::new(),
             parked: None,
             watching: None,
         }
@@ -67,19 +97,10 @@ impl RtAudio {
     /// # Errors
     ///
     /// The kernel's refusal to bind the mailbox or to admit the service to
-    /// it, or [`Errno::OutOfMemory`] recording it.
+    /// it, or [`Errno::OutOfMemory`] recording it; one bound but refused
+    /// admission is let go again.
     pub fn adopt(&mut self, grant: &StreamGrant) -> Result<(), Errno> {
-        let port = grant.notify_endpoint;
-        if !self.bound.contains(&port) {
-            self.bound.try_reserve(1).map_err(|_| Errno::OutOfMemory)?;
-            let bound = tairix_rt::port_bind(port, AUDIO_NOTIFY_LEN, NOTIFY_CAPACITY);
-            if bound < 0 {
-                return Err(Errno::from_syscall(bound));
-            }
-            tairix_rt::port_admit(port, AUDIO_ENDPOINT)?;
-            self.bound.push(port);
-        }
-        Ok(())
+        self.bound.adopt(grant.notify_endpoint, &mut Kernel)
     }
 
     /// Let go of `mailbox`, bound for a stream now closed, and anything still
@@ -89,22 +110,21 @@ impl RtAudio {
     ///
     /// The kernel's refusal to unbind it.
     pub fn release(&mut self, mailbox: u64) -> Result<(), Errno> {
-        let Some(at) = self.bound.iter().position(|&port| port == mailbox) else {
+        if !self.bound.holds(mailbox) {
             return Ok(());
-        };
-        self.bound.swap_remove(at);
+        }
         if self.watching == Some(mailbox) {
             self.watching = None;
             if let Some(set) = self.parked {
                 let _ = watch(set, WaitSetOp::Del, mailbox, NOTIFY_TOKEN);
             }
         }
-        tairix_rt::port_unbind(mailbox)
+        self.bound.release(mailbox, &mut Kernel).map(drop)
     }
 
     /// `mailbox`, refused unless this transport bound it for a stream.
     fn bound(&self, mailbox: u64) -> Result<u64, Errno> {
-        if self.bound.contains(&mailbox) {
+        if self.bound.holds(mailbox) {
             Ok(mailbox)
         } else {
             Err(Errno::NotConnected)
@@ -239,12 +259,6 @@ impl LiveStream {
         &mut self.client
     }
 
-    /// The ring's shape.
-    #[must_use]
-    pub const fn geometry(&self) -> PcmGeometry {
-        self.geometry
-    }
-
     /// The mailbox this stream's notifications arrive in, for a caller that
     /// parks on a wait-set of its own.
     #[must_use]
@@ -278,7 +292,7 @@ impl LiveStream {
     /// # Errors
     ///
     /// As [`StreamClient::write_at`].
-    pub fn append(&mut self, samples: &[u8]) -> Result<usize, Errno> {
+    fn append(&mut self, samples: &[u8]) -> Result<usize, Errno> {
         let mut ring = PcmRing::bind(self.region.bytes_mut(), self.geometry)?;
         let at = ring.producer_position()?;
         let written = self.client.write_at(&mut ring, at, samples)?;
@@ -291,7 +305,7 @@ impl LiveStream {
     /// # Errors
     ///
     /// What the ring refuses when the service has corrupted its header.
-    pub fn queued(&mut self) -> Result<u32, Errno> {
+    fn queued(&mut self) -> Result<u32, Errno> {
         self.ring()?.readable_frames()
     }
 
@@ -335,6 +349,10 @@ pub struct PlaybackRequest {
     pub latency_frames: u32,
     /// The most frames the stream's ring had no room for kept waiting.
     pub backlog_frames: u32,
+    /// What its notices wake while they are watched.
+    pub wakes: Wakes,
+    /// What paces the program writing it.
+    pub pace: Pace,
 }
 
 /// Why a program has no playback stream.
@@ -367,11 +385,12 @@ impl core::fmt::Display for PlaybackRefusal {
 
 /// A playback stream a program writes as it goes: what its ring has no room
 /// for waits and is played first, and how much both hold is the program's to
-/// pace by.
+/// pace by. Its notices wake the program's wait-set while it listens.
 pub struct Playback {
     audio: RtAudio,
     stream: LiveStream,
     backlog: Backlog,
+    watched: Watched,
 }
 
 impl Playback {
@@ -415,10 +434,12 @@ impl Playback {
             let _ = stream.close(&mut audio);
             return Err(refusal);
         }
+        let port = stream.notify_port();
         Ok(Self {
             audio,
             stream,
             backlog,
+            watched: Watched::new(port, request.wakes, request.pace),
         })
     }
 
@@ -428,25 +449,53 @@ impl Playback {
         self.stream.client().grant()
     }
 
-    /// The frames to keep queued so the stream plays on without a gap: the
-    /// latency granted, at least `least`, never more than its ring holds.
+    /// The frames to keep queued so the stream plays on without a gap
+    /// ([`target_frames`]).
     #[must_use]
-    pub fn target(&self, least: u32) -> u32 {
-        let grant = self.grant();
-        grant
-            .granted_latency_frames
-            .max(least)
-            .min(grant.ring_frames)
+    pub fn target(&self, per_second: u32) -> u32 {
+        target_frames(&self.grant(), per_second)
     }
 
-    /// The stream's notices watched on the program's wait-set `set` under
-    /// `token`, or watched no longer, as `op` says.
+    /// Its notices watched on the wait-set it was opened for, those come
+    /// while they rested taken; or set aside to wake nobody. A program makes
+    /// it so whatever it was, asking the kernel nothing where they are as
+    /// asked already: the service tells a live stream its ring moved every
+    /// period, holding sound or none, so notices watched for nothing cost a
+    /// wake a period. A refusal that leaves the stream playing is said
+    /// through `say`, once until the kernel makes a change.
     ///
     /// # Errors
     ///
-    /// The kernel's refusal.
-    pub fn watch(&self, set: u64, op: WaitSetOp, token: u64) -> Result<(), Errno> {
-        watch(set, op, self.stream.notify_port(), token)
+    /// [`Unheard`]: the stream is to be let go.
+    pub fn set_listening(
+        &mut self,
+        listening: bool,
+        say: impl FnOnce(&dyn core::fmt::Display),
+    ) -> Result<(), Unheard> {
+        match self.watched.set_listening(&mut Kernel, listening) {
+            Watch::Done(true) => self.drain_notices().map_err(Unheard::Ended),
+            Watch::Done(false) | Watch::StillUnchanged => Ok(()),
+            Watch::Unchanged(err) => {
+                say(&Unchanged { listening, err });
+                Ok(())
+            }
+            Watch::Deaf(err) => Err(Unheard::Deaf(err)),
+        }
+    }
+
+    /// Its notices taken, as they woke the program, and what waits offered
+    /// to the ring again.
+    ///
+    /// # Errors
+    ///
+    /// [`Unheard::Ended`]: a notice said the stream will move no frame again,
+    /// or the stream refused what waited.
+    pub fn woke(&mut self) -> Result<(), Unheard> {
+        self.drain_notices().map_err(Unheard::Ended)?;
+        let stream = &mut self.stream;
+        self.backlog
+            .feed(|bytes| stream.append(bytes))
+            .map_err(Unheard::Ended)
     }
 
     /// The frames queued and not yet played, the backlog's counted; none
@@ -460,20 +509,13 @@ impl Playback {
     ///
     /// # Errors
     ///
-    /// The stream's refusal: what waited is let go with it.
-    pub fn play(&mut self, samples: &[u8]) -> Result<(), Errno> {
+    /// [`Unheard::Ended`]: the stream refused them, and what waited is let go
+    /// with them.
+    pub fn play(&mut self, samples: &[u8]) -> Result<(), Unheard> {
         let stream = &mut self.stream;
-        self.backlog.play(samples, |bytes| stream.append(bytes))
-    }
-
-    /// What waits offered to the ring again, as a notice says it has room.
-    ///
-    /// # Errors
-    ///
-    /// The stream's refusal: what waited is let go with it.
-    pub fn feed(&mut self) -> Result<(), Errno> {
-        let stream = &mut self.stream;
-        self.backlog.feed(|bytes| stream.append(bytes))
+        self.backlog
+            .play(samples, |bytes| stream.append(bytes))
+            .map_err(Unheard::Ended)
     }
 
     /// What waits let go: the sound it belongs to has stopped.
@@ -490,30 +532,204 @@ impl Playback {
     /// stream: either way it moves no frame again, and is to be closed. A
     /// notice that cannot be taken is the mailbox's error, and the stream is
     /// to be closed too: what it says is no longer known.
-    pub fn drain_notices(&mut self) -> Result<(), Errno> {
-        let ours = self.stream.client().grant().stream_id;
-        let mut fate = Ok(());
-        while let Some(notice) = self.stream.take_notify(&mut self.audio)? {
-            match notice {
-                AudioNotify::StateChanged {
-                    stream_id,
-                    state: StreamState::DeviceLost,
-                    ..
-                } if stream_id == ours => fate = Err(Errno::DeviceOffline),
-                AudioNotify::StateChanged {
-                    stream_id,
-                    state: StreamState::Faulted,
-                    ..
-                } if stream_id == ours => fate = Err(Errno::BrokenPipe),
-                _ => {}
-            }
-        }
-        fate
+    fn drain_notices(&mut self) -> Result<(), Errno> {
+        self.stream.client.drain_notices(&mut self.audio)
     }
 
+    /// Its notices watched no longer and what waited let go: the stream, for
+    /// its owner to close off its loop, and the kernel's refusal to stop
+    /// watching them, which leaves the program's wait-set holding a mailbox
+    /// the next stream may be given.
+    fn let_go(mut self) -> (Closing, Option<Unwatched>) {
+        let unwatched = self.watched.stop(&mut Kernel).err().map(Unwatched);
+        let Self { audio, stream, .. } = self;
+        (Closing { audio, stream }, unwatched)
+    }
+}
+
+/// Why a playback stream is to be let go: its sound will be heard no more.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unheard {
+    /// Its notices could not be watched, and its program writes it only as
+    /// they wake it.
+    Deaf(Errno),
+    /// It will play no more: a notice said so, or it refused what was
+    /// written.
+    Ended(Errno),
+}
+
+impl core::fmt::Display for Unheard {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Deaf(err) => write!(f, "its sound stream could not be watched ({err})"),
+            Self::Ended(err) => write!(f, "its sound stream failed ({err})"),
+        }
+    }
+}
+
+/// The kernel's refusal to change a stream's watch, the stream playing on.
+struct Unchanged {
+    listening: bool,
+    err: Errno,
+}
+
+impl core::fmt::Display for Unchanged {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let asked = if self.listening {
+            "watched"
+        } else {
+            "set aside"
+        };
+        write!(
+            f,
+            "a sound stream's notices could not be {asked} ({}); it plays on",
+            self.err
+        )
+    }
+}
+
+/// The kernel's refusal to stop watching a stream let go.
+struct Unwatched(Errno);
+
+impl core::fmt::Display for Unwatched {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "a sound stream's notices could not be set aside ({})",
+            self.0
+        )
+    }
+}
+
+/// A playback stream let go, to be closed on its program's audio worker.
+pub struct Closing {
+    audio: RtAudio,
+    stream: LiveStream,
+}
+
+impl Closing {
     /// The stream closed and its mailbox let go.
-    pub fn close(mut self) {
-        let _ = self.stream.close(&mut self.audio);
+    fn close(self) -> Result<(), Unclosed> {
+        let Self { mut audio, stream } = self;
+        stream.close(&mut audio).map_err(Unclosed)
+    }
+}
+
+/// The service's refusal to close a stream, for its program to say: the
+/// stream is the service's until the program ends.
+pub struct Unclosed(Errno);
+
+impl core::fmt::Display for Unclosed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "a sound stream could not be closed ({})", self.0)
+    }
+}
+
+/// Streams let go, held for their program to hand its audio worker.
+#[derive(Default)]
+pub struct Closings(Vec<Closing>);
+
+impl Closings {
+    /// `playback` let go and held, or closed here where there is no memory
+    /// to hold it: the kernel's refusal to set its notices aside, and the
+    /// service's to close it, said through `say`.
+    pub fn let_go(&mut self, playback: Playback, mut say: impl FnMut(&dyn core::fmt::Display)) {
+        let (closing, unwatched) = playback.let_go();
+        if let Some(unwatched) = &unwatched {
+            say(unwatched);
+        }
+        if self.0.try_reserve(1).is_ok() {
+            self.0.push(closing);
+        } else if let Err(unclosed) = closing.close() {
+            say(&unclosed);
+        }
+    }
+
+    /// Every stream held handed to `worker` to close, one there is no memory
+    /// to queue closed here, the service's refusal then said through `say`.
+    pub fn hand_to<T: Copy>(
+        &mut self,
+        worker: &AudioWorker<T>,
+        mut say: impl FnMut(&dyn core::fmt::Display),
+    ) {
+        for closing in self.0.drain(..) {
+            let refused = worker.submit_as(AudioJob::Close(Some(closing)), Admit::BoundElseOwn);
+            if let Err(AudioJob::Close(Some(closing))) = refused {
+                if let Err(unclosed) = closing.close() {
+                    say(&unclosed);
+                }
+            }
+        }
+    }
+}
+
+/// What a program asks of its audio worker.
+pub enum AudioJob<T> {
+    /// Open the stream `request` asks for, for whatever `token` names.
+    Open {
+        /// Whose stream it is, as its program tells.
+        token: T,
+        /// The stream.
+        request: PlaybackRequest,
+    },
+    /// Close a stream let go: taken as it is served.
+    Close(Option<Closing>),
+}
+
+/// What a program's audio worker answers.
+// Its answers are few and brief, one a stream opened or closed, so a slot the
+// size of a stream costs less than an allocation for each stream opened.
+#[allow(clippy::large_enum_variant)]
+pub enum AudioDone<T> {
+    /// The stream opened for `token`, or why there is none.
+    Opened {
+        /// Whose stream it is.
+        token: T,
+        /// The stream, or why there is none.
+        playback: Result<Playback, PlaybackRefusal>,
+    },
+    /// A stream closed, or the service's refusal to close it, to be said.
+    Closed(Option<Unclosed>),
+}
+
+/// A program's audio worker: the thread its calls to the audio service run
+/// on — opening and closing its streams — so a service that stops answering
+/// holds neither its window loop nor the workers keeping its state.
+pub type AudioWorker<T> =
+    Worker<(), AudioJob<T>, AudioDone<T>, JobQueue<AudioJob<T>, AudioDone<T>>>;
+
+/// The jobs an audio worker holds before one is given a room of its own: a
+/// few streams opening and closing at once.
+const AUDIO_JOBS: usize = 4;
+
+/// An audio worker waking its program over `wake`, for it to start.
+///
+/// # Errors
+///
+/// The refusal of the memory for its jobs.
+pub fn audio_worker<T: Copy>(wake: WorkerWake) -> Result<AudioWorker<T>, TryReserveError> {
+    Worker::queued(serve_audio::<T>, (), wake, AUDIO_JOBS)
+}
+
+/// Ask `worker` for the stream `request` describes, for `token`: whether it
+/// was asked, which it is not only where there is no memory to.
+#[must_use]
+pub fn ask_stream<T: Copy>(worker: &AudioWorker<T>, token: T, request: PlaybackRequest) -> bool {
+    worker
+        .submit_as(AudioJob::Open { token, request }, Admit::BoundElseOwn)
+        .is_ok()
+}
+
+/// One audio job done.
+fn serve_audio<T: Copy>((): &mut (), job: &mut AudioJob<T>) -> AudioDone<T> {
+    match job {
+        AudioJob::Open { token, request } => AudioDone::Opened {
+            token: *token,
+            playback: Playback::open(request),
+        },
+        AudioJob::Close(closing) => {
+            AudioDone::Closed(closing.take().and_then(|closing| closing.close().err()))
+        }
     }
 }
 

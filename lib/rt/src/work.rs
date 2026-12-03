@@ -39,7 +39,7 @@ use alloc::collections::TryReserveError;
 use alloc::sync::Arc;
 
 use tairix_abi::{Duration64, Errno};
-use tairix_util::defer::{JobDesk, JobQueue};
+use tairix_util::defer::{Admit, JobDesk, JobQueue, Room};
 
 use crate::sync::{Condvar, Mutex, WorkerWake};
 use crate::thread::{JoinHandle, Thread};
@@ -60,11 +60,13 @@ pub enum NoWorker {
 /// Sealed: these two are the whole set, so the worker's teardown and
 /// fall-back rules are stated once for every desk.
 pub trait Desk<Req, Ans>: sealed::Sealed {
-    /// The next job for the worker, if one is waiting.
-    fn take(&mut self) -> Option<Req>;
-    /// Record the worker's answer, answering whether the loop is owed a
-    /// wake.
-    fn answer(&mut self, answer: Ans) -> bool;
+    /// What the desk takes back with a job's answer.
+    type Ticket;
+    /// The next job for the worker, if one is waiting, and its ticket.
+    fn take(&mut self) -> Option<(Req, Self::Ticket)>;
+    /// Record the worker's answer to the job `ticket` came with, answering
+    /// whether the loop is owed a wake.
+    fn answer(&mut self, ticket: Self::Ticket, answer: Ans) -> bool;
     /// Whether the worker has been sent away — and so whether a submission
     /// is carried out by its asker.
     fn leaving(&self) -> bool;
@@ -83,11 +85,13 @@ mod sealed {
 }
 
 impl<Req, Ans> Desk<Req, Ans> for JobDesk<Req, Ans> {
-    fn take(&mut self) -> Option<Req> {
-        self.next_job()
+    type Ticket = ();
+
+    fn take(&mut self) -> Option<(Req, ())> {
+        self.next_job().map(|job| (job, ()))
     }
 
-    fn answer(&mut self, answer: Ans) -> bool {
+    fn answer(&mut self, (): (), answer: Ans) -> bool {
         self.deliver(answer)
     }
 
@@ -109,12 +113,15 @@ impl<Req, Ans> Desk<Req, Ans> for JobDesk<Req, Ans> {
 }
 
 impl<Req, Ans> Desk<Req, Ans> for JobQueue<Req, Ans> {
-    fn take(&mut self) -> Option<Req> {
+    /// The room the job holds until its answer is collected.
+    type Ticket = Room;
+
+    fn take(&mut self) -> Option<(Req, Room)> {
         self.next_job()
     }
 
-    fn answer(&mut self, answer: Ans) -> bool {
-        self.deliver(answer)
+    fn answer(&mut self, room: Room, answer: Ans) -> bool {
+        self.deliver(room, answer)
     }
 
     fn leaving(&self) -> bool {
@@ -125,7 +132,7 @@ impl<Req, Ans> Desk<Req, Ans> for JobQueue<Req, Ans> {
     /// answered waits it out with [`Worker::wait`] before sending the worker
     /// away.
     fn leave(&mut self) {
-        let _ = self.stop();
+        self.stop();
     }
 
     fn outstanding(&self) -> bool {
@@ -264,19 +271,19 @@ impl<S, Req, Ans, D: Desk<Req, Ans>> Worker<S, Req, Ans, D> {
     /// the answer, nudge the loop.
     fn serve(&self) {
         loop {
-            let mut job = {
+            let (mut job, ticket) = {
                 let mut held = self.held.lock();
                 loop {
                     if held.desk.leaving() {
                         return;
                     }
-                    if let Some(job) = held.desk.take() {
-                        break job;
+                    if let Some(taken) = held.desk.take() {
+                        break taken;
                     }
                     held = self.work.wait(held);
                 }
             };
-            self.carry_out(&mut job, || self.wake.nudge());
+            self.carry_out(&mut job, ticket, || self.wake.nudge());
         }
     }
 
@@ -286,13 +293,13 @@ impl<S, Req, Ans, D: Desk<Req, Ans>> Worker<S, Req, Ans, D> {
     /// The nudge is a pipe write, which blocks while the pipe is full, so it
     /// runs with the desk released: holding it there would leave the loop
     /// unable to reach the desk and so never draining the pipe.
-    fn carry_out(&self, job: &mut Req, nudge: impl FnOnce()) {
+    fn carry_out(&self, job: &mut Req, ticket: D::Ticket, nudge: impl FnOnce()) {
         // The wait itself, with the desk unlocked: this is the call that
         // would otherwise have frozen the window.
         let answer = (self.run)(&mut self.state.lock(), job);
         let owed = {
             let mut held = self.held.lock();
-            let owed = held.desk.answer(answer);
+            let owed = held.desk.answer(ticket, answer);
             if held.awaited {
                 self.answered.notify_all();
             }
@@ -368,23 +375,34 @@ impl<S, Req, Ans> Worker<S, Req, Ans, JobQueue<Req, Ans>> {
         self.held.lock().desk.room()
     }
 
-    /// Queue `job`, answering whether its answer is already waiting — `true`
-    /// only where there is no worker and it ran on this thread.
+    /// Queue `job` in a room of the bound, answering whether its answer is
+    /// already waiting — `true` only where there is no worker and it ran on
+    /// this thread.
     ///
     /// # Errors
     ///
     /// `job`, back, when the queue holds its capacity: nothing ran.
     pub fn submit(&self, job: Req) -> Result<bool, Req> {
+        self.submit_as(job, Admit::Bound)
+    }
+
+    /// [`Self::submit`], admitted as `admit` says: a room of a job's own past
+    /// the bound is that job's alone until its answer is collected.
+    ///
+    /// # Errors
+    ///
+    /// `job`, back, where `admit` finds it no room: nothing ran.
+    pub fn submit_as(&self, job: Req, admit: Admit) -> Result<bool, Req> {
         let mut held = self.held.lock();
         if held.desk.stopping() {
             // No worker will take it, so it runs here under the desk's own lock:
             // the room it was admitted to cannot be taken before it lands.
             return held
                 .desk
-                .carry_out(job, |job| self.run_here(job))
+                .carry_out(job, admit, |job| self.run_here(job))
                 .map(|()| true);
         }
-        held.desk.submit(job)?;
+        held.desk.submit(job, admit)?;
         drop(held);
         self.work.notify_one();
         Ok(false)
@@ -618,8 +636,8 @@ mod tests {
         let (job, done) = job();
         let worker: Worker<u32, Job, Done> = Worker::new(double, 0, WorkerWake::create());
         assert!(!worker.submit(job));
-        let mut taken = worker.held.lock().desk.take().expect("the job is waiting");
-        worker.carry_out(&mut taken, || {});
+        let (mut taken, ticket) = worker.held.lock().desk.take().expect("the job is waiting");
+        worker.carry_out(&mut taken, ticket, || {});
         assert_eq!(worker.wait(), Some(done));
         assert_eq!(worker.wait(), None, "nothing is left outstanding");
 
@@ -642,9 +660,9 @@ mod tests {
         assert!(!worker.outstanding());
         assert!(!worker.submit(job));
         assert!(worker.outstanding(), "waiting");
-        let mut taken = worker.held.lock().desk.take().expect("the job is waiting");
+        let (mut taken, ticket) = worker.held.lock().desk.take().expect("the job is waiting");
         assert!(worker.outstanding(), "held by the worker");
-        worker.carry_out(&mut taken, || {});
+        worker.carry_out(&mut taken, ticket, || {});
         assert!(!worker.outstanding(), "landed");
         assert_eq!(worker.collect(), Some(done));
         assert!(!worker.outstanding());
@@ -694,6 +712,53 @@ mod tests {
         assert_eq!(worker.collect(), None, "and nothing ran on this thread");
     }
 
+    /// A job the bound is not to turn away is queued however full the queue
+    /// was, in a room of its own, and the bound is the bound again once such
+    /// jobs have gone.
+    #[test]
+    fn a_full_queue_makes_a_room_of_its_own_for_a_job_it_is_not_to_refuse() {
+        let (job, _) = job();
+        let worker = queued(1);
+        assert_eq!(worker.submit(job).map_err(|_| ()), Ok(false));
+        assert!(worker.submit(job).is_err(), "full");
+        assert_eq!(
+            worker.submit_as(job, Admit::BoundElseOwn).map_err(|_| ()),
+            Ok(false)
+        );
+        assert_eq!(
+            worker.submit_as(job, Admit::BoundElseOwn).map_err(|_| ()),
+            Ok(false),
+            "another of its own"
+        );
+        assert_eq!(worker.collect(), None, "nothing ran on this thread");
+        worker.retain_waiting(|_| false);
+        assert_eq!(worker.submit(job).map_err(|_| ()), Ok(false));
+        assert!(worker.submit(job).is_err(), "the bound is one again");
+    }
+
+    /// With no worker, a job in a room of its own runs here, past a full
+    /// bound.
+    #[test]
+    fn a_stopped_queue_runs_a_job_in_a_room_of_its_own_here() {
+        let (job, _) = job();
+        let worker = queued(1);
+        worker.stop();
+        assert_eq!(worker.submit(job).map_err(|_| ()), Ok(true));
+        assert!(worker.submit(job).is_err(), "full");
+        assert_eq!(
+            worker.submit_as(job, Admit::Own).map_err(|_| ()),
+            Ok(true),
+            "run here, in a room of its own"
+        );
+        assert_eq!(worker.collect().map(|done| done.run_number), Some(1));
+        assert_eq!(worker.collect().map(|done| done.run_number), Some(2));
+        assert_eq!(worker.submit(job).map_err(|_| ()), Ok(true));
+        assert!(
+            worker.submit(job).is_err(),
+            "no room of its own is left over"
+        );
+    }
+
     /// A worker leaves its answer and only then nudges the loop, so a nudge
     /// held up by a full pipe never keeps the loop from the desk it drains.
     #[test]
@@ -701,9 +766,9 @@ mod tests {
         let (job, done) = job();
         let worker: Worker<u32, Job, Done> = Worker::new(double, 0, WorkerWake::create());
         assert!(!worker.submit(job));
-        let mut taken = worker.held.lock().desk.take().expect("the job is waiting");
+        let (mut taken, ticket) = worker.held.lock().desk.take().expect("the job is waiting");
         let mut nudged = false;
-        worker.carry_out(&mut taken, || {
+        worker.carry_out(&mut taken, ticket, || {
             assert!(worker.held.try_lock().is_some(), "the desk is released");
             nudged = true;
         });

@@ -90,7 +90,7 @@ impl Debugger {
                 self.breakpoints.remove(place);
             }
             Request::Break => {
-                if self.breaking || self.stopped {
+                if self.in_hand(request) {
                     return false;
                 }
                 self.breaking = true;
@@ -109,6 +109,12 @@ impl Debugger {
             }
         }
         true
+    }
+
+    /// Whether `request` is in hand already, so neither sent nor refused: a
+    /// break while one is out or the session stands stopped.
+    pub(super) const fn in_hand(&self, request: Request) -> bool {
+        matches!(request, Request::Break) && (self.breaking || self.stopped)
     }
 
     /// Whether the session stands stopped, as the worker last said.

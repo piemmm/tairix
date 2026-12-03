@@ -12,17 +12,18 @@ use tairix_riscos_filing::hostfs::server::Server;
 use tairix_rt::sync::WorkerWake;
 use tairix_rt::work::Worker;
 use tairix_rt::Dir;
-use tairix_util::defer::JobQueue;
+use tairix_util::defer::{Admit, JobQueue};
 use tairix_window::app;
 
 use crate::files::{run_line, Handed};
-use crate::front::{submit, APP_NAME};
+use crate::front::APP_NAME;
 
 /// The worker, its server held until the session ends.
 type HostFsWorker = Worker<Option<Box<Server<Dir>>>, Job, Done, JobQueue<Job, Done>>;
 
-/// The jobs waiting at once before the queue grows: a relay from each of a
-/// few of the session's contexts, and a delivery.
+/// The jobs waiting at once before one is given a room of its own: a relay
+/// from each of a few of the session's contexts, and a delivery. A context parks on
+/// its relay, so the session's contexts bound how many there are.
 const JOBS: usize = 8;
 
 /// A job.
@@ -105,10 +106,10 @@ impl HostFs {
         self.token
     }
 
-    /// `job` handed to the worker: false where there was no room even once
-    /// its queue grew.
+    /// `job` handed to the worker: false where there was no memory for a
+    /// room of its own past a full queue.
     pub fn submit(&self, job: Job) -> bool {
-        submit(&self.worker, job, JOBS).is_ok()
+        self.worker.submit_as(job, Admit::BoundElseOwn).is_ok()
     }
 
     /// Its wake drained, on the turn the loop's wait reported its token.

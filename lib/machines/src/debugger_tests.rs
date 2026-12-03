@@ -10,6 +10,8 @@ const SHAPE: Shape<2> = Shape {
     stack: 0,
     breakpoints: 1,
 };
+/// A breakpoint whose row is longer than any list is wide.
+const LONG: u32 = 0xFFFF_FFF0;
 
 /// A machine whose addresses are numbers and whose instructions are a word
 /// each: a listing line is how many words it lies from where its listing was
@@ -29,11 +31,12 @@ struct Look {
 }
 
 /// An answer: `before` lines before the code address and `after` from it,
-/// and memory.
+/// memory, and whether it brings the registers pane anything new.
 struct Answer {
     before: usize,
     after: usize,
     memory: Vec<u8>,
+    registers: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,14 +93,17 @@ impl Machine for Test {
         _: Option<&u32>,
         listing: &mut Vec<i32>,
         bytes: &mut Vec<u8>,
-    ) -> usize {
+    ) -> Read {
         let before = i32::try_from(answer.before).expect("a few lines");
         let after = i32::try_from(answer.after).expect("a few lines");
         listing.clear();
         listing.extend(-before..after);
         bytes.clear();
         bytes.extend_from_slice(&answer.memory);
-        answer.before
+        Read {
+            leading: answer.before,
+            registers: answer.registers,
+        }
     }
 
     fn line_at(line: &i32, from: u32) -> u32 {
@@ -150,15 +156,26 @@ impl Machine for Test {
     }
 
     fn entry_row(entry: &u32) -> String {
-        format!("{entry:08X}")
+        if *entry == LONG {
+            "W".repeat(200)
+        } else {
+            format!("{entry:08X}")
+        }
     }
 
     fn paint_registers(&self, _: &mut Surface, _: &Pane, _: Rect, _: &u32, _: Option<&u32>) {
         self.registers_painted.set(self.registers_painted.get() + 1);
     }
 
-    fn paint_lower(&self, _: usize, _: &mut Surface, _: &Pane, _: Rect) {
-        self.stack_painted.set(self.stack_painted.get() + 1);
+    fn stack_row(&self, n: u32) -> Option<String> {
+        if n == 0 {
+            self.stack_painted.set(self.stack_painted.get() + 1);
+        }
+        (n < 4).then(|| format!("{n}"))
+    }
+
+    fn paint_lower(&self, n: usize, _: &mut Surface, _: &Pane, _: Rect) {
+        panic!("lower pane {n} is the stack's or the list's");
     }
 }
 
@@ -186,6 +203,16 @@ fn answer(_: Look) -> Answer {
         before: 8,
         after: 40,
         memory: vec![0; 64],
+        registers: false,
+    }
+}
+
+/// An answer with `before` lines before the code address, as at the edge of
+/// what can be read.
+fn answer_with(before: usize) -> Answer {
+    Answer {
+        before,
+        ..answer(Look { code: 0, memory: 0 })
     }
 }
 
@@ -241,11 +268,124 @@ fn turns_made_before_a_named_listing_is_shown_move_it_once_it_is() {
 }
 
 #[test]
-fn a_turn_runs_no_further_than_the_lines_shown() {
+fn a_turn_past_the_lines_shown_runs_on_through_the_listings_read_after() {
     let theme = theme();
     let mut debugger = debugger((Scale::ONE, &theme));
     stopped_and_shown(&mut debugger);
-    assert_eq!(look(debugger.scroll(Scrolled::Code, -64)).code, 0x8000 - 32);
+    let mut asked = look(debugger.scroll(Scrolled::Code, -64));
+    assert_eq!(asked.code, 0x8000 - 32, "as far as the lines shown reach");
+    let mut looks = 1;
+    while let Some(ask) = debugger.seen(&answer(asked), &mut Region::new()) {
+        asked = look(Some(ask));
+        looks += 1;
+    }
+    assert_eq!(
+        asked.code,
+        0x8000 - 64 * 4,
+        "the whole turn, not its first part"
+    );
+    assert_eq!(looks, 8, "eight lines a listing");
+}
+
+#[test]
+fn turns_past_the_lines_shown_while_a_look_is_out_add_up() {
+    let theme = theme();
+    let mut debugger = debugger((Scale::ONE, &theme));
+    stopped_and_shown(&mut debugger);
+    let mut asked = look(debugger.scroll(Scrolled::Code, -64));
+    assert_eq!(
+        debugger.scroll(Scrolled::Code, -3),
+        None,
+        "the lines shown reach no further, the listing asked may"
+    );
+    while let Some(ask) = debugger.seen(&answer(asked), &mut Region::new()) {
+        asked = look(Some(ask));
+    }
+    assert_eq!(asked.code, 0x8000 - 67 * 4, "both turns, not the first");
+}
+
+#[test]
+fn a_turn_past_what_can_be_read_moves_no_further_and_asks_no_more() {
+    let theme = theme();
+    let mut debugger = debugger((Scale::ONE, &theme));
+    let mut damage = Region::new();
+    look(debugger.stopped("Stepped", 0x8000, &mut damage));
+    assert_eq!(debugger.seen(&answer_with(2), &mut damage), None);
+    let up = look(debugger.scroll(Scrolled::Code, -3));
+    assert_eq!(up.code, 0x8000 - 8, "the two lines there are");
+    assert_eq!(
+        debugger.seen(&answer_with(0), &mut damage),
+        None,
+        "nothing before it: the third line waits no longer"
+    );
+    assert_eq!(
+        debugger.scroll(Scrolled::Code, -1),
+        None,
+        "nor does another"
+    );
+    let down = look(debugger.scroll(Scrolled::Code, 1));
+    assert_eq!(down.code, 0x8000 - 4, "one line on, nothing left pending");
+}
+
+#[test]
+fn a_turn_back_spends_what_a_turn_past_the_lines_shown_left_pending() {
+    let theme = theme();
+    let mut debugger = debugger((Scale::ONE, &theme));
+    let mut damage = Region::new();
+    look(debugger.stopped("Stepped", 0x8000, &mut damage));
+    assert_eq!(debugger.seen(&answer_with(0), &mut damage), None);
+    let mut asked = look(debugger.scroll(Scrolled::Code, 64));
+    assert_eq!(asked.code, 0x8000 + 39 * 4, "the last line shown");
+    assert_eq!(debugger.scroll(Scrolled::Code, -39), None, "a look is out");
+    assert_eq!(debugger.scroll(Scrolled::Code, -1), None, "a look is out");
+    while let Some(ask) = debugger.seen(&answer_with(0), &mut Region::new()) {
+        asked = look(Some(ask));
+    }
+    assert_eq!(asked.code, 0x8000 + 24 * 4, "64 - 39 - 1 lines on");
+}
+
+#[test]
+fn a_turn_back_after_one_stopped_where_the_listing_was_read_moves_at_once() {
+    let theme = theme();
+    let mut debugger = debugger((Scale::ONE, &theme));
+    let mut damage = Region::new();
+    look(debugger.stopped("Stepped", 0x8000, &mut damage));
+    assert_eq!(debugger.seen(&answer_with(0), &mut damage), None);
+    let out = look(debugger.scroll(Scrolled::Code, 3));
+    assert_eq!(out.code, 0x8000 + 3 * 4);
+    assert_eq!(debugger.scroll(Scrolled::Code, -20), None, "a look is out");
+    assert_eq!(debugger.scroll(Scrolled::Code, 2), None, "a look is out");
+    let next = look(debugger.seen(&answer_with(0), &mut damage));
+    assert_eq!(
+        next.code,
+        0x8000 + 2 * 4,
+        "the turn up stopped at the first line, and nothing it overshot swallows the turn back"
+    );
+    assert_eq!(debugger.seen(&answer_with(0), &mut damage), None);
+}
+
+#[test]
+fn a_turn_on_beyond_the_lines_shown_moves_no_way_but_its_own() {
+    let theme = theme();
+    let mut debugger = debugger((Scale::ONE, &theme));
+    stopped_and_shown(&mut debugger);
+    let far = look(debugger.scroll(Scrolled::Code, 40));
+    assert_eq!(far.code, 0x8000 + 39 * 4, "the last line shown");
+    assert_eq!(debugger.scroll(Scrolled::Code, -30), None, "a look is out");
+    let back = look(debugger.seen(&answer(far), &mut Region::new()));
+    assert_eq!(
+        back.code,
+        0x8000 + 10 * 4,
+        "above every line the listing read for the first turn brought"
+    );
+    assert_eq!(debugger.scroll(Scrolled::Code, -2), None, "a look is out");
+    let next = look(debugger.seen(&answer(back), &mut Region::new()));
+    assert_eq!(
+        next.code,
+        0x8000 + 8 * 4,
+        "two lines further up, not back down"
+    );
+    assert_eq!(debugger.seen(&answer(next), &mut Region::new()), None);
 }
 
 #[test]
@@ -286,11 +426,69 @@ fn a_line_toggled_holds_its_breakpoint_and_again_lets_it_go() {
     let theme = theme();
     let mut debugger = debugger((Scale::ONE, &theme));
     stopped_and_shown(&mut debugger);
-    assert_eq!(debugger.toggle_line(9), Some(Ask::Add(0x8004)));
+    let mut damage = Region::new();
+    assert_eq!(debugger.toggle_line(9, &mut damage), Some(Ask::Add(0x8004)));
     assert_eq!(debugger.entries(), [0x8004]);
-    assert_eq!(debugger.toggle_line(9), Some(Ask::Remove(0x8004)));
+    assert_eq!(
+        debugger.toggle_line(9, &mut damage),
+        Some(Ask::Remove(0x8004))
+    );
     assert!(debugger.entries().is_empty());
-    assert_eq!(debugger.toggle_line(100), None, "no line there");
+    assert_eq!(
+        debugger.toggle_line(100, &mut damage),
+        None,
+        "no line there"
+    );
+}
+
+#[test]
+fn only_a_change_to_the_breakpoints_repaints_them_and_the_status_naming_them() {
+    let theme = theme();
+    let mut debugger = debugger((Scale::ONE, &theme));
+    stopped_and_shown(&mut debugger);
+    let layout = *debugger.frame.layout();
+    let mut damage = Region::new();
+    assert_eq!(debugger.toggle_line(100, &mut damage), None);
+    assert!(damage.is_empty(), "no line there, nothing changed");
+    assert_eq!(debugger.add(0x100, &mut damage), Some(Ask::Add(0x100)));
+    for rect in [layout.code, layout.lower[1], layout.status()] {
+        assert!(damage.intersects(rect), "{rect:?}");
+    }
+    let mut again = Region::new();
+    assert_eq!(debugger.add(0x100, &mut again), None);
+    assert!(again.is_empty(), "held already, nothing changed");
+}
+
+#[test]
+fn a_break_refused_says_why() {
+    let theme = theme();
+    let mut debugger = debugger((Scale::ONE, &theme));
+    debugger.refused(Ask::Break, &mut Region::new());
+    assert_eq!(
+        debugger.frame.notice(),
+        Some("The machine was not stopped: it is busy")
+    );
+}
+
+#[test]
+fn an_answer_repaints_the_registers_only_where_it_brings_them_anything() {
+    let theme = theme();
+    let mut debugger = debugger((Scale::ONE, &theme));
+    let layout = *debugger.frame.layout();
+    let mut damage = Region::new();
+    let asked = look(debugger.stopped("Stepped", 0x8000, &mut damage));
+    let mut answered = Region::new();
+    assert_eq!(debugger.seen(&answer(asked), &mut answered), None);
+    assert!(answered.intersects(layout.code));
+    assert!(!answered.intersects(layout.registers), "the stop's alone");
+    let asked = look(debugger.scroll(Scrolled::Memory, 1));
+    let mut answered = Region::new();
+    let brought = Answer {
+        registers: true,
+        ..answer(asked)
+    };
+    assert_eq!(debugger.seen(&brought, &mut answered), None);
+    assert!(answered.intersects(layout.registers));
 }
 
 #[test]
@@ -307,7 +505,7 @@ fn a_line_lies_where_its_listing_was_read_not_where_the_next_is_wanted() {
         0x4000
     );
     assert_eq!(
-        debugger.toggle_line(debugger.listing.leading),
+        debugger.toggle_line(debugger.listing.leading, &mut damage),
         Some(Ask::Add(0x8000)),
         "the line shown, at 8000, until 4000's are"
     );
@@ -330,7 +528,7 @@ fn a_refused_breakpoint_is_taken_back_and_the_most_said() {
         debugger.frame.notice(),
         Some("No more breakpoints: the machine holds 2 at most")
     );
-    let removed = debugger.remove(0).expect("a removal");
+    let removed = debugger.remove(0, &mut damage).expect("a removal");
     debugger.refused(removed, &mut damage);
     assert_eq!(debugger.entries(), [0x200, 0x100], "put back");
 }
@@ -449,6 +647,34 @@ fn each_part_damage_meets_is_painted_once_and_whole() {
         !damage.intersects(layout.code),
         "a pane the damage did not meet is left"
     );
+}
+
+#[test]
+fn a_long_breakpoint_row_stops_a_cell_short_of_its_mark() {
+    let theme = theme();
+    let looks = (Scale::ONE, &theme);
+    let mut debugger = debugger(looks);
+    stopped_and_shown(&mut debugger);
+    let mut damage = Region::new();
+    assert_eq!(debugger.add(LONG, &mut damage), Some(Ask::Add(LONG)));
+    let layout = *debugger.frame.layout();
+    let mut surface = Surface::new(SIZE.0, SIZE.1).expect("a surface");
+    let mut whole = Region::new();
+    whole.add(debugger.whole());
+    debugger.paint(&mut surface, &mut whole, looks);
+    let (grid, list) = (layout.grid, layout.lower[1]);
+    let row = grid.row(list, 0);
+    let mark = grid.mark(row);
+    let mut probe = Surface::new(1, 1).expect("a pixel");
+    probe.fill(Color::from(theme.palette().surface_raised));
+    let plate = probe.get(0, 0).expect("the plate's pixel");
+    let (from, to) = (grid.at(row, mark - 1), grid.at(row, mark));
+    for y in row.top()..row.bottom() {
+        for x in from..to {
+            let at = (u32::try_from(x).expect("x"), u32::try_from(y).expect("y"));
+            assert_eq!(surface.get(at.0, at.1), Some(plate), "ink at {at:?}");
+        }
+    }
 }
 
 #[test]

@@ -194,8 +194,16 @@ capital.
 
 While its sound plays, a machine is kept just ahead of the audio device: a
 slice is asked for whenever the stream's ring falls below the latency it was
-granted, so the two cannot drift. A machine with no stream to be had, or
-whose stream fails, runs silent, and its status strip says why. Without sound, or at double speed, a slice
+granted, so the two cannot drift. Only then does the stream's clock pace it,
+so the stream of a machine starting, paused, being put away, running at
+double or the fastest speed, or loading fast wakes nobody. A machine with no
+stream to be had, whose stream fails, or whose stream's notices the kernel
+will not watch while it is so paced — nothing else would ask it for more —
+runs silent, and its status strip says why; a refusal to rest them leaves it
+playing, said once. Streams are opened and closed on an audio worker of the
+program's own, so neither the window loop nor the file worker writing its
+discs back waits on the audio service, and one let go is handed to it before
+the loop next sleeps. Without sound, or at double speed, a slice
 is due each 20 ms of the clock; at the fastest speed, or while a tape loads
 fast, slices run back to back.
 

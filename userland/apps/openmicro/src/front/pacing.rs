@@ -159,6 +159,13 @@ impl Pacer {
         self.paused
     }
 
+    /// Whether its sound paces it — unpaused at its own speed, and not
+    /// `hurried` — so the stream's notices are worth a wake.
+    #[must_use]
+    pub fn sound_paced(&self, hurried: bool) -> bool {
+        !self.paused && self.speed == Speed::Normal && !hurried
+    }
+
     /// Run at `speed` from now on.
     pub fn set_speed(&mut self, speed: Speed) {
         self.speed = speed;
@@ -186,7 +193,7 @@ impl Pacer {
                 sound: false,
             };
         }
-        if let (Speed::Normal, Some(ring)) = (self.speed, ring) {
+        if let (true, Some(ring)) = (self.sound_paced(hurried), ring) {
             self.anchor = None;
             let short = ring.target.saturating_sub(ring.queued);
             return if short > 0 && short >= LEAST_FRAMES.min(ring.target) {

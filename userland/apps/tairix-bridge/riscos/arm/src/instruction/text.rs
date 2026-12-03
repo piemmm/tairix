@@ -35,6 +35,10 @@ pub struct Text {
     pub(super) narrow: Option<Narrow>,
     /// Whose reading of the instruction the text gives.
     pub(super) reading: Reading,
+    /// The A32 word the instruction was read from: an FPA form with no
+    /// spelling of its own is read from it again as a coprocessor operation,
+    /// the bits the FPA ignores included.
+    pub(super) word: Option<u32>,
 }
 
 /// An ARMv5T Thumb format, as the T32 table names its 16-bit rows', whose
@@ -481,9 +485,9 @@ impl Text {
 
     /// The line the instruction is listed as read as a processor with `isa`
     /// executes it, a SWI named by `names`: spelt whatever its should-be
-    /// bits hold, warned of where the architecture leaves its effect
-    /// unpredictable unless `defined`, and what it needs unsaid, as the
-    /// processor has it.
+    /// bits hold, warned of exactly where the architecture leaves its effect
+    /// unpredictable, which is where it is not `defined`, and what it needs
+    /// unsaid, as the processor has it.
     #[must_use]
     pub(crate) fn executed(&self, isa: Isa, defined: bool, names: &mut dyn SwiNames) -> Listing {
         let text = Self {
@@ -517,16 +521,16 @@ impl Text {
         if let Err(fmt::Error) = self.spell(&mut text, names, &mut remarks) {
             return Listing::Phrase(Phrase::Undefined);
         }
-        let spelt = remarks.spelt.unwrap_or(self.instruction);
-        if self.set == Set::A32 {
-            remarks.warning = warning::warning(&spelt, self.address).or(remarks.warning);
-        }
         if processor {
+            // Debugger 2.08's warnings are its own era's rules; the
+            // processor's decode decided whether the effect is defined.
             remarks.need = None;
-            if remarks.warning.is_none() && !canonical {
-                remarks.warning = Some(Warning::Unpredictable);
-            }
+            remarks.warning = (!canonical).then_some(Warning::Unpredictable);
         } else {
+            let spelt = remarks.spelt.unwrap_or(self.instruction);
+            if self.set == Set::A32 {
+                remarks.warning = warning::warning(&spelt, self.address);
+            }
             if let (Op::SimdFp(op), None) = (spelt.op, remarks.need) {
                 remarks.need = Some(simdfp::need(&op));
             }
@@ -561,7 +565,11 @@ impl Text {
             Reading::Debugger => LISTED,
             Reading::Processor(isa) => isa,
         };
-        let (since, generic) = a32::generic(a32::encode(&self.instruction).ok()?, isa)?;
+        let word = match self.word {
+            Some(word) => word,
+            None => a32::encode(&self.instruction).ok()?,
+        };
+        let (since, generic) = a32::generic(word, isa)?;
         if self.reading == Reading::Debugger {
             remarks.need = need_of(since);
         }
@@ -677,7 +685,6 @@ impl Text {
             if debugger {
                 return Err(fmt::Error);
             }
-            remarks.warning = Some(Warning::Unpredictable);
         }
         match op {
             Op::SimdFp(op) => simdfp::write(&op, c, self.literal_pc(), m, operands)?,
@@ -726,11 +733,8 @@ impl Text {
             } => {
                 // Rd should be nought, or R15 for a 26-bit flags write:
                 // Debugger 2.08 calls any other undefined.
-                if self.set == Set::A32 && rd.number() != 0 && rd != Reg::PC {
-                    if debugger {
-                        return Err(fmt::Error);
-                    }
-                    remarks.warning = Some(Warning::Unpredictable);
+                if debugger && self.set == Set::A32 && rd.number() != 0 && rd != Reg::PC {
+                    return Err(fmt::Error);
                 }
                 m.push(op.name())?;
                 m.push(c)?;

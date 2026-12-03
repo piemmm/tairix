@@ -26,8 +26,7 @@
 //! | [`route`] | Which sink a stream lands on, and what a seat switch does to it. |
 //! | [`volume`] | Four gains resolved into one multiply and one number to show. |
 //! | [`stream`] | The client half of `audio-v1` — the part a program links. |
-//! | [`backlog`] | What a client's stream had no room for, played ahead of what follows. |
-//! | `live` | Its live transport, a stream over its shared ring, and playback made as it goes (feature `rt`). |
+//! | `live` | Its live transport, a stream over its shared ring, and playback made as it goes (feature `rt`), over `backlog`, what a stream had no room for played ahead of what follows, and `mailbox`, a stream's notify mailbox bound, admitted and watched. |
 //! | [`target`] | The `audio:` references naming a sink or a source. |
 //!
 //! # The property the whole crate exists to keep
@@ -61,13 +60,16 @@
 
 extern crate alloc;
 
-pub mod backlog;
+#[cfg(any(feature = "rt", test))]
+mod backlog;
 pub mod channel;
 pub mod clock;
 pub mod convert;
 pub mod coupling;
 #[cfg(feature = "rt")]
 pub mod live;
+#[cfg(any(feature = "rt", test))]
+mod mailbox;
 pub mod mix;
 pub mod resample;
 pub mod route;

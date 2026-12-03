@@ -1,5 +1,6 @@
 //! Condition codes.
 
+use crate::isa::{Feature, Isa};
 use crate::psr;
 
 /// An instruction's condition field.
@@ -99,6 +100,14 @@ impl Condition {
             Self::Al => true,
             Self::Nv => false,
         }
+    }
+
+    /// Whether an instruction under the condition executes on a core with
+    /// `isa` on `flags`: `NV` is the unconditional space's where the core
+    /// has no never condition.
+    #[must_use]
+    pub const fn executes(self, flags: u32, isa: Isa) -> bool {
+        self.passes(flags) || (matches!(self, Self::Nv) && !isa.has(Feature::ConditionNever))
     }
 
     /// The assembler's suffix: empty for `AL`.

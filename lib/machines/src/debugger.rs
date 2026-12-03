@@ -24,10 +24,8 @@ use tairix_theme::Theme;
 
 use frame::{fill, Action, Frame, Grid, Scrolled, GUTTER_CELLS};
 
-/// The window's title, after the machine's name.
-pub const TITLE: &str = "Debugger";
-
-/// Bytes a row of the memory pane shows.
+/// Bytes a row of the memory pane shows: the most [`Machine::memory_row`] is
+/// handed.
 pub const MEMORY_ROW_BYTES: u16 = 16;
 
 /// How a stopped machine is sent on.
@@ -45,7 +43,7 @@ pub enum Go {
 
 /// The address fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Field {
+pub(crate) enum Field {
     /// The listing's.
     Code,
     /// Memory's.
@@ -63,6 +61,15 @@ pub struct Shape<const LOWER: usize> {
     pub stack: usize,
     /// Which of the lower panes is the breakpoint list.
     pub breakpoints: usize,
+}
+
+/// What a look's answer brought beside the listing and memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Read {
+    /// The listing's lines before the code address.
+    pub leading: usize,
+    /// Whether the registers pane shows anything it did not.
+    pub registers: bool,
 }
 
 /// What a look reads, as the window lies.
@@ -128,15 +135,14 @@ pub trait Machine {
     fn look(&mut self, code: Self::Address, memory: Self::Address, extent: Extent) -> Self::Look;
 
     /// Takes `answer`, of a stop that found `registers`: its listing into
-    /// `listing` and its memory into `bytes`, the rest kept. Answers the
-    /// listing's lines before the code address.
+    /// `listing` and its memory into `bytes`, the rest kept.
     fn seen(
         &mut self,
         answer: &Self::Answer<'_>,
         registers: Option<&Self::Registers>,
         listing: &mut Vec<Self::Line>,
         bytes: &mut Vec<u8>,
-    ) -> usize;
+    ) -> Read;
 
     /// Where `line`, of a listing read from `from`, lies.
     fn line_at(line: &Self::Line, from: Self::Address) -> Self::Address;
@@ -210,9 +216,13 @@ pub trait Machine {
         before: Option<&Self::Registers>,
     );
 
-    /// Paints lower pane `n`, other than the breakpoint list, whole into
-    /// `rect`.
-    fn paint_lower(&self, n: usize, surface: &mut Surface, pane: &Pane, rect: Rect);
+    /// Row `n` of the stack pane, from its top, as the last look read it;
+    /// none past what it read.
+    fn stack_row(&self, n: u32) -> Option<String>;
+
+    /// Paints lower pane `n`, other than the stack and the breakpoint list,
+    /// whole into `rect`: there is none where the shape holds only those two.
+    fn paint_lower(&self, _n: usize, _surface: &mut Surface, _pane: &Pane, _rect: Rect) {}
 }
 
 /// What the window asks of its machine.
@@ -287,7 +297,8 @@ struct Listing<M: Machine> {
     /// The lines from `at` to where the next listing is read from, where
     /// scrolling put it there; none where it was named outright.
     offset: Option<i32>,
-    /// The lines to scroll once the listing named outright is shown.
+    /// The lines still to scroll past where the next listing is read from:
+    /// what a listing named outright, or the lines shown, did not reach.
     pending: i32,
 }
 
@@ -298,13 +309,33 @@ impl<M: Machine> Listing<M> {
         self.pending = 0;
     }
 
-    /// The line `by` lines on from where the next listing is read from,
-    /// kept to the lines shown: where it lies, the offset moved to it.
+    /// Where the next listing is read from, moved `by` lines and what is
+    /// pending: to the line that reaches among the lines shown, its address
+    /// where it moved, and the rest pending for the listing read from there.
+    /// Already beyond the edge the turn goes past, it stays, the turn
+    /// pending; stopped at the line the lines shown were read from, nothing
+    /// is pending, as a listing read there again reaches no further.
     fn scrolled(&mut self, by: i32) -> Option<M::Address> {
         let (at, offset) = (self.at?, self.offset?);
         let last = i64::try_from(self.lines.len().checked_sub(1)?).ok()?;
         let leading = i64::try_from(self.leading).ok()?;
-        let index = (leading + i64::from(offset) + i64::from(by)).clamp(0, last);
+        let from = leading + i64::from(offset);
+        let wanted = from + i64::from(self.pending) + i64::from(by);
+        let beyond = |line: i64| (line - line.clamp(0, last)).signum();
+        let lines = |n: i64| i32::try_from(n).unwrap_or(if n < 0 { i32::MIN } else { i32::MAX });
+        if beyond(from) != 0 && beyond(from) == beyond(wanted) {
+            self.pending = lines(wanted - from);
+            return None;
+        }
+        let index = wanted.clamp(0, last);
+        self.pending = if index == leading {
+            0
+        } else {
+            lines(wanted - index)
+        };
+        if index == from {
+            return None;
+        }
         let line = self.lines.get(usize::try_from(index).ok()?)?;
         self.offset = Some(i32::try_from(index - leading).ok()?);
         Some(M::line_at(line, at))
@@ -467,18 +498,21 @@ impl<M: Machine, const LOWER: usize> Debugger<M, LOWER> {
     pub fn seen(&mut self, answer: &M::Answer<'_>, damage: &mut Region) -> Option<Ask<M>> {
         let asked = self.asked.take()?;
         let registers = self.stop.as_ref().map(|stop| &stop.registers);
-        self.listing.leading =
-            self.machine
-                .seen(answer, registers, &mut self.listing.lines, &mut self.bytes);
+        let read = self
+            .machine
+            .seen(answer, registers, &mut self.listing.lines, &mut self.bytes);
+        self.listing.leading = read.leading;
         self.listing.at = Some(asked.code);
         self.bytes_at = Some(asked.memory);
         let layout = self.frame.layout();
         damage.add(layout.code);
         damage.add(layout.memory);
-        damage.add(layout.registers);
-        let list = self.frame.list();
-        for &pane in &layout.lower {
-            if Some(pane) != list {
+        if read.registers {
+            damage.add(layout.registers);
+        }
+        let list = self.frame.list_pane();
+        for (n, &pane) in layout.lower.iter().enumerate() {
+            if n != list {
                 damage.add(pane);
             }
         }
@@ -504,38 +538,36 @@ impl<M: Machine, const LOWER: usize> Debugger<M, LOWER> {
                 self.entries
                     .retain(|held| M::breakpoint(held) != breakpoint);
                 self.breakpoints_changed(damage);
-                Some(if self.entries.len() >= M::MOST_BREAKPOINTS {
+                if self.entries.len() >= M::MOST_BREAKPOINTS {
                     format!(
                         "No more breakpoints: the {noun} holds {} at most",
                         M::MOST_BREAKPOINTS
                     )
                 } else {
                     format!("The breakpoint was not added: the {noun} is busy")
-                })
+                }
             }
             Ask::Remove(entry) => {
                 if !self.held(M::breakpoint(&entry)) {
                     self.entries.push(entry);
                 }
                 self.breakpoints_changed(damage);
-                Some(format!(
-                    "The breakpoint was not removed: the {noun} is busy"
-                ))
+                format!("The breakpoint was not removed: the {noun} is busy")
             }
             Ask::Go(_) => {
                 self.frame.stopped();
                 damage.add(self.frame.whole());
-                Some(format!("The {noun} was not sent on: it is busy"))
+                format!("The {noun} was not sent on: it is busy")
             }
             Ask::Look(_) => {
                 self.asked = None;
                 self.frame.unanswered();
                 self.reread_shown();
-                Some(format!("The window could not read the {noun}: it is busy"))
+                format!("The window could not read the {noun}: it is busy")
             }
-            Ask::Break => None,
+            Ask::Break => format!("The {noun} was not stopped: it is busy"),
         };
-        self.frame.notify(said, damage);
+        self.frame.notify(Some(said), damage);
     }
 
     /// Where the panes are read from put back to what they show.
@@ -550,9 +582,12 @@ impl<M: Machine, const LOWER: usize> Debugger<M, LOWER> {
         }
     }
 
+    /// The breakpoints held changed: the listing's marks, the list, and the
+    /// status, which may name a stop by them.
     fn breakpoints_changed(&self, damage: &mut Region) {
         damage.add(self.frame.layout().code);
         damage.extend(self.frame.list());
+        self.frame.status_changed(damage);
     }
 
     fn held(&self, breakpoint: M::Breakpoint) -> bool {
@@ -561,27 +596,32 @@ impl<M: Machine, const LOWER: usize> Debugger<M, LOWER> {
             .any(|held| M::breakpoint(held) == breakpoint)
     }
 
-    fn hold(&mut self, entry: M::Entry) -> Option<Ask<M>> {
+    fn hold(&mut self, entry: M::Entry, damage: &mut Region) -> Option<Ask<M>> {
         if self.held(M::breakpoint(&entry)) {
             return None;
         }
         self.entries.push(entry.clone());
+        self.breakpoints_changed(damage);
         Some(Ask::Add(entry))
     }
 
-    fn remove(&mut self, at: usize) -> Option<Ask<M>> {
-        (at < self.entries.len()).then(|| Ask::Remove(self.entries.remove(at)))
+    fn remove(&mut self, at: usize, damage: &mut Region) -> Option<Ask<M>> {
+        if at >= self.entries.len() {
+            return None;
+        }
+        let entry = self.entries.remove(at);
+        self.breakpoints_changed(damage);
+        Some(Ask::Remove(entry))
     }
 
     /// Holds `entry`, the dialog having made it: the request to add it,
     /// unless it is held already.
     pub fn add(&mut self, entry: M::Entry, damage: &mut Region) -> Option<Ask<M>> {
-        self.breakpoints_changed(damage);
-        self.hold(entry)
+        self.hold(entry, damage)
     }
 
     /// Adds a code breakpoint at listing line `n`, or removes the one there.
-    fn toggle_line(&mut self, n: usize) -> Option<Ask<M>> {
+    fn toggle_line(&mut self, n: usize, damage: &mut Region) -> Option<Ask<M>> {
         let address = M::line_at(self.listing.lines.get(n)?, self.listing.at?);
         let breakpoint = M::code_breakpoint(address);
         match self
@@ -589,8 +629,8 @@ impl<M: Machine, const LOWER: usize> Debugger<M, LOWER> {
             .iter()
             .position(|held| M::breakpoint(held) == breakpoint)
         {
-            Some(at) => self.remove(at),
-            None => self.hold(M::code_entry(address)),
+            Some(at) => self.remove(at, damage),
+            None => self.hold(M::code_entry(address), damage),
         }
     }
 
@@ -662,9 +702,9 @@ impl<M: Machine, const LOWER: usize> Debugger<M, LOWER> {
             Action::Break => Ask::Break,
             Action::Go(go) => Ask::Go(go),
             Action::AddBreakpoint => return Some(Reply::AddBreakpoint),
-            Action::Toggle(n) => self.toggle_line(n)?,
-            Action::ToggleCurrent => self.toggle_line(self.listing.leading)?,
-            Action::Remove(n) => self.remove(n)?,
+            Action::Toggle(n) => self.toggle_line(n, damage)?,
+            Action::ToggleCurrent => self.toggle_line(self.listing.leading, damage)?,
+            Action::Remove(n) => self.remove(n, damage)?,
             Action::Navigate(field) => self.navigate(field, damage)?,
             Action::Scroll(pane, lines) => self.scroll(pane, lines)?,
         };
@@ -734,13 +774,15 @@ impl<M: Machine, const LOWER: usize> Debugger<M, LOWER> {
             }
             damage.add(layout.registers);
         }
-        let list = self.frame.list();
+        let (list, stack) = (self.frame.list_pane(), self.frame.stack_pane());
         for (n, &rect) in layout.lower.iter().enumerate() {
             if !damage.intersects(rect) {
                 continue;
             }
-            if Some(rect) == list {
+            if n == list {
                 self.paint_breakpoints(surface, &pane, rect);
+            } else if n == stack {
+                self.paint_stack(surface, &pane, rect);
             } else {
                 self.machine.paint_lower(n, surface, &pane, rect);
             }
@@ -787,13 +829,21 @@ impl<M: Machine, const LOWER: usize> Debugger<M, LOWER> {
         }
     }
 
+    fn paint_stack(&self, surface: &mut Surface, pane: &Pane, rect: Rect) {
+        pane.plate(surface, rect, "Stack");
+        for n in 0..pane.rows(rect) {
+            let Some(text) = self.machine.stack_row(n) else {
+                break;
+            };
+            pane.write(surface, pane.row(rect, n), 0, &text);
+        }
+    }
+
     fn paint_breakpoints(&self, surface: &mut Surface, pane: &Pane, rect: Rect) {
         pane.plate(surface, rect, "Breakpoints");
         let listed = self.frame.listed(self.entries.len());
         for (n, entry) in (0..).zip(&self.entries[listed]) {
-            let row = pane.row(rect, n);
-            pane.write(surface, row, 0, &M::entry_row(entry));
-            pane.remove_mark(surface, row);
+            pane.entry(surface, pane.row(rect, n), &M::entry_row(entry));
         }
     }
 }
@@ -875,10 +925,14 @@ impl Pane {
         self.text(surface, row, 0, "\u{25cf}", self.mark);
     }
 
-    /// The mark that removes the breakpoint on `row` of the list, in the
-    /// cell a press on it takes.
-    fn remove_mark(&self, surface: &mut Surface, row: Rect) {
-        self.text(surface, row, self.grid.mark(row), "\u{2715}", self.muted);
+    /// `text` on `row` of the breakpoint list, cut a cell short of the mark
+    /// that removes it, and the mark, in the cell a press on it takes.
+    fn entry(&self, surface: &mut Surface, row: Rect, text: &str) {
+        let mark = self.grid.mark(row);
+        let room = self.grid.width(mark.saturating_sub(1));
+        let cut = Rect::new(row.left(), row.top(), room, row.height);
+        self.text(surface, cut, 0, text, self.ink);
+        self.text(surface, row, mark, "\u{2715}", self.muted);
     }
 }
 

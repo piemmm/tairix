@@ -7670,7 +7670,7 @@ mod program {
 
     /// One unit of a reader's work.
     enum ListingRead {
-        File(FileJob),
+        File(FileJob, tairix_util::defer::Room),
         List(ListingJob<ListingClient>),
         Route,
         Drain(
@@ -7716,8 +7716,8 @@ mod program {
                 ..
             } = self;
             let open = |lane: Lane| serving.is_free(lane) && only.is_none_or(|only| only == lane);
-            if let Some(job) = files.next_job_where(|job| open(job.lane(routes))) {
-                return Some((job.lane(routes), ListingRead::File(job)));
+            if let Some((job, room)) = files.next_job_where(|job| open(job.lane(routes))) {
+                return Some((job.lane(routes), ListingRead::File(job, room)));
             }
             if let Some(job) = desk.next_job_where(|target| open(routes.lane_of(target))) {
                 return Some((routes.lane_of(job.target()), ListingRead::List(job)));
@@ -7785,7 +7785,7 @@ mod program {
             let files =
                 tairix_util::defer::JobQueue::with_capacity(FILE_JOBS_MAX).unwrap_or_else(|_| {
                     let mut files = tairix_util::defer::JobQueue::new();
-                    drop(files.stop());
+                    files.stop();
                     files
                 });
             Self {
@@ -7872,9 +7872,9 @@ mod program {
         /// takes — answering whether the session is owed a wake.
         fn read(&self, read: ListingRead, scratch: &mut [u8]) -> bool {
             match read {
-                ListingRead::File(job) => {
+                ListingRead::File(job, room) => {
                     let answer = self.carry_out(job);
-                    self.work.lock().files.deliver(answer)
+                    self.work.lock().files.deliver(room, answer)
                 }
                 ListingRead::List(job) => {
                     let (client, target) = (job.client(), job.target().to_vec());
@@ -7992,7 +7992,9 @@ mod program {
                     drop(work);
                     return Some(self.carry_out(job));
                 }
-                work.files.submit(job).err()
+                work.files
+                    .submit(job, tairix_util::defer::Admit::Bound)
+                    .err()
             };
             if let Some(job) = refused {
                 return Some(job.refused(Errno::LimitExceeded));
@@ -8252,7 +8254,7 @@ mod program {
                 work.desk.stop();
                 work.watches.stop();
                 work.probes.stop();
-                drop(work.files.stop());
+                work.files.stop();
                 work.readers.stop();
                 work.alone = false;
             }
@@ -8267,7 +8269,7 @@ mod program {
             let mut work = self.work.lock();
             work.desk.stop();
             work.probes.stop();
-            drop(work.files.stop());
+            work.files.stop();
             work.alone = true;
             work.scratch = tairix_util::fallible::filled(WATCH_BUFFER_LEN, 0).unwrap_or_default();
         }

@@ -170,9 +170,10 @@ instead of spinning.
   oldest waiters on its key and passing over the others sharing the chain. The
   buckets are sized from the discovered CPU count (64 per CPU, each a lock and
   two words), so a chain stays short however many threads wait.
-* **The bucket table is fixed by its first use.** A waiter records the index of
-  the bucket it is linked in, so boot sizes the table before any thread exists
-  to wait and a sizing that arrives later is refused. The count is a contention
+* **The bucket table, and the hash key it indexes under, are fixed by its
+  first use.** A waiter records the index of the bucket it is linked in, so
+  boot publishes the key and sizes the table before any thread exists to wait,
+  and a sizing or a key that arrives later moves nothing. The count is a contention
   choice only — a build that never sized one still blocks and wakes exactly as
   specified, on a single bucket.
 * **No futex lock is ever held across a scheduler lock.** A wake unlinks a

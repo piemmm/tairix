@@ -535,7 +535,7 @@ impl Cpu {
         writeback: bool,
         bank: u8,
     ) -> Flow {
-        let target = Mode::from_bits(u32::from(bank)).filter(|target| !target.is_26bit());
+        let target = Mode::from_bits_32bit(u32::from(bank));
         let (Some(target), Some(spsr)) = (target, self.spsr()) else {
             self.refuse();
             return Flow::Next;

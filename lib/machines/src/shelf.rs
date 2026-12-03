@@ -12,8 +12,8 @@ use alloc::vec::Vec;
 
 use tairix_abi::time::Duration64;
 use tairix_controls::{
-    Button, ButtonAction, ScrollAction, ScrollBar, ScrollModel, ScrollOrientation, ScrollRange,
-    SelectionState, StatusBand, StatusTone, WindowPreview, WindowPreviewAction,
+    withheld, Button, ButtonAction, ScrollAction, ScrollBar, ScrollModel, ScrollOrientation,
+    ScrollRange, SelectionState, StatusBand, StatusTone, WindowPreview, WindowPreviewAction,
 };
 use tairix_geometry::{Point, Rect, Region, Scale};
 use tairix_icon::IconKind;
@@ -386,7 +386,7 @@ impl Shelf {
     }
 
     /// Paint the window: its ground, the commands, the cards, the scrollbar
-    /// and the band.
+    /// and the band, each withheld where the surface's clip does not meet it.
     pub fn render<'p>(
         &self,
         surface: &mut Surface,
@@ -408,6 +408,9 @@ impl Shelf {
         }
         if let Some(bar) = layout.bar {
             self.bar.render(surface, bar, scale, theme);
+        }
+        if withheld(surface, layout.status) {
+            return;
         }
         let band = StatusBand::new(theme, scale);
         let text = self.selected.and_then(|n| self.cards.get(n)).map_or(

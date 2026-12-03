@@ -22,7 +22,7 @@ Index only. Each defect's own section — or, for the entries that have no
 section, its Scope bullet below, and for those with neither, its row here —
 is authoritative if they ever disagree. The record spells closure as DONE,
 FIXED, and CLOSED interchangeably; this table normalises all three to
-**closed**, and a partial fix stays **open**. 527 open, 1545 closed, 2072 total.
+**closed**, and a partial fix stays **open**. 527 open, 1547 closed, 2074 total.
 
 ### Open (527)
 
@@ -556,7 +556,7 @@ FIXED, and CLOSED interchangeably; this table normalises all three to
 | D2072 | x86_64 measures the LAPIC timer and the TSC against the 8254 PIT alone, so a machine whose firmware gates the PIT's clock refuses to boot (`PitError::Stopped`) rather than calibrating from another source, and one without an 8254 refuses too (`PitError::Absent`); its APs' start-up gaps are timed by the PIT as well (`StartCpuError::UntimedStart`) | **medium**; needs a second source: `CPUID` leaf 15H's crystal ratio and leaf 16H where enumerated, else the ACPI PM timer or HPET; `kernel/arch/x86_64/src/apic_timer.rs`, `smp.rs` |
 | D2088 | x86_64's calibration rates a single PIT window, so a system-management interrupt across the window's end, holding the CPU while the PIT, the LAPIC timer and the TSC count on, inflates every rate by the time it kept the end unseen: up to 1 % for a 100 µs SMI | **low**; read the TSC between output reads, refuse a window whose largest gap dwarfs its smallest, and keep the lowest of three undisturbed windows, as Linux's `pit_hpet_ptimer_calibrate_cpu` does; `kernel/arch/x86_64/src/apic_timer.rs` |
 
-### Closed (1545)
+### Closed (1547)
 
 | ID | Subject |
 |---|---|
@@ -2105,6 +2105,8 @@ FIXED, and CLOSED interchangeably; this table normalises all three to
 | D2085 | x86_64's boot record gave every refused calibration the one cause `timer_calibration_failed`, so a log could not say which check refused — closed: `CalibrationError::as_str` names each (`every_calibration_refusal_has_its_own_cause`) |
 | D2086 | x86_64's AP start-up timed the gaps between its start-up IPIs with a second copy of the PIT programming and an unbounded spin on its output, so a PIT that never counts hung SMP bring-up, and a gap longer than one window was cut short without a word — closed: the gaps are the shared bounded `pit_delay`, which chains windows; a gap it cannot time before the first SIPI refuses the start (`StartCpuError::UntimedStart`), one after it leaves out only the second SIPI (`a_pit_delay_lasts_at_least_its_span`, `a_pit_delay_fails_closed_where_the_pit_cannot_time_it`, `an_untimed_gap_before_the_first_sipi_sends_no_start_up`, `an_untimed_gap_after_the_first_sipi_leaves_out_only_the_second`, `an_untimed_start_is_a_rejected_start_that_keeps_the_cpu`) |
 | D2087 | `cargo xtask` built with the caller's incremental setting, so a local gate compiled guests incrementally where CI's `CARGO_INCREMENTAL=0` did not: other codegen units, other inlining, and D2082 passed every local run while it failed every CI one — closed: xtask's one cargo command compiles without incremental state (`every_cargo_the_pipeline_runs_compiles_as_ci_does`) |
+| D2089 | the futex table read the published hash key afresh at every resolution, so a key published between a wait and its wake sent the wake to another bucket and left the waiter parked; a boot publishes before userland and never met it, but the module's tests, whose own tables still took the live key, did when a sibling test published between two wakes (`wake_releases_the_oldest_waiters_first_and_bounds_the_count` woke none of the one waiter left) — closed: a table carries the key it indexes under, the live one's fixed with its buckets at the first resolution and each test's its own (`a_key_published_after_a_wait_strands_no_waiter`) |
+| D2090 | the emulators opened and closed their sound streams with synchronous calls to the audio service on the worker that also keeps their state — TAIRiX Bridge's and OpenMicro's file workers, PCEmulator's store worker — so a service that stopped answering held that worker, disc write-backs and kept states waiting behind the call — closed: each opens and closes its streams on an audio worker of its own (`tairix_audio::live::AudioWorker`), the queue giving each close a room of its own past a full bound; PCEmulator, whose machine is built at its stream's rate, asks for the stream before opening a machine's disks and worker and starts it silently after a five-second grace, a later answer let go |
 
 ## Scope
 

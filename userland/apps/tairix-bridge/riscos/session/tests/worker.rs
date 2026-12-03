@@ -25,7 +25,7 @@ use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{Config, Host};
 use tairix_riscos_kernel::probe::session::{Breakpoint, Go, Look, Reason, Request};
 use tairix_riscos_kernel::relay::Side;
-use tairix_riscos_session::front::Front;
+use tairix_riscos_session::front::{Asked, Front};
 use tairix_riscos_session::protocol::{
     Begin, Command, Context, Ending, Event, Said, Screen, Speaker, SOUND_FRAME, WAITING_MOST,
 };
@@ -260,7 +260,7 @@ impl Driver {
                 self.queue(&command);
             }
             Act::Send(Command::Debug(request)) => {
-                if self.model.debug(request) {
+                if self.model.debug(request) == Asked::Sent {
                     self.queue(&Command::Debug(request));
                 }
             }

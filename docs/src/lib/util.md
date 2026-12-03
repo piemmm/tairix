@@ -168,15 +168,21 @@ hidden character it needs is `lib/visible`'s (`docs/src/lib/visible.md`).
   left waiting for an answer that will never come. `JobQueue<Req, Ans>` is
   its sibling for work where every request is its own — opening each document
   the user asked for — so latest-wins would drop one: requests are answered in
-  the order asked, each once, and everything not yet collected counts against
-  a capacity reserved when the queue is made, so a burst is refused rather
-  than grown and no later step allocates. An owner whose bound follows what
-  it serves grows and shrinks the capacity (`grow`, `shrink`), withdraws
-  requests it no longer awaits (`retain_waiting`), lands the answer of a
-  job it carried out itself (`carry_out`), and counts the answers a pass is to
-  collect (`landed_for_collection`). A worker serving one share of the work
-  takes the oldest request it admits (`next_job_where`), leaving the others
-  for theirs. A delivery owes the loop a wake when it is
+  the order asked, each once, and everything not yet collected holds a room
+  (`Room`): one of a bound reserved when the queue is made, so a burst is
+  refused rather than grown, or one of its own past it for a job its owner is
+  not to turn away (`Admit::BoundElseOwn` once the bound is full,
+  `Admit::Own` whatever it holds). A room of a job's own is that job's alone
+  until it is collected, withdrawn or let go at a stop — the worker takes the
+  room with the request and delivers it with the answer, and it cannot be
+  copied, so none is given back twice — so it never stands in for a room of
+  the bound and the bound is never widened. An owner whose bound follows what it serves
+  grows and shrinks it (`grow`, `shrink`); it withdraws requests it no longer
+  awaits (`retain_waiting`), lands the answer of a job it carried out itself
+  (`carry_out`), and counts the answers a pass is to collect
+  (`landed_for_collection`). A worker serving one share of the work takes the
+  oldest request it admits (`next_job_where`), leaving the others for
+  theirs. A delivery owes the loop a wake when it is
   the first since the loop last counted or collected, so one landing once a
   pass has counted — before or while it collects — is never left without one.
   The desk is only the

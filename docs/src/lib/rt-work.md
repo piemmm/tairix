@@ -32,8 +32,15 @@ The desk is the worker's last type parameter, one of a sealed pair (`Desk`):
 - **Each in turn** (`JobQueue`, `Worker::queued`). Every job is answered, in
   the order asked, within a bound the owner grows and shrinks with what it
   serves (`grow`, `shrink`) — for work where every request is its own, such as
-  the saves of a file. `submit` hands a job back when the bound is full,
-  `retain_waiting` withdraws what the owner no longer awaits. `collect_landed`
+  the saves of a file. `submit` hands a job back when the bound is full;
+  `submit_as` gives a job the bound is not to turn away a room of its own
+  past it (`Admit::BoundElseOwn` once the bound is full, `Admit::Own`
+  whatever it holds), handing it back only where there is no memory to. That
+  room is the job's alone until its answer is collected or it is withdrawn —
+  the worker hands it back with the answer (`Desk::Ticket`) — so it never
+  stands in for a room of the bound another job is about to take, and a burst
+  never widens the bound; `retain_waiting` withdraws what the owner no longer
+  awaits. `collect_landed`
   adopts exactly the answers that had landed when it began
   (`JobQueue::landed_for_collection`), so a loop's pass is bounded: what lands
   while it adopts waits for the next wake rather than holding the loop from the

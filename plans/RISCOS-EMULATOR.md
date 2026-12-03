@@ -1625,10 +1625,13 @@ is fuzzed.
   rates and durations, over noise of our own.
 - **Output.** Mixed in the worker and carried in the session's sound events to
   the front end, which plays each session through a `tairix_audio::live::Playback`
-  of its own and tells the worker how the speaker stands. The frames the
-  speaker still wants set the sound device's deadline on the worker's clock,
-  so the stream paces the guest's sound handlers (`plans/BEEB.md` decision 8);
-  a session with no speaker fills its buffers by the guest's clock.
+  of its own and tells the worker how the speaker stands, the frames taken
+  counted for the run whatever speaker had them (`tairix_riscos_app::pacing`,
+  which also leaves a silent, drained speaker's notices unwatched). The
+  frames the speaker still wants set the sound device's deadline on the
+  worker's clock, so the stream paces the guest's sound handlers
+  (`plans/BEEB.md` decision 8); a session with no speaker fills its buffers
+  by the guest's clock.
 - **Known differences** are the sound section's in
   `docs/src/desktop/tairix-bridge.md`.
 
@@ -2297,15 +2300,21 @@ session from outside it as an in-circuit emulator would.
     a Thumb-2 halfword read as Debugger 2.08 reads it, as half of an ARMv4T
     `BL`. Both answer R1 the text in the module's buffer and R2 its length.
   - The session's debugger lists what the stopped context's processor
-    executes, in the same spelling (`a32::processor_listing`,
-    `t32::processor_line`): a word is undefined exactly where the profile's
-    own decode (`a32::executed`, `t32::executed`) finds no instruction, and
-    any other is spelt whatever its should-be bits hold, warned where the
-    architecture leaves it unpredictable, with no remark of what it needs.
-    Thumb lines follow the IT state, Thumb-2's 32-bit encodings included,
-    which Debugger 2.08 never shows. What depends on state, not encoding
-    (an FPA context not started, CP15 privilege), is not reflected. The
-    Debugger module decodes as Debugger 2.08 does (`listing::LISTED`).
+    executes, ARM in the same spelling and Thumb in unified syntax
+    (`a32::processor_listing`, `t32::processor_line`): a word is undefined
+    exactly where the profile's own decode (`a32::executed`,
+    `t32::executed`) finds no instruction — a CP15 register its coprocessor
+    lacks among them (`Cp15::has`) — and any other is spelt whatever its
+    should-be bits hold, warned exactly where the profile's architecture
+    leaves it unpredictable, with no remark of what it needs. Thumb lines
+    follow the IT state, Thumb-2's 32-bit encodings included, which
+    Debugger 2.08 never shows, the stopped context's own at its PC. What
+    depends on state, not encoding (an FPA context not started, VFP closed,
+    CP15 privilege, what the mode, data or address leaves unpredictable), is
+    not reflected. `fuzz_arm` runs each word alone on the interpreter, on the
+    profiles executing the unpredictable, to hold the decode to it, and every
+    `SRS`, whose bank alone decides it, on the 32-bit profile. The Debugger
+    module decodes as Debugger 2.08 does (`listing::LISTED`).
   - **The corpus.** `kernel/tests/riscos5/disassembly.txt` holds every word
     BASIC's assembler corpus laid down, six of every A32 row's words, eight
     Thumb halfwords of each top byte and the address space's edges; the

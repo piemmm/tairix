@@ -16,39 +16,62 @@ use tairix_geometry::{Point, Rect, Region, Scale};
 use tairix_input::InputEvent;
 use tairix_raster::Surface;
 use tairix_theme::Theme;
-use tairix_window::app::{self, Fitted, WindowPane};
+use tairix_window::app::{self, refused_create, Fitted, WindowPane};
 use tairix_window::{
     key_input_event, pointer_input_events, pointer_point, scroll_input_events, Desktop, Owed,
-    Repaint, WindowClient, WindowSizing,
+    Refused, Repaint, WindowClient, WindowSizing,
 };
 
 use crate::assistant::{Answer, Assistant};
 use crate::debugger::adding::{Adding, Asked, Kind, TITLE as ADDING};
-use crate::debugger::{Ask, Debugger, Machine, Reply, Shape, TITLE};
+use crate::debugger::{Ask, Debugger, Machine, Reply, Shape};
 use crate::menu::{bar_rows, BAR_CLICK, LIBRARY_ROW};
 use crate::shelf::{Entry, LibraryLook, Pictures, Request, Shelf};
 
 /// The window channel the library's windows are served over.
 pub type Client = WindowClient<app::RtWindowTransport>;
 
-/// Paint `damage` of a window through `render`, each rectangle under its own
-/// clip and handed to it, so it paints only what meets that rectangle, and
-/// owe it.
+/// Paint `damage` of a window through `render`, once under each of its
+/// rects, and owe it: for a renderer whose parts withhold themselves where
+/// they meet no rect, so what was damaged is painted and nothing else.
 pub fn repaint(
     pane: &WindowPane,
     surface: &mut Surface,
     owed: &mut Owed,
     damage: &Region,
-    mut render: impl FnMut(&mut Surface, Rect),
+    mut render: impl FnMut(&mut Surface),
 ) {
-    for &rect in damage.rects() {
-        if let (Ok(x), Ok(y)) = (u32::try_from(rect.left()), u32::try_from(rect.top())) {
-            surface.with_clip(x, y, rect.width, rect.height, |surface| {
-                render(surface, rect);
-            });
+    for rect in damage.rects() {
+        if let Some((x, y, width, height)) = clip_of(surface, rect) {
+            surface.with_clip(x, y, width, height, &mut render);
         }
     }
     owed.owe(pane.mode(), Repaint::Reported, damage);
+}
+
+/// Paint `damage` of a window through `render` once, under its bounds, and
+/// owe it: for a renderer that lays its ground and composes all it holds
+/// under any clip, which painted under each rect would be laid out once a
+/// rect. What it paints beside the damage is what was there.
+pub fn repaint_once(
+    pane: &WindowPane,
+    surface: &mut Surface,
+    owed: &mut Owed,
+    damage: &Region,
+    render: impl FnOnce(&mut Surface),
+) {
+    if let Some((x, y, width, height)) = clip_of(surface, &damage.bounds()) {
+        surface.with_clip(x, y, width, height, render);
+    }
+    owed.owe(pane.mode(), Repaint::Reported, damage);
+}
+
+/// The part of `rect` on `surface`, as the clip it is painted under: none
+/// where it has none.
+fn clip_of(surface: &Surface, rect: &Rect) -> Option<(u32, u32, u32, u32)> {
+    let on = rect.intersection(&Rect::new(0, 0, surface.width(), surface.height()));
+    let (x, y) = on.surface_origin()?;
+    Some((x, y, on.width, on.height))
 }
 
 /// The whole of a window, as damage.
@@ -180,12 +203,14 @@ pub enum LibraryEvent {
     Request(Request),
 }
 
-/// The library window: its pane, the view it shows and what it owes.
+/// The library window: its pane, the view it shows, what changed since it was
+/// last painted, and what it owes. It is painted once a turn as it presents.
 pub struct LibraryWindow {
     pane: WindowPane,
     surface: Surface,
     owed: Owed,
     shelf: Shelf,
+    damage: Region,
 }
 
 impl LibraryWindow {
@@ -215,11 +240,13 @@ impl LibraryWindow {
             .map_err(|err| format!("the desktop would not open the library ({err})"))?;
         let mut shelf = Shelf::new();
         shelf.set_size((mode.width_px, mode.height_px), (desktop.scale(), theme));
+        let damage = whole(&pane);
         Ok(Self {
             pane,
             surface,
             owed: Owed::new(),
             shelf,
+            damage,
         })
     }
 
@@ -229,38 +256,22 @@ impl LibraryWindow {
         self.pane.id()
     }
 
-    /// Show `entries`, repainting what that changed.
-    pub fn show(
-        &mut self,
-        entries: impl IntoIterator<Item = Entry>,
-        looks: (Scale, &Theme),
-        pictures: &Pictures,
-    ) {
-        let mut damage = Region::new();
-        self.shelf.show(entries, looks, &mut damage);
-        self.paint(&damage, looks, pictures);
+    /// Show `entries`, owing what that changed.
+    pub fn show(&mut self, entries: impl IntoIterator<Item = Entry>, looks: (Scale, &Theme)) {
+        self.shelf.show(entries, looks, &mut self.damage);
     }
 
-    /// Repaint the whole window: its size or its look changed.
-    pub fn paint_whole(&mut self, looks: (Scale, &Theme), pictures: &Pictures) {
-        let damage = whole(&self.pane);
-        self.paint(&damage, looks, pictures);
+    /// Machine `id`'s picture was drawn anew: its card owed.
+    pub fn picture_drawn(&mut self, id: u32) {
+        self.damage.extend(self.shelf.card_bounds(id));
     }
 
-    /// Machine `id`'s picture was drawn anew: repaint its card.
-    pub fn picture_drawn(&mut self, id: u32, looks: (Scale, &Theme), pictures: &Pictures) {
-        if let Some(card) = self.shelf.card_bounds(id) {
-            let mut damage = Region::new();
-            damage.add(card);
-            self.paint(&damage, looks, pictures);
-        }
-    }
-
-    /// The desktop's look or scale moved: lay the window out again.
-    pub fn relook(&mut self, looks: (Scale, &Theme), pictures: &Pictures) {
+    /// The desktop's look or scale moved: the window laid out again, owed
+    /// whole.
+    pub fn relook(&mut self, looks: (Scale, &Theme)) {
         let mode = *self.pane.mode();
         self.shelf.set_size((mode.width_px, mode.height_px), looks);
-        self.paint_whole(looks, pictures);
+        self.damage = whole(&self.pane);
     }
 
     /// Take a delivered `event`, the desktop's double-click `interval`
@@ -270,7 +281,6 @@ impl LibraryWindow {
         client: &mut Client,
         event: &WindowEvent,
         (looks, interval): ((Scale, &Theme), tairix_abi::time::Duration64),
-        pictures: &Pictures,
     ) -> LibraryEvent {
         match *event {
             WindowEvent::CloseRequested { .. } => return LibraryEvent::Closed,
@@ -301,13 +311,12 @@ impl LibraryWindow {
             } => {
                 let mode = app::mode_for(width_px, height_px);
                 if self.pane.resize_with(client, &mode, &mut self.surface) == Fitted::Adopted {
-                    self.relook(looks, pictures);
+                    self.relook(looks);
                 }
                 return LibraryEvent::Nothing;
             }
             WindowEvent::ContentReleased { .. } => {
                 self.pane.release_frames();
-                self.owed.owe_whole();
                 return LibraryEvent::Nothing;
             }
             WindowEvent::RedrawRequested { .. } => {
@@ -317,15 +326,11 @@ impl LibraryWindow {
             _ => {}
         }
         let at_ns = event_time(event);
-        let mut damage = Region::new();
         let mut asked = None;
-        let view = &mut self.shelf;
+        let (view, damage) = (&mut self.shelf, &mut self.damage);
         inputs(event, |input| {
-            asked = asked.or(view.on_input(input, (at_ns, interval), looks, &mut damage));
+            asked = asked.or(view.on_input(input, (at_ns, interval), looks, damage));
         });
-        if !damage.is_empty() {
-            self.paint(&damage, looks, pictures);
-        }
         asked.map_or(LibraryEvent::Nothing, LibraryEvent::Request)
     }
 
@@ -335,12 +340,8 @@ impl LibraryWindow {
     }
 
     /// Step the held scrollbar press, once it is due.
-    pub fn step(&mut self, now_ns: u64, looks: (Scale, &Theme), pictures: &Pictures) {
-        let mut damage = Region::new();
-        self.shelf.step(now_ns, looks, &mut damage);
-        if !damage.is_empty() {
-            self.paint(&damage, looks, pictures);
-        }
+    pub fn step(&mut self, now_ns: u64, looks: (Scale, &Theme)) {
+        self.shelf.step(now_ns, looks, &mut self.damage);
     }
 
     /// Open `rows` as a menu at `at` in the window: the menu's id.
@@ -353,12 +354,32 @@ impl LibraryWindow {
         client.open_menu(self.pane.id(), anchor, rows)
     }
 
-    /// Present what the window owes.
+    /// Paint what changed, once, its cards' pictures from `pictures`, and
+    /// present what the window owes.
     ///
     /// # Errors
     ///
     /// The desktop's refusal of the present.
-    pub fn present(&mut self, client: &mut Client) -> Result<(), Errno> {
+    pub fn present(
+        &mut self,
+        client: &mut Client,
+        looks: (Scale, &Theme),
+        pictures: &Pictures,
+    ) -> Result<(), Errno> {
+        if client.is_hidden(self.pane.id()) {
+            return Ok(());
+        }
+        let view = &self.shelf;
+        repaint(
+            &self.pane,
+            &mut self.surface,
+            &mut self.owed,
+            &self.damage,
+            |surface| {
+                view.render(surface, looks, |id| pictures.get(id));
+            },
+        );
+        self.damage.clear();
         present(&mut self.pane, &self.surface, &mut self.owed, client)
     }
 
@@ -374,19 +395,6 @@ impl LibraryWindow {
     /// Close the window.
     pub fn close(self, client: &mut Client) {
         let _ = self.pane.close(client);
-    }
-
-    fn paint(&mut self, damage: &Region, looks: (Scale, &Theme), pictures: &Pictures) {
-        let view = &self.shelf;
-        repaint(
-            &self.pane,
-            &mut self.surface,
-            &mut self.owed,
-            damage,
-            |surface, _| {
-                view.render(surface, looks, |id| pictures.get(id));
-            },
-        );
     }
 }
 
@@ -550,10 +558,7 @@ impl<S: Sheet> SheetWindow<S> {
         let mut damage = Region::new();
         match *event {
             WindowEvent::CloseRequested { .. } => return SheetEvent::Closed,
-            WindowEvent::ContentReleased { .. } => {
-                self.pane.release_frames();
-                self.owed.owe_whole();
-            }
+            WindowEvent::ContentReleased { .. } => self.pane.release_frames(),
             WindowEvent::RedrawRequested { .. } => self.owed.owe_whole(),
             // A size deferred behind an earlier resize is asked again.
             WindowEvent::Resized { .. } => {
@@ -594,18 +599,20 @@ impl<S: Sheet> SheetWindow<S> {
     ///
     /// The desktop's refusal of the present.
     pub fn present(&mut self, client: &mut Client, looks: (Scale, &Theme)) -> Result<(), Errno> {
-        let damage = core::mem::take(&mut self.damage);
-        if let Some(clip) = damage.rects().iter().copied().reduce(|a, b| a.union(&b)) {
-            let (scale, theme) = looks;
-            let sheet = &self.sheet;
-            if let (Ok(x), Ok(y)) = (u32::try_from(clip.left()), u32::try_from(clip.top())) {
-                self.surface
-                    .with_clip(x, y, clip.width, clip.height, |surface| {
-                        sheet.render(surface, scale, theme);
-                    });
-            }
-            self.owed.owe(self.pane.mode(), Repaint::Reported, &damage);
+        if client.is_hidden(self.pane.id()) {
+            return Ok(());
         }
+        let ((scale, theme), sheet) = (looks, &self.sheet);
+        repaint_once(
+            &self.pane,
+            &mut self.surface,
+            &mut self.owed,
+            &self.damage,
+            |surface| {
+                sheet.render(surface, scale, theme);
+            },
+        );
+        self.damage.clear();
         present(&mut self.pane, &self.surface, &mut self.owed, client)
     }
 
@@ -637,6 +644,17 @@ impl<S: Sheet> SheetWindow<S> {
     pub fn close(self, client: &mut Client) {
         let _ = self.pane.close(client);
     }
+}
+
+/// What a desktop's refusal was to a debugger window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Its own create's: it never existed, for its owner to let go.
+    Window,
+    /// Its dialog's create's: the dialog let go, and why said.
+    Dialog,
+    /// Of neither.
+    Other,
 }
 
 /// What a delivered event asks of a debugger window's owner.
@@ -689,7 +707,7 @@ impl<M: Machine, const LOWER: usize> DebugWindow<M, LOWER> {
             max_width_px: 0,
             max_height_px: 0,
         };
-        let title = format!("{name} \u{2014} {TITLE}");
+        let title = crate::title::debugger_title(name);
         let pane = WindowPane::open(client, endpoint, &mode, &title, sizing)
             .map_err(|err| format!("{err}"))?;
         let damage = whole(&pane);
@@ -719,12 +737,6 @@ impl<M: Machine, const LOWER: usize> DebugWindow<M, LOWER> {
                 .adding
                 .as_ref()
                 .is_some_and(|adding| adding.id() == window)
-    }
-
-    /// The debugger shown.
-    #[must_use]
-    pub const fn debugger(&self) -> &Debugger<M, LOWER> {
-        &self.debugger
     }
 
     /// The machine stopped, `reason` why: the look it asks.
@@ -777,7 +789,6 @@ impl<M: Machine, const LOWER: usize> DebugWindow<M, LOWER> {
             }
             WindowEvent::ContentReleased { .. } => {
                 self.pane.release_frames();
-                self.damage = whole(&self.pane);
                 None
             }
             WindowEvent::RedrawRequested { .. } => {
@@ -866,40 +877,84 @@ impl<M: Machine, const LOWER: usize> DebugWindow<M, LOWER> {
         }
     }
 
-    /// Paint what changed, each part of the window once, and present what
-    /// the window and its dialog owe.
+    /// The breakpoint dialog lost, `why` said in the status line: the
+    /// debugger stays.
+    fn lose_adding(&mut self, client: &mut Client, why: &dyn core::fmt::Display) {
+        self.close_adding(client);
+        let said = format!("The breakpoint dialog was lost: {why}");
+        self.debugger.notify(said, &mut self.damage);
+    }
+
+    /// What the desktop's refusal `refused` was to the window. A dialog
+    /// that never existed is let go here, and why said.
+    pub fn desktop_refused(&mut self, refused: &Refused) -> Refusal {
+        if refused_create(refused, self.pane.id()) {
+            return Refusal::Window;
+        }
+        if !self
+            .adding
+            .as_ref()
+            .is_some_and(|adding| refused_create(refused, adding.id()))
+        {
+            return Refusal::Other;
+        }
+        self.adding = None;
+        let said = format!(
+            "The breakpoint dialog could not open: the desktop refused it ({})",
+            refused.errno
+        );
+        self.debugger.notify(said, &mut self.damage);
+        Refusal::Dialog
+    }
+
+    /// Present what the dialog owes, then paint what changed, each part of
+    /// the window once, and present what the window owes. A dialog whose
+    /// present fails is lost, and why said; the debugger's own failure is
+    /// its owner's to answer.
     ///
     /// # Errors
     ///
-    /// The desktop's refusal of either present.
+    /// The desktop's refusal of the window's present.
     pub fn present(&mut self, client: &mut Client, looks: (Scale, &Theme)) -> Result<(), Errno> {
-        let mut damage = core::mem::take(&mut self.damage);
-        if !damage.is_empty() {
-            self.debugger.paint(&mut self.surface, &mut damage, looks);
-            self.owed.owe(self.pane.mode(), Repaint::Reported, &damage);
-        }
-        let presented = present(&mut self.pane, &self.surface, &mut self.owed, client);
         let dialog = self
             .adding
             .as_mut()
             .map_or(Ok(()), |adding| adding.present(client, looks));
-        presented.and(dialog)
+        if let Err(err) = dialog {
+            self.lose_adding(client, &err);
+        }
+        if client.is_hidden(self.pane.id()) {
+            return Ok(());
+        }
+        if !self.damage.is_empty() {
+            self.debugger
+                .paint(&mut self.surface, &mut self.damage, looks);
+            self.owed
+                .owe(self.pane.mode(), Repaint::Reported, &self.damage);
+            self.damage.clear();
+        }
+        present(&mut self.pane, &self.surface, &mut self.owed, client)
     }
 
     /// Present what window `window`, the debugger's or its dialog's, drew
-    /// while both its frames were the desktop's.
+    /// while both its frames were the desktop's; a dialog whose present fails
+    /// is lost, and why said, to be painted at the next present.
     ///
     /// # Errors
     ///
-    /// The desktop's refusal of the present.
+    /// The desktop's refusal of the window's present.
     pub fn frame_returned(&mut self, client: &mut Client, window: u64) -> Result<(), Errno> {
         if window == self.pane.id() {
             return self.pane.present_deferred(client, &self.surface);
         }
-        match self.adding.as_mut() {
-            Some(adding) if adding.id() == window => adding.present_deferred(client),
-            _ => Ok(()),
+        let failed = match self.adding.as_mut() {
+            Some(adding) if adding.id() == window => adding.present_deferred(client).err(),
+            _ => None,
+        };
+        if let Some(err) = failed {
+            self.lose_adding(client, &err);
         }
+        Ok(())
     }
 
     /// The desktop's look or scale moved: the window and its dialog owed

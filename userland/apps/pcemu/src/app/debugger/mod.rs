@@ -14,7 +14,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_geometry::Rect;
-use tairix_machines::debugger::{self, Extent, Machine, Pane, Shape};
+use tairix_machines::debugger::{Extent, Machine, Pane, Read, Shape};
 use tairix_raster::Surface;
 
 use super::address;
@@ -23,17 +23,16 @@ use crate::debug::probe::{Breakpoint, Reason, MOST_BREAKPOINTS};
 use crate::debug::Registers;
 use crate::link::debug::{Look, Seen, MOST_AFTER, MOST_BEFORE, MOST_MEMORY, MOST_STACK};
 
-/// A machine's debugger.
-pub type Debugger = debugger::Debugger<Pc, 2>;
-
-/// The lower panes: the stack, then the breakpoint list.
+/// The lower panes: the stack, then the breakpoint list, which is last.
 const STACK: usize = 0;
 const BREAKPOINTS: usize = 1;
+/// How many lower panes there are.
+pub const LOWER: usize = BREAKPOINTS + 1;
 
 /// How the debugger window of a machine with an 8087 where `fitted` is laid
 /// out.
 #[must_use]
-pub const fn shape(fitted: bool) -> Shape<2> {
+pub const fn shape(fitted: bool) -> Shape<LOWER> {
     Shape {
         register_lines: if fitted { 15 } else { 5 },
         stack: STACK,
@@ -66,25 +65,16 @@ pub struct Pc {
     stack: Vec<u8>,
 }
 
-impl Pc {
-    fn paint_stack(&self, surface: &mut Surface, pane: &Pane, rect: Rect) {
-        pane.plate(surface, rect, "Stack");
-        let (segment, sp) = self.stack_at;
-        for (n, pair) in (0..pane.rows(rect)).zip(self.stack.as_chunks::<2>().0) {
-            let word = u16::from_le_bytes(*pair);
-            let offset = sp.wrapping_add(u16::try_from(n * 2).unwrap_or(0));
-            let text = shown::stack_row(segment, offset, word);
-            pane.write(surface, pane.row(rect, n), 0, &text);
-        }
-    }
-}
-
-/// The physical address `addr` as the window writes it: in the segment a
+/// The physical address `addr` as the window writes it: in the segment the
 /// watch of `entries` over it was named in, where one was, else as a
 /// physical address.
 fn place(entries: &[Entry], addr: u32) -> String {
     entries
         .iter()
+        .filter(|entry| {
+            matches!(entry.breakpoint, Breakpoint::Memory { first, len, .. }
+                if addr.wrapping_sub(first) < len)
+        })
         .find_map(|entry| {
             let (segment, _) = entry.at.split_once(':')?;
             let segment = u16::from_str_radix(segment, 16).ok()?;
@@ -141,7 +131,7 @@ impl Machine for Pc {
         registers: Option<&Registers>,
         listing: &mut Vec<Shown>,
         bytes: &mut Vec<u8>,
-    ) -> usize {
+    ) -> Read {
         listing.clear();
         listing.extend(seen.listing.lines().map(|line| Shown {
             ip: line.ip,
@@ -155,7 +145,10 @@ impl Machine for Pc {
         }
         self.stack.clear();
         self.stack.extend_from_slice(seen.stack);
-        usize::from(seen.listing.before)
+        Read {
+            leading: usize::from(seen.listing.before),
+            registers: false,
+        }
     }
 
     fn line_at(line: &Shown, (cs, _): (u16, u16)) -> (u16, u16) {
@@ -238,10 +231,15 @@ impl Machine for Pc {
         }
     }
 
-    fn paint_lower(&self, n: usize, surface: &mut Surface, pane: &Pane, rect: Rect) {
-        if n == STACK {
-            self.paint_stack(surface, pane, rect);
-        }
+    fn stack_row(&self, n: u32) -> Option<String> {
+        let pair = self
+            .stack
+            .as_chunks::<2>()
+            .0
+            .get(usize::try_from(n).ok()?)?;
+        let (segment, sp) = self.stack_at;
+        let offset = sp.wrapping_add(u16::try_from(n).ok()?.wrapping_mul(2));
+        Some(shown::stack_row(segment, offset, u16::from_le_bytes(*pair)))
     }
 }
 

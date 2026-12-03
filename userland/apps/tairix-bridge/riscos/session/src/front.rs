@@ -58,6 +58,18 @@ impl Why {
     }
 }
 
+/// What became of a request of the session's debugger.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Asked {
+    /// Sent to the probe.
+    Sent,
+    /// In hand already, so nothing sent: a break while one is out or the
+    /// session stands stopped.
+    InHand,
+    /// Not sent: the probe would refuse it, or the worker has no room for it.
+    Refused,
+}
+
 /// A context launched and not ended.
 #[derive(PartialEq, Eq, Debug)]
 struct Running {
@@ -120,10 +132,16 @@ impl Front {
         })
     }
 
-    /// Whether the session's debugger may send `request`, noted where it
-    /// may: what the probe would refuse is never sent.
-    pub fn debug(&mut self, request: Request) -> bool {
-        self.debugger.ask(request)
+    /// What becomes of `request` of the session's debugger, noted where it
+    /// is sent: what the probe would refuse never is.
+    pub fn debug(&mut self, request: Request) -> Asked {
+        if self.debugger.in_hand(request) {
+            Asked::InHand
+        } else if self.debugger.ask(request) {
+            Asked::Sent
+        } else {
+            Asked::Refused
+        }
     }
 
     /// Whether the session's debugger is attached: a report believed while

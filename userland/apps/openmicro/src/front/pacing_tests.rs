@@ -222,3 +222,17 @@ fn a_load_is_hurried_only_after_a_second_without_sound() {
     );
     assert!(quiet.settled(2 * CLOCK, ACORN), "a second of quiet");
 }
+
+#[test]
+fn its_sound_paces_it_only_unpaused_at_its_own_speed_and_unhurried() {
+    let mut pacer = Pacer::new(ACORN);
+    assert!(pacer.sound_paced(false));
+    assert!(!pacer.sound_paced(true), "a tape or disc loading fast");
+    for speed in [Speed::Double, Speed::Fastest] {
+        pacer.set_speed(speed);
+        assert!(!pacer.sound_paced(false), "{speed:?} is silent");
+    }
+    pacer.set_speed(Speed::Normal);
+    pacer.set_paused(true);
+    assert!(!pacer.sound_paced(false), "paused");
+}

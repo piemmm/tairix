@@ -5,8 +5,8 @@
 use crate::cond::Condition;
 use crate::encoding::check;
 use crate::instruction::{
-    BlockOp, CoIndex, DualOp, ExchangeOp, Index, Instruction, LongOp, MultiplyOp, Offset, Op,
-    Operand, TransferOp,
+    BlockOp, CoIndex, DualOp, ExchangeOp, HintOp, Index, Instruction, LongOp, MultiplyOp, Offset,
+    Op, Operand, TransferOp,
 };
 use crate::isa::{Feature, Isa};
 use crate::reg::Reg;
@@ -59,6 +59,10 @@ pub(super) fn unpredictable(instruction: &Instruction, isa: Isa) -> bool {
         Op::Arithmetic { op, rd, rn, rm } => {
             rd == PC || rn == PC || rm == PC || (op.checksum() && instruction.cond != Condition::Al)
         }
+        // A speculation barrier is never conditional.
+        Op::Hint {
+            op: HintOp::Csdb, ..
+        } => instruction.cond != Condition::Al,
         Op::Wide { .. }
         | Op::Status { .. }
         | Op::Parallel { .. }
@@ -69,6 +73,7 @@ pub(super) fn unpredictable(instruction: &Instruction, isa: Isa) -> bool {
         | Op::Bitfield { .. }
         | Op::StatusWrite { .. }
         | Op::ReturnFromException { .. }
+        | Op::SaveState { .. }
         | Op::CoprocessorRegister { .. }
         | Op::CoprocessorRegisters { .. } => check::shared(&instruction.op),
         // Only BX may name the PC, and only from ARMv7.
@@ -143,7 +148,6 @@ pub(super) fn unpredictable(instruction: &Instruction, isa: Isa) -> bool {
         | Op::ExceptionReturn
         | Op::SetEndian { .. }
         | Op::SetPan { .. }
-        | Op::SaveState { .. }
         | Op::Coprocessor { .. }
         | Op::FpaDyadic { .. }
         | Op::FpaMonadic { .. }

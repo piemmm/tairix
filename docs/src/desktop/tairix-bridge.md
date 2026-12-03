@@ -3060,15 +3060,22 @@ it takes the probe off and the session goes on from any stop.
   found by the earliest start that decodes on to the code address; up to 2048
   bytes of memory, 64 stack words, the stopped context's trace, and the FPA's
   and VFP's registers. The lines are what the stopped context's processor
-  executes, in Debugger 2.08's spelling: a word it has no instruction for —
-  one its profile lacks, an encoding no unit serves, an UNPREDICTABLE one on
-  the 32-bit profile — is undefined, and any other is spelt whatever its
-  should-be bits hold, `UDF` included, warned of where the architecture
-  leaves its effect unpredictable. A 26-bit context's condition `1111` is
-  never (`MOVNV`), no line says what its instruction needs, and Thumb lines
-  take the IT state the lines before them leave, the stopped context's own
-  from its PC. What the encoding does not decide — an FPA context not yet
-  started, a CP15 access from User mode — is not shown.
+  executes, ARM's in Debugger 2.08's spelling and Thumb's in unified
+  syntax: a word it has no instruction for — one its profile lacks, an
+  encoding no unit serves, a CP15 register the coprocessor lacks, an
+  UNPREDICTABLE one on the 32-bit profile — is undefined, and any other is
+  spelt whatever its should-be bits hold, `UDF` included, warned `!unpred`
+  exactly where the profile's architecture leaves the encoding's effect
+  unpredictable; Debugger 2.08's own warnings are its era's rules and stay its
+  reading's. An FPA form no syntax spells is listed as the coprocessor
+  operation its word is, and a word that is no coprocessor operation in FPA
+  syntax regardless. A 26-bit context's condition `1111` is never (`MOVNV`),
+  no line says what its instruction needs, and Thumb lines take the IT state
+  the lines before them leave, the line at the stopped context's PC its own.
+  What the encoding does not decide — an FPA context not yet started, VFP
+  closed, a CP15 access from User mode, what the mode, the data or the
+  instruction's address leaves unpredictable, such as a branch past either
+  end of the address space — is not shown.
 - **The protocol.** The requests travel as `Command::Debug`, a few bytes each
   in order with the credited input; the reports as `Event::Debug`, a look's
   lists encoded and every field bounded as it is decoded. The worker keeps at
@@ -3077,8 +3084,9 @@ it takes the probe off and the session goes on from any stop.
   which it keeps for a detach: closing the window always takes the probe
   off. The front
   end mirrors the probe's set so it never sends what the probe would refuse —
-  a break while one is out or the session stopped, a go while it runs —
-  believes a stop only while attached and running, an answer only to the
+  a go while it runs among them — and holds a break while one is out, or
+  the session stopped, already in hand, so it is neither sent nor refused;
+  it believes a stop only while attached and running, an answer only to the
   look out and no larger, every line printable, and drops what was said of a
   probe taken off until each detach sent is told, however many overlap.
 - **The window** is the machine library's debugger and window
@@ -3088,9 +3096,11 @@ it takes the probe off and the session goes on from any stop.
   core's, then the FPA's or VFP's status and registers — with what changed
   since the stop before marked, however many looks the stop is given, the
   stack, the breakpoints, scrolled with the wheel, and the trace. Turns of
-  the wheel made while a look is out add up; memory moves whenever, the
-  listing only while the session is stopped. *Add Breakpoint…* is the
-  library's dialog, over the kinds above, Enter in a field adding; addresses
+  the wheel made while a look is out add up. The wheel moves the listing and
+  memory only while the session is stopped; an address typed into memory's
+  field moves it whenever, into the listing's once stopped. *Add
+  Breakpoint…* is the library's dialog, over the kinds above, Enter in a
+  field adding; addresses
   are typed in hex, `&` allowed, or once the session has stopped as register
   names. What the window refuses, and what the front end would not send — a
   look it is too busy to take among them, which reads again from what is
@@ -3598,19 +3608,23 @@ font; the settings writer commits the settings.
   through its family's line box. A later desktop font and pressure band follow
   to every session.
 - **Sound.** Each running session has a speaker of its own: a 16-bit stereo
-  `audio-v1` stream the file worker opens and closes, so the window loop
-  never waits on the audio service, at whatever rate the service grants, its
-  notices watched on the window loop. The worker's sound is played into it as
+  `audio-v1` stream an audio worker of the program's own opens and closes, so
+  neither the window loop nor the file worker waits on the audio service, at
+  whatever rate the service grants, its notices watched on the window loop. The worker's sound is played into it as
   it comes, what its ring has no room for waiting in a backlog of half a
   second played first; each notice offers that backlog again and tells the
-  worker how the speaker stands. Until the worker's sound comes, and while it
-  is silent and the worker was last told the stream holds nothing, its
-  notices go unwatched, so an idle session wakes neither process. Every
-  stream a session lets go is closed on the file worker, and one the session
-  is gone before it opens is closed there too; *Quit* closes none, since the
-  service retires a program's streams as it ends. A session the service
-  gives no stream, or whose stream fails, plays silently and says so in its
-  window.
+  worker how the speaker stands. Until the worker's sound comes, while it is
+  silent and the worker was last told the stream holds nothing, and while the
+  session stands stopped in its debugger, its notices go unwatched, so an
+  idle session wakes neither process (`tairix_riscos_app::pacing`). The frames the worker is told were taken
+  are the run's, counted whatever speaker had them, as the worker counts
+  what it sent, so a speaker replaced mid-run is paced as its forerunner
+  was. Every stream a session lets go is closed on the audio worker, and one
+  the session is gone before it opens is closed there too; *Quit* closes
+  none, since the service retires a program's streams as it ends. A session the service gives no stream, whose stream fails, or whose
+  stream's notices the kernel will not watch — nothing else would tell the
+  worker it wants more — plays silently and says so in its window; a refusal
+  to rest them leaves it playing, said once.
 
 ## The reference harness
 

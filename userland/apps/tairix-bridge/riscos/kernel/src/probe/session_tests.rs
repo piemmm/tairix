@@ -776,6 +776,47 @@ fn a_thumb_listing_finds_its_lines_before_the_code_address() {
 }
 
 #[test]
+fn a_thumb_listing_reads_the_stopped_instruction_at_the_processor_s_own_it_state() {
+    use tairix_riscos_arm::psr;
+    let mut s = attached();
+    // MOVS R0,#5, #1, #2, #3: no IT before them, the processor stopped at
+    // the second, which an exception returned into as the first of an ITE EQ
+    // block.
+    s.poke(CODE, &[0x2001_2005, 0x2003_2002]);
+    s.enter(Bits::Bit32, CODE, [0; 13]);
+    let os = s.kernel.os();
+    let cpu = os.world.processor.cpu();
+    let cpsr = psr::with_itstate(cpu.cpsr() | psr::T, 0x0C);
+    cpu.set_cpsr(cpsr).expect("Thumb, in a block");
+    cpu.set_reg(tairix_riscos_arm::reg::Reg::PC, CODE + 2);
+    assert_eq!((cpu.pc(), psr::itstate(cpu.cpsr())), (CODE + 2, 0x0C));
+    let mut texts = |code: u32, lines: (u8, u8)| {
+        let mut asked = look(1, code);
+        asked.thumb = true;
+        asked.lines = lines;
+        s.kernel.os().debug(Request::Look(asked)).expect("answered");
+        let told = core::mem::take(&mut s.debugging.borrow_mut().told);
+        seen(&told[0])
+            .lines
+            .iter()
+            .map(|line| alloc::string::String::from_utf8_lossy(&line.text).into_owned())
+            .collect::<Vec<_>>()
+    };
+    let block = ["MOVEQ   R0,#1", "MOVNE   R0,#2"];
+    assert_eq!(texts(CODE + 2, (0, 2)), block, "read from the PC");
+    assert_eq!(
+        texts(CODE, (0, 4)),
+        ["MOVS    R0,#5", block[0], block[1], "MOVS    R0,#3"],
+        "read from before it"
+    );
+    assert_eq!(
+        texts(CODE + 4, (1, 2)),
+        [block[0], block[1], "MOVS    R0,#3"],
+        "the PC's line among those before"
+    );
+}
+
+#[test]
 fn a_look_lists_code_as_the_stopped_context_s_processor_reads_it() {
     let never = 0xF1A0_0000;
     let mut asked = look(3, CODE + 32);

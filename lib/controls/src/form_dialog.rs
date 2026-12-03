@@ -7,14 +7,17 @@
 //! closes; otherwise Escape dismisses the dialog, and Enter — in a text field,
 //! or one no field takes — activates the trailing, recommended action.
 
+use alloc::string::String;
+
 use tairix_geometry::{Point, Rect, Region, Scale};
 use tairix_input::{InputEvent, Key, NamedKey};
 use tairix_raster::Surface;
-use tairix_theme::Theme;
+use tairix_theme::{Contrast, Fonts, Metrics, Theme};
 
 use crate::column::{ColumnAction, ColumnPlace, FieldColumn};
 use crate::decision::{Dialog, DialogAction};
 use crate::form::{FieldAction, FieldControl, FieldRow};
+use crate::paint::Measured;
 use crate::text::{Keystroke, TextAction};
 
 /// What a [`FormDialog`] was asked.
@@ -36,7 +39,7 @@ enum Part {
 }
 
 /// A form dialog's state: the dialog's bands, the column in its content band,
-/// and the press under way.
+/// the press under way, and its extent as last measured.
 #[derive(Debug)]
 pub struct FormDialog {
     dialog: Dialog,
@@ -45,6 +48,13 @@ pub struct FormDialog {
     width: u32,
     armed: Option<Part>,
     pointer: Point,
+    /// Its height, measured again only once what it holds, or the scale,
+    /// metrics, faces and rim weight it is laid out in, change: every event
+    /// and paint lays it out.
+    height: Measured<(Scale, Metrics, Fonts, Contrast)>,
+    /// The measurements made, which the cache exists to keep few.
+    #[cfg(test)]
+    measures: core::cell::Cell<u32>,
 }
 
 impl FormDialog {
@@ -58,6 +68,9 @@ impl FormDialog {
             width,
             armed: None,
             pointer: Point::ORIGIN,
+            height: Measured::default(),
+            #[cfg(test)]
+            measures: core::cell::Cell::new(0),
         }
     }
 
@@ -67,9 +80,14 @@ impl FormDialog {
         &self.dialog
     }
 
-    /// The dialog's bands, to change.
-    pub fn dialog_mut(&mut self) -> &mut Dialog {
-        &mut self.dialog
+    /// The reason said under the fields replaced: whether it changed, and
+    /// the dialog measured again only where it did.
+    pub fn set_reason(&mut self, reason: Option<String>) -> bool {
+        let changed = self.dialog.set_reason(reason);
+        if changed {
+            self.height = Measured::default();
+        }
+        changed
     }
 
     /// The fields.
@@ -78,8 +96,9 @@ impl FormDialog {
         &self.column
     }
 
-    /// The fields, to change.
+    /// The fields, to change; measured again after.
     pub fn column_mut(&mut self) -> &mut FieldColumn {
+        self.height = Measured::default();
         &mut self.column
     }
 
@@ -87,12 +106,19 @@ impl FormDialog {
     #[must_use]
     pub fn extent(&self, scale: Scale, theme: &Theme) -> (u32, u32) {
         let width = scale.scale_length(self.width);
+        let key = (scale, *theme.metrics(), *theme.fonts(), theme.contrast());
+        let height = self
+            .height
+            .get_or(key, || self.measure(width, scale, theme));
+        (width, height)
+    }
+
+    fn measure(&self, width: u32, scale: Scale, theme: &Theme) -> u32 {
+        #[cfg(test)]
+        self.measures.set(self.measures.get() + 1);
         let band = self.dialog.content_width(width, scale, theme);
         let content = self.column.measured_height(band, scale, theme);
-        (
-            width,
-            self.dialog.height_for_content(content, width, scale, theme),
-        )
+        self.dialog.height_for_content(content, width, scale, theme)
     }
 
     /// The client, and where the groups stack down it: a choice list may hang

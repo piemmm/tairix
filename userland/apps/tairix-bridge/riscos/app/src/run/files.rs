@@ -13,7 +13,6 @@ use core::num::NonZeroUsize;
 use tairix_abi::origin::ProcId;
 use tairix_abi::zone::ZoneName;
 use tairix_abi::{Errno, LimitKind, RLIMIT_INFINITY, SPAWN_SELF};
-use tairix_audio::live::{Playback, PlaybackRefusal};
 use tairix_collections::shared::try_box;
 use tairix_riscos_app::begin;
 use tairix_riscos_app::kept::SessionId;
@@ -28,13 +27,13 @@ use tairix_sandbox::rt::RtSessionChannel;
 use tairix_sandbox::WorkerMemory;
 use tairix_util::defer::JobQueue;
 
-use crate::speaker;
-
 /// The file worker.
 pub type FileWorker = Worker<Held, Job, Done, JobQueue<Job, Done>>;
 
-/// The jobs waiting at once before the queue grows: a start and a file taken
-/// for each of a few sessions, beside the grants.
+/// The jobs waiting at once before one is given a room of its own: a start
+/// and a file taken for each of a few sessions, beside the grants. A room is
+/// made rather than a job refused, since each answers a session's start, a
+/// guest's parked call or the user's action, whose number bounds them.
 pub const JOBS: usize = 8;
 
 /// The name the user's own disc has: the documents folder's.
@@ -117,16 +116,6 @@ pub enum Job {
         /// The session was asked for by the window's own command.
         shared: bool,
     },
-    /// A sound stream opened for `session`.
-    Sound {
-        /// Which.
-        session: SessionId,
-    },
-    /// A sound stream closed, taken from the job as it is served.
-    Close {
-        /// The stream.
-        playback: Option<Playback>,
-    },
 }
 
 /// A started session.
@@ -163,15 +152,6 @@ pub enum Done {
         /// The session was asked for by the window's own command.
         shared: bool,
     },
-    /// `session`'s sound stream, or why it has none.
-    Sound {
-        /// Which.
-        session: SessionId,
-        /// The stream.
-        playback: Result<Playback, PlaybackRefusal>,
-    },
-    /// A stream closed.
-    Closed,
 }
 
 /// One job done.
@@ -206,16 +186,6 @@ pub fn serve(held: &mut Held, job: &mut Job) -> Done {
                 }),
             shared: *shared,
         },
-        Job::Sound { session } => Done::Sound {
-            session: *session,
-            playback: speaker::open(),
-        },
-        Job::Close { playback } => {
-            if let Some(playback) = playback.take() {
-                playback.close();
-            }
-            Done::Closed
-        }
     }
 }
 

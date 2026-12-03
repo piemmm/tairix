@@ -7,6 +7,8 @@ use tairix_input::{InputEvent, Key, Modifiers, NamedKey};
 use tairix_machines::debugger::{Ask, Go, Reply, MEMORY_ROW_BYTES};
 use tairix_theme::Theme;
 
+type Debugger = tairix_machines::debugger::Debugger<Pc, LOWER>;
+
 const SIZE: (u32, u32) = (1100, 800);
 
 fn theme() -> Theme {
@@ -155,12 +157,31 @@ fn an_address_named_in_part_is_read_in_the_segment_shown() {
 
 #[test]
 fn a_physical_address_is_written_in_the_segment_a_watch_named() {
-    let entries = [Entry {
-        breakpoint: Breakpoint::Code(0x1_0100),
-        at: String::from("1000:0100"),
-    }];
-    assert_eq!(place(&entries, 0x1_0234), "1000:0234");
-    assert_eq!(place(&entries, 0x0_0234), "00234h", "below the segment");
+    let entries = [
+        Entry {
+            breakpoint: Breakpoint::Code(0x1_FF00),
+            at: String::from("1FF0:0000"),
+        },
+        Entry {
+            breakpoint: Breakpoint::Memory {
+                first: 0x2_0000,
+                len: 16,
+                access: crate::debug::probe::Access::Write,
+            },
+            at: String::from("2000:0000"),
+        },
+    ];
+    assert_eq!(
+        place(&entries, 0x2_0004),
+        "2000:0004",
+        "the watch's segment, not the code breakpoint's that reaches it"
+    );
+    assert_eq!(
+        place(&entries, 0x2_0010),
+        "20010h",
+        "past the watch: no segment named it"
+    );
+    assert_eq!(place(&entries[..1], 0x1_FF04), "1FF04h", "no watch");
     assert_eq!(place(&[], 0xB_8000), "B8000h");
 }
 
