@@ -74,7 +74,11 @@ fn server(tree: &Tree) -> Server<Handle> {
     let doc = tree
         .open_file("/Doc", false, false)
         .expect("the delivered file");
-    server.deliver("Doc", doc, false).expect("delivered");
+    let mut adding = server.adding();
+    adding
+        .deliver("Doc", doc, false, &mut Vec::new())
+        .expect("delivered");
+    adding.commit();
     server
 }
 

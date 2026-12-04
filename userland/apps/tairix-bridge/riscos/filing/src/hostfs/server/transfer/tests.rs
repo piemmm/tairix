@@ -25,6 +25,20 @@ fn delivered(tree: &Tree, path: &str, writable: bool) -> Handle {
         .expect("a file to deliver")
 }
 
+/// `file` delivered as `name` and kept: its whole name.
+fn deliver(
+    server: &mut Server<Handle>,
+    name: &str,
+    file: Handle,
+    writable: bool,
+) -> Result<Vec<u8>, Refusal> {
+    let mut adding = server.adding();
+    let mut whole = Vec::new();
+    adding.deliver(name, file, writable, &mut whole)?;
+    adding.commit();
+    Ok(whole)
+}
+
 fn object(server: &mut Server<Handle>, path: &[u8]) -> Object {
     match ask(
         server,
@@ -70,9 +84,7 @@ fn each_delivery_stands_in_a_directory_of_its_own() {
     ]
     .into_iter()
     .map(|(name, path)| {
-        server
-            .deliver(name, delivered(&tree, path, false), false)
-            .expect("delivered")
+        deliver(&mut server, name, delivered(&tree, path, false), false).expect("delivered")
     })
     .collect();
     assert_eq!(
@@ -140,9 +152,7 @@ fn each_delivery_stands_in_a_directory_of_its_own() {
 fn read_only_delivery() -> (Tree, Server<Handle>) {
     let tree = Tree::new().file("/Doc", b"contents");
     let mut server = server(&tree);
-    server
-        .deliver("Doc", delivered(&tree, "/Doc", false), false)
-        .expect("delivered");
+    deliver(&mut server, "Doc", delivered(&tree, "/Doc", false), false).expect("delivered");
     (tree, server)
 }
 
@@ -322,9 +332,13 @@ fn a_writable_delivery_is_saved_over_in_place_its_type_its_names_where_nothing_e
         .refuses_attr("acorn.loadaddr", Errno::NotSupported)
         .file("/Letter.txt", b"Dear all");
     let mut server = server(&tree);
-    server
-        .deliver("Letter.txt", delivered(&tree, "/Letter.txt", true), true)
-        .expect("delivered");
+    deliver(
+        &mut server,
+        "Letter.txt",
+        delivered(&tree, "/Letter.txt", true),
+        true,
+    )
+    .expect("delivered");
     let text = acorn::encode_typed(acorn::Filetype::from_low_bits(0xFFF), 0x55_0000_0000)
         .expect("a stamp");
     let sprite = acorn::encode_typed(acorn::Filetype::from_low_bits(0xFF9), 0x55_0000_0000)
@@ -412,7 +426,7 @@ fn a_name_risc_os_cannot_hold_is_refused_delivery() {
     let mut server = server(&tree);
     for name in ["", "wild*card", "no\u{a0}break", "."] {
         assert_eq!(
-            server.deliver(name, delivered(&tree, "/f", false), false),
+            deliver(&mut server, name, delivered(&tree, "/f", false), false),
             Err(Refusal::BadName),
             "{name:?}"
         );

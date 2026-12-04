@@ -88,6 +88,8 @@ impl TidyOrder {
 pub enum PinboardCommand {
     /// Open the icon the menu was opened on.
     Open,
+    /// Show the application the menu was opened on as the folder it is.
+    OpenAsFolder,
     /// Eject the volume the drive the menu was opened on stands for.
     Eject,
     /// Retitle the volume the drive the menu was opened on stands for, with
@@ -118,8 +120,9 @@ impl PinboardCommand {
     /// A row's id is its position here, so the list fixes both the order the
     /// plate shows and the id an answer names — and a gesture that leaves
     /// `Open` out shifts neither.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Open,
+        Self::OpenAsFolder,
         Self::Eject,
         Self::Title,
         Self::MoveToTrash,
@@ -161,6 +164,7 @@ impl PinboardCommand {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Open => "Open",
+            Self::OpenAsFolder => "Open as Folder",
             Self::Eject => "Eject",
             Self::Title => "Title",
             Self::MoveToTrash => "Move to Trash",
@@ -184,6 +188,7 @@ impl PinboardCommand {
     const fn symbol(self) -> AppMenuSymbol {
         match self {
             Self::Open => AppMenuSymbol::Open,
+            Self::OpenAsFolder | Self::OpenDesktopFolder => AppMenuSymbol::OpenFolder,
             Self::Eject => AppMenuSymbol::Drive,
             Self::Title => AppMenuSymbol::Rename,
             Self::MoveToTrash => AppMenuSymbol::Trash,
@@ -201,7 +206,6 @@ impl PinboardCommand {
             Self::ArrangeFrom(IconFlow::Leading) => AppMenuSymbol::ArrangeLeft,
             Self::ArrangeFrom(IconFlow::Trailing) => AppMenuSymbol::ArrangeRight,
             Self::Refresh => AppMenuSymbol::Refresh,
-            Self::OpenDesktopFolder => AppMenuSymbol::OpenFolder,
             Self::ChangeBackground => AppMenuSymbol::Wallpaper,
         }
     }
@@ -255,6 +259,7 @@ impl PinboardCommand {
     const fn offered(self, over: Over<'_>) -> bool {
         match self {
             Self::Open => !matches!(over, Over::Backdrop),
+            Self::OpenAsFolder => matches!(over, Over::Application),
             Self::Eject | Self::Title | Self::MoveToTrash => matches!(over, Over::Drive { .. }),
             _ => true,
         }
@@ -305,6 +310,9 @@ pub enum Over<'a> {
     Backdrop,
     /// An icon standing for a file.
     Icon,
+    /// An icon standing for an application folder — a bundle, or a RISC OS
+    /// application — which opens as the folder it is too.
+    Application,
     /// Several icons selected together.
     Several,
     /// A drive the desktop draws for a volume.

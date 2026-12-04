@@ -829,6 +829,7 @@ tairix/
 │   │           ├── filing/ #   FileSwitch and the filing systems it calls.
 │   │           ├── basic/  #   BBC BASIC V and VI: their numbers and interpreter.
 │   │           ├── vdu/    #   The VDU drivers: modes, the VDU stream, OS_Plot, palettes.
+│   │           ├── machine/ #  Machine mode: the Acorn chip models and their boundary table.
 │   │           ├── draw/   #   Draw and DrawFile: paths filled and stroked, Draw files.
 │   │           ├── font/   #   The Font Manager and the ROM fonts: faces, guest fonts, text.
 │   │           ├── clib/   #   SharedCLibrary: the library kernel and the C library.

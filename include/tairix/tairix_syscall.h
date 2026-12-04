@@ -201,6 +201,7 @@ extern "C" {
 #define TAIRIX_SYS_FS_VOLUME_STATS 174u
 #define TAIRIX_SYS_MMIO_UNMAP 175u
 #define TAIRIX_SYS_CALL_DESTROY 176u
+#define TAIRIX_SYS_FD_DUP 177u
 
 /* The timeout_ns, or call_post() deadline_ns, that never elapses: the wait
 * lasts until it is answered. */
@@ -1014,6 +1015,7 @@ uint64_t tairix_sys_fs_set_times(uint32_t a0, void * a1, uintptr_t a2, void * a3
 uint64_t tairix_sys_fs_volume_stats(uint32_t a0, void * a1, uintptr_t a2);
 int32_t tairix_sys_mmio_unmap(uint64_t a0);
 int32_t tairix_sys_call_destroy(uint64_t a0);
+uint64_t tairix_sys_fd_dup(uint32_t a0);
 
 #ifdef __cplusplus
 } /* extern "C" */

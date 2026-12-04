@@ -4227,6 +4227,25 @@ pub const SYSCALLS: &[SyscallSpec] = &[
         required_capability: None,
         audit: true,
     },
+    SyscallSpec {
+        number: SyscallNumber::FD_DUP,
+        name: "fd_dup",
+        arg_count: 1,
+        args: [
+            AbiType::U32,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+        ],
+        // The new descriptor.
+        ret: AbiType::U64,
+        // A copy within the caller's own table widens nothing, so it is
+        // ungated and, crossing no boundary, not audited.
+        required_capability: None,
+        audit: false,
+    },
 ];
 
 /// Length, in bytes, of the canonical encoding stored in

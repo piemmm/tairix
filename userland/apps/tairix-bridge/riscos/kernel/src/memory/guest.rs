@@ -13,6 +13,10 @@ use super::{Handler, Memory};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct GuestError(pub u32);
 
+/// The bytes a page block entry takes in guest memory: its physical page
+/// number, then its logical and physical addresses.
+pub const PAGE_ENTRY_BYTES: u32 = 12;
+
 /// A page block entry, as a grow handler reads and writes it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct PageEntry {

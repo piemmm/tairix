@@ -1,0 +1,576 @@
+//! The boundary (`plans/RISCOS-EMULATOR.md` §12): every register of an
+//! Archimedes's I/O space, and every other place a program reaches its
+//! hardware, by the tier that models it or by none. The chips answer by it,
+//! a refusal is named by it, and a test walks the whole space against it.
+//!
+//! The decoding is the VLSI ARM family data manual's: MEMC passes an access
+//! from &3000000 to the I/O controllers, where IOC answers with A21 set, A20
+//! and A19 its cycle type and A18 to A16 its bank, bank nought its own
+//! registers by A6 to A2; a write from &3400000 to &35FFFFF is VIDC's, the
+//! register in the word's top six bits; one from &3600000 to &37FFFFF is
+//! MEMC's DMA address generators and control register, A19 to A17 choosing
+//! and A16 to A2 the value; one from &3800000 MEMC's address translator; and
+//! a read from &3400000 the ROMs.
+
+use core::fmt;
+use core::ops::Range;
+
+/// A tier of machine mode.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Tier {
+    /// Exact without cycle timing.
+    One,
+    /// The timed machine.
+    Two,
+    /// The rest of the machines.
+    Three,
+}
+
+impl fmt::Display for Tier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let number = match self {
+            Self::One => 1,
+            Self::Two => 2,
+            Self::Three => 3,
+        };
+        write!(f, "tier {number}")
+    }
+}
+
+/// What a register belongs to.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Chip {
+    /// The I/O controller.
+    Ioc,
+    /// The video controller.
+    Vidc1,
+    /// The memory controller.
+    Memc,
+    /// The devices on IOC's peripheral banks and below IOC.
+    Peripherals,
+    /// The ROMs.
+    Rom,
+    /// The processor's memory: physically mapped RAM, the vectors.
+    Memory,
+}
+
+impl fmt::Display for Chip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Ioc => "IOC",
+            Self::Vidc1 => "VIDC1",
+            Self::Memc => "MEMC",
+            Self::Peripherals => "the peripherals",
+            Self::Rom => "the ROMs",
+            Self::Memory => "memory",
+        })
+    }
+}
+
+/// What a register is, those of a kind told apart by number.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum Kind {
+    /// IOC's control register.
+    IocControl,
+    /// IOC's serial data, the keyboard's link.
+    IocSerial,
+    /// An interrupt status: IRQ A, IRQ B, FIQ.
+    IocStatus,
+    /// An interrupt request: IRQ A, IRQ B, FIQ.
+    IocRequest,
+    /// The IRQ clear register.
+    IocClear,
+    /// An interrupt mask: IRQ A, IRQ B, FIQ.
+    IocMask,
+    /// A timer's low byte: its count read, its latch written.
+    TimerLow,
+    /// A timer's high byte.
+    TimerHigh,
+    /// A timer's go command.
+    TimerGo,
+    /// A timer's latch command.
+    TimerLatch,
+    /// An address among IOC's own that holds no register.
+    IocUnused,
+    /// One of IOC's peripheral banks, 1 to 7.
+    Bank,
+    /// The I/O space below IOC's.
+    LowerIo,
+    /// A palette register, 0 to 15.
+    Palette,
+    /// The border colour.
+    Border,
+    /// A cursor colour, 1 to 3.
+    CursorColour,
+    /// A stereo image register, by channel.
+    Stereo,
+    /// A timing register, from the horizontal cycle to the vertical cursor
+    /// end.
+    Timing,
+    /// The sound frequency register.
+    SoundFrequency,
+    /// VIDC1's control register.
+    VidcControl,
+    /// A register address VIDC1 reserves, by its slot.
+    VidcReserved,
+    /// The initial video address.
+    Vinit,
+    /// The video buffer's start.
+    Vstart,
+    /// The video buffer's end.
+    Vend,
+    /// The cursor's address.
+    Cinit,
+    /// The next sound buffer's start.
+    Sstart,
+    /// The next sound buffer's end.
+    SendN,
+    /// The sound pointer.
+    Sptr,
+    /// MEMC's control register.
+    MemcControl,
+    /// MEMC's logical-to-physical address translator.
+    Translator,
+    /// Low ROM, which the machine does not fit.
+    LowRom,
+    /// High ROM beyond what the session holds there.
+    HighRom,
+    /// Physically mapped RAM no part of RISC OS holds.
+    PhysicalRam,
+    /// The processor vectors.
+    Vectors,
+}
+
+/// Every kind, in the order the protocol numbers them.
+pub const KINDS: [Kind; 34] = [
+    Kind::IocControl,
+    Kind::IocSerial,
+    Kind::IocStatus,
+    Kind::IocRequest,
+    Kind::IocClear,
+    Kind::IocMask,
+    Kind::TimerLow,
+    Kind::TimerHigh,
+    Kind::TimerGo,
+    Kind::TimerLatch,
+    Kind::IocUnused,
+    Kind::Bank,
+    Kind::LowerIo,
+    Kind::Palette,
+    Kind::Border,
+    Kind::CursorColour,
+    Kind::Stereo,
+    Kind::Timing,
+    Kind::SoundFrequency,
+    Kind::VidcControl,
+    Kind::VidcReserved,
+    Kind::Vinit,
+    Kind::Vstart,
+    Kind::Vend,
+    Kind::Cinit,
+    Kind::Sstart,
+    Kind::SendN,
+    Kind::Sptr,
+    Kind::MemcControl,
+    Kind::Translator,
+    Kind::LowRom,
+    Kind::HighRom,
+    Kind::PhysicalRam,
+    Kind::Vectors,
+];
+
+/// VIDC1's timing registers, by number from the horizontal cycle.
+const TIMING: [&str; 16] = [
+    "horizontal cycle",
+    "horizontal sync width",
+    "horizontal border start",
+    "horizontal display start",
+    "horizontal display end",
+    "horizontal border end",
+    "horizontal cursor start",
+    "horizontal interlace",
+    "vertical cycle",
+    "vertical sync width",
+    "vertical border start",
+    "vertical display start",
+    "vertical display end",
+    "vertical border end",
+    "vertical cursor start",
+    "vertical cursor end",
+];
+
+/// The interrupt controllers, by number.
+const CONTROLLERS: [&str; 3] = ["IRQ A", "IRQ B", "FIQ"];
+
+/// The bits of IOC's control register the I²C bus's data and clock lines
+/// are, which tier 3 models; tier 2 the rest.
+pub const I2C_LINES: u32 = 0b11;
+
+impl Kind {
+    /// Its number in the protocol, its place in [`KINDS`].
+    #[must_use]
+    pub const fn index(self) -> u8 {
+        self as u8
+    }
+
+    /// The kind numbered `index`.
+    #[must_use]
+    pub fn from_index(index: u8) -> Option<Self> {
+        KINDS.get(usize::from(index)).copied()
+    }
+
+    /// What it belongs to.
+    #[must_use]
+    pub const fn chip(self) -> Chip {
+        match self {
+            Self::IocControl
+            | Self::IocSerial
+            | Self::IocStatus
+            | Self::IocRequest
+            | Self::IocClear
+            | Self::IocMask
+            | Self::TimerLow
+            | Self::TimerHigh
+            | Self::TimerGo
+            | Self::TimerLatch
+            | Self::IocUnused => Chip::Ioc,
+            Self::Bank | Self::LowerIo => Chip::Peripherals,
+            Self::Palette
+            | Self::Border
+            | Self::CursorColour
+            | Self::Stereo
+            | Self::Timing
+            | Self::SoundFrequency
+            | Self::VidcControl
+            | Self::VidcReserved => Chip::Vidc1,
+            Self::Vinit
+            | Self::Vstart
+            | Self::Vend
+            | Self::Cinit
+            | Self::Sstart
+            | Self::SendN
+            | Self::Sptr
+            | Self::MemcControl
+            | Self::Translator => Chip::Memc,
+            Self::LowRom | Self::HighRom => Chip::Rom,
+            Self::PhysicalRam | Self::Vectors => Chip::Memory,
+        }
+    }
+
+    /// The numbers its registers take.
+    #[must_use]
+    pub const fn numbers(self) -> Range<u8> {
+        match self {
+            Self::IocStatus | Self::IocRequest | Self::IocMask => 0..3,
+            Self::TimerLow | Self::TimerHigh | Self::TimerGo | Self::TimerLatch => 0..4,
+            Self::Bank => 1..8,
+            Self::Palette | Self::Timing => 0..16,
+            Self::CursorColour => 1..4,
+            Self::Stereo => 0..8,
+            Self::VidcReserved => 0..64,
+            _ => 0..1,
+        }
+    }
+}
+
+/// A register: its kind, and its number among those of the kind.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Register {
+    /// Its kind.
+    pub kind: Kind,
+    /// Its number, within [`Kind::numbers`].
+    pub number: u8,
+}
+
+impl Register {
+    const fn of(kind: Kind) -> Self {
+        Self { kind, number: 0 }
+    }
+
+    const fn numbered(kind: Kind, number: u8) -> Self {
+        Self { kind, number }
+    }
+
+    /// The register numbered `number` of `kind`, if the kind has one.
+    #[must_use]
+    pub const fn checked(kind: Kind, number: u8) -> Option<Self> {
+        let range = kind.numbers();
+        if range.start <= number && number < range.end {
+            Some(Self::numbered(kind, number))
+        } else {
+            None
+        }
+    }
+
+    /// The tier that models it, if one does; a register some of whose bits
+    /// another tier models names the tier of the bits the rest are.
+    #[must_use]
+    pub const fn tier(self) -> Option<Tier> {
+        match self.kind {
+            Kind::Palette
+            | Kind::Border
+            | Kind::CursorColour
+            | Kind::Vinit
+            | Kind::Vstart
+            | Kind::Vend
+            | Kind::Cinit => Some(Tier::One),
+            Kind::IocControl
+            | Kind::IocSerial
+            | Kind::IocStatus
+            | Kind::IocRequest
+            | Kind::IocClear
+            | Kind::IocMask
+            | Kind::TimerLow
+            | Kind::TimerHigh
+            | Kind::TimerGo
+            | Kind::TimerLatch
+            | Kind::Stereo
+            | Kind::Timing
+            | Kind::SoundFrequency
+            | Kind::VidcControl
+            | Kind::Sstart
+            | Kind::SendN
+            | Kind::Sptr
+            | Kind::MemcControl
+            | Kind::Translator
+            | Kind::PhysicalRam
+            | Kind::Vectors => Some(Tier::Two),
+            Kind::Bank if self.number == 1 => Some(Tier::Three),
+            Kind::Bank
+            | Kind::LowerIo
+            | Kind::IocUnused
+            | Kind::VidcReserved
+            | Kind::LowRom
+            | Kind::HighRom => None,
+        }
+    }
+
+    /// The bits a tier other than [`Register::tier`] models, and that tier.
+    #[must_use]
+    pub const fn split(self) -> Option<(u32, Tier)> {
+        match self.kind {
+            Kind::IocControl => Some((I2C_LINES, Tier::Three)),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Register {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let n = self.number;
+        let controller = |n: u8| CONTROLLERS.get(usize::from(n)).copied().unwrap_or("?");
+        match self.kind {
+            Kind::IocControl | Kind::VidcControl | Kind::MemcControl => {
+                f.write_str("the control register")
+            }
+            Kind::IocSerial => f.write_str("the keyboard's serial data"),
+            Kind::IocStatus => write!(f, "{} status", controller(n)),
+            Kind::IocRequest => write!(f, "{} request", controller(n)),
+            Kind::IocClear => f.write_str("the IRQ clear register"),
+            Kind::IocMask => write!(f, "{} mask", controller(n)),
+            Kind::TimerLow => write!(f, "timer {n}'s low byte"),
+            Kind::TimerHigh => write!(f, "timer {n}'s high byte"),
+            Kind::TimerGo => write!(f, "timer {n}'s go command"),
+            Kind::TimerLatch => write!(f, "timer {n}'s latch command"),
+            Kind::IocUnused => f.write_str("an address holding no register"),
+            Kind::Bank => match n {
+                1 => f.write_str("the floppy disc controller, on IOC's bank 1"),
+                2 => f.write_str("Econet, on IOC's bank 2"),
+                4 => f.write_str("the expansion cards, on IOC's bank 4"),
+                _ => write!(f, "IOC's peripheral bank {n}"),
+            },
+            Kind::LowerIo => f.write_str("the I/O space below IOC's"),
+            Kind::Palette => write!(f, "palette register {n}"),
+            Kind::Border => f.write_str("the border colour register"),
+            Kind::CursorColour => write!(f, "cursor colour register {n}"),
+            Kind::Stereo => write!(f, "channel {n}'s stereo image register"),
+            Kind::Timing => {
+                let name = TIMING.get(usize::from(n)).copied().unwrap_or("?");
+                write!(f, "the {name} register")
+            }
+            Kind::SoundFrequency => f.write_str("the sound frequency register"),
+            Kind::VidcReserved => write!(f, "the reserved register address &{:02X}", 4 * n),
+            Kind::Vinit => f.write_str("Vinit, the initial video address"),
+            Kind::Vstart => f.write_str("Vstart, the video buffer's start"),
+            Kind::Vend => f.write_str("Vend, the video buffer's end"),
+            Kind::Cinit => f.write_str("Cinit, the cursor's address"),
+            Kind::Sstart => f.write_str("Sstart, the next sound buffer's start"),
+            Kind::SendN => f.write_str("SendN, the next sound buffer's end"),
+            Kind::Sptr => f.write_str("Sptr, the sound pointer"),
+            Kind::Translator => f.write_str("the logical-to-physical address translator"),
+            Kind::LowRom => f.write_str("low ROM, which this machine does not fit"),
+            Kind::HighRom => f.write_str("RISC OS 3.1's ROM, which TAIRiX Bridge does not provide"),
+            Kind::PhysicalRam => {
+                f.write_str("a page of physically mapped RAM no part of RISC OS holds")
+            }
+            Kind::Vectors => f.write_str("the processor vectors"),
+        }
+    }
+}
+
+/// Where the Archimedes's hardware lies: the vectors, physically mapped
+/// RAM, and the I/O space and ROMs.
+pub mod place {
+    use core::ops::Range;
+
+    /// The processor vectors.
+    pub const VECTORS: Range<u32> = 0..0x20;
+    /// Physically mapped RAM.
+    pub const PHYSICAL: Range<u32> = 0x0200_0000..0x0300_0000;
+    /// The I/O controllers MEMC passes accesses to.
+    pub const IO: Range<u32> = 0x0300_0000..0x0340_0000;
+    /// IOC's part of it: A21 set.
+    pub const IOC: Range<u32> = 0x0320_0000..0x0340_0000;
+    /// VIDC1 written, low ROM read.
+    pub const VIDC: Range<u32> = 0x0340_0000..0x0360_0000;
+    /// MEMC's DMA address generators and control register written, low ROM
+    /// read.
+    pub const MEMC: Range<u32> = 0x0360_0000..0x0380_0000;
+    /// MEMC's address translator written, high ROM read.
+    pub const HIGH_ROM: Range<u32> = 0x0380_0000..0x0400_0000;
+    /// Every place the chips answer in.
+    pub const CHIPS: Range<u32> = IO.start..HIGH_ROM.end;
+}
+
+/// What a read, or a write of `value`, at `address` reaches: none outside the
+/// machine's hardware. A VIDC1 write's register is in its value.
+#[must_use]
+pub fn register_at(address: u32, write: bool, value: u32) -> Option<Register> {
+    Some(match address {
+        a if place::VECTORS.contains(&a) && write => Register::of(Kind::Vectors),
+        a if place::PHYSICAL.contains(&a) => Register::of(Kind::PhysicalRam),
+        a if place::IOC.contains(&a) => ioc(a, write),
+        a if place::IO.contains(&a) => Register::of(Kind::LowerIo),
+        a if place::VIDC.contains(&a) && write => vidc(value),
+        a if place::MEMC.contains(&a) && write => memc(a),
+        a if place::VIDC.contains(&a) || place::MEMC.contains(&a) => Register::of(Kind::LowRom),
+        a if place::HIGH_ROM.contains(&a) && write => Register::of(Kind::Translator),
+        a if place::HIGH_ROM.contains(&a) => Register::of(Kind::HighRom),
+        _ => return None,
+    })
+}
+
+/// The bits of `value` from `shift` up that `mask` keeps, as a byte.
+const fn field(value: u32, shift: u32, mask: u32) -> u8 {
+    ((value >> shift) & mask & 0xFF).to_le_bytes()[0]
+}
+
+/// IOC's register or bank at `address`.
+fn ioc(address: u32, write: bool) -> Register {
+    let bank = field(address, 16, 7);
+    if bank != 0 {
+        return Register::numbered(Kind::Bank, bank);
+    }
+    let offset = address & 0x7C;
+    let controller = field(offset, 4, 3);
+    match offset {
+        0x00 => Register::of(Kind::IocControl),
+        0x04 => Register::of(Kind::IocSerial),
+        0x14 if write => Register::of(Kind::IocClear),
+        0x10 | 0x20 | 0x30 => Register::numbered(Kind::IocStatus, controller - 1),
+        0x14 | 0x24 | 0x34 => Register::numbered(Kind::IocRequest, controller - 1),
+        0x18 | 0x28 | 0x38 => Register::numbered(Kind::IocMask, controller - 1),
+        0x40..=0x7C => {
+            let timer = field(offset - 0x40, 4, 3);
+            let kind = match offset & 0xC {
+                0x0 => Kind::TimerLow,
+                0x4 => Kind::TimerHigh,
+                0x8 => Kind::TimerGo,
+                _ => Kind::TimerLatch,
+            };
+            Register::numbered(kind, timer)
+        }
+        _ => Register::of(Kind::IocUnused),
+    }
+}
+
+/// The VIDC1 register a written word names in its top six bits.
+pub(crate) fn vidc(value: u32) -> Register {
+    let slot = field(value, 26, 0x3F);
+    match slot {
+        0..=15 => Register::numbered(Kind::Palette, slot),
+        16 => Register::of(Kind::Border),
+        17..=19 => Register::numbered(Kind::CursorColour, slot - 16),
+        24..=31 => Register::numbered(Kind::Stereo, (slot + 7) % 8),
+        32..=47 => Register::numbered(Kind::Timing, slot - 32),
+        48 => Register::of(Kind::SoundFrequency),
+        56 => Register::of(Kind::VidcControl),
+        _ => Register::numbered(Kind::VidcReserved, slot),
+    }
+}
+
+/// The MEMC register a write to `address` names with A19 to A17.
+fn memc(address: u32) -> Register {
+    Register::of(match (address >> 17) & 7 {
+        0 => Kind::Vinit,
+        1 => Kind::Vstart,
+        2 => Kind::Vend,
+        3 => Kind::Cinit,
+        4 => Kind::Sstart,
+        5 => Kind::SendN,
+        6 => Kind::Sptr,
+        _ => Kind::MemcControl,
+    })
+}
+
+/// The physical address a MEMC DMA address register is written with: A16 to
+/// A2, in sixteen-byte units.
+#[must_use]
+pub const fn dma_address(address: u32) -> u32 {
+    ((address >> 2) & 0x7FFF) << 4
+}
+
+/// Why the session stopped a program at the machine's hardware.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Why {
+    /// No built tier models the register.
+    NotModelled,
+    /// A colour or video buffer register was changed twice in one frame: a
+    /// raster effect, which tier 1 does not model.
+    RasterEffect,
+    /// The session is not in machine mode.
+    NotMachineMode,
+}
+
+/// A program stopped at the machine's hardware: where, what it reached, and
+/// why.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Refusal {
+    /// The register.
+    pub register: Register,
+    /// The address the access was to.
+    pub address: u32,
+    /// Whether it was a write.
+    pub write: bool,
+    /// Why it stopped.
+    pub why: Why,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let verb = if self.write { "wrote" } else { "read" };
+        let chip = self.register.kind.chip();
+        write!(
+            f,
+            "it {verb} {} of {chip} at &{:X}",
+            self.register, self.address
+        )?;
+        match self.why {
+            Why::RasterEffect => {
+                f.write_str(", changing it twice in one frame: a raster effect, which tier 1 does not model, and tier 2 will")
+            }
+            Why::NotMachineMode => f.write_str(", which only machine mode models"),
+            Why::NotModelled => match (self.register.tier(), self.register.split()) {
+                (Some(tier), Some((_, other))) => {
+                    write!(f, ", which {tier} models, its I²C lines {other}")
+                }
+                (Some(tier), None) => write!(f, ", which {tier} of machine mode models"),
+                (None, _) => f.write_str(", which no tier of machine mode models"),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

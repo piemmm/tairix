@@ -45,7 +45,7 @@ use transfer::Transfer;
 
 /// The most entries of one directory the server reads: a containment bound on
 /// what one listing costs, no RISC OS directory holding more.
-const ENTRIES_BOUND: usize = 1 << 16;
+pub const ENTRIES_BOUND: usize = 1 << 16;
 
 /// The most files the session may hold open at once, FileSwitch's own bound.
 const FILES: usize = crate::fileswitch::open::HANDLES as usize;
@@ -65,12 +65,13 @@ pub struct Given<D> {
     pub writable: bool,
 }
 
-/// A root the server holds: its directory, its disc's name, and whether the
-/// session may write to it.
+/// A root the server holds: its directory, its disc's name, whether the
+/// session may write to it, and the node it is, for one handed over again.
 struct Held<D> {
     dir: D,
     disc: Vec<u8>,
     writable: bool,
+    node: Option<FileId>,
 }
 
 /// A root a request names: one the server holds, or `Transfer`.
@@ -105,8 +106,14 @@ struct Listed {
 }
 
 /// The server of a session's roots.
+///
+/// A root is numbered by its place, `Transfer` holding the place after the
+/// roots the session started with, so a root added later takes the next and
+/// no number a request already names moves.
 pub struct Server<D: Dir> {
     roots: Vec<Held<D>>,
+    /// The number `Transfer` holds.
+    transfer_at: usize,
     own: bool,
     transfer: Transfer<D::File>,
     transfer_disc: Vec<u8>,
@@ -115,6 +122,97 @@ pub struct Server<D: Dir> {
     epoch: u32,
     listed: Option<Listed>,
     read: Vec<u8>,
+}
+
+/// Roots and files being added to a server, all let go again on drop unless
+/// committed ([`Server::adding`]).
+pub struct Adding<'a, D: Dir> {
+    server: &'a mut Server<D>,
+    roots: usize,
+    deliveries: usize,
+}
+
+impl<D: Dir> Adding<'_, D> {
+    /// `root` held as a disc of its own, numbered after every root already
+    /// held, its disc named for its folder: the disc of the root already held
+    /// where `node` is one, so a folder handed over again is the disc it was.
+    /// Answers the disc's name and whether it is new.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Failed`] past [`ROOTS_MOST`] roots, or with no memory for
+    /// another.
+    pub fn add_root(&mut self, root: Given<D>, node: FileId) -> Result<(Vec<u8>, bool), Refusal> {
+        let server = &mut *self.server;
+        if let Some(held) = server.roots.iter().find(|held| held.node == Some(node)) {
+            let disc = tairix_util::fallible::copied(&held.disc).ok_or(Refusal::Failed)?;
+            return Ok((disc, false));
+        }
+        if server.roots.len() + 1 >= ROOTS_MOST {
+            return Err(Refusal::Failed);
+        }
+        let disc = unique_disc(
+            &root.name,
+            &taken(&server.roots, Some(&server.transfer_disc)),
+        );
+        let answer = tairix_util::fallible::copied(&disc).ok_or(Refusal::Failed)?;
+        server.roots.try_reserve(1).map_err(|_| Refusal::Failed)?;
+        server.roots.push(Held {
+            dir: root.dir,
+            disc,
+            writable: root.writable,
+            node: Some(node),
+        });
+        Ok((answer, true))
+    }
+
+    /// `file`, delivered to the session by a drop or an open as `name`, put
+    /// on `Transfer` in a directory of its own, writable where `writable`:
+    /// its whole name, as RISC OS spells it, appended to `whole`.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::BadName`] where `name` crosses to no RISC OS leaf, and
+    /// [`Refusal::Failed`] where there is no room for another delivery.
+    pub fn deliver(
+        &mut self,
+        name: &str,
+        file: D::File,
+        writable: bool,
+        whole: &mut Vec<u8>,
+    ) -> Result<(), Refusal> {
+        let server = &mut *self.server;
+        let start = whole.len();
+        whole
+            .try_reserve_exact(
+                super::NAME.len()
+                    + server.transfer_disc.len()
+                    + transfer::PATH_MOST
+                    + b"::.$.".len(),
+            )
+            .map_err(|_| Refusal::Failed)?;
+        whole.extend_from_slice(super::NAME.as_bytes());
+        whole.extend_from_slice(b"::");
+        whole.extend_from_slice(&server.transfer_disc);
+        whole.extend_from_slice(b".$.");
+        server
+            .transfer
+            .deliver(name, file, writable, whole)
+            .inspect_err(|_| whole.truncate(start))
+    }
+
+    /// What was added kept.
+    pub fn commit(mut self) {
+        self.roots = self.server.roots.len();
+        self.deliveries = self.server.transfer.delivered();
+    }
+}
+
+impl<D: Dir> Drop for Adding<'_, D> {
+    fn drop(&mut self) {
+        self.server.roots.truncate(self.roots);
+        self.server.transfer.truncate(self.deliveries);
+    }
 }
 
 impl<D: Dir> Server<D> {
@@ -127,18 +225,17 @@ impl<D: Dir> Server<D> {
         let has_own = own.is_some();
         let mut roots: Vec<Held<D>> = Vec::new();
         for root in own.into_iter().chain(given).take(ROOTS_MOST - 1) {
-            let disc = unique_disc(&root.name, &roots.iter().map(|held| held.disc.as_slice()));
+            let disc = unique_disc(&root.name, &taken(&roots, None));
             roots.push(Held {
                 dir: root.dir,
                 disc,
                 writable: root.writable,
+                node: None,
             });
         }
-        let transfer_disc = unique_disc(
-            transfer::DISC,
-            &roots.iter().map(|held| held.disc.as_slice()),
-        );
+        let transfer_disc = unique_disc(transfer::DISC, &taken(&roots, None));
         Self {
+            transfer_at: roots.len(),
             roots,
             own: has_own,
             transfer: Transfer::new(),
@@ -151,32 +248,16 @@ impl<D: Dir> Server<D> {
         }
     }
 
-    /// `file`, delivered to the session by a drop or an open as `name`, put
-    /// on `Transfer` in a directory of its own, writable where `writable`:
-    /// its whole name, as RISC OS spells it.
-    ///
-    /// # Errors
-    ///
-    /// [`Refusal::BadName`] where `name` crosses to no RISC OS leaf, and
-    /// [`Refusal::Failed`] where there is no room for another delivery.
-    pub fn deliver(
-        &mut self,
-        name: &str,
-        file: D::File,
-        writable: bool,
-    ) -> Result<Vec<u8>, Refusal> {
-        let mut whole = Vec::new();
-        whole
-            .try_reserve_exact(
-                super::NAME.len() + self.transfer_disc.len() + transfer::PATH_MOST + b"::.$.".len(),
-            )
-            .map_err(|_| Refusal::Failed)?;
-        whole.extend_from_slice(super::NAME.as_bytes());
-        whole.extend_from_slice(b"::");
-        whole.extend_from_slice(&self.transfer_disc);
-        whole.extend_from_slice(b".$.");
-        self.transfer.deliver(name, file, writable, &mut whole)?;
-        Ok(whole)
+    /// Roots and files added through the guard answered, each let go again
+    /// unless [`Adding::commit`] is reached, so a launch that cannot be
+    /// completed leaves the session holding nothing new. The guard borrows
+    /// the server, so no request names what it adds before the commit.
+    pub fn adding(&mut self) -> Adding<'_, D> {
+        Adding {
+            roots: self.roots.len(),
+            deliveries: self.transfer.delivered(),
+            server: self,
+        }
     }
 
     /// The reply to the request `request` holds, appended to `out`; a request
@@ -206,11 +287,12 @@ impl<D: Dir> Server<D> {
     fn discs(&self) -> Option<Vec<Vec<u8>>> {
         let mut discs = Vec::new();
         discs.try_reserve_exact(self.roots.len() + 1).ok()?;
-        for disc in self
-            .roots
+        let (before, after) = self.roots.split_at(self.transfer_at);
+        for disc in before
             .iter()
             .map(|held| held.disc.as_slice())
             .chain([self.transfer_disc.as_slice()])
+            .chain(after.iter().map(|held| held.disc.as_slice()))
         {
             discs.push(tairix_util::fallible::copied(disc)?);
         }
@@ -296,11 +378,13 @@ impl<D: Dir> Server<D> {
     }
 
     fn root(&self, root: u32) -> Result<Reached<'_, D>, Refusal> {
-        match self.roots.get(root as usize) {
-            Some(held) => Ok(Reached::Held(held)),
-            None if root as usize == self.roots.len() => Ok(Reached::Transfer),
-            None => Err(Refusal::Unknown),
-        }
+        let root = root as usize;
+        let held = match root.cmp(&self.transfer_at) {
+            core::cmp::Ordering::Less => self.roots.get(root),
+            core::cmp::Ordering::Equal => return Ok(Reached::Transfer),
+            core::cmp::Ordering::Greater => self.roots.get(root - 1),
+        };
+        held.map(Reached::Held).ok_or(Refusal::Unknown)
     }
 
     /// The directory of the root `root` names, the session allowed to write
@@ -1112,6 +1196,20 @@ fn disc_name(name: &str) -> Vec<u8> {
         disc.push(b'_');
     }
     disc
+}
+
+/// The disc names a root may not take: those `roots` hold, `transfer`'s
+/// where it is named, and the discs in the worker's own memory, so a root
+/// added once the session runs never takes a name the worker's discs hold.
+fn taken<'a, D>(
+    roots: &'a [Held<D>],
+    transfer: Option<&'a [u8]>,
+) -> impl Iterator<Item = &'a [u8]> + Clone {
+    roots
+        .iter()
+        .map(|held| held.disc.as_slice())
+        .chain(transfer)
+        .chain(super::MEMORY_DISCS.iter().map(|name| name.as_bytes()))
 }
 
 /// `name`'s disc name, made unique among `taken` ignoring case by a number

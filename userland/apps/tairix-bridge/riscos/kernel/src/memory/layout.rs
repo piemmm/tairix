@@ -1,12 +1,14 @@
 //! Where a session keeps each part of its address space
-//! (`plans/RISCOS-EMULATOR.md` §3).
+//! (`plans/RISCOS-EMULATOR.md` §3, §12).
 //!
-//! A session is made with one of two layouts. The shared one admits 26-bit
+//! A session is made with one of three layouts. The shared one admits 26-bit
 //! code, so everything such code can be handed lies below 64 MiB: the RMA,
 //! the system heap, the stacks and the host pages at the top of that window,
 //! the areas 26-bit callers make below them, and application space under
-//! those. The other is for a session whose program is 32-bit: application
+//! those. Another is for a session whose program is 32-bit: application
 //! space to 512 MiB and everything shared above it, and 26-bit code refused.
+//! The third is machine mode's: an Archimedes's under RISC OS 3.1, where
+//! software that drives the chips hard-codes it.
 
 use core::ops::Range;
 
@@ -49,7 +51,7 @@ impl Stacks {
     }
 }
 
-/// One of the two layouts a session is made with.
+/// One of the layouts a session is made with.
 #[derive(Debug)]
 pub struct Layout {
     /// Whether a 26-bit program may run.
@@ -74,6 +76,15 @@ pub struct Layout {
     /// Where every other dynamic area is placed, upward from the start or
     /// the application-space limit, around the kernel's parts within it.
     pub areas: Range<u32>,
+    /// A machine's: where its screen memory may lie, ending at the range's
+    /// end, on the frames from zero.
+    pub screen: Option<Range<u32>>,
+    /// A machine's physically mapped RAM: every frame by number from its
+    /// start, repeated through it, the privileged modes' alone.
+    pub physical: Option<Range<u32>>,
+    /// The frames from zero a machine's video DMA reaches, which allocation
+    /// leaves to the screen while it can.
+    pub dma_frames: u32,
 }
 
 impl Layout {
@@ -110,6 +121,9 @@ pub static SHARED: Layout = Layout {
     host: 0x03F0_0000..WINDOW_TOP,
     window: Some(0x01C0_0000..0x02A0_0000),
     areas: WINDOW_TOP..0xFA00_0000,
+    screen: None,
+    physical: None,
+    dma_frames: 0,
 };
 
 /// The layout for a session whose program declares 32-bit.
@@ -128,6 +142,44 @@ pub static RISC_OS_5: Layout = Layout {
     host: 0xFC00_0000..0xFD00_0000,
     window: None,
     areas: WINDOW_TOP..0xFA00_0000,
+    screen: None,
+    physical: None,
+    dma_frames: 0,
+};
+
+/// Where an Archimedes's MEMC puts physically mapped RAM, which only the
+/// privileged modes reach.
+pub const ARCHIMEDES_PHYSICAL: Range<u32> = 0x0200_0000..0x0300_0000;
+/// The most screen memory RISC OS gives a MEMC machine: video DMA's half
+/// mebibyte, less the cursor's and sound's buffers.
+pub const MEMC_SCREEN_MOST: u32 = 480 * 1024;
+/// The RAM a lone `MEMC1a` addresses: 128 pages of 32 KiB.
+pub const MEMC_RAM: u32 = 128 * 32 * 1024;
+
+/// Machine mode's layout: an Archimedes's under RISC OS 3.1, as the VLSI ARM
+/// family data manual maps MEMC's space. Logical RAM is the bottom 32 MiB:
+/// application space to 16 MiB, the areas above it, the RMA at &1800000, and
+/// screen memory ending where physically mapped RAM begins, on the frames
+/// from zero that video DMA reaches. The chips answer above that, and the
+/// host pages lie in high ROM.
+pub static ARCHIMEDES: Layout = Layout {
+    admits_26bit: true,
+    top_26bit: 0x0100_0000,
+    top_32bit: 0x0100_0000,
+    rma: 0x0180_0000..0x01C0_0000,
+    system_heap: 0x01C0_0000..0x01D0_0000,
+    stacks: Stacks {
+        irq: 0x01D0_E000..0x01D1_0000,
+        supervisor: 0x01D1_8000..0x01D2_0000,
+        abort: 0x01D2_E000..0x01D3_0000,
+        undefined: 0x01D3_E000..0x01D4_0000,
+    },
+    host: 0x0380_0000..0x0390_0000,
+    window: None,
+    areas: 0x0100_0000..0x0180_0000,
+    screen: Some(ARCHIMEDES_PHYSICAL.start - MEMC_SCREEN_MOST..ARCHIMEDES_PHYSICAL.start),
+    physical: Some(ARCHIMEDES_PHYSICAL),
+    dma_frames: 0x8_0000 / tairix_riscos_arm::mmu::PAGE_SIZE,
 };
 
 #[cfg(test)]
@@ -146,7 +198,7 @@ mod tests {
 
     #[test]
     fn every_part_of_each_layout_is_whole_pages_and_apart() {
-        for layout in [&SHARED, &RISC_OS_5] {
+        for layout in [&SHARED, &RISC_OS_5, &ARCHIMEDES] {
             let [s, i, a, u] = layout.stacks.all();
             let mut parts = vec![
                 APPLICATION..layout.top_32bit.max(layout.top_26bit),
@@ -161,6 +213,8 @@ mod tests {
                 HIGH_ZERO_PAGE..HIGH_ZERO_PAGE + ZERO_PAGE_SIZE,
             ];
             parts.extend(layout.window.clone());
+            parts.extend(layout.screen.clone());
+            parts.extend(layout.physical.clone());
             if let Some(window) = &layout.window {
                 // The window is where 32-bit slots may grow: apart from all
                 // but application space, which it continues.
@@ -210,5 +264,38 @@ mod tests {
         assert_eq!(RISC_OS_5.top_32bit, 512 * 1024 * 1024);
         assert_eq!(RISC_OS_5.kernel_bits(), Bits::Bit32);
         assert_eq!(shared.kernel_bits(), Bits::Bit26, "26-bit where admitted");
+    }
+
+    #[test]
+    fn machine_mode_lays_logical_ram_out_as_an_archimedes_under_risc_os_3_1() {
+        let machine = &ARCHIMEDES;
+        assert_eq!(machine.kernel_bits(), Bits::Bit26);
+        assert_eq!(machine.rma.start, 0x0180_0000);
+        assert_eq!(
+            machine.screen,
+            Some(0x01F8_8000..0x0200_0000),
+            "logical RAM's top"
+        );
+        assert_eq!(machine.physical, Some(0x0200_0000..0x0300_0000));
+        assert_eq!(
+            machine.dma_frames * PAGE_SIZE,
+            512 * 1024,
+            "MEMC's DMA reach"
+        );
+        assert!(
+            0x0380_0000 <= machine.host.start && machine.host.end <= WINDOW_TOP,
+            "the host pages are its high ROM"
+        );
+        for part in machine.stacks.all().into_iter().chain([
+            &machine.rma,
+            &machine.system_heap,
+            &machine.areas,
+        ]) {
+            assert!(part.end <= 0x0200_0000, "logical RAM: {part:X?}");
+        }
+        assert!(machine.top_26bit <= machine.areas.start && machine.window.is_none());
+        for layout in [&SHARED, &RISC_OS_5] {
+            assert!(layout.screen.is_none() && layout.physical.is_none());
+        }
     }
 }

@@ -23,6 +23,7 @@
 
 extern crate alloc;
 
+pub mod aif;
 mod amb;
 pub mod audio;
 pub mod buffers;
@@ -62,6 +63,7 @@ mod intkey;
 mod keyboard;
 mod kheap;
 pub mod listing;
+pub mod machine;
 pub mod memory;
 pub mod module;
 pub mod mouse;

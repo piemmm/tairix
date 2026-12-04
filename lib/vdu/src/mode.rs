@@ -145,9 +145,12 @@ impl Mode {
     }
 }
 
+/// How many numbered modes there are, from nought.
+pub const MODE_COUNT: u32 = 54;
+
 /// Each numbered mode, by its number.
 #[rustfmt::skip]
-pub static MODES: [Mode; 54] = [
+pub static MODES: [Mode; MODE_COUNT as usize] = [
     /*  0 */ Mode { width: 640, height: 256, columns: 80, rows: 32, x_eig: 1, y_eig: 2, log2_bpp: 0, log2_bpc: 0, ncolour: 1, line_length: 80, screen_size: 20_480, y_shift: 4, flags: Flags::NONE },
     /*  1 */ Mode { width: 320, height: 256, columns: 40, rows: 32, x_eig: 2, y_eig: 2, log2_bpp: 1, log2_bpc: 1, ncolour: 3, line_length: 80, screen_size: 20_480, y_shift: 4, flags: Flags::NONE },
     /*  2 */ Mode { width: 160, height: 256, columns: 20, rows: 32, x_eig: 3, y_eig: 2, log2_bpp: 2, log2_bpc: 3, ncolour: 15, line_length: 160, screen_size: 40_960, y_shift: 5, flags: Flags::NONE },

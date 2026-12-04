@@ -8,18 +8,28 @@
 
 use alloc::vec::Vec;
 
-use tairix_riscos_arm::mmu::{Frame, FrameKind, Table, PAGE_SIZE};
+use tairix_riscos_arm::mmu::{Access, Frame, FrameKind, Mmu, Table, PAGE_SIZE};
 
 use super::super::guest::{Allowed, Guest, PageEntry, Service};
 use super::super::layout::APPLICATION;
 use super::super::{Holder, Memory};
-use super::{
-    lower_copy, signature, Area, AreaError, AreaFlags, Failure, Handler, Id, Key, Shape, FREE_POOL,
-};
+use super::{signature, Area, AreaError, AreaFlags, Failure, Handler, Id, Key, Shape, FREE_POOL};
 
 /// The most pages one grow handler call names: a larger grow runs in steps of
 /// this many, as the PRM describes, so a step's page block stays small.
 pub(super) const CHUNK: u32 = 63;
+
+/// Moves `frame`'s copy below its area's base `from` the first place `to`
+/// the second, held while between them so it outlives an only mapping.
+fn move_below(mmu: &mut Mmu, frame: Frame, places: Option<(u32, u32)>, access: Access) {
+    let Some((from, to)) = places else {
+        return;
+    };
+    let _ = mmu.hold(frame);
+    let _ = mmu.unmap(Table::Global, from);
+    let _ = mmu.map(Table::Global, to, frame, access);
+    let _ = mmu.release(frame);
+}
 
 /// Where a page lives, for a replacement to move it from.
 #[derive(Clone, Copy)]
@@ -353,9 +363,9 @@ impl Memory {
         }
     }
 
-    /// Unmaps the top `pages` of a contiguous or doubly mapped area, giving
-    /// them back to the free pool; a doubly mapped area's first copy then
-    /// moves up by what left.
+    /// Unmaps the top `pages` of an area laid out page by page, giving them
+    /// back to the free pool; the copies below its base then move up by what
+    /// left.
     fn drop_area_pages(&mut self, id: Id, pages: u32) {
         let Self {
             areas,
@@ -366,28 +376,28 @@ impl Memory {
         let Some(area) = areas.area_mut(id) else {
             return;
         };
-        let (base, access, doubly) = (area.base, area.access, area.doubly());
+        let (base, access, copies) = (area.base, area.access, area.copies);
         let Shape::Pages(list) = &mut area.shape else {
             return;
         };
         let old = u32::try_from(list.len()).unwrap_or(0);
         let keep = old.saturating_sub(pages);
         for (index, &frame) in (keep..).zip(&list[keep as usize..]) {
-            let _ = mmu.unmap(Table::Global, base + index * PAGE_SIZE);
-            if doubly {
-                let _ = mmu.unmap(Table::Global, lower_copy(base, old, index));
+            for address in copies.places(base, old, index).into_iter().flatten() {
+                let _ = mmu.unmap(Table::Global, address);
             }
             records.free(frame);
         }
         list.truncate(keep as usize);
-        if doubly {
+        if copies.below() {
             // Moving up, each page lands where one above it was, so the
             // highest moves first; the area's reservation is its own, so
             // the place left is free.
             for (index, &frame) in list.iter().enumerate().rev() {
                 let index = u32::try_from(index).unwrap_or(0);
-                let _ = mmu.unmap(Table::Global, lower_copy(base, old, index));
-                let _ = mmu.map(Table::Global, lower_copy(base, keep, index), frame, access);
+                let [_, from] = copies.places(base, old, index);
+                let [_, to] = copies.places(base, keep, index);
+                move_below(mmu, frame, from.zip(to), access);
             }
         }
     }
@@ -514,7 +524,7 @@ impl Memory {
             self.forget_pages(frames);
             return Err(AreaError::BadDynamicArea);
         };
-        let (base, access, doubly) = (area.base, area.access, area.doubly());
+        let (base, access, copies) = (area.base, area.access, area.copies);
         let Shape::Pages(list) = &mut area.shape else {
             self.forget_pages(frames);
             return Err(AreaError::NotAllMoved);
@@ -526,48 +536,43 @@ impl Memory {
         let old = u32::try_from(list.len()).unwrap_or(0);
         let new = old + u32::try_from(frames.len()).unwrap_or(0);
         // Moving down, the highest page lands where the lowest was, so each
-        // of the first copies moves after the one below it has; the new
-        // pages' first copies go where the old ones were.
-        if doubly {
+        // copy below the base moves after the one below it has; the new
+        // pages' copies there go where the old ones were.
+        if copies.below() {
             for (index, &frame) in (0u32..).zip(list.iter()) {
-                let _ = mmu.unmap(Table::Global, lower_copy(base, old, index));
-                let _ = mmu.map(Table::Global, lower_copy(base, new, index), frame, access);
+                let [_, was] = copies.places(base, old, index);
+                let [_, now] = copies.places(base, new, index);
+                move_below(mmu, frame, was.zip(now), access);
             }
         }
         let mut mapped = 0;
         let mut failed = false;
-        for (index, &frame) in (old..).zip(frames) {
-            if mmu
-                .map(Table::Global, base + index * PAGE_SIZE, frame, access)
-                .is_err()
-            {
-                failed = true;
-                break;
-            }
-            if doubly
-                && mmu
-                    .map(Table::Global, lower_copy(base, new, index), frame, access)
-                    .is_err()
-            {
-                let _ = mmu.unmap(Table::Global, base + index * PAGE_SIZE);
-                failed = true;
-                break;
+        'frames: for (index, &frame) in (old..).zip(frames) {
+            let places = copies.places(base, new, index);
+            for (done, address) in places.into_iter().flatten().enumerate() {
+                if mmu.map(Table::Global, address, frame, access).is_err() {
+                    for address in places.into_iter().flatten().take(done) {
+                        let _ = mmu.unmap(Table::Global, address);
+                    }
+                    failed = true;
+                    break 'frames;
+                }
             }
             mapped += 1;
         }
         if failed {
             for (index, _) in (old..).zip(&frames[..mapped]) {
-                let _ = mmu.unmap(Table::Global, base + index * PAGE_SIZE);
-                if doubly {
-                    let _ = mmu.unmap(Table::Global, lower_copy(base, new, index));
+                for address in copies.places(base, new, index).into_iter().flatten() {
+                    let _ = mmu.unmap(Table::Global, address);
                 }
             }
-            if doubly {
+            if copies.below() {
                 // Back up, the highest first, to where they were.
                 for (index, &frame) in list.iter().enumerate().rev() {
                     let index = u32::try_from(index).unwrap_or(0);
-                    let _ = mmu.unmap(Table::Global, lower_copy(base, new, index));
-                    let _ = mmu.map(Table::Global, lower_copy(base, old, index), frame, access);
+                    let [_, was] = copies.places(base, new, index);
+                    let [_, now] = copies.places(base, old, index);
+                    move_below(mmu, frame, was.zip(now), access);
                 }
             }
             self.forget_pages(frames);
@@ -611,7 +616,8 @@ impl Memory {
         guest: &mut G,
     ) -> Result<(), AreaError> {
         let area = self.areas.area(id).ok_or(AreaError::BadDynamicArea)?;
-        let (size, flags, handler, base) = (area.size(), area.flags, area.handler, area.base);
+        let (size, flags, handler) = (area.size(), area.flags, area.handler);
+        let (base, copies) = (area.base, area.copies);
         let bytes = count * PAGE_SIZE;
         let mut block = [PageEntry {
             page: None,
@@ -619,8 +625,10 @@ impl Memory {
             physical: 0,
         }; CHUNK as usize];
         let block = &mut block[..count as usize];
+        let grown = size / PAGE_SIZE + count;
         for (index, entry) in (size / PAGE_SIZE..).zip(block.iter_mut()) {
-            entry.logical = base + index * PAGE_SIZE;
+            let [above, below] = copies.places(base, grown, index);
+            entry.logical = above.or(below).unwrap_or(base);
         }
         // A DMA area's pages are the kernel's to choose; its handler sees
         // them, and may still refuse.
@@ -881,10 +889,7 @@ impl Memory {
             ],
             Holder::Area { area, index } => match self.areas.area(area) {
                 Some(area) => match &area.shape {
-                    Shape::Pages(_) => {
-                        let (upper, lower) = area.addresses(index);
-                        [Some(global(upper)), lower.map(global)]
-                    }
+                    Shape::Pages(_) => area.places(index).map(|place| place.map(global)),
                     Shape::Sparse { .. } => [Some(global(area.base + index * PAGE_SIZE)), None],
                     Shape::Pmp(pool) => [
                         pool.window_of(index)

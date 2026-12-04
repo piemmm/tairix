@@ -14,7 +14,29 @@ fn screen(mode: u32, size: u32) -> Screen {
         selector_copy: 0,
         check_copy: 0,
         lent: false,
+        programmed: 0,
+        laid_out: 0,
     }
+}
+
+#[test]
+fn moving_the_screen_shown_tells_the_video_hardware_and_writing_elsewhere_does_not() {
+    let mut s = screen(1, 0x14000);
+    s.set_bank(true, 2);
+    assert_eq!(s.programmed, 0, "the bank written");
+    s.set_bank(false, 2);
+    s.set_base(false, true, 0x100);
+    s.hardware_scroll(true, 8);
+    assert_eq!(s.programmed, 3);
+    s.set_base(true, false, 0x200);
+    assert_eq!(s.programmed, 3);
+    assert_eq!(s.laid_out, 0, "the memory where it was");
+    s.bounded();
+    assert_eq!(
+        (s.programmed, s.laid_out),
+        (4, 1),
+        "laid out, and so placed"
+    );
 }
 
 #[test]

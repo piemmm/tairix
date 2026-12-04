@@ -251,6 +251,15 @@ fn the_shared_session_command_is_offered_only_where_allowed() {
 }
 
 #[test]
+fn a_machine_mode_session_offers_no_other_program_to_run() {
+    let tasks = Tasks::new(Kind::Machine(Machine::Archimedes), 4 << 20, false);
+    let labels = labels(&tasks);
+    assert!(!labels.contains(&String::from("Run…")), "{labels:?}");
+    assert!(labels.contains(&String::from("Quit")));
+    assert!(tasks.title().contains("machine mode"));
+}
+
+#[test]
 fn a_task_is_chosen_by_its_row_and_pausing_and_quitting_act_on_it() {
     let mut tasks = Tasks::new(Kind::Shared, 64 << 20, true);
     tasks.launched(task(1, "BASIC"));

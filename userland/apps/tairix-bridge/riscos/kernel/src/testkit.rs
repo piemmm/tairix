@@ -195,12 +195,25 @@ pub(crate) fn boot_with(
     seconds: u64,
     modules: &'static [&'static crate::module::Builtin],
 ) -> Session {
-    boot_made(layout, zone, seconds, modules, None)
+    boot_made(layout, zone, seconds, modules, None, None)
 }
 
 /// A session on `layout` that does `show` before its host waits in place.
 pub(crate) fn boot_showing(layout: &'static Layout, show: crate::os::Show) -> Session {
-    boot_made(layout, tairix_tz::Zone::UTC, 0, &[], Some(show))
+    boot_made(layout, tairix_tz::Zone::UTC, 0, &[], Some(show), None)
+}
+
+/// A session in machine mode modelling `machine`, in its layout with 4 MiB
+/// of RAM and no chips.
+pub(crate) fn boot_machine(machine: crate::machine::Machine) -> Session {
+    boot_made(
+        &crate::memory::layout::ARCHIMEDES,
+        tairix_tz::Zone::UTC,
+        0,
+        &[],
+        None,
+        Some(machine),
+    )
 }
 
 fn boot_made(
@@ -209,6 +222,7 @@ fn boot_made(
     seconds: u64,
     modules: &'static [&'static crate::module::Builtin],
     show: Option<crate::os::Show>,
+    machine: Option<crate::machine::Machine>,
 ) -> Session {
     let clock = Rc::new(Cell::new(0));
     let stop_after = Rc::new(Cell::new(None));
@@ -225,9 +239,13 @@ fn boot_made(
         debugging: Rc::clone(&debugging),
         epoch: MILLENNIUM + 100 * seconds,
     };
+    let ceiling = match machine {
+        Some(_) => Ceiling::of_pages(1024).expect("a ceiling of 4 MiB"),
+        None => Ceiling::derive(256 * 1024 * 1024),
+    };
     let config = Config {
         layout,
-        ceiling: Ceiling::derive(256 * 1024 * 1024),
+        ceiling,
         memo_pages: 16,
         host: Box::new(host),
         vdu: None,
@@ -238,6 +256,8 @@ fn boot_made(
         log: &tairix_log::DiscardSink,
         cache_key: tairix_hash::HashSeed::UNKEYED,
         show,
+        machine,
+        chips: None,
     };
     let kernel = match Kernel::new(config) {
         Ok(kernel) => kernel,

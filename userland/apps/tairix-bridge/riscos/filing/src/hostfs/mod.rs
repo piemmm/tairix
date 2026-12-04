@@ -164,9 +164,10 @@ pub fn host_bytes(ceiling: u64) -> u64 {
     cache::ReadCache::most(ceiling).saturating_add(scrap::bound(ceiling))
 }
 
-/// The names the memory discs have.
+/// The names the memory discs have, which no root's disc takes.
 const SCRAP: &str = "Scrap";
 const CHOICES: &str = "Choices";
+pub(crate) const MEMORY_DISCS: [&str; 2] = [SCRAP, CHOICES];
 
 /// Where a session keeps its own RISC OS files.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -301,6 +302,37 @@ struct Roots {
     own: bool,
     /// Their discs' names.
     discs: Vec<Vec<u8>>,
+}
+
+/// The session's roots asked for again, each disc a root added since the
+/// session started taken in its place: what a disc a launch handed over is
+/// found by. A relay that waits for its reply waits here.
+fn refresh_discs(os: &mut Os<'_>) -> Result<(), Fail> {
+    let mut request = Vec::new();
+    Request::Roots.encode(&mut request);
+    let mut reply = Vec::new();
+    if !os.relay(&request, &mut reply, false)? {
+        return Ok(());
+    }
+    let Some(Reply::Roots { discs: roots, .. }) = Reply::decode(&reply, &Request::Roots) else {
+        return Ok(());
+    };
+    with(os, |state| {
+        let known = state
+            .discs
+            .iter()
+            .filter(|disc| matches!(disc.place, Place::Relay(_)))
+            .count();
+        for (number, name) in (0..).zip(roots).skip(known) {
+            if state.discs.try_reserve(1).is_err() {
+                break;
+            }
+            state.discs.push(Disc {
+                name,
+                place: Place::Relay(number),
+            });
+        }
+    })
 }
 
 /// The session's roots: none where the session has no relay, or it answers

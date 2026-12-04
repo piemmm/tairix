@@ -84,6 +84,7 @@ requirements.
 | P19 | volume shortcuts: a `/Storage` volume dropped on the desktop is a link to its identity, opened as Storage opens it and drawn faded while absent (§4) | done |
 | P20 | drive icons for the classes the `files.desktop.*` settings tick, `/` as the system drive, each kept under its volume, with *Eject*, *Title* and a refused *Move to Trash* (§4, §7) | done |
 | P21 | selecting several icons as a file-manager window does: a band dragged over the backdrop, Control and Shift presses, the selection carried together, and the one-icon verbs saying several are selected (§4) | done |
+| P22 | RISC OS applications on the desktop: one runs on a double-click through the bundle claiming them and opens as a folder by *Open as Folder*, and each the listing shows is registered with the desktop's registry (`plans/RISCOS-EMULATOR.md` RO32) | done |
 
 §8 records the capability that is absent.
 

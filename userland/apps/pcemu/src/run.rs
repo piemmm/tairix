@@ -4620,7 +4620,10 @@ mod program {
                         None => drop(File::from_delegation(grant)),
                     }
                 }
-                Ok(Some(tairix_window::Target::Document { name, grant, .. })) => {
+                Ok(Some(
+                    tairix_window::Target::Document { name, grant, .. }
+                    | tairix_window::Target::Application { name, grant, .. },
+                )) => {
                     drop(File::from_delegation(grant));
                     app::report(
                         APP_NAME,

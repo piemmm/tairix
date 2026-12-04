@@ -11,8 +11,9 @@ use tairix_abi::time::Time64;
 use tairix_geometry::Rect;
 
 use super::{
-    application_picture, boot_sprite_files, is_application_path, SpriteNames,
-    MAX_APPLICATION_PICTURE_BYTES, MAX_APPLICATION_SPRITES_BYTES, MAX_BOOT_BYTES, MAX_SPRITE_FILES,
+    application_picture, boot_claims, boot_sprite_files, is_application_path, BootClaims,
+    SpriteNames, MAX_APPLICATION_PICTURE_BYTES, MAX_APPLICATION_SPRITES_BYTES, MAX_BOOT_BYTES,
+    MAX_CLAIMS, MAX_SPRITE_FILES,
 };
 use crate::artwork::{ArtworkRasteriser, ArtworkReader};
 use crate::picture::Fitted;
@@ -23,6 +24,67 @@ const SIDE: u32 = 4;
 
 fn files(boot: &str) -> Vec<String> {
     boot_sprite_files(boot.as_bytes())
+}
+
+#[test]
+fn the_run_types_a_boot_file_sets_are_its_claims_each_once() {
+    let claims = boot_claims(
+        b"Set Edit$Dir <Obey$Dir>\n\
+          Set Alias$@RunType_FFF /<Edit$Dir>.!Run %%*0\n\
+          set alias$@runtype_feb /<Edit$Dir>.!Run %%*0\n\
+          Set Alias$@RunType_FFF /<Edit$Dir>.!Run %%*0\n\
+          Set File$Type_FFF Text\n\
+          IconSprites <Edit$Dir>.!Sprites\n",
+    );
+    assert_eq!(
+        claims,
+        BootClaims {
+            filetypes: vec![0xFFF, 0xFEB],
+            resource: false,
+        }
+    );
+}
+
+#[test]
+fn an_unset_run_type_is_no_claim_and_a_bad_filetype_none_at_all() {
+    let claims = boot_claims(
+        b"Set Alias$@RunType_FFD x\nUnset Alias$@RunType_FFD\n\
+          Set Alias$@RunType_XYZ x\nSet Alias$@RunType_1000 x\nSet Alias$@RunType_ff8 x\n",
+    );
+    assert_eq!(claims.filetypes, [0xFF8]);
+}
+
+#[test]
+fn a_resource_sets_the_system_or_font_path_however_it_is_guarded() {
+    let fonts = boot_claims(b"If \"<Font$Path>\" = \"\" Then Set Font$Path <Obey$Dir>.\n");
+    assert!(fonts.resource);
+    let system = boot_claims(b"SetMacro System$Path <Obey$Dir>.\n");
+    assert!(system.resource);
+    assert!(!boot_claims(b"Set Edit$Path <Obey$Dir>.\n").resource);
+}
+
+#[test]
+fn many_claims_neither_crowd_out_other_variables_nor_pass_the_bound() {
+    let mut boot = String::new();
+    for filetype in 0..0x40 {
+        let _ = writeln!(boot, "Set Alias$@RunType_{filetype:03X} x");
+        let _ = writeln!(boot, "Set File$Type_{filetype:03X} T{filetype}");
+    }
+    boot.push_str("Set Font$Path <Obey$Dir>.\n");
+    let claims = boot_claims(boot.as_bytes());
+    assert_eq!(claims.filetypes.len(), MAX_CLAIMS);
+    assert_eq!(claims.filetypes[0], 0);
+    assert!(claims.resource, "read to the end");
+}
+
+#[test]
+fn an_overlong_or_binary_boot_file_claims_nothing() {
+    let long = "Set Alias$@RunType_FFF x\n".repeat(MAX_BOOT_BYTES / 20);
+    assert_eq!(boot_claims(long.as_bytes()), BootClaims::default());
+    assert_eq!(
+        boot_claims(b"Set Alias$@RunType_FFF x\n\x01"),
+        BootClaims::default()
+    );
 }
 
 #[test]

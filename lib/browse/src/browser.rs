@@ -1378,6 +1378,7 @@ impl<S: DirectorySource> Browser<S> {
         let entry = entries.get(index).ok_or(BrowseError::NoSuchEntry)?;
         let kind = entry.kind();
         let name = String::from(entry.name());
+        let riscos_application = entry.is_riscos_application();
         // A bundle browsed rather than run is a directory like any other, and
         // is descended by its own name — through the link, when it is one.
         if intent == BundleIntent::Browse && kind.is_bundle() {
@@ -1402,6 +1403,13 @@ impl<S: DirectorySource> Browser<S> {
             .as_deref()
             .is_some_and(|target| tairix_path::names_another_root(target) == Ok(true));
         let elsewhere = launch.clone().filter(|_| crosses);
+        if riscos_application && intent == BundleIntent::Launch {
+            let path = match kind {
+                EntryKind::Link(_) => launch.ok_or(BrowseError::Source(Errno::NotFound))?,
+                _ => self.child_target_path(&name)?,
+            };
+            return Ok(Activation::LaunchRiscOsApplication { path });
+        }
         match kind {
             EntryKind::Directory | EntryKind::Link(LinkTarget::Directory) => {
                 match elsewhere {

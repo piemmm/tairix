@@ -9436,6 +9436,7 @@ fn the_window_host_relays_a_declaration_and_its_withdrawal() {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         tairix_window::WindowHost::app_bar_declared(&mut host, owner, &app_bar(AppBarClick::Open))
             .expect("the session lists it");
@@ -9462,6 +9463,7 @@ fn the_window_host_relays_a_declaration_and_its_withdrawal() {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         tairix_window::WindowHost::app_bar_withdrawn(&mut host, owner);
     }
@@ -10619,6 +10621,7 @@ fn the_window_host_hands_on_only_a_documents_folder_its_manifest_names() {
         clipboard: &mut crate::clipboard::NoClipboard,
         authorise: None,
         documents: &mut manifests,
+        riscos: &mut crate::riscos::NoRiscOs::default(),
     };
     let mut ask = |app: Option<&tairix_abi::AppIdentity>| {
         tairix_window::WindowHost::documents_folder_requested(&mut host, 5, owner, app)
@@ -11516,6 +11519,10 @@ impl DocumentRelay for RefusingRelay {
     fn decline(&mut self, _: u64, _: ProcId) {}
 
     fn locate(&mut self, _: u64, _: ProcId) -> Result<String, Errno> {
+        Err(Errno::NotSupported)
+    }
+
+    fn path_of(&mut self, _: u32) -> Result<String, Errno> {
         Err(Errno::NotSupported)
     }
 }
@@ -17463,6 +17470,7 @@ fn desktop_info_reports_compositor_state() {
         clipboard: &mut crate::clipboard::NoClipboard,
         authorise: None,
         documents: &mut crate::documents::NoDocuments,
+        riscos: &mut crate::riscos::NoRiscOs::default(),
     };
 
     // What an application is actually handed, whole: the record is one
@@ -17525,6 +17533,7 @@ fn with_window_host<R>(
         clipboard: &mut crate::clipboard::NoClipboard,
         authorise: None,
         documents: &mut crate::documents::NoDocuments,
+        riscos: &mut crate::riscos::NoRiscOs::default(),
     };
     body(&mut host)
 }
@@ -17866,6 +17875,7 @@ fn no_tool_window_opens_while_the_seat_is_held() {
         clipboard: &mut crate::clipboard::NoClipboard,
         authorise: None,
         documents: &mut crate::documents::NoDocuments,
+        riscos: &mut crate::riscos::NoRiscOs::default(),
     };
     assert_eq!(host.tool_opened(3, &spec), Err(Errno::SeatBusy));
     assert_eq!(host.windows.wm_id(3), None);
@@ -18041,6 +18051,7 @@ fn no_application_menu_opens_under_a_carried_drag() {
         clipboard: &mut crate::clipboard::NoClipboard,
         authorise: None,
         documents: &mut crate::documents::NoDocuments,
+        riscos: &mut crate::riscos::NoRiscOs::default(),
     };
     let anchor = WindowRegion::new(0, 0, 10, 10).expect("an anchor");
     assert_eq!(host.menu_open_requested(1, 5, anchor, &rows), Ok(()));

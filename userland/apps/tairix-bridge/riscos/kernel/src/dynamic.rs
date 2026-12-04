@@ -28,7 +28,7 @@ const MOVING_MEMORY: u32 = 257;
 /// reserved.
 const RESV: u32 = u32::from_le_bytes(*b"RESV");
 /// A handler page block's entry.
-const ENTRY: u32 = 12;
+const ENTRY: u32 = crate::memory::PAGE_ENTRY_BYTES;
 /// A service's 64-bit page block entry.
 const ENTRY_64: u32 = 20;
 

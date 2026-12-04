@@ -15,6 +15,7 @@ use tairix_reclaim::PressureBand;
 use tairix_riscos_kernel::audio;
 use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::input::InputEvent;
+use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::os::{BootError, Ending, Host, Pulse, CENTISECOND_NS};
 use tairix_riscos_kernel::relay::{Relayed, Side};
 use tairix_sandbox::wire::Writer;
@@ -71,9 +72,17 @@ impl End {
 /// A command the run loop applies, kept from where it arrived.
 #[derive(Debug)]
 pub(super) enum Kept {
-    Launch { serial: u32, line: Vec<u8> },
-    Boot { serial: u32 },
-    Quit { context: Context },
+    Launch {
+        serial: u32,
+        line: Vec<u8>,
+        profile: Option<Bits>,
+    },
+    Boot {
+        serial: u32,
+    },
+    Quit {
+        context: Context,
+    },
 }
 
 /// A relay outstanding: the context it was made for, whether that context
@@ -634,8 +643,16 @@ impl Taken {
                 serial,
                 reply: Reply::Failed,
             },
-            Command::Launch { serial, line } => match owned(line) {
-                Some(line) => Self::Kept(Kept::Launch { serial, line }),
+            Command::Launch {
+                serial,
+                line,
+                profile,
+            } => match owned(line) {
+                Some(line) => Self::Kept(Kept::Launch {
+                    serial,
+                    line,
+                    profile,
+                }),
                 None => Self::Unheld { serial },
             },
             Command::Quit { context } => Self::Kept(Kept::Quit { context }),

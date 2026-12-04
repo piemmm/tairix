@@ -108,6 +108,48 @@ fn each_root_and_scrap_and_transfer_are_discs_of_hostfs() {
     assert!(missing.is_err(), "no such disc: {missing:?}");
 }
 
+/// A folder handed over once the session runs is a disc a program finds by
+/// its name, the session's roots asked for again when a name misses.
+#[test]
+fn a_disc_handed_over_once_the_session_runs_is_found_by_its_name() {
+    let tree = Tree::new()
+        .dir("/docs")
+        .dir("/edit")
+        .file("/edit/!Run,feb", b"Echo Edit\n");
+    let mut session = session(&tree, &[("/docs", "RISC OS", true)]);
+    let missing = info(&mut session.kernel.os(), b"HostFS::!Edit.$");
+    assert!(missing.is_err(), "not yet handed over: {missing:?}");
+    let edit = Given {
+        dir: tree.open_dir("/edit", false).expect("a root"),
+        name: String::from("!Edit"),
+        writable: false,
+    };
+    let node = tairix_abi::FileId {
+        volume: [2; 16],
+        node: 9,
+    };
+    {
+        let mut server = session.server.borrow_mut();
+        let mut adding = server.adding();
+        let (disc, added) = adding.add_root(edit, node).expect("room for it");
+        assert_eq!((disc.as_slice(), added), (&b"!Edit"[..], true));
+        adding.commit();
+    }
+    let mut os = session.kernel.os();
+    assert_eq!(
+        info(&mut os, b"HostFS::!Edit.$").map(|info| info.0),
+        Ok(2),
+        "its root, found once asked for again"
+    );
+    let (kind, load_word, _, _) = info(&mut os, b"HostFS::!Edit.$.!Run").expect("its !Run");
+    assert_eq!((kind, (load_word >> 8) & 0xFFF), (1, 0xFEB));
+    assert_eq!(
+        canonical(&mut os, b"HostFS:$.x"),
+        b"HostFS::RISC\xA0OS.$.x",
+        "the first disc is still the default"
+    );
+}
+
 #[test]
 fn a_file_saved_through_hostfs_is_the_hosts_and_loads_back() {
     let tree = Tree::new()
@@ -282,11 +324,15 @@ fn a_delivered_file_is_read_from_transfer() {
     let file = tree
         .open_file("/drop/Note.txt", false, false)
         .expect("the dropped file");
-    let path = session
-        .server
-        .borrow_mut()
-        .deliver("Note.txt", file, false)
-        .expect("delivered");
+    let mut path = Vec::new();
+    {
+        let mut server = session.server.borrow_mut();
+        let mut adding = server.adding();
+        adding
+            .deliver("Note.txt", file, false, &mut path)
+            .expect("delivered");
+        adding.commit();
+    }
     assert_eq!(path, b"HostFS::Transfer.$.1.Note/txt");
     let mut os = session.kernel.os();
     let (kind, load_word, _, length) = info(&mut os, &path).expect("its info");

@@ -100,6 +100,14 @@ pub enum Unmodelled {
         /// Whether the access was a write.
         write: bool,
     },
+    /// An access the memory system does not model: a load, a store or the
+    /// fetch of the instruction itself.
+    Access {
+        /// The address the instruction reached.
+        address: u32,
+        /// Whether the access was a write.
+        write: bool,
+    },
 }
 
 /// Why a run stopped.
@@ -331,11 +339,7 @@ impl Cpu {
         self.next = self.advance(pc, 4);
         let fetched = match bus.fetch(pc, self.mode.privileged()) {
             Ok(fetched) => fetched,
-            Err(abort) => {
-                self.prefetch_abort(Fault::Bus(abort), pc, pc);
-                self.pc = self.next;
-                return Step::ran();
-            }
+            Err(abort) => return self.fetch_refused(abort, pc, pc),
         };
         let profile = self.profile;
         let decoded = self.memo.decoded(fetched.page, pc, fetched.word, |word| {
@@ -344,6 +348,24 @@ impl Cpu {
         self.note_return(decoded);
         let flow = self.dispatch(bus, decoded, fetched.host);
         self.finish(flow)
+    }
+
+    /// The instruction at `pc` whose fetch from `address` the bus refused:
+    /// the prefetch abort taken, or the run stopped at it where the memory
+    /// system does not model the fetch.
+    fn fetch_refused(&mut self, abort: Abort, address: u32, pc: u32) -> Step {
+        if abort == Abort::Unmodelled {
+            return Step::stopped(
+                Stop::Unmodelled(Unmodelled::Access {
+                    address,
+                    write: false,
+                }),
+                false,
+            );
+        }
+        self.prefetch_abort(Fault::Bus(abort), address, pc);
+        self.pc = self.next;
+        Step::ran()
     }
 
     /// A boundary under the debug unit: an interrupt that is `due` taken
@@ -381,11 +403,7 @@ impl Cpu {
         self.it_written = false;
         let (halfwords, page) = match self.fetch_thumb(bus, pc) {
             Ok(fetched) => fetched,
-            Err((abort, address)) => {
-                self.prefetch_abort(Fault::Bus(abort), address, pc);
-                self.pc = self.next;
-                return Step::ran();
-            }
+            Err((abort, address)) => return self.fetch_refused(abort, address, pc),
         };
         let profile = self.profile;
         let in_block = self.cpsr & (psr::IT_LOW | psr::IT_HIGH) != 0;

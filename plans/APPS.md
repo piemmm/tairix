@@ -809,6 +809,13 @@ deliberately no way to ask the session to open a path on an application's
 behalf. A path confers no access as before: the application opens it under its
 own authority, exactly as it would an argument.
 
+A RISC OS application folder is handed over the same way, confined beneath
+itself (`HandOverTarget::Application`), and a RISC OS document with the
+registry key of the claimant to boot first
+(`HandOverTarget::RegisteredDocument`); the session queues each launch's
+folders and target as one group, and answers `Started` when it started the
+handler and holds the group for it (`plans/RISCOS-EMULATOR.md` §14 RO32).
+
 ## 10.2 An application on the icon bar ends only on *Quit*
 
 Every application holding an icon-bar slot outlives its windows: closing the

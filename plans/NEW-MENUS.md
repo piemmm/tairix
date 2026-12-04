@@ -23,6 +23,7 @@ Binding under `AGENTS.md` (§3, §15.18).
 | M9 | The *Info* child is a sheet, and dies with its application | **done** |
 | M10 | Every row states its function: the closed `AppMenuSymbol` vocabulary, a mark gutter beside the icon column, the danger hue on a destructive row's symbol, glyphs rasterised once per chain | done |
 | M11 | A row whose work is done in place may be chosen with the chain kept up: a secondary click chooses it and lights it a moment, the owner restates the rows, and every answer names the revision of the rows it was chosen from | done |
+| M12 | A row may name a RISC OS application folder, drawn by its sprite (`AppMenuItem::with_icon_riscos_application`); a row names a bundle, a class asset or a folder, never two (`plans/RISCOS-EMULATOR.md` RO32) | done |
 
 Open decisions: none. Decision 4 is **settled** by the owner — floating chrome
 moves to 80% opacity as one shared value, and the blur stays the one the

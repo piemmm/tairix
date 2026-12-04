@@ -18,7 +18,8 @@ mod slots;
 use tairix_collections::TryReserveError;
 use tairix_riscos_arm::bus::Bus;
 use tairix_riscos_arm::mmu::{
-    Access, Frame, FrameKind, Mmu, MmuError, Rights, Space, Table, FRAME_WORDS, PAGE_SIZE,
+    Access, Frame, FrameKind, Mmu, MmuError, Physical, Rights, Space, Table, Zones, FRAME_WORDS,
+    PAGE_SIZE,
 };
 
 pub use areas::{
@@ -27,7 +28,7 @@ pub use areas::{
     FONT_CACHE, FREE_POOL, RAM_DISC, RMA, SCREEN, SPRITES, SYSTEM, SYSTEM_HEAP, TITLE,
 };
 pub(crate) use areas::{CANT_GET_PHYSICAL, PAGE_RESERVED};
-pub use guest::{Allowed, Guest, GuestError, PageEntry, Service};
+pub use guest::{Allowed, Guest, GuestError, PageEntry, Service, PAGE_ENTRY_BYTES};
 use layout::{Layout, COMPATIBILITY, HIGH_ZERO_PAGE, SCRATCH, ZERO_PAGE_SIZE};
 pub use map::{find_access_privilege, privilege_rights, rights_bits, ReserveError, RESERVED};
 use policy::Ceiling;
@@ -171,9 +172,18 @@ impl Pages {
     }
 }
 
-/// A frame the kernel holds for itself, which no area may take.
-fn kernel_frame(mmu: &mut Mmu, pages: &mut Pages, kind: FrameKind) -> Result<Frame, MemoryError> {
-    let frame = mmu.allocate(kind)?;
+/// A frame the kernel holds for itself, which no area may take: a host
+/// frame from `host_from` up where the layout keeps them past the RAM.
+fn kernel_frame(
+    mmu: &mut Mmu,
+    pages: &mut Pages,
+    kind: FrameKind,
+    host_from: Option<Frame>,
+) -> Result<Frame, MemoryError> {
+    let frame = match host_from.filter(|_| kind == FrameKind::Host) {
+        Some(from) => mmu.allocate_from(from, kind)?,
+        None => mmu.allocate(kind)?,
+    };
     let held = pages.hold(frame, Holder::Kernel).and_then(|()| {
         pages
             .get_mut(frame.number())
@@ -189,7 +199,39 @@ fn kernel_frame(mmu: &mut Mmu, pages: &mut Pages, kind: FrameKind) -> Result<Fra
 
 /// A memory frame the kernel holds for itself.
 fn kernel_page(mmu: &mut Mmu, pages: &mut Pages) -> Result<Frame, MemoryError> {
-    kernel_frame(mmu, pages, FrameKind::Memory)
+    kernel_frame(mmu, pages, FrameKind::Memory, None)
+}
+
+/// A machine's physically mapped RAM: read, written and run by the
+/// privileged modes alone, as MEMC lets them.
+const PHYSICAL: Access = Access {
+    user: Rights::None,
+    privileged: Rights::ReadWrite,
+    execute: true,
+};
+
+/// The MMU for `layout` under `ceiling`: for a machine's, the RAM shown
+/// through its physical window, allocation leaving the frames video DMA
+/// reaches to the screen, and room past the RAM for the host pages, which
+/// are its ROM and not its memory. The first frame a host page takes there.
+fn machine_mmu(layout: &Layout, ceiling: Ceiling) -> Result<(Mmu, Option<Frame>), MemoryError> {
+    let Some(physical) = layout.physical.clone() else {
+        return Ok((Mmu::new(ceiling.pages())?, None));
+    };
+    let ram = ceiling.pages();
+    let rom = (layout.host.end - layout.host.start) / PAGE_SIZE;
+    let mut mmu = Mmu::new(ram.saturating_add(rom))?;
+    mmu.set_zones(Zones {
+        floor: layout.dma_frames,
+        memory: ram,
+    });
+    mmu.set_physical(Some(Physical {
+        base: physical.start,
+        span: physical.end - physical.start,
+        frames: ram.max(1),
+        access: PHYSICAL,
+    }))?;
+    Ok((mmu, Some(Frame::new(ram))))
 }
 
 /// A session's address space.
@@ -205,6 +247,9 @@ pub struct Memory {
     compatibility_on: bool,
     /// Where the next host page goes.
     host_next: u32,
+    /// The first frame a host page takes, in a layout that keeps them past
+    /// the RAM.
+    host_from: Option<Frame>,
     /// The host's accesses go untold to a debugger's watches.
     quiet: bool,
     pages: Pages,
@@ -223,7 +268,7 @@ impl Memory {
     /// ScratchSpace, the compatibility page and the stacks made, no slot and
     /// no area yet.
     pub fn new(layout: &'static Layout, ceiling: Ceiling) -> Result<Self, MemoryError> {
-        let mut mmu = Mmu::new(ceiling.pages())?;
+        let (mut mmu, host_from) = machine_mmu(layout, ceiling)?;
         let mut pages = Pages {
             records: alloc::vec::Vec::new(),
         };
@@ -267,6 +312,7 @@ impl Memory {
             compatibility,
             compatibility_on: true,
             host_next: layout.host.start,
+            host_from,
             quiet: false,
             pages,
             slots: slots::Slots::new(),
@@ -282,6 +328,29 @@ impl Memory {
     #[must_use]
     pub const fn layout(&self) -> &'static Layout {
         self.layout
+    }
+
+    /// Attaches a machine's chips: `device` answering in `range` where the
+    /// tables map nothing, and `guards` refused wherever they fall.
+    pub(crate) fn attach_chips(
+        &mut self,
+        device: alloc::boxed::Box<dyn tairix_riscos_arm::mmu::Device>,
+        range: core::ops::Range<u32>,
+        guards: &[tairix_riscos_arm::bus::Watch],
+    ) -> Result<(), MemoryError> {
+        let guards = tairix_util::fallible::collected(guards.len(), guards.iter().copied())
+            .ok_or(MemoryError::NoMemory)?;
+        self.mmu
+            .attach(device, range)
+            .map_err(|_| MemoryError::NoMemory)?;
+        self.mmu.set_guards(guards);
+        Ok(())
+    }
+
+    /// The chips' device, as the type its maker gave it.
+    pub fn device_mut<T: core::any::Any>(&mut self) -> Option<&mut T> {
+        let device: &mut dyn core::any::Any = self.mmu.device_mut()?;
+        device.downcast_mut()
     }
 
     /// The bus the processor runs through: the address space as the guest
@@ -383,17 +452,19 @@ impl Memory {
         self.mmu.used()
     }
 
-    /// The free pool, in pages: the ceiling less every page in use.
+    /// The free pool, in pages: the ceiling less every page of the RAM in
+    /// use.
     #[must_use]
     pub fn free_pages(&self) -> u32 {
-        self.ceiling.pages().saturating_sub(self.mmu.used())
+        self.ceiling.pages().saturating_sub(self.mmu.used_memory())
     }
 
     /// Lowers the ceiling. Pages in use past it stay; growth waits until
-    /// fewer are.
+    /// fewer are. A machine's host pages keep their room past the RAM.
     pub fn lower_ceiling(&mut self, bytes: u64) {
+        let rom = self.mmu.limit().saturating_sub(self.ceiling.pages());
         self.ceiling = self.ceiling.lowered(bytes);
-        self.mmu.set_limit(self.ceiling.pages());
+        self.mmu.set_limit(self.ceiling.pages().saturating_add(rom));
     }
 
     /// Zero page's frames, for the kernel to keep its workspace in.
@@ -459,17 +530,21 @@ impl Memory {
             .and_then(|bytes| address.checked_add(bytes))
             .filter(|&end| end <= self.layout.host.end)
             .ok_or(MemoryError::HostFull)?;
-        if pages > self.free_pages() {
+        // A machine's host pages are its ROM: their room past the RAM is the
+        // host window's, which the bound above keeps them in.
+        if self.host_from.is_none() && pages > self.free_pages() {
             return Err(MemoryError::NoMemory);
         }
         self.mmu.reserve(Table::Global, address..end)?;
         let mut frames = alloc::vec::Vec::new();
+        let host_from = self.host_from;
         let taken = frames
             .try_reserve_exact(pages as usize)
             .map_err(MemoryError::from)
             .and_then(|()| {
                 for _ in 0..pages {
-                    let frame = kernel_frame(&mut self.mmu, &mut self.pages, FrameKind::Host)?;
+                    let frame =
+                        kernel_frame(&mut self.mmu, &mut self.pages, FrameKind::Host, host_from)?;
                     frames.push(frame);
                 }
                 Ok(())
@@ -514,22 +589,10 @@ impl Memory {
         self.modules_26bit > 0 || self.slots.any_26bit()
     }
 
-    /// Maps the low pages a task of `bits` sees: zero page and ScratchSpace
-    /// for a 26-bit task, the compatibility page and ScratchSpace for a
-    /// 32-bit one.
+    /// Maps the low pages a task of `bits` sees: what it sees from zero, and
+    /// ScratchSpace.
     fn map_low(&mut self, table: Table, bits: Bits) -> Result<(), MemoryError> {
-        if bits == Bits::Bit26 {
-            for (frame, address) in self
-                .zero_page
-                .into_iter()
-                .zip((0..).step_by(PAGE_SIZE as usize))
-            {
-                self.mmu.map(table, address, frame, WORKSPACE)?;
-            }
-        } else if self.compatibility_on {
-            self.mmu
-                .map(table, COMPATIBILITY.start, self.compatibility, COMPATIBLE)?;
-        }
+        self.map_zero(table, bits)?;
         for (frame, address) in self
             .scratch
             .into_iter()
@@ -538,6 +601,32 @@ impl Memory {
             self.mmu.map(table, address, frame, WORKSPACE)?;
         }
         Ok(())
+    }
+
+    /// Maps what a task of `bits` sees from zero: zero page for a 26-bit
+    /// task, the compatibility page while it is shown for a 32-bit one.
+    fn map_zero(&mut self, table: Table, bits: Bits) -> Result<(), MemoryError> {
+        if bits == Bits::Bit26 {
+            for (frame, address) in self.zero_page.into_iter().zip(zero_page_addresses()) {
+                self.mmu.map(table, address, frame, WORKSPACE)?;
+            }
+        } else if self.compatibility_on {
+            self.mmu
+                .map(table, COMPATIBILITY.start, self.compatibility, COMPATIBLE)?;
+        }
+        Ok(())
+    }
+
+    /// Unmaps what [`Self::map_zero`] maps for a task of `bits`, whatever of
+    /// it is mapped.
+    fn unmap_zero(&mut self, table: Table, bits: Bits) {
+        if bits == Bits::Bit26 {
+            for address in zero_page_addresses().take(self.zero_page.len()) {
+                let _ = self.mmu.unmap(table, address);
+            }
+        } else if self.compatibility_on {
+            let _ = self.mmu.unmap(table, COMPATIBILITY.start);
+        }
     }
 
     /// Takes a free page into use for `holder`: the lowest free.
@@ -549,6 +638,11 @@ impl Memory {
         }
         Ok(frame)
     }
+}
+
+/// Each address of zero page's pages, from zero.
+fn zero_page_addresses() -> impl Iterator<Item = u32> {
+    (0..).step_by(PAGE_SIZE as usize)
 }
 
 #[cfg(test)]

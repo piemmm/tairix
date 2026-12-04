@@ -27,11 +27,12 @@ use tairix_fsmeta::preset::acorn::Filetype;
 use crate::network::NetworkEndpoint;
 
 /// What an activation should do when the entry turns out to be an application
-/// bundle (`<Name>.app`).
+/// bundle (`<Name>.app`) or a RISC OS application (`!Name`).
 ///
-/// A bundle is a directory that is *also* a program, so activating one is
-/// genuinely ambiguous and the user says which they meant — a plain
-/// double-click runs it, a shift-double-click opens it. Naming the intent here
+/// A bundle, like a RISC OS application, is a directory that is *also* a
+/// program, so activating one is genuinely ambiguous and the user says which
+/// they meant — a plain double-click runs it, a shift-double-click opens it,
+/// as RISC OS's Filer does. Naming the intent here
 /// keeps the dispatch-by-kind decision in the engine: the app says what the
 /// gesture meant, never what kind the entry is.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -66,6 +67,16 @@ pub enum Activation {
     /// path. The engine only names the bundle directory.
     LaunchBundle {
         /// The bundle directory's validated absolute path.
+        path: String,
+    },
+    /// The entry is a RISC OS application (a `!Name` directory, or a link to
+    /// one) at `path`, activated with [`BundleIntent::Launch`]: the caller
+    /// hands it to the bundle claiming RISC OS applications where it holds
+    /// `!Run`, which it checks off its window's loop, and otherwise browses
+    /// it with [`BundleIntent::Browse`], since RISC OS cannot run it. The
+    /// engine reads nothing inside it.
+    LaunchRiscOsApplication {
+        /// The application directory's validated absolute path.
         path: String,
     },
     /// The entry is a regular file at `path`: the caller opens it in the

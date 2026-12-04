@@ -4,6 +4,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use tairix_riscos_machine::boundary::KINDS;
+
 use super::*;
 
 fn command_bytes(command: &Command<'_>) -> Vec<u8> {
@@ -38,6 +40,7 @@ fn begin() -> Begin<'static> {
         keyboard: 48,
         font: DesktopFont::SHIPPED,
         pressure: PressureBand::Mild,
+        platform: Platform::Shared,
     }
 }
 
@@ -134,11 +137,38 @@ fn every_command_decodes_to_itself() {
         Command::Launch {
             serial: 5,
             line: &line,
+            profile: None,
         },
         Command::Quit { context: 4 },
     ] {
         let bytes = command_bytes(&command);
         assert_eq!(Command::decode(&bytes), Ok(command), "{command:?}");
+    }
+}
+
+#[test]
+fn a_launch_carries_its_profile_and_names_none_outside_the_set() {
+    for profile in [Some(Bits::Bit26), Some(Bits::Bit32)] {
+        let launch = Command::Launch {
+            serial: 6,
+            line: b"Run HostFS::!Edit.$.!Run",
+            profile,
+        };
+        assert_eq!(Command::decode(&command_bytes(&launch)), Ok(launch));
+    }
+    let mut bytes = command_bytes(&Command::Launch {
+        serial: 5,
+        line: b"Go",
+        profile: None,
+    });
+    let at = bytes.len() - b"Go".len() - BYTES_PREFIX - 1;
+    for unknown in [3, 26, 32, 0xFF] {
+        bytes[at] = unknown;
+        assert_eq!(
+            Command::decode(&bytes),
+            Err(WireError::Malformed),
+            "{unknown}"
+        );
     }
 }
 
@@ -400,18 +430,107 @@ fn a_start_outside_its_bounds_is_refused() {
         }),
         ..begin()
     });
+    let past_the_machine = begin_bytes(Begin {
+        platform: Platform::Machine(Machine::Archimedes),
+        ram_pages: Machine::Archimedes.ram_pages() + 1,
+        ..begin()
+    });
     for bytes in [
-        empty, part_page, too_much, no_memo, many_memo, keyboard, unnamed,
+        empty,
+        part_page,
+        too_much,
+        no_memo,
+        many_memo,
+        keyboard,
+        unnamed,
+        past_the_machine,
     ] {
         assert_eq!(Command::decode(&bytes), Err(WireError::Malformed));
     }
+    let mut platform = begin_bytes(begin());
+    *platform.last_mut().expect("its platform") = 3;
+    assert_eq!(Command::decode(&platform), Err(WireError::Malformed));
     let mut band = begin_bytes(begin());
-    *band.last_mut().expect("its band") = 5;
+    let at = band.len() - 2;
+    band[at] = 5;
     assert_eq!(Command::decode(&band), Err(WireError::Malformed));
     let mut family = begin_bytes(begin());
-    let at = family.len() - 1 - 2 - FONT_FAMILY_KEY_LEN;
+    let at = family.len() - 2 - 2 - FONT_FAMILY_KEY_LEN;
     family[at] = b'!';
     assert_eq!(Command::decode(&family), Err(WireError::Malformed));
+}
+
+#[test]
+fn a_stop_at_the_boundary_names_a_register_of_its_kind_and_a_known_reason() {
+    let refusal = Refusal {
+        register: Register::checked(Kind::Palette, 15).unwrap(),
+        address: 0x0340_0000,
+        write: true,
+        why: Why::RasterEffect,
+    };
+    let ended = |refusal| Event::Ended {
+        context: 1,
+        ending: Ending::Boundary {
+            refusal,
+            bits26: false,
+        },
+    };
+    for event in [
+        Event::Ended {
+            context: 1,
+            ending: Ending::Unmodelled(Unmodelled::Access {
+                address: 0x0380_0000,
+                write: false,
+            }),
+        },
+        Event::Ended {
+            context: 1,
+            ending: Ending::Boundary {
+                refusal: Refusal {
+                    register: Register::checked(Kind::TimerGo, 3).unwrap(),
+                    address: 0x0320_0078,
+                    write: true,
+                    why: Why::NotMachineMode,
+                },
+                bits26: true,
+            },
+        },
+    ] {
+        assert_eq!(Event::decode(&event_bytes(&event)), Ok(event), "{event:?}");
+    }
+    let bytes = event_bytes(&ended(refusal));
+    assert_eq!(Event::decode(&bytes), Ok(ended(refusal)));
+    // The ending's tag, kind, number, address, write and why, then bits26.
+    let number = bytes.len() - 1 - 1 - 1 - 4 - 1;
+    let mut past_its_kind = bytes.clone();
+    past_its_kind[number] = 16;
+    let mut no_kind = bytes.clone();
+    no_kind[number - 1] = u8::try_from(KINDS.len()).unwrap();
+    let mut no_reason = bytes;
+    let why = no_reason.len() - 2;
+    no_reason[why] = 3;
+    for bytes in [past_its_kind, no_kind, no_reason] {
+        assert_eq!(Event::decode(&bytes), Err(WireError::Malformed));
+    }
+}
+
+#[test]
+fn a_start_carries_its_platform_and_a_machine_s_its_ram() {
+    let start = Begin {
+        platform: Platform::Machine(Machine::Archimedes),
+        ram_pages: Machine::Archimedes.ram_pages(),
+        ..begin()
+    };
+    let bytes = begin_bytes(start);
+    assert_eq!(Command::decode(&bytes), Ok(Command::Begin(start)));
+    let wide = Begin {
+        platform: Platform::Bits32,
+        ..begin()
+    };
+    assert_eq!(
+        Command::decode(&begin_bytes(wide)),
+        Ok(Command::Begin(wide))
+    );
 }
 
 #[test]
@@ -506,10 +625,12 @@ fn fields_outside_their_bounds_are_refused() {
         Command::Launch {
             serial: 1,
             line: &long_line,
+            profile: None,
         },
         Command::Launch {
             serial: 1,
             line: b"Run\rx",
+            profile: None,
         },
         Command::Input {
             context: 1,
@@ -617,6 +738,7 @@ fn the_largest_start_is_the_largest_payload_and_a_relay_fits_it() {
     let launch = Command::Launch {
         serial: u32::MAX,
         line: &line,
+        profile: Some(Bits::Bit32),
     };
     assert!(command_bytes(&launch).len() <= PAYLOAD_MOST);
 }

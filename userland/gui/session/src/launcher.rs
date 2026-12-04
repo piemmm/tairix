@@ -424,7 +424,12 @@ impl<R: Kept> RecordMemory<R> {
         self.unconfirmed.drain(..carried);
         let mut unreadable = Vec::new();
         if let (Ok(answers), Some(durable)) = (result, self.durable.as_mut()) {
-            for (key, value) in answers {
+            // What the write removed is taken first, so a bounded record full
+            // before it never refuses a value whose room that removal made.
+            let (removed, kept): (Vec<_>, Vec<_>) = answers
+                .into_iter()
+                .partition(|(_, value)| value.as_deref().is_none_or(|value| value == FORGOTTEN));
+            for (key, value) in removed.into_iter().chain(kept) {
                 if !durable.take(&key, value.as_deref()) {
                     durable.take(&key, None);
                     unreadable.push(key);

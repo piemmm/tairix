@@ -40,6 +40,9 @@ pub(crate) struct Pointer {
     pub(crate) unlinked: bool,
     /// Where it was set, in OS units from the screen's bottom left.
     pub(crate) position: (i32, i32),
+    /// How many times the drivers have told the video hardware which shape
+    /// shows, as defining or selecting one, or a mode change, does.
+    pub(crate) programmed: u32,
 }
 
 impl Pointer {
@@ -49,6 +52,7 @@ impl Pointer {
             selected: 0,
             unlinked: false,
             position: (0, 0),
+            programmed: 0,
         }
     }
 
@@ -56,6 +60,12 @@ impl Pointer {
     pub(crate) const fn reset(&mut self) {
         self.selected = 0;
         self.unlinked = false;
+        self.reprogrammed();
+    }
+
+    /// The video hardware told again which shape shows.
+    const fn reprogrammed(&mut self) {
+        self.programmed = self.programmed.wrapping_add(1);
     }
 
     /// Where it is, in OS units from the screen's bottom left.
@@ -80,6 +90,7 @@ pub(crate) fn select(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         if p.unlinked && was_linked {
             p.position = os.mouse_position();
         }
+        p.reprogrammed();
         regs.r[1] = old;
         Ok(())
     })
@@ -107,6 +118,7 @@ pub(crate) fn word_21(os: &mut Os<'_>, reason: u8, block: u32) -> Result<(), Fai
                     active: (ax, ay),
                     data,
                 };
+                vdu.pointer.reprogrammed();
                 Ok(())
             })
         }

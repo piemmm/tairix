@@ -285,11 +285,15 @@ fn a_risc_os_file_type_after_a_comma_names_the_media() {
     assert_eq!(media_for_name("scan,69C"), Some(MediaType::ImageBmp));
     assert_eq!(media_for_name("pages,ff0"), Some(MediaType::ImageTiff));
     assert_eq!(media_for_name("ReadMe,fff"), Some(MediaType::TextPlain));
-    // A type the registry does not know leaves the extension to say.
-    assert_eq!(media_for_name("notes.txt,123"), Some(MediaType::TextPlain));
+    // The filetype decides; one the registry does not know is a RISC OS
+    // document, which the application claiming it opens.
+    assert_eq!(
+        media_for_name("notes.txt,123"),
+        Some(MediaType::RiscOsDocument)
+    );
     assert_eq!(media_for_name("Sprites,ff9.png"), Some(MediaType::ImagePng));
     assert_eq!(media_for_name("a,b,ff9"), Some(MediaType::ImageSprite));
-    assert_eq!(media_for_name("Track,123"), None);
+    assert_eq!(media_for_name("Track,123"), Some(MediaType::RiscOsDocument));
     assert_eq!(media_for_name(",b60"), None, "a file type needs a stem");
 }
 
@@ -417,6 +421,40 @@ fn a_directory_is_a_directory_whatever_it_is_named() {
         assert_eq!(media.as_str(), "inode/directory");
         assert_eq!(media.icon(), IconKind::Folder);
     }
+}
+
+#[test]
+fn a_bang_named_directory_is_a_risc_os_application_and_a_link_to_one_too() {
+    let parent = components("/Users/ada");
+    let app = media_for_entry(&Entry::directory("!Edit"), &parent);
+    assert_eq!(app, MediaType::RiscOsApplication);
+    assert_eq!(app.as_str(), "application/x-riscos-application");
+    assert_eq!(
+        app.icon(),
+        IconKind::Folder,
+        "the folder it is, sprite aside"
+    );
+    assert_eq!(
+        media_for_entry(&Entry::directory("!"), &parent),
+        MediaType::InodeDirectory,
+        "a name needs more than the mark"
+    );
+    let link = Entry::new(
+        "Edit",
+        EntryKind::Link(LinkTarget::Directory),
+        0,
+        Time64::UNIX_EPOCH,
+    )
+    .with_target("/Users/ada/Apps/!Edit");
+    assert_eq!(
+        media_for_entry(&link, &parent),
+        MediaType::RiscOsApplication
+    );
+    assert_eq!(
+        media_for_named("!Edit", EntryKind::File, None, Site::Plain),
+        MediaType::ApplicationOctetStream,
+        "a file of that name is no application"
+    );
 }
 
 #[test]
@@ -621,6 +659,30 @@ const NOT_BYTES: &[MediaType] = &[
     MediaType::TairixApp,
     MediaType::TairixService,
     MediaType::TairixScreensaver,
+    MediaType::RiscOsApplication,
+];
+
+/// Every format of RISC OS's own, each a kind of RISC OS document.
+const RISC_OS_ONLY: &[MediaType] = &[
+    MediaType::RiscOsAbsolute,
+    MediaType::RiscOsUtility,
+    MediaType::RiscOsModule,
+    MediaType::RiscOsBasic,
+    MediaType::RiscOsPrintout,
+    MediaType::ImageSprite,
+    MediaType::RiscOsDraw,
+    MediaType::ArtWorks,
+    MediaType::RiscOsTemplate,
+    MediaType::RiscOsResource,
+    MediaType::RiscOsFont,
+    MediaType::BbcFont,
+    MediaType::RiscOsPalette,
+    MediaType::RiscOsSquash,
+    MediaType::ArcFs,
+    MediaType::ArchiveSpark,
+    MediaType::RiscOsArchive,
+    MediaType::RiscOsData,
+    MediaType::VideoArMovie,
 ];
 
 #[test]
@@ -634,9 +696,17 @@ fn every_type_narrower_than_bytes_names_what_it_is_a_kind_of() {
     for (narrow, broad) in CONTAINED.iter().chain(IMAGED) {
         assert_eq!(narrow.parent(), Some(*broad), "{narrow:?}");
     }
+    for media in RISC_OS_ONLY {
+        assert_eq!(media.parent(), Some(MediaType::RiscOsDocument), "{media:?}");
+    }
+    assert_eq!(
+        MediaType::RiscOsApplication.parent(),
+        Some(MediaType::InodeDirectory)
+    );
     // The converse: every other file type is bytes and nothing narrower.
     for media in ALL {
         let narrower = TEXTUAL.contains(media)
+            || RISC_OS_ONLY.contains(media)
             || CONTAINED
                 .iter()
                 .chain(IMAGED)
@@ -671,7 +741,9 @@ fn every_type_has_a_name_of_its_own_that_a_type_column_shows_whole() {
 fn every_file_is_at_last_bytes_and_nothing_else_is() {
     for media in ALL {
         let root = ancestry(*media).last().expect("the walk yields the type");
-        if NOT_BYTES.contains(media) {
+        if *media == MediaType::RiscOsApplication {
+            assert_eq!(root, MediaType::InodeDirectory, "a folder RISC OS runs");
+        } else if NOT_BYTES.contains(media) {
             assert_eq!(root, *media, "{media:?} is no stream of bytes");
         } else {
             assert_eq!(root, MediaType::ApplicationOctetStream, "{media:?}");
@@ -839,7 +911,11 @@ fn every_type_but_a_directory_and_unknown_content_has_a_family() {
     for media in ALL {
         let none = matches!(
             media,
-            MediaType::InodeDirectory | MediaType::ApplicationOctetStream | MediaType::RiscOsData
+            MediaType::InodeDirectory
+                | MediaType::RiscOsApplication
+                | MediaType::ApplicationOctetStream
+                | MediaType::RiscOsDocument
+                | MediaType::RiscOsData
         );
         assert_eq!(media.family().is_none(), none, "{media:?}");
     }
@@ -1385,7 +1461,11 @@ fn a_name_types_a_file_before_its_recorded_filetype() {
         "an ending the registry does not know says nothing"
     );
     assert_eq!(media_for_document("Game", None), None);
-    assert_eq!(media_for_document("Game", Some(filetype(0x123))), None);
+    assert_eq!(
+        media_for_document("Game", Some(filetype(0x123))),
+        Some(MediaType::RiscOsDocument),
+        "a filetype the registry does not know"
+    );
     let bundle = components("/System/Applications/Edit.app");
     assert_eq!(
         media_for_named("Run", EntryKind::File, text, Site::of(&bundle)),
@@ -1393,7 +1473,8 @@ fn a_name_types_a_file_before_its_recorded_filetype() {
     );
     assert_eq!(
         media_for_named("!Edit", EntryKind::Directory, text, Site::Plain),
-        MediaType::InodeDirectory
+        MediaType::RiscOsApplication,
+        "a recorded filetype says nothing of a directory"
     );
     let program = Entry::new("!RunImage", EntryKind::File, 1, Time64::UNIX_EPOCH)
         .with_filetype(filetype(0xFF8));

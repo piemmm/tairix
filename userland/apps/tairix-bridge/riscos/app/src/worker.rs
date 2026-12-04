@@ -1,7 +1,9 @@
 //! The worker's half of a session (`plans/RISCOS-EMULATOR.md` §15.1): the
 //! kernel made from what the front end started it with — every module the
 //! session has, the VDU drivers, the zone, the desktop font, the pressure
-//! gauge — and the machine's pressure handed on as it moves.
+//! gauge, its platform's layout, and in machine mode the machine's chips,
+//! their absence otherwise — and the machine's pressure handed on as it
+//! moves.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -9,7 +11,6 @@ use alloc::vec::Vec;
 use tairix_hash::HashSeed;
 use tairix_log::DiscardSink;
 use tairix_reclaim::{PressureBand, PressureGauge};
-use tairix_riscos_kernel::memory::layout::SHARED;
 use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{Config, Host};
 use tairix_riscos_session::worker::{Session, Started, Unconfigured};
@@ -79,8 +80,10 @@ impl<M: Memory> Session for Worker<M> {
             None => Zone::UTC,
         };
         self.memory.report(started.pressure);
+        let machine = started.platform.machine();
+        let chips = tairix_riscos_machine::chips(machine).ok_or(Unconfigured::NoMemory)?;
         Ok(Config {
-            layout: &SHARED,
+            layout: started.platform.layout(),
             ceiling: started.ceiling,
             memo_pages: started.memo_pages,
             host,
@@ -92,6 +95,8 @@ impl<M: Memory> Session for Worker<M> {
             log: &DISCARD,
             cache_key: self.cache_key,
             show: None,
+            machine,
+            chips: Some(chips),
         })
     }
 

@@ -5,6 +5,8 @@
 mod common;
 
 use common::{call, command, read, run_out, save, session, text, variable, EXITS, FAILS};
+use tairix_riscos_kernel::memory::layout::{APPLICATION, SHARED};
+use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::os::{Ended, Fail, Os, Outcome, Regs, Unwind};
 use tairix_riscos_kernel::swi::os::{fs_control, CHANGE_REDIRECTION, FILE, FIND, FS_CONTROL};
 use tairix_riscos_kernel::swi::X;
@@ -44,6 +46,91 @@ fn an_absolute_file_is_loaded_into_application_space_and_entered() {
         "left for the application, not {outcome:?}"
     );
     assert_eq!(read(&mut os, 0x8000, code.len()), code, "loaded at &8000");
+}
+
+/// An Absolute that stores its CPSR at `&8038` and exits: an AIF header of
+/// address mode `mode` where `header`, else the same code with no header.
+fn reporting(mode: u32, header: bool) -> Vec<u8> {
+    let mut words = [0_u32; 16];
+    // MRS R0, CPSR; STR R0, [PC, #&2C], which is &8038.
+    words[..2].copy_from_slice(&[0xE10F_0000, 0xE58F_002C]);
+    let exit = if header { 4 } else { 3 };
+    words[2..exit].fill(0xE1A0_0000);
+    words[exit] = 0xEF00_0011;
+    words[12] = mode;
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+/// The profile `image`, run as an Absolute in the shared session's layout
+/// after `chosen` is chosen for its context, ran on, as its mode said, and
+/// the profile its slot was made.
+fn ran_on(image: &[u8], chosen: Option<Bits>) -> (Bits, Option<Bits>) {
+    let mut kernel = common::kernel_shared();
+    common::session_of(&mut kernel, 0x1_0000, Bits::Bit26);
+    let mut os = kernel.os();
+    os.choose_profile(chosen);
+    save(&mut os, b"RAM:$.App", 0xFF8, image).expect("saved");
+    let outcome = run(&mut os, b"RAM:$.App");
+    assert!(
+        matches!(outcome, Err(Fail::Unwind(Unwind::Transfer))),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        run_out(&mut kernel),
+        Outcome::Ended(Ended::Exit { code: 0 })
+    );
+    let mut os = kernel.os();
+    let cpsr = os.read_word(0x8038).expect("its report");
+    let bits = if cpsr & 0x10 == 0 {
+        Bits::Bit26
+    } else {
+        Bits::Bit32
+    };
+    let memory = kernel.memory();
+    let slot = memory.current_slot().expect("its slot");
+    (bits, memory.slot_bits(slot))
+}
+
+#[test]
+fn an_absolute_runs_on_the_profile_its_aif_header_declares() {
+    for (image, bits, why) in [
+        (reporting(32, true), Bits::Bit32, "declared 32-bit"),
+        (reporting(0x120, true), Bits::Bit32, "flags above the mode"),
+        (reporting(26, true), Bits::Bit26, "declared 26-bit"),
+        (reporting(0, true), Bits::Bit26, "made before the field was"),
+        (
+            reporting(32, false),
+            Bits::Bit26,
+            "no header declares nothing",
+        ),
+    ] {
+        assert_eq!(ran_on(&image, None), (bits, Some(bits)), "{why}");
+    }
+}
+
+#[test]
+fn the_profile_chosen_for_a_context_is_what_its_programs_run_on() {
+    assert_eq!(
+        ran_on(&reporting(32, false), Some(Bits::Bit32)),
+        (Bits::Bit32, Some(Bits::Bit32)),
+        "an image that declares nothing, run 32-bit"
+    );
+    assert_eq!(
+        ran_on(&reporting(32, true), Some(Bits::Bit26)),
+        (Bits::Bit26, Some(Bits::Bit26)),
+        "one that declares 32-bit, run 26-bit"
+    );
+}
+
+#[test]
+fn a_26_bit_program_is_refused_a_slot_past_a_26_bit_slot_s_top() {
+    let mut kernel = common::kernel_shared();
+    let bytes = SHARED.top_26bit + 0x1000 - APPLICATION;
+    common::session_of(&mut kernel, bytes, Bits::Bit32);
+    let mut os = kernel.os();
+    save(&mut os, b"RAM:$.App", 0xFF8, &reporting(26, true)).expect("saved");
+    let outcome = run(&mut os, b"RAM:$.App");
+    assert_eq!(refusal(&mut os, outcome), 0x400);
 }
 
 #[test]

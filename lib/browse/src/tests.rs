@@ -5293,8 +5293,8 @@ fn browsing_a_bundle_descends_into_it_instead_of_launching_it() {
 
 #[test]
 fn the_browse_intent_changes_nothing_for_a_directory_or_a_file() {
-    // Only a bundle is ambiguous; every other kind activates the same way
-    // whether or not the modifier was held.
+    // Only a bundle and a RISC OS application are ambiguous; every other kind
+    // activates the same way whether or not the modifier was held.
     let mut browser = Browser::open_root(activation_source()).expect("root");
     browser.select(0).expect("select Docs");
     assert_eq!(
@@ -6396,6 +6396,45 @@ fn listing_and_browsing_launch_and_open_nothing() {
         browser.activate_index(at(&browser, "notes.txt"), BundleIntent::Launch),
         Ok(Activation::OpenFile { .. })
     ));
+    assert_eq!(
+        browser.activate_index(at(&browser, "!Edit"), BundleIntent::Launch),
+        Ok(Activation::LaunchRiscOsApplication {
+            path: "/!Edit".to_string()
+        }),
+        "the application named, nothing in it read"
+    );
+    let listed: BTreeSet<String> = asked.borrow().iter().cloned().collect();
+    assert_eq!(listed, folders, "naming a launch reads nothing more");
+}
+
+#[test]
+fn a_link_to_a_risc_os_application_launches_it_where_it_lies() {
+    let mut tree = BTreeMap::new();
+    tree.insert(
+        "/".to_string(),
+        vec![Entry::new(
+            "Edit",
+            EntryKind::Link(LinkTarget::Directory),
+            0,
+            Time64::UNIX_EPOCH,
+        )
+        .with_target("Apps/!Edit")],
+    );
+    let mut browser =
+        Browser::open_root(RecordingSource(tree, alloc::rc::Rc::default())).expect("lists");
+    browser.select(0).expect("selects");
+    let model = crate::chrome::ContextMenuModel::for_browser(&browser, false);
+    assert_eq!(
+        model.reason(crate::chrome::ContextCommand::OpenAsFolder),
+        "",
+        "an application opens as the folder it is"
+    );
+    assert_eq!(
+        browser.activate_index(0, BundleIntent::Launch),
+        Ok(Activation::LaunchRiscOsApplication {
+            path: "/Apps/!Edit".to_string()
+        })
+    );
 }
 
 /// The names `browser` shows, in the order it shows them.
@@ -7200,6 +7239,7 @@ fn context_commands_list_covers_every_variant_once() {
         CONTEXT_COMMANDS,
         &[
             ContextCommand::Open,
+            ContextCommand::OpenAsFolder,
             ContextCommand::OpenWith,
             ContextCommand::MountReadOnly,
             ContextCommand::Eject,
@@ -7237,7 +7277,8 @@ fn the_context_menu_row_ids_are_the_inverse_of_the_command_list() {
 
     // The numbering runs: the commands in CONTEXT_COMMANDS order, the Rename
     // row's quick-entry field, a block as long as a plate offers candidates,
-    // New ▸ Folder, Display ▸'s displays, every sort key and both directions,
+    // one as long as a registry answer is, New ▸ Folder, Display ▸'s
+    // displays, every sort key and both directions,
     // then the New ▸ documents. Reading a chosen row back is the exact inverse
     // of numbering it, so no kind of answer can be mistaken for another.
     let id = |index: usize| {
@@ -7259,7 +7300,33 @@ fn the_context_menu_row_ids_are_the_inverse_of_the_command_list() {
             Some(ContextChoice::OpenWithCandidate(candidate))
         );
     }
-    let new_folder = CONTEXT_COMMANDS.len() + 1 + OPEN_WITH_QUICK_MAX;
+    let first_riscos = CONTEXT_COMMANDS.len() + 1 + OPEN_WITH_QUICK_MAX;
+    let riscos_max = tairix_abi::window_ipc::RISCOS_APPLICATIONS_MAX;
+    for application in 0..riscos_max {
+        assert_eq!(
+            context_choice_from_item(id(first_riscos + application)),
+            Some(ContextChoice::OpenWithRiscOs(application))
+        );
+    }
+    let machine_mode = first_riscos + riscos_max;
+    assert_eq!(
+        context_choice_from_item(id(machine_mode)),
+        Some(ContextChoice::RiscOsMachineMode)
+    );
+    for (offset, profile) in [
+        tairix_abi::window_ipc::RiscOsProfile::Declared,
+        tairix_abi::window_ipc::RiscOsProfile::Bits26,
+        tairix_abi::window_ipc::RiscOsProfile::Bits32,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            context_choice_from_item(id(machine_mode + 1 + offset)),
+            Some(ContextChoice::RiscOsProfile(profile))
+        );
+    }
+    let new_folder = machine_mode + 1 + 3;
     assert_eq!(
         context_choice_from_item(id(new_folder)),
         Some(ContextChoice::NewFolder)
@@ -7722,6 +7789,8 @@ fn a_full_menu_still_offers_every_view_and_order() {
     let quick = ContextQuick {
         chosen: chosen.as_ref(),
         candidates: &candidates,
+        riscos: &[],
+        riscos_choices: None,
         documents: &documents,
     };
     let shown = with_display_items(&browser, quick, |items| items.len());
@@ -7753,6 +7822,151 @@ fn new_offers_folder_when_no_editor_makes_a_document() {
     assert!(matches!(children[0].0, AppMenuRowView::Item(item) if item.label == "Folder"));
 }
 
+/// The registry's RISC OS applications follow every signed claim under Open
+/// With, each by its name without the `!`, drawn by its folder's sprite, and
+/// answering an id of their own.
+#[test]
+fn risc_os_applications_follow_the_signed_claims_under_open_with() {
+    use crate::chrome::{
+        context_choice_from_item, context_menu, ContextChoice, ContextMenuModel, ContextQuick,
+    };
+    use tairix_abi::window_ipc::{
+        AppMenuIconView, AppMenuRowView, DocumentName, IconPath, RegisteredApplication,
+    };
+
+    let mut browser = Browser::open_root(activation_source()).expect("root");
+    browser.select(2).expect("select notes.txt");
+    let viewer = AppAssociation::new("Viewer", "/System/Applications/Viewer.app", alloc::vec![]);
+    let candidates = alloc::vec![crate::open_with::OpenWithCandidate::of(&viewer)];
+    let edit = RegisteredApplication {
+        key: core::num::NonZeroU32::new(4).expect("a key"),
+        name: DocumentName::new("!Edit").expect("a name"),
+        icon: IconPath::new("/Users/ada/Home/!Edit").expect("a path"),
+    };
+    let notes = Entry::file("notes.txt");
+    for signed in [true, false] {
+        let quick = ContextQuick {
+            chosen: Some(&notes),
+            candidates: if signed { &candidates } else { &[] },
+            riscos: core::slice::from_ref(&edit),
+            riscos_choices: None,
+            documents: &[],
+        };
+        let menu = context_menu(
+            ContextMenuModel::for_browser(&browser, false),
+            "Files",
+            quick,
+        )
+        .expect("the rows fit");
+        let rows: alloc::vec::Vec<_> = menu.rows().collect();
+        let open_with = rows
+            .iter()
+            .position(|(row, _)| {
+                matches!(row, AppMenuRowView::Item(item) if item.label.starts_with("Open With"))
+            })
+            .expect("Open With is declared");
+        let under: alloc::vec::Vec<_> = rows
+            .iter()
+            .filter(|(_, parent)| *parent == Some(open_with))
+            .map(|(row, _)| *row)
+            .collect();
+        let last = under.last().expect("rows under Open With");
+        let AppMenuRowView::Item(item) = last else {
+            panic!("an application row, not {last:?}");
+        };
+        assert_eq!(item.label, "Edit");
+        assert_eq!(
+            item.icon,
+            AppMenuIconView::RiscOsApplication("/Users/ada/Home/!Edit")
+        );
+        assert_eq!(
+            context_choice_from_item(item.id),
+            Some(ContextChoice::OpenWithRiscOs(0))
+        );
+        assert_eq!(
+            under.len(),
+            if signed { 3 } else { 1 },
+            "a rule parts them from the signed claims"
+        );
+    }
+}
+
+/// A RISC OS application the registry keeps shows its choices on the
+/// selection's plate: Machine Mode checked where chosen, and Processor ▸ with
+/// the chosen profile marked, each kept up as it is chosen.
+#[test]
+fn a_risc_os_application_s_choices_are_shown_and_answer_their_own_ids() {
+    use crate::chrome::{
+        context_choice_from_item, context_menu, ContextChoice, ContextMenuModel, ContextQuick,
+    };
+    use tairix_abi::window_ipc::{
+        AppMenuMark, AppMenuRowView, RiscOsChoices, RiscOsMachine, RiscOsProfile,
+    };
+
+    let mut browser = Browser::open_root(activation_source()).expect("root");
+    browser.select(0).expect("select the first entry");
+    let app = Entry::directory("!Zarch");
+    let choices = RiscOsChoices {
+        profile: RiscOsProfile::Bits26,
+        machine: Some(RiscOsMachine::Archimedes),
+    };
+    let quick = ContextQuick {
+        chosen: Some(&app),
+        candidates: &[],
+        riscos: &[],
+        riscos_choices: Some(choices),
+        documents: &[],
+    };
+    let menu = context_menu(
+        ContextMenuModel::for_browser(&browser, false),
+        "Files",
+        quick,
+    )
+    .expect("the rows fit");
+    let rows: alloc::vec::Vec<_> = menu.rows().collect();
+    let item = |label: &str| {
+        rows.iter().find_map(|(row, _)| match row {
+            AppMenuRowView::Item(item) if item.label == label => Some(*item),
+            _ => None,
+        })
+    };
+    let machine = item("Machine Mode").expect("the machine mode row");
+    assert_eq!(machine.mark, AppMenuMark::Check);
+    assert!(machine.repeatable);
+    assert_eq!(
+        context_choice_from_item(machine.id),
+        Some(ContextChoice::RiscOsMachineMode)
+    );
+    let bits26 = item("26-bit").expect("a profile row");
+    assert_eq!(bits26.mark, AppMenuMark::Radio, "the profile chosen");
+    assert_eq!(
+        item("32-bit").expect("a profile row").mark,
+        AppMenuMark::None
+    );
+    assert_eq!(
+        context_choice_from_item(bits26.id),
+        Some(ContextChoice::RiscOsProfile(RiscOsProfile::Bits26))
+    );
+
+    let unkept = ContextQuick {
+        riscos_choices: None,
+        ..quick
+    };
+    let menu = context_menu(
+        ContextMenuModel::for_browser(&browser, false),
+        "Files",
+        unkept,
+    )
+    .expect("the rows fit");
+    assert!(
+        !menu.rows().any(|(row, _)| matches!(
+            row,
+            AppMenuRowView::Item(item) if item.label == "Machine Mode"
+        )),
+        "nothing kept, nothing shown"
+    );
+}
+
 #[test]
 fn more_candidates_than_a_plate_offers_never_reach_the_new_rows_ids() {
     use crate::chrome::{
@@ -7782,6 +7996,8 @@ fn more_candidates_than_a_plate_offers_never_reach_the_new_rows_ids() {
         ContextQuick {
             chosen: Some(&Entry::file("notes.txt")),
             candidates: &candidates,
+            riscos: &[],
+            riscos_choices: None,
             documents: &[],
         },
     )
@@ -7923,8 +8139,12 @@ fn a_declared_context_row_is_disabled_with_its_reason_never_left_out() {
                 .any(|command| command.acts_on_selection() && command.label() == item.label)
         })
         .collect();
-    assert_eq!(on_plate.len(), 9);
+    assert_eq!(on_plate.len(), 10);
     for (command, reason) in [
+        (
+            ContextCommand::OpenAsFolder,
+            "only an application opens as a folder",
+        ),
         (
             ContextCommand::OpenWith,
             "only a file opens with an application",
@@ -8185,6 +8405,10 @@ fn the_context_menu_reason_distinguishes_why_a_row_cannot_act() {
         "only a file opens with an application"
     );
     assert_eq!(on_directory.reason(ContextCommand::Open), "");
+    assert_eq!(
+        on_directory.reason(ContextCommand::OpenAsFolder),
+        "only an application opens as a folder"
+    );
 
     browser.select(1).expect("select Editor.app");
     let on_bundle = ContextMenuModel::for_browser(&browser, false);
@@ -8193,10 +8417,15 @@ fn the_context_menu_reason_distinguishes_why_a_row_cannot_act() {
         "only a file opens with an application",
         "a bundle launches itself"
     );
+    assert_eq!(on_bundle.reason(ContextCommand::OpenAsFolder), "");
 
     browser.select(2).expect("select notes.txt");
     let on_file = ContextMenuModel::for_browser(&browser, false);
     assert_eq!(on_file.reason(ContextCommand::OpenWith), "");
+    assert_eq!(
+        on_file.reason(ContextCommand::OpenAsFolder),
+        "only an application opens as a folder"
+    );
     // Enablement is derived from the reason, so the two cannot disagree.
     for command in crate::chrome::CONTEXT_COMMANDS {
         assert_eq!(
@@ -8890,6 +9119,8 @@ fn only_a_context_row_acting_in_place_keeps_its_menu_up() {
     let quick = ContextQuick {
         chosen: Some(&notes),
         candidates: &candidates,
+        riscos: &[],
+        riscos_choices: None,
         documents: &[],
     };
     let menu = context_menu(
@@ -8939,6 +9170,8 @@ fn the_context_menu_offers_its_quick_actions_only_where_the_row_can_act() {
     let quick = ContextQuick {
         chosen: Some(&notes),
         candidates: &candidates,
+        riscos: &[],
+        riscos_choices: None,
         documents: &[],
     };
     let menu = context_menu(model, "Files", quick).expect("the rows fit");

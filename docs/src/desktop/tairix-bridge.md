@@ -447,7 +447,11 @@ dynamic areas.
 
 ### Layouts
 
-A session is made with one of two layouts.
+A session is made with one of two layouts, or in machine mode with its
+machine's ([Machine mode](#machine-mode)): an isolated session for an
+application the user chose the 32-bit profile for is made in the second, and
+every other in the first. A layout is fixed as its session starts, before any
+of its programs has declared anything.
 
 | | Shared session | 32-bit isolated session |
 |---|---|---|
@@ -483,8 +487,9 @@ bookkeeping (`mmu::BOOKKEEPING_SHARE`), the decoded pages each processor keeps
 and the Font Manager hold. That is the RAM the guest is told it has, and its
 free pool is it less what is in use, the fixed pages included. Memory is taken
 only as the guest asks for it. Each launch is given a slot of an eighth of the
-guest's RAM, no less than 640 KiB and no more than a 26-bit slot holds, since a
-slot's pages are committed when it is given. The front end's copies of a
+guest's RAM, no less than 640 KiB and no more than its layout gives a launch's
+first program — a 26-bit slot in the shared layout, 512 MiB in the 32-bit
+one — since a slot's pages are committed when it is given. The front end's copies of a
 session's screens — the guest's lines, each window's view of them and the
 view in each of its frames, 4 bytes a pixel — may take a quarter of that
 ceiling; a screen that does not fit is not shown, and its session's window
@@ -494,7 +499,11 @@ says so.
 
 Each task's application space is a space of its own from `&8000`, switched in
 O(1). A slot grows wholly or not at all, its tables reserved before any page
-is mapped. A 32-bit slot that the 26-bit window rule refuses says so, for the
+is mapped. A task's slot is made for its launch's chosen profile, or the
+layout's own, and made again for each program that starts in it
+(`Memory::set_slot_bits`): the low pages that program's profile sees, counted
+as 26-bit code while it is. A 26-bit program in a slot past a 26-bit slot's
+top is refused, `&400`. A 32-bit slot that the 26-bit window rule refuses says so, for the
 session window to explain; `OS_DynamicArea` 26's application limit caps every
 slot.
 
@@ -1410,8 +1419,13 @@ number, a host of image filing systems loading and saving through its open
 files. Each root the front end hands the session is a disc named for its
 folder and made unique ignoring case, the first the disc a name with none
 reaches; `Transfer` holds each file delivered by a drop or an open, in a
-directory of its own named by its number; `Scrap` is a disc in the worker's
-memory, an eighth of the session's, which `Wimp$ScrapDir` names. The shared
+directory of its own named by its number; each application folder a launch
+hands over is a disc added after every one the session holds, so no number a
+request names moves, the same folder handed over again the disc it was, and
+the guest asks for the discs again when a name finds none; `Scrap` is a disc
+in the worker's memory, an eighth of the session's, which `Wimp$ScrapDir`
+names. A launch's discs and deliveries are added together or not at all
+(`Server::adding`). The shared
 session's own disc, the user's RISC OS documents folder, comes first, as the
 roots reply names it; a session with none keeps `Choices` on a second memory
 disc, held within `Scrap`'s bound.
@@ -1487,6 +1501,12 @@ RISC OS 5 runs it:
   at `&8000`. Each runs as the application: FileSwitch starts one, then leaves
   the call for it. One that application space cannot hold, below `&8000` or
   past the memory limit, is refused before anything is started.
+- **The profile** a program is entered on is machine mode's machine's; else
+  the profile the user chose for its task; else what an Absolute's AIF header
+  declares (`kernel::aif`) — `SWI OS_Exit` at `+&10` marks a header, and its
+  address-mode word's low byte 32 declares 32-bit — 26-bit for everything
+  that declares nothing. A session that admits no 26-bit code runs every
+  program 32-bit. `fuzz_aif` runs hostile images under every choice.
 - **A Utility**, type `&FFC`, is loaded into the RMA with 1K of workspace
   after it and called in User mode: R0 the name as given, R1 its parameters,
   R3 its code, R12 the workspace and R13 its end. Its block goes once it
@@ -3362,6 +3382,71 @@ Known differences from RISC OS 5.30, each deliberate:
 - what a killed incarnation of the module left showing is given back once
   its context next runs.
 
+## Machine mode
+
+`tairix-riscos-machine` (`userland/apps/tairix-bridge/riscos/machine`)
+models an Archimedes's chips for a program that drives them, in tiers each
+exact within a boundary declared register by register, and refusing loudly
+beyond it. Tier 1 is built.
+
+- **The machine** is an Archimedes under RISC OS 3.1: one `MEMC1a`'s 4 MiB,
+  and its RISC OS's layout — application space to 16 MiB, the RMA at
+  `&1800000`, screen memory ending at `&2000000` on the frames from zero that
+  video DMA reaches, physically mapped RAM from `&2000000` for the privileged
+  modes alone, each frame by number and the whole repeated through it, the
+  chips above it, and the host pages in high ROM. `OS_Byte` 0 answers
+  `RISC OS 3.10 (TAIRiX Bridge)`, `OS_Byte` 129 `&A4`, and `OS_ReadSysInfo`
+  2 IOC, `MEMC1a` and `VIDC1a`; modules keep RISC OS 5.30's versions. Modes 0
+  to 28 are selectable, and no other, since another would program VIDC1's
+  timing.
+- **Single-tasking.** A session in machine mode runs one program, with no
+  boot, in the kernel's own context, whose screen is the machine's; another
+  launch is refused. Its window says machine mode, and it ends with its
+  program. Its guest is the machine's RAM, half of it the program's slot.
+- **The chips** answer through the guest MMU's device range, which a mapped
+  page always wins, so an access that is not to a chip pays nothing. Tier 1
+  models VIDC1's palette, border and cursor colour registers and MEMC's
+  `Vinit`, `Vstart`, `Vend` and `Cinit`, written from the privileged modes.
+  From User mode the I/O space and every write past it abort, as MEMC
+  answers them; any mode reaches the ROMs. A store narrower than a word
+  carries its value in every lane, as the ARM drives the bus.
+- **Time** is the frame clock at the mode's rate. A colour written takes
+  effect from the next frame, and so do the address generators: MEMC loads
+  `Vinit` at the vertical sync, and the frame shown is the one latched there.
+  A colour, `Vstart` or `Vend` changed twice in one frame is a raster effect,
+  which tier 1 refuses. One palette serves `VDU 19` and VIDC1: the drivers'
+  later setting of a register stands over a program's earlier write, and a
+  program's stands over the drivers' until they set it again.
+- **The screen** is the frame MEMC latched, read from physical memory as
+  video DMA reads it — sixteen bytes at `Vend` and then round from `Vstart` —
+  in VIDC1's four bits a channel, the border in its border colour, and the
+  pointer in its cursor colours: 32 pixels across a line from where a program
+  last pointed `Cinit`, the drivers' own shape otherwise. Damage follows the
+  frame: a new latch damages every line.
+- **The boundary.** Every register of the I/O space is named, with the tier
+  that models it, or none: IOC whole is tier 2 but its control register's I²C
+  lines tier 3, the floppy controller tier 3, Econet and the podules no tier.
+  Every other access tier 1 does not model — any register but those above,
+  any read of the chips, a write to the processor vectors, physically mapped
+  RAM no part of RISC OS holds — stops the program at its instruction,
+  unexecuted, and the session names it: `it wrote timer 1's go command of IOC
+  at &3200058, which tier 2 of machine mode models`. A stop is recorded
+  (`MACHINE_BOUNDARY`, 39 005).
+- **Outside machine mode** the chips' absence stops a privileged access to
+  any of their addresses the layout maps nothing at, named the same way,
+  `which only machine mode models`. Where the program ran 26-bit and was
+  handed over, the front end asks whether to run it again in machine mode:
+  it keeps a second descriptor on each handed program (`fd_dup`) until the
+  program's task ends, and hands that to a new machine-mode session.
+- **Known differences.** A single colour change inside a frame shows from
+  the next frame, where hardware would split the frame it lands in. A frame
+  no part of RISC OS holds shows as zeros. `OS_ReadMemMapInfo` still answers
+  4 KiB pages, since MEMC's page table is tier 2's. A flashing colour written
+  through VIDC1 stops flashing. The text cursor is drawn where the drivers
+  place it, over a frame a program moved. Outside machine mode, a chip
+  address the shared layout maps, the RMA's say, is memory, and every
+  address is named by an Archimedes's map.
+
 ## The session
 
 `tairix-riscos-session` is what crosses between the front end and a
@@ -3373,7 +3458,8 @@ ends the session.
 - **Commands**, from the front end: first and once, the session's start —
   the guest's RAM, the decoded pages each processor keeps, the slot every
   launch is given, the real time, the zone's store and name, the keyboard,
-  the desktop font and the pressure band; run and hold, each applied as it
+  the desktop font, the pressure band, and the machine machine mode models,
+  whose own RAM bounds the guest's; run and hold, each applied as it
   comes; an input event for a context; the damage ring's oldest bytes given
   back; a relay's reply, or its failure; the boot, once; a launch, a new
   context running a command line of at most 1,023 characters, none a control
@@ -3396,7 +3482,9 @@ ends the session.
   naming the context it is for and whether that context is parked on it; the
   boot's failures, at most `BOOT_FAILURES_MOST`, and how many more there were;
   a context's end — its exit code, its error and text, a fault, a reset,
-  an unmodelled instruction, or the front end's quit — told once its end has
+  an unmodelled instruction or access, a stop at machine mode's boundary
+  naming its register, why and whether the program ran 26-bit, or the front
+  end's quit — told once its end has
   run, so that nothing of the context follows it; and sound for the speaker,
   whole signed 16-bit stereo frames at its rate, at most 64 KiB an event, and
   its falling silent. The front end believes sound only once it has told the
@@ -3553,14 +3641,29 @@ font; the settings writer commits the settings.
 - **Sessions.** The shared session's window opens as the application starts
   and asks for the documents folder; its worker starts with the folder as
   its own disc, or without one where it was refused, which the window says. A
-  file on the documents folder's volume runs in the shared session; one from
-  anywhere else, or of no identity, in an isolated session of its own, which
-  ends with its last task, unless the user runs it in the shared session from
-  the window's own command — which isolating every program withdraws. Every
-  launch is delivered on `Transfer` and run with `*Run`, after the session's
-  boot has ended. A file handed over before its session has started waits
-  for it and is delivered, in the order it came, once it has; one whose
-  session does not start is named in that session's window.
+  launch whose code all lies on the documents folder's volume runs in the
+  shared session; one with any from anywhere else, or of no identity, in an
+  isolated session of its own, which ends with its last task, unless the user
+  runs it in the shared session from the window's own command — which
+  isolating every program withdraws. A file handed over is delivered on
+  `Transfer` and run with `*Run`, after the session's boot has ended. A
+  launch handed over before its session has started waits for it and is
+  delivered, in the order it came, once it has; one whose session does not
+  start is named in that session's window.
+- **RISC OS applications.** The desktop hands an application folder over as
+  a subtree, with the resource applications and a document's claimant its
+  launch boots, as one group the front end takes whole or lets go whole
+  (`tairix_riscos_app::launch`). Each folder becomes a disc of the session's
+  own, the same disc when handed over again; each `!Boot` the session has
+  not yet run runs, its task waited for before the next line, then the
+  application's `!Run` or the document. An isolated session is handed the
+  documents folder's `!Boot.Resources` applications read-only besides.
+  What the user chose for the application travels with the launch: machine
+  mode starts a machine mode session for it, and a processor profile holds
+  for every program its task runs — chosen 32-bit in an isolated session,
+  that session is made in RISC OS 5's own layout. Accepting the offer to run
+  a program again in machine mode remembers that choice for an application
+  the desktop's registry keeps.
 - **The icon bar.** The application's slot offers Info and Quit. Closing
   every window leaves it there; a click on the slot with none open opens the
   shared session's window again, and only Quit ends every session and the

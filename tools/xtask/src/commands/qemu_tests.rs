@@ -16254,6 +16254,8 @@ fn reconstruct_manager_item_menu(
         tairix_browse::ContextQuick {
             chosen: browser.chosen_entry(),
             candidates: &[],
+            riscos: &[],
+            riscos_choices: None,
             documents: &[],
         },
     )
@@ -20179,6 +20181,8 @@ mod tests {
             tairix_browse::ContextQuick {
                 chosen: browser.chosen_entry(),
                 candidates: &candidates,
+                riscos: &[],
+                riscos_choices: None,
                 documents: &[],
             },
         )

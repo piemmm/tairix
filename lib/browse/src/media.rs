@@ -50,7 +50,7 @@ use alloc::string::String;
 
 use tairix_abi::appinfo::is_bundle_name;
 use tairix_abi::driver_store::DRIVER_STORE_PATH;
-use tairix_abi::fs::{DirEntry, DocumentStamp, FileKind};
+use tairix_abi::fs::{is_riscos_application_name, DirEntry, DocumentStamp, FileKind};
 use tairix_abi::home::USERS_DIR;
 use tairix_abi::window_ipc::{DragPicture, IconAsset};
 use tairix_abi::{BundleEntry, ProgramKind, HOME_APPLICATION_STORE_DIR, HOME_COMMAND_STORE_DIR};
@@ -79,6 +79,9 @@ pub enum MediaType {
     /// the user's own, which the desktop starts in the drawing sandbox
     /// (`application/x-tairix-screensaver`).
     TairixScreensaver,
+    /// A RISC OS application: a `!Name` directory, which RISC OS runs by
+    /// its `!Run` (`application/x-riscos-application`).
+    RiscOsApplication,
     /// The TAIRiX executable envelope (`application/x-tairix-rxe`).
     TairixRxe,
     /// A bare WebAssembly module (`application/wasm`).
@@ -321,6 +324,11 @@ pub enum MediaType {
     VideoArMovie,
     /// Any content of no recognised type (`application/octet-stream`).
     ApplicationOctetStream,
+    /// A RISC OS file of a type no narrower one names, which RISC OS opens
+    /// with the application claiming its filetype
+    /// (`application/x-riscos-document`): the broader type of every
+    /// RISC OS-only format.
+    RiscOsDocument,
     /// RISC OS's Data type (`application/x-riscos-data`): bytes of no other
     /// type, as RISC OS types a file it was told nothing about.
     RiscOsData,
@@ -339,6 +347,7 @@ impl MediaType {
             Self::TairixApp => "Application",
             Self::TairixService => "Service",
             Self::TairixScreensaver => "Screensaver",
+            Self::RiscOsApplication => "RISC OS application",
             Self::TairixRxe => "Program",
             Self::Wasm => "WebAssembly module",
             Self::Elf => "ELF program",
@@ -444,6 +453,7 @@ impl MediaType {
             Self::VideoMpeg => "MPEG video",
             Self::VideoArMovie => "Replay movie",
             Self::ApplicationOctetStream => "Data",
+            Self::RiscOsDocument => "RISC OS document",
             Self::RiscOsData => "RISC OS data",
         }
     }
@@ -460,6 +470,7 @@ impl MediaType {
             Self::TairixApp => "application/x-tairix-app",
             Self::TairixService => "application/x-tairix-service",
             Self::TairixScreensaver => "application/x-tairix-screensaver",
+            Self::RiscOsApplication => "application/x-riscos-application",
             Self::TairixRxe => "application/x-tairix-rxe",
             Self::Wasm => "application/wasm",
             Self::Elf => "application/x-elf",
@@ -565,6 +576,7 @@ impl MediaType {
             Self::VideoMpeg => "video/mpeg",
             Self::VideoArMovie => "video/x-armovie",
             Self::ApplicationOctetStream => "application/octet-stream",
+            Self::RiscOsDocument => "application/x-riscos-document",
             Self::RiscOsData => "application/x-riscos-data",
         }
     }
@@ -637,28 +649,43 @@ impl MediaType {
             Self::JavaArchive => Some(Self::ArchiveZip),
             Self::AudioOpus => Some(Self::AudioOgg),
             Self::CdImage | Self::RawFloppyDiskImage => Some(Self::RawDiskImage),
+            Self::RiscOsApplication => Some(Self::InodeDirectory),
             Self::InodeDirectory
             | Self::TairixApp
             | Self::TairixService
             | Self::TairixScreensaver
             | Self::ApplicationOctetStream => None,
+            Self::RiscOsAbsolute
+            | Self::RiscOsUtility
+            | Self::RiscOsModule
+            | Self::RiscOsBasic
+            | Self::RiscOsPrintout
+            | Self::ImageSprite
+            | Self::RiscOsDraw
+            | Self::ArtWorks
+            | Self::RiscOsTemplate
+            | Self::RiscOsResource
+            | Self::RiscOsFont
+            | Self::BbcFont
+            | Self::RiscOsPalette
+            | Self::RiscOsSquash
+            | Self::ArcFs
+            | Self::ArchiveSpark
+            | Self::RiscOsArchive
+            | Self::RiscOsData
+            | Self::VideoArMovie => Some(Self::RiscOsDocument),
             Self::TairixRxe
             | Self::Wasm
             | Self::Elf
             | Self::TairixDriver
             | Self::TairixAppInfo
-            | Self::RiscOsAbsolute
-            | Self::RiscOsUtility
-            | Self::RiscOsModule
-            | Self::RiscOsBasic
             | Self::TextPlain
             | Self::Pdf
             | Self::Pcl
-            | Self::RiscOsPrintout
+            | Self::RiscOsDocument
             | Self::ImagePng
             | Self::ImageJpeg
             | Self::ImageGif
-            | Self::ImageSprite
             | Self::ImageBmp
             | Self::ImageIcon
             | Self::ImageWebp
@@ -667,16 +694,9 @@ impl MediaType {
             | Self::ImageJpeg2000
             | Self::ImagePhotoshop
             | Self::ImagePcx
-            | Self::RiscOsDraw
-            | Self::ArtWorks
-            | Self::RiscOsTemplate
-            | Self::RiscOsResource
-            | Self::RiscOsFont
-            | Self::BbcFont
             | Self::FontTtf
             | Self::FontOtf
             | Self::FontWoff
-            | Self::RiscOsPalette
             | Self::ArchiveZip
             | Self::ArchiveTar
             | Self::ArchiveGzip
@@ -685,11 +705,6 @@ impl MediaType {
             | Self::ArchiveZstd
             | Self::Archive7z
             | Self::ArchiveRar
-            | Self::RiscOsSquash
-            | Self::ArcFs
-            | Self::ArchiveSpark
-            | Self::RiscOsArchive
-            | Self::RiscOsData
             | Self::RawDiskImage
             | Self::ImageDisk
             | Self::AcornDfsDisc
@@ -716,8 +731,7 @@ impl MediaType {
             | Self::VideoMatroska
             | Self::VideoQuicktime
             | Self::VideoAvi
-            | Self::VideoMpeg
-            | Self::VideoArMovie => Some(Self::ApplicationOctetStream),
+            | Self::VideoMpeg => Some(Self::ApplicationOctetStream),
         }
     }
 
@@ -761,7 +775,8 @@ impl MediaType {
     )]
     pub const fn icon(self) -> IconKind {
         match self {
-            Self::InodeDirectory => IconKind::Folder,
+            // An application without its own sprite is the folder it is.
+            Self::InodeDirectory | Self::RiscOsApplication => IconKind::Folder,
             Self::TairixApp => IconKind::AppBundle,
             Self::TairixService => IconKind::ServiceBundle,
             Self::TairixScreensaver => IconKind::Screensaver,
@@ -862,7 +877,7 @@ impl MediaType {
             | Self::VideoMpeg
             | Self::VideoArMovie => IconKind::Video,
             Self::ApplicationOctetStream => IconKind::File,
-            Self::RiscOsData => IconKind::RiscOsData,
+            Self::RiscOsData | Self::RiscOsDocument => IconKind::RiscOsData,
         }
     }
 
@@ -1009,6 +1024,8 @@ impl MediaType {
             | Self::VideoMpeg
             | Self::VideoArMovie
             | Self::ApplicationOctetStream
+            | Self::RiscOsApplication
+            | Self::RiscOsDocument
             | Self::RiscOsData => None,
         }
     }
@@ -1172,7 +1189,11 @@ impl MediaType {
             Self::RiscOsFont | Self::BbcFont | Self::FontTtf | Self::FontOtf | Self::FontWoff => {
                 Some(Family::Font)
             }
-            Self::InodeDirectory | Self::ApplicationOctetStream | Self::RiscOsData => None,
+            Self::InodeDirectory
+            | Self::RiscOsApplication
+            | Self::ApplicationOctetStream
+            | Self::RiscOsDocument
+            | Self::RiscOsData => None,
         }
     }
 }
@@ -1293,6 +1314,7 @@ pub const ALL: &[MediaType] = &[
     MediaType::TairixApp,
     MediaType::TairixService,
     MediaType::TairixScreensaver,
+    MediaType::RiscOsApplication,
     MediaType::TairixRxe,
     MediaType::Wasm,
     MediaType::Elf,
@@ -1398,6 +1420,7 @@ pub const ALL: &[MediaType] = &[
     MediaType::VideoMpeg,
     MediaType::VideoArMovie,
     MediaType::ApplicationOctetStream,
+    MediaType::RiscOsDocument,
     MediaType::RiscOsData,
 ];
 
@@ -1633,6 +1656,25 @@ pub fn media_for_filetype(filetype: Filetype) -> Option<MediaType> {
         .map(|(media, _)| *media)
 }
 
+/// What a RISC OS file of `filetype` is: the type the registry knows it as,
+/// else a [`RiscOsDocument`](MediaType::RiscOsDocument), which the
+/// application claiming the filetype opens.
+#[must_use]
+pub fn media_for_riscos_filetype(filetype: Filetype) -> MediaType {
+    media_for_filetype(filetype).unwrap_or(MediaType::RiscOsDocument)
+}
+
+/// The RISC OS filetype of the document named `name`, its volume recording
+/// `recorded`: the recorded type, else the one its name carries after a
+/// comma, else the one RISC OS gives a file of the type its name says it
+/// holds.
+#[must_use]
+pub fn document_filetype(name: &str, recorded: Option<Filetype>) -> Option<Filetype> {
+    recorded
+        .or_else(|| Ending::of(name).filetype)
+        .or_else(|| media_for_document(name, recorded).and_then(canonical_filetype))
+}
+
 /// The filetype RISC OS gives a new file of `media`: the first its row in
 /// the filetype table lists, the reverse of [`media_for_filetype`], or for a
 /// type with no row the nearest broader type's along [`MediaType::parent`].
@@ -1664,18 +1706,18 @@ fn canonical_code(media: MediaType) -> Option<&'static str> {
 
 pub use tairix_path::Ending;
 
-/// The media type a file name implies, if any: its [`Ending`]'s filetype
-/// when that is one the registry knows, else its extension.
+/// The media type a file name implies, if any: what its [`Ending`]'s
+/// filetype makes it ([`media_for_riscos_filetype`]), else its extension.
 ///
 /// The lookup is ASCII-case-insensitive and allocates no `String`: it splits
 /// the suffix off in place and compares it against the static tables.
-/// `None` for a name with neither, or a suffix the registry does not
+/// `None` for a name with neither, or an extension the registry does not
 /// recognise.
 #[must_use]
 pub fn media_for_name(name: &str) -> Option<MediaType> {
     let ending = Ending::of(name);
-    if let Some(media) = ending.filetype.and_then(media_for_filetype) {
-        return Some(media);
+    if let Some(filetype) = ending.filetype {
+        return Some(media_for_riscos_filetype(filetype));
     }
     media_for_extension(ending.extension?)
 }
@@ -1814,8 +1856,10 @@ impl BlankDocument {
 /// The media type of a listed entry, given the components of the directory it
 /// was listed from.
 ///
-/// A directory classifies as [`InodeDirectory`](MediaType::InodeDirectory)
-/// regardless of its name; a bundle classifies as
+/// A RISC OS application, or a link to one, classifies as
+/// [`RiscOsApplication`](MediaType::RiscOsApplication) and any other
+/// directory as [`InodeDirectory`](MediaType::InodeDirectory); a bundle
+/// classifies as
 /// [`TairixService`](MediaType::TairixService) when `parent` is a store of
 /// programs the system starts and [`TairixApp`](MediaType::TairixApp)
 /// otherwise; a regular file is what the layout it stands in names it
@@ -1825,6 +1869,9 @@ impl BlankDocument {
 /// says — fail closed to the generic type.
 #[must_use]
 pub fn media_for_entry(entry: &Entry, parent: &[String]) -> MediaType {
+    if entry.is_riscos_application() {
+        return MediaType::RiscOsApplication;
+    }
     media_for_named(
         entry.name(),
         entry.kind(),
@@ -1846,7 +1893,7 @@ pub fn media_for_entry(entry: &Entry, parent: &[String]) -> MediaType {
 /// file is the same type wherever it is met.
 #[must_use]
 pub fn media_for_document(name: &str, recorded: Option<Filetype>) -> Option<MediaType> {
-    media_for_name(name).or_else(|| recorded.and_then(media_for_filetype))
+    media_for_name(name).or_else(|| recorded.map(media_for_riscos_filetype))
 }
 
 /// The media type of a node known only by its `name` and `kind` — what a
@@ -1862,7 +1909,9 @@ pub fn media_for_document(name: &str, recorded: Option<Filetype>) -> Option<Medi
 ///
 /// A link classifies as what it *names*: a shortcut to a folder is typed and
 /// opened as a folder. A link that resolves to nothing has no content type at
-/// all, so it falls closed to the generic one.
+/// all, so it falls closed to the generic one. A `!Name` directory is a
+/// RISC OS application; a link's own name says nothing of its target, so
+/// only [`media_for_entry`], which knows the target, types a link to one.
 #[must_use]
 pub fn media_for_named(
     name: &str,
@@ -1871,6 +1920,11 @@ pub fn media_for_named(
     site: Site,
 ) -> MediaType {
     match kind.resolved() {
+        Some(EntryKind::Directory)
+            if kind == EntryKind::Directory && is_riscos_application_name(name) =>
+        {
+            MediaType::RiscOsApplication
+        }
         Some(EntryKind::Directory) => MediaType::InodeDirectory,
         Some(EntryKind::Bundle) if site == Site::StartedStore => MediaType::TairixService,
         Some(EntryKind::Bundle) if site == Site::SaverStore => MediaType::TairixScreensaver,

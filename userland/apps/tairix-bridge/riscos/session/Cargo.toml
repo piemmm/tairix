@@ -20,6 +20,9 @@ tairix-sandbox = { path = "../../../../../lib/sandbox", version = "=0.0.0" }
 tairix-riscos-kernel = { path = "../kernel", version = "=0.0.0" }
 # The processor's unmodelled stops, which an ending names.
 tairix-riscos-arm = { path = "../arm", version = "=0.0.0" }
+# Machine mode's chips: a stop at their boundary, which an ending names, and
+# the screen a machine shows.
+tairix-riscos-machine = { path = "../machine", version = "=0.0.0" }
 # The longest command line, which a launch carries.
 tairix-obey = { path = "../../../../../lib/obey", version = "=0.0.0" }
 # The screen a context shows: its geometry, its lines' colours and what was

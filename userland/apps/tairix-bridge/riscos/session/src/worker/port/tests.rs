@@ -154,6 +154,7 @@ fn run_and_hold_apply_at_once_and_launches_and_quits_are_kept_in_order() {
     let launch = encoded(&Command::Launch {
         serial: 7,
         line: b"Go",
+        profile: Some(Bits::Bit32),
     });
     port.link.commands.extend([
         launch,
@@ -164,7 +165,14 @@ fn run_and_hold_apply_at_once_and_launches_and_quits_are_kept_in_order() {
     assert!(port.running);
     assert!(matches!(
         port.kept.iter().collect::<Vec<_>>()[..],
-        [Kept::Launch { serial: 7, .. }, Kept::Quit { context: 3 }]
+        [
+            Kept::Launch {
+                serial: 7,
+                profile: Some(Bits::Bit32),
+                ..
+            },
+            Kept::Quit { context: 3 }
+        ]
     ));
     port.close(3);
     assert!(
@@ -349,6 +357,7 @@ fn a_launch_whose_line_there_is_no_room_to_keep_is_refused() {
     port.link.commands.push_back(encoded(&Command::Launch {
         serial: 9,
         line: &LONG,
+        profile: None,
     }));
     refusing_above(LONG.len() - 1, || port.take_commands(Some(0)));
     assert_eq!(port.end, None);

@@ -24,9 +24,11 @@ use tairix_riscos_app::kept::SessionId;
 use tairix_riscos_app::memory::Plan;
 use tairix_riscos_app::screen::{admits, footprint};
 use tairix_riscos_app::tasks::{shown, Command, Kind, Task, Tasks};
+use tairix_riscos_arm::cpu::Unmodelled;
 use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::memory::Shared;
 use tairix_riscos_kernel::relay::Side;
+use tairix_riscos_machine::boundary::Why as Boundary;
 use tairix_riscos_session::front::Why;
 use tairix_riscos_session::host::Host;
 use tairix_riscos_session::protocol::{Context, Cursor, Ending, Event, Screen};
@@ -37,10 +39,12 @@ use tairix_window::app::{self, Fitted, WindowPane};
 use tairix_window::{pointer_input_events, pointer_point, Desktop, Refused};
 
 use crate::debugging::{self, DebugWindow};
+use crate::files::{Delivered, Running};
 use crate::front::{Client, APP_NAME};
 use crate::screen::{Asked, ScreenWindow};
 use crate::speaker;
 use tairix_audio::live::{Closings, Playback, Unheard};
+use tairix_riscos_app::launch::Line;
 use tairix_riscos_app::pacing::Pacing;
 
 /// A session's host.
@@ -59,9 +63,9 @@ enum Stage {
     Ended(Option<String>),
 }
 
-/// A launch asked and not yet answered: its command line.
+/// A launch asked and not yet answered: its line.
 struct Asking {
-    line: Vec<u8>,
+    line: Line,
 }
 
 /// What a session needs of the front end as it is driven.
@@ -101,6 +105,15 @@ pub enum Need {
     },
     /// A command from its window.
     Command(Command),
+    /// A program handed over, which stopped reaching for chips only machine
+    /// mode models, offered to be run again there: what it runs, and what it
+    /// is called.
+    MachineMode {
+        /// What it runs, kept.
+        kept: Running,
+        /// Its task's name.
+        task: String,
+    },
 }
 
 /// What an event the worker sent says, held past the host's lending of it.
@@ -153,6 +166,9 @@ enum Telling {
     Ended {
         context: Context,
         ending: Option<String>,
+        /// It stopped reaching for chips only machine mode models, and could
+        /// run there.
+        offer: bool,
     },
     Nothing,
 }
@@ -166,10 +182,21 @@ fn ending_said(ending: &Ending<'_>) -> Option<String> {
         Ending::Error(error) => Some(format!("{} (&{:X})", shown(error.text), error.number)),
         Ending::Fault => Some(String::from("it faulted")),
         Ending::Reset { .. } => Some(String::from("it reset the machine")),
-        Ending::Unmodelled(_) => Some(String::from(
+        Ending::Unmodelled(Unmodelled::System { .. }) => Some(String::from(
             "it drove hardware TAIRiX Bridge does not model",
         )),
+        Ending::Unmodelled(Unmodelled::Access { address, write }) => Some(format!(
+            "it {} &{address:X}, which TAIRiX Bridge does not model",
+            if *write { "wrote" } else { "read" }
+        )),
+        Ending::Boundary { refusal, .. } => Some(format!("{refusal}")),
     }
+}
+
+/// Whether `ending` is a 26-bit program's stop reaching for the chips
+/// outside machine mode, which machine mode could run.
+fn offers_machine_mode(ending: &Ending<'_>) -> bool {
+    matches!(ending, Ending::Boundary { refusal, bits26: true } if refusal.why == Boundary::NotMachineMode)
 }
 
 impl Telling {
@@ -214,10 +241,20 @@ impl Telling {
                 error: shown(error.text),
             },
             Event::BootOmitted { count, .. } => Self::BootOmitted { count },
-            Event::Ended { context, ending } => Self::Ended {
-                context,
-                ending: ending_said(&ending),
-            },
+            Event::Ended { context, ending } => {
+                if let Ending::Boundary { refusal, .. } = ending {
+                    tairix_log::info(
+                        &LogSink,
+                        tairix_riscos_app::events::MACHINE_BOUNDARY,
+                        &format!("TAIRiX Bridge: a program stopped: {refusal}"),
+                    );
+                }
+                Self::Ended {
+                    context,
+                    ending: ending_said(&ending),
+                    offer: offers_machine_mode(&ending),
+                }
+            }
             Event::Credit { .. }
             | Event::Damage { .. }
             | Event::Pointer { .. }
@@ -242,16 +279,24 @@ pub struct Session {
     stage: Stage,
     members: SessionMembers,
     screens: OrderedMap<Context, ScreenWindow>,
-    /// Launches made before the boot ended, in order.
-    waiting: VecDeque<Vec<u8>>,
+    /// Launches made before the boot, or a `!Boot` before them, ended, in
+    /// order.
+    waiting: VecDeque<Line>,
     /// The boot's serial, then its context, until it ends.
     boot: Option<(u32, Option<Context>)>,
+    /// The launch of a `!Boot` the waiting lines wait for: its serial, then
+    /// its context, until it ends.
+    gate: Option<(u32, Option<Context>)>,
     asking: OrderedMap<u32, Asking>,
     /// The screen windows of contexts reset, by the serial of the launch
     /// whose context takes each over.
     parked: OrderedMap<u32, ScreenWindow>,
-    /// Each running context's command line.
-    lines: OrderedMap<Context, Vec<u8>>,
+    /// Each running context's line.
+    lines: OrderedMap<Context, Line>,
+    /// What was handed over to run, kept again by the line that runs each
+    /// until its task ends, so one that reached for the chips can be run
+    /// again in machine mode.
+    kept: Vec<(Vec<u8>, Running)>,
     /// Contexts quit to be launched again in their windows.
     resetting: OrderedMap<Context, ()>,
     /// It ended since the front end last asked.
@@ -309,9 +354,11 @@ impl Session {
             screens: OrderedMap::new(),
             waiting: VecDeque::new(),
             boot: None,
+            gate: None,
             asking: OrderedMap::new(),
             parked: OrderedMap::new(),
             lines: OrderedMap::new(),
+            kept: Vec::new(),
             resetting: OrderedMap::new(),
             just_ended: false,
             busy: false,
@@ -453,22 +500,76 @@ impl Session {
         self.owed = true;
     }
 
-    /// Its worker started as `host` with `plan`'s memory; `line` launched
-    /// once its boot has ended.
-    pub fn started(&mut self, mut host: Box<SessionHost>, plan: &Plan, line: Option<Vec<u8>>) {
+    /// Its worker started as `host` with `plan`'s memory; `delivered`
+    /// launched once its boot has ended, at once in machine mode, which
+    /// boots nothing.
+    pub fn started(
+        &mut self,
+        mut host: Box<SessionHost>,
+        plan: &Plan,
+        delivered: Option<Delivered>,
+    ) {
         self.tasks.ram(plan.guest.bytes());
-        self.screens_most = plan.screens_bytes();
+        self.screens_most = plan.screens_bytes;
         host.run(true);
         self.pacing = Pacing::new();
-        let Some(serial) = host.boot() else {
-            self.stage = Stage::Running(host);
-            self.end(Some(String::from("its boot could not be asked for")));
+        self.owed = true;
+        if self.kind.machine().is_none() {
+            let Some(serial) = host.boot() else {
+                self.stage = Stage::Running(host);
+                self.end(Some(String::from("its boot could not be asked for")));
+                return;
+            };
+            self.boot = Some((serial, None));
+        }
+        self.stage = Stage::Running(host);
+        if let Some(delivered) = delivered {
+            self.launch_delivered(delivered);
+        }
+    }
+
+    /// `delivered`'s lines launched in order, each after the boot and every
+    /// `!Boot` before it has ended, what it runs kept until its task ends;
+    /// refused, and said, once the session has ended.
+    pub fn launch_delivered(&mut self, mut delivered: Delivered) {
+        if matches!(self.stage, Stage::Ended(_)) {
+            if let Some(last) = delivered.lines.last() {
+                self.note(format!(
+                    "{} could not run: its session has ended.",
+                    task_line(&last.text)
+                ));
+            }
+            return;
+        }
+        self.keep(&mut delivered);
+        if self.waiting.try_reserve(delivered.lines.len()).is_err() {
+            self.note(String::from(
+                "A program could not be launched: there was no memory to queue it.",
+            ));
+            return;
+        }
+        self.waiting.extend(delivered.lines);
+        self.launch_waiting();
+    }
+
+    /// The copy `delivered` holds of what it runs kept by the line that runs
+    /// it, where there is room to.
+    fn keep(&mut self, delivered: &mut Delivered) {
+        let (Some(kept), Some(last)) = (delivered.kept.take(), delivered.lines.last()) else {
             return;
         };
-        self.boot = Some((serial, None));
-        self.waiting.extend(line);
-        self.stage = Stage::Running(host);
-        self.owed = true;
+        if self.kept.try_reserve(1).is_err() {
+            return;
+        }
+        if let Some(line) = tairix_util::fallible::copied(&last.text) {
+            self.kept.push((line, kept));
+        }
+    }
+
+    /// What was kept for `line`, taken.
+    fn take_kept(&mut self, line: &[u8]) -> Option<Running> {
+        let at = self.kept.iter().position(|(kept, _)| kept == line)?;
+        Some(self.kept.swap_remove(at).1)
     }
 
     /// Its worker could not be started, for `why`.
@@ -477,23 +578,24 @@ impl Session {
         self.stage = Stage::Ended(Some(String::from(why)));
     }
 
-    /// `line` launched, once its boot has ended; refused, and said, once the
-    /// session has.
-    pub fn launch(&mut self, line: Vec<u8>) {
-        if matches!(self.stage, Stage::Ended(_)) {
-            self.note(format!(
-                "{} could not run: its session has ended.",
-                task_line(&line)
-            ));
-        } else if self.boot.is_some() || !self.running() {
-            self.waiting.push_back(line);
-        } else {
-            self.ask_launch(line);
+    /// The waiting lines launched in order while the session runs and
+    /// neither its boot nor a `!Boot` holds them, stopping after one that
+    /// is a `!Boot`, until its task ends.
+    fn launch_waiting(&mut self) {
+        while self.running() && self.boot.is_none() && self.gate.is_none() {
+            let Some(line) = self.waiting.pop_front() else {
+                return;
+            };
+            let waits = line.waits;
+            let serial = self.ask_launch(line);
+            if waits {
+                self.gate = serial.map(|serial| (serial, None));
+            }
         }
     }
 
     /// `line` launched now: the serial its answer names.
-    fn ask_launch(&mut self, line: Vec<u8>) -> Option<u32> {
+    fn ask_launch(&mut self, line: Line) -> Option<u32> {
         let Stage::Running(host) = &mut self.stage else {
             return None;
         };
@@ -501,12 +603,12 @@ impl Session {
         if self.asking.try_reserve(1).is_err() {
             self.note(format!(
                 "{} could not be launched: there was no memory to follow it.",
-                shown(&line)
+                shown(&line.text)
             ));
             return None;
         }
-        let Some(serial) = host.launch(&line) else {
-            self.note(format!("{} could not be launched now.", shown(&line)));
+        let Some(serial) = host.launch(&line.text, line.profile) else {
+            self.note(format!("{} could not be launched now.", shown(&line.text)));
             return None;
         };
         if self.asking.try_insert(serial, Asking { line }).is_err() {
@@ -676,7 +778,11 @@ impl Session {
                 self.owed = true;
             }
             Telling::BootOmitted { count } => self.tasks.boot_omitted(count),
-            Telling::Ended { context, ending } => self.context_ended(around, context, ending),
+            Telling::Ended {
+                context,
+                ending,
+                offer,
+            } => self.context_ended(around, context, ending, offer.then_some(needs)),
             Telling::Nothing => {}
         }
     }
@@ -692,12 +798,18 @@ impl Session {
             self.boot_ended();
             String::from(BOOT_LINE)
         } else {
-            self.asking
+            let line = self
+                .asking
                 .remove(&serial)
-                .map_or_else(String::new, |asking| task_line(&asking.line))
+                .map_or_else(String::new, |asking| task_line(&asking.line.text));
+            if self.gate.is_some_and(|(gate, _)| gate == serial) {
+                self.gate = None;
+                self.launch_waiting();
+            }
+            line
         };
         let said = format!("{line} could not run: {why}.");
-        if self.kind == Kind::Isolated && self.idle() {
+        if self.kind.isolated() && self.idle() {
             self.end(Some(said));
         } else {
             self.note(said);
@@ -709,9 +821,7 @@ impl Session {
         self.boot = None;
         self.tasks.boot_ended();
         self.owed = true;
-        while let Some(line) = self.waiting.pop_front() {
-            self.ask_launch(line);
-        }
+        self.launch_waiting();
     }
 
     /// Whether nothing runs, is asked or waits.
@@ -723,10 +833,13 @@ impl Session {
     }
 
     fn launched(&mut self, client: &mut Client, serial: u32, context: Context) {
+        if self.gate == Some((serial, None)) {
+            self.gate = Some((serial, Some(context)));
+        }
         let line = match self.boot {
             Some((boot, None)) if boot == serial => {
                 self.boot = Some((boot, Some(context)));
-                Vec::new()
+                Line::default()
             }
             _ => {
                 if let Some(mut window) = self.parked.remove(&serial) {
@@ -741,7 +854,7 @@ impl Session {
         };
         let task = Task {
             context,
-            line: task_line(&line),
+            line: task_line(&line.text),
             slot: 0,
             screen: 0,
             paused: false,
@@ -760,7 +873,7 @@ impl Session {
         let title = self
             .lines
             .get(&context)
-            .map_or_else(|| String::from(BOOT_LINE), |line| task_line(line));
+            .map_or_else(|| String::from(BOOT_LINE), |line| task_line(&line.text));
         let held = self
             .screens
             .iter()
@@ -808,13 +921,28 @@ impl Session {
         }
     }
 
-    fn context_ended(&mut self, around: &mut Around<'_>, context: Context, ending: Option<String>) {
+    fn context_ended(
+        &mut self,
+        around: &mut Around<'_>,
+        context: Context,
+        ending: Option<String>,
+        offer: Option<&mut Vec<Need>>,
+    ) {
         let line = self.lines.remove(&context).unwrap_or_default();
+        let kept = self.take_kept(&line.text);
+        if let (Some(needs), Some(kept)) = (offer, kept) {
+            if needs.try_reserve(1).is_ok() {
+                needs.push(Need::MachineMode {
+                    kept,
+                    task: task_line(&line.text),
+                });
+            }
+        }
         self.unshown.retain(|&other| other != context);
         self.tasks.ended(context);
         self.owed = true;
         let window = self.screens.remove(&context);
-        let reset = self.resetting.remove(&context).is_some() && !line.is_empty();
+        let reset = self.resetting.remove(&context).is_some() && !line.text.is_empty();
         let relaunched = if reset {
             self.ask_launch(line.clone())
         } else {
@@ -834,12 +962,16 @@ impl Session {
             (None, _) => {}
         }
         if let (Some(ending), false) = (ending, reset) {
-            self.note(format!("{} ended: {ending}.", task_line(&line)));
+            self.note(format!("{} ended: {ending}.", task_line(&line.text)));
         }
         if self.boot.is_some_and(|(_, booted)| booted == Some(context)) {
             self.boot_ended();
         }
-        if self.kind == Kind::Isolated && self.idle() {
+        if self.gate.is_some_and(|(_, gated)| gated == Some(context)) {
+            self.gate = None;
+            self.launch_waiting();
+        }
+        if self.kind.isolated() && self.idle() {
             tairix_log::info(
                 &LogSink,
                 tairix_riscos_app::events::SESSION_ENDED,
@@ -883,6 +1015,7 @@ impl Session {
         let was_running = self.running();
         self.stage = Stage::Ended(why);
         self.boot = None;
+        self.gate = None;
         self.lines.clear();
         self.asking.clear();
         self.waiting.clear();

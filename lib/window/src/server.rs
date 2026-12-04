@@ -70,7 +70,11 @@ use tairix_abi::window_ipc::{
     WINDOW_PICKED_FILE_REPLY_MAX, WINDOW_PICKED_NAME_REPLY_MAX, WINDOW_TERRAIN_REPLY_MAX,
     WINDOW_WALLPAPERS_REPLY_MAX,
 };
-use tairix_abi::window_ipc::{KeyboardMode, LandingStep, WindowView, DROP_LANDINGS_MAX};
+use tairix_abi::window_ipc::{
+    encode_riscos_applications_reply, encode_riscos_seen_reply, KeyboardMode, LandingStep,
+    RegisteredApplication, RiscOsChoices, RiscOsRole, WindowView, DROP_LANDINGS_MAX,
+    RISCOS_APPLICATIONS_MAX, WINDOW_RISCOS_APPLICATIONS_REPLY_MAX, WINDOW_RISCOS_SEEN_REPLY_LEN,
+};
 pub use tairix_abi::window_ipc::{WindowSizeState, WindowSizing};
 use tairix_abi::{BundleId, CapabilityId, Errno};
 use tairix_display::{add_damage, damage_list, FrameRegion, SharedFrame, ShmMapper};
@@ -98,7 +102,13 @@ pub const WINDOW_REPLY_MAX: usize = {
         }
     }
     wider(
-        wider(STATUS_REPLY_LEN, WINDOW_CONNECT_REPLY_LEN),
+        wider(
+            wider(STATUS_REPLY_LEN, WINDOW_CONNECT_REPLY_LEN),
+            wider(
+                WINDOW_RISCOS_APPLICATIONS_REPLY_MAX,
+                WINDOW_RISCOS_SEEN_REPLY_LEN,
+            ),
+        ),
         wider(
             wider(WINDOW_OPEN_TARGET_REPLY_MAX, WINDOW_HAND_OVER_REPLY_LEN),
             wider(
@@ -1321,6 +1331,67 @@ pub trait WindowHost {
         encode_screensaver_reply(out, Err(Errno::NotSupported))
     }
 
+    /// Fill `out` with the RISC OS applications the registry knows to claim
+    /// `filetype`, most recently seen first, at the request of `app`, the
+    /// application the kernel attests is asking: answering how many.
+    ///
+    /// The host decides who may ask: which applications a user keeps is
+    /// theirs. The default refuses, because a host with no registry has
+    /// none to tell.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::PermissionDenied`] for a caller the host does not honour.
+    fn riscos_applications(
+        &mut self,
+        app: Option<&AppIdentity>,
+        filetype: u16,
+        out: &mut [RegisteredApplication; RISCOS_APPLICATIONS_MAX],
+    ) -> Result<usize, Errno> {
+        let _ = (app, filetype, out);
+        Err(Errno::NotSupported)
+    }
+
+    /// A file surface, `caller` attested as `app`, shows the RISC OS
+    /// application folder whose `fd_grant_location` handle is `location`:
+    /// the registry's key and choices for it, where it keeps it.
+    ///
+    /// The host consumes the location whatever it answers. The default
+    /// refuses, because a host with no registry keeps nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::PermissionDenied`] for a caller that is not a file surface,
+    /// [`Errno::NotFound`] for a folder the registry does not keep.
+    fn riscos_application_seen(
+        &mut self,
+        caller: ProcId,
+        app: Option<&AppIdentity>,
+        location: u64,
+    ) -> Result<(core::num::NonZeroU32, RiscOsChoices), Errno> {
+        let _ = (caller, app, location);
+        Err(Errno::NotSupported)
+    }
+
+    /// Keep `choices` for the RISC OS application the registry keeps under
+    /// `application`, at the request of `app`, the application the kernel
+    /// attests is asking: the choices it then holds. The default refuses, as
+    /// for the rest of the registry.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::PermissionDenied`] for a caller the host does not honour,
+    /// [`Errno::NotFound`] for a key the registry does not keep.
+    fn remember_riscos_choices(
+        &mut self,
+        app: Option<&AppIdentity>,
+        application: core::num::NonZeroU32,
+        choices: RiscOsChoices,
+    ) -> Result<RiscOsChoices, Errno> {
+        let _ = (app, application, choices);
+        Err(Errno::NotSupported)
+    }
+
     /// Show the screensaver `document` describes now, as a preview, at the
     /// request of `caller`, the application the kernel attests is asking.
     ///
@@ -2044,6 +2115,59 @@ pub enum OpenEntry {
         /// The `fd_redeem` handle. Never zero.
         grant: u64,
     },
+    /// A RISC OS application folder, reachable confined beneath itself
+    /// through a one-shot delegation the session minted to the application,
+    /// to be booted and, where `run`, run.
+    Application {
+        /// The folder's own name. Never empty.
+        name: DocumentName,
+        /// The `fd_redeem` handle. Never zero.
+        grant: u64,
+        /// Whether it may be written beneath.
+        writable: bool,
+        /// What it is to its launch.
+        role: RiscOsRole,
+        /// The registry's key for it.
+        key: Option<core::num::NonZeroU32>,
+        /// What the user chose for it.
+        choices: RiscOsChoices,
+    },
+}
+
+/// Whether `entry` may be queued: a path or pane the channel carries, a
+/// delegation named, a named application, and a placed file only in a window
+/// `owned` says is the application's own.
+fn admit_open_entry(entry: &OpenEntry, owned: impl FnOnce(u64) -> bool) -> Result<(), Errno> {
+    match entry {
+        OpenEntry::Path(path) | OpenEntry::Image(path) => {
+            if path.is_empty() || path.len() > tairix_abi::FS_PATH_MAX {
+                return Err(Errno::LengthOutOfRange);
+            }
+        }
+        OpenEntry::Document { grant, .. } => {
+            if *grant == 0 {
+                return Err(Errno::OutOfRange);
+            }
+        }
+        OpenEntry::Placed {
+            placement, grant, ..
+        } => {
+            if *grant == 0 || !owned(placement.window_id) {
+                return Err(Errno::OutOfRange);
+            }
+        }
+        OpenEntry::Application { name, grant, .. } => {
+            if *grant == 0 || name.is_empty() {
+                return Err(Errno::OutOfRange);
+            }
+        }
+        OpenEntry::Pane(pane) => {
+            if pane.is_empty() || pane.len() > tairix_abi::window_ipc::WINDOW_PANE_NAME_MAX {
+                return Err(Errno::LengthOutOfRange);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One entry of the shipped wallpaper catalog, owned by the host that
@@ -2099,13 +2223,30 @@ impl OpenEntry {
                 name: name.as_str().as_bytes(),
                 grant: *grant,
             },
+            Self::Application {
+                name,
+                grant,
+                writable,
+                role,
+                key,
+                choices,
+            } => OpenTarget::Application {
+                name: name.as_str().as_bytes(),
+                grant: *grant,
+                writable: *writable,
+                role: *role,
+                key: *key,
+                choices: *choices,
+            },
         }
     }
 
     /// The delegation it carries, if any.
     const fn grant(&self) -> Option<u64> {
         match self {
-            Self::Document { grant, .. } | Self::Placed { grant, .. } => Some(*grant),
+            Self::Document { grant, .. }
+            | Self::Placed { grant, .. }
+            | Self::Application { grant, .. } => Some(*grant),
             Self::Path(_) | Self::Image(_) | Self::Pane(_) => None,
         }
     }
@@ -2687,6 +2828,11 @@ impl<M: ShmMapper> WindowServer<M> {
                 });
                 return status(reply, accepted);
             }
+            WindowRequest::QueryRiscOsApplications { .. }
+            | WindowRequest::RiscOsApplicationSeen { .. }
+            | WindowRequest::RememberRiscOsChoices { .. } => {
+                return serve_riscos(host, identity, (caller, ticket), decoded, reply);
+            }
             WindowRequest::Authorise {
                 window_id,
                 ref task,
@@ -3266,6 +3412,12 @@ impl<M: ShmMapper> WindowServer<M> {
             WindowRequest::QueryNotifySources => {
                 notify_sources_reply(reply, Err(Errno::NotSupported))
             }
+            WindowRequest::RiscOsApplicationSeen { .. }
+            | WindowRequest::RememberRiscOsChoices { .. } => {
+                let frame = encode_riscos_seen_reply(Err(Errno::NotSupported));
+                reply[..frame.len()].copy_from_slice(&frame);
+                frame.len()
+            }
             WindowRequest::Create { .. }
             | WindowRequest::CreatePopup { .. }
             | WindowRequest::CreateTool { .. }
@@ -3284,6 +3436,7 @@ impl<M: ShmMapper> WindowServer<M> {
             | WindowRequest::RenderPreview { .. }
             | WindowRequest::PickFile { .. }
             | WindowRequest::RequestDocumentsFolder { .. }
+            | WindowRequest::QueryRiscOsApplications { .. }
             | WindowRequest::BeginDrag { .. }
             | WindowRequest::TakeDropTarget { .. }
             | WindowRequest::DragVerdict { .. }
@@ -4290,6 +4443,14 @@ impl<M: ShmMapper> WindowServer<M> {
             .map(|(_, record)| record.event_endpoint)
     }
 
+    /// Whether application `app` has a route a hand-over reaches it by: its
+    /// icon-bar slot or a window. A process connected but holding neither
+    /// cannot yet be handed anything.
+    #[must_use]
+    pub fn can_hand_over(&self, app: ProcId) -> bool {
+        self.app_event_endpoint(app).is_some()
+    }
+
     /// Hand application `app` the target `make` produces, waking it with a
     /// [`WindowEvent::OpenRequested`] and what `activation` lets it bring
     /// forward.
@@ -4321,52 +4482,57 @@ impl<M: ShmMapper> WindowServer<M> {
         activation: Activation,
         make: impl FnOnce() -> Result<OpenEntry, Errno>,
     ) -> Result<(), Errno> {
+        self.hand_over_open_targets(sink, app, activation, 1, || make().map(core::iter::once))
+    }
+
+    /// As [`hand_over_open_target`](Self::hand_over_open_target), for the
+    /// group of at most `room` entries `make` produces, queued whole and in
+    /// order or not at all: a RISC OS launch's resources and claimant go
+    /// with the target they serve.
+    ///
+    /// # Errors
+    ///
+    /// As [`hand_over_open_target`](Self::hand_over_open_target), with
+    /// [`Errno::NoSpace`] where `room` more would not fit and
+    /// [`Errno::OutOfRange`] where `make` produced more than `room`.
+    pub fn hand_over_open_targets<I: IntoIterator<Item = OpenEntry>>(
+        &mut self,
+        sink: &mut dyn EventSink,
+        app: ProcId,
+        activation: Activation,
+        room: usize,
+        make: impl FnOnce() -> Result<I, Errno>,
+    ) -> Result<(), Errno> {
         let endpoint = self.app_event_endpoint(app).ok_or(Errno::NotFound)?;
-        if self
-            .open_targets
-            .get(&app)
-            .is_some_and(|queue| queue.len() >= WINDOW_MAX_OPEN_TARGETS)
-        {
+        let held = self.open_targets.get(&app).map_or(0, VecDeque::len);
+        if held.saturating_add(room) > WINDOW_MAX_OPEN_TARGETS {
             return Err(Errno::NoSpace);
         }
         sink.deliver(endpoint, &WindowEvent::OpenRequested)?;
-        let entry = make()?;
-        match &entry {
-            OpenEntry::Path(path) | OpenEntry::Image(path) => {
-                if path.is_empty() || path.len() > tairix_abi::FS_PATH_MAX {
-                    return Err(Errno::LengthOutOfRange);
-                }
+        let entries = make()?;
+        let owns = |server: &Self, window_id| server.owner_of(window_id) == Some(app);
+        for (admitted, entry) in entries.into_iter().enumerate() {
+            let checked = if admitted == room {
+                Err(Errno::OutOfRange)
+            } else {
+                admit_open_entry(&entry, |window_id| owns(self, window_id))
+            };
+            let queue = self.open_targets.entry(app).or_default();
+            if let Err(err) = checked {
+                queue.truncate(held);
+                return Err(err);
             }
-            OpenEntry::Document { grant, .. } => {
-                if *grant == 0 {
-                    return Err(Errno::OutOfRange);
-                }
+            // A delegation handle is one-shot, and the kernel hands the *same*
+            // handle back when the same authority is granted to the same
+            // process twice. Queueing it twice would therefore promise a
+            // second document the first pull consumes, so an entry already
+            // waiting is the answer.
+            let waiting = entry
+                .grant()
+                .is_some_and(|grant| queue.iter().any(|held| held.grant() == Some(grant)));
+            if !waiting {
+                queue.push_back(entry);
             }
-            // A file is placed only in a window of the application it is
-            // queued for.
-            OpenEntry::Placed {
-                placement, grant, ..
-            } => {
-                if *grant == 0 || self.owner_of(placement.window_id) != Some(app) {
-                    return Err(Errno::OutOfRange);
-                }
-            }
-            OpenEntry::Pane(pane) => {
-                if pane.is_empty() || pane.len() > tairix_abi::window_ipc::WINDOW_PANE_NAME_MAX {
-                    return Err(Errno::LengthOutOfRange);
-                }
-            }
-        }
-        let queue = self.open_targets.entry(app).or_default();
-        // A delegation handle is one-shot, and the kernel hands the *same*
-        // handle back when the same authority is granted to the same process
-        // twice. Queueing it twice would therefore promise a second document
-        // the first pull consumes, so an entry already waiting is the answer.
-        let waiting = entry
-            .grant()
-            .is_some_and(|grant| queue.iter().any(|held| held.grant() == Some(grant)));
-        if !waiting {
-            queue.push_back(entry);
         }
         self.mint(app, activation);
         Ok(())
@@ -5747,6 +5913,46 @@ fn notify_sources_reply(
     );
     reply[..len].copy_from_slice(&frame[..len]);
     len
+}
+
+/// Serve `decoded`, a RISC OS registry request from the attested `caller`
+/// behind `ticket`, the host deciding against the caller's attested
+/// application: the reply written into `reply`, answering its length.
+fn serve_riscos(
+    host: &mut dyn WindowHost,
+    identity: &mut dyn CallerIdentity,
+    (caller, ticket): (ProcId, u64),
+    decoded: &WindowRequest,
+    reply: &mut [u8; WINDOW_REPLY_MAX],
+) -> usize {
+    let app = identity.caller_app(ticket);
+    let kept = match *decoded {
+        WindowRequest::QueryRiscOsApplications { filetype } => {
+            let mut found = [RegisteredApplication::BLANK; RISCOS_APPLICATIONS_MAX];
+            let answered =
+                app.and_then(|app| host.riscos_applications(app.as_ref(), filetype, &mut found));
+            let mut frame = [0u8; WINDOW_RISCOS_APPLICATIONS_REPLY_MAX];
+            let len = encode_riscos_applications_reply(
+                &mut frame,
+                answered.map(|count| &found[..count.min(RISCOS_APPLICATIONS_MAX)]),
+            );
+            reply[..len].copy_from_slice(&frame[..len]);
+            return len;
+        }
+        WindowRequest::RiscOsApplicationSeen { location } => {
+            app.and_then(|app| host.riscos_application_seen(caller, app.as_ref(), location))
+        }
+        WindowRequest::RememberRiscOsChoices {
+            application,
+            choices,
+        } => app
+            .and_then(|app| host.remember_riscos_choices(app.as_ref(), application, choices))
+            .map(|choices| (application, choices)),
+        _ => Err(Errno::NotSupported),
+    };
+    let frame = encode_riscos_seen_reply(kept);
+    reply[..frame.len()].copy_from_slice(&frame);
+    frame.len()
 }
 
 /// Write a screensaver-catalogue refusal into `reply`, answering its length.

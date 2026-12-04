@@ -21,19 +21,22 @@ use tairix_abi::font_ipc::FamilyKey;
 use tairix_fuzzseed::Prng;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_arm::bus::{Watch, Watched, Watching};
+use tairix_riscos_arm::cpu::Unmodelled;
 use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::input::InputEvent;
-use tairix_riscos_kernel::memory::Shared;
+use tairix_riscos_kernel::machine::Machine;
+use tairix_riscos_kernel::memory::{Bits, Shared};
 use tairix_riscos_kernel::probe::session::{
     Breakpoint, Fpa, Go, Line, Look, Reason, Registers, Request, Seen, Traced, Vfp, MOST_AFTER,
     MOST_BEFORE, MOST_MEMORY, MOST_STACK, SWI_LIMIT,
 };
 use tairix_riscos_kernel::relay::Side;
+use tairix_riscos_machine::boundary::{Refusal, Register, Why, KINDS};
 use tairix_riscos_session::credit::{Credit, Inbox, INPUT_WINDOW};
 use tairix_riscos_session::front::Front;
 use tairix_riscos_session::protocol::{
-    Begin, Command, Cursor, Encoded, Ending, Error, Event, Flash, Said, Screen, Shape, Speaker,
-    Zoned, BOOT, BOOT_FAILURES_MOST, LINE_MOST, MEMO_MOST, SOUND_FRAME, SPEAKER_RATE_MOST,
+    Begin, Command, Cursor, Encoded, Ending, Error, Event, Flash, Platform, Said, Screen, Shape,
+    Speaker, Zoned, BOOT, BOOT_FAILURES_MOST, LINE_MOST, MEMO_MOST, SOUND_FRAME, SPEAKER_RATE_MOST,
     SPEAKER_TARGET_MOST,
 };
 use tairix_riscos_session::ring::{Ring, RECORD_MOST, RING_BYTES};
@@ -109,6 +112,11 @@ fn command(rng: &mut Prng) -> Vec<u8> {
         .map(|_| b' ' + rng.next_u8() % 95)
         .collect();
     let name = zone_name(rng);
+    let platform = *rng.pick(&[
+        Platform::Shared,
+        Platform::Bits32,
+        Platform::Machine(Machine::Archimedes),
+    ]);
     let command = match rng.below(15) {
         14 => Command::Debug(debug_request(rng)),
         13 => Command::Speaker((rng.below(2) == 0).then(|| Speaker {
@@ -118,7 +126,11 @@ fn command(rng: &mut Prng) -> Vec<u8> {
             received: rng.next_u64(),
         })),
         8 => Command::Begin(Begin {
-            ram_pages: rng.next_u32() % (1 << 20),
+            ram_pages: match platform.machine() {
+                Some(machine) => rng.next_u32() % (machine.ram_pages() + 1),
+                None => rng.next_u32() % (1 << 20),
+            },
+            platform,
             memo_pages: 1 + rng.next_u32() % MEMO_MOST,
             slot_bytes: (1 + rng.next_u32() % 0x2000) * 0x1000,
             real_time: rng.next_u64(),
@@ -158,6 +170,7 @@ fn command(rng: &mut Prng) -> Vec<u8> {
         6 => Command::Launch {
             serial: rng.next_u32(),
             line: &line,
+            profile: *rng.pick(&[None, Some(Bits::Bit26), Some(Bits::Bit32)]),
         },
         _ => Command::Quit {
             context: rng.next_u32(),
@@ -467,20 +480,43 @@ fn told_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
         },
         _ => Event::Ended {
             context: rng.next_u32(),
-            ending: match rng.below(4) {
-                0 => Ending::Exit {
-                    code: rng.next_u32(),
-                },
-                1 => Ending::Error(Error {
-                    number: rng.next_u32(),
-                    text,
-                }),
-                2 => Ending::Reset {
-                    hard: rng.below(2) == 0,
-                },
-                _ => Ending::Quit,
-            },
+            ending: ending(rng, text),
         },
+    }
+}
+
+/// A sound ending of a context, its error's text `text`.
+fn ending<'a>(rng: &mut Prng, text: &'a [u8]) -> Ending<'a> {
+    match rng.below(6) {
+        0 => Ending::Exit {
+            code: rng.next_u32(),
+        },
+        1 => Ending::Error(Error {
+            number: rng.next_u32(),
+            text,
+        }),
+        2 => Ending::Reset {
+            hard: rng.below(2) == 0,
+        },
+        3 => Ending::Unmodelled(Unmodelled::Access {
+            address: rng.next_u32(),
+            write: rng.below(2) == 0,
+        }),
+        4 => {
+            let kind = *rng.pick(&KINDS);
+            let numbers = kind.numbers();
+            let number = numbers.start + rng.next_u8() % (numbers.end - numbers.start);
+            Ending::Boundary {
+                refusal: Refusal {
+                    register: Register::checked(kind, number).expect("one of its kind"),
+                    address: rng.next_u32(),
+                    write: rng.below(2) == 0,
+                    why: *rng.pick(&[Why::NotModelled, Why::RasterEffect, Why::NotMachineMode]),
+                },
+                bits26: rng.below(2) == 0,
+            }
+        }
+        _ => Ending::Quit,
     }
 }
 

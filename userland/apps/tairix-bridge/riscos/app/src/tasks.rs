@@ -21,6 +21,7 @@ use tairix_geometry::{to_i32, Point, Rect, Region, Scale};
 use tairix_input::{InputEvent, PointerButton};
 use tairix_procinfo::display::format_bytes as size;
 use tairix_raster::{Color, Surface};
+use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::Shared;
 use tairix_riscos_kernel::os::len32;
 use tairix_riscos_session::protocol::Context;
@@ -57,6 +58,25 @@ pub enum Kind {
     Shared,
     /// An isolated session.
     Isolated,
+    /// An isolated session in machine mode, modelling the machine.
+    Machine(Machine),
+}
+
+impl Kind {
+    /// Whether it is a session of its own, which ends with its last task.
+    #[must_use]
+    pub const fn isolated(self) -> bool {
+        matches!(self, Self::Isolated | Self::Machine(_))
+    }
+
+    /// The machine it models in machine mode.
+    #[must_use]
+    pub const fn machine(self) -> Option<Machine> {
+        match self {
+            Self::Machine(machine) => Some(machine),
+            Self::Shared | Self::Isolated => None,
+        }
+    }
 }
 
 /// One task.
@@ -181,6 +201,9 @@ impl Tasks {
         match self.kind {
             Kind::Shared => String::from("TAIRiX Bridge"),
             Kind::Isolated => String::from("TAIRiX Bridge — isolated session"),
+            Kind::Machine(Machine::Archimedes) => {
+                String::from("TAIRiX Bridge — machine mode, an Archimedes")
+            }
         }
     }
 
@@ -559,9 +582,15 @@ impl Tasks {
     fn restate_buttons(&mut self) {
         let chosen = self.chosen.and_then(|context| self.task(context)).cloned();
         let kept = core::mem::take(&mut self.buttons);
+        // A session in machine mode runs its one program and no other.
+        let machine = self.kind.machine().is_some();
         self.buttons = ACTS
             .iter()
-            .filter(|(act, _)| *act != Act::RunShared || self.offers_shared)
+            .filter(|(act, _)| match act {
+                Act::Run => !machine,
+                Act::RunShared => self.offers_shared,
+                Act::Pause | Act::Quit | Act::Settings => true,
+            })
             .map(|&(act, label)| {
                 let label = match (act, &chosen) {
                     (Act::Pause, Some(task)) if task.paused => "Resume",

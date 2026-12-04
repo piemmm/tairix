@@ -144,6 +144,11 @@ use tairix_abi::window_ipc::{
     SaveFormats, ToolOver, TooltipText, WindowEvent, WindowRegion, WindowRequest, WindowSizing,
     WindowTitle,
 };
+use tairix_abi::window_ipc::{
+    decode_riscos_applications_reply, decode_riscos_seen_reply, encode_riscos_applications_reply,
+    encode_riscos_seen_reply, RegisteredApplication, RiscOsChoices, RiscOsMachine, RiscOsProfile,
+    RISCOS_APPLICATIONS_MAX, WINDOW_RISCOS_APPLICATIONS_REPLY_MAX,
+};
 use tairix_abi::window_ipc::{LandingName, LandingOutcome, LandingStep, ViewFilter, WindowView};
 use tairix_abi::BUNDLE_ID_MAX;
 use tairix_abi::{
@@ -1356,6 +1361,18 @@ fn exercise_window_ipc(bytes: &[u8]) {
         assert_eq!(&frame[..len], bytes);
     }
     let _ = decode_hand_over_reply(bytes);
+    // The registry's answers re-encode to exactly the frame they were read
+    // from, so neither admits a byte it would not write.
+    let mut slots = [RegisteredApplication::BLANK; RISCOS_APPLICATIONS_MAX];
+    if let Ok(applications) = decode_riscos_applications_reply(bytes, &mut slots) {
+        let mut frame = [0u8; WINDOW_RISCOS_APPLICATIONS_REPLY_MAX];
+        let len = encode_riscos_applications_reply(&mut frame, Ok(applications));
+        assert_eq!(&frame[..len], bytes);
+    }
+    if let Ok(entry) = decode_riscos_seen_reply(bytes) {
+        let frame = encode_riscos_seen_reply(Ok(entry));
+        assert_eq!(Some(&frame[..]), bytes.get(..frame.len()));
+    }
     // A catalog page walks a length-prefixed body, so a frame lying about
     // its own entries must refuse rather than read past it.
     if let Ok(page) = decode_wallpapers_reply(bytes) {
@@ -3813,6 +3830,7 @@ fn window_request_seeds() -> std::vec::Vec<WindowRequest> {
     seeds.extend(window_request_file_seeds());
     seeds.extend(begin_drag_seeds());
     seeds.extend(drop_landing_seeds());
+    seeds.extend(window_request_riscos_seeds());
     seeds.extend(window_request_alert_seeds());
     seeds.push(view_resize_seed());
     seeds
@@ -4155,6 +4173,46 @@ fn window_request_text_seeds() -> std::vec::Vec<WindowRequest> {
             text: TooltipText::new("").expect("empty withdraws"),
         },
         WindowRequest::Connect,
+    ]
+}
+
+/// The RISC OS operations: an application folder and a registered document
+/// handed over, then the registry's query, sighting and choices kept.
+fn window_request_riscos_seeds() -> std::vec::Vec<WindowRequest> {
+    let bridge = || {
+        BundleRunPath::new("/System/Applications/TAIRiXBridge.app/Run")
+            .expect("a valid bundle path")
+    };
+    let key = core::num::NonZeroU32::new(5).expect("a key");
+    std::vec![
+        WindowRequest::HandOverLaunch {
+            run_path: bridge(),
+            target: HandOverTarget::Application(HandOverDocument {
+                name: DocumentName::new("!Edit").expect("a valid name"),
+                grant: core::num::NonZeroU64::new(9).expect("a handle"),
+                writable: true,
+            }),
+        },
+        WindowRequest::HandOverLaunch {
+            run_path: bridge(),
+            target: HandOverTarget::RegisteredDocument {
+                document: HandOverDocument {
+                    name: DocumentName::new("Letter,fff").expect("a valid name"),
+                    grant: core::num::NonZeroU64::new(9).expect("a handle"),
+                    writable: false,
+                },
+                application: key,
+            },
+        },
+        WindowRequest::QueryRiscOsApplications { filetype: 0xFFF },
+        WindowRequest::RiscOsApplicationSeen { location: 7 },
+        WindowRequest::RememberRiscOsChoices {
+            application: key,
+            choices: RiscOsChoices {
+                profile: RiscOsProfile::Bits32,
+                machine: Some(RiscOsMachine::Archimedes),
+            },
+        },
     ]
 }
 

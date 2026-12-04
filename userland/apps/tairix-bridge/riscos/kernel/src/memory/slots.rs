@@ -240,6 +240,43 @@ impl Memory {
         self.slots.state(slot).map(|state| state.bits)
     }
 
+    /// `slot` made one for a program of `bits`, the low pages such a program
+    /// sees mapped in place of the others': a context's slot is made before
+    /// its program is known, and each program runs on its own profile.
+    ///
+    /// # Errors
+    ///
+    /// [`MemoryError::Not26Bit`] for a 26-bit program where the layout admits
+    /// none, or in a slot past a 26-bit slot's top; [`MemoryError::Slot`] for
+    /// a slot that is gone; and the mapping's refusal, the slot as it was.
+    pub fn set_slot_bits(&mut self, slot: Slot, bits: Bits) -> Result<(), MemoryError> {
+        let state = self.slots.state(slot).ok_or(MemoryError::Slot)?;
+        if state.bits == bits {
+            return Ok(());
+        }
+        if bits == Bits::Bit26 && (!self.layout.admits_26bit || state.top() > self.layout.top_26bit)
+        {
+            return Err(MemoryError::Not26Bit);
+        }
+        let (table, was) = (Table::Space(state.space), state.bits);
+        self.unmap_zero(table, was);
+        if let Err(error) = self.map_zero(table, bits) {
+            self.unmap_zero(table, bits);
+            // The frames it had go back where they were; one that cannot is
+            // left unmapped, so a read of it aborts rather than finds another.
+            let _ = self.map_zero(table, was);
+            return Err(error);
+        }
+        if let Some(state) = self.slots.state_mut(slot) {
+            state.bits = bits;
+        }
+        match bits {
+            Bits::Bit26 => self.slots.bit26 += 1,
+            Bits::Bit32 => self.slots.bit26 -= 1,
+        }
+        Ok(())
+    }
+
     /// A slot's size: its application space above &8000.
     #[must_use]
     pub fn slot_size(&self, slot: Slot) -> Option<u32> {

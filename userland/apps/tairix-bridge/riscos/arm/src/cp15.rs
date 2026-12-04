@@ -271,8 +271,8 @@ impl Cp15 {
             (_, Fault::Alignment) => 0b0001,
             (_, Fault::Bus(Abort::Translation)) => 0b0111,
             (_, Fault::Bus(Abort::Permission)) => 0b1111,
-            (System::Sa110, Fault::Bus(Abort::External)) => 0b1010,
-            (System::Armv7, Fault::Bus(Abort::External)) => 0b1000,
+            (System::Sa110, Fault::Bus(Abort::External | Abort::Unmodelled)) => 0b1010,
+            (System::Armv7, Fault::Bus(Abort::External | Abort::Unmodelled)) => 0b1000,
             (_, Fault::Debug) => 0b0010,
         }
     }

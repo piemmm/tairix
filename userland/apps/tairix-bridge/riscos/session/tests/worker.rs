@@ -19,15 +19,17 @@ use tairix_reclaim::PressureBand;
 use tairix_riscos_filing::hostfs::server::{Given, Server};
 use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::input::InputEvent;
-use tairix_riscos_kernel::memory::layout::RISC_OS_5;
+use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::policy::Ceiling;
+use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{Config, Host};
 use tairix_riscos_kernel::probe::session::{Breakpoint, Go, Look, Reason, Request};
 use tairix_riscos_kernel::relay::Side;
 use tairix_riscos_session::front::{Asked, Front};
 use tairix_riscos_session::protocol::{
-    Begin, Command, Context, Ending, Event, Said, Screen, Speaker, SOUND_FRAME, WAITING_MOST,
+    Begin, Command, Context, Ending, Event, Platform, Said, Screen, Speaker, SOUND_FRAME,
+    WAITING_MOST,
 };
 use tairix_riscos_session::ring::{Placed, RING_BYTES};
 use tairix_riscos_session::worker::{serve, End, Session, Started, Unconfigured};
@@ -161,6 +163,7 @@ fn ending(ending: &Ending<'_>) -> String {
         Ending::Fault => "fault".into(),
         Ending::Reset { .. } => "reset".into(),
         Ending::Unmodelled(_) => "unmodelled".into(),
+        Ending::Boundary { refusal, .. } => format!("{refusal}"),
         Ending::Quit => "quit".into(),
     }
 }
@@ -236,9 +239,13 @@ impl Driver {
     fn act(&mut self, act: Act) {
         match act {
             // One the model will not have asked is not sent.
-            Act::Send(Command::Launch { line, .. }) => {
+            Act::Send(Command::Launch { line, profile, .. }) => {
                 if let Some(serial) = self.model.launch(line) {
-                    self.queue(&Command::Launch { serial, line });
+                    self.queue(&Command::Launch {
+                        serial,
+                        line,
+                        profile,
+                    });
                 }
             }
             Act::Send(Command::Boot { .. }) => {
@@ -511,8 +518,10 @@ struct TestSession {
 
 impl Session for TestSession {
     fn config(&mut self, host: Box<dyn Host>, started: Started) -> Result<Config, Unconfigured> {
+        let machine = started.platform.machine();
+        let chips = tairix_riscos_machine::chips(machine);
         Ok(Config {
-            layout: &RISC_OS_5,
+            layout: started.platform.layout(),
             ceiling: started.ceiling,
             memo_pages: started.memo_pages,
             host,
@@ -524,6 +533,8 @@ impl Session for TestSession {
             log: &tairix_log::DiscardSink,
             cache_key: tairix_hash::HashSeed::UNKEYED,
             show: None,
+            machine,
+            chips: Some(chips.ok_or(Unconfigured::NoMemory)?),
         })
     }
 
@@ -532,11 +543,13 @@ impl Session for TestSession {
     }
 }
 
-/// The start a test's front end sends first: a guest of 64 MiB, each
-/// launch given `slot_bytes`.
-fn begin(slot_bytes: u32) -> Command<'static> {
+/// The start a test's front end sends first: a guest of 64 MiB, or the
+/// RAM of the machine machine mode models, each launch given `slot_bytes`.
+fn begin(slot_bytes: u32, platform: Platform) -> Command<'static> {
     Command::Begin(Begin {
-        ram_pages: Ceiling::derive(64 << 20).pages(),
+        ram_pages: platform
+            .machine()
+            .map_or(Ceiling::derive(64 << 20).pages(), Machine::ram_pages),
         memo_pages: 16,
         slot_bytes,
         real_time: 0x58_0000_0000,
@@ -544,6 +557,7 @@ fn begin(slot_bytes: u32) -> Command<'static> {
         keyboard: 1,
         font: DesktopFont::SHIPPED,
         pressure: PressureBand::Normal,
+        platform,
     })
 }
 
@@ -578,6 +592,8 @@ struct Fronting<'t> {
     slot_bytes: u32,
     /// Whether the session's start goes first, as every front end sends it.
     started: bool,
+    /// What the session is: RISC OS 5's own layout unless a test says.
+    platform: Platform,
 }
 
 impl Default for Fronting<'_> {
@@ -593,6 +609,7 @@ impl Default for Fronting<'_> {
             breaches: &[],
             slot_bytes: 0x8_0000,
             started: true,
+            platform: Platform::Bits32,
         }
     }
 }
@@ -633,7 +650,9 @@ fn served(script: &[Command<'static>], fronting: Fronting<'_>) -> Served {
         react: fronting.react,
     }));
     if fronting.started {
-        front.borrow_mut().queue(&begin(fronting.slot_bytes));
+        front
+            .borrow_mut()
+            .queue(&begin(fronting.slot_bytes, fronting.platform));
     }
     for &command in fronting.breaches {
         front.borrow_mut().act(Act::Breach(command));
@@ -680,7 +699,14 @@ fn session(
 
 /// The session run, and `line` launched in it.
 const fn launch(line: &'static [u8]) -> [Command<'static>; 2] {
-    [Command::Run, Command::Launch { serial: 0, line }]
+    [
+        Command::Run,
+        Command::Launch {
+            serial: 0,
+            line,
+            profile: None,
+        },
+    ]
 }
 
 /// The events of one kind, in order.
@@ -752,6 +778,7 @@ fn a_launch_waits_until_the_session_runs() {
     let launch = Command::Launch {
         serial: 0,
         line: b"Echo Hello",
+        profile: None,
     };
     let (end, seen) = session(&[launch], b"", None, nothing);
     assert_eq!(end, End::Closed);
@@ -763,6 +790,37 @@ fn a_launch_waits_until_the_session_runs() {
     assert_eq!(end, End::Closed);
     assert_eq!(unrelayed(&seen).first(), Some(&Seen::Launched(0, 1)));
     assert_eq!(seen.last(), Some(&Seen::Ended(1, "exit 0".into())));
+}
+
+/// A launch's chosen profile is its slot's: one the session's layout admits
+/// no program of is refused before it runs, and the next launch goes on.
+#[test]
+fn a_launch_runs_on_its_chosen_profile_and_one_the_session_admits_none_of_is_refused() {
+    let launch = |serial, profile| Command::Launch {
+        serial,
+        line: b"Echo Hello",
+        profile,
+    };
+    let script = [
+        Command::Run,
+        launch(0, Some(Bits::Bit26)),
+        launch(1, Some(Bits::Bit32)),
+    ];
+    let (end, seen) = session(&script, b"", None, nothing);
+    assert_eq!(end, End::Closed);
+    let launches: Vec<&Seen> = seen
+        .iter()
+        .filter(|s| matches!(s, Seen::Refused(..) | Seen::Launched(..) | Seen::Ended(..)))
+        .collect();
+    assert_eq!(
+        launches,
+        [
+            &Seen::Refused(0, None),
+            &Seen::Launched(1, 2),
+            &Seen::Ended(2, "exit 0".into()),
+        ],
+        "the session's layout is RISC OS 5's, and the refused launch's context is spent"
+    );
 }
 
 #[test]
@@ -833,6 +891,101 @@ fn a_program_s_own_filing_swi_is_answered_across_the_relay() {
         seen.last(),
         Some(&Seen::Ended(1, "exit 1".into())),
         "a file found: {seen:?}"
+    );
+}
+
+/// An absolute program that writes VIDC1 from supervisor mode: the colour
+/// in R1, then that in R2.
+const VIDC_PROGRAM: [u32; 7] = [
+    0xEF00_0016, // SWI OS_EnterOS
+    0xE3A0_0634, // MOV R0, #&3400000
+    0xE3A0_1001, // MOV R1, #1
+    0xE3A0_2002, // MOV R2, #2
+    0xE580_1000, // STR R1, [R0]
+    0xE580_2000, // STR R2, [R0]
+    0xEF00_0011, // SWI OS_Exit
+];
+
+/// A disc holding `prog`, the absolute program `words`.
+fn disc_with(words: &[u32]) -> Tree {
+    Tree::new()
+        .dir("/disc")
+        .file("/disc/prog,ff8", &program(words, b""))
+}
+
+#[test]
+fn a_program_reaching_for_the_chips_outside_machine_mode_ends_at_the_boundary() {
+    let tree = disc_with(&VIDC_PROGRAM);
+    let (end, seen) = session(
+        &launch(b"Run HostFS::Disc.$.prog"),
+        b"",
+        Some(&tree),
+        nothing,
+    );
+    assert_eq!(end, End::Closed);
+    assert_eq!(
+        seen.last(),
+        Some(&Seen::Ended(
+            1,
+            "it wrote palette register 0 of VIDC1 at &3400000, which only machine mode models"
+                .into()
+        )),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_raster_effect_in_machine_mode_ends_at_the_boundary_naming_its_register() {
+    let tree = disc_with(&VIDC_PROGRAM);
+    let fronting = Fronting {
+        disc: Some(&tree),
+        platform: Platform::Machine(Machine::Archimedes),
+        ..Fronting::default()
+    };
+    let served = served(&launch(b"Run HostFS::Disc.$.prog"), fronting);
+    assert_eq!(served.end, End::Closed);
+    let Some(Seen::Ended(1, said)) = served.seen.last() else {
+        panic!("ended: {:?}", served.seen);
+    };
+    assert!(
+        said.starts_with("it wrote palette register 0 of VIDC1 at &3400000, changing it twice"),
+        "{said}"
+    );
+}
+
+#[test]
+fn machine_mode_runs_one_program_and_boots_nothing() {
+    let machine = Fronting {
+        platform: Platform::Machine(Machine::Archimedes),
+        ..Fronting::default()
+    };
+    let script = [
+        Command::Run,
+        Command::Boot { serial: 0 },
+        Command::Launch {
+            serial: 1,
+            line: b"Echo one",
+            profile: None,
+        },
+        Command::Launch {
+            serial: 2,
+            line: b"Echo two",
+            profile: None,
+        },
+    ];
+    let served = served(&script, machine);
+    let seen = of(&unrelayed(&served.seen), |s| {
+        (!matches!(s, Seen::Screen(..))).then(|| s.clone())
+    });
+    assert_eq!(
+        seen,
+        [
+            Seen::Refused(0, None),
+            Seen::Launched(1, 1),
+            Seen::Ended(1, "exit 0".into()),
+            Seen::Refused(2, None),
+        ],
+        "{seen:?}"
     );
 }
 
@@ -964,6 +1117,7 @@ fn a_waiting_context_s_lines_are_shown_while_another_runs() {
         Seen::Launched(_, 1) => vec![Act::Send(Command::Launch {
             serial: 0,
             line: b"Run HostFS::Disc.$.busy",
+            profile: None,
         })],
         _ => Vec::new(),
     };
@@ -1080,6 +1234,7 @@ fn two_contexts_run_side_by_side_each_with_its_own_input() {
         Seen::Launched(_, 1) => vec![Act::Send(Command::Launch {
             serial: 0,
             line: b"BASIC",
+            profile: None,
         })],
         Seen::Launched(_, context) => vec![
             Act::Send(Command::Input {
@@ -1231,6 +1386,7 @@ fn a_context_that_cannot_be_set_aside_waits_without_another_s_deadline_spinning_
         Seen::Launched(_, 1) => vec![Act::Send(Command::Launch {
             serial: 0,
             line: b"Run HostFS::Disc.$.held",
+            profile: None,
         })],
         _ => Vec::new(),
     };
@@ -1298,6 +1454,7 @@ fn an_honest_front_end_never_has_more_waiting_than_the_worker_keeps() {
         Command::Launch {
             serial: 0,
             line: b"Echo x",
+            profile: None,
         };
         WAITING_MOST + 6
     ];
@@ -1320,6 +1477,7 @@ fn what_a_launch_s_making_relays_is_the_session_s_own() {
             vec![Act::Send(Command::Launch {
                 serial: 0,
                 line: b"Echo x",
+                profile: None,
             })]
         }
         _ => Vec::new(),
@@ -1356,6 +1514,7 @@ fn a_launch_the_machine_has_no_room_for_is_refused_and_the_session_goes_on() {
     script.push(Command::Launch {
         serial: 0,
         line: b"Echo y",
+        profile: None,
     });
     let Served { end, seen, .. } = served(&script, beyond_the_machine);
     assert_eq!(end, End::Closed, "the session went on");
@@ -1386,7 +1545,7 @@ fn a_session_not_started_first_ends_without_a_kernel() {
 
 #[test]
 fn a_session_started_twice_ends() {
-    let again = [begin(0x8_0000)];
+    let again = [begin(0x8_0000, Platform::Bits32)];
     let twice = Fronting {
         breaches: &again,
         ..Fronting::default()
@@ -1777,6 +1936,7 @@ fn beeping(speaker: Option<Speaker>, react: fn(&Seen) -> Vec<Act>) -> Served {
         Command::Launch {
             serial: 0,
             line: b"BASIC",
+            profile: None,
         },
     ];
     let fronting = Fronting {
@@ -1890,6 +2050,7 @@ fn a_service_breakpoint_holds_the_session_where_looks_are_answered_until_it_goes
         Command::Launch {
             serial: 0,
             line: b"NoSuchCommandAnywhere",
+            profile: None,
         },
     ];
     let (end, seen) = session(&script, b"", None, debugging);

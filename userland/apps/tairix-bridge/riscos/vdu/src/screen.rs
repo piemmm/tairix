@@ -1,8 +1,11 @@
-//! Screen memory (`plans/RISCOS-EMULATOR.md` §3, §8): dynamic area 2, each
-//! context's own, mapped twice so a screen turned by a hardware scroll reads
-//! on unbroken past its end; its banks, the one the drivers write and the
-//! one shown; and the area's handler, which keeps the current screen's banks
-//! from being taken away.
+//! Screen memory (`plans/RISCOS-EMULATOR.md` §3, §8, §12): dynamic area 2,
+//! each context's own, mapped twice so a screen turned by a hardware scroll
+//! reads on unbroken past its end; its banks, the one the drivers write and
+//! the one shown; and the area's handler, which keeps the current screen's
+//! banks from being taken away. In machine mode the area lies below the
+//! layout's screen end on the frames from zero, as video DMA finds it, and
+//! physically mapped RAM, which follows it, is what a turned screen reads
+//! on into.
 
 use tairix_riscos_arm::mmu::PAGE_SIZE;
 use tairix_riscos_kernel::memory::handler_reason as reason;
@@ -57,6 +60,13 @@ pub(crate) struct Screen {
     pub(crate) check_copy: u32,
     /// `OS_ClaimScreenMemory` has lent the screen's spare memory.
     pub(crate) lent: bool,
+    /// How many times the drivers have told the video hardware where the
+    /// screen shown starts, as a bank chosen, a hardware scroll, a mode
+    /// change or the area moved does.
+    pub(crate) programmed: u32,
+    /// And where the screen's memory lies, as a mode change or the area
+    /// moved does.
+    pub(crate) laid_out: u32,
 }
 
 impl Screen {
@@ -130,6 +140,7 @@ impl Screen {
         };
         self.vdu_start = turn(self.vdu_start);
         self.display_start = turn(self.display_start);
+        self.reprogrammed();
     }
 
     /// Selects bank `n` to be written, or shown.
@@ -139,7 +150,20 @@ impl Screen {
             self.vdu_start = offset;
         } else {
             self.display_start = offset;
+            self.reprogrammed();
         }
+    }
+
+    /// The video hardware told again where the screen shown starts.
+    pub(crate) const fn reprogrammed(&mut self) {
+        self.programmed = self.programmed.wrapping_add(1);
+    }
+
+    /// The video hardware told again where the screen's memory lies, and
+    /// where the screen shown starts in it.
+    pub(crate) const fn bounded(&mut self) {
+        self.laid_out = self.laid_out.wrapping_add(1);
+        self.reprogrammed();
     }
 
     /// `OS_Word` 22: the screen written, the screen shown or both started
@@ -155,6 +179,7 @@ impl Screen {
         }
         if shown {
             self.display_start = offset;
+            self.reprogrammed();
         }
     }
 
@@ -176,19 +201,23 @@ impl Screen {
 
 /// Makes the screen's area, `size` bytes to begin with, its handler the
 /// drivers' routine at `handler`, every page watched for the display; its
-/// base and size.
+/// base and size. A machine's screen is mapped once, no further than its
+/// layout's screen range.
 pub(crate) fn make_area(os: &mut Os<'_>, size: u32, handler: u32) -> Result<(u32, u32), Fail> {
     let caller = os.layout().kernel_bits();
-    let most = if caller == Bits::Bit26 {
-        MOST_26BIT
-    } else {
-        MOST
+    let (flags, most) = match &os.layout().screen {
+        Some(range) => (
+            AREA_FLAGS & !AreaFlags::DOUBLY_MAPPED,
+            range.end - range.start,
+        ),
+        None if caller == Bits::Bit26 => (AREA_FLAGS, MOST_26BIT),
+        None => (AREA_FLAGS, MOST),
     };
     os.create_kernel_area(&Create {
         number: Some(AREA),
         size: size.next_multiple_of(PAGE_SIZE).min(most),
         base: None,
-        flags: AREA_FLAGS,
+        flags,
         max: Some(most),
         handler: Some(handler),
         workspace: None,
@@ -200,12 +229,21 @@ pub(crate) fn make_area(os: &mut Os<'_>, size: u32, handler: u32) -> Result<(u32
     os.area_extent(AREA)
 }
 
-/// The area's handler: a shrink is held to what the current screen does not
-/// need, and after any change the drivers learn where the area now is. While
-/// the area is first grown the drivers are not yet there, and nothing is
-/// held.
+/// The area's handler: a machine's screen grows onto the frames next above
+/// those it has, as its video DMA reads them; a shrink is held to what the
+/// current screen does not need, and after any change the drivers learn
+/// where the area now is. While the area is first grown the drivers are not
+/// yet there, and nothing is held.
 pub(crate) fn area_handler(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     match regs.r[0] {
+        reason::PRE_GROW if os.layout().screen.is_some() => {
+            let (block, entries, size) = (regs.r[1], regs.r[2], regs.r[4]);
+            for index in 0..entries {
+                let page = size / PAGE_SIZE + index;
+                let at = block.wrapping_add(index * tairix_riscos_kernel::memory::PAGE_ENTRY_BYTES);
+                os.write_word(at, page)?;
+            }
+        }
         reason::PRE_SHRINK => {
             let size = regs.r[4];
             if let Some(needed) = read(os, |vdu, _| vdu.screen.needed()) {
@@ -223,6 +261,7 @@ pub(crate) fn area_handler(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail>
                     screen.vdu_start = 0;
                     screen.display_start = 0;
                 }
+                screen.bounded();
             });
             if read(os, |_, _| ()).is_some() {
                 os.watch_area_for_display(AREA)?;

@@ -14446,6 +14446,11 @@ where
         Ok(u64::from(fd))
     }
 
+    fn fd_dup(&self, caller: &CallerContext<'_>, fd: u32) -> SyscallResult {
+        let copy = self.aspaces.write().duplicate_fd(caller.process(), fd)?;
+        Ok(u64::from(copy))
+    }
+
     fn fd_redeem_from(
         &self,
         caller: &CallerContext<'_>,

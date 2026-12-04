@@ -27,6 +27,9 @@ tairix-riscos-filing = { path = "../filing", version = "=0.0.0" }
 tairix-riscos-font = { path = "../font", version = "=0.0.0" }
 # The protocol, the damage ring and the front end's side of a session.
 tairix-riscos-session = { path = "../session", version = "=0.0.0" }
+# Machine mode's chips, which a session's kernel answers through, and a stop
+# at their boundary, which the front end offers to run again in machine mode.
+tairix-riscos-machine = { path = "../machine", version = "=0.0.0" }
 # What any sandbox worker needs before its first request.
 tairix-sandbox = { path = "../../../../../lib/sandbox", version = "=0.0.0" }
 # The host's key edges and buttons, and the damage a window presents.
@@ -71,6 +74,8 @@ tairix-window = { path = "../../../../../lib/window", version = "=0.0.0" }
 tairix-display = { path = "../../../../../lib/display", version = "=0.0.0" }
 
 [dev-dependencies]
+# The manifest's claims are checked against the one media-type registry.
+tairix-browse = { path = "../../../../../lib/browse", version = "=0.0.0" }
 # A store of real zones a test's session is started in.
 tairix-tz = { path = "../../../../../lib/tz", version = "=0.0.0", features = ["keep", "test-support"] }
 # The debugger window's text is measured through the shared test transport.
@@ -89,6 +94,9 @@ path = "src/run.rs"
 # The pure-Rust userland runtime: `_start`, the allocator, the syscalls, the
 # threads and the worker desk the files and fonts are served on.
 tairix-rt = { path = "../../../../../lib/rt", version = "=0.0.0" }
+# The documents folder's boot resources, listed through the seam HostFS
+# serves every folder through.
+tairix-fscopy = { path = "../../../../../lib/fscopy", version = "=0.0.0" }
 # The bundle's own `Help/` tree, for the short `-h` surface.
 tairix-help = { path = "../../../../../lib/help", version = "=0.0.0", features = ["rt"] }
 # The sandbox's session channel and the worker role a session runs in.

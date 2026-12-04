@@ -105,6 +105,16 @@ impl<F: Node + Source + Target + WriteAt> Transfer<F> {
         Ok(())
     }
 
+    /// How many files have been delivered.
+    pub(super) fn delivered(&self) -> usize {
+        self.deliveries.len()
+    }
+
+    /// Every file delivered after the first `count` let go.
+    pub(super) fn truncate(&mut self, count: usize) {
+        self.deliveries.truncate(count);
+    }
+
     /// What `path` names: none where its directory holds nothing of that
     /// name.
     fn locate(&self, path: &[u8]) -> Result<Option<Spot>, Refusal> {

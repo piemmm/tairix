@@ -75,10 +75,6 @@ const PLATFORM_FLAGS: u32 = 0x7F;
 /// them. The 32-bit profile faults misaligned accesses, so RISC OS there
 /// makes only aligned ones and sets neither this nor the unaligned flag.
 const ROTATED_LOADS: u32 = 1 << 5;
-/// `OS_ReadSysInfo` 2's first word: no special functions chip, and the I/O,
-/// memory and video controllers each "unspecified", there being none.
-const NO_CHIPS: u32 = 0xFFFF_FF00;
-
 /// `ProcessorFlags`' bits.
 mod flag {
     pub(super) const SYNCHRONISE: u32 = 1 << 0;
@@ -393,10 +389,10 @@ impl Os<'_> {
                 while bytes < 20 * 1024 {
                     bytes += PAGE_SIZE;
                 }
-                regs.r[0] = bytes.min(480 * 1024);
+                regs.r[0] = bytes.min(crate::memory::layout::MEMC_SCREEN_MOST);
             }
             1 => self.read_display(regs)?,
-            2 => regs.r[..5].copy_from_slice(&[NO_CHIPS, 0, 0, 0, 0]),
+            2 => regs.r[..5].copy_from_slice(&[self.release_answers().chips, 0, 0, 0, 0]),
             3..=5 => {
                 regs.r[0] = 0;
                 regs.r[1] = 0;

@@ -46,6 +46,11 @@ use tairix_abi::window_ipc::{
     WINDOW_PICKED_FILE_REPLY_MAX, WINDOW_PICKED_NAME_REPLY_MAX, WINDOW_SCREENSAVER_REPLY_MAX,
     WINDOW_TERRAIN_REPLY_MAX, WINDOW_WALLPAPERS_REPLY_MAX,
 };
+use tairix_abi::window_ipc::{
+    decode_riscos_applications_reply, decode_riscos_seen_reply, RegisteredApplication,
+    RiscOsChoices, RiscOsRole, RISCOS_APPLICATIONS_MAX, WINDOW_RISCOS_APPLICATIONS_REPLY_MAX,
+    WINDOW_RISCOS_SEEN_REPLY_LEN,
+};
 use tairix_abi::{Errno, ProcId};
 use tairix_geometry::{Point, Rect, Region};
 use tairix_input::wire::pointer_button_from_abi;
@@ -94,6 +99,23 @@ pub enum Target {
         /// The `fd_redeem` handle. Never zero.
         grant: u64,
     },
+    /// A RISC OS application folder, reachable confined beneath itself
+    /// through a one-shot `fd_redeem` handle, to be booted and, as its `role`
+    /// says, run.
+    Application {
+        /// The folder's own name. Never empty.
+        name: String,
+        /// The `fd_redeem` handle. Never zero.
+        grant: u64,
+        /// Whether it may be written beneath.
+        writable: bool,
+        /// What it is to its launch.
+        role: RiscOsRole,
+        /// The desktop's registry key for it.
+        key: Option<core::num::NonZeroU32>,
+        /// What the user chose for it.
+        choices: RiscOsChoices,
+    },
 }
 
 const fn widest(lens: &[usize]) -> usize {
@@ -130,6 +152,8 @@ const REPLY_MAX: usize = widest(&[
     WINDOW_OFFERED_FILE_REPLY_MAX,
     WINDOW_TERRAIN_REPLY_MAX,
     WINDOW_AUTHORISED_OUTPUT_REPLY_MAX,
+    WINDOW_RISCOS_APPLICATIONS_REPLY_MAX,
+    WINDOW_RISCOS_SEEN_REPLY_LEN,
 ]);
 
 /// Why a round of input repaints, which is what decides the rectangle it
@@ -710,6 +734,15 @@ pub enum PostedRequest {
     /// [`WindowClient::reveal_document`], answered by the token it
     /// returned.
     RevealDocument(u64),
+    /// [`WindowClient::ask_riscos_applications`], answered by the token it
+    /// returned, for the filetype it asks about.
+    RiscOsApplications(u64, u16),
+    /// [`WindowClient::riscos_application_seen`], answered by the token it
+    /// returned.
+    RiscOsSeen(u64),
+    /// [`WindowClient::remember_riscos_choices`], answered by the token it
+    /// returned.
+    RiscOsChoices(u64),
     /// [`WindowClient::activate_window`].
     Activate,
     /// [`WindowClient::set_clipboard`].
@@ -834,6 +867,9 @@ impl PostedRequest {
             Self::OfferedItems(_) => "a drag's items",
             Self::Clipboard => "a paste",
             Self::Terrain => "the desktop's terrain",
+            Self::RiscOsApplications(..) => "a filetype's RISC OS applications",
+            Self::RiscOsSeen(_) => "a RISC OS application seen",
+            Self::RiscOsChoices(_) => "a RISC OS application's choices",
         }
     }
 }
@@ -968,6 +1004,26 @@ pub enum Answer {
         token: u64,
         /// Whether a live instance took it.
         outcome: Result<HandOverOutcome, Errno>,
+    },
+    /// The RISC OS applications the desktop's registry knows to claim a
+    /// filetype ([`WindowClient::ask_riscos_applications`]).
+    RiscOsApplications {
+        /// The token the ask was answered by.
+        token: u64,
+        /// The filetype asked about.
+        filetype: u16,
+        /// Its applications, most recently seen first.
+        applications: Result<Vec<RegisteredApplication>, Errno>,
+    },
+    /// What the registry keeps for a RISC OS application a file surface
+    /// shows, or now holds once choices are kept for it
+    /// ([`WindowClient::riscos_application_seen`],
+    /// [`WindowClient::remember_riscos_choices`]).
+    RiscOsSeen {
+        /// The token the sighting was answered by.
+        token: u64,
+        /// Its key and choices, where the registry keeps it.
+        entry: Result<(core::num::NonZeroU32, RiscOsChoices), Errno>,
     },
     /// The window's last present was answered, so a paint deferred behind it
     /// may go now ([`WindowClient::owe_frame`]).
@@ -2849,6 +2905,75 @@ impl<T: WindowTransport> WindowClient<T> {
         Ok(token)
     }
 
+    /// Ask for the RISC OS applications the desktop's registry knows to claim
+    /// `filetype`, answering the token its [`Answer::RiscOsApplications`]
+    /// names.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfRange`] for a filetype past `0xFFF`, or a transport
+    /// failure.
+    pub fn ask_riscos_applications(&mut self, filetype: u16) -> Result<u64, Errno> {
+        if filetype > 0xFFF {
+            return Err(Errno::OutOfRange);
+        }
+        let token = self.next_token;
+        self.post_own(
+            0,
+            PostedRequest::RiscOsApplications(token, filetype),
+            &WindowRequest::QueryRiscOsApplications { filetype },
+            Carried::Nothing,
+        )?;
+        self.next_token = token.wrapping_add(1).max(1);
+        Ok(token)
+    }
+
+    /// Tell the desktop this file surface shows the RISC OS application
+    /// folder `location` names — a `fd_grant_location` handle minted to the
+    /// [`session`](Self::session) from the folder's descriptor — answering
+    /// the token its [`Answer::RiscOsSeen`] names.
+    ///
+    /// # Errors
+    ///
+    /// A transport failure.
+    pub fn riscos_application_seen(&mut self, location: u64) -> Result<u64, Errno> {
+        let token = self.next_token;
+        self.post_own(
+            0,
+            PostedRequest::RiscOsSeen(token),
+            &WindowRequest::RiscOsApplicationSeen { location },
+            Carried::Nothing,
+        )?;
+        self.next_token = token.wrapping_add(1).max(1);
+        Ok(token)
+    }
+
+    /// Keep `choices` as what the user chose for the RISC OS application the
+    /// desktop's registry keeps under `application`, answering the token its
+    /// [`Answer::RiscOsSeen`] names with the choices the registry then holds.
+    ///
+    /// # Errors
+    ///
+    /// A transport failure.
+    pub fn remember_riscos_choices(
+        &mut self,
+        application: core::num::NonZeroU32,
+        choices: RiscOsChoices,
+    ) -> Result<u64, Errno> {
+        let token = self.next_token;
+        self.post_own(
+            0,
+            PostedRequest::RiscOsChoices(token),
+            &WindowRequest::RememberRiscOsChoices {
+                application,
+                choices,
+            },
+            Carried::Nothing,
+        )?;
+        self.next_token = token.wrapping_add(1).max(1);
+        Ok(token)
+    }
+
     /// Ask the desktop to show the user, in the file manager, the document
     /// behind this client's window `window_id`, which `location` — a
     /// `fd_grant_location` handle minted to the [`session`](Self::session)
@@ -3967,8 +4092,33 @@ fn read_answer<T: WindowTransport>(
             window_id,
             plates: answer.and_then(read_terrain),
         }),
+        PostedRequest::RiscOsApplications(token, filetype) => {
+            Outcome::landed(Answer::RiscOsApplications {
+                token,
+                filetype,
+                applications: answer.and_then(read_riscos_applications),
+            })
+        }
+        PostedRequest::RiscOsSeen(token) | PostedRequest::RiscOsChoices(token) => {
+            Outcome::landed(Answer::RiscOsSeen {
+                token,
+                entry: answer.and_then(decode_riscos_seen_reply),
+            })
+        }
         _ => Outcome::Status(answer.and_then(decode_status_reply)),
     }
+}
+
+/// The RISC OS applications `bytes` answers, owned.
+fn read_riscos_applications(bytes: &[u8]) -> Result<Vec<RegisteredApplication>, Errno> {
+    let mut slots = [RegisteredApplication::BLANK; RISCOS_APPLICATIONS_MAX];
+    let found = decode_riscos_applications_reply(bytes, &mut slots)?;
+    let mut owned = Vec::new();
+    owned
+        .try_reserve_exact(found.len())
+        .map_err(|_| Errno::OutOfMemory)?;
+    owned.extend_from_slice(found);
+    Ok(owned)
 }
 
 /// The open target `answer` brings, and the queue read on after it: a
@@ -4104,6 +4254,21 @@ impl Target {
                 name: name_or_empty(name),
                 grant,
             },
+            OpenTarget::Application {
+                name,
+                grant,
+                writable,
+                role,
+                key,
+                choices,
+            } => Self::Application {
+                name: owned_text(name)?,
+                grant,
+                writable,
+                role,
+                key,
+                choices,
+            },
         })
     }
 }
@@ -4125,6 +4290,8 @@ impl Answer {
             Self::OpenTarget(_)
             | Self::AppBarText { .. }
             | Self::HandOver { .. }
+            | Self::RiscOsApplications { .. }
+            | Self::RiscOsSeen { .. }
             | Self::Revealed { .. } => None,
         }
     }

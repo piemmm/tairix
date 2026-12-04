@@ -570,6 +570,7 @@ const NUM_FD_GRANT: u64 = SyscallNumber::FD_GRANT.as_u16() as u64;
 
 /// `fd_redeem` syscall number (as above).
 const NUM_FD_REDEEM: u64 = SyscallNumber::FD_REDEEM.as_u16() as u64;
+const NUM_FD_DUP: u64 = SyscallNumber::FD_DUP.as_u16() as u64;
 
 /// `fd_redeem_from` syscall number (as above).
 const NUM_FD_REDEEM_FROM: u64 = SyscallNumber::FD_REDEEM_FROM.as_u16() as u64;
@@ -5455,6 +5456,23 @@ pub fn fd_redeem(handle: u64) -> i64 {
     ret as i64
 }
 
+/// A second descriptor of this process's on the open file description its
+/// descriptor `fd` is one handle on — the same file, directory, pipe end or
+/// pty end, access, cursor and lock owner — returning its number (≥ 0) or
+/// `-errno` (`SyscallNumber::FD_DUP`).
+///
+/// Unprivileged: the copy confers nothing `fd` does not. A descriptor this
+/// process does not hold fails closed with `-errno` (`NotFound`), and a copy
+/// past its `open-files` bound with `LimitExceeded`.
+#[must_use]
+#[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 fd-or-errno encoding (fd ≥ 0, else -errno).
+pub fn fd_dup(fd: u32) -> i64 {
+    // SAFETY: `raw_syscall` is always safe to invoke — the call carries no
+    // pointers, and the kernel resolves `fd` in the caller's own table.
+    let ret = unsafe { raw_syscall(NUM_FD_DUP, [u64::from(fd), 0, 0, 0, 0, 0]) };
+    ret as i64
+}
+
 /// [`fd_redeem`], only if `grantor` minted the delegation
 /// (`SyscallNumber::FD_REDEEM_FROM`).
 ///
@@ -7495,6 +7513,17 @@ impl File {
         Self::from_open_result(fd_redeem_from(handle, grantor))
     }
 
+    /// A second handle on the file this one opened ([`fd_dup`]), sharing its
+    /// access and cursor, each closing on its own drop.
+    ///
+    /// # Errors
+    ///
+    /// The raw negative kernel result: `LimitExceeded` past the process's
+    /// `open-files` bound, `OutOfMemory` without room for it.
+    pub fn duplicate(&self) -> Result<Self, i64> {
+        Self::from_open_result(fd_dup(self.fd))
+    }
+
     /// Own `fd`, a descriptor this process already holds — one its launcher
     /// cloned in at spawn — so it closes once the handle drops rather than
     /// lingering with its access until the process exits.
@@ -8043,6 +8072,23 @@ impl Dir {
     #[must_use]
     pub fn as_file(&self) -> &File {
         &self.file
+    }
+
+    /// This directory as the [`File`] it is held through, owned: what a
+    /// delegation of it is minted from.
+    #[must_use]
+    pub fn into_file(self) -> File {
+        self.file
+    }
+
+    /// A second handle on this directory ([`fd_dup`]), each closing on its
+    /// own drop.
+    ///
+    /// # Errors
+    ///
+    /// As [`File::duplicate`].
+    pub fn duplicate(&self) -> Result<Self, i64> {
+        self.file.duplicate().map(|file| Self { file })
     }
 
     /// Open the directory `name` names from here, never through a final

@@ -229,6 +229,7 @@ release onward the table is frozen and new behaviour ships as `abi-v2`.
 | 174 | `fs_volume_stats` | `u32 fd`, `user_ptr` (out), `len` | `u64` (bytes) | — (in-handler, as `fs_stat`) | no |
 | 175 | `mmio_unmap` | `u64 base` | `errno` | — (the caller's own window) | no |
 | 176 | `call_destroy` | `IpcEndpoint` (own endpoint) | `errno` | — (the caller's own endpoint) | yes |
+| 177 | `fd_dup` | `u32 fd` (own descriptor) | `u64` (fd) | — (the caller's own table) | no |
 
 The table in `lib/abi/src/syscalls.rs` is the source of truth, and
 `cargo xtask abi-check` is what enforces it.
@@ -667,7 +668,7 @@ bit are refused.
 **Every descriptor counts against `open-files`.** The `LimitKind::OpenFiles`
 soft bound — one descriptor per 64 KiB of installed RAM, at least 1024, by
 default — caps the whole table: `fs_open`, `resource_open`, `fd_redeem`,
-`fd_redeem_from`, `pipe_create` and `pty_create` past it answer
+`fd_redeem_from`, `fd_dup`, `pipe_create` and `pty_create` past it answer
 `LimitExceeded` and record nothing (a refused redemption stays pending). A
 pair is two places or none. The standard streams a spawner wires into a child
 are counted but never refused, since the spawner decides what a child starts
@@ -1766,6 +1767,17 @@ location is taken only once its path has landed in the reader's buffer, so a
 buffer that refuses the copy leaves it pending too. Wrappers
 `tairix_rt::fd_grant_location` / `tairix_rt::fd_redeem_location`; C stubs
 `tairix_sys_fd_grant_location` / `tairix_sys_fd_redeem_location`.
+
+`fd_dup(fd)` (no. 177) gives the caller a second descriptor on the open file
+description one of its own is a handle on: the same file, directory, pipe end
+or pty end, with the same access, cursor and lock owner, numbered as an open's
+would be. It is ungated and unaudited, since the copy lives in the caller's
+own table and confers nothing the original does not; a copied pipe or pty end
+is a live end of its own, so the peer sees end-of-stream only once both are
+closed. What it serves is a holder that must keep a file it hands on, such as
+TAIRiX Bridge keeping each program it runs so it can offer to run it again in
+machine mode. Wrapper `tairix_rt::fd_dup` and `tairix_rt::File::duplicate`;
+C stub `tairix_sys_fd_dup`.
 
 `waitset_wait` (no. 45) reports **one** member per call, and hands the
 ready ones out **in turn**. Most member kinds are level-triggered peeks
@@ -2975,6 +2987,7 @@ re-validates arguments — the dispatcher does that first.
 | `port_unbind`   | `PortRegistry::lookup(endpoint)` under the registry write lock; the caller must be the port's owner; then `PortRegistry::unregister`, which withdraws its names and destroys it, dropping its queue charge; the senders it recorded as parked for room are woken to find it gone | Unbound port → `NotFound`. Another process's port → `PermissionDenied`. |
 | `call_destroy`  | `callreg::destroy`: under the address-space registry's write lock and then the call registry's, the caller must be the endpoint's owner; the grants naming it are revoked and it is unbound; then it is destroyed (audited `CALL_ENDPOINT_DESTROYED`, the revocation `CALL_ENDPOINT_GRANTS_REVOKED`), the callers its calls held and those waiting for their budget woken, its server woken to find it gone, and the vanish observer told | Unbound endpoint → `NotFound`. Another process's endpoint → `PermissionDenied`. |
 | `waitset_close` | `waitset::close(caller.process(), set)`: removes the owned set, closes it under its own lock — refusing a call that found it just before — releases its file members once that lock drops, and drops the set's charges | Not a set of the caller → `NotFound`. |
+| `fd_dup`        | `AddressSpaceRegistry::duplicate_fd(caller.process(), fd)`: under the registry's write lock the caller's entry for `fd` is cloned — sharing its description and counting a pipe or pty end once more — and recorded at the lowest free number past the standard streams | Not a descriptor of the caller → `NotFound`. Past `open-files` → `LimitExceeded`. No room → `OutOfMemory`. |
 | `ipc_recv`      | `PortRegistry::lookup(endpoint)`; the caller is gated against the port's `required_recv_caps` **before** any message is observed (the same handler-side receive gate `call_recv` applies); then `Port::recv_with` peek/commit copies the head message out through `copy_to_user`, committing the dequeue only on success | Unbound endpoint → `NotFound` (no extra audit). Caller lacking a required receive capability → `PermissionDenied` (nothing about the mailbox is revealed, message retained). Bound + empty → `WouldBlock`. Buffer smaller than the message → `BufferTooSmall` (message retained). Faulting buffer / no registered address space → `BadAddress` (message retained). Otherwise `Ok(payload_len)`. |
 | `cap_query`     | `caller.caps.has(cap)` mapped to `0` / `1`                                                                    | —                                                                         |
 | `cap_delegate`  | `CapabilitySet` copied in through `copy_from_user`, then `CapTable::narrow(caller, target, set, audit)`: the caller itself or a live child of it, any other process only with `CAP_USER_ADMIN` | Faulting `set_ptr` / no registered address space → `BadAddress`. A target the caller has no authority over, known or not → `PermissionDenied`. Unknown `target` named by an administrator → `NotFound`. A widening request → `DelegationWiden`. |

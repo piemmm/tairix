@@ -47,6 +47,10 @@ pub enum Abort {
     Permission,
     /// The memory system failed the access.
     External,
+    /// The memory system does not model the access: the processor stops at
+    /// the instruction, unexecuted, for its session to say why, and takes no
+    /// abort.
+    Unmodelled,
 }
 
 /// An instruction word and where it came from.
@@ -63,7 +67,7 @@ pub struct Fetch {
     pub page: u32,
 }
 
-/// What trips a watch.
+/// The accesses a [`Watch`] concerns.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Watching {
     /// A write.
@@ -72,14 +76,15 @@ pub enum Watching {
     Accesses,
 }
 
-/// A range of memory a debugger watches.
+/// A range of memory and the accesses in it that matter: a debugger's
+/// watch, or a guard whose accesses the memory system does not model.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Watch {
     /// Its first byte's address.
     pub start: u32,
     /// Its bytes, at least one.
     pub length: u32,
-    /// What trips it.
+    /// The accesses it concerns.
     pub watching: Watching,
 }
 

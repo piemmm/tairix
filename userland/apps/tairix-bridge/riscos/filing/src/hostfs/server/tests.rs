@@ -165,6 +165,117 @@ fn each_root_is_a_disc_named_for_its_folder_and_made_unique() {
     );
 }
 
+/// A root added once the session runs takes the number after every root
+/// already held, Transfer's included, so no number a request names moves; the
+/// same folder handed over again is the disc it was, and no root takes a name
+/// the worker's own memory discs hold.
+#[test]
+fn a_root_added_later_takes_the_next_number_and_a_folder_handed_again_its_disc() {
+    let tree = Tree::new()
+        .dir("/home")
+        .dir("/edit")
+        .file("/edit/!Run", b"Run")
+        .dir("/scrap");
+    let mut server = Server::new(
+        Some(given(&tree, "/home", "RISC OS", true)),
+        vec![],
+        SEED,
+        1,
+    );
+    let mut adding = server.adding();
+    assert_eq!(
+        adding.add_root(given(&tree, "/edit", "!Edit", false), node(7)),
+        Ok((b"!Edit".to_vec(), true))
+    );
+    assert_eq!(
+        adding.add_root(given(&tree, "/edit", "!Edit", false), node(7)),
+        Ok((b"!Edit".to_vec(), false)),
+        "handed over again"
+    );
+    assert_eq!(
+        adding.add_root(given(&tree, "/scrap", "Scrap", true), node(8)),
+        Ok((b"Scrap2".to_vec(), true)),
+        "the worker's Scrap keeps its name"
+    );
+    adding.commit();
+    let Reply::Roots { discs, .. } = ask(&mut server, &Request::Roots) else {
+        panic!("the roots");
+    };
+    assert_eq!(
+        discs,
+        [&b"RISC\xA0OS"[..], b"Transfer", b"!Edit", b"Scrap2"],
+        "Transfer keeps the number it started with"
+    );
+    let Reply::Object(object) = ask(
+        &mut server,
+        &Request::Read {
+            root: 2,
+            path: b"!Run",
+        },
+    ) else {
+        panic!("the added root reads by its number");
+    };
+    assert_eq!(object.kind, Kind::File);
+}
+
+fn node(number: u64) -> tairix_abi::FileId {
+    tairix_abi::FileId {
+        volume: [1; 16],
+        node: number,
+    }
+}
+
+/// A launch that fails part way leaves nothing it added: a folder it held
+/// would otherwise be one its next launch finds already handed over, and
+/// never boots.
+#[test]
+fn what_an_uncommitted_launch_added_is_let_go() {
+    let tree = Tree::new().dir("/edit").file("/Doc", b"d");
+    let mut server = Server::new(None, vec![], SEED, 1);
+    {
+        let mut adding = server.adding();
+        assert_eq!(
+            adding.add_root(given(&tree, "/edit", "!Edit", false), node(7)),
+            Ok((b"!Edit".to_vec(), true))
+        );
+        let mut whole = b"Run ".to_vec();
+        let doc = tree.open_file("/Doc", false, false).expect("a file");
+        adding
+            .deliver("Doc", doc, false, &mut whole)
+            .expect("delivered");
+        assert_eq!(whole, b"Run HostFS::Transfer.$.1.Doc");
+        let mut refused = b"Run ".to_vec();
+        let wild = tree.open_file("/Doc", false, false).expect("a file");
+        assert_eq!(
+            adding.deliver("wild*card", wild, false, &mut refused),
+            Err(Refusal::BadName)
+        );
+        assert_eq!(refused, b"Run ", "a refused delivery appends nothing");
+    }
+    let Reply::Roots { discs, .. } = ask(&mut server, &Request::Roots) else {
+        panic!("the roots");
+    };
+    assert_eq!(discs, [&b"Transfer"[..]], "the folder let go");
+    let Reply::Entries { entries, .. } = ask(
+        &mut server,
+        &Request::List {
+            root: 0,
+            path: b"",
+            offset: 0,
+            count: 8,
+        },
+    ) else {
+        panic!("Transfer's listing");
+    };
+    assert!(entries.is_empty(), "the delivery let go");
+    let mut adding = server.adding();
+    assert_eq!(
+        adding.add_root(given(&tree, "/edit", "!Edit", false), node(7)),
+        Ok((b"!Edit".to_vec(), true)),
+        "handed over afresh"
+    );
+}
+
 #[test]
 fn a_files_type_comes_from_its_attributes_then_its_suffix_then_its_name() {
     let tree = Tree::new()

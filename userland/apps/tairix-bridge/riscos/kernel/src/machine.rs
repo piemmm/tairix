@@ -1,0 +1,145 @@
+//! Machine mode as the kernel sees it (`plans/RISCOS-EMULATOR.md` §12): the
+//! machine a session models, the release its software is told it runs, and
+//! the chips another crate provides, which answer where the layout maps
+//! nothing.
+
+use alloc::boxed::Box;
+use core::ops::Range;
+
+use tairix_riscos_arm::bus::Watch;
+use tairix_riscos_arm::mmu::{Device, PAGE_SIZE};
+
+use crate::memory::layout::{Layout, ARCHIMEDES, MEMC_RAM};
+use crate::os::Os;
+use crate::release::{Release, RISC_OS_3_10, RISC_OS_5};
+
+/// A machine that machine mode models.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Machine {
+    /// An Archimedes running RISC OS 3.1: `MEMC1a`, `VIDC1a` and IOC.
+    Archimedes,
+}
+
+impl Machine {
+    /// The release its software is told it runs.
+    #[must_use]
+    pub const fn release(self) -> &'static Release {
+        match self {
+            Self::Archimedes => &RISC_OS_3_10,
+        }
+    }
+
+    /// Its RISC OS's memory layout.
+    #[must_use]
+    pub const fn layout(self) -> &'static Layout {
+        match self {
+            Self::Archimedes => &ARCHIMEDES,
+        }
+    }
+
+    /// The RAM it has, in pages.
+    #[must_use]
+    pub const fn ram_pages(self) -> u32 {
+        match self {
+            Self::Archimedes => MEMC_RAM / PAGE_SIZE,
+        }
+    }
+}
+
+/// What the chips do at each frame of the screen: latch what takes effect
+/// at a vertical sync.
+pub type Frame = for<'a, 'b> fn(&'a mut Os<'b>);
+
+/// Whether the chips hold a change for the next frame.
+pub type Waiting = for<'a, 'b> fn(&'a mut Os<'b>) -> bool;
+
+/// What the chips learn of the session before guest code runs: what the
+/// drivers have told the video hardware since they last ran, which a guest's
+/// own write to the hardware then follows.
+pub type Sync = for<'a, 'b> fn(&'a mut Os<'b>);
+
+/// The chips a session's address space answers through where its layout
+/// maps nothing.
+pub struct Chips {
+    /// The device that answers.
+    pub device: Box<dyn Device>,
+    /// Where it answers.
+    pub range: Range<u32>,
+    /// Accesses nothing in the session models, wherever they fall.
+    pub guards: &'static [Watch],
+    /// What the chips do at each frame.
+    pub frame: Option<Frame>,
+    /// Whether they hold a change for the next.
+    pub waiting: Option<Waiting>,
+    /// What they learn before guest code runs.
+    pub sync: Option<Sync>,
+}
+
+/// What the chips do at the session's turns.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Hooks {
+    frame: Option<Frame>,
+    waiting: Option<Waiting>,
+    sync: Option<Sync>,
+}
+
+/// `chips`, if any, attached to `memory`: the hooks they leave the session.
+pub(crate) fn attach(
+    memory: &mut crate::memory::Memory,
+    chips: Option<Chips>,
+) -> Result<Hooks, crate::memory::MemoryError> {
+    let Some(chips) = chips else {
+        return Ok(Hooks::default());
+    };
+    memory.attach_chips(chips.device, chips.range, chips.guards)?;
+    Ok(Hooks {
+        frame: chips.frame,
+        waiting: chips.waiting,
+        sync: chips.sync,
+    })
+}
+
+impl Os<'_> {
+    /// The machine the session models.
+    #[must_use]
+    pub const fn machine(&self) -> Option<Machine> {
+        self.world.machine
+    }
+
+    /// The release the session's software is told it runs.
+    #[must_use]
+    pub const fn release_answers(&self) -> &'static Release {
+        match self.world.machine {
+            Some(machine) => machine.release(),
+            None => &RISC_OS_5,
+        }
+    }
+
+    /// The chips' device, as the crate that made it knows it.
+    pub fn chips<T: core::any::Any>(&mut self) -> Option<&mut T> {
+        self.memory.device_mut::<T>()
+    }
+
+    /// A frame of the screen: what the chips latch at a vertical sync.
+    pub fn vertical_sync(&mut self) {
+        if let Some(frame) = self.world.chips.frame {
+            frame(self);
+        }
+    }
+
+    /// Whether the chips hold a change for the next frame, which a deadline
+    /// is then given for.
+    pub fn chips_waiting(&mut self) -> bool {
+        self.world
+            .chips
+            .waiting
+            .is_some_and(|waiting| waiting(self))
+    }
+
+    /// The chips told what they learn before guest code runs.
+    pub(crate) fn sync_chips(&mut self) {
+        if let Some(sync) = self.world.chips.sync {
+            sync(self);
+        }
+    }
+}

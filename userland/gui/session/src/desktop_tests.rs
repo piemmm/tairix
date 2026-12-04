@@ -1195,6 +1195,56 @@ fn double_clicking_a_file_launches_its_associated_application_with_the_file() {
 }
 
 #[test]
+fn double_clicking_a_risc_os_application_runs_it_and_its_menu_opens_it_as_a_folder() {
+    let mut desktop = desktop_of(vec![folder("!Zarch"), folder("Projects")]);
+    assert_eq!(
+        desktop.take_riscos_seen(),
+        [String::from("/Users/ada/Desktop/!Zarch")],
+        "the listing shows the application, as RISC OS's Filer sees one"
+    );
+    let layout = layout_of(&desktop);
+    let at = centre_of(&layout, 0);
+    let press = |desktop: &mut Desktop<_>, now_ns| {
+        desktop
+            .press(
+                at,
+                tairix_input::Modifiers::default(),
+                &layout,
+                Scale::ONE,
+                &theme(),
+                now_ns,
+                &[],
+                &mut Region::new(),
+            )
+            .action
+    };
+    let _ = press(&mut desktop, 0);
+    assert_eq!(
+        press(&mut desktop, 1),
+        Some(DesktopAction::Activate(
+            DesktopActivation::RunRiscOsApplication {
+                path: String::from("/Users/ada/Desktop/!Zarch"),
+            }
+        ))
+    );
+    assert_eq!(
+        desktop
+            .command(PinboardCommand::OpenAsFolder, &layout, &[])
+            .action,
+        Some(DesktopAction::Activate(DesktopActivation::OpenFolder {
+            path: String::from("/Users/ada/Desktop/!Zarch"),
+        })),
+        "the application is the folder it is"
+    );
+    desktop.run_riscos(String::from("/Users/ada/Desktop/!Zarch"));
+    assert_eq!(
+        desktop.take_riscos_runs(),
+        [String::from("/Users/ada/Desktop/!Zarch")]
+    );
+    assert!(desktop.take_riscos_runs().is_empty(), "each run taken once");
+}
+
+#[test]
 fn double_clicking_a_disk_image_mounts_it_even_where_an_application_claims_it() {
     let mut desktop = desktop_of(vec![
         file("Lemmings.adf"),
@@ -2863,7 +2913,23 @@ fn every_row_names_the_command_at_its_own_index() {
         })
         .map(|id| PinboardCommand::from_item(id).expect("a declared row"))
         .collect();
-    assert_eq!(commands, PinboardCommand::ALL.to_vec());
+    let mut offered = PinboardCommand::ALL.to_vec();
+    offered.retain(|command| *command != PinboardCommand::OpenAsFolder);
+    assert_eq!(
+        commands, offered,
+        "all but what an application alone offers"
+    );
+    let application = pinboard::model(Over::Application, &DesktopSettings::default());
+    let open_as_folder = application
+        .rows()
+        .iter()
+        .find(|row| row.drawn().label() == PinboardCommand::OpenAsFolder.label())
+        .and_then(ChainRow::id)
+        .expect("an application offers it");
+    assert_eq!(
+        PinboardCommand::from_item(open_as_folder),
+        Some(PinboardCommand::OpenAsFolder)
+    );
     assert_eq!(
         PinboardCommand::from_item(
             AppMenuItemId::new(u16::try_from(PinboardCommand::ALL.len() + 1).expect("small"))
@@ -2889,7 +2955,7 @@ fn a_menu_opened_on_the_backdrop_offers_no_open_row_and_shifts_no_id() {
     );
     assert_eq!(
         bare.rows().iter().filter_map(ChainRow::id).count(),
-        PinboardCommand::ALL.len() - 4,
+        PinboardCommand::ALL.len() - 5,
         "only the rows about an icon are left out"
     );
 
@@ -2899,9 +2965,9 @@ fn a_menu_opened_on_the_backdrop_offers_no_open_row_and_shifts_no_id() {
         "with Open above it, New Folder starts its own group"
     );
 
-    // `New Folder` is `ALL` position 4, so its id is 5 whichever gesture built
+    // `New Folder` is `ALL` position 5, so its id is 6 whichever gesture built
     // the plate — the row it sits at moved, its command did not.
-    let id = AppMenuItemId::new(5).expect("a non-zero row id");
+    let id = AppMenuItemId::new(6).expect("a non-zero row id");
     assert_eq!(
         PinboardCommand::from_item(id),
         Some(PinboardCommand::NewFolder)

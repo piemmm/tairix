@@ -10,6 +10,9 @@ pub const SESSION_ENDED: EventId = EventId(39_002);
 pub const WORKER_CONTAINED: EventId = EventId(39_003);
 /// A launch was placed in the shared session or an isolated one.
 pub const LAUNCH_PLACED: EventId = EventId(39_004);
+/// A program stopped at machine mode's boundary: the register it reached,
+/// and why.
+pub const MACHINE_BOUNDARY: EventId = EventId(39_005);
 
 #[cfg(test)]
 mod tests {
@@ -22,6 +25,7 @@ mod tests {
             SESSION_ENDED,
             WORKER_CONTAINED,
             LAUNCH_PLACED,
+            MACHINE_BOUNDARY,
         ] {
             assert!(tairix_log::registry::RISCOS.contains(id), "{id:?}");
         }

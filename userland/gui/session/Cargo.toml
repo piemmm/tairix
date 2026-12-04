@@ -262,6 +262,8 @@ tairix-display = { path = "../../../lib/display", version = "=0.0.0", features =
 # The `CapabilitySet` wire images the reserved window-endpoint bind
 # marshals (empty sender/receiver sets: the engine attests every caller).
 tairix-caps = { path = "../../../lib/caps", version = "=0.0.0" }
+# A RISC OS launch boxed for its file job without a panic on exhaustion.
+tairix-collections = { path = "../../../lib/collections", version = "=0.0.0" }
 # The pure-Rust userland runtime: `_start`, the stack
 # canary, the panic handler, the allocator, and the syscall wrappers
 # (`display_acquire`, `pointer_read`/`keyboard_read`, `shm_create`/

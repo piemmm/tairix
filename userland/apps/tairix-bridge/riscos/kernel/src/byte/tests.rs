@@ -80,6 +80,20 @@ fn the_fixed_answers_are_risc_os_s() {
 }
 
 #[test]
+fn machine_mode_answers_as_its_machine_s_risc_os() {
+    let mut s = crate::testkit::boot_machine(crate::machine::Machine::Archimedes);
+    s.application(Bits::Bit26, crate::testkit::SLOT_BYTES);
+    let regs = byte(&mut s, 129, 0, 0xFF);
+    assert_eq!((regs.r[1], regs.r[2]), (0xA4, 0), "RISC OS 3.10");
+    let regs = byte(&mut s, 0, 1, 0);
+    assert_eq!((regs.r[1], regs.r[2]), (6, 0), "the same version number");
+    let regs = byte(&mut s, 0, 0, 0);
+    assert!(regs.flag(psr::V));
+    assert_eq!(s.peek(regs.r[0]), 0xF7);
+    assert_eq!(s.error_text(regs.r[0]), b"RISC OS 3.10 (TAIRiX Bridge)");
+}
+
+#[test]
 fn reasons_166_and_167_give_the_variables_place_in_zero_page_a_byte_each() {
     let mut s = session();
     let regs = byte(&mut s, 166, 0, 0xFF);

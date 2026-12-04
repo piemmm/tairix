@@ -215,6 +215,11 @@ pub const TARGETS: &[Target] = &[
         description: "userland/apps/tairix-bridge/riscos/kernel SWIs: random SWIs with hostile registers (pointers into application space, at the top of memory, nowhere, misaligned) and random guest code salted with SWIs; every refusal a value, nothing endless past the host's word, the kernel still answering",
     },
     Target {
+        package: "tairix-riscos-machine",
+        test: "fuzz_machine",
+        description: "userland/apps/tairix-bridge/riscos/machine chips: 26-bit programs in an Archimedes's session making runs of loads and stores of every width from supervisor mode across VIDC1's every register slot, MEMC's address generators, IOC's banks, the ROMs and the address translator, the processor vectors and physically mapped RAM, frames waited for between them; every program ending or stopping at one of its own accesses, every stop naming the register the boundary's table names there, the screen window's lines, damage and pointer answering after",
+    },
+    Target {
         package: "tairix-riscos-vdu",
         test: "fuzz_vdu",
         description: "userland/apps/tairix-bridge/riscos/vdu: hostile VDU streams — every control code with any parameters, modes no monitor shows, windows off the screen or inside out, shapes reaching the ends of the coordinate range — and the drivers' SWIs, OS_Byte and OS_Word reasons with hostile registers and blocks; every refusal a value, every error block readable, the drivers still answering",
@@ -263,6 +268,11 @@ pub const TARGETS: &[Target] = &[
         package: "tairix-riscos-session",
         test: "fuzz_protocol",
         description: "userland/apps/tairix-bridge/riscos/session protocol: commands and events, sound ones changed, cut and replaced by noise, decoded by a side that cannot trust the other; the damage ring, credited input and the front end's model of the session driven by a hostile worker beside an honest one; every refusal a value, whatever decodes re-encoding to its own bytes, a ring believing only records the worker could have put and both sides of an honest exchange alike, every honest event believed and a refused one changing nothing, never more than a window of input outstanding",
+    },
+    Target {
+        package: "tairix-riscos-filing",
+        test: "fuzz_aif",
+        description: "userland/apps/tairix-bridge/riscos/filing Absolutes and their AIF headers: images with the header's marker there or not, any address mode, or too short to hold a header, run by *Run in the shared session's layout under any profile chosen for the context, in slots of either profile and any size the profile allows; every refusal a value, every run left on the profile the choice and else the header say with its slot made that profile's, a 26-bit program refused a slot no 26-bit slot can be and the slot left as it was",
     },
     Target {
         package: "tairix-riscos-filing",

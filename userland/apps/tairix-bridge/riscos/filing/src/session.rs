@@ -17,7 +17,8 @@ use core::cell::{Cell, RefCell};
 use tairix_fscopy::fixture::{Handle, Tree};
 use tairix_fscopy::tree::Roots;
 use tairix_riscos_kernel::input::InputEvent;
-use tairix_riscos_kernel::memory::layout::{APPLICATION, RISC_OS_5};
+use tairix_riscos_kernel::machine::{Chips, Machine};
+use tairix_riscos_kernel::memory::layout::{Layout, APPLICATION, RISC_OS_5, SHARED};
 use tairix_riscos_kernel::memory::policy::Ceiling;
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::module::Builtin;
@@ -231,9 +232,39 @@ impl Session {
     }
 }
 
+/// The RAM a test's session outside machine mode may grow to.
+const RAM_MOST: u64 = 256 * 1024 * 1024;
+
 /// A session made as `setup` says, its application slot current.
 #[must_use]
 pub fn session(setup: &Setup<'_>) -> Session {
+    made(setup, &RISC_OS_5, Ceiling::derive(RAM_MOST), None, None)
+}
+
+/// A session made as `setup` says in machine mode, modelling `machine`
+/// through `chips` in its layout with its RAM, its 26-bit application slot
+/// current.
+#[must_use]
+pub fn machine_session(setup: &Setup<'_>, machine: Machine, chips: Chips) -> Session {
+    let ceiling = Ceiling::of_pages(machine.ram_pages()).expect("its RAM");
+    made(setup, machine.layout(), ceiling, Some(machine), Some(chips))
+}
+
+/// A session made as `setup` says in the shared session's layout, as the
+/// front end makes one outside machine mode, `chips` attached: their
+/// absence, there. Its 26-bit application slot is current.
+#[must_use]
+pub fn shared_session(setup: &Setup<'_>, chips: Chips) -> Session {
+    made(setup, &SHARED, Ceiling::derive(RAM_MOST), None, Some(chips))
+}
+
+fn made(
+    setup: &Setup<'_>,
+    layout: &'static Layout,
+    ceiling: Ceiling,
+    machine: Option<Machine>,
+    chips: Option<Chips>,
+) -> Session {
     let clock = Rc::new(Cell::new(0));
     let words = Rc::new(Cell::new(None));
     let timed = Rc::new(Cell::new(false));
@@ -249,9 +280,10 @@ pub fn session(setup: &Setup<'_>) -> Session {
     })));
     let parking = Rc::new(Cell::new(false));
     let parked: Parked = Rc::new(RefCell::new(None));
+    let bits = layout.kernel_bits();
     let config = Config {
-        layout: &RISC_OS_5,
-        ceiling: Ceiling::derive(256 * 1024 * 1024),
+        layout,
+        ceiling,
         memo_pages: 16,
         host: Box::new(ScriptHost {
             clock: Rc::clone(&clock),
@@ -271,9 +303,11 @@ pub fn session(setup: &Setup<'_>) -> Session {
         log: &tairix_log::DiscardSink,
         cache_key: tairix_hash::HashSeed::UNKEYED,
         show: None,
+        machine,
+        chips,
     };
     let mut kernel = Kernel::new(config).expect("a kernel");
-    application_slot(&mut kernel, setup.bytes);
+    application_slot_of(&mut kernel, setup.bytes, bits);
     Session {
         kernel,
         clock,
@@ -290,8 +324,13 @@ pub fn session(setup: &Setup<'_>) -> Session {
 /// An application slot of `bytes` made current in `kernel`, the memory
 /// limit at its end, as the front end gives a program one.
 pub fn application_slot(kernel: &mut Kernel, bytes: u32) {
+    application_slot_of(kernel, bytes, Bits::Bit32);
+}
+
+/// [`application_slot`], the slot of `bits`.
+pub fn application_slot_of(kernel: &mut Kernel, bytes: u32, bits: Bits) {
     let memory = kernel.memory();
-    let slot = memory.create_slot(Bits::Bit32).expect("a slot");
+    let slot = memory.create_slot(bits).expect("a slot");
     memory.set_slot_size(slot, bytes).expect("its memory");
     memory.switch_slot(slot).expect("made current");
     let mut regs = Regs::default();

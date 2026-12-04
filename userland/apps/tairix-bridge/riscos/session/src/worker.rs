@@ -36,6 +36,10 @@
 //!   ends when its program does, when its command needs no program, or on a
 //!   quit, and the front end is told once its end has run, so nothing of it
 //!   is shown after; a boot's failures are told before its end.
+//! - **Machine mode** is single-tasking: the session runs one program, with
+//!   no boot, in the kernel's own context, whose screen is the machine's, and
+//!   shows it as the chips latched it. A stop at an access the machine does
+//!   not model ends it naming the register, outside machine mode too.
 //! - **Containment.** A command the protocol does not allow, or a session
 //!   that fails, ends the worker with why.
 
@@ -66,7 +70,7 @@ use tairix_sandbox::session::ShareWrite;
 use tairix_sandbox::{Waited, WorkerPort};
 
 use crate::protocol::{
-    Command, Context, Cursor, Ending, Error, Event, Screen, Shape, BOOT, SCREEN_MOST,
+    Command, Context, Cursor, Ending, Error, Event, Platform, Screen, Shape, BOOT, SCREEN_MOST,
 };
 use crate::ring::{Ring, RECORD_MOST, RING_BYTES};
 pub use port::End;
@@ -90,6 +94,8 @@ pub struct Started {
     pub font: DesktopFont,
     /// The machine's memory pressure.
     pub pressure: PressureBand,
+    /// What the session is.
+    pub platform: Platform,
 }
 
 /// Why a session's kernel could not be configured.
@@ -211,6 +217,32 @@ struct Pointer {
     pixels: Vec<u8>,
 }
 
+/// How a context's screen is read: through the VDU drivers, or in machine
+/// mode through the chips, which show the frame MEMC and VIDC1 latched.
+#[derive(Clone, Copy)]
+struct Screens {
+    view: fn(&mut Os<'_>) -> Option<display::View>,
+    line: fn(&mut Os<'_>, u32, &mut Vec<u32>) -> Result<(), Fail>,
+    damage: fn(&mut Os<'_>, &mut dyn FnMut(u32, u32)),
+    pointer: fn(&mut Os<'_>, &mut Vec<u8>) -> Result<Option<display::PointerView>, Fail>,
+}
+
+impl Screens {
+    const DRIVERS: Self = Self {
+        view: display::view,
+        line: display::line,
+        damage: |os, each| display::damage(os, each),
+        pointer: display::pointer,
+    };
+
+    const CHIPS: Self = Self {
+        view: tairix_riscos_machine::display::view,
+        line: tairix_riscos_machine::display::line,
+        damage: tairix_riscos_machine::display::damage,
+        pointer: tairix_riscos_machine::display::pointer,
+    };
+}
+
 /// What the front end has been shown of each context's screen, and the ring
 /// the lines cross in: the session's, held for the kernel's waits to reach.
 struct Display<P, S> {
@@ -220,9 +252,10 @@ struct Display<P, S> {
     /// The context whose waiting lines were last visited.
     visited: Context,
     share: S,
-    /// A line's colours as the drivers read them.
+    screens: Screens,
+    /// A line's colours as the screen is read.
     line: Vec<u32>,
-    /// A pointer shape's pixels as the drivers read them.
+    /// A pointer shape's pixels as the screen is read.
     shape: Vec<u8>,
 }
 
@@ -297,7 +330,7 @@ impl<P: WorkerPort, S: ShareWrite> Display<P, S> {
         if !self.port.borrow().knows(context) {
             return;
         }
-        let Some(screen) = display::view(os).as_ref().and_then(described) else {
+        let Some(screen) = (self.screens.view)(os).as_ref().and_then(described) else {
             return;
         };
         let shown = display::shown(os);
@@ -344,7 +377,7 @@ impl<P: WorkerPort, S: ShareWrite> Display<P, S> {
             seen.shown = shown;
             seen.pending.fill(true);
         }
-        display::damage(os, |first, last| {
+        (self.screens.damage)(os, &mut |first, last| {
             seen.pending
                 .set_range(first as usize..last as usize + 1, true);
         });
@@ -363,7 +396,13 @@ impl<P: WorkerPort, S: ShareWrite> Display<P, S> {
                 width: screen.width,
                 offset: placed.offset,
             };
-            if !write_lines(&mut self.share, &mut self.line, os, &record) {
+            if !write_lines(
+                &mut self.share,
+                &mut self.line,
+                os,
+                self.screens.line,
+                &record,
+            ) {
                 break;
             }
             self.ring.take(placed);
@@ -377,7 +416,14 @@ impl<P: WorkerPort, S: ShareWrite> Display<P, S> {
             });
             from = (first + lines) as usize;
         }
-        show_over(seen, &mut self.shape, &self.port, os, context);
+        show_over(
+            seen,
+            &mut self.shape,
+            &self.port,
+            os,
+            self.screens.pointer,
+            context,
+        );
         self.port.borrow_mut().flush();
     }
 
@@ -409,6 +455,7 @@ fn show_over<P: WorkerPort>(
     shape: &mut Vec<u8>,
     port: &Rc<RefCell<Port<P>>>,
     os: &mut Os<'_>,
+    pointer: fn(&mut Os<'_>, &mut Vec<u8>) -> Result<Option<display::PointerView>, Fail>,
     context: Context,
 ) {
     let cursor = display::cursor(os).and_then(|cursor| cursor_on(&seen.screen, &cursor));
@@ -416,7 +463,7 @@ fn show_over<P: WorkerPort>(
         seen.cursor = cursor;
         port.borrow_mut().send(&Event::Cursor { context, cursor });
     }
-    if let Ok(view) = display::pointer(os, shape) {
+    if let Ok(view) = pointer(os, shape) {
         let pointer = view.map(|view| Pointer {
             width: view.width,
             height: view.height,
@@ -479,13 +526,14 @@ fn write_lines<S: ShareWrite>(
     share: &mut S,
     line: &mut Vec<u32>,
     os: &mut Os<'_>,
+    read: fn(&mut Os<'_>, u32, &mut Vec<u32>) -> Result<(), Fail>,
     record: &Record,
 ) -> bool {
     let bytes = record.width as usize * 4;
     share.write_with(&mut |region| {
         let mut at = record.offset as usize;
         for row in record.lines.clone() {
-            if display::line(os, row, line).is_err() || line.len() != record.width as usize {
+            if read(os, row, line).is_err() || line.len() != record.width as usize {
                 return false;
             }
             let Some(place) = region.get_mut(at..at + bytes) else {
@@ -502,7 +550,9 @@ fn write_lines<S: ShareWrite>(
 
 /// What a launch runs once its context is made.
 enum Launching<'a> {
-    Line(&'a [u8]),
+    /// A command line, its programs on the profile the user chose where one
+    /// was.
+    Line(&'a [u8], Option<Bits>),
     Boot,
 }
 
@@ -523,6 +573,8 @@ struct Worker<P: WorkerPort, S> {
     /// turn or launch.
     session_due: Option<u64>,
     slot_bytes: u32,
+    /// The session is in machine mode, single-tasking.
+    machine: bool,
     /// The pages in use when the shared areas were last looked at, and what
     /// the front end was last told they hold.
     in_use: u32,
@@ -562,6 +614,7 @@ fn begun<P: WorkerPort>(port: &mut P) -> Result<Begun, End> {
                     zone,
                     font: begin.font,
                     pressure: begin.pressure,
+                    platform: begin.platform,
                 },
                 slot_bytes: begin.slot_bytes,
                 real_time: begin.real_time,
@@ -608,12 +661,19 @@ where
     if kernel.os().select_keyboard(begun.keyboard).is_err() {
         return End::Fault;
     }
+    let machine = kernel.os().machine().is_some();
+    let screens = if machine {
+        Screens::CHIPS
+    } else {
+        Screens::DRIVERS
+    };
     let display = Display {
         port: Rc::clone(&port),
         ring: Ring::new(),
         seen: OrderedMap::new(),
         visited: BOOT,
         share,
+        screens,
         line: Vec::new(),
         shape: Vec::new(),
     };
@@ -632,6 +692,7 @@ where
         last: BOOT,
         session_due,
         slot_bytes: begun.slot_bytes,
+        machine,
         in_use: u32::MAX,
         shared: None,
         share: core::marker::PhantomData::<S>,
@@ -722,9 +783,11 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
             };
             let running = self.running();
             let applied = match command {
-                Kept::Launch { serial, ref line } => {
-                    running && self.launch(serial, &Launching::Line(line))
-                }
+                Kept::Launch {
+                    serial,
+                    ref line,
+                    profile,
+                } => running && self.launch(serial, &Launching::Line(line, profile)),
                 Kept::Boot { serial } => running && self.launch(serial, &Launching::Boot),
                 Kept::Quit { context } => self.quit(context),
             };
@@ -905,10 +968,23 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
     }
 
     /// The current context, `context`, stopped at what the processor does
-    /// not model: its screen shown a last time, then ended.
+    /// not model: its screen shown a last time, then ended, an access named
+    /// by machine mode's boundary where it names one.
     fn unmodelled(&mut self, context: Context, unmodelled: Unmodelled) {
-        show::<P, S>(&mut self.kernel.os());
-        self.ended(context, Ending::Unmodelled(unmodelled));
+        let mut os = self.kernel.os();
+        show::<P, S>(&mut os);
+        let ending = match unmodelled {
+            Unmodelled::Access { address, write } => {
+                let machine = os.machine().is_some();
+                let bits26 = os.caller_bits() == Bits::Bit26;
+                tairix_riscos_machine::refusal(&mut os, address, write, machine).map_or(
+                    Ending::Unmodelled(unmodelled),
+                    |refusal| Ending::Boundary { refusal, bits26 },
+                )
+            }
+            Unmodelled::System { .. } => Ending::Unmodelled(unmodelled),
+        };
+        self.ended(context, ending);
     }
 
     /// The failures `report` kept, and the count it did not keep, told as
@@ -941,9 +1017,13 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
             let report = boot::reported(&mut self.kernel.os());
             self.tell_report(context, &report);
         }
-        if let Err(error) = self.kernel.os().end_context(self.boot) {
-            self.refused_switch(error);
-            return;
+        // A machine's one program ran in the kernel's own context, which
+        // stays as the program left it.
+        if !self.machine {
+            if let Err(error) = self.kernel.os().end_context(self.boot) {
+                self.refused_switch(error);
+                return;
+            }
         }
         self.session_due = self.kernel.os().deadlines().session;
         self.port
@@ -980,20 +1060,30 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
             refused(self, None);
             return true;
         };
-        let kernel = match self.kernel.os().launch_context() {
-            Ok(kernel) => kernel,
-            Err(ContextError::Busy) => return false,
-            Err(ContextError::Start(number)) => {
-                refused(self, number.map(|number| Error { number, text: b"" }));
-                return true;
-            }
-            Err(ContextError::NoMemory) => {
+        let kernel = if self.machine {
+            // A machine is single-tasking: its one program, and no boot, in
+            // the kernel's own context, whose screen is the machine's.
+            if context != BOOT + 1 || matches!(launching, Launching::Boot) {
                 refused(self, None);
                 return true;
             }
-            Err(_) => {
-                self.end(End::Fault);
-                return true;
+            self.boot
+        } else {
+            match self.kernel.os().launch_context() {
+                Ok(kernel) => kernel,
+                Err(ContextError::Busy) => return false,
+                Err(ContextError::Start(number)) => {
+                    refused(self, number.map(|number| Error { number, text: b"" }));
+                    return true;
+                }
+                Err(ContextError::NoMemory) => {
+                    refused(self, None);
+                    return true;
+                }
+                Err(_) => {
+                    self.end(End::Fault);
+                    return true;
+                }
             }
         };
         self.next = next;
@@ -1007,25 +1097,34 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
             own: None,
             boot: matches!(launching, Launching::Boot),
         };
+        // A machine's programs run on its own profile, whatever was chosen.
+        let profile = match *launching {
+            Launching::Line(_, profile) if !self.machine => profile,
+            Launching::Line(..) | Launching::Boot => None,
+        };
+        let bits = profile.unwrap_or_else(|| self.kernel.memory().layout().kernel_bits());
         // Its mailbox last: a context the front end has not been told of has
         // none, so nothing of it is shown.
         let made = self.contexts.try_insert(context, ready).is_ok()
-            && self.give_slot()
+            && self.give_slot(bits)
             && self.port.borrow_mut().open(context);
         if !made {
             refused(self, None);
             self.forget(context);
-            if let Err(error) = self.kernel.os().end_context(self.boot) {
-                self.refused_switch(error);
+            if !self.machine {
+                if let Err(error) = self.kernel.os().end_context(self.boot) {
+                    self.refused_switch(error);
+                }
             }
             return true;
         }
         self.port.borrow_mut().current = context;
+        self.kernel.os().choose_profile(profile);
         self.port
             .borrow_mut()
             .send(&Event::Launched { serial, context });
         let ran = match *launching {
-            Launching::Line(line) => self.command(line),
+            Launching::Line(line, _) => self.command(line),
             Launching::Boot => self.boot(context),
         };
         self.session_due = self.kernel.os().deadlines().session;
@@ -1057,11 +1156,12 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
         Ok(())
     }
 
-    /// The current context given a slot of the worker's size, its memory
-    /// limit at its top: false where there is no memory for one.
-    fn give_slot(&mut self) -> bool {
+    /// The current context given a slot of the worker's size for a program
+    /// of `bits`, its memory limit at its top: false where there is no
+    /// memory for one, or the session admits no such program.
+    fn give_slot(&mut self, bits: Bits) -> bool {
         let memory = self.kernel.memory();
-        let Ok(slot) = memory.create_slot(Bits::Bit32) else {
+        let Ok(slot) = memory.create_slot(bits) else {
             return false;
         };
         if memory.set_slot_size(slot, self.slot_bytes).is_err() || memory.switch_slot(slot).is_err()

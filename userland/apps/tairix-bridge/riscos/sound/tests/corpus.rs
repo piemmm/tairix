@@ -30,6 +30,8 @@ fn kernel() -> Kernel {
         log: &tairix_log::DiscardSink,
         cache_key: tairix_hash::HashSeed::UNKEYED,
         show: None,
+        machine: None,
+        chips: None,
     };
     Kernel::new(config).expect("a kernel")
 }

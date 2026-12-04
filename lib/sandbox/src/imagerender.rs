@@ -195,6 +195,10 @@ const OP_APPLICATION_SPRITE: u8 = 21;
 /// read as untrusted text.
 const OP_BOOT_SPRITES: u8 = 22;
 
+/// Boot-claims opcode: what a RISC OS application's `!Boot` claims — the
+/// filetypes it runs and whether it is a resource — read as untrusted text.
+const OP_BOOT_CLAIMS: u8 = 23;
+
 /// Largest side, in pixels, of a sprite an application is shown by.
 ///
 /// A fixed bound on untrusted input, not a capacity: an application's icon is
@@ -229,6 +233,10 @@ const REPLY_FITTED: u8 = 19;
 /// Reply tag of a successful `OP_BOOT_SPRITES`: a count of paths, each
 /// length-prefixed.
 const REPLY_SPRITE_FILES: u8 = 22;
+
+/// Reply tag of a successful `OP_BOOT_CLAIMS`: the resource flag, then a count
+/// of filetypes, each a `u16`.
+const REPLY_BOOT_CLAIMS: u8 = 23;
 
 /// Icon refusal wire codes.
 const REFUSAL_MALFORMED_REQUEST: u8 = 1;
@@ -378,6 +386,10 @@ impl Service for ImageRenderService {
                 Err(refusal) => encode_error(refusal.to_wire()),
             },
             Some(OP_BOOT_SPRITES) => match handle_boot_sprites(request) {
+                Ok(reply) => reply,
+                Err(refusal) => encode_error(refusal.to_wire()),
+            },
+            Some(OP_BOOT_CLAIMS) => match handle_boot_claims(request) {
                 Ok(reply) => reply,
                 Err(refusal) => encode_error(refusal.to_wire()),
             },
@@ -581,6 +593,28 @@ fn handle_boot_sprites(request: &[u8]) -> Result<Vec<u8>, IconRefusal> {
     w.u8(u8::try_from(files.len()).map_err(|_| IconRefusal::Unrenderable)?);
     for file in &files {
         w.bytes(file.as_bytes());
+    }
+    Ok(w.finish())
+}
+
+/// `OP_BOOT_CLAIMS`: what the `!Boot` the request carries claims
+/// (`tairix_icon::riscos::boot_claims`).
+fn handle_boot_claims(request: &[u8]) -> Result<Vec<u8>, IconRefusal> {
+    let mut r = Reader::new(request);
+    let (Ok(OP_BOOT_CLAIMS), Ok(boot)) = (r.u8(), r.bytes(tairix_icon::riscos::MAX_BOOT_BYTES))
+    else {
+        return Err(IconRefusal::MalformedRequest);
+    };
+    if !r.is_exhausted() {
+        return Err(IconRefusal::MalformedRequest);
+    }
+    let claims = tairix_icon::riscos::boot_claims(boot);
+    let mut w = Writer::new();
+    w.u8(REPLY_BOOT_CLAIMS);
+    w.u8(u8::from(claims.resource));
+    w.u8(u8::try_from(claims.filetypes.len()).map_err(|_| IconRefusal::Unrenderable)?);
+    for &filetype in &claims.filetypes {
+        w.u16(filetype);
     }
     Ok(w.finish())
 }
@@ -1057,6 +1091,77 @@ pub fn boot_sprite_files<L: Launcher, S: tairix_log::Sink>(
             .request(&request)
             .map_err(IconRasterFailure::Sandbox)?;
         decode_sprite_files_reply(&reply)
+    })
+}
+
+/// What `boot`, a RISC OS application's `!Boot`, claims, read in the worker:
+/// the file is untrusted text, so it is scanned nowhere else. An answer is
+/// believed only within what the scan ever answers: a filetype a RISC OS
+/// filetype can be, each once, no more of them than [`MAX_CLAIMS`] holds.
+///
+/// [`MAX_CLAIMS`]: tairix_icon::riscos::MAX_CLAIMS
+///
+/// # Errors
+///
+/// [`IconRasterFailure`]: a boot file past the scan's bound is refused before
+/// anything is sent, and a reply the scan could not have given is not
+/// believed.
+pub fn boot_claims<L: Launcher, S: tairix_log::Sink>(
+    sandbox: &mut ParserSandbox<L, S>,
+    boot: &[u8],
+) -> Result<tairix_icon::riscos::BootClaims, IconRasterFailure> {
+    if boot.len() > tairix_icon::riscos::MAX_BOOT_BYTES {
+        return Err(IconRasterFailure::Refused(IconRefusal::MalformedRequest));
+    }
+    let mut w = Writer::refusable();
+    w.u8(OP_BOOT_CLAIMS);
+    w.bytes(boot);
+    let request = w.finish().ok_or(IconRasterFailure::NoMemory)?;
+    sandbox.ask(|sandbox| {
+        let reply = sandbox
+            .request(&request)
+            .map_err(IconRasterFailure::Sandbox)?;
+        decode_boot_claims_reply(&reply)
+    })
+}
+
+/// What an `OP_BOOT_CLAIMS` reply says.
+fn decode_boot_claims_reply(
+    reply: &[u8],
+) -> Result<tairix_icon::riscos::BootClaims, IconRasterFailure> {
+    let malformed = |_| IconRasterFailure::ReplyMalformed;
+    let mut r = Reader::new(reply);
+    match r.u8().map_err(malformed)? {
+        REPLY_BOOT_CLAIMS => {}
+        REPLY_ERROR => return Err(refusal_in(&mut r)),
+        _ => return Err(IconRasterFailure::ReplyMalformed),
+    }
+    let resource = match r.u8().map_err(malformed)? {
+        0 => false,
+        1 => true,
+        _ => return Err(IconRasterFailure::ReplyMalformed),
+    };
+    let count = usize::from(r.u8().map_err(malformed)?);
+    if count > tairix_icon::riscos::MAX_CLAIMS {
+        return Err(IconRasterFailure::ReplyMalformed);
+    }
+    let mut filetypes = Vec::new();
+    if !fallible::reserve(&mut filetypes, count) {
+        return Err(IconRasterFailure::NoMemory);
+    }
+    for _ in 0..count {
+        let filetype = r.u16().map_err(malformed)?;
+        if filetype > 0xFFF || filetypes.contains(&filetype) {
+            return Err(IconRasterFailure::ReplyMalformed);
+        }
+        filetypes.push(filetype);
+    }
+    if !r.is_exhausted() {
+        return Err(IconRasterFailure::ReplyMalformed);
+    }
+    Ok(tairix_icon::riscos::BootClaims {
+        filetypes,
+        resource,
     })
 }
 

@@ -27,6 +27,7 @@ use tairix_machines::input::{takes_key, InputQueue, Queued};
 use tairix_reclaim::PressureBand;
 use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::input::InputEvent;
+use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::probe::session::Request;
 use tairix_sandbox::host::WorkerEnd;
 use tairix_sandbox::session::{
@@ -519,11 +520,16 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
         });
     }
 
-    /// A launch of `line`: the serial its answer names, none where the
-    /// model would not ask it.
-    pub fn launch(&mut self, line: &[u8]) -> Option<u32> {
+    /// A launch of `line`, its programs on `profile` where the user chose
+    /// one: the serial its answer names, none where the model would not ask
+    /// it.
+    pub fn launch(&mut self, line: &[u8], profile: Option<Bits>) -> Option<u32> {
         let serial = self.front.launch(line)?;
-        self.out.send(&Command::Launch { serial, line });
+        self.out.send(&Command::Launch {
+            serial,
+            line,
+            profile,
+        });
         Some(serial)
     }
 

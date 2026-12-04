@@ -31,6 +31,8 @@ pub fn boot_with(rng: &mut Prng, host: Box<dyn Host>) -> Kernel {
         log: &tairix_log::DiscardSink,
         cache_key: tairix_hash::HashSeed::UNKEYED,
         show: None,
+        machine: None,
+        chips: None,
     };
     let mut kernel = Kernel::new(config).expect("a kernel boots");
     let memory = kernel.memory();

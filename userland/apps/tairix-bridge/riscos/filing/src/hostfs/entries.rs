@@ -17,8 +17,8 @@ use super::protocol::{
     Object, Refusal, Reply, Request, DATA_MOST, ENTRIES_MOST, NAME_MOST, PATH_MOST,
 };
 use super::{
-    ask, exchange, fail, must, refused, with, Opened, Place, BAD_NAME, DISC_FULL, FAILED, NO_DISC,
-    TOO_LARGE,
+    ask, exchange, fail, must, refresh_discs, refused, with, Opened, Place, BAD_NAME, DISC_FULL,
+    FAILED, NO_DISC, TOO_LARGE,
 };
 
 /// The buffer FileSwitch keeps for a HostFS file: the largest it allows,
@@ -44,8 +44,21 @@ const fn root_of(place: Place) -> u32 {
     }
 }
 
-/// The disc `name` names, the first for none.
+/// The disc `name` names, the first for none: one named that is not yet
+/// known asked for again, as a launch may have handed it over since.
 fn disc(os: &mut Os<'_>, name: Option<&[u8]>) -> Result<Option<usize>, Fail> {
+    let found = known_disc(os, name)?;
+    match (found, name) {
+        (None, Some(_)) => {
+            refresh_discs(os)?;
+            known_disc(os, name)
+        }
+        _ => Ok(found),
+    }
+}
+
+/// The disc `name` names among those known, the first for none.
+fn known_disc(os: &mut Os<'_>, name: Option<&[u8]>) -> Result<Option<usize>, Fail> {
     with(os, |state| match name {
         None => (!state.discs.is_empty()).then_some(0),
         Some(name) => state

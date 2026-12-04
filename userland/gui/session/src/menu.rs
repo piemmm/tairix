@@ -1071,6 +1071,9 @@ pub fn resolve_chain_icons(
         let request = match &want.source {
             RowIcon::Bundle(dir) => IconRequest::bundle(IconKind::AppBundle, dir),
             RowIcon::Class(kind) => IconRequest::kind(*kind),
+            RowIcon::RiscOsApplication(dir) => {
+                IconRequest::riscos_application(IconKind::AppBundle, dir, None)
+            }
         };
         let art = cache
             .artwork(resolver, request, want.side)

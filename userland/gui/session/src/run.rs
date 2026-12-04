@@ -108,8 +108,8 @@ mod program {
     use tairix_abi::window_ipc::LandingStep;
     use tairix_abi::window_ipc::{
         event_endpoint_for, AlertSeverity, AlertSpec, AuthorisedOutcome, DocumentName,
-        DocumentsRefusal, DragItems, MenuOutcome, PointerAction, PreviewOutcome, WindowEvent,
-        WINDOW_ENDPOINT, WINDOW_MAX_REQUEST,
+        DocumentsRefusal, DragItems, MenuOutcome, PointerAction, PreviewOutcome, RiscOsRole,
+        WindowEvent, WINDOW_ENDPOINT, WINDOW_MAX_REQUEST,
     };
     use tairix_abi::{
         CapabilityId, Errno, FdWire, Notice, NoticeTopic, Origin, ProcId, WaitFlags, WaitSetOp,
@@ -154,8 +154,8 @@ mod program {
         home_of, keep_picture, kept_at, make_folders, Found, KeptFiles, Picture, Unkept,
     };
     use tairix_desktop_session::launcher::{
-        elevated_launch, launched_entries, load_personal, running_bundles, store_personal,
-        LauncherMemory, LoadedPersonal,
+        elevated_launch, launched_entries, load_kept, load_personal, running_bundles,
+        store_personal, LauncherMemory, LoadedPersonal, StoreAsk,
     };
     use tairix_desktop_session::menu::{
         open_desktop_menu, ChainAnswer, ChainOutcome, ChainOwner, MenuChain,
@@ -164,6 +164,10 @@ mod program {
     use tairix_desktop_session::picker::{PickId, PickSources};
     use tairix_desktop_session::pinboard::{
         load_arrangement, ArrangementMemory, LoadedArrangement, PinboardCommand,
+    };
+    use tairix_desktop_session::riscos::{
+        BootFound, BootRead, Booted, Handler, KeptApplications, LaunchAsk, NoRiscOs, Registry,
+        RiscOsHost, RunTarget,
     };
     use tairix_desktop_session::saver::{load_savers, SaverCatalog, SaverErrands, SaverMemory};
     use tairix_desktop_session::sound::{SoundAnswer, SoundJob, SoundSession};
@@ -3366,6 +3370,37 @@ mod program {
         let mut clipboard =
             tairix_desktop_session::clipboard::SessionClipboard::new(RtPayloadRegions);
         let mut documents_asks: Vec<DocumentsAsk> = Vec::new();
+        // The RISC OS launches accepted while serving, and those whose
+        // folders are open, held for their handler.
+        let mut riscos_asks: Vec<LaunchAsk> = Vec::new();
+        let mut riscos_held: Vec<HeldLaunch> = Vec::new();
+        let riscos_home = home_dir();
+        // The registry's `!Boot`s are read off the loop, in a parser sandbox.
+        let riscos_worker: alloc::sync::Arc<RiscOsWorker> = match Worker::queued(
+            read_boots,
+            (),
+            tairix_rt::sync::WorkerWake::create(),
+            RISCOS_READ_JOBS,
+        ) {
+            Ok(worker) => alloc::sync::Arc::new(worker),
+            Err(_) => {
+                return app::fail(
+                    APP_NAME,
+                    EXIT_WAIT_FAILED,
+                    "no memory for the RISC OS registry worker",
+                );
+            }
+        };
+        if let Err(reason) = Worker::start(&riscos_worker) {
+            app::report(
+                APP_NAME,
+                format_args!(
+                    "no RISC OS registry thread ({reason:?}); its `!Boot`s are read on the serve \
+                     loop"
+                ),
+            );
+        }
+        let _riscos_guard = tairix_rt::work::WorkerGuard::new(&riscos_worker);
 
         // Every way out of this function stops every worker. The guard is
         // declared after the handles, so it runs first: the desks stop, then the
@@ -3878,6 +3913,11 @@ mod program {
                 HELD_WRITES_TOKEN,
                 "held-writes wake wait refused",
             ),
+            (
+                riscos_worker.wake().read_end(),
+                RISCOS_TOKEN,
+                "RISC OS registry wake wait refused",
+            ),
         ] {
             if let Some(read) = read {
                 if tairix_rt::waitset_ctl(
@@ -4329,6 +4369,67 @@ mod program {
                 }
                 .deliver_held_for_file_manager((&mut shell, &mut compositor));
             }
+            // A RISC OS application the user ran from the desktop is run with
+            // the registry in hand, and every launch accepted is taken off the
+            // loop.
+            for path in desktop.take_riscos_seen() {
+                let own =
+                    tairix_desktop_session::riscos::own_storage(&path, riscos_home.as_deref());
+                // Refused only past the registry's bound, which the next
+                // sighting meets again.
+                let _ = memory.riscos.seen(&path, own);
+            }
+            for path in desktop.take_riscos_runs() {
+                let mut desk = RiscOsDesk {
+                    programs: &programs,
+                    registry: &mut memory.riscos,
+                    asks: &mut riscos_asks,
+                    home: riscos_home.as_deref(),
+                };
+                let ctx = LaunchCtx {
+                    launched: &mut launched,
+                    apps: &apps.service,
+                    server: &mut server,
+                    sink: &mut sink,
+                    windows: &windows,
+                    identity: &identity,
+                };
+                if let Err(refusal) = desktop_riscos_launch(&mut desk, &ctx, &shell, &path) {
+                    desktop.refuse(refusal);
+                }
+            }
+            for ask in riscos_asks.drain(..) {
+                begin_riscos_launch(
+                    ask,
+                    &listings,
+                    &mut LaunchCtx {
+                        launched: &mut launched,
+                        apps: &apps.service,
+                        server: &mut server,
+                        sink: &mut sink,
+                        windows: &windows,
+                        identity: &identity,
+                    },
+                    (&mut riscos_held, (&mut shell, &mut compositor)),
+                );
+            }
+            // A RISC OS launch is handed over once its handler can take it,
+            // and the registry's owed `!Boot`s are read off the loop.
+            if !riscos_held.is_empty() {
+                deliver_riscos_launches(
+                    &mut riscos_held,
+                    &mut LaunchCtx {
+                        launched: &mut launched,
+                        apps: &apps.service,
+                        server: &mut server,
+                        sink: &mut sink,
+                        windows: &windows,
+                        identity: &identity,
+                    },
+                    shell.audit(),
+                );
+            }
+            ask_boot_reads(&mut memory.riscos, &riscos_worker);
             // A System Monitor coming up is the demand for the monitor that
             // feeds it, so one found not running is started once — at the
             // board's start, never in a loop over a monitor that keeps dying —
@@ -4866,6 +4967,12 @@ mod program {
                                 programs: &programs,
                                 asks: &mut documents_asks,
                             },
+                            riscos: &mut RiscOsDesk {
+                                programs: &programs,
+                                registry: &mut memory.riscos,
+                                asks: &mut riscos_asks,
+                                home: riscos_home.as_deref(),
+                            },
                         };
                         server.serve(
                             &mut bridge,
@@ -4890,6 +4997,7 @@ mod program {
                             &mut menu,
                         );
                     }
+
                     // A window opened by this pass wears the icon of the
                     // application the kernel says owns it. It runs here, not
                     // in the bridge, because the attested-caller table is
@@ -5282,6 +5390,7 @@ mod program {
                             clipboard: &mut clipboard,
                             authorise: None,
                             documents: &mut NoDocuments,
+                            riscos: &mut NoRiscOs::default(),
                         };
                         server.client_exited(&mut bridge, client);
                         if focused.is_some_and(|id| server.owner_of(id).is_none()) {
@@ -5467,6 +5576,19 @@ mod program {
                             &mut menu,
                         ),
                         FileAnswer::Discarded => {}
+                        FileAnswer::RiscOs(launch) => settle_riscos_open(
+                            launch,
+                            &mut riscos_held,
+                            &mut LaunchCtx {
+                                launched: &mut launched,
+                                apps: &apps.service,
+                                server: &mut server,
+                                sink: &mut sink,
+                                windows: &windows,
+                                identity: &identity,
+                            },
+                            (&mut shell, &mut compositor),
+                        ),
                         FileAnswer::Documents { ask, opened } => settle_documents_folder(
                             &ask,
                             opened,
@@ -5746,6 +5868,7 @@ mod program {
                                 clipboard: &mut clipboard,
                                 authorise: None,
                                 documents: &mut NoDocuments,
+                                riscos: &mut NoRiscOs::default(),
                             };
                             server.client_exited(&mut bridge, client);
                             if focused.is_some_and(|id| server.owner_of(id).is_none()) {
@@ -6026,6 +6149,9 @@ mod program {
             } else if token == SAVER_FONT_TOKEN {
                 saver_fonts.wake().drain();
                 collect_saver_fonts(&saver_fonts, &mut saver, &mut compositor);
+            } else if token == RISCOS_TOKEN {
+                riscos_worker.wake().drain();
+                collect_boot_reads(&mut memory.riscos, &riscos_worker);
             } else if token == CAPTURE_FILE_TOKEN {
                 // Adopted by the capture's own turn, before the next wait.
                 capture_files.wake().drain();
@@ -6557,6 +6683,396 @@ mod program {
         fn ask(&mut self, ask: DocumentsAsk) {
             self.asks.push(ask);
         }
+    }
+
+    /// The serve loop's side of the RISC OS registry: what the installed
+    /// programs say, the registry, and the launches accepted while serving,
+    /// for the file worker.
+    struct RiscOsDesk<'a> {
+        programs: &'a Programs,
+        registry: &'a mut Registry,
+        asks: &'a mut Vec<LaunchAsk>,
+        home: Option<&'a str>,
+    }
+
+    /// The type a bundle claims RISC OS applications by.
+    fn riscos_application_type() -> &'static str {
+        tairix_browse::MediaType::RiscOsApplication.as_str()
+    }
+
+    impl RiscOsHost for RiscOsDesk<'_> {
+        fn handler(&self, bundle: &str) -> Option<Handler> {
+            let association = self.programs.association(bundle)?;
+            association
+                .handles(riscos_application_type())
+                .then(|| Handler {
+                    documents: association
+                        .documents_folder()
+                        .map(alloc::string::String::from),
+                })
+        }
+
+        fn is_file_surface(&self, app: &tairix_abi::AppIdentity) -> bool {
+            self.programs.bundles.path_of(app).is_some()
+                && self.programs.bundles.path_of(app)
+                    == tairix_appstore::bundle_of_entry(FILES_RUN_PATH)
+        }
+
+        fn is_handler_app(&self, app: &tairix_abi::AppIdentity) -> bool {
+            self.programs
+                .of_app(app)
+                .is_some_and(|association| association.handles(riscos_application_type()))
+        }
+
+        fn home(&self) -> Option<&str> {
+            self.home
+        }
+
+        fn registry(&mut self) -> &mut Registry {
+            self.registry
+        }
+
+        fn launch(&mut self, ask: LaunchAsk) {
+            self.asks.push(ask);
+        }
+    }
+
+    /// The wait-set token of the RISC OS registry worker's wake: a batch of
+    /// `!Boot`s read.
+    const RISCOS_TOKEN: u64 = 36;
+
+    /// The batches of `!Boot`s waiting at once: the one being read, and the
+    /// next. A containment bound: the reads owed past it wait in the registry
+    /// until a batch is taken.
+    const RISCOS_READ_JOBS: usize = 2;
+
+    /// A batch of `!Boot`s to read.
+    struct BootReads(Vec<BootRead>);
+
+    /// What each `!Boot` of a batch was found to claim.
+    struct BootsRead(Vec<(core::num::NonZeroU32, BootFound)>);
+
+    type RiscOsWorker =
+        Worker<(), BootReads, BootsRead, tairix_util::defer::JobQueue<BootReads, BootsRead>>;
+
+    /// Read each `!Boot` of `reads` as data, in a parser sandbox made for the
+    /// batch and let go with it, so no worker is held between batches.
+    fn read_boots((): &mut (), reads: &mut BootReads) -> BootsRead {
+        let mut sandbox = ParserSandbox::new(
+            RtLauncher::own_binary(tairix_sandbox::WorkerMemory::Artwork),
+            tairix_rt::LogSink,
+        );
+        let found = core::mem::take(&mut reads.0)
+            .into_iter()
+            .map(|read| (read.key, read_boot(&mut sandbox, &read.path)))
+            .collect();
+        sandbox.release();
+        BootsRead(found)
+    }
+
+    /// What the application folder at `path` claims: its folder entered with
+    /// no final link followed, and its `!Boot` read within the bound the
+    /// sandbox's scan admits.
+    fn read_boot(
+        sandbox: &mut ParserSandbox<RtLauncher, tairix_rt::LogSink>,
+        path: &str,
+    ) -> BootFound {
+        let Some((parent, leaf)) = path.rsplit_once('/') else {
+            return BootFound::Unread;
+        };
+        let parent = if parent.is_empty() { "/" } else { parent };
+        let not_found = |err: i64| Errno::from_syscall(err) == Errno::NotFound;
+        let folder = match tairix_rt::Dir::open(parent.as_bytes())
+            .and_then(|dir| dir.open_dir(leaf.as_bytes()))
+        {
+            Ok(folder) => folder,
+            Err(err) if not_found(err) => return BootFound::Gone,
+            Err(_) => return BootFound::Unread,
+        };
+        let flags = tairix_abi::fs::OpenFlags::READ.union(tairix_abi::fs::OpenFlags::NO_FOLLOW);
+        let boot = match folder.open_file(tairix_abi::fs::RISCOS_BOOT_FILE.as_bytes(), flags) {
+            Ok(boot) => boot,
+            Err(err) if not_found(err) => {
+                return BootFound::Claims(tairix_icon::riscos::BootClaims::default());
+            }
+            Err(_) => return BootFound::Unread,
+        };
+        let bound = tairix_icon::riscos::MAX_BOOT_BYTES;
+        match tairix_rt::read_fd_to_end(boot.fd(), bound) {
+            Ok(text) if text.len() <= bound => {
+                tairix_sandbox::imagerender::boot_claims(sandbox, &text)
+                    .map_or(BootFound::Unread, BootFound::Claims)
+            }
+            _ => BootFound::Unread,
+        }
+    }
+
+    /// Hand the registry's owed `!Boot` reads to its worker as one batch,
+    /// leaving them owed where the worker has no room.
+    fn ask_boot_reads(registry: &mut Registry, worker: &RiscOsWorker) {
+        let reads = registry.owed_reads();
+        if reads.is_empty() {
+            return;
+        }
+        let keys: Vec<core::num::NonZeroU32> = reads.iter().map(|read| read.key).collect();
+        match worker.submit(BootReads(reads)) {
+            Ok(true) => collect_boot_reads(registry, worker),
+            Ok(false) => {}
+            Err(_) => keys.into_iter().for_each(|key| registry.unasked(key)),
+        }
+    }
+
+    /// Take what the registry worker read.
+    fn collect_boot_reads(registry: &mut Registry, worker: &RiscOsWorker) {
+        worker.collect_landed(|BootsRead(found)| {
+            for (key, found) in found {
+                registry.read(key, found);
+            }
+        });
+    }
+
+    /// A RISC OS launch whose folders are open, waiting for its handler to
+    /// take them: the instance it names, or the child started for it.
+    struct HeldLaunch {
+        ask: alloc::boxed::Box<LaunchAsk>,
+        /// The session's descriptor of what it runs.
+        target: tairix_rt::File,
+        /// Whether what it runs may be written, where the open decided it.
+        writable: Option<bool>,
+        /// The child started for it, where none ran.
+        starting: Option<u64>,
+        /// Each application it boots, its folder opened.
+        folders: Vec<(Booted, tairix_rt::File)>,
+    }
+
+    /// The most RISC OS launches held at once for a handler that is starting.
+    ///
+    /// A containment bound on the descriptors a starting handler makes the
+    /// session hold, far past what a user opens while one starts; one past it
+    /// is refused and the reason stated.
+    const RISCOS_HELD_MAX: usize = 8;
+
+    /// The bundle at `run_path`'s child, started where none runs: the one
+    /// already starting where the desktop started one.
+    fn start_handler(ctx: &mut LaunchCtx<'_>, run_path: &str) -> Option<u64> {
+        if let Some(pid) = ctx.launched.running_from(run_path) {
+            return Some(pid);
+        }
+        let bundle = tairix_appstore::bundle_of_entry(run_path).unwrap_or(run_path);
+        let label = bundle.rsplit('/').next().unwrap_or(bundle);
+        spawn_and_record(ctx.launched, run_path, label, &[])
+    }
+
+    /// Take `ask` off the loop: its handler started where none runs, its
+    /// folders opened on the file worker, and the launch held until both are
+    /// done.
+    fn begin_riscos_launch(
+        ask: LaunchAsk,
+        files: &Listings,
+        ctx: &mut LaunchCtx<'_>,
+        (held, shown): (&mut Vec<HeldLaunch>, (&mut DesktopShell, &mut Compositor)),
+    ) {
+        let target = ask.target.fd().map(tairix_rt::File::adopt);
+        if held.len() >= RISCOS_HELD_MAX {
+            app::report(
+                APP_NAME,
+                "a RISC OS launch was refused: as many as can be held wait for their application",
+            );
+            return;
+        }
+        let Ok(ask) = tairix_collections::shared::try_box(ask) else {
+            app::report(
+                APP_NAME,
+                "a RISC OS launch was refused: there was no memory to hold it",
+            );
+            return;
+        };
+        let starting = if ask.running.is_none() {
+            start_handler(ctx, &ask.run_path)
+        } else {
+            None
+        };
+        if ask.running.is_none() && starting.is_none() {
+            return;
+        }
+        let job = FileJob::RiscOs {
+            ask,
+            target,
+            starting,
+        };
+        if let Some(FileAnswer::RiscOs(launch)) = files.submit(job) {
+            settle_riscos_open(launch, held, ctx, shown);
+        }
+    }
+
+    /// Hold `launch`, its folders open, for its handler; or show the folder
+    /// it was to run, which holds no `!Run`, or say why it was not run.
+    fn settle_riscos_open(
+        launch: Result<HeldLaunch, (alloc::string::String, Errno)>,
+        held: &mut Vec<HeldLaunch>,
+        ctx: &mut LaunchCtx<'_>,
+        shown: (&mut DesktopShell, &mut Compositor),
+    ) {
+        match launch {
+            Ok(launch) => held.push(launch),
+            Err((path, Errno::NotFound)) => ctx.hand_file_manager(
+                shown,
+                &[
+                    tairix_window::DESKTOP_ROLE_SWITCH.as_bytes(),
+                    path.as_bytes(),
+                ],
+                LaunchTarget::Path(&path),
+            ),
+            Err((path, err)) => {
+                app::report(APP_NAME, format_args!("{path} could not be run ({err})"));
+            }
+        }
+    }
+
+    /// Hand each held launch whose handler can now take it over, leaving the
+    /// rest held: a handler that went is started again, and one that ended
+    /// before it could take its launch is said so.
+    fn deliver_riscos_launches(
+        held: &mut Vec<HeldLaunch>,
+        ctx: &mut LaunchCtx<'_>,
+        audit: &dyn tairix_log::Sink,
+    ) {
+        held.retain_mut(|launch| !deliver_riscos_launch(launch, ctx, audit));
+    }
+
+    /// Whether `launch` is done with: handed over, or given up and said so.
+    fn deliver_riscos_launch(
+        launch: &mut HeldLaunch,
+        ctx: &mut LaunchCtx<'_>,
+        audit: &dyn tairix_log::Sink,
+    ) -> bool {
+        let run_path = launch.ask.run_path.as_str();
+        let app = match (launch.ask.running, launch.starting) {
+            (Some(app), _) if ctx.server.can_hand_over(app) => app,
+            // The instance reached has gone since: another is started.
+            (Some(_), _) => {
+                launch.ask.running = None;
+                launch.starting = start_handler(ctx, run_path);
+                return launch.starting.is_none();
+            }
+            (None, Some(pid)) => {
+                if ctx.launched.running_from(run_path) != Some(pid) {
+                    app::report(
+                        APP_NAME,
+                        format_args!(
+                            "{run_path} ended before it could take the RISC OS launch handed to it"
+                        ),
+                    );
+                    return true;
+                }
+                match ctx.identity.proc_id_of(pid) {
+                    Some(app) if ctx.server.can_hand_over(app) => app,
+                    _ => return false,
+                }
+            }
+            (None, None) => return true,
+        };
+        let folders = &launch.folders;
+        let target = (&launch.target, launch.writable);
+        let ask = &launch.ask;
+        let handed = ctx.server.hand_over_open_targets(
+            ctx.sink,
+            app,
+            ask.activation,
+            folders.len() + 1,
+            || riscos_entries(ask, target, folders, app),
+        );
+        match handed {
+            Ok(()) => {
+                let runs = match ask.target {
+                    RunTarget::Application { .. } | RunTarget::Folder { .. } => "application",
+                    RunTarget::Document { .. } => "document",
+                };
+                let bundle = tairix_appstore::bundle_of_entry(run_path).unwrap_or(run_path);
+                tairix_desktop_session::riscos::note_launch(audit, bundle, runs, folders.len());
+            }
+            Err(err) => app::report(
+                APP_NAME,
+                format_args!("a RISC OS launch could not be handed to {run_path} ({err})"),
+            ),
+        }
+        true
+    }
+
+    /// The entries `ask` queues for `app`: its target minted first, so a
+    /// target refused mints nothing, then each booted application before it,
+    /// one refused left out and said so.
+    fn riscos_entries(
+        ask: &LaunchAsk,
+        (target, opened_writable): (&tairix_rt::File, Option<bool>),
+        folders: &[(Booted, tairix_rt::File)],
+        app: ProcId,
+    ) -> Result<Vec<OpenEntry>, Errno> {
+        let application = |name: &DocumentName, writable: bool, key, choices| {
+            Ok::<_, Errno>(OpenEntry::Application {
+                name: *name,
+                grant: grant_to(target.fd(), writable, app, tairix_abi::GRANT_SUBTREE)?,
+                writable,
+                role: RiscOsRole::Run,
+                key,
+                choices,
+            })
+        };
+        let target = match &ask.target {
+            RunTarget::Application {
+                name,
+                writable,
+                key,
+                choices,
+                ..
+            } => application(name, *writable, *key, *choices)?,
+            RunTarget::Folder {
+                name, key, choices, ..
+            } => application(name, opened_writable.unwrap_or(false), *key, *choices)?,
+            RunTarget::Document { name, writable, .. } => OpenEntry::Document {
+                name: *name,
+                grant: grant_to(target.fd(), *writable, app, tairix_abi::GRANT_FILE_ONLY)?,
+                writable: *writable,
+            },
+        };
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(folders.len() + 1)
+            .map_err(|_| Errno::OutOfMemory)?;
+        for (booted, folder) in folders {
+            let leaf = booted.path.rsplit('/').next().unwrap_or_default();
+            let granted = DocumentName::new(leaf).and_then(|name| {
+                let grant = grant_to(folder.fd(), booted.writable, app, tairix_abi::GRANT_SUBTREE)?;
+                Ok((name, grant))
+            });
+            match granted {
+                Ok((name, grant)) => entries.push(OpenEntry::Application {
+                    name,
+                    grant,
+                    writable: booted.writable,
+                    role: booted.role,
+                    key: Some(booted.key),
+                    choices: booted.choices,
+                }),
+                Err(err) => app::report(
+                    APP_NAME,
+                    format_args!("a RISC OS application to boot was left out ({err})"),
+                ),
+            }
+        }
+        entries.push(target);
+        Ok(entries)
+    }
+
+    /// A one-shot delegation of `fd` to `app`, writable where `writable`,
+    /// shaped by `flags`.
+    fn grant_to(fd: u32, writable: bool, app: ProcId, flags: u64) -> Result<u64, Errno> {
+        let ceiling = tairix_browse::document::grant_ceiling(writable);
+        let handle = Errno::syscall_result(tairix_rt::fd_grant(fd, ceiling, app, flags))?;
+        if handle == 0 {
+            return Err(Errno::OutOfRange);
+        }
+        Ok(handle)
     }
 
     /// What each application does with the documents it is handed, by the
@@ -8677,6 +9193,13 @@ mod program {
             ask: DocumentsAsk,
             home: alloc::string::String,
         },
+        /// Open what the RISC OS launch `ask` boots first, the session holding
+        /// `target`, what it runs, and `starting` the handler started for it.
+        RiscOs {
+            ask: alloc::boxed::Box<LaunchAsk>,
+            target: Option<tairix_rt::File>,
+            starting: Option<u64>,
+        },
     }
 
     /// A filesystem call a desktop gesture asks for.
@@ -8737,6 +9260,10 @@ mod program {
             ask: DocumentsAsk,
             opened: Result<tairix_rt::File, (DocumentsRefusal, &'static str)>,
         },
+        /// A RISC OS launch, what it boots opened, to be held for its handler,
+        /// or the folder it was to run and why it was not: one holding no
+        /// `!Run` is the folder it is.
+        RiscOs(Result<HeldLaunch, (alloc::string::String, Errno)>),
     }
 
     /// What a pick's file call came to.
@@ -8806,6 +9333,7 @@ mod program {
                     let opened = tairix_browse::document::open_for(placed.path.as_bytes(), false);
                     DesktopAnswer::Placed { placed, opened }
                 }
+
                 Self::Folder { path } => {
                     let made = status(tairix_rt::fs_mkdir(
                         path.as_bytes(),
@@ -8878,9 +9406,14 @@ mod program {
                     routes.lane_of_path(&document.path)
                 }
                 Self::Desktop(DesktopCall::Place(placed)) => routes.lane_of_path(&placed.path),
+
                 Self::Desktop(DesktopCall::Mounts) => Lane::Services,
                 Self::Desktop(DesktopCall::Volume(act)) => routes.lane_of_act(act),
                 Self::Documents { home, .. } => routes.lane_of_path(home),
+                Self::RiscOs { ask, .. } => ask
+                    .boots
+                    .first()
+                    .map_or(Lane::Services, |boot| routes.lane_of_path(&boot.path)),
             }
         }
 
@@ -8969,6 +9502,11 @@ mod program {
                     .map_err(|refusal| (refusal, documents::reason(refusal)));
                     FileAnswer::Documents { ask, opened }
                 }
+                Self::RiscOs {
+                    ask,
+                    target,
+                    starting,
+                } => FileAnswer::RiscOs(open_riscos(ask, target, starting)),
             }
         }
 
@@ -9022,6 +9560,7 @@ mod program {
                 Self::Desktop(DesktopCall::Mounts) => {
                     FileAnswer::Desktop(DesktopAnswer::MountsRefused)
                 }
+
                 Self::Desktop(DesktopCall::Volume(act)) => {
                     FileAnswer::Desktop(DesktopAnswer::Volume(tairix_browse::mount::MountDone {
                         act,
@@ -9038,8 +9577,75 @@ mod program {
                     ask,
                     opened: Err((DocumentsRefusal::Unavailable, before::BUSY)),
                 },
+                // What it runs is still handed over, booting nothing first.
+                Self::RiscOs {
+                    ask,
+                    target: Some(target),
+                    starting,
+                } => {
+                    app::report(
+                        APP_NAME,
+                        format_args!(
+                            "a RISC OS launch boots nothing first: no file call could be made \
+                             ({err})"
+                        ),
+                    );
+                    FileAnswer::RiscOs(Ok(HeldLaunch {
+                        ask,
+                        target,
+                        writable: None,
+                        starting,
+                        folders: Vec::new(),
+                    }))
+                }
+                Self::RiscOs {
+                    ask, target: None, ..
+                } => FileAnswer::RiscOs(Err((ask.run_path, err))),
             }
         }
+    }
+
+    /// The RISC OS launch `ask` held for its handler, `target` what it runs
+    /// where the session holds it, else its folder opened, and each folder it
+    /// boots opened: one that cannot be is left out and said so. Refused with
+    /// the folder it was to run where that folder cannot be opened.
+    fn open_riscos(
+        mut ask: alloc::boxed::Box<LaunchAsk>,
+        target: Option<tairix_rt::File>,
+        starting: Option<u64>,
+    ) -> Result<HeldLaunch, (alloc::string::String, Errno)> {
+        let (target, writable) = match (target, &ask.target) {
+            (Some(target), _) => (target, None),
+            (None, RunTarget::Folder { path, .. }) => {
+                match tairix_browse::document::open_application(path) {
+                    Ok(opened) => (opened.file, Some(opened.writable)),
+                    Err(err) => return Err((path.clone(), err)),
+                }
+            }
+            (None, _) => return Err((ask.run_path.clone(), Errno::OutOfRange)),
+        };
+        let mut folders = Vec::new();
+        for mut boot in core::mem::take(&mut ask.boots) {
+            match open_subtree(&boot.path, boot.writable) {
+                Ok(handed) => {
+                    boot.writable = handed.writable;
+                    if !tairix_util::fallible::push(&mut folders, (boot, handed.folder)) {
+                        break;
+                    }
+                }
+                Err(err) => app::report(
+                    APP_NAME,
+                    format_args!("a RISC OS application to boot could not be opened ({err})"),
+                ),
+            }
+        }
+        Ok(HeldLaunch {
+            ask,
+            target,
+            writable,
+            starting,
+            folders,
+        })
     }
 
     /// The user's documents as the file worker reaches them: the folders on
@@ -13219,21 +13825,106 @@ mod program {
     struct PrivateRecords {
         launcher: LauncherMemory,
         arrangement: ArrangementMemory,
+        /// The RISC OS application registry, whose record is kept here too.
+        riscos: Registry,
     }
 
     impl PrivateRecords {
-        /// Neither record read yet, each read due at once.
+        /// No record read yet, each read due at once.
         fn new() -> Self {
             Self {
                 launcher: LauncherMemory::new(),
                 arrangement: ArrangementMemory::new(),
+                riscos: Registry::new(),
             }
         }
 
-        /// `park_ns` shortened to when either record's next read is due.
+        /// `park_ns` shortened to when any record's next read is due.
         fn park_deadline_ns(&self, now_ns: u64, park_ns: u64) -> u64 {
             let park = self.launcher.park_deadline_ns(now_ns, park_ns);
-            self.arrangement.park_deadline_ns(now_ns, park)
+            let park = self.arrangement.park_deadline_ns(now_ns, park);
+            self.riscos.memory.park_deadline_ns(now_ns, park)
+        }
+
+        /// `record`'s next write, where one is owed and none is in flight.
+        fn next_store(&mut self, record: Record) -> Option<StoreAsk> {
+            match record {
+                Record::Launcher => self.launcher.next_store(),
+                Record::Arrangement => self.arrangement.next_store(),
+                Record::Registry => self.riscos.memory.next_store(),
+            }
+        }
+
+        /// `record`'s write `number`, never asked, taken back.
+        fn unasked(&mut self, record: Record, number: u64) {
+            match record {
+                Record::Launcher => self.launcher.unasked(number),
+                Record::Arrangement => self.arrangement.unasked(number),
+                Record::Registry => self.riscos.memory.unasked(number),
+            }
+        }
+
+        /// What `record`'s write `number` left the store holding, adopted:
+        /// each key it reads back holding none of.
+        fn stored(
+            &mut self,
+            record: Record,
+            number: u64,
+            result: Result<Vec<(alloc::string::String, Option<alloc::string::String>)>, Errno>,
+        ) -> Vec<alloc::string::String> {
+            match record {
+                Record::Launcher => self.launcher.stored(number, result),
+                Record::Arrangement => self.arrangement.stored(number, result),
+                Record::Registry => self.riscos.memory.stored(number, result),
+            }
+        }
+
+        /// Whether `record` has a write in flight, or one owed it could make.
+        fn writing(&self, record: Record) -> bool {
+            match record {
+                Record::Launcher => self.launcher.writing(),
+                Record::Arrangement => self.arrangement.writing(),
+                Record::Registry => self.riscos.memory.writing(),
+            }
+        }
+
+        /// Whether `record` holds edits no write has confirmed.
+        fn holds_unconfirmed(&self, record: Record) -> bool {
+            match record {
+                Record::Launcher => self.launcher.holds_unconfirmed(),
+                Record::Arrangement => self.arrangement.holds_unconfirmed(),
+                Record::Registry => self.riscos.memory.holds_unconfirmed(),
+            }
+        }
+    }
+
+    /// One of the [`PrivateRecords`] kept in the private scope.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Record {
+        Launcher,
+        Arrangement,
+        Registry,
+    }
+
+    impl Record {
+        const ALL: [Self; 3] = [Self::Launcher, Self::Arrangement, Self::Registry];
+
+        /// What the record keeps, as a report names it.
+        const fn kept(self) -> &'static str {
+            match self {
+                Self::Launcher => "the launcher's record",
+                Self::Arrangement => "where the icons were put",
+                Self::Registry => "the RISC OS applications' record",
+            }
+        }
+
+        /// One of its entries, as a report names it.
+        const fn entry(self) -> &'static str {
+            match self {
+                Self::Launcher => "launcher record",
+                Self::Arrangement => "icon place",
+                Self::Registry => "RISC OS application record",
+            }
         }
     }
 
@@ -13252,15 +13943,13 @@ mod program {
     enum PrivateJob {
         /// Read the launcher's record.
         LauncherLoad,
-        /// Write the launcher record's changes, the ask `number`.
-        LauncherStore {
-            number: u64,
-            changes: Vec<(alloc::string::String, Option<alloc::string::String>)>,
-        },
         /// Read where the user put their desktop icons.
         ArrangementLoad,
-        /// Write the changes to where the icons stand, the ask `number`.
-        ArrangementStore {
+        /// Read the RISC OS application registry's record.
+        RegistryLoad,
+        /// Write `record`'s changes, its ask `number`.
+        RecordStore {
+            record: Record,
             number: u64,
             changes: Vec<(alloc::string::String, Option<alloc::string::String>)>,
         },
@@ -13287,15 +13976,14 @@ mod program {
     enum PrivateAnswer {
         /// The launcher's record, read.
         LauncherLoaded(LoadedPersonal),
-        /// What the launcher record's write `number` left the store holding.
-        LauncherStored {
-            number: u64,
-            result: Result<Vec<(alloc::string::String, Option<alloc::string::String>)>, Errno>,
-        },
         /// Where the user put their desktop icons, read.
         ArrangementLoaded(LoadedArrangement),
-        /// What the arrangement's write `number` left the store holding.
-        ArrangementStored {
+        /// The registry's record, read, and the key of each application it
+        /// left out; none where the store could not be read.
+        RegistryLoaded(Result<(KeptApplications, Vec<alloc::string::String>), Errno>),
+        /// What `record`'s write `number` left the store holding.
+        RecordStored {
+            record: Record,
             number: u64,
             result: Result<Vec<(alloc::string::String, Option<alloc::string::String>)>, Errno>,
         },
@@ -13326,14 +14014,18 @@ mod program {
     fn serve_private((): &mut (), job: &mut PrivateJob) -> PrivateAnswer {
         match job {
             PrivateJob::LauncherLoad => PrivateAnswer::LauncherLoaded(load_personal(&mut RtHost)),
-            PrivateJob::LauncherStore { number, changes } => PrivateAnswer::LauncherStored {
-                number: *number,
-                result: store_personal(&mut RtHost, changes),
-            },
             PrivateJob::ArrangementLoad => {
                 PrivateAnswer::ArrangementLoaded(load_arrangement(&mut RtHost))
             }
-            PrivateJob::ArrangementStore { number, changes } => PrivateAnswer::ArrangementStored {
+            PrivateJob::RegistryLoad => {
+                PrivateAnswer::RegistryLoaded(load_kept::<KeptApplications>(&mut RtHost))
+            }
+            PrivateJob::RecordStore {
+                record,
+                number,
+                changes,
+            } => PrivateAnswer::RecordStored {
+                record: *record,
                 number: *number,
                 result: store_personal(&mut RtHost, changes),
             },
@@ -13493,9 +14185,9 @@ mod program {
                 PrivateJob::Load
                 | PrivateJob::Read { .. }
                 | PrivateJob::LauncherLoad
-                | PrivateJob::LauncherStore { .. }
                 | PrivateJob::ArrangementLoad
-                | PrivateJob::ArrangementStore { .. },
+                | PrivateJob::RegistryLoad
+                | PrivateJob::RecordStore { .. },
             ) => {}
             Err(PrivateJob::Store { number, ticket, .. }) => {
                 effects.stored(number, Err(Errno::Busy));
@@ -13543,8 +14235,8 @@ mod program {
     }
 
     /// Adopt every private-store answer that has come back — the sound
-    /// choices', the launcher record's and the arrangement's — then ask for
-    /// each read, push and write owed.
+    /// choices' and each record's — then ask for each read, push and write
+    /// owed.
     #[allow(clippy::too_many_lines)] // One arm per record's answer; split, the order they land in would be hidden.
     fn pump_private(
         effects: &mut Effects,
@@ -13559,38 +14251,45 @@ mod program {
                 }
                 memory.launcher.loaded(now, loaded.personal);
             }
-            PrivateAnswer::LauncherStored { number, result } => {
-                if let Err(err) = &result {
-                    app::report(
-                        APP_NAME,
-                        format_args!("the launcher's record could not be kept ({err})"),
-                    );
-                }
-                for key in memory.launcher.stored(number, result) {
-                    app::report(
-                        APP_NAME,
-                        format_args!("the launcher record `{key}` reads back as none kept"),
-                    );
-                }
-            }
+            PrivateAnswer::RecordStored {
+                record,
+                number,
+                result,
+            } => record_stored(memory, record, number, result),
             PrivateAnswer::ArrangementLoaded(loaded) => {
                 for warning in &loaded.warnings {
                     app::report_line(warning);
                 }
                 memory.arrangement.loaded(now, loaded.arrangement);
             }
-            PrivateAnswer::ArrangementStored { number, result } => {
-                if let Err(err) = &result {
-                    app::report(
-                        APP_NAME,
-                        format_args!("where the icons were put could not be kept ({err})"),
-                    );
-                }
-                for key in memory.arrangement.stored(number, result) {
-                    app::report(
-                        APP_NAME,
-                        format_args!("the icon place `{key}` reads back as none kept"),
-                    );
+            PrivateAnswer::RegistryLoaded(loaded) => {
+                let record = match loaded {
+                    Ok((record, refused)) => {
+                        for key in refused {
+                            app::report(
+                                APP_NAME,
+                                format_args!(
+                                    "the RISC OS application record `{key}` is not one kept; left \
+                                     out"
+                                ),
+                            );
+                        }
+                        Some(record)
+                    }
+                    Err(err) => {
+                        app::report(
+                            APP_NAME,
+                            format_args!(
+                                "the RISC OS applications kept could not be read ({err}); \
+                                 those on the user's own storage are found again as they are shown"
+                            ),
+                        );
+                        None
+                    }
+                };
+                memory.riscos.memory.loaded(now, record);
+                if memory.riscos.memory.is_read() {
+                    memory.riscos.adopt_kept();
                 }
             }
             PrivateAnswer::Loaded(loaded) => {
@@ -13641,18 +14340,6 @@ mod program {
                 Err(_) => memory.launcher.loaded(now, None),
             }
         }
-        if let Some(ask) = memory.launcher.next_store() {
-            let number = ask.number;
-            match worker.submit(PrivateJob::LauncherStore {
-                number,
-                changes: ask.changes,
-            }) {
-                Ok(true) => pump_private(effects, memory, worker, now),
-                Ok(false) => {}
-                // Nothing was asked: the edits ride with the next write.
-                Err(_) => memory.launcher.unasked(number),
-            }
-        }
         if memory.arrangement.next_load(now) {
             match worker.submit(PrivateJob::ArrangementLoad) {
                 Ok(true) => pump_private(effects, memory, worker, now),
@@ -13660,16 +14347,59 @@ mod program {
                 Err(_) => memory.arrangement.loaded(now, None),
             }
         }
-        if let Some(ask) = memory.arrangement.next_store() {
-            let number = ask.number;
-            match worker.submit(PrivateJob::ArrangementStore {
-                number,
-                changes: ask.changes,
-            }) {
+        if memory.riscos.memory.next_load(now) {
+            match worker.submit(PrivateJob::RegistryLoad) {
                 Ok(true) => pump_private(effects, memory, worker, now),
                 Ok(false) => {}
-                Err(_) => memory.arrangement.unasked(number),
+                Err(_) => memory.riscos.memory.loaded(now, None),
             }
+        }
+        for record in Record::ALL {
+            if ask_store(memory, worker, record) {
+                pump_private(effects, memory, worker, now);
+            }
+        }
+    }
+
+    /// `record`'s next write asked of `worker`, where one is owed: whether
+    /// the worker carried it out at once, its answer waiting. One it had no
+    /// room for is taken back, its edits riding with the next write.
+    fn ask_store(memory: &mut PrivateRecords, worker: &PrivateWorker, record: Record) -> bool {
+        let Some(ask) = memory.next_store(record) else {
+            return false;
+        };
+        let number = ask.number;
+        let job = PrivateJob::RecordStore {
+            record,
+            number,
+            changes: ask.changes,
+        };
+        let submitted = worker.submit(job);
+        if submitted.is_err() {
+            memory.unasked(record, number);
+        }
+        submitted.unwrap_or(false)
+    }
+
+    /// What `record`'s write `number` left the store holding, adopted, and
+    /// what did not keep said.
+    fn record_stored(
+        memory: &mut PrivateRecords,
+        record: Record,
+        number: u64,
+        result: Result<Vec<(alloc::string::String, Option<alloc::string::String>)>, Errno>,
+    ) {
+        if let Err(err) = &result {
+            app::report(
+                APP_NAME,
+                format_args!("{} could not be kept ({err})", record.kept()),
+            );
+        }
+        for key in memory.stored(record, number, result) {
+            app::report(
+                APP_NAME,
+                format_args!("the {} `{key}` reads back as none kept", record.entry()),
+            );
         }
     }
 
@@ -14161,6 +14891,7 @@ mod program {
                 clipboard: &mut tairix_desktop_session::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut NoDocuments,
+                riscos: &mut NoRiscOs::default(),
             };
             server.client_exited(&mut bridge, owner);
         }
@@ -14264,71 +14995,38 @@ mod program {
     fn see_out_private(memory: &mut PrivateRecords, worker: &PrivateWorker) {
         let deadline = tairix_rt::clock_get().saturating_add(SEE_OUT_NS);
         loop {
-            if let Some(ask) = memory.launcher.next_store() {
-                let number = ask.number;
-                if worker
-                    .submit(PrivateJob::LauncherStore {
-                        number,
-                        changes: ask.changes,
-                    })
-                    .is_err()
-                {
-                    // An answer collected below frees the room to ask again.
-                    memory.launcher.unasked(number);
-                }
+            // A write with no room is taken back; an answer collected below
+            // frees the room to ask again.
+            for record in Record::ALL {
+                ask_store(memory, worker, record);
             }
-            if let Some(ask) = memory.arrangement.next_store() {
-                let number = ask.number;
-                if worker
-                    .submit(PrivateJob::ArrangementStore {
-                        number,
-                        changes: ask.changes,
-                    })
-                    .is_err()
+            if Record::ALL.iter().all(|&record| !memory.writing(record)) {
+                for record in Record::ALL
+                    .into_iter()
+                    .filter(|&r| memory.holds_unconfirmed(r))
                 {
-                    memory.arrangement.unasked(number);
-                }
-            }
-            if !memory.launcher.writing() && !memory.arrangement.writing() {
-                if memory.launcher.holds_unconfirmed() {
                     app::report(
                         APP_NAME,
-                        "the launcher's last changes were not kept: its record was never read",
-                    );
-                }
-                if memory.arrangement.holds_unconfirmed() {
-                    app::report(
-                        APP_NAME,
-                        "where the icons were last put was not kept: the record was never read",
+                        format_args!(
+                            "the last changes to {} were not kept: it was never read",
+                            record.kept()
+                        ),
                     );
                 }
                 return;
             }
             match worker.wait_until(deadline) {
-                Some(PrivateAnswer::LauncherStored { number, result }) => {
-                    if let Err(err) = &result {
-                        app::report(
-                            APP_NAME,
-                            format_args!("the launcher's last changes were not kept ({err})"),
-                        );
-                    }
-                    let _ = memory.launcher.stored(number, result);
-                }
-                Some(PrivateAnswer::ArrangementStored { number, result }) => {
-                    if let Err(err) = &result {
-                        app::report(
-                            APP_NAME,
-                            format_args!("where the icons were last put was not kept ({err})"),
-                        );
-                    }
-                    let _ = memory.arrangement.stored(number, result);
-                }
+                Some(PrivateAnswer::RecordStored {
+                    record,
+                    number,
+                    result,
+                }) => record_stored(memory, record, number, result),
                 Some(_) => {}
                 None => {
                     app::report(
                         APP_NAME,
-                        "the last changes to the launcher and the icons were not kept: the \
-                         store did not answer in time",
+                        "the last changes to the desktop's records were not kept: the store \
+                         did not answer in time",
                     );
                     return;
                 }
@@ -14786,6 +15484,11 @@ mod program {
                 let _ = launch.launch(shell, compositor, &run_path, &label, &[], None);
                 false
             }
+            // Run once the loop has the registry in hand.
+            Some(DesktopAction::Activate(DesktopActivation::RunRiscOsApplication { path })) => {
+                desktop.run_riscos(path);
+                false
+            }
             // The file manager attaches it, as an image opened in one of its
             // windows is, so it is the file manager's to let go once shown.
             Some(DesktopAction::Activate(DesktopActivation::MountImage { path })) => {
@@ -15082,6 +15785,55 @@ mod program {
             DesktopAnswer::MountsRefused => desktop.mount_read_refused(),
             DesktopAnswer::Volume(done) => desktop.volume_done(done),
         }
+    }
+
+    /// Run the RISC OS application folder at `path`, which the user ran from
+    /// the desktop: with the bundle claiming RISC OS applications, registered
+    /// wherever it is, and accepted with the resources it boots first, as one
+    /// a file surface hands over is. The folder is opened off the loop.
+    fn desktop_riscos_launch(
+        riscos: &mut RiscOsDesk<'_>,
+        launch: &LaunchCtx<'_>,
+        shell: &DesktopShell,
+        path: &str,
+    ) -> Result<(), GestureRefusal> {
+        let leaf = tairix_browse::leaf_name(path);
+        let unrun = |why| GestureRefusal::new(alloc::format!("{leaf} was not run"), why);
+        let association = riscos
+            .programs
+            .associations
+            .iter()
+            .find(|association| association.handles(riscos_application_type()))
+            .ok_or_else(|| unrun("no installed application runs RISC OS applications"))?;
+        let bundle = association.bundle_path();
+        let handler = Handler {
+            documents: association
+                .documents_folder()
+                .map(alloc::string::String::from),
+        };
+        let name = DocumentName::new(leaf).map_err(|_| unrun("its name cannot be handed over"))?;
+        let home = riscos.home;
+        let own = tairix_desktop_session::riscos::own_storage(path, home);
+        let entry = riscos.registry.launched(path, own).ok();
+        let boots = riscos
+            .registry
+            .boots(handler.documents_in(home).as_deref(), Some(path), None)
+            .unwrap_or_default();
+        riscos.asks.push(LaunchAsk {
+            run_path: tairix_appstore::entry_path(bundle),
+            running: launch.apps.resident(bundle),
+            activation: Activation::Granted {
+                focus: launch.windows.focused(shell),
+            },
+            boots,
+            target: RunTarget::Folder {
+                path: alloc::string::String::from(path),
+                name,
+                key: entry.as_ref().map(|entry| entry.key),
+                choices: entry.map(|entry| entry.choices).unwrap_or_default(),
+            },
+        });
+        Ok(())
     }
 
     /// Adopt a read of the mount table, repainting only the desktop icons it
@@ -15831,6 +16583,14 @@ mod program {
 
         fn decline(&mut self, grant: u64, from: ProcId) {
             drop(tairix_rt::File::from_delegation_by(grant, from));
+        }
+
+        fn path_of(&mut self, fd: u32) -> Result<alloc::string::String, Errno> {
+            let me = tairix_rt::self_origin()
+                .map_err(Errno::from_syscall)?
+                .proc_id();
+            let location = tairix_rt::fd_grant_location(fd, me)?;
+            self.locate(location, me)
         }
 
         fn locate(&mut self, location: u64, from: ProcId) -> Result<alloc::string::String, Errno> {
@@ -17258,6 +18018,7 @@ mod program {
             clipboard: &mut tairix_desktop_session::clipboard::NoClipboard,
             authorise: None,
             documents: &mut NoDocuments,
+            riscos: &mut NoRiscOs::default(),
         };
         server.client_exited(&mut bridge, owner);
     }

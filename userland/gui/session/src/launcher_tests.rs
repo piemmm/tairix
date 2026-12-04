@@ -463,6 +463,58 @@ fn a_write_the_worker_could_not_take_keeps_its_edits_for_the_next() {
     );
 }
 
+/// A write that forgets one item and keeps another in a bounded record that
+/// was full is taken whole, whichever key sorts first: the removal makes the
+/// room the value needs.
+#[test]
+fn a_write_at_a_full_record_s_bound_takes_its_removal_before_its_value() {
+    use crate::launcher::Kept;
+    use crate::riscos::{KeptApplication, KeptApplications, RegistryEdit, REGISTRY_MAX};
+    let kept = |n: usize| KeptApplication {
+        path: format!("/Users/ada/!A{n}"),
+        own: true,
+        choices: tairix_abi::window_ipc::RiscOsChoices::default(),
+    };
+    let mut full = KeptApplications::default();
+    for n in 0..REGISTRY_MAX {
+        full.make(&RegistryEdit::Keep(kept(n))).expect("room");
+    }
+    let key = |n: usize| {
+        KeptApplications::default()
+            .make(&RegistryEdit::Keep(kept(n)))
+            .expect("room")
+            .remove(0)
+    };
+    // One value whose key sorts before the removal's, and one after: a few
+    // hundred keys hold both.
+    let candidates = REGISTRY_MAX..REGISTRY_MAX + 512;
+    let before = candidates
+        .clone()
+        .find(|&n| key(n) < key(0))
+        .expect("one sorts first");
+    let after = candidates
+        .into_iter()
+        .find(|&n| key(n) > key(0))
+        .expect("one sorts after");
+    for (gone, new) in [(0, before), (0, after)] {
+        let mut memory = crate::launcher::RecordMemory::<KeptApplications>::new();
+        assert!(memory.next_load(0));
+        memory.loaded(0, Some(full.clone()));
+        memory
+            .apply(RegistryEdit::Forget(kept(gone).path))
+            .expect("room");
+        memory.apply(RegistryEdit::Keep(kept(new))).expect("room");
+        let ask = memory.next_store().expect("owed");
+        let stored = ask.changes.clone();
+        assert!(
+            memory.stored(ask.number, Ok(stored)).is_empty(),
+            "{gone} {new}"
+        );
+        assert!(memory.live().get(&kept(new).path).is_some());
+        assert!(memory.live().get(&kept(gone).path).is_none());
+    }
+}
+
 #[test]
 fn edits_made_before_the_record_is_read_are_held_unconfirmed() {
     let mut memory = LauncherMemory::new();

@@ -5,8 +5,8 @@
 
 use super::alu::shift_immediate;
 use super::execute::{sext16, sext8};
-use super::{Cpu, Flow, PC};
-use crate::bus::{Bus, Width};
+use super::{Cpu, Flow, Stop, Unmodelled, PC};
+use crate::bus::{Abort, Bus, Width};
 use crate::cp15::Fault;
 use crate::instruction::{
     BlockMode, BlockOp, DualOp, ExclusiveOp, Index, Offset, SwapOp, TransferOp,
@@ -120,8 +120,15 @@ impl Cpu {
         }
     }
 
-    /// Takes the data abort an access raised.
+    /// Takes the data abort an access raised; one the memory system does not
+    /// model stops the run at the instruction instead.
     pub(super) fn aborted(&mut self, aborted: &Aborted) -> Flow {
+        if aborted.fault == Fault::Bus(Abort::Unmodelled) {
+            return Flow::Refuse(Stop::Unmodelled(Unmodelled::Access {
+                address: aborted.address,
+                write: aborted.write,
+            }));
+        }
         self.data_abort(aborted.fault, aborted.address, aborted.write);
         Flow::Next
     }

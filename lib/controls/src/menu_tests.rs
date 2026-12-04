@@ -2000,6 +2000,32 @@ fn a_chooseable_row_that_has_children_draws_a_chevron_and_keeps_its_id() {
 }
 
 #[test]
+fn a_declared_risc_os_application_asks_for_its_folder_s_sprite() {
+    let mut wire = wire_menu("Open With");
+    let folder = "/Users/ada/Home/Apps/!Edit";
+    wire.push(AppMenuRow::Item(
+        AppMenuItem::new(wire_id(1), wire_label("Edit"), AppMenuSymbol::Application)
+            .with_icon_riscos_application(
+                tairix_abi::window_ipc::IconPath::new(folder).expect("a valid path"),
+            ),
+    ))
+    .expect("a row");
+    let model = ChainModel::from_app_menu("Open With", &wire, None);
+    let row = &model.rows()[0];
+    assert_eq!(
+        row.icon_source(),
+        Some(&crate::RowIcon::RiscOsApplication(
+            alloc::string::String::from(folder)
+        ))
+    );
+    assert_eq!(
+        row.drawn().icon(),
+        Some(tairix_icon::IconKind::AppBundle),
+        "the application glyph until its sprite resolves"
+    );
+}
+
+#[test]
 fn a_declared_class_picture_is_resolved_to_its_kind_and_an_unknown_one_to_the_generic() {
     let mut wire = wire_menu("Files");
     for (id, asset) in [(1, "folder"), (2, "disk-usb"), (3, "no-such-asset")] {

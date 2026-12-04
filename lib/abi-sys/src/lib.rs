@@ -262,6 +262,7 @@ const NUM_PTY_CREATE: u64 = SyscallNumber::PTY_CREATE.as_u16() as u64;
 const NUM_PTY_SET_SIZE: u64 = SyscallNumber::PTY_SET_SIZE.as_u16() as u64;
 const NUM_FD_GRANT: u64 = SyscallNumber::FD_GRANT.as_u16() as u64;
 const NUM_FD_REDEEM: u64 = SyscallNumber::FD_REDEEM.as_u16() as u64;
+const NUM_FD_DUP: u64 = SyscallNumber::FD_DUP.as_u16() as u64;
 const NUM_FD_REDEEM_FROM: u64 = SyscallNumber::FD_REDEEM_FROM.as_u16() as u64;
 const NUM_FD_GRANT_LOCATION: u64 = SyscallNumber::FD_GRANT_LOCATION.as_u16() as u64;
 const NUM_FD_REDEEM_LOCATION: u64 = SyscallNumber::FD_REDEEM_LOCATION.as_u16() as u64;
@@ -4354,6 +4355,24 @@ pub extern "C" fn sys_fd_redeem(handle: u64) -> u64 {
     unsafe { raw_syscall(NUM_FD_REDEEM, [handle, 0, 0, 0, 0, 0]) }
 }
 
+/// `fd_dup`: a second descriptor of the caller's on the open file
+/// description its descriptor `fd` is one handle on — the same file,
+/// directory, pipe end or pty end, access, cursor and lock owner
+/// (`SyscallNumber::FD_DUP`). Returns the new descriptor, numbered the lowest
+/// free at or above `TAIRIX_STD_STREAM_COUNT`, or a `TAIRIX_E_*` code
+/// reinterpreted into the result.
+///
+/// Needs no capability: the copy confers nothing `fd` does not. A descriptor
+/// the caller does not hold fails closed with `TAIRIX_E_NOT_FOUND`, and a
+/// copy past its `open-files` bound with `TAIRIX_E_LIMIT_EXCEEDED`.
+#[must_use]
+#[export_name = "tairix_sys_fd_dup"]
+pub extern "C" fn sys_fd_dup(fd: u32) -> u64 {
+    // SAFETY: see `sys_yield`. No user pointer is dereferenced; the kernel
+    // resolves `fd` in the caller's own table.
+    unsafe { raw_syscall(NUM_FD_DUP, [u64::from(fd), 0, 0, 0, 0, 0]) }
+}
+
 /// `fd_redeem_from`: [`sys_fd_redeem`], only if the process instance at
 /// `(grantor, grantor_len)` — an attested `tairix_proc_id_t` — minted the
 /// delegation (`SyscallNumber::FD_REDEEM_FROM`).
@@ -4608,6 +4627,7 @@ mod tests {
         (NUM_POINTER_READ, "pointer_read", 3),
         (NUM_FD_GRANT, "fd_grant", 5),
         (NUM_FD_REDEEM, "fd_redeem", 1),
+        (NUM_FD_DUP, "fd_dup", 1),
         (NUM_FD_REDEEM_FROM, "fd_redeem_from", 3),
         (NUM_FD_GRANT_LOCATION, "fd_grant_location", 3),
         (NUM_FD_REDEEM_LOCATION, "fd_redeem_location", 5),
@@ -5762,6 +5782,16 @@ mod tests {
         });
         assert_eq!(number, NUM_FD_REDEEM);
         assert_eq!(args[0], 7);
+        assert_eq!(&args[1..], &[0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn fd_dup_marshals_the_descriptor() {
+        let (number, args) = capture(6, || {
+            assert_eq!(sys_fd_dup(4), 6);
+        });
+        assert_eq!(number, NUM_FD_DUP);
+        assert_eq!(args[0], 4);
         assert_eq!(&args[1..], &[0, 0, 0, 0, 0]);
     }
 

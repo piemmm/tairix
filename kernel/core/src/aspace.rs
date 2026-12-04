@@ -4309,6 +4309,27 @@ impl AddressSpaceRegistry {
         )
     }
 
+    /// A second descriptor of `task`'s on the open file description its
+    /// descriptor `fd` is one handle on (`fd_dup`), numbered as an open's
+    /// would be: the same backing — a pipe or pty end counted live once more
+    /// — access and description, so cursor and lock owner are shared.
+    ///
+    /// # Errors
+    ///
+    /// * [`Errno::NotFound`] — `task` holds no descriptor `fd`.
+    /// * [`Errno::LimitExceeded`] — `task` holds its `open-files` soft bound
+    ///   of descriptors.
+    /// * [`Errno::OutOfRange`] — descriptor-space exhaustion.
+    /// * [`Errno::OutOfMemory`] — the copy cannot be recorded.
+    pub fn duplicate_fd(&mut self, task: ProcessId, fd: u32) -> Result<u32, Errno> {
+        let limit = self.open_files_limit(task);
+        let table = self.open_files.get_mut(&task).ok_or(Errno::NotFound)?;
+        let file = table.by_fd.get(&fd).cloned().ok_or(Errno::NotFound)?;
+        let [copy] = table.alloc_fds::<1>(limit)?;
+        table.record(copy, file);
+        Ok(copy)
+    }
+
     /// A copy of the path the location `handle` tells, minted to `task` by
     /// `from` (`fd_redeem_location`), for a reader that is user `uid` with
     /// `cap` bytes to write it into. The location stays pending: the reader
@@ -7740,6 +7761,66 @@ mod tests {
         assert!(reg.close_file(task, 0).is_some());
         assert!(reg.close_file(task, 1).is_some());
         assert_eq!(reg.open_pipe(task), Ok((5, 6)));
+    }
+
+    /// A copy is one more handle on its original's description, outlives it,
+    /// and is the task's own alone.
+    #[test]
+    fn a_duplicate_shares_its_description_and_outlives_the_original() {
+        let mut reg = AddressSpaceRegistry::new();
+        let task = ProcessId(2);
+        let fd = open_file(&mut reg, task, opened("/Storage/x"), OpenFlags::READ).expect("opened");
+        let copy = reg.duplicate_fd(task, fd).expect("copied");
+        assert_eq!(copy, fd + 1, "numbered as an open's would be");
+        let (original, duplicate) = (
+            reg.open_file_entry(task, fd).expect("held"),
+            reg.open_file_entry(task, copy).expect("held"),
+        );
+        assert!(Arc::ptr_eq(&original.description, &duplicate.description));
+        assert_eq!(original.flags, duplicate.flags);
+        drop((original, duplicate));
+        assert!(reg.close_file(task, fd).is_some());
+        assert!(reg.open_file_entry(task, copy).is_some(), "the copy stands");
+        assert_eq!(reg.duplicate_fd(task, fd), Err(Errno::NotFound), "closed");
+        assert_eq!(
+            reg.duplicate_fd(ProcessId(3), copy),
+            Err(Errno::NotFound),
+            "another task's number"
+        );
+    }
+
+    /// A copied write end is a writer of its own: the pipe reads empty, not
+    /// ended, until it too is closed.
+    #[test]
+    fn a_duplicated_pipe_end_keeps_its_pipe_until_both_are_closed() {
+        use crate::pipe::ReadStep;
+        let mut reg = AddressSpaceRegistry::new();
+        let task = ProcessId(2);
+        let (read, write) = reg.open_pipe(task).expect("a pipe");
+        let copy = reg.duplicate_fd(task, write).expect("copied");
+        let reads = |reg: &AddressSpaceRegistry| match reg.open_file_entry(task, read) {
+            Some(OpenFile {
+                backing: OpenBacking::Pipe(end),
+                ..
+            }) => crate::pipe::read_into(&end, &mut [0u8; 1]),
+            _ => panic!("the read end"),
+        };
+        drop(reg.close_file(task, write));
+        assert_eq!(reads(&reg), ReadStep::Empty, "the copy still writes");
+        drop(reg.close_file(task, copy));
+        assert_eq!(reads(&reg), ReadStep::Eof);
+    }
+
+    /// A copy past the `open-files` bound is refused and records nothing.
+    #[test]
+    fn a_duplicate_past_the_open_files_bound_is_refused() {
+        let mut reg = AddressSpaceRegistry::new();
+        let task = ProcessId(2);
+        let fd = open_file(&mut reg, task, opened("/Storage/x"), OpenFlags::READ).expect("opened");
+        let one = ResourceLimit::new(1, 1).expect("well-formed");
+        reg.set_limit(task, LimitKind::OpenFiles, one).unwrap();
+        assert_eq!(reg.duplicate_fd(task, fd), Err(Errno::LimitExceeded));
+        assert_eq!(reg.open_file_count(task), 1);
     }
 
     /// A redemption past the `open-files` bound leaves the grant pending for a

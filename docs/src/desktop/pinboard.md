@@ -219,7 +219,10 @@ double-click activation ([desktop icons](./icons.md),
 file-manager window does: less the endings the file manager's settings hide —
 an application's `.app` by default — and by the names shown. Only the trusted
 file picker shows exact names, since it is where an application is granted a
-file. An item whose name begins with a dot has an icon only while the file
+file. A RISC OS application on the desktop runs on a double-click and opens as
+a folder from its menu's *Open as Folder*, and the listing that shows one
+registers it with the desktop's RISC OS application registry, as RISC OS's
+Filer sees one ([the session](./session.md#the-risc-os-application-registry)). An item whose name begins with a dot has an icon only while the file
 manager's settings show hidden items, off by default; one left out keeps the
 place it was put in for when they are shown again.
 

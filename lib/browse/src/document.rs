@@ -55,6 +55,34 @@ pub fn open_for(path: &[u8], edits: bool) -> Result<Opened, tairix_abi::Errno> {
     Ok(Opened { file, writable })
 }
 
+/// Open the RISC OS application folder at `path` to be handed over confined
+/// beneath itself: the folder entered with no final link followed, only
+/// where it holds the `!Run` that makes it runnable, writable where the user
+/// may write it.
+///
+/// # Errors
+///
+/// [`Errno::NotFound`](tairix_abi::Errno::NotFound) for a folder holding no
+/// `!Run`, which is a folder and not an application; otherwise the kernel's
+/// refusal to open it.
+#[cfg(feature = "rt")]
+pub fn open_application(path: &str) -> Result<Opened, tairix_abi::Errno> {
+    use tairix_abi::Errno;
+    let (parent, leaf) = path.rsplit_once('/').ok_or(Errno::OutOfRange)?;
+    let parent = if parent.is_empty() { "/" } else { parent };
+    let folder = tairix_rt::Dir::open(parent.as_bytes())
+        .and_then(|dir| dir.open_dir(leaf.as_bytes()))
+        .map_err(Errno::from_syscall)?;
+    folder
+        .resolve(tairix_abi::fs::RISCOS_RUN_FILE.as_bytes(), false)
+        .map_err(Errno::from_syscall)?;
+    let writable = folder.as_file().access(tairix_abi::Access::WRITE).is_ok();
+    Ok(Opened {
+        file: folder.into_file(),
+        writable,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{grant_ceiling, role_arg};

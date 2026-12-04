@@ -1839,3 +1839,110 @@ fn a_parked_area_is_found_by_nothing_and_its_number_is_free_until_it_is_given_ba
         Err(AreaError::AreaAlreadyExists)
     );
 }
+
+/// A session in machine mode's layout, on 4 MiB of RAM.
+fn archimedes() -> Memory {
+    Memory::new(
+        &super::super::layout::ARCHIMEDES,
+        Ceiling::of_pages(1024).unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_machine_s_screen_ends_at_its_physical_ram_on_the_frames_from_zero() {
+    let mut memory = archimedes();
+    let dma = super::super::layout::ARCHIMEDES.dma_frames;
+    assert!(
+        (0..dma).all(|n| memory.mmu.is_free(Frame::new(n))),
+        "the kernel's frames lie past what video DMA reaches"
+    );
+    let mut guest = Recorder::new();
+    guest.name_pages = vec![0, 1];
+    let screen = Create {
+        number: Some(SCREEN),
+        flags: AreaFlags::NEEDS_SPECIFIC_PAGES | AreaFlags::NOT_CACHEABLE,
+        ..request(0x2000, 0x7_8000)
+    };
+    let made = memory.create_kernel_area(&screen, &mut guest).unwrap();
+    assert_eq!(made.base, 0x01FF_E000, "its first byte");
+    let read = memory.read_area(named(SCREEN)).unwrap();
+    assert_eq!((read.start, read.size), (0x01FF_E000, 0x2000));
+    assert_eq!(frame_at(&memory, 0x01FF_E000), Some(0));
+    assert_eq!(frame_at(&memory, 0x01FF_F000), Some(1));
+    store(&mut memory, 0x01FF_F004, 0x55);
+    assert_eq!(
+        word(&mut memory, 0x0200_1004),
+        Ok(0x55),
+        "its second page through physically mapped RAM"
+    );
+    assert_eq!(
+        memory.bus().read(0x0200_1004, Width::Word, false),
+        Err(Abort::Permission),
+        "which only the privileged modes reach"
+    );
+    guest.name_pages = vec![2];
+    memory
+        .change_area(named(SCREEN), 0x1000, &mut guest)
+        .unwrap();
+    assert_eq!(
+        [0x01FF_D000, 0x01FF_E000, 0x01FF_F000].map(|address| frame_at(&memory, address)),
+        [Some(0), Some(1), Some(2)],
+        "grown down, each page on its frame"
+    );
+    assert_eq!(
+        word(&mut memory, 0x01FF_E004),
+        Ok(0x55),
+        "its contents with it"
+    );
+    memory
+        .change_area(named(SCREEN), -0x2000, &mut guest)
+        .unwrap();
+    assert_eq!(
+        frame_at(&memory, 0x01FF_F000),
+        Some(0),
+        "shrunk, it moves up"
+    );
+    assert_eq!(frame_at(&memory, 0x01FF_E000), None);
+    let info = memory.area_info(SCREEN).unwrap();
+    assert_eq!((info.base, info.size), (0x01FF_F000, 0x1000));
+    assert_eq!(info.flags & AreaFlags::DOUBLY_MAPPED, 0);
+}
+
+#[test]
+fn a_machine_s_screen_asked_to_be_doubly_mapped_is_mapped_once_below_its_end() {
+    let mut memory = archimedes();
+    let mut guest = Recorder::new();
+    guest.name_pages = vec![0];
+    let screen = Create {
+        number: Some(SCREEN),
+        flags: AreaFlags::DOUBLY_MAPPED
+            | AreaFlags::NEEDS_SPECIFIC_PAGES
+            | AreaFlags::NOT_CACHEABLE,
+        ..request(0x1000, 0x7_8000)
+    };
+    memory.create_kernel_area(&screen, &mut guest).unwrap();
+    assert_eq!(frame_at(&memory, 0x01FF_F000), Some(0));
+    assert_eq!(memory.read_area(named(SCREEN)).unwrap().start, 0x01FF_F000);
+    assert_eq!(
+        memory.area_info(SCREEN).unwrap().flags & AreaFlags::DOUBLY_MAPPED,
+        0
+    );
+}
+
+#[test]
+fn a_machine_s_host_pages_are_its_rom_past_its_ram() {
+    let mut memory = archimedes();
+    let free = memory.free_pages();
+    let address = memory.install_host(&[0xE1A0_0000; 2048]).unwrap();
+    assert_eq!(address, super::super::layout::ARCHIMEDES.host.start);
+    assert_eq!(memory.free_pages(), free, "none of the RAM taken");
+    let frame = frame_at(&memory, address).unwrap();
+    assert!(frame >= 1024, "frame {frame} past the RAM");
+    assert!(
+        (0..0x0100_0000)
+            .step_by(0x1000)
+            .all(|offset| { frame_at(&memory, 0x0200_0000 + offset) != Some(frame) }),
+        "and not in physically mapped RAM"
+    );
+}

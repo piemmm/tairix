@@ -1380,6 +1380,10 @@ impl SyscallHandlers for AcceptingHandlers {
         *self.invocations.borrow_mut() += 1;
         Ok(0)
     }
+    fn fd_dup(&self, _c: &CallerContext<'_>, _fd: u32) -> SyscallResult {
+        *self.invocations.borrow_mut() += 1;
+        Ok(0)
+    }
     fn fd_redeem_from(
         &self,
         _c: &CallerContext<'_>,

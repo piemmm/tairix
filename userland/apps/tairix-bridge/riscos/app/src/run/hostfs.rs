@@ -15,7 +15,7 @@ use tairix_rt::Dir;
 use tairix_util::defer::{Admit, JobQueue};
 use tairix_window::app;
 
-use crate::files::{run_line, Handed};
+use crate::files::{deliver, Delivered, Launch};
 use crate::front::APP_NAME;
 
 /// The worker, its server held until the session ends.
@@ -35,11 +35,11 @@ pub enum Job {
         /// The request.
         request: Vec<u8>,
     },
-    /// A file delivered on the session's `Transfer`: the job holds it until
+    /// A launch delivered to the session: the job holds what it runs until
     /// it is done.
     Deliver {
-        /// The file.
-        handed: Option<Handed>,
+        /// The launch.
+        launch: Option<Launch>,
     },
     /// The session ended: its server let go here, off the window loop.
     End,
@@ -54,8 +54,8 @@ pub enum Done {
         /// The reply.
         reply: Option<Vec<u8>>,
     },
-    /// A file delivered: the line that runs it, or why not.
-    Delivered(Result<Vec<u8>, String>),
+    /// A launch delivered, or why not.
+    Delivered(Result<Delivered, String>),
     /// The server let go.
     Ended,
 }
@@ -70,8 +70,8 @@ fn serve(server: &mut Option<Box<Server<Dir>>>, job: &mut Job) -> Done {
                 reply
             }),
         },
-        Job::Deliver { handed } => Done::Delivered(match (server.as_mut(), handed.take()) {
-            (Some(server), Some(handed)) => run_line(server, handed),
+        Job::Deliver { launch } => Done::Delivered(match (server.as_mut(), launch.take()) {
+            (Some(server), Some(launch)) => deliver(server, launch, true, false),
             (None, _) => Err(String::from("its session has ended")),
             (Some(_), None) => Err(String::from("nothing was handed over")),
         }),

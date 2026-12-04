@@ -228,6 +228,9 @@ pub(crate) struct Environment {
     pub(crate) return_code: u32,
     /// `Sys$RCLimit`.
     pub(crate) rc_limit: u32,
+    /// The profile the user chose for what the context runs, whatever its
+    /// programs declare; none for each its own.
+    profile: Option<Bits>,
 }
 
 impl Environment {
@@ -262,6 +265,7 @@ impl Environment {
             buffers,
             return_code: 0,
             rc_limit: RC_LIMIT,
+            profile: None,
         }
     }
 
@@ -611,6 +615,50 @@ impl Os<'_> {
         let mut start = Regs::default();
         start.r[..4].copy_from_slice(&[START_APPLICATION, tail, owner, name]);
         self.perform(crate::swi::X | crate::swi::os::FS_CONTROL, &mut start)
+    }
+
+    /// The current context's programs run on `profile` whatever they
+    /// declare, or each on its own where none: what the user chose for the
+    /// application the context runs.
+    pub fn choose_profile(&mut self, profile: Option<Bits>) {
+        self.world.env.profile = profile;
+    }
+
+    /// The profile a program the current context starts runs on, its AIF
+    /// header at `header` where it has one: machine mode's machine's; the
+    /// profile the user chose for the context; what the header declares;
+    /// and 32-bit where the session admits no 26-bit code at all.
+    ///
+    /// # Errors
+    ///
+    /// An access the header fails.
+    pub fn program_bits(&mut self, header: Option<u32>) -> Result<Bits, Fail> {
+        let layout = self.memory.layout();
+        if self.world.machine.is_some() || !layout.admits_26bit {
+            return Ok(layout.kernel_bits());
+        }
+        if let Some(chosen) = self.world.env.profile {
+            return Ok(chosen);
+        }
+        let Some(at) = header else {
+            return Ok(Bits::Bit26);
+        };
+        let exit = self.read_word(at.wrapping_add(crate::aif::EXIT_AT))?;
+        let mode = self.read_word(at.wrapping_add(crate::aif::ADDRESS_MODE_AT))?;
+        Ok(crate::aif::declared(exit, mode))
+    }
+
+    /// The current context's slot made one for a program of `bits`, the
+    /// program it starts.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::memory::Memory::set_slot_bits`].
+    pub fn hold_program(&mut self, bits: Bits) -> Result<(), crate::memory::MemoryError> {
+        match self.memory.current_slot() {
+            Some(slot) => self.memory.set_slot_bits(slot, bits),
+            None => Ok(()),
+        }
     }
 
     /// The application started at `entry`, as `TaskControl_ResetStacks`

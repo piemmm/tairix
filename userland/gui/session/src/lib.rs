@@ -217,6 +217,7 @@ pub mod picker;
 pub mod pinboard;
 pub mod presenter;
 pub mod resolution;
+pub mod riscos;
 mod savepanel;
 pub mod saver;
 pub mod seat;

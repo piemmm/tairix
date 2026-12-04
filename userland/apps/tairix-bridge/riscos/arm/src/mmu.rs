@@ -24,6 +24,17 @@
 //!   current. A TLB entry for a page one covers withholds the rights the
 //!   watch could see used, so only accesses to such pages take the slow path,
 //!   which tells the access to the watches.
+//! - **A device** answers the accesses in its range that the tables do not
+//!   grant, so an access the tables grant pays nothing for it.
+//! - **Guards** are ranges whose accesses of a kind the memory system does
+//!   not model, whatever the tables say: such an access is
+//!   [`Abort::Unmodelled`]. Their pages' TLB entries withhold those rights.
+//! - **The physical window** reaches the frames by number at one place in the
+//!   global space, repeating through its span, as a machine's physically
+//!   mapped RAM does. A frame not in use there is not modelled.
+//! - **Zones.** Allocation takes the lowest free frame from a floor up before
+//!   any below it, which are left for whoever names them, and none past the
+//!   memory's end, where only a frame named by number lies.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -301,6 +312,106 @@ impl Watcher {
     }
 }
 
+/// Memory-mapped hardware: what answers an access in its range that the
+/// page tables do not grant. `refused` is the abort the tables gave, the
+/// answer for an access the device leaves to them.
+pub trait Device: core::any::Any {
+    /// The `width` at `address`, a multiple of the width, zero-extended,
+    /// read with the given privilege.
+    ///
+    /// # Errors
+    ///
+    /// `refused`, or [`Abort::Unmodelled`] for an access it does not model.
+    fn read(
+        &mut self,
+        address: u32,
+        width: Width,
+        privileged: bool,
+        refused: Abort,
+    ) -> Result<u32, Abort>;
+
+    /// Stores `value`'s low `width` at `address`, a multiple of the width.
+    ///
+    /// # Errors
+    ///
+    /// As [`Device::read`].
+    fn write(
+        &mut self,
+        address: u32,
+        width: Width,
+        value: u32,
+        privileged: bool,
+        refused: Abort,
+    ) -> Result<(), Abort>;
+
+    /// The abort an instruction fetch from `address` takes: `refused`, or
+    /// [`Abort::Unmodelled`]. No device holds code.
+    fn fetch(&mut self, address: u32, privileged: bool, refused: Abort) -> Abort {
+        let _ = (address, privileged);
+        refused
+    }
+}
+
+/// The physical window: `frames` frames from frame zero, at `base` in the
+/// global space and again after each of them through `span` bytes, reached
+/// with `access`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Physical {
+    /// Its first byte, a page's.
+    pub base: u32,
+    /// Its bytes, whole pages.
+    pub span: u32,
+    /// The frames it shows, at least one.
+    pub frames: u32,
+    /// What it grants.
+    pub access: Access,
+}
+
+impl Physical {
+    /// The frame `page` reaches, where the window covers it.
+    const fn frame(&self, page: u32) -> Option<Frame> {
+        let first = self.base >> PAGE_BITS;
+        let pages = self.span >> PAGE_BITS;
+        match page.checked_sub(first) {
+            Some(offset) if offset < pages && self.frames > 0 => Some(Frame(offset % self.frames)),
+            _ => None,
+        }
+    }
+}
+
+/// Where allocation finds frames: from `floor` up before any below it, and
+/// none at or past `memory`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Zones {
+    /// The first frame allocation prefers.
+    pub floor: u32,
+    /// The first frame allocation never takes: past the memory, where a
+    /// frame is taken only by number.
+    pub memory: u32,
+}
+
+impl Zones {
+    /// Every frame alike, from zero.
+    pub const WHOLE: Self = Self {
+        floor: 0,
+        memory: MOST_FRAMES,
+    };
+}
+
+/// A device and the range it answers in.
+struct Hardware {
+    device: Box<dyn Device>,
+    range: Range<u32>,
+}
+
+/// Why an access found no entry it could use in the TLB or the tables.
+enum Miss {
+    /// The abort the memory system answers.
+    Abort(Abort),
+    /// The device's to answer, the tables having refused with this.
+    Device(Abort),
+}
+
 /// Why the MMU refused a request.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum MmuError {
@@ -353,6 +464,9 @@ struct Frames {
     free: BitVec,
     limit: u32,
     used: u32,
+    zones: Zones,
+    /// Frames in use below the memory's end.
+    used_memory: u32,
 }
 
 impl Frames {
@@ -368,9 +482,22 @@ impl Frames {
             .filter(|slot| slot.words.is_some())
     }
 
-    /// The lowest free number.
-    fn lowest_free(&self) -> usize {
-        self.free.next_one(0).unwrap_or(self.slots.len())
+    /// The lowest free number at or past `from`.
+    fn free_from(&self, from: usize) -> usize {
+        self.free
+            .next_one(from)
+            .unwrap_or_else(|| self.slots.len().max(from))
+    }
+
+    /// The lowest free number allocation takes: from the floor up, else
+    /// below it, never at or past the memory's end.
+    fn lowest_free(&self) -> Option<usize> {
+        let Zones { floor, memory } = self.zones;
+        let end = memory.min(self.limit) as usize;
+        let floor = (floor as usize).min(end);
+        [self.free_from(floor), self.free_from(0)]
+            .into_iter()
+            .find(|&index| index < end)
     }
 
     /// Refuses `frame` taken into use: past the limit, or in use already.
@@ -410,6 +537,9 @@ impl Frames {
         };
         self.free.set(index, false);
         self.used += 1;
+        if frame.0 < self.zones.memory {
+            self.used_memory += 1;
+        }
         Ok(())
     }
 
@@ -420,6 +550,9 @@ impl Frames {
                 *slot = FREE_SLOT;
                 self.free.set(frame.index(), true);
                 self.used -= 1;
+                if frame.0 < self.zones.memory {
+                    self.used_memory -= 1;
+                }
             }
         }
     }
@@ -733,6 +866,9 @@ pub struct Mmu {
     /// The highest extent of any space: no global page may lie below it.
     highest: u32,
     debug: Option<DebugWatches>,
+    hardware: Option<Hardware>,
+    guards: Vec<bus::Watch>,
+    physical: Option<Physical>,
 }
 
 impl Mmu {
@@ -765,6 +901,8 @@ impl Mmu {
                     free: BitVec::new(),
                     limit: limit.min(MOST_FRAMES),
                     used: 0,
+                    zones: Zones::WHOLE,
+                    used_memory: 0,
                 },
                 watches: OrderedMap::new(),
                 pending: [BitVec::new(), BitVec::new()],
@@ -778,7 +916,82 @@ impl Mmu {
             generation: 1,
             highest: 0,
             debug: None,
+            hardware: None,
+            guards: Vec::new(),
+            physical: None,
         })
+    }
+
+    /// Attaches `device` to answer in `range`, in place of any before;
+    /// refused for an empty range.
+    pub fn attach(&mut self, device: Box<dyn Device>, range: Range<u32>) -> Result<(), MmuError> {
+        if range.is_empty() {
+            return Err(MmuError::Placement);
+        }
+        self.hardware = Some(Hardware { device, range });
+        Ok(())
+    }
+
+    /// The device attached.
+    #[must_use]
+    pub fn device(&self) -> Option<&dyn Device> {
+        self.hardware.as_ref().map(|hardware| &*hardware.device)
+    }
+
+    /// The device attached, to change.
+    pub fn device_mut(&mut self) -> Option<&mut dyn Device> {
+        self.hardware.as_mut().map(|hardware| &mut *hardware.device)
+    }
+
+    /// Guards each of `guards`, and nothing else: an access one concerns is
+    /// not modelled. A change drops every TLB entry, so a guarded page's next
+    /// access finds its rights withheld.
+    pub fn set_guards(&mut self, mut guards: Vec<bus::Watch>) {
+        guards.retain(|guard| guard.length > 0);
+        if guards != self.guards {
+            self.guards = guards;
+            self.tlb.fill(VACANT);
+        }
+    }
+
+    /// Shows the frames through `physical`, or none: refused where the
+    /// window would lie below a space's extent or leave the address space.
+    pub fn set_physical(&mut self, physical: Option<Physical>) -> Result<(), MmuError> {
+        if let Some(window) = physical {
+            let whole = window.base.is_multiple_of(PAGE_SIZE)
+                && window.span.is_multiple_of(PAGE_SIZE)
+                && window.frames > 0;
+            let placed = window.base >= self.highest
+                && window
+                    .base
+                    .checked_add(window.span)
+                    .is_some_and(|end| end > window.base);
+            if !(whole && placed) {
+                return Err(MmuError::Placement);
+            }
+        }
+        self.physical = physical;
+        Ok(())
+    }
+
+    /// Where allocation finds frames.
+    pub fn set_zones(&mut self, zones: Zones) {
+        let frames = &mut self.store.frames;
+        frames.zones = zones;
+        let below = (zones.memory as usize).min(frames.slots.len());
+        frames.used_memory = u32::try_from(
+            frames.slots[..below]
+                .iter()
+                .filter(|slot| slot.words.is_some())
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+    }
+
+    /// The frames in use below the memory's end.
+    #[must_use]
+    pub const fn used_memory(&self) -> u32 {
+        self.store.frames.used_memory
     }
 
     /// Watches each of `watches` for a debugger, and nothing else, holding
@@ -854,9 +1067,18 @@ impl Mmu {
         self.store.frames.slot(frame).is_none()
     }
 
-    /// Takes the lowest free frame into use, zeroed and held.
+    /// Takes the lowest free frame the zones give into use, zeroed and held.
     pub fn allocate(&mut self, kind: FrameKind) -> Result<Frame, MmuError> {
-        let lowest = self.store.frames.lowest_free();
+        let lowest = self.store.frames.lowest_free().ok_or(MmuError::Exhausted)?;
+        let frame = Frame(u32::try_from(lowest).map_err(|_| MmuError::Exhausted)?);
+        self.allocate_at(frame, kind)?;
+        Ok(frame)
+    }
+
+    /// Takes the lowest free frame at or past `from` into use, zeroed and
+    /// held, the zones aside.
+    pub fn allocate_from(&mut self, from: Frame, kind: FrameKind) -> Result<Frame, MmuError> {
+        let lowest = self.store.frames.free_from(from.index());
         let frame = Frame(u32::try_from(lowest).map_err(|_| MmuError::Exhausted)?);
         self.allocate_at(frame, kind)?;
         Ok(frame)
@@ -979,16 +1201,13 @@ impl Mmu {
         Ok(())
     }
 
-    /// The lowest free frame at or past `from`, under the limit.
+    /// The lowest free frame at or past `from`, under the limit and before
+    /// the memory's end.
     #[must_use]
     pub fn next_free(&self, from: Frame) -> Option<Frame> {
         let frames = &self.store.frames;
-        let index = frames
-            .free
-            .next_one(from.index())
-            .unwrap_or_else(|| frames.slots.len().max(from.index()));
-        let number = u32::try_from(index).ok()?;
-        (number < frames.limit).then_some(Frame(number))
+        let number = u32::try_from(frames.free_from(from.index())).ok()?;
+        (number < frames.limit.min(frames.zones.memory)).then_some(Frame(number))
     }
 
     /// Makes the tables that map `range` in `table` and keeps them until
@@ -1035,6 +1254,11 @@ impl Mmu {
         self.private(space).map(|private| private.extent)
     }
 
+    /// Whether a space of `extent` would hide the physical window.
+    fn over_physical(&self, extent: u32) -> bool {
+        self.physical.is_some_and(|window| extent > window.base)
+    }
+
     /// Finds the highest extent again, after one fell.
     fn recount_highest(&mut self) {
         self.highest = self
@@ -1049,7 +1273,10 @@ impl Mmu {
     /// A new space of `extent` bytes, mapping nothing; refused where a global
     /// page lies below the extent.
     pub fn create_space(&mut self, extent: u32) -> Result<Space, MmuError> {
-        if !extent.is_multiple_of(PAGE_SIZE) || self.global.any_present(0..extent >> PAGE_BITS) {
+        if !extent.is_multiple_of(PAGE_SIZE)
+            || self.global.any_present(0..extent >> PAGE_BITS)
+            || self.over_physical(extent)
+        {
             return Err(MmuError::Placement);
         }
         let generation = self.generation;
@@ -1125,9 +1352,10 @@ impl Mmu {
             return Err(MmuError::Placement);
         }
         if extent > old
-            && self
+            && (self
                 .global
                 .any_present(old >> PAGE_BITS..extent >> PAGE_BITS)
+                || self.over_physical(extent))
         {
             return Err(MmuError::Placement);
         }
@@ -1263,12 +1491,19 @@ impl Mmu {
         Ok(())
     }
 
-    /// The frame and access mapped at `address` in `table`.
+    /// The frame and access mapped at `address` in `table`: the global
+    /// table's own, else the physical window's frame where it is in use.
     #[must_use]
     pub fn lookup(&self, table: Table, address: u32) -> Option<(Frame, Access)> {
-        let entry = self.tables(table)?.entry(address >> PAGE_BITS);
-        (entry & pte::PRESENT != 0)
-            .then(|| (Frame(entry >> pte::FRAME_SHIFT), Access::from_bits(entry)))
+        let page = address >> PAGE_BITS;
+        let entry = self.tables(table)?.entry(page);
+        if entry & pte::PRESENT != 0 {
+            return Some((Frame(entry >> pte::FRAME_SHIFT), Access::from_bits(entry)));
+        }
+        let window = self.physical.filter(|_| table == Table::Global)?;
+        let frame = window.frame(page)?;
+        self.store.frames.slot(frame)?;
+        Some((frame, window.access))
     }
 
     /// The table the processor reaches `address` through now: the current
@@ -1344,8 +1579,7 @@ impl Mmu {
     }
 
     /// The TLB entry for an access of `kind` to `length` bytes at `address`:
-    /// found in the TLB, or filled from the tables, or the abort the tables
-    /// answer.
+    /// found in the TLB, or as [`Mmu::miss`] finds it.
     #[inline]
     fn entry(
         &mut self,
@@ -1353,7 +1587,7 @@ impl Mmu {
         kind: Kind,
         privileged: bool,
         length: u32,
-    ) -> Result<Entry, Abort> {
+    ) -> Result<Entry, Miss> {
         let page = address >> PAGE_BITS;
         let tag = if address < self.extent { self.tag } else { 0 };
         let want = wanted(kind, privileged);
@@ -1361,24 +1595,147 @@ impl Mmu {
         if entry.page == page && entry.tag == tag && entry.allows & want != 0 {
             return Ok(entry);
         }
-        let entry = self.fill(page, tag, want)?;
-        if let Some(debug) = self.debug.as_mut() {
-            let write = match kind {
-                Kind::Read => false,
-                Kind::Write => true,
-                Kind::Execute => return Ok(entry),
-            };
-            debug.tell(Watched {
-                address,
-                length,
-                write,
-            });
+        self.miss(address, kind, length, tag, want)
+    }
+
+    /// The entry for an access the TLB does not grant: none where a guard
+    /// concerns it; else the tables' or the physical window's, told to a
+    /// debugger's watches; else the device's to answer, where its range
+    /// holds the address.
+    #[cold]
+    fn miss(
+        &mut self,
+        address: u32,
+        kind: Kind,
+        length: u32,
+        tag: u32,
+        want: u8,
+    ) -> Result<Entry, Miss> {
+        let write = match kind {
+            Kind::Read => Some(false),
+            Kind::Write => Some(true),
+            Kind::Execute => None,
+        };
+        let access = write.map(|write| Watched {
+            address,
+            length,
+            write,
+        });
+        if let Some(access) = access {
+            if self.guards.iter().any(|guard| guard.trips(access)) {
+                return Err(Miss::Abort(Abort::Unmodelled));
+            }
         }
-        Ok(entry)
+        let page = address >> PAGE_BITS;
+        let found = match self.fill(page, tag, want) {
+            Err(Abort::Translation) if tag == 0 => self.physical_entry(page, want),
+            found => found,
+        };
+        match found {
+            Ok(entry) => {
+                if let Some(access) = access {
+                    self.tell(access);
+                }
+                Ok(entry)
+            }
+            Err(abort)
+                if self
+                    .hardware
+                    .as_ref()
+                    .is_some_and(|hardware| hardware.range.contains(&address)) =>
+            {
+                Err(Miss::Device(abort))
+            }
+            Err(abort) => Err(Miss::Abort(abort)),
+        }
+    }
+
+    /// Tells a debugger's watches of `access`.
+    fn tell(&mut self, access: Watched) {
+        if let Some(debug) = self.debug.as_mut() {
+            debug.tell(access);
+        }
+    }
+
+    /// The rights a TLB entry for `page` withholds: those a debugger's watch
+    /// on it could see used, and those a guard on it concerns.
+    fn withheld(&self, page: u32) -> u8 {
+        let watched = self.debug.as_ref().map_or(0, |debug| debug.withheld(page));
+        self.guards
+            .iter()
+            .filter(|guard| guard.overlaps(page << PAGE_BITS, PAGE_SIZE))
+            .fold(watched, |withheld, guard| {
+                withheld
+                    | match guard.watching {
+                        Watching::Writes => allow::WRITES,
+                        Watching::Accesses => allow::WRITES | allow::READS,
+                    }
+            })
+    }
+
+    /// The physical window's entry for `page`, never cached: refused as the
+    /// window's access refuses it, and not modelled where its frame is not
+    /// in use.
+    fn physical_entry(&self, page: u32, want: u8) -> Result<Entry, Abort> {
+        let window = self.physical.ok_or(Abort::Translation)?;
+        let frame = window.frame(page).ok_or(Abort::Translation)?;
+        let allows = window.access.allows();
+        if allows & want == 0 {
+            return Err(Abort::Permission);
+        }
+        let slot = self.store.frames.slot(frame).ok_or(Abort::Unmodelled)?;
+        Ok(Entry {
+            page,
+            tag: 0,
+            frame,
+            allows,
+            host: slot.host,
+        })
+    }
+
+    /// The device's `width` at `address`, the tables having refused with
+    /// `refused`.
+    fn device_read(
+        &mut self,
+        address: u32,
+        width: Width,
+        privileged: bool,
+        refused: Abort,
+    ) -> Result<u32, Abort> {
+        let hardware = self.hardware.as_mut().ok_or(refused)?;
+        let value = hardware.device.read(address, width, privileged, refused)? & width.mask();
+        self.tell(Watched {
+            address,
+            length: width.bytes(),
+            write: false,
+        });
+        Ok(value)
+    }
+
+    /// `value` stored at `address` by the device, the tables having refused
+    /// with `refused`.
+    fn device_write(
+        &mut self,
+        address: u32,
+        width: Width,
+        value: u32,
+        privileged: bool,
+        refused: Abort,
+    ) -> Result<(), Abort> {
+        let hardware = self.hardware.as_mut().ok_or(refused)?;
+        hardware
+            .device
+            .write(address, width, value & width.mask(), privileged, refused)?;
+        self.tell(Watched {
+            address,
+            length: width.bytes(),
+            write: true,
+        });
+        Ok(())
     }
 
     /// The entry the tables give `page`, cached withholding the rights a
-    /// debugger's watch on the page could see used.
+    /// debugger's watch or a guard on the page concerns.
     #[cold]
     fn fill(&mut self, page: u32, tag: u32, want: u8) -> Result<Entry, Abort> {
         let table = if tag == 0 {
@@ -1398,7 +1755,7 @@ impl Mmu {
             allows: Access::from_bits(raw).allows(),
             host: self.store.frames.slot(frame).is_some_and(|slot| slot.host),
         };
-        let withheld = self.debug.as_ref().map_or(0, |debug| debug.withheld(page));
+        let withheld = self.withheld(page);
         self.tlb[page as usize % TLB_ENTRIES] = Entry {
             allows: entry.allows & !withheld,
             ..entry
@@ -1438,7 +1795,15 @@ impl Mmu {
 
 impl Bus for Mmu {
     fn fetch(&mut self, address: u32, privileged: bool) -> Result<Fetch, Abort> {
-        let entry = self.entry(address, Kind::Execute, privileged, 4)?;
+        let entry = match self.entry(address, Kind::Execute, privileged, 4) {
+            Ok(entry) => entry,
+            Err(Miss::Abort(abort)) => return Err(abort),
+            Err(Miss::Device(refused)) => {
+                return Err(self.hardware.as_mut().map_or(refused, |hardware| {
+                    hardware.device.fetch(address, privileged, refused)
+                }))
+            }
+        };
         Ok(Fetch {
             word: self.word(entry.frame, address)?,
             host: entry.host,
@@ -1447,7 +1812,13 @@ impl Bus for Mmu {
     }
 
     fn read(&mut self, address: u32, width: Width, privileged: bool) -> Result<u32, Abort> {
-        let entry = self.entry(address, Kind::Read, privileged, width.bytes())?;
+        let entry = match self.entry(address, Kind::Read, privileged, width.bytes()) {
+            Ok(entry) => entry,
+            Err(Miss::Abort(abort)) => return Err(abort),
+            Err(Miss::Device(refused)) => {
+                return self.device_read(address, width, privileged, refused)
+            }
+        };
         let word = self.word(entry.frame, address)?;
         let lane = word >> (8 * (address & 3));
         Ok(match width {
@@ -1463,9 +1834,13 @@ impl Bus for Mmu {
         value: u32,
         privileged: bool,
     ) -> Result<(), Abort> {
-        let frame = self
-            .entry(address, Kind::Write, privileged, width.bytes())?
-            .frame;
+        let frame = match self.entry(address, Kind::Write, privileged, width.bytes()) {
+            Ok(entry) => entry.frame,
+            Err(Miss::Abort(abort)) => return Err(abort),
+            Err(Miss::Device(refused)) => {
+                return self.device_write(address, width, value, privileged, refused)
+            }
+        };
         let slot = self.store.frames.slot_mut(frame).ok_or(Abort::External)?;
         let granule = 1 << ((address % PAGE_SIZE) >> GRANULE_BITS);
         let watched = slot.armed & granule != 0;
@@ -1488,5 +1863,7 @@ impl Bus for Mmu {
     }
 }
 
+#[cfg(test)]
+mod device_tests;
 #[cfg(test)]
 mod tests;

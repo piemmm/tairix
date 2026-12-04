@@ -20,6 +20,7 @@ use tairix_sandbox::session::SessionDescriptors;
 
 use super::*;
 use crate::credit::INPUT_WINDOW;
+use crate::protocol::Platform;
 use crate::ring::Ring;
 
 /// What the scripted worker sends, what it was sent, and how it ends.
@@ -86,6 +87,7 @@ fn begin() -> Begin<'static> {
         keyboard: 48,
         font: DesktopFont::SHIPPED,
         pressure: PressureBand::Normal,
+        platform: Platform::Shared,
     }
 }
 
@@ -164,7 +166,7 @@ fn drained(host: &mut Host<Scripted, NullSink>) -> Result<Vec<&'static str>, Why
 /// A host with context 1 launched and its screen told.
 fn launched() -> (Host<Scripted, NullSink>, Rc<RefCell<Script>>, HeapShare) {
     let (mut host, script, ring) = started();
-    let serial = host.launch(b"BASIC").expect("asked");
+    let serial = host.launch(b"BASIC", None).expect("asked");
     tell(&script, &Event::Launched { serial, context: 1 });
     tell(
         &script,

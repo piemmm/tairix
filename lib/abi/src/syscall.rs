@@ -3428,6 +3428,19 @@ impl SyscallNumber {
     /// [`crate::Errno::PermissionDenied`], and an id nothing is bound to with
     /// [`crate::Errno::NotFound`].
     pub const CALL_DESTROY: Self = Self(176);
+    /// A second descriptor of the caller's on the open file description its
+    /// descriptor `fd` is one handle on: the same file, directory, pipe end
+    /// or pty end, with the same access, cursor and lock owner, numbered the
+    /// lowest free past the standard streams.
+    ///
+    /// Arguments: `fd: u32`. Returns the new descriptor, or `-errno`. Needs
+    /// **no capability**: the copy confers nothing the caller's own
+    /// descriptor does not, and lives in the caller's table alone. A
+    /// descriptor the caller does not hold fails closed with
+    /// [`crate::Errno::NotFound`], a copy past its `open-files` bound with
+    /// [`crate::Errno::LimitExceeded`], and one with no room for it with
+    /// [`crate::Errno::OutOfMemory`].
+    pub const FD_DUP: Self = Self(177);
 
     /// Inclusive upper bound on the syscall identifier space in `abi-v1`.
     pub const MAX: u16 = 1023;
@@ -3756,6 +3769,7 @@ mod tests {
         assert_eq!(SyscallNumber::FS_VOLUME_STATS.as_u16(), 174);
         assert_eq!(SyscallNumber::MMIO_UNMAP.as_u16(), 175);
         assert_eq!(SyscallNumber::CALL_DESTROY.as_u16(), 176);
+        assert_eq!(SyscallNumber::FD_DUP.as_u16(), 177);
     }
 
     #[test]

@@ -86,7 +86,8 @@ The desktop resolves every launch through **one funnel**
 The funnel is reachable by a launcher that is **not** the desktop, through
 `WindowRequest::HandOverLaunch`: without it a file manager that spawns a viewer
 per document bypasses the funnel entirely and a bundle declaring one instance
-gets several. The reply is `Reached` or `NotRunning` — "not running" is an
+gets several. The reply is `Reached`, `Started` — the desktop started the
+instance and holds what it was handed for it — or `NotRunning` — "not running" is an
 answer rather than a refusal, and is what tells the caller to launch the bundle
 itself. The live instance is resolved from the **resident** icon-bar slot (the
 bundle each slot-holder was launched from, which the strip already records for
@@ -120,7 +121,11 @@ every event pays the widest event's width — a path is far wider than one.
   application that requests no filesystem capability can act on — and a
   `Placed` file is one dropped on one of the application's windows at a point
   that window answered places it, read-only, which the application reads into
-  that window's document.
+  that window's document. An `Application` is a RISC OS application folder
+  delegated confined beneath itself (`GRANT_SUBTREE`) to the bundle claiming
+  RISC OS applications, marked by its `RiscOsRole` — a resource, a
+  document's claimant, or the application run — and carrying its registry
+  key and the user's choices for it.
 - The queue lives in the window engine beside the pending pick and the
   unanswered menu open, bounded per application by `WINDOW_MAX_OPEN_TARGETS` —
   a containment bound, not a capacity (`AGENTS.md` §24.4). Reaching it refuses
@@ -138,6 +143,14 @@ every event pays the widest event's width — a path is far wider than one.
   an instance that takes it, and a refusal at any step leaves nothing queued
   and nothing delegated. The caller may therefore read the answer as "the
   instance has it".
+- A RISC OS launch queues as one group (`hand_over_open_targets`): its room
+  declared and checked before anything is minted, every entry admitted or
+  none, so the folders a launch boots arrive with the target they boot for
+  and a drain ends only between groups. `HandOverTarget::Application` hands
+  an application folder over, and `HandOverTarget::RegisteredDocument` a
+  document with the registry key of the claimant to boot first; the desktop
+  opens what each boots off its loop, starts the handler where none runs,
+  answers `Started`, and holds the group until the handler can take it.
 - A **path** confers no access. The application opens it under its own
   authority, exactly as it would a path in its own argument list — which is
   why `files.app` puts every open target through the very same
@@ -830,6 +843,11 @@ identically (`AGENTS.md` §2.2). It is exhaustive over the three entry kinds:
 - an **application bundle** (`<Name>.app`) returns `LaunchBundle { path }`,
   naming the bundle for the caller to launch through the ordinary signed
   app-load gate;
+- a **RISC OS application** (`!Name`) returns `LaunchRiscOsApplication {
+  path }`: the caller checks off its loop that it holds `!Run`, hands the
+  folder to the bundle claiming RISC OS applications as a subtree, read-write
+  where the user may write it (`HandOverTarget::Application`), and browses
+  one holding none;
 - a **regular file** returns `OpenFile { path }`, naming the file for the
   caller to open in the associated viewer — unless it **holds a volume**
   (`MediaType::holds_a_volume`): a disk image (`.iso`, `.adf`, `.img`, …), an
@@ -1182,6 +1200,17 @@ app-side spawn exactly as the `Activation` decision was:
   source's enumeration order. No match is an **honest empty answer** — the
   caller shows a "no application" notice (`AGENTS.md` §2.24), never a crash and
   never a fabricated default.
+
+Below every signed claim the file manager lists the RISC OS applications the
+desktop's registry knows to claim the file's filetype, each with its sprite
+(`QueryRiscOsApplications`, posted without waiting and the menu restated when
+its answer lands); choosing one hands the document to the emulator with that
+application as its claimant (`HandOverTarget::RegisteredDocument`), as
+opening a RISC OS document does with the most recently seen. The context
+menu of a RISC OS application's own folder holds what the user chose for it:
+*Machine Mode* and *Processor* ▸ *As the Program Declares*, *26-bit* or
+*32-bit*, kept by the registry (`RememberRiscOsChoices`) and each row restated
+from its answer, so a row never shows a choice the registry does not hold.
 
 The type decision is a **display hint only**, like the icon classifier: it
 decides which applications are *offered*, and the ordinary signed load gate

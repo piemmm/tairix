@@ -462,6 +462,56 @@ fn a_slot_grows_and_shrinks_in_its_own_space() {
     );
 }
 
+/// A context's slot is made before its program is known, so the program it
+/// starts makes it its own: the low pages its profile has, counted as 26-bit
+/// code while it is, and refused where a 26-bit slot could not be one.
+#[test]
+fn a_slot_takes_the_profile_of_the_program_it_starts() {
+    let mut memory = shared();
+    let slot = memory.create_slot(Bits::Bit32).unwrap();
+    memory.switch_slot(slot).unwrap();
+    memory
+        .bus()
+        .write(HIGH_ZERO_PAGE + 0x104, Width::Byte, 0x5A, true)
+        .unwrap();
+    assert_ne!(
+        read(&mut memory, 0x104, false),
+        Ok(0x5A),
+        "the page at zero"
+    );
+    assert!(!memory.resident_26bit());
+
+    assert_eq!(memory.set_slot_bits(slot, Bits::Bit26), Ok(()));
+    assert_eq!(memory.slot_bits(slot), Some(Bits::Bit26));
+    assert_eq!(
+        read(&mut memory, 0x104, false),
+        Ok(0x5A),
+        "zero page at zero"
+    );
+    assert!(memory.resident_26bit());
+    assert_eq!(memory.set_slot_bits(slot, Bits::Bit26), Ok(()), "already");
+
+    assert_eq!(memory.set_slot_bits(slot, Bits::Bit32), Ok(()));
+    assert_ne!(read(&mut memory, 0x104, false), Ok(0x5A));
+    assert!(!memory.resident_26bit(), "counted once each way");
+
+    memory
+        .set_slot_size(slot, SHARED.top_26bit + 0x1000 - APPLICATION)
+        .unwrap();
+    assert_eq!(
+        memory.set_slot_bits(slot, Bits::Bit26),
+        Err(MemoryError::Not26Bit),
+        "past a 26-bit slot's top"
+    );
+    assert_eq!(memory.slot_bits(slot), Some(Bits::Bit32), "as it was");
+    let mut five = Memory::new(&RISC_OS_5, Ceiling::derive(64 * MIB)).unwrap();
+    let only = five.create_slot(Bits::Bit32).unwrap();
+    assert_eq!(
+        five.set_slot_bits(only, Bits::Bit26),
+        Err(MemoryError::Not26Bit)
+    );
+}
+
 #[test]
 fn a_26bit_slot_stops_at_28_mib_and_the_32bit_only_layout_refuses_one() {
     let mut memory = Memory::new(&SHARED, Ceiling::derive(1024 * MIB)).unwrap();

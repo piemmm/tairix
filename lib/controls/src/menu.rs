@@ -1922,6 +1922,8 @@ pub enum RowIcon {
     Bundle(String),
     /// A class picture: a folder, a kind of drive.
     Class(IconKind),
+    /// The sprite of the RISC OS application folder at this path.
+    RiscOsApplication(String),
 }
 
 /// What arriving on or choosing a row opens.
@@ -2116,6 +2118,15 @@ impl ChainRow {
     #[must_use]
     pub fn from_bundle(mut self, path: impl Into<String>) -> Self {
         self.icon = Some(RowIcon::Bundle(path.into()));
+        self
+    }
+
+    /// This row whose icon is the sprite of the RISC OS application folder
+    /// at `path`. Until that resolves, or where it never does, the row draws
+    /// its symbol, as a bundle's row does.
+    #[must_use]
+    pub fn from_riscos_application(mut self, path: impl Into<String>) -> Self {
+        self.icon = Some(RowIcon::RiscOsApplication(path.into()));
         self
     }
 
@@ -2411,6 +2422,7 @@ fn wire_row(
             row = match item.icon {
                 AppMenuIconView::None => row,
                 AppMenuIconView::Bundle(path) => row.from_bundle(path),
+                AppMenuIconView::RiscOsApplication(path) => row.from_riscos_application(path),
                 AppMenuIconView::Asset(asset) => row.with_class_icon(IconKind::for_asset(asset)),
             };
             if !item.reason.is_empty() {

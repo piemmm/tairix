@@ -26,9 +26,9 @@ use tairix_abi::input::KeyInput;
 use tairix_abi::window_ipc::LandingStep;
 use tairix_abi::window_ipc::{
     encode_screensaver_reply, AppBar, AppMenu, ClipboardHeld, ClipboardKind, CursorShape,
-    DialogModality, DragItems, DropOperation, HandOverOutcome, HandOverTarget, KeyboardMode,
-    LayerDepth, MenuRefusal, OfferedItem, PickPurpose, PointerAction, PreviewSubject, SystemTask,
-    TerrainPlate, ToolOver, WindowEvent, WindowRegion, WindowView, MENU_OPEN_REVISION,
+    DialogModality, DragItems, DropOperation, HandOverDocument, HandOverOutcome, HandOverTarget,
+    KeyboardMode, LayerDepth, MenuRefusal, OfferedItem, PickPurpose, PointerAction, PreviewSubject,
+    SystemTask, TerrainPlate, ToolOver, WindowEvent, WindowRegion, WindowView, MENU_OPEN_REVISION,
     WINDOW_SCREENSAVER_REPLY_MAX,
 };
 use tairix_abi::{AppIdentity as AttestedApp, BundleId, Errno, ProcId};
@@ -48,6 +48,7 @@ use crate::documents::{self, before, DocumentsAsk, DocumentsFolders};
 use crate::launch::{
     open_entry, resolve_launch, DocumentAuthority, DocumentRelay, Launch, LaunchHost, LaunchTarget,
 };
+use crate::riscos::{self as registry, LaunchAsk, RiscOsHost};
 use tairix_taskbar::menu::{about_sheet, app_menu};
 use tairix_taskbar::MenuSubject;
 use tairix_window::WindowSizing;
@@ -1811,6 +1812,10 @@ pub struct ShellWindowHost<'a> {
     /// ([`NoDocuments`](crate::documents::NoDocuments) for a bridge that only
     /// tears windows down).
     pub documents: &'a mut dyn DocumentsFolders,
+    /// The RISC OS application registry, and where a RISC OS launch goes to
+    /// be carried out off the loop ([`NoRiscOs`](crate::riscos::NoRiscOs)
+    /// for a bridge that only tears windows down).
+    pub riscos: &'a mut dyn RiscOsHost,
 }
 
 /// The [`LaunchHost`] a hand-over resolves through: the engine's own routes,
@@ -1950,6 +1955,84 @@ impl ShellWindowHost<'_> {
     ///
     /// Only a user's gesture mints one, it is spent once, and it is void once
     /// the keyboard moves, so it lends no more than the caller's own raise.
+    /// A hand-over to `handler`, the bundle at `bundle` whose entry binary is
+    /// `run_path`: what `target` names, with the registry's resources and a
+    /// document's claimant, accepted for the file worker to open what it
+    /// names and the session to start the bundle where none runs.
+    ///
+    /// The caller's delegation is redeemed here, so it is the session's to
+    /// hand on whatever follows; a launch the registry cannot serve is
+    /// refused with that descriptor let go.
+    fn riscos_hand_over(
+        &mut self,
+        desk: &mut dyn HandOverDesk,
+        caller: ProcId,
+        (run_path, bundle): (&str, &str),
+        handler: &registry::Handler,
+        target: &HandOverTarget,
+    ) -> Result<HandOverOutcome, Errno> {
+        let (handed, claimant) = match target {
+            HandOverTarget::Application(folder) => (folder, None),
+            HandOverTarget::Document(document) => (document, None),
+            HandOverTarget::RegisteredDocument {
+                document,
+                application,
+            } => (document, Some(*application)),
+            HandOverTarget::Bare | HandOverTarget::Pane(_) => return Err(Errno::OutOfRange),
+        };
+        let fd = self.relay.redeem(handed.grant.get(), caller)?;
+        let home = self.riscos.home().map(String::from);
+        let documents = handler.documents_in(home.as_deref());
+        let (target, launched) = if matches!(target, HandOverTarget::Application(_)) {
+            let path = self.relay.path_of(fd).ok();
+            let entry = path.as_deref().and_then(|path| {
+                let own = registry::own_storage(path, home.as_deref());
+                self.riscos.registry().launched(path, own).ok()
+            });
+            let target = registry::RunTarget::Application {
+                fd,
+                name: handed.name,
+                writable: handed.writable,
+                key: entry.as_ref().map(|entry| entry.key),
+                choices: entry.map(|entry| entry.choices).unwrap_or_default(),
+            };
+            (target, path)
+        } else {
+            let target = registry::RunTarget::Document {
+                fd,
+                name: handed.name,
+                writable: handed.writable,
+            };
+            (target, None)
+        };
+        let boots =
+            match self
+                .riscos
+                .registry()
+                .boots(documents.as_deref(), launched.as_deref(), claimant)
+            {
+                Ok(boots) => boots,
+                Err(err) => {
+                    self.relay.close(fd);
+                    return Err(err);
+                }
+            };
+        let activation = self.hand_over_activation(desk, caller);
+        let running = self.apps.resident(bundle);
+        self.riscos.launch(LaunchAsk {
+            run_path: String::from(run_path),
+            running,
+            activation,
+            boots,
+            target,
+        });
+        Ok(if running.is_some() {
+            HandOverOutcome::Reached
+        } else {
+            HandOverOutcome::Started
+        })
+    }
+
     fn hand_over_activation(&self, desk: &mut dyn HandOverDesk, caller: ProcId) -> Activation {
         if self.seat_held || self.shell.drag_active() {
             return Activation::Withheld;
@@ -3211,12 +3294,35 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         // route, which is the same reason a bare launch cannot ask it for its
         // default action.
         let bundle = tairix_appstore::bundle_of_entry(run_path).unwrap_or(run_path);
+        match (self.riscos.handler(bundle), target) {
+            (
+                Some(handler),
+                HandOverTarget::Application(_)
+                | HandOverTarget::Document(_)
+                | HandOverTarget::RegisteredDocument { .. },
+            ) => return self.riscos_hand_over(desk, caller, (run_path, bundle), &handler, target),
+            // Only the bundle claiming RISC OS applications runs one.
+            (
+                None,
+                HandOverTarget::Application(HandOverDocument { grant, .. })
+                | HandOverTarget::RegisteredDocument {
+                    document: HandOverDocument { grant, .. },
+                    ..
+                },
+            ) => {
+                self.relay.decline(grant.get(), caller);
+                return Err(Errno::NotSupported);
+            }
+            _ => {}
+        }
         let running = self.apps.resident(bundle);
         let one_instance = self.apps.runs_one_instance(bundle);
         // The grant is redeemed only as the caller's own, so a caller naming
         // a delegation somebody else minted to the session gets nothing.
         let launch = match target {
-            HandOverTarget::Bare => None,
+            HandOverTarget::Bare
+            | HandOverTarget::Application(_)
+            | HandOverTarget::RegisteredDocument { .. } => None,
             HandOverTarget::Document(doc) => Some(LaunchTarget::Document {
                 name: &doc.name,
                 authority: DocumentAuthority::Delegated {
@@ -3268,6 +3374,57 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
                 Ok(HandOverOutcome::NotRunning)
             }
         }
+    }
+
+    fn riscos_applications(
+        &mut self,
+        app: Option<&AttestedApp>,
+        filetype: u16,
+        out: &mut [tairix_abi::window_ipc::RegisteredApplication;
+                 tairix_abi::window_ipc::RISCOS_APPLICATIONS_MAX],
+    ) -> Result<usize, Errno> {
+        if !app.is_some_and(|app| self.riscos.is_file_surface(app)) {
+            return Err(Errno::PermissionDenied);
+        }
+        Ok(self.riscos.registry().claimants(filetype, out))
+    }
+
+    fn riscos_application_seen(
+        &mut self,
+        caller: ProcId,
+        app: Option<&AttestedApp>,
+        location: u64,
+    ) -> Result<(core::num::NonZeroU32, tairix_abi::window_ipc::RiscOsChoices), Errno> {
+        // Read before anything is decided, which consumes it whatever follows.
+        let located = self.relay.locate(location, caller);
+        if !app.is_some_and(|app| self.riscos.is_file_surface(app)) {
+            return Err(Errno::PermissionDenied);
+        }
+        let path = located?;
+        let leaf = path.rsplit('/').next().unwrap_or_default();
+        if !tairix_abi::fs::is_riscos_application_name(leaf) {
+            return Err(Errno::OutOfRange);
+        }
+        let own = registry::own_storage(&path, self.riscos.home());
+        let entry = self.riscos.registry().seen(&path, own)?;
+        Ok((entry.key, entry.choices))
+    }
+
+    fn remember_riscos_choices(
+        &mut self,
+        app: Option<&AttestedApp>,
+        application: core::num::NonZeroU32,
+        choices: tairix_abi::window_ipc::RiscOsChoices,
+    ) -> Result<tairix_abi::window_ipc::RiscOsChoices, Errno> {
+        let permitted = app
+            .is_some_and(|app| self.riscos.is_file_surface(app) || self.riscos.is_handler_app(app));
+        if !permitted {
+            return Err(Errno::PermissionDenied);
+        }
+        let registry = self.riscos.registry();
+        registry.choose(application, choices)?;
+        let path = registry.path_of(application).ok_or(Errno::NotFound)?;
+        Ok(registry.choices_of(path))
     }
 
     fn place_dropped(
@@ -3887,18 +4044,25 @@ mod tests {
         /// Every location read, and the path one tells.
         located: alloc::vec::Vec<(u64, ProcId)>,
         location: Option<&'static str>,
+        /// Every descriptor of the session's own whose path was asked.
+        pathed: alloc::vec::Vec<u32>,
+        /// The descriptor a redeem answers, and every one closed.
+        redeems: Option<u32>,
+        closed: alloc::vec::Vec<u32>,
     }
 
     impl DocumentRelay for WiredRelay {
         fn redeem(&mut self, _: u64, _: ProcId) -> Result<u32, Errno> {
-            Err(Errno::NotSupported)
+            self.redeems.ok_or(Errno::NotSupported)
         }
 
         fn mint(&mut self, _: u32, _: bool, _: ProcId) -> Result<u64, Errno> {
             Err(Errno::NotSupported)
         }
 
-        fn close(&mut self, _: u32) {}
+        fn close(&mut self, fd: u32) {
+            self.closed.push(fd);
+        }
 
         fn relay(
             &mut self,
@@ -3916,6 +4080,13 @@ mod tests {
 
         fn locate(&mut self, location: u64, from: ProcId) -> Result<String, Errno> {
             self.located.push((location, from));
+            self.location
+                .map(String::from)
+                .ok_or(Errno::PermissionDenied)
+        }
+
+        fn path_of(&mut self, fd: u32) -> Result<String, Errno> {
+            self.pathed.push(fd);
             self.location
                 .map(String::from)
                 .ok_or(Errno::PermissionDenied)
@@ -3991,6 +4162,7 @@ mod tests {
             clipboard: &mut bench.clipboard,
             authorise: prompt.map(|(prompt, elevator)| AuthoriseDesk { prompt, elevator }),
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         host.authorise_requested(caller, AuthoriseFor::Window(12), task)
     }
@@ -4043,6 +4215,7 @@ mod tests {
                 clipboard: &mut bench.clipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             let mut out = [0u8; WINDOW_SCREENSAVER_REPLY_MAX];
             let len = host.screensaver_entry(caller, index, &mut out);
@@ -4277,6 +4450,7 @@ mod tests {
                     elevator: &mut elevator,
                 }),
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             for request in [
                 WindowRequest::SetAppBar(crate::tests::app_bar(AppBarClick::Open)),
@@ -4322,6 +4496,44 @@ mod tests {
         gallery: RecordingGallery,
         clipboard: crate::clipboard::NoClipboard,
         documents: crate::documents::NoDocuments,
+        riscos: RecordingRiscOs,
+    }
+
+    /// A registry host that claims RISC OS applications for
+    /// [`HAND_OVER_BUNDLE`] where a test says so, recording every launch.
+    #[derive(Default)]
+    struct RecordingRiscOs {
+        handler: Option<crate::riscos::Handler>,
+        file_surface: bool,
+        handler_app: bool,
+        registry: crate::riscos::Registry,
+        launches: alloc::vec::Vec<LaunchAsk>,
+    }
+
+    impl RiscOsHost for RecordingRiscOs {
+        fn handler(&self, bundle: &str) -> Option<crate::riscos::Handler> {
+            self.handler.clone().filter(|_| bundle == HAND_OVER_BUNDLE)
+        }
+
+        fn is_file_surface(&self, _app: &AttestedApp) -> bool {
+            self.file_surface
+        }
+
+        fn is_handler_app(&self, _app: &AttestedApp) -> bool {
+            self.handler_app
+        }
+
+        fn home(&self) -> Option<&str> {
+            Some("/Users/ada")
+        }
+
+        fn registry(&mut self) -> &mut crate::riscos::Registry {
+            &mut self.registry
+        }
+
+        fn launch(&mut self, ask: LaunchAsk) {
+            self.launches.push(ask);
+        }
     }
 
     impl HandOverBench {
@@ -4346,6 +4558,7 @@ mod tests {
                 gallery: RecordingGallery::default(),
                 clipboard: crate::clipboard::NoClipboard,
                 documents: crate::documents::NoDocuments,
+                riscos: RecordingRiscOs::default(),
             }
         }
 
@@ -4380,6 +4593,7 @@ mod tests {
                 clipboard: &mut self.clipboard,
                 authorise: None,
                 documents: &mut self.documents,
+                riscos: &mut self.riscos,
             };
             (host, &mut self.desk)
         }
@@ -4642,6 +4856,232 @@ mod tests {
         );
     }
 
+    /// A RISC OS application folder.
+    fn edit_folder() -> HandOverTarget {
+        HandOverTarget::Application(HandOverDocument {
+            name: DocumentName::new("!Edit").expect("a valid name"),
+            grant: core::num::NonZeroU64::new(31).expect("a handle"),
+            writable: true,
+        })
+    }
+
+    /// The bench claiming RISC OS applications for its bundle, whose
+    /// documents folder is `RISC OS`, its relay redeeming descriptor 12 and
+    /// telling `path` for it.
+    fn riscos_bench(path: &'static str) -> HandOverBench {
+        let mut bench = HandOverBench::new();
+        bench.riscos.handler = Some(crate::riscos::Handler {
+            documents: Some(String::from("RISC OS")),
+        });
+        bench.relay.redeems = Some(12);
+        bench.relay.location = Some(path);
+        let registry = &mut bench.riscos.registry;
+        assert!(registry.memory.next_load(0));
+        registry
+            .memory
+            .loaded(0, Some(crate::riscos::KeptApplications::default()));
+        bench
+    }
+
+    /// A folder handed to the bundle claiming RISC OS applications is
+    /// redeemed into the session's own descriptor, registered where it is,
+    /// and accepted with the user's resources outside the bundle's documents
+    /// folder to boot first; with none running the session starts one.
+    #[test]
+    fn a_risc_os_application_is_accepted_with_the_resources_kept_outside_the_documents_folder() {
+        let mut bench = riscos_bench("/Storage/Pen/!Edit");
+        for (path, resource) in [
+            ("/Users/ada/Home/Apps/!Fonts", true),
+            (
+                "/Users/ada/Home/Documents/RISC OS/!Boot/Resources/!System",
+                true,
+            ),
+            ("/Users/ada/Home/Apps/!Draw", false),
+        ] {
+            let registry = &mut bench.riscos.registry;
+            let key = registry.seen(path, true).expect("seen").key;
+            registry.read(
+                key,
+                crate::riscos::BootFound::Claims(tairix_icon::riscos::BootClaims {
+                    filetypes: Vec::new(),
+                    resource,
+                }),
+            );
+        }
+        assert_eq!(bench.ask(&edit_folder()), Ok(HandOverOutcome::Started));
+        assert!(
+            bench.relay.declined.is_empty(),
+            "the grant is the session's"
+        );
+        assert_eq!(bench.relay.pathed, [12], "its place told by its descriptor");
+        let [ask] = bench.riscos.launches.as_slice() else {
+            panic!("one launch: {:?}", bench.riscos.launches);
+        };
+        assert_eq!(ask.running, None);
+        assert_eq!(
+            ask.boots
+                .iter()
+                .map(|boot| (boot.path.as_str(), boot.writable))
+                .collect::<Vec<_>>(),
+            [("/Users/ada/Home/Apps/!Fonts", false)],
+            "resources inside the documents folder are the session's own disc's"
+        );
+        let crate::riscos::RunTarget::Application { fd, key, .. } = &ask.target else {
+            panic!("an application: {:?}", ask.target);
+        };
+        assert_eq!(*fd, 12);
+        assert_eq!(ask.target.fd(), Some(12));
+        assert_eq!(
+            *key,
+            bench.riscos.registry.key_of("/Storage/Pen/!Edit"),
+            "launched, it is registered wherever it is"
+        );
+
+        let mut running = riscos_bench("/Users/ada/Home/Apps/!Edit");
+        running
+            .bar
+            .residents
+            .push((String::from(HAND_OVER_BUNDLE), resident()));
+        assert_eq!(running.ask(&edit_folder()), Ok(HandOverOutcome::Reached));
+        assert_eq!(running.riscos.launches[0].running, Some(resident()));
+    }
+
+    /// A document handed with a registered application names it by key; one
+    /// the registry does not hold is refused, the redeemed document let go.
+    #[test]
+    fn a_registered_document_names_its_claimant_and_an_unknown_one_is_refused() {
+        let mut bench = riscos_bench("/Users/ada/Home/Letter,fff");
+        let key = bench
+            .riscos
+            .registry
+            .seen("/Users/ada/Home/Apps/!Edit", true)
+            .expect("seen")
+            .key;
+        let document = HandOverDocument {
+            name: DocumentName::new("Letter,fff").expect("a name"),
+            grant: core::num::NonZeroU64::new(31).expect("a handle"),
+            writable: false,
+        };
+        let registered = |application| HandOverTarget::RegisteredDocument {
+            document,
+            application,
+        };
+        assert_eq!(bench.ask(&registered(key)), Ok(HandOverOutcome::Started));
+        let boots = &bench.riscos.launches[0].boots;
+        assert_eq!(boots.len(), 1);
+        assert_eq!(boots[0].path, "/Users/ada/Home/Apps/!Edit");
+        assert!(boots[0].writable, "a claimant runs with the document");
+        assert!(
+            bench.relay.pathed.is_empty(),
+            "a document's place is not asked: it registers nothing"
+        );
+
+        let unknown = core::num::NonZeroU32::new(99).expect("a key");
+        assert_eq!(bench.ask(&registered(unknown)), Err(Errno::NotFound));
+        assert_eq!(bench.relay.closed, [12], "the redeemed document let go");
+        assert_eq!(bench.riscos.launches.len(), 1);
+    }
+
+    /// Only the bundle claiming RISC OS applications runs one: a folder handed
+    /// to any other is refused and its grant consumed.
+    #[test]
+    fn a_risc_os_application_handed_to_another_bundle_is_refused() {
+        let mut bench = HandOverBench::with_resident();
+        assert_eq!(bench.ask(&edit_folder()), Err(Errno::NotSupported));
+        assert_eq!(bench.relay.declined, [(31, caller())]);
+        assert!(bench.desk.handed.is_empty());
+    }
+
+    /// The registry answers a file surface alone: a sighting registers an
+    /// application on the user's own storage by the place its location tells,
+    /// and choices are kept for the file surface and the handler.
+    #[test]
+    fn the_registry_answers_a_file_surface_and_keeps_choices_for_it_and_the_handler() {
+        let files = AttestedApp::new(
+            "os.tairix.files",
+            tairix_abi::PublisherId::from_raw([7; 32]),
+        )
+        .expect("an identity");
+        let mut bench = riscos_bench("/Users/ada/Home/Apps/!Edit");
+        let mut found = [tairix_abi::window_ipc::RegisteredApplication::BLANK;
+            tairix_abi::window_ipc::RISCOS_APPLICATIONS_MAX];
+        let mut host = bench.host();
+        assert_eq!(
+            host.riscos_application_seen(caller(), Some(&files), 5),
+            Err(Errno::PermissionDenied),
+            "not a file surface"
+        );
+        assert_eq!(
+            host.riscos_applications(Some(&files), 0xFFF, &mut found),
+            Err(Errno::PermissionDenied)
+        );
+        assert_eq!(
+            bench.relay.located,
+            [(5, caller())],
+            "the location is consumed"
+        );
+
+        bench.riscos.file_surface = true;
+        let mut host = bench.host();
+        let (key, choices) = host
+            .riscos_application_seen(caller(), Some(&files), 6)
+            .expect("registered");
+        assert_eq!(choices, tairix_abi::window_ipc::RiscOsChoices::default());
+        assert_eq!(
+            host.riscos_applications(Some(&files), 0xFFF, &mut found),
+            Ok(0)
+        );
+        let machine = tairix_abi::window_ipc::RiscOsChoices {
+            profile: tairix_abi::window_ipc::RiscOsProfile::Declared,
+            machine: Some(tairix_abi::window_ipc::RiscOsMachine::Archimedes),
+        };
+        assert_eq!(
+            host.remember_riscos_choices(Some(&files), key, machine),
+            Ok(machine)
+        );
+        assert_eq!(
+            bench
+                .riscos
+                .registry
+                .choices_of("/Users/ada/Home/Apps/!Edit"),
+            machine
+        );
+
+        bench.riscos.file_surface = false;
+        assert_eq!(
+            bench
+                .host()
+                .remember_riscos_choices(Some(&files), key, machine),
+            Err(Errno::PermissionDenied)
+        );
+        bench.riscos.handler_app = true;
+        assert_eq!(
+            bench
+                .host()
+                .remember_riscos_choices(Some(&files), key, machine),
+            Ok(machine),
+            "the handler keeps what the user chose in it"
+        );
+
+        let mut elsewhere = riscos_bench("/Storage/Pen/!Zarch");
+        elsewhere.riscos.file_surface = true;
+        assert_eq!(
+            elsewhere
+                .host()
+                .riscos_application_seen(caller(), Some(&files), 7),
+            Err(Errno::NotFound),
+            "one elsewhere is registered only once launched"
+        );
+        let mut file = riscos_bench("/Users/ada/Home/notes");
+        file.riscos.file_surface = true;
+        assert_eq!(
+            file.host()
+                .riscos_application_seen(caller(), Some(&files), 8),
+            Err(Errno::OutOfRange),
+            "a folder not named as an application is not one"
+        );
+    }
+
     /// A bare hand-over asks the instance for its icon-bar default and relays
     /// nothing at all; with the default refused and no window to raise, the
     /// caller launches.
@@ -4727,6 +5167,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_opened(
                 window_owner(1),
@@ -4791,6 +5232,7 @@ mod tests {
                     clipboard: &mut crate::clipboard::NoClipboard,
                     authorise: None,
                     documents: &mut crate::documents::NoDocuments,
+                    riscos: &mut crate::riscos::NoRiscOs::default(),
                 };
                 host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
                     .expect("opens");
@@ -4863,6 +5305,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_opened(window_owner(1), 7, &m, "view", WindowSizing::default())
                 .expect("opens");
@@ -4900,6 +5343,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_presented(7, &m, &[0u8; 64 * 48 * 4], &whole(&m))
                 .expect("presents");
@@ -5032,6 +5476,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             let mut ranges = alloc::collections::BTreeMap::new();
             for (process, shm_handle) in [(1, 7), (1, 8), (2, 9)] {
@@ -5117,6 +5562,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             let connected = served(
                 &mut server,
@@ -5234,6 +5680,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             served(&mut self.server, &mut host, &mut Caller(None), request)
         }
@@ -5686,6 +6133,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             open_one_full(&mut host, 7, 64, 48, WindowSizing::default())
         };
@@ -5710,6 +6158,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_presented(7, &m, &[0x40u8; 64 * 48 * 4], &whole(&m))
                 .expect("presents");
@@ -5726,53 +6175,23 @@ mod tests {
     fn a_window_is_reported_shown_once_its_first_frame_has_been_taken() {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
-        let mut picker = RecordingSlot::default();
         let m = mode(4, 4, DisplayFormat::Rgba8888);
-        {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-            };
+        let present = |shell: &mut _, compositor: &mut _, windows: &mut _, why: &str| {
+            hosted(shell, compositor, windows, |host| {
+                host.window_presented(1, &m, &[0u8; 4 * 4 * 4], &whole(&m))
+                    .expect(why);
+            });
+        };
+        hosted(&mut shell, &mut compositor, &mut windows, |host| {
             host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
                 .expect("opens");
-        }
+        });
         // Opened but never presented: the window is off screen, so there is
         // nothing of the application's to announce, and the settle check that
         // takes locks and walks the compositor is not asked.
         assert_eq!(shown(&mut windows), Vec::<u64>::new());
         assert!(!settle_asked(&mut windows));
-        {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-            };
-            host.window_presented(1, &m, &[0u8; 4 * 4 * 4], &whole(&m))
-                .expect("presents");
-        }
+        present(&mut shell, &mut compositor, &mut windows, "presents");
         // A frame the desktop drew provisionally holds the announcement for
         // the first one it drew settled.
         assert!(settle_asked(&mut windows), "an announcement is pending");
@@ -5783,26 +6202,7 @@ mod tests {
         // say nothing more about a window already seen.
         assert_eq!(shown(&mut windows), Vec::<u64>::new());
         assert!(!settle_asked(&mut windows), "nothing is pending");
-        {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-            };
-            host.window_presented(1, &m, &[0u8; 4 * 4 * 4], &whole(&m))
-                .expect("presents again");
-        }
+        present(&mut shell, &mut compositor, &mut windows, "presents again");
         assert_eq!(shown(&mut windows), Vec::<u64>::new());
 
         // A release is the one thing that makes it news again: the window
@@ -5811,26 +6211,12 @@ mod tests {
         // from the frame that brings them back.
         windows.content_released(1);
         assert_eq!(shown(&mut windows), Vec::<u64>::new(), "not yet re-painted");
-        {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-            };
-            host.window_presented(1, &m, &[0u8; 4 * 4 * 4], &whole(&m))
-                .expect("re-attached and presents");
-        }
+        present(
+            &mut shell,
+            &mut compositor,
+            &mut windows,
+            "re-attached and presents",
+        );
         assert_eq!(shown(&mut windows), alloc::vec![1]);
         assert_eq!(shown(&mut windows), Vec::<u64>::new(), "one-shot again");
         // A window the session never knew is not invented by a release.
@@ -5864,6 +6250,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_opened(owner, 1, &m, "one", WindowSizing::default())
                 .expect("opens");
@@ -5890,6 +6277,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_presented(2, &m, &[0u8; 4 * 4 * 4], &whole(&m))
                 .expect("presents");
@@ -5923,6 +6311,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             act(&mut host);
         };
@@ -5978,6 +6367,7 @@ mod tests {
                 clipboard: &mut self.clipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.reveal_requested(&mut self.desk, caller(), window, 41)
         }
@@ -6124,6 +6514,7 @@ mod tests {
             clipboard: &mut bench.clipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         let picture = |subject| PreviewSize {
             subject,
@@ -6294,6 +6685,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
                 .expect("opens");
@@ -6386,6 +6778,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         act(&mut host)
     }
@@ -6707,6 +7100,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         let m = mode(4, 4, DisplayFormat::Rgba8888);
         host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
@@ -6774,6 +7168,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_opened(window_owner(1), 1, &m, "w", RESIZABLE)
                 .expect("opens");
@@ -6813,6 +7208,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         let mut next = frame;
         next[0..4].copy_from_slice(&[0xFF, 0x00, 0x00, 0xFF]);
@@ -6862,6 +7258,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
                 .expect("opens");
@@ -6887,6 +7284,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_presented(1, &m, &frame, &full)
                 .expect("the repeat present is accepted");
@@ -6924,6 +7322,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
                 .expect("opens");
@@ -6952,6 +7351,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_presented(1, &m, &frame, &full)
                 .expect("the second present lands");
@@ -6993,6 +7393,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
                 .expect("opens");
@@ -7038,6 +7439,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         let m = mode(8, 8, DisplayFormat::Rgba8888);
         host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
@@ -7073,6 +7475,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         let m = mode(8, 8, DisplayFormat::Rgba8888);
         for id in [1, 2] {
@@ -7115,6 +7518,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         if host.windows.wm_id(1).is_none() {
             let owner = mode(400, 300, DisplayFormat::Rgba8888);
@@ -7321,6 +7725,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         let m = mode(8, 8, DisplayFormat::Rgba8888);
         for (owner, id, title) in [(1, 1, "paint"), (2, 2, "files")] {
@@ -7405,6 +7810,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         let m = mode(8, 8, DisplayFormat::Rgba8888);
         for (owner, id, title) in [(1, 1, "paint"), (2, 2, "files")] {
@@ -7461,6 +7867,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_opened(window_owner(owner), id, &m, "w", WindowSizing::default())
                 .expect("opens");
@@ -7503,6 +7910,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         let m = mode(8, 8, DisplayFormat::Rgba8888);
         host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
@@ -7542,6 +7950,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         let m = mode(8, 8, DisplayFormat::Rgba8888);
         host.window_opened(window_owner(1), 1, &m, "paint", WindowSizing::default())
@@ -7875,6 +8284,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_opened(
                 window_owner(1),
@@ -7926,6 +8336,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             open_one_sized(&mut host, 3, RESIZABLE)
         };
@@ -7979,6 +8390,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         let wm = open_one_sized(&mut host, 3, RESIZABLE);
 
@@ -8037,6 +8449,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         let wm = open_one_sized(&mut host, 3, WindowSizing::Fixed);
         let before = host.compositor.window(wm).expect("live").bounds();
@@ -8077,6 +8490,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             open_one_full(&mut host, 7, 480, 320, WindowSizing::default())
         };
@@ -8299,6 +8713,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             // A client wide and tall enough that even the first cascade slot
             // overhangs the 640x480 work area.
@@ -8450,6 +8865,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             (
                 open_one_full(&mut host, 7, 200, 120, RESIZABLE),
@@ -8491,6 +8907,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             (
                 open_one_sized(
@@ -8556,6 +8973,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         let wm = open_one_sized(&mut host, 3, RESIZABLE);
         assert_eq!(
@@ -8622,6 +9040,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             let wm = open_one(&mut host, 7);
             // A compositor window the session does not track (e.g. the taskbar
@@ -8678,6 +9097,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             open_one(&mut host, 7)
         };
@@ -8746,6 +9166,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         let first = open_one(&mut host, 7);
         let second = open_one(&mut host, 8);
@@ -8806,6 +9227,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             open_one(&mut host, 7)
         };
@@ -8850,6 +9272,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         open_one(&mut host, 7);
         let minimised = open_one(&mut host, 8);
@@ -8918,6 +9341,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             let back = open_one(&mut host, 7);
             let front = open_one(&mut host, 9);
@@ -8967,6 +9391,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             open_one(&mut host, 7)
         };
@@ -9050,6 +9475,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             open_one(&mut host, 7)
         };
@@ -9164,6 +9590,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         let wm = open_one(&mut host, 7);
         // A resize moves the client geometry the compositor draws and lays
@@ -9203,6 +9630,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         let wm = open_one(&mut host, 7);
         let held = host.compositor.window(wm).expect("live").client_size();
@@ -9268,6 +9696,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             open_one_full(&mut host, 7, 200, 120, RESIZABLE)
         };
@@ -9310,6 +9739,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_resized(7, &mode(220, 135, DisplayFormat::Rgba8888), None)
                 .expect("accepted");
@@ -9344,6 +9774,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_resized(7, &mode(240, 150, DisplayFormat::Rgba8888), None)
                 .expect("resizes");
@@ -9388,6 +9819,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             let wm = open_one_full(&mut host, 7, 200, 120, RESIZABLE);
             host.windows.take_owed_events();
@@ -9459,6 +9891,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             open_one_full(&mut host, 7, 200, 120, RESIZABLE)
         };
@@ -9483,6 +9916,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.windows.take_owed_events();
             assert_eq!(host.window_sizing_changed(7, height_ceiling(60)), Ok(()));
@@ -9544,6 +9978,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             let wm = open_one_full(&mut host, 7, 200, 120, RESIZABLE);
             assert_eq!(host.window_sizing_changed(7, height_ceiling(120)), Ok(()));
@@ -9571,6 +10006,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.windows.take_owed_events();
             assert_eq!(host.window_sizing_changed(7, height_ceiling(200)), Ok(()));
@@ -9673,6 +10109,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             let wm = open_one(&mut host, 7);
             host.window_retitled(7, "Files - Documents")
@@ -9737,6 +10174,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         host.window_opened(window_owner(1), 1, &m, "opened", WindowSizing::default())
             .expect("opens");
@@ -9806,6 +10244,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         let m = mode(8, 8, DisplayFormat::Rgba8888);
         host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
@@ -9847,6 +10286,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         assert_eq!(host.wallpaper_catalog().len(), 1);
         assert_eq!(host.wallpaper_catalog()[0].file, "a.jpg");
@@ -9883,6 +10323,7 @@ mod tests {
             clipboard: &mut crate::clipboard::NoClipboard,
             authorise: None,
             documents: &mut crate::documents::NoDocuments,
+            riscos: &mut crate::riscos::NoRiscOs::default(),
         };
         assert!(host.wallpaper_catalog().is_empty());
         let request = PreviewSize {
@@ -9935,6 +10376,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             (
                 open_one_sized(&mut host, 1, WindowSizing::default()),
@@ -10033,6 +10475,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_opened(window_owner(1), 7, &m, "view", WindowSizing::default())
                 .expect("opens");
@@ -10068,6 +10511,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             host.window_presented(7, &m, &[0u8; 64 * 48 * 4], &whole(&m))
                 .expect("presents");
@@ -10111,6 +10555,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             open_one_sized(&mut host, 1, WindowSizing::default())
         };
@@ -10173,6 +10618,7 @@ mod tests {
                 clipboard: &mut crate::clipboard::NoClipboard,
                 authorise: None,
                 documents: &mut crate::documents::NoDocuments,
+                riscos: &mut crate::riscos::NoRiscOs::default(),
             };
             open_one_sized(&mut host, 1, WindowSizing::default())
         };

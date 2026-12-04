@@ -232,6 +232,14 @@ pub trait DocumentRelay {
     /// Whatever the kernel refused: a handle `from` did not mint, or a file
     /// the document's descriptor reaches as another user.
     fn locate(&mut self, location: u64, from: ProcId) -> Result<String, Errno>;
+
+    /// The absolute path this process's own descriptor `fd` reaches, told by
+    /// a location it mints itself.
+    ///
+    /// # Errors
+    ///
+    /// As [`locate`](Self::locate), and whatever refused the mint.
+    fn path_of(&mut self, fd: u32) -> Result<String, Errno>;
 }
 
 /// `target` as the entry the engine queues for the live instance `app`,
@@ -849,6 +857,10 @@ mod tests {
         fn locate(&mut self, _: u64, _: ProcId) -> Result<String, Errno> {
             Err(Errno::NotSupported)
         }
+
+        fn path_of(&mut self, _: u32) -> Result<String, Errno> {
+            Err(Errno::NotSupported)
+        }
     }
 
     /// A relay whose redeemed grants hold a regular file or not, its mint
@@ -880,6 +892,10 @@ mod tests {
         fn decline(&mut self, _: u64, _: ProcId) {}
 
         fn locate(&mut self, _: u64, _: ProcId) -> Result<String, Errno> {
+            Err(Errno::NotSupported)
+        }
+
+        fn path_of(&mut self, _: u32) -> Result<String, Errno> {
             Err(Errno::NotSupported)
         }
     }

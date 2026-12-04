@@ -3124,17 +3124,79 @@ fn a_worker_naming_a_file_outside_the_application_is_not_believed() {
     );
 }
 
+/// What a `!Boot` claims is read in the worker too.
+#[test]
+fn a_boot_file_is_read_in_the_worker_for_what_it_claims() {
+    let boot = b"Set Alias$@RunType_FFF x\nSet Font$Path <Obey$Dir>.\n";
+    assert_eq!(
+        super::boot_claims(&mut sandbox(), boot),
+        Ok(tairix_icon::riscos::BootClaims {
+            filetypes: vec![0xFFF],
+            resource: true,
+        })
+    );
+    let past = vec![b' '; tairix_icon::riscos::MAX_BOOT_BYTES + 1];
+    assert_eq!(
+        super::boot_claims(&mut sandbox(), &past),
+        Err(IconRasterFailure::Refused(IconRefusal::MalformedRequest)),
+        "refused before it is sent"
+    );
+}
+
+/// A worker's claims are believed only as a scan could make them.
+#[test]
+fn a_worker_claiming_what_no_scan_could_is_not_believed() {
+    let answer = |resource: u8, filetypes: &[u16]| {
+        let mut w = Writer::new();
+        w.u8(super::REPLY_BOOT_CLAIMS);
+        w.u8(resource);
+        w.u8(u8::try_from(filetypes.len()).expect("a few"));
+        for &filetype in filetypes {
+            w.u16(filetype);
+        }
+        w.finish()
+    };
+    assert_eq!(
+        super::boot_claims(&mut scripted(answer(0, &[0xFEB, 0xFFF])), b"x"),
+        Ok(tairix_icon::riscos::BootClaims {
+            filetypes: vec![0xFEB, 0xFFF],
+            resource: false,
+        })
+    );
+    let too_many: Vec<u16> =
+        (0..=u16::try_from(tairix_icon::riscos::MAX_CLAIMS).expect("small")).collect();
+    for lie in [
+        answer(2, &[]),
+        answer(0, &[0x1000]),
+        answer(0, &[0xFFF, 0xFFF]),
+        answer(0, &too_many),
+    ] {
+        assert_eq!(
+            super::boot_claims(&mut scripted(lie), b"x"),
+            Err(IconRasterFailure::ReplyMalformed)
+        );
+    }
+    let mut trailing = answer(1, &[0xFFF]);
+    trailing.push(0);
+    assert_eq!(
+        super::boot_claims(&mut scripted(trailing), b"x"),
+        Err(IconRasterFailure::ReplyMalformed)
+    );
+}
+
 #[test]
 fn the_worker_refuses_a_malformed_boot_request() {
     let mut worker = ImageRenderService::default();
     let refused = super::encode_error(IconRefusal::MalformedRequest.to_wire());
-    assert_eq!(worker.handle(&[super::OP_BOOT_SPRITES]), refused);
-    let mut w = Writer::new();
-    w.u8(super::OP_BOOT_SPRITES);
-    w.bytes(b"IconSprites <Obey$Dir>.!Sprites");
-    let mut trailing = w.finish();
-    trailing.push(0);
-    assert_eq!(worker.handle(&trailing), refused);
+    for op in [super::OP_BOOT_SPRITES, super::OP_BOOT_CLAIMS] {
+        assert_eq!(worker.handle(&[op]), refused);
+        let mut w = Writer::new();
+        w.u8(op);
+        w.bytes(b"IconSprites <Obey$Dir>.!Sprites");
+        let mut trailing = w.finish();
+        trailing.push(0);
+        assert_eq!(worker.handle(&trailing), refused);
+    }
 }
 
 /// A provider answering every face, each glyph a full-em square one em wide.
@@ -3291,6 +3353,15 @@ fn boot_sprites_this_side_has_no_memory_for_are_refused_as_that() {
     let boot = b"Set Edit$Dir <Obey$Dir>\nIconSprites <Edit$Dir>.Themes.!Sprites\n";
     swept::<ImageRenderService, _, _>(
         |sandbox| super::boot_sprite_files(sandbox, boot),
+        |failure| icon_refused(*failure),
+    );
+}
+
+#[test]
+fn boot_claims_this_side_has_no_memory_for_are_refused_as_that() {
+    let boot = b"Set Alias$@RunType_FFF x\nSet Alias$@RunType_FEB x\n";
+    swept::<ImageRenderService, _, _>(
+        |sandbox| super::boot_claims(sandbox, boot),
         |failure| icon_refused(*failure),
     );
 }

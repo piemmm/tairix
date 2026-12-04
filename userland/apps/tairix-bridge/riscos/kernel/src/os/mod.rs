@@ -215,6 +215,11 @@ pub struct Config {
     /// the clock, the guest drawing nothing more until it is woken: shows
     /// what it has drawn.
     pub show: Option<Show>,
+    /// The machine the session models in machine mode, whose release its
+    /// software is told it runs.
+    pub machine: Option<crate::machine::Machine>,
+    /// The chips that answer where the layout maps nothing.
+    pub chips: Option<crate::machine::Chips>,
 }
 
 /// What a session does before its host waits in place for input or the
@@ -443,6 +448,8 @@ pub struct World {
     /// The sound device `SoundDMA` attached while it is live.
     pub(crate) sound: Option<&'static crate::audio::SoundDevice>,
     pub(crate) probe: crate::probe::Probe,
+    pub(crate) machine: Option<crate::machine::Machine>,
+    pub(crate) chips: crate::machine::Hooks,
 }
 
 impl World {
@@ -496,6 +503,7 @@ impl Kernel {
     /// state as RISC OS 5's is at reset, with no task yet.
     pub fn new(config: Config) -> Result<Self, BootError> {
         let mut memory = Memory::new(config.layout, config.ceiling)?;
+        let chips = crate::machine::attach(&mut memory, config.chips)?;
         let builtins = crate::module::arranged(config.modules)?;
         let routines = crate::host::install(&mut memory, crate::module::entry_count(&builtins))?;
         let address = |routine: crate::host::Routine| routines + 4 * routine.number();
@@ -586,6 +594,8 @@ impl Kernel {
             show: config.show,
             sound: None,
             probe: crate::probe::Probe::new(),
+            machine: config.machine,
+            chips,
         };
         let mut kernel = Self { memory, world };
         kernel.world.modules.install(installed)?;

@@ -18,6 +18,9 @@ author = "The TAIRiX Project"
 capabilities = ["CAP_CONSOLE_WRITE", "CAP_SHM", "CAP_SANDBOX_SPAWN", "CAP_LOG_EMIT"]
 # A file the user runs may be the program's to write.
 document-access = "read-write"
+# RISC OS applications, the executable and script types RISC OS runs itself,
+# and every RISC OS filetype no native application claims.
+associations = ["application/x-riscos-application", "application/x-riscos-absolute", "application/x-riscos-utility", "application/x-riscos-module", "application/x-riscos-basic", "application/x-riscos-obey", "application/x-riscos-desktop", "application/x-riscos-command", "application/x-riscos-document"]
 # The shared session's own disc.
 documents-folder = "RISC OS"
 library = "Utilities"

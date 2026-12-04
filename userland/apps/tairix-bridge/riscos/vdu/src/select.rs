@@ -284,8 +284,17 @@ const fn frame_rate(monitor: u32) -> u32 {
 }
 
 /// What `spec` comes to on `monitor`, asking the modules where the kernel
-/// knows no answer.
+/// knows no answer. A release that selects no mode beyond its numbered
+/// ones knows only those, and what stands in for one is another of them.
 pub(crate) fn resolve(os: &mut Os<'_>, spec: &Spec, monitor: u32) -> Result<Outcome, Fail> {
+    let release = os.release_answers();
+    let ours = |spec: &Spec| {
+        release.extended_modes
+            || matches!(spec, Spec::Number(n) if n & 0x7F < release.numbered_modes)
+    };
+    if !ours(spec) {
+        return Ok(Outcome::Unknown);
+    }
     match spec {
         Spec::Number(n) => {
             let shadow = n & 0x80 != 0;
@@ -299,10 +308,12 @@ pub(crate) fn resolve(os: &mut Os<'_>, spec: &Spec, monitor: u32) -> Result<Outc
                         shadow,
                     }));
                 }
-                if let Some(translated) = translate(os, mode, monitor)? {
+                if let Some(translated) = translate(os, mode, monitor)?.filter(ours) {
                     return Ok(Outcome::Substitute(translated));
                 }
-                return Ok(substitute(mode, monitor).map_or(Outcome::Unknown, Outcome::Substitute));
+                return Ok(substitute(mode, monitor)
+                    .filter(ours)
+                    .map_or(Outcome::Unknown, Outcome::Substitute));
             }
             extension(os, *n, monitor)
         }
@@ -594,6 +605,7 @@ fn apply(
     vdu.screen.own_bank = bank;
     vdu.screen.set_bank(true, bank);
     vdu.screen.set_bank(false, bank);
+    vdu.screen.bounded();
     vdu.output = crate::output::Output::Screen;
     vdu.context = crate::output::Context::SCREEN;
     os.set_byte_var(tairix_riscos_kernel::byte::var::VDU_BANK, 0);
@@ -909,6 +921,8 @@ pub(crate) fn start_screen(os: &mut Os<'_>) -> Result<(), Fail> {
             selector_copy,
             check_copy,
             lent: false,
+            programmed: 0,
+            laid_out: 0,
         },
         text,
         graphics,

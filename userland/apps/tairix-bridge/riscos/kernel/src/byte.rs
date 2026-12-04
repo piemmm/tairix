@@ -168,8 +168,6 @@ pub(crate) fn reset_table(cmos: &crate::cmos::Cmos) -> [u8; TABLE_BYTES] {
     table
 }
 
-/// The OS identifier `OS_Byte` 129 gives: RISC OS 5's.
-pub(crate) const OS_IDENTIFIER: u32 = 0xAA;
 /// The version number `OS_Byte` 0 with R1 non-zero gives.
 const OS_VERSION: u32 = 6;
 
@@ -257,7 +255,7 @@ impl Os<'_> {
                     regs.r[2] = 0;
                     return Ok(());
                 }
-                let release = crate::release::os_byte_0();
+                let release = self.release_answers().os_byte_0();
                 return Err(self.error_with(VERSION, &[&release]));
             }
             1 => self.write_variable(0xF1, regs),
@@ -722,7 +720,7 @@ impl Os<'_> {
         }
         match r1 {
             0 => {
-                regs.r[1] = OS_IDENTIFIER;
+                regs.r[1] = self.release_answers().identifier;
                 regs.r[2] = 0;
             }
             0x80..=0xFF => {

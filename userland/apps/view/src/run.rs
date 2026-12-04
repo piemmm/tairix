@@ -2215,6 +2215,14 @@ mod program {
                 );
                 return;
             }
+            Target::Application { name, grant, .. } => {
+                drop(tairix_rt::File::from_delegation(grant));
+                app::report(
+                    APP_NAME,
+                    format_args!("{name} was handed over to run, but this viewer runs nothing"),
+                );
+                return;
+            }
             // This viewer is one place: it shows a document, and has no pane a
             // launch could name.
             Target::Pane(pane) => {

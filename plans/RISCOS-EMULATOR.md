@@ -117,8 +117,9 @@ an application's own documents folder, the reference harness);
 | RO30.2 | The Debugger module's commands: memory shown, altered and listed, `*InitStore`, `*Where`, the register dumps, breakpoints and the `Debug*` prompt | done |
 | RO30.3 | The probe: breakpoints and watches, SWI and service breakpoints, the trace, stepping, stops at boundaries and in nested calls, the look, the protocol's debugger commands and events | done |
 | RO30.4 | The debugger window, on `lib/machines`' `Debugger` over the session's `Machine`, which PCEmulator's window shares | done |
-| RO31 | Machine mode, tier 1: the Archimedes running RISC OS 3.1 (its layout and version answers), VIDC1's colour registers and MEMC's video and cursor addresses on the frame clock, the boundary table, the refusal, and the offer to run again in machine mode | planned |
-| RO32 | `!App` activation and the RISC OS application registry: double-click runs an application, directories are handed over as subtrees, declared types appear in Open With, resources are handed over at launch, isolation follows provenance | planned |
+| RO31 | Machine mode, tier 1: the Archimedes running RISC OS 3.1 (its layout and version answers), VIDC1's colour registers and MEMC's video and cursor addresses on the frame clock, the boundary table, the refusal, and the offer to run again in machine mode | done |
+| RO32 | `!App` activation and the RISC OS application registry: double-click runs an application, directories are handed over as subtrees, declared types appear in Open With, resources are handed over at launch, isolation follows provenance, the user's choices of profile and machine mode are kept and honoured | done |
+| RO65 | An Absolute's AIF header held to RISC OS 5's own checks, each recorded first: its workspace and size fields, and what RISC OS 5 does with an image that declares 26-bit in a layout that admits none | planned |
 | RO33 | The window model the Wimp needs: borderless and attached windows, client-initiated move and resize, relative moves and move deltas, restacking among one's own windows, root-viewport scroll bars, furniture selection, the work area | planned |
 | RO34 | Pointer: the middle button reaches window content; applications may set their own cursor images | planned |
 | RO35 | Menus for a hosted environment: children built on demand, a window as a child, scrolling plates, rows that state no function, the popup grab | planned |
@@ -182,10 +183,12 @@ run of items is finished.
      and gets the conventions RISC OS 3 and 4 gave it: the combined PC/PSR,
      flag preservation across SWIs, a slot of at most 28 MiB, and everything
      it is handed below 64 MiB (§3).
-   - Version answers (`OS_Byte` 0 and 129, module versions, the Wimp version)
-     are RISC OS 5's, except in machine mode, where they are the modelled
-     machine's RISC OS (§12). The descriptive strings name the emulator, so the
-     guest is told where it is.
+   - Version answers (`OS_Byte` 0 and 129, `OS_ReadSysInfo` 2's chips, module
+     versions, the Wimp version) are RISC OS 5's. In machine mode `OS_Byte` 0
+     and 129 and the chips are the modelled machine's RISC OS's (§12); its
+     modules keep RISC OS 5.30's versions, since their interface is that
+     release's, and the Wimp's answer is settled with the Wimp (RO39). The
+     descriptive strings name the emulator, so the guest is told where it is.
 3. **Every line is Rust, the guest's operating system included.** No binary,
    ROM image, font, sprite or message file from Acorn, Castle, RISC OS Ltd,
    RISC OS Developments or RISC OS Open is shipped or fetched.
@@ -451,10 +454,15 @@ A profile is chosen for each program a task runs:
   nothing predates the declaration.
 - The user may choose the other profile for an application, as one chooses
   Rosetta for an application. The choice is kept with the application's
-  registry entry (RO32).
+  registry entry (RO32), carried with the launch of the line that runs it,
+  and holds for every program that launch's task runs, whatever each
+  declares; the `!Boot`s a launch runs first keep their own declarations.
 - A program in machine mode runs on the modelled machine's profile (§12).
+- A session that admits no 26-bit code runs every program 32-bit.
 
-A module or callback keeps the profile it was loaded under.
+A module or callback keeps the profile it was loaded under. A task's slot is
+made for its launch's profile and takes the profile of each program that
+starts in it (§3).
 
 ### 2.2 One table
 
@@ -595,10 +603,19 @@ is fuzzed.
     into the window's free space, but only while no 26-bit code is
     resident; a growth refused for that reason is the "no more memory"
     answer, and the session window says why.
-  - **An isolated session whose program declares 32-bit** gets RISC OS 5's
-    own layout: slots to 512 MiB, the RMA at `&20000000`, the system heap
-    at `&30000000`, the host pages at `&FC000000`. It refuses 26-bit code
-    with RISC OS's error (RO16, RO32 choose the session).
+  - **An isolated session whose application the user chose the 32-bit
+    profile for** gets RISC OS 5's own layout: slots to 512 MiB, the RMA at
+    `&20000000`, the system heap at `&30000000`, the host pages at
+    `&FC000000`. It admits no 26-bit code: a 26-bit module is refused with
+    RISC OS's error (RO16), and every program runs 32-bit. A layout is fixed
+    as its session starts, before any program in it has declared anything,
+    so the choice decides it (RO32); a program that declares 32-bit runs
+    32-bit in the shared layout as well.
+  - **A task's slot** is made for its launch's chosen profile, or the
+    layout's own where none was chosen, and is made again for each program
+    that starts in it: the low pages that program's profile sees, counted as
+    26-bit code while it is. A 26-bit program whose slot reaches past a
+    26-bit slot's top is refused, as one too large to run.
 - **The low 32 KiB** holds only the workspace software is known to read on
   the profile's RISC OS. A 26-bit task sees zero page at zero, the same
   frames as zero page at `&FFFF0000`. A 32-bit task sees a read-only
@@ -688,10 +705,12 @@ is fuzzed.
 
 - **Executable containers**, decoded in the worker:
   - **Absolute (`&FF8`).** Loaded at `&8000` and entered there. Its AIF header
-    is read only to classify the image. The address-mode word gives 26 or 32,
-    and an image without a header is 26-bit (§2.1). The workspace and size
-    fields are checked as RISC OS 5 checks them. A compressed or
-    self-relocating image runs its own header code, as on RISC OS.
+    is read only to classify the image (`kernel::aif`): `SWI OS_Exit` at
+    `+&10` marks one, and the address-mode word's low byte gives 26 or 32;
+    an image without a header is 26-bit (§2.1). The workspace and size
+    fields are checked as RISC OS 5 checks them, once recorded (RO65). A
+    compressed or self-relocating image runs its own header code, as on
+    RISC OS.
   - **Utility (`&FFC`).** Run as RISC OS runs a transient utility: loaded into
     the RMA, entered with the documented registers, and freed when it returns.
   - **Module (`&FFA`).** The header's offsets are validated against the file
@@ -1709,17 +1728,33 @@ the host. The boundary is about fidelity, not safety.
   - **Modelled:** VIDC1's palette, border and cursor colour registers, and
     MEMC's video and cursor address generators (`Vinit`, `Vstart`, `Vend`,
     `Cinit`).
-  - **Refused:** IOC, the rest of VIDC1 and MEMC, and writes to the processor
-    vectors.
+  - **Refused:** IOC, the rest of VIDC1 and MEMC, every read of the chips and
+    the ROMs, writes to the processor vectors, and physically mapped RAM no
+    part of RISC OS holds. The modes beyond 28 are refused too, since they
+    would program VIDC1's timing.
   - **Time** is the context's frame clock, at the rate the mode's timings give.
-    A colour change takes effect from the next frame. `Vinit` takes effect at
-    the next vertical sync, because MEMC itself loads it there.
-  - **Raster effects are refused.** The same colour register changed twice in
-    one frame is a raster effect, and tier 1 stops the program.
-  - **The one documented difference:** a single change inside a frame shows
-    from the next frame, where hardware would split the frame it lands in.
-  - **The screen window** shows the picture inside its border, as a monitor
-    shows the mode, and draws the pointer in VIDC's cursor colours.
+    A colour change takes effect from the next frame, and so do `Vstart` and
+    `Vend`. `Vinit` takes effect at the next vertical sync, because MEMC itself
+    loads it there.
+  - **Raster effects are refused.** The same colour register, `Vstart` or
+    `Vend` changed twice in one frame is a raster effect, and tier 1 stops the
+    program.
+  - **Single-tasking.** A session in machine mode runs one program, with no
+    boot, in the kernel's own context, whose screen is the machine's.
+  - **The offer.** Outside machine mode the chips' absence stops a privileged
+    access to their addresses where the layout maps nothing. A 26-bit program
+    handed over is then offered a run in machine mode: the front end keeps a
+    second descriptor on each handed program or application folder (`fd_dup`)
+    until its task ends, and accepting the offer for an application the
+    registry keeps remembers machine mode as its choice (RO32).
+  - **Documented differences:** a single change inside a frame shows from the
+    next frame, where hardware would split the frame it lands in; a frame no
+    part of RISC OS holds shows as zeros; `OS_ReadMemMapInfo` answers 4 KiB
+    pages until MEMC's page table (tier 2); a flashing colour written through
+    VIDC1 stops flashing; the text cursor is drawn where the drivers place it;
+    and outside machine mode a chip address the layout maps is memory.
+  - **The screen window** shows the frame MEMC latched inside its border, as a
+    monitor shows the mode, and draws the pointer in VIDC's cursor colours.
 - **Tier 2 (RO50): the timed machine.**
   - **Cycle time.** Each instruction takes its ARM2 or ARM3 data-sheet cycles
     at the modelled machine's clock. MEMC's N- and S-cycle timing and the
@@ -1945,37 +1980,61 @@ management stays the window manager's; identity stays manifest-attested.
     than run — read only folders and name nothing to launch or open; only
     activating a program or a document does.
 - **RO32 — RISC OS applications on the desktop.**
-  - **Activation.** A `!Name` directory holding `!Run` is a runnable unit.
-    Double-click launches it through the handler that claims RISC OS
-    applications. Shift+double-click, or the context menu, opens it as a
+  - **Activation.** A `!Name` directory holding `!Run` is a runnable unit, on
+    the file manager's listings and the desktop pinboard alike. Double-click
+    launches it through the handler that claims RISC OS applications;
+    Shift+double-click, or the context menu's *Open as Folder*, opens it as a
     folder, as RISC OS's Filer does. The directory is handed over as a subtree
-    — read-write where the user may write it — which a launch hand-off cannot
-    carry today.
-  - **The RISC OS application registry.** Per user, kept by the desktop. For
-    each RISC OS application it holds:
-    - its location and provenance;
-    - the filetypes it claims;
-    - the resources it provides (`System$Path`, `Font$Path` additions);
+    (`HandOverTarget::Application`): the desktop mints the handler a
+    `GRANT_SUBTREE` delegation, read-write where the user may write it.
+  - **The RISC OS application registry** (`desktop-session::riscos`). Per
+    user, kept by the desktop in its private scope, most recently seen first,
+    at most 64 entries: past the bound the least recently seen holding no
+    choice goes first. For each application it holds:
+    - its location and provenance — on the user's own storage, strictly
+      beneath their home, or not;
+    - the filetypes it claims and whether it provides resources, read from its
+      `!Boot` as data through `lib/obey`'s read-only mode in a parser sandbox,
+      never run;
     - the user's choices for it: its processor profile, machine mode, and the
       machine modelled (§2.1, §12).
 
-    It is built by reading `!Boot` as data through `lib/obey`'s read-only mode,
-    never running it. How an application is registered depends on where it
-    lives:
-    - on the user's own storage, it is registered when a file surface first
-      shows it, as RISC OS's Filer "sees" it;
+    Its record keeps the choices, and an application of the user's own,
+    across sessions; another's is kept only while it holds a choice. How an
+    application is registered depends on where it lives:
+    - on the user's own storage, when a file surface first shows it, as RISC
+      OS's Filer "sees" it: the file manager tells the desktop by the folder's
+      location (`RiscOsApplicationSeen`), the pinboard by its own listing;
     - on removable media, an image, an archive or a share, only when the user
       launches it.
-  - **Using the registry.** `applications_for` consults it below every signed
-    claim, so Open With lists RISC OS applications with their sprites.
-    Double-clicking a RISC OS document hands the emulator two things: the
-    claiming application's directory and the document.
-  - **Launches.** A launch selects the shared or an isolated session per
-    decision 9, and hands over the registered resource applications kept on
-    the user's own storage outside the documents folder.
-    - An isolated session gets each resource application read-only, including
-      those in the documents folder's `!Boot.Resources`. It never gets the
-      folder itself.
+  - **Using the registry.** Open With lists the applications the registry
+    knows to claim a document's filetype below every signed claim, each with
+    its sprite (`QueryRiscOsApplications`, answered to the file surface
+    alone). Double-clicking a RISC OS document hands the emulator the most
+    recently seen claimant's directory and the document
+    (`HandOverTarget::RegisteredDocument`).
+  - **The user's choices**, made in advance from the context menu of an
+    application's folder — *Machine Mode*, and *Processor* ▸ *As the Program
+    Declares*, *26-bit* or *32-bit* — or by accepting the offer to run in
+    machine mode (RO31), which remembers it (`RememberRiscOsChoices`, the
+    file surface's and the handler's alone). They travel with each launch.
+  - **Launches.** The desktop opens what a launch boots off its loop and
+    queues it with what it runs as one group of open targets, each folder
+    marked a resource, the document's claimant, or the application run
+    (`RiscOsRole`); the handler is started where none runs, and held until
+    it can be handed over.
+    - It boots the registered resource applications on the user's own
+      storage outside the documents folder, read-only, then the claimant.
+      An isolated session gets the documents folder's `!Boot.Resources`
+      applications read-only besides, never the folder itself.
+    - The emulator takes a group whole or not at all, places it by decision
+      9 over the volume of every folder and file whose code it runs, and
+      holds each folder as a disc of the session's own: a folder handed over
+      again is the disc it was. Each `!Boot` added runs once, waited for
+      before the next line, then the application's `!Run` or the document.
+    - An application the user chose machine mode for runs in machine mode,
+      and one chosen 32-bit in an isolated session gets RISC OS 5's own
+      layout (§3); a chosen profile holds for every program its task runs.
   - **The emulator's claims.** Its manifest claims RISC OS applications and the
     executable and script types (Absolute, Utility, Module, BASIC, Obey,
     TaskObey, TaskExec, Command, Desktop). It also claims a generic RISC OS
@@ -2174,18 +2233,20 @@ it (`front::Front`, §15.1).
   without growing anything on this side.
 - **Starting a session (RO28.2).** The first command is `Begin`, once: the
   guest's RAM, the decoded pages each processor keeps, the next slot every
-  launch is given, the real time, the zone, the keyboard, the desktop font
-  and the pressure band. A later band and a later desktop font follow as
-  commands of their own.
+  launch is given, the real time, the zone, the keyboard, the desktop font,
+  the pressure band, and the platform — the shared layout, RISC OS 5's own
+  for a 32-bit choice (§3), or machine mode's machine. A later band and a
+  later desktop font follow as commands of their own.
   - **Memory.** One ceiling bounds the worker: a quarter of usable RAM,
     lowered by the user's address-space limit and the setting. The guest is
     given what the ceiling leaves once the worker's own needs are taken from
     it — its frames' bookkeeping, the decoded pages, its relay buffers and
     the ring — and the worker is spawned held to the ceiling
     (`WorkerMemory::Machine`). The next slot is an eighth of the guest's RAM,
-    no less than 640 KiB and no more than a 26-bit slot holds, since a slot's
-    pages are committed when it is given; RO39's Task Manager makes it the
-    user's to set. The front end's copies of a session's screens are
+    no less than 640 KiB and no more than its layout gives a launch's first
+    program — a 26-bit slot in the shared layout, RISC OS 5's 512 MiB in its
+    own — since a slot's pages are committed when it is given; RO39's Task
+    Manager makes it the user's to set. The front end's copies of a session's screens are
     charged to a quarter of the ceiling; a screen that does not fit is not
     shown, and the session window says so.
   - **The zone** is the one the desktop's clocks read, which the `Desktop`
@@ -2248,13 +2309,17 @@ it (`front::Front`, §15.1).
     and the free pool, as the worker tells them when they change; quitting,
     pausing and resuming a context; launching; the settings; and why the
     documents folder was refused or the boot failed.
-  - **Launches** arrive from the picker, from drops on the session window and
-    from the documents the desktop opens with the application, each delivered
-    on `Transfer` and run with `*Run`; RO32 adds its hand-offs and RO48 the
-    terminal. A file on the documents folder's own volume runs in the shared
-    session; one anywhere else, or of no known provenance, runs in an
-    isolated session of its own, unless the user runs it in the shared session
-    from the window's own command, which always-isolate withdraws.
+  - **Launches** arrive from the picker, from drops on the session window, from
+    the documents the desktop opens with the application, each delivered on
+    `Transfer` and run with `*Run`, and as RO32's hand-offs: application
+    folders, each held as a disc of the session's, with the resources and a
+    document's claimant they boot; RO48 adds the terminal. A launch whose
+    code all lies on the documents folder's own volume runs in the shared
+    session; one with any anywhere else, or of no known provenance, runs in
+    an isolated session of its own, unless the user runs it in the shared
+    session from the window's own command, which always-isolate withdraws.
+    The lines a launch runs wait in order for the boot, and each `!Boot` for
+    the one before it to end.
   - **An ending.** A session that ends is told on its session window and
     stderr and recorded, with why and the command lines of its contexts. The
     shared session lives while its window is open; an isolated one ends with
@@ -2270,8 +2335,8 @@ it (`front::Front`, §15.1).
   - **Manifest.** `AppInfo` requests what the front end uses: `CAP_SANDBOX_SPAWN`,
     `CAP_SHM`, `CAP_LOG_EMIT` and `CAP_CONSOLE_WRITE`. `CAP_NET` arrives with
     RO46.1's sockets and `CAP_JIT_MAP_EXEC` with RO53's installs. It declares
-    `documents-folder = "RISC OS"`, with `document-access = "read-write"`;
-    the hosted-desktop property arrives with RO33 and the claims with RO32.
+    `documents-folder = "RISC OS"`, with `document-access = "read-write"`,
+    and RO32's claims (§14); the hosted-desktop property arrives with RO33.
   - **Contents.** The icon, Help in every required locale, and the docs page
     (`docs/src/desktop/tairix-bridge.md`).
 - **Diagnostics.** Events go into the `RISCOS` range of `lib/log` as each is

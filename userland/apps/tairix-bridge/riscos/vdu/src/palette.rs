@@ -100,6 +100,18 @@ const fn physical(physical: u8) -> Rgb {
     PHYSICAL[physical as usize][0]
 }
 
+/// A colour a video chip holds a register for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Colour {
+    /// A palette register, by number: a logical colour's, or a 256-colour
+    /// mode's group base.
+    Logical(u8),
+    /// The border.
+    Border,
+    /// One of the pointer's colours, 1 to 3.
+    Pointer(u8),
+}
+
 /// The palette.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Palette {
@@ -114,6 +126,39 @@ pub(crate) struct Palette {
     pub(crate) second: bool,
     /// The screen is blanked.
     pub(crate) blanked: bool,
+    /// How often the drivers have set each video chip colour register.
+    set: [u32; COLOUR_REGISTERS],
+}
+
+/// A video chip's colour registers: sixteen palette registers, the border
+/// and the pointer's three, in that order.
+pub const COLOUR_REGISTERS: usize = GROUP_BASES + 4;
+/// The border's register among them.
+const BORDER_REGISTER: usize = GROUP_BASES;
+
+impl Colour {
+    /// Its place among a video chip's colour registers.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Logical(n) => n as usize % GROUP_BASES,
+            Self::Border => BORDER_REGISTER,
+            Self::Pointer(n) => BORDER_REGISTER + n as usize,
+        }
+    }
+
+    /// The register at place `index`, if there is one.
+    #[must_use]
+    pub fn at(index: usize) -> Option<Self> {
+        match index {
+            0..GROUP_BASES => u8::try_from(index).ok().map(Self::Logical),
+            BORDER_REGISTER => Some(Self::Border),
+            _ if index < COLOUR_REGISTERS => u8::try_from(index - BORDER_REGISTER)
+                .ok()
+                .map(Self::Pointer),
+            _ => None,
+        }
+    }
 }
 
 impl Palette {
@@ -126,18 +171,23 @@ impl Palette {
             pointer: [[word(physical(0), false); 2]; 3],
             second: false,
             blanked: false,
+            set: [0; COLOUR_REGISTERS],
         };
         palette.set_default(format);
         palette
     }
 
     /// The palette a change to a mode of `format` leaves: the mode's, the
-    /// pointer's colours kept.
+    /// pointer's colours kept, every other register set again.
     pub(crate) fn changed_to(&self, format: &Format) -> Self {
-        Self {
+        let mut changed = Self {
             pointer: self.pointer,
             ..Self::for_mode(format)
-        }
+        };
+        changed.set = self.set;
+        changed.mark_logical();
+        changed.mark(Colour::Border);
+        changed
     }
 
     /// The mode's default entries; the border and the pointer's colours as
@@ -150,6 +200,49 @@ impl Palette {
             }
         }
         self.second = false;
+        self.mark_logical();
+    }
+
+    /// Every palette register set once more.
+    fn mark_logical(&mut self) {
+        for count in &mut self.set[..GROUP_BASES] {
+            *count = count.wrapping_add(1);
+        }
+    }
+
+    /// How often the drivers have set each colour register, by
+    /// [`Colour::index`].
+    pub(crate) const fn times_set(&self) -> [u32; COLOUR_REGISTERS] {
+        self.set
+    }
+
+    /// `colour`'s register set once more.
+    const fn mark(&mut self, colour: Colour) {
+        let count = &mut self.set[colour.index()];
+        *count = count.wrapping_add(1);
+    }
+
+    /// Each colour register's word as the screen shows it now: a palette
+    /// register's, in the flash state showing, its logical colour's or a
+    /// 256-colour mode's group base; none for a palette register no colour
+    /// of the mode reads.
+    pub(crate) fn register_words(&self, format: &Format) -> [Option<u32>; COLOUR_REGISTERS] {
+        let state = usize::from(self.second);
+        let mut words = [None; COLOUR_REGISTERS];
+        for (index, word) in words.iter_mut().enumerate() {
+            let Some(colour) = Colour::at(index) else {
+                continue;
+            };
+            *word = match colour {
+                Colour::Logical(n) if format.grouped() => Some(self.base[usize::from(n)][state]),
+                Colour::Logical(n) => {
+                    (u32::from(n) <= colours(format)).then(|| self.entries[usize::from(n)][state])
+                }
+                Colour::Border => Some(self.border[state]),
+                Colour::Pointer(n) => Some(self.pointer[usize::from(n) - 1][0]),
+            };
+        }
+        words
     }
 
     /// Entry `logical`'s words of `kind`: a logical colour's, the border's or
@@ -166,13 +259,14 @@ impl Palette {
     /// sixteen together.
     fn write(&mut self, format: &Format, logical: u32, how: u32, words: [u32; 2]) {
         match how {
-            kind::BORDER => self.border = words,
+            kind::BORDER => {
+                self.border = words;
+                self.mark(Colour::Border);
+            }
             kind::POINTER => {
-                if let Some(entry) = logical
-                    .checked_sub(1)
-                    .and_then(|n| self.pointer.get_mut(n as usize))
-                {
-                    *entry = words;
+                if let Some(n) = logical.checked_sub(1).filter(|&n| n < 3) {
+                    self.pointer[n as usize] = words;
+                    self.mark(Colour::Pointer(n.to_le_bytes()[0] + 1));
                 }
             }
             _ if format.grouped() => {
@@ -187,14 +281,34 @@ impl Palette {
                 {
                     *entry = words.map(|w| grouped(w, i));
                 }
+                self.mark(Colour::Logical(logical.to_le_bytes()[0]));
             }
-            _ => self.entries[(logical & colours(format)) as usize] = words,
+            _ => {
+                let index = logical & colours(format);
+                self.entries[index as usize] = words;
+                self.mark(Colour::Logical(index.to_le_bytes()[0]));
+            }
         }
     }
 
     /// The colour of pixel value `pixel` as the display shows it now.
     pub(crate) fn shown(&self, pixel: u32) -> Rgb {
         Rgb::from_riscos_word(self.entries[(pixel & 0xFF) as usize][usize::from(self.second)])
+    }
+
+    /// Sets what a video chip's colour register `colour` shows, `word` in
+    /// both flash states: a palette register no colour of the mode reads
+    /// sets nothing the display shows.
+    pub(crate) fn set_register(&mut self, format: &Format, colour: Colour, word: u32) {
+        let (logical, how) = match colour {
+            Colour::Logical(n) if u32::from(n) <= colours(format) || format.grouped() => {
+                (u32::from(n), kind::NORMAL)
+            }
+            Colour::Logical(_) => return,
+            Colour::Border => (0, kind::BORDER),
+            Colour::Pointer(n) => (u32::from(n), kind::POINTER),
+        };
+        self.write(format, logical, how, [word; 2]);
     }
 
     /// Whether any entry flashes.

@@ -1,9 +1,68 @@
 //! The RISC OS release whose interface the emulator implements
 //! (`plans/RISCOS-EMULATOR.md` decision 2): its version answers are RISC OS
-//! 5's, and its descriptive strings name TAIRiX Bridge, so the guest is told
+//! 5's but in machine mode, where they are the modelled machine's RISC OS's,
+//! and its descriptive strings name TAIRiX Bridge, so the guest is told
 //! where it is.
 
 use tairix_inline::ArrayVec;
+
+/// What a session's software is told of the RISC OS it runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Release {
+    /// `OS_Byte` 129's identifier.
+    pub identifier: u32,
+    /// The release's number.
+    pub number: &'static [u8],
+    /// What `OS_Byte` 0's message brackets after the number.
+    pub made: &'static [u8],
+    /// `OS_ReadSysInfo` 2's first word: the special functions chip and the
+    /// I/O, memory and video controllers, a byte each.
+    pub chips: u32,
+    /// The numbered modes it has, from nought.
+    pub numbered_modes: u32,
+    /// Whether its software may select a mode beyond those: by selector or
+    /// mode string, or a module's extension.
+    pub extended_modes: bool,
+}
+
+impl Release {
+    /// `OS_Byte` 0's message: `RISC OS`, the number, then the bracketed
+    /// part.
+    #[must_use]
+    pub fn os_byte_0(&self) -> ArrayVec<u8, 40> {
+        let mut text = ArrayVec::new();
+        for part in [&b"RISC OS "[..], self.number, b" (", self.made, b")"] {
+            // The parts are fixed, and fit.
+            let _ = text.try_extend_from_slice(part);
+        }
+        text
+    }
+}
+
+/// RISC OS 5.30's: the date it was made, and its controllers each
+/// unspecified, there being none.
+pub const RISC_OS_5: Release = Release {
+    identifier: 0xAA,
+    number: RELEASE,
+    made: b"24 Apr 2024",
+    chips: 0xFFFF_FF00,
+    numbered_modes: tairix_vdu::mode::MODE_COUNT,
+    extended_modes: true,
+};
+
+/// RISC OS 3.10's, as an Archimedes in machine mode answers: its message
+/// names the emulator, its controllers are IOC, `MEMC1a` and `VIDC1a` with no
+/// special functions chip, each numbered nought, and its modes are numbered
+/// nought to 28. Another mode would program VIDC1's timing registers, which
+/// tier 1 does not model.
+pub const RISC_OS_3_10: Release = Release {
+    identifier: 0xA4,
+    number: b"3.10",
+    made: PLATFORM,
+    chips: 0,
+    numbered_modes: 29,
+    extended_modes: false,
+};
 
 /// The release.
 pub const RELEASE: &[u8] = b"5.30";
@@ -37,20 +96,20 @@ pub fn date_text() -> [u8; 11] {
     text
 }
 
-/// `OS_Byte` 0's message: the release and the date it was made.
-#[must_use]
-pub fn os_byte_0() -> ArrayVec<u8, 32> {
-    let mut text = ArrayVec::new();
-    for part in [&b"RISC OS "[..], RELEASE, b" (", &date_text(), b")"] {
-        // The parts are fixed, and fit.
-        let _ = text.try_extend_from_slice(part);
-    }
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_release_names_itself_as_os_byte_0_gives_it() {
+        assert_eq!(RISC_OS_5.made, &date_text(), "the date the ROM was made");
+        assert_eq!(&RISC_OS_5.os_byte_0()[..], b"RISC OS 5.30 (24 Apr 2024)");
+        assert_eq!(
+            &RISC_OS_3_10.os_byte_0()[..],
+            b"RISC OS 3.10 (TAIRiX Bridge)"
+        );
+        assert_eq!(RISC_OS_3_10.identifier, 0xA4, "RISC OS 3.10 and 3.11");
+    }
 
     #[test]
     fn the_dates_are_the_rom_stamp_s() {

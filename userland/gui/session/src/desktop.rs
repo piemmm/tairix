@@ -178,6 +178,13 @@ pub enum DesktopActivation {
         /// The absolute path of the image, or of the shortcut naming it.
         path: String,
     },
+    /// Run the RISC OS application folder at this absolute path with the
+    /// bundle claiming RISC OS applications, or show it where it holds no
+    /// `!Run`.
+    RunRiscOsApplication {
+        /// The absolute path of the folder.
+        path: String,
+    },
 }
 
 /// A document the desktop opens for the application it launches.
@@ -817,6 +824,12 @@ pub struct Desktop<S: DirectorySource> {
     edits: Vec<ArrangementEdit>,
     /// A refusal no gesture was there to state.
     refused: Option<GestureRefusal>,
+    /// The RISC OS application folders the user ran, for the session to run
+    /// with the registry in hand.
+    riscos_runs: Vec<String>,
+    /// The RISC OS application folders a listing showed, for the session's
+    /// registry: the desktop is a file surface too.
+    riscos_seen: Vec<String>,
     /// What a drag now over the desktop would leave there.
     offer: Option<LandingOffer>,
     /// The drops landing here and the saves made here, the oldest first.
@@ -901,6 +914,8 @@ impl<S: DirectorySource> Desktop<S> {
             listed: Listed::default(),
             edits: Vec::new(),
             refused: None,
+            riscos_runs: Vec::new(),
+            riscos_seen: Vec::new(),
             offer: None,
             landings: Vec::new(),
             stand_ins: Vec::new(),
@@ -1078,6 +1093,11 @@ impl<S: DirectorySource> Desktop<S> {
                 eject_refused: self.eject_of(entry).err(),
                 title: self.title_of(entry),
             },
+            Some(entry)
+                if on_icon && (entry.kind().is_bundle() || entry.is_riscos_application()) =>
+            {
+                Over::Application
+            }
             Some(_) if on_icon => Over::Icon,
             _ => Over::Backdrop,
         };
@@ -1088,6 +1108,23 @@ impl<S: DirectorySource> Desktop<S> {
     /// for the session to state as it states the desktop's own.
     pub fn refuse(&mut self, refusal: GestureRefusal) {
         self.refused = Some(refusal);
+    }
+
+    /// Hold the RISC OS application folder at `path`, which the user ran, for
+    /// the session to run.
+    pub fn run_riscos(&mut self, path: String) {
+        self.riscos_runs.push(path);
+    }
+
+    /// Take the RISC OS application folders the user ran since the last.
+    pub fn take_riscos_runs(&mut self) -> Vec<String> {
+        core::mem::take(&mut self.riscos_runs)
+    }
+
+    /// Take the RISC OS application folders the listings showed since the
+    /// last.
+    pub fn take_riscos_seen(&mut self) -> Vec<String> {
+        core::mem::take(&mut self.riscos_seen)
     }
 
     /// Adopt `settings`, reporting the work the edit implies.
@@ -1375,6 +1412,15 @@ impl<S: DirectorySource> Desktop<S> {
         if unchanged {
             self.set_aside(left_out, read);
         } else {
+            let folder = self.folder_path();
+            self.riscos_seen.extend(
+                entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.kind() == EntryKind::Directory && entry.is_riscos_application()
+                    })
+                    .map(|entry| entry.reached_by(&folder)),
+            );
             self.replace(entries, left_out, read);
         }
         self.reconcile();
@@ -3602,6 +3648,16 @@ impl<S: DirectorySource> Desktop<S> {
     ) -> DesktopOutcome {
         match command {
             PinboardCommand::Open => self.activate_selection(apps),
+            PinboardCommand::OpenAsFolder => {
+                match self.selected().and_then(|at| self.entries.get(at)) {
+                    Some(entry) if self.selection.len() == 1 => DesktopOutcome::acting(
+                        DesktopAction::Activate(DesktopActivation::OpenFolder {
+                            path: entry.reached_by(&self.folder_path()),
+                        }),
+                    ),
+                    _ => DesktopOutcome::ignored(),
+                }
+            }
             PinboardCommand::Eject => self.eject_selection(),
             // Its row is a field, whose text commits through
             // `retitle_selection`; chosen bare, it changes nothing.
@@ -3888,6 +3944,15 @@ impl<S: DirectorySource> Desktop<S> {
         };
         match entry.kind() {
             EntryKind::Link(LinkTarget::Volume) => self.open_volume(entry),
+            // RISC OS's Filer runs a `!` folder holding `!Run`; one holding
+            // none is found to be a folder when it is opened.
+            EntryKind::Directory | EntryKind::Link(LinkTarget::Directory)
+                if entry.is_riscos_application() =>
+            {
+                DesktopOutcome::acting(DesktopAction::Activate(
+                    DesktopActivation::RunRiscOsApplication { path: bundle_path },
+                ))
+            }
             EntryKind::Directory | EntryKind::Link(LinkTarget::Directory) => {
                 DesktopOutcome::acting(DesktopAction::Activate(DesktopActivation::OpenFolder {
                     path,

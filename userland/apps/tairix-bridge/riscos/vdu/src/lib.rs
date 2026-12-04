@@ -31,6 +31,7 @@ pub mod corpus;
 pub mod display;
 mod font;
 mod frames;
+pub mod hardware;
 mod hline;
 mod hourglass;
 mod inverse;

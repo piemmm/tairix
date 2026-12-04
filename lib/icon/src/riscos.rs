@@ -7,7 +7,9 @@
 //! which takes only the variables it sets and the files its `IconSprites`
 //! commands load, so a browsed volume costs reads and never code. A command
 //! whose file lies outside the application, or depends on anything the file
-//! does not set, names nothing.
+//! does not set, names nothing. The same reading finds what the application
+//! claims ([`boot_claims`]): the filetypes it runs and whether it is a
+//! resource other applications find.
 
 use alloc::format;
 use alloc::string::String;
@@ -38,8 +40,7 @@ pub const MAX_BOOT_BYTES: usize = 16 * 1024;
 /// each one tried is streamed whole to the sandbox for one sprite of it.
 pub const MAX_APPLICATION_SPRITES_BYTES: u64 = 2 << 20;
 
-/// The file an application's `!Boot` is.
-const BOOT: &str = "!Boot";
+use tairix_abi::fs::RISCOS_BOOT_FILE as BOOT;
 
 /// The sprite file an application keeps its icons in when its `!Boot` names
 /// none.
@@ -153,6 +154,139 @@ pub fn boot_sprite_files(boot: &[u8]) -> Vec<String> {
     };
     let _ = read_only(boot, &[APPLICATION], b"", &mut cx);
     found.files
+}
+
+/// The most filetypes one application is found claiming.
+pub const MAX_CLAIMS: usize = 32;
+
+/// What an application's `!Boot` declares of it, read as data: the filetypes
+/// it runs documents of, each by the `Alias$@RunType_` alias it sets, and
+/// whether it adds a path shared resources are found by.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BootClaims {
+    /// The filetypes claimed, each once, in the order the file claims them.
+    pub filetypes: Vec<u16>,
+    /// It sets `System$Path` or `Font$Path`: a resource application.
+    pub resource: bool,
+}
+
+impl BootClaims {
+    fn claim(&mut self, filetype: u16) {
+        if self.filetypes.len() < MAX_CLAIMS && !self.filetypes.contains(&filetype) {
+            self.filetypes.push(filetype);
+        }
+    }
+}
+
+/// What a run-type alias is called before its filetype.
+const RUN_TYPE: &[u8] = b"Alias$@RunType_";
+
+/// What a filetype's name variable is called before its filetype.
+const TYPE_NAME: &[u8] = b"File$Type_";
+
+/// The paths a resource application adds to.
+const RESOURCE_PATHS: [&[u8]; 2] = [b"System$Path", b"Font$Path"];
+
+/// What `boot`, an application's `!Boot`, claims, read as
+/// [`boot_sprite_files`] reads it. A file past [`MAX_BOOT_BYTES`] or holding a
+/// byte no command line can claims nothing.
+#[must_use]
+pub fn boot_claims(boot: &[u8]) -> BootClaims {
+    let mut claims = BootClaims::default();
+    if boot.len() > MAX_BOOT_BYTES
+        || !is_text(boot)
+        || !fallible::reserve(&mut claims.filetypes, MAX_CLAIMS)
+    {
+        return claims;
+    }
+    let Some(store) = Store::with_room(MAX_VARIABLES, MOST_LINE, MAX_NAME) else {
+        return claims;
+    };
+    let mut budget = Budget::new(MAX_REFERENCES);
+    let mut vars = Claiming {
+        store,
+        claims: &mut claims,
+    };
+    let mut cx = Context {
+        vars: &mut vars,
+        longest: MOST_LINE,
+        observer: &mut Unobserved,
+        budget: &mut budget,
+    };
+    let _ = read_only(boot, &[APPLICATION], b"", &mut cx);
+    claims
+}
+
+/// The filetype a run-type alias called `name` is for.
+fn run_type(name: &[u8]) -> Option<u16> {
+    let digits = name
+        .get(..RUN_TYPE.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(RUN_TYPE))
+        .and(name.get(RUN_TYPE.len()..))?;
+    acorn::Filetype::from_hex(digits).map(acorn::Filetype::get)
+}
+
+/// A reading's variables that note what it claims. A run-type alias and a
+/// filetype's name are noted but never kept, since no later line reads one,
+/// so however many types a file names its other variables keep their room.
+struct Claiming<'a> {
+    store: Store,
+    claims: &'a mut BootClaims,
+}
+
+impl Variables for Claiming<'_> {
+    fn lookup(&mut self, pattern: &[u8]) -> Result<Option<tairix_obey::Value>, tairix_obey::Error> {
+        self.store.lookup(pattern)
+    }
+
+    fn exists(&mut self, pattern: &[u8]) -> Result<bool, tairix_obey::Error> {
+        self.store.exists(pattern)
+    }
+
+    fn cost(&self, pattern: &[u8]) -> usize {
+        self.store.cost(pattern)
+    }
+
+    fn assign(
+        &mut self,
+        pattern: &[u8],
+        value: tairix_obey::Value,
+    ) -> Result<(), tairix_obey::Error> {
+        let name = tairix_obey::name::name(pattern);
+        if let Some(filetype) = run_type(name) {
+            self.claims.claim(filetype);
+            return Ok(());
+        }
+        if name
+            .get(..TYPE_NAME.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(TYPE_NAME))
+        {
+            return Ok(());
+        }
+        if RESOURCE_PATHS
+            .iter()
+            .any(|path| name.eq_ignore_ascii_case(path))
+        {
+            self.claims.resource = true;
+        }
+        self.store.assign(pattern, value)
+    }
+
+    fn delete(&mut self, pattern: &[u8]) -> Result<bool, tairix_obey::Error> {
+        if let Some(filetype) = run_type(tairix_obey::name::name(pattern)) {
+            let held = self.claims.filetypes.len();
+            self.claims.filetypes.retain(|&claimed| claimed != filetype);
+            return Ok(self.claims.filetypes.len() != held);
+        }
+        self.store.delete(pattern)
+    }
+}
+
+/// An observer of nothing: a claims reading loads no sprites.
+struct Unobserved;
+
+impl Observer for Unobserved {
+    fn icon_sprites(&mut self, _: &[u8], _: &mut dyn Variables, _: &mut Budget) {}
 }
 
 /// Whether every byte of `bytes` is one a command line holds.

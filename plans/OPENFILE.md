@@ -16,6 +16,7 @@
 | OF12 | Directory capabilities: a directory granted confined beneath itself (`GRANT_SUBTREE`), the path calls made through it authorised by the descriptor rather than `CAP_FS_ACCESS`, absolute paths, a `..` at the floor and an absolute link refused | done |
 | OF13 | Setting a node's times (`fs_set_times`): `utimensat`'s rules, each format's range and precision declared, a time no format field can hold refused unless the caller asks for the nearest | done |
 | OF14 | A volume's space through a descriptor (`fs_volume_stats`, `fstatvfs`): a directory capability's holder learns its folder's room with no path to name | done |
+| OF15 | `fd_dup`: a second descriptor of the caller's on one of its open file descriptions, ungated, counted against `open-files`, a copied pipe or pty end a live end of its own | done |
 
 ## The model
 

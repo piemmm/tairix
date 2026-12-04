@@ -302,6 +302,14 @@ pub fn is_riscos_application_name(name: &str) -> bool {
     name.len() > 1 && name.starts_with('!')
 }
 
+/// The file in a RISC OS application folder that runs it: a folder holding
+/// one is a runnable application.
+pub const RISCOS_RUN_FILE: &str = "!Run";
+
+/// The file in a RISC OS application folder run when RISC OS first sees it,
+/// read elsewhere only as data.
+pub const RISCOS_BOOT_FILE: &str = "!Boot";
+
 /// What an inode is, as reported by [`FileStat`] and each [`DirEntry`].
 ///
 /// Deliberately closed, and an unknown discriminant on decode fails closed

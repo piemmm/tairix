@@ -5,9 +5,12 @@ use core::cell::RefCell;
 use tairix_reclaim::pressure::Unpressured;
 use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::input::InputEvent;
+use tairix_riscos_kernel::machine::Machine;
+use tairix_riscos_kernel::memory::layout::{RISC_OS_5, SHARED};
 use tairix_riscos_kernel::memory::policy::Ceiling;
 use tairix_riscos_kernel::os::{Ending, Kernel, Pulse};
 use tairix_riscos_kernel::relay::{Relayed, Side};
+use tairix_riscos_session::protocol::Platform;
 
 use super::*;
 
@@ -61,6 +64,7 @@ fn started(zone: Option<(Vec<u8>, String)>) -> Started {
         zone,
         font: DesktopFont::SHIPPED,
         pressure: PressureBand::Moderate,
+        platform: Platform::Shared,
     }
 }
 
@@ -112,6 +116,38 @@ fn a_zone_the_store_does_not_hold_or_a_refused_store_is_no_session_s() {
             "a zone store the zone reader refuses"
         ))
     );
+}
+
+#[test]
+fn a_machine_mode_session_is_made_in_its_machine_s_layout_with_its_chips() {
+    let (mut worker, _) = worker();
+    let machine = Started {
+        ceiling: Ceiling::of_pages(Machine::Archimedes.ram_pages()).unwrap(),
+        platform: Platform::Machine(Machine::Archimedes),
+        ..started(None)
+    };
+    let config = worker.config(Box::new(Idle), machine).unwrap();
+    assert!(core::ptr::eq(config.layout, Machine::Archimedes.layout()));
+    assert_eq!(config.machine, Some(Machine::Archimedes));
+    let mut kernel = Kernel::new(config).expect("the machine's kernel made, every module in it");
+    assert_eq!(kernel.os().release_answers(), Machine::Archimedes.release());
+    let config = worker.config(Box::new(Idle), started(None)).unwrap();
+    assert!(
+        core::ptr::eq(config.layout, &raw const SHARED),
+        "outside machine mode"
+    );
+    assert!(config.chips.is_some(), "the chips' absence");
+    let wide = Started {
+        platform: Platform::Bits32,
+        ..started(None)
+    };
+    let config = worker.config(Box::new(Idle), wide).unwrap();
+    assert!(
+        core::ptr::eq(config.layout, &raw const RISC_OS_5),
+        "a 32-bit program's own"
+    );
+    assert_eq!(config.machine, None);
+    assert!(Kernel::new(config).is_ok());
 }
 
 #[test]

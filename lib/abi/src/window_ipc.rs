@@ -223,6 +223,19 @@ pub enum HandOverTarget {
     /// A place inside the application, which a fresh instance takes as its
     /// one operand instead.
     Pane(PaneName),
+    /// A RISC OS application folder the caller opened, granted confined
+    /// beneath itself (`GRANT_SUBTREE`), to be run by the bundle claiming
+    /// RISC OS applications: its name is the folder's.
+    Application(HandOverDocument),
+    /// A document the caller opened, to be opened with the RISC OS
+    /// application the session's registry keeps under `application`, which
+    /// the session answered the caller ([`WindowRequest::QueryRiscOsApplications`]).
+    RegisteredDocument {
+        /// The document.
+        document: HandOverDocument,
+        /// The registry's key for the application.
+        application: core::num::NonZeroU32,
+    },
 }
 
 /// What became of a [`WindowRequest::HandOverLaunch`].
@@ -236,6 +249,11 @@ pub enum HandOverOutcome {
     Reached,
     /// The bundle has no live instance; the caller launches it itself.
     NotRunning,
+    /// The bundle had no live instance, so the session started one holding
+    /// the target for it: a target only the session can give a fresh
+    /// instance, a folder or what its registry adds, is never left to the
+    /// caller.
+    Started,
 }
 
 /// Longest bundle entry-point path a [`WindowRequest::HandOverLaunch`] may
@@ -978,6 +996,26 @@ enum AppMenuIcon {
     Bundle(IconPath),
     /// A class picture the desktop ships.
     Asset(IconAsset),
+    /// The sprite of the RISC OS application folder at this path.
+    RiscOsApplication(IconPath),
+}
+
+impl AppMenuIcon {
+    /// Its text on the wire, and the row flag that says what the text names.
+    fn wire(&self) -> (&[u8], u8) {
+        match self {
+            Self::None => (&[], 0),
+            Self::Bundle(path) => (&path.raw_bytes()[..usize::from(path.len_byte())], 0),
+            Self::Asset(asset) => (
+                &asset.raw_bytes()[..usize::from(asset.len_byte())],
+                APP_MENU_ROW_FLAG_ASSET,
+            ),
+            Self::RiscOsApplication(path) => (
+                &path.raw_bytes()[..usize::from(path.len_byte())],
+                APP_MENU_ROW_FLAG_RISCOS,
+            ),
+        }
+    }
 }
 
 /// A menu row's quick-entry field: one line of text the desktop puts in a
@@ -1331,6 +1369,15 @@ impl AppMenuItem {
         self.icon = AppMenuIcon::Asset(asset);
         self
     }
+
+    /// This row drawing the sprite of the RISC OS application folder at
+    /// `folder`, as the file manager draws that folder, falling back to its
+    /// symbol where the folder has none that will serve.
+    #[must_use]
+    pub const fn with_icon_riscos_application(mut self, folder: IconPath) -> Self {
+        self.icon = AppMenuIcon::RiscOsApplication(folder);
+        self
+    }
 }
 
 /// One row of a menu, as an application builds it.
@@ -1421,6 +1468,8 @@ pub enum AppMenuIconView<'a> {
     Bundle(&'a str),
     /// The class picture shipped under this asset id.
     Asset(&'a str),
+    /// The sprite of the RISC OS application folder at this path.
+    RiscOsApplication(&'a str),
 }
 
 /// A declared quick-entry field as a built menu reports it: the id a commit
@@ -1556,9 +1605,10 @@ impl RowRecord {
         }
     }
 
-    /// Whether the icon source names a class asset rather than a bundle.
-    const fn icon_asset(&self) -> bool {
-        self.flags & APP_MENU_ROW_FLAG_ASSET != 0
+    /// What the icon source names: a bundle, a class asset or a RISC OS
+    /// application, by its flag bit.
+    const fn icon_source(&self) -> u8 {
+        self.flags & (APP_MENU_ROW_FLAG_ASSET | APP_MENU_ROW_FLAG_RISCOS)
     }
 
     /// Whether choosing the row opens its field.
@@ -1576,7 +1626,7 @@ impl RowRecord {
         enabled: bool,
         mark: AppMenuMark,
         role: AppMenuRole,
-        (asset, opens_entry, repeatable): (bool, bool, bool),
+        (icon, opens_entry, repeatable): (u8, bool, bool),
     ) -> u8 {
         let mut flags = (mark as u8) << APP_MENU_ROW_MARK_SHIFT;
         if enabled {
@@ -1585,9 +1635,7 @@ impl RowRecord {
         if matches!(role, AppMenuRole::Destructive) {
             flags |= APP_MENU_ROW_FLAG_DESTRUCTIVE;
         }
-        if asset {
-            flags |= APP_MENU_ROW_FLAG_ASSET;
-        }
+        flags |= icon;
         if opens_entry {
             flags |= APP_MENU_ROW_FLAG_OPENS_ENTRY;
         }
@@ -1764,10 +1812,11 @@ impl AppMenu {
         let entry_at = reason_at.saturating_add(usize::from(record.reason_len));
         let icon_at = entry_at.saturating_add(usize::from(record.entry_len));
         let icon_text = self.text_field(icon_at, record.icon_len);
-        let icon = match (record.icon_len, record.icon_asset()) {
+        let icon = match (record.icon_len, record.icon_source()) {
             (0, _) => AppMenuIconView::None,
-            (_, false) => AppMenuIconView::Bundle(icon_text),
-            (_, true) => AppMenuIconView::Asset(icon_text),
+            (_, APP_MENU_ROW_FLAG_ASSET) => AppMenuIconView::Asset(icon_text),
+            (_, APP_MENU_ROW_FLAG_RISCOS) => AppMenuIconView::RiscOsApplication(icon_text),
+            (_, _) => AppMenuIconView::Bundle(icon_text),
         };
         match record.kind {
             RowKind::Item(id, symbol) => AppMenuRowView::Item(AppMenuItemView {
@@ -1869,15 +1918,7 @@ impl AppMenu {
                 )
             }
         };
-        let (icon_text, icon_asset): (&[u8], bool) = match &icon {
-            AppMenuIcon::None => (&[], false),
-            AppMenuIcon::Bundle(bundle) => {
-                (&bundle.raw_bytes()[..usize::from(bundle.len_byte())], false)
-            }
-            AppMenuIcon::Asset(asset) => {
-                (&asset.raw_bytes()[..usize::from(asset.len_byte())], true)
-            }
-        };
+        let (icon_text, icon_flag) = icon.wire();
         // The whole row's text is admitted or none of it is, so a refusal
         // leaves the text block exactly as it was.
         let text_at = usize::from(self.text_len);
@@ -1911,7 +1952,11 @@ impl AppMenu {
             enabled,
             mark,
             role,
-            (icon_asset && !icon_text.is_empty(), opens_entry, repeatable),
+            (
+                if icon_text.is_empty() { 0 } else { icon_flag },
+                opens_entry,
+                repeatable,
+            ),
         );
         self.rows[at] = record;
         self.text_len = u16::try_from(end).map_err(|_| Errno::NoSpace)?;
@@ -3465,6 +3510,43 @@ pub enum WindowRequest {
         /// The window the answer is addressed to.
         window_id: u64,
     },
+    /// Ask for the RISC OS applications the desktop's registry knows to claim
+    /// `filetype`, most recently seen first: at most
+    /// [`RISCOS_APPLICATIONS_MAX`], each with its registry key, its folder's
+    /// name and the path its sprite is drawn from
+    /// ([`decode_riscos_applications_reply`]).
+    ///
+    /// Answered only for the desktop's file manager, whose *Open With* it
+    /// fills and whose documents it runs: which applications a user keeps is
+    /// theirs.
+    QueryRiscOsApplications {
+        /// The RISC OS filetype, at most `0xFFF`.
+        filetype: u16,
+    },
+    /// Tell the desktop a file surface shows the RISC OS application folder
+    /// `location` names — an `fd_grant_location` handle minted to the session
+    /// from a folder the caller opened — as RISC OS's Filer sees one.
+    ///
+    /// The registry keeps one on the user's own storage, reading its `!Boot`
+    /// as data; one anywhere else only once it is launched. Answered only for
+    /// the desktop's file manager, with the entry's key and choices where the
+    /// registry keeps it ([`decode_riscos_seen_reply`]); the location is
+    /// consumed whatever the answer.
+    RiscOsApplicationSeen {
+        /// The folder's location.
+        location: u64,
+    },
+    /// Keep `choices` as what the user chose for the RISC OS application the
+    /// registry keeps under `application`. Answered for the desktop's file
+    /// manager and the bundle claiming RISC OS applications, with the entry's
+    /// key and the choices it now holds, as a sighting is
+    /// ([`decode_riscos_seen_reply`]).
+    RememberRiscOsChoices {
+        /// The registry's key.
+        application: core::num::NonZeroU32,
+        /// The choices.
+        choices: RiscOsChoices,
+    },
     /// Ask the session to show the screensaver `document` describes, now, as
     /// a preview.
     ///
@@ -4011,6 +4093,20 @@ const OP_SET_KEYBOARD_MODE: u16 = 55;
 const OP_LOCK_POINTER: u16 = 56;
 /// Wire operation discriminant of [`WindowRequest::RequestDocumentsFolder`].
 const OP_REQUEST_DOCUMENTS_FOLDER: u16 = 58;
+/// Wire operation discriminant of [`WindowRequest::QueryRiscOsApplications`].
+const OP_QUERY_RISCOS_APPLICATIONS: u16 = 59;
+/// Wire operation discriminant of [`WindowRequest::RiscOsApplicationSeen`].
+const OP_RISCOS_APPLICATION_SEEN: u16 = 60;
+/// Wire operation discriminant of [`WindowRequest::RememberRiscOsChoices`].
+const OP_REMEMBER_RISCOS_CHOICES: u16 = 61;
+/// Encoded length of a [`WindowRequest::QueryRiscOsApplications`]: the
+/// filetype.
+const QUERY_RISCOS_APPLICATIONS_WIRE_LEN: usize = REQUEST_HEADER_LEN + 2;
+/// Encoded length of a [`WindowRequest::RememberRiscOsChoices`]: the key,
+/// then the choices.
+const REMEMBER_RISCOS_CHOICES_WIRE_LEN: usize = REQUEST_HEADER_LEN + 4 + RiscOsChoices::WIRE_LEN;
+/// The highest RISC OS filetype.
+const RISCOS_FILETYPE_MAX: u16 = 0xFFF;
 /// Wire operation discriminant of [`WindowRequest::TakeAppBarText`].
 const OP_TAKE_APP_BAR_TEXT: u16 = 48;
 /// Wire operation discriminant of [`WindowRequest::DropLanding`].
@@ -4288,13 +4384,17 @@ const TAKE_OPEN_TARGET_WIRE_LEN: usize = REQUEST_HEADER_LEN;
 /// when the hand-over names no document, which is what makes the document
 /// optional on the wire without a second flag to fall out of step with it.
 const HAND_OVER_GRANT_OFFSET: usize = REQUEST_HEADER_LEN;
+/// Byte offset of the registry key of the application a document is to be
+/// opened with: zero for none.
+const HAND_OVER_KEY_OFFSET: usize = HAND_OVER_GRANT_OFFSET + 8;
 /// Byte offset of the run path's length.
-const HAND_OVER_PATH_LEN_OFFSET: usize = HAND_OVER_GRANT_OFFSET + 8;
+const HAND_OVER_PATH_LEN_OFFSET: usize = HAND_OVER_KEY_OFFSET + 4;
 /// Byte offset of the document name's length.
 const HAND_OVER_NAME_LEN_OFFSET: usize = HAND_OVER_PATH_LEN_OFFSET + 2;
 /// Byte offset of the hand-over's flags: bit 0 says the document is open
-/// read-write, bit 1 that the name is a pane rather than a document's, and
-/// every other bit is zero.
+/// read-write, bit 1 that the name is a pane rather than a document's, bit 2
+/// that the grant is a RISC OS application folder, and every other bit is
+/// zero.
 const HAND_OVER_FLAGS_OFFSET: usize = HAND_OVER_NAME_LEN_OFFSET + 2;
 /// Byte offset of the run path's bytes.
 const HAND_OVER_PATH_OFFSET: usize = HAND_OVER_FLAGS_OFFSET + 1;
@@ -4302,6 +4402,8 @@ const HAND_OVER_PATH_OFFSET: usize = HAND_OVER_FLAGS_OFFSET + 1;
 const HAND_OVER_WRITABLE: u8 = 1;
 /// [`HAND_OVER_FLAGS_OFFSET`] bit: the name is a pane of the application.
 const HAND_OVER_PANE: u8 = 2;
+/// [`HAND_OVER_FLAGS_OFFSET`] bit: the grant is a RISC OS application folder.
+const HAND_OVER_APPLICATION: u8 = 4;
 
 /// Encoded size of a [`WindowRequest::HandOverLaunch`] naming a `path`-byte
 /// run path and a `name`-byte document name.
@@ -4635,13 +4737,29 @@ const APP_MENU_ROW_FLAG_OPENS_ENTRY: u8 = 1 << 5;
 /// Bit of a menu row's flag byte meaning a secondary click chooses it and
 /// keeps the menu up.
 const APP_MENU_ROW_FLAG_REPEATABLE: u8 = 1 << 6;
-/// Every flag bit a menu row defines; anything else is refused.
-const APP_MENU_ROW_FLAG_MASK: u8 = APP_MENU_ROW_FLAG_ENABLED
-    | APP_MENU_ROW_MARK_MASK
-    | APP_MENU_ROW_FLAG_DESTRUCTIVE
-    | APP_MENU_ROW_FLAG_ASSET
-    | APP_MENU_ROW_FLAG_OPENS_ENTRY
-    | APP_MENU_ROW_FLAG_REPEATABLE;
+/// Bit of a menu row's flag byte meaning its icon source names a RISC OS
+/// application folder rather than a bundle.
+const APP_MENU_ROW_FLAG_RISCOS: u8 = 1 << 7;
+// Every bit of a row's flag byte means something, so a decoder has no
+// reserved bit to refuse; a flag taken away must bring that refusal back.
+const _: () = {
+    let flags = [
+        APP_MENU_ROW_FLAG_ENABLED,
+        APP_MENU_ROW_MARK_MASK,
+        APP_MENU_ROW_FLAG_DESTRUCTIVE,
+        APP_MENU_ROW_FLAG_ASSET,
+        APP_MENU_ROW_FLAG_OPENS_ENTRY,
+        APP_MENU_ROW_FLAG_REPEATABLE,
+        APP_MENU_ROW_FLAG_RISCOS,
+    ];
+    let (mut all, mut bits, mut at) = (0_u8, 0, 0);
+    while at < flags.len() {
+        all |= flags[at];
+        bits += flags[at].count_ones();
+        at += 1;
+    }
+    assert!(all == u8::MAX && bits == u8::BITS);
+};
 
 /// Wire kind of [`AppMenuRow::Item`].
 const APP_MENU_KIND_ITEM: u8 = 1;
@@ -4702,7 +4820,10 @@ impl WindowRequest {
             | Self::ActivateWindow { .. }
             | Self::CloseAlert { .. }
             | Self::RequestDocumentsFolder { .. }
+            | Self::RiscOsApplicationSeen { .. }
             | Self::TakeAuthorisedOutput { .. } => WINDOW_ID_WIRE_LEN,
+            Self::QueryRiscOsApplications { .. } => QUERY_RISCOS_APPLICATIONS_WIRE_LEN,
+            Self::RememberRiscOsChoices { .. } => REMEMBER_RISCOS_CHOICES_WIRE_LEN,
             Self::OpenAlert { ref alert, .. } => OPEN_ALERT_SPEC_OFFSET + alert::wire_len(alert),
             Self::Authorise { ref task, .. } => AUTHORISE_TASK_OFFSET + task::wire_len(task),
             Self::BeginDrag { ref items, .. } => begin_drag_wire_len(items),
@@ -4736,7 +4857,11 @@ impl WindowRequest {
                 run_path.len_u16() as usize,
                 match target {
                     HandOverTarget::Bare => 0,
-                    HandOverTarget::Document(doc) => doc.name.len_byte() as usize,
+                    HandOverTarget::Document(doc)
+                    | HandOverTarget::Application(doc)
+                    | HandOverTarget::RegisteredDocument { document: doc, .. } => {
+                        doc.name.len_byte() as usize
+                    }
                     HandOverTarget::Pane(pane) => pane.len_byte() as usize,
                 },
             ),
@@ -4893,6 +5018,9 @@ impl WindowRequest {
             Self::LockScreen => OP_LOCK_SCREEN,
             Self::TakeZoneStore => OP_TAKE_ZONE_STORE,
             Self::RequestDocumentsFolder { .. } => OP_REQUEST_DOCUMENTS_FOLDER,
+            Self::QueryRiscOsApplications { .. } => OP_QUERY_RISCOS_APPLICATIONS,
+            Self::RiscOsApplicationSeen { .. } => OP_RISCOS_APPLICATION_SEEN,
+            Self::RememberRiscOsChoices { .. } => OP_REMEMBER_RISCOS_CHOICES,
             Self::PreviewScreensaver { .. } => OP_PREVIEW_SCREENSAVER,
             Self::RenderPreview { .. } => OP_RENDER_PREVIEW,
             Self::SetAppBar(_) => OP_SET_APP_BAR,
@@ -5045,6 +5173,9 @@ impl WindowRequest {
             } => {
                 put_u64(out, 8, window_id);
             }
+            Self::QueryRiscOsApplications { .. }
+            | Self::RiscOsApplicationSeen { .. }
+            | Self::RememberRiscOsChoices { .. } => self.write_riscos_operands(out),
             Self::Authorise { .. } | Self::TakeAuthorisedOutput { .. } => {
                 self.write_authorise_operands(out);
             }
@@ -5145,6 +5276,26 @@ impl WindowRequest {
                 put_u64(out, RESTATE_MENU_ID_OFFSET, open_id);
                 put_u32(out, RESTATE_MENU_REVISION_OFFSET, revision);
                 write_titled_menu(out, RESTATE_MENU_MENU_OFFSET, menu);
+            }
+            _ => {}
+        }
+    }
+
+    /// Write a RISC OS registry request's operand block: the filetype asked
+    /// about, the location seen, or the key and the choices remembered. A
+    /// no-op for any other request.
+    fn write_riscos_operands(&self, out: &mut [u8]) {
+        match *self {
+            Self::QueryRiscOsApplications { filetype } => {
+                put_u16(out, REQUEST_HEADER_LEN, filetype);
+            }
+            Self::RiscOsApplicationSeen { location } => put_u64(out, 8, location),
+            Self::RememberRiscOsChoices {
+                application,
+                choices,
+            } => {
+                put_u32(out, REQUEST_HEADER_LEN, application.get());
+                out[REQUEST_HEADER_LEN + 4..].copy_from_slice(&choices.to_wire());
             }
             _ => {}
         }
@@ -5536,6 +5687,9 @@ impl WindowRequest {
                     window_id: nonzero_id(read_u64(bytes, 8))?,
                 })
             }
+            OP_QUERY_RISCOS_APPLICATIONS
+            | OP_RISCOS_APPLICATION_SEEN
+            | OP_REMEMBER_RISCOS_CHOICES => read_riscos_request(op, bytes),
             OP_OPEN_ALERT => read_open_alert(bytes),
             OP_CLOSE_ALERT => {
                 exact_len(bytes, WINDOW_ID_WIRE_LEN)?;
@@ -5573,6 +5727,38 @@ fn read_set_backdrop_blur(bytes: &[u8]) -> Result<WindowRequest, Errno> {
         window_id,
         radius_px,
     })
+}
+
+/// Decode a RISC OS registry request of operation `op`: a filetype RISC OS
+/// can name, a location handle, or a key with choices in the set.
+fn read_riscos_request(op: u16, bytes: &[u8]) -> Result<WindowRequest, Errno> {
+    match op {
+        OP_QUERY_RISCOS_APPLICATIONS => {
+            exact_len(bytes, QUERY_RISCOS_APPLICATIONS_WIRE_LEN)?;
+            let filetype = read_u16(bytes, REQUEST_HEADER_LEN);
+            if filetype > RISCOS_FILETYPE_MAX {
+                return Err(Errno::OutOfRange);
+            }
+            Ok(WindowRequest::QueryRiscOsApplications { filetype })
+        }
+        OP_RISCOS_APPLICATION_SEEN => {
+            exact_len(bytes, WINDOW_ID_WIRE_LEN)?;
+            Ok(WindowRequest::RiscOsApplicationSeen {
+                location: nonzero_id(read_u64(bytes, 8))?,
+            })
+        }
+        OP_REMEMBER_RISCOS_CHOICES => {
+            exact_len(bytes, REMEMBER_RISCOS_CHOICES_WIRE_LEN)?;
+            let mut choices = [0; RiscOsChoices::WIRE_LEN];
+            choices.copy_from_slice(&bytes[REQUEST_HEADER_LEN + 4..]);
+            Ok(WindowRequest::RememberRiscOsChoices {
+                application: core::num::NonZeroU32::new(read_u32(bytes, REQUEST_HEADER_LEN))
+                    .ok_or(Errno::OutOfRange)?,
+                choices: RiscOsChoices::from_wire(choices)?,
+            })
+        }
+        _ => Err(Errno::OutOfRange),
+    }
 }
 
 /// Decode a [`WindowRequest::Authorise`], whose task must fill the rest of
@@ -5720,21 +5906,31 @@ fn read_preview_screensaver(bytes: &[u8]) -> Result<WindowRequest, Errno> {
 /// has to mean "absent"; a pane is named in the name's place, its own flag
 /// saying so.
 fn write_hand_over_operands(out: &mut [u8], run_path: &BundleRunPath, target: &HandOverTarget) {
+    fn granted(doc: &HandOverDocument, kind: u8) -> (u64, (&[u8], u8), u8) {
+        (
+            doc.grant.get(),
+            (doc.name.as_str().as_bytes(), doc.name.len_byte()),
+            kind | if doc.writable { HAND_OVER_WRITABLE } else { 0 },
+        )
+    }
     let path = run_path.as_str().as_bytes();
     let (grant, (name, name_len), flags) = match target {
         HandOverTarget::Bare => (0, (&[][..], 0), 0),
-        HandOverTarget::Document(doc) => (
-            doc.grant.get(),
-            (doc.name.as_str().as_bytes(), doc.name.len_byte()),
-            if doc.writable { HAND_OVER_WRITABLE } else { 0 },
-        ),
+        HandOverTarget::Document(doc) => granted(doc, 0),
         HandOverTarget::Pane(pane) => (
             0,
             (pane.as_str().as_bytes(), pane.len_byte()),
             HAND_OVER_PANE,
         ),
+        HandOverTarget::Application(folder) => granted(folder, HAND_OVER_APPLICATION),
+        HandOverTarget::RegisteredDocument { document, .. } => granted(document, 0),
+    };
+    let key = match target {
+        HandOverTarget::RegisteredDocument { application, .. } => application.get(),
+        _ => 0,
     };
     put_u64(out, HAND_OVER_GRANT_OFFSET, grant);
+    put_u32(out, HAND_OVER_KEY_OFFSET, key);
     put_u16(out, HAND_OVER_PATH_LEN_OFFSET, run_path.len_u16());
     put_u16(out, HAND_OVER_NAME_LEN_OFFSET, u16::from(name_len));
     out[HAND_OVER_FLAGS_OFFSET] = flags;
@@ -6260,13 +6456,18 @@ fn read_hand_over(bytes: &[u8]) -> Result<WindowRequest, Errno> {
     exact_len(bytes, hand_over_wire_len(path_len, name_len))?;
     // A document is present exactly when a handle names one, and a pane
     // exactly when its flag does, so a name, a writable claim or a pane
-    // beside a grant is a frame that does not mean what it says.
+    // beside a grant is a frame that does not mean what it says. A folder
+    // and a registry key each need a grant, and never come together.
     let flags = bytes[HAND_OVER_FLAGS_OFFSET];
+    let key = read_u32(bytes, HAND_OVER_KEY_OFFSET);
     let pane = flags == HAND_OVER_PANE;
-    let malformed = flags & !(HAND_OVER_WRITABLE | HAND_OVER_PANE) != 0
+    let application = flags & HAND_OVER_APPLICATION != 0;
+    let malformed = flags & !(HAND_OVER_WRITABLE | HAND_OVER_PANE | HAND_OVER_APPLICATION) != 0
         || (pane && (grant != 0 || name_len == 0 || name_len > WINDOW_PANE_NAME_MAX))
         || (!pane && grant == 0 && (name_len != 0 || flags != 0))
-        || (grant != 0 && flags & HAND_OVER_PANE != 0);
+        || (grant != 0 && flags & HAND_OVER_PANE != 0)
+        || (key != 0 && (grant == 0 || application))
+        || (application && name_len == 0);
     if malformed {
         return Err(Errno::OutOfRange);
     }
@@ -6285,11 +6486,19 @@ fn read_hand_over(bytes: &[u8]) -> Result<WindowRequest, Errno> {
     } else if let Some(grant) = core::num::NonZeroU64::new(grant) {
         let mut name_bytes = [0u8; crate::FS_NAME_MAX];
         name_bytes[..name.len()].copy_from_slice(name);
-        HandOverTarget::Document(HandOverDocument {
+        let granted = HandOverDocument {
             name: DocumentName::from_wire(name_len, &name_bytes)?,
             grant,
             writable: flags & HAND_OVER_WRITABLE != 0,
-        })
+        };
+        match core::num::NonZeroU32::new(key) {
+            _ if application => HandOverTarget::Application(granted),
+            Some(application) => HandOverTarget::RegisteredDocument {
+                document: granted,
+                application,
+            },
+            None => HandOverTarget::Document(granted),
+        }
     } else {
         HandOverTarget::Bare
     };
@@ -6633,6 +6842,35 @@ fn read_restate_menu(bytes: &[u8]) -> Result<WindowRequest, Errno> {
 /// Decode one fixed-width menu row record, taking its text from `text` at
 /// `cursor` and advancing it past what the row claimed.
 ///
+/// The icon a row's `flags` say its `icon_len` bytes of `text` at `cursor`
+/// name: a bundle, a class asset or a RISC OS application folder, never two,
+/// and never an empty asset or folder.
+fn read_app_menu_icon(
+    flags: u8,
+    text: &[u8],
+    cursor: &mut usize,
+    icon_len: u8,
+) -> Result<AppMenuIcon, Errno> {
+    Ok(
+        match flags & (APP_MENU_ROW_FLAG_ASSET | APP_MENU_ROW_FLAG_RISCOS) {
+            APP_MENU_ROW_FLAG_ASSET => AppMenuIcon::Asset(read_app_menu_text::<1, ICON_ASSET_MAX>(
+                text, cursor, icon_len,
+            )?),
+            APP_MENU_ROW_FLAG_RISCOS => {
+                match read_app_menu_text::<0, ICON_PATH_MAX>(text, cursor, icon_len)? {
+                    folder if folder.is_empty() => return Err(Errno::OutOfRange),
+                    folder => AppMenuIcon::RiscOsApplication(folder),
+                }
+            }
+            0 => match read_app_menu_text::<0, ICON_PATH_MAX>(text, cursor, icon_len)? {
+                bundle if bundle.is_empty() => AppMenuIcon::None,
+                bundle => AppMenuIcon::Bundle(bundle),
+            },
+            _ => return Err(Errno::OutOfRange),
+        },
+    )
+}
+
 /// A field a row's kind does not use must be zero, so a row has exactly one
 /// encoding and a client cannot smuggle bytes through an ignored field.
 fn read_app_menu_row(
@@ -6641,9 +6879,6 @@ fn read_app_menu_row(
     cursor: &mut usize,
 ) -> Result<(AppMenuRow, Option<u8>), Errno> {
     let flags = record[APP_MENU_ROW_FLAGS_OFFSET];
-    if flags & !APP_MENU_ROW_FLAG_MASK != 0 {
-        return Err(Errno::OutOfRange);
-    }
     let enabled = flags & APP_MENU_ROW_FLAG_ENABLED != 0;
     let opens_entry = flags & APP_MENU_ROW_FLAG_OPENS_ENTRY != 0;
     let repeatable = flags & APP_MENU_ROW_FLAG_REPEATABLE != 0;
@@ -6682,19 +6917,7 @@ fn read_app_menu_row(
         cursor,
         record[APP_MENU_ROW_ENTRY_LEN_OFFSET],
     )?;
-    let icon_len = record[APP_MENU_ROW_ICON_LEN_OFFSET];
-    // An asset id is never empty, so the flag with no id is refused by the
-    // asset's own bound.
-    let icon = if flags & APP_MENU_ROW_FLAG_ASSET != 0 {
-        AppMenuIcon::Asset(read_app_menu_text::<1, ICON_ASSET_MAX>(
-            text, cursor, icon_len,
-        )?)
-    } else {
-        match read_app_menu_text::<0, ICON_PATH_MAX>(text, cursor, icon_len)? {
-            bundle if bundle.is_empty() => AppMenuIcon::None,
-            bundle => AppMenuIcon::Bundle(bundle),
-        }
-    };
+    let icon = read_app_menu_icon(flags, text, cursor, record[APP_MENU_ROW_ICON_LEN_OFFSET])?;
     // Only a chooseable row states any of this, so a row of another kind
     // carrying it is refused rather than read with the extra silently
     // dropped. A submenu may state why it cannot open, as an item may.
@@ -7520,14 +7743,14 @@ pub fn decode_terrain_reply<'a>(
 
 /// What the desktop has queued for an application to open.
 ///
-/// Four forms, because four things can be handed over and they are not the
-/// same kind of thing. A **path** names a file or folder and confers
-/// nothing: the application opens it under its own authority, exactly as it
-/// would an argument. An **image** is a path too, naming a disk image or
-/// archive the user opened, whose volume the file manager attaches and shows.
-/// A **document** is a file that has *already* been opened by whoever handed
-/// it over, reachable through a one-shot delegation — which is the only form
-/// an application holding no filesystem capability at all can act on. A
+/// A **path** names a file or folder and confers nothing: the application
+/// opens it under its own authority, exactly as it would an argument. An
+/// **image** is a path too, naming a disk image or archive the user opened,
+/// whose volume the file manager attaches and shows. A **document** is a file
+/// that has *already* been opened by whoever handed it over, reachable through
+/// a one-shot delegation — which is the only form an application holding no
+/// filesystem capability at all can act on; a **placed** file is one dropped
+/// at a point, and an **application** a RISC OS application's folder. A
 /// **pane** names a place *inside* the application: it is neither authority
 /// nor a file, just a name the application resolves against its own closed
 /// set of places, and one it does not recognise leaves it showing whatever it
@@ -7568,6 +7791,108 @@ pub enum OpenTarget<'a> {
         /// The `fd_redeem` handle, minted to this application. Never zero.
         grant: u64,
     },
+    /// A RISC OS application folder, delegated confined beneath itself
+    /// (`GRANT_SUBTREE`), for the bundle claiming RISC OS applications to boot
+    /// and, as its `role` says, run. One booted only is queued just before
+    /// the target it serves, with the rest of that launch.
+    Application {
+        /// The folder's own name. Never empty.
+        name: &'a [u8],
+        /// The `fd_redeem` handle, minted to this application. Never zero.
+        grant: u64,
+        /// Whether the folder may be written beneath.
+        writable: bool,
+        /// What it is to its launch.
+        role: RiscOsRole,
+        /// The desktop's registry key for it, if the registry keeps it.
+        key: Option<core::num::NonZeroU32>,
+        /// What the user chose for it.
+        choices: RiscOsChoices,
+    },
+}
+
+/// What a RISC OS application folder handed over is to its launch.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum RiscOsRole {
+    /// Booted only: a resource the launch's programs may use.
+    Resource,
+    /// Booted only, and the claimant of the document the launch runs, which
+    /// runs on what the user chose for it.
+    Claimant,
+    /// The launch's own application, run.
+    Run,
+}
+
+/// The processor profile a RISC OS application runs on, as the user chose
+/// it ([`RiscOsChoices`]).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum RiscOsProfile {
+    /// The one each of its programs declares: 26-bit where one declares none.
+    #[default]
+    Declared,
+    /// The 26-bit profile, whatever its programs declare.
+    Bits26,
+    /// The 32-bit profile, whatever its programs declare.
+    Bits32,
+}
+
+/// A machine RISC OS's machine mode models.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum RiscOsMachine {
+    /// An Archimedes running RISC OS 3.1.
+    Archimedes,
+}
+
+/// What the user chose for a RISC OS application: kept with it in the
+/// desktop's registry and carried to the bundle that runs it.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct RiscOsChoices {
+    /// The processor profile, which machine mode overrides with its
+    /// machine's.
+    pub profile: RiscOsProfile,
+    /// The machine machine mode runs it on, none to run it outside machine
+    /// mode.
+    pub machine: Option<RiscOsMachine>,
+}
+
+impl RiscOsChoices {
+    /// Encoded length.
+    pub const WIRE_LEN: usize = 2;
+
+    /// Its wire form: the profile, then the machine, zero for none.
+    #[must_use]
+    pub const fn to_wire(self) -> [u8; Self::WIRE_LEN] {
+        let profile = match self.profile {
+            RiscOsProfile::Declared => 0,
+            RiscOsProfile::Bits26 => 1,
+            RiscOsProfile::Bits32 => 2,
+        };
+        let machine = match self.machine {
+            None => 0,
+            Some(RiscOsMachine::Archimedes) => 1,
+        };
+        [profile, machine]
+    }
+
+    /// The choices `wire` encodes.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfRange`] for a byte outside either closed set.
+    pub const fn from_wire(wire: [u8; Self::WIRE_LEN]) -> Result<Self, Errno> {
+        let profile = match wire[0] {
+            0 => RiscOsProfile::Declared,
+            1 => RiscOsProfile::Bits26,
+            2 => RiscOsProfile::Bits32,
+            _ => return Err(Errno::OutOfRange),
+        };
+        let machine = match wire[1] {
+            0 => None,
+            1 => Some(RiscOsMachine::Archimedes),
+            _ => return Err(Errno::OutOfRange),
+        };
+        Ok(Self { profile, machine })
+    }
 }
 
 /// Longest pane name an [`OpenTarget::Pane`] may carry, in bytes.
@@ -8587,6 +8912,20 @@ const OPEN_TARGET_REPLY_WINDOW_OFFSET: usize = OPEN_TARGET_REPLY_GRANT_OFFSET + 
 const OPEN_TARGET_REPLY_X_OFFSET: usize = OPEN_TARGET_REPLY_WINDOW_OFFSET + 8;
 /// Byte offset of the path or name bytes.
 const OPEN_TARGET_REPLY_TEXT_OFFSET: usize = OPEN_TARGET_REPLY_X_OFFSET + 8;
+/// An application's fields share the placed file's bytes, which no other
+/// kind uses: its registry key, its flags, then its choices.
+const OPEN_TARGET_REPLY_KEY_OFFSET: usize = OPEN_TARGET_REPLY_WINDOW_OFFSET;
+const OPEN_TARGET_REPLY_FLAGS_OFFSET: usize = OPEN_TARGET_REPLY_KEY_OFFSET + 4;
+const OPEN_TARGET_REPLY_CHOICES_OFFSET: usize = OPEN_TARGET_REPLY_FLAGS_OFFSET + 1;
+const OPEN_TARGET_REPLY_CHOICES_END: usize =
+    OPEN_TARGET_REPLY_CHOICES_OFFSET + RiscOsChoices::WIRE_LEN;
+/// [`OPEN_TARGET_REPLY_FLAGS_OFFSET`] bit: the folder may be written beneath.
+const OPEN_TARGET_WRITABLE: u8 = 1;
+/// [`OPEN_TARGET_REPLY_FLAGS_OFFSET`] bit: the application is to be run.
+const OPEN_TARGET_RUN: u8 = 2;
+/// [`OPEN_TARGET_REPLY_FLAGS_OFFSET`] bit: the application claims the
+/// launch's document. Never beside [`OPEN_TARGET_RUN`].
+const OPEN_TARGET_CLAIMANT: u8 = 4;
 
 /// Wire kind of a drained queue.
 const OPEN_TARGET_KIND_EMPTY: u16 = 0;
@@ -8602,6 +8941,8 @@ const OPEN_TARGET_KIND_WRITABLE_DOCUMENT: u16 = 4;
 const OPEN_TARGET_KIND_IMAGE: u16 = 5;
 /// Wire kind of an [`OpenTarget::Placed`].
 const OPEN_TARGET_KIND_PLACED: u16 = 6;
+/// Wire kind of an [`OpenTarget::Application`].
+const OPEN_TARGET_KIND_APPLICATION: u16 = 7;
 
 /// Encode a [`WindowRequest::TakeOpenTarget`] outcome into `out`, answering
 /// the number of bytes written.
@@ -8620,9 +8961,30 @@ pub fn encode_open_target_reply(
         4
     };
     let mut placed = None;
+    let mut application = None;
     let (kind, text, grant) = match result {
         Err(err) => return refuse(out, err),
         Ok(None) => (OPEN_TARGET_KIND_EMPTY, &[][..], 0),
+        Ok(Some(OpenTarget::Application {
+            name,
+            grant,
+            writable,
+            role,
+            key,
+            choices,
+        })) => {
+            if name.is_empty() {
+                return refuse(out, Errno::OutOfRange);
+            }
+            let role = match role {
+                RiscOsRole::Resource => 0,
+                RiscOsRole::Claimant => OPEN_TARGET_CLAIMANT,
+                RiscOsRole::Run => OPEN_TARGET_RUN,
+            };
+            let flags = if writable { OPEN_TARGET_WRITABLE } else { 0 } | role;
+            application = Some((key.map_or(0, core::num::NonZeroU32::get), flags, choices));
+            (OPEN_TARGET_KIND_APPLICATION, name, grant)
+        }
         Ok(Some(OpenTarget::Path(path))) => (OPEN_TARGET_KIND_PATH, path, 0),
         Ok(Some(OpenTarget::Image(path))) => (OPEN_TARGET_KIND_IMAGE, path, 0),
         Ok(Some(OpenTarget::Document {
@@ -8654,7 +9016,10 @@ pub fn encode_open_target_reply(
     };
     let document = matches!(
         kind,
-        OPEN_TARGET_KIND_DOCUMENT | OPEN_TARGET_KIND_WRITABLE_DOCUMENT | OPEN_TARGET_KIND_PLACED
+        OPEN_TARGET_KIND_DOCUMENT
+            | OPEN_TARGET_KIND_WRITABLE_DOCUMENT
+            | OPEN_TARGET_KIND_PLACED
+            | OPEN_TARGET_KIND_APPLICATION
     );
     let bound = match kind {
         _ if document => crate::FS_NAME_MAX,
@@ -8678,6 +9043,12 @@ pub fn encode_open_target_reply(
         put_u64(out, OPEN_TARGET_REPLY_WINDOW_OFFSET, window_id);
         put_u32(out, OPEN_TARGET_REPLY_X_OFFSET, x);
         put_u32(out, OPEN_TARGET_REPLY_X_OFFSET + 4, y);
+    }
+    if let Some((key, flags, choices)) = application {
+        put_u32(out, OPEN_TARGET_REPLY_KEY_OFFSET, key);
+        out[OPEN_TARGET_REPLY_FLAGS_OFFSET] = flags;
+        out[OPEN_TARGET_REPLY_CHOICES_OFFSET..OPEN_TARGET_REPLY_CHOICES_END]
+            .copy_from_slice(&choices.to_wire());
     }
     out[OPEN_TARGET_REPLY_TEXT_OFFSET..OPEN_TARGET_REPLY_TEXT_OFFSET + text.len()]
         .copy_from_slice(text);
@@ -8713,7 +9084,8 @@ pub fn decode_open_target_reply(bytes: &[u8]) -> Result<Option<OpenTarget<'_>>, 
         OPEN_TARGET_KIND_PATH | OPEN_TARGET_KIND_IMAGE => crate::FS_PATH_MAX,
         OPEN_TARGET_KIND_DOCUMENT
         | OPEN_TARGET_KIND_WRITABLE_DOCUMENT
-        | OPEN_TARGET_KIND_PLACED => crate::FS_NAME_MAX,
+        | OPEN_TARGET_KIND_PLACED
+        | OPEN_TARGET_KIND_APPLICATION => crate::FS_NAME_MAX,
         OPEN_TARGET_KIND_PANE => WINDOW_PANE_NAME_MAX,
         _ => return Err(Errno::OutOfRange),
     };
@@ -8721,6 +9093,9 @@ pub fn decode_open_target_reply(bytes: &[u8]) -> Result<Option<OpenTarget<'_>>, 
         return Err(Errno::LengthOutOfRange);
     }
     let text = &bytes[OPEN_TARGET_REPLY_TEXT_OFFSET..OPEN_TARGET_REPLY_TEXT_OFFSET + len];
+    if kind == OPEN_TARGET_KIND_APPLICATION {
+        return decode_open_application(bytes, text, grant).map(Some);
+    }
     let window_id = read_u64(bytes, OPEN_TARGET_REPLY_WINDOW_OFFSET);
     let (x, y) = (
         read_u32(bytes, OPEN_TARGET_REPLY_X_OFFSET),
@@ -8757,6 +9132,41 @@ pub fn decode_open_target_reply(bytes: &[u8]) -> Result<Option<OpenTarget<'_>>, 
         OPEN_TARGET_KIND_PANE if grant == 0 && len != 0 => Ok(Some(OpenTarget::Pane(text))),
         _ => Err(Errno::OutOfRange),
     }
+}
+
+/// An [`OpenTarget::Application`] named `name` and delegated as `grant`,
+/// its own fields read from `bytes`, the rest of the kind's bytes zero.
+fn decode_open_application<'a>(
+    bytes: &[u8],
+    name: &'a [u8],
+    grant: u64,
+) -> Result<OpenTarget<'a>, Errno> {
+    let flags = bytes[OPEN_TARGET_REPLY_FLAGS_OFFSET];
+    let unused = &bytes[OPEN_TARGET_REPLY_CHOICES_END..OPEN_TARGET_REPLY_TEXT_OFFSET];
+    let role = match flags & (OPEN_TARGET_RUN | OPEN_TARGET_CLAIMANT) {
+        0 => RiscOsRole::Resource,
+        OPEN_TARGET_CLAIMANT => RiscOsRole::Claimant,
+        OPEN_TARGET_RUN => RiscOsRole::Run,
+        _ => return Err(Errno::OutOfRange),
+    };
+    if grant == 0
+        || name.is_empty()
+        || flags & !(OPEN_TARGET_WRITABLE | OPEN_TARGET_RUN | OPEN_TARGET_CLAIMANT) != 0
+        || unused.iter().any(|&byte| byte != 0)
+    {
+        return Err(Errno::OutOfRange);
+    }
+    let mut choices = [0; RiscOsChoices::WIRE_LEN];
+    choices
+        .copy_from_slice(&bytes[OPEN_TARGET_REPLY_CHOICES_OFFSET..OPEN_TARGET_REPLY_CHOICES_END]);
+    Ok(OpenTarget::Application {
+        name,
+        grant,
+        writable: flags & OPEN_TARGET_WRITABLE != 0,
+        role,
+        key: core::num::NonZeroU32::new(read_u32(bytes, OPEN_TARGET_REPLY_KEY_OFFSET)),
+        choices: RiscOsChoices::from_wire(choices)?,
+    })
 }
 
 /// What a [`WindowRequest::RenderPreview`] asks the session to render: a
@@ -9615,6 +10025,8 @@ pub const WINDOW_HAND_OVER_REPLY_LEN: usize = 5;
 const HAND_OVER_REACHED: u8 = 1;
 /// Wire value of [`HandOverOutcome::NotRunning`].
 const HAND_OVER_NOT_RUNNING: u8 = 2;
+/// Wire value of [`HandOverOutcome::Started`].
+const HAND_OVER_STARTED: u8 = 3;
 
 /// Encode a [`WindowRequest::HandOverLaunch`] outcome: a zero status word
 /// then the outcome, or the shared status frame zero-padded to the same
@@ -9629,6 +10041,7 @@ pub fn encode_hand_over_reply(
             out[4] = match outcome {
                 HandOverOutcome::Reached => HAND_OVER_REACHED,
                 HandOverOutcome::NotRunning => HAND_OVER_NOT_RUNNING,
+                HandOverOutcome::Started => HAND_OVER_STARTED,
             };
         }
         Err(err) => out[..4].copy_from_slice(&crate::reply::encode_status_reply(Err(err))),
@@ -9651,8 +10064,192 @@ pub fn decode_hand_over_reply(bytes: &[u8]) -> Result<HandOverOutcome, Errno> {
     match bytes[4] {
         HAND_OVER_REACHED => Ok(HandOverOutcome::Reached),
         HAND_OVER_NOT_RUNNING => Ok(HandOverOutcome::NotRunning),
+        HAND_OVER_STARTED => Ok(HandOverOutcome::Started),
         _ => Err(Errno::OutOfRange),
     }
+}
+
+/// Most applications a [`WindowRequest::QueryRiscOsApplications`] answers.
+///
+/// A format bound on one reply frame, not on the registry: an *Open With*
+/// plate shows fewer, and few applications claim one filetype.
+pub const RISCOS_APPLICATIONS_MAX: usize = 8;
+
+/// One RISC OS application a [`WindowRequest::QueryRiscOsApplications`]
+/// answers.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RegisteredApplication {
+    /// The registry's key, which a [`HandOverTarget::RegisteredDocument`]
+    /// names it by.
+    pub key: core::num::NonZeroU32,
+    /// Its folder's name. Never empty.
+    pub name: DocumentName,
+    /// The folder its sprite is drawn from
+    /// ([`AppMenuItem::with_icon_riscos_application`]); empty where its path
+    /// is longer than an icon path may be.
+    pub icon: IconPath,
+}
+
+impl RegisteredApplication {
+    /// What a decode's slots hold before it fills them.
+    pub const BLANK: Self = Self {
+        key: core::num::NonZeroU32::MIN,
+        name: DocumentName::EMPTY,
+        icon: IconPath::EMPTY,
+    };
+}
+
+/// Byte offset of the count in a [`WindowRequest::QueryRiscOsApplications`]
+/// reply; each application follows as its key, its name's and icon's
+/// lengths, then the two.
+const RISCOS_APPLICATIONS_COUNT_OFFSET: usize = 4;
+const RISCOS_APPLICATION_HEAD: usize = 4 + 2;
+
+/// Encoded length of the longest [`WindowRequest::QueryRiscOsApplications`]
+/// reply. Variable on the wire: the frame ends with its last application.
+pub const WINDOW_RISCOS_APPLICATIONS_REPLY_MAX: usize = RISCOS_APPLICATIONS_COUNT_OFFSET
+    + 1
+    + RISCOS_APPLICATIONS_MAX * (RISCOS_APPLICATION_HEAD + crate::FS_NAME_MAX + ICON_PATH_MAX);
+
+/// Encode a [`WindowRequest::QueryRiscOsApplications`] answer into `out`,
+/// answering the number of bytes written: the first
+/// [`RISCOS_APPLICATIONS_MAX`] of `result`'s applications, or the refusal as
+/// the shared status frame.
+#[must_use]
+pub fn encode_riscos_applications_reply(
+    out: &mut [u8; WINDOW_RISCOS_APPLICATIONS_REPLY_MAX],
+    result: Result<&[RegisteredApplication], Errno>,
+) -> usize {
+    *out = [0; WINDOW_RISCOS_APPLICATIONS_REPLY_MAX];
+    let applications = match result {
+        Ok(applications) => applications,
+        Err(err) => {
+            out[..4].copy_from_slice(&crate::reply::encode_status_reply(Err(err)));
+            return 4;
+        }
+    };
+    let shown = &applications[..applications.len().min(RISCOS_APPLICATIONS_MAX)];
+    #[allow(clippy::cast_possible_truncation)] // At most RISCOS_APPLICATIONS_MAX.
+    {
+        out[RISCOS_APPLICATIONS_COUNT_OFFSET] = shown.len() as u8;
+    }
+    let mut at = RISCOS_APPLICATIONS_COUNT_OFFSET + 1;
+    for application in shown {
+        let name = &application.name.raw_bytes()[..usize::from(application.name.len_byte())];
+        let icon = &application.icon.raw_bytes()[..usize::from(application.icon.len_byte())];
+        put_u32(out, at, application.key.get());
+        out[at + 4] = application.name.len_byte();
+        out[at + 5] = application.icon.len_byte();
+        at += RISCOS_APPLICATION_HEAD;
+        for field in [name, icon] {
+            out[at..at + field.len()].copy_from_slice(field);
+            at += field.len();
+        }
+    }
+    at
+}
+
+/// Decode a [`WindowRequest::QueryRiscOsApplications`] reply into `out`,
+/// answering the applications it holds.
+///
+/// # Errors
+///
+/// * The refusal the session stated.
+/// * [`Errno::BufferTooSmall`] for a frame shorter than what it states.
+/// * [`Errno::OutOfRange`] for more applications than a reply holds, a zero
+///   key or an unnamed application.
+/// * [`Errno::LengthOutOfRange`] for bytes past the last application, or a
+///   name or path its validator refuses.
+pub fn decode_riscos_applications_reply<'o>(
+    bytes: &[u8],
+    out: &'o mut [RegisteredApplication; RISCOS_APPLICATIONS_MAX],
+) -> Result<&'o [RegisteredApplication], Errno> {
+    if bytes.len() >= 4 {
+        crate::reply::decode_status_reply(&bytes[..4])?;
+    }
+    let count = usize::from(
+        *bytes
+            .get(RISCOS_APPLICATIONS_COUNT_OFFSET)
+            .ok_or(Errno::BufferTooSmall)?,
+    );
+    if count > RISCOS_APPLICATIONS_MAX {
+        return Err(Errno::OutOfRange);
+    }
+    let mut at = RISCOS_APPLICATIONS_COUNT_OFFSET + 1;
+    for slot in out.iter_mut().take(count) {
+        let head = bytes
+            .get(at..at + RISCOS_APPLICATION_HEAD)
+            .ok_or(Errno::BufferTooSmall)?;
+        let key = core::num::NonZeroU32::new(read_u32(head, 0)).ok_or(Errno::OutOfRange)?;
+        let (name_len, icon_len) = (head[4], head[5]);
+        at += RISCOS_APPLICATION_HEAD;
+        let name = read_riscos_field::<{ crate::FS_NAME_MAX }>(bytes, &mut at, name_len)?;
+        let icon = read_riscos_field::<ICON_PATH_MAX>(bytes, &mut at, icon_len)?;
+        if name.is_empty() {
+            return Err(Errno::OutOfRange);
+        }
+        *slot = RegisteredApplication { key, name, icon };
+    }
+    if at != bytes.len() {
+        return Err(Errno::LengthOutOfRange);
+    }
+    Ok(&out[..count])
+}
+
+/// The `len` bytes of text at `*at` in `bytes`, validated, `*at` moved past
+/// them.
+fn read_riscos_field<const MAX: usize>(
+    bytes: &[u8],
+    at: &mut usize,
+    len: u8,
+) -> Result<BoundedText<0, MAX>, Errno> {
+    let end = *at + usize::from(len);
+    let text = bytes.get(*at..end).ok_or(Errno::BufferTooSmall)?;
+    let mut wire = [0; MAX];
+    wire.get_mut(..text.len())
+        .ok_or(Errno::LengthOutOfRange)?
+        .copy_from_slice(text);
+    *at = end;
+    BoundedText::from_wire(len, &wire)
+}
+
+/// Encoded length of a [`WindowRequest::RiscOsApplicationSeen`] reply: the
+/// status word, the registry's key, then the choices.
+pub const WINDOW_RISCOS_SEEN_REPLY_LEN: usize = 4 + 4 + RiscOsChoices::WIRE_LEN;
+
+/// Encode a [`WindowRequest::RiscOsApplicationSeen`] answer: the entry's key
+/// and choices, or the refusal as the shared status frame at the same width.
+#[must_use]
+pub fn encode_riscos_seen_reply(
+    result: Result<(core::num::NonZeroU32, RiscOsChoices), Errno>,
+) -> [u8; WINDOW_RISCOS_SEEN_REPLY_LEN] {
+    let mut out = [0; WINDOW_RISCOS_SEEN_REPLY_LEN];
+    match result {
+        Ok((key, choices)) => {
+            put_u32(&mut out, 4, key.get());
+            out[8..].copy_from_slice(&choices.to_wire());
+        }
+        Err(err) => out[..4].copy_from_slice(&crate::reply::encode_status_reply(Err(err))),
+    }
+    out
+}
+
+/// Decode a [`WindowRequest::RiscOsApplicationSeen`] reply.
+///
+/// # Errors
+///
+/// * The refusal the session stated.
+/// * [`Errno::BufferTooSmall`] for a short frame.
+/// * [`Errno::OutOfRange`] for a zero key or choices outside their sets.
+pub fn decode_riscos_seen_reply(
+    bytes: &[u8],
+) -> Result<(core::num::NonZeroU32, RiscOsChoices), Errno> {
+    if bytes.len() < WINDOW_RISCOS_SEEN_REPLY_LEN {
+        return Err(Errno::BufferTooSmall);
+    }
+    crate::reply::decode_status_reply(&bytes[..4])?;
+    let key = core::num::NonZeroU32::new(read_u32(bytes, 4)).ok_or(Errno::OutOfRange)?;
+    Ok((key, RiscOsChoices::from_wire([bytes[8], bytes[9]])?))
 }
 
 /// Byte offset of the serving session's [`ProcId`] in a connect reply.
@@ -11838,17 +12435,17 @@ mod tests {
         encode_drop_target_reply, encode_hand_over_reply, encode_handle_reply,
         encode_menu_text_reply, encode_notify_sources_reply, encode_offered_items_reply,
         encode_open_target_reply, encode_picked_name_reply, encode_terrain_reply,
-        encode_wallpapers_reply, hand_over_wire_len, open_menu_wire_len, put_i32, put_u16, put_u64,
-        read_i32, read_u16, read_u32, AppBar, AppBarClick, AppMenu, AppMenuEntry, AppMenuEntryText,
-        AppMenuIconView, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuMark, AppMenuReason,
-        AppMenuRole, AppMenuRow, AppMenuRowView, AppMenuShortcut, AppMenuSymbol, BundleRunPath,
-        ClipboardHeld, ClipboardKind, CursorShape, DocumentName, DragAt, DragItems, DropOperation,
-        DropSite, DropTarget, HandOverDocument, HandOverOutcome, HandOverTarget, IconAsset,
-        KeyboardMode, LayerDepth, MenuOutcome, MenuRefusal, OfferDrop, OfferedItem, OpenTarget,
-        PaneName, PickPurpose, PinchPhase, PointerAction, SaveFormat, SaveFormats, TerrainPlate,
-        TooltipText, WallpaperEntry, WindowEvent, WindowRegion, WindowRequest, WindowSizeState,
-        WindowSizing, WindowTitle, APP_BAR_CLICK_OFFSET, APP_BAR_MAX_WIRE_LEN, APP_BAR_ROWS_OFFSET,
-        APP_BAR_ROW_COUNT_OFFSET, APP_BAR_TEXT_LEN_OFFSET, APP_MENU_ENTRY_MAX,
+        encode_wallpapers_reply, hand_over_wire_len, open_menu_wire_len, put_i32, put_u16, put_u32,
+        put_u64, read_i32, read_u16, read_u32, AppBar, AppBarClick, AppMenu, AppMenuEntry,
+        AppMenuEntryText, AppMenuIconView, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuMark,
+        AppMenuReason, AppMenuRole, AppMenuRow, AppMenuRowView, AppMenuShortcut, AppMenuSymbol,
+        BundleRunPath, ClipboardHeld, ClipboardKind, CursorShape, DocumentName, DragAt, DragItems,
+        DropOperation, DropSite, DropTarget, HandOverDocument, HandOverOutcome, HandOverTarget,
+        IconAsset, KeyboardMode, LayerDepth, MenuOutcome, MenuRefusal, OfferDrop, OfferedItem,
+        OpenTarget, PaneName, PickPurpose, PinchPhase, PointerAction, SaveFormat, SaveFormats,
+        TerrainPlate, TooltipText, WallpaperEntry, WindowEvent, WindowRegion, WindowRequest,
+        WindowSizeState, WindowSizing, WindowTitle, APP_BAR_CLICK_OFFSET, APP_BAR_MAX_WIRE_LEN,
+        APP_BAR_ROWS_OFFSET, APP_BAR_ROW_COUNT_OFFSET, APP_BAR_TEXT_LEN_OFFSET, APP_MENU_ENTRY_MAX,
         APP_MENU_KIND_SEPARATOR, APP_MENU_KIND_SUBMENU, APP_MENU_LABEL_MAX, APP_MENU_MAX_DEPTH,
         APP_MENU_MAX_ROWS, APP_MENU_MAX_TOTAL_ROWS, APP_MENU_REASON_MAX,
         APP_MENU_ROW_ENTRY_LEN_OFFSET, APP_MENU_ROW_ENTRY_SELECTED_OFFSET,
@@ -11862,18 +12459,19 @@ mod tests {
         DESKTOP_LAYER_MAX_SIDE_LOGICAL, DESKTOP_LAYER_MAX_SIDE_PHYSICAL, DRAG_EVENT_KIND_OFFSET,
         DRAG_EVENT_SERIAL_OFFSET, DRAG_EVENT_SHIFT_OFFSET, DRAG_EVENT_WINDOW_OFFSET,
         DRAG_EVENT_X_OFFSET, DRAG_FILETYPE_OFFSET, DRAG_FLAGS_OFFSET, DRAG_NAME_OFFSET, DRAG_TYPED,
-        DROP_TARGET_REPLY_FLAGS_OFFSET, HAND_OVER_FLAGS_OFFSET, HAND_OVER_GRANT_OFFSET,
-        HAND_OVER_MAX_WIRE_LEN, HAND_OVER_NAME_LEN_OFFSET, HAND_OVER_PANE,
-        HAND_OVER_PATH_LEN_OFFSET, HAND_OVER_RUN_PATH_MAX, HAND_OVER_WRITABLE, ICON_ASSET_MAX,
-        ITEMS_EVENT_DRAG_OFFSET, ITEMS_EVENT_SHIFT_OFFSET, LAYER_OPEN_DEPTH, LAYER_PLACE_DEPTH,
-        MENU_ANSWER_REVISION_OFFSET, MENU_CHOSEN_ITEM_OFFSET, MENU_CHOSEN_WIRE_END,
-        MENU_CLOSED_ITEM_OFFSET, MENU_CLOSED_OUTCOME_OFFSET, MENU_CLOSED_REFUSAL_OFFSET,
-        MENU_CLOSED_WIRE_END, MENU_TEXT_KIND_EMPTY, MENU_TEXT_REPLY_KIND_OFFSET,
-        MENU_TEXT_REPLY_LEN_OFFSET, MENU_TEXT_REPLY_TEXT_OFFSET, NAME_LIST_COUNT_OFFSET,
-        NAME_LIST_NAMES_OFFSET, OFFER_END_OPERATION_OFFSET, OPEN_LAYER_WIRE_LEN,
-        OPEN_MENU_ANCHOR_OFFSET, OPEN_MENU_MAX_WIRE_LEN, OPEN_MENU_MENU_OFFSET,
-        PICKED_NAME_REPLY_TEXT_OFFSET, PICK_NAME_LEN_OFFSET, PICK_NAME_OFFSET, PICK_PURPOSE_OFFSET,
-        PICK_PURPOSE_OPEN, PINCH_MODIFIERS_OFFSET, PINCH_PHASE_OFFSET, PLACE_LAYER_WIRE_LEN,
+        DROP_TARGET_REPLY_FLAGS_OFFSET, HAND_OVER_APPLICATION, HAND_OVER_FLAGS_OFFSET,
+        HAND_OVER_GRANT_OFFSET, HAND_OVER_KEY_OFFSET, HAND_OVER_MAX_WIRE_LEN,
+        HAND_OVER_NAME_LEN_OFFSET, HAND_OVER_PANE, HAND_OVER_PATH_LEN_OFFSET,
+        HAND_OVER_RUN_PATH_MAX, HAND_OVER_WRITABLE, ICON_ASSET_MAX, ITEMS_EVENT_DRAG_OFFSET,
+        ITEMS_EVENT_SHIFT_OFFSET, LAYER_OPEN_DEPTH, LAYER_PLACE_DEPTH, MENU_ANSWER_REVISION_OFFSET,
+        MENU_CHOSEN_ITEM_OFFSET, MENU_CHOSEN_WIRE_END, MENU_CLOSED_ITEM_OFFSET,
+        MENU_CLOSED_OUTCOME_OFFSET, MENU_CLOSED_REFUSAL_OFFSET, MENU_CLOSED_WIRE_END,
+        MENU_TEXT_KIND_EMPTY, MENU_TEXT_REPLY_KIND_OFFSET, MENU_TEXT_REPLY_LEN_OFFSET,
+        MENU_TEXT_REPLY_TEXT_OFFSET, NAME_LIST_COUNT_OFFSET, NAME_LIST_NAMES_OFFSET,
+        OFFER_END_OPERATION_OFFSET, OPEN_LAYER_WIRE_LEN, OPEN_MENU_ANCHOR_OFFSET,
+        OPEN_MENU_MAX_WIRE_LEN, OPEN_MENU_MENU_OFFSET, PICKED_NAME_REPLY_TEXT_OFFSET,
+        PICK_NAME_LEN_OFFSET, PICK_NAME_OFFSET, PICK_PURPOSE_OFFSET, PICK_PURPOSE_OPEN,
+        PINCH_MODIFIERS_OFFSET, PINCH_PHASE_OFFSET, PLACE_LAYER_WIRE_LEN,
         POINTER_MOTION_MODIFIERS_OFFSET, POINTER_MOTION_TIME_OFFSET, PRESENT_RECT_LEN,
         PRESENT_WIRE_LEN, PREVIEW_EVENT_OUTCOME_OFFSET, PREVIEW_EVENT_SIZE_OFFSET,
         PREVIEW_EVENT_SUBJECT_OFFSET, PREVIEW_SCREENSAVER_LEN_OFFSET, QUERY_CURSOR_SETS_WIRE_LEN,
@@ -11906,8 +12504,11 @@ mod tests {
     const OPEN_MENU_ROWS_OFFSET: usize = OPEN_MENU_MENU_OFFSET + TITLED_MENU_ROWS;
 
     use super::{
-        decode_offered_file_reply, encode_offered_file_reply, OFFERED_FILE_REPLY_TEXT_OFFSET,
-        OPEN_TARGET_KIND_DOCUMENT, OPEN_TARGET_REPLY_KIND_OFFSET, PLACE_DROPPED_GRANT_OFFSET,
+        decode_offered_file_reply, encode_offered_file_reply, RiscOsChoices, RiscOsMachine,
+        RiscOsProfile, RiscOsRole, OFFERED_FILE_REPLY_TEXT_OFFSET, OPEN_TARGET_CLAIMANT,
+        OPEN_TARGET_KIND_DOCUMENT, OPEN_TARGET_REPLY_CHOICES_END, OPEN_TARGET_REPLY_CHOICES_OFFSET,
+        OPEN_TARGET_REPLY_FLAGS_OFFSET, OPEN_TARGET_REPLY_GRANT_OFFSET,
+        OPEN_TARGET_REPLY_KIND_OFFSET, OPEN_TARGET_RUN, PLACE_DROPPED_GRANT_OFFSET,
         PLACE_DROPPED_NAME_LEN_OFFSET, WINDOW_OFFERED_FILE_REPLY_MAX,
     };
     use super::{
@@ -12738,6 +13339,15 @@ mod tests {
         visit(WindowRequest::LockScreen);
         visit(WindowRequest::TakeZoneStore);
         visit(WindowRequest::RequestDocumentsFolder { window_id: 9 });
+        visit(WindowRequest::QueryRiscOsApplications { filetype: 0xFFF });
+        visit(WindowRequest::RiscOsApplicationSeen { location: u64::MAX });
+        visit(WindowRequest::RememberRiscOsChoices {
+            application: core::num::NonZeroU32::MAX,
+            choices: super::RiscOsChoices {
+                profile: super::RiscOsProfile::Bits32,
+                machine: Some(super::RiscOsMachine::Archimedes),
+            },
+        });
         let words = |args: &[&str]| ElevateWords::new(args).expect("within bounds");
         let wide = [b'w'; ELEVATE_MAX_ARGV_BYTES / ELEVATE_MAX_ARGS];
         let wide = core::str::from_utf8(&wide).expect("ascii");
@@ -13558,6 +14168,35 @@ mod tests {
         assert_eq!(icon(1), AppMenuIconView::None);
         assert!(IconAsset::new("").is_err(), "an asset is named");
         assert!(IconAsset::new(&"a".repeat(ICON_ASSET_MAX + 1)).is_err());
+    }
+
+    /// A row draws a RISC OS application's sprite by naming its folder, which
+    /// is never read as a bundle; a row claiming both sources is refused.
+    #[test]
+    fn a_row_names_a_risc_os_application_by_its_folder() {
+        let mut menu = AppMenu::titled(label("Open With"));
+        let folder = "/Users/ada/Home/Apps/!Edit";
+        menu.push(AppMenuRow::Item(
+            AppMenuItem::new(
+                AppMenuItemId::new(1).expect("a valid id"),
+                label("Edit"),
+                AppMenuSymbol::Open,
+            )
+            .with_icon_riscos_application(IconPath::new(folder).expect("a valid path")),
+        ))
+        .expect("room for the row");
+        let frame = opening(&menu).frame();
+        let Ok(WindowRequest::OpenMenu { menu: back, .. }) = WindowRequest::from_bytes(&frame)
+        else {
+            panic!("the open decodes");
+        };
+        let AppMenuRowView::Item(item) = back.rows().next().expect("the row").0 else {
+            panic!("an item");
+        };
+        assert_eq!(item.icon, AppMenuIconView::RiscOsApplication(folder));
+        let mut both = frame;
+        both[OPEN_MENU_ROWS_OFFSET + APP_MENU_ROW_FLAGS_OFFSET] |= APP_MENU_ROW_FLAG_ASSET;
+        assert!(WindowRequest::from_bytes(&both).is_err(), "two sources");
     }
 
     /// The asset flag is a property of a chooseable row's picture: on a row
@@ -17444,7 +18083,7 @@ mod tests {
             "writable with no document"
         );
         let mut unknown = named.frame();
-        unknown[HAND_OVER_FLAGS_OFFSET] = 4;
+        unknown[HAND_OVER_FLAGS_OFFSET] = 8;
         assert_eq!(
             WindowRequest::from_bytes(&unknown),
             Err(Errno::OutOfRange),
@@ -17520,8 +18159,195 @@ mod tests {
     }
 
     #[test]
+    fn a_hand_over_carries_a_risc_os_application_or_a_document_for_a_registered_one() {
+        let granted = |name: &str, grant: u64, writable: bool| HandOverDocument {
+            name: DocumentName::new(name).expect("a valid name"),
+            grant: core::num::NonZeroU64::new(grant).expect("a handle"),
+            writable,
+        };
+        let application = WindowRequest::HandOverLaunch {
+            run_path: sample_run_path(),
+            target: HandOverTarget::Application(granted("!Edit", 9, true)),
+        };
+        assert_eq!(
+            WindowRequest::from_bytes(&application.frame()),
+            Ok(application)
+        );
+        let registered = WindowRequest::HandOverLaunch {
+            run_path: sample_run_path(),
+            target: HandOverTarget::RegisteredDocument {
+                document: granted("Letter,fff", 4, false),
+                application: core::num::NonZeroU32::new(17).expect("a key"),
+            },
+        };
+        assert_eq!(
+            WindowRequest::from_bytes(&registered.frame()),
+            Ok(registered)
+        );
+
+        let bare = || {
+            WindowRequest::HandOverLaunch {
+                run_path: sample_run_path(),
+                target: HandOverTarget::Bare,
+            }
+            .frame()
+        };
+        let mut keyed_folder = application.frame();
+        put_u32(&mut keyed_folder, HAND_OVER_KEY_OFFSET, 3);
+        let mut keyed_bare = bare();
+        put_u32(&mut keyed_bare, HAND_OVER_KEY_OFFSET, 3);
+        let mut ungranted_folder = bare();
+        ungranted_folder[HAND_OVER_FLAGS_OFFSET] = HAND_OVER_APPLICATION;
+        let unnamed_folder = WindowRequest::HandOverLaunch {
+            run_path: sample_run_path(),
+            target: HandOverTarget::Application(HandOverDocument {
+                name: DocumentName::new("").expect("empty"),
+                grant: core::num::NonZeroU64::new(9).expect("a handle"),
+                writable: false,
+            }),
+        }
+        .frame();
+        for (frame, why) in [
+            (keyed_folder, "a folder opens with no other application"),
+            (keyed_bare, "a key with nothing to open"),
+            (ungranted_folder, "a folder with no grant"),
+            (unnamed_folder, "a folder is named by its name"),
+        ] {
+            assert_eq!(
+                WindowRequest::from_bytes(&frame),
+                Err(Errno::OutOfRange),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_registry_requests_refuse_a_filetype_past_risc_os_s_a_zero_key_or_unknown_choices() {
+        let query = WindowRequest::QueryRiscOsApplications { filetype: 0xAFF };
+        assert_eq!(WindowRequest::from_bytes(&query.frame()), Ok(query));
+        let mut past = query.frame();
+        put_u16(&mut past, REQUEST_HEADER_LEN, 0x1000);
+        assert_eq!(WindowRequest::from_bytes(&past), Err(Errno::OutOfRange));
+
+        let seen = WindowRequest::RiscOsApplicationSeen { location: 0 }.frame();
+        assert_eq!(WindowRequest::from_bytes(&seen), Err(Errno::OutOfRange));
+
+        let remember = WindowRequest::RememberRiscOsChoices {
+            application: core::num::NonZeroU32::new(2).expect("a key"),
+            choices: RiscOsChoices::default(),
+        };
+        assert_eq!(WindowRequest::from_bytes(&remember.frame()), Ok(remember));
+        let frame = remember.frame();
+        for (at, value, why) in [
+            (REQUEST_HEADER_LEN, 0, "a zero key"),
+            (REQUEST_HEADER_LEN + 4, 3, "an unknown profile"),
+            (REQUEST_HEADER_LEN + 5, 9, "an unknown machine"),
+        ] {
+            let mut forged = frame;
+            if value == 0 {
+                put_u32(&mut forged, at, 0);
+            } else {
+                forged[at] = value;
+            }
+            assert_eq!(
+                WindowRequest::from_bytes(&forged),
+                Err(Errno::OutOfRange),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_registry_answer_carries_each_application_whole_and_refuses_a_forged_frame() {
+        use super::{
+            decode_riscos_applications_reply, decode_riscos_seen_reply,
+            encode_riscos_applications_reply, encode_riscos_seen_reply, RegisteredApplication,
+            RISCOS_APPLICATIONS_MAX, WINDOW_RISCOS_APPLICATIONS_REPLY_MAX,
+        };
+        let application = |key: u32, name: &str, icon: &str| RegisteredApplication {
+            key: core::num::NonZeroU32::new(key).expect("a key"),
+            name: DocumentName::new(name).expect("a name"),
+            icon: IconPath::new(icon).expect("a path"),
+        };
+        let wide = "n".repeat(crate::FS_NAME_MAX);
+        let deep = "p".repeat(ICON_PATH_MAX);
+        let mut many = alloc::vec![application(1, "!Edit", "/Users/ada/Home/!Edit")];
+        many.push(application(u32::MAX, &wide, &deep));
+        many.push(application(7, "!Draw", ""));
+        many.extend(
+            (9_u32..)
+                .take(RISCOS_APPLICATIONS_MAX)
+                .map(|key| application(key, "!X", "")),
+        );
+        let mut out = [0; WINDOW_RISCOS_APPLICATIONS_REPLY_MAX];
+        let mut slots = [RegisteredApplication::BLANK; RISCOS_APPLICATIONS_MAX];
+        let n = encode_riscos_applications_reply(&mut out, Ok(&many));
+        assert_eq!(
+            decode_riscos_applications_reply(&out[..n], &mut slots),
+            Ok(&many[..RISCOS_APPLICATIONS_MAX]),
+            "the first a reply holds, whole"
+        );
+        let n = encode_riscos_applications_reply(&mut out, Ok(&[]));
+        assert_eq!(
+            decode_riscos_applications_reply(&out[..n], &mut slots),
+            Ok(&[][..])
+        );
+        let n = encode_riscos_applications_reply(&mut out, Err(Errno::PermissionDenied));
+        assert_eq!(
+            decode_riscos_applications_reply(&out[..n], &mut slots),
+            Err(Errno::PermissionDenied)
+        );
+
+        let n = encode_riscos_applications_reply(&mut out, Ok(&many[..1]));
+        let decode = |frame: &[u8]| {
+            let mut slots = [RegisteredApplication::BLANK; RISCOS_APPLICATIONS_MAX];
+            decode_riscos_applications_reply(frame, &mut slots).map(<[_]>::len)
+        };
+        assert_eq!(
+            decode(&out[..n - 1]),
+            Err(Errno::BufferTooSmall),
+            "truncated"
+        );
+        assert_eq!(
+            decode(&out[..=n]),
+            Err(Errno::LengthOutOfRange),
+            "a byte past"
+        );
+        let mut forged = out;
+        forged[4] = u8::try_from(RISCOS_APPLICATIONS_MAX + 1).expect("a count");
+        assert_eq!(decode(&forged[..n]), Err(Errno::OutOfRange), "too many");
+        let mut forged = out;
+        put_u32(&mut forged, 5, 0);
+        assert_eq!(decode(&forged[..n]), Err(Errno::OutOfRange), "a zero key");
+        let mut forged = out;
+        forged[11] = 0xFF;
+        assert!(decode(&forged[..n]).is_err(), "a name that is not text");
+
+        let key = core::num::NonZeroU32::new(3).expect("a key");
+        let choices = RiscOsChoices {
+            profile: RiscOsProfile::Bits26,
+            machine: Some(RiscOsMachine::Archimedes),
+        };
+        let seen = encode_riscos_seen_reply(Ok((key, choices)));
+        assert_eq!(decode_riscos_seen_reply(&seen), Ok((key, choices)));
+        let refused = encode_riscos_seen_reply(Err(Errno::NotFound));
+        assert_eq!(decode_riscos_seen_reply(&refused), Err(Errno::NotFound));
+        assert_eq!(
+            decode_riscos_seen_reply(&seen[..9]),
+            Err(Errno::BufferTooSmall)
+        );
+        let mut unknown = seen;
+        unknown[8] = 7;
+        assert_eq!(decode_riscos_seen_reply(&unknown), Err(Errno::OutOfRange));
+    }
+
+    #[test]
     fn a_hand_over_reply_states_reached_not_running_or_a_refusal() {
-        for outcome in [HandOverOutcome::Reached, HandOverOutcome::NotRunning] {
+        for outcome in [
+            HandOverOutcome::Reached,
+            HandOverOutcome::NotRunning,
+            HandOverOutcome::Started,
+        ] {
             let frame = encode_hand_over_reply(Ok(outcome));
             assert_eq!(frame.len(), WINDOW_HAND_OVER_REPLY_LEN);
             assert_eq!(decode_hand_over_reply(&frame), Ok(outcome));
@@ -17584,6 +18410,101 @@ mod tests {
             Err(Errno::OutOfRange),
             "only a placed file says where it was dropped"
         );
+    }
+
+    #[test]
+    fn an_application_open_target_carries_its_role_its_key_and_the_user_s_choices() {
+        let mut out = [0u8; WINDOW_OPEN_TARGET_REPLY_MAX];
+        let choices = [
+            RiscOsChoices::default(),
+            RiscOsChoices {
+                profile: RiscOsProfile::Bits32,
+                machine: None,
+            },
+            RiscOsChoices {
+                profile: RiscOsProfile::Bits26,
+                machine: Some(RiscOsMachine::Archimedes),
+            },
+        ];
+        for (writable, role, key, choices) in [
+            (false, RiscOsRole::Resource, None, choices[0]),
+            (
+                true,
+                RiscOsRole::Run,
+                core::num::NonZeroU32::new(u32::MAX),
+                choices[1],
+            ),
+            (
+                false,
+                RiscOsRole::Claimant,
+                core::num::NonZeroU32::new(3),
+                choices[2],
+            ),
+        ] {
+            let application = OpenTarget::Application {
+                name: b"!Edit",
+                grant: 5,
+                writable,
+                role,
+                key,
+                choices,
+            };
+            let n = encode_open_target_reply(&mut out, Ok(Some(application)));
+            assert_eq!(decode_open_target_reply(&out[..n]), Ok(Some(application)));
+        }
+
+        let unnamed = OpenTarget::Application {
+            name: b"",
+            grant: 5,
+            writable: false,
+            role: RiscOsRole::Run,
+            key: None,
+            choices: RiscOsChoices::default(),
+        };
+        let n = encode_open_target_reply(&mut out, Ok(Some(unnamed)));
+        assert_eq!(decode_open_target_reply(&out[..n]), Err(Errno::OutOfRange));
+
+        let sound = OpenTarget::Application {
+            name: b"!Zarch",
+            grant: 5,
+            writable: false,
+            role: RiscOsRole::Run,
+            key: None,
+            choices: RiscOsChoices::default(),
+        };
+        let n = encode_open_target_reply(&mut out, Ok(Some(sound)));
+        for (at, value, why) in [
+            (OPEN_TARGET_REPLY_FLAGS_OFFSET, 8, "a flag outside the set"),
+            (
+                OPEN_TARGET_REPLY_FLAGS_OFFSET,
+                OPEN_TARGET_RUN | OPEN_TARGET_CLAIMANT,
+                "run and a claimant at once",
+            ),
+            (
+                OPEN_TARGET_REPLY_CHOICES_OFFSET,
+                3,
+                "a profile outside the set",
+            ),
+            (
+                OPEN_TARGET_REPLY_CHOICES_OFFSET + 1,
+                2,
+                "an unknown machine",
+            ),
+            (OPEN_TARGET_REPLY_CHOICES_END, 1, "a byte past the choices"),
+            (OPEN_TARGET_REPLY_GRANT_OFFSET, 0, "no delegation"),
+        ] {
+            let mut forged = out;
+            if value == 0 {
+                forged[at..at + 8].fill(0);
+            } else {
+                forged[at] = value;
+            }
+            assert_eq!(
+                decode_open_target_reply(&forged[..n]).err(),
+                Some(Errno::OutOfRange),
+                "{why}"
+            );
+        }
     }
 
     #[test]

@@ -298,8 +298,7 @@ const POOL_KEY: ([u8; TITLE], u64) = (folded(b"Free pool"), u64::MAX);
 
 /// How an area's pages are laid out.
 enum Shape {
-    /// From the base up, page by page; for a doubly mapped area, both
-    /// copies.
+    /// Page by page, where its [`Copies`] place them.
     Pages(Vec<Frame>),
     /// Wherever its owner claimed them, by page index from the base.
     Sparse {
@@ -311,13 +310,54 @@ enum Shape {
     Pmp(pmp::Pool),
 }
 
+/// Where an area laid out page by page maps its pages, against its base.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Copies {
+    /// From the base up.
+    Above,
+    /// Twice, abutting at the base: from the base up, and the first copy
+    /// below it.
+    Twice,
+    /// Below the base, ending there: a machine's screen memory, whose end
+    /// software takes to be fixed.
+    Below,
+}
+
+impl Copies {
+    /// Where page `index` of `count` lies from `base`: its copy from the
+    /// base up, and its copy below.
+    const fn places(self, base: u32, count: u32, index: u32) -> [Option<u32>; 2] {
+        let above = base + index * PAGE_SIZE;
+        let below = base - count * PAGE_SIZE + index * PAGE_SIZE;
+        match self {
+            Self::Above => [Some(above), None],
+            Self::Twice => [Some(above), Some(below)],
+            Self::Below => [None, Some(below)],
+        }
+    }
+
+    /// The bytes it reserves for a maximum of `max`.
+    const fn span(self, max: u32) -> u64 {
+        match self {
+            Self::Twice => 2 * max as u64,
+            Self::Above | Self::Below => max as u64,
+        }
+    }
+
+    /// Whether pages lie below the base, moving as the count changes.
+    const fn below(self) -> bool {
+        matches!(self, Self::Twice | Self::Below)
+    }
+}
+
 /// A dynamic area.
 pub struct Area {
     number: u32,
     title: Title,
-    /// The base as RISC OS reports it: for a doubly mapped area, where its
-    /// copies meet.
+    /// What its pages are placed against: its first byte, where the copies
+    /// of a doubly mapped area meet, or where one below it ends.
     base: u32,
+    copies: Copies,
     max: u32,
     flags: AreaFlags,
     /// The access its pages are mapped with, from its flags' privilege.
@@ -341,27 +381,27 @@ impl Area {
         u32::try_from(pages).unwrap_or(0) * PAGE_SIZE
     }
 
-    const fn doubly(&self) -> bool {
-        self.flags.has(AreaFlags::DOUBLY_MAPPED)
+    /// Where its page `index` lies now.
+    fn places(&self, index: u32) -> [Option<u32>; 2] {
+        self.copies
+            .places(self.base, self.size() / PAGE_SIZE, index)
     }
 
-    /// Where its page `index` lies, and its first copy's for a doubly mapped
-    /// area.
-    fn addresses(&self, index: u32) -> (u32, Option<u32>) {
-        let upper = self.base + index * PAGE_SIZE;
-        if self.doubly() {
-            let count = self.size() / PAGE_SIZE;
-            (upper, Some(lower_copy(self.base, count, index)))
-        } else {
-            (upper, None)
+    /// Where its page `index` lies as RISC OS reports it: from the base up
+    /// where it has that copy.
+    fn place(&self, index: u32) -> u32 {
+        let [above, below] = self.places(index);
+        above.or(below).unwrap_or(self.base)
+    }
+
+    /// The base as RISC OS reports it: an area below its base reports its
+    /// first byte.
+    fn reported_base(&self) -> u32 {
+        match self.copies {
+            Copies::Below => self.base - self.size(),
+            Copies::Above | Copies::Twice => self.base,
         }
     }
-}
-
-/// Where page `index` of a doubly mapped area based at `base` and `count`
-/// pages long has its first copy: below the base by the area's size.
-const fn lower_copy(base: u32, count: u32, index: u32) -> u32 {
-    base - count * PAGE_SIZE + index * PAGE_SIZE
 }
 
 /// An area's details (`OS_DynamicArea` 2, 7, 24 and 28).
@@ -748,7 +788,7 @@ impl Memory {
         Ok(Info {
             number,
             size: area.size(),
-            base: area.base,
+            base: area.reported_base(),
             flags: area.flags.0,
             max: area.max,
             handler: area.handler,
@@ -977,7 +1017,7 @@ impl Memory {
         let area = self.areas.area(id)?;
         let flags = area.flags.0 & AreaFlags::PAGE_BITS;
         let logical = match &area.shape {
-            Shape::Pages(_) => area.addresses(index).0,
+            Shape::Pages(_) => area.place(index),
             Shape::Sparse { .. } => area.base + index * PAGE_SIZE,
             Shape::Pmp(pool) => area.base + pool.window_of(index)? * PAGE_SIZE,
         };
@@ -994,10 +1034,10 @@ impl Memory {
             return None;
         };
         let size = area.size();
-        let (start, end) = if area.doubly() {
-            (area.base - size, area.base + size)
-        } else {
-            (area.base, area.base + size)
+        let (start, end) = match area.copies {
+            Copies::Above => (area.base, area.base + size),
+            Copies::Twice => (area.base - size, area.base + size),
+            Copies::Below => (area.base - size, area.base),
         };
         (start..end).contains(&address).then_some(end)
     }

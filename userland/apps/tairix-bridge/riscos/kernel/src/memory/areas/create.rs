@@ -9,8 +9,8 @@ use super::super::guest::{Guest, Service};
 use super::super::layout::HIGH_ZERO_PAGE;
 use super::super::{Bits, Memory};
 use super::{
-    access_privilege, lower_copy, name_key, signature, Area, AreaError, AreaFlags, Handler, Id,
-    Key, Shape, Title, MOST_AREAS, QUICK, SYSTEM, TITLE,
+    access_privilege, name_key, signature, Area, AreaError, AreaFlags, Copies, Handler, Id, Key,
+    Shape, Title, MOST_AREAS, QUICK, SCREEN, SYSTEM, TITLE,
 };
 
 /// The id a reservation carries when it is the kernel's own part of the
@@ -46,6 +46,7 @@ pub struct Create<'a> {
 struct Made {
     max: u32,
     base: u32,
+    copies: Copies,
     flags: AreaFlags,
     access: Access,
     handler: Option<Handler>,
@@ -194,13 +195,20 @@ impl Memory {
         let inside = self.placements(caller).into_iter().flatten().any(|window| {
             u64::from(window.start) <= range.start && range.end <= u64::from(window.end)
         });
-        if !inside
-            || self
-                .areas
-                .reserved
-                .overlapping(range.clone())
-                .next()
-                .is_some()
+        if !inside {
+            return Err(AreaError::OverlappingAreas);
+        }
+        self.may_overlap_nothing(range)
+    }
+
+    /// Refuses a reservation that meets another.
+    fn may_overlap_nothing(&self, range: &Range<u64>) -> Result<(), AreaError> {
+        if self
+            .areas
+            .reserved
+            .overlapping(range.clone())
+            .next()
+            .is_some()
         {
             return Err(AreaError::OverlappingAreas);
         }
@@ -245,26 +253,38 @@ impl Memory {
         Ok(privilege)
     }
 
-    /// The reservation of an area of `max` bytes made with `flags`: the
-    /// caller's base, or one placed for it; none for an area of no logical
+    /// How an area asked for with `flags` lays its pages out, and its base:
+    /// the screen in a layout that places it lies below the end of the
+    /// layout's screen range, no further than the range; an area that asks
+    /// is mapped twice; any other lies from its base.
+    fn copies(&self, request: &Create<'_>, flags: AreaFlags) -> (Copies, Option<u32>) {
+        match &self.layout.screen {
+            Some(range) if request.number == Some(SCREEN) => (Copies::Below, Some(range.end)),
+            _ if flags.has(AreaFlags::DOUBLY_MAPPED) => (Copies::Twice, request.base),
+            _ => (Copies::Above, request.base),
+        }
+    }
+
+    /// The reservation of an area of `max` bytes laid out as `copies` from
+    /// `base`, or from a base placed for it; none for an area of no logical
     /// size.
     fn reservation(
         &self,
-        request: &Create<'_>,
-        flags: AreaFlags,
+        caller: Bits,
+        copies: Copies,
+        base: Option<u32>,
         max: u32,
     ) -> Result<Range<u64>, AreaError> {
         if max == 0 {
             return Ok(0..0);
         }
-        let doubly = flags.has(AreaFlags::DOUBLY_MAPPED);
-        let span = u64::from(max) * if doubly { 2 } else { 1 };
-        let start = match request.base {
+        let span = copies.span(max);
+        let start = match base {
             Some(base) => {
                 if !base.is_multiple_of(PAGE_SIZE) {
                     return Err(AreaError::AreaNotOnPageBoundary);
                 }
-                let start = if doubly {
+                let start = if copies.below() {
                     base.checked_sub(max).ok_or(AreaError::OverlappingAreas)?
                 } else {
                     base
@@ -273,10 +293,16 @@ impl Memory {
                 if range.end > 1 << 32 {
                     return Err(AreaError::OverlappingAreas);
                 }
-                self.may_reserve(&range, request.caller)?;
+                // The layout places a screen below its end, outside the
+                // windows a program's areas go in.
+                if copies == Copies::Below {
+                    self.may_overlap_nothing(&range)?;
+                } else {
+                    self.may_reserve(&range, caller)?;
+                }
                 u64::from(start)
             }
-            None => self.place(span, request.caller)?,
+            None => self.place(span, caller)?,
         };
         Ok(start..start + span)
     }
@@ -323,8 +349,13 @@ impl Memory {
         if request.size != 0 && self.areas.resizing {
             return Err(AreaError::NotAllMoved);
         }
-        let flags = normalised(AreaFlags(request.flags));
-        let max = self.area_max(request, flags);
+        let mut flags = normalised(AreaFlags(request.flags));
+        let (copies, base) = self.copies(request, flags);
+        let mut max = self.area_max(request, flags);
+        if let (Copies::Below, Some(range)) = (copies, &self.layout.screen) {
+            flags.0 &= !AreaFlags::DOUBLY_MAPPED;
+            max = max.min(range.end - range.start);
+        }
         // An initial size past the most it may reach is refused as its grow
         // would refuse it, before anything is reserved.
         let size = request
@@ -332,9 +363,8 @@ impl Memory {
             .checked_next_multiple_of(PAGE_SIZE)
             .filter(|&size| size <= max)
             .ok_or(AreaError::NotAllMoved)?;
-        let reserved = self.reservation(request, flags, max)?;
-        let doubly = flags.has(AreaFlags::DOUBLY_MAPPED);
-        let base = u32::try_from(if doubly {
+        let reserved = self.reservation(request.caller, copies, base, max)?;
+        let base = u32::try_from(if copies.below() {
             reserved.start + u64::from(max)
         } else {
             reserved.start
@@ -364,6 +394,7 @@ impl Memory {
         let made = Made {
             max,
             base,
+            copies,
             flags,
             access,
             handler,
@@ -408,6 +439,7 @@ impl Memory {
         }
         guest.service(self, Service::DynamicAreaCreate { area: number });
         self.areas.note(number, signature::CREATED);
+        let base = self.areas.area_at(key).map_or(base, Area::reported_base);
         Ok(Created { number, base, max })
     }
 
@@ -462,6 +494,7 @@ impl Memory {
         let made = Made {
             max,
             base: range.start,
+            copies: Copies::Above,
             flags,
             access,
             handler: Some(handler),
@@ -557,6 +590,7 @@ impl Memory {
             number,
             title,
             base: made.base,
+            copies: made.copies,
             max: made.max,
             flags: made.flags,
             access: made.access,
@@ -610,24 +644,21 @@ impl Memory {
         }
     }
 
-    /// Unmaps and frees every page of a contiguous or doubly mapped area,
-    /// asking no handler.
+    /// Unmaps and frees every page of an area laid out page by page, asking
+    /// no handler.
     fn discard_pages(&mut self, id: Id) {
         let Some(area) = self.areas.area_mut(id) else {
             return;
         };
-        let (base, doubly) = (area.base, area.doubly());
+        let (base, copies) = (area.base, area.copies);
         let Shape::Pages(list) = &mut area.shape else {
             return;
         };
         let pages = core::mem::take(list);
         let count = u32::try_from(pages.len()).unwrap_or(0);
         for (index, &frame) in (0u32..).zip(&pages) {
-            let _ = self.mmu.unmap(Table::Global, base + index * PAGE_SIZE);
-            if doubly {
-                let _ = self
-                    .mmu
-                    .unmap(Table::Global, lower_copy(base, count, index));
+            for address in copies.places(base, count, index).into_iter().flatten() {
+                let _ = self.mmu.unmap(Table::Global, address);
             }
             self.pages.free(frame);
         }

@@ -2590,6 +2590,15 @@ mod program {
                         None => handed.drop_file(),
                     }
                 }
+                Opened::Application { name, grant, .. } => {
+                    drop(File::from_delegation(grant));
+                    app::report(
+                        APP_NAME,
+                        format_args!(
+                            "{name} is a RISC OS application, which a machine here does not run"
+                        ),
+                    );
+                }
                 Opened::Path(_) | Opened::Image(_) | Opened::Pane(_) => {}
             }
         }

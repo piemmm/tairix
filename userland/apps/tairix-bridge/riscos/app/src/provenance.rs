@@ -1,8 +1,8 @@
 //! Which session a launch runs in (`plans/RISCOS-EMULATOR.md` decision 9,
-//! §15.3): the shared one for a file from the user's own storage — the
-//! documents folder's volume — and an isolated one of its own for anything
-//! else, unless the user runs it in the shared session; isolating every
-//! launch withdraws that choice.
+//! §15.3): the shared one for a launch whose code all comes from the user's
+//! own storage — the documents folder's volume — and an isolated one of its
+//! own for anything else, unless the user runs it in the shared session;
+//! isolating every launch withdraws that choice.
 
 /// A volume's identity, as a file's stat names it: all zeros for a backing
 /// with none.
@@ -26,18 +26,21 @@ pub enum Placement {
     Isolated,
 }
 
-/// Where a file on `volume` runs when asked `asked`, the documents folder on
-/// `documents` where it was granted, every launch isolated where
-/// `isolate_all`.
+/// Where a launch running code from each of `volumes` runs when asked
+/// `asked`, the documents folder on `documents` where it was granted, every
+/// launch isolated where `isolate_all`: one from no volume at all is the
+/// user's own on no evidence, so it is not.
 #[must_use]
 pub fn placement(
-    volume: Volume,
+    volumes: impl IntoIterator<Item = Volume>,
     documents: Option<Volume>,
     asked: Asked,
     isolate_all: bool,
 ) -> Placement {
-    let known = volume != Volume::default();
-    let own = known && documents == Some(volume);
+    let mut volumes = volumes.into_iter().peekable();
+    let some = volumes.peek().is_some();
+    let own =
+        some && volumes.all(|volume| volume != Volume::default() && documents == Some(volume));
     if isolate_all || !(own || asked == Asked::Shared) {
         Placement::Isolated
     } else {
@@ -113,20 +116,40 @@ mod tests {
 
     #[test]
     fn a_file_on_the_documents_folder_s_volume_runs_in_the_shared_session() {
-        let at = |volume| placement(volume, Some(OWN), Asked::ByProvenance, false);
+        let at = |volume| placement([volume], Some(OWN), Asked::ByProvenance, false);
         assert_eq!(at(OWN), Placement::Shared);
         assert_eq!(at(REMOVABLE), Placement::Isolated);
         assert_eq!(at(UNKNOWN), Placement::Isolated, "no known provenance");
     }
 
     #[test]
+    fn a_launch_is_the_user_s_own_only_where_all_its_code_is() {
+        let at = |volumes: &[Volume]| {
+            placement(
+                volumes.iter().copied(),
+                Some(OWN),
+                Asked::ByProvenance,
+                false,
+            )
+        };
+        assert_eq!(at(&[OWN, OWN]), Placement::Shared);
+        assert_eq!(
+            at(&[REMOVABLE, OWN]),
+            Placement::Isolated,
+            "a document of the user's own run by an application from a stick"
+        );
+        assert_eq!(at(&[OWN, UNKNOWN]), Placement::Isolated);
+        assert_eq!(at(&[]), Placement::Isolated, "no code, no evidence");
+    }
+
+    #[test]
     fn with_no_documents_folder_nothing_is_the_user_s_own() {
         assert_eq!(
-            placement(OWN, None, Asked::ByProvenance, false),
+            placement([OWN], None, Asked::ByProvenance, false),
             Placement::Isolated
         );
         assert_eq!(
-            placement(UNKNOWN, Some(UNKNOWN), Asked::ByProvenance, false),
+            placement([UNKNOWN], Some(UNKNOWN), Asked::ByProvenance, false),
             Placement::Isolated,
             "a folder of no identity vouches for nothing"
         );
@@ -136,7 +159,7 @@ mod tests {
     fn the_user_may_run_anything_in_the_shared_session() {
         for volume in [OWN, REMOVABLE, UNKNOWN] {
             assert_eq!(
-                placement(volume, Some(OWN), Asked::Shared, false),
+                placement([REMOVABLE, volume], Some(OWN), Asked::Shared, false),
                 Placement::Shared
             );
         }
@@ -164,7 +187,7 @@ mod tests {
         for asked in [Asked::ByProvenance, Asked::Shared] {
             for volume in [OWN, REMOVABLE, UNKNOWN] {
                 assert_eq!(
-                    placement(volume, Some(OWN), asked, true),
+                    placement([volume], Some(OWN), asked, true),
                     Placement::Isolated
                 );
             }

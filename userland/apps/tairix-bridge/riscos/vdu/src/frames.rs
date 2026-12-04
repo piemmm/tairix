@@ -1,9 +1,10 @@
 //! Frames: the screen's vertical syncs on the monotonic clock at the mode's
-//! frame rate, counted on the clock's interrupt. Each raises the vertical
-//! sync event, counts the flashing colours down to their change and ends an
-//! `OS_Byte` 19 wait; the interrupt turns the hourglass over too. Nothing is
-//! timed while nothing waits for a frame: a deadline is given only for a
-//! flash due, the event enabled, or the hourglass appearing or turning over.
+//! frame rate, counted on the clock's interrupt. Each latches what the chips
+//! hold for it, raises the vertical sync event, counts the flashing colours
+//! down to their change and ends an `OS_Byte` 19 wait; the interrupt turns
+//! the hourglass over too. Nothing is timed while nothing waits for a frame:
+//! a deadline is given only for a flash due, the event enabled, a change the
+//! chips hold, or the hourglass appearing or turning over.
 
 use tairix_riscos_kernel::byte::var;
 use tairix_riscos_kernel::os::{Fail, Os, Regs, Unwind};
@@ -60,6 +61,7 @@ pub(crate) fn frames(os: &mut Os<'_>) -> Result<(), Unwind> {
         return Ok(());
     };
     for _ in 0..elapsed.min(CATCH_UP) {
+        os.vertical_sync();
         if flashing {
             flash_frame(os);
         }
@@ -111,10 +113,10 @@ fn flash_frame(os: &mut Os<'_>) {
 }
 
 /// When the drivers' next timed work falls due: the frame the flash changes
-/// at, or the next frame while the vertical sync event is enabled, and the
-/// hourglass appearing or turning over.
+/// at, or the next frame while the vertical sync event is enabled or the
+/// chips hold a change for it, and the hourglass appearing or turning over.
 pub(crate) fn deadline(os: &mut Os<'_>) -> Option<u64> {
-    let event = os.event_enabled(VSYNC_EVENT);
+    let event = os.event_enabled(VSYNC_EVENT) || os.chips_waiting();
     let counter = u64::from(os.byte_var(var::FLASH_COUNTER).max(1));
     read(os, |vdu, os| {
         let rate = vdu.screen.frame_rate;

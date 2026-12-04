@@ -41,7 +41,8 @@ use alloc::string::String;
 use tairix_abi::window_ipc::{
     AppMenu, AppMenuEntry, AppMenuEntryText, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuMark,
     AppMenuReason, AppMenuRole, AppMenuRow, AppMenuShortcut, AppMenuSymbol, IconPath,
-    APP_MENU_LABEL_MAX,
+    RegisteredApplication, RiscOsChoices, RiscOsProfile, APP_MENU_LABEL_MAX,
+    RISCOS_APPLICATIONS_MAX,
 };
 use tairix_abi::Errno;
 use tairix_icon::IconKind;
@@ -419,6 +420,9 @@ pub enum ContextCommand {
     /// Activate the selected entry — descend, launch a bundle, open a file, or
     /// mount a disk image ([`activate_selected`](Browser::activate_selected)).
     Open,
+    /// Browse the selected application — a bundle or a RISC OS application —
+    /// as the folder it also is ([`BundleIntent::Browse`](crate::BundleIntent::Browse)).
+    OpenAsFolder,
     /// Choose an application to open the selected regular file with, from the
     /// installed bundles whose declared associations claim the file's type
     /// ([`applications_for`](crate::open_with::applications_for)). Offered only
@@ -470,6 +474,7 @@ pub enum ContextCommand {
 /// [`TOOLBAR_COMMANDS`]).
 pub const CONTEXT_COMMANDS: &[ContextCommand] = &[
     ContextCommand::Open,
+    ContextCommand::OpenAsFolder,
     ContextCommand::OpenWith,
     ContextCommand::MountReadOnly,
     ContextCommand::Eject,
@@ -492,6 +497,7 @@ impl ContextCommand {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Open => "Open",
+            Self::OpenAsFolder => "Open as Folder",
             Self::OpenWith => "Open With\u{2026}",
             Self::MountReadOnly => "Mount Read-Only",
             Self::Eject => "Eject",
@@ -514,6 +520,7 @@ impl ContextCommand {
     pub const fn shortcut(self) -> &'static str {
         match self {
             Self::Open => "Enter",
+            Self::OpenAsFolder => "Shift+Enter",
             // Open With…, Mount Read-Only, Eject and Empty Trash bind no
             // keyboard accelerator, so they advertise none; the menu's own
             // traversal is how a keyboard reaches them.
@@ -536,6 +543,7 @@ impl ContextCommand {
         matches!(
             self,
             Self::Open
+                | Self::OpenAsFolder
                 | Self::OpenWith
                 | Self::MountReadOnly
                 | Self::Eject
@@ -588,6 +596,7 @@ impl ContextCommand {
     pub const fn symbol(self) -> AppMenuSymbol {
         match self {
             Self::Open => AppMenuSymbol::Open,
+            Self::OpenAsFolder => AppMenuSymbol::OpenFolder,
             Self::OpenWith => AppMenuSymbol::OpenWith,
             Self::MountReadOnly | Self::Eject => AppMenuSymbol::Drive,
             Self::GetInfo => AppMenuSymbol::Properties,
@@ -618,6 +627,15 @@ pub enum ContextChoice {
     /// quick candidates, in their ranked order — was chosen from the
     /// "Open With…" submenu.
     OpenWithCandidate(usize),
+    /// The RISC OS application at this index of the registry's answer the
+    /// menu was given was chosen from the "Open With…" submenu.
+    OpenWithRiscOs(usize),
+    /// The chosen RISC OS application's Machine Mode row was chosen: run it
+    /// in machine mode, or no longer.
+    RiscOsMachineMode,
+    /// The chosen RISC OS application is to run on this profile, chosen from
+    /// Processor ▸.
+    RiscOsProfile(RiscOsProfile),
     /// New ▸ Folder was chosen.
     NewFolder,
     /// The document at this index of the list the menu was built from was
@@ -639,8 +657,26 @@ const RENAME_COMMIT: usize = CONTEXT_COMMANDS.len();
 /// candidates, so the ids after it do not move with how many there are.
 const FIRST_CANDIDATE: usize = RENAME_COMMIT + 1;
 
+/// The profiles Processor ▸ offers, in the order its rows are numbered.
+const RISCOS_PROFILES: [RiscOsProfile; 3] = [
+    RiscOsProfile::Declared,
+    RiscOsProfile::Bits26,
+    RiscOsProfile::Bits32,
+];
+
+/// The first RISC OS application's id, its block as long as a registry
+/// answer is.
+const FIRST_RISCOS: usize = FIRST_CANDIDATE + OPEN_WITH_QUICK_MAX;
+
+/// The id the chosen RISC OS application's Machine Mode row answers with.
+const RISCOS_MACHINE_MODE: usize = FIRST_RISCOS + RISCOS_APPLICATIONS_MAX;
+
+/// The id Processor ▸'s first profile answers with, the rest following in
+/// [`RISCOS_PROFILES`] order.
+const FIRST_RISCOS_PROFILE: usize = RISCOS_MACHINE_MODE + 1;
+
 /// The id New ▸ Folder answers with.
-const NEW_FOLDER: usize = FIRST_CANDIDATE + OPEN_WITH_QUICK_MAX;
+const NEW_FOLDER: usize = FIRST_RISCOS_PROFILE + RISCOS_PROFILES.len();
 
 /// The id the first of Display ▸'s displays answers with, the rest following
 /// in [`ViewMode::ALL`] order. They come before the documents, whose count is
@@ -787,8 +823,8 @@ const NEW_FOLDER_SHORTCUT: &str = "Ctrl+Shift+N";
 ///
 /// The exact inverse of the numbering [`context_menu`] assigns: the commands
 /// in [`CONTEXT_COMMANDS`] order, the Rename row's field, the quick
-/// candidates, New ▸ Folder, the displays, every sort key, both sort
-/// directions, then the New ▸ documents. A candidate's or a document's index
+/// candidates, the registry's RISC OS applications, New ▸ Folder, the
+/// displays, every sort key, both sort directions, then the New ▸ documents. A candidate's or a document's index
 /// is its position in the list the menu was *given*, not among the rows that
 /// fitted, and a key's is its place in [`SortKey::ALL`], not among the keys a
 /// listing offers, so neither a row the plate could not seat nor a listing of
@@ -802,7 +838,12 @@ pub fn context_choice_from_item(item: AppMenuItemId) -> Option<ContextChoice> {
     Some(match index {
         RENAME_COMMIT => ContextChoice::RenameCommit,
         NEW_FOLDER => ContextChoice::NewFolder,
-        _ if index < NEW_FOLDER => ContextChoice::OpenWithCandidate(index - FIRST_CANDIDATE),
+        RISCOS_MACHINE_MODE => ContextChoice::RiscOsMachineMode,
+        _ if index < FIRST_RISCOS => ContextChoice::OpenWithCandidate(index - FIRST_CANDIDATE),
+        _ if index < RISCOS_MACHINE_MODE => ContextChoice::OpenWithRiscOs(index - FIRST_RISCOS),
+        _ if index < NEW_FOLDER => {
+            ContextChoice::RiscOsProfile(*RISCOS_PROFILES.get(index - FIRST_RISCOS_PROFILE)?)
+        }
         _ if index < FIRST_SORT_KEY => {
             ContextChoice::Display(*ViewMode::ALL.get(index - FIRST_DISPLAY)?)
         }
@@ -841,6 +882,13 @@ pub struct ContextQuick<'a> {
     /// gesture keeps them to launch what a row names; a plate offers at most
     /// [`OPEN_WITH_QUICK_MAX`].
     pub candidates: &'a [OpenWithCandidate],
+    /// The RISC OS applications the desktop's registry knows to claim the
+    /// selection's filetype, offered below every signed claim with their
+    /// sprites.
+    pub riscos: &'a [RegisteredApplication],
+    /// What the user chose for the chosen RISC OS application, where the
+    /// desktop's registry keeps it: its rows show and change them.
+    pub riscos_choices: Option<RiscOsChoices>,
     /// The documents New ▸ offers after Folder
     /// ([`blank_documents`](crate::open_with::blank_documents)).
     pub documents: &'a [BlankDocument],
@@ -936,15 +984,23 @@ pub fn context_menu(
         let enabled = reason.is_empty();
         let item = command_item(index, command, reason, (quick.chosen, model.endings))?;
         push_on(&mut menu, &AppMenuRow::Item(item), plate)?;
-        if command == ContextCommand::OpenWith && enabled && !quick.candidates.is_empty() {
+        if command == ContextCommand::OpenWith
+            && enabled
+            && !(quick.candidates.is_empty() && quick.riscos.is_empty())
+        {
             open_with_row = Some(menu.len() - 1);
         }
+    }
+    if let (Some(choices), true) = (quick.riscos_choices, selected) {
+        push_riscos_choices(&mut menu, selection_row, choices)?;
     }
     push_display_rows(&mut menu, display_row, model.display)?;
     push_sort_rows(&mut menu, display_row, model.sort, model.sort_keys)?;
     push_new_rows(&mut menu, new_row, quick.documents)?;
     if let Some(parent) = open_with_row {
         push_candidates(&mut menu, parent, quick.candidates)?;
+        let signed = !quick.candidates.is_empty();
+        push_riscos_candidates(&mut menu, parent, (quick.riscos, signed))?;
     }
     Ok(menu)
 }
@@ -1321,6 +1377,100 @@ fn push_candidates(
     Ok(())
 }
 
+/// The label of Processor ▸, which also titles its plate.
+const PROCESSOR_LABEL: &str = "Processor";
+
+/// The label of the Machine Mode row.
+const MACHINE_MODE_LABEL: &str = "Machine Mode";
+
+/// Push a RISC OS application's choices under the selection's plate
+/// `parent`, after a rule: Machine Mode, checked where it is chosen, and
+/// Processor ▸, the profile chosen marked as the group's choice. Each row is
+/// kept up as it is chosen, as a setting's is.
+fn push_riscos_choices(
+    menu: &mut AppMenu,
+    parent: usize,
+    choices: RiscOsChoices,
+) -> Result<(), Errno> {
+    menu.push_under(AppMenuRow::Separator, parent)?;
+    let mut machine = AppMenuItem::new(
+        item_id(RISCOS_MACHINE_MODE)?,
+        AppMenuLabel::new(MACHINE_MODE_LABEL)?,
+        AppMenuSymbol::Application,
+    )
+    .repeatable();
+    if choices.machine.is_some() {
+        machine = machine.with_mark(AppMenuMark::Check);
+    }
+    menu.push_under(AppMenuRow::Item(machine), parent)?;
+    menu.push_under(
+        AppMenuRow::Submenu {
+            label: AppMenuLabel::new(PROCESSOR_LABEL)?,
+            enabled: true,
+            symbol: AppMenuSymbol::Application,
+            reason: AppMenuReason::EMPTY,
+        },
+        parent,
+    )?;
+    let processor = menu.len() - 1;
+    for (index, profile) in RISCOS_PROFILES.into_iter().enumerate() {
+        let mut item = AppMenuItem::new(
+            item_id(FIRST_RISCOS_PROFILE + index)?,
+            AppMenuLabel::new(profile_label(profile))?,
+            AppMenuSymbol::Application,
+        )
+        .repeatable();
+        if profile == choices.profile {
+            item = item.with_mark(AppMenuMark::Radio);
+        }
+        menu.push_under(AppMenuRow::Item(item), processor)?;
+    }
+    Ok(())
+}
+
+/// The label Processor ▸ offers `profile` under.
+const fn profile_label(profile: RiscOsProfile) -> &'static str {
+    match profile {
+        RiscOsProfile::Declared => "As the Program Declares",
+        RiscOsProfile::Bits26 => "26-bit",
+        RiscOsProfile::Bits32 => "32-bit",
+    }
+}
+
+/// The RISC OS applications `riscos` under the Open With row `parent`, below
+/// the `signed` claims where there are any: each by its name without the `!`
+/// RISC OS's Filer shows it with, drawn by its own sprite where its path
+/// fits.
+fn push_riscos_candidates(
+    menu: &mut AppMenu,
+    parent: usize,
+    (riscos, signed): (&[RegisteredApplication], bool),
+) -> Result<(), Errno> {
+    for (index, application) in riscos.iter().take(RISCOS_APPLICATIONS_MAX).enumerate() {
+        let name = application.name.as_str();
+        let Ok(label) = AppMenuLabel::new(name.strip_prefix('!').unwrap_or(name)) else {
+            continue;
+        };
+        let icon = application.icon.as_str();
+        if menu.text_remaining() < label.as_str().len() {
+            break;
+        }
+        if index == 0 && signed {
+            menu.push_under(AppMenuRow::Separator, parent)?;
+        }
+        let mut item = AppMenuItem::new(
+            item_id(FIRST_RISCOS + index)?,
+            label,
+            AppMenuSymbol::Application,
+        );
+        if !icon.is_empty() && menu.text_remaining() >= label.as_str().len() + icon.len() {
+            item = item.with_icon_riscos_application(application.icon);
+        }
+        menu.push_under(AppMenuRow::Item(item), parent)?;
+    }
+    Ok(())
+}
+
 /// The enable state of the file-manager context menu, taken from a [`Browser`]
 /// and the app's held clipboard.
 ///
@@ -1337,6 +1487,9 @@ pub struct ContextMenuModel {
     /// wants a regular file) reads the same classification every other
     /// surface does.
     chosen: Option<EntryKind>,
+    /// Whether that entry is an application that is also a folder: a bundle
+    /// or a RISC OS application, or a link to one.
+    program_folder: bool,
     /// How many entries the set verbs — cut, copy, delete — act on.
     selected: usize,
     /// How many entries the listing holds, which Select All needs to know
@@ -1409,6 +1562,9 @@ impl ContextMenuModel {
     pub fn for_browser<S: DirectorySource>(browser: &Browser<S>, has_clipboard: bool) -> Self {
         Self {
             chosen: browser.chosen_entry().map(Entry::kind),
+            program_folder: browser
+                .chosen_entry()
+                .is_some_and(|entry| entry.kind().is_bundle() || entry.is_riscos_application()),
             selected: browser.selection().len(),
             listed: browser.entries().len(),
             has_clipboard,
@@ -1492,6 +1648,11 @@ impl ContextMenuModel {
             ContextCommand::Open | ContextCommand::Rename | ContextCommand::GetInfo => {
                 single().map_or_else(|reason| reason, |_| "")
             }
+            ContextCommand::OpenAsFolder => match single() {
+                Err(reason) => reason,
+                Ok(_) if self.program_folder => "",
+                Ok(_) => "only an application opens as a folder",
+            },
             // Open With… offers a chooser of applications, which only a regular
             // file has: a directory descends and a bundle launches itself, so
             // neither has an application to pick. A link offers the chooser

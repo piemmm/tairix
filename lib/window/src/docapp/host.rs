@@ -3282,6 +3282,15 @@ impl<A: DocumentApp> Host<A> {
                 name,
                 grant,
             } => self.placed(window_id, pointer_point(at.0, at.1), name, grant),
+            // Let go at once, so no delegation is left pending for this
+            // process's life.
+            Target::Application { name, grant, .. } => {
+                drop(Handle::from_delegation(grant));
+                self.report(format!(
+                    "{name} was handed over to run, but {} runs nothing",
+                    A::NAME
+                ));
+            }
         }
     }
 

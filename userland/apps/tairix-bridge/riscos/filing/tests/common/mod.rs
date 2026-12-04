@@ -11,8 +11,9 @@ pub mod served;
 use tairix_riscos_filing::filecore::{code, numbered};
 use tairix_riscos_filing::ramfs;
 use tairix_riscos_kernel::corpus::StillHost;
-use tairix_riscos_kernel::memory::layout::RISC_OS_5;
+use tairix_riscos_kernel::memory::layout::{Layout, RISC_OS_5, SHARED};
 use tairix_riscos_kernel::memory::policy::Ceiling;
+use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::memory::RAM_DISC as AREA;
 use tairix_riscos_kernel::os::{Config, Fail, Host, Kernel, Os, Outcome, Regs};
 use tairix_riscos_kernel::swi::os::{CHANGE_DYNAMIC_AREA, CLI, FILE, GET_ENV};
@@ -22,6 +23,9 @@ use tairix_riscos_kernel::swi::X;
 /// RamFS's number.
 pub const FILECORE_NOT_FOUND: u32 = numbered(ramfs::NUMBER as u32, code::NOT_FOUND);
 
+/// The RAM a test's session may grow to.
+const RAM: u64 = 256 * 1024 * 1024;
+
 /// A session booted afresh with this crate's modules.
 pub fn kernel() -> Kernel {
     kernel_on(Box::new(StillHost))
@@ -29,17 +33,22 @@ pub fn kernel() -> Kernel {
 
 /// As [`kernel`], on `host`.
 pub fn kernel_on(host: Box<dyn Host>) -> Kernel {
-    configured(host, 256 * 1024 * 1024)
+    configured(host, RAM, &RISC_OS_5)
 }
 
 /// As [`kernel`], in a machine of `bytes`.
 pub fn kernel_in(bytes: u64) -> Kernel {
-    configured(Box::new(StillHost), bytes)
+    configured(Box::new(StillHost), bytes, &RISC_OS_5)
 }
 
-fn configured(host: Box<dyn Host>, bytes: u64) -> Kernel {
+/// As [`kernel`], in the shared session's layout, which admits 26-bit code.
+pub fn kernel_shared() -> Kernel {
+    configured(Box::new(StillHost), RAM, &SHARED)
+}
+
+fn configured(host: Box<dyn Host>, bytes: u64, layout: &'static Layout) -> Kernel {
     let config = Config {
-        layout: &RISC_OS_5,
+        layout,
         ceiling: Ceiling::derive(bytes),
         memo_pages: 16,
         host,
@@ -51,6 +60,8 @@ fn configured(host: Box<dyn Host>, bytes: u64) -> Kernel {
         log: &tairix_log::DiscardSink,
         cache_key: tairix_hash::HashSeed::UNKEYED,
         show: None,
+        machine: None,
+        chips: None,
     };
     Kernel::new(config).expect("a kernel")
 }
@@ -133,7 +144,12 @@ pub fn ram_disc(os: &mut Os<'_>) {
 /// A session with a RAM disc and an application slot of `bytes`, as the
 /// front end gives a program one: its memory limit.
 pub fn session(kernel: &mut Kernel, bytes: u32) -> u32 {
-    tairix_riscos_filing::session::application_slot(kernel, bytes);
+    session_of(kernel, bytes, Bits::Bit32)
+}
+
+/// As [`session`], its slot made for a program of `bits`.
+pub fn session_of(kernel: &mut Kernel, bytes: u32, bits: Bits) -> u32 {
+    tairix_riscos_filing::session::application_slot_of(kernel, bytes, bits);
     let mut os = kernel.os();
     ram_disc(&mut os);
     call(&mut os, GET_ENV, &[]).expect("the environment").r[1]

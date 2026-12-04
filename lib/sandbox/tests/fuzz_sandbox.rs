@@ -54,9 +54,9 @@ use tairix_sandbox::imageedit::{
 };
 use tairix_sandbox::imageinspect::{inspect_document, InspectService};
 use tairix_sandbox::imagerender::{
-    application_sprite, boot_sprite_files, close_view, open_view, plan_wallpaper, rasterise_icon,
-    render_page, render_thumbnail, select_page, send_document, ImageRenderService, ViewFormat,
-    WallpaperRenderFailure, MAX_DESTINATION_WIDTH, MAX_ICON_SIDE,
+    application_sprite, boot_claims, boot_sprite_files, close_view, open_view, plan_wallpaper,
+    rasterise_icon, render_page, render_thumbnail, select_page, send_document, ImageRenderService,
+    ViewFormat, WallpaperRenderFailure, MAX_DESTINATION_WIDTH, MAX_ICON_SIDE,
 };
 use tairix_sandbox::loopback::{HeapShare, LoopbackLauncher, LoopbackSession};
 use tairix_sandbox::proto::Channel;
@@ -650,6 +650,10 @@ fn fuzz_application_sprite_iteration<L: Launcher>(
                 .iter()
                 .all(|file| tairix_icon::riscos::is_application_path(file)));
         }
+        if let Ok(claims) = boot_claims(sandbox, text) {
+            assert!(claims.filetypes.len() <= tairix_icon::riscos::MAX_CLAIMS);
+            assert!(claims.filetypes.iter().all(|&filetype| filetype <= 0xFFF));
+        }
     }
 }
 
@@ -657,7 +661,9 @@ fn fuzz_application_sprite_iteration<L: Launcher>(
 const BOOT_TEMPLATE: &str = "Set App$Dir <Obey$Dir>\n\
      SetMacro App$Path <App$Dir>.,<App$Dir>.Themes.\n\
      If \"<App$Dir>\"<>\"\" Then IconSprites App:!Sprites\n\
-     IconSprites <App$Dir>.Icons\n";
+     IconSprites <App$Dir>.Icons\n\
+     Set Alias$@RunType_FFF /<App$Dir>.!Run %*0\n\
+     If \"<System$Path>\"=\"\" Then Set System$Path <App$Dir>.\n";
 
 /// A believed thumbnail is exactly the square asked for, with its picture
 /// placed inside it.

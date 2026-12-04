@@ -450,6 +450,7 @@ impl Os<'_> {
                 return Ok(None);
             }
             let room = SLICE - self.world.since_word;
+            self.sync_chips();
             let run = self
                 .world
                 .processor

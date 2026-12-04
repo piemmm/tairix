@@ -252,10 +252,13 @@ through — the same request a taskbar slot makes, so a candidate row and that
 application's slot show the same picture. The artwork layer reads the bundle's
 own *signed* manifest and draws only the icon that manifest declares, so a row
 naming something that is not a bundle resolves to nothing and falls back to its
-built-in glyph, then to its symbol's picture. Resolution happens before the
-paint; the paint itself reads nothing. A row that cannot act draws its icon
-grey and faded as its label is, so a full-colour picture never invites a choice
-the row refuses.
+built-in glyph, then to its symbol's picture. A row may instead name a class
+picture by its asset id, or a RISC OS application folder, whose sprite the
+desktop finds as RISC OS's Filer does (`IconRequest::riscos_application`) —
+one of the three, never two, which the row's flags say. Resolution happens
+before the paint; the paint itself reads nothing. A row that cannot act draws
+its icon grey and faded as its label is, so a full-colour picture never
+invites a choice the row refuses.
 
 ## The grab
 

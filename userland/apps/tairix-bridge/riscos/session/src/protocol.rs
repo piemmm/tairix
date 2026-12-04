@@ -22,10 +22,13 @@ use tairix_riscos_arm::cpu::Unmodelled;
 use tairix_riscos_arm::mmu::PAGE_SIZE;
 use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::input::{buttons, InputEvent};
+use tairix_riscos_kernel::machine::Machine;
+use tairix_riscos_kernel::memory::layout::{Layout, RISC_OS_5, SHARED};
 use tairix_riscos_kernel::memory::policy::MOST_PAGES;
-use tairix_riscos_kernel::memory::Shared;
+use tairix_riscos_kernel::memory::{Bits, Shared};
 use tairix_riscos_kernel::os::Ended;
 use tairix_riscos_kernel::relay::Side;
+use tairix_riscos_machine::boundary::{Kind, Refusal, Register, Why};
 pub use tairix_riscos_vdu::display::Flash;
 use tairix_riscos_vdu::display::{
     EIG_MOST, POINTER_COLOURS, POINTER_HEIGHT_MOST, POINTER_WIDTH_MOST,
@@ -52,7 +55,7 @@ pub const MEMO_MOST: u32 = 1 << 12;
 /// context, flag and side, and its bytes.
 const RELAY_PAYLOAD: usize = RELAY_MOST + 1 + 4 + 4 + 1 + 1 + BYTES_PREFIX;
 /// The largest [`Begin`]: its tag, sizes and real time, its zone's flag,
-/// store and name, its keyboard, desktop font and pressure.
+/// store and name, its keyboard, desktop font, pressure and platform.
 const BEGIN_PAYLOAD: usize = 1
     + 3 * 4
     + 8
@@ -63,6 +66,7 @@ const BEGIN_PAYLOAD: usize = 1
     + 4
     + FONT_FAMILY_KEY_LEN
     + 2
+    + 1
     + 1;
 /// The largest payload either side sends.
 pub const PAYLOAD_MOST: usize = if BEGIN_PAYLOAD > RELAY_PAYLOAD {
@@ -154,7 +158,7 @@ impl Stopped {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Begin<'a> {
     /// The pages of RAM the guest has, at most a 32-bit physical address
-    /// space's.
+    /// space's, or the machine's in machine mode.
     pub ram_pages: u32,
     /// The decoded pages each processor keeps, from one to [`MEMO_MOST`].
     pub memo_pages: u32,
@@ -172,6 +176,42 @@ pub struct Begin<'a> {
     pub font: DesktopFont,
     /// The machine's memory pressure.
     pub pressure: PressureBand,
+    /// What the session is.
+    pub platform: Platform,
+}
+
+/// What a session is: RISC OS 5 in the layout that admits 26-bit code beside
+/// 32-bit, RISC OS 5 in its own layout for a 32-bit program, or a modelled
+/// machine in machine mode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Platform {
+    /// The layout 26-bit and 32-bit programs share.
+    Shared,
+    /// RISC OS 5's own layout, which admits no 26-bit code.
+    Bits32,
+    /// Machine mode, modelling this machine in its layout.
+    Machine(Machine),
+}
+
+impl Platform {
+    /// The machine it models, none outside machine mode.
+    #[must_use]
+    pub const fn machine(self) -> Option<Machine> {
+        match self {
+            Self::Machine(machine) => Some(machine),
+            Self::Shared | Self::Bits32 => None,
+        }
+    }
+
+    /// The layout its session is made with.
+    #[must_use]
+    pub const fn layout(self) -> &'static Layout {
+        match self {
+            Self::Shared => &SHARED,
+            Self::Bits32 => &RISC_OS_5,
+            Self::Machine(machine) => machine.layout(),
+        }
+    }
 }
 
 /// A time zone: the store its rules are in, and its name there.
@@ -241,13 +281,17 @@ pub enum Command<'a> {
         /// The launch, as its answer names it.
         serial: u32,
     },
-    /// A new context, its screen made, running `line`: one of the
-    /// [`WAITING_MOST`] launches and quits unanswered at most.
+    /// A new context, its screen made, running `line`, its programs on
+    /// `profile` where the user chose one: one of the [`WAITING_MOST`]
+    /// launches and quits unanswered at most.
     Launch {
         /// The launch, as its answer names it.
         serial: u32,
         /// The command line, no control character in it.
         line: &'a [u8],
+        /// The profile its programs run on whatever they declare, none for
+        /// each its own.
+        profile: Option<Bits>,
     },
     /// `context`, one launched, ended, its program with it: one of the
     /// [`WAITING_MOST`] launches and quits unanswered at most.
@@ -354,6 +398,13 @@ pub enum Ending<'a> {
     },
     /// It reached something the processor does not model.
     Unmodelled(Unmodelled),
+    /// It stopped at machine mode's boundary.
+    Boundary {
+        /// What it reached, and why it stopped.
+        refusal: Refusal,
+        /// It ran on the 26-bit profile, which machine mode's machine has.
+        bits26: bool,
+    },
     /// The front end quit it.
     Quit,
 }
@@ -579,6 +630,20 @@ mod tag {
     pub(super) const RESET: u8 = 4;
     pub(super) const UNMODELLED: u8 = 5;
     pub(super) const QUITTED: u8 = 6;
+    pub(super) const UNMODELLED_ACCESS: u8 = 7;
+    pub(super) const BOUNDARY: u8 = 8;
+
+    pub(super) const PLATFORM_SHARED: u8 = 0;
+    pub(super) const ARCHIMEDES: u8 = 1;
+    pub(super) const PLATFORM_32BIT: u8 = 2;
+
+    pub(super) const DECLARED: u8 = 0;
+    pub(super) const BITS_26: u8 = 1;
+    pub(super) const BITS_32: u8 = 2;
+
+    pub(super) const NOT_MODELLED: u8 = 0;
+    pub(super) const RASTER_EFFECT: u8 = 1;
+    pub(super) const NOT_MACHINE_MODE: u8 = 2;
 }
 
 fn flag(r: &mut Reader<'_>) -> Result<bool, WireError> {
@@ -587,6 +652,24 @@ fn flag(r: &mut Reader<'_>) -> Result<bool, WireError> {
         1 => Ok(true),
         _ => Err(WireError::Malformed),
     }
+}
+
+/// A launch's chosen profile, none for what each program declares.
+fn profile(r: &mut Reader<'_>) -> Result<Option<Bits>, WireError> {
+    match r.u8()? {
+        tag::DECLARED => Ok(None),
+        tag::BITS_26 => Ok(Some(Bits::Bit26)),
+        tag::BITS_32 => Ok(Some(Bits::Bit32)),
+        _ => Err(WireError::Malformed),
+    }
+}
+
+fn put_profile<R: Room>(w: &mut Writer<R>, profile: Option<Bits>) {
+    w.u8(match profile {
+        None => tag::DECLARED,
+        Some(Bits::Bit26) => tag::BITS_26,
+        Some(Bits::Bit32) => tag::BITS_32,
+    });
 }
 
 fn put_flag<R: Room>(w: &mut Writer<R>, on: bool) {
@@ -706,6 +789,20 @@ fn put_begin<R: Room>(w: &mut Writer<R>, begin: &Begin<'_>) {
     w.u32(begin.keyboard);
     put_font(w, begin.font);
     w.u8(begin.pressure.depth());
+    w.u8(match begin.platform {
+        Platform::Shared => tag::PLATFORM_SHARED,
+        Platform::Bits32 => tag::PLATFORM_32BIT,
+        Platform::Machine(Machine::Archimedes) => tag::ARCHIMEDES,
+    });
+}
+
+fn platform(r: &mut Reader<'_>) -> Result<Platform, WireError> {
+    match r.u8()? {
+        tag::PLATFORM_SHARED => Ok(Platform::Shared),
+        tag::PLATFORM_32BIT => Ok(Platform::Bits32),
+        tag::ARCHIMEDES => Ok(Platform::Machine(Machine::Archimedes)),
+        _ => Err(WireError::Malformed),
+    }
 }
 
 fn begin<'a>(r: &mut Reader<'a>) -> Result<Begin<'a>, WireError> {
@@ -731,9 +828,14 @@ fn begin<'a>(r: &mut Reader<'a>) -> Result<Begin<'a>, WireError> {
         keyboard,
         font: font(r)?,
         pressure: pressure(r)?,
+        platform: platform(r)?,
     };
     let whole_pages = slot_bytes != 0 && slot_bytes % PAGE_SIZE == 0;
-    if u64::from(ram_pages) > MOST_PAGES
+    let ram_most = begin
+        .platform
+        .machine()
+        .map_or(MOST_PAGES, |machine| u64::from(machine.ram_pages()));
+    if u64::from(ram_pages) > ram_most
         || !(1..=MEMO_MOST).contains(&memo_pages)
         || !whole_pages
         || keyboard >= 0x80
@@ -772,9 +874,14 @@ impl Command<'_> {
                 w.u8(tag::BOOT);
                 w.u32(serial);
             }
-            Self::Launch { serial, line } => {
+            Self::Launch {
+                serial,
+                line,
+                profile,
+            } => {
                 w.u8(tag::LAUNCH);
                 w.u32(serial);
+                put_profile(w, profile);
                 w.bytes(line);
             }
             Self::Quit { context } => {
@@ -851,6 +958,7 @@ impl<'a> Command<'a> {
                 tag::BOOT => Self::Boot { serial: r.u32()? },
                 tag::LAUNCH => Self::Launch {
                     serial: r.u32()?,
+                    profile: profile(r)?,
                     line: line(r)?,
                 },
                 tag::QUIT => Self::Quit { context: r.u32()? },
@@ -1061,8 +1169,46 @@ fn put_ending<R: Room>(w: &mut Writer<R>, ending: &Ending<'_>) {
             w.raw(&register);
             put_flag(w, write);
         }
+        Ending::Unmodelled(Unmodelled::Access { address, write }) => {
+            w.u8(tag::UNMODELLED_ACCESS);
+            w.u32(address);
+            put_flag(w, write);
+        }
+        Ending::Boundary { refusal, bits26 } => {
+            w.u8(tag::BOUNDARY);
+            w.u8(refusal.register.kind.index());
+            w.u8(refusal.register.number);
+            w.u32(refusal.address);
+            put_flag(w, refusal.write);
+            w.u8(match refusal.why {
+                Why::NotModelled => tag::NOT_MODELLED,
+                Why::RasterEffect => tag::RASTER_EFFECT,
+                Why::NotMachineMode => tag::NOT_MACHINE_MODE,
+            });
+            put_flag(w, bits26);
+        }
         Ending::Quit => w.u8(tag::QUITTED),
     }
+}
+
+/// A refusal, its register one of its kind's.
+fn refusal(r: &mut Reader<'_>) -> Result<Refusal, WireError> {
+    let kind = Kind::from_index(r.u8()?).ok_or(WireError::Malformed)?;
+    let register = Register::checked(kind, r.u8()?).ok_or(WireError::Malformed)?;
+    let address = r.u32()?;
+    let write = flag(r)?;
+    let why = match r.u8()? {
+        tag::NOT_MODELLED => Why::NotModelled,
+        tag::RASTER_EFFECT => Why::RasterEffect,
+        tag::NOT_MACHINE_MODE => Why::NotMachineMode,
+        _ => return Err(WireError::Malformed),
+    };
+    Ok(Refusal {
+        register,
+        address,
+        write,
+        why,
+    })
 }
 
 fn ending<'a>(r: &mut Reader<'a>) -> Result<Ending<'a>, WireError> {
@@ -1079,6 +1225,14 @@ fn ending<'a>(r: &mut Reader<'a>) -> Result<Ending<'a>, WireError> {
                 write: flag(r)?,
             })
         }
+        tag::UNMODELLED_ACCESS => Ending::Unmodelled(Unmodelled::Access {
+            address: r.u32()?,
+            write: flag(r)?,
+        }),
+        tag::BOUNDARY => Ending::Boundary {
+            refusal: refusal(r)?,
+            bits26: flag(r)?,
+        },
         tag::QUITTED => Ending::Quit,
         _ => return Err(WireError::Malformed),
     })

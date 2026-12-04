@@ -135,7 +135,7 @@ pub fn view(os: &mut Os<'_>) -> Option<View> {
 }
 
 /// `colour` as `&RRGGBB`.
-const fn rgb(colour: Rgb) -> u32 {
+pub(crate) const fn rgb(colour: Rgb) -> u32 {
     let [r, g, b] = colour.to_array();
     u32::from_be_bytes([0, r, g, b])
 }

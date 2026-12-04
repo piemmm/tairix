@@ -2514,6 +2514,21 @@ pub trait SyscallHandlers {
         Err(Errno::NotImplemented)
     }
 
+    /// A second descriptor of the calling task's on the open file
+    /// description its descriptor `fd` is one handle on, answering it.
+    ///
+    /// No capability gates it: the copy lives in the caller's own table and
+    /// confers nothing `fd` does not. The implementation resolves `fd`
+    /// against the calling task's table alone, so another process's number
+    /// fails closed with [`Errno::NotFound`].
+    ///
+    /// The default implementation fails closed with
+    /// [`Errno::NotImplemented`]; the real handler is installed in
+    /// `kernel/core`.
+    fn fd_dup(&self, _caller: &CallerContext<'_>, _fd: u32) -> SyscallResult {
+        Err(Errno::NotImplemented)
+    }
+
     /// [`Self::fd_redeem`], only if the delegation was minted by the process
     /// instance whose attested `ProcId` is at `grantor` (`grantor_len` bytes,
     /// at least [`PROC_ID_LEN`](tairix_abi::PROC_ID_LEN)).
@@ -5177,6 +5192,7 @@ impl<'a, H: SyscallHandlers + ?Sized, S: Sink + ?Sized> Dispatcher<'a, H, S> {
                 // (resolved owner-bound by the handler; one-shot).
                 self.handlers.fd_redeem(caller, args.0[0])
             }
+            SyscallNumber::FD_DUP => self.handlers.fd_dup(caller, decode_u32(args.0[0])),
             SyscallNumber::FD_REDEEM_FROM => {
                 // args[0] is the grant handle; args[1] is the non-null
                 // attested-`ProcId` `UserPtr` (dispatcher-checked) naming the
@@ -7349,6 +7365,11 @@ mod tests {
             // Echo the handle so the reachability test sees a non-error
             // result.
             Ok(handle)
+        }
+
+        fn fd_dup(&self, _c: &CallerContext<'_>, fd: u32) -> SyscallResult {
+            self.record("fd_dup");
+            Ok(u64::from(fd))
         }
 
         fn fd_redeem_from(

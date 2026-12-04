@@ -1,12 +1,14 @@
 //! `OS_FSControl` 4, `*Run`'s call: the object a name finds through
 //! `Run$Path` run as RISC OS 5 runs it — an application directory by its
-//! `!Run`, an Absolute or untyped file as the application, a Utility from the
-//! RMA, and any other through its type's `@RunType` alias, handed the file's
-//! canonical name and the parameters after it.
+//! `!Run`, an Absolute or untyped file as the application on the profile it
+//! runs on, a Utility from the RMA, and any other through its type's
+//! `@RunType` alias, handed the file's canonical name and the parameters
+//! after it.
 
 use alloc::vec::Vec;
 
 use tairix_obey::command::MOST_LINE;
+use tairix_riscos_kernel::aif;
 use tairix_riscos_kernel::error::Error;
 use tairix_riscos_kernel::filing::filetype::{ABSOLUTE, UTILITY};
 use tairix_riscos_kernel::filing::fs::stamp;
@@ -69,19 +71,17 @@ fn run_file(
     let Some(kind) = stamp::type_of(found.load) else {
         return application(
             os,
-            canonical,
-            start,
-            tail,
+            (canonical, start, tail),
             (found.load, found.exec, found.length),
+            false,
         );
     };
     match kind {
         ABSOLUTE => application(
             os,
-            canonical,
-            start,
-            tail,
+            (canonical, start, tail),
             (APPLICATION, APPLICATION, found.length),
+            found.length >= aif::HEADER_BYTES,
         ),
         UTILITY => utility(os, canonical, start, tail, found.length),
         kind => {
@@ -134,13 +134,14 @@ fn run_line(os: &mut Os<'_>, through: Through, text: &[u8], tail: u32) -> Result
 }
 
 /// The file `canonical` loaded at `load` for `length` bytes as the
-/// application, entered at `exec`: the application space must hold it.
+/// application, entered at `exec` on the profile it runs on, read from an AIF
+/// header at its start where it `has_header`: the application space must
+/// hold it, and its slot be one a program of that profile may have.
 fn application(
     os: &mut Os<'_>,
-    canonical: &[u8],
-    start: u32,
-    tail: u32,
+    (canonical, start, tail): (&[u8], u32, u32),
     (load, exec, length): (u32, u32, u32),
+    has_header: bool,
 ) -> Result<(), Fail> {
     let mut env = Regs::default();
     os.perform(X | swi::GET_ENV, &mut env)?;
@@ -150,7 +151,10 @@ fn application(
     }
     os.start_application(tail, load, start)?;
     load_at(os, canonical, load)?;
-    let bits = os.caller_bits();
+    let bits = os.program_bits(has_header.then_some(load))?;
+    if os.hold_program(bits).is_err() {
+        return Err(error::fail(os, NO_ROOM, &[canonical]));
+    }
     Err(os.enter_application(bits, exec, |_| {}))
 }
 

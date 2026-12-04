@@ -36,8 +36,9 @@ use tairix_display::{FrameRegion, SharedFrame, ShmMapper};
 use tairix_geometry::{Point, Rect, Region, Scale};
 
 use tairix_abi::window_ipc::{
-    DocumentsRefusal, LandingName, LandingOutcome, LandingStep, ViewFilter, WindowView,
-    DROP_LANDINGS_MAX,
+    DocumentsRefusal, IconPath, LandingName, LandingOutcome, LandingStep, RegisteredApplication,
+    RiscOsChoices, RiscOsMachine, RiscOsProfile, RiscOsRole, ViewFilter, WindowView,
+    DROP_LANDINGS_MAX, RISCOS_APPLICATIONS_MAX,
 };
 
 use crate::client::{
@@ -588,6 +589,14 @@ pub(crate) struct RecordingHost {
     /// host answers one with.
     reveals: Vec<(ProcId, u64, u64)>,
     reveal: Result<(), Errno>,
+    /// The RISC OS applications the host's registry answers every query
+    /// with, and who asked about which filetype.
+    riscos: Vec<RegisteredApplication>,
+    riscos_asked: Vec<(Option<AppIdentity>, u16)>,
+    /// Every sighting, as `(caller, application, location)`.
+    riscos_seen: Vec<(ProcId, Option<AppIdentity>, u64)>,
+    /// Every choice kept.
+    riscos_kept: Vec<(Option<AppIdentity>, core::num::NonZeroU32, RiscOsChoices)>,
     /// The desktop this host composites, or the refusal a host with no
     /// screen to describe answers with.
     desktop: Result<DesktopInfo, Errno>,
@@ -712,6 +721,10 @@ impl Default for RecordingHost {
             hand_over: Ok(HandOverOutcome::NotRunning),
             reveals: Vec::new(),
             reveal: Ok(()),
+            riscos: Vec::new(),
+            riscos_asked: Vec::new(),
+            riscos_seen: Vec::new(),
+            riscos_kept: Vec::new(),
             desktop: Ok(sample_desktop()),
         }
     }
@@ -1109,10 +1122,19 @@ impl WindowHost for RecordingHost {
         // so the engine's own half of the hand-over is exercised too.
         if self.hand_over == Ok(HandOverOutcome::Reached) {
             let entry = match target {
-                HandOverTarget::Document(doc) => OpenEntry::Document {
+                HandOverTarget::Document(doc)
+                | HandOverTarget::RegisteredDocument { document: doc, .. } => OpenEntry::Document {
                     name: doc.name,
                     grant: doc.grant.get(),
                     writable: doc.writable,
+                },
+                HandOverTarget::Application(folder) => OpenEntry::Application {
+                    name: folder.name,
+                    grant: folder.grant.get(),
+                    writable: folder.writable,
+                    role: RiscOsRole::Run,
+                    key: None,
+                    choices: tairix_abi::window_ipc::RiscOsChoices::default(),
                 },
                 HandOverTarget::Pane(pane) => OpenEntry::Pane(String::from(pane.as_str())),
                 HandOverTarget::Bare => OpenEntry::Path(String::from(run_path)),
@@ -1250,6 +1272,44 @@ impl WindowHost for RecordingHost {
             return Err(Errno::PermissionDenied);
         }
         Ok(&self.notify_sources)
+    }
+
+    fn riscos_applications(
+        &mut self,
+        app: Option<&AppIdentity>,
+        filetype: u16,
+        out: &mut [RegisteredApplication; RISCOS_APPLICATIONS_MAX],
+    ) -> Result<usize, Errno> {
+        self.riscos_asked.push((app.copied(), filetype));
+        if app.is_none() {
+            return Err(Errno::PermissionDenied);
+        }
+        let count = self.riscos.len().min(RISCOS_APPLICATIONS_MAX);
+        out[..count].copy_from_slice(&self.riscos[..count]);
+        Ok(count)
+    }
+
+    fn riscos_application_seen(
+        &mut self,
+        caller: ProcId,
+        app: Option<&AppIdentity>,
+        location: u64,
+    ) -> Result<(core::num::NonZeroU32, RiscOsChoices), Errno> {
+        self.riscos_seen.push((caller, app.copied(), location));
+        app.ok_or(Errno::PermissionDenied)?;
+        let key = core::num::NonZeroU32::new(u32::try_from(location).map_err(|_| Errno::NotFound)?)
+            .ok_or(Errno::NotFound)?;
+        Ok((key, RiscOsChoices::default()))
+    }
+
+    fn remember_riscos_choices(
+        &mut self,
+        app: Option<&AppIdentity>,
+        application: core::num::NonZeroU32,
+        choices: RiscOsChoices,
+    ) -> Result<RiscOsChoices, Errno> {
+        self.riscos_kept.push((app.copied(), application, choices));
+        app.map(|_| choices).ok_or(Errno::PermissionDenied)
     }
 
     fn lock_screen(&mut self, caller: Option<&AppIdentity>) -> Result<(), Errno> {
@@ -5719,6 +5779,132 @@ fn a_notify_source_query_reaches_the_host_with_the_attested_application() {
 
     assert_eq!(client.lock_screen(), Ok(()));
     assert_eq!(loopback.borrow().host.locks, 1);
+}
+
+/// The registry's three requests reach the host with the application the
+/// kernel attests, and what the host answers lands whole.
+#[test]
+fn the_risc_os_registry_s_requests_reach_the_host_attested_and_land_whole() {
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN)]);
+    let files = AppIdentity::new("os.tairix.files", PublisherId::from_raw([7; 32]))
+        .expect("a well-formed identity");
+    loopback.borrow_mut().identity.apps = alloc::vec![(TICKET_A, files)];
+    let edit = RegisteredApplication {
+        key: core::num::NonZeroU32::new(4).expect("a key"),
+        name: DocumentName::new("!Edit").expect("a name"),
+        icon: IconPath::new("/Users/ada/Home/!Edit").expect("a path"),
+    };
+    loopback.borrow_mut().host.riscos = alloc::vec![edit];
+    let mut client = connected(&loopback);
+    let asked = client.ask_riscos_applications(0xFFF).expect("posted");
+    let seen = client.riscos_application_seen(9).expect("posted");
+    let choices = RiscOsChoices {
+        profile: RiscOsProfile::Bits32,
+        machine: Some(RiscOsMachine::Archimedes),
+    };
+    let kept = client
+        .remember_riscos_choices(edit.key, choices)
+        .expect("posted");
+    let answers = drained(&loopback, &mut client);
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [
+                Answer::RiscOsApplications { token: query, filetype: 0xFFF, applications: Ok(found) },
+                Answer::RiscOsSeen { token, entry: Ok((key, _)) },
+                Answer::RiscOsSeen { token: remembered, entry: Ok((held, now)) },
+            ] if *query == asked && found == &[edit] && *token == seen && key.get() == 9
+                && *remembered == kept && *held == edit.key && *now == choices
+        ),
+        "{answers:?}"
+    );
+    let host = &loopback.borrow().host;
+    assert_eq!(host.riscos_asked, alloc::vec![(Some(files), 0xFFF)]);
+    assert_eq!(
+        host.riscos_seen,
+        alloc::vec![(proc_id(0xA1), Some(files), 9)]
+    );
+    assert_eq!(
+        host.riscos_kept,
+        alloc::vec![(Some(files), edit.key, choices)]
+    );
+}
+
+/// A RISC OS launch's group is queued whole and in order, or not at all.
+#[test]
+fn a_group_of_open_targets_is_queued_whole_or_not_at_all() {
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN)]);
+    let mut sink = QueueSink::default();
+    let mut client = connected(&loopback);
+    create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a");
+    let choices = RiscOsChoices {
+        profile: RiscOsProfile::Bits26,
+        machine: Some(RiscOsMachine::Archimedes),
+    };
+    let role = |run| {
+        if run {
+            RiscOsRole::Run
+        } else {
+            RiscOsRole::Resource
+        }
+    };
+    let folder = |name: &str, grant: u64, run: bool| OpenEntry::Application {
+        name: DocumentName::new(name).expect("a name"),
+        grant,
+        writable: run,
+        role: role(run),
+        key: core::num::NonZeroU32::new(5),
+        choices,
+    };
+    let mut group = |room, entries: Vec<OpenEntry>| {
+        loopback.borrow_mut().server.hand_over_open_targets(
+            &mut sink,
+            app_a(),
+            GRANTED,
+            room,
+            || Ok(entries),
+        )
+    };
+    let first = alloc::vec![folder("!Fonts", 3, false), folder("!Edit", 4, true)];
+    assert_eq!(group(2, first), Ok(()));
+    assert_eq!(
+        group(
+            2,
+            alloc::vec![folder("!System", 5, false), folder("", 6, true)]
+        ),
+        Err(Errno::OutOfRange),
+        "an unnamed folder refuses the group"
+    );
+    assert_eq!(
+        group(
+            1,
+            alloc::vec![folder("!A", 7, false), folder("!B", 8, true)]
+        ),
+        Err(Errno::OutOfRange),
+        "more than the room declared"
+    );
+    assert_eq!(
+        group(WINDOW_MAX_OPEN_TARGETS - 1, alloc::vec![]),
+        Err(Errno::NoSpace),
+        "past the queue's bound with what it holds"
+    );
+    let pulled = |name: &str, grant, run| {
+        Ok(Some(Target::Application {
+            name: String::from(name),
+            grant,
+            writable: run,
+            role: role(run),
+            key: core::num::NonZeroU32::new(5),
+            choices,
+        }))
+    };
+    assert_eq!(next_open_target(&mut client), pulled("!Fonts", 3, false));
+    assert_eq!(next_open_target(&mut client), pulled("!Edit", 4, true));
+    assert_eq!(
+        next_open_target(&mut client),
+        Ok(None),
+        "only the first group"
+    );
 }
 
 /// The handle the recording host mints for a zone-store delegation.

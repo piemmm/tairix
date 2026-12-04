@@ -1816,13 +1816,14 @@ mod program {
             }
             // Taken and let go, so no delegation is left pending for this
             // process's life.
-            Target::Document { name, grant, .. } | Target::Placed { name, grant, .. } => {
+            Target::Document { name, grant, .. }
+            | Target::Placed { name, grant, .. }
+            | Target::Application { name, grant, .. } => {
                 drop(tairix_rt::File::from_delegation(grant));
                 app::report(
                     APP_NAME,
                     format_args!(
-                        "{name} was handed over as a document, which this window has nowhere \
-                     to show"
+                        "{name} was handed over open, which this window has nowhere to show"
                     ),
                 );
                 false

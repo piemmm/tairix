@@ -1240,6 +1240,39 @@ one read as the program's name and never seen: the file manager's
 icon launch names. One rule, in one place, for every launch site
 (`AGENTS.md` §2.2).
 
+## The RISC OS application registry
+
+The `riscos` module is the per-user registry of RISC OS applications
+(`plans/RISCOS-EMULATOR.md` §14 RO32): each application's folder, whether it
+lies on the user's own storage — strictly beneath their home — the filetypes
+it claims, whether it provides resources, and what the user chose for it.
+`Registry` holds at most `REGISTRY_MAX` entries, most recently seen first;
+past the bound the least recently seen holding no choice goes, and a sighting
+is refused only when every entry holds one. Its record is kept in the
+session's private scope through the launcher's own `RecordMemory`: the
+choices, and the user's own applications, outlive the session; another's
+entry is kept only while it holds a choice.
+
+- **Sightings.** A file surface that shows an application folder tells the
+  session by the folder's location handle (`RiscOsApplicationSeen`), whose
+  path the session learns from the kernel, never from the surface; the
+  desktop pinboard sees its own listing's. An application elsewhere than the
+  user's own storage is registered only when it is launched.
+- **Its `!Boot`, as data.** Each entry's `!Boot` is read on a worker of the
+  registry's own and parsed through `lib/obey`'s read-only mode in a parser
+  sandbox made for each batch and let go with it, never run.
+- **Answers.** The file surface alone may ask which applications claim a
+  filetype (`QueryRiscOsApplications`), answered by token to its own process;
+  it and the handler alone may keep choices (`RememberRiscOsChoices`).
+- **Launches.** A launch of an application or a registered document
+  (`HandOverTarget::Application`, `HandOverTarget::RegisteredDocument`)
+  becomes a `LaunchAsk`: what it boots — the resources on the user's own
+  storage outside the handler's documents folder, read-only, then a
+  document's claimant — and what it runs. The file worker opens each folder
+  off the loop (`open_riscos`), the handler is started where none runs, and
+  the launch is held until the handler can take it, then queued as one group
+  of open targets.
+
 ## Showing where a document lives
 
 An application holding no filesystem capability — a document editor handed one
