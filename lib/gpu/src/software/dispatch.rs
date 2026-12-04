@@ -1114,9 +1114,9 @@ pub(crate) fn rows_of<'t, 'd>(
     rows.try_reserve_exact(program.bindings.len())
         .map_err(|_| Outcome::OutOfMemory)?;
     let mut rest = table;
-    for binding in &program.bindings {
+    for placed in &program.bindings {
         let (row, after) = rest
-            .split_at_checked(binding.count as usize)
+            .split_at_checked(placed.binding.count as usize)
             .ok_or(Outcome::Fault)?;
         rows.push(row);
         rest = after;
@@ -1405,11 +1405,11 @@ pub(crate) fn resolve<'d>(
     table
         .try_reserve_exact(descriptors)
         .map_err(|_| Outcome::OutOfMemory)?;
-    for binding in &program.bindings {
-        let at = binding.set as usize;
+    for placed in &program.bindings {
+        let at = placed.binding.set as usize;
         let set = sets.get(at).ok_or(Outcome::Fault)?;
-        let first = binding.first as usize;
-        let count = binding.count as usize;
+        let first = placed.first as usize;
+        let count = placed.binding.count as usize;
         let bound = set
             .resources
             .get(first..first + count)

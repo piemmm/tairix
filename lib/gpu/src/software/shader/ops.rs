@@ -8,26 +8,9 @@
 
 use tairix_util::mathf;
 
+pub(crate) use tairix_shaderir::ir::{high32, low32, mask, signed};
+
 use super::ir::{Cmp, Conv, Num, Op1, Op2, Op3, Relation, Shift};
-
-/// The low `bits` bits.
-pub(crate) const fn mask(bits: u32) -> u64 {
-    if bits >= 64 {
-        u64::MAX
-    } else {
-        (1 << bits) - 1
-    }
-}
-
-/// `x`, `bits` wide, sign-extended.
-pub(crate) const fn signed(x: u64, bits: u32) -> i64 {
-    if bits == 0 || bits >= 64 {
-        x.cast_signed()
-    } else {
-        let shift = 64 - bits;
-        (x << shift).cast_signed() >> shift
-    }
-}
 
 /// The float `x` of `num` as a double, exactly.
 pub(crate) fn float(num: Num, x: u64) -> f64 {
@@ -59,18 +42,6 @@ fn toward_zero(num: Num, value: f64) -> u64 {
 /// `value` rounded once to a single, as its bits, as [`unfloat`] has it.
 pub(crate) fn single_bits(value: f64) -> u32 {
     low32(unfloat(Num::F32, value))
-}
-
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "a register word is the low half of a lane's value"
-)]
-pub(crate) const fn low32(value: u64) -> u32 {
-    value as u32
-}
-
-pub(crate) const fn high32(value: u64) -> u32 {
-    low32(value >> 32)
 }
 
 /// GLSL's `FMin`: `y` where `y < x`, else `x`, a `NaN` as it falls.

@@ -307,7 +307,7 @@ pub const TARGETS: &[Target] = &[
     Target {
         package: "tairix-gpu",
         test: "fuzz_shader",
-        description: "lib/gpu shader interpreter over generated compute modules (arithmetic of every kind, vectors, selections and data-dependent loops with early breaks, calls, barriers, subgroup operations, memory reached past every object) and their admitted mutants: total, never faulting, writing nothing outside its range, the same bytes on one core and several",
+        description: "lib/shaderir lowering and lib/gpu shader interpreter over generated compute modules (arithmetic of every kind, vectors, selections and data-dependent loops with early breaks, calls, barriers, subgroup operations, memory reached past every object) and their admitted mutants: total, never faulting, writing nothing outside its range, the same bytes on one core and several",
     },
     Target {
         package: "tairix-spirv",

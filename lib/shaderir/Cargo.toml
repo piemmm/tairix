@@ -1,0 +1,24 @@
+[package]
+name = "tairix-shaderir"
+description = "TAIRiX shader IR: an admitted SPIR-V entry point lowered once for every GPU back end — its calls inlined, its blocks laid out in structured order, each instruction read into the IR's operation families over virtual registers of a varying or a uniform class, every pointer rooted and each access laid out, its built-ins given or carried, and each edge's phi copies one parallel move — every step bounded and fallible (plans/GPU.md GP9.2). no_std + alloc, forbids unsafe."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The parallel move an edge's phi copies are, which each back end sequences.
+tairix-codegen = { path = "../codegen", version = "=0.0.0" }
+# The radix trees each plan and each folded pointer is found again in.
+tairix-collections = { path = "../collections", version = "=0.0.0" }
+# The admitted module lowered: its types, layouts and specialized constants.
+tairix-spirv = { path = "../spirv", version = "=0.0.0" }
+
+[dev-dependencies]
+# The assembler the tests write their modules in.
+tairix-spirv = { path = "../spirv", version = "=0.0.0", features = ["test-support"] }

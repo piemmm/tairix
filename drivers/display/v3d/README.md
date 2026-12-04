@@ -14,8 +14,9 @@ instruction it encodes or is refused) and encoded canonically, and shown in
 the notation of Mesa's V3D disassembler.
 
 The encoding is held to Mesa's disassembler vectors, which no reading of
-TAIRiX's wrote, and `tests/fuzz_qpu.rs` holds every word and every model
-mutated from a decoded one to the round trip.
+TAIRiX's wrote. `tests/fuzz_qpu.rs` holds random words, and words a few bits
+from ones that decoded, to the round trip, and every model mutated from a
+decoded one as well.
 
 ## Supported hardware
 

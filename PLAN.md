@@ -343,6 +343,9 @@ first-party module is written from Rust through, `plans/SHADER.md`),
 `lib/wgsl` (the WGSL front end: hostile source compiled to a module the
 validator admits, run only in `lib/sandbox`'s `wgsl` worker,
 `plans/SHADER.md` SH5),
+`lib/shaderir` (the shader IR every GPU back end lowers from and the one
+front end lowering an admitted entry point into it — the software device's
+interpreter and the V3D's compiler both — `plans/GPU.md` GP9.2),
 `lib/shaders` (the pinned shader set: the desktop's passes, the compositor's
 chrome and the furniture painter's primitives as committed SPIR-V, each
 `lib/raster`'s arithmetic to the bit, `plans/GPU.md` GD6 and GP4),

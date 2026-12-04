@@ -233,14 +233,14 @@ fn lower_program(limits: &Limits, stage: &StagePlan<'_>) -> Result<Program, Erro
 /// binds, as each serves its layout's set.
 fn place_bindings(program: &mut Program, layout: &PipelineLayoutState) -> Result<(), Error> {
     let mut descriptors = 0u64;
-    for binding in &mut program.bindings {
+    for placed in &mut program.bindings {
         let set = layout
             .sets
-            .get(binding.set as usize)
+            .get(placed.binding.set as usize)
             .ok_or(Error::Malformed)?;
-        let (_, first) = set.find(binding.number).ok_or(Error::Malformed)?;
-        binding.first = u32::try_from(first).map_err(|_| Error::Malformed)?;
-        descriptors = descriptors.saturating_add(u64::from(binding.count));
+        let (_, first) = set.find(placed.binding.number).ok_or(Error::Malformed)?;
+        placed.first = u32::try_from(first).map_err(|_| Error::Malformed)?;
+        descriptors = descriptors.saturating_add(u64::from(placed.binding.count));
     }
     program.descriptors = descriptors;
     Ok(())

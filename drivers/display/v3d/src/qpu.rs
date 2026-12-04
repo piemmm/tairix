@@ -3,13 +3,19 @@
 //! An instruction is 64 bits: an [`Alu`] instruction, issuing an add and a
 //! multiply operation together, or a [`Branch`]. [`Instruction::decode`] is
 //! total — a word decodes to the one instruction it encodes or is refused —
-//! and [`Instruction::encode`] refuses a model no word encodes. A model is
-//! canonical: a field its operation does not read holds its fixed value, so a
-//! decoded word encodes back to itself, and an encoded model decodes back to
-//! itself but for the operands of `fadd`, `faddnf`, `fmin` and `fmax`, which
-//! encoding puts in the order that tells each pair apart. An instruction
-//! displays in the notation of Mesa's V3D disassembler, but that every signal
-//! shows, `ucb` and `rot` among them, and magic address 44 is `tmuhscm`.
+//! and [`Instruction::encode`] refuses a model no word encodes. Mesa's table
+//! also names `fxcd` with mux A 1 or 2 and `fycd` with 5 or 6, words its
+//! packer never emits and nothing tells from mux A 0 and 4, so they are
+//! refused. A model is canonical: a field its operation does not read holds
+//! its fixed value, so a decoded word encodes back to itself, and an encoded
+//! model decodes back to itself but for the operands of the operations that
+//! [reorder them](AddOp::reorders_operands), which encoding puts in the order
+//! that tells each pair apart.
+//!
+//! An instruction displays in the notation of Mesa's V3D disassembler, but
+//! that every signal shows, `ucb` and `rot` among them; opcode 187 with both
+//! muxes 2 is `iid`, which Mesa's decoder shows as V3D 3.3's `vdwwt`; and
+//! magic address 44 is `tmuhscm`, which Mesa misspells.
 
 mod alu;
 mod branch;
@@ -28,6 +34,9 @@ pub use op::{AddOp, MulOp};
 pub use operand::{Dest, Input, Magic, Mux, Pack, ReadB, Reg, SmallImm, Unpack};
 
 use field::{BRANCH_SIG, BRANCH_SIG_VALUE, OP_MUL};
+
+/// An instruction's size in bytes: one 64-bit word.
+pub const INSTRUCTION_BYTES: u32 = u64::BITS / u8::BITS;
 
 /// One QPU instruction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -101,8 +110,7 @@ pub enum Refusal {
     /// A combination of signals the V3D 4.2 does not define, the second read
     /// address holding a small immediate or not.
     Signals,
-    /// A combination of conditions the condition field cannot hold, or
-    /// conditions beside a signal loading into the field's destination.
+    /// A combination of conditions the condition field cannot hold.
     Flags,
     /// A small-immediate index past the ones the V3D defines.
     SmallImmediate,
@@ -116,6 +124,6 @@ pub enum Refusal {
     /// target and uniform target naming two registers through one read
     /// address.
     BranchTarget,
-    /// A branch offset not a whole number of instructions.
+    /// A branch target not a multiple of [`INSTRUCTION_BYTES`].
     BranchOffset,
 }

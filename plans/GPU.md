@@ -62,8 +62,8 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP7 | `plans/WINTERSUN.md` WS19: the game's 3D view (WS32) — its terrain, entity, particle and light passes — as pinned SPIR-V, offloaded | blocked: `plans/WINTERSUN.md` builds WS19 in its row order, after its M2–M5 items |
 | GP8 | Untrusted-shader admission: `plans/SHADER.md`'s runtime path wired into pipeline creation | done |
 | GP9 | `drivers/display/v3d`: the Pi 4's V3D 4.2 backend, its instruction set, compiler and memory model TAIRiX's own | in progress |
-| GP9.1 | The QPU instruction set: every V3D 4.2 instruction modelled, encoded and decoded totally — each 64-bit word one instruction or refused — and shown in Mesa's notation, held to Mesa's disassembler vectors | in progress |
-| GP9.2 | The shared lowering front end: what the software device's lowering does before it chooses instructions, hoisted out so the interpreter and the QPU compiler lower from one definition; the edge-copy sequencer made one with `lib/codegen`'s | planned |
+| GP9.1 | The QPU instruction set: every V3D 4.2 instruction modelled, encoded and decoded totally — each 64-bit word one instruction or refused — and shown in Mesa's notation, held to Mesa's disassembler vectors | done |
+| GP9.2 | The shared lowering front end: what the software device's lowering does before it allocates registers, hoisted into `lib/shaderir` so the interpreter and the QPU compiler lower from one definition; the edge-copy sequencer made one, `lib/codegen`'s | done |
 | GP9.3 | The QPU compiler: selection, scheduling for the two ALUs and their latencies, register allocation over the accumulators and a register file divided among threads, the uniform stream; in the driver's compile sandbox, its output validated by the driver; a QPU model holding compiled programs to the software device | planned |
 | GP9.4 | The V3D's MMU in the kernel: the unit inside the V3D's own window, `kernel/iommu/v3d`, a domain per context made current at the driver's request, and the V3D's power and reset held by the kernel | planned |
 | GP9.5 | The V3D bound: the node enabled and given its DMA window and clock, the driver's `Run` on its windows and interrupt, binning and render jobs, copies, fills and updates through the tile buffer, cache maintenance and the reset on a hang, served on the Pi | planned |
@@ -1236,18 +1236,18 @@ settled decisions:
    program, and no register is read before it is written on every path, so
    no context reads another's leftovers in the QPUs' register files.
 5. **The front of the lowering is shared.** What the software device's
-   lowering does before it chooses instructions — inlining, the structured
-   layout, uniformity, pointer roots and explicit layouts, the built-ins —
-   is device-neutral, and becomes the one front end the interpreter and the
-   QPU compiler both lower from. The QPU's half — selection, scheduling,
-   register allocation, the uniform stream — is the driver's. `lib/codegen`
-   compiles scalar integer code to a CPU's calling convention and has no
-   lanes, divergence or second ALU to place an instruction in. What every
-   back end does need, ordering an edge's copies so none overwrites a value
-   another still reads, `lib/codegen` and the software device each carry a
-   sequencer for; GP9.2 makes it one, in `lib/codegen`, in the software
-   device's form — fallible, values several words wide read where they lie,
-   O(n log n) — so the QPU compiler does not bring a third.
+   lowering does before it chooses registers — inlining, the structured
+   layout, reading each instruction into an operation family, uniformity,
+   pointer roots and explicit layouts, the built-ins — is device-neutral, and
+   is the one front end, `lib/shaderir`, the interpreter and the QPU compiler
+   both lower from. The QPU's half — selection, scheduling, register
+   allocation, the uniform stream — is the driver's. `lib/codegen` compiles
+   scalar integer code to a CPU's calling convention and has no lanes,
+   divergence or second ALU to place an instruction in. What every back end
+   does need, ordering an edge's copies so none overwrites a value another
+   still reads, is `lib/codegen`'s one sequencer, in the software device's
+   form — fallible, values several words wide read where they lie,
+   O(n log n) — so the QPU compiler brings none of its own.
 6. **A QPU model is the test double; the Pi is the oracle.** QEMU emulates no
    V3D. Host tests hold the encoding to Mesa's published vectors, which no
    reading of ours wrote, and compiled programs, run on a QPU model in the
@@ -1281,26 +1281,41 @@ segment for the loads that have one. Encoding refuses a model no word
 encodes, and a model is canonical: a field the operation does not read holds
 its fixed value, so every word that decodes encodes back to itself and every
 model that encodes decodes back to itself, but that a pair told apart only by
-its operands' order — `fadd` and `faddnf`, `fmin` and `fmax` — comes back with
-its operands in the order the encoding requires; the forms no order gives,
-`faddnf` and `fmax` of two operands of equal order, are refused. One table
-places every operation in the encoding, and both directions read it. An instruction is shown in Mesa's notation — which is how
-the encoding is held to Mesa's disassembler vectors — but that every signal
-shows, where Mesa's omits `ucb` and `rot`; opcode 187 with mux B and A 2 is
-`iid`, which Mesa's compiler emits and its decoder, giving 3.3's `vdwwt` no
-last version, shows as `vdwwt`; and magic address 44 is `tmuhscm`, which Mesa
-misspells.
+its operands' order — `fadd` and `faddnf`, `fmin` and `fmax`, the operations
+`AddOp::reorders_operands` names — comes back with its operands in the order
+the encoding requires; the forms no order gives, `faddnf` and `fmax` of two
+operands of equal order, are refused. One table places every operation in the
+encoding, and both directions read it. An instruction is shown in Mesa's
+notation — which is how the encoding is held to Mesa's disassembler vectors —
+but that every signal shows, where Mesa's omits `ucb` and `rot`; opcode 187
+with mux B and A 2 is `iid`, which Mesa's compiler emits and its decoder,
+giving 3.3's `vdwwt` no last version, shows as `vdwwt`; and magic address 44
+is `tmuhscm`, which Mesa misspells.
 
-What remains of GP9.1 is the review's corrections, each with its test:
-`ldvpmp` held to the register file; a signal destination given where no
-signal loads one refused as the signal's, not the flags'; the `fxcd`/`fycd`
-refusal and the `iid` display pinned; the rustdoc, docs page and README
-stating the refusals, the branch targets' byte units, the notation deviations
-and the fuzz harness's reach as the code has them; the decoders' impossible
-register refusals made unrepresentable; branch models mutated by the fuzz
-harness; and three stale documents found beside it — `docs/src/lib/gpu.md`'s
-hardware tests, the HVS bundle's capabilities in `image_drivers.rs`, and the
-mailbox README's admitted requests.
+**GP9.2 — the shared lowering front end.** `lib/shaderir` holds the IR every
+GPU back end lowers from and `lower`, which lowers an admitted entry point into
+it under `Specialized`'s constants: calls inlined, blocks laid out in
+structured order with the loops among them, the blocks no branch reaches and
+another entry point's variables left out, each instruction read once into the
+IR's operation families, every pointer rooted with its access chain walked
+into steps and each load's and store's explicit layout planned, and the
+built-ins given or carried by ports. Its registers are virtual — a value's run
+of words, varying or uniform, the constants' words below them — and a value is
+uniform where it is the same in every lane a back end runs together: the
+workgroup's id only where the back end's `Lanes` say each group of its lanes
+holds one workgroup. An edge's phi copies are one parallel move, and a
+switch's cases come sorted, each literal distinct. The front end keeps the
+lowering budget the software device had, a broken validator guarantee is
+`Fault::Malformed`, and `bounded` is how it and every back end build. The
+software device sequences each edge through `lib/codegen`, a cycle broken
+through scratch planes above every register, and allocates registers over live
+ranges; its interpreter runs the IR's operations as they are.
+`lib/codegen`'s `moves::sequence` is the one sequencer: generic over a place's
+class and word, a move of several words reading its source where it lies,
+destinations disjoint and a source inside one destination or none, any other
+overlap refused rather than sequenced wrongly; O(n log n), fallible, a cycle
+broken through a temporary once nothing else can go. `lib/codegen`'s backends
+sequence their edges and calls through it, a refusal a `CompileError`.
 
 ## 4. GP6 — presentation
 
@@ -2241,6 +2256,15 @@ Each needs sign-off before the item that depends on it; none is assumed.
     of each; every slot model of every operation, and every model mutated
     from a decoded one, either encodes and decodes back to itself or is
     refused; each refusal is named in each direction it arises in.
+  - **GP9.2**: the software device's tests and `fuzz_shader` run every module
+    through `lib/shaderir`; its own tests hold the front end — an edge's swap
+    left one parallel move, a switch's cases sorted, the workgroup's id
+    uniform only where a back end's lanes hold one workgroup, and the budgets,
+    plans, folded chains and values read where they lie the software device's
+    lowering held. The sequencer keeps every parallel move of random runs of
+    words, parts read inside other destinations among them, refuses each
+    overlap its rules forbid, and sequences a cycle of 2<sup>16</sup> moves
+    with its chains in one save.
 - **Differential**: a frame through the seam matches the direct software path
   within tolerance, so the seam itself is proven not to change the picture.
 - **`miri`**: `lib/gpu` and each driver here are enrolled from the first item

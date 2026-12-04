@@ -66,9 +66,9 @@ pub(super) enum Order {
 pub(super) enum Writes {
     /// Its destination, a register or a magic address.
     Dest,
-    /// A register-file destination, the magic bit naming the VPM's output
-    /// segment where set and its input where clear.
-    Segment(bool),
+    /// A register-file destination, the magic bit fixed: set by the loads
+    /// from the VPM's output segment to name it.
+    Register { magic: bool },
     /// No destination: the address names which store, the magic bit clear.
     Store(u8),
     /// No destination: the address magic `nop`.
@@ -432,6 +432,19 @@ impl AddOp {
             Self::UToF => "utof",
         }
     }
+
+    /// Whether the encoding tells it from another operation only by its
+    /// operands' order, so that encoding may give them in the other order.
+    #[must_use]
+    pub fn reorders_operands(self) -> bool {
+        matches!(
+            self.form(),
+            Form::FloatPair {
+                order: Order::Ascending | Order::Descending,
+                ..
+            }
+        )
+    }
 }
 
 impl Operation for AddOp {
@@ -529,8 +542,10 @@ impl Operation for AddOp {
     fn writes(self) -> Writes {
         match self {
             Self::Nop => Writes::Nothing,
-            Self::LdVpmVIn | Self::LdVpmDIn | Self::LdVpmGIn => Writes::Segment(false),
-            Self::LdVpmVOut | Self::LdVpmDOut | Self::LdVpmGOut => Writes::Segment(true),
+            Self::LdVpmVIn | Self::LdVpmDIn | Self::LdVpmGIn | Self::LdVpmP => {
+                Writes::Register { magic: false }
+            }
+            Self::LdVpmVOut | Self::LdVpmDOut | Self::LdVpmGOut => Writes::Register { magic: true },
             Self::StVpmV => Writes::Store(0),
             Self::StVpmD => Writes::Store(1),
             Self::StVpmP => Writes::Store(2),

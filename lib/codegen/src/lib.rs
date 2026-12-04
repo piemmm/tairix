@@ -28,7 +28,7 @@ pub mod ir;
 mod lower;
 #[cfg(any(test, feature = "test-util"))]
 pub mod model;
-mod moves;
+pub mod moves;
 mod regalloc;
 mod relax;
 mod riscv64;
@@ -52,6 +52,17 @@ pub enum CompileError {
     TooLarge,
     /// It reached the backend in a shape the verifier never admits.
     Malformed,
+    /// The memory compiling it takes could not be had.
+    OutOfMemory,
+}
+
+impl From<moves::Refusal> for CompileError {
+    fn from(refusal: moves::Refusal) -> Self {
+        match refusal {
+            moves::Refusal::Overlap => Self::Malformed,
+            moves::Refusal::OutOfMemory => Self::OutOfMemory,
+        }
+    }
 }
 
 /// An instruction set this crate has a backend for.

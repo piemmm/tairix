@@ -10,7 +10,9 @@ mod vector;
 
 use core::ops::Range;
 
-use super::ir::{Block, Builtin, Edge, Inst, Num, Op1, Port, Program, Reg, Root, Term, LANES};
+use super::ir::{
+    work, Block, Builtin, Edge, Inst, Num, Op1, Port, Program, Reg, Root, Term, LANES,
+};
 use super::ops::{self, high32, low32};
 use crate::software::texel::Srgb;
 use crate::software::Meter;
@@ -256,7 +258,7 @@ impl<'r, 'd, 'w> Machine<'r, 'd, 'w> {
                 width
             };
             self.execute(inst)?;
-            self.meter.charge(inst.work(program).saturating_mul(over));
+            self.meter.charge(work(inst, program).saturating_mul(over));
         }
         self.focus(lanes);
         match block.term {
@@ -342,7 +344,7 @@ impl<'r, 'd, 'w> Machine<'r, 'd, 'w> {
         let moves = program.moves.get(copies.0 as usize..copies.1 as usize)?;
         let width = self.span.len() as u64;
         for step in moves {
-            self.copy(step.dst, step.src, step.words);
+            self.copy(step.to, step.from, step.words);
             self.meter.charge(u64::from(step.words) * width);
         }
         self.arrive(target as usize, lanes);

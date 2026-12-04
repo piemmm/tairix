@@ -192,7 +192,7 @@ fn nops() -> u64 {
     .expect("two nops encode")
 }
 
-fn with(word: u64, field: Field, value: u32) -> u64 {
+fn with<const WIDTH: u32>(word: u64, field: Field<WIDTH>, value: u32) -> u64 {
     (word & !field.mask()) | field.put(value)
 }
 
@@ -224,10 +224,7 @@ fn the_operand_order_of_each_pair_told_apart_by_it_is_the_encodings() {
         let Ok(Instruction::Alu(mut alu)) = Instruction::decode(word) else {
             continue;
         };
-        if !matches!(
-            alu.add.op,
-            AddOp::FAdd | AddOp::FAddNf | AddOp::FMin | AddOp::FMax
-        ) {
+        if !alu.add.op.reorders_operands() {
             continue;
         }
         core::mem::swap(&mut alu.add.a, &mut alu.add.b);
@@ -236,6 +233,18 @@ fn the_operand_order_of_each_pair_told_apart_by_it_is_the_encodings() {
     }
     // One `fadd`, three `faddnf` and three `fmax`: Mesa's vectors hold no `fmin`.
     assert_eq!(swapped, 7);
+}
+
+#[test]
+fn only_the_float_pairs_told_apart_by_operand_order_reorder_them() {
+    let reordering: Vec<AddOp> = AddOp::ALL
+        .into_iter()
+        .filter(|op| op.reorders_operands())
+        .collect();
+    assert_eq!(
+        reordering,
+        [AddOp::FAdd, AddOp::FAddNf, AddOp::FMin, AddOp::FMax]
+    );
 }
 
 #[test]
@@ -368,19 +377,9 @@ fn every_branch_field_combination_encodes_back_or_is_refused() {
 /// with or without a destination of each kind.
 fn slot_models<Op: Operation>(op: Op) -> Vec<Slot<Op>> {
     let muxes = [Mux::R0, Mux::R3, Mux::R5, Mux::A, Mux::B];
-    let unpacks = [
-        Unpack::None,
-        Unpack::Abs,
-        Unpack::L,
-        Unpack::H,
-        Unpack::Ff,
-        Unpack::Ll,
-        Unpack::Hh,
-        Unpack::Swp,
-    ];
     let inputs: Vec<Input> = muxes
         .iter()
-        .flat_map(|&mux| unpacks.iter().map(move |&unpack| Input { mux, unpack }))
+        .flat_map(|&mux| Unpack::ALL.map(|unpack| Input { mux, unpack }))
         .collect();
     let operands = |count| -> Vec<Option<Input>> {
         if count {
@@ -436,12 +435,9 @@ fn holds_model_round_trip(alu: Alu) -> bool {
             unreachable!("an ALU model");
         };
         core::mem::swap(&mut swapped.add.a, &mut swapped.add.b);
-        let pair = matches!(
-            swapped.add.op,
-            AddOp::FAdd | AddOp::FAddNf | AddOp::FMin | AddOp::FMax
-        );
         assert!(
-            decoded == model || (pair && decoded == Instruction::Alu(swapped)),
+            decoded == model
+                || (swapped.add.op.reorders_operands() && decoded == Instruction::Alu(swapped)),
             "{model:?} came back {decoded:?}"
         );
     }
@@ -485,6 +481,15 @@ fn every_operation_table_lists_each_operation_once() {
     for (at, magic) in Magic::ALL.iter().enumerate() {
         assert!(!Magic::ALL[..at].contains(magic), "{magic:?} listed twice");
         assert_eq!(Magic::of(magic.code()), Some(*magic));
+    }
+    for (at, mux) in Mux::ALL.iter().enumerate() {
+        assert_eq!(usize::from(mux.code()), at, "{mux:?} out of place");
+    }
+    for (at, unpack) in Unpack::ALL.iter().enumerate() {
+        assert!(
+            !Unpack::ALL[..at].contains(unpack),
+            "{unpack:?} listed twice"
+        );
     }
 }
 
@@ -562,13 +567,16 @@ fn each_model_no_word_encodes_is_refused_naming_why() {
         refused(alu(add(AddOp::Add, Some(reg(0)), r0, None), nop)),
         Refusal::Operands(Unit::Add)
     );
-    assert_eq!(
-        refused(alu(
-            add(AddOp::LdVpmVOut, Some(Dest::Magic(Magic::Tmud)), r0, None),
-            nop
-        )),
-        Refusal::Destination(Unit::Add)
-    );
+    for load in [AddOp::LdVpmVOut, AddOp::LdVpmP] {
+        assert_eq!(
+            refused(alu(
+                add(load, Some(Dest::Magic(Magic::Tmud)), r0, None),
+                nop
+            )),
+            Refusal::Destination(Unit::Add),
+            "{load:?}"
+        );
+    }
     let mut packed = add(AddOp::Add, Some(reg(0)), r0, r1);
     packed.pack = Pack::L;
     assert_eq!(refused(alu(packed, nop)), Refusal::Pack(Unit::Add));
@@ -641,7 +649,10 @@ fn signals_and_conditions_no_word_encodes_are_refused() {
     );
     instruction.signals = Signals::NONE;
     instruction.cond = CondField::SignalDest(reg(4));
-    assert_eq!(Instruction::Alu(instruction).encode(), Err(Refusal::Flags));
+    assert_eq!(
+        Instruction::Alu(instruction).encode(),
+        Err(Refusal::Destination(Unit::Signal))
+    );
     instruction.cond = CondField::Flags(Flags {
         add_push: Push::Z,
         mul_push: Push::N,
@@ -689,6 +700,34 @@ fn branches_no_word_encodes_are_refused() {
 }
 
 #[test]
+fn the_coordinate_reads_take_only_the_mux_a_mesas_packer_emits() {
+    let reading = |a| with(with(nops(), ADD_B, 1), ADD_A, a);
+    for a in [0, 3, 4, 7] {
+        assert!(holds_round_trip(reading(a)).is_some(), "mux A {a}");
+    }
+    for a in [1, 2, 5, 6] {
+        assert_eq!(
+            Instruction::decode(reading(a)),
+            Err(Refusal::Operation(Unit::Add)),
+            "mux A {a}"
+        );
+    }
+}
+
+#[test]
+fn opcode_187_with_both_muxes_2_shows_as_iid() {
+    let iid = with(
+        with(with(with(nops(), ADD_B, 2), ADD_A, 2), WADDR_A, 5),
+        MA,
+        0,
+    );
+    assert_eq!(
+        holds_round_trip(iid).map(|instruction| instruction.to_string()),
+        Some("iid rf5                       ; nop".into())
+    );
+}
+
+#[test]
 fn each_word_no_instruction_is_refused_naming_why() {
     let base = nops();
     let refused = |word| Instruction::decode(word).expect_err("refused");
@@ -727,6 +766,12 @@ fn each_word_no_instruction_is_refused_naming_why() {
     assert_eq!(refused(to_magic(25)), Refusal::Destination(Unit::Mul));
     assert_eq!(refused(to_magic(56)), Refusal::Destination(Unit::Mul));
     assert_eq!(refused(with(base, RADDR_A, 1)), Refusal::Unread);
+    let ldvpmp = with(with(with(base, OP_ADD, 188), ADD_B, 2), MA, 0);
+    assert!(holds_round_trip(ldvpmp).is_some());
+    assert_eq!(
+        refused(with(ldvpmp, MA, 1)),
+        Refusal::Destination(Unit::Add)
+    );
     // `ldtmu` into magic address 25, which the V3D does not define.
     let loading = with(base, SIG, 4);
     assert_eq!(

@@ -1,6 +1,7 @@
 use core::sync::atomic::AtomicBool;
 
 use tairix_abi::time::MonotonicClock;
+use tairix_shaderir::ir::ImageOperands;
 use tairix_spirv::Component;
 
 use crate::software::shader::exec::{Env, Machine, Placement, Space};
@@ -31,7 +32,7 @@ fn a_projective_coordinate_s_implicit_derivatives_are_of_the_projected_point() {
             planes[word * LANES + lane] = f32::to_bits(value);
         }
     }
-    let program = Program::new([4, 1, 1], Reg::varying(0));
+    let program = Program::empty([4, 1, 1]);
     let srgb = Srgb::new();
     let env = Env {
         program: &program,
@@ -81,7 +82,7 @@ fn a_projective_coordinate_s_implicit_derivatives_are_of_the_projected_point() {
         coord: Reg::varying(0),
         coords: 3,
         coord_num: Num::F32,
-        operands: crate::software::shader::ir::ImageOperands::default(),
+        operands: ImageOperands::default(),
         component: Component::Float,
         dst: Reg::varying(9),
     };

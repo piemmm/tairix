@@ -379,11 +379,6 @@ pub const TARGETS: &[Target] = &[
                 "software::dispatch::tests::pieces_run_in_turn_on_one_thread_read_the_clock_as_one_piece_would",
                 "software::dispatch::tests::work_is_counted_over_the_lanes_a_tile_computes_however_few_it_keeps",
                 "software::shader::lower::regs::tests::widening_past_its_steps_is_refused",
-                "software::shader::lower::tests::the_parts_of_constants_laid_out_are_held_to_their_budget",
-                "software::shader::lower::tests::the_operands_each_inlined_instance_walks_are_held_to_their_budget",
-                "software::shader::lower::tests::values_of_no_words_build_nothing_however_often_they_are_inlined",
-                "software::shader::lower::tests::constants_past_their_budget_are_refused",
-                "software::shader::lower::tests::a_constant_structure_of_the_most_members_is_laid_out_in_one_walk",
                 "software::shader::tests::every_case_runs_as_expected",
                 "software::shader::tests::every_case_runs_alike_guarded",
                 "software::shader::tests::every_admitted_instruction_has_a_case_that_runs_it",
@@ -398,11 +393,11 @@ pub const TARGETS: &[Target] = &[
                      assertion — millions of words of interpreted work to reach a clock check, a \
                      module built to the lowering bound, or two million constituents spelled out \
                      to reach the specialization budget — and, interpreted nine at once, the \
-                     lowering-budget ones were unfinished after three hours, the widest constant \
-                     structure took 43 minutes, the clear across three checks 25, the \
-                     specialization budget's 16, the instruction-case test 69 as it lowers and \
-                     runs hundreds of modules, its guarded twin unfinished after fifty as it \
-                     guards each one first, and the coverage test 8 as it admits them. The \
+                     lowering-budget ones were unfinished after three hours, the clear across \
+                     three checks 25, the specialization budget's 16, the instruction-case \
+                     test 69 as it lowers and runs hundreds of modules, its guarded twin \
+                     unfinished after fifty as it guards each one first, and the coverage \
+                     test 8 as it admits them. The \
                      pass tests of many draws and flushes are their extent too — past five \
                      hundred primitives to cut a second flush, three thousand draws over sets \
                      of their own, two thousand over one set of four thousand descriptors — \

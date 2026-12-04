@@ -267,7 +267,7 @@ calling thread and not under the device's lock. Creation refuses:
 | a specialization value of no constant, given twice or wider than its constant, or a workgroup size it makes zero | `Error::Specialization` |
 | constants whose evaluation passes `MAX_SPECIALIZED` | `Error::TooLarge` |
 | a workgroup past `max_workgroup_size` along an axis, past `max_workgroup_invocations`, or past 1024 invocations | `Error::TooLarge` |
-| a program past the lowering budget, its calls inlined: 2<sup>20</sup> instructions, edge copies or switch cases, 2<sup>19</sup> blocks, 2<sup>18</sup> instances, 2<sup>23</sup> operands walked, 2<sup>22</sup> words and 2<sup>24</sup> parts of constants, 2<sup>24</sup> structure members read, 2<sup>22</sup> scalars and 2<sup>24</sup> type levels of explicit-layout plans, 2<sup>16</sup> words a value and 2<sup>28</sup> before registers are allocated, 2<sup>26</sup> steps widening live ranges | `Error::TooLarge` |
+| a program past the lowering budget: [`lib/shaderir`'s bounds](shaderir.md#bounds), and 2<sup>26</sup> steps widening live ranges | `Error::TooLarge` |
 | registers and private memory past `max_invocation_memory` an invocation, values a tile shares past it, or workgroup memory past `max_workgroup_memory` | `Error::TooLarge` |
 | the program's host memory, its table's room or its working memory for every participant, past the context's limit | `Error::OverLimit` |
 | those the heap cannot hold, asked before any working memory is made | `Error::HeapFull`, `Error::OutOfMemory` |
@@ -709,29 +709,19 @@ outputs — are charged when it is submitted.
 ## The interpreter
 
 A pipeline's entry point is lowered into a program for a *tile* of up to 64
-lanes: its calls inlined, each call site a construct whose merge is the code
-after the call; its blocks laid out so every construct comes before its merge
-and a loop's construct before its continue construct and that before its merge,
-and each block after every block that branches to it but round a loop, so a
-join and a case fallen into follow all their way in; the blocks no branch from
-the entry reaches left out, since they never run, and the variables only
-another entry point reaches; every pointer's root resolved; values the same on
-every lane computed once a tile; and registers allocated over live ranges
-widened over the loops other lanes may run again while one holds a value — to a
-loop's end for a value carried into it, and to its start for a value the tile
-shares that is carried out of it, since such a register is written whichever
-lanes run. Lowering's time grows with what it walks — every inlined
-instance's operands and the tables it spans, however little a walk builds —
-and its budget bounds each: each structure's member offsets are found once,
-zero values share runs of zeros that together hold under twice the longest,
-and a switch makes one edge for each target however many labels name it. A
-vector's component, a part of a constant, a shuffle's run of one source, and a
-composite of one register's own words in order are read where they lie rather
-than copied — a part of a larger composite is copied out, so the whole is not
-kept live as long as the part; and a copy of the whole of one register into a
-fresh one of its size and class, where the first was written before and is
-last read there, gives the second its slot and goes, so a chain of insertions
-writes each part once.
+lanes. [`lib/shaderir`](shaderir.md) lowers it, told whether a tile's lanes
+hold one workgroup's invocations — a workgroup of more than 32 has tiles of
+its own (`Lanes::OneWorkgroup`), smaller ones share one
+(`Lanes::ManyWorkgroups`) — so a value the lanes share is computed once a
+tile. Each edge's copies are then sequenced through
+`lib/codegen`'s one sequencer, a cycle broken through scratch planes above
+every register, and registers allocated over live ranges widened over the
+loops other lanes may run again while one holds a value — to a loop's end for
+a value carried into it, and to its start for a value the tile shares that is
+carried out of it, since such a register is written whichever lanes run. A
+copy of the whole of one register into a fresh one of its size and class,
+where the first was written before and is last read there, gives the second
+its slot and goes, so a chain of insertions writes each part once.
 
 A vertex or fragment entry point is lowered as a compute one, its workgroup of
 one invocation: its located inputs and outputs, and the built-ins the fixed
@@ -757,29 +747,9 @@ lanes stand is laid out once a piece, and each batch writes only its
 workgroups' ids. A subgroup is the device's subgroup size of a workgroup's
 invocations, in order.
 
-**Every value is defined**, so nothing a module computes depends on the
-machine, the run or another context's work:
-
-- arithmetic wraps; division and remainder by zero give zero, and `MIN / -1`
-  gives `MIN`; a shift by the width or more gives zero;
-- a float is computed as a double and rounded once to its width; minimum,
-  maximum and clamp take GLSL's formulas, never a choice of zero's sign the
-  target makes;
-- a float converted to an integer saturates, and a `NaN` gives zero;
-- `OpUndef`, an undefined shuffle component, an unwritten variable and
-  workgroup memory read zero, as does a component past its vector;
-- a subgroup operation folds its active lanes in lane order, and a lane it
-  names that is not running gives zero; a ballot is read only in the bits of
-  its subgroup's invocations;
-- a narrow switch selector reaches the cases its literals name as the
-  selector's own width holds them;
-- an access past what a pointer reaches — a binding's range, a view's extent,
-  levels or layers, a variable — reads zero, one for an alpha the format
-  lacks, and writes nothing, scalar by scalar; a texel written with fewer
-  components than its view has writes zero to the rest;
-- a border colour fills only the channels a view's format holds, in what they
-  read as, the rest as a texel lacking them; a depth reference is held to
-  `[0, 1]` only for a normalized format.
+**Every value is defined** as the IR defines it ([`lib/shaderir`](shaderir.md#the-ir)),
+so nothing a module computes depends on the machine, the run or another
+context's work.
 
 A fetch adds its offset to the integer coordinate; a projective coordinate is
 divided by the component past the view's spatial axes; and a cube's level of
@@ -990,12 +960,11 @@ fill of the whole heap runs far past a deadline.
   vertex and instance numbers past the last and not an index's place; lose a
   context to a record naming a first instance its device does not state; and
   stop a draw of records enough to reach the clock at its deadline.
-- The lowering tests build one edge for a switch's many labels of one target,
-  share runs of zeros, refuse constants past their budget, lay out a
-  structure of the most members in one walk, leave another entry point's
-  variables alone, read a level-of-detail query's coordinate, and give a vertex
-  and a fragment stage their ports and built-ins; the register tests widen ranges over a deep nest of loops and refuse widening
-  past its steps.
+- The lowering tests keep no room in a program's tables past their entries,
+  give an insertion into a value it outlives that value's slot, and break a
+  cycle of phi copies through the scratch planes; the register tests widen
+  ranges over a deep nest of loops and refuse widening past its steps.
+  `lib/shaderir`'s own tests hold the front end.
 - The dispatch tests stop a module looping forever, a huge straight-line block
   and a fan-out of calls at the first check past their deadline, and refuse a
   fan-out past the lowering budget; give the same bytes on one participant,
@@ -1053,17 +1022,20 @@ fill of the whole heap runs far past a deadline.
   validator admits — every scalar kind, vectors, selections and data-dependent
   loops with early breaks, calls, barriers, subgroup operations, and memory
   reached past every object — and their admitted mutants, and holds the
-  interpreter total, never faulting, writing nothing outside its range, and
-  giving the same bytes on one participant and several.
+  lowering and the interpreter total, never faulting, writing nothing outside
+  its range, and giving the same bytes on one participant and several.
 - The hardware tests hold a probe backend to the model: a job reaching the
   device whole and its fence landing once answered, an engine starting no
   more jobs than its depth, a job answered with a loss or dropped unanswered
   losing its context, the watchdog answering an overrun as overran and telling
-  the backend, a context going with the last of its memory and work, a set
-  and a pipeline reaching the backend as the model checked them and their
-  dispatches as recorded, a set binding what the device states no format for
-  refused, and a description promising more than memory, transfers and
-  compute refused.
+  the backend, a context going with the last of its memory and work, an image
+  made, placed where the device's requirements say and seen through the
+  device in its own context, a description stating draws served whole, a
+  render pipeline and its pass reaching the backend as the model checked
+  them, a set and a pipeline reaching it as checked and their dispatches as
+  recorded, a set binding samplers, images and texel buffers each as the
+  device made it, and a job carrying every image command, each naming where
+  its memory and images lie.
 - The served tests serve the software device in this process and compare
   what a client sees with what the device answers directly — transfers,
   refusals (bits no usage names among them), timelines and fences, imports,

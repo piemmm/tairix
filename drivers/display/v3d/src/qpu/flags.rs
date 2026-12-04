@@ -1,6 +1,7 @@
 //! An ALU instruction's signals and the condition field: each ALU's condition
 //! and flag updates, or the destination of the signal that loads one.
 
+use super::field::{COND, SIGNAL_MAGIC, SIGNAL_WADDR};
 use super::{Dest, Refusal, Unit};
 
 /// When an ALU writes its result, by each lane's flags.
@@ -368,29 +369,29 @@ impl Default for CondField {
 }
 
 impl CondField {
-    /// The condition field's seven bits, the signals raised being `signals`.
-    pub(super) fn code(self, signals: Signals) -> Result<u32, Refusal> {
+    /// The condition field in place, in an instruction raising `signals`: a
+    /// loading signal's destination where one is raised, and only then.
+    pub(super) fn encode(self, signals: Signals) -> Result<u64, Refusal> {
         match (self, signals.writes()) {
-            (Self::Flags(flags), false) => flags.code(),
+            (Self::Flags(flags), false) => flags.code().map(|code| COND.put(code)),
             (Self::SignalDest(dest), true) => {
                 let (address, magic) = dest.code();
-                Ok(u32::from(address) | u32::from(magic) << 6)
+                Ok(SIGNAL_WADDR.put(address.into()) | SIGNAL_MAGIC.put(magic.into()))
             }
-            (Self::Flags(_), true) => Err(Refusal::Destination(Unit::Signal)),
-            (Self::SignalDest(_), false) => Err(Refusal::Flags),
+            (Self::Flags(_), true) | (Self::SignalDest(_), false) => {
+                Err(Refusal::Destination(Unit::Signal))
+            }
         }
     }
 
-    /// What seven condition bits hold, the signals raised being `signals`.
-    pub(super) fn of(code: u32, signals: Signals) -> Result<Self, Refusal> {
+    /// What the condition field of `word`, raising `signals`, holds.
+    pub(super) fn decode(word: u64, signals: Signals) -> Result<Self, Refusal> {
         if signals.writes() {
-            #[allow(clippy::cast_possible_truncation)] // a six-bit field
-            let address = (code & 0x3f) as u8;
-            Dest::of(address, code & 0x40 != 0)
+            Dest::of(SIGNAL_WADDR.byte(word), SIGNAL_MAGIC.get(word) != 0)
                 .map(Self::SignalDest)
                 .ok_or(Refusal::Destination(Unit::Signal))
         } else {
-            Flags::of(code).map(Self::Flags)
+            Flags::of(COND.get(word)).map(Self::Flags)
         }
     }
 }

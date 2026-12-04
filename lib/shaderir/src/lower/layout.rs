@@ -4,20 +4,20 @@
 //! its continue construct before its merge, and a call's blocks between the
 //! code before it and the code after. Each block is lowered as it is
 //! placed, so every value is defined before its first use; a phi's value is
-//! made on each edge into its block.
+//! copied on each edge into its block, the edge's copies one parallel move.
 
 use alloc::vec::Vec;
 
+use tairix_codegen::moves::Move;
 use tairix_spirv::enumerant::{Scope, StorageClass};
 use tairix_spirv::{Id, Instruction, Op, Scalar, Type, Value};
 
-use super::{
-    filled, memory, next_index, push, Count, Fault, Lowering, Val, MAX_PROGRAM_INSTRUCTIONS,
-};
-use crate::software::shader::ir::{Inst, Move, Reg};
-use crate::software::shader::ops::mask;
+use super::{memory, Count, Lowering, Val, MAX_PROGRAM_INSTRUCTIONS};
+use crate::bounded::{filled, next_index, push};
+use crate::ir::{self, mask, Inst, Reg};
+use crate::Fault;
 
-/// The most blocks a lowered program holds.
+/// The most blocks a lowered shader holds.
 const MAX_BLOCKS: usize = MAX_PROGRAM_INSTRUCTIONS / 2;
 
 /// The most function instances inlining makes.
@@ -55,7 +55,7 @@ pub(crate) enum Term {
 /// An edge: the run it reaches, and the copies it makes.
 pub(crate) struct Edge {
     pub(crate) target: Segment,
-    pub(crate) moves: Vec<Move>,
+    pub(crate) moves: Vec<Move<Reg>>,
 }
 
 /// One run of a block's instructions between calls and barriers: the
@@ -67,12 +67,11 @@ pub(crate) struct Segment {
     pub(crate) run: u32,
 }
 
-/// The blocks laid out, each run's place, and the loops among them: each
-/// header's place and the last place of its continue construct.
+/// The blocks laid out, each run's place, and the loops among them.
 pub(crate) struct Laid {
     pub(crate) blocks: Vec<Built>,
     pub(crate) places: Vec<(Segment, u32)>,
-    pub(crate) loops: Vec<(u32, u32)>,
+    pub(crate) loops: Vec<ir::Loop>,
 }
 
 /// One inlined call of a function, or the entry point's own.
@@ -332,12 +331,11 @@ impl Lowering<'_> {
         self.globals.resize(first_function, None);
         for binding in self.entry.bindings() {
             push(
-                &mut self.program.bindings,
-                crate::software::shader::ir::Binding {
+                &mut self.shader.bindings,
+                ir::Binding {
                     set: binding.set,
                     number: binding.binding,
                     count: binding.count,
-                    first: 0,
                 },
                 MAX_PROGRAM_INSTRUCTIONS,
             )?;
@@ -367,7 +365,7 @@ impl Lowering<'_> {
     /// Lay out the entry point's blocks, lowering each as it is placed.
     pub(crate) fn lay_out(&mut self) -> Result<Laid, Fault> {
         let entry = self.function_at(self.entry.function())?;
-        let private = self.program.private_words;
+        let private = self.shader.private_words;
         let mut instances = Vec::new();
         self.instance(&mut instances, entry, private, None)?;
         let mut laid = Laid {
@@ -428,16 +426,14 @@ impl Lowering<'_> {
                     let end = next_index(&laid.blocks)?
                         .checked_sub(1)
                         .ok_or(Fault::Malformed)?;
-                    push(&mut laid.loops, (header, end), MAX_BLOCKS)?;
+                    push(&mut laid.loops, ir::Loop { header, end }, MAX_BLOCKS)?;
                 }
             }
         }
         let most = instances
             .iter()
-            .fold(self.program.private_words, |most, i| {
-                most.max(i.private_end)
-            });
-        self.program.private_words = most;
+            .fold(self.shader.private_words, |most, i| most.max(i.private_end));
+        self.shader.private_words = most;
         Ok(laid)
     }
 
@@ -889,14 +885,14 @@ impl Lowering<'_> {
     }
 
     /// The copies an edge from block `from` into block `to` makes for
-    /// `to`'s phis.
+    /// `to`'s phis, as one parallel move.
     fn moves(
         &mut self,
         instances: &mut [Instance],
         instance: u32,
         from: u32,
         to: u32,
-    ) -> Result<Vec<Move>, Fault> {
+    ) -> Result<Vec<Move<Reg>>, Fault> {
         let function = instances
             .get(instance as usize)
             .ok_or(Fault::Malformed)?
@@ -925,120 +921,16 @@ impl Lowering<'_> {
                 self.count(Count::Copies, 1)?;
                 push(
                     &mut moves,
-                    Move { dst, src, words },
+                    Move {
+                        from: src,
+                        to: dst,
+                        words,
+                    },
                     MAX_PROGRAM_INSTRUCTIONS,
                 )?;
             }
         }
-        self.sequence(moves)
-    }
-
-    /// An edge's copies ordered so none overwrites a value another still
-    /// reads, each cycle broken through the scratch registers once every
-    /// copy that could wait has been made.
-    fn sequence(&mut self, mut moves: Vec<Move>) -> Result<Vec<Move>, Fault> {
-        if moves.len() < 2 {
-            return Ok(moves);
-        }
-        let mut by_dst = Vec::new();
-        by_dst
-            .try_reserve_exact(moves.len())
-            .map_err(|_| Fault::OutOfMemory)?;
-        by_dst.extend(
-            moves
-                .iter()
-                .enumerate()
-                .map(|(i, m)| (dst_key(m.dst), m.words.max(1), i)),
-        );
-        by_dst.sort_unstable();
-        // The move writing the words `reg` starts at: a source may be a part
-        // read where it lies inside another move's destination.
-        let writer = |reg: Reg| {
-            let (uniform, slot) = dst_key(reg);
-            let after = by_dst.partition_point(|&(key, _, _)| key <= (uniform, slot));
-            let &((class, first), words, i) = by_dst.get(after.checked_sub(1)?)?;
-            (class == uniform && slot - first < words).then_some(i)
-        };
-        // How many other copies still read each copy's destination.
-        let mut readers = Vec::new();
-        readers
-            .try_reserve_exact(moves.len())
-            .map_err(|_| Fault::OutOfMemory)?;
-        readers.resize(moves.len(), 0u32);
-        for (i, m) in moves.iter().enumerate() {
-            if let Some(count) = writer(m.src)
-                .filter(|&w| w != i)
-                .and_then(|w| readers.get_mut(w))
-            {
-                *count += 1;
-            }
-        }
-        let mut done = Vec::new();
-        done.try_reserve_exact(moves.len())
-            .map_err(|_| Fault::OutOfMemory)?;
-        done.resize(moves.len(), false);
-        let mut ready = Vec::new();
-        for (i, &count) in readers.iter().enumerate() {
-            if count == 0 {
-                push(&mut ready, i, MAX_PROGRAM_INSTRUCTIONS)?;
-            }
-        }
-        let mut ordered = Vec::new();
-        ordered
-            .try_reserve_exact(moves.len())
-            .map_err(|_| Fault::OutOfMemory)?;
-        let mut remaining = moves.len();
-        let mut next_cycle = 0;
-        while remaining > 0 {
-            let (released, broken) = if let Some(i) = ready.pop() {
-                if done.get(i) != Some(&false) {
-                    continue;
-                }
-                let m = *moves.get(i).ok_or(Fault::Malformed)?;
-                push(&mut ordered, m, MAX_PROGRAM_INSTRUCTIONS)?;
-                if let Some(flag) = done.get_mut(i) {
-                    *flag = true;
-                }
-                remaining -= 1;
-                (writer(m.src).filter(|&w| w != i), None)
-            } else {
-                while done.get(next_cycle) == Some(&true) {
-                    next_cycle += 1;
-                }
-                let words = moves.get(next_cycle).ok_or(Fault::Malformed)?.words;
-                let scratch = self.scratch(words);
-                let m = moves.get_mut(next_cycle).ok_or(Fault::Malformed)?;
-                let blocked = writer(m.src).filter(|&w| w != next_cycle);
-                let saved = Move {
-                    dst: scratch,
-                    src: m.src,
-                    words,
-                };
-                m.src = scratch;
-                push(&mut ordered, saved, MAX_PROGRAM_INSTRUCTIONS)?;
-                (blocked, Some(next_cycle))
-            };
-            if let Some(w) = released {
-                if let Some(count) = readers.get_mut(w) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        push(&mut ready, w, MAX_PROGRAM_INSTRUCTIONS)?;
-                    }
-                }
-            }
-            if let Some(broken) = broken {
-                if readers.get(broken) == Some(&0) {
-                    push(&mut ready, broken, MAX_PROGRAM_INSTRUCTIONS)?;
-                }
-            }
-        }
-        Ok(ordered)
-    }
-
-    /// The scratch planes, at least `words` long.
-    fn scratch(&mut self, words: u32) -> Reg {
-        self.scratch_words = self.scratch_words.max(words);
-        self.program.scratch
+        Ok(moves)
     }
 
     /// Lower a block's terminator: its edges with their copies, and the
@@ -1157,6 +1049,14 @@ impl Lowering<'_> {
                 for &(literal, block) in &labels {
                     cases.push((literal, find(block)?));
                 }
+                // The validator admits no two literals its selector holds alike.
+                cases.sort_unstable_by_key(|&(literal, _)| literal);
+                if cases
+                    .windows(2)
+                    .any(|pair| matches!(pair, [a, b] if a.0 == b.0))
+                {
+                    return Err(Fault::Malformed);
+                }
                 Term::Switch {
                     selector: reg,
                     wide,
@@ -1186,8 +1086,8 @@ impl Lowering<'_> {
                                 push(
                                     &mut moves,
                                     Move {
-                                        dst,
-                                        src: reg,
+                                        from: reg,
+                                        to: dst,
                                         words,
                                     },
                                     1,
@@ -1335,7 +1235,66 @@ fn position(at: usize) -> Result<u32, Fault> {
     u32::try_from(at).map_err(|_| Fault::Budget)
 }
 
-/// A register's order among destinations.
-const fn dst_key(reg: Reg) -> (bool, u32) {
-    (reg.is_uniform(), reg.slot())
+/// The laid-out blocks, each edge's target resolved to the place its run
+/// took, and the loops among them.
+pub(crate) fn placed(laid: Laid) -> Result<(Vec<ir::Block>, Vec<ir::Loop>), Fault> {
+    let Laid {
+        blocks,
+        mut places,
+        loops,
+    } = laid;
+    places.sort_unstable_by_key(|&(segment, _)| segment);
+    let resolve = |edge: Edge| -> Result<ir::Edge, Fault> {
+        let at = places
+            .binary_search_by_key(&edge.target, |&(placed, _)| placed)
+            .map_err(|_| Fault::Malformed)?;
+        let &(_, target) = places.get(at).ok_or(Fault::Malformed)?;
+        Ok(ir::Edge {
+            target,
+            copies: edge.moves,
+        })
+    };
+    let mut resolved = Vec::new();
+    resolved
+        .try_reserve_exact(blocks.len())
+        .map_err(|_| Fault::OutOfMemory)?;
+    for built in blocks {
+        let term = match built.term {
+            Term::Branch(edge) => ir::Term::Branch(resolve(edge)?),
+            Term::Barrier(edge) => ir::Term::Barrier(resolve(edge)?),
+            Term::Conditional { cond, then, other } => ir::Term::Conditional {
+                cond,
+                then: resolve(then)?,
+                other: resolve(other)?,
+            },
+            Term::Switch {
+                selector,
+                wide,
+                edges,
+                cases,
+                default,
+            } => {
+                let mut each = Vec::new();
+                each.try_reserve_exact(edges.len())
+                    .map_err(|_| Fault::OutOfMemory)?;
+                for edge in edges {
+                    each.push(resolve(edge)?);
+                }
+                ir::Term::Switch {
+                    selector,
+                    wide,
+                    edges: each,
+                    cases,
+                    default,
+                }
+            }
+            Term::Exit => ir::Term::Exit,
+            Term::Kill => ir::Term::Kill,
+        };
+        resolved.push(ir::Block {
+            insts: built.insts,
+            term,
+        });
+    }
+    Ok((resolved, loops))
 }

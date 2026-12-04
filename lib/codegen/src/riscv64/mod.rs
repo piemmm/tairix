@@ -627,10 +627,11 @@ impl Risc {
                 Ok(Move {
                     from: cx.loc(arg)?,
                     to: Loc::Reg(reg),
+                    words: 1,
                 })
             })
             .collect::<Result<Vec<_>, CompileError>>()?;
-        for step in sequence(&moves, Loc::Reg(S1)) {
+        for step in sequence(&moves, Loc::Reg(S1))? {
             self.copy(step.from, step.to, S2);
         }
         for (&arg, reg) in args.iter().zip(ARGS) {

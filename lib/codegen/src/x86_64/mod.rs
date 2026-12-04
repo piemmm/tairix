@@ -683,10 +683,11 @@ impl X86 {
                 Ok(Move {
                     from: cx.loc(arg)?,
                     to: Loc::Reg(reg),
+                    words: 1,
                 })
             })
             .collect::<Result<Vec<_>, CompileError>>()?;
-        for step in sequence(&moves, Loc::Reg(reg::RAX)) {
+        for step in sequence(&moves, Loc::Reg(reg::RAX))? {
             self.copy(step.from, step.to, reg::R10)?;
         }
         self.emit(Inst::Call(reg::R11));

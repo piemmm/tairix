@@ -144,6 +144,7 @@
   - [`tairix-scatter`](./lib/scatter.md)
   - [`tairix-smb`](./lib/smb.md)
   - [`tairix-softfloat`](./lib/softfloat.md)
+  - [`tairix-shaderir`](./lib/shaderir.md)
   - [`tairix-shaders`](./lib/shaders.md)
   - [`tairix-sound`](./lib/sound.md)
   - [`tairix-spirv`](./lib/spirv.md)

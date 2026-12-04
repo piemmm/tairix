@@ -1,13 +1,15 @@
 //! Registers, operands and how they are read, destinations and how results
 //! are written.
 
+use super::field::ADDRESS_BITS;
+
 /// A register of the register file of the QPU running the instruction.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct Reg(u8);
 
 impl Reg {
-    /// The registers in the file.
-    pub const COUNT: u8 = 64;
+    /// The registers in the file, one for each read or write address.
+    pub const COUNT: u8 = 1 << ADDRESS_BITS;
 
     /// Register `index`, if the file has one.
     #[must_use]
@@ -17,6 +19,12 @@ impl Reg {
         } else {
             None
         }
+    }
+
+    /// The register a read or write address names, its bits past an
+    /// address's width dropped.
+    pub(super) const fn of_address(address: u8) -> Self {
+        Self(address % Self::COUNT)
     }
 
     /// Its index in the file.
@@ -49,7 +57,8 @@ pub enum Mux {
 }
 
 impl Mux {
-    const ALL: [Self; core::mem::variant_count::<Self>()] = [
+    /// Every mux, by its code.
+    pub const ALL: [Self; core::mem::variant_count::<Self>()] = [
         Self::R0,
         Self::R1,
         Self::R2,
@@ -93,6 +102,18 @@ pub enum Unpack {
 }
 
 impl Unpack {
+    /// Every unpack.
+    pub const ALL: [Self; core::mem::variant_count::<Self>()] = [
+        Self::None,
+        Self::Abs,
+        Self::L,
+        Self::H,
+        Self::Ff,
+        Self::Ll,
+        Self::Hh,
+        Self::Swp,
+    ];
+
     /// The code a 32-bit float operand's unpack takes.
     pub(super) const fn float_code(self) -> Option<u8> {
         match self {
@@ -362,12 +383,13 @@ impl Dest {
         }
     }
 
-    /// The destination a six-bit address names, magic or not.
+    /// The destination a write address names, magic or not: a magic address
+    /// only if the V3D defines one.
     pub(super) fn of(address: u8, magic: bool) -> Option<Self> {
         if magic {
             Magic::of(address).map(Self::Magic)
         } else {
-            Reg::new(address).map(Self::Reg)
+            Some(Self::Reg(Reg::of_address(address)))
         }
     }
 }

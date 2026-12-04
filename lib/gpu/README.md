@@ -75,10 +75,11 @@ and render pipelines and `lib/raster`'s stages rasterising its passes.
   tables a dispatch makes as it starts, and the placements a job's dispatches
   share, are charged then and made when they run, and a host that refuses
   them loses the context (`Loss::OutOfMemory`).
-- The interpreter runs a tile of 64 lanes at a time over a program lowered
-  from `lib/spirv`'s lowering view, keeping its lanes' blocks in structured
-  order so they reconverge at every merge. Every value is defined and every
-  access past what it reaches reads zero and writes nothing, so a dispatch
+- The interpreter runs a tile of 64 lanes at a time over a program
+  `lib/shaderir` lowers from `lib/spirv`'s lowering view, its registers
+  allocated here, keeping its lanes' blocks in structured order so they
+  reconverge at every merge. Every value is defined and every access past
+  what it reaches reads zero and writes nothing, so a dispatch
   whose workgroups do not race leaves the same bytes on any number of cores,
   and nothing of another context is ever read. Its working memory is reserved
   when a pipeline is made — had then, or, while a job holds the workspaces,

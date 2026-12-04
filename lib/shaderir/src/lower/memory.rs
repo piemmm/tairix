@@ -9,15 +9,15 @@ use tairix_spirv::enumerant::{BuiltIn, Decoration, StorageClass};
 use tairix_spirv::{BindingKind, Id, Member, Type, TypeId};
 
 use super::layout::Instance;
-use super::{num, push, Count, Fault, Layout, Lowering, Val, MAX_PROGRAM_INSTRUCTIONS};
-use crate::software::shader::ir::{
-    Builtin, Carries, Fixed, Given, Inst, Plan, Port, Reg, Root, Scalar, Step,
-};
+use super::{num, Count, Layout, Lowering, Val, MAX_PROGRAM_INSTRUCTIONS};
+use crate::bounded::push;
+use crate::ir::{self, Builtin, Carries, Fixed, Given, Inst, Plan, Port, Reg, Root, Scalar, Step};
+use crate::Fault;
 
-/// The most scalars the plans of one program list.
+/// The most scalars the plans of one shader list.
 const MAX_SCALARS: usize = 1 << 22;
 
-/// The most levels of types a program's plans are made through: four for
+/// The most levels of types a shader's plans are made through: four for
 /// each scalar they may list.
 const MAX_PLAN_VISITS: usize = 4 * MAX_SCALARS;
 
@@ -78,7 +78,7 @@ impl Lowering<'_> {
                     .ok_or(Fault::Malformed)?;
                 // In the entry point's order, by set and binding.
                 let index = self
-                    .program
+                    .shader
                     .bindings
                     .binary_search_by_key(&(set, binding), |b| (b.set, b.number))
                     .map_err(|_| Fault::Malformed)?;
@@ -102,8 +102,8 @@ impl Lowering<'_> {
             }
             StorageClass::WORKGROUP => {
                 let words = self.words(pointee)?;
-                let first = self.program.workgroup_words;
-                self.program.workgroup_words = first.checked_add(words).ok_or(Fault::Budget)?;
+                let first = self.shader.workgroup_words;
+                self.shader.workgroup_words = first.checked_add(words).ok_or(Fault::Budget)?;
                 rooted(Root::Workgroup { first, words }, Layout::Words, false)
             }
             _ => return Err(Fault::Malformed),
@@ -113,14 +113,14 @@ impl Lowering<'_> {
 
     /// `words` more words of each lane's private memory: the first of them.
     fn private(&mut self, words: u32) -> Result<u32, Fault> {
-        let first = self.program.private_words;
-        self.program.private_words = first.checked_add(words).ok_or(Fault::Budget)?;
+        let first = self.shader.private_words;
+        self.shader.private_words = first.checked_add(words).ok_or(Fault::Budget)?;
         Ok(first)
     }
 
-    /// The root of an input or output variable. A built-in the tile gives
-    /// one value apiece is the tile's; any other is each lane's own words,
-    /// every built-in in it given by the tile or a port of the stage's fixed
+    /// The root of an input or output variable. A built-in with one value for
+    /// all the lanes run together is theirs; any other is each lane's own
+    /// words, every built-in in it given or a port of the stage's fixed
     /// function, and every location it holds a port.
     fn interface_variable(&mut self, id: Id, pointee: TypeId, input: bool) -> Result<Root, Fault> {
         let words = self.words(pointee)?;
@@ -130,11 +130,11 @@ impl Lowering<'_> {
             .map(BuiltIn);
         if let Some(which) = built_in.filter(|_| input).and_then(builtin) {
             if self.shared_builtin(which) {
-                let first = self.program.shared_words;
-                self.program.shared_words = first.checked_add(words).ok_or(Fault::Budget)?;
+                let first = self.shader.shared_words;
+                self.shader.shared_words = first.checked_add(words).ok_or(Fault::Budget)?;
                 let root = Root::Shared { first, words };
                 push(
-                    &mut self.program.given,
+                    &mut self.shader.given,
                     Given { which, root },
                     MAX_PROGRAM_INSTRUCTIONS,
                 )?;
@@ -177,7 +177,7 @@ impl Lowering<'_> {
     }
 
     /// Built-in `built_in` in `words` words from private word `first`: given
-    /// by the tile where it is an input the tile knows, a port otherwise.
+    /// where it is an input an invocation is given, a port otherwise.
     fn built_in_at(
         &mut self,
         built_in: BuiltIn,
@@ -187,7 +187,7 @@ impl Lowering<'_> {
         if let Some(which) = builtin(built_in).filter(|_| input) {
             let root = Root::Private { first, words };
             return push(
-                &mut self.program.given,
+                &mut self.shader.given,
                 Given { which, root },
                 MAX_PROGRAM_INSTRUCTIONS,
             );
@@ -233,9 +233,9 @@ impl Lowering<'_> {
         input: bool,
     ) -> Result<(), Fault> {
         let ports = if input {
-            &mut self.program.inputs
+            &mut self.shader.inputs
         } else {
-            &mut self.program.outputs
+            &mut self.shader.outputs
         };
         push(
             ports,
@@ -261,25 +261,25 @@ impl Lowering<'_> {
         })
     }
 
-    /// Whether a built-in holds one value for a whole tile.
+    /// Whether a built-in holds one value for all the lanes run together.
     fn shared_builtin(&self, which: Builtin) -> bool {
         match which {
             Builtin::NumWorkgroups
             | Builtin::WorkgroupSize
             | Builtin::SubgroupSize
             | Builtin::NumSubgroups => true,
-            Builtin::WorkgroupId => self.whole_tiles,
+            Builtin::WorkgroupId => self.whole_workgroups,
             _ => false,
         }
     }
 
-    /// The binding kind of the binding at `index` among the program's.
+    /// The binding kind of the binding at `index` among the shader's.
     pub(crate) fn binding_kind(&self, index: u32) -> Option<BindingKind> {
         self.entry.bindings().get(index as usize).map(|b| b.kind)
     }
 
-    /// Whether a load through a pointer to `root` reads one value for the
-    /// whole tile when the pointer is the tile's: memory no invocation of
+    /// Whether a load through a pointer to `root` reads one value for all the
+    /// lanes run together when the pointer is uniform: memory no invocation of
     /// the dispatch writes.
     pub(crate) fn reads_shared(&self, root: Root) -> bool {
         match root {
@@ -336,14 +336,14 @@ impl Lowering<'_> {
         let plan = match layout {
             Layout::Words => Plan::Words(self.words(pointee)?),
             Layout::Explicit { matrix, column } => {
-                let first = u32::try_from(self.program.scalars.len()).map_err(|_| Fault::Budget)?;
+                let first = u32::try_from(self.shader.scalars.len()).map_err(|_| Fault::Budget)?;
                 self.scalars(pointee, (0, 0), (matrix, column))?;
-                let last = u32::try_from(self.program.scalars.len()).map_err(|_| Fault::Budget)?;
+                let last = u32::try_from(self.shader.scalars.len()).map_err(|_| Fault::Budget)?;
                 Plan::Scalars(first, last)
             }
         };
-        let index = u32::try_from(self.program.plans.len()).map_err(|_| Fault::Budget)?;
-        push(&mut self.program.plans, plan, MAX_PROGRAM_INSTRUCTIONS)?;
+        let index = u32::try_from(self.shader.plans.len()).map_err(|_| Fault::Budget)?;
+        push(&mut self.shader.plans, plan, MAX_PROGRAM_INSTRUCTIONS)?;
         if let Some(key) = key {
             self.plans_of
                 .try_insert(key, index)
@@ -362,7 +362,7 @@ impl Lowering<'_> {
     ) -> Result<(), Fault> {
         let scalar = |this: &mut Self, word: u32, byte: u32, bits: u32| {
             push(
-                &mut this.program.scalars,
+                &mut this.shader.scalars,
                 Scalar {
                     word,
                     byte,
@@ -469,9 +469,9 @@ impl Lowering<'_> {
         };
         let mut uniform = reg.is_uniform();
         let mut ty = pointee;
-        // Steps go straight into the program; the constant bytes a chain
+        // Steps go straight into the shader; the constant bytes a chain
         // begins with are folded into its base where that is a constant.
-        let first_step = self.program.steps.len();
+        let first_step = self.shader.steps.len();
         let mut base = reg;
         let mut leading = true;
         for (position, &index_id) in indexes.iter().enumerate() {
@@ -487,7 +487,7 @@ impl Lowering<'_> {
             if position == 0 && descriptors {
                 leading = false;
                 push(
-                    &mut self.program.steps,
+                    &mut self.shader.steps,
                     Step::Element {
                         index: index_reg,
                         num: index_num,
@@ -527,7 +527,7 @@ impl Lowering<'_> {
                     base = self.fold_leading(base, first_step)?;
                     leading = false;
                 }
-                push(&mut self.program.steps, step, MAX_PROGRAM_INSTRUCTIONS)?;
+                push(&mut self.shader.steps, step, MAX_PROGRAM_INSTRUCTIONS)?;
             }
             if let Some(next) = next {
                 ty = next;
@@ -536,12 +536,12 @@ impl Lowering<'_> {
         if leading {
             base = self.fold_leading(base, first_step)?;
         }
-        let reg = if self.program.steps.len() == first_step {
+        let reg = if self.shader.steps.len() == first_step {
             base
         } else {
             let dst = self.fresh(2, uniform)?;
             let first = u32::try_from(first_step).map_err(|_| Fault::Budget)?;
-            let last = u32::try_from(self.program.steps.len()).map_err(|_| Fault::Budget)?;
+            let last = u32::try_from(self.shader.steps.len()).map_err(|_| Fault::Budget)?;
             self.count(Count::Instructions, 1)?;
             push(
                 insts,
@@ -678,33 +678,30 @@ impl Lowering<'_> {
     }
 
     /// A constant index's value, signed, where `reg` is a constant's.
-    fn constant_index(&self, reg: Reg, index: crate::software::shader::ir::Num) -> Option<i64> {
-        if !super::is_constant(reg) {
+    fn constant_index(&self, reg: Reg, index: ir::Num) -> Option<i64> {
+        if !reg.is_constant() {
             return None;
         }
         let at = reg.slot() as usize;
-        let low = u64::from(*self.program.constants.get(at)?);
+        let low = u64::from(*self.shader.constants.get(at)?);
         let high = if index.words() == 2 {
-            u64::from(*self.program.constants.get(at + 1)?)
+            u64::from(*self.shader.constants.get(at + 1)?)
         } else {
             0
         };
-        Some(crate::software::shader::ops::signed(
-            low | high << 32,
-            index.bits(),
-        ))
+        Some(ir::signed(low | high << 32, index.bits()))
     }
 
     /// The constant pointer `bytes` past the constant pointer `base`, or
     /// `None` where `base` is not a constant or the offset leaves its range.
     fn folded_pointer(&mut self, base: Reg, bytes: u64) -> Result<Option<Reg>, Fault> {
-        if !super::is_constant(base) {
+        if !base.is_constant() {
             return Ok(None);
         }
         let at = base.slot() as usize;
         let (Some(&element), Some(&offset)) = (
-            self.program.constants.get(at),
-            self.program.constants.get(at + 1),
+            self.shader.constants.get(at),
+            self.shader.constants.get(at + 1),
         ) else {
             return Err(Fault::Malformed);
         };
@@ -736,7 +733,7 @@ impl Lowering<'_> {
         if bytes == 0 {
             return Ok(());
         }
-        let steps = &mut self.program.steps;
+        let steps = &mut self.shader.steps;
         if steps.len() > first {
             if let Some(Step::Bytes(before)) = steps.last_mut() {
                 if let Some(sum) = before.checked_add(bytes) {
@@ -752,14 +749,14 @@ impl Lowering<'_> {
     /// of constant bytes and it is a constant: folded into a constant, the
     /// steps taken back.
     fn fold_leading(&mut self, base: Reg, first: usize) -> Result<Reg, Fault> {
-        let run = match self.program.steps.get(first..) {
+        let run = match self.shader.steps.get(first..) {
             Some([Step::Bytes(bytes)]) => u64::from(*bytes),
             _ => return Ok(base),
         };
         let Some(folded) = self.folded_pointer(base, run)? else {
             return Ok(base);
         };
-        self.program.steps.truncate(first);
+        self.shader.steps.truncate(first);
         Ok(folded)
     }
 }

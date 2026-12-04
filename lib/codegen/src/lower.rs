@@ -179,7 +179,7 @@ pub(crate) fn lower(
     };
     let labels: Vec<Label> = (0..func.blocks().len()).map(|_| backend.label()).collect();
     backend.prologue(&alloc)?;
-    let arguments: Vec<Move> = func
+    let arguments: Vec<Move<Loc>> = func
         .params()
         .iter()
         .zip(backend.arg_regs())
@@ -187,6 +187,7 @@ pub(crate) fn lower(
             alloc.loc(param).map(|to| Move {
                 from: Loc::Reg(reg),
                 to,
+                words: 1,
             })
         })
         .collect();
@@ -262,7 +263,7 @@ pub(crate) fn lower(
 
 /// Edges whose moves are made after the last block: where each begins, its
 /// moves, and the block it then goes to.
-type Late = Vec<(Label, Vec<Move>, usize)>;
+type Late = Vec<(Label, Vec<Move<Loc>>, usize)>;
 
 /// An edge: the block it goes to, and the arguments it gives its
 /// parameters.
@@ -321,7 +322,7 @@ fn branch(
 
 /// The moves an edge to block `to` with `args` makes: to each parameter
 /// something needs.
-fn edge(cx: &Context<'_>, to: usize, args: &[Value]) -> Result<Vec<Move>, CompileError> {
+fn edge(cx: &Context<'_>, to: usize, args: &[Value]) -> Result<Vec<Move<Loc>>, CompileError> {
     let params = &cx
         .func
         .blocks()
@@ -333,13 +334,13 @@ fn edge(cx: &Context<'_>, to: usize, args: &[Value]) -> Result<Vec<Move>, Compil
         .zip(args)
         .filter_map(|(&param, &arg)| {
             let to = cx.alloc.loc(param)?;
-            Some(cx.loc(arg).map(|from| Move { from, to }))
+            Some(cx.loc(arg).map(|from| Move { from, to, words: 1 }))
         })
         .collect()
 }
 
-fn moves(backend: &mut dyn Backend, moves: &[Move]) -> Result<(), CompileError> {
-    for step in sequence(moves, backend.temp()) {
+fn moves(backend: &mut dyn Backend, moves: &[Move<Loc>]) -> Result<(), CompileError> {
+    for step in sequence(moves, backend.temp())? {
         backend.mov(step.from, step.to)?;
     }
     Ok(())

@@ -69,10 +69,22 @@ outruns a target's reach.
    as large as the most any one call saves, follows them.
 4. **Lowering.** Arguments move from the argument registers to where they
    live; each edge's arguments move to its block's parameters as one
-   parallel move, cycles broken through a scratch register. A branch falls
-   into whichever successor is laid out next, its comparison inverted
+   parallel move, as a call's move to its argument registers. A branch
+   falls into whichever successor is laid out next, its comparison inverted
    where that is the second; where the edge jumped to moves values, its
    moves go after the last block.
+
+   `moves::sequence` orders a parallel move so none overwrites a value
+   another still reads. It is the one sequencer every back end shares —
+   this crate's, the software GPU device's and the V3D's — so it is generic
+   over a place's class and word, and a move carries a run of words whose
+   source may lie inside another move's destination, a part read where it
+   lies. Destinations are disjoint and a source lies inside one destination
+   or meets none; any other overlap is refused (`Refusal::Overlap`, here
+   `CompileError::Malformed`) rather than sequenced wrongly. It takes
+   O(n log n) time, refuses what memory it cannot have
+   (`CompileError::OutOfMemory`), and breaks a cycle through a temporary
+   once nothing else can go, one save a cycle.
 5. **Encoding.** A fixed-width target's branches take the shortest form
    that reaches (aarch64: `b.cond`, then an inverted branch over `b`;
    riscv64: `bxx`, over `jal`, then over `auipc` and `jalr`). A function

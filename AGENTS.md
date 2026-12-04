@@ -743,6 +743,7 @@ tairix/
 │   ├── saver/           # The saver side of a screensaver: its loop, region, font relay.
 │   ├── scatter/         # Keyed scatter: places on a land-fixed lattice, thinned by rank.
 │   ├── seat/            # Arch-neutral seat model.
+│   ├── shaderir/        # The shader IR every GPU back end lowers from, and its front end.
 │   ├── shaders/         # The pinned shader set: the desktop's passes as committed SPIR-V.
 │   ├── smb/             # The pure SMB 3 protocol engine (no I/O, clock, or RNG).
 │   ├── softfloat/       # Software floating point: binary16, binary32, binary64

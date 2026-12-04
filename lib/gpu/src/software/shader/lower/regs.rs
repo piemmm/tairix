@@ -1,26 +1,146 @@
-//! Registers allocated over live ranges: each virtual register lives from the
-//! first position that names it to the last in the laid-out order, widened
-//! over the loops other lanes may run again while a lane holds its value — to
-//! a loop's end for a value defined before it and used within it, and to its
-//! start for a tile-shared value carried out of it. Registers whose ranges do
-//! not meet share a slot, as does a whole copy's destination, live from the
-//! copy, with a source written before it and last read there; the scratch
-//! planes sit above every other.
+//! A shader's registers allocated over live ranges: each edge's copies
+//! sequenced first, cycles broken through the scratch planes, then each
+//! virtual register live from the first position that names it to the last in
+//! the laid-out order, widened over the loops other lanes may run again while
+//! a lane holds its value — to a loop's end for a value defined before it and
+//! used within it, and to its start for a tile-shared value carried out of it.
+//! Registers whose ranges do not meet share a slot, as does a whole copy's
+//! destination, live from the copy, with a source written before it and last
+//! read there; the scratch planes sit above every other.
 
 use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 
+use tairix_codegen::moves::{self, Move};
 use tairix_collections::RadixTree;
-
-use super::layout::{Edge, Laid, Segment, Term};
-use super::{
-    filled, next_index, push, Fault, Lowering, MAX_PROGRAM_INSTRUCTIONS, SCRATCH, VIRTUAL,
+use tairix_shaderir::bounded::{filled, next_index, push};
+use tairix_shaderir::ir::{
+    virtual_index, Block, Edge, Image, ImageOp, Inst, Loop, Reg, Shader, Step, Term, Virtual,
+    MAX_VIRTUAL_WORDS, VIRTUAL,
 };
-use crate::software::shader::ir::{self, Block, Image, Inst, Move, Reg, Step};
+use tairix_shaderir::{Fault, MAX_PROGRAM_INSTRUCTIONS};
+
+use crate::software::shader::ir::{self as flat, Placed, Program};
+
+/// The scratch planes' register until registers are allocated: past every
+/// virtual one.
+const SCRATCH: u32 = VIRTUAL + MAX_VIRTUAL_WORDS;
 
 /// The most steps the widening of live ranges over loops takes in all.
 const MAX_WIDENING_STEPS: usize = 1 << 26;
+
+/// The program `shader` allocates to.
+pub(super) fn allocate(shader: Shader) -> Result<Program, Fault> {
+    let Shader {
+        mut blocks,
+        loops,
+        virtuals,
+        mut steps,
+        mut images,
+        plans,
+        scalars,
+        bindings,
+        given,
+        inputs,
+        outputs,
+        constants,
+        private_words,
+        shared_words,
+        workgroup_words,
+        workgroup_size,
+    } = shader;
+    let scratch_words = sequence(&mut blocks)?;
+    let starts = positions(&blocks)?;
+    let (mut ranges, copies) =
+        live_ranges(&virtuals, &mut blocks, (&mut steps, &mut images), &starts)?;
+    widen(&mut ranges, &virtuals, (&blocks, &loops), &starts)?;
+    let constant_words = next_index(&constants)?;
+    let assigned = assign(&virtuals, constant_words, &ranges, &copies)?;
+    let map = |reg: Reg| physical(&virtuals, &assigned, reg);
+    let rebuilt = rebuild(blocks, (&mut steps, &mut images), &map, assigned.handed)?;
+    let mut placed = Vec::new();
+    placed
+        .try_reserve_exact(bindings.len())
+        .map_err(|_| Fault::OutOfMemory)?;
+    placed.extend(
+        bindings
+            .into_iter()
+            .map(|binding| Placed { binding, first: 0 }),
+    );
+    let barriers = rebuilt
+        .blocks
+        .iter()
+        .any(|block| matches!(block.term, flat::Term::Barrier(_)));
+    Ok(Program {
+        insts: rebuilt.insts,
+        blocks: rebuilt.blocks,
+        edges: rebuilt.edges,
+        moves: rebuilt.moves,
+        cases: rebuilt.cases,
+        steps,
+        images,
+        plans,
+        scalars,
+        bindings: placed,
+        descriptors: 0,
+        given,
+        inputs,
+        outputs,
+        constants,
+        varying_words: assigned
+            .varying_top
+            .checked_add(scratch_words)
+            .ok_or(Fault::Budget)?,
+        uniform_words: constant_words
+            .checked_add(assigned.uniform_top)
+            .ok_or(Fault::Budget)?,
+        private_words,
+        shared_words,
+        workgroup_words,
+        workgroup_size,
+        barriers,
+    })
+}
+
+/// Every edge's copies ordered so none overwrites a value another still
+/// reads, each cycle broken through the scratch planes once every copy that
+/// could wait has been made: the most words a save through them takes.
+fn sequence(blocks: &mut [Block]) -> Result<u32, Fault> {
+    let scratch = Reg::varying(SCRATCH);
+    let mut most = 0;
+    let mut order = |edge: &mut Edge| -> Result<(), Fault> {
+        if edge.copies.is_empty() {
+            return Ok(());
+        }
+        edge.copies = moves::sequence(&edge.copies, scratch).map_err(|refusal| match refusal {
+            moves::Refusal::Overlap => Fault::Malformed,
+            moves::Refusal::OutOfMemory => Fault::OutOfMemory,
+        })?;
+        most = edge
+            .copies
+            .iter()
+            .filter(|copy| copy.to == scratch)
+            .fold(most, |most, copy| most.max(copy.words));
+        Ok(())
+    };
+    for block in blocks {
+        match &mut block.term {
+            Term::Branch(edge) | Term::Barrier(edge) => order(edge)?,
+            Term::Conditional { then, other, .. } => {
+                order(then)?;
+                order(other)?;
+            }
+            Term::Switch { edges, .. } => {
+                for edge in edges {
+                    order(edge)?;
+                }
+            }
+            Term::Exit | Term::Kill => {}
+        }
+    }
+    Ok(most)
+}
 
 /// Each register an instruction names, with whether it defines it.
 #[expect(clippy::too_many_lines, reason = "one arm per lowered instruction")]
@@ -180,15 +300,15 @@ fn visit_image(image: &mut Image, f: &mut dyn FnMut(&mut Reg, bool)) {
         f(y, false);
     }
     match &mut image.op {
-        ir::ImageOp::Write { texel, .. }
-        | ir::ImageOp::Gather {
+        ImageOp::Write { texel, .. }
+        | ImageOp::Gather {
             component: Some(texel),
             ..
         } => f(texel, false),
-        ir::ImageOp::QuerySizeLod { lod } => f(lod, false),
+        ImageOp::QuerySizeLod { lod } => f(lod, false),
         _ => {}
     }
-    if !matches!(image.op, ir::ImageOp::Write { .. }) {
+    if !matches!(image.op, ImageOp::Write { .. }) {
         f(&mut image.dst, true);
     }
 }
@@ -209,89 +329,48 @@ struct Range {
     end: u32,
 }
 
-impl Lowering<'_> {
-    /// Allocate every virtual register a slot and build the final program
-    /// from the laid-out blocks.
-    pub(crate) fn allocate(&mut self, mut laid: Laid) -> Result<(), Fault> {
-        let starts = positions(&laid)?;
-        let (mut ranges, copies) = self.live_ranges(&mut laid, &starts)?;
-        widen(&mut ranges, &self.virtuals, &laid, &starts)?;
-        let constants = next_index(&self.program.constants)?;
-        let assigned = assign(&self.virtuals, constants, &ranges, &copies)?;
-        let varying_top = assigned.varying_top;
-        let virtuals = &self.virtuals;
-        let map = |reg: Reg| physical(virtuals, &assigned, reg);
-        let mut steps = core::mem::take(&mut self.program.steps);
-        let mut images = core::mem::take(&mut self.program.images);
-        let rebuilt = rebuild(laid, (&mut steps, &mut images), &map, assigned.handed)?;
-        self.program.steps = steps;
-        self.program.images = images;
-        self.program.insts = rebuilt.insts;
-        self.program.blocks = rebuilt.blocks;
-        self.program.edges = rebuilt.edges;
-        self.program.moves = rebuilt.moves;
-        self.program.cases = rebuilt.cases;
-        self.program.scratch = Reg::varying(varying_top);
-        self.program.varying_words = varying_top
-            .checked_add(self.scratch_words)
-            .ok_or(Fault::Budget)?;
-        let constants = next_index(&self.program.constants)?;
-        self.program.uniform_words = constants
-            .checked_add(assigned.uniform_top)
-            .ok_or(Fault::Budget)?;
-        Ok(())
-    }
-
-    /// Each virtual register's first and last position in the laid-out
-    /// order, `None` for one no instruction names; and the first whole copy
-    /// into each register that has one, by the register copied into.
-    fn live_ranges(
-        &mut self,
-        laid: &mut Laid,
-        starts: &[u32],
-    ) -> Result<(Vec<Option<Range>>, Vec<Copied>), Fault> {
-        let mut ranges: Vec<Option<Range>> = Vec::new();
-        ranges
-            .try_reserve_exact(self.virtuals.len())
-            .map_err(|_| Fault::OutOfMemory)?;
-        ranges.resize(self.virtuals.len(), None);
-        let mut copies = Vec::new();
-        let virtuals = &self.virtuals;
-        let mut note = |reg: Reg, at: u32| {
-            if let Some(range) =
-                virtual_index(virtuals, reg).and_then(|index| ranges.get_mut(index))
-            {
-                *range = Some(match *range {
-                    Some(seen) => Range {
-                        start: seen.start.min(at),
-                        end: seen.end.max(at),
-                    },
-                    None => Range { start: at, end: at },
-                });
-            }
-        };
-        let (steps, images) = (&mut self.program.steps, &mut self.program.images);
-        for (block, &start) in laid.blocks.iter_mut().zip(starts) {
-            for (offset, inst) in (0u32..).zip(block.insts.iter_mut()) {
-                if let Some((dst, src)) = whole_copy(virtuals, inst) {
-                    let found = Copied {
-                        dst: u32::try_from(dst).map_err(|_| Fault::Budget)?,
-                        at: start + offset,
-                        src: u32::try_from(src).map_err(|_| Fault::Budget)?,
-                    };
-                    push(&mut copies, found, MAX_PROGRAM_INSTRUCTIONS)?;
-                }
-                visit(inst, (steps, images), &mut |reg, _| {
-                    note(*reg, start + offset);
-                });
-            }
-            let at = start + next_index(&block.insts)?;
-            visit_term(&mut block.term, &mut |reg, _| note(*reg, at));
+/// Each virtual register's first and last position in the laid-out order,
+/// `None` for one no instruction names; and the first whole copy into each
+/// register that has one, by the register copied into.
+fn live_ranges(
+    virtuals: &[Virtual],
+    blocks: &mut [Block],
+    (steps, images): (&mut [Step], &mut [Image]),
+    starts: &[u32],
+) -> Result<(Vec<Option<Range>>, Vec<Copied>), Fault> {
+    let mut ranges: Vec<Option<Range>> = filled(virtuals.len(), None)?;
+    let mut copies = Vec::new();
+    let mut note = |reg: Reg, at: u32| {
+        if let Some(range) = virtual_index(virtuals, reg).and_then(|index| ranges.get_mut(index)) {
+            *range = Some(match *range {
+                Some(seen) => Range {
+                    start: seen.start.min(at),
+                    end: seen.end.max(at),
+                },
+                None => Range { start: at, end: at },
+            });
         }
-        copies.sort_unstable_by_key(|copied| (copied.dst, copied.at));
-        copies.dedup_by_key(|copied| copied.dst);
-        Ok((ranges, copies))
+    };
+    for (block, &start) in blocks.iter_mut().zip(starts) {
+        for (offset, inst) in (0u32..).zip(block.insts.iter_mut()) {
+            if let Some((dst, src)) = whole_copy(virtuals, inst) {
+                let found = Copied {
+                    dst: u32::try_from(dst).map_err(|_| Fault::Budget)?,
+                    at: start + offset,
+                    src: u32::try_from(src).map_err(|_| Fault::Budget)?,
+                };
+                push(&mut copies, found, MAX_PROGRAM_INSTRUCTIONS)?;
+            }
+            visit(inst, (steps, images), &mut |reg, _| {
+                note(*reg, start + offset);
+            });
+        }
+        let at = start + next_index(&block.insts)?;
+        visit_term(&mut block.term, &mut |reg, _| note(*reg, at));
     }
+    copies.sort_unstable_by_key(|copied| (copied.dst, copied.at));
+    copies.dedup_by_key(|copied| copied.dst);
+    Ok((ranges, copies))
 }
 
 /// Give each virtual register with a live range a slot: the slot of the
@@ -303,7 +382,7 @@ impl Lowering<'_> {
 /// no slot to pass on; a destination live before its copy, its range widened
 /// over a loop, is live beside its source, so the two cannot share one.
 fn assign(
-    virtuals: &[(u32, u32, bool)],
+    virtuals: &[Virtual],
     constants: u32,
     ranges: &[Option<Range>],
     copies: &[Copied],
@@ -314,11 +393,7 @@ fn assign(
         .map_err(|_| Fault::OutOfMemory)?;
     order.extend((0..ranges.len()).filter(|&i| ranges.get(i).is_some_and(Option::is_some)));
     order.sort_unstable_by_key(|&i| ranges.get(i).copied().flatten().map_or(0, |r| r.start));
-    let mut slots = Vec::new();
-    slots
-        .try_reserve_exact(ranges.len())
-        .map_err(|_| Fault::OutOfMemory)?;
-    slots.resize(ranges.len(), 0u32);
+    let mut slots = filled(ranges.len(), 0u32)?;
     let mut pools = [Pool::new(0), Pool::new(constants)];
     // Whether a register's slot was handed to the one copying it, which frees
     // it in its stead.
@@ -339,11 +414,11 @@ fn assign(
             if passed.get(ended) == Some(&true) {
                 continue;
             }
-            let (_, words, uniform) = virtuals.get(ended).copied().ok_or(Fault::Malformed)?;
+            let held = virtuals.get(ended).ok_or(Fault::Malformed)?;
             let slot = slots.get(ended).copied().unwrap_or(0);
-            pools[usize::from(uniform)].free(slot, words)?;
+            pools[usize::from(held.uniform)].free(slot, held.words)?;
         }
-        let (_, words, uniform) = virtuals.get(index).copied().ok_or(Fault::Malformed)?;
+        let held = virtuals.get(index).ok_or(Fault::Malformed)?;
         let inherited = copies
             .binary_search_by_key(&index, |copied| copied.dst as usize)
             .ok()
@@ -366,7 +441,7 @@ fn assign(
                 handed += 1;
                 slots.get(src).copied().ok_or(Fault::Malformed)?
             }
-            None => pools[usize::from(uniform)].take(words)?,
+            None => pools[usize::from(held.uniform)].take(held.words)?,
         };
         if let Some(s) = slots.get_mut(index) {
             *s = slot;
@@ -383,21 +458,6 @@ fn assign(
     })
 }
 
-impl Lowering<'_> {
-    /// Whether `a` and `b` lie in one register: one virtual register, or the
-    /// constants, whose words never move apart.
-    pub(super) fn one_register(&self, a: Reg, b: Reg) -> bool {
-        match (
-            virtual_index(&self.virtuals, a),
-            virtual_index(&self.virtuals, b),
-        ) {
-            (Some(x), Some(y)) => x == y,
-            (None, None) => super::is_constant(a) && super::is_constant(b),
-            _ => false,
-        }
-    }
-}
-
 /// Every virtual register's slot, the slots each class takes, and how many
 /// copies handed their source's slot on, which the program then drops.
 struct Assigned {
@@ -409,7 +469,7 @@ struct Assigned {
 
 /// The register `reg` is given: a virtual register's slot, the scratch
 /// planes past every varying one, and a constant's as it is.
-fn physical(virtuals: &[(u32, u32, bool)], assigned: &Assigned, reg: Reg) -> Reg {
+fn physical(virtuals: &[Virtual], assigned: &Assigned, reg: Reg) -> Reg {
     let slot = reg.slot();
     if slot >= SCRATCH {
         return Reg::varying(assigned.varying_top + (slot - SCRATCH));
@@ -417,7 +477,7 @@ fn physical(virtuals: &[(u32, u32, bool)], assigned: &Assigned, reg: Reg) -> Reg
     let Some(index) = virtual_index(virtuals, reg) else {
         return reg;
     };
-    let (first, _, _) = virtuals.get(index).copied().unwrap_or((0, 0, false));
+    let first = virtuals.get(index).map_or(0, |held| held.first);
     let base = assigned.slots.get(index).copied().unwrap_or(0);
     let at = base + (slot - VIRTUAL - first);
     if reg.is_uniform() {
@@ -431,37 +491,23 @@ fn physical(virtuals: &[(u32, u32, bool)], assigned: &Assigned, reg: Reg) -> Reg
 #[derive(Default)]
 struct Rebuilt {
     insts: Vec<Inst>,
-    blocks: Vec<Block>,
-    edges: Vec<ir::Edge>,
-    moves: Vec<Move>,
+    blocks: Vec<flat::Block>,
+    edges: Vec<flat::Edge>,
+    moves: Vec<Move<Reg>>,
     cases: Vec<(u64, u32)>,
 }
 
-/// The program built from the laid-out blocks, every register mapped and the
-/// `handed` copies that pass a slot on dropped.
+/// The program's tables built from the laid-out blocks, every register
+/// mapped and the `handed` copies that pass a slot on dropped.
 fn rebuild(
-    mut laid: Laid,
+    blocks: Vec<Block>,
     (steps, images): (&mut [Step], &mut [Image]),
     map: &dyn Fn(Reg) -> Reg,
     handed: usize,
 ) -> Result<Rebuilt, Fault> {
     let mut rebuilt = Rebuilt::default();
-    let mut place_of = Vec::new();
-    place_of
-        .try_reserve_exact(laid.places.len())
-        .map_err(|_| Fault::OutOfMemory)?;
-    place_of.extend_from_slice(&laid.places);
-    place_of.sort_unstable_by_key(|&(segment, _)| segment);
-    let resolve = |segment: Segment| -> Result<u32, Fault> {
-        place_of
-            .binary_search_by_key(&segment, |&(placed, _)| placed)
-            .ok()
-            .and_then(|at| place_of.get(at))
-            .map(|&(_, place)| place)
-            .ok_or(Fault::Malformed)
-    };
-    reserve_exactly(&mut rebuilt, &laid, handed)?;
-    for block in laid.blocks.drain(..) {
+    reserve_exactly(&mut rebuilt, &blocks, handed)?;
+    for block in blocks {
         let first = next_index(&rebuilt.insts)?;
         for mut inst in block.insts {
             visit(&mut inst, (steps, images), &mut |reg, _| *reg = map(*reg));
@@ -472,10 +518,10 @@ fn rebuild(
             push(&mut rebuilt.insts, inst, MAX_PROGRAM_INSTRUCTIONS)?;
         }
         let last = next_index(&rebuilt.insts)?;
-        let term = terminator(block.term, &mut rebuilt, map, &resolve)?;
+        let term = terminator(block.term, &mut rebuilt, map)?;
         push(
             &mut rebuilt.blocks,
-            Block {
+            flat::Block {
                 insts: (first, last),
                 term,
             },
@@ -485,15 +531,16 @@ fn rebuild(
     Ok(rebuilt)
 }
 
-/// Room in `rebuilt` for exactly what `laid` holds less the `dropped` copies,
-/// so the program keeps no slack and its tables are not grown by copying.
-fn reserve_exactly(rebuilt: &mut Rebuilt, laid: &Laid, dropped: usize) -> Result<(), Fault> {
+/// Room in `rebuilt` for exactly what `blocks` hold less the `dropped`
+/// copies, so the program keeps no slack and its tables are not grown by
+/// copying.
+fn reserve_exactly(rebuilt: &mut Rebuilt, blocks: &[Block], dropped: usize) -> Result<(), Fault> {
     let (mut insts, mut edges, mut moves, mut cases) = (0usize, 0usize, 0usize, 0usize);
-    for block in &laid.blocks {
+    for block in blocks {
         insts = insts.saturating_add(block.insts.len());
         let mut taken = |edge: &Edge| {
             edges = edges.saturating_add(1);
-            moves = moves.saturating_add(edge.moves.len());
+            moves = moves.saturating_add(edge.copies.len());
         };
         match &block.term {
             Term::Branch(edge) | Term::Barrier(edge) => taken(edge),
@@ -519,7 +566,7 @@ fn reserve_exactly(rebuilt: &mut Rebuilt, laid: &Laid, dropped: usize) -> Result
         .map_err(exhausted)?;
     rebuilt
         .blocks
-        .try_reserve_exact(laid.blocks.len())
+        .try_reserve_exact(blocks.len())
         .map_err(exhausted)?;
     rebuilt.edges.try_reserve_exact(edges).map_err(exhausted)?;
     rebuilt.moves.try_reserve_exact(moves).map_err(exhausted)?;
@@ -527,36 +574,35 @@ fn reserve_exactly(rebuilt: &mut Rebuilt, laid: &Laid, dropped: usize) -> Result
 }
 
 /// A laid-out terminator as the program holds it, its edges and their
-/// copies filed and its cases sorted.
+/// copies filed.
 fn terminator(
     term: Term,
     rebuilt: &mut Rebuilt,
     map: &dyn Fn(Reg) -> Reg,
-    resolve: &dyn Fn(Segment) -> Result<u32, Fault>,
-) -> Result<ir::Term, Fault> {
+) -> Result<flat::Term, Fault> {
     let edge = |taken: Edge, rebuilt: &mut Rebuilt| -> Result<u32, Fault> {
         let from = next_index(&rebuilt.moves)?;
-        for copy in taken.moves {
+        for copy in taken.copies {
             let mapped = Move {
-                dst: map(copy.dst),
-                src: map(copy.src),
+                from: map(copy.from),
+                to: map(copy.to),
                 words: copy.words,
             };
             push(&mut rebuilt.moves, mapped, MAX_PROGRAM_INSTRUCTIONS)?;
         }
         let to = next_index(&rebuilt.moves)?;
         let index = next_index(&rebuilt.edges)?;
-        let filed = ir::Edge {
-            target: resolve(taken.target)?,
+        let filed = flat::Edge {
+            target: taken.target,
             copies: (from, to),
         };
         push(&mut rebuilt.edges, filed, MAX_PROGRAM_INSTRUCTIONS)?;
         Ok(index)
     };
     Ok(match term {
-        Term::Branch(taken) => ir::Term::Branch(edge(taken, rebuilt)?),
-        Term::Barrier(taken) => ir::Term::Barrier(edge(taken, rebuilt)?),
-        Term::Conditional { cond, then, other } => ir::Term::Conditional {
+        Term::Branch(taken) => flat::Term::Branch(edge(taken, rebuilt)?),
+        Term::Barrier(taken) => flat::Term::Barrier(edge(taken, rebuilt)?),
+        Term::Conditional { cond, then, other } => flat::Term::Conditional {
             cond: map(cond),
             then: edge(then, rebuilt)?,
             other: edge(other, rebuilt)?,
@@ -568,37 +614,40 @@ fn terminator(
             cases: list,
             default,
         } => {
+            // A run looks a case up by halves, so its literals rise.
+            if list
+                .windows(2)
+                .any(|pair| matches!(pair, [a, b] if a.0 >= b.0))
+            {
+                return Err(Fault::Malformed);
+            }
             let mut filed = Vec::new();
+            filed
+                .try_reserve_exact(edges.len())
+                .map_err(|_| Fault::OutOfMemory)?;
             for taken in edges {
-                let index = edge(taken, rebuilt)?;
-                push(&mut filed, index, MAX_PROGRAM_INSTRUCTIONS)?;
+                filed.push(edge(taken, rebuilt)?);
             }
             let resolved = |edge: u32| filed.get(edge as usize).copied().ok_or(Fault::Malformed);
             let default = resolved(default)?;
-            let mut sorted = Vec::new();
+            let from = next_index(&rebuilt.cases)?;
             for (literal, target) in list {
                 push(
-                    &mut sorted,
+                    &mut rebuilt.cases,
                     (literal, resolved(target)?),
                     MAX_PROGRAM_INSTRUCTIONS,
                 )?;
             }
-            sorted.sort_unstable_by_key(|&(literal, _)| literal);
-            sorted.dedup_by_key(|&mut (literal, _)| literal);
-            let from = next_index(&rebuilt.cases)?;
-            for case in sorted {
-                push(&mut rebuilt.cases, case, MAX_PROGRAM_INSTRUCTIONS)?;
-            }
             let to = next_index(&rebuilt.cases)?;
-            ir::Term::Switch {
+            flat::Term::Switch {
                 selector: map(selector),
                 wide,
                 cases: (from, to),
                 default,
             }
         }
-        Term::Exit => ir::Term::Exit,
-        Term::Kill => ir::Term::Kill,
+        Term::Exit => flat::Term::Exit,
+        Term::Kill => flat::Term::Kill,
     })
 }
 
@@ -633,7 +682,7 @@ impl Pool {
         }
         let slot = self.top;
         self.top = slot.checked_add(words).ok_or(Fault::Budget)?;
-        if self.top >= SCRATCH - VIRTUAL {
+        if self.top >= MAX_VIRTUAL_WORDS {
             return Err(Fault::Budget);
         }
         Ok(slot)
@@ -658,13 +707,13 @@ impl Pool {
 
 /// Each laid-out block's first position: its instructions in turn, then its
 /// terminator.
-fn positions(laid: &Laid) -> Result<Vec<u32>, Fault> {
+fn positions(blocks: &[Block]) -> Result<Vec<u32>, Fault> {
     let mut starts = Vec::new();
     starts
-        .try_reserve_exact(laid.blocks.len())
+        .try_reserve_exact(blocks.len())
         .map_err(|_| Fault::OutOfMemory)?;
     let mut at = 0u32;
-    for block in &laid.blocks {
+    for block in blocks {
         starts.push(at);
         let length = next_index(&block.insts)?;
         at = at
@@ -678,9 +727,9 @@ fn positions(laid: &Laid) -> Result<Vec<u32>, Fault> {
 /// Each register a terminator names.
 fn visit_term(term: &mut Term, f: &mut dyn FnMut(&mut Reg, bool)) {
     let edge = |e: &mut Edge, f: &mut dyn FnMut(&mut Reg, bool)| {
-        for m in &mut e.moves {
-            f(&mut m.src, false);
-            f(&mut m.dst, true);
+        for m in &mut e.copies {
+            f(&mut m.from, false);
+            f(&mut m.to, true);
         }
     };
     match term {
@@ -702,30 +751,19 @@ fn visit_term(term: &mut Term, f: &mut dyn FnMut(&mut Reg, bool)) {
     }
 }
 
-/// The virtual register `reg` is a word of, by its place among them.
-fn virtual_index(virtuals: &[(u32, u32, bool)], reg: Reg) -> Option<usize> {
-    let slot = reg.slot();
-    if !(VIRTUAL..SCRATCH).contains(&slot) {
-        return None;
-    }
-    let word = slot - VIRTUAL;
-    let after = virtuals.partition_point(|&(first, _, _)| first <= word);
-    let index = after.checked_sub(1)?;
-    let (first, words, _) = *virtuals.get(index)?;
-    (word < first + words).then_some(index)
-}
-
 /// The virtual registers of `inst` where it copies the whole of one into
 /// another of the same size and class: the destination, then the source.
-fn whole_copy(virtuals: &[(u32, u32, bool)], inst: &Inst) -> Option<(usize, usize)> {
+fn whole_copy(virtuals: &[Virtual], inst: &Inst) -> Option<(usize, usize)> {
     let Inst::Copy { dst, src, words } = *inst else {
         return None;
     };
     let whole = |reg: Reg| {
         let index = virtual_index(virtuals, reg)?;
-        let (first, size, uniform) = *virtuals.get(index)?;
-        (reg.slot() == VIRTUAL + first && size == words && reg.is_uniform() == uniform)
-            .then_some((index, uniform))
+        let held = virtuals.get(index)?;
+        (reg.slot() == VIRTUAL + held.first
+            && held.words == words
+            && reg.is_uniform() == held.uniform)
+            .then_some((index, held.uniform))
     };
     let ((to, to_class), (from, from_class)) = (whole(dst)?, whole(src)?);
     (to != from && to_class == from_class).then_some((to, from))
@@ -738,21 +776,21 @@ fn whole_copy(virtuals: &[(u32, u32, bool)], inst: &Inst) -> Option<(usize, usiz
 /// to the loop's start.
 fn widen(
     ranges: &mut [Option<Range>],
-    virtuals: &[(u32, u32, bool)],
-    laid: &Laid,
+    virtuals: &[Virtual],
+    (blocks, laid_loops): (&[Block], &[Loop]),
     starts: &[u32],
 ) -> Result<(), Fault> {
-    if laid.loops.is_empty() {
+    if laid_loops.is_empty() {
         return Ok(());
     }
     // Each loop's span of blocks and of positions.
     let mut loops: Vec<(u32, u32, u32, u32)> = Vec::new();
-    for &(header, end) in &laid.loops {
+    for &Loop { header, end } in laid_loops {
         let first = starts
             .get(header as usize)
             .copied()
             .ok_or(Fault::Malformed)?;
-        let block = laid.blocks.get(end as usize).ok_or(Fault::Malformed)?;
+        let block = blocks.get(end as usize).ok_or(Fault::Malformed)?;
         let last =
             starts.get(end as usize).copied().ok_or(Fault::Malformed)? + next_index(&block.insts)?;
         push(
@@ -764,7 +802,7 @@ fn widen(
     loops.sort_unstable_by_key(|&(first, last, _, _)| (first, core::cmp::Reverse(last)));
     // Each loop's enclosing loop, and each block's innermost, in one sweep.
     let mut parent = filled(loops.len(), NO_LOOP)?;
-    let mut innermost = filled(laid.blocks.len(), NO_LOOP)?;
+    let mut innermost = filled(blocks.len(), NO_LOOP)?;
     let mut open: Vec<u32> = Vec::new();
     let mut next = 0usize;
     for (block, held) in (0u32..).zip(innermost.iter_mut()) {
@@ -816,7 +854,7 @@ fn widen(
             Ok(())
         }
     };
-    for (range, &(_, _, shared)) in ranges.iter_mut().zip(virtuals) {
+    for (range, held) in ranges.iter_mut().zip(virtuals) {
         let Some(range) = range else {
             continue;
         };
@@ -829,7 +867,7 @@ fn widen(
             range.end = range.end.max(last);
             l = up(l);
         }
-        if shared {
+        if held.uniform {
             let mut l = innermost_at(range.start);
             while let Some((first, last)) = span(l) {
                 step()?;

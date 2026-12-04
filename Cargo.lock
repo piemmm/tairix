@@ -3123,6 +3123,7 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-abi-trap",
+ "tairix-codegen",
  "tairix-collections",
  "tairix-colour",
  "tairix-fuzzseed",
@@ -3131,6 +3132,7 @@ dependencies = [
  "tairix-parallel",
  "tairix-raster",
  "tairix-rt",
+ "tairix-shaderir",
  "tairix-spirv",
  "tairix-util",
 ]
@@ -5438,6 +5440,15 @@ dependencies = [
  "tairix-rt",
  "tairix-sysconfig",
  "tairix-util",
+]
+
+[[package]]
+name = "tairix-shaderir"
+version = "0.0.0"
+dependencies = [
+ "tairix-codegen",
+ "tairix-collections",
+ "tairix-spirv",
 ]
 
 [[package]]

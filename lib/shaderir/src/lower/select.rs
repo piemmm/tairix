@@ -1,7 +1,7 @@
-//! Each instruction of a block lowered into the program's: its operands
-//! read as registers, its result given a register of its own — the tile's
-//! where every operand is the tile's and the operation is the same for
-//! every lane — and composites taken apart and put together word by word.
+//! Each instruction of a block read into the IR: its operands read as
+//! registers, its result given a register of its own — uniform where every
+//! operand is and the operation is the same for every lane — and composites
+//! taken apart and put together word by word.
 
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -10,11 +10,13 @@ use tairix_spirv::enumerant::{Decoration, FPRoundingMode, ImageOperands, MemoryS
 use tairix_spirv::{Id, Instruction, Op, Type, TypeId};
 
 use super::layout::{Built, Instance};
-use super::{component, num, push, Count, Fault, Lowering, Part, Val, MAX_PROGRAM_INSTRUCTIONS};
-use crate::software::shader::ir::{
-    Atomic, BitField, Cmp, Conv, Derivative, Fold, Group, Image, ImageOp, Inst, Linear, Num, Op1,
-    Op2, Op3, Order, Pack, Reg, Relation, Scan, Shift, Wide,
+use super::{component, num, Count, Lowering, Part, Val, MAX_PROGRAM_INSTRUCTIONS};
+use crate::bounded::push;
+use crate::ir::{
+    self, Atomic, BitField, Cmp, Conv, Derivative, Fold, Group, Image, ImageOp, Inst, Linear, Num,
+    Op1, Op2, Op3, Order, Pack, Reg, Relation, Root, Scan, Shift, Wide,
 };
+use crate::Fault;
 
 /// What a lane's operand holds: its register and type.
 type Data = (Reg, TypeId);
@@ -135,7 +137,7 @@ impl Selection<'_, '_, '_> {
         Ok(ty)
     }
 
-    /// A register for the result, the tile's where `uniform`.
+    /// A register for the result, uniform where `uniform`.
     fn result(&mut self, uniform: bool) -> Result<Reg, Fault> {
         let ty = self.result_type()?;
         let words = self.l.words(ty)?;
@@ -643,7 +645,7 @@ impl Selection<'_, '_, '_> {
             }
             Op::IMAGE_TEXEL_POINTER => {
                 let Val::Pointer {
-                    root: crate::software::shader::ir::Root::Binding(image),
+                    root: Root::Binding(image),
                     reg: handle,
                     ..
                 } = self.value(2)?
@@ -667,7 +669,7 @@ impl Selection<'_, '_, '_> {
                     sample,
                 })?;
                 self.define(Val::Pointer {
-                    root: crate::software::shader::ir::Root::Binding(image),
+                    root: Root::Binding(image),
                     pointee,
                     layout: super::Layout::Words,
                     reg: dst,
@@ -946,7 +948,7 @@ impl Selection<'_, '_, '_> {
         let (composite, ty) = self.data(2)?;
         let (offset, words) = self.path(ty, 3)?;
         let part = composite.at(offset);
-        if super::is_constant(composite) || matches!(self.l.ty(ty)?, Type::Vector { .. }) {
+        if composite.is_constant() || matches!(self.l.ty(ty)?, Type::Vector { .. }) {
             let ty = self.result_type()?;
             return self.define(Val::Data { reg: part, ty });
         }
@@ -990,7 +992,7 @@ impl Selection<'_, '_, '_> {
         let ty = self.result_type()?;
         match self.l.ty(pointee)? {
             Type::Image(_) | Type::Sampler | Type::SampledImage { .. } => {
-                let crate::software::shader::ir::Root::Binding(binding) = root else {
+                let Root::Binding(binding) = root else {
                     return Err(Fault::Malformed);
                 };
                 let (image, sampler) = match self.l.ty(pointee)? {
@@ -1262,7 +1264,7 @@ impl Selection<'_, '_, '_> {
             return Err(Fault::Malformed);
         };
         let component = self.texel_component(handle_ty)?;
-        let mut operands = crate::software::shader::ir::ImageOperands::default();
+        let mut operands = ir::ImageOperands::default();
         // The queries of size, levels and samples name no coordinate; the
         // query of a level of detail names one, as a sample does.
         let sized = matches!(
@@ -1312,7 +1314,7 @@ impl Selection<'_, '_, '_> {
                 ImageOp::Sample { .. } | ImageOp::Gather { .. } | ImageOp::QueryLod
             )
         });
-        let images = &mut self.l.program.images;
+        let images = &mut self.l.shader.images;
         let at = u32::try_from(images.len()).map_err(|_| Fault::Budget)?;
         let image = Image {
             op: kind,
@@ -1331,11 +1333,7 @@ impl Selection<'_, '_, '_> {
     }
 
     /// The image operands from the mask at operand `at`.
-    fn image_operands(
-        &mut self,
-        at: usize,
-        operands: &mut crate::software::shader::ir::ImageOperands,
-    ) -> Result<(), Fault> {
+    fn image_operands(&mut self, at: usize, operands: &mut ir::ImageOperands) -> Result<(), Fault> {
         let mask = self.l.word(&self.i, at)?;
         let mut next = at + 1;
         let mut take = |s: &mut Self| -> Result<Reg, Fault> {

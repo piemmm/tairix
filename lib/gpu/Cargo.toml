@@ -19,6 +19,8 @@ test-support = []
 [dependencies]
 # `Duration64` deadlines and the `MonotonicClock` seam they are read from.
 tairix-abi = { path = "../abi", version = "=0.0.0" }
+# The parallel move each edge's copies are sequenced through.
+tairix-codegen = { path = "../codegen", version = "=0.0.0" }
 # The sRGB transfer an sRGB texel is read and written through.
 tairix-colour = { path = "../colour", version = "=0.0.0" }
 # The generational tables a context's objects and jobs are filed in, so a
@@ -37,6 +39,9 @@ tairix-raster = { path = "../raster", version = "=0.0.0" }
 # The futex-backed lock the device's state is kept under, the condition
 # variable a wait parks on, and the thread the device's worker runs on.
 tairix-rt = { path = "../rt", version = "=0.0.0" }
+# The shader IR a pipeline's entry point is lowered to, which the
+# interpreter runs once its registers are allocated.
+tairix-shaderir = { path = "../shaderir", version = "=0.0.0" }
 # The shader modules the seam takes, admitted by their validator, and the
 # vocabulary their bindings are described in.
 tairix-spirv = { path = "../spirv", version = "=0.0.0" }

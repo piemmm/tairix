@@ -2,7 +2,7 @@
 //! in its fields, and the instruction around them.
 
 use super::field::{
-    Field, ADD_A, ADD_B, COND, MA, MM, MUL_A, MUL_B, OP_ADD, OP_MUL, RADDR_A, RADDR_B, SIG,
+    Field, ADDRESS_BITS, ADD_A, ADD_B, MA, MM, MUL_A, MUL_B, OP_ADD, OP_MUL, RADDR_A, RADDR_B, SIG,
     WADDR_A, WADDR_M,
 };
 use super::op::{Form, Operation, Order, Writes};
@@ -85,16 +85,16 @@ pub(super) struct Fields {
     pub(super) magic: bool,
 }
 
-/// Where each ALU's fields sit.
-struct Layout {
-    opcode: Field,
-    a: Field,
-    b: Field,
-    waddr: Field,
-    magic: Field,
+/// Where each ALU's fields sit, its opcode `OPCODE` bits wide.
+struct Layout<const OPCODE: u32> {
+    opcode: Field<OPCODE>,
+    a: Field<3>,
+    b: Field<3>,
+    waddr: Field<ADDRESS_BITS>,
+    magic: Field<1>,
 }
 
-const ADD_LAYOUT: Layout = Layout {
+const ADD_LAYOUT: Layout<8> = Layout {
     opcode: OP_ADD,
     a: ADD_A,
     b: ADD_B,
@@ -102,7 +102,7 @@ const ADD_LAYOUT: Layout = Layout {
     magic: MA,
 };
 
-const MUL_LAYOUT: Layout = Layout {
+const MUL_LAYOUT: Layout<6> = Layout {
     opcode: OP_MUL,
     a: MUL_A,
     b: MUL_B,
@@ -110,7 +110,7 @@ const MUL_LAYOUT: Layout = Layout {
     magic: MM,
 };
 
-impl Layout {
+impl<const OPCODE: u32> Layout<OPCODE> {
     fn get(&self, word: u64) -> Fields {
         Fields {
             opcode: self.opcode.byte(word),
@@ -150,35 +150,34 @@ impl Alu {
             ReadB::Imm(_) | ReadB::Reg(_) => return Err(Refusal::Unread),
         };
         let sig = self.signals.code(imm)?;
-        let cond = self.cond.code(self.signals)?;
+        let cond = self.cond.encode(self.signals)?;
         Ok(ADD_LAYOUT.put(add)
             | MUL_LAYOUT.put(mul)
             | SIG.put(sig)
-            | COND.put(cond)
+            | cond
             | RADDR_A.put(self.raddr_a.index().into())
             | RADDR_B.put(raddr_b.into()))
     }
 
     pub(super) fn decode(word: u64) -> Result<Self, Refusal> {
         let (signals, imm) = Signals::of(SIG.get(word))?;
-        let cond = CondField::of(COND.get(word), signals)?;
+        let cond = CondField::decode(word, signals)?;
         let add = decode_slot::<AddOp>(ADD_LAYOUT.get(word))?;
         let mul = decode_slot::<MulOp>(MUL_LAYOUT.get(word))?;
         let reads_a = add.reads(Mux::A) || mul.reads(Mux::A);
         let reads_b = add.reads(Mux::B) || mul.reads(Mux::B);
-        let raddr_a = Reg::new(RADDR_A.byte(word)).ok_or(Refusal::Unread)?;
+        let raddr_a = RADDR_A.reg(word);
         if !reads_a && raddr_a != Reg::default() {
             return Err(Refusal::Unread);
         }
-        let b = RADDR_B.byte(word);
         let raddr_b = if imm {
-            let imm = SmallImm::new(b).ok_or(Refusal::SmallImmediate)?;
+            let imm = SmallImm::new(RADDR_B.byte(word)).ok_or(Refusal::SmallImmediate)?;
             if !reads_b {
                 return Err(Refusal::Unread);
             }
             ReadB::Imm(imm)
         } else {
-            let reg = Reg::new(b).ok_or(Refusal::Unread)?;
+            let reg = RADDR_B.reg(word);
             if !reads_b && reg != Reg::default() {
                 return Err(Refusal::Unread);
             }
@@ -199,7 +198,7 @@ impl Alu {
 fn write_fields<Op: Operation>(op: Op, dest: Option<Dest>) -> Result<(u8, bool), Refusal> {
     match (op.writes(), dest) {
         (Writes::Dest, Some(dest)) => Ok(dest.code()),
-        (Writes::Segment(out), Some(Dest::Reg(reg))) => Ok((reg.index(), out)),
+        (Writes::Register { magic }, Some(Dest::Reg(reg))) => Ok((reg.index(), magic)),
         (Writes::Store(store), None) => Ok((store, false)),
         (Writes::Nothing, None) => Ok((Magic::Nop.code(), true)),
         _ => Err(Refusal::Destination(Op::UNIT)),
@@ -217,11 +216,9 @@ pub(super) fn dest_of<Op: Operation>(
                 .map(Some)
                 .ok_or(Refusal::Destination(Op::UNIT)),
         ),
-        Writes::Segment(out) => (fields.magic == out).then(|| {
-            Reg::new(fields.waddr)
-                .map(|reg| Some(Dest::Reg(reg)))
-                .ok_or(Refusal::Destination(Op::UNIT))
-        }),
+        Writes::Register { magic } => {
+            (fields.magic == magic).then_some(Ok(Some(Dest::Reg(Reg::of_address(fields.waddr)))))
+        }
         Writes::Store(store) => (fields.waddr == store && !fields.magic).then_some(Ok(None)),
         Writes::Nothing => (fields.waddr == Magic::Nop.code() && fields.magic).then_some(Ok(None)),
     }

@@ -51,11 +51,14 @@ driver sends, from the driver of the device the tag concerns:
 | Tag | Caller is the driver of | Value words |
 |---|---|---|
 | notify display done | the display engine (`brcm,bcm2711-hvs`) | none |
+| get physical size | the display engine | two empty slots |
 | notify xHCI reset | the VL805 (PCI `1106:3483`, xHCI) | its own address |
 | get RTC register | the PMIC clock (`raspberrypi,rpi-rtc`) | time or backup volts, an empty slot |
 | set RTC register | the PMIC clock | time, any value |
 | get clock / max / min rate | the firmware clocks (`raspberrypi,firmware-clocks`) | the ARM, core, HDMI state-machine or HDMI pixel-path clock, an empty slot |
 | set clock rate | the firmware clocks | one of those clocks, any rate, skip turbo |
+| get clock rate | the SD host (`brcm,bcm2711-emmc2`) | the eMMC2 clock, an empty slot |
+| set GPIO state | the SD host | a line its node states switches one of its rails, 0 or 1 |
 
 Each key is defined once in `lib/vcmailbox`, and each driver's bind table is
 built from it, so the device a caller is loaded for is exactly the one its

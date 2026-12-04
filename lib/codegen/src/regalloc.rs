@@ -20,6 +20,7 @@ use alloc::vec::Vec;
 use core::cmp::{Ordering, Reverse};
 
 use crate::ir::{Function, Terminator, Value};
+use crate::moves::Place;
 use crate::uses::Uses;
 use crate::CompileError;
 
@@ -30,6 +31,22 @@ pub enum Loc {
     Reg(u8),
     /// A stack slot of eight bytes, by its index in the frame.
     Slot(u32),
+}
+
+impl Place for Loc {
+    fn class(self) -> u32 {
+        match self {
+            Self::Reg(_) => 0,
+            Self::Slot(_) => 1,
+        }
+    }
+
+    fn word(self) -> u32 {
+        match self {
+            Self::Reg(reg) => reg.into(),
+            Self::Slot(slot) => slot,
+        }
+    }
 }
 
 /// The registers a target allocates, each numbered below 64.

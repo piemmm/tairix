@@ -4,7 +4,7 @@ use super::field::{
     BRANCH_ADDR_HIGH, BRANCH_ADDR_LOW, BRANCH_BDI, BRANCH_BDU, BRANCH_COND, BRANCH_MSFIGN,
     BRANCH_RESERVED, BRANCH_SIG, BRANCH_SIG_VALUE, BRANCH_UB, RADDR_A,
 };
-use super::{Refusal, Reg};
+use super::{Refusal, Reg, INSTRUCTION_BYTES};
 
 /// When a branch is taken, by the active lanes' flag A.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -83,10 +83,10 @@ impl MsfIgnore {
 /// Where execution goes when a branch is taken.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Target {
-    /// To an address, a whole number of instructions.
+    /// To an address in bytes, a multiple of [`INSTRUCTION_BYTES`].
     Absolute(u32),
-    /// By an offset from the instruction after the branch's delay slots, a
-    /// whole number of instructions.
+    /// By an offset in bytes from the instruction after the branch's delay
+    /// slots, a multiple of [`INSTRUCTION_BYTES`].
     Relative(i32),
     /// To the link register.
     LinkReg,
@@ -120,8 +120,11 @@ pub struct Branch {
     pub uniforms: Option<UniformTarget>,
 }
 
-/// An instruction's bytes, the unit offsets are whole multiples of.
-const INSTRUCTION_BYTES: u32 = 8;
+/// The offset's first bit the low address field holds: an instruction's size
+/// keeps the bits below it clear.
+const LOW_SHIFT: u32 = INSTRUCTION_BYTES.trailing_zeros();
+/// The high address field holds the offset's top byte.
+const HIGH_SHIFT: u32 = u32::BITS - u8::BITS;
 
 impl Branch {
     pub(super) fn encode(&self) -> Result<u64, Refusal> {
@@ -143,8 +146,8 @@ impl Branch {
             if offset % INSTRUCTION_BYTES != 0 {
                 return Err(Refusal::BranchOffset);
             }
-            word |= BRANCH_ADDR_LOW.put((offset & 0x00ff_ffff) >> 3)
-                | BRANCH_ADDR_HIGH.put(offset >> 24);
+            word |= BRANCH_ADDR_LOW.put(offset >> LOW_SHIFT)
+                | BRANCH_ADDR_HIGH.put(offset >> HIGH_SHIFT);
         }
         if let Some(uniforms) = self.uniforms {
             let bdu = match uniforms {
@@ -173,8 +176,9 @@ impl Branch {
         }
         let cond = BranchCond::of(BRANCH_COND.get(word))?;
         let ignore = MsfIgnore::of(BRANCH_MSFIGN.get(word))?;
-        let offset = (BRANCH_ADDR_LOW.get(word) << 3) | (BRANCH_ADDR_HIGH.get(word) << 24);
-        let reg = Reg::new(RADDR_A.byte(word)).ok_or(Refusal::Unread)?;
+        let offset =
+            (BRANCH_ADDR_LOW.get(word) << LOW_SHIFT) | (BRANCH_ADDR_HIGH.get(word) << HIGH_SHIFT);
+        let reg = RADDR_A.reg(word);
         let mut reads_reg = false;
         let target = match BRANCH_BDI.get(word) {
             0 => Target::Absolute(offset),

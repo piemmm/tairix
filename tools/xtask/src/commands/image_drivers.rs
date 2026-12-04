@@ -746,7 +746,8 @@ pub fn build_venus_check_bundle(
 ///
 /// It maps the HVS's and the pixel valves' windows (`CAP_MMIO_MAP`), carves
 /// its scan-out frames (`CAP_MEM_DMA`), maps the client frames it presents
-/// (`CAP_SHM`), calls its encoders and its core clock (`CAP_IPC_ENDPOINT`),
+/// (`CAP_SHM`), binds the HVS's interrupt to wake at a frame's end
+/// (`CAP_IRQ_BIND`), calls its encoders and its core clock (`CAP_IPC_ENDPOINT`),
 /// binds the seat's display endpoint (`CAP_IPC_BIND_PRIVILEGED`), tells the
 /// firmware the display is its own (`CAP_MAILBOX`) and logs its decisions
 /// (`CAP_LOG_EMIT`). Carries `tairix_drv_display_bcm2711_hvs::BIND_KEYS`.

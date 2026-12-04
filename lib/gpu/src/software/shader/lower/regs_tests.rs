@@ -1,12 +1,21 @@
 use alloc::vec::Vec;
 
-use super::super::layout::{Built, Laid, Term};
-use super::super::VIRTUAL;
+use tairix_shaderir::ir::{Block, Inst, Loop, Reg, Term, Virtual, VIRTUAL};
+use tairix_shaderir::Fault;
+
 use super::{
-    assign, physical, positions, rebuild, widen, Copied, Fault, Pool, Range, MAX_WIDENING_STEPS,
-    SMALL,
+    assign, physical, positions, rebuild, widen, Copied, Pool, Range, MAX_WIDENING_STEPS, SMALL,
 };
-use crate::software::shader::ir::{Inst, Reg};
+
+/// A virtual register of `words` words from word `first`, uniform where
+/// `uniform`.
+const fn held(first: u32, words: u32, uniform: bool) -> Virtual {
+    Virtual {
+        first,
+        words,
+        uniform,
+    }
+}
 
 #[test]
 fn a_freed_slot_is_reused_only_for_a_value_of_its_size() {
@@ -46,36 +55,37 @@ fn slots_of_many_sizes_are_each_found_by_their_size() {
 
 /// A layout of `depth` loops nested one in the next between a block before
 /// them all and one after: loop `i` spans blocks `1 + i` to `2 * depth - i`.
-fn nest(depth: u32) -> (Laid, Vec<u32>) {
-    let blocks = 2 * depth + 2;
-    let laid = Laid {
-        blocks: (0..blocks)
-            .map(|_| Built {
-                insts: Vec::new(),
-                term: Term::Exit,
-            })
-            .collect(),
-        places: Vec::new(),
-        loops: (0..depth).map(|i| (1 + i, 2 * depth - i)).collect(),
-    };
-    let starts = positions(&laid).expect("positions");
-    (laid, starts)
+fn nest(depth: u32) -> (Vec<Block>, Vec<Loop>, Vec<u32>) {
+    let blocks: Vec<Block> = (0..2 * depth + 2)
+        .map(|_| Block {
+            insts: Vec::new(),
+            term: Term::Exit,
+        })
+        .collect();
+    let loops = (0..depth)
+        .map(|i| Loop {
+            header: 1 + i,
+            end: 2 * depth - i,
+        })
+        .collect();
+    let starts = positions(&blocks).expect("positions");
+    (blocks, loops, starts)
 }
 
 #[test]
 fn ranges_widen_over_every_loop_a_lane_can_run_again_while_another_holds_them() {
     let depth = 300;
-    let (laid, starts) = nest(depth);
+    let (blocks, loops, starts) = nest(depth);
     let after = 2 * depth + 1;
     let deepest = depth;
     let range = |start, end| Some(Range { start, end });
     // Each virtual register's class: the last two share the tile's slots.
     let virtuals = [
-        (0, 1, false),
-        (1, 1, false),
-        (2, 1, false),
-        (3, 1, true),
-        (4, 1, true),
+        held(0, 1, false),
+        held(1, 1, false),
+        held(2, 1, false),
+        held(3, 1, true),
+        held(4, 1, true),
     ];
     let mut ranges = [
         range(0, deepest),
@@ -84,7 +94,7 @@ fn ranges_widen_over_every_loop_a_lane_can_run_again_while_another_holds_them() 
         range(deepest, after),
         range(deepest, 2 * depth),
     ];
-    widen(&mut ranges, &virtuals, &laid, &starts).expect("widened");
+    widen(&mut ranges, &virtuals, (&blocks, &loops), &starts).expect("widened");
     let spans: Vec<(u32, u32)> = ranges.iter().flatten().map(|r| (r.start, r.end)).collect();
     assert_eq!(
         spans,
@@ -104,10 +114,10 @@ fn ranges_widen_over_every_loop_a_lane_can_run_again_while_another_holds_them() 
 #[test]
 fn widening_past_its_steps_is_refused() {
     let depth = 1000;
-    let (laid, starts) = nest(depth);
+    let (blocks, loops, starts) = nest(depth);
     let count = MAX_WIDENING_STEPS / depth as usize + 1;
-    let virtuals: Vec<(u32, u32, bool)> = (0..count)
-        .map(|i| (u32::try_from(i).expect("few"), 1, false))
+    let virtuals: Vec<Virtual> = (0..count)
+        .map(|i| held(u32::try_from(i).expect("few"), 1, false))
         .collect();
     let mut ranges: Vec<Option<Range>> = (0..count)
         .map(|_| {
@@ -118,7 +128,7 @@ fn widening_past_its_steps_is_refused() {
         })
         .collect();
     assert_eq!(
-        widen(&mut ranges, &virtuals, &laid, &starts),
+        widen(&mut ranges, &virtuals, (&blocks, &loops), &starts),
         Err(Fault::Budget)
     );
 }
@@ -127,7 +137,12 @@ fn widening_past_its_steps_is_refused() {
 /// destination numbered before its source, the source, and one that starts
 /// after the copy ends; their slots, and how many copies were handed theirs.
 fn copied_registers(source_start: u32) -> (Vec<u32>, usize) {
-    let virtuals = [(0, 4, false), (4, 4, false), (8, 4, false), (12, 4, false)];
+    let virtuals = [
+        held(0, 4, false),
+        held(4, 4, false),
+        held(8, 4, false),
+        held(12, 4, false),
+    ];
     let range = |start, end| Some(Range { start, end });
     let ranges = [
         range(0, 100),
@@ -163,7 +178,7 @@ fn a_copy_takes_its_source_s_slot_only_where_the_source_held_one_first() {
 /// is reserved without it, so no slack is left for the trim to copy away.
 #[test]
 fn a_copy_handing_its_slot_on_leaves_no_room_behind_it() {
-    let virtuals = [(0, 4, false), (4, 4, false)];
+    let virtuals = [held(0, 4, false), held(4, 4, false)];
     let ranges = [
         Some(Range { start: 0, end: 1 }),
         Some(Range { start: 1, end: 1 }),
@@ -176,26 +191,22 @@ fn a_copy_handing_its_slot_on_leaves_no_room_behind_it() {
     let assigned = assign(&virtuals, 0, &ranges, &copies).expect("assigned");
     assert_eq!(assigned.handed, 1);
     let (source, copy) = (Reg::varying(VIRTUAL), Reg::varying(VIRTUAL + 4));
-    let laid = Laid {
-        blocks: alloc::vec![Built {
-            insts: alloc::vec![
-                Inst::Zero {
-                    dst: source,
-                    words: 4,
-                },
-                Inst::Copy {
-                    dst: copy,
-                    src: source,
-                    words: 4,
-                },
-            ],
-            term: Term::Exit,
-        }],
-        places: Vec::new(),
-        loops: Vec::new(),
-    };
+    let blocks = alloc::vec![Block {
+        insts: alloc::vec![
+            Inst::Zero {
+                dst: source,
+                words: 4,
+            },
+            Inst::Copy {
+                dst: copy,
+                src: source,
+                words: 4,
+            },
+        ],
+        term: Term::Exit,
+    }];
     let map = |reg| physical(&virtuals, &assigned, reg);
-    let rebuilt = rebuild(laid, (&mut [], &mut []), &map, assigned.handed).expect("rebuilt");
+    let rebuilt = rebuild(blocks, (&mut [], &mut []), &map, assigned.handed).expect("rebuilt");
     assert_eq!(rebuilt.insts.len(), 1, "the copy dropped");
     assert_eq!(rebuilt.insts.capacity(), 1, "and no room kept for it");
 }
