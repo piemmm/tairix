@@ -184,6 +184,7 @@
 - [Block drivers](./drivers/block.md)
 - [Network drivers](./drivers/network.md)
 - [Display drivers](./drivers/display.md)
+- [V3D GPU driver](./drivers/v3d.md)
 - [Input drivers](./drivers/input.md)
 - [Real-time-clock drivers](./drivers/rtc.md)
 - [Audio drivers](./drivers/audio.md)

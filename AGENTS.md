@@ -584,7 +584,8 @@ tairix/
 │   │   ├── framebuffer/
 │   │   ├── gpu_virtio/
 │   │   ├── bcm2711_hvs/  # Raspberry Pi 4 display engine: the HVS and its HDMI pixel valves.
-│   │   └── bcm2711_hdmi/ # Raspberry Pi 4 HDMI transmitters, each an encoder-v1 encoder.
+│   │   ├── bcm2711_hdmi/ # Raspberry Pi 4 HDMI transmitters, each an encoder-v1 encoder.
+│   │   └── v3d/          # Raspberry Pi 4 GPU, the V3D 4.2: its QPU instruction set.
 │   ├── dma/             # DMA engines: bcm2835 (the Broadcom legacy and DMA4 engines).
 │   ├── filesystem/
 │   │   ├── adfs/        # Acorn ADFS / RISC OS FileCore, read/write.

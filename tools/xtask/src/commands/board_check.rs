@@ -44,6 +44,7 @@ const ALLOWED: &[&str] = &[
     "drivers/clock/rpi_firmware/",
     "drivers/display/bcm2711_hdmi/",
     "drivers/display/bcm2711_hvs/",
+    "drivers/display/v3d/",
     "drivers/dma/bcm2835/",
     "drivers/gpio/bcm2835/",
     "drivers/irq/brcmstb_l2/",

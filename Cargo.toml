@@ -198,6 +198,7 @@ members = [
     "drivers/display/gpu_virtio",
     "drivers/display/bcm2711_hdmi",
     "drivers/display/bcm2711_hvs",
+    "drivers/display/v3d",
 
     # Drivers — filesystem
     "drivers/filesystem/adfs",

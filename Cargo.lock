@@ -2281,6 +2281,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tairix-drv-display-v3d"
+version = "0.0.0"
+dependencies = [
+ "tairix-fuzzseed",
+]
+
+[[package]]
 name = "tairix-drv-display-vesa"
 version = "0.0.0"
 dependencies = [

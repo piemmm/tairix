@@ -830,6 +830,12 @@ pub const TARGETS: &[Target] = &[
             "Venus reply decoding: results, objects made, physical devices, properties, queue families, memory and requirements, and the statement narrowed from them (hostile renderer-written bytes)",
     },
     Target {
+        package: "tairix-drv-display-v3d",
+        test: "fuzz_qpu",
+        description:
+            "V3D QPU instruction decoding and encoding: every word one instruction or refused, every decoded word and mutated model held to the round trip (hostile compile-sandbox output)",
+    },
+    Target {
         package: "tairix-usb",
         test: "fuzz_descriptors",
         description:

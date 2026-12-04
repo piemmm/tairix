@@ -61,7 +61,15 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP6.5 | Shown end to end: `gpucheck --present` through the swapchain, promoted on virtio-gpu in a desktop vertical | done |
 | GP7 | `plans/WINTERSUN.md` WS19: the game's 3D view (WS32) — its terrain, entity, particle and light passes — as pinned SPIR-V, offloaded | blocked: `plans/WINTERSUN.md` builds WS19 in its row order, after its M2–M5 items |
 | GP8 | Untrusted-shader admission: `plans/SHADER.md`'s runtime path wired into pipeline creation | done |
-| GP9 | `drivers/display/v3d`: the Raspberry Pi VideoCore VI backend | planned |
+| GP9 | `drivers/display/v3d`: the Pi 4's V3D 4.2 backend, its instruction set, compiler and memory model TAIRiX's own | in progress |
+| GP9.1 | The QPU instruction set: every V3D 4.2 instruction modelled, encoded and decoded totally — each 64-bit word one instruction or refused — and shown in Mesa's notation, held to Mesa's disassembler vectors | in progress |
+| GP9.2 | The shared lowering front end: what the software device's lowering does before it chooses instructions, hoisted out so the interpreter and the QPU compiler lower from one definition; the edge-copy sequencer made one with `lib/codegen`'s | planned |
+| GP9.3 | The QPU compiler: selection, scheduling for the two ALUs and their latencies, register allocation over the accumulators and a register file divided among threads, the uniform stream; in the driver's compile sandbox, its output validated by the driver; a QPU model holding compiled programs to the software device | planned |
+| GP9.4 | The V3D's MMU in the kernel: the unit inside the V3D's own window, `kernel/iommu/v3d`, a domain per context made current at the driver's request, and the V3D's power and reset held by the kernel | planned |
+| GP9.5 | The V3D bound: the node enabled and given its DMA window and clock, the driver's `Run` on its windows and interrupt, binning and render jobs, copies, fills and updates through the tile buffer, cache maintenance and the reset on a hang, served on the Pi | planned |
+| GP9.6 | Compute on the CSD: storage buffers through the TMU held to their ranges, push constants as uniforms, dispatches direct and indirect; `gpucheck`'s transfers and pinned set on a Pi 4 (MG4) | planned |
+| GP9.7 | Images: the tiled layouts, the TFU, the TMU's texture and sampler state, image copies and clears, typed sampling | planned |
+| GP9.8 | Drawing: binning and render control lists, coordinate, vertex and fragment shaders, the tile buffer's depth, stencil and four samples, blending, indirect draws | planned |
 | GP10 | The application-facing GPU library and its generated C surface — what a ported game links | planned |
 | GD1 | The base presents only what it shows: nothing a composite layer covers is copied into the display's frame | done |
 | GD3 | Band-free blending as an engine capability: `AccelCaps` states it, every translucent window that reads no backdrop rides a free layer, the metal comparison, and the HVS's output dither | done |
@@ -1191,11 +1199,108 @@ configuration, the device still accelerates transfer, scanout and flips and
 rendering stays software. That is a first-class outcome with its own tests, not
 a degraded one.
 
-**GP9 is the first real instruction-set back end.** The Pi's VideoCore VI is
-documented and has an open driver to read; a SPIR-V→V3D compiler and command
-builder is the genuinely large piece of work in this plan, and it is sequenced
-last because Venus proves everything above it first. Its value is measured at
-GP5, not assumed.
+**GP9 is the first real instruction-set back end**: the Pi 4's V3D 4.2 driven
+natively, its compiler, command builder and memory model TAIRiX's own. Mesa's
+V3D sources (MIT) and the Linux `v3d` driver (GPL-2.0+) are the references
+read; nothing of either is transcribed. The Pi 5's V3D 7.1 encodes its
+instructions and its register file differently and is not GP9's. Its
+settled decisions:
+
+1. **The kernel drives the V3D's MMU.** The V3D reaches memory only through
+   an MMU of its own, whose registers fill one page of its hub window
+   (`0x1000`–`0x1fff`) holding nothing else the driver drives. A user-space
+   driver programming it could point it at any page in the machine, so the
+   kernel drives it as a translation unit (`kernel/iommu/v3d`), keeps that
+   page from the driver as it keeps every unit's registers, and the V3D
+   reaches what the kernel mapped for its driver, as a device behind a
+   system IOMMU does (decision 8). Its node is then translated, and its GPU
+   channel binds as GP11.3 requires.
+2. **Each context is an address space of its own, and contexts take turns.**
+   The MMU walks one table at a time, so each context is a domain of its
+   own, made current by the kernel at the driver's request; no two
+   contexts' work is on the device at once, and the MMU's caches and the
+   V3D's are cleaned between them. Linux's `v3d` gives every client one
+   address space.
+3. **The kernel holds the V3D's power and reset.** Its power domain and its
+   reset are the PM block's (`brcm,bcm2711-pm`), and either leaves the MMU
+   off, so whoever cycles them could run work untranslated. The kernel
+   powers the domain, pulses the reset at the driver's request, and restores
+   the MMU with no domain current before the driver drives the device again;
+   no driver is granted the PM block. The V3D's clock stays the firmware's,
+   asked for through the firmware-clocks driver: stopping a clock clears no
+   register.
+4. **Compiled code is data, checked whole.** The SPIR-V→QPU compiler runs in
+   a minimum-capability sandbox, the driver's own binary spawned in a worker
+   role (`lib/sandbox`). The driver admits a program only once every
+   instruction is one the V3D defines, every branch lands within the
+   program, and no register is read before it is written on every path, so
+   no context reads another's leftovers in the QPUs' register files.
+5. **The front of the lowering is shared.** What the software device's
+   lowering does before it chooses instructions — inlining, the structured
+   layout, uniformity, pointer roots and explicit layouts, the built-ins —
+   is device-neutral, and becomes the one front end the interpreter and the
+   QPU compiler both lower from. The QPU's half — selection, scheduling,
+   register allocation, the uniform stream — is the driver's. `lib/codegen`
+   compiles scalar integer code to a CPU's calling convention and has no
+   lanes, divergence or second ALU to place an instruction in. What every
+   back end does need, ordering an edge's copies so none overwrites a value
+   another still reads, `lib/codegen` and the software device each carry a
+   sequencer for; GP9.2 makes it one, in `lib/codegen`, in the software
+   device's form — fallible, values several words wide read where they lie,
+   O(n log n) — so the QPU compiler does not bring a third.
+6. **A QPU model is the test double; the Pi is the oracle.** QEMU emulates no
+   V3D. Host tests hold the encoding to Mesa's published vectors, which no
+   reading of ours wrote, and compiled programs, run on a QPU model in the
+   driver's tests, to the software device. Each item that drives the device
+   is accepted on a Pi 4 by `gpucheck`, as the board's bring-up was
+   (`plans/PI.md`).
+7. **MG4 needs compute alone.** The pinned set is compute over storage
+   buffers and push constants (`lib/shaders`), so GP9.1–GP9.6 reach MG4, and
+   images and drawing follow it.
+
+**GP9.1 — the QPU instruction set.** `drivers/display/v3d`'s `qpu` models a
+V3D 4.2 instruction as the hardware holds one: an ALU instruction's add and
+multiply operations, each with its destination, its output pack and its
+operands — an accumulator, or the register file through the instruction's
+two read addresses, the second of which a signal may make one of the 48 small
+immediates — with each operand's input unpack; the condition flags, or the
+destination of a signal that writes one; the signals, one of the 4.2 map's
+combinations; and a branch's condition, flag-mask selection, its destination
+and that of its uniform stream, and its offset in bytes. Decoding is total: a
+word either decodes to the one instruction it encodes or is refused — an
+opcode, operand selection, signal, flag combination, magic address, small
+immediate, branch condition, flag-mask selection or destination the hardware
+does not define; a destination an operation does not take, or of a kind its
+encoding does not hold; and a field the instruction does not read holding
+other than zero. Mesa's table also names `fxcd` with mux A 1 or 2 and `fycd`
+with 5 or 6, but never packs them and tells them from 0 and 4 by nothing, so
+no canonical model can hold them: they are refused until the Pi says what
+they change (GP9.8). The VPM loads write only the register file — `ldvpmp`
+among them, as Mesa's packer requires — the magic bit naming the output
+segment for the loads that have one. Encoding refuses a model no word
+encodes, and a model is canonical: a field the operation does not read holds
+its fixed value, so every word that decodes encodes back to itself and every
+model that encodes decodes back to itself, but that a pair told apart only by
+its operands' order — `fadd` and `faddnf`, `fmin` and `fmax` — comes back with
+its operands in the order the encoding requires; the forms no order gives,
+`faddnf` and `fmax` of two operands of equal order, are refused. One table
+places every operation in the encoding, and both directions read it. An instruction is shown in Mesa's notation — which is how
+the encoding is held to Mesa's disassembler vectors — but that every signal
+shows, where Mesa's omits `ucb` and `rot`; opcode 187 with mux B and A 2 is
+`iid`, which Mesa's compiler emits and its decoder, giving 3.3's `vdwwt` no
+last version, shows as `vdwwt`; and magic address 44 is `tmuhscm`, which Mesa
+misspells.
+
+What remains of GP9.1 is the review's corrections, each with its test:
+`ldvpmp` held to the register file; a signal destination given where no
+signal loads one refused as the signal's, not the flags'; the `fxcd`/`fycd`
+refusal and the `iid` display pinned; the rustdoc, docs page and README
+stating the refusals, the branch targets' byte units, the notation deviations
+and the fuzz harness's reach as the code has them; the decoders' impossible
+register refusals made unrepresentable; branch models mutated by the fuzz
+harness; and three stale documents found beside it — `docs/src/lib/gpu.md`'s
+hardware tests, the HVS bundle's capabilities in `image_drivers.rs`, and the
+mailbox README's admitted requests.
 
 ## 4. GP6 — presentation
 
@@ -2124,11 +2229,25 @@ Each needs sign-off before the item that depends on it; none is assumed.
   software device on an honest kernel and on one indexing past everything it
   can reach, finds no word of its neighbour's marker, and survives a kernel
   that never ends; the MG3 vertical runs each on Venus.
+- **GP9**: the pinned set, compiled to QPU code, agrees with the software
+  device to the bit on a Pi 4.
+  - **GP9.1**: every V3D 4.2 vector of Mesa's disassembler tests decodes to
+    its text and encodes back to its word, its `fadd`, `faddnf` and `fmax`
+    with their operands swapped included; every combination of each ALU's
+    opcode, muxes and destination fields, every signal and condition field,
+    every branch field and random words either decode and encode back to
+    themselves or are refused, and no combination names two operations —
+    the write addresses, branch offsets and branch read addresses a spread
+    of each; every slot model of every operation, and every model mutated
+    from a decoded one, either encodes and decodes back to itself or is
+    refused; each refusal is named in each direction it arises in.
 - **Differential**: a frame through the seam matches the direct software path
   within tolerance, so the seam itself is proven not to change the picture.
-- **`miri`**: `lib/gpu` and every driver here are enrolled from their first
-  item. `lib/gpu` itself forbids `unsafe`; the drivers will carry it for DMA
-  and MMIO.
+- **`miri`**: `lib/gpu` and each driver here are enrolled from the first item
+  whose tests drive `unsafe`: their own, for DMA and MMIO, or a dependency's,
+  as `lib/gpu`, which forbids `unsafe`, drives `lib/rt`'s locks. The V3D
+  driver's instruction set has neither, nor any dependency, so the driver is
+  enrolled by the first GP9 item that gives it one.
 - **`loom`**: mandatory for each lock-free producer/consumer protocol whose
   correctness is an ordering claim — the hardware submission/completion rings
   (GP11) (§19.11). The software device has none. Its stop and fault flags

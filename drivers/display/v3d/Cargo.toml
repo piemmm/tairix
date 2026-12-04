@@ -1,0 +1,16 @@
+[package]
+name = "tairix-drv-display-v3d"
+description = "TAIRiX Raspberry Pi 4 GPU driver: the V3D 4.2's QPU instruction set, modelled, encoded and decoded totally and shown in Mesa's notation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# The logged, replayable seed the instruction-set fuzz harness draws from.
+tairix-fuzzseed = { path = "../../../tests/fuzzseed", version = "=0.0.0" }
