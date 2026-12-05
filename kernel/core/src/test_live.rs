@@ -34,17 +34,38 @@ pub(crate) struct FakeLive {
     pub(crate) file_page_maps: Vec<(u64, usize)>,
     pub(crate) file_releases: Vec<(u64, u64)>,
     pub(crate) next: Option<LiveSpaceError>,
-    /// Its device windows are held: a map of one is refused as the real
-    /// space refuses it.
-    pub(crate) windows_held: bool,
+    /// Its device windows, held and reset as the real space's are.
+    pub(crate) windows: Windows,
+}
+
+/// Where a [`FakeLive`]'s device windows stand.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Windows {
+    #[default]
+    Open,
+    /// Held until a reset of their device answers.
+    Held,
+    /// Their device resets.
+    Resetting,
 }
 
 impl FakeLive {
     fn window_result(&mut self, base: u64) -> Result<u64, LiveSpaceError> {
-        if self.windows_held {
-            return Err(LiveSpaceError::Mmio(tairix_kernel_mem::MmioError::Held));
+        match self.windows {
+            Windows::Open => self.next.take().map_or(Ok(base), Err),
+            Windows::Held => Err(LiveSpaceError::Mmio(tairix_kernel_mem::MmioError::Held)),
+            Windows::Resetting => Err(LiveSpaceError::Mmio(tairix_kernel_mem::MmioError::Busy)),
         }
-        self.next.take().map_or(Ok(base), Err)
+    }
+
+    /// Refuse a hold or a reset of its windows while a reset runs, as the
+    /// real space does.
+    fn windows_idle(&mut self) -> Result<(), LiveSpaceError> {
+        self.next.take().map_or(Ok(()), Err)?;
+        if self.windows == Windows::Resetting {
+            return Err(LiveSpaceError::Mmio(tairix_kernel_mem::MmioError::Busy));
+        }
+        Ok(())
     }
 }
 
@@ -210,17 +231,25 @@ impl LiveUserSpace for FakeLive {
     }
 
     fn hold_device_windows(&mut self) -> Result<(), LiveSpaceError> {
-        self.next.take().map_or(Ok(()), Err)?;
-        self.windows_held = true;
+        self.windows_idle()?;
+        self.windows = Windows::Held;
         Ok(())
     }
 
     fn begin_device_reset(&mut self) -> Result<(), LiveSpaceError> {
-        self.next.take().map_or(Ok(()), Err)
+        self.windows_idle()?;
+        self.windows = Windows::Resetting;
+        Ok(())
     }
 
     fn end_device_reset(&mut self, answered: bool) {
-        self.windows_held &= !answered;
+        if self.windows == Windows::Resetting {
+            self.windows = if answered {
+                Windows::Open
+            } else {
+                Windows::Held
+            };
+        }
     }
 
     fn translate_page(
@@ -384,5 +413,31 @@ impl LiveUserSpace for FakeLive {
         // As `ramzip_cluster`: warm-up is exercised against the real
         // `LiveSpace`.
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The double brackets a device reset as the real space does: its windows
+    /// refused while the reset runs, open again once it answers, and held
+    /// where it did not.
+    #[test]
+    fn a_reset_holds_the_windows_until_its_device_answers() {
+        let mut fake = FakeLive::default();
+        let busy = LiveSpaceError::Mmio(tairix_kernel_mem::MmioError::Busy);
+        fake.begin_device_reset().expect("a reset begins");
+        assert_eq!(fake.map_device_window(0xFE00_0000, 0x1000), Err(busy));
+        assert_eq!(fake.begin_device_reset(), Err(busy), "one at a time");
+        fake.end_device_reset(false);
+        assert_eq!(
+            fake.map_device_window(0xFE00_0000, 0x1000),
+            Err(LiveSpaceError::Mmio(tairix_kernel_mem::MmioError::Held)),
+            "a reset that did not answer leaves them held"
+        );
+        fake.begin_device_reset().expect("another reset begins");
+        fake.end_device_reset(true);
+        assert_eq!(fake.map_device_window(0xFE00_0000, 0x1000), Ok(0x9000_1000));
     }
 }

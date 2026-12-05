@@ -31,6 +31,11 @@ another and no conversion logic is duplicated (`AGENTS.md` §2.2).
   classic Mac (`OSType` type/creator, Finder flags, resource-fork stream key).
   Every `Time64` conversion is checked: an instant the foreign format cannot
   represent fails closed with `TimestampOutOfRange`, never silently truncated.
+  With the `tree` feature, `preset::acorn::host_name_in` finds a RISC OS leaf
+  in a directory held through `lib/fscopy`'s tree seam as HostFS finds one —
+  its own spelling, else the one entry listed as it, an exact one before any
+  alike but for case — among at most `LISTING_MOST` entries, past which there
+  is no answer: the one lookup the desktop, its icons and TAIRiX Bridge make.
 
 ## What it is *not*
 

@@ -5,7 +5,7 @@ use tairix_reclaim::{PressureBand, PressureGauge};
 use tairix_riscos_app::worker::{Memory, Worker};
 use tairix_riscos_session::protocol::{Stopped, FRAME_MOST};
 use tairix_riscos_session::worker::{serve as serve_session, End};
-use tairix_sandbox::rt::{draw_seed, spawn_share, StdioChannel};
+use tairix_sandbox::rt::{spawn_share, StdioChannel};
 use tairix_sandbox::{ClockedLink, WorkerLink};
 
 /// The worker's memory pressure: its own process's.
@@ -23,12 +23,12 @@ impl Memory for RtMemory {
 
 /// The session served to its end: the exit that end is.
 pub fn serve() -> i32 {
-    let (Ok(share), Some(seed)) = (spawn_share(), draw_seed()) else {
+    let Ok(share) = spawn_share() else {
         return Stopped::Refused.code();
     };
     let Ok(link) = WorkerLink::new(StdioChannel, FRAME_MOST) else {
         return End::NoMemory.code();
     };
     let port = ClockedLink::new(link, tairix_rt::clock_get);
-    serve_session(port, share, Worker::new(RtMemory, seed)).code()
+    serve_session(port, share, Worker::new(RtMemory)).code()
 }

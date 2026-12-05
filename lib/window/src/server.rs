@@ -2597,6 +2597,11 @@ pub struct WindowServer<M: ShmMapper> {
     /// [`WINDOW_MAX_OPEN_TARGETS`], and the whole queue dies with the client,
     /// so a target nobody drained is reachable by nothing and is dropped.
     open_targets: BTreeMap<ProcId, VecDeque<OpenEntry>>,
+    /// The applications handed a group ([`Self::hand_over_open_targets`]) that
+    /// have not said since that they took it
+    /// ([`WindowRequest::OpenTargetsTaken`]), to which no further group goes.
+    /// Each dies with its client, as its queue does.
+    targets_untaken: BTreeSet<ProcId>,
     /// Applications holding an unspent activation, each with the window the
     /// keyboard was at when it was minted: one raise of the application's own
     /// windows ([`WindowRequest::ActivateWindow`]) or of what it hands over to,
@@ -2641,6 +2646,7 @@ impl<M: ShmMapper> WindowServer<M> {
             app_bar_texts: BTreeMap::new(),
             slot_authorisations: BTreeMap::new(),
             open_targets: BTreeMap::new(),
+            targets_untaken: BTreeSet::new(),
             activations: BTreeMap::new(),
             client_frame_max,
             unshown: Unshown::NONE,
@@ -2918,6 +2924,10 @@ impl<M: ShmMapper> WindowServer<M> {
             WindowRequest::TakeOpenTarget => {
                 let taken = self.take_open_target(caller);
                 open_target_reply(reply, Ok(taken.as_ref().map(OpenEntry::as_wire)))
+            }
+            WindowRequest::OpenTargetsTaken => {
+                self.open_targets_taken(caller);
+                status(reply, Ok(()))
             }
             WindowRequest::TakeAuthorisedOutput { window_id } => {
                 let window_id = window_id.map(core::num::NonZeroU64::get);
@@ -3474,7 +3484,8 @@ impl<M: ShmMapper> WindowServer<M> {
             | WindowRequest::FileOfferAnswer { .. }
             | WindowRequest::PlaceDropped { .. }
             | WindowRequest::DropLanding { .. }
-            | WindowRequest::RevealDocument { .. } => status(reply, Err(Errno::NotSupported)),
+            | WindowRequest::RevealDocument { .. }
+            | WindowRequest::OpenTargetsTaken => status(reply, Err(Errno::NotSupported)),
             // ...and a committed-text pull, likewise.
             WindowRequest::TakeMenuText { .. } | WindowRequest::TakeAppBarText { .. } => {
                 menu_text_reply(reply, Err(Errno::NotSupported))
@@ -4448,6 +4459,21 @@ impl<M: ShmMapper> WindowServer<M> {
         entry
     }
 
+    /// `caller` says it took every target it pulled. A target still queued is
+    /// not yet taken, so said meanwhile it lets no group through.
+    fn open_targets_taken(&mut self, caller: ProcId) {
+        if !self.holds_targets(caller) {
+            self.targets_untaken.remove(&caller);
+        }
+    }
+
+    /// Whether a target waits in `app`'s queue.
+    fn holds_targets(&self, app: ProcId) -> bool {
+        self.open_targets
+            .get(&app)
+            .is_some_and(|queue| !queue.is_empty())
+    }
+
     /// Where an application-scoped event reaches `app`: its declared
     /// icon-bar route, else the event endpoint of its most recent window.
     ///
@@ -4521,15 +4547,18 @@ impl<M: ShmMapper> WindowServer<M> {
     /// with the target they serve.
     ///
     /// A group goes only to an application that has pulled every target it
-    /// was handed: the kernel hands back the handle still pending when the
-    /// same authority is granted again, so a group sharing a folder with one
-    /// still queued could not be queued whole.
+    /// was handed and has said since the last group that it took them
+    /// ([`WindowRequest::OpenTargetsTaken`]): the kernel hands back the handle
+    /// still pending when the same authority is granted again, so a group
+    /// sharing a folder with one pulled but not yet redeemed would carry that
+    /// handle, and one of the two could not be taken.
     ///
     /// # Errors
     ///
     /// As [`hand_over_open_target`](Self::hand_over_open_target), with
-    /// [`Errno::Busy`] while `app` holds targets it has not pulled, before
-    /// anything is woken or made, so the caller holds the group for later;
+    /// [`Errno::Busy`] while `app` holds targets it has not pulled, or has not
+    /// said it took the last group, before anything is woken or made, so the
+    /// caller holds the group for later;
     /// [`Errno::NoSpace`] where `room` would never fit; and
     /// [`Errno::OutOfRange`] where `make` produced more than `room`.
     pub fn hand_over_open_targets<I: IntoIterator<Item = OpenEntry>>(
@@ -4541,14 +4570,12 @@ impl<M: ShmMapper> WindowServer<M> {
         make: impl FnOnce() -> Result<I, Errno>,
     ) -> Result<(), Errno> {
         let endpoint = self.app_event_endpoint(app).ok_or(Errno::NotFound)?;
-        if self
-            .open_targets
-            .get(&app)
-            .is_some_and(|queue| !queue.is_empty())
-        {
+        if self.holds_targets(app) || self.targets_untaken.contains(&app) {
             return Err(Errno::Busy);
         }
-        self.queue_open_targets(sink, (app, endpoint), activation, room, make)
+        self.queue_open_targets(sink, (app, endpoint), activation, room, make)?;
+        self.targets_untaken.insert(app);
+        Ok(())
     }
 
     /// Queue what `make` produces for `app`, woken at `endpoint`: at most
@@ -5130,6 +5157,7 @@ impl<M: ShmMapper> WindowServer<M> {
         // A target queued for a client that has gone is reachable by
         // nothing; its delegation dies with the process it was minted to.
         self.open_targets.remove(&client);
+        self.targets_untaken.remove(&client);
         self.activations.remove(&client);
         self.documents_owed.retain(|&(owner, _)| owner != client);
         // Nobody is left to answer: each alert just comes down.

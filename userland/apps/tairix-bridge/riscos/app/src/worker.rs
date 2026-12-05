@@ -1,18 +1,18 @@
 //! The worker's half of a session (`plans/RISCOS-EMULATOR.md` §15.1): the
 //! kernel made from what the front end started it with — every module the
 //! session has, the VDU drivers, the zone, the desktop font, the pressure
-//! gauge, its platform's layout, and in machine mode the machine's chips,
-//! their absence otherwise — and the machine's pressure handed on as it
-//! moves.
+//! gauge, the key its caches hash under, its platform's layout, and in
+//! machine mode the machine's chips, their absence otherwise — and the
+//! machine's pressure handed on as it moves.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use tairix_hash::HashSeed;
 use tairix_log::DiscardSink;
 use tairix_reclaim::{PressureBand, PressureGauge};
 use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{Config, Host};
+use tairix_riscos_session::protocol::Platform;
 use tairix_riscos_session::worker::{Session, Started, Unconfigured};
 use tairix_tz::Zone;
 
@@ -44,14 +44,12 @@ pub trait Memory {
 /// The worker's session.
 pub struct Worker<M> {
     memory: M,
-    cache_key: HashSeed,
 }
 
 impl<M: Memory> Worker<M> {
-    /// The session of a worker whose pressure is `memory`'s, its caches
-    /// keyed by `cache_key`, drawn from the process's own CSPRNG.
-    pub const fn new(memory: M, cache_key: HashSeed) -> Self {
-        Self { memory, cache_key }
+    /// The session of a worker whose pressure is `memory`'s.
+    pub const fn new(memory: M) -> Self {
+        Self { memory }
     }
 }
 
@@ -80,8 +78,14 @@ impl<M: Memory> Session for Worker<M> {
             None => Zone::UTC,
         };
         self.memory.report(started.pressure);
-        let chips = tairix_riscos_machine::chips(started.platform.machine())
-            .ok_or(Unconfigured::NoMemory)?;
+        // RISC OS 5's layout admits no 26-bit code, so no access of its
+        // programs is one machine mode could answer: they abort as there.
+        let chips = match started.platform {
+            Platform::Bits32 => None,
+            platform => Some(
+                tairix_riscos_machine::chips(platform.machine()).ok_or(Unconfigured::NoMemory)?,
+            ),
+        };
         Ok(Config {
             model: started.platform.model(started.ceiling),
             memo_pages: started.memo_pages,
@@ -92,9 +96,9 @@ impl<M: Memory> Session for Worker<M> {
             desktop_font: started.font,
             pressure: self.memory.gauge(),
             log: &DISCARD,
-            cache_key: self.cache_key,
+            cache_key: started.cache_key,
             show: None,
-            chips: Some(chips),
+            chips,
         })
     }
 

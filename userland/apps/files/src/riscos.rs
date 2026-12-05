@@ -88,6 +88,8 @@ pub struct Sightings {
     /// Locations whose post failed, pending to the desktop for good: counted,
     /// as the kernel counts them.
     stranded: usize,
+    /// The menus whose sighting will not be answered, for the loop to tell.
+    unanswered: Vec<MenuAsk>,
 }
 
 impl Sightings {
@@ -208,29 +210,48 @@ impl Sightings {
     }
 
     /// `sighting`'s location was minted and could not be posted: pending to
-    /// the desktop for good, so counted for good, and its folder told when it
-    /// is next listed.
+    /// the desktop for good, so counted for good, and failed.
     pub fn unposted(&mut self, sighting: &Sighting) {
         self.stranded = self.stranded.saturating_add(1);
-        self.release(sighting);
+        self.failed(sighting);
     }
 
     /// `sighting`'s location could not be minted, or its answer is given up:
-    /// its folder is told when it is next listed.
+    /// its folder is told when it is next listed, and the menu that asked it,
+    /// where one did, is told it will not be answered.
     pub fn failed(&mut self, sighting: &Sighting) {
         self.release(sighting);
+        if let Some(menu) = sighting.menu {
+            if self.unanswered.try_reserve(1).is_ok() {
+                self.unanswered.push(menu);
+            }
+        }
     }
 
-    /// `sighting`, which the desktop answered `Busy`, wanted again, its folder
-    /// held meanwhile. Answers whether it is; one there is no room for is
-    /// told when its folder is next listed.
-    pub fn again(&mut self, sighting: Sighting) -> bool {
-        if self.wanted.len() >= SIGHTINGS_WANTED_MAX || self.wanted.try_reserve(1).is_err() {
-            self.release(&sighting);
+    /// `sighting`, which the desktop answered `Busy`, wanted again — a menu's
+    /// ahead of every listing's, and only while `up` says its menu still is —
+    /// its folder held meanwhile. Answers whether it is; one there is no room
+    /// for has failed.
+    pub fn again(&mut self, sighting: Sighting, up: impl FnOnce(MenuAsk) -> bool) -> bool {
+        if sighting.menu.is_some_and(|menu| !up(menu)) {
             return false;
         }
-        self.wanted.push_back(sighting);
+        if self.wanted.len() >= SIGHTINGS_WANTED_MAX || self.wanted.try_reserve(1).is_err() {
+            self.failed(&sighting);
+            return false;
+        }
+        if sighting.menu.is_some() {
+            self.wanted.push_front(sighting);
+        } else {
+            self.wanted.push_back(sighting);
+        }
         true
+    }
+
+    /// The menus whose sighting will not be answered, since this was last
+    /// asked.
+    pub fn take_unanswered(&mut self) -> Vec<MenuAsk> {
+        core::mem::take(&mut self.unanswered)
     }
 
     /// A listing's folder no longer held, so a listing may want it again.
@@ -318,6 +339,17 @@ impl MenuKept {
             return false;
         }
         *self = Self::answering(entry);
+        true
+    }
+
+    /// The sighting this menu asked will not be answered: it could not be
+    /// made, or the desktop stayed busy too long. Answers whether the menu was
+    /// asking.
+    pub fn unanswered(&mut self) -> bool {
+        if *self != Self::Asking {
+            return false;
+        }
+        *self = Self::Unasked;
         true
     }
 
@@ -550,6 +582,12 @@ impl<T> AskAgain<T> {
         }
         self.held.push((due_ns, what));
         Ok(())
+    }
+
+    /// How many it holds that `picked` picks.
+    #[must_use]
+    pub fn holding(&self, picked: impl Fn(&T) -> bool) -> usize {
+        self.held.iter().filter(|(_, what)| picked(what)).count()
     }
 
     /// When the soonest held is due.

@@ -181,10 +181,12 @@ static AARCH64_PLATFORM_ENTROPY: Aarch64PlatformEntropy = Aarch64PlatformEntropy
 struct CleanCoherence;
 
 impl tairix_kernel_iommu_api::TableCoherence for CleanCoherence {
-    fn write_back(&self, phys: u64, len: usize) {
-        // A table the kernel built lies in the direct map's RAM, so the
-        // refusal cannot arise for one.
-        let _ = tairix_arch_aarch64::paging::write_back(phys, len);
+    fn write_back(&self, phys: u64, len: usize) -> Result<(), tairix_kernel_iommu_api::IommuError> {
+        if tairix_arch_aarch64::paging::write_back(phys, len) {
+            Ok(())
+        } else {
+            Err(tairix_kernel_iommu_api::IommuError::Hardware)
+        }
     }
 }
 

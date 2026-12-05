@@ -5,7 +5,7 @@ use std::vec::Vec;
 
 use tairix_kernel_iommu_api::conformance::{self, Fixture, TranslationProbe};
 use tairix_kernel_iommu_api::hostmem::HostFrames;
-use tairix_kernel_iommu_api::{FAULT_BATCH, IO_PAGE_SIZE};
+use tairix_kernel_iommu_api::{Direction, FAULT_BATCH, IO_PAGE_SIZE};
 
 use super::*;
 use crate::model::{Behaviour, Device, ModelTransport, Reserved};
@@ -508,14 +508,29 @@ fn faults_are_classed_by_the_endpoints_domain() {
     assert_eq!(device.access(0x10, 0x5000_0000, false), None);
     let reasons: Vec<_> = drained(&unit)
         .iter()
-        .map(|fault| (fault.stream, fault.iova, fault.write, fault.reason))
+        .map(|fault| (fault.stream, fault.iova, fault.direction, fault.reason))
         .collect();
     assert_eq!(
         reasons,
         [
-            (0x18, 0x4000_0000, false, FaultReason::Blocked),
-            (0x10, 0x4000_0000, true, FaultReason::Denied),
-            (0x10, 0x5000_0000, false, FaultReason::Unmapped),
+            (
+                0x18,
+                0x4000_0000,
+                Some(Direction::Read),
+                FaultReason::Blocked
+            ),
+            (
+                0x10,
+                0x4000_0000,
+                Some(Direction::Write),
+                FaultReason::Denied
+            ),
+            (
+                0x10,
+                0x5000_0000,
+                Some(Direction::Read),
+                FaultReason::Unmapped
+            ),
         ]
     );
 }

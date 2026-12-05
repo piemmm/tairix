@@ -3,8 +3,9 @@
 //! worker reading no commands contained once its ring is spent, input past
 //! its credit held in order and run together, a press dropped past the bound
 //! dropping its release while a release always has a place, an overlong reply
-//! unanswered, what cannot be believed containing the worker, and a worker's
-//! own stop told by its exit status.
+//! unanswered, what cannot be believed containing the worker, a launch sent
+//! with its profile and whether it runs a `!Boot`, and a worker's own stop
+//! told by its exit status whichever side found it gone.
 
 use alloc::rc::Rc;
 use alloc::vec;
@@ -33,6 +34,8 @@ struct Script {
     written: Vec<u8>,
     /// Its side closed once `sent` is read.
     closed: bool,
+    /// It is gone: every read and write finds its pipe closed.
+    broken: bool,
     status: Option<i32>,
 }
 
@@ -44,6 +47,9 @@ struct Scripted {
 impl SessionTransport for Scripted {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, Errno> {
         let mut script = self.script.borrow_mut();
+        if script.broken {
+            return Err(Errno::BrokenPipe);
+        }
         let left = script.sent.len() - script.read_at;
         if left == 0 {
             return if script.closed {
@@ -60,7 +66,11 @@ impl SessionTransport for Scripted {
     }
 
     fn write(&mut self, buf: &[u8]) -> Result<usize, Errno> {
-        self.script.borrow_mut().written.extend_from_slice(buf);
+        let mut script = self.script.borrow_mut();
+        if script.broken {
+            return Err(Errno::BrokenPipe);
+        }
+        script.written.extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -88,6 +98,7 @@ fn begin() -> Begin<'static> {
         font: DesktopFont::SHIPPED,
         pressure: PressureBand::Normal,
         platform: Platform::Shared,
+        cache_key: tairix_hash::HashSeed::from_words(0x5441_4952, 0x6958_4252),
     }
 }
 
@@ -474,6 +485,57 @@ fn a_worker_that_stops_by_itself_is_told_by_its_status() {
         script.status = Some(tairix_abi::FAULT_EXIT_STATUS);
     }
     assert_eq!(drained(&mut host), Err(Why::Worker(WorkerEnd::Crashed)));
+}
+
+/// A worker that stopped by itself is told by its status however its end
+/// was seen first: a command it could no longer take, or its stream gone.
+#[test]
+fn a_worker_s_stop_is_told_by_its_status_whichever_side_finds_it_gone() {
+    for written_first in [true, false] {
+        let (mut host, script, _) = started();
+        {
+            let mut script = script.borrow_mut();
+            script.broken = true;
+            script.status = Some(Stopped::Refused.code());
+        }
+        if written_first {
+            host.on_writable();
+        }
+        assert_eq!(
+            drained(&mut host),
+            Err(Why::Stopped(Stopped::Refused)),
+            "written first: {written_first}"
+        );
+    }
+}
+
+/// A launch goes to the worker with the profile it was asked on and whether
+/// it runs an application's `!Boot`, which sizes its slot.
+#[test]
+fn a_launch_goes_with_its_profile_and_whether_it_runs_a_boot() {
+    let (mut host, script, _) = started();
+    let boot = b"Run HostFS::!Edit.$.!Boot";
+    let run = b"Run HostFS::!Edit.$.!Run";
+    let booting = host.launch(boot, None, true).expect("asked");
+    let running = host.launch(run, Some(Bits::Bit26), false).expect("asked");
+    let commands = written(&mut host, &script);
+    assert_eq!(
+        decoded(&commands)[1..],
+        [
+            Command::Launch {
+                serial: booting,
+                line: boot,
+                profile: None,
+                boots: true,
+            },
+            Command::Launch {
+                serial: running,
+                line: run,
+                profile: Some(Bits::Bit26),
+                boots: false,
+            },
+        ]
+    );
 }
 
 #[test]

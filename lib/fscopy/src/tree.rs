@@ -8,6 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::fmt;
+use core::ops::ControlFlow;
 
 use tairix_abi::driver::filesystem::VolumeStats;
 use tairix_abi::{
@@ -197,6 +198,19 @@ pub trait Dir: Node + Sized {
     ///
     /// The listing's refusal.
     fn entries(&self, most: usize) -> Result<Vec<Entry>, Errno>;
+
+    /// Each entry's name, up to the first `most`, handed to `visit` as the
+    /// listing is read until it breaks: a search over the listing that holds
+    /// none of it.
+    ///
+    /// # Errors
+    ///
+    /// The listing's refusal.
+    fn visit_names(
+        &self,
+        most: usize,
+        visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
+    ) -> Result<(), Errno>;
 
     /// The child directory `name`, never through a link (`NO_FOLLOW |
     /// DIRECTORY`).

@@ -801,11 +801,12 @@ impl<'a> NodeAuthority<'a> {
         }
     }
 
-    /// `handle` as a metadata change, or an attribute read through a
-    /// descriptor not open for reading, acts on it: as the caller, whatever
-    /// identity the descriptor carries, so a child handed a descriptor cannot
-    /// change the node with its opener's rights, but still a grant — barred
-    /// from the owner's exemption and bounded by its ceiling.
+    /// `handle` as a mode or owner change, an attribute read through a
+    /// descriptor not open for reading, or a change through a descriptor
+    /// that is no grant acts on it: as the caller, whatever identity the
+    /// descriptor carries, so a child handed a descriptor cannot change the
+    /// node with its opener's rights, but still a grant — barred from the
+    /// owner's exemption and bounded by its ceiling.
     fn as_caller(handle: &'a NodeHandle, caller: &'a CallerContext<'_>) -> Self {
         let grant = match &handle.authority {
             Authority::Holder => None,
@@ -875,21 +876,22 @@ impl<'a> NodeAuthority<'a> {
     }
 }
 
-/// Who a time change through the descriptor holding `handle` acts as: a
-/// grant's frozen identity where the grant writes, refused where it does not
-/// unless the change sets nothing, and anything else the caller, as every
-/// other metadata change through a descriptor is.
-fn times_authority<'a>(
+/// Who a change through the descriptor holding `handle` to what a writer of
+/// the node may say of it, its times and its attributes, acts as: a grant's
+/// frozen identity where the grant writes, refused where it does not unless
+/// it `changes` nothing, and anything else the caller, as a mode or owner
+/// change through a descriptor is.
+fn writer_authority<'a>(
     handle: &'a NodeHandle,
     caller: &'a CallerContext<'_>,
-    change: &TimesChange,
+    changes: bool,
 ) -> Result<NodeAuthority<'a>, Errno> {
     let grant = match &handle.authority {
         Authority::Frozen(frozen) => frozen.grant.as_ref(),
         Authority::Holder => None,
     };
     match grant {
-        Some(grant) if grant.writes() || change.is_empty() => Ok(NodeAuthority::acting_on(
+        Some(grant) if grant.writes() || !changes => Ok(NodeAuthority::acting_on(
             handle,
             caller.caps.owner().0,
             caller.caps.effective(),
@@ -3048,16 +3050,20 @@ where
 
     /// The addressing constraint and custody a DMA carve of `len` bytes under
     /// the caller's grant `handle` is made with, and whether it hands the
-    /// caller's function over.
+    /// caller's function over. A context's handle carves into that context,
+    /// under the grant it was made from.
     ///
     /// `NotFound` for a handle that names no grant of the caller's (a forged
-    /// or another driver's resolves to nothing), `OutOfRange` for a grant
-    /// naming no DMA constraint or a length past its declared extent,
-    /// `LengthOutOfRange` for a zero length, and `PermissionDenied` for a
-    /// caller that is no driver loaded for a node: the device may outlive the
-    /// carver, so the carve needs the custody of the node it drives. A
-    /// translated node's carves map into its domain, which is also their
-    /// custody; `NotSupported` for one granted a translating bus viewport.
+    /// or another driver's resolves to nothing), or a context whose grant it
+    /// no longer holds, `OutOfRange` for a grant naming no DMA constraint or a
+    /// length past its declared extent, `LengthOutOfRange` for a zero length,
+    /// and `PermissionDenied` for a caller that is no driver loaded for a
+    /// node: the device may outlive the carver, so the carve needs the custody
+    /// of the node it drives. A translated node's carves map into its domain,
+    /// which is also their custody; `NotSupported` for one granted a
+    /// translating bus viewport, or a context of an untranslated node, and
+    /// `OutOfRange` past the address-space limit where the carve may make the
+    /// first domain of a unit inside the device.
     fn dma_carve_terms(
         &self,
         caller: &CallerContext<'_>,
@@ -3067,19 +3073,7 @@ where
     ) -> Result<CarveTerms, Errno> {
         let (resource, context, driver) = {
             let aspaces = self.aspaces.read();
-            let named = aspaces
-                .grant(caller.process(), handle)
-                .ok_or(Errno::NotFound)?;
-            // A context's carve is bounded by the grant it was made from.
-            let (resource, context) = match named.dma_context() {
-                Ok((context, made_from, _)) => (
-                    aspaces
-                        .grant(caller.process(), made_from)
-                        .ok_or(Errno::NotFound)?,
-                    context,
-                ),
-                Err(_) => (named, 0),
-            };
+            let (resource, context) = carving_grant(&aspaces, caller.process(), handle)?;
             (resource, context, aspaces.loaded_driver(caller.process()))
         };
         let constraint = dma_constraint(&resource)?;
@@ -3106,14 +3100,17 @@ where
             // A bus viewport rebasing an IOVA names no address the domain
             // knows.
             Some(_) if constraint.translated => return Err(Errno::NotSupported),
-            Some((translation, output_limit)) => DmaCustodian::translated(
-                driver.node,
-                driver.generation,
-                context,
-                translation,
-                output_limit,
-                constraint.coherence,
-            ),
+            Some((translation, output_limit)) => {
+                self.charge_first_domain(caller.process(), &driver, translation)?;
+                DmaCustodian::translated(
+                    driver.node,
+                    driver.generation,
+                    context,
+                    translation,
+                    output_limit,
+                    constraint.coherence,
+                )
+            }
             None => DmaCustodian::untranslated(
                 driver.node,
                 driver.generation,
@@ -3153,8 +3150,6 @@ where
         drop(aspaces);
     }
 
-    /// The translation `driver`'s node is carved through, if it is, with its
-    /// unit's output limit.
     /// The context the caller's handle `context` names: its id, the caller's
     /// load, and the translation holding its domain.
     fn dma_context_of(
@@ -3182,6 +3177,8 @@ where
         Ok((id, driver, translation))
     }
 
+    /// The translation `driver`'s node is carved through, if it is, with its
+    /// unit's output limit.
     fn translation_of(
         &self,
         driver: &LoadedDriver,
@@ -3192,6 +3189,27 @@ where
                 .map(|translation| (translation, output_limit)),
             _ => None,
         }
+    }
+
+    /// Charge `process`, the driver `driver` records, for its owner's first
+    /// DMA domain before a call of its can make it, where a unit inside its
+    /// device holds that domain's tables: once a load, as each context is
+    /// charged, credited back with its node or its exit.
+    fn charge_first_domain(
+        &self,
+        process: ProcessId,
+        driver: &LoadedDriver,
+        translation: &crate::iommu::Translation,
+    ) -> Result<(), Errno> {
+        let inside = matches!(
+            driver.dma,
+            crate::iommu::DmaPath::Translated { inside: true, .. }
+        );
+        if !inside || driver.first_domain.is_some() {
+            return Ok(());
+        }
+        let bytes = translation.first_context_bytes(driver.node)?;
+        self.aspaces.write().charge_first_domain(process, bytes)
     }
 
     /// Undo what `caller` just mapped under a grant revoked while it was
@@ -6659,7 +6677,8 @@ where
             AttrCall::Read if entry.flags.is_read() => {
                 NodeAuthority::of(&entry, caller).ok_or(Errno::OutOfRange)?
             }
-            AttrCall::Read | AttrCall::Change => NodeAuthority::as_caller(handle, caller),
+            AttrCall::Read => NodeAuthority::as_caller(handle, caller),
+            AttrCall::Change => writer_authority(handle, caller, true)?,
         };
         authority.admit()?;
         op(authority.handle, &authority.acting())
@@ -10413,17 +10432,11 @@ where
     }
 
     fn dma_free(&self, caller: &CallerContext<'_>, handle: u64, cpu_va: u64) -> SyscallResult {
-        // step 2 (capability) was enforced by the dispatcher: the `dma_free`
-        // spec carries `CAP_MEM_DMA`, symmetric with `dma_alloc`. Step 3
-        // (validate every input): resolve `handle` to a granted resource **for
-        // the calling task** (`caller.task_id` is kernel-trusted), so a forged
-        // or another driver's handle resolves to nothing and is refused, and
-        // the grant must name a DMA constraint — exactly as `dma_alloc`. A
-        // task may free only against a DMA constraint it still holds.
-        let Some(resource) = self.aspaces.read().grant(caller.process(), handle) else {
-            return Err(Errno::NotFound);
-        };
-        let _constraint = dma_constraint(&resource)?;
+        // The dispatcher enforced `CAP_MEM_DMA`. The handle resolves among the
+        // caller's own grants alone, a context's to the one it was made from,
+        // which must still name a DMA constraint, as `dma_alloc`'s does.
+        let (resource, _) = carving_grant(&self.aspaces.read(), caller.process(), handle)?;
+        dma_constraint(&resource)?;
         // Mechanism: the installed producer releases the buffer based at
         // `cpu_va` from the caller's own live space, zeroing every backing
         // byte (zero-on-free) before its frames return to the allocator. Only
@@ -10463,6 +10476,7 @@ where
         };
         dma_constraint(&resource)?;
         let (translation, _) = self.translation_of(&driver).ok_or(Errno::NotSupported)?;
+        self.charge_first_domain(process, &driver, translation)?;
         let bytes = translation.context_bytes(driver.node, reach)?;
         self.aspaces
             .write()
@@ -10493,7 +10507,8 @@ where
 
     fn dma_context_select(&self, caller: &CallerContext<'_>, context: u64) -> SyscallResult {
         let (id, driver, translation) = self.dma_context_of(caller, context)?;
-        translation.make_current(driver.node, driver.generation, id, &IssuingClock(self.arch))?;
+        self.charge_first_domain(caller.process(), &driver, translation)?;
+        translation.make_current(driver.node, driver.generation, id)?;
         Ok(0)
     }
 
@@ -10519,8 +10534,9 @@ where
         // No thread of the caller reaches the device's registers while its
         // bridges are stopped, nor starts work while its unit is off.
         self.mmio_map_facility.begin_reset()?;
-        let reset =
-            translation.reset_master(driver.node, driver.generation, &IssuingClock(self.arch));
+        let reset = self
+            .charge_first_domain(caller.process(), &driver, translation)
+            .and_then(|()| translation.reset_master(driver.node, driver.generation));
         self.mmio_map_facility.end_reset(reset.is_ok());
         reset.map(|()| 0)
     }
@@ -14489,7 +14505,10 @@ where
         // an `APPEND` delegation would silently move every write to a
         // position the recipient never named.
         let access = handle.flags.access();
-        if access.is_empty() {
+        // A file opened to neither read nor write conveys nothing. A directory
+        // handed on as a subtree reaches as far as the identity and ceiling
+        // frozen into it, whatever it was opened to do.
+        if handing == crate::aspace::Handing::File && access.is_empty() {
             return Err(Errno::OutOfRange);
         }
         // Judged from the node the descriptor pinned, so the check reads no
@@ -15587,13 +15606,12 @@ where
         let kept = if flags.contains(AtFlags::EMPTY_PATH) {
             let target = self.empty_path_of(caller, dirfd)?;
             let outcome = match &target {
-                EmptyPath::Node(handle) => {
-                    times_authority(handle, caller, &change).and_then(|authority| {
+                EmptyPath::Node(handle) => writer_authority(handle, caller, !change.is_empty())
+                    .and_then(|authority| {
                         authority.admit()?;
                         self.filesystem
                             .set_times_node(handle, &authority.acting(), change)
-                    })
-                }
+                    }),
                 EmptyPath::Start(start) => {
                     let caps = caller.caps.effective();
                     if caps.contains(CapabilityId::FS_ACCESS) {
@@ -17351,12 +17369,11 @@ fn retire_loading_child(
     );
 }
 
-/// The driver loaded for `node` is refused DMA: the node is behind `unit`,
-/// which translates nothing, or its record could not be read.
 /// Whether a driver may be admitted for `node`, whose DMA takes `dma`: not
-/// for a device whose own unit the kernel could not take over, which would
-/// master memory nothing confines. A device behind another's stranded unit is
-/// admitted, mastering nothing.
+/// for a device whose own unit the kernel could not take over, or whose node
+/// names no stream of the unit inside it, which would master memory nothing
+/// confines. A device behind another's stranded unit is admitted, mastering
+/// nothing.
 fn confined(node: u32, dma: crate::iommu::DmaPath) -> Result<(), AdmitError> {
     match dma {
         crate::iommu::DmaPath::Stranded { unit: Some(unit) } if unit == node => {
@@ -17366,16 +17383,31 @@ fn confined(node: u32, dma: crate::iommu::DmaPath) -> Result<(), AdmitError> {
     }
 }
 
-/// The issuing CPU's monotonic clock, for the fault budget of a unit drained
-/// at its owner's requests.
-struct IssuingClock<'a, A>(&'a A);
-
-impl<A: KernelArch> tairix_kernel_iommu_api::Clock for IssuingClock<'_, A> {
-    fn now_ns(&self) -> u64 {
-        self.0.monotonic_ns(SchedulerArch::current_cpu(self.0))
+/// The grant `process`'s handle `handle` carves under, and the context its
+/// carve maps into: a context's handle carves into that context under the
+/// grant it was made from, a `Dma` grant into the owner's first.
+///
+/// # Errors
+///
+/// [`Errno::NotFound`] for a handle `process` does not hold, or a context
+/// whose grant it no longer holds.
+fn carving_grant(
+    aspaces: &AddressSpaceRegistry,
+    process: ProcessId,
+    handle: u64,
+) -> Result<(HwResource, u32), Errno> {
+    let named = aspaces.grant(process, handle).ok_or(Errno::NotFound)?;
+    match named.dma_context() {
+        Ok((context, made_from, _)) => Ok((
+            aspaces.grant(process, made_from).ok_or(Errno::NotFound)?,
+            context,
+        )),
+        Err(_) => Ok((named, 0)),
     }
 }
 
+/// The driver loaded for `node` is refused DMA: the node is behind `unit`,
+/// which translates nothing, or its record could not be read.
 fn audit_stranded(audit: &(dyn Sink + Sync), node: u32, unit: Option<u32>) {
     crate::audit::emit(
         audit,
@@ -44482,9 +44514,9 @@ mod tests {
         assert_eq!(source.published.read()[0].1, node);
     }
 
-    /// A child's resources must come from the emitter's own node or from no
-    /// device: a grant delegated from another device's authority cannot back
-    /// one, since that device's removal would never reach the child's driver.
+    /// A device whose own unit translates nothing would master memory nothing
+    /// confines, so it is refused a driver; one behind another's stranded
+    /// unit masters nothing and is admitted.
     #[test]
     fn a_device_whose_own_unit_is_stranded_is_refused_a_driver() {
         use crate::iommu::DmaPath;
@@ -44505,6 +44537,9 @@ mod tests {
         }
     }
 
+    /// A child's resources must come from the emitter's own node or from no
+    /// device: a grant delegated from another device's authority cannot back
+    /// one, since that device's removal would never reach the child's driver.
     #[test]
     fn hw_emit_node_refuses_a_child_backed_by_another_devices_authority() {
         install_trace_filter();
@@ -47906,8 +47941,9 @@ mod tests {
         output_limit: u64::MAX,
         inside: true,
     };
-    /// What the reference unit inside its master charges a context of 16 MiB.
+    /// The reach the tests' contexts are made with.
     const CONTEXT_REACH: u64 = 16 << 20;
+    /// What the reference unit inside its master charges a context of 16 MiB.
     const CONTEXT_BYTES: u64 = 16 * 1024 + PAGE_SIZE as u64;
 
     /// The handlers over a reference unit inside its master translating node
@@ -47998,6 +48034,15 @@ mod tests {
         crate::forever(Box::new(make_caps_record(2, &[], sink)))
     }
 
+    /// What the first domain of node `0x44`'s driver is charged, on the unit
+    /// inside its master `h` translates through.
+    fn first_domain_bytes(h: &KernelSyscallHandlers<'_, TestArch>) -> u64 {
+        h.dma_translation
+            .expect("a translation")
+            .first_context_bytes(0x44)
+            .expect("a unit inside its master")
+    }
+
     #[test]
     fn a_context_is_made_from_the_dma_grant_and_charged_until_it_ends() {
         let sink = make_sink();
@@ -48009,9 +48054,11 @@ mod tests {
         let context = h
             .dma_context_create(&ctx, dma, CONTEXT_REACH)
             .expect("a context");
+        let first = first_domain_bytes(&h);
         assert_eq!(
             aspaces.read().mapped_aspace_bytes(ProcessId(2)),
-            CONTEXT_BYTES
+            first + CONTEXT_BYTES,
+            "the first domain charged with it"
         );
         let (id, made_from, charged) = aspaces
             .read()
@@ -48045,7 +48092,7 @@ mod tests {
         assert_eq!(h.dma_context_end(&ctx, context), Ok(0));
         assert_eq!(
             aspaces.read().mapped_aspace_bytes(ProcessId(2)),
-            0,
+            first,
             "credited back"
         );
         assert_eq!(
@@ -48063,7 +48110,9 @@ mod tests {
             task_id: SecTaskId(2),
             caps: task_two(sink),
         };
-        let bound = ResourceLimit::new(CONTEXT_BYTES - 1, CONTEXT_BYTES - 1).expect("well-formed");
+        let first = first_domain_bytes(&h);
+        let room = first + CONTEXT_BYTES - 1;
+        let bound = ResourceLimit::new(room, room).expect("well-formed");
         aspaces
             .write()
             .set_limit(ProcessId(2), LimitKind::AddressSpaceBytes, bound)
@@ -48074,7 +48123,161 @@ mod tests {
             Err(Errno::OutOfRange)
         );
         assert_eq!(model.domains(), domains, "no domain was made");
+        assert_eq!(
+            aspaces.read().mapped_aspace_bytes(ProcessId(2)),
+            first,
+            "the first domain's charge alone"
+        );
+    }
+
+    /// A driver whose device's unit is inside it is charged its first
+    /// domain's tables as each context's are, once a load, at its first call
+    /// that may make them: one whose limit cannot hold them is refused, and
+    /// no domain is made.
+    #[test]
+    fn a_first_domain_is_charged_once_against_the_address_space_limit() {
+        let sink = make_sink();
+        let (h, aspaces, dma, model) = context_rig(sink, reset_gate(Ok(())), None, (0x44, INSIDE));
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: task_two(sink),
+        };
+        let first = first_domain_bytes(&h);
+        let short = ResourceLimit::new(first - 1, first - 1).expect("well-formed");
+        aspaces
+            .write()
+            .set_limit(ProcessId(2), LimitKind::AddressSpaceBytes, short)
+            .unwrap();
+        let domains = model.domains();
+        assert_eq!(h.dma_context_select(&ctx, dma), Err(Errno::OutOfRange));
+        assert_eq!(h.device_reset(&ctx), Err(Errno::OutOfRange));
+        assert_eq!(model.domains(), domains, "no first domain was made");
+        assert_eq!(model.master_cycles().0, 0, "nor the device reset");
         assert_eq!(aspaces.read().mapped_aspace_bytes(ProcessId(2)), 0);
+        aspaces
+            .write()
+            .set_limit(
+                ProcessId(2),
+                LimitKind::AddressSpaceBytes,
+                ResourceLimit::UNLIMITED,
+            )
+            .unwrap();
+        assert_eq!(h.dma_context_select(&ctx, dma), Ok(0));
+        assert_eq!(h.device_reset(&ctx), Ok(0));
+        assert_eq!(
+            aspaces.read().mapped_aspace_bytes(ProcessId(2)),
+            first,
+            "charged once"
+        );
+    }
+
+    /// A carve through a context's handle maps into that context, under the
+    /// grant it was made from, and the handle frees it as the grant does.
+    #[test]
+    fn a_carve_through_a_context_maps_into_it_and_frees_by_its_handle() {
+        let sink = make_sink();
+        let (h, aspaces, dma, _) = context_rig(sink, reset_gate(Ok(())), None, (0x44, INSIDE));
+        let probe: &'static CustodianProbe =
+            crate::forever(Box::new(CustodianProbe(tairix_sync::SpinLock::new(None))));
+        let h = h.with_dma_alloc_facility(probe);
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: task_two(sink),
+        };
+        let context = h
+            .dma_context_create(&ctx, dma, CONTEXT_REACH)
+            .expect("a context");
+        let (id, _, _) = aspaces
+            .read()
+            .grant(ProcessId(2), context)
+            .expect("its grant")
+            .dma_context()
+            .expect("a context grant");
+        assert_eq!(
+            h.dma_alloc(
+                &ctx,
+                context,
+                0x1000,
+                tairix_abi::driver::DmaReach::FULL,
+                0x1234
+            ),
+            Err(Errno::BadAddress),
+            "the carve ran; only the copy-out found no space"
+        );
+        let custodian = probe.0.lock().take().expect("the carve ran");
+        assert_eq!(custodian.context, id);
+        assert_eq!(h.dma_free(&ctx, context, 0xD000_0000), Ok(0));
+    }
+
+    /// A context's handle carves and frees only while the grant it was made
+    /// from is held, and carves only on a translated node.
+    #[test]
+    fn a_context_handle_needs_its_grant_and_a_translation() {
+        let sink = make_sink();
+        let (h, aspaces, dma, _) = context_rig(sink, reset_gate(Ok(())), None, (0x44, INSIDE));
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: task_two(sink),
+        };
+        let orphan = aspaces
+            .write()
+            .mint_grant(
+                ProcessId(2),
+                tairix_abi::hwtree::HwResource::dma_context_grant(1, dma + 99, 0),
+            )
+            .unwrap();
+        assert_eq!(
+            h.dma_alloc(
+                &ctx,
+                orphan,
+                0x1000,
+                tairix_abi::driver::DmaReach::FULL,
+                0x1234
+            ),
+            Err(Errno::NotFound)
+        );
+        assert_eq!(h.dma_free(&ctx, orphan, 0xD000_0000), Err(Errno::NotFound));
+
+        let sink = make_sink();
+        let (arch, table, ipc, aspaces, rng, irq) = mmio_scaffold();
+        let sched = make_sched(arch.clone());
+        let ctl = UnsupportedController;
+        let h = KernelSyscallHandlers::new(
+            &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
+        );
+        let dma = aspaces
+            .write()
+            .mint_grant(
+                ProcessId(2),
+                tairix_abi::hwtree::HwResource::dma(0, 0, tairix_abi::DmaCoherence::Snooped),
+            )
+            .unwrap();
+        let context = aspaces
+            .write()
+            .mint_grant(
+                ProcessId(2),
+                tairix_abi::hwtree::HwResource::dma_context_grant(1, dma, 0),
+            )
+            .unwrap();
+        aspaces
+            .write()
+            .admit_driver(ProcessId(2), 0x44, crate::iommu::DmaPath::Untranslated)
+            .expect("the node has no live driver");
+        let caps = make_caps_record(2, &[], sink);
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: &caps,
+        };
+        assert_eq!(
+            h.dma_alloc(
+                &ctx,
+                context,
+                0x1000,
+                tairix_abi::driver::DmaReach::FULL,
+                0x1234
+            ),
+            Err(Errno::NotSupported)
+        );
     }
 
     #[test]
@@ -52473,6 +52676,55 @@ mod tests {
         assert_eq!(calls.len(), 3, "{calls:?}");
     }
 
+    /// A directory opened to neither read nor write, as `tairix_rt::Dir` opens
+    /// one, is handed on as a capability all the same: its reach is the
+    /// identity and ceiling frozen into it, and its recipient lists and opens
+    /// beneath it.
+    #[test]
+    fn a_directory_opened_to_no_access_is_handed_on_as_a_capability() {
+        let rig = GrantRig::new(b"/f");
+        let gctx = rig.grantor();
+        let fs: &'static RecordingFs = crate::forever(Box::new(RecordingFs::new()));
+        let h = rig.handlers(fs);
+        let recipient_caps = rig.holder(
+            &GRANT_RECIPIENT,
+            MapFlags::READ | MapFlags::WRITE | MapFlags::USER,
+            b"notes",
+        );
+        let rctx = CallerContext {
+            task_id: SecTaskId(3),
+            caps: &recipient_caps,
+        };
+        let held = u32::try_from(
+            h.fs_open(&gctx, FD_CWD, 0x1000, "/f".len(), OpenFlags::DIRECTORY, 0)
+                .expect("open directory"),
+        )
+        .unwrap();
+        let grant = |flags: u64| {
+            h.fd_grant(
+                &gctx,
+                held,
+                0,
+                grant_addr(GRANT_RECIPIENT_AT),
+                PROC_ID_LEN,
+                flags,
+            )
+        };
+        assert_eq!(grant(0), Err(Errno::OutOfRange), "no file to hand on");
+        let handle = grant(tairix_abi::GRANT_SUBTREE).expect("a directory capability");
+        let rfd = u32::try_from(h.fd_redeem(&rctx, handle).expect("redeem installs")).unwrap();
+        let theirs = rig
+            .aspaces
+            .read()
+            .open_file_entry(ProcessId(3), rfd)
+            .expect("descriptor recorded");
+        assert_eq!(theirs.flags, OpenFlags::DIRECTORY);
+        assert!(h
+            .fs_open(&rctx, rfd, 0x1000, "notes".len(), OpenFlags::READ, 0)
+            .is_ok());
+        assert_eq!(h.fs_readdir(&rctx, rfd, 0x1000, 0x40, 0), Ok(0));
+    }
+
     /// A grant asked to carry only a regular file refuses a pipe end, and a
     /// flag no grant defines, judging the descriptor alone.
     ///
@@ -53721,10 +53973,11 @@ mod tests {
 
     /// A delegation's holder reads its node's attributes — a document's
     /// filetype among them — as it reads the bytes, under the grantor's
-    /// identity, but changes none: a change acts as the holder, which holds
-    /// no capability. A descriptor not open for reading reads none either.
+    /// identity, and a writing grant changes them under that identity as it
+    /// writes the bytes; a grant that does not write changes none, and a
+    /// descriptor not open for reading reads none.
     #[test]
-    fn delegated_descriptor_reads_attributes_under_the_grantor_and_changes_none() {
+    fn delegated_descriptor_reads_attributes_and_a_writing_grant_changes_them_as_the_grantor() {
         const KEY_AT: usize = 0x50;
         const OUT: u64 = 0x1100;
         let key = b"user.demo";
@@ -53784,11 +54037,18 @@ mod tests {
         assert_eq!(
             h.fs_attr_set(&rctx, read, key_at, key.len(), key_at, 2),
             Err(Errno::PermissionDenied),
-            "a change acts as the holder"
+            "a grant that does not write changes nothing"
         );
         assert_eq!(
             h.fs_attr_remove(&rctx, read, key_at, key.len()),
             Err(Errno::PermissionDenied)
+        );
+        assert!(
+            !fs.calls()
+                .iter()
+                .any(|c| c.starts_with("attr_set") || c.starts_with("attr_remove")),
+            "no change reached the service: {:?}",
+            fs.calls()
         );
 
         let write_only = delegate(OpenFlags::WRITE, 64);
@@ -53797,11 +54057,23 @@ mod tests {
             Err(Errno::PermissionDenied),
             "a descriptor not open for reading reads as its holder"
         );
-        assert!(
-            !fs.calls()
+        assert_eq!(
+            h.fs_attr_set(&rctx, write_only, key_at, key.len(), key_at, 2),
+            Ok(0),
+            "a capability-less holder of a writing grant keeps what the file is"
+        );
+        assert_eq!(
+            h.fs_attr_remove(&rctx, write_only, key_at, key.len()),
+            Ok(0)
+        );
+        let changed = |op: &str| {
+            fs.calls()
                 .iter()
-                .any(|c| c.starts_with("attr_set") || c.starts_with("attr_remove")),
-            "no change reached the service: {:?}",
+                .any(|c| c.starts_with(&alloc::format!("{op} uid=1000 path=/blob key=user.demo")))
+        };
+        assert!(
+            changed("attr_set") && changed("attr_remove"),
+            "each change ran under the grantor's identity: {:?}",
             fs.calls()
         );
     }

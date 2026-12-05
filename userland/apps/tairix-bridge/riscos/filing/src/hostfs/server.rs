@@ -43,9 +43,10 @@ use super::protocol::{
 };
 use transfer::Transfer;
 
-/// The most entries of one directory the server reads: a containment bound on
-/// what one listing costs, no RISC OS directory holding more.
-pub const ENTRIES_BOUND: usize = 1 << 16;
+/// The most entries of one directory the server reads, the bound a name is
+/// looked up within ([`acorn::LISTING_MOST`]): a containment bound on what one
+/// listing costs, no RISC OS directory holding more.
+pub const ENTRIES_BOUND: usize = acorn::LISTING_MOST;
 
 /// The most files the session may hold open at once, FileSwitch's own bound.
 const FILES: usize = crate::fileswitch::open::HANDLES as usize;
@@ -930,24 +931,22 @@ fn suffix_of(name: &str) -> &str {
 }
 
 /// The host name the RISC OS leaf `leaf` answers to in `dir`, as HostFS
-/// finds every name: an exact match, else the one name that matches ignoring
-/// case, its `,xxx` suffix aside; none where nothing does.
+/// finds every name ([`acorn::host_name_in`]): an exact match, else the one
+/// name that matches ignoring case, its `,xxx` suffix aside; none where
+/// nothing does.
 ///
 /// # Errors
 ///
-/// [`Refusal::Ambiguous`] where two names match alike, else the host's
-/// refusal of the lookup or of the listing.
+/// [`Refusal::BadName`] for a leaf that crosses into no TAIRiX name,
+/// [`Refusal::Ambiguous`] where two names match alike, [`Refusal::Failed`]
+/// where there is no memory to hold the name or the directory lists more than
+/// [`ENTRIES_BOUND`], else the host's refusal of the lookup or of the listing.
 pub fn find<D: Dir>(dir: &D, leaf: &[u8]) -> Result<Option<String>, Refusal> {
-    let name = crossed(leaf)?;
-    match dir.open_node(&name) {
-        Ok(_) => return Ok(Some(name)),
-        Err(Errno::NotFound) => {}
-        Err(errno) => return Err(refusal(errno)),
-    }
-    let mut entries = dir.entries(ENTRIES_BOUND).map_err(refusal)?;
-    let found = acorn::host_name_index(entries.iter().map(|entry| entry.name.as_str()), leaf)
-        .map_err(|_| Refusal::Ambiguous)?;
-    Ok(found.map(|at| entries.swap_remove(at).name))
+    acorn::host_name_in(dir, leaf).map_err(|unresolved| match unresolved {
+        acorn::Unresolved::BadName(_) => Refusal::BadName,
+        acorn::Unresolved::Ambiguous => Refusal::Ambiguous,
+        acorn::Unresolved::Refused(errno) => refusal(errno),
+    })
 }
 
 /// Every entry of `dir` RISC OS can name, as a listing gives them: in the

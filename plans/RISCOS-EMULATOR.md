@@ -105,7 +105,7 @@ an application's own documents folder, the reference harness);
 | RO27.4 | The worker: contexts scheduled in turns of emulated instructions, the deadline wait, pacing to the host's clock | done |
 | RO27.5 | Containment: a frame that fails validation, a crash or a memory overrun ends the session, reported with the contexts that were running | done |
 | RO28.1 | The bundle: the `app` crate, which the bundle walk finds below up to four grouping folders; `Run` as the front end and as the session worker; `AppInfo` with the capabilities this item uses; the icon, Help in every required locale, the `RISCOS` event range | done |
-| RO28.2 | A session's start carried to its worker whole — the guest's RAM, the next slot, the real time, the zone, the keyboard, the desktop font, the pressure band — with the memory policy dividing one ceiling between the guest and the worker; the zone store delegated to any application and the desktop's own zone published | done |
+| RO28.2 | A session's start carried to its worker whole — the guest's RAM, the next slot, the real time, the zone, the keyboard, the desktop font, the pressure band, the caches' key the front end draws — with the memory policy dividing one ceiling between the guest and the worker; the zone store delegated to any application and the desktop's own zone published | done |
 | RO28.3 | The relays: HostFS's roots served on a worker of each session's own, the documents folder asked for on the session window, `Transfer`'s deliveries and the read cache's seed; glyph requests carried to the font service on a worker of their own; the boot sequence run as the session's first context | done |
 | RO28.4 | Single-tasking screens: a window for each context's screen, its picture scaled by the desktop at the mode's pixel aspect, sharp or smooth; the text cursor and the pointer drawn over it; Full Screen; pause and Reset | done |
 | RO28.5 | Input: the raw keyboard by RISC OS low-level key number, the buttons in either order, the pointer seamless until the guest sets it and locked after, input held within its credit | done |
@@ -146,7 +146,7 @@ an application's own documents folder, the reference harness);
 | RO52 | The guest-translation runtime hoisted from PCEmulator into `lib/*`, with PCEmulator moved onto it | planned |
 | RO53 | The ARM translator: A32 and T32 blocks lowered to `lib/codegen`, a code cache keyed by physical page, the compiler sandbox, differential fuzzing | planned |
 | RO54 | Native floating point: binary32 and binary64 in `lib/codegen`'s IR and backends, with FPA, VFP and NEON lowered through them | planned |
-| RO55 | QEMU verticals on every native target | planned |
+| RO55 | QEMU verticals on every native target | in progress |
 | RO56 | Software acceptance over a recorded corpus | blocked: needs a corpus of real software a developer holds outside the tree |
 | RO57 | Machine mode held to real hardware: RO14's harness run on an Archimedes and a RiscPC, their observations pinning what the data sheets leave open | blocked: needs an Archimedes and a RiscPC a developer holds |
 | RO58 | wasm32 | blocked: the wasm32 port runs no userland (`plans/ARCHSUPPORT.md`), and its host cannot instantiate a generated module |
@@ -1746,13 +1746,17 @@ the host. The boundary is about fidelity, not safety.
   - **The offer.** Outside machine mode the chips' absence stops a privileged
     access to their addresses where the layout maps nothing: a translation
     fault anywhere but a stack's guard page, a mapped page's own answer and a
-    guard page's overrun standing as they are. A 26-bit program
+    guard page's overrun standing as they are. A 32-bit session has no
+    absence: no 26-bit code runs in RISC OS 5's layout, so its programs abort
+    as on RISC OS 5's machines. A 26-bit program
     handed over is then offered a run in machine mode: the front end keeps a
     second descriptor on each handed program or application folder (`fd_dup`),
-    a document's with its claimant's, until its task ends, and accepting the
-    offer for an application the registry keeps remembers machine mode as its
-    choice (RO32). A document runs there by its claimant's `!Run`, since
-    machine mode boots nothing.
+    a document's with its claimant's, until its task ends. Accepting the
+    offer remembers machine mode as the choice of the application whose code
+    ran — a document's claimant for a document — where the registry keeps it
+    (RO32), so that application and the documents it claims run there from
+    then on; the offer's question says so, naming it. A document runs there
+    by its claimant's `!Run`, since machine mode boots nothing.
   - **Documented differences:** a single change inside a frame shows from the
     next frame, where hardware would split the frame it lands in; a frame no
     part of RISC OS holds shows as zeros; `OS_ReadMemMapInfo` answers 4 KiB
@@ -2014,7 +2018,14 @@ management stays the window manager's; identity stays manifest-attested.
       OS's Filer "sees" it: the file manager tells the desktop by the folder's
       location (`RiscOsApplicationSeen`), the pinboard by its own listing;
     - on removable media, an image, an archive or a share, only when the user
-      launches it.
+      launches it from a file surface or the desktop runs it: a hand-over from
+      any other client runs it unregistered, so no client can make an
+      application claim documents it never sees.
+
+    The record is read once, at the session's start. A launch asked before it
+    is read is answered busy rather than run without what the user chose, and
+    a choice made before it is read is made over what the record holds, never
+    over an empty one.
   - **Using the registry.** Open With lists the applications the registry
     knows to claim a document's filetype below every signed claim, each with
     its sprite (`QueryRiscOsApplications`, answered to the file surface
@@ -2026,9 +2037,10 @@ management stays the window manager's; identity stays manifest-attested.
   - **The user's choices**, made in advance from the context menu of an
     application's folder — *Machine Mode*, and *Processor* ▸ *As the Program
     Declares*, *26-bit* or *32-bit* — or by accepting the offer to run in
-    machine mode (RO31), which remembers it (`RememberRiscOsChoices`, the
-    file surface's and the handler's alone, each change naming only the
-    choices it makes). They travel with each launch.
+    machine mode (RO31), which remembers it for the application whose code
+    ran, a document's claimant for a document, and says so
+    (`RememberRiscOsChoices`, the file surface's and the handler's alone, each
+    change naming only the choices it makes). They travel with each launch.
   - **Launches.** The desktop opens what a launch boots off its loop and
     queues it with what it runs as one group of open targets, each folder
     marked a resource, the document's claimant, or the application run
@@ -2047,6 +2059,10 @@ management stays the window manager's; identity stays manifest-attested.
       full. Each `!Boot` runs once per session, counted once its line has
       run, on the least slot, waited for before the next line, then the
       application's `!Run` or the document.
+    - Once every group it read is taken and every grant it let go released,
+      the emulator tells the desktop (`WindowClient::open_targets_taken`),
+      which hands the application's next group over only then, so none of
+      its grants can be a delegation of the last still pending.
     - An application the user chose machine mode for runs in machine mode,
       and so does a document it claims, by the claimant's `!Run`; one chosen
       32-bit in an isolated session gets RISC OS 5's own layout (§3); a
@@ -2196,8 +2212,10 @@ management stays the window manager's; identity stays manifest-attested.
   (`session/src/front.rs`) believes an event only where the worker could
   have sent it, its refusal the reason the session is condemned with
   (`SandboxSession::condemn`); a session that ends is reported by `Why` (the
-  sandbox's `WorkerEnd`, or what could not be believed) with the command lines
-  of the contexts running. The front end tells the user (RO28). Nothing is
+  worker's own stop wherever its exit status names one, however its end was
+  first seen, else the sandbox's `WorkerEnd`, or what could not be believed)
+  with the command lines of the contexts running. The front end tells the
+  user (RO28). Nothing is
   silently restarted, because a fresh worker would not be the world the user
   had.
 
@@ -2250,9 +2268,12 @@ it (`front::Front`, §15.1).
 - **Starting a session (RO28.2).** The first command is `Begin`, once: the
   guest's RAM, the decoded pages each processor keeps, the next slot every
   launch is given, the real time, the zone, the keyboard, the desktop font,
-  the pressure band, and the platform — the shared layout, RISC OS 5's own
-  for a 32-bit choice (§3), or machine mode's machine. A later band and a
-  later desktop font follow as commands of their own.
+  the pressure band, the platform — the shared layout, RISC OS 5's own for a
+  32-bit choice (§3), or machine mode's machine — and the key the session's
+  caches hash a guest's choices under. The front end's file worker draws the
+  key as it starts the worker, since a canonical sandbox can draw no random
+  bytes, and a session it cannot key does not start. A later band and a later
+  desktop font follow as commands of their own.
   - **Memory.** One ceiling bounds the worker: a quarter of usable RAM, lowered
     by the user's address-space limit and the setting. The guest is given what
     the ceiling leaves once the worker's own needs are taken from it — its
@@ -2591,7 +2612,11 @@ session from outside it as an in-circuit emulator would.
   hostile registers: the kernel's SWIs, FileSwitch, the Wimp, BASIC, the C
   library.
 - **QEMU (RO55).** `tests/integration/riscos_qemu_{aarch64,riscv64,x86_64}`
-  boot the production image and do the following:
+  boot the production image. `riscos_qemu_aarch64` writes an Obey file at a
+  terminal that echoes and then waits at the supervisor prompt, runs it
+  through the bridge as the desktop hands a document over, and passes once
+  the program's screen is on the desktop; a refused screen (`SCREEN_REFUSED`)
+  or the session ending first fails it. Each is to go on to the following:
   1. A first-party `!App` test application, a BASIC Wimp task built by the
      fixture, launches from a test volume.
   2. The vertical checks its window's dump, its hosted slot and a menu choice,

@@ -145,27 +145,23 @@ impl tree::Dir for Dir {
     type File = File;
 
     fn entries(&self, most: usize) -> Result<Vec<Entry>, Errno> {
-        let mut batch = Vec::new();
-        batch
-            .try_reserve_exact(READDIR_BATCH_MAX)
-            .map_err(|_| Errno::OutOfMemory)?;
-        batch.resize(READDIR_BATCH_MAX, 0);
         let mut entries = Vec::new();
-        let mut refused = None;
-        self.for_each_batch(&mut batch, |records| {
-            for record in DirEntries::new(records) {
-                if entries.len() == most {
-                    return ControlFlow::Break(());
-                }
-                if let Err(errno) = record.and_then(|record| decoded(&record, &mut entries)) {
-                    refused = Some(errno);
-                    return ControlFlow::Break(());
-                }
-            }
-            ControlFlow::Continue(())
+        records(self, most, &mut |record| {
+            decoded(record, &mut entries).map(|()| ControlFlow::Continue(()))
+        })?;
+        Ok(entries)
+    }
+
+    fn visit_names(
+        &self,
+        most: usize,
+        visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
+    ) -> Result<(), Errno> {
+        records(self, most, &mut |record| {
+            core::str::from_utf8(record.name)
+                .map(&mut *visit)
+                .map_err(|_| Errno::OutOfRange)
         })
-        .map_err(Errno::from_syscall)?;
-        refused.map_or(Ok(entries), Err)
     }
 
     fn open_dir(&self, name: &str) -> Result<Self, Errno> {
@@ -326,6 +322,40 @@ impl Roots for WorkingDirectory {
 /// [`Errno::OutOfRange`] for a name that is not UTF-8 — the ABI's contract,
 /// so a listing breaking it is corrupt or hostile and refused whole — or
 /// [`Errno::OutOfMemory`].
+/// Each record of `dir`'s listing, up to the first `most`, handed to `take` as
+/// the batches are read until it breaks or refuses.
+fn records(
+    dir: &Dir,
+    most: usize,
+    take: &mut dyn FnMut(&DirEntry<'_>) -> Result<ControlFlow<()>, Errno>,
+) -> Result<(), Errno> {
+    let mut batch = Vec::new();
+    batch
+        .try_reserve_exact(READDIR_BATCH_MAX)
+        .map_err(|_| Errno::OutOfMemory)?;
+    batch.resize(READDIR_BATCH_MAX, 0);
+    let (mut seen, mut refused) = (0, None);
+    dir.for_each_batch(&mut batch, |records| {
+        for record in DirEntries::new(records) {
+            if seen == most {
+                return ControlFlow::Break(());
+            }
+            seen += 1;
+            match record.and_then(|record| take(&record)) {
+                Ok(ControlFlow::Continue(())) => {}
+                Ok(ControlFlow::Break(())) => return ControlFlow::Break(()),
+                Err(errno) => {
+                    refused = Some(errno);
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    })
+    .map_err(Errno::from_syscall)?;
+    refused.map_or(Ok(()), Err)
+}
+
 fn decoded(record: &DirEntry<'_>, entries: &mut Vec<Entry>) -> Result<(), Errno> {
     let name = core::str::from_utf8(record.name).map_err(|_| Errno::OutOfRange)?;
     entries.try_reserve(1).map_err(|_| Errno::OutOfMemory)?;

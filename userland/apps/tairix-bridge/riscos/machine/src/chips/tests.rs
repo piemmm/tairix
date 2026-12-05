@@ -1,4 +1,4 @@
-use tairix_riscos_kernel::memory::layout::{RISC_OS_5, SHARED};
+use tairix_riscos_kernel::memory::layout::SHARED;
 
 use super::*;
 use crate::boundary::Register;
@@ -140,7 +140,7 @@ fn absent_chips_stop_a_privileged_access_where_nothing_is_mapped() {
     let refusal = absent.refused.take().unwrap();
     assert_eq!(
         (refusal.register.kind(), refusal.why),
-        (Kind::Translator, Why::NotMachineMode)
+        (Kind::Translator, Why::NotModelled)
     );
     assert_eq!(
         absent.read(unlaid, Width::Word, true, REFUSED),
@@ -196,16 +196,53 @@ fn absent_chips_leave_a_mapped_page_and_a_guard_page_to_the_tables() {
         );
         assert!(absent.refused.take().is_some());
     }
-    let mut risc_os_5 = self::absent(&RISC_OS_5);
-    assert_eq!(
-        risc_os_5.write(place::VIDC.start, Width::Word, 0, true, REFUSED),
-        Err(Abort::Unmodelled),
-        "a 32-bit program's slot reaches no chip"
-    );
     let mut unlearnt = Absent::default();
     assert_eq!(
         unlearnt.write(SHARED.stacks.undefined.end, Width::Word, 0, true, REFUSED),
         Err(REFUSED),
         "no layout learnt"
     );
+}
+
+#[test]
+fn absent_chips_name_machine_mode_only_where_it_answers_the_access() {
+    let mut absent = absent(&SHARED);
+    let mut stopped = |address: u32, write: bool, value: u32| {
+        let abort = if write {
+            absent
+                .write(address, Width::Word, value, true, REFUSED)
+                .err()
+        } else {
+            absent.read(address, Width::Word, true, REFUSED).err()
+        };
+        assert_eq!(abort, Some(Abort::Unmodelled), "&{address:X}");
+        absent
+            .refused
+            .take()
+            .map(|refusal| (refusal.register.kind(), refusal.why))
+    };
+    let vend = place::MEMC.start + (2 << 17);
+    for (address, write, value, kind) in [
+        (place::VIDC.start, true, 1 << 26, Kind::Palette),
+        (vend, true, 0, Kind::Vend),
+        (place::PHYSICAL.start, false, 0, Kind::PhysicalRam),
+    ] {
+        assert_eq!(
+            stopped(address, write, value),
+            Some((kind, Why::NotMachineMode)),
+            "machine mode answers {kind:?}"
+        );
+    }
+    for (address, write, kind) in [
+        (0x0320_0010, false, Kind::IocStatus),
+        (place::IO.start, false, Kind::LowerIo),
+        (place::VIDC.start, false, Kind::LowRom),
+        (place::HIGH_ROM.start, true, Kind::Translator),
+    ] {
+        assert_eq!(
+            stopped(address, write, 0),
+            Some((kind, Why::NotModelled)),
+            "machine mode refuses {kind:?} too"
+        );
+    }
 }

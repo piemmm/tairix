@@ -1775,6 +1775,13 @@ memory model, two mechanisms suited to two different kinds of memory.
   (`WindowPane::present_list`), presenting nothing before it. A present
   against a released window is refused `NotAttached` rather than reading a
   mapping neither side has.
+- **A region outlives the request that hands it over.** The kernel tears a
+  region down once its creator lets it go, and a grant the session has not
+  yet mapped then maps nothing, so the request naming it is refused. The
+  client therefore makes no new region for a window while its create or a
+  resize is unanswered (`WindowClient::region_in_flight`): the change waits
+  (`Fitted::Deferred`), and the window's size, or else its paint, is
+  delivered again once that request is answered.
 - **A covered window is not released.** A screensaver, the lock or a dark
   display leaves every window visible to the compositor, so no release takes
   its pixels; the session tells its client instead (`WindowEvent::Shown`, in

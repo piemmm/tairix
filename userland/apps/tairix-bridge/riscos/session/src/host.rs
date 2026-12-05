@@ -309,22 +309,28 @@ impl<T: SessionTransport, S: Sink> Out<T, S> {
 
     /// The session failed, its worker already contained.
     fn failed(&mut self) -> Why {
-        let end = self.session.worker_end().unwrap_or(WorkerEnd::Unknown);
-        *self.why.get_or_insert(Why::Worker(end))
+        let why = self.why_ended();
+        *self.why.get_or_insert(why)
     }
 
-    /// The worker closed its side of the session: why it stopped, as its
-    /// exit status says.
+    /// The worker closed its side of the session: contained, and why it
+    /// stopped.
     fn finished(&mut self) -> Why {
         if self.why.is_none() {
             self.session.condemn("its worker stopped");
         }
-        let end = self.session.worker_end().unwrap_or(WorkerEnd::Unknown);
-        let why = match self.session.exit_status().and_then(Stopped::of_code) {
-            Some(stopped) => Why::Stopped(stopped),
-            None => Why::Worker(end),
-        };
+        let why = self.why_ended();
         *self.why.get_or_insert(why)
+    }
+
+    /// Why the contained worker ended: its own stop wherever its exit status
+    /// names one, whichever of its stream's close and a failed transfer was
+    /// seen first, else its end as the sandbox reads that status.
+    fn why_ended(&self) -> Why {
+        match self.session.exit_status().and_then(Stopped::of_code) {
+            Some(stopped) => Why::Stopped(stopped),
+            None => Why::Worker(self.session.worker_end().unwrap_or(WorkerEnd::Unknown)),
+        }
     }
 }
 

@@ -164,7 +164,7 @@ impl CommandQueue {
     /// # Errors
     ///
     /// [`IommuError::Exhausted`] when either, or room to charge every slot's
-    /// batch a rejection, cannot be had.
+    /// batch a rejection, cannot be had, and the write-back's refusal.
     pub fn new(memory: &TableMemory<'_>) -> Result<Self, IommuError> {
         let mut rejected = Vec::new();
         rejected
@@ -219,7 +219,7 @@ impl CommandQueue {
     ///
     /// # Errors
     ///
-    /// The table write's refusal.
+    /// The table write's or its write-back's refusal.
     pub fn replace(
         &self,
         memory: &TableMemory<'_>,
@@ -229,8 +229,7 @@ impl CommandQueue {
         let slot = slot % SLOTS;
         memory.write(&self.ring, 2 * slot, command[0])?;
         memory.write(&self.ring, 2 * slot + 1, command[1])?;
-        memory.publish(&self.ring, 2 * slot, 2);
-        Ok(())
+        memory.publish(&self.ring, 2 * slot, 2)
     }
 
     /// Queue `commands`, then the completion `completion` makes of a fresh

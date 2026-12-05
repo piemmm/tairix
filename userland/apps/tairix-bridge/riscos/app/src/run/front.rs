@@ -28,10 +28,10 @@ use tairix_input::InputEvent;
 use tairix_machines::window::{Sheet, SheetEvent, SheetWindow};
 use tairix_raster::Surface;
 use tairix_riscos_app::begin::{self, real_time};
-use tairix_riscos_app::events::{LAUNCH_PLACED, SESSION_STARTED};
+use tairix_riscos_app::events::{LAUNCH_PLACED, PLACED_ISOLATED, PLACED_SHARED};
 use tairix_riscos_app::kept::{Kept, SessionId};
 use tairix_riscos_app::offer::{machine_mode_question, Offers};
-use tairix_riscos_app::opening::{Gathering, Granted, Opened};
+use tairix_riscos_app::opening::{Gathering, Granted, Opened, Taking};
 use tairix_riscos_app::provenance::{placement, Asked as Placed, Documents, Placement};
 use tairix_riscos_app::settings::{Edited, Form, Settings};
 use tairix_riscos_app::slot::{self, Asked as SlotAsked};
@@ -45,7 +45,7 @@ use tairix_riscos_session::protocol::{Begin, Zoned};
 use tairix_rt::sync::WorkerWake;
 use tairix_rt::work::WorkerGuard;
 use tairix_rt::{File, LogSink};
-use tairix_sandbox::rt::SessionMembers;
+use tairix_sandbox::rt::{SessionMembers, WaitSetReaper};
 use tairix_theme::{Theme, ThemeRegistry};
 use tairix_util::defer::Admit;
 use tairix_window::app::{self, Wake};
@@ -60,8 +60,7 @@ use crate::hostfs::{self, HostFs};
 use crate::session::{Around, Need, Session};
 use crate::speaker;
 
-/// The name this program states its own refusals under: its manifest's.
-pub const APP_NAME: &str = "TAIRiXBridge";
+use tairix_riscos_app::APP_NAME;
 
 /// The window client.
 pub type Client = WindowClient<app::RtWindowTransport>;
@@ -75,7 +74,8 @@ const FILES_TOKEN: u64 = app::FIRST_APP_TOKEN;
 const FONTS_TOKEN: u64 = FILES_TOKEN + 1;
 const SETTINGS_TOKEN: u64 = FONTS_TOKEN + 1;
 const AUDIO_TOKEN: u64 = SETTINGS_TOKEN + 1;
-const FIRST_SESSION_TOKEN: u64 = AUDIO_TOKEN + 1;
+const REAPED_TOKEN: u64 = AUDIO_TOKEN + 1;
+const FIRST_SESSION_TOKEN: u64 = REAPED_TOKEN + 1;
 const TOKENS_PER_SESSION: u64 = 4;
 
 /// Session `id`'s tokens.
@@ -112,6 +112,7 @@ struct RtEventSource<'a> {
     fonts: &'a FontWorker,
     writer: &'a PublishWorker<Settings>,
     audio: &'a AudioWorker<SessionId>,
+    reaper: &'a WaitSetReaper,
     due: &'a core::cell::Cell<Option<u64>>,
     woke: &'a RefCell<Woke>,
 }
@@ -135,6 +136,7 @@ impl EventSource for RtEventSource<'_> {
                     FONTS_TOKEN => self.fonts.wake().drain(),
                     SETTINGS_TOKEN => self.writer.wake().drain(),
                     AUDIO_TOKEN => self.audio.wake().drain(),
+                    REAPED_TOKEN => self.reaper.collect(),
                     _ => {}
                 }
                 // A token lost to a full list fires again: the wait-set is
@@ -221,6 +223,9 @@ struct App {
     /// The open being read: the folders it hands over to boot, until the
     /// target they are booted for comes.
     opening: Gathering,
+    /// Whether the desktop is owed word that what its opens handed over was
+    /// taken.
+    taking: Taking,
     /// The zone store, once read and found sound.
     zone: Option<Arc<Vec<u8>>>,
     font: DesktopFont,
@@ -343,7 +348,9 @@ impl App {
             name,
             writable,
         };
-        if self.files.submit_as(job, Admit::BoundElseOwn).is_err() {
+        if self.files.submit_as(job, Admit::BoundElseOwn).is_ok() {
+            self.taking.asked();
+        } else {
             app::report(
                 APP_NAME,
                 "a file to run was let go: there was no room to look at it",
@@ -357,16 +364,19 @@ impl App {
             granted: Some(granted),
             shared,
         };
-        if let Err(files::Job::Take {
-            granted: Some(granted),
-            ..
-        }) = self.files.submit_as(job, Admit::BoundElseOwn)
-        {
-            granted.release(files::release);
-            app::report(
-                APP_NAME,
-                "a program to run was let go: there was no room to take it",
-            );
+        match self.files.submit_as(job, Admit::BoundElseOwn) {
+            Ok(_) => self.taking.asked(),
+            Err(files::Job::Take {
+                granted: Some(granted),
+                ..
+            }) => {
+                granted.release(|handle| self.closing.handle(handle));
+                app::report(
+                    APP_NAME,
+                    "a program to run was let go: there was no room to take it",
+                );
+            }
+            Err(_) => {}
         }
     }
 
@@ -410,8 +420,8 @@ impl App {
             &LogSink,
             LAUNCH_PLACED,
             match placed {
-                Placement::Shared => "TAIRiX Bridge: a program runs in the shared session",
-                Placement::Isolated => "TAIRiX Bridge: a program runs in an isolated session",
+                Placement::Shared => PLACED_SHARED,
+                Placement::Isolated => PLACED_ISOLATED,
             },
         );
         match (placed, self.shared) {
@@ -441,6 +451,7 @@ impl App {
     /// come gathered, a target to run taken with what was gathered for it,
     /// and what was handed over for nothing let go and said.
     fn opened(&mut self, answer: Result<Option<Target>, Errno>) {
+        self.taking.answered(&answer);
         if let Err(err) = &answer {
             app::report(
                 APP_NAME,
@@ -607,9 +618,7 @@ impl App {
             hostfs::Done::Delivered(delivered) => {
                 let Some(session) = self.sessions.iter_mut().find(|session| session.id() == id)
                 else {
-                    if let Some(kept) = delivered.ok().and_then(|delivered| delivered.kept) {
-                        self.closing.run(kept);
-                    }
+                    self.closing.delivered(delivered.ok());
                     return;
                 };
                 match delivered {
@@ -639,14 +648,17 @@ impl App {
             files::Done::Zone(Ok(store)) => self.zone = Some(store),
             files::Done::Zone(Err(why)) => app::report(APP_NAME, begin::unread(why)),
             files::Done::Started { session, started } => self.started(session, started),
-            files::Done::Taken { taken, shared } => match taken {
-                Ok(launch) => self.place(launch, shared),
-                Err(why) => app::report(
-                    APP_NAME,
-                    alloc::format!("a program to run could not be taken: {why}"),
-                ),
-            },
-            files::Done::Closed => {}
+            files::Done::Taken { taken, shared } => {
+                self.taking.done();
+                match taken {
+                    Ok(launch) => self.place(launch, shared),
+                    Err(why) => app::report(
+                        APP_NAME,
+                        alloc::format!("a program to run could not be taken: {why}"),
+                    ),
+                }
+            }
+            files::Done::Closed => self.taking.done(),
         }
     }
 
@@ -685,15 +697,14 @@ impl App {
                 return;
             }
         };
-        let Some(hostfs) = HostFs::start(started.server, self.set, session_tokens(id).hostfs)
-        else {
-            self.unstarted(id, "there was no memory for its files");
-            return;
-        };
-        if self.hostfs.try_insert(id, hostfs).is_err() {
-            self.unstarted(id, "there was no memory for its files");
+        if self.hostfs.try_reserve(1).is_err() {
+            self.closing.start(started);
+            self.unstarted(id, files::UNKEPT_FILES);
             return;
         }
+        let hostfs = HostFs::start(started.hostfs, self.set, session_tokens(id).hostfs);
+        // The room was made above, so the insertion cannot be refused.
+        let _ = self.hostfs.try_insert(id, hostfs);
         let zoned = started
             .zone
             .as_deref()
@@ -710,6 +721,7 @@ impl App {
             font: self.font,
             pressure: tairix_rt::pressure::gauge().band(),
             platform: started.platform,
+            cache_key: started.cache_key,
         };
         let host = Host::start(started.channel, LogSink, &begin);
         let plan = started.plan;
@@ -718,6 +730,7 @@ impl App {
                 let Some(session) = self.sessions.iter_mut().find(|session| session.id() == id)
                 else {
                     self.end_hostfs(id);
+                    self.closing.delivered(started.delivered);
                     return;
                 };
                 let wakes = Wakes {
@@ -736,19 +749,6 @@ impl App {
                         "The session plays silently: there was no room to ask for its sound.",
                     ));
                 }
-                let kind = match session.kind() {
-                    Kind::Shared => "the shared",
-                    Kind::Isolated => "an isolated",
-                    Kind::Machine(_) => "a machine mode",
-                };
-                tairix_log::info(
-                    &LogSink,
-                    SESSION_STARTED,
-                    &alloc::format!(
-                        "TAIRiX Bridge: {kind} session started, its guest {} MiB",
-                        plan.guest.bytes() >> 20
-                    ),
-                );
                 if let Some(hostfs) = self.hostfs.get(&id) {
                     self.undelivered
                         .take(id, |launch| hand_over(hostfs, launch));
@@ -761,6 +761,7 @@ impl App {
                     Unstarted::NoMemory => "there was no memory for it",
                 };
                 self.end_hostfs(id);
+                self.closing.delivered(started.delivered);
                 self.unstarted(id, why);
             }
         }
@@ -992,6 +993,12 @@ impl App {
         for id in ended {
             self.files_let_go(id);
         }
+        // Before the retain drops a finished session and what it let go.
+        for session in &mut self.sessions {
+            for running in session.take_released() {
+                self.closing.run(running);
+            }
+        }
         let mut finished = Vec::new();
         self.sessions.retain(|session| {
             let keep = !session.finished() || session.kind() == Kind::Shared;
@@ -1184,27 +1191,45 @@ impl App {
 
     /// `running`, what a task of session `id` ran, which stopped reaching for
     /// an Archimedes's chips, offered a run in machine mode by an alert on
-    /// the session's window; let go where it cannot be asked.
+    /// the session's window, naming the application the choice is remembered
+    /// for; let go, and why said, where it cannot be asked.
     fn offer_machine_mode(&mut self, id: SessionId, running: Running) {
         let owner = self.session_mut(id).map(|session| session.window_id());
-        let named = machine_mode_question(Filetype::strip_suffix(running.name()));
-        let Some(question) = named.filter(|_| self.offers.room()) else {
-            self.closing.run(running);
-            return;
+        let remembered = running
+            .program()
+            .filter(|app| app.key.is_some())
+            .map(|app| app.name.as_str());
+        let question = machine_mode_question(Filetype::strip_suffix(running.name()), remembered);
+        let Some(question) = question else {
+            return self.unoffered(id, running, "its question could not be made");
         };
+        if !self.offers.room() {
+            return self.unoffered(id, running, "there was no memory to follow it");
+        }
         match self.client.open_alert(self.endpoint, owner, &question) {
             Ok(alert) => {
                 if let Err(running) = self.offers.asked(alert, id, running) {
-                    self.closing.run(running);
+                    self.unoffered(id, running, "there was no memory to follow it");
                 }
             }
             Err(err) => {
-                self.closing.run(running);
-                app::report(
-                    APP_NAME,
-                    alloc::format!("machine mode could not be offered ({err})"),
-                );
+                let why = alloc::format!("the desktop could not be asked ({err})");
+                self.unoffered(id, running, &why);
             }
+        }
+    }
+
+    /// `running`, offered from session `id`, not offered for `why`: let go,
+    /// and why said on standard error and in the session's window.
+    fn unoffered(&mut self, id: SessionId, running: Running, why: &str) {
+        let said = alloc::format!(
+            "{} could not be offered a run in machine mode: {why}.",
+            Filetype::strip_suffix(running.name())
+        );
+        self.closing.run(running);
+        app::report(APP_NAME, &said);
+        if let Some(session) = self.session_mut(id) {
+            session.note(said);
         }
     }
 
@@ -1334,7 +1359,10 @@ impl App {
                 {
                     app::report(
                         APP_NAME,
-                        "the desktop refused a session's window: the session ends",
+                        alloc::format!(
+                            "the desktop refused a session's window ({}): the session ends",
+                            refused.errno
+                        ),
                     );
                     self.let_go(at);
                 } else {
@@ -1342,7 +1370,7 @@ impl App {
                         if session.debugger_refused(&mut self.client, refused) {
                             return;
                         }
-                        session.screen_refused(window);
+                        session.screen_refused(window, refused.errno);
                     }
                 }
             }
@@ -1363,31 +1391,36 @@ impl App {
                 alloc::format!("the desktop refused an alert ({errno})"),
             );
         };
-        let said = alloc::format!(
-            "{} could not be offered a run in machine mode: the desktop would not ask ({errno}).",
-            Filetype::strip_suffix(running.name())
-        );
-        self.closing.run(running);
-        app::report(APP_NAME, &said);
-        if let Some(session) = self.session_mut(id) {
-            session.note(said);
-        }
+        let why = alloc::format!("the desktop would not ask ({errno})");
+        self.unoffered(id, running, &why);
     }
 
     /// What the loop let go this turn closed on the file worker, so no last
     /// close waits on the window loop; here where the worker has no room.
     fn close_released(&mut self) {
-        for session in &mut self.sessions {
-            for running in session.take_released() {
-                self.closing.run(running);
-            }
-        }
         if self.closing.is_empty() {
             return;
         }
         let job = files::Job::Close(core::mem::take(&mut self.closing));
-        if let Err(files::Job::Close(closing)) = self.files.submit_as(job, Admit::BoundElseOwn) {
-            closing.close();
+        match self.files.submit_as(job, Admit::BoundElseOwn) {
+            Ok(_) => self.taking.asked(),
+            Err(files::Job::Close(closing)) => closing.close(),
+            Err(_) => {}
+        }
+    }
+
+    /// The desktop told that everything its opens handed over was taken,
+    /// where it is owed that, so its next group's grants are minted fresh; a
+    /// refusal said once, the telling tried again each turn.
+    fn tell_taken(&mut self) {
+        if !self.taking.owed() {
+            return;
+        }
+        if let Some(err) = self.taking.told(self.client.open_targets_taken()) {
+            app::report(
+                APP_NAME,
+                alloc::format!("the desktop could not be told what was taken ({err})"),
+            );
         }
     }
 
@@ -1465,14 +1498,16 @@ struct Workers {
     files: Arc<FileWorker>,
     fonts: Arc<FontWorker>,
     audio: Arc<AudioWorker<SessionId>>,
+    reaper: Arc<WaitSetReaper>,
 }
 
 /// The file, font and audio workers, started with their wakes watched on
 /// `set`; none where there is no memory for one.
 fn start_workers(set: u64) -> Option<Workers> {
+    let reaper = Arc::new(WaitSetReaper::new(set, REAPED_TOKEN));
     let files = FileWorker::queued(
         files::serve,
-        files::Held::new(),
+        files::Held::new(Arc::clone(&reaper)),
         WorkerWake::create(),
         files::JOBS,
     );
@@ -1487,6 +1522,7 @@ fn start_workers(set: u64) -> Option<Workers> {
         files,
         fonts,
         audio,
+        reaper,
     })
 }
 
@@ -1509,6 +1545,7 @@ pub fn run() -> i32 {
         files,
         fonts,
         audio,
+        reaper,
     }) = start_workers(set)
     else {
         return app::fail(APP_NAME, app::EXIT_NO_WINDOW, "no memory for the workers");
@@ -1551,6 +1588,7 @@ pub fn run() -> i32 {
         documents: Documents::Asking,
         unplaced: Vec::new(),
         opening: Gathering::default(),
+        taking: Taking::default(),
         zone: None,
         font: DesktopFont::SHIPPED,
         sheet: None,
@@ -1579,6 +1617,7 @@ pub fn run() -> i32 {
         fonts: &fonts,
         writer: &writer,
         audio: &audio,
+        reaper: &reaper,
         due: &due,
         woke: &woke,
     };
@@ -1629,6 +1668,7 @@ fn serve(
             return 0;
         }
         app.close_released();
+        app.tell_taken();
         app.settle(now);
         due.set(app.due());
         waited = events.wait(&mut app.client);

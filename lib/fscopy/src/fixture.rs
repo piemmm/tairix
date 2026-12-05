@@ -28,6 +28,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::ops::ControlFlow;
 
 use tairix_abi::driver::filesystem::{StampField, VolumeStats, EVERY_INSTANT};
 use tairix_abi::fs::{
@@ -1496,20 +1497,29 @@ impl Node for Handle {
     }
 }
 
+impl Handle {
+    /// The tree's state for a listing of this directory, its reading
+    /// permitted; `None` for one removed, which lists nothing.
+    fn listable(&self) -> Result<Option<core::cell::Ref<'_, State>>, Errno> {
+        self.tree.begin("entries", self.node, None)?;
+        let state = self.state();
+        state.entries(self.node)?;
+        if state.data(self.node).uid != USER.0 {
+            state.require(self.node, READ)?;
+        }
+        Ok((!state.removed(self.node)).then_some(state))
+    }
+}
+
 impl Dir for Handle {
     type File = Self;
 
     fn entries(&self, most: usize) -> Result<Vec<Entry>, Errno> {
-        self.tree.begin("entries", self.node, None)?;
-        let state = self.state();
-        let entries = state.entries(self.node)?;
-        if state.data(self.node).uid != USER.0 {
-            state.require(self.node, READ)?;
-        }
-        if state.removed(self.node) {
+        let Some(state) = self.listable()? else {
             return Ok(Vec::new());
-        }
-        Ok(entries
+        };
+        Ok(state
+            .entries(self.node)?
             .iter()
             .take(most)
             .map(|(name, child)| Entry {
@@ -1527,6 +1537,22 @@ impl Dir for Handle {
                 nlink: state.stat(*child).nlink,
             })
             .collect())
+    }
+
+    fn visit_names(
+        &self,
+        most: usize,
+        visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
+    ) -> Result<(), Errno> {
+        let Some(state) = self.listable()? else {
+            return Ok(());
+        };
+        for (name, _) in state.entries(self.node)?.iter().take(most) {
+            if visit(name).is_break() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn open_dir(&self, name: &str) -> Result<Self, Errno> {

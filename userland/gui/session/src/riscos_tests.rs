@@ -3,6 +3,9 @@ use alloc::rc::Rc;
 use core::cell::{Cell, RefCell};
 use tairix_abi::window_ipc::{RiscOsMachine, RiscOsMachineChange, RiscOsProfile};
 use tairix_abi::PROC_ID_LEN;
+use tairix_fscopy::fixture::{Tree, TreeDir};
+use tairix_fscopy::tree::Roots;
+use tairix_fscopy::Source;
 
 const HOME: &str = "/Users/ada";
 
@@ -131,11 +134,11 @@ fn the_record_keeps_each_application_under_its_path_s_key_and_refuses_a_stray() 
 
     let mut record = KeptApplications::default();
     assert_eq!(
-        record.make(&RegistryEdit::Keep(kept.clone())),
+        record.make(&RegistryEdit::Register(kept.clone())),
         Ok(alloc::vec![key.clone()])
     );
     assert_eq!(
-        record.make(&RegistryEdit::Keep(kept.clone())),
+        record.make(&RegistryEdit::Register(kept.clone())),
         Ok(alloc::vec![])
     );
     assert_eq!(record.kept(&key), Some(kept.spelled()));
@@ -155,10 +158,10 @@ fn the_record_keeps_each_application_under_its_path_s_key_and_refuses_a_stray() 
             path: alloc::format!("/Users/ada/!A{n}"),
             ..kept.clone()
         };
-        assert!(record.make(&RegistryEdit::Keep(kept)).is_ok());
+        assert!(record.make(&RegistryEdit::Register(kept)).is_ok());
     }
     assert_eq!(
-        record.make(&RegistryEdit::Keep(KeptApplication {
+        record.make(&RegistryEdit::Register(KeptApplication {
             path: String::from("/Users/ada/!One-more"),
             ..kept
         })),
@@ -343,76 +346,67 @@ fn an_application_away_is_kept_and_read_again_once_the_volumes_move() {
     assert_eq!(owed(&mut registry).len(), 1);
 }
 
-/// A folder's files, by name.
-type Files = Vec<(&'static str, &'static [u8])>;
-
-/// Application folders by path, each holding its files by name, and the
-/// folders their holders are.
-#[derive(Default)]
-struct AppFolders {
-    folders: Vec<(&'static str, Files)>,
-    holders: Vec<&'static str>,
-}
+/// Application folders in an in-memory tree.
+struct AppFolders(Tree);
 
 impl ApplicationFolders for AppFolders {
-    type Folder = usize;
+    type Folder = TreeDir;
 
-    fn enter(&mut self, path: &str) -> Result<usize, Errno> {
-        self.folders
-            .iter()
-            .position(|(at, _)| *at == path)
-            .ok_or(Errno::NotFound)
+    fn enter(&mut self, path: &str) -> Result<TreeDir, Errno> {
+        self.0.open_dir(path, false)
     }
 
     fn holder_present(&mut self, path: &str) -> bool {
-        let holder = tairix_path::dir_name(path);
-        self.holders.contains(&holder)
+        self.0.exists(tairix_path::dir_name(path))
     }
 
-    fn read(&mut self, folder: &usize, name: &str, most: usize) -> Result<Option<Vec<u8>>, Errno> {
-        let (_, text) = self.folders[*folder]
-            .1
-            .iter()
-            .find(|(held, _)| *held == name)
-            .ok_or(Errno::NotFound)?;
-        Ok((text.len() <= most).then(|| text.to_vec()))
-    }
-
-    fn names(&mut self, folder: &usize) -> Result<Vec<String>, Errno> {
-        Ok(self.folders[*folder]
-            .1
-            .iter()
-            .map(|(name, _)| String::from(*name))
-            .collect())
+    fn read(
+        &mut self,
+        folder: &TreeDir,
+        name: &str,
+        most: usize,
+    ) -> Result<Option<Vec<u8>>, Errno> {
+        let mut file = tairix_fscopy::tree::Dir::open_file(folder, name, false)?;
+        let size = usize::try_from(file.size()?).map_err(|_| Errno::LengthOutOfRange)?;
+        if size > most {
+            return Ok(None);
+        }
+        let mut text = alloc::vec![0; size];
+        let read = file.read_at(0, &mut text)?;
+        text.truncate(read);
+        Ok(Some(text))
     }
 }
 
 /// A `!Boot` is found as `HostFS` finds one — exactly, else ignoring case and a
-/// filetype suffix — and an application gone from a folder that is there is
-/// gone, while one whose holder is not there is away, its volume unattached.
+/// filetype suffix, the one alike but for case only where none is exact — and
+/// an application gone from a folder that is there is gone, while one whose
+/// holder is not there is away, its volume unattached.
 #[test]
 fn a_boot_is_found_as_hostfs_finds_one_and_an_unattached_volume_is_away() {
     let parse = |text: &[u8]| tairix_icon::riscos::boot_claims(text).ok();
     let edit: &[u8] = b"Set Alias$@RunType_FFF x\n";
     let run: &[u8] = b"";
-    let mut fs = AppFolders {
-        folders: alloc::vec![
-            (
-                "/Users/ada/!Edit",
-                alloc::vec![("!Run", run), ("!boot,feb", edit)]
-            ),
-            ("/Users/ada/!Exact", alloc::vec![("!Boot", edit)]),
-            ("/Users/ada/!Plain", alloc::vec![("!Run", run)]),
-            (
-                "/Users/ada/!Two",
-                alloc::vec![("!BOOT", edit), ("!boot", edit)]
-            ),
-        ],
-        holders: alloc::vec![HOME],
-    };
+    let mut fs = AppFolders(
+        Tree::new()
+            .file("/Users/ada/!Edit/!Run", run)
+            .file("/Users/ada/!Edit/!boot,feb", edit)
+            .file("/Users/ada/!Exact/!Boot", edit)
+            .file("/Users/ada/!Plain/!Run", run)
+            .file("/Users/ada/!Two/!BOOT", edit)
+            .file("/Users/ada/!Two/!boot", edit)
+            .file("/Users/ada/!Typed/!Boot,feb", edit)
+            .file("/Users/ada/!Typed/!BOOT", run)
+            .file("/Users/ada/!Typed/!boot", run),
+    );
     let found = |fs: &mut AppFolders, path| read_boot(fs, path, parse);
     assert_eq!(found(&mut fs, "/Users/ada/!Edit"), claims(&[0xFFF], false));
     assert_eq!(found(&mut fs, "/Users/ada/!Exact"), claims(&[0xFFF], false));
+    assert_eq!(
+        found(&mut fs, "/Users/ada/!Typed"),
+        claims(&[0xFFF], false),
+        "the one exact but for its suffix, before two alike but for case"
+    );
     assert_eq!(
         found(&mut fs, "/Users/ada/!Plain"),
         claims(&[], false),
@@ -668,6 +662,200 @@ fn a_sighting_before_the_record_is_read_keeps_the_choices_it_holds() {
     );
 }
 
+/// A choice made before the record is read is made to what the record holds
+/// once it is, so a choice it leaves alone stands: neither replaced by the
+/// defaults it was first made to, nor the application forgotten for them.
+#[test]
+fn a_choice_made_before_the_record_is_read_keeps_what_the_record_holds() {
+    let own = "/Users/ada/Home/Games/!Zarch";
+    let away = "/Storage/Pen/!Elite";
+    let stored = |path: &str, own| KeptApplication {
+        path: String::from(path),
+        own,
+        choices: RiscOsChoices {
+            profile: RiscOsProfile::Bits26,
+            machine: Some(RiscOsMachine::Archimedes),
+        },
+    };
+    let mut registry = Registry::new();
+    let zarch = registry.seen(own, true).expect("seen").key;
+    let elite = registry.launched(away, false).expect("launched").key;
+    let off = RiscOsChoicesChange {
+        profile: None,
+        machine: RiscOsMachineChange::Off,
+    };
+    for key in [zarch, elite] {
+        registry.choose(key, off).expect("chosen");
+    }
+    let kept = [stored(own, true), stored(away, false)];
+    let spelled: Vec<(String, String)> = kept
+        .iter()
+        .map(|kept| (RecordKey::of(&kept.path).spelled(), kept.spelled()))
+        .collect();
+    let (record, refused) = KeptApplications::read(
+        spelled
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    );
+    assert!(refused.is_empty());
+    assert!(registry.memory.next_load(0));
+    registry.memory.loaded(0, Some(record));
+    let held = RiscOsChoices {
+        profile: RiscOsProfile::Bits26,
+        machine: None,
+    };
+    let ask = registry.memory.next_store().expect("a write owed");
+    for path in [own, away] {
+        assert_eq!(registry.choices_of(path), held, "the profile kept: {path}");
+        let key = RecordKey::of(path).spelled();
+        let written = ask
+            .changes
+            .iter()
+            .find(|(at, _)| *at == key)
+            .and_then(|(_, value)| value.as_deref())
+            .and_then(KeptApplication::read);
+        assert_eq!(
+            written.map(|kept| kept.choices),
+            Some(held),
+            "and written so: {path}"
+        );
+    }
+}
+
+/// A launch before the record is read waits for it — answered busy, nothing
+/// registered meanwhile — so it runs with what the user chose rather than the
+/// defaults; one the user runs from the desktop meanwhile is refused, to be
+/// run again.
+#[test]
+fn a_launch_before_the_record_is_read_waits_for_what_the_user_chose() {
+    let handler = handler();
+    let path = "/Users/ada/Home/Games/!Zarch";
+    let stored = KeptApplication {
+        path: String::from(path),
+        own: true,
+        choices: RiscOsChoices {
+            profile: RiscOsProfile::Bits26,
+            machine: None,
+        },
+    };
+    let launched = || Launched::Application {
+        path: String::from(path),
+        name: ApplicationName::new("!Zarch").expect("a name"),
+        writable: true,
+        registers: true,
+    };
+    let mut registry = Registry::new();
+    assert_eq!(
+        registry.launch_of(&handler, Some(HOME), launched()),
+        Err(Errno::Busy)
+    );
+    assert_eq!(registry.key_of(path), None, "nothing registered meanwhile");
+    let runner = Runner {
+        handler: &handler,
+        running: None,
+        activation: Activation::Withheld,
+    };
+    let table = Table::default();
+    let probed = Ok(ProbedFolder {
+        folder: table.open(1),
+        writable: true,
+        path: Ok(String::from(path)),
+    });
+    let mut accepted = Vec::new();
+    let early = registry.desktop_run(path, probed, (Runs::By(runner), Some(HOME)), &mut accepted);
+    assert!(
+        matches!(&early, DesktopRun::Refused(refusal) if refusal.detail() == CHOICES_UNREAD),
+        "{early:?}"
+    );
+    assert!(accepted.is_empty() && table.closed() == [1]);
+
+    assert!(registry.memory.next_load(0));
+    registry.memory.loaded(0, Some(record_of(&stored)));
+    let (_, target) = registry
+        .launch_of(&handler, Some(HOME), launched())
+        .expect("accepted");
+    assert!(
+        matches!(target, RunTarget::Application { choices, .. } if choices == stored.choices),
+        "{target:?}"
+    );
+}
+
+/// A launch that may not register its application — one handed over by a
+/// caller that is not the file surface — registers nothing and moves nothing:
+/// it claims no document and is not seen again, though one the registry
+/// already keeps runs with what the user chose for it.
+#[test]
+fn a_launch_that_may_not_register_leaves_the_registry_as_it_was() {
+    let mut registry = registry();
+    let edit = seen(
+        &mut registry,
+        "/Users/ada/Home/!Edit",
+        claims(&[0xFFF], false),
+    );
+    let zap = seen(
+        &mut registry,
+        "/Users/ada/Home/!Zap",
+        claims(&[0xFFF], false),
+    );
+    let chosen = RiscOsChoices {
+        profile: RiscOsProfile::Bits32,
+        machine: None,
+    };
+    registry.choose(edit, whole(chosen)).expect("chosen");
+    settle(&mut registry);
+    let handed = |path: &str| Launched::Application {
+        path: String::from(path),
+        name: ApplicationName::new(tairix_path::leaf_name(path)).expect("a name"),
+        writable: true,
+        registers: false,
+    };
+    let planted = "/Users/ada/Home/Documents/Hostile/!Evil";
+    let (_, target) = registry
+        .launch_of(&handler(), Some(HOME), handed(planted))
+        .expect("accepted");
+    assert!(
+        matches!(target, RunTarget::Application { key: None, .. }),
+        "{target:?}"
+    );
+    assert_eq!(registry.key_of(planted), None, "not registered");
+    assert!(registry.memory.live().get(planted).is_none(), "nor kept");
+    assert!(owed(&mut registry).is_empty(), "nor read");
+    let (_, target) = registry
+        .launch_of(&handler(), Some(HOME), handed("/Users/ada/Home/!Edit"))
+        .expect("accepted");
+    assert!(
+        matches!(target, RunTarget::Application { key: Some(key), choices, .. }
+            if key == edit && choices == chosen),
+        "{target:?}"
+    );
+    assert_eq!(
+        keys(&registry, 0xFFF),
+        [zap.get(), edit.get()],
+        "nor seen again"
+    );
+}
+
+/// A read asked before the volumes moved that finds its folder unreachable is
+/// asked again, since the volume it waited for may be the one attached; one
+/// asked since waits for the next move.
+#[test]
+fn a_read_under_way_as_the_volumes_move_is_asked_again_where_it_finds_its_folder_away() {
+    let mut registry = registry();
+    let key = registry
+        .launched("/Storage/Pen/!Zarch", false)
+        .expect("launched")
+        .key;
+    assert_eq!(owed(&mut registry).len(), 1, "asked");
+    registry.volumes_moved();
+    registry.read(key, BootFound::Away);
+    assert_eq!(owed(&mut registry).len(), 1, "asked again");
+    registry.read(key, BootFound::Away);
+    assert!(
+        owed(&mut registry).is_empty(),
+        "away since the volumes moved"
+    );
+}
+
 #[test]
 fn a_full_registry_before_the_record_is_read_forgets_nothing_the_record_keeps() {
     let mut registry = Registry::new();
@@ -717,7 +905,11 @@ fn a_folder_whose_key_another_holds_neither_replaces_nor_forgets_it() {
         choices: RiscOsChoices::default(),
     };
     assert_eq!(
-        record.make(&RegistryEdit::Keep(kept.clone())),
+        record.make(&RegistryEdit::Choose {
+            path: String::from(other),
+            own: true,
+            change: RiscOsChoicesChange::default(),
+        }),
         Err(RegistryFull)
     );
     assert_eq!(
@@ -776,6 +968,7 @@ fn a_launch_registers_its_application_where_it_is_and_never_boots_it_as_a_resour
         path: String::from(path),
         name: ApplicationName::new(tairix_path::leaf_name(path)).expect("a name"),
         writable: true,
+        registers: true,
     };
     let (boots, target) = registry
         .launch_of(&handler(), Some(HOME), launched("/Users/ada/Home/!Fonts"))
@@ -899,7 +1092,6 @@ fn a_run_from_the_desktop_shows_a_folder_without_run_and_registers_only_what_it_
         panic!("one launch: {accepted:?}");
     };
     assert_eq!((folder.number, ask.run_path.as_str()), (2, RUN_PATH));
-    assert!(ask.from_desktop);
     let key = registry.key_of(real);
     assert!(
         key.is_some() && registry.key_of(at).is_none(),
@@ -1048,9 +1240,8 @@ fn app() -> ProcId {
     ProcId::from_raw([7; PROC_ID_LEN])
 }
 
-/// A launch of `!Zarch` booting `boots` first, which the user ran from the
-/// desktop where `from_desktop`.
-fn zarch(boots: &[&str], from_desktop: bool) -> LaunchAsk {
+/// A launch of `!Zarch` booting `boots` first.
+fn zarch(boots: &[&str]) -> LaunchAsk {
     LaunchAsk {
         run_path: String::from(RUN_PATH),
         running: None,
@@ -1072,7 +1263,6 @@ fn zarch(boots: &[&str], from_desktop: bool) -> LaunchAsk {
             key: None,
             choices: RiscOsChoices::default(),
         },
-        from_desktop,
     }
 }
 
@@ -1094,14 +1284,11 @@ fn a_launch_opens_a_part_for_each_volume_and_hands_its_boots_over_in_order() {
     let mut launches = Launches::new();
     let mut worker = Worker::default();
     let mut words = Vec::new();
-    let ask = zarch(
-        &[
-            "/Users/ada/!Fonts",
-            "/Storage/Pen/!System",
-            "/Users/ada/!Scrap",
-        ],
-        false,
-    );
+    let ask = zarch(&[
+        "/Users/ada/!Fonts",
+        "/Storage/Pen/!System",
+        "/Users/ada/!Scrap",
+    ]);
     launches.begin(ask, table.open(1), &mut worker, &mut |word| {
         words.push(word);
     });
@@ -1157,7 +1344,7 @@ fn the_handler_is_started_only_once_the_launch_s_folders_are_open() {
     let mut launches = Launches::new();
     let mut worker = Worker::default();
     let mut words = Vec::new();
-    let ask = zarch(&["/Users/ada/!Fonts"], true);
+    let ask = zarch(&["/Users/ada/!Fonts"]);
     launches.begin(ask, table.open(1), &mut worker, &mut |word| {
         words.push(word);
     });
@@ -1183,8 +1370,8 @@ fn the_handler_is_started_only_once_the_launch_s_folders_are_open() {
 }
 
 /// Launches whose folders are still being opened count toward the bound, so
-/// one past it is not run, said so in the desktop's own words where the user
-/// ran it from there, and its descriptor is let go.
+/// one past it is not run, said so as the desktop's own refusal, and its
+/// descriptor is let go.
 #[test]
 fn launches_still_opening_count_toward_the_bound() {
     let table = Table::default();
@@ -1192,24 +1379,54 @@ fn launches_still_opening_count_toward_the_bound() {
     let mut worker = Worker::default();
     let mut words = Vec::new();
     for number in 1..=u32::try_from(LAUNCHES_HELD_MAX).expect("few") {
-        let ask = zarch(&["/Users/ada/!Fonts"], false);
+        let ask = zarch(&["/Users/ada/!Fonts"]);
         launches.begin(ask, table.open(number), &mut worker, &mut |word| {
             words.push(word);
         });
     }
     assert!(words.is_empty() && table.closed().is_empty());
-    launches.begin(zarch(&[], true), table.open(99), &mut worker, &mut |word| {
+    launches.begin(zarch(&[]), table.open(99), &mut worker, &mut |word| {
         words.push(word);
     });
     assert_eq!(table.closed(), [99]);
-    let [LaunchWord::Unrun {
-        refusal,
-        from_desktop: true,
-    }] = words.as_slice()
-    else {
+    let [LaunchWord::Unrun { refusal }] = words.as_slice() else {
         panic!("one refusal: {words:?}");
     };
     assert_eq!(refusal.detail(), HELD_FULL);
+}
+
+/// A group's room is made before anything is minted, so a launch with no
+/// memory for it is not run and leaves nothing pending with its handler.
+#[test]
+fn a_launch_without_room_for_its_group_mints_nothing() {
+    let table = Table::default();
+    let mut launches = Launches::new();
+    let mut worker = Worker::default();
+    let mut words = Vec::with_capacity(4);
+    let mut ask = zarch(&["/Users/ada/!Fonts"]);
+    ask.running = Some(app());
+    launches.begin(ask, table.open(1), &mut worker, &mut |word| {
+        words.push(word);
+    });
+    let part = worker.parts.pop().expect("its part");
+    launches.answered(Ok(opened(part, &table, 10)), &mut |word| words.push(word));
+    let mut children = Children::default();
+    children.reachable.push(app());
+    let audit = Handed::default();
+    let mut grants = Grants::default();
+    grants.minted.reserve(4);
+    let group = 2 * core::mem::size_of::<OpenEntry>();
+    tairix_fuzzseed::meter::refusing_above(group - 1, || {
+        launches.deliver(&mut children, &mut grants, &audit, &mut |word| {
+            words.push(word);
+        });
+    });
+    assert!(grants.minted.is_empty(), "minted: {:?}", grants.minted);
+    assert!(launches.is_empty() && children.handed.is_empty());
+    assert!(
+        matches!(words.as_slice(), [LaunchWord::Unrun { .. }]),
+        "{words:?}"
+    );
 }
 
 /// A launch whose handler ended before it took it is not run, said so by the
@@ -1220,7 +1437,7 @@ fn a_launch_whose_handler_ended_before_taking_it_is_not_run() {
     let mut launches = Launches::new();
     let mut words = Vec::new();
     let mut worker = Worker::default();
-    let ask = zarch(&["/Users/ada/!Fonts"], true);
+    let ask = zarch(&["/Users/ada/!Fonts"]);
     launches.begin(ask, table.open(1), &mut worker, &mut |word| {
         words.push(word);
     });
@@ -1243,11 +1460,7 @@ fn a_launch_whose_handler_ended_before_taking_it_is_not_run() {
     let mut closed = table.closed();
     closed.sort_unstable();
     assert_eq!(closed, [1, 10]);
-    let [LaunchWord::Unrun {
-        refusal,
-        from_desktop: true,
-    }] = words.as_slice()
-    else {
+    let [LaunchWord::Unrun { refusal }] = words.as_slice() else {
         panic!("one refusal: {words:?}");
     };
     assert_eq!(refusal.detail(), ENDED);
@@ -1261,7 +1474,7 @@ fn a_handler_gone_since_is_started_again_and_one_that_cannot_start_is_not_run() 
     let table = Table::default();
     let mut launches = Launches::new();
     let mut words = Vec::new();
-    let mut ask = zarch(&[], false);
+    let mut ask = zarch(&[]);
     ask.running = Some(app());
     launches.begin(ask, table.open(1), &mut Worker::default(), &mut |word| {
         words.push(word);
@@ -1279,7 +1492,7 @@ fn a_handler_gone_since_is_started_again_and_one_that_cannot_start_is_not_run() 
 
     let mut unstarted = Launches::new();
     unstarted.begin(
-        zarch(&[], false),
+        zarch(&[]),
         table.open(2),
         &mut Worker::default(),
         &mut |word| words.push(word),
@@ -1291,11 +1504,7 @@ fn a_handler_gone_since_is_started_again_and_one_that_cannot_start_is_not_run() 
         &mut |word| words.push(word),
     );
     assert!(unstarted.is_empty());
-    let [LaunchWord::Unrun {
-        refusal,
-        from_desktop: false,
-    }] = words.as_slice()
-    else {
+    let [LaunchWord::Unrun { refusal }] = words.as_slice() else {
         panic!("one refusal: {words:?}");
     };
     assert_eq!(refusal.detail(), NOT_STARTED);
@@ -1308,7 +1517,7 @@ fn a_launch_waits_for_a_handler_still_holding_targets() {
     let table = Table::default();
     let mut launches = Launches::new();
     let mut words = Vec::new();
-    let mut ask = zarch(&[], false);
+    let mut ask = zarch(&[]);
     ask.running = Some(app());
     launches.begin(ask, table.open(1), &mut Worker::default(), &mut |word| {
         words.push(word);
@@ -1345,7 +1554,7 @@ fn what_cannot_be_delegated_is_left_out_but_a_target_refused_refuses_the_launch(
     let mut launches = Launches::new();
     let mut worker = Worker::default();
     let mut words = Vec::new();
-    let mut ask = zarch(&["/Users/ada/!Fonts", "/Users/ada/!Scrap"], false);
+    let mut ask = zarch(&["/Users/ada/!Fonts", "/Users/ada/!Scrap"]);
     ask.running = Some(app());
     launches.begin(ask, table.open(1), &mut worker, &mut |word| {
         words.push(word);
@@ -1370,7 +1579,7 @@ fn what_cannot_be_delegated_is_left_out_but_a_target_refused_refuses_the_launch(
     );
 
     words.clear();
-    let mut ask = zarch(&[], true);
+    let mut ask = zarch(&[]);
     ask.running = Some(app());
     launches.begin(ask, table.open(2), &mut worker, &mut |word| {
         words.push(word);
@@ -1381,13 +1590,7 @@ fn what_cannot_be_delegated_is_left_out_but_a_target_refused_refuses_the_launch(
     });
     assert!(launches.is_empty());
     assert!(
-        matches!(
-            words.as_slice(),
-            [LaunchWord::Unrun {
-                from_desktop: true,
-                ..
-            }]
-        ),
+        matches!(words.as_slice(), [LaunchWord::Unrun { .. }]),
         "{words:?}"
     );
 }
@@ -1399,7 +1602,7 @@ fn a_part_refused_room_leaves_its_boots_out_and_one_for_no_launch_is_let_go() {
     let table = Table::default();
     let mut launches = Launches::new();
     let mut words = Vec::new();
-    let mut ask = zarch(&["/Users/ada/!Fonts"], false);
+    let mut ask = zarch(&["/Users/ada/!Fonts"]);
     ask.running = Some(app());
     let mut refusing = Worker {
         refuses: true,
@@ -1425,7 +1628,7 @@ fn a_part_refused_room_leaves_its_boots_out_and_one_for_no_launch_is_let_go() {
         launch: LaunchId(42),
         folders: alloc::vec![(
             0,
-            zarch(&["/Users/ada/!Fonts"], false).boots.remove(0),
+            zarch(&["/Users/ada/!Fonts"]).boots.remove(0),
             Ok(table.open(5))
         )],
     };

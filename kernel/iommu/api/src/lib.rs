@@ -54,8 +54,8 @@ pub use bindings::{Binding, Bindings, Room};
 pub use domain::{Domain, FrameRun, IdentityWindow};
 pub use domains::DomainMap;
 pub use fault::{
-    drain_in_batches, Charge, Fault, FaultBatch, FaultBudget, FaultLimits, FaultReason,
-    FaultVerdict, FAULT_BATCH, FAULT_QUEUE_RECORDS,
+    drain_in_batches, Charge, Direction, Fault, FaultBatch, FaultBudget, FaultLimits, FaultReason,
+    FaultVerdict, LostFaults, FAULT_BATCH, FAULT_QUEUE_RECORDS,
 };
 pub use ids::Ids;
 pub use interrupt::{

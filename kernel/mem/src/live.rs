@@ -438,10 +438,12 @@ pub trait LiveUserSpace: Send {
     ///
     /// Every carve names its `custodian` and first reserves room in its
     /// custody for the block's surrender, returned if the carve fails. The
-    /// space takes the first carve's custodian as its own and refuses any
-    /// other, so its teardown has one place to surrender to: when dropped it
-    /// surrenders every buffer still live there rather than to the
-    /// allocator, because the device may outlive the driver.
+    /// space takes the first carve's custodian as its own and refuses one of
+    /// any other driver instance, custody or translation — a carve into
+    /// another of the instance's contexts shares it — so its teardown has one
+    /// place to surrender to: when dropped it surrenders every buffer still
+    /// live there rather than to the allocator, because the device may
+    /// outlive the driver.
     ///
     /// # Errors
     ///
@@ -452,8 +454,9 @@ pub trait LiveUserSpace: Send {
     /// direct-map failure, the translation's refusal to map the carve
     /// ([`DeviceTranslation::map`](crate::dma::DeviceTranslation::map)), a
     /// custody that refused the reservation ([`DmaError::DeviceGone`],
-    /// [`DmaError::NoCustody`], [`DmaError::Alloc`]), or a custodian other
-    /// than the space's own ([`DmaError::CustodianMismatch`]).
+    /// [`DmaError::NoCustody`], [`DmaError::Alloc`]), or a custodian of
+    /// another driver instance than the space's own
+    /// ([`DmaError::CustodianMismatch`]).
     fn alloc_dma(
         &mut self,
         len: usize,
@@ -756,7 +759,8 @@ enum DeviceWindows {
 /// * `dma` — the per-task guarded DMA-buffer allocator that carves a
 ///   coherent buffer out of this task's DMA window,
 ///   and `dma_custodian`, the custody its buffers are surrendered to at
-///   teardown (the first carve's, which every later carve must name);
+///   teardown (the first carve's, whose driver instance every later carve
+///   must be);
 /// * `shared` — the per-task guarded allocator that maps a kernel-owned
 ///   cross-process shared-memory region (cacheable RAM) into this task's
 ///   shared-memory window. It reuses the [`MmioWindowMap`] guarded-window
@@ -1507,12 +1511,12 @@ where
     ) -> Result<DmaMapping, LiveSpaceError> {
         if self
             .dma_custodian
-            .is_some_and(|bound| !bound.same_as(&custodian))
+            .is_some_and(|bound| !bound.same_instance(&custodian))
         {
             return Err(DmaError::CustodianMismatch.into());
         }
         custodian.custody().reserve(custodian.node)?;
-        self.dma_custodian = Some(custodian);
+        self.dma_custodian.get_or_insert(custodian);
         let buf = self
             .dma
             .alloc_into(
@@ -3123,6 +3127,37 @@ mod tests {
                 .free_order(block.frame, block.order)
                 .expect("hygiene: the test releases what it held");
         });
+    }
+
+    /// A carve into another of its owner's contexts is the same driver
+    /// instance's, so the space takes it, and each carve leaves the context
+    /// it was mapped into.
+    #[test]
+    fn a_space_carves_into_each_of_its_owner_s_contexts() {
+        let (frames, simmap) = backing!();
+        let domains = crate::test_fixture::translation!();
+        let before = frames.free_frames();
+        let mut live = shared_live_space!(frames, simmap);
+        let mut carve_into = |context| {
+            let mut custodian = translated_custodian(domains);
+            custodian.context = context;
+            live.alloc_dma(PAGE_SIZE, 0, custodian)
+                .expect("the instance's carve")
+        };
+        let first = carve_into(0);
+        let other = carve_into(4);
+        live.free_dma(other.cpu_va, &mut Unpublished)
+            .expect("frees");
+        live.free_dma(first.cpu_va, &mut Unpublished)
+            .expect("frees");
+        domains.with(|record| {
+            assert_eq!(
+                record.contexts,
+                [0, 4, 4, 4, 0, 0],
+                "each mapped, offered for deferral and unmapped in its own"
+            );
+        });
+        assert_eq!(frames.free_frames(), before);
     }
 
     #[test]

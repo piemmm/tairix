@@ -24,8 +24,9 @@ tairix-riscos-arm = { path = "../arm", version = "=0.0.0" }
 # The tables of filing systems, open files and their buffers, whose growth can
 # refuse.
 tairix-collections = { path = "../../../../../lib/collections", version = "=0.0.0" }
-# RISC OS's names and metadata as TAIRiX spells and keeps them.
-tairix-fsmeta = { path = "../../../../../lib/fsmeta", version = "=0.0.0" }
+# RISC OS's names and metadata as TAIRiX spells and keeps them, and the one
+# lookup a name is found by.
+tairix-fsmeta = { path = "../../../../../lib/fsmeta", version = "=0.0.0", features = ["tree"] }
 # The ABI's file vocabulary: metadata, times, the errors a host gives.
 tairix-abi = { path = "../../../../../lib/abi", version = "=0.0.0" }
 # The tree seam HostFS's roots are served through.

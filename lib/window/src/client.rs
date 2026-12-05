@@ -758,6 +758,8 @@ pub enum PostedRequest {
     HandOver(u64),
     /// [`WindowClient::ask_open_targets`].
     OpenTarget,
+    /// [`WindowClient::open_targets_taken`].
+    OpenTargetsTaken,
     /// [`WindowClient::ask_menu_text`], for the open it asks about.
     MenuText(u64),
     /// [`WindowClient::ask_app_bar_text`], for the row and revision it asks
@@ -805,6 +807,7 @@ impl PostedRequest {
                 | Self::DragSpot(_)
                 | Self::Terrain
                 | Self::OpenTarget
+                | Self::OpenTargetsTaken
                 | Self::PickedFile
                 | Self::AppBar
                 | Self::RestateMenu(_)
@@ -859,6 +862,7 @@ impl PostedRequest {
             Self::PlaceLayer => "a layer's place",
             Self::HandOver(_) => "a hand-over",
             Self::OpenTarget => "a target to open",
+            Self::OpenTargetsTaken => "taking the targets handed over",
             Self::MenuText(_) | Self::AppBarText(..) => "a menu's text",
             Self::DragSpot(_) => "a drag's place",
             Self::DropTarget => "a drop's target",
@@ -1306,8 +1310,8 @@ struct LastPresent {
     accepted_view: Option<(u32, u32)>,
     /// The newest geometry the session reported for the window.
     reported: Option<(u32, u32, WindowSizeState)>,
-    /// A resize was asked while another was unanswered; the reported
-    /// geometry is owed back once that one is.
+    /// A change of its frames waited for its create or a resize to be
+    /// answered, or for room: [`Self::deferred_event`] is owed back then.
     deferred: bool,
     /// Where the window's frames stand with the session.
     frames: Frames,
@@ -1342,9 +1346,10 @@ impl LastPresent {
         }
     }
 
-    /// What the window is owed once a resize that had to wait may go: the
-    /// newest size the session reported, to lay out at, or, for a re-attach
-    /// of a window it never sized, its paint asked for again.
+    /// What the window is owed once a change of its frames that had to wait
+    /// may go: the newest size the session reported, to lay out at, or else
+    /// its paint asked for again — but nothing while nobody can see it, since
+    /// the session asks for it again first.
     fn deferred_event(&self) -> Option<WindowEvent> {
         match self.reported {
             Some((width_px, height_px, state)) => Some(WindowEvent::Resized {
@@ -1353,10 +1358,10 @@ impl LastPresent {
                 height_px,
                 state,
             }),
-            None if self.frames == Frames::Released => Some(WindowEvent::RedrawRequested {
+            None if self.frames == Frames::Hidden => None,
+            None => Some(WindowEvent::RedrawRequested {
                 window_id: self.window_id,
             }),
-            None => None,
         }
     }
 }
@@ -1976,8 +1981,9 @@ impl<T: WindowTransport> WindowClient<T> {
     ///
     /// # Errors
     ///
-    /// [`Errno::WouldBlock`] while a resize of the window is unanswered or a
-    /// request waits for room ahead of it — the window's newest size is
+    /// [`Errno::WouldBlock`] while the window's create or a resize of it is
+    /// unanswered ([`Self::region_in_flight`]) or a request waits for room
+    /// ahead of it — the window's newest size, or else its paint, is
     /// delivered again once one is answered — or a transport failure.
     ///
     /// [`WindowEvent::Resized`]: tairix_abi::window_ipc::WindowEvent::Resized
@@ -1989,7 +1995,7 @@ impl<T: WindowTransport> WindowClient<T> {
         surface: &DisplayMode,
         view: Option<&WindowView>,
     ) -> Result<(), Errno> {
-        if self.resize_in_flight(window_id) {
+        if self.region_in_flight(window_id) {
             return Err(Errno::WouldBlock);
         }
         self.posted.try_reserve(1).map_err(|_| Errno::OutOfMemory)?;
@@ -2036,23 +2042,31 @@ impl<T: WindowTransport> WindowClient<T> {
         Ok(())
     }
 
-    /// Whether a resize of `window_id` is still unanswered once every answer
-    /// that has landed is taken in. While one is, no other is sent: the
-    /// window's newest reported geometry is delivered again as a
-    /// [`WindowEvent::Resized`] once it is answered, so a caller asks this
-    /// before making a region it could not yet hand over.
-    pub fn resize_in_flight(&mut self, window_id: u64) -> bool {
+    /// Whether the request that last handed the session a region of
+    /// `window_id`'s frames — its create or a resize — is still unanswered
+    /// once every answer that has landed is taken in. While it is, the
+    /// session may not yet have mapped that region, which the kernel tears
+    /// down once the app lets it go, so no other is sent: the window's newest
+    /// reported geometry, or else its paint, is delivered again once it is
+    /// answered. A caller asks this before making a region it could not yet
+    /// hand over.
+    pub fn region_in_flight(&mut self, window_id: u64) -> bool {
         self.reap_posted();
-        let in_flight = self
-            .posted
-            .iter()
-            .any(|posting| posting.window_id == window_id && posting.kind == PostedRequest::Resize);
+        let in_flight = self.handing_over(window_id);
         if in_flight {
             if let Some(record) = self.record_mut(window_id) {
                 record.deferred = true;
             }
         }
         in_flight
+    }
+
+    /// Whether `window_id`'s create or a resize of it is unanswered.
+    fn handing_over(&self, window_id: u64) -> bool {
+        self.posted.iter().any(|posting| {
+            posting.window_id == window_id
+                && matches!(posting.kind, PostedRequest::Create | PostedRequest::Resize)
+        })
     }
 
     /// Retitle window `window_id` — one of the caller's own windows — to
@@ -2820,6 +2834,27 @@ impl<T: WindowTransport> WindowClient<T> {
     /// A transport failure.
     pub fn ask_open_targets(&mut self) -> Result<(), Errno> {
         self.post_or_hold(0, Asked::OpenTarget, Carried::Nothing)
+    }
+
+    /// Say that every grant of every target this application has pulled is
+    /// redeemed or let go ([`WindowRequest::OpenTargetsTaken`]), so the
+    /// session may hand over the next group: it hands one only to an
+    /// application that has said so since the last, as the kernel hands back
+    /// a handle still pending when the same authority is granted again. Said
+    /// while a target waits to be pulled, it holds the next group back until
+    /// said again once that one is taken. A session serving no targets refuses
+    /// it [`Errno::NotSupported`].
+    ///
+    /// # Errors
+    ///
+    /// A transport failure.
+    pub fn open_targets_taken(&mut self) -> Result<(), Errno> {
+        self.post_own(
+            0,
+            PostedRequest::OpenTargetsTaken,
+            &WindowRequest::OpenTargetsTaken,
+            Carried::Nothing,
+        )
     }
 
     /// Ask for the text the user committed into the quick-entry field of the
@@ -3617,16 +3652,14 @@ impl<T: WindowTransport> WindowClient<T> {
     }
 
     /// Deliver what every window whose resize waited for room is owed
-    /// ([`LastPresent::deferred_event`]), now that room was made, unless a
-    /// resize of it is still in flight — whose own answer delivers it.
+    /// ([`LastPresent::deferred_event`]), now that room was made, unless its
+    /// create or a resize of it is still in flight — whose own answer
+    /// delivers it.
     fn redeliver_deferred(&mut self) {
         let mut index = 0;
         while let Some(record) = self.presented.get(index).copied() {
             index += 1;
-            let in_flight = self.posted.iter().any(|posting| {
-                posting.window_id == record.window_id && posting.kind == PostedRequest::Resize
-            });
-            if !record.deferred || in_flight {
+            if !record.deferred || self.handing_over(record.window_id) {
                 continue;
             }
             if let Some(stored) = self.record_mut(record.window_id) {
@@ -3653,21 +3686,39 @@ impl<T: WindowTransport> WindowClient<T> {
                     }
                 }
             }
-            PostedRequest::Create => {
-                if let Err(errno) = answer {
+            PostedRequest::Create => match answer {
+                Err(errno) => {
                     self.refuse(posting, errno);
                     // It never existed, so neither did what was asked of it.
                     if !posting.orphaned {
                         self.forget(posting.window_id);
                     }
                 }
-            }
+                Ok(()) => self.settle_created(posting),
+            },
             PostedRequest::Resize => self.settle_resize(posting, answer),
             _ => {
                 if let Err(errno) = answer {
                     self.refuse(posting, errno);
                 }
             }
+        }
+    }
+
+    /// The window `posting` created: a change of its frames that waited on
+    /// the create is owed back, now the session holds the region it named.
+    fn settle_created(&mut self, posting: &Posting<T::Region>) {
+        if posting.orphaned {
+            return;
+        }
+        let Some(record) = self.record_mut(posting.window_id) else {
+            return;
+        };
+        if !core::mem::take(&mut record.deferred) {
+            return;
+        }
+        if let Some(event) = record.deferred_event() {
+            self.owe(event);
         }
     }
 
@@ -3700,10 +3751,13 @@ impl<T: WindowTransport> WindowClient<T> {
                 state,
             })
         };
-        let owed = if core::mem::take(&mut record.deferred) {
-            record.deferred_event()
-        } else {
-            kept
+        let deferred = core::mem::take(&mut record.deferred);
+        // A refusal's way back stands unless the session has reported a size
+        // since, which the deferred change is owed instead.
+        let owed = match kept {
+            Some(kept) if !(deferred && record.reported.is_some()) => Some(kept),
+            _ if deferred => record.deferred_event(),
+            _ => None,
         };
         if let Some(event) = owed {
             self.owe(event);

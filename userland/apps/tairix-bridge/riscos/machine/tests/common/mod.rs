@@ -1,6 +1,7 @@
 //! What machine mode's integration tests share: an Archimedes's session in
 //! mode 12, before its first frame or with one shown, a session outside
-//! machine mode, and a 26-bit program run in either.
+//! machine mode, a 26-bit program run in either, VIDC1's depths, and the
+//! screen shown started anywhere.
 
 #![allow(
     dead_code,
@@ -11,12 +12,16 @@ use tairix_riscos_filing::session::{machine_session, shared_session, Session, Se
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::os::{Ended, Fail, Outcome, Regs, Unwind};
-use tairix_riscos_kernel::swi::os::{READ_DYNAMIC_AREA, WRITE_C};
+use tairix_riscos_kernel::swi::os::{READ_DYNAMIC_AREA, WORD, WRITE_C};
 use tairix_riscos_kernel::swi::X;
 
 /// Where a test's program runs from, and what it is given at R12.
 pub const CODE: u32 = 0x8000;
 pub const RESULTS: u32 = 0x9000;
+/// Where a test asks the VDU drivers its questions.
+pub const QUESTIONS: u32 = 0xA000;
+/// Modes of each depth VIDC1 shows, one showing each pixel twice.
+pub const MODES: [u8; 7] = [0, 1, 2, 9, 12, 13, 15];
 
 /// `SWI OS_EnterOS`.
 pub const ENTER_OS: u32 = 0xEF00_0016;
@@ -111,4 +116,17 @@ pub fn screen_base(session: &mut Session) -> u32 {
 /// The bytes screen memory holds.
 pub fn screen_size(session: &mut Session) -> u32 {
     call(session, READ_DYNAMIC_AREA, &[2]).r[1]
+}
+
+/// The screen shown started `offset` into screen memory, as `OS_Word` 22
+/// starts it.
+pub fn show_from(session: &mut Session, offset: u32) {
+    let mut block = [2; 5];
+    block[1..].copy_from_slice(&offset.to_le_bytes());
+    session
+        .kernel
+        .os()
+        .write_bytes(QUESTIONS, &block)
+        .expect("the block");
+    call(session, WORD, &[22, QUESTIONS]);
 }

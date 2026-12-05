@@ -235,3 +235,33 @@ fn vstart_or_vend_changed_twice_in_a_frame_is_refused_and_vinit_is_not() {
     );
     assert_eq!(memc.cursor_writes(), 0);
 }
+
+#[test]
+fn vstart_and_vend_the_drivers_lay_out_anew_are_followed_unless_the_program_wrote_them() {
+    let mut memc = Memc::new();
+    let drivers = counts(0, 0, 0);
+    memc.frame(memc.next(&drivers, SCREEN));
+    assert!(
+        memc.write(Register::Vstart, 0x800, &drivers),
+        "the program's one change"
+    );
+    let grown = Placed {
+        size: SCREEN.size + 0x1000,
+        ..SCREEN
+    };
+    let laid_out = counts(1, 1, 0);
+    memc.follow(memc.next(&laid_out, grown));
+    let end = grown.size - QUAD;
+    assert!(
+        memc.write(Register::Vend, end, &laid_out),
+        "what the drivers set changes nothing"
+    );
+    assert!(
+        memc.write(Register::Vend, end - QUAD, &laid_out),
+        "the frame's one change"
+    );
+    assert!(
+        !memc.write(Register::Vstart, 0x1000, &laid_out),
+        "a register the program wrote keeps what the frame began with"
+    );
+}

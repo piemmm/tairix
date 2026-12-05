@@ -16,10 +16,17 @@ use tairix_util::defer::{Admit, JobQueue};
 use tairix_window::app;
 
 use crate::files::{deliver, Delivered, Launch};
-use crate::front::APP_NAME;
+use tairix_riscos_app::APP_NAME;
 
 /// The worker, its server held until the session ends.
-type HostFsWorker = Worker<Option<Box<Server<Dir>>>, Job, Done, JobQueue<Job, Done>>;
+pub type HostFsWorker = Worker<Option<Box<Server<Dir>>>, Job, Done, JobQueue<Job, Done>>;
+
+/// The worker to serve `server`, not yet started: made by the file worker as
+/// it starts the session, so a refusal lets the server go there and not on
+/// the window loop. None where there is no memory for its jobs.
+pub fn worker(server: Box<Server<Dir>>) -> Option<HostFsWorker> {
+    Worker::queued(serve, Some(server), WorkerWake::create(), JOBS).ok()
+}
 
 /// The jobs waiting at once before one is given a room of its own: a relay
 /// from each of a few of the session's contexts, and a delivery. A context parks on
@@ -91,14 +98,11 @@ pub struct HostFs {
 }
 
 impl HostFs {
-    /// `server`'s worker, its wake watched on `set` under `token`: none where
-    /// there is no memory for it. Where no thread or wake can be had, its
-    /// jobs are done on the loop.
-    pub fn start(server: Box<Server<Dir>>, set: u64, token: u64) -> Option<Self> {
-        let worker = Worker::queued(serve, Some(server), WorkerWake::create(), JOBS).ok()?;
-        let worker = Arc::new(worker);
+    /// `worker` started, its wake watched on `set` under `token`. Where no
+    /// thread or wake can be had, its jobs are done on the loop.
+    pub fn start(worker: Arc<HostFsWorker>, set: u64, token: u64) -> Self {
         app::start_worker(APP_NAME, &worker, set, token, "HostFS");
-        Some(Self { worker, set, token })
+        Self { worker, set, token }
     }
 
     /// The token its wake fires under.

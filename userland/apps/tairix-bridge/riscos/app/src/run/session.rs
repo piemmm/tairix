@@ -40,12 +40,13 @@ use tairix_window::{pointer_input_events, pointer_point, Desktop, Refused};
 
 use crate::debugging::{self, DebugWindow};
 use crate::files::{Delivered, Running};
-use crate::front::{Client, APP_NAME};
+use crate::front::Client;
 use crate::screen::{Asked, ScreenWindow};
 use crate::speaker;
 use tairix_audio::live::{Closings, Playback, Unheard};
 use tairix_riscos_app::launch::Line;
 use tairix_riscos_app::pacing::Pacing;
+use tairix_riscos_app::APP_NAME;
 
 /// A session's host.
 pub type SessionHost = Host<RtSessionChannel, LogSink>;
@@ -64,10 +65,11 @@ enum Stage {
 }
 
 /// The session's side of following its launches: its host asked, its window
-/// told.
+/// told, and whether what that shows changed.
 struct Following<'a> {
     host: &'a mut SessionHost,
     tasks: &'a mut Tasks,
+    shown: bool,
 }
 
 impl Asks for Following<'_> {
@@ -78,10 +80,12 @@ impl Asks for Following<'_> {
 
     fn note(&mut self, note: String) {
         self.tasks.note(note);
+        self.shown = true;
     }
 
     fn boot_ended(&mut self) {
         self.tasks.boot_ended();
+        self.shown = true;
     }
 }
 
@@ -315,6 +319,9 @@ pub struct Session {
     closing: Closings,
     /// Its debugger's window, while open.
     debugging: Option<DebugWindow>,
+    /// The record of its start, logged once its worker is first heard from:
+    /// a worker that ends at its beginning started nothing.
+    unheard: Option<String>,
 }
 
 impl Session {
@@ -362,6 +369,7 @@ impl Session {
             pacing: Pacing::new(),
             closing: Closings::default(),
             debugging: None,
+            unheard: None,
         })
     }
 
@@ -505,6 +513,15 @@ impl Session {
     ) {
         self.tasks.ram(plan.guest.bytes());
         self.screens_most = plan.screens_bytes;
+        let kind = match self.kind {
+            Kind::Shared => "the shared",
+            Kind::Isolated => "an isolated",
+            Kind::Machine(_) => "a machine mode",
+        };
+        self.unheard = Some(format!(
+            "TAIRiX Bridge: {kind} session started, its guest {} MiB",
+            plan.guest.bytes() >> 20
+        ));
         host.run(true);
         self.pacing = Pacing::new();
         self.owed = true;
@@ -547,8 +564,9 @@ impl Session {
         self.ends(ends.flatten());
     }
 
-    /// `step` taken over its launches, its host asked and its window told:
-    /// what it came to, none where the session does not run.
+    /// `step` taken over its launches, its host asked and its window told,
+    /// the window owed a repaint only where what it shows changed: what it
+    /// came to, none where the session does not run.
     fn following<T>(
         &mut self,
         step: impl FnOnce(&mut Launches<Running>, &mut Following<'_>) -> T,
@@ -559,9 +577,10 @@ impl Session {
         let mut following = Following {
             host,
             tasks: &mut self.tasks,
+            shown: false,
         };
         let came = step(&mut self.launches, &mut following);
-        self.owed = true;
+        self.owed |= following.shown;
         Some(came)
     }
 
@@ -654,42 +673,52 @@ impl Session {
             let shown = host.debugging();
             let telling = match host.told() {
                 Ok(None) => return,
-                Ok(Some(told)) => match told.event {
-                    Event::Damage { context, first, .. } => {
-                        if let Some(screen) = self.screens.get_mut(&context) {
-                            screen.damage(first, told.pixels);
+                Ok(Some(told)) => {
+                    if let Some(said) = self.unheard.take() {
+                        tairix_log::info(
+                            &LogSink,
+                            tairix_riscos_app::events::SESSION_STARTED,
+                            &said,
+                        );
+                    }
+                    match told.event {
+                        Event::Damage { context, first, .. } => {
+                            if let Some(screen) = self.screens.get_mut(&context) {
+                                screen.damage(first, told.pixels);
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    Event::Pointer { context, shape } => {
-                        if let Some(screen) = self.screens.get_mut(&context) {
-                            screen.pointer(around.client, shape.as_ref());
+                        Event::Pointer { context, shape } => {
+                            if let Some(screen) = self.screens.get_mut(&context) {
+                                screen.pointer(around.client, shape.as_ref());
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    Event::Sound { frames } => {
-                        self.pacing.taken(frames.len());
-                        let played = self.speaker.as_mut().map(|playback| playback.play(frames));
-                        if let Some(Err(why)) = played {
-                            self.speaker_failed(why);
+                        Event::Sound { frames } => {
+                            self.pacing.taken(frames.len());
+                            let played =
+                                self.speaker.as_mut().map(|playback| playback.play(frames));
+                            if let Some(Err(why)) = played {
+                                self.speaker_failed(why);
+                            }
+                            continue;
                         }
-                        continue;
+                        Event::Silent => {
+                            self.pacing.fell_silent();
+                            self.tell_speaker();
+                            continue;
+                        }
+                        Event::Debug(ref said) => {
+                            relaying = self
+                                .debugging
+                                .as_mut()
+                                .filter(|_| shown)
+                                .and_then(|win| debugging::heard(win, said));
+                            continue;
+                        }
+                        ref event => Telling::of(event),
                     }
-                    Event::Silent => {
-                        self.pacing.fell_silent();
-                        self.tell_speaker();
-                        continue;
-                    }
-                    Event::Debug(ref said) => {
-                        relaying = self
-                            .debugging
-                            .as_mut()
-                            .filter(|_| shown)
-                            .and_then(|win| debugging::heard(win, said));
-                        continue;
-                    }
-                    ref event => Telling::of(event),
-                },
+                }
                 Err(why) => {
                     let running: Vec<String> =
                         host.running().map(|(_, line)| task_line(line)).collect();
@@ -785,6 +814,7 @@ impl Session {
             paused: false,
             busy: false,
         });
+        self.owed = true;
     }
 
     fn shown(&mut self, around: &mut Around<'_>, context: Context, screen: Screen) {
@@ -922,7 +952,7 @@ impl Session {
 
     /// The desktop refused to make `window`: where it was one of its screens',
     /// that screen let go, and said.
-    pub fn screen_refused(&mut self, window: u64) {
+    pub fn screen_refused(&mut self, window: u64, errno: Errno) {
         let refused = self
             .screens
             .iter()
@@ -930,9 +960,10 @@ impl Session {
             .map(|(&context, _)| context);
         if let Some(context) = refused {
             self.screens.remove(&context);
-            self.note(String::from(
-                "A screen's window could not be opened: the desktop refused it.",
-            ));
+            let said =
+                format!("A screen's window could not be opened: the desktop refused it ({errno}).");
+            tairix_log::info(&LogSink, tairix_riscos_app::events::SCREEN_REFUSED, &said);
+            self.note(said);
         }
     }
 

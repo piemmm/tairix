@@ -141,8 +141,8 @@ These are settled. A change that contradicts one stops and asks (§15.7).
    context from the unit's interrupt — never polled — or, for a unit whose
    master's interrupt is its driver's (`plans/GPU.md` GP9.4), at each of the
    owner's requests to it; it is recorded with a stable event id, and charged to its stream's budget; a stream that exhausts it is
-   blocked and its node marked `Offline`. The driver sees DMA fail; the kernel
-   never stops for a device's fault.
+   blocked and its node marked `Offline` until the block is lifted. The
+   driver sees DMA fail; the kernel never stops for a device's fault.
 
 10. **ATS is denied and PASID is not offered.** A device with ATS presents
     addresses the unit does not translate, so the unit is told to refuse

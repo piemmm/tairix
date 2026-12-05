@@ -34,8 +34,9 @@ use tairix_inline::ArrayVec;
 use tairix_kernel_iommu_api::{
     drain_in_batches, reach_bits, wait_for, Access, Binding, Bindings, Block, Clock, Command,
     CommandQueue, Completion, DomainId, DomainMap, Fault, FaultBatch, FaultRoute, Ids, Invalidator,
-    IoPageTable, IommuError, IommuUnit, PageSpan, QueueRegisters, Reach, Stage, Table, TableMemory,
-    Tables, UnitProfile, FAULT_QUEUE_RECORDS, MAX_ROOT_ORDER, PAGE_INVALIDATIONS, TABLE_BYTES,
+    IoPageTable, IommuError, IommuUnit, LostFaults, PageSpan, QueueRegisters, Reach, Stage, Table,
+    TableMemory, Tables, UnitProfile, FAULT_QUEUE_RECORDS, MAX_ROOT_ORDER, PAGE_INVALIDATIONS,
+    TABLE_BYTES,
 };
 use tairix_sync::{SpinLock, SpinLockGuard};
 
@@ -125,6 +126,7 @@ pub struct Smmuv3Unit<'f, R: Registers> {
     lifecycle: SpinLock<Lifecycle>,
     domains: DomainMap<DomainState<'f>>,
     events: SpinLock<EventQueue>,
+    lost: LostFaults,
 }
 
 /// The register window, held for one access or one handshake, with what this
@@ -354,6 +356,7 @@ impl<'f, R: Registers> Smmuv3Unit<'f, R> {
             }),
             domains: DomainMap::new(),
             events: SpinLock::new(EventQueue { events, cons: 0 }),
+            lost: LostFaults::new(),
         };
         // From here the unit may hold the tables' addresses, so a failure
         // keeps them.
@@ -501,14 +504,14 @@ impl<'f, R: Registers> Smmuv3Unit<'f, R> {
             for (word, &value) in entry.iter().enumerate().skip(1) {
                 slot.write(&self.memory, word, value)?;
             }
-            slot.publish(&self.memory);
+            slot.publish(&self.memory)?;
             tairix_dma_barrier::dma_wmb();
             let forget = self.forget_stream(stream, linked);
             self.run(forget)?;
         }
         let (slot, _) = life.streams.slot(&self.memory, stream)?;
         slot.write(&self.memory, 0, entry[0])?;
-        slot.publish(&self.memory);
+        slot.publish(&self.memory)?;
         Ok(linked)
     }
 
@@ -535,6 +538,11 @@ impl<'f, R: Registers> Smmuv3Unit<'f, R> {
         tairix_dma_barrier::dma_rmb();
         let wrap = 1u32 << self.event_bits;
         let index = (wrap << 1) - 1;
+        // The overflow flag toggles at each overflow the consumer has not
+        // acknowledged.
+        if (queue.cons ^ prod) & regs::EVENTQ_OVERFLOW != 0 {
+            self.lost.count(1);
+        }
         let mut cons = (queue.cons & index) | (prod & regs::EVENTQ_OVERFLOW);
         while cons & index != prod & index && !batch.is_full() {
             let slot = (cons & (wrap - 1)) as usize * EVENT_WORDS;
@@ -715,8 +723,11 @@ impl StreamTable {
                         memory.free(table);
                         return Err(err);
                     }
-                    memory.publish_block(level1, index as usize, 1);
+                    let published = memory.publish_block(level1, index as usize, 1);
+                    // Kept once linked, so a descriptor the walker may find
+                    // never names a freed table.
                     let _ = tables.try_insert(index, table);
+                    published?;
                     linked = true;
                 }
                 let table = tables.get(&index).ok_or(IommuError::Hardware)?;
@@ -735,7 +746,7 @@ impl Slot<'_> {
         }
     }
 
-    fn publish(&self, memory: &TableMemory<'_>) {
+    fn publish(&self, memory: &TableMemory<'_>) -> Result<(), IommuError> {
         match *self {
             Self::Linear(block, first) => memory.publish_block(block, first, STE_WORDS),
             Self::Table(table, first) => memory.publish(table, first, STE_WORDS),
@@ -979,6 +990,10 @@ impl<R: Registers> IommuUnit for Smmuv3Unit<'_, R> {
     /// At most one queue's worth of events per call, each batch reaching
     /// `sink` with the unit unlocked, since what it does about a fault may be
     /// to call back in.
+    fn take_lost_faults(&self) -> u64 {
+        self.lost.take()
+    }
+
     fn drain_faults(&self, sink: &mut dyn FnMut(Fault)) -> bool {
         drain_in_batches(1 << self.event_bits, |batch| self.take_events(batch), sink)
     }
@@ -995,13 +1010,16 @@ impl<R: Registers> Smmuv3Unit<'_, R> {
             input_bits: self.input_bits,
             output: self.output,
         });
-        for (word, value) in words.into_iter().enumerate() {
-            if let Err(err) = self.memory.write(&table, word, value) {
-                self.memory.free(table);
-                return Err(err);
-            }
+        let written = words
+            .into_iter()
+            .enumerate()
+            .try_for_each(|(word, value)| self.memory.write(&table, word, value))
+            .and_then(|()| self.memory.publish(&table, 0, STE_WORDS));
+        // Nothing names the descriptor yet, so it goes straight back.
+        if let Err(err) = written {
+            self.memory.free(table);
+            return Err(err);
         }
-        self.memory.publish(&table, 0, STE_WORDS);
         tairix_dma_barrier::dma_wmb();
         Ok(table)
     }

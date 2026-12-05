@@ -2,9 +2,16 @@
 //! (`plans/RISCOS-EMULATOR.md` §14 RO32): the desktop queues each folder a
 //! launch boots just before the target it is booted for, so each waits for
 //! that target, and a launch one of whose folders was lost is let go whole
-//! rather than run without it. A read of the queue ends drained or with a
-//! target lost; either way what waits is let go, and nothing lost reaches
-//! the next launch.
+//! rather than run without it. An error answer lets what waits go, as the
+//! queue's end does, and nothing lost reaches the next launch. An error that
+//! stops the read part way through a group leaves the group's rest queued,
+//! and the next read launches it without the folders let go here — a
+//! document, say, without its claimant: only a desktop transport failure
+//! does that, rare enough to run what is left rather than drop it.
+//!
+//! The desktop hands an application's next group over only once told that
+//! everything read was taken ([`Taking`]), so none of its grants can be a
+//! delegation of the last still pending.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -151,7 +158,9 @@ pub struct Gathering {
 
 impl Gathering {
     /// `answer`, the queue's next, taken, each delegation it lets go handed
-    /// to `release`: a target lost ends the read, as the queue drained does.
+    /// to `release`. An error lets what was gathered go as the queue's end
+    /// does, whether it stopped the read or was a path, image or pane the
+    /// client could not own, which falls between groups.
     pub fn answered(
         &mut self,
         answer: Result<Option<Target>, Errno>,
@@ -226,6 +235,78 @@ impl Gathering {
             release(app.handle);
         }
         Opened::NeverCame
+    }
+}
+
+/// The claimant among `booted`, a launch's folders as taken, `role` saying
+/// what each is to it, taken out of them: the application a document is run
+/// by, booted after the rest, just before the document.
+pub fn claimant<A>(booted: &mut Vec<A>, role: impl Fn(&A) -> RiscOsRole) -> Option<A> {
+    let at = booted
+        .iter()
+        .position(|app| role(app) == RiscOsRole::Claimant)?;
+    Some(booted.remove(at))
+}
+
+/// Whether the desktop is owed word that everything its opens handed over
+/// was taken: a target read since it was last told, the queue then read to
+/// its end, and no take or close on the file worker still under way. It
+/// hands an application's next group over only once told.
+#[derive(Default)]
+pub struct Taking {
+    /// A target came since the desktop was last told.
+    pulled: bool,
+    /// The last answer was the queue's end.
+    drained: bool,
+    /// The takes and closes asked of the file worker and not yet done.
+    outstanding: usize,
+    /// The last telling was refused, and that was said.
+    refused: bool,
+}
+
+impl Taking {
+    /// An answer of the queue taken.
+    pub fn answered(&mut self, answer: &Result<Option<Target>, Errno>) {
+        match answer {
+            Ok(Some(_)) => {
+                self.pulled = true;
+                self.drained = false;
+            }
+            Ok(None) => self.drained = true,
+            Err(_) => self.drained = false,
+        }
+    }
+
+    /// A take or a close asked of the file worker: what an open handed over
+    /// is redeemed or let go only once each is done.
+    pub fn asked(&mut self) {
+        self.outstanding = self.outstanding.saturating_add(1);
+    }
+
+    /// A take or a close done.
+    pub fn done(&mut self) {
+        self.outstanding = self.outstanding.saturating_sub(1);
+    }
+
+    /// Whether the desktop is owed word now.
+    #[must_use]
+    pub const fn owed(&self) -> bool {
+        self.pulled && self.drained && self.outstanding == 0
+    }
+
+    /// The desktop told, as `sent` says: owed nothing once it was; else
+    /// still owed, and the refusal to say where none has been since the
+    /// desktop was last told.
+    #[must_use]
+    pub fn told(&mut self, sent: Result<(), Errno>) -> Option<Errno> {
+        match sent {
+            Ok(()) => {
+                self.pulled = false;
+                self.refused = false;
+                None
+            }
+            Err(errno) => (!core::mem::replace(&mut self.refused, true)).then_some(errno),
+        }
     }
 }
 
@@ -370,5 +451,86 @@ mod tests {
             [3, 4],
             "those not yet redeemed, what it runs among them"
         );
+    }
+
+    /// A launch one of whose folders was lost is let go whole, every
+    /// delegation it holds released, and the next launch is not.
+    #[test]
+    fn a_launch_that_lost_a_folder_is_let_go_whole_and_the_next_is_not() {
+        let mut gathering = Gathering::default();
+        answered(
+            &mut gathering,
+            Ok(Some(application(1, RiscOsRole::Claimant))),
+        );
+        gathering.lost = true;
+        let (opened, released) = answered(&mut gathering, Ok(Some(document(2))));
+        assert!(matches!(opened, Opened::Lost));
+        assert_eq!(released, [1, 2]);
+        let (opened, released) = answered(&mut gathering, Ok(Some(document(3))));
+        assert_eq!(launch(opened), Some((vec![], 3)));
+        assert!(released.is_empty());
+    }
+
+    /// A document's claimant is taken out of the folders its launch boots,
+    /// the rest keeping their order.
+    #[test]
+    fn a_document_s_claimant_is_taken_out_of_what_its_launch_boots() {
+        let mut booted = vec![
+            app(1, RiscOsRole::Resource),
+            app(2, RiscOsRole::Claimant),
+            app(3, RiscOsRole::Resource),
+        ];
+        let taken = claimant(&mut booted, |app| app.role).map(|app| app.handle);
+        assert_eq!(taken, Some(2));
+        let left: Vec<u64> = booted.iter().map(|app| app.handle).collect();
+        assert_eq!(left, [1, 3]);
+        assert!(claimant(&mut booted, |app| app.role).is_none());
+    }
+
+    /// The desktop is owed word once the queue was read to its end and every
+    /// take and close set going is done, and nothing more once told.
+    #[test]
+    fn the_desktop_is_told_once_the_queue_is_read_and_every_take_is_done() {
+        let mut taking = Taking::default();
+        taking.answered(&Ok(Some(document(1))));
+        taking.asked();
+        assert!(!taking.owed(), "more may come");
+        taking.answered(&Ok(None));
+        assert!(!taking.owed(), "its take is under way");
+        taking.done();
+        assert!(taking.owed());
+        assert_eq!(taking.told(Ok(())), None);
+        assert!(!taking.owed(), "told");
+    }
+
+    /// A read of nothing owes nothing, and one an error stopped owes nothing
+    /// until a later read reaches the queue's end.
+    #[test]
+    fn a_read_of_nothing_or_stopped_short_owes_the_desktop_nothing_yet() {
+        let mut taking = Taking::default();
+        taking.answered(&Ok(None));
+        assert!(!taking.owed(), "nothing came");
+        taking.answered(&Ok(Some(document(1))));
+        taking.answered(&Err(Errno::NotSupported));
+        assert!(!taking.owed(), "the group's rest is still queued");
+        taking.answered(&Ok(None));
+        assert!(taking.owed());
+    }
+
+    /// A refused telling is said once and tried again until it is taken; a
+    /// later refusal is said afresh.
+    #[test]
+    fn a_refused_telling_is_said_once_and_owed_until_taken() {
+        let mut taking = Taking::default();
+        let refused = Err(Errno::WouldBlock);
+        for handle in [1, 2] {
+            taking.answered(&Ok(Some(document(handle))));
+            taking.answered(&Ok(None));
+            assert_eq!(taking.told(refused), Some(Errno::WouldBlock));
+            assert!(taking.owed(), "owed still");
+            assert_eq!(taking.told(refused), None, "said once");
+            assert_eq!(taking.told(Ok(())), None);
+            assert!(!taking.owed());
+        }
     }
 }

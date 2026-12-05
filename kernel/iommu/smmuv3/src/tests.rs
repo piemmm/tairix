@@ -6,7 +6,7 @@ use std::vec::Vec;
 use tairix_kernel_iommu_api::conformance::{self, Fixture, TranslationProbe};
 use tairix_kernel_iommu_api::hostmem::HostFrames;
 use tairix_kernel_iommu_api::{
-    Clock, Domain, Fault, FaultReason, FaultRoute, IommuError, IommuUnit, IO_PAGE_SIZE,
+    Clock, Direction, Domain, Fault, FaultReason, FaultRoute, IommuError, IommuUnit, IO_PAGE_SIZE,
 };
 
 use super::*;
@@ -212,7 +212,7 @@ fn bring_up_aborts_everything_until_translation_is_ours_and_then_blocks_every_st
         [Fault {
             stream: STREAMS[0],
             iova: 0,
-            write: false,
+            direction: None,
             reason: FaultReason::Blocked,
         }]
     );
@@ -489,7 +489,7 @@ fn an_unsupported_transaction_is_recorded_against_its_address() {
         [Fault {
             stream: 5,
             iova: 0x7000_0000,
-            write: true,
+            direction: Some(Direction::Write),
             reason: FaultReason::Malformed,
         }]
     );
@@ -545,19 +545,19 @@ fn events_drain_as_faults_in_batches_and_an_overflow_is_acknowledged() {
             Fault {
                 stream: 7,
                 iova: 0x4000_1000,
-                write: true,
+                direction: Some(Direction::Write),
                 reason: FaultReason::Unmapped,
             },
             Fault {
                 stream: 8,
                 iova: 0x4000_5000,
-                write: true,
+                direction: Some(Direction::Write),
                 reason: FaultReason::Denied,
             },
             Fault {
                 stream: 9,
                 iova: 0x9000,
-                write: true,
+                direction: Some(Direction::Write),
                 reason: FaultReason::Translated,
             },
         ]
@@ -570,6 +570,8 @@ fn events_drain_as_faults_in_batches_and_an_overflow_is_acknowledged() {
         drained, slots,
         "the wrap bit lets every slot hold a record; the rest overflowed"
     );
+    assert_eq!(unit.take_lost_faults(), 1, "the overflow counts one lost");
+    assert_eq!(unit.take_lost_faults(), 0, "told once");
     model.raise(1, event::ACCESS, 7, 0);
     let mut after = Vec::new();
     unit.drain_faults(&mut |fault| after.push(fault));

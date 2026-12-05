@@ -3453,7 +3453,9 @@ beyond it. Tier 1 is built.
   (`MACHINE_BOUNDARY`, 39 005).
 - **Outside machine mode** the chips' absence stops a privileged access to any
   of their addresses the layout maps nothing at, named the same way,
-  `which only machine mode models`. A page the layout maps keeps its own
+  `which only machine mode models`, in every session but a 32-bit one: RISC
+  OS 5's layout admits no 26-bit code, so its programs' accesses abort as on
+  RISC OS 5's own machines. A page the layout maps keeps its own
   answer, a permission abort included, and so does a stack's guard page, whose
   overrun faults as it always has. Where the program ran 26-bit and was
   handed over, the front end asks whether to run it again in machine mode: it
@@ -3461,7 +3463,10 @@ beyond it. Tier 1 is built.
   with its claimant's, until the program's task ends, and hands that to a new
   machine-mode session, where a document runs by its claimant's `!Run`. A
   question the desktop will not show is let go at once, and the session's
-  window says so.
+  window says so. A program that only assumes an Archimedes's layout — screen
+  memory ending at `&2000000`, say — touches no chip and is offered nothing;
+  its application is given *Machine Mode* in advance, from its folder's
+  context menu.
 - **Known differences.** A single colour change inside a frame shows from
   the next frame, where hardware would split the frame it lands in. A frame
   no part of RISC OS holds shows as zeros. `OS_ReadMemMapInfo` still answers
@@ -3482,9 +3487,11 @@ ends the session.
 - **Commands**, from the front end: first and once, the session's start — the
   guest's RAM, the decoded pages each processor keeps, the slot every launch
   is given, the real time, the zone's store and name, the keyboard, the
-  desktop font, the pressure band, and the platform — the layout 26-bit code
+  desktop font, the pressure band, the platform — the layout 26-bit code
   shares, RISC OS 5's own for a launch chosen 32-bit, or the machine modelled
-  in machine mode, whose own RAM bounds the guest's; run and hold, each
+  in machine mode, whose own RAM bounds the guest's — and the key the
+  session's caches hash a guest's choices under, which the front end draws,
+  as a canonical sandbox can draw no random bytes; run and hold, each
   applied as it comes; an input event for a context; the damage ring's oldest
   bytes given back; a relay's reply, or its failure; the boot, once; a launch,
   a new context running a command line of at most 1,023 characters, none a
@@ -3543,8 +3550,9 @@ nothing but its port to the front end and the ring in its share.
 
 - **The start.** The kernel is made from the session's start through the
   `Session` the worker's process gives — in `Run`, every crate's modules, the
-  VDU drivers, the shared session's layout and the zone, its store kept for
-  the worker's life — and the keyboard it names selected. A start whose store
+  VDU drivers, the shared session's layout, the zone, its store kept for the
+  worker's life, and the start's key for its caches — and the keyboard it
+  names selected. A start whose store
   the zone reader refuses, or that names a zone the store lacks, ends the
   worker as a violation.
 - **The boot** is the session's first launch: `filing::boot::start` as a
@@ -3628,11 +3636,15 @@ is asked, so a refusal is only ever the worker's doing. The model asks a
 launch or a quit only while fewer than `WAITING_MOST` wait, so an honest
 front end never sends what the worker would refuse.
 
-A session that ends is reported by its `Why` — the worker's end as the
-sandbox reads its exit, crashed, out of memory or killed, or what it sent
-that could not be believed — and the command lines of the contexts that were
-running. Nothing is restarted: a fresh worker would not be the world the user
-had.
+A session that ends is reported by its `Why` — the worker's own stop wherever
+its exit status names one, whether its stream's close or a command it could
+no longer take was seen first; else its end as the sandbox reads that exit,
+crashed, out of memory or killed; or what it sent that could not be believed
+— and the command lines of the contexts that were running. Nothing is
+restarted: a fresh worker would not be the world the user had. A worker still
+running at its session's end is killed and reaped once the kernel reports its
+exit, a child member of the front end's wait-set (`WaitSetReaper`), so no
+window waits out a machine's teardown.
 
 ### The front end's side
 
@@ -3683,11 +3695,15 @@ font; the settings writer commits the settings.
 - **RISC OS applications.** The desktop hands an application folder over as a
   subtree, with the resource applications and a document's claimant its launch
   boots, as one group the front end takes whole or lets go whole
-  (`tairix_riscos_app::launch`). Each folder becomes a disc of the session's
-  own, the same disc when handed over again; each `!Boot` the session has not
-  yet run runs, given the least slot, its task waited for before the next
-  line, then the application's `!Run` or the document. A `!Boot` counts as run
-  once its line has, so one refused runs at the folder's next launch. An
+  (`tairix_riscos_app::opening`). Once every group it read is taken and every
+  grant it let go released, it tells the desktop, which hands the
+  application's next group over only then, so no grant in it can be one still
+  pending. Each folder becomes a disc of the session's own, the same disc when
+  handed over again; each `!Boot` the session has not yet run runs, given the
+  least slot, its task waited for before the next line, then the
+  application's `!Run` or the document (`tairix_riscos_app::launches`). A
+  `!Boot` counts as run once its line has, so one refused runs at the folder's
+  next launch, and one reset holds the lines behind it again until it ends. An
   isolated session is handed the documents folder's `!Boot.Resources`
   applications read-only besides, in FileCore's order, as many as its discs
   leave room for. What the user chose for the application, or for a document's
@@ -3696,7 +3712,10 @@ font; the settings writer commits the settings.
   processor profile holds for every program its task runs — chosen 32-bit in
   an isolated session, that session is made in RISC OS 5's own layout.
   Accepting the offer to run a program again in machine mode remembers that
-  choice for an application the desktop's registry keeps.
+  choice for the application whose code ran — a document's claimant for a
+  document — where the desktop's registry keeps it, so that application and
+  the documents it claims run there from then on; the offer's question says
+  so, naming it.
 - **The icon bar.** The application's slot offers Info and Quit. Closing
   every window leaves it there; a click on the slot with none open opens the
   shared session's window again, and only Quit ends every session and the
@@ -3704,7 +3723,8 @@ font; the settings writer commits the settings.
 - **A session's window** is the Task Manager's: each task with its slot and
   screen memory and whether it is paused or busy, the guest's RAM and what
   the shared areas hold, the newest eight of its notes — what a launch failed
-  with, the boot's first four failures and how many more there were — and
+  with, an offer of machine mode that could not be made, the boot's first
+  four failures and how many more there were — and
   the commands — Run, Run in Shared Session, Pause or Resume and Quit for the
   task chosen, and Settings. A session that ends says why there and on
   standard error, with the tasks that were running, and is recorded.
@@ -3721,7 +3741,9 @@ font; the settings writer commits the settings.
   is hidden over a screen whose guest shows one. The window's bar holds its
   menu — Full Screen, Sharp or Smooth, Pause, and Reset, which ends the
   program and runs it again in the same window — since the secondary button
-  is the guest's Menu.
+  is the guest's Menu. A screen whose window the desktop refuses is said in
+  the session's window with the desktop's reason, and recorded
+  (`SCREEN_REFUSED`, 39 006).
 - **Input.** A screen takes the raw keyboard: each key's edge goes as its PC
   keyboard's low-level key number, a key with none going nowhere, and every
   key and button held is let go when the window loses the keyboard. Select,
@@ -3739,10 +3761,11 @@ font; the settings writer commits the settings.
   open, and the sessions, screens and form show what the store kept.
 - **The start.** A session starts with the time zone the desktop's clocks
   read, its store delegated by the desktop and read once; with the RISC OS
-  keyboard laid out as the desktop's keys are, the USA's; and with the
-  desktop's text as its desktop font, its size in sixteenths of a point
-  through its family's line box. A later desktop font and pressure band follow
-  to every session.
+  keyboard laid out as the desktop's keys are, the USA's; with the desktop's
+  text as its desktop font, its size in sixteenths of a point through its
+  family's line box; and with the key its caches hash under, which the file
+  worker draws as it starts the session's worker, a session it cannot key not
+  starting. A later desktop font and pressure band follow to every session.
 - **Sound.** Each running session has a speaker of its own: a 16-bit stereo
   `audio-v1` stream an audio worker of the program's own opens and closes, so
   neither the window loop nor the file worker waits on the audio service, at
@@ -3761,6 +3784,13 @@ font; the settings writer commits the settings.
   stream's notices the kernel will not watch — nothing else would tell the
   worker it wants more — plays silently and says so in its window; a refusal
   to rest them leaves it playing, said once.
+- **A session's start is recorded once its worker is first heard from**
+  (`SESSION_STARTED`), so a worker that ends at its beginning started nothing.
+- **The `riscos_qemu_aarch64` vertical** writes an Obey file at a terminal
+  that echoes and then waits at the supervisor prompt, runs it through the
+  bridge as the desktop hands a document over, and passes once the program's
+  screen is on the desktop; a refused screen or the session ending first
+  fails it.
 
 ## The reference harness
 

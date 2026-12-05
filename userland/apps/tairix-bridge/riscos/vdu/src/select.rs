@@ -601,6 +601,9 @@ fn apply(
     let bank: u32 = if shadow { 2 } else { 1 };
     vdu.screen.format = format;
     vdu.screen.named = named;
+    if vdu.screen.frame_rate != resolved.frame_rate {
+        vdu.frames.rate_changed(os.now(), vdu.screen.frame_rate);
+    }
     vdu.screen.frame_rate = resolved.frame_rate;
     vdu.screen.own_bank = bank;
     vdu.screen.set_bank(true, bank);

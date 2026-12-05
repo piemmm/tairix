@@ -178,8 +178,13 @@ pub const INTR2_MASK_CLR: usize = 0x14;
 
 /// How much of the discovered register window the controller reaches: up to
 /// and including its last vector register.
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 const REGISTERS_LEN: u64 = (INTR2_BASE + INTR2_MASK_CLR) as u64 + 4;
+
+/// Whether a register window at `base`, `len` bytes long, holds every register
+/// the controller reaches, each a 32-bit word it can read whole.
+fn reaches_its_registers(base: u64, len: u64) -> bool {
+    len >= REGISTERS_LEN && base.is_multiple_of(core::mem::align_of::<u32>() as u64)
+}
 
 /// All-ones word: mask or clear every vector at once during init.
 const ALL_VECTORS: u32 = 0xFFFF_FFFF;
@@ -418,11 +423,12 @@ pub struct VolatileMsiMmio;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 impl MsiMmio for VolatileMsiMmio {
     fn read32(&self, offset: usize) -> u32 {
-        // SAFETY: `offset` is one of this module's register offsets, all
-        // within the first `REGISTERS_LEN` bytes of the discovered window,
-        // which `configure_from_fdt` checked the window spans and the
-        // direct map types as registers; `current()` is that window's
-        // physical base, published before the controller reaches the block.
+        // SAFETY: `offset` is one of this module's word offsets, all within
+        // the first `REGISTERS_LEN` bytes of the discovered window, which
+        // `configure_from_fdt` checked the window spans from a word-aligned
+        // base and the direct map types as registers at that alignment;
+        // `current()` is that base, published before the controller reaches
+        // the block.
         unsafe { core::ptr::read_volatile(crate::paging::mmio(current() + offset) as *const u32) }
     }
     fn write32(&self, offset: usize, value: u32) {
@@ -439,13 +445,14 @@ static CONTROLLER: BrcmMsiController<VolatileMsiMmio> = BrcmMsiController::new(V
 
 /// Point [`CONTROLLER`] at the `brcm,bcm2711-pcie` node `fdt` describes and
 /// record the INTID its MSI controller raises; [`None`] for a tree with no
-/// such node, or whose register window the direct map does not type as
-/// registers. Once: the base and the parent are published through atomics.
+/// such node, or whose register window is too short, off a word boundary, or
+/// not typed as registers by the direct map. Once: the base and the parent
+/// are published through atomics.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn configure_from_fdt(fdt: &crate::fdt::Fdt<'_>) -> Option<&'static dyn MsiMultiplexer> {
     let pcie = crate::platform::pcie_bringup(fdt)?;
     let parent = crate::platform::pcie_msi_intid(fdt)?;
-    if pcie.regs_len < REGISTERS_LEN
+    if !reaches_its_registers(pcie.regs_phys, pcie.regs_len)
         || crate::paging::registers_virt(pcie.regs_phys, REGISTERS_LEN).is_none()
     {
         return None;
@@ -685,5 +692,19 @@ mod tests {
     #[test]
     fn pending_vectors_empty_status_yields_nothing() {
         assert_eq!(pending_vectors(0).count(), 0);
+    }
+
+    #[test]
+    fn a_window_short_of_the_vector_registers_or_off_a_word_is_refused() {
+        const BASE: u64 = 0xfd50_0000;
+        assert!(reaches_its_registers(BASE, REGISTERS_LEN));
+        assert!(
+            !reaches_its_registers(BASE, REGISTERS_LEN - 4),
+            "short of the last vector register"
+        );
+        assert!(
+            !reaches_its_registers(BASE + 2, REGISTERS_LEN),
+            "off a word boundary"
+        );
     }
 }

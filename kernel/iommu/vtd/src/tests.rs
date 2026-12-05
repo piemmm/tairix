@@ -6,8 +6,8 @@ use std::vec::Vec;
 use tairix_kernel_iommu_api::conformance::{self, Fixture, InterruptProbe, TranslationProbe};
 use tairix_kernel_iommu_api::hostmem::HostFrames;
 use tairix_kernel_iommu_api::{
-    Clock, Domain, Fault, FaultReason, InterruptRemapping, InterruptSource, InterruptTarget,
-    IommuError, IommuUnit, TableCoherence,
+    Clock, Direction, Domain, Fault, FaultReason, InterruptRemapping, InterruptSource,
+    InterruptTarget, IommuError, IommuUnit, TableCoherence,
 };
 
 use super::*;
@@ -253,8 +253,9 @@ fn a_constructor_that_fails_gives_back_what_it_took() {
 fn a_non_snooping_walker_gets_every_table_written_back() {
     struct Recorder(SpinLock<Vec<(u64, usize)>>);
     impl TableCoherence for Recorder {
-        fn write_back(&self, phys: u64, len: usize) {
+        fn write_back(&self, phys: u64, len: usize) -> Result<(), IommuError> {
             self.0.lock().push((phys, len));
+            Ok(())
         }
     }
     let frames = HostFrames::new(0x1_0000_0000);
@@ -352,10 +353,10 @@ fn a_refused_access_is_decoded_cleared_and_reported_once() {
     assert_eq!(faults.len(), 2);
     assert_eq!(faults[0].stream, 0x00A8);
     assert_eq!(faults[0].iova, 0x1234_5000);
-    assert!(faults[0].write);
+    assert_eq!(faults[0].direction, Some(Direction::Write));
     assert_eq!(faults[0].reason, FaultReason::Blocked);
     assert_eq!(faults[1].stream, 0x00B0);
-    assert!(!faults[1].write);
+    assert_eq!(faults[1].direction, Some(Direction::Read));
     let mut again = Vec::new();
     assert!(!unit.drain_faults(&mut |fault| again.push(fault)));
     assert!(again.is_empty());
@@ -376,6 +377,8 @@ fn an_overflow_of_the_fault_records_is_cleared_by_the_drain() {
     assert!(!unit.drain_faults(&mut |fault| faults.push(fault)));
     assert_eq!(faults.len(), 4, "the unit holds four records");
     assert_eq!(regs::low32(model.register(regs::FSTS)) & regs::FSTS_PFO, 0);
+    assert_eq!(unit.take_lost_faults(), 1, "the overflow counts one lost");
+    assert_eq!(unit.take_lost_faults(), 0, "told once");
     assert_eq!(model.access(0x0040, 0x7000, false), None);
     let mut after = Vec::new();
     assert!(!unit.drain_faults(&mut |fault| after.push(fault.iova)));
@@ -559,10 +562,10 @@ fn fault_records_decode_their_stream_address_access_and_reason() {
     let write_blocked = decode_fault(0x1234_5678, (1 << 63) | (0x2 << 32) | 0x00A8);
     assert_eq!(write_blocked.stream, 0x00A8);
     assert_eq!(write_blocked.iova, 0x1234_5000);
-    assert!(write_blocked.write);
+    assert_eq!(write_blocked.direction, Some(Direction::Write));
     assert_eq!(write_blocked.reason, FaultReason::Blocked);
     let read_unmapped = decode_fault(0, (1 << 63) | FAULT_T1 | (0x6 << 32));
-    assert!(!read_unmapped.write);
+    assert_eq!(read_unmapped.direction, Some(Direction::Read));
     assert_eq!(read_unmapped.reason, FaultReason::Unmapped);
     assert_eq!(decode_fault(0, 0x9 << 32).reason, FaultReason::Malformed);
     assert_eq!(decode_fault(0, 0xD << 32).reason, FaultReason::Translated);
@@ -572,7 +575,7 @@ fn fault_records_decode_their_stream_address_access_and_reason() {
         assert_eq!(refused.iova, 0x0123, "the entry the request named");
     }
     assert_eq!(decode_fault(0, 0x30 << 32).reason, FaultReason::Other(0x30));
-    assert!(!decode_fault(0, FAULT_T2).write);
+    assert_eq!(decode_fault(0, FAULT_T2).direction, Some(Direction::Read));
 }
 
 /// A range is flushed by page where the unit selects pages and one mask
@@ -1002,13 +1005,13 @@ fn a_refused_interrupt_is_reported_with_its_source_and_entry() {
             Fault {
                 stream: 0x18,
                 iova: 0,
-                write: true,
+                direction: Some(Direction::Write),
                 reason: FaultReason::Interrupt,
             },
             Fault {
                 stream: 0x20,
                 iova: u64::from(entry.entry),
-                write: true,
+                direction: Some(Direction::Write),
                 reason: FaultReason::Interrupt,
             },
         ]

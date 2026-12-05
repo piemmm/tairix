@@ -8,13 +8,14 @@
 //! work done while every context waits; a launch the machine has no room for
 //! refused; and a front end that breaks the protocol ending the session.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
 use tairix_fscopy::fixture::{Handle, Tree};
 use tairix_fscopy::tree::Roots;
+use tairix_hash::HashSeed;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_filing::hostfs::server::{Given, Server};
 use tairix_riscos_kernel::desktop::DesktopFont;
@@ -518,14 +519,17 @@ impl WorkerPort for TestPort {
 }
 
 /// A test's session: the real kernel's modules over a pressure the test
-/// never moves.
+/// never moves, keyed as the front end began it.
 struct TestSession {
     /// The bands the worker was told, in order.
     bands: Rc<RefCell<Vec<PressureBand>>>,
+    /// The key the session was configured with.
+    keyed: Rc<Cell<Option<HashSeed>>>,
 }
 
 impl Session for TestSession {
     fn config(&mut self, host: Box<dyn Host>, started: Started) -> Result<Config, Unconfigured> {
+        self.keyed.set(Some(started.cache_key));
         let chips = tairix_riscos_machine::chips(started.platform.machine());
         Ok(Config {
             model: started.platform.model(started.ceiling),
@@ -537,7 +541,7 @@ impl Session for TestSession {
             desktop_font: started.font,
             pressure: &tairix_reclaim::pressure::Unpressured,
             log: &tairix_log::DiscardSink,
-            cache_key: tairix_hash::HashSeed::UNKEYED,
+            cache_key: started.cache_key,
             show: None,
             chips: Some(chips.ok_or(Unconfigured::NoMemory)?),
         })
@@ -547,6 +551,9 @@ impl Session for TestSession {
         self.bands.borrow_mut().push(band);
     }
 }
+
+/// The key a test's front end begins its session with.
+const CACHE_KEY: HashSeed = HashSeed::from_words(0x5441_4952_6958_0001, 0x5441_4952_6958_0002);
 
 /// The start a test's front end sends first: a guest of 64 MiB, or the
 /// RAM of the machine machine mode models, each launch given `slot_bytes`.
@@ -563,6 +570,7 @@ fn begin(slot_bytes: u32, platform: Platform) -> Command<'static> {
         font: DesktopFont::SHIPPED,
         pressure: PressureBand::Normal,
         platform,
+        cache_key: CACHE_KEY,
     })
 }
 
@@ -578,6 +586,8 @@ struct Served {
     damaged_at: u64,
     /// The pressure bands the worker handed its session.
     bands: Vec<PressureBand>,
+    /// The key the session was configured with, once it was.
+    keyed: Option<HashSeed>,
 }
 
 /// How a test's front end is set up beside its script.
@@ -666,8 +676,10 @@ fn served(script: &[Command<'static>], fronting: Fronting<'_>) -> Served {
         front.borrow_mut().act(Act::Send(command));
     }
     let bands = Rc::new(RefCell::new(Vec::new()));
+    let keyed = Rc::new(Cell::new(None));
     let session = TestSession {
         bands: Rc::clone(&bands),
+        keyed: Rc::clone(&keyed),
     };
     let end = serve(TestPort(Rc::clone(&front)), share, session);
     let mut front = front.borrow_mut();
@@ -677,6 +689,7 @@ fn served(script: &[Command<'static>], fronting: Fronting<'_>) -> Served {
     );
     Served {
         bands: bands.take(),
+        keyed: keyed.get(),
         end,
         seen: std::mem::take(&mut front.seen),
         damaged_at: front.damaged_at,
@@ -764,6 +777,15 @@ fn a_launch_runs_its_command_shows_its_screen_and_ends_once_it_is_done() {
         "the text it drew among them"
     );
     assert_eq!(seen.last(), Some(&Seen::Ended(1, "exit 0".into())));
+}
+
+/// The session's caches are keyed as the front end began it: a sandboxed
+/// worker draws no key of its own.
+#[test]
+fn the_session_is_keyed_as_the_front_end_began_it() {
+    let served = served(&[Command::Run], Fronting::default());
+    assert_eq!(served.end, End::Closed);
+    assert_eq!(served.keyed.map(HashSeed::words), Some(CACHE_KEY.words()));
 }
 
 #[test]

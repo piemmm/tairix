@@ -7,11 +7,10 @@
 //! application is handed the same authority whichever surface the user
 //! opened the document from.
 
-use alloc::vec::Vec;
-
-use tairix_abi::fs::{is_riscos_application_name, DirEntries, RISCOS_RUN_FILE};
+use tairix_abi::fs::is_riscos_application_name;
 use tairix_abi::{Errno, DOCUMENT_ROLE_ARG, DOCUMENT_WRITABLE_ROLE_ARG, GRANT_EXTENT_INHERIT};
-use tairix_fsmeta::preset::acorn::host_name_index;
+#[cfg(feature = "rt")]
+use tairix_fsmeta::preset::acorn;
 
 /// The argument that tells a fresh launch it was handed a document on its
 /// standard input, and whether that document is open read-write.
@@ -76,44 +75,6 @@ pub fn application_place(path: &str) -> Result<(&str, &str), Errno> {
     Ok((tairix_path::dir_name(path), leaf))
 }
 
-/// Whether a RISC OS application folder holds the `!Run` RISC OS runs it by,
-/// found as HostFS finds a name: `exact`, the open of `!Run` itself, decides
-/// unless it found nothing, and only then is the folder `listed` for the one
-/// name RISC OS reads as it, ignoring case and a `,xxx` filetype suffix
-/// ([`host_name_index`]). Two such are none it could run.
-///
-/// # Errors
-///
-/// A refusal of `exact` other than [`Errno::NotFound`], one of `listed`, or a
-/// listing that does not decode.
-pub fn holds_run_file(
-    exact: Result<(), Errno>,
-    listed: impl FnOnce() -> Result<Vec<u8>, Errno>,
-) -> Result<bool, Errno> {
-    match exact {
-        Ok(()) => return Ok(true),
-        Err(Errno::NotFound) => {}
-        Err(err) => return Err(err),
-    }
-    let listing = listed()?;
-    let mut malformed = None;
-    let names = DirEntries::new(&listing)
-        .map_while(|record| match record {
-            Ok(record) => Some(record.name),
-            Err(err) => {
-                malformed = Some(err);
-                None
-            }
-        })
-        // A name that is not UTF-8 is none RISC OS could be given.
-        .filter_map(|name| core::str::from_utf8(name).ok());
-    let found = host_name_index(names, RISCOS_RUN_FILE.as_bytes());
-    match malformed {
-        Some(err) => Err(err),
-        None => Ok(matches!(found, Ok(Some(_)))),
-    }
-}
-
 /// Enter the RISC OS application folder at `path` from the folder it is in,
 /// with no final link followed.
 ///
@@ -142,20 +103,23 @@ pub enum Application {
 
 /// Open the RISC OS application folder at `path` to be handed over confined
 /// beneath itself, writable where the user may write it, where it holds the
-/// `!Run` that makes it runnable ([`holds_run_file`]).
+/// `!Run` that makes it runnable, found as HostFS finds a name
+/// ([`acorn::host_name_in`]): two alike are none it could run.
 ///
 /// # Errors
 ///
-/// As [`enter_application`], or the kernel's refusal to read the folder.
+/// As [`enter_application`], or the kernel's refusal to look in the folder,
+/// [`Errno::LimitExceeded`] among them for one listing more than
+/// [`acorn::LISTING_MOST`] entries where `!Run` is not spelt as it is.
 #[cfg(feature = "rt")]
 pub fn open_application(path: &str) -> Result<Application, Errno> {
     let folder = enter_application(path)?;
-    let exact = folder
-        .resolve(RISCOS_RUN_FILE.as_bytes(), false)
-        .map(drop)
-        .map_err(Errno::from_syscall);
-    if !holds_run_file(exact, || folder.read_all().map_err(Errno::from_syscall))? {
-        return Ok(Application::Folder);
+    match acorn::host_name_in(&folder, tairix_abi::fs::RISCOS_RUN_FILE.as_bytes()) {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(acorn::Unresolved::Ambiguous | acorn::Unresolved::BadName(_)) => {
+            return Ok(Application::Folder);
+        }
+        Err(acorn::Unresolved::Refused(err)) => return Err(err),
     }
     let writable = folder.as_file().access(tairix_abi::Access::WRITE).is_ok();
     Ok(Application::Runs(Opened {

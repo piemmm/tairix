@@ -81,6 +81,7 @@ impl VirtioHost for FrameRings<'_> {
 mod tests {
     use super::*;
     use crate::hostmem::HostFrames;
+    use crate::testunit::Unreachable;
 
     struct Stopped;
 
@@ -110,44 +111,10 @@ mod tests {
         assert_eq!(rings.now_ns(), 7);
     }
 
-    /// Hands out blocks whose CPU view it cannot give, counting what comes
-    /// back.
-    struct Unreachable<'f> {
-        frames: &'f HostFrames,
-        freed: core::sync::atomic::AtomicU32,
-    }
-
-    impl PageTableFrames for Unreachable<'_> {
-        fn alloc_table(&self) -> Option<tairix_arch_api::TableFrame> {
-            self.frames.alloc_table()
-        }
-
-        fn table_at(&self, phys: u64) -> Option<*mut [u64; tairix_arch_api::PAGE_TABLE_ENTRIES]> {
-            self.frames.table_at(phys)
-        }
-
-        fn free_table(&self, phys: u64) {
-            self.frames.free_table(phys);
-        }
-
-        fn alloc_block(&self, order: u32) -> Option<u64> {
-            self.frames.alloc_block(order)
-        }
-
-        fn free_block(&self, phys: u64, order: u32) {
-            self.freed
-                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            self.frames.free_block(phys, order);
-        }
-    }
-
     #[test]
     fn a_ring_whose_memory_cannot_be_seen_gives_it_back() {
         let frames = HostFrames::new(0x8000_0000);
-        let unreachable = Unreachable {
-            frames: &frames,
-            freed: core::sync::atomic::AtomicU32::new(0),
-        };
+        let unreachable = Unreachable::new(&frames);
         let rings = FrameRings::new(&unreachable, &Stopped);
         assert!(matches!(
             rings.alloc_dma_zeroed(4096),

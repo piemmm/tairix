@@ -855,6 +855,7 @@ pub const TARGETS: &[Target] = &[
                 "its::tests::a_service_firmware_left_on_that_never_stops_is_refused_and_draws_nothing",
                 "sidechannel::sidechannel_tests::",
                 "barrier_tests::every_block_moving_the_interrupt_mask_is_a_compiler_barrier",
+                "bcm2711_pm::tests::the_pinned_tree_s_v3d_names_the_line_the_block_holds",
             ],
             reason: "the first two spin a whole million-poll wait out through the model's locked \
                      register file — the redistributor wake, then the ITS quiesce — at half an \
@@ -865,10 +866,11 @@ pub const TARGETS: &[Target] = &[
                      reach no `unsafe` at all. The barrier pin reads the port's sources from \
                      disk, which the isolated stage refuses; it is a text search reaching no \
                      `unsafe`, and its recogniser stays interpreted through its synthetic \
-                     test. The crate's `real_dtb_probe` integration test is \
-                     excluded too: it reads the downloaded Pi 4 firmware blob from disk, which \
-                     the interpreter refuses under isolation before the test's own absent-file \
-                     skip can run",
+                     test. The crate's `real_dtb_probe` integration test and the PM block's \
+                     pinned-tree test are excluded too: each reads the downloaded Pi 4 firmware \
+                     blob from disk, which the interpreter refuses under isolation before the \
+                     test's own absent-file skip can run; the block's model tests stay \
+                     interpreted",
         },
         spread: Spread::Sharded(
             "interpreted, its tests cost eleven minutes in one process, most of it the \

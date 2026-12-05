@@ -1,5 +1,7 @@
 //! Translation faults and the budget that contains a device raising them.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use tairix_collections::HashMap;
 use tairix_hash::BuildFastHash;
 use tairix_inline::ArrayVec;
@@ -28,6 +30,66 @@ pub enum FaultReason {
     Other(u16),
 }
 
+/// Fault records a unit refused but kept none of, handed to the kernel once
+/// through [`crate::IommuUnit::take_lost_faults`]: a hardware queue's
+/// overflow counts one, as the hardware says only that it dropped some.
+#[derive(Debug, Default)]
+pub struct LostFaults(AtomicU64);
+
+impl LostFaults {
+    /// None lost yet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// `faults` more lost.
+    pub fn count(&self, faults: u64) {
+        self.0.fetch_add(faults, Ordering::Relaxed);
+    }
+
+    /// Those lost since this was last asked.
+    #[must_use]
+    pub fn take(&self) -> u64 {
+        self.0.swap(0, Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod lost_tests {
+    use super::LostFaults;
+
+    #[test]
+    fn faults_lost_are_handed_over_once() {
+        let lost = LostFaults::new();
+        lost.count(1);
+        lost.count(2);
+        assert_eq!(lost.take(), 3);
+        assert_eq!(lost.take(), 0, "taken once");
+    }
+}
+
+/// Which way a refused access went.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum Direction {
+    /// The device read.
+    Read,
+    /// The device wrote.
+    Write,
+}
+
+impl Direction {
+    /// A write where `write`, else a read: a record's one bit for it.
+    #[must_use]
+    pub const fn from_write(write: bool) -> Self {
+        if write {
+            Self::Write
+        } else {
+            Self::Read
+        }
+    }
+}
+
 /// One refused access, as the unit recorded it.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Fault {
@@ -37,8 +99,8 @@ pub struct Fault {
     /// remapping entry the request named, or the page of its message address
     /// from a unit that records no entry.
     pub iova: u64,
-    /// Whether the access was a write.
-    pub write: bool,
+    /// Which way the access went, where the unit's record says.
+    pub direction: Option<Direction>,
     /// Why it was refused.
     pub reason: FaultReason,
 }
@@ -212,6 +274,12 @@ impl FaultBudget {
         }
     }
 
+    /// Count `faults` the unit refused but kept no record of, its queue
+    /// full, so the next fault recorded reports them with those suppressed.
+    pub fn count_lost(&mut self, faults: u64) {
+        self.suppressed = self.suppressed.saturating_add(faults);
+    }
+
     /// Streams charged apart in this window.
     #[must_use]
     pub fn tracked(&self) -> usize {
@@ -361,6 +429,20 @@ mod tests {
         }
         assert_eq!(budget.charge(1, 1_000).verdict, FaultVerdict::Record);
         assert_eq!(budget.tracked(), 1, "the window ended every stream's count");
+    }
+
+    #[test]
+    fn faults_lost_before_a_drain_are_reported_with_the_next_record() {
+        let mut budget = budget();
+        budget.count_lost(3);
+        assert_eq!(
+            budget.charge(7, 0),
+            Charge {
+                verdict: FaultVerdict::Record,
+                suppressed: 3
+            }
+        );
+        assert_eq!(budget.charge(7, 1).suppressed, 0, "reported once");
     }
 
     #[test]

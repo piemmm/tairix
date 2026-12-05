@@ -10,9 +10,15 @@ pub const SESSION_ENDED: EventId = EventId(39_002);
 pub const WORKER_CONTAINED: EventId = EventId(39_003);
 /// A launch was placed in the shared session or an isolated one.
 pub const LAUNCH_PLACED: EventId = EventId(39_004);
+/// [`LAUNCH_PLACED`]'s message for a program the shared session runs.
+pub const PLACED_SHARED: &str = "TAIRiX Bridge: a program runs in the shared session";
+/// [`LAUNCH_PLACED`]'s message for a program an isolated session runs.
+pub const PLACED_ISOLATED: &str = "TAIRiX Bridge: a program runs in an isolated session";
 /// A program stopped at machine mode's boundary: the register it reached,
 /// and why.
 pub const MACHINE_BOUNDARY: EventId = EventId(39_005);
+/// The desktop refused a context's screen its window, and why.
+pub const SCREEN_REFUSED: EventId = EventId(39_006);
 
 #[cfg(test)]
 mod tests {
@@ -26,6 +32,7 @@ mod tests {
             WORKER_CONTAINED,
             LAUNCH_PLACED,
             MACHINE_BOUNDARY,
+            SCREEN_REFUSED,
         ] {
             assert!(tairix_log::registry::RISCOS.contains(id), "{id:?}");
         }

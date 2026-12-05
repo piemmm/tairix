@@ -21,14 +21,15 @@ pub(super) const CHUNK: u32 = 63;
 
 /// Moves `frame`'s copy below its area's base from the first place to the
 /// second: mapped at the second before it leaves the first, so it is never
-/// without a mapping, and left at the first where it cannot be mapped.
+/// without a mapping, and left at the first where it cannot be mapped. A
+/// copy already at the second stays.
 fn move_below(
     mmu: &mut Mmu,
     frame: Frame,
     places: Option<(u32, u32)>,
     access: Access,
 ) -> Result<(), MmuError> {
-    let Some((from, to)) = places else {
+    let Some((from, to)) = places.filter(|&(from, to)| from != to) else {
         return Ok(());
     };
     mmu.map(Table::Global, to, frame, access)?;

@@ -160,27 +160,33 @@ pub trait SessionTransport: Sized {
 /// never waits on the worker's teardown: a desktop takes a screensaver down at
 /// a key, and the saver may have half the machine's memory to give back.
 pub trait Reaper {
-    /// Reap `pid`, already told to end, away from the caller's thread.
-    fn reap(&self, pid: i64);
+    /// Take `pid`, already told to end, to reap away from the caller's thread.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot; the caller then waits for the worker itself.
+    fn reap(&self, pid: i64) -> Result<(), Errno>;
 }
 
 /// Let go of worker `pid`, already told to end, of which a non-blocking reap
-/// said `now`: answered at once when it has gone, else handed to `reaper` when
-/// there is one, else waited for with `wait`.
+/// said `now`: answered at once when it has gone, else handed to `reaper`
+/// where it takes it, else waited for with `wait`.
 pub fn let_go(
     pid: i64,
     now: tairix_abi::Reap,
     reaper: Option<&dyn Reaper>,
     wait: impl FnOnce(i64) -> Option<i32>,
 ) -> Option<i32> {
-    match (now, reaper) {
-        (tairix_abi::Reap::Exited(code), _) => Some(code),
-        (tairix_abi::Reap::Gone, _) => None,
-        (tairix_abi::Reap::Running, Some(elsewhere)) => {
-            elsewhere.reap(pid);
-            None
+    match now {
+        tairix_abi::Reap::Exited(code) => Some(code),
+        tairix_abi::Reap::Gone => None,
+        tairix_abi::Reap::Running => {
+            if reaper.is_some_and(|elsewhere| elsewhere.reap(pid).is_ok()) {
+                None
+            } else {
+                wait(pid)
+            }
         }
-        (tairix_abi::Reap::Running, None) => wait(pid),
     }
 }
 

@@ -30,10 +30,10 @@ use core::ops::Range;
 use tairix_arch_api::PageTableFrames;
 use tairix_kernel_iommu_api::{
     drain_in_batches, reach_bits, wait_for, Access, Binding, Bindings, Block, Clock, CommandQueue,
-    DomainId, DomainMap, Fault, FaultBatch, FaultReason, FaultRoute, FrameRun, Ids,
+    Direction, DomainId, DomainMap, Fault, FaultBatch, FaultReason, FaultRoute, FrameRun, Ids,
     InterruptRemapping, InterruptSource, InterruptTarget, Invalidator, IoPageTable, IommuError,
-    IommuUnit, PageSpan, QueueRegisters, Reach, Remapped, Table, TableCoherence, TableMemory,
-    UnitProfile, FAULT_QUEUE_RECORDS, IO_PAGE_SIZE, MESSAGE_WINDOW,
+    IommuUnit, LostFaults, PageSpan, QueueRegisters, Reach, Remapped, Table, TableCoherence,
+    TableMemory, UnitProfile, FAULT_QUEUE_RECORDS, IO_PAGE_SIZE, MESSAGE_WINDOW,
 };
 
 const _: () = assert!(
@@ -95,6 +95,7 @@ pub struct VtdUnit<'f, R: Registers> {
     domains: DomainMap<IoPageTable<'f, SecondLevel>>,
     /// The fault record after the last one drained.
     next_fault: SpinLock<usize>,
+    lost: LostFaults,
 }
 
 /// The register window, held for one access or one handshake, so a
@@ -219,6 +220,7 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
             }),
             domains: DomainMap::new(),
             next_fault: SpinLock::new(0),
+            lost: LostFaults::new(),
         };
         // From here the unit may hold the tables' addresses, so a failure
         // keeps them.
@@ -339,27 +341,28 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
     }
 
     /// Link a context table for `bus` from the root the first time a stream
-    /// on the bus is attached.
+    /// on the bus is attached, the root entry written back at every attach
+    /// so one whose write-back was refused is tried again.
     fn link_context_table(&self, life: &mut Lifecycle<'f>, bus: u8) -> Result<(), IommuError> {
-        if life.contexts[usize::from(bus)].is_some() {
-            return Ok(());
-        }
-        let table = self.memory.alloc()?;
         let slot = 2 * usize::from(bus);
-        let linked = self.memory.write(&life.root, slot + 1, 0).and_then(|()| {
-            self.memory.write(
-                &life.root,
-                slot,
-                (table.phys() & format::ADDRESS) | format::PRESENT,
-            )
-        });
-        if let Err(err) = linked {
-            self.memory.free(table);
-            return Err(err);
+        if life.contexts[usize::from(bus)].is_none() {
+            let table = self.memory.alloc()?;
+            let linked = self.memory.write(&life.root, slot + 1, 0).and_then(|()| {
+                self.memory.write(
+                    &life.root,
+                    slot,
+                    (table.phys() & format::ADDRESS) | format::PRESENT,
+                )
+            });
+            if let Err(err) = linked {
+                self.memory.free(table);
+                return Err(err);
+            }
+            // Kept once linked: a root entry the walker may find never names
+            // a freed table.
+            life.contexts[usize::from(bus)] = Some(table);
         }
-        self.memory.publish(&life.root, slot, 2);
-        life.contexts[usize::from(bus)] = Some(table);
-        Ok(())
+        self.memory.publish(&life.root, slot, 2)
     }
 
     /// Write stream `source`'s context entry: the high word first, so the
@@ -380,8 +383,7 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
         self.memory.write(table, slot + 1, high)?;
         tairix_dma_barrier::dma_wmb();
         self.memory.write(table, slot, low)?;
-        self.memory.publish(table, slot, 2);
-        Ok(())
+        self.memory.publish(table, slot, 2)
     }
 
     /// Clear stream `source`'s context entry, low word first.
@@ -394,8 +396,7 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
         self.memory.write(table, slot, 0)?;
         tairix_dma_barrier::dma_wmb();
         self.memory.write(table, slot + 1, 0)?;
-        self.memory.publish(table, slot, 2);
-        Ok(())
+        self.memory.publish(table, slot, 2)
     }
 
     /// Install into `domain`'s tables what `install` maps from `iova`, and
@@ -474,6 +475,7 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
         };
         // Nothing more is recorded while the overflow stands.
         if fsts & regs::FSTS_PFO != 0 {
+            self.lost.count(1);
             let _ = self.regs.lock().write32(regs::FSTS, regs::FSTS_PFO);
         }
         if fsts & regs::FSTS_PPF == 0 {
@@ -640,7 +642,7 @@ fn decode_fault(low: u64, high: u64) -> Fault {
     Fault {
         stream: regs::field(high, 0, 16),
         iova,
-        write: high & (FAULT_T1 | FAULT_T2) == 0,
+        direction: Some(Direction::from_write(high & (FAULT_T1 | FAULT_T2) == 0)),
         reason,
     }
 }
@@ -663,8 +665,7 @@ impl<R: Registers> VtdUnit<'_, R> {
         self.memory.write_block(&remap.table, slot + 1, irte[1])?;
         tairix_dma_barrier::dma_wmb();
         self.memory.write_block(&remap.table, slot, irte[0])?;
-        self.memory.publish_block(&remap.table, slot, 2);
-        Ok(())
+        self.memory.publish_block(&remap.table, slot, 2)
     }
 
     /// Clear entry `entry` of `remap`'s table, present bit first.
@@ -673,8 +674,7 @@ impl<R: Registers> VtdUnit<'_, R> {
         self.memory.write_block(&remap.table, slot, 0)?;
         tairix_dma_barrier::dma_wmb();
         self.memory.write_block(&remap.table, slot + 1, 0)?;
-        self.memory.publish_block(&remap.table, slot, 2);
-        Ok(())
+        self.memory.publish_block(&remap.table, slot, 2)
     }
 }
 
@@ -995,6 +995,10 @@ impl<R: Registers> IommuUnit for VtdUnit<'_, R> {
     /// only when PPF sets, so a call that stops with records left says so.
     /// Each batch reaches `sink` with the unit unlocked, since what it does
     /// about a fault may be to call back in.
+    fn take_lost_faults(&self) -> u64 {
+        self.lost.take()
+    }
+
     fn drain_faults(&self, sink: &mut dyn FnMut(Fault)) -> bool {
         let records = self.cap.fault_records();
         drain_in_batches(records, |batch| self.take_faults(records, batch), sink)

@@ -46,6 +46,8 @@
 //!   that fails, ends the worker with why.
 
 mod port;
+#[cfg(test)]
+mod tests;
 
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -54,6 +56,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use tairix_collections::{BitVec, OrderedMap};
+use tairix_hash::HashSeed;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_arm::cpu::Unmodelled;
 use tairix_riscos_filing::boot::{self, Report};
@@ -69,7 +72,7 @@ use tairix_riscos_kernel::swi::os::{environment, CHANGE_ENVIRONMENT, CLI};
 use tairix_riscos_kernel::swi::X;
 use tairix_riscos_vdu::display;
 use tairix_sandbox::session::ShareWrite;
-use tairix_sandbox::{Waited, WorkerPort};
+use tairix_sandbox::{ProtoError, Waited, WorkerPort};
 
 use crate::protocol::{
     Command, Context, Cursor, Ending, Error, Event, Platform, Screen, Shape, BOOT, SCREEN_MOST,
@@ -99,6 +102,9 @@ pub struct Started {
     pub pressure: PressureBand,
     /// What the session is.
     pub platform: Platform,
+    /// The key its caches hash what the guest chooses under, as the front end
+    /// drew it.
+    pub cache_key: HashSeed,
 }
 
 /// Why a session's kernel could not be configured.
@@ -600,7 +606,20 @@ struct Begun {
 
 /// The session's start, which the front end's first command must be.
 fn begun<P: WorkerPort>(port: &mut P) -> Result<Begun, End> {
-    let taken = port.recv(None, |payload| match Command::decode(payload) {
+    loop {
+        match start(port) {
+            Ok(Waited::Frame(begun)) => return begun,
+            // A read that brought part of the start: the rest follows it.
+            Ok(Waited::Nothing) => {}
+            Ok(Waited::Closed) => return Err(End::Closed),
+            Err(error) => return Err(End::Failed(error)),
+        }
+    }
+}
+
+/// One read towards the session's start.
+fn start<P: WorkerPort>(port: &mut P) -> Result<Waited<Result<Begun, End>>, ProtoError> {
+    port.recv(None, |payload| match Command::decode(payload) {
         Ok(Command::Begin(begin)) => {
             let zone = match begin.zone {
                 Some(zone) => {
@@ -622,6 +641,7 @@ fn begun<P: WorkerPort>(port: &mut P) -> Result<Begun, End> {
                     font: begin.font,
                     pressure: begin.pressure,
                     platform: begin.platform,
+                    cache_key: begin.cache_key,
                 },
                 slot_bytes: begin.slot_bytes,
                 real_time: begin.real_time,
@@ -630,12 +650,7 @@ fn begun<P: WorkerPort>(port: &mut P) -> Result<Begun, End> {
         }
         Ok(_) => Err(End::Violation("a session not started first")),
         Err(_) => Err(End::Violation("a command that does not decode")),
-    });
-    match taken {
-        Ok(Waited::Frame(begun)) => begun,
-        Ok(Waited::Nothing | Waited::Closed) => Err(End::Closed),
-        Err(error) => Err(End::Failed(error)),
-    }
+    })
 }
 
 /// The session served over `port`, its screens' lines in `share`: the

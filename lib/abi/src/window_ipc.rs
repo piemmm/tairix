@@ -3773,6 +3773,20 @@ pub enum WindowRequest {
     /// delegation the kernel minted *to this application*, so the number is
     /// useless to anyone else.
     TakeOpenTarget,
+    /// Say that every grant of every target this application has pulled is
+    /// redeemed or let go, so the session may hand over the next group.
+    ///
+    /// The kernel hands back the handle still pending when the same authority
+    /// is granted to the same process again, so a group sharing a folder with
+    /// one pulled but not yet redeemed would carry that handle, and one of the
+    /// two could not be taken. A group therefore goes only to an application
+    /// that has said this since the last, and only while nothing is queued
+    /// for it: said while a target is still queued, it holds the next group
+    /// back until said again once that one is pulled and taken.
+    ///
+    /// It names nothing: the caller's own pulls are the scope, and its
+    /// identity is kernel-attested.
+    OpenTargetsTaken,
     /// Ask the session to reach the live instance of the bundle whose entry
     /// binary is `run_path`, handing it `document` if the request names one.
     ///
@@ -3787,7 +3801,7 @@ pub enum WindowRequest {
     /// itself rather than the request silently doing nothing, and `Started`
     /// when the session started one holding a RISC OS launch; a RISC OS
     /// launch answers [`Errno::Busy`] until the desktop knows its installed
-    /// programs.
+    /// programs and has read what the user chose for RISC OS applications.
     ///
     /// **No authority crosses that the caller did not already hold.** The
     /// session opens nothing for the caller: `document`'s grant is minted by
@@ -4043,6 +4057,8 @@ const OP_OPEN_MENU: u16 = 14;
 const OP_RESTATE_MENU: u16 = 57;
 /// Wire operation discriminant of [`WindowRequest::TakeOpenTarget`].
 const OP_TAKE_OPEN_TARGET: u16 = 15;
+/// Wire operation discriminant of [`WindowRequest::OpenTargetsTaken`].
+const OP_OPEN_TARGETS_TAKEN: u16 = 62;
 /// Wire operation discriminant of [`WindowRequest::SetTooltip`].
 const OP_SET_TOOLTIP: u16 = 16;
 /// Wire operation discriminant of [`WindowRequest::HandOverLaunch`].
@@ -4406,6 +4422,10 @@ const PREVIEW_SCREENSAVER_MAX_WIRE_LEN: usize =
 /// The queue it pulls from is the calling application's, whose identity the
 /// kernel attests, so the frame names nothing.
 const TAKE_OPEN_TARGET_WIRE_LEN: usize = REQUEST_HEADER_LEN;
+
+/// Encoded size of a [`WindowRequest::OpenTargetsTaken`]: the header alone,
+/// for the reason a pull's is.
+const OPEN_TARGETS_TAKEN_WIRE_LEN: usize = REQUEST_HEADER_LEN;
 
 /// Byte offset of a [`WindowRequest::HandOverLaunch`]'s grant handle: zero
 /// when the hand-over names no document, which is what makes the document
@@ -4874,6 +4894,7 @@ impl WindowRequest {
             Self::OpenLayer { .. } => OPEN_LAYER_WIRE_LEN,
             Self::PlaceLayer { .. } => PLACE_LAYER_WIRE_LEN,
             Self::TakeOpenTarget => TAKE_OPEN_TARGET_WIRE_LEN,
+            Self::OpenTargetsTaken => OPEN_TARGETS_TAKEN_WIRE_LEN,
             Self::TakeMenuText { .. } => TAKE_MENU_TEXT_WIRE_LEN,
             Self::TakeAppBarText { .. } => TAKE_APP_BAR_TEXT_WIRE_LEN,
             Self::RevealDocument { .. } => REVEAL_DOCUMENT_WIRE_LEN,
@@ -5054,6 +5075,7 @@ impl WindowRequest {
             Self::OpenMenu { .. } => OP_OPEN_MENU,
             Self::RestateMenu { .. } => OP_RESTATE_MENU,
             Self::TakeOpenTarget => OP_TAKE_OPEN_TARGET,
+            Self::OpenTargetsTaken => OP_OPEN_TARGETS_TAKEN,
             Self::TakeMenuText { .. } => OP_TAKE_MENU_TEXT,
             Self::TakeAppBarText { .. } => OP_TAKE_APP_BAR_TEXT,
             Self::HandOverLaunch { .. } => OP_HAND_OVER_LAUNCH,
@@ -5263,6 +5285,7 @@ impl WindowRequest {
             // identity the kernel attests, or the seat's own read-only
             // store, so none carries an operand.
             Self::TakeOpenTarget
+            | Self::OpenTargetsTaken
             | Self::Connect
             | Self::QueryCursorSets
             | Self::QueryNotifySources
@@ -5683,6 +5706,9 @@ impl WindowRequest {
             | OP_GET_CLIPBOARD | OP_ACTIVATE_WINDOW => read_input_request(op, bytes),
             OP_TAKE_OPEN_TARGET => {
                 exact_len(bytes, TAKE_OPEN_TARGET_WIRE_LEN).map(|()| Self::TakeOpenTarget)
+            }
+            OP_OPEN_TARGETS_TAKEN => {
+                exact_len(bytes, OPEN_TARGETS_TAKEN_WIRE_LEN).map(|()| Self::OpenTargetsTaken)
             }
             OP_TAKE_MENU_TEXT => read_take_menu_text(bytes),
             OP_TAKE_APP_BAR_TEXT => read_take_app_bar_text(bytes),
@@ -10392,6 +10418,7 @@ pub fn encode_riscos_seen_reply(
 ///
 /// * The refusal the session stated.
 /// * [`Errno::BufferTooSmall`] for a short frame.
+/// * [`Errno::LengthOutOfRange`] for bytes past the choices.
 /// * [`Errno::OutOfRange`] for a zero key or choices outside their sets.
 pub fn decode_riscos_seen_reply(
     bytes: &[u8],
@@ -10399,6 +10426,9 @@ pub fn decode_riscos_seen_reply(
     crate::reply::decode_status_reply(bytes.get(..4).ok_or(Errno::BufferTooSmall)?)?;
     if bytes.len() < WINDOW_RISCOS_SEEN_REPLY_LEN {
         return Err(Errno::BufferTooSmall);
+    }
+    if bytes.len() > WINDOW_RISCOS_SEEN_REPLY_LEN {
+        return Err(Errno::LengthOutOfRange);
     }
     let key = core::num::NonZeroU32::new(read_u32(bytes, 4)).ok_or(Errno::OutOfRange)?;
     Ok((key, RiscOsChoices::from_wire([bytes[8], bytes[9]])?))
@@ -13462,6 +13492,7 @@ mod tests {
         visit(opening(&one_of_each_bare_row()));
         visit(opening(&widest_open_menu()));
         visit(WindowRequest::TakeOpenTarget);
+        visit(WindowRequest::OpenTargetsTaken);
         each_reach_request(&mut visit);
         visit(WindowRequest::SetTooltip {
             window_id: 3,
@@ -18202,6 +18233,24 @@ mod tests {
     }
 
     #[test]
+    fn saying_open_targets_are_taken_names_nothing_at_all() {
+        let request = WindowRequest::OpenTargetsTaken;
+        assert_eq!(request.wire_len(), super::OPEN_TARGETS_TAKEN_WIRE_LEN);
+        let frame = request.frame();
+        assert_eq!(WindowRequest::from_bytes(&frame), Ok(request));
+        let pull = WindowRequest::TakeOpenTarget.frame();
+        assert_ne!(
+            &frame[..],
+            &pull[..],
+            "an operation of its own, never a pull"
+        );
+
+        let mut smuggled = [0u8; super::OPEN_TARGETS_TAKEN_WIRE_LEN + 8];
+        smuggled[..super::OPEN_TARGETS_TAKEN_WIRE_LEN].copy_from_slice(&frame);
+        assert_eq!(WindowRequest::from_bytes(&smuggled), Err(Errno::BadMagic));
+    }
+
+    #[test]
     fn a_hand_over_carries_a_bundle_path_and_an_optional_document() {
         let bare = WindowRequest::HandOverLaunch {
             run_path: sample_run_path(),
@@ -18568,6 +18617,13 @@ mod tests {
         assert_eq!(
             decode_riscos_seen_reply(&seen[..3]),
             Err(Errno::BufferTooSmall)
+        );
+        let mut longer = [0u8; super::WINDOW_RISCOS_SEEN_REPLY_LEN + 1];
+        longer[..super::WINDOW_RISCOS_SEEN_REPLY_LEN].copy_from_slice(&seen);
+        assert_eq!(
+            decode_riscos_seen_reply(&longer),
+            Err(Errno::LengthOutOfRange),
+            "a byte past"
         );
         let mut unknown = seen;
         unknown[8] = 7;

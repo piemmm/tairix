@@ -12,7 +12,9 @@ The library is host-tested:
 
 - `memory` — a session's memory divided: its worker's ceiling, the guest's
   RAM within it, the decoded pages and the slot each launch is given.
-- `opening` — what an open hands over, gathered into launches taken whole.
+- `opening` — what an open hands over, gathered into launches taken whole,
+  a document's claimant taken out of what its launch boots, and when the
+  desktop is told everything was taken.
 - `launch` — the lines a launch runs, and the boot resources and platform an
   isolated session starts with.
 - `launches` — a session's launches followed: the boot's and each `!Boot`'s
@@ -27,12 +29,15 @@ The library is host-tested:
   pointer drawn over the guest's lines.
 - `input` — the keys, the buttons and the pointer a screen gives its guest.
 - `bar` — a screen window's bar and its menu.
+- `debugger` — a session's debugger window.
 - `tasks` — a session's window, the Task Manager's view of it.
+- `pacing` — how a session's sound is paced, and when its speaker's notices
+  are watched.
 - `settings` — the application's settings and the form editing them.
 - `slot` — the application's icon-bar slot: Info and Quit, the shared
   session's window opened again from it, the application ended by Quit alone.
 - `worker` — the worker's half of a session: the kernel made with every
-  module.
+  module, its caches keyed as the front end began it.
 - `events` — the diagnostic records.
 
 `src/run.rs` is the bundle's `Run`: the front end's windows, sessions and

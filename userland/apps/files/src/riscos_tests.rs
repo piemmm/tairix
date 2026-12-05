@@ -471,7 +471,7 @@ fn a_sighting_answered_busy_is_held_to_be_asked_again() {
         panic!("the sighting answered busy");
     };
     assert!(!sightings.shown(APPS, ["!App0"], false), "still held");
-    assert!(sightings.again(busy));
+    assert!(sightings.again(busy, |_| true));
     assert_eq!(
         mint_all(&mut sightings),
         [Sighting {
@@ -480,6 +480,118 @@ fn a_sighting_answered_busy_is_held_to_be_asked_again() {
         }],
         "wanted again, in the room its answer freed"
     );
+}
+
+/// A menu's sighting the desktop answered `Busy` is wanted again ahead of
+/// every listing's, as when the menu first asked it.
+#[test]
+fn a_menu_s_busy_sighting_goes_ahead_of_a_listing_s_again() {
+    let mut sightings = serving();
+    let menu = MenuAsk {
+        window_id: 3,
+        open_id: 8,
+    };
+    assert!(sightings.ask(at("!Draw"), menu));
+    assert_eq!(mint_all(&mut sightings).len(), 1);
+    let tokens = post_all(&mut sightings, &mut 0);
+    let busy = sightings
+        .answered(tokens[0], Err(Errno::Busy))
+        .expect("the menu's sighting");
+    sightings.shown(APPS, ["!Edit", "!Paint"], false);
+    assert!(sightings.again(busy, |_| true));
+    let first = sightings.next_where(|_| true).map(|(sighting, _)| sighting);
+    assert_eq!(
+        first,
+        Some(Sighting {
+            path: at("!Draw"),
+            menu: Some(menu)
+        })
+    );
+}
+
+/// A menu's sighting answered `Busy` is asked again only while its menu is
+/// up: one whose menu has closed is let go, with no menu left to tell.
+#[test]
+fn a_menu_s_busy_sighting_is_let_go_once_its_menu_has_closed() {
+    let mut sightings = serving();
+    let menu = MenuAsk {
+        window_id: 3,
+        open_id: 8,
+    };
+    let sighting = Sighting {
+        path: at("!Draw"),
+        menu: Some(menu),
+    };
+    assert!(!sightings.again(sighting, |_| false));
+    assert!(sightings.next_where(|_| true).is_none(), "not wanted");
+    assert!(sightings.take_unanswered().is_empty(), "nobody to tell");
+}
+
+/// A menu's sighting that could not be minted, posted or held again is told
+/// to its menu once, so the menu stops waiting on it; a listing's never is.
+#[test]
+fn a_menu_s_sighting_that_fails_is_told_to_its_menu() {
+    let mut sightings = serving();
+    let menu = |open_id| MenuAsk {
+        window_id: 3,
+        open_id,
+    };
+    for open_id in 1..=2 {
+        assert!(sightings.ask(at("!Edit"), menu(open_id)));
+    }
+    sightings.shown(APPS, ["!Draw"], false);
+    let mut taken = Vec::new();
+    while let Some((sighting, _)) = sightings.next_where(|_| true) {
+        taken.push(sighting);
+    }
+    let [second, first, draw] = <[Sighting; 3]>::try_from(taken).expect("three");
+    sightings.minted(second, Err(Errno::LimitExceeded));
+    sightings.minted(first, Ok(2));
+    sightings.minted(draw, Err(Errno::LimitExceeded));
+    for Minted { location, sighting } in sightings.take_minted() {
+        match location {
+            Err(_) => sightings.failed(&sighting),
+            Ok(_) => sightings.unposted(&sighting),
+        }
+    }
+    assert_eq!(sightings.take_unanswered(), [menu(2), menu(1)]);
+    assert!(sightings.take_unanswered().is_empty(), "told once");
+
+    let shown = names(SIGHTINGS_WANTED_MAX);
+    sightings.shown(APPS, shown.iter().map(String::as_str), false);
+    let again = Sighting {
+        path: at("!Zap"),
+        menu: Some(menu(9)),
+    };
+    assert!(!sightings.again(again, |_| true), "no room for it");
+    assert_eq!(sightings.take_unanswered(), [menu(9)]);
+}
+
+/// A menu whose sighting will not be answered stops asking, its rows as they
+/// were; only a menu still asking does, and a late answer changes nothing.
+#[test]
+fn a_menu_whose_sighting_is_unanswered_stops_asking() {
+    let mut menu = MenuKept::Asking;
+    assert!(menu.unanswered());
+    assert_eq!(menu, MenuKept::Unasked);
+    assert!(!menu.seen(KEPT), "a late answer changes nothing");
+    let mut kept = MenuKept::Asking;
+    assert!(kept.seen(KEPT));
+    assert!(!kept.unanswered(), "one answered keeps what it was told");
+    assert_eq!(kept.shown(), KEPT.ok().map(|(_, choices)| choices));
+}
+
+/// What a busy desktop refused is counted while it is held, so a bound on
+/// what waits on the desktop counts it, and no longer once it is given back.
+#[test]
+fn what_a_busy_desktop_refused_is_counted_while_held() {
+    let mut again = AskAgain::default();
+    for (due, what) in [(10, 'a'), (20, 'b'), (30, 'a')] {
+        assert_eq!(again.hold(due, what), Ok(()));
+    }
+    assert_eq!(again.holding(|what| *what == 'a'), 2);
+    assert_eq!(again.take_due(10), ['a']);
+    assert_eq!(again.holding(|what| *what == 'a'), 1);
 }
 
 /// A busy desktop is asked again after a wait that grows with how long it has

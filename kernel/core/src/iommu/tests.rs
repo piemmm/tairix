@@ -90,9 +90,12 @@ impl HwTreeSource for Tree {
     }
 
     fn set_health(&self, node_id: u32, health: FaultDomainState) -> Result<(), Errno> {
-        if !self.is_live(node_id) {
-            return Err(Errno::NotFound);
-        }
+        self.nodes
+            .lock()
+            .iter_mut()
+            .find(|node| node.id() == node_id)
+            .ok_or(Errno::NotFound)?
+            .set_fault_health(health);
         self.health.lock().push((node_id, health));
         Ok(())
     }
@@ -836,11 +839,32 @@ fn a_unit_that_cannot_confine_messages_refuses_the_node() {
     assert_eq!(model.confined(DOORBELLED_STREAM), None);
 }
 
-/// A unit noting, at each attach, whether the owner it watches held its state.
+/// A reference unit seen through: at each attach it notes whether the owner
+/// it watches held its state, and where told to refuses the attaching thread
+/// every allocation from then on; it confirms no sync of the domain named.
 struct Watching {
     model: &'static ModelUnit<'static>,
     owner: SpinLock<Option<Arc<Owner>>>,
     attaches: SpinLock<Vec<(u32, bool)>>,
+    /// The next attach starves its thread of the heap.
+    starve: AtomicBool,
+    /// The domain whose syncs go unconfirmed.
+    unconfirmed: SpinLock<Option<DomainId>>,
+    /// Faults refused that it kept no record of, handed over once.
+    lost: core::sync::atomic::AtomicU64,
+}
+
+impl Watching {
+    fn over(model: &'static ModelUnit<'static>) -> &'static Self {
+        crate::forever(Box::new(Self {
+            model,
+            owner: SpinLock::new(None),
+            attaches: SpinLock::new(Vec::new()),
+            starve: AtomicBool::new(false),
+            unconfirmed: SpinLock::new(None),
+            lost: core::sync::atomic::AtomicU64::new(0),
+        }))
+    }
 }
 
 impl IommuUnit for Watching {
@@ -864,7 +888,11 @@ impl IommuUnit for Watching {
         if let Some(owner) = &*self.owner.lock() {
             self.attaches.lock().push((stream, owner.state.is_locked()));
         }
-        self.model.attach(stream, domain)
+        let attached = self.model.attach(stream, domain);
+        if self.starve.swap(false, Ordering::Relaxed) {
+            crate::test_alloc::refuse_allocations_on_current_thread(true);
+        }
+        attached
     }
 
     fn block(&self, stream: u32) -> Result<(), IommuError> {
@@ -891,6 +919,9 @@ impl IommuUnit for Watching {
     }
 
     fn sync(&self, domain: DomainId) -> Result<(), IommuError> {
+        if *self.unconfirmed.lock() == Some(domain) {
+            return Err(IommuError::Unconfirmed);
+        }
         self.model.sync(domain)
     }
 
@@ -905,16 +936,51 @@ impl IommuUnit for Watching {
     fn drain_faults(&self, sink: &mut dyn FnMut(Fault)) -> bool {
         self.model.drain_faults(sink)
     }
+
+    fn take_lost_faults(&self) -> u64 {
+        self.lost.swap(0, Ordering::Relaxed)
+    }
+
+    fn integrated(&self) -> Option<&dyn IntegratedUnit> {
+        self.model.integrated()
+    }
+}
+
+/// Faults a unit refused with no room to record them are counted dropped, and
+/// reported with the next fault the unit's budget records.
+#[test]
+fn faults_a_unit_lost_are_counted_dropped_and_reported_with_the_next_record() {
+    let (model, tree) = rig!(Behaviour::Correct);
+    let watching = Watching::over(model);
+    tree.add(&device_node(DEVICE, STREAM));
+    let (translation, _) = Translation::started(
+        vec![Unit {
+            node: UNIT_NODE,
+            unit: watching,
+            reserved: Vec::new(),
+            faults: FaultSignal::Message,
+            family: DmaUnitFamily::Vtd,
+            counts: FaultCounts::default(),
+            requested: RequestedFaults::default(),
+        }],
+        vec![REGISTERS],
+        tree,
+        audit_sink(),
+        None,
+    );
+    watching.lost.store(5, Ordering::Relaxed);
+    let mut budget = FaultBudget::new(SMALL, 0).unwrap();
+    translation.drain_pass(0, &mut budget, audit_sink(), &NoClock);
+    assert_eq!(units(&translation)[0].faults_dropped, 5);
+    assert_eq!(budget.charge(STREAM, 0).suppressed, 5, "told with the next");
+    translation.drain_pass(0, &mut budget, audit_sink(), &NoClock);
+    assert_eq!(units(&translation)[0].faults_dropped, 5, "taken once");
 }
 
 #[test]
 fn an_end_is_published_only_once_its_streams_are_back_with_firmware() {
     let (model, tree) = rig!(Behaviour::Correct);
-    let watching: &'static Watching = crate::forever(Box::new(Watching {
-        model,
-        owner: SpinLock::new(None),
-        attaches: SpinLock::new(Vec::new()),
-    }));
+    let watching = Watching::over(model);
     tree.add(&device_node(DEVICE, STREAM));
     let (translation, outcomes) = Translation::started(
         vec![Unit {
@@ -1514,6 +1580,11 @@ fn a_storm_silences_the_stream_marks_its_node_offline_and_is_recorded_once() {
     translation
         .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
         .unwrap();
+    assert_eq!(
+        tree.health_of(DEVICE),
+        None,
+        "an owner of a node no storm marked writes no health"
+    );
     for page in 1..=5 {
         let _ = model.access(STREAM, page * PAGE, true);
     }
@@ -1535,6 +1606,35 @@ fn a_storm_silences_the_stream_marks_its_node_offline_and_is_recorded_once() {
         sink.snapshot().is_empty(),
         "a silenced stream raises nothing"
     );
+    assert!(translation.revoke(DEVICE, 1));
+    translation
+        .map(DEVICE, 2, 0, &[block(0x8000_0000)], 0)
+        .unwrap();
+    assert_eq!(
+        tree.health_of(DEVICE),
+        Some(FaultDomainState::Healthy),
+        "its next driver's stream is no storm's"
+    );
+}
+
+/// A storm's Offline lasts as long as its silence: the owner's reset of a
+/// device whose unit is inside it lifts both.
+#[test]
+fn a_reset_lifts_a_storm_s_offline_with_its_silence() {
+    let (model, tree) = rig!(Behaviour::Inside);
+    let sink = audit_sink();
+    let translation = requested(model, tree, sink);
+    translation
+        .map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0)
+        .unwrap();
+    for page in 0..FAULT_LIMITS.storm {
+        let _ = model.access(STREAM, (1 + u64::from(page) % 64) * PAGE, true);
+        translation.drain_requested(0);
+    }
+    assert_eq!(recorded(sink, AuditEvent::DmaTranslationStorm).len(), 1);
+    assert_eq!(tree.health_of(DEVICE), Some(FaultDomainState::Offline));
+    translation.reset_master(DEVICE, GENERATION).unwrap();
+    assert_eq!(tree.health_of(DEVICE), Some(FaultDomainState::Healthy));
 }
 
 /// A storm the unit refuses to silence is recorded even once the unit's
@@ -2945,10 +3045,17 @@ fn chunks(phys: u64) -> Chunks {
 /// Map a page carve for `node`'s owner at `phys` and free it into the batch,
 /// answering its IOVA.
 fn deferred_carve(translation: &Translation, node: u32, phys: u64) -> u64 {
-    let iova = translation.map(node, 1, 0, &[block(phys)], 0).unwrap();
+    deferred_carve_in(translation, node, 0, phys)
+}
+
+/// [`deferred_carve`] into the owner's context `context`.
+fn deferred_carve_in(translation: &Translation, node: u32, context: u32, phys: u64) -> u64 {
+    let iova = translation
+        .map(node, 1, context, &[block(phys)], 0)
+        .unwrap();
     let mut blocks = chunks(phys);
     assert_eq!(
-        translation.defer_free(node, 1, 0, iova, &mut blocks),
+        translation.defer_free(node, 1, context, iova, &mut blocks),
         Ok(true)
     );
     assert!(blocks.is_empty(), "the batch took the blocks");
@@ -3341,7 +3448,13 @@ static ONE_RESET: OneReset = OneReset {
 struct EveryLine;
 
 impl TableCoherence for EveryLine {
-    fn write_back(&self, _phys: u64, _len: usize) {}
+    fn write_back(
+        &self,
+        _phys: u64,
+        _len: usize,
+    ) -> Result<(), tairix_kernel_iommu_api::IommuError> {
+        Ok(())
+    }
 }
 
 static EVERY_LINE: EveryLine = EveryLine;
@@ -3503,16 +3616,14 @@ fn a_context_s_carves_reach_the_device_only_while_it_is_current() {
         "not current yet"
     );
     translation
-        .make_current(DEVICE, GENERATION, context, &NoClock)
+        .make_current(DEVICE, GENERATION, context)
         .unwrap();
     assert_eq!(model.access(STREAM, own, false), Some(0x8000_1000));
     assert_ne!(model.access(STREAM, first, false), Some(0x8000_0000));
-    translation
-        .make_current(DEVICE, GENERATION, 0, &NoClock)
-        .unwrap();
+    translation.make_current(DEVICE, GENERATION, 0).unwrap();
     assert_eq!(model.access(STREAM, first, false), Some(0x8000_0000));
     assert_eq!(
-        translation.make_current(DEVICE, GENERATION, context + 1, &NoClock),
+        translation.make_current(DEVICE, GENERATION, context + 1),
         Err(Errno::NotFound)
     );
 }
@@ -3535,16 +3646,14 @@ fn a_context_current_or_still_mapping_a_carve_is_not_ended() {
         .unmap(DEVICE, GENERATION, context, carve)
         .unwrap();
     translation
-        .make_current(DEVICE, GENERATION, context, &NoClock)
+        .make_current(DEVICE, GENERATION, context)
         .unwrap();
     assert_eq!(
         translation.destroy_context(DEVICE, GENERATION, context),
         Err(Errno::Busy),
         "current"
     );
-    translation
-        .make_current(DEVICE, GENERATION, 0, &NoClock)
-        .unwrap();
+    translation.make_current(DEVICE, GENERATION, 0).unwrap();
     assert_eq!(
         translation.destroy_context(DEVICE, GENERATION, context),
         Ok(())
@@ -3568,11 +3677,11 @@ fn a_unit_not_inside_its_master_offers_no_context_and_no_reset() {
         Err(Errno::NotSupported)
     );
     assert_eq!(
-        translation.make_current(DEVICE, GENERATION, 0, &NoClock),
+        translation.make_current(DEVICE, GENERATION, 0),
         Err(Errno::NotSupported)
     );
     assert_eq!(
-        translation.reset_master(DEVICE, GENERATION, &NoClock),
+        translation.reset_master(DEVICE, GENERATION),
         Err(Errno::NotSupported)
     );
     assert_eq!(
@@ -3591,14 +3700,10 @@ fn a_reset_leaves_no_context_current_and_the_owner_s_end_holds_the_device() {
         Ok(16 * 1024 + PAGE),
         "what a context charges is its unit's account"
     );
-    translation
-        .reset_master(DEVICE, GENERATION, &NoClock)
-        .unwrap();
+    translation.reset_master(DEVICE, GENERATION).unwrap();
     assert_eq!(model.master_cycles().0, 1);
     assert_eq!(model.access(STREAM, first, false), None, "none current");
-    translation
-        .make_current(DEVICE, GENERATION, 0, &NoClock)
-        .unwrap();
+    translation.make_current(DEVICE, GENERATION, 0).unwrap();
     assert_eq!(model.access(STREAM, first, false), Some(0x8000_0000));
     let before = model.master_cycles().1;
     assert!(translation.revoke(DEVICE, GENERATION));
@@ -3613,16 +3718,14 @@ fn a_context_is_made_current_from_another_in_one_switch() {
         .unwrap();
     let before = model.switches();
     translation
-        .make_current(DEVICE, GENERATION, context, &NoClock)
+        .make_current(DEVICE, GENERATION, context)
         .unwrap();
     assert_eq!(model.switches(), before + 1, "no block between the two");
     assert_eq!(
         model.attached(STREAM).map(|domain| domain.0 != 0),
         Some(true)
     );
-    translation
-        .make_current(DEVICE, GENERATION, 0, &NoClock)
-        .unwrap();
+    translation.make_current(DEVICE, GENERATION, 0).unwrap();
     assert_eq!(model.switches(), before + 2);
     assert_eq!(model.access(STREAM, first, false), Some(0x8000_0000));
 }
@@ -3638,7 +3741,7 @@ fn a_context_a_switch_may_have_left_walked_ends_only_after_a_reset() {
         .unwrap();
     model.behave(Behaviour::InsideStalled);
     assert_eq!(
-        translation.make_current(DEVICE, GENERATION, context, &NoClock),
+        translation.make_current(DEVICE, GENERATION, context),
         Err(Errno::DeviceFault)
     );
     assert_eq!(
@@ -3647,9 +3750,7 @@ fn a_context_a_switch_may_have_left_walked_ends_only_after_a_reset() {
         "it may still be walked"
     );
     model.behave(Behaviour::Inside);
-    translation
-        .reset_master(DEVICE, GENERATION, &NoClock)
-        .unwrap();
+    translation.reset_master(DEVICE, GENERATION).unwrap();
     assert_eq!(
         translation.destroy_context(DEVICE, GENERATION, context),
         Ok(())
@@ -3665,5 +3766,423 @@ fn a_node_behind_a_unit_inside_it_is_on_a_path_that_says_so() {
             output_limit: model.profile().reach.output_limit(),
             inside: true,
         }
+    );
+}
+
+/// A device with a unit inside it whose node could not hold the stream
+/// naming that unit masters nothing, its unit taken over or not; naming the
+/// stream, it is translated through the unit.
+#[test]
+fn a_device_naming_no_stream_of_the_unit_inside_it_is_stranded() {
+    let (model, tree) = rig!(Behaviour::Inside);
+    tree.add(&gpu_master());
+    let inside = Unit {
+        node: GPU_NODE,
+        faults: FaultSignal::Requests,
+        family: DmaUnitFamily::V3d,
+        ..unit(model, Vec::new())
+    };
+    let (translation, _) = Translation::started(vec![inside], Vec::new(), tree, audit_sink(), None);
+    let stranded = DmaPath::Stranded {
+        unit: Some(GPU_NODE),
+    };
+    assert_eq!(translation.dma_path(GPU_NODE), stranded, "its unit taken");
+    let (other, untaken) = rig!(Behaviour::Correct);
+    untaken.add(&gpu_master());
+    let (elsewhere, _) = Translation::started(
+        vec![unit(other, Vec::new())],
+        vec![REGISTERS],
+        untaken,
+        audit_sink(),
+        None,
+    );
+    assert_eq!(elsewhere.dma_path(GPU_NODE), stranded, "its unit not taken");
+    let mut named = gpu_master();
+    let stream = integrated_stream(&named).expect("a unit inside it");
+    named
+        .push_resource(HwResource::iommu_stream(stream))
+        .unwrap();
+    tree.drop_node(GPU_NODE);
+    tree.add(&named);
+    assert_eq!(
+        translation.dma_path(GPU_NODE),
+        DmaPath::Translated {
+            output_limit: model.profile().reach.output_limit(),
+            inside: true,
+        }
+    );
+}
+
+/// A started translation over `watching`, its unit keeping `reserved`,
+/// translating [`DEVICE`].
+fn watched(
+    watching: &'static Watching,
+    tree: &'static Tree,
+    reserved: Vec<IommuReservedWindow>,
+) -> Translation {
+    tree.add(&device_node(DEVICE, STREAM));
+    let (translation, outcomes) = Translation::started(
+        vec![Unit {
+            unit: watching,
+            ..unit(watching.model, reserved)
+        }],
+        vec![REGISTERS],
+        tree,
+        audit_sink(),
+        None,
+    );
+    assert!(matches!(
+        outcomes[..],
+        [(UNIT_NODE, UnitOutcome::Translating(..))]
+    ));
+    translation
+}
+
+/// `translation`, its units' faults served and audited to `sink`.
+fn served(translation: Translation, sink: &'static TestSink) -> &'static Translation {
+    let translation: &'static Translation = crate::forever(Box::new(translation));
+    let env = FaultEnv {
+        table: crate::forever(Box::new(IrqTable::new(31))),
+        controller: &OK_CONTROLLER,
+        msi: None,
+        audit: sink,
+        clock: &NoClock,
+    };
+    translation.serve_faults(&env, |_body| None);
+    translation
+}
+
+/// A started translation over `model`'s unit, drained at its owner's
+/// requests as a unit inside its master is, translating [`DEVICE`], its
+/// faults served and audited to `sink`.
+fn requested(
+    model: &'static ModelUnit<'static>,
+    tree: &'static Tree,
+    sink: &'static TestSink,
+) -> &'static Translation {
+    tree.add(&device_node(DEVICE, STREAM));
+    let inside = Unit {
+        faults: FaultSignal::Requests,
+        family: DmaUnitFamily::V3d,
+        ..unit(model, Vec::new())
+    };
+    let (translation, _) = Translation::started(vec![inside], vec![REGISTERS], tree, sink, None);
+    served(translation, sink)
+}
+
+/// A GPU that keeps faulting storms its stream through the drains its
+/// driver's requests make; containing the storm silences the stream through
+/// the unit, which is handing its records over as it does.
+#[test]
+fn a_storm_drained_at_its_owner_s_requests_is_silenced_through_the_unit() {
+    let model: &'static tairix_kernel_iommu_v3d::model::Model<'static> = crate::forever(Box::new(
+        tairix_kernel_iommu_v3d::model::Model::new(&GPU_FRAMES),
+    ));
+    let gpu = tairix_kernel_iommu_v3d::V3dUnit::new(
+        model,
+        model.frames(),
+        model,
+        &NoClock,
+        model,
+        tairix_arch_api::ResetLine::new(0),
+    )
+    .expect("the GPU's unit is taken over");
+    let unit = kept(gpu).expect("kept");
+    unit.integrated()
+        .expect("inside its master")
+        .reset_master()
+        .expect("the GPU comes up");
+    let sink = audit_sink();
+    let tree: &'static Tree = crate::forever(Box::new(Tree::new()));
+    let (translation, _) = Translation::started(
+        vec![Unit {
+            node: GPU_NODE,
+            unit,
+            reserved: Vec::new(),
+            faults: FaultSignal::Requests,
+            family: DmaUnitFamily::V3d,
+            counts: FaultCounts::default(),
+            requested: RequestedFaults::default(),
+        }],
+        Vec::new(),
+        tree,
+        sink,
+        None,
+    );
+    let translation = served(translation, sink);
+    for _ in 0..FAULT_LIMITS.storm {
+        let _ = model.access(tairix_kernel_iommu_v3d::STREAM, PAGE, false);
+        translation.drain_requested(0);
+    }
+    let storms = recorded(sink, AuditEvent::DmaTranslationStorm);
+    assert_eq!(storms.len(), 1);
+    assert_eq!(field(&storms[0], "outcome"), Some("silenced"));
+    assert_eq!(units(translation)[0].streams_silenced, 1);
+}
+
+/// A unit drained at its owner's requests has what it holds recorded as a
+/// removal of the owner's is confirmed and as the owner ends, laid at the
+/// owner's device's door, before any later request.
+#[test]
+fn faults_drained_at_requests_are_recorded_at_each_removal_and_at_the_owner_s_end() {
+    let (model, tree) = rig!(Behaviour::Correct);
+    let sink = audit_sink();
+    let translation = requested(model, tree, sink);
+    let iova = translation
+        .map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0)
+        .unwrap();
+    assert_eq!(model.access(STREAM, PAGE, true), None);
+    assert_eq!(translation.unmap(DEVICE, GENERATION, 0, iova), Ok(()));
+    let faults = recorded(sink, AuditEvent::DmaTranslationFault);
+    assert_eq!(
+        faults.len(),
+        1,
+        "recorded as the carve's removal was confirmed"
+    );
+    assert_eq!(field(&faults[0], "node"), Some("7"));
+    assert_eq!(model.access(STREAM, 2 * PAGE, true), None);
+    assert!(translation.revoke(DEVICE, GENERATION));
+    let faults = recorded(sink, AuditEvent::DmaTranslationFault);
+    assert_eq!(faults.len(), 2, "and as its owner ended");
+    assert_eq!(field(&faults[1], "node"), Some("7"));
+}
+
+/// A unit drained at its owner's requests records what it holds at each
+/// switch and each reset its owner asks for.
+#[test]
+fn faults_drained_at_requests_are_recorded_at_each_switch_and_reset() {
+    let (model, tree) = rig!(Behaviour::Inside);
+    let sink = audit_sink();
+    let translation = requested(model, tree, sink);
+    translation
+        .map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0)
+        .unwrap();
+    let context = translation
+        .create_context(DEVICE, GENERATION, 16 << 20)
+        .unwrap();
+    assert_eq!(model.access(STREAM, PAGE, true), None);
+    translation
+        .make_current(DEVICE, GENERATION, context)
+        .unwrap();
+    let faults = || recorded(sink, AuditEvent::DmaTranslationFault).len();
+    assert_eq!(faults(), 1, "recorded at the switch");
+    assert_eq!(model.access(STREAM, PAGE, true), None);
+    translation.reset_master(DEVICE, GENERATION).unwrap();
+    assert_eq!(faults(), 2, "and at the reset");
+}
+
+/// An adoption the heap fails once its unit attached the owner's streams
+/// leaves every stream its firmware windows: the room its contexts needed was
+/// had before any firmware domain was given up.
+#[test]
+fn an_adoption_starved_after_its_attach_leaves_every_stream_its_firmware_windows() {
+    let (model, tree) = rig!(Behaviour::Correct);
+    let watching = Watching::over(model);
+    let translation = watched(watching, tree, vec![firmware_window(STREAM)]);
+    watching.starve.store(true, Ordering::Relaxed);
+    let starved = translation.map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0);
+    crate::test_alloc::refuse_allocations_on_current_thread(false);
+    assert_eq!(starved, Err(DmaError::Alloc(AllocError::OutOfMemory)));
+    assert_eq!(
+        model.access(STREAM, 0x7B80_0040, false),
+        Some(0x7B80_0040),
+        "the firmware window is still reachable"
+    );
+}
+
+/// A context whose last carve went to the batch ends at once: what was freed
+/// from it is confirmed gone as it ends, and the batch releases the carve.
+#[test]
+fn a_context_whose_carves_went_to_the_batch_ends_at_once() {
+    let _ = crate::test_boot::claim_scheduler();
+    let (_, translation, _) = carved(rig!(Behaviour::Inside));
+    let context = translation
+        .create_context(DEVICE, GENERATION, 16 << 20)
+        .unwrap();
+    translation.open_batch(u64::MAX);
+    deferred_carve_in(&translation, DEVICE, context, 0x8000_1000);
+    assert_eq!(
+        translation.destroy_context(DEVICE, GENERATION, context),
+        Ok(())
+    );
+    let released = Released::new();
+    assert_eq!(translation.flush_due(u64::MAX, &released.release()), None);
+    assert_eq!(released.carves(), 1, "confirmed gone as its context ended");
+}
+
+/// The unit's handle for context `context` of [`DEVICE`]'s owner.
+fn domain_of(translation: &Translation, context: u32) -> DomainId {
+    let owner = translation
+        .owners
+        .lock()
+        .nodes
+        .get(&DEVICE)
+        .cloned()
+        .expect("an owner");
+    let state = owner.state.lock();
+    let OwnerState::Live(contexts) = &*state else {
+        panic!("a live owner");
+    };
+    contexts
+        .domains
+        .iter()
+        .find(|(id, _)| *id == context)
+        .map(|(_, domain)| domain.id())
+        .expect("the context")
+}
+
+/// A context whose unit could not confirm what was freed from it keeps its
+/// own freed carves alone; another context's, confirmed, are released.
+#[test]
+fn a_context_s_unconfirmed_frees_keep_no_other_context_s_carves() {
+    let _ = crate::test_boot::claim_scheduler();
+    let (model, tree) = rig!(Behaviour::Inside);
+    let watching = Watching::over(model);
+    let translation = watched(watching, tree, Vec::new());
+    translation
+        .map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0)
+        .unwrap();
+    let context = translation
+        .create_context(DEVICE, GENERATION, 16 << 20)
+        .unwrap();
+    translation.open_batch(u64::MAX);
+    deferred_carve_in(&translation, DEVICE, 0, 0x8000_1000);
+    deferred_carve_in(&translation, DEVICE, context, 0x8000_2000);
+    *watching.unconfirmed.lock() = Some(domain_of(&translation, context));
+    let released = Released::new();
+    assert_eq!(translation.flush_due(u64::MAX, &released.release()), None);
+    assert_eq!(
+        *released.0.lock().unwrap(),
+        [vec![block(0x8000_1000)]],
+        "the first context's alone"
+    );
+}
+
+/// A switch the unit could not make leaves the device stopped: even the
+/// context still counted current is refused until a reset brings it back.
+#[test]
+fn a_failed_switch_refuses_every_switch_until_a_reset() {
+    let (model, translation, first) = carved(rig!(Behaviour::Inside));
+    let context = translation
+        .create_context(DEVICE, GENERATION, 16 << 20)
+        .unwrap();
+    model.behave(Behaviour::InsideStalled);
+    assert_eq!(
+        translation.make_current(DEVICE, GENERATION, context),
+        Err(Errno::DeviceFault)
+    );
+    model.behave(Behaviour::Inside);
+    assert_eq!(
+        translation.make_current(DEVICE, GENERATION, 0),
+        Err(Errno::DeviceFault),
+        "the first, still counted current"
+    );
+    translation.reset_master(DEVICE, GENERATION).unwrap();
+    translation.make_current(DEVICE, GENERATION, 0).unwrap();
+    assert_eq!(model.access(STREAM, first, false), Some(0x8000_0000));
+}
+
+/// A switch the heap could not record touches no device and stops nothing.
+#[test]
+fn a_switch_refused_for_want_of_memory_leaves_the_device_running() {
+    let (model, translation, _) = carved(rig!(Behaviour::Inside));
+    let context = translation
+        .create_context(DEVICE, GENERATION, 16 << 20)
+        .unwrap();
+    let switches = model.switches();
+    crate::test_alloc::refuse_allocations_on_current_thread(true);
+    let refused = translation.make_current(DEVICE, GENERATION, context);
+    crate::test_alloc::refuse_allocations_on_current_thread(false);
+    assert_eq!(refused, Err(Errno::OutOfMemory));
+    assert_eq!(model.switches(), switches, "the unit was never asked");
+    assert_eq!(
+        translation.make_current(DEVICE, GENERATION, context),
+        Ok(())
+    );
+}
+
+/// Ending the first context is refused before its owner is reached, so the
+/// refused request makes no domain.
+#[test]
+fn ending_the_first_context_reaches_no_owner() {
+    let (model, tree) = rig!(Behaviour::Inside);
+    let translation = started(model, tree, Vec::new());
+    assert_eq!(
+        translation.destroy_context(DEVICE, GENERATION, 0),
+        Err(Errno::PermissionDenied)
+    );
+    assert_eq!(model.domains(), 0, "no first domain was made");
+    assert!(
+        translation.node_records(0, 8).unwrap().is_empty(),
+        "nor any owner"
+    );
+}
+
+/// An owner that has ended is never reset: its end left the device held.
+#[test]
+fn an_ended_owner_s_device_is_not_reset() {
+    let (model, translation, _) = carved(rig!(Behaviour::Inside));
+    assert!(translation.revoke(DEVICE, GENERATION));
+    let (resets, _) = model.master_cycles();
+    assert_eq!(
+        translation.reset_master(DEVICE, GENERATION),
+        Err(Errno::DeviceOffline)
+    );
+    assert_eq!(model.master_cycles().0, resets, "left as its end held it");
+}
+
+/// A unit drained at its owner's requests whose records never run out is
+/// drained a window's worth at most, each pass charged, so the request ends;
+/// with the window's drains spent the next leaves the records with the unit.
+#[test]
+fn a_requested_drain_whose_records_never_run_out_ends() {
+    let (model, tree) = rig!(Behaviour::EndlessFaults);
+    let sink = audit_sink();
+    let translation = requested(model, tree, sink);
+    translation.drain_requested(0);
+    assert_eq!(model.access(0x0018, PAGE, false), None);
+    translation.drain_requested(0);
+    assert!(
+        recorded(sink, AuditEvent::DmaTranslationFault).is_empty(),
+        "the window's drains are spent"
+    );
+}
+
+/// A unit drained at its owner's requests is heard whatever the heap: the
+/// budget a task of its own would drain under is never made for it.
+#[test]
+fn a_unit_drained_at_requests_is_heard_with_no_room_for_a_task_s_budget() {
+    let (model, tree) = rig!(Behaviour::Inside);
+    tree.add(&device_node(DEVICE, STREAM));
+    let inside = Unit {
+        faults: FaultSignal::Requests,
+        family: DmaUnitFamily::V3d,
+        ..unit(model, Vec::new())
+    };
+    let (translation, _) =
+        Translation::started(vec![inside], vec![REGISTERS], tree, audit_sink(), None);
+    let translation: &'static Translation = crate::forever(Box::new(translation));
+    let env = FaultEnv {
+        table: crate::forever(Box::new(IrqTable::new(31))),
+        controller: &OK_CONTROLLER,
+        msi: None,
+        audit: audit_sink(),
+        clock: &NoClock,
+    };
+    // A budget's stream table is the one large allocation serving makes.
+    crate::test_alloc::refuse_allocations_from_on_current_thread(4096);
+    translation.serve_faults(&env, |_body| None);
+    crate::test_alloc::refuse_allocations_from_on_current_thread(usize::MAX);
+    assert_eq!(units(translation)[0].faults, DmaFaultSignal::Requests);
+}
+
+/// What a context is charged is its unit's account of the aperture its
+/// domain is made with: the reach in whole pages.
+#[test]
+fn a_context_is_charged_for_its_reach_in_whole_pages() {
+    let (_, translation, _) = carved(rig!(Behaviour::Inside));
+    assert_eq!(
+        translation.context_bytes(DEVICE, (31 << 20) + 1),
+        Ok(31 * 1024 + PAGE)
     );
 }

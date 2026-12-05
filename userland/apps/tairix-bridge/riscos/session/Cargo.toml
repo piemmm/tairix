@@ -46,6 +46,8 @@ tairix-log = { path = "../../../../../lib/log", version = "=0.0.0" }
 tairix-machines = { path = "../../../../../lib/machines", version = "=0.0.0" }
 # Copies and buffers made without aborting on a refused allocation.
 tairix-util = { path = "../../../../../lib/util", version = "=0.0.0" }
+# The key a session's caches hash under, which its start carries.
+tairix-hash = { path = "../../../../../lib/hash", version = "=0.0.0" }
 
 [dev-dependencies]
 # The seeded generator the fuzz harness draws from.
@@ -55,6 +57,5 @@ tairix-fuzzseed = { path = "../../../../../tests/fuzzseed", version = "=0.0.0" }
 tairix-riscos-basic = { path = "../basic", version = "=0.0.0" }
 tairix-riscos-sound = { path = "../sound", version = "=0.0.0" }
 tairix-fscopy = { path = "../../../../../lib/fscopy", version = "=0.0.0", features = ["test-support"] }
-# What a test's kernel is made with: a cache key and a zone store.
-tairix-hash = { path = "../../../../../lib/hash", version = "=0.0.0" }
+# What a test's kernel is made with: a zone store.
 tairix-tz = { path = "../../../../../lib/tz", version = "=0.0.0", features = ["test-support"] }

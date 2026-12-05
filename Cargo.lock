@@ -1743,6 +1743,7 @@ dependencies = [
  "tairix-cursor",
  "tairix-display",
  "tairix-font",
+ "tairix-fscopy",
  "tairix-fsmeta",
  "tairix-fuzzseed",
  "tairix-geometry",
@@ -3019,6 +3020,8 @@ dependencies = [
  "tairix-abi",
  "tairix-digits",
  "tairix-fat",
+ "tairix-fscopy",
+ "tairix-fsmeta",
  "tairix-fuzzseed",
  "tairix-inline",
  "tairix-visible",
@@ -3609,6 +3612,7 @@ dependencies = [
  "tairix-kernel-iommu-api",
  "tairix-kernel-iommu-riscv",
  "tairix-kernel-iommu-smmuv3",
+ "tairix-kernel-iommu-v3d",
  "tairix-kernel-iommu-virtio",
  "tairix-kernel-iommu-vtd",
  "tairix-kernel-ipc",
@@ -8164,6 +8168,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tairix-test-riscos-qemu-aarch64"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-appload",
+ "tairix-itest-boot-chassis",
+ "tairix-itest-desktop-witness",
+ "tairix-itest-finisher",
+ "tairix-itest-harness",
+ "tairix-itest-witness",
+ "tairix-log",
+ "tairix-riscos-app",
+ "tairix-riscos-kernel",
+]
+
+[[package]]
 name = "tairix-test-rng-soak"
 version = "0.0.0"
 dependencies = [
@@ -10523,6 +10543,7 @@ dependencies = [
  "tairix-test-openmicro-qemu-aarch64",
  "tairix-test-optical",
  "tairix-test-pcemu",
+ "tairix-test-riscos-qemu-aarch64",
  "tairix-test-rng-soak",
  "tairix-test-rtc-fixture",
  "tairix-test-screensaver-qemu-aarch64",

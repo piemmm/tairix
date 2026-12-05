@@ -725,3 +725,49 @@ fn a_fault_line_a_unit_s_node_cannot_hold_is_reported() {
         ["a translation unit's fault line unrecorded; its faults raise nothing"]
     );
 }
+
+/// A device whose translation unit is inside it masters DMA as that unit's
+/// one stream, in a group of its own: no topology names the unit, so
+/// discovery states the stream on the device's node.
+#[test]
+fn a_master_with_a_unit_inside_it_masters_as_its_own_stream_in_a_group_of_its_own() {
+    let blob = tree(|b| {
+        b.begin_node("v3d@7ec00000");
+        b.prop_str(
+            "compatible",
+            core::str::from_utf8(tairix_kernel_iommu_v3d::COMPATIBLE).expect("text"),
+        );
+        b.prop("reg", &cells(&[0, 0x7EC0_0000, 0, 0x4000]));
+        b.end_node();
+    });
+    let (_, nodes) = read(&blob, &NullSink);
+    let gpu = by_compatible(&nodes, tairix_kernel_iommu_v3d::COMPATIBLE);
+    let stream = tairix_kernel_core::iommu::integrated_stream(gpu).expect("a unit inside it");
+    assert_eq!(streams_of(gpu).collect::<Vec<_>>(), [stream]);
+    assert_eq!(
+        group_of(gpu),
+        Some(IommuGroup::new(gpu.id(), stream.first()))
+    );
+}
+
+/// A device with a unit inside it whose node has no room for the stream
+/// naming that unit names none, and discovery says so.
+#[test]
+fn a_master_with_no_room_for_its_inside_unit_s_stream_is_reported() {
+    let log = Messages::default();
+    let mut gpu = HwNode::new(5, 0, tairix_abi::HwDeviceClass::Display);
+    gpu.push_match_key(
+        tairix_abi::HwMatchKey::compatible(tairix_kernel_iommu_v3d::COMPATIBLE).unwrap(),
+    )
+    .unwrap();
+    while gpu
+        .push_resource(HwResource::property(HwProperty::FaultInterrupt, 0))
+        .is_ok()
+    {}
+    state_integrated_streams(core::slice::from_mut(&mut gpu), &log);
+    assert_eq!(streams_of(&gpu).count(), 0);
+    assert_eq!(
+        *log.0.borrow(),
+        ["an integrated unit's master has no room for its stream; it is refused a driver"]
+    );
+}

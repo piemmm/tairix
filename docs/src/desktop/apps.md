@@ -147,10 +147,14 @@ every event pays the widest event's width — a path is far wider than one.
   declared and checked before anything is minted, every entry admitted or
   none, so the folders a launch boots arrive with the target they boot for
   and a drain ends only between groups. A group goes only into an empty
-  queue, answered `Busy` while the instance holds targets it has not pulled:
-  the kernel hands back the handle still pending when the same authority is
-  granted again, so a group sharing a folder with one still queued could not
-  be queued whole. `HandOverTarget::Application` hands
+  queue, and only once the instance has said it took the last
+  (`OpenTargetsTaken`, sent once every grant it pulled is redeemed or let
+  go), answered `Busy` until then: the kernel hands back the handle still
+  pending when the same authority is granted again, so a group sharing a
+  folder with one not yet redeemed would carry that handle, and one of the
+  two could not be taken. Said while a target is still queued it lets no
+  group through, and what an instance left untaken ends with it.
+  `HandOverTarget::Application` hands
   an application folder over, and `HandOverTarget::RegisteredDocument` a
   document with the registry key of the claimant to boot first; the desktop
   opens what each boots off its loop, starts the handler where none runs,
@@ -855,8 +859,9 @@ activated as what it names:
   volumes, whose entries are volumes whatever their titles) returns
   `LaunchRiscOsApplication { path }`: the caller checks off its loop that it
   holds `!Run`, found as HostFS finds a name — its own spelling, else the one
-  name RISC OS reads as it, ignoring case and a `,xxx` filetype suffix
-  (`document::holds_run_file`) — hands the folder to the bundle that runs RISC
+  name RISC OS reads as it, ignoring case and a `,xxx` filetype suffix, among
+  at most `acorn::LISTING_MOST` of the folder's entries
+  (`document::open_application`) — hands the folder to the bundle that runs RISC
   OS applications as a subtree, read-write where the user may write it
   (`HandOverTarget::Application`, recorded under `APPLICATION_HANDED`), and
   shows as the folder it is one holding none, or any while no installed bundle
@@ -1223,8 +1228,9 @@ its answer lands); choosing one hands the document to the emulator with that
 application as its claimant (`HandOverTarget::RegisteredDocument`), as
 opening a RISC OS document does with the most recently seen, and a choice the
 desktop refuses is stated rather than run without the application chosen. At
-most `DOCUMENT_OPENS_MAX` documents wait on the registry at once, and one past
-it is refused with its reason.
+most `DOCUMENT_OPENS_MAX` documents wait on the registry at once, those held to
+be asked again after a `Busy` among them, and one past it is refused with its
+reason.
 
 Each RISC OS application a listing shows is told the registry by a location
 minted to the session on a reader of its own volume (`RiscOsApplicationSeen`,
@@ -1243,9 +1249,14 @@ accepted in the emulator — stands, and the rows are restated from the answer.
 An application the registry keeps nothing for has no such rows, and a change
 it refuses is stated. Any of these requests, and a
 RISC OS hand-over, that the desktop answers `Busy` — it has not yet read the
-installed programs, and says nothing once it has — is made again on a
-one-shot timer whose wait grows to two seconds (`riscos::BusyDesktop`), and
-given up with its reason stated once the desktop has been busy thirty seconds.
+installed programs, or for a hand-over what the user chose for RISC OS
+applications — is made again on a one-shot timer whose wait grows to two
+seconds (`riscos::BusyDesktop`), and given up with its reason stated once the
+desktop has been busy thirty seconds. What a menu asked to show is asked again
+only while that menu is up, ahead of every listing's sighting; a menu whose
+sighting cannot be made or is given up shows no choice rows and says so on
+`stderr`; and a choice whose menu has closed by the time `Busy` arrives is
+stated as refused.
 
 The type decision is a **display hint only**, like the icon classifier: it
 decides which applications are *offered*, and the ordinary signed load gate

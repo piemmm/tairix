@@ -10,8 +10,8 @@ use alloc::vec::Vec;
 
 use crate::domain::Domain;
 use crate::{
-    Access, Fault, IntegratedUnit, InterruptRemapping, InterruptSource, InterruptTarget,
-    IommuError, IommuUnit, IO_PAGE_SIZE,
+    Access, Direction, DomainId, Fault, IntegratedUnit, InterruptRemapping, InterruptSource,
+    InterruptTarget, IommuError, IommuUnit, IO_PAGE_SIZE,
 };
 
 /// What the modelled hardware would do with one access.
@@ -33,9 +33,8 @@ pub trait TranslationProbe {
         true
     }
 
-    /// Whether the unit records which way a refused access went. The V3D's
-    /// MMU names the client, not the direction, of an access it finds
-    /// unmapped.
+    /// Whether the unit records which way an access it found unmapped went:
+    /// one recording only that it refused the access reports no direction.
     fn records_direction(&self) -> bool {
         true
     }
@@ -82,6 +81,7 @@ pub fn run_all(unit: &dyn IommuUnit, probe: &dyn TranslationProbe, fixture: &Fix
         a_master_s_stream_switched_reaches_only_the_domain_it_was_switched_to(
             unit, integrated, probe, fixture,
         );
+        a_master_reset_or_held_reaches_no_domain(unit, integrated, probe, fixture);
     }
     if fixture.streams[0] != fixture.streams[1] {
         two_streams_reach_only_their_own_domains(unit, probe, fixture);
@@ -89,6 +89,7 @@ pub fn run_all(unit: &dyn IommuUnit, probe: &dyn TranslationProbe, fixture: &Fix
     a_stream_attached_again_to_its_domain_stays_and_elsewhere_is_busy(unit, probe, fixture);
     a_destroyed_domain_reaches_nothing(unit, probe, fixture);
     a_silenced_stream_reaches_nothing_and_raises_nothing(unit, probe, fixture);
+    a_fault_sink_may_call_back_into_the_unit(unit, probe, fixture);
     a_translated_request_is_refused_and_reported(unit, probe, fixture);
     what_a_unit_claims_for_a_stream_is_a_range_a_domain_keeps_clear(unit, probe, fixture);
     a_write_only_mapping_is_made_exactly_where_the_unit_says_it_can_be(unit, probe, fixture);
@@ -503,10 +504,11 @@ fn a_refused_access_is_reported_against_its_stream(
     unit.attach(stream, domain).expect("attach");
     assert_eq!(probe.access(stream, fixture.iova() + 0x123, true), None);
     let faults = drain(unit);
+    let direction = probe.records_direction().then_some(Direction::Write);
     assert!(
-        faults.iter().any(|f| f.stream == stream
-            && f.iova == fixture.iova()
-            && (f.write || !probe.records_direction())),
+        faults
+            .iter()
+            .any(|f| f.stream == stream && f.iova == fixture.iova() && f.direction == direction),
         "the refused write was not reported against its stream: {faults:?}"
     );
     assert!(drain(unit).is_empty(), "a drained fault was reported again");
@@ -516,8 +518,9 @@ fn a_refused_access_is_reported_against_its_stream(
 }
 
 /// A stream attached to one domain, then blocked and attached to another,
-/// reaches only the domain it is attached to, and nothing once blocked: a
-/// unit with one stream takes its domains in turn.
+/// reaches only the domain it is attached to — not even a translation the
+/// first held alone, cached — and nothing once blocked: a unit with one
+/// stream takes its domains in turn.
 fn one_stream_in_turn_reaches_only_the_domain_it_is_attached_to(
     unit: &dyn IommuUnit,
     probe: &dyn TranslationProbe,
@@ -540,11 +543,13 @@ fn one_stream_in_turn_reaches_only_the_domain_it_is_attached_to(
         )
         .expect("map");
     }
+    let alone = map_alone(unit, one, fixture);
     unit.attach(stream, one).expect("attach to the first");
     assert_eq!(
         probe.access(stream, fixture.iova(), false),
         Some(fixture.pages[0])
     );
+    assert_eq!(probe.access(stream, alone, false), Some(fixture.pages[0]));
     unit.block(stream).expect("block");
     unit.attach(stream, two).expect("attach to the second");
     assert_eq!(
@@ -552,12 +557,19 @@ fn one_stream_in_turn_reaches_only_the_domain_it_is_attached_to(
         Some(fixture.pages[1]),
         "a stream attached again reached the domain it left"
     );
+    assert_eq!(
+        probe.access(stream, alone, false),
+        None,
+        "a translation only the domain left held survived the move"
+    );
     unit.block(stream).expect("block");
     assert_eq!(
         probe.access(stream, fixture.iova(), false),
         None,
         "a blocked stream reached its last domain"
     );
+    unit.unmap(one, alone, IO_PAGE_SIZE)
+        .expect("unmap the first's own");
     for domain in [one, two] {
         unit.unmap(domain, fixture.iova(), IO_PAGE_SIZE)
             .expect("unmap");
@@ -565,6 +577,21 @@ fn one_stream_in_turn_reaches_only_the_domain_it_is_attached_to(
         unit.destroy_domain(domain).expect("destroy");
     }
     drain(unit);
+}
+
+/// Map the fixture's first page into `domain` alone, just past the IOVA
+/// every check maps, and answer where.
+fn map_alone(unit: &dyn IommuUnit, domain: DomainId, fixture: &Fixture) -> u64 {
+    let alone = fixture.iova() + IO_PAGE_SIZE;
+    unit.map(
+        domain,
+        alone,
+        fixture.pages[0],
+        IO_PAGE_SIZE,
+        Access::READ_WRITE,
+    )
+    .expect("map a page into one domain alone");
+    alone
 }
 
 /// A unit inside its master moves the master's stream from one domain to
@@ -592,7 +619,9 @@ fn a_master_s_stream_switched_reaches_only_the_domain_it_was_switched_to(
         )
         .expect("map");
     }
+    let alone = map_alone(unit, one, fixture);
     unit.attach(stream, one).expect("attach to the first");
+    assert_eq!(probe.access(stream, alone, false), Some(fixture.pages[0]));
     integrated
         .switch(stream, two)
         .expect("switch to the second");
@@ -600,6 +629,11 @@ fn a_master_s_stream_switched_reaches_only_the_domain_it_was_switched_to(
         probe.access(stream, fixture.iova(), false),
         Some(fixture.pages[1]),
         "a stream switched reached the domain it left"
+    );
+    assert_eq!(
+        probe.access(stream, alone, false),
+        None,
+        "a translation only the domain left held survived the switch"
     );
     assert_eq!(
         unit.destroy_domain(two),
@@ -612,12 +646,64 @@ fn a_master_s_stream_switched_reaches_only_the_domain_it_was_switched_to(
         Some(fixture.pages[0])
     );
     unit.block(stream).expect("block");
+    unit.unmap(one, alone, IO_PAGE_SIZE)
+        .expect("unmap the first's own");
     for domain in [one, two] {
         unit.unmap(domain, fixture.iova(), IO_PAGE_SIZE)
             .expect("unmap");
         unit.sync(domain).expect("sync");
         unit.destroy_domain(domain).expect("destroy");
     }
+    drain(unit);
+}
+
+/// A master reset, or held, is translated through no domain: what was
+/// current is current no more, and a held master reaches nothing until it is
+/// reset.
+fn a_master_reset_or_held_reaches_no_domain(
+    unit: &dyn IommuUnit,
+    integrated: &dyn IntegratedUnit,
+    probe: &dyn TranslationProbe,
+    fixture: &Fixture,
+) {
+    let [stream, _] = fixture.streams;
+    let domain = unit
+        .create_domain(fixture.aperture)
+        .expect("create a domain");
+    unit.map(
+        domain,
+        fixture.iova(),
+        fixture.pages[0],
+        IO_PAGE_SIZE,
+        Access::READ_WRITE,
+    )
+    .expect("map");
+    unit.attach(stream, domain).expect("attach");
+    assert_eq!(
+        probe.access(stream, fixture.iova(), false),
+        Some(fixture.pages[0])
+    );
+    integrated.reset_master().expect("reset the master");
+    assert_eq!(
+        probe.access(stream, fixture.iova(), false),
+        None,
+        "a reset master reached the domain current before"
+    );
+    unit.attach(stream, domain)
+        .expect("attach once the master is reset");
+    assert_eq!(
+        probe.access(stream, fixture.iova(), false),
+        Some(fixture.pages[0])
+    );
+    integrated.hold_master();
+    assert_eq!(
+        probe.access(stream, fixture.iova(), false),
+        None,
+        "a held master reached its domain"
+    );
+    unit.destroy_domain(domain)
+        .expect("a held master's domain is current no more");
+    integrated.reset_master().expect("reset the held master");
     drain(unit);
 }
 
@@ -693,6 +779,26 @@ fn a_silenced_stream_reaches_nothing_and_raises_nothing(
         drain(unit).is_empty(),
         "a silenced stream's fault was recorded"
     );
+    if let Some(integrated) = unit.integrated() {
+        // Its owner picks the domain current, so only a cycle of the master
+        // ends the silence.
+        assert_eq!(
+            unit.attach(stream, domain),
+            Err(IommuError::Hardware),
+            "a silenced master's stream was attached again"
+        );
+        assert_eq!(
+            integrated.switch(stream, domain),
+            Err(IommuError::Hardware),
+            "a silenced master's stream was switched"
+        );
+        assert_eq!(probe.access(stream, fixture.iova(), true), None);
+        integrated.reset_master().expect("reset the master");
+        assert!(
+            drain(unit).is_empty(),
+            "a fault raised while silenced was recorded once the silence ended"
+        );
+    }
     unit.attach(stream, domain)
         .expect("a silenced stream takes an owner again");
     assert_eq!(
@@ -700,6 +806,59 @@ fn a_silenced_stream_reaches_nothing_and_raises_nothing(
         Some(fixture.pages[0])
     );
     unit.block(stream).expect("block");
+    unit.destroy_domain(domain).expect("destroy");
+    drain(unit);
+}
+
+/// A drain hands its records to the sink with the unit free to be called
+/// again: what the kernel does about a storming stream is silence it from
+/// inside the sink.
+fn a_fault_sink_may_call_back_into_the_unit(
+    unit: &dyn IommuUnit,
+    probe: &dyn TranslationProbe,
+    fixture: &Fixture,
+) {
+    let [stream, _] = fixture.streams;
+    let domain = unit
+        .create_domain(fixture.aperture)
+        .expect("create a domain");
+    unit.map(
+        domain,
+        fixture.iova(),
+        fixture.pages[0],
+        IO_PAGE_SIZE,
+        Access::READ_WRITE,
+    )
+    .expect("map");
+    unit.attach(stream, domain).expect("attach");
+    assert_eq!(
+        probe.access(stream, fixture.iova() + IO_PAGE_SIZE, true),
+        None
+    );
+    let mut silenced = None;
+    for _ in 0..DRAIN_CALLS {
+        let more = unit.drain_faults(&mut |fault| {
+            if fault.stream == stream && silenced.is_none() {
+                silenced = Some(unit.silence(stream));
+            }
+        });
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(
+        silenced,
+        Some(Ok(())),
+        "the sink could not silence the stream"
+    );
+    assert_eq!(
+        probe.access(stream, fixture.iova(), true),
+        None,
+        "a stream silenced from a drain still reached its domain"
+    );
+    if let Some(integrated) = unit.integrated() {
+        integrated.reset_master().expect("reset the master");
+    }
     unit.destroy_domain(domain).expect("destroy");
     drain(unit);
 }

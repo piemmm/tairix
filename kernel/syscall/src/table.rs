@@ -8987,10 +8987,10 @@ mod tests {
     }
 
     #[test]
-    fn fs_attr_changes_require_the_filesystem_capability_and_reads_reach_their_handler() {
-        // A change is refused before the handler without CAP_FS_ACCESS, as
-        // the path-taking calls are. A read is gated in the handler instead,
-        // as `fs_stat` is, against the identity the descriptor acts as.
+    fn fs_attr_calls_reach_their_handler_without_a_capability() {
+        // Every attribute call is gated in its handler against the identity
+        // the descriptor acts as, as `fs_stat` and `fs_set_times` are: a
+        // writing grant changes them as its grantor, as it writes the bytes.
         let sink = RecordingSink::new();
         let caps = build_caps(&[], &sink);
         let ctx = CallerContext {
@@ -9005,24 +9005,23 @@ mod tests {
         args.0[2] = 9;
         args.0[3] = 0x3000;
         args.0[4] = 64;
-        assert_eq!(
-            d.dispatch(&ctx, u64::from(SyscallNumber::FS_ATTR_SET.as_u16()), args),
-            Err(Errno::PermissionDenied)
-        );
+        assert!(d
+            .dispatch(&ctx, u64::from(SyscallNumber::FS_ATTR_SET.as_u16()), args)
+            .is_ok());
+        assert_eq!(h.last(), Some("fs_attr_set"));
         // The shorter shapes, with their trailing slots zero.
         let mut remove_args = RawArgs::ZERO;
         remove_args.0[0] = 4;
         remove_args.0[1] = 0x2000;
         remove_args.0[2] = 9;
-        assert_eq!(
-            d.dispatch(
+        assert!(d
+            .dispatch(
                 &ctx,
                 u64::from(SyscallNumber::FS_ATTR_REMOVE.as_u16()),
                 remove_args
-            ),
-            Err(Errno::PermissionDenied)
-        );
-        assert_eq!(h.last(), None);
+            )
+            .is_ok());
+        assert_eq!(h.last(), Some("fs_attr_remove"));
 
         assert!(d
             .dispatch(&ctx, u64::from(SyscallNumber::FS_ATTR_GET.as_u16()), args)

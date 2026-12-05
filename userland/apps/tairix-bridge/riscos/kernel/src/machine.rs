@@ -53,9 +53,9 @@ pub type Frame = for<'a, 'b> fn(&'a mut Os<'b>);
 /// Whether the chips hold a change for the next frame.
 pub type Waiting = for<'a, 'b> fn(&'a mut Os<'b>) -> bool;
 
-/// What the chips learn of the session before guest code runs: what the
-/// drivers have told the video hardware since they last ran, which a guest's
-/// own write to the hardware then follows.
+/// What the chips learn of the session before guest code runs, which that
+/// code's accesses to them then follow: the session's layout, or what the
+/// drivers have told the video hardware since.
 pub type Sync = for<'a, 'b> fn(&'a mut Os<'b>);
 
 /// The chips a session's address space answers through where its layout

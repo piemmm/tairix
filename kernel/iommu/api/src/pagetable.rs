@@ -219,8 +219,9 @@ impl<'f, F: PteFormat> IoPageTable<'f, F> {
     ///
     /// [`IommuError::OutOfRange`] for a misaligned or empty range, or one past
     /// the unit's reach at either end, [`IommuError::AlreadyMapped`] where
-    /// something is mapped, and [`IommuError::Exhausted`] when a table cannot
-    /// be had.
+    /// something is mapped, [`IommuError::Exhausted`] when a table cannot
+    /// be had, the write-back's refusal, and [`IommuError::Unconfirmed`]
+    /// where what the call installed could not be taken back.
     pub fn map(
         &mut self,
         iova: u64,
@@ -237,12 +238,7 @@ impl<'f, F: PteFormat> IoPageTable<'f, F> {
         while done < len {
             let level = self.leaf_level(iova + done, phys + done, len - done);
             if let Err(err) = self.install(iova + done, phys + done, level, access) {
-                if done != 0 {
-                    // Only this call's own leaves are removed, so the undo
-                    // cannot fail.
-                    let _ = self.unmap(iova, done);
-                }
-                return Err(err);
+                return Err(self.take_back(iova, done, err));
             }
             done += span(level);
         }
@@ -603,19 +599,36 @@ impl<'f, F: PteFormat> IoPageTable<'f, F> {
     }
 
     /// Store `entry` whole, so the walker never reads half of one, then make
-    /// it visible to a walker that does not snoop.
+    /// it visible to a walker that does not snoop. One whose write-back is
+    /// refused gets its old value back, so no eviction of the line hands the
+    /// walker what the refused write left.
     fn write(&self, table: u64, index: usize, entry: u64) -> Result<(), IommuError> {
+        let old = self.read(table, index)?;
+        self.store(table, index, entry)?;
+        if let Err(err) = self.publish(table, index) {
+            self.store(table, index, old)?;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn store(&self, table: u64, index: usize, entry: u64) -> Result<(), IommuError> {
         if let Root::Block(root) = &self.root {
             if root.phys() == table {
-                self.memory.write_block(root, index, entry)?;
-                self.memory.publish_block(root, index, 1);
-                return Ok(());
+                return self.memory.write_block(root, index, entry);
             }
         }
         // SAFETY: as `read`.
-        unsafe { self.memory.write_at(table, index, entry) }?;
-        self.memory.publish_at(table, index, 1);
-        Ok(())
+        unsafe { self.memory.write_at(table, index, entry) }
+    }
+
+    fn publish(&self, table: u64, index: usize) -> Result<(), IommuError> {
+        if let Root::Block(root) = &self.root {
+            if root.phys() == table {
+                return self.memory.publish_block(root, index, 1);
+            }
+        }
+        self.memory.publish_at(table, index, 1)
     }
 
     /// Free every table below the entries `[0, entries)` of `table` at

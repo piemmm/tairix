@@ -593,11 +593,9 @@ fn walked(nodes: &[HwNode], id: u32) -> Option<usize> {
         .or_else(|| nodes.iter().position(|entry| entry.id() == id))
 }
 
-/// State on each unit the place of the wired line it raises its faults on:
-/// as an `SMMUv3`'s binding names it in `interrupt-names`, and a RISC-V
-/// IOMMU's family chooses it.
 /// State the one stream of each master a unit inside it translates, so it
-/// joins a group of its own as any master does.
+/// joins a group of its own as any master does; one whose node has no room
+/// for it names none, and is refused a driver.
 fn state_integrated_streams(nodes: &mut [HwNode], log: &dyn Sink) {
     for node in nodes {
         let Some(streams) = tairix_kernel_core::iommu::integrated_stream(node) else {
@@ -610,12 +608,15 @@ fn state_integrated_streams(nodes: &mut [HwNode], log: &dyn Sink) {
             log_discovery(
                 log,
                 Level::Error,
-                "an integrated unit's master has no room for its stream; held, it masters nothing",
+                "an integrated unit's master has no room for its stream; it is refused a driver",
             );
         }
     }
 }
 
+/// State on each unit the place of the wired line it raises its faults on:
+/// as an `SMMUv3`'s binding names it in `interrupt-names`, and a RISC-V
+/// IOMMU's family chooses it.
 fn record_fault_interrupts(fdt: &Fdt<'_>, nodes: &mut [HwNode], log: &dyn Sink) {
     for (id, node, _) in emitted(fdt) {
         if node.property("#iommu-cells").is_none() {

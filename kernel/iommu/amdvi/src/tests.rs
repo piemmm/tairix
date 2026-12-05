@@ -7,7 +7,8 @@ use std::vec::Vec;
 use tairix_kernel_iommu_api::conformance::{self, Fixture, InterruptProbe, TranslationProbe};
 use tairix_kernel_iommu_api::hostmem::HostFrames;
 use tairix_kernel_iommu_api::{
-    Clock, Fault, FaultReason, InterruptSource, InterruptTarget, IommuError, IommuUnit, FAULT_BATCH,
+    Clock, Direction, Fault, FaultReason, InterruptSource, InterruptTarget, IommuError, IommuUnit,
+    FAULT_BATCH,
 };
 
 use super::*;
@@ -371,7 +372,7 @@ fn a_refused_access_is_decoded_cleared_and_reported_once() {
         [Fault {
             stream: STREAMS[1],
             iova: 0x4000_0000,
-            write: true,
+            direction: Some(Direction::Write),
             reason: FaultReason::Unmapped,
         }]
     );
@@ -402,6 +403,8 @@ fn an_overflowed_log_is_drained_and_logging_restarts() {
         model.register(regs::STATUS) & regs::STATUS_EVENT_OVERFLOW,
         0
     );
+    assert_eq!(unit.take_lost_faults(), 1, "the overflow counts one lost");
+    assert_eq!(unit.take_lost_faults(), 0, "told once");
     model.raise_events(0x0043, 1);
     assert_eq!(
         drain(&unit)

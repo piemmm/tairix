@@ -14,9 +14,9 @@ use crate::conformance::{InterruptProbe, TranslationProbe};
 use crate::hostmem::HostFrames;
 use crate::pagetable::{IoPageTable, Pte, PteFormat};
 use crate::{
-    Access, DomainId, Fault, FaultReason, FaultRoute, InterruptRemapping, InterruptSource,
-    InterruptTarget, IommuError, IommuUnit, MessageFiles, Notice, Reach, Remapped, TableMemory,
-    UnitProfile, IO_PAGE_SIZE,
+    Access, Direction, DomainId, Fault, FaultReason, FaultRoute, InterruptRemapping,
+    InterruptSource, InterruptTarget, IommuError, IommuUnit, MessageFiles, Notice, Reach, Remapped,
+    TableMemory, UnitProfile, IO_PAGE_SIZE,
 };
 
 const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
@@ -101,8 +101,9 @@ pub enum Behaviour {
     /// [`IommuError::NoEndpoint`].
     NoEndpointFrom(u32),
     /// It is inside its one master: [`IommuUnit::integrated`] answers it, a
-    /// master reset or hold blocks every stream, and a domain holds a KiB a
-    /// MiB of its aperture and a page.
+    /// master reset or hold blocks every stream and ends every silence, a
+    /// silenced stream takes no domain until then, and a domain holds a KiB
+    /// a MiB of its aperture and a page.
     Inside,
     /// [`Self::Inside`], its master's traffic never stopping for a switch.
     InsideStalled,
@@ -318,6 +319,9 @@ impl IommuUnit for ModelUnit<'_> {
             Some(_) => return Err(IommuError::StreamBusy),
             None => {}
         }
+        if state.behaviour.inside() && state.silenced.contains(&stream) {
+            return Err(IommuError::Hardware);
+        }
         state.silenced.remove(&stream);
         state.streams.insert(stream, domain.0);
         if state.behaviour == Behaviour::UnconfirmedAttach {
@@ -448,6 +452,7 @@ impl crate::IntegratedUnit for ModelUnit<'_> {
         let mut state = self.state.lock();
         state.resets += 1;
         state.streams.clear();
+        state.silenced.clear();
         state.cache.clear();
         Ok(())
     }
@@ -456,6 +461,7 @@ impl crate::IntegratedUnit for ModelUnit<'_> {
         let mut state = self.state.lock();
         state.holds += 1;
         state.streams.clear();
+        state.silenced.clear();
         state.cache.clear();
     }
 
@@ -464,11 +470,13 @@ impl crate::IntegratedUnit for ModelUnit<'_> {
         if !state.domains.contains_key(&domain.0) {
             return Err(IommuError::OutOfRange);
         }
+        if state.silenced.contains(&stream) {
+            return Err(IommuError::Hardware);
+        }
         state.switches += 1;
         if state.behaviour == Behaviour::InsideStalled {
             return Err(IommuError::Unconfirmed);
         }
-        state.silenced.remove(&stream);
         state.streams.insert(stream, domain.0);
         Ok(())
     }
@@ -621,7 +629,7 @@ impl InterruptProbe for ModelUnit<'_> {
         state.faults.push(Fault {
             stream: u32::from(source),
             iova: u64::from(entry),
-            write: true,
+            direction: Some(Direction::Write),
             reason: FaultReason::Interrupt,
         });
         None
@@ -640,7 +648,7 @@ impl TranslationProbe for ModelUnit<'_> {
             state.faults.push(Fault {
                 stream,
                 iova: page,
-                write,
+                direction: Some(Direction::from_write(write)),
                 reason,
             });
             None
@@ -684,7 +692,7 @@ impl TranslationProbe for ModelUnit<'_> {
             state.faults.push(Fault {
                 stream,
                 iova: address & !(IO_PAGE_SIZE - 1),
-                write,
+                direction: Some(Direction::from_write(write)),
                 reason: FaultReason::Translated,
             });
         }

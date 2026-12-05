@@ -267,9 +267,9 @@ pub const SIZE_KEPT: &str = "the window's new size could not be made; it keeps t
 pub enum Fitted {
     /// It has the size: repaint at it.
     Adopted,
-    /// An earlier resize is unanswered, or this process's own calls fill its
-    /// place at the session; the size is delivered again as a `Resized` event
-    /// once one is answered. Nothing to report.
+    /// The window's create or an earlier resize is unanswered, or this
+    /// process's own calls fill its place at the session; the size, or else
+    /// a redraw, is delivered again once one is answered. Nothing to report.
     Deferred,
     /// It keeps the size it had and stays drawable: that is the size asked,
     /// no region could be made for the new one, or the session could not be
@@ -1309,9 +1309,11 @@ impl WindowPane {
     /// made after it. A refusal arrives later, as an
     /// [`EventError::Refused`](crate::client::EventError::Refused) followed by
     /// the size the session kept, which this is asked to take again. A size
-    /// asked while an earlier resize is unanswered, or while this process's
-    /// own calls fill its place at the session, is [`Fitted::Deferred`]: no
-    /// region is kept for it, and it is delivered again once one is answered.
+    /// asked while the window's create or an earlier resize is unanswered, or
+    /// while this process's own calls fill its place at the session, is
+    /// [`Fitted::Deferred`]: no region is made for it, the one the session
+    /// may not yet have mapped is kept, and the size is delivered again once
+    /// one is answered.
     pub fn resize<T: WindowTransport>(
         &mut self,
         client: &mut WindowClient<T>,
@@ -1335,7 +1337,7 @@ impl WindowPane {
         if *new_mode == self.mode && view.as_ref() == self.view() {
             return Fitted::Kept;
         }
-        if client.resize_in_flight(self.window) {
+        if client.region_in_flight(self.window) {
             return Fitted::Deferred;
         }
         self.remap(client, new_mode, view)
@@ -1407,7 +1409,7 @@ impl WindowPane {
         if *new_mode == self.mode && self.view.is_none() {
             return Fitted::Kept;
         }
-        if client.resize_in_flight(self.window) {
+        if client.region_in_flight(self.window) {
             return Fitted::Deferred;
         }
         let Some(fresh) = Surface::new(new_mode.width_px, new_mode.height_px) else {

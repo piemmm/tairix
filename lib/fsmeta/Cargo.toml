@@ -26,6 +26,18 @@ tairix-inline = { path = "../inline", version = "=0.0.0" }
 # attribute's display escapes, and what keeps a value from being offered back
 # as text.
 tairix-visible = { path = "../visible", version = "=0.0.0" }
+# The tree seam a RISC OS name is found in a held directory through.
+tairix-fscopy = { path = "../fscopy", version = "=0.0.0", optional = true }
+
+[features]
+# The RISC OS name lookup over a held directory (`acorn::host_name_in`), for
+# the surfaces that find a file as HostFS does; the drivers and the kernel,
+# which find none, build without the tree seam.
+tree = ["dep:tairix-fscopy"]
 
 [dev-dependencies]
 tairix-fuzzseed = { path = "../../tests/fuzzseed", version = "=0.0.0" }
+# The crate itself with its lookup, tested over the tree seam's in-memory
+# tree.
+tairix-fsmeta = { path = ".", version = "=0.0.0", features = ["tree"] }
+tairix-fscopy = { path = "../fscopy", version = "=0.0.0", features = ["test-support"] }

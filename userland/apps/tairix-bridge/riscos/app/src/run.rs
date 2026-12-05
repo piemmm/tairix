@@ -59,7 +59,7 @@ fn main() -> i32 {
         return role::serve();
     }
     if tairix_rt::arg(1).is_some_and(|arg| matches!(arg, b"-h" | b"--help" | b"-?")) {
-        return tairix_help::print_own_short_help(front::APP_NAME, None);
+        return tairix_help::print_own_short_help(tairix_riscos_app::APP_NAME, None);
     }
     front::run()
 }

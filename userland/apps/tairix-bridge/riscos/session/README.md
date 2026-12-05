@@ -8,8 +8,9 @@ Its notices are [the bridge's](../../README.md).
 
 Stability: `experimental`.
 
-- `protocol` — the commands the front end sends (the session's start, run
-  and hold, credited input, the damage ring's space released, relays
+- `protocol` — the commands the front end sends (the session's start, its
+  caches' key among it, run and hold, credited input, the damage ring's
+  space released, relays
   answered, the boot, launches, quits and pauses, the pressure band and the
   desktop font) and the events the worker sends (input taken in, launches
   made or refused, screens, their damage, cursors, pointers and hourglasses,

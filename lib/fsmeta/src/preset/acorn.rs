@@ -371,34 +371,85 @@ pub fn listed_as(name: &str) -> Option<Leaf> {
 pub struct Ambiguous;
 
 /// Which of `names`, a host directory's entries, the RISC OS leaf `leaf`
-/// names: the one listed exactly as it ([`listed_as`]), else the one listed
-/// as it ignoring case ([`names_match`]). `None` where none is.
+/// names: the one listed exactly as it ([`listed_as`]), else, where none is,
+/// the one listed as it ignoring case ([`names_match`]). `None` where none is.
 ///
 /// # Errors
 ///
-/// [`Ambiguous`] where two are listed as it exactly, or two ignoring case.
+/// [`Ambiguous`] where two are listed as it exactly, or, where none is, two
+/// ignoring case.
 pub fn host_name_index<'n>(
     names: impl IntoIterator<Item = &'n str>,
     leaf: &[u8],
 ) -> Result<Option<usize>, Ambiguous> {
-    let (mut exact, mut folded, mut ambiguous) = (None, None, false);
+    let mut search = NameSearch::new(leaf);
     for (at, name) in names.into_iter().enumerate() {
-        let Some(listed) = listed_as(name) else {
-            continue;
-        };
-        if listed.as_bytes() == leaf {
-            ambiguous |= exact.is_some();
-            exact = Some(at);
-        } else if names_match(listed.as_bytes(), leaf) {
-            ambiguous |= folded.is_some();
-            folded = Some(at);
+        let Ok(()) = search.feed(name, |_| Ok::<_, core::convert::Infallible>(at));
+    }
+    search.found()
+}
+
+/// A host directory's names fed one at a time, finding the one the RISC OS
+/// leaf names as [`host_name_index`] does: each candidate kept as `T`, the
+/// first listed exactly as the leaf and the first ignoring case.
+struct NameSearch<'l, T> {
+    leaf: &'l [u8],
+    exact: Option<T>,
+    exact_twice: bool,
+    folded: Option<T>,
+    folded_twice: bool,
+}
+
+impl<'l, T> NameSearch<'l, T> {
+    const fn new(leaf: &'l [u8]) -> Self {
+        Self {
+            leaf,
+            exact: None,
+            exact_twice: false,
+            folded: None,
+            folded_twice: false,
         }
     }
-    if ambiguous {
-        return Err(Ambiguous);
+
+    /// `name` considered, kept as `keep` makes it where it is the first
+    /// candidate of its kind.
+    fn feed<E>(&mut self, name: &str, keep: impl FnOnce(&str) -> Result<T, E>) -> Result<(), E> {
+        let Some(listed) = listed_as(name) else {
+            return Ok(());
+        };
+        let (kept, twice) = if listed.as_bytes() == self.leaf {
+            (&mut self.exact, &mut self.exact_twice)
+        } else if names_match(listed.as_bytes(), self.leaf) {
+            (&mut self.folded, &mut self.folded_twice)
+        } else {
+            return Ok(());
+        };
+        if kept.is_some() {
+            *twice = true;
+        } else {
+            *kept = Some(keep(name)?);
+        }
+        Ok(())
     }
-    Ok(exact.or(folded))
+
+    /// The one found, an exact listing before one ignoring case.
+    fn found(self) -> Result<Option<T>, Ambiguous> {
+        let (found, twice) = if self.exact.is_some() {
+            (self.exact, self.exact_twice)
+        } else {
+            (self.folded, self.folded_twice)
+        };
+        if twice {
+            return Err(Ambiguous);
+        }
+        Ok(found)
+    }
 }
+
+#[cfg(feature = "tree")]
+mod lookup;
+#[cfg(feature = "tree")]
+pub use lookup::{host_name_in, Unresolved, LISTING_MOST};
 
 /// The leaves of the RISC OS path `path`, which joins them with `.`, each as
 /// TAIRiX spells it ([`leaf_from_riscos`]).

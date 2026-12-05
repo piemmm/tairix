@@ -6,8 +6,9 @@ use tairix_sync::once::OnceCell;
 
 /// A 128-bit hash key.
 ///
-/// Key material: a holder must not log it, render it, or hand it across a
-/// process boundary — an attacker who learns it can pick colliding keys
+/// Key material: never logged, rendered, or handed to another process, save
+/// one drawn afresh for a worker its holder spawned, which goes to that
+/// worker alone — an attacker who learns a key can pick colliding keys
 /// again. [`fmt::Debug`] therefore redacts the words rather than printing
 /// them, so a key cannot reach a log through a derived `Debug` on some
 /// enclosing type.

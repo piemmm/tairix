@@ -21,12 +21,6 @@ impl ResetLine {
     pub const fn new(index: u32) -> Self {
         Self(index)
     }
-
-    /// The port's index of the line.
-    #[must_use]
-    pub const fn index(self) -> u32 {
-        self.0
-    }
 }
 
 /// Why a reset refused.
@@ -181,6 +175,13 @@ pub mod conformance {
         );
         assert_released(probe, "an undrained drain");
         assert_eq!(probe.outstanding(), 1, "what it began is not abandoned");
+        assert_eq!(
+            reset.open(line),
+            Err(ResetError::Undrained),
+            "an open whose stop never drains is refused"
+        );
+        assert_released(probe, "an undrained open");
+        assert_eq!(probe.outstanding(), 1, "still not abandoned");
         probe.stall(false);
         assert_eq!(reset.drain(line), Ok(()), "a later drain completes it");
         assert_eq!(probe.outstanding(), 0);
@@ -273,6 +274,7 @@ pub mod conformance {
             IgnoresClock,
             NamesAnyPowerDomain,
             HoldsOnFailedOpen,
+            OpensUndrained,
         }
 
         #[derive(Copy, Clone, Eq, PartialEq)]
@@ -364,6 +366,11 @@ pub mod conformance {
                     }
                     return Err(ResetError::NoAnswer);
                 }
+                // A restart stops the traffic first, which a stall never lets
+                // finish.
+                if state.stalled && state.outstanding > 0 && self.fault != Fault::OpensUndrained {
+                    return Err(ResetError::Undrained);
+                }
                 state.phase = Phase::Open;
                 Ok(())
             }
@@ -447,6 +454,13 @@ pub mod conformance {
         #[should_panic(expected = "an unanswered open: the device must be out of reset")]
         fn a_failed_open_that_holds_the_device_is_caught() {
             let line = Line::new(Fault::HoldsOnFailedOpen);
+            run(&line, LINE, &line);
+        }
+
+        #[test]
+        #[should_panic(expected = "an open whose stop never drains is refused")]
+        fn an_open_past_traffic_that_never_drains_is_caught() {
+            let line = Line::new(Fault::OpensUndrained);
             run(&line, LINE, &line);
         }
 

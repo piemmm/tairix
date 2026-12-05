@@ -1906,16 +1906,8 @@ impl HwResource {
     /// capability, flag or length the kind does not carry, or a unit or group
     /// id past 32 bits.
     pub fn iommu_group(&self) -> Result<IommuGroup, Errno> {
-        if self.kind() != Some(HwResourceKind::IommuGroup) {
-            return Err(Errno::OutOfRange);
-        }
-        if self.capability != 0 || self.flags != 0 || self.len != 1 {
-            return Err(Errno::BadMagic);
-        }
-        match (u32::try_from(self.base), u32::try_from(self.xlate)) {
-            (Ok(unit), Ok(id)) => Ok(IommuGroup::new(unit, id)),
-            _ => Err(Errno::BadMagic),
-        }
+        self.provided(HwResourceKind::IommuGroup)
+            .map(|(unit, id)| IommuGroup::new(unit, id))
     }
 
     /// The volume `id` the holder serves ([`HwResourceKind::Volume`]).
@@ -2937,9 +2929,11 @@ pub struct HwNode {
     /// [`FaultDomainState`] here through the `hw_node_health` syscall so the
     /// leaf drivers beneath it attribute a stalled transfer to the owner's
     /// reset rather than to their own device ([`ancestor_imposed_status`]).
-    /// A leaf device node has no domain of its own and always reports
-    /// [`FaultDomainState::Healthy`]; health is per *owner*, read from the
-    /// tree, never hard-coded.
+    /// A leaf device node has no domain of its own and reports
+    /// [`FaultDomainState::Healthy`], save the
+    /// [`FaultDomainState::Offline`] the kernel publishes while a fault storm
+    /// keeps its DMA silenced; health is per *owner*, read from the tree,
+    /// never hard-coded.
     ///
     /// Stored as the raw [`FaultDomainState::as_u8`] discriminant (mirroring
     /// `class`) so the `#[repr(C)]` layout stays a deterministic single byte
@@ -3135,6 +3129,21 @@ impl HwNode {
     #[must_use]
     pub fn resources(&self) -> &[HwResource] {
         &self.resources[..usize::from(self.resource_count)]
+    }
+
+    /// The resets the node states, each its provider's node and index, in
+    /// the order stated.
+    pub fn resets(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.resources()
+            .iter()
+            .filter_map(|r| r.reset_provider().ok())
+    }
+
+    /// The power domains the node states, as [`Self::resets`] are.
+    pub fn power_domains(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.resources()
+            .iter()
+            .filter_map(|r| r.power_domain_provider().ok())
     }
 
     /// The value the node states for `key`, or [`None`] when it states none.
@@ -4323,6 +4332,23 @@ mod tests {
             HwResource::reset(1, 0).dma_context(),
             Err(Errno::OutOfRange)
         );
+    }
+
+    #[test]
+    fn a_node_s_resets_and_power_domains_are_its_facts_of_each_kind_in_order() {
+        let mut node = HwNode::new(9, HW_NODE_ROOT_ID, HwDeviceClass::Display);
+        for resource in [
+            HwResource::reset(7, 2),
+            HwResource::mmio(0x1000, 0x100),
+            HwResource::power_domain(7, 1),
+            HwResource::reset(3, 0),
+        ] {
+            node.push_resource(resource).unwrap();
+        }
+        assert!(node.resets().eq([(7, 2), (3, 0)]));
+        assert!(node.power_domains().eq([(7, 1)]));
+        let bare = HwNode::new(10, HW_NODE_ROOT_ID, HwDeviceClass::Display);
+        assert_eq!(bare.resets().chain(bare.power_domains()).count(), 0);
     }
 
     #[test]

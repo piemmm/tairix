@@ -80,6 +80,20 @@ fn the_suite_fails_a_unit_whose_sync_leaves_the_cache() {
     );
 }
 
+/// A domain is asked of its unit within its aperture rounded down to a
+/// page, never past the unit's reach: what a charge for one is sized from.
+#[test]
+fn a_domain_is_asked_of_its_unit_within_a_page_rounded_aperture() {
+    let frames = HostFrames::new(0x1000_0000);
+    let unit = ModelUnit::new(&frames, Behaviour::Correct);
+    assert_eq!(Domain::unit_aperture(&unit, 3 * PAGE + 1), 3 * PAGE);
+    assert_eq!(Domain::unit_aperture(&unit, 3 * PAGE), 3 * PAGE);
+    assert_eq!(
+        Domain::unit_aperture(&unit, u64::MAX),
+        1u64 << crate::model::REACH.input_bits
+    );
+}
+
 #[test]
 fn the_reference_model_passes_the_interrupt_suite() {
     let frames = HostFrames::new(0x1000_0000);

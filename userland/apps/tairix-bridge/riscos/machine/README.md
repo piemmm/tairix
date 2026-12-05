@@ -18,9 +18,11 @@ single-tasking program that drives them.
   in VIDC1's colours at four bits a channel; the cursor from `Cinit` or the
   drivers' shape. A line is damaged where it is stored into, and at every
   asking where it shows memory past screen memory, which is not watched.
-- **Outside machine mode,** the chips' absence stops a privileged access
-  where the session's layout lays nothing out, so the front end can offer
-  machine mode; what the layout lays out is memory, and aborts as memory.
+- **Outside machine mode,** the chips' absence stops a privileged access to
+  their addresses where the tables map nothing, a stack's guard page aside;
+  a mapped page keeps its own answer. Where machine mode's built tiers answer
+  the access, the stop says only machine mode models it and the front end
+  offers machine mode; elsewhere it says what machine mode would.
 
 `no_std`, with no `unsafe`.
 

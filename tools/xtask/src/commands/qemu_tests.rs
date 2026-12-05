@@ -8201,6 +8201,41 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
+    // `plans/RISCOS-EMULATOR.md` RO55: an Obey file written at a terminal and
+    // run through TAIRiX Bridge as the desktop hands a document over. PASS
+    // needs an `APP_LOADED` naming the bundle, its launch placed, and then the
+    // desktop's record of the program's screen on screen; a refused screen or
+    // a session ending first fails it.
+    QemuTest {
+        package: "tairix-test-riscos-qemu-aarch64",
+        binary: "tairix-test-riscos-qemu-aarch64",
+        target: "aarch64-unknown-none",
+        cpus: 1,
+        timeout: Duration::from_secs(300),
+        ram_mib: None,
+        disk_sectors: None,
+        netstack_peer: NetPeerMode::None,
+        display: Display::Ramfb,
+        crypto: false,
+        fs_disk: FsDisk::AutoloadRootDisk,
+        rtc_base: None,
+        keyboard: None,
+        typed_keys: &[
+            TypedStep::text(
+                AUTOLOAD_INPUT_KEY_MARKER,
+                AUTOLOAD_INPUT_ARMED_OCCURRENCES,
+                UNLOCK_PASSPHRASE_LINE,
+            ),
+            TypedStep::text(GREETER_READY_MARKER, 1, GREETER_LOGIN_DIALOGUE),
+            TypedStep::text(WINDOW_SHOWN_MARKER, 1, RISCOS_COMMAND_LINE),
+        ],
+        screendumps: &[],
+        pointer_script: Some(riscos_pointer_script),
+        bounded_pointer_script: false,
+        cpu: None,
+        serial: &[],
+        expect: Expect::Pass,
+    },
     // `plans/WINTERSUN.md` WS23: the WinterSun **client** vertical. The game
     // is launched the way a user launches it, by name at a terminal's shell,
     // on its reference scene, and its window is read back as it opened and in
@@ -16777,6 +16812,15 @@ fn openmicro_library_window(
     let window = served_window_layout(OPENMICRO_LIBRARY_SLOT, client.0, client.1, true, theme);
     Ok((window, client))
 }
+
+/// Open a terminal from the program library, where the typed line runs a
+/// program through TAIRiX Bridge; the guest's witness judges its screen.
+fn riscos_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
+    Ok(terminal_opened()?.steps())
+}
+
+/// The line the RISC OS vertical types once the terminal is on screen.
+const RISCOS_COMMAND_LINE: &str = tairix_test_riscos_qemu_aarch64::COMMAND_LINE;
 
 /// The Open Micro vertical's script: the emulator launched from the program
 /// library; the first run's machine started from its card's menu once the

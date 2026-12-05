@@ -11,7 +11,10 @@ hub window but the MMU's page, and reaches what the kernel mapped for it
 ([DMA translation](../security/iommu.md#a-unit-inside-its-master)). The
 kernel holds the GPU in reset from the driver's load, so the driver's first
 call is `device_reset`, with no window mapped; it maps its windows once that
-answers.
+answers. The MMU raises no interrupt: the kernel records its faults at each
+`dma_context_select`, each removal, each reset and the driver's end, and a
+stream that storms is left with no context current, `dma_context_select`
+refused with `DeviceFault`, until the driver resets the device.
 
 ## The QPU instruction set
 

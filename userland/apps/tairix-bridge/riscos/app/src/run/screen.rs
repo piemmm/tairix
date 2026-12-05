@@ -28,7 +28,8 @@ use tairix_theme::Theme;
 use tairix_window::app::{self, Fitted, WindowPane};
 use tairix_window::{pointer_input_events, pointer_point, Desktop};
 
-use crate::front::{Client, APP_NAME};
+use crate::front::Client;
+use tairix_riscos_app::APP_NAME;
 
 /// The least a screen window shrinks to, in logical pixels.
 const LEAST: (u32, u32) = (160, 120);

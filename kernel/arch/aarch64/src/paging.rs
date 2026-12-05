@@ -768,19 +768,19 @@ pub fn physmap_covers(phys: u64, len: u64) -> bool {
     every_gigabyte(phys, len, |holding| holding == Holding::Ram)
 }
 
-/// Write `[phys, phys + len)` of RAM back to the point of coherency, so a
-/// device whose reads do not snoop the CPU's caches sees what the CPU wrote;
-/// `false`, touching nothing, for a range the direct map does not cover as
-/// RAM.
+/// Clean `[phys, phys + len)` of RAM to the point of coherency, so a device
+/// whose reads do not snoop the CPU's caches sees what the CPU wrote, the
+/// lines kept for the CPU's next read; `false`, touching nothing, for a
+/// range the direct map does not cover as RAM.
 #[must_use]
 pub fn write_back(phys: u64, len: usize) -> bool {
-    let (Ok(length), Ok(start)) = (u64::try_from(len), usize::try_from(physmap_virt(phys))) else {
+    let Ok(length) = u64::try_from(len) else {
         return false;
     };
     if !physmap_covers(phys, length) {
         return false;
     }
-    crate::kernel_arch::clean_invalidate_dcache_range(start, len);
+    clean_range_to_poc(physmap_virt(phys), length);
     true
 }
 

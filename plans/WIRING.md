@@ -142,6 +142,7 @@ the burn-down is complete.
 | Non-faulting translation probe | ✓ unsup | ✓ `AT` | ✓ unsup | ✓ unsup |
 | Machine takeover (`MachineTakeover`, optional) | ✓ | ✓ | ✓ | n/a |
 | Message-interrupt multiplexer (`MsiMultiplexer`, optional) | n/a | ✓ discovered | n/a | n/a |
+| Device reset (`DeviceReset`, optional) | n/a | ✓ discovered | n/a | n/a |
 | **Arch HAL conformance suite**    |   ✓    |    ✓    |    ✓    |   ✓    |
 
 **Stopping the other cores on a fatal report is not a HAL slice**, and a
@@ -195,6 +196,16 @@ out, so a port with such a root complex reuses it unchanged. aarch64
 implements it over the root complex its tree describes; x86_64 messages are
 LAPIC-vectored, riscv64's land in IMSIC files and wasm32 has no PCI, so each is
 `n/a` and `msi_alloc` fails closed there (W18).
+
+`DeviceReset` (`kernel/arch/api/src/devreset.rs`) is the third optional slice:
+a reset the kernel holds because cycling it would turn off the translation unit
+inside its device, with the bridges carrying the device's traffic. The HAL holds
+only the silicon — naming a node's reset as a line, and holding, releasing,
+opening and draining it — and when to cycle it and what to restore after are
+`kernel/core`'s (`plans/GPU.md` GP9.4). aarch64 implements it over the
+power-management block its tree describes; its conformance vertical runs over a
+model of the block, and GP9.5 first drives it on the Pi. The other ports drive
+no device whose unit its reset turns off, so each is `n/a`.
 
 **QEMU vertical parity** (`tests/integration/*`):
 

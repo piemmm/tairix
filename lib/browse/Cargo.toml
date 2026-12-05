@@ -41,8 +41,9 @@ tairix-abi = { path = "../abi", version = "=0.0.0" }
 tairix-appconf = { path = "../appconf", version = "=0.0.0" }
 # The one extended-metadata model: the Properties surface shows a node's
 # extended attributes, and reads their keys and values through the shared key
-# grammar and value-escaping rather than a second spelling of either.
-tairix-fsmeta = { path = "../fsmeta", version = "=0.0.0" }
+# grammar and value-escaping rather than a second spelling of either. Its
+# RISC OS lookup finds an application's `!Run` as HostFS finds it.
+tairix-fsmeta = { path = "../fsmeta", version = "=0.0.0", features = ["tree"] }
 # The one shared filesystem-name spelling: the browser validates a path
 # component and a rename target through `tairix_path` rather than growing a
 # second copy of the "is this a legal name" rule.

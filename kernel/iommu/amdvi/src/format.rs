@@ -5,8 +5,8 @@
 //! specification, AMD rev. 3.08 §2.2–§2.5.
 
 use tairix_kernel_iommu_api::{
-    Access, Command, Fault, FaultReason, InterruptTarget, PageSpan, Pte, PteFormat, IO_PAGE_SHIFT,
-    IO_PAGE_SIZE, MESSAGE_WINDOW,
+    Access, Command, Direction, Fault, FaultReason, InterruptTarget, PageSpan, Pte, PteFormat,
+    IO_PAGE_SHIFT, IO_PAGE_SIZE, MESSAGE_WINDOW,
 };
 
 /// Address bits 51:12 of a table entry.
@@ -264,7 +264,7 @@ pub(crate) fn decode_event(record: [u64; EVENT_WORDS]) -> Option<Fault> {
     Some(Fault {
         stream: u32::from(low16(low)),
         iova: address & !(IO_PAGE_SIZE - 1),
-        write: flags & FLAG_WRITE != 0,
+        direction: Some(Direction::from_write(flags & FLAG_WRITE != 0)),
         reason,
     })
 }
@@ -417,7 +417,7 @@ mod tests {
             Some(Fault {
                 stream: 0x0018,
                 iova: 0x4000_0000,
-                write: true,
+                direction: Some(Direction::Write),
                 reason: FaultReason::Unmapped,
             })
         );

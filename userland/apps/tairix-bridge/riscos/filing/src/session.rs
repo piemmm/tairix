@@ -1,9 +1,9 @@
 //! Test support for the crates above the kernel: a session made for an
-//! integration test, its host's clock moving on as the guest waits, its
-//! keyboard typing what the test gives, a wait with nothing left to type
-//! stopping the run, and HostFS serving `$` over a test's tree, its relays
-//! left pending where a test asks; and the commands run in it. Test support
-//! panics where a fixture names nothing.
+//! integration test, its host's clock moving on as the guest waits or the
+//! test says, its keyboard typing what the test gives, a wait with nothing
+//! left to type stopping the run, and HostFS serving `$` over a test's tree,
+//! its relays left pending where a test asks; and the commands run in it.
+//! Test support panics where a fixture names nothing.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -193,6 +193,13 @@ impl Session {
         self.words.set(words);
     }
 
+    /// Moves the host's clock on `centiseconds` at once, as a host that fell
+    /// behind finds it moved between two of the guest's turns.
+    pub fn pass_time(&self, centiseconds: u64) {
+        let now = self.clock.get();
+        self.clock.set(now.saturating_add(centiseconds));
+    }
+
     /// Leaves each relay the kernel lets park pending from now on, as a
     /// worker leaves one whose reply is on its way, or answers every relay
     /// at once again.
@@ -232,7 +239,8 @@ impl Session {
     }
 }
 
-/// The RAM a test's session outside machine mode may grow to.
+/// The machine RAM a test's session outside machine mode is made for: its
+/// guest is given the share [`Ceiling::derive`] takes of it, 64 MiB.
 pub const RAM_MOST: u64 = 256 * 1024 * 1024;
 
 /// A session made as `setup` says, its application slot current.

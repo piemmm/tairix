@@ -1957,10 +1957,12 @@ impl ShellWindowHost<'_> {
     /// hand on whatever follows; a launch the registry cannot serve is
     /// refused with that descriptor let go. A folder is taken only as the
     /// application it was handed as: the place the kernel tells it is at must
-    /// be called the name handed, and that an application's. A registered
-    /// document comes only from the file surface, the one caller the
-    /// registry's keys are told, since its claimant's folder goes on with the
-    /// session's own authority.
+    /// be called the name handed, and that an application's. It registers its
+    /// application only from the file surface: any other caller's runs as
+    /// handed, registered nowhere, so it can never become a document's
+    /// claimant, and that is audited. A registered document comes only from
+    /// the file surface, the one caller the registry's keys are told, since
+    /// its claimant's folder goes on with the session's own authority.
     fn riscos_hand_over(
         &mut self,
         desk: &mut dyn HandOverDesk,
@@ -2010,10 +2012,15 @@ impl ShellWindowHost<'_> {
                     self.note_riscos_refused(app, "a folder not the RISC OS application named");
                     return Err(Errno::OutOfRange);
                 }
+                let registers = app.is_some_and(|app| self.riscos.is_file_surface(app));
+                if !registers {
+                    self.note_riscos_refused(app, "a RISC OS application's registration");
+                }
                 registry::Launched::Application {
                     path,
                     name: folder.name,
                     writable: folder.writable,
+                    registers,
                 }
             }
             Handed::Document(document) => registry::Launched::Document {
@@ -2042,7 +2049,6 @@ impl ShellWindowHost<'_> {
             activation,
             boots,
             target: run,
-            from_desktop: false,
         };
         self.riscos.launch(ask, fd);
         Ok(if running.is_some() {
@@ -4975,13 +4981,15 @@ mod tests {
         bench
     }
 
-    /// A folder handed to the bundle claiming RISC OS applications is
-    /// redeemed into the session's own descriptor, registered where it is,
-    /// and accepted with the user's resources outside the bundle's documents
-    /// folder to boot first; with none running the session starts one.
+    /// A folder the file surface hands to the bundle claiming RISC OS
+    /// applications is redeemed into the session's own descriptor, registered
+    /// where it is, and accepted with the user's resources outside the
+    /// bundle's documents folder to boot first; with none running the session
+    /// starts one.
     #[test]
     fn a_risc_os_application_is_accepted_with_the_resources_kept_outside_the_documents_folder() {
         let mut bench = riscos_bench("/Storage/Pen/!Edit");
+        bench.riscos.file_surface = true;
         for (path, resource) in [
             ("/Users/ada/Home/Apps/!Fonts", true),
             (
@@ -5011,7 +5019,6 @@ mod tests {
         };
         assert_eq!(*fd, 12, "what it runs held by the session's descriptor");
         assert_eq!(ask.running, None);
-        assert!(!ask.from_desktop);
         assert_eq!(
             ask.boots
                 .iter()
@@ -5103,6 +5110,58 @@ mod tests {
         assert!(bench.relay.pathed.is_empty() && bench.relay.closed.is_empty());
         assert!(bench.riscos.launches.is_empty(), "nothing launched");
         assert_eq!(AUDIT.0.load(core::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// A folder handed over as an application by a caller that is not the
+    /// file surface runs, but is registered nowhere: no key to claim
+    /// documents by, not seen, and the refusal to register it on the audit
+    /// trail. The file surface's own is registered.
+    #[test]
+    fn a_risc_os_application_from_another_caller_runs_but_is_not_registered() {
+        static AUDIT: RiscOsAudit = RiscOsAudit(core::sync::atomic::AtomicUsize::new(0));
+        let planted = "/Users/ada/Home/Documents/Hostile/!Edit";
+        let mut bench = riscos_bench(planted);
+        bench.shell = crate::tests::shell_audited(TaskbarConfig::bottom_bar(640, 480), &AUDIT);
+        assert_eq!(bench.ask(&edit_folder()), Ok(HandOverOutcome::Started));
+        let [(ask, _)] = bench.riscos.launches.as_slice() else {
+            panic!("one launch: {:?}", bench.riscos.launches);
+        };
+        assert!(
+            matches!(
+                ask.target,
+                crate::riscos::RunTarget::Application { key: None, .. }
+            ),
+            "{:?}",
+            ask.target
+        );
+        let registry = &bench.riscos.registry;
+        assert_eq!(registry.key_of(planted), None, "not registered");
+        assert!(registry.memory.live().get(planted).is_none(), "nor kept");
+        assert_eq!(AUDIT.0.load(core::sync::atomic::Ordering::Relaxed), 1);
+
+        let mut files = riscos_bench(planted);
+        files.riscos.file_surface = true;
+        assert_eq!(files.ask(&edit_folder()), Ok(HandOverOutcome::Started));
+        assert!(files.riscos.registry.key_of(planted).is_some());
+    }
+
+    /// A RISC OS launch before the registry's record is read is answered busy,
+    /// its folder let go and nothing registered, so it is made again once what
+    /// the user chose for it is known rather than run on the defaults.
+    #[test]
+    fn a_risc_os_launch_before_the_record_is_read_is_answered_busy() {
+        let path = "/Users/ada/Home/Apps/!Edit";
+        let mut bench = riscos_bench(path);
+        bench.riscos.registry = crate::riscos::Registry::new();
+        bench.riscos.file_surface = true;
+        assert_eq!(bench.ask(&edit_folder()), Err(Errno::Busy));
+        assert_eq!(bench.relay.closed, [12], "the folder redeemed let go");
+        assert!(bench.riscos.launches.is_empty());
+        assert_eq!(
+            bench.riscos.registry.key_of(path),
+            None,
+            "nothing registered"
+        );
     }
 
     /// Only the bundle claiming RISC OS applications runs one: a folder handed

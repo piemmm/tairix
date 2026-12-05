@@ -180,8 +180,10 @@ pub trait IommuUnit: Sync {
     ///
     /// # Errors
     ///
-    /// [`IommuError::Exhausted`] when the unit has no domain id or table left,
-    /// and [`IommuError::OutOfRange`] for an aperture holding no page.
+    /// [`IommuError::Exhausted`] when the unit has no domain id or table left.
+    /// A unit sizing its tables up front answers [`IommuError::OutOfRange`]
+    /// for an aperture holding no page past the first, which no domain hands
+    /// out; one whose tables grow ignores the aperture.
     fn create_domain(&self, aperture: u64) -> Result<DomainId, IommuError>;
 
     /// Release a domain no stream is attached to, freeing its tables once
@@ -202,7 +204,8 @@ pub trait IommuUnit: Sync {
     /// [`IommuError::StreamBusy`] when the stream is attached elsewhere,
     /// [`IommuError::OutOfRange`] for a stream the unit does not cover or an
     /// unknown domain, and [`IommuError::NoEndpoint`] for one it covers but
-    /// has no endpoint by, which stays unattached.
+    /// has no endpoint by, which stays unattached; [`IommuError::Hardware`]
+    /// for a stream [`Self::silence`] keeps from its owner.
     fn attach(&self, stream: u32, domain: DomainId) -> Result<(), IommuError>;
 
     /// Block `stream`'s DMA and confirm no cached translation of it survives.
@@ -217,7 +220,11 @@ pub trait IommuUnit: Sync {
 
     /// Block `stream` as [`Self::block`] does, and stop recording its faults:
     /// a stream that storms is silenced so its device cannot keep the fault
-    /// path busy. A later [`Self::attach`] gives it an owner again.
+    /// path busy. A later [`Self::attach`] gives it an owner again — on a unit
+    /// inside its master only once [`IntegratedUnit::reset_master`] or
+    /// [`IntegratedUnit::hold_master`] has cycled the master, since there the
+    /// owner picks the domain current: until then that attach and
+    /// [`IntegratedUnit::switch`] answer [`IommuError::Hardware`].
     ///
     /// # Errors
     ///
@@ -283,7 +290,9 @@ pub trait IommuUnit: Sync {
     /// # Errors
     ///
     /// [`IommuError::NotMapped`], [`IommuError::Split`], or
-    /// [`IommuError::OutOfRange`].
+    /// [`IommuError::OutOfRange`]; [`IommuError::Hardware`] where the removal
+    /// could not be written back for a walker that does not snoop, which may
+    /// then still find what was removed.
     fn unmap(&self, domain: DomainId, iova: u64, len: u64) -> Result<(), IommuError>;
 
     /// Confirm that every translation `domain` lost since its last sync is
@@ -332,6 +341,14 @@ pub trait IommuUnit: Sync {
     /// unit need not raise for records it already holds.
     fn drain_faults(&self, sink: &mut dyn FnMut(Fault)) -> bool;
 
+    /// Take the count of faults the unit refused but kept no record of since
+    /// the last call, its record queue full: no drain hands them over, so
+    /// they are counted, never recorded. Zero for a unit whose queue keeps
+    /// every record until it is drained, or that cannot tell what it lost.
+    fn take_lost_faults(&self) -> u64 {
+        0
+    }
+
     /// Hand `sink` each page-aligned IOVA range no domain translating
     /// `stream` may map: what the unit claims for the stream itself (a
     /// virtio-iommu's probed reserved regions, the input range it
@@ -373,7 +390,8 @@ pub trait IommuUnit: Sync {
 /// request, and the owner's domains take the device's one stream in turn.
 pub trait IntegratedUnit: Sync {
     /// Cycle the master's reset and bring it back translating through no
-    /// domain: what was current is current no more.
+    /// domain: what was current is current no more, and a stream the kernel
+    /// silenced takes a domain again.
     ///
     /// # Errors
     ///
@@ -383,7 +401,8 @@ pub trait IntegratedUnit: Sync {
     /// master is then held.
     fn reset_master(&self) -> Result<(), IommuError>;
 
-    /// Hold the master in reset, reaching nothing: its owner ended.
+    /// Hold the master in reset, reaching nothing: its owner ended. A stream
+    /// the kernel silenced takes a domain again at its next owner's attach.
     fn hold_master(&self);
 
     /// Move the master's `stream` from the domain translating it to `domain`
@@ -394,11 +413,15 @@ pub trait IntegratedUnit: Sync {
     ///
     /// As [`IommuUnit::attach`], the stream left where it was, but for
     /// [`IommuError::Unconfirmed`]: the master's traffic did not stop, and
-    /// either domain's tables may still be walked.
+    /// either domain's tables may still be walked. [`IommuError::Hardware`]
+    /// for a stream the kernel silenced, until the master is cycled.
     fn switch(&self, stream: u32, domain: DomainId) -> Result<(), IommuError>;
 
     /// The memory a domain of IOVAs below `aperture` holds while it lives:
-    /// what making one charges its owner.
+    /// what making one charges its owner. `aperture` is the one
+    /// [`IommuUnit::create_domain`] will be given, which for a
+    /// [`Domain`](crate::Domain) is its
+    /// [`Domain::unit_aperture`](crate::Domain::unit_aperture).
     ///
     /// # Errors
     ///
@@ -440,7 +463,12 @@ pub enum FaultRoute {
 pub trait TableCoherence: Sync {
     /// Write the `len` bytes at physical `phys` back to memory, complete
     /// before this returns.
-    fn write_back(&self, phys: u64, len: usize);
+    ///
+    /// # Errors
+    ///
+    /// [`IommuError::Hardware`], writing nothing back, for a range outside the
+    /// memory it reaches.
+    fn write_back(&self, phys: u64, len: usize) -> Result<(), IommuError>;
 }
 
 /// The PCI function a unit is, which the kernel owns the configuration

@@ -229,8 +229,9 @@ impl<K> Launches<K> {
 
     /// Task `context` ended, its ending saying `ending` where it says
     /// anything, stopped where machine mode could run it where `offers`: its
-    /// line launched again where it was reset, else what it ran offered, and
-    /// the lines its boot or `!Boot` held launched.
+    /// line launched again where it was reset — a `!Boot` holding the lines
+    /// behind it again — else what it ran offered, and the lines its boot or
+    /// `!Boot` held launched.
     pub fn ended(
         &mut self,
         context: Context,
@@ -240,6 +241,7 @@ impl<K> Launches<K> {
     ) -> Ended<K> {
         let Queued { line, mut kept } = self.running.remove(&context).unwrap_or_else(Queued::bare);
         let reset = self.resetting.remove(&context) && !line.text.is_empty();
+        let gates = reset && line.boots.is_some();
         let mut offer = None;
         let relaunched = if reset {
             self.ask(Queued { line, kept }, asks)
@@ -259,6 +261,12 @@ impl<K> Launches<K> {
         }
         if self.gate.is_some_and(|gate| gate.context == Some(context)) {
             self.gate = None;
+        }
+        if let Some(serial) = relaunched.filter(|_| gates) {
+            self.gate = Some(Followed {
+                serial,
+                context: None,
+            });
         }
         self.launch_waiting(asks);
         let ends = self.ends().map(|said| said || offer.is_some());
@@ -608,5 +616,62 @@ mod tests {
         launches.launched(1, 2, &mut desk);
         let ended = launches.ended(2, Some("it faulted"), true, &mut desk);
         assert_eq!(ended.offer, Some("A"));
+    }
+
+    /// A `!Boot` reset holds the lines behind it until it ends again, as it
+    /// did when it first ran.
+    #[test]
+    fn a_reset_boot_holds_the_lines_behind_it_until_it_ends_again() {
+        let edit = "Run HostFS::!Edit.$.!Run";
+        let mut desk = Desk::default();
+        let mut launches: Launches<&str> = Launches::new(false);
+        launches.queue(vec![boot("!Edit"), run(edit)], None, &mut desk);
+        launches.launched(0, 1, &mut desk);
+        assert!(launches.reset(1));
+        let ended = launches.ended(1, None, false, &mut desk);
+        assert_eq!(ended.relaunched, Some(1));
+        assert_eq!(desk.asked.len(), 2, "its !Run waits for the !Boot again");
+        assert_eq!(desk.asked[1], boot("!Edit").text);
+        launches.launched(1, 2, &mut desk);
+        assert_eq!(desk.asked.len(), 2, "while it runs");
+        launches.ended(2, None, false, &mut desk);
+        assert_eq!(desk.asked.last().map(Vec::as_slice), Some(edit.as_bytes()));
+    }
+
+    /// A boot the worker refuses lets the lines behind it go on, and says so.
+    #[test]
+    fn a_refused_boot_lets_the_lines_behind_it_go_on() {
+        let mut desk = Desk::default();
+        let mut launches = Launches::new(false);
+        launches.booting(BOOT_SERIAL);
+        launches.queue(vec![run("Run A")], Some("A"), &mut desk);
+        assert!(desk.asked.is_empty(), "held for the boot");
+        assert_eq!(
+            launches.refused(BOOT_SERIAL, "the session had no room", &mut desk),
+            None
+        );
+        assert_eq!(desk.boots_ended, 1);
+        assert_eq!(desk.asked, [b"Run A".to_vec()]);
+        assert_eq!(
+            desk.notes,
+            [format!(
+                "{BOOT_LINE} could not run: the session had no room."
+            )]
+        );
+    }
+
+    /// Lines queued behind the boot or a `!Boot` say nothing until they run,
+    /// which is what leaves the session's window owed no repaint for them.
+    #[test]
+    fn lines_queued_behind_the_boot_or_a_boot_say_nothing() {
+        let mut desk = Desk::default();
+        let mut launches = booting(vec![run("Run A")], "A", &mut desk);
+        launches.queue(vec![boot("!B"), run("Run B")], Some("B"), &mut desk);
+        assert!(desk.notes.is_empty());
+        launches.ended(1, None, false, &mut desk);
+        assert_eq!(desk.asked.len(), 2, "A, then B's !Boot, which B waits for");
+        launches.queue(vec![run("Run C")], Some("C"), &mut desk);
+        assert_eq!(desk.asked.len(), 2);
+        assert!(desk.notes.is_empty(), "{:?}", desk.notes);
     }
 }

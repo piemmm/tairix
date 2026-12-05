@@ -7,7 +7,7 @@ use tairix_arch_api::PageTableFrames;
 use tairix_kernel_iommu_api::conformance::{self, Fixture, TranslationProbe};
 use tairix_kernel_iommu_api::hostmem::HostFrames;
 use tairix_kernel_iommu_api::{
-    Clock, Domain, Fault, FaultReason, FaultRoute, IommuError, IommuUnit, Notice,
+    Clock, Direction, Domain, Fault, FaultReason, FaultRoute, IommuError, IommuUnit, Notice,
 };
 
 use super::*;
@@ -188,7 +188,7 @@ fn bring_up_refuses_everything_until_translation_is_ours_and_then_blocks_every_d
     let blocked = Fault {
         stream: STREAMS[0],
         iova: 0,
-        write: false,
+        direction: None,
         reason: FaultReason::Blocked,
     };
     assert_eq!(
@@ -788,7 +788,7 @@ fn records_drain_as_faults_in_batches_and_an_overflow_is_acknowledged() {
     let fault = |iova, write, reason| Fault {
         stream: 7,
         iova,
-        write,
+        direction: Some(Direction::from_write(write)),
         reason,
     };
     assert_eq!(
@@ -800,7 +800,7 @@ fn records_drain_as_faults_in_batches_and_an_overflow_is_acknowledged() {
             Fault {
                 stream: 9,
                 iova: 0,
-                write: false,
+                direction: None,
                 reason: FaultReason::Blocked,
             },
         ]
@@ -819,6 +819,8 @@ fn records_drain_as_faults_in_batches_and_an_overflow_is_acknowledged() {
         FAULT_QUEUE_RECORDS as usize - 1,
         "a full queue keeps one slot free"
     );
+    assert_eq!(unit.take_lost_faults(), 1, "the overflow counts one lost");
+    assert_eq!(unit.take_lost_faults(), 0, "told once");
     model.raise(1, cause::DDT_INVALID, 9, 0, false);
     let mut after = Vec::new();
     unit.drain_faults(&mut |fault| after.push(fault));

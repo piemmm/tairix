@@ -2512,7 +2512,8 @@ implements the Arch HAL `MsiMultiplexer` slice over it in a private module
 (`brcm_msi::BrcmMsiController`); the binary reaches it only through
 `msimux::configure_from_fdt`, which records the parent INTID, the register base
 and the doorbell the discovered inbound aperture selects, and refuses a
-register window outside the direct map's register gigabytes. `enable` opens
+register window too short for the vector registers, off a word boundary, or
+outside the direct map's register gigabytes. `enable` opens
 every vector, clears stale status, and programs the doorbell and the data
 pattern; it relies on `drivers/bus/pcie_brcm` having released the block from
 reset first, which nothing yet enforces (D1451). `mask` is fenced, and mask, unmask and drain touch nothing before
@@ -2531,9 +2532,11 @@ the CPU's accesses to the V3D's registers and one the V3D's to memory — so
 the port marks the block kernel-driven and implements the Arch HAL
 `DeviceReset` slice over it in a private module (`bcm2711_pm::Bcm2711Pm`).
 The binary reaches it only through `devreset::configure_from_fdt`, which
-finds the block's windows by their `reg-names` and refuses one outside the
-direct map's register gigabytes. The block's binding numbers the V3D's reset
-0 and its power domain 1; a line is named only for those two on that block.
+finds the block's windows by their `reg-names` and refuses one too short for
+its registers, off a word boundary, or outside the direct map's register
+gigabytes. The block's binding numbers the V3D's reset 0 and its power
+domain 1; a line is named only for reset 0 of that block, and only where the
+V3D states no power domain or power domain 1 of the same block.
 Every write carries the block's password and keeps the register's other
 bits, which are the firmware's. A hold stops both bridges, asserts the reset
 and holds it for a microsecond to propagate; a release waits to see the
@@ -2542,8 +2545,9 @@ V3D clock is stopped never does, so the kernel touches no register no clock
 drives. An open whose memory bridge never restarts asks it to stop again and
 leaves the V3D released, its register bridge untouched. The bridge-identity word Linux checks lies past the window the tree
 states, so the block is known by its tree alone. The `devreset` conformance
-vertical runs over a model of the block; QEMU models no V3D, so the path is
-proven only on metal.
+vertical runs over a model of the block, and a host test checks that the
+pinned Pi 4 tree's V3D names the block's line; QEMU models no V3D, so the path
+is proven only on metal.
 
 ### Device-IRQ delivery (Stage W3-B)
 

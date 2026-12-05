@@ -19,6 +19,7 @@
 
 use tairix_abi::font_ipc::FamilyKey;
 use tairix_fuzzseed::Prng;
+use tairix_hash::HashSeed;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_arm::bus::{Watch, Watched, Watching};
 use tairix_riscos_arm::cpu::Unmodelled;
@@ -141,6 +142,7 @@ fn command(rng: &mut Prng) -> Vec<u8> {
             keyboard: rng.next_u32() % 0x80,
             font: font(rng),
             pressure: band(rng),
+            cache_key: HashSeed::from_words(rng.next_u64(), rng.next_u64()),
         }),
         9 => Command::Boot {
             serial: rng.next_u32(),

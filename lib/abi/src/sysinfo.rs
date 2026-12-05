@@ -6562,8 +6562,9 @@ impl DmaUnitRecord {
     /// unknown family, state, signal or table kind, or for a record its own
     /// state contradicts: a translating unit no family drives or with no
     /// signal or tables, an unmatched one naming a family, a withheld or
-    /// unconfined one naming no family or a node, or a stranded one with a
-    /// signal, tables, owners or counts.
+    /// unconfined one naming no family or a node, a stranded one with a
+    /// signal, tables, owners or counts, or one unheld or drained at its
+    /// owner's requests whose family is not a unit inside its master.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Errno> {
         if bytes.len() < Self::WIRE_LEN {
             return Err(Errno::BufferTooSmall);
@@ -6581,16 +6582,19 @@ impl DmaUnitRecord {
             streams_silenced: read_u64(bytes, 32),
         };
         let matched = record.family != DmaUnitFamily::Unmatched;
+        let inside_its_master = record.family == DmaUnitFamily::V3d;
         let consistent = match record.state {
             DmaUnitState::Translating => {
-                matched && record.faults != DmaFaultSignal::None && record.tables != DmaTables::None
+                matched
+                    && record.faults != DmaFaultSignal::None
+                    && (record.faults != DmaFaultSignal::Requests || inside_its_master)
+                    && record.tables != DmaTables::None
             }
             stranded => {
                 let named = match stranded {
                     DmaUnitState::Unmatched => !matched,
-                    DmaUnitState::Failed | DmaUnitState::Unsnooped | DmaUnitState::Unheld => {
-                        matched
-                    }
+                    DmaUnitState::Failed | DmaUnitState::Unsnooped => matched,
+                    DmaUnitState::Unheld => inside_its_master,
                     DmaUnitState::Withheld | DmaUnitState::Unconfined => {
                         matched && record.node == crate::hwtree::HW_NODE_ROOT_ID
                     }
@@ -10859,7 +10863,7 @@ mod tests {
             DmaUnitRecord::from_bytes(&bytes[..DmaUnitRecord::WIRE_LEN - 1]),
             Err(Errno::BufferTooSmall)
         );
-        for (at, bad) in [(4, 8), (5, 0), (5, 5), (6, 5), (7, 4)] {
+        for (at, bad) in [(4, 8), (5, 0), (5, 5), (5, 9), (6, 5), (7, 4)] {
             let mut broken = bytes;
             broken[at] = bad;
             assert_eq!(DmaUnitRecord::from_bytes(&broken), Err(Errno::BadMagic));
@@ -10973,6 +10977,46 @@ mod tests {
                 "{contradiction:?}"
             );
         }
+    }
+
+    /// The V3D's MMU, inside the GPU, is drained at its owner's requests and
+    /// unheld where no reset the kernel holds names the GPU's; a unit of any
+    /// other family is neither.
+    #[test]
+    fn only_a_unit_inside_its_master_is_unheld_or_drained_at_requests() {
+        use super::{DmaFaultSignal, DmaTables, DmaUnitFamily, DmaUnitRecord, DmaUnitState};
+        let translating = DmaUnitRecord {
+            family: DmaUnitFamily::V3d,
+            faults: DmaFaultSignal::Requests,
+            tables: DmaTables::FirstStage,
+            ..translating_unit()
+        };
+        let unheld = DmaUnitRecord {
+            family: DmaUnitFamily::V3d,
+            state: DmaUnitState::Unheld,
+            ..stranded_unit()
+        };
+        for record in [translating, unheld] {
+            assert_eq!(DmaUnitRecord::from_bytes(&record.to_le_bytes()), Ok(record));
+        }
+        for contradiction in [
+            DmaUnitRecord {
+                family: DmaUnitFamily::AmdVi,
+                ..translating
+            },
+            DmaUnitRecord {
+                family: DmaUnitFamily::Smmuv3,
+                ..unheld
+            },
+        ] {
+            assert_eq!(
+                DmaUnitRecord::from_bytes(&contradiction.to_le_bytes()),
+                Err(Errno::BadMagic),
+                "{contradiction:?}"
+            );
+        }
+        assert_eq!(DmaUnitState::Unheld.name(), "unheld");
+        assert_eq!(DmaFaultSignal::Requests.name(), "requests");
     }
 
     /// The units a malformed table described are listed under the family the

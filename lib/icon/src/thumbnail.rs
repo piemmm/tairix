@@ -102,16 +102,12 @@ pub struct RtDocument {
     stamp: DocumentStamp,
 }
 
-/// The most entries of a folder read to find a name in it: a containment
-/// bound on a hostile folder, far past the few dozen an application holds.
-const LISTING_MOST: usize = 4096;
-
 /// The file `inside` names within `dir`, as RISC OS names it: each component
 /// walked from `dir` through no symbolic link, so what is reached lies inside
-/// `dir`, and found spelt as it is, else as `HostFS` finds a RISC OS name on a
-/// volume keeping no RISC OS metadata ([`acorn::host_name_index`]). `None`
-/// where a component is missing, a link, ambiguous, refused, or one no walk
-/// beneath `dir` takes: empty, `.` or `..`.
+/// `dir`, and found as `HostFS` finds a RISC OS name on a volume keeping no
+/// RISC OS metadata ([`acorn::host_name_in`]). `None` where a component is
+/// missing, a link, ambiguous, refused, in a folder past the lookup's bound,
+/// or one no walk beneath `dir` takes: empty, `.` or `..`.
 pub fn walk_inside<D: tairix_fscopy::tree::Dir>(dir: D, inside: &str) -> Option<D::File> {
     if inside
         .split('/')
@@ -130,22 +126,10 @@ pub fn walk_inside<D: tairix_fscopy::tree::Dir>(dir: D, inside: &str) -> Option<
     at.open_file(&name, false).ok()
 }
 
-/// The entry of `dir` RISC OS's `name` names: `name` itself where `dir`
-/// holds it, else the one entry listed as it.
+/// The entry of `dir` RISC OS's `name` names, as `HostFS` finds it.
 fn riscos_entry<D: tairix_fscopy::tree::Dir>(dir: &D, name: &str) -> Option<String> {
-    match dir.open_node(name) {
-        Ok(_) => return tairix_util::fallible::concatenated(&[name]),
-        Err(tairix_abi::Errno::NotFound) => {}
-        Err(_) => return None,
-    }
     let leaf = acorn::leaf_to_riscos(name.as_bytes()).ok()?;
-    let mut entries = dir.entries(LISTING_MOST).ok()?;
-    let at = acorn::host_name_index(
-        entries.iter().map(|entry| entry.name.as_str()),
-        leaf.as_bytes(),
-    )
-    .ok()??;
-    Some(entries.swap_remove(at).name)
+    acorn::host_name_in(dir, leaf.as_bytes()).ok()?
 }
 
 #[cfg(feature = "rt")]

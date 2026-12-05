@@ -2262,7 +2262,9 @@ mod program {
                         .run_application(client, &path, handoff);
                 }
                 Busied::HandOver(launch) => launcher.borrow_mut().hand_over(client, launch),
-                Busied::Sighting(sighting) => reads.sighting_again(sighting),
+                Busied::Sighting(sighting) => {
+                    reads.sighting_again(sighting, |menu| open_menu(windows, menu).is_some());
+                }
                 Busied::Claimants(menu) => {
                     let Some(gesture) = open_menu(windows, menu) else {
                         continue;
@@ -5374,7 +5376,8 @@ mod program {
         folders: Vec<String>,
         /// The RISC OS documents waiting for the registry to say which
         /// application runs each, by the token its answer names, with the
-        /// filetype asked about. At most [`DOCUMENT_OPENS_MAX`].
+        /// filetype asked about. At most [`DOCUMENT_OPENS_MAX`], with those
+        /// held in `again` to be asked again.
         asking: Vec<(u64, Viewing, Filetype)>,
         /// Whether the desktop answers its RISC OS requests `Busy`, and what
         /// it refused so, held to be made again.
@@ -5915,7 +5918,12 @@ mod program {
                 .and_then(riscos_handler)
                 .is_some_and(|handler| handler.bundle_path() == viewing.bundle_path);
             let filetype = tairix_browse::document_filetype(&viewing.name, recorded);
-            let room = self.asking.len() < DOCUMENT_OPENS_MAX;
+            // One held to be asked again after a `Busy` waits on the registry
+            // too.
+            let held = self
+                .again
+                .holding(|busied| matches!(busied, Busied::Claimant { .. }));
+            let room = self.asking.len().saturating_add(held) < DOCUMENT_OPENS_MAX;
             match claimant_ask(runs_riscos, filetype, room) {
                 ClaimantAsk::Nothing => self.launch_viewer(client, viewing, None),
                 ClaimantAsk::Ask(filetype) => self.ask_claimant(client, viewing, filetype),
@@ -7602,15 +7610,21 @@ mod program {
             }
         }
 
-        /// The sighting the desktop answered `Busy`, wanted again.
-        fn sighting_again(&self, sighting: Sighting) {
+        /// The sighting the desktop answered `Busy`, wanted again where `up`
+        /// says the menu that asked it, if one did, is still up.
+        fn sighting_again(&self, sighting: Sighting, up: impl FnOnce(MenuAsk) -> bool) {
             let waiting = {
                 let mut work = self.work.lock();
-                work.sightings.again(sighting) && work.sightings.waiting()
+                work.sightings.again(sighting, up) && work.sightings.waiting()
             };
             if waiting {
                 self.signal.notify_one();
             }
+        }
+
+        /// The menus whose sighting will not be answered, each once.
+        fn take_unanswered(&self) -> Vec<MenuAsk> {
+            self.work.lock().sightings.take_unanswered()
         }
 
         /// The desktop answered `token` with `entry`: the sighting it names,
@@ -16286,6 +16300,16 @@ mod program {
                 }
             }
             ask_again(&mut windows, &mut client, &launcher, &reads);
+            // A menu whose sighting will not be answered shows no choices, and
+            // says so.
+            for menu in reads.take_unanswered() {
+                let gesture = open_menu(&mut windows, menu);
+                if gesture.is_some_and(|gesture| gesture.riscos_kept.unanswered()) {
+                    report_error(
+                        "what the desktop keeps for a RISC OS application could not be asked",
+                    );
+                }
+            }
             // A RISC OS application RISC OS cannot run is the folder it is.
             let folders = launcher.borrow_mut().take_folders();
             for folder in folders {

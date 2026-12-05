@@ -199,9 +199,11 @@ pub enum DmaError {
     /// would be indistinguishable from a one-byte allocation and is
     /// almost always a bug at the call site.
     ZeroSize,
-    /// The carve named a different [`DmaCustodian`] from the one the space is
-    /// already bound to. A space's DMA memory has one custodian for its life,
-    /// so its teardown has exactly one place to surrender it to.
+    /// The carve named a [`DmaCustodian`] of another driver instance, custody
+    /// or translation than the one the space is already bound to
+    /// ([`DmaCustodian::same_instance`]). A space's DMA memory has one
+    /// custodian for its life, so its teardown has exactly one place to
+    /// surrender it to.
     CustodianMismatch,
     /// No custody can take this space's DMA memory at teardown, so it may
     /// not carve any.
@@ -516,10 +518,11 @@ impl DmaCustodian {
         self.translation
     }
 
-    /// Whether `self` and `other` name the same driver instance, custody and
-    /// translation.
+    /// Whether `self` and `other` name the same driver instance, custody,
+    /// translation and coherence, whichever of the owner's contexts each
+    /// carves into: what one address space's carves share.
     #[must_use]
-    pub fn same_as(&self, other: &Self) -> bool {
+    pub fn same_instance(&self, other: &Self) -> bool {
         let same_translation = match (self.translation, other.translation) {
             (None, None) => true,
             (Some(mine), Some(theirs)) => core::ptr::addr_eq(mine, theirs),
@@ -527,10 +530,16 @@ impl DmaCustodian {
         };
         self.node == other.node
             && self.generation == other.generation
-            && self.context == other.context
             && core::ptr::addr_eq(self.custody, other.custody)
             && same_translation
             && self.coherence == other.coherence
+    }
+
+    /// Whether `self` and `other` are [`Self::same_instance`] carving into
+    /// one context.
+    #[must_use]
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.same_instance(other) && self.context == other.context
     }
 
     /// For a translated device, the exclusive physical address its unit can

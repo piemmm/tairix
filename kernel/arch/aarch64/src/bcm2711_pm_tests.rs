@@ -203,9 +203,14 @@ fn be_cells(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_be_bytes()).collect()
 }
 
-/// The pinned Pi 4 tree's power-management block under `/soc`, its windows
-/// `lengths` long.
-fn pm_tree(lengths: [u32; 3]) -> Vec<u8> {
+/// Where the pinned Pi 4 tree places the block's three windows on `/soc`.
+const PINNED_BASES: [u32; 3] = [0x7e10_0000, 0x7e00_a000, 0x7ec1_1000];
+/// How long it states them.
+const PINNED_LENGTHS: [u32; 3] = [0x114, 0x24, 0x20];
+
+/// The power-management block under `/soc` as the pinned Pi 4 tree describes
+/// it, its windows at `bases` and `lengths` long.
+fn pm_tree(bases: [u32; 3], lengths: [u32; 3]) -> Vec<u8> {
     let mut b = FdtWriter::new();
     b.begin_node("");
     b.prop_u32("#address-cells", 2);
@@ -232,12 +237,7 @@ fn pm_tree(lengths: [u32; 3]) -> Vec<u8> {
     b.prop(
         "reg",
         &be_cells(&[
-            0x7e10_0000,
-            lengths[0],
-            0x7e00_a000,
-            lengths[1],
-            0x7ec1_1000,
-            lengths[2],
+            bases[0], lengths[0], bases[1], lengths[1], bases[2], lengths[2],
         ]),
     );
     b.prop_strs("reg-names", &["pm", "asb", "rpivid_asb"]);
@@ -251,7 +251,7 @@ fn pm_tree(lengths: [u32; 3]) -> Vec<u8> {
 
 #[test]
 fn the_block_s_windows_are_found_by_name_through_the_bus_ranges() {
-    let blob = pm_tree([0x114, 0x24, 0x20]);
+    let blob = pm_tree(PINNED_BASES, PINNED_LENGTHS);
     let fdt = Fdt::new(&blob).expect("valid fdt");
     assert_eq!(
         pm_windows(&fdt),
@@ -264,10 +264,10 @@ fn the_block_s_windows_are_found_by_name_through_the_bus_ranges() {
 
 #[test]
 fn a_tree_without_the_block_or_with_its_windows_short_has_none() {
-    let blob = pm_tree([0x10c, 0x24, 0x20]);
+    let blob = pm_tree(PINNED_BASES, [0x10c, 0x24, 0x20]);
     let fdt = Fdt::new(&blob).expect("valid fdt");
     assert_eq!(pm_windows(&fdt), None, "a power window short of PM_GRAFX");
-    let blob = pm_tree([0x114, 0x24, 0x0c]);
+    let blob = pm_tree(PINNED_BASES, [0x114, 0x24, 0x0c]);
     let fdt = Fdt::new(&blob).expect("valid fdt");
     assert_eq!(
         pm_windows(&fdt),
@@ -280,6 +280,18 @@ fn a_tree_without_the_block_or_with_its_windows_short_has_none() {
     let blob = b.build();
     let fdt = Fdt::new(&blob).expect("valid fdt");
     assert_eq!(pm_windows(&fdt), None);
+}
+
+#[test]
+fn a_window_whose_registers_are_off_a_word_is_refused() {
+    for (bases, window) in [
+        ([0x7e10_0002, 0x7e00_a000, 0x7ec1_1000], "the power window"),
+        ([0x7e10_0000, 0x7e00_a000, 0x7ec1_1001], "the bridge window"),
+    ] {
+        let blob = pm_tree(bases, PINNED_LENGTHS);
+        let fdt = Fdt::new(&blob).expect("valid fdt");
+        assert_eq!(pm_windows(&fdt), None, "{window} off a word boundary");
+    }
 }
 
 #[derive(Default)]
@@ -295,7 +307,7 @@ impl tairix_arch_api::platform::HwNodeSink for Nodes {
 #[test]
 fn the_block_is_the_kernel_s_so_no_driver_is_given_it() {
     use tairix_arch_api::platform::PlatformDiscovery;
-    let blob = pm_tree([0x114, 0x24, 0x20]);
+    let blob = pm_tree(PINNED_BASES, PINNED_LENGTHS);
     let fdt = Fdt::new(&blob).expect("valid fdt");
     let mut nodes = Nodes::default();
     crate::platform::FdtDiscovery::new(fdt)
@@ -317,5 +329,92 @@ fn the_block_is_the_kernel_s_so_no_driver_is_given_it() {
         pm.line(block, V3D_RESET, Some((block, V3D_POWER_DOMAIN)))
             .is_some(),
         "the block discovery emits names the V3D's line"
+    );
+}
+
+/// The pinned Pi 4 tree where one is staged, the node the block's V3D reset
+/// resets enabled as GP9.5 is to enable it: the firmware's own tree leaves the
+/// V3D disabled, so the walk would not reach it.
+fn pinned_tree_with_its_v3d_enabled() -> Option<Vec<u8>> {
+    let workspace = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."));
+    let mut blob = tairix_fuzzseed::firmware::pi4_dtb(workspace)?;
+    let status = {
+        let fdt = Fdt::new(&blob).expect("the pinned tree parses");
+        let block = fdt
+            .find_compatible(PM_COMPATIBLE)
+            .and_then(|node| node.phandle())
+            .expect("the block has a phandle");
+        let resets = be_cells(&[block, V3D_RESET]);
+        let v3d = fdt
+            .nodes()
+            .filter_map(Result::ok)
+            .find(|node| {
+                node.property("resets")
+                    .is_some_and(|named| named.value() == resets.as_slice())
+            })
+            .expect("a node is reset by the block's V3D reset");
+        let status = v3d.property("status").expect("a status").value();
+        assert_eq!(status, b"disabled\0", "the V3D is left disabled");
+        status.as_ptr().addr() - blob.as_ptr().addr()
+    };
+    // As long as the value it replaces, so nothing after it moves; a status
+    // reads by its first string.
+    let enabled = b"okay\0\0\0\0\0";
+    blob[status..status + enabled.len()].copy_from_slice(enabled);
+    Some(blob)
+}
+
+/// Over the pinned Pi 4 tree: the block's windows found by name, the V3D's
+/// one reset and one power domain naming the block the walk emits, and the
+/// line they name the V3D's.
+#[test]
+fn the_pinned_tree_s_v3d_names_the_line_the_block_holds() {
+    use tairix_arch_api::platform::PlatformDiscovery;
+    let Some(blob) = pinned_tree_with_its_v3d_enabled() else {
+        std::eprintln!("SKIP: no pinned Pi 4 firmware tree is staged");
+        return;
+    };
+    let fdt = Fdt::new(&blob).expect("the pinned tree parses");
+    let windows = pm_windows(&fdt).expect("the block's windows");
+    assert_eq!(
+        windows,
+        PmWindows {
+            pm: 0xfe10_0000,
+            bridges: 0xfec1_1000,
+        }
+    );
+    let mut nodes = Nodes::default();
+    crate::platform::FdtDiscovery::new(fdt)
+        .discover(&mut nodes)
+        .expect("the pinned tree walks");
+    let block = nodes
+        .0
+        .iter()
+        .find(|node| {
+            node.match_keys()
+                .iter()
+                .any(|key| key.compatible_bytes() == PM_COMPATIBLE)
+        })
+        .expect("the block is emitted");
+    let v3d = nodes
+        .0
+        .iter()
+        .find(|node| node.resets().any(|reset| reset == (block.id(), V3D_RESET)))
+        .expect("the V3D is emitted with the block's reset");
+    assert_eq!(
+        v3d.resets().collect::<Vec<_>>(),
+        [(block.id(), V3D_RESET)],
+        "one reset, the block's"
+    );
+    assert_eq!(
+        v3d.power_domains().collect::<Vec<_>>(),
+        [(block.id(), V3D_POWER_DOMAIN)],
+        "one power domain, the block's"
+    );
+    let model = Model::new();
+    let pm = Bcm2711Pm::new(&model, windows.pm);
+    assert_eq!(
+        pm.line(block, V3D_RESET, Some((block, V3D_POWER_DOMAIN))),
+        Some(V3D_LINE)
     );
 }

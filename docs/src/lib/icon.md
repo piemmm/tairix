@@ -181,7 +181,10 @@ different ways:
   (`is_application_path`: plain names at most `MAX_DEPTH` deep), at most
   `MAX_SPRITE_FILES` of them, alike names but for case being one, and every
   file is opened inside the application through no link
-  (`ArtworkReader::open_inside`); a `!Boot` past `MAX_BOOT_BYTES` or holding a
+  (`ArtworkReader::open_inside`), each name found as HostFS finds it — as
+  spelt, else the one entry listed as it ignoring case and a filetype suffix,
+  among at most `acorn::LISTING_MOST` of a folder's entries
+  (`acorn::host_name_in`); a `!Boot` past `MAX_BOOT_BYTES` or holding a
   byte no command line can is not read, a sprite file past
   `MAX_APPLICATION_SPRITES_BYTES` is passed over, and one picture streams no
   more than `MAX_APPLICATION_PICTURE_BYTES` to the sandbox. The sprite

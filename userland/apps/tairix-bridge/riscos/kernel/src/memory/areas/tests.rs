@@ -637,6 +637,47 @@ fn a_doubly_mapped_area_shows_each_page_twice_and_its_first_copy_moves_down() {
 }
 
 #[test]
+fn a_doubly_mapped_area_whose_shrink_is_refused_stays_whole_and_is_told_its_grow_back() {
+    let mut memory = shared();
+    let mut guest = Recorder::new();
+    let twice = Create {
+        flags: AreaFlags::DOUBLY_MAPPED | AreaFlags::NOT_CACHEABLE,
+        ..request(0x2000, 0x10_0000)
+    };
+    let made = memory.create_area(&twice, &mut guest).unwrap();
+    store(&mut memory, made.base + 0x1000, 0x2B);
+    guest.take();
+    guest.allow_shrink = Some(0);
+    assert_eq!(
+        memory.remove_area(made.number, &mut guest),
+        Err(AreaError::NotAllMoved)
+    );
+    let calls = guest.take();
+    let asked = calls
+        .iter()
+        .filter(|call| matches!(call, Call::PreGrow { .. }))
+        .count();
+    let told = calls
+        .iter()
+        .filter(|call| matches!(call, Call::PostGrow { .. }))
+        .count();
+    assert_eq!(
+        asked, told,
+        "the grow back asked is the one made: {calls:?}"
+    );
+    assert_eq!(
+        word(&mut memory, made.base + 0x1000),
+        Ok(0x2B),
+        "its pages kept"
+    );
+    assert_eq!(
+        word(&mut memory, made.base - 0x1000),
+        Ok(0x2B),
+        "in both copies"
+    );
+}
+
+#[test]
 fn areas_enumerate_by_title_case_blind_the_newest_first_among_equals() {
     let mut memory = shared();
     let mut guest = Recorder::new();

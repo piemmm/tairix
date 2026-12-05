@@ -6,7 +6,9 @@
 //!
 //! - **Registration.** An application on the user's own storage — beneath
 //!   their home — is registered when a file surface first shows it, as RISC
-//!   OS's Filer sees one; one anywhere else only when the user launches it.
+//!   OS's Filer sees one; one anywhere else only when the user launches it
+//!   from the file surface or the desktop. A folder any other caller hands
+//!   over runs as handed and registers nothing.
 //! - **Reading.** `!Boot` is read as data in the parser sandbox, never run,
 //!   on the lane of the volume it is on.
 //! - **Keeping.** What the store keeps is each application's place, whether
@@ -22,8 +24,11 @@
 //!   the least recently seen holding no choice.
 //! - **Launches.** [`Launches`] holds each launch while its folders are opened
 //!   on the lanes of their volumes, starts its handler once they are, and
-//!   hands it over as one group.
+//!   hands it over as one group. A launch before the record is read waits for
+//!   it, so it runs with what the user chose; a choice made meanwhile is made
+//!   to what the record holds once it is read.
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -36,6 +41,7 @@ use tairix_abi::window_ipc::{
 };
 use tairix_abi::{Errno, ProcId};
 use tairix_browse::lanes::Lane;
+use tairix_fscopy::tree;
 use tairix_fsmeta::preset::acorn;
 use tairix_icon::riscos::{BootClaims, MAX_BOOT_BYTES};
 use tairix_proglib::personal::FORGOTTEN;
@@ -64,13 +70,6 @@ pub const LAUNCH_RESOURCES_MAX: usize = WINDOW_MAX_OPEN_TARGETS - 2;
 /// past what a user opens while a handler starts; one past it is not run, and
 /// the reason is stated.
 pub const LAUNCHES_HELD_MAX: usize = 8;
-
-/// The most bytes of an application folder's listing read to find a name in
-/// it.
-///
-/// A containment bound on a hostile folder, far past the few dozen names an
-/// application holds.
-pub const LISTING_MAX: usize = 256 * 1024;
 
 /// The store keys the record keeps its applications under.
 const RECORD_PREFIX: &str = "riscos";
@@ -111,6 +110,11 @@ const ENDED: &str = "The application that runs RISC OS applications ended before
 /// run.
 const PROGRAMS_UNKNOWN: &str =
     "The installed applications are still being read; run it again once they are.";
+
+/// Why a run from the desktop before the registry's record is read is not run:
+/// it would run without what the user chose for it.
+const CHOICES_UNREAD: &str =
+    "What was chosen for RISC OS applications is still being read; run it again once it is.";
 
 /// Record that `caller`, the application the kernel attests asked, was
 /// refused `asked`.
@@ -195,13 +199,6 @@ impl KeptApplication {
         value
     }
 
-    /// Whether the store can keep it: its spelling no longer than a value
-    /// holds, and its path holding no control character.
-    fn storable(&self) -> bool {
-        SPELLED_HEAD + self.path.len() <= tairix_appconf::MAX_VALUE_LEN
-            && !self.path.chars().any(char::is_control)
-    }
-
     /// The application `value` keeps, if it reads as one.
     fn read(value: &str) -> Option<Self> {
         let bytes = value.as_bytes();
@@ -219,6 +216,13 @@ impl KeptApplication {
             choices,
         })
     }
+}
+
+/// Whether the store can keep an application whose folder is `path`: its
+/// spelling no longer than a value holds, and holding no control character.
+fn storable(path: &str) -> bool {
+    SPELLED_HEAD + path.len() <= tairix_appconf::MAX_VALUE_LEN
+        && !path.chars().any(char::is_control)
 }
 
 /// The key the record keeps an application under: a hash of its folder's
@@ -260,8 +264,20 @@ fn in_record(key: &str) -> bool {
 /// One change to what the store keeps.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RegistryEdit {
-    /// Keep this application, replacing what was kept for its folder.
-    Keep(KeptApplication),
+    /// Make `change` to what the user chose for the application whose folder
+    /// is `path`, to what is kept for it as the edit is made: one made before
+    /// the record is read is made again to what the record holds once it is,
+    /// so each choice it leaves alone stands. Kept — the user's own where
+    /// `own` or already so — unless nothing then differs from the defaults for
+    /// one that is not the user's own.
+    Choose {
+        /// Its folder.
+        path: String,
+        /// It is on the user's own storage.
+        own: bool,
+        /// The change.
+        change: RiscOsChoicesChange,
+    },
     /// Keep this application where nothing is kept for its folder, else
     /// mark what is kept the user's own where this is: a sighting made
     /// before the record is read never replaces a choice when it is.
@@ -294,6 +310,17 @@ impl KeptApplications {
     pub fn iter(&self) -> impl Iterator<Item = &KeptApplication> {
         self.kept.values()
     }
+
+    /// Keep nothing for the folder at `path`: the store keys this changed.
+    fn forget(&mut self, path: &str) -> Vec<String> {
+        let at = RecordKey::of(path);
+        let ours = self.kept.get(&at).is_some_and(|held| held.path == path);
+        if ours && self.kept.remove(&at).is_some() {
+            alloc::vec![at.spelled()]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// Read tolerantly: an application it cannot read is left out and named.
@@ -325,20 +352,26 @@ impl Kept for KeptApplications {
 
     fn make(&mut self, edit: &RegistryEdit) -> Result<Vec<String>, RegistryFull> {
         let (kept, register) = match edit {
-            RegistryEdit::Keep(kept) => (kept, false),
-            RegistryEdit::Register(kept) => (kept, true),
-            RegistryEdit::Forget(path) => {
-                let at = RecordKey::of(path);
-                let ours = self.kept.get(&at).is_some_and(|held| held.path == *path);
-                return Ok(if ours && self.kept.remove(&at).is_some() {
-                    alloc::vec![at.spelled()]
-                } else {
-                    Vec::new()
-                });
+            RegistryEdit::Choose { path, own, change } => {
+                let held = self.get(path);
+                let own = *own || held.is_some_and(|held| held.own);
+                let choices = held.map_or_else(RiscOsChoices::default, |held| held.choices);
+                let choices = change.applied_to(choices);
+                if !own && choices == RiscOsChoices::default() {
+                    return Ok(self.forget(path));
+                }
+                let kept = KeptApplication {
+                    path: path.clone(),
+                    own,
+                    choices,
+                };
+                (Cow::Owned(kept), false)
             }
+            RegistryEdit::Register(kept) => (Cow::Borrowed(kept), true),
+            RegistryEdit::Forget(path) => return Ok(self.forget(path)),
         };
         // Never taken, so it cannot spoil the write of what it is batched with.
-        if !kept.storable() {
+        if !storable(&kept.path) {
             return Err(RegistryFull);
         }
         let at = RecordKey::of(&kept.path);
@@ -349,7 +382,7 @@ impl Kept for KeptApplications {
                 ..held.clone()
             },
             None if self.kept.len() >= REGISTRY_MAX => return Err(RegistryFull),
-            Some(_) | None => kept.clone(),
+            Some(_) | None => kept.into_owned(),
         };
         let changed = self.kept.get(&at) != Some(&replaced);
         self.kept.insert(at, replaced);
@@ -398,7 +431,11 @@ enum Reading {
     /// Not yet asked for.
     Owed,
     /// Asked for.
-    Asked,
+    Asked {
+        /// The volumes attached moved since, so a folder the read finds
+        /// unreachable may be on one attached meanwhile.
+        moved: bool,
+    },
     /// Read: what it claims is known.
     Read,
     /// Its folder could not be reached; read again once the volumes move.
@@ -477,6 +514,10 @@ pub enum Launched {
         name: ApplicationName,
         /// It may be written beneath.
         writable: bool,
+        /// The launch registers it: the file surface or the desktop itself
+        /// asked for it. Any other caller's runs as handed, registered
+        /// nowhere.
+        registers: bool,
     },
     /// A document, run with the application `claimant` the registry holds
     /// where it names one.
@@ -725,7 +766,7 @@ impl Registry {
             };
             let read = BootRead { key: app.key, path };
             if batch(&mut batches, lane_of(&app.path), read) {
-                app.reading = Reading::Asked;
+                app.reading = Reading::Asked { moved: false };
             }
         }
         batches
@@ -739,14 +780,15 @@ impl Registry {
     }
 
     /// The volumes attached moved: each application whose folder could not
-    /// be reached is read again.
+    /// be reached is read again, and one whose read is under way is read again
+    /// where that read finds it away.
     pub fn volumes_moved(&mut self) {
-        for app in self
-            .apps
-            .iter_mut()
-            .filter(|app| app.reading == Reading::Away)
-        {
-            app.reading = Reading::Owed;
+        for app in &mut self.apps {
+            app.reading = match app.reading {
+                Reading::Away => Reading::Owed,
+                Reading::Asked { .. } => Reading::Asked { moved: true },
+                held @ (Reading::Owed | Reading::Read) => held,
+            };
         }
     }
 
@@ -765,7 +807,12 @@ impl Registry {
             BootFound::Away => {
                 let app = &mut self.apps[at];
                 app.claims.clear();
-                (app.resource, app.reading) = (false, Reading::Away);
+                app.resource = false;
+                app.reading = if app.reading == (Reading::Asked { moved: true }) {
+                    Reading::Owed
+                } else {
+                    Reading::Away
+                };
             }
             BootFound::Gone => {
                 let app = self.apps.remove(at);
@@ -803,8 +850,9 @@ impl Registry {
         count
     }
 
-    /// Make `change` to what is kept for the application `key`: for this
-    /// session alone where the record cannot keep its place.
+    /// Make `change` to what is kept for the application `key`, to what the
+    /// record holds once it is read: for this session alone where the record
+    /// cannot keep its place.
     ///
     /// # Errors
     ///
@@ -816,21 +864,16 @@ impl Registry {
             .iter()
             .position(|app| app.key == key)
             .ok_or(Errno::NotFound)?;
-        let choices = change.applied_to(self.choices_of(&self.apps[at].path));
-        let app = &mut self.apps[at];
-        let kept = KeptApplication {
-            path: app.path.clone(),
-            own: app.own,
-            choices,
-        };
-        if !kept.storable() {
-            app.unkept = Some(choices);
+        if !storable(&self.apps[at].path) {
+            let choices = change.applied_to(self.choices_of(&self.apps[at].path));
+            self.apps[at].unkept = Some(choices);
             return Ok(());
         }
-        let edit = if kept.own || choices != RiscOsChoices::default() {
-            RegistryEdit::Keep(kept)
-        } else {
-            RegistryEdit::Forget(kept.path)
+        let app = &self.apps[at];
+        let edit = RegistryEdit::Choose {
+            path: app.path.clone(),
+            own: app.own,
+            change,
         };
         self.memory.apply(edit).map_err(|_| Errno::NoSpace)
     }
@@ -888,26 +931,39 @@ impl Registry {
 
     /// What a launch of `launched` with `handler` boots first and runs, for
     /// the user whose home is `home`: an application registered wherever it
-    /// is, booting the user's resources outside the handler's documents
-    /// folder but never itself; a document booting its claimant last.
+    /// is where the launch [`registers`](Launched::Application) it, booting
+    /// the user's resources outside the handler's documents folder but never
+    /// itself; a document booting its claimant last.
     ///
     /// # Errors
     ///
-    /// As [`boots`](Self::boots).
+    /// [`Errno::Busy`] until the record is read, before which what the user
+    /// chose is not known; else as [`boots`](Self::boots).
     pub fn launch_of(
         &mut self,
         handler: &Handler,
         home: Option<&str>,
         launched: Launched,
     ) -> Result<(Vec<Booted>, RunTarget), Errno> {
+        if !self.memory.is_read() {
+            return Err(Errno::Busy);
+        }
         let documents = handler.documents_in(home);
         match launched {
             Launched::Application {
                 path,
                 name,
                 writable,
+                registers,
             } => {
-                let entry = self.launched(&path, own_storage(&path, home)).ok();
+                let entry = if registers {
+                    self.launched(&path, own_storage(&path, home)).ok()
+                } else {
+                    self.key_of(&path).map(|key| Entry {
+                        key,
+                        choices: self.choices_of(&path),
+                    })
+                };
                 let boots = self.boots(documents.as_deref(), Some(&path), None)?;
                 let (key, choices) = entry.map_or((None, RiscOsChoices::default()), |entry| {
                     (Some(entry.key), entry.choices)
@@ -975,6 +1031,7 @@ impl Registry {
             path,
             name,
             writable: probed.writable,
+            registers: true,
         };
         match self.launch_of(runner.handler, home, launched) {
             Ok((boots, target)) => {
@@ -984,11 +1041,11 @@ impl Registry {
                     activation: runner.activation,
                     boots,
                     target,
-                    from_desktop: true,
                 };
                 accepted.push((ask, probed.folder));
                 DesktopRun::Accepted
             }
+            Err(Errno::Busy) => unrun(String::from(CHOICES_UNREAD)),
             Err(err) => unrun(format!("It could not be launched ({err}).")),
         }
     }
@@ -1088,9 +1145,6 @@ pub struct LaunchAsk {
     pub boots: Vec<Booted>,
     /// What it runs.
     pub target: RunTarget,
-    /// The user ran it from the desktop itself, which states why one is not
-    /// run.
-    pub from_desktop: bool,
 }
 
 /// The window host's side of the registry: what the installed programs say,
@@ -1220,8 +1274,9 @@ pub trait Handlers {
     ///
     /// # Errors
     ///
-    /// [`Errno::Busy`] while `app` holds targets it has not pulled, before
-    /// anything is made; otherwise why the group was refused.
+    /// [`Errno::Busy`] while `app` holds targets it has not pulled, or has not
+    /// said it took the last group, before anything is made; otherwise why
+    /// the group was refused.
     fn hand_over(
         &mut self,
         app: ProcId,
@@ -1255,12 +1310,11 @@ pub trait Delegations {
 pub enum LaunchWord {
     /// A line for `stderr`.
     Note(String),
-    /// It was not run, and why.
+    /// It was not run, and why: the desktop's own refusal to state, wherever
+    /// the launch was asked for.
     Unrun {
         /// Why.
         refusal: GestureRefusal,
-        /// The user ran it from the desktop, which states the refusal.
-        from_desktop: bool,
     },
 }
 
@@ -1492,8 +1546,9 @@ impl<F: Descriptor> HeldLaunch<F> {
                 note_launch(audit, bundle, runs, folders.len().saturating_sub(left_out));
                 false
             }
-            // Its handler has yet to pull what it was handed before: the pull
-            // wakes the loop, and the launch is handed over the turn after.
+            // Its handler has yet to pull, or to say it took, what it was
+            // handed before: its saying so wakes the loop, and the launch is
+            // handed over the turn after.
             Err(Errno::Busy) => true,
             Err(err) => {
                 word(unrun(
@@ -1508,9 +1563,10 @@ impl<F: Descriptor> HeldLaunch<F> {
     }
 }
 
-/// The entries a launch queues for `app`: what it runs minted first, so a
-/// refusal of it mints nothing, then each application it boots before it,
-/// one that cannot be delegated left out and counted in `left_out`.
+/// The entries a launch queues for `app`: room for them made first, then what
+/// it runs minted, so a refusal of either mints nothing, then each application
+/// it boots before it, one that cannot be delegated left out and counted in
+/// `left_out`.
 fn entries<F: Descriptor>(
     ask: &LaunchAsk,
     target: &F,
@@ -1518,6 +1574,10 @@ fn entries<F: Descriptor>(
     (app, delegations): (ProcId, &mut dyn Delegations),
     left_out: &mut usize,
 ) -> Result<Vec<OpenEntry>, Errno> {
+    let mut group = Vec::new();
+    group
+        .try_reserve_exact(folders.len() + 1)
+        .map_err(|_| Errno::OutOfMemory)?;
     let run = match &ask.target {
         RunTarget::Application {
             name,
@@ -1538,10 +1598,6 @@ fn entries<F: Descriptor>(
             writable: *writable,
         },
     };
-    let mut group = Vec::new();
-    group
-        .try_reserve_exact(folders.len() + 1)
-        .map_err(|_| Errno::OutOfMemory)?;
     for (_, booted, folder) in folders {
         let granted = ApplicationName::new(tairix_path::leaf_name(&booted.path)).and_then(|name| {
             let grant = delegations.delegate(folder.fd(), booted.writable, app, true)?;
@@ -1567,7 +1623,6 @@ fn entries<F: Descriptor>(
 fn unrun(ask: &LaunchAsk, detail: impl Into<String>) -> LaunchWord {
     LaunchWord::Unrun {
         refusal: GestureRefusal::new(refusal_headline(ask.target.name(), "run"), detail),
-        from_desktop: ask.from_desktop,
     }
 }
 
@@ -1588,11 +1643,12 @@ fn batch<T>(batches: &mut Vec<(Lane, Vec<T>)>, lane: Lane, item: T) -> bool {
         .is_some_and(|(_, items)| tairix_util::fallible::push(items, item))
 }
 
-/// What a `!Boot` is read through: an application's folder, and the names
-/// and the files in it.
+/// What a `!Boot` is read through: an application's folder, and the files in
+/// it.
 pub trait ApplicationFolders {
-    /// An application's folder, entered.
-    type Folder;
+    /// An application's folder, entered: a held directory a name is found in
+    /// as `HostFS` finds one.
+    type Folder: tree::Dir;
 
     /// The application folder at `path`, entered with no final link
     /// followed.
@@ -1618,19 +1674,12 @@ pub trait ApplicationFolders {
         name: &str,
         most: usize,
     ) -> Result<Option<Vec<u8>>, Errno>;
-
-    /// The names `folder` holds.
-    ///
-    /// # Errors
-    ///
-    /// Any refusal to list it.
-    fn names(&mut self, folder: &Self::Folder) -> Result<Vec<String>, Errno>;
 }
 
 /// What reading the `!Boot` of the application folder at `path` through `fs`
 /// finds, `claims` reading what its text declares: gone only where the folder
 /// holding it is there, and its `!Boot` the file RISC OS's `HostFS` answers to
-/// that name, exactly or else ignoring case and a filetype suffix.
+/// that name ([`acorn::host_name_in`]); unread where none is one answer.
 pub fn read_boot<A: ApplicationFolders>(
     fs: &mut A,
     path: &str,
@@ -1643,24 +1692,15 @@ pub fn read_boot<A: ApplicationFolders>(
         Err(_) => return BootFound::Unread,
     };
     let boot = tairix_abi::fs::RISCOS_BOOT_FILE;
-    let read = match fs.read(&folder, boot, MAX_BOOT_BYTES) {
-        Err(Errno::NotFound) => match fs.names(&folder).map(|names| host_name(names, boot)) {
-            Ok(Ok(Some(name))) => fs.read(&folder, &name, MAX_BOOT_BYTES),
-            Ok(Ok(None)) => return BootFound::Claims(BootClaims::default()),
-            Ok(Err(acorn::Ambiguous)) | Err(_) => return BootFound::Unread,
-        },
-        read => read,
+    let name = match acorn::host_name_in(&folder, boot.as_bytes()) {
+        Ok(Some(name)) => name,
+        Ok(None) => return BootFound::Claims(BootClaims::default()),
+        Err(_) => return BootFound::Unread,
     };
-    match read {
+    match fs.read(&folder, &name, MAX_BOOT_BYTES) {
         Ok(Some(text)) => claims(text.as_slice()).map_or(BootFound::Unread, BootFound::Claims),
         Ok(None) | Err(_) => BootFound::Unread,
     }
-}
-
-/// The one of `names` the RISC OS leaf `leaf` names, as `HostFS` finds it.
-fn host_name(mut names: Vec<String>, leaf: &str) -> Result<Option<String>, acorn::Ambiguous> {
-    let at = acorn::host_name_index(names.iter().map(String::as_str), leaf.as_bytes())?;
-    Ok(at.map(|at| names.swap_remove(at)))
 }
 
 /// The documents folder `name` beneath the user's home, `home`.

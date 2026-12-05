@@ -10,6 +10,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::ops::ControlFlow;
 
 use tairix_abi::driver::filesystem::VolumeStats;
 use tairix_abi::fs::SeekRegion;
@@ -527,6 +528,20 @@ impl WriteAt for Node {
 
 impl tree::Dir for Node {
     type File = Self;
+
+    fn visit_names(
+        &self,
+        most: usize,
+        visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
+    ) -> Result<(), Errno> {
+        let store = self.store.borrow();
+        for (name, _) in store.entries(self.at)?.iter().take(most) {
+            if visit(name).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
 
     fn entries(&self, most: usize) -> Result<Vec<Entry>, Errno> {
         let store = self.store.borrow();

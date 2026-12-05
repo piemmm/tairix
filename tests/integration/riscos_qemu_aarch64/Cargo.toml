@@ -1,0 +1,39 @@
+[package]
+name = "tairix-test-riscos-qemu-aarch64"
+description = "plans/RISCOS-EMULATOR.md RO55 QEMU integration test: boot the graphical desktop on the aarch64 virt board, write an Obey file at a terminal, run it through TAIRiX Bridge as the desktop hands a document over, and pass once the screen it writes to is on the desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+# The vertical's shared contract (src/lib.rs), read by both the freestanding
+# PASS gate and the host runner's script. `no_std` consts only.
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tairix-test-riscos-qemu-aarch64"
+path = "src/main.rs"
+
+[target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
+tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+tairix-appload = { path = "../../../lib/appload", version = "=0.0.0" }
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
+tairix-itest-desktop-witness = { path = "../desktop_witness", version = "=0.0.0" }
+tairix-itest-finisher = { path = "../finisher", version = "=0.0.0" }
+tairix-itest-witness = { path = "../witness", version = "=0.0.0" }
+tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+
+[build-dependencies]
+tairix-itest-harness = { path = "../harness", version = "=0.0.0" }
+# The bridge's name and record ids, the document role and the Obey filetype,
+# read here and generated into the crate: a guest kernel linking the bridge
+# would build its whole tree beside it.
+tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+tairix-riscos-app = { path = "../../../userland/apps/tairix-bridge/riscos/app", version = "=0.0.0" }
+tairix-riscos-kernel = { path = "../../../userland/apps/tairix-bridge/riscos/kernel", version = "=0.0.0" }

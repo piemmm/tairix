@@ -29,6 +29,10 @@ pub use crate::script::{Failure, Report, FAILURES_MOST};
 /// desktop, which an isolated session is handed in its disc's place.
 pub const RESOURCES: &[u8] = b"Resources";
 
+/// `*Run` and the space before what it runs: the command that runs a file as
+/// its type says.
+pub const RUN: &[u8] = b"Run ";
+
 /// `!Boot`'s skeleton, each directory by its leaves below the disc's root,
 /// made in turn where the disc has no `!Boot`.
 const SKELETON: [&[&[u8]]; 7] = [
@@ -72,7 +76,7 @@ pub fn start(os: &mut Os<'_>) -> Result<Report, Fail> {
     let boot = joined(os, &[&root, b".", BOOT])?;
     let kind = object_kind(os, &boot)?;
     if kind == FILE {
-        let line = joined(os, &[b"Run ", &boot])?;
+        let line = joined(os, &[RUN, &boot])?;
         let mut lines = VecDeque::new();
         if lines.try_reserve(1).is_err() {
             return Err(os.no_memory());
@@ -224,11 +228,11 @@ fn pre_desk_line(os: &mut Os<'_>, object: &Object, name: &[u8]) -> Result<Option
         if object_kind(os, &run)? != FILE {
             return Ok(None);
         }
-        return joined(os, &[b"Run ", &run]).map(Some);
+        return joined(os, &[RUN, &run]).map(Some);
     }
     let command: &[u8] = match object.file_type() {
         Some(OBEY) => b"Obey -c ",
-        Some(ABSOLUTE | UTILITY) => b"Run ",
+        Some(ABSOLUTE | UTILITY) => RUN,
         Some(SPRITE) => b"IconSprites ",
         Some(MODULE) => b"RMLoad ",
         Some(BASIC) => b"BASIC -quit ",

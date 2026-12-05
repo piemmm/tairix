@@ -573,7 +573,8 @@ pub enum Why {
     /// A colour or video buffer register was changed twice in one frame: a
     /// raster effect, which tier 1 does not model.
     RasterEffect,
-    /// The session is not in machine mode.
+    /// The session is not in machine mode, whose built tiers answer the
+    /// access.
     NotMachineMode,
 }
 
@@ -596,6 +597,26 @@ impl Refusal {
     /// where `write`, for `why`: none outside the machine's hardware.
     pub(crate) fn at(address: u32, write: bool, value: u32, why: Why) -> Option<Self> {
         register_at(address, write, value).map(|register| Self {
+            register,
+            address,
+            write,
+            why,
+        })
+    }
+
+    /// As [`Refusal::at`], from a session not in machine mode: for not being
+    /// in it where machine mode's built tiers answer the access, a register
+    /// tier 1 models or physically mapped RAM, which it maps where RISC OS
+    /// holds the frame; elsewhere as machine mode refuses it.
+    pub(crate) fn outside_machine_mode(address: u32, write: bool, value: u32) -> Option<Self> {
+        let register = register_at(address, write, value)?;
+        let answered = register.tier() == Some(Tier::One) || register.kind == Kind::PhysicalRam;
+        let why = if answered {
+            Why::NotMachineMode
+        } else {
+            Why::NotModelled
+        };
+        Some(Self {
             register,
             address,
             write,

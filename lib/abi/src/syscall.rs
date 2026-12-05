@@ -511,7 +511,9 @@ impl SyscallNumber {
     /// Arguments: `handle: u64` — an unforgeable, kernel-issued
     /// device-resource grant handle the driver received for the matched
     /// hardware-tree node it binds (a [`crate::hwtree::HwResourceKind::Dma`]
-    /// constraint); `len: usize` — the number of bytes to allocate; `reach:
+    /// constraint, or a context [`SyscallNumber::DMA_CONTEXT_CREATE`] made
+    /// from one, which carves into that context under the grant it was made
+    /// from); `len: usize` — the number of bytes to allocate; `reach:
     /// u32` — the address bits the driver's device drives, 1 to 64
     /// ([`crate::driver::dma::DmaReach`]), which narrows the grant's limit and
     /// never widens it; and `device_out: *mut u64` — a user pointer the
@@ -537,11 +539,13 @@ impl SyscallNumber {
     ///
     /// Gated by [`crate::CapabilityId::MEM_DMA`]. Returns `-errno`:
     /// [`Errno::NotFound`] for a handle the caller does not hold, which is
-    /// what a grant revoked by its node's removal answers;
-    /// [`Errno::OutOfRange`] for a grant that is not `Dma`, a reach of no
-    /// bits or more than 64, a length past its extent or, untranslated, past
-    /// the largest contiguous block, a limit no RAM lies below, or a block a
-    /// translating window cannot name;
+    /// what a grant revoked by its node's removal answers, or a context whose
+    /// grant it no longer holds;
+    /// [`Errno::OutOfRange`] for a grant that is neither `Dma` nor a context,
+    /// a reach of no bits or more than 64, a length past its extent or,
+    /// untranslated, past the largest contiguous block, a limit no RAM lies
+    /// below, a block a translating window cannot name, or an address-space
+    /// limit that cannot hold the first domain of a unit inside the device;
     /// [`Errno::LengthOutOfRange`] for a zero length;
     /// [`Errno::PermissionDenied`] for a caller not loaded for a node;
     /// [`Errno::DeviceOffline`] for a node that left the tree while its grant
@@ -551,7 +555,8 @@ impl SyscallNumber {
     /// [`Errno::DeviceFault`] for a carve the node's translation unit refused
     /// to map, or could not confirm it took back;
     /// [`Errno::NotSupported`] where the port cannot map memory uncached for
-    /// a device that does not snoop;
+    /// a device that does not snoop, or for a context of a device no unit
+    /// translates;
     /// [`Errno::OutOfMemory`] when no free block lies below the limit, the
     /// caller's DMA window has no free slot, or the quarantine cannot make
     /// room for the block; [`Errno::BadAddress`] for a page-table or
@@ -1150,7 +1155,8 @@ impl SyscallNumber {
     /// frames until it exits.
     ///
     /// Arguments: `handle: u64` (the same unforgeable DMA-constraint grant
-    /// handle [`SyscallNumber::DMA_ALLOC`] was called with) and `cpu_va: u64`
+    /// handle [`SyscallNumber::DMA_ALLOC`] was called with, or the context
+    /// handle it carved through) and `cpu_va: u64`
     /// (the CPU base address that `dma_alloc` returned). Returns `0`, or
     /// `-errno`. The kernel frees only a buffer live in the **calling task's**
     /// own DMA window (`caller.task_id` is kernel-trusted); a forged or
@@ -1753,9 +1759,13 @@ impl SyscallNumber {
     /// `value: *const u8` + `value_len: usize` (at most
     /// [`crate::FS_ATTR_VALUE_MAX`] bytes; the value is opaque to the kernel).
     /// The write is one copy-on-write transaction in the driver — fully
-    /// applied or not at all. Gated on `CAP_FS_ACCESS`; the caller needs write
-    /// permission on the node, a writable projection, a valid `lib/fsmeta` key
-    /// in a non-privileged namespace, and the node's `required_cap` gate.
+    /// applied or not at all. Through a grant that writes it acts as the
+    /// grant's identity, so a holder trusted to rewrite the node keeps what it
+    /// is; refused through one that does not, and through any other
+    /// descriptor it acts as the caller. That identity needs `CAP_FS_ACCESS`,
+    /// write permission on the node, a writable projection, a valid
+    /// `lib/fsmeta` key in a non-privileged namespace, and the node's
+    /// `required_cap` gate.
     /// Refusals include [`crate::Errno::NoSpace`] (the per-inode attribute
     /// bounds) and [`crate::Errno::NotSupported`] (a volume without attribute
     /// storage).
@@ -1779,9 +1789,9 @@ impl SyscallNumber {
     /// (the `fremovexattr(2)` shape).
     ///
     /// Arguments: `fd: u32` and `key`/`key_len` (as [`Self::FS_ATTR_GET`]).
-    /// One copy-on-write transaction. Gated on `CAP_FS_ACCESS`; the caller
-    /// needs write permission on the node, a writable projection, and a
-    /// non-privileged namespace. Fails closed with [`crate::Errno::NoData`]
+    /// One copy-on-write transaction, acting as [`Self::FS_ATTR_SET`] does;
+    /// that identity needs `CAP_FS_ACCESS`, write permission on the node, a
+    /// writable projection, and a non-privileged namespace. Fails closed with [`crate::Errno::NoData`]
     /// when the node carries no such attribute and
     /// [`crate::Errno::NotSupported`] on a volume without attribute storage.
     pub const FS_ATTR_REMOVE: Self = Self(87);
@@ -1832,8 +1842,9 @@ impl SyscallNumber {
     /// hand-off).
     ///
     /// Arguments: `fd` (a descriptor of the caller's own open table backed
-    /// by a filesystem file or a pipe end, or by a directory open for reading
-    /// under [`GRANT_SUBTREE`]; a pty, resource or catalog is refused),
+    /// by a filesystem file opened to read or write, or a pipe end, or by a
+    /// directory, whatever it was opened to do, under [`GRANT_SUBTREE`]; a
+    /// pty, resource or catalog is refused),
     /// `write_ceiling` (zero for a read-only file and for either end of a
     /// pipe, which has no extent; for a writable file, the most bytes from its
     /// start the recipient may write or extend to, or [`GRANT_EXTENT_INHERIT`]
@@ -2677,17 +2688,23 @@ impl SyscallNumber {
     /// mapped coherent in every process that maps it, so no mapping can hold
     /// a line the device never sees.
     ///
-    /// Arguments: the handle of the caller's `Dma` grant, the byte length,
+    /// Arguments: the handle of the caller's `Dma` grant, or of a context
+    /// [`SyscallNumber::DMA_CONTEXT_CREATE`] made from it, which carves into
+    /// that context, the byte length,
     /// the address bits its device drives (as [`SyscallNumber::DMA_ALLOC`]'s
     /// `reach`), then the user pointers the region id and the region's
     /// device address — translated through the grant's bus window — are
     /// written to. Returns the base virtual address of the caller's mapping,
     /// or `-errno`:
     /// [`Errno::NotFound`] for a handle the caller does not hold, which is
-    /// what a grant revoked by its node's removal answers,
-    /// [`Errno::OutOfRange`] for a grant that is not `Dma`, a reach of no
-    /// bits or more than 64, a length past its extent, or a block the device
-    /// could not reach, and
+    /// what a grant revoked by its node's removal answers, or a context whose
+    /// grant it no longer holds,
+    /// [`Errno::OutOfRange`] for a grant that is neither `Dma` nor a context,
+    /// a reach of no bits or more than 64, a length past its extent, a block
+    /// the device could not reach, or an address-space limit that cannot hold
+    /// the first domain of a unit inside the device,
+    /// [`Errno::NotSupported`] for a context of a device no unit translates,
+    /// and
     /// [`Errno::PermissionDenied`] for a caller not loaded for a node or
     /// lacking `CAP_SHM`, and [`Errno::DeviceOffline`] for a node that left the
     /// tree while its grant was still being revoked. The region reserves room in the caller's node quarantine
@@ -3455,10 +3472,11 @@ impl SyscallNumber {
     /// [`SyscallNumber::SHM_CREATE_DMA`] take in the grant's place to carve
     /// into the context, or `-errno`. Needs `CAP_MEM_DMA`. The context's
     /// tables are charged against the caller's address-space limit until it
-    /// ends. [`crate::Errno::NotSupported`] where no unit inside the device
-    /// makes its owner's domains current in turn, and
-    /// [`crate::Errno::OutOfRange`] past the limit or for a reach holding no
-    /// page.
+    /// ends, and the first context's, once, from the caller's first carve,
+    /// select or reset until the caller ends or its node leaves the tree.
+    /// [`crate::Errno::NotSupported`] where no unit inside the device makes
+    /// its owner's domains current in turn, and [`crate::Errno::OutOfRange`]
+    /// past the limit or for a reach holding no page.
     pub const DMA_CONTEXT_CREATE: Self = Self(178);
     /// Make the context `context` names the one the calling driver's device
     /// reaches memory through: its traffic drained once, the context's
@@ -3467,8 +3485,13 @@ impl SyscallNumber {
     ///
     /// Arguments: `context: u64`. Returns `0`, or `-errno`. Needs
     /// `CAP_MEM_DMA`. [`crate::Errno::DeviceFault`] where the unit could not
-    /// switch: the device's memory traffic then stays stopped until
-    /// [`SyscallNumber::DEVICE_RESET`], its registers still reachable.
+    /// switch, or the kernel silenced the device's stream for a fault storm:
+    /// the device's memory traffic then reaches nothing, and every select
+    /// answers so, until [`SyscallNumber::DEVICE_RESET`], its registers still
+    /// reachable; [`crate::Errno::OutOfMemory`] where the
+    /// switch could not be recorded, the device untouched; and
+    /// [`crate::Errno::OutOfRange`] past the address-space limit where it
+    /// would make the first context.
     pub const DMA_CONTEXT_SELECT: Self = Self(179);
     /// End the context `context` names, crediting back what its making
     /// charged.
@@ -3492,8 +3515,11 @@ impl SyscallNumber {
     /// [`crate::Errno::Busy`] while the caller maps any device window or
     /// another of its threads resets the device;
     /// [`crate::Errno::NotSupported`] where the kernel holds no reset for the
-    /// device; and [`crate::Errno::DeviceFault`] where the device did not
-    /// come back — its clock not running — and stays held.
+    /// device; [`crate::Errno::OutOfRange`] past the address-space limit
+    /// where it would make the first context; [`crate::Errno::DeviceOffline`]
+    /// once the caller's domains have ended with its node; and
+    /// [`crate::Errno::DeviceFault`] where the device did not come back — its
+    /// clock not running — and stays held.
     pub const DEVICE_RESET: Self = Self(181);
 
     /// Inclusive upper bound on the syscall identifier space in `abi-v1`.

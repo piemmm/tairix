@@ -169,83 +169,67 @@ pub mod watchdog;
 pub mod xtlb;
 
 pub use backtrace::{
-    conformance as backtrace_conformance, walk as backtrace_walk, Backtrace, BacktraceEntry,
-    BacktraceProfile, BootStackGuard, BootStackGuardRegion, CpuStateCapture, FrameLayout, NamedReg,
-    RegisterSnapshot, StackBounds, StackReader, Translation, MAX_FRAMES as BACKTRACE_MAX_FRAMES,
-    MAX_NAMED_REGS, MAX_TABLE_LEVELS,
+    walk as backtrace_walk, Backtrace, BacktraceEntry, BacktraceProfile, BootStackGuard,
+    BootStackGuardRegion, CpuStateCapture, FrameLayout, NamedReg, RegisterSnapshot, StackBounds,
+    StackReader, Translation, MAX_FRAMES as BACKTRACE_MAX_FRAMES, MAX_NAMED_REGS, MAX_TABLE_LEVELS,
 };
 
 pub use sidechannel::{
-    conformance as sidechannel_conformance, Mitigation, MitigationEntry, MitigationProfile,
-    ProfileError, SideChannelMitigation,
+    Mitigation, MitigationEntry, MitigationProfile, ProfileError, SideChannelMitigation,
 };
 
 pub use cpufeatures::{
-    conformance as cpufeatures_conformance, CoreType, CpuFeature, CpuFeatureSet, CpuFeatures,
-    FeatureEntry, FeatureProfile, FeatureSupport,
+    CoreType, CpuFeature, CpuFeatureSet, CpuFeatures, FeatureEntry, FeatureProfile, FeatureSupport,
 };
 
-pub use cpucycles::{conformance as cpucycles_conformance, CpuCycles};
+pub use cpucycles::CpuCycles;
 
-pub use coreclock::{
-    conformance as coreclock_conformance, frequency_hz, CoreClock, CoreClockSupport,
-};
+pub use coreclock::{frequency_hz, CoreClock, CoreClockSupport};
 
-pub use entropy::{
-    conformance as entropy_conformance, EntropyEntry, EntropyProfile, EntropySupport,
-    PlatformEntropy,
-};
+pub use entropy::{EntropyEntry, EntropyProfile, EntropySupport, PlatformEntropy};
 pub use memtag::{
-    conformance as memtag_conformance, next_free_tag, MemTag, MemoryTagging, Tagging, TaggingEntry,
-    TaggingProfile, TAG_COUNT,
+    next_free_tag, MemTag, MemoryTagging, Tagging, TaggingEntry, TaggingProfile, TAG_COUNT,
 };
 
 pub use userentry::{EnterUser, UserEntry};
 
-pub use platform::{
-    conformance as platform_conformance, DiscoveryError, HwNodeSink, PlatformDiscovery,
-};
+pub use platform::{DiscoveryError, HwNodeSink, PlatformDiscovery};
 
-pub use percpu::{conformance as percpu_conformance, PerCpu};
+pub use percpu::PerCpu;
 
-pub use irq::{conformance as irq_conformance, InterruptEntry, IrqControlError, IrqController};
+pub use irq::{InterruptEntry, IrqControlError, IrqController};
 
 pub use rate::{CounterRate, Ratio};
-pub use timer::{conformance as timer_conformance, TickFn, Timer};
+pub use timer::{TickFn, Timer};
 
 pub use context::{
-    conformance as context_conformance, ContextSwitch, KernelStackRegion, PrepareError,
-    TaskContext, TaskEntry, STACK_ALIGN,
+    ContextSwitch, KernelStackRegion, PrepareError, TaskContext, TaskEntry, STACK_ALIGN,
 };
 
-pub use mmu::{conformance as mmu_conformance, AddressSpace, KernelWindow, MapError, PageFlags};
+pub use mmu::{AddressSpace, KernelWindow, MapError, PageFlags};
 
-pub use frames::{
-    conformance as frames_conformance, reclaim_hierarchy, PageTableFrames, TableFrame,
-    PAGE_TABLE_ENTRIES,
-};
+pub use frames::{reclaim_hierarchy, PageTableFrames, TableFrame, PAGE_TABLE_ENTRIES};
 
-pub use tlb::{conformance as tlb_conformance, TlbShootdown};
+pub use tlb::TlbShootdown;
 
 pub use uaccess::{
-    conformance as uaccess_conformance, copy_user_span, install_guarded_copy, pc_in_window,
-    CopySpanFault, GuardedCopyFn,
+    copy_user_span, install_guarded_copy, pc_in_window, CopySpanFault, GuardedCopyFn,
 };
 
-pub use xtlb::{conformance as xtlb_conformance, CpuMask, CrossCpuTlbShootdown};
+pub use xtlb::{CpuMask, CrossCpuTlbShootdown};
 
 pub use smp::{
-    answer_start, await_start_answer, await_start_verdict, awaiting_answer,
-    conformance as smp_conformance, settle_start, CpuSlots, CpuSlotsError, SecondaryBringup,
-    SmpError, StartAnswer, StartVerdict, StartWord, SECONDARY_STACK_BYTES,
+    answer_start, await_start_answer, await_start_verdict, awaiting_answer, settle_start, CpuSlots,
+    CpuSlotsError, SecondaryBringup, SmpError, StartAnswer, StartVerdict, StartWord,
+    SECONDARY_STACK_BYTES,
 };
 
 pub use tags::{conformance as tags_conformance, AddressTag, AddressTags, ParkRoot, MAX_USER_TAGS};
-pub use takeover::{conformance as takeover_conformance, MachineTakeover, TakeoverError};
+pub use takeover::{MachineTakeover, TakeoverError};
 
-pub use msimux::{conformance as msimux_conformance, MsiMultiplexer, MsiMuxError, MsiMuxShape};
+pub use msimux::{MsiMultiplexer, MsiMuxError, MsiMuxShape};
 
-pub use devreset::{conformance as devreset_conformance, DeviceReset, ResetError, ResetLine};
+pub use devreset::{DeviceReset, ResetError, ResetLine};
 
 pub use quiesce::{
     acknowledge as quiesce_acknowledge, publish_tables as quiesce_publish_tables, quiesce_others,
@@ -255,8 +239,8 @@ pub use quiesce::{
 };
 
 pub use watchdog::{
-    conformance as watchdog_conformance, InFlightInterrupt, RecoveryOutcome, RemotePcSample,
-    StuckInterrupt, WatchdogArch, WatchdogKind, WatchdogSample, CADENCE_NS as WATCHDOG_CADENCE_NS,
+    InFlightInterrupt, RecoveryOutcome, RemotePcSample, StuckInterrupt, WatchdogArch, WatchdogKind,
+    WatchdogSample, CADENCE_NS as WATCHDOG_CADENCE_NS,
 };
 
 /// Identifier for a logical CPU (hardware thread) the kernel manages.

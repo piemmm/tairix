@@ -477,11 +477,11 @@ fn a_write_at_a_full_record_s_bound_takes_its_removal_before_its_value() {
     };
     let mut full = KeptApplications::default();
     for n in 0..REGISTRY_MAX {
-        full.make(&RegistryEdit::Keep(kept(n))).expect("room");
+        full.make(&RegistryEdit::Register(kept(n))).expect("room");
     }
     let key = |n: usize| {
         KeptApplications::default()
-            .make(&RegistryEdit::Keep(kept(n)))
+            .make(&RegistryEdit::Register(kept(n)))
             .expect("room")
             .remove(0)
     };
@@ -503,7 +503,9 @@ fn a_write_at_a_full_record_s_bound_takes_its_removal_before_its_value() {
         memory
             .apply(RegistryEdit::Forget(kept(gone).path))
             .expect("room");
-        memory.apply(RegistryEdit::Keep(kept(new))).expect("room");
+        memory
+            .apply(RegistryEdit::Register(kept(new)))
+            .expect("room");
         let ask = memory.next_store().expect("owed");
         let stored = ask.changes.clone();
         assert!(

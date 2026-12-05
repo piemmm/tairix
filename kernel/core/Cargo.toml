@@ -253,6 +253,9 @@ tairix-kernel-core = { path = ".", version = "=0.0.0", default-features = false,
 # feature-free; dev-dependency features apply only to test builds.
 tairix-kernel-mem = { path = "../mem", version = "=0.0.0", features = ["host-tests"] }
 tairix-kernel-iommu-api = { path = "../iommu/api", version = "=0.0.0", features = ["host-tests"] }
+# The V3D MMU's register-level model, which the storm test drives the real
+# unit over.
+tairix-kernel-iommu-v3d = { path = "../iommu/v3d", version = "=0.0.0", features = ["host-tests"] }
 # The kernel-heap growth source's host tests (`src/kheap.rs`) root their
 # remap window in memory the test owns, through
 # `KernelWindow::from_root`, so no window address is rebuilt from an

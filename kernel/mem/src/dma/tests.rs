@@ -1659,14 +1659,16 @@ fn a_carve_for_a_context_maps_and_unmaps_in_that_context() {
             "mapped, its free offered for deferral, and unmapped, each there"
         );
     });
-    assert!(!custodian.same_as(&DmaCustodian::translated(
+    let first = DmaCustodian::translated(
         5,
         2,
         0,
         domains,
         u64::MAX,
-        tairix_abi::DmaCoherence::Snooped
-    )));
+        tairix_abi::DmaCoherence::Snooped,
+    );
+    assert!(!custodian.same_as(&first), "another context");
+    assert!(custodian.same_instance(&first), "the same driver instance");
 }
 
 /// Only a carve of one block names one physical span; a scattered one has

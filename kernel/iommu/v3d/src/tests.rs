@@ -1,13 +1,15 @@
 extern crate std;
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::vec::Vec;
 
+use tairix_arch_api::{TableFrame, PAGE_TABLE_ENTRIES};
 use tairix_kernel_iommu_api::conformance::{self, Fixture, TranslationProbe};
 use tairix_kernel_iommu_api::hostmem::HostFrames;
+use tairix_kernel_iommu_api::{Domain, TABLE_BYTES};
 
 use super::*;
-use crate::model::{Event, Model, Phase, Restart};
+use crate::model::{CapReading, Event, Model, Phase, STRAY};
 use crate::table::{BIGPAGE, SUPERPAGE};
 
 /// A clock a microsecond further on at each reading.
@@ -16,6 +18,61 @@ struct Ticks(AtomicU64);
 impl Clock for Ticks {
     fn now_ns(&self) -> u64 {
         self.0.fetch_add(1_000, Ordering::Relaxed)
+    }
+}
+
+/// A clock standing still until the model has served `at` register reads,
+/// then far past any bound: the CPU taken away between one poll and the
+/// next.
+struct Stall<'m> {
+    model: &'m Model<'m>,
+    at: AtomicUsize,
+}
+
+impl Clock for Stall<'_> {
+    fn now_ns(&self) -> u64 {
+        if self.model.state().reads >= self.at.load(Ordering::Relaxed) {
+            1 << 62
+        } else {
+            0
+        }
+    }
+}
+
+/// Frames handing out `frames`' blocks, counting each freed block that held
+/// anything but zeroes.
+struct Inspected<'f> {
+    frames: &'f HostFrames,
+    dirty: AtomicUsize,
+}
+
+impl PageTableFrames for Inspected<'_> {
+    fn alloc_table(&self) -> Option<TableFrame> {
+        self.frames.alloc_table()
+    }
+
+    fn table_at(&self, phys: u64) -> Option<*mut [u64; PAGE_TABLE_ENTRIES]> {
+        self.frames.table_at(phys)
+    }
+
+    fn free_table(&self, phys: u64) {
+        self.frames.free_table(phys);
+    }
+
+    fn alloc_block(&self, order: u32) -> Option<u64> {
+        self.frames.alloc_block(order)
+    }
+
+    fn block_at(&self, phys: u64, order: u32) -> Option<*mut u64> {
+        self.frames.block_at(phys, order)
+    }
+
+    fn free_block(&self, phys: u64, order: u32) {
+        let mut held = std::vec![0u8; TABLE_BYTES << order];
+        if self.frames.read_bytes(phys, &mut held) && held.iter().any(|&byte| byte != 0) {
+            self.dirty.fetch_add(1, Ordering::Relaxed);
+        }
+        self.frames.free_block(phys, order);
     }
 }
 
@@ -34,6 +91,12 @@ fn faults(unit: &dyn IommuUnit) -> Vec<Fault> {
     let mut seen = Vec::new();
     unit.drain_faults(&mut |fault| seen.push(fault));
     seen
+}
+
+fn table_of(unit: &V3dUnit<'_, &Model<'_>>, domain: DomainId) -> u64 {
+    unit.domains
+        .with(domain.0, |context| Ok(context.table.phys()))
+        .expect("a live domain")
 }
 
 #[test]
@@ -130,9 +193,11 @@ fn a_reset_brings_the_gpu_up_translating_through_no_domain() {
                 Event::Point,
                 Event::Point,
                 Event::Point,
+                Event::Flush,
+                Event::Clear,
                 Event::Open
             ],
-            "pointed before its traffic is opened"
+            "pointed and cleaned before its traffic is opened"
         );
     }
     assert_eq!(model.access(STREAM, PAGE, false), None);
@@ -142,7 +207,7 @@ fn a_reset_brings_the_gpu_up_translating_through_no_domain() {
         [Fault {
             stream: STREAM,
             iova: PAGE,
-            write: false,
+            direction: None,
             reason: FaultReason::Blocked,
         }]
     );
@@ -150,6 +215,54 @@ fn a_reset_brings_the_gpu_up_translating_through_no_domain() {
         model.state().redirected,
         [unit.blocked.fault.phys()],
         "an access with no domain current reaches the blocked page"
+    );
+}
+
+/// A refused write with no domain current lands in the blocked table's page,
+/// which a reset scrubs while the GPU is held, so no later owner's GPU reads
+/// what it left.
+#[test]
+fn a_reset_scrubs_what_refused_writes_left_in_the_blocked_page() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    unit.reset_master().unwrap();
+    let page = unit.blocked.fault.phys();
+    assert_eq!(model.access(STREAM, PAGE + 0x40, true), None);
+    let mut landed = [0u8; 4];
+    assert!(frames.read_bytes(page + 0x40, &mut landed));
+    assert_eq!(landed, STRAY, "the refused write landed in the page");
+    unit.reset_master().unwrap();
+    let mut left = [0xFF_u8; TABLE_BYTES];
+    assert!(frames.read_bytes(page, &mut left));
+    assert!(left.iter().all(|&byte| byte == 0), "the page was scrubbed");
+    assert_eq!(model.seen(page + 0x40), Some(0), "and written back");
+}
+
+/// A domain's own page takes the refused writes of the GPU while it is
+/// current, and is scrubbed before it goes back to the frames, which hand
+/// out memory that held descriptors only.
+#[test]
+fn a_domain_s_page_is_scrubbed_before_it_is_freed() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let inspected = Inspected {
+        frames: &frames,
+        dirty: AtomicUsize::new(0),
+    };
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = V3dUnit::new(&model, &inspected, &model, &clock, &model, LINE).unwrap();
+    unit.reset_master().unwrap();
+    let domain = unit.create_domain(DOMAIN).unwrap();
+    unit.attach(STREAM, domain).unwrap();
+    assert_eq!(model.access(STREAM, PAGE, true), None);
+    unit.block(STREAM).unwrap();
+    unit.destroy_domain(domain).unwrap();
+    assert_eq!(
+        inspected.dirty.load(Ordering::Relaxed),
+        0,
+        "a freed page held what the GPU wrote"
     );
 }
 
@@ -170,46 +283,107 @@ fn a_switch_drains_before_it_repoints_and_opens_after() {
             Event::Point,
             Event::Point,
             Event::Point,
+            Event::Flush,
+            Event::Clear,
             Event::Open
-        ]
+        ],
+        "the MMU's cache flushed before the TLB, which refills through it"
     );
 }
 
+/// The TLB refills through the MMU's cache, so a map into the current domain
+/// under live traffic is reached once it returns only where the MMU's cache
+/// is clean before the TLB is cleared, each waited for: an access between
+/// them would refill the TLB with the entry as it was, absent.
 #[test]
-fn an_access_past_a_domain_s_reach_faults_and_reaches_its_own_page() {
+fn a_map_under_live_traffic_is_reached_once_it_returns() {
     let frames = HostFrames::new(FRAMES_AT);
     let model = Model::new(&frames);
     let clock = Ticks(AtomicU64::new(0));
     let unit = unit(&model, &clock);
     unit.reset_master().unwrap();
-    let small = unit.create_domain(2 * MIB).unwrap();
-    let other = unit.create_domain(2 * MIB).unwrap();
-    let cap = unit
-        .domains
-        .with(small.0, |context| Ok(context.cap_mib))
-        .unwrap();
-    assert_eq!(cap, 3, "the cap fills the table short of a MiB");
-    let (own, theirs) = (
-        unit.domains
-            .with(small.0, |context| Ok(context.fault.phys()))
-            .unwrap(),
-        unit.domains
-            .with(other.0, |context| Ok(context.fault.phys()))
-            .unwrap(),
-    );
-    assert_ne!(own, theirs, "each domain has a page of its own");
-    unit.attach(STREAM, small).unwrap();
-    let past = u64::from(cap) * MIB;
-    assert_eq!(model.access(STREAM, past, true), None);
-    assert_eq!(model.state().redirected.last(), Some(&own));
-    assert!(faults(&unit)
-        .iter()
-        .any(|fault| fault.iova == past && fault.reason == FaultReason::Unmapped));
+    let domain = unit.create_domain(DOMAIN).unwrap();
+    unit.attach(STREAM, domain).unwrap();
     assert_eq!(
-        unit.map(small, past, PAGES[0], PAGE, Access::READ_WRITE),
-        Err(IommuError::OutOfRange),
-        "nothing is mapped past the cap"
+        model.access(STREAM, PAGE, false),
+        None,
+        "absent, and cached so"
     );
+    model.state().traffic = Some(PAGE);
+    unit.map(domain, PAGE, PAGES[0], PAGE, Access::READ_WRITE)
+        .unwrap();
+    model.state().traffic = None;
+    assert_eq!(model.access(STREAM, PAGE, false), Some(PAGES[0]));
+}
+
+/// A wait for the caches reads the clock before each poll, so one whose CPU
+/// was taken away past its bound polls once more, and finds them clean.
+#[test]
+fn a_clean_that_lost_the_cpu_past_its_bound_polls_once_more() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Stall {
+        model: &model,
+        at: AtomicUsize::new(usize::MAX),
+    };
+    let unit = V3dUnit::new(&model, &frames, &model, &clock, &model, LINE).unwrap();
+    unit.reset_master().unwrap();
+    let domain = unit.create_domain(DOMAIN).unwrap();
+    unit.attach(STREAM, domain).unwrap();
+    // The CPU is taken away just after the read that sees the flush finish.
+    let reads = model.state().reads;
+    clock.at.store(reads + 2, Ordering::Relaxed);
+    unit.map(domain, PAGE, PAGES[0], PAGE, Access::READ_WRITE)
+        .expect("the caches were clean before the bound was looked at");
+    assert_eq!(model.access(STREAM, PAGE, false), Some(PAGES[0]));
+}
+
+#[test]
+fn an_access_past_a_domain_s_reach_faults_and_reaches_its_own_page() {
+    for reading in [CapReading::Exclusive, CapReading::Inclusive] {
+        let frames = HostFrames::new(FRAMES_AT);
+        let model = Model::new(&frames);
+        let clock = Ticks(AtomicU64::new(0));
+        let unit = unit(&model, &clock);
+        unit.reset_master().unwrap();
+        model.state().cap_reading = reading;
+        let small = unit.create_domain(2 * MIB).unwrap();
+        let other = unit.create_domain(2 * MIB).unwrap();
+        let cap = unit
+            .domains
+            .with(small.0, |context| Ok(context.cap_mib))
+            .unwrap();
+        assert_eq!(cap, 3, "the cap fills the table short of a MiB");
+        let (own, theirs) = (
+            unit.domains
+                .with(small.0, |context| Ok(context.fault.phys()))
+                .unwrap(),
+            unit.domains
+                .with(other.0, |context| Ok(context.fault.phys()))
+                .unwrap(),
+        );
+        assert_ne!(own, theirs, "each domain has a page of its own");
+        unit.attach(STREAM, small).unwrap();
+        // Read either way, the cap leaves the walker inside the table.
+        for past in [u64::from(cap) * MIB, u64::from(cap + 1) * MIB] {
+            assert_eq!(model.access(STREAM, past, true), None, "{reading:?}");
+            assert_eq!(model.state().redirected.last(), Some(&own));
+            assert!(faults(&unit)
+                .iter()
+                .any(|fault| fault.iova == past && fault.reason == FaultReason::Unmapped));
+        }
+        assert_eq!(
+            unit.map(
+                small,
+                u64::from(cap) * MIB,
+                PAGES[0],
+                PAGE,
+                Access::READ_WRITE
+            ),
+            Err(IommuError::OutOfRange),
+            "nothing is mapped past the cap"
+        );
+    }
 }
 
 #[test]
@@ -225,9 +399,41 @@ fn a_write_to_a_read_only_page_is_refused_and_reported_as_one() {
     unit.attach(STREAM, domain).unwrap();
     assert_eq!(model.access(STREAM, PAGE, false), Some(PAGES[0]));
     assert_eq!(model.access(STREAM, PAGE, true), None);
-    assert!(faults(&unit)
-        .iter()
-        .any(|fault| fault.iova == PAGE && fault.write && fault.reason == FaultReason::Denied));
+    assert!(faults(&unit).iter().any(|fault| fault.iova == PAGE
+        && fault.direction == Some(Direction::Write)
+        && fault.reason == FaultReason::Denied));
+}
+
+/// Only a write violation says which way the access went: an entry found
+/// invalid, or an address past the cap, is reported with no direction, not
+/// as a read.
+#[test]
+fn only_a_write_violation_says_which_way_it_went() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    unit.reset_master().unwrap();
+    let domain = unit.create_domain(2 * MIB).unwrap();
+    unit.map(domain, PAGE, PAGES[0], PAGE, Access::READ)
+        .unwrap();
+    unit.attach(STREAM, domain).unwrap();
+    for (iova, direction) in [
+        (PAGE, Some(Direction::Write)),
+        (2 * PAGE, None),
+        (3 * MIB, None),
+    ] {
+        assert_eq!(model.access(STREAM, iova, true), None);
+        let reported = faults(&unit);
+        assert_eq!(
+            reported
+                .iter()
+                .map(|fault| fault.direction)
+                .collect::<Vec<_>>(),
+            [direction],
+            "{iova:#x}"
+        );
+    }
 }
 
 #[test]
@@ -246,10 +452,7 @@ fn an_aligned_run_is_marked_whole_and_removed_whole() {
         Access::READ_WRITE,
     )
     .unwrap();
-    let table = unit
-        .domains
-        .with(domain.0, |context| Ok(context.table.phys()))
-        .unwrap();
+    let table = table_of(&unit, domain);
     let entry = |page: u64| {
         model
             .seen(table + (iova / PAGE + page) * 4)
@@ -300,6 +503,150 @@ fn a_map_into_the_current_domain_cleans_what_the_mmu_cached_of_it_absent() {
     unit.map(domain, PAGE, PAGES[0], PAGE, Access::READ_WRITE)
         .unwrap();
     assert_eq!(model.access(STREAM, PAGE, false), Some(PAGES[0]));
+}
+
+/// A carve's runs are installed under one hold of the domain's table and
+/// cleaned from the caches once, however many runs it has.
+#[test]
+fn a_carve_of_many_runs_into_the_current_domain_cleans_once() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    unit.reset_master().unwrap();
+    let domain = unit.create_domain(DOMAIN).unwrap();
+    unit.attach(STREAM, domain).unwrap();
+    model.state().log.clear();
+    let runs = [
+        FrameRun {
+            phys: 0x8040_0000,
+            order: 2,
+        },
+        FrameRun {
+            phys: 0x8000_2000,
+            order: 1,
+        },
+        FrameRun {
+            phys: 0x8000_1000,
+            order: 0,
+        },
+    ];
+    unit.map_runs(domain, 4 * MIB, &runs, Access::READ_WRITE)
+        .unwrap();
+    assert_eq!(model.state().log, [Event::Flush, Event::Clear], "one clean");
+    for (at, phys) in [
+        (4 * MIB, 0x8040_0000),
+        (4 * MIB + 4 * PAGE, 0x8000_2000),
+        (4 * MIB + 6 * PAGE, 0x8000_1000),
+    ] {
+        assert_eq!(model.access(STREAM, at, false), Some(phys));
+    }
+}
+
+/// A carve whose last run finds its place taken is refused whole: nothing of
+/// the runs before it stays.
+#[test]
+fn a_carve_refused_part_way_leaves_none_of_its_runs() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    let domain = unit.create_domain(DOMAIN).unwrap();
+    unit.map(
+        domain,
+        4 * MIB + 2 * PAGE,
+        PAGES[0],
+        PAGE,
+        Access::READ_WRITE,
+    )
+    .unwrap();
+    let runs = [
+        FrameRun {
+            phys: 0x8000_2000,
+            order: 1,
+        },
+        FrameRun {
+            phys: 0x8000_1000,
+            order: 0,
+        },
+    ];
+    assert_eq!(
+        unit.map_runs(domain, 4 * MIB, &runs, Access::READ_WRITE),
+        Err(IommuError::AlreadyMapped)
+    );
+    let table = table_of(&unit, domain);
+    let entry = |page: u64| model.seen(table + (4 * MIB / PAGE + page) * 4);
+    assert_eq!(
+        [entry(0), entry(1)],
+        [Some(0), Some(0)],
+        "none of the first run"
+    );
+    assert_ne!(entry(2), Some(0), "what was mapped there before stays");
+}
+
+/// A map, of one run or many, naming memory past the unit's 32 bits of bus
+/// address is refused, and writes nothing.
+#[test]
+fn a_map_reaching_past_the_unit_s_reach_is_refused() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    let domain = unit.create_domain(DOMAIN).unwrap();
+    let top = 1u64 << OUTPUT_BITS;
+    assert_eq!(
+        unit.map(domain, PAGE, top - PAGE, 2 * PAGE, Access::READ_WRITE),
+        Err(IommuError::OutOfRange)
+    );
+    assert_eq!(
+        unit.map_runs(
+            domain,
+            PAGE,
+            &[FrameRun {
+                phys: top,
+                order: 0
+            }],
+            Access::READ_WRITE
+        ),
+        Err(IommuError::OutOfRange)
+    );
+    let table = table_of(&unit, domain);
+    assert_eq!(
+        model.seen(table + 4),
+        Some(0),
+        "nothing of either was written"
+    );
+    unit.map(domain, PAGE, top - PAGE, PAGE, Access::READ_WRITE)
+        .expect("the last page it names");
+}
+
+/// A map whose entries cannot be written back for the walker is refused and
+/// takes them back; one whose take-back cannot be written back either is
+/// unconfirmed, since the walker may still find what it wrote.
+#[test]
+fn a_map_whose_entries_cannot_be_written_back_is_refused() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    unit.reset_master().unwrap();
+    let domain = unit.create_domain(DOMAIN).unwrap();
+    unit.attach(STREAM, domain).unwrap();
+    model.state().refused_write_backs = 1;
+    assert_eq!(
+        unit.map(domain, PAGE, PAGES[0], PAGE, Access::READ_WRITE),
+        Err(IommuError::Hardware)
+    );
+    let table = table_of(&unit, domain);
+    assert_eq!(model.seen(table + 4), Some(0), "nothing of it stays");
+    assert_eq!(model.access(STREAM, PAGE, false), None);
+    model.state().refused_write_backs = u32::MAX;
+    assert_eq!(
+        unit.map(domain, PAGE, PAGES[0], PAGE, Access::READ_WRITE),
+        Err(IommuError::Unconfirmed),
+        "its take-back was not written back either"
+    );
+    model.state().refused_write_backs = 0;
 }
 
 fn holds(model: &Model<'_>) -> usize {
@@ -376,8 +723,8 @@ fn a_cache_that_never_cleans_stops_the_gpu_drained_at_its_switch() {
 #[test]
 fn a_memory_bridge_that_never_restarts_leaves_the_gpu_stopped() {
     for (restart, answer) in [
-        (Restart::Refused, IommuError::Hardware),
-        (Restart::RefusedUndrained, IommuError::Unconfirmed),
+        (ResetError::NoAnswer, IommuError::Hardware),
+        (ResetError::Undrained, IommuError::Unconfirmed),
     ] {
         let frames = HostFrames::new(FRAMES_AT);
         let model = Model::new(&frames);
@@ -390,7 +737,7 @@ fn a_memory_bridge_that_never_restarts_leaves_the_gpu_stopped() {
         );
         unit.attach(STREAM, one).unwrap();
         let held = holds(&model);
-        model.state().restart = restart;
+        model.state().restart = Err(restart);
         assert_eq!(unit.switch(STREAM, two), Err(answer), "{restart:?}");
         assert_eq!(model.state().phase, Phase::Released);
         assert_eq!(holds(&model), held, "{restart:?}");
@@ -432,6 +779,8 @@ fn a_switch_between_domains_drains_once() {
             Event::Point,
             Event::Point,
             Event::Point,
+            Event::Flush,
+            Event::Clear,
             Event::Open
         ]
     );
@@ -458,7 +807,10 @@ fn a_sync_of_the_current_domain_drains_and_cleans_without_repointing() {
     unit.unmap(domain, PAGE, PAGE).unwrap();
     model.state().log.clear();
     unit.sync(domain).unwrap();
-    assert_eq!(model.state().log, [Event::Drain, Event::Open]);
+    assert_eq!(
+        model.state().log,
+        [Event::Drain, Event::Flush, Event::Clear, Event::Open]
+    );
     assert_eq!(
         model.access(STREAM, PAGE, false),
         None,
@@ -481,10 +833,7 @@ fn a_map_whose_clean_fails_is_refused_whole_and_stops_the_gpu() {
         unit.map(domain, PAGE, PAGES[0], PAGE, Access::READ_WRITE),
         Err(IommuError::Hardware)
     );
-    let table = unit
-        .domains
-        .with(domain.0, |context| Ok(context.table.phys()))
-        .unwrap();
+    let table = table_of(&unit, domain);
     assert_eq!(
         model.seen(table + (PAGE / PAGE) * 4),
         Some(0),
@@ -493,6 +842,109 @@ fn a_map_whose_clean_fails_is_refused_whole_and_stops_the_gpu() {
     assert_eq!(model.state().phase, Phase::Released, "stopped, not held");
     assert_eq!(holds(&model), held);
     assert_eq!(unit.sync(domain), Ok(()));
+}
+
+/// What the kernel does about a storm is silence the stream from the drain's
+/// sink, so the sink runs with the unit's lock released: a spin lock is not
+/// reentrant, and the silence would otherwise spin on it for ever.
+#[test]
+fn a_fault_sink_may_silence_the_gpu_from_inside_the_drain() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    unit.reset_master().unwrap();
+    let domain = unit.create_domain(DOMAIN).unwrap();
+    unit.map(domain, PAGE, PAGES[0], PAGE, Access::READ_WRITE)
+        .unwrap();
+    unit.attach(STREAM, domain).unwrap();
+    assert_eq!(model.access(STREAM, 2 * PAGE, false), None);
+    let mut silenced = None;
+    unit.drain_faults(&mut |_| {
+        assert!(
+            !unit.life.is_locked(),
+            "a fault was handed over under the unit's lock"
+        );
+        if silenced.is_none() {
+            silenced = Some(unit.silence(STREAM));
+        }
+    });
+    assert_eq!(silenced, Some(Ok(())));
+    assert_eq!(
+        model.access(STREAM, PAGE, false),
+        None,
+        "silenced, it reaches nothing"
+    );
+}
+
+/// A stream the kernel silenced is not its owner's to move: no domain is made
+/// current, and none of its faults recorded, until the GPU is held at a reset
+/// or its owner's end, and a fault it raised meanwhile is never recorded. A
+/// GPU held already reaches nothing, so silencing one latches nothing.
+#[test]
+fn a_silenced_gpu_stays_silenced_until_it_is_held() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    unit.reset_master().unwrap();
+    let (one, two) = (
+        unit.create_domain(DOMAIN).unwrap(),
+        unit.create_domain(DOMAIN).unwrap(),
+    );
+    unit.map(one, PAGE, PAGES[0], PAGE, Access::READ_WRITE)
+        .unwrap();
+    unit.attach(STREAM, one).unwrap();
+    unit.silence(STREAM).unwrap();
+    assert_eq!(model.access(STREAM, PAGE, true), None);
+    assert_eq!(unit.attach(STREAM, one), Err(IommuError::Hardware));
+    assert_eq!(unit.switch(STREAM, two), Err(IommuError::Hardware));
+    assert!(faults(&unit).is_empty(), "nothing recorded while silenced");
+    assert_eq!(model.access(STREAM, PAGE, false), None);
+    unit.reset_master().unwrap();
+    assert!(
+        faults(&unit).is_empty(),
+        "what it raised while silenced is dropped, not recorded later"
+    );
+    assert_eq!(model.access(STREAM, PAGE, false), None);
+    assert_eq!(faults(&unit).len(), 1, "a reset GPU's faults are recorded");
+    unit.attach(STREAM, one).unwrap();
+    assert_eq!(model.access(STREAM, PAGE, false), Some(PAGES[0]));
+
+    unit.silence(STREAM).unwrap();
+    unit.hold_master();
+    assert_eq!(
+        unit.attach(STREAM, one),
+        Ok(()),
+        "its owner's end lifts it for the next owner"
+    );
+    unit.block(STREAM).unwrap();
+    unit.silence(STREAM).unwrap();
+    assert_eq!(
+        unit.attach(STREAM, two),
+        Ok(()),
+        "silencing a held GPU latches nothing"
+    );
+}
+
+/// A fault is read into a queue of its own at each boundary; one that finds
+/// it full is counted lost, never dropped unseen.
+#[test]
+fn a_fault_the_queue_has_no_room_for_is_counted_lost() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    unit.reset_master().unwrap();
+    let domain = unit.create_domain(DOMAIN).unwrap();
+    unit.attach(STREAM, domain).unwrap();
+    for _ in 0..PENDING + 3 {
+        assert_eq!(model.access(STREAM, PAGE, false), None);
+        unit.sync(domain).unwrap();
+    }
+    assert_eq!(faults(&unit).len(), PENDING, "the oldest are kept");
+    assert_eq!(unit.take_lost_faults(), 3);
+    assert_eq!(unit.take_lost_faults(), 0, "taken once");
 }
 
 #[test]
@@ -513,6 +965,23 @@ fn the_current_domain_is_not_destroyed() {
     );
 }
 
+/// The model fails a walk of a table its frames no longer hold, so a unit
+/// that frees what the MMU still names fails its tests.
+#[test]
+#[should_panic(expected = "the walker read outside the table the MMU names")]
+fn the_model_fails_a_walk_of_a_freed_table() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    unit.reset_master().unwrap();
+    let domain = unit.create_domain(DOMAIN).unwrap();
+    unit.attach(STREAM, domain).unwrap();
+    let context = unit.domains.remove(domain.0).expect("the domain");
+    unit.memory.free_block32(context.table);
+    let _ = model.access(STREAM, PAGE, false);
+}
+
 #[test]
 fn tables_past_the_unit_s_reach_are_refused() {
     let frames = HostFrames::new(1 << OUTPUT_BITS);
@@ -525,6 +994,28 @@ fn tables_past_the_unit_s_reach_are_refused() {
     assert_eq!(frames.live_blocks(), 0, "what was taken went back");
 }
 
+/// A domain whose page cannot be had is refused whole, its table given back.
+#[test]
+fn a_domain_whose_page_cannot_be_had_is_refused_whole() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    let (order, _) = shape(DOMAIN).unwrap();
+    frames.limit(1 << order);
+    assert_eq!(unit.create_domain(DOMAIN), Err(IommuError::Exhausted));
+    assert_eq!(
+        frames.live_blocks(),
+        2,
+        "only the blocked table and its page remain"
+    );
+    frames.limit(usize::MAX);
+    let domain = unit
+        .create_domain(DOMAIN)
+        .expect("made once the frames allow");
+    unit.destroy_domain(domain).unwrap();
+}
+
 #[test]
 fn a_domain_s_table_holds_its_reach_and_a_mib_more() {
     assert_eq!(shape(2 * PAGE), Ok((0, 3)));
@@ -533,23 +1024,39 @@ fn a_domain_s_table_holds_its_reach_and_a_mib_more() {
     assert_eq!(shape(256 * MIB), Ok((7, 511)));
     assert_eq!(shape(u64::MAX), Ok((10, MAX_CAP_MIB)));
     assert_eq!(shape(PAGE), Err(IommuError::OutOfRange));
+}
+
+/// What a domain charges is what it holds, for the aperture its making asks
+/// of the unit: a reach is rounded down to a page before the unit sees it.
+#[test]
+fn what_a_domain_charges_is_what_it_holds() {
     let frames = HostFrames::new(FRAMES_AT);
     let model = Model::new(&frames);
     let clock = Ticks(AtomicU64::new(0));
     let unit = unit(&model, &clock);
-    let domain = unit.create_domain(256 * MIB).unwrap();
-    let held = unit
-        .domains
-        .with(domain.0, |context| {
-            Ok((PAGE << context.table.order()) + (PAGE << context.fault.order()))
-        })
-        .unwrap();
-    assert_eq!(
-        unit.domain_bytes(256 * MIB),
-        Ok(held),
-        "what a domain holds is what it charges"
-    );
-    unit.destroy_domain(domain).unwrap();
+    for reach in [
+        2 * PAGE,
+        3 * MIB,
+        3 * MIB + 1,
+        3 * MIB + PAGE,
+        7 * MIB,
+        256 * MIB + 1,
+        u64::MAX,
+    ] {
+        let domain = Domain::new(&unit, &[], &[], reach).expect("a domain");
+        let held = unit
+            .domains
+            .with(domain.id().0, |context| {
+                Ok((PAGE << context.table.order()) + (PAGE << context.fault.order()))
+            })
+            .unwrap();
+        assert_eq!(
+            unit.domain_bytes(Domain::unit_aperture(&unit, reach)),
+            Ok(held),
+            "{reach:#x}"
+        );
+        domain.destroy().unwrap();
+    }
 }
 
 #[test]
@@ -578,7 +1085,7 @@ fn the_model_s_walker_sees_only_what_was_written_back() {
     }
     let address = |entry: usize| block.phys() + 4 * u64::try_from(entry).unwrap();
     assert_eq!(model.seen(address(last_of_first_page)), None, "nothing yet");
-    model.write_back(address(last_of_first_page), 8);
+    model.write_back(address(last_of_first_page), 8).unwrap();
     assert_eq!(model.seen(address(last_of_first_page)), Some(7));
     assert_eq!(
         model.seen(address(last_of_first_page + 1)),

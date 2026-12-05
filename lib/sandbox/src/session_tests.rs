@@ -696,18 +696,25 @@ fn an_oversize_request_declaration_fails_the_worker_loop_before_allocation() {
     );
 }
 
-/// A reaper that records what it was handed.
+/// A reaper that records what it was handed, or refuses everything.
 #[derive(Default)]
-struct Handed(core::cell::RefCell<Vec<i64>>);
+struct Handed {
+    taken: core::cell::RefCell<Vec<i64>>,
+    refuses: bool,
+}
 
 impl crate::session::Reaper for Handed {
-    fn reap(&self, pid: i64) {
-        self.0.borrow_mut().push(pid);
+    fn reap(&self, pid: i64) -> Result<(), Errno> {
+        if self.refuses {
+            return Err(Errno::OutOfMemory);
+        }
+        self.taken.borrow_mut().push(pid);
+        Ok(())
     }
 }
 
 /// A worker that has gone is answered at once; one still running is handed to
-/// the reaper where there is one, and waited for only where there is none.
+/// the reaper where it takes it, and waited for otherwise.
 #[test]
 fn a_worker_let_go_is_reaped_where_it_stands() {
     use tairix_abi::Reap;
@@ -718,9 +725,9 @@ fn a_worker_let_go_is_reaped_where_it_stands() {
         Some(3)
     );
     assert_eq!(crate::let_go(7, Reap::Gone, Some(&reaper), never), None);
-    assert!(reaper.0.borrow().is_empty(), "nothing left to reap");
+    assert!(reaper.taken.borrow().is_empty(), "nothing left to reap");
     assert_eq!(crate::let_go(7, Reap::Running, Some(&reaper), never), None);
-    assert_eq!(*reaper.0.borrow(), [7], "handed off, not waited for");
+    assert_eq!(*reaper.taken.borrow(), [7], "handed off, not waited for");
     let waited = core::cell::Cell::new(None);
     let wait = |pid| {
         waited.set(Some(pid));
@@ -728,4 +735,17 @@ fn a_worker_let_go_is_reaped_where_it_stands() {
     };
     assert_eq!(crate::let_go(9, Reap::Running, None, wait), Some(137));
     assert_eq!(waited.get(), Some(9), "with no reaper it is waited for");
+    let refusing = Handed {
+        refuses: true,
+        ..Handed::default()
+    };
+    assert_eq!(
+        crate::let_go(11, Reap::Running, Some(&refusing), wait),
+        Some(137)
+    );
+    assert_eq!(
+        waited.get(),
+        Some(11),
+        "one the reaper cannot take is waited for"
+    );
 }

@@ -132,6 +132,7 @@ pub mod memory;
 pub mod moviedecode;
 pub mod paged;
 pub mod proto;
+pub mod reap;
 mod report;
 #[cfg(all(freestanding, feature = "program"))]
 pub mod rt;

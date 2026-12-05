@@ -1242,6 +1242,11 @@ fn a_host_name_answers_to_its_risc_os_leaf_exactly_before_ignoring_case() {
         "two alike ignoring case"
     );
     assert_eq!(
+        found(&["!Boot,feb", "!BOOT", "!boot"], b"!Boot"),
+        Ok(Some(0)),
+        "an exact one wins however many are alike but for case"
+    );
+    assert_eq!(
         found(&["!Run", "!Run,feb"], b"!Run"),
         Err(acorn::Ambiguous),
         "two alike exactly"

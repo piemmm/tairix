@@ -974,14 +974,42 @@ C 02  Network controller
         );
     }
 
+    /// The row `describe_resource` writes for `resource`.
+    fn described(resource: &HwResource) -> String {
+        let mut line = String::new();
+        describe_resource(resource, &mut line);
+        line
+    }
+
     #[test]
     fn verbose_names_a_memory_region_by_its_id_and_span() {
-        let mut line = String::new();
-        describe_resource(
-            &HwResource::memory_region(0x1_0000_0000, 0x400_0000, 1),
-            &mut line,
+        assert_eq!(
+            described(&HwResource::memory_region(0x1_0000_0000, 0x400_0000, 1)),
+            "Memory region 1 at 0x100000000 [size=0x4000000]"
         );
-        assert_eq!(line, "Memory region 1 at 0x100000000 [size=0x4000000]");
+    }
+
+    #[test]
+    fn verbose_names_a_reset_and_a_power_domain_by_the_node_providing_them() {
+        assert_eq!(described(&HwResource::reset(7, 0)), "Reset 0 of node 7");
+        assert_eq!(
+            described(&HwResource::power_domain(7, 1)),
+            "Power domain 1 of node 7"
+        );
+        let mut wire = HwResource::reset(7, 0).to_le_bytes();
+        wire[16] = 2;
+        let malformed = HwResource::from_bytes(&wire).expect("the kind is known");
+        assert_eq!(described(&malformed), "Reset (malformed)");
+    }
+
+    #[test]
+    fn verbose_names_a_dma_context_by_its_id() {
+        let context = HwResource::dma_context_grant(3, 0x41, 0x2000);
+        assert_eq!(described(&context), "DMA context 3");
+        let mut wire = context.to_le_bytes();
+        wire[4] = 1;
+        let malformed = HwResource::from_bytes(&wire).expect("the kind is known");
+        assert_eq!(described(&malformed), "DMA context (malformed)");
     }
 
     #[test]

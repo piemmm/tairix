@@ -436,6 +436,8 @@ tairix-arch-x86_64 = { path = "../arch/x86_64", version = "=0.0.0", features = [
 # The x86_64 interrupt-remapping plan is proven against the facility over the
 # reference model unit, which the API crate exposes only to host tests.
 tairix-kernel-iommu-api = { path = "../iommu/api", version = "=0.0.0", features = ["host-tests"] }
+# The V3D family's own compatible, which the discovery tests' devices state.
+tairix-kernel-iommu-v3d = { path = "../iommu/v3d", version = "=0.0.0" }
 # The transform-cache host tests capture the reclaim audit records
 # (`plans/SMARTRAM.md` SMART9) through `kernel/core`'s `TestSink`,
 # exposed by its host-only `test-arch` feature. Feature unification

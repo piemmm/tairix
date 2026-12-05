@@ -412,9 +412,15 @@ Stability tier: **experimental**.
   also the `TimedChannel` a `WorkerLink` reads, a wait of nothing being the
   shortest wait the kernel measures. Ending a session kills its
   worker and reaps it at once if it has gone; one still running is handed to
-  the channel's `Reaper` where the owner gave it one (`reaped_by`), so a loop
-  that answers a person never waits for a worker's teardown, and is waited
-  for otherwise (`let_go`). An owner after the worker's own exit code ends
+  the channel's `Reaper` where the owner gave it one (`reaped_by`) and it
+  takes it, so a loop that answers a person never waits for a worker's
+  teardown, and is waited for otherwise (`let_go`). `WaitSetReaper` is the
+  reaper of an owner that waits on a wait-set: a worker it takes is a child
+  member of the set until the kernel reports it exited, and is reaped on the
+  owner's next turn (`collect`). One it cannot watch, for want of room or a
+  refused member, it refuses rather than drops: a sandbox worker is reported
+  only to a wait naming its pid, so a dropped one would never be reaped. Its
+  bookkeeping, `reap::Reaping` over a `Children` seam, is host-tested. An owner after the worker's own exit code ends
   the session once the worker's stream has ended (`peer_finished`): the
   kernel releases a process's descriptors only once its death is recorded,
   so the kill then changes nothing. A channel taken up from pipe ends another

@@ -1261,23 +1261,37 @@ record.
   session by the folder's location handle (`RiscOsApplicationSeen`), whose
   path the session learns from the kernel, never from the surface; the
   desktop pinboard sees its own listing's. An application elsewhere than the
-  user's own storage is registered only when it is launched.
+  user's own storage is registered only when it is launched from the file
+  surface or the desktop: a folder any other caller hands over
+  (`HandOverTarget::Application`) runs as handed and registers nothing, so it
+  is never seen and never becomes a document's claimant, and the refusal to
+  register it is audited.
 - **Its `!Boot`, as data.** Each entry's `!Boot` — the file RISC OS's HostFS
-  answers to the name, exactly or else ignoring case and a filetype suffix —
-  is read on the file worker, a batch on the lane of each volume, and parsed
+  answers to the name, exactly or else ignoring case and a filetype suffix,
+  among at most `acorn::LISTING_MOST` of its folder's entries
+  (`acorn::host_name_in`, the lookup the file surface and TAIRiX Bridge make)
+  — is read on the file worker, a batch on the lane of each volume, and parsed
   through `lib/obey`'s read-only mode in a parser sandbox made for each batch
   and let go with it, never run. An application is forgotten when its folder
   has gone from a folder that is there; one whose volume is not attached is
-  kept, claiming nothing, and read again when the mount table moves.
+  kept, claiming nothing, and read again when the mount table moves, as is
+  one whose read was under way as it moved and finds the folder away.
 - **Answers.** The file surface alone may ask which applications claim a
   filetype (`QueryRiscOsApplications`), answered by token to its own process;
   it and the handler alone may change the choices kept
   (`RememberRiscOsChoices`), a change naming only the choices it makes, the
-  rest kept as the registry holds them. Until the installed programs are known
-  neither can be told, so a query, a sighting, a choice and a RISC OS launch
-  are answered `Busy`, to be made again. Every refusal of a caller is logged
-  with the application the kernel attests and what it asked
-  (`RISCOS_REQUEST_REFUSED`, event 20048).
+  rest kept as the registry holds them, and a change made before the record
+  is read is made again to what it holds once it is. Until the installed
+  programs are known neither can be told, so a query, a sighting, a choice and
+  a RISC OS launch are answered `Busy`, to be made again; a launch is answered
+  so too until the record is read, so it runs with what the user chose rather
+  than the defaults. A request refused for who asked — a caller that is not
+  the file surface or the handler, a registered document or a registration
+  from any other caller — and a folder handed as an application it is not, or
+  to a bundle running none, are logged with the application the kernel
+  attests and what it asked (`RISCOS_REQUEST_REFUSED`, event 20048); one the
+  registry cannot answer — a sighting of a folder that is no application's,
+  an unknown key, no room — is refused unlogged.
 - **The handler.** The bundle that runs RISC OS applications is one whose
   manifest claims them and which is installed in a system store
   (`AppAssociation::runs_riscos_applications`): it is handed the folders a
@@ -1295,15 +1309,18 @@ record.
   `LAUNCHES_HELD_MAX`, those whose folders are still being opened among them:
   the file worker opens what each boots, a part on the lane of each volume,
   the handler is started once they are open where none runs, and the launch
-  is held until the handler can take it, then queued as one group of open
-  targets.
+  is held until the handler can take it — it has pulled the last group and
+  said it took it (`OpenTargetsTaken`) — then queued as one group of open
+  targets, room for it made before anything is delegated. A launch not run is
+  stated as the desktop's own refusal, wherever it was asked for.
 - **From the desktop.** A RISC OS application the user runs from the desktop
   is first opened off the loop where it holds `!Run`
   (`document::open_application`): one holding none, or one nothing installed
   runs, is shown as the folder it is and registers nothing. One that holds
   `!Run` is registered by where the kernel tells it is and launched as a
   hand-over is. One that is not run — one run before the installed programs
-  are known among them — is stated as the desktop's own refusal, naming the
+  are known, or before what the user chose for RISC OS applications is read,
+  among them — is stated as the desktop's own refusal, naming the
   application.
 
 ## Showing where a document lives
@@ -2486,7 +2503,8 @@ region of its own, so none of a saver's code runs in the session:
   saver and the screen goes black, with why on standard error and in the
   record of its end (`SAVER_ENDED`). An ended saver still running is killed
   and reaped when the kernel reports its exit, a child member of the serve
-  loop's wait set, never waited for on the loop. Its pipes are watched in the
+  loop's wait set (`WaitSetReaper`), waited for on the loop only where the set
+  cannot watch it. Its pipes are watched in the
   directions it wants (`SessionMembers`), on the same wait set.
 - **Presenting** lays the rectangles a frame names from the region, held
   first to band form within `SAVER_DAMAGE_RECTS` however the saver scattered

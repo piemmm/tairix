@@ -20,7 +20,8 @@
 //! constructs an [`RtSessionChannel`] (or has an [`RtSessionLauncher`] do so
 //! for a supervised session), keeps its wait-set in step with the two
 //! descriptors through [`SessionMembers`], and drives the session from those
-//! wakes; the worker detects [`session_worker_role`] and hands control to
+//! wakes, a worker still running at its end left to a [`WaitSetReaper`]; the
+//! worker detects [`session_worker_role`] and hands control to
 //! [`serve_session_stdio`].
 
 use alloc::sync::Arc;
@@ -37,6 +38,7 @@ use crate::link::TimedChannel;
 use crate::members::{MemberSet, Members};
 use crate::memory::WorkerMemory;
 use crate::proto::Channel;
+use crate::reap::{Children, Reaping};
 use crate::session::{
     let_go, serve_session, Reaper, SessionDescriptors, SessionService, SessionTransport, Share,
     ShareWrite,
@@ -725,5 +727,56 @@ impl SessionMembers {
     #[must_use]
     pub const fn new(set: u64, read_token: u64, write_token: u64) -> Self {
         Members::over(KernelWaitSet(set), read_token, write_token)
+    }
+}
+
+impl Children for KernelWaitSet {
+    fn watch(&mut self, pid: i64, token: u64) -> Result<(), Errno> {
+        let child = u64::try_from(pid).map_err(|_| Errno::OutOfRange)?;
+        match tairix_rt::waitset_ctl(self.0, WaitSetOp::Add, WaitSourceKind::Child, child, token) {
+            0 => Ok(()),
+            refused => Err(Errno::from_syscall(refused)),
+        }
+    }
+
+    fn unwatch(&mut self, pid: i64, token: u64) {
+        if let Ok(child) = u64::try_from(pid) {
+            let _ =
+                tairix_rt::waitset_ctl(self.0, WaitSetOp::Del, WaitSourceKind::Child, child, token);
+        }
+    }
+
+    fn try_reap(&mut self, pid: i64) -> tairix_abi::Reap {
+        tairix_rt::try_reap(pid)
+    }
+}
+
+/// The [`Reaper`] of an owner that waits on a wait-set: a worker still
+/// running when its session ends is a child member of the set until the
+/// kernel reports it exited, and is reaped on the owner's next turn
+/// ([`Self::collect`]). A worker given half the machine gives its memory back
+/// in its own time, never on the input that ended it.
+pub struct WaitSetReaper(tairix_rt::sync::Mutex<Reaping<KernelWaitSet>>);
+
+impl WaitSetReaper {
+    /// One over wait-set `set`, its exited workers reported as `token`.
+    #[must_use]
+    pub const fn new(set: u64, token: u64) -> Self {
+        Self(tairix_rt::sync::Mutex::new(Reaping::new(
+            KernelWaitSet(set),
+            token,
+        )))
+    }
+
+    /// Reap every worker it took that has exited: the owner's answer to its
+    /// token.
+    pub fn collect(&self) {
+        self.0.lock().collect();
+    }
+}
+
+impl Reaper for WaitSetReaper {
+    fn reap(&self, pid: i64) -> Result<(), Errno> {
+        self.0.lock().take(pid)
     }
 }

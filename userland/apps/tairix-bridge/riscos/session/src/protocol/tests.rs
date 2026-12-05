@@ -41,6 +41,7 @@ fn begin() -> Begin<'static> {
         font: DesktopFont::SHIPPED,
         pressure: PressureBand::Mild,
         platform: Platform::Shared,
+        cache_key: HashSeed::from_words(0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210),
     }
 }
 
@@ -473,14 +474,15 @@ fn a_start_outside_its_bounds_is_refused() {
         assert_eq!(Command::decode(&bytes), Err(WireError::Malformed));
     }
     let mut platform = begin_bytes(begin());
-    *platform.last_mut().expect("its platform") = 3;
+    let at = platform.len() - 1 - HashSeed::LEN;
+    platform[at] = 3;
     assert_eq!(Command::decode(&platform), Err(WireError::Malformed));
     let mut band = begin_bytes(begin());
-    let at = band.len() - 2;
+    let at = band.len() - 2 - HashSeed::LEN;
     band[at] = 5;
     assert_eq!(Command::decode(&band), Err(WireError::Malformed));
     let mut family = begin_bytes(begin());
-    let at = family.len() - 2 - 2 - FONT_FAMILY_KEY_LEN;
+    let at = family.len() - 2 - 2 - FONT_FAMILY_KEY_LEN - HashSeed::LEN;
     family[at] = b'!';
     assert_eq!(Command::decode(&family), Err(WireError::Malformed));
 }
@@ -556,6 +558,26 @@ fn a_start_carries_its_platform_and_a_machine_s_its_ram() {
         Command::decode(&begin_bytes(wide)),
         Ok(Command::Begin(wide))
     );
+}
+
+/// The front end's draw keys the session's caches, so a start carries its
+/// key's two words last, and one cut short anywhere in them is refused.
+#[test]
+fn a_start_carries_its_cache_key_and_one_cut_short_in_it_is_refused() {
+    let start = begin();
+    let bytes = begin_bytes(start);
+    let (k0, k1) = start.cache_key.words();
+    let mut words = k0.to_le_bytes().to_vec();
+    words.extend_from_slice(&k1.to_le_bytes());
+    assert!(bytes.ends_with(&words), "its two words, in order, last");
+    assert_eq!(Command::decode(&bytes), Ok(Command::Begin(start)));
+    for cut in bytes.len() - HashSeed::LEN..bytes.len() {
+        assert_eq!(
+            Command::decode(&bytes[..cut]),
+            Err(WireError::Truncated),
+            "cut at {cut}"
+        );
+    }
 }
 
 #[test]

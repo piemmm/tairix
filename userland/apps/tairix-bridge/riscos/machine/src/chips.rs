@@ -1,8 +1,9 @@
 //! The Archimedes's chips as the built tiers model them, answering in the
 //! guest MMU's device range, and their absence from a session not in machine
-//! mode, which stops a program reaching for them where the session's layout
-//! lays nothing out. An access no tier models stops the processor at its
-//! instruction, the refusal kept for the session to say why.
+//! mode, which stops a privileged access to their addresses where the tables
+//! map nothing, a stack's guard page aside. An access no built tier models
+//! stops the processor at its instruction, the refusal kept for the session
+//! to say why.
 
 use core::ops::Range;
 
@@ -201,7 +202,7 @@ impl Absent {
         if !privileged || refused != Abort::Translation || !chips {
             return refused;
         }
-        let Some(refusal) = Refusal::at(address, write, value, Why::NotMachineMode) else {
+        let Some(refusal) = Refusal::outside_machine_mode(address, write, value) else {
             return refused;
         };
         self.refused = Some(refusal);
@@ -332,7 +333,9 @@ fn waiting(os: &mut Os<'_>) -> bool {
 }
 
 /// The drivers' counts taken before guest code runs, the drivers' state
-/// latched first where nothing yet is, so the first frame begins from it.
+/// latched first where nothing yet is, so the first frame begins from it; a
+/// colour, `Vstart` or `Vend` they have set since, which the program has not
+/// written this frame, changes from what they set.
 fn sync(os: &mut Os<'_>) {
     if os
         .chips::<Archimedes>()
@@ -343,19 +346,27 @@ fn sync(os: &mut Os<'_>) {
     let Some(counts) = hardware::counts(os) else {
         return;
     };
-    let moved = os
-        .chips::<Archimedes>()
-        .is_some_and(|chips| chips.drivers.colours != counts.colours);
-    let shown = if moved {
+    let (coloured, laid_out) = os.chips::<Archimedes>().map_or((false, false), |chips| {
+        (
+            chips.drivers.colours != counts.colours,
+            chips.drivers.laid_out != counts.laid_out,
+        )
+    });
+    let shown = if coloured {
         hardware::colour_words(os)
     } else {
         None
     };
+    let placed = if laid_out { hardware::placed(os) } else { None };
     if let Some(chips) = os.chips::<Archimedes>() {
         if let Some(shown) = shown {
             chips
                 .vidc
                 .follow(&shown, (&chips.drivers.colours, &counts.colours));
+        }
+        if let Some(placed) = placed {
+            let video = chips.memc.next(&counts, placed);
+            chips.memc.follow(video);
         }
         chips.drivers = counts;
     }

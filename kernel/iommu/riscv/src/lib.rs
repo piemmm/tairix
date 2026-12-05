@@ -31,10 +31,10 @@ use tairix_collections::HashMap;
 use tairix_hash::BuildFastHash;
 use tairix_kernel_iommu_api::{
     drain_in_batches, reach_bits, wait_for, Access, Binding, Bindings, Block, Clock, Command,
-    CommandQueue, DomainId, DomainMap, Fault, FaultBatch, FaultReason, FaultRoute, Ids,
-    Invalidator, IoPageTable, IommuError, IommuUnit, MessageFiles, Notice, PageSpan, PteFormat,
-    QueueRegisters, Reach, Signalling, Stage, Table, TableCoherence, TableMemory, Tables,
-    UnitProfile, FAULT_QUEUE_RECORDS, IO_PAGE_SHIFT, IO_PAGE_SIZE, MESSAGE_FILE_BYTES,
+    CommandQueue, Direction, DomainId, DomainMap, Fault, FaultBatch, FaultReason, FaultRoute, Ids,
+    Invalidator, IoPageTable, IommuError, IommuUnit, LostFaults, MessageFiles, Notice, PageSpan,
+    PteFormat, QueueRegisters, Reach, Signalling, Stage, Table, TableCoherence, TableMemory,
+    Tables, UnitProfile, FAULT_QUEUE_RECORDS, IO_PAGE_SHIFT, IO_PAGE_SIZE, MESSAGE_FILE_BYTES,
     PAGE_INVALIDATIONS, TABLE_BYTES,
 };
 use tairix_sync::{SpinLock, SpinLockGuard};
@@ -104,6 +104,7 @@ pub struct RiscvUnit<'f, R: Registers> {
     lifecycle: SpinLock<Lifecycle<'f>>,
     domains: DomainMap<IoPageTable<'f, RiscvTables>>,
     faults: SpinLock<FaultQueue>,
+    lost: LostFaults,
 }
 
 /// The register window, held for one access or one handshake.
@@ -261,6 +262,7 @@ impl<'f, R: Registers> RiscvUnit<'f, R> {
             }),
             domains: DomainMap::new(),
             faults: SpinLock::new(FaultQueue { faults, head: 0 }),
+            lost: LostFaults::new(),
         };
         // From here the unit may hold the queues' addresses, so a failure
         // keeps them.
@@ -496,14 +498,13 @@ impl<'f, R: Registers> RiscvUnit<'f, R> {
             for (word, value) in context.iter().enumerate().take(words).skip(1) {
                 self.memory.write(table, first + word, *value)?;
             }
-            self.memory.publish(table, first, words);
+            self.memory.publish(table, first, words)?;
             tairix_dma_barrier::dma_wmb();
             self.run([format::forget_context(Some(device))])?;
         }
         let (table, first, words) = life.directory.slot(&self.memory, device)?;
         self.memory.write(table, first, context[0])?;
-        self.memory.publish(table, first, words);
-        Ok(())
+        self.memory.publish(table, first, words)
     }
 
     /// Move pending records into `batch`, oldest first, and answer whether
@@ -520,6 +521,7 @@ impl<'f, R: Registers> RiscvUnit<'f, R> {
             if let Ok(control) = regs.read32(regs::FQCSR) {
                 let lost = control & (regs::FQCSR_FQOF | regs::QUEUE_MF);
                 if lost != 0 {
+                    self.lost.count(1);
                     let _ = regs.write32(
                         regs::FQCSR,
                         (control & (regs::QUEUE_EN | regs::QUEUE_IE)) | lost,
@@ -590,7 +592,7 @@ impl<'f, R: Registers> RiscvUnit<'f, R> {
         Fault {
             stream: record.device,
             iova: if addressed { record.iova } else { 0 },
-            write: addressed && record.write,
+            direction: addressed.then_some(Direction::from_write(record.write)),
             reason,
         }
     }
@@ -700,8 +702,11 @@ impl Directory {
                     memory.free(child);
                     return Err(err);
                 }
-                memory.publish(above, index, 1);
+                let published = memory.publish(above, index, 1);
+                // Kept once linked, so an entry the walker may find never
+                // names a freed table. Room was reserved above.
                 let _ = self.tables.try_insert(key, child);
+                published?;
             }
             parent = Some(key);
         }
@@ -907,6 +912,10 @@ impl<R: Registers> IommuUnit for RiscvUnit<'_, R> {
     }
 
     /// At most one queue's worth of records per call.
+    fn take_lost_faults(&self) -> u64 {
+        self.lost.take()
+    }
+
     fn drain_faults(&self, sink: &mut dyn FnMut(Fault)) -> bool {
         drain_in_batches(
             FAULT_QUEUE_RECORDS as usize,
@@ -949,13 +958,16 @@ impl<R: Registers> MessageFiles for RiscvUnit<'_, R> {
             .map_err(|_| IommuError::Exhausted)?;
         let table = self.memory.alloc()?;
         let entry = format::mrif_entry(file, notice.address, notice.data);
-        for (index, word) in entry.into_iter().enumerate() {
-            if let Err(err) = self.memory.write(&table, index, word) {
-                self.memory.free(table);
-                return Err(err);
-            }
+        let written = entry
+            .into_iter()
+            .enumerate()
+            .try_for_each(|(index, word)| self.memory.write(&table, index, word))
+            .and_then(|()| self.memory.publish(&table, 0, entry.len()));
+        // Nothing names the table yet, so it goes straight back.
+        if let Err(err) = written {
+            self.memory.free(table);
+            return Err(err);
         }
-        self.memory.publish(&table, 0, entry.len());
         // A stream translating now takes its confinement at once. It is
         // recorded once its context names the table, so a refusal before
         // leaves nothing in a retry's way and the table is let go.

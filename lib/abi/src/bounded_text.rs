@@ -147,8 +147,8 @@ impl<const MAX: usize> BoundedText<0, MAX> {
 
 impl<const MAX: usize> BoundedText<1, MAX> {
     /// What a fixed-width frame's record slots hold before a decode fills
-    /// them, where no field may be empty: never handed out, as a decode
-    /// answers only the slots it filled.
+    /// them, where no field may be empty: a decode answers only the slots it
+    /// filled, so no record it answers carries this.
     pub(crate) const SLOT: Self = {
         let mut bytes = [0; MAX];
         bytes[0] = b'?';

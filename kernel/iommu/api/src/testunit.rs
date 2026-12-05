@@ -1,7 +1,9 @@
-//! Units the engine's own tests drive its queue through.
+//! Units the engine's own tests drive its queue through, and the frame
+//! sources they draw on.
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use tairix_arch_api::{PageTableFrames, TableFrame, PAGE_TABLE_ENTRIES};
 use tairix_sync::SpinLock;
 
 use crate::hostmem::HostFrames;
@@ -48,6 +50,45 @@ impl Clock for Leaping {
     fn now_ns(&self) -> u64 {
         self.0
             .fetch_add(crate::queue::COMMAND_BUDGET_NS / 64, Ordering::Relaxed)
+    }
+}
+
+/// Hands out `frames`' tables and blocks but never a block's CPU view, as a
+/// source whose direct map lost them would, counting the blocks given back.
+pub(crate) struct Unreachable<'f> {
+    frames: &'f HostFrames,
+    pub(crate) freed: AtomicU32,
+}
+
+impl<'f> Unreachable<'f> {
+    pub(crate) const fn new(frames: &'f HostFrames) -> Self {
+        Self {
+            frames,
+            freed: AtomicU32::new(0),
+        }
+    }
+}
+
+impl PageTableFrames for Unreachable<'_> {
+    fn alloc_table(&self) -> Option<TableFrame> {
+        self.frames.alloc_table()
+    }
+
+    fn table_at(&self, phys: u64) -> Option<*mut [u64; PAGE_TABLE_ENTRIES]> {
+        self.frames.table_at(phys)
+    }
+
+    fn free_table(&self, phys: u64) {
+        self.frames.free_table(phys);
+    }
+
+    fn alloc_block(&self, order: u32) -> Option<u64> {
+        self.frames.alloc_block(order)
+    }
+
+    fn free_block(&self, phys: u64, order: u32) {
+        self.freed.fetch_add(1, Ordering::Relaxed);
+        self.frames.free_block(phys, order);
     }
 }
 

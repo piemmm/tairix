@@ -580,6 +580,8 @@ pub(crate) struct RecordingHost {
     alerts_withdrawn: Vec<u64>,
     refuse_alert: Option<Errno>,
     hand_overs: Vec<(ProcId, String, HandOverTarget)>,
+    /// The application the engine attested each hand-over's caller runs.
+    hand_over_apps: Vec<Option<AppIdentity>>,
     /// Whether each hand-over found an activation its caller could spend.
     spent: Vec<bool>,
     /// What the host answers a hand-over with: `NotRunning` unless a test
@@ -721,6 +723,7 @@ impl Default for RecordingHost {
             alerts_withdrawn: Vec::new(),
             refuse_alert: None,
             hand_overs: Vec::new(),
+            hand_over_apps: Vec::new(),
             spent: Vec::new(),
             hand_over: Ok(HandOverOutcome::NotRunning),
             reveals: Vec::new(),
@@ -1115,10 +1118,11 @@ impl WindowHost for RecordingHost {
     fn hand_over_requested(
         &mut self,
         desk: &mut dyn HandOverDesk,
-        (caller, _): (ProcId, Option<&AppIdentity>),
+        (caller, app): (ProcId, Option<&AppIdentity>),
         run_path: &str,
         target: &HandOverTarget,
     ) -> Result<HandOverOutcome, Errno> {
+        self.hand_over_apps.push(app.copied());
         self.spent.push(desk.spend_activation(caller, self.focused));
         self.hand_overs
             .push((caller, String::from(run_path), *target));
@@ -5324,7 +5328,7 @@ fn a_resize_refused_for_room_is_deferred_and_delivered_again() {
         Err(Errno::WouldBlock),
         "refused for room"
     );
-    assert!(!client.resize_in_flight(window), "nothing was sent");
+    assert!(!client.region_in_flight(window), "nothing was sent");
     assert_eq!(
         events.try_wait(&mut client),
         Ok(None),
@@ -5426,7 +5430,7 @@ fn a_resize_asked_while_another_is_unanswered_is_delivered_again() {
     client.resize(window, 20, 2, &BIG, None).expect("posted");
     let mut later = WindowEvents::new(QueueSource::new([resized(12).to_le_bytes()]));
     assert_eq!(later.try_wait(&mut client), Ok(Some(resized(12))));
-    assert!(client.resize_in_flight(window), "the first is unanswered");
+    assert!(client.region_in_flight(window), "the first is unanswered");
     assert_eq!(
         client.resize(window, 20, 2, &BIG, None),
         Err(Errno::WouldBlock),
@@ -5439,7 +5443,200 @@ fn a_resize_asked_while_another_is_unanswered_is_delivered_again() {
         Ok(Some(resized(12))),
         "the newest size is delivered again"
     );
-    assert!(!client.resize_in_flight(window));
+    assert!(!client.region_in_flight(window));
+}
+
+/// A resize asked before the session has answered the window's create makes
+/// no region, so the one the create named is kept until the session has
+/// mapped it, and the paint that waited is asked for again once it is.
+#[test]
+fn a_resize_asked_before_the_create_is_answered_waits_for_it() {
+    const BIG: DisplayMode = DisplayMode {
+        width_px: 8,
+        height_px: 3,
+        stride_bytes: 32,
+        format: DisplayFormat::Bgra8888,
+    };
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN), (20, 2 * 96)]);
+    let mut client = connected(&loopback);
+    loopback.borrow_mut().holds_posts = true;
+    let window = client
+        .create(7, EVENTS_A, 1, &SURFACE, "a", WindowSizing::default())
+        .expect("posted");
+    assert!(client.region_in_flight(window), "the create is unanswered");
+    assert_eq!(
+        client.resize(window, 20, 2, &BIG, None),
+        Err(Errno::WouldBlock),
+        "no region replaces the create's before the session has mapped it"
+    );
+    assert_eq!(client.take_owed(), None, "nothing answered yet");
+
+    loopback.borrow_mut().serve_posted();
+    client.reap_posted();
+    assert!(loopback.borrow().host.resized.is_empty());
+    assert_eq!(
+        client.take_owed(),
+        Some(Ok(WindowEvent::RedrawRequested { window_id: window })),
+        "the paint that waited is asked for again"
+    );
+    assert_eq!(client.take_owed(), None, "and only once");
+    client
+        .resize(window, 20, 2, &BIG, None)
+        .expect("the resize goes once the create is answered");
+}
+
+/// A change that waited behind a create waiting for room is owed back only
+/// once the create is answered, not once room lets it be posted.
+#[test]
+fn a_change_behind_a_create_waiting_for_room_is_owed_once_it_is_answered() {
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN), (8, FRAME_LEN), (20, 2 * 96)]);
+    let mut client = connected(&loopback);
+    let first = create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a");
+    {
+        let mut inner = loopback.borrow_mut();
+        inner.holds_posts = true;
+        inner.lane = Some(1);
+    }
+    client
+        .set_cursor(first, CursorShape::Text)
+        .expect("fills the lane");
+    let second = client
+        .create(8, EVENTS_A, 1, &SURFACE, "b", WindowSizing::default())
+        .expect("held for room");
+    assert_eq!(
+        client.resize(second, 20, 2, &SURFACE, None),
+        Err(Errno::WouldBlock)
+    );
+
+    loopback.borrow_mut().serve_posted();
+    client.reap_posted();
+    assert_eq!(
+        client.take_owed(),
+        None,
+        "room posted the create, which is still unanswered"
+    );
+    loopback.borrow_mut().serve_posted();
+    client.reap_posted();
+    assert_eq!(
+        client.take_owed(),
+        Some(Ok(WindowEvent::RedrawRequested { window_id: second }))
+    );
+    assert_eq!(client.take_owed(), None);
+}
+
+/// A create the session refuses owes nothing to a change that waited on it:
+/// the window never existed.
+#[test]
+fn a_refused_create_owes_nothing_to_a_change_that_waited() {
+    let loopback = Loopback::with_regions(&[(20, 2 * 96)]);
+    let mut client = connected(&loopback);
+    loopback.borrow_mut().holds_posts = true;
+    let window = client
+        .create(7, EVENTS_A, 1, &SURFACE, "a", WindowSizing::default())
+        .expect("posted");
+    assert_eq!(
+        client.resize(window, 20, 2, &SURFACE, None),
+        Err(Errno::WouldBlock)
+    );
+
+    loopback.borrow_mut().serve_posted();
+    assert_eq!(
+        refusal(&mut client),
+        Some(refused(window, PostedRequest::Create, Errno::NotFound)),
+        "no region was granted as 7"
+    );
+    assert_eq!(client.take_owed(), None);
+}
+
+/// A refused resize owes the window the size the session kept even when
+/// another was asked while it was unanswered — unless the session has
+/// reported a size since, which that waiting change is owed instead.
+#[test]
+fn a_refused_resize_owes_its_way_back_past_one_that_waited() {
+    const BIG: DisplayMode = DisplayMode {
+        width_px: 8,
+        height_px: 3,
+        stride_bytes: 32,
+        format: DisplayFormat::Bgra8888,
+    };
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN), (20, 2 * 96)]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a");
+    {
+        let mut inner = loopback.borrow_mut();
+        inner.holds_posts = true;
+        inner.host.refuse_resize = Some(Errno::OutOfMemory);
+    }
+    let refused_resize = refused(window, PostedRequest::Resize, Errno::OutOfMemory);
+    client.resize(window, 20, 2, &BIG, None).expect("posted");
+    assert_eq!(
+        client.resize(window, 20, 2, &BIG, None),
+        Err(Errno::WouldBlock)
+    );
+    loopback.borrow_mut().serve_posted();
+    assert_eq!(refusal(&mut client), Some(refused_resize));
+    assert_eq!(
+        client.take_owed(),
+        Some(Ok(kept(window, &SURFACE))),
+        "never sized by the session, it goes back to the size kept"
+    );
+    assert_eq!(client.take_owed(), None);
+
+    let resized = WindowEvent::Resized {
+        window_id: window,
+        width_px: 8,
+        height_px: 3,
+        state: WindowSizeState::Restored,
+    };
+    let mut events = WindowEvents::new(QueueSource::new([resized.to_le_bytes()]));
+    assert_eq!(events.try_wait(&mut client), Ok(Some(resized)));
+    client.resize(window, 20, 2, &BIG, None).expect("posted");
+    assert_eq!(
+        client.resize(window, 20, 2, &BIG, None),
+        Err(Errno::WouldBlock)
+    );
+    loopback.borrow_mut().serve_posted();
+    assert_eq!(refusal(&mut client), Some(refused_resize));
+    assert_eq!(
+        client.take_owed(),
+        Some(Ok(resized)),
+        "the newest size the session reported"
+    );
+}
+
+/// A resize that waited for room while nobody can see the window owes it
+/// nothing once room is made: the session asks for the window again before
+/// it is painted.
+#[test]
+fn a_resize_waiting_for_room_while_hidden_owes_nothing() {
+    let loopback = Loopback::with_regions(&[(7, 2 * FRAME_LEN), (8, 2 * FRAME_LEN)]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 2, "a").expect("a");
+    client.present(window, 0, full_damage()).expect("posted");
+    loopback.borrow_mut().server.release_frames(window);
+    let released = WindowEvent::ContentReleased { window_id: window };
+    let mut events = WindowEvents::new(QueueSource::new([released.to_le_bytes()]));
+    assert_eq!(events.try_wait(&mut client), Ok(Some(released)));
+    {
+        let mut inner = loopback.borrow_mut();
+        inner.holds_posts = true;
+        inner.lane = Some(1);
+    }
+    client
+        .set_cursor(window, CursorShape::Text)
+        .expect("fills the lane");
+    assert_eq!(
+        client.resize(window, 8, 2, &SURFACE, None),
+        Err(Errno::WouldBlock)
+    );
+
+    loopback.borrow_mut().serve_posted();
+    assert_eq!(
+        events.try_wait(&mut client),
+        Ok(None),
+        "nothing is owed while nobody can see it"
+    );
+    assert!(client.is_hidden(window));
 }
 
 /// Only a *consecutive* run folds, and only for the same window: the event
@@ -5841,33 +6038,69 @@ fn the_risc_os_registry_s_requests_reach_the_host_attested_and_land_whole() {
     );
 }
 
-/// A RISC OS launch's group is queued whole and in order, or not at all.
+/// What the launches the group tests hand over chose for each application.
+const LAUNCH_CHOICES: RiscOsChoices = RiscOsChoices {
+    profile: RiscOsProfile::Bits26,
+    machine: Some(RiscOsMachine::Archimedes),
+};
+
+/// What a launch's folder is to it: the application it runs where `run`, else
+/// a resource.
+const fn launch_role(run: bool) -> RiscOsRole {
+    if run {
+        RiscOsRole::Run
+    } else {
+        RiscOsRole::Resource
+    }
+}
+
+/// A RISC OS launch's folder `name`, delegated as `grant`: the application it
+/// runs, writable, where `run`.
+fn launch_folder(name: &str, grant: u64, run: bool) -> OpenEntry {
+    OpenEntry::Application {
+        name: tairix_abi::window_ipc::ApplicationName::new(name).expect("a name"),
+        grant,
+        writable: run,
+        role: launch_role(run),
+        key: core::num::NonZeroU32::new(5),
+        choices: LAUNCH_CHOICES,
+    }
+}
+
+/// The target [`launch_folder`]'s entry is pulled as.
+fn launch_target(name: &str, grant: u64, run: bool) -> Target {
+    Target::Application {
+        name: String::from(name),
+        grant,
+        writable: run,
+        role: launch_role(run),
+        key: core::num::NonZeroU32::new(5),
+        choices: LAUNCH_CHOICES,
+    }
+}
+
+/// Hand app A the group `entries`, with room declared for them all.
+fn hand_group(
+    loopback: &Rc<RefCell<Loopback>>,
+    sink: &mut QueueSink,
+    entries: Vec<OpenEntry>,
+) -> Result<(), Errno> {
+    let room = entries.len();
+    loopback
+        .borrow_mut()
+        .server
+        .hand_over_open_targets(sink, app_a(), GRANTED, room, || Ok(entries))
+}
+
+/// A RISC OS launch's group is queued whole and in order, or not at all, and
+/// only once the application has said it took the group before.
 #[test]
 fn a_group_of_open_targets_is_queued_whole_or_not_at_all() {
     let loopback = Loopback::with_regions(&[(7, FRAME_LEN)]);
     let mut sink = QueueSink::default();
     let mut client = connected(&loopback);
     create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a");
-    let choices = RiscOsChoices {
-        profile: RiscOsProfile::Bits26,
-        machine: Some(RiscOsMachine::Archimedes),
-    };
-    let role = |run| {
-        if run {
-            RiscOsRole::Run
-        } else {
-            RiscOsRole::Resource
-        }
-    };
-    let folder = |name: &str, grant: u64, run: bool| OpenEntry::Application {
-        name: tairix_abi::window_ipc::ApplicationName::new(name).expect("a name"),
-        grant,
-        writable: run,
-        role: role(run),
-        key: core::num::NonZeroU32::new(5),
-        choices,
-    };
-    let made = core::cell::Cell::new(0);
+    let made = Cell::new(0);
     let mut group = |room, entries: Vec<OpenEntry>| {
         loopback.borrow_mut().server.hand_over_open_targets(
             &mut sink,
@@ -5880,33 +6113,49 @@ fn a_group_of_open_targets_is_queued_whole_or_not_at_all() {
             },
         )
     };
-    let first = alloc::vec![folder("!Fonts", 3, false), folder("!Edit", 4, true)];
+    let first = alloc::vec![
+        launch_folder("!Fonts", 3, false),
+        launch_folder("!Edit", 4, true),
+    ];
     assert_eq!(group(2, first), Ok(()));
-    let sharing = || alloc::vec![folder("!Fonts", 3, false), folder("!Draw", 6, true)];
+    let sharing = || {
+        alloc::vec![
+            launch_folder("!Fonts", 3, false),
+            launch_folder("!Draw", 6, true),
+        ]
+    };
     assert_eq!(
         group(2, sharing()),
         Err(Errno::Busy),
         "a group waits for the one before it to be pulled"
     );
-    assert_eq!(made.get(), 1, "nothing made for it meanwhile");
-    let pulled = |name: &str, grant, run| {
-        Ok(Some(Target::Application {
-            name: String::from(name),
-            grant,
-            writable: run,
-            role: role(run),
-            key: core::num::NonZeroU32::new(5),
-            choices,
-        }))
-    };
-    assert_eq!(next_open_target(&mut client), pulled("!Fonts", 3, false));
-    assert_eq!(next_open_target(&mut client), pulled("!Edit", 4, true));
+    assert_eq!(
+        next_open_target(&mut client),
+        Ok(Some(launch_target("!Fonts", 3, false)))
+    );
+    assert_eq!(
+        next_open_target(&mut client),
+        Ok(Some(launch_target("!Edit", 4, true)))
+    );
     assert_eq!(next_open_target(&mut client), Ok(None));
+    assert_eq!(
+        group(2, sharing()),
+        Err(Errno::Busy),
+        "and taken: the kernel hands back a grant's handle while it is pending"
+    );
+    assert_eq!(made.get(), 1, "nothing made for it meanwhile");
+    assert_eq!(
+        settled(&mut client, WindowClient::open_targets_taken),
+        Ok(())
+    );
 
     assert_eq!(
         group(
             2,
-            alloc::vec![folder("!System", 5, false), folder("!Paint", 0, true)]
+            alloc::vec![
+                launch_folder("!System", 5, false),
+                launch_folder("!Paint", 0, true)
+            ]
         ),
         Err(Errno::OutOfRange),
         "a member refused refuses the group"
@@ -5914,7 +6163,7 @@ fn a_group_of_open_targets_is_queued_whole_or_not_at_all() {
     assert_eq!(
         group(
             1,
-            alloc::vec![folder("!A", 7, false), folder("!B", 8, true)]
+            alloc::vec![launch_folder("!A", 7, false), launch_folder("!B", 8, true)]
         ),
         Err(Errno::OutOfRange),
         "more than the room declared"
@@ -5927,14 +6176,154 @@ fn a_group_of_open_targets_is_queued_whole_or_not_at_all() {
     assert_eq!(
         group(2, sharing()),
         Ok(()),
-        "a shared folder is the group's once the earlier is pulled"
+        "a shared folder is the group's once the earlier is taken"
     );
-    assert_eq!(next_open_target(&mut client), pulled("!Fonts", 3, false));
-    assert_eq!(next_open_target(&mut client), pulled("!Draw", 6, true));
+    assert_eq!(
+        next_open_target(&mut client),
+        Ok(Some(launch_target("!Fonts", 3, false)))
+    );
+    assert_eq!(
+        next_open_target(&mut client),
+        Ok(Some(launch_target("!Draw", 6, true)))
+    );
     assert_eq!(
         next_open_target(&mut client),
         Ok(None),
         "nothing of the refused groups"
+    );
+}
+
+/// Saying the targets are taken while one is still queued lets no group
+/// through: what is queued is not yet taken, so the next group waits until
+/// that is pulled and it is said again.
+#[test]
+fn saying_targets_are_taken_while_one_waits_keeps_the_next_group_held() {
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN)]);
+    let mut sink = QueueSink::default();
+    let mut client = connected(&loopback);
+    create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a");
+    let first = alloc::vec![
+        launch_folder("!Fonts", 3, false),
+        launch_folder("!Edit", 4, true),
+    ];
+    assert_eq!(hand_group(&loopback, &mut sink, first), Ok(()));
+    assert_eq!(
+        next_open_target(&mut client),
+        Ok(Some(launch_target("!Fonts", 3, false)))
+    );
+    assert_eq!(
+        next_open_target(&mut client),
+        Ok(Some(launch_target("!Edit", 4, true)))
+    );
+    assert_eq!(next_open_target(&mut client), Ok(None));
+    let letter = "/Users/ada/Home/Letter";
+    loopback
+        .borrow_mut()
+        .server
+        .hand_over_open_target(&mut sink, app_a(), GRANTED, || Ok(path_entry(letter)))
+        .expect("the application takes it");
+    assert_eq!(
+        settled(&mut client, WindowClient::open_targets_taken),
+        Ok(())
+    );
+    let next = || {
+        alloc::vec![
+            launch_folder("!Fonts", 3, false),
+            launch_folder("!Draw", 6, true),
+        ]
+    };
+    assert_eq!(
+        hand_group(&loopback, &mut sink, next()),
+        Err(Errno::Busy),
+        "a target still queued"
+    );
+    assert_eq!(
+        next_open_target(&mut client),
+        Ok(Some(Target::Path(String::from(letter))))
+    );
+    assert_eq!(next_open_target(&mut client), Ok(None));
+    assert_eq!(
+        hand_group(&loopback, &mut sink, next()),
+        Err(Errno::Busy),
+        "pulled, but not said to be taken since"
+    );
+    assert_eq!(
+        settled(&mut client, WindowClient::open_targets_taken),
+        Ok(())
+    );
+    assert_eq!(hand_group(&loopback, &mut sink, next()), Ok(()));
+}
+
+/// What an application left untaken ends with it: a fresh instance under its
+/// number is handed a group at once.
+#[test]
+fn an_application_s_untaken_group_ends_with_it() {
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN)]);
+    let mut sink = QueueSink::default();
+    let mut client = connected(&loopback);
+    client
+        .set_app_bar(&sample_app_bar(EVENTS_A))
+        .expect("the bar declaration is accepted");
+    let group = || {
+        alloc::vec![
+            launch_folder("!Fonts", 3, false),
+            launch_folder("!Edit", 4, true),
+        ]
+    };
+    assert_eq!(hand_group(&loopback, &mut sink, group()), Ok(()));
+    assert_eq!(
+        next_open_target(&mut client),
+        Ok(Some(launch_target("!Fonts", 3, false)))
+    );
+    assert_eq!(
+        next_open_target(&mut client),
+        Ok(Some(launch_target("!Edit", 4, true)))
+    );
+    assert_eq!(next_open_target(&mut client), Ok(None));
+    assert_eq!(
+        hand_group(&loopback, &mut sink, group()),
+        Err(Errno::Busy),
+        "pulled, not taken"
+    );
+    {
+        let inner = &mut *loopback.borrow_mut();
+        inner.server.client_exited(&mut inner.host, app_a());
+    }
+    let mut fresh = connected(&loopback);
+    fresh
+        .set_app_bar(&sample_app_bar(EVENTS_A))
+        .expect("the bar declaration is accepted");
+    assert_eq!(
+        hand_group(&loopback, &mut sink, group()),
+        Ok(()),
+        "nothing the instance that ended was handed outlives it"
+    );
+}
+
+/// The application the kernel attests asked a hand-over reaches the host with
+/// it, and one whose attestation fails reaches it as none, so the host still
+/// consumes what the request carries.
+#[test]
+fn a_hand_over_reaches_the_host_with_the_attested_application_or_none() {
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN)]);
+    let files = AppIdentity::new("os.tairix.files", PublisherId::from_raw([7; 32]))
+        .expect("a well-formed identity");
+    loopback.borrow_mut().identity.apps = alloc::vec![(TICKET_A, files)];
+    let mut client = connected(&loopback);
+    let view = "/System/Applications/view.app/Run";
+    assert_eq!(
+        hand_over(&mut client, view, &HandOverTarget::Bare),
+        Ok(HandOverOutcome::NotRunning)
+    );
+    loopback.borrow_mut().identity.attest_error = Some(Errno::NotFound);
+    assert_eq!(
+        hand_over(&mut client, view, &HandOverTarget::Bare),
+        Ok(HandOverOutcome::NotRunning),
+        "asked whatever the attestation answered"
+    );
+    assert_eq!(
+        loopback.borrow().host.hand_over_apps,
+        alloc::vec![Some(files), None]
     );
 }
 

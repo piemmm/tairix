@@ -173,6 +173,11 @@ pub struct LoadedDriver {
     /// The epoch its node's function was handed to it at, as a bus master, at
     /// its first carve; [`None`] while it has not been.
     pub mastered: Option<u64>,
+    /// What its owner's first DMA domain charged its address space, where a
+    /// unit inside its device holds that domain's tables: [`None`] until a
+    /// call of its first may make them, and `0` once its node's removal
+    /// credited the charge back.
+    pub first_domain: Option<u64>,
 }
 
 /// Maps each live task's [`ProcessId`] to its user address space and the
@@ -2427,6 +2432,7 @@ impl AddressSpaceRegistry {
             dma_bytes: 0,
             dma,
             mastered: None,
+            first_domain: None,
         };
         // Both reserved above, so neither insertion is refused.
         self.node_drivers.try_insert(node_id, task).map_err(oom)?;
@@ -2519,6 +2525,26 @@ impl AddressSpaceRegistry {
         if let Some(driver) = self.loaded_nodes.get_mut(&task) {
             driver.dma_bytes = driver.dma_bytes.saturating_sub(bytes);
         }
+    }
+
+    /// Charge the driver `task` `bytes` for its owner's first DMA domain,
+    /// once a load: a charge taken already, or credited back with its node,
+    /// is not taken again.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NotFound`] for a task that is no loaded driver, and
+    /// [`Self::try_charge_aspace_bytes`]'s refusals; nothing is charged then.
+    pub fn charge_first_domain(&mut self, task: ProcessId, bytes: u64) -> Result<(), Errno> {
+        let driver = self.loaded_nodes.get(&task).ok_or(Errno::NotFound)?;
+        if driver.first_domain.is_some() {
+            return Ok(());
+        }
+        self.try_charge_aspace_bytes(task, bytes)?;
+        if let Some(driver) = self.loaded_nodes.get_mut(&task) {
+            driver.first_domain = Some(bytes);
+        }
+        Ok(())
     }
 
     /// Whether `resource` is a window over memory the kernel gave no device,
@@ -2815,7 +2841,9 @@ impl AddressSpaceRegistry {
     ///
     /// Every such grant stops authorising anything at once; each stays
     /// flagged until its holder's standing mappings and bindings are torn
-    /// down and [`Self::retire_revoked`] drops it.
+    /// down and [`Self::retire_revoked`] drops it. The driver of each of
+    /// `nodes` is credited its owner's first DMA domain, which ends with the
+    /// node as its contexts do.
     pub fn revoke_node_grants(&mut self, nodes: &[u32]) -> usize {
         let mut revoked = 0;
         for entry in self.grants.values_mut() {
@@ -2828,6 +2856,18 @@ impl AddressSpaceRegistry {
                     grant.revoked = true;
                     revoked += 1;
                 }
+            }
+        }
+        for (task, driver) in &mut self.loaded_nodes {
+            if nodes.binary_search(&driver.node).is_err() {
+                continue;
+            }
+            if let Some(charged) = driver.first_domain.as_mut() {
+                take_from_total(
+                    &mut self.mapped_aspace_bytes,
+                    task,
+                    core::mem::take(charged),
+                );
             }
         }
         revoked
@@ -6300,6 +6340,41 @@ mod tests {
         assert_eq!(reg.wired_irq_origin(ProcessId(6), 9), None, "another task");
         assert_eq!(reg.revoke_node_grants(&[7]), 1);
         assert_eq!(reg.wired_irq_origin(ProcessId(5), 9), None, "revoked");
+    }
+
+    /// A driver's first DMA domain is charged once a load, and credited back
+    /// with its node as its contexts are, never to be charged again.
+    #[test]
+    fn a_first_domain_is_charged_once_and_credited_with_its_node() {
+        let mut reg = AddressSpaceRegistry::new();
+        let task = ProcessId(2);
+        assert_eq!(
+            reg.charge_first_domain(task, 0x5000),
+            Err(Errno::NotFound),
+            "no driver"
+        );
+        reg.admit_driver(task, 9, crate::iommu::DmaPath::Untranslated)
+            .expect("admits");
+        let short = ResourceLimit::new(0x4FFF, 0x4FFF).expect("well-formed");
+        reg.set_limit(task, LimitKind::AddressSpaceBytes, short)
+            .unwrap();
+        assert_eq!(
+            reg.charge_first_domain(task, 0x5000),
+            Err(Errno::OutOfRange)
+        );
+        assert_eq!(reg.mapped_aspace_bytes(task), 0, "nothing charged");
+        reg.set_limit(task, LimitKind::AddressSpaceBytes, ResourceLimit::UNLIMITED)
+            .unwrap();
+        reg.charge_first_domain(task, 0x5000).expect("charged");
+        reg.charge_first_domain(task, 0x5000).expect("charged once");
+        assert_eq!(reg.mapped_aspace_bytes(task), 0x5000);
+        reg.revoke_node_grants(&[8]);
+        assert_eq!(reg.mapped_aspace_bytes(task), 0x5000, "another node's");
+        reg.revoke_node_grants(&[9]);
+        assert_eq!(reg.mapped_aspace_bytes(task), 0, "credited with its node");
+        reg.charge_first_domain(task, 0x5000)
+            .expect("nothing more to charge");
+        assert_eq!(reg.mapped_aspace_bytes(task), 0);
     }
 
     #[test]

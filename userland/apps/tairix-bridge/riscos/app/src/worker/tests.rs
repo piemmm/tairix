@@ -2,6 +2,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use core::cell::RefCell;
 
+use tairix_hash::HashSeed;
 use tairix_reclaim::pressure::Unpressured;
 use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::input::InputEvent;
@@ -65,12 +66,13 @@ fn started(zone: Option<(Vec<u8>, String)>) -> Started {
         font: DesktopFont::SHIPPED,
         pressure: PressureBand::Moderate,
         platform: Platform::Shared,
+        cache_key: HashSeed::UNKEYED,
     }
 }
 
 fn worker() -> (Worker<Reported>, Reported) {
     let reported = Reported::default();
-    (Worker::new(reported.clone(), HashSeed::UNKEYED), reported)
+    (Worker::new(reported.clone()), reported)
 }
 
 #[test]
@@ -146,6 +148,10 @@ fn a_machine_mode_session_is_made_in_its_machine_s_layout_with_its_chips() {
         "a 32-bit program's own"
     );
     assert!(matches!(config.model, Model::RiscOs5 { .. }));
+    assert!(
+        config.chips.is_none(),
+        "a 32-bit program's stray access aborts, no machine mode to offer it"
+    );
     assert!(Kernel::new(config).is_ok());
 }
 
@@ -154,4 +160,18 @@ fn the_machine_s_pressure_is_handed_on() {
     let (mut worker, reported) = worker();
     worker.pressure(PressureBand::Critical);
     assert_eq!(*reported.0.borrow(), [PressureBand::Critical]);
+}
+
+/// A session's caches are keyed as its front end began it, the worker
+/// drawing no key of its own.
+#[test]
+fn a_session_s_caches_are_keyed_as_its_front_end_began_it() {
+    let (mut worker, _) = worker();
+    let key = HashSeed::from_words(0x5441_4952_6958_0001, 0x5441_4952_6958_0002);
+    let keyed = Started {
+        cache_key: key,
+        ..started(None)
+    };
+    let config = worker.config(Box::new(Idle), keyed).unwrap();
+    assert_eq!(config.cache_key.words(), key.words());
 }

@@ -7,7 +7,7 @@ use tairix_riscos_arm::psr;
 use crate::input::InputEvent;
 use crate::memory::layout::{APPLICATION, RISC_OS_5};
 use crate::memory::Bits;
-use crate::os::{Ended, Fail, Outcome, Regs, Wait};
+use crate::os::{Ended, Fail, Outcome, Regs, Wait, SLICE};
 use crate::swi::os::exit::ABEX;
 use crate::swi::os::{ADD_CALLBACK, SET_CALLBACK};
 use crate::swi::os::{
@@ -183,15 +183,16 @@ fn the_session_shows_what_was_drawn_before_its_host_waits_in_place_and_not_other
     );
 }
 
-/// How often the VDU drivers latched the frames passed for the chips, and
-/// did the clock interrupt's work.
+/// What the VDU drivers were given: the latest time they latched the frames
+/// passed to for the chips, and how often they did the clock interrupt's
+/// work.
 #[derive(Clone, Copy, Default)]
 struct FrameWork {
-    latched: u32,
+    latched_to: u64,
     interrupted: u32,
 }
 
-fn note(os: &mut super::Os<'_>, change: fn(&mut FrameWork)) {
+fn note(os: &mut super::Os<'_>, change: impl FnOnce(&mut FrameWork)) {
     let mut work = os.extension::<FrameWork>().copied().unwrap_or_default();
     change(&mut work);
     os.hold_extension(work).expect("held");
@@ -218,7 +219,7 @@ const NOTING: crate::output::VduDrivers = crate::output::VduDrivers {
         note(os, |work| work.interrupted += 1);
         Ok(())
     },
-    latch: |os, _| note(os, |work| work.latched += 1),
+    latch: |os, now| note(os, |work| work.latched_to = now),
     deadline: |_| None,
     edit: |_, _| Ok(None),
     monitor: |_| 0,
@@ -238,17 +239,27 @@ fn the_frames_passed_are_latched_for_the_chips_whatever_the_guest_masks() {
         &[
             asm::swi(X | ENTER_OS),
             asm::swi(X | INT_OFF),
-            asm::b(at + 8, at + 8),
+            0xE320_F003, // WFI: the host waits for the key, the clock moving on
+            asm::b(at + 12, at + 12),
         ],
     );
     s.enter(Bits::Bit32, at, [0; 13]);
+    s.arrive(10, InputEvent::Key(b'k'));
+    // The run's slice ends a hundred instructions in, after the wait.
+    s.kernel.os().world.since_word = SLICE - 100;
     assert_eq!(s.run(1000), Outcome::Budget, "spinning, interrupts masked");
-    let before = frame_work(&mut s);
-    s.clock.set(10);
+    assert_eq!(s.clock.get(), 10, "the clock moved on mid-run");
+    let work = frame_work(&mut s);
+    assert_eq!(work.latched_to, 10, "latched to it between slices");
+    assert_eq!(work.interrupted, 0, "no interrupt taken");
+    s.clock.set(20);
     assert_eq!(s.run(1000), Outcome::Budget);
-    let after = frame_work(&mut s);
-    assert!(after.latched > before.latched, "latched as time passed");
-    assert_eq!(after.interrupted, before.interrupted, "no interrupt taken");
+    let work = frame_work(&mut s);
+    assert_eq!(
+        work.latched_to, 20,
+        "latched to it as the context is entered"
+    );
+    assert_eq!(work.interrupted, 0);
 }
 
 #[test]

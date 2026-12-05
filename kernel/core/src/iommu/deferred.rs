@@ -31,9 +31,10 @@ pub const BATCH_WINDOW_NS: u64 = 10_000_000;
 /// The share of memory, as a divisor of it, a batch may hold back.
 const HELD_SHARE: u64 = 256;
 
-/// One carve waiting: whose domain it left, and its frames.
+/// One carve waiting: whose context it left, and its frames.
 struct Waiting {
     owner: Arc<Owner>,
+    context: u32,
     blocks: Chunks,
 }
 
@@ -143,9 +144,9 @@ impl Batch {
 pub type Release<'a> = dyn Fn(&[FrameBlock]) + Sync + 'a;
 
 impl Translation {
-    /// Take the carve at `iova` out of `owner`'s domain and its `blocks` into
-    /// the batch, answering whether it did; a carve it declined is still
-    /// mapped, for the caller to confirm gone itself.
+    /// Take the carve at `iova` out of `owner`'s context `context` and its
+    /// `blocks` into the batch, answering whether it did; a carve it declined
+    /// is still mapped, for the caller to confirm gone itself.
     pub(super) fn defer(
         &self,
         node: u32,
@@ -182,6 +183,7 @@ impl Translation {
         }
         let carve = Waiting {
             owner: Arc::clone(owner),
+            context,
             blocks: core::mem::take(blocks),
         };
         let wake = batch.commit(carve, bytes, now);
@@ -202,17 +204,21 @@ impl Translation {
             }
             batch.take()
         };
-        // One owner's carves together, so its domain is invalidated once.
-        taken.sort_unstable_by_key(|waiting| Arc::as_ptr(&waiting.owner).addr());
-        for carves in taken.chunk_by(|a, b| Arc::ptr_eq(&a.owner, &b.owner)) {
-            let Some(Waiting { owner, .. }) = carves.first() else {
+        // One context's carves together, so each domain is invalidated once
+        // and one its unit cannot confirm keeps no other's.
+        taken.sort_unstable_by_key(|waiting| (Arc::as_ptr(&waiting.owner).addr(), waiting.context));
+        for carves in
+            taken.chunk_by(|a, b| Arc::ptr_eq(&a.owner, &b.owner) && a.context == b.context)
+        {
+            let Some(Waiting { owner, context, .. }) = carves.first() else {
                 continue;
             };
             let confirmed = match &mut *owner.state.lock() {
-                OwnerState::Live(contexts) => contexts.confirm_removed(),
+                OwnerState::Live(contexts) => contexts.confirm_removed(*context),
                 OwnerState::Revoked { confirmed } => *confirmed,
                 OwnerState::Adopting | OwnerState::Unadopted(_) => false,
             };
+            self.drain_requested(owner.identity.unit);
             if confirmed {
                 for waiting in carves {
                     release(&waiting.blocks);

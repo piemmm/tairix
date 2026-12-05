@@ -113,10 +113,14 @@ impl<'f> TableMemory<'f> {
     ///
     /// # Errors
     ///
-    /// [`IommuError::Exhausted`] when no frame can be had.
+    /// [`IommuError::Exhausted`] when no frame can be had, and the
+    /// write-back's refusal, the frame given back.
     pub fn alloc(&self) -> Result<Table, IommuError> {
         let phys = self.frames.alloc_table().ok_or(IommuError::Exhausted)?.phys;
-        self.publish_at(phys, 0, PAGE_TABLE_ENTRIES);
+        if let Err(err) = self.publish_at(phys, 0, PAGE_TABLE_ENTRIES) {
+            self.frames.free_table(phys);
+            return Err(err);
+        }
         tairix_dma_barrier::dma_wmb();
         Ok(Table { phys })
     }
@@ -155,8 +159,12 @@ impl<'f> TableMemory<'f> {
 
     /// Write entries `[first, first + count)` of `table` back to memory for a
     /// walker that does not snoop.
-    pub fn publish(&self, table: &Table, first: usize, count: usize) {
-        self.publish_at(table.phys, first, count);
+    ///
+    /// # Errors
+    ///
+    /// The write-back's refusal, which writes nothing back.
+    pub fn publish(&self, table: &Table, first: usize, count: usize) -> Result<(), IommuError> {
+        self.publish_at(table.phys, first, count)
     }
 
     /// A zeroed block of `2^order` contiguous frames whose zeroes reach the
@@ -164,14 +172,18 @@ impl<'f> TableMemory<'f> {
     ///
     /// # Errors
     ///
-    /// [`IommuError::Exhausted`] when no such block can be had.
+    /// [`IommuError::Exhausted`] when no such block can be had, and the
+    /// write-back's refusal, the block given back.
     pub fn alloc_block(&self, order: u32) -> Result<Block, IommuError> {
         let phys = self
             .frames
             .alloc_block(order)
             .ok_or(IommuError::Exhausted)?;
         let block = Block { phys, order };
-        self.publish_block(&block, 0, block.words());
+        if let Err(err) = self.publish_block(&block, 0, block.words()) {
+            self.free_block(block);
+            return Err(err);
+        }
         tairix_dma_barrier::dma_wmb();
         Ok(block)
     }
@@ -212,8 +224,17 @@ impl<'f> TableMemory<'f> {
 
     /// Write words `[first, first + count)` of `block` back to memory for a
     /// unit that does not snoop.
-    pub fn publish_block(&self, block: &Block, first: usize, count: usize) {
-        self.publish_at(block.phys, first, count);
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::publish`].
+    pub fn publish_block(
+        &self,
+        block: &Block,
+        first: usize,
+        count: usize,
+    ) -> Result<(), IommuError> {
+        self.publish_at(block.phys, first, count)
     }
 
     /// A zeroed block of `2^order` contiguous frames of 4-byte entries, as
@@ -251,10 +272,19 @@ impl<'f> TableMemory<'f> {
 
     /// Write entries `[first, first + count)` of `block` back to memory for a
     /// unit that does not snoop.
-    pub fn publish_block32(&self, block: &Block32, first: usize, count: usize) {
-        if let Some(coherence) = self.coherence {
-            coherence.write_back(block.phys() + (first as u64) * 4, count * 4);
-        }
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::publish`].
+    pub fn publish_block32(
+        &self,
+        block: &Block32,
+        first: usize,
+        count: usize,
+    ) -> Result<(), IommuError> {
+        self.coherence.map_or(Ok(()), |coherence| {
+            coherence.write_back(block.phys() + (first as u64) * 4, count * 4)
+        })
     }
 
     fn block_words(&self, block: &Block, index: usize) -> Result<*mut u64, IommuError> {
@@ -295,10 +325,15 @@ impl<'f> TableMemory<'f> {
         Ok(())
     }
 
-    pub(crate) fn publish_at(&self, phys: u64, first: usize, count: usize) {
-        if let Some(coherence) = self.coherence {
-            coherence.write_back(phys + (first as u64) * 8, count * 8);
-        }
+    pub(crate) fn publish_at(
+        &self,
+        phys: u64,
+        first: usize,
+        count: usize,
+    ) -> Result<(), IommuError> {
+        self.coherence.map_or(Ok(()), |coherence| {
+            coherence.write_back(phys + (first as u64) * 8, count * 8)
+        })
     }
 
     /// Give the table at `phys` back. The caller allocated it here and the
@@ -396,6 +431,7 @@ mod tests {
 
     use super::*;
     use crate::hostmem::HostFrames;
+    use crate::testunit::Unreachable;
 
     /// Writers of one word on two CPUs race benignly: every access is
     /// atomic, so the word holds one of their values whole, never a tear.
@@ -473,40 +509,40 @@ mod tests {
         assert_eq!(frames.live_blocks(), 0, "freed");
     }
 
-    /// Hands out blocks it then cannot reach, as a source whose direct map
-    /// lost them would.
-    struct Unreachable(HostFrames);
-
-    impl PageTableFrames for Unreachable {
-        fn alloc_table(&self) -> Option<tairix_arch_api::TableFrame> {
-            self.0.alloc_table()
-        }
-
-        fn table_at(&self, phys: u64) -> Option<*mut [u64; PAGE_TABLE_ENTRIES]> {
-            self.0.table_at(phys)
-        }
-
-        fn free_table(&self, phys: u64) {
-            self.0.free_table(phys);
-        }
-
-        fn alloc_block(&self, order: u32) -> Option<u64> {
-            self.0.alloc_block(order)
-        }
-
-        fn free_block(&self, phys: u64, order: u32) {
-            self.0.free_block(phys, order);
-        }
-    }
-
     #[test]
     fn a_block_its_source_no_longer_reaches_is_refused_as_entries() {
-        let frames = Unreachable(HostFrames::new(0x1_0000_0000));
-        let memory = TableMemory::new(&frames, None);
+        let frames = HostFrames::new(0x1_0000_0000);
+        let unreachable = Unreachable::new(&frames);
+        let memory = TableMemory::new(&unreachable, None);
         let block = memory.alloc_block32(0).unwrap();
         assert_eq!(memory.entries32(&block).err(), Some(IommuError::Hardware));
         memory.free_block32(block);
-        assert_eq!(frames.0.live_blocks(), 0);
+        assert_eq!(frames.live_blocks(), 0);
+    }
+
+    /// Refuses every write-back, as a port whose direct map does not cover
+    /// the frames would.
+    struct Refusing;
+
+    impl TableCoherence for Refusing {
+        fn write_back(&self, _phys: u64, _len: usize) -> Result<(), IommuError> {
+            Err(IommuError::Hardware)
+        }
+    }
+
+    /// A table or block whose zeroes cannot reach the walker is never handed
+    /// to a unit: it goes back to its frames.
+    #[test]
+    fn memory_whose_zeroes_cannot_be_written_back_is_refused_and_given_back() {
+        let frames = HostFrames::new(0x1_0000_0000);
+        let memory = TableMemory::new(&frames, Some(&Refusing));
+        assert_eq!(memory.alloc().err(), Some(IommuError::Hardware));
+        assert_eq!(memory.alloc_block32(1).err(), Some(IommuError::Hardware));
+        assert_eq!(
+            (frames.live(), frames.live_blocks()),
+            (0, 0),
+            "each went back"
+        );
     }
 
     #[test]

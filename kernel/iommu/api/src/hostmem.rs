@@ -153,6 +153,17 @@ impl HostFrames {
         })
     }
 
+    /// The base of the live block physical `address` lies in: how a model
+    /// tells a read of the block a unit names from one past it, or of a
+    /// block since freed.
+    #[must_use]
+    pub fn block_base(&self, address: u64) -> Option<u64> {
+        let state = self.state.lock();
+        let (&base, &(_, words)) = state.blocks.range(..=address).next_back()?;
+        let offset = usize::try_from(address - base).ok()?;
+        (offset < words.len() * size_of::<u64>()).then_some(base)
+    }
+
     /// Hand `visit` each stretch of one live table or block the `len` bytes
     /// at `address` cover, in order: its first byte and the range of the
     /// `len` it holds. `false`, part-way, at the first byte outside them.

@@ -23,7 +23,7 @@ Discovery states these facts, and only discovery states them:
 | `HwResourceKind::IommuGroup` | a DMA master | its DMA cannot be kept apart from that of every other node naming the same `(unit, id)`; `id` is the members' least stream, unique on the unit |
 | `HwResourceKind::IommuReserved` | a unit | stream `stream` keeps an identity window firmware still uses (a VT-d RMRR, an AMD-Vi IVMD), mapped only for the access firmware allows there |
 | `HwResourceKind::Dma` | a unit | how its own DMA — its tables, queues and records — meets the CPU's caches (`HwResource::dma_coherence`), from `dma-coherent` / `dma-noncoherent` and the architecture's convention, and snooped for every x86 unit; a unit whose node does not state that it snoops is never taken over (`unsnooped`), and the devices behind it master no DMA |
-| `HwResourceKind::Reset`, `HwResourceKind::PowerDomain` | a device | its reset and power domain are index `index` of node `provider`, from its `resets` and `power-domains` (`HwResource::reset_provider`, `power_domain_provider`); facts the kernel alone acts on, holding a reset whose cycling would turn off a unit inside the device, and never published by a driver |
+| `HwResourceKind::Reset`, `HwResourceKind::PowerDomain` | a device | its reset and power domain are index `index` of node `provider`, from its `resets` and `power-domains` (`HwNode::resets`, `power_domains`), recorded whole or not at all: a device naming a supply the walk cannot name, or more than its node has room for, states neither; facts the kernel alone acts on, holding a reset whose cycling would turn off a unit inside the device, and never published by a driver |
 
 A device a unit inside it translates — the Pi 4's GPU — is no `Iommu` node:
 its family is matched on the device's own `compatible`, the unit is the page of
@@ -333,16 +333,19 @@ the GPU is its one stream, and its domains take that stream in turn.
   own page; removing part of one is refused (`Split`). Each domain has a page
   of its own that an access it does not map is sent to, so no domain reads
   what another's faults wrote; no domain current is a table mapping nothing,
-  with its own page.
-- **The table never changes under live traffic.** Making a domain current,
+  with its own page, scrubbed at every reset while the GPU is held, as a
+  domain's page is before it is freed.
+- **The MMU is never repointed under live traffic.** Making a domain current,
   or confirming a removal from it, drains the GPU's memory traffic through the
   AXI bridge the kernel holds (`DeviceReset`), points the MMU at the table,
-  cap and page, cleans the TLB and the MMU's cache, and opens the traffic
-  again — once per switch, from one domain straight to the next
-  (`IntegratedUnit::switch`). A domain not current is in no cache. A map into
-  the current domain cleans the cache too, which may hold the entries as they
-  were, absent; a map whose clean fails is refused and takes back what it
-  wrote.
+  cap and page, cleans the MMU's cache and then the TLB, which refills
+  through it, each waited for, and opens the traffic again — once per switch,
+  from one domain straight to the next (`IntegratedUnit::switch`). A domain
+  not current is in no cache. A map into the current domain writes its
+  entries while the traffic flows and cleans the caches after, once however
+  many runs the carve has, since they may hold the entries as they were,
+  absent; a map whose clean fails is refused and takes back what it wrote,
+  as is one whose entries cannot be written back.
 - **A failure stops the GPU's memory traffic, never its registers.** A drain
   that never completes leaves the MMU as it was and its stop requested, so
   the GPU begins no access, and confirms nothing until a later drain
@@ -364,16 +367,27 @@ the GPU is its one stream, and its domains take that stream in turn.
   refused while it maps any. No register access of the driver's meets a
   stopped bridge.
 - **Faults raise no interrupt**: the GPU's line and the hub's interrupt mask
-  are its driver's. The sticky fault state, its address and the GPU's client
-  are read at every switch, sync, hold and drain, and recorded against the
-  stream as any unit's. The MMU names the client, not the direction, of an
-  access it found unmapped.
-- **The tables are written back**, since the MMU's walks do not snoop the
-  CPU's caches: a port without a table write-back leaves the unit untaken.
+  are its driver's. The sticky fault state and the refused address are read
+  at every switch, sync, hold and drain into a queue of eight, and the kernel
+  drains it at each of the owner's requests, each removal and the owner's
+  end, recording each fault against the stream as any unit's; one finding
+  the queue full is counted, not recorded (`IommuUnit::take_lost_faults`).
+  Only a write violation says which way the access went: an entry found
+  invalid, or an address past the cap, is recorded with no direction.
+- **A storm leaves the GPU's traffic with no context current.** The stream
+  the kernel silences stays silenced — its faults unrecorded, and
+  `dma_context_select` answering `DeviceFault` — until its owner resets the
+  device or ends.
+- **The tables are written back**, each line cleaned to the point of
+  coherency, since the MMU's walks do not snoop the CPU's caches: a port
+  without a table write-back leaves the unit untaken, and table memory its
+  write-back refuses is given back, never handed to the unit.
 - **Its owner's domains take the stream in turn.** The owner's first domain
-  is current when it is adopted; `dma_context_create` adds a context, a
-  domain of the reach the driver states, charged against its address-space
-  limit until its grant leaves the table, ended or revoked; and
+  is current when it is adopted, and charged against the driver's
+  address-space limit once, from its first carve, select or reset, until it
+  ends or its node leaves the tree; `dma_context_create` adds a context, a
+  domain of the reach the driver states, charged likewise until its grant
+  leaves the table, ended or revoked; and
   `dma_context_select` hands the stream from the current domain to the next
   in one switch (`Domain::hand_over`), the `Dma` grant naming the first. A
   switch that went unconfirmed counts the stream as both domains', and a
@@ -524,7 +538,8 @@ queue a family keeps, is silenced — blocked, its faults no longer recorded —
 and its node marked `Offline`. The storm's record is charged to the unit's
 thirty-two like any other, so a unit whose share is spent contains the storm
 without recording it. A silenced stream takes an owner again at its node's
-next driver. A unit is drained at most 1024 times a window; a storm past that
+next driver, or, behind a unit inside its master, once its driver resets the
+device, and its node is `Healthy` again with it. A unit is drained at most 1024 times a window; a storm past that
 waits out the window, so a device cannot hold a CPU or the interrupt line.
 The fault interrupt is the kernel's alone: no process may bind it, nor share
 it as a wired line. A unit whose service cannot start, or can no longer wait
@@ -557,7 +572,7 @@ second, a load-dependent test.
 | Event | Id | When |
 |---|---|---|
 | `DmaTranslationBypass` | 4087 | discovery refused a function behind a unit that it would not use (`reason=bypasses_unit`) or that could not confine it (`reason=unconfinable`), with `address` and `unit`; or a platform master no group confines (`unconfinable`, `unkept_window`) or that was given no DMA authority (`undescribed`), with `node` and `unit` |
-| `DmaTranslationFault` | 4088 | a unit refused an access; `unit`, `stream`, `iova`, `access`, `reason`, `suppressed`, and `node` where an owner holds the stream |
+| `DmaTranslationFault` | 4088 | a unit refused an access; `unit`, `stream`, `iova`, `access` (`read`, `write`, or `unstated` where the unit records no direction), `reason`, `suppressed`, and `node` where an owner holds the stream |
 | `DmaTranslationStorm` | 4089 | a stream stormed: silenced, its node `Offline`; the fault's fields and `outcome`, where the unit's share of the window holds a record |
 | `DmaTranslationUnit` | 4094 | boot brought a unit up (`outcome=translating`, with its `stage` — `second`, `first`, or `kept` for a unit keeping its domains' translations itself — and `stopped` and `refused`, the functions behind it found mastering as it took over without a firmware window that were stopped and that would not stop) or stranded it, translating nothing and every function behind it told to stop (`unmatched`, `no_registers`, `unsnooped`, `exhausted`, `unconfirmed`, `hardware`, `refused`, with `stopped` and `refused`); `faults_unrouted` with a `reason` when its faults cannot be served (`unactivated`: the interrupt controller has nothing to give its wired line; `untriggerable`: it cannot sense the line as the tree states; `no_line`: no line the platform describes and no message the unit can raise) |
 | `DmaUnitsMalformed` | 4104 | the units' firmware table was malformed; `family` (`vt-d`, `amd-vi`, `virtio-iommu`) and `outcome`: `withheld` (no PCI function published) or `unconfined` (published untranslated, as `iommu.malformed=unconfined` asked) |
@@ -590,13 +605,14 @@ scan's `stopped` and `refused`, and publishes nothing.
 API, behind `CAP_SYSINFO_HW` and audited: each discovered unit — its family,
 whether it translates or why not, how it raises its faults, where its
 translations live, the owners and firmware streams it holds, and its faults
-recorded, dropped past its budget, and the streams a storm silenced since
-boot — then each isolation group an owner holds, and each node a unit
-translates for an owner with its owner's generation and standing and what
-its domain maps (`DMA_UNITS`, `DMA_GROUPS`, `DMA_NODES`; [the sysinfo
-ABI](../abi/sysinfo.md)). The kernel reads each owner's state under that
-owner's lock alone, one owner at a time, so a listing holds nothing an
-adoption or a carve needs and waits only on the owner it is reading.
+recorded, dropped past its budget or lost to a full queue, and the streams a
+storm silenced since boot — then each isolation group an owner holds, and
+each node a unit translates for an owner with its owner's generation and
+standing and what its domain maps (`DMA_UNITS`, `DMA_GROUPS`, `DMA_NODES`;
+[the sysinfo ABI](../abi/sysinfo.md)). The kernel reads each owner's state
+under that owner's lock alone, one owner at a time, so a listing holds
+nothing an adoption or a carve needs and waits only on the owner it is
+reading.
 
 ## What remains
 

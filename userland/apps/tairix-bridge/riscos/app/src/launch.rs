@@ -12,11 +12,11 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 
 use tairix_abi::fs::{RISCOS_BOOT_FILE, RISCOS_RUN_FILE};
 use tairix_abi::window_ipc::RiscOsProfile;
 use tairix_fsmeta::preset::acorn;
+use tairix_riscos_filing::boot::RUN;
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_session::protocol::Platform;
@@ -109,9 +109,6 @@ pub fn lines(
     Some(lines)
 }
 
-/// What a file is run with.
-pub const RUN: &[u8] = b"Run ";
-
 /// `Run HostFS::<disc>.$.<leaf>`, then `parameters` where there are any.
 fn run_in(disc: &[u8], leaf: &str, parameters: &[u8]) -> Option<Vec<u8>> {
     let gap: &[u8] = if parameters.is_empty() { b"" } else { b" " };
@@ -155,26 +152,37 @@ pub const fn platform(machine: Option<Machine>, isolated: bool, profile: Option<
 /// The applications among `folders`, the directories of a `!Boot.Resources`
 /// by their TAIRiX names, in the order HostFS lists them, which is
 /// `FileCore`'s: the first `most`, and how many more were left out. A name
-/// RISC OS could not hold is none of them.
+/// RISC OS could not hold is none of them. Each name is crossed to its RISC
+/// OS leaf once. `None` where there was no memory to order them.
 #[must_use]
 pub fn boot_resources<T>(
-    mut folders: Vec<T>,
+    folders: Vec<T>,
     name: impl Fn(&T) -> &str,
     most: usize,
-) -> (Vec<T>, usize) {
-    let leaf = |folder: &T| acorn::listed_as(name(folder));
-    let application =
-        |folder: &T| leaf(folder).is_some_and(|leaf| leaf.as_bytes().first() == Some(&b'!'));
-    folders.retain(application);
-    folders.sort_unstable_by(|a, b| match (leaf(a), leaf(b)) {
-        (Some(left), Some(right)) => {
-            acorn::name_order(left.as_bytes(), right.as_bytes()).then_with(|| name(a).cmp(name(b)))
+) -> Option<(Vec<T>, usize)> {
+    let mut listed = Vec::new();
+    if !tairix_util::fallible::reserve(&mut listed, folders.len()) {
+        return None;
+    }
+    for folder in folders {
+        let Some(leaf) = acorn::listed_as(name(&folder)) else {
+            continue;
+        };
+        if leaf.as_bytes().first() == Some(&b'!') {
+            listed.push((leaf, folder));
         }
-        _ => Ordering::Equal,
+    }
+    listed.sort_unstable_by(|(left, a), (right, b)| {
+        acorn::name_order(left.as_bytes(), right.as_bytes()).then_with(|| name(a).cmp(name(b)))
     });
-    let left_out = folders.len().saturating_sub(most);
-    folders.truncate(most);
-    (folders, left_out)
+    let left_out = listed.len().saturating_sub(most);
+    listed.truncate(most);
+    let mut chosen = Vec::new();
+    if !tairix_util::fallible::reserve(&mut chosen, listed.len()) {
+        return None;
+    }
+    chosen.extend(listed.into_iter().map(|(_, folder)| folder));
+    Some((chosen, left_out))
 }
 
 /// What a session is told of the boot resources it was not handed: `count`
@@ -186,6 +194,7 @@ pub fn left_out(count: usize, failed: Option<(&str, &str)>) -> Option<String> {
         (0, _) => return None,
         (1, Some((name, why))) => format!("{name} was left out: {why}"),
         (count, Some((name, why))) => format!("{count} were left out, among them {name}: {why}"),
+        (1, None) => String::from("1 was left out"),
         (count, None) => format!("{count} were left out"),
     })
 }
@@ -327,17 +336,39 @@ mod tests {
     #[test]
     fn boot_resources_are_the_applications_in_filecore_s_order_the_rest_counted() {
         let folders = vec!["!_Tools", "Loose", "!apps", "!Fonts", "!Cr\u{7}sh", "!Zap"];
-        let (chosen, left_out) = boot_resources(folders.clone(), |name| *name, 3);
+        let (chosen, left_out) = boot_resources(folders.clone(), |name| *name, 3).expect("room");
         assert_eq!(chosen, ["!apps", "!Fonts", "!Zap"]);
         assert_eq!(left_out, 1, "past the most");
-        let (all, none) = boot_resources(folders, |name| *name, 8);
+        let (all, none) = boot_resources(folders, |name| *name, 8).expect("room");
         assert_eq!(all, ["!apps", "!Fonts", "!Zap", "!_Tools"]);
         assert_eq!(none, 0);
+    }
+
+    /// Each folder's name is crossed to its RISC OS leaf once, however often
+    /// the sort compares it.
+    #[test]
+    fn each_boot_resource_s_name_is_crossed_once_for_its_order() {
+        let names: Vec<String> = (0..64).rev().map(|n| format!("!App{n:02}")).collect();
+        let folders: Vec<&str> = names.iter().map(String::as_str).collect();
+        let crossed = core::cell::Cell::new(0_usize);
+        let (chosen, left_out) = boot_resources(
+            folders,
+            |folder| {
+                crossed.set(crossed.get() + 1);
+                *folder
+            },
+            4,
+        )
+        .expect("room");
+        assert_eq!(crossed.get(), names.len());
+        assert_eq!(chosen, ["!App00", "!App01", "!App02", "!App03"]);
+        assert_eq!(left_out, 60);
     }
 
     #[test]
     fn the_boot_resources_left_out_are_counted_beside_the_first_that_failed() {
         assert_eq!(left_out(0, None), None);
+        assert_eq!(left_out(1, None).as_deref(), Some("1 was left out"));
         assert_eq!(left_out(3, None).as_deref(), Some("3 were left out"));
         let failed = Some(("!Fonts", "it could not be taken"));
         assert_eq!(

@@ -2,13 +2,13 @@
 //! driving its chips from supervisor mode, what they change shown from the
 //! next frame and what tier 1 does not model stopping them by name; and a
 //! session outside machine mode stopping a program that reaches for them
-//! where its layout lays nothing out.
+//! where the tables map nothing.
 
 mod common;
 
 use common::{
-    archimedes, call, run, screen_base, screen_size, shared, unframed, vdu, AWAIT_FRAME, ENTER_OS,
-    EXIT, RESULTS, USER_MODE,
+    archimedes, call, run, screen_base, screen_size, shared, show_from, unframed, vdu, AWAIT_FRAME,
+    CODE, ENTER_OS, EXIT, MODES, QUESTIONS, RESULTS, USER_MODE,
 };
 use tairix_riscos_arm::cpu::Unmodelled;
 use tairix_riscos_arm::mmu::PAGE_SIZE;
@@ -18,14 +18,14 @@ use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::layout::{MEMC_SCREEN_MOST, SHARED};
 use tairix_riscos_kernel::os::{Ended, Outcome};
 use tairix_riscos_kernel::swi::chunk::HOURGLASS;
-use tairix_riscos_kernel::swi::os::{BYTE, CHANGE_DYNAMIC_AREA, READ_VDU_VARIABLES, WORD};
+use tairix_riscos_kernel::swi::os::{
+    BYTE, CHANGE_DYNAMIC_AREA, READ_PALETTE, READ_VDU_VARIABLES, WORD,
+};
 use tairix_riscos_kernel::swi::WRITE_I;
 use tairix_riscos_machine::boundary::{place, Kind, Refusal, Why};
 use tairix_riscos_vdu::display::PointerView;
 use tairix_vdu::palette::vidc1_channel;
 
-/// Where a test asks the VDU drivers its questions.
-const QUESTIONS: u32 = 0xA000;
 /// VIDC1, written.
 const VIDC: u32 = place::VIDC.start;
 /// MEMC's `Vinit`, `Vstart`, `Vend` and `Cinit`, as A19 to A17 select them.
@@ -83,15 +83,6 @@ fn display_start(session: &mut Session) -> u32 {
         .os()
         .read_word(QUESTIONS + 8)
         .expect("its answer")
-}
-
-/// The screen shown started `offset` into screen memory, as `OS_Word` 22
-/// starts it.
-fn show_from(session: &mut Session, offset: u32) {
-    let mut block = [2; 5];
-    block[1..].copy_from_slice(&offset.to_le_bytes());
-    store(session, QUESTIONS, &block);
-    call(session, WORD, &[22, QUESTIONS]);
 }
 
 /// `bytes` stored at `at`.
@@ -560,6 +551,30 @@ fn the_first_frame_begins_from_what_the_drivers_set() {
 }
 
 #[test]
+fn vend_the_drivers_set_anew_mid_frame_is_what_a_program_s_change_of_it_is_from() {
+    let mut session = archimedes();
+    let end = screen_size(&mut session) + PAGE_SIZE - 16;
+    let code = [
+        ENTER_OS,
+        0xE3A0_0002, // MOV R0, #2
+        0xE3A0_1A01, // MOV R1, #&1000
+        0xEF00_002A, // SWI OS_ChangeDynamicArea: screen memory a page longer
+        0xE583_0000, // STR R0, [R3]
+        0xE584_0000, // STR R0, [R4]
+        EXIT,
+    ];
+    assert_eq!(
+        run(
+            &mut session,
+            &code,
+            &[0, 0, 0, memc(VEND, end), memc(VEND, end - 16)]
+        ),
+        Outcome::Ended(Ended::Exit { code: 0 }),
+        "Vend as the drivers set it for the longer screen, then changed once"
+    );
+}
+
+#[test]
 fn the_screen_is_shown_in_vidc1_s_four_bits_a_channel_and_its_border_colour() {
     let mut session = archimedes();
     vdu(
@@ -579,7 +594,7 @@ fn every_depth_shows_the_drivers_colours_at_vidc1_s_four_bits_a_channel() {
         let [_, r, g, b] = colour.to_be_bytes();
         u32::from_be_bytes([0, vidc1_channel(r), vidc1_channel(g), vidc1_channel(b)])
     };
-    for mode in [0, 1, 2, 9, 12, 13, 15] {
+    for mode in MODES {
         let mut session = archimedes();
         vdu(&mut session, &[22, mode]);
         assert_eq!(
@@ -720,6 +735,114 @@ fn the_hourglass_takes_the_cursor_until_a_program_points_cinit_again() {
     assert_eq!(width(&mut session), 32, "Cinit's again");
 }
 
+/// `EventV`'s number.
+const EVENT_V: u32 = 0x10;
+/// The colours [`CYCLE_COLOUR`] gives palette register 1 in turn.
+const GREEN: u32 = 0x0F0;
+const BLUE: u32 = 0xF00;
+/// An `EventV` claimant changing palette register 1 at each vertical sync
+/// event, as a program cycling a colour does: the events counted at R12, the
+/// colour words at R12 + 4 and R12 + 8 written in turn.
+const CYCLE_COLOUR: [u32; 13] = [
+    0xE330_0004, // TEQ R0, #4
+    0x11A0_F00E, // MOVNE PC, R14
+    0xE92D_0007, // STMFD R13!, {R0-R2}
+    0xE59C_1000, // LDR R1, [R12]
+    0xE281_1001, // ADD R1, R1, #1
+    0xE58C_1000, // STR R1, [R12]
+    0xE311_0001, // TST R1, #1
+    0x159C_2004, // LDRNE R2, [R12, #4]
+    0x059C_2008, // LDREQ R2, [R12, #8]
+    0xE3A0_0634, // MOV R0, #&3400000
+    0xE580_2000, // STR R2, [R0]
+    0xE8BD_0007, // LDMFD R13!, {R0-R2}
+    0xE1A0_F00E, // MOV PC, R14
+];
+
+/// A program claiming `EventV` with [`CYCLE_COLOUR`] and enabling the
+/// vertical sync event, then going on as `then` does, run to the end of its
+/// turn: no event yet, as no frame has passed.
+fn cycling_colour(session: &mut Session, then: &[u32]) {
+    let words = [0, vidc_word(1, GREEN), vidc_word(1, BLUE), 0];
+    session
+        .kernel
+        .os()
+        .write_words(RESULTS, &words)
+        .expect("its words");
+    let mut code = vec![
+        0xEF00_001F, // SWI OS_Claim
+        0xE3A0_000E, // MOV R0, #14
+        0xE3A0_1004, // MOV R1, #4
+        0xEF00_0006, // SWI OS_Byte
+    ];
+    code.extend(then);
+    let claimant = CODE + 4 * u32::try_from(code.len()).expect("short");
+    code.extend(CYCLE_COLOUR);
+    assert_eq!(
+        run(session, &code, &[EVENT_V, claimant, RESULTS]),
+        Outcome::Budget
+    );
+    assert_eq!(result(session, 0), 0, "no frame yet");
+}
+
+/// The colour palette register 1 shows, as `OS_ReadPalette` gives it.
+fn colour_1(session: &mut Session) -> u32 {
+    call(session, READ_PALETTE, &[1, 16]).r[2] & !0xFF
+}
+
+#[test]
+fn a_colour_cycled_on_the_vertical_sync_changes_once_for_frames_its_interrupt_came_late_for() {
+    let mut session = archimedes();
+    cycling_colour(&mut session, &[SPIN]);
+    session.pass_time(10);
+    assert_eq!(session.run(1000), Outcome::Budget, "no raster effect");
+    assert_eq!(
+        result(&mut session, 0),
+        1,
+        "one event for the frames passed before the interrupt was taken"
+    );
+    session.pass_time(2);
+    assert_eq!(session.run(1000), Outcome::Budget);
+    assert_eq!(result(&mut session, 0), 2, "the next frame's");
+    assert_eq!(
+        colour_1(&mut session),
+        0x00FF_0000,
+        "green from the frame after its event"
+    );
+}
+
+#[test]
+fn a_colour_cycled_on_the_vertical_sync_changes_once_when_a_program_held_its_interrupt() {
+    let mut session = archimedes();
+    cycling_colour(
+        &mut session,
+        &[
+            ENTER_OS,
+            0xEF00_0014, // SWI OS_IntOff
+            0xE59C_000C, // LDR R0, [R12, #12]: until the test says
+            0xE330_0000, // TEQ R0, #0
+            0x0AFF_FFFC, // BEQ back to the LDR
+            0xEF00_0013, // SWI OS_IntOn
+            SPIN,
+        ],
+    );
+    session.pass_time(10);
+    session
+        .kernel
+        .os()
+        .write_words(RESULTS + 12, &[1])
+        .expect("told");
+    assert_eq!(session.run(1000), Outcome::Budget, "no raster effect");
+    assert_eq!(
+        result(&mut session, 0),
+        1,
+        "one event for the interrupt held over the frames"
+    );
+    session.pass_time(2);
+    assert_eq!(session.run(1000), Outcome::Budget);
+    assert_eq!(result(&mut session, 0), 2, "the next frame's");
+}
+
 #[test]
 fn user_mode_reaching_for_the_chips_aborts_as_memc_answers_it() {
     let mut session = archimedes();
@@ -738,7 +861,29 @@ fn user_mode_reaching_for_the_chips_aborts_as_memc_answers_it() {
 }
 
 #[test]
-fn outside_machine_mode_a_program_reaching_for_the_chips_where_nothing_is_laid_out_stops() {
+fn outside_machine_mode_a_program_reaching_for_the_chips_where_nothing_is_mapped_stops() {
+    let mut session = shared();
+    assert_eq!(
+        run(
+            &mut session,
+            &[ENTER_OS, STORE_R1, EXIT],
+            &[VIDC, vidc_word(1, 0x0F0)]
+        ),
+        Outcome::Unmodelled(Unmodelled::Access {
+            address: VIDC,
+            write: true
+        })
+    );
+    let refusal = refused(&mut session, VIDC, true);
+    assert_eq!(
+        (refusal.register.kind(), refusal.why),
+        (Kind::Palette, Why::NotMachineMode),
+        "machine mode answers it"
+    );
+    assert_eq!(
+        refusal.to_string(),
+        "it wrote palette register 1 of VIDC1 at &3400000, which only machine mode models"
+    );
     let mut session = shared();
     let unlaid = SHARED.stacks.undefined.end;
     assert_eq!(
@@ -751,11 +896,12 @@ fn outside_machine_mode_a_program_reaching_for_the_chips_where_nothing_is_laid_o
     let refusal = refused(&mut session, unlaid, true);
     assert_eq!(
         (refusal.register.kind(), refusal.why),
-        (Kind::Translator, Why::NotMachineMode)
+        (Kind::Translator, Why::NotModelled),
+        "machine mode refuses it too, so none is offered"
     );
     assert_eq!(
         refusal.to_string(),
-        "it wrote the logical-to-physical address translator of MEMC at &3E40000, which only machine mode models"
+        "it wrote the logical-to-physical address translator of MEMC at &3E40000, which tier 2 of machine mode models"
     );
 }
 

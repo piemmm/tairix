@@ -4,7 +4,6 @@
 //! spawn, so none runs on the window loop. A session's HostFS is served on a
 //! worker of its own (`hostfs`).
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -24,7 +23,7 @@ use tairix_riscos_app::begin;
 use tairix_riscos_app::kept::SessionId;
 use tairix_riscos_app::launch::{self, Line, Rooted, Runs};
 use tairix_riscos_app::memory::{Plan, Unplanned};
-use tairix_riscos_app::opening::{Granted, GrantedApp, GrantedRun};
+use tairix_riscos_app::opening::{self, Granted, GrantedApp, GrantedRun};
 use tairix_riscos_app::provenance::Volume;
 use tairix_riscos_filing::boot::RESOURCES;
 use tairix_riscos_filing::hostfs::protocol::{Refusal, ROOTS_MOST};
@@ -35,9 +34,12 @@ use tairix_riscos_session::protocol::{Platform, ZONE_STORE_MOST};
 use tairix_riscos_session::ring::RING_BYTES;
 use tairix_rt::work::Worker;
 use tairix_rt::{Dir, File};
-use tairix_sandbox::rt::RtSessionChannel;
+use tairix_sandbox::rt::{draw_seed, RtSessionChannel, WaitSetReaper};
+use tairix_sandbox::session::SessionTransport;
 use tairix_sandbox::WorkerMemory;
 use tairix_util::defer::JobQueue;
+
+use crate::hostfs::{self, HostFsWorker};
 
 /// The file worker.
 pub type FileWorker = Worker<Held, Job, Done, JobQueue<Job, Done>>;
@@ -64,15 +66,18 @@ pub struct Held {
     resources: Option<Dir>,
     /// The zone store, once read and found sound.
     zone: Option<Arc<Vec<u8>>>,
+    /// What a session's worker still running at its end is reaped by.
+    reaper: Arc<WaitSetReaper>,
 }
 
 impl Held {
-    /// Nothing held yet.
-    pub const fn new() -> Self {
+    /// Nothing held yet, each session's worker reaped by `reaper`.
+    pub const fn new(reaper: Arc<WaitSetReaper>) -> Self {
         Self {
             documents: None,
             resources: None,
             zone: None,
+            reaper,
         }
     }
 }
@@ -244,8 +249,9 @@ impl Launch {
     }
 }
 
-/// The delegation `handle`, redeemed and closed, so it is not left pending.
-pub fn release(handle: u64) {
+/// The delegation `handle`, redeemed and closed here on the file worker, so it
+/// is not left pending.
+fn release(handle: u64) {
     drop(File::from_delegation(handle));
 }
 
@@ -262,19 +268,22 @@ pub struct Delivered {
 /// close of a descriptor waits on the loop.
 #[derive(Default)]
 pub struct Closing {
-    handles: Vec<u64>,
+    handles: Vec<File>,
     runs: Vec<Running>,
     apps: Vec<HandedApp>,
+    starts: Vec<Started>,
 }
 
 impl Closing {
-    /// The delegation `handle` to be let go: here where there is no room to
-    /// hold it.
+    /// The delegation `handle` let go: redeemed at once, as the desktop may
+    /// grant the same right again while it is pending and be handed this
+    /// handle back for it; closed here where there is no room to hold it.
     pub fn handle(&mut self, handle: u64) {
+        let Ok(file) = File::from_delegation(handle) else {
+            return;
+        };
         if self.handles.try_reserve(1).is_ok() {
-            self.handles.push(handle);
-        } else {
-            release(handle);
+            self.handles.push(file);
         }
     }
 
@@ -302,17 +311,37 @@ impl Closing {
         self.run(launch.runs);
     }
 
+    /// What `delivered` kept to run again, to be closed: its session has gone
+    /// or never started.
+    pub fn delivered(&mut self, delivered: Option<Delivered>) {
+        if let Some(kept) = delivered.and_then(|delivered| delivered.kept) {
+            self.run(kept);
+        }
+    }
+
+    /// `started`, a session's start gone no further, to be let go: here where
+    /// there is no room to hold it.
+    pub fn start(&mut self, started: Started) {
+        if self.starts.try_reserve(1).is_ok() {
+            self.starts.push(started);
+        } else {
+            started.let_go();
+        }
+    }
+
     /// Whether it holds nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.handles.is_empty() && self.runs.is_empty() && self.apps.is_empty()
+        self.handles.is_empty()
+            && self.runs.is_empty()
+            && self.apps.is_empty()
+            && self.starts.is_empty()
     }
 
-    /// Everything it holds closed, each delegation redeemed first so none is
-    /// left pending.
+    /// Everything it holds closed, and each start's worker ended.
     pub fn close(self) {
-        for handle in self.handles {
-            release(handle);
+        for started in self.starts {
+            started.let_go();
         }
     }
 }
@@ -388,8 +417,19 @@ pub struct Started {
     pub unbooted: Option<String>,
     /// The zone it starts in, where the store holds it.
     pub zone: Option<String>,
-    /// Its HostFS, for a worker of its own.
-    pub server: Box<Server<Dir>>,
+    /// Its HostFS's worker, holding its server, yet to be started.
+    pub hostfs: Arc<HostFsWorker>,
+    /// The key its caches hash under, drawn here: its sandboxed worker can
+    /// draw no random bytes.
+    pub cache_key: tairix_hash::HashSeed,
+}
+
+impl Started {
+    /// It let go before its worker was begun: the worker ended and reaped,
+    /// and what it was handed closed.
+    fn let_go(self) {
+        let _ = self.channel.dispose();
+    }
 }
 
 /// What a job came to.
@@ -530,6 +570,12 @@ fn unheld(refusal: Refusal) -> String {
 /// Why a launch could not be handed over for want of memory.
 const NO_MEMORY: &str = "there was no memory to hand it over";
 
+/// Why a session could not start for want of secure random bytes.
+const NO_RANDOM: &str = "no secure random bytes could be had";
+
+/// Why a session could not start for want of memory for its files.
+pub const UNKEPT_FILES: &str = "there was no memory to keep its files";
+
 fn untaken(err: i64) -> String {
     format!("it could not be taken ({})", Errno::from_syscall(err))
 }
@@ -593,10 +639,7 @@ fn take_launch(granted: Granted) -> Result<Launch, String> {
             claimant: None,
         } => Running::File {
             file,
-            claimant: booted
-                .iter()
-                .position(|app| app.role == RiscOsRole::Claimant)
-                .map(|at| booted.remove(at)),
+            claimant: opening::claimant(&mut booted, |app| app.role),
         },
         runs => runs,
     };
@@ -651,8 +694,11 @@ fn boot_resources(resources: &Dir) -> (Vec<HandedApp>, Option<String>) {
         }
     };
     entries.retain(|entry| entry.kind == Kind::Directory);
-    let (chosen, beyond) =
-        launch::boot_resources(entries, |entry| entry.name.as_str(), BOOT_RESOURCES_MOST);
+    let Some((chosen, beyond)) =
+        launch::boot_resources(entries, |entry| entry.name.as_str(), BOOT_RESOURCES_MOST)
+    else {
+        return (Vec::new(), Some(String::from(NO_MEMORY)));
+    };
     let mut apps = Vec::new();
     if !tairix_util::fallible::reserve(&mut apps, chosen.len()) {
         return (Vec::new(), Some(String::from(NO_MEMORY)));
@@ -746,8 +792,8 @@ fn started(held: &mut Held, start: &mut Start) -> Result<Started, String> {
         }
     }
     let mut seed = [0; 16];
-    tairix_rt::random_fill(&mut seed)
-        .map_err(|_| String::from("no secure random bytes could be had"))?;
+    tairix_rt::random_fill(&mut seed).map_err(|_| String::from(NO_RANDOM))?;
+    let cache_key = draw_seed().ok_or_else(|| String::from(NO_RANDOM))?;
     let epoch = u32::try_from(start.session).unwrap_or(u32::MAX);
     let mut server = Server::new(own, Vec::new(), seed, epoch);
     // Machine mode is the last place a program is run, so nothing is kept to
@@ -761,10 +807,13 @@ fn started(held: &mut Held, start: &mut Start) -> Result<Started, String> {
     let memory = WorkerMemory::Machine {
         bytes: plan.worker_bytes,
     };
-    let server =
-        try_box(server).map_err(|_| String::from("there was no memory to keep its files"))?;
+    let server = try_box(server).map_err(|_| String::from(UNKEPT_FILES))?;
+    let hostfs = hostfs::worker(server)
+        .and_then(|worker| tairix_collections::shared::try_arc(worker).ok())
+        .ok_or_else(|| String::from(UNKEPT_FILES))?;
     let channel = RtSessionChannel::launch(SPAWN_SELF, memory, share)
-        .map_err(|err| format!("its worker could not be started ({err})"))?;
+        .map_err(|err| format!("its worker could not be started ({err})"))?
+        .reaped_by(Arc::<WaitSetReaper>::clone(&held.reaper));
     Ok(Started {
         plan,
         platform,
@@ -772,6 +821,7 @@ fn started(held: &mut Held, start: &mut Start) -> Result<Started, String> {
         delivered,
         unbooted,
         zone,
-        server,
+        hostfs,
+        cache_key,
     })
 }

@@ -56,7 +56,9 @@ pub struct FrameRun {
 }
 
 impl FrameRun {
-    pub(crate) const fn bytes(self) -> u64 {
+    /// The bytes it spans.
+    #[must_use]
+    pub const fn bytes(self) -> u64 {
         IO_PAGE_SIZE << self.order
     }
 }
@@ -94,12 +96,7 @@ impl<'u> Domain<'u> {
         aperture: u64,
     ) -> Result<Self, IommuError> {
         let profile = unit.profile();
-        let reach_end = if profile.reach.input_bits >= 64 {
-            !(IO_PAGE_SIZE - 1)
-        } else {
-            1u64 << profile.reach.input_bits
-        };
-        let input_end = reach_end.min(aperture & !(IO_PAGE_SIZE - 1));
+        let input_end = Self::unit_aperture(unit, aperture);
         let output_limit = profile.reach.output_limit();
         if identity
             .iter()
@@ -153,6 +150,19 @@ impl<'u> Domain<'u> {
             )?;
         }
         Ok(domain)
+    }
+
+    /// The aperture [`Self::new`] asks `unit` for a domain within, for
+    /// `aperture`: rounded down to a page, held to the unit's reach.
+    #[must_use]
+    pub fn unit_aperture(unit: &dyn IommuUnit, aperture: u64) -> u64 {
+        let bits = unit.profile().reach.input_bits;
+        let reach_end = if bits >= 64 {
+            !(IO_PAGE_SIZE - 1)
+        } else {
+            1u64 << bits
+        };
+        reach_end.min(aperture & !(IO_PAGE_SIZE - 1))
     }
 
     /// The unit's handle for the domain.

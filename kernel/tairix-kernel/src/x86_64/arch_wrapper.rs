@@ -306,10 +306,12 @@ struct FlushCoherence {
 }
 
 impl tairix_kernel_iommu_api::TableCoherence for FlushCoherence {
-    fn write_back(&self, phys: u64, len: usize) {
-        // A table the kernel built lies in the direct map, so the refusal
-        // cannot arise for one.
-        let _ = tairix_arch_x86_64::paging::write_back(phys, len, self.line);
+    fn write_back(&self, phys: u64, len: usize) -> Result<(), tairix_kernel_iommu_api::IommuError> {
+        if tairix_arch_x86_64::paging::write_back(phys, len, self.line) {
+            Ok(())
+        } else {
+            Err(tairix_kernel_iommu_api::IommuError::Hardware)
+        }
     }
 }
 

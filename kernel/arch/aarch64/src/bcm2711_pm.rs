@@ -47,6 +47,8 @@ const PM_WINDOW: &[u8] = b"pm";
 const BRIDGE_WINDOW: &[u8] = b"rpivid_asb";
 const PM_WINDOW_LEN: u64 = PM_GRAFX as u64 + 4;
 const BRIDGE_WINDOW_LEN: u64 = ASB_V3D_MEMORY as u64 + 4;
+/// Each register is a 32-bit word, read and written whole.
+const REGISTER_ALIGN: u64 = core::mem::align_of::<u32>() as u64;
 
 /// How long a bridge has to acknowledge. Linux allows a microsecond; one
 /// whose clock is stopped never does.
@@ -238,11 +240,12 @@ fn window(
         .iter_strings()
         .position(|named| named == name)?;
     let (base, length) = translated_reg(node, depth, levels, index)?;
-    (length >= len).then_some(base)
+    (length >= len && base.is_multiple_of(REGISTER_ALIGN)).then_some(base)
 }
 
 /// The windows of the block `fdt` describes, or [`None`] for a tree with no
-/// such block or one whose windows are absent or too short.
+/// such block or one whose windows are absent, too short, or off a register's
+/// alignment.
 #[must_use]
 pub fn pm_windows(fdt: &Fdt<'_>) -> Option<PmWindows> {
     scan_translated(fdt, |node, levels, depth| {
@@ -268,9 +271,10 @@ pub struct VolatilePmMmio {
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 impl PmMmio for VolatilePmMmio {
     fn pm_read(&self, offset: usize) -> u32 {
-        // SAFETY: `offset` is one of this module's offsets, within the
-        // `PM_WINDOW_LEN` bytes `configure_from_fdt` checked the window
-        // spans and the direct map types as registers.
+        // SAFETY: `offset` is one of this module's word offsets, within the
+        // `PM_WINDOW_LEN` bytes from the word-aligned base `pm_windows`
+        // found, which `configure_from_fdt` checked the direct map types as
+        // registers at the same alignment.
         unsafe { core::ptr::read_volatile((self.pm + offset) as *const u32) }
     }
     fn pm_write(&self, offset: usize, value: u32) {

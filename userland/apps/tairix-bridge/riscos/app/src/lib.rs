@@ -30,6 +30,10 @@
 
 extern crate alloc;
 
+/// The bundle's name, its manifest's: its store path and its processes carry
+/// it, and its refusals are stated under it.
+pub const APP_NAME: &str = "TAIRiXBridge";
+
 pub mod bar;
 pub mod begin;
 pub mod debugger;
@@ -48,3 +52,17 @@ pub mod settings;
 pub mod slot;
 pub mod tasks;
 pub mod worker;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_bundle_s_name_is_its_manifest_s() {
+        let named = include_str!("../AppInfo.toml")
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("name = "));
+        assert_eq!(
+            named.map(|name| name.trim_matches('"')),
+            Some(super::APP_NAME)
+        );
+    }
+}

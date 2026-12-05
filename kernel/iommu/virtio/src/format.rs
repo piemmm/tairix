@@ -3,7 +3,7 @@
 
 use core::ops::Range;
 
-use tairix_kernel_iommu_api::{Access, Fault, FaultReason, IommuError, IO_PAGE_SIZE};
+use tairix_kernel_iommu_api::{Access, Direction, Fault, FaultReason, IommuError, IO_PAGE_SIZE};
 
 /// The device's feature bits.
 pub(crate) mod feature {
@@ -281,6 +281,7 @@ fn reserved_region(body: &[u8]) -> Result<Option<Range<u64>>, IommuError> {
 
 const FAULT_R_DOMAIN: u8 = 1;
 const FAULT_R_MAPPING: u8 = 2;
+const FAULT_F_READ: u32 = 1 << 0;
 const FAULT_F_WRITE: u32 = 1 << 1;
 const FAULT_F_ADDRESS: u32 = 1 << 8;
 
@@ -314,10 +315,17 @@ pub(crate) fn report(record: &[u8; FAULT_LEN]) -> Option<Report> {
     } else {
         u64::from_le_bytes(address) & !(IO_PAGE_SIZE - 1)
     };
+    let direction = if flags & FAULT_F_WRITE != 0 {
+        Some(Direction::Write)
+    } else if flags & FAULT_F_READ != 0 {
+        Some(Direction::Read)
+    } else {
+        None
+    };
     let fault = |reason| Fault {
         stream: u32_at(8),
         iova,
-        write: flags & FAULT_F_WRITE != 0,
+        direction,
         reason,
     };
     Some(match record[0] {
@@ -496,14 +504,17 @@ mod tests {
             Some(Report::Mapping(Fault {
                 stream: 0x10,
                 iova: 0x1234_5000,
-                write: true,
+                direction: Some(Direction::Write),
                 reason: FaultReason::Unmapped,
             }))
         );
         record[4..8].copy_from_slice(&0u32.to_le_bytes());
         assert!(
-            matches!(report(&record), Some(Report::Mapping(fault)) if fault.iova == 0 && !fault.write),
-            "an address left out reads as zero"
+            matches!(
+                report(&record),
+                Some(Report::Mapping(fault)) if fault.iova == 0 && fault.direction.is_none()
+            ),
+            "an address and a direction left out read as none"
         );
         record[2] = 1;
         assert_eq!(report(&record), None);

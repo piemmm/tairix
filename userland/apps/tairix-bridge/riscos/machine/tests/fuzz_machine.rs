@@ -24,7 +24,8 @@
 mod common;
 
 use common::{
-    archimedes, call, run, screen_base, screen_size, vdu, AWAIT_FRAME, ENTER_OS, EXIT, RESULTS,
+    archimedes, call, run, screen_base, screen_size, show_from, vdu, AWAIT_FRAME, ENTER_OS, EXIT,
+    MODES, RESULTS,
 };
 use tairix_fuzzseed::Prng;
 use tairix_riscos_arm::cpu::Unmodelled;
@@ -32,7 +33,7 @@ use tairix_riscos_arm::mmu::PAGE_SIZE;
 use tairix_riscos_filing::session::Session;
 use tairix_riscos_kernel::memory::layout::MEMC_SCREEN_MOST;
 use tairix_riscos_kernel::os::{Ended, Outcome};
-use tairix_riscos_kernel::swi::os::{CHANGE_DYNAMIC_AREA, WORD};
+use tairix_riscos_kernel::swi::os::CHANGE_DYNAMIC_AREA;
 use tairix_riscos_machine::boundary::{place, register_at, Kind, Register, Tier, Why};
 
 /// Runs a plain `cargo test` makes of the sweep.
@@ -45,11 +46,6 @@ const NEXT: u32 = 0xE8BC_0003;
 /// `STR`, `STRB`, `LDR` and `LDRB` of R1 at R0.
 const STORES: [u32; 2] = [0xE580_1000, 0xE5C0_1000];
 const LOADS: [u32; 2] = [0xE590_1000, 0xE5D0_1000];
-
-/// Modes of each depth VIDC1 shows, one showing each pixel twice.
-const MODES: [u8; 7] = [0, 1, 2, 9, 12, 13, 15];
-/// Where a run tells the VDU drivers where to show the screen from.
-const BASES: u32 = 0xA000;
 
 /// One access a program makes.
 #[derive(Clone, Copy, Debug)]
@@ -107,14 +103,7 @@ fn vary_screen(session: &mut Session, rng: &mut Prng) -> u32 {
         call(session, CHANGE_DYNAMIC_AREA, &[2, pages * PAGE_SIZE]);
     }
     let size = screen_size(session);
-    let mut block = [2; 5];
-    block[1..].copy_from_slice(&(rng.next_u32() % size).to_le_bytes());
-    session
-        .kernel
-        .os()
-        .write_bytes(BASES, &block)
-        .expect("the block");
-    call(session, WORD, &[22, BASES]);
+    show_from(session, rng.next_u32() % size);
     size
 }
 

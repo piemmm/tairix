@@ -4,7 +4,7 @@
 //! reads at a 4 KiB granule.
 
 use tairix_kernel_iommu_api::{
-    Access, Command, Fault, FaultReason, Pte, PteFormat, Stage, IO_PAGE_SIZE,
+    Access, Command, Direction, Fault, FaultReason, Pte, PteFormat, Stage, IO_PAGE_SIZE,
 };
 
 /// Bits of output address a table entry names at a 4 KiB granule without the
@@ -312,7 +312,7 @@ pub fn fault(record: &[u64; EVENT_WORDS]) -> Option<Fault> {
         } else {
             0
         },
-        write: addressed && record[1] & READ == 0,
+        direction: addressed.then_some(Direction::from_write(record[1] & READ == 0)),
         reason,
     })
 }

@@ -266,7 +266,7 @@ can never diverge in navigation semantics, listing policy, or look.
   own fail-closed navigation); a RISC OS application — a `!Name` directory
   anywhere but the catalog of attached volumes, whose entries are volumes — is
   named as `Activation::LaunchRiscOsApplication` for the caller to run where
-  it holds `!Run`, found as HostFS finds a name (`document::holds_run_file`),
+  it holds `!Run`, found as HostFS finds a name (`document::open_application`),
   and to show as a folder otherwise; a bundle is named as
   `Activation::LaunchBundle` for the caller to launch through the ordinary
   signed app-load gate; a file is named as `Activation::OpenFile` for the

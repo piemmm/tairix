@@ -430,8 +430,7 @@ impl<P: FdtPlatform> FdtDiscovery<'_, P> {
         push_link_requests(&self.fdt, node, DMA_BINDING, &mut hw);
         push_ddc_link(&self.fdt, node, &mut hw);
         push_link_requests(&self.fdt, node, CLOCK_BINDING, &mut hw);
-        push_supplies(&self.fdt, node, RESET_BINDING, &mut hw);
-        push_supplies(&self.fdt, node, POWER_DOMAIN_BINDING, &mut hw);
+        push_supplies(&self.fdt, node, &mut hw);
         if node.property("#sound-dai-cells").is_some() {
             push_codec_links(&self.fdt, node, id, &mut hw);
         }
@@ -608,39 +607,62 @@ const POWER_DOMAIN_BINDING: SupplyBinding = SupplyBinding {
     fact: HwResource::power_domain,
 };
 
-/// Push a fact for each entry of `node`'s `binding` list whose provider the
-/// walk emits with a specifier of at most one cell. An entry naming any other
-/// provider is framed and skipped; one whose provider cannot be found ends
-/// the list, as nothing after it can be framed.
-fn push_supplies(fdt: &Fdt<'_>, node: &Node<'_>, binding: SupplyBinding, hw: &mut HwNode) {
+const SUPPLY_BINDINGS: [SupplyBinding; 2] = [RESET_BINDING, POWER_DOMAIN_BINDING];
+
+/// Hand `take` the fact each entry of `node`'s `binding` list states, in
+/// order, answering how many: [`None`] where an entry names a phandle no node
+/// carries, a provider the walk does not emit or a specifier wider than one
+/// cell, or where `take` refuses one.
+fn stated_supplies(
+    fdt: &Fdt<'_>,
+    node: &Node<'_>,
+    binding: SupplyBinding,
+    take: &mut dyn FnMut(HwResource) -> bool,
+) -> Option<usize> {
     let Some(entries) = node.property(binding.list) else {
-        return;
+        return Some(0);
     };
-    let resolve = |phandle: u32| {
-        let (id, supplier) = match provider(fdt, phandle)? {
-            Provider::Emitted(id, supplier) => (Some(id), supplier),
-            Provider::Unusable(supplier) | Provider::Undescribed(supplier) => (None, supplier),
-        };
-        let cells = supplier.property(binding.cells)?;
-        if cells.value().len() != CELL_BYTES {
-            return None;
-        }
-        Some((id, cells.read_be_u32(0).ok()?))
-    };
+    let resolve = remembered(|phandle| {
+        let (id, _, cells) = provider_cells(fdt, phandle, binding.cells)?;
+        Some((id, cells))
+    });
+    let mut stated = 0;
     for entry in phandle_args(entries.value(), resolve) {
-        let Ok((id, specifier)) = entry else {
-            return;
-        };
+        let (id, specifier) = entry.ok()?;
         let index = match specifier.len() {
             0 => Some(0),
             1 => specifier.cells().next(),
             _ => None,
         };
-        if let (Some(id), Some(index)) = (id, index) {
-            if hw.push_resource((binding.fact)(id, index)).is_err() {
-                return;
-            }
+        if !take((binding.fact)(id?, index?)) {
+            return None;
         }
+        stated += 1;
+    }
+    Some(stated)
+}
+
+/// Push `node`'s reset and power-domain facts whole or not at all: a device
+/// stating a supply the walk cannot name, or more than the node has room for,
+/// states neither, so no reset is held for a device whose power the kernel
+/// cannot account for.
+fn push_supplies(fdt: &Fdt<'_>, node: &Node<'_>, hw: &mut HwNode) {
+    let room = HW_NODE_MAX_RESOURCES.saturating_sub(hw.resources().len());
+    let mut stated = 0;
+    let fits = &mut |_| {
+        stated += 1;
+        stated <= room
+    };
+    if SUPPLY_BINDINGS
+        .into_iter()
+        .any(|binding| stated_supplies(fdt, node, binding, fits).is_none())
+    {
+        return;
+    }
+    for binding in SUPPLY_BINDINGS {
+        stated_supplies(fdt, node, binding, &mut |fact| {
+            hw.push_resource(fact).is_ok()
+        });
     }
 }
 
@@ -669,17 +691,7 @@ fn push_link_requests(fdt: &Fdt<'_>, node: &Node<'_>, binding: LinkBinding, hw: 
         return;
     };
     let mut names = node.property(binding.names).map(|p| p.iter_strings());
-    // A node's entries usually all name one supplier, so the last
-    // resolution is kept rather than replayed.
-    let mut last: Option<(u32, (Supplier, u32))> = None;
-    let supplier = |phandle: u32| {
-        if let Some((_, known)) = last.filter(|&(seen, _)| seen == phandle) {
-            return Some(known);
-        }
-        let resolved = link_supplier(fdt, binding, phandle)?;
-        last = Some((phandle, resolved));
-        Some(resolved)
-    };
+    let supplier = remembered(|phandle| link_supplier(fdt, binding, phandle));
     for (index, entry) in (0..=u8::MAX).zip(phandle_args(entries.value(), supplier)) {
         let Ok((supplier, specifier)) = entry else {
             return;
@@ -720,15 +732,7 @@ fn push_link_requests(fdt: &Fdt<'_>, node: &Node<'_>, binding: LinkBinding, hw: 
 /// take: [`None`] where no node carries the phandle or it states no single
 /// cell count, so no entry naming it can be framed.
 fn link_supplier(fdt: &Fdt<'_>, binding: LinkBinding, phandle: u32) -> Option<(Supplier, u32)> {
-    let (id, node) = match provider(fdt, phandle)? {
-        Provider::Emitted(id, node) => (Some(id), node),
-        Provider::Unusable(node) | Provider::Undescribed(node) => (None, node),
-    };
-    let cells = node.property(binding.cells)?;
-    if cells.value().len() != CELL_BYTES {
-        return None;
-    }
-    let count = cells.read_be_u32(0).ok()?;
+    let (id, node, count) = provider_cells(fdt, phandle, binding.cells)?;
     let supplier = match id {
         None => Supplier::Absent,
         Some(_)
@@ -1075,16 +1079,7 @@ fn master_translation(
     let Some(iommus) = node.property("iommus") else {
         return MasterTranslation::Unnamed;
     };
-    // A master's entries usually all name one unit.
-    let mut last: Option<(u32, (Through, u32))> = None;
-    let unit = |phandle: u32| {
-        if let Some((_, unit)) = last.filter(|&(known, _)| known == phandle) {
-            return Some(unit);
-        }
-        let unit = translation_unit(fdt, phandle)?;
-        last = Some((phandle, unit));
-        Some(unit)
-    };
+    let unit = remembered(|phandle| translation_unit(fdt, phandle));
     let mut bypassed = false;
     for entry in phandle_args(iommus.value(), unit) {
         match entry {
@@ -1172,6 +1167,40 @@ pub fn provider<'a>(fdt: &Fdt<'a>, phandle: u32) -> Option<Provider<'a>> {
         }
     }
     None
+}
+
+/// The node `phandle` names, the id the walk gives it where it emits it, and
+/// the count its `cells` property states: [`None`] where no node carries the
+/// phandle or the property is not one cell, so no entry naming it can be
+/// framed.
+fn provider_cells<'a>(
+    fdt: &Fdt<'a>,
+    phandle: u32,
+    cells: &str,
+) -> Option<(Option<u32>, Node<'a>, u32)> {
+    let (id, node) = match provider(fdt, phandle)? {
+        Provider::Emitted(id, node) => (Some(id), node),
+        Provider::Unusable(node) | Provider::Undescribed(node) => (None, node),
+    };
+    let count = node.property(cells)?;
+    if count.value().len() != CELL_BYTES {
+        return None;
+    }
+    Some((id, node, count.read_be_u32(0).ok()?))
+}
+
+/// `resolve`, its last answer kept: a node's entries usually all name one
+/// provider, and resolving one replays the walk.
+fn remembered<T: Copy>(mut resolve: impl FnMut(u32) -> Option<T>) -> impl FnMut(u32) -> Option<T> {
+    let mut last: Option<(u32, T)> = None;
+    move |phandle| {
+        if let Some((_, known)) = last.filter(|&(seen, _)| seen == phandle) {
+            return Some(known);
+        }
+        let resolved = resolve(phandle)?;
+        last = Some((phandle, resolved));
+        Some(resolved)
+    }
 }
 
 /// Every node the walk emits with the id it gives it, in emission order — the
@@ -1442,15 +1471,7 @@ fn interrupt_parent<P: FdtPlatform>(
         let cells = u32::try_from(platform.interrupt_cells()).ok()?;
         return Some((InterruptParent::Root, cells));
     }
-    let (id, node) = match provider(fdt, phandle)? {
-        Provider::Emitted(id, node) => (Some(id), node),
-        Provider::Unusable(node) | Provider::Undescribed(node) => (None, node),
-    };
-    let cells = node.property("#interrupt-cells")?;
-    if cells.value().len() != CELL_BYTES {
-        return None;
-    }
-    let count = cells.read_be_u32(0).ok()?;
+    let (id, node, count) = provider_cells(fdt, phandle, "#interrupt-cells")?;
     let parent = match id {
         Some(id) if node.property(INTERRUPT_CONTROLLER).is_some() => {
             InterruptParent::Controller(id)
@@ -1487,15 +1508,7 @@ fn push_interrupts<P: FdtPlatform>(
             .unwrap_or_default()
     };
     if let Some(extended) = node.property("interrupts-extended") {
-        let mut last: Option<(u32, (InterruptParent, u32))> = None;
-        let resolve = |phandle: u32| {
-            if let Some((_, known)) = last.filter(|&(seen, _)| seen == phandle) {
-                return Some(known);
-            }
-            let resolved = interrupt_parent(fdt, platform, phandle)?;
-            last = Some((phandle, resolved));
-            Some(resolved)
-        };
+        let resolve = remembered(|phandle| interrupt_parent(fdt, platform, phandle));
         for (position, entry) in (0..=u8::MAX).zip(phandle_args(extended.value(), resolve)) {
             let Ok((parent, specifier)) = entry else {
                 return;
@@ -2857,11 +2870,10 @@ mod tests {
     }
 
     /// A block providing resets and power domains, and the devices naming
-    /// them: one through a disabled provider, one through a provider whose
-    /// specifiers take two cells.
+    /// them: one whose supplies are all the block's, and others each naming
+    /// one a disabled provider, a provider whose specifiers take two cells, a
+    /// provider the walk does not describe, or a phandle nothing carries.
     fn supply_tree() -> Vec<u8> {
-        let cells =
-            |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_be_bytes()).collect() };
         let mut b = FdtWriter::new();
         b.begin_node("");
         b.prop_u32("#address-cells", 1);
@@ -2883,47 +2895,190 @@ mod tests {
         b.prop_u32("#reset-cells", 2);
         b.prop_u32("phandle", 7);
         b.end_node();
+        b.begin_node("bare@3800");
+        b.prop_u32("#power-domain-cells", 1);
+        b.prop_u32("phandle", 8);
+        b.end_node();
         b.begin_node("gpu@4000");
         b.prop_str("compatible", "vendor,gpu");
-        b.prop("resets", &cells(&[6, 7, 1, 2, 5, 0]));
-        b.prop("power-domains", &cells(&[5, 1]));
+        b.prop_cells("resets", &[5, 0]);
+        b.prop_cells("power-domains", &[5, 1]);
         b.end_node();
-        b.begin_node("lost@5000");
-        b.prop_str("compatible", "vendor,lost");
-        b.prop("resets", &cells(&[99, 0, 5, 0]));
+        for (name, list, cells) in [
+            ("disabled@5000", "resets", &[6, 5, 0][..]),
+            ("wide@5100", "resets", &[7, 1, 2, 5, 0][..]),
+            ("bare@5200", "power-domains", &[8, 1][..]),
+            ("lost@5300", "resets", &[99, 0, 5, 0][..]),
+        ] {
+            b.begin_node(name);
+            b.prop_str(
+                "compatible",
+                &std::format!("vendor,dev-{}", &name[..name.len() - 5]),
+            );
+            b.prop_cells(list, cells);
+            if list == "resets" {
+                b.prop_cells("power-domains", &[5, 1]);
+            } else {
+                b.prop_cells("resets", &[5, 0]);
+            }
+            b.end_node();
+        }
+        b.end_node();
+        b.build()
+    }
+
+    #[test]
+    fn a_device_states_its_resets_and_power_domains_whole_or_not_at_all() {
+        let nodes = discover(&supply_tree());
+        let pm = by_key(&nodes, b"vendor,pm").id();
+        let gpu = by_key(&nodes, b"vendor,gpu");
+        assert_eq!(
+            gpu.resets().collect::<Vec<_>>(),
+            [(pm, 0)],
+            "its reset the block's"
+        );
+        assert_eq!(
+            gpu.power_domains().collect::<Vec<_>>(),
+            [(pm, 1)],
+            "its domain the block's"
+        );
+        for (device, why) in [
+            (
+                &b"vendor,dev-disabled"[..],
+                "a reset through a disabled provider",
+            ),
+            (b"vendor,dev-wide", "a reset two cells wide"),
+            (
+                b"vendor,dev-bare",
+                "a power domain no described provider holds",
+            ),
+            (
+                b"vendor,dev-lost",
+                "a reset through a phandle nothing carries",
+            ),
+        ] {
+            let node = by_key(&nodes, device);
+            assert_eq!(
+                node.resets().chain(node.power_domains()).count(),
+                0,
+                "{why} leaves the device stating neither"
+            );
+        }
+    }
+
+    /// A device whose `resets` names the block `resets` times, and whose
+    /// `power-domains` names the block either side of another provider.
+    fn many_supplies_tree(resets: usize) -> Vec<u8> {
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.begin_node("pm@1000");
+        b.prop_str("compatible", "vendor,pm");
+        b.prop_u32("#reset-cells", 1);
+        b.prop_u32("#power-domain-cells", 1);
+        b.prop_u32("phandle", 5);
+        b.end_node();
+        b.begin_node("power@3000");
+        b.prop_str("compatible", "vendor,power");
+        b.prop_u32("#power-domain-cells", 1);
+        b.prop_u32("phandle", 8);
+        b.end_node();
+        b.begin_node("gpu@4000");
+        b.prop_str("compatible", "vendor,gpu");
+        let mut cells = Vec::new();
+        for index in 0..resets {
+            cells.extend([5, u32::try_from(index).expect("a small index")]);
+        }
+        b.prop_cells("resets", &cells);
+        b.prop_cells("power-domains", &[5, 1, 8, 3, 5, 2]);
         b.end_node();
         b.end_node();
         b.build()
     }
 
     #[test]
-    fn a_device_s_resets_and_power_domains_name_the_block_providing_them() {
-        let nodes = discover(&supply_tree());
-        let pm = by_key(&nodes, b"vendor,pm").id();
+    fn a_device_stating_more_supplies_than_its_room_states_none() {
+        let room = HW_NODE_MAX_RESOURCES - 3;
+        let nodes = discover(&many_supplies_tree(room));
+        let (pm, power) = (
+            by_key(&nodes, b"vendor,pm").id(),
+            by_key(&nodes, b"vendor,power").id(),
+        );
         let gpu = by_key(&nodes, b"vendor,gpu");
-        let resets: Vec<(u32, u32)> = gpu
-            .resources()
-            .iter()
-            .filter_map(|r| r.reset_provider().ok())
-            .collect();
+        assert_eq!(gpu.resets().count(), room, "as many as its room holds");
         assert_eq!(
-            resets,
-            [(pm, 0)],
-            "a disabled provider's and a two-cell one's are framed and skipped"
+            gpu.power_domains().collect::<Vec<_>>(),
+            [(pm, 1), (power, 3), (pm, 2)],
+            "a provider named again after another is resolved again"
         );
-        let domains: Vec<(u32, u32)> = gpu
-            .resources()
-            .iter()
-            .filter_map(|r| r.power_domain_provider().ok())
-            .collect();
-        assert_eq!(domains, [(pm, 1)]);
-        assert!(
-            by_key(&nodes, b"vendor,lost")
-                .resources()
-                .iter()
-                .all(|r| r.reset_provider().is_err()),
-            "an unfound provider ends the list"
+        let nodes = discover(&many_supplies_tree(room + 1));
+        let gpu = by_key(&nodes, b"vendor,gpu");
+        assert_eq!(
+            gpu.resets().chain(gpu.power_domains()).count(),
+            0,
+            "one more states none"
         );
+    }
+
+    /// Providers stating their reset cell counts every way the walk meets.
+    fn cells_tree() -> Vec<u8> {
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.begin_node("pm@1000");
+        b.prop_str("compatible", "vendor,pm");
+        b.prop_u32("#reset-cells", 1);
+        b.prop_u32("phandle", 5);
+        b.end_node();
+        b.begin_node("off@2000");
+        b.prop_str("compatible", "vendor,off");
+        b.prop_str("status", "disabled");
+        b.prop_u32("#reset-cells", 2);
+        b.prop_u32("phandle", 6);
+        b.end_node();
+        b.begin_node("bare@3000");
+        b.prop_u32("#reset-cells", 0);
+        b.prop_u32("phandle", 7);
+        b.end_node();
+        b.begin_node("countless@4000");
+        b.prop_str("compatible", "vendor,countless");
+        b.prop_u32("phandle", 8);
+        b.end_node();
+        b.begin_node("wide@5000");
+        b.prop_str("compatible", "vendor,wide");
+        b.prop_cells("#reset-cells", &[0, 1]);
+        b.prop_u32("phandle", 9);
+        b.end_node();
+        b.begin_node("empty@6000");
+        b.prop_str("compatible", "vendor,empty");
+        b.prop("#reset-cells", &[]);
+        b.prop_u32("phandle", 10);
+        b.end_node();
+        b.end_node();
+        b.build()
+    }
+
+    #[test]
+    fn a_provider_s_cell_count_is_read_only_where_it_states_one_cell() {
+        let blob = cells_tree();
+        let pm = by_key(&discover(&blob), b"vendor,pm").id();
+        let fdt = Fdt::new(&blob).expect("valid fdt");
+        let read = |phandle| {
+            super::provider_cells(&fdt, phandle, "#reset-cells").map(|(id, _, cells)| (id, cells))
+        };
+        assert_eq!(read(5), Some((Some(pm), 1)), "an emitted provider");
+        assert_eq!(read(6), Some((None, 2)), "a disabled one has no id");
+        assert_eq!(read(7), Some((None, 0)), "nor has an undescribed one");
+        for (phandle, refused) in [
+            (99, "no node carries the phandle"),
+            (8, "no count is stated"),
+            (9, "the count is two cells"),
+            (10, "the count is empty"),
+        ] {
+            assert_eq!(read(phandle), None, "{refused}");
+        }
     }
 
     /// Two sound cards: one described on the card itself, its codec driving

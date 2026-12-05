@@ -1372,7 +1372,7 @@ fn exercise_window_ipc(bytes: &[u8]) {
     }
     if let Ok(entry) = decode_riscos_seen_reply(bytes) {
         let frame = encode_riscos_seen_reply(Ok(entry));
-        assert_eq!(Some(&frame[..]), bytes.get(..frame.len()));
+        assert_eq!(&frame[..], bytes);
     }
     // A catalog page walks a length-prefixed body, so a frame lying about
     // its own entries must refuse rather than read past it.
@@ -4132,6 +4132,7 @@ fn window_request_text_seeds() -> std::vec::Vec<WindowRequest> {
             )),
         },
         WindowRequest::TakeOpenTarget,
+        WindowRequest::OpenTargetsTaken,
         WindowRequest::TakeMenuText {
             window_id: 3,
             open_id: 11,

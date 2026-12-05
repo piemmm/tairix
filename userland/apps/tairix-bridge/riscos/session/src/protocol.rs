@@ -17,6 +17,7 @@
 
 use tairix_abi::font_ipc::{FamilyKey, FONT_FAMILY_KEY_LEN};
 use tairix_abi::zone::{is_zone_name, ZONE_NAME_MAX};
+use tairix_hash::HashSeed;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_arm::cpu::Unmodelled;
 use tairix_riscos_arm::mmu::PAGE_SIZE;
@@ -55,7 +56,8 @@ pub const MEMO_MOST: u32 = 1 << 12;
 /// context, flag and side, and its bytes.
 const RELAY_PAYLOAD: usize = RELAY_MOST + 1 + 4 + 4 + 1 + 1 + BYTES_PREFIX;
 /// The largest [`Begin`]: its tag, sizes and real time, its zone's flag,
-/// store and name, its keyboard, desktop font, pressure and platform.
+/// store and name, its keyboard, desktop font, pressure and platform, and
+/// its caches' key.
 const BEGIN_PAYLOAD: usize = 1
     + 3 * 4
     + 8
@@ -67,7 +69,8 @@ const BEGIN_PAYLOAD: usize = 1
     + FONT_FAMILY_KEY_LEN
     + 2
     + 1
-    + 1;
+    + 1
+    + HashSeed::LEN;
 /// The largest payload either side sends.
 pub const PAYLOAD_MOST: usize = if BEGIN_PAYLOAD > RELAY_PAYLOAD {
     BEGIN_PAYLOAD
@@ -181,6 +184,9 @@ pub struct Begin<'a> {
     pub pressure: PressureBand,
     /// What the session is.
     pub platform: Platform,
+    /// The key the session's caches hash what its guest chooses under. The
+    /// front end draws it: a canonical sandbox can draw no random bytes.
+    pub cache_key: HashSeed,
 }
 
 /// What a session is: RISC OS 5 in the layout that admits 26-bit code beside
@@ -813,6 +819,9 @@ fn put_begin<R: Room>(w: &mut Writer<R>, begin: &Begin<'_>) {
         Platform::Bits32 => tag::PLATFORM_32BIT,
         Platform::Machine(Machine::Archimedes) => tag::ARCHIMEDES,
     });
+    let (k0, k1) = begin.cache_key.words();
+    w.u64(k0);
+    w.u64(k1);
 }
 
 fn platform(r: &mut Reader<'_>) -> Result<Platform, WireError> {
@@ -848,6 +857,7 @@ fn begin<'a>(r: &mut Reader<'a>) -> Result<Begin<'a>, WireError> {
         font: font(r)?,
         pressure: pressure(r)?,
         platform: platform(r)?,
+        cache_key: HashSeed::from_words(r.u64()?, r.u64()?),
     };
     let whole_pages = slot_bytes != 0 && slot_bytes % PAGE_SIZE == 0;
     let ram_most = begin

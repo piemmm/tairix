@@ -67,7 +67,7 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP9.3 | The QPU compiler: selection, scheduling for the two ALUs and their latencies, register allocation over the accumulators and a register file divided among threads, the uniform stream; in the driver's compile sandbox, its output validated by the driver; a QPU model holding compiled programs to the software device | done |
 | GP9.4 | The V3D's MMU in the kernel: the unit inside the V3D's own window, `kernel/iommu/v3d`, a domain per context made current at the driver's request, and the V3D's power and reset held by the kernel | done |
 | GP9.4.1 | The Arch HAL's optional `DeviceReset` slice and its conformance vertical; the aarch64 port holding the BCM2711 PM block for the V3D's reset and AXI bridges, the block kernel-driven | done |
-| GP9.4.2 | `kernel/iommu/v3d`: flat tables under the address cap, superpage runs, a fault page per domain, the domain made current through a drain, the TLB's and the MMU cache's clean, faults from the sticky state; a register-level model, and the unit contract's conformance for a unit with one stream | done |
+| GP9.4.2 | `kernel/iommu/v3d`: flat tables under the address cap, superpage runs, a fault page per domain, the domain made current through a drain, the MMU cache's clean before the TLB's, faults from the sticky state; a register-level model, and the unit contract's conformance for a unit with one stream | done |
 | GP9.4.3 | Discovery and take-over: `resets` and `power-domains` read by the shared walk; a master its integrated family claims, the unit's page guarded and its one stream and group stated; the unit taken over with its master held in reset, and a master whose unit is not refused a driver; the aarch64 tables' coherence | done |
 | GP9.4.4 | Contexts and the reset at the driver's request: `dma_context_create`, carves into a context, `dma_context_select`, `dma_context_end`, `device_reset` with the driver's windows held; the ABI, its C view and the unit's System Information record | done |
 | GP9.5 | The V3D bound: the node enabled and given its DMA window and clock, the driver's `Run` on its windows and interrupt, binning and render jobs, copies, fills and updates through the tile buffer, cache maintenance and the reset on a hang, served on the Pi | planned |
@@ -1454,36 +1454,52 @@ settled decisions:
    A run aligned to 1 MiB or 64 KiB in both spaces maps as superpage or
    big-page entries, each still naming its own page. Each domain
    has a page of its own that an access it does not map is sent to, so no
-   context reads what another's faults wrote. Making a domain current drains
-   the GPU's memory traffic, points the MMU at the domain's table, cap and
-   page, cleans the TLB and the MMU's cache, and opens the traffic again —
-   once, a switch from one context to the next passing through no blocked
-   table; no domain current is a table mapping nothing. Entries are written
-   through the CPU's cache and cleaned to the point of coherency, since the
-   MMU's walks do not snoop it. The V3D's own caches sit ahead of the MMU, indexed by
-   device address, so whatever they write back is translated by the table
-   current then; the driver cleans them between contexts (GP9.5).
+   context reads what another's faults wrote: the page of no domain current
+   is scrubbed at every reset while the GPU is held, and a domain's before
+   it is freed. Making a domain current drains the GPU's memory traffic,
+   points the MMU at the domain's table, cap and page, cleans the MMU's
+   cache and then the TLB, which refills through it, each waited for, and
+   opens the traffic again — once, a switch from one context to the next
+   passing through no blocked table; no domain current is a table mapping
+   nothing. The MMU is repointed only so; a map into the current domain
+   writes its entries while the traffic flows and cleans the caches once,
+   however many runs the carve has. Entries are written through the CPU's
+   cache and cleaned to the point of coherency, since the MMU's walks do not
+   snoop it: a map whose entries cannot be written back is refused. The
+   V3D's own caches sit ahead of the MMU, indexed by device address, so
+   whatever they write back is translated by the table current then; the
+   driver cleans them between contexts (GP9.5).
 3. **A removal is confirmed by a drain.** An unmap from the current domain is
    confirmed, and its frames freed, only once the GPU's memory traffic has
-   been stopped with every access it began complete and the TLB and the MMU's
-   cache are clean; a domain not current is in neither. A drain the GPU never
-   completes confirms nothing: its stop stays requested, so it begins no
-   access, and what it removed is kept until a later drain completes or a
-   reset settles it. A context a switch may have left walked counts the
-   GPU's stream until then, and is not ended.
+   been stopped with every access it began complete; the caches are then
+   cleaned, and a clean or restart failing after leaves the traffic stopped,
+   reaching nothing, the removal confirmed no less. A domain not current is
+   in neither cache. A drain the GPU never completes confirms nothing: its
+   stop stays requested, so it begins no access, and what it removed is kept
+   until a later drain completes or a reset settles it. A context a switch
+   may have left walked counts the GPU's stream until then, and is not
+   ended.
 4. **Faults are drained at the driver's requests.** The GPU's interrupt and
    the hub's interrupt mask are its driver's — the hub and the cores share
    one line — so a drain resting on them would rest on the driver. The MMU
-   raises no interrupt: the kernel reads its sticky fault state, the address
-   and the client at every switch, removal, reset and the driver's end, and
-   records each fault against the stream as any unit's.
+   raises no interrupt: the unit reads its sticky fault state and the
+   refused address at every switch, removal, reset and the driver's end,
+   keeping eight between drains and counting any past them lost, and the
+   kernel drains them at each of the driver's requests, each removal and the
+   driver's end, recording each against the stream as any unit's. Only a
+   write violation says which way the access went. A stream the kernel
+   silences for a storm stays silenced, no context made current, until the
+   driver resets the device or ends.
 5. **The kernel holds the reset and the AXI bridges.** The Arch HAL's
    optional `DeviceReset` slice drives a reset a node's `resets` names where
    cycling it would defeat translation; the BCM2711 port drives the PM
    block's, the block kernel-driven so no driver is granted it. On the
    BCM2711 the V3D's power domain is that reset and the V3D's two AXI
-   bridges, the GRAFX domain staying the firmware's, and its `power-domains`
-   must name the same block or the unit is refused. From take-over the V3D
+   bridges, the GRAFX domain staying the firmware's: a `power-domains` the
+   V3D states must name the same block or the unit is refused, and one
+   stating none is taken over on its reset alone. Discovery records a
+   device's resets and power domains whole or not at all, so one naming a
+   supply the walk cannot name states neither, and its unit is refused. From take-over the V3D
    is held in reset with both bridges stopped, reaching nothing until its
    driver asks. A reset — the first one powers the device — holds it,
    releases it with its register bridge alone, sets the MMU up with no
@@ -1512,8 +1528,9 @@ settled decisions:
    driver. A node whose unit makes no domain current at its owner's request
    is refused a context. A context's table and page are charged against the
    driver's address-space limit until its grant leaves the table, ended or
-   revoked with its node; one minted after a removal's walk passed is
-   revoked at once.
+   revoked with its node, and the first context's once, from the driver's
+   first carve, select or reset, until it ends or its node leaves the tree;
+   one minted after a removal's walk passed is revoked at once.
 
 What the MMU, the PM block and the bridges do — the entry format, the address
 cap, the page for unmapped accesses, the sticky fault state, a bridge's stop

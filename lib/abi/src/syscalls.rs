@@ -2227,7 +2227,7 @@ pub const SYSCALLS: &[SyscallSpec] = &[
             AbiType::Unit,
         ],
         ret: AbiType::Errno,
-        required_capability: Some(CapabilityId::FS_ACCESS),
+        required_capability: None,
         // Rewrites persistent inode metadata; audited like fs_set_mode.
         audit: true,
     },
@@ -2268,7 +2268,7 @@ pub const SYSCALLS: &[SyscallSpec] = &[
             AbiType::Unit,
         ],
         ret: AbiType::Errno,
-        required_capability: Some(CapabilityId::FS_ACCESS),
+        required_capability: None,
         // Rewrites persistent inode metadata; audited like fs_set_mode.
         audit: true,
     },
@@ -4703,9 +4703,9 @@ mod tests {
         // descriptor may be backed by a node its holder opened, a resource
         // reference, or a delegation exercised under the grantor's captured
         // set, so the handler applies the backing-specific check. The
-        // attribute changes keep the gate because they act as the caller
-        // whatever descriptor names the node; the attribute reads act as a
-        // byte read through the descriptor does, so they are ungated. Mutators
+        // attribute reads act as a byte read through the descriptor does, and
+        // a change through a writing grant as a time change does, as the
+        // grant's identity, so all four are ungated. Mutators
         // are audited and the high-volume reads are not. Lock this down so a
         // refactor cannot loosen a gate or drop the audit on a mutator.
         for n in [
@@ -4732,8 +4732,6 @@ mod tests {
             SyscallNumber::FS_CHDIR,
             SyscallNumber::FS_SET_MODE,
             SyscallNumber::FS_SET_OWNER,
-            SyscallNumber::FS_ATTR_SET,
-            SyscallNumber::FS_ATTR_REMOVE,
             SyscallNumber::FS_SYMLINK,
             SyscallNumber::FS_REALPATH,
         ] {
@@ -4763,6 +4761,8 @@ mod tests {
             SyscallNumber::FS_LOCK_QUERY,
             SyscallNumber::FS_ATTR_GET,
             SyscallNumber::FS_ATTR_LIST,
+            SyscallNumber::FS_ATTR_SET,
+            SyscallNumber::FS_ATTR_REMOVE,
         ] {
             assert_eq!(
                 spec_for(n).unwrap().required_capability,

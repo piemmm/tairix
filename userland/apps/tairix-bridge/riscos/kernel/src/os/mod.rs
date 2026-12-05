@@ -249,8 +249,8 @@ pub struct Config {
     pub pressure: &'static (dyn tairix_reclaim::PressureGauge + 'static),
     /// Where the session's caches record what they decide.
     pub log: &'static (dyn tairix_log::Sink + Sync),
-    /// The key a session's cache hashes the keys a guest chooses under:
-    /// the host process's own, drawn from its CSPRNG.
+    /// The key a session's cache hashes the keys a guest chooses under,
+    /// drawn afresh for the session by the process that starts it.
     pub cache_key: tairix_hash::HashSeed,
     /// What the session does before its host waits in place for input or
     /// the clock, the guest drawing nothing more until it is woken: shows

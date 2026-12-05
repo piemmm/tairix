@@ -106,8 +106,13 @@ tairix-browse = { path = "../../../lib/browse", version = "=0.0.0" }
 # The one civil-date calendar (`CivilTime`): the taskbar clock breaks a
 # wall-clock instant into UTC calendar fields through the same decomposition
 # `ls`'s date column and the login clock read, never a second copy of the
-# day/minute arithmetic.
-tairix-fsmeta = { path = "../../../lib/fsmeta", version = "=0.0.0" }
+# day/minute arithmetic. And the one RISC OS name lookup a `!Boot` is found
+# by, as HostFS finds it.
+tairix-fsmeta = { path = "../../../lib/fsmeta", version = "=0.0.0", features = [
+    "tree",
+] }
+# The tree seam an application's folder is held as while its `!Boot` is found.
+tairix-fscopy = { path = "../../../lib/fscopy", version = "=0.0.0" }
 # The one shared filesystem name rule (plans/SYMLINKS.md S5): the desktop
 # validates a shortcut's name through `validate_file_name`, the same rule a
 # typed folder or rename name obeys, rather than carrying a second opinion
@@ -181,6 +186,10 @@ tairix-sandbox = { path = "../../../lib/sandbox", version = "=0.0.0" }
 tairix-soundtheme = { path = "../../../lib/soundtheme", version = "=0.0.0" }
 
 [dev-dependencies]
+# The in-memory tree the `!Boot` reader's tests find files in.
+tairix-fscopy = { path = "../../../lib/fscopy", version = "=0.0.0", features = [
+    "test-support",
+] }
 # The zone store's fixture of real zones and regions, which the clock's tests
 # read London and New York from.
 tairix-tz = { path = "../../../lib/tz", version = "=0.0.0", features = ["rt", "test-support"] }

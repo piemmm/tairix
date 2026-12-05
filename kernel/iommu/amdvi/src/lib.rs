@@ -37,8 +37,8 @@ use tairix_kernel_iommu_api::{
     drain_in_batches, reach_bits, wait_for, wait_within, Access, Binding, Bindings, Block, Clock,
     Command, CommandQueue, DomainId, DomainMap, Fault, FaultBatch, FaultRoute, FrameRun, Ids,
     InterruptRemapping, InterruptSource, InterruptTarget, Invalidator, IoPageTable, IommuError,
-    IommuUnit, PageSpan, QueueRegisters, Reach, Remapped, Table, TableMemory, UnitFunction,
-    UnitProfile, FAULT_QUEUE_RECORDS, MESSAGE_WINDOW, TABLE_BYTES,
+    IommuUnit, LostFaults, PageSpan, QueueRegisters, Reach, Remapped, Table, TableMemory,
+    UnitFunction, UnitProfile, FAULT_QUEUE_RECORDS, MESSAGE_WINDOW, TABLE_BYTES,
 };
 use tairix_sync::{SpinLock, SpinLockGuard};
 
@@ -131,6 +131,7 @@ pub struct AmdViUnit<'f, R: Registers> {
     enabled: AtomicBool,
     /// The event log, which the one drain at a time reads and blanks.
     events: SpinLock<Table>,
+    lost: LostFaults,
 }
 
 /// The register window, held for one access or one handshake, so a
@@ -262,6 +263,7 @@ impl<'f, R: Registers> AmdViUnit<'f, R> {
             domains: DomainMap::new(),
             enabled: AtomicBool::new(false),
             events: SpinLock::new(events),
+            lost: LostFaults::new(),
         };
         // From here the unit may hold the tables' addresses, so a failure
         // keeps them.
@@ -548,6 +550,7 @@ impl<'f, R: Registers> AmdViUnit<'f, R> {
         let status = regs.read64(regs::STATUS).unwrap_or(0);
         let _ = regs.write64(regs::STATUS, regs::STATUS_EVENT_INTERRUPT);
         if status & regs::STATUS_EVENT_OVERFLOW != 0 {
+            self.lost.count(1);
             // A log stops at an overflow; it restarts empty, as it now is.
             head = 0;
             if self.restart_event_log(&regs).is_err() {
@@ -800,6 +803,10 @@ impl<R: Registers> IommuUnit for AmdViUnit<'_, R> {
     }
 
     /// At most one log's worth of records per call.
+    fn take_lost_faults(&self) -> u64 {
+        self.lost.take()
+    }
+
     fn drain_faults(&self, sink: &mut dyn FnMut(Fault)) -> bool {
         drain_in_batches(EVENT_SLOTS, |batch| self.take_events(batch), sink)
     }

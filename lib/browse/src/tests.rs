@@ -6489,57 +6489,6 @@ fn a_link_to_a_risc_os_application_launches_it_where_it_lies() {
     );
 }
 
-/// A RISC OS application holds the `!Run` RISC OS runs it by whatever case
-/// its name is in and whatever filetype suffix it carries, found as HostFS
-/// finds one: by its own name first, and only where that finds nothing by the
-/// folder's listing, in which two names alike are none.
-#[test]
-fn an_application_s_run_file_is_found_as_hostfs_finds_one() {
-    use crate::document::holds_run_file;
-
-    fn listed(names: &[(&[u8], FileKind)]) -> Result<bool, Errno> {
-        let stream = encoded_stream(names);
-        holds_run_file(Err(Errno::NotFound), || Ok(stream))
-    }
-
-    let unread = || -> Result<Vec<u8>, Errno> { panic!("listed only where `!Run` is not") };
-    assert_eq!(holds_run_file(Ok(()), unread), Ok(true));
-    assert_eq!(
-        holds_run_file(Err(Errno::PermissionDenied), unread),
-        Err(Errno::PermissionDenied)
-    );
-    assert_eq!(
-        listed(&[
-            (b"!Boot", FileKind::Regular),
-            (b"!Run,feb", FileKind::Regular)
-        ]),
-        Ok(true),
-        "an Obey file named with its filetype"
-    );
-    assert_eq!(listed(&[(b"!RUN", FileKind::Regular)]), Ok(true));
-    assert_eq!(
-        listed(&[
-            (b"!Boot", FileKind::Regular),
-            (b"!Sprites", FileKind::Regular)
-        ]),
-        Ok(false),
-        "a folder holding none is a folder"
-    );
-    assert_eq!(
-        listed(&[(b"!run", FileKind::Regular), (b"!RUN", FileKind::Regular)]),
-        Ok(false),
-        "two alike are none HostFS would choose between"
-    );
-    assert_eq!(
-        holds_run_file(Err(Errno::NotFound), || Err(Errno::OutOfMemory)),
-        Err(Errno::OutOfMemory)
-    );
-    assert!(
-        holds_run_file(Err(Errno::NotFound), || Ok(vec![0xFF; 3])).is_err(),
-        "a listing that does not decode is no answer"
-    );
-}
-
 /// A volume the catalog of attached volumes lists is a volume whatever its
 /// title: one titled as an application is browsed into, never handed to RISC
 /// OS, and offers no folder view of an application.

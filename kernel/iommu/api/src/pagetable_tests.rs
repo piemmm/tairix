@@ -651,10 +651,11 @@ fn a_non_snooping_walker_has_every_touched_line_written_back() {
     // SAFETY: the test drives the recorder from one thread.
     unsafe impl Sync for Recorder {}
     impl TableCoherence for Recorder {
-        fn write_back(&self, phys: u64, len: usize) {
+        fn write_back(&self, phys: u64, len: usize) -> Result<(), IommuError> {
             let mut log = self.0.take();
             log.push((phys, len));
             self.0.set(log);
+            Ok(())
         }
     }
     let frames = HostFrames::new(0x1000_0000);
@@ -675,4 +676,67 @@ fn a_non_snooping_walker_has_every_touched_line_written_back() {
     assert_eq!(log[2], (root, 8), "then the entry pointing at it");
     assert_eq!(log[3], (child + 3 * 8, 8), "then the leaf");
     assert_eq!(log.len(), 4);
+}
+
+/// Answers as many write-backs as it is allowed, then refuses.
+struct Allowing(core::sync::atomic::AtomicUsize);
+
+impl TableCoherence for Allowing {
+    fn write_back(&self, _phys: u64, _len: usize) -> Result<(), IommuError> {
+        let allowed = self
+            .0
+            .fetch_update(
+                core::sync::atomic::Ordering::Relaxed,
+                core::sync::atomic::Ordering::Relaxed,
+                |left| left.checked_sub(1),
+            )
+            .is_ok();
+        if allowed {
+            Ok(())
+        } else {
+            Err(IommuError::Hardware)
+        }
+    }
+}
+
+/// An entry whose write-back is refused keeps its old value, so no eviction
+/// hands the walker what a refused map wrote: the map is refused, and one
+/// whose take-back is refused too is unconfirmed, its leaves kept.
+#[test]
+fn a_leaf_whose_write_back_is_refused_is_taken_back() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let frames = HostFrames::new(0x1000_0000);
+    let allowing = Allowing(core::sync::atomic::AtomicUsize::new(usize::MAX));
+    let mut table = IoPageTable::new(
+        TestFormat { large_leaves: true },
+        2,
+        TableMemory::new(&frames, Some(&allowing)),
+        reach(2, 0),
+    )
+    .unwrap();
+    table.map(0x3000, 0x7000, PAGE, Access::READ_WRITE).unwrap();
+    allowing.0.store(0, Relaxed);
+    assert_eq!(
+        table.map(0x4000, 0x8000, PAGE, Access::READ_WRITE),
+        Err(IommuError::Hardware)
+    );
+    assert_eq!(
+        table.translate(0x4000),
+        None,
+        "the refused leaf was taken back"
+    );
+    assert_eq!(table.translate(0x3000).map(|(phys, _)| phys), Some(0x7000));
+    allowing.0.store(1, Relaxed);
+    assert_eq!(
+        table.map(0x5000, 0x9000, 2 * PAGE, Access::READ_WRITE),
+        Err(IommuError::Unconfirmed),
+        "the first leaf could not be taken back"
+    );
+    assert_eq!(table.translate(0x6000), None);
+    assert_eq!(
+        table.translate(0x5000).map(|(phys, _)| phys),
+        Some(0x9000),
+        "a leaf whose removal was refused stays, as the walker may see it"
+    );
+    allowing.0.store(usize::MAX, Relaxed);
 }

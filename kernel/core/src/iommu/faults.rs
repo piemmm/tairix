@@ -1,6 +1,8 @@
-//! The fault service: one task per unit, woken by the unit's fault interrupt,
-//! that drains the unit's records, records each under the unit's budget, and
-//! silences a stream that storms.
+//! The fault service: each unit's records drained and recorded under its
+//! budget, a stream that storms silenced. A unit that raises an interrupt is
+//! drained by a task of its own the interrupt wakes; one whose master's
+//! interrupt is its driver's, at each of its owner's requests and as the
+//! kernel confirms what the owner freed or ends it.
 
 use alloc::boxed::Box;
 
@@ -8,8 +10,8 @@ use tairix_abi::blkio::FaultDomainState;
 use tairix_abi::{IrqHandle, MsiAllocation};
 use tairix_inline::ArrayVec;
 use tairix_kernel_iommu_api::{
-    Clock, Fault, FaultBudget, FaultLimits, FaultReason, FaultRoute, FaultVerdict, IommuUnit,
-    FAULT_QUEUE_RECORDS,
+    Clock, Direction, Fault, FaultBudget, FaultLimits, FaultReason, FaultRoute, FaultVerdict,
+    IommuUnit, FAULT_QUEUE_RECORDS,
 };
 use tairix_kernel_irq::{IrqController, IrqTable, LineWait, WaitOutcome};
 use tairix_kernel_sched_api::TaskId;
@@ -116,31 +118,36 @@ impl Translation {
         env: &FaultEnv,
         admit: &mut impl FnMut(KernelServiceBody) -> Option<TaskId>,
     ) -> Result<(), &'static str> {
+        let unit = self.units[index].unit;
+        let wired = match self.units[index].faults {
+            FaultSignal::Wired(wired) => Some(wired),
+            FaultSignal::Message => None,
+            FaultSignal::Unheard => return Err("no_line"),
+            // Drained at its owner's requests, under a budget made at its
+            // first drain.
+            FaultSignal::Requests => {
+                self.units[index].requested.0.lock().clock = Some(env.clock);
+                self.units[index].counts.note_heard(true);
+                return Ok(());
+            }
+        };
         let mut budget =
             FaultBudget::new(FAULT_LIMITS, env.clock.now_ns()).map_err(|_| "exhausted")?;
-        let unit = self.units[index].unit;
-        let (line, route, trigger, vector) = match self.units[index].faults {
-            FaultSignal::Wired(wired) => (
+        let (line, route, trigger, vector) = if let Some(wired) = wired {
+            (
                 wired.line,
                 FaultRoute::Wired { place: wired.place },
                 Some(wired.trigger),
                 None,
-            ),
-            FaultSignal::Message => {
-                let msi = env.msi.ok_or("no_vector")?;
-                let vector = msi.allocate().map_err(|_| "no_vector")?;
-                let route = FaultRoute::Message {
-                    address: vector.address,
-                    data: vector.data,
-                };
-                (vector.line, route, None, Some((msi, vector)))
-            }
-            FaultSignal::Unheard => return Err("no_line"),
-            // Drained at each of its owner's requests, on the owner's thread.
-            FaultSignal::Requests => {
-                self.units[index].counts.note_heard(true);
-                return Ok(());
-            }
+            )
+        } else {
+            let msi = env.msi.ok_or("no_vector")?;
+            let vector = msi.allocate().map_err(|_| "no_vector")?;
+            let route = FaultRoute::Message {
+                address: vector.address,
+                data: vector.data,
+            };
+            (vector.line, route, None, Some((msi, vector)))
         };
         let mut held = FaultInterrupt {
             table: env.table,
@@ -224,28 +231,36 @@ impl Translation {
         }
     }
 
-    /// Drain unit `index`'s records at its owner's request, charging each to
-    /// the budget of a unit whose master's interrupt is its driver's; any
-    /// other unit's faults are its interrupt's.
-    pub(crate) fn drain_requested(&self, index: usize, clock: &dyn Clock) {
+    /// Drain unit `index`'s records where its master's interrupt is its
+    /// driver's, charging each pass and each record to its budget: at most a
+    /// window's drains a call, so no caller is held for good. Any other unit's
+    /// faults are its interrupt's, and a unit whose faults are not served yet
+    /// keeps its records.
+    pub(crate) fn drain_requested(&self, index: usize) {
         let Some(unit) = self.units.get(index) else {
             return;
         };
         if unit.faults != FaultSignal::Requests {
             return;
         }
-        let now = clock.now_ns();
-        let mut slot = unit.requested.0.lock();
-        let budget = match slot.as_mut() {
+        let mut requested = unit.requested.0.lock();
+        let Some(clock) = requested.clock else {
+            return;
+        };
+        let budget = match requested.budget.as_mut() {
             Some(budget) => budget,
-            None => match FaultBudget::new(FAULT_LIMITS, now) {
-                Ok(budget) => slot.insert(budget),
+            None => match FaultBudget::new(FAULT_LIMITS, clock.now_ns()) {
+                Ok(budget) => requested.budget.insert(budget),
                 Err(_) => return,
             },
         };
-        // A spent window leaves the records with the unit until it turns.
-        if budget.drain(now).is_ok() {
-            while self.drain_pass(index, budget, self.audit, clock) {}
+        for _ in 0..FAULT_LIMITS.drains {
+            // A spent window leaves the records with the unit until it turns.
+            if budget.drain(clock.now_ns()).is_err()
+                || !self.drain_pass(index, budget, self.audit, clock)
+            {
+                return;
+            }
         }
     }
 
@@ -259,7 +274,7 @@ impl Translation {
         clock: &dyn Clock,
     ) -> bool {
         let counts = &self.units[index].counts;
-        self.units[index].unit.drain_faults(&mut |fault| {
+        let more = self.units[index].unit.drain_faults(&mut |fault| {
             let charge = budget.charge(fault.stream, clock.now_ns());
             match charge.verdict {
                 FaultVerdict::Suppress => counts.note_dropped(),
@@ -276,7 +291,14 @@ impl Translation {
                     self.contain(index, &fault, recorded, charge.suppressed, audit);
                 }
             }
-        })
+        });
+        // Reported with the next fault recorded, as one the budget suppressed.
+        let lost = self.units[index].unit.take_lost_faults();
+        if lost > 0 {
+            counts.note_lost(lost);
+            budget.count_lost(lost);
+        }
+        more
     }
 
     fn record(&self, index: usize, fault: &Fault, suppressed: u64, audit: &(dyn Sink + Sync)) {
@@ -388,7 +410,11 @@ fn audit_fault(
         field("iova", unsigned(at.fault.iova)),
         field(
             "access",
-            FieldValue::Str(if at.fault.write { "write" } else { "read" }),
+            FieldValue::Str(match at.fault.direction {
+                Some(Direction::Read) => "read",
+                Some(Direction::Write) => "write",
+                None => "unstated",
+            }),
         ),
         field("reason", FieldValue::Str(reason)),
         field("suppressed", unsigned(at.suppressed)),
@@ -431,4 +457,52 @@ fn unrouted(audit: &(dyn Sink + Sync), unit: u32, reason: &'static str) {
             },
         ],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use tairix_kernel_iommu_api::{Direction, Fault, FaultReason};
+    use tairix_log::Level;
+
+    use super::{audit_fault, Attribution};
+    use crate::audit::AuditEvent;
+    use crate::test_sink::TestSink;
+
+    /// A fault is recorded with the direction its unit stated, and as
+    /// unstated where the unit could not tell.
+    #[test]
+    fn a_fault_is_recorded_with_the_direction_its_unit_stated() {
+        for (direction, access) in [
+            (Some(Direction::Read), "read"),
+            (Some(Direction::Write), "write"),
+            (None, "unstated"),
+        ] {
+            let sink = TestSink::new();
+            let fault = Fault {
+                stream: 1,
+                iova: 0x1000,
+                direction,
+                reason: FaultReason::Unmapped,
+            };
+            let at = Attribution {
+                unit: 9,
+                node: None,
+                fault: &fault,
+                suppressed: 0,
+            };
+            audit_fault(
+                &sink,
+                AuditEvent::DmaTranslationFault,
+                Level::Warn,
+                &at,
+                None,
+            );
+            let recorded = sink.snapshot();
+            let stated = recorded
+                .first()
+                .and_then(|event| event.fields.iter().find(|(key, _)| key == "access"))
+                .map(|(_, value)| value.as_str());
+            assert_eq!(stated, Some(access));
+        }
+    }
 }

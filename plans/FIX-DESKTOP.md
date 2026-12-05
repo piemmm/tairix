@@ -1165,16 +1165,22 @@ Each stage is independently reviewable and must leave the whole-project
   delivers a `Resized` at it, which the app re-maps to.
 - **Bounded and coalesced.** One request of a kind per window is in flight; a
   newer one is held as the latest wanted (its parameters alone, not a request
-  frame) and posted when that one is answered. A resize asked while one is
-  unanswered makes no region (`Fitted::Deferred`) and its size is delivered
-  again once that one is answered.
+  frame) and posted when that one is answered. A resize asked while the
+  window's create or an earlier resize is unanswered makes no region
+  (`Fitted::Deferred`): the session may not yet have mapped the region that
+  request named, and the kernel tears a region down once its creator lets it
+  go. The window's size, or else its paint, is delivered again once that one
+  is answered.
 - **What stays a call** is DESK-29's: only what a context owing no frame
   asks.
 - **Proven by** the `lib/window` tests over a loopback that answers posts only
   when told: `a_posted_request_never_waits_on_the_session`,
   `a_posted_resize_is_served_before_the_present_that_follows_it`,
   `a_burst_of_one_kind_keeps_one_in_flight_and_ends_on_the_newest`,
-  `a_resize_asked_while_another_is_unanswered_is_delivered_again`, and the
+  `a_resize_asked_while_another_is_unanswered_is_delivered_again`,
+  `a_resize_asked_before_the_create_is_answered_waits_for_it`,
+  `a_change_behind_a_create_waiting_for_room_is_owed_once_it_is_answered`,
+  `a_refused_resize_owes_its_way_back_past_one_that_waited`, and the
   rewritten refusal tests (`resize_is_refused_fail_closed` among them). The
   Pi drag-resize witness is `plans/TEMPORARY.md` TMP-6.
 

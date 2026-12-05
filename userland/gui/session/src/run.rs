@@ -169,7 +169,6 @@ mod program {
         read_boot, ApplicationFolders, BootFound, BootRead, Delegations, Descriptor, DesktopRun,
         Handler, Handlers, KeptApplications, LaunchAsk, LaunchId, LaunchPart, LaunchWord, Launches,
         NoRiscOs, PartDesk, PartOpened, ProbedFolder, Registry, RiscOsHost, Runner, Runs,
-        LISTING_MAX,
     };
     use tairix_desktop_session::saver::{load_savers, SaverCatalog, SaverErrands, SaverMemory};
     use tairix_desktop_session::sound::{SoundAnswer, SoundJob, SoundSession};
@@ -253,7 +252,7 @@ mod program {
         WallpaperRenderFailure, WALLPAPER_PREPARATION_BYTES,
     };
     use tairix_sandbox::rt::{
-        serve_stdio, worker_role, RtLauncher, RtSessionChannel, SessionMembers,
+        serve_stdio, worker_role, RtLauncher, RtSessionChannel, SessionMembers, WaitSetReaper,
     };
     use tairix_sandbox::ParserSandbox;
     use tairix_soundtheme::{SoundSettings, UserChoices};
@@ -1292,7 +1291,7 @@ mod program {
     /// positions the slides feed offers are recorded in `slides`.
     struct SaverHosting<'a> {
         savers: &'a SaverCatalog,
-        reaper: &'a alloc::sync::Arc<ChildReaper>,
+        reaper: &'a alloc::sync::Arc<WaitSetReaper>,
         identity: (&'a str, &'a str),
         machine: (u16, u64),
         catalog: &'a [WallpaperName],
@@ -4081,7 +4080,7 @@ mod program {
         let mut saver: DesktopSaver = Screensaver::new(tairix_rt::LogSink);
         // The pipes of the saver drawing, watched in the directions it wants.
         let mut saver_members = SessionMembers::new(set, SAVER_READ_TOKEN, SAVER_WRITE_TOKEN);
-        let child_reaper = alloc::sync::Arc::new(ChildReaper::new(set));
+        let child_reaper = alloc::sync::Arc::new(WaitSetReaper::new(set, REAPED_TOKEN));
         // The screen capture and the recording it makes. What an earlier
         // session left mid-capture is named first.
         let mut capture = CaptureController::new(desktop.settings().capture);
@@ -4371,11 +4370,10 @@ mod program {
                     );
                 }
             }
+            let mut words = Vec::new();
             for (ask, target) in riscos_asks.drain(..) {
                 let mut parts = RiscOsParts(&listings);
-                riscos_launches.begin(ask, target, &mut parts, &mut |word| {
-                    riscos_word(word, &mut desktop);
-                });
+                riscos_launches.begin(ask, target, &mut parts, &mut |word| words.push(word));
             }
             if !riscos_launches.is_empty() {
                 riscos_launches.deliver(
@@ -4389,8 +4387,11 @@ mod program {
                     }),
                     &mut RtDocumentRelay,
                     shell.audit(),
-                    &mut |word| riscos_word(word, &mut desktop),
+                    &mut |word| words.push(word),
                 );
+            }
+            for word in words {
+                riscos_word(word, &mut windows, &mut shell, &mut compositor);
             }
             ask_boot_reads(&mut memory.riscos, &listings);
             // A System Monitor coming up is the demand for the monitor that
@@ -5553,8 +5554,11 @@ mod program {
                             },
                             (&mut shell, &mut compositor, &mut desktop),
                         ),
-                        FileAnswer::RiscOsPart(answer) => riscos_launches
-                            .answered(answer, &mut |word| riscos_word(word, &mut desktop)),
+                        FileAnswer::RiscOsPart(answer) => {
+                            riscos_launches.answered(answer, &mut |word| {
+                                riscos_word(word, &mut windows, &mut shell, &mut compositor);
+                            });
+                        }
                         FileAnswer::Boots(found) => adopt_boots(&mut memory.riscos, found),
                         FileAnswer::Documents { ask, opened } => settle_documents_folder(
                             &ask,
@@ -6739,25 +6743,6 @@ mod program {
             let text = tairix_rt::read_fd_to_end(file.fd(), most).map_err(Errno::from_syscall)?;
             Ok((text.len() <= most).then_some(text))
         }
-
-        fn names(&mut self, folder: &tairix_rt::Dir) -> Result<Vec<alloc::string::String>, Errno> {
-            let listing = folder
-                .read_all_within(LISTING_MAX)
-                .map_err(Errno::from_syscall)?;
-            let mut names = Vec::new();
-            for record in tairix_abi::fs::DirEntries::new(&listing) {
-                // A name that is not text is none a RISC OS leaf names.
-                let Ok(name) = core::str::from_utf8(record?.name) else {
-                    continue;
-                };
-                let name =
-                    tairix_util::fallible::concatenated(&[name]).ok_or(Errno::OutOfMemory)?;
-                if !tairix_util::fallible::push(&mut names, name) {
-                    return Err(Errno::OutOfMemory);
-                }
-            }
-            Ok(names)
-        }
     }
 
     /// What each `!Boot` of `reads` claims, read as data in a parser sandbox
@@ -6918,17 +6903,18 @@ mod program {
         }
     }
 
-    /// Tell the user `word` of a RISC OS launch: one the user ran from the
-    /// desktop not run is the desktop's own refusal to state, and anything
-    /// else is said on `stderr`.
-    fn riscos_word<S: DirectorySource>(word: LaunchWord, desktop: &mut Desktop<S>) {
+    /// Tell the user `word` of a RISC OS launch: one not run is stated as the
+    /// desktop's own refusal, wherever it was asked for, and anything else is
+    /// said on `stderr`.
+    fn riscos_word(
+        word: LaunchWord,
+        windows: &mut SessionWindows,
+        shell: &mut DesktopShell,
+        compositor: &mut Compositor,
+    ) {
         match word {
             LaunchWord::Note(note) => app::report(APP_NAME, note),
-            LaunchWord::Unrun {
-                refusal,
-                from_desktop: true,
-            } => desktop.refuse(refusal),
-            LaunchWord::Unrun { refusal, .. } => app::report_line(&refusal.line()),
+            LaunchWord::Unrun { refusal } => state_refusal(&refusal, windows, shell, compositor),
         }
     }
 
@@ -9815,7 +9801,7 @@ mod program {
     /// Spawns a saver bundle into the drawing sandbox, handed a region of its
     /// own the session maps too, and reaped by `reaper` once taken down.
     struct RtSaverLauncher<'a> {
-        reaper: &'a alloc::sync::Arc<ChildReaper>,
+        reaper: &'a alloc::sync::Arc<WaitSetReaper>,
     }
 
     impl SaverLauncher for RtSaverLauncher<'_> {
@@ -9830,67 +9816,8 @@ mod program {
             let region = tairix_rt::shm::SharedRegion::create(len).ok_or(Errno::OutOfMemory)?;
             let channel =
                 RtSessionChannel::launch_drawing(entry.as_bytes(), memory, threads, region.id())?
-                    .reaped_by(alloc::sync::Arc::<ChildReaper>::clone(self.reaper));
+                    .reaped_by(alloc::sync::Arc::<WaitSetReaper>::clone(self.reaper));
             Ok((channel, alloc::boxed::Box::new(OwnRegion(region))))
-        }
-    }
-
-    /// The children taken down while they still ran — savers and the recorder
-    /// — each a child member of the wait set until the kernel reports it
-    /// exited and it is reaped: a child given half the machine gives its
-    /// memory back in its own time, never on the key that dismissed it, and no
-    /// recording's end waits on its recorder's.
-    struct ChildReaper {
-        set: u64,
-        exiting: tairix_rt::sync::Mutex<alloc::vec::Vec<i64>>,
-    }
-
-    impl ChildReaper {
-        const fn new(set: u64) -> Self {
-            Self {
-                set,
-                exiting: tairix_rt::sync::Mutex::new(alloc::vec::Vec::new()),
-            }
-        }
-
-        /// Reap every child that has exited, and stop watching it.
-        fn collect(&self) {
-            self.exiting.lock().retain(|&pid| {
-                if tairix_rt::try_reap(pid) == tairix_abi::Reap::Running {
-                    return true;
-                }
-                #[allow(clippy::cast_sign_loss)] // a spawned child's pid is positive.
-                let _ = tairix_rt::waitset_ctl(
-                    self.set,
-                    WaitSetOp::Del,
-                    WaitSourceKind::Child,
-                    pid as u64,
-                    REAPED_TOKEN,
-                );
-                false
-            });
-        }
-    }
-
-    impl tairix_sandbox::Reaper for ChildReaper {
-        fn reap(&self, pid: i64) {
-            // One that cannot be watched is still reaped with every other
-            // exited child of the session, so it is never waited for here.
-            let mut exiting = self.exiting.lock();
-            if exiting.try_reserve(1).is_err() {
-                return;
-            }
-            #[allow(clippy::cast_sign_loss)] // a spawned child's pid is positive.
-            let watched = tairix_rt::waitset_ctl(
-                self.set,
-                WaitSetOp::Add,
-                WaitSourceKind::Child,
-                pid as u64,
-                REAPED_TOKEN,
-            ) == 0;
-            if watched {
-                exiting.push(pid);
-            }
         }
     }
 
@@ -10526,7 +10453,7 @@ mod program {
     /// the session's granted to its process alone, and reaped by `reaper`
     /// should it outlive its recording.
     struct RtRecorderHost<'a> {
-        reaper: &'a alloc::sync::Arc<ChildReaper>,
+        reaper: &'a alloc::sync::Arc<WaitSetReaper>,
         /// The session's own instance, which a recorder it starts is told to
         /// map its slots from.
         session: tairix_abi::ProcId,
@@ -10538,7 +10465,7 @@ mod program {
         type Transport = RtSessionChannel;
 
         fn launch(&mut self) -> Result<(RtSessionChannel, tairix_abi::ProcId), Errno> {
-            let reaper = alloc::sync::Arc::<ChildReaper>::clone(self.reaper);
+            let reaper = alloc::sync::Arc::<WaitSetReaper>::clone(self.reaper);
             let path = tairix_abi::recorder_ipc::RECORDER_RUN_PATH.as_bytes();
             let mut hex = [0u8; tairix_abi::PROC_ID_HEX_LEN];
             let session = self.session.write_hex(&mut hex).as_bytes();
@@ -10584,7 +10511,7 @@ mod program {
         saver: bool,
         files: &'a CaptureFileWorker,
         /// What a recorder still running when its recording ends is reaped by.
-        reaper: &'a alloc::sync::Arc<ChildReaper>,
+        reaper: &'a alloc::sync::Arc<WaitSetReaper>,
         clipboard: &'a mut tairix_desktop_session::clipboard::SessionClipboard<RtPayloadRegions>,
         producer: Option<&'a tairix_taskbar::Producer>,
         /// The one authorisation prompt, which a recording's sound is asked

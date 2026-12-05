@@ -208,10 +208,11 @@ closed there (`plans/WIRING.md` W18).
 A device whose reset turns off the translation unit inside it cannot leave
 that reset to its driver, which would then run it untranslated. `DeviceReset`
 (`kernel/arch/api::devreset`) is that reset, with the bridges carrying the
-device's traffic: `line` names the line a node's `resets` and `power-domains`
-facts reach where the port holds both, and a line is driven between three
-states — held in reset reaching nothing, released with its registers reachable
-and its memory traffic stopped, and open. `release` refuses a device whose
+device's traffic: `line` names the line a node's `resets` fact reaches where
+the port holds that reset and the node states no power domain or one the port
+holds with it, and a line is driven between three states — held in reset
+reaching nothing, released with its registers reachable and its memory traffic
+stopped, and open. `release` refuses a device whose
 register bridge never answers, its clock stopped, and holds it again; `drain`
 returns once every access the device began has completed, and one that does not
 leaves the stop requested for a later drain; an `open` that fails leaves the

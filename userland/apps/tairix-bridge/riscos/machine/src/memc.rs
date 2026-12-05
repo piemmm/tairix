@@ -169,6 +169,19 @@ impl Memc {
         self.shown = Some(video);
     }
 
+    /// The drivers having laid the buffer out anew mid-frame, `video` what
+    /// [`Memc::next`] gives now: Vstart and Vend, where the program has not
+    /// written them this frame, change from there, as a colour register the
+    /// drivers set does.
+    pub(crate) fn follow(&mut self, video: Video) {
+        let set = [video.buffer.start, video.buffer.end];
+        for ((began, changed), value) in self.began.iter_mut().zip(self.changed).zip(set) {
+            if changed.is_none() {
+                *began = value;
+            }
+        }
+    }
+
     /// What the last vertical sync latched.
     pub(crate) const fn shown(&self) -> Option<Video> {
         self.shown
