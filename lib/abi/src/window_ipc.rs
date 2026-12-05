@@ -223,10 +223,9 @@ pub enum HandOverTarget {
     /// A place inside the application, which a fresh instance takes as its
     /// one operand instead.
     Pane(PaneName),
-    /// A RISC OS application folder the caller opened, granted confined
-    /// beneath itself (`GRANT_SUBTREE`), to be run by the bundle claiming
-    /// RISC OS applications: its name is the folder's.
-    Application(HandOverDocument),
+    /// A RISC OS application folder the caller opened, to be run by the
+    /// bundle claiming RISC OS applications.
+    Application(HandOverApplication),
     /// A document the caller opened, to be opened with the RISC OS
     /// application the session's registry keeps under `application`, which
     /// the session answered the caller ([`WindowRequest::QueryRiscOsApplications`]).
@@ -288,6 +287,25 @@ pub type BundleRunPath = WideText<1, HAND_OVER_RUN_PATH_MAX, false>;
 /// carries the filesystem's component bound. Empty is legitimate: a
 /// hand-over may know the authority without knowing the name.
 pub type DocumentName = BoundedText<0, { crate::FS_NAME_MAX }>;
+
+/// A RISC OS application folder's own name, at most [`crate::FS_NAME_MAX`]
+/// bytes and never empty: what RISC OS runs it as.
+pub type ApplicationName = BoundedText<1, { crate::FS_NAME_MAX }>;
+
+/// The RISC OS application folder a [`WindowRequest::HandOverLaunch`] hands
+/// over: its name, and a one-shot delegation of the caller's access confined
+/// beneath it (`GRANT_SUBTREE`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct HandOverApplication {
+    /// The folder's own name.
+    pub name: ApplicationName,
+    /// The `fd_grant` handle the caller minted **to the session**, as a
+    /// [`HandOverDocument`]'s is.
+    pub grant: core::num::NonZeroU64,
+    /// Whether the folder may be written beneath, as a
+    /// [`HandOverDocument`]'s `writable` says of a document.
+    pub writable: bool,
+}
 
 /// Why an application's documents folder was not granted
 /// ([`WindowEvent::DocumentsFolderRefused`]).
@@ -1372,7 +1390,9 @@ impl AppMenuItem {
 
     /// This row drawing the sprite of the RISC OS application folder at
     /// `folder`, as the file manager draws that folder, falling back to its
-    /// symbol where the folder has none that will serve.
+    /// symbol where the folder has none that will serve: drawn under the
+    /// desktop's own identity with nothing read returned, as a
+    /// [`DragOwnIcon`] is.
     #[must_use]
     pub const fn with_icon_riscos_application(mut self, folder: IconPath) -> Self {
         self.icon = AppMenuIcon::RiscOsApplication(folder);
@@ -3518,10 +3538,12 @@ pub enum WindowRequest {
     ///
     /// Answered only for the desktop's file manager, whose *Open With* it
     /// fills and whose documents it runs: which applications a user keeps is
-    /// theirs.
+    /// theirs. [`Errno::Busy`] until the desktop knows its installed
+    /// programs, as every RISC OS registry request is: asked again, it is
+    /// answered.
     QueryRiscOsApplications {
-        /// The RISC OS filetype, at most `0xFFF`.
-        filetype: u16,
+        /// The RISC OS filetype.
+        filetype: Filetype,
     },
     /// Tell the desktop a file surface shows the RISC OS application folder
     /// `location` names — an `fd_grant_location` handle minted to the session
@@ -3536,7 +3558,7 @@ pub enum WindowRequest {
         /// The folder's location.
         location: u64,
     },
-    /// Keep `choices` as what the user chose for the RISC OS application the
+    /// Make `change` to what the user chose for the RISC OS application the
     /// registry keeps under `application`. Answered for the desktop's file
     /// manager and the bundle claiming RISC OS applications, with the entry's
     /// key and the choices it now holds, as a sighting is
@@ -3544,8 +3566,8 @@ pub enum WindowRequest {
     RememberRiscOsChoices {
         /// The registry's key.
         application: core::num::NonZeroU32,
-        /// The choices.
-        choices: RiscOsChoices,
+        /// The change.
+        change: RiscOsChoicesChange,
     },
     /// Ask the session to show the screensaver `document` describes, now, as
     /// a preview.
@@ -3762,16 +3784,22 @@ pub enum WindowRequest {
     /// icon-bar default, else has its most recent window raised — and answers
     /// [`HandOverOutcome`]: `Reached` when something took it, `NotRunning`
     /// when there was no instance to reach, so the caller launches the bundle
-    /// itself rather than the request silently doing nothing.
+    /// itself rather than the request silently doing nothing, and `Started`
+    /// when the session started one holding a RISC OS launch; a RISC OS
+    /// launch answers [`Errno::Busy`] until the desktop knows its installed
+    /// programs.
     ///
     /// **No authority crosses that the caller did not already hold.** The
-    /// session opens nothing: `document`'s grant is minted by the *caller*,
-    /// from a descriptor the caller opened under its own
+    /// session opens nothing for the caller: `document`'s grant is minted by
+    /// the *caller*, from a descriptor the caller opened under its own
     /// `CAP_FS_ACCESS`, to the session, which redeems it and hands it on
     /// with the first grantor's captured authority intact. There is
     /// deliberately no way to ask the session to open a path on an
     /// application's behalf — that would be the session lending its own,
-    /// larger reach.
+    /// larger reach. A RISC OS launch's resources and claimant are the
+    /// registry's, opened by the session for the system bundle running RISC
+    /// OS applications alone, and a claimant is named only by the file
+    /// manager.
     ///
     /// It carries no capability of its own: what it can do to the named
     /// bundle's instance is what the desktop does for the user when they
@@ -4103,10 +4131,9 @@ const OP_REMEMBER_RISCOS_CHOICES: u16 = 61;
 /// filetype.
 const QUERY_RISCOS_APPLICATIONS_WIRE_LEN: usize = REQUEST_HEADER_LEN + 2;
 /// Encoded length of a [`WindowRequest::RememberRiscOsChoices`]: the key,
-/// then the choices.
-const REMEMBER_RISCOS_CHOICES_WIRE_LEN: usize = REQUEST_HEADER_LEN + 4 + RiscOsChoices::WIRE_LEN;
-/// The highest RISC OS filetype.
-const RISCOS_FILETYPE_MAX: u16 = 0xFFF;
+/// then the change.
+const REMEMBER_RISCOS_CHOICES_WIRE_LEN: usize =
+    REQUEST_HEADER_LEN + 4 + RiscOsChoicesChange::WIRE_LEN;
 /// Wire operation discriminant of [`WindowRequest::TakeAppBarText`].
 const OP_TAKE_APP_BAR_TEXT: u16 = 48;
 /// Wire operation discriminant of [`WindowRequest::DropLanding`].
@@ -4858,10 +4885,10 @@ impl WindowRequest {
                 match target {
                     HandOverTarget::Bare => 0,
                     HandOverTarget::Document(doc)
-                    | HandOverTarget::Application(doc)
                     | HandOverTarget::RegisteredDocument { document: doc, .. } => {
                         doc.name.len_byte() as usize
                     }
+                    HandOverTarget::Application(folder) => folder.name.len_byte() as usize,
                     HandOverTarget::Pane(pane) => pane.len_byte() as usize,
                 },
             ),
@@ -5282,20 +5309,20 @@ impl WindowRequest {
     }
 
     /// Write a RISC OS registry request's operand block: the filetype asked
-    /// about, the location seen, or the key and the choices remembered. A
+    /// about, the location seen, or the key and the change remembered. A
     /// no-op for any other request.
     fn write_riscos_operands(&self, out: &mut [u8]) {
         match *self {
             Self::QueryRiscOsApplications { filetype } => {
-                put_u16(out, REQUEST_HEADER_LEN, filetype);
+                put_u16(out, REQUEST_HEADER_LEN, filetype.get());
             }
             Self::RiscOsApplicationSeen { location } => put_u64(out, 8, location),
             Self::RememberRiscOsChoices {
                 application,
-                choices,
+                change,
             } => {
                 put_u32(out, REQUEST_HEADER_LEN, application.get());
-                out[REQUEST_HEADER_LEN + 4..].copy_from_slice(&choices.to_wire());
+                out[REQUEST_HEADER_LEN + 4..].copy_from_slice(&change.to_wire());
             }
             _ => {}
         }
@@ -5735,10 +5762,8 @@ fn read_riscos_request(op: u16, bytes: &[u8]) -> Result<WindowRequest, Errno> {
     match op {
         OP_QUERY_RISCOS_APPLICATIONS => {
             exact_len(bytes, QUERY_RISCOS_APPLICATIONS_WIRE_LEN)?;
-            let filetype = read_u16(bytes, REQUEST_HEADER_LEN);
-            if filetype > RISCOS_FILETYPE_MAX {
-                return Err(Errno::OutOfRange);
-            }
+            let filetype =
+                Filetype::new(read_u16(bytes, REQUEST_HEADER_LEN)).ok_or(Errno::OutOfRange)?;
             Ok(WindowRequest::QueryRiscOsApplications { filetype })
         }
         OP_RISCOS_APPLICATION_SEEN => {
@@ -5749,12 +5774,12 @@ fn read_riscos_request(op: u16, bytes: &[u8]) -> Result<WindowRequest, Errno> {
         }
         OP_REMEMBER_RISCOS_CHOICES => {
             exact_len(bytes, REMEMBER_RISCOS_CHOICES_WIRE_LEN)?;
-            let mut choices = [0; RiscOsChoices::WIRE_LEN];
-            choices.copy_from_slice(&bytes[REQUEST_HEADER_LEN + 4..]);
+            let mut change = [0; RiscOsChoicesChange::WIRE_LEN];
+            change.copy_from_slice(&bytes[REQUEST_HEADER_LEN + 4..]);
             Ok(WindowRequest::RememberRiscOsChoices {
                 application: core::num::NonZeroU32::new(read_u32(bytes, REQUEST_HEADER_LEN))
                     .ok_or(Errno::OutOfRange)?,
-                choices: RiscOsChoices::from_wire(choices)?,
+                change: RiscOsChoicesChange::from_wire(change)?,
             })
         }
         _ => Err(Errno::OutOfRange),
@@ -5906,24 +5931,36 @@ fn read_preview_screensaver(bytes: &[u8]) -> Result<WindowRequest, Errno> {
 /// has to mean "absent"; a pane is named in the name's place, its own flag
 /// saying so.
 fn write_hand_over_operands(out: &mut [u8], run_path: &BundleRunPath, target: &HandOverTarget) {
-    fn granted(doc: &HandOverDocument, kind: u8) -> (u64, (&[u8], u8), u8) {
+    fn granted<const MIN: usize>(
+        name: &BoundedText<MIN, { crate::FS_NAME_MAX }>,
+        grant: core::num::NonZeroU64,
+        writable: bool,
+        kind: u8,
+    ) -> (u64, (&[u8], u8), u8) {
         (
-            doc.grant.get(),
-            (doc.name.as_str().as_bytes(), doc.name.len_byte()),
-            kind | if doc.writable { HAND_OVER_WRITABLE } else { 0 },
+            grant.get(),
+            (name.as_str().as_bytes(), name.len_byte()),
+            kind | if writable { HAND_OVER_WRITABLE } else { 0 },
         )
     }
     let path = run_path.as_str().as_bytes();
     let (grant, (name, name_len), flags) = match target {
         HandOverTarget::Bare => (0, (&[][..], 0), 0),
-        HandOverTarget::Document(doc) => granted(doc, 0),
+        HandOverTarget::Document(doc) => granted(&doc.name, doc.grant, doc.writable, 0),
         HandOverTarget::Pane(pane) => (
             0,
             (pane.as_str().as_bytes(), pane.len_byte()),
             HAND_OVER_PANE,
         ),
-        HandOverTarget::Application(folder) => granted(folder, HAND_OVER_APPLICATION),
-        HandOverTarget::RegisteredDocument { document, .. } => granted(document, 0),
+        HandOverTarget::Application(folder) => granted(
+            &folder.name,
+            folder.grant,
+            folder.writable,
+            HAND_OVER_APPLICATION,
+        ),
+        HandOverTarget::RegisteredDocument { document, .. } => {
+            granted(&document.name, document.grant, document.writable, 0)
+        }
     };
     let key = match target {
         HandOverTarget::RegisteredDocument { application, .. } => application.get(),
@@ -6486,18 +6523,26 @@ fn read_hand_over(bytes: &[u8]) -> Result<WindowRequest, Errno> {
     } else if let Some(grant) = core::num::NonZeroU64::new(grant) {
         let mut name_bytes = [0u8; crate::FS_NAME_MAX];
         name_bytes[..name.len()].copy_from_slice(name);
-        let granted = HandOverDocument {
-            name: DocumentName::from_wire(name_len, &name_bytes)?,
-            grant,
-            writable: flags & HAND_OVER_WRITABLE != 0,
-        };
-        match core::num::NonZeroU32::new(key) {
-            _ if application => HandOverTarget::Application(granted),
-            Some(application) => HandOverTarget::RegisteredDocument {
-                document: granted,
-                application,
-            },
-            None => HandOverTarget::Document(granted),
+        let writable = flags & HAND_OVER_WRITABLE != 0;
+        if application {
+            HandOverTarget::Application(HandOverApplication {
+                name: ApplicationName::from_wire(name_len, &name_bytes)?,
+                grant,
+                writable,
+            })
+        } else {
+            let granted = HandOverDocument {
+                name: DocumentName::from_wire(name_len, &name_bytes)?,
+                grant,
+                writable,
+            };
+            match core::num::NonZeroU32::new(key) {
+                Some(application) => HandOverTarget::RegisteredDocument {
+                    document: granted,
+                    application,
+                },
+                None => HandOverTarget::Document(granted),
+            }
         }
     } else {
         HandOverTarget::Bare
@@ -7855,6 +7900,46 @@ pub struct RiscOsChoices {
     pub machine: Option<RiscOsMachine>,
 }
 
+impl RiscOsProfile {
+    /// Its wire byte.
+    const fn wire(self) -> u8 {
+        match self {
+            Self::Declared => 0,
+            Self::Bits26 => 1,
+            Self::Bits32 => 2,
+        }
+    }
+
+    /// The profile `byte` encodes.
+    const fn of_wire(byte: u8) -> Result<Self, Errno> {
+        match byte {
+            0 => Ok(Self::Declared),
+            1 => Ok(Self::Bits26),
+            2 => Ok(Self::Bits32),
+            _ => Err(Errno::OutOfRange),
+        }
+    }
+}
+
+impl RiscOsMachine {
+    /// The wire byte of `machine`: zero for none.
+    const fn wire(machine: Option<Self>) -> u8 {
+        match machine {
+            None => 0,
+            Some(Self::Archimedes) => 1,
+        }
+    }
+
+    /// The machine `byte` encodes, none for zero.
+    const fn of_wire(byte: u8) -> Result<Option<Self>, Errno> {
+        match byte {
+            0 => Ok(None),
+            1 => Ok(Some(Self::Archimedes)),
+            _ => Err(Errno::OutOfRange),
+        }
+    }
+}
+
 impl RiscOsChoices {
     /// Encoded length.
     pub const WIRE_LEN: usize = 2;
@@ -7862,16 +7947,7 @@ impl RiscOsChoices {
     /// Its wire form: the profile, then the machine, zero for none.
     #[must_use]
     pub const fn to_wire(self) -> [u8; Self::WIRE_LEN] {
-        let profile = match self.profile {
-            RiscOsProfile::Declared => 0,
-            RiscOsProfile::Bits26 => 1,
-            RiscOsProfile::Bits32 => 2,
-        };
-        let machine = match self.machine {
-            None => 0,
-            Some(RiscOsMachine::Archimedes) => 1,
-        };
-        [profile, machine]
+        [self.profile.wire(), RiscOsMachine::wire(self.machine)]
     }
 
     /// The choices `wire` encodes.
@@ -7880,16 +7956,95 @@ impl RiscOsChoices {
     ///
     /// [`Errno::OutOfRange`] for a byte outside either closed set.
     pub const fn from_wire(wire: [u8; Self::WIRE_LEN]) -> Result<Self, Errno> {
+        match (
+            RiscOsProfile::of_wire(wire[0]),
+            RiscOsMachine::of_wire(wire[1]),
+        ) {
+            (Ok(profile), Ok(machine)) => Ok(Self { profile, machine }),
+            _ => Err(Errno::OutOfRange),
+        }
+    }
+}
+
+/// How a [`RiscOsChoicesChange`] changes whether the application runs in
+/// machine mode.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum RiscOsMachineChange {
+    /// Keep what is held.
+    #[default]
+    Keep,
+    /// Run it outside machine mode.
+    Off,
+    /// Run it in machine mode, on this machine.
+    On(RiscOsMachine),
+}
+
+/// A change to what the user chose for a RISC OS application: the choices it
+/// makes, each one it leaves alone kept as the registry holds it, so a change
+/// made in one place never undoes one made since in another.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct RiscOsChoicesChange {
+    /// The processor profile chosen, none to keep the one held.
+    pub profile: Option<RiscOsProfile>,
+    /// The machine mode chosen.
+    pub machine: RiscOsMachineChange,
+}
+
+impl RiscOsChoicesChange {
+    /// Encoded length.
+    pub const WIRE_LEN: usize = 2;
+
+    /// The wire byte of a choice the change keeps: outside both closed sets.
+    const KEEP: u8 = 0xFF;
+
+    /// `held` with the change made to it.
+    #[must_use]
+    pub fn applied_to(self, held: RiscOsChoices) -> RiscOsChoices {
+        RiscOsChoices {
+            profile: self.profile.unwrap_or(held.profile),
+            machine: match self.machine {
+                RiscOsMachineChange::Keep => held.machine,
+                RiscOsMachineChange::Off => None,
+                RiscOsMachineChange::On(machine) => Some(machine),
+            },
+        }
+    }
+
+    /// Its wire form: [`RiscOsChoices::to_wire`]'s, each choice kept `0xFF`.
+    #[must_use]
+    pub const fn to_wire(self) -> [u8; Self::WIRE_LEN] {
+        let profile = match self.profile {
+            Some(profile) => profile.wire(),
+            None => Self::KEEP,
+        };
+        let machine = match self.machine {
+            RiscOsMachineChange::Keep => Self::KEEP,
+            RiscOsMachineChange::Off => RiscOsMachine::wire(None),
+            RiscOsMachineChange::On(machine) => RiscOsMachine::wire(Some(machine)),
+        };
+        [profile, machine]
+    }
+
+    /// The change `wire` encodes.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfRange`] for a byte neither `0xFF` nor in its closed set.
+    pub const fn from_wire(wire: [u8; Self::WIRE_LEN]) -> Result<Self, Errno> {
         let profile = match wire[0] {
-            0 => RiscOsProfile::Declared,
-            1 => RiscOsProfile::Bits26,
-            2 => RiscOsProfile::Bits32,
-            _ => return Err(Errno::OutOfRange),
+            Self::KEEP => None,
+            byte => match RiscOsProfile::of_wire(byte) {
+                Ok(profile) => Some(profile),
+                Err(err) => return Err(err),
+            },
         };
         let machine = match wire[1] {
-            0 => None,
-            1 => Some(RiscOsMachine::Archimedes),
-            _ => return Err(Errno::OutOfRange),
+            Self::KEEP => RiscOsMachineChange::Keep,
+            byte => match RiscOsMachine::of_wire(byte) {
+                Ok(None) => RiscOsMachineChange::Off,
+                Ok(Some(machine)) => RiscOsMachineChange::On(machine),
+                Err(err) => return Err(err),
+            },
         };
         Ok(Self { profile, machine })
     }
@@ -10082,8 +10237,8 @@ pub struct RegisteredApplication {
     /// The registry's key, which a [`HandOverTarget::RegisteredDocument`]
     /// names it by.
     pub key: core::num::NonZeroU32,
-    /// Its folder's name. Never empty.
-    pub name: DocumentName,
+    /// Its folder's name.
+    pub name: ApplicationName,
     /// The folder its sprite is drawn from
     /// ([`AppMenuItem::with_icon_riscos_application`]); empty where its path
     /// is longer than an icon path may be.
@@ -10094,7 +10249,7 @@ impl RegisteredApplication {
     /// What a decode's slots hold before it fills them.
     pub const BLANK: Self = Self {
         key: core::num::NonZeroU32::MIN,
-        name: DocumentName::EMPTY,
+        name: ApplicationName::SLOT,
         icon: IconPath::EMPTY,
     };
 }
@@ -10156,10 +10311,10 @@ pub fn encode_riscos_applications_reply(
 ///
 /// * The refusal the session stated.
 /// * [`Errno::BufferTooSmall`] for a frame shorter than what it states.
-/// * [`Errno::OutOfRange`] for more applications than a reply holds, a zero
-///   key or an unnamed application.
-/// * [`Errno::LengthOutOfRange`] for bytes past the last application, or a
-///   name or path its validator refuses.
+/// * [`Errno::OutOfRange`] for more applications than a reply holds, or a
+///   zero key.
+/// * [`Errno::LengthOutOfRange`] for bytes past the last application, an
+///   unnamed application, or a name or path its validator refuses.
 pub fn decode_riscos_applications_reply<'o>(
     bytes: &[u8],
     out: &'o mut [RegisteredApplication; RISCOS_APPLICATIONS_MAX],
@@ -10183,11 +10338,8 @@ pub fn decode_riscos_applications_reply<'o>(
         let key = core::num::NonZeroU32::new(read_u32(head, 0)).ok_or(Errno::OutOfRange)?;
         let (name_len, icon_len) = (head[4], head[5]);
         at += RISCOS_APPLICATION_HEAD;
-        let name = read_riscos_field::<{ crate::FS_NAME_MAX }>(bytes, &mut at, name_len)?;
-        let icon = read_riscos_field::<ICON_PATH_MAX>(bytes, &mut at, icon_len)?;
-        if name.is_empty() {
-            return Err(Errno::OutOfRange);
-        }
+        let name = read_riscos_field::<1, { crate::FS_NAME_MAX }>(bytes, &mut at, name_len)?;
+        let icon = read_riscos_field::<0, ICON_PATH_MAX>(bytes, &mut at, icon_len)?;
         *slot = RegisteredApplication { key, name, icon };
     }
     if at != bytes.len() {
@@ -10198,11 +10350,11 @@ pub fn decode_riscos_applications_reply<'o>(
 
 /// The `len` bytes of text at `*at` in `bytes`, validated, `*at` moved past
 /// them.
-fn read_riscos_field<const MAX: usize>(
+fn read_riscos_field<const MIN: usize, const MAX: usize>(
     bytes: &[u8],
     at: &mut usize,
     len: u8,
-) -> Result<BoundedText<0, MAX>, Errno> {
+) -> Result<BoundedText<MIN, MAX>, Errno> {
     let end = *at + usize::from(len);
     let text = bytes.get(*at..end).ok_or(Errno::BufferTooSmall)?;
     let mut wire = [0; MAX];
@@ -10244,10 +10396,10 @@ pub fn encode_riscos_seen_reply(
 pub fn decode_riscos_seen_reply(
     bytes: &[u8],
 ) -> Result<(core::num::NonZeroU32, RiscOsChoices), Errno> {
+    crate::reply::decode_status_reply(bytes.get(..4).ok_or(Errno::BufferTooSmall)?)?;
     if bytes.len() < WINDOW_RISCOS_SEEN_REPLY_LEN {
         return Err(Errno::BufferTooSmall);
     }
-    crate::reply::decode_status_reply(&bytes[..4])?;
     let key = core::num::NonZeroU32::new(read_u32(bytes, 4)).ok_or(Errno::OutOfRange)?;
     Ok((key, RiscOsChoices::from_wire([bytes[8], bytes[9]])?))
 }
@@ -12504,9 +12656,10 @@ mod tests {
     const OPEN_MENU_ROWS_OFFSET: usize = OPEN_MENU_MENU_OFFSET + TITLED_MENU_ROWS;
 
     use super::{
-        decode_offered_file_reply, encode_offered_file_reply, RiscOsChoices, RiscOsMachine,
-        RiscOsProfile, RiscOsRole, OFFERED_FILE_REPLY_TEXT_OFFSET, OPEN_TARGET_CLAIMANT,
-        OPEN_TARGET_KIND_DOCUMENT, OPEN_TARGET_REPLY_CHOICES_END, OPEN_TARGET_REPLY_CHOICES_OFFSET,
+        decode_offered_file_reply, encode_offered_file_reply, RiscOsChoices, RiscOsChoicesChange,
+        RiscOsMachine, RiscOsMachineChange, RiscOsProfile, RiscOsRole,
+        OFFERED_FILE_REPLY_TEXT_OFFSET, OPEN_TARGET_CLAIMANT, OPEN_TARGET_KIND_DOCUMENT,
+        OPEN_TARGET_REPLY_CHOICES_END, OPEN_TARGET_REPLY_CHOICES_OFFSET,
         OPEN_TARGET_REPLY_FLAGS_OFFSET, OPEN_TARGET_REPLY_GRANT_OFFSET,
         OPEN_TARGET_REPLY_KIND_OFFSET, OPEN_TARGET_RUN, PLACE_DROPPED_GRANT_OFFSET,
         PLACE_DROPPED_NAME_LEN_OFFSET, WINDOW_OFFERED_FILE_REPLY_MAX,
@@ -13339,13 +13492,15 @@ mod tests {
         visit(WindowRequest::LockScreen);
         visit(WindowRequest::TakeZoneStore);
         visit(WindowRequest::RequestDocumentsFolder { window_id: 9 });
-        visit(WindowRequest::QueryRiscOsApplications { filetype: 0xFFF });
+        visit(WindowRequest::QueryRiscOsApplications {
+            filetype: crate::fs::Filetype::from_low_bits(0xFFF),
+        });
         visit(WindowRequest::RiscOsApplicationSeen { location: u64::MAX });
         visit(WindowRequest::RememberRiscOsChoices {
             application: core::num::NonZeroU32::MAX,
-            choices: super::RiscOsChoices {
-                profile: super::RiscOsProfile::Bits32,
-                machine: Some(super::RiscOsMachine::Archimedes),
+            change: super::RiscOsChoicesChange {
+                profile: Some(super::RiscOsProfile::Bits32),
+                machine: super::RiscOsMachineChange::On(super::RiscOsMachine::Archimedes),
             },
         });
         let words = |args: &[&str]| ElevateWords::new(args).expect("within bounds");
@@ -18167,7 +18322,11 @@ mod tests {
         };
         let application = WindowRequest::HandOverLaunch {
             run_path: sample_run_path(),
-            target: HandOverTarget::Application(granted("!Edit", 9, true)),
+            target: HandOverTarget::Application(super::HandOverApplication {
+                name: super::ApplicationName::new("!Edit").expect("a valid name"),
+                grant: core::num::NonZeroU64::new(9).expect("a handle"),
+                writable: true,
+            }),
         };
         assert_eq!(
             WindowRequest::from_bytes(&application.frame()),
@@ -18198,15 +18357,12 @@ mod tests {
         put_u32(&mut keyed_bare, HAND_OVER_KEY_OFFSET, 3);
         let mut ungranted_folder = bare();
         ungranted_folder[HAND_OVER_FLAGS_OFFSET] = HAND_OVER_APPLICATION;
-        let unnamed_folder = WindowRequest::HandOverLaunch {
+        let mut unnamed_folder = WindowRequest::HandOverLaunch {
             run_path: sample_run_path(),
-            target: HandOverTarget::Application(HandOverDocument {
-                name: DocumentName::new("").expect("empty"),
-                grant: core::num::NonZeroU64::new(9).expect("a handle"),
-                writable: false,
-            }),
+            target: HandOverTarget::Document(granted("", 9, false)),
         }
         .frame();
+        unnamed_folder[HAND_OVER_FLAGS_OFFSET] |= HAND_OVER_APPLICATION;
         for (frame, why) in [
             (keyed_folder, "a folder opens with no other application"),
             (keyed_bare, "a key with nothing to open"),
@@ -18223,7 +18379,9 @@ mod tests {
 
     #[test]
     fn the_registry_requests_refuse_a_filetype_past_risc_os_s_a_zero_key_or_unknown_choices() {
-        let query = WindowRequest::QueryRiscOsApplications { filetype: 0xAFF };
+        let query = WindowRequest::QueryRiscOsApplications {
+            filetype: crate::fs::Filetype::from_low_bits(0xAFF),
+        };
         assert_eq!(WindowRequest::from_bytes(&query.frame()), Ok(query));
         let mut past = query.frame();
         put_u16(&mut past, REQUEST_HEADER_LEN, 0x1000);
@@ -18232,16 +18390,42 @@ mod tests {
         let seen = WindowRequest::RiscOsApplicationSeen { location: 0 }.frame();
         assert_eq!(WindowRequest::from_bytes(&seen), Err(Errno::OutOfRange));
 
-        let remember = WindowRequest::RememberRiscOsChoices {
-            application: core::num::NonZeroU32::new(2).expect("a key"),
-            choices: RiscOsChoices::default(),
-        };
-        assert_eq!(WindowRequest::from_bytes(&remember.frame()), Ok(remember));
-        let frame = remember.frame();
+        let application = core::num::NonZeroU32::new(2).expect("a key");
+        for change in [
+            RiscOsChoicesChange::default(),
+            RiscOsChoicesChange {
+                profile: Some(RiscOsProfile::Declared),
+                machine: RiscOsMachineChange::Off,
+            },
+            RiscOsChoicesChange {
+                profile: None,
+                machine: RiscOsMachineChange::On(RiscOsMachine::Archimedes),
+            },
+            RiscOsChoicesChange {
+                profile: Some(RiscOsProfile::Bits26),
+                machine: RiscOsMachineChange::Keep,
+            },
+        ] {
+            let remember = WindowRequest::RememberRiscOsChoices {
+                application,
+                change,
+            };
+            assert_eq!(WindowRequest::from_bytes(&remember.frame()), Ok(remember));
+        }
+        let frame = WindowRequest::RememberRiscOsChoices {
+            application,
+            change: RiscOsChoicesChange::default(),
+        }
+        .frame();
         for (at, value, why) in [
             (REQUEST_HEADER_LEN, 0, "a zero key"),
             (REQUEST_HEADER_LEN + 4, 3, "an unknown profile"),
             (REQUEST_HEADER_LEN + 5, 9, "an unknown machine"),
+            (
+                REQUEST_HEADER_LEN + 5,
+                0xFE,
+                "a byte beside the one that keeps",
+            ),
         ] {
             let mut forged = frame;
             if value == 0 {
@@ -18258,6 +18442,44 @@ mod tests {
     }
 
     #[test]
+    fn a_choices_change_makes_only_the_choices_it_names() {
+        let held = RiscOsChoices {
+            profile: RiscOsProfile::Bits32,
+            machine: Some(RiscOsMachine::Archimedes),
+        };
+        assert_eq!(RiscOsChoicesChange::default().applied_to(held), held);
+        let machine_off = RiscOsChoicesChange {
+            profile: None,
+            machine: RiscOsMachineChange::Off,
+        };
+        assert_eq!(
+            machine_off.applied_to(held),
+            RiscOsChoices {
+                profile: RiscOsProfile::Bits32,
+                machine: None,
+            },
+            "the profile chosen since is kept"
+        );
+        let profile = RiscOsChoicesChange {
+            profile: Some(RiscOsProfile::Declared),
+            machine: RiscOsMachineChange::Keep,
+        };
+        assert_eq!(
+            profile.applied_to(held),
+            RiscOsChoices {
+                profile: RiscOsProfile::Declared,
+                machine: Some(RiscOsMachine::Archimedes),
+            }
+        );
+        assert_eq!(profile.to_wire(), [0, 0xFF]);
+        assert_eq!(machine_off.to_wire(), [0xFF, 0]);
+        assert_eq!(
+            RiscOsChoicesChange::from_wire([0xFF, 0xFF]),
+            Ok(RiscOsChoicesChange::default())
+        );
+    }
+
+    #[test]
     fn a_registry_answer_carries_each_application_whole_and_refuses_a_forged_frame() {
         use super::{
             decode_riscos_applications_reply, decode_riscos_seen_reply,
@@ -18266,7 +18488,7 @@ mod tests {
         };
         let application = |key: u32, name: &str, icon: &str| RegisteredApplication {
             key: core::num::NonZeroU32::new(key).expect("a key"),
-            name: DocumentName::new(name).expect("a name"),
+            name: super::ApplicationName::new(name).expect("a name"),
             icon: IconPath::new(icon).expect("a path"),
         };
         let wide = "n".repeat(crate::FS_NAME_MAX);
@@ -18333,7 +18555,18 @@ mod tests {
         let refused = encode_riscos_seen_reply(Err(Errno::NotFound));
         assert_eq!(decode_riscos_seen_reply(&refused), Err(Errno::NotFound));
         assert_eq!(
+            decode_riscos_seen_reply(&crate::reply::encode_status_reply(Err(
+                Errno::PermissionDenied
+            ))),
+            Err(Errno::PermissionDenied),
+            "the shared refusal frame says why"
+        );
+        assert_eq!(
             decode_riscos_seen_reply(&seen[..9]),
+            Err(Errno::BufferTooSmall)
+        );
+        assert_eq!(
+            decode_riscos_seen_reply(&seen[..3]),
             Err(Errno::BufferTooSmall)
         );
         let mut unknown = seen;

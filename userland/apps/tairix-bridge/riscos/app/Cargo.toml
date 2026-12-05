@@ -67,6 +67,9 @@ tairix-fsmeta = { path = "../../../../../lib/fsmeta", version = "=0.0.0" }
 # Buffers the guest sizes, taken fallibly, and the queue each worker's jobs
 # wait in.
 tairix-util = { path = "../../../../../lib/util", version = "=0.0.0" }
+# The maps a session's launches and the offers are followed in, and the
+# sessions' HostFS servers, kept by session.
+tairix-collections = { path = "../../../../../lib/collections", version = "=0.0.0" }
 # The icon-bar slot, the window channel and the shared windowed-app shell,
 # and the frames each window's pictures are held in.
 tairix-window = { path = "../../../../../lib/window", version = "=0.0.0" }
@@ -110,7 +113,5 @@ tairix-procinfo = { path = "../../../../../lib/procinfo", version = "=0.0.0", fe
 # The font service a session's glyph requests are carried to, and the
 # families the desktop font's line box is read from.
 tairix-font = { path = "../../../../../lib/font", version = "=0.0.0" }
-# The sessions' HostFS servers, kept by session.
-tairix-collections = { path = "../../../../../lib/collections", version = "=0.0.0" }
 # Each session's speaker: its stream, and what its ring had no room for.
 tairix-audio = { path = "../../../../../lib/audio", version = "=0.0.0", features = ["rt"] }

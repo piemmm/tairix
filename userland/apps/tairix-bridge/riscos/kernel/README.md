@@ -13,8 +13,8 @@ Stability: `experimental`.
 - `os` — the core: the `Kernel`, the `Os` view every SWI works through, the
   `Host` it asks for time and input, calls into the guest, unwinding and the
   run.
-- `memory` — the address space: its two layouts, the memory policy, task
-  slots, and the dynamic-area manager.
+- `memory` — the address space: its layouts, machine mode's among them,
+  the memory policy, task slots, and the dynamic-area manager.
 - `context` — the session's contexts: what each program has of its own, set
   aside while another runs, launched, switched and ended.
 - `swi` — SWI dispatch, names and numbers.

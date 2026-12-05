@@ -46,6 +46,16 @@ filesystem soak. It is the single place (`AGENTS.md` §2.2) that:
   harness (`registry::registry_document`): whole lines drawn from the
   registry's table, one document in `POISONED_ONE_IN` carrying a value its
   key refuses;
+- owns the **one generator of compute modules** the shader harnesses compile
+  (`compute::generate`, `compute::mutant`): SPIR-V text the assembler admits —
+  32-bit arithmetic, vectors, conversions, selections, switches, divergent
+  loops with early breaks, continues and values carried out, bottom-tested
+  loops, early returns, uniform choices on push constants, calls, barriers
+  no return parts, subgroup operations, atomics on an invocation's own words,
+  and private, workgroup, push-constant and buffer accesses reaching past each
+  object's end — and a module's words mutated past its header, a
+  `compute::Profile` leaving out what a device does not run, or what two
+  devices may answer apart: floats and shared writes;
 - with the `proptest` feature, owns the **one stateful-model runner**
   (`prop::drive`, `prop::config`): the seed resolved and logged before the
   first case, then the smoke run or a budgeted soak off one continuing RNG.

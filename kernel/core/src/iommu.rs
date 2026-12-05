@@ -46,14 +46,14 @@ use tairix_abi::{
     DmaCoherence, Errno, HwMatchKey, HwNode, HwProperty, HwResource, HwResourceKind,
     IommuReservedWindow, IommuStreams, RegisterWindow, ReservedAccess, HW_NODE_MAX_RESOURCES,
 };
-use tairix_arch_api::PageTableFrames;
+use tairix_arch_api::{DeviceReset, PageTableFrames};
 use tairix_collections::{HashMap, SmallVec};
 use tairix_devmatch::{DriverCandidate, MatchResolution};
 use tairix_hash::BuildFastHash;
 use tairix_inline::ArrayVec;
 use tairix_kernel_iommu_api::{
-    Access, Clock, Domain, FrameRun, IdentityWindow, IommuError, IommuUnit, Signalling, Stage,
-    TableCoherence, Tables, IO_PAGE_SIZE,
+    Access, Clock, Domain, FaultBudget, FrameRun, IdentityWindow, IntegratedUnit, IommuError,
+    IommuUnit, Signalling, Stage, TableCoherence, Tables, IO_PAGE_SIZE,
 };
 use tairix_kernel_mem::{AllocError, Chunks, DeviceTranslation, DmaCustody, DmaError, FrameBlock};
 use tairix_log::{Field, FieldValue, Level, Sink};
@@ -92,7 +92,15 @@ pub struct Unit {
     pub family: DmaUnitFamily,
     /// What its faults came to since boot.
     pub counts: FaultCounts,
+    /// The budget a unit drained at its owner's requests charges its faults
+    /// to.
+    pub requested: RequestedFaults,
 }
+
+/// The fault budget of a unit drained at its owner's requests, made at its
+/// first drain.
+#[derive(Default)]
+pub struct RequestedFaults(SpinLock<Option<FaultBudget>>);
 
 /// What a unit's faults came to since boot, for an administrator: counts
 /// alone, read and written relaxed.
@@ -138,6 +146,9 @@ pub enum FaultSignal {
     /// Nowhere the kernel hears: on a line the platform does not describe,
     /// the unit raising no message. It translates with its faults unrouted.
     Unheard,
+    /// Nowhere: a unit whose master's interrupt is its driver's raises none,
+    /// and its faults are drained at each of the owner's requests to it.
+    Requests,
 }
 
 /// The wired line a unit raises its faults on.
@@ -194,6 +205,12 @@ pub struct UnitEnv<'a> {
     /// The PCI functions units are, for a family that raises its faults
     /// through its own function's MSI, where the port owns them.
     pub function: Option<&'static dyn tairix_kernel_iommu_api::UnitFunction>,
+    /// The resets the port holds, for a unit inside a master whose reset
+    /// turns it off.
+    pub reset: Option<&'static dyn DeviceReset>,
+    /// The discovered node with an id, for the providers a master's facts
+    /// name.
+    pub node: &'a dyn Fn(u32) -> Option<HwNode>,
 }
 
 /// Why a unit discovery reported is not translating.
@@ -208,6 +225,9 @@ pub enum Refusal {
     Unsnooped,
     /// Its family could not take it over or enable it.
     Unit(IommuError),
+    /// It is part of its master, whose reset — which turns it off — no
+    /// reset the kernel holds names.
+    Unheld,
 }
 
 /// Whether a unit's node states that its own DMA snoops the CPU's caches, and
@@ -220,13 +240,105 @@ fn snoops(node: &HwNode) -> bool {
     stated.next() == Some(DmaCoherence::Snooped) && stated.all(|c| c == DmaCoherence::Snooped)
 }
 
-/// Every register window a unit's node names: what no process may map,
-/// whether or not a family brings the unit up.
+/// Whether `node` is a device a unit inside it translates: what discovery
+/// finds a family for although it is no unit's node.
+#[must_use]
+pub fn integrated(node: &HwNode) -> bool {
+    family_of(node) == Ok(DmaUnitFamily::V3d)
+}
+
+/// The stream the unit inside master `node` knows it by, where one does:
+/// the unit is the master's own, so no topology names it.
+#[must_use]
+pub fn integrated_stream(node: &HwNode) -> Option<IommuStreams> {
+    if !integrated(node) {
+        return None;
+    }
+    IommuStreams::new(node.id(), tairix_kernel_iommu_v3d::STREAM, 1).ok()
+}
+
+/// The page of the window the unit inside master `node` fills, where its
+/// family names one the master has.
+fn integrated_window(node: &HwNode) -> Option<Range<u64>> {
+    use tairix_kernel_iommu_v3d::{WINDOW, WINDOW_LEN, WINDOW_OFFSET};
+    let window = node
+        .resources()
+        .iter()
+        .find(|r| r.is_window_named(WINDOW))?;
+    let start = window.base().checked_add(WINDOW_OFFSET)?;
+    let end = start.checked_add(WINDOW_LEN)?;
+    (end <= window.base().saturating_add(window.length())).then_some(start..end)
+}
+
+/// Every register window a unit's node names, or the page of its master's a
+/// unit inside one fills: what no process may map, whether or not a family
+/// brings the unit up.
 pub fn register_windows(node: &HwNode) -> impl Iterator<Item = Range<u64>> + '_ {
+    let inside = integrated(node);
     node.resources()
         .iter()
-        .filter(|r| r.kind() == Some(HwResourceKind::Mmio))
+        .filter(move |r| !inside && r.kind() == Some(HwResourceKind::Mmio))
         .map(|r| r.base()..r.base().saturating_add(r.length()))
+        .chain(integrated_window(node).filter(|_| inside))
+}
+
+/// The reset line the kernel holds for master `node`: the one its reset and
+/// power-domain facts name, where the port holds both.
+fn held_line(
+    node: &HwNode,
+    env: &UnitEnv<'_>,
+    reset: &dyn DeviceReset,
+) -> Option<tairix_arch_api::ResetLine> {
+    let mut resets = node
+        .resources()
+        .iter()
+        .filter_map(|r| r.reset_provider().ok());
+    let mut domains = node
+        .resources()
+        .iter()
+        .filter_map(|r| r.power_domain_provider().ok());
+    // One of each at most: a second would be a reset or a domain the kernel
+    // does not hold.
+    let (provider, index) = resets.next()?;
+    let domain = domains.next();
+    if resets.next().is_some() || domains.next().is_some() {
+        return None;
+    }
+    let provider = (env.node)(provider)?;
+    let domain = match domain {
+        Some((at, index)) => Some(((env.node)(at)?, index)),
+        None => None,
+    };
+    reset.line(
+        &provider,
+        index,
+        domain.as_ref().map(|(node, index)| (node, *index)),
+    )
+}
+
+/// Take over the unit inside master `node`: the page of its window the
+/// family names, mapped for the kernel; the master held through the reset
+/// the kernel holds for it; its tables written back, its walks not snooping.
+fn integrated_unit(node: &HwNode, env: &UnitEnv<'_>) -> Result<Unit, Refusal> {
+    let window = integrated_window(node).ok_or(Refusal::NoRegisters)?;
+    let coherence = env.coherence.ok_or(Refusal::Unsnooped)?;
+    let reset = env.reset.ok_or(Refusal::Unheld)?;
+    let line = held_line(node, env, reset).ok_or(Refusal::Unheld)?;
+    let registers = map_registers(env, window.start, window.end - window.start)?;
+    let unit = tairix_kernel_iommu_v3d::V3dUnit::new(
+        registers, env.frames, coherence, env.clock, reset, line,
+    )
+    .and_then(kept)
+    .map_err(Refusal::Unit)?;
+    Ok(Unit {
+        node: node.id(),
+        unit,
+        reserved: Vec::new(),
+        faults: FaultSignal::Requests,
+        family: DmaUnitFamily::V3d,
+        counts: FaultCounts::default(),
+        requested: RequestedFaults::default(),
+    })
 }
 
 /// Take over the unit at `node` with the family whose bind table matches it.
@@ -236,6 +348,9 @@ pub fn register_windows(node: &HwNode) -> impl Iterator<Item = Range<u64>> + '_ 
 /// The [`Refusal`] saying why the unit stays untranslated.
 pub fn take_over(node: &HwNode, env: &UnitEnv<'_>) -> Result<Unit, Refusal> {
     let family = family_of(node)?;
+    if family == DmaUnitFamily::V3d {
+        return integrated_unit(node, env);
+    }
     if !snoops(node) {
         return Err(Refusal::Unsnooped);
     }
@@ -258,7 +373,7 @@ pub fn take_over(node: &HwNode, env: &UnitEnv<'_>) -> Result<Unit, Refusal> {
         Signalling::Message
     };
     let unit = match family {
-        DmaUnitFamily::Unmatched => return Err(Refusal::Unmatched),
+        DmaUnitFamily::Unmatched | DmaUnitFamily::V3d => return Err(Refusal::Unmatched),
         DmaUnitFamily::Vtd => tairix_kernel_iommu_vtd::VtdUnit::new(
             first_window(node, env)?,
             env.frames,
@@ -320,17 +435,19 @@ pub fn take_over(node: &HwNode, env: &UnitEnv<'_>) -> Result<Unit, Refusal> {
         faults: fault_signal(family, faults, || Ok(0)).map_err(Refusal::Unit)?,
         family,
         counts: FaultCounts::default(),
+        requested: RequestedFaults::default(),
     })
 }
 
 /// The families a unit is matched to, and the name each is matched as.
-const FAMILIES: [(DmaUnitFamily, &str); 6] = [
+const FAMILIES: [(DmaUnitFamily, &str); 7] = [
     (DmaUnitFamily::Vtd, "vtd"),
     (DmaUnitFamily::AmdVi, "amdvi"),
     (DmaUnitFamily::Smmuv3, "smmuv3"),
     (DmaUnitFamily::Riscv, "riscv"),
     (DmaUnitFamily::VirtioPci, "virtio-pci"),
     (DmaUnitFamily::VirtioMmio, "virtio-mmio"),
+    (DmaUnitFamily::V3d, "v3d"),
 ];
 
 /// The family `node` is matched to.
@@ -354,6 +471,7 @@ fn family_of(node: &HwNode) -> Result<DmaUnitFamily, Refusal> {
         bind(key(tairix_kernel_iommu_riscv::COMPATIBLE)?),
         bind(key(tairix_kernel_iommu_virtio::COMPATIBLE)?),
         bind(key(tairix_virtio::transport_mmio::COMPATIBLE.as_bytes())?),
+        bind(key(tairix_kernel_iommu_v3d::COMPATIBLE)?),
     ];
     let candidates: [DriverCandidate<'_>; FAMILIES.len()] =
         core::array::from_fn(|at| DriverCandidate {
@@ -458,6 +576,7 @@ fn virtio_function(
         faults,
         family: DmaUnitFamily::VirtioPci,
         counts: FaultCounts::default(),
+        requested: RequestedFaults::default(),
     })
 }
 
@@ -525,7 +644,9 @@ impl Stranded {
     pub fn of(node: &HwNode, refusal: Refusal) -> Self {
         let family = match refusal {
             Refusal::Unmatched => Err(refusal),
-            Refusal::NoRegisters | Refusal::Unsnooped | Refusal::Unit(_) => family_of(node),
+            Refusal::NoRegisters | Refusal::Unsnooped | Refusal::Unit(_) | Refusal::Unheld => {
+                family_of(node)
+            }
         };
         Self {
             node: node.id(),
@@ -544,6 +665,9 @@ pub enum DmaPath {
         /// The exclusive physical address every unit it crosses can name up
         /// to.
         output_limit: u64,
+        /// Through a unit inside the device itself, which holds the device in
+        /// reset until its driver resets it.
+        inside: bool,
     },
     /// Around every unit: its carves take physical addresses and the
     /// quarantine.
@@ -790,13 +914,154 @@ impl Owner {
 enum OwnerState {
     /// Held under the owner's lock while its domain is made; never seen.
     Adopting,
-    Live(Domain<'static>),
+    Live(Contexts),
     /// Its domain could not be made; the node's and the group's records went
     /// back to what was there before.
     Unadopted(DmaError),
     Revoked {
         confirmed: bool,
     },
+}
+
+/// An owner's domains: its first, which a carve naming no context maps into,
+/// and on a unit inside its master each context the owner made, its streams
+/// attached to one at a time.
+struct Contexts {
+    /// By id, ascending; the first's is `0`.
+    domains: Vec<(u32, Domain<'static>)>,
+    next: u32,
+    /// Whose domain the owner's streams are attached to.
+    current: Option<u32>,
+}
+
+impl Contexts {
+    fn first(domain: Domain<'static>) -> Result<Self, DmaError> {
+        let mut domains = Vec::new();
+        domains
+            .try_reserve(1)
+            .map_err(|_| DmaError::Alloc(AllocError::OutOfMemory))?;
+        domains.push((0, domain));
+        Ok(Self {
+            domains,
+            next: 1,
+            current: Some(0),
+        })
+    }
+
+    fn at(&self, context: u32) -> Result<usize, Errno> {
+        self.domains
+            .binary_search_by_key(&context, |&(id, _)| id)
+            .map_err(|_| Errno::NotFound)
+    }
+
+    fn domain(&mut self, context: u32) -> Option<&mut Domain<'static>> {
+        let at = self.at(context).ok()?;
+        self.domains.get_mut(at).map(|(_, domain)| domain)
+    }
+
+    fn add(&mut self, domain: Domain<'static>) -> Result<u32, Errno> {
+        let id = self.next;
+        let next = id.checked_add(1).ok_or(Errno::OutOfMemory)?;
+        self.domains
+            .try_reserve(1)
+            .map_err(|_| Errno::OutOfMemory)?;
+        self.domains.push((id, domain));
+        self.next = next;
+        Ok(id)
+    }
+
+    /// Take context `context` out, unless it is the first, is current, still
+    /// maps a carve, or may still be walked for a stream a switch left.
+    fn take(&mut self, context: u32) -> Result<Domain<'static>, Errno> {
+        if context == 0 {
+            return Err(Errno::PermissionDenied);
+        }
+        let at = self.at(context)?;
+        let busy = self.current == Some(context)
+            || self
+                .domains
+                .get(at)
+                .is_some_and(|(_, domain)| domain.mapped() > 0 || !domain.streams().is_empty());
+        if busy {
+            return Err(Errno::Busy);
+        }
+        Ok(self.domains.remove(at).1)
+    }
+
+    /// The domains at `from` and `to`, two places in the list.
+    fn pair(
+        &mut self,
+        from: usize,
+        to: usize,
+    ) -> Option<(&mut Domain<'static>, &mut Domain<'static>)> {
+        let (low, high) = (from.min(to), from.max(to));
+        let (below, above) = self.domains.split_at_mut(high);
+        let (low, high) = (&mut below.get_mut(low)?.1, &mut above.first_mut()?.1);
+        Some(if from < to { (low, high) } else { (high, low) })
+    }
+
+    /// Make `context`'s domain translate `streams`: each handed over from the
+    /// current domain in one switch, or attached where none is current.
+    fn make_current(&mut self, context: u32, streams: &[u32]) -> Result<(), Errno> {
+        if self.current == Some(context) {
+            return Ok(());
+        }
+        let to = self.at(context)?;
+        let fault = |_| Errno::DeviceFault;
+        if let Some(current) = self.current {
+            let from = self.at(current)?;
+            let (from, to) = self.pair(from, to).ok_or(Errno::NotFound)?;
+            for &stream in streams {
+                from.hand_over(stream, to).map_err(fault)?;
+            }
+        } else {
+            let (_, domain) = self.domains.get_mut(to).ok_or(Errno::NotFound)?;
+            for &stream in streams {
+                domain.attach(stream).map_err(fault)?;
+            }
+        }
+        self.current = Some(context);
+        Ok(())
+    }
+
+    /// Detach `streams` from every domain counting them, a switch that went
+    /// unconfirmed having left some counted twice, so none is current.
+    fn release(&mut self, streams: &[u32]) -> Result<(), Errno> {
+        for (_, domain) in &mut self.domains {
+            for &stream in streams {
+                domain.detach(stream).map_err(|_| Errno::DeviceFault)?;
+            }
+        }
+        self.current = None;
+        Ok(())
+    }
+
+    fn mapped(&self) -> (usize, u64) {
+        self.domains
+            .iter()
+            .fold((0, 0), |(count, bytes), (_, domain)| {
+                (
+                    count.saturating_add(domain.mapped()),
+                    bytes.saturating_add(domain.mapped_bytes()),
+                )
+            })
+    }
+
+    fn confirm_removed(&mut self) -> bool {
+        self.domains
+            .iter_mut()
+            .fold(true, |confirmed, (_, domain)| {
+                domain.confirm_removed().is_ok() && confirmed
+            })
+    }
+
+    fn destroy(self) -> bool {
+        self.domains
+            .into_iter()
+            .fold(true, |confirmed, (_, domain)| {
+                domain.destroy().is_ok() && confirmed
+            })
+    }
 }
 
 impl Translation {
@@ -966,13 +1231,22 @@ impl Translation {
                     unit: Some(streams.unit()),
                 };
             };
-            let reach = self.units[unit].unit.profile().reach.output_limit();
+            let unit = self.units[unit].unit;
+            let (reach, here) = (
+                unit.profile().reach.output_limit(),
+                unit.integrated().is_some(),
+            );
             path = match path {
-                DmaPath::Translated { output_limit } => DmaPath::Translated {
+                DmaPath::Translated {
+                    output_limit,
+                    inside,
+                } => DmaPath::Translated {
                     output_limit: output_limit.min(reach),
+                    inside: inside || here,
                 },
                 _ => DmaPath::Translated {
                     output_limit: reach,
+                    inside: here,
                 },
             };
         }
@@ -1050,18 +1324,157 @@ impl Translation {
     /// was since granted. The end is published only once every stream is
     /// back with firmware, so a successor that sees it never adopts a stream
     /// a restore is still attaching.
+    /// The unit inside `owner`'s master that translates its DMA, if one does.
+    fn integrated_unit(&self, owner: &Owner) -> Option<&'static dyn IntegratedUnit> {
+        self.units.get(owner.identity.unit)?.unit.integrated()
+    }
+
+    /// `node`'s owner admitted as `generation`, its unit one inside its
+    /// master: the owner a context request names.
+    fn context_owner(
+        &self,
+        node: u32,
+        generation: u64,
+    ) -> Result<(Arc<Owner>, &'static dyn IntegratedUnit), Errno> {
+        let owner = self
+            .owner(node, generation)
+            .map_err(crate::live_producer::dma_errno)?;
+        let integrated = self.integrated_unit(&owner).ok_or(Errno::NotSupported)?;
+        Ok((owner, integrated))
+    }
+
+    /// What a context of IOVAs below `aperture` on `node`'s unit holds while
+    /// it lives: what making one charges its owner.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NotSupported`] where no unit inside `node` makes its owner's
+    /// domains current in turn, and [`Errno::OutOfRange`] for an aperture
+    /// holding no page.
+    pub fn context_bytes(&self, node: u32, aperture: u64) -> Result<u64, Errno> {
+        let identity = self
+            .identity_of(node)
+            .map_err(crate::live_producer::dma_errno)?;
+        let integrated = self
+            .units
+            .get(identity.unit)
+            .and_then(|unit| unit.unit.integrated())
+            .ok_or(Errno::NotSupported)?;
+        integrated
+            .domain_bytes(aperture)
+            .map_err(|_| Errno::OutOfRange)
+    }
+
+    /// Make a context of `node`'s owner admitted as `generation`: a domain of
+    /// IOVAs below `aperture` it makes current in turn, and answer its id.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NotSupported`] on a unit that is not inside its master, the
+    /// owner's refusal as a carve's, and [`Errno::OutOfMemory`].
+    pub fn create_context(&self, node: u32, generation: u64, aperture: u64) -> Result<u32, Errno> {
+        let (owner, _) = self.context_owner(node, generation)?;
+        let unit = self
+            .units
+            .get(owner.identity.unit)
+            .ok_or(Errno::DeviceOffline)?
+            .unit;
+        let domain = Domain::new(unit, &[], &[], aperture).map_err(|err| match err {
+            IommuError::Exhausted => Errno::OutOfMemory,
+            IommuError::OutOfRange => Errno::OutOfRange,
+            _ => Errno::DeviceFault,
+        })?;
+        let made = match &mut *owner.state.lock() {
+            OwnerState::Live(contexts) => contexts.add(domain),
+            OwnerState::Unadopted(err) => Err(crate::live_producer::dma_errno(*err)),
+            OwnerState::Adopting | OwnerState::Revoked { .. } => Err(Errno::DeviceOffline),
+        };
+        made
+    }
+
+    /// End context `context` of `node`'s owner admitted as `generation`.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NotFound`] for no such context, [`Errno::PermissionDenied`]
+    /// for the owner's first, which ends with it, [`Errno::Busy`] for one
+    /// current, mapping a carve, or perhaps walked after a switch that went
+    /// unconfirmed, and [`Errno::DeviceFault`] where its unit could not
+    /// confirm it gone.
+    pub fn destroy_context(&self, node: u32, generation: u64, context: u32) -> Result<(), Errno> {
+        let (owner, _) = self.context_owner(node, generation)?;
+        let domain = match &mut *owner.state.lock() {
+            OwnerState::Live(contexts) => contexts.take(context)?,
+            _ => return Err(Errno::DeviceOffline),
+        };
+        domain.destroy().map_err(|_| Errno::DeviceFault)
+    }
+
+    /// Make context `context` of `node`'s owner admitted as `generation` the
+    /// one its device's streams are translated through, and drain the faults
+    /// the one before raised.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NotFound`] for no such context, and [`Errno::DeviceFault`]
+    /// where the unit could not switch: the device's memory traffic then
+    /// stays stopped until a reset.
+    pub fn make_current(
+        &self,
+        node: u32,
+        generation: u64,
+        context: u32,
+        clock: &dyn Clock,
+    ) -> Result<(), Errno> {
+        let (owner, _) = self.context_owner(node, generation)?;
+        let switched = match &mut *owner.state.lock() {
+            OwnerState::Live(contexts) => contexts.make_current(context, &owner.streams),
+            _ => Err(Errno::DeviceOffline),
+        };
+        self.drain_requested(owner.identity.unit, clock);
+        switched
+    }
+
+    /// Cycle the reset of `node`'s device, which its owner admitted as
+    /// `generation` asked for, bringing it back with no context current.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NotSupported`] where no unit inside the device holds its
+    /// reset, and [`Errno::DeviceFault`] where the device did not come back,
+    /// held again.
+    pub fn reset_master(&self, node: u32, generation: u64, clock: &dyn Clock) -> Result<(), Errno> {
+        let (owner, integrated) = self.context_owner(node, generation)?;
+        let reset = {
+            let mut state = owner.state.lock();
+            let reset = integrated.reset_master().map_err(|_| Errno::DeviceFault);
+            // The reset blocked every stream, however the device was, so
+            // the bookkeeping follows it rather than gating it.
+            if let OwnerState::Live(contexts) = &mut *state {
+                contexts.release(&owner.streams)?;
+            }
+            reset
+        };
+        self.drain_requested(owner.identity.unit, clock);
+        reset
+    }
+
     fn retire(&self, owner: &Owner) -> bool {
         let mut state = owner.state.lock();
         let confirmed =
             match core::mem::replace(&mut *state, OwnerState::Revoked { confirmed: false }) {
-                OwnerState::Live(domain) => {
+                OwnerState::Live(contexts) => {
                     let requester = owner.identity.requester.as_slice();
                     if !self.keeps_any_firmware(owner.identity.unit, requester) {
                         if let Some(mastering) = self.mastering {
                             mastering.set(MasterTarget::Streams(requester), false, owner.master());
                         }
                     }
-                    domain.destroy().is_ok()
+                    // Its device stops before its domains go.
+                    if let Some(integrated) = self.integrated_unit(owner) {
+                        integrated.hold_master();
+                    }
+                    contexts.destroy()
                 }
                 OwnerState::Adopting | OwnerState::Unadopted(_) => true,
                 OwnerState::Revoked { confirmed } => {
@@ -1213,7 +1626,8 @@ impl Translation {
         let Ok(claimed) = self.claimed(unit, &[stream]) else {
             return;
         };
-        let Ok(mut domain) = Domain::new(self.units[unit].unit, &windows, &claimed) else {
+        let Ok(mut domain) = Domain::new(self.units[unit].unit, &windows, &claimed, u64::MAX)
+        else {
             return;
         };
         if domain.attach(stream).is_ok() {
@@ -1309,10 +1723,18 @@ impl Translation {
                 &owner.streams,
                 owner.identity.doorbells.as_slice(),
             ) {
-                Ok(domain) => {
-                    self.owners.lock().attached(&owner);
-                    *state = OwnerState::Live(domain);
-                }
+                Ok(domain) => match Contexts::first(domain) {
+                    Ok(contexts) => {
+                        self.owners.lock().attached(&owner);
+                        *state = OwnerState::Live(contexts);
+                    }
+                    Err(err) => {
+                        *state = OwnerState::Unadopted(err);
+                        drop(state);
+                        self.owners.lock().restore(&owner, predecessor, holder);
+                        return Err(err);
+                    }
+                },
                 Err(err) => {
                     *state = OwnerState::Unadopted(err);
                     drop(state);
@@ -1381,7 +1803,7 @@ impl Translation {
                     domain.destroy()?;
                 }
             }
-            let mut domain = Domain::new(self.units[unit].unit, &windows, &claimed)?;
+            let mut domain = Domain::new(self.units[unit].unit, &windows, &claimed, u64::MAX)?;
             let mut attached = false;
             for &stream in streams {
                 match domain.attach(stream) {
@@ -1606,6 +2028,7 @@ impl Translation {
                         FaultSignal::Wired(_) => DmaFaultSignal::Wired,
                         FaultSignal::Message => DmaFaultSignal::Message,
                         FaultSignal::Unheard => DmaFaultSignal::Unheard,
+                        FaultSignal::Requests => DmaFaultSignal::Requests,
                     },
                     tables: match unit.unit.profile().tables {
                         Tables::Walked(Stage::First) => DmaTables::FirstStage,
@@ -1626,6 +2049,7 @@ impl Translation {
                         Refusal::NoRegisters => DmaUnitState::NoRegisters,
                         Refusal::Unsnooped => DmaUnitState::Unsnooped,
                         Refusal::Unit(_) => DmaUnitState::Failed,
+                        Refusal::Unheld => DmaUnitState::Unheld,
                     },
                     faults: DmaFaultSignal::None,
                     tables: DmaTables::None,
@@ -1685,10 +2109,10 @@ impl Translation {
         pack(translated, first, max, |(owner, unit)| {
             let state = owner.state.lock();
             let (mappings, mapped_bytes) = match &*state {
-                OwnerState::Live(domain) => (
-                    u32::try_from(domain.mapped()).unwrap_or(u32::MAX),
-                    domain.mapped_bytes(),
-                ),
+                OwnerState::Live(contexts) => {
+                    let (mappings, bytes) = contexts.mapped();
+                    (u32::try_from(mappings).unwrap_or(u32::MAX), bytes)
+                }
                 _ => (0, 0),
             };
             DmaNodeRecord {
@@ -1771,6 +2195,7 @@ impl DeviceTranslation for Translation {
         &self,
         node: u32,
         generation: u64,
+        context: u32,
         blocks: &[FrameBlock],
         limit: u64,
     ) -> Result<u64, DmaError> {
@@ -1786,7 +2211,10 @@ impl DeviceTranslation for Translation {
         let owner = self.owner(node, generation)?;
         let mut state = owner.state.lock();
         let result = match &mut *state {
-            OwnerState::Live(domain) => domain.map(&runs, limit).map_err(dma_error),
+            OwnerState::Live(contexts) => contexts
+                .domain(context)
+                .ok_or(DmaError::DeviceGone)
+                .and_then(|domain| domain.map(&runs, limit).map_err(dma_error)),
             OwnerState::Unadopted(err) => Err(*err),
             OwnerState::Adopting | OwnerState::Revoked { .. } => Err(DmaError::DeviceGone),
         };
@@ -1794,7 +2222,7 @@ impl DeviceTranslation for Translation {
         self.note(node, &owner, result)
     }
 
-    fn unmap(&self, node: u32, generation: u64, iova: u64) -> Result<(), DmaError> {
+    fn unmap(&self, node: u32, generation: u64, context: u32, iova: u64) -> Result<(), DmaError> {
         let owner = self.owners.lock().nodes.get(&node).cloned();
         // Any other generation was retired and confirmed: one that was not
         // would still be the node's owner.
@@ -1803,11 +2231,14 @@ impl DeviceTranslation for Translation {
         };
         let mut state = owner.state.lock();
         let result = match &mut *state {
-            OwnerState::Live(domain) => match domain.unmap(iova) {
-                // A block the domain never handed out was never reachable.
-                Ok(()) | Err(IommuError::NotMapped) => Ok(()),
-                Err(_) => Err(DmaError::Unconfirmed),
-            },
+            // A context ends only once it maps nothing, and a block the domain
+            // never handed out was never reachable.
+            OwnerState::Live(contexts) => {
+                match contexts.domain(context).map(|domain| domain.unmap(iova)) {
+                    None | Some(Ok(()) | Err(IommuError::NotMapped)) => Ok(()),
+                    Some(Err(_)) => Err(DmaError::Unconfirmed),
+                }
+            }
             OwnerState::Revoked { confirmed: true } | OwnerState::Unadopted(_) => Ok(()),
             OwnerState::Adopting | OwnerState::Revoked { confirmed: false } => {
                 Err(DmaError::Unconfirmed)
@@ -1821,13 +2252,14 @@ impl DeviceTranslation for Translation {
         &self,
         node: u32,
         generation: u64,
+        context: u32,
         iova: u64,
         blocks: &mut Chunks,
     ) -> Result<bool, DmaError> {
         let owner = self.owners.lock().nodes.get(&node).cloned();
         // Another generation's carves were confirmed gone with its end.
         match owner.filter(|owner| owner.generation == generation) {
-            Some(owner) => self.defer(node, &owner, iova, blocks),
+            Some(owner) => self.defer(node, &owner, context, iova, blocks),
             None => Ok(false),
         }
     }

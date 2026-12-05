@@ -150,6 +150,7 @@ impl Translation {
         &self,
         node: u32,
         owner: &Arc<Owner>,
+        context: u32,
         iova: u64,
         blocks: &mut Chunks,
     ) -> Result<bool, DmaError> {
@@ -164,7 +165,9 @@ impl Translation {
             return Ok(false);
         }
         let removed = match &mut *owner.state.lock() {
-            OwnerState::Live(domain) => domain.remove(iova),
+            OwnerState::Live(contexts) => contexts
+                .domain(context)
+                .map_or(Err(IommuError::NotMapped), |domain| domain.remove(iova)),
             // Its end confirmed every carve gone, or kept them all.
             _ => Err(IommuError::NotMapped),
         };
@@ -206,7 +209,7 @@ impl Translation {
                 continue;
             };
             let confirmed = match &mut *owner.state.lock() {
-                OwnerState::Live(domain) => domain.confirm_removed().is_ok(),
+                OwnerState::Live(contexts) => contexts.confirm_removed(),
                 OwnerState::Revoked { confirmed } => *confirmed,
                 OwnerState::Adopting | OwnerState::Unadopted(_) => false,
             };

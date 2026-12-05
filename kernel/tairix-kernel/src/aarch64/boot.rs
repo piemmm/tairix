@@ -1588,5 +1588,8 @@ fn configure_from_dtb(fdt: Option<&Fdt<'static>>) -> Discovered {
     if let Some(mux) = tairix_arch_aarch64::msimux::configure_from_fdt(fdt) {
         crate::aarch64::gic_irq::install_msi_mux(mux);
     }
+    // The reset the kernel holds for a GPU whose MMU it turns off, if the
+    // tree describes one; translation takes the GPU's unit over with it.
+    let _ = tairix_arch_aarch64::devreset::configure_from_fdt(fdt);
     out
 }

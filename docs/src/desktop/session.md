@@ -1244,34 +1244,67 @@ icon launch names. One rule, in one place, for every launch site
 
 The `riscos` module is the per-user registry of RISC OS applications
 (`plans/RISCOS-EMULATOR.md` §14 RO32): each application's folder, whether it
-lies on the user's own storage — strictly beneath their home — the filetypes
-it claims, whether it provides resources, and what the user chose for it.
-`Registry` holds at most `REGISTRY_MAX` entries, most recently seen first;
-past the bound the least recently seen holding no choice goes, and a sighting
-is refused only when every entry holds one. Its record is kept in the
-session's private scope through the launcher's own `RecordMemory`: the
-choices, and the user's own applications, outlive the session; another's
-entry is kept only while it holds a choice.
+lies on the user's own storage — strictly beneath their home, by a path naming
+no `.` or `..` — the filetypes it claims, whether it provides resources, and
+what the user chose for it. `Registry` holds at most `REGISTRY_MAX` entries:
+those this session saw, the most recently seen first, then those kept from an
+earlier start, in no order the record keeps. Past the bound the least
+recently seen holding no choice goes, and a sighting is refused only when
+every entry holds one. Its record is kept in the session's private scope
+through the launcher's own `RecordMemory`: the choices, and the user's own
+applications, outlive the session; another's entry is kept only while it
+holds a choice. One whose place is longer than a stored value holds is kept,
+choices and all, for the session alone, so it never spoils a write of the
+record.
 
 - **Sightings.** A file surface that shows an application folder tells the
   session by the folder's location handle (`RiscOsApplicationSeen`), whose
   path the session learns from the kernel, never from the surface; the
   desktop pinboard sees its own listing's. An application elsewhere than the
   user's own storage is registered only when it is launched.
-- **Its `!Boot`, as data.** Each entry's `!Boot` is read on a worker of the
-  registry's own and parsed through `lib/obey`'s read-only mode in a parser
-  sandbox made for each batch and let go with it, never run.
+- **Its `!Boot`, as data.** Each entry's `!Boot` — the file RISC OS's HostFS
+  answers to the name, exactly or else ignoring case and a filetype suffix —
+  is read on the file worker, a batch on the lane of each volume, and parsed
+  through `lib/obey`'s read-only mode in a parser sandbox made for each batch
+  and let go with it, never run. An application is forgotten when its folder
+  has gone from a folder that is there; one whose volume is not attached is
+  kept, claiming nothing, and read again when the mount table moves.
 - **Answers.** The file surface alone may ask which applications claim a
   filetype (`QueryRiscOsApplications`), answered by token to its own process;
-  it and the handler alone may keep choices (`RememberRiscOsChoices`).
+  it and the handler alone may change the choices kept
+  (`RememberRiscOsChoices`), a change naming only the choices it makes, the
+  rest kept as the registry holds them. Until the installed programs are known
+  neither can be told, so a query, a sighting, a choice and a RISC OS launch
+  are answered `Busy`, to be made again. Every refusal of a caller is logged
+  with the application the kernel attests and what it asked
+  (`RISCOS_REQUEST_REFUSED`, event 20048).
+- **The handler.** The bundle that runs RISC OS applications is one whose
+  manifest claims them and which is installed in a system store
+  (`AppAssociation::runs_riscos_applications`): it is handed the folders a
+  launch boots, so a claim a user's own bundle makes is a display hint only.
+  A registered document (`HandOverTarget::RegisteredDocument`) is taken from
+  the file surface alone, the one caller the registry's keys are told, since
+  its claimant's folder goes on with the session's own authority.
 - **Launches.** A launch of an application or a registered document
   (`HandOverTarget::Application`, `HandOverTarget::RegisteredDocument`)
   becomes a `LaunchAsk`: what it boots — the resources on the user's own
   storage outside the handler's documents folder, read-only, then a
-  document's claimant — and what it runs. The file worker opens each folder
-  off the loop (`open_riscos`), the handler is started where none runs, and
-  the launch is held until the handler can take it, then queued as one group
-  of open targets.
+  document's claimant, which is never also a resource — and what it runs. A
+  folder is taken only where the place the kernel tells it is at bears the
+  name handed and is an application's. `Launches` holds at most
+  `LAUNCHES_HELD_MAX`, those whose folders are still being opened among them:
+  the file worker opens what each boots, a part on the lane of each volume,
+  the handler is started once they are open where none runs, and the launch
+  is held until the handler can take it, then queued as one group of open
+  targets.
+- **From the desktop.** A RISC OS application the user runs from the desktop
+  is first opened off the loop where it holds `!Run`
+  (`document::open_application`): one holding none, or one nothing installed
+  runs, is shown as the folder it is and registers nothing. One that holds
+  `!Run` is registered by where the kernel tells it is and launched as a
+  hand-over is. One that is not run — one run before the installed programs
+  are known among them — is stated as the desktop's own refusal, naming the
+  application.
 
 ## Showing where a document lives
 

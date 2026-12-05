@@ -430,6 +430,8 @@ impl<P: FdtPlatform> FdtDiscovery<'_, P> {
         push_link_requests(&self.fdt, node, DMA_BINDING, &mut hw);
         push_ddc_link(&self.fdt, node, &mut hw);
         push_link_requests(&self.fdt, node, CLOCK_BINDING, &mut hw);
+        push_supplies(&self.fdt, node, RESET_BINDING, &mut hw);
+        push_supplies(&self.fdt, node, POWER_DOMAIN_BINDING, &mut hw);
         if node.property("#sound-dai-cells").is_some() {
             push_codec_links(&self.fdt, node, id, &mut hw);
         }
@@ -584,6 +586,63 @@ const CLOCK_BINDING: LinkBinding = LinkBinding {
 /// The `compatible` of a fixed-rate clock: no driver serves one, its rate
 /// being its whole description.
 const FIXED_CLOCK_COMPATIBLE: &[u8] = b"fixed-clock";
+
+/// A list naming what supplies one of a node's resets or power domains: a
+/// fact the kernel alone acts on, never a link a driver serves.
+#[derive(Copy, Clone)]
+struct SupplyBinding {
+    list: &'static str,
+    cells: &'static str,
+    fact: fn(u32, u32) -> HwResource,
+}
+
+const RESET_BINDING: SupplyBinding = SupplyBinding {
+    list: "resets",
+    cells: "#reset-cells",
+    fact: HwResource::reset,
+};
+
+const POWER_DOMAIN_BINDING: SupplyBinding = SupplyBinding {
+    list: "power-domains",
+    cells: "#power-domain-cells",
+    fact: HwResource::power_domain,
+};
+
+/// Push a fact for each entry of `node`'s `binding` list whose provider the
+/// walk emits with a specifier of at most one cell. An entry naming any other
+/// provider is framed and skipped; one whose provider cannot be found ends
+/// the list, as nothing after it can be framed.
+fn push_supplies(fdt: &Fdt<'_>, node: &Node<'_>, binding: SupplyBinding, hw: &mut HwNode) {
+    let Some(entries) = node.property(binding.list) else {
+        return;
+    };
+    let resolve = |phandle: u32| {
+        let (id, supplier) = match provider(fdt, phandle)? {
+            Provider::Emitted(id, supplier) => (Some(id), supplier),
+            Provider::Unusable(supplier) | Provider::Undescribed(supplier) => (None, supplier),
+        };
+        let cells = supplier.property(binding.cells)?;
+        if cells.value().len() != CELL_BYTES {
+            return None;
+        }
+        Some((id, cells.read_be_u32(0).ok()?))
+    };
+    for entry in phandle_args(entries.value(), resolve) {
+        let Ok((id, specifier)) = entry else {
+            return;
+        };
+        let index = match specifier.len() {
+            0 => Some(0),
+            1 => specifier.cells().next(),
+            _ => None,
+        };
+        if let (Some(id), Some(index)) = (id, index) {
+            if hw.push_resource((binding.fact)(id, index)).is_err() {
+                return;
+            }
+        }
+    }
+}
 
 /// What an entry of a consumer's list resolves to.
 #[derive(Copy, Clone)]
@@ -2795,6 +2854,76 @@ mod tests {
             .match_keys()
             .iter()
             .all(|k| k.compatible_bytes() != b"test,dsi")));
+    }
+
+    /// A block providing resets and power domains, and the devices naming
+    /// them: one through a disabled provider, one through a provider whose
+    /// specifiers take two cells.
+    fn supply_tree() -> Vec<u8> {
+        let cells =
+            |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_be_bytes()).collect() };
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.begin_node("pm@1000");
+        b.prop_str("compatible", "vendor,pm");
+        b.prop_u32("#reset-cells", 1);
+        b.prop_u32("#power-domain-cells", 1);
+        b.prop_u32("phandle", 5);
+        b.end_node();
+        b.begin_node("off@2000");
+        b.prop_str("compatible", "vendor,off");
+        b.prop_str("status", "disabled");
+        b.prop_u32("#reset-cells", 0);
+        b.prop_u32("phandle", 6);
+        b.end_node();
+        b.begin_node("wide@3000");
+        b.prop_str("compatible", "vendor,wide");
+        b.prop_u32("#reset-cells", 2);
+        b.prop_u32("phandle", 7);
+        b.end_node();
+        b.begin_node("gpu@4000");
+        b.prop_str("compatible", "vendor,gpu");
+        b.prop("resets", &cells(&[6, 7, 1, 2, 5, 0]));
+        b.prop("power-domains", &cells(&[5, 1]));
+        b.end_node();
+        b.begin_node("lost@5000");
+        b.prop_str("compatible", "vendor,lost");
+        b.prop("resets", &cells(&[99, 0, 5, 0]));
+        b.end_node();
+        b.end_node();
+        b.build()
+    }
+
+    #[test]
+    fn a_device_s_resets_and_power_domains_name_the_block_providing_them() {
+        let nodes = discover(&supply_tree());
+        let pm = by_key(&nodes, b"vendor,pm").id();
+        let gpu = by_key(&nodes, b"vendor,gpu");
+        let resets: Vec<(u32, u32)> = gpu
+            .resources()
+            .iter()
+            .filter_map(|r| r.reset_provider().ok())
+            .collect();
+        assert_eq!(
+            resets,
+            [(pm, 0)],
+            "a disabled provider's and a two-cell one's are framed and skipped"
+        );
+        let domains: Vec<(u32, u32)> = gpu
+            .resources()
+            .iter()
+            .filter_map(|r| r.power_domain_provider().ok())
+            .collect();
+        assert_eq!(domains, [(pm, 1)]);
+        assert!(
+            by_key(&nodes, b"vendor,lost")
+                .resources()
+                .iter()
+                .all(|r| r.reset_provider().is_err()),
+            "an unfound provider ends the list"
+        );
     }
 
     /// Two sound cards: one described on the card itself, its codec driving

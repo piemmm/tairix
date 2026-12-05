@@ -8,7 +8,8 @@ Arm SMMUv3 on aarch64, the RISC-V IOMMU on riscv64, and on all three the
 virtio-iommu a hypervisor offers) confines each device to the memory its
 driver was given, and TAIRiX drives it as part of the
 memory-isolation TCB. The staged design and the ledger of what remains is
-`plans/IOMMU.md`.
+`plans/IOMMU.md`. A unit may also be part of the one device it translates —
+the Raspberry Pi 4 GPU's own MMU, below.
 
 ## Topology in the hardware tree
 
@@ -22,6 +23,15 @@ Discovery states these facts, and only discovery states them:
 | `HwResourceKind::IommuGroup` | a DMA master | its DMA cannot be kept apart from that of every other node naming the same `(unit, id)`; `id` is the members' least stream, unique on the unit |
 | `HwResourceKind::IommuReserved` | a unit | stream `stream` keeps an identity window firmware still uses (a VT-d RMRR, an AMD-Vi IVMD), mapped only for the access firmware allows there |
 | `HwResourceKind::Dma` | a unit | how its own DMA — its tables, queues and records — meets the CPU's caches (`HwResource::dma_coherence`), from `dma-coherent` / `dma-noncoherent` and the architecture's convention, and snooped for every x86 unit; a unit whose node does not state that it snoops is never taken over (`unsnooped`), and the devices behind it master no DMA |
+| `HwResourceKind::Reset`, `HwResourceKind::PowerDomain` | a device | its reset and power domain are index `index` of node `provider`, from its `resets` and `power-domains` (`HwResource::reset_provider`, `power_domain_provider`); facts the kernel alone acts on, holding a reset whose cycling would turn off a unit inside the device, and never published by a driver |
+
+A device a unit inside it translates — the Pi 4's GPU — is no `Iommu` node:
+its family is matched on the device's own `compatible`, the unit is the page of
+its window the family names, and the FDT topology states the device's one
+stream on that unit itself. A device whose own unit the kernel cannot take
+over — no reset it holds names it (`unheld`), or its tables cannot be written
+back — is refused a driver (`AdmitError::Unconfined`): nothing would confine
+what it reaches.
 
 On x86_64 the boot walks each PCI segment once (`tairix_pci::topology`):
 every segment the ACPI MCFG describes through ECAM, over every region it
@@ -306,6 +316,70 @@ segment itself, so no port needs firmware's description of them.
   translating `Dma` window is refused with `NotSupported`.
 - A stream no owner holds keeps only its firmware windows, in a firmware
   domain of its own. Every other access faults.
+
+## A unit inside its master
+
+The Raspberry Pi 4's V3D reaches memory only through an MMU of its own, whose
+registers fill the page at `0x1000` of the GPU's `hub` window and whose state
+the GPU's reset clears. `kernel/iommu/v3d` drives it (`plans/GPU.md` GP9.4):
+the GPU is its one stream, and its domains take that stream in turn.
+
+- **A domain is a flat table**, one 32-bit entry per 4 KiB page of device
+  address, physically contiguous below the unit's 32-bit reach and sized from
+  the domain's aperture (`IommuUnit::create_domain`) under the MMU's address
+  cap: the cap fills a power-of-two table short of a MiB, so a cap read either
+  way reaches no entry past the table. A run aligned to 1 MiB or 64 KiB in
+  both spaces is marked a superpage or a big page, each entry still naming its
+  own page; removing part of one is refused (`Split`). Each domain has a page
+  of its own that an access it does not map is sent to, so no domain reads
+  what another's faults wrote; no domain current is a table mapping nothing,
+  with its own page.
+- **The table never changes under live traffic.** Making a domain current,
+  or confirming a removal from it, drains the GPU's memory traffic through the
+  AXI bridge the kernel holds (`DeviceReset`), points the MMU at the table,
+  cap and page, cleans the TLB and the MMU's cache, and opens the traffic
+  again — once per switch, from one domain straight to the next
+  (`IntegratedUnit::switch`). A domain not current is in no cache. A map into
+  the current domain cleans the cache too, which may hold the entries as they
+  were, absent; a map whose clean fails is refused and takes back what it
+  wrote.
+- **A failure stops the GPU's memory traffic, never its registers.** A drain
+  that never completes leaves the MMU as it was and its stop requested, so
+  the GPU begins no access, and confirms nothing until a later drain
+  completes. A clean or a restart that fails after a completed drain
+  confirms what was removed and leaves the traffic stopped, reaching nothing
+  — unless the restart did not stop again, when the domain arrived in may
+  still be walked and counts the stream. Either way the register bridge
+  keeps running and the GPU stays stopped until its owner resets it.
+- **The GPU is held in reset only at take-over, in a reset and at its
+  owner's end**, its bridges stopped, and no register is touched while it is
+  held. A reset (`IntegratedUnit::reset_master`) releases it with its register
+  bridge alone, checks the MMU's widths, sets the MMU up with no domain
+  current, then opens its memory bridge. A GPU whose bridge never answers,
+  its clock stopped, is held and the reset refused.
+- **Its driver's windows are closed while it is held.** A node whose unit is
+  inside it is on a DMA path saying so, decided at admission. Its driver
+  enters with its device windows held, maps none until a reset answers, none
+  again after one that did not, and none while one runs; `device_reset` is
+  refused while it maps any. No register access of the driver's meets a
+  stopped bridge.
+- **Faults raise no interrupt**: the GPU's line and the hub's interrupt mask
+  are its driver's. The sticky fault state, its address and the GPU's client
+  are read at every switch, sync, hold and drain, and recorded against the
+  stream as any unit's. The MMU names the client, not the direction, of an
+  access it found unmapped.
+- **The tables are written back**, since the MMU's walks do not snoop the
+  CPU's caches: a port without a table write-back leaves the unit untaken.
+- **Its owner's domains take the stream in turn.** The owner's first domain
+  is current when it is adopted; `dma_context_create` adds a context, a
+  domain of the reach the driver states, charged against its address-space
+  limit until its grant leaves the table, ended or revoked; and
+  `dma_context_select` hands the stream from the current domain to the next
+  in one switch (`Domain::hand_over`), the `Dma` grant naming the first. A
+  switch that went unconfirmed counts the stream as both domains', and a
+  context counting it is not ended until a reset, which runs first and then
+  releases every domain's count. The owner's end holds the GPU before its
+  domains go ([syscalls](../architecture/syscalls.md)).
 
 ## Revocation replaces the quarantine
 

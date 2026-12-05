@@ -72,6 +72,8 @@ fn mmio_errno(err: MmioError) -> Errno {
         MmioError::NoVirtualSpace | MmioError::OutOfMemory => Errno::OutOfMemory,
         MmioError::InvalidRegion | MmioError::InvalidMapConfig => Errno::OutOfRange,
         MmioError::UnknownRegion => Errno::NotFound,
+        MmioError::Held => Errno::DeviceOffline,
+        MmioError::Busy => Errno::Busy,
         // A port that cannot keep memory a non-snooping master shares out of
         // the caches.
         MmioError::PageTable(PageTableError::Unsupported) => Errno::NotSupported,
@@ -310,6 +312,18 @@ where
         with_current_live_space(cpu, |space| space.unmap_device_window(base))
             .ok_or(Errno::NotImplemented)?
             .map_err(live_errno)
+    }
+
+    fn begin_reset(&self) -> Result<(), Errno> {
+        let cpu = self.arch.current_cpu();
+        with_current_live_space(cpu, |space| space.begin_device_reset())
+            .ok_or(Errno::NotImplemented)?
+            .map_err(live_errno)
+    }
+
+    fn end_reset(&self, answered: bool) {
+        let cpu = self.arch.current_cpu();
+        let _ = with_current_live_space(cpu, |space| space.end_device_reset(answered));
     }
 }
 
@@ -624,6 +638,14 @@ mod tests {
         assert_eq!(mmio_errno(MmioError::OutOfMemory), Errno::OutOfMemory);
         assert_eq!(mmio_errno(MmioError::NoVirtualSpace), Errno::OutOfMemory);
         assert_eq!(mmio_errno(MmioError::DirectMap), Errno::BadAddress);
+    }
+
+    /// A window refused while its device is held reads as the device being
+    /// offline, one refused while it resets as busy.
+    #[test]
+    fn a_window_refused_for_its_device_s_reset_says_which() {
+        assert_eq!(mmio_errno(MmioError::Held), Errno::DeviceOffline);
+        assert_eq!(mmio_errno(MmioError::Busy), Errno::Busy);
     }
 
     /// Each refusal of an anonymous mapping reaches the program as its

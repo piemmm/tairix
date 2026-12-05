@@ -1,6 +1,6 @@
 [package]
 name = "tairix-drv-display-v3d"
-description = "TAIRiX Raspberry Pi 4 GPU driver: the V3D 4.2's QPU instruction set, modelled, encoded and decoded totally and shown in Mesa's notation."
+description = "TAIRiX Raspberry Pi 4 GPU driver: the V3D 4.2's QPU instruction set, modelled, encoded and decoded totally and shown in Mesa's notation, and the compiler from the shared shader IR to it, run in a compile sandbox and admitted by the driver."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,39 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The QPU model compiled programs run on in tests (`model`). Test
+# scaffolding; no TAIRiX build enables it.
+test-support = ["dep:tairix-util", "dep:tairix-mix"]
+
+[dependencies]
+# The one sequencer an edge's copies are ordered by.
+tairix-codegen = { path = "../../../lib/codegen", version = "=0.0.0" }
+# The lowered shader the compiler selects from.
+tairix-shaderir = { path = "../../../lib/shaderir", version = "=0.0.0" }
+# The scheduler's word of machine instructions, which a trial fills and
+# empties without allocating.
+tairix-inline = { path = "../../../lib/inline", version = "=0.0.0" }
+# The uniforms a machine block has loaded, found again without a scan.
+tairix-collections = { path = "../../../lib/collections", version = "=0.0.0" }
+# The compile sandbox's seam and wire, the log its containment is recorded
+# in, and the validator the worker admits its module through.
+tairix-sandbox = { path = "../../../lib/sandbox", version = "=0.0.0" }
+tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+tairix-spirv = { path = "../../../lib/spirv", version = "=0.0.0" }
+# The model's SFU: the functions it computes, correctly rounded, and the
+# finaliser its coarse estimates are drawn through.
+tairix-util = { path = "../../../lib/util", version = "=0.0.0", optional = true }
+tairix-mix = { path = "../../../lib/mix", version = "=0.0.0", optional = true }
+
 [dev-dependencies]
+# The model, for the crate's own tests.
+tairix-drv-display-v3d = { path = ".", version = "=0.0.0", features = ["test-support"] }
+# The software device compiled programs are held to.
+tairix-gpu = { path = "../../../lib/gpu", version = "=0.0.0", features = ["test-support"] }
+# The pinned set and its samples.
+tairix-shaders = { path = "../../../lib/shaders", version = "=0.0.0" }
+# The assembler the compiler's tests write modules in.
+tairix-spirv = { path = "../../../lib/spirv", version = "=0.0.0", features = ["test-support"] }
 # The logged, replayable seed the instruction-set fuzz harness draws from.
 tairix-fuzzseed = { path = "../../../tests/fuzzseed", version = "=0.0.0" }

@@ -25,16 +25,20 @@ use crate::script::{self, OnError, Source};
 
 pub use crate::script::{Failure, Report, FAILURES_MOST};
 
-/// `!Boot`'s skeleton, below the disc's root, each made in turn where the
-/// disc has no `!Boot`.
-const SKELETON: [&[u8]; 7] = [
-    b"!Boot",
-    b"!Boot.Choices",
-    b"!Boot.Choices.Boot",
-    b"!Boot.Choices.Boot.PreDesk",
-    b"!Boot.Choices.Boot.Tasks",
-    b"!Boot.Resources",
-    b"!Boot.Library",
+/// The directory of `!Boot` holding the applications booted with the
+/// desktop, which an isolated session is handed in its disc's place.
+pub const RESOURCES: &[u8] = b"Resources";
+
+/// `!Boot`'s skeleton, each directory by its leaves below the disc's root,
+/// made in turn where the disc has no `!Boot`.
+const SKELETON: [&[&[u8]]; 7] = [
+    &[BOOT],
+    &[BOOT, b"Choices"],
+    &[BOOT, b"Choices", b"Boot"],
+    &[BOOT, b"Choices", b"Boot", b"PreDesk"],
+    &[BOOT, b"Choices", b"Boot", b"Tasks"],
+    &[BOOT, RESOURCES],
+    &[BOOT, b"Library"],
 ];
 
 /// The boot application's directory, below the disc's root.
@@ -78,8 +82,8 @@ pub fn start(os: &mut Os<'_>) -> Result<Report, Fail> {
     }
     let mut skeleton = VecDeque::new();
     if kind != DIRECTORY && kind != IMAGE {
-        for part in SKELETON {
-            let line = joined(os, &[b"CDir ", &root, b".", part])?;
+        for leaves in SKELETON {
+            let line = cdir(os, &root, leaves)?;
             if skeleton.try_reserve(1).is_err() {
                 return Err(os.no_memory());
             }
@@ -140,6 +144,19 @@ impl Sequence {
 /// `parts` end to end.
 fn joined(os: &mut Os<'_>, parts: &[&[u8]]) -> Result<Vec<u8>, Fail> {
     tairix_util::fallible::joined(parts).ok_or_else(|| os.no_memory())
+}
+
+/// The `CDir` that makes the directory `leaves` names below `root`.
+fn cdir(os: &mut Os<'_>, root: &[u8], leaves: &[&[u8]]) -> Result<Vec<u8>, Fail> {
+    let mut line = joined(os, &[b"CDir ", root])?;
+    for leaf in leaves {
+        if line.try_reserve(1 + leaf.len()).is_err() {
+            return Err(os.no_memory());
+        }
+        line.push(b'.');
+        line.extend_from_slice(leaf);
+    }
+    Ok(line)
 }
 
 /// The boot variables for the boot application `boot`, as the PRM's boot

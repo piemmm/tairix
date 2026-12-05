@@ -397,6 +397,28 @@ pub trait LiveUserSpace: Send {
         unmapped: &mut dyn FnMut(u64, u64),
     ) -> Result<(), LiveSpaceError>;
 
+    /// Keep this space's device windows unmapped while its device is held in
+    /// reset, until a reset of it answers ([`Self::end_device_reset`]).
+    ///
+    /// # Errors
+    ///
+    /// [`LiveSpaceError::Mmio`] — [`MmioError::Busy`] while a device window
+    /// is mapped or a reset runs.
+    fn hold_device_windows(&mut self) -> Result<(), LiveSpaceError>;
+
+    /// Keep this space's device windows unmapped while its device resets.
+    ///
+    /// # Errors
+    ///
+    /// [`LiveSpaceError::Mmio`] — [`MmioError::Busy`] while a device window
+    /// is mapped or another reset runs.
+    fn begin_device_reset(&mut self) -> Result<(), LiveSpaceError>;
+
+    /// End the reset [`Self::begin_device_reset`] began: device windows may
+    /// be mapped again where the device `answered`, and stay held where it
+    /// did not.
+    fn end_device_reset(&mut self, answered: bool);
+
     /// Carve a zeroed, coherent DMA buffer of `len` bytes into this space,
     /// returning its CPU virtual base and the base its device reaches it at
     /// ([`DmaMapping`]): one physically contiguous block for an untranslated
@@ -704,6 +726,16 @@ pub trait LiveUserSpace: Send {
     ) -> usize;
 }
 
+/// Whether a space may map device windows: a register access through one
+/// must never meet a device the kernel holds in reset, its bridges stopped.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum DeviceWindows {
+    Open,
+    /// Their device is held in reset until a reset of it answers.
+    Held,
+    Resetting,
+}
+
 /// The generic concrete live address space retained per task.
 ///
 /// Generic over the port's [`PageTable`] backend `P` and the kernel direct
@@ -740,7 +772,8 @@ pub trait LiveUserSpace: Send {
 /// * `space_id` — the space's [`TlbContext`] id, which the process-global
 ///   [`Ramzip`] tier keys this space's compressed entries on;
 /// * `scanner` — this space's own second-chance [`ColdPageScanner`], so
-///   the reclaim clock hand rotates independently per space.
+///   the reclaim clock hand rotates independently per space;
+/// * `windows` — whether its device windows may be mapped.
 pub struct LiveSpace<P: PageTable, M: PhysMap> {
     space: AddressSpace<P>,
     /// `space`'s standing with the TLBs: the context its attached reach
@@ -759,6 +792,7 @@ pub struct LiveSpace<P: PageTable, M: PhysMap> {
     code: Option<AnonWindowMap>,
     space_id: u64,
     scanner: ColdPageScanner,
+    windows: DeviceWindows,
     /// Frames this space has committed for demand-paged anonymous memory
     /// (`mem_map` reservations and per-page stack growth) but which have
     /// not yet faulted in. Charged against the global no-overcommit budget
@@ -1042,11 +1076,29 @@ impl<P: PageTable, M: PhysMap> LiveSpace<P, M> {
             file,
             code,
             scanner: ColdPageScanner::new(),
+            windows: DeviceWindows::Open,
             committed_unbacked: 0,
             growable: OrderedSet::new(),
             fixed: RangeSet::new(),
             user_va_top,
         })
+    }
+
+    fn windows_free(&self) -> Result<(), LiveSpaceError> {
+        match self.windows {
+            DeviceWindows::Open => Ok(()),
+            DeviceWindows::Held => Err(MmioError::Held.into()),
+            DeviceWindows::Resetting => Err(MmioError::Busy.into()),
+        }
+    }
+
+    /// Whether no device window is mapped and no reset runs.
+    fn windows_idle(&self) -> Result<(), LiveSpaceError> {
+        if self.windows == DeviceWindows::Resetting || self.mmio.live() > 0 {
+            Err(MmioError::Busy.into())
+        } else {
+            Ok(())
+        }
     }
 
     /// This space's stable id in the global [`Ramzip`] tier
@@ -1380,6 +1432,7 @@ where
     }
 
     fn map_device_window(&mut self, phys_base: u64, len: usize) -> Result<u64, LiveSpaceError> {
+        self.windows_free()?;
         let region = self.mmio.map_into(&mut self.space, phys_base, len)?;
         Ok(region.virt().as_u64())
     }
@@ -1389,6 +1442,7 @@ where
         phys_base: u64,
         len: usize,
     ) -> Result<u64, LiveSpaceError> {
+        self.windows_free()?;
         let region = self
             .mmio
             .map_framebuffer_into(&mut self.space, phys_base, len)?;
@@ -1396,10 +1450,33 @@ where
     }
 
     fn map_writeback_window(&mut self, phys_base: u64, len: usize) -> Result<u64, LiveSpaceError> {
+        self.windows_free()?;
         let region = self
             .mmio
             .map_cacheable_into(&mut self.space, phys_base, len)?;
         Ok(region.virt().as_u64())
+    }
+
+    fn hold_device_windows(&mut self) -> Result<(), LiveSpaceError> {
+        self.windows_idle()?;
+        self.windows = DeviceWindows::Held;
+        Ok(())
+    }
+
+    fn begin_device_reset(&mut self) -> Result<(), LiveSpaceError> {
+        self.windows_idle()?;
+        self.windows = DeviceWindows::Resetting;
+        Ok(())
+    }
+
+    fn end_device_reset(&mut self, answered: bool) {
+        if self.windows == DeviceWindows::Resetting {
+            self.windows = if answered {
+                DeviceWindows::Open
+            } else {
+                DeviceWindows::Held
+            };
+        }
     }
 
     fn unmap_device_window(&mut self, base_va: u64) -> Result<u64, LiveSpaceError> {
@@ -2232,6 +2309,60 @@ mod tests {
         );
     }
 
+    /// A held device's windows stay unmapped until a reset of it answers,
+    /// and a reset begins only with none mapped and no other running.
+    #[test]
+    fn device_windows_stay_unmapped_while_their_device_is_held_or_resets() {
+        use crate::mmio::MmioError;
+        fn refused<T>(err: MmioError) -> Result<T, LiveSpaceError> {
+            Err(LiveSpaceError::Mmio(err))
+        }
+        let mut live = live_space!();
+        let va = live
+            .map_device_window(0xFE98_0000, 0x1000)
+            .expect("a free slot exists");
+        assert_eq!(live.hold_device_windows(), refused(MmioError::Busy));
+        assert_eq!(live.begin_device_reset(), refused(MmioError::Busy));
+        live.unmap_device_window(va).expect("unmapped");
+        live.hold_device_windows().expect("none mapped");
+        for map in [
+            LiveSpace::map_device_window,
+            LiveSpace::map_write_combining_window,
+            LiveSpace::map_writeback_window,
+        ] {
+            assert_eq!(
+                map(&mut live, 0xFE98_0000, 0x1000),
+                refused(MmioError::Held)
+            );
+        }
+        live.begin_device_reset().expect("a held device resets");
+        assert_eq!(
+            live.begin_device_reset(),
+            refused(MmioError::Busy),
+            "one reset at a time"
+        );
+        assert_eq!(live.hold_device_windows(), refused(MmioError::Busy));
+        assert_eq!(
+            live.map_device_window(0xFE98_0000, 0x1000),
+            refused(MmioError::Busy)
+        );
+        live.end_device_reset(false);
+        assert_eq!(
+            live.map_device_window(0xFE98_0000, 0x1000),
+            refused(MmioError::Held),
+            "unanswered, it stays held"
+        );
+        live.begin_device_reset()
+            .expect("a held device resets again");
+        live.end_device_reset(true);
+        assert!(live.map_device_window(0xFE98_0000, 0x1000).is_ok());
+        live.end_device_reset(false);
+        assert!(
+            live.map_device_window(0xFE99_0000, 0x1000).is_ok(),
+            "only a reset begun ends"
+        );
+    }
+
     #[test]
     fn map_device_window_returns_a_base_in_the_guarded_window() {
         let mut live = live_space!();
@@ -2941,6 +3072,7 @@ mod tests {
         DmaCustodian::translated(
             TEST_NODE,
             TEST_GENERATION,
+            0,
             domains,
             u64::MAX,
             tairix_abi::DmaCoherence::Snooped,

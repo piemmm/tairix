@@ -102,3 +102,67 @@ fn a_palette_is_the_default_where_each_channel_s_kept_bits_are_its_own() {
     assert!(!is_default_256(&moved, VIDC1_CHANNEL));
     assert!(!is_default_256(&default[..16], VIDC1_CHANNEL));
 }
+
+#[test]
+fn a_colour_is_one_of_the_twenty_registers_by_its_place_and_no_other() {
+    for index in 0..COLOUR_REGISTERS {
+        assert_eq!(Colour::at(index).map(Colour::index), Some(index));
+    }
+    assert_eq!(Colour::at(COLOUR_REGISTERS), None);
+    assert_eq!(Colour::logical(15).map(Colour::index), Some(15));
+    assert_eq!(Colour::logical(16), None, "past the palette registers");
+    assert_eq!(Colour::BORDER.index(), 16);
+    assert_eq!(Colour::pointer(0), None, "the pointer's are one to three");
+    assert_eq!(
+        Colour::pointer(1).map(Colour::index),
+        Some(17),
+        "not the border's"
+    );
+    assert_eq!(Colour::pointer(4), None);
+}
+
+#[test]
+fn a_register_set_shows_where_the_mode_reads_it_and_is_counted_once() {
+    let mode = numbered(12);
+    let mut palette = Palette::for_mode(&mode);
+    let before = palette.times_set();
+    let registers = [
+        (Colour::logical(1), 0x0000_FF00),
+        (Some(Colour::BORDER), 0x00FF_0000),
+        (Colour::pointer(2), 0xFF00_0000),
+    ];
+    for (colour, word) in registers {
+        let colour = colour.expect("a register");
+        palette.set_register(&mode, colour, word);
+        let words = palette.register_words(&mode);
+        assert_eq!(words[colour.index()], Some(word), "{colour:?}");
+        assert_eq!(
+            palette.times_set()[colour.index()],
+            before[colour.index()] + 1,
+            "{colour:?}"
+        );
+    }
+    let two = numbered(0);
+    let mut mono = Palette::for_mode(&two);
+    let unread = Colour::logical(5).expect("a palette register");
+    let counts = mono.times_set();
+    mono.set_register(&two, unread, 0x0000_FF00);
+    assert_eq!(
+        mono.register_words(&two)[unread.index()],
+        None,
+        "no colour of mode 0 reads it"
+    );
+    assert_eq!(mono.times_set(), counts, "and nothing is set");
+}
+
+#[test]
+fn a_256_colour_mode_s_entry_is_counted_against_its_group_s_register() {
+    let format = numbered(28);
+    let mut palette = Palette::for_mode(&format);
+    let before = palette.times_set();
+    palette.write(&format, 17, kind::NORMAL, [0x0000_FF00; 2]);
+    let after = palette.times_set();
+    assert_eq!(after[1], before[1] + 1, "entry 17 through register 1");
+    assert_eq!(after[0], before[0]);
+    assert_eq!(after[17], before[17], "not the pointer's first colour");
+}

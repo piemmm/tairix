@@ -350,19 +350,7 @@ fn describe_resource(resource: &HwResource, line: &mut String) {
         Some(HwResourceKind::Port) => {
             let _ = write!(line, "I/O ports at 0x{base:x} [count=0x{len:x}]");
         }
-        Some(HwResourceKind::Dma) => {
-            if base == 0 && len == 0 {
-                line.push_str("DMA (no addressing constraint declared)");
-            } else {
-                let _ = write!(
-                    line,
-                    "DMA constraint: addresses below 0x{base:x} [size=0x{len:x}]"
-                );
-                if resource.is_translated_dma_window() {
-                    let _ = write!(line, " -> bus 0x{:x}", resource.translated_base());
-                }
-            }
-        }
+        Some(HwResourceKind::Dma) => describe_dma(resource, line),
         Some(HwResourceKind::BusWindow) => {
             let _ = write!(
                 line,
@@ -385,22 +373,7 @@ fn describe_resource(resource: &HwResource, line: &mut String) {
             // without inventing one.
             None => line.push_str("Link address (none published)"),
         },
-        Some(HwResourceKind::Framebuffer) => {
-            match resource.framebuffer_mode() {
-                Ok(mode) => {
-                    let _ = write!(
-                        line,
-                        "Framebuffer at 0x{base:x} [size=0x{len:x}] {}x{} stride {}",
-                        mode.width_px, mode.height_px, mode.stride_bytes
-                    );
-                }
-                // A malformed geometry still lists as a window; the
-                // mode is simply not shown (fail closed, never guess).
-                Err(_) => {
-                    let _ = write!(line, "Framebuffer at 0x{base:x} [size=0x{len:x}]");
-                }
-            }
-        }
+        Some(HwResourceKind::Framebuffer) => describe_framebuffer(resource, line),
         Some(HwResourceKind::LinkDuty) => describe_link_duty(resource, line),
         Some(HwResourceKind::LinkRequest) => describe_link_request(resource, line),
         Some(HwResourceKind::IommuStream) => describe_iommu_stream(resource, line),
@@ -431,7 +404,59 @@ fn describe_resource(resource: &HwResource, line: &mut String) {
             None => line.push_str("memory region (malformed)"),
         },
         Some(HwResourceKind::Property) => describe_property(resource, line),
+        Some(HwResourceKind::Reset) => describe_supply("Reset", resource.reset_provider(), line),
+        Some(HwResourceKind::PowerDomain) => {
+            describe_supply("Power domain", resource.power_domain_provider(), line);
+        }
+        Some(HwResourceKind::DmaContext) => match resource.dma_context() {
+            Ok((context, _, _)) => {
+                let _ = write!(line, "DMA context {context}");
+            }
+            Err(_) => line.push_str("DMA context (malformed)"),
+        },
         None => line.push_str("resource (unknown kind)"),
+    }
+}
+
+/// Append a DMA constraint, and the bus a translating window rebases onto.
+fn describe_dma(resource: &HwResource, line: &mut String) {
+    let (base, len) = (resource.base(), resource.length());
+    if base == 0 && len == 0 {
+        line.push_str("DMA (no addressing constraint declared)");
+        return;
+    }
+    let _ = write!(
+        line,
+        "DMA constraint: addresses below 0x{base:x} [size=0x{len:x}]"
+    );
+    if resource.is_translated_dma_window() {
+        let _ = write!(line, " -> bus 0x{:x}", resource.translated_base());
+    }
+}
+
+/// Append a scan-out surface; a malformed geometry still lists as a window,
+/// its mode not shown rather than guessed.
+fn describe_framebuffer(resource: &HwResource, line: &mut String) {
+    let (base, len) = (resource.base(), resource.length());
+    let _ = write!(line, "Framebuffer at 0x{base:x} [size=0x{len:x}]");
+    if let Ok(mode) = resource.framebuffer_mode() {
+        let _ = write!(
+            line,
+            " {}x{} stride {}",
+            mode.width_px, mode.height_px, mode.stride_bytes
+        );
+    }
+}
+
+/// Append the reset or power domain a node names, as `label` calls it.
+fn describe_supply(label: &str, supply: Result<(u32, u32), tairix_abi::Errno>, line: &mut String) {
+    match supply {
+        Ok((provider, index)) => {
+            let _ = write!(line, "{label} {index} of node {provider}");
+        }
+        Err(_) => {
+            let _ = write!(line, "{label} (malformed)");
+        }
     }
 }
 

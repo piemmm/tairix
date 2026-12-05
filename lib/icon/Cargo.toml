@@ -77,6 +77,9 @@ tairix-path = { path = "../path", version = "=0.0.0" }
 # slash a name crosses with exchanged, so an application's sprite file is found
 # as the volume spells it.
 tairix-fsmeta = { path = "../fsmeta", version = "=0.0.0" }
+# The tree seam an application's own files are reached through, so a name is
+# found as RISC OS finds it on any volume, and tested against its fixture.
+tairix-fscopy = { path = "../fscopy", version = "=0.0.0" }
 # RISC OS's command-line machinery: an application's `!Boot` read as data,
 # its variables and `IconSprites` files learned without running it.
 tairix-obey = { path = "../obey", version = "=0.0.0" }
@@ -92,6 +95,8 @@ tairix-font = { path = "../font", version = "=0.0.0", features = ["test-util"] }
 tairix-fuzzseed = { path = "../../tests/fuzzseed", version = "=0.0.0" }
 # The one contrast measure a badge's symbol is held clear of its plate by.
 tairix-colour = { path = "../colour", version = "=0.0.0", features = ["test-util"] }
+# The in-memory tree an application folder's names are found in.
+tairix-fscopy = { path = "../fscopy", version = "=0.0.0", features = ["test-support"] }
 
 [lints]
 workspace = true

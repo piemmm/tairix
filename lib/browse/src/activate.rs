@@ -8,12 +8,15 @@
 //! so the decision lives here, once, and every consumer acts on the same
 //! [`Activation`].
 //!
-//! The decision is exhaustive over the three entry kinds
-//! ([`EntryKind`](crate::entry::EntryKind)): a directory is *descended into* by
-//! the engine itself (the browser's own transactional navigation); an
-//! application bundle is *named* for the caller to launch through the ordinary
-//! signed app-load gate; a regular file is *named* for the caller to open in
-//! the associated viewer, or to mount where it holds a volume. The engine holds no launch or open authority of its
+//! The decision is exhaustive over the entry kinds
+//! ([`EntryKind`](crate::entry::EntryKind)), a link activated as what it
+//! names: a directory is *descended into* by the engine itself (the browser's
+//! own transactional navigation); a RISC OS application, a `!Name` directory,
+//! is *named* for the caller to run or show; an application bundle is *named*
+//! for the caller to launch through the ordinary signed app-load gate; a
+//! regular file is *named* for the caller to open in the associated viewer, or
+//! to mount where it holds a volume; and a shortcut to a volume is *named* for
+//! the caller to find. The engine holds no launch or open authority of its
 //! own — it decides *what* the target is and *what should happen*, never *does*
 //! the spawn or the `fs_open`: those stay in the app's own capability-checked
 //! tail, under the launching user's identity, so composing this engine grants
@@ -71,10 +74,10 @@ pub enum Activation {
     },
     /// The entry is a RISC OS application (a `!Name` directory, or a link to
     /// one) at `path`, activated with [`BundleIntent::Launch`]: the caller
-    /// hands it to the bundle claiming RISC OS applications where it holds
-    /// `!Run`, which it checks off its window's loop, and otherwise browses
-    /// it with [`BundleIntent::Browse`], since RISC OS cannot run it. The
-    /// engine reads nothing inside it.
+    /// hands it to the bundle that runs RISC OS applications where it holds
+    /// `!Run`, which it checks off its window's loop, and otherwise shows it
+    /// as the folder it is, since RISC OS cannot run it there. A volume is
+    /// never one, whatever its title. The engine reads nothing inside it.
     LaunchRiscOsApplication {
         /// The application directory's validated absolute path.
         path: String,

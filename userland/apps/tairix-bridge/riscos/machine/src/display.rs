@@ -5,24 +5,29 @@
 //! own shape.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use tairix_collections::BitVec;
-use tairix_riscos_arm::mmu::{GRANULE_SIZE, PAGE_SIZE};
+use tairix_riscos_arm::mmu::{to_page_end, GRANULE_SIZE};
 use tairix_riscos_kernel::memory::SCREEN;
 use tairix_riscos_kernel::os::{len32, Fail, Os};
-use tairix_riscos_vdu::display::{self, PointerView, View};
+use tairix_riscos_vdu::display::{self, PointerView, View, POINTER_WIDTH_MOST};
 use tairix_riscos_vdu::hardware;
 use tairix_vdu::palette::vidc1_channel;
 
 use crate::chips::Archimedes;
-use crate::memc::{Video, QUAD, REACH};
+use crate::memc::{Video, REACH};
 
 /// The most bytes read from memory at once.
 const CHUNK: usize = 256;
-/// A cursor line: 32 pixels at two bits each.
-const CURSOR_LINE: u32 = 8;
-/// The pixels across VIDC1's cursor.
-const CURSOR_WIDTH: u32 = 32;
+/// The deepest pixel VIDC1 shows: its bits, as a power of two.
+const DEPTH_MOST: u32 = 3;
+/// The values such a pixel takes.
+const VALUES_MOST: usize = 1 << (1 << DEPTH_MOST);
+/// VIDC1's cursor: as many pixels across as a pointer may be, two bits each.
+const CURSOR_WIDTH: u32 = POINTER_WIDTH_MOST;
+/// The bytes of one of its lines.
+const CURSOR_LINE: u32 = CURSOR_WIDTH / 4;
 
 /// `colour`, `&RRGGBB`, as VIDC1 shows it: each channel's top four bits.
 const fn vidc1(colour: u32) -> u32 {
@@ -76,19 +81,24 @@ pub fn line(os: &mut Os<'_>, row: u32, out: &mut Vec<u32>) -> Result<(), Fail> {
     if out.try_reserve_exact(pixels as usize).is_err() {
         return Err(os.no_memory());
     }
-    let bits = 1u32 << geometry.log2_bpp;
+    let bits = 1u32 << geometry.log2_bpp.min(DEPTH_MOST);
     let mask = (1u32 << bits) - 1;
     let line = geometry.line_length;
+    let buffer = video.buffer;
     let _ = hardware::with_colours(os, |colour, os| {
+        let mut shown = [0; VALUES_MOST];
+        for (value, slot) in (0..=mask).zip(&mut shown) {
+            *slot = vidc1(colour(value));
+        }
         let mut chunk = [0u8; CHUNK];
         let mut offset = row * line;
         let end = offset + line;
         while offset < end && out.len() < pixels as usize {
-            let address = video.address(offset);
-            let run = video
+            let address = buffer.address(offset);
+            let run = buffer
                 .run_from(offset)
                 .min(end - offset)
-                .min(PAGE_SIZE - address % PAGE_SIZE)
+                .min(to_page_end(address))
                 .min(len32(CHUNK));
             let bytes = &mut chunk[..run as usize];
             read_physical(os, base, address, bytes);
@@ -96,7 +106,7 @@ pub fn line(os: &mut Os<'_>, row: u32, out: &mut Vec<u32>) -> Result<(), Fail> {
             let values = bytes.iter().flat_map(|&byte| {
                 (0..8 / bits).map(move |k| (u32::from(byte) >> (k * bits)) & mask)
             });
-            out.extend(values.take(fit).map(|value| vidc1(colour(value))));
+            out.extend(values.take(fit).map(|value| shown[value as usize]));
             offset += run;
         }
     });
@@ -105,8 +115,8 @@ pub fn line(os: &mut Os<'_>, row: u32, out: &mut Vec<u32>) -> Result<(), Fail> {
 
 /// Hands `each` the first and last lines of the frame stored into since
 /// last asked, a run at a time, from the top: every line where MEMC latched
-/// anew, where its buffer reaches past screen memory, or where it repeats a
-/// span shorter than a line.
+/// a buffer anew, and each line showing memory past screen memory, whose
+/// stores the display is not told of.
 pub fn damage(os: &mut Os<'_>, each: &mut dyn FnMut(u32, u32)) {
     let (Some(geometry), Some(placed)) = (hardware::geometry(os), hardware::placed(os)) else {
         return;
@@ -117,17 +127,12 @@ pub fn damage(os: &mut Os<'_>, each: &mut dyn FnMut(u32, u32)) {
     let Some(video) = chips.memc.shown() else {
         return;
     };
-    let fresh = chips.reported != Some(video);
-    chips.reported = Some(video);
-    let height = geometry.height;
-    let line = geometry.line_length;
-    let inside = video.start <= video.end
-        && video.init <= video.end
-        && video.end + QUAD <= placed.size.min(REACH);
-    let cycle = (video.end + QUAD).wrapping_sub(video.start);
-    let partial = inside && !fresh && line > 0 && cycle >= line;
+    let buffer = video.buffer;
+    let fresh = chips.reported != Some(buffer);
+    chips.reported = Some(buffer);
+    let (height, line) = (geometry.height, geometry.line_length);
     let mut lines = core::mem::take(&mut chips.lines);
-    if !partial || lines.try_resize(height as usize, false).is_err() {
+    if fresh || height == 0 || line == 0 || lines.try_resize(height as usize, false).is_err() {
         os.take_display_damage(SCREEN, |_| {});
         if height > 0 {
             each(0, height - 1);
@@ -136,30 +141,15 @@ pub fn damage(os: &mut Os<'_>, each: &mut dyn FnMut(u32, u32)) {
         return;
     }
     lines.fill(false);
-    // A frame inside screen memory, which MEMC_SCREEN_MOST bounds, keeps
-    // every offset in a word.
     let total = height.saturating_mul(line);
-    let first = video.end + QUAD - video.init;
-    let mut mark = |from: u32, to: u32| {
-        if from < total {
-            let last = ((to - 1) / line).min(height - 1);
-            lines.set_range((from / line) as usize..last as usize + 1, true);
-        }
+    let mut mark = |run: Range<u32>| {
+        let last = ((run.end - 1) / line).min(height - 1);
+        lines.set_range((run.start / line) as usize..last as usize + 1, true);
     };
+    buffer.readings(&(placed.size.min(REACH)..REACH), total, line, &mut mark);
     os.take_display_damage(SCREEN, |granule| {
-        let span = granule..granule + GRANULE_SIZE;
-        let lo = span.start.max(video.init);
-        let hi = span.end.min(video.end + QUAD);
-        if lo < hi {
-            mark(lo - video.init, hi - video.init);
-        }
-        let lo = span.start.max(video.start);
-        let hi = span.end.min(video.end + QUAD);
-        let mut at = first;
-        while lo < hi && at < total {
-            mark(at + (lo - video.start), at + (hi - video.start));
-            at = at.saturating_add(cycle);
-        }
+        let stored = granule..granule.saturating_add(GRANULE_SIZE);
+        buffer.readings(&stored, total, line, &mut mark);
     });
     let mut from = 0;
     while let Some(first) = lines.next_one(from) {

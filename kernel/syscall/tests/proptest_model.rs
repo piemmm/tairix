@@ -1212,6 +1212,22 @@ impl SyscallHandlers for CountingHandlers {
         self.bump();
         Ok(0)
     }
+    fn dma_context_create(&self, _c: &CallerContext<'_>, _dma: u64, _reach: u64) -> SyscallResult {
+        self.bump();
+        Ok(0)
+    }
+    fn dma_context_select(&self, _c: &CallerContext<'_>, _context: u64) -> SyscallResult {
+        self.bump();
+        Ok(0)
+    }
+    fn dma_context_end(&self, _c: &CallerContext<'_>, _context: u64) -> SyscallResult {
+        self.bump();
+        Ok(0)
+    }
+    fn device_reset(&self, _c: &CallerContext<'_>) -> SyscallResult {
+        self.bump();
+        Ok(0)
+    }
     fn call_peer_port(
         &self,
         _c: &CallerContext<'_>,

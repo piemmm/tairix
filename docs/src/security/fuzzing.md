@@ -147,6 +147,13 @@ mixed. The one exception is code under test that itself consumes
 weak bits, because there are none. The bounded draws reduce by
 multiply-shift from the high word, so no choice depends on the low bits.
 
+Random compute modules come from one generator too, `tairix_fuzzseed::compute`:
+the software device's `fuzz_shader` and the V3D compiler's `fuzz_qpu_compile`
+draw the same modules, each leaving out by its `Profile` only what its device
+does not run. A module of neither floats nor shared writes has one output on
+every device, so `fuzz_qpu_compile` holds the V3D's to the software device's,
+word for word.
+
 A private generator in a harness is a defect, not a local convenience.
 The classic choice, a power-of-two-modulus LCG, repeats its bit *k* with
 period 2^(k+1): a coin flip taken at a fixed parity of the draw sequence

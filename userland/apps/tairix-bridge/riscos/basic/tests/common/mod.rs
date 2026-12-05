@@ -42,6 +42,7 @@ const VDU: VduDrivers = VduDrivers {
     byte: None,
     word: None,
     frames: |_| Ok(()),
+    latch: |_, _| {},
     deadline: |_| None,
     edit: |_, _| Ok(None),
     monitor: |os| os.configured_display().map_or(0, |display| display[1]),

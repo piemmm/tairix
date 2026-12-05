@@ -162,7 +162,7 @@ fn run(boot: Boot) -> Result<(), Refusal> {
             };
             files.confine_messages(stream, page, file, notice).is_ok()
         });
-    let attached = unit.create_domain().is_ok_and(|domain| {
+    let attached = unit.create_domain(u64::MAX).is_ok_and(|domain| {
         unit.attach(a_stream, domain).is_ok()
             && unit.attach(b_stream, domain).is_ok()
             && unit.enable().is_ok()

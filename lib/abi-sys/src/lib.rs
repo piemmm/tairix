@@ -239,6 +239,14 @@ const NUM_PORT_BIND: u64 = SyscallNumber::PORT_BIND.as_u16() as u64;
 const NUM_PORT_ADMIT: u64 = SyscallNumber::PORT_ADMIT.as_u16() as u64;
 const NUM_PORT_UNBIND: u64 = SyscallNumber::PORT_UNBIND.as_u16() as u64;
 const NUM_CALL_DESTROY: u64 = SyscallNumber::CALL_DESTROY.as_u16() as u64;
+/// `dma_context_create` syscall number (as above).
+const NUM_DMA_CONTEXT_CREATE: u64 = SyscallNumber::DMA_CONTEXT_CREATE.as_u16() as u64;
+/// `dma_context_select` syscall number (as above).
+const NUM_DMA_CONTEXT_SELECT: u64 = SyscallNumber::DMA_CONTEXT_SELECT.as_u16() as u64;
+/// `dma_context_end` syscall number (as above).
+const NUM_DMA_CONTEXT_END: u64 = SyscallNumber::DMA_CONTEXT_END.as_u16() as u64;
+/// `device_reset` syscall number (as above).
+const NUM_DEVICE_RESET: u64 = SyscallNumber::DEVICE_RESET.as_u16() as u64;
 const NUM_WAITSET_CLOSE: u64 = SyscallNumber::WAITSET_CLOSE.as_u16() as u64;
 const NUM_CALL_PEER_ORIGIN: u64 = SyscallNumber::CALL_PEER_ORIGIN.as_u16() as u64;
 const NUM_WALL_TIME_GET: u64 = SyscallNumber::WALL_TIME_GET.as_u16() as u64;
@@ -537,6 +545,52 @@ pub extern "C" fn sys_port_unbind(endpoint: u64) -> i32 {
     // SAFETY: see `sys_yield`. No user pointer is dereferenced; the argument
     // is a plain scalar the kernel validates.
     unsafe { ret_i32(raw_syscall(NUM_PORT_UNBIND, [endpoint, 0, 0, 0, 0, 0])) }
+}
+
+/// `dma_context_create`: make a context of the calling driver's device's DMA
+/// from its `Dma` grant `dma`, of device addresses below `reach` bytes
+/// (`SyscallNumber::DMA_CONTEXT_CREATE`). Returns the context's handle, which
+/// a carve takes in the grant's place, or a `TAIRIX_E_*` code reinterpreted
+/// into the result.
+#[must_use]
+#[export_name = "tairix_sys_dma_context_create"]
+pub extern "C" fn sys_dma_context_create(dma: u64, reach: u64) -> u64 {
+    // SAFETY: see `sys_yield`; both arguments are scalars the kernel
+    // validates.
+    unsafe { raw_syscall(NUM_DMA_CONTEXT_CREATE, [dma, reach, 0, 0, 0, 0]) }
+}
+
+/// `dma_context_select`: make the context `context` names the one the
+/// calling driver's device reaches memory through
+/// (`SyscallNumber::DMA_CONTEXT_SELECT`). Returns a `TAIRIX_E_*` code.
+#[must_use]
+#[export_name = "tairix_sys_dma_context_select"]
+pub extern "C" fn sys_dma_context_select(context: u64) -> i32 {
+    // SAFETY: see `sys_yield`; the argument is a handle the kernel resolves.
+    unsafe {
+        ret_i32(raw_syscall(
+            NUM_DMA_CONTEXT_SELECT,
+            [context, 0, 0, 0, 0, 0],
+        ))
+    }
+}
+
+/// `dma_context_end`: end the context `context` names
+/// (`SyscallNumber::DMA_CONTEXT_END`). Returns a `TAIRIX_E_*` code.
+#[must_use]
+#[export_name = "tairix_sys_dma_context_end"]
+pub extern "C" fn sys_dma_context_end(context: u64) -> i32 {
+    // SAFETY: see `sys_yield`; the argument is a handle the kernel resolves.
+    unsafe { ret_i32(raw_syscall(NUM_DMA_CONTEXT_END, [context, 0, 0, 0, 0, 0])) }
+}
+
+/// `device_reset`: cycle the reset the kernel holds for the calling driver's
+/// device (`SyscallNumber::DEVICE_RESET`). Returns a `TAIRIX_E_*` code.
+#[must_use]
+#[export_name = "tairix_sys_device_reset"]
+pub extern "C" fn sys_device_reset() -> i32 {
+    // SAFETY: see `sys_yield`; the call takes no argument.
+    unsafe { ret_i32(raw_syscall(NUM_DEVICE_RESET, [0; 6])) }
 }
 
 /// `call_destroy`: take down a call endpoint the caller bound
@@ -4356,15 +4410,18 @@ pub extern "C" fn sys_fd_redeem(handle: u64) -> u64 {
 }
 
 /// `fd_dup`: a second descriptor of the caller's on the open file
-/// description its descriptor `fd` is one handle on — the same file,
-/// directory, pipe end or pty end, access, cursor and lock owner
-/// (`SyscallNumber::FD_DUP`). Returns the new descriptor, numbered the lowest
-/// free at or above `TAIRIX_STD_STREAM_COUNT`, or a `TAIRIX_E_*` code
-/// reinterpreted into the result.
+/// description its descriptor `fd` is one handle on — whatever it holds, with
+/// the same access, cursor and lock owner (`SyscallNumber::FD_DUP`). Returns
+/// the new descriptor, numbered the lowest free at or above
+/// `TAIRIX_STD_STREAM_COUNT`, or a `TAIRIX_E_*` code reinterpreted into the
+/// result.
 ///
 /// Needs no capability: the copy confers nothing `fd` does not. A descriptor
-/// the caller does not hold fails closed with `TAIRIX_E_NOT_FOUND`, and a
-/// copy past its `open-files` bound with `TAIRIX_E_LIMIT_EXCEEDED`.
+/// the caller does not hold, a console-backed standard stream among them,
+/// fails closed with `TAIRIX_E_NOT_FOUND`; a copy past its `open-files` bound
+/// with `TAIRIX_E_LIMIT_EXCEEDED`, past the descriptor numbers with
+/// `TAIRIX_E_OUT_OF_RANGE`, and with no room for it with
+/// `TAIRIX_E_OUT_OF_MEMORY`.
 #[must_use]
 #[export_name = "tairix_sys_fd_dup"]
 pub extern "C" fn sys_fd_dup(fd: u32) -> u64 {
@@ -4620,6 +4677,10 @@ mod tests {
         (NUM_PORT_ADMIT, "port_admit", 2),
         (NUM_PORT_UNBIND, "port_unbind", 1),
         (NUM_CALL_DESTROY, "call_destroy", 1),
+        (NUM_DMA_CONTEXT_CREATE, "dma_context_create", 2),
+        (NUM_DMA_CONTEXT_SELECT, "dma_context_select", 1),
+        (NUM_DMA_CONTEXT_END, "dma_context_end", 1),
+        (NUM_DEVICE_RESET, "device_reset", 0),
         (NUM_CALL_PEER_PORT, "call_peer_port", 3),
         (NUM_WAITSET_CLOSE, "waitset_close", 1),
         (NUM_PORT_RESOLVE, "port_resolve", 2),

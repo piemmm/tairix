@@ -28,9 +28,10 @@
 //!   documents, and [`AppAssociation::opens`] the one matching rule, so the
 //!   file manager, the desktop and the picker cannot offer different
 //!   applications for one file.
-//! * [`note_handed`] and [`Unclaimed`] are what a surface records of an open:
-//!   the application a document was handed to and with what access, or the
-//!   type no application claimed.
+//! * [`note_handed`], [`note_application_handed`] and [`Unclaimed`] are what a
+//!   surface records of an open: the application a document, or a RISC OS
+//!   application folder, was handed to and with what access, or the type no
+//!   application claimed.
 //! * [`OpenWithChooser`] is the surface the user picks on: the ranked
 //!   candidates, a selection, and a scroll offset. It is deliberately **not** a
 //!   menu — the set grows with the applications a user installs, so no menu
@@ -68,6 +69,14 @@ pub const DOCUMENT_UNCLAIMED: EventId = EventId(38_001);
 
 /// The exact message [`DOCUMENT_UNCLAIMED`] is emitted with.
 pub const DOCUMENT_UNCLAIMED_MESSAGE: &str = "document claimed by no application";
+
+/// Event id of a RISC OS application folder handed, with all it holds, to
+/// the bundle that runs it.
+pub const APPLICATION_HANDED: EventId = EventId(38_002);
+
+/// The exact message [`APPLICATION_HANDED`] is emitted with.
+pub const APPLICATION_HANDED_MESSAGE: &str =
+    "RISC OS application folder handed to the application running it";
 
 /// One installed application and the file types its signed `AppInfo` claims to
 /// open — a single "Open With…" candidate.
@@ -157,6 +166,17 @@ impl AppAssociation {
         self.mime_types
             .iter()
             .any(|declared| declared.eq_ignore_ascii_case(mime))
+    }
+
+    /// Whether this bundle runs RISC OS applications: its manifest claims
+    /// them, and it is installed in a system store. A claim is a display hint
+    /// any bundle may make, and the bundle running RISC OS applications is
+    /// handed the folders a launch boots, so a bundle a user installed never
+    /// is.
+    #[must_use]
+    pub fn runs_riscos_applications(&self) -> bool {
+        self.handles(MediaType::RiscOsApplication.as_str())
+            && tairix_appstore::is_machine_bundle(self.bundle_path())
     }
 
     /// Whether this bundle opens a file named `name`, whose volume records
@@ -276,12 +296,41 @@ pub fn applications_for<'a>(
 /// `bundle`, for writing where `writable`. The document's name is the user's
 /// and stays out of the record.
 pub fn note_handed<S: Sink + ?Sized>(audit: &S, bundle: &str, writable: bool) {
+    note_delegated(
+        audit,
+        (DOCUMENT_HANDED, DOCUMENT_HANDED_MESSAGE),
+        bundle,
+        writable,
+    );
+}
+
+/// Record that a RISC OS application folder the user launched was handed,
+/// with everything beneath it, to the bundle at `bundle` that runs it, for
+/// writing where `writable`. The folder's name is the user's and stays out of
+/// the record.
+pub fn note_application_handed<S: Sink + ?Sized>(audit: &S, bundle: &str, writable: bool) {
+    note_delegated(
+        audit,
+        (APPLICATION_HANDED, APPLICATION_HANDED_MESSAGE),
+        bundle,
+        writable,
+    );
+}
+
+/// Record under `id` that what the user opened was handed to the bundle at
+/// `bundle`, for writing where `writable`.
+fn note_delegated<S: Sink + ?Sized>(
+    audit: &S,
+    (id, message): (EventId, &str),
+    bundle: &str,
+    writable: bool,
+) {
     tairix_log::log(
         audit,
         &tairix_log::Event {
             level: Level::Info,
-            id: DOCUMENT_HANDED,
-            message: DOCUMENT_HANDED_MESSAGE,
+            id,
+            message,
             fields: &[
                 Field {
                     key: "application",
@@ -462,6 +511,9 @@ pub struct OpenWithChooser {
     candidates: Vec<OpenWithCandidate>,
     file_path: String,
     display_name: String,
+    /// The RISC OS filetype the file's volume records, which types it where
+    /// its name does not.
+    recorded: Option<Filetype>,
     /// Which candidate is current — the one shared row cursor, so the
     /// chooser's traversal and the Properties window's attribute list clamp
     /// identically.
@@ -493,8 +545,18 @@ impl OpenWithChooser {
             candidates,
             file_path: file_path.into(),
             display_name: display_name.into(),
+            recorded: None,
             scroll: ScrollColumn::new(),
         })
+    }
+
+    /// The same chooser for a file whose volume records `recorded` as its
+    /// RISC OS filetype, so the application chosen opens it as its
+    /// "Open With" row would.
+    #[must_use]
+    pub fn with_recorded(mut self, recorded: Option<Filetype>) -> Self {
+        self.recorded = recorded;
+        self
     }
 
     /// The candidates, most specific claim first.
@@ -529,6 +591,12 @@ impl OpenWithChooser {
     #[must_use]
     pub fn display_name(&self) -> &str {
         &self.display_name
+    }
+
+    /// The RISC OS filetype the file's volume records, where it records one.
+    #[must_use]
+    pub const fn recorded(&self) -> Option<Filetype> {
+        self.recorded
     }
 
     /// How far the list is scrolled, in pixels.

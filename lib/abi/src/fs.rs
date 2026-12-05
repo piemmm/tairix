@@ -261,6 +261,13 @@ impl Filetype {
         }
         Some((stem, Self::from_hex(digits.as_bytes())?))
     }
+
+    /// `name` without the `,xxx` suffix [`Self::split_suffix`] finds, or
+    /// `name` itself where it ends in none.
+    #[must_use]
+    pub fn strip_suffix(name: &str) -> &str {
+        Self::split_suffix(name).map_or(name, |(stem, _)| stem)
+    }
 }
 
 /// The value of one hexadecimal digit, in either case.

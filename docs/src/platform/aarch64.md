@@ -2521,6 +2521,30 @@ model of the block; the vectors' lines and `msi_alloc` are
 `kernel/core::msimux` (`plans/WIRING.md` W18). QEMU models no Pi PCIe, so the
 path is proven only on metal.
 
+### Device reset (`DeviceReset`)
+
+The Raspberry Pi 4's V3D sits behind an MMU of its own, which its reset turns
+off, so the port holds the reset in the kernel (`plans/GPU.md` GP9.4). The
+BCM2711's power-management block (`brcm,bcm2711-pm`) holds it — `PM_GRAFX`'s
+V3D reset bit and the two AXI bridges in its `rpivid_asb` window, one carrying
+the CPU's accesses to the V3D's registers and one the V3D's to memory — so
+the port marks the block kernel-driven and implements the Arch HAL
+`DeviceReset` slice over it in a private module (`bcm2711_pm::Bcm2711Pm`).
+The binary reaches it only through `devreset::configure_from_fdt`, which
+finds the block's windows by their `reg-names` and refuses one outside the
+direct map's register gigabytes. The block's binding numbers the V3D's reset
+0 and its power domain 1; a line is named only for those two on that block.
+Every write carries the block's password and keeps the register's other
+bits, which are the firmware's. A hold stops both bridges, asserts the reset
+and holds it for a microsecond to propagate; a release waits to see the
+register bridge acknowledge a stop and then a restart, which a bridge whose
+V3D clock is stopped never does, so the kernel touches no register no clock
+drives. An open whose memory bridge never restarts asks it to stop again and
+leaves the V3D released, its register bridge untouched. The bridge-identity word Linux checks lies past the window the tree
+states, so the block is known by its tree alone. The `devreset` conformance
+vertical runs over a model of the block; QEMU models no V3D, so the path is
+proven only on metal.
+
 ### Device-IRQ delivery (Stage W3-B)
 
 An SPI is delivered to no CPU until it is routed: `gic::route_spi(intid, cpu)`

@@ -276,7 +276,7 @@ fn mutate(rng: &mut Prng, instruction: Instruction) -> Instruction {
 #[test]
 fn every_word_and_model_is_held_to_the_codec() {
     let mut rng = Prng::new(tairix_fuzzseed::start(
-        "fuzz_qpu",
+        "every_word_and_model_is_held_to_the_codec",
         tairix_fuzzseed::FUZZ_SEED_ENV,
     ));
     let deadline = tairix_fuzzseed::budget_deadline(tairix_fuzzseed::FUZZ_BUDGET_ENV);

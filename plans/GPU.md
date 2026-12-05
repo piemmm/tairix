@@ -64,12 +64,18 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP9 | `drivers/display/v3d`: the Pi 4's V3D 4.2 backend, its instruction set, compiler and memory model TAIRiX's own | in progress |
 | GP9.1 | The QPU instruction set: every V3D 4.2 instruction modelled, encoded and decoded totally — each 64-bit word one instruction or refused — and shown in Mesa's notation, held to Mesa's disassembler vectors | done |
 | GP9.2 | The shared lowering front end: what the software device's lowering does before it allocates registers, hoisted into `lib/shaderir` so the interpreter and the QPU compiler lower from one definition; the edge-copy sequencer made one, `lib/codegen`'s | done |
-| GP9.3 | The QPU compiler: selection, scheduling for the two ALUs and their latencies, register allocation over the accumulators and a register file divided among threads, the uniform stream; in the driver's compile sandbox, its output validated by the driver; a QPU model holding compiled programs to the software device | planned |
-| GP9.4 | The V3D's MMU in the kernel: the unit inside the V3D's own window, `kernel/iommu/v3d`, a domain per context made current at the driver's request, and the V3D's power and reset held by the kernel | planned |
+| GP9.3 | The QPU compiler: selection, scheduling for the two ALUs and their latencies, register allocation over the accumulators and a register file divided among threads, the uniform stream; in the driver's compile sandbox, its output validated by the driver; a QPU model holding compiled programs to the software device | done |
+| GP9.4 | The V3D's MMU in the kernel: the unit inside the V3D's own window, `kernel/iommu/v3d`, a domain per context made current at the driver's request, and the V3D's power and reset held by the kernel | done |
+| GP9.4.1 | The Arch HAL's optional `DeviceReset` slice and its conformance vertical; the aarch64 port holding the BCM2711 PM block for the V3D's reset and AXI bridges, the block kernel-driven | done |
+| GP9.4.2 | `kernel/iommu/v3d`: flat tables under the address cap, superpage runs, a fault page per domain, the domain made current through a drain, the TLB's and the MMU cache's clean, faults from the sticky state; a register-level model, and the unit contract's conformance for a unit with one stream | done |
+| GP9.4.3 | Discovery and take-over: `resets` and `power-domains` read by the shared walk; a master its integrated family claims, the unit's page guarded and its one stream and group stated; the unit taken over with its master held in reset, and a master whose unit is not refused a driver; the aarch64 tables' coherence | done |
+| GP9.4.4 | Contexts and the reset at the driver's request: `dma_context_create`, carves into a context, `dma_context_select`, `dma_context_end`, `device_reset` with the driver's windows held; the ABI, its C view and the unit's System Information record | done |
 | GP9.5 | The V3D bound: the node enabled and given its DMA window and clock, the driver's `Run` on its windows and interrupt, binning and render jobs, copies, fills and updates through the tile buffer, cache maintenance and the reset on a hang, served on the Pi | planned |
 | GP9.6 | Compute on the CSD: storage buffers through the TMU held to their ranges, push constants as uniforms, dispatches direct and indirect; `gpucheck`'s transfers and pinned set on a Pi 4 (MG4) | planned |
 | GP9.7 | Images: the tiled layouts, the TFU, the TMU's texture and sampler state, image copies and clears, typed sampling | planned |
 | GP9.8 | Drawing: binning and render control lists, coordinate, vertex and fragment shaders, the tile buffer's depth, stencil and four samples, blending, indirect draws | planned |
+| GP9.9 | 16-bit arithmetic and storage on the QPU: modules declaring `Int16`, `Float16` and the 16-bit storage capabilities compiled, the halves' rounding through the ALUs' packs | planned |
+| GP9.10 | Subgroup operations on the QPU: the non-uniform group's elect, votes, broadcasts, ballots and folds over a batch's sixteen lanes, folds in lane order | planned |
 | GP10 | The application-facing GPU library and its generated C surface — what a ported game links | planned |
 | GD1 | The base presents only what it shows: nothing a composite layer covers is copied into the display's frame | done |
 | GD3 | Band-free blending as an engine capability: `AccelCaps` states it, every translucent window that reads no backdrop rides a free layer, the metal comparison, and the HVS's output dither | done |
@@ -1254,9 +1260,13 @@ settled decisions:
    driver's tests, to the software device. Each item that drives the device
    is accepted on a Pi 4 by `gpucheck`, as the board's bring-up was
    (`plans/PI.md`).
-7. **MG4 needs compute alone.** The pinned set is compute over storage
+7. **MG4 needs compute alone.** The pinned set is 32-bit compute over storage
    buffers and push constants (`lib/shaders`), so GP9.1–GP9.6 reach MG4, and
-   images and drawing follow it.
+   images, drawing, 16-bit arithmetic and subgroups follow it.
+8. **The V3D runs no 64-bit arithmetic.** The QPU's datapath is 32 bits wide,
+   and an `Int64` or `Float64` operation emulated lane by lane runs slower
+   than the software device runs it on the CPU beside it, so the V3D declares
+   neither capability and a module needing one is the software device's.
 
 **GP9.1 — the QPU instruction set.** `drivers/display/v3d`'s `qpu` models a
 V3D 4.2 instruction as the hardware holds one: an ALU instruction's add and
@@ -1316,6 +1326,201 @@ destinations disjoint and a source inside one destination or none, any other
 overlap refused rather than sequenced wrongly; O(n log n), fallible, a cycle
 broken through a temporary once nothing else can go. `lib/codegen`'s backends
 sequence their edges and calls through it, a refusal a `CompileError`.
+
+**GP9.3 — the QPU compiler.** `drivers/display/v3d`'s `compile` turns an entry
+point's `ir::Shader` into a `Program`: its instruction words; its uniform
+stream, one entry for each read in the order the program reads, each a
+constant or a value the driver supplies at dispatch — a push-constant word, a
+binding's address or range, the dispatch's workgroup counts, the bases of the
+workgroup memory and the scratch; its thread count; and the scratch and
+workgroup memory it needs. A batch is sixteen lanes, and the shader is lowered
+with `Lanes::OneWorkgroup` only where the workgroup's size is a multiple of
+sixteen, so a batch never holds two workgroups' lanes. Its settled decisions:
+
+1. **The V3D declares `Shader` alone** until GP9.9 and GP9.10 add theirs, and
+   until GP9.7 the compiler refuses an image operation by name.
+2. **Every value is the IR's.** Arithmetic wraps, division by zero gives
+   zero, a shift past the width gives zero, GLSL's minimum, maximum and clamp
+   are a comparison and a selection, a float converted to an integer
+   saturates with `NaN` as zero, and an access past what its pointer reaches
+   reads zero and writes nothing, a binding's range and a variable's words
+   checked scalar by scalar. Integer and bit operations, conversions,
+   comparisons, rounding, sign, minimum, maximum and clamp agree with the
+   software device to the bit, every `NaN` alike, as does a float sum,
+   difference or product. A float operation reads a subnormal operand as a
+   zero of its sign and may flush a subnormal result, as the V3D's arithmetic
+   does: a minimum, maximum or clamp answers its selection flushed as its
+   comparison read it, and `ldexp`, `frexp` and the square root of a
+   subnormal answer as of that zero. A quotient, a square root, an inverse square
+   root, an exponential, a logarithm, a sine, a cosine and an arctangent agree
+   within the precision Vulkan states for each, the SFU's reciprocal and
+   inverse-square-root estimates refined by a Newton step, so they hold with
+   estimates 2<sup>-13</sup> out; every function whose precision Vulkan
+   inherits from a formula is built on that formula. Where GLSL or Vulkan
+   leaves a value open — a root of a negative, the sign of a zero, a divisor
+   past 2<sup>126</sup> — the V3D's need not be the software device's.
+3. **A uniform branch is a branch; a divergent one is predicated.** Each lane
+   holds the block it waits for in an execute register; blocks run in
+   structured order, each enabling the lanes waiting for it, one no lane
+   waits for is skipped by a branch no undispatched lane votes in, and a loop
+   repeats while any lane waits for its header. A store, an atomic and an
+   edge's copies are predicated on the lanes taking them, and a value a
+   divergent loop leaves is written only by the lanes still in it. Every lane
+   issues each memory access: one that must not — out of bounds, or not
+   running the block — sends it to its context's discard region
+   (`program::Uniform::Discard`), so no lane reads back what the TMU last
+   held for another. A skip stopped at a loop's latch lands in blocks the
+   skipped block still dominates, so every value they read that the skip
+   passed is zeroed at the entry of the first block skipping there, but for a
+   phi made whole before the loop, which lanes that left it still hold.
+4. **Memory.** Buffers and workgroup memory are reached through the TMU, a
+   workgroup's memory placed by the payload's workgroup-in-batch index and
+   zeroed by its invocations before they run. Push constants are uniforms at
+   constant offsets and read through the TMU from their copy beside the
+   stream at computed ones. A private variable every access of which is at a
+   constant offset lives in registers, any other in its lane's scratch. A
+   store writes its data before its guard is computed: the guard's flag
+   lives to the address, and a value read while it does could not be
+   spilled.
+5. **Registers** are allocated by linear scan over the program's own order,
+   each interval widened over the loops it crosses: the order the predicated
+   program runs in, so a value live into a block a skipping branch reaches is
+   live across what runs between. Accumulators hold intervals no thread
+   switch crosses; the register file is 32 registers at four threads and 64
+   at two. Four threads are tried first, without spilling, then two, which
+   spill to scratch through the TMU — two also where four run out with
+   nothing they may spill; a uniform or a constant is read again rather than
+   spilled. A value is spilled only where its spill code lands outside every
+   TMU window and its thread switch, which loses flag A and rtop, loses
+   nothing read later that spill code cannot make again: flag A holding each
+   lane's activity, pushed from the execute register and that unwritten
+   since, is pushed again after it, the execute register never spilled.
+   Whether flag A holds the activity, met over every way into a block, and
+   whether it or rtop is read later, are found over the blocks' graph. A
+   round spills every value its scan runs out of registers for, in one
+   rewrite.
+6. **Scheduling** lists each straight run after allocation over dependences
+   linear in its length, each on the last instruction that orders it,
+   pairing an add and a multiply operation and merging the signals the 4.2
+   combines, under its sequence rules: two register-file reads or one beside a small
+   immediate, one peripheral and one uniform read an instruction, the SFU's
+   latency, a thread switch's and a branch's delay slots, the last thread
+   switch and the program's end. A result an SFU writes lands two
+   instructions on, so nothing reads or overwrites its place before.
+7. **The driver admits only what it checked.** `admit` holds a program to:
+   every word an instruction the V3D defines; every branch landing within it,
+   outside any delay slot; the sequence rules; the TMU's data and addresses
+   and a sync written whole, so every lane issues each access; every register — accumulator,
+   the thread's part of the register file, flags, the multiplier's rtop —
+   written on every path before it is read, the payload alone written at
+   entry and a thread switch losing the accumulators, flags and rtop; the uniform stream read at one position
+   on every path and never past its end, each entry one the driver supplies;
+   and every path reaching the program's end. The compiler runs in the
+   driver's compile sandbox (`lib/sandbox`), the driver's own binary in a
+   worker role, which GP9.5's `Run` serves; `admit`, not the process, is the
+   trust boundary. The request carries the module's bytes as the driver
+   admitted them, its entry point's place and its specialization's values; the
+   worker reads the module itself, so nothing past the validator reads a
+   client's module in the driver. A program is believed only where it is of
+   the workgroup those values give and admission passes it, and a reply that
+   is not retires its worker. A worker compiles for one context alone, so a
+   module that subverted one compiles nothing of another's, and GP9.5's `Run`
+   compiles off its serve loop.
+8. **A QPU model** (feature `test-support`) runs a program over a dispatch:
+   batches of sixteen lanes, the register file divided among threads,
+   accumulators and flags, the uniform stream, the TMU's general memory
+   operations, the SFU's latency, a thread switch losing what it loses and a
+   barrier across a workgroup's batches. Compiled programs run on it agree
+   with the software device as point 2 states, the pinned set to the bit.
+
+What the model holds of the 4.2 — the payload, flags, latencies and the TMU's
+configuration words — is Mesa's reading (MIT), so the Pi, not the model, is
+the oracle GP9.6 answers to.
+
+**GP9.4 — the V3D's MMU in the kernel.** `kernel/iommu/v3d` drives the V3D
+4.x MMU as a translation unit whose one master is the GPU it is part of. Its
+settled decisions:
+
+1. **The unit is its master's own.** An integrated family is matched on its
+   master's compatible and names the page of the master's window its
+   registers fill: the V3D's hub window at `0x1000`. The kernel guards that
+   page from every process, takes the unit over and gives the master one
+   stream, its group of one; the rest of the window is the driver's. The
+   master is no `Iommu` node, so a driver loads for it as for any device.
+2. **A context is a domain, and one is current.** A domain is a flat table of
+   32-bit entries, one per 4 KiB page, physically contiguous and sized from
+   the context's reach under the MMU's address cap: 1 KiB of table a MiB,
+   and a MiB more, so a cap read either way reaches no entry past the table.
+   A run aligned to 1 MiB or 64 KiB in both spaces maps as superpage or
+   big-page entries, each still naming its own page. Each domain
+   has a page of its own that an access it does not map is sent to, so no
+   context reads what another's faults wrote. Making a domain current drains
+   the GPU's memory traffic, points the MMU at the domain's table, cap and
+   page, cleans the TLB and the MMU's cache, and opens the traffic again —
+   once, a switch from one context to the next passing through no blocked
+   table; no domain current is a table mapping nothing. Entries are written
+   through the CPU's cache and cleaned to the point of coherency, since the
+   MMU's walks do not snoop it. The V3D's own caches sit ahead of the MMU, indexed by
+   device address, so whatever they write back is translated by the table
+   current then; the driver cleans them between contexts (GP9.5).
+3. **A removal is confirmed by a drain.** An unmap from the current domain is
+   confirmed, and its frames freed, only once the GPU's memory traffic has
+   been stopped with every access it began complete and the TLB and the MMU's
+   cache are clean; a domain not current is in neither. A drain the GPU never
+   completes confirms nothing: its stop stays requested, so it begins no
+   access, and what it removed is kept until a later drain completes or a
+   reset settles it. A context a switch may have left walked counts the
+   GPU's stream until then, and is not ended.
+4. **Faults are drained at the driver's requests.** The GPU's interrupt and
+   the hub's interrupt mask are its driver's — the hub and the cores share
+   one line — so a drain resting on them would rest on the driver. The MMU
+   raises no interrupt: the kernel reads its sticky fault state, the address
+   and the client at every switch, removal, reset and the driver's end, and
+   records each fault against the stream as any unit's.
+5. **The kernel holds the reset and the AXI bridges.** The Arch HAL's
+   optional `DeviceReset` slice drives a reset a node's `resets` names where
+   cycling it would defeat translation; the BCM2711 port drives the PM
+   block's, the block kernel-driven so no driver is granted it. On the
+   BCM2711 the V3D's power domain is that reset and the V3D's two AXI
+   bridges, the GRAFX domain staying the firmware's, and its `power-domains`
+   must name the same block or the unit is refused. From take-over the V3D
+   is held in reset with both bridges stopped, reaching nothing until its
+   driver asks. A reset — the first one powers the device — holds it,
+   releases it with its register bridge alone, sets the MMU up with no
+   domain current, then opens its memory bridge, so no access it makes before
+   the MMU is on leaves it. A register bridge the GPU never acknowledges, its
+   clock not running, leaves it held and refuses the reset: the kernel
+   touches no register no clock drives. Only take-over, a reset and the
+   owner's end hold the GPU: a drain, clean or restart that fails stops its
+   memory traffic alone, its register bridge running, until its driver
+   resets it.
+6. **The driver's windows are closed while its device is held.** A driver
+   of a device the kernel holds in reset enters with its device windows
+   held: it maps none until a reset of the device answers, none again after
+   a reset that did not, and none while one runs, and `device_reset` is
+   refused while it maps any. No register access of the driver's meets a
+   stopped bridge, and no thread of it starts work between the release and
+   the MMU's restoration. Whether a node's unit is inside it is decided once,
+   on its DMA path at admission.
+7. **The driver names contexts by handle.** `dma_context_create` makes a
+   context of the caller's node from its DMA grant, of a stated reach, and
+   answers a grant of its own; a carve taking the DMA grant takes a context's
+   in its place and maps into it; `dma_context_select` makes one current,
+   the DMA grant naming the first context as a carve's does;
+   `dma_context_end` ends one neither current, mapping a carve, nor counting
+   the stream after an unconfirmed switch, and every context ends with the
+   driver. A node whose unit makes no domain current at its owner's request
+   is refused a context. A context's table and page are charged against the
+   driver's address-space limit until its grant leaves the table, ended or
+   revoked with its node; one minted after a removal's walk passed is
+   revoked at once.
+
+What the MMU, the PM block and the bridges do — the entry format, the address
+cap, the page for unmapped accesses, the sticky fault state, a bridge's stop
+and its acknowledgement — is Linux's `v3d` and `bcm2835-power` (GPL-2.0+)
+reading. The Pi verifies it with GP9.5, whose `Run` is the first caller: an
+access past a context's reach faults and reaches nothing, a drain completes
+what the GPU began, and a reset without the clock refuses rather than hangs.
 
 ## 4. GP6 — presentation
 
@@ -2256,6 +2461,25 @@ Each needs sign-off before the item that depends on it; none is assumed.
     of each; every slot model of every operation, and every model mutated
     from a decoded one, either encodes and decodes back to itself or is
     refused; each refusal is named in each direction it arises in.
+  - **GP9.3**: every pinned pass compiled and run on the QPU model leaves its
+    buffers as the software device does to the bit, as do every integer
+    operation and programs of each divergence, loop, memory and spilling
+    shape, each divergence defect found a test of its own; every selection
+    reads no temporary not written on every path to it; every float
+    operation lies within its bound on an exact and a coarse SFU, on its
+    operands or on them with each subnormal flushed, integer and truth
+    results to the bit; the allocator's spill code splits no flag from its
+    reader and stores a value defined in a TMU window past it; the scheduler
+    keeps an SFU's result from being read or overwritten before it lands; the
+    compile sandbox answers the pinned set as the compiler does and retires a
+    worker over every reply it cannot believe. `fuzz_qpu_admit` holds admission
+    total over mutated programs and replies, all it admits reading nothing
+    unwritten on the model, and `fuzz_qpu_compile` holds compiling total over
+    generated modules — breaks, continues, returns, switches, bottom-tested
+    loops and uniform choices among them — and their mutants, all it compiles
+    admitted and contained on the model, and a module of neither floats nor
+    shared writes leaving its output as the software device does, to the
+    bit.
   - **GP9.2**: the software device's tests and `fuzz_shader` run every module
     through `lib/shaderir`; its own tests hold the front end — an edge's swap
     left one parallel move, a switch's cases sorted, the workgroup's id
@@ -2268,10 +2492,11 @@ Each needs sign-off before the item that depends on it; none is assumed.
 - **Differential**: a frame through the seam matches the direct software path
   within tolerance, so the seam itself is proven not to change the picture.
 - **`miri`**: `lib/gpu` and each driver here are enrolled from the first item
-  whose tests drive `unsafe`: their own, for DMA and MMIO, or a dependency's,
-  as `lib/gpu`, which forbids `unsafe`, drives `lib/rt`'s locks. The V3D
-  driver's instruction set has neither, nor any dependency, so the driver is
-  enrolled by the first GP9 item that gives it one.
+  whose tests drive `unsafe`: their own, for DMA and MMIO, or a dependency's
+  no other enrolment interprets, as `lib/gpu`, which forbids `unsafe`, drives
+  `lib/rt`'s locks. The V3D driver holds none, and the `unsafe` its tests
+  reach is its dependencies', each enrolled itself, so the driver is enrolled
+  by the first GP9 item that gives it its own: GP9.5's windows.
 - **`loom`**: mandatory for each lock-free producer/consumer protocol whose
   correctness is an ordering claim — the hardware submission/completion rings
   (GP11) (§19.11). The software device has none. Its stop and fault flags

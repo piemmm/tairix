@@ -726,7 +726,7 @@ impl<R: Registers> IommuUnit for RiscvUnit<'_, R> {
             .map_err(|_| IommuError::Hardware)
     }
 
-    fn create_domain(&self) -> Result<DomainId, IommuError> {
+    fn create_domain(&self, _aperture: u64) -> Result<DomainId, IommuError> {
         let mut life = self.lifecycle.lock();
         let id = life.ids.take().ok_or(IommuError::Exhausted)?;
         let made = IoPageTable::new(

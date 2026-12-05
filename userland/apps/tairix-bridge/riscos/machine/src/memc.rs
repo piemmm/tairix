@@ -1,34 +1,48 @@
 //! MEMC's video and cursor address generators as tier 1 models them: Vinit,
-//! Vstart, Vend and Cinit, each a physical address in sixteen-byte units
-//! within the half mebibyte DMA reaches. MEMC loads its video pointer from
-//! Vinit and its cursor pointer from Cinit at the vertical sync, so those
-//! take effect at the next frame; a change of Vstart or Vend shows from the
-//! next frame too, and one changed twice in a frame is a raster effect.
+//! Vstart, Vend and Cinit, each holding a physical address in sixteen-byte
+//! units within the half mebibyte DMA reaches. MEMC loads its video pointer
+//! from Vinit and its cursor pointer from Cinit at the vertical sync, so
+//! those take effect at the next frame; a change of Vstart or Vend shows
+//! from the next frame too, and one changed twice in a frame is a raster
+//! effect.
 //!
 //! The drivers program the registers as RISC OS 3.1's do: the buffer from
 //! screen memory's first byte, on frame zero, to its last sixteen, and the
-//! video pointer where the screen shown starts. A program's own value stands
-//! until the drivers set that register again.
+//! video pointer at the sixteen bytes the screen shown starts in. A
+//! program's own value stands until the drivers set that register again.
+
+use core::ops::Range;
 
 use tairix_riscos_vdu::hardware::{Counts, Placed};
 
-/// The bytes MEMC's DMA address generators reach, in sixteen-byte units.
-pub(crate) const REACH: u32 = 0x8_0000;
+pub(crate) use tairix_riscos_kernel::memory::layout::MEMC_DMA_REACH as REACH;
+
 /// The bytes one DMA transfer moves.
-pub(crate) const QUAD: u32 = 16;
+const QUAD: u32 = 16;
+
+/// `address` as a DMA address register holds it: the sixteen bytes it lies
+/// in, within the reach.
+const fn quad(address: u32) -> u32 {
+    (address % REACH) & !(QUAD - 1)
+}
+
+/// MEMC's video buffer, each address held as its register holds it: from
+/// `start` to the sixteen bytes at `end`, which the pointer reads before it
+/// goes back to `start`, a frame's pointer starting at `init`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Buffer {
+    start: u32,
+    end: u32,
+    init: u32,
+}
 
 /// A frame's video and cursor DMA as MEMC latched it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Video {
-    /// The buffer's first sixteen bytes, physically.
-    pub start: u32,
-    /// Its last sixteen, which the pointer reads before it goes back to
-    /// `start`.
-    pub end: u32,
-    /// Where the frame's pointer starts.
-    pub init: u32,
+pub(crate) struct Video {
+    /// What the picture is read from.
+    pub(crate) buffer: Buffer,
     /// Where the cursor's data is, none where the drivers' own shape shows.
-    pub cursor: Option<u32>,
+    pub(crate) cursor: Option<u32>,
 }
 
 /// A register MEMC's write names.
@@ -54,7 +68,7 @@ pub(crate) struct Memc {
     written: [Option<Written>; 4],
     /// Vstart and Vend as the frame began with them.
     began: [u32; 2],
-    /// Vstart and Vend as first changed this frame.
+    /// Vstart and Vend as last written this frame.
     changed: [Option<u32>; 2],
     /// What the last vertical sync latched.
     shown: Option<Video>,
@@ -107,13 +121,12 @@ impl Memc {
         self.cursor_writes
     }
 
-    /// `register` written with `address`, a physical address in sixteen-byte
-    /// units, the drivers' counts `counts`: false, writing nothing, where that
+    /// `register` written with `address`, the physical address it holds,
+    /// the drivers' counts `counts`: false, writing nothing, where that
     /// changes Vstart or Vend a second time this frame.
     pub(crate) fn write(&mut self, register: Register, address: u32, counts: &Counts) -> bool {
         if let Some(bound) = register.bound() {
-            if self.changed[bound]
-                .is_some_and(|first| first != address && first != self.began[bound])
+            if self.changed[bound].is_some_and(|last| last != address && last != self.began[bound])
             {
                 return false;
             }
@@ -139,9 +152,11 @@ impl Memc {
                 .map(|written| written.address)
         };
         Video {
-            start: ours(Register::Vstart).unwrap_or(0),
-            end: ours(Register::Vend).unwrap_or(placed.size.saturating_sub(QUAD) % REACH),
-            init: ours(Register::Vinit).unwrap_or(placed.start % REACH),
+            buffer: Buffer::new(
+                ours(Register::Vstart).unwrap_or(0),
+                ours(Register::Vend).unwrap_or(placed.size.saturating_sub(QUAD)),
+                ours(Register::Vinit).unwrap_or(placed.start),
+            ),
             cursor: ours(Register::Cinit),
         }
     }
@@ -149,7 +164,7 @@ impl Memc {
     /// A vertical sync: `video`, what [`Memc::next`] gives, latched for the
     /// frame it begins.
     pub(crate) const fn frame(&mut self, video: Video) {
-        self.began = [video.start, video.end];
+        self.began = [video.buffer.start, video.buffer.end];
         self.changed = [None; 2];
         self.shown = Some(video);
     }
@@ -160,36 +175,107 @@ impl Memc {
     }
 }
 
-impl Video {
+impl Buffer {
+    /// The buffer from `start` to the sixteen bytes at `end`, a frame's
+    /// pointer starting at `init`, each held to the sixteen bytes it lies in
+    /// within the reach, as MEMC's registers hold them.
+    pub(crate) const fn new(start: u32, end: u32, init: u32) -> Self {
+        Self {
+            start: quad(start),
+            end: quad(end),
+            init: quad(init),
+        }
+    }
+
+    /// The bytes the pointer reads from `init` to the end of the sixteen at
+    /// `end`, before it first goes back to `start`.
+    const fn opening(self) -> u32 {
+        (self.end.wrapping_sub(self.init) % REACH) + QUAD
+    }
+
+    /// The bytes it reads each time round from `start`.
+    const fn cycle(self) -> u32 {
+        (self.end.wrapping_sub(self.start) % REACH) + QUAD
+    }
+
     /// The physical address byte `offset` of the frame's video stream is
     /// read from: from `init` up, then from `start` again each time the
     /// sixteen bytes at `end` have been read, the pointer wrapping round the
     /// DMA's reach as its counter does.
-    #[must_use]
-    pub fn address(&self, offset: u32) -> u32 {
-        let quad = offset / QUAD;
-        let within = offset % QUAD;
-        let to_end = (self.end.wrapping_sub(self.init) % REACH) / QUAD;
-        let at = if quad <= to_end {
-            self.init.wrapping_add(quad * QUAD)
+    pub(crate) const fn address(self, offset: u32) -> u32 {
+        let opening = self.opening();
+        let at = if offset < opening {
+            self.init.wrapping_add(offset)
         } else {
-            let cycle = (self.end.wrapping_sub(self.start) % REACH) / QUAD + 1;
-            self.start
-                .wrapping_add(((quad - to_end - 1) % cycle) * QUAD)
+            self.start.wrapping_add((offset - opening) % self.cycle())
         };
-        (at % REACH) + within
+        at % REACH
     }
 
-    /// How many bytes from `offset` on lie one after another in memory: up
-    /// to the end of the sixteen at `end`, or the DMA's reach, whichever
-    /// comes first.
-    #[must_use]
-    pub fn run_from(&self, offset: u32) -> u32 {
-        let here = self.address(offset);
-        let quad = here - here % QUAD;
-        let to_end = (self.end.wrapping_sub(quad) % REACH) + QUAD;
-        to_end.min(REACH - quad) - here % QUAD
+    /// How many bytes from `offset` on lie one after another in memory, at
+    /// least one: up to the end of the sixteen at `end`, or the DMA's reach,
+    /// whichever comes first.
+    pub(crate) fn run_from(self, offset: u32) -> u32 {
+        let opening = self.opening();
+        let to_end = if offset < opening {
+            opening - offset
+        } else {
+            self.cycle() - (offset - opening) % self.cycle()
+        };
+        to_end.min(REACH - self.address(offset))
     }
+
+    /// Hands `each` the runs of the stream's first `total` bytes read from
+    /// physical `range`, as offsets into the stream; where the span from
+    /// `start` recurs more often than every `line` bytes, the run from its
+    /// first reading to `total`, every line from there showing it.
+    pub(crate) fn readings(
+        self,
+        range: &Range<u32>,
+        total: u32,
+        line: u32,
+        each: &mut dyn FnMut(Range<u32>),
+    ) {
+        let opening = self.opening();
+        for (at, bytes) in pieces(self.init, opening, range) {
+            if at < total {
+                each(at..at.saturating_add(bytes).min(total));
+            }
+        }
+        let cycle = self.cycle();
+        for (at, bytes) in pieces(self.start, cycle, range) {
+            let mut from = opening.saturating_add(at);
+            if cycle < line {
+                if from < total {
+                    each(from..total);
+                }
+                continue;
+            }
+            while from < total {
+                each(from..from.saturating_add(bytes).min(total));
+                from = from.saturating_add(cycle);
+            }
+        }
+    }
+}
+
+/// Where physical `range` lies among the `bytes` the pointer reads from
+/// `from` up, round the reach: each part's offset among them, and its bytes.
+fn pieces(from: u32, bytes: u32, range: &Range<u32>) -> impl Iterator<Item = (u32, u32)> {
+    let (first, last) = (range.start, range.end);
+    let from = from % REACH;
+    let below = bytes.min(REACH - from);
+    [(0, from, below), (below, 0, bytes - below)]
+        .into_iter()
+        .filter_map(move |(at, physical, length)| {
+            let lo = first.max(physical);
+            let hi = last.min(physical + length);
+            if lo < hi {
+                Some((at + (lo - physical), hi - lo))
+            } else {
+                None
+            }
+        })
 }
 
 #[cfg(test)]

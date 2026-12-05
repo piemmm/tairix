@@ -1,23 +1,26 @@
 //! The Archimedes's chips as the built tiers model them, answering in the
 //! guest MMU's device range, and their absence from a session not in machine
-//! mode, which stops a program reaching for them. An access no tier models
-//! stops the processor at its instruction, the refusal kept for the session
-//! to say why.
+//! mode, which stops a program reaching for them where the session's layout
+//! lays nothing out. An access no tier models stops the processor at its
+//! instruction, the refusal kept for the session to say why.
+
+use core::ops::Range;
 
 use tairix_collections::BitVec;
 use tairix_riscos_arm::bus::{Abort, Watch, Watching, Width};
-use tairix_riscos_arm::mmu::Device;
+use tairix_riscos_arm::mmu::{Device, PAGE_SIZE};
 use tairix_riscos_kernel::machine::{Chips, Machine};
+use tairix_riscos_kernel::memory::layout::Layout;
 use tairix_riscos_kernel::os::Os;
 use tairix_riscos_vdu::hardware::{self, Colour, Counts, COLOUR_REGISTERS};
 
 use crate::boundary::{dma_address, place, register_at, Kind, Refusal, Why};
-use crate::memc::{self, Memc};
+use crate::memc::{self, Buffer, Memc};
 use crate::vidc::{palette_word, Vidc1};
 
 /// Where the session answers for absent chips: physically mapped RAM and
 /// the chips' space.
-const ABSENT: core::ops::Range<u32> = place::PHYSICAL.start..place::CHIPS.end;
+const ABSENT: Range<u32> = place::PHYSICAL.start..place::CHIPS.end;
 /// The processor vectors' writes, refused while IOC's interrupts, which a
 /// program writes them to claim, are not modelled.
 static VECTOR_GUARD: [Watch; 1] = [Watch {
@@ -43,9 +46,9 @@ pub struct Archimedes {
     drivers: Counts,
     /// The last access refused.
     refused: Option<Refusal>,
-    /// What the display was last told it shows, for a change of latch to
+    /// The buffer the display was last told it shows, for a new one to
     /// damage every line.
-    pub(crate) reported: Option<memc::Video>,
+    pub(crate) reported: Option<Buffer>,
     /// Cinit's writes as they stood when the hourglass last showed, which
     /// took the cursor from them.
     pub(crate) hourglass_took: Option<u32>,
@@ -66,34 +69,40 @@ impl Archimedes {
         }
     }
 
-    /// Refuses the access to `register_at` names, kept for the session.
-    fn refuse(&mut self, address: u32, write: bool, value: u32, why: Why) -> Abort {
-        self.refused = register_at(address, write, value).map(|register| Refusal {
-            register,
-            address,
-            write,
-            why,
-        });
+    /// Stops the processor's access, `refusal` kept for the session.
+    fn refuse(&mut self, refusal: Option<Refusal>) -> Abort {
+        self.refused = refusal;
         Abort::Unmodelled
     }
 
     /// A write of `word` to `address`, by a privileged mode.
     fn write_privileged(&mut self, address: u32, word: u32) -> Result<(), Abort> {
         let Some(register) = register_at(address, true, word) else {
-            return Err(self.refuse(address, true, word, Why::NotModelled));
+            return Err(self.refuse(None));
         };
-        let accepted = match register.kind {
+        let refusal = |why| {
+            Some(Refusal {
+                register,
+                address,
+                write: true,
+                why,
+            })
+        };
+        let accepted = match register.kind() {
             Kind::Palette | Kind::Border | Kind::CursorColour => {
-                let colour = match register.kind {
-                    Kind::Palette => Colour::Logical(register.number),
-                    Kind::Border => Colour::Border,
-                    _ => Colour::Pointer(register.number),
+                let colour = match register.kind() {
+                    Kind::Palette => Colour::logical(register.number()),
+                    Kind::Border => Some(Colour::BORDER),
+                    _ => Colour::pointer(register.number()),
+                };
+                let Some(colour) = colour else {
+                    return Err(self.refuse(refusal(Why::NotModelled)));
                 };
                 let drivers = self.drivers.colours[colour.index()];
                 self.vidc.write(colour, word, drivers)
             }
             Kind::Vinit | Kind::Vstart | Kind::Vend | Kind::Cinit => {
-                let generator = match register.kind {
+                let generator = match register.kind() {
                     Kind::Vinit => memc::Register::Vinit,
                     Kind::Vstart => memc::Register::Vstart,
                     Kind::Vend => memc::Register::Vend,
@@ -102,12 +111,12 @@ impl Archimedes {
                 self.memc
                     .write(generator, dma_address(address), &self.drivers)
             }
-            _ => return Err(self.refuse(address, true, word, Why::NotModelled)),
+            _ => return Err(self.refuse(refusal(Why::NotModelled))),
         };
         if accepted {
             Ok(())
         } else {
-            Err(self.refuse(address, true, word, Why::RasterEffect))
+            Err(self.refuse(refusal(Why::RasterEffect)))
         }
     }
 }
@@ -140,7 +149,7 @@ impl Device for Archimedes {
         if !reachable(address, false, privileged) {
             return Err(refused);
         }
-        Err(self.refuse(address, false, 0, Why::NotModelled))
+        Err(self.refuse(Refusal::at(address, false, 0, Why::NotModelled)))
     }
 
     fn write(
@@ -161,15 +170,19 @@ impl Device for Archimedes {
         if !reachable(address, false, privileged) {
             return refused;
         }
-        self.refuse(address, false, 0, Why::NotModelled)
+        self.refuse(Refusal::at(address, false, 0, Why::NotModelled))
     }
 }
 
 /// The chips' absence, from a session not in machine mode: a privileged
-/// access to an Archimedes's hardware where the layout maps nothing stops
-/// the program, as one written for the machine would reach it.
+/// access the tables find nothing mapped at stops the program, as one written
+/// for the machine would reach the chips there. A mapped page is memory, and a
+/// stack's guard page is there to abort an overflow, so both abort as the
+/// tables say.
 #[derive(Default)]
 pub struct Absent {
+    /// The session's layout, learnt before guest code runs.
+    layout: Option<&'static Layout>,
     refused: Option<Refusal>,
 }
 
@@ -182,15 +195,16 @@ impl Absent {
         privileged: bool,
         refused: Abort,
     ) -> Abort {
-        let Some(register) = register_at(address, write, value).filter(|_| privileged) else {
+        let chips = self
+            .layout
+            .is_some_and(|layout| reaches_chips(layout, address));
+        if !privileged || refused != Abort::Translation || !chips {
+            return refused;
+        }
+        let Some(refusal) = Refusal::at(address, write, value, Why::NotMachineMode) else {
             return refused;
         };
-        self.refused = Some(Refusal {
-            register,
-            address,
-            write,
-            why: Why::NotMachineMode,
-        });
+        self.refused = Some(refusal);
         Abort::Unmodelled
     }
 }
@@ -222,6 +236,27 @@ impl Device for Absent {
     }
 }
 
+/// Whether an unmapped `address` of `layout` is where a program written for
+/// the machine reaches its chips: anywhere but the page below a stack, which
+/// catches its overflow.
+fn reaches_chips(layout: &Layout, address: u32) -> bool {
+    let guard = |stack: &Range<u32>| stack.start.saturating_sub(PAGE_SIZE)..stack.start;
+    !layout
+        .stacks
+        .all()
+        .into_iter()
+        .any(|stack| guard(stack).contains(&address))
+}
+
+/// The session's layout learnt by the chips' absence before guest code
+/// runs.
+fn learn_layout(os: &mut Os<'_>) {
+    let layout = os.layout();
+    if let Some(absent) = os.chips::<Absent>() {
+        absent.layout = Some(layout);
+    }
+}
+
 /// The chips a session modelling `machine` in machine mode answers through,
 /// or their absence for a session outside it; none where the host has no
 /// room for them.
@@ -247,7 +282,7 @@ pub fn chips(machine: Option<Machine>) -> Option<Chips> {
                 guards: &[],
                 frame: None,
                 waiting: None,
-                sync: None,
+                sync: Some(learn_layout),
             })
         }
     }
@@ -296,41 +331,55 @@ fn waiting(os: &mut Os<'_>) -> bool {
     })
 }
 
-/// The drivers' counts taken before guest code runs.
+/// The drivers' counts taken before guest code runs, the drivers' state
+/// latched first where nothing yet is, so the first frame begins from it.
 fn sync(os: &mut Os<'_>) {
+    if os
+        .chips::<Archimedes>()
+        .is_some_and(|chips| chips.memc.shown().is_none())
+    {
+        frame(os);
+    }
     let Some(counts) = hardware::counts(os) else {
         return;
     };
+    let moved = os
+        .chips::<Archimedes>()
+        .is_some_and(|chips| chips.drivers.colours != counts.colours);
+    let shown = if moved {
+        hardware::colour_words(os)
+    } else {
+        None
+    };
     if let Some(chips) = os.chips::<Archimedes>() {
+        if let Some(shown) = shown {
+            chips
+                .vidc
+                .follow(&shown, (&chips.drivers.colours, &counts.colours));
+        }
         chips.drivers = counts;
     }
 }
 
 /// Why the processor stopped at `address` for a read, or a write where
-/// `write`: what the chips refused there, else what the boundary names
-/// there, the session being in machine mode where `machine`.
+/// `write`: what the chips refused at the word the access reached; else, in
+/// machine mode, what the boundary names there, as for a stop the memory
+/// system makes before the chips are asked.
 #[must_use]
-pub fn refusal(os: &mut Os<'_>, address: u32, write: bool, machine: bool) -> Option<Refusal> {
-    let kept = if machine {
-        os.chips::<Archimedes>()
-            .and_then(|chips| chips.refused.take())
-    } else {
-        os.chips::<Absent>().and_then(|chips| chips.refused.take())
-    };
-    let why = if machine {
-        Why::NotModelled
-    } else {
-        Why::NotMachineMode
-    };
-    kept.filter(|kept| kept.address == address && kept.write == write)
-        .or_else(|| {
-            register_at(address, write, 0).map(|register| Refusal {
-                register,
-                address,
-                write,
-                why,
-            })
-        })
+pub fn refusal(os: &mut Os<'_>, address: u32, write: bool) -> Option<Refusal> {
+    let reached = |kept: &Refusal| (kept.address & !3) == (address & !3) && kept.write == write;
+    if let Some(chips) = os.chips::<Archimedes>() {
+        return chips
+            .refused
+            .take()
+            .filter(reached)
+            .map(|kept| Refusal { address, ..kept })
+            .or_else(|| Refusal::at(address, write, 0, Why::NotModelled));
+    }
+    os.chips::<Absent>()
+        .and_then(|absent| absent.refused.take())
+        .filter(reached)
+        .map(|kept| Refusal { address, ..kept })
 }
 
 #[cfg(test)]

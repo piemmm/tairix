@@ -100,6 +100,18 @@ pub enum Behaviour {
     /// It has no endpoint for a stream at or past this one: `attach` answers
     /// [`IommuError::NoEndpoint`].
     NoEndpointFrom(u32),
+    /// It is inside its one master: [`IommuUnit::integrated`] answers it, a
+    /// master reset or hold blocks every stream, and a domain holds a KiB a
+    /// MiB of its aperture and a page.
+    Inside,
+    /// [`Self::Inside`], its master's traffic never stopping for a switch.
+    InsideStalled,
+}
+
+impl Behaviour {
+    const fn inside(self) -> bool {
+        matches!(self, Self::Inside | Self::InsideStalled)
+    }
 }
 
 struct State<'f> {
@@ -119,6 +131,11 @@ struct State<'f> {
     confined: BTreeMap<u32, (u64, u64, Notice)>,
     /// Invalidations asked of it.
     syncs: usize,
+    /// Master resets and holds asked of it.
+    resets: usize,
+    holds: usize,
+    /// Moves of a stream between domains asked of it.
+    switches: usize,
 }
 
 /// The reference unit's remapping table: its entries, the copies an
@@ -162,6 +179,9 @@ impl<'f> ModelUnit<'f> {
                 remap: None,
                 confined: BTreeMap::new(),
                 syncs: 0,
+                resets: 0,
+                holds: 0,
+                switches: 0,
             }),
         }
     }
@@ -187,6 +207,20 @@ impl<'f> ModelUnit<'f> {
     #[must_use]
     pub fn domains(&self) -> usize {
         self.state.lock().domains.len()
+    }
+
+    /// The master resets and holds asked of a unit inside its master.
+    #[must_use]
+    pub fn master_cycles(&self) -> (usize, usize) {
+        let state = self.state.lock();
+        (state.resets, state.holds)
+    }
+
+    /// The moves of a stream between domains asked of a unit inside its
+    /// master.
+    #[must_use]
+    pub fn switches(&self) -> usize {
+        self.state.lock().switches
     }
 
     /// Whether the unit has been enabled.
@@ -249,7 +283,7 @@ impl IommuUnit for ModelUnit<'_> {
         Ok(())
     }
 
-    fn create_domain(&self) -> Result<DomainId, IommuError> {
+    fn create_domain(&self, _aperture: u64) -> Result<DomainId, IommuError> {
         let table = IoPageTable::new(ModelFormat, 3, TableMemory::new(self.frames, None), REACH)?;
         let mut state = self.state.lock();
         let id = state.next_domain;
@@ -398,6 +432,52 @@ impl IommuUnit for ModelUnit<'_> {
     fn message_files(&self) -> Option<&dyn MessageFiles> {
         (self.state.lock().behaviour == Behaviour::ConfinesMessages)
             .then_some(self as &dyn MessageFiles)
+    }
+
+    fn integrated(&self) -> Option<&dyn crate::IntegratedUnit> {
+        self.state
+            .lock()
+            .behaviour
+            .inside()
+            .then_some(self as &dyn crate::IntegratedUnit)
+    }
+}
+
+impl crate::IntegratedUnit for ModelUnit<'_> {
+    fn reset_master(&self) -> Result<(), IommuError> {
+        let mut state = self.state.lock();
+        state.resets += 1;
+        state.streams.clear();
+        state.cache.clear();
+        Ok(())
+    }
+
+    fn hold_master(&self) {
+        let mut state = self.state.lock();
+        state.holds += 1;
+        state.streams.clear();
+        state.cache.clear();
+    }
+
+    fn switch(&self, stream: u32, domain: DomainId) -> Result<(), IommuError> {
+        let mut state = self.state.lock();
+        if !state.domains.contains_key(&domain.0) {
+            return Err(IommuError::OutOfRange);
+        }
+        state.switches += 1;
+        if state.behaviour == Behaviour::InsideStalled {
+            return Err(IommuError::Unconfirmed);
+        }
+        state.silenced.remove(&stream);
+        state.streams.insert(stream, domain.0);
+        Ok(())
+    }
+
+    fn domain_bytes(&self, aperture: u64) -> Result<u64, IommuError> {
+        if aperture < 2 * IO_PAGE_SIZE {
+            return Err(IommuError::OutOfRange);
+        }
+        Ok(aperture.div_ceil(1 << 20) * 1024 + IO_PAGE_SIZE)
     }
 }
 

@@ -30,7 +30,9 @@ const ALLOWED: &[&str] = &[
     // The kernel's linker-script and load-address selection.
     "kernel/tairix-kernel/build.rs",
     "kernel/tairix-kernel/src/build_support.rs",
-    // Device support crates and device drivers, each of one part.
+    // Device support crates and device drivers, each of one part, and the
+    // translation unit inside one.
+    "kernel/iommu/v3d/",
     "lib/vcmailbox/",
     "drivers/audio/bcm2711_i2s/",
     "drivers/audio/bcm2711_pwm/",

@@ -113,7 +113,7 @@ fn help_string(builtin: &Builtin, rom: &Rom) -> Result<Vec<u8>, MemoryError> {
     help.extend_from_slice(if name.len() < 8 { b"\t\t" } else { b"\t" });
     help.extend_from_slice(&version::text(rom.bcd()));
     help.extend_from_slice(b" (");
-    help.extend_from_slice(&crate::release::date_text());
+    help.extend_from_slice(crate::release::BUILT_ON);
     help.push(b')');
     help.extend_from_slice(suffix.as_bytes());
     Ok(help)

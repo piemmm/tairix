@@ -357,6 +357,49 @@ pub fn leaf_to_riscos(name: &[u8]) -> Result<Leaf, BadName> {
     }
 }
 
+/// The RISC OS leaf a host directory's entry `name` is listed as, as a
+/// filing system holding RISC OS files on another's volume lists it: its
+/// `,xxx` filetype suffix taken off, crossed ([`leaf_to_riscos`]). `None` for
+/// a name RISC OS could not hold.
+#[must_use]
+pub fn listed_as(name: &str) -> Option<Leaf> {
+    leaf_to_riscos(Filetype::strip_suffix(name).as_bytes()).ok()
+}
+
+/// Two of a directory's host names answer to one RISC OS name alike.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Ambiguous;
+
+/// Which of `names`, a host directory's entries, the RISC OS leaf `leaf`
+/// names: the one listed exactly as it ([`listed_as`]), else the one listed
+/// as it ignoring case ([`names_match`]). `None` where none is.
+///
+/// # Errors
+///
+/// [`Ambiguous`] where two are listed as it exactly, or two ignoring case.
+pub fn host_name_index<'n>(
+    names: impl IntoIterator<Item = &'n str>,
+    leaf: &[u8],
+) -> Result<Option<usize>, Ambiguous> {
+    let (mut exact, mut folded, mut ambiguous) = (None, None, false);
+    for (at, name) in names.into_iter().enumerate() {
+        let Some(listed) = listed_as(name) else {
+            continue;
+        };
+        if listed.as_bytes() == leaf {
+            ambiguous |= exact.is_some();
+            exact = Some(at);
+        } else if names_match(listed.as_bytes(), leaf) {
+            ambiguous |= folded.is_some();
+            folded = Some(at);
+        }
+    }
+    if ambiguous {
+        return Err(Ambiguous);
+    }
+    Ok(exact.or(folded))
+}
+
 /// The leaves of the RISC OS path `path`, which joins them with `.`, each as
 /// TAIRiX spells it ([`leaf_from_riscos`]).
 pub fn path_from_riscos(path: &[u8]) -> impl Iterator<Item = Result<Leaf, BadName>> + '_ {

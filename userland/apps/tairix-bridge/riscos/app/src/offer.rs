@@ -1,10 +1,16 @@
 //! The offer to run a program again in machine mode
 //! (`plans/RISCOS-EMULATOR.md` §12): the question asked of a 26-bit program
-//! handed over that stopped reaching for an Archimedes's chips.
+//! handed over that stopped reaching for an Archimedes's chips, and each
+//! offer followed by the alert asking it until it is answered, or refused.
 
 use alloc::format;
 
-use tairix_abi::window_ipc::{AlertButton, AlertButtonRole, AlertSeverity, AlertSpec};
+use tairix_abi::window_ipc::{
+    AlertButton, AlertButtonRole, AlertOutcome, AlertSeverity, AlertSpec,
+};
+use tairix_collections::OrderedMap;
+
+use crate::kept::SessionId;
 
 /// The answer that runs it, the first.
 const RUN: &str = "Run in machine mode";
@@ -30,19 +36,97 @@ pub fn machine_mode_question(task: &str) -> Option<AlertSpec> {
     .ok()
 }
 
+/// The copies `K` of what programs ran, each offered a run in machine mode
+/// by an alert, with the session it ran in, until that alert closes or the
+/// desktop refuses to show it.
+pub struct Offers<K> {
+    asked: OrderedMap<u64, (SessionId, K)>,
+}
+
+/// Nothing offered.
+impl<K> Default for Offers<K> {
+    fn default() -> Self {
+        Self {
+            asked: OrderedMap::new(),
+        }
+    }
+}
+
+impl<K> Offers<K> {
+    /// Room held to follow one more: false where there is none, so no alert
+    /// is put up that could not be answered.
+    pub fn room(&mut self) -> bool {
+        self.asked.try_reserve(1).is_ok()
+    }
+
+    /// `kept`, run in session `session`, offered by alert `alert`.
+    ///
+    /// # Errors
+    ///
+    /// `kept`, back, where there was no room to follow it.
+    pub fn asked(&mut self, alert: u64, session: SessionId, kept: K) -> Result<(), K> {
+        if !self.room() {
+            return Err(kept);
+        }
+        let _ = self.asked.try_insert(alert, (session, kept));
+        Ok(())
+    }
+
+    /// Alert `alert` closed with `outcome`: what it offered, where it
+    /// offered anything, and whether the run was chosen.
+    pub fn answered(&mut self, alert: u64, outcome: AlertOutcome) -> Option<(K, bool)> {
+        let (_, kept) = self.asked.remove(&alert)?;
+        Some((kept, outcome == AlertOutcome::Chosen { index: 0 }))
+    }
+
+    /// The desktop would not show alert `alert`: what it offered, and the
+    /// session that ran it, where it offered anything.
+    pub fn refused(&mut self, alert: u64) -> Option<(SessionId, K)> {
+        self.asked.remove(&alert)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn the_offer_asks_to_run_the_task_its_first_answer_the_run() {
-        let question = machine_mode_question("Zarch").expect("asked");
-        assert_eq!(question.headline(), "Run Zarch in machine mode?");
+        let question = machine_mode_question("!Zarch").expect("asked");
+        assert_eq!(question.headline(), "Run !Zarch in machine mode?");
         let buttons: alloc::vec::Vec<_> = question.buttons().collect();
         assert_eq!(buttons[0].label(), RUN);
         assert_eq!(buttons[0].role(), AlertButtonRole::Default);
         assert_eq!(buttons[1].role(), AlertButtonRole::Cancel);
         let long = "x".repeat(400);
         assert!(machine_mode_question(&long).is_some(), "a long name fitted");
+    }
+
+    /// An offer is followed until its alert closes, the run chosen by the
+    /// first answer alone, and let go at once where the desktop will not
+    /// show it, since no answer then comes.
+    #[test]
+    fn an_offer_is_followed_until_answered_and_let_go_at_once_when_refused() {
+        let mut offers = Offers::default();
+        assert!(offers.room());
+        assert_eq!(offers.asked(7, 1, 'z'), Ok(()));
+        assert_eq!(offers.asked(8, 2, 'y'), Ok(()));
+        assert_eq!(offers.asked(9, 2, 'x'), Ok(()));
+        assert_eq!(
+            offers.refused(8),
+            Some((2, 'y')),
+            "the desktop would not ask"
+        );
+        assert_eq!(offers.answered(8, AlertOutcome::Dismissed), None);
+        assert_eq!(
+            offers.answered(7, AlertOutcome::Chosen { index: 0 }),
+            Some(('z', true))
+        );
+        assert_eq!(offers.answered(7, AlertOutcome::Dismissed), None, "once");
+        assert_eq!(
+            offers.answered(9, AlertOutcome::Chosen { index: 1 }),
+            Some(('x', false)),
+            "left"
+        );
     }
 }

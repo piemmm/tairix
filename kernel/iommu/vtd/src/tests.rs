@@ -48,6 +48,7 @@ fn a_coherent_unit_passes_the_conformance_suite() {
         &Fixture {
             streams: STREAMS,
             pages: PAGES,
+            aperture: u64::MAX,
         },
     );
 }
@@ -68,6 +69,7 @@ fn a_caching_mode_unit_invalidates_every_new_entry_and_passes() {
         &Fixture {
             streams: STREAMS,
             pages: PAGES,
+            aperture: u64::MAX,
         },
     );
 }
@@ -81,7 +83,7 @@ fn a_caching_mode_unit_publishes_a_carve_of_many_runs_once() {
     let clock = clock();
     let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
     unit.enable().unwrap();
-    let mut domain = Domain::new(&unit, &[], &[]).unwrap();
+    let mut domain = Domain::new(&unit, &[], &[], u64::MAX).unwrap();
     domain.attach(STREAMS[0]).unwrap();
     let runs = [
         FrameRun {
@@ -117,7 +119,7 @@ fn a_caching_mode_map_flushes_only_its_own_pages() {
     let clock = clock();
     let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
     unit.map(domain, IOVA, PAGES[0], IO_PAGE_SIZE, Access::READ_WRITE)
         .unwrap();
@@ -188,7 +190,7 @@ fn a_unit_firmware_left_running_is_taken_over() {
         0,
         "protected memory is retired once translation is on"
     );
-    let mut domain = Domain::new(&unit, &[], &[]).unwrap();
+    let mut domain = Domain::new(&unit, &[], &[], u64::MAX).unwrap();
     domain.attach(STREAMS[0]).unwrap();
     let iova = domain
         .map(
@@ -261,7 +263,7 @@ fn a_non_snooping_walker_gets_every_table_written_back() {
     let recorder = Recorder(SpinLock::new(Vec::new()));
     let unit = VtdUnit::new(&model, &frames, Some(&recorder), &clock).unwrap();
     unit.enable().unwrap();
-    let mut domain = Domain::new(&unit, &[], &[]).unwrap();
+    let mut domain = Domain::new(&unit, &[], &[], u64::MAX).unwrap();
     domain.attach(STREAMS[0]).unwrap();
     let before = core::mem::take(&mut *recorder.0.lock()).len();
     assert!(
@@ -291,7 +293,7 @@ fn a_rejected_descriptor_is_reported_and_the_queue_runs_on() {
     let clock = clock();
     let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     model.quirk(Quirks {
         reject_next_iotlb: true,
         ..Quirks::default()
@@ -317,7 +319,7 @@ fn a_unit_that_never_confirms_leaves_the_removal_unconfirmed() {
     let clock = clock();
     let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
     unit.enable().unwrap();
-    let mut domain = Domain::new(&unit, &[], &[]).unwrap();
+    let mut domain = Domain::new(&unit, &[], &[], u64::MAX).unwrap();
     domain.attach(STREAMS[0]).unwrap();
     let iova = domain
         .map(
@@ -504,12 +506,14 @@ fn domain_ids_start_above_zero_rotate_and_run_out() {
     let model = Model::new(&frames, model::cap(0, 0), model::ecap(true));
     let clock = clock();
     let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
-    let ids: Vec<_> = (0..15).map(|_| unit.create_domain().unwrap()).collect();
+    let ids: Vec<_> = (0..15)
+        .map(|_| unit.create_domain(u64::MAX).unwrap())
+        .collect();
     assert_eq!(ids.first(), Some(&DomainId(1)));
     assert_eq!(ids.last(), Some(&DomainId(15)));
-    assert_eq!(unit.create_domain(), Err(IommuError::Exhausted));
+    assert_eq!(unit.create_domain(u64::MAX), Err(IommuError::Exhausted));
     unit.destroy_domain(DomainId(4)).unwrap();
-    assert_eq!(unit.create_domain(), Ok(DomainId(4)));
+    assert_eq!(unit.create_domain(u64::MAX), Ok(DomainId(4)));
     for id in ids {
         unit.destroy_domain(id).unwrap();
     }
@@ -521,10 +525,10 @@ fn a_domain_with_a_stream_attached_is_not_destroyed() {
     let model = coherent_model(&frames);
     let clock = clock();
     let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
     assert_eq!(unit.destroy_domain(domain), Err(IommuError::DomainBusy));
-    let other = unit.create_domain().unwrap();
+    let other = unit.create_domain(u64::MAX).unwrap();
     assert_eq!(unit.attach(STREAMS[0], other), Err(IommuError::StreamBusy));
     assert_eq!(unit.attach(0x1_0000, other), Err(IommuError::OutOfRange));
     unit.block(STREAMS[0]).unwrap();
@@ -542,7 +546,7 @@ fn a_frame_past_the_entry_format_s_reach_is_refused() {
     let model = coherent_model(&frames);
     let clock = clock();
     let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     assert_eq!(
         unit.map(domain, 0x1000, 1 << 52, 0x1000, Access::READ_WRITE),
         Err(IommuError::OutOfRange)
@@ -583,7 +587,7 @@ fn a_range_sync_keeps_the_domain_s_other_translations_where_the_unit_selects_pag
         let model = Model::new(&frames, model::cap(2, extra), model::ecap(true));
         let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
         unit.enable().unwrap();
-        let domain = unit.create_domain().unwrap();
+        let domain = unit.create_domain(u64::MAX).unwrap();
         unit.attach(STREAMS[0], domain).unwrap();
         let tag = domain.sixteen_bits().unwrap();
         for (iova, phys) in [(IOVA, PAGES[0]), (IOVA + 0x10_0000, PAGES[1])] {
@@ -619,7 +623,7 @@ fn a_straddling_range_is_flushed_by_the_block_that_covers_it() {
         );
         let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
         unit.enable().unwrap();
-        let domain = unit.create_domain().unwrap();
+        let domain = unit.create_domain(u64::MAX).unwrap();
         unit.attach(STREAMS[0], domain).unwrap();
         let tag = domain.sixteen_bits().unwrap();
         let far = BOUNDARY + 0x80_0000;
@@ -660,7 +664,7 @@ fn a_range_sync_names_every_iova_bit_on_a_five_level_unit() {
     let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
     assert_eq!(unit.profile().reach.input_bits, 57);
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
     let tag = domain.sixteen_bits().unwrap();
     unit.map(domain, HIGH, PAGES[0], 0x1000, Access::READ_WRITE)
@@ -707,7 +711,7 @@ fn errors_firmware_left_are_cleared_before_the_first_batch() {
         0
     );
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.sync(domain).unwrap();
     unit.destroy_domain(domain).unwrap();
 }
@@ -721,7 +725,7 @@ fn a_map_whose_flush_is_refused_leaves_no_leaf_behind() {
     let clock = clock();
     let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
     model.quirk(Quirks {
         reject_next_iotlb: true,
@@ -746,7 +750,7 @@ fn an_attach_whose_flush_is_refused_takes_its_entry_back() {
     let clock = clock();
     let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.map(domain, IOVA, PAGES[0], IO_PAGE_SIZE, Access::READ_WRITE)
         .unwrap();
     model.quirk(Quirks {
@@ -769,7 +773,7 @@ fn an_unconfirmed_detach_keeps_the_domain_until_a_later_block_confirms_it() {
     let clock = clock();
     let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
     model.quirk(Quirks {
         ignore_waits: true,
@@ -779,7 +783,7 @@ fn an_unconfirmed_detach_keeps_the_domain_until_a_later_block_confirms_it() {
     model.quirk(Quirks::default());
     assert_eq!(unit.destroy_domain(domain), Err(IommuError::DomainBusy));
     assert_eq!(
-        unit.attach(STREAMS[0], unit.create_domain().unwrap()),
+        unit.attach(STREAMS[0], unit.create_domain(u64::MAX).unwrap()),
         Err(IommuError::StreamBusy),
         "an unconfirmed stream takes no other domain"
     );
@@ -796,7 +800,7 @@ fn an_attach_that_cannot_be_confirmed_either_way_holds_its_domain() {
     let clock = clock();
     let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     model.quirk(Quirks {
         ignore_waits: true,
         ..Quirks::default()
@@ -820,7 +824,7 @@ fn silenced_streams_carry_an_id_of_their_own_never_zero() {
     let clock = clock();
     let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
     unit.silence(STREAMS[0]).unwrap();
     unit.silence(STREAMS[1]).unwrap();
@@ -840,16 +844,22 @@ fn freed_domain_ids_are_reused_last_and_in_order() {
     let model = Model::new(&frames, model::cap(0, 0), model::ecap(true));
     let clock = clock();
     let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
-    let first = unit.create_domain().unwrap();
-    let second = unit.create_domain().unwrap();
+    let first = unit.create_domain(u64::MAX).unwrap();
+    let second = unit.create_domain(u64::MAX).unwrap();
     unit.destroy_domain(second).unwrap();
     unit.destroy_domain(first).unwrap();
-    assert_eq!(unit.create_domain(), Ok(DomainId(3)), "fresh first");
-    let rest: Vec<_> = (0..12).map(|_| unit.create_domain().unwrap()).collect();
+    assert_eq!(unit.create_domain(u64::MAX), Ok(DomainId(3)), "fresh first");
+    let rest: Vec<_> = (0..12)
+        .map(|_| unit.create_domain(u64::MAX).unwrap())
+        .collect();
     assert_eq!(rest.last(), Some(&DomainId(15)));
-    assert_eq!(unit.create_domain(), Ok(second), "then the oldest freed");
-    assert_eq!(unit.create_domain(), Ok(first));
-    assert_eq!(unit.create_domain(), Err(IommuError::Exhausted));
+    assert_eq!(
+        unit.create_domain(u64::MAX),
+        Ok(second),
+        "then the oldest freed"
+    );
+    assert_eq!(unit.create_domain(u64::MAX), Ok(first));
+    assert_eq!(unit.create_domain(u64::MAX), Err(IommuError::Exhausted));
 }
 
 fn remapping_model(frames: &HostFrames, extra: u64) -> Model<'_> {
@@ -1045,8 +1055,8 @@ fn a_context_change_left_unconfirmed_is_flushed_before_the_next_is_trusted() {
     let clock = clock();
     let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
     unit.enable().unwrap();
-    let first = unit.create_domain().unwrap();
-    let second = unit.create_domain().unwrap();
+    let first = unit.create_domain(u64::MAX).unwrap();
+    let second = unit.create_domain(u64::MAX).unwrap();
     unit.map(second, IOVA, PAGES[0], IO_PAGE_SIZE, Access::READ_WRITE)
         .unwrap();
     unit.silence(STREAMS[0]).unwrap();
@@ -1069,7 +1079,7 @@ fn a_silenced_stream_whose_attach_failed_can_be_silenced_again() {
     let clock = clock();
     let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.silence(STREAMS[0]).unwrap();
     model.quirk(Quirks {
         ignore_waits: true,

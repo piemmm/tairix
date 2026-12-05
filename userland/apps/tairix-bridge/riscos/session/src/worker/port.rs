@@ -76,6 +76,7 @@ pub(super) enum Kept {
         serial: u32,
         line: Vec<u8>,
         profile: Option<Bits>,
+        boots: bool,
     },
     Boot {
         serial: u32,
@@ -647,11 +648,13 @@ impl Taken {
                 serial,
                 line,
                 profile,
+                boots,
             } => match owned(line) {
                 Some(line) => Self::Kept(Kept::Launch {
                     serial,
                     line,
                     profile,
+                    boots,
                 }),
                 None => Self::Unheld { serial },
             },

@@ -16,7 +16,7 @@ use tairix_codegen::moves::{self, Move};
 use tairix_collections::RadixTree;
 use tairix_shaderir::bounded::{filled, next_index, push};
 use tairix_shaderir::ir::{
-    virtual_index, Block, Edge, Image, ImageOp, Inst, Loop, Reg, Shader, Step, Term, Virtual,
+    virtual_index, Block, Edge, Image, Inst, Loop, Reg, Shader, Step, Term, Virtual,
     MAX_VIRTUAL_WORDS, VIRTUAL,
 };
 use tairix_shaderir::{Fault, MAX_PROGRAM_INSTRUCTIONS};
@@ -142,177 +142,6 @@ fn sequence(blocks: &mut [Block]) -> Result<u32, Fault> {
     Ok(most)
 }
 
-/// Each register an instruction names, with whether it defines it.
-#[expect(clippy::too_many_lines, reason = "one arm per lowered instruction")]
-fn visit(
-    inst: &mut Inst,
-    (steps, images): (&mut [Step], &mut [Image]),
-    f: &mut dyn FnMut(&mut Reg, bool),
-) {
-    match inst {
-        Inst::Copy { dst, src, .. } => {
-            f(src, false);
-            f(dst, true);
-        }
-        Inst::Zero { dst, .. } => f(dst, true),
-        Inst::Map1 { dst, a, .. }
-        | Inst::Convert { dst, a, .. }
-        | Inst::AnyAll { dst, a, .. }
-        | Inst::Pack { dst, a, .. }
-        | Inst::Derivative { dst, a, .. } => {
-            f(a, false);
-            f(dst, true);
-        }
-        Inst::Map2 { dst, a, b, .. }
-        | Inst::Shift { dst, a, b, .. }
-        | Inst::Compare { dst, a, b, .. }
-        | Inst::Ldexp { dst, a, b, .. }
-        | Inst::Group { dst, a, b, .. } => {
-            f(a, false);
-            f(b, false);
-            f(dst, true);
-        }
-        Inst::Map3 { dst, a, b, c, .. } | Inst::Linear { dst, a, b, c, .. } => {
-            f(a, false);
-            f(b, false);
-            f(c, false);
-            f(dst, true);
-        }
-        Inst::Select {
-            dst, cond, a, b, ..
-        } => {
-            f(cond, false);
-            f(a, false);
-            f(b, false);
-            f(dst, true);
-        }
-        Inst::Wide {
-            dst, second, a, b, ..
-        } => {
-            f(a, false);
-            f(b, false);
-            f(dst, true);
-            f(second, true);
-        }
-        Inst::BitField {
-            dst,
-            base,
-            insert,
-            offset,
-            bits,
-            ..
-        } => {
-            f(base, false);
-            f(insert, false);
-            f(offset, false);
-            f(bits, false);
-            f(dst, true);
-        }
-        Inst::Extract {
-            dst, vector, index, ..
-        } => {
-            f(vector, false);
-            f(index, false);
-            f(dst, true);
-        }
-        Inst::Insert {
-            dst,
-            vector,
-            value,
-            index,
-            ..
-        } => {
-            f(vector, false);
-            f(value, false);
-            f(index, false);
-            f(dst, true);
-        }
-        Inst::Chain {
-            dst,
-            base,
-            steps: range,
-        } => {
-            f(base, false);
-            if let Some(steps) = steps.get_mut(range.0 as usize..range.1 as usize) {
-                for step in steps {
-                    match step {
-                        Step::Index { index, .. } | Step::Element { index, .. } => f(index, false),
-                        Step::Bytes(_) => {}
-                    }
-                }
-            }
-            f(dst, true);
-        }
-        Inst::Load { dst, ptr, .. } | Inst::ArrayLength { dst, ptr, .. } => {
-            f(ptr, false);
-            f(dst, true);
-        }
-        Inst::Store { src, ptr, .. } => {
-            f(src, false);
-            f(ptr, false);
-        }
-        Inst::Atomic { ptr, dst, a, b, .. } => {
-            f(ptr, false);
-            f(a, false);
-            f(b, false);
-            f(dst, true);
-        }
-        Inst::TexelPointer {
-            dst,
-            handle,
-            coord,
-            sample,
-            ..
-        } => {
-            f(handle, false);
-            f(coord, false);
-            f(sample, false);
-            f(dst, true);
-        }
-        Inst::Image(at) => {
-            if let Some(image) = images.get_mut(*at as usize) {
-                visit_image(image, f);
-            }
-        }
-        Inst::Fence(_) => {}
-    }
-}
-
-fn visit_image(image: &mut Image, f: &mut dyn FnMut(&mut Reg, bool)) {
-    f(&mut image.handle, false);
-    f(&mut image.coord, false);
-    let o = &mut image.operands;
-    for reg in [
-        &mut o.dref,
-        &mut o.bias,
-        &mut o.lod,
-        &mut o.offset,
-        &mut o.offsets,
-        &mut o.sample,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        f(reg, false);
-    }
-    if let Some((x, y)) = &mut o.grad {
-        f(x, false);
-        f(y, false);
-    }
-    match &mut image.op {
-        ImageOp::Write { texel, .. }
-        | ImageOp::Gather {
-            component: Some(texel),
-            ..
-        } => f(texel, false),
-        ImageOp::QuerySizeLod { lod } => f(lod, false),
-        _ => {}
-    }
-    if !matches!(image.op, ImageOp::Write { .. }) {
-        f(&mut image.dst, true);
-    }
-}
-
 /// A copy of the whole of one virtual register into another of its size and
 /// class: the one copied into, where the copy lies, and the one copied.
 #[derive(Copy, Clone, Debug)]
@@ -361,12 +190,12 @@ fn live_ranges(
                 };
                 push(&mut copies, found, MAX_PROGRAM_INSTRUCTIONS)?;
             }
-            visit(inst, (steps, images), &mut |reg, _| {
+            inst.visit((steps, images), &mut |reg, _| {
                 note(*reg, start + offset);
             });
         }
         let at = start + next_index(&block.insts)?;
-        visit_term(&mut block.term, &mut |reg, _| note(*reg, at));
+        block.term.visit(&mut |reg, _| note(*reg, at));
     }
     copies.sort_unstable_by_key(|copied| (copied.dst, copied.at));
     copies.dedup_by_key(|copied| copied.dst);
@@ -510,7 +339,7 @@ fn rebuild(
     for block in blocks {
         let first = next_index(&rebuilt.insts)?;
         for mut inst in block.insts {
-            visit(&mut inst, (steps, images), &mut |reg, _| *reg = map(*reg));
+            inst.visit((steps, images), &mut |reg, _| *reg = map(*reg));
             // A copy whose source handed it its slot moves nothing.
             if matches!(inst, Inst::Copy { dst, src, .. } if dst == src) {
                 continue;
@@ -722,33 +551,6 @@ fn positions(blocks: &[Block]) -> Result<Vec<u32>, Fault> {
             .ok_or(Fault::Budget)?;
     }
     Ok(starts)
-}
-
-/// Each register a terminator names.
-fn visit_term(term: &mut Term, f: &mut dyn FnMut(&mut Reg, bool)) {
-    let edge = |e: &mut Edge, f: &mut dyn FnMut(&mut Reg, bool)| {
-        for m in &mut e.copies {
-            f(&mut m.from, false);
-            f(&mut m.to, true);
-        }
-    };
-    match term {
-        Term::Branch(e) | Term::Barrier(e) => edge(e, f),
-        Term::Conditional { cond, then, other } => {
-            f(cond, false);
-            edge(then, f);
-            edge(other, f);
-        }
-        Term::Switch {
-            selector, edges, ..
-        } => {
-            f(selector, false);
-            for e in edges {
-                edge(e, f);
-            }
-        }
-        Term::Exit | Term::Kill => {}
-    }
 }
 
 /// The virtual registers of `inst` where it copies the whole of one into

@@ -520,6 +520,7 @@ application's. Its item set is closed:
 | item | effect |
 |------|--------|
 | `Open` | activate the icon under the pointer — offered only over one |
+| `Open as Folder` | open the application under the pointer as the folder it is — offered only over an application, a bundle or a RISC OS one |
 | `Eject` | eject the drive under the pointer — offered only over a drive, and disabled with its reason where this user may not eject it |
 | `Title` | retitle the drive under the pointer — offered only over a drive, its field opening on the volume's title, and disabled with its reason where this user may not retitle it (`VolumeFacts::retitling_by`) |
 | `Move to Trash` | offered only over a drive and always disabled: a drive stands for its volume and stores no file, so the row says why |

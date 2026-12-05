@@ -100,15 +100,17 @@ const fn physical(physical: u8) -> Rgb {
     PHYSICAL[physical as usize][0]
 }
 
-/// A colour a video chip holds a register for.
+/// A colour a video chip holds a register for: a palette register below
+/// sixteen — a logical colour's, or a 256-colour mode's group base — the
+/// border, or one of the pointer's colours, one to three. No other is made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Colour {
-    /// A palette register, by number: a logical colour's, or a 256-colour
-    /// mode's group base.
+pub struct Colour(Register);
+
+/// The register a [`Colour`] names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Register {
     Logical(u8),
-    /// The border.
     Border,
-    /// One of the pointer's colours, 1 to 3.
     Pointer(u8),
 }
 
@@ -137,26 +139,53 @@ pub const COLOUR_REGISTERS: usize = GROUP_BASES + 4;
 const BORDER_REGISTER: usize = GROUP_BASES;
 
 impl Colour {
+    /// The border's.
+    pub const BORDER: Self = Self(Register::Border);
+
+    /// Palette register `number`, if it is below sixteen.
+    #[must_use]
+    pub const fn logical(number: u8) -> Option<Self> {
+        if (number as usize) < GROUP_BASES {
+            Some(Self(Register::Logical(number)))
+        } else {
+            None
+        }
+    }
+
+    /// The pointer's colour `number`, if it is one to three.
+    #[must_use]
+    pub const fn pointer(number: u8) -> Option<Self> {
+        if matches!(number, 1..=3) {
+            Some(Self(Register::Pointer(number)))
+        } else {
+            None
+        }
+    }
+
+    /// The palette register logical colour `logical` is set through: its
+    /// low four bits, as a 256-colour mode's pixel chooses its group base.
+    const fn of_logical(logical: u32) -> Self {
+        let number = (logical % len32(GROUP_BASES)).to_le_bytes()[0];
+        Self(Register::Logical(number))
+    }
+
     /// Its place among a video chip's colour registers.
     #[must_use]
     pub const fn index(self) -> usize {
-        match self {
-            Self::Logical(n) => n as usize % GROUP_BASES,
-            Self::Border => BORDER_REGISTER,
-            Self::Pointer(n) => BORDER_REGISTER + n as usize,
+        match self.0 {
+            Register::Logical(n) => n as usize,
+            Register::Border => BORDER_REGISTER,
+            Register::Pointer(n) => BORDER_REGISTER + n as usize,
         }
     }
 
     /// The register at place `index`, if there is one.
     #[must_use]
     pub fn at(index: usize) -> Option<Self> {
-        match index {
-            0..GROUP_BASES => u8::try_from(index).ok().map(Self::Logical),
-            BORDER_REGISTER => Some(Self::Border),
-            _ if index < COLOUR_REGISTERS => u8::try_from(index - BORDER_REGISTER)
-                .ok()
-                .map(Self::Pointer),
-            _ => None,
+        match index.checked_sub(BORDER_REGISTER) {
+            None => Self::logical(u8::try_from(index).ok()?),
+            Some(0) => Some(Self::BORDER),
+            Some(n) => Self::pointer(u8::try_from(n).ok()?),
         }
     }
 }
@@ -186,7 +215,7 @@ impl Palette {
         };
         changed.set = self.set;
         changed.mark_logical();
-        changed.mark(Colour::Border);
+        changed.mark(Colour::BORDER);
         changed
     }
 
@@ -233,13 +262,13 @@ impl Palette {
             let Some(colour) = Colour::at(index) else {
                 continue;
             };
-            *word = match colour {
-                Colour::Logical(n) if format.grouped() => Some(self.base[usize::from(n)][state]),
-                Colour::Logical(n) => {
+            *word = match colour.0 {
+                Register::Logical(n) if format.grouped() => Some(self.base[usize::from(n)][state]),
+                Register::Logical(n) => {
                     (u32::from(n) <= colours(format)).then(|| self.entries[usize::from(n)][state])
                 }
-                Colour::Border => Some(self.border[state]),
-                Colour::Pointer(n) => Some(self.pointer[usize::from(n) - 1][0]),
+                Register::Border => Some(self.border[state]),
+                Register::Pointer(n) => Some(self.pointer[usize::from(n) - 1][0]),
             };
         }
         words
@@ -261,12 +290,12 @@ impl Palette {
         match how {
             kind::BORDER => {
                 self.border = words;
-                self.mark(Colour::Border);
+                self.mark(Colour::BORDER);
             }
             kind::POINTER => {
                 if let Some(n) = logical.checked_sub(1).filter(|&n| n < 3) {
                     self.pointer[n as usize] = words;
-                    self.mark(Colour::Pointer(n.to_le_bytes()[0] + 1));
+                    self.mark(Colour(Register::Pointer(n.to_le_bytes()[0] + 1)));
                 }
             }
             _ if format.grouped() => {
@@ -281,12 +310,12 @@ impl Palette {
                 {
                     *entry = words.map(|w| grouped(w, i));
                 }
-                self.mark(Colour::Logical(logical.to_le_bytes()[0]));
+                self.mark(Colour::of_logical(logical));
             }
             _ => {
                 let index = logical & colours(format);
                 self.entries[index as usize] = words;
-                self.mark(Colour::Logical(index.to_le_bytes()[0]));
+                self.mark(Colour::of_logical(index));
             }
         }
     }
@@ -300,13 +329,13 @@ impl Palette {
     /// both flash states: a palette register no colour of the mode reads
     /// sets nothing the display shows.
     pub(crate) fn set_register(&mut self, format: &Format, colour: Colour, word: u32) {
-        let (logical, how) = match colour {
-            Colour::Logical(n) if u32::from(n) <= colours(format) || format.grouped() => {
+        let (logical, how) = match colour.0 {
+            Register::Logical(n) if u32::from(n) <= colours(format) || format.grouped() => {
                 (u32::from(n), kind::NORMAL)
             }
-            Colour::Logical(_) => return,
-            Colour::Border => (0, kind::BORDER),
-            Colour::Pointer(n) => (u32::from(n), kind::POINTER),
+            Register::Logical(_) => return,
+            Register::Border => (0, kind::BORDER),
+            Register::Pointer(n) => (u32::from(n), kind::POINTER),
         };
         self.write(format, logical, how, [word; 2]);
     }

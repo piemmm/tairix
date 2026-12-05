@@ -70,6 +70,7 @@ pub const DRIVERS: VduDrivers = VduDrivers {
     byte: Some(byte::reason),
     word: Some(word::reason),
     frames: frames::frames,
+    latch: frames::latch,
     deadline: frames::deadline,
     edit,
     monitor: select::monitor,

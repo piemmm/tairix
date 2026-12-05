@@ -19,7 +19,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::appinfo::is_bundle_name;
-use tairix_abi::fs::{is_riscos_application_name, DocumentStamp, FileId, FileKind};
+use tairix_abi::fs::{
+    is_riscos_application_name, DocumentStamp, FileId, FileKind, STORAGE_CATALOG,
+};
 use tairix_abi::time::Time64;
 use tairix_fsmeta::preset::acorn::Filetype;
 use tairix_icon::{disk_icon, FolderSample, IconKind};
@@ -526,6 +528,15 @@ impl Entry {
                 .is_some_and(|target| is_riscos_application_name(tairix_path::leaf_name(target))),
             EntryKind::File | EntryKind::Bundle | EntryKind::Link(_) => false,
         }
+    }
+
+    /// Whether this, listed in the folder `parent`, is a RISC OS application
+    /// to run: [`is_riscos_application`](Self::is_riscos_application), and not
+    /// a volume the catalog of attached volumes lists, which a title beginning
+    /// with `!` makes no application.
+    #[must_use]
+    pub fn is_riscos_application_in(&self, parent: &[String]) -> bool {
+        self.is_riscos_application() && !matches!(parent, [only] if only == STORAGE_CATALOG)
     }
 
     /// Which version of which file the listing named: what an open of it

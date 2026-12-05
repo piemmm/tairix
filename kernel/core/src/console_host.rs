@@ -136,6 +136,7 @@ pub(crate) fn release(facility: &dyn SharedMemFacility, hosted: &Hosted, vouched
             .unmap(
                 hosted.custodian.node,
                 hosted.custodian.generation,
+                hosted.custodian.context,
                 hosted.device_base,
             )
             .is_ok(),

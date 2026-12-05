@@ -285,6 +285,9 @@ pub enum ReadKind {
     Settings,
     /// A node to describe: a Properties window shows nothing until it lands.
     Properties,
+    /// A RISC OS application a listing showed or a menu was opened on, told
+    /// the desktop: the menu's choices show nothing until it is answered.
+    Sight,
     /// A drive window's reading, watched live.
     Drive,
     /// Icon artwork, decoration a frame already draws without.
@@ -304,7 +307,7 @@ pub enum ReadKind {
 /// waiting. Nothing starves, since each kind is finite and refilled only by
 /// the user asking again or, for a folder's changes, by a watch the kernel
 /// paces.
-pub const READ_ORDER: [ReadKind; 17] = [
+pub const READ_ORDER: [ReadKind; 18] = [
     ReadKind::Write,
     ReadKind::Locate,
     ReadKind::Unfollow,
@@ -316,6 +319,7 @@ pub const READ_ORDER: [ReadKind; 17] = [
     ReadKind::Drain,
     ReadKind::Settings,
     ReadKind::Properties,
+    ReadKind::Sight,
     ReadKind::Drive,
     ReadKind::Artwork,
     ReadKind::Probe,

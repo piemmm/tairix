@@ -142,6 +142,24 @@ pub trait MmioMapFacility: Sync {
     /// caller begins, which unmaps nothing; another stable code the platform
     /// reports; [`Errno::NotImplemented`] from the default producer.
     fn unmap_window(&self, base: u64) -> Result<u64, Errno>;
+
+    /// Keep the caller's device windows unmapped while its device resets,
+    /// until [`Self::end_reset`].
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::Busy`] while the caller maps any device window or another of
+    /// its threads resets the device; [`Errno::NotImplemented`] from the
+    /// default producer.
+    fn begin_reset(&self) -> Result<(), Errno> {
+        Err(Errno::NotImplemented)
+    }
+
+    /// End the caller's reset: its device windows may be mapped again where
+    /// the device `answered`, and stay unmapped while it is held where not.
+    fn end_reset(&self, answered: bool) {
+        let _ = answered;
+    }
 }
 
 /// A DMA buffer the [`DmaAllocFacility`] carved for a driver.

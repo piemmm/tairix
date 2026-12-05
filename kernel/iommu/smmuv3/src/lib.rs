@@ -755,7 +755,7 @@ impl<R: Registers> IommuUnit for Smmuv3Unit<'_, R> {
         )
     }
 
-    fn create_domain(&self) -> Result<DomainId, IommuError> {
+    fn create_domain(&self, _aperture: u64) -> Result<DomainId, IommuError> {
         let mut life = self.lifecycle.lock();
         let id = life.ids.take_sixteen_bits()?;
         let built = IoPageTable::new(

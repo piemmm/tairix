@@ -4246,6 +4246,75 @@ pub const SYSCALLS: &[SyscallSpec] = &[
         required_capability: None,
         audit: false,
     },
+    SyscallSpec {
+        number: SyscallNumber::DMA_CONTEXT_CREATE,
+        name: "dma_context_create",
+        arg_count: 2,
+        args: [
+            // The `Dma` grant handle, then the context's reach in bytes.
+            AbiType::Handle,
+            AbiType::U64,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+        ],
+        // The context's handle, or `-errno`.
+        ret: AbiType::U64,
+        // A domain the hardware walks, made under the grant that carves into
+        // it, so `CAP_MEM_DMA`. Audited: a device-reachable address space,
+        // made once per client context.
+        required_capability: Some(CapabilityId::MEM_DMA),
+        audit: true,
+    },
+    SyscallSpec {
+        number: SyscallNumber::DMA_CONTEXT_SELECT,
+        name: "dma_context_select",
+        arg_count: 1,
+        args: [
+            AbiType::Handle,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+        ],
+        ret: AbiType::Errno,
+        // Choosing which of its own contexts its device reaches widens
+        // nothing the caller was not given, and happens once a job, so it is
+        // not audited.
+        required_capability: Some(CapabilityId::MEM_DMA),
+        audit: false,
+    },
+    SyscallSpec {
+        number: SyscallNumber::DMA_CONTEXT_END,
+        name: "dma_context_end",
+        arg_count: 1,
+        args: [
+            AbiType::Handle,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+        ],
+        ret: AbiType::Errno,
+        // The undoing of `dma_context_create`, audited like it.
+        required_capability: Some(CapabilityId::MEM_DMA),
+        audit: true,
+    },
+    SyscallSpec {
+        number: SyscallNumber::DEVICE_RESET,
+        name: "device_reset",
+        arg_count: 0,
+        args: [AbiType::Unit; SYSCALL_MAX_ARGS],
+        ret: AbiType::Errno,
+        // The device whose DMA the caller's contexts translate, reset by the
+        // kernel that holds it: `CAP_MEM_DMA`, and scoped to the caller's own
+        // node. Audited: it brings a device up reaching memory.
+        required_capability: Some(CapabilityId::MEM_DMA),
+        audit: true,
+    },
 ];
 
 /// Length, in bytes, of the canonical encoding stored in

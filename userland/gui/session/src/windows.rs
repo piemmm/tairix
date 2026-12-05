@@ -26,10 +26,10 @@ use tairix_abi::input::KeyInput;
 use tairix_abi::window_ipc::LandingStep;
 use tairix_abi::window_ipc::{
     encode_screensaver_reply, AppBar, AppMenu, ClipboardHeld, ClipboardKind, CursorShape,
-    DialogModality, DragItems, DropOperation, HandOverDocument, HandOverOutcome, HandOverTarget,
-    KeyboardMode, LayerDepth, MenuRefusal, OfferedItem, PickPurpose, PointerAction, PreviewSubject,
-    SystemTask, TerrainPlate, ToolOver, WindowEvent, WindowRegion, WindowView, MENU_OPEN_REVISION,
-    WINDOW_SCREENSAVER_REPLY_MAX,
+    DialogModality, DragItems, DropOperation, HandOverApplication, HandOverDocument,
+    HandOverOutcome, HandOverTarget, KeyboardMode, LayerDepth, MenuRefusal, OfferedItem,
+    PickPurpose, PointerAction, PreviewSubject, SystemTask, TerrainPlate, ToolOver, WindowEvent,
+    WindowRegion, WindowView, MENU_OPEN_REVISION, WINDOW_SCREENSAVER_REPLY_MAX,
 };
 use tairix_abi::{AppIdentity as AttestedApp, BundleId, Errno, ProcId};
 use tairix_browse::DirectorySource;
@@ -1948,84 +1948,103 @@ impl ShellWindowHost<'_> {
         }
     }
 
-    /// What a hand-over `caller` asked for may bring forward: one raise, while
-    /// nothing holds the seat and the user is working in one of the caller's
-    /// windows or holds the activation a gesture at it minted (an icon-bar
-    /// choice, an alert's answer), which `desk` spends here.
-    ///
-    /// Only a user's gesture mints one, it is spent once, and it is void once
-    /// the keyboard moves, so it lends no more than the caller's own raise.
-    /// A hand-over to `handler`, the bundle at `bundle` whose entry binary is
-    /// `run_path`: what `target` names, with the registry's resources and a
-    /// document's claimant, accepted for the file worker to open what it
-    /// names and the session to start the bundle where none runs.
+    /// A hand-over to `handler` through its entry binary `run_path`: what
+    /// `target` names, with the registry's resources and a document's
+    /// claimant, accepted for the file worker to open what it boots and the
+    /// session to start the bundle where none runs.
     ///
     /// The caller's delegation is redeemed here, so it is the session's to
     /// hand on whatever follows; a launch the registry cannot serve is
-    /// refused with that descriptor let go.
+    /// refused with that descriptor let go. A folder is taken only as the
+    /// application it was handed as: the place the kernel tells it is at must
+    /// be called the name handed, and that an application's. A registered
+    /// document comes only from the file surface, the one caller the
+    /// registry's keys are told, since its claimant's folder goes on with the
+    /// session's own authority.
     fn riscos_hand_over(
         &mut self,
         desk: &mut dyn HandOverDesk,
-        caller: ProcId,
-        (run_path, bundle): (&str, &str),
+        (caller, app): (ProcId, Option<&AttestedApp>),
+        run_path: &str,
         handler: &registry::Handler,
         target: &HandOverTarget,
     ) -> Result<HandOverOutcome, Errno> {
+        enum Handed<'a> {
+            Folder(&'a HandOverApplication),
+            Document(&'a HandOverDocument),
+        }
         let (handed, claimant) = match target {
-            HandOverTarget::Application(folder) => (folder, None),
-            HandOverTarget::Document(document) => (document, None),
+            HandOverTarget::Application(folder) => (Handed::Folder(folder), None),
+            HandOverTarget::Document(document) => (Handed::Document(document), None),
             HandOverTarget::RegisteredDocument {
                 document,
                 application,
-            } => (document, Some(*application)),
+            } => {
+                if !app.is_some_and(|app| self.riscos.is_file_surface(app)) {
+                    self.relay.decline(document.grant.get(), caller);
+                    self.note_riscos_refused(app, "a registered document's run");
+                    return Err(Errno::PermissionDenied);
+                }
+                (Handed::Document(document), Some(*application))
+            }
             HandOverTarget::Bare | HandOverTarget::Pane(_) => return Err(Errno::OutOfRange),
         };
-        let fd = self.relay.redeem(handed.grant.get(), caller)?;
-        let home = self.riscos.home().map(String::from);
-        let documents = handler.documents_in(home.as_deref());
-        let (target, launched) = if matches!(target, HandOverTarget::Application(_)) {
-            let path = self.relay.path_of(fd).ok();
-            let entry = path.as_deref().and_then(|path| {
-                let own = registry::own_storage(path, home.as_deref());
-                self.riscos.registry().launched(path, own).ok()
-            });
-            let target = registry::RunTarget::Application {
-                fd,
-                name: handed.name,
-                writable: handed.writable,
-                key: entry.as_ref().map(|entry| entry.key),
-                choices: entry.map(|entry| entry.choices).unwrap_or_default(),
-            };
-            (target, path)
-        } else {
-            let target = registry::RunTarget::Document {
-                fd,
-                name: handed.name,
-                writable: handed.writable,
-            };
-            (target, None)
+        let grant = match handed {
+            Handed::Folder(folder) => folder.grant,
+            Handed::Document(document) => document.grant,
         };
-        let boots =
-            match self
-                .riscos
-                .registry()
-                .boots(documents.as_deref(), launched.as_deref(), claimant)
-            {
-                Ok(boots) => boots,
-                Err(err) => {
+        let fd = self.relay.redeem(grant.get(), caller)?;
+        let launched = match handed {
+            Handed::Folder(folder) => {
+                let path = match self.relay.path_of(fd) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        self.relay.close(fd);
+                        return Err(err);
+                    }
+                };
+                let leaf = tairix_path::leaf_name(&path);
+                if leaf != folder.name.as_str() || !tairix_abi::fs::is_riscos_application_name(leaf)
+                {
                     self.relay.close(fd);
-                    return Err(err);
+                    self.note_riscos_refused(app, "a folder not the RISC OS application named");
+                    return Err(Errno::OutOfRange);
                 }
-            };
+                registry::Launched::Application {
+                    path,
+                    name: folder.name,
+                    writable: folder.writable,
+                }
+            }
+            Handed::Document(document) => registry::Launched::Document {
+                name: document.name,
+                writable: document.writable,
+                claimant,
+            },
+        };
+        let home = self.riscos.home().map(String::from);
+        let accepted = self
+            .riscos
+            .registry()
+            .launch_of(handler, home.as_deref(), launched);
+        let (boots, run) = match accepted {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                self.relay.close(fd);
+                return Err(err);
+            }
+        };
         let activation = self.hand_over_activation(desk, caller);
-        let running = self.apps.resident(bundle);
-        self.riscos.launch(LaunchAsk {
+        let running = self.apps.resident(&handler.bundle);
+        let ask = LaunchAsk {
             run_path: String::from(run_path),
             running,
             activation,
             boots,
-            target,
-        });
+            target: run,
+            from_desktop: false,
+        };
+        self.riscos.launch(ask, fd);
         Ok(if running.is_some() {
             HandOverOutcome::Reached
         } else {
@@ -2033,6 +2052,23 @@ impl ShellWindowHost<'_> {
         })
     }
 
+    /// Record that the application `app` the kernel attests asked was
+    /// refused the RISC OS request `asked`.
+    fn note_riscos_refused(&self, app: Option<&AttestedApp>, asked: &str) {
+        registry::note_refused(
+            self.shell.audit(),
+            app.map_or("", AttestedApp::bundle_id),
+            asked,
+        );
+    }
+
+    /// What a hand-over `caller` asked for may bring forward: one raise, while
+    /// nothing holds the seat and the user is working in one of the caller's
+    /// windows or holds the activation a gesture at it minted (an icon-bar
+    /// choice, an alert's answer), which `desk` spends here.
+    ///
+    /// Only a user's gesture mints one, it is spent once, and it is void once
+    /// the keyboard moves, so it lends no more than the caller's own raise.
     fn hand_over_activation(&self, desk: &mut dyn HandOverDesk, caller: ProcId) -> Activation {
         if self.seat_held || self.shell.drag_active() {
             return Activation::Withheld;
@@ -3283,7 +3319,7 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
     fn hand_over_requested(
         &mut self,
         desk: &mut dyn HandOverDesk,
-        caller: ProcId,
+        (caller, app): (ProcId, Option<&AttestedApp>),
         run_path: &str,
         target: &HandOverTarget,
     ) -> Result<HandOverOutcome, Errno> {
@@ -3294,23 +3330,33 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         // route, which is the same reason a bare launch cannot ask it for its
         // default action.
         let bundle = tairix_appstore::bundle_of_entry(run_path).unwrap_or(run_path);
-        match (self.riscos.handler(bundle), target) {
-            (
-                Some(handler),
-                HandOverTarget::Application(_)
-                | HandOverTarget::Document(_)
-                | HandOverTarget::RegisteredDocument { .. },
-            ) => return self.riscos_hand_over(desk, caller, (run_path, bundle), &handler, target),
-            // Only the bundle claiming RISC OS applications runs one.
+        // Only a folder or a document may be a RISC OS launch, so only one asks
+        // what the installed programs say of the bundle.
+        let handler = match target {
+            HandOverTarget::Application(_)
+            | HandOverTarget::Document(_)
+            | HandOverTarget::RegisteredDocument { .. } => self.riscos.handler(bundle),
+            HandOverTarget::Bare | HandOverTarget::Pane(_) => None,
+        };
+        match (handler, target) {
+            (Some(handler), _) => {
+                return self.riscos_hand_over(desk, (caller, app), run_path, &handler, target)
+            }
+            // Only the bundle claiming RISC OS applications runs one, and no
+            // bundle is known to before the installed programs are.
             (
                 None,
-                HandOverTarget::Application(HandOverDocument { grant, .. })
+                HandOverTarget::Application(HandOverApplication { grant, .. })
                 | HandOverTarget::RegisteredDocument {
                     document: HandOverDocument { grant, .. },
                     ..
                 },
             ) => {
                 self.relay.decline(grant.get(), caller);
+                if !self.riscos.ready() {
+                    return Err(Errno::Busy);
+                }
+                self.note_riscos_refused(app, "a RISC OS launch by a bundle running none");
                 return Err(Errno::NotSupported);
             }
             _ => {}
@@ -3379,11 +3425,15 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
     fn riscos_applications(
         &mut self,
         app: Option<&AttestedApp>,
-        filetype: u16,
+        filetype: tairix_abi::fs::Filetype,
         out: &mut [tairix_abi::window_ipc::RegisteredApplication;
                  tairix_abi::window_ipc::RISCOS_APPLICATIONS_MAX],
     ) -> Result<usize, Errno> {
+        if !self.riscos.ready() {
+            return Err(Errno::Busy);
+        }
         if !app.is_some_and(|app| self.riscos.is_file_surface(app)) {
+            self.note_riscos_refused(app, "the applications claiming a filetype");
             return Err(Errno::PermissionDenied);
         }
         Ok(self.riscos.registry().claimants(filetype, out))
@@ -3397,11 +3447,15 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
     ) -> Result<(core::num::NonZeroU32, tairix_abi::window_ipc::RiscOsChoices), Errno> {
         // Read before anything is decided, which consumes it whatever follows.
         let located = self.relay.locate(location, caller);
+        if !self.riscos.ready() {
+            return Err(Errno::Busy);
+        }
         if !app.is_some_and(|app| self.riscos.is_file_surface(app)) {
+            self.note_riscos_refused(app, "an application's sighting");
             return Err(Errno::PermissionDenied);
         }
         let path = located?;
-        let leaf = path.rsplit('/').next().unwrap_or_default();
+        let leaf = tairix_path::leaf_name(&path);
         if !tairix_abi::fs::is_riscos_application_name(leaf) {
             return Err(Errno::OutOfRange);
         }
@@ -3414,15 +3468,19 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         &mut self,
         app: Option<&AttestedApp>,
         application: core::num::NonZeroU32,
-        choices: tairix_abi::window_ipc::RiscOsChoices,
+        change: tairix_abi::window_ipc::RiscOsChoicesChange,
     ) -> Result<tairix_abi::window_ipc::RiscOsChoices, Errno> {
+        if !self.riscos.ready() {
+            return Err(Errno::Busy);
+        }
         let permitted = app
             .is_some_and(|app| self.riscos.is_file_surface(app) || self.riscos.is_handler_app(app));
         if !permitted {
+            self.note_riscos_refused(app, "an application's choices kept");
             return Err(Errno::PermissionDenied);
         }
         let registry = self.riscos.registry();
-        registry.choose(application, choices)?;
+        registry.choose(application, change)?;
         let path = registry.path_of(application).ok_or(Errno::NotFound)?;
         Ok(registry.choices_of(path))
     }
@@ -4500,19 +4558,30 @@ mod tests {
     }
 
     /// A registry host that claims RISC OS applications for
-    /// [`HAND_OVER_BUNDLE`] where a test says so, recording every launch.
+    /// [`HAND_OVER_BUNDLE`] where a test says so, recording every launch and
+    /// the descriptor it runs, and how often a handler was asked for.
     #[derive(Default)]
     struct RecordingRiscOs {
         handler: Option<crate::riscos::Handler>,
         file_surface: bool,
         handler_app: bool,
+        /// The installed programs are not known yet.
+        unready: bool,
+        asked: core::cell::Cell<usize>,
         registry: crate::riscos::Registry,
-        launches: alloc::vec::Vec<LaunchAsk>,
+        launches: alloc::vec::Vec<(LaunchAsk, u32)>,
     }
 
     impl RiscOsHost for RecordingRiscOs {
+        fn ready(&self) -> bool {
+            !self.unready
+        }
+
         fn handler(&self, bundle: &str) -> Option<crate::riscos::Handler> {
-            self.handler.clone().filter(|_| bundle == HAND_OVER_BUNDLE)
+            self.asked.set(self.asked.get() + 1);
+            self.handler
+                .clone()
+                .filter(|_| bundle == HAND_OVER_BUNDLE && !self.unready)
         }
 
         fn is_file_surface(&self, _app: &AttestedApp) -> bool {
@@ -4531,8 +4600,8 @@ mod tests {
             &mut self.registry
         }
 
-        fn launch(&mut self, ask: LaunchAsk) {
-            self.launches.push(ask);
+        fn launch(&mut self, ask: LaunchAsk, fd: u32) {
+            self.launches.push((ask, fd));
         }
     }
 
@@ -4598,11 +4667,13 @@ mod tests {
             (host, &mut self.desk)
         }
 
-        /// Ask the session to hand `target` over for [`caller`].
+        /// Ask the session to hand `target` over for [`caller`], the kernel
+        /// attesting the application it runs.
         fn ask(&mut self, target: &HandOverTarget) -> Result<HandOverOutcome, Errno> {
             let run_path = alloc::format!("{HAND_OVER_BUNDLE}/Run");
+            let attested = caller_app();
             let (mut host, desk) = self.host_and_desk();
-            host.hand_over_requested(desk, caller(), &run_path, target)
+            host.hand_over_requested(desk, (caller(), Some(&attested)), &run_path, target)
         }
 
         /// The caller drops a file on [`resident`]'s window 5.
@@ -4858,11 +4929,31 @@ mod tests {
 
     /// A RISC OS application folder.
     fn edit_folder() -> HandOverTarget {
-        HandOverTarget::Application(HandOverDocument {
-            name: DocumentName::new("!Edit").expect("a valid name"),
+        HandOverTarget::Application(HandOverApplication {
+            name: tairix_abi::window_ipc::ApplicationName::new("!Edit").expect("a valid name"),
             grant: core::num::NonZeroU64::new(31).expect("a handle"),
             writable: true,
         })
+    }
+
+    /// The application the kernel attests [`caller`] runs.
+    fn caller_app() -> AttestedApp {
+        AttestedApp::new(
+            "os.tairix.caller",
+            tairix_abi::PublisherId::from_raw([3; 32]),
+        )
+        .expect("an identity")
+    }
+
+    /// Counts the RISC OS refusals it records.
+    struct RiscOsAudit(core::sync::atomic::AtomicUsize);
+
+    impl tairix_log::Sink for RiscOsAudit {
+        fn write_event(&self, event: &tairix_log::Event<'_>) {
+            if event.id == crate::riscos::RISCOS_REQUEST_REFUSED {
+                self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 
     /// The bench claiming RISC OS applications for its bundle, whose
@@ -4871,6 +4962,7 @@ mod tests {
     fn riscos_bench(path: &'static str) -> HandOverBench {
         let mut bench = HandOverBench::new();
         bench.riscos.handler = Some(crate::riscos::Handler {
+            bundle: String::from(HAND_OVER_BUNDLE),
             documents: Some(String::from("RISC OS")),
         });
         bench.relay.redeems = Some(12);
@@ -4914,10 +5006,12 @@ mod tests {
             "the grant is the session's"
         );
         assert_eq!(bench.relay.pathed, [12], "its place told by its descriptor");
-        let [ask] = bench.riscos.launches.as_slice() else {
+        let [(ask, fd)] = bench.riscos.launches.as_slice() else {
             panic!("one launch: {:?}", bench.riscos.launches);
         };
+        assert_eq!(*fd, 12, "what it runs held by the session's descriptor");
         assert_eq!(ask.running, None);
+        assert!(!ask.from_desktop);
         assert_eq!(
             ask.boots
                 .iter()
@@ -4926,11 +5020,9 @@ mod tests {
             [("/Users/ada/Home/Apps/!Fonts", false)],
             "resources inside the documents folder are the session's own disc's"
         );
-        let crate::riscos::RunTarget::Application { fd, key, .. } = &ask.target else {
+        let crate::riscos::RunTarget::Application { key, .. } = &ask.target else {
             panic!("an application: {:?}", ask.target);
         };
-        assert_eq!(*fd, 12);
-        assert_eq!(ask.target.fd(), Some(12));
         assert_eq!(
             *key,
             bench.riscos.registry.key_of("/Storage/Pen/!Edit"),
@@ -4943,7 +5035,7 @@ mod tests {
             .residents
             .push((String::from(HAND_OVER_BUNDLE), resident()));
         assert_eq!(running.ask(&edit_folder()), Ok(HandOverOutcome::Reached));
-        assert_eq!(running.riscos.launches[0].running, Some(resident()));
+        assert_eq!(running.riscos.launches[0].0.running, Some(resident()));
     }
 
     /// A document handed with a registered application names it by key; one
@@ -4951,6 +5043,7 @@ mod tests {
     #[test]
     fn a_registered_document_names_its_claimant_and_an_unknown_one_is_refused() {
         let mut bench = riscos_bench("/Users/ada/Home/Letter,fff");
+        bench.riscos.file_surface = true;
         let key = bench
             .riscos
             .registry
@@ -4967,7 +5060,7 @@ mod tests {
             application,
         };
         assert_eq!(bench.ask(&registered(key)), Ok(HandOverOutcome::Started));
-        let boots = &bench.riscos.launches[0].boots;
+        let boots = &bench.riscos.launches[0].0.boots;
         assert_eq!(boots.len(), 1);
         assert_eq!(boots[0].path, "/Users/ada/Home/Apps/!Edit");
         assert!(boots[0].writable, "a claimant runs with the document");
@@ -4982,6 +5075,36 @@ mod tests {
         assert_eq!(bench.riscos.launches.len(), 1);
     }
 
+    /// The registry's keys are told the file surface alone, so a registered
+    /// document from any other caller is refused before anything is redeemed:
+    /// its grant consumed, nothing launched, and the refusal on the audit
+    /// trail.
+    #[test]
+    fn a_registered_document_from_a_caller_not_the_file_surface_is_refused() {
+        static AUDIT: RiscOsAudit = RiscOsAudit(core::sync::atomic::AtomicUsize::new(0));
+        let mut bench = riscos_bench("/Users/ada/Home/Letter,fff");
+        bench.shell = crate::tests::shell_audited(TaskbarConfig::bottom_bar(640, 480), &AUDIT);
+        let key = bench
+            .riscos
+            .registry
+            .seen("/Users/ada/Home/Apps/!Edit", true)
+            .expect("seen")
+            .key;
+        let registered = HandOverTarget::RegisteredDocument {
+            document: HandOverDocument {
+                name: DocumentName::new("Letter,fff").expect("a name"),
+                grant: core::num::NonZeroU64::new(31).expect("a handle"),
+                writable: false,
+            },
+            application: key,
+        };
+        assert_eq!(bench.ask(&registered), Err(Errno::PermissionDenied));
+        assert_eq!(bench.relay.declined, [(31, caller())], "its grant consumed");
+        assert!(bench.relay.pathed.is_empty() && bench.relay.closed.is_empty());
+        assert!(bench.riscos.launches.is_empty(), "nothing launched");
+        assert_eq!(AUDIT.0.load(core::sync::atomic::Ordering::Relaxed), 1);
+    }
+
     /// Only the bundle claiming RISC OS applications runs one: a folder handed
     /// to any other is refused and its grant consumed.
     #[test]
@@ -4992,9 +5115,91 @@ mod tests {
         assert!(bench.desk.handed.is_empty());
     }
 
+    /// A folder handed over as a RISC OS application is taken only where the
+    /// place the kernel tells it is at is called the name handed, and is an
+    /// application's: anything else is refused, its descriptor let go, nothing
+    /// registered, and the refusal on the audit trail.
+    #[test]
+    fn a_folder_handed_as_an_application_it_is_not_is_refused() {
+        static AUDIT: RiscOsAudit = RiscOsAudit(core::sync::atomic::AtomicUsize::new(0));
+        for path in ["/Users/ada/Home/Documents", "/Users/ada/Home/Apps/!Draw"] {
+            let mut bench = riscos_bench(path);
+            bench.shell = crate::tests::shell_audited(TaskbarConfig::bottom_bar(640, 480), &AUDIT);
+            assert_eq!(bench.ask(&edit_folder()), Err(Errno::OutOfRange), "{path}");
+            assert_eq!(bench.relay.closed, [12], "the folder redeemed let go");
+            assert!(bench.riscos.launches.is_empty());
+            assert_eq!(
+                bench.riscos.registry.key_of(path),
+                None,
+                "nothing registered"
+            );
+        }
+        assert_eq!(AUDIT.0.load(core::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    /// Until the installed programs are known no caller can be told the file
+    /// surface or the handler, so each RISC OS request is answered busy, to be
+    /// made again: a launch's grant consumed, a location read, and nothing
+    /// refused as though it were not permitted.
+    #[test]
+    fn a_risc_os_request_before_the_programs_are_known_is_answered_busy() {
+        static AUDIT: RiscOsAudit = RiscOsAudit(core::sync::atomic::AtomicUsize::new(0));
+        let files = AttestedApp::new(
+            "os.tairix.files",
+            tairix_abi::PublisherId::from_raw([7; 32]),
+        )
+        .expect("an identity");
+        let mut bench = riscos_bench("/Users/ada/Home/Apps/!Edit");
+        bench.shell = crate::tests::shell_audited(TaskbarConfig::bottom_bar(640, 480), &AUDIT);
+        bench.riscos.unready = true;
+        bench.riscos.file_surface = true;
+        assert_eq!(bench.ask(&edit_folder()), Err(Errno::Busy));
+        assert_eq!(bench.relay.declined, [(31, caller())], "its grant consumed");
+        let mut found = [tairix_abi::window_ipc::RegisteredApplication::BLANK;
+            tairix_abi::window_ipc::RISCOS_APPLICATIONS_MAX];
+        let key = core::num::NonZeroU32::new(1).expect("a key");
+        let mut host = bench.host();
+        assert_eq!(
+            host.riscos_application_seen(caller(), Some(&files), 5),
+            Err(Errno::Busy)
+        );
+        assert_eq!(
+            host.riscos_applications(
+                Some(&files),
+                tairix_abi::fs::Filetype::from_low_bits(0xFFF),
+                &mut found,
+            ),
+            Err(Errno::Busy)
+        );
+        assert_eq!(
+            host.remember_riscos_choices(
+                Some(&files),
+                key,
+                tairix_abi::window_ipc::RiscOsChoicesChange::default()
+            ),
+            Err(Errno::Busy)
+        );
+        assert_eq!(bench.relay.located, [(5, caller())], "the location read");
+        assert!(bench.riscos.launches.is_empty());
+        assert_eq!(AUDIT.0.load(core::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// A bare or pane hand-over can be no RISC OS launch, so the installed
+    /// programs are not asked of its bundle.
+    #[test]
+    fn a_bare_or_pane_hand_over_asks_nothing_of_the_installed_programs() {
+        let mut bench = riscos_bench("/Users/ada/Home/Apps/!Edit");
+        let pane = tairix_abi::window_ipc::PaneName::new("files").expect("a pane");
+        let _ = bench.ask(&HandOverTarget::Bare);
+        let _ = bench.ask(&HandOverTarget::Pane(pane));
+        assert_eq!(bench.riscos.asked.get(), 0);
+        let _ = bench.ask(&edit_folder());
+        assert_eq!(bench.riscos.asked.get(), 1, "a folder asks");
+    }
+
     /// The registry answers a file surface alone: a sighting registers an
-    /// application on the user's own storage by the place its location tells,
-    /// and choices are kept for the file surface and the handler.
+    /// application by the place its location tells, and choices are kept for
+    /// the file surface and the handler.
     #[test]
     fn the_registry_answers_a_file_surface_and_keeps_choices_for_it_and_the_handler() {
         let files = AttestedApp::new(
@@ -5012,7 +5217,11 @@ mod tests {
             "not a file surface"
         );
         assert_eq!(
-            host.riscos_applications(Some(&files), 0xFFF, &mut found),
+            host.riscos_applications(
+                Some(&files),
+                tairix_abi::fs::Filetype::from_low_bits(0xFFF),
+                &mut found,
+            ),
             Err(Errno::PermissionDenied)
         );
         assert_eq!(
@@ -5028,25 +5237,39 @@ mod tests {
             .expect("registered");
         assert_eq!(choices, tairix_abi::window_ipc::RiscOsChoices::default());
         assert_eq!(
-            host.riscos_applications(Some(&files), 0xFFF, &mut found),
+            host.riscos_applications(
+                Some(&files),
+                tairix_abi::fs::Filetype::from_low_bits(0xFFF),
+                &mut found,
+            ),
             Ok(0)
         );
-        let machine = tairix_abi::window_ipc::RiscOsChoices {
-            profile: tairix_abi::window_ipc::RiscOsProfile::Declared,
-            machine: Some(tairix_abi::window_ipc::RiscOsMachine::Archimedes),
+        let bits26 = tairix_abi::window_ipc::RiscOsChoicesChange {
+            profile: Some(tairix_abi::window_ipc::RiscOsProfile::Bits26),
+            machine: tairix_abi::window_ipc::RiscOsMachineChange::Keep,
+        };
+        let chosen = tairix_abi::window_ipc::RiscOsChoices {
+            profile: tairix_abi::window_ipc::RiscOsProfile::Bits26,
+            machine: None,
         };
         assert_eq!(
-            host.remember_riscos_choices(Some(&files), key, machine),
-            Ok(machine)
+            host.remember_riscos_choices(Some(&files), key, bits26),
+            Ok(chosen)
         );
         assert_eq!(
             bench
                 .riscos
                 .registry
                 .choices_of("/Users/ada/Home/Apps/!Edit"),
-            machine
+            chosen
         );
 
+        let machine = tairix_abi::window_ipc::RiscOsChoicesChange {
+            profile: None,
+            machine: tairix_abi::window_ipc::RiscOsMachineChange::On(
+                tairix_abi::window_ipc::RiscOsMachine::Archimedes,
+            ),
+        };
         bench.riscos.file_surface = false;
         assert_eq!(
             bench
@@ -5059,10 +5282,23 @@ mod tests {
             bench
                 .host()
                 .remember_riscos_choices(Some(&files), key, machine),
-            Ok(machine),
-            "the handler keeps what the user chose in it"
+            Ok(tairix_abi::window_ipc::RiscOsChoices {
+                machine: Some(tairix_abi::window_ipc::RiscOsMachine::Archimedes),
+                ..chosen
+            }),
+            "the handler keeps what the user chose in it, and the profile chosen before"
         );
+    }
 
+    /// A sighting registers only an application on the user's own storage,
+    /// and only a folder named as one.
+    #[test]
+    fn a_sighting_registers_only_an_application_folder_on_the_user_s_own_storage() {
+        let files = AttestedApp::new(
+            "os.tairix.files",
+            tairix_abi::PublisherId::from_raw([7; 32]),
+        )
+        .expect("an identity");
         let mut elsewhere = riscos_bench("/Storage/Pen/!Zarch");
         elsewhere.riscos.file_surface = true;
         assert_eq!(

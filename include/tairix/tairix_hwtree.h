@@ -94,6 +94,9 @@
 #define TAIRIX_HW_RES_MSI_DOORBELL ((uint16_t)16u)
 #define TAIRIX_HW_RES_VOLUME ((uint16_t)17u)
 #define TAIRIX_HW_RES_MEMORY_REGION ((uint16_t)18u)
+#define TAIRIX_HW_RES_RESET ((uint16_t)19u)
+#define TAIRIX_HW_RES_POWER_DOMAIN ((uint16_t)20u)
+#define TAIRIX_HW_RES_DMA_CONTEXT ((uint16_t)21u)
 
 /* mmio_map caching (uint32_t): AS_GRANTED for every grant but a memory
  * region, whose part takes the caching its device states. */

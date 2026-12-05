@@ -86,6 +86,10 @@ const HDMI_INTERRUPT_WINDOW: &[u8] = b"intr2";
 /// identity, never a fabricated key.
 pub const PCIE_COMPATIBLE: &[u8] = b"brcm,bcm2711-pcie";
 
+/// `compatible` string of the BCM2711's power-management block, whose V3D
+/// reset and AXI bridges the kernel holds (`plans/GPU.md` GP9.4).
+pub const PM_COMPATIBLE: &[u8] = b"brcm,bcm2711-pm";
+
 /// `compatible` string of the BCM2711's GENET v5 Ethernet MAC — the Pi 4's
 /// on-board gigabit NIC.
 ///
@@ -304,7 +308,9 @@ impl FdtPlatform for Aarch64Fdt {
     fn kernel_driven(&self, node: &Node<'_>) -> bool {
         node.property("compatible").is_some_and(|names| {
             names.iter_strings().any(|name| {
-                crate::gic::is_gic_compatible(name) || name == crate::gic::ITS_COMPATIBLE
+                crate::gic::is_gic_compatible(name)
+                    || name == crate::gic::ITS_COMPATIBLE
+                    || name == PM_COMPATIBLE
             })
         })
     }

@@ -8,7 +8,7 @@
 
 use alloc::vec::Vec;
 
-use tairix_riscos_arm::mmu::{Access, Frame, FrameKind, Mmu, Table, PAGE_SIZE};
+use tairix_riscos_arm::mmu::{Access, Frame, FrameKind, Mmu, MmuError, Table, PAGE_SIZE};
 
 use super::super::guest::{Allowed, Guest, PageEntry, Service};
 use super::super::layout::APPLICATION;
@@ -19,16 +19,21 @@ use super::{signature, Area, AreaError, AreaFlags, Failure, Handler, Id, Key, Sh
 /// this many, as the PRM describes, so a step's page block stays small.
 pub(super) const CHUNK: u32 = 63;
 
-/// Moves `frame`'s copy below its area's base `from` the first place `to`
-/// the second, held while between them so it outlives an only mapping.
-fn move_below(mmu: &mut Mmu, frame: Frame, places: Option<(u32, u32)>, access: Access) {
+/// Moves `frame`'s copy below its area's base from the first place to the
+/// second: mapped at the second before it leaves the first, so it is never
+/// without a mapping, and left at the first where it cannot be mapped.
+fn move_below(
+    mmu: &mut Mmu,
+    frame: Frame,
+    places: Option<(u32, u32)>,
+    access: Access,
+) -> Result<(), MmuError> {
     let Some((from, to)) = places else {
-        return;
+        return Ok(());
     };
-    let _ = mmu.hold(frame);
+    mmu.map(Table::Global, to, frame, access)?;
     let _ = mmu.unmap(Table::Global, from);
-    let _ = mmu.map(Table::Global, to, frame, access);
-    let _ = mmu.release(frame);
+    Ok(())
 }
 
 /// Where a page lives, for a replacement to move it from.
@@ -397,7 +402,7 @@ impl Memory {
                 let index = u32::try_from(index).unwrap_or(0);
                 let [_, from] = copies.places(base, old, index);
                 let [_, to] = copies.places(base, keep, index);
-                move_below(mmu, frame, from.zip(to), access);
+                let _ = move_below(mmu, frame, from.zip(to), access);
             }
         }
     }
@@ -537,12 +542,21 @@ impl Memory {
         let new = old + u32::try_from(frames.len()).unwrap_or(0);
         // Moving down, the highest page lands where the lowest was, so each
         // copy below the base moves after the one below it has; the new
-        // pages' copies there go where the old ones were.
+        // pages' copies there go where the old ones were. A copy that cannot
+        // move puts back those that did, the highest first.
         if copies.below() {
             for (index, &frame) in (0u32..).zip(list.iter()) {
                 let [_, was] = copies.places(base, old, index);
                 let [_, now] = copies.places(base, new, index);
-                move_below(mmu, frame, was.zip(now), access);
+                if move_below(mmu, frame, was.zip(now), access).is_err() {
+                    for (back, &moved) in (0..index).zip(list.iter()).rev() {
+                        let [_, was] = copies.places(base, old, back);
+                        let [_, now] = copies.places(base, new, back);
+                        let _ = move_below(mmu, moved, now.zip(was), access);
+                    }
+                    self.forget_pages(frames);
+                    return Err(AreaError::NotAllMoved);
+                }
             }
         }
         let mut mapped = 0;
@@ -572,7 +586,7 @@ impl Memory {
                     let index = u32::try_from(index).unwrap_or(0);
                     let [_, was] = copies.places(base, new, index);
                     let [_, now] = copies.places(base, old, index);
-                    move_below(mmu, frame, was.zip(now), access);
+                    let _ = move_below(mmu, frame, was.zip(now), access);
                 }
             }
             self.forget_pages(frames);

@@ -1615,6 +1615,12 @@ impl Grant {
         (!self.revoked).then_some(&self.resource)
     }
 
+    /// What the grant charged its holder's address space: a DMA context's
+    /// tables.
+    fn charge(&self) -> u64 {
+        self.resource.dma_context().map_or(0, |(_, _, bytes)| bytes)
+    }
+
     /// Whether this is `grantor`'s live grant of exactly `resource`: what a
     /// repeated mint of it answers with.
     fn is_live_from(&self, grantor: Option<ProcId>, resource: &HwResource) -> bool {
@@ -2861,14 +2867,23 @@ impl AddressSpaceRegistry {
     }
 
     /// Drop every revoked grant of `task`, once its holder's standing
-    /// mappings and bindings of them are gone, returning how many.
+    /// mappings and bindings of them are gone, crediting back what they
+    /// charged, and answer how many went.
     pub fn retire_revoked(&mut self, task: ProcessId) -> usize {
         let Some(entry) = self.grants.get_mut(&task) else {
             return 0;
         };
         let before = entry.by_handle.len();
-        entry.by_handle.retain(|_, grant| !grant.revoked);
-        before - entry.by_handle.len()
+        let mut charged = 0u64;
+        entry.by_handle.retain(|_, grant| {
+            if grant.revoked {
+                charged = charged.saturating_add(grant.charge());
+            }
+            !grant.revoked
+        });
+        let retired = before - entry.by_handle.len();
+        self.credit_aspace_bytes(task, charged);
+        retired
     }
 
     /// Whether a live grant of `task` still authorises a mapping of the
@@ -2978,6 +2993,19 @@ impl AddressSpaceRegistry {
             .get(&handle)?
             .live()
             .copied()
+    }
+
+    /// Take `task`'s grant `handle` out of its table, revoked or not, crediting
+    /// back what it charged. Handles are never reissued, so none later aliases
+    /// it.
+    pub fn drop_grant(&mut self, task: ProcessId, handle: u64) {
+        let dropped = self
+            .grants
+            .get_mut(&task)
+            .and_then(|entry| entry.by_handle.remove(&handle));
+        if let Some(grant) = dropped {
+            self.credit_aspace_bytes(task, grant.charge());
+        }
     }
 
     /// `task`'s live grant `handle`, only if `grantor` delegated it; `None`
@@ -4324,8 +4352,13 @@ impl AddressSpaceRegistry {
     pub fn duplicate_fd(&mut self, task: ProcessId, fd: u32) -> Result<u32, Errno> {
         let limit = self.open_files_limit(task);
         let table = self.open_files.get_mut(&task).ok_or(Errno::NotFound)?;
-        let file = table.by_fd.get(&fd).cloned().ok_or(Errno::NotFound)?;
+        if !table.by_fd.contains_key(&fd) {
+            return Err(Errno::NotFound);
+        }
+        // Numbered before the copy is made, so a refusal drops no counted end
+        // under the registry's lock.
         let [copy] = table.alloc_fds::<1>(limit)?;
+        let file = table.by_fd.get(&fd).cloned().ok_or(Errno::NotFound)?;
         table.record(copy, file);
         Ok(copy)
     }
@@ -5125,6 +5158,7 @@ mod tests {
             10,
             crate::iommu::DmaPath::Translated {
                 output_limit: u64::MAX,
+                inside: false,
             },
         )
         .expect("another node");
@@ -5136,7 +5170,8 @@ mod tests {
         assert_eq!(
             second.dma,
             crate::iommu::DmaPath::Translated {
-                output_limit: u64::MAX
+                output_limit: u64::MAX,
+                inside: false
             },
             "the load records how its node reaches memory"
         );
@@ -7809,6 +7844,53 @@ mod tests {
         assert_eq!(reads(&reg), ReadStep::Empty, "the copy still writes");
         drop(reg.close_file(task, copy));
         assert_eq!(reads(&reg), ReadStep::Eof);
+    }
+
+    /// A copied read end is a reader of its own: writes go on until it too is
+    /// closed, whichever of the two closes first.
+    #[test]
+    fn a_duplicated_read_end_keeps_its_pipe_read_until_both_are_closed() {
+        use crate::pipe::WriteStep;
+        let mut reg = AddressSpaceRegistry::new();
+        let task = ProcessId(2);
+        let (read, write) = reg.open_pipe(task).expect("a pipe");
+        let writes = |reg: &AddressSpaceRegistry| {
+            reg.open_file_entry(task, write)
+                .and_then(|entry| entry.pipe().cloned())
+                .expect("the write end")
+                .try_write(b"x")
+        };
+        let copy = reg.duplicate_fd(task, read).expect("copied");
+        drop(reg.close_file(task, copy));
+        assert_eq!(writes(&reg), WriteStep::Wrote(1), "the original reads on");
+        let again = reg.duplicate_fd(task, read).expect("copied again");
+        drop(reg.close_file(task, read));
+        assert_eq!(writes(&reg), WriteStep::Wrote(1), "the copy reads on");
+        drop(reg.close_file(task, again));
+        assert_eq!(writes(&reg), WriteStep::Broken);
+    }
+
+    /// A copied pty end is one more end of its terminal: the master sees no
+    /// hang-up until the copy too is closed.
+    #[test]
+    fn a_duplicated_pty_end_keeps_its_terminal_until_both_are_closed() {
+        let mut reg = AddressSpaceRegistry::new();
+        let task = ProcessId(2);
+        let size = tairix_abi::TerminalSize::new(24, 80).expect("a valid grid");
+        let (master, slave) = reg.open_pty(task, size).expect("a pty");
+        let hung_up = |reg: &AddressSpaceRegistry| match reg.open_file_entry(task, master) {
+            Some(OpenFile {
+                backing: OpenBacking::PtyMaster(end),
+                ..
+            }) => end.readable(),
+            _ => panic!("the master end"),
+        };
+        let copy = reg.duplicate_fd(task, slave).expect("copied");
+        assert!(!hung_up(&reg));
+        drop(reg.close_file(task, slave));
+        assert!(!hung_up(&reg), "the copy is a slave still");
+        drop(reg.close_file(task, copy));
+        assert!(hung_up(&reg));
     }
 
     /// A copy past the `open-files` bound is refused and records nothing.

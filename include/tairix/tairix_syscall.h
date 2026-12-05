@@ -202,6 +202,10 @@ extern "C" {
 #define TAIRIX_SYS_MMIO_UNMAP 175u
 #define TAIRIX_SYS_CALL_DESTROY 176u
 #define TAIRIX_SYS_FD_DUP 177u
+#define TAIRIX_SYS_DMA_CONTEXT_CREATE 178u
+#define TAIRIX_SYS_DMA_CONTEXT_SELECT 179u
+#define TAIRIX_SYS_DMA_CONTEXT_END 180u
+#define TAIRIX_SYS_DEVICE_RESET 181u
 
 /* The timeout_ns, or call_post() deadline_ns, that never elapses: the wait
 * lasts until it is answered. */
@@ -1016,6 +1020,10 @@ uint64_t tairix_sys_fs_volume_stats(uint32_t a0, void * a1, uintptr_t a2);
 int32_t tairix_sys_mmio_unmap(uint64_t a0);
 int32_t tairix_sys_call_destroy(uint64_t a0);
 uint64_t tairix_sys_fd_dup(uint32_t a0);
+uint64_t tairix_sys_dma_context_create(uint64_t a0, uint64_t a1);
+int32_t tairix_sys_dma_context_select(uint64_t a0);
+int32_t tairix_sys_dma_context_end(uint64_t a0);
+int32_t tairix_sys_device_reset(void);
 
 #ifdef __cplusplus
 } /* extern "C" */

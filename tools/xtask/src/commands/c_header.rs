@@ -831,6 +831,9 @@ fn resource_kind_name(kind: HwResourceKind) -> &'static str {
         HwResourceKind::MsiDoorbell => "MSI_DOORBELL",
         HwResourceKind::Volume => "VOLUME",
         HwResourceKind::MemoryRegion => "MEMORY_REGION",
+        HwResourceKind::Reset => "RESET",
+        HwResourceKind::PowerDomain => "POWER_DOMAIN",
+        HwResourceKind::DmaContext => "DMA_CONTEXT",
     }
 }
 
@@ -2131,6 +2134,7 @@ fn sysinfo_emit_dma_states(out: &mut String) {
             DmaUnitFamily::Riscv => "RISCV",
             DmaUnitFamily::VirtioPci => "VIRTIO_PCI",
             DmaUnitFamily::VirtioMmio => "VIRTIO_MMIO",
+            DmaUnitFamily::V3d => "V3D",
         })
     });
     emit_u8_discriminants(out, "TAIRIX_DMA_UNIT_STATE", |raw| {
@@ -2142,6 +2146,7 @@ fn sysinfo_emit_dma_states(out: &mut String) {
             DmaUnitState::Withheld => "WITHHELD",
             DmaUnitState::Unconfined => "UNCONFINED",
             DmaUnitState::Unsnooped => "UNSNOOPED",
+            DmaUnitState::Unheld => "UNHELD",
         })
     });
     emit_u8_discriminants(out, "TAIRIX_DMA_FAULT_SIGNAL", |raw| {
@@ -2152,6 +2157,7 @@ fn sysinfo_emit_dma_states(out: &mut String) {
                 DmaFaultSignal::Wired => "WIRED",
                 DmaFaultSignal::Message => "MESSAGE",
                 DmaFaultSignal::Unheard => "UNHEARD",
+                DmaFaultSignal::Requests => "REQUESTS",
             })
     });
     emit_u8_discriminants(out, "TAIRIX_DMA_TABLES", |raw| {

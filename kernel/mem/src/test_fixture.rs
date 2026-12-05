@@ -160,6 +160,8 @@ pub(crate) struct TranslationRecord {
     pub(crate) held: Vec<(u32, u64, FrameBlock)>,
     /// Every carve whose free was deferred: its IOVA and the blocks taken.
     pub(crate) deferred: Vec<(u64, Vec<FrameBlock>)>,
+    /// The context each map, unmap and deferred free named, in order.
+    pub(crate) contexts: Vec<u32>,
 }
 
 /// A [`DeviceTranslation`] that hands out IOVAs from a fixed base and records
@@ -198,6 +200,7 @@ impl RecordingTranslation {
                 ended: Vec::new(),
                 held: Vec::new(),
                 deferred: Vec::new(),
+                contexts: Vec::new(),
             }),
         }
     }
@@ -213,6 +216,7 @@ impl DeviceTranslation for RecordingTranslation {
         &self,
         _node: u32,
         _generation: u64,
+        context: u32,
         blocks: &[FrameBlock],
         limit: u64,
     ) -> Result<u64, DmaError> {
@@ -222,14 +226,16 @@ impl DeviceTranslation for RecordingTranslation {
         let mut record = self.record.lock();
         let iova = IOVA_BASE + (record.mapped.len() as u64) * (1 << 40);
         record.mapped.push((iova, blocks.to_vec(), limit));
+        record.contexts.push(context);
         Ok(iova)
     }
 
-    fn unmap(&self, node: u32, generation: u64, iova: u64) -> Result<(), DmaError> {
+    fn unmap(&self, node: u32, generation: u64, context: u32, iova: u64) -> Result<(), DmaError> {
         if self.unconfirmed_unmap {
             return Err(DmaError::Unconfirmed);
         }
         let mut record = self.record.lock();
+        record.contexts.push(context);
         if !record.ended.contains(&(node, generation)) {
             record.unmapped.push(iova);
         }
@@ -240,9 +246,11 @@ impl DeviceTranslation for RecordingTranslation {
         &self,
         _node: u32,
         _generation: u64,
+        context: u32,
         iova: u64,
         blocks: &mut Chunks,
     ) -> Result<bool, DmaError> {
+        self.record.lock().contexts.push(context);
         if !self.deferring {
             return Ok(false);
         }

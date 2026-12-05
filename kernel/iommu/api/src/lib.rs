@@ -63,7 +63,7 @@ pub use interrupt::{
     MESSAGE_FILE_BYTES, MESSAGE_WINDOW,
 };
 pub use iova::{IovaBlock, IovaError, IovaSpace};
-pub use memory::{Block, Table, TableMemory};
+pub use memory::{Block, Block32, Entries32, Table, TableMemory};
 pub use pagetable::{reach_bits, IoPageTable, Leaf, Pte, PteFormat, MAX_LEVELS, MAX_ROOT_ORDER};
 pub use queue::{
     wait_for, wait_within, Command, CommandQueue, Completion, Invalidator, QueueRegisters, Ticket,
@@ -73,8 +73,8 @@ pub use registers::Registers;
 pub use rings::FrameRings;
 pub use tairix_abi::driver::virtio_pci::VirtioPciWindows;
 pub use unit::{
-    Access, Clock, DomainId, FaultRoute, IommuError, IommuUnit, Reach, Signalling, Stage,
-    TableCoherence, Tables, UnitFunction, UnitProfile,
+    Access, Clock, DomainId, FaultRoute, IntegratedUnit, IommuError, IommuUnit, Reach, Signalling,
+    Stage, TableCoherence, Tables, UnitFunction, UnitProfile,
 };
 
 /// Bytes in one table frame of the HAL's entries.

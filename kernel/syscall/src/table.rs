@@ -1202,6 +1202,49 @@ pub trait SyscallHandlers {
         Err(Errno::NotImplemented)
     }
 
+    /// Make a context of the calling driver's device's DMA under its `Dma`
+    /// grant `dma`, of device addresses below `reach`, and return its handle
+    /// ([`SyscallNumber::DMA_CONTEXT_CREATE`]).
+    ///
+    /// The dispatcher has already checked [`CapabilityId::MEM_DMA`].
+    ///
+    /// The default implementation fails closed with
+    /// [`Errno::NotImplemented`].
+    fn dma_context_create(
+        &self,
+        _caller: &CallerContext<'_>,
+        _dma: u64,
+        _reach: u64,
+    ) -> SyscallResult {
+        Err(Errno::NotImplemented)
+    }
+
+    /// Make the context `context` current for the calling driver's device
+    /// ([`SyscallNumber::DMA_CONTEXT_SELECT`]).
+    ///
+    /// The default implementation fails closed with
+    /// [`Errno::NotImplemented`].
+    fn dma_context_select(&self, _caller: &CallerContext<'_>, _context: u64) -> SyscallResult {
+        Err(Errno::NotImplemented)
+    }
+
+    /// End the context `context` ([`SyscallNumber::DMA_CONTEXT_END`]).
+    ///
+    /// The default implementation fails closed with
+    /// [`Errno::NotImplemented`].
+    fn dma_context_end(&self, _caller: &CallerContext<'_>, _context: u64) -> SyscallResult {
+        Err(Errno::NotImplemented)
+    }
+
+    /// Cycle the reset the kernel holds for the calling driver's device
+    /// ([`SyscallNumber::DEVICE_RESET`]).
+    ///
+    /// The default implementation fails closed with
+    /// [`Errno::NotImplemented`].
+    fn device_reset(&self, _caller: &CallerContext<'_>) -> SyscallResult {
+        Err(Errno::NotImplemented)
+    }
+
     /// Read one value from a granted legacy I/O port
     /// (`plans/TIMESYNC.md` TS-3).
     ///
@@ -4330,6 +4373,14 @@ impl<'a, H: SyscallHandlers + ?Sized, S: Sink + ?Sized> Dispatcher<'a, H, S> {
             // args[0] is the base virtual address `mmio_map` returned — a
             // lookup key in the caller's own window, never dereferenced.
             SyscallNumber::MMIO_UNMAP => self.handlers.mmio_unmap(caller, args.0[0]),
+            SyscallNumber::DMA_CONTEXT_CREATE => self
+                .handlers
+                .dma_context_create(caller, args.0[0], args.0[1]),
+            SyscallNumber::DMA_CONTEXT_SELECT => {
+                self.handlers.dma_context_select(caller, args.0[0])
+            }
+            SyscallNumber::DMA_CONTEXT_END => self.handlers.dma_context_end(caller, args.0[0]),
+            SyscallNumber::DEVICE_RESET => self.handlers.device_reset(caller),
             // `validate_arg` accepts args[0] as an opaque `Handle` u64; the
             // handler resolves it against the calling task and the grant
             // table. args[1] is the port and args[2] the transfer width,
@@ -7106,6 +7157,31 @@ mod tests {
 
         fn call_destroy(&self, _c: &CallerContext<'_>, _endpoint: u64) -> SyscallResult {
             self.record("call_destroy");
+            Ok(0)
+        }
+
+        fn dma_context_create(
+            &self,
+            _c: &CallerContext<'_>,
+            _dma: u64,
+            _reach: u64,
+        ) -> SyscallResult {
+            self.record("dma_context_create");
+            Ok(0)
+        }
+
+        fn dma_context_select(&self, _c: &CallerContext<'_>, _context: u64) -> SyscallResult {
+            self.record("dma_context_select");
+            Ok(0)
+        }
+
+        fn dma_context_end(&self, _c: &CallerContext<'_>, _context: u64) -> SyscallResult {
+            self.record("dma_context_end");
+            Ok(0)
+        }
+
+        fn device_reset(&self, _c: &CallerContext<'_>) -> SyscallResult {
+            self.record("device_reset");
             Ok(0)
         }
 

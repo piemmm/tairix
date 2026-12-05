@@ -1216,3 +1216,38 @@ fn risc_os_latin_1_spells_every_byte_one_way_and_back() {
         assert_eq!(acorn::latin1_byte(unspelt), None, "{unspelt:?}");
     }
 }
+
+#[test]
+fn a_host_name_answers_to_its_risc_os_leaf_exactly_before_ignoring_case() {
+    let found = |names: &[&str], leaf: &[u8]| acorn::host_name_index(names.iter().copied(), leaf);
+    assert_eq!(
+        found(&["!RUN", "!Run"], b"!Run"),
+        Ok(Some(1)),
+        "exact first"
+    );
+    assert_eq!(
+        found(&["!run,feb"], b"!Run"),
+        Ok(Some(0)),
+        "its suffix taken off"
+    );
+    assert_eq!(found(&["!Runner"], b"!Run"), Ok(None));
+    assert_eq!(
+        found(&["", ".", "!Run"], b"!Run"),
+        Ok(Some(2)),
+        "unlisted names pass"
+    );
+    assert_eq!(
+        found(&["!run", "!RUN,feb"], b"!Run"),
+        Err(acorn::Ambiguous),
+        "two alike ignoring case"
+    );
+    assert_eq!(
+        found(&["!Run", "!Run,feb"], b"!Run"),
+        Err(acorn::Ambiguous),
+        "two alike exactly"
+    );
+    assert_eq!(
+        acorn::listed_as("Letter,fff").map(|leaf| leaf.as_bytes().to_vec()),
+        Some(b"Letter".to_vec())
+    );
+}

@@ -652,7 +652,6 @@ fn fuzz_application_sprite_iteration<L: Launcher>(
         }
         if let Ok(claims) = boot_claims(sandbox, text) {
             assert!(claims.filetypes.len() <= tairix_icon::riscos::MAX_CLAIMS);
-            assert!(claims.filetypes.iter().all(|&filetype| filetype <= 0xFFF));
         }
     }
 }

@@ -80,11 +80,10 @@ impl<M: Memory> Session for Worker<M> {
             None => Zone::UTC,
         };
         self.memory.report(started.pressure);
-        let machine = started.platform.machine();
-        let chips = tairix_riscos_machine::chips(machine).ok_or(Unconfigured::NoMemory)?;
+        let chips = tairix_riscos_machine::chips(started.platform.machine())
+            .ok_or(Unconfigured::NoMemory)?;
         Ok(Config {
-            layout: started.platform.layout(),
-            ceiling: started.ceiling,
+            model: started.platform.model(started.ceiling),
             memo_pages: started.memo_pages,
             host,
             vdu: Some(tairix_riscos_vdu::DRIVERS),
@@ -95,7 +94,6 @@ impl<M: Memory> Session for Worker<M> {
             log: &DISCARD,
             cache_key: self.cache_key,
             show: None,
-            machine,
             chips: Some(chips),
         })
     }

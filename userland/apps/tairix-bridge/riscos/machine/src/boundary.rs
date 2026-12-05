@@ -112,7 +112,7 @@ pub enum Kind {
     SoundFrequency,
     /// VIDC1's control register.
     VidcControl,
-    /// A register address VIDC1 reserves, by its slot.
+    /// A register address VIDC1 reserves, numbered in its slots' order.
     VidcReserved,
     /// The initial video address.
     Vinit,
@@ -203,6 +203,13 @@ const TIMING: [&str; 16] = [
 /// The interrupt controllers, by number.
 const CONTROLLERS: [&str; 3] = ["IRQ A", "IRQ B", "FIQ"];
 
+/// How many register slots VIDC1 reserves.
+const RESERVED_SLOTS: u8 = 18;
+/// Those slots, in order: a reserved register's number is its slot's place.
+const RESERVED: [u8; RESERVED_SLOTS as usize] = [
+    20, 21, 22, 23, 49, 50, 51, 52, 53, 54, 55, 57, 58, 59, 60, 61, 62, 63,
+];
+
 /// The bits of IOC's control register the I²C bus's data and clock lines
 /// are, which tier 3 models; tier 2 the rest.
 pub const I2C_LINES: u32 = 0b11;
@@ -268,7 +275,7 @@ impl Kind {
             Self::Palette | Self::Timing => 0..16,
             Self::CursorColour => 1..4,
             Self::Stereo => 0..8,
-            Self::VidcReserved => 0..64,
+            Self::VidcReserved => 0..RESERVED_SLOTS,
             _ => 0..1,
         }
     }
@@ -277,10 +284,8 @@ impl Kind {
 /// A register: its kind, and its number among those of the kind.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Register {
-    /// Its kind.
-    pub kind: Kind,
-    /// Its number, within [`Kind::numbers`].
-    pub number: u8,
+    kind: Kind,
+    number: u8,
 }
 
 impl Register {
@@ -288,6 +293,8 @@ impl Register {
         Self { kind, number: 0 }
     }
 
+    /// `kind`'s register `number`, which the decoding keeps among the
+    /// kind's numbers.
     const fn numbered(kind: Kind, number: u8) -> Self {
         Self { kind, number }
     }
@@ -301,6 +308,18 @@ impl Register {
         } else {
             None
         }
+    }
+
+    /// Its kind.
+    #[must_use]
+    pub const fn kind(self) -> Kind {
+        self.kind
+    }
+
+    /// Its number, within [`Kind::numbers`].
+    #[must_use]
+    pub const fn number(self) -> u8 {
+        self.number
     }
 
     /// The tier that models it, if one does; a register some of whose bits
@@ -354,6 +373,15 @@ impl Register {
             _ => None,
         }
     }
+
+    /// Why no tier models it, told in place of the tier that would.
+    const fn note(self) -> Option<&'static str> {
+        match self.kind {
+            Kind::LowRom => Some("which this machine does not fit"),
+            Kind::HighRom => Some("which TAIRiX Bridge does not provide"),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Register {
@@ -390,7 +418,14 @@ impl fmt::Display for Register {
                 write!(f, "the {name} register")
             }
             Kind::SoundFrequency => f.write_str("the sound frequency register"),
-            Kind::VidcReserved => write!(f, "the reserved register address &{:02X}", 4 * n),
+            Kind::VidcReserved => match RESERVED.get(usize::from(n)) {
+                Some(&slot) => write!(
+                    f,
+                    "the reserved register address &{:02X}",
+                    4 * u32::from(slot)
+                ),
+                None => f.write_str("a reserved register address"),
+            },
             Kind::Vinit => f.write_str("Vinit, the initial video address"),
             Kind::Vstart => f.write_str("Vstart, the video buffer's start"),
             Kind::Vend => f.write_str("Vend, the video buffer's end"),
@@ -399,8 +434,8 @@ impl fmt::Display for Register {
             Kind::SendN => f.write_str("SendN, the next sound buffer's end"),
             Kind::Sptr => f.write_str("Sptr, the sound pointer"),
             Kind::Translator => f.write_str("the logical-to-physical address translator"),
-            Kind::LowRom => f.write_str("low ROM, which this machine does not fit"),
-            Kind::HighRom => f.write_str("RISC OS 3.1's ROM, which TAIRiX Bridge does not provide"),
+            Kind::LowRom => f.write_str("low ROM"),
+            Kind::HighRom => f.write_str("RISC OS 3.1's ROM"),
             Kind::PhysicalRam => {
                 f.write_str("a page of physically mapped RAM no part of RISC OS holds")
             }
@@ -417,7 +452,7 @@ pub mod place {
     /// The processor vectors.
     pub const VECTORS: Range<u32> = 0..0x20;
     /// Physically mapped RAM.
-    pub const PHYSICAL: Range<u32> = 0x0200_0000..0x0300_0000;
+    pub const PHYSICAL: Range<u32> = tairix_riscos_kernel::memory::layout::ARCHIMEDES_PHYSICAL;
     /// The I/O controllers MEMC passes accesses to.
     pub const IO: Range<u32> = 0x0300_0000..0x0340_0000;
     /// IOC's part of it: A21 set.
@@ -496,8 +531,17 @@ pub(crate) fn vidc(value: u32) -> Register {
         32..=47 => Register::numbered(Kind::Timing, slot - 32),
         48 => Register::of(Kind::SoundFrequency),
         56 => Register::of(Kind::VidcControl),
-        _ => Register::numbered(Kind::VidcReserved, slot),
+        _ => Register::numbered(Kind::VidcReserved, reserved_number(slot)),
     }
+}
+
+/// Reserved slot `slot`'s number: how many of the slots VIDC1 reserves lie
+/// below it.
+fn reserved_number(slot: u8) -> u8 {
+    RESERVED
+        .iter()
+        .filter(|&&reserved| reserved < slot)
+        .fold(0, |below, _| below + 1)
 }
 
 /// The MEMC register a write to `address` names with A19 to A17.
@@ -514,8 +558,8 @@ fn memc(address: u32) -> Register {
     })
 }
 
-/// The physical address a MEMC DMA address register is written with: A16 to
-/// A2, in sixteen-byte units.
+/// The physical address a write to `address` sets a MEMC DMA address
+/// register to: A16 to A2 hold it in sixteen-byte units.
 #[must_use]
 pub const fn dma_address(address: u32) -> u32 {
     ((address >> 2) & 0x7FFF) << 4
@@ -547,26 +591,41 @@ pub struct Refusal {
     pub why: Why,
 }
 
+impl Refusal {
+    /// The refusal of a read at `address`, or of a write of `value` there
+    /// where `write`, for `why`: none outside the machine's hardware.
+    pub(crate) fn at(address: u32, write: bool, value: u32, why: Why) -> Option<Self> {
+        register_at(address, write, value).map(|register| Self {
+            register,
+            address,
+            write,
+            why,
+        })
+    }
+}
+
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let verb = if self.write { "wrote" } else { "read" };
-        let chip = self.register.kind.chip();
-        write!(
-            f,
-            "it {verb} {} of {chip} at &{:X}",
-            self.register, self.address
-        )?;
-        match self.why {
-            Why::RasterEffect => {
+        write!(f, "it {verb} {}", self.register)?;
+        match self.register.kind.chip() {
+            chip @ (Chip::Ioc | Chip::Vidc1 | Chip::Memc) => write!(f, " of {chip}")?,
+            // Their names say what they are.
+            Chip::Peripherals | Chip::Rom | Chip::Memory => {}
+        }
+        write!(f, " at &{:X}", self.address)?;
+        if let Some(note) = self.register.note() {
+            return write!(f, ", {note}");
+        }
+        match (self.why, self.register.tier()) {
+            (Why::RasterEffect, _) => {
                 f.write_str(", changing it twice in one frame: a raster effect, which tier 1 does not model, and tier 2 will")
             }
-            Why::NotMachineMode => f.write_str(", which only machine mode models"),
-            Why::NotModelled => match (self.register.tier(), self.register.split()) {
-                (Some(tier), Some((_, other))) => {
-                    write!(f, ", which {tier} models, its I²C lines {other}")
-                }
-                (Some(tier), None) => write!(f, ", which {tier} of machine mode models"),
-                (None, _) => f.write_str(", which no tier of machine mode models"),
+            (_, None) => f.write_str(", which no tier of machine mode models"),
+            (Why::NotMachineMode, Some(_)) => f.write_str(", which only machine mode models"),
+            (Why::NotModelled, Some(tier)) => match self.register.split() {
+                Some((_, other)) => write!(f, ", which {tier} models, its I²C lines {other}"),
+                None => write!(f, ", which {tier} of machine mode models"),
             },
         }
     }

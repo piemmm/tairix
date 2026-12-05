@@ -48,8 +48,8 @@ pub enum Abort {
     /// The memory system failed the access.
     External,
     /// The memory system does not model the access: the processor stops at
-    /// the instruction, unexecuted, for its session to say why, and takes no
-    /// abort.
+    /// the instruction, writing no core register and taking no abort, for
+    /// its session to say why. The accesses it made before this one stand.
     Unmodelled,
 }
 

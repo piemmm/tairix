@@ -1153,6 +1153,21 @@ fn double_clicking_an_application_bundle_launches_its_run_binary() {
             document: None,
         }))
     );
+    let offered = desktop
+        .menu(true)
+        .rows()
+        .iter()
+        .any(|row| row.drawn().label() == PinboardCommand::OpenAsFolder.label());
+    assert!(offered, "a bundle is an application, so its menu offers it");
+    assert_eq!(
+        desktop
+            .command(PinboardCommand::OpenAsFolder, &layout, &[])
+            .action,
+        Some(DesktopAction::Activate(DesktopActivation::OpenFolder {
+            path: "/Users/ada/Desktop/Chess.app".to_string(),
+        })),
+        "and it opens as the folder it is"
+    );
 }
 
 #[test]

@@ -28,8 +28,8 @@ use tairix_riscos_kernel::probe::session::{Breakpoint, Go, Look, Reason, Request
 use tairix_riscos_kernel::relay::Side;
 use tairix_riscos_session::front::{Asked, Front};
 use tairix_riscos_session::protocol::{
-    Begin, Command, Context, Ending, Event, Platform, Said, Screen, Speaker, SOUND_FRAME,
-    WAITING_MOST,
+    Begin, Command, Context, Ending, Event, Platform, Said, Screen, Speaker, SLOT_LEAST,
+    SOUND_FRAME, WAITING_MOST,
 };
 use tairix_riscos_session::ring::{Placed, RING_BYTES};
 use tairix_riscos_session::worker::{serve, End, Session, Started, Unconfigured};
@@ -163,7 +163,9 @@ fn ending(ending: &Ending<'_>) -> String {
         Ending::Fault => "fault".into(),
         Ending::Reset { .. } => "reset".into(),
         Ending::Unmodelled(_) => "unmodelled".into(),
-        Ending::Boundary { refusal, .. } => format!("{refusal}"),
+        Ending::Boundary { refusal, bits26 } => {
+            format!("{refusal} ({})", if *bits26 { "26-bit" } else { "32-bit" })
+        }
         Ending::Quit => "quit".into(),
     }
 }
@@ -239,12 +241,18 @@ impl Driver {
     fn act(&mut self, act: Act) {
         match act {
             // One the model will not have asked is not sent.
-            Act::Send(Command::Launch { line, profile, .. }) => {
+            Act::Send(Command::Launch {
+                line,
+                profile,
+                boots,
+                ..
+            }) => {
                 if let Some(serial) = self.model.launch(line) {
                     self.queue(&Command::Launch {
                         serial,
                         line,
                         profile,
+                        boots,
                     });
                 }
             }
@@ -518,11 +526,9 @@ struct TestSession {
 
 impl Session for TestSession {
     fn config(&mut self, host: Box<dyn Host>, started: Started) -> Result<Config, Unconfigured> {
-        let machine = started.platform.machine();
-        let chips = tairix_riscos_machine::chips(machine);
+        let chips = tairix_riscos_machine::chips(started.platform.machine());
         Ok(Config {
-            layout: started.platform.layout(),
-            ceiling: started.ceiling,
+            model: started.platform.model(started.ceiling),
             memo_pages: started.memo_pages,
             host,
             vdu: Some(tairix_riscos_vdu::DRIVERS),
@@ -533,7 +539,6 @@ impl Session for TestSession {
             log: &tairix_log::DiscardSink,
             cache_key: tairix_hash::HashSeed::UNKEYED,
             show: None,
-            machine,
             chips: Some(chips.ok_or(Unconfigured::NoMemory)?),
         })
     }
@@ -705,6 +710,7 @@ const fn launch(line: &'static [u8]) -> [Command<'static>; 2] {
             serial: 0,
             line,
             profile: None,
+            boots: false,
         },
     ]
 }
@@ -779,6 +785,7 @@ fn a_launch_waits_until_the_session_runs() {
         serial: 0,
         line: b"Echo Hello",
         profile: None,
+        boots: false,
     };
     let (end, seen) = session(&[launch], b"", None, nothing);
     assert_eq!(end, End::Closed);
@@ -800,6 +807,7 @@ fn a_launch_runs_on_its_chosen_profile_and_one_the_session_admits_none_of_is_ref
         serial,
         line: b"Echo Hello",
         profile,
+        boots: false,
     };
     let script = [
         Command::Run,
@@ -927,11 +935,48 @@ fn a_program_reaching_for_the_chips_outside_machine_mode_ends_at_the_boundary() 
         seen.last(),
         Some(&Seen::Ended(
             1,
-            "it wrote palette register 0 of VIDC1 at &3400000, which only machine mode models"
+            "it wrote palette register 0 of VIDC1 at &3400000, which only machine mode models \
+             (32-bit)"
                 .into()
         )),
         "{seen:?}"
     );
+}
+
+/// A launch's chosen profile is the one its program runs on, as its stop at
+/// the chips' boundary says, which the offer to run it again in machine mode
+/// rests on: an absolute declares nothing, so in the shared layout it runs
+/// 26-bit unless 32-bit was chosen.
+#[test]
+fn a_program_runs_on_its_launch_s_chosen_profile_as_its_stop_at_the_boundary_says() {
+    let tree = disc_with(&VIDC_PROGRAM);
+    let stopped = |profile| {
+        let fronting = Fronting {
+            disc: Some(&tree),
+            platform: Platform::Shared,
+            ..Fronting::default()
+        };
+        let script = [
+            Command::Run,
+            Command::Launch {
+                serial: 0,
+                line: b"Run HostFS::Disc.$.prog",
+                profile,
+                boots: false,
+            },
+        ];
+        let served = served(&script, fronting);
+        assert_eq!(served.end, End::Closed);
+        match served.seen.last() {
+            Some(Seen::Ended(1, said)) => said.clone(),
+            other => panic!("ended: {other:?}"),
+        }
+    };
+    let boundary =
+        "it wrote palette register 0 of VIDC1 at &3400000, which only machine mode models";
+    assert_eq!(stopped(None), format!("{boundary} (26-bit)"), "declared");
+    assert_eq!(stopped(Some(Bits::Bit26)), format!("{boundary} (26-bit)"));
+    assert_eq!(stopped(Some(Bits::Bit32)), format!("{boundary} (32-bit)"));
 }
 
 #[test]
@@ -966,16 +1011,18 @@ fn machine_mode_runs_one_program_and_boots_nothing() {
             serial: 1,
             line: b"Echo one",
             profile: None,
+            boots: false,
         },
         Command::Launch {
             serial: 2,
             line: b"Echo two",
             profile: None,
+            boots: false,
         },
     ];
     let served = served(&script, machine);
     let seen = of(&unrelayed(&served.seen), |s| {
-        (!matches!(s, Seen::Screen(..))).then(|| s.clone())
+        (!matches!(s, Seen::Screen(..) | Seen::Damage(..))).then(|| s.clone())
     });
     assert_eq!(
         seen,
@@ -986,6 +1033,15 @@ fn machine_mode_runs_one_program_and_boots_nothing() {
             Seen::Refused(2, None),
         ],
         "{seen:?}"
+    );
+    let damaged = of(&served.seen, |s| match s {
+        Seen::Damage(1, first, lines, _) => Some((*first, *lines)),
+        _ => None,
+    });
+    assert_eq!(
+        damaged,
+        [(0, 480)],
+        "the machine's first frame, latched from the drivers, shown whole once"
     );
 }
 
@@ -1118,6 +1174,7 @@ fn a_waiting_context_s_lines_are_shown_while_another_runs() {
             serial: 0,
             line: b"Run HostFS::Disc.$.busy",
             profile: None,
+            boots: false,
         })],
         _ => Vec::new(),
     };
@@ -1235,6 +1292,7 @@ fn two_contexts_run_side_by_side_each_with_its_own_input() {
             serial: 0,
             line: b"BASIC",
             profile: None,
+            boots: false,
         })],
         Seen::Launched(_, context) => vec![
             Act::Send(Command::Input {
@@ -1387,6 +1445,7 @@ fn a_context_that_cannot_be_set_aside_waits_without_another_s_deadline_spinning_
             serial: 0,
             line: b"Run HostFS::Disc.$.held",
             profile: None,
+            boots: false,
         })],
         _ => Vec::new(),
     };
@@ -1455,6 +1514,7 @@ fn an_honest_front_end_never_has_more_waiting_than_the_worker_keeps() {
             serial: 0,
             line: b"Echo x",
             profile: None,
+            boots: false,
         };
         WAITING_MOST + 6
     ];
@@ -1478,6 +1538,7 @@ fn what_a_launch_s_making_relays_is_the_session_s_own() {
                 serial: 0,
                 line: b"Echo x",
                 profile: None,
+                boots: false,
             })]
         }
         _ => Vec::new(),
@@ -1515,6 +1576,7 @@ fn a_launch_the_machine_has_no_room_for_is_refused_and_the_session_goes_on() {
         serial: 0,
         line: b"Echo y",
         profile: None,
+        boots: false,
     });
     let Served { end, seen, .. } = served(&script, beyond_the_machine);
     assert_eq!(end, End::Closed, "the session went on");
@@ -1786,6 +1848,43 @@ fn a_context_s_memory_and_the_shared_areas_are_told() {
     assert!(seen.contains(&Seen::Shared), "{seen:?}");
 }
 
+/// A line running an application's `!Boot` is given the least slot, not the
+/// session's, however large that is, and what it runs has that room.
+#[test]
+fn a_line_running_a_boot_is_given_the_least_slot() {
+    let reading = program(
+        &[
+            0xEF00_0004, // SWI OS_ReadC
+            0xEAFF_FFFD, // B the SWI
+        ],
+        b"",
+    );
+    let tree = Tree::new().dir("/disc").file("/disc/read,ff8", &reading);
+    let slot = |boots| {
+        let fronting = Fronting {
+            disc: Some(&tree),
+            slot_bytes: 0x20_0000,
+            ..Fronting::default()
+        };
+        let script = [
+            Command::Run,
+            Command::Launch {
+                serial: 0,
+                line: b"Run HostFS::Disc.$.read",
+                profile: None,
+                boots,
+            },
+        ];
+        let Served { seen, .. } = served(&script, fronting);
+        of(&seen, |s| match *s {
+            Seen::Own(1, slot, _) => Some(slot),
+            _ => None,
+        })
+    };
+    assert_eq!(slot(false), [0x20_0000], "the session's slot");
+    assert_eq!(slot(true), [SLOT_LEAST], "the least");
+}
+
 #[test]
 fn a_text_cursor_is_drawn_over_the_screen_it_marks() {
     let (_, seen) = session(&launch(b"Echo Hello"), b"", None, nothing);
@@ -1937,6 +2036,7 @@ fn beeping(speaker: Option<Speaker>, react: fn(&Seen) -> Vec<Act>) -> Served {
             serial: 0,
             line: b"BASIC",
             profile: None,
+            boots: false,
         },
     ];
     let fronting = Fronting {
@@ -2051,6 +2151,7 @@ fn a_service_breakpoint_holds_the_session_where_looks_are_answered_until_it_goes
             serial: 0,
             line: b"NoSuchCommandAnywhere",
             profile: None,
+            boots: false,
         },
     ];
     let (end, seen) = session(&script, b"", None, debugging);

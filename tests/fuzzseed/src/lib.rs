@@ -441,6 +441,7 @@ pub fn first_difference<T: PartialEq>(a: &[T], b: &[T]) -> Option<usize> {
 }
 
 pub mod asm;
+pub mod compute;
 pub mod firmware;
 pub mod meter;
 pub mod registry;

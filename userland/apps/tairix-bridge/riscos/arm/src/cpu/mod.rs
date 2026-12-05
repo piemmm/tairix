@@ -135,7 +135,11 @@ pub enum Stop {
     /// A wait for an event with none signalled. The PC is past it.
     WaitForEvent,
     /// The instruction at the PC reached something this processor does not
-    /// model; it has not executed.
+    /// model and stopped there, writing no core register. The accesses it
+    /// made first stand — a block, dual, FPA or VFP store's earlier words,
+    /// `SRS`'s first, a swap's read — and so does what it changed on the
+    /// way: a store-exclusive clears the monitor, an FPA store raises its
+    /// conversion's flags.
     Unmodelled(Unmodelled),
     /// An FPA instruction met an exception its trap is enabled for, where
     /// FPEmulator raises its error. The PC is past it; it wrote nothing but

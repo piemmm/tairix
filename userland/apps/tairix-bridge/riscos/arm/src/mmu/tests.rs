@@ -60,26 +60,19 @@ fn frames_are_taken_lowest_first_zeroed_and_under_the_limit() {
         Err(MmuError::Frame),
         "in use"
     );
-    mmu.set_limit(2);
-    mmu.release(b).unwrap();
+    let mut wide = Mmu::new(8).unwrap();
     assert_eq!(
-        mmu.allocate(FrameKind::Memory),
-        Err(MmuError::Exhausted),
-        "still at the lowered limit"
-    );
-    mmu.set_limit(8);
-    assert_eq!(
-        mmu.allocate_at(Frame::new(6), FrameKind::Memory),
+        wide.allocate_at(Frame::new(6), FrameKind::Memory),
         Ok(()),
         "a number past every slot"
     );
     assert_eq!(
-        mmu.allocate(FrameKind::Memory),
-        Ok(b),
+        wide.allocate(FrameKind::Memory),
+        Ok(Frame::new(0)),
         "the gap below it is free"
     );
     assert_eq!(
-        mmu.allocate_at(Frame::new(8), FrameKind::Memory),
+        wide.allocate_at(Frame::new(8), FrameKind::Memory),
         Err(MmuError::Exhausted),
         "past the limit"
     );
@@ -653,12 +646,8 @@ fn a_frame_past_the_limit_is_refused_before_anything_grows() {
 
 #[test]
 fn no_limit_reaches_a_frame_a_table_entry_cannot_hold() {
-    let mut mmu = Mmu::new(u32::MAX).unwrap();
-    assert_eq!(mmu.limit(), MOST_FRAMES);
-    mmu.set_limit(4);
-    assert_eq!(mmu.limit(), 4);
-    mmu.set_limit(u32::MAX);
-    assert_eq!(mmu.limit(), MOST_FRAMES);
+    let mmu = Mmu::new(u32::MAX).unwrap();
+    assert_eq!(mmu.store.frames.limit, MOST_FRAMES);
 }
 
 #[test]

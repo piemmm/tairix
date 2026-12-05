@@ -5,7 +5,7 @@ use tairix_fuzzseed::Prng;
 use tairix_riscos_kernel::memory::layout::{Layout, RISC_OS_5, SHARED};
 use tairix_riscos_kernel::memory::policy::Ceiling;
 use tairix_riscos_kernel::memory::Bits;
-use tairix_riscos_kernel::os::{Config, Host, Kernel};
+use tairix_riscos_kernel::os::{Config, Host, Kernel, Model};
 
 /// The application space a harness's kernel has.
 pub const APPLICATION_SIZE: u32 = 0x1_0000;
@@ -19,8 +19,10 @@ pub fn boot_with(rng: &mut Prng, host: Box<dyn Host>) -> Kernel {
         (&RISC_OS_5, Bits::Bit32)
     };
     let config = Config {
-        layout,
-        ceiling: Ceiling::derive(64 * 1024 * 1024),
+        model: Model::RiscOs5 {
+            layout,
+            ceiling: Ceiling::derive(64 * 1024 * 1024),
+        },
         memo_pages: 8,
         host,
         vdu: None,
@@ -31,7 +33,6 @@ pub fn boot_with(rng: &mut Prng, host: Box<dyn Host>) -> Kernel {
         log: &tairix_log::DiscardSink,
         cache_key: tairix_hash::HashSeed::UNKEYED,
         show: None,
-        machine: None,
         chips: None,
     };
     let mut kernel = Kernel::new(config).expect("a kernel boots");

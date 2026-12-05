@@ -1,3 +1,5 @@
+use tairix_riscos_kernel::memory::layout::{RISC_OS_5, SHARED};
+
 use super::*;
 use crate::boundary::Register;
 
@@ -8,10 +10,21 @@ fn write(chips: &mut Archimedes, address: u32, width: Width, value: u32) -> Resu
 }
 
 fn kept(chips: &mut Archimedes) -> Option<(Kind, u8, Why)> {
-    chips
-        .refused
-        .take()
-        .map(|refusal| (refusal.register.kind, refusal.register.number, refusal.why))
+    chips.refused.take().map(|refusal| {
+        (
+            refusal.register.kind(),
+            refusal.register.number(),
+            refusal.why,
+        )
+    })
+}
+
+/// The chips' absence from a session laid out as `layout`.
+const fn absent(layout: &'static Layout) -> Absent {
+    Absent {
+        layout: Some(layout),
+        refused: None,
+    }
 }
 
 #[test]
@@ -86,7 +99,7 @@ fn a_narrow_store_to_vidc1_carries_its_value_in_every_lane_as_the_arm_drives_the
     assert_eq!(write(&mut chips, 0x0340_0000, Width::Byte, 0x4C), Ok(()));
     let taken = chips.vidc.take();
     assert_eq!(
-        taken[Colour::Pointer(3).index()].map(|pending| pending.value),
+        taken[Colour::pointer(3).expect("a cursor colour").index()].map(|pending| pending.value),
         Some(0x4C4C & 0x1FFF),
         "&4C4C4C4C names cursor colour 3, its top six bits 19"
     );
@@ -113,29 +126,86 @@ fn a_colour_changed_twice_in_a_frame_is_kept_as_a_raster_effect() {
 }
 
 #[test]
-fn absent_chips_stop_a_privileged_access_and_leave_user_mode_s_to_the_tables() {
-    let mut absent = Absent::default();
+fn absent_chips_stop_a_privileged_access_where_nothing_is_mapped() {
+    let unlaid = SHARED.stacks.undefined.end;
+    assert!(
+        unlaid < SHARED.host.start && reaches_chips(&SHARED, unlaid),
+        "between the stacks and the host pages"
+    );
+    let mut absent = absent(&SHARED);
     assert_eq!(
-        absent.write(0x0340_0000, Width::Word, 0, true, REFUSED),
+        absent.write(unlaid, Width::Word, 0, true, REFUSED),
         Err(Abort::Unmodelled)
     );
     let refusal = absent.refused.take().unwrap();
     assert_eq!(
-        (refusal.register.kind, refusal.why),
-        (Kind::Palette, Why::NotMachineMode)
+        (refusal.register.kind(), refusal.why),
+        (Kind::Translator, Why::NotMachineMode)
     );
     assert_eq!(
-        absent.read(0x0200_0000, Width::Word, true, REFUSED),
+        absent.read(unlaid, Width::Word, true, REFUSED),
         Err(Abort::Unmodelled)
     );
     assert_eq!(
-        absent.refused.take().unwrap().register.kind,
-        Kind::PhysicalRam
+        absent.refused.take().unwrap().register.kind(),
+        Kind::HighRom
     );
     assert_eq!(
-        absent.read(0x0320_0000, Width::Word, false, REFUSED),
+        absent.read(unlaid, Width::Word, false, REFUSED),
         Err(REFUSED)
     );
-    assert_eq!(absent.fetch(0x0320_0000, false, REFUSED), REFUSED);
+    assert_eq!(absent.fetch(unlaid, false, REFUSED), REFUSED);
+    assert!(absent.refused.is_none(), "User mode's are the tables'");
+}
+
+#[test]
+fn absent_chips_leave_a_mapped_page_and_a_guard_page_to_the_tables() {
+    let mut absent = absent(&SHARED);
+    let overflow = SHARED.stacks.supervisor.start - 4;
+    for (address, refused, what) in [
+        (overflow, REFUSED, "a stack's guard page"),
+        (
+            SHARED.host.start,
+            Abort::Permission,
+            "a host page, read-only",
+        ),
+        (
+            SHARED.stacks.undefined.end,
+            Abort::Permission,
+            "a page mapped at a chip's address",
+        ),
+    ] {
+        assert_eq!(
+            absent.write(address, Width::Word, 0, true, refused),
+            Err(refused),
+            "{what}"
+        );
+    }
     assert!(absent.refused.is_none());
+    for (address, what) in [
+        (place::VIDC.start, "the RMA's room, unmapped"),
+        (
+            SHARED.system_heap.end - 4,
+            "the system heap's room, unmapped",
+        ),
+    ] {
+        assert_eq!(
+            absent.write(address, Width::Word, 0, true, REFUSED),
+            Err(Abort::Unmodelled),
+            "{what}: a chip's address the layout maps nothing at"
+        );
+        assert!(absent.refused.take().is_some());
+    }
+    let mut risc_os_5 = self::absent(&RISC_OS_5);
+    assert_eq!(
+        risc_os_5.write(place::VIDC.start, Width::Word, 0, true, REFUSED),
+        Err(Abort::Unmodelled),
+        "a 32-bit program's slot reaches no chip"
+    );
+    let mut unlearnt = Absent::default();
+    assert_eq!(
+        unlearnt.write(SHARED.stacks.undefined.end, Width::Word, 0, true, REFUSED),
+        Err(REFUSED),
+        "no layout learnt"
+    );
 }

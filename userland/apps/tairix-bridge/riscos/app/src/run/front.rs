@@ -7,10 +7,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use tairix_abi::fs::Filetype;
 use tairix_abi::origin::ProcId;
 use tairix_abi::process::{DOCUMENT_ROLE_ARG, DOCUMENT_WRITABLE_ROLE_ARG, STDIN};
 use tairix_abi::window_ipc::{
-    AlertOutcome, DocumentsRefusal, PickPurpose, RiscOsChoices, RiscOsMachine, RiscOsRole,
+    DocumentsRefusal, PickPurpose, RiscOsChoicesChange, RiscOsMachine, RiscOsMachineChange,
     WindowEvent,
 };
 use tairix_abi::Errno;
@@ -29,7 +30,8 @@ use tairix_raster::Surface;
 use tairix_riscos_app::begin::{self, real_time};
 use tairix_riscos_app::events::{LAUNCH_PLACED, SESSION_STARTED};
 use tairix_riscos_app::kept::{Kept, SessionId};
-use tairix_riscos_app::offer::machine_mode_question;
+use tairix_riscos_app::offer::{machine_mode_question, Offers};
+use tairix_riscos_app::opening::{Gathering, Granted, Opened};
 use tairix_riscos_app::provenance::{placement, Asked as Placed, Documents, Placement};
 use tairix_riscos_app::settings::{Edited, Form, Settings};
 use tairix_riscos_app::slot::{self, Asked as SlotAsked};
@@ -52,7 +54,7 @@ use tairix_window::{
     Target, WindowClient, WindowEvents,
 };
 
-use crate::files::{self, FileWorker, Granted, GrantedApp, GrantedRun, Launch, Running, Start};
+use crate::files::{self, Closing, FileWorker, Launch, Running, Start};
 use crate::fonts::{self, FontWorker};
 use crate::hostfs::{self, HostFs};
 use crate::session::{Around, Need, Session};
@@ -216,12 +218,9 @@ struct App {
     /// Launches that came before the documents folder's grant settled, which
     /// their placement depends on.
     unplaced: Vec<(Launch, bool)>,
-    /// The folders an open hands over to boot, until the target they are
-    /// booted for comes.
-    opening: Vec<GrantedApp>,
-    /// A target of the open being gathered was lost, so what it gathers is
-    /// not run without it.
-    opening_lost: bool,
+    /// The open being read: the folders it hands over to boot, until the
+    /// target they are booted for comes.
+    opening: Gathering,
     /// The zone store, once read and found sound.
     zone: Option<Arc<Vec<u8>>>,
     font: DesktopFont,
@@ -229,7 +228,9 @@ struct App {
     sheet: Option<(u64, SheetWindow<SettingsSheet>)>,
     picking: OrderedMap<u64, Picking>,
     /// The programs offered a run in machine mode, by the alert asking.
-    offers: OrderedMap<u64, Running>,
+    offers: Offers<Running>,
+    /// What the loop let go this turn, for the file worker to close.
+    closing: Closing,
     quit: bool,
 }
 
@@ -288,7 +289,7 @@ impl App {
                 Some(id)
             }
             Ok(session) => {
-                let mut closings = session.close(around.client);
+                let (mut closings, _) = session.close(around.client);
                 close_off_loop(&self.audio, &mut closings);
                 None
             }
@@ -361,7 +362,7 @@ impl App {
             ..
         }) = self.files.submit_as(job, Admit::BoundElseOwn)
         {
-            granted.release();
+            granted.release(files::release);
             app::report(
                 APP_NAME,
                 "a program to run was let go: there was no room to take it",
@@ -373,13 +374,19 @@ impl App {
     /// provenance places it, once the documents folder's grant has settled.
     fn place(&mut self, launch: Launch, shared: bool) {
         if let Some(machine) = launch.machine() {
-            self.run_in_machine_mode(launch.runs, machine);
+            // A machine boots nothing.
+            let Launch { booted, runs } = launch;
+            for app in booted {
+                self.closing.app(app);
+            }
+            self.run_in_machine_mode(runs, machine);
             return;
         }
         if self.documents.unsettled() {
             if self.unplaced.try_reserve(1).is_ok() {
                 self.unplaced.push((launch, shared));
             } else {
+                self.closing.launch(launch);
                 app::report(
                     APP_NAME,
                     "a program to run was let go: there was no room to keep it",
@@ -409,11 +416,10 @@ impl App {
         );
         match (placed, self.shared) {
             (Placement::Shared, Some(session)) => self.deliver(session, launch),
-            _ => {
-                if let Some(id) = self.open_session(Kind::Isolated) {
-                    self.start(id, false, Some(launch));
-                }
-            }
+            _ => match self.open_session(Kind::Isolated) {
+                Some(id) => self.start(id, false, Some(launch)),
+                None => self.closing.launch(launch),
+            },
         }
     }
 
@@ -423,89 +429,40 @@ impl App {
         match self.hostfs.get(&session) {
             Some(hostfs) => hand_over(hostfs, launch),
             None => {
-                if self.undelivered.keep(session, launch).is_err() {
+                if let Err(launch) = self.undelivered.keep(session, launch) {
+                    self.closing.launch(launch);
                     app::report(APP_NAME, LET_GO_UNHANDED);
                 }
             }
         }
     }
 
-    /// An open target answered: a folder booted for the target to come
-    /// gathered, a target to run taken with what was gathered for it.
-    fn opened(&mut self, target: Target) {
-        let run = match target {
-            Target::Application {
-                name,
-                grant,
-                writable,
-                role,
-                key,
-                choices,
-            } => {
-                let app = GrantedApp {
-                    handle: grant,
-                    name,
-                    writable,
-                    role,
-                    key,
-                    choices,
-                };
-                if role != RiscOsRole::Run {
-                    if self.opening.try_reserve(1).is_ok() {
-                        self.opening.push(app);
-                    } else {
-                        files::release(app.handle);
-                        self.opening_lost = true;
-                    }
-                    return;
-                }
-                GrantedRun::Application(app)
-            }
-            Target::Document {
-                name,
-                grant,
-                writable,
-            } => GrantedRun::File {
-                handle: grant,
-                name,
-                writable,
-            },
-            Target::Placed { name, grant, .. } => GrantedRun::File {
-                handle: grant,
-                name,
-                writable: false,
-            },
-            Target::Path(_) | Target::Image(_) | Target::Pane(_) => return,
-        };
-        let granted = Granted {
-            booted: core::mem::take(&mut self.opening),
-            runs: run,
-        };
-        if core::mem::take(&mut self.opening_lost) {
-            granted.release();
+    /// An answer of the open's queue taken: a folder booted for the target to
+    /// come gathered, a target to run taken with what was gathered for it,
+    /// and what was handed over for nothing let go and said.
+    fn opened(&mut self, answer: Result<Option<Target>, Errno>) {
+        if let Err(err) = &answer {
             app::report(
                 APP_NAME,
-                "a program to run was let go: part of what it was handed was lost",
+                alloc::format!("a program to run was lost ({err})"),
             );
-            return;
         }
-        self.take(granted, false);
-    }
-
-    /// The open's queue drained: folders gathered for a target that never
-    /// came let go.
-    fn opened_all(&mut self) {
-        self.opening_lost = false;
-        if self.opening.is_empty() {
-            return;
+        let closing = &mut self.closing;
+        let opened = self
+            .opening
+            .answered(answer, |handle| closing.handle(handle));
+        match opened {
+            Opened::Nothing => {}
+            Opened::Launch(granted) => self.take(granted, false),
+            Opened::Lost => app::report(
+                APP_NAME,
+                "a program to run was let go: part of what it was handed was lost",
+            ),
+            Opened::NeverCame => app::report(
+                APP_NAME,
+                "applications to boot were let go: what they were handed for never came",
+            ),
         }
-        for app in core::mem::take(&mut self.opening) {
-            files::release(app.handle);
-        }
-        app::report(
-            APP_NAME,
-            "applications to boot were let go: what they were handed for never came",
-        );
     }
 
     /// The shared session's window opened, its documents folder asked for.
@@ -647,13 +604,21 @@ impl App {
                     session.answer(serial, reply.as_deref());
                 }
             }
-            hostfs::Done::Delivered(delivered) => match (self.session_mut(id), delivered) {
-                (Some(session), Ok(delivered)) => session.launch_delivered(delivered),
-                (Some(session), Err(why)) => {
-                    session.note(alloc::format!("A program could not be run: {why}."));
+            hostfs::Done::Delivered(delivered) => {
+                let Some(session) = self.sessions.iter_mut().find(|session| session.id() == id)
+                else {
+                    if let Some(kept) = delivered.ok().and_then(|delivered| delivered.kept) {
+                        self.closing.run(kept);
+                    }
+                    return;
+                };
+                match delivered {
+                    Ok(delivered) => session.launch_delivered(delivered),
+                    Err(why) => {
+                        session.note(alloc::format!("A program could not be run: {why}."));
+                    }
                 }
-                (None, _) => {}
-            },
+            }
             hostfs::Done::Ended => {
                 self.hostfs.remove(&id);
             }
@@ -681,6 +646,7 @@ impl App {
                     alloc::format!("a program to run could not be taken: {why}"),
                 ),
             },
+            files::Done::Closed => {}
         }
     }
 
@@ -803,8 +769,9 @@ impl App {
     /// Session `id` did not start, for `why`: said in its window, with each
     /// file kept for it.
     fn unstarted(&mut self, id: SessionId, why: &str) {
+        let closing = &mut self.closing;
         let Some(session) = self.sessions.iter_mut().find(|session| session.id() == id) else {
-            self.undelivered.forget(id);
+            self.undelivered.take(id, |launch| closing.launch(launch));
             return;
         };
         session.refused(why);
@@ -813,6 +780,7 @@ impl App {
                 "{} could not be run: its session did not start.",
                 launch.runs.name()
             ));
+            closing.launch(launch);
         });
     }
 
@@ -1049,7 +1017,11 @@ impl App {
             self.close_sheet();
         }
         let id = session.id();
-        close_off_loop(&self.audio, &mut session.close(&mut self.client));
+        let (mut closings, released) = session.close(&mut self.client);
+        close_off_loop(&self.audio, &mut closings);
+        for running in released {
+            self.closing.run(running);
+        }
         self.files_let_go(id);
     }
 
@@ -1069,7 +1041,8 @@ impl App {
     /// Session `id`'s files let go, and it the shared session no longer.
     fn files_let_go(&mut self, id: SessionId) {
         self.end_hostfs(id);
-        self.undelivered.forget(id);
+        let closing = &mut self.closing;
+        self.undelivered.take(id, |launch| closing.launch(launch));
         if self.shared == Some(id) {
             self.shared = None;
         }
@@ -1097,13 +1070,13 @@ impl App {
             }
             WindowEvent::DocumentsFolder { handle, .. } => {
                 if !self.documents.grant() {
-                    drop(tairix_rt::Dir::from_delegation(handle));
+                    self.closing.handle(handle);
                 } else if self
                     .files
                     .submit_as(files::Job::Documents { handle }, Admit::BoundElseOwn)
                     .is_err()
                 {
-                    drop(tairix_rt::Dir::from_delegation(handle));
+                    self.closing.handle(handle);
                     self.documents_refused("there was no room to take it");
                 }
             }
@@ -1124,20 +1097,22 @@ impl App {
                     picking.picked = Some((handle, writable));
                     if self.client.ask_picked_name(window_id).is_err() {
                         self.picking.remove(&window_id);
-                        files::release(handle);
+                        self.closing.handle(handle);
                     }
                 }
-                None => files::release(handle),
+                None => self.closing.handle(handle),
             },
             WindowEvent::PickCancelled { window_id } => {
                 self.picking.remove(&window_id);
             }
             WindowEvent::AlertClosed { alert_id, outcome } => {
-                let Some(running) = self.offers.remove(&alert_id) else {
+                let Some((running, chosen)) = self.offers.answered(alert_id, outcome) else {
                     return false;
                 };
-                if outcome == (AlertOutcome::Chosen { index: 0 }) {
+                if chosen {
                     self.machine_mode_accepted(running);
+                } else {
+                    self.closing.run(running);
                 }
             }
             WindowEvent::FileOffered {
@@ -1203,49 +1178,51 @@ impl App {
                 request,
             } => self.relay(id, side, serial, request),
             Need::Command(command) => self.command(id, command),
-            Need::MachineMode { kept, task } => self.offer_machine_mode(id, kept, &task),
+            Need::MachineMode { kept } => self.offer_machine_mode(id, kept),
         }
     }
 
-    /// `running`, the program of session `id`'s task `task`, which stopped
-    /// reaching for an Archimedes's chips, offered a run in machine mode by
-    /// an alert on the session's window.
-    fn offer_machine_mode(&mut self, id: SessionId, running: Running, task: &str) {
+    /// `running`, what a task of session `id` ran, which stopped reaching for
+    /// an Archimedes's chips, offered a run in machine mode by an alert on
+    /// the session's window; let go where it cannot be asked.
+    fn offer_machine_mode(&mut self, id: SessionId, running: Running) {
         let owner = self.session_mut(id).map(|session| session.window_id());
-        let Some(question) = machine_mode_question(task) else {
+        let named = machine_mode_question(Filetype::strip_suffix(running.name()));
+        let Some(question) = named.filter(|_| self.offers.room()) else {
+            self.closing.run(running);
             return;
         };
-        if self.offers.try_reserve(1).is_err() {
-            return;
-        }
         match self.client.open_alert(self.endpoint, owner, &question) {
             Ok(alert) => {
-                let _ = self.offers.try_insert(alert, running);
+                if let Err(running) = self.offers.asked(alert, id, running) {
+                    self.closing.run(running);
+                }
             }
-            Err(err) => app::report(
-                APP_NAME,
-                alloc::format!("machine mode could not be offered ({err})"),
-            ),
+            Err(err) => {
+                self.closing.run(running);
+                app::report(
+                    APP_NAME,
+                    alloc::format!("machine mode could not be offered ({err})"),
+                );
+            }
         }
     }
 
-    /// Machine mode accepted for `running`: an application the desktop's
-    /// registry keeps is remembered to run there, so its next launch does,
-    /// and it is run there now.
+    /// Machine mode accepted for `running`: the application whose code it
+    /// runs, where the desktop's registry keeps it, remembered to run there,
+    /// so its next launch does, and it run there now.
     fn machine_mode_accepted(&mut self, running: Running) {
         let machine = RiscOsMachine::Archimedes;
-        if let Running::Application(app) = &running {
-            if let Some(key) = app.key {
-                let choices = RiscOsChoices {
-                    machine: Some(machine),
-                    ..app.choices
-                };
-                if let Err(err) = self.client.remember_riscos_choices(key, choices) {
-                    app::report(
-                        APP_NAME,
-                        alloc::format!("machine mode could not be remembered ({err})"),
-                    );
-                }
+        if let Some(key) = running.program().and_then(|app| app.key) {
+            let change = RiscOsChoicesChange {
+                profile: None,
+                machine: RiscOsMachineChange::On(machine),
+            };
+            if let Err(err) = self.client.remember_riscos_choices(key, change) {
+                app::report(
+                    APP_NAME,
+                    alloc::format!("machine mode could not be remembered ({err})"),
+                );
             }
         }
         self.run_in_machine_mode(running, machine);
@@ -1262,8 +1239,9 @@ impl App {
         let modelled = match machine {
             RiscOsMachine::Archimedes => Machine::Archimedes,
         };
-        if let Some(id) = self.open_session(Kind::Machine(modelled)) {
-            self.start(id, false, Some(Launch::alone(running)));
+        match self.open_session(Kind::Machine(modelled)) {
+            Some(id) => self.start(id, false, Some(Launch::alone(running))),
+            None => self.closing.run(running),
         }
     }
 
@@ -1318,15 +1296,7 @@ impl App {
                     );
                 }
             }
-            Answer::OpenTarget(Ok(Some(target))) => self.opened(target),
-            Answer::OpenTarget(Ok(None)) => self.opened_all(),
-            Answer::OpenTarget(Err(err)) => {
-                self.opening_lost = true;
-                app::report(
-                    APP_NAME,
-                    alloc::format!("a program to run was lost ({err})"),
-                );
-            }
+            Answer::OpenTarget(answer) => self.opened(answer),
             Answer::RiscOsSeen {
                 entry: Err(err), ..
             } => app::report(
@@ -1376,10 +1346,48 @@ impl App {
                     }
                 }
             }
+            PostedRequest::OpenAlert(alert) => self.alert_refused(alert, refused.errno),
             request => app::report(
                 APP_NAME,
                 alloc::format!("the desktop refused {request:?} ({})", refused.errno),
             ),
+        }
+    }
+
+    /// The desktop would not show alert `alert`, refusing it with `errno`:
+    /// what it offered let go at once, since no answer comes, and why said.
+    fn alert_refused(&mut self, alert: u64, errno: Errno) {
+        let Some((id, running)) = self.offers.refused(alert) else {
+            return app::report(
+                APP_NAME,
+                alloc::format!("the desktop refused an alert ({errno})"),
+            );
+        };
+        let said = alloc::format!(
+            "{} could not be offered a run in machine mode: the desktop would not ask ({errno}).",
+            Filetype::strip_suffix(running.name())
+        );
+        self.closing.run(running);
+        app::report(APP_NAME, &said);
+        if let Some(session) = self.session_mut(id) {
+            session.note(said);
+        }
+    }
+
+    /// What the loop let go this turn closed on the file worker, so no last
+    /// close waits on the window loop; here where the worker has no room.
+    fn close_released(&mut self) {
+        for session in &mut self.sessions {
+            for running in session.take_released() {
+                self.closing.run(running);
+            }
+        }
+        if self.closing.is_empty() {
+            return;
+        }
+        let job = files::Job::Close(core::mem::take(&mut self.closing));
+        if let Err(files::Job::Close(closing)) = self.files.submit_as(job, Admit::BoundElseOwn) {
+            closing.close();
         }
     }
 
@@ -1542,13 +1550,13 @@ pub fn run() -> i32 {
         shared: None,
         documents: Documents::Asking,
         unplaced: Vec::new(),
-        opening: Vec::new(),
-        opening_lost: false,
+        opening: Gathering::default(),
         zone: None,
         font: DesktopFont::SHIPPED,
         sheet: None,
         picking: OrderedMap::new(),
-        offers: OrderedMap::new(),
+        offers: Offers::default(),
+        closing: Closing::default(),
         quit: false,
     };
     app.settings_landed();
@@ -1620,6 +1628,7 @@ fn serve(
         if app.quit {
             return 0;
         }
+        app.close_released();
         app.settle(now);
         due.set(app.due());
         waited = events.wait(&mut app.client);

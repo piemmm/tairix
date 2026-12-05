@@ -18,6 +18,7 @@ members = [
     "kernel/iommu/amdvi",
     "kernel/iommu/smmuv3",
     "kernel/iommu/riscv",
+    "kernel/iommu/v3d",
     "kernel/iommu/virtio",
 
     # Kernel — architecture HAL (the trait surface every port

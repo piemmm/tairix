@@ -1,9 +1,8 @@
 //! One session in the front end: its worker driven through the session's
 //! host, its window — the Task Manager's view of it — each context's screen
-//! window, and the launches waiting for its boot to end.
+//! window, and its launches, followed as `tairix_riscos_app::launches` says.
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -21,6 +20,7 @@ use tairix_reclaim::PressureBand;
 use tairix_riscos_app::bar::Command as ScreenCommand;
 use tairix_riscos_app::input::ButtonOrder;
 use tairix_riscos_app::kept::SessionId;
+use tairix_riscos_app::launches::{task_line, Asks, Launches, BOOT_LINE};
 use tairix_riscos_app::memory::Plan;
 use tairix_riscos_app::screen::{admits, footprint};
 use tairix_riscos_app::tasks::{shown, Command, Kind, Task, Tasks};
@@ -50,22 +50,39 @@ use tairix_riscos_app::pacing::Pacing;
 /// A session's host.
 pub type SessionHost = Host<RtSessionChannel, LogSink>;
 
-/// What the boot's task is called in the session's window.
-const BOOT_LINE: &str = "Boot sequence";
-
 /// Where a session's worker stands.
 enum Stage {
     /// Its worker is being started.
     Starting,
     /// It runs.
     Running(Box<SessionHost>),
-    /// It ended: why, where it did not end of itself.
-    Ended(Option<String>),
+    /// It ended.
+    Ended {
+        /// For a reason its window still tells.
+        told: bool,
+    },
 }
 
-/// A launch asked and not yet answered: its line.
-struct Asking {
-    line: Line,
+/// The session's side of following its launches: its host asked, its window
+/// told.
+struct Following<'a> {
+    host: &'a mut SessionHost,
+    tasks: &'a mut Tasks,
+}
+
+impl Asks for Following<'_> {
+    fn launch(&mut self, line: &Line) -> Option<u32> {
+        self.host
+            .launch(&line.text, line.profile, line.boots.is_some())
+    }
+
+    fn note(&mut self, note: String) {
+        self.tasks.note(note);
+    }
+
+    fn boot_ended(&mut self) {
+        self.tasks.boot_ended();
+    }
 }
 
 /// What a session needs of the front end as it is driven.
@@ -106,13 +123,10 @@ pub enum Need {
     /// A command from its window.
     Command(Command),
     /// A program handed over, which stopped reaching for chips only machine
-    /// mode models, offered to be run again there: what it runs, and what it
-    /// is called.
+    /// mode models, offered to be run again there.
     MachineMode {
-        /// What it runs, kept.
+        /// What it ran, kept.
         kept: Running,
-        /// Its task's name.
-        task: String,
     },
 }
 
@@ -279,26 +293,12 @@ pub struct Session {
     stage: Stage,
     members: SessionMembers,
     screens: OrderedMap<Context, ScreenWindow>,
-    /// Launches made before the boot, or a `!Boot` before them, ended, in
-    /// order.
-    waiting: VecDeque<Line>,
-    /// The boot's serial, then its context, until it ends.
-    boot: Option<(u32, Option<Context>)>,
-    /// The launch of a `!Boot` the waiting lines wait for: its serial, then
-    /// its context, until it ends.
-    gate: Option<(u32, Option<Context>)>,
-    asking: OrderedMap<u32, Asking>,
+    /// What it runs, followed from the asking to each task's end, each
+    /// launch's copy of what it runs kept to run it again in machine mode.
+    launches: Launches<Running>,
     /// The screen windows of contexts reset, by the serial of the launch
     /// whose context takes each over.
     parked: OrderedMap<u32, ScreenWindow>,
-    /// Each running context's line.
-    lines: OrderedMap<Context, Line>,
-    /// What was handed over to run, kept again by the line that runs each
-    /// until its task ends, so one that reached for the chips can be run
-    /// again in machine mode.
-    kept: Vec<(Vec<u8>, Running)>,
-    /// Contexts quit to be launched again in their windows.
-    resetting: OrderedMap<Context, ()>,
     /// It ended since the front end last asked.
     just_ended: bool,
     /// Its window's pointer is the desktop's busy one.
@@ -352,14 +352,8 @@ impl Session {
             stage: Stage::Starting,
             members,
             screens: OrderedMap::new(),
-            waiting: VecDeque::new(),
-            boot: None,
-            gate: None,
-            asking: OrderedMap::new(),
+            launches: Launches::new(kind.isolated()),
             parked: OrderedMap::new(),
-            lines: OrderedMap::new(),
-            kept: Vec::new(),
-            resetting: OrderedMap::new(),
             just_ended: false,
             busy: false,
             screens_most: 0,
@@ -480,7 +474,7 @@ impl Session {
 
     /// Whether it ended of itself, nothing left to say in its window.
     pub const fn finished(&self) -> bool {
-        matches!(self.stage, Stage::Ended(None))
+        matches!(self.stage, Stage::Ended { told: false })
     }
 
     /// Whether its worker runs.
@@ -517,10 +511,14 @@ impl Session {
         if self.kind.machine().is_none() {
             let Some(serial) = host.boot() else {
                 self.stage = Stage::Running(host);
-                self.end(Some(String::from("its boot could not be asked for")));
+                if let Some(kept) = delivered.and_then(|delivered| delivered.kept) {
+                    self.launches.let_go(kept);
+                }
+                self.note(String::from("its boot could not be asked for"));
+                self.end(true);
                 return;
             };
-            self.boot = Some((serial, None));
+            self.launches.booting(serial);
         }
         self.stage = Stage::Running(host);
         if let Some(delivered) = delivered {
@@ -531,90 +529,61 @@ impl Session {
     /// `delivered`'s lines launched in order, each after the boot and every
     /// `!Boot` before it has ended, what it runs kept until its task ends;
     /// refused, and said, once the session has ended.
-    pub fn launch_delivered(&mut self, mut delivered: Delivered) {
-        if matches!(self.stage, Stage::Ended(_)) {
-            if let Some(last) = delivered.lines.last() {
+    pub fn launch_delivered(&mut self, delivered: Delivered) {
+        let Delivered { lines, kept } = delivered;
+        if !self.running() {
+            if let Some(last) = lines.last() {
                 self.note(format!(
                     "{} could not run: its session has ended.",
                     task_line(&last.text)
                 ));
             }
+            if let Some(kept) = kept {
+                self.launches.let_go(kept);
+            }
             return;
         }
-        self.keep(&mut delivered);
-        if self.waiting.try_reserve(delivered.lines.len()).is_err() {
-            self.note(String::from(
-                "A program could not be launched: there was no memory to queue it.",
-            ));
-            return;
-        }
-        self.waiting.extend(delivered.lines);
-        self.launch_waiting();
+        let ends = self.following(|launches, following| launches.queue(lines, kept, following));
+        self.ends(ends.flatten());
     }
 
-    /// The copy `delivered` holds of what it runs kept by the line that runs
-    /// it, where there is room to.
-    fn keep(&mut self, delivered: &mut Delivered) {
-        let (Some(kept), Some(last)) = (delivered.kept.take(), delivered.lines.last()) else {
+    /// `step` taken over its launches, its host asked and its window told:
+    /// what it came to, none where the session does not run.
+    fn following<T>(
+        &mut self,
+        step: impl FnOnce(&mut Launches<Running>, &mut Following<'_>) -> T,
+    ) -> Option<T> {
+        let Stage::Running(host) = &mut self.stage else {
+            return None;
+        };
+        let mut following = Following {
+            host,
+            tasks: &mut self.tasks,
+        };
+        let came = step(&mut self.launches, &mut following);
+        self.owed = true;
+        Some(came)
+    }
+
+    /// The session ended where following its launches says it does, an
+    /// isolated one with nothing left to run: its window kept where it ended
+    /// for a reason it tells.
+    fn ends(&mut self, ends: Option<bool>) {
+        let Some(told) = ends else {
             return;
         };
-        if self.kept.try_reserve(1).is_err() {
-            return;
-        }
-        if let Some(line) = tairix_util::fallible::copied(&last.text) {
-            self.kept.push((line, kept));
-        }
-    }
-
-    /// What was kept for `line`, taken.
-    fn take_kept(&mut self, line: &[u8]) -> Option<Running> {
-        let at = self.kept.iter().position(|(kept, _)| kept == line)?;
-        Some(self.kept.swap_remove(at).1)
+        tairix_log::info(
+            &LogSink,
+            tairix_riscos_app::events::SESSION_ENDED,
+            "TAIRiX Bridge: an isolated session ended with nothing left to run",
+        );
+        self.end(told);
     }
 
     /// Its worker could not be started, for `why`.
     pub fn refused(&mut self, why: &str) {
         self.note(format!("The session could not start: {why}."));
-        self.stage = Stage::Ended(Some(String::from(why)));
-    }
-
-    /// The waiting lines launched in order while the session runs and
-    /// neither its boot nor a `!Boot` holds them, stopping after one that
-    /// is a `!Boot`, until its task ends.
-    fn launch_waiting(&mut self) {
-        while self.running() && self.boot.is_none() && self.gate.is_none() {
-            let Some(line) = self.waiting.pop_front() else {
-                return;
-            };
-            let waits = line.waits;
-            let serial = self.ask_launch(line);
-            if waits {
-                self.gate = serial.map(|serial| (serial, None));
-            }
-        }
-    }
-
-    /// `line` launched now: the serial its answer names.
-    fn ask_launch(&mut self, line: Line) -> Option<u32> {
-        let Stage::Running(host) = &mut self.stage else {
-            return None;
-        };
-        // Room to follow the launch is held first: once asked, it runs.
-        if self.asking.try_reserve(1).is_err() {
-            self.note(format!(
-                "{} could not be launched: there was no memory to follow it.",
-                shown(&line.text)
-            ));
-            return None;
-        }
-        let Some(serial) = host.launch(&line.text, line.profile) else {
-            self.note(format!("{} could not be launched now.", shown(&line.text)));
-            return None;
-        };
-        if self.asking.try_insert(serial, Asking { line }).is_err() {
-            self.note(String::from("A launch's command line was lost."));
-        }
-        Some(serial)
+        self.stage = Stage::Ended { told: true };
     }
 
     /// The machine's memory pressure is now `band`.
@@ -652,7 +621,7 @@ impl Session {
     pub fn sync(&mut self) {
         let (descriptors, read, write) = match &self.stage {
             Stage::Running(host) => (host.descriptors(), host.wants_read(), host.wants_write()),
-            Stage::Starting | Stage::Ended(_) => (None, false, false),
+            Stage::Starting | Stage::Ended { .. } => (None, false, false),
         };
         if self.members.sync(descriptors, read, write).is_err() {
             app::report(APP_NAME, "a session's pipes could not be watched");
@@ -782,7 +751,7 @@ impl Session {
                 context,
                 ending,
                 offer,
-            } => self.context_ended(around, context, ending, offer.then_some(needs)),
+            } => self.context_ended(around, context, ending.as_deref(), offer, needs),
             Telling::Nothing => {}
         }
     }
@@ -794,85 +763,34 @@ impl Session {
             window.close(around.client);
         }
         let why = error.unwrap_or_else(|| String::from("the session had no room"));
-        let line = if self.boot.is_some_and(|(boot, _)| boot == serial) {
-            self.boot_ended();
-            String::from(BOOT_LINE)
-        } else {
-            let line = self
-                .asking
-                .remove(&serial)
-                .map_or_else(String::new, |asking| task_line(&asking.line.text));
-            if self.gate.is_some_and(|(gate, _)| gate == serial) {
-                self.gate = None;
-                self.launch_waiting();
-            }
-            line
-        };
-        let said = format!("{line} could not run: {why}.");
-        if self.kind.isolated() && self.idle() {
-            self.end(Some(said));
-        } else {
-            self.note(said);
-        }
-    }
-
-    /// The boot is over: the launches waiting for it made.
-    fn boot_ended(&mut self) {
-        self.boot = None;
-        self.tasks.boot_ended();
-        self.owed = true;
-        self.launch_waiting();
-    }
-
-    /// Whether nothing runs, is asked or waits.
-    fn idle(&self) -> bool {
-        self.boot.is_none()
-            && self.lines.is_empty()
-            && self.asking.is_empty()
-            && self.waiting.is_empty()
+        let ends = self.following(|launches, following| launches.refused(serial, &why, following));
+        self.ends(ends.flatten());
     }
 
     fn launched(&mut self, client: &mut Client, serial: u32, context: Context) {
-        if self.gate == Some((serial, None)) {
-            self.gate = Some((serial, Some(context)));
+        if let Some(mut window) = self.parked.remove(&serial) {
+            window.relaunched(client);
+            self.keep_screen(client, context, window);
         }
-        let line = match self.boot {
-            Some((boot, None)) if boot == serial => {
-                self.boot = Some((boot, Some(context)));
-                Line::default()
-            }
-            _ => {
-                if let Some(mut window) = self.parked.remove(&serial) {
-                    window.relaunched(client);
-                    self.keep_screen(client, context, window);
-                }
-                self.asking
-                    .remove(&serial)
-                    .map(|asking| asking.line)
-                    .unwrap_or_default()
-            }
+        let line =
+            self.following(|launches, following| launches.launched(serial, context, following));
+        let Some(line) = line else {
+            return;
         };
-        let task = Task {
+        self.tasks.launched(Task {
             context,
-            line: task_line(&line.text),
+            line,
             slot: 0,
             screen: 0,
             paused: false,
             busy: false,
-        };
-        if self.lines.try_insert(context, line).is_err() {
-            self.note(String::from(
-                "A task's command line was lost: no memory to keep it.",
-            ));
-        }
-        self.tasks.launched(task);
-        self.owed = true;
+        });
     }
 
     fn shown(&mut self, around: &mut Around<'_>, context: Context, screen: Screen) {
         let title = self
-            .lines
-            .get(&context)
+            .launches
+            .line(context)
             .map_or_else(|| String::from(BOOT_LINE), |line| task_line(&line.text));
         let held = self
             .screens
@@ -925,30 +843,23 @@ impl Session {
         &mut self,
         around: &mut Around<'_>,
         context: Context,
-        ending: Option<String>,
-        offer: Option<&mut Vec<Need>>,
+        ending: Option<&str>,
+        offers: bool,
+        needs: &mut Vec<Need>,
     ) {
-        let line = self.lines.remove(&context).unwrap_or_default();
-        let kept = self.take_kept(&line.text);
-        if let (Some(needs), Some(kept)) = (offer, kept) {
-            if needs.try_reserve(1).is_ok() {
-                needs.push(Need::MachineMode {
-                    kept,
-                    task: task_line(&line.text),
-                });
-            }
-        }
         self.unshown.retain(|&other| other != context);
         self.tasks.ended(context);
         self.owed = true;
         let window = self.screens.remove(&context);
-        let reset = self.resetting.remove(&context).is_some() && !line.text.is_empty();
-        let relaunched = if reset {
-            self.ask_launch(line.clone())
-        } else {
-            None
+        let ended = self
+            .following(|launches, following| launches.ended(context, ending, offers, following));
+        let Some(ended) = ended else {
+            if let Some(window) = window {
+                window.close(around.client);
+            }
+            return;
         };
-        match (window, relaunched) {
+        match (window, ended.relaunched) {
             (Some(window), Some(serial)) => {
                 if self.parked.try_reserve(1).is_ok() {
                     if let Ok(Some(old)) = self.parked.try_insert(serial, window) {
@@ -961,23 +872,15 @@ impl Session {
             (Some(window), None) => window.close(around.client),
             (None, _) => {}
         }
-        if let (Some(ending), false) = (ending, reset) {
-            self.note(format!("{} ended: {ending}.", task_line(&line.text)));
+        if let Some(kept) = ended.offer {
+            if needs.try_reserve(1).is_ok() {
+                needs.push(Need::MachineMode { kept });
+            } else {
+                self.launches.let_go(kept);
+            }
         }
-        if self.boot.is_some_and(|(_, booted)| booted == Some(context)) {
-            self.boot_ended();
-        }
-        if self.gate.is_some_and(|(_, gated)| gated == Some(context)) {
-            self.gate = None;
-            self.launch_waiting();
-        }
-        if self.kind.isolated() && self.idle() {
-            tairix_log::info(
-                &LogSink,
-                tairix_riscos_app::events::SESSION_ENDED,
-                "TAIRiX Bridge: an isolated session ended with its last task",
-            );
-            self.end(None);
+        if ended.ends.is_some() {
+            self.ends(ended.ends);
             self.close_screens(around.client);
         }
     }
@@ -995,12 +898,13 @@ impl Session {
             tairix_log::info(&LogSink, tairix_riscos_app::events::WORKER_CONTAINED, &said);
         }
         tairix_log::info(&LogSink, tairix_riscos_app::events::SESSION_ENDED, &said);
-        self.end(Some(said));
+        self.note(said);
+        self.end(true);
     }
 
-    /// The session's worker let go, `why` said where it did not end of
-    /// itself.
-    fn end(&mut self, why: Option<String>) {
+    /// The session's worker let go, every copy its launches kept let go with
+    /// it, its window kept open where `told`, for the reason it says.
+    fn end(&mut self, told: bool) {
         // The wait-set keys its members by descriptor, so they go before the
         // host's pipes close.
         if self.members.sync(None, false, false).is_err() {
@@ -1009,16 +913,9 @@ impl Session {
         self.let_speaker_go();
         self.tasks.boot_ended();
         self.tasks.clear_busy();
-        if let Some(why) = &why {
-            self.tasks.note(why.clone());
-        }
         let was_running = self.running();
-        self.stage = Stage::Ended(why);
-        self.boot = None;
-        self.gate = None;
-        self.lines.clear();
-        self.asking.clear();
-        self.waiting.clear();
+        self.stage = Stage::Ended { told };
+        self.launches.end();
         self.owed = true;
         self.just_ended |= was_running;
     }
@@ -1053,13 +950,21 @@ impl Session {
     }
 
     /// The session ended by the user: its worker let go, its windows closed;
-    /// the streams it let go, for the audio worker to close.
+    /// the streams it let go, for the audio worker to close, and the copies
+    /// its launches kept, for the file worker.
     #[must_use]
-    pub fn close(mut self, client: &mut Client) -> Closings {
-        self.end(None);
+    pub fn close(mut self, client: &mut Client) -> (Closings, Vec<Running>) {
+        self.end(false);
         self.close_screens(client);
         let _ = self.pane.close(client);
-        self.closing
+        let released = self.launches.take_released();
+        (self.closing, released)
+    }
+
+    /// The copies its launches kept that it let go since asked, for the file
+    /// worker to close.
+    pub fn take_released(&mut self) -> Vec<Running> {
+        self.launches.take_released()
     }
 
     /// When a screen next has timed work.
@@ -1092,7 +997,7 @@ impl Session {
             let looks = around.looks();
             let host = match &mut self.stage {
                 Stage::Running(host) => Some(&mut **host),
-                Stage::Starting | Stage::Ended(_) => None,
+                Stage::Starting | Stage::Ended { .. } => None,
             };
             if debugging::event(win, around.client, event, looks, host) {
                 self.close_debugger(around.client);
@@ -1105,7 +1010,7 @@ impl Session {
         let Self { screens, stage, .. } = self;
         let mut host = match stage {
             Stage::Running(host) => Some(host),
-            Stage::Starting | Stage::Ended(_) => None,
+            Stage::Starting | Stage::Ended { .. } => None,
         };
         let asked = screens.get_mut(&context).and_then(|window| {
             window.event(
@@ -1150,7 +1055,7 @@ impl Session {
             }
             ScreenCommand::Debugger => self.open_debugger(around),
             ScreenCommand::Reset => {
-                if self.resetting.try_insert(context, ()).is_ok() {
+                if self.launches.reset(context) {
                     self.quit(context);
                 } else {
                     self.note(String::from(
@@ -1225,7 +1130,7 @@ impl Session {
         };
         let host = match &mut self.stage {
             Stage::Running(host) => Some(&mut **host),
-            Stage::Starting | Stage::Ended(_) => None,
+            Stage::Starting | Stage::Ended { .. } => None,
         };
         debugging::close(win, client, host);
         for screen in self.screens.values_mut() {
@@ -1346,7 +1251,7 @@ impl Session {
     /// closed.
     pub fn paint(&mut self, around: &mut Around<'_>) {
         let (scale, theme) = around.looks();
-        if matches!(self.stage, Stage::Ended(_)) {
+        if matches!(self.stage, Stage::Ended { .. }) {
             self.close_screens(around.client);
         }
         self.settle_pointer(around.client);
@@ -1407,18 +1312,9 @@ impl Session {
         if let Some(ask) = win.relook(client, looks) {
             let host = match &mut self.stage {
                 Stage::Running(host) => Some(&mut **host),
-                Stage::Starting | Stage::Ended(_) => None,
+                Stage::Starting | Stage::Ended { .. } => None,
             };
             debugging::relay(win, ask, host);
         }
-    }
-}
-
-/// A task's command line as its window shows it.
-fn task_line(line: &[u8]) -> String {
-    if line.is_empty() {
-        String::from(BOOT_LINE)
-    } else {
-        shown(line)
     }
 }

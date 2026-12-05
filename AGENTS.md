@@ -563,6 +563,7 @@ tairix/
 │   │   ├── amdvi/       #   AMD-Vi.
 │   │   ├── smmuv3/      #   Arm SMMUv3.
 │   │   ├── riscv/       #   The RISC-V IOMMU.
+│   │   ├── v3d/         #   The V3D GPU's own MMU.
 │   │   └── virtio/      #   virtio-iommu.
 │   ├── arch/            # Pluggable architecture backends:
 │   │   ├── api/         #   The closed Arch HAL trait surface.
@@ -585,7 +586,7 @@ tairix/
 │   │   ├── gpu_virtio/
 │   │   ├── bcm2711_hvs/  # Raspberry Pi 4 display engine: the HVS and its HDMI pixel valves.
 │   │   ├── bcm2711_hdmi/ # Raspberry Pi 4 HDMI transmitters, each an encoder-v1 encoder.
-│   │   └── v3d/          # Raspberry Pi 4 GPU, the V3D 4.2: its QPU instruction set.
+│   │   └── v3d/          # Raspberry Pi 4 GPU, the V3D 4.2: its QPU instruction set and compiler.
 │   ├── dma/             # DMA engines: bcm2835 (the Broadcom legacy and DMA4 engines).
 │   ├── filesystem/
 │   │   ├── adfs/        # Acorn ADFS / RISC OS FileCore, read/write.
@@ -2539,11 +2540,14 @@ as non-negotiable as §2.
   (`plans/WATCHDOG.md`), the **optional** message-interrupt multiplexer
   (`MsiMultiplexer`: a root complex's bank of message vectors behind one
   wired parent line, which the kernel demultiplexes onto a line per vector,
-  `plans/WIRING.md` W18), and the **optional** machine-takeover mechanism
+  `plans/WIRING.md` W18), the **optional** machine-takeover mechanism
   (`MachineTakeover`: quiesce the secondary CPUs, mask interrupts, stop the
   watchdog, and flatten paging) the pre-boot Supervisor's one-way destructive
-  whole-RAM test drives (`plans/NEW-SUPERVISOR.md` §9) — both optional
-  because a port without the hardware, or one that has not wired it, fails
+  whole-RAM test drives (`plans/NEW-SUPERVISOR.md` §9), and the **optional**
+  device-reset controller (`DeviceReset`: a reset a node's `resets` names,
+  with the bridges carrying its device's traffic, held by the kernel where
+  cycling it would leave a translation unit off, `plans/GPU.md` GP9.4) — all
+  three optional because a port without the hardware, or one that has not wired it, fails
   closed to "not supported" rather than blocking the boot floor, unlike the
   mandatory slices above.
   Each slice carries a

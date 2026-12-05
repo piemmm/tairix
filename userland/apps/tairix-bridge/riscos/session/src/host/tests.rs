@@ -166,7 +166,7 @@ fn drained(host: &mut Host<Scripted, NullSink>) -> Result<Vec<&'static str>, Why
 /// A host with context 1 launched and its screen told.
 fn launched() -> (Host<Scripted, NullSink>, Rc<RefCell<Script>>, HeapShare) {
     let (mut host, script, ring) = started();
-    let serial = host.launch(b"BASIC", None).expect("asked");
+    let serial = host.launch(b"BASIC", None, false).expect("asked");
     tell(&script, &Event::Launched { serial, context: 1 });
     tell(
         &script,

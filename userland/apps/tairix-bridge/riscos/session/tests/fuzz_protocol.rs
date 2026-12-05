@@ -171,6 +171,7 @@ fn command(rng: &mut Prng) -> Vec<u8> {
             serial: rng.next_u32(),
             line: &line,
             profile: *rng.pick(&[None, Some(Bits::Bit26), Some(Bits::Bit32)]),
+            boots: rng.below(2) == 0,
         },
         _ => Command::Quit {
             context: rng.next_u32(),

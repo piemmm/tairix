@@ -1019,6 +1019,7 @@ fn translator_below(
     output_limit: u64,
 ) -> DmaTranslator {
     DmaTranslator {
+        context: 0,
         node: 5,
         generation: 2,
         domains,
@@ -1539,8 +1540,14 @@ fn surrender_holds_only_the_block_it_could_not_scrub() {
         inner: &sim,
         at: stuck.frame.start(),
     };
-    let custodian =
-        DmaCustodian::translated(5, 2, domains, u64::MAX, tairix_abi::DmaCoherence::Snooped);
+    let custodian = DmaCustodian::translated(
+        5,
+        2,
+        0,
+        domains,
+        u64::MAX,
+        tairix_abi::DmaCoherence::Snooped,
+    );
 
     window.surrender_into(&mut space, &frames, &phys, &custodian);
 
@@ -1594,7 +1601,14 @@ fn a_surrender_after_a_confirmed_unmap_never_unmaps_again() {
         &mut space,
         &frames,
         &phys,
-        &DmaCustodian::translated(5, 2, domains, u64::MAX, tairix_abi::DmaCoherence::Snooped),
+        &DmaCustodian::translated(
+            5,
+            2,
+            0,
+            domains,
+            u64::MAX,
+            tairix_abi::DmaCoherence::Snooped,
+        ),
     );
     domains.with(|record| {
         assert_eq!(record.unmapped, [buf.device_addr()], "unmapped once");
@@ -1602,6 +1616,57 @@ fn a_surrender_after_a_confirmed_unmap_never_unmaps_again() {
     });
     assert_eq!(window.live(), 0);
     assert_eq!(frames.free_frames(), before);
+}
+
+/// A carve for one of an owner's contexts is mapped into that context's
+/// domain and taken out of it, never the owner's first.
+#[test]
+fn a_carve_for_a_context_maps_and_unmaps_in_that_context() {
+    let frames = fresh_frames(16);
+    let sim = fresh_sim(16);
+    let phys = RecordingPhysMap::new(&sim);
+    let domains = crate::test_fixture::translation!();
+    let mut space = AddressSpace::new(HostPageTable::new());
+    let mut window = DmaWindowMap::new(VirtAddr::new(0x1000_0000), 16).expect("window");
+    let custodian = DmaCustodian::translated(
+        5,
+        2,
+        3,
+        domains,
+        u64::MAX,
+        tairix_abi::DmaCoherence::Snooped,
+    );
+    let buf = window
+        .alloc_into(
+            &mut space,
+            &frames,
+            &phys,
+            PAGE_SIZE,
+            CarveDevice {
+                addr_limit: 0,
+                translator: custodian.translator(),
+                coherence: tairix_abi::DmaCoherence::Snooped,
+            },
+        )
+        .expect("carve");
+    window
+        .free_from(&mut space, &frames, &phys, buf)
+        .expect("free");
+    domains.with(|record| {
+        assert_eq!(
+            record.contexts,
+            [3, 3, 3],
+            "mapped, its free offered for deferral, and unmapped, each there"
+        );
+    });
+    assert!(!custodian.same_as(&DmaCustodian::translated(
+        5,
+        2,
+        0,
+        domains,
+        u64::MAX,
+        tairix_abi::DmaCoherence::Snooped
+    )));
 }
 
 /// Only a carve of one block names one physical span; a scattered one has

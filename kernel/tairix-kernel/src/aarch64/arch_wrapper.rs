@@ -176,6 +176,20 @@ impl SchedulerArch for Aarch64BinArch {
 /// directly, so no per-instance state is needed.
 static AARCH64_PLATFORM_ENTROPY: Aarch64PlatformEntropy = Aarch64PlatformEntropy::new();
 
+/// Table write-back for a translation unit whose walker does not snoop the
+/// caches, each line cleaned to the point of coherency.
+struct CleanCoherence;
+
+impl tairix_kernel_iommu_api::TableCoherence for CleanCoherence {
+    fn write_back(&self, phys: u64, len: usize) {
+        // A table the kernel built lies in the direct map's RAM, so the
+        // refusal cannot arise for one.
+        let _ = tairix_arch_aarch64::paging::write_back(phys, len);
+    }
+}
+
+static TABLE_COHERENCE: CleanCoherence = CleanCoherence;
+
 impl KernelArch for Aarch64BinArch {
     type Cs = ContextSwitchHal;
 
@@ -193,6 +207,23 @@ impl KernelArch for Aarch64BinArch {
 
     fn unit_function(&self) -> Option<&'static dyn tairix_kernel_iommu_api::UnitFunction> {
         crate::pci_host::unit_function()
+    }
+
+    fn table_coherence(
+        &self,
+    ) -> Option<&'static (dyn tairix_kernel_iommu_api::TableCoherence + 'static)> {
+        Some(&TABLE_COHERENCE)
+    }
+
+    fn device_reset(&self) -> Option<&'static dyn tairix_arch_api::DeviceReset> {
+        #[cfg(all(freestanding, kernel_isa = "aarch64"))]
+        {
+            tairix_arch_aarch64::devreset::configured()
+        }
+        #[cfg(not(all(freestanding, kernel_isa = "aarch64")))]
+        {
+            None
+        }
     }
 
     fn pci_windows(&self, sink: &mut dyn FnMut(core::ops::Range<u64>)) {

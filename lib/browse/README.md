@@ -261,15 +261,20 @@ can never diverge in navigation semantics, listing policy, or look.
 - **Activation** (`activate`, `Browser::activate_selected` /
   `activate_index`): the one dispatch-by-kind decision behind a double-click
   or `Enter` (`plans/NEW-FILEMANAGER.md` FM6), so the file manager and the
-  picker act identically. Exhaustive over the three kinds: a directory is
-  *descended into* by the engine itself (its own fail-closed navigation); a
-  bundle is named as `Activation::LaunchBundle` for the caller to launch
-  through the ordinary signed app-load gate; a file is named as
-  `Activation::OpenFile` for the caller to open in the associated viewer. A
-  bundle is both a program and a directory, so the caller passes a
-  `BundleIntent`: `Launch` runs it, `Browse` descends into it and returns
-  `Descended` like any other directory — the caller names what the *gesture*
-  meant, never the kind. The
+  picker act identically. Exhaustive over the entry kinds, a link activated
+  as what it names: a directory is *descended into* by the engine itself (its
+  own fail-closed navigation); a RISC OS application — a `!Name` directory
+  anywhere but the catalog of attached volumes, whose entries are volumes — is
+  named as `Activation::LaunchRiscOsApplication` for the caller to run where
+  it holds `!Run`, found as HostFS finds a name (`document::holds_run_file`),
+  and to show as a folder otherwise; a bundle is named as
+  `Activation::LaunchBundle` for the caller to launch through the ordinary
+  signed app-load gate; a file is named as `Activation::OpenFile` for the
+  caller to open in the associated viewer, or as `Activation::MountImage`
+  where it holds a volume. A bundle, like a RISC OS application, is both a
+  program and a directory, so the caller passes a `BundleIntent`: `Launch`
+  runs it, `Browse` descends into it and returns `Descended` like any other
+  directory — the caller names what the *gesture* meant, never the kind. The
   target's absolute path is spelled through the one shared `absolute_path`, so
   a launch or open can never name a different node than the browser shows, and
   a name that cannot be spelled fails closed. The engine holds no launch or
@@ -299,11 +304,13 @@ can never diverge in navigation semantics, listing policy, or look.
   verifies and capability-checks whichever bundle the user picks. The engine
   never spawns. The renderer draws the candidate list as the scrolled
   `OpenWithChooser` panel above, so the files app can offer the full list —
-  however long — where the default open picks the first. `note_handed` and
-  `Unclaimed` are the records a surface makes of an open, under
-  `DOCUMENT_HANDED` (the bundle and whether it may write) and
-  `DOCUMENT_UNCLAIMED` (the type) in the crate's `38000..38100` event range,
-  never the document's name.
+  however long — where the default open picks the first. `note_handed`,
+  `note_application_handed` and `Unclaimed` are the records a surface makes of
+  an open, under `DOCUMENT_HANDED` (the bundle and whether it may write),
+  `APPLICATION_HANDED` (a RISC OS application folder handed with all it holds:
+  the bundle and whether it may write) and `DOCUMENT_UNCLAIMED` (the type) in
+  the crate's `38000..38100` event range, never the document's or the
+  folder's name.
 - **Multi-selection** (`select`, `Browser` selection methods,
   `plans/NEW-FILEMANAGER.md` FM7): the per-listing set of marked entries the
   management verbs act on. `Selection` models a plain click (`single`), a

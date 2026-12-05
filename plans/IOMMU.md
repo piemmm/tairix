@@ -82,7 +82,8 @@ These are settled. A change that contradicts one stops and asks (§15.7).
 2. **The home is `kernel/iommu/`: `api/` plus one sibling crate per hardware
    family.** `api/` holds the unit contract, domains, the IOVA space, the
    generic I/O page-table engine, the fault record and the conformance suite;
-   `vtd/`, `amdvi/`, `smmuv3/`, `riscv/` and `virtio/` each implement the
+   `vtd/`, `amdvi/`, `smmuv3/`, `riscv/`, `virtio/` and `v3d/` — the Pi 4
+   GPU's own MMU, `plans/GPU.md` GP9.4 — each implement the
    contract. It is not `kernel/arch/<target>/`: a unit is an MMIO device
    specified independently of any instruction set, so by the charter's own
    test its code differs by the unit's specification, not by the ISA, and a
@@ -112,7 +113,9 @@ These are settled. A change that contradicts one stops and asks (§15.7).
    address a driver programs is an IOVA in its node's domain. The ABI calls it
    a device address everywhere; no field that carries one is named `phys`.
    A driver cannot tell a translated node from an untranslated one and must
-   not care.
+   not care, but for one that creates contexts: a unit that makes its
+   master's domains current at the owner's request (`plans/GPU.md` GP9.4)
+   lets that owner make and switch them.
 
 6. **A carve is mapped once, when it is carved, and unmapped before its
    frames are freed.** A mapping's memory returns to the allocator only after
@@ -127,16 +130,17 @@ These are settled. A change that contradicts one stops and asks (§15.7).
    nodes, where nothing but a reset can prove a device quiet.
 
 8. **One owner per isolation group, attached lazily.** A group belongs to at
-   most one live domain, which translates the streams of its owner's own node
-   alone. A parent that publishes a child for the same device (a bus driver
+   most one live owner, whose domain — or whose contexts' domains, one
+   current at a time — translates the streams of its own node alone. A parent that publishes a child for the same device (a bus driver
    and the controller it exposes) never carves, so the child's driver claims
    the group at its first carve; a second live owner of the group is refused
    and its carve fails. The unit refuses a second domain any one stream as
    well, so a tree that misnames a group still cannot share a stream.
 
 9. **Faults are security events.** A translation fault is drained in thread
-   context from the unit's interrupt — never polled — recorded with a stable
-   event id, and charged to its stream's budget; a stream that exhausts it is
+   context from the unit's interrupt — never polled — or, for a unit whose
+   master's interrupt is its driver's (`plans/GPU.md` GP9.4), at each of the
+   owner's requests to it; it is recorded with a stable event id, and charged to its stream's budget; a stream that exhausts it is
    blocked and its node marked `Offline`. The driver sees DMA fail; the kernel
    never stops for a device's fault.
 
@@ -150,7 +154,8 @@ These are settled. A change that contradicts one stops and asks (§15.7).
     to any CPU. IOM11 and IOM18 close it per architecture.
 
 12. **A platform without a unit says so.** On such a platform (the Pi 4's
-    BCM2711; a QEMU machine without one) a device reaches all of RAM; carves
+    BCM2711, whose one unit is its GPU's own and confines nothing else; a
+    QEMU machine without one) a device reaches all of RAM; carves
     stay capability-bounded, control blocks stay controller-only, and the
     quarantine stays. The README's security matrix and the platform page state
     the limitation; nothing claims it closed.

@@ -145,6 +145,17 @@ impl<const MAX: usize> BoundedText<0, MAX> {
     };
 }
 
+impl<const MAX: usize> BoundedText<1, MAX> {
+    /// What a fixed-width frame's record slots hold before a decode fills
+    /// them, where no field may be empty: never handed out, as a decode
+    /// answers only the slots it filled.
+    pub(crate) const SLOT: Self = {
+        let mut bytes = [0; MAX];
+        bytes[0] = b'?';
+        Self { bytes, len: 1 }
+    };
+}
+
 impl<const MIN: usize, const MAX: usize> core::fmt::Debug for BoundedText<MIN, MAX> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_tuple("BoundedText").field(&self.as_str()).finish()

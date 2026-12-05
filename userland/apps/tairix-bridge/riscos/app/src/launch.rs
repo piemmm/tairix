@@ -1,24 +1,31 @@
 //! What a launch runs in its session (`plans/RISCOS-EMULATOR.md` §14 RO32,
-//! decision 16): each application handed over to be booted has its `!Boot`
-//! run as it is handed to the session, the application launched has its own
-//! run once per session before its `!Run`, and a document is run with what
-//! its claimant's `!Boot` set. Each `!Boot` is waited for, so what it sets is
-//! set before the next line reads it, and runs on what its programs declare;
-//! what the launch runs, on the profile the user chose. A machine runs its
-//! one program on its own profile and nothing else.
+//! decision 16): the `!Boot` of each application it boots, then what it
+//! runs — an application after its own `!Boot`, by its `!Run`, or a document
+//! after its claimant's `!Boot`, by what that set. Each `!Boot` is waited
+//! for, so what it sets is set before the next line reads it, runs once per
+//! session ([`crate::launches`]), and runs on what its programs declare;
+//! what the launch runs, on the profile the user chose. A machine boots
+//! nothing: it runs its one program on its own profile, a document by its
+//! claimant's `!Run`. An isolated session is handed the documents folder's
+//! boot resources besides, in the order HostFS lists them.
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 
 use tairix_abi::fs::{RISCOS_BOOT_FILE, RISCOS_RUN_FILE};
+use tairix_abi::window_ipc::RiscOsProfile;
+use tairix_fsmeta::preset::acorn;
+use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::Bits;
+use tairix_riscos_session::protocol::Platform;
 
 /// An application folder as its session holds it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Rooted {
     /// Its disc's name.
     pub disc: Vec<u8>,
-    /// The session was handed it with this launch, not before.
-    pub added: bool,
     /// It holds a `!Boot`.
     pub boots: bool,
 }
@@ -29,7 +36,12 @@ pub enum Runs<'a> {
     /// An application, by its `!Run`.
     Application(&'a Rooted),
     /// A file, by its whole name, as `*Run` runs it.
-    File(&'a [u8]),
+    File {
+        /// Its whole name.
+        name: &'a [u8],
+        /// The application claiming it, where one does.
+        claimant: Option<&'a Rooted>,
+    },
 }
 
 /// One line a launch runs.
@@ -37,16 +49,18 @@ pub enum Runs<'a> {
 pub struct Line {
     /// The command line.
     pub text: Vec<u8>,
-    /// The lines after it wait for its task to end.
-    pub waits: bool,
+    /// The disc whose `!Boot` it runs, which the lines after it wait for;
+    /// none for what the launch runs.
+    pub boots: Option<Vec<u8>>,
     /// The profile its programs run on whatever they declare, none for each
     /// its own.
     pub profile: Option<Bits>,
 }
 
-/// The lines a launch runs: `booted`'s `!Boot`s, then what `runs` on
-/// `profile`, only that last line in a `machine`. `None` where there was no
-/// memory for them.
+/// The lines a launch runs: the `!Boot` of each of `booted`, then what
+/// `runs` on `profile`, after its own `!Boot` or its claimant's. A `machine`
+/// runs only that last line, a document by its claimant's `!Run`. `None`
+/// where there was no memory for them.
 #[must_use]
 pub fn lines(
     booted: &[Rooted],
@@ -59,10 +73,10 @@ pub fn lines(
         return None;
     }
     let boot = |lines: &mut Vec<Line>, rooted: &Rooted| {
-        if !machine && rooted.added && rooted.boots {
+        if !machine && rooted.boots {
             lines.push(Line {
-                text: run_in(&rooted.disc, RISCOS_BOOT_FILE)?,
-                waits: true,
+                text: run_in(&rooted.disc, RISCOS_BOOT_FILE, b"")?,
+                boots: Some(tairix_util::fallible::copied(&rooted.disc)?),
                 profile: None,
             });
         }
@@ -74,13 +88,22 @@ pub fn lines(
     let last = match runs {
         Runs::Application(rooted) => {
             boot(&mut lines, rooted)?;
-            run_in(&rooted.disc, RISCOS_RUN_FILE)?
+            run_in(&rooted.disc, RISCOS_RUN_FILE, b"")?
         }
-        Runs::File(name) => tairix_util::fallible::joined(&[RUN, name])?,
+        Runs::File {
+            name,
+            claimant: Some(claimant),
+        } if machine => run_in(&claimant.disc, RISCOS_RUN_FILE, name)?,
+        Runs::File { name, claimant } => {
+            if let Some(claimant) = claimant {
+                boot(&mut lines, claimant)?;
+            }
+            tairix_util::fallible::joined(&[RUN, name])?
+        }
     };
     lines.push(Line {
         text: last,
-        waits: false,
+        boots: None,
         profile: profile.filter(|_| !machine),
     });
     Some(lines)
@@ -89,8 +112,9 @@ pub fn lines(
 /// What a file is run with.
 pub const RUN: &[u8] = b"Run ";
 
-/// `Run HostFS::<disc>.$.<leaf>`.
-fn run_in(disc: &[u8], leaf: &str) -> Option<Vec<u8>> {
+/// `Run HostFS::<disc>.$.<leaf>`, then `parameters` where there are any.
+fn run_in(disc: &[u8], leaf: &str, parameters: &[u8]) -> Option<Vec<u8>> {
+    let gap: &[u8] = if parameters.is_empty() { b"" } else { b" " };
     tairix_util::fallible::joined(&[
         RUN,
         tairix_riscos_filing::hostfs::NAME.as_bytes(),
@@ -98,30 +122,99 @@ fn run_in(disc: &[u8], leaf: &str) -> Option<Vec<u8>> {
         disc,
         b".$.",
         leaf.as_bytes(),
+        gap,
+        parameters,
     ])
+}
+
+/// The profile the user's choice `profile` runs a program on: none for what
+/// each program declares.
+#[must_use]
+pub const fn profile_of(profile: RiscOsProfile) -> Option<Bits> {
+    match profile {
+        RiscOsProfile::Declared => None,
+        RiscOsProfile::Bits26 => Some(Bits::Bit26),
+        RiscOsProfile::Bits32 => Some(Bits::Bit32),
+    }
+}
+
+/// What a session is made as for its first launch, whose programs run on
+/// `profile`: machine mode's `machine`; RISC OS 5's own layout for an
+/// `isolated` session whose launch was chosen 32-bit, its layout fixed
+/// before any of its programs has declared anything; else the layout 26-bit
+/// code shares.
+#[must_use]
+pub const fn platform(machine: Option<Machine>, isolated: bool, profile: Option<Bits>) -> Platform {
+    match (machine, profile) {
+        (Some(machine), _) => Platform::Machine(machine),
+        (None, Some(Bits::Bit32)) if isolated => Platform::Bits32,
+        (None, _) => Platform::Shared,
+    }
+}
+
+/// The applications among `folders`, the directories of a `!Boot.Resources`
+/// by their TAIRiX names, in the order HostFS lists them, which is
+/// `FileCore`'s: the first `most`, and how many more were left out. A name
+/// RISC OS could not hold is none of them.
+#[must_use]
+pub fn boot_resources<T>(
+    mut folders: Vec<T>,
+    name: impl Fn(&T) -> &str,
+    most: usize,
+) -> (Vec<T>, usize) {
+    let leaf = |folder: &T| acorn::listed_as(name(folder));
+    let application =
+        |folder: &T| leaf(folder).is_some_and(|leaf| leaf.as_bytes().first() == Some(&b'!'));
+    folders.retain(application);
+    folders.sort_unstable_by(|a, b| match (leaf(a), leaf(b)) {
+        (Some(left), Some(right)) => {
+            acorn::name_order(left.as_bytes(), right.as_bytes()).then_with(|| name(a).cmp(name(b)))
+        }
+        _ => Ordering::Equal,
+    });
+    let left_out = folders.len().saturating_sub(most);
+    folders.truncate(most);
+    (folders, left_out)
+}
+
+/// What a session is told of the boot resources it was not handed: `count`
+/// left out, and the first that could not be handed, its name and why,
+/// where one could not; none where none was.
+#[must_use]
+pub fn left_out(count: usize, failed: Option<(&str, &str)>) -> Option<String> {
+    Some(match (count, failed) {
+        (0, _) => return None,
+        (1, Some((name, why))) => format!("{name} was left out: {why}"),
+        (count, Some((name, why))) => format!("{count} were left out, among them {name}: {why}"),
+        (count, None) => format!("{count} were left out"),
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
 
-    fn rooted(disc: &[u8], added: bool, boots: bool) -> Rooted {
+    fn rooted(disc: &[u8], boots: bool) -> Rooted {
         Rooted {
             disc: disc.to_vec(),
-            added,
             boots,
         }
     }
 
+    fn texts(lines: &[Line]) -> Vec<&[u8]> {
+        lines.iter().map(|line| line.text.as_slice()).collect()
+    }
+
     #[test]
     fn each_boot_is_waited_for_before_the_application_runs_on_its_chosen_profile() {
-        let fonts = rooted(b"!Fonts", true, true);
-        let edit = rooted(b"!Edit", true, true);
+        let fonts = rooted(b"!Fonts", true);
+        let edit = rooted(b"!Edit", true);
         let lines =
             lines(&[fonts], Runs::Application(&edit), false, Some(Bits::Bit32)).expect("room");
-        let texts: Vec<&[u8]> = lines.iter().map(|line| line.text.as_slice()).collect();
         assert_eq!(
-            texts,
+            texts(&lines),
             [
                 &b"Run HostFS::!Fonts.$.!Boot"[..],
                 b"Run HostFS::!Edit.$.!Boot",
@@ -131,39 +224,129 @@ mod tests {
         assert_eq!(
             lines
                 .iter()
-                .map(|line| (line.waits, line.profile))
+                .map(|line| (line.boots.as_deref(), line.profile))
                 .collect::<Vec<_>>(),
-            [(true, None), (true, None), (false, Some(Bits::Bit32))],
-            "a !Boot runs on what its programs declare"
+            [
+                (Some(&b"!Fonts"[..]), None),
+                (Some(&b"!Edit"[..]), None),
+                (None, Some(Bits::Bit32))
+            ],
+            "each !Boot names its disc, and runs on what its programs declare"
         );
     }
 
     #[test]
-    fn a_boot_runs_once_per_session_and_a_machine_runs_its_one_program() {
-        let held = rooted(b"!Fonts", false, true);
-        let silent = rooted(b"!Zarch", true, false);
-        let texts = lines(&[held], Runs::Application(&silent), false, None)
-            .expect("room")
-            .into_iter()
-            .map(|line| line.text)
-            .collect::<Vec<_>>();
-        assert_eq!(texts, [b"Run HostFS::!Zarch.$.!Run".to_vec()]);
-        let fonts = rooted(b"!Fonts", true, true);
+    fn a_folder_with_no_boot_runs_its_run_alone() {
+        let silent = rooted(b"!Zarch", false);
+        let lines = lines(&[], Runs::Application(&silent), false, None).expect("room");
+        assert_eq!(texts(&lines), [&b"Run HostFS::!Zarch.$.!Run"[..]]);
+    }
+
+    /// A document runs after its claimant's `!Boot`, by what that set; in a
+    /// machine, which boots nothing, by its claimant's `!Run`, so a document
+    /// run again there runs the program that stopped.
+    #[test]
+    fn a_document_runs_by_its_claimant_s_boot_and_in_a_machine_by_its_run() {
+        let fonts = rooted(b"!Fonts", true);
+        let edit = rooted(b"!Edit", true);
+        let letter = &b"HostFS::Transfer.$.1.Letter"[..];
+        let claimed = Runs::File {
+            name: letter,
+            claimant: Some(&edit),
+        };
         let booted = lines(
-            &[fonts],
-            Runs::File(b"HostFS::Transfer.$.1.Letter"),
-            true,
-            Some(Bits::Bit32),
+            core::slice::from_ref(&fonts),
+            claimed,
+            false,
+            Some(Bits::Bit26),
         )
         .expect("room");
         assert_eq!(
-            booted,
+            texts(&booted),
+            [
+                &b"Run HostFS::!Fonts.$.!Boot"[..],
+                b"Run HostFS::!Edit.$.!Boot",
+                b"Run HostFS::Transfer.$.1.Letter",
+            ]
+        );
+        assert_eq!(
+            booted[2].profile,
+            Some(Bits::Bit26),
+            "its claimant's profile"
+        );
+        assert_eq!(
+            lines(&[fonts], claimed, true, Some(Bits::Bit26)).expect("room"),
             [Line {
-                text: b"Run HostFS::Transfer.$.1.Letter".to_vec(),
-                waits: false,
+                text: b"Run HostFS::!Edit.$.!Run HostFS::Transfer.$.1.Letter".to_vec(),
+                boots: None,
                 profile: None,
             }],
             "a machine boots nothing, and runs on its own profile"
+        );
+        let unclaimed = Runs::File {
+            name: letter,
+            claimant: None,
+        };
+        assert_eq!(
+            texts(&lines(&[], unclaimed, true, None).expect("room")),
+            [&b"Run HostFS::Transfer.$.1.Letter"[..]]
+        );
+    }
+
+    #[test]
+    fn only_an_isolated_launch_chosen_32_bit_is_made_in_risc_os_5_s_layout() {
+        assert_eq!(
+            platform(Some(Machine::Archimedes), true, Some(Bits::Bit32)),
+            Platform::Machine(Machine::Archimedes)
+        );
+        assert_eq!(platform(None, true, Some(Bits::Bit32)), Platform::Bits32);
+        for (isolated, profile) in [
+            (false, Some(Bits::Bit32)),
+            (true, Some(Bits::Bit26)),
+            (true, None),
+        ] {
+            assert_eq!(
+                platform(None, isolated, profile),
+                Platform::Shared,
+                "{isolated} {profile:?}"
+            );
+        }
+        assert_eq!(
+            [
+                RiscOsProfile::Declared,
+                RiscOsProfile::Bits26,
+                RiscOsProfile::Bits32
+            ]
+            .map(profile_of),
+            [None, Some(Bits::Bit26), Some(Bits::Bit32)]
+        );
+    }
+
+    /// `_` falls after the letters through `FileCore`'s upper case, where a
+    /// lower case fold would put it before them.
+    #[test]
+    fn boot_resources_are_the_applications_in_filecore_s_order_the_rest_counted() {
+        let folders = vec!["!_Tools", "Loose", "!apps", "!Fonts", "!Cr\u{7}sh", "!Zap"];
+        let (chosen, left_out) = boot_resources(folders.clone(), |name| *name, 3);
+        assert_eq!(chosen, ["!apps", "!Fonts", "!Zap"]);
+        assert_eq!(left_out, 1, "past the most");
+        let (all, none) = boot_resources(folders, |name| *name, 8);
+        assert_eq!(all, ["!apps", "!Fonts", "!Zap", "!_Tools"]);
+        assert_eq!(none, 0);
+    }
+
+    #[test]
+    fn the_boot_resources_left_out_are_counted_beside_the_first_that_failed() {
+        assert_eq!(left_out(0, None), None);
+        assert_eq!(left_out(3, None).as_deref(), Some("3 were left out"));
+        let failed = Some(("!Fonts", "it could not be taken"));
+        assert_eq!(
+            left_out(1, failed).as_deref(),
+            Some("!Fonts was left out: it could not be taken")
+        );
+        assert_eq!(
+            left_out(4, failed).as_deref(),
+            Some("4 were left out, among them !Fonts: it could not be taken")
         );
     }
 }

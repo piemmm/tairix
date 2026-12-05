@@ -134,7 +134,7 @@ fn cut(name: &str) -> Option<SpriteName> {
 /// line can is not read at all.
 #[must_use]
 pub fn boot_sprite_files(boot: &[u8]) -> Vec<String> {
-    if boot.len() > MAX_BOOT_BYTES || !is_text(boot) {
+    if !readable(boot) {
         return Vec::new();
     }
     let (Some(mut vars), Some(mut found)) = (
@@ -143,17 +143,37 @@ pub fn boot_sprite_files(boot: &[u8]) -> Vec<String> {
     ) else {
         return Vec::new();
     };
-    let mut budget = Budget::new(MAX_REFERENCES);
     // A reading its bounds stop ends where they did, so what it found is
     // what the file's lines before then named.
-    let mut cx = Context {
-        vars: &mut vars,
-        longest: MOST_LINE,
-        observer: &mut found,
-        budget: &mut budget,
-    };
-    let _ = read_only(boot, &[APPLICATION], b"", &mut cx);
+    let _ = read(boot, &mut vars, &mut found);
     found.files
+}
+
+/// Whether `boot` is read at all: no longer than [`MAX_BOOT_BYTES`], and
+/// holding only bytes a command line can.
+fn readable(boot: &[u8]) -> bool {
+    boot.len() <= MAX_BOOT_BYTES && is_text(boot)
+}
+
+/// Read `boot` as data with `<Obey$Dir>` standing for the application's
+/// directory, its variables `vars` and its sprite files told to `observer`.
+fn read(
+    boot: &[u8],
+    vars: &mut dyn Variables,
+    observer: &mut dyn Observer,
+) -> Result<(), tairix_obey::Error> {
+    let mut budget = Budget::new(MAX_REFERENCES);
+    read_only(
+        boot,
+        &[APPLICATION],
+        b"",
+        &mut Context {
+            vars,
+            longest: MOST_LINE,
+            observer,
+            budget: &mut budget,
+        },
+    )
 }
 
 /// The most filetypes one application is found claiming.
@@ -165,13 +185,18 @@ pub const MAX_CLAIMS: usize = 32;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BootClaims {
     /// The filetypes claimed, each once, in the order the file claims them.
-    pub filetypes: Vec<u16>,
+    pub filetypes: Vec<acorn::Filetype>,
     /// It sets `System$Path` or `Font$Path`: a resource application.
     pub resource: bool,
 }
 
+/// There was no memory to read a `!Boot`'s claims, so what it claims is not
+/// known: never taken for claiming nothing.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ClaimsUnread;
+
 impl BootClaims {
-    fn claim(&mut self, filetype: u16) {
+    fn claim(&mut self, filetype: acorn::Filetype) {
         if self.filetypes.len() < MAX_CLAIMS && !self.filetypes.contains(&filetype) {
             self.filetypes.push(filetype);
         }
@@ -190,40 +215,38 @@ const RESOURCE_PATHS: [&[u8]; 2] = [b"System$Path", b"Font$Path"];
 /// What `boot`, an application's `!Boot`, claims, read as
 /// [`boot_sprite_files`] reads it. A file past [`MAX_BOOT_BYTES`] or holding a
 /// byte no command line can claims nothing.
-#[must_use]
-pub fn boot_claims(boot: &[u8]) -> BootClaims {
+///
+/// # Errors
+///
+/// [`ClaimsUnread`] where memory for the reading was refused.
+pub fn boot_claims(boot: &[u8]) -> Result<BootClaims, ClaimsUnread> {
     let mut claims = BootClaims::default();
-    if boot.len() > MAX_BOOT_BYTES
-        || !is_text(boot)
-        || !fallible::reserve(&mut claims.filetypes, MAX_CLAIMS)
-    {
-        return claims;
+    if !readable(boot) {
+        return Ok(claims);
     }
-    let Some(store) = Store::with_room(MAX_VARIABLES, MOST_LINE, MAX_NAME) else {
-        return claims;
-    };
-    let mut budget = Budget::new(MAX_REFERENCES);
+    if !fallible::reserve(&mut claims.filetypes, MAX_CLAIMS) {
+        return Err(ClaimsUnread);
+    }
+    let store = Store::with_room(MAX_VARIABLES, MOST_LINE, MAX_NAME).ok_or(ClaimsUnread)?;
     let mut vars = Claiming {
         store,
         claims: &mut claims,
     };
-    let mut cx = Context {
-        vars: &mut vars,
-        longest: MOST_LINE,
-        observer: &mut Unobserved,
-        budget: &mut budget,
-    };
-    let _ = read_only(boot, &[APPLICATION], b"", &mut cx);
-    claims
+    // A reading a bound or a bad line stops ends there, as RISC OS's would;
+    // one starved of memory leaves the claims unknown.
+    match read(boot, &mut vars, &mut Unobserved) {
+        Err(tairix_obey::Error::SystemHeapFull) => Err(ClaimsUnread),
+        Ok(()) | Err(_) => Ok(claims),
+    }
 }
 
 /// The filetype a run-type alias called `name` is for.
-fn run_type(name: &[u8]) -> Option<u16> {
+fn run_type(name: &[u8]) -> Option<acorn::Filetype> {
     let digits = name
         .get(..RUN_TYPE.len())
         .filter(|prefix| prefix.eq_ignore_ascii_case(RUN_TYPE))
         .and(name.get(RUN_TYPE.len()..))?;
-    acorn::Filetype::from_hex(digits).map(acorn::Filetype::get)
+    acorn::Filetype::from_hex(digits)
 }
 
 /// A reading's variables that note what it claims. A run-type alias and a

@@ -588,6 +588,18 @@ pub trait KernelArch: SchedulerArch {
         None
     }
 
+    /// The resets the kernel holds for devices whose translation unit their
+    /// reset turns off.
+    ///
+    /// # Default
+    ///
+    /// [`None`]: a port holding none leaves every such unit untaken, its
+    /// device reaching nothing.
+    #[must_use]
+    fn device_reset(&self) -> Option<&'static dyn tairix_arch_api::DeviceReset> {
+        None
+    }
+
     /// Build this port's **kernel remap window** and hand back the map the
     /// growable kernel heap assembles its regions in.
     ///

@@ -112,6 +112,7 @@ impl FdtUnits {
     /// held, every master stays ungrouped and every segment a host maps is
     /// left undescribed.
     pub fn read(fdt: &Fdt<'_>, sink: &mut CollectingHwNodeSink, log: &dyn Sink) -> Self {
+        state_integrated_streams(sink.nodes_mut(), log);
         record_fault_interrupts(fdt, sink.nodes_mut(), log);
         place_function_units(fdt, sink.nodes_mut(), log);
         log_undescribed_masters(fdt, sink.nodes(), log);
@@ -595,6 +596,26 @@ fn walked(nodes: &[HwNode], id: u32) -> Option<usize> {
 /// State on each unit the place of the wired line it raises its faults on:
 /// as an `SMMUv3`'s binding names it in `interrupt-names`, and a RISC-V
 /// IOMMU's family chooses it.
+/// State the one stream of each master a unit inside it translates, so it
+/// joins a group of its own as any master does.
+fn state_integrated_streams(nodes: &mut [HwNode], log: &dyn Sink) {
+    for node in nodes {
+        let Some(streams) = tairix_kernel_core::iommu::integrated_stream(node) else {
+            continue;
+        };
+        if node
+            .push_resource(HwResource::iommu_stream(streams))
+            .is_err()
+        {
+            log_discovery(
+                log,
+                Level::Error,
+                "an integrated unit's master has no room for its stream; held, it masters nothing",
+            );
+        }
+    }
+}
+
 fn record_fault_interrupts(fdt: &Fdt<'_>, nodes: &mut [HwNode], log: &dyn Sink) {
     for (id, node, _) in emitted(fdt) {
         if node.property("#iommu-cells").is_none() {

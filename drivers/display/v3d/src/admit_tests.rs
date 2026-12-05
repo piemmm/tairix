@@ -1,0 +1,670 @@
+use alloc::vec;
+use alloc::vec::Vec;
+
+use super::{admit, Layout, Refusal};
+use crate::program::{Binding, Program, Threads, Uniform};
+use crate::qpu::{
+    AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Flags, Input, Instruction, Magic,
+    MsfIgnore, MulOp, Mux, Push, ReadB, Reg, Signals, Slot, Target, UniformTarget,
+};
+
+const NO_BINDINGS: &[Binding] = &[];
+
+fn layout(bindings: &[Binding]) -> Layout<'_> {
+    Layout {
+        bindings,
+        max_workgroup_bytes: 1024,
+        max_scratch_bytes: 1024,
+        push_bytes: 256,
+    }
+}
+
+fn rf(index: u8) -> Reg {
+    Reg::new(index).expect("a register")
+}
+
+/// An instruction doing nothing but raise `signals`, loading into `dest`
+/// where one of them loads.
+fn sig(signals: Signals, dest: Option<Dest>) -> Instruction {
+    Instruction::Alu(Alu {
+        add: Slot::<AddOp>::NOP,
+        mul: Slot::<MulOp>::NOP,
+        raddr_a: rf(0),
+        raddr_b: ReadB::Reg(rf(0)),
+        signals,
+        cond: dest.map_or(CondField::Flags(Flags::NONE), CondField::SignalDest),
+    })
+}
+
+fn nop() -> Instruction {
+    sig(Signals::NONE, None)
+}
+
+/// `mov dest, rf(a)` on the multiply ALU, under `cond`.
+fn mov(dest: Dest, a: u8, cond: Cond) -> Instruction {
+    Instruction::Alu(Alu {
+        add: Slot::<AddOp>::NOP,
+        mul: Slot {
+            op: MulOp::Mov,
+            dest: Some(dest),
+            pack: crate::qpu::Pack::None,
+            a: Some(Input::from(Mux::A)),
+            b: None,
+        },
+        raddr_a: rf(a),
+        raddr_b: ReadB::Reg(rf(0)),
+        signals: Signals::NONE,
+        cond: CondField::Flags(Flags {
+            mul_cond: cond,
+            ..Flags::NONE
+        }),
+    })
+}
+
+/// `mov.pushz -, rf(a)`.
+fn test(a: u8) -> Instruction {
+    Instruction::Alu(Alu {
+        add: Slot::<AddOp>::NOP,
+        mul: Slot {
+            op: MulOp::Mov,
+            dest: Some(Dest::Magic(Magic::Nop)),
+            pack: crate::qpu::Pack::None,
+            a: Some(Input::from(Mux::A)),
+            b: None,
+        },
+        raddr_a: rf(a),
+        raddr_b: ReadB::Reg(rf(0)),
+        signals: Signals::NONE,
+        cond: CondField::Flags(Flags {
+            mul_push: Push::Z,
+            ..Flags::NONE
+        }),
+    })
+}
+
+/// The end of a program with no switch before it.
+fn end() -> [Instruction; 3] {
+    [sig(Signals::THRSW, None), nop(), nop()]
+}
+
+fn branch(cond: BranchCond, by: i32) -> Instruction {
+    Instruction::Branch(Branch {
+        cond,
+        ignore: if cond == BranchCond::Always {
+            MsfIgnore::None
+        } else {
+            MsfIgnore::Lane
+        },
+        target: Target::Relative(by * 8),
+        uniforms: Some(UniformTarget::Relative),
+    })
+}
+
+fn program(code: &[Instruction], uniforms: Vec<Uniform>) -> Program {
+    Program {
+        code: code.iter().map(|i| i.encode().expect("encodes")).collect(),
+        uniforms,
+        threads: Threads::Four,
+        single_segment: true,
+        bindings: Vec::new(),
+        workgroup_size: [16, 1, 1],
+        workgroup_bytes: 0,
+        scratch_bytes: 0,
+    }
+}
+
+fn verdict(code: &[Instruction], uniforms: Vec<Uniform>) -> Result<(), Refusal> {
+    admit(&program(code, uniforms), &layout(NO_BINDINGS))
+}
+
+#[test]
+fn a_program_reading_only_what_it_wrote_and_ending_is_admitted() {
+    let mut code = vec![
+        mov(Dest::Reg(rf(5)), 0, Cond::Always),
+        mov(Dest::Reg(rf(6)), 5, Cond::Always),
+    ];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Ok(()));
+}
+
+#[test]
+fn nothing_is_admitted_for_no_instructions_or_a_word_no_instruction_encodes() {
+    assert_eq!(verdict(&[], Vec::new()), Err(Refusal::Size));
+    let mut bad = program(&end(), Vec::new());
+    bad.code[1] = u64::MAX;
+    assert!(matches!(
+        admit(&bad, &layout(NO_BINDINGS)),
+        Err(Refusal::Decode(1))
+    ));
+}
+
+#[test]
+fn a_register_read_before_it_is_written_on_any_path_is_refused() {
+    // The payload is all that is written at entry.
+    let mut code = vec![mov(Dest::Reg(rf(6)), 7, Cond::Always)];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Undefined(0)));
+    // A write only some lanes make leaves the rest as they were.
+    let mut code = vec![
+        test(0),
+        mov(Dest::Reg(rf(5)), 0, Cond::IfA),
+        mov(Dest::Reg(rf(6)), 5, Cond::Always),
+    ];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Undefined(2)));
+    // A condition read before any flag is set.
+    let mut code = vec![mov(Dest::Reg(rf(5)), 0, Cond::IfA)];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Undefined(0)));
+}
+
+#[test]
+fn an_accumulator_does_not_survive_a_thread_switch() {
+    let mut code = vec![
+        mov(Dest::Magic(Magic::R1), 0, Cond::Always),
+        sig(Signals::THRSW, None),
+        nop(),
+        nop(),
+        Instruction::Alu(Alu {
+            add: Slot::<AddOp>::NOP,
+            mul: Slot {
+                op: MulOp::Mov,
+                dest: Some(Dest::Reg(rf(5))),
+                pack: crate::qpu::Pack::None,
+                a: Some(Input::from(Mux::R1)),
+                b: None,
+            },
+            raddr_a: rf(0),
+            raddr_b: ReadB::Reg(rf(0)),
+            signals: Signals::NONE,
+            cond: CondField::Flags(Flags::NONE),
+        }),
+        sig(Signals::THRSW, None),
+        sig(Signals::THRSW, None),
+        nop(),
+    ];
+    code.extend(end());
+    let mut p = program(&code, Vec::new());
+    p.single_segment = false;
+    assert_eq!(admit(&p, &layout(NO_BINDINGS)), Err(Refusal::Undefined(4)));
+}
+
+/// `op rf(5), rf(0), rf(0)` on the multiply ALU: `multop` or `umul24`.
+fn multiply(op: MulOp) -> Instruction {
+    let dest = if op == MulOp::MultOp {
+        Dest::Magic(Magic::Nop)
+    } else {
+        Dest::Reg(rf(5))
+    };
+    Instruction::Alu(Alu {
+        add: Slot::<AddOp>::NOP,
+        mul: Slot {
+            op,
+            dest: Some(dest),
+            pack: crate::qpu::Pack::None,
+            a: Some(Input::from(Mux::A)),
+            b: Some(Input::from(Mux::A)),
+        },
+        raddr_a: rf(0),
+        raddr_b: ReadB::Reg(rf(0)),
+        signals: Signals::NONE,
+        cond: CondField::Flags(Flags::NONE),
+    })
+}
+
+#[test]
+fn rtop_read_before_a_multop_set_it_is_refused() {
+    let mut code = vec![multiply(MulOp::MultOp), multiply(MulOp::UMul24)];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Ok(()));
+    // Left by whatever ran before: another context's partial product.
+    let mut code = vec![multiply(MulOp::UMul24)];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Undefined(0)));
+    // A switch loses it.
+    let mut code = vec![
+        multiply(MulOp::MultOp),
+        sig(Signals::THRSW, None),
+        nop(),
+        nop(),
+        multiply(MulOp::UMul24),
+        sig(Signals::THRSW, None),
+        sig(Signals::THRSW, None),
+        nop(),
+    ];
+    code.extend(end());
+    let mut p = program(&code, Vec::new());
+    p.single_segment = false;
+    assert_eq!(admit(&p, &layout(NO_BINDINGS)), Err(Refusal::Undefined(4)));
+}
+
+/// `op dest, rf(a)` on the add ALU, its other operand rf(a) where it takes
+/// two.
+fn add(op: AddOp, dest: Option<Dest>, a: Option<u8>) -> Instruction {
+    let input = a.map(|_| Input::from(Mux::A));
+    Instruction::Alu(Alu {
+        add: Slot {
+            op,
+            dest,
+            pack: crate::qpu::Pack::None,
+            a: input,
+            b: if matches!(op, AddOp::Recip | AddOp::TmuWt | AddOp::BarrierId) {
+                None
+            } else {
+                input
+            },
+        },
+        mul: Slot::<MulOp>::NOP,
+        raddr_a: rf(a.unwrap_or(0)),
+        raddr_b: ReadB::Reg(rf(0)),
+        signals: Signals::NONE,
+        cond: CondField::Flags(Flags::NONE),
+    })
+}
+
+fn magic(magic: Magic) -> Dest {
+    Dest::Magic(magic)
+}
+
+#[test]
+fn a_signal_never_writes_a_peripheral() {
+    for (signal, dest) in [
+        (Signals::LDUNIFRF, Magic::Tmua),
+        (Signals::LDUNIFRF, Magic::Tmuau),
+        (Signals::LDUNIFRF, Magic::Tmud),
+        (Signals::LDUNIFRF, Magic::Syncb),
+        (Signals::LDTMU, Magic::Tmuau),
+    ] {
+        let mut code = vec![sig(signal, Some(magic(dest)))];
+        code.extend(end());
+        assert_eq!(
+            verdict(&code, vec![Uniform::Constant(0)]),
+            Err(Refusal::Operation(0)),
+            "{signal:?} into {dest:?}"
+        );
+    }
+}
+
+#[test]
+fn an_operation_writes_only_where_the_compiler_has_it_write() {
+    let tmu_wait = add(AddOp::TmuWt, Some(Dest::Reg(rf(5))), None);
+    let mut multop = multiply(MulOp::MultOp);
+    if let Instruction::Alu(alu) = &mut multop {
+        alu.mul.dest = Some(Dest::Reg(rf(5)));
+    }
+    let moved_sync = mov(magic(Magic::Syncb), 0, Cond::Always);
+    let barrier_elsewhere = add(AddOp::BarrierId, Some(Dest::Reg(rf(5))), None);
+    for (name, inst) in [
+        ("tmuwt into a register", tmu_wait),
+        ("multop into a register", multop),
+        ("a sync not from barrierid", moved_sync),
+        ("barrierid into a register", barrier_elsewhere),
+    ] {
+        let mut code = vec![inst];
+        code.extend(end());
+        assert_eq!(
+            verdict(&code, Vec::new()),
+            Err(Refusal::Operation(0)),
+            "{name}"
+        );
+    }
+    // The TMU's data written by some lanes alone.
+    let mut code = vec![test(0), mov(magic(Magic::Tmud), 0, Cond::IfA)];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Operation(1)));
+}
+
+#[test]
+fn every_lane_issues_each_tmu_access() {
+    // A lane issuing none reads back whatever the TMU last held for another.
+    let load = |address: Magic, cond: Cond| {
+        let mut code = vec![
+            test(0),
+            mov(magic(address), 0, cond),
+            sig(Signals::THRSW, None),
+            nop(),
+            nop(),
+            sig(Signals::LDTMU, Some(Dest::Reg(rf(5)))),
+            sig(Signals::THRSW, None),
+            sig(Signals::THRSW, None),
+            nop(),
+        ];
+        code.extend(end());
+        let uniforms = if address == Magic::Tmuau {
+            vec![Uniform::Constant(u32::MAX)]
+        } else {
+            Vec::new()
+        };
+        let mut p = program(&code, uniforms);
+        p.single_segment = false;
+        admit(&p, &layout(NO_BINDINGS))
+    };
+    for address in [Magic::Tmua, Magic::Tmuau] {
+        assert_eq!(load(address, Cond::Always), Ok(()), "{address:?}");
+        for cond in [Cond::IfA, Cond::IfNa, Cond::IfB, Cond::IfNb] {
+            assert_eq!(
+                load(address, cond),
+                Err(Refusal::Operation(1)),
+                "{address:?} {cond:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_store_s_data_is_its_type_s_words_and_never_waits_across_a_switch() {
+    // Two words of data for a one-word store.
+    let mut code = vec![
+        mov(magic(Magic::Tmud), 0, Cond::Always),
+        mov(magic(Magic::Tmud), 0, Cond::Always),
+        mov(magic(Magic::Tmua), 0, Cond::Always),
+        add(AddOp::TmuWt, Some(magic(Magic::Nop)), None),
+    ];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Operation(2)));
+    // Data left across a switch for an address written after it.
+    let mut code = vec![
+        mov(magic(Magic::Tmud), 0, Cond::Always),
+        sig(Signals::THRSW, None),
+        nop(),
+        nop(),
+        mov(magic(Magic::Tmua), 0, Cond::Always),
+        add(AddOp::TmuWt, Some(magic(Magic::Nop)), None),
+        sig(Signals::THRSW, None),
+        sig(Signals::THRSW, None),
+        nop(),
+    ];
+    code.extend(end());
+    let mut p = program(&code, Vec::new());
+    p.single_segment = false;
+    assert_eq!(admit(&p, &layout(NO_BINDINGS)), Err(Refusal::Queue(3)));
+}
+
+#[test]
+fn nothing_is_left_in_the_tmu_or_landing_in_registers_as_the_thread_ends() {
+    // A load issued in the end's delay slots, from no payload register.
+    let code = [
+        mov(Dest::Reg(rf(5)), 0, Cond::Always),
+        sig(Signals::THRSW, None),
+        mov(magic(Magic::Tmua), 5, Cond::Always),
+        nop(),
+    ];
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Sequence(2)));
+    // An SFU whose result lands in the end's window.
+    for gap in [0, 1] {
+        let mut code = vec![add(AddOp::Recip, Some(Dest::Reg(rf(5))), Some(0))];
+        code.extend(core::iter::repeat_n(nop(), gap));
+        code.extend(end());
+        assert_eq!(
+            verdict(&code, Vec::new()),
+            Err(Refusal::Sequence(1 + gap)),
+            "{gap} instructions between"
+        );
+    }
+    // Two instructions between, its result lands before the end.
+    let mut code = vec![
+        add(AddOp::Recip, Some(Dest::Reg(rf(5))), Some(0)),
+        nop(),
+        nop(),
+    ];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Ok(()));
+}
+
+#[test]
+fn a_barrier_blocks_at_a_switch_with_nothing_in_the_tmu() {
+    let sync = || add(AddOp::BarrierId, Some(magic(Magic::Syncb)), None);
+    let switched = |code: Vec<Instruction>| {
+        let mut code = code;
+        code.extend([
+            sig(Signals::THRSW, None),
+            nop(),
+            nop(),
+            sig(Signals::THRSW, None),
+            sig(Signals::THRSW, None),
+            nop(),
+        ]);
+        code.extend(end());
+        let mut p = program(&code, Vec::new());
+        p.single_segment = false;
+        admit(&p, &layout(NO_BINDINGS))
+    };
+    assert_eq!(switched(vec![sync()]), Ok(()));
+    // A load outstanding as the barrier is raised.
+    assert_eq!(
+        switched(vec![mov(magic(Magic::Tmua), 0, Cond::Always), sync()]),
+        Err(Refusal::Sequence(1))
+    );
+    // An access between the barrier and the switch it blocks at.
+    let mut code = vec![sync(), mov(magic(Magic::Tmua), 0, Cond::Always)];
+    code.extend([sig(Signals::THRSW, None), nop(), nop()]);
+    code.extend(end());
+    let mut p = program(&code, Vec::new());
+    p.single_segment = false;
+    assert_eq!(admit(&p, &layout(NO_BINDINGS)), Err(Refusal::Sequence(1)));
+    // A barrier the thread ends with.
+    let mut code = vec![sync()];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Sequence(1)));
+}
+
+#[test]
+fn a_conditional_branch_ignores_the_lanes_never_dispatched() {
+    let mut voting = branch(BranchCond::AnyA, 0);
+    if let Instruction::Branch(b) = &mut voting {
+        b.ignore = MsfIgnore::None;
+    }
+    let mut code = vec![test(0), voting, nop(), nop(), nop()];
+    code.extend(end());
+    assert_eq!(
+        verdict(&code, vec![Uniform::Constant(0)]),
+        Err(Refusal::Operation(1))
+    );
+}
+
+#[test]
+fn a_push_constant_past_the_layout_s_range_is_refused() {
+    let mut code = vec![sig(Signals::LDUNIF, None)];
+    code.extend(end());
+    assert_eq!(verdict(&code, vec![Uniform::Push(252)]), Ok(()));
+    assert_eq!(
+        verdict(&code, vec![Uniform::Push(256)]),
+        Err(Refusal::Entry(0))
+    );
+}
+
+#[test]
+fn a_register_past_the_thread_s_part_of_the_file_is_refused() {
+    let mut code = vec![mov(Dest::Reg(rf(40)), 0, Cond::Always)];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Partition(0)));
+    let mut p = program(&code, Vec::new());
+    p.threads = Threads::Two;
+    assert_eq!(admit(&p, &layout(NO_BINDINGS)), Ok(()));
+}
+
+#[test]
+fn an_operation_the_compiler_never_emits_is_refused() {
+    let mut code = vec![sig(Signals::LDVARY, Some(Dest::Reg(rf(5))))];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Operation(0)));
+    let mut code = vec![mov(Dest::Magic(Magic::Tlb), 0, Cond::Always)];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Operation(0)));
+}
+
+#[test]
+fn a_branch_out_of_the_program_or_into_a_delay_slot_is_refused() {
+    let uniforms = vec![Uniform::Constant(0)];
+    let mut code = vec![branch(BranchCond::Always, 100), nop(), nop(), nop()];
+    code.extend(end());
+    assert_eq!(verdict(&code, uniforms.clone()), Err(Refusal::Branch(0)));
+    // Into the delay slots of a branch before it.
+    let mut code = vec![
+        branch(BranchCond::Always, 0),
+        nop(),
+        nop(),
+        nop(),
+        branch(BranchCond::Always, -6),
+        nop(),
+        nop(),
+        nop(),
+    ];
+    code.extend(end());
+    assert_eq!(
+        verdict(&code, vec![Uniform::Constant(0); 2]),
+        Err(Refusal::Branch(4))
+    );
+    // A branch in another's delay slots.
+    let mut code = vec![
+        branch(BranchCond::Always, 1),
+        branch(BranchCond::Always, 1),
+        nop(),
+        nop(),
+        nop(),
+    ];
+    code.extend(end());
+    assert_eq!(
+        verdict(&code, vec![Uniform::Constant(0); 2]),
+        Err(Refusal::Branch(1))
+    );
+}
+
+#[test]
+fn the_uniform_stream_read_past_its_end_or_at_two_places_is_refused() {
+    let mut code = vec![sig(Signals::LDUNIF, None)];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Uniforms(0)));
+    // A branch's own entry must be its offset.
+    let mut code = vec![test(0), branch(BranchCond::AnyA, 0), nop(), nop(), nop()];
+    code.extend(end());
+    assert_eq!(
+        verdict(&code, vec![Uniform::PushAddress]),
+        Err(Refusal::Uniforms(1))
+    );
+    // Taken, the stream moves one entry on; untaken, it does not.
+    let mut code = vec![test(0), branch(BranchCond::AnyA, 0), nop(), nop(), nop()];
+    code.extend(end());
+    assert_eq!(
+        verdict(&code, vec![Uniform::Constant(4), Uniform::Constant(9)]),
+        Err(Refusal::Uniforms(5))
+    );
+}
+
+#[test]
+fn a_uniform_naming_what_the_dispatch_does_not_have_is_refused() {
+    let mut p = program(
+        &end(),
+        vec![Uniform::Address {
+            binding: 0,
+            element: 0,
+        }],
+    );
+    assert_eq!(admit(&p, &layout(NO_BINDINGS)), Err(Refusal::Entry(0)));
+    p.bindings = vec![Binding {
+        set: 0,
+        number: 3,
+        count: 1,
+    }];
+    assert_eq!(admit(&p, &layout(NO_BINDINGS)), Err(Refusal::Layout));
+    let held = [Binding {
+        set: 0,
+        number: 3,
+        count: 1,
+    }];
+    assert_eq!(admit(&p, &layout(&held)), Ok(()));
+}
+
+#[test]
+fn the_tmu_s_queue_read_empty_or_left_holding_words_is_refused() {
+    let mut code = vec![sig(Signals::LDTMU, Some(Dest::Reg(rf(5))))];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Queue(0)));
+    let mut code = vec![mov(Dest::Magic(Magic::Tmua), 0, Cond::Always)];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Queue(1)));
+    // Four threads hold four words a thread.
+    let mut code: Vec<Instruction> = (0..5)
+        .map(|_| mov(Dest::Magic(Magic::Tmua), 0, Cond::Always))
+        .collect();
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Queue(4)));
+}
+
+#[test]
+fn a_path_leaving_the_program_or_writing_a_register_at_its_end_is_refused() {
+    assert_eq!(verdict(&[nop(), nop()], Vec::new()), Err(Refusal::End(1)));
+    let code = [
+        sig(Signals::THRSW, None),
+        mov(Dest::Reg(rf(5)), 0, Cond::Always),
+        nop(),
+    ];
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Sequence(1)));
+}
+
+#[test]
+fn two_peripheral_accesses_in_one_instruction_are_refused() {
+    let both = Instruction::Alu(Alu {
+        add: Slot {
+            op: AddOp::Add,
+            dest: Some(Dest::Magic(Magic::Tmua)),
+            pack: crate::qpu::Pack::None,
+            a: Some(Input::from(Mux::A)),
+            b: Some(Input::from(Mux::A)),
+        },
+        mul: Slot {
+            op: MulOp::Mov,
+            dest: Some(Dest::Magic(Magic::Tmud)),
+            pack: crate::qpu::Pack::None,
+            a: Some(Input::from(Mux::A)),
+            b: None,
+        },
+        raddr_a: rf(0),
+        raddr_b: ReadB::Reg(rf(0)),
+        signals: Signals::NONE,
+        cond: CondField::Flags(Flags::NONE),
+    });
+    let mut code = vec![both];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Sequence(0)));
+}
+
+#[test]
+fn a_flag_no_operation_defines_or_one_set_by_an_idle_slot_is_refused() {
+    // A carry pushed from a move, which defines none.
+    let carry_of_move = Instruction::Alu(Alu {
+        add: Slot::<AddOp>::NOP,
+        mul: Slot {
+            op: MulOp::Mov,
+            dest: Some(Dest::Magic(Magic::Nop)),
+            pack: crate::qpu::Pack::None,
+            a: Some(Input::from(Mux::A)),
+            b: None,
+        },
+        raddr_a: rf(0),
+        raddr_b: ReadB::Reg(rf(0)),
+        signals: Signals::NONE,
+        cond: CondField::Flags(Flags {
+            mul_push: Push::C,
+            ..Flags::NONE
+        }),
+    });
+    let mut code = vec![carry_of_move];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Operation(0)));
+    // A condition on a slot doing nothing, the flags set before it.
+    let idle = Instruction::Alu(Alu {
+        add: Slot::<AddOp>::NOP,
+        mul: Slot::<MulOp>::NOP,
+        raddr_a: rf(0),
+        raddr_b: ReadB::Reg(rf(0)),
+        signals: Signals::NONE,
+        cond: CondField::Flags(Flags {
+            add_cond: Cond::IfA,
+            ..Flags::NONE
+        }),
+    });
+    let mut code = vec![test(0), idle];
+    code.extend(end());
+    assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Operation(1)));
+}

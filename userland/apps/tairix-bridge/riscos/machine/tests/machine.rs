@@ -1,37 +1,49 @@
 //! Machine mode end to end: 26-bit programs in an Archimedes's layout
 //! driving its chips from supervisor mode, what they change shown from the
 //! next frame and what tier 1 does not model stopping them by name; and a
-//! session outside machine mode stopping a program that reaches for them.
+//! session outside machine mode stopping a program that reaches for them
+//! where its layout lays nothing out.
 
 mod common;
 
 use common::{
-    archimedes, call, run, screen_base, setup, vdu, AWAIT_FRAME, ENTER_OS, EXIT, RESULTS, USER_MODE,
+    archimedes, call, run, screen_base, screen_size, shared, unframed, vdu, AWAIT_FRAME, ENTER_OS,
+    EXIT, RESULTS, USER_MODE,
 };
 use tairix_riscos_arm::cpu::Unmodelled;
 use tairix_riscos_arm::mmu::PAGE_SIZE;
-use tairix_riscos_filing::session::{shared_session, Session};
+use tairix_riscos_filing::session::Session;
 use tairix_riscos_kernel::error::exception::DATA_ABORT;
 use tairix_riscos_kernel::machine::Machine;
+use tairix_riscos_kernel::memory::layout::{MEMC_SCREEN_MOST, SHARED};
 use tairix_riscos_kernel::os::{Ended, Outcome};
-use tairix_riscos_kernel::swi::os::{BYTE, READ_VDU_VARIABLES, WORD};
-use tairix_riscos_machine::boundary::{Kind, Refusal, Why};
+use tairix_riscos_kernel::swi::chunk::HOURGLASS;
+use tairix_riscos_kernel::swi::os::{BYTE, CHANGE_DYNAMIC_AREA, READ_VDU_VARIABLES, WORD};
+use tairix_riscos_kernel::swi::WRITE_I;
+use tairix_riscos_machine::boundary::{place, Kind, Refusal, Why};
+use tairix_riscos_vdu::display::PointerView;
+use tairix_vdu::palette::vidc1_channel;
 
 /// Where a test asks the VDU drivers its questions.
 const QUESTIONS: u32 = 0xA000;
 /// VIDC1, written.
-const VIDC: u32 = 0x0340_0000;
-/// MEMC's `Vinit` and `Cinit`, as A19 to A17 select them.
+const VIDC: u32 = place::VIDC.start;
+/// MEMC's `Vinit`, `Vstart`, `Vend` and `Cinit`, as A19 to A17 select them.
 const VINIT: u32 = 0;
+const VSTART: u32 = 1;
+const VEND: u32 = 2;
 const CINIT: u32 = 3;
-/// Physically mapped RAM.
-const PHYSICAL: u32 = 0x0200_0000;
 /// Mode 12's line: 640 pixels at four bits each.
 const LINE: u32 = 320;
+/// `STR R1, [R0]` and `STR R2, [R0]`.
+const STORE_R1: u32 = 0xE580_1000;
+const STORE_R2: u32 = 0xE580_2000;
+/// `B .`: a program still running when its turn ends.
+const SPIN: u32 = 0xEAFF_FFFE;
 
-/// VIDC1's word setting palette register `register` to `colour`.
-const fn palette(register: u32, colour: u32) -> u32 {
-    (register << 26) | colour
+/// VIDC1's word setting the register in slot `slot` to `colour`.
+const fn vidc_word(slot: u32, colour: u32) -> u32 {
+    (slot << 26) | colour
 }
 
 /// The lines a host's store at screen offset `stored` damages, MEMC showing
@@ -53,8 +65,8 @@ fn result(session: &mut Session, n: u32) -> u32 {
 }
 
 /// The refusal a stop at `address` comes to.
-fn refused(session: &mut Session, address: u32, write: bool, machine: bool) -> Refusal {
-    tairix_riscos_machine::refusal(&mut session.kernel.os(), address, write, machine)
+fn refused(session: &mut Session, address: u32, write: bool) -> Refusal {
+    tairix_riscos_machine::refusal(&mut session.kernel.os(), address, write)
         .unwrap_or_else(|| panic!("a refusal at &{address:X}"))
 }
 
@@ -71,6 +83,15 @@ fn display_start(session: &mut Session) -> u32 {
         .os()
         .read_word(QUESTIONS + 8)
         .expect("its answer")
+}
+
+/// The screen shown started `offset` into screen memory, as `OS_Word` 22
+/// starts it.
+fn show_from(session: &mut Session, offset: u32) {
+    let mut block = [2; 5];
+    block[1..].copy_from_slice(&offset.to_le_bytes());
+    store(session, QUESTIONS, &block);
+    call(session, WORD, &[22, QUESTIONS]);
 }
 
 /// `bytes` stored at `at`.
@@ -92,12 +113,20 @@ const fn memc(register: u32, value: u32) -> u32 {
     0x0360_0000 + (register << 17) + ((value / 16) << 2)
 }
 
-/// A program that stores R0 at R1 in supervisor mode, then waits for the
-/// frame.
-fn store_then_frame() -> Vec<u32> {
-    let mut code = vec![ENTER_OS, 0xE581_0000]; // STR R0, [R1]
+/// A program that stores R0 at R1 and at each register after it up to
+/// R`last` in supervisor mode, then waits for the frame.
+fn stores_then_frame(last: u32) -> Vec<u32> {
+    let mut code = vec![ENTER_OS];
+    code.extend((1..=last).map(|n| 0xE580_0000 | (n << 16))); // STR R0, [Rn]
     code.extend(USER_MODE);
     code.extend(AWAIT_FRAME);
+    code.push(EXIT);
+    code
+}
+
+/// A program that waits for the frame.
+fn a_frame() -> Vec<u32> {
+    let mut code = AWAIT_FRAME.to_vec();
     code.push(EXIT);
     code
 }
@@ -109,6 +138,26 @@ fn shown(session: &mut Session, row: u32) -> Vec<u32> {
     line
 }
 
+/// The pointer shown, its pixels in `pixels`.
+fn pointer(session: &mut Session, pixels: &mut Vec<u8>) -> PointerView {
+    tairix_riscos_machine::display::pointer(&mut session.kernel.os(), pixels)
+        .expect("read")
+        .expect("shown")
+}
+
+/// The drivers' pointer shape 1, eight pixels across and two down of colour
+/// 3, defined and shown.
+fn define_pointer(session: &mut Session) {
+    let shape = QUESTIONS + 0x100;
+    let mut block = [0u8; 10];
+    block[..6].copy_from_slice(&[0, 1, 2, 2, 0, 0]);
+    block[6..].copy_from_slice(&shape.to_le_bytes());
+    store(session, QUESTIONS, &block);
+    store(session, shape, &[0xFF; 4]);
+    call(session, WORD, &[21, QUESTIONS]);
+    call(session, BYTE, &[106, 1]);
+}
+
 #[test]
 fn a_colour_a_program_writes_to_vidc1_shows_from_the_next_frame() {
     let mut session = archimedes();
@@ -117,7 +166,7 @@ fn a_colour_a_program_writes_to_vidc1_shows_from_the_next_frame() {
         0xE3A0_1010, // MOV R1, #16
         0xEF00_002F, // SWI OS_ReadPalette
     ];
-    let mut code = vec![ENTER_OS, 0xE580_1000]; // STR R1, [R0]
+    let mut code = vec![ENTER_OS, STORE_R1];
     code.extend(USER_MODE);
     code.extend(read_colour_1);
     code.push(0xE58C_2000); // STR R2, [R12]
@@ -125,7 +174,7 @@ fn a_colour_a_program_writes_to_vidc1_shows_from_the_next_frame() {
     code.extend(read_colour_1);
     code.extend([0xE58C_2004, EXIT]); // STR R2, [R12, #4]
     assert_eq!(
-        run(&mut session, &code, &[VIDC, palette(1, 0x0F0)]),
+        run(&mut session, &code, &[VIDC, vidc_word(1, 0x0F0)]),
         Outcome::Ended(Ended::Exit { code: 0 })
     );
     // OS_ReadPalette's low byte is the colour's type.
@@ -145,26 +194,25 @@ fn a_colour_a_program_writes_to_vidc1_shows_from_the_next_frame() {
 #[test]
 fn a_colour_changed_twice_in_one_frame_stops_the_program_at_the_second_change() {
     let mut session = archimedes();
-    let code = [
-        ENTER_OS,
-        0xE580_1000, // STR R1, [R0]
-        0xE580_2000, // STR R2, [R0]
-        EXIT,
-    ];
+    let code = [ENTER_OS, STORE_R1, STORE_R2, EXIT];
     assert_eq!(
         run(
             &mut session,
             &code,
-            &[VIDC, palette(1, 0x0F0), palette(1, 0xF00)]
+            &[VIDC, vidc_word(1, 0x0F0), vidc_word(1, 0xF00)]
         ),
         Outcome::Unmodelled(Unmodelled::Access {
             address: VIDC,
             write: true
         })
     );
-    let refusal = refused(&mut session, VIDC, true, true);
+    let refusal = refused(&mut session, VIDC, true);
     assert_eq!(
-        (refusal.register.kind, refusal.register.number, refusal.why),
+        (
+            refusal.register.kind(),
+            refusal.register.number(),
+            refusal.why
+        ),
         (Kind::Palette, 1, Why::RasterEffect)
     );
     assert!(
@@ -172,6 +220,49 @@ fn a_colour_changed_twice_in_one_frame_stops_the_program_at_the_second_change() 
             .to_string()
             .starts_with("it wrote palette register 1 of VIDC1 at &3400000, changing it twice"),
         "{refusal}"
+    );
+}
+
+#[test]
+fn a_misaligned_store_stops_naming_the_register_its_word_reached() {
+    let at = VIDC + 2;
+    let horizontal_cycle: u32 = 32 << 26;
+    let mut session = archimedes();
+    let stopped = Outcome::Unmodelled(Unmodelled::Access {
+        address: at,
+        write: true,
+    });
+    assert_eq!(
+        run(
+            &mut session,
+            &[ENTER_OS, STORE_R1, EXIT],
+            &[at, horizontal_cycle]
+        ),
+        stopped
+    );
+    let refusal = refused(&mut session, at, true);
+    assert_eq!(
+        (
+            refusal.register.kind(),
+            refusal.register.number(),
+            refusal.why,
+            refusal.address
+        ),
+        (Kind::Timing, 0, Why::NotModelled, at),
+        "the register its value names, at the address the program gave"
+    );
+    let mut session = archimedes();
+    let twice = [ENTER_OS, STORE_R1, STORE_R2, EXIT];
+    let colours = [at, vidc_word(1, 0x0F0), vidc_word(1, 0xF00)];
+    assert_eq!(run(&mut session, &twice, &colours), stopped);
+    let refusal = refused(&mut session, at, true);
+    assert_eq!(
+        (
+            refusal.register.kind(),
+            refusal.register.number(),
+            refusal.why
+        ),
+        (Kind::Palette, 1, Why::RasterEffect)
     );
 }
 
@@ -187,9 +278,9 @@ fn a_register_tier_1_does_not_model_stops_the_program_naming_its_tier() {
             write: false
         })
     );
-    let refusal = refused(&mut session, status, false, true);
+    let refusal = refused(&mut session, status, false);
     assert_eq!(
-        (refusal.register.kind, refusal.why),
+        (refusal.register.kind(), refusal.why),
         (Kind::IocStatus, Why::NotModelled)
     );
     assert!(
@@ -221,7 +312,7 @@ fn a_write_to_the_processor_vectors_stops_the_program_and_a_read_is_memory() {
     let vector = session.kernel.os().read_word(fiq).expect("the vector");
     assert_eq!(result(&mut session, 0), vector, "read as memory");
     assert_eq!(
-        refused(&mut session, fiq, true, true).register.kind,
+        refused(&mut session, fiq, true).register.kind(),
         Kind::Vectors
     );
 }
@@ -235,7 +326,8 @@ fn physically_mapped_ram_reads_the_screen_s_frames_and_stops_at_a_frame_nothing_
     );
     let base = screen_base(&mut session);
     store(&mut session, base, &0x1234_5678u32.to_le_bytes());
-    let unheld = PHYSICAL + (Machine::Archimedes.ram_pages() - 1) * PAGE_SIZE;
+    let physical = place::PHYSICAL.start;
+    let unheld = physical + (Machine::Archimedes.ram_pages() - 1) * PAGE_SIZE;
     let code = [
         ENTER_OS,
         0xE590_2000, // LDR R2, [R0]
@@ -244,7 +336,7 @@ fn physically_mapped_ram_reads_the_screen_s_frames_and_stops_at_a_frame_nothing_
         EXIT,
     ];
     assert_eq!(
-        run(&mut session, &code, &[PHYSICAL, unheld]),
+        run(&mut session, &code, &[physical, unheld]),
         Outcome::Unmodelled(Unmodelled::Access {
             address: unheld,
             write: false
@@ -255,9 +347,9 @@ fn physically_mapped_ram_reads_the_screen_s_frames_and_stops_at_a_frame_nothing_
         0x1234_5678,
         "frame zero, the screen's first"
     );
-    let refusal = refused(&mut session, unheld, false, true);
+    let refusal = refused(&mut session, unheld, false);
     assert_eq!(
-        (refusal.register.kind, refusal.why),
+        (refusal.register.kind(), refusal.why),
         (Kind::PhysicalRam, Why::NotModelled)
     );
 }
@@ -273,7 +365,7 @@ fn vinit_written_starts_the_next_frame_where_it_points_and_damages_it_whole() {
     assert_eq!(
         run(
             &mut session,
-            &store_then_frame(),
+            &stores_then_frame(1),
             &[0, memc(VINIT, line_10 - base)]
         ),
         Outcome::Ended(Ended::Exit { code: 0 })
@@ -295,6 +387,39 @@ fn vinit_written_starts_the_next_frame_where_it_points_and_damages_it_whole() {
 }
 
 #[test]
+fn an_unaligned_display_start_shows_from_the_sixteen_bytes_it_lies_in() {
+    let mut session = archimedes();
+    let held = screen_size(&mut session);
+    call(
+        &mut session,
+        CHANGE_DYNAMIC_AREA,
+        &[2, MEMC_SCREEN_MOST - held],
+    );
+    let size = screen_size(&mut session);
+    assert_eq!(
+        size, MEMC_SCREEN_MOST,
+        "the most a MEMC machine's screen has"
+    );
+    let base = screen_base(&mut session);
+    let start = size - 8;
+    store(&mut session, base + start - 8, &[0x11; 8]);
+    store(&mut session, base + start, &[0x22; 8]);
+    show_from(&mut session, start);
+    assert_eq!(
+        run(&mut session, &a_frame(), &[]),
+        Outcome::Ended(Ended::Exit { code: 0 })
+    );
+    assert_eq!(
+        &shown(&mut session, 0)[..32],
+        [[0xFF_0000; 16], [0x00_FF00; 16]].concat(),
+        "red from the sixteen bytes the start lies in, then green"
+    );
+    for row in 0..256 {
+        assert_eq!(shown(&mut session, row).len(), 640, "row {row}");
+    }
+}
+
+#[test]
 fn a_store_into_the_frame_damages_the_lines_it_shows_on() {
     let mut session = archimedes();
     damaged(&mut session);
@@ -306,6 +431,131 @@ fn a_store_into_the_frame_damages_the_lines_it_shows_on() {
     assert_eq!(
         damaged(&mut session),
         [page_lines(line_20 - base, start - base)]
+    );
+}
+
+#[test]
+fn pointing_cinit_damages_no_more_than_a_frame_that_changes_nothing() {
+    let mut session = archimedes();
+    let mut point = |at: u32| {
+        assert_eq!(
+            run(&mut session, &stores_then_frame(1), &[0, memc(CINIT, at)]),
+            Outcome::Ended(Ended::Exit { code: 0 })
+        );
+        damaged(&mut session)
+    };
+    point(0x1000);
+    let unchanged = point(0x1000);
+    assert_eq!(point(0x2000), unchanged, "the pointer is drawn apart");
+}
+
+#[test]
+fn a_buffer_a_program_sets_repeats_down_the_display() {
+    let mut session = archimedes();
+    let base = screen_base(&mut session);
+    let at = 0x1000;
+    store(&mut session, base + at, &[0x11; LINE as usize]);
+    store(&mut session, base + at + LINE, &[0x22; LINE as usize]);
+    let two_lines = [
+        0,
+        memc(VSTART, at),
+        memc(VEND, at + 2 * LINE - 16),
+        memc(VINIT, at),
+    ];
+    assert_eq!(
+        run(&mut session, &stores_then_frame(3), &two_lines),
+        Outcome::Ended(Ended::Exit { code: 0 })
+    );
+    for (row, colour) in [
+        (0, 0xFF_0000),
+        (1, 0x00_FF00),
+        (2, 0xFF_0000),
+        (255, 0x00_FF00),
+    ] {
+        assert!(
+            shown(&mut session, row)
+                .iter()
+                .all(|&pixel| pixel == colour),
+            "row {row}"
+        );
+    }
+}
+
+#[test]
+fn a_buffer_shorter_than_a_line_is_damaged_only_where_it_is_stored_into() {
+    let mut session = archimedes();
+    let base = screen_base(&mut session);
+    let at = 0x1000;
+    let sixteen = [0, memc(VSTART, at), memc(VEND, at), memc(VINIT, at)];
+    assert_eq!(
+        run(&mut session, &stores_then_frame(3), &sixteen),
+        Outcome::Ended(Ended::Exit { code: 0 })
+    );
+    assert_eq!(damaged(&mut session), [(0, 255)], "a new latch");
+    assert_eq!(damaged(&mut session), [], "nothing stored");
+    store(&mut session, base + 3 * PAGE_SIZE, &[0x33; 4]);
+    assert_eq!(damaged(&mut session), [], "a page the buffer does not read");
+    store(&mut session, base + at, &[0x33; 4]);
+    assert_eq!(damaged(&mut session), [(0, 255)], "every line shows it");
+}
+
+#[test]
+fn lines_showing_memory_past_screen_memory_are_damaged_at_every_asking() {
+    let mut session = archimedes();
+    let (base, size) = (screen_base(&mut session), screen_size(&mut session));
+    let init = size - 0x4000;
+    let past = [
+        0,
+        memc(VSTART, 0),
+        memc(VEND, size + 0x4000 - 16),
+        memc(VINIT, init),
+    ];
+    assert_eq!(
+        run(&mut session, &stores_then_frame(3), &past),
+        Outcome::Ended(Ended::Exit { code: 0 })
+    );
+    assert_eq!(damaged(&mut session), [(0, 255)], "a new latch");
+    // The frame's bytes from 0x4000 to 0x8000 lie past screen memory.
+    let unwatched = (0x4000 / LINE, (0x8000 - 1) / LINE);
+    assert_eq!(damaged(&mut session), [unwatched], "nothing stored");
+    store(&mut session, base + init, &[0x33; 4]);
+    assert_eq!(
+        damaged(&mut session),
+        [(0, (PAGE_SIZE - 1) / LINE), unwatched],
+        "the page it starts in"
+    );
+    store(&mut session, base + 2 * PAGE_SIZE, &[0x33; 4]);
+    let round = 0x8000 + 2 * PAGE_SIZE;
+    assert_eq!(
+        damaged(&mut session),
+        [unwatched, (round / LINE, (round + PAGE_SIZE - 1) / LINE)],
+        "read again from Vstart"
+    );
+}
+
+#[test]
+fn the_first_frame_begins_from_what_the_drivers_set() {
+    let mut session = unframed();
+    let end = screen_size(&mut session) - 16;
+    let code = [
+        ENTER_OS,
+        STORE_R1,
+        STORE_R2,
+        0xE583_0000, // STR R0, [R3]
+        0xE584_0000, // STR R0, [R4]
+        EXIT,
+    ];
+    let registers = [
+        VIDC,
+        vidc_word(1, 0x00F),
+        vidc_word(1, 0x0F0),
+        memc(VEND, end),
+        memc(VEND, end - 0x100),
+    ];
+    assert_eq!(
+        run(&mut session, &code, &registers),
+        Outcome::Ended(Ended::Exit { code: 0 }),
+        "colour 1's red and Vend as the drivers set them, so each changed once"
     );
 }
 
@@ -324,22 +574,90 @@ fn the_screen_is_shown_in_vidc1_s_four_bits_a_channel_and_its_border_colour() {
 }
 
 #[test]
+fn every_depth_shows_the_drivers_colours_at_vidc1_s_four_bits_a_channel() {
+    let four_bits = |colour: u32| {
+        let [_, r, g, b] = colour.to_be_bytes();
+        u32::from_be_bytes([0, vidc1_channel(r), vidc1_channel(g), vidc1_channel(b)])
+    };
+    for mode in [0, 1, 2, 9, 12, 13, 15] {
+        let mut session = archimedes();
+        vdu(&mut session, &[22, mode]);
+        assert_eq!(
+            run(&mut session, &a_frame(), &[]),
+            Outcome::Ended(Ended::Exit { code: 0 })
+        );
+        let start = display_start(&mut session);
+        store(&mut session, start, &(0..=u8::MAX).collect::<Vec<_>>());
+        for row in 0..2 {
+            let mut drivers = Vec::new();
+            tairix_riscos_vdu::display::line(&mut session.kernel.os(), row, &mut drivers)
+                .expect("read");
+            let drivers: Vec<u32> = drivers.into_iter().map(four_bits).collect();
+            assert_eq!(shown(&mut session, row), drivers, "mode {mode}, row {row}");
+        }
+    }
+}
+
+#[test]
+fn a_program_s_border_and_cursor_colours_reach_the_view_and_the_pointer() {
+    let mut session = archimedes();
+    define_pointer(&mut session);
+    let mut code = vec![ENTER_OS, STORE_R1, STORE_R2, 0xE580_3000]; // STR R3, [R0]
+    code.extend(USER_MODE);
+    code.extend(AWAIT_FRAME);
+    code.push(EXIT);
+    let colours = [
+        VIDC,
+        vidc_word(16, 0x0F0),
+        vidc_word(17, 0xF00),
+        vidc_word(19, 0x00F),
+    ];
+    assert_eq!(
+        run(&mut session, &code, &colours),
+        Outcome::Ended(Ended::Exit { code: 0 })
+    );
+    let view = tairix_riscos_machine::display::view(&mut session.kernel.os()).expect("a screen");
+    assert_eq!(view.border, 0x00_FF00, "the border green");
+    let drawn = pointer(&mut session, &mut Vec::new());
+    assert_eq!(
+        (drawn.colours[0], drawn.colours[2]),
+        (0x00_00FF, 0xFF_0000),
+        "cursor colours 1 and 3 blue and red"
+    );
+}
+
+#[test]
+fn the_drivers_setting_of_a_colour_stands_over_a_program_s_write_waiting_for_the_frame() {
+    let mut session = archimedes();
+    // VDU 19, 1, 16, 0, 0, 255: colour 1 blue.
+    let blue = [19, 1, 16, 0, 0, 0xFF].map(|byte| 0xEF00_0000 | (WRITE_I + byte));
+    let mut code = vec![ENTER_OS, STORE_R1];
+    code.extend(blue);
+    code.extend(USER_MODE);
+    code.extend(AWAIT_FRAME);
+    code.extend([
+        0xE3A0_0001, // MOV R0, #1
+        0xE3A0_1010, // MOV R1, #16
+        0xEF00_002F, // SWI OS_ReadPalette
+        0xE58C_2000, // STR R2, [R12]
+        EXIT,
+    ]);
+    assert_eq!(
+        run(&mut session, &code, &[VIDC, vidc_word(1, 0x0F0)]),
+        Outcome::Ended(Ended::Exit { code: 0 })
+    );
+    assert_eq!(
+        result(&mut session, 0) & !0xFF,
+        0xFF00_0000,
+        "blue, not the green the program wrote before"
+    );
+}
+
+#[test]
 fn the_pointer_is_cinit_s_data_once_a_program_points_it_there() {
     let mut session = archimedes();
-    let shape = QUESTIONS + 0x100;
-    let mut block = [0u8; 10];
-    block[..6].copy_from_slice(&[0, 1, 2, 2, 0, 0]);
-    block[6..].copy_from_slice(&shape.to_le_bytes());
-    store(&mut session, QUESTIONS, &block);
-    store(&mut session, shape, &[0xFF; 4]);
-    call(&mut session, WORD, &[21, QUESTIONS]);
-    call(&mut session, BYTE, &[106, 1]);
+    define_pointer(&mut session);
     let mut pixels = Vec::new();
-    let pointer = |session: &mut Session, pixels: &mut Vec<u8>| {
-        tairix_riscos_machine::display::pointer(&mut session.kernel.os(), pixels)
-            .expect("read")
-            .expect("shown")
-    };
     let drawn = pointer(&mut session, &mut pixels);
     assert_eq!((drawn.width, drawn.height), (8, 2), "the drivers' shape");
     assert!(pixels.iter().all(|&pixel| pixel == 3));
@@ -354,7 +672,7 @@ fn the_pointer_is_cinit_s_data_once_a_program_points_it_there() {
     assert_eq!(
         run(
             &mut session,
-            &store_then_frame(),
+            &stores_then_frame(1),
             &[0, memc(CINIT, cursor - base)]
         ),
         Outcome::Ended(Ended::Exit { code: 0 })
@@ -374,9 +692,38 @@ fn the_pointer_is_cinit_s_data_once_a_program_points_it_there() {
 }
 
 #[test]
+fn the_hourglass_takes_the_cursor_until_a_program_points_cinit_again() {
+    let mut session = archimedes();
+    define_pointer(&mut session);
+    let point_cinit = [0, memc(CINIT, 0x1000)];
+    let width = |session: &mut Session| pointer(session, &mut Vec::new()).width;
+    assert_eq!(
+        run(&mut session, &stores_then_frame(1), &point_cinit),
+        Outcome::Ended(Ended::Exit { code: 0 })
+    );
+    assert_eq!(width(&mut session), 32, "Cinit's");
+    call(&mut session, HOURGLASS, &[]);
+    let mut waiting = [AWAIT_FRAME; 30].concat();
+    waiting.push(SPIN);
+    assert_eq!(run(&mut session, &waiting, &[]), Outcome::Budget);
+    assert!(
+        tairix_riscos_vdu::display::hourglass(&mut session.kernel.os()),
+        "its delay passed"
+    );
+    assert_eq!(width(&mut session), 16, "the hourglass's");
+    call(&mut session, HOURGLASS + 1, &[]);
+    assert_eq!(width(&mut session), 8, "the drivers' shape, not Cinit's");
+    assert_eq!(
+        run(&mut session, &stores_then_frame(1), &point_cinit),
+        Outcome::Ended(Ended::Exit { code: 0 })
+    );
+    assert_eq!(width(&mut session), 32, "Cinit's again");
+}
+
+#[test]
 fn user_mode_reaching_for_the_chips_aborts_as_memc_answers_it() {
     let mut session = archimedes();
-    let code = [0xE580_1000, EXIT]; // STR R1, [R0]
+    let code = [STORE_R1, EXIT];
     let outcome = run(&mut session, &code, &[VIDC, 0]);
     assert!(
         matches!(
@@ -391,27 +738,45 @@ fn user_mode_reaching_for_the_chips_aborts_as_memc_answers_it() {
 }
 
 #[test]
-fn outside_machine_mode_a_program_reaching_for_the_chips_stops_with_the_reason() {
-    let absent = tairix_riscos_machine::chips(None).expect("room for their absence");
-    let mut session = shared_session(&setup(), absent);
-    let memc = 0x0364_0000;
-    let code = [ENTER_OS, 0xE580_1000, EXIT]; // STR R1, [R0]
+fn outside_machine_mode_a_program_reaching_for_the_chips_where_nothing_is_laid_out_stops() {
+    let mut session = shared();
+    let unlaid = SHARED.stacks.undefined.end;
     assert_eq!(
-        run(&mut session, &code, &[memc, 0]),
+        run(&mut session, &[ENTER_OS, STORE_R1, EXIT], &[unlaid, 0]),
         Outcome::Unmodelled(Unmodelled::Access {
-            address: memc,
+            address: unlaid,
             write: true
         })
     );
-    let refusal = refused(&mut session, memc, true, false);
+    let refusal = refused(&mut session, unlaid, true);
     assert_eq!(
-        (refusal.register.kind, refusal.why),
-        (Kind::Vend, Why::NotMachineMode)
+        (refusal.register.kind(), refusal.why),
+        (Kind::Translator, Why::NotMachineMode)
     );
-    assert!(
-        refusal
-            .to_string()
-            .ends_with("which only machine mode models"),
-        "{refusal}"
+    assert_eq!(
+        refusal.to_string(),
+        "it wrote the logical-to-physical address translator of MEMC at &3E40000, which only machine mode models"
     );
+}
+
+#[test]
+fn outside_machine_mode_a_guard_page_and_a_read_only_page_abort_as_memory_does() {
+    let overflow = SHARED.stacks.supervisor.start - 4;
+    for (address, what) in [
+        (overflow, "the supervisor stack's guard page"),
+        (SHARED.host.start, "a host page, which only reads"),
+    ] {
+        let mut session = shared();
+        let outcome = run(&mut session, &[ENTER_OS, STORE_R1, EXIT], &[address, 0]);
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Ended(Ended::Error {
+                    number: DATA_ABORT,
+                    ..
+                })
+            ),
+            "{what}: {outcome:?}"
+        );
+    }
 }

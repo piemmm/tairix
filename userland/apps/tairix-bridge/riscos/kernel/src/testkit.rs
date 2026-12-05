@@ -17,7 +17,9 @@ use crate::input::InputEvent;
 use crate::memory::layout::{Layout, APPLICATION};
 use crate::memory::policy::Ceiling;
 use crate::memory::Bits;
-use crate::os::{len32, Config, Ending, Host, Kernel, Os, Outcome, Pulse, Regs, MILLENNIUM, SLICE};
+use crate::os::{
+    len32, Config, Ending, Host, Kernel, Model, Os, Outcome, Pulse, Regs, MILLENNIUM, SLICE,
+};
 use crate::vectors;
 
 /// Input events and the times they arrive.
@@ -172,7 +174,7 @@ const CAPTURE_CODE: u32 = APPLICATION + 0x2000;
 /// the bytes.
 const CAPTURED: u32 = APPLICATION + 0x8000;
 
-/// A session on `layout` with 256 MiB of guest RAM.
+/// A session on `layout` with 64 MiB of guest RAM.
 pub(crate) fn boot(layout: &'static Layout) -> Session {
     boot_in(layout, tairix_tz::Zone::UTC, 0)
 }
@@ -195,34 +197,43 @@ pub(crate) fn boot_with(
     seconds: u64,
     modules: &'static [&'static crate::module::Builtin],
 ) -> Session {
-    boot_made(layout, zone, seconds, modules, None, None)
+    boot_made(risc_os_5(layout), zone, seconds, modules, None, None)
 }
 
 /// A session on `layout` that does `show` before its host waits in place.
 pub(crate) fn boot_showing(layout: &'static Layout, show: crate::os::Show) -> Session {
-    boot_made(layout, tairix_tz::Zone::UTC, 0, &[], Some(show), None)
+    let zone = tairix_tz::Zone::UTC;
+    boot_made(risc_os_5(layout), zone, 0, &[], Some(show), None)
 }
 
-/// A session in machine mode modelling `machine`, in its layout with 4 MiB
-/// of RAM and no chips.
+/// A session on `layout` whose VDU drivers are `vdu`.
+pub(crate) fn boot_vdu(layout: &'static Layout, vdu: crate::output::VduDrivers) -> Session {
+    let zone = tairix_tz::Zone::UTC;
+    boot_made(risc_os_5(layout), zone, 0, &[], None, Some(vdu))
+}
+
+/// A session in machine mode modelling `machine`, in its layout with its
+/// RAM and no chips.
 pub(crate) fn boot_machine(machine: crate::machine::Machine) -> Session {
-    boot_made(
-        &crate::memory::layout::ARCHIMEDES,
-        tairix_tz::Zone::UTC,
-        0,
-        &[],
-        None,
-        Some(machine),
-    )
+    let zone = tairix_tz::Zone::UTC;
+    boot_made(Model::Machine(machine), zone, 0, &[], None, None)
+}
+
+/// RISC OS 5 in `layout`, its guest given 64 MiB.
+fn risc_os_5(layout: &'static Layout) -> Model {
+    Model::RiscOs5 {
+        layout,
+        ceiling: Ceiling::derive(256 * 1024 * 1024),
+    }
 }
 
 fn boot_made(
-    layout: &'static Layout,
+    model: Model,
     zone: tairix_tz::Zone<'static>,
     seconds: u64,
     modules: &'static [&'static crate::module::Builtin],
     show: Option<crate::os::Show>,
-    machine: Option<crate::machine::Machine>,
+    vdu: Option<crate::output::VduDrivers>,
 ) -> Session {
     let clock = Rc::new(Cell::new(0));
     let stop_after = Rc::new(Cell::new(None));
@@ -239,16 +250,11 @@ fn boot_made(
         debugging: Rc::clone(&debugging),
         epoch: MILLENNIUM + 100 * seconds,
     };
-    let ceiling = match machine {
-        Some(_) => Ceiling::of_pages(1024).expect("a ceiling of 4 MiB"),
-        None => Ceiling::derive(256 * 1024 * 1024),
-    };
     let config = Config {
-        layout,
-        ceiling,
+        model,
         memo_pages: 16,
         host: Box::new(host),
-        vdu: None,
+        vdu,
         modules,
         zone,
         desktop_font: crate::desktop::DesktopFont::SHIPPED,
@@ -256,7 +262,6 @@ fn boot_made(
         log: &tairix_log::DiscardSink,
         cache_key: tairix_hash::HashSeed::UNKEYED,
         show,
-        machine,
         chips: None,
     };
     let kernel = match Kernel::new(config) {

@@ -1,12 +1,13 @@
 //! What machine mode's integration tests share: an Archimedes's session in
-//! mode 12 with a frame shown, and a 26-bit program run in it.
+//! mode 12, before its first frame or with one shown, a session outside
+//! machine mode, and a 26-bit program run in either.
 
 #![allow(
     dead_code,
     reason = "each test crate including this uses the helpers its own tests need"
 )]
 
-use tairix_riscos_filing::session::{machine_session, Session, Setup, SLOT_BYTES};
+use tairix_riscos_filing::session::{machine_session, shared_session, Session, Setup, SLOT_BYTES};
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::os::{Ended, Fail, Outcome, Regs, Unwind};
@@ -37,12 +38,18 @@ pub fn setup() -> Setup<'static> {
     }
 }
 
-/// An Archimedes's session in mode 12, a frame shown.
-pub fn archimedes() -> Session {
+/// An Archimedes's session in mode 12, no frame yet shown.
+pub fn unframed() -> Session {
     let chips =
         tairix_riscos_machine::chips(Some(Machine::Archimedes)).expect("room for the chips");
     let mut session = machine_session(&setup(), Machine::Archimedes, chips);
     vdu(&mut session, &[22, 12]);
+    session
+}
+
+/// An Archimedes's session in mode 12, a frame shown.
+pub fn archimedes() -> Session {
+    let mut session = unframed();
     let mut code = AWAIT_FRAME.to_vec();
     code.push(EXIT);
     assert_eq!(
@@ -50,6 +57,13 @@ pub fn archimedes() -> Session {
         Outcome::Ended(Ended::Exit { code: 0 })
     );
     session
+}
+
+/// A session outside machine mode, as the front end makes one for a 26-bit
+/// program.
+pub fn shared() -> Session {
+    let absent = tairix_riscos_machine::chips(None).expect("room for their absence");
+    shared_session(&setup(), absent)
 }
 
 /// `bytes` written to the VDU drivers.
@@ -92,4 +106,9 @@ pub fn run(session: &mut Session, code: &[u32], registers: &[u32]) -> Outcome {
 /// Where screen memory begins.
 pub fn screen_base(session: &mut Session) -> u32 {
     call(session, READ_DYNAMIC_AREA, &[2]).r[0]
+}
+
+/// The bytes screen memory holds.
+pub fn screen_size(session: &mut Session) -> u32 {
+    call(session, READ_DYNAMIC_AREA, &[2]).r[1]
 }

@@ -1840,11 +1840,12 @@ fn a_parked_area_is_found_by_nothing_and_its_number_is_free_until_it_is_given_ba
     );
 }
 
-/// A session in machine mode's layout, on 4 MiB of RAM.
+/// A session in machine mode's layout, on an Archimedes's RAM.
 fn archimedes() -> Memory {
+    let machine = crate::machine::Machine::Archimedes;
     Memory::new(
-        &super::super::layout::ARCHIMEDES,
-        Ceiling::of_pages(1024).unwrap(),
+        machine.layout(),
+        Ceiling::of_pages(machine.ram_pages()).unwrap(),
     )
     .unwrap()
 }
@@ -1945,4 +1946,94 @@ fn a_machine_s_host_pages_are_its_rom_past_its_ram() {
             .all(|offset| { frame_at(&memory, 0x0200_0000 + offset) != Some(frame) }),
         "and not in physically mapped RAM"
     );
+}
+
+#[test]
+fn an_area_from_its_base_grows_past_the_size_of_its_base() {
+    let mut memory = Memory::new(&SHARED, Ceiling::derive(1024 * 1024 * 1024)).unwrap();
+    let mut guest = Recorder::new();
+    let base = layout::WINDOW_TOP;
+    let big = memory
+        .create_area(&request(base, base + 0x10_0000), &mut guest)
+        .unwrap();
+    assert_eq!(big.base, base, "a 32-bit caller's from 64 MiB up");
+    assert_eq!(
+        memory.change_area(named(big.number), 0x2000, &mut guest),
+        Ok(0x2000),
+        "grown past its base's size"
+    );
+    let top = base + base + 0x1000;
+    store(&mut memory, top, 0x77);
+    let frame = frame_at(&memory, top).unwrap();
+    assert_eq!(memory.page_map(frame), Some((top, 0)), "its page found");
+    guest.name_pages = vec![frame];
+    let claimer = Create {
+        flags: AreaFlags::NEEDS_SPECIFIC_PAGES,
+        ..request(0x1000, 0x1000)
+    };
+    let claimer = memory.create_area(&claimer, &mut guest).unwrap();
+    assert_ne!(frame_at(&memory, top), Some(frame), "its page replaced");
+    assert_eq!(word(&mut memory, top), Ok(0x77), "carrying its contents");
+    assert_eq!(
+        memory.change_area(named(big.number), -0x1000, &mut guest),
+        Ok(0x1000)
+    );
+    memory.remove_area(big.number, &mut guest).unwrap();
+    memory.remove_area(claimer.number, &mut guest).unwrap();
+}
+
+#[test]
+fn a_screen_page_that_cannot_move_down_keeps_its_place_and_its_frame() {
+    let mut memory = archimedes();
+    let mut guest = Recorder::new();
+    guest.name_pages = vec![0];
+    let screen = Create {
+        number: Some(SCREEN),
+        flags: AreaFlags::NEEDS_SPECIFIC_PAGES | AreaFlags::NOT_CACHEABLE,
+        ..request(0x1000, 0x7_8000)
+    };
+    memory.create_kernel_area(&screen, &mut guest).unwrap();
+    store(&mut memory, 0x01FF_F004, 0x55);
+    let squatter = memory.mmu.allocate(FrameKind::Memory).unwrap();
+    let access = made_access(&memory, 0x01FF_F000);
+    memory
+        .mmu
+        .map(Table::Global, 0x01FF_E000, squatter, access)
+        .unwrap();
+    let free = memory.free_pages();
+    guest.name_pages = vec![1];
+    assert_eq!(
+        memory.change_area(named(SCREEN), 0x1000, &mut guest),
+        Err(Failure {
+            error: AreaError::NotAllMoved,
+            moved: 0
+        })
+    );
+    assert_eq!(frame_at(&memory, 0x01FF_F000), Some(0), "where it was");
+    assert!(!memory.mmu.is_free(Frame::new(0)), "still its own");
+    assert_eq!(word(&mut memory, 0x01FF_F004), Ok(0x55));
+    assert_eq!(pages_of(&memory, SCREEN), 1);
+    assert_eq!(memory.free_pages(), free, "the page it named given back");
+}
+
+#[test]
+fn a_machine_s_screen_is_never_sparse_or_a_pool() {
+    let mut memory = archimedes();
+    let mut guest = Recorder::new();
+    for flags in [
+        AreaFlags::SPARSE,
+        AreaFlags::PMP | AreaFlags::NEEDS_SPECIFIC_PAGES,
+    ] {
+        let screen = Create {
+            number: Some(SCREEN),
+            flags,
+            ..request(0, 0x7_8000)
+        };
+        assert_eq!(
+            memory.create_kernel_area(&screen, &mut guest),
+            Err(AreaError::BadDynamicAreaOptions),
+            "{flags:X}"
+        );
+        assert!(memory.area_info(SCREEN).is_err(), "nothing made");
+    }
 }

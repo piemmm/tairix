@@ -48,8 +48,8 @@ use tairix_abi::window_ipc::{
 };
 use tairix_abi::window_ipc::{
     decode_riscos_applications_reply, decode_riscos_seen_reply, RegisteredApplication,
-    RiscOsChoices, RiscOsRole, RISCOS_APPLICATIONS_MAX, WINDOW_RISCOS_APPLICATIONS_REPLY_MAX,
-    WINDOW_RISCOS_SEEN_REPLY_LEN,
+    RiscOsChoices, RiscOsChoicesChange, RiscOsRole, RISCOS_APPLICATIONS_MAX,
+    WINDOW_RISCOS_APPLICATIONS_REPLY_MAX, WINDOW_RISCOS_SEEN_REPLY_LEN,
 };
 use tairix_abi::{Errno, ProcId};
 use tairix_geometry::{Point, Rect, Region};
@@ -736,7 +736,7 @@ pub enum PostedRequest {
     RevealDocument(u64),
     /// [`WindowClient::ask_riscos_applications`], answered by the token it
     /// returned, for the filetype it asks about.
-    RiscOsApplications(u64, u16),
+    RiscOsApplications(u64, tairix_abi::fs::Filetype),
     /// [`WindowClient::riscos_application_seen`], answered by the token it
     /// returned.
     RiscOsSeen(u64),
@@ -1011,7 +1011,7 @@ pub enum Answer {
         /// The token the ask was answered by.
         token: u64,
         /// The filetype asked about.
-        filetype: u16,
+        filetype: tairix_abi::fs::Filetype,
         /// Its applications, most recently seen first.
         applications: Result<Vec<RegisteredApplication>, Errno>,
     },
@@ -2878,7 +2878,8 @@ impl<T: WindowTransport> WindowClient<T> {
     ///
     /// [`HandOverOutcome::NotRunning`] is an answer rather than a refusal: it
     /// says there was no instance to reach, so the caller launches the bundle
-    /// itself.
+    /// itself. [`HandOverOutcome::Started`] says the session started one
+    /// holding the target, which only it could give a fresh instance.
     ///
     /// # Errors
     ///
@@ -2911,12 +2912,11 @@ impl<T: WindowTransport> WindowClient<T> {
     ///
     /// # Errors
     ///
-    /// [`Errno::OutOfRange`] for a filetype past `0xFFF`, or a transport
-    /// failure.
-    pub fn ask_riscos_applications(&mut self, filetype: u16) -> Result<u64, Errno> {
-        if filetype > 0xFFF {
-            return Err(Errno::OutOfRange);
-        }
+    /// A transport failure.
+    pub fn ask_riscos_applications(
+        &mut self,
+        filetype: tairix_abi::fs::Filetype,
+    ) -> Result<u64, Errno> {
         let token = self.next_token;
         self.post_own(
             0,
@@ -2948,7 +2948,7 @@ impl<T: WindowTransport> WindowClient<T> {
         Ok(token)
     }
 
-    /// Keep `choices` as what the user chose for the RISC OS application the
+    /// Make `change` to what the user chose for the RISC OS application the
     /// desktop's registry keeps under `application`, answering the token its
     /// [`Answer::RiscOsSeen`] names with the choices the registry then holds.
     ///
@@ -2958,7 +2958,7 @@ impl<T: WindowTransport> WindowClient<T> {
     pub fn remember_riscos_choices(
         &mut self,
         application: core::num::NonZeroU32,
-        choices: RiscOsChoices,
+        change: RiscOsChoicesChange,
     ) -> Result<u64, Errno> {
         let token = self.next_token;
         self.post_own(
@@ -2966,7 +2966,7 @@ impl<T: WindowTransport> WindowClient<T> {
             PostedRequest::RiscOsChoices(token),
             &WindowRequest::RememberRiscOsChoices {
                 application,
-                choices,
+                change,
             },
             Carried::Nothing,
         )?;
@@ -4262,7 +4262,7 @@ impl Target {
                 key,
                 choices,
             } => Self::Application {
-                name: owned_text(name)?,
+                name: name_or_empty(name),
                 grant,
                 writable,
                 role,
@@ -4630,4 +4630,26 @@ fn decode_delivered<T: WindowTransport>(
     }
     client.note_reported(&event);
     Ok(event)
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    /// A name travels with a delegation, which is never let go over its name.
+    #[test]
+    fn an_application_whose_name_cannot_be_kept_still_lands_its_grant() {
+        let target = Target::of(OpenTarget::Application {
+            name: &[0xFF, 0xFE],
+            grant: 9,
+            writable: false,
+            role: RiscOsRole::Run,
+            key: None,
+            choices: RiscOsChoices::default(),
+        });
+        assert!(
+            matches!(target, Ok(Target::Application { grant: 9, ref name, .. }) if name.is_empty()),
+            "{target:?}"
+        );
+    }
 }

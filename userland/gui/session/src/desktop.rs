@@ -179,8 +179,9 @@ pub enum DesktopActivation {
         path: String,
     },
     /// Run the RISC OS application folder at this absolute path with the
-    /// bundle claiming RISC OS applications, or show it where it holds no
-    /// `!Run`.
+    /// bundle claiming RISC OS applications, once the session finds off its
+    /// loop that it holds `!Run`; one holding none, or one nothing installed
+    /// runs, is shown as the folder it is.
     RunRiscOsApplication {
         /// The absolute path of the folder.
         path: String,

@@ -3131,7 +3131,7 @@ fn a_boot_file_is_read_in_the_worker_for_what_it_claims() {
     assert_eq!(
         super::boot_claims(&mut sandbox(), boot),
         Ok(tairix_icon::riscos::BootClaims {
-            filetypes: vec![0xFFF],
+            filetypes: vec![tairix_abi::fs::Filetype::from_low_bits(0xFFF)],
             resource: true,
         })
     );
@@ -3159,7 +3159,10 @@ fn a_worker_claiming_what_no_scan_could_is_not_believed() {
     assert_eq!(
         super::boot_claims(&mut scripted(answer(0, &[0xFEB, 0xFFF])), b"x"),
         Ok(tairix_icon::riscos::BootClaims {
-            filetypes: vec![0xFEB, 0xFFF],
+            filetypes: vec![
+                tairix_abi::fs::Filetype::from_low_bits(0xFEB),
+                tairix_abi::fs::Filetype::from_low_bits(0xFFF)
+            ],
             resource: false,
         })
     );

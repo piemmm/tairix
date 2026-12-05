@@ -1437,6 +1437,26 @@ fn a_type_without_a_filetype_takes_its_nearest_broader_types() {
     assert_eq!(filetype(MediaType::InodeDirectory), None);
 }
 
+/// A document's RISC OS filetype is the one its volume records, else the one
+/// its name carries after a comma, else the one RISC OS gives a file of the
+/// type its name says it holds; a name saying none of these has none.
+#[test]
+fn a_document_s_filetype_is_recorded_then_suffixed_then_implied() {
+    let draw = filetype(0xAFF);
+    assert_eq!(
+        super::document_filetype("notes.txt", Some(draw)),
+        Some(draw),
+        "what its volume records"
+    );
+    assert_eq!(super::document_filetype("Diagram,aff", None), Some(draw));
+    assert_eq!(
+        super::document_filetype("notes.txt", None),
+        Some(filetype(0xFFF)),
+        "Text, as RISC OS types text"
+    );
+    assert_eq!(super::document_filetype("ReadMe", None), None);
+}
+
 /// A file is typed by its name first and by the filetype its volume records
 /// second, so RISC OS's Data never hides a name that says more; a layout's own
 /// names, and a folder, are typed before either.

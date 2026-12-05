@@ -44,6 +44,7 @@ fn fixture() -> Fixture {
     Fixture {
         streams: STREAMS,
         pages: PAGES,
+        aperture: u64::MAX,
     }
 }
 
@@ -75,7 +76,7 @@ fn a_range_sync_keeps_the_domain_s_other_translations_at_either_stage() {
         );
         let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
         unit.enable().unwrap();
-        let domain = unit.create_domain().unwrap();
+        let domain = unit.create_domain(u64::MAX).unwrap();
         unit.attach(STREAMS[0], domain).unwrap();
         let id = domain.sixteen_bits().unwrap();
         let tag = if stage2 {
@@ -239,7 +240,7 @@ fn a_translating_entry_s_words_are_confirmed_before_word_0_makes_them_live() {
     let clock = clock();
     let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     let before = model.processed(op::CFGI_STE);
     unit.attach(STREAMS[0], domain).unwrap();
     assert_eq!(
@@ -268,7 +269,7 @@ fn a_silenced_stream_is_quiet_and_one_past_the_table_is_refused() {
     unit.silence(STREAMS[0]).unwrap();
     assert_eq!(model.access(STREAMS[0], 0x1000, true), None);
     let past = 1 << QEMU.stream_bits;
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     assert_eq!(unit.attach(past, domain), Err(IommuError::OutOfRange));
     assert_eq!(model.access(past, 0x1000, true), None);
     let mut faults = Vec::new();
@@ -289,7 +290,7 @@ fn streams_far_apart_each_link_their_own_second_level_table() {
     let clock = clock();
     let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
     unit.enable().unwrap();
-    let mut domain = Domain::new(&unit, &[], &[]).unwrap();
+    let mut domain = Domain::new(&unit, &[], &[], u64::MAX).unwrap();
     for stream in [0x0001, 0x0002, 0xFF40] {
         domain.attach(stream).unwrap();
     }
@@ -319,7 +320,7 @@ fn a_rejected_command_is_reported_and_the_queue_runs_on() {
     let clock = clock();
     let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     model.quirk(Quirks {
         reject: Some(op::TLBI_S12_VMALL),
         ..Quirks::default()
@@ -340,7 +341,7 @@ fn a_unit_that_never_completes_a_sync_confirms_nothing() {
     let clock = clock();
     let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     model.quirk(Quirks {
         stall_syncs: true,
         ..Quirks::default()
@@ -591,7 +592,7 @@ fn a_stage_1_unit_refuses_a_mapping_a_device_could_write_but_not_read() {
     );
     let clock = clock();
     let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     assert_eq!(
         unit.map(domain, 0x1000, PAGES[0], 0x1000, Access::WRITE),
         Err(IommuError::OutOfRange)
@@ -671,7 +672,7 @@ fn a_narrow_output_s_domains_start_at_level_1_over_concatenated_tables() {
             "output {output:#05b}"
         );
         unit.enable().unwrap();
-        let mut domain = Domain::new(&unit, &[], &[]).unwrap();
+        let mut domain = Domain::new(&unit, &[], &[], u64::MAX).unwrap();
         domain.attach(STREAMS[0]).unwrap();
         let iova = domain
             .map(
@@ -747,7 +748,7 @@ fn a_stream_silenced_unconfirmed_is_translated_again_when_attached_back() {
     let clock = clock();
     let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.map(domain, 0x1000, PAGES[0], 0x1000, Access::READ_WRITE)
         .unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
@@ -770,7 +771,7 @@ fn an_attach_the_unit_cannot_confirm_is_taken_back() {
     let clock = clock();
     let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.map(domain, 0x1000, PAGES[0], 0x1000, Access::READ_WRITE)
         .unwrap();
     model.quirk(Quirks {
@@ -797,7 +798,7 @@ fn an_aborted_completion_message_fails_its_sync_at_once() {
     let clock = clock();
     let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     model.quirk(Quirks {
         abort_sync_message: true,
         ..Quirks::default()

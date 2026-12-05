@@ -325,14 +325,16 @@ enum Copies {
 
 impl Copies {
     /// Where page `index` of `count` lies from `base`: its copy from the
-    /// base up, and its copy below.
-    const fn places(self, base: u32, count: u32, index: u32) -> [Option<u32>; 2] {
-        let above = base + index * PAGE_SIZE;
-        let below = base - count * PAGE_SIZE + index * PAGE_SIZE;
+    /// base up, and its copy below. Only the copies it has are worked out,
+    /// so an area from its base may be larger than the base.
+    fn places(self, base: u32, count: u32, index: u32) -> [Option<u32>; 2] {
+        let offset = index.checked_mul(PAGE_SIZE);
+        let at = |start: u32| start.checked_add(offset?);
+        let below = || at(base.checked_sub(count.checked_mul(PAGE_SIZE)?)?);
         match self {
-            Self::Above => [Some(above), None],
-            Self::Twice => [Some(above), Some(below)],
-            Self::Below => [None, Some(below)],
+            Self::Above => [at(base), None],
+            Self::Twice => [at(base), below()],
+            Self::Below => [None, below()],
         }
     }
 

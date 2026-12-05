@@ -48,6 +48,7 @@ fn fixture() -> Fixture {
     Fixture {
         streams: STREAMS,
         pages: PAGES,
+        aperture: u64::MAX,
     }
 }
 
@@ -88,7 +89,7 @@ fn a_range_sync_keeps_the_domain_s_other_translations_while_only_leaves_changed(
         );
         let unit = driven(&model, &frames, &clock);
         unit.enable().unwrap();
-        let domain = unit.create_domain().unwrap();
+        let domain = unit.create_domain(u64::MAX).unwrap();
         unit.attach(STREAMS[0], domain).unwrap();
         let iova = 0x4000_0000;
         let near = iova + 0x1000;
@@ -136,10 +137,11 @@ fn a_first_stage_unit_with_base_contexts_one_level_deep_passes_the_conformance_s
     let fixture = Fixture {
         streams: [0x10, 0x7F],
         pages: PAGES,
+        aperture: u64::MAX,
     };
     conformance::run_all(&unit, &model, &fixture);
     assert_eq!(
-        unit.attach(0x80, unit.create_domain().unwrap()),
+        unit.attach(0x80, unit.create_domain(u64::MAX).unwrap()),
         Err(IommuError::OutOfRange),
         "one table of 128 contexts is the whole directory"
     );
@@ -215,7 +217,7 @@ fn a_silenced_device_is_quiet_and_one_past_the_directory_is_refused() {
     assert_eq!(model.access(STREAMS[0], 0x1000, true), None);
     // Two levels of extended contexts resolve fifteen bits.
     let past = 1 << 15;
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     assert_eq!(unit.attach(past, domain), Err(IommuError::OutOfRange));
     assert_eq!(model.access(past, 0x1000, true), None);
     let mut faults = Vec::new();
@@ -252,7 +254,7 @@ fn a_silenced_device_whose_attach_failed_can_be_silenced_again() {
     let clock = clock();
     let unit = driven(&model, &frames, &clock);
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.silence(STREAMS[0]).unwrap();
     model.quirk(Quirks {
         stall_fences: true,
@@ -280,7 +282,7 @@ fn an_unconfirmed_block_keeps_the_device_its_domain_s_until_one_is_confirmed() {
     let clock = clock();
     let unit = driven(&model, &frames, &clock);
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
     model.quirk(Quirks {
         stall_fences: true,
@@ -309,7 +311,7 @@ fn silencing_after_an_unconfirmed_block_lets_the_domain_go_and_stays_silent() {
     let clock = clock();
     let unit = driven(&model, &frames, &clock);
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
     model.quirk(Quirks {
         stall_fences: true,
@@ -338,7 +340,7 @@ fn a_valid_context_is_replaced_only_through_an_invalid_one() {
     let clock = clock();
     let unit = driven(&model, &frames, &clock);
     unit.enable().unwrap();
-    let mut domain = Domain::new(&unit, &[], &[]).unwrap();
+    let mut domain = Domain::new(&unit, &[], &[], u64::MAX).unwrap();
     unit.silence(STREAMS[0]).unwrap();
     assert_eq!(
         model.take_forgotten(STREAMS[0]),
@@ -379,7 +381,7 @@ fn the_command_ring_wraps_where_the_unit_does() {
     let clock = clock();
     let unit = driven(&model, &frames, &clock);
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     let before = model.processed(op::IOFENCE);
     for _ in 0..CommandQueue::SLOTS {
         unit.sync(domain).unwrap();
@@ -397,7 +399,7 @@ fn devices_far_apart_each_link_their_own_tables() {
     let unit = driven(&model, &frames, &clock);
     unit.enable().unwrap();
     let live = frames.live();
-    let mut domain = Domain::new(&unit, &[], &[]).unwrap();
+    let mut domain = Domain::new(&unit, &[], &[], u64::MAX).unwrap();
     let iova = domain
         .map(
             &[FrameRun {
@@ -428,7 +430,7 @@ fn a_rejected_command_is_reported_and_the_queue_runs_on() {
     let clock = clock();
     let unit = driven(&model, &frames, &clock);
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     model.quirk(Quirks {
         reject: Some(op::IOTINVAL),
         ..Quirks::default()
@@ -454,7 +456,7 @@ fn a_unit_that_never_completes_a_fence_confirms_nothing() {
     let clock = clock();
     let unit = driven(&model, &frames, &clock);
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     model.quirk(Quirks {
         stall_fences: true,
         ..Quirks::default()
@@ -627,7 +629,7 @@ fn the_walk_is_as_shallow_as_the_physical_address_space_allows() {
         let unit = RiscvUnit::new(&model, &frames, None, &clock, Signalling::Wired).unwrap();
         assert_eq!(unit.profile().reach.input_bits, bits);
         unit.enable().unwrap();
-        let mut domain = Domain::new(&unit, &[], &[]).unwrap();
+        let mut domain = Domain::new(&unit, &[], &[], u64::MAX).unwrap();
         domain.attach(STREAMS[0]).unwrap();
         let iova = domain
             .map(
@@ -767,7 +769,7 @@ fn records_drain_as_faults_in_batches_and_an_overflow_is_acknowledged() {
     let clock = clock();
     let unit = driven(&model, &frames, &clock);
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(7, domain).unwrap();
     let (writable, readable) = (0x4000_0000, 0x4000_1000);
     unit.map(domain, writable, PAGES[0], 0x1000, Access::READ_WRITE)
@@ -843,7 +845,7 @@ fn a_first_stage_domain_maps_only_the_half_below_the_sign_bit() {
     let clock = clock();
     let unit = driven(&model, &frames, &clock);
     assert_eq!(unit.profile().reach.input_bits, 38, "Sv39");
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     let read = tairix_kernel_iommu_api::Access::READ;
     assert_eq!(
         unit.map(domain, 1 << 38, PAGES[0], 0x1000, read),
@@ -859,7 +861,7 @@ fn a_mapping_a_device_could_write_but_not_read_is_refused() {
     let model = Model::new(&frames, QEMU);
     let clock = clock();
     let unit = driven(&model, &frames, &clock);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     assert_eq!(
         unit.map(
             domain,
@@ -974,7 +976,7 @@ fn a_device_blocked_unconfirmed_is_translated_again_when_attached_back() {
     let clock = clock();
     let unit = driven(&model, &frames, &clock);
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.map(domain, 0x1000, PAGES[0], 0x1000, Access::READ_WRITE)
         .unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
@@ -997,7 +999,7 @@ fn an_attach_the_unit_cannot_confirm_is_taken_back() {
     let clock = clock();
     let unit = driven(&model, &frames, &clock);
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.map(domain, 0x1000, PAGES[0], 0x1000, Access::READ_WRITE)
         .unwrap();
     model.quirk(Quirks {
@@ -1043,7 +1045,7 @@ fn a_confined_stream_raises_only_its_own_files_identities() {
     files
         .confine_messages(STREAMS[0], DOORBELL, file, notice)
         .unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     for stream in STREAMS {
         unit.attach(stream, domain).unwrap();
     }
@@ -1076,7 +1078,7 @@ fn a_translating_stream_is_confined_at_once() {
     let clock = clock();
     let unit = driven(&model, &frames, &clock);
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
     assert_eq!(model.message(STREAMS[0], DOORBELL, 1), Err(()));
     let (file, notice) = message_file(&frames);
@@ -1106,7 +1108,7 @@ fn a_refused_confinement_can_be_made_again() {
     let clock = clock();
     let unit = driven(&model, &frames, &clock);
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
     let (file, notice) = message_file(&frames);
     frames.store_word(file + 8, 1 << 1);

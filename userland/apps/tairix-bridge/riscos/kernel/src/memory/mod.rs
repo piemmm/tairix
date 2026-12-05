@@ -85,6 +85,8 @@ pub enum MemoryError {
     Slot,
     /// The host pages are full.
     HostFull,
+    /// A device was given no addresses to answer in.
+    EmptyRange,
 }
 
 impl From<MmuError> for MemoryError {
@@ -342,7 +344,7 @@ impl Memory {
             .ok_or(MemoryError::NoMemory)?;
         self.mmu
             .attach(device, range)
-            .map_err(|_| MemoryError::NoMemory)?;
+            .map_err(|_| MemoryError::EmptyRange)?;
         self.mmu.set_guards(guards);
         Ok(())
     }
@@ -457,14 +459,6 @@ impl Memory {
     #[must_use]
     pub fn free_pages(&self) -> u32 {
         self.ceiling.pages().saturating_sub(self.mmu.used_memory())
-    }
-
-    /// Lowers the ceiling. Pages in use past it stay; growth waits until
-    /// fewer are. A machine's host pages keep their room past the RAM.
-    pub fn lower_ceiling(&mut self, bytes: u64) {
-        let rom = self.mmu.limit().saturating_sub(self.ceiling.pages());
-        self.ceiling = self.ceiling.lowered(bytes);
-        self.mmu.set_limit(self.ceiling.pages().saturating_add(rom));
     }
 
     /// Zero page's frames, for the kernel to keep its workspace in.

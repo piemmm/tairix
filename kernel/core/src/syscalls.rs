@@ -2833,7 +2833,13 @@ where
             None => block.phys_base,
             Some(translation) => {
                 match crate::sharedreg::dma_blocks(&[block]).and_then(|blocks| {
-                    translation.map(custodian.node, custodian.generation, &blocks, terms.limit)
+                    translation.map(
+                        custodian.node,
+                        custodian.generation,
+                        custodian.context,
+                        &blocks,
+                        terms.limit,
+                    )
                 }) {
                     Ok(iova) => iova,
                     // The unit could not confirm the device lost a partial
@@ -2919,7 +2925,12 @@ where
                 // A window that does not hold the whole block is never named
                 // to the device, and its mapping, if any, is undone.
                 let undone = custodian.translation().map_or(Ok(()), |translation| {
-                    translation.unmap(custodian.node, custodian.generation, device_base)
+                    translation.unmap(
+                        custodian.node,
+                        custodian.generation,
+                        custodian.context,
+                        device_base,
+                    )
                 });
                 if undone.is_err() {
                     self.surrender_hosting(hosted, console, &custodian);
@@ -3054,14 +3065,23 @@ where
         len: usize,
         reach: tairix_abi::driver::DmaReach,
     ) -> Result<CarveTerms, Errno> {
-        let (resource, driver) = {
+        let (resource, context, driver) = {
             let aspaces = self.aspaces.read();
-            (
-                aspaces.grant(caller.process(), handle),
-                aspaces.loaded_driver(caller.process()),
-            )
+            let named = aspaces
+                .grant(caller.process(), handle)
+                .ok_or(Errno::NotFound)?;
+            // A context's carve is bounded by the grant it was made from.
+            let (resource, context) = match named.dma_context() {
+                Ok((context, made_from, _)) => (
+                    aspaces
+                        .grant(caller.process(), made_from)
+                        .ok_or(Errno::NotFound)?,
+                    context,
+                ),
+                Err(_) => (named, 0),
+            };
+            (resource, context, aspaces.loaded_driver(caller.process()))
         };
-        let resource = resource.ok_or(Errno::NotFound)?;
         let constraint = dma_constraint(&resource)?;
         if len == 0 {
             return Err(Errno::LengthOutOfRange);
@@ -3076,6 +3096,10 @@ where
             return Err(Errno::PermissionDenied);
         }
         let translation = self.translation_of(&driver);
+        // Only a translated device's owner has contexts.
+        if context != 0 && translation.is_none() {
+            return Err(Errno::NotSupported);
+        }
         let hand_over =
             translation.is_none() && driver.mastered.is_none() && self.mastering.is_some();
         let custodian = match translation {
@@ -3085,6 +3109,7 @@ where
             Some((translation, output_limit)) => DmaCustodian::translated(
                 driver.node,
                 driver.generation,
+                context,
                 translation,
                 output_limit,
                 constraint.coherence,
@@ -3130,12 +3155,39 @@ where
 
     /// The translation `driver`'s node is carved through, if it is, with its
     /// unit's output limit.
+    /// The context the caller's handle `context` names: its id, the caller's
+    /// load, and the translation holding its domain.
+    fn dma_context_of(
+        &self,
+        caller: &CallerContext<'_>,
+        context: u64,
+    ) -> Result<(u32, LoadedDriver, &'static crate::iommu::Translation), Errno> {
+        let (grant, driver) = {
+            let aspaces = self.aspaces.read();
+            (
+                aspaces
+                    .grant(caller.process(), context)
+                    .ok_or(Errno::NotFound)?,
+                aspaces
+                    .loaded_driver(caller.process())
+                    .ok_or(Errno::NotFound)?,
+            )
+        };
+        // The DMA grant names the first context, as a carve taking it does.
+        let id = match grant.dma_context() {
+            Ok((id, _, _)) => id,
+            Err(_) => dma_constraint(&grant).map(|_| 0)?,
+        };
+        let (translation, _) = self.translation_of(&driver).ok_or(Errno::NotSupported)?;
+        Ok((id, driver, translation))
+    }
+
     fn translation_of(
         &self,
         driver: &LoadedDriver,
     ) -> Option<(&'static crate::iommu::Translation, u64)> {
         match driver.dma {
-            crate::iommu::DmaPath::Translated { output_limit } => self
+            crate::iommu::DmaPath::Translated { output_limit, .. } => self
                 .dma_translation
                 .map(|translation| (translation, output_limit)),
             _ => None,
@@ -3820,6 +3872,22 @@ where
                 },
             ],
         );
+    }
+
+    /// Refuse a grant just minted for `node` once it has left the tree: the
+    /// removal's walk may have passed before the mint.
+    fn keep_unless_removed(&self, node: u32) -> Result<(), Errno> {
+        if self.hw_tree.is_live(node) {
+            return Ok(());
+        }
+        let revoked = {
+            let _serial = self.revocation.lock();
+            self.revoker().revoke(&[node])
+        };
+        if revoked.grants != 0 {
+            self.audit_grants_revoked(node, revoked);
+        }
+        Err(Errno::DeviceOffline)
     }
 
     /// Record the revocation a removal of `node` made.
@@ -7957,7 +8025,13 @@ fn rehost(block: SharedChunk, custodian: &DmaCustodian, limit: u64) -> Result<u6
     match custodian.translation() {
         Some(translation) if end <= custodian.output_limit() => {
             crate::sharedreg::dma_blocks(&[block]).and_then(|blocks| {
-                translation.map(custodian.node, custodian.generation, &blocks, limit)
+                translation.map(
+                    custodian.node,
+                    custodian.generation,
+                    custodian.context,
+                    &blocks,
+                    limit,
+                )
             })
         }
         None if limit == 0 || end <= limit => Ok(block.phys_base),
@@ -10369,6 +10443,86 @@ where
             .write()
             .note_dma_freed(caller.process(), released as u64);
         Ok(0)
+    }
+
+    fn dma_context_create(
+        &self,
+        caller: &CallerContext<'_>,
+        dma: u64,
+        reach: u64,
+    ) -> SyscallResult {
+        // The dispatcher enforced `CAP_MEM_DMA`; the node and generation are
+        // the kernel's record of the caller's own load.
+        let process = caller.process();
+        let (resource, driver) = {
+            let aspaces = self.aspaces.read();
+            (
+                aspaces.grant(process, dma).ok_or(Errno::NotFound)?,
+                aspaces.loaded_driver(process).ok_or(Errno::NotFound)?,
+            )
+        };
+        dma_constraint(&resource)?;
+        let (translation, _) = self.translation_of(&driver).ok_or(Errno::NotSupported)?;
+        let bytes = translation.context_bytes(driver.node, reach)?;
+        self.aspaces
+            .write()
+            .try_charge_aspace_bytes(process, bytes)?;
+        let minted = translation
+            .create_context(driver.node, driver.generation, reach)
+            .and_then(|context| {
+                let grant = HwResource::dma_context_grant(context, dma, bytes);
+                let minted = self
+                    .aspaces
+                    .write()
+                    .mint_node_grant(process, grant, driver.node);
+                if minted.is_err() {
+                    // No grant names it, so only its owner's retirement, which
+                    // ended it already, can refuse this.
+                    let _ = translation.destroy_context(driver.node, driver.generation, context);
+                }
+                minted
+            });
+        let Ok(handle) = minted else {
+            self.aspaces.write().credit_aspace_bytes(process, bytes);
+            return minted;
+        };
+        // The grant carries the charge from here, so its revocation credits it.
+        self.keep_unless_removed(driver.node)?;
+        Ok(handle)
+    }
+
+    fn dma_context_select(&self, caller: &CallerContext<'_>, context: u64) -> SyscallResult {
+        let (id, driver, translation) = self.dma_context_of(caller, context)?;
+        translation.make_current(driver.node, driver.generation, id, &IssuingClock(self.arch))?;
+        Ok(0)
+    }
+
+    fn dma_context_end(&self, caller: &CallerContext<'_>, context: u64) -> SyscallResult {
+        let (id, driver, translation) = self.dma_context_of(caller, context)?;
+        // Ended before its handle goes, so a carve racing it finds no domain.
+        translation.destroy_context(driver.node, driver.generation, id)?;
+        self.aspaces.write().drop_grant(caller.process(), context);
+        Ok(0)
+    }
+
+    fn device_reset(&self, caller: &CallerContext<'_>) -> SyscallResult {
+        let driver = self
+            .aspaces
+            .read()
+            .loaded_driver(caller.process())
+            .ok_or(Errno::NotFound)?;
+        let (crate::iommu::DmaPath::Translated { inside: true, .. }, Some(translation)) =
+            (driver.dma, self.dma_translation)
+        else {
+            return Err(Errno::NotSupported);
+        };
+        // No thread of the caller reaches the device's registers while its
+        // bridges are stopped, nor starts work while its unit is off.
+        self.mmio_map_facility.begin_reset()?;
+        let reset =
+            translation.reset_master(driver.node, driver.generation, &IssuingClock(self.arch));
+        self.mmio_map_facility.end_reset(reset.is_ok());
+        reset.map(|()| 0)
     }
 
     fn dma_quiesced(&self, caller: &CallerContext<'_>) -> SyscallResult {
@@ -13360,17 +13514,7 @@ where
         self.aspaces
             .write()
             .mint_node_grant(caller.process(), allocation.resource(), node)?;
-        // A removal whose walk ran before the mint missed this grant.
-        if !self.hw_tree.is_live(node) {
-            let revoked = {
-                let _serial = self.revocation.lock();
-                self.revoker().revoke(&[node])
-            };
-            if revoked.grants != 0 {
-                self.audit_grants_revoked(node, revoked);
-            }
-            return Err(Errno::DeviceOffline);
-        }
+        self.keep_unless_removed(node)?;
         Ok(tairix_abi::MsiAllocation::WIRE_LEN as u64)
     }
 
@@ -16919,6 +17063,24 @@ fn build_from_bytes(
         // rather than emitted absolute, which is fail-closed but useless.
         aspaces.set_load_base(sec_id, image.load_base)?;
     }
+    // The kernel holds such a driver's device in reset, its bridges stopped,
+    // so none of its windows is mapped before a reset of it answers.
+    let held = services
+        .aspaces()
+        .read()
+        .loaded_driver(sec_id)
+        .is_some_and(|driver| {
+            matches!(
+                driver.dma,
+                crate::iommu::DmaPath::Translated { inside: true, .. }
+            )
+        });
+    if held {
+        image
+            .live
+            .with(|live| live.hold_device_windows())
+            .map_err(crate::live_producer::live_errno)?;
+    }
     Ok(ReadyToEnter {
         pre_resume: image.pre_resume,
         live: image.live,
@@ -17191,6 +17353,29 @@ fn retire_loading_child(
 
 /// The driver loaded for `node` is refused DMA: the node is behind `unit`,
 /// which translates nothing, or its record could not be read.
+/// Whether a driver may be admitted for `node`, whose DMA takes `dma`: not
+/// for a device whose own unit the kernel could not take over, which would
+/// master memory nothing confines. A device behind another's stranded unit is
+/// admitted, mastering nothing.
+fn confined(node: u32, dma: crate::iommu::DmaPath) -> Result<(), AdmitError> {
+    match dma {
+        crate::iommu::DmaPath::Stranded { unit: Some(unit) } if unit == node => {
+            Err(AdmitError::Unconfined)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The issuing CPU's monotonic clock, for the fault budget of a unit drained
+/// at its owner's requests.
+struct IssuingClock<'a, A>(&'a A);
+
+impl<A: KernelArch> tairix_kernel_iommu_api::Clock for IssuingClock<'_, A> {
+    fn now_ns(&self) -> u64 {
+        self.0.monotonic_ns(SchedulerArch::current_cpu(self.0))
+    }
+}
+
 fn audit_stranded(audit: &(dyn Sink + Sync), node: u32, unit: Option<u32>) {
     crate::audit::emit(
         audit,
@@ -17333,6 +17518,7 @@ where
         if let crate::iommu::DmaPath::Stranded { unit } = dma {
             audit_stranded(self.audit, node.id, unit);
         }
+        confined(node.id, dma)?;
         let generation = self
             .aspaces
             .write()
@@ -26896,6 +27082,67 @@ mod tests {
         build_admitted(services, sec_id, 1, &plan, &seed, &[], &[])
             .expect("prebuilt build succeeds");
         (caps, sec_id, audit)
+    }
+
+    /// A driver whose device the kernel holds in reset enters with its device
+    /// windows held, so its first register access cannot meet a stopped
+    /// bridge; any other driver's are open.
+    #[test]
+    fn a_held_device_s_driver_enters_with_its_windows_held() {
+        install_trace_filter();
+        for (dma, held) in [
+            (
+                crate::iommu::DmaPath::Translated {
+                    output_limit: u64::MAX,
+                    inside: true,
+                },
+                true,
+            ),
+            (
+                crate::iommu::DmaPath::Translated {
+                    output_limit: u64::MAX,
+                    inside: false,
+                },
+                false,
+            ),
+            (crate::iommu::DmaPath::Untranslated, false),
+        ] {
+            let plan = LoadPlan::Prebuilt {
+                rxe: alloc::borrow::Cow::Borrowed(SPAWN_RXE),
+                requested: CapabilitySet::empty(),
+            };
+            let frames: &'static FrameAllocator = crate::forever(Box::new(spawn_test_frames()));
+            let audit: &'static TestSink = crate::forever(Box::new(TestSink::new()));
+            let aspaces: &'static RwLock<AddressSpaceRegistry> =
+                crate::forever(Box::new(RwLock::new(AddressSpaceRegistry::new())));
+            let caps: &'static RwLock<CapTable> =
+                crate::forever(Box::new(RwLock::new(CapTable::new())));
+            let builder: &'static RecordingImageBuilder =
+                crate::forever(Box::new(RecordingImageBuilder::new()));
+            aspaces
+                .write()
+                .admit_driver(ProcessId(1), 0x44, dma)
+                .expect("the node has no live driver");
+            let services = leak_body_services(
+                frames,
+                audit,
+                &crate::fs::NULL_FILESYSTEM,
+                None,
+                aspaces,
+                caps,
+                builder,
+            );
+            let ready = build_admitted(services, ProcessId(1), 1, &plan, &body_seed(), &[], &[])
+                .expect("prebuilt build succeeds");
+            let mapped = ready
+                .live
+                .with(|live| live.map_device_window(0xFE00_0000, 0x1000));
+            assert_eq!(
+                mapped == Err(LiveSpaceError::Mmio(tairix_kernel_mem::MmioError::Held)),
+                held,
+                "{dma:?}"
+            );
+        }
     }
 
     /// The loading body threads the boot-installed `'static` page-table frame
@@ -37278,6 +37525,13 @@ mod tests {
         ) -> Result<(), LiveSpaceError> {
             Ok(())
         }
+        fn hold_device_windows(&mut self) -> Result<(), LiveSpaceError> {
+            Ok(())
+        }
+        fn begin_device_reset(&mut self) -> Result<(), LiveSpaceError> {
+            Ok(())
+        }
+        fn end_device_reset(&mut self, _answered: bool) {}
         fn translate_page(
             &self,
             page: Page,
@@ -39853,6 +40107,7 @@ mod tests {
                 0x44,
                 crate::iommu::DmaPath::Translated {
                     output_limit: u64::MAX,
+                    inside: false,
                 },
             )
             .expect("the node has no live driver");
@@ -39873,7 +40128,7 @@ mod tests {
             .expect("loaded")
             .generation;
         translation
-            .map(0x44, generation, &[translated_block(0x8000_0000)], 0)
+            .map(0x44, generation, 0, &[translated_block(0x8000_0000)], 0)
             .expect("the first carve makes the domain");
         let _ = h.reclaim_process_resources(ProcessId(2), DriverEnding::Clean);
         let flips: Vec<bool> = port.calls().iter().map(|call| call.1).collect();
@@ -44231,6 +44486,26 @@ mod tests {
     /// device: a grant delegated from another device's authority cannot back
     /// one, since that device's removal would never reach the child's driver.
     #[test]
+    fn a_device_whose_own_unit_is_stranded_is_refused_a_driver() {
+        use crate::iommu::DmaPath;
+        assert_eq!(
+            super::confined(7, DmaPath::Stranded { unit: Some(7) }),
+            Err(AdmitError::Unconfined)
+        );
+        for path in [
+            DmaPath::Stranded { unit: Some(8) },
+            DmaPath::Stranded { unit: None },
+            DmaPath::Untranslated,
+            DmaPath::Translated {
+                output_limit: u64::MAX,
+                inside: false,
+            },
+        ] {
+            assert_eq!(super::confined(7, path), Ok(()), "{path:?}");
+        }
+    }
+
+    #[test]
     fn hw_emit_node_refuses_a_child_backed_by_another_devices_authority() {
         install_trace_filter();
         let sink = make_sink();
@@ -45780,6 +46055,7 @@ mod tests {
             translation_over(&[0x44], tairix_kernel_iommu_api::model::Behaviour::Correct);
         let translated = crate::iommu::DmaPath::Translated {
             output_limit: u64::MAX,
+            inside: false,
         };
         let anywhere = HwResource::dma(0, 0, tairix_abi::DmaCoherence::Snooped);
         let first = scene.driver(0x44, translated, anywhere, &[CapabilityId::MEM_DMA]);
@@ -45869,6 +46145,7 @@ mod tests {
             translation_over(&[0x44], tairix_kernel_iommu_api::model::Behaviour::Correct);
         let translated = crate::iommu::DmaPath::Translated {
             output_limit: u64::MAX,
+            inside: false,
         };
         let anywhere = HwResource::dma(0, 0, tairix_abi::DmaCoherence::Snooped);
         let first = scene.driver(0x44, translated, anywhere, &[CapabilityId::MEM_DMA]);
@@ -47326,6 +47603,7 @@ mod tests {
             faults: crate::iommu::FaultSignal::Message,
             family: tairix_abi::sysinfo::DmaUnitFamily::Vtd,
             counts: crate::iommu::FaultCounts::default(),
+            requested: crate::iommu::RequestedFaults::default(),
         };
         let (translation, outcomes) = crate::iommu::Translation::started(
             alloc::vec![unit],
@@ -47577,6 +47855,7 @@ mod tests {
                 2,
                 crate::iommu::DmaPath::Translated {
                     output_limit: u64::MAX,
+                    inside: false,
                 },
             ),
             (3, crate::iommu::DmaPath::Untranslated),
@@ -47623,6 +47902,379 @@ mod tests {
         }
     }
 
+    const INSIDE: crate::iommu::DmaPath = crate::iommu::DmaPath::Translated {
+        output_limit: u64::MAX,
+        inside: true,
+    };
+    /// What the reference unit inside its master charges a context of 16 MiB.
+    const CONTEXT_REACH: u64 = 16 << 20;
+    const CONTEXT_BYTES: u64 = 16 * 1024 + PAGE_SIZE as u64;
+
+    /// The handlers over a reference unit inside its master translating node
+    /// `0x44`, task 2 the driver `admitted` names, holding a `Dma` grant,
+    /// answered with its handle and the unit; `handlers_tree` is the
+    /// handlers' own view of the tree.
+    fn context_rig(
+        sink: &'static TestSink,
+        gate: &'static ResetGate,
+        handlers_tree: Option<&'static StaticHwTree>,
+        admitted: (u32, crate::iommu::DmaPath),
+    ) -> (
+        KernelSyscallHandlers<'static, TestArch>,
+        &'static RwLock<AddressSpaceRegistry>,
+        u64,
+        &'static tairix_kernel_iommu_api::model::ModelUnit<'static>,
+    ) {
+        let (arch, table, ipc, aspaces, rng, irq) = mmio_scaffold();
+        let sched: &'static _ = crate::forever(Box::new(make_sched(arch.clone())));
+        let arch: &'static Arc<TestArch> = crate::forever(Box::new(arch));
+        let (table, ipc, aspaces, rng, irq) = (
+            crate::forever(Box::new(table)),
+            crate::forever(Box::new(ipc)),
+            crate::forever(Box::new(aspaces)),
+            crate::forever(Box::new(rng)),
+            crate::forever(Box::new(irq)),
+        );
+        let ctl: &'static UnsupportedController = crate::forever(Box::new(UnsupportedController));
+        let (translation, model, tree) =
+            translation_over(&[0x44], tairix_kernel_iommu_api::model::Behaviour::Inside);
+        let h = KernelSyscallHandlers::new(sched, table, arch, sink, irq, ctl, ipc, aspaces, rng)
+            .with_hw_tree(handlers_tree.unwrap_or(tree))
+            .with_dma_translation(translation)
+            .with_mmio_map_facility(gate);
+        let dma = aspaces
+            .write()
+            .mint_grant(
+                ProcessId(2),
+                tairix_abi::hwtree::HwResource::dma(0, 0, tairix_abi::DmaCoherence::Snooped),
+            )
+            .unwrap();
+        aspaces
+            .write()
+            .admit_driver(ProcessId(2), admitted.0, admitted.1)
+            .expect("the node has no live driver");
+        (h, aspaces, dma, model)
+    }
+
+    /// The window gate a driver's reset passes: `begin` answers each reset
+    /// begun, and how each ended is recorded.
+    struct ResetGate {
+        begin: Result<(), Errno>,
+        begun: core::sync::atomic::AtomicUsize,
+        ends: tairix_sync::SpinLock<alloc::vec::Vec<bool>>,
+    }
+
+    impl crate::devres::MmioMapFacility for ResetGate {
+        fn map_window(
+            &self,
+            _phys_base: u64,
+            _len: usize,
+            _kind: MmioMemoryKind,
+        ) -> Result<u64, Errno> {
+            Err(Errno::NotImplemented)
+        }
+        fn unmap_window(&self, _base: u64) -> Result<u64, Errno> {
+            Err(Errno::NotImplemented)
+        }
+        fn begin_reset(&self) -> Result<(), Errno> {
+            self.begun
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            self.begin
+        }
+        fn end_reset(&self, answered: bool) {
+            self.ends.lock().push(answered);
+        }
+    }
+
+    fn reset_gate(begin: Result<(), Errno>) -> &'static ResetGate {
+        crate::forever(Box::new(ResetGate {
+            begin,
+            begun: core::sync::atomic::AtomicUsize::new(0),
+            ends: tairix_sync::SpinLock::new(alloc::vec::Vec::new()),
+        }))
+    }
+
+    fn task_two(sink: &'static TestSink) -> &'static TaskCapabilities {
+        crate::forever(Box::new(make_caps_record(2, &[], sink)))
+    }
+
+    #[test]
+    fn a_context_is_made_from_the_dma_grant_and_charged_until_it_ends() {
+        let sink = make_sink();
+        let (h, aspaces, dma, model) = context_rig(sink, reset_gate(Ok(())), None, (0x44, INSIDE));
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: task_two(sink),
+        };
+        let context = h
+            .dma_context_create(&ctx, dma, CONTEXT_REACH)
+            .expect("a context");
+        assert_eq!(
+            aspaces.read().mapped_aspace_bytes(ProcessId(2)),
+            CONTEXT_BYTES
+        );
+        let (id, made_from, charged) = aspaces
+            .read()
+            .grant(ProcessId(2), context)
+            .expect("its grant")
+            .dma_context()
+            .expect("a context grant");
+        assert_ne!(id, 0, "the first context is the driver's own");
+        assert_eq!((made_from, charged), (dma, CONTEXT_BYTES));
+
+        let before = model.switches();
+        assert_eq!(h.dma_context_select(&ctx, context), Ok(0));
+        assert_eq!(model.switches(), before + 1);
+        assert_eq!(
+            h.dma_context_end(&ctx, context),
+            Err(Errno::Busy),
+            "current"
+        );
+        assert_eq!(
+            h.dma_context_select(&ctx, dma),
+            Ok(0),
+            "the DMA grant names the first context"
+        );
+        assert_eq!(
+            h.dma_context_end(&ctx, dma),
+            Err(Errno::PermissionDenied),
+            "the first ends with the driver"
+        );
+        assert!(aspaces.read().grant(ProcessId(2), dma).is_some());
+
+        assert_eq!(h.dma_context_end(&ctx, context), Ok(0));
+        assert_eq!(
+            aspaces.read().mapped_aspace_bytes(ProcessId(2)),
+            0,
+            "credited back"
+        );
+        assert_eq!(
+            h.dma_context_select(&ctx, context),
+            Err(Errno::NotFound),
+            "its handle went with it"
+        );
+    }
+
+    #[test]
+    fn a_context_past_the_address_space_limit_is_refused_and_made_nowhere() {
+        let sink = make_sink();
+        let (h, aspaces, dma, model) = context_rig(sink, reset_gate(Ok(())), None, (0x44, INSIDE));
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: task_two(sink),
+        };
+        let bound = ResourceLimit::new(CONTEXT_BYTES - 1, CONTEXT_BYTES - 1).expect("well-formed");
+        aspaces
+            .write()
+            .set_limit(ProcessId(2), LimitKind::AddressSpaceBytes, bound)
+            .unwrap();
+        let domains = model.domains();
+        assert_eq!(
+            h.dma_context_create(&ctx, dma, CONTEXT_REACH),
+            Err(Errno::OutOfRange)
+        );
+        assert_eq!(model.domains(), domains, "no domain was made");
+        assert_eq!(aspaces.read().mapped_aspace_bytes(ProcessId(2)), 0);
+    }
+
+    #[test]
+    fn a_context_on_a_unit_not_inside_its_master_or_from_another_grant_is_refused() {
+        let sink = make_sink();
+        let (h, aspaces, dma, _) = context_rig(sink, reset_gate(Ok(())), None, (0x44, INSIDE));
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: task_two(sink),
+        };
+        let window = aspaces
+            .write()
+            .mint_grant(
+                ProcessId(2),
+                tairix_abi::hwtree::HwResource::mmio(0xFE00_0000, 0x1000),
+            )
+            .unwrap();
+        assert_eq!(
+            h.dma_context_create(&ctx, window, CONTEXT_REACH),
+            Err(Errno::OutOfRange),
+            "not a DMA grant"
+        );
+        assert_eq!(h.dma_context_select(&ctx, window), Err(Errno::OutOfRange));
+        assert_eq!(
+            h.dma_context_create(&ctx, dma + 99, CONTEXT_REACH),
+            Err(Errno::NotFound)
+        );
+
+        let sink = make_sink();
+        let (arch, table, ipc, aspaces, rng, irq) = mmio_scaffold();
+        let sched = make_sched(arch.clone());
+        let ctl = UnsupportedController;
+        let (translation, _, tree) =
+            translation_over(&[0x44], tairix_kernel_iommu_api::model::Behaviour::Correct);
+        let h = KernelSyscallHandlers::new(
+            &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
+        )
+        .with_hw_tree(tree)
+        .with_dma_translation(translation);
+        let dma = aspaces
+            .write()
+            .mint_grant(
+                ProcessId(2),
+                tairix_abi::hwtree::HwResource::dma(0, 0, tairix_abi::DmaCoherence::Snooped),
+            )
+            .unwrap();
+        aspaces
+            .write()
+            .admit_driver(
+                ProcessId(2),
+                0x44,
+                crate::iommu::DmaPath::Translated {
+                    output_limit: u64::MAX,
+                    inside: false,
+                },
+            )
+            .expect("the node has no live driver");
+        let caps = make_caps_record(2, &[], sink);
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: &caps,
+        };
+        assert_eq!(
+            h.dma_context_create(&ctx, dma, CONTEXT_REACH),
+            Err(Errno::NotSupported)
+        );
+        assert_eq!(aspaces.read().mapped_aspace_bytes(ProcessId(2)), 0);
+    }
+
+    /// A removal whose revocation walked the driver's grants before its
+    /// context's was minted missed it: the mint undoes itself, crediting
+    /// the charge back.
+    #[test]
+    fn a_context_minted_for_a_node_removed_meanwhile_keeps_no_grant_or_charge() {
+        let sink = make_sink();
+        let handlers_tree: &'static StaticHwTree =
+            crate::forever(Box::new(StaticHwTree::new(1, encode_hw_snapshot(1, &[]))));
+        handlers_tree.gone.write().push(0x44);
+        let (h, aspaces, dma, _) = context_rig(
+            sink,
+            reset_gate(Ok(())),
+            Some(handlers_tree),
+            (0x44, INSIDE),
+        );
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: task_two(sink),
+        };
+        assert_eq!(
+            h.dma_context_create(&ctx, dma, CONTEXT_REACH),
+            Err(Errno::DeviceOffline)
+        );
+        assert_eq!(aspaces.read().mapped_aspace_bytes(ProcessId(2)), 0);
+        assert!(
+            aspaces.read().next_revoked_holder(None).is_none(),
+            "the revocation retired what it revoked"
+        );
+    }
+
+    /// A context's grant revoked with its node returns its charge as the
+    /// revocation retires it, and a context ended once credits once.
+    #[test]
+    fn a_revoked_context_grant_credits_its_charge_once() {
+        let sink = make_sink();
+        let (h, aspaces, dma, _) = context_rig(sink, reset_gate(Ok(())), None, (0x44, INSIDE));
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: task_two(sink),
+        };
+        let context = h.dma_context_create(&ctx, dma, CONTEXT_REACH).unwrap();
+        aspaces.write().revoke_node_grants(&[0x44]);
+        aspaces.write().drop_grant(ProcessId(2), context);
+        assert_eq!(aspaces.read().mapped_aspace_bytes(ProcessId(2)), 0);
+        assert_eq!(aspaces.write().retire_revoked(ProcessId(2)), 0);
+        assert_eq!(
+            aspaces.read().mapped_aspace_bytes(ProcessId(2)),
+            0,
+            "and nothing credited twice"
+        );
+
+        let sink = make_sink();
+        let (h, aspaces, dma, _) = context_rig(sink, reset_gate(Ok(())), None, (0x44, INSIDE));
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: task_two(sink),
+        };
+        h.dma_context_create(&ctx, dma, CONTEXT_REACH).unwrap();
+        aspaces.write().revoke_node_grants(&[0x44]);
+        assert_eq!(aspaces.write().retire_revoked(ProcessId(2)), 1);
+        assert_eq!(aspaces.read().mapped_aspace_bytes(ProcessId(2)), 0);
+    }
+
+    #[test]
+    fn a_reset_runs_with_the_driver_s_windows_held_and_reopens_them_once_answered() {
+        let sink = make_sink();
+        let gate = reset_gate(Ok(()));
+        let (h, _, _, model) = context_rig(sink, gate, None, (0x44, INSIDE));
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: task_two(sink),
+        };
+        assert_eq!(h.device_reset(&ctx), Ok(0));
+        assert_eq!(model.master_cycles().0, 1);
+        assert_eq!(*gate.ends.lock(), [true]);
+    }
+
+    #[test]
+    fn a_reset_refused_its_windows_touches_nothing() {
+        let sink = make_sink();
+        let gate = reset_gate(Err(Errno::Busy));
+        let (h, _, _, model) = context_rig(sink, gate, None, (0x44, INSIDE));
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: task_two(sink),
+        };
+        assert_eq!(h.device_reset(&ctx), Err(Errno::Busy));
+        assert_eq!(model.master_cycles().0, 0);
+        assert!(gate.ends.lock().is_empty());
+    }
+
+    /// A reset that does not bring the device back leaves its driver's
+    /// windows held.
+    #[test]
+    fn a_reset_that_fails_keeps_the_windows_held() {
+        let sink = make_sink();
+        let gate = reset_gate(Ok(()));
+        let (h, _, _, _) = context_rig(sink, gate, None, (0x45, INSIDE));
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: task_two(sink),
+        };
+        assert!(h.device_reset(&ctx).is_err(), "no such device");
+        assert_eq!(*gate.ends.lock(), [false]);
+    }
+
+    #[test]
+    fn a_reset_of_a_device_no_unit_inside_holds_is_not_supported() {
+        for dma in [
+            crate::iommu::DmaPath::Translated {
+                output_limit: u64::MAX,
+                inside: false,
+            },
+            crate::iommu::DmaPath::Untranslated,
+        ] {
+            let sink = make_sink();
+            let gate = reset_gate(Ok(()));
+            let (h, _, _, _) = context_rig(sink, gate, None, (0x44, dma));
+            let ctx = CallerContext {
+                task_id: SecTaskId(2),
+                caps: task_two(sink),
+            };
+            assert_eq!(h.device_reset(&ctx), Err(Errno::NotSupported), "{dma:?}");
+            assert_eq!(
+                gate.begun.load(core::sync::atomic::Ordering::Relaxed),
+                0,
+                "its windows were never held"
+            );
+        }
+    }
+
     #[test]
     fn a_translated_driver_s_reset_releases_nothing_from_quarantine() {
         static QUARANTINE: RecordingQuarantine = RecordingQuarantine::new();
@@ -47650,6 +48302,7 @@ mod tests {
                 0x44,
                 crate::iommu::DmaPath::Translated {
                     output_limit: u64::MAX,
+                    inside: false,
                 },
             )
             .expect("the node has no live driver");
@@ -47705,6 +48358,7 @@ mod tests {
                 0x44,
                 crate::iommu::DmaPath::Translated {
                     output_limit: u64::MAX,
+                    inside: false,
                 },
             )
             .expect("the node has no live driver");
@@ -47743,6 +48397,7 @@ mod tests {
                 0x51,
                 crate::iommu::DmaPath::Translated {
                     output_limit: u64::MAX,
+                    inside: false,
                 },
             )
             .expect("the node has no live driver");
@@ -47752,7 +48407,7 @@ mod tests {
             .expect("loaded")
             .generation;
         translation
-            .map(0x51, generation, &[translated_block(0x8000_0000)], 0)
+            .map(0x51, generation, 0, &[translated_block(0x8000_0000)], 0)
             .expect("the driver's first carve makes its domain");
         aspaces.write().note_dma_carved(ProcessId(6), 0x1000);
         assert!(model.attached(FIRST_TRANSLATED_STREAM).is_some());
@@ -47795,6 +48450,7 @@ mod tests {
                 0x52,
                 crate::iommu::DmaPath::Translated {
                     output_limit: u64::MAX,
+                    inside: false,
                 },
             )
             .expect("the node has no live driver");
@@ -47804,7 +48460,7 @@ mod tests {
             .expect("loaded")
             .generation;
         translation
-            .map(0x52, generation, &[translated_block(0x8000_0000)], 0)
+            .map(0x52, generation, 0, &[translated_block(0x8000_0000)], 0)
             .expect("the driver's first carve makes its domain");
 
         let _ = h.reclaim_process_resources(ProcessId(7), DriverEnding::Clean);
@@ -47856,19 +48512,19 @@ mod tests {
         .with_hw_tree(tree)
         .with_dma_translation(translation);
         let iova = translation
-            .map(42, 5, &[translated_block(0x8000_0000)], 0)
+            .map(42, 5, 0, &[translated_block(0x8000_0000)], 0)
             .expect("the child's driver carved");
 
         assert_eq!(h.hw_remove_node(&ctx, 42, 0), Ok(0));
         assert_eq!(model.attached(FIRST_TRANSLATED_STREAM), None);
         assert_eq!(model.domains(), 0);
         assert_eq!(
-            translation.unmap(42, 5, iova),
+            translation.unmap(42, 5, 0, iova),
             Ok(()),
             "the carve is out of the device's reach"
         );
         assert_eq!(
-            translation.map(42, 5, &[translated_block(0x9000_0000)], 0),
+            translation.map(42, 5, 0, &[translated_block(0x9000_0000)], 0),
             Err(DmaError::DeviceGone)
         );
     }
@@ -47951,19 +48607,19 @@ mod tests {
             node.push_resource(stream).expect("resource fits");
             node
         };
-        let doorbell = {
+        let with_fact = |fact| {
             let mut node = child_with(own);
-            node.push_resource(
-                tairix_abi::HwResource::msi_doorbell(0x4000_0000, 0x1000).expect("a page"),
-            )
-            .expect("resource fits");
+            node.push_resource(fact).expect("resource fits");
             node
         };
+        let doorbell = tairix_abi::HwResource::msi_doorbell(0x4000_0000, 0x1000).expect("a page");
         for (node, published) in [
             (unit, false),
             (controller, false),
             (console_claim, false),
-            (doorbell, false),
+            (with_fact(doorbell), false),
+            (with_fact(tairix_abi::HwResource::reset(7, 0)), false),
+            (with_fact(tairix_abi::HwResource::power_domain(7, 1)), false),
             (child_with(neighbour), false),
             (child_with(own), true),
         ] {
@@ -50017,6 +50673,7 @@ mod tests {
                 translated,
                 DmaPath::Translated {
                     output_limit: 1 << 39,
+                    inside: false,
                 },
             ),
             (unitless, DmaPath::Untranslated),

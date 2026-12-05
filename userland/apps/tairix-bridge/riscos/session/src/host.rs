@@ -521,14 +521,15 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
     }
 
     /// A launch of `line`, its programs on `profile` where the user chose
-    /// one: the serial its answer names, none where the model would not ask
-    /// it.
-    pub fn launch(&mut self, line: &[u8], profile: Option<Bits>) -> Option<u32> {
+    /// one, given the least slot where it `boots` an application: the serial
+    /// its answer names, none where the model would not ask it.
+    pub fn launch(&mut self, line: &[u8], profile: Option<Bits>, boots: bool) -> Option<u32> {
         let serial = self.front.launch(line)?;
         self.out.send(&Command::Launch {
             serial,
             line,
             profile,
+            boots,
         });
         Some(serial)
     }

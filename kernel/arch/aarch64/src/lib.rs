@@ -133,6 +133,8 @@ core::arch::global_asm!(include_str!("takeover.s"));
 
 pub mod backtrace;
 #[cfg(any(test, all(target_arch = "aarch64", target_os = "none")))]
+mod bcm2711_pm;
+#[cfg(any(test, all(target_arch = "aarch64", target_os = "none")))]
 mod brcm_msi;
 /// Board-discovered console model + runtime MMIO base (`plans/PI.md` P2):
 /// the one console abstraction ([`console::ConsoleModel`] — PL011 / BCM2835
@@ -268,6 +270,8 @@ pub mod video;
 /// outcomes) is host-unit-tested.
 pub mod watchdog;
 
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub mod devreset;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod entry;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]

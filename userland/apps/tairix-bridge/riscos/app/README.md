@@ -12,6 +12,15 @@ The library is host-tested:
 
 - `memory` — a session's memory divided: its worker's ceiling, the guest's
   RAM within it, the decoded pages and the slot each launch is given.
+- `opening` — what an open hands over, gathered into launches taken whole.
+- `launch` — the lines a launch runs, and the boot resources and platform an
+  isolated session starts with.
+- `launches` — a session's launches followed: the boot's and each `!Boot`'s
+  gate, each `!Boot` once per session, the copies kept to run again, and an
+  isolated session's end.
+- `offer` — the offer to run a program again in machine mode, followed by
+  its alert.
+- `kept` — the launches waiting for a session's HostFS worker.
 - `begin` — the real time and the zone a session starts with.
 - `provenance` — which session a launch runs in.
 - `screen` — a context's screen as its window shows it, the cursor and the

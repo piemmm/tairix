@@ -676,6 +676,27 @@ pub enum HwResourceKind {
     /// among the device's own. Recovered through
     /// [`HwResource::memory_region_id`].
     MemoryRegion = 18,
+    /// The node's **reset**: `base` is the node id of the node providing it,
+    /// `xlate` its index there, `len` `1`. Recovered through
+    /// [`HwResource::reset_provider`].
+    ///
+    /// A fact only discovery states, and the kernel alone acts on: it holds
+    /// a reset whose cycling would turn off a translation unit.
+    Reset = 19,
+    /// The node's **power domain**: `base` is the node id of the node
+    /// providing it, `xlate` its index there, `len` `1`. Recovered through
+    /// [`HwResource::power_domain_provider`].
+    ///
+    /// A fact only discovery states, as [`Reset`](Self::Reset) is.
+    PowerDomain = 20,
+    /// A **context of the holder's device's DMA**: `base` is its id among the
+    /// device's owner's, `xlate` the handle of the `Dma` grant it was made
+    /// from, `len` the bytes its making charged the holder. Recovered through
+    /// [`HwResource::dma_context`].
+    ///
+    /// The kernel mints it at `dma_context_create`, and a carve naming it
+    /// maps into that context's domain (`plans/GPU.md` GP9.4).
+    DmaContext = 21,
 }
 
 /// What a [`HwResourceKind::Property`] states.
@@ -957,6 +978,9 @@ impl HwResourceKind {
         Self::MsiDoorbell,
         Self::Volume,
         Self::MemoryRegion,
+        Self::Reset,
+        Self::PowerDomain,
+        Self::DmaContext,
     ];
 
     /// Raw on-wire discriminant.
@@ -988,6 +1012,9 @@ impl HwResourceKind {
             16 => Some(Self::MsiDoorbell),
             17 => Some(Self::Volume),
             18 => Some(Self::MemoryRegion),
+            19 => Some(Self::Reset),
+            20 => Some(Self::PowerDomain),
+            21 => Some(Self::DmaContext),
             _ => None,
         }
     }
@@ -1018,7 +1045,7 @@ impl HwResourceKind {
                 CapabilityId::MMIO_MAP
             }
             Self::Irq => CapabilityId::IRQ_BIND,
-            Self::Dma => CapabilityId::MEM_DMA,
+            Self::Dma | Self::DmaContext => CapabilityId::MEM_DMA,
             // Submitting to a grant-restricted call endpoint is gated by the
             // generic per-endpoint call-IPC capability; the per-endpoint
             // grant (this resource, or a DMA request line naming its
@@ -1036,7 +1063,9 @@ impl HwResourceKind {
             | Self::Property
             | Self::IommuAlias
             | Self::IommuGroup
-            | Self::MsiDoorbell => return None,
+            | Self::MsiDoorbell
+            | Self::Reset
+            | Self::PowerDomain => return None,
             // A bus-child or DMA-controller duty authorises binding a
             // reserved id, which is a privileged bind.
             Self::LinkDuty => CapabilityId::IPC_BIND_PRIVILEGED,
@@ -1764,6 +1793,96 @@ impl HwResource {
             return Err(Errno::BadMagic);
         };
         IommuStreams::new(unit, first, count).map_err(|_| Errno::BadMagic)
+    }
+
+    /// The fact that a node's reset is `index` of node `provider`
+    /// ([`HwResourceKind::Reset`]).
+    #[must_use]
+    pub fn reset(provider: u32, index: u32) -> Self {
+        Self::new_xlate(
+            HwResourceKind::Reset,
+            u64::from(provider),
+            1,
+            0,
+            u64::from(index),
+        )
+    }
+
+    /// The provider and index a [`HwResourceKind::Reset`] resource names.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::iommu_group`], for its own kind.
+    pub fn reset_provider(&self) -> Result<(u32, u32), Errno> {
+        self.provided(HwResourceKind::Reset)
+    }
+
+    /// The fact that a node's power domain is `index` of node `provider`
+    /// ([`HwResourceKind::PowerDomain`]).
+    #[must_use]
+    pub fn power_domain(provider: u32, index: u32) -> Self {
+        Self::new_xlate(
+            HwResourceKind::PowerDomain,
+            u64::from(provider),
+            1,
+            0,
+            u64::from(index),
+        )
+    }
+
+    /// The provider and index a [`HwResourceKind::PowerDomain`] resource
+    /// names.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::iommu_group`], for its own kind.
+    pub fn power_domain_provider(&self) -> Result<(u32, u32), Errno> {
+        self.provided(HwResourceKind::PowerDomain)
+    }
+
+    fn provided(&self, kind: HwResourceKind) -> Result<(u32, u32), Errno> {
+        if self.kind() != Some(kind) {
+            return Err(Errno::OutOfRange);
+        }
+        if self.capability != 0 || self.flags != 0 || self.len != 1 {
+            return Err(Errno::BadMagic);
+        }
+        match (u32::try_from(self.base), u32::try_from(self.xlate)) {
+            (Ok(provider), Ok(index)) => Ok((provider, index)),
+            _ => Err(Errno::BadMagic),
+        }
+    }
+
+    /// A context of the holder's device's DMA: id `context` among its owner's,
+    /// made from the `Dma` grant `grant`, its making having charged `bytes`
+    /// ([`HwResourceKind::DmaContext`]).
+    #[must_use]
+    pub fn dma_context_grant(context: u32, grant: u64, bytes: u64) -> Self {
+        Self::new_xlate(
+            HwResourceKind::DmaContext,
+            u64::from(context),
+            bytes,
+            0,
+            grant,
+        )
+    }
+
+    /// The id, `Dma` grant and charged bytes a [`HwResourceKind::DmaContext`]
+    /// resource names.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfRange`] for another kind, or [`Errno::BadMagic`] for
+    /// flags it does not carry or an id past 32 bits.
+    pub fn dma_context(&self) -> Result<(u32, u64, u64), Errno> {
+        if self.kind() != Some(HwResourceKind::DmaContext) {
+            return Err(Errno::OutOfRange);
+        }
+        if self.flags != 0 {
+            return Err(Errno::BadMagic);
+        }
+        let context = u32::try_from(self.base).map_err(|_| Errno::BadMagic)?;
+        Ok((context, self.xlate, self.len))
     }
 
     /// The fact that a node belongs to isolation group `group`
@@ -4187,6 +4306,53 @@ mod tests {
             HwResource::from_bytes(&wire).unwrap().iommu_aliases(),
             Err(Errno::BadMagic)
         );
+    }
+
+    #[test]
+    fn a_dma_context_grant_round_trips_needs_the_dma_capability_and_covers_nothing() {
+        let context = HwResource::dma_context_grant(3, 7, 0x8_1000);
+        assert_eq!(context.kind(), Some(HwResourceKind::DmaContext));
+        assert_eq!(
+            context.required_capability(),
+            Ok(Some(CapabilityId::MEM_DMA))
+        );
+        assert_eq!(context.dma_context(), Ok((3, 7, 0x8_1000)));
+        assert_eq!(HwResource::from_bytes(&context.to_le_bytes()), Ok(context));
+        assert!(!context.covers(&context), "no driver hands one on");
+        assert_eq!(
+            HwResource::reset(1, 0).dma_context(),
+            Err(Errno::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn a_reset_and_a_power_domain_round_trip_and_cover_nothing() {
+        let reset = HwResource::reset(7, 0);
+        let power = HwResource::power_domain(7, 1);
+        assert_eq!(reset.kind(), Some(HwResourceKind::Reset));
+        assert_eq!(power.kind(), Some(HwResourceKind::PowerDomain));
+        assert_eq!(
+            reset.required_capability(),
+            Ok(None),
+            "a fact grants nothing"
+        );
+        assert_eq!(reset.reset_provider(), Ok((7, 0)));
+        assert_eq!(power.power_domain_provider(), Ok((7, 1)));
+        assert_eq!(reset.power_domain_provider(), Err(Errno::OutOfRange));
+        assert_eq!(power.reset_provider(), Err(Errno::OutOfRange));
+        for fact in [reset, power] {
+            assert_eq!(HwResource::from_bytes(&fact.to_le_bytes()), Ok(fact));
+            assert!(!fact.covers(&fact), "no bus driver hands one to a child");
+        }
+        for (at, value) in [(2, 1u8), (4, 1), (16, 2), (12, 1)] {
+            let mut wire = reset.to_le_bytes();
+            wire[at] = value;
+            assert_eq!(
+                HwResource::from_bytes(&wire).and_then(|fact| fact.reset_provider()),
+                Err(Errno::BadMagic),
+                "byte {at}"
+            );
+        }
     }
 
     #[test]

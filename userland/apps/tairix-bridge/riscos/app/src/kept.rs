@@ -1,6 +1,7 @@
 //! Files handed over to run in a session whose HostFS worker has not started
 //! (`plans/RISCOS-EMULATOR.md` §15.3): each kept for its own session, in the
-//! order it came, until that worker takes them or the session is let go.
+//! order it came, until that worker takes them or the session is let go,
+//! when they are taken to be closed.
 
 use alloc::vec::Vec;
 
@@ -40,11 +41,6 @@ impl<F> Kept<F> {
             each(file);
         }
     }
-
-    /// The files kept for `session` let go.
-    pub fn forget(&mut self, session: SessionId) {
-        self.files.retain(|(kept, _)| *kept != session);
-    }
 }
 
 #[cfg(test)]
@@ -68,17 +64,6 @@ mod tests {
         assert_eq!(taken(&mut kept, 1), ['a', 'c', 'e']);
         assert!(taken(&mut kept, 1).is_empty(), "taken once");
         assert_eq!(taken(&mut kept, 3), ['d']);
-        assert_eq!(taken(&mut kept, 2), ['b']);
-    }
-
-    #[test]
-    fn a_session_let_go_loses_its_own_files_and_no_other_s() {
-        let mut kept = Kept::default();
-        for (session, file) in [(1, 'a'), (2, 'b'), (1, 'c')] {
-            kept.keep(session, file).unwrap();
-        }
-        kept.forget(1);
-        assert!(taken(&mut kept, 1).is_empty());
         assert_eq!(taken(&mut kept, 2), ['b']);
     }
 }

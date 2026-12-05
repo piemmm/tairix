@@ -116,6 +116,7 @@ tairix-kernel-iommu-amdvi = { path = "../iommu/amdvi", version = "=0.0.0" }
 tairix-kernel-iommu-smmuv3 = { path = "../iommu/smmuv3", version = "=0.0.0" }
 tairix-kernel-iommu-riscv = { path = "../iommu/riscv", version = "=0.0.0" }
 tairix-kernel-iommu-virtio = { path = "../iommu/virtio", version = "=0.0.0" }
+tairix-kernel-iommu-v3d = { path = "../iommu/v3d", version = "=0.0.0" }
 # The transports a virtio-iommu is driven through: its PCI function's
 # configuration windows, or its virtio-mmio slot's.
 tairix-virtio = { path = "../../lib/virtio", version = "=0.0.0" }

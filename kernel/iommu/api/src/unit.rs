@@ -174,12 +174,15 @@ pub trait IommuUnit: Sync {
     /// The unit's refusal or timeout.
     fn enable(&self) -> Result<(), IommuError>;
 
-    /// Create an empty domain.
+    /// Create an empty domain whose IOVAs all lie below `aperture`, or below
+    /// the unit's reach where that is lower. A unit sizing its tables up front
+    /// sizes them to it; one whose tables grow as they map needs none of it.
     ///
     /// # Errors
     ///
-    /// [`IommuError::Exhausted`] when the unit has no domain id or table left.
-    fn create_domain(&self) -> Result<DomainId, IommuError>;
+    /// [`IommuError::Exhausted`] when the unit has no domain id or table left,
+    /// and [`IommuError::OutOfRange`] for an aperture holding no page.
+    fn create_domain(&self, aperture: u64) -> Result<DomainId, IommuError>;
 
     /// Release a domain no stream is attached to, freeing its tables once
     /// the unit confirms no cached translation of it survives.
@@ -357,6 +360,50 @@ pub trait IommuUnit: Sync {
     fn message_files(&self) -> Option<&dyn MessageFiles> {
         None
     }
+
+    /// The unit's hold on the master it is part of, where it is one: a
+    /// unit whose domains that master's owner makes current in turn.
+    fn integrated(&self) -> Option<&dyn IntegratedUnit> {
+        None
+    }
+}
+
+/// A unit inside the one device it translates, whose reset turns it off: the
+/// kernel holds that reset and cycles it here at the device's owner's
+/// request, and the owner's domains take the device's one stream in turn.
+pub trait IntegratedUnit: Sync {
+    /// Cycle the master's reset and bring it back translating through no
+    /// domain: what was current is current no more.
+    ///
+    /// # Errors
+    ///
+    /// [`IommuError::Hardware`] where the master did not answer, its clock
+    /// not running, or reads back reaching less than the unit promised, and
+    /// [`IommuError::Unconfirmed`] where its caches did not clean; the
+    /// master is then held.
+    fn reset_master(&self) -> Result<(), IommuError>;
+
+    /// Hold the master in reset, reaching nothing: its owner ended.
+    fn hold_master(&self);
+
+    /// Move the master's `stream` from the domain translating it to `domain`
+    /// in one step, as [`IommuUnit::attach`] gives a stream no domain
+    /// translates one.
+    ///
+    /// # Errors
+    ///
+    /// As [`IommuUnit::attach`], the stream left where it was, but for
+    /// [`IommuError::Unconfirmed`]: the master's traffic did not stop, and
+    /// either domain's tables may still be walked.
+    fn switch(&self, stream: u32, domain: DomainId) -> Result<(), IommuError>;
+
+    /// The memory a domain of IOVAs below `aperture` holds while it lives:
+    /// what making one charges its owner.
+    ///
+    /// # Errors
+    ///
+    /// As [`IommuUnit::create_domain`] for the same aperture.
+    fn domain_bytes(&self, aperture: u64) -> Result<u64, IommuError>;
 }
 
 /// How a unit signals its interrupts, for a family that must be told as the

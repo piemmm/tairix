@@ -10,8 +10,8 @@ use tairix_fscopy::fixture::{Handle, Tree};
 use tairix_fscopy::tree::Roots;
 use tairix_fsmeta::preset::acorn;
 
-use super::{Given, Server};
-use crate::hostfs::protocol::{Kind, Object, Refusal, Reply, Request, Version};
+use super::{Given, Server, Unrooted};
+use crate::hostfs::protocol::{Kind, Object, Refusal, Reply, Request, Version, ROOTS_MOST};
 
 pub(super) const SEED: [u8; 16] = [3; 16];
 
@@ -185,16 +185,16 @@ fn a_root_added_later_takes_the_next_number_and_a_folder_handed_again_its_disc()
     let mut adding = server.adding();
     assert_eq!(
         adding.add_root(given(&tree, "/edit", "!Edit", false), node(7)),
-        Ok((b"!Edit".to_vec(), true))
+        Ok(b"!Edit".to_vec())
     );
     assert_eq!(
         adding.add_root(given(&tree, "/edit", "!Edit", false), node(7)),
-        Ok((b"!Edit".to_vec(), false)),
+        Ok(b"!Edit".to_vec()),
         "handed over again"
     );
     assert_eq!(
         adding.add_root(given(&tree, "/scrap", "Scrap", true), node(8)),
-        Ok((b"Scrap2".to_vec(), true)),
+        Ok(b"Scrap2".to_vec()),
         "the worker's Scrap keeps its name"
     );
     adding.commit();
@@ -236,7 +236,7 @@ fn what_an_uncommitted_launch_added_is_let_go() {
         let mut adding = server.adding();
         assert_eq!(
             adding.add_root(given(&tree, "/edit", "!Edit", false), node(7)),
-            Ok((b"!Edit".to_vec(), true))
+            Ok(b"!Edit".to_vec())
         );
         let mut whole = b"Run ".to_vec();
         let doc = tree.open_file("/Doc", false, false).expect("a file");
@@ -271,8 +271,83 @@ fn what_an_uncommitted_launch_added_is_let_go() {
     let mut adding = server.adding();
     assert_eq!(
         adding.add_root(given(&tree, "/edit", "!Edit", false), node(7)),
-        Ok((b"!Edit".to_vec(), true)),
+        Ok(b"!Edit".to_vec()),
         "handed over afresh"
+    );
+    adding.commit();
+    let Reply::Roots { discs, .. } = ask(&mut server, &Request::Roots) else {
+        panic!("the roots");
+    };
+    assert_eq!(discs, [&b"Transfer"[..], b"!Edit"], "a disc of its own");
+}
+
+/// A folder handed over again is held with the access its new grant gives:
+/// written once a write grant comes, a write grant a launch let go given
+/// back, and written no more once a read-only grant comes.
+#[test]
+fn a_folder_handed_over_again_takes_its_new_grant_s_access() {
+    let tree = Tree::new().dir("/edit");
+    let mut server = Server::new(None, vec![], SEED, 1);
+    let hand = |server: &mut Server<Handle>, writable: bool, commit: bool| {
+        let mut adding = server.adding();
+        assert_eq!(
+            adding.add_root(given(&tree, "/edit", "!Edit", writable), node(7)),
+            Ok(b"!Edit".to_vec())
+        );
+        if commit {
+            adding.commit();
+        }
+    };
+    let make = |server: &mut Server<Handle>, path: &[u8]| {
+        ask(
+            server,
+            &Request::CreateDir {
+                root: 1,
+                path,
+                load: 0,
+                exec: 0,
+            },
+        )
+    };
+    let protected = Reply::Refused(Refusal::WriteProtected);
+    hand(&mut server, false, true);
+    assert_eq!(
+        make(&mut server, b"One"),
+        protected,
+        "first handed over read-only"
+    );
+    hand(&mut server, true, false);
+    assert_eq!(make(&mut server, b"Two"), protected, "a launch let go");
+    hand(&mut server, true, true);
+    assert_ne!(
+        make(&mut server, b"Three"),
+        protected,
+        "handed over writable"
+    );
+    hand(&mut server, false, false);
+    assert_eq!(
+        make(&mut server, b"Four"),
+        protected,
+        "handed over read-only"
+    );
+    assert_eq!(tree.names("/edit"), ["Three"]);
+}
+
+/// A session holds as many discs as its roots reply may name, `Transfer`
+/// among them, and refuses one more as full.
+#[test]
+fn a_root_past_the_most_a_session_holds_is_refused_as_full() {
+    let tree = Tree::new().dir("/f");
+    let mut server = Server::new(None, vec![], SEED, 1);
+    let mut adding = server.adding();
+    let most = u64::try_from(ROOTS_MOST).expect("few");
+    for number in 1..most {
+        let added = adding.add_root(given(&tree, "/f", "!F", false), node(number));
+        assert!(added.is_ok(), "{number}: {added:?}");
+    }
+    assert_eq!(
+        adding.add_root(given(&tree, "/f", "!F", false), node(most)),
+        Err(Unrooted::Full)
     );
 }
 

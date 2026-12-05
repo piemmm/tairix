@@ -84,6 +84,24 @@ impl Vidc1 {
         core::mem::replace(&mut self.pending, [None; COLOUR_REGISTERS])
     }
 
+    /// Each register the drivers have set since they had set it `from`
+    /// times, `to` now, and the program has not written this frame, as
+    /// `shown` has it: what they set is what the program's first change of
+    /// it is from.
+    pub(crate) fn follow(
+        &mut self,
+        shown: &[Option<u32>; COLOUR_REGISTERS],
+        (from, to): (&[u32; COLOUR_REGISTERS], &[u32; COLOUR_REGISTERS]),
+    ) {
+        for (index, began) in self.began.iter_mut().enumerate() {
+            if from[index] != to[index] && self.pending[index].is_none() {
+                if let Some(word) = shown[index] {
+                    *began = colour_word(word);
+                }
+            }
+        }
+    }
+
     /// The next frame begun with each register as `shown` has it, a palette
     /// word, after the last frame's writes took effect; one no colour of the
     /// mode reads as `held`, the colour word it was last written with.

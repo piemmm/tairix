@@ -32,6 +32,7 @@ const PAGES: [u64; 2] = [0x8000_0000, 0x8000_1000];
 const FIXTURE: Fixture = Fixture {
     streams: STREAMS,
     pages: PAGES,
+    aperture: u64::MAX,
 };
 
 fn enabled<'f>(
@@ -109,7 +110,7 @@ fn a_map_is_flushed_only_on_a_unit_that_may_cache_absent_entries() {
         let function = Function(Mutex::new(None), header);
         let unit = AmdViUnit::new(&model, &frames, &clock, Some((&function, 2))).unwrap();
         unit.enable().unwrap();
-        let domain = unit.create_domain().unwrap();
+        let domain = unit.create_domain(u64::MAX).unwrap();
         unit.attach(STREAMS[0], domain).unwrap();
         let before = model.processed(model::OPCODE_PAGES);
         unit.map(domain, 0x10_0000, PAGES[0], 0x1000, Access::READ_WRITE)
@@ -133,7 +134,7 @@ fn a_range_sync_keeps_the_domain_s_other_translations() {
     let model = Model::new(&frames, model::FEATURE_INVALIDATE_ALL);
     let clock = clock();
     let unit = enabled(&model, &frames, &clock);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
     let tag = domain.sixteen_bits().unwrap();
     let iova = 0x10_0000;
@@ -160,7 +161,7 @@ fn an_attach_flushes_the_device_s_entry_and_none_of_its_domain() {
     let model = Model::new(&frames, model::FEATURE_INVALIDATE_ALL);
     let clock = clock();
     let unit = enabled(&model, &frames, &clock);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     let (pages, devices) = (
         model.processed(model::OPCODE_PAGES),
         model.processed(model::OPCODE_DEVICE),
@@ -187,7 +188,7 @@ fn a_unit_running_commands_only_once_translating_passes() {
     );
     let clock = clock();
     let unit = AmdViUnit::new(&model, &frames, &clock, None).unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[1], domain).unwrap();
     assert_eq!(
         model.processed(model::OPCODE_DEVICE),
@@ -288,7 +289,7 @@ fn a_rejected_command_is_reported_and_the_buffer_runs_on() {
     let model = Model::new(&frames, model::FEATURE_INVALIDATE_ALL);
     let clock = clock();
     let unit = enabled(&model, &frames, &clock);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
     model.quirk(Quirks {
         reject_next: Some(model::OPCODE_PAGES),
@@ -320,7 +321,7 @@ fn a_unit_that_never_confirms_leaves_the_removal_unconfirmed() {
     let model = Model::new(&frames, model::FEATURE_INVALIDATE_ALL);
     let clock = clock();
     let unit = enabled(&model, &frames, &clock);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
     model.quirk(Quirks {
         ignore_waits: true,
@@ -343,7 +344,7 @@ fn an_attach_whose_flush_is_refused_takes_its_entry_back() {
     let model = Model::new(&frames, model::FEATURE_INVALIDATE_ALL);
     let clock = clock();
     let unit = enabled(&model, &frames, &clock);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     model.quirk(Quirks {
         reject_next: Some(model::OPCODE_DEVICE),
         ..Quirks::default()
@@ -362,7 +363,7 @@ fn a_refused_access_is_decoded_cleared_and_reported_once() {
     let model = Model::new(&frames, model::FEATURE_INVALIDATE_ALL);
     let clock = clock();
     let unit = enabled(&model, &frames, &clock);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[1], domain).unwrap();
     assert_eq!(model.access(STREAMS[1], 0x4000_0123, true), None);
     assert_eq!(
@@ -554,7 +555,7 @@ fn a_frame_past_the_entry_format_s_reach_is_refused() {
     let model = Model::new(&frames, model::FEATURE_INVALIDATE_ALL);
     let clock = clock();
     let unit = enabled(&model, &frames, &clock);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     assert_eq!(
         unit.map(domain, 0x4000_0000, 1 << 52, 0x1000, Access::READ_WRITE),
         Err(IommuError::OutOfRange)
@@ -568,12 +569,12 @@ fn domain_ids_start_above_zero_and_are_reused_last() {
     let model = Model::new(&frames, model::FEATURE_INVALIDATE_ALL);
     let clock = clock();
     let unit = enabled(&model, &frames, &clock);
-    let first = unit.create_domain().unwrap();
-    let second = unit.create_domain().unwrap();
+    let first = unit.create_domain(u64::MAX).unwrap();
+    let second = unit.create_domain(u64::MAX).unwrap();
     assert_eq!((first, second), (DomainId(1), DomainId(2)));
     unit.destroy_domain(first).unwrap();
     assert_eq!(
-        unit.create_domain().unwrap(),
+        unit.create_domain(u64::MAX).unwrap(),
         DomainId(3),
         "a freed id waits its turn"
     );
@@ -855,7 +856,7 @@ fn a_silenced_device_whose_attach_failed_can_be_silenced_again() {
     let model = Model::new(&frames, model::FEATURE_INVALIDATE_ALL);
     let clock = clock();
     let unit = enabled(&model, &frames, &clock);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.silence(STREAMS[0]).unwrap();
     model.quirk(Quirks {
         ignore_waits: true,

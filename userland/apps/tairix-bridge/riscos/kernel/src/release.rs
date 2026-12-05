@@ -15,6 +15,9 @@ pub struct Release {
     pub number: &'static [u8],
     /// What `OS_Byte` 0's message brackets after the number.
     pub made: &'static [u8],
+    /// `OS_ReadSysInfo` 9's build date, none for a release with no build of
+    /// its own to date.
+    pub built: Option<&'static [u8]>,
     /// `OS_ReadSysInfo` 2's first word: the special functions chip and the
     /// I/O, memory and video controllers, a byte each.
     pub chips: u32,
@@ -26,12 +29,22 @@ pub struct Release {
 }
 
 impl Release {
-    /// `OS_Byte` 0's message: `RISC OS`, the number, then the bracketed
-    /// part.
+    /// `OS_ReadSysInfo` 9's operating system name: `RISC OS` and the number.
+    #[must_use]
+    pub fn name(&self) -> ArrayVec<u8, 40> {
+        let mut text = ArrayVec::new();
+        for part in [&b"RISC OS "[..], self.number] {
+            // The parts are fixed, and fit.
+            let _ = text.try_extend_from_slice(part);
+        }
+        text
+    }
+
+    /// `OS_Byte` 0's message: the name, then the bracketed part.
     #[must_use]
     pub fn os_byte_0(&self) -> ArrayVec<u8, 40> {
-        let mut text = ArrayVec::new();
-        for part in [&b"RISC OS "[..], self.number, b" (", self.made, b")"] {
+        let mut text = self.name();
+        for part in [&b" ("[..], self.made, b")"] {
             // The parts are fixed, and fit.
             let _ = text.try_extend_from_slice(part);
         }
@@ -44,21 +57,23 @@ impl Release {
 pub const RISC_OS_5: Release = Release {
     identifier: 0xAA,
     number: RELEASE,
-    made: b"24 Apr 2024",
+    made: BUILT_ON,
+    built: Some(BUILD_DATE),
     chips: 0xFFFF_FF00,
     numbered_modes: tairix_vdu::mode::MODE_COUNT,
     extended_modes: true,
 };
 
 /// RISC OS 3.10's, as an Archimedes in machine mode answers: its message
-/// names the emulator, its controllers are IOC, `MEMC1a` and `VIDC1a` with no
-/// special functions chip, each numbered nought, and its modes are numbered
-/// nought to 28. Another mode would program VIDC1's timing registers, which
-/// tier 1 does not model.
+/// names the emulator and it gives no build date, its controllers are IOC,
+/// `MEMC1a` and `VIDC1a` with no special functions chip, each numbered
+/// nought, and its modes are numbered nought to 28. Another mode would
+/// program VIDC1's timing registers, which tier 1 does not model.
 pub const RISC_OS_3_10: Release = Release {
     identifier: 0xA4,
     number: b"3.10",
     made: PLATFORM,
+    built: None,
     chips: 0,
     numbered_modes: 29,
     extended_modes: false,
@@ -66,8 +81,6 @@ pub const RISC_OS_3_10: Release = Release {
 
 /// The release.
 pub const RELEASE: &[u8] = b"5.30";
-/// `OS_ReadSysInfo` 9's operating system name and description.
-pub const OS_NAME: &[u8] = b"RISC OS 5.30";
 /// `OS_ReadSysInfo` 9's platform name.
 pub const PLATFORM: &[u8] = b"TAIRiX Bridge";
 /// The five-byte time the ROM was made: its files' stamp, 24 Apr 2024 at
@@ -76,25 +89,8 @@ pub const ROM_STAMP: u64 = 0x5B_56B1_7646;
 /// That time as `OS_ReadSysInfo` 9 gives the build date, in the PRM's
 /// standard date format.
 pub const BUILD_DATE: &[u8] = b"Wed,24 Apr 2024.16:29:06";
-/// That time's year, month and day.
-pub const DATE: (i64, u32, u32) = (2024, 4, 24);
-
-/// The months' short names, as a date in a message names them.
-pub const MONTHS: [&[u8; 3]; 12] = [
-    b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
-];
-
-/// The release's date as a message gives it: `24 Apr 2024`.
-#[must_use]
-pub fn date_text() -> [u8; 11] {
-    let (year, month, day) = DATE;
-    let month = MONTHS[usize::try_from(month).unwrap_or(1).clamp(1, 12) - 1];
-    let mut text = [b' '; 11];
-    tairix_digits::decimal::fill(&mut text[..2], day.into());
-    text[3..6].copy_from_slice(month);
-    tairix_digits::decimal::fill(&mut text[7..], u64::try_from(year).unwrap_or(0));
-    text
-}
+/// That time's day as a message gives it: `24 Apr 2024`.
+pub const BUILT_ON: &[u8] = BUILD_DATE.split_at(4).1.split_at(11).0;
 
 #[cfg(test)]
 mod tests {
@@ -102,7 +98,6 @@ mod tests {
 
     #[test]
     fn each_release_names_itself_as_os_byte_0_gives_it() {
-        assert_eq!(RISC_OS_5.made, &date_text(), "the date the ROM was made");
         assert_eq!(&RISC_OS_5.os_byte_0()[..], b"RISC OS 5.30 (24 Apr 2024)");
         assert_eq!(
             &RISC_OS_3_10.os_byte_0()[..],
@@ -112,8 +107,16 @@ mod tests {
     }
 
     #[test]
+    fn os_read_sys_info_9_names_each_release_and_its_build_where_it_has_one() {
+        assert_eq!(&RISC_OS_5.name()[..], b"RISC OS 5.30");
+        assert_eq!(RISC_OS_5.built, Some(BUILD_DATE));
+        assert_eq!(&RISC_OS_3_10.name()[..], b"RISC OS 3.10");
+        assert_eq!(RISC_OS_3_10.built, None);
+    }
+
+    #[test]
     fn the_dates_are_the_rom_stamp_s() {
-        let days = tairix_abi::time::days_from_civil(DATE.0, DATE.1, DATE.2)
+        let days = tairix_abi::time::days_from_civil(2024, 4, 24)
             .and_then(|days| u64::try_from(days).ok())
             .expect("a day after 1970");
         let midnight = crate::os::UNIX_EPOCH + days * crate::clock::CENTISECONDS_PER_DAY;
@@ -125,7 +128,7 @@ mod tests {
         let seconds = into_day / 100;
         let time = [seconds / 3600, seconds / 60 % 60, seconds % 60];
         assert_eq!(time, [16, 29, 6]);
-        assert_eq!(&BUILD_DATE[4..15], &date_text());
+        assert_eq!(BUILT_ON, b"24 Apr 2024", "the day the build date names");
         assert_eq!(&BUILD_DATE[16..], b"16:29:06");
     }
 }

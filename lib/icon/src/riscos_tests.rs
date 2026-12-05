@@ -26,6 +26,12 @@ fn files(boot: &str) -> Vec<String> {
     boot_sprite_files(boot.as_bytes())
 }
 
+fn types(raw: &[u16]) -> Vec<tairix_fsmeta::preset::acorn::Filetype> {
+    raw.iter()
+        .map(|&raw| tairix_fsmeta::preset::acorn::Filetype::new(raw).expect("a filetype"))
+        .collect()
+}
+
 #[test]
 fn the_run_types_a_boot_file_sets_are_its_claims_each_once() {
     let claims = boot_claims(
@@ -38,10 +44,10 @@ fn the_run_types_a_boot_file_sets_are_its_claims_each_once() {
     );
     assert_eq!(
         claims,
-        BootClaims {
-            filetypes: vec![0xFFF, 0xFEB],
+        Ok(BootClaims {
+            filetypes: types(&[0xFFF, 0xFEB]),
             resource: false,
-        }
+        })
     );
 }
 
@@ -50,17 +56,22 @@ fn an_unset_run_type_is_no_claim_and_a_bad_filetype_none_at_all() {
     let claims = boot_claims(
         b"Set Alias$@RunType_FFD x\nUnset Alias$@RunType_FFD\n\
           Set Alias$@RunType_XYZ x\nSet Alias$@RunType_1000 x\nSet Alias$@RunType_ff8 x\n",
-    );
-    assert_eq!(claims.filetypes, [0xFF8]);
+    )
+    .unwrap();
+    assert_eq!(claims.filetypes, types(&[0xFF8]));
 }
 
 #[test]
 fn a_resource_sets_the_system_or_font_path_however_it_is_guarded() {
     let fonts = boot_claims(b"If \"<Font$Path>\" = \"\" Then Set Font$Path <Obey$Dir>.\n");
-    assert!(fonts.resource);
+    assert!(fonts.unwrap().resource);
     let system = boot_claims(b"SetMacro System$Path <Obey$Dir>.\n");
-    assert!(system.resource);
-    assert!(!boot_claims(b"Set Edit$Path <Obey$Dir>.\n").resource);
+    assert!(system.unwrap().resource);
+    assert!(
+        !boot_claims(b"Set Edit$Path <Obey$Dir>.\n")
+            .unwrap()
+            .resource
+    );
 }
 
 #[test]
@@ -71,19 +82,19 @@ fn many_claims_neither_crowd_out_other_variables_nor_pass_the_bound() {
         let _ = writeln!(boot, "Set File$Type_{filetype:03X} T{filetype}");
     }
     boot.push_str("Set Font$Path <Obey$Dir>.\n");
-    let claims = boot_claims(boot.as_bytes());
+    let claims = boot_claims(boot.as_bytes()).unwrap();
     assert_eq!(claims.filetypes.len(), MAX_CLAIMS);
-    assert_eq!(claims.filetypes[0], 0);
+    assert_eq!(claims.filetypes[0].get(), 0);
     assert!(claims.resource, "read to the end");
 }
 
 #[test]
 fn an_overlong_or_binary_boot_file_claims_nothing() {
     let long = "Set Alias$@RunType_FFF x\n".repeat(MAX_BOOT_BYTES / 20);
-    assert_eq!(boot_claims(long.as_bytes()), BootClaims::default());
+    assert_eq!(boot_claims(long.as_bytes()), Ok(BootClaims::default()));
     assert_eq!(
         boot_claims(b"Set Alias$@RunType_FFF x\n\x01"),
-        BootClaims::default()
+        Ok(BootClaims::default())
     );
 }
 
@@ -549,4 +560,32 @@ fn an_application_is_rendered_through_its_key_and_never_inline() {
         Sprites::default(),
     );
     assert!(matches!(inline.resolve(&key, SIDE), Resolved::Done(None)));
+}
+
+#[test]
+fn a_file_inside_an_application_is_found_as_hostfs_finds_one() {
+    use tairix_fscopy::fixture::Tree;
+    use tairix_fscopy::tree::Roots;
+    let tree = Tree::new()
+        .dir("/Apps")
+        .dir("/Apps/!Edit")
+        .file("/Apps/!Edit/!boot,feb", b"Set Edit$Dir <Obey$Dir>")
+        .dir("/Apps/!Edit/themes")
+        .file("/Apps/!Edit/themes/!Sprites22,ff9", b"sprites")
+        .file("/Apps/!Edit/!Help", b"one")
+        .file("/Apps/!Edit/!HELP,fff", b"two")
+        .file("/Apps/!Edit/!sprites", b"one")
+        .file("/Apps/!Edit/!SPRITES,ff9", b"two");
+    let walk = |inside: &str| {
+        let app = tree
+            .open_dir("/Apps/!Edit", false)
+            .expect("the application");
+        crate::thumbnail::walk_inside(app, inside).is_some()
+    };
+    assert!(walk("!Boot"), "case and a suffix aside");
+    assert!(walk("Themes/!Sprites22"), "at every component");
+    assert!(walk("!Help"), "an exact spelling first");
+    assert!(!walk("!Sprites"), "two alike ignoring case is no answer");
+    assert!(!walk("!Missing"));
+    assert!(!walk("../!Edit/!Help"), "nothing outside the folder");
 }

@@ -155,6 +155,8 @@ pub const ARCHIMEDES_PHYSICAL: Range<u32> = 0x0200_0000..0x0300_0000;
 pub const MEMC_SCREEN_MOST: u32 = 480 * 1024;
 /// The RAM a lone `MEMC1a` addresses: 128 pages of 32 KiB.
 pub const MEMC_RAM: u32 = 128 * 32 * 1024;
+/// The bytes MEMC's video DMA address generators reach, from frame zero.
+pub const MEMC_DMA_REACH: u32 = 0x8_0000;
 
 /// Machine mode's layout: an Archimedes's under RISC OS 3.1, as the VLSI ARM
 /// family data manual maps MEMC's space. Logical RAM is the bottom 32 MiB:
@@ -179,7 +181,7 @@ pub static ARCHIMEDES: Layout = Layout {
     areas: 0x0100_0000..0x0180_0000,
     screen: Some(ARCHIMEDES_PHYSICAL.start - MEMC_SCREEN_MOST..ARCHIMEDES_PHYSICAL.start),
     physical: Some(ARCHIMEDES_PHYSICAL),
-    dma_frames: 0x8_0000 / tairix_riscos_arm::mmu::PAGE_SIZE,
+    dma_frames: MEMC_DMA_REACH / tairix_riscos_arm::mmu::PAGE_SIZE,
 };
 
 #[cfg(test)]

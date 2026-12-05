@@ -18,12 +18,12 @@ use tairix_fscopy::fixture::{Handle, Tree};
 use tairix_fscopy::tree::Roots;
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::machine::{Chips, Machine};
-use tairix_riscos_kernel::memory::layout::{Layout, APPLICATION, RISC_OS_5, SHARED};
+use tairix_riscos_kernel::memory::layout::{APPLICATION, RISC_OS_5, SHARED};
 use tairix_riscos_kernel::memory::policy::Ceiling;
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{
-    Config, Ending, Fail, Host, Kernel, Os, Outcome, Pulse, Regs, Wait, MILLENNIUM,
+    Config, Ending, Fail, Host, Kernel, Model, Os, Outcome, Pulse, Regs, Wait, MILLENNIUM,
 };
 use tairix_riscos_kernel::output::VduDrivers;
 use tairix_riscos_kernel::relay::{Relayed, Side};
@@ -233,12 +233,20 @@ impl Session {
 }
 
 /// The RAM a test's session outside machine mode may grow to.
-const RAM_MOST: u64 = 256 * 1024 * 1024;
+pub const RAM_MOST: u64 = 256 * 1024 * 1024;
 
 /// A session made as `setup` says, its application slot current.
 #[must_use]
 pub fn session(setup: &Setup<'_>) -> Session {
-    made(setup, &RISC_OS_5, Ceiling::derive(RAM_MOST), None, None)
+    let ceiling = Ceiling::derive(RAM_MOST);
+    made(
+        setup,
+        Model::RiscOs5 {
+            layout: &RISC_OS_5,
+            ceiling,
+        },
+        None,
+    )
 }
 
 /// A session made as `setup` says in machine mode, modelling `machine`
@@ -246,8 +254,7 @@ pub fn session(setup: &Setup<'_>) -> Session {
 /// current.
 #[must_use]
 pub fn machine_session(setup: &Setup<'_>, machine: Machine, chips: Chips) -> Session {
-    let ceiling = Ceiling::of_pages(machine.ram_pages()).expect("its RAM");
-    made(setup, machine.layout(), ceiling, Some(machine), Some(chips))
+    made(setup, Model::Machine(machine), Some(chips))
 }
 
 /// A session made as `setup` says in the shared session's layout, as the
@@ -255,16 +262,18 @@ pub fn machine_session(setup: &Setup<'_>, machine: Machine, chips: Chips) -> Ses
 /// absence, there. Its 26-bit application slot is current.
 #[must_use]
 pub fn shared_session(setup: &Setup<'_>, chips: Chips) -> Session {
-    made(setup, &SHARED, Ceiling::derive(RAM_MOST), None, Some(chips))
+    let ceiling = Ceiling::derive(RAM_MOST);
+    made(
+        setup,
+        Model::RiscOs5 {
+            layout: &SHARED,
+            ceiling,
+        },
+        Some(chips),
+    )
 }
 
-fn made(
-    setup: &Setup<'_>,
-    layout: &'static Layout,
-    ceiling: Ceiling,
-    machine: Option<Machine>,
-    chips: Option<Chips>,
-) -> Session {
+fn made(setup: &Setup<'_>, model: Model, chips: Option<Chips>) -> Session {
     let clock = Rc::new(Cell::new(0));
     let words = Rc::new(Cell::new(None));
     let timed = Rc::new(Cell::new(false));
@@ -280,10 +289,9 @@ fn made(
     })));
     let parking = Rc::new(Cell::new(false));
     let parked: Parked = Rc::new(RefCell::new(None));
-    let bits = layout.kernel_bits();
+    let bits = model.layout().kernel_bits();
     let config = Config {
-        layout,
-        ceiling,
+        model,
         memo_pages: 16,
         host: Box::new(ScriptHost {
             clock: Rc::clone(&clock),
@@ -303,7 +311,6 @@ fn made(
         log: &tairix_log::DiscardSink,
         cache_key: tairix_hash::HashSeed::UNKEYED,
         show: None,
-        machine,
         chips,
     };
     let mut kernel = Kernel::new(config).expect("a kernel");

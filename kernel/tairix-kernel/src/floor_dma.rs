@@ -45,9 +45,10 @@ pub fn translator(
 ) -> Result<Option<DmaTranslator>, &'static str> {
     let translation = ctx.dma_translation();
     match translation.map(|translation| (translation, translation.dma_path(node.id()))) {
-        Some((translation, DmaPath::Translated { output_limit })) => Ok(Some(DmaTranslator {
+        Some((translation, DmaPath::Translated { output_limit, .. })) => Ok(Some(DmaTranslator {
             node: node.id(),
             generation: KERNEL_OWNER,
+            context: 0,
             domains: translation,
             output_limit,
         })),

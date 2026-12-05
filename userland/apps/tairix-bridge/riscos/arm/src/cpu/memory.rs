@@ -1,7 +1,8 @@
 //! The instructions that reach memory. Every access goes through the
 //! profile's alignment rule and then the bus; an instruction that aborts
 //! changes no register, so it can be restarted, as the base-restored abort
-//! model both profiles share requires.
+//! model both profiles share requires. The accesses it made before the one
+//! refused stand.
 
 use super::alu::shift_immediate;
 use super::execute::{sext16, sext8};
@@ -513,6 +514,7 @@ impl Cpu {
                 Err(aborted) => self.aborted(&aborted),
             };
         };
+        // Cleared whether or not the store is then refused.
         let held = self.exclusive.take() == Some(address);
         if held {
             let stored = self

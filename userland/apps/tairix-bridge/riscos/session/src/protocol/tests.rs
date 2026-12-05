@@ -138,6 +138,7 @@ fn every_command_decodes_to_itself() {
             serial: 5,
             line: &line,
             profile: None,
+            boots: true,
         },
         Command::Quit { context: 4 },
     ] {
@@ -147,12 +148,13 @@ fn every_command_decodes_to_itself() {
 }
 
 #[test]
-fn a_launch_carries_its_profile_and_names_none_outside_the_set() {
-    for profile in [Some(Bits::Bit26), Some(Bits::Bit32)] {
+fn a_launch_says_whether_it_runs_a_boot_and_nothing_else() {
+    for boots in [false, true] {
         let launch = Command::Launch {
             serial: 6,
-            line: b"Run HostFS::!Edit.$.!Run",
-            profile,
+            line: b"Run HostFS::!Edit.$.!Boot",
+            profile: None,
+            boots,
         };
         assert_eq!(Command::decode(&command_bytes(&launch)), Ok(launch));
     }
@@ -160,6 +162,29 @@ fn a_launch_carries_its_profile_and_names_none_outside_the_set() {
         serial: 5,
         line: b"Go",
         profile: None,
+        boots: false,
+    });
+    // After its tag and serial.
+    bytes[5] = 2;
+    assert_eq!(Command::decode(&bytes), Err(WireError::Malformed));
+}
+
+#[test]
+fn a_launch_carries_its_profile_and_names_none_outside_the_set() {
+    for profile in [Some(Bits::Bit26), Some(Bits::Bit32)] {
+        let launch = Command::Launch {
+            serial: 6,
+            line: b"Run HostFS::!Edit.$.!Run",
+            profile,
+            boots: false,
+        };
+        assert_eq!(Command::decode(&command_bytes(&launch)), Ok(launch));
+    }
+    let mut bytes = command_bytes(&Command::Launch {
+        serial: 5,
+        line: b"Go",
+        profile: None,
+        boots: false,
     });
     let at = bytes.len() - b"Go".len() - BYTES_PREFIX - 1;
     for unknown in [3, 26, 32, 0xFF] {
@@ -626,11 +651,13 @@ fn fields_outside_their_bounds_are_refused() {
             serial: 1,
             line: &long_line,
             profile: None,
+            boots: false,
         },
         Command::Launch {
             serial: 1,
             line: b"Run\rx",
             profile: None,
+            boots: false,
         },
         Command::Input {
             context: 1,
@@ -739,6 +766,7 @@ fn the_largest_start_is_the_largest_payload_and_a_relay_fits_it() {
         serial: u32::MAX,
         line: &line,
         profile: Some(Bits::Bit32),
+        boots: false,
     };
     assert!(command_bytes(&launch).len() <= PAYLOAD_MOST);
 }

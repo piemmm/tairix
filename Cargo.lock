@@ -1738,7 +1738,6 @@ dependencies = [
  "tairix-browse",
  "tairix-buildcfg",
  "tairix-caps",
- "tairix-collections",
  "tairix-colour",
  "tairix-controls",
  "tairix-cursor",
@@ -2285,7 +2284,19 @@ dependencies = [
 name = "tairix-drv-display-v3d"
 version = "0.0.0"
 dependencies = [
+ "tairix-codegen",
+ "tairix-collections",
+ "tairix-drv-display-v3d",
  "tairix-fuzzseed",
+ "tairix-gpu",
+ "tairix-inline",
+ "tairix-log",
+ "tairix-mix",
+ "tairix-sandbox",
+ "tairix-shaderir",
+ "tairix-shaders",
+ "tairix-spirv",
+ "tairix-util",
 ]
 
 [[package]]
@@ -3314,6 +3325,7 @@ dependencies = [
  "tairix-colour",
  "tairix-crc32c",
  "tairix-font",
+ "tairix-fscopy",
  "tairix-fsmeta",
  "tairix-fuzzseed",
  "tairix-geometry",
@@ -3656,6 +3668,7 @@ dependencies = [
  "tairix-kernel-iommu-api",
  "tairix-kernel-iommu-riscv",
  "tairix-kernel-iommu-smmuv3",
+ "tairix-kernel-iommu-v3d",
  "tairix-kernel-iommu-virtio",
  "tairix-kernel-iommu-vtd",
  "tairix-kernel-ipc",
@@ -3733,6 +3746,18 @@ dependencies = [
  "tairix-collections",
  "tairix-dma-barrier",
  "tairix-hash",
+ "tairix-inline",
+ "tairix-kernel-iommu-api",
+ "tairix-sync",
+]
+
+[[package]]
+name = "tairix-kernel-iommu-v3d"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-arch-api",
+ "tairix-dma-barrier",
  "tairix-inline",
  "tairix-kernel-iommu-api",
  "tairix-sync",

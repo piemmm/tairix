@@ -9,9 +9,11 @@
 //! - [`kept`]: files handed over for a session before its HostFS worker
 //!   started.
 //! - [`launch`]: what a launch runs in its session.
+//! - [`launches`]: a session's launches as the front end follows them.
 //! - [`memory`]: how a session's memory is divided between its guest and
 //!   its worker.
 //! - [`offer`]: the offer to run a program again in machine mode.
+//! - [`opening`]: what an open hands over, gathered into launches.
 //! - [`pacing`]: how a session's sound is paced, and when its speaker's
 //!   notices are watched.
 //! - [`provenance`]: which session a launch runs in.
@@ -35,8 +37,10 @@ pub mod events;
 pub mod input;
 pub mod kept;
 pub mod launch;
+pub mod launches;
 pub mod memory;
 pub mod offer;
+pub mod opening;
 pub mod pacing;
 pub mod provenance;
 pub mod screen;

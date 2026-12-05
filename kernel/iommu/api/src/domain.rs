@@ -75,10 +75,11 @@ struct Mapping {
 impl<'u> Domain<'u> {
     /// A new domain on `unit`, keeping every window in `identity` mapped at
     /// its own address (firmware reserved windows its streams still need),
-    /// and handing out no IOVA in `reserved` (what the unit claims for the
-    /// streams it will translate, [`IommuUnit::reserved_iova`]). Windows of
-    /// one access that overlap or touch are mapped as one, since firmware may
-    /// name a window twice.
+    /// handing out no IOVA in `reserved` (what the unit claims for the
+    /// streams it will translate, [`IommuUnit::reserved_iova`]), and none at
+    /// or past `aperture` or the unit's reach. Windows of one access that
+    /// overlap or touch are mapped as one, since firmware may name a window
+    /// twice.
     ///
     /// # Errors
     ///
@@ -90,13 +91,15 @@ impl<'u> Domain<'u> {
         unit: &'u dyn IommuUnit,
         identity: &[IdentityWindow],
         reserved: &[Range<u64>],
+        aperture: u64,
     ) -> Result<Self, IommuError> {
         let profile = unit.profile();
-        let input_end = if profile.reach.input_bits >= 64 {
+        let reach_end = if profile.reach.input_bits >= 64 {
             !(IO_PAGE_SIZE - 1)
         } else {
             1u64 << profile.reach.input_bits
         };
+        let input_end = reach_end.min(aperture & !(IO_PAGE_SIZE - 1));
         let output_limit = profile.reach.output_limit();
         if identity
             .iter()
@@ -127,7 +130,7 @@ impl<'u> Domain<'u> {
             IovaError::Exhausted => IommuError::Exhausted,
             _ => IommuError::OutOfRange,
         })?;
-        let id = unit.create_domain()?;
+        let id = unit.create_domain(input_end)?;
         let domain = Self {
             unit,
             id,
@@ -195,6 +198,58 @@ impl<'u> Domain<'u> {
             self.streams.push(stream);
         }
         attached
+    }
+
+    /// Block `stream` and stop translating it here, once the unit confirms no
+    /// cached translation of it survives; a stream this domain does not hold
+    /// is left alone.
+    ///
+    /// # Errors
+    ///
+    /// The unit's refusal, or [`IommuError::Unconfirmed`], after which the
+    /// stream still counts as this domain's until a later detach confirms it.
+    pub fn detach(&mut self, stream: u32) -> Result<(), IommuError> {
+        let Some(at) = self.streams.iter().position(|&held| held == stream) else {
+            return Ok(());
+        };
+        self.unit.block(stream)?;
+        self.streams.swap_remove(at);
+        Ok(())
+    }
+
+    /// Move `stream` from this domain to `to` in one step, through a unit
+    /// inside its master: how another of the master's domains comes to
+    /// translate it.
+    ///
+    /// # Errors
+    ///
+    /// [`IommuError::OutOfRange`] where this domain does not hold `stream`,
+    /// `to` is another unit's, or the unit is not inside its master;
+    /// [`IommuError::Exhausted`] when `to` cannot record the stream; the
+    /// unit's refusal, the stream left here. An [`IommuError::Unconfirmed`]
+    /// move counts it as both domains', since the unit may walk either's
+    /// tables for it.
+    pub fn hand_over(&mut self, stream: u32, to: &mut Self) -> Result<(), IommuError> {
+        let at = self
+            .streams
+            .iter()
+            .position(|&held| held == stream)
+            .ok_or(IommuError::OutOfRange)?;
+        if !core::ptr::addr_eq(self.unit, to.unit) {
+            return Err(IommuError::OutOfRange);
+        }
+        let integrated = self.unit.integrated().ok_or(IommuError::OutOfRange)?;
+        to.streams
+            .try_reserve(1)
+            .map_err(|_| IommuError::Exhausted)?;
+        let moved = integrated.switch(stream, to.id);
+        if matches!(moved, Ok(()) | Err(IommuError::Unconfirmed)) && !to.streams.contains(&stream) {
+            to.streams.push(stream);
+        }
+        if moved.is_ok() {
+            self.streams.swap_remove(at);
+        }
+        moved
     }
 
     /// Map `runs`, largest first, back to back at one IOVA ending at most at

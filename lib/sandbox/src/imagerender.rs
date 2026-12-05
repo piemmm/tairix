@@ -608,13 +608,13 @@ fn handle_boot_claims(request: &[u8]) -> Result<Vec<u8>, IconRefusal> {
     if !r.is_exhausted() {
         return Err(IconRefusal::MalformedRequest);
     }
-    let claims = tairix_icon::riscos::boot_claims(boot);
+    let claims = tairix_icon::riscos::boot_claims(boot).map_err(|_| IconRefusal::Unrenderable)?;
     let mut w = Writer::new();
     w.u8(REPLY_BOOT_CLAIMS);
     w.u8(u8::from(claims.resource));
     w.u8(u8::try_from(claims.filetypes.len()).map_err(|_| IconRefusal::Unrenderable)?);
     for &filetype in &claims.filetypes {
-        w.u16(filetype);
+        w.u16(filetype.get());
     }
     Ok(w.finish())
 }
@@ -1150,10 +1150,9 @@ fn decode_boot_claims_reply(
         return Err(IconRasterFailure::NoMemory);
     }
     for _ in 0..count {
-        let filetype = r.u16().map_err(malformed)?;
-        if filetype > 0xFFF || filetypes.contains(&filetype) {
-            return Err(IconRasterFailure::ReplyMalformed);
-        }
+        let filetype = tairix_abi::fs::Filetype::new(r.u16().map_err(malformed)?)
+            .filter(|filetype| !filetypes.contains(filetype))
+            .ok_or(IconRasterFailure::ReplyMalformed)?;
         filetypes.push(filetype);
     }
     if !r.is_exhausted() {

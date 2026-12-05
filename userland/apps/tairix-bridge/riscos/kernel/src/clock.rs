@@ -147,17 +147,20 @@ impl Os<'_> {
     }
 
     /// Between slices: if the clock has moved on, the interrupt is
-    /// asserted, to be taken when the guest's mask allows.
+    /// asserted, to be taken when the guest's mask allows, and the frames
+    /// passed are latched for the chips whatever it allows.
     pub(crate) fn tick(&mut self) {
         let now = self.now();
         if now > self.world.clock.taken || self.sound_due().is_some_and(|due| due <= now) {
             self.world.processor.set_irq(true);
         }
+        self.latch_frames(now);
     }
 
     /// As the current context is entered for a run: the interrupt asserted
     /// where the clock has moved on, or where the context's own timed work
-    /// has fallen due since another context took this centisecond's.
+    /// has fallen due since another context took this centisecond's, and
+    /// the frames passed latched.
     pub(crate) fn tick_entering(&mut self) {
         let now = self.now();
         if now > self.world.clock.taken
@@ -165,6 +168,15 @@ impl Os<'_> {
             || self.sound_due().is_some_and(|due| due <= now)
         {
             self.world.processor.set_irq(true);
+        }
+        self.latch_frames(now);
+    }
+
+    /// The frames the clock has passed by `now` latched for the chips, as
+    /// MEMC and VIDC latch them whatever the processor's interrupt mask.
+    fn latch_frames(&mut self, now: u64) {
+        if let Some(vdu) = self.world.vdu {
+            (vdu.latch)(self, now);
         }
     }
 

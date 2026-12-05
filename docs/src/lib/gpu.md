@@ -842,6 +842,11 @@ fill of the whole heap runs far past a deadline.
 
 ## Tests
 
+`testing::compute::SoftwareGpu` (feature `test-support`) runs an admitted
+module's compute entry point on the software device over buffers of words,
+each bound at its place, and answers each buffer's words: what the pinned
+set's conformance cases and a hardware backend's tests hold a device to.
+
 - The model's tests drive engines of any depth through dispatch, completion and
   reset: a reset losing the overrunning and begun contexts and running the rest
   again first, in the order they first ran and ahead of any an earlier reset

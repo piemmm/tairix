@@ -43,6 +43,7 @@ fn fixture() -> Fixture {
     Fixture {
         streams: [0x10, 0x18],
         pages: [0x8000_0000, 0x8000_1000],
+        aperture: u64::MAX,
     }
 }
 
@@ -73,7 +74,7 @@ fn an_attach_whose_replay_is_refused_leaves_the_endpoint_holding_nothing() {
     let device = Device::new(&frames, &ENDPOINTS, INPUT, Behaviour::Correct);
     let unit = unit(&device, &frames, &clock);
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(0x10, domain).unwrap();
     let iova = INPUT.0 + 0x10_0000;
     unit.map(domain, iova, 0x8000_0000, 0x1000, Access::READ_WRITE)
@@ -97,7 +98,7 @@ fn a_last_endpoint_holds_its_domain_until_the_device_empties_it() {
     let device = Device::new(&frames, &ENDPOINTS, INPUT, Behaviour::KeepsDomains);
     let unit = unit(&device, &frames, &clock);
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(0x10, domain).unwrap();
     device.behave(Behaviour::RefusesUnmaps);
     assert_eq!(unit.block(0x10), Err(IommuError::Hardware));
@@ -118,7 +119,7 @@ fn a_replay_the_device_could_not_undo_is_still_unmapped_on_it() {
     let device = Device::new(&frames, &ENDPOINTS, INPUT, Behaviour::KeepsDomains);
     let unit = unit(&device, &frames, &clock);
     unit.enable().unwrap();
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     let iovas = [0x10_0000, 0x20_0000, 0x30_0000];
     for iova in &iovas[..2] {
         unit.map(domain, *iova, 0x8000_0000, PAGE, Access::READ_WRITE)
@@ -236,7 +237,7 @@ fn an_answer_for_another_chain_leaves_the_request_unconfirmed() {
     let clock = clock();
     let device = Device::new(&frames, &ENDPOINTS, INPUT, Behaviour::Correct);
     let unit = unit(&device, &frames, &clock);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     device.behave(Behaviour::MisnamesChains);
     assert_eq!(unit.attach(0x10, domain), Err(IommuError::Unconfirmed));
     assert_eq!(
@@ -333,7 +334,7 @@ fn a_late_answer_frees_the_channel_for_the_next_request() {
     let clock = clock();
     let device = Device::new(&frames, &ENDPOINTS, INPUT, Behaviour::Correct);
     let unit = unit(&device, &frames, &clock);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     device.behave(Behaviour::Silent);
     assert_eq!(unit.attach(0x10, domain), Err(IommuError::Unconfirmed));
     assert_eq!(
@@ -355,7 +356,7 @@ fn an_unanswered_request_is_unconfirmed_and_nothing_more_is_sent() {
     let clock = clock();
     let device = Device::new(&frames, &ENDPOINTS, INPUT, Behaviour::Correct);
     let unit = unit(&device, &frames, &clock);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     device.behave(Behaviour::Silent);
     assert_eq!(unit.attach(0x10, domain), Err(IommuError::Unconfirmed));
     device.behave(Behaviour::Correct);
@@ -390,7 +391,7 @@ fn a_domain_is_replayed_when_its_first_endpoint_attaches_again() {
         let clock = clock();
         let device = Device::new(&frames, &ENDPOINTS, input, behaviour);
         let unit = unit(&device, &frames, &clock);
-        let domain = unit.create_domain().unwrap();
+        let domain = unit.create_domain(u64::MAX).unwrap();
         unit.map(
             domain,
             0x4000_0000,
@@ -455,7 +456,7 @@ fn what_a_probe_reserves_is_claimed_for_the_stream_once() {
         phantom.is_empty(),
         "an endpoint the device does not have reserves nothing"
     );
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(0x10, domain).unwrap();
     assert_eq!(
         unit.map(domain, 0xFEE0_0000, 0x9000_0000, PAGE, Access::READ_WRITE),
@@ -481,7 +482,7 @@ fn the_input_range_bounds_every_domain() {
     unit.reserved_iova(0x20, &mut |range| claimed.push(range))
         .unwrap();
     assert_eq!(claimed, [0..0x1_0000, 0x7000_0000..0x8000_0000]);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     for iova in [0xF000, 0x6FFF_F000 + PAGE] {
         assert_eq!(
             unit.map(domain, iova, 0x9000_0000, PAGE, Access::READ_WRITE),
@@ -498,7 +499,7 @@ fn faults_are_classed_by_the_endpoints_domain() {
     let clock = clock();
     let device = Device::new(&frames, &ENDPOINTS, INPUT, Behaviour::Correct);
     let unit = unit(&device, &frames, &clock);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.map(domain, 0x4000_0000, 0x9000_0000, PAGE, Access::READ)
         .unwrap();
     unit.attach(0x10, domain).unwrap();
@@ -528,7 +529,7 @@ fn a_silenced_endpoint_stays_silent_until_it_is_attached_again() {
     let clock = clock();
     let device = Device::new(&frames, &ENDPOINTS, INPUT, Behaviour::Correct);
     let unit = unit(&device, &frames, &clock);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(0x20, domain).unwrap();
     unit.silence(0x20).unwrap();
     unit.block(0x20).unwrap();
@@ -705,7 +706,7 @@ fn an_unmap_must_name_whole_mappings() {
     let clock = clock();
     let device = Device::new(&frames, &ENDPOINTS, INPUT, Behaviour::Correct);
     let unit = unit(&device, &frames, &clock);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(0x10, domain).unwrap();
     unit.map(
         domain,
@@ -756,7 +757,7 @@ fn unmapping_a_mapping_keeps_its_neighbour() {
     let clock = clock();
     let device = Device::new(&frames, &ENDPOINTS, INPUT, Behaviour::Correct);
     let unit = unit(&device, &frames, &clock);
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(0x10, domain).unwrap();
     unit.map(domain, 0x4000_0000, 0x9000_0000, PAGE, Access::READ_WRITE)
         .unwrap();
@@ -785,7 +786,7 @@ fn a_domain_over_every_address_maps_from_the_top() {
     let clock = clock();
     let device = Device::new(&frames, &ENDPOINTS, (0, u64::MAX), Behaviour::Correct);
     let unit = unit(&device, &frames, &clock);
-    let mut domain = tairix_kernel_iommu_api::Domain::new(&unit, &[], &[]).unwrap();
+    let mut domain = tairix_kernel_iommu_api::Domain::new(&unit, &[], &[], u64::MAX).unwrap();
     domain.attach(0x10).unwrap();
     let iova = domain
         .map(
@@ -816,7 +817,7 @@ fn an_endpoint_the_device_does_not_have_is_attached_as_nothing() {
     unit.reserved_iova(0x99, &mut |range| claimed.push(range))
         .unwrap();
     assert!(claimed.is_empty());
-    let domain = unit.create_domain().unwrap();
+    let domain = unit.create_domain(u64::MAX).unwrap();
     unit.map(domain, 0x4000_0000, 0x9000_0000, IO_PAGE_SIZE, Access::READ)
         .unwrap();
     assert_eq!(unit.attach(0x99, domain), Err(IommuError::NoEndpoint));

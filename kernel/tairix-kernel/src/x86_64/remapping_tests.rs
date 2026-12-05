@@ -37,6 +37,7 @@ fn facility(model: &'static ModelUnit<'static>) -> Translation {
             faults: tairix_kernel_core::iommu::FaultSignal::Message,
             family: tairix_abi::sysinfo::DmaUnitFamily::Vtd,
             counts: tairix_kernel_core::iommu::FaultCounts::default(),
+            requested: tairix_kernel_core::iommu::RequestedFaults::default(),
         }],
         Vec::new(),
         Vec::new(),

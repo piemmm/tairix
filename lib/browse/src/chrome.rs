@@ -823,8 +823,10 @@ const NEW_FOLDER_SHORTCUT: &str = "Ctrl+Shift+N";
 ///
 /// The exact inverse of the numbering [`context_menu`] assigns: the commands
 /// in [`CONTEXT_COMMANDS`] order, the Rename row's field, the quick
-/// candidates, the registry's RISC OS applications, New ▸ Folder, the
-/// displays, every sort key, both sort directions, then the New ▸ documents. A candidate's or a document's index
+/// candidates, the registry's RISC OS applications, the chosen RISC OS
+/// application's Machine Mode row and Processor ▸'s profiles, New ▸ Folder,
+/// the displays, every sort key, both sort directions, then the New ▸
+/// documents. A candidate's or a document's index
 /// is its position in the list the menu was *given*, not among the rows that
 /// fitted, and a key's is its place in [`SortKey::ALL`], not among the keys a
 /// listing offers, so neither a row the plate could not seat nor a listing of
@@ -863,14 +865,18 @@ fn item_id(index: usize) -> Result<AppMenuItemId, Errno> {
 }
 
 /// What the context menu offers beyond its commands: the chosen entry, the
-/// applications that can open it, and the documents New ▸ can make.
+/// applications that can open it — the signed claims, then the RISC OS
+/// applications the desktop's registry names — what the registry keeps for a
+/// chosen RISC OS application, and the documents New ▸ can make.
 ///
-/// All three are things the *caller* already holds — the browser's chosen
-/// entry, and a bundle scan it keeps warm on a worker — so building the menu
-/// reads no file and a right-click waits on nothing. Any may be empty: the
-/// selection's row then says only what is selected, the Rename row opens only
-/// the in-place editor, the "Open With…" row carries no chevron and opens the
-/// chooser, and New ▸ offers only Folder.
+/// Each is something the *caller* already holds — the browser's chosen entry,
+/// a bundle scan it keeps warm on a worker, and what the registry answered an
+/// ask posted without waiting, the menu restated once it lands — so building
+/// the menu reads no file and a right-click waits on nothing. Any may be
+/// empty: the selection's row then says only what is selected, the Rename row
+/// opens only the in-place editor, the "Open With…" row carries no chevron and
+/// opens the chooser, a RISC OS application shows no choices, and New ▸ offers
+/// only Folder.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContextQuick<'a> {
     /// The one chosen entry, whose name the selection's row names and the
@@ -1438,14 +1444,15 @@ const fn profile_label(profile: RiscOsProfile) -> &'static str {
 }
 
 /// The RISC OS applications `riscos` under the Open With row `parent`, below
-/// the `signed` claims where there are any: each by its name without the `!`
-/// RISC OS's Filer shows it with, drawn by its own sprite where its path
-/// fits.
+/// the `signed` claims where there are any and after a rule: each by its name
+/// without the `!` RISC OS's Filer shows it with, drawn by its own sprite
+/// where its path fits.
 fn push_riscos_candidates(
     menu: &mut AppMenu,
     parent: usize,
     (riscos, signed): (&[RegisteredApplication], bool),
 ) -> Result<(), Errno> {
+    let mut ruled = !signed;
     for (index, application) in riscos.iter().take(RISCOS_APPLICATIONS_MAX).enumerate() {
         let name = application.name.as_str();
         let Ok(label) = AppMenuLabel::new(name.strip_prefix('!').unwrap_or(name)) else {
@@ -1455,8 +1462,10 @@ fn push_riscos_candidates(
         if menu.text_remaining() < label.as_str().len() {
             break;
         }
-        if index == 0 && signed {
+        // Before the first row shown, which may not be the first answered.
+        if !ruled {
             menu.push_under(AppMenuRow::Separator, parent)?;
+            ruled = true;
         }
         let mut item = AppMenuItem::new(
             item_id(FIRST_RISCOS + index)?,
@@ -1562,9 +1571,12 @@ impl ContextMenuModel {
     pub fn for_browser<S: DirectorySource>(browser: &Browser<S>, has_clipboard: bool) -> Self {
         Self {
             chosen: browser.chosen_entry().map(Entry::kind),
-            program_folder: browser
-                .chosen_entry()
-                .is_some_and(|entry| entry.kind().is_bundle() || entry.is_riscos_application()),
+            program_folder: match (browser.chosen_entry(), browser.folder()) {
+                (Some(entry), Some(parent)) => {
+                    entry.kind().is_bundle() || entry.is_riscos_application_in(parent)
+                }
+                _ => false,
+            },
             selected: browser.selection().len(),
             listed: browser.entries().len(),
             has_clipboard,

@@ -1697,7 +1697,9 @@ the host. The boundary is about fidelity, not safety.
   - Nothing is a no-op, and nothing is approximated into a plausible wrong
     result.
   - **Cost.** The chips answer through device pages in the guest MMU (§3). A
-    memory access that is not to a chip pays nothing for machine mode.
+    memory access that is not to a chip pays nothing for machine mode, but for
+    a write to page zero: its guard on the processor vectors withholds the
+    page's write right, so every write to the page takes the slow path.
 - **Machine mode is chosen before the program starts,** because it changes the
   layout the program is loaded into.
   - A program outside machine mode that touches the chips stops with the
@@ -1742,11 +1744,15 @@ the host. The boundary is about fidelity, not safety.
   - **Single-tasking.** A session in machine mode runs one program, with no
     boot, in the kernel's own context, whose screen is the machine's.
   - **The offer.** Outside machine mode the chips' absence stops a privileged
-    access to their addresses where the layout maps nothing. A 26-bit program
+    access to their addresses where the layout maps nothing: a translation
+    fault anywhere but a stack's guard page, a mapped page's own answer and a
+    guard page's overrun standing as they are. A 26-bit program
     handed over is then offered a run in machine mode: the front end keeps a
-    second descriptor on each handed program or application folder (`fd_dup`)
-    until its task ends, and accepting the offer for an application the
-    registry keeps remembers machine mode as its choice (RO32).
+    second descriptor on each handed program or application folder (`fd_dup`),
+    a document's with its claimant's, until its task ends, and accepting the
+    offer for an application the registry keeps remembers machine mode as its
+    choice (RO32). A document runs there by its claimant's `!Run`, since
+    machine mode boots nothing.
   - **Documented differences:** a single change inside a frame shows from the
     next frame, where hardware would split the frame it lands in; a frame no
     part of RISC OS holds shows as zeros; `OS_ReadMemMapInfo` answers 4 KiB
@@ -1982,7 +1988,9 @@ management stays the window manager's; identity stays manifest-attested.
 - **RO32 — RISC OS applications on the desktop.**
   - **Activation.** A `!Name` directory holding `!Run` is a runnable unit, on
     the file manager's listings and the desktop pinboard alike. Double-click
-    launches it through the handler that claims RISC OS applications;
+    launches it through the handler that claims RISC OS applications — a
+    bundle installed in a system store, since it is handed the folders a
+    launch boots, so a user's own bundle's claim is a display hint only;
     Shift+double-click, or the context menu's *Open as Folder*, opens it as a
     folder, as RISC OS's Filer does. The directory is handed over as a subtree
     (`HandOverTarget::Application`): the desktop mints the handler a
@@ -2012,12 +2020,15 @@ management stays the window manager's; identity stays manifest-attested.
     its sprite (`QueryRiscOsApplications`, answered to the file surface
     alone). Double-clicking a RISC OS document hands the emulator the most
     recently seen claimant's directory and the document
-    (`HandOverTarget::RegisteredDocument`).
+    (`HandOverTarget::RegisteredDocument`), taken from the file surface alone,
+    the one caller the registry's keys are told, since the claimant's folder
+    goes on with the session's own authority.
   - **The user's choices**, made in advance from the context menu of an
     application's folder — *Machine Mode*, and *Processor* ▸ *As the Program
     Declares*, *26-bit* or *32-bit* — or by accepting the offer to run in
     machine mode (RO31), which remembers it (`RememberRiscOsChoices`, the
-    file surface's and the handler's alone). They travel with each launch.
+    file surface's and the handler's alone, each change naming only the
+    choices it makes). They travel with each launch.
   - **Launches.** The desktop opens what a launch boots off its loop and
     queues it with what it runs as one group of open targets, each folder
     marked a resource, the document's claimant, or the application run
@@ -2026,15 +2037,20 @@ management stays the window manager's; identity stays manifest-attested.
     - It boots the registered resource applications on the user's own
       storage outside the documents folder, read-only, then the claimant.
       An isolated session gets the documents folder's `!Boot.Resources`
-      applications read-only besides, never the folder itself.
+      applications read-only besides, in FileCore's catalogue order, never
+      the folder itself.
     - The emulator takes a group whole or not at all, places it by decision
       9 over the volume of every folder and file whose code it runs, and
       holds each folder as a disc of the session's own: a folder handed over
-      again is the disc it was. Each `!Boot` added runs once, waited for
-      before the next line, then the application's `!Run` or the document.
+      again is the disc it was, with the access its new grant gives. A
+      session holds 64 discs, `Transfer` among them, and refuses one more as
+      full. Each `!Boot` runs once per session, counted once its line has
+      run, on the least slot, waited for before the next line, then the
+      application's `!Run` or the document.
     - An application the user chose machine mode for runs in machine mode,
-      and one chosen 32-bit in an isolated session gets RISC OS 5's own
-      layout (§3); a chosen profile holds for every program its task runs.
+      and so does a document it claims, by the claimant's `!Run`; one chosen
+      32-bit in an isolated session gets RISC OS 5's own layout (§3); a
+      chosen profile holds for every program its task runs.
   - **The emulator's claims.** Its manifest claims RISC OS applications and the
     executable and script types (Absolute, Utility, Module, BASIC, Obey,
     TaskObey, TaskExec, Command, Desktop). It also claims a generic RISC OS
@@ -2237,16 +2253,17 @@ it (`front::Front`, §15.1).
   the pressure band, and the platform — the shared layout, RISC OS 5's own
   for a 32-bit choice (§3), or machine mode's machine. A later band and a
   later desktop font follow as commands of their own.
-  - **Memory.** One ceiling bounds the worker: a quarter of usable RAM,
-    lowered by the user's address-space limit and the setting. The guest is
-    given what the ceiling leaves once the worker's own needs are taken from
-    it — its frames' bookkeeping, the decoded pages, its relay buffers and
-    the ring — and the worker is spawned held to the ceiling
-    (`WorkerMemory::Machine`). The next slot is an eighth of the guest's RAM,
-    no less than 640 KiB and no more than its layout gives a launch's first
-    program — a 26-bit slot in the shared layout, RISC OS 5's 512 MiB in its
-    own — since a slot's pages are committed when it is given; RO39's Task
-    Manager makes it the user's to set. The front end's copies of a session's screens are
+  - **Memory.** One ceiling bounds the worker: a quarter of usable RAM, lowered
+    by the user's address-space limit and the setting. The guest is given what
+    the ceiling leaves once the worker's own needs are taken from it — its
+    frames' bookkeeping, the decoded pages, its relay buffers and the ring —
+    and the worker is spawned held to the ceiling (`WorkerMemory::Machine`).
+    The next slot is an eighth of the guest's RAM, no less than 640 KiB and no
+    more than its layout gives a launch's first program — a 26-bit slot in the
+    shared layout, RISC OS 5's 512 MiB in its own — since a slot's pages are
+    committed when it is given; RO39's Task Manager makes it the user's to set.
+    A line running an application's `!Boot` is given the least slot instead,
+    all a `!Boot` needs. The front end's copies of a session's screens are
     charged to a quarter of the ceiling; a screen that does not fit is not
     shown, and the session window says so.
   - **The zone** is the one the desktop's clocks read, which the `Desktop`
@@ -2320,13 +2337,14 @@ it (`front::Front`, §15.1).
     session from the window's own command, which always-isolate withdraws.
     The lines a launch runs wait in order for the boot, and each `!Boot` for
     the one before it to end.
-  - **An ending.** A session that ends is told on its session window and
-    stderr and recorded, with why and the command lines of its contexts. The
-    shared session lives while its window is open; an isolated one ends with
-    its last task, its window closing with it unless it ended for a reason to
-    tell. Closing every window leaves the application on the icon bar,
-    whose click opens the shared session's window again; only the slot's
-    *Quit* ends it (`plans/APPS.md` §10.2).
+  - **An ending.** A session that ends is told on its session window and stderr
+    and recorded, with why and the command lines of its contexts. The shared
+    session lives while its window is open; an isolated one ends with its last
+    task, its window closing with it unless it ended for a reason to tell: a
+    task's error or stop, an offer to run it in machine mode, or a launch that
+    could not run. Closing every window leaves the application on the icon bar,
+    whose click opens the shared session's window again; only the slot's *Quit*
+    ends it (`plans/APPS.md` §10.2).
   - **The desktop font.** A session's desktop font is the desktop notice's
     text: its family, and its size in sixteenths of a point through the
     family's line box. A change of the desktop's text is carried to every

@@ -34,6 +34,18 @@ pub(crate) struct FakeLive {
     pub(crate) file_page_maps: Vec<(u64, usize)>,
     pub(crate) file_releases: Vec<(u64, u64)>,
     pub(crate) next: Option<LiveSpaceError>,
+    /// Its device windows are held: a map of one is refused as the real
+    /// space refuses it.
+    pub(crate) windows_held: bool,
+}
+
+impl FakeLive {
+    fn window_result(&mut self, base: u64) -> Result<u64, LiveSpaceError> {
+        if self.windows_held {
+            return Err(LiveSpaceError::Mmio(tairix_kernel_mem::MmioError::Held));
+        }
+        self.next.take().map_or(Ok(base), Err)
+    }
 }
 
 /// A process space over a fresh [`FakeLive`], for a host test that admits a
@@ -163,10 +175,7 @@ impl LiveUserSpace for FakeLive {
 
     fn map_device_window(&mut self, phys_base: u64, len: usize) -> Result<u64, LiveSpaceError> {
         self.device_maps.push((phys_base, len));
-        match self.next.take() {
-            Some(err) => Err(err),
-            None => Ok(0x9000_1000),
-        }
+        self.window_result(0x9000_1000)
     }
 
     fn map_write_combining_window(
@@ -175,18 +184,12 @@ impl LiveUserSpace for FakeLive {
         len: usize,
     ) -> Result<u64, LiveSpaceError> {
         self.write_combining_maps.push((phys_base, len));
-        match self.next.take() {
-            Some(err) => Err(err),
-            None => Ok(0x9000_2000),
-        }
+        self.window_result(0x9000_2000)
     }
 
     fn map_writeback_window(&mut self, phys_base: u64, len: usize) -> Result<u64, LiveSpaceError> {
         self.writeback_maps.push((phys_base, len));
-        match self.next.take() {
-            Some(err) => Err(err),
-            None => Ok(0x9000_3000),
-        }
+        self.window_result(0x9000_3000)
     }
 
     fn unmap_device_window(&mut self, base_va: u64) -> Result<u64, LiveSpaceError> {
@@ -204,6 +207,20 @@ impl LiveUserSpace for FakeLive {
     ) -> Result<(), LiveSpaceError> {
         // The routing double models no page table, so it holds no window.
         self.next.take().map_or(Ok(()), Err)
+    }
+
+    fn hold_device_windows(&mut self) -> Result<(), LiveSpaceError> {
+        self.next.take().map_or(Ok(()), Err)?;
+        self.windows_held = true;
+        Ok(())
+    }
+
+    fn begin_device_reset(&mut self) -> Result<(), LiveSpaceError> {
+        self.next.take().map_or(Ok(()), Err)
+    }
+
+    fn end_device_reset(&mut self, answered: bool) {
+        self.windows_held &= !answered;
     }
 
     fn translate_page(

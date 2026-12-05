@@ -43,13 +43,6 @@ impl Ceiling {
         Self::of_bytes(session_bytes(usable))
     }
 
-    /// This ceiling, lowered to `bytes` if that is less: the user's limit on
-    /// the worker, or the ceiling the settings choose. Nothing raises it.
-    #[must_use]
-    pub fn lowered(self, bytes: u64) -> Self {
-        self.min(Self::of_bytes(bytes))
-    }
-
     /// A ceiling of `pages` pages: none past what a guest can be shown.
     #[must_use]
     pub fn of_pages(pages: u32) -> Option<Self> {
@@ -91,16 +84,10 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
 
     #[test]
-    fn a_session_takes_a_quarter_and_is_only_ever_lowered() {
+    fn a_session_takes_a_quarter_in_whole_pages() {
         let ceiling = Ceiling::derive(8 * 1024 * MIB);
         assert_eq!(ceiling.bytes(), 2 * 1024 * MIB);
-        assert_eq!(ceiling.lowered(512 * MIB).bytes(), 512 * MIB);
-        assert_eq!(ceiling.lowered(64 * 1024 * MIB), ceiling, "never raised");
-        assert_eq!(
-            Ceiling::derive(64 * MIB).lowered(10 * MIB + 100).pages(),
-            2560,
-            "whole pages"
-        );
+        assert_eq!(Ceiling::derive(40 * MIB + 400).pages(), 2560);
     }
 
     #[test]

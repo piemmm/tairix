@@ -1660,7 +1660,7 @@ pub fn media_for_filetype(filetype: Filetype) -> Option<MediaType> {
 /// else a [`RiscOsDocument`](MediaType::RiscOsDocument), which the
 /// application claiming the filetype opens.
 #[must_use]
-pub fn media_for_riscos_filetype(filetype: Filetype) -> MediaType {
+fn media_for_riscos_filetype(filetype: Filetype) -> MediaType {
     media_for_filetype(filetype).unwrap_or(MediaType::RiscOsDocument)
 }
 
@@ -1707,7 +1707,8 @@ fn canonical_code(media: MediaType) -> Option<&'static str> {
 pub use tairix_path::Ending;
 
 /// The media type a file name implies, if any: what its [`Ending`]'s
-/// filetype makes it ([`media_for_riscos_filetype`]), else its extension.
+/// filetype makes it — the type the registry knows it as, else a
+/// [`RiscOsDocument`](MediaType::RiscOsDocument) — else its extension.
 ///
 /// The lookup is ASCII-case-insensitive and allocates no `String`: it splits
 /// the suffix off in place and compares it against the static tables.

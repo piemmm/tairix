@@ -93,6 +93,7 @@ impl DmaRegion {
                 .unmap(
                     self.custodian.node,
                     self.custodian.generation,
+                    self.custodian.context,
                     self.device_addr,
                 )
                 .is_ok(),
@@ -310,7 +311,13 @@ pub fn create_dma(
         }
         Some(translation) => {
             let mapped = dma_blocks(&chunks).and_then(|blocks| {
-                translation.map(custodian.node, custodian.generation, &blocks, addr_limit)
+                translation.map(
+                    custodian.node,
+                    custodian.generation,
+                    custodian.context,
+                    &blocks,
+                    addr_limit,
+                )
             });
             match mapped {
                 Ok(iova) => iova,
@@ -1665,6 +1672,7 @@ mod tests {
             &self,
             _node: u32,
             _generation: u64,
+            _context: u32,
             blocks: &[FrameBlock],
             limit: u64,
         ) -> Result<u64, tairix_kernel_mem::DmaError> {
@@ -1683,6 +1691,7 @@ mod tests {
             &self,
             _node: u32,
             _generation: u64,
+            _context: u32,
             iova: u64,
         ) -> Result<(), tairix_kernel_mem::DmaError> {
             self.unmaps.lock().unwrap().push(iova);
@@ -1700,6 +1709,7 @@ mod tests {
         DmaCustodian::translated(
             7,
             3,
+            0,
             translation,
             u64::MAX,
             tairix_abi::DmaCoherence::Snooped,

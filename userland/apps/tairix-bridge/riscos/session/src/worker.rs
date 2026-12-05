@@ -32,10 +32,12 @@
 //!   reply with its context parked, unless the context is parked on another,
 //!   and any other in place.
 //! - **Launches** make a context, its slot and its mailbox, tell the front
-//!   end, and run the command line, or the boot sequence, there. A context
-//!   ends when its program does, when its command needs no program, or on a
-//!   quit, and the front end is told once its end has run, so nothing of it
-//!   is shown after; a boot's failures are told before its end.
+//!   end, and run the command line, or the boot sequence, there; a line
+//!   running an application's `!Boot` is given the least slot, all a `!Boot`
+//!   needs, however large the session's. A context ends when its program
+//!   does, when its command needs no program, or on a quit, and the front end
+//!   is told once its end has run, so nothing of it is shown after; a boot's
+//!   failures are told before its end.
 //! - **Machine mode** is single-tasking: the session runs one program, with
 //!   no boot, in the kernel's own context, whose screen is the machine's, and
 //!   shows it as the chips latched it. A stop at an access the machine does
@@ -71,6 +73,7 @@ use tairix_sandbox::{Waited, WorkerPort};
 
 use crate::protocol::{
     Command, Context, Cursor, Ending, Error, Event, Platform, Screen, Shape, BOOT, SCREEN_MOST,
+    SLOT_LEAST,
 };
 use crate::ring::{Ring, RECORD_MOST, RING_BYTES};
 pub use port::End;
@@ -551,8 +554,12 @@ fn write_lines<S: ShareWrite>(
 /// What a launch runs once its context is made.
 enum Launching<'a> {
     /// A command line, its programs on the profile the user chose where one
-    /// was.
-    Line(&'a [u8], Option<Bits>),
+    /// was, given the least slot where it runs an application's `!Boot`.
+    Line {
+        line: &'a [u8],
+        profile: Option<Bits>,
+        boots: bool,
+    },
     Boot,
 }
 
@@ -787,7 +794,15 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
                     serial,
                     ref line,
                     profile,
-                } => running && self.launch(serial, &Launching::Line(line, profile)),
+                    boots,
+                } => {
+                    let line = Launching::Line {
+                        line,
+                        profile,
+                        boots,
+                    };
+                    running && self.launch(serial, &line)
+                }
                 Kept::Boot { serial } => running && self.launch(serial, &Launching::Boot),
                 Kept::Quit { context } => self.quit(context),
             };
@@ -975,9 +990,8 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
         show::<P, S>(&mut os);
         let ending = match unmodelled {
             Unmodelled::Access { address, write } => {
-                let machine = os.machine().is_some();
                 let bits26 = os.caller_bits() == Bits::Bit26;
-                tairix_riscos_machine::refusal(&mut os, address, write, machine).map_or(
+                tairix_riscos_machine::refusal(&mut os, address, write).map_or(
                     Ending::Unmodelled(unmodelled),
                     |refusal| Ending::Boundary { refusal, bits26 },
                 )
@@ -1099,14 +1113,18 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
         };
         // A machine's programs run on its own profile, whatever was chosen.
         let profile = match *launching {
-            Launching::Line(_, profile) if !self.machine => profile,
-            Launching::Line(..) | Launching::Boot => None,
+            Launching::Line { profile, .. } if !self.machine => profile,
+            Launching::Line { .. } | Launching::Boot => None,
         };
         let bits = profile.unwrap_or_else(|| self.kernel.memory().layout().kernel_bits());
+        let slot = match *launching {
+            Launching::Line { boots: true, .. } => SLOT_LEAST.min(self.slot_bytes),
+            Launching::Line { .. } | Launching::Boot => self.slot_bytes,
+        };
         // Its mailbox last: a context the front end has not been told of has
         // none, so nothing of it is shown.
         let made = self.contexts.try_insert(context, ready).is_ok()
-            && self.give_slot(bits)
+            && self.give_slot(bits, slot)
             && self.port.borrow_mut().open(context);
         if !made {
             refused(self, None);
@@ -1124,7 +1142,7 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
             .borrow_mut()
             .send(&Event::Launched { serial, context });
         let ran = match *launching {
-            Launching::Line(line, _) => self.command(line),
+            Launching::Line { line, .. } => self.command(line),
             Launching::Boot => self.boot(context),
         };
         self.session_due = self.kernel.os().deadlines().session;
@@ -1156,16 +1174,15 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
         Ok(())
     }
 
-    /// The current context given a slot of the worker's size for a program
-    /// of `bits`, its memory limit at its top: false where there is no
-    /// memory for one, or the session admits no such program.
-    fn give_slot(&mut self, bits: Bits) -> bool {
+    /// The current context given a slot of `bytes` for a program of `bits`,
+    /// its memory limit at its top: false where there is no memory for one,
+    /// or the session admits no such program.
+    fn give_slot(&mut self, bits: Bits, bytes: u32) -> bool {
         let memory = self.kernel.memory();
         let Ok(slot) = memory.create_slot(bits) else {
             return false;
         };
-        if memory.set_slot_size(slot, self.slot_bytes).is_err() || memory.switch_slot(slot).is_err()
-        {
+        if memory.set_slot_size(slot, bytes).is_err() || memory.switch_slot(slot).is_err() {
             // Never current, so the context's end would not find it, and its
             // destruction cannot be refused.
             let _ = memory.destroy_slot(slot);
@@ -1173,7 +1190,7 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
         }
         let mut regs = Regs::default();
         regs.r[0] = environment::MEMORY_LIMIT;
-        regs.r[1] = layout::APPLICATION + self.slot_bytes;
+        regs.r[1] = layout::APPLICATION + bytes;
         self.kernel
             .os()
             .perform(X | CHANGE_ENVIRONMENT, &mut regs)

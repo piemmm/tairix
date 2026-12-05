@@ -37,8 +37,8 @@ use tairix_geometry::{Point, Rect, Region, Scale};
 
 use tairix_abi::window_ipc::{
     DocumentsRefusal, IconPath, LandingName, LandingOutcome, LandingStep, RegisteredApplication,
-    RiscOsChoices, RiscOsMachine, RiscOsProfile, RiscOsRole, ViewFilter, WindowView,
-    DROP_LANDINGS_MAX, RISCOS_APPLICATIONS_MAX,
+    RiscOsChoices, RiscOsChoicesChange, RiscOsMachine, RiscOsMachineChange, RiscOsProfile,
+    RiscOsRole, ViewFilter, WindowView, DROP_LANDINGS_MAX, RISCOS_APPLICATIONS_MAX,
 };
 
 use crate::client::{
@@ -592,11 +592,15 @@ pub(crate) struct RecordingHost {
     /// The RISC OS applications the host's registry answers every query
     /// with, and who asked about which filetype.
     riscos: Vec<RegisteredApplication>,
-    riscos_asked: Vec<(Option<AppIdentity>, u16)>,
+    riscos_asked: Vec<(Option<AppIdentity>, tairix_abi::fs::Filetype)>,
     /// Every sighting, as `(caller, application, location)`.
     riscos_seen: Vec<(ProcId, Option<AppIdentity>, u64)>,
     /// Every choice kept.
-    riscos_kept: Vec<(Option<AppIdentity>, core::num::NonZeroU32, RiscOsChoices)>,
+    riscos_kept: Vec<(
+        Option<AppIdentity>,
+        core::num::NonZeroU32,
+        RiscOsChoicesChange,
+    )>,
     /// The desktop this host composites, or the refusal a host with no
     /// screen to describe answers with.
     desktop: Result<DesktopInfo, Errno>,
@@ -1111,7 +1115,7 @@ impl WindowHost for RecordingHost {
     fn hand_over_requested(
         &mut self,
         desk: &mut dyn HandOverDesk,
-        caller: ProcId,
+        (caller, _): (ProcId, Option<&AppIdentity>),
         run_path: &str,
         target: &HandOverTarget,
     ) -> Result<HandOverOutcome, Errno> {
@@ -1277,7 +1281,7 @@ impl WindowHost for RecordingHost {
     fn riscos_applications(
         &mut self,
         app: Option<&AppIdentity>,
-        filetype: u16,
+        filetype: tairix_abi::fs::Filetype,
         out: &mut [RegisteredApplication; RISCOS_APPLICATIONS_MAX],
     ) -> Result<usize, Errno> {
         self.riscos_asked.push((app.copied(), filetype));
@@ -1306,10 +1310,11 @@ impl WindowHost for RecordingHost {
         &mut self,
         app: Option<&AppIdentity>,
         application: core::num::NonZeroU32,
-        choices: RiscOsChoices,
+        change: RiscOsChoicesChange,
     ) -> Result<RiscOsChoices, Errno> {
-        self.riscos_kept.push((app.copied(), application, choices));
-        app.map(|_| choices).ok_or(Errno::PermissionDenied)
+        self.riscos_kept.push((app.copied(), application, change));
+        app.map(|_| change.applied_to(RiscOsChoices::default()))
+            .ok_or(Errno::PermissionDenied)
     }
 
     fn lock_screen(&mut self, caller: Option<&AppIdentity>) -> Result<(), Errno> {
@@ -5791,42 +5796,48 @@ fn the_risc_os_registry_s_requests_reach_the_host_attested_and_land_whole() {
     loopback.borrow_mut().identity.apps = alloc::vec![(TICKET_A, files)];
     let edit = RegisteredApplication {
         key: core::num::NonZeroU32::new(4).expect("a key"),
-        name: DocumentName::new("!Edit").expect("a name"),
+        name: tairix_abi::window_ipc::ApplicationName::new("!Edit").expect("a name"),
         icon: IconPath::new("/Users/ada/Home/!Edit").expect("a path"),
     };
     loopback.borrow_mut().host.riscos = alloc::vec![edit];
     let mut client = connected(&loopback);
-    let asked = client.ask_riscos_applications(0xFFF).expect("posted");
+    let text = tairix_abi::fs::Filetype::from_low_bits(0xFFF);
+    let asked = client.ask_riscos_applications(text).expect("posted");
     let seen = client.riscos_application_seen(9).expect("posted");
+    let change = RiscOsChoicesChange {
+        profile: Some(RiscOsProfile::Bits32),
+        machine: RiscOsMachineChange::On(RiscOsMachine::Archimedes),
+    };
+    let kept = client
+        .remember_riscos_choices(edit.key, change)
+        .expect("posted");
     let choices = RiscOsChoices {
         profile: RiscOsProfile::Bits32,
         machine: Some(RiscOsMachine::Archimedes),
     };
-    let kept = client
-        .remember_riscos_choices(edit.key, choices)
-        .expect("posted");
     let answers = drained(&loopback, &mut client);
     assert!(
         matches!(
             answers.as_slice(),
             [
-                Answer::RiscOsApplications { token: query, filetype: 0xFFF, applications: Ok(found) },
+                Answer::RiscOsApplications { token: query, filetype, applications: Ok(found) },
                 Answer::RiscOsSeen { token, entry: Ok((key, _)) },
                 Answer::RiscOsSeen { token: remembered, entry: Ok((held, now)) },
-            ] if *query == asked && found == &[edit] && *token == seen && key.get() == 9
+            ] if *query == asked && *filetype == text && found == &[edit] && *token == seen
+                && key.get() == 9
                 && *remembered == kept && *held == edit.key && *now == choices
         ),
         "{answers:?}"
     );
     let host = &loopback.borrow().host;
-    assert_eq!(host.riscos_asked, alloc::vec![(Some(files), 0xFFF)]);
+    assert_eq!(host.riscos_asked, alloc::vec![(Some(files), text)]);
     assert_eq!(
         host.riscos_seen,
         alloc::vec![(proc_id(0xA1), Some(files), 9)]
     );
     assert_eq!(
         host.riscos_kept,
-        alloc::vec![(Some(files), edit.key, choices)]
+        alloc::vec![(Some(files), edit.key, change)]
     );
 }
 
@@ -5849,45 +5860,35 @@ fn a_group_of_open_targets_is_queued_whole_or_not_at_all() {
         }
     };
     let folder = |name: &str, grant: u64, run: bool| OpenEntry::Application {
-        name: DocumentName::new(name).expect("a name"),
+        name: tairix_abi::window_ipc::ApplicationName::new(name).expect("a name"),
         grant,
         writable: run,
         role: role(run),
         key: core::num::NonZeroU32::new(5),
         choices,
     };
+    let made = core::cell::Cell::new(0);
     let mut group = |room, entries: Vec<OpenEntry>| {
         loopback.borrow_mut().server.hand_over_open_targets(
             &mut sink,
             app_a(),
             GRANTED,
             room,
-            || Ok(entries),
+            || {
+                made.set(made.get() + 1);
+                Ok(entries)
+            },
         )
     };
     let first = alloc::vec![folder("!Fonts", 3, false), folder("!Edit", 4, true)];
     assert_eq!(group(2, first), Ok(()));
+    let sharing = || alloc::vec![folder("!Fonts", 3, false), folder("!Draw", 6, true)];
     assert_eq!(
-        group(
-            2,
-            alloc::vec![folder("!System", 5, false), folder("", 6, true)]
-        ),
-        Err(Errno::OutOfRange),
-        "an unnamed folder refuses the group"
+        group(2, sharing()),
+        Err(Errno::Busy),
+        "a group waits for the one before it to be pulled"
     );
-    assert_eq!(
-        group(
-            1,
-            alloc::vec![folder("!A", 7, false), folder("!B", 8, true)]
-        ),
-        Err(Errno::OutOfRange),
-        "more than the room declared"
-    );
-    assert_eq!(
-        group(WINDOW_MAX_OPEN_TARGETS - 1, alloc::vec![]),
-        Err(Errno::NoSpace),
-        "past the queue's bound with what it holds"
-    );
+    assert_eq!(made.get(), 1, "nothing made for it meanwhile");
     let pulled = |name: &str, grant, run| {
         Ok(Some(Target::Application {
             name: String::from(name),
@@ -5900,10 +5901,40 @@ fn a_group_of_open_targets_is_queued_whole_or_not_at_all() {
     };
     assert_eq!(next_open_target(&mut client), pulled("!Fonts", 3, false));
     assert_eq!(next_open_target(&mut client), pulled("!Edit", 4, true));
+    assert_eq!(next_open_target(&mut client), Ok(None));
+
+    assert_eq!(
+        group(
+            2,
+            alloc::vec![folder("!System", 5, false), folder("!Paint", 0, true)]
+        ),
+        Err(Errno::OutOfRange),
+        "a member refused refuses the group"
+    );
+    assert_eq!(
+        group(
+            1,
+            alloc::vec![folder("!A", 7, false), folder("!B", 8, true)]
+        ),
+        Err(Errno::OutOfRange),
+        "more than the room declared"
+    );
+    assert_eq!(
+        group(WINDOW_MAX_OPEN_TARGETS + 1, alloc::vec![]),
+        Err(Errno::NoSpace),
+        "past the queue's bound"
+    );
+    assert_eq!(
+        group(2, sharing()),
+        Ok(()),
+        "a shared folder is the group's once the earlier is pulled"
+    );
+    assert_eq!(next_open_target(&mut client), pulled("!Fonts", 3, false));
+    assert_eq!(next_open_target(&mut client), pulled("!Draw", 6, true));
     assert_eq!(
         next_open_target(&mut client),
         Ok(None),
-        "only the first group"
+        "nothing of the refused groups"
     );
 }
 
@@ -6313,6 +6344,28 @@ fn an_authorisation_from_no_application_is_refused_by_the_host() {
     assert_eq!(
         loopback.borrow().host.authorisations,
         alloc::vec![(None, AuthoriseFor::Window(window), configure_task())]
+    );
+}
+
+/// A sighting's location is the host's to consume whatever the attestation
+/// answers, so one that fails still leaves nothing pending.
+#[test]
+fn a_sighting_whose_attestation_fails_still_hands_the_host_its_location() {
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN)]);
+    loopback.borrow_mut().identity.attest_error = Some(Errno::NotFound);
+    let mut client = connected(&loopback);
+    let token = client.riscos_application_seen(9).expect("posted");
+    let answers = drained(&loopback, &mut client);
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [Answer::RiscOsSeen { token: seen, entry: Err(Errno::NotFound) }] if *seen == token
+        ),
+        "{answers:?}"
+    );
+    assert_eq!(
+        loopback.borrow().host.riscos_seen,
+        alloc::vec![(proc_id(0xA1), None, 9)]
     );
 }
 

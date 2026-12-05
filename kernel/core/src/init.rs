@@ -2935,7 +2935,10 @@ fn build_dma_translation<A: KernelArch + 'static>(
     let mut guarded = alloc::vec::Vec::new();
     for node in tairix_abi::hwtree::snapshot_nodes(&snapshot)
         .ok_or(InitError::DmaTranslation)?
-        .filter(|node| node.class() == Some(tairix_abi::hwtree::HwDeviceClass::Iommu))
+        .filter(|node| {
+            node.class() == Some(tairix_abi::hwtree::HwDeviceClass::Iommu)
+                || crate::iommu::integrated(node)
+        })
     {
         nodes.try_reserve(1).map_err(unbuilt)?;
         guarded
@@ -2970,6 +2973,10 @@ fn build_dma_translation<A: KernelArch + 'static>(
                 coherence: arch.table_coherence(),
                 clock,
                 function: arch.unit_function(),
+                reset: arch.device_reset(),
+                node: &|id| {
+                    tairix_abi::hwtree::snapshot_nodes(&snapshot)?.find(|node| node.id() == id)
+                },
             };
             for node in &nodes {
                 match crate::iommu::take_over(node, &env) {
@@ -3147,6 +3154,7 @@ fn refusal_outcome(refusal: crate::iommu::Refusal) -> &'static str {
         crate::iommu::Refusal::Unmatched => "unmatched",
         crate::iommu::Refusal::NoRegisters => "no_registers",
         crate::iommu::Refusal::Unsnooped => "unsnooped",
+        crate::iommu::Refusal::Unheld => "unheld",
         crate::iommu::Refusal::Unit(err) => unit_refusal(err),
     }
 }

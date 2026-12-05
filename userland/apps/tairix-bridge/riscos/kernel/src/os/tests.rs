@@ -183,6 +183,83 @@ fn the_session_shows_what_was_drawn_before_its_host_waits_in_place_and_not_other
     );
 }
 
+/// How often the VDU drivers latched the frames passed for the chips, and
+/// did the clock interrupt's work.
+#[derive(Clone, Copy, Default)]
+struct FrameWork {
+    latched: u32,
+    interrupted: u32,
+}
+
+fn note(os: &mut super::Os<'_>, change: fn(&mut FrameWork)) {
+    let mut work = os.extension::<FrameWork>().copied().unwrap_or_default();
+    change(&mut work);
+    os.hold_extension(work).expect("held");
+}
+
+fn frame_work(s: &mut Session) -> FrameWork {
+    s.kernel
+        .os()
+        .extension::<FrameWork>()
+        .copied()
+        .unwrap_or_default()
+}
+
+/// VDU drivers that do nothing but note the frames they are given.
+const NOTING: crate::output::VduDrivers = crate::output::VduDrivers {
+    start: |_| Ok(()),
+    screen: |_| Ok(()),
+    write: |_, _| Ok(()),
+    queued: |_| false,
+    swi: None,
+    byte: None,
+    word: None,
+    frames: |os| {
+        note(os, |work| work.interrupted += 1);
+        Ok(())
+    },
+    latch: |os, _| note(os, |work| work.latched += 1),
+    deadline: |_| None,
+    edit: |_, _| Ok(None),
+    monitor: |_| 0,
+    set_monitor: |_, _| {},
+    origin: |_| (0, 0),
+    routines: &[],
+    vectors: &[],
+};
+
+#[test]
+fn the_frames_passed_are_latched_for_the_chips_whatever_the_guest_masks() {
+    let mut s = crate::testkit::boot_vdu(&RISC_OS_5, NOTING);
+    s.application(Bits::Bit32, crate::testkit::SLOT_BYTES);
+    let at = CODE + 0x80;
+    s.poke(
+        at,
+        &[
+            asm::swi(X | ENTER_OS),
+            asm::swi(X | INT_OFF),
+            asm::b(at + 8, at + 8),
+        ],
+    );
+    s.enter(Bits::Bit32, at, [0; 13]);
+    assert_eq!(s.run(1000), Outcome::Budget, "spinning, interrupts masked");
+    let before = frame_work(&mut s);
+    s.clock.set(10);
+    assert_eq!(s.run(1000), Outcome::Budget);
+    let after = frame_work(&mut s);
+    assert!(after.latched > before.latched, "latched as time passed");
+    assert_eq!(after.interrupted, before.interrupted, "no interrupt taken");
+}
+
+#[test]
+fn a_machine_s_session_has_the_machine_s_layout_and_ram() {
+    let machine = crate::machine::Machine::Archimedes;
+    let mut s = crate::testkit::boot_machine(machine);
+    let memory = s.kernel.memory();
+    assert!(core::ptr::eq(memory.layout(), machine.layout()));
+    assert_eq!(memory.ceiling_pages(), machine.ram_pages());
+}
+
 #[test]
 fn read_c_waits_for_a_key_and_is_performed_again_when_one_comes() {
     let mut s = session();

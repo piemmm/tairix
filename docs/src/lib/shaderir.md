@@ -73,6 +73,9 @@ words, its descriptor element and its byte offset; an image or a sampler
 handle is one, a sampled image two. Before a back end allocates them, each
 value's register is virtual (`ir::Virtual`, from `ir::VIRTUAL` on), and the
 uniform words below `VIRTUAL` hold the constants, where they stay.
+`Inst::visit` and `Term::visit` walk every register an instruction or a
+terminator names, each told a definition or a use, so every back end reads
+the IR's operands through one definition.
 
 Every operation means what the SPIR-V instruction it was read from means, and
 **every value is defined**, so nothing a module computes depends on the

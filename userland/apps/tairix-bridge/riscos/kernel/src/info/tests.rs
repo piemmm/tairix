@@ -45,7 +45,10 @@ fn the_dma_reason_and_its_flags_are_risc_os_s() {
 fn read_sys_info_names_the_release_and_refuses_the_reasons_it_has_not() {
     let mut s = session();
     let regs = call(&mut s, READ_SYS_INFO, &[9, 0]);
-    assert_eq!(string(&mut s, regs.r[0]), crate::release::OS_NAME);
+    assert_eq!(
+        string(&mut s, regs.r[0]),
+        &crate::release::RISC_OS_5.name()[..]
+    );
     let regs = call(&mut s, READ_SYS_INFO, &[9, 7]);
     assert_eq!(string(&mut s, regs.r[0]), crate::release::PLATFORM);
     assert_eq!(
@@ -85,6 +88,21 @@ fn an_archimedes_in_machine_mode_names_its_chips() {
         [0, 0, 0, 0, 0],
         "IOC, MEMC1a and VIDC1a, no other chip and no machine id"
     );
+}
+
+#[test]
+fn an_archimedes_in_machine_mode_names_its_release_and_gives_no_build_date() {
+    let mut s = crate::testkit::boot_machine(crate::machine::Machine::Archimedes);
+    s.application(Bits::Bit26, crate::testkit::SLOT_BYTES);
+    let regs = call(&mut s, READ_SYS_INFO, &[9, 0]);
+    assert_eq!(
+        string(&mut s, regs.r[0]),
+        b"RISC OS 3.10",
+        "as OS_Byte 0 names it"
+    );
+    assert_eq!(call(&mut s, READ_SYS_INFO, &[9, 2]).r[0], 0);
+    let regs = call(&mut s, READ_SYS_INFO, &[9, 7]);
+    assert_eq!(string(&mut s, regs.r[0]), crate::release::PLATFORM);
 }
 
 #[test]

@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use tairix_riscos_kernel::corpus::{check_group, differences, replay, StillHost};
 use tairix_riscos_kernel::memory::layout::RISC_OS_5;
 use tairix_riscos_kernel::memory::policy::Ceiling;
-use tairix_riscos_kernel::os::{Config, Kernel};
+use tairix_riscos_kernel::os::{Config, Kernel, Model};
 
 /// The corpus's groups: each scenarios file and its fixtures.
 fn groups() -> Vec<PathBuf> {
@@ -50,8 +50,10 @@ fn uk_time() -> tairix_tz::Zone<'static> {
 /// A kernel booted afresh, as the reference machine's kernel stands.
 fn kernel() -> Kernel {
     let config = Config {
-        layout: &RISC_OS_5,
-        ceiling: Ceiling::derive(256 * 1024 * 1024),
+        model: Model::RiscOs5 {
+            layout: &RISC_OS_5,
+            ceiling: Ceiling::derive(256 * 1024 * 1024),
+        },
         memo_pages: 16,
         host: Box::new(StillHost),
         vdu: None,
@@ -62,7 +64,6 @@ fn kernel() -> Kernel {
         log: &tairix_log::DiscardSink,
         cache_key: tairix_hash::HashSeed::UNKEYED,
         show: None,
-        machine: None,
         chips: None,
     };
     Kernel::new(config).expect("a kernel")

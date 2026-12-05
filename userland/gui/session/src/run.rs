@@ -108,8 +108,8 @@ mod program {
     use tairix_abi::window_ipc::LandingStep;
     use tairix_abi::window_ipc::{
         event_endpoint_for, AlertSeverity, AlertSpec, AuthorisedOutcome, DocumentName,
-        DocumentsRefusal, DragItems, MenuOutcome, PointerAction, PreviewOutcome, RiscOsRole,
-        WindowEvent, WINDOW_ENDPOINT, WINDOW_MAX_REQUEST,
+        DocumentsRefusal, DragItems, MenuOutcome, PointerAction, PreviewOutcome, WindowEvent,
+        WINDOW_ENDPOINT, WINDOW_MAX_REQUEST,
     };
     use tairix_abi::{
         CapabilityId, Errno, FdWire, Notice, NoticeTopic, Origin, ProcId, WaitFlags, WaitSetOp,
@@ -166,8 +166,10 @@ mod program {
         load_arrangement, ArrangementMemory, LoadedArrangement, PinboardCommand,
     };
     use tairix_desktop_session::riscos::{
-        BootFound, BootRead, Booted, Handler, KeptApplications, LaunchAsk, NoRiscOs, Registry,
-        RiscOsHost, RunTarget,
+        read_boot, ApplicationFolders, BootFound, BootRead, Delegations, Descriptor, DesktopRun,
+        Handler, Handlers, KeptApplications, LaunchAsk, LaunchId, LaunchPart, LaunchWord, Launches,
+        NoRiscOs, PartDesk, PartOpened, ProbedFolder, Registry, RiscOsHost, Runner, Runs,
+        LISTING_MAX,
     };
     use tairix_desktop_session::saver::{load_savers, SaverCatalog, SaverErrands, SaverMemory};
     use tairix_desktop_session::sound::{SoundAnswer, SoundJob, SoundSession};
@@ -3370,37 +3372,11 @@ mod program {
         let mut clipboard =
             tairix_desktop_session::clipboard::SessionClipboard::new(RtPayloadRegions);
         let mut documents_asks: Vec<DocumentsAsk> = Vec::new();
-        // The RISC OS launches accepted while serving, and those whose
-        // folders are open, held for their handler.
-        let mut riscos_asks: Vec<LaunchAsk> = Vec::new();
-        let mut riscos_held: Vec<HeldLaunch> = Vec::new();
+        // The RISC OS launches accepted while serving, and those held while
+        // their folders are opened and their handler starts.
+        let mut riscos_asks: Vec<(LaunchAsk, SessionFd)> = Vec::new();
+        let mut riscos_launches: Launches<SessionFd> = Launches::new();
         let riscos_home = home_dir();
-        // The registry's `!Boot`s are read off the loop, in a parser sandbox.
-        let riscos_worker: alloc::sync::Arc<RiscOsWorker> = match Worker::queued(
-            read_boots,
-            (),
-            tairix_rt::sync::WorkerWake::create(),
-            RISCOS_READ_JOBS,
-        ) {
-            Ok(worker) => alloc::sync::Arc::new(worker),
-            Err(_) => {
-                return app::fail(
-                    APP_NAME,
-                    EXIT_WAIT_FAILED,
-                    "no memory for the RISC OS registry worker",
-                );
-            }
-        };
-        if let Err(reason) = Worker::start(&riscos_worker) {
-            app::report(
-                APP_NAME,
-                format_args!(
-                    "no RISC OS registry thread ({reason:?}); its `!Boot`s are read on the serve \
-                     loop"
-                ),
-            );
-        }
-        let _riscos_guard = tairix_rt::work::WorkerGuard::new(&riscos_worker);
 
         // Every way out of this function stops every worker. The guard is
         // declared after the handles, so it runs first: the desks stop, then the
@@ -3913,11 +3889,6 @@ mod program {
                 HELD_WRITES_TOKEN,
                 "held-writes wake wait refused",
             ),
-            (
-                riscos_worker.wake().read_end(),
-                RISCOS_TOKEN,
-                "RISC OS registry wake wait refused",
-            ),
         ] {
             if let Some(read) = read {
                 if tairix_rt::waitset_ctl(
@@ -4369,9 +4340,10 @@ mod program {
                 }
                 .deliver_held_for_file_manager((&mut shell, &mut compositor));
             }
-            // A RISC OS application the user ran from the desktop is run with
-            // the registry in hand, and every launch accepted is taken off the
-            // loop.
+            // A RISC OS application the user ran from the desktop is looked at
+            // off the loop for its `!Run` first; every launch accepted has its
+            // folders opened off it, and is handed over once its handler can
+            // take it.
             for path in desktop.take_riscos_seen() {
                 let own =
                     tairix_desktop_session::riscos::own_storage(&path, riscos_home.as_deref());
@@ -4380,56 +4352,47 @@ mod program {
                 let _ = memory.riscos.seen(&path, own);
             }
             for path in desktop.take_riscos_runs() {
-                let mut desk = RiscOsDesk {
-                    programs: &programs,
-                    registry: &mut memory.riscos,
-                    asks: &mut riscos_asks,
-                    home: riscos_home.as_deref(),
-                };
-                let ctx = LaunchCtx {
-                    launched: &mut launched,
-                    apps: &apps.service,
-                    server: &mut server,
-                    sink: &mut sink,
-                    windows: &windows,
-                    identity: &identity,
-                };
-                if let Err(refusal) = desktop_riscos_launch(&mut desk, &ctx, &shell, &path) {
-                    desktop.refuse(refusal);
+                if let Some(FileAnswer::RiscOsProbe { path, probed }) =
+                    listings.submit(FileJob::RiscOsProbe { path })
+                {
+                    riscos_probed(
+                        (&path, probed),
+                        (&programs, &mut memory.riscos, riscos_home.as_deref()),
+                        &mut riscos_asks,
+                        &mut LaunchCtx {
+                            launched: &mut launched,
+                            apps: &apps.service,
+                            server: &mut server,
+                            sink: &mut sink,
+                            windows: &windows,
+                            identity: &identity,
+                        },
+                        (&mut shell, &mut compositor, &mut desktop),
+                    );
                 }
             }
-            for ask in riscos_asks.drain(..) {
-                begin_riscos_launch(
-                    ask,
-                    &listings,
-                    &mut LaunchCtx {
-                        launched: &mut launched,
-                        apps: &apps.service,
-                        server: &mut server,
-                        sink: &mut sink,
-                        windows: &windows,
-                        identity: &identity,
-                    },
-                    (&mut riscos_held, (&mut shell, &mut compositor)),
-                );
+            for (ask, target) in riscos_asks.drain(..) {
+                let mut parts = RiscOsParts(&listings);
+                riscos_launches.begin(ask, target, &mut parts, &mut |word| {
+                    riscos_word(word, &mut desktop);
+                });
             }
-            // A RISC OS launch is handed over once its handler can take it,
-            // and the registry's owed `!Boot`s are read off the loop.
-            if !riscos_held.is_empty() {
-                deliver_riscos_launches(
-                    &mut riscos_held,
-                    &mut LaunchCtx {
+            if !riscos_launches.is_empty() {
+                riscos_launches.deliver(
+                    &mut RtHandlers(&mut LaunchCtx {
                         launched: &mut launched,
                         apps: &apps.service,
                         server: &mut server,
                         sink: &mut sink,
                         windows: &windows,
                         identity: &identity,
-                    },
+                    }),
+                    &mut RtDocumentRelay,
                     shell.audit(),
+                    &mut |word| riscos_word(word, &mut desktop),
                 );
             }
-            ask_boot_reads(&mut memory.riscos, &riscos_worker);
+            ask_boot_reads(&mut memory.riscos, &listings);
             // A System Monitor coming up is the demand for the monitor that
             // feeds it, so one found not running is started once — at the
             // board's start, never in a loop over a monitor that keeps dying —
@@ -5576,9 +5539,10 @@ mod program {
                             &mut menu,
                         ),
                         FileAnswer::Discarded => {}
-                        FileAnswer::RiscOs(launch) => settle_riscos_open(
-                            launch,
-                            &mut riscos_held,
+                        FileAnswer::RiscOsProbe { path, probed } => riscos_probed(
+                            (&path, probed),
+                            (&programs, &mut memory.riscos, riscos_home.as_deref()),
+                            &mut riscos_asks,
                             &mut LaunchCtx {
                                 launched: &mut launched,
                                 apps: &apps.service,
@@ -5587,8 +5551,11 @@ mod program {
                                 windows: &windows,
                                 identity: &identity,
                             },
-                            (&mut shell, &mut compositor),
+                            (&mut shell, &mut compositor, &mut desktop),
                         ),
+                        FileAnswer::RiscOsPart(answer) => riscos_launches
+                            .answered(answer, &mut |word| riscos_word(word, &mut desktop)),
+                        FileAnswer::Boots(found) => adopt_boots(&mut memory.riscos, found),
                         FileAnswer::Documents { ask, opened } => settle_documents_folder(
                             &ask,
                             opened,
@@ -5738,6 +5705,7 @@ mod program {
             } else if token == MOUNTS_TOKEN {
                 listings.reroute();
                 artworks.reroute();
+                memory.riscos.volumes_moved();
                 show_unreported(None, &mut desktop, &mut shell, &mut compositor);
                 desktop.mounts_moved();
                 ask_for_mounts(&listings, &mut desktop, &mut shell, &mut compositor);
@@ -6149,9 +6117,6 @@ mod program {
             } else if token == SAVER_FONT_TOKEN {
                 saver_fonts.wake().drain();
                 collect_saver_fonts(&saver_fonts, &mut saver, &mut compositor);
-            } else if token == RISCOS_TOKEN {
-                riscos_worker.wake().drain();
-                collect_boot_reads(&mut memory.riscos, &riscos_worker);
             } else if token == CAPTURE_FILE_TOKEN {
                 // Adopted by the capture's own turn, before the next wait.
                 capture_files.wake().drain();
@@ -6632,6 +6597,9 @@ mod program {
         /// running adopts its real identity the moment the index lands —
         /// requested, never waited for.
         adopted: bool,
+        /// Whether a scan has landed: until one has, no installed program is
+        /// known.
+        landed: bool,
     }
 
     impl Programs {
@@ -6640,6 +6608,7 @@ mod program {
                 associations: alloc::vec::Vec::new(),
                 bundles: BundleIndex::new(),
                 adopted: false,
+                landed: false,
             }
         }
 
@@ -6687,41 +6656,35 @@ mod program {
 
     /// The serve loop's side of the RISC OS registry: what the installed
     /// programs say, the registry, and the launches accepted while serving,
-    /// for the file worker.
+    /// each beside the session's descriptor of what it runs.
     struct RiscOsDesk<'a> {
         programs: &'a Programs,
         registry: &'a mut Registry,
-        asks: &'a mut Vec<LaunchAsk>,
+        asks: &'a mut Vec<(LaunchAsk, SessionFd)>,
         home: Option<&'a str>,
     }
 
-    /// The type a bundle claims RISC OS applications by.
-    fn riscos_application_type() -> &'static str {
-        tairix_browse::MediaType::RiscOsApplication.as_str()
-    }
-
     impl RiscOsHost for RiscOsDesk<'_> {
+        fn ready(&self) -> bool {
+            self.programs.landed
+        }
+
         fn handler(&self, bundle: &str) -> Option<Handler> {
-            let association = self.programs.association(bundle)?;
-            association
-                .handles(riscos_application_type())
-                .then(|| Handler {
-                    documents: association
-                        .documents_folder()
-                        .map(alloc::string::String::from),
-                })
+            self.programs.association(bundle).and_then(Handler::of)
         }
 
         fn is_file_surface(&self, app: &tairix_abi::AppIdentity) -> bool {
-            self.programs.bundles.path_of(app).is_some()
-                && self.programs.bundles.path_of(app)
-                    == tairix_appstore::bundle_of_entry(FILES_RUN_PATH)
+            let files = tairix_appstore::bundle_of_entry(FILES_RUN_PATH);
+            self.programs
+                .bundles
+                .path_of(app)
+                .is_some_and(|bundle| Some(bundle) == files)
         }
 
         fn is_handler_app(&self, app: &tairix_abi::AppIdentity) -> bool {
             self.programs
                 .of_app(app)
-                .is_some_and(|association| association.handles(riscos_application_type()))
+                .is_some_and(AppAssociation::runs_riscos_applications)
         }
 
         fn home(&self) -> Option<&str> {
@@ -6732,125 +6695,126 @@ mod program {
             self.registry
         }
 
-        fn launch(&mut self, ask: LaunchAsk) {
-            self.asks.push(ask);
+        fn launch(&mut self, ask: LaunchAsk, fd: u32) {
+            self.asks.push((ask, SessionFd(tairix_rt::File::adopt(fd))));
         }
     }
 
-    /// The wait-set token of the RISC OS registry worker's wake: a batch of
-    /// `!Boot`s read.
-    const RISCOS_TOKEN: u64 = 36;
+    /// A descriptor of the session's own a RISC OS launch holds, closed as it
+    /// is dropped.
+    #[derive(Debug)]
+    struct SessionFd(tairix_rt::File);
 
-    /// The batches of `!Boot`s waiting at once: the one being read, and the
-    /// next. A containment bound: the reads owed past it wait in the registry
-    /// until a batch is taken.
-    const RISCOS_READ_JOBS: usize = 2;
+    impl Descriptor for SessionFd {
+        fn fd(&self) -> u32 {
+            self.0.fd()
+        }
+    }
 
-    /// A batch of `!Boot`s to read.
-    struct BootReads(Vec<BootRead>);
+    /// The application folders a `!Boot` is read from, as the session's own
+    /// identity reaches them.
+    struct RtApplicationFolders;
 
-    /// What each `!Boot` of a batch was found to claim.
-    struct BootsRead(Vec<(core::num::NonZeroU32, BootFound)>);
+    impl ApplicationFolders for RtApplicationFolders {
+        type Folder = tairix_rt::Dir;
 
-    type RiscOsWorker =
-        Worker<(), BootReads, BootsRead, tairix_util::defer::JobQueue<BootReads, BootsRead>>;
+        fn enter(&mut self, path: &str) -> Result<tairix_rt::Dir, Errno> {
+            tairix_browse::document::enter_application(path)
+        }
 
-    /// Read each `!Boot` of `reads` as data, in a parser sandbox made for the
-    /// batch and let go with it, so no worker is held between batches.
-    fn read_boots((): &mut (), reads: &mut BootReads) -> BootsRead {
+        fn holder_present(&mut self, path: &str) -> bool {
+            tairix_rt::Dir::open(tairix_path::dir_name(path).as_bytes()).is_ok()
+        }
+
+        fn read(
+            &mut self,
+            folder: &tairix_rt::Dir,
+            name: &str,
+            most: usize,
+        ) -> Result<Option<Vec<u8>>, Errno> {
+            let flags = tairix_abi::fs::OpenFlags::READ.union(tairix_abi::fs::OpenFlags::NO_FOLLOW);
+            let file = folder
+                .open_file(name.as_bytes(), flags)
+                .map_err(Errno::from_syscall)?;
+            let text = tairix_rt::read_fd_to_end(file.fd(), most).map_err(Errno::from_syscall)?;
+            Ok((text.len() <= most).then_some(text))
+        }
+
+        fn names(&mut self, folder: &tairix_rt::Dir) -> Result<Vec<alloc::string::String>, Errno> {
+            let listing = folder
+                .read_all_within(LISTING_MAX)
+                .map_err(Errno::from_syscall)?;
+            let mut names = Vec::new();
+            for record in tairix_abi::fs::DirEntries::new(&listing) {
+                // A name that is not text is none a RISC OS leaf names.
+                let Ok(name) = core::str::from_utf8(record?.name) else {
+                    continue;
+                };
+                let name =
+                    tairix_util::fallible::concatenated(&[name]).ok_or(Errno::OutOfMemory)?;
+                if !tairix_util::fallible::push(&mut names, name) {
+                    return Err(Errno::OutOfMemory);
+                }
+            }
+            Ok(names)
+        }
+    }
+
+    /// What each `!Boot` of `reads` claims, read as data in a parser sandbox
+    /// made for the batch and let go with it, so nothing is held between
+    /// batches.
+    fn read_boots(reads: Vec<BootRead>) -> Vec<(core::num::NonZeroU32, BootFound)> {
         let mut sandbox = ParserSandbox::new(
             RtLauncher::own_binary(tairix_sandbox::WorkerMemory::Artwork),
             tairix_rt::LogSink,
         );
-        let found = core::mem::take(&mut reads.0)
+        let found = reads
             .into_iter()
-            .map(|read| (read.key, read_boot(&mut sandbox, &read.path)))
+            .map(|read| {
+                let claims =
+                    |text: &[u8]| tairix_sandbox::imagerender::boot_claims(&mut sandbox, text).ok();
+                (
+                    read.key,
+                    read_boot(&mut RtApplicationFolders, &read.path, claims),
+                )
+            })
             .collect();
         sandbox.release();
-        BootsRead(found)
+        found
     }
 
-    /// What the application folder at `path` claims: its folder entered with
-    /// no final link followed, and its `!Boot` read within the bound the
-    /// sandbox's scan admits.
-    fn read_boot(
-        sandbox: &mut ParserSandbox<RtLauncher, tairix_rt::LogSink>,
-        path: &str,
-    ) -> BootFound {
-        let Some((parent, leaf)) = path.rsplit_once('/') else {
-            return BootFound::Unread;
-        };
-        let parent = if parent.is_empty() { "/" } else { parent };
-        let not_found = |err: i64| Errno::from_syscall(err) == Errno::NotFound;
-        let folder = match tairix_rt::Dir::open(parent.as_bytes())
-            .and_then(|dir| dir.open_dir(leaf.as_bytes()))
-        {
-            Ok(folder) => folder,
-            Err(err) if not_found(err) => return BootFound::Gone,
-            Err(_) => return BootFound::Unread,
-        };
-        let flags = tairix_abi::fs::OpenFlags::READ.union(tairix_abi::fs::OpenFlags::NO_FOLLOW);
-        let boot = match folder.open_file(tairix_abi::fs::RISCOS_BOOT_FILE.as_bytes(), flags) {
-            Ok(boot) => boot,
-            Err(err) if not_found(err) => {
-                return BootFound::Claims(tairix_icon::riscos::BootClaims::default());
+    /// Hand the registry's owed `!Boot` reads to the file worker, a batch on
+    /// the lane of each volume they are on, each in a room of its own since
+    /// the registry bounds how many are owed; adopting a batch carried out at
+    /// once.
+    fn ask_boot_reads(registry: &mut Registry, files: &Listings) {
+        for (_, reads) in registry.owed_batches(|path| files.lane_of_path(path)) {
+            let admit = tairix_util::defer::Admit::Own;
+            if let Some(FileAnswer::Boots(found)) = files.submit_as(FileJob::Boots(reads), admit) {
+                adopt_boots(registry, found);
             }
-            Err(_) => return BootFound::Unread,
-        };
-        let bound = tairix_icon::riscos::MAX_BOOT_BYTES;
-        match tairix_rt::read_fd_to_end(boot.fd(), bound) {
-            Ok(text) if text.len() <= bound => {
-                tairix_sandbox::imagerender::boot_claims(sandbox, &text)
-                    .map_or(BootFound::Unread, BootFound::Claims)
-            }
-            _ => BootFound::Unread,
         }
     }
 
-    /// Hand the registry's owed `!Boot` reads to its worker as one batch,
-    /// leaving them owed where the worker has no room.
-    fn ask_boot_reads(registry: &mut Registry, worker: &RiscOsWorker) {
-        let reads = registry.owed_reads();
-        if reads.is_empty() {
-            return;
-        }
-        let keys: Vec<core::num::NonZeroU32> = reads.iter().map(|read| read.key).collect();
-        match worker.submit(BootReads(reads)) {
-            Ok(true) => collect_boot_reads(registry, worker),
-            Ok(false) => {}
-            Err(_) => keys.into_iter().for_each(|key| registry.unasked(key)),
-        }
-    }
-
-    /// Take what the registry worker read.
-    fn collect_boot_reads(registry: &mut Registry, worker: &RiscOsWorker) {
-        worker.collect_landed(|BootsRead(found)| {
-            for (key, found) in found {
-                registry.read(key, found);
+    /// Adopt what reading a batch of `!Boot`s found, or owe again the reads of
+    /// one no room was found for.
+    fn adopt_boots(
+        registry: &mut Registry,
+        found: Result<Vec<(core::num::NonZeroU32, BootFound)>, Vec<core::num::NonZeroU32>>,
+    ) {
+        match found {
+            Ok(found) => {
+                for (key, found) in found {
+                    registry.read(key, found);
+                }
             }
-        });
+            Err(unread) => {
+                for key in unread {
+                    registry.unasked(key);
+                }
+            }
+        }
     }
-
-    /// A RISC OS launch whose folders are open, waiting for its handler to
-    /// take them: the instance it names, or the child started for it.
-    struct HeldLaunch {
-        ask: alloc::boxed::Box<LaunchAsk>,
-        /// The session's descriptor of what it runs.
-        target: tairix_rt::File,
-        /// Whether what it runs may be written, where the open decided it.
-        writable: Option<bool>,
-        /// The child started for it, where none ran.
-        starting: Option<u64>,
-        /// Each application it boots, its folder opened.
-        folders: Vec<(Booted, tairix_rt::File)>,
-    }
-
-    /// The most RISC OS launches held at once for a handler that is starting.
-    ///
-    /// A containment bound on the descriptors a starting handler makes the
-    /// session hold, far past what a user opens while one starts; one past it
-    /// is refused and the reason stated.
-    const RISCOS_HELD_MAX: usize = 8;
 
     /// The bundle at `run_path`'s child, started where none runs: the one
     /// already starting where the desktop started one.
@@ -6859,209 +6823,113 @@ mod program {
             return Some(pid);
         }
         let bundle = tairix_appstore::bundle_of_entry(run_path).unwrap_or(run_path);
-        let label = bundle.rsplit('/').next().unwrap_or(bundle);
+        let label = tairix_path::leaf_name(bundle);
         spawn_and_record(ctx.launched, run_path, label, &[])
     }
 
-    /// Take `ask` off the loop: its handler started where none runs, its
-    /// folders opened on the file worker, and the launch held until both are
-    /// done.
-    fn begin_riscos_launch(
-        ask: LaunchAsk,
-        files: &Listings,
-        ctx: &mut LaunchCtx<'_>,
-        (held, shown): (&mut Vec<HeldLaunch>, (&mut DesktopShell, &mut Compositor)),
-    ) {
-        let target = ask.target.fd().map(tairix_rt::File::adopt);
-        if held.len() >= RISCOS_HELD_MAX {
-            app::report(
-                APP_NAME,
-                "a RISC OS launch was refused: as many as can be held wait for their application",
-            );
-            return;
+    /// What a held RISC OS launch reaches its handler through: the children
+    /// the desktop launched, and the window server.
+    struct RtHandlers<'a, 'b>(&'a mut LaunchCtx<'b>);
+
+    impl Handlers for RtHandlers<'_, '_> {
+        fn running_from(&self, run_path: &str) -> Option<u64> {
+            self.0.launched.running_from(run_path)
         }
-        let Ok(ask) = tairix_collections::shared::try_box(ask) else {
-            app::report(
-                APP_NAME,
-                "a RISC OS launch was refused: there was no memory to hold it",
-            );
-            return;
-        };
-        let starting = if ask.running.is_none() {
-            start_handler(ctx, &ask.run_path)
-        } else {
-            None
-        };
-        if ask.running.is_none() && starting.is_none() {
-            return;
+
+        fn start(&mut self, run_path: &str) -> Option<u64> {
+            start_handler(self.0, run_path)
         }
-        let job = FileJob::RiscOs {
-            ask,
-            target,
-            starting,
-        };
-        if let Some(FileAnswer::RiscOs(launch)) = files.submit(job) {
-            settle_riscos_open(launch, held, ctx, shown);
+
+        fn instance_of(&self, pid: u64) -> Option<ProcId> {
+            self.0.identity.proc_id_of(pid)
+        }
+
+        fn reachable(&self, app: ProcId) -> bool {
+            self.0.server.can_hand_over(app)
+        }
+
+        fn hand_over(
+            &mut self,
+            app: ProcId,
+            activation: Activation,
+            room: usize,
+            make: &mut dyn FnMut() -> Result<Vec<OpenEntry>, Errno>,
+        ) -> Result<(), Errno> {
+            let ctx = &mut *self.0;
+            ctx.server
+                .hand_over_open_targets(ctx.sink, app, activation, room, make)
         }
     }
 
-    /// Hold `launch`, its folders open, for its handler; or show the folder
-    /// it was to run, which holds no `!Run`, or say why it was not run.
-    fn settle_riscos_open(
-        launch: Result<HeldLaunch, (alloc::string::String, Errno)>,
-        held: &mut Vec<HeldLaunch>,
-        ctx: &mut LaunchCtx<'_>,
-        shown: (&mut DesktopShell, &mut Compositor),
+    /// Where a held RISC OS launch's folders are opened: on the file worker,
+    /// on the lane of the volume each part is on, each part in a room of its
+    /// own since the launches held bound how many there are.
+    struct RiscOsParts<'a>(&'a Listings);
+
+    impl PartDesk<SessionFd> for RiscOsParts<'_> {
+        fn lane_of(&self, path: &str) -> Lane {
+            self.0.lane_of_path(path)
+        }
+
+        fn submit(&mut self, part: LaunchPart) -> Result<Option<PartOpened<SessionFd>>, Errno> {
+            let admit = tairix_util::defer::Admit::Own;
+            match self.0.submit_as(FileJob::RiscOsPart(part), admit) {
+                None => Ok(None),
+                Some(FileAnswer::RiscOsPart(answer)) => answer.map(Some).map_err(|(_, err)| err),
+                // An answer is for the call it was asked with.
+                Some(_) => Err(Errno::OutOfRange),
+            }
+        }
+    }
+
+    /// Show, run or refuse the RISC OS application folder at `path` the user
+    /// ran from the desktop, now it is `probed`: a launch accepted is held in
+    /// `asks` for the loop's next turn to begin.
+    fn riscos_probed<S: DirectorySource>(
+        (path, probed): (&str, Result<ProbedFolder<SessionFd>, Errno>),
+        (programs, registry, home): (&Programs, &mut Registry, Option<&str>),
+        asks: &mut Vec<(LaunchAsk, SessionFd)>,
+        launch: &mut LaunchCtx<'_>,
+        (shell, compositor, desktop): (&mut DesktopShell, &mut Compositor, &mut Desktop<S>),
     ) {
-        match launch {
-            Ok(launch) => held.push(launch),
-            Err((path, Errno::NotFound)) => ctx.hand_file_manager(
-                shown,
+        let handler = programs.associations.iter().find_map(Handler::of);
+        let runs = match (&handler, programs.landed) {
+            (_, false) => Runs::Unknown,
+            (None, true) => Runs::Nothing,
+            (Some(handler), true) => Runs::By(Runner {
+                handler,
+                running: launch.apps.resident(&handler.bundle),
+                activation: Activation::Granted {
+                    focus: launch.windows.focused(shell),
+                },
+            }),
+        };
+        match registry.desktop_run(path, probed, (runs, home), asks) {
+            DesktopRun::Folder => launch.hand_file_manager(
+                (shell, compositor),
                 &[
                     tairix_window::DESKTOP_ROLE_SWITCH.as_bytes(),
                     path.as_bytes(),
                 ],
-                LaunchTarget::Path(&path),
+                LaunchTarget::Path(path),
             ),
-            Err((path, err)) => {
-                app::report(APP_NAME, format_args!("{path} could not be run ({err})"));
-            }
+            DesktopRun::Accepted => {}
+            DesktopRun::Refused(refusal) => desktop.refuse(refusal),
         }
     }
 
-    /// Hand each held launch whose handler can now take it over, leaving the
-    /// rest held: a handler that went is started again, and one that ended
-    /// before it could take its launch is said so.
-    fn deliver_riscos_launches(
-        held: &mut Vec<HeldLaunch>,
-        ctx: &mut LaunchCtx<'_>,
-        audit: &dyn tairix_log::Sink,
-    ) {
-        held.retain_mut(|launch| !deliver_riscos_launch(launch, ctx, audit));
-    }
-
-    /// Whether `launch` is done with: handed over, or given up and said so.
-    fn deliver_riscos_launch(
-        launch: &mut HeldLaunch,
-        ctx: &mut LaunchCtx<'_>,
-        audit: &dyn tairix_log::Sink,
-    ) -> bool {
-        let run_path = launch.ask.run_path.as_str();
-        let app = match (launch.ask.running, launch.starting) {
-            (Some(app), _) if ctx.server.can_hand_over(app) => app,
-            // The instance reached has gone since: another is started.
-            (Some(_), _) => {
-                launch.ask.running = None;
-                launch.starting = start_handler(ctx, run_path);
-                return launch.starting.is_none();
-            }
-            (None, Some(pid)) => {
-                if ctx.launched.running_from(run_path) != Some(pid) {
-                    app::report(
-                        APP_NAME,
-                        format_args!(
-                            "{run_path} ended before it could take the RISC OS launch handed to it"
-                        ),
-                    );
-                    return true;
-                }
-                match ctx.identity.proc_id_of(pid) {
-                    Some(app) if ctx.server.can_hand_over(app) => app,
-                    _ => return false,
-                }
-            }
-            (None, None) => return true,
-        };
-        let folders = &launch.folders;
-        let target = (&launch.target, launch.writable);
-        let ask = &launch.ask;
-        let handed = ctx.server.hand_over_open_targets(
-            ctx.sink,
-            app,
-            ask.activation,
-            folders.len() + 1,
-            || riscos_entries(ask, target, folders, app),
-        );
-        match handed {
-            Ok(()) => {
-                let runs = match ask.target {
-                    RunTarget::Application { .. } | RunTarget::Folder { .. } => "application",
-                    RunTarget::Document { .. } => "document",
-                };
-                let bundle = tairix_appstore::bundle_of_entry(run_path).unwrap_or(run_path);
-                tairix_desktop_session::riscos::note_launch(audit, bundle, runs, folders.len());
-            }
-            Err(err) => app::report(
-                APP_NAME,
-                format_args!("a RISC OS launch could not be handed to {run_path} ({err})"),
-            ),
+    /// Tell the user `word` of a RISC OS launch: one the user ran from the
+    /// desktop not run is the desktop's own refusal to state, and anything
+    /// else is said on `stderr`.
+    fn riscos_word<S: DirectorySource>(word: LaunchWord, desktop: &mut Desktop<S>) {
+        match word {
+            LaunchWord::Note(note) => app::report(APP_NAME, note),
+            LaunchWord::Unrun {
+                refusal,
+                from_desktop: true,
+            } => desktop.refuse(refusal),
+            LaunchWord::Unrun { refusal, .. } => app::report_line(&refusal.line()),
         }
-        true
-    }
-
-    /// The entries `ask` queues for `app`: its target minted first, so a
-    /// target refused mints nothing, then each booted application before it,
-    /// one refused left out and said so.
-    fn riscos_entries(
-        ask: &LaunchAsk,
-        (target, opened_writable): (&tairix_rt::File, Option<bool>),
-        folders: &[(Booted, tairix_rt::File)],
-        app: ProcId,
-    ) -> Result<Vec<OpenEntry>, Errno> {
-        let application = |name: &DocumentName, writable: bool, key, choices| {
-            Ok::<_, Errno>(OpenEntry::Application {
-                name: *name,
-                grant: grant_to(target.fd(), writable, app, tairix_abi::GRANT_SUBTREE)?,
-                writable,
-                role: RiscOsRole::Run,
-                key,
-                choices,
-            })
-        };
-        let target = match &ask.target {
-            RunTarget::Application {
-                name,
-                writable,
-                key,
-                choices,
-                ..
-            } => application(name, *writable, *key, *choices)?,
-            RunTarget::Folder {
-                name, key, choices, ..
-            } => application(name, opened_writable.unwrap_or(false), *key, *choices)?,
-            RunTarget::Document { name, writable, .. } => OpenEntry::Document {
-                name: *name,
-                grant: grant_to(target.fd(), *writable, app, tairix_abi::GRANT_FILE_ONLY)?,
-                writable: *writable,
-            },
-        };
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(folders.len() + 1)
-            .map_err(|_| Errno::OutOfMemory)?;
-        for (booted, folder) in folders {
-            let leaf = booted.path.rsplit('/').next().unwrap_or_default();
-            let granted = DocumentName::new(leaf).and_then(|name| {
-                let grant = grant_to(folder.fd(), booted.writable, app, tairix_abi::GRANT_SUBTREE)?;
-                Ok((name, grant))
-            });
-            match granted {
-                Ok((name, grant)) => entries.push(OpenEntry::Application {
-                    name,
-                    grant,
-                    writable: booted.writable,
-                    role: booted.role,
-                    key: Some(booted.key),
-                    choices: booted.choices,
-                }),
-                Err(err) => app::report(
-                    APP_NAME,
-                    format_args!("a RISC OS application to boot was left out ({err})"),
-                ),
-            }
-        }
-        entries.push(target);
-        Ok(entries)
     }
 
     /// A one-shot delegation of `fd` to `app`, writable where `writable`,
@@ -7069,10 +6937,28 @@ mod program {
     fn grant_to(fd: u32, writable: bool, app: ProcId, flags: u64) -> Result<u64, Errno> {
         let ceiling = tairix_browse::document::grant_ceiling(writable);
         let handle = Errno::syscall_result(tairix_rt::fd_grant(fd, ceiling, app, flags))?;
+        // Handle zero is the kernel's reserved invalid value, never a mint.
         if handle == 0 {
             return Err(Errno::OutOfRange);
         }
         Ok(handle)
+    }
+
+    impl Delegations for RtDocumentRelay {
+        fn delegate(
+            &mut self,
+            fd: u32,
+            writable: bool,
+            app: ProcId,
+            folder: bool,
+        ) -> Result<u64, Errno> {
+            let shape = if folder {
+                tairix_abi::GRANT_SUBTREE
+            } else {
+                tairix_abi::GRANT_FILE_ONLY
+            };
+            grant_to(fd, writable, app, shape)
+        }
     }
 
     /// What each application does with the documents it is handed, by the
@@ -8502,15 +8388,18 @@ mod program {
         /// for a reader: carried out here because no reader will take it, or
         /// refused because too many calls are already waiting.
         fn submit(&self, job: FileJob) -> Option<FileAnswer> {
+            self.submit_as(job, tairix_util::defer::Admit::Bound)
+        }
+
+        /// [`submit`](Self::submit), `job` admitted as `admit` says.
+        fn submit_as(&self, job: FileJob, admit: tairix_util::defer::Admit) -> Option<FileAnswer> {
             let refused = {
                 let mut work = self.work.lock();
                 if work.files.stopping() {
                     drop(work);
                     return Some(self.carry_out(job));
                 }
-                work.files
-                    .submit(job, tairix_util::defer::Admit::Bound)
-                    .err()
+                work.files.submit(job, admit).err()
             };
             if let Some(job) = refused {
                 return Some(job.refused(Errno::LimitExceeded));
@@ -8522,6 +8411,11 @@ mod program {
         /// Take the oldest carried-out call, if one has landed.
         fn collect(&self) -> Option<FileAnswer> {
             self.work.lock().files.collect()
+        }
+
+        /// The lane the absolute `path` falls on, by the bindings last read.
+        fn lane_of_path(&self, path: &str) -> Lane {
+            self.work.lock().routes.lane_of_path(path)
         }
 
         /// Record `components` as `client`'s request and wake a worker.
@@ -9193,13 +9087,13 @@ mod program {
             ask: DocumentsAsk,
             home: alloc::string::String,
         },
-        /// Open what the RISC OS launch `ask` boots first, the session holding
-        /// `target`, what it runs, and `starting` the handler started for it.
-        RiscOs {
-            ask: alloc::boxed::Box<LaunchAsk>,
-            target: Option<tairix_rt::File>,
-            starting: Option<u64>,
-        },
+        /// Open the RISC OS application folder the user ran from the desktop
+        /// at `path`, where it holds `!Run`, and learn where it is.
+        RiscOsProbe { path: alloc::string::String },
+        /// Open the folders a RISC OS launch boots that are on one volume.
+        RiscOsPart(LaunchPart),
+        /// Read the `!Boot`s of the registry's applications on one volume.
+        Boots(Vec<BootRead>),
     }
 
     /// A filesystem call a desktop gesture asks for.
@@ -9260,10 +9154,19 @@ mod program {
             ask: DocumentsAsk,
             opened: Result<tairix_rt::File, (DocumentsRefusal, &'static str)>,
         },
-        /// A RISC OS launch, what it boots opened, to be held for its handler,
-        /// or the folder it was to run and why it was not: one holding no
-        /// `!Run` is the folder it is.
-        RiscOs(Result<HeldLaunch, (alloc::string::String, Errno)>),
+        /// The RISC OS application folder the user ran from the desktop at
+        /// `path`, opened where it holds `!Run`: one holding none is
+        /// [`Errno::NotFound`], the folder it is.
+        RiscOsProbe {
+            path: alloc::string::String,
+            probed: Result<ProbedFolder<SessionFd>, Errno>,
+        },
+        /// The folders of a RISC OS launch's part, opened, or the launch and
+        /// why none was.
+        RiscOsPart(Result<PartOpened<SessionFd>, (LaunchId, Errno)>),
+        /// What each `!Boot` of a batch claims, or the applications whose read
+        /// no room was found for.
+        Boots(Result<Vec<(core::num::NonZeroU32, BootFound)>, Vec<core::num::NonZeroU32>>),
     }
 
     /// What a pick's file call came to.
@@ -9399,6 +9302,7 @@ mod program {
                 | Self::Subtree { path, .. }
                 | Self::NewFolder { path, .. }
                 | Self::Discard { path, .. }
+                | Self::RiscOsProbe { path }
                 | Self::Desktop(
                     DesktopCall::Folder { path } | DesktopCall::Shortcut { link: path, .. },
                 ) => routes.lane_of_path(path),
@@ -9410,10 +9314,13 @@ mod program {
                 Self::Desktop(DesktopCall::Mounts) => Lane::Services,
                 Self::Desktop(DesktopCall::Volume(act)) => routes.lane_of_act(act),
                 Self::Documents { home, .. } => routes.lane_of_path(home),
-                Self::RiscOs { ask, .. } => ask
+                Self::RiscOsPart(part) => part
                     .boots
                     .first()
-                    .map_or(Lane::Services, |boot| routes.lane_of_path(&boot.path)),
+                    .map_or(Lane::Services, |(_, boot)| routes.lane_of_path(&boot.path)),
+                Self::Boots(reads) => reads
+                    .first()
+                    .map_or(Lane::Services, |read| routes.lane_of_path(&read.path)),
             }
         }
 
@@ -9502,11 +9409,12 @@ mod program {
                     .map_err(|refusal| (refusal, documents::reason(refusal)));
                     FileAnswer::Documents { ask, opened }
                 }
-                Self::RiscOs {
-                    ask,
-                    target,
-                    starting,
-                } => FileAnswer::RiscOs(open_riscos(ask, target, starting)),
+                Self::RiscOsProbe { path } => {
+                    let probed = probe_riscos(&path);
+                    FileAnswer::RiscOsProbe { path, probed }
+                }
+                Self::RiscOsPart(part) => FileAnswer::RiscOsPart(open_part(part)),
+                Self::Boots(reads) => FileAnswer::Boots(Ok(read_boots(reads))),
             }
         }
 
@@ -9577,73 +9485,52 @@ mod program {
                     ask,
                     opened: Err((DocumentsRefusal::Unavailable, before::BUSY)),
                 },
-                // What it runs is still handed over, booting nothing first.
-                Self::RiscOs {
-                    ask,
-                    target: Some(target),
-                    starting,
-                } => {
-                    app::report(
-                        APP_NAME,
-                        format_args!(
-                            "a RISC OS launch boots nothing first: no file call could be made \
-                             ({err})"
-                        ),
-                    );
-                    FileAnswer::RiscOs(Ok(HeldLaunch {
-                        ask,
-                        target,
-                        writable: None,
-                        starting,
-                        folders: Vec::new(),
-                    }))
+                Self::RiscOsProbe { path } => FileAnswer::RiscOsProbe {
+                    path,
+                    probed: Err(err),
+                },
+                Self::RiscOsPart(part) => FileAnswer::RiscOsPart(Err((part.launch, err))),
+                Self::Boots(reads) => {
+                    FileAnswer::Boots(Err(reads.into_iter().map(|read| read.key).collect()))
                 }
-                Self::RiscOs {
-                    ask, target: None, ..
-                } => FileAnswer::RiscOs(Err((ask.run_path, err))),
             }
         }
     }
 
-    /// The RISC OS launch `ask` held for its handler, `target` what it runs
-    /// where the session holds it, else its folder opened, and each folder it
-    /// boots opened: one that cannot be is left out and said so. Refused with
-    /// the folder it was to run where that folder cannot be opened.
-    fn open_riscos(
-        mut ask: alloc::boxed::Box<LaunchAsk>,
-        target: Option<tairix_rt::File>,
-        starting: Option<u64>,
-    ) -> Result<HeldLaunch, (alloc::string::String, Errno)> {
-        let (target, writable) = match (target, &ask.target) {
-            (Some(target), _) => (target, None),
-            (None, RunTarget::Folder { path, .. }) => {
-                match tairix_browse::document::open_application(path) {
-                    Ok(opened) => (opened.file, Some(opened.writable)),
-                    Err(err) => return Err((path.clone(), err)),
-                }
-            }
-            (None, _) => return Err((ask.run_path.clone(), Errno::OutOfRange)),
+    /// The RISC OS application folder the user ran from the desktop at
+    /// `path`, opened confined beneath itself where it holds `!Run`, and where
+    /// the kernel tells it is.
+    fn probe_riscos(path: &str) -> Result<ProbedFolder<SessionFd>, Errno> {
+        let tairix_browse::document::Application::Runs(opened) =
+            tairix_browse::document::open_application(path)?
+        else {
+            return Err(Errno::NotFound);
         };
+        let located = RtDocumentRelay.path_of(opened.file.fd());
+        Ok(ProbedFolder {
+            folder: SessionFd(opened.file),
+            writable: opened.writable,
+            path: located,
+        })
+    }
+
+    /// Each folder of `part` opened, never through a final link, writable
+    /// where the user may write it and the part asks: one that cannot be is
+    /// answered with why.
+    fn open_part(part: LaunchPart) -> Result<PartOpened<SessionFd>, (LaunchId, Errno)> {
         let mut folders = Vec::new();
-        for mut boot in core::mem::take(&mut ask.boots) {
-            match open_subtree(&boot.path, boot.writable) {
-                Ok(handed) => {
-                    boot.writable = handed.writable;
-                    if !tairix_util::fallible::push(&mut folders, (boot, handed.folder)) {
-                        break;
-                    }
-                }
-                Err(err) => app::report(
-                    APP_NAME,
-                    format_args!("a RISC OS application to boot could not be opened ({err})"),
-                ),
-            }
+        if !tairix_util::fallible::reserve(&mut folders, part.boots.len()) {
+            return Err((part.launch, Errno::OutOfMemory));
         }
-        Ok(HeldLaunch {
-            ask,
-            target,
-            writable,
-            starting,
+        for (at, mut boot) in part.boots {
+            let opened = open_subtree(&boot.path, boot.writable).map(|handed| {
+                boot.writable = handed.writable;
+                SessionFd(handed.folder)
+            });
+            folders.push((at, boot, opened));
+        }
+        Ok(PartOpened {
+            launch: part.launch,
             folders,
         })
     }
@@ -14945,6 +14832,7 @@ mod program {
         // identity actually became knowable rather than once per rescan.
         programs.adopted |= programs.bundles != loaded.bundles;
         programs.bundles = loaded.bundles;
+        programs.landed = true;
         shell.set_settings_installed(
             tairix_appstore::bundle_of_entry(SETTINGS_RUN_PATH)
                 .is_some_and(|bundle| programs.bundles.holds(bundle)),
@@ -15787,55 +15675,6 @@ mod program {
         }
     }
 
-    /// Run the RISC OS application folder at `path`, which the user ran from
-    /// the desktop: with the bundle claiming RISC OS applications, registered
-    /// wherever it is, and accepted with the resources it boots first, as one
-    /// a file surface hands over is. The folder is opened off the loop.
-    fn desktop_riscos_launch(
-        riscos: &mut RiscOsDesk<'_>,
-        launch: &LaunchCtx<'_>,
-        shell: &DesktopShell,
-        path: &str,
-    ) -> Result<(), GestureRefusal> {
-        let leaf = tairix_browse::leaf_name(path);
-        let unrun = |why| GestureRefusal::new(alloc::format!("{leaf} was not run"), why);
-        let association = riscos
-            .programs
-            .associations
-            .iter()
-            .find(|association| association.handles(riscos_application_type()))
-            .ok_or_else(|| unrun("no installed application runs RISC OS applications"))?;
-        let bundle = association.bundle_path();
-        let handler = Handler {
-            documents: association
-                .documents_folder()
-                .map(alloc::string::String::from),
-        };
-        let name = DocumentName::new(leaf).map_err(|_| unrun("its name cannot be handed over"))?;
-        let home = riscos.home;
-        let own = tairix_desktop_session::riscos::own_storage(path, home);
-        let entry = riscos.registry.launched(path, own).ok();
-        let boots = riscos
-            .registry
-            .boots(handler.documents_in(home).as_deref(), Some(path), None)
-            .unwrap_or_default();
-        riscos.asks.push(LaunchAsk {
-            run_path: tairix_appstore::entry_path(bundle),
-            running: launch.apps.resident(bundle),
-            activation: Activation::Granted {
-                focus: launch.windows.focused(shell),
-            },
-            boots,
-            target: RunTarget::Folder {
-                path: alloc::string::String::from(path),
-                name,
-                key: entry.as_ref().map(|entry| entry.key),
-                choices: entry.map(|entry| entry.choices).unwrap_or_default(),
-            },
-        });
-        Ok(())
-    }
-
     /// Adopt a read of the mount table, repainting only the desktop icons it
     /// changed.
     fn settle_mounts<S: DirectorySource>(
@@ -16563,18 +16402,7 @@ mod program {
         }
 
         fn mint(&mut self, fd: u32, writable: bool, app: ProcId) -> Result<u64, Errno> {
-            let ceiling = tairix_browse::document::grant_ceiling(writable);
-            let handle = Errno::syscall_result(tairix_rt::fd_grant(
-                fd,
-                ceiling,
-                app,
-                tairix_abi::GRANT_FILE_ONLY,
-            ))?;
-            // Handle zero is the kernel's reserved invalid value, never a mint.
-            if handle == 0 {
-                return Err(Errno::OutOfRange);
-            }
-            Ok(handle)
+            grant_to(fd, writable, app, tairix_abi::GRANT_FILE_ONLY)
         }
 
         fn close(&mut self, fd: u32) {

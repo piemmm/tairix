@@ -230,6 +230,10 @@ release onward the table is frozen and new behaviour ships as `abi-v2`.
 | 175 | `mmio_unmap` | `u64 base` | `errno` | — (the caller's own window) | no |
 | 176 | `call_destroy` | `IpcEndpoint` (own endpoint) | `errno` | — (the caller's own endpoint) | yes |
 | 177 | `fd_dup` | `u32 fd` (own descriptor) | `u64` (fd) | — (the caller's own table) | no |
+| 178 | `dma_context_create` | `Handle` (`Dma` grant), `u64 reach` | `u64` (context handle) | `CAP_MEM_DMA` | yes |
+| 179 | `dma_context_select` | `Handle` (context) | `errno` | `CAP_MEM_DMA` | no |
+| 180 | `dma_context_end` | `Handle` (context) | `errno` | `CAP_MEM_DMA` | yes |
+| 181 | `device_reset` | — | `errno` | `CAP_MEM_DMA` | yes |
 
 The table in `lib/abi/src/syscalls.rs` is the source of truth, and
 `cargo xtask abi-check` is what enforces it.
@@ -753,7 +757,7 @@ state. The matrix is exhaustive — anything not listed below is ungated:
 | `CAP_SHM`          | `shm_create`, `shm_map`, `shm_map_from`, `shm_grant`, `shm_grant_peer`, `shm_grant_to`, and `shm_create_dma` (checked in-handler, in addition to the dispatcher's `CAP_MEM_DMA`) |
 | `CAP_IPC_ENDPOINT` | `call_grant` (the dispatch gate); also the per-endpoint gate a grant-restricted endpoint's *senders* must hold, enforced in `ipc_call`/`call_post` alongside the per-endpoint grant |
 | `CAP_MMIO_MAP`     | `mmio_map`                 |
-| `CAP_MEM_DMA`      | `dma_alloc`, `dma_free`, `dma_quiesced`, `shm_create_dma`, `console_adopt`, `console_relinquish` |
+| `CAP_MEM_DMA`      | `dma_alloc`, `dma_free`, `dma_quiesced`, `shm_create_dma`, `console_adopt`, `console_relinquish`, `dma_context_create`, `dma_context_select`, `dma_context_end`, `device_reset` |
 | `CAP_SYSINFO_HW`   | `hw_tree_read`, `hw_tree_wait` |
 | `CAP_SYSINFO_INTROSPECT` | `sysinfo_introspect` |
 | `CAP_LOG_EMIT`     | `log_emit`                 |
@@ -834,6 +838,30 @@ refused admission with `PermissionDenied` and the refusal is audited
 bus driver's child placing a device over RAM can hand a driver the kernel's
 frames or another process's. A boot that cannot describe its memory grants
 no window at all.
+
+A device whose own translation unit makes its owner's domains current in
+turn — the Raspberry Pi 4's GPU (`plans/GPU.md` GP9.4) — is driven through
+four more calls, each on the caller's own node. `dma_context_create`
+(no. 178) makes a context from the driver's `Dma` grant: a domain of device
+addresses below a stated reach, its table charged against the driver's
+address-space limit until its grant leaves the table — ended, or revoked
+with the node — answered as a `DmaContext` grant that `dma_alloc` and
+`shm_create_dma` take in the `Dma` grant's place to carve into that domain.
+`dma_context_select` (no. 179) makes one current, the `Dma` grant naming the
+first, the device's traffic drained once and the faults the last one raised
+recorded; a switch that fails leaves the device's memory traffic stopped
+until a reset. `dma_context_end` (no. 180) ends one neither current, still
+mapping a carve, nor perhaps walked after a switch that failed, crediting
+its charge back, and every context ends with its driver. `device_reset`
+(no. 181) cycles the reset the kernel holds for the device — the first
+powers it — and brings it back with no context current. The kernel holds
+such a device in reset from its driver's load, so the driver maps no device
+window until a reset answers (`mmio_map` answers `DeviceOffline`), none
+while one runs (`Busy`), and none again after one that did not; the reset
+is refused while the caller maps any. No access of the driver's meets a
+stopped bridge, and no thread of it drives the device before its unit is
+back. A node whose unit does not make its domains current in turn is
+refused each with `NotSupported`.
 
 `mmio_unmap` (no. 175) takes back a window `mmio_map` mapped, so a
 device's memory region larger than the driver's device window is used a
@@ -1769,9 +1797,10 @@ buffer that refuses the copy leaves it pending too. Wrappers
 `tairix_sys_fd_grant_location` / `tairix_sys_fd_redeem_location`.
 
 `fd_dup(fd)` (no. 177) gives the caller a second descriptor on the open file
-description one of its own is a handle on: the same file, directory, pipe end
-or pty end, with the same access, cursor and lock owner, numbered as an open's
-would be. It is ungated and unaudited, since the copy lives in the caller's
+description one of its own is a handle on — a file, directory, pipe or pty
+end, resource or catalog — with the same access, cursor and lock owner,
+numbered as an open's would be; a standard stream the console backs holds no
+description, so copying one answers `NotFound`. It is ungated and unaudited, since the copy lives in the caller's
 own table and confers nothing the original does not; a copied pipe or pty end
 is a live end of its own, so the peer sees end-of-stream only once both are
 closed. What it serves is a holder that must keep a file it hands on, such as
@@ -2987,7 +3016,7 @@ re-validates arguments — the dispatcher does that first.
 | `port_unbind`   | `PortRegistry::lookup(endpoint)` under the registry write lock; the caller must be the port's owner; then `PortRegistry::unregister`, which withdraws its names and destroys it, dropping its queue charge; the senders it recorded as parked for room are woken to find it gone | Unbound port → `NotFound`. Another process's port → `PermissionDenied`. |
 | `call_destroy`  | `callreg::destroy`: under the address-space registry's write lock and then the call registry's, the caller must be the endpoint's owner; the grants naming it are revoked and it is unbound; then it is destroyed (audited `CALL_ENDPOINT_DESTROYED`, the revocation `CALL_ENDPOINT_GRANTS_REVOKED`), the callers its calls held and those waiting for their budget woken, its server woken to find it gone, and the vanish observer told | Unbound endpoint → `NotFound`. Another process's endpoint → `PermissionDenied`. |
 | `waitset_close` | `waitset::close(caller.process(), set)`: removes the owned set, closes it under its own lock — refusing a call that found it just before — releases its file members once that lock drops, and drops the set's charges | Not a set of the caller → `NotFound`. |
-| `fd_dup`        | `AddressSpaceRegistry::duplicate_fd(caller.process(), fd)`: under the registry's write lock the caller's entry for `fd` is cloned — sharing its description and counting a pipe or pty end once more — and recorded at the lowest free number past the standard streams | Not a descriptor of the caller → `NotFound`. Past `open-files` → `LimitExceeded`. No room → `OutOfMemory`. |
+| `fd_dup`        | `AddressSpaceRegistry::duplicate_fd(caller.process(), fd)`: under the registry's write lock the caller's entry for `fd` is cloned — sharing its description and counting a pipe or pty end once more — and recorded at the lowest free number past the standard streams | Not a descriptor of the caller → `NotFound`. Past `open-files` → `LimitExceeded`. No number left → `OutOfRange`. No room → `OutOfMemory`. |
 | `ipc_recv`      | `PortRegistry::lookup(endpoint)`; the caller is gated against the port's `required_recv_caps` **before** any message is observed (the same handler-side receive gate `call_recv` applies); then `Port::recv_with` peek/commit copies the head message out through `copy_to_user`, committing the dequeue only on success | Unbound endpoint → `NotFound` (no extra audit). Caller lacking a required receive capability → `PermissionDenied` (nothing about the mailbox is revealed, message retained). Bound + empty → `WouldBlock`. Buffer smaller than the message → `BufferTooSmall` (message retained). Faulting buffer / no registered address space → `BadAddress` (message retained). Otherwise `Ok(payload_len)`. |
 | `cap_query`     | `caller.caps.has(cap)` mapped to `0` / `1`                                                                    | —                                                                         |
 | `cap_delegate`  | `CapabilitySet` copied in through `copy_from_user`, then `CapTable::narrow(caller, target, set, audit)`: the caller itself or a live child of it, any other process only with `CAP_USER_ADMIN` | Faulting `set_ptr` / no registered address space → `BadAddress`. A target the caller has no authority over, known or not → `PermissionDenied`. Unknown `target` named by an administrator → `NotFound`. A widening request → `DelegationWiden`. |

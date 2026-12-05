@@ -841,6 +841,18 @@ pub const TARGETS: &[Target] = &[
     },
     Target {
         package: "tairix-drv-display-v3d",
+        test: "fuzz_qpu_admit",
+        description:
+            "V3D program admission over the pinned set's compiled programs and their mutants (words flipped, replaced, swapped and dropped, uniform entries, thread counts and segmenting changed) and random words: total, and every program it admits run on the QPU model reading no register, accumulator or flag no path wrote, nothing past the thread's registers or the uniform stream, and the TMU's queues within their depth; and the compile sandbox's replies mutated as bytes, decoded totally, every program believed admitted and of its module's workgroup, the worker retired exactly when a reply cannot be believed (hostile compile-sandbox output)",
+    },
+    Target {
+        package: "tairix-drv-display-v3d",
+        test: "fuzz_qpu_compile",
+        description:
+            "V3D QPU compiler over generated compute modules (32-bit arithmetic, vectors, conversions, selections, switches, divergent loops with breaks and continues, bottom-tested loops, early returns, calls, barriers every invocation reaches, private, workgroup, push-constant and buffer accesses past each object's end) and their admitted mutants: total, every program compiled admitted, run on the QPU model writing nothing but its buffers, workgroup memory and scratch, and a module of neither floats nor shared writes leaving its output as the software device does, to the bit (hostile modules in the compile sandbox)",
+    },
+    Target {
+        package: "tairix-drv-display-v3d",
         test: "fuzz_qpu",
         description:
             "V3D QPU instruction decoding and encoding: every word one instruction or refused, every decoded word and mutated model held to the round trip (hostile compile-sandbox output)",

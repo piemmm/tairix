@@ -137,17 +137,18 @@ use tairix_abi::window_ipc::{
     encode_offered_items_reply, encode_open_target_reply, encode_picked_name_reply, AlertButton,
     AlertButtonRole, AlertOutcome, AlertSeverity, AlertSpec, AppBar, AppBarClick, AppMenu,
     AppMenuEntry, AppMenuEntryText, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuMark,
-    AppMenuReason, AppMenuRole, AppMenuRow, AppMenuShortcut, AppMenuSymbol, BundleRunPath,
-    ClipboardKind, CursorShape, DocumentName, DragAt, DragItems, DragOwnIcon, DragOwnSource,
-    DragPicture, DropOperation, DropSite, HandOverDocument, HandOverTarget, IconAsset, IconPath,
-    MenuOutcome, MenuRefusal, PaneName, PickPurpose, PreviewOutcome, PreviewSubject, SaveFormat,
-    SaveFormats, ToolOver, TooltipText, WindowEvent, WindowRegion, WindowRequest, WindowSizing,
-    WindowTitle,
+    AppMenuReason, AppMenuRole, AppMenuRow, AppMenuShortcut, AppMenuSymbol, ApplicationName,
+    BundleRunPath, ClipboardKind, CursorShape, DocumentName, DragAt, DragItems, DragOwnIcon,
+    DragOwnSource, DragPicture, DropOperation, DropSite, HandOverApplication, HandOverDocument,
+    HandOverTarget, IconAsset, IconPath, MenuOutcome, MenuRefusal, PaneName, PickPurpose,
+    PreviewOutcome, PreviewSubject, SaveFormat, SaveFormats, ToolOver, TooltipText, WindowEvent,
+    WindowRegion, WindowRequest, WindowSizing, WindowTitle,
 };
 use tairix_abi::window_ipc::{
     decode_riscos_applications_reply, decode_riscos_seen_reply, encode_riscos_applications_reply,
-    encode_riscos_seen_reply, RegisteredApplication, RiscOsChoices, RiscOsMachine, RiscOsProfile,
-    RISCOS_APPLICATIONS_MAX, WINDOW_RISCOS_APPLICATIONS_REPLY_MAX,
+    encode_riscos_seen_reply, RegisteredApplication, RiscOsChoicesChange, RiscOsMachine,
+    RiscOsMachineChange, RiscOsProfile, RISCOS_APPLICATIONS_MAX,
+    WINDOW_RISCOS_APPLICATIONS_REPLY_MAX,
 };
 use tairix_abi::window_ipc::{LandingName, LandingOutcome, LandingStep, ViewFilter, WindowView};
 use tairix_abi::BUNDLE_ID_MAX;
@@ -4187,8 +4188,8 @@ fn window_request_riscos_seeds() -> std::vec::Vec<WindowRequest> {
     std::vec![
         WindowRequest::HandOverLaunch {
             run_path: bridge(),
-            target: HandOverTarget::Application(HandOverDocument {
-                name: DocumentName::new("!Edit").expect("a valid name"),
+            target: HandOverTarget::Application(HandOverApplication {
+                name: ApplicationName::new("!Edit").expect("a valid name"),
                 grant: core::num::NonZeroU64::new(9).expect("a handle"),
                 writable: true,
             }),
@@ -4204,13 +4205,22 @@ fn window_request_riscos_seeds() -> std::vec::Vec<WindowRequest> {
                 application: key,
             },
         },
-        WindowRequest::QueryRiscOsApplications { filetype: 0xFFF },
+        WindowRequest::QueryRiscOsApplications {
+            filetype: tairix_abi::fs::Filetype::from_low_bits(0xFFF),
+        },
         WindowRequest::RiscOsApplicationSeen { location: 7 },
         WindowRequest::RememberRiscOsChoices {
             application: key,
-            choices: RiscOsChoices {
-                profile: RiscOsProfile::Bits32,
-                machine: Some(RiscOsMachine::Archimedes),
+            change: RiscOsChoicesChange {
+                profile: Some(RiscOsProfile::Bits32),
+                machine: RiscOsMachineChange::On(RiscOsMachine::Archimedes),
+            },
+        },
+        WindowRequest::RememberRiscOsChoices {
+            application: key,
+            change: RiscOsChoicesChange {
+                profile: None,
+                machine: RiscOsMachineChange::Off,
             },
         },
     ]

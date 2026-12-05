@@ -1088,6 +1088,11 @@ plan's own text is corrected when it is next touched, or sooner.
 Why each `AGENTS.md` rule was added or changed, newest first; the rule itself
 lives in the charter.
 
+- **2026-12-04 — §3, §17.2: `kernel/iommu/v3d` and the optional `DeviceReset`
+  Arch HAL slice.** The Pi 4's GPU reaches memory through an MMU of its own,
+  which its reset turns off, so the kernel drives both; the reset is optional
+  so a port without one fails closed (`plans/GPU.md` GP9.4).
+
 - **2026-11-18 — §3, §15.18, §17.4: TAIRiX Bridge.** RISC OS is a trademark of
   RISC OS Developments Ltd, so the layer that runs RISC OS applications carries
   a name of TAIRiX's own, and its subtree moves beneath

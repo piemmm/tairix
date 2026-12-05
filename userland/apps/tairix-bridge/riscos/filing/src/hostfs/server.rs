@@ -30,7 +30,7 @@ use tairix_abi::{
     Errno, FileId, FileKind, FileStat, NodeExpect, RenameFlags, StampChange, TimesChange,
     UnlinkFlags,
 };
-use tairix_browse::{canonical_filetype, media_for_name};
+use tairix_browse::{canonical_filetype, document_filetype, media_for_name};
 use tairix_fscopy::tree::{unlink_node, Creation, Dir, FileAccess, Node, WriteAt};
 use tairix_fscopy::{Source, Target};
 use tairix_fsmeta::preset::acorn::fileswitch::{
@@ -125,45 +125,92 @@ pub struct Server<D: Dir> {
 }
 
 /// Roots and files being added to a server, all let go again on drop unless
-/// committed ([`Server::adding`]).
+/// committed ([`Server::adding`]), and a write grant a root held before was
+/// handed over again with given back.
 pub struct Adding<'a, D: Dir> {
     server: &'a mut Server<D>,
     roots: usize,
     deliveries: usize,
+    /// Each root held before that was handed over again writable, by its
+    /// place, and the directory its read-only grant held.
+    widened: Vec<(usize, D)>,
+}
+
+/// Why a root could not be held.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unrooted {
+    /// The session holds [`ROOTS_MOST`] discs, `Transfer` among them.
+    Full,
+    /// There was no memory for another.
+    NoMemory,
 }
 
 impl<D: Dir> Adding<'_, D> {
     /// `root` held as a disc of its own, numbered after every root already
     /// held, its disc named for its folder: the disc of the root already held
-    /// where `node` is one, so a folder handed over again is the disc it was.
-    /// Answers the disc's name and whether it is new.
+    /// where `node` is one, so a folder handed over again is the disc it was,
+    /// held with the access its new grant gives. Answers the disc's name.
     ///
     /// # Errors
     ///
-    /// [`Refusal::Failed`] past [`ROOTS_MOST`] roots, or with no memory for
-    /// another.
-    pub fn add_root(&mut self, root: Given<D>, node: FileId) -> Result<(Vec<u8>, bool), Refusal> {
+    /// [`Unrooted::Full`] past [`ROOTS_MOST`] discs, and
+    /// [`Unrooted::NoMemory`] with no memory for another.
+    pub fn add_root(&mut self, root: Given<D>, node: FileId) -> Result<Vec<u8>, Unrooted> {
         let server = &mut *self.server;
-        if let Some(held) = server.roots.iter().find(|held| held.node == Some(node)) {
-            let disc = tairix_util::fallible::copied(&held.disc).ok_or(Refusal::Failed)?;
-            return Ok((disc, false));
+        if let Some(at) = server.roots.iter().position(|held| held.node == Some(node)) {
+            let disc = server
+                .roots
+                .get(at)
+                .and_then(|held| tairix_util::fallible::copied(&held.disc))
+                .ok_or(Unrooted::NoMemory)?;
+            self.regrant(at, root)?;
+            return Ok(disc);
         }
         if server.roots.len() + 1 >= ROOTS_MOST {
-            return Err(Refusal::Failed);
+            return Err(Unrooted::Full);
         }
         let disc = unique_disc(
             &root.name,
             &taken(&server.roots, Some(&server.transfer_disc)),
         );
-        let answer = tairix_util::fallible::copied(&disc).ok_or(Refusal::Failed)?;
-        server.roots.try_reserve(1).map_err(|_| Refusal::Failed)?;
+        let answer = tairix_util::fallible::copied(&disc).ok_or(Unrooted::NoMemory)?;
+        server
+            .roots
+            .try_reserve(1)
+            .map_err(|_| Unrooted::NoMemory)?;
         server.roots.push(Held {
             dir: root.dir,
             disc,
             writable: root.writable,
             node: Some(node),
         });
-        Ok((answer, true))
+        Ok(answer)
+    }
+
+    /// The root at `at`, handed over again as `root`, held with the access
+    /// that grant gives: a write grant given back should what adds it be let
+    /// go, a read-only one taken whatever becomes of that, so no write grant
+    /// outlives a read-only one.
+    fn regrant(&mut self, at: usize, root: Given<D>) -> Result<(), Unrooted> {
+        let held_before = at < self.roots;
+        let Some(held) = self.server.roots.get_mut(at) else {
+            return Ok(());
+        };
+        if held.writable == root.writable {
+            return Ok(());
+        }
+        if root.writable && held_before {
+            self.widened
+                .try_reserve(1)
+                .map_err(|_| Unrooted::NoMemory)?;
+            let narrow = core::mem::replace(&mut held.dir, root.dir);
+            held.writable = true;
+            self.widened.push((at, narrow));
+        } else {
+            held.dir = root.dir;
+            held.writable = root.writable;
+        }
+        Ok(())
     }
 
     /// `file`, delivered to the session by a drop or an open as `name`, put
@@ -205,6 +252,7 @@ impl<D: Dir> Adding<'_, D> {
     pub fn commit(mut self) {
         self.roots = self.server.roots.len();
         self.deliveries = self.server.transfer.delivered();
+        self.widened.clear();
     }
 }
 
@@ -212,6 +260,12 @@ impl<D: Dir> Drop for Adding<'_, D> {
     fn drop(&mut self) {
         self.server.roots.truncate(self.roots);
         self.server.transfer.truncate(self.deliveries);
+        for (at, narrow) in self.widened.drain(..) {
+            if let Some(held) = self.server.roots.get_mut(at) {
+                held.dir = narrow;
+                held.writable = false;
+            }
+        }
     }
 }
 
@@ -256,6 +310,7 @@ impl<D: Dir> Server<D> {
         Adding {
             roots: self.roots.len(),
             deliveries: self.transfer.delivered(),
+            widened: Vec::new(),
             server: self,
         }
     }
@@ -874,48 +929,25 @@ fn suffix_of(name: &str) -> &str {
     }
 }
 
-/// The host name `leaf` answers to in `dir`: an exact match, else the one
-/// name that matches ignoring case; none where nothing does.
-fn find<D: Dir>(dir: &D, leaf: &[u8]) -> Result<Option<String>, Refusal> {
+/// The host name the RISC OS leaf `leaf` answers to in `dir`, as HostFS
+/// finds every name: an exact match, else the one name that matches ignoring
+/// case, its `,xxx` suffix aside; none where nothing does.
+///
+/// # Errors
+///
+/// [`Refusal::Ambiguous`] where two names match alike, else the host's
+/// refusal of the lookup or of the listing.
+pub fn find<D: Dir>(dir: &D, leaf: &[u8]) -> Result<Option<String>, Refusal> {
     let name = crossed(leaf)?;
     match dir.open_node(&name) {
         Ok(_) => return Ok(Some(name)),
         Err(Errno::NotFound) => {}
         Err(errno) => return Err(refusal(errno)),
     }
-    let mut exact: Option<String> = None;
-    let mut folded: Option<String> = None;
-    let mut ambiguous = false;
-    for entry in dir.entries(ENTRIES_BOUND).map_err(refusal)? {
-        let Some(spelt) = riscos_name(&entry.name) else {
-            continue;
-        };
-        if spelt.as_bytes() == leaf {
-            ambiguous |= exact.is_some();
-            exact = Some(entry.name);
-        } else if acorn::names_match(spelt.as_bytes(), leaf) {
-            ambiguous |= folded.is_some();
-            folded = Some(entry.name);
-        }
-    }
-    match (exact, folded) {
-        (Some(_), _) | (None, Some(_)) if ambiguous => Err(Refusal::Ambiguous),
-        (Some(name), _) | (None, Some(name)) => Ok(Some(name)),
-        (None, None) => Ok(None),
-    }
-}
-
-/// `name` without the `,xxx` suffix that ends it.
-fn stem(name: &str) -> &str {
-    Filetype::split_suffix(name).map_or(name, |(stem, _)| stem)
-}
-
-/// The RISC OS leaf a host name `name` is listed as: its `,xxx` suffix taken
-/// off, crossed; none for a name RISC OS could not hold.
-fn riscos_name(name: &str) -> Option<acorn::Leaf> {
-    let base = stem(name);
-    let spelt = acorn::leaf_to_riscos(base.as_bytes()).ok()?;
-    (spelt.as_bytes().len() <= NAME_MOST).then_some(spelt)
+    let mut entries = dir.entries(ENTRIES_BOUND).map_err(refusal)?;
+    let found = acorn::host_name_index(entries.iter().map(|entry| entry.name.as_str()), leaf)
+        .map_err(|_| Refusal::Ambiguous)?;
+    Ok(found.map(|at| entries.swap_remove(at).name))
 }
 
 /// Every entry of `dir` RISC OS can name, as a listing gives them: in the
@@ -923,7 +955,7 @@ fn riscos_name(name: &str) -> Option<acorn::Leaf> {
 fn listing<D: Dir>(dir: &D) -> Result<Vec<(Vec<u8>, Object)>, Refusal> {
     let mut entries = Vec::new();
     for entry in dir.entries(ENTRIES_BOUND).map_err(refusal)? {
-        let Some(spelt) = riscos_name(&entry.name) else {
+        let Some(spelt) = acorn::listed_as(&entry.name) else {
             continue;
         };
         let Ok(node) = dir.follow(&entry.name, false) else {
@@ -983,16 +1015,10 @@ fn object<N: Node>(node: &N, stat: &FileStat, name: &str) -> Result<Object, Refu
     })
 }
 
-/// The type a file named `name` has with no RISC OS metadata: its `,xxx`
-/// suffix's, else the canonical one of what its name says it holds, else
-/// Data.
+/// The type a file named `name` has with no RISC OS metadata: the one a
+/// document of that name has, else Data.
 fn implied_type(name: &str) -> u16 {
-    match Filetype::split_suffix(name) {
-        Some((_, filetype)) => filetype.get(),
-        None => media_for_name(name)
-            .and_then(canonical_filetype)
-            .map_or(Filetype::DATA.get(), Filetype::get),
-    }
+    document_filetype(name, None).map_or(Filetype::DATA.get(), Filetype::get)
 }
 
 /// The load and execution addresses of type `filetype` stamped `modified`.
@@ -1131,7 +1157,7 @@ fn keep_rest<D: Dir>(dir: &D, name: &str, stamping: &Stamping) -> Result<(), Ref
     if kind == Some(FileKind::Directory) || implied_type(name) == filetype.get() {
         return Ok(());
     }
-    let base = stem(name);
+    let base = Filetype::strip_suffix(name);
     let mut renamed = String::new();
     renamed
         .try_reserve_exact(base.len() + SUFFIX)

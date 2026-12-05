@@ -100,6 +100,7 @@ pub mod paste;
 pub mod question;
 pub mod rename;
 pub mod reread;
+pub mod riscos;
 pub mod route;
 pub mod sidebar;
 pub mod turns;
@@ -144,6 +145,7 @@ mod program {
     };
     use tairix_abi::window_ipc::{
         BundleRunPath, LandingOutcome, LandingStep, RegisteredApplication, RiscOsChoices,
+        RiscOsChoicesChange, RiscOsMachineChange,
     };
     use tairix_abi::{
         load_failure_reason, CapabilityId, Errno, FdWire, NoticeTopic, ProcId, RenameFlags,
@@ -172,7 +174,6 @@ mod program {
         SectionsShown, DELETE_CONFIRM_INDEX,
     };
     use tairix_browse::render::{properties_drive_hit, properties_title_rect, ClashPanel};
-    use tairix_browse::MediaType;
     use tairix_browse::TitleKeyed;
     use tairix_browse::{
         applications_for, association_of, blank_documents, browser_floor, context_choice_from_item,
@@ -255,6 +256,10 @@ mod program {
         Answer, Question, Refusal as QuestionRefusal, ANSWERING_ANOTHER, UNASKABLE,
     };
     use crate::rename::RenameEdit;
+    use crate::riscos::{
+        claimant_ask, riscos_handler, starts_unreached, AskAgain, BusyDesktop, Claimant,
+        ClaimantAsk, MenuAsk, MenuKept, Minted, Sighting, Sightings,
+    };
     use crate::sidebar::{self, press_point};
     use crate::turns::{name_into, named, Turns};
     use tairix_abi::session_ipc::DESKTOP_BUNDLE;
@@ -1607,9 +1612,10 @@ mod program {
         /// follow them, and the ask its answer is awaited under.
         riscos: Vec<RegisteredApplication>,
         riscos_asked: Option<u64>,
-        /// The RISC OS application folder the menu was opened on, whose kept
-        /// choices its rows show.
+        /// The RISC OS application folder the menu was opened on, and what
+        /// the registry answered it keeps for it, which its rows show.
         riscos_app: Option<String>,
+        riscos_kept: MenuKept,
         /// The documents New ▸ offered, in the order its ids number them.
         documents: Vec<BlankDocument>,
         /// The endings the Rename row's field showed its name without, which
@@ -2000,10 +2006,7 @@ mod program {
                     ..
                 } => riscos_applications_landed(windows, client, launcher, (token, applications)),
                 WindowAnswer::RiscOsSeen { token, entry } => {
-                    let folder = launcher.borrow_mut().kept.landed(token, entry);
-                    if let Some(folder) = folder {
-                        restate_riscos_menus(windows, client, launcher, &folder);
-                    }
+                    riscos_seen_landed(windows, client, launcher, reads, (token, entry));
                 }
                 WindowAnswer::OpenTarget(target) => open_target_landed(
                     windows,
@@ -2096,29 +2099,205 @@ mod program {
                 continue;
             };
             gesture.riscos_asked = None;
-            gesture.riscos = applications.unwrap_or_default();
-            if gesture.riscos.is_empty() {
+            if matches!(applications, Err(Errno::Busy)) {
+                let menu = MenuAsk {
+                    window_id: window,
+                    open_id: gesture.open_id,
+                };
+                let now = tairix_rt::clock_get();
+                launcher
+                    .borrow_mut()
+                    .hold_busied(Busied::Claimants(menu), now);
                 return;
             }
-            let held = state.overlays.clipboard.is_some();
-            let choices = riscos_menu_choices(&state.browser, gesture, &launcher.borrow());
-            let offered = (
-                gesture.candidates.as_slice(),
-                gesture.riscos.as_slice(),
-                choices,
-                gesture.documents.as_slice(),
-            );
-            match context_rows(&state.browser, (held, viewer), offered) {
-                Ok(rows) if rows != gesture.rows => {
-                    match client.restate_menu(window, gesture.open_id, MENU_OPEN_REVISION, &rows) {
-                        Ok(()) => gesture.rows = rows,
-                        Err(err) => report_error(&alloc::format!("menu not restated ({err})")),
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => report_error(&alloc::format!("menu model refused ({err})")),
+            launcher.borrow_mut().busy.answered();
+            gesture.riscos = applications.unwrap_or_default();
+            if !gesture.riscos.is_empty() {
+                let held = state.overlays.clipboard.is_some();
+                let link = (&mut *client, window);
+                restate_open_menu(&state.browser, (held, viewer), gesture, link);
             }
             return;
+        }
+    }
+
+    /// The registry answered `token` with `entry`: a sighting, whose answer
+    /// the context menu that asked it shows its choices from, or a change a
+    /// menu asked it to keep, which that menu shows and which is stated where
+    /// it was refused.
+    fn riscos_seen_landed(
+        windows: &mut [OpenWindow],
+        client: &mut WindowClient<app::RtWindowTransport>,
+        launcher: &RefCell<Launcher>,
+        reads: &Reads,
+        (token, entry): (u64, Result<(core::num::NonZeroU32, RiscOsChoices), Errno>),
+    ) {
+        let sighting = reads.sighting_answered(token, entry);
+        if entry == Err(Errno::Busy) {
+            riscos_busy(windows, launcher, (token, sighting));
+            return;
+        }
+        launcher.borrow_mut().busy.answered();
+        // A listing's sighting is the registry's to know of, shown nowhere.
+        if sighting
+            .as_ref()
+            .is_some_and(|sighting| sighting.menu.is_none())
+        {
+            return;
+        }
+        let asked = sighting.and_then(|sighting| sighting.menu);
+        let viewer = launcher.borrow().viewer;
+        let mut refused = None;
+        for win in windows.iter_mut() {
+            let window = win.pane.id();
+            let Some(state) = win.browser() else {
+                continue;
+            };
+            let Some(gesture) = state.menu.as_mut() else {
+                continue;
+            };
+            let answered = match asked {
+                Some(menu) => {
+                    menu.window_id == window
+                        && menu.open_id == gesture.open_id
+                        && gesture.riscos_kept.seen(entry)
+                }
+                None => gesture.riscos_kept.answered(token, entry),
+            };
+            if !answered {
+                continue;
+            }
+            if asked.is_none() && entry.is_err() {
+                refused = gesture
+                    .riscos_app
+                    .as_deref()
+                    .map(path_leaf)
+                    .map(String::from);
+            }
+            let held = state.overlays.clipboard.is_some();
+            let link = (&mut *client, window);
+            restate_open_menu(&state.browser, (held, viewer), gesture, link);
+            break;
+        }
+        if let (None, Err(err)) = (asked, entry) {
+            launcher
+                .borrow_mut()
+                .choice_refused(refused.as_deref(), err);
+        }
+    }
+
+    /// The desktop answered `token` `Busy`: the sighting it names held to be
+    /// asked again, or else the choice an open menu asked, its menu still
+    /// awaiting it. A choice no open menu awaits cannot be made again, and is
+    /// stated.
+    fn riscos_busy(
+        windows: &mut [OpenWindow],
+        launcher: &RefCell<Launcher>,
+        (token, sighting): (u64, Option<Sighting>),
+    ) {
+        let busied = match sighting {
+            Some(sighting) => Some(Busied::Sighting(sighting)),
+            None => windows.iter_mut().find_map(|win| {
+                let window_id = win.pane.id();
+                let gesture = win.browser()?.menu.as_ref()?;
+                let (key, change) = gesture.riscos_kept.awaiting(token)?;
+                let menu = MenuAsk {
+                    window_id,
+                    open_id: gesture.open_id,
+                };
+                Some(Busied::Choice {
+                    menu,
+                    token,
+                    key,
+                    change,
+                })
+            }),
+        };
+        let mut held = launcher.borrow_mut();
+        match busied {
+            Some(busied) => held.hold_busied(busied, tairix_rt::clock_get()),
+            None => held.choice_refused(None, Errno::Busy),
+        }
+    }
+
+    /// The context menu `menu` names, where it is still up.
+    fn open_menu(windows: &mut [OpenWindow], menu: MenuAsk) -> Option<&mut OpenMenuState> {
+        windows
+            .iter_mut()
+            .find(|win| win.pane.id() == menu.window_id)?
+            .browser()?
+            .menu
+            .as_mut()
+            .filter(|gesture| gesture.open_id == menu.open_id)
+    }
+
+    /// Make again every RISC OS request the desktop answered `Busy` whose
+    /// wait is over: what a menu asked to show, only while it is still up; a
+    /// choice made in one whether or not it is, but where a later change it
+    /// asked carries the choice.
+    fn ask_again(
+        windows: &mut [OpenWindow],
+        client: &mut WindowClient<app::RtWindowTransport>,
+        launcher: &RefCell<Launcher>,
+        reads: &Reads,
+    ) {
+        let Some(soonest) = launcher.borrow().again.due_at() else {
+            return;
+        };
+        let now = tairix_rt::clock_get();
+        if soonest > now {
+            return;
+        }
+        let due = launcher.borrow_mut().again.take_due(now);
+        for busied in due {
+            match busied {
+                Busied::Claimant { viewing, filetype } => {
+                    launcher
+                        .borrow_mut()
+                        .ask_claimant(client, viewing, filetype);
+                }
+                Busied::Application { path, handoff } => {
+                    launcher
+                        .borrow_mut()
+                        .run_application(client, &path, handoff);
+                }
+                Busied::HandOver(launch) => launcher.borrow_mut().hand_over(client, launch),
+                Busied::Sighting(sighting) => reads.sighting_again(sighting),
+                Busied::Claimants(menu) => {
+                    let Some(gesture) = open_menu(windows, menu) else {
+                        continue;
+                    };
+                    let filetype = gesture.target.as_ref().and_then(|file| {
+                        tairix_browse::document_filetype(&file.name, file.recorded)
+                    });
+                    gesture.riscos_asked =
+                        filetype.and_then(|filetype| client.ask_riscos_applications(filetype).ok());
+                }
+                Busied::Choice {
+                    menu,
+                    token,
+                    key,
+                    change,
+                } => {
+                    let gesture = open_menu(windows, menu);
+                    if gesture
+                        .as_ref()
+                        .is_some_and(|gesture| gesture.riscos_kept.awaiting(token).is_none())
+                    {
+                        continue;
+                    }
+                    match client.remember_riscos_choices(key, change) {
+                        Ok(token) => {
+                            if let Some(gesture) = gesture {
+                                gesture.riscos_kept.asked(token, change);
+                            }
+                        }
+                        Err(err) => {
+                            report_error(&alloc::format!("the choice could not be kept ({err})"));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -4437,7 +4616,7 @@ mod program {
             name: file.name.clone(),
             handoff: None,
         };
-        launcher.borrow_mut().view(client, viewing, None);
+        launcher.borrow_mut().view(client, viewing, file.recorded);
     }
 
     /// The paste a drop's `operation` asks for: none for a link, which makes
@@ -5186,76 +5365,49 @@ mod program {
         /// The launches handed to the desktop's single-instance funnel, by
         /// the token each is answered by.
         hand_overs: Vec<(u64, HandedLaunch)>,
-        /// RISC OS application folders found to hold no `!Run`, for the loop
-        /// to show as the folders they are.
+        /// The RISC OS applications handed to the bundle that runs them, by
+        /// the token each is answered by.
+        riscos_hand_overs: Vec<(u64, RiscOsLaunch)>,
+        /// RISC OS application folders that are only folders, for the loop to
+        /// show as such: one holding no `!Run` RISC OS can find, or any while
+        /// nothing installed runs RISC OS applications.
         folders: Vec<String>,
         /// The RISC OS documents waiting for the registry to say which
-        /// application runs each, by the token its answer names. At most
-        /// [`DOCUMENT_OPENS_MAX`].
-        asking: Vec<(u64, Viewing)>,
-        /// What the desktop's registry keeps for each RISC OS application
-        /// this file manager showed.
-        kept: RiscOsKept,
+        /// application runs each, by the token its answer names, with the
+        /// filetype asked about. At most [`DOCUMENT_OPENS_MAX`].
+        asking: Vec<(u64, Viewing, Filetype)>,
+        /// Whether the desktop answers its RISC OS requests `Busy`, and what
+        /// it refused so, held to be made again.
+        busy: BusyDesktop,
+        again: AskAgain<Busied>,
     }
 
-    /// What the desktop's registry keeps for the RISC OS applications this
-    /// file manager showed, as it last answered: what a menu shows and
-    /// changes.
-    #[derive(Default)]
-    struct RiscOsKept {
-        /// The sightings and choices awaiting their answer, by token, for the
-        /// folder each is about.
-        asked: BTreeMap<u64, String>,
-        /// Each folder's key and choices.
-        kept: BTreeMap<String, (core::num::NonZeroU32, RiscOsChoices)>,
-    }
-
-    /// The most answers held awaited at once, and the most folders whose
-    /// choices are held: containment bounds, past which the oldest awaited is
-    /// forgotten and the held are forgotten all, each held again as it is
-    /// next seen.
-    const RISCOS_ASKED_MAX: usize = 128;
-    const RISCOS_KEPT_MAX: usize = 1024;
-
-    impl RiscOsKept {
-        /// The answer `token` is awaited, for `folder`.
-        fn asked(&mut self, token: u64, folder: String) {
-            if self.asked.len() >= RISCOS_ASKED_MAX {
-                self.asked.pop_first();
-            }
-            self.asked.insert(token, folder);
-        }
-
-        /// What the registry answered `token` with: the folder it is about,
-        /// where it was awaited.
-        fn landed(
-            &mut self,
+    /// A RISC OS request the desktop answered `Busy`, to be made again.
+    enum Busied {
+        /// A document's ask for its claimant, which it waits on to run.
+        Claimant {
+            viewing: Viewing,
+            filetype: Filetype,
+        },
+        /// The ask for the claimants the menu `menu` offers under Open With.
+        Claimants(MenuAsk),
+        /// The change `token` asked for the application the menu `menu` was
+        /// opened on.
+        Choice {
+            menu: MenuAsk,
             token: u64,
-            entry: Result<(core::num::NonZeroU32, RiscOsChoices), Errno>,
-        ) -> Option<String> {
-            let folder = self.asked.remove(&token)?;
-            match entry {
-                Ok(entry) => {
-                    if self.kept.len() >= RISCOS_KEPT_MAX && !self.kept.contains_key(&folder) {
-                        self.kept.clear();
-                    }
-                    self.kept.insert(folder.clone(), entry);
-                }
-                Err(Errno::NotFound | Errno::PermissionDenied) => {
-                    self.kept.remove(&folder);
-                }
-                Err(err) => app::report(
-                    APP_NAME,
-                    format_args!("what is kept for a RISC OS application was not read ({err})"),
-                ),
-            }
-            Some(folder)
-        }
-
-        /// What is kept for the folder at `path`.
-        fn of(&self, path: &str) -> Option<(core::num::NonZeroU32, RiscOsChoices)> {
-            self.kept.get(path).copied()
-        }
+            key: core::num::NonZeroU32,
+            change: RiscOsChoicesChange,
+        },
+        /// A sighting, held meanwhile.
+        Sighting(Sighting),
+        /// A RISC OS application folder to run.
+        Application {
+            path: String,
+            handoff: Option<Handoff>,
+        },
+        /// A launch to hand over.
+        HandOver(HandedLaunch),
     }
 
     /// A document to open in the application at `bundle_path`, and the
@@ -5290,7 +5442,8 @@ mod program {
         /// The Settings application at this manager's pane, started on it.
         Settings { label: String },
         /// A document the reader opened, the viewer started on it, and the
-        /// RISC OS application it runs with, where the registry names one.
+        /// RISC OS application it runs with, where the registry names one or
+        /// the user chose one.
         Document {
             label: String,
             run_path: String,
@@ -5298,16 +5451,19 @@ mod program {
             writable: bool,
             name: String,
             handoff: Option<Handoff>,
-            claimant: Option<core::num::NonZeroU32>,
+            claimant: Option<Claimant>,
         },
-        /// A RISC OS application folder, handed to the bundle claiming RISC
-        /// OS applications, which the desktop starts where none runs.
-        RiscOs {
-            run_path: String,
-            writable: bool,
-            name: String,
-            handoff: Option<Handoff>,
-        },
+    }
+
+    /// A RISC OS application folder handed to the bundle that runs RISC OS
+    /// applications, which the desktop starts where none runs: nothing here
+    /// could start it in the desktop's place.
+    struct RiscOsLaunch {
+        path: String,
+        run_path: String,
+        writable: bool,
+        name: String,
+        handoff: Option<Handoff>,
     }
 
     /// The folder a save dropped on a window goes into, for the reader to
@@ -5417,9 +5573,11 @@ mod program {
                 volumes: Vec::new(),
                 offered: None,
                 hand_overs: Vec::new(),
+                riscos_hand_overs: Vec::new(),
                 folders: Vec::new(),
                 asking: Vec::new(),
-                kept: RiscOsKept::default(),
+                busy: BusyDesktop::default(),
+                again: AskAgain::default(),
             }
         }
 
@@ -5608,10 +5766,13 @@ mod program {
                     name,
                     claimant,
                     ..
-                } => document_hand_over(client, run_path, (file.fd(), *writable), name, *claimant),
-                // Handed over before it was held: the folder's grant is minted
-                // where the folder is still open.
-                HandedLaunch::RiscOs { .. } => Err(Errno::OutOfRange),
+                } => document_hand_over(
+                    client,
+                    run_path,
+                    (file.fd(), *writable),
+                    name,
+                    claimant.map(|claimant| claimant.key),
+                ),
             };
             match asked {
                 Ok(token) if self.hand_overs.try_reserve(1).is_ok() => {
@@ -5622,8 +5783,41 @@ mod program {
         }
 
         /// The desktop answered hand-over `token`: one a live instance took
-        /// is done, and one it did not is started here.
+        /// is done, and one it did not is started here, unless only the
+        /// desktop could have run it as it was asked, which is then stated.
         fn handed_over(&mut self, token: u64, outcome: Result<HandOverOutcome, Errno>) {
+            let reached = matches!(
+                outcome,
+                Ok(HandOverOutcome::Reached | HandOverOutcome::Started)
+            );
+            let busy = outcome == Err(Errno::Busy);
+            if let Some(at) = self
+                .riscos_hand_overs
+                .iter()
+                .position(|(asked, _)| *asked == token)
+            {
+                let (_, launch) = self.riscos_hand_overs.swap_remove(at);
+                if busy {
+                    let busied = Busied::Application {
+                        path: launch.path,
+                        handoff: launch.handoff,
+                    };
+                    self.hold_busied(busied, tairix_rt::clock_get());
+                    return;
+                }
+                self.busy.answered();
+                if reached {
+                    record_handed(
+                        tairix_browse::note_application_handed,
+                        &launch.run_path,
+                        launch.writable,
+                    );
+                    self.handoffs.handed(launch.handoff);
+                } else {
+                    self.not_run(&launch.name, outcome);
+                }
+                return;
+            }
             let Some(at) = self
                 .hand_overs
                 .iter()
@@ -5632,32 +5826,12 @@ mod program {
                 return;
             };
             let (_, launch) = self.hand_overs.swap_remove(at);
-            let reached = matches!(
-                outcome,
-                Ok(HandOverOutcome::Reached | HandOverOutcome::Started)
-            );
-            if let HandedLaunch::RiscOs {
-                run_path,
-                writable,
-                name,
-                handoff,
-            } = launch
-            {
-                match outcome {
-                    _ if reached => {
-                        note_document_handed(&run_path, writable);
-                        self.handoffs.handed(handoff);
-                    }
-                    Err(err) => {
-                        let reason = alloc::format!("the desktop could not run it ({err})");
-                        self.not_opened(&name, &reason);
-                    }
-                    Ok(_) => self.not_opened(&name, "the desktop did not run it"),
-                }
+            if busy {
+                self.hold_busied(Busied::HandOver(launch), tairix_rt::clock_get());
                 return;
             }
             if !reached {
-                self.start_unreached(launch);
+                self.unreached(launch, outcome);
                 return;
             }
             match launch {
@@ -5668,42 +5842,112 @@ mod program {
                     handoff,
                     ..
                 } => {
-                    note_document_handed(&run_path, writable);
+                    record_handed(tairix_browse::note_handed, &run_path, writable);
                     self.handoffs.handed(handoff);
                 }
-                HandedLaunch::Settings { .. } | HandedLaunch::RiscOs { .. } => {}
+                HandedLaunch::Settings { .. } => {}
+            }
+        }
+
+        /// Start `launch`, which no live instance took as `outcome` says, here:
+        /// but for a document the user chose a RISC OS application for, which
+        /// started here would run without it, and is stated instead.
+        fn unreached(&mut self, launch: HandedLaunch, outcome: Result<HandOverOutcome, Errno>) {
+            match launch {
+                HandedLaunch::Document { name, claimant, .. } if !starts_unreached(claimant) => {
+                    self.not_run(&name, outcome);
+                }
+                launch => self.start_unreached(launch),
+            }
+        }
+
+        /// Hold `busied`, which the desktop answered `Busy` at `now_ns`, to
+        /// be made again once due, or give it up once the desktop has been
+        /// busy too long.
+        fn hold_busied(&mut self, busied: Busied, now_ns: u64) {
+            let held = match self.busy.again(now_ns) {
+                Some(due) => self.again.hold(due, busied),
+                None => Err(busied),
+            };
+            if let Err(busied) = held {
+                self.give_up(busied);
+            }
+        }
+
+        /// Give up `busied`, which the desktop stayed too busy to take.
+        fn give_up(&mut self, busied: Busied) {
+            const UNREADY: &str = "the desktop was not ready to run it";
+            match busied {
+                Busied::Claimant { viewing, .. } => self.not_opened(&viewing.name, UNREADY),
+                Busied::Application { path, .. } => self.not_opened(path_leaf(&path), UNREADY),
+                Busied::HandOver(launch) => self.unreached(launch, Err(Errno::Busy)),
+                Busied::Sighting(sighting) => self.reads.sighting_failed(&sighting),
+                Busied::Choice { .. } => self.choice_refused(None, Errno::Busy),
+                Busied::Claimants(_) => {}
+            }
+        }
+
+        /// State that the desktop did not run `name`, as `outcome` says.
+        fn not_run(&mut self, name: &str, outcome: Result<HandOverOutcome, Errno>) {
+            match outcome {
+                Err(err) => {
+                    let reason = alloc::format!("the desktop could not run it ({err})");
+                    self.not_opened(name, &reason);
+                }
+                Ok(_) => self.not_opened(name, "the desktop did not run it"),
             }
         }
 
         /// Open `viewing`'s document, its volume recording `recorded` as its
-        /// filetype: a RISC OS document going to the bundle claiming RISC OS
+        /// filetype: a RISC OS document going to the bundle that runs RISC OS
         /// applications asks the desktop's registry first which application
-        /// runs it.
+        /// runs it, and is refused while as many wait on it as may.
         fn view(
             &mut self,
             client: &mut WindowClient<app::RtWindowTransport>,
             viewing: Viewing,
             recorded: Option<Filetype>,
         ) {
-            let handler = self.installed.borrow().as_deref().is_some_and(|bundles| {
-                bundles.iter().any(|bundle| {
-                    bundle.bundle_path() == viewing.bundle_path
-                        && bundle.handles(MediaType::RiscOsApplication.as_str())
-                })
-            });
-            let asked = tairix_browse::document_filetype(&viewing.name, recorded)
-                .filter(|_| handler && self.asking.len() < DOCUMENT_OPENS_MAX)
-                .map(|filetype| client.ask_riscos_applications(filetype.get()));
+            let runs_riscos = self
+                .installed
+                .borrow()
+                .as_deref()
+                .and_then(riscos_handler)
+                .is_some_and(|handler| handler.bundle_path() == viewing.bundle_path);
+            let filetype = tairix_browse::document_filetype(&viewing.name, recorded);
+            let room = self.asking.len() < DOCUMENT_OPENS_MAX;
+            match claimant_ask(runs_riscos, filetype, room) {
+                ClaimantAsk::Nothing => self.launch_viewer(client, viewing, None),
+                ClaimantAsk::Ask(filetype) => self.ask_claimant(client, viewing, filetype),
+                ClaimantAsk::Refused => self.not_opened(
+                    &viewing.name,
+                    "too many documents are already waiting to open",
+                ),
+            }
+        }
+
+        /// Ask the desktop's registry which application claims `filetype`,
+        /// `viewing`'s document waiting for the answer to run.
+        fn ask_claimant(
+            &mut self,
+            client: &mut WindowClient<app::RtWindowTransport>,
+            viewing: Viewing,
+            filetype: Filetype,
+        ) {
+            let asked = client
+                .ask_riscos_applications(filetype)
+                .ok()
+                .filter(|_| self.asking.try_reserve(1).is_ok());
             match asked {
-                Some(Ok(token)) => self.asking.push((token, viewing)),
+                Some(token) => self.asking.push((token, viewing, filetype)),
                 // Asked of nobody, it runs as RISC OS would with no claimant.
-                _ => self.launch_viewer(client, viewing, None),
+                None => self.launch_viewer(client, viewing, None),
             }
         }
 
         /// Whether the ask `token` is a document's, waiting to run.
         fn asks(&self, token: u64) -> bool {
-            self.asking.iter().any(|(asked, _)| *asked == token)
+            self.asking.iter().any(|(asked, ..)| *asked == token)
         }
 
         /// The desktop's registry answered the ask `token`: the document it
@@ -5715,46 +5959,60 @@ mod program {
             token: u64,
             applications: Result<Vec<RegisteredApplication>, Errno>,
         ) {
-            let Some(at) = self.asking.iter().position(|(asked, _)| *asked == token) else {
+            let Some(at) = self.asking.iter().position(|(asked, ..)| *asked == token) else {
                 return;
             };
-            let (_, viewing) = self.asking.swap_remove(at);
-            let claimant = applications
-                .ok()
-                .and_then(|found| found.first().map(|application| application.key));
+            let (_, viewing, filetype) = self.asking.swap_remove(at);
+            if matches!(applications, Err(Errno::Busy)) {
+                let busied = Busied::Claimant { viewing, filetype };
+                self.hold_busied(busied, tairix_rt::clock_get());
+                return;
+            }
+            self.busy.answered();
+            let claimant = applications.ok().and_then(|found| {
+                found.first().map(|application| Claimant {
+                    key: application.key,
+                    chosen: false,
+                })
+            });
             self.launch_viewer(client, viewing, claimant);
         }
 
-        /// Hand the RISC OS application folder `opened`, called `name`, to the
-        /// bundle at `bundle_path`, its double-click's `handoff` going ahead
-        /// once the desktop takes it. The grant is minted to the desktop from
-        /// this manager's own descriptor, which closes once minted.
+        /// Hand the RISC OS application folder `job` opened as `opened` to the
+        /// bundle that runs it, its double-click's hand-off going ahead once
+        /// the desktop takes it. The grant is minted to the desktop from this
+        /// manager's own descriptor, which closes once minted.
         fn hand_application(
             &mut self,
             client: &mut WindowClient<app::RtWindowTransport>,
-            bundle_path: &str,
+            job: ApplicationOpen,
             opened: &document::Opened,
-            name: &str,
-            handoff: Option<Handoff>,
         ) {
-            let run_path = tairix_appstore::entry_path(bundle_path);
-            match application_hand_over(client, &run_path, opened, name) {
+            let ApplicationOpen {
+                path,
+                name,
+                bundle_path,
+                handoff,
+            } = job;
+            let run_path = tairix_appstore::entry_path(&bundle_path);
+            match application_hand_over(client, &run_path, opened, &name) {
                 Ok(token) => {
-                    let launch = HandedLaunch::RiscOs {
+                    let launch = RiscOsLaunch {
+                        path,
                         run_path,
                         writable: opened.writable,
-                        name: String::from(name),
+                        name,
                         handoff,
                     };
                     // With no room to follow its answer the desktop still runs
                     // it; only the selection stays.
-                    if self.hand_overs.try_reserve(1).is_ok() {
-                        self.hand_overs.push((token, launch));
+                    if self.riscos_hand_overs.try_reserve(1).is_ok() {
+                        self.riscos_hand_overs.push((token, launch));
                     }
                 }
                 Err(err) => {
                     let reason = alloc::format!("it could not be handed over: {err}");
-                    self.not_opened(name, &reason);
+                    self.not_opened(&name, &reason);
                 }
             }
         }
@@ -5762,6 +6020,18 @@ mod program {
         /// Take the folders found to be no application, for the loop to show.
         fn take_folders(&mut self) -> Vec<String> {
             core::mem::take(&mut self.folders)
+        }
+
+        /// State that what the user chose for the RISC OS application `name`,
+        /// where the menu it was chosen in still knew it, was not kept, for
+        /// `err`.
+        fn choice_refused(&mut self, name: Option<&str>, err: Errno) {
+            let headline = match name {
+                Some(name) => refusal_headline(name, "changed"),
+                None => String::from("A RISC OS application could not be changed"),
+            };
+            let reason = alloc::format!("the desktop did not keep the choice: {err}");
+            self.notices.refuse(NoticeSource::Write, &headline, &reason);
         }
 
         /// Start what `launch` names here, no live instance having taken it.
@@ -5795,9 +6065,6 @@ mod program {
                     handoff,
                     ..
                 } => self.start_viewer((label, &run_path), &file, (writable, &name), handoff),
-                HandedLaunch::RiscOs { name, .. } => {
-                    self.not_opened(&name, "the desktop did not run it");
-                }
             }
         }
 
@@ -5905,9 +6172,9 @@ mod program {
         }
 
         /// Run the RISC OS application folder at `path` with the bundle that
-        /// claims RISC OS applications, a double-click's `handoff` going with
+        /// runs RISC OS applications, a double-click's `handoff` going with
         /// it: the folder is opened on the reader, where one holding no
-        /// `!Run` is found to be a folder and shown as one.
+        /// `!Run` RISC OS can find is found to be a folder and shown as one.
         fn open_application(
             &mut self,
             client: &mut WindowClient<app::RtWindowTransport>,
@@ -5935,35 +6202,31 @@ mod program {
             }
         }
 
-        /// Open the folder at `path` on the reader for the bundle claiming RISC
-        /// OS applications.
+        /// Open the folder at `path` on the reader for the bundle that runs
+        /// RISC OS applications, or, with none installed, show it as the
+        /// folder it is.
         fn run_application(
             &mut self,
             client: &mut WindowClient<app::RtWindowTransport>,
             path: &str,
             handoff: Option<Handoff>,
         ) {
-            let name = path_leaf(path);
-            let installed = self.installed.borrow();
-            let handler = installed.as_deref().and_then(|bundles| {
-                bundles
-                    .iter()
-                    .find(|bundle| bundle.handles(MediaType::RiscOsApplication.as_str()))
-                    .map(|bundle| String::from(bundle.bundle_path()))
-            });
-            drop(installed);
+            let handler = self
+                .installed
+                .borrow()
+                .as_deref()
+                .and_then(riscos_handler)
+                .map(|bundle| String::from(bundle.bundle_path()));
             let Some(bundle_path) = handler else {
-                self.not_opened(name, "no installed application runs RISC OS applications");
+                self.folders.push(String::from(path));
                 return;
             };
-            let job = DocumentOpen {
-                file_path: String::from(path),
-                name: String::from(name),
-                open_for: OpenFor::RiscOsApplication {
-                    bundle_path,
-                    handoff,
-                },
-            };
+            let job = OpenJob::Application(ApplicationOpen {
+                path: String::from(path),
+                name: String::from(path_leaf(path)),
+                bundle_path,
+                handoff,
+            });
             if let Some(answer) = self.reads.open(job) {
                 self.opened(client, answer);
             }
@@ -6042,9 +6305,9 @@ mod program {
             &mut self,
             client: &mut WindowClient<app::RtWindowTransport>,
             viewing: Viewing,
-            claimant: Option<core::num::NonZeroU32>,
+            claimant: Option<Claimant>,
         ) {
-            let job = DocumentOpen {
+            let job = OpenJob::Document(DocumentOpen {
                 name: viewing.name,
                 file_path: viewing.path,
                 open_for: OpenFor::Application {
@@ -6053,7 +6316,7 @@ mod program {
                     handoff: viewing.handoff,
                     claimant,
                 },
-            };
+            });
             if let Some(answer) = self.reads.open(job) {
                 self.opened(client, answer);
             }
@@ -6067,43 +6330,55 @@ mod program {
             source: u64,
             (file_path, name): (&str, &str),
         ) {
-            let job = DocumentOpen {
+            let job = OpenJob::Document(DocumentOpen {
                 file_path: String::from(file_path),
                 name: String::from(name),
                 open_for: OpenFor::Placed { source },
-            };
+            });
             if let Some(answer) = self.reads.open(job) {
                 self.opened(client, answer);
             }
         }
 
-        /// Hand a document the reader opened to the application it was opened
-        /// for, its double-click's hand-off going ahead once it has been.
-        fn opened(
+        /// Hand what the reader opened to what it was opened for, its
+        /// double-click's hand-off going ahead once it has been.
+        fn opened(&mut self, client: &mut WindowClient<app::RtWindowTransport>, answer: Opened) {
+            match answer {
+                Opened::Document(job, result) => self.document_opened(client, job, result),
+                Opened::Application(job, result) => self.application_opened(client, job, result),
+            }
+        }
+
+        /// Hand the RISC OS application folder the reader opened to the bundle
+        /// that runs RISC OS applications, or show the folder it turned out to
+        /// be.
+        fn application_opened(
             &mut self,
             client: &mut WindowClient<app::RtWindowTransport>,
-            answer: DocumentOpened,
+            job: ApplicationOpen,
+            result: Result<document::Application, Errno>,
         ) {
-            let DocumentOpened { job, result } = answer;
-            let display_name = job.name.as_str();
-            if let OpenFor::RiscOsApplication {
-                ref bundle_path,
-                handoff,
-            } = job.open_for
-            {
-                match result {
-                    Ok(opened) => {
-                        self.hand_application(client, bundle_path, &opened, display_name, handoff);
-                    }
-                    // A folder holding no `!Run` is a folder, and shown as one.
-                    Err(Errno::NotFound) => self.folders.push(job.file_path.clone()),
-                    Err(err) => {
-                        let reason = alloc::format!("it could not be opened: {err}");
-                        self.not_opened(display_name, &reason);
-                    }
+            match result {
+                Ok(document::Application::Runs(opened)) => {
+                    self.hand_application(client, job, &opened);
                 }
-                return;
+                Ok(document::Application::Folder) => self.folders.push(job.path),
+                Err(err) => {
+                    let reason = alloc::format!("it could not be opened: {err}");
+                    self.not_opened(&job.name, &reason);
+                }
             }
+        }
+
+        /// Hand a document the reader opened to the application it was opened
+        /// for, its double-click's hand-off going ahead once it has been.
+        fn document_opened(
+            &mut self,
+            client: &mut WindowClient<app::RtWindowTransport>,
+            job: DocumentOpen,
+            result: Result<document::Opened, Errno>,
+        ) {
+            let display_name = job.name.as_str();
             let document::Opened { file, writable } = match result {
                 Ok(opened) => opened,
                 Err(err) => {
@@ -6119,7 +6394,6 @@ mod program {
                     claimant,
                     ..
                 } => (bundle_path.as_str(), handoff, claimant),
-                OpenFor::RiscOsApplication { .. } => return,
                 OpenFor::Placed { source } => {
                     if let Err(err) = place_dropped(client, source, file.fd(), display_name) {
                         let reason = alloc::format!("it could not be handed over: {err}");
@@ -6138,7 +6412,8 @@ mod program {
             // instance the document itself: the grant is minted from *this*
             // descriptor to the session, which relays it on, so the viewer
             // reads it under this manager's authority and never the session's.
-            // Anything but "reached" starts the viewer, which still shows it.
+            // Anything but "reached" starts the viewer, which still shows it,
+            // unless the user chose the RISC OS application it runs with.
             let launch = HandedLaunch::Document {
                 label,
                 run_path,
@@ -6185,16 +6460,18 @@ mod program {
             }
             #[allow(clippy::cast_sign_loss)] // `pid >= 0` in this branch; it is a PID.
             self.in_flight.insert(pid as u64, label);
-            note_document_handed(run_path, writable);
+            record_handed(tairix_browse::note_handed, run_path, writable);
             self.handoffs.handed(handoff);
         }
     }
 
-    /// Record that the document a user opened was handed to the bundle whose
-    /// entry binary is `run_path`, for writing where `writable`.
-    fn note_document_handed(run_path: &str, writable: bool) {
+    /// Record by `note` that what a user opened was handed to the bundle
+    /// whose entry binary is `run_path`, for writing where `writable`: a
+    /// document ([`tairix_browse::note_handed`]), or a RISC OS application
+    /// folder with all it holds ([`tairix_browse::note_application_handed`]).
+    fn record_handed(note: fn(&tairix_rt::LogSink, &str, bool), run_path: &str, writable: bool) {
         let bundle = tairix_appstore::bundle_of_entry(run_path).unwrap_or(run_path);
-        tairix_browse::note_handed(&tairix_rt::LogSink, bundle, writable);
+        note(&tairix_rt::LogSink, bundle, writable);
     }
 
     /// Hand the file open read-only on `fd`, called `name`, to the window the
@@ -6244,17 +6521,8 @@ mod program {
         display_name: &str,
         claimant: Option<core::num::NonZeroU32>,
     ) -> Result<u64, Errno> {
-        let session = client.session().ok_or(Errno::NotFound)?;
         let name = DocumentName::new(display_name)?;
-        // Checked before the grant is minted, which nothing could take back.
-        BundleRunPath::new(run_path)?;
-        let grant = Errno::syscall_result(tairix_rt::fd_grant(
-            fd,
-            document::grant_ceiling(writable),
-            session,
-            0,
-        ))?;
-        let grant = core::num::NonZeroU64::new(grant).ok_or(Errno::OutOfRange)?;
+        let grant = hand_over_grant(client, run_path, (fd, writable), 0)?;
         let document = HandOverDocument {
             name,
             grant,
@@ -6287,24 +6555,47 @@ mod program {
         opened: &document::Opened,
         name: &str,
     ) -> Result<u64, Errno> {
-        let session = client.session().ok_or(Errno::NotFound)?;
-        let name = DocumentName::new(name)?;
-        BundleRunPath::new(run_path)?;
-        let grant = Errno::syscall_result(tairix_rt::fd_grant(
-            opened.file.fd(),
-            document::grant_ceiling(opened.writable),
-            session,
+        let name = tairix_abi::window_ipc::ApplicationName::new(name)?;
+        let grant = hand_over_grant(
+            client,
+            run_path,
+            (opened.file.fd(), opened.writable),
             tairix_abi::GRANT_SUBTREE,
-        ))?;
-        let grant = core::num::NonZeroU64::new(grant).ok_or(Errno::OutOfRange)?;
+        )?;
         client.hand_over_launch(
             run_path,
-            HandOverTarget::Application(HandOverDocument {
+            HandOverTarget::Application(tairix_abi::window_ipc::HandOverApplication {
                 name,
                 grant,
                 writable: opened.writable,
             }),
         )
+    }
+
+    /// The one-shot delegation of the descriptor `fd`, read-write when
+    /// `writable`, minted to the session with `fd_grant`'s `flags` for a
+    /// hand-over to the bundle whose entry binary is `run_path`: the path is
+    /// checked first, since nothing could take a minted grant back.
+    ///
+    /// # Errors
+    ///
+    /// No session to mint to, a path the channel cannot carry, or a refused
+    /// mint.
+    fn hand_over_grant(
+        client: &WindowClient<app::RtWindowTransport>,
+        run_path: &str,
+        (fd, writable): (u32, bool),
+        flags: u64,
+    ) -> Result<core::num::NonZeroU64, Errno> {
+        let session = client.session().ok_or(Errno::NotFound)?;
+        BundleRunPath::new(run_path)?;
+        let grant = Errno::syscall_result(tairix_rt::fd_grant(
+            fd,
+            document::grant_ceiling(writable),
+            session,
+            flags,
+        ))?;
+        core::num::NonZeroU64::new(grant).ok_or(Errno::OutOfRange)
     }
 
     /// The last non-empty component of a `/`-separated path
@@ -6622,7 +6913,7 @@ mod program {
         /// The operations workers, likewise.
         operators: Crew,
         /// The documents asked to be opened, each answered in turn.
-        opens: tairix_util::defer::JobQueue<DocumentOpen, DocumentOpened>,
+        opens: tairix_util::defer::JobQueue<OpenJob, Opened>,
         /// The folders saves were dropped on, each told the desktop in turn.
         saves: tairix_util::defer::JobQueue<SaveFolder, SaveFolderGiven>,
         /// The renames committed and not yet answered, and the last ticket.
@@ -6670,43 +6961,9 @@ mod program {
         operations: OperationDesk<Job>,
         /// The ejects: located, their windows let go, carried out and landed.
         ejects: EjectDesk<MountAct, Vec<Projection>, MountDone>,
-        /// The RISC OS applications the listings showed, for the desktop's
-        /// registry.
+        /// The RISC OS applications the listings showed and the menus were
+        /// opened on, for the desktop's registry.
         sightings: Sightings,
-    }
-
-    /// The RISC OS application folders the listings showed, each told the
-    /// desktop once, as RISC OS's Filer sees one: the desktop to mint their
-    /// locations to, the folders already told, and the locations minted and
-    /// not yet posted.
-    #[derive(Default)]
-    struct Sightings {
-        session: Option<ProcId>,
-        told: alloc::collections::BTreeSet<String>,
-        minted: Vec<(u64, String)>,
-    }
-
-    /// The most application folders the file manager remembers telling the
-    /// desktop of: a containment bound, past which it forgets them all and
-    /// tells each again as it is next shown, which the registry takes as a
-    /// sighting it already has.
-    const SIGHTINGS_TOLD_MAX: usize = 1024;
-
-    /// The most locations held for the loop to post at once: one listing's
-    /// worth, past which a folder is told when it is next shown.
-    const SIGHTINGS_MINTED_MAX: usize = 64;
-
-    impl Sightings {
-        /// Whether `path` is to be told now, marking it told.
-        fn first(&mut self, path: &str) -> bool {
-            if self.told.contains(path) || self.minted.len() >= SIGHTINGS_MINTED_MAX {
-                return false;
-            }
-            if self.told.len() >= SIGHTINGS_TOLD_MAX {
-                self.told.clear();
-            }
-            self.told.insert(String::from(path))
-        }
     }
 
     /// State that a window's folder no longer follows its changes, and why. A
@@ -6734,6 +6991,13 @@ mod program {
     /// disk, not a capacity: one past it is refused with its reason.
     const DOCUMENT_OPENS_MAX: usize = 16;
 
+    // Each sighting in flight, document held for opening and folder a save
+    // was dropped on may hold a grant to the desktop at once.
+    const _: () = assert!(
+        crate::riscos::SIGHTINGS_IN_FLIGHT_MAX + DOCUMENT_OPENS_MAX + SAVE_FOLDERS_MAX
+            < tairix_abi::FD_GRANT_PENDING_MAX
+    );
+
     /// A document the user asked to open, called `name`, and what it is
     /// opened for.
     struct DocumentOpen {
@@ -6752,20 +7016,12 @@ mod program {
             bundle_path: String,
             edits: bool,
             handoff: Option<Handoff>,
-            /// The RISC OS application the registry keeps under this key, for
-            /// a RISC OS document to run with.
-            claimant: Option<core::num::NonZeroU32>,
+            /// The RISC OS application a RISC OS document runs with.
+            claimant: Option<Claimant>,
         },
         /// The window another application's drop placed it in, through the
         /// drag window `source` began, given it read-only.
         Placed { source: u64 },
-        /// The bundle claiming RISC OS applications, whose bundle directory
-        /// is `bundle_path`, to run the folder, and the double-click it
-        /// answers.
-        RiscOsApplication {
-            bundle_path: String,
-            handoff: Option<Handoff>,
-        },
     }
 
     impl DocumentOpen {
@@ -6773,15 +7029,52 @@ mod program {
         const fn edits(&self) -> bool {
             matches!(self.open_for, OpenFor::Application { edits: true, .. })
         }
+    }
 
-        /// Open it as what it is opened for: a document, or an application
-        /// folder holding its `!Run`.
-        fn open(&self) -> Result<document::Opened, Errno> {
-            match self.open_for {
-                OpenFor::RiscOsApplication { .. } => document::open_application(&self.file_path),
-                OpenFor::Application { .. } | OpenFor::Placed { .. } => {
-                    document::open_for(self.file_path.as_bytes(), self.edits())
+    /// A RISC OS application folder the user activated, called `name`, for
+    /// the bundle that runs RISC OS applications, whose bundle directory is
+    /// `bundle_path`, and the double-click it answers.
+    struct ApplicationOpen {
+        path: String,
+        name: String,
+        bundle_path: String,
+        handoff: Option<Handoff>,
+    }
+
+    /// What the reader opens for the user.
+    enum OpenJob {
+        Document(DocumentOpen),
+        Application(ApplicationOpen),
+    }
+
+    impl OpenJob {
+        /// The absolute path of what it opens.
+        fn path(&self) -> &str {
+            match self {
+                Self::Document(job) => &job.file_path,
+                Self::Application(job) => &job.path,
+            }
+        }
+
+        /// Open it, answering what that came to.
+        fn carry_out(self) -> Opened {
+            match self {
+                Self::Document(job) => {
+                    let result = document::open_for(job.file_path.as_bytes(), job.edits());
+                    Opened::Document(job, result)
                 }
+                Self::Application(job) => {
+                    let result = document::open_application(&job.path);
+                    Opened::Application(job, result)
+                }
+            }
+        }
+
+        /// What it came to, refused `err` before it was opened.
+        fn refused(self, err: Errno) -> Opened {
+            match self {
+                Self::Document(job) => Opened::Document(job, Err(err)),
+                Self::Application(job) => Opened::Application(job, Err(err)),
             }
         }
     }
@@ -6802,11 +7095,11 @@ mod program {
         },
     }
 
-    /// A [`DocumentOpen`] the reader carried out, and what it came to. The
-    /// document closes when this is dropped.
-    struct DocumentOpened {
-        job: DocumentOpen,
-        result: Result<document::Opened, Errno>,
+    /// An [`OpenJob`] the reader carried out, and what it came to. What it
+    /// opened closes when this is dropped.
+    enum Opened {
+        Document(DocumentOpen, Result<document::Opened, Errno>),
+        Application(ApplicationOpen, Result<document::Application, Errno>),
     }
 
     /// A one-shot call the reader makes for a window, answered by ticket: the
@@ -6992,9 +7285,9 @@ mod program {
 
     /// One unit of work the reader took.
     enum Read {
-        /// Open a document the user is waiting to see, in the room its
-        /// answer holds.
-        Open(DocumentOpen, Room),
+        /// Open a document or an application folder the user is waiting on,
+        /// in the room its answer holds.
+        Open(OpenJob, Room),
         /// Tell the desktop where a save dropped on a window goes.
         Save(SaveFolder, Room),
         /// Carry out a rename the user committed.
@@ -7011,6 +7304,8 @@ mod program {
         Probe(Vec<Vec<String>>),
         /// Describe one node for the Properties window named.
         Properties(u64, PropertyJob),
+        /// Mint a sighting's location to the desktop named.
+        Sight(Sighting, ProcId),
         /// Read the drive the window named describes.
         Drive(u64, DriveJob),
         /// Walk the program stores for their declared file associations.
@@ -7141,11 +7436,8 @@ mod program {
         ) -> bool {
             match job {
                 Read::Open(job, room) => {
-                    let result = job.open();
-                    self.work
-                        .lock()
-                        .opens
-                        .deliver(room, DocumentOpened { job, result })
+                    let opened = job.carry_out();
+                    self.work.lock().opens.deliver(room, opened)
                 }
                 Read::Save(job, room) => {
                     let given = job.carry_out();
@@ -7192,6 +7484,12 @@ mod program {
                     let described = describe_node(&job);
                     self.work.lock().properties.deliver(window, described)
                 }
+                Read::Sight(sighting, session) => {
+                    let location = document::enter_application(&sighting.path)
+                        .and_then(|folder| tairix_rt::fd_grant_location(folder.fd(), session));
+                    self.work.lock().sightings.minted(sighting, location);
+                    true
+                }
                 Read::Drive(window, job) => {
                     let read = read_drive(&job);
                     self.work.lock().drives.deliver(window, read)
@@ -7225,16 +7523,30 @@ mod program {
         }
 
         /// List `job`'s directory and deliver it, answering whether the loop is
-        /// owed a wake.
+        /// owed a wake. The RISC OS applications it shows are wanted told the
+        /// desktop, each minted later on its own volume's lane, so the listing
+        /// waits on none of them.
         fn read_listing(&self, job: ListingJob<FilesClient>) -> bool {
             let (client, target) = (job.client(), job.target().to_vec());
             // A reload of the folder already watched reads through that watch,
             // so its pacing carries on.
             let reuse = self.work.lock().watches.relisting(client, &target);
+            let fresh = reuse.is_none();
             let (listed, armed) = WatchedDirectory::read(&target, reuse, unfollowed);
-            self.sight(&target, &listed);
             let (owed, unwanted) = {
                 let mut work = self.work.lock();
+                if let (Ok(entries), Ok(folder)) =
+                    (&listed, tairix_browse::vfs::absolute_path(&target))
+                {
+                    let applications = entries
+                        .iter()
+                        .filter(|entry| {
+                            entry.kind() == EntryKind::Directory
+                                && entry.is_riscos_application_in(&target)
+                        })
+                        .map(Entry::name);
+                    work.sightings.shown(&folder, applications, fresh);
+                }
                 let owed = work.listings.deliver(job, listed);
                 (owed, work.watches.offer_armed(owed, client, &target, armed))
             };
@@ -7242,53 +7554,81 @@ mod program {
             owed
         }
 
-        /// Mint the desktop a location of each RISC OS application folder
-        /// `listed` shows in `target` that it has not been told of, for the
-        /// loop to post: a file surface showing one is what registers it.
-        fn sight(&self, target: &[String], listed: &Result<Vec<tairix_browse::Entry>, Errno>) {
-            let Ok(entries) = listed else {
-                return;
+        /// Mint sightings to `session`, the desktop this file manager serves.
+        fn sight_for(&self, session: Option<ProcId>) {
+            self.work.lock().sightings.serve(session);
+        }
+
+        /// Ask the desktop what it keeps for the RISC OS application at
+        /// `path`, which the menu `menu` was opened on, answering whether a
+        /// reader is to mint the sighting: none is once the app is tearing
+        /// down or has no reader.
+        fn ask_sighting(&self, path: String, menu: MenuAsk) -> bool {
+            let asked = {
+                let mut work = self.work.lock();
+                !work.stopping && work.sightings.ask(path, menu)
             };
-            let Some(session) = self.work.lock().sightings.session else {
-                return;
+            if asked {
+                self.signal.notify_one();
+            }
+            asked
+        }
+
+        /// Take the sightings minted since the last, for the loop to post.
+        fn take_sightings(&self) -> Vec<Minted> {
+            self.work.lock().sightings.take_minted()
+        }
+
+        /// The sighting was posted, its answer to name `token`.
+        fn sighting_posted(&self, token: u64, sighting: Sighting) {
+            self.work.lock().sightings.posted(token, sighting);
+        }
+
+        /// The sighting's location was minted and could not be posted.
+        fn sighting_unposted(&self, sighting: &Sighting) {
+            self.work.lock().sightings.unposted(sighting);
+        }
+
+        /// The sighting's location could not be minted, which makes room for
+        /// the next.
+        fn sighting_failed(&self, sighting: &Sighting) {
+            let waiting = {
+                let mut work = self.work.lock();
+                work.sightings.failed(sighting);
+                work.sightings.waiting()
             };
-            let mut applications = entries.iter().filter(|entry| {
-                entry.kind() == tairix_browse::EntryKind::Directory && entry.is_riscos_application()
-            });
-            let Some(first) = applications.next() else {
-                return;
-            };
-            let Ok(parent) = tairix_browse::vfs::absolute_path(target) else {
-                return;
-            };
-            let Ok(folder) = tairix_rt::Dir::open(parent.as_bytes()) else {
-                return;
-            };
-            for entry in core::iter::once(first).chain(applications) {
-                let mut path = parent.clone();
-                tairix_path::push_name(&mut path, entry.name());
-                if !self.work.lock().sightings.first(&path) {
-                    continue;
-                }
-                let minted = folder
-                    .open_dir(entry.name().as_bytes())
-                    .map_err(Errno::from_syscall)
-                    .and_then(|app| tairix_rt::fd_grant_location(app.as_file().fd(), session));
-                if let Ok(location) = minted {
-                    self.work.lock().sightings.minted.push((location, path));
-                }
+            if waiting {
+                self.signal.notify_one();
             }
         }
 
-        /// Mint sightings to `session`, the desktop this file manager serves.
-        fn sight_for(&self, session: Option<ProcId>) {
-            self.work.lock().sightings.session = session;
+        /// The sighting the desktop answered `Busy`, wanted again.
+        fn sighting_again(&self, sighting: Sighting) {
+            let waiting = {
+                let mut work = self.work.lock();
+                work.sightings.again(sighting) && work.sightings.waiting()
+            };
+            if waiting {
+                self.signal.notify_one();
+            }
         }
 
-        /// Take the sightings minted since the last, each with the folder it
-        /// tells, for the loop to post.
-        fn take_sightings(&self) -> Vec<(u64, String)> {
-            core::mem::take(&mut self.work.lock().sightings.minted)
+        /// The desktop answered `token` with `entry`: the sighting it names,
+        /// where it names one, whose answer makes room for the next.
+        fn sighting_answered(
+            &self,
+            token: u64,
+            entry: Result<(core::num::NonZeroU32, RiscOsChoices), Errno>,
+        ) -> Option<Sighting> {
+            let (sighting, waiting) = {
+                let mut work = self.work.lock();
+                let sighting = work.sightings.answered(token, entry);
+                (sighting, work.sightings.waiting())
+            };
+            if waiting {
+                self.signal.notify_one();
+            }
+            sighting
         }
 
         /// Re-read the places and the lanes they route to for the read numbered
@@ -7331,6 +7671,7 @@ mod program {
                 decodes,
                 follows,
                 probes,
+                sightings,
                 ..
             } = work;
             let open = |lane: Lane| serving.is_free(lane) && only.is_none_or(|only| only == lane);
@@ -7342,10 +7683,8 @@ mod program {
                     .next_settle_where(|act| open(routes.lane_of_act(act)))
                     .map(|act| (routes.lane_of_act(&act), Read::Settle(act))),
                 ReadKind::Open => opens
-                    .next_job_where(|job| open(routes.lane_of_path(&job.file_path)))
-                    .map(|(job, room)| {
-                        (routes.lane_of_path(&job.file_path), Read::Open(job, room))
-                    }),
+                    .next_job_where(|job| open(routes.lane_of_path(job.path())))
+                    .map(|(job, room)| (routes.lane_of_path(job.path()), Read::Open(job, room))),
                 ReadKind::Save => saves
                     .next_job_where(|job| open(routes.lane_of_path(&job.path)))
                     .map(|(job, room)| (routes.lane_of_path(&job.path), Read::Save(job, room))),
@@ -7366,6 +7705,14 @@ mod program {
                         (
                             routes.lane_of_path(&job.path),
                             Read::Properties(window, job),
+                        )
+                    }),
+                ReadKind::Sight => sightings
+                    .next_where(|path| open(routes.lane_of_path(path)))
+                    .map(|(sighting, session)| {
+                        (
+                            routes.lane_of_path(&sighting.path),
+                            Read::Sight(sighting, session),
                         )
                     }),
                 ReadKind::Unfollow => follows
@@ -7896,31 +8243,27 @@ mod program {
             self.work.lock().bundles.collect()
         }
 
-        /// Ask for `job`'s document to be opened, answering with what that came
-        /// to when it was not left for the worker: opened here for want of one,
-        /// or refused because too many are waiting.
-        fn open(&self, job: DocumentOpen) -> Option<DocumentOpened> {
+        /// Ask for `job` to be opened, answering with what that came to when
+        /// it was not left for the worker: opened here for want of one, or
+        /// refused because too many are waiting.
+        fn open(&self, job: OpenJob) -> Option<Opened> {
             let refused = {
                 let mut work = self.work.lock();
                 if work.stopping {
                     drop(work);
-                    let result = job.open();
-                    return Some(DocumentOpened { job, result });
+                    return Some(job.carry_out());
                 }
                 work.opens.submit(job, Admit::Bound).err()
             };
             if let Some(job) = refused {
-                return Some(DocumentOpened {
-                    job,
-                    result: Err(Errno::LimitExceeded),
-                });
+                return Some(job.refused(Errno::LimitExceeded));
             }
             self.signal.notify_one();
             None
         }
 
-        /// Take the oldest document the reader opened, if one has.
-        fn take_opened(&self) -> Option<DocumentOpened> {
+        /// Take the oldest the reader opened, if it has opened one.
+        fn take_opened(&self) -> Option<Opened> {
             self.work.lock().opens.collect()
         }
 
@@ -10050,14 +10393,21 @@ mod program {
             }
             // Taken, so a second answer for one gesture — or an answer acting
             // on a gesture whose own context has gone — reaches nothing.
-            let Some(gesture) = acts.menu.open.take() else {
+            let Some(mut gesture) = acts.menu.open.take() else {
                 return (Repaint::Nothing, false);
             };
             if let Some(place) = &gesture.place {
                 return apply_place_choice(browser, places, overlays, acts, place, outcome);
             }
             return apply_menu_outcome(
-                browser, overlays, acts, &gesture, canvas, viewport, outcome, damage,
+                browser,
+                overlays,
+                acts,
+                &mut gesture,
+                canvas,
+                viewport,
+                outcome,
+                damage,
             );
         }
         if let WindowEvent::MenuChosen { open_id, item, .. } = *event {
@@ -11124,6 +11474,15 @@ mod program {
                 false
             }
             Ok(Activation::LaunchRiscOsApplication { path }) => {
+                let unrunnable = acts
+                    .installed
+                    .borrow()
+                    .as_deref()
+                    .is_some_and(|bundles| riscos_handler(bundles).is_none());
+                // With nothing installed to run it, it is the folder it is.
+                if unrunnable {
+                    return activate(browser, overlays, acts, frame, (BundleIntent::Browse, None));
+                }
                 acts.launcher
                     .borrow_mut()
                     .open_application(acts.menu.client, &path, handoff);
@@ -11145,40 +11504,8 @@ mod program {
                 });
                 false
             }
-            // A shortcut to a volume opens it where the storage catalog shows
-            // it, as a double-click on its entry there does.
             Ok(Activation::OpenVolume { name, target }) => {
-                let launcher = acts.launcher.borrow();
-                let located = tairix_browse::volume::locate(&target, &launcher.volumes);
-                let at = located.present().and_then(|volume| {
-                    tairix_browse::vfs::components_from_absolute_path(&volume.target).ok()
-                });
-                match (at, located.refusal(&name)) {
-                    (Some(at), _) => match browser.navigate_to(at) {
-                        Ok(_) => {
-                            tairix_browse::render::reveal_selection(
-                                browser,
-                                frame.scale,
-                                frame.theme,
-                                frame.viewport,
-                                frame.toolbar,
-                            );
-                            true
-                        }
-                        Err(err) => {
-                            let opened = (NoticeSource::Open, "opened");
-                            refuse_activation(browser, &mut overlays.notices, opened, err);
-                            false
-                        }
-                    },
-                    (None, Some((headline, reason))) => {
-                        overlays
-                            .notices
-                            .refuse(NoticeSource::Open, &headline, reason);
-                        false
-                    }
-                    (None, None) => false,
-                }
+                open_volume(browser, overlays, acts, frame, (&name, &target))
             }
             // Mounting is what opening an endpoint means, and this system
             // has no client for its shares: the refusal is the answer.
@@ -11204,6 +11531,49 @@ mod program {
                 );
                 false
             }
+        }
+    }
+
+    /// Open the volume whose root `target` the shortcut `name` stores where
+    /// the storage catalog shows it, as a double-click on its entry there
+    /// does, answering whether the listing changed; or say it is not there.
+    fn open_volume<S: DirectorySource>(
+        browser: &mut Browser<S>,
+        overlays: &mut Overlays,
+        acts: &Acts<'_>,
+        frame: Frame<'_>,
+        (name, target): (&str, &str),
+    ) -> bool {
+        let launcher = acts.launcher.borrow();
+        let located = tairix_browse::volume::locate(target, &launcher.volumes);
+        let at = located.present().and_then(|volume| {
+            tairix_browse::vfs::components_from_absolute_path(&volume.target).ok()
+        });
+        match (at, located.refusal(name)) {
+            (Some(at), _) => match browser.navigate_to(at) {
+                Ok(_) => {
+                    tairix_browse::render::reveal_selection(
+                        browser,
+                        frame.scale,
+                        frame.theme,
+                        frame.viewport,
+                        frame.toolbar,
+                    );
+                    true
+                }
+                Err(err) => {
+                    let opened = (NoticeSource::Open, "opened");
+                    refuse_activation(browser, &mut overlays.notices, opened, err);
+                    false
+                }
+            },
+            (None, Some((headline, reason))) => {
+                overlays
+                    .notices
+                    .refuse(NoticeSource::Open, &headline, reason);
+                false
+            }
+            (None, None) => false,
         }
     }
 
@@ -12527,11 +12897,7 @@ mod program {
             .map(|app| OpenWithCandidate::of(app))
             .collect();
         let documents = blank_documents(held.as_deref().unwrap_or_default());
-        let handler = held.as_deref().is_some_and(|bundles| {
-            bundles
-                .iter()
-                .any(|bundle| bundle.handles(MediaType::RiscOsApplication.as_str()))
-        });
+        let handler = held.as_deref().and_then(riscos_handler).is_some();
         drop(held);
         // The registry's applications follow once it answers, restating the
         // menu: a right-click waits on nothing.
@@ -12539,18 +12905,9 @@ mod program {
             .as_ref()
             .filter(|_| handler)
             .and_then(|file| tairix_browse::document_filetype(&file.name, file.recorded))
-            .and_then(|filetype| menu.client.ask_riscos_applications(filetype.get()).ok());
+            .and_then(|filetype| menu.client.ask_riscos_applications(filetype).ok());
         let riscos_app = riscos_application_of(browser);
-        let choices = riscos_app
-            .as_deref()
-            .and_then(|path| launcher.borrow().kept.of(path))
-            .map(|(_, choices)| choices);
-        let offered = (
-            candidates.as_slice(),
-            &[][..],
-            choices,
-            documents.as_slice(),
-        );
+        let offered = (candidates.as_slice(), &[][..], None, documents.as_slice());
         let rows = match context_rows(browser, (overlays.clipboard.is_some(), viewer), offered) {
             Ok(rows) => rows,
             Err(err) => {
@@ -12567,6 +12924,20 @@ mod program {
         };
         match menu.client.open_menu(menu.window, anchor, &rows) {
             Ok(open_id) => {
+                // What the registry keeps for the application is asked as the
+                // menu opens, and its rows are shown once it answers.
+                let asked = MenuAsk {
+                    window_id: menu.window,
+                    open_id,
+                };
+                let asking = riscos_app
+                    .as_ref()
+                    .is_some_and(|path| reads.ask_sighting(path.clone(), asked));
+                let riscos_kept = if asking {
+                    MenuKept::Asking
+                } else {
+                    MenuKept::Unasked
+                };
                 *menu.open = Some(OpenMenuState {
                     open_id,
                     target,
@@ -12574,6 +12945,7 @@ mod program {
                     riscos: Vec::new(),
                     riscos_asked,
                     riscos_app,
+                    riscos_kept,
                     documents,
                     endings: browser.presentation().endings,
                     place: None,
@@ -12685,23 +13057,33 @@ mod program {
         }
         let chosen = MenuOutcome::Chosen(item);
         let acted = apply_menu_outcome(
-            browser, overlays, acts, &gesture, canvas, viewport, chosen, damage,
+            browser,
+            overlays,
+            acts,
+            &mut gesture,
+            canvas,
+            viewport,
+            chosen,
+            damage,
         );
-        restate_context_menu(browser, overlays.clipboard.is_some(), acts, &mut gesture);
+        let viewer = acts.launcher.borrow().viewer;
+        let held = overlays.clipboard.is_some();
+        let link = (&mut *acts.menu.client, acts.menu.window);
+        restate_open_menu(browser, (held, viewer), &mut gesture, link);
         *acts.menu.open = Some(gesture);
         acted
     }
 
-    /// Show `gesture`'s menu as `browser` now stands, where that differs from
-    /// what it shows. Its candidates were ranked for the file it opened on,
-    /// so they are offered for that file alone.
-    fn restate_context_menu<S: DirectorySource>(
+    /// Show `gesture`'s menu, in the window `window`, as `browser` now
+    /// stands, where that differs from what it shows. Its candidates were
+    /// ranked, and the registry's applications named, for the file it opened
+    /// on, so they are offered for that file alone.
+    fn restate_open_menu<S: DirectorySource>(
         browser: &Browser<S>,
-        held: bool,
-        acts: &mut Acts<'_>,
+        (held, viewer): (bool, Option<u32>),
         gesture: &mut OpenMenuState,
+        (client, window): (&mut WindowClient<app::RtWindowTransport>, u64),
     ) {
-        let viewer = acts.launcher.borrow().viewer;
         let target = open_with_target(browser);
         let same_file = target.as_ref().map(|file| file.path.as_str())
             == gesture.target.as_ref().map(|file| file.path.as_str());
@@ -12710,7 +13092,7 @@ mod program {
         } else {
             (&[][..], &[][..])
         };
-        let choices = riscos_menu_choices(browser, gesture, &acts.launcher.borrow());
+        let choices = riscos_menu_choices(browser, gesture);
         let offered = (candidates, riscos, choices, gesture.documents.as_slice());
         let rows = match context_rows(browser, (held, viewer), offered) {
             Ok(rows) => rows,
@@ -12722,13 +13104,7 @@ mod program {
         if rows == gesture.rows {
             return;
         }
-        let restated = acts.menu.client.restate_menu(
-            acts.menu.window,
-            gesture.open_id,
-            MENU_OPEN_REVISION,
-            &rows,
-        );
-        match restated {
+        match client.restate_menu(window, gesture.open_id, MENU_OPEN_REVISION, &rows) {
             Ok(()) => gesture.rows = rows,
             Err(err) => report_error(&alloc::format!("menu not restated ({err})")),
         }
@@ -12745,7 +13121,7 @@ mod program {
         browser: &mut Browser<S>,
         overlays: &mut Overlays,
         acts: &mut Acts<'_>,
-        gesture: &OpenMenuState,
+        gesture: &mut OpenMenuState,
         canvas: Canvas<'_>,
         viewport: Rect,
         outcome: MenuOutcome,
@@ -12768,20 +13144,15 @@ mod program {
                 Some(ContextChoice::OpenWithRiscOs(index)) => {
                     run_with_riscos(gesture, index, acts.launcher, acts.menu.client)
                 }
-                Some(ContextChoice::RiscOsMachineMode) => {
-                    choose_riscos(gesture, acts.launcher, acts.menu.client, |choices| {
-                        RiscOsChoices {
-                            machine: match choices.machine {
-                                Some(_) => None,
-                                None => Some(tairix_abi::window_ipc::RiscOsMachine::Archimedes),
-                            },
-                            ..choices
-                        }
-                    })
-                }
+                Some(ContextChoice::RiscOsMachineMode) => choose_riscos(
+                    gesture,
+                    acts.menu.client,
+                    crate::riscos::machine_mode_toggled,
+                ),
                 Some(ContextChoice::RiscOsProfile(profile)) => {
-                    choose_riscos(gesture, acts.launcher, acts.menu.client, |choices| {
-                        RiscOsChoices { profile, ..choices }
+                    choose_riscos(gesture, acts.menu.client, |_| RiscOsChoicesChange {
+                        profile: Some(profile),
+                        machine: RiscOsMachineChange::Keep,
                     })
                 }
                 Some(ContextChoice::NewFolder) => {
@@ -12944,94 +13315,48 @@ mod program {
     /// its absolute path.
     fn riscos_application_of<S: DirectorySource>(browser: &Browser<S>) -> Option<String> {
         let entry = browser.chosen_entry()?;
-        if entry.kind() != EntryKind::Directory || !entry.is_riscos_application() {
+        let parent = browser.folder()?;
+        if entry.kind() != EntryKind::Directory || !entry.is_riscos_application_in(parent) {
             return None;
         }
         browser.chosen_target_path()?.ok()
     }
 
-    /// The choices `gesture`'s rows show: what is kept for the application it
-    /// was opened on, while that is still the one chosen.
+    /// The choices `gesture`'s rows show: what the registry answered it keeps
+    /// for the application the menu was opened on, while that is still the
+    /// one chosen.
     fn riscos_menu_choices<S: DirectorySource>(
         browser: &Browser<S>,
         gesture: &OpenMenuState,
-        launcher: &Launcher,
     ) -> Option<RiscOsChoices> {
         let app = gesture.riscos_app.as_deref()?;
         (riscos_application_of(browser).as_deref() == Some(app))
-            .then(|| launcher.kept.of(app))
+            .then(|| gesture.riscos_kept.shown())
             .flatten()
-            .map(|(_, choices)| choices)
     }
 
-    /// Keep `change` of what is kept for the RISC OS application `gesture`
-    /// was opened on: asked of the desktop's registry, whose answer is what
-    /// the menu then shows.
+    /// Ask the registry to keep the choice `choose` makes for the RISC OS
+    /// application `gesture` was opened on, with each the menu made before
+    /// it: the registry's answer is what the menu then shows.
     fn choose_riscos(
-        gesture: &OpenMenuState,
-        launcher: &RefCell<Launcher>,
+        gesture: &mut OpenMenuState,
         client: &mut WindowClient<app::RtWindowTransport>,
-        change: impl FnOnce(RiscOsChoices) -> RiscOsChoices,
+        choose: impl FnOnce(RiscOsChoices) -> RiscOsChoicesChange,
     ) -> (bool, bool) {
-        let Some(app) = gesture.riscos_app.as_ref() else {
+        let Some((key, change)) = gesture.riscos_kept.change(choose) else {
             return (false, false);
         };
-        let Some((key, choices)) = launcher.borrow().kept.of(app) else {
-            return (false, false);
-        };
-        match client.remember_riscos_choices(key, change(choices)) {
-            Ok(token) => launcher.borrow_mut().kept.asked(token, app.clone()),
+        match client.remember_riscos_choices(key, change) {
+            Ok(token) => gesture.riscos_kept.asked(token, change),
             Err(err) => report_error(&alloc::format!("the choice could not be kept ({err})")),
         }
         (false, false)
     }
 
-    /// Show every open menu on the RISC OS application `folder` with what is
-    /// now kept for it.
-    fn restate_riscos_menus(
-        windows: &mut [OpenWindow],
-        client: &mut WindowClient<app::RtWindowTransport>,
-        launcher: &RefCell<Launcher>,
-        folder: &str,
-    ) {
-        let viewer = launcher.borrow().viewer;
-        for win in windows.iter_mut() {
-            let window = win.pane.id();
-            let Some(state) = win.browser() else {
-                continue;
-            };
-            let Some(gesture) = state
-                .menu
-                .as_mut()
-                .filter(|gesture| gesture.riscos_app.as_deref() == Some(folder))
-            else {
-                continue;
-            };
-            let held = state.overlays.clipboard.is_some();
-            let choices = riscos_menu_choices(&state.browser, gesture, &launcher.borrow());
-            let offered = (
-                gesture.candidates.as_slice(),
-                gesture.riscos.as_slice(),
-                choices,
-                gesture.documents.as_slice(),
-            );
-            match context_rows(&state.browser, (held, viewer), offered) {
-                Ok(rows) if rows != gesture.rows => {
-                    match client.restate_menu(window, gesture.open_id, MENU_OPEN_REVISION, &rows) {
-                        Ok(()) => gesture.rows = rows,
-                        Err(err) => report_error(&alloc::format!("menu not restated ({err})")),
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => report_error(&alloc::format!("menu model refused ({err})")),
-            }
-        }
-    }
-
     /// Open the menu's file with the RISC OS application at `index` of the
-    /// registry's answer: handed to the bundle claiming RISC OS applications
-    /// with that application to run it. An index or a target the gesture does
-    /// not carry opens nothing (fail closed).
+    /// registry's answer: handed to the bundle that runs RISC OS applications
+    /// with that application, the user's choice, to run it. An index or a
+    /// target the gesture does not carry opens nothing (fail closed).
     fn run_with_riscos(
         gesture: &OpenMenuState,
         index: usize,
@@ -13048,16 +13373,12 @@ mod program {
             .installed
             .borrow()
             .as_deref()
-            .and_then(|bundles| {
-                bundles
-                    .iter()
-                    .find(|bundle| bundle.handles(MediaType::RiscOsApplication.as_str()))
-                    .map(|bundle| {
-                        (
-                            String::from(bundle.bundle_path()),
-                            bundle.writes_documents(),
-                        )
-                    })
+            .and_then(riscos_handler)
+            .map(|bundle| {
+                (
+                    String::from(bundle.bundle_path()),
+                    bundle.writes_documents(),
+                )
             });
         let Some((bundle_path, edits)) = handler else {
             return (false, false);
@@ -13069,9 +13390,13 @@ mod program {
             name: target.name.clone(),
             handoff: None,
         };
+        let claimant = Claimant {
+            key: application.key,
+            chosen: true,
+        };
         launcher
             .borrow_mut()
-            .launch_viewer(client, viewing, Some(application.key));
+            .launch_viewer(client, viewing, Some(claimant));
         (false, false)
     }
 
@@ -13173,6 +13498,7 @@ mod program {
                     riscos: Vec::new(),
                     riscos_asked: None,
                     riscos_app: None,
+                    riscos_kept: MenuKept::Unasked,
                     documents: Vec::new(),
                     endings: HiddenEndings::NONE,
                     place: Some(place.components().to_vec()),
@@ -13380,7 +13706,8 @@ mod program {
             target.recorded,
             held.as_deref().unwrap_or_default(),
         );
-        let chooser = OpenWithChooser::new(&apps, &target.path, &target.name);
+        let chooser = OpenWithChooser::new(&apps, &target.path, &target.name)
+            .map(|chooser| chooser.with_recorded(target.recorded));
         drop(held);
         let Some(chooser) = chooser else {
             report_error(&alloc::format!("no application to open {}", target.name));
@@ -13693,7 +14020,9 @@ mod program {
                 name: String::from(overlay.chooser.display_name()),
                 handoff: None,
             };
-            launcher.borrow_mut().view(client, viewing, None);
+            launcher
+                .borrow_mut()
+                .view(client, viewing, overlay.chooser.recorded());
         }
     }
 
@@ -15938,20 +16267,29 @@ mod program {
             while let Some(opened) = reads.take_opened() {
                 launcher.borrow_mut().opened(&mut client, opened);
             }
-            // The RISC OS applications the listings showed are the desktop's
-            // registry's to know of.
-            for (location, folder) in reads.take_sightings() {
+            // The RISC OS applications the listings showed, and those menus
+            // were opened on, are the desktop's registry's to know of.
+            for Minted { location, sighting } in reads.take_sightings() {
+                let Ok(location) = location else {
+                    reads.sighting_failed(&sighting);
+                    continue;
+                };
                 match client.riscos_application_seen(location) {
-                    Ok(token) => launcher.borrow_mut().kept.asked(token, folder),
-                    Err(err) => app::report(
-                        APP_NAME,
-                        format_args!("an application seen could not be told ({err})"),
-                    ),
+                    Ok(token) => reads.sighting_posted(token, sighting),
+                    Err(err) => {
+                        reads.sighting_unposted(&sighting);
+                        app::report(
+                            APP_NAME,
+                            format_args!("an application seen could not be told ({err})"),
+                        );
+                    }
                 }
             }
-            // A RISC OS application holding no `!Run` is the folder it is.
-            for folder in launcher.borrow_mut().take_folders() {
-                match crate::command::location_components(&folder) {
+            ask_again(&mut windows, &mut client, &launcher, &reads);
+            // A RISC OS application RISC OS cannot run is the folder it is.
+            let folders = launcher.borrow_mut().take_folders();
+            for folder in folders {
+                match tairix_browse::vfs::components_from_absolute_path(&folder) {
                     Ok(location) => open_more(
                         &mut windows,
                         &opening,
@@ -15959,7 +16297,12 @@ mod program {
                         &reads,
                         (Some(location), kept.borrow().live()),
                     ),
-                    Err(reason) => app::report(APP_NAME, reason),
+                    Err(err) => {
+                        let reason = alloc::format!("it cannot be shown as a folder: {err}");
+                        launcher
+                            .borrow_mut()
+                            .not_opened(path_leaf(&folder), &reason);
+                    }
                 }
             }
             // A folder a save was dropped on is the desktop's to save into.
@@ -16311,6 +16654,7 @@ mod program {
                     })
                     .chain(browse.retry_at())
                     .chain(kept.borrow().retry_at())
+                    .chain(launcher.borrow().again.due_at())
                     .chain({
                         let held = launcher.borrow();
                         let enabled = kept.borrow().unmounts() && held.may_unmount();

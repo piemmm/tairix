@@ -499,6 +499,9 @@ impl SyscallNumber {
     /// [`crate::CapabilityId::MMIO_MAP`]; an unknown or non-owned handle, a
     /// grant of the wrong kind, a sub-region that overflows or escapes the
     /// granted window, or a build with no map facility wired fails closed.
+    /// [`crate::Errno::DeviceOffline`] while the kernel holds the caller's
+    /// device in reset, and [`crate::Errno::Busy`] while it resets it
+    /// ([`SyscallNumber::DEVICE_RESET`]).
     pub const MMIO_MAP: Self = Self(26);
     /// Allocate a DMA-coherent buffer for the calling driver, bounded by a
     /// granted device DMA constraint (`plans/PI.md`
@@ -3429,18 +3432,69 @@ impl SyscallNumber {
     /// [`crate::Errno::NotFound`].
     pub const CALL_DESTROY: Self = Self(176);
     /// A second descriptor of the caller's on the open file description its
-    /// descriptor `fd` is one handle on: the same file, directory, pipe end
-    /// or pty end, with the same access, cursor and lock owner, numbered the
-    /// lowest free past the standard streams.
+    /// descriptor `fd` is one handle on — a file, directory, pipe or pty end,
+    /// resource or catalog — with the same access, cursor and lock owner,
+    /// numbered the lowest free past the standard streams.
     ///
     /// Arguments: `fd: u32`. Returns the new descriptor, or `-errno`. Needs
     /// **no capability**: the copy confers nothing the caller's own
     /// descriptor does not, and lives in the caller's table alone. A
     /// descriptor the caller does not hold fails closed with
-    /// [`crate::Errno::NotFound`], a copy past its `open-files` bound with
-    /// [`crate::Errno::LimitExceeded`], and one with no room for it with
+    /// [`crate::Errno::NotFound`], a standard stream the console backs among
+    /// them, as it holds no description; a copy past its `open-files` bound
+    /// with [`crate::Errno::LimitExceeded`], one past the descriptor numbers
+    /// with [`crate::Errno::OutOfRange`], and one with no room for it with
     /// [`crate::Errno::OutOfMemory`].
     pub const FD_DUP: Self = Self(177);
+    /// Make a context of the calling driver's device's DMA from its `Dma`
+    /// grant: a domain of device addresses below `reach` bytes the driver
+    /// makes current in turn (`plans/GPU.md` GP9.4).
+    ///
+    /// Arguments: `dma: u64`, the grant's handle, and `reach: u64`. Returns
+    /// the context's handle, which [`SyscallNumber::DMA_ALLOC`] and
+    /// [`SyscallNumber::SHM_CREATE_DMA`] take in the grant's place to carve
+    /// into the context, or `-errno`. Needs `CAP_MEM_DMA`. The context's
+    /// tables are charged against the caller's address-space limit until it
+    /// ends. [`crate::Errno::NotSupported`] where no unit inside the device
+    /// makes its owner's domains current in turn, and
+    /// [`crate::Errno::OutOfRange`] past the limit or for a reach holding no
+    /// page.
+    pub const DMA_CONTEXT_CREATE: Self = Self(178);
+    /// Make the context `context` names the one the calling driver's device
+    /// reaches memory through: its traffic drained once, the context's
+    /// domain made current, the faults the last one raised recorded. The
+    /// `Dma` grant names the first context, as a carve taking it does.
+    ///
+    /// Arguments: `context: u64`. Returns `0`, or `-errno`. Needs
+    /// `CAP_MEM_DMA`. [`crate::Errno::DeviceFault`] where the unit could not
+    /// switch: the device's memory traffic then stays stopped until
+    /// [`SyscallNumber::DEVICE_RESET`], its registers still reachable.
+    pub const DMA_CONTEXT_SELECT: Self = Self(179);
+    /// End the context `context` names, crediting back what its making
+    /// charged.
+    ///
+    /// Arguments: `context: u64`. Returns `0`, or `-errno`. Needs
+    /// `CAP_MEM_DMA`. [`crate::Errno::Busy`] while it is current, maps a
+    /// carve, or may still be walked after a switch that failed, until a
+    /// reset; [`crate::Errno::PermissionDenied`] for the first context,
+    /// which ends with the driver.
+    pub const DMA_CONTEXT_END: Self = Self(180);
+    /// Cycle the reset the kernel holds for the calling driver's device — the
+    /// first powers it — bringing it back with no context current.
+    ///
+    /// Takes no arguments; returns `0`, or `-errno`. Needs `CAP_MEM_DMA`. The
+    /// kernel holds such a device in reset, its bridges stopped, from its
+    /// driver's load until a reset answers: until then, and while the reset
+    /// runs, the driver maps no device window
+    /// ([`SyscallNumber::MMIO_MAP`] answers [`crate::Errno::DeviceOffline`],
+    /// or [`crate::Errno::Busy`] during the reset), so none of its accesses
+    /// meets a stopped bridge or starts work before the unit is back.
+    /// [`crate::Errno::Busy`] while the caller maps any device window or
+    /// another of its threads resets the device;
+    /// [`crate::Errno::NotSupported`] where the kernel holds no reset for the
+    /// device; and [`crate::Errno::DeviceFault`] where the device did not
+    /// come back — its clock not running — and stays held.
+    pub const DEVICE_RESET: Self = Self(181);
 
     /// Inclusive upper bound on the syscall identifier space in `abi-v1`.
     pub const MAX: u16 = 1023;
@@ -3770,6 +3824,10 @@ mod tests {
         assert_eq!(SyscallNumber::MMIO_UNMAP.as_u16(), 175);
         assert_eq!(SyscallNumber::CALL_DESTROY.as_u16(), 176);
         assert_eq!(SyscallNumber::FD_DUP.as_u16(), 177);
+        assert_eq!(SyscallNumber::DMA_CONTEXT_CREATE.as_u16(), 178);
+        assert_eq!(SyscallNumber::DMA_CONTEXT_SELECT.as_u16(), 179);
+        assert_eq!(SyscallNumber::DMA_CONTEXT_END.as_u16(), 180);
+        assert_eq!(SyscallNumber::DEVICE_RESET.as_u16(), 181);
     }
 
     #[test]

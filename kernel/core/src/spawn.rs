@@ -866,9 +866,10 @@ pub fn admit_errno(err: AdmitError) -> Errno {
         AdmitError::OutOfMemory => Errno::OutOfMemory,
         AdmitError::NodeBusy => Errno::Busy,
         AdmitError::NodeGone => Errno::DeviceOffline,
-        AdmitError::GrantsWithoutNode | AdmitError::ShareNotHeld | AdmitError::WindowOverMemory => {
-            Errno::PermissionDenied
-        }
+        AdmitError::GrantsWithoutNode
+        | AdmitError::ShareNotHeld
+        | AdmitError::WindowOverMemory
+        | AdmitError::Unconfined => Errno::PermissionDenied,
         AdmitError::NotForeground => Errno::NotForeground,
     }
 }
@@ -1109,6 +1110,9 @@ pub enum AdmitError {
     /// A window the driver's node names lies over memory the kernel never
     /// gave a device.
     WindowOverMemory,
+    /// The driver's node is a device whose own translation unit the kernel
+    /// could not take over: nothing confines what it reaches.
+    Unconfined,
 }
 
 /// The hardware-tree node a driver is loaded for, and the tree that must
@@ -2203,6 +2207,7 @@ mod tests {
             admit_errno(AdmitError::WindowOverMemory),
             Errno::PermissionDenied
         );
+        assert_eq!(admit_errno(AdmitError::Unconfined), Errno::PermissionDenied);
     }
 
     /// The shared caller-errno mapping keeps the stable codes: a denied

@@ -136,6 +136,11 @@ impl Translation {
                 (vector.line, route, None, Some((msi, vector)))
             }
             FaultSignal::Unheard => return Err("no_line"),
+            // Drained at each of its owner's requests, on the owner's thread.
+            FaultSignal::Requests => {
+                self.units[index].counts.note_heard(true);
+                return Ok(());
+            }
         };
         let mut held = FaultInterrupt {
             table: env.table,
@@ -216,6 +221,31 @@ impl Translation {
             } else if let Err(reason) = wait(waiter, u64::MAX) {
                 return self.unrouted(index, audit, reason);
             }
+        }
+    }
+
+    /// Drain unit `index`'s records at its owner's request, charging each to
+    /// the budget of a unit whose master's interrupt is its driver's; any
+    /// other unit's faults are its interrupt's.
+    pub(crate) fn drain_requested(&self, index: usize, clock: &dyn Clock) {
+        let Some(unit) = self.units.get(index) else {
+            return;
+        };
+        if unit.faults != FaultSignal::Requests {
+            return;
+        }
+        let now = clock.now_ns();
+        let mut slot = unit.requested.0.lock();
+        let budget = match slot.as_mut() {
+            Some(budget) => budget,
+            None => match FaultBudget::new(FAULT_LIMITS, now) {
+                Ok(budget) => slot.insert(budget),
+                Err(_) => return,
+            },
+        };
+        // A spent window leaves the records with the unit until it turns.
+        if budget.drain(now).is_ok() {
+            while self.drain_pass(index, budget, self.audit, clock) {}
         }
     }
 

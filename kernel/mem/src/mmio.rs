@@ -71,6 +71,12 @@ pub enum MmioError {
     /// The record of a window's run could not be allocated (deterministic
     /// OOM); nothing is mapped.
     OutOfMemory,
+    /// The space's device is held in reset, reaching nothing a window would:
+    /// none is mapped until a reset of it answers.
+    Held,
+    /// The space's device resets, so no window is mapped and no other reset
+    /// begins; or a window is mapped, so no reset begins.
+    Busy,
 }
 
 impl From<PageTableError> for MmioError {
@@ -89,6 +95,8 @@ impl fmt::Display for MmioError {
             Self::DirectMap => f.write_str("mmio region outside the direct physical map"),
             Self::InvalidMapConfig => f.write_str("mmio mapper config invalid"),
             Self::OutOfMemory => f.write_str("mmio window record could not be allocated"),
+            Self::Held => f.write_str("device windows held while the device is held in reset"),
+            Self::Busy => f.write_str("device windows busy with the device's reset"),
         }
     }
 }

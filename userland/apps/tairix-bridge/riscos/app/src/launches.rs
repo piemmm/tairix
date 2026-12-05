@@ -1,0 +1,612 @@
+//! A session's launches as the front end follows them
+//! (`plans/RISCOS-EMULATOR.md` §15.3): the lines waiting for the boot and for
+//! each `!Boot` before them, those asked and not yet answered, and each
+//! task's, a launch's last line holding a copy of what it runs until its task
+//! ends, to run again in machine mode; the discs whose `!Boot` has run, each
+//! once per session and only once its line has; and when an isolated session
+//! ends, with nothing left to run, and whether its window must still tell
+//! why.
+//!
+//! Every copy let go is held for the caller to close off the window loop.
+
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use tairix_collections::{OrderedMap, OrderedSet};
+use tairix_riscos_session::protocol::Context;
+
+use crate::launch::Line;
+use crate::tasks::shown;
+
+/// What the boot's task is called in the session's window.
+pub const BOOT_LINE: &str = "Boot sequence";
+
+/// A task's command line as its window shows it: the boot's by its name.
+#[must_use]
+pub fn task_line(line: &[u8]) -> String {
+    if line.is_empty() {
+        String::from(BOOT_LINE)
+    } else {
+        shown(line)
+    }
+}
+
+/// What following a session's launches asks of the front end.
+pub trait Asks {
+    /// `line` launched: the serial its answer names, none where it could not
+    /// be asked now.
+    fn launch(&mut self, line: &Line) -> Option<u32>;
+    /// `note` said in the session's window.
+    fn note(&mut self, note: String);
+    /// The boot ended.
+    fn boot_ended(&mut self);
+}
+
+/// A line, and the copy of what its launch runs where it is the last.
+struct Queued<K> {
+    line: Line,
+    kept: Option<K>,
+}
+
+impl<K> Queued<K> {
+    /// The boot's, or one whose line was lost.
+    const fn bare() -> Self {
+        Self {
+            line: Line {
+                text: Vec::new(),
+                boots: None,
+                profile: None,
+            },
+            kept: None,
+        }
+    }
+}
+
+/// A launch followed: its serial, and the context it made once told.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Followed {
+    serial: u32,
+    context: Option<Context>,
+}
+
+/// How a task's end leaves its session.
+#[derive(Debug)]
+pub struct Ended<K> {
+    /// The copy of what it ran, which machine mode could run again: offered.
+    pub offer: Option<K>,
+    /// The launch of its line again, reset, which takes its window over.
+    pub relaunched: Option<u32>,
+    /// The session ends with it, isolated with nothing left to run: whether
+    /// its window must still tell why.
+    pub ends: Option<bool>,
+}
+
+/// A session's launches.
+pub struct Launches<K> {
+    /// It ends with nothing left to run.
+    isolated: bool,
+    /// The lines not yet asked, in order.
+    waiting: VecDeque<Queued<K>>,
+    /// The boot, which every line waits for.
+    boot: Option<Followed>,
+    /// The `!Boot` the waiting lines wait for.
+    gate: Option<Followed>,
+    asking: OrderedMap<u32, Queued<K>>,
+    /// Each task's line, the boot's empty.
+    running: OrderedMap<Context, Queued<K>>,
+    /// The tasks quit to be launched again in their windows.
+    resetting: OrderedSet<Context>,
+    /// The discs whose `!Boot` has run.
+    booted: Vec<Vec<u8>>,
+    /// A launch failed or a task ended for a reason, and the window said so.
+    said: bool,
+    /// The copies let go, for the caller to close.
+    released: Vec<K>,
+}
+
+impl<K> Launches<K> {
+    /// The launches of a session, `isolated` where it ends with nothing left
+    /// to run.
+    #[must_use]
+    pub const fn new(isolated: bool) -> Self {
+        Self {
+            isolated,
+            waiting: VecDeque::new(),
+            boot: None,
+            gate: None,
+            asking: OrderedMap::new(),
+            running: OrderedMap::new(),
+            resetting: OrderedSet::new(),
+            booted: Vec::new(),
+            said: false,
+            released: Vec::new(),
+        }
+    }
+
+    /// The boot asked as `serial`: every line waits for it to end.
+    pub fn booting(&mut self, serial: u32) {
+        self.boot = Some(Followed {
+            serial,
+            context: None,
+        });
+    }
+
+    /// `lines` queued in order, the last of them holding `kept`, the copy of
+    /// what they run, then launched through `asks` as far as nothing holds
+    /// them: whether the session ends, where it does.
+    pub fn queue(
+        &mut self,
+        lines: Vec<Line>,
+        mut kept: Option<K>,
+        asks: &mut impl Asks,
+    ) -> Option<bool> {
+        if self.waiting.try_reserve(lines.len()).is_err() {
+            self.release(kept);
+            self.say(
+                asks,
+                String::from("A program could not be launched: there was no memory to queue it."),
+            );
+            return self.ends();
+        }
+        let last = lines.len();
+        for (at, line) in lines.into_iter().enumerate() {
+            let kept = if at + 1 == last { kept.take() } else { None };
+            self.waiting.push_back(Queued { line, kept });
+        }
+        self.release(kept);
+        self.launch_waiting(asks);
+        self.ends()
+    }
+
+    /// Launch `serial` made `context`, a `!Boot` it runs counted as run: the
+    /// line its task runs, as its window shows it.
+    pub fn launched(&mut self, serial: u32, context: Context, asks: &mut impl Asks) -> String {
+        let made = Followed {
+            serial,
+            context: Some(context),
+        };
+        if self
+            .gate
+            .is_some_and(|gate| gate.serial == serial && gate.context.is_none())
+        {
+            self.gate = Some(made);
+        }
+        let queued = if self
+            .boot
+            .is_some_and(|boot| boot.serial == serial && boot.context.is_none())
+        {
+            self.boot = Some(made);
+            Queued::bare()
+        } else {
+            self.asking.remove(&serial).unwrap_or_else(Queued::bare)
+        };
+        let line = task_line(&queued.line.text);
+        if let Some(disc) = &queued.line.boots {
+            self.boot_ran(disc);
+        }
+        if self.running.try_reserve(1).is_err() {
+            self.release(queued.kept);
+            self.say(
+                asks,
+                String::from("A task's command line was lost: no memory to keep it."),
+            );
+        } else if let Ok(Some(replaced)) = self.running.try_insert(context, queued) {
+            self.release(replaced.kept);
+        }
+        line
+    }
+
+    /// Launch `serial` refused for `why`, which is said, and the lines it
+    /// held launched: whether the session ends, where it does.
+    pub fn refused(&mut self, serial: u32, why: &str, asks: &mut impl Asks) -> Option<bool> {
+        let line = if self.boot.is_some_and(|boot| boot.serial == serial) {
+            self.boot = None;
+            asks.boot_ended();
+            String::from(BOOT_LINE)
+        } else {
+            if self.gate.is_some_and(|gate| gate.serial == serial) {
+                self.gate = None;
+            }
+            let queued = self.asking.remove(&serial);
+            let line = queued
+                .as_ref()
+                .map_or_else(String::new, |queued| task_line(&queued.line.text));
+            self.release(queued.and_then(|queued| queued.kept));
+            line
+        };
+        self.say(asks, format!("{line} could not run: {why}."));
+        self.launch_waiting(asks);
+        self.ends()
+    }
+
+    /// Task `context` to be launched again in its window once it ends: false
+    /// where there is no room to follow it.
+    pub fn reset(&mut self, context: Context) -> bool {
+        self.resetting.try_insert(context).is_ok()
+    }
+
+    /// Task `context` ended, its ending saying `ending` where it says
+    /// anything, stopped where machine mode could run it where `offers`: its
+    /// line launched again where it was reset, else what it ran offered, and
+    /// the lines its boot or `!Boot` held launched.
+    pub fn ended(
+        &mut self,
+        context: Context,
+        ending: Option<&str>,
+        offers: bool,
+        asks: &mut impl Asks,
+    ) -> Ended<K> {
+        let Queued { line, mut kept } = self.running.remove(&context).unwrap_or_else(Queued::bare);
+        let reset = self.resetting.remove(&context) && !line.text.is_empty();
+        let mut offer = None;
+        let relaunched = if reset {
+            self.ask(Queued { line, kept }, asks)
+        } else {
+            if offers {
+                offer = kept.take();
+            }
+            self.release(kept);
+            if let Some(ending) = ending {
+                self.say(asks, format!("{} ended: {ending}.", task_line(&line.text)));
+            }
+            None
+        };
+        if self.boot.is_some_and(|boot| boot.context == Some(context)) {
+            self.boot = None;
+            asks.boot_ended();
+        }
+        if self.gate.is_some_and(|gate| gate.context == Some(context)) {
+            self.gate = None;
+        }
+        self.launch_waiting(asks);
+        let ends = self.ends().map(|said| said || offer.is_some());
+        Ended {
+            offer,
+            relaunched,
+            ends,
+        }
+    }
+
+    /// Task `context`'s line, the boot's empty.
+    #[must_use]
+    pub fn line(&self, context: Context) -> Option<&Line> {
+        self.running.get(&context).map(|queued| &queued.line)
+    }
+
+    /// Everything let go as the session ends, each copy kept released.
+    pub fn end(&mut self) {
+        self.boot = None;
+        self.gate = None;
+        for queued in core::mem::take(&mut self.waiting) {
+            self.release(queued.kept);
+        }
+        while let Some((_, queued)) = self.asking.pop_first() {
+            self.release(queued.kept);
+        }
+        while let Some((_, queued)) = self.running.pop_first() {
+            self.release(queued.kept);
+        }
+        self.resetting.clear();
+        self.booted.clear();
+    }
+
+    /// `kept` let go, held for the caller to close.
+    pub fn let_go(&mut self, kept: K) {
+        self.release(Some(kept));
+    }
+
+    /// The copies let go since last asked, for the caller to close off the
+    /// window loop.
+    #[must_use]
+    pub fn take_released(&mut self) -> Vec<K> {
+        core::mem::take(&mut self.released)
+    }
+
+    /// The waiting lines launched in order while neither the boot nor a
+    /// `!Boot` holds them, stopping after one that runs a `!Boot` until its
+    /// task ends; one running a `!Boot` that has run passed over.
+    fn launch_waiting(&mut self, asks: &mut impl Asks) {
+        while self.boot.is_none() && self.gate.is_none() {
+            let Some(queued) = self.waiting.pop_front() else {
+                return;
+            };
+            let boots = queued.line.boots.as_ref();
+            if boots.is_some_and(|disc| self.booted.contains(disc)) {
+                self.release(queued.kept);
+                continue;
+            }
+            let gates = boots.is_some();
+            let serial = self.ask(queued, asks);
+            if gates {
+                self.gate = serial.map(|serial| Followed {
+                    serial,
+                    context: None,
+                });
+            }
+        }
+    }
+
+    /// `queued` launched now: the serial its answer names, none where it
+    /// could not be, which is said.
+    fn ask(&mut self, queued: Queued<K>, asks: &mut impl Asks) -> Option<u32> {
+        // Room to follow the launch, and the task it makes, is held first:
+        // once asked, it runs.
+        let room = self.asking.try_reserve(1).is_ok()
+            && self.running.try_reserve(self.asking.len() + 1).is_ok();
+        let asked = if room {
+            asks.launch(&queued.line)
+        } else {
+            None
+        };
+        let Some(serial) = asked else {
+            let unasked = if room {
+                "could not be launched now"
+            } else {
+                "could not be launched: there was no memory to follow it"
+            };
+            self.say(asks, format!("{} {unasked}.", shown(&queued.line.text)));
+            self.release(queued.kept);
+            return None;
+        };
+        if let Ok(Some(replaced)) = self.asking.try_insert(serial, queued) {
+            self.release(replaced.kept);
+        }
+        Some(serial)
+    }
+
+    /// `disc`'s `!Boot` counted as run, where there is room to count it; one
+    /// not counted runs again at its next launch.
+    fn boot_ran(&mut self, disc: &[u8]) {
+        if self.booted.iter().any(|booted| booted == disc) || self.booted.try_reserve(1).is_err() {
+            return;
+        }
+        if let Some(disc) = tairix_util::fallible::copied(disc) {
+            self.booted.push(disc);
+        }
+    }
+
+    /// `kept` held for the caller to close, or closed here where there is
+    /// no room to hold it.
+    fn release(&mut self, kept: Option<K>) {
+        if let Some(kept) = kept {
+            if self.released.try_reserve(1).is_ok() {
+                self.released.push(kept);
+            }
+        }
+    }
+
+    /// `note` said through `asks`, a reason the window keeps.
+    fn say(&mut self, asks: &mut impl Asks, note: String) {
+        self.said = true;
+        asks.note(note);
+    }
+
+    /// Whether the session ends, isolated with nothing left to run: whether
+    /// its window must still tell why, where it does.
+    fn ends(&self) -> Option<bool> {
+        let idle = self.boot.is_none()
+            && self.running.is_empty()
+            && self.asking.is_empty()
+            && self.waiting.is_empty();
+        (self.isolated && idle).then_some(self.said)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    /// A front end that asks each launch as the next serial, none while it
+    /// refuses, and keeps what it asked and was told.
+    #[derive(Default)]
+    struct Desk {
+        next: u32,
+        refusing: bool,
+        asked: Vec<Vec<u8>>,
+        notes: Vec<String>,
+        boots_ended: u32,
+    }
+
+    impl Asks for Desk {
+        fn launch(&mut self, line: &Line) -> Option<u32> {
+            if self.refusing {
+                return None;
+            }
+            self.asked.push(line.text.clone());
+            self.next += 1;
+            Some(self.next - 1)
+        }
+
+        fn note(&mut self, note: String) {
+            self.notes.push(note);
+        }
+
+        fn boot_ended(&mut self) {
+            self.boots_ended += 1;
+        }
+    }
+
+    /// The boot's serial, which no launch of a test's desk is given.
+    const BOOT_SERIAL: u32 = 900;
+
+    fn run(text: &str) -> Line {
+        Line {
+            text: text.as_bytes().to_vec(),
+            boots: None,
+            profile: None,
+        }
+    }
+
+    fn boot(disc: &str) -> Line {
+        Line {
+            text: format!("Run HostFS::{disc}.$.!Boot").into_bytes(),
+            boots: Some(disc.as_bytes().to_vec()),
+            profile: None,
+        }
+    }
+
+    /// An isolated session whose boot, context 1, runs, with `lines` queued
+    /// behind it, the last holding `kept`.
+    fn booting(lines: Vec<Line>, kept: &'static str, desk: &mut Desk) -> Launches<&'static str> {
+        let mut launches = Launches::new(true);
+        launches.booting(BOOT_SERIAL);
+        assert_eq!(
+            launches.queue(lines, Some(kept), desk),
+            None,
+            "held for the boot"
+        );
+        assert!(desk.asked.is_empty(), "nothing asked before the boot ends");
+        launches.launched(BOOT_SERIAL, 1, desk);
+        launches
+    }
+
+    /// An isolated session whose last task ends for a reason ends with its
+    /// window kept, for the reason and the offer it shows; one whose last
+    /// task ends cleanly closes.
+    #[test]
+    fn an_isolated_session_ending_for_a_reason_keeps_its_window_and_a_clean_end_does_not() {
+        let zarch = "Run HostFS::!Zarch.$.!Run";
+        let stopped =
+            "it wrote palette register 0 of VIDC1 at &3400000, which only machine mode models";
+        let mut desk = Desk::default();
+        let mut launches = booting(vec![run(zarch)], "!Zarch", &mut desk);
+        assert!(
+            launches.ended(1, None, false, &mut desk).ends.is_none(),
+            "the boot ended"
+        );
+        assert_eq!((desk.asked.len(), desk.boots_ended), (1, 1));
+        assert_eq!(launches.launched(0, 2, &mut desk), zarch);
+        let ended = launches.ended(2, Some(stopped), true, &mut desk);
+        assert_eq!(ended.offer, Some("!Zarch"), "what it ran offered again");
+        assert_eq!(
+            ended.ends,
+            Some(true),
+            "the window kept for what it tells and asks"
+        );
+        assert_eq!(desk.notes, [format!("{zarch} ended: {stopped}.")]);
+
+        let mut desk = Desk::default();
+        let mut launches = booting(vec![run(zarch)], "!Zarch", &mut desk);
+        launches.ended(1, None, false, &mut desk);
+        launches.launched(0, 2, &mut desk);
+        let ended = launches.ended(2, None, false, &mut desk);
+        assert_eq!(
+            (ended.offer, ended.ends),
+            (None, Some(false)),
+            "nothing to tell"
+        );
+        assert_eq!(launches.take_released(), ["!Zarch"], "its copy let go");
+    }
+
+    /// An isolated session none of whose lines can be launched ends with
+    /// nothing left to run, its window kept to say why: at once where it
+    /// boots nothing, as machine mode does, else as its boot ends.
+    #[test]
+    fn an_isolated_session_whose_only_launch_cannot_be_asked_ends_saying_why() {
+        let mut desk = Desk {
+            refusing: true,
+            ..Desk::default()
+        };
+        let mut launches = Launches::new(true);
+        assert_eq!(
+            launches.queue(vec![run("Run X")], Some("X"), &mut desk),
+            Some(true)
+        );
+        assert_eq!(desk.notes, ["Run X could not be launched now."]);
+        assert_eq!(launches.take_released(), ["X"], "its copy let go");
+
+        let mut desk = Desk::default();
+        let mut launches = booting(vec![run("Run X")], "X", &mut desk);
+        desk.refusing = true;
+        assert_eq!(launches.ended(1, None, false, &mut desk).ends, Some(true));
+    }
+
+    /// The copy kept of what a launch runs is let go once its line can run
+    /// no more: refused by the worker, or never asked.
+    #[test]
+    fn a_copy_kept_for_a_launch_that_never_runs_is_let_go() {
+        let mut desk = Desk::default();
+        let mut launches = Launches::new(false);
+        assert_eq!(
+            launches.queue(vec![run("Run A")], Some("A"), &mut desk),
+            None
+        );
+        assert_eq!(
+            launches.refused(0, "the session had no room", &mut desk),
+            None,
+            "the shared session goes on"
+        );
+        assert_eq!(launches.take_released(), ["A"]);
+        assert_eq!(
+            desk.notes,
+            ["Run A could not run: the session had no room."]
+        );
+        desk.refusing = true;
+        launches.queue(vec![run("Run B")], Some("B"), &mut desk);
+        assert_eq!(launches.take_released(), ["B"]);
+    }
+
+    /// The session's end lets every copy go: one running, and those waiting
+    /// behind a `!Boot`.
+    #[test]
+    fn the_session_s_end_lets_every_copy_go() {
+        let mut desk = Desk::default();
+        let mut launches = Launches::new(false);
+        launches.queue(vec![run("Run A")], Some("A"), &mut desk);
+        launches.launched(0, 1, &mut desk);
+        launches.queue(vec![boot("!B"), run("Run B")], Some("B"), &mut desk);
+        launches.queue(vec![run("Run C")], Some("C"), &mut desk);
+        assert_eq!(desk.asked.len(), 2, "B and C wait for B's !Boot");
+        assert!(launches.take_released().is_empty());
+        launches.end();
+        let mut released = launches.take_released();
+        released.sort_unstable();
+        assert_eq!(released, ["A", "B", "C"]);
+    }
+
+    /// A `!Boot` runs once per session: passed over once its line has run,
+    /// and asked again where its launch was refused, so it never ran.
+    #[test]
+    fn a_boot_runs_once_its_line_has_run_and_again_where_it_never_did() {
+        let edit = "Run HostFS::!Edit.$.!Run";
+        let mut desk = Desk::default();
+        let mut launches: Launches<&str> = Launches::new(false);
+        launches.queue(vec![boot("!Edit"), run(edit)], None, &mut desk);
+        assert_eq!(desk.asked.len(), 1, "its !Run waits for its !Boot");
+        launches.refused(0, "the session had no room", &mut desk);
+        assert_eq!(desk.asked.len(), 2, "and goes on once that is refused");
+        launches.queue(vec![boot("!Edit"), run(edit)], None, &mut desk);
+        assert_eq!(desk.asked[2], boot("!Edit").text, "a !Boot that never ran");
+        launches.launched(2, 4, &mut desk);
+        assert_eq!(desk.asked.len(), 3, "its !Run waits for its end");
+        launches.ended(4, None, false, &mut desk);
+        assert_eq!(desk.asked.len(), 4);
+        launches.queue(vec![boot("!Edit"), run(edit)], None, &mut desk);
+        assert_eq!(
+            desk.asked[4],
+            edit.as_bytes(),
+            "a !Boot that ran passed over"
+        );
+    }
+
+    /// A task reset is launched again in its window holding the copy its
+    /// launch kept, so it can still be offered.
+    #[test]
+    fn a_reset_task_is_launched_again_with_its_copy() {
+        let mut desk = Desk::default();
+        let mut launches = Launches::new(true);
+        launches.queue(vec![run("Run A")], Some("A"), &mut desk);
+        launches.launched(0, 1, &mut desk);
+        assert!(launches.reset(1));
+        let ended = launches.ended(1, None, false, &mut desk);
+        assert_eq!((ended.relaunched, ended.ends), (Some(1), None));
+        assert!(launches.take_released().is_empty(), "its copy goes with it");
+        launches.launched(1, 2, &mut desk);
+        let ended = launches.ended(2, Some("it faulted"), true, &mut desk);
+        assert_eq!(ended.offer, Some("A"));
+    }
+}

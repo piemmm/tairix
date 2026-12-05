@@ -994,6 +994,14 @@ pub const TARGETS: &[Target] = &[
         ),
     },
     Target {
+        package: "tairix-kernel-iommu-v3d",
+        description: "the flat tables of 32-bit entries the V3D family reads and writes \
+                      through its frame source's pointers",
+        features: &[],
+        scope: Scope::AllTargets,
+        spread: Spread::OneProcess,
+    },
+    Target {
         package: "tairix-kernel-iommu-amdvi",
         description: "the device table, interrupt remapping tables and both rings the AMD-Vi \
                       family reads and writes through its frame source's pointers",

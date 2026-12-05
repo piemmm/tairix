@@ -24,9 +24,9 @@ use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::input::{buttons, InputEvent};
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::layout::{Layout, RISC_OS_5, SHARED};
-use tairix_riscos_kernel::memory::policy::MOST_PAGES;
+use tairix_riscos_kernel::memory::policy::{Ceiling, MOST_PAGES};
 use tairix_riscos_kernel::memory::{Bits, Shared};
-use tairix_riscos_kernel::os::Ended;
+use tairix_riscos_kernel::os::{Ended, Model};
 use tairix_riscos_kernel::relay::Side;
 use tairix_riscos_machine::boundary::{Kind, Refusal, Register, Why};
 pub use tairix_riscos_vdu::display::Flash;
@@ -79,6 +79,9 @@ pub const FRAME_MOST: usize = PAYLOAD_MOST + FRAME_HEADER_LEN;
 /// The most launches and quits a front end has unanswered: what the worker
 /// keeps while they wait for the session to let them be made.
 pub const WAITING_MOST: usize = 64;
+/// The slot a launch running an application's `!Boot` is given, and the
+/// least any launch is: a RiscPC's default `WimpSlot`.
+pub const SLOT_LEAST: u32 = 640 << 10;
 /// The most debugger requests the worker keeps unapplied: a session stopped
 /// in its debugger applies each as it comes, so these are what a running
 /// session gathers in a turn.
@@ -212,6 +215,19 @@ impl Platform {
             Self::Machine(machine) => machine.layout(),
         }
     }
+
+    /// What its session's kernel models, with `ceiling` of RAM outside
+    /// machine mode: a machine has its own.
+    #[must_use]
+    pub const fn model(self, ceiling: Ceiling) -> Model {
+        match self {
+            Self::Machine(machine) => Model::Machine(machine),
+            Self::Shared | Self::Bits32 => Model::RiscOs5 {
+                layout: self.layout(),
+                ceiling,
+            },
+        }
+    }
 }
 
 /// A time zone: the store its rules are in, and its name there.
@@ -292,6 +308,9 @@ pub enum Command<'a> {
         /// The profile its programs run on whatever they declare, none for
         /// each its own.
         profile: Option<Bits>,
+        /// It runs an application's `!Boot`, which is given [`SLOT_LEAST`]
+        /// rather than the session's slot.
+        boots: bool,
     },
     /// `context`, one launched, ended, its program with it: one of the
     /// [`WAITING_MOST`] launches and quits unanswered at most.
@@ -878,9 +897,11 @@ impl Command<'_> {
                 serial,
                 line,
                 profile,
+                boots,
             } => {
                 w.u8(tag::LAUNCH);
                 w.u32(serial);
+                put_flag(w, boots);
                 put_profile(w, profile);
                 w.bytes(line);
             }
@@ -958,6 +979,7 @@ impl<'a> Command<'a> {
                 tag::BOOT => Self::Boot { serial: r.u32()? },
                 tag::LAUNCH => Self::Launch {
                     serial: r.u32()?,
+                    boots: flag(r)?,
                     profile: profile(r)?,
                     line: line(r)?,
                 },
@@ -1176,8 +1198,8 @@ fn put_ending<R: Room>(w: &mut Writer<R>, ending: &Ending<'_>) {
         }
         Ending::Boundary { refusal, bits26 } => {
             w.u8(tag::BOUNDARY);
-            w.u8(refusal.register.kind.index());
-            w.u8(refusal.register.number);
+            w.u8(refusal.register.kind().index());
+            w.u8(refusal.register.number());
             w.u32(refusal.address);
             put_flag(w, refusal.write);
             w.u8(match refusal.why {

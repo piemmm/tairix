@@ -1333,11 +1333,11 @@ impl<S: DirectorySource> Browser<S> {
     /// Dispatches by kind through the shared [`Activation`] decision so the
     /// file manager and the trusted picker act identically: a directory is
     /// descended into (as [`open_selected`](Self::open_selected) does) and a
-    /// bundle, file or disk image is *named* for the caller to launch, open or
-    /// mount (the engine performs none of them — it holds no such
-    /// authority). `intent` says what the
-    /// gesture meant for a bundle, which is the one kind that is both a
-    /// program and a directory.
+    /// bundle, RISC OS application, file or disk image is *named* for the
+    /// caller to launch, open or mount (the engine performs none of them — it
+    /// holds no such authority). `intent` says what the gesture meant for a
+    /// bundle or a RISC OS application, the two kinds that are both a program
+    /// and a directory.
     ///
     /// # Errors
     ///
@@ -1378,7 +1378,7 @@ impl<S: DirectorySource> Browser<S> {
         let entry = entries.get(index).ok_or(BrowseError::NoSuchEntry)?;
         let kind = entry.kind();
         let name = String::from(entry.name());
-        let riscos_application = entry.is_riscos_application();
+        let riscos_application = entry.is_riscos_application_in(components);
         // A bundle browsed rather than run is a directory like any other, and
         // is descended by its own name — through the link, when it is one.
         if intent == BundleIntent::Browse && kind.is_bundle() {

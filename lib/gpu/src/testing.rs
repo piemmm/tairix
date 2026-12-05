@@ -20,6 +20,8 @@ use crate::software::{info, software_shared, Software};
 use crate::wire::ops::ExportToken;
 use crate::{DeviceInfo, Error, NoThreads, QueueFamily};
 
+pub mod compute;
+
 /// A clock that moves only when the harness moves it, and by its step at each
 /// reading once given one: a wait's timeout passes when the caller says, and
 /// work that would run on stops at its deadline after a bounded count of

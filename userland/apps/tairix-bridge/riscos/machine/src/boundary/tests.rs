@@ -35,12 +35,13 @@ fn the_whole_space_decodes_to_one_register_each_of_the_chip_its_address_names() 
             };
             for &value in values {
                 let register = at(address, write, value);
-                assert!(
-                    register.kind.numbers().contains(&register.number),
+                assert_eq!(
+                    Register::checked(register.kind(), register.number()),
+                    Some(register),
                     "&{address:X}: {register:?}"
                 );
                 assert!(
-                    region.contains(&register.kind.chip()),
+                    region.contains(&register.kind().chip()),
                     "&{address:X} {write}: {register:?}"
                 );
                 walked += 1;
@@ -61,16 +62,24 @@ fn every_vidc1_register_slot_is_named_by_a_written_word_s_top_six_bits() {
     assert_eq!(slot(16), Register::of(Kind::Border));
     assert_eq!(slot(17), Register::numbered(Kind::CursorColour, 1));
     assert_eq!(slot(19), Register::numbered(Kind::CursorColour, 3));
-    assert_eq!(slot(20).kind, Kind::VidcReserved, "&50");
+    assert_eq!(
+        slot(20),
+        Register::numbered(Kind::VidcReserved, 0),
+        "&50, the first reserved"
+    );
     assert_eq!(slot(24), Register::numbered(Kind::Stereo, 7), "&60");
     assert_eq!(slot(25), Register::numbered(Kind::Stereo, 0), "&64");
     assert_eq!(slot(31), Register::numbered(Kind::Stereo, 6), "&7C");
     assert_eq!(slot(32), Register::numbered(Kind::Timing, 0), "&80, HCR");
     assert_eq!(slot(47), Register::numbered(Kind::Timing, 15), "&BC, VCER");
     assert_eq!(slot(48), Register::of(Kind::SoundFrequency), "&C0");
-    assert_eq!(slot(49).kind, Kind::VidcReserved, "&C4");
+    assert_eq!(slot(49), Register::numbered(Kind::VidcReserved, 4), "&C4");
     assert_eq!(slot(56), Register::of(Kind::VidcControl), "&E0");
-    assert_eq!(slot(63).kind, Kind::VidcReserved, "&FC");
+    assert_eq!(
+        slot(63),
+        Register::numbered(Kind::VidcReserved, 17),
+        "&FC, the last reserved"
+    );
     assert_eq!(
         vidc(0x40FF_FFFF),
         Register::of(Kind::Border),
@@ -80,6 +89,29 @@ fn every_vidc1_register_slot_is_named_by_a_written_word_s_top_six_bits() {
         at(0x0357_FFFC, true, 0x1000_0000),
         Register::numbered(Kind::Palette, 4),
         "anywhere VIDC1 is written"
+    );
+}
+
+#[test]
+fn a_reserved_register_is_numbered_by_its_slot_s_place_among_those_vidc1_reserves() {
+    let mut numbers = 0..RESERVED_SLOTS;
+    for slot in 0..64u8 {
+        let register = vidc(u32::from(slot) << 26);
+        if register.kind() != Kind::VidcReserved {
+            continue;
+        }
+        assert_eq!(Some(register.number()), numbers.next(), "slot {slot}");
+        assert_eq!(
+            register.to_string(),
+            format!("the reserved register address &{:02X}", 4 * u32::from(slot))
+        );
+    }
+    assert_eq!(numbers.next(), None, "every reserved slot named");
+    assert_eq!(Register::checked(Kind::VidcReserved, RESERVED_SLOTS), None);
+    assert_eq!(
+        Register::checked(Kind::VidcReserved, 63),
+        None,
+        "slot 63 is reserved register 17"
     );
 }
 
@@ -105,7 +137,7 @@ fn ioc_answers_with_a21_its_bank_in_a18_to_a16_and_its_registers_in_a6_to_a2() {
     assert_eq!(ioc(0x0320_0068), Register::numbered(Kind::TimerGo, 2));
     assert_eq!(ioc(0x0320_007C), Register::numbered(Kind::TimerLatch, 3));
     for unused in [0x08, 0x0C, 0x1C, 0x2C, 0x3C] {
-        assert_eq!(ioc(0x0320_0000 + unused).kind, Kind::IocUnused);
+        assert_eq!(ioc(0x0320_0000 + unused).kind(), Kind::IocUnused);
     }
     assert_eq!(
         ioc(0x0331_0000),
@@ -123,7 +155,7 @@ fn ioc_answers_with_a21_its_bank_in_a18_to_a16_and_its_registers_in_a6_to_a2() {
 
 #[test]
 fn memc_s_registers_are_named_by_a19_to_a17_and_carry_their_value_in_a16_to_a2() {
-    let memc = |selector: u32| at(0x0360_0000 + (selector << 17), true, 0).kind;
+    let memc = |selector: u32| at(0x0360_0000 + (selector << 17), true, 0).kind();
     let kinds = [
         Kind::Vinit,
         Kind::Vstart,
@@ -144,19 +176,19 @@ fn memc_s_registers_are_named_by_a19_to_a17_and_carry_their_value_in_a16_to_a2()
         "the half mebibyte DMA reaches"
     );
     assert_eq!(dma_address(0x0360_0003), 0, "A1 and A0 carry nothing");
-    assert_eq!(at(0x0380_0000, true, 0).kind, Kind::Translator);
-    assert_eq!(at(0x0380_0000, false, 0).kind, Kind::HighRom);
-    assert_eq!(at(0x0360_0000, false, 0).kind, Kind::LowRom);
-    assert_eq!(at(0x0340_0000, false, 0).kind, Kind::LowRom);
+    assert_eq!(at(0x0380_0000, true, 0).kind(), Kind::Translator);
+    assert_eq!(at(0x0380_0000, false, 0).kind(), Kind::HighRom);
+    assert_eq!(at(0x0360_0000, false, 0).kind(), Kind::LowRom);
+    assert_eq!(at(0x0340_0000, false, 0).kind(), Kind::LowRom);
 }
 
 #[test]
 fn the_vectors_are_the_boundary_s_for_writes_and_physical_ram_for_both() {
-    assert_eq!(at(0x1C, true, 0).kind, Kind::Vectors);
+    assert_eq!(at(0x1C, true, 0).kind(), Kind::Vectors);
     assert_eq!(register_at(0x1C, false, 0), None, "read, they are memory");
     assert_eq!(register_at(0x20, true, 0), None, "past them");
-    assert_eq!(at(0x0200_0000, false, 0).kind, Kind::PhysicalRam);
-    assert_eq!(at(0x02FF_FFFC, true, 0).kind, Kind::PhysicalRam);
+    assert_eq!(at(0x0200_0000, false, 0).kind(), Kind::PhysicalRam);
+    assert_eq!(at(0x02FF_FFFC, true, 0).kind(), Kind::PhysicalRam);
 }
 
 #[test]
@@ -211,7 +243,7 @@ fn a_refusal_says_what_was_reached_and_which_tier_models_it() {
     );
     assert_eq!(
         refusal(Register::numbered(Kind::Bank, 2), false, Why::NotModelled),
-        "it read Econet, on IOC's bank 2 of the peripherals at &3200000, which no tier of machine mode models"
+        "it read Econet, on IOC's bank 2 at &3200000, which no tier of machine mode models"
     );
     assert!(refusal(
         Register::numbered(Kind::Palette, 3),
@@ -225,4 +257,45 @@ fn a_refusal_says_what_was_reached_and_which_tier_models_it() {
     );
     let timing = format!("{}", Register::numbered(Kind::Timing, 12));
     assert_eq!(timing, "the vertical display end register");
+}
+
+#[test]
+fn a_place_that_names_itself_or_says_why_nothing_models_it_is_told_in_order() {
+    let told = |kind, address, write, why| {
+        Refusal {
+            register: Register::of(kind),
+            address,
+            write,
+            why,
+        }
+        .to_string()
+    };
+    assert_eq!(
+        told(Kind::LowRom, 0x0340_0000, false, Why::NotModelled),
+        "it read low ROM at &3400000, which this machine does not fit"
+    );
+    assert_eq!(
+        told(Kind::HighRom, 0x0390_0000, false, Why::NotModelled),
+        "it read RISC OS 3.1's ROM at &3900000, which TAIRiX Bridge does not provide"
+    );
+    assert_eq!(
+        told(Kind::HighRom, 0x03E4_0000, false, Why::NotMachineMode),
+        "it read RISC OS 3.1's ROM at &3E40000, which TAIRiX Bridge does not provide"
+    );
+    assert_eq!(
+        told(Kind::PhysicalRam, 0x02FF_F000, false, Why::NotModelled),
+        "it read a page of physically mapped RAM no part of RISC OS holds at &2FFF000, which tier 2 of machine mode models"
+    );
+    assert_eq!(
+        told(Kind::Vectors, 0x1C, true, Why::NotModelled),
+        "it wrote the processor vectors at &1C, which tier 2 of machine mode models"
+    );
+    assert_eq!(
+        told(Kind::LowerIo, 0x0300_0000, false, Why::NotMachineMode),
+        "it read the I/O space below IOC's at &3000000, which no tier of machine mode models"
+    );
+    assert_eq!(
+        told(Kind::Translator, 0x03E4_0000, true, Why::NotMachineMode),
+        "it wrote the logical-to-physical address translator of MEMC at &3E40000, which only machine mode models"
+    );
 }

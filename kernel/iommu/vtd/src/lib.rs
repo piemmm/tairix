@@ -822,7 +822,7 @@ impl<R: Registers> IommuUnit for VtdUnit<'_, R> {
         Ok(())
     }
 
-    fn create_domain(&self) -> Result<DomainId, IommuError> {
+    fn create_domain(&self, _aperture: u64) -> Result<DomainId, IommuError> {
         let table = IoPageTable::new(
             SecondLevel {
                 large_2m: self.cap.large_page_2m(),

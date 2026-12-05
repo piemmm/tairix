@@ -23,7 +23,7 @@ tairix-util = { path = "../util", version = "=0.0.0" }
 
 [dev-dependencies]
 # The software device the conformance cases run each committed pass on.
-tairix-gpu = { path = "../gpu", version = "=0.0.0" }
+tairix-gpu = { path = "../gpu", version = "=0.0.0", features = ["test-support"] }
 # The clock the device's deadlines read.
 tairix-abi = { path = "../abi", version = "=0.0.0" }
 # The host's stand-in for the syscalls the device's runtime would make.

@@ -108,7 +108,10 @@
 //! so a switch keeps the outgoing space's entries. The optional
 //! **message-interrupt multiplexer** slice, [`MsiMultiplexer`], is a root
 //! complex's bank of message vectors behind one parent line, with its
-//! [`msimux::conformance`] verticals.
+//! [`msimux::conformance`] verticals. The optional **device-reset** slice,
+//! [`DeviceReset`], is a reset the kernel holds because cycling it would turn
+//! off the translation unit inside its device, with its
+//! [`devreset::conformance`] vertical.
 //!
 //! # Why `no_std` and dependency-light
 //!
@@ -136,6 +139,7 @@ pub mod context;
 pub mod coreclock;
 pub mod cpucycles;
 pub mod cpufeatures;
+pub mod devreset;
 pub mod entropy;
 pub mod fatal;
 pub mod fault;
@@ -240,6 +244,8 @@ pub use tags::{conformance as tags_conformance, AddressTag, AddressTags, ParkRoo
 pub use takeover::{conformance as takeover_conformance, MachineTakeover, TakeoverError};
 
 pub use msimux::{conformance as msimux_conformance, MsiMultiplexer, MsiMuxError, MsiMuxShape};
+
+pub use devreset::{conformance as devreset_conformance, DeviceReset, ResetError, ResetLine};
 
 pub use quiesce::{
     acknowledge as quiesce_acknowledge, publish_tables as quiesce_publish_tables, quiesce_others,

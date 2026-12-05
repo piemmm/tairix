@@ -6308,6 +6308,8 @@ pub enum DmaUnitFamily {
     VirtioPci = 5,
     /// A virtio-iommu MMIO slot.
     VirtioMmio = 6,
+    /// The V3D GPU's own MMU.
+    V3d = 7,
 }
 
 impl DmaUnitFamily {
@@ -6325,6 +6327,7 @@ impl DmaUnitFamily {
             4 => Ok(Self::Riscv),
             5 => Ok(Self::VirtioPci),
             6 => Ok(Self::VirtioMmio),
+            7 => Ok(Self::V3d),
             _ => Err(Errno::BadMagic),
         }
     }
@@ -6339,6 +6342,7 @@ impl DmaUnitFamily {
             Self::Smmuv3 => "smmu-v3",
             Self::Riscv => "riscv-iommu",
             Self::VirtioPci | Self::VirtioMmio => "virtio-iommu",
+            Self::V3d => "v3d-mmu",
         }
     }
 }
@@ -6366,6 +6370,9 @@ pub enum DmaUnitState {
     /// tables, queues and records are kept: the devices behind it master no
     /// DMA.
     Unsnooped = 7,
+    /// It is part of its master, whose reset — which turns it off — no reset
+    /// the kernel holds names: the master masters no DMA.
+    Unheld = 8,
 }
 
 impl DmaUnitState {
@@ -6383,6 +6390,7 @@ impl DmaUnitState {
             5 => Ok(Self::Withheld),
             6 => Ok(Self::Unconfined),
             7 => Ok(Self::Unsnooped),
+            8 => Ok(Self::Unheld),
             _ => Err(Errno::BadMagic),
         }
     }
@@ -6398,6 +6406,7 @@ impl DmaUnitState {
             Self::Withheld => "withheld",
             Self::Unconfined => "unconfined",
             Self::Unsnooped => "unsnooped",
+            Self::Unheld => "unheld",
         }
     }
 }
@@ -6414,6 +6423,9 @@ pub enum DmaFaultSignal {
     Message = 2,
     /// Nowhere the kernel hears: its faults are unrouted.
     Unheard = 3,
+    /// At each of its owner's requests: its master's interrupt is its
+    /// driver's.
+    Requests = 4,
 }
 
 impl DmaFaultSignal {
@@ -6428,6 +6440,7 @@ impl DmaFaultSignal {
             1 => Ok(Self::Wired),
             2 => Ok(Self::Message),
             3 => Ok(Self::Unheard),
+            4 => Ok(Self::Requests),
             _ => Err(Errno::BadMagic),
         }
     }
@@ -6440,6 +6453,7 @@ impl DmaFaultSignal {
             Self::Wired => "wired",
             Self::Message => "message",
             Self::Unheard => "unheard",
+            Self::Requests => "requests",
         }
     }
 }
@@ -6574,7 +6588,9 @@ impl DmaUnitRecord {
             stranded => {
                 let named = match stranded {
                     DmaUnitState::Unmatched => !matched,
-                    DmaUnitState::Failed | DmaUnitState::Unsnooped => matched,
+                    DmaUnitState::Failed | DmaUnitState::Unsnooped | DmaUnitState::Unheld => {
+                        matched
+                    }
                     DmaUnitState::Withheld | DmaUnitState::Unconfined => {
                         matched && record.node == crate::hwtree::HW_NODE_ROOT_ID
                     }
@@ -10843,7 +10859,7 @@ mod tests {
             DmaUnitRecord::from_bytes(&bytes[..DmaUnitRecord::WIRE_LEN - 1]),
             Err(Errno::BufferTooSmall)
         );
-        for (at, bad) in [(4, 7), (5, 0), (5, 5), (6, 4), (7, 4)] {
+        for (at, bad) in [(4, 8), (5, 0), (5, 5), (6, 5), (7, 4)] {
             let mut broken = bytes;
             broken[at] = bad;
             assert_eq!(DmaUnitRecord::from_bytes(&broken), Err(Errno::BadMagic));

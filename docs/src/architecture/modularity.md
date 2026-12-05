@@ -75,9 +75,10 @@ its address-space tags (`AddressTags`, below) and the `PageTableFrames`
 frame source, and the secondary-CPU bring-up
 slice (`SecondaryBringup`, below). With `SecondaryBringup` landed (Stage
 W14) every architecture primitive enumerated by §17.2 now lives behind
-the HAL; the burn-down is complete. Beside them sit two optional slices, the
-machine takeover and the message-interrupt multiplexer (`MsiMultiplexer`,
-below), which a port without the hardware does not implement.
+the HAL; the burn-down is complete. Beside them sit three optional slices,
+the machine takeover, the message-interrupt multiplexer (`MsiMultiplexer`) and
+the device reset (`DeviceReset`), both below, which a port without the
+hardware does not implement.
 
 `kernel/arch/x86_64` implements `tairix_arch_api::SchedulerArch` for
 `X86_64Arch` and no longer names a scheduler crate; `kernel/sched/api`
@@ -201,6 +202,25 @@ driven per port, like `irq::conformance`. aarch64 implements the slice over
 the root complex its tree describes; the other ports, whose messages reach
 their interrupt controller directly, implement nothing, and `msi_alloc` fails
 closed there (`plans/WIRING.md` W18).
+
+### Device reset (optional)
+
+A device whose reset turns off the translation unit inside it cannot leave
+that reset to its driver, which would then run it untranslated. `DeviceReset`
+(`kernel/arch/api::devreset`) is that reset, with the bridges carrying the
+device's traffic: `line` names the line a node's `resets` and `power-domains`
+facts reach where the port holds both, and a line is driven between three
+states — held in reset reaching nothing, released with its registers reachable
+and its memory traffic stopped, and open. `release` refuses a device whose
+register bridge never answers, its clock stopped, and holds it again; `drain`
+returns once every access the device began has completed, and one that does not
+leaves the stop requested for a later drain; an `open` that fails leaves the
+device released. Only `hold` and a refused `release` stop its register
+traffic. When to cycle it and what to restore is the kernel's
+(`plans/GPU.md` GP9.4).
+`devreset::conformance::run` and `run_lines` are driven per port. aarch64
+implements the slice over the BCM2711's power-management block; the other
+ports implement nothing.
 
 ### Timer programming
 

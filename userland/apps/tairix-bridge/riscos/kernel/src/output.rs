@@ -62,6 +62,10 @@ pub struct VduDrivers {
     /// The work of the vertical syncs since the last, taken on the clock's
     /// interrupt.
     pub frames: for<'a, 'b> fn(&'a mut Os<'b>) -> Result<(), Unwind>,
+    /// The vertical syncs the clock has passed by the monotonic time given
+    /// since the chips last latched, latched whether or not the guest takes
+    /// the interrupt.
+    pub latch: for<'a, 'b> fn(&'a mut Os<'b>, u64),
     /// When their next timed work falls due on the monotonic clock: a frame
     /// someone waits for, a flash to show.
     pub deadline: for<'a, 'b> fn(&'a mut Os<'b>) -> Option<u64>,

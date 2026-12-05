@@ -366,9 +366,15 @@ every feature the profile has, short vectors among them.
   access its page refuses is a permission abort, one to nothing a translation
   abort; CP15 records either as the profile's fault status.
 - **Host frames** hold the emulator's own code. No mapping lets the guest
-  write one, and a fetch from one is marked as host code.
+  write one, the physical window included, and a fetch from one is marked as
+  host code.
 - **The TLB** is direct-mapped, 1,024 entries. Mapping, unmapping or
   protecting a page forgets its entry; destroying a space forgets that space's.
+  The physical window's entries are cached as the tables' are, forgotten as
+  their frame is freed or the window changes.
+- **Guards** are ranges whose accesses of a kind the memory system does not
+  model. A guarded page's entry withholds those rights, so every such access
+  to the page takes the slow path, inside the guard or not.
 - **Reservations.** A range's tables can be made ahead and kept, so mapping
   inside it never needs memory and a multi-page change cannot fail halfway.
 - **The watch.** A store into a watched 256-byte granule reports it to each
@@ -1421,14 +1427,17 @@ folder and made unique ignoring case, the first the disc a name with none
 reaches; `Transfer` holds each file delivered by a drop or an open, in a
 directory of its own named by its number; each application folder a launch
 hands over is a disc added after every one the session holds, so no number a
-request names moves, the same folder handed over again the disc it was, and
-the guest asks for the discs again when a name finds none; `Scrap` is a disc
-in the worker's memory, an eighth of the session's, which `Wimp$ScrapDir`
-names. A launch's discs and deliveries are added together or not at all
-(`Server::adding`). The shared
-session's own disc, the user's RISC OS documents folder, comes first, as the
-roots reply names it; a session with none keeps `Choices` on a second memory
-disc, held within `Scrap`'s bound.
+request names moves, the same folder handed over again the disc it was, held
+with the access its new grant gives, and the guest asks for the discs again
+when a name finds none; a session holds 64 discs at most, `Transfer` among
+them, and refuses one more as full; `Scrap` is a disc in the worker's memory,
+an eighth of the session's, which `Wimp$ScrapDir` names. A launch's discs and
+deliveries are added together or not at all, and a write grant a launch let go
+is given back (`Server::adding`); a read-only grant takes effect whatever
+becomes of its launch, so no write grant outlives one. The shared session's
+own disc, the user's RISC OS documents folder, comes first, as the roots reply
+names it; a session with none keeps `Choices` on a second memory disc, held
+within `Scrap`'s bound.
 
 - **The relay.** A call crosses to the side holding the files as a request
   of `hostfs::protocol`, carried by the kernel's `Host::relay`, and is
@@ -3395,8 +3404,9 @@ beyond it. Tier 1 is built.
   video DMA reaches, physically mapped RAM from `&2000000` for the privileged
   modes alone, each frame by number and the whole repeated through it, the
   chips above it, and the host pages in high ROM. `OS_Byte` 0 answers
-  `RISC OS 3.10 (TAIRiX Bridge)`, `OS_Byte` 129 `&A4`, and `OS_ReadSysInfo`
-  2 IOC, `MEMC1a` and `VIDC1a`; modules keep RISC OS 5.30's versions. Modes 0
+  `RISC OS 3.10 (TAIRiX Bridge)`, `OS_Byte` 129 `&A4`, `OS_ReadSysInfo` 2
+  IOC, `MEMC1a` and `VIDC1a`, and `OS_ReadSysInfo` 9 the name `RISC OS 3.10`
+  with no build date; modules keep RISC OS 5.30's versions. Modes 0
   to 28 are selectable, and no other, since another would program VIDC1's
   timing.
 - **Single-tasking.** A session in machine mode runs one program, with no
@@ -3404,15 +3414,20 @@ beyond it. Tier 1 is built.
   launch is refused. Its window says machine mode, and it ends with its
   program. Its guest is the machine's RAM, half of it the program's slot.
 - **The chips** answer through the guest MMU's device range, which a mapped
-  page always wins, so an access that is not to a chip pays nothing. Tier 1
-  models VIDC1's palette, border and cursor colour registers and MEMC's
-  `Vinit`, `Vstart`, `Vend` and `Cinit`, written from the privileged modes.
+  page always wins, so an access that is not to a chip pays nothing — but for
+  a write to page zero, whose guard on the processor vectors sends every
+  write to the page the slow way. Tier 1 models VIDC1's palette, border and
+  cursor colour registers and MEMC's `Vinit`, `Vstart`, `Vend` and `Cinit`,
+  each address in sixteen-byte units within the half mebibyte video DMA
+  reaches, written from the privileged modes.
   From User mode the I/O space and every write past it abort, as MEMC
   answers them; any mode reaches the ROMs. A store narrower than a word
   carries its value in every lane, as the ARM drives the bus.
 - **Time** is the frame clock at the mode's rate. A colour written takes
   effect from the next frame, and so do the address generators: MEMC loads
   `Vinit` at the vertical sync, and the frame shown is the one latched there.
+  The chips latch each frame as the clock passes it, whatever the program's
+  interrupt mask, as the hardware does.
   A colour, `Vstart` or `Vend` changed twice in one frame is a raster effect,
   which tier 1 refuses. One palette serves `VDU 19` and VIDC1: the drivers'
   later setting of a register stands over a program's earlier write, and a
@@ -3421,23 +3436,32 @@ beyond it. Tier 1 is built.
   video DMA reads it — sixteen bytes at `Vend` and then round from `Vstart` —
   in VIDC1's four bits a channel, the border in its border colour, and the
   pointer in its cursor colours: 32 pixels across a line from where a program
-  last pointed `Cinit`, the drivers' own shape otherwise. Damage follows the
-  frame: a new latch damages every line.
+  last pointed `Cinit`, the drivers' own shape otherwise. A frame whose buffer
+  MEMC latched anew damages every line; otherwise the lines whose memory was
+  stored to, and every line showing memory past screen memory, whose stores
+  the display is not told of.
 - **The boundary.** Every register of the I/O space is named, with the tier
   that models it, or none: IOC whole is tier 2 but its control register's I²C
   lines tier 3, the floppy controller tier 3, Econet and the podules no tier.
   Every other access tier 1 does not model — any register but those above,
   any read of the chips, a write to the processor vectors, physically mapped
-  RAM no part of RISC OS holds — stops the program at its instruction,
-  unexecuted, and the session names it: `it wrote timer 1's go command of IOC
-  at &3200058, which tier 2 of machine mode models`. A stop is recorded
+  RAM no part of RISC OS holds — stops the program at its instruction, its
+  registers as they were before it, and the session names it: `it wrote timer
+  1's go command of IOC at &3200058, which tier 2 of machine mode models`. A
+  block or FPA store stopped part way has stored the words before the refused
+  one, and a swap whose store is refused has made its read. A stop is recorded
   (`MACHINE_BOUNDARY`, 39 005).
-- **Outside machine mode** the chips' absence stops a privileged access to
-  any of their addresses the layout maps nothing at, named the same way,
-  `which only machine mode models`. Where the program ran 26-bit and was
-  handed over, the front end asks whether to run it again in machine mode:
-  it keeps a second descriptor on each handed program (`fd_dup`) until the
-  program's task ends, and hands that to a new machine-mode session.
+- **Outside machine mode** the chips' absence stops a privileged access to any
+  of their addresses the layout maps nothing at, named the same way,
+  `which only machine mode models`. A page the layout maps keeps its own
+  answer, a permission abort included, and so does a stack's guard page, whose
+  overrun faults as it always has. Where the program ran 26-bit and was
+  handed over, the front end asks whether to run it again in machine mode: it
+  keeps a second descriptor on each handed program (`fd_dup`), a document's
+  with its claimant's, until the program's task ends, and hands that to a new
+  machine-mode session, where a document runs by its claimant's `!Run`. A
+  question the desktop will not show is let go at once, and the session's
+  window says so.
 - **Known differences.** A single colour change inside a frame shows from
   the next frame, where hardware would split the frame it lands in. A frame
   no part of RISC OS holds shows as zeros. `OS_ReadMemMapInfo` still answers
@@ -3455,20 +3479,23 @@ the screens' damage ring, and the two sides that speak it. Every message is
 decoded whole against fixed bounds, and the side that reads one that is not
 ends the session.
 
-- **Commands**, from the front end: first and once, the session's start —
-  the guest's RAM, the decoded pages each processor keeps, the slot every
-  launch is given, the real time, the zone's store and name, the keyboard,
-  the desktop font, the pressure band, and the machine machine mode models,
-  whose own RAM bounds the guest's; run and hold, each applied as it
-  comes; an input event for a context; the damage ring's oldest bytes given
-  back; a relay's reply, or its failure; the boot, once; a launch, a new
-  context running a command line of at most 1,023 characters, none a control
-  character, which waits while the session is held; a quit, which ends a
-  context; a context paused or let go on; the pressure band and the desktop
-  font as they change; and the speaker as it stands, or none — its rate, the
-  frames it keeps queued, the frames queued now and every frame it has taken
-  — the latest standing all that counts. No more than `WAITING_MOST` (64)
-  launches and quits are ever unanswered.
+- **Commands**, from the front end: first and once, the session's start — the
+  guest's RAM, the decoded pages each processor keeps, the slot every launch
+  is given, the real time, the zone's store and name, the keyboard, the
+  desktop font, the pressure band, and the platform — the layout 26-bit code
+  shares, RISC OS 5's own for a launch chosen 32-bit, or the machine modelled
+  in machine mode, whose own RAM bounds the guest's; run and hold, each
+  applied as it comes; an input event for a context; the damage ring's oldest
+  bytes given back; a relay's reply, or its failure; the boot, once; a launch,
+  a new context running a command line of at most 1,023 characters, none a
+  control character, on the profile the user chose or else on what its
+  programs declare, given the least slot, 640 KiB, where it runs an
+  application's `!Boot`, which waits while the session is held; a quit, which
+  ends a context; a context paused or let go on; the pressure band and the
+  desktop font as they change; and the speaker as it stands, or none — its
+  rate, the frames it keeps queued, the frames queued now and every frame it
+  has taken — the latest standing all that counts. No more than `WAITING_MOST`
+  (64) launches and quits are ever unanswered.
 - **Events**, from the worker: the input a context has taken in; a launch's
   context, told before its command line runs, or the error that refused a
   launch that made none; a context's screen — its size, eigen factors,
@@ -3639,31 +3666,37 @@ held to the one request the Font Manager makes, and works out the desktop
 font; the settings writer commits the settings.
 
 - **Sessions.** The shared session's window opens as the application starts
-  and asks for the documents folder; its worker starts with the folder as
-  its own disc, or without one where it was refused, which the window says. A
+  and asks for the documents folder; its worker starts with the folder as its
+  own disc, or without one where it was refused, which the window says. A
   launch whose code all lies on the documents folder's volume runs in the
   shared session; one with any from anywhere else, or of no identity, in an
-  isolated session of its own, which ends with its last task, unless the user
-  runs it in the shared session from the window's own command — which
-  isolating every program withdraws. A file handed over is delivered on
-  `Transfer` and run with `*Run`, after the session's boot has ended. A
-  launch handed over before its session has started waits for it and is
-  delivered, in the order it came, once it has; one whose session does not
-  start is named in that session's window.
-- **RISC OS applications.** The desktop hands an application folder over as
-  a subtree, with the resource applications and a document's claimant its
-  launch boots, as one group the front end takes whole or lets go whole
+  isolated session of its own, unless the user runs it in the shared session
+  from the window's own command — which isolating every program withdraws. An
+  isolated session ends once nothing is left to run, its window closing with
+  it unless it ended for a reason to tell — a task's error or stop, an offer
+  to run it in machine mode, or a launch that could not run — which the window
+  then says. A file handed over is delivered on `Transfer` and run with
+  `*Run`, after the session's boot has ended. A launch handed over before its
+  session has started waits for it and is delivered, in the order it came,
+  once it has; one whose session does not start is named in that session's
+  window.
+- **RISC OS applications.** The desktop hands an application folder over as a
+  subtree, with the resource applications and a document's claimant its launch
+  boots, as one group the front end takes whole or lets go whole
   (`tairix_riscos_app::launch`). Each folder becomes a disc of the session's
-  own, the same disc when handed over again; each `!Boot` the session has
-  not yet run runs, its task waited for before the next line, then the
-  application's `!Run` or the document. An isolated session is handed the
-  documents folder's `!Boot.Resources` applications read-only besides.
-  What the user chose for the application travels with the launch: machine
-  mode starts a machine mode session for it, and a processor profile holds
-  for every program its task runs — chosen 32-bit in an isolated session,
-  that session is made in RISC OS 5's own layout. Accepting the offer to run
-  a program again in machine mode remembers that choice for an application
-  the desktop's registry keeps.
+  own, the same disc when handed over again; each `!Boot` the session has not
+  yet run runs, given the least slot, its task waited for before the next
+  line, then the application's `!Run` or the document. A `!Boot` counts as run
+  once its line has, so one refused runs at the folder's next launch. An
+  isolated session is handed the documents folder's `!Boot.Resources`
+  applications read-only besides, in FileCore's order, as many as its discs
+  leave room for. What the user chose for the application, or for a document's
+  claimant, travels with the launch: machine mode starts a machine mode
+  session for it, where a document runs by its claimant's `!Run`, and a
+  processor profile holds for every program its task runs — chosen 32-bit in
+  an isolated session, that session is made in RISC OS 5's own layout.
+  Accepting the offer to run a program again in machine mode remembers that
+  choice for an application the desktop's registry keeps.
 - **The icon bar.** The application's slot offers Info and Quit. Closing
   every window leaves it there; a click on the slot with none open opens the
   shared session's window again, and only Quit ends every session and the

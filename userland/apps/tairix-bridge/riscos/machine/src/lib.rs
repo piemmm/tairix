@@ -15,8 +15,9 @@
 //! palette with the VDU drivers: what a program writes to VIDC1 is what
 //! `VDU 19` sets, and the drivers' own setting of a register stands over a
 //! program's earlier one. A session not in machine mode gets the chips'
-//! absence instead, which stops a program reaching for them so the front
-//! end can offer to run it again in machine mode.
+//! absence instead, which stops a program reaching for them where the
+//! session's layout lays nothing out, so the front end can offer to run it
+//! again in machine mode.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -30,4 +31,3 @@ mod memc;
 mod vidc;
 
 pub use chips::{chips, refusal};
-pub use memc::Video;

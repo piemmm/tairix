@@ -155,6 +155,7 @@ fn run_and_hold_apply_at_once_and_launches_and_quits_are_kept_in_order() {
         serial: 7,
         line: b"Go",
         profile: Some(Bits::Bit32),
+        boots: true,
     });
     port.link.commands.extend([
         launch,
@@ -169,6 +170,7 @@ fn run_and_hold_apply_at_once_and_launches_and_quits_are_kept_in_order() {
             Kept::Launch {
                 serial: 7,
                 profile: Some(Bits::Bit32),
+                boots: true,
                 ..
             },
             Kept::Quit { context: 3 }
@@ -358,6 +360,7 @@ fn a_launch_whose_line_there_is_no_room_to_keep_is_refused() {
         serial: 9,
         line: &LONG,
         profile: None,
+        boots: false,
     }));
     refusing_above(LONG.len() - 1, || port.take_commands(Some(0)));
     assert_eq!(port.end, None);

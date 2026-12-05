@@ -10,7 +10,7 @@ use tairix_riscos_kernel::corpus::StillHost;
 use tairix_riscos_kernel::debugger::corpus::{self, Case, Set, Written, CALIBRATION};
 use tairix_riscos_kernel::memory::layout::RISC_OS_5;
 use tairix_riscos_kernel::memory::policy::Ceiling;
-use tairix_riscos_kernel::os::{Config, Fail, Kernel, Regs};
+use tairix_riscos_kernel::os::{Config, Fail, Kernel, Model, Regs};
 use tairix_riscos_kernel::swi::chunk::DEBUGGER;
 use tairix_riscos_kernel::swi::X;
 
@@ -31,8 +31,10 @@ fn uk_time() -> tairix_tz::Zone<'static> {
 
 fn kernel() -> Kernel {
     let config = Config {
-        layout: &RISC_OS_5,
-        ceiling: Ceiling::derive(64 * 1024 * 1024),
+        model: Model::RiscOs5 {
+            layout: &RISC_OS_5,
+            ceiling: Ceiling::derive(64 * 1024 * 1024),
+        },
         memo_pages: 16,
         host: Box::new(StillHost),
         vdu: None,
@@ -43,7 +45,6 @@ fn kernel() -> Kernel {
         log: &tairix_log::DiscardSink,
         cache_key: tairix_hash::HashSeed::UNKEYED,
         show: None,
-        machine: None,
         chips: None,
     };
     Kernel::new(config).expect("a kernel")

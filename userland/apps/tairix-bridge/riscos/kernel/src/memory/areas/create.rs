@@ -351,6 +351,10 @@ impl Memory {
         }
         let mut flags = normalised(AreaFlags(request.flags));
         let (copies, base) = self.copies(request, flags);
+        // A sparse area's or a pool's pages lie from its base, never below.
+        if copies == Copies::Below && (flags.has(AreaFlags::SPARSE) || flags.has(AreaFlags::PMP)) {
+            return Err(AreaError::BadDynamicAreaOptions);
+        }
         let mut max = self.area_max(request, flags);
         if let (Copies::Below, Some(range)) = (copies, &self.layout.screen) {
             flags.0 &= !AreaFlags::DOUBLY_MAPPED;

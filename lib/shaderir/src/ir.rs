@@ -100,7 +100,7 @@ pub const fn signed(x: u64, bits: u32) -> i64 {
 
 /// A scalar's first word: all of one of 32 bits or fewer.
 #[must_use]
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     reason = "a register word is the low half of a lane's value"
 )]
@@ -1337,6 +1337,216 @@ pub enum Inst {
     },
     /// A memory barrier.
     Fence(Order),
+}
+
+impl Inst {
+    /// Each register it names, with whether it defines it: an access
+    /// chain's step indices from `steps`, an image operation's operands
+    /// from `images`.
+    #[expect(clippy::too_many_lines, reason = "one arm per instruction")]
+    pub fn visit(
+        &mut self,
+        (steps, images): (&mut [Step], &mut [Image]),
+        f: &mut dyn FnMut(&mut Reg, bool),
+    ) {
+        match self {
+            Inst::Copy { dst, src, .. } => {
+                f(src, false);
+                f(dst, true);
+            }
+            Inst::Zero { dst, .. } => f(dst, true),
+            Inst::Map1 { dst, a, .. }
+            | Inst::Convert { dst, a, .. }
+            | Inst::AnyAll { dst, a, .. }
+            | Inst::Pack { dst, a, .. }
+            | Inst::Derivative { dst, a, .. } => {
+                f(a, false);
+                f(dst, true);
+            }
+            Inst::Map2 { dst, a, b, .. }
+            | Inst::Shift { dst, a, b, .. }
+            | Inst::Compare { dst, a, b, .. }
+            | Inst::Ldexp { dst, a, b, .. }
+            | Inst::Group { dst, a, b, .. } => {
+                f(a, false);
+                f(b, false);
+                f(dst, true);
+            }
+            Inst::Map3 { dst, a, b, c, .. } | Inst::Linear { dst, a, b, c, .. } => {
+                f(a, false);
+                f(b, false);
+                f(c, false);
+                f(dst, true);
+            }
+            Inst::Select {
+                dst, cond, a, b, ..
+            } => {
+                f(cond, false);
+                f(a, false);
+                f(b, false);
+                f(dst, true);
+            }
+            Inst::Wide {
+                dst, second, a, b, ..
+            } => {
+                f(a, false);
+                f(b, false);
+                f(dst, true);
+                f(second, true);
+            }
+            Inst::BitField {
+                dst,
+                base,
+                insert,
+                offset,
+                bits,
+                ..
+            } => {
+                f(base, false);
+                f(insert, false);
+                f(offset, false);
+                f(bits, false);
+                f(dst, true);
+            }
+            Inst::Extract {
+                dst, vector, index, ..
+            } => {
+                f(vector, false);
+                f(index, false);
+                f(dst, true);
+            }
+            Inst::Insert {
+                dst,
+                vector,
+                value,
+                index,
+                ..
+            } => {
+                f(vector, false);
+                f(value, false);
+                f(index, false);
+                f(dst, true);
+            }
+            Inst::Chain {
+                dst,
+                base,
+                steps: range,
+            } => {
+                f(base, false);
+                if let Some(steps) = steps.get_mut(range.0 as usize..range.1 as usize) {
+                    for step in steps {
+                        match step {
+                            Step::Index { index, .. } | Step::Element { index, .. } => {
+                                f(index, false);
+                            }
+                            Step::Bytes(_) => {}
+                        }
+                    }
+                }
+                f(dst, true);
+            }
+            Inst::Load { dst, ptr, .. } | Inst::ArrayLength { dst, ptr, .. } => {
+                f(ptr, false);
+                f(dst, true);
+            }
+            Inst::Store { src, ptr, .. } => {
+                f(src, false);
+                f(ptr, false);
+            }
+            Inst::Atomic { ptr, dst, a, b, .. } => {
+                f(ptr, false);
+                f(a, false);
+                f(b, false);
+                f(dst, true);
+            }
+            Inst::TexelPointer {
+                dst,
+                handle,
+                coord,
+                sample,
+                ..
+            } => {
+                f(handle, false);
+                f(coord, false);
+                f(sample, false);
+                f(dst, true);
+            }
+            Inst::Image(at) => {
+                if let Some(image) = images.get_mut(*at as usize) {
+                    image.visit(f);
+                }
+            }
+            Inst::Fence(_) => {}
+        }
+    }
+}
+
+impl Image {
+    /// Each register it reads.
+    fn visit(&mut self, f: &mut dyn FnMut(&mut Reg, bool)) {
+        f(&mut self.handle, false);
+        f(&mut self.coord, false);
+        let o = &mut self.operands;
+        for reg in [
+            &mut o.dref,
+            &mut o.bias,
+            &mut o.lod,
+            &mut o.offset,
+            &mut o.offsets,
+            &mut o.sample,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            f(reg, false);
+        }
+        if let Some((x, y)) = &mut o.grad {
+            f(x, false);
+            f(y, false);
+        }
+        match &mut self.op {
+            ImageOp::Write { texel, .. }
+            | ImageOp::Gather {
+                component: Some(texel),
+                ..
+            } => f(texel, false),
+            ImageOp::QuerySizeLod { lod } => f(lod, false),
+            _ => {}
+        }
+        if !matches!(self.op, ImageOp::Write { .. }) {
+            f(&mut self.dst, true);
+        }
+    }
+}
+
+impl Term {
+    /// Each register it names, with whether it defines it: an edge's
+    /// copies define their destinations.
+    pub fn visit(&mut self, f: &mut dyn FnMut(&mut Reg, bool)) {
+        let edge = |e: &mut Edge, f: &mut dyn FnMut(&mut Reg, bool)| {
+            for m in &mut e.copies {
+                f(&mut m.from, false);
+                f(&mut m.to, true);
+            }
+        };
+        match self {
+            Term::Branch(e) | Term::Barrier(e) => edge(e, f),
+            Term::Conditional { cond, then, other } => {
+                f(cond, false);
+                edge(then, f);
+                edge(other, f);
+            }
+            Term::Switch {
+                selector, edges, ..
+            } => {
+                f(selector, false);
+                for e in edges {
+                    edge(e, f);
+                }
+            }
+            Term::Exit | Term::Kill => {}
+        }
+    }
 }
 
 /// A block: its instructions, then where its lanes go.

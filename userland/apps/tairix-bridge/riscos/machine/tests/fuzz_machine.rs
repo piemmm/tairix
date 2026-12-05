@@ -3,14 +3,18 @@
 //! from supervisor mode across the chips' space — VIDC1's every register
 //! slot, MEMC's address generators, IOC's banks, the ROMs and the address
 //! translator — the processor vectors and physically mapped RAM, frames
-//! waited for between them; and what the screen window shows read after.
+//! waited for between them; the screen in a mode of each of VIDC1's depths,
+//! its memory grown and its display started anywhere in it; and what the
+//! screen window shows read after.
 //!
 //! The invariants:
 //!
-//! * nothing panics, and a program ends, or stops at one of its own
+//! * nothing panics or spins, and a program ends, or stops at one of its own
 //!   accesses;
-//! * a stop names the register its access reached, by the boundary's
-//!   table, reading or writing as the access did, its text saying so;
+//! * a stop names the register the boundary's table names for the word its
+//!   access reached, with the value the bus carried, reading or writing as
+//!   the access did, for a reason that register can be refused for, its
+//!   text saying so;
 //! * the screen window's lines, damage and pointer answer after every run.
 //!
 //! Inputs are drawn from a per-run-seeded `Prng`; the smoke sweep runs on a
@@ -19,12 +23,17 @@
 
 mod common;
 
-use common::{archimedes, run, screen_base, AWAIT_FRAME, ENTER_OS, EXIT, RESULTS};
+use common::{
+    archimedes, call, run, screen_base, screen_size, vdu, AWAIT_FRAME, ENTER_OS, EXIT, RESULTS,
+};
 use tairix_fuzzseed::Prng;
 use tairix_riscos_arm::cpu::Unmodelled;
+use tairix_riscos_arm::mmu::PAGE_SIZE;
 use tairix_riscos_filing::session::Session;
+use tairix_riscos_kernel::memory::layout::MEMC_SCREEN_MOST;
 use tairix_riscos_kernel::os::{Ended, Outcome};
-use tairix_riscos_machine::boundary::{register_at, Register};
+use tairix_riscos_kernel::swi::os::{CHANGE_DYNAMIC_AREA, WORD};
+use tairix_riscos_machine::boundary::{place, register_at, Kind, Register, Tier, Why};
 
 /// Runs a plain `cargo test` makes of the sweep.
 const SMOKE_RUNS: u64 = 24;
@@ -37,13 +46,10 @@ const NEXT: u32 = 0xE8BC_0003;
 const STORES: [u32; 2] = [0xE580_1000, 0xE5C0_1000];
 const LOADS: [u32; 2] = [0xE590_1000, 0xE5D0_1000];
 
-/// The chips' space, the processor vectors and physically mapped RAM.
-const CHIPS: core::ops::Range<u32> = 0x0300_0000..0x0400_0000;
-const VECTORS: u32 = 0x20;
-const PHYSICAL: u32 = 0x0200_0000;
-/// Where VIDC1 is written, and MEMC's address generators.
-const VIDC: core::ops::Range<u32> = 0x0340_0000..0x0360_0000;
-const GENERATORS: u32 = 0x0360_0000;
+/// Modes of each depth VIDC1 shows, one showing each pixel twice.
+const MODES: [u8; 7] = [0, 1, 2, 9, 12, 13, 15];
+/// Where a run tells the VDU drivers where to show the screen from.
+const BASES: u32 = 0xA000;
 
 /// One access a program makes.
 #[derive(Clone, Copy, Debug)]
@@ -60,13 +66,14 @@ struct Access {
 /// writing a frame the kernel holds would change the kernel's memory.
 fn access(rng: &mut Prng, screen: u32) -> Access {
     let write = rng.below(3) != 0;
+    let span = |range: &core::ops::Range<u32>| range.end - range.start;
     let address = match rng.below(8) {
-        0 | 1 => VIDC.start + rng.next_u32() % (VIDC.end - VIDC.start),
-        2 | 3 => GENERATORS + rng.next_u32() % 0x10_0000 / 4 * 4,
-        4 => rng.next_u32() % VECTORS,
-        5 if write => PHYSICAL + rng.next_u32() % screen,
-        5 => PHYSICAL + rng.next_u32() % 0x0100_0000,
-        _ => CHIPS.start + rng.next_u32() % (CHIPS.end - CHIPS.start),
+        0 | 1 => place::VIDC.start + rng.next_u32() % span(&place::VIDC),
+        2 | 3 => place::MEMC.start + rng.next_u32() % 0x10_0000 / 4 * 4,
+        4 => rng.next_u32() % place::VECTORS.end,
+        5 if write => place::PHYSICAL.start + rng.next_u32() % screen,
+        5 => place::PHYSICAL.start + rng.next_u32() % span(&place::PHYSICAL),
+        _ => place::CHIPS.start + rng.next_u32() % span(&place::CHIPS),
     };
     let value = match rng.below(3) {
         0 => (u32::from(rng.next_u8() & 0x3F) << 26) | (rng.next_u32() & 0x1FFF),
@@ -80,10 +87,43 @@ fn access(rng: &mut Prng, screen: u32) -> Access {
     }
 }
 
-/// The program making `accesses` in supervisor mode, a frame waited for
-/// after each where `frames` says, its table at R12.
+/// What the data bus carries for `access`: a byte store's value in every
+/// lane, as the ARM drives it.
+const fn on_the_bus(access: &Access) -> u32 {
+    if access.byte {
+        (access.value & 0xFF) * 0x0101_0101
+    } else {
+        access.value
+    }
+}
+
+/// The screen in a mode the run picks, its memory grown by some of what it
+/// may yet have, and shown from any byte of it: the bytes it holds.
+fn vary_screen(session: &mut Session, rng: &mut Prng) -> u32 {
+    vdu(session, &[22, *rng.pick(&MODES)]);
+    let room = (MEMC_SCREEN_MOST - screen_size(session)) / PAGE_SIZE;
+    let pages = rng.next_u32() % (room + 1);
+    if pages > 0 {
+        call(session, CHANGE_DYNAMIC_AREA, &[2, pages * PAGE_SIZE]);
+    }
+    let size = screen_size(session);
+    let mut block = [2; 5];
+    block[1..].copy_from_slice(&(rng.next_u32() % size).to_le_bytes());
+    session
+        .kernel
+        .os()
+        .write_bytes(BASES, &block)
+        .expect("the block");
+    call(session, WORD, &[22, BASES]);
+    size
+}
+
+/// The program making `accesses` in supervisor mode once a frame has
+/// latched the screen, a frame waited for after each where `frames` says,
+/// its table at R12.
 fn program(accesses: &[Access], frames: &[bool]) -> Vec<u32> {
-    let mut code = vec![ENTER_OS];
+    let mut code = AWAIT_FRAME.to_vec();
+    code.push(ENTER_OS);
     for (access, &frame) in accesses.iter().zip(frames) {
         code.push(NEXT);
         let ops = if access.write { STORES } else { LOADS };
@@ -97,15 +137,18 @@ fn program(accesses: &[Access], frames: &[bool]) -> Vec<u32> {
 }
 
 /// That a stop at `address` came from one of `accesses`, and names the
-/// register the boundary's table names there.
+/// register the boundary's table names for the word reached, with a reason
+/// it can have.
 fn check_stop(session: &mut Session, accesses: &[Access], address: u32, write: bool) {
-    let Some(made) = accesses
+    let made: Vec<&Access> = accesses
         .iter()
-        .find(|access| access.address == address && access.write == write)
-    else {
-        panic!("a stop at &{address:X} no access made: {accesses:?}");
-    };
-    let refusal = tairix_riscos_machine::refusal(&mut session.kernel.os(), address, write, true)
+        .filter(|access| access.address == address && access.write == write)
+        .collect();
+    assert!(
+        !made.is_empty(),
+        "a stop at &{address:X} no access made: {accesses:?}"
+    );
+    let refusal = tairix_riscos_machine::refusal(&mut session.kernel.os(), address, write)
         .unwrap_or_else(|| panic!("no refusal for {made:?}"));
     assert_eq!(
         (refusal.address, refusal.write),
@@ -114,12 +157,22 @@ fn check_stop(session: &mut Session, accesses: &[Access], address: u32, write: b
     );
     let register = refusal.register;
     assert_eq!(
-        Register::checked(register.kind, register.number),
+        Register::checked(register.kind(), register.number()),
         Some(register),
         "{made:?}"
     );
-    let named = register_at(address, write, 0).unwrap_or_else(|| panic!("{made:?} names nothing"));
-    assert_eq!(register.kind.chip(), named.kind.chip(), "{made:?}");
+    assert!(
+        made.iter()
+            .any(|access| register_at(address & !3, write, on_the_bus(access)) == Some(register)),
+        "{refusal:?}, for none of {made:?}"
+    );
+    let tier_1 = write && register.tier() == Some(Tier::One);
+    let fits = match refusal.why {
+        Why::RasterEffect => tier_1 && !matches!(register.kind(), Kind::Vinit | Kind::Cinit),
+        Why::NotModelled => !tier_1,
+        Why::NotMachineMode => false,
+    };
+    assert!(fits, "{refusal:?} for {made:?}");
     let text = refusal.to_string();
     let verb = if write { "it wrote " } else { "it read " };
     assert!(text.starts_with(verb), "{made:?}: {text}");
@@ -162,10 +215,10 @@ fn hostile_accesses_to_the_chips_are_answered_or_stop_naming_the_register() {
             _ => {}
         }
         let mut session = archimedes();
-        let screen = 0x1_4000;
+        let screen = vary_screen(&mut session, &mut rng);
         assert!(
-            screen_base(&mut session) + screen <= PHYSICAL,
-            "mode 12's frames"
+            screen_base(&mut session) + screen <= place::PHYSICAL.start,
+            "the screen's frames"
         );
         let count = 1 + rng.below(ACCESSES_MOST);
         let accesses: Vec<Access> = (0..count).map(|_| access(&mut rng, screen)).collect();

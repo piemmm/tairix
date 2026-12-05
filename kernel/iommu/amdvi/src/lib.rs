@@ -646,7 +646,7 @@ impl<R: Registers> IommuUnit for AmdViUnit<'_, R> {
         self.flush_all()
     }
 
-    fn create_domain(&self) -> Result<DomainId, IommuError> {
+    fn create_domain(&self, _aperture: u64) -> Result<DomainId, IommuError> {
         let table = IoPageTable::new(HostTables, LEVELS, self.memory, REACH)?;
         let mut life = self.lifecycle.lock();
         let id = life.ids.take_sixteen_bits()?;

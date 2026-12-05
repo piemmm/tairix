@@ -449,10 +449,12 @@ transport's own error, never a fabricated empty table: "no arrays" and
 state, gated and audited like `IRQ_LIST`, since which devices a unit
 confines and how often they fault is hardware topology. `DMA_UNITS` answers
 one `DmaUnitRecord` per discovered unit, those translating in discovery
-order and then those stranded with why (unmatched, no registers, failed, or
+order and then those stranded with why (unmatched, no registers, failed,
 unsnooped — its node does not say it snoops the CPU's caches, through which
-its tables are kept):
-its family, how it raises its faults, where its translations live, the
+its tables are kept — or unheld, a unit inside its master whose reset no
+reset the kernel holds names):
+its family, how it raises its faults (on a wire, as a message, unheard, or at
+its owner's requests for a unit whose master's interrupt is its driver's), where its translations live, the
 owners and firmware streams it holds, and its faults recorded, dropped past
 its budget, and the streams a storm silenced, all since boot. A malformed
 firmware table of units answers one record of its family under the tree's

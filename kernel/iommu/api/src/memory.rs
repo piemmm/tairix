@@ -1,7 +1,8 @@
 //! The memory a family's tables live in, and the ordering that makes what the
 //! CPU wrote there visible to the unit's walker.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::marker::PhantomData;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use tairix_arch_api::{PageTableFrames, PAGE_TABLE_ENTRIES};
 
@@ -55,6 +56,36 @@ impl Block {
     #[must_use]
     pub const fn words(&self) -> usize {
         PAGE_TABLE_ENTRIES << self.order
+    }
+}
+
+/// A block of its [`TableMemory`] for a unit whose tables are made of 4-byte
+/// entries, reached only as those entries: never also by word, which no
+/// access of another size may race.
+///
+/// Only [`TableMemory::alloc_block32`] makes one.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Block32 {
+    block: Block,
+}
+
+impl Block32 {
+    /// The physical address the unit is told the block is at.
+    #[must_use]
+    pub const fn phys(&self) -> u64 {
+        self.block.phys
+    }
+
+    /// The block holds `2^order` frames.
+    #[must_use]
+    pub const fn order(&self) -> u32 {
+        self.block.order
+    }
+
+    /// The 4-byte entries it holds.
+    #[must_use]
+    pub const fn entries(&self) -> usize {
+        self.block.words() * 2
     }
 }
 
@@ -185,6 +216,47 @@ impl<'f> TableMemory<'f> {
         self.publish_at(block.phys, first, count);
     }
 
+    /// A zeroed block of `2^order` contiguous frames of 4-byte entries, as
+    /// [`Self::alloc_block`] makes one of words.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::alloc_block`].
+    pub fn alloc_block32(&self, order: u32) -> Result<Block32, IommuError> {
+        self.alloc_block(order).map(|block| Block32 { block })
+    }
+
+    /// Give `block` back to its frames, as [`Self::free_block`] does.
+    pub fn free_block32(&self, block: Block32) {
+        self.free_block(block.block);
+    }
+
+    /// `block`'s entries, its address resolved once for a run of reads and
+    /// stores.
+    ///
+    /// # Errors
+    ///
+    /// [`IommuError::Hardware`] for a block its source no longer reaches.
+    pub fn entries32<'a>(&'a self, block: &'a Block32) -> Result<Entries32<'a>, IommuError> {
+        let words = self
+            .frames
+            .block_at(block.phys(), block.order())
+            .ok_or(IommuError::Hardware)?;
+        Ok(Entries32 {
+            entries: words.cast::<u32>(),
+            len: block.entries(),
+            held: PhantomData,
+        })
+    }
+
+    /// Write entries `[first, first + count)` of `block` back to memory for a
+    /// unit that does not snoop.
+    pub fn publish_block32(&self, block: &Block32, first: usize, count: usize) {
+        if let Some(coherence) = self.coherence {
+            coherence.write_back(block.phys() + (first as u64) * 4, count * 4);
+        }
+    }
+
     fn block_words(&self, block: &Block, index: usize) -> Result<*mut u64, IommuError> {
         if index >= block.words() {
             return Err(IommuError::Hardware);
@@ -253,6 +325,59 @@ impl<'f> TableMemory<'f> {
     }
 }
 
+/// A [`Block32`]'s entries, which the borrow keeps from being freed.
+pub struct Entries32<'a> {
+    entries: *mut u32,
+    len: usize,
+    held: PhantomData<&'a Block32>,
+}
+
+impl Entries32<'_> {
+    /// Entry `index`.
+    ///
+    /// # Errors
+    ///
+    /// [`IommuError::Hardware`] for an index past the block.
+    pub fn read(&self, index: usize) -> Result<u32, IommuError> {
+        let entry = self.entry(index)?;
+        // SAFETY: `entry` lies inside a live `Block32` of this memory's, which
+        // is reached only as 4-byte entries.
+        Ok(unsafe { entry32(entry) }.load(Ordering::Relaxed))
+    }
+
+    /// Store `value` whole at entry `index`. A unit that does not snoop sees
+    /// it once [`TableMemory::publish_block32`] covers it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read`].
+    pub fn write(&self, index: usize, value: u32) -> Result<(), IommuError> {
+        let entry = self.entry(index)?;
+        // SAFETY: as `read`.
+        unsafe { entry32(entry) }.store(value, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn entry(&self, index: usize) -> Result<*mut u32, IommuError> {
+        if index < self.len {
+            Ok(self.entries.wrapping_add(index))
+        } else {
+            Err(IommuError::Hardware)
+        }
+    }
+}
+
+/// The 4-byte entry at `entry`, reached atomically as [`word`] reaches a
+/// word.
+///
+/// # Safety
+///
+/// As [`word`], for a 4-byte entry.
+unsafe fn entry32<'a>(entry: *mut u32) -> &'a AtomicU32 {
+    // SAFETY: the caller's contract is `from_ptr`'s.
+    unsafe { AtomicU32::from_ptr(entry) }
+}
+
 /// The table word at `word`, reached atomically: a CPU access never races
 /// another into a data race, and a walker never reads half of a store.
 ///
@@ -319,6 +444,69 @@ mod tests {
         );
         memory.free_block(block);
         assert_eq!(frames.word(0x1_0000_2000), None, "freed");
+    }
+
+    #[test]
+    fn a_block_of_32_bit_entries_is_read_where_the_unit_reads_each() {
+        let frames = HostFrames::new(0x1_0000_0000);
+        let memory = TableMemory::new(&frames, None);
+        let block = memory.alloc_block32(1).unwrap();
+        assert_eq!(block.entries(), 4 * PAGE_TABLE_ENTRIES);
+        let entries = memory.entries32(&block).unwrap();
+        entries.write(5, 0xDEAD_BEEF).unwrap();
+        entries.write(4, 0x0123_4567).unwrap();
+        assert_eq!(entries.read(5), Ok(0xDEAD_BEEF));
+        assert_eq!(
+            frames.word(block.phys() + 16),
+            Some(0xDEAD_BEEF_0123_4567),
+            "entry 4 the low half of the word the unit reads, 5 the high"
+        );
+        let last = block.entries() - 1;
+        assert_eq!(entries.read(last), Ok(0));
+        assert_eq!(
+            entries.write(last + 1, 1),
+            Err(IommuError::Hardware),
+            "an entry past the block is refused"
+        );
+        assert_eq!(entries.read(last + 1), Err(IommuError::Hardware));
+        memory.free_block32(block);
+        assert_eq!(frames.live_blocks(), 0, "freed");
+    }
+
+    /// Hands out blocks it then cannot reach, as a source whose direct map
+    /// lost them would.
+    struct Unreachable(HostFrames);
+
+    impl PageTableFrames for Unreachable {
+        fn alloc_table(&self) -> Option<tairix_arch_api::TableFrame> {
+            self.0.alloc_table()
+        }
+
+        fn table_at(&self, phys: u64) -> Option<*mut [u64; PAGE_TABLE_ENTRIES]> {
+            self.0.table_at(phys)
+        }
+
+        fn free_table(&self, phys: u64) {
+            self.0.free_table(phys);
+        }
+
+        fn alloc_block(&self, order: u32) -> Option<u64> {
+            self.0.alloc_block(order)
+        }
+
+        fn free_block(&self, phys: u64, order: u32) {
+            self.0.free_block(phys, order);
+        }
+    }
+
+    #[test]
+    fn a_block_its_source_no_longer_reaches_is_refused_as_entries() {
+        let frames = Unreachable(HostFrames::new(0x1_0000_0000));
+        let memory = TableMemory::new(&frames, None);
+        let block = memory.alloc_block32(0).unwrap();
+        assert_eq!(memory.entries32(&block).err(), Some(IommuError::Hardware));
+        memory.free_block32(block);
+        assert_eq!(frames.0.live_blocks(), 0);
     }
 
     #[test]

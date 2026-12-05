@@ -183,12 +183,53 @@ pub trait Host {
     fn debug_refused(&mut self, _why: &'static str) {}
 }
 
+/// What a session models: RISC OS 5 in a layout of its own, its guest given
+/// a ceiling's RAM, or a machine in machine mode, whose layout, RAM and
+/// release are its own.
+#[derive(Clone, Copy, Debug)]
+pub enum Model {
+    /// RISC OS 5.
+    RiscOs5 {
+        /// The address space's layout.
+        layout: &'static Layout,
+        /// The RAM the guest has.
+        ceiling: Ceiling,
+    },
+    /// Machine mode, modelling this machine.
+    Machine(crate::machine::Machine),
+}
+
+impl Model {
+    /// The layout its address space is made in.
+    #[must_use]
+    pub const fn layout(self) -> &'static Layout {
+        match self {
+            Self::RiscOs5 { layout, .. } => layout,
+            Self::Machine(machine) => machine.layout(),
+        }
+    }
+
+    /// The RAM its guest has, none where no ceiling holds it.
+    fn ceiling(self) -> Option<Ceiling> {
+        match self {
+            Self::RiscOs5 { ceiling, .. } => Some(ceiling),
+            Self::Machine(machine) => Ceiling::of_pages(machine.ram_pages()),
+        }
+    }
+
+    /// The machine machine mode models, none for RISC OS 5.
+    const fn machine(self) -> Option<crate::machine::Machine> {
+        match self {
+            Self::RiscOs5 { .. } => None,
+            Self::Machine(machine) => Some(machine),
+        }
+    }
+}
+
 /// What a session is made with.
 pub struct Config {
-    /// The address space's layout.
-    pub layout: &'static Layout,
-    /// The RAM the guest has.
-    pub ceiling: Ceiling,
+    /// What it models.
+    pub model: Model,
     /// Decoded pages each processor keeps: the memory policy's share for
     /// them.
     pub memo_pages: usize,
@@ -215,9 +256,6 @@ pub struct Config {
     /// the clock, the guest drawing nothing more until it is woken: shows
     /// what it has drawn.
     pub show: Option<Show>,
-    /// The machine the session models in machine mode, whose release its
-    /// software is told it runs.
-    pub machine: Option<crate::machine::Machine>,
     /// The chips that answer where the layout maps nothing.
     pub chips: Option<crate::machine::Chips>,
 }
@@ -502,7 +540,8 @@ impl Kernel {
     /// A session's kernel: its address space laid out, its heaps made, its
     /// state as RISC OS 5's is at reset, with no task yet.
     pub fn new(config: Config) -> Result<Self, BootError> {
-        let mut memory = Memory::new(config.layout, config.ceiling)?;
+        let layout = config.model.layout();
+        let mut memory = Memory::new(layout, config.model.ceiling().ok_or(BootError::NoMemory)?)?;
         let chips = crate::machine::attach(&mut memory, config.chips)?;
         let builtins = crate::module::arranged(config.modules)?;
         let routines = crate::host::install(&mut memory, crate::module::entry_count(&builtins))?;
@@ -512,7 +551,7 @@ impl Kernel {
         })?;
         let rom_resources = crate::resources::install(&mut memory, &builtins)?;
         let dictionaries = crate::dictionary::install(&mut memory)?;
-        let bits = config.layout.kernel_bits();
+        let bits = layout.kernel_bits();
         let mut host = config.host;
         let locale = crate::territory::uk::locale(config.zone, host.real_time());
         let world = World {
@@ -594,7 +633,7 @@ impl Kernel {
             show: config.show,
             sound: None,
             probe: crate::probe::Probe::new(),
-            machine: config.machine,
+            machine: config.model.machine(),
             chips,
         };
         let mut kernel = Self { memory, world };
@@ -645,11 +684,17 @@ impl Kernel {
         let expansion = claim(&mut os, len32(crate::cli::LONGEST))?;
         os.world.cli = crate::cli::State::at(ring, expansion);
         os.world.env = os.environment_at_reset(buffers);
+        let release = os.release_answers();
+        let name = release.name();
         for (slot, text) in [
-            (0, crate::release::OS_NAME),
-            (1, crate::release::BUILD_DATE),
-            (2, crate::release::PLATFORM),
+            (0, Some(&name[..])),
+            (1, release.built),
+            (2, Some(crate::release::PLATFORM)),
         ] {
+            // A string the release does not give is left nought.
+            let Some(text) = text else {
+                continue;
+            };
             let at = claim(&mut os, len32(text.len()) + 1)?;
             os.write_terminated(at, text, 0, text.len() + 1)
                 .map_err(|_| BootError::NoMemory)?;

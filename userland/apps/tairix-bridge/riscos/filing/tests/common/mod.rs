@@ -10,21 +10,19 @@ pub mod served;
 
 use tairix_riscos_filing::filecore::{code, numbered};
 use tairix_riscos_filing::ramfs;
+use tairix_riscos_filing::session::RAM_MOST;
 use tairix_riscos_kernel::corpus::StillHost;
 use tairix_riscos_kernel::memory::layout::{Layout, RISC_OS_5, SHARED};
 use tairix_riscos_kernel::memory::policy::Ceiling;
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::memory::RAM_DISC as AREA;
-use tairix_riscos_kernel::os::{Config, Fail, Host, Kernel, Os, Outcome, Regs};
+use tairix_riscos_kernel::os::{Config, Fail, Host, Kernel, Model, Os, Outcome, Regs};
 use tairix_riscos_kernel::swi::os::{CHANGE_DYNAMIC_AREA, CLI, FILE, GET_ENV};
 use tairix_riscos_kernel::swi::X;
 
 /// FileCore's "not found" as RamFS reports it: FileCore's errors beside
 /// RamFS's number.
 pub const FILECORE_NOT_FOUND: u32 = numbered(ramfs::NUMBER as u32, code::NOT_FOUND);
-
-/// The RAM a test's session may grow to.
-const RAM: u64 = 256 * 1024 * 1024;
 
 /// A session booted afresh with this crate's modules.
 pub fn kernel() -> Kernel {
@@ -33,7 +31,7 @@ pub fn kernel() -> Kernel {
 
 /// As [`kernel`], on `host`.
 pub fn kernel_on(host: Box<dyn Host>) -> Kernel {
-    configured(host, RAM, &RISC_OS_5)
+    configured(host, RAM_MOST, &RISC_OS_5)
 }
 
 /// As [`kernel`], in a machine of `bytes`.
@@ -43,13 +41,15 @@ pub fn kernel_in(bytes: u64) -> Kernel {
 
 /// As [`kernel`], in the shared session's layout, which admits 26-bit code.
 pub fn kernel_shared() -> Kernel {
-    configured(Box::new(StillHost), RAM, &SHARED)
+    configured(Box::new(StillHost), RAM_MOST, &SHARED)
 }
 
 fn configured(host: Box<dyn Host>, bytes: u64, layout: &'static Layout) -> Kernel {
     let config = Config {
-        layout,
-        ceiling: Ceiling::derive(bytes),
+        model: Model::RiscOs5 {
+            layout,
+            ceiling: Ceiling::derive(bytes),
+        },
         memo_pages: 16,
         host,
         vdu: None,
@@ -60,7 +60,6 @@ fn configured(host: Box<dyn Host>, bytes: u64, layout: &'static Layout) -> Kerne
         log: &tairix_log::DiscardSink,
         cache_key: tairix_hash::HashSeed::UNKEYED,
         show: None,
-        machine: None,
         chips: None,
     };
     Kernel::new(config).expect("a kernel")

@@ -1,7 +1,8 @@
 //! The file worker: each session's worker started, the documents folder, the
-//! zone store and each launch handed over redeemed. Each waits on the
-//! filesystem, the sysinfo service or a spawn, so none runs on the window
-//! loop. A session's HostFS is served on a worker of its own (`hostfs`).
+//! zone store and each launch handed over redeemed, and what the window loop
+//! lets go closed. Each waits on the filesystem, the sysinfo service or a
+//! spawn, so none runs on the window loop. A session's HostFS is served on a
+//! worker of its own (`hostfs`).
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -23,9 +24,11 @@ use tairix_riscos_app::begin;
 use tairix_riscos_app::kept::SessionId;
 use tairix_riscos_app::launch::{self, Line, Rooted, Runs};
 use tairix_riscos_app::memory::{Plan, Unplanned};
+use tairix_riscos_app::opening::{Granted, GrantedApp, GrantedRun};
 use tairix_riscos_app::provenance::Volume;
+use tairix_riscos_filing::boot::RESOURCES;
 use tairix_riscos_filing::hostfs::protocol::{Refusal, ROOTS_MOST};
-use tairix_riscos_filing::hostfs::server::{Adding, Given, Server, ENTRIES_BOUND};
+use tairix_riscos_filing::hostfs::server::{find, Adding, Given, Server, Unrooted, ENTRIES_BOUND};
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_session::protocol::{Platform, ZONE_STORE_MOST};
@@ -47,10 +50,6 @@ pub const JOBS: usize = 8;
 
 /// The name the user's own disc has: the documents folder's.
 const OWN_DISC: &str = "RISC OS";
-
-/// The folder of the boot application that holds the applications booted
-/// with it.
-const RESOURCES: &[u8] = b"Resources";
 
 /// The most of the documents folder's boot resources an isolated session is
 /// handed: the roots a session holds less `Transfer` and the most one launch
@@ -136,33 +135,68 @@ impl HandedApp {
 
 /// What a launch runs last.
 pub enum Running {
-    /// A file, run by `*Run`.
-    File(Handed),
+    /// A file, run by `*Run` after what its claimant's `!Boot` set, or in
+    /// machine mode by its claimant's `!Run`.
+    File {
+        /// The file.
+        file: Handed,
+        /// The application claiming it, where one does.
+        claimant: Option<HandedApp>,
+    },
     /// An application, by its `!Run`.
     Application(HandedApp),
 }
 
 impl Running {
-    /// The volume it is on.
-    pub const fn volume(&self) -> Volume {
-        match self {
-            Self::File(handed) => handed.volume,
-            Self::Application(app) => app.node.volume,
+    /// A file run with no claimant.
+    const fn file(file: Handed) -> Self {
+        Self::File {
+            file,
+            claimant: None,
         }
+    }
+
+    /// The application whose code runs it: its own, or a document's
+    /// claimant.
+    pub const fn program(&self) -> Option<&HandedApp> {
+        match self {
+            Self::Application(app)
+            | Self::File {
+                claimant: Some(app),
+                ..
+            } => Some(app),
+            Self::File { claimant: None, .. } => None,
+        }
+    }
+
+    /// The volume of each folder and file whose code it runs.
+    fn volumes(&self) -> impl Iterator<Item = Volume> + '_ {
+        let file = match self {
+            Self::File { file, .. } => Some(file.volume),
+            Self::Application(_) => None,
+        };
+        file.into_iter()
+            .chain(self.program().map(|app| app.node.volume))
     }
 
     /// Its name.
     pub fn name(&self) -> &str {
         match self {
-            Self::File(handed) => &handed.name,
+            Self::File { file, .. } => &file.name,
             Self::Application(app) => &app.name,
         }
     }
 
-    /// As [`Handed::again`].
+    /// As [`Handed::again`], a document's claimant with it.
     fn again(&self) -> Option<Self> {
         Some(match self {
-            Self::File(handed) => Self::File(handed.again()?),
+            Self::File { file, claimant } => Self::File {
+                file: file.again()?,
+                claimant: match claimant {
+                    Some(app) => Some(app.again()?),
+                    None => None,
+                },
+            },
             Self::Application(app) => Self::Application(app.again()?),
         })
     }
@@ -190,103 +224,23 @@ impl Launch {
         self.booted
             .iter()
             .map(|app| app.node.volume)
-            .chain(core::iter::once(self.runs.volume()))
+            .chain(self.runs.volumes())
     }
 
-    /// The machine the user chose to run its application on.
-    pub const fn machine(&self) -> Option<RiscOsMachine> {
-        match &self.runs {
-            Running::Application(app) => app.choices.machine,
-            Running::File(_) => None,
-        }
+    /// The machine the user chose to run what it runs on: its application's
+    /// choice, or its document's claimant's.
+    pub fn machine(&self) -> Option<RiscOsMachine> {
+        self.runs.program().and_then(|app| app.choices.machine)
     }
 
     /// The profile the user chose for what it runs, its application's or its
-    /// document claimant's: none for what each program declares.
+    /// document's claimant's: none for what each program declares.
     fn profile(&self) -> Option<Bits> {
-        let chosen = match &self.runs {
-            Running::Application(app) => app.choices.profile,
-            Running::File(_) => self
-                .booted
-                .iter()
-                .find(|app| app.role == RiscOsRole::Claimant)
+        launch::profile_of(
+            self.runs
+                .program()
                 .map_or_else(RiscOsProfile::default, |app| app.choices.profile),
-        };
-        match chosen {
-            RiscOsProfile::Declared => None,
-            RiscOsProfile::Bits26 => Some(Bits::Bit26),
-            RiscOsProfile::Bits32 => Some(Bits::Bit32),
-        }
-    }
-}
-
-/// A RISC OS application folder granted, yet to be taken.
-pub struct GrantedApp {
-    /// Its delegation.
-    pub handle: u64,
-    /// Its name.
-    pub name: String,
-    /// It may be written beneath.
-    pub writable: bool,
-    /// What it is to its launch.
-    pub role: RiscOsRole,
-    /// The registry's key for it.
-    pub key: Option<NonZeroU32>,
-    /// What the user chose for it.
-    pub choices: RiscOsChoices,
-}
-
-/// What a launch granted runs, yet to be taken.
-pub enum GrantedRun {
-    /// A file.
-    File {
-        /// Its delegation.
-        handle: u64,
-        /// Its name.
-        name: String,
-        /// It may be written.
-        writable: bool,
-    },
-    /// An application folder.
-    Application(GrantedApp),
-}
-
-impl GrantedRun {
-    const fn handle(&self) -> u64 {
-        match self {
-            Self::File { handle, .. } | Self::Application(GrantedApp { handle, .. }) => *handle,
-        }
-    }
-}
-
-/// A launch granted: what it boots, then what it runs, each a delegation yet
-/// to be redeemed.
-pub struct Granted {
-    /// The folders it boots, in order.
-    pub booted: Vec<GrantedApp>,
-    /// What it runs.
-    pub runs: GrantedRun,
-}
-
-impl Granted {
-    /// A launch of the file granted as `handle`, named `name`.
-    pub const fn file(handle: u64, name: String, writable: bool) -> Self {
-        Self {
-            booted: Vec::new(),
-            runs: GrantedRun::File {
-                handle,
-                name,
-                writable,
-            },
-        }
-    }
-
-    /// Every delegation it holds let go.
-    pub fn release(self) {
-        for app in self.booted {
-            release(app.handle);
-        }
-        release(self.runs.handle());
+        )
     }
 }
 
@@ -302,6 +256,65 @@ pub struct Delivered {
     pub lines: Vec<Line>,
     /// What it runs, again.
     pub kept: Option<Running>,
+}
+
+/// What the window loop let go, for the file worker to close, so no last
+/// close of a descriptor waits on the loop.
+#[derive(Default)]
+pub struct Closing {
+    handles: Vec<u64>,
+    runs: Vec<Running>,
+    apps: Vec<HandedApp>,
+}
+
+impl Closing {
+    /// The delegation `handle` to be let go: here where there is no room to
+    /// hold it.
+    pub fn handle(&mut self, handle: u64) {
+        if self.handles.try_reserve(1).is_ok() {
+            self.handles.push(handle);
+        } else {
+            release(handle);
+        }
+    }
+
+    /// `running`, a copy kept to run again, to be closed: here where there is
+    /// no room to hold it.
+    pub fn run(&mut self, running: Running) {
+        if self.runs.try_reserve(1).is_ok() {
+            self.runs.push(running);
+        }
+    }
+
+    /// `app`, a folder booted no more, to be closed: here where there is no
+    /// room to hold it.
+    pub fn app(&mut self, app: HandedApp) {
+        if self.apps.try_reserve(1).is_ok() {
+            self.apps.push(app);
+        }
+    }
+
+    /// `launch`, run no more, to be closed.
+    pub fn launch(&mut self, launch: Launch) {
+        for app in launch.booted {
+            self.app(app);
+        }
+        self.run(launch.runs);
+    }
+
+    /// Whether it holds nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.handles.is_empty() && self.runs.is_empty() && self.apps.is_empty()
+    }
+
+    /// Everything it holds closed, each delegation redeemed first so none is
+    /// left pending.
+    pub fn close(self) {
+        for handle in self.handles {
+            release(handle);
+        }
+    }
 }
 
 /// A session to start.
@@ -356,6 +369,8 @@ pub enum Job {
         /// It may be written.
         writable: bool,
     },
+    /// What the window loop let go, closed here.
+    Close(Closing),
 }
 
 /// A started session.
@@ -397,6 +412,8 @@ pub enum Done {
         /// The session was asked for by the window's own command.
         shared: bool,
     },
+    /// What the window loop let go is closed.
+    Closed,
 }
 
 /// One job done.
@@ -428,19 +445,24 @@ pub fn serve(held: &mut Held, job: &mut Job) -> Done {
                 .take()
                 .ok_or_else(|| String::from(NOTHING))
                 .and_then(|file| looked_at_file(file, core::mem::take(name), *writable))
-                .map(|handed| Launch::alone(Running::File(handed))),
+                .map(|handed| Launch::alone(Running::file(handed))),
             shared: false,
         },
+        Job::Close(closing) => {
+            core::mem::take(closing).close();
+            Done::Closed
+        }
     }
 }
 
 /// Why a job held nothing to take.
 const NOTHING: &str = "nothing was handed over";
 
-/// `launch` delivered by `server`: each application it boots and the one it
-/// runs a disc of the session's, a file it runs on `Transfer`, what it runs
-/// kept again where `keep`; the lines that run it, as a `machine` runs them.
-/// A launch that fails leaves the session holding nothing it added.
+/// `launch` delivered by `server`: each application it boots, the one it
+/// runs and a document's claimant a disc of the session's, a file it runs on
+/// `Transfer`, what it runs kept again where `keep`; the lines that run it,
+/// as a `machine` runs them. A launch that fails leaves the session holding
+/// nothing it added.
 pub fn deliver(
     server: &mut Server<Dir>,
     launch: Launch,
@@ -462,12 +484,17 @@ pub fn deliver(
             let rooted = root(&mut adding, app)?;
             launch::lines(&booted, Runs::Application(&rooted), machine, profile)
         }
-        Running::File(handed) => {
+        Running::File { file, claimant } => {
+            let claimant = claimant.map(|app| root(&mut adding, app)).transpose()?;
             let mut name = Vec::new();
             adding
-                .deliver(&handed.name, handed.file, handed.writable, &mut name)
+                .deliver(&file.name, file.file, file.writable, &mut name)
                 .map_err(unheld)?;
-            launch::lines(&booted, Runs::File(&name), machine, profile)
+            let runs = Runs::File {
+                name: &name,
+                claimant: claimant.as_ref(),
+            };
+            launch::lines(&booted, runs, machine, profile)
         }
     };
     let lines = lines.ok_or_else(|| String::from(NO_MEMORY))?;
@@ -482,11 +509,17 @@ fn root(adding: &mut Adding<'_, Dir>, app: HandedApp) -> Result<Rooted, String> 
         name: app.name,
         writable: app.writable,
     };
-    let (disc, added) = adding.add_root(given, app.node).map_err(unheld)?;
+    let disc = adding.add_root(given, app.node).map_err(unrooted)?;
     Ok(Rooted {
         disc,
-        added,
         boots: app.boots,
+    })
+}
+
+fn unrooted(unrooted: Unrooted) -> String {
+    String::from(match unrooted {
+        Unrooted::Full => "the session holds as many folders as it can",
+        Unrooted::NoMemory => NO_MEMORY,
     })
 }
 
@@ -513,12 +546,18 @@ fn volume(file: &File) -> Result<Volume, String> {
 fn documents(held: &mut Held, handle: u64) -> Result<Volume, String> {
     let dir = Dir::from_delegation(handle).map_err(untaken)?;
     let volume = volume(dir.as_file())?;
-    held.resources = dir
-        .open_dir(RISCOS_BOOT_FILE.as_bytes())
-        .and_then(|boot| boot.open_dir(RESOURCES))
-        .ok();
+    held.resources = resources_of(&dir);
     held.documents = Some(dir);
     Ok(volume)
+}
+
+/// The documents folder's `!Boot.Resources`, each name found as HostFS finds
+/// it; none where it holds none.
+fn resources_of(documents: &Dir) -> Option<Dir> {
+    let boot = find(documents, RISCOS_BOOT_FILE.as_bytes()).ok()??;
+    let boot = documents.open_dir(boot.as_bytes()).ok()?;
+    let resources = find(&boot, RESOURCES).ok()??;
+    boot.open_dir(resources.as_bytes()).ok()
 }
 
 fn zone(handle: u64, grantor: ProcId) -> Result<Vec<u8>, String> {
@@ -529,40 +568,37 @@ fn zone(handle: u64, grantor: ProcId) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// `granted` taken whole: every folder and file redeemed, or none kept and
-/// every delegation let go.
+/// `granted` taken whole: every folder and file redeemed, a document's
+/// claimant held with it, or none kept and every delegation let go.
 fn take_launch(granted: Granted) -> Result<Launch, String> {
-    let Granted {
-        booted: granted_boots,
-        runs,
-    } = granted;
-    let mut booted = Vec::new();
-    let mut failed = (!tairix_util::fallible::reserve(&mut booted, granted_boots.len()))
-        .then(|| String::from(NO_MEMORY));
-    for app in granted_boots {
-        if failed.is_some() {
-            release(app.handle);
-            continue;
-        }
-        match take_application(app) {
-            Ok(app) => booted.push(app),
-            Err(why) => failed = Some(why),
-        }
-    }
-    if let Some(why) = failed {
-        release(runs.handle());
-        return Err(why);
-    }
+    let (mut booted, runs) = granted.redeem(
+        take_application,
+        |runs| match runs {
+            GrantedRun::File {
+                handle,
+                name,
+                writable,
+            } => {
+                let file = File::from_delegation(handle).map_err(untaken)?;
+                looked_at_file(file, name, writable).map(Running::file)
+            }
+            GrantedRun::Application(app) => take_application(app).map(Running::Application),
+        },
+        release,
+        || String::from(NO_MEMORY),
+    )?;
     let runs = match runs {
-        GrantedRun::File {
-            handle,
-            name,
-            writable,
-        } => {
-            let file = File::from_delegation(handle).map_err(untaken)?;
-            Running::File(looked_at_file(file, name, writable)?)
-        }
-        GrantedRun::Application(app) => Running::Application(take_application(app)?),
+        Running::File {
+            file,
+            claimant: None,
+        } => Running::File {
+            file,
+            claimant: booted
+                .iter()
+                .position(|app| app.role == RiscOsRole::Claimant)
+                .map(|at| booted.remove(at)),
+        },
+        runs => runs,
     };
     Ok(Launch { booted, runs })
 }
@@ -592,16 +628,18 @@ fn take_application(app: GrantedApp) -> Result<HandedApp, String> {
     })
 }
 
-/// An application folder's node, and whether it holds a `!Boot`.
+/// An application folder's node, and whether it holds a `!Boot` as HostFS
+/// finds one: a name it cannot be sure of counts, so the line running it says
+/// why it could not.
 fn looked_at_folder(dir: &Dir) -> Result<(FileId, bool), String> {
     let node = dir.as_file().stat().map_err(unlooked)?.id;
-    let boots = dir.resolve(RISCOS_BOOT_FILE.as_bytes(), false).is_ok();
+    let boots = !matches!(find(dir, RISCOS_BOOT_FILE.as_bytes()), Ok(None));
     Ok((node, boots))
 }
 
 /// Each application in `resources`, the documents folder's boot resources,
-/// in RISC OS's catalogue order, held read-only: what an isolated session is
-/// handed in the folder's place; and why any was left out, where one was.
+/// held read-only in the order HostFS lists them: what an isolated session
+/// is handed in the folder's place; and why any was left out, where one was.
 fn boot_resources(resources: &Dir) -> (Vec<HandedApp>, Option<String>) {
     let mut entries = match tree::Dir::entries(resources, ENTRIES_BOUND) {
         Ok(entries) => entries,
@@ -612,16 +650,15 @@ fn boot_resources(resources: &Dir) -> (Vec<HandedApp>, Option<String>) {
             )
         }
     };
-    entries.retain(|entry| entry.kind == Kind::Directory && entry.name.starts_with('!'));
-    entries.sort_unstable_by(|a, b| folded(&a.name).cmp(folded(&b.name)));
+    entries.retain(|entry| entry.kind == Kind::Directory);
+    let (chosen, beyond) =
+        launch::boot_resources(entries, |entry| entry.name.as_str(), BOOT_RESOURCES_MOST);
     let mut apps = Vec::new();
-    let most = entries.len().min(BOOT_RESOURCES_MOST);
-    if !tairix_util::fallible::reserve(&mut apps, most) {
+    if !tairix_util::fallible::reserve(&mut apps, chosen.len()) {
         return (Vec::new(), Some(String::from(NO_MEMORY)));
     }
-    let mut said =
-        (entries.len() > most).then(|| format!("{} were left out", entries.len() - most));
-    for entry in entries.into_iter().take(most) {
+    let (mut unheld, mut failed) = (0, None);
+    for entry in chosen {
         let held = resources
             .open_dir(entry.name.as_bytes())
             .map_err(untaken)
@@ -637,15 +674,18 @@ fn boot_resources(resources: &Dir) -> (Vec<HandedApp>, Option<String>) {
                 node,
                 boots,
             }),
-            Err(why) => said = Some(format!("{} was left out: {why}", entry.name)),
+            Err(why) => {
+                unheld += 1;
+                if failed.is_none() {
+                    failed = Some((entry.name, why));
+                }
+            }
         }
     }
-    (apps, said)
-}
-
-/// `name` with its case folded, as FileCore orders a catalogue.
-fn folded(name: &str) -> impl Iterator<Item = u8> + '_ {
-    name.bytes().map(|byte| byte.to_ascii_lowercase())
+    let first = failed
+        .as_ref()
+        .map(|(name, why)| (name.as_str(), why.as_str()));
+    (apps, launch::left_out(beyond + unheld, first))
 }
 
 /// The machine's usable RAM and the user's address-space limit, where known.
@@ -660,7 +700,11 @@ fn bounds() -> (Option<u64>, Option<u64>) {
 
 fn started(held: &mut Held, start: &mut Start) -> Result<Started, String> {
     let mut launch = start.launch.take();
-    let platform = platform(start, launch.as_ref());
+    let platform = launch::platform(
+        start.machine,
+        start.isolated,
+        launch.as_ref().and_then(Launch::profile),
+    );
     let (usable, limit) = bounds();
     let plan = match platform.machine() {
         Some(machine) => Plan::machine(machine, usable, limit, start.setting),
@@ -730,18 +774,4 @@ fn started(held: &mut Held, start: &mut Start) -> Result<Started, String> {
         zone,
         server,
     })
-}
-
-/// What a session `start` makes for its first `launch` is: machine mode's
-/// machine; RISC OS 5's own layout for an isolated session whose application
-/// the user chose the 32-bit profile for, its layout fixed before any program
-/// of it has declared anything; else the layout 26-bit code shares.
-fn platform(start: &Start, launch: Option<&Launch>) -> Platform {
-    match start.machine {
-        Some(machine) => Platform::Machine(machine),
-        None if start.isolated && launch.and_then(Launch::profile) == Some(Bits::Bit32) => {
-            Platform::Bits32
-        }
-        None => Platform::Shared,
-    }
 }

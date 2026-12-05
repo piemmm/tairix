@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -403,18 +404,17 @@ fn host_code_is_read_only_and_runs_as_host_code() {
 }
 
 #[test]
-fn the_guest_is_shown_its_ceiling_and_a_lowered_one_holds_growth_back() {
+fn the_guest_is_shown_its_ceiling_and_held_to_it() {
     let mut memory = Memory::new(&RISC_OS_5, Ceiling::derive(64 * MIB)).unwrap();
     assert_eq!(memory.ram(), 16 * MIB);
     let slot = memory.create_slot(Bits::Bit32).unwrap();
     let free = memory.free_pages();
     memory.set_slot_size(slot, 0x10_0000).unwrap();
     assert_eq!(memory.free_pages(), free - 256);
-    memory.lower_ceiling(MIB);
-    assert_eq!(memory.free_pages(), 0, "past the lowered ceiling");
     assert_eq!(
-        memory.set_slot_size(slot, 0x10_1000),
-        Err(MemoryError::NoMemory)
+        memory.set_slot_size(slot, (free + 1) * PAGE_SIZE),
+        Err(MemoryError::NoMemory),
+        "a page past the ceiling"
     );
     assert_eq!(memory.slot_size(slot), Some(0x10_0000), "all or nothing");
 }
@@ -649,4 +649,30 @@ fn leaving_every_slot_maps_no_application_space_until_one_is_switched_to() {
     assert_eq!(read(&mut memory, APPLICATION, false), Ok(0xA));
     memory.leave_slot().unwrap();
     memory.destroy_slot(slot).unwrap();
+}
+
+/// A device that answers nothing it is asked.
+struct Inert;
+
+impl tairix_riscos_arm::mmu::Device for Inert {
+    fn read(&mut self, _: u32, _: Width, _: bool, refused: Abort) -> Result<u32, Abort> {
+        Err(refused)
+    }
+
+    fn write(&mut self, _: u32, _: Width, _: u32, _: bool, refused: Abort) -> Result<(), Abort> {
+        Err(refused)
+    }
+}
+
+#[test]
+fn chips_given_no_addresses_are_refused_as_such() {
+    let mut memory = shared();
+    assert_eq!(
+        memory.attach_chips(Box::new(Inert), 0x0300_0000..0x0300_0000, &[]),
+        Err(MemoryError::EmptyRange)
+    );
+    assert_eq!(
+        memory.attach_chips(Box::new(Inert), 0x0300_0000..0x0300_1000, &[]),
+        Ok(())
+    );
 }

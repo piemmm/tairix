@@ -131,8 +131,8 @@ fn a_disc_handed_over_once_the_session_runs_is_found_by_its_name() {
     {
         let mut server = session.server.borrow_mut();
         let mut adding = server.adding();
-        let (disc, added) = adding.add_root(edit, node).expect("room for it");
-        assert_eq!((disc.as_slice(), added), (&b"!Edit"[..], true));
+        let disc = adding.add_root(edit, node).expect("room for it");
+        assert_eq!(disc, b"!Edit");
         adding.commit();
     }
     let mut os = session.kernel.os();

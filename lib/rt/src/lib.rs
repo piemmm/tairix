@@ -234,6 +234,14 @@ const NUM_DMA_FREE: u64 = SyscallNumber::DMA_FREE.as_u16() as u64;
 
 /// `dma_quiesced` syscall number (as above).
 const NUM_DMA_QUIESCED: u64 = SyscallNumber::DMA_QUIESCED.as_u16() as u64;
+/// `dma_context_create` syscall number (as above).
+const NUM_DMA_CONTEXT_CREATE: u64 = SyscallNumber::DMA_CONTEXT_CREATE.as_u16() as u64;
+/// `dma_context_select` syscall number (as above).
+const NUM_DMA_CONTEXT_SELECT: u64 = SyscallNumber::DMA_CONTEXT_SELECT.as_u16() as u64;
+/// `dma_context_end` syscall number (as above).
+const NUM_DMA_CONTEXT_END: u64 = SyscallNumber::DMA_CONTEXT_END.as_u16() as u64;
+/// `device_reset` syscall number (as above).
+const NUM_DEVICE_RESET: u64 = SyscallNumber::DEVICE_RESET.as_u16() as u64;
 
 /// `shm_create_dma` syscall number (as above).
 const NUM_SHM_CREATE_DMA: u64 = SyscallNumber::SHM_CREATE_DMA.as_u16() as u64;
@@ -3076,6 +3084,57 @@ pub fn dma_quiesced() -> i64 {
     ret as i64
 }
 
+/// Make a context of the calling driver's device's DMA from its `Dma` grant
+/// `dma`: a domain of device addresses below `reach` bytes the driver makes
+/// current in turn (`SyscallNumber::DMA_CONTEXT_CREATE`).
+///
+/// Returns the context's handle, which [`dma_alloc`] takes in the grant's
+/// place to carve into it, or `-errno`.
+#[must_use]
+#[allow(clippy::cast_possible_wrap)] // A handle or -errno, which fits an i64.
+pub fn dma_context_create(dma: u64, reach: u64) -> i64 {
+    // SAFETY: `raw_syscall` is always safe to invoke — the kernel validates
+    // the call on the far side of the trap; both arguments are scalars.
+    let ret = unsafe { raw_syscall(NUM_DMA_CONTEXT_CREATE, [dma, reach, 0, 0, 0, 0]) };
+    ret as i64
+}
+
+/// Make the context `context` names the one the calling driver's device
+/// reaches memory through (`SyscallNumber::DMA_CONTEXT_SELECT`).
+///
+/// Returns `0`, or `-errno`.
+#[must_use]
+#[allow(clippy::cast_possible_wrap)] // `0` or `-errno`, which fits an i64.
+pub fn dma_context_select(context: u64) -> i64 {
+    // SAFETY: as `dma_context_create`; the argument is a handle the kernel
+    // resolves.
+    let ret = unsafe { raw_syscall(NUM_DMA_CONTEXT_SELECT, [context, 0, 0, 0, 0, 0]) };
+    ret as i64
+}
+
+/// End the context `context` names (`SyscallNumber::DMA_CONTEXT_END`).
+///
+/// Returns `0`, or `-errno`.
+#[must_use]
+#[allow(clippy::cast_possible_wrap)] // `0` or `-errno`, which fits an i64.
+pub fn dma_context_end(context: u64) -> i64 {
+    // SAFETY: as `dma_context_select`.
+    let ret = unsafe { raw_syscall(NUM_DMA_CONTEXT_END, [context, 0, 0, 0, 0, 0]) };
+    ret as i64
+}
+
+/// Cycle the reset the kernel holds for the calling driver's device, which
+/// comes back with no context current (`SyscallNumber::DEVICE_RESET`).
+///
+/// Returns `0`, or `-errno`.
+#[must_use]
+#[allow(clippy::cast_possible_wrap)] // `0` or `-errno`, which fits an i64.
+pub fn device_reset() -> i64 {
+    // SAFETY: as `dma_context_create`; the call takes no argument.
+    let ret = unsafe { raw_syscall(NUM_DEVICE_RESET, [0; 6]) };
+    ret as i64
+}
+
 /// Bind interrupt `line` to the calling task, minting an unforgeable
 /// [`tairix_abi::IrqHandle`] (`SyscallNumber::IRQ_BIND`).
 ///
@@ -5457,13 +5516,15 @@ pub fn fd_redeem(handle: u64) -> i64 {
 }
 
 /// A second descriptor of this process's on the open file description its
-/// descriptor `fd` is one handle on — the same file, directory, pipe end or
-/// pty end, access, cursor and lock owner — returning its number (≥ 0) or
-/// `-errno` (`SyscallNumber::FD_DUP`).
+/// descriptor `fd` is one handle on — whatever it holds, with the same access,
+/// cursor and lock owner — returning its number (≥ 0) or `-errno`
+/// (`SyscallNumber::FD_DUP`).
 ///
 /// Unprivileged: the copy confers nothing `fd` does not. A descriptor this
-/// process does not hold fails closed with `-errno` (`NotFound`), and a copy
-/// past its `open-files` bound with `LimitExceeded`.
+/// process does not hold, a console-backed standard stream among them, fails
+/// closed with `-errno` (`NotFound`); a copy past its `open-files` bound with
+/// `LimitExceeded`, past the descriptor numbers with `OutOfRange`, and with no
+/// room for it with `OutOfMemory`.
 #[must_use]
 #[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 fd-or-errno encoding (fd ≥ 0, else -errno).
 pub fn fd_dup(fd: u32) -> i64 {
@@ -10745,6 +10806,24 @@ mod tests {
             assert_eq!(dma_quiesced(), 0x3000);
         });
         assert_eq!(number, NUM_DMA_QUIESCED);
+        assert_eq!(args, [0; 6]);
+    }
+
+    #[test]
+    fn the_dma_context_calls_marshal_their_handles_and_reach() {
+        let (number, args) = capture(7, || assert_eq!(dma_context_create(3, 1 << 28), 7));
+        assert_eq!(number, NUM_DMA_CONTEXT_CREATE);
+        assert_eq!(args, [3, 1 << 28, 0, 0, 0, 0]);
+        for (call, expected) in [
+            (dma_context_select as fn(u64) -> i64, NUM_DMA_CONTEXT_SELECT),
+            (dma_context_end, NUM_DMA_CONTEXT_END),
+        ] {
+            let (number, args) = capture(0, || assert_eq!(call(7), 0));
+            assert_eq!(number, expected);
+            assert_eq!(args, [7, 0, 0, 0, 0, 0]);
+        }
+        let (number, args) = capture(0, || assert_eq!(device_reset(), 0));
+        assert_eq!(number, NUM_DEVICE_RESET);
         assert_eq!(args, [0; 6]);
     }
 

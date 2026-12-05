@@ -17,7 +17,7 @@ use tairix_riscos_kernel::memory::policy::{
     cache_budget, memo_bytes, session_bytes, Ceiling, MOST_PAGES,
 };
 use tairix_riscos_kernel::memory::Bits;
-use tairix_riscos_session::protocol::{FRAME_MOST, MEMO_MOST};
+use tairix_riscos_session::protocol::{FRAME_MOST, MEMO_MOST, SLOT_LEAST};
 use tairix_riscos_session::ring::RING_BYTES;
 use tairix_sandbox::memory::WORKER_BASELINE_BYTES;
 
@@ -25,9 +25,6 @@ use tairix_sandbox::memory::WORKER_BASELINE_BYTES;
 /// damage ring, and its link's frames — the one coming in, the one going
 /// out, a relay's reply and the next encoded.
 const FIXED_BYTES: u64 = WORKER_BASELINE_BYTES + RING_BYTES as u64 + 4 * FRAME_MOST as u64;
-
-/// The least slot a launch is given: a RiscPC's default `WimpSlot`.
-const SLOT_LEAST: u32 = 640 << 10;
 
 /// The share of the guest's RAM each launch's slot is.
 const SLOT_SHARE: u64 = 8;

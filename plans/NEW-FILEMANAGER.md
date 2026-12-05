@@ -58,7 +58,6 @@ which the drift guard enforces.
 | FM15 | A file dragged onto an application's icon-bar slot opens there, and every document open runs off the window's loop | done |
 | FM16 | The browser window is frosted glass like the Settings and Switchboard windows, with what it lays over its content opaque | done |
 | FM17 | The browser window is never taller than its listing: it opens at the height the listing fills, restates that ceiling as it moves, and the window manager holds it there | done |
-| FM18 | RISC OS applications (`plans/RISCOS-EMULATOR.md` RO32): a `!Name` folder holding `!Run` is handed to the bundle claiming RISC OS applications as a subtree on activation and opens as a folder by *Open as Folder* or Shift; each shown is registered with the desktop by its location; *Open With* lists the registry's claimants below the signed ones and a RISC OS document opens with its most recent claimant; an application's folder menu holds *Machine Mode* and *Processor* ▸ | done |
 | FM18 | The browser window can be made one row of its listing tall, a drag follows the range as it is restated, and the listing's bar stands beside the "Listing…" cue | done |
 | FM19 | A window follows every change any program makes to the folder it shows, through the directory watch, repainting only the rows that moved | done |
 | FM21 | A `/Storage` volume is drawn as its drive, and the rail keeps a degraded or recovering volume | done |
@@ -70,6 +69,7 @@ which the drift guard enforces.
 | FM26 | A disk image or archive the user opened is unmounted once no window shows it and nothing else uses it, as the settings choose (`plans/DISK-IMAGES.md` DI21) | done |
 | FM28 | A paste or a drop onto a name already taken asks in the operation's own window — Replace (Merge for a folder), Skip or Stop, for one item or the rest — and the desktop is told what became of each | done |
 | FM27 | The icon-bar slot's volume plates: *Eject* on every volume the user may eject — a removable device's at the seat, an image or share they attached — with an administrator asked through the desktop's prompt for a removable one the kernel refuses them, and *Title* on every volume they may retitle, an administrator asked through the same prompt for a device's volume the kernel refuses them (`plans/DISK-IMAGES.md` DI23) | done |
+| FM29 | RISC OS applications (`plans/RISCOS-EMULATOR.md` RO32): a `!Name` folder holding `!Run`, found as HostFS finds it, is handed to the bundle that runs RISC OS applications as a subtree on activation, and opens as a folder by *Open as Folder*, Shift, or with no such bundle installed; each shown is registered with the desktop by its location, a quarter of the grants pending to it at most; *Open With* lists the registry's claimants below the signed ones and a RISC OS document opens with its most recent claimant; an application's folder menu asks the registry as it opens and holds *Machine Mode* and *Processor* ▸ | done |
 
 `plans/OPEN-DEFECTS.md` D98 is the one open block: the QEMU harness cannot
 order a typed key after a pointer click, so two guest click-throughs cannot be

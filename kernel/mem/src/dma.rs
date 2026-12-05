@@ -310,18 +310,21 @@ pub trait DmaCustody: Sync {
 }
 
 /// How a device behind a translation unit reaches memory carved for it: by
-/// an IOVA in the domain of its node's owner (`plans/IOMMU.md`).
+/// an IOVA in a domain of its node's owner (`plans/IOMMU.md`), the owner's
+/// first unless a carve names one of its contexts (`plans/GPU.md` GP9.4).
 pub trait DeviceTranslation: Sync {
-    /// Map `blocks`, largest first, back to back into the domain of `node`'s
-    /// owner admitted as `generation`, at one IOVA ending at most at `limit`
-    /// (`0` for the domain's reach), and return the IOVA.
+    /// Map `blocks`, largest first, back to back into `context`'s domain of
+    /// `node`'s owner admitted as `generation` (`0` its first), at one IOVA
+    /// ending at most at `limit` (`0` for the domain's reach), and return the
+    /// IOVA.
     ///
     /// # Errors
     ///
     /// [`DmaError::Alloc`] when the domain has no room, [`DmaError::Translation`]
     /// when the unit refuses (a node whose earlier end it could not confirm
     /// included), [`DmaError::DeviceGone`] for an owner whose domain was
-    /// revoked or a node that has left the tree, [`DmaError::KernelOwned`] for
+    /// revoked, a context it no longer has, or a node that has left the tree,
+    /// [`DmaError::KernelOwned`] for
     /// a node a kernel driver owns, [`DmaError::GroupBusy`] for a node whose
     /// isolation group another node's live owner holds, and
     /// [`DmaError::Unconfirmed`] when a
@@ -331,18 +334,20 @@ pub trait DeviceTranslation: Sync {
         &self,
         node: u32,
         generation: u64,
+        context: u32,
         blocks: &[FrameBlock],
         limit: u64,
     ) -> Result<u64, DmaError>;
 
-    /// Take the device's reach to the carve mapped at `iova` away, and confirm
-    /// it gone. A domain already revoked took it away already.
+    /// Take the device's reach to the carve mapped at `iova` in `context`'s
+    /// domain away, and confirm it gone. A domain already revoked took it
+    /// away already.
     ///
     /// # Errors
     ///
     /// [`DmaError::Unconfirmed`] when the unit cannot confirm it: the carve's
     /// blocks must then never be reused.
-    fn unmap(&self, node: u32, generation: u64, iova: u64) -> Result<(), DmaError>;
+    fn unmap(&self, node: u32, generation: u64, context: u32, iova: u64) -> Result<(), DmaError>;
 
     /// Take the device's reach to the carve mapped at `iova` out of the
     /// domain's tables and take its `blocks`, to be scrubbed and freed once an
@@ -358,10 +363,11 @@ pub trait DeviceTranslation: Sync {
         &self,
         node: u32,
         generation: u64,
+        context: u32,
         iova: u64,
         blocks: &mut Chunks,
     ) -> Result<bool, DmaError> {
-        let _ = (node, generation, iova, blocks);
+        let _ = (node, generation, context, iova, blocks);
         Ok(false)
     }
 
@@ -381,6 +387,8 @@ pub struct DmaTranslator {
     pub node: u32,
     /// Admission generation of the node's owner.
     pub generation: u64,
+    /// The owner's context the carve maps into, `0` its first domain.
+    pub context: u32,
     /// The facility holding the owner's domain.
     pub domains: &'static dyn DeviceTranslation,
     /// The exclusive physical address the device's unit can name up to, which
@@ -395,16 +403,18 @@ impl DmaTranslator {
     }
 
     fn map(&self, blocks: &[FrameBlock], limit: u64) -> Result<u64, DmaError> {
-        self.domains.map(self.node, self.generation, blocks, limit)
+        self.domains
+            .map(self.node, self.generation, self.context, blocks, limit)
     }
 
     fn unmap(&self, iova: u64) -> Result<(), DmaError> {
-        self.domains.unmap(self.node, self.generation, iova)
+        self.domains
+            .unmap(self.node, self.generation, self.context, iova)
     }
 
     fn defer_free(&self, iova: u64, blocks: &mut Chunks) -> Result<bool, DmaError> {
         self.domains
-            .defer_free(self.node, self.generation, iova, blocks)
+            .defer_free(self.node, self.generation, self.context, iova, blocks)
     }
 }
 
@@ -413,6 +423,7 @@ impl fmt::Debug for DmaTranslator {
         f.debug_struct("DmaTranslator")
             .field("node", &self.node)
             .field("generation", &self.generation)
+            .field("context", &self.context)
             .field("output_limit", &self.output_limit)
             .finish_non_exhaustive()
     }
@@ -430,6 +441,8 @@ pub struct DmaCustodian {
     pub node: u32,
     /// The carving driver instance's admission generation for that node.
     pub generation: u64,
+    /// For a translated device, the owner's context its carves map into.
+    pub context: u32,
     custody: &'static dyn DmaCustody,
     translation: Option<&'static dyn DeviceTranslation>,
     /// For a translated device, its unit's [`DmaTranslator::output_limit`].
@@ -451,6 +464,7 @@ impl DmaCustodian {
         Self {
             node,
             generation,
+            context: 0,
             custody,
             translation: None,
             output_limit: u64::MAX,
@@ -458,14 +472,15 @@ impl DmaCustodian {
         }
     }
 
-    /// The custodian of a device that reaches its carves through the domain
-    /// `translation` holds, which is also their custody, as `coherence` says,
-    /// from frames wholly below `output_limit`, the exclusive physical address
-    /// its unit can name up to.
+    /// The custodian of a device that reaches its carves through `context`'s
+    /// domain `translation` holds (`0` the owner's first), which is also their
+    /// custody, as `coherence` says, from frames wholly below `output_limit`,
+    /// the exclusive physical address its unit can name up to.
     #[must_use]
     pub fn translated<T: DeviceTranslation + DmaCustody>(
         node: u32,
         generation: u64,
+        context: u32,
         translation: &'static T,
         output_limit: u64,
         coherence: DmaCoherence,
@@ -473,6 +488,7 @@ impl DmaCustodian {
         Self {
             node,
             generation,
+            context,
             custody: translation,
             translation: Some(translation),
             output_limit,
@@ -511,6 +527,7 @@ impl DmaCustodian {
         };
         self.node == other.node
             && self.generation == other.generation
+            && self.context == other.context
             && core::ptr::addr_eq(self.custody, other.custody)
             && same_translation
             && self.coherence == other.coherence
@@ -530,6 +547,7 @@ impl DmaCustodian {
         self.translation.map(|domains| DmaTranslator {
             node: self.node,
             generation: self.generation,
+            context: self.context,
             domains,
             output_limit: self.output_limit,
         })

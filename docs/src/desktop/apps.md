@@ -146,7 +146,11 @@ every event pays the widest event's width — a path is far wider than one.
 - A RISC OS launch queues as one group (`hand_over_open_targets`): its room
   declared and checked before anything is minted, every entry admitted or
   none, so the folders a launch boots arrive with the target they boot for
-  and a drain ends only between groups. `HandOverTarget::Application` hands
+  and a drain ends only between groups. A group goes only into an empty
+  queue, answered `Busy` while the instance holds targets it has not pulled:
+  the kernel hands back the handle still pending when the same authority is
+  granted again, so a group sharing a folder with one still queued could not
+  be queued whole. `HandOverTarget::Application` hands
   an application folder over, and `HandOverTarget::RegisteredDocument` a
   document with the registry key of the claimant to boot first; the desktop
   opens what each boots off its loop, starts the handler where none runs,
@@ -666,10 +670,13 @@ The drawn window chrome — the `lib/controls` toolbar
   left-to-right command order the chrome iterates.
 - `ContextMenuModel::for_browser(browser, has_clipboard)` snapshots which
   `ContextCommand` the right-click menu offers is actionable. **Open**,
-  **Open With…**, **Mount Read-Only**, **Eject**, **Get Info…**, **Rename**,
-  **Cut**, **Copy** and **Delete** act on the selection
+  **Open as Folder**, **Open With…**, **Mount Read-Only**, **Eject**,
+  **Get Info…**, **Rename**, **Cut**, **Copy** and **Delete** act on the
+  selection
   (`ContextCommand::acts_on_selection`), so they need one;
-  the single-entry verbs need exactly one. **Open With…** is offered only for a
+  the single-entry verbs need exactly one. **Open as Folder** is offered only
+  for an application that is also a folder — a bundle, or a RISC OS
+  application — and browses it as the folder it is. **Open With…** is offered only for a
   regular file — a directory descends and a bundle launches itself, so neither
   has an application to choose. **Mount Read-Only** is offered for a disk
   image, and **Eject** for a volume the user attached (a disk image's or a
@@ -835,7 +842,8 @@ Opening an entry — a double-click, or `Enter` on the selection — is one
 dispatch-by-kind decision, `Browser::activate_selected` / `activate_index`,
 returning an `Activation` (`plans/NEW-FILEMANAGER.md` FM6). It lives in the
 engine, not the app, so the file manager and the trusted picker act
-identically (`AGENTS.md` §2.2). It is exhaustive over the three entry kinds:
+identically (`AGENTS.md` §2.2). It is exhaustive over the entry kinds, a link
+activated as what it names:
 
 - a **directory** is *descended into* by the engine itself (its own
   transactional, fail-closed navigation) and returns `Descended` — there is
@@ -843,11 +851,16 @@ identically (`AGENTS.md` §2.2). It is exhaustive over the three entry kinds:
 - an **application bundle** (`<Name>.app`) returns `LaunchBundle { path }`,
   naming the bundle for the caller to launch through the ordinary signed
   app-load gate;
-- a **RISC OS application** (`!Name`) returns `LaunchRiscOsApplication {
-  path }`: the caller checks off its loop that it holds `!Run`, hands the
-  folder to the bundle claiming RISC OS applications as a subtree, read-write
-  where the user may write it (`HandOverTarget::Application`), and browses
-  one holding none;
+- a **RISC OS application** (`!Name`, anywhere but the catalog of attached
+  volumes, whose entries are volumes whatever their titles) returns
+  `LaunchRiscOsApplication { path }`: the caller checks off its loop that it
+  holds `!Run`, found as HostFS finds a name — its own spelling, else the one
+  name RISC OS reads as it, ignoring case and a `,xxx` filetype suffix
+  (`document::holds_run_file`) — hands the folder to the bundle that runs RISC
+  OS applications as a subtree, read-write where the user may write it
+  (`HandOverTarget::Application`, recorded under `APPLICATION_HANDED`), and
+  shows as the folder it is one holding none, or any while no installed bundle
+  runs RISC OS applications;
 - a **regular file** returns `OpenFile { path }`, naming the file for the
   caller to open in the associated viewer — unless it **holds a volume**
   (`MediaType::holds_a_volume`): a disk image (`.iso`, `.adf`, `.img`, …), an
@@ -861,8 +874,9 @@ identically (`AGENTS.md` §2.2). It is exhaustive over the three entry kinds:
   (`plans/ZEROCONF.md` §6.3); one with no known address is `Unreachable`,
   and a row standing for what is not listed names nothing.
 
-A bundle is both a program and a directory, so activating one is genuinely
-ambiguous and the caller passes a `BundleIntent` saying which the *gesture*
+A bundle, like a RISC OS application, is both a program and a directory, so
+activating one is genuinely ambiguous and the caller passes a `BundleIntent`
+saying which the *gesture*
 meant: `Launch` runs it, `Browse` descends into it and returns `Descended`
 like any other directory (through the link, when the entry is one). The
 caller names the intent, never the kind — dispatch-by-kind stays in the
@@ -956,7 +970,8 @@ which bundles open documents (`tairix_browse::association_of`), so the manager
 and the desktop offer one table in one precedence. A document no application
 claims is recorded under `DOCUMENT_UNCLAIMED` with the type it was taken for,
 and one handed over under `DOCUMENT_HANDED` with the bundle and whether it may
-write — never the document's name. The manager opens the file **in its own table** on its
+write — never the document's name; a RISC OS application folder, delegated
+with all it holds, is recorded under `APPLICATION_HANDED` the same way. The manager opens the file **in its own table** on its
 reader serving its volume, so a slow disk never stalls the window — read-only, or
 read-write for an application whose signed manifest claims to edit its
 documents — and spawns that bundle's `Run` with the descriptor wired
@@ -1206,11 +1221,31 @@ desktop's registry knows to claim the file's filetype, each with its sprite
 (`QueryRiscOsApplications`, posted without waiting and the menu restated when
 its answer lands); choosing one hands the document to the emulator with that
 application as its claimant (`HandOverTarget::RegisteredDocument`), as
-opening a RISC OS document does with the most recently seen. The context
-menu of a RISC OS application's own folder holds what the user chose for it:
-*Machine Mode* and *Processor* ▸ *As the Program Declares*, *26-bit* or
-*32-bit*, kept by the registry (`RememberRiscOsChoices`) and each row restated
-from its answer, so a row never shows a choice the registry does not hold.
+opening a RISC OS document does with the most recently seen, and a choice the
+desktop refuses is stated rather than run without the application chosen. At
+most `DOCUMENT_OPENS_MAX` documents wait on the registry at once, and one past
+it is refused with its reason.
+
+Each RISC OS application a listing shows is told the registry by a location
+minted to the session on a reader of its own volume (`RiscOsApplicationSeen`,
+kept by `files.app`'s `riscos::Sightings`): a reload tells only what the
+registry has not answered, a listing opened or navigated to tells it again so
+the registry knows each as recently seen as it is, and at most a quarter of
+the grants the file manager may have pending to the session are sightings,
+so what it hands over keeps the rest. The context menu of a RISC OS
+application's own folder asks the registry what it keeps for the application
+as the menu opens, the same way, and once it answers holds what the user
+chose for it: *Machine Mode* and *Processor* ▸ *As the Program Declares*,
+*26-bit* or *32-bit*. Each change asked of the registry
+(`RememberRiscOsChoices`) names only the choices made in the menu since the
+registry last answered, so one made elsewhere meanwhile — machine mode
+accepted in the emulator — stands, and the rows are restated from the answer.
+An application the registry keeps nothing for has no such rows, and a change
+it refuses is stated. Any of these requests, and a
+RISC OS hand-over, that the desktop answers `Busy` — it has not yet read the
+installed programs, and says nothing once it has — is made again on a
+one-shot timer whose wait grows to two seconds (`riscos::BusyDesktop`), and
+given up with its reason stated once the desktop has been busy thirty seconds.
 
 The type decision is a **display hint only**, like the icon classifier: it
 decides which applications are *offered*, and the ordinary signed load gate

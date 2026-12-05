@@ -8,7 +8,7 @@ use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::layout::{RISC_OS_5, SHARED};
 use tairix_riscos_kernel::memory::policy::Ceiling;
-use tairix_riscos_kernel::os::{Ending, Kernel, Pulse};
+use tairix_riscos_kernel::os::{Ending, Kernel, Model, Pulse};
 use tairix_riscos_kernel::relay::{Relayed, Side};
 use tairix_riscos_session::protocol::Platform;
 
@@ -127,13 +127,12 @@ fn a_machine_mode_session_is_made_in_its_machine_s_layout_with_its_chips() {
         ..started(None)
     };
     let config = worker.config(Box::new(Idle), machine).unwrap();
-    assert!(core::ptr::eq(config.layout, Machine::Archimedes.layout()));
-    assert_eq!(config.machine, Some(Machine::Archimedes));
+    assert!(matches!(config.model, Model::Machine(Machine::Archimedes)));
     let mut kernel = Kernel::new(config).expect("the machine's kernel made, every module in it");
     assert_eq!(kernel.os().release_answers(), Machine::Archimedes.release());
     let config = worker.config(Box::new(Idle), started(None)).unwrap();
     assert!(
-        core::ptr::eq(config.layout, &raw const SHARED),
+        core::ptr::eq(config.model.layout(), &raw const SHARED),
         "outside machine mode"
     );
     assert!(config.chips.is_some(), "the chips' absence");
@@ -143,10 +142,10 @@ fn a_machine_mode_session_is_made_in_its_machine_s_layout_with_its_chips() {
     };
     let config = worker.config(Box::new(Idle), wide).unwrap();
     assert!(
-        core::ptr::eq(config.layout, &raw const RISC_OS_5),
+        core::ptr::eq(config.model.layout(), &raw const RISC_OS_5),
         "a 32-bit program's own"
     );
-    assert_eq!(config.machine, None);
+    assert!(matches!(config.model, Model::RiscOs5 { .. }));
     assert!(Kernel::new(config).is_ok());
 }
 

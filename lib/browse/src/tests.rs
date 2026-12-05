@@ -5572,6 +5572,33 @@ fn handles_matches_a_declared_type_case_insensitively() {
     assert_eq!(assoc.mime_types(), ["text/plain", "text/markdown"]);
 }
 
+#[test]
+fn only_a_system_bundle_claiming_them_runs_risc_os_applications() {
+    let claiming = |path: &str| {
+        AppAssociation::new(
+            "bridge",
+            path,
+            vec![MediaType::RiscOsApplication.as_str().to_string()],
+        )
+    };
+    assert!(claiming("/System/Applications/TAIRiXBridge.app").runs_riscos_applications());
+    assert!(
+        !claiming("/Users/ada/Applications/Bridge.app").runs_riscos_applications(),
+        "a claim a user's bundle makes is a display hint"
+    );
+    assert!(
+        !claiming("/System/Applications/../../Users/ada/Applications/Bridge.app")
+            .runs_riscos_applications(),
+        "nor one a path only spells as a system store"
+    );
+    let viewer = AppAssociation::new(
+        "viewer",
+        "/System/Applications/viewer.app",
+        vec!["text/plain".to_string()],
+    );
+    assert!(!viewer.runs_riscos_applications());
+}
+
 /// A text viewer, an image viewer, and a "studio" that claims both — the
 /// shapes the match / bundle / none cases need.
 fn open_with_store() -> Vec<AppAssociation> {
@@ -6282,6 +6309,31 @@ fn an_open_records_the_application_and_access_and_never_the_document_s_name() {
     assert_ne!(unclaimed.media(), MediaType::ApplicationOctetStream);
 }
 
+/// A RISC OS application folder handed over is recorded under its own event,
+/// since what it delegates is the whole folder rather than one document.
+#[test]
+fn an_application_folder_handed_over_is_recorded_as_one() {
+    use crate::open_with::{
+        note_application_handed, APPLICATION_HANDED, APPLICATION_HANDED_MESSAGE, DOCUMENT_HANDED,
+    };
+
+    let records = Records::default();
+    note_application_handed(&records, "/System/Applications/TAIRiXBridge.app", true);
+    assert_ne!(APPLICATION_HANDED, DOCUMENT_HANDED);
+    let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+    assert_eq!(
+        *records.0.borrow(),
+        [(
+            APPLICATION_HANDED.0,
+            APPLICATION_HANDED_MESSAGE.to_string(),
+            vec![
+                pair("application", "/System/Applications/TAIRiXBridge.app"),
+                pair("access", "write"),
+            ],
+        )]
+    );
+}
+
 /// A source that records every folder it is asked to list.
 struct RecordingSource(
     BTreeMap<String, Vec<Entry>>,
@@ -6434,6 +6486,86 @@ fn a_link_to_a_risc_os_application_launches_it_where_it_lies() {
         Ok(Activation::LaunchRiscOsApplication {
             path: "/Apps/!Edit".to_string()
         })
+    );
+}
+
+/// A RISC OS application holds the `!Run` RISC OS runs it by whatever case
+/// its name is in and whatever filetype suffix it carries, found as HostFS
+/// finds one: by its own name first, and only where that finds nothing by the
+/// folder's listing, in which two names alike are none.
+#[test]
+fn an_application_s_run_file_is_found_as_hostfs_finds_one() {
+    use crate::document::holds_run_file;
+
+    fn listed(names: &[(&[u8], FileKind)]) -> Result<bool, Errno> {
+        let stream = encoded_stream(names);
+        holds_run_file(Err(Errno::NotFound), || Ok(stream))
+    }
+
+    let unread = || -> Result<Vec<u8>, Errno> { panic!("listed only where `!Run` is not") };
+    assert_eq!(holds_run_file(Ok(()), unread), Ok(true));
+    assert_eq!(
+        holds_run_file(Err(Errno::PermissionDenied), unread),
+        Err(Errno::PermissionDenied)
+    );
+    assert_eq!(
+        listed(&[
+            (b"!Boot", FileKind::Regular),
+            (b"!Run,feb", FileKind::Regular)
+        ]),
+        Ok(true),
+        "an Obey file named with its filetype"
+    );
+    assert_eq!(listed(&[(b"!RUN", FileKind::Regular)]), Ok(true));
+    assert_eq!(
+        listed(&[
+            (b"!Boot", FileKind::Regular),
+            (b"!Sprites", FileKind::Regular)
+        ]),
+        Ok(false),
+        "a folder holding none is a folder"
+    );
+    assert_eq!(
+        listed(&[(b"!run", FileKind::Regular), (b"!RUN", FileKind::Regular)]),
+        Ok(false),
+        "two alike are none HostFS would choose between"
+    );
+    assert_eq!(
+        holds_run_file(Err(Errno::NotFound), || Err(Errno::OutOfMemory)),
+        Err(Errno::OutOfMemory)
+    );
+    assert!(
+        holds_run_file(Err(Errno::NotFound), || Ok(vec![0xFF; 3])).is_err(),
+        "a listing that does not decode is no answer"
+    );
+}
+
+/// A volume the catalog of attached volumes lists is a volume whatever its
+/// title: one titled as an application is browsed into, never handed to RISC
+/// OS, and offers no folder view of an application.
+#[test]
+fn a_volume_titled_as_a_risc_os_application_is_browsed() {
+    let mut tree = BTreeMap::new();
+    tree.insert("/Storage".to_string(), vec![Entry::directory("!Games")]);
+    tree.insert("/Storage/!Games".to_string(), vec![Entry::file("!Run")]);
+    let mut browser = Browser::open_at(
+        RecordingSource(tree, alloc::rc::Rc::default()),
+        vec![STORAGE_CATALOG.to_string()],
+    )
+    .expect("lists");
+    browser.select(0).expect("selects");
+    let model = crate::chrome::ContextMenuModel::for_browser(&browser, false);
+    assert_eq!(
+        model.reason(crate::chrome::ContextCommand::OpenAsFolder),
+        "only an application opens as a folder"
+    );
+    assert_eq!(
+        browser.activate_index(0, BundleIntent::Launch),
+        Ok(Activation::Descended)
+    );
+    assert_eq!(
+        browser.folder(),
+        Some(&[STORAGE_CATALOG.to_string(), "!Games".to_string()][..])
     );
 }
 
@@ -7831,7 +7963,7 @@ fn risc_os_applications_follow_the_signed_claims_under_open_with() {
         context_choice_from_item, context_menu, ContextChoice, ContextMenuModel, ContextQuick,
     };
     use tairix_abi::window_ipc::{
-        AppMenuIconView, AppMenuRowView, DocumentName, IconPath, RegisteredApplication,
+        AppMenuIconView, AppMenuRowView, ApplicationName, IconPath, RegisteredApplication,
     };
 
     let mut browser = Browser::open_root(activation_source()).expect("root");
@@ -7840,7 +7972,7 @@ fn risc_os_applications_follow_the_signed_claims_under_open_with() {
     let candidates = alloc::vec![crate::open_with::OpenWithCandidate::of(&viewer)];
     let edit = RegisteredApplication {
         key: core::num::NonZeroU32::new(4).expect("a key"),
-        name: DocumentName::new("!Edit").expect("a name"),
+        name: ApplicationName::new("!Edit").expect("a name"),
         icon: IconPath::new("/Users/ada/Home/!Edit").expect("a path"),
     };
     let notes = Entry::file("notes.txt");
@@ -7889,6 +8021,63 @@ fn risc_os_applications_follow_the_signed_claims_under_open_with() {
             "a rule parts them from the signed claims"
         );
     }
+}
+
+/// The rule between the signed claims and the registry's applications stands
+/// before the first application shown, even where the first answered has a
+/// name no row can hold.
+#[test]
+fn the_rule_before_the_risc_os_applications_stands_before_the_first_shown() {
+    use crate::chrome::{context_menu, ContextMenuModel, ContextQuick};
+    use tairix_abi::window_ipc::{
+        AppMenuRowView, ApplicationName, IconPath, RegisteredApplication, APP_MENU_LABEL_MAX,
+    };
+
+    let mut browser = Browser::open_root(activation_source()).expect("root");
+    browser.select(2).expect("select notes.txt");
+    let viewer = AppAssociation::new("Viewer", "/System/Applications/Viewer.app", alloc::vec![]);
+    let candidates = alloc::vec![crate::open_with::OpenWithCandidate::of(&viewer)];
+    let registered = |key: u32, name: &str| RegisteredApplication {
+        key: core::num::NonZeroU32::new(key).expect("a key"),
+        name: ApplicationName::new(name).expect("a name"),
+        icon: IconPath::new("").expect("no path"),
+    };
+    let unlabelled = alloc::format!("!{}", "W".repeat(APP_MENU_LABEL_MAX + 1));
+    let riscos = [registered(1, &unlabelled), registered(2, "!Edit")];
+    let notes = Entry::file("notes.txt");
+    let quick = ContextQuick {
+        chosen: Some(&notes),
+        candidates: &candidates,
+        riscos: &riscos,
+        riscos_choices: None,
+        documents: &[],
+    };
+    let menu = context_menu(
+        ContextMenuModel::for_browser(&browser, false),
+        "Files",
+        quick,
+    )
+    .expect("the rows fit");
+    let rows: alloc::vec::Vec<_> = menu.rows().collect();
+    let open_with = rows
+        .iter()
+        .position(|(row, _)| {
+            matches!(row, AppMenuRowView::Item(item) if item.label.starts_with("Open With"))
+        })
+        .expect("Open With is declared");
+    let under: alloc::vec::Vec<_> = rows
+        .iter()
+        .filter(|(_, parent)| *parent == Some(open_with))
+        .map(|(row, _)| *row)
+        .collect();
+    assert!(
+        matches!(
+            under.as_slice(),
+            [AppMenuRowView::Item(signed), AppMenuRowView::Separator, AppMenuRowView::Item(edit)]
+                if signed.label == "Viewer" && edit.label == "Edit"
+        ),
+        "{under:?}"
+    );
 }
 
 /// A RISC OS application the registry keeps shows its choices on the
@@ -8604,6 +8793,23 @@ fn a_context_menu_title_the_bounds_refuse_opens_nothing() {
     let over_long = "F".repeat(APP_MENU_LABEL_MAX + 1);
     assert!(context_menu(model, &over_long, ContextQuick::default()).is_err());
     assert!(context_menu(model, "Files", ContextQuick::default()).is_ok());
+}
+
+/// The chooser keeps the filetype its file's volume records, so the
+/// application chosen from it opens the file as its "Open With" row would.
+#[test]
+fn the_open_with_chooser_carries_the_filetype_its_file_s_volume_records() {
+    use crate::open_with::OpenWithChooser;
+
+    let viewer = AppAssociation::new(
+        "Viewer",
+        "/System/Applications/Viewer.app",
+        alloc::vec![String::from("text/plain")],
+    );
+    let draw = Filetype::new(0xAFF).expect("a filetype");
+    let chooser = OpenWithChooser::new(&[&viewer], "/f", "f").expect("a candidate");
+    assert_eq!(chooser.recorded(), None);
+    assert_eq!(chooser.with_recorded(Some(draw)).recorded(), Some(draw));
 }
 
 #[test]

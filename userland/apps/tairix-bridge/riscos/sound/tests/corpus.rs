@@ -9,7 +9,7 @@ use tairix_riscos_kernel::corpus::{check_group, differences, replay, StillHost};
 use tairix_riscos_kernel::memory::layout::RISC_OS_5;
 use tairix_riscos_kernel::memory::policy::Ceiling;
 use tairix_riscos_kernel::module::Builtin;
-use tairix_riscos_kernel::os::{Config, Kernel};
+use tairix_riscos_kernel::os::{Config, Kernel, Model};
 
 /// FileSwitch's modules and the sound system's.
 static MODULES: LazyLock<Vec<&'static Builtin>> =
@@ -18,8 +18,10 @@ static MODULES: LazyLock<Vec<&'static Builtin>> =
 /// A session booted afresh with the sound modules.
 fn kernel() -> Kernel {
     let config = Config {
-        layout: &RISC_OS_5,
-        ceiling: Ceiling::derive(256 * 1024 * 1024),
+        model: Model::RiscOs5 {
+            layout: &RISC_OS_5,
+            ceiling: Ceiling::derive(256 * 1024 * 1024),
+        },
         memo_pages: 16,
         host: Box::new(StillHost),
         vdu: None,
@@ -30,7 +32,6 @@ fn kernel() -> Kernel {
         log: &tairix_log::DiscardSink,
         cache_key: tairix_hash::HashSeed::UNKEYED,
         show: None,
-        machine: None,
         chips: None,
     };
     Kernel::new(config).expect("a kernel")
