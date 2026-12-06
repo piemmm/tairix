@@ -335,7 +335,7 @@ fn wildcard(os: &mut Os<'_>, at: u32) -> Result<Option<Vec<u8>>, Fail> {
     if at == 0 {
         return Ok(None);
     }
-    let pattern = name::read(os, at)?;
+    let pattern = name::read_word(os, at)?;
     Ok((pattern != b"*").then_some(pattern))
 }
 

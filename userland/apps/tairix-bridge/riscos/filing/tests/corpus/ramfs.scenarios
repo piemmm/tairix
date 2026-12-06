@@ -914,6 +914,96 @@ show r0 r1 r2 v
 call XOS_ChangeDynamicArea r0=5 r1=-&40000
 show r1 v
 
+scenario ramfs-name-text
+block data 64
+block name 64
+call XOS_ChangeDynamicArea r0=5 r1=&40000
+show r1 v
+call XOS_File r0=10 r1="RAM:$.Seen" r2=&FFD r4=$data r5=$data+&4
+show v
+call XOS_File r0=8 r1="RAM:$.Dir"
+show v
+write $name s="RAM:$." b=34 s="Seen" b=0
+call XOS_File r0=17 r1=$name
+show r0 v
+write $name s="RAM:$.Se" b=34 s="en" b=0
+call XOS_File r0=17 r1=$name
+show r0 v
+write $name s="RAM:$.Seen" b=34 b=0
+call XOS_File r0=17 r1=$name
+show r0 v
+write $name b=34 s="RAM:$.Seen" b=34 b=0
+call XOS_File r0=17 r1=$name
+show r0 v
+write $name b=34 s="RAM:$.Se" b=34 b=34 s="en" b=34 b=0
+call XOS_File r0=17 r1=$name
+show r0 v
+write $name b=34 s="RAM:$.Seen" b=34 s=" xyz" b=0
+call XOS_File r0=17 r1=$name
+show r0 v
+write $name b=34 s="RAM:$.Seen" b=0
+call XOS_File r0=17 r1=$name
+show r0 v
+write $name b=34 s="RAM:$.Se en" b=34 b=0
+call XOS_File r0=17 r1=$name
+show r0 v
+call XOS_File r0=17 r1="RAM:$.Seen<32>x"
+show r0 v
+call XOS_File r0=17 r1="RAM:$.Seen<9>x"
+show r0 v
+call XOS_File r0=17 r1="RAM:$.Seen<127>x"
+show r0 v
+call XOS_File r0=17 r1="RAM:$.Se<1>en"
+show r0 v
+call XOS_File r0=17 r1="RAM:$.Seen<124>"
+show r0 v
+write $name s="RAM:$.Seen" b=9 s="x" b=0
+call XOS_File r0=17 r1=$name
+show r0 v
+write $name s="RAM:$.Seen" b=127 s="x" b=0
+call XOS_File r0=17 r1=$name
+show r0 v
+write $name s="RAM:$.Seen" b=127 b=9 b=0
+call XOS_File r0=17 r1=$name
+show r0 v
+write $name s="RAM:$.Seen" b=127 b=34 b=0
+call XOS_File r0=17 r1=$name
+show r0 v
+write $name s="RAM:$.Seen " b=34 b=0
+call XOS_File r0=17 r1=$name
+show r0 v
+write $name s="RAM::R" b=34 s="x.$" b=0
+call XOS_File r0=17 r1=$name
+show r0 v
+call XOS_File r0=17 r1="RAM::R|x.$"
+show r0 v
+write $name s="RAM::" b=127 s="x.$" b=0
+call XOS_File r0=17 r1=$name
+show r0 v
+write $name s="RAM#a" b=34 s="b:$.Seen" b=0
+call XOS_File r0=17 r1=$name
+show r0 v
+call XOS_File r0=17 r1="RAM#a,b:$.Seen"
+show r0 v
+call XOS_File r0=17 r1="RAM#ab:$.Seen"
+show r0 v
+call XOS_File r0=17 r1="RAM:$.Seen.Inside"
+show r0 v
+call XOS_Find r0=&8F r1="RAM:$.#New"
+show v
+call XOS_Find r0=&8F r1="RAM:$.Dir.#New"
+show v
+call XOS_FSControl r0=25 r1="RAM:$.Seen" r2="RAM:$.#Else"
+show v
+call XOS_File r0=6 r1="RAM:$.Seen"
+show v
+call XOS_File r0=6 r1="RAM:$.Dir"
+show v
+call XOS_FSControl r0=49 r1="RAM:"
+show r0 r1 r2 v
+call XOS_ChangeDynamicArea r0=5 r1=-&40000
+show r1 v
+
 scenario ramfs-moving
 block data 64
 block buf 512

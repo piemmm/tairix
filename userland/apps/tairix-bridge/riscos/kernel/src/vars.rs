@@ -639,7 +639,8 @@ impl Os<'_> {
     }
 
     /// `text` translated as `OS_GSTrans` translates it with `flags`, at most
-    /// `longest` bytes of it.
+    /// `longest` bytes of it, and where in `text` reading stopped: one past
+    /// its end where it ran to the end.
     ///
     /// # Errors
     ///
@@ -650,10 +651,9 @@ impl Os<'_> {
         text: &[u8],
         flags: Flags,
         longest: usize,
-    ) -> Result<Vec<u8>, Fail> {
+    ) -> Result<(Vec<u8>, usize), Fail> {
         self.with_variables(0, |vars, budget| {
             tairix_obey::gstrans::translated(text, flags, vars, budget, longest)
-                .map(|(bytes, _)| bytes)
         })
     }
 }

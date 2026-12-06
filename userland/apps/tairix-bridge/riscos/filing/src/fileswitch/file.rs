@@ -64,11 +64,11 @@ pub(crate) fn file(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let path_string;
     let search = match reason {
         12 | 13 | 21 => {
-            path_string = name::read(os, regs.r[4])?;
+            path_string = name::read_word(os, regs.r[4])?;
             Search::Path(&path_string)
         }
         14 | 15 | 22 => {
-            path_string = name::read(os, regs.r[4])?;
+            path_string = name::read_word(os, regs.r[4])?;
             Search::Variable(&path_string)
         }
         16 | 17 | 23 => Search::Plain,

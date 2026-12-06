@@ -767,7 +767,7 @@ impl Os<'_> {
         };
         for &tail in tails {
             let text = self.message_with(tail, &[])?;
-            let text = self.translated(&text, Flags::NONE, super::LONGEST)?;
+            let (text, _) = self.translated(&text, Flags::NONE, super::LONGEST)?;
             self.write_text(&text)?;
         }
         Ok(())

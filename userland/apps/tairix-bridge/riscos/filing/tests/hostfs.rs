@@ -164,12 +164,103 @@ fn a_names_codes_and_variables_are_expanded_before_it_is_resolved() {
         b"<Unset$Nothing>.Observed",
         b"<Probe$Dir",
     ] {
-        assert!(
-            !matches!(info(&mut os, name), Ok((1, ..))),
-            "{}",
+        assert_eq!(
+            info(&mut os, name).map_err(|(number, _)| number),
+            Err(0xCC),
+            "refused as RISC OS 5's FileSwitch refuses it: {}",
             String::from_utf8_lossy(name)
         );
     }
+    assert_eq!(
+        info(&mut os, b"HostFS#X:$.Observed").map_err(|(number, _)| number),
+        Err(0x40F),
+        "a special field HostFS takes none of"
+    );
+    for plain in [&b"HostFS#X"[..], b"HostFS#"] {
+        assert_eq!(
+            info(&mut os, plain).map(|info| info.0),
+            Ok(0),
+            "no colon, no prefix: a name of the current disc's: {}",
+            String::from_utf8_lossy(plain)
+        );
+    }
+}
+
+/// A path that leads nowhere — a directory missing, a file gone through, a
+/// wildcard that matched nothing, a leaf that crosses to `.` — is nothing to
+/// read or delete and nowhere to make an object, as FileCore answers each, in
+/// HostFS's own numbers; a name FileCore refuses to hold, HostFS refuses too.
+#[test]
+fn a_path_to_nowhere_is_answered_as_filecore_answers_it() {
+    let tree = Tree::new().dir("/docs").file("/docs/AFile,ffd", b"data");
+    let mut session = session(&tree, &[("/docs", "HostFS", true)]);
+    let mut os = session.kernel.os();
+    let read_type = |os: &mut Os<'_>, name: &[u8]| {
+        let name = text(os, name);
+        call(os, FILE, &[17, name])
+            .map(|regs| regs.r[0])
+            .map_err(|(number, _)| number)
+    };
+    for name in [
+        &b"HostFS:$.NoDir.File"[..],
+        b"HostFS:$.AFile.Inside",
+        b"HostFS:$.#NoMatch",
+        b"HostFS:$.NoDir.#X",
+        b"HostFS:$.N*D.File",
+        b"HostFS:$./",
+    ] {
+        assert_eq!(read_type(&mut os, name), Ok(0), "{}", lossy(name));
+    }
+    assert_eq!(read_type(&mut os, b"HostFS:$.X@Y"), Err(0x1_99CC));
+    let missing = text(&mut os, b"HostFS:$.NoDir.File");
+    assert_eq!(
+        call(&mut os, FILE, &[6, missing]).map(|regs| regs.r[0]),
+        Ok(0),
+        "a deletion beneath nothing deletes nothing"
+    );
+    assert_eq!(
+        save(&mut os, b"HostFS:$.NoDir.New", 0xFFD, b"x").map_err(|(n, _)| n),
+        Err(0x1_99D6)
+    );
+    let under_a_file = text(&mut os, b"HostFS:$.AFile.New");
+    assert_eq!(
+        call(&mut os, FILE, &[8, under_a_file]).map_err(|(n, _)| n),
+        Err(0x1_99D6)
+    );
+    for (to, number) in [
+        (&b"HostFS:$.NoDir.Else"[..], 0x1_99D6),
+        (b"HostFS:$.#Else", 0x1_99FD),
+    ] {
+        let from = text(&mut os, b"HostFS:$.AFile");
+        let to = text(&mut os, to);
+        assert_eq!(
+            call(&mut os, FS_CONTROL, &[fs_control::RENAME, from, to]).map_err(|(n, _)| n),
+            Err(number)
+        );
+    }
+    for (mode, name, number) in [
+        (0x8F, &b"HostFS:$.#New"[..], 0x1_99FD),
+        (0x8F, b"HostFS:$.AFile.New", 0xD6),
+        (0x4F, b"HostFS:$.#NoMatch", 0xD6),
+    ] {
+        let at = text(&mut os, name);
+        assert_eq!(
+            call(&mut os, FIND, &[mode, at]).map_err(|(n, _)| n),
+            Err(number),
+            "{mode:#X} {}",
+            lossy(name)
+        );
+    }
+    command(&mut os, b"Wipe HostFS:$.#NoMatch ~C~V").expect("nothing to wipe");
+    assert_eq!(
+        tree.names("/docs"),
+        ["AFile,ffd"],
+        "nothing made, nothing gone"
+    );
+}
+
+fn lossy(name: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(name)
 }
 
 /// A folder handed over once the session runs is a disc a program finds by

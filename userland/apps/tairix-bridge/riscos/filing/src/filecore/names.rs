@@ -215,3 +215,17 @@ impl EntryName {
 pub(crate) fn leaf(named: &Named) -> &[u8] {
     named.parts().last().unwrap_or_default()
 }
+
+/// [`leaf`], for an object to be made or renamed to: refused where it holds a
+/// wildcard, which FileSwitch hands on only where it matched nothing.
+pub(crate) fn new_leaf<'n>(
+    os: &mut Os<'_>,
+    client: &Client,
+    named: &'n Named,
+) -> Result<&'n [u8], Fail> {
+    let leaf = leaf(named);
+    if tairix_obey::name::is_wild(leaf) {
+        return Err(fail(os, Some(client), code::WILD));
+    }
+    Ok(leaf)
+}

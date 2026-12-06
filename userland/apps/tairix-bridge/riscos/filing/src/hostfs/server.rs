@@ -361,7 +361,9 @@ impl<D: Dir> Server<D> {
     fn answer(&mut self, request: &Request<'_>) -> Result<Answer, Refusal> {
         let reply = match *request {
             Request::Roots => return Ok(Answer::Roots),
-            Request::Read { root, path } => Reply::Object(self.read_object(root, path)?),
+            Request::Read { root, path } => {
+                Reply::Object(nothing_missing(self.read_object(root, path))?)
+            }
             Request::List {
                 root,
                 path,
@@ -419,7 +421,9 @@ impl<D: Dir> Server<D> {
                 exec,
                 attributes,
             } => self.write_info(root, path, load, exec, attributes)?,
-            Request::Delete { root, path } => Reply::Object(self.delete(root, path)?),
+            Request::Delete { root, path } => {
+                Reply::Object(nothing_missing(self.delete(root, path))?)
+            }
             Request::Rename { root, from, to } => self.rename(root, from, to)?,
             Request::Space { root } => match self.root(root)? {
                 Reached::Transfer => Reply::Space { free: 0, total: 0 },
@@ -469,7 +473,13 @@ impl<D: Dir> Server<D> {
         for leaf in leaves {
             let dir = held.as_ref().unwrap_or(top);
             let name = find(dir, leaf)?.ok_or(Refusal::NotFound)?;
-            held = Some(dir.enter(&name).map_err(refusal)?);
+            // A file is no directory to go through: what lies beyond it is
+            // missing, as FileCore finds it.
+            let entered = dir.enter(&name).map_err(|errno| match errno {
+                Errno::NotADirectory => Refusal::NotFound,
+                errno => refusal(errno),
+            });
+            held = Some(entered?);
         }
         Ok(Some((
             held,
@@ -910,8 +920,21 @@ fn same_entry<D: Dir>(a_dir: &D, a: &str, b_dir: &D, b: &str) -> bool {
     matches!((id(a_dir, a), id(b_dir, b)), (Ok(x), Ok(y)) if x == y)
 }
 
-/// The RISC OS leaf `leaf` as TAIRiX spells it.
+/// What a read or a deletion answers where its path leads nowhere: nothing
+/// there, as FileCore answers.
+fn nothing_missing(answer: Result<Object, Refusal>) -> Result<Object, Refusal> {
+    match answer {
+        Err(Refusal::NotFound) => Ok(Object::NOTHING),
+        answer => answer,
+    }
+}
+
+/// The RISC OS leaf `leaf` as TAIRiX spells it, a new object's name: refused
+/// where it holds a wildcard, as FileCore refuses one.
 fn crossed(leaf: &[u8]) -> Result<String, Refusal> {
+    if tairix_obey::name::is_wild(leaf) {
+        return Err(Refusal::Wild);
+    }
     let crossed = acorn::leaf_from_riscos(leaf).map_err(|_| Refusal::BadName)?;
     let text = core::str::from_utf8(crossed.as_bytes()).map_err(|_| Refusal::BadName)?;
     let mut name = String::new();
@@ -936,7 +959,9 @@ fn suffix_of(name: &str) -> &str {
 /// The host name the RISC OS leaf `leaf` answers to in `dir`, as HostFS
 /// finds every name ([`acorn::host_name_in`]): an exact match, else the one
 /// name that matches ignoring case, its `,xxx` suffix aside; none where
-/// nothing does.
+/// nothing does. A wildcard, which FileSwitch hands on only where it matched
+/// nothing, finds none, and so does a leaf that crosses to `.` or `..`,
+/// which no directory holds as an entry.
 ///
 /// # Errors
 ///
@@ -945,11 +970,16 @@ fn suffix_of(name: &str) -> &str {
 /// where there is no memory to hold the name or the directory lists more than
 /// [`ENTRIES_BOUND`], else the host's refusal of the lookup or of the listing.
 pub fn find<D: Dir>(dir: &D, leaf: &[u8]) -> Result<Option<String>, Refusal> {
-    acorn::host_name_in(dir, leaf).map_err(|unresolved| match unresolved {
-        acorn::Unresolved::BadName(_) => Refusal::BadName,
-        acorn::Unresolved::Ambiguous => Refusal::Ambiguous,
-        acorn::Unresolved::Refused(errno) => refusal(errno),
-    })
+    if tairix_obey::name::is_wild(leaf) {
+        return Ok(None);
+    }
+    match acorn::host_name_in(dir, leaf) {
+        Ok(found) => Ok(found),
+        Err(acorn::Unresolved::BadName(acorn::BadName::NoEntry)) => Ok(None),
+        Err(acorn::Unresolved::BadName(_)) => Err(Refusal::BadName),
+        Err(acorn::Unresolved::Ambiguous) => Err(Refusal::Ambiguous),
+        Err(acorn::Unresolved::Refused(errno)) => Err(refusal(errno)),
+    }
 }
 
 /// Every entry of `dir` RISC OS can name, as a listing gives them: in the

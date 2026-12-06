@@ -12,6 +12,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# The one RISC OS wildcard match a variable's name is matched by.
+tairix-fsmeta = { path = "../fsmeta", version = "=0.0.0" }
 # The fallible reservations every buffer a hostile string sizes takes.
 tairix-util = { path = "../util", version = "=0.0.0" }
 

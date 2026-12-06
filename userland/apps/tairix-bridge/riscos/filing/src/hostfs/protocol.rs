@@ -99,6 +99,8 @@ pub enum Refusal {
     WriteProtected,
     /// A name RISC OS could not have written.
     BadName,
+    /// A name to be made holds a wildcard.
+    Wild,
     /// Two names differ only in case, and neither is the one asked for.
     Ambiguous,
     /// The directory holds something.
@@ -120,13 +122,14 @@ pub enum Refusal {
     Failed,
 }
 
-const REFUSALS: [Refusal; 15] = [
+const REFUSALS: [Refusal; 16] = [
     Refusal::NotFound,
     Refusal::Locked,
     Refusal::AccessViolation,
     Refusal::DiscFull,
     Refusal::WriteProtected,
     Refusal::BadName,
+    Refusal::Wild,
     Refusal::Ambiguous,
     Refusal::NotEmpty,
     Refusal::Exists,

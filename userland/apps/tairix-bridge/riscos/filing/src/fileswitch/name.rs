@@ -3,9 +3,14 @@
 //! made absolute against the filing system's directories and its wildcards
 //! matched, as RISC OS 5's FileSwitch does before a filing system sees it.
 //!
-//! - A name is translated first, as GSTrans translates it with `|` as
-//!   itself: its `<n>` codes and `<variable>` references expanded, an unset
-//!   variable to nothing, and the quotes round a quoted one taken off.
+//! - A name is read as GSTrans reads it with `|` as itself, to its first
+//!   space outside quotes: its `<n>` codes and `<variable>` references
+//!   expanded, an unset variable to nothing, the quotes round a quoted one
+//!   taken off, and a control character within it refused. What it reads to
+//!   ends at its first control code: a control character or delete.
+//! - A quote, a bar or a space anywhere in a name refuses it; so do `$` and
+//!   `:` in a part of its path, a colon in its disc's name, and a comma in its
+//!   special field.
 //! - A prefix is `fs:`, `-fs-`, `fs#special:`, `-fs#special-`, `#special:`
 //!   for the current filing system, or `var:` where `var$Path` is set.
 //! - A path is made absolute: `$` is its disc's root, `:disc` a named disc's,
@@ -23,7 +28,8 @@ use alloc::vec::Vec;
 use tairix_obey::Flags;
 use tairix_riscos_kernel::error::Error;
 use tairix_riscos_kernel::filing::fs;
-use tairix_riscos_kernel::os::{Fail, Os, Regs};
+use tairix_riscos_kernel::os::{len32, Fail, Os, Regs};
+use tairix_vdu::code::Control;
 
 use super::call::{self, Info, Named, Need, DIRECTORY, IMAGE, NOT_FOUND};
 use super::system::{info, name_byte, Calls};
@@ -182,10 +188,7 @@ impl Resolved {
     }
 }
 
-/// Whether a path part is wildcarded.
-pub(crate) fn wild(part: &[u8]) -> bool {
-    part.iter().any(|&b| b == b'*' || b == b'#')
-}
+pub(crate) use tairix_obey::name::is_wild as wild;
 
 /// Whether `name` matches the wildcarded `pattern`, ignoring ASCII case:
 /// `*` any run and `#` any one character.
@@ -193,15 +196,68 @@ pub(crate) fn matches(pattern: &[u8], name: &[u8]) -> bool {
     tairix_fsmeta::preset::acorn::wildcard_matches(pattern, name, |b| b.to_ascii_uppercase())
 }
 
-/// The name at `address`, as FileSwitch reads one: past leading spaces, to
-/// its first space or control character; no pointer at all is a string that
-/// cannot be read.
-pub(crate) fn read(os: &mut Os<'_>, address: u32) -> Result<Vec<u8>, Fail> {
-    Ok(read_from(os, address)?.0)
+/// How FileSwitch translates a name: `|` as itself, a space outside quotes
+/// ending it.
+const NAME_FLAGS: Flags = Flags::NO_ESCAPES.union(Flags::SPACE_ENDS);
+
+/// A name as it was given: translated, and where its text stood.
+pub(crate) struct Given {
+    /// The name.
+    pub(crate) name: Vec<u8>,
+    /// Where its text starts, past leading spaces.
+    pub(crate) start: u32,
+    /// Where its text ends: past the space that ended it, if one did.
+    pub(crate) end: u32,
 }
 
-/// As [`read`], with the address the name starts at.
-pub(crate) fn read_from(os: &mut Os<'_>, address: u32) -> Result<(Vec<u8>, u32), Fail> {
+/// The name at `address`, as RISC OS 5's FileSwitch reads one; no pointer at
+/// all is a string that cannot be read.
+pub(crate) fn read(os: &mut Os<'_>, address: u32) -> Result<Vec<u8>, Fail> {
+    Ok(read_given(os, address)?.name)
+}
+
+/// As [`read`], with where the name's text stood. A name GSTrans reads past
+/// the longest is refused, whatever it would have met there.
+pub(crate) fn read_given(os: &mut Os<'_>, address: u32) -> Result<Given, Fail> {
+    let start = past_spaces(os, address)?;
+    let (text, ended) = os.read_until(start, NAME_MOST, tairix_obey::is_terminator)?;
+    let (mut name, used) = match os.translated(&text, NAME_FLAGS, NAME_MOST) {
+        Ok(read) if ended || read.1 <= text.len() => read,
+        Ok(_) => return Err(error::bad_name(os)),
+        Err(_) if !ended => return Err(error::bad_name(os)),
+        Err(fail) => return Err(fail),
+    };
+    let length = name
+        .iter()
+        .position(|&b| Control::of(b).is_some())
+        .unwrap_or(name.len());
+    name.truncate(length);
+    Ok(Given {
+        name,
+        start,
+        end: start.wrapping_add(len32(used.min(text.len()))),
+    })
+}
+
+/// The word at `address`, untranslated, as FileSwitch reads a path list, a
+/// pattern or a string it resolves no name from: past leading spaces, to its
+/// first space or control character.
+pub(crate) fn read_word(os: &mut Os<'_>, address: u32) -> Result<Vec<u8>, Fail> {
+    Ok(read_word_from(os, address)?.0)
+}
+
+/// As [`read_word`], with the address the word starts at.
+pub(crate) fn read_word_from(os: &mut Os<'_>, address: u32) -> Result<(Vec<u8>, u32), Fail> {
+    let at = past_spaces(os, address)?;
+    let (word, ended) = os.read_until(at, NAME_MOST, |b| b <= b' ')?;
+    if !ended {
+        return Err(error::bad_name(os));
+    }
+    Ok((word, at))
+}
+
+/// The first byte from `address` that is not a space.
+fn past_spaces(os: &mut Os<'_>, address: u32) -> Result<u32, Fail> {
     if address == 0 {
         return Err(os.error(tairix_riscos_kernel::error::BAD_STRING));
     }
@@ -209,11 +265,7 @@ pub(crate) fn read_from(os: &mut Os<'_>, address: u32) -> Result<(Vec<u8>, u32),
     while os.read_byte(at)? == b' ' {
         at = at.wrapping_add(1);
     }
-    let (name, ended) = os.read_until(at, NAME_MOST, |b| b <= b' ')?;
-    if !ended {
-        return Err(error::bad_name(os));
-    }
-    Ok((name, at))
+    Ok(at)
 }
 
 /// The number of the filing system named `name`, if one is registered.
@@ -247,16 +299,9 @@ pub(crate) enum Unknown {
     Plain,
 }
 
-/// `name` split into its prefix, special field and path, once translated
-/// as RISC OS 5's FileSwitch translates every name it is given: GSTrans with
-/// `|` as itself.
-pub(crate) fn parse(os: &mut Os<'_>, name: &[u8]) -> Result<Parsed, Fail> {
-    let expanded = os.translated(name, Flags::NO_ESCAPES, NAME_MOST)?;
-    parse_taking(os, &expanded, Unknown::Refused)
-}
-
-/// As [`parse`], a prefix that names nothing taken as `unknown` says.
-pub(crate) fn parse_taking(os: &mut Os<'_>, name: &[u8], unknown: Unknown) -> Result<Parsed, Fail> {
+/// The name `name`, as [`read`] gives one, split into its prefix, special
+/// field and path, a prefix that names nothing taken as `unknown` says.
+pub(crate) fn parse(os: &mut Os<'_>, name: &[u8], unknown: Unknown) -> Result<Parsed, Fail> {
     let plain = |name: &[u8]| Parsed {
         prefix: Prefix::Current,
         special: None,
@@ -305,11 +350,13 @@ pub(crate) fn parse_taking(os: &mut Os<'_>, name: &[u8], unknown: Unknown) -> Re
                 path: rest.to_vec(),
             });
         }
-        let close = rest.iter().position(|&b| b == b':').unwrap_or(rest.len());
+        let Some(close) = rest.iter().position(|&b| b == b':') else {
+            return Ok(plain(name));
+        };
         return Ok(Parsed {
             prefix: Prefix::System(number),
             special: Some(rest[..close].to_vec()),
-            path: rest.get(close + 1..).unwrap_or_default().to_vec(),
+            path: rest[close + 1..].to_vec(),
         });
     }
     if name[end] != b':' {
@@ -846,6 +893,9 @@ fn matched(os: &mut Os<'_>, resolved: &mut Resolved) -> Result<(), Fail> {
 /// `parsed`, which has no path variable, resolved.
 fn resolved(os: &mut Os<'_>, parsed: &Parsed) -> Result<Resolved, Fail> {
     let (calls, directories) = chosen(os, &parsed.prefix)?;
+    if !parsed.special.as_deref().is_none_or(special_passes) {
+        return Err(error::bad_name(os));
+    }
     if parsed.path.is_empty() {
         if !calls.has(info::NULL_NAMES) {
             return Err(error::needs_name(os, calls.number));
@@ -882,8 +932,9 @@ fn resolved(os: &mut Os<'_>, parsed: &Parsed) -> Result<Resolved, Fail> {
 }
 
 /// Whether RISC OS 5's FileSwitch hands `path` on: a first part that names
-/// a disc with no colon in its name — its root may follow — or a directory by
-/// its sign, or is [`ordinary`]; every other part ordinary.
+/// a disc by a name, not empty, holding no colon nor anything [`unnameable`]
+/// — its root may follow — or a directory by its sign, or is [`ordinary`];
+/// every other part ordinary.
 pub(crate) fn passes(path: &[u8]) -> bool {
     let mut parts = path.split(|&b| b == b'.').peekable();
     let Some(first) = parts.next() else {
@@ -891,7 +942,7 @@ pub(crate) fn passes(path: &[u8]) -> bool {
     };
     let disc = first.strip_prefix(b":");
     let named = match disc {
-        Some(disc) => !disc.contains(&b':'),
+        Some(disc) => !disc.is_empty() && !disc.iter().any(|&b| unnameable(b) || b == b':'),
         None => matches!(first, b"$" | b"@" | b"&" | b"%" | b"\\") || ordinary(first),
     };
     if !named {
@@ -904,16 +955,27 @@ pub(crate) fn passes(path: &[u8]) -> bool {
 }
 
 /// Whether FileSwitch hands on `part` of a path past where it is rooted:
-/// the parent, `^`, or a name neither beginning with a directory's sign, `:`
-/// or `|` nor holding `$`, `:` or `|` anywhere.
+/// the parent, `^`, or a name neither beginning with a directory's sign or
+/// `:` nor holding `$`, `:` or what no part of a name holds anywhere.
 fn ordinary(part: &[u8]) -> bool {
     part == b"^"
         || !(part.is_empty()
-            || matches!(
-                part[0],
-                b'@' | b'^' | b'\\' | b'$' | b'&' | b'%' | b':' | b'|'
-            )
-            || part.iter().any(|&b| matches!(b, b'$' | b':' | b'|')))
+            || matches!(part[0], b'@' | b'^' | b'\\' | b'$' | b'&' | b'%' | b':')
+            || part
+                .iter()
+                .any(|&b| unnameable(b) || matches!(b, b'$' | b':')))
+}
+
+/// Whether FileSwitch refuses `byte` anywhere in a name: a quote, a bar, or a
+/// space, which a name it reads holds only from a translation.
+const fn unnameable(byte: u8) -> bool {
+    matches!(byte, b'"' | b'|' | b' ')
+}
+
+/// Whether FileSwitch hands on the special field `special`: one holding no
+/// comma and nothing [`unnameable`].
+fn special_passes(special: &[u8]) -> bool {
+    !special.iter().any(|&b| unnameable(b) || b == b',')
 }
 
 /// The special field `given` as it roots a path on a filing system that
@@ -1016,7 +1078,7 @@ fn expand(
         name.extend_from_slice(element);
         name.extend_from_slice(rest);
         // Read expanded already, a path's elements are not expanded again.
-        let parsed = parse_taking(os, &name, Unknown::Refused)?;
+        let parsed = parse(os, &name, Unknown::Refused)?;
         expand_variable(os, parsed, depth, tries)?;
     }
     Ok(())
@@ -1070,7 +1132,7 @@ pub(crate) fn find_named(
     search: Search<'_>,
     need: Need,
 ) -> Result<(Resolved, Info), Fail> {
-    let parsed = parse(os, name)?;
+    let parsed = parse(os, name, Unknown::Refused)?;
     let tries = candidates(os, parsed, search)?;
     first_found(os, tries, need)
 }
@@ -1080,7 +1142,7 @@ pub(crate) fn find_named(
 /// although it refuses that name to anything else.
 pub(crate) fn find_on_disc(os: &mut Os<'_>, address: u32) -> Result<(Resolved, Info), Fail> {
     let name = read(os, address)?;
-    let parsed = parse(os, &name)?;
+    let parsed = parse(os, &name, Unknown::Refused)?;
     let mut tries = candidates(os, parsed, Search::Plain)?;
     for parsed in tries.iter_mut().filter(|parsed| parsed.path.is_empty()) {
         parsed.path = b"@".to_vec();
@@ -1115,7 +1177,7 @@ pub(crate) fn locate_named(
     name: &[u8],
     search: Search<'_>,
 ) -> Result<Resolved, Fail> {
-    let parsed = parse(os, name)?;
+    let parsed = parse(os, name, Unknown::Refused)?;
     let first = candidates(os, parsed, search)?.into_iter().next();
     match first {
         Some(parsed) => resolved(os, &parsed),
@@ -1132,7 +1194,7 @@ pub(crate) fn canonical(
     search: Search<'_>,
 ) -> Result<Resolved, Fail> {
     let name = read(os, address)?;
-    let parsed = parse(os, &name)?;
+    let parsed = parse(os, &name, Unknown::Refused)?;
     let tries = candidates(os, parsed, search)?;
     let count = tries.len();
     for (index, parsed) in tries.into_iter().enumerate() {
@@ -1148,7 +1210,7 @@ pub(crate) fn canonical(
 /// unmatched: the part of its path after its last full stop.
 pub(crate) fn given_leaf(os: &mut Os<'_>, address: u32) -> Result<Vec<u8>, Fail> {
     let name = read(os, address)?;
-    let parsed = parse(os, &name)?;
+    let parsed = parse(os, &name, Unknown::Refused)?;
     Ok(leaf(&parsed.path).to_vec())
 }
 

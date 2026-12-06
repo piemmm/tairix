@@ -8847,6 +8847,36 @@ show $fs+&2144:64
 show $fs+&2184:64
 show $fs+&21C4:64
 write $fs+&2000 w=0
+call XOS_Find r0=&80 r1="TxLog:$.newz.newn"
+show v
+keep r0 h
+call XOS_Find r0=0 r1=$h
+show v
+show $fs+&2000:4
+show $fs+&2004:64
+show $fs+&2044:64
+show $fs+&2084:64
+show $fs+&20C4:64
+show $fs+&2104:64
+show $fs+&2144:64
+show $fs+&2184:64
+show $fs+&21C4:64
+write $fs+&2000 w=0
+call XOS_Find r0=&80 r1="TxLog:$.onef.newn"
+show v
+keep r0 h
+call XOS_Find r0=0 r1=$h
+show v
+show $fs+&2000:4
+show $fs+&2004:64
+show $fs+&2044:64
+show $fs+&2084:64
+show $fs+&20C4:64
+show $fs+&2104:64
+show $fs+&2144:64
+show $fs+&2184:64
+show $fs+&21C4:64
+write $fs+&2000 w=0
 call XOS_Release r0=&1D r1=$fs+&10E0 r2=$fs
 call XOS_FSControl r0=36 r1=&ABC
 call XOS_FSControl r0=14 r1="HostFS"

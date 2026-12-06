@@ -794,6 +794,10 @@ processor features are read from its ID registers. The number conversions,
 `OS_SubstituteArgs` and `OS_ReadArgs` are RISC OS's, `OS_ReadArgs` leaving R1
 where its reading stopped as RISC OS 5's does: at the arguments' terminator,
 or a byte before them where a name its template does not hold begins them.
+GSTrans takes its string's text to the end of the line, so one whose line runs
+into memory that cannot be read aborts, as RISC OS 5's does where a space ends
+the string — but for a string holding a `<`, which RISC OS 5 reads only to
+that space: a known difference.
 `OS_HeapSort` runs
 Knuth's algorithm H step for step as RISC OS does, so equal keys, and every
 comparison a guest routine sees, match; it moves sorted blocks a cycle at a
@@ -1312,13 +1316,18 @@ shares with the vectors' defaults are the kernel's.
   every element but the last. A special field given to a filing system that
   takes none is refused, `&40F`, at the call that would hand it over, so a
   name that needs no call is still made canonical; an empty one roots its
-  path at `$` without asking for the disc. A name ends at its first space.
-  FileSwitch refuses (`&CC`) a name with no path — but on a filing system that
-  takes an empty name, as `kbd:` does, which is handed one — and one whose part past the
-  first is a directory's sign, begins with one, `:` or `|` — the parent `^`
-  apart — or holds `$`, `:` or `|`, and a disc's name holding a colon, as RISC
-  OS 5 refuses them; whatever else
-  a filing system cannot hold is its own to refuse. A disc's operation
+  path at `$` without asking for the disc. A name is read as GSTrans reads it
+  with `|` as itself, to its first space outside quotes, a control character
+  within it "string not recognised", `&FD`; what that reads ends at its first
+  control character or delete, so `<9>` ends a name and `<32>` puts a space
+  in it. A special field ends at its colon: `fs#special` with none is no
+  prefix but a name. FileSwitch refuses (`&CC`) a name with no path — but on
+  a filing system that takes an empty name, as `kbd:` does, which is handed
+  one — one holding a quote, a bar or a space anywhere, one whose part past
+  the first is a directory's sign or begins with one or `:` — the parent `^`
+  apart — or holds `$` or `:`, a disc's name that is empty or holds a colon,
+  and a special field holding a comma, as RISC OS 5 refuses them; whatever
+  else a filing system cannot hold is its own to refuse. A disc's operation
   (`OS_FSControl` 41 to 57) alone takes no path as the current directory.
 - **Open files.** Handles are the highest free from 255 down, the one an
   open takes held while its filing system works, so a file that filing
@@ -1347,9 +1356,11 @@ shares with the vectors' defaults are the kernel's.
   FileCore's for a locked file does not. A file is restamped only if modified
   — written, or refused an `OS_GBPB` write, which RISC OS 5 counts as a
   change. An ensure is not one. An openout of a missing file makes it by
-  `FSEntry_File` 7 first; a make the filing system refuses goes unreported,
-  the open after it answering, so one in a missing directory is FileSwitch's
-  "unable to open", `&D6`, as on RISC OS 5.
+  `FSEntry_File` 7 first, wherever the name leads; a make the filing system
+  refuses as finding nothing goes unreported, the open after it answering, so
+  one in a missing directory is FileSwitch's "unable to open", `&D6`, and any
+  other refusal is the answer — FileCore's "wild cards", `&117FD` on `RAM:`,
+  for a name holding a wildcard — as on RISC OS 5.
 - **Whole files.** Every reason of `OS_File` reads its object first: a missing
   one is never handed to the filing system, but by reasons 1 to 4 to a filing
   system always called to open a file, which is asked all the same, as RISC
@@ -1468,6 +1479,13 @@ within `Scrap`'s bound.
   where the volume keeps no attributes — is refused before a save empties
   the file it would replace. A file is opened only as its attributes allow,
   and a locked one is neither saved over, deleted nor renamed.
+- **Paths that reach nothing** are answered as FileCore answers them, in
+  HostFS's own numbers. A path through a missing directory or a file, a
+  wildcard that matched nothing, or a leaf that crosses to `.` reads, deletes
+  and opens as nothing there; saving, making or moving to one is "not found",
+  `&199D6`; a new name holding a wildcard is "wild cards", `&199FD`; and a
+  name holding a character FileCore keeps out of one is refused, `&199CC`,
+  where RPCEmu's own HostFS looks for it on the host.
 - **What may change.** A root the session may not write refuses every change
   as a protected disc does. Nothing on `Transfer` is made, deleted or renamed,
   and a delivered file is written only where it was delivered writable; where
@@ -1653,7 +1671,9 @@ none.
 - **Names.** A disc of one character is the drive it numbers, or letters from
   `A`; a longer one is a disc's name, matched ignoring case as RISC OS folds
   Latin-1, wildcards and all. A part holding `@`, `^`, `\`, `&` or `%` is
-  refused as a bad name; FileSwitch refuses the rest.
+  refused as a bad name; FileSwitch refuses the rest. An object made, or
+  renamed, by a name holding a wildcard — which FileSwitch hands on only
+  where it matched nothing — is refused, "wild cards".
 - **Objects** are placed, grown, settled and moved as `lib/filecore` does it,
   which is RISC OS 5's FileCore: allocation in whole sectors, small objects
   sharing a fragment, an open file taking every free byte, its entry giving
@@ -1786,6 +1806,11 @@ to RISC OS 5's module as recorded.
   within the path) or every driver for nought, and the services
   (`DeviceFSStarting` on a callback at its start, `DeviceFSDying`,
   `DeviceDead`, `DeviceFSCloseRequest`) are issued as RISC OS 5 issues them.
+- **Files.** A device's information is read and its information and
+  attributes taken; a creation is taken as done whatever it names, as a save
+  through an open asks for one, so an openout of a device not there is
+  FileSwitch's "unable to open"; a load, deletion, directory or rename is
+  "bad operation", `&13501`.
 - **Streams.** An open calls `Initialise` with the stream's handle — a
   block of the RMA, its poll word at `&34` — its flags, the file's handle,
   the special block and the open's mode; then, for a buffered device,

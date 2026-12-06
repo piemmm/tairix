@@ -456,6 +456,8 @@ const EXISTS: Error = own_error(code::EXISTS, "Exists");
 const DISC_FULL: Error = own_error(code::DISC_FULL, "DiscFull");
 const PROTECTED: Error = own_error(code::WRITE_PROTECTED, "Protected");
 const BAD_NAME: Error = own_error(code::BAD_NAME, "BadName");
+const WILD: Error = own_error(code::WILD, "Wild");
+const MISSING: Error = own_error(code::NOT_FOUND, "NotFound");
 const AMBIGUOUS: Error = own_error(code::BAD_NAME, "Ambiguous");
 const NOT_EMPTY: Error = own_error(code::DIR_NOT_EMPTY, "NotEmpty");
 const ACCESS: Error = own_error(code::ACCESS, "Access");
@@ -488,9 +490,9 @@ fn fail(os: &mut Os<'_>, error: Error) -> Fail {
 
 /// The error RISC OS gives for what the server refused.
 fn refused(os: &mut Os<'_>, refusal: Refusal) -> Fail {
-    use tairix_riscos_kernel::filing::{IS_A_DIRECTORY, NOT_FOUND, NO_DIRECTORY};
+    use tairix_riscos_kernel::filing::{IS_A_DIRECTORY, NO_DIRECTORY};
     match refusal {
-        Refusal::NotFound => os.error(NOT_FOUND),
+        Refusal::NotFound => fail(os, MISSING),
         Refusal::IsADirectory => os.error(IS_A_DIRECTORY),
         Refusal::NotADirectory => os.error(NO_DIRECTORY),
         Refusal::Locked => fail(os, LOCKED),
@@ -498,6 +500,7 @@ fn refused(os: &mut Os<'_>, refusal: Refusal) -> Fail {
         Refusal::DiscFull => fail(os, DISC_FULL),
         Refusal::WriteProtected => fail(os, PROTECTED),
         Refusal::BadName => fail(os, BAD_NAME),
+        Refusal::Wild => fail(os, WILD),
         Refusal::Ambiguous => fail(os, AMBIGUOUS),
         Refusal::NotEmpty => fail(os, NOT_EMPTY),
         Refusal::AccessViolation => fail(os, ACCESS),

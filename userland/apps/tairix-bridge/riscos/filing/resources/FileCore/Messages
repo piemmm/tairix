@@ -30,6 +30,7 @@ DiscFull:The disc is full
 Disc:The disc could not be read or written
 WriteProt:That disc may not be changed
 BadName:FileCore cannot spell that name
+Wild:A new name may not hold a wildcard
 BadAtt:Those attributes do not make sense
 DriveEmpty:There is no disc in that drive
 DiscNotFound:There is no disc of that name

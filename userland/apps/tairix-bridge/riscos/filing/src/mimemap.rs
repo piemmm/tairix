@@ -211,7 +211,7 @@ fn swi(os: &mut Os<'_>, offset: u32, regs: &mut Regs) -> Result<(), Fail> {
             .and_then(Filetype::new)
             .and_then(Mapping::of_type),
         Form::Name => {
-            let name = crate::fileswitch::name::read(os, value)?;
+            let name = crate::fileswitch::name::read_word(os, value)?;
             of_name(os, &name)?
         }
         // A MIME type ends as a name does; an extension only at a zero.

@@ -465,6 +465,43 @@ scenario ramfs-names
 70 r0=&0003F000 r1=&0003F000 r2=&00040000 v=0
 71 r1=&00040000 v=0
 
+scenario ramfs-name-text
+1 r1=&00040000 v=0
+2 v=0
+3 v=0
+4 v=1 error=&000000CC
+5 v=1 error=&000000CC
+6 v=1 error=&000000CC
+7 r0=&00000001 v=0
+8 v=1 error=&000000CC
+9 r0=&00000001 v=0
+10 v=1 error=&000000FD
+11 v=1 error=&000000CC
+12 v=1 error=&000000CC
+13 r0=&00000001 v=0
+14 r0=&00000001 v=0
+15 r0=&00000000 v=0
+16 v=1 error=&000000CC
+17 v=1 error=&000000FD
+18 r0=&00000001 v=0
+19 v=1 error=&000000FD
+20 r0=&00000001 v=0
+21 r0=&00000001 v=0
+22 v=1 error=&000000CC
+23 v=1 error=&000000CC
+24 v=1 error=&000000CC
+25 v=1 error=&000000CC
+26 v=1 error=&000000CC
+27 v=1 error=&0000040F
+28 r0=&00000000 v=0
+29 v=1 error=&000117FD
+30 v=1 error=&000117FD
+31 v=1 error=&000117FD
+32 v=0
+33 v=0
+34 r0=&0003F000 r1=&0003F000 r2=&00040000 v=0
+35 r1=&00040000 v=0
+
 scenario ramfs-moving
 1 r1=&00040000 v=0
 2 v=0

@@ -463,8 +463,8 @@ pub(crate) fn name_of_number(os: &mut Os<'_>, number: u32) -> Result<Option<Vec<
 /// `OS_FSControl` 11: the temporary filing system set from the prefix at
 /// R1; R1 past it, R2 its number or -1 for none, R3 its special field or 0.
 fn prefix(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
-    let (text, start) = name::read_from(os, regs.r[1])?;
-    let parsed = name::parse_taking(os, &text, name::Unknown::Plain)?;
+    let (text, start) = name::read_word_from(os, regs.r[1])?;
+    let parsed = name::parse(os, &text, name::Unknown::Plain)?;
     regs.r[3] = match (&parsed.special, text.iter().position(|&b| b == b'#')) {
         (Some(special), Some(hash)) if !special.is_empty() => start.wrapping_add(len32(hash) + 1),
         _ => 0,
@@ -487,10 +487,10 @@ fn prefix(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 fn canonicalise(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let path_text;
     let search = if regs.r[3] != 0 {
-        path_text = name::read(os, regs.r[3])?;
+        path_text = name::read_word(os, regs.r[3])?;
         Search::Variable(&path_text)
     } else if regs.r[4] != 0 {
-        path_text = name::read(os, regs.r[4])?;
+        path_text = name::read_word(os, regs.r[4])?;
         Search::Path(&path_text)
     } else {
         Search::Plain
@@ -550,7 +550,7 @@ fn set_from_name(os: &mut Os<'_>, at: u32, which: Dir) -> Result<(), Fail> {
             directories.put(which, Some(selection));
         }
     })?;
-    if let Prefix::System(chosen) = name::parse(os, &text)?.prefix {
+    if let Prefix::System(chosen) = name::parse(os, &text, name::Unknown::Refused)?.prefix {
         with(os, |state| {
             state.current = Some(chosen);
             state.prefixed = None;
@@ -611,7 +611,7 @@ fn set_unchecked(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let Some(number) = named_system(os, regs.r[3], false)? else {
         return Err(no_system(os, regs.r[3]));
     };
-    let path = name::read(os, regs.r[1])?;
+    let path = name::read_word(os, regs.r[1])?;
     let special = if regs.r[6] == 0 {
         None
     } else {

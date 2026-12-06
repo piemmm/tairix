@@ -162,7 +162,7 @@ fn save(os: &mut Os<'_>, workspace: u32, client: &Client, regs: &Regs) -> Result
     let (named, drive) = resolve(os, workspace, client, regs.r[1])?;
     let (load, exec, start, end) = (regs.r[2], regs.r[3], regs.r[4], regs.r[5]);
     let size = end.wrapping_sub(start);
-    let leaf = names::leaf(&named);
+    let leaf = names::new_leaf(os, client, &named)?;
     let (parent, existing) = with_volume(os, workspace, drive, |volume, _| {
         Ok(match names::reach(volume, &named)? {
             Found::Root => (None, None),
@@ -251,7 +251,7 @@ fn create(os: &mut Os<'_>, workspace: u32, client: &Client, regs: &Regs) -> Resu
     let (named, drive) = resolve(os, workspace, client, regs.r[1])?;
     let (load, exec) = (regs.r[2], regs.r[3]);
     let size = regs.r[5].wrapping_sub(regs.r[4]);
-    let leaf = names::leaf(&named);
+    let leaf = names::new_leaf(os, client, &named)?;
     let (parent, existing) = with_volume(os, workspace, drive, |volume, _| {
         Ok(match names::reach(volume, &named)? {
             Found::Root => (None, None),
@@ -303,7 +303,7 @@ fn create_directory(
 ) -> Result<(), Fail> {
     let (named, drive) = resolve(os, workspace, client, regs.r[1])?;
     let (load, exec) = (regs.r[2], regs.r[3]);
-    let leaf = names::leaf(&named);
+    let leaf = names::new_leaf(os, client, &named)?;
     let made = with_volume(os, workspace, drive, |volume, _| {
         let parent = match names::reach(volume, &named)? {
             Found::Root => return Ok(true),
@@ -431,6 +431,9 @@ pub(super) fn open(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         return Err(os.error(UNSUPPORTED));
     }
     let (named, drive) = resolve(os, workspace, &client, regs.r[1])?;
+    if reason == reasons::CREATE {
+        names::new_leaf(os, &client, &named)?;
+    }
     let (sector, found) = with_volume(os, workspace, drive, |volume, seen| {
         let sector = volume.disc_mut().sector();
         let found = match names::walk(volume, &named)? {
@@ -968,7 +971,7 @@ fn rename(os: &mut Os<'_>, workspace: u32, client: &Client, regs: &mut Regs) -> 
         regs.r[1] = 1;
         return Ok(());
     }
-    let to_leaf = names::leaf(&to);
+    let to_leaf = names::new_leaf(os, client, &to)?;
     let plan = with_volume(os, workspace, from_drive, |volume, _| {
         let Some(Found::Entry {
             parent: from_parent,

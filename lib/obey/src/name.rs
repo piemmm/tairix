@@ -42,34 +42,11 @@ pub fn is_creatable(name: &[u8]) -> bool {
     !name.is_empty() && !is_wild(name)
 }
 
-/// Whether `pattern` matches the whole of `name`, letters in either case.
+/// Whether `pattern` matches the whole of `name`, letters in either case:
+/// RISC OS's one wildcard match, `lib/fsmeta`'s, through [`upper`].
 #[must_use]
 pub fn matches(pattern: &[u8], name: &[u8]) -> bool {
-    let (mut p, mut n) = (0, 0);
-    // Where to resume after the last `*`: the pattern past it, the name at
-    // the next byte it has not yet stood for.
-    let mut resume: Option<(usize, usize)> = None;
-    while let Some(&wanted) = name.get(n) {
-        match pattern.get(p) {
-            Some(b'*') => {
-                p += 1;
-                resume = Some((p, n));
-            }
-            Some(&c) if c == b'#' || upper(c) == upper(wanted) => {
-                p += 1;
-                n += 1;
-            }
-            _ => match resume {
-                Some((after, from)) => {
-                    p = after;
-                    n = from + 1;
-                    resume = Some((after, n));
-                }
-                None => return false,
-            },
-        }
-    }
-    pattern[p..].iter().all(|&c| c == b'*')
+    tairix_fsmeta::preset::acorn::wildcard_matches(pattern, name, upper)
 }
 
 #[cfg(test)]

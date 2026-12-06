@@ -3,7 +3,9 @@
 //! An object is read first, as RISC OS 5 reads it. A file opened to be read
 //! or updated must exist; one created is truncated if it does, and made by
 //! `FSEntry_File` 7 if not, before the filing system opens it for update —
-//! to be written only where the filing system permits it.
+//! to be written only where the filing system permits it. A make refused as
+//! finding nothing is answered by the open after it; any other refusal is
+//! the answer.
 //! A filing system that is always called to open a file is called whether
 //! or not the file exists, and makes any it creates itself. A directory may
 //! be opened to be read, as programs that test for an object that way
@@ -12,7 +14,7 @@
 use tairix_riscos_kernel::filing::filetype::DATA;
 use tairix_riscos_kernel::filing::fs::{self, file_info};
 use tairix_riscos_kernel::filing::{BAD_FIND, IS_A_DIRECTORY, NOT_FOUND};
-use tairix_riscos_kernel::os::{quietly, Fail, Os, Regs};
+use tairix_riscos_kernel::os::{Fail, Os, Regs};
 use tairix_riscos_kernel::swi::os::find::{
     INPUT, MUST_EXIST, NO_DIRECTORY, OUTPUT, PATH, UPDATE as KIND,
 };
@@ -36,11 +38,11 @@ pub(crate) fn find(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let search = match mode & PATH {
         0 => Search::Variable(b"File$Path"),
         1 => {
-            path_string = name::read(os, regs.r[2])?;
+            path_string = name::read_word(os, regs.r[2])?;
             Search::Path(&path_string)
         }
         2 => {
-            path_string = name::read(os, regs.r[2])?;
+            path_string = name::read_word(os, regs.r[2])?;
             Search::Variable(&path_string)
         }
         _ => Search::Plain,
@@ -123,6 +125,12 @@ fn unopened(os: &mut Os<'_>, address: u32, mode: u32) -> Result<u32, Fail> {
     }
 }
 
+/// Whether the error at `block` is a "not found", FileSwitch's or a filing
+/// system's own: the error number's low byte.
+fn finds_nothing(os: &mut Os<'_>, block: u32) -> Result<bool, Fail> {
+    Ok(os.read_word(block)? & 0xFF == NOT_FOUND.number)
+}
+
 /// What a file opened for update may do: be written where its filing system
 /// permits it, which a locked file's does not.
 const fn writing(opened: &call::Opened) -> u32 {
@@ -137,7 +145,8 @@ const fn writing(opened: &call::Opened) -> u32 {
 /// `mode`: its handle. Where the open answers none, a filing system always
 /// called to open gives what [`unopened`] gives, and any other "unable to
 /// open" whatever the mode. As on RISC OS 5, a create the filing system
-/// refuses is answered by the open after it.
+/// refuses as finding nothing is answered by the open after it, and any
+/// other refusal of it is the answer.
 fn create(os: &mut Os<'_>, address: u32, search: Search<'_>, mode: u32) -> Result<u32, Fail> {
     let mut resolved = name::locate(os, address, search)?;
     let found = name::info(os, &mut resolved, Need::Kind)?;
@@ -150,12 +159,10 @@ fn create(os: &mut Os<'_>, address: u32, search: Search<'_>, mode: u32) -> Resul
         let mut make = Regs::default();
         make.r[2] = load;
         make.r[3] = exec;
-        quietly(call::file_modifying(
-            os,
-            &resolved,
-            fs::file::CREATE,
-            &mut make,
-        ))?;
+        match call::file_modifying(os, &resolved, fs::file::CREATE, &mut make) {
+            Err(Fail::Error(block)) if finds_nothing(os, block)? => {}
+            outcome => outcome?,
+        }
     }
     let handle = open::holding(os, |os, handle| {
         let opened = call::open_for_update(os, &resolved, handle, mode)?;

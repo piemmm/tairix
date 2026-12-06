@@ -196,15 +196,12 @@ pub(super) fn close(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 }
 
 /// `FSEntry_File`: an object's information read; its information and
-/// attributes taken, and a device made that is there already, as a save
-/// through an open asks; a load, delete, creation and anything else
-/// refused.
+/// attributes taken, and a creation taken as done whatever it names, as RISC
+/// OS 5's DeviceFS takes the one a save through an open asks for, a device
+/// being no file it could make; a load, delete and anything else refused.
 pub(super) fn file(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     match regs.r[0] {
-        fs::file::CREATE => match named(os, regs.r[1])? {
-            Named::Device(_) => Ok(()),
-            Named::Root | Named::Nothing => Err(fail(os, BAD_OPERATION)),
-        },
+        fs::file::CREATE => named(os, regs.r[1]).map(drop),
         fs::file::READ_INFO => {
             let info = match named(os, regs.r[1])? {
                 Named::Root => Info {

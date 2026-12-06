@@ -113,27 +113,22 @@ fn each_delivery_stands_in_a_directory_of_its_own() {
     for missing in [&b"4"[..], b"0", b"01", b"1.Other", b"x"] {
         assert_eq!(object(&mut server, missing), Object::NOTHING, "{missing:?}");
     }
-    assert_eq!(
-        ask(
-            &mut server,
-            &Request::Read {
-                root: TRANSFER,
-                path: b"4.Notes/txt"
-            }
-        ),
-        Reply::Refused(Refusal::NotFound),
-        "beneath no delivery"
-    );
-    assert_eq!(
-        ask(
-            &mut server,
-            &Request::Read {
-                root: TRANSFER,
-                path: b"1.Notes/txt.x"
-            }
-        ),
-        Reply::Refused(Refusal::NotADirectory)
-    );
+    for (path, beneath) in [
+        (&b"4.Notes/txt"[..], "no delivery"),
+        (b"1.Notes/txt.x", "a delivered file"),
+    ] {
+        assert_eq!(
+            ask(
+                &mut server,
+                &Request::Read {
+                    root: TRANSFER,
+                    path
+                }
+            ),
+            Reply::Object(Object::NOTHING),
+            "nothing beneath {beneath}, as FileCore finds nothing there"
+        );
+    }
     let Reply::Entries { next, entries } = ask(
         &mut server,
         &Request::List {

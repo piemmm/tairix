@@ -527,6 +527,93 @@ fn a_name_is_found_ignoring_case_an_exact_one_first_and_never_guessed() {
     assert_eq!(read(&mut server, b"a b"), Reply::Refused(Refusal::BadName));
 }
 
+/// A path that leads nowhere — a directory missing, a file gone through, a
+/// wildcard FileSwitch matched to nothing, a leaf that crosses to `.` — reads
+/// and deletes as nothing, as FileCore finds nothing there; an object to be
+/// made there is refused as not found, and one a wildcard names as one.
+#[test]
+fn a_path_to_nowhere_is_nothing_to_read_or_delete_and_nowhere_to_make() {
+    let tree = Tree::new().file("/AFile,ffd", b"data");
+    let mut server = server(&tree, true);
+    for path in [
+        &b"NoDir.File"[..],
+        b"AFile.Inside",
+        b"#NoMatch",
+        b"NoDir.#X",
+        b"N*D.File",
+        b"/",
+    ] {
+        assert_eq!(
+            read(&mut server, path),
+            Reply::Object(Object::NOTHING),
+            "read {path:?}"
+        );
+        assert_eq!(
+            ask(&mut server, &Request::Delete { root: 0, path }),
+            Reply::Object(Object::NOTHING),
+            "delete {path:?}"
+        );
+    }
+    for path in [&b"NoDir.New"[..], b"AFile.New"] {
+        let made = Request::Create {
+            root: 0,
+            path,
+            load: 0,
+            exec: 0,
+            length: 0,
+        };
+        assert_eq!(
+            ask(&mut server, &made),
+            Reply::Refused(Refusal::NotFound),
+            "{path:?}"
+        );
+        let dir = Request::CreateDir {
+            root: 0,
+            path,
+            load: 0,
+            exec: 0,
+        };
+        assert_eq!(
+            ask(&mut server, &dir),
+            Reply::Refused(Refusal::NotFound),
+            "{path:?}"
+        );
+    }
+    let wild = Request::Create {
+        root: 0,
+        path: b"#New",
+        load: 0,
+        exec: 0,
+        length: 0,
+    };
+    assert_eq!(ask(&mut server, &wild), Reply::Refused(Refusal::Wild));
+    for (to, refusal) in [
+        (&b"#Else"[..], Refusal::Wild),
+        (b"NoDir.Else", Refusal::NotFound),
+        (b"AFile.Else", Refusal::NotFound),
+    ] {
+        let rename = Request::Rename {
+            root: 0,
+            from: b"AFile",
+            to,
+        };
+        assert_eq!(ask(&mut server, &rename), Reply::Refused(refusal), "{to:?}");
+    }
+    let dot = Request::Create {
+        root: 0,
+        path: b"/",
+        load: 0,
+        exec: 0,
+        length: 0,
+    };
+    assert_eq!(
+        ask(&mut server, &dot),
+        Reply::Refused(Refusal::BadName),
+        "a leaf no directory can hold as an entry"
+    );
+    assert_eq!(tree.names("/"), ["AFile,ffd"], "nothing made, nothing gone");
+}
+
 #[test]
 fn a_listing_names_what_risc_os_can_in_order_a_page_at_a_time() {
     let tree = Tree::new()

@@ -358,6 +358,7 @@ pub mod code {
     pub(crate) const DISC: u8 = 0xC7;
     pub(crate) const WRITE_PROTECTED: u8 = 0xC9;
     pub(crate) const BAD_NAME: u8 = 0xCC;
+    pub(crate) const WILD: u8 = 0xFD;
     pub(crate) const DISC_NOT_FOUND: u8 = 0xD4;
     /// No object of the name.
     pub const NOT_FOUND: u8 = 0xD6;
@@ -390,6 +391,7 @@ fn token(code: u8) -> &'static str {
         code::DISC_FULL => "DiscFull",
         code::DISC => "Disc",
         code::BAD_NAME => "BadName",
+        code::WILD => "Wild",
         code::DISC_NOT_FOUND => "DiscNotFound",
         code::NOT_FOUND => "NotFound",
         code::DISC_NOT_FILE_CORE => "DiscNotFileCore",

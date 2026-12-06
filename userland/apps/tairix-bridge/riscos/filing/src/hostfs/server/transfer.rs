@@ -137,7 +137,7 @@ impl<F: Node + Source + Target + WriteAt> Transfer<F> {
         }
         match leaves.next() {
             None => Ok(Some(Spot::File(index))),
-            Some(_) => Err(Refusal::NotADirectory),
+            Some(_) => Err(Refusal::NotFound),
         }
     }
 

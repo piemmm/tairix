@@ -14,7 +14,7 @@ use tairix_riscos_kernel::filing::filetype::{ABSOLUTE, UTILITY};
 use tairix_riscos_kernel::filing::fs::stamp;
 use tairix_riscos_kernel::filing::NOT_FOUND;
 use tairix_riscos_kernel::memory::layout::APPLICATION;
-use tairix_riscos_kernel::os::{len32, Entry, Fail, Os, Regs};
+use tairix_riscos_kernel::os::{Entry, Fail, Os, Regs};
 use tairix_riscos_kernel::swi::os::{self as swi, fs_control as reason};
 use tairix_riscos_kernel::swi::X;
 
@@ -41,8 +41,12 @@ const NO_ROOM: Error = Error {
 
 /// `OS_FSControl` 4: the name at R1 run, the parameters after it its own.
 pub(crate) fn run(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
-    let (given, start) = name::read_from(os, regs.r[1])?;
-    let (_, tail) = os.skip_spaces(start.wrapping_add(len32(given.len())))?;
+    let name::Given {
+        name: given,
+        start,
+        end,
+    } = name::read_given(os, regs.r[1])?;
+    let (_, tail) = os.skip_spaces(end)?;
     let (resolved, found) = name::find_named(os, &given, Search::Variable(RUN_PATH), Need::Length)?;
     let canonical = args::canonical(os, resolved.calls.number, resolved.whole())?;
     match found.kind {

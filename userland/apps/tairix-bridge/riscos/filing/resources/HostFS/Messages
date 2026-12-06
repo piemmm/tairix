@@ -4,6 +4,8 @@ Exists:That name is already taken
 DiscFull:The disc is full
 Protected:That disc may not be changed
 BadName:RISC OS cannot spell that name
+Wild:A new name may not hold a wildcard
+NotFound:There is nothing of that name
 Ambiguous:Two names differ only in case, and neither is the one asked for
 NotEmpty:That directory is not empty
 Access:That is not allowed

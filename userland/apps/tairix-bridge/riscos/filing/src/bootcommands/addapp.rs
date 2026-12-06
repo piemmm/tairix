@@ -34,7 +34,7 @@ const NAME_ROOM: u32 = 1024;
 pub(super) fn add_app(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let (given, _) = os.read_until(regs.r[0], NAME_ROOM as usize, |b| b <= b' ')?;
     let (directory, pattern) = split(&given);
-    let wild = pattern.iter().any(|&b| b == b'*' || b == b'#');
+    let wild = crate::fileswitch::name::wild(pattern);
     let found = objects(os, directory)?;
     let mut added = false;
     for object in found.iter().filter(|object| matches(pattern, &object.leaf)) {

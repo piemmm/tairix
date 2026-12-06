@@ -23,7 +23,10 @@ past 1023 bytes. Those cases are not asked.
 
 `Variables` is the store: `lookup`, `assign` and `delete`. Each matches a name
 case-blind, folding ASCII and Latin-1 letters (`name::upper`). A pattern's `*`
-stands for any run of characters and `#` for any one. A pattern that matches
+stands for any run of characters and `#` for any one, matched by RISC OS's one
+wildcard match, `lib/fsmeta`'s `acorn::wildcard_matches`, which FileSwitch and
+FileCore use too, each with the case folding its own names have. A pattern
+that matches
 several variables means the first in sort order (`name::compare`), a name
 before every name it begins. `delete` takes that first match alone, as
 `OS_SetVarVal` does; `*Unset` takes every match.

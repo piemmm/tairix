@@ -232,7 +232,7 @@ pub(crate) fn access(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let bits = if regs.r[2] == 0 {
         None
     } else {
-        parse_attributes(&name::read(os, regs.r[2])?)
+        parse_attributes(&name::read_word(os, regs.r[2])?)
     };
     let Some(bits) = bits else {
         return Err(os.error(BAD_PARAMETERS));

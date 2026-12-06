@@ -120,7 +120,7 @@ pub(crate) fn type_named(os: &mut Os<'_>, name: &[u8]) -> Result<Option<u32>, Fa
 /// `OS_FSControl` 31: the type R1 names in R2, as [`type_named`] reads it;
 /// "Unknown file type", R2 zero, for none.
 pub(crate) fn type_number(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
-    let name = super::name::read(os, regs.r[1])?;
+    let name = super::name::read_word(os, regs.r[1])?;
     let Some(kind) = type_named(os, &name)? else {
         regs.r[2] = 0;
         return Err(error::fail(os, UNKNOWN_TYPE, &[&name]));
@@ -135,7 +135,7 @@ pub(crate) fn type_of_info(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail>
     let leaf = if regs.r[1] == 0 {
         Vec::new()
     } else {
-        super::name::read(os, regs.r[1])?
+        super::name::read_word(os, regs.r[1])?
     };
     regs.r[2] = super::file::object_type(regs.r[6], regs.r[2], &leaf);
     Ok(())

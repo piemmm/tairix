@@ -425,7 +425,7 @@ impl Os<'_> {
             .try_reserve_exact(path.len() + 1)
             .map_err(|_| self.no_memory())?;
         folded.extend(path.iter().map(|&b| self.world.resource_fs.fold(b)));
-        if folded.iter().any(|&b| b == b'*' || b == b'#') {
+        if tairix_obey::name::is_wild(&folded) {
             return self.walk_entries(|_, entry, stored| {
                 Ok(wild_match(&folded, stored).map(|whole| {
                     if whole {
