@@ -183,9 +183,15 @@ impl Os<'_> {
         Ok(value)
     }
 
-    /// The size at `at`: a number, then K, M or G for kibibytes, mebibytes
-    /// or gibibytes, ending at a space or a control character.
-    fn size_given(&mut self, at: u32) -> Result<u32, Fail> {
+    /// The size at `at`, as RISC OS's memory commands read one: a number,
+    /// then K, M or G for kibibytes, mebibytes or gibibytes, ending at a space
+    /// or a control character. A size past 32 bits wraps, as theirs do.
+    ///
+    /// # Errors
+    ///
+    /// `OS_ReadUnsigned`'s, or "Bad number" where the size goes on past its
+    /// unit.
+    pub fn size_given(&mut self, at: u32) -> Result<u32, Fail> {
         let (value, end) = self.number_at(at, 10, 0)?;
         let (shift, end) = match self.read_byte(end)?.to_ascii_uppercase() {
             b'K' => (10, end.wrapping_add(1)),

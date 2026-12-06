@@ -373,7 +373,7 @@ impl tree::Node for Node {
             .iter()
             .find(|(held, _)| held == key)
             .map(|(_, value)| value.clone())
-            .ok_or(Errno::NotFound)
+            .ok_or(Errno::NoData)
     }
 
     fn attr_set(&self, key: &str, value: &[u8]) -> Result<(), Errno> {
@@ -420,7 +420,7 @@ impl tree::Node for Node {
         let at = attrs
             .iter()
             .position(|(held, _)| held == key)
-            .ok_or(Errno::NotFound)?;
+            .ok_or(Errno::NoData)?;
         let (held, value) = attrs.remove(at);
         store.held = store.held.saturating_sub((held.len() + value.len()) as u64);
         Ok(())

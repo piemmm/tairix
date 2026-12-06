@@ -13,23 +13,27 @@ use tairix_riscos_kernel::os::{len32, Entry, Fail, Os, Regs};
 use tairix_vdu::mode::Flags;
 use tairix_vdu::palette::{default_256, DEFAULT_2, DEFAULT_4};
 
+use crate::display::POINTER_COLOURS;
 use crate::mode::Format;
 use crate::state::with;
 
 pub(crate) use tairix_riscos_kernel::vectors::PALETTE as PALETTE_V;
 
-/// How an entry shows, its reported word's low byte.
+/// How an entry shows, its reported word's low byte: `lib/vdu`'s kinds as
+/// the registers hold them.
 pub(crate) mod kind {
+    use tairix_vdu::palette::kind;
+
     /// Both flash states alike.
-    pub(crate) const NORMAL: u32 = 16;
+    pub(crate) const NORMAL: u32 = kind::NORMAL as u32;
     /// The first flash state alone.
-    pub(super) const FIRST: u32 = 17;
+    pub(super) const FIRST: u32 = kind::FIRST as u32;
     /// The second alone.
-    pub(super) const SECOND: u32 = 18;
+    pub(super) const SECOND: u32 = kind::SECOND as u32;
     /// The border.
-    pub(super) const BORDER: u32 = 24;
+    pub(super) const BORDER: u32 = kind::BORDER as u32;
     /// One of the pointer's colours.
-    pub(crate) const POINTER: u32 = 25;
+    pub(crate) const POINTER: u32 = kind::POINTER as u32;
     /// The supremacy bit.
     pub(super) const SUPREMACY: u32 = 0x80;
 }
@@ -279,7 +283,7 @@ impl Palette {
     fn read(&self, format: &Format, logical: u32, how: u32) -> Option<[u32; 2]> {
         match how {
             kind::BORDER => Some(self.border),
-            kind::POINTER => self.pointer.get(logical.checked_sub(1)? as usize).copied(),
+            kind::POINTER => self.pointer.get(pointer_entry(logical)?).copied(),
             _ => Some(self.entries[(logical & colours(format)) as usize]),
         }
     }
@@ -293,8 +297,9 @@ impl Palette {
                 self.mark(Colour::BORDER);
             }
             kind::POINTER => {
-                if let Some(n) = logical.checked_sub(1).filter(|&n| n < 3) {
-                    self.pointer[n as usize] = words;
+                let entry = pointer_entry(logical).filter(|&n| n < self.pointer.len());
+                if let Some(n) = entry {
+                    self.pointer[n] = words;
                     self.mark(Colour(Register::Pointer(n.to_le_bytes()[0] + 1)));
                 }
             }
@@ -488,6 +493,13 @@ pub(crate) fn vdu_19(physical: u8, rgb: [u8; 3], current: [u32; 2]) -> Option<(u
     }
 }
 
+/// The pointer colour `logical` names, by its low bits as RISC OS 5 takes it:
+/// the entry of colours one to three, none for the clear colour nought.
+fn pointer_entry(logical: u32) -> Option<usize> {
+    let colour = logical % (u32::from(POINTER_COLOURS) + 1);
+    usize::try_from(colour).ok()?.checked_sub(1)
+}
+
 /// An entry's words as they are now, for a `VDU 19` that keeps one state.
 pub(crate) fn current(palette: &Palette, format: &Format, logical: u32, how: u32) -> [u32; 2] {
     palette.read(format, logical, how).unwrap_or([0; 2])
@@ -502,8 +514,8 @@ pub(crate) fn write_through(
     rgb: [u8; 3],
 ) -> Result<(), Fail> {
     let how = match physical & 0x7F {
-        24 => kind::BORDER,
-        25 => kind::POINTER,
+        tairix_vdu::palette::kind::BORDER => kind::BORDER,
+        tairix_vdu::palette::kind::POINTER => kind::POINTER,
         _ => kind::NORMAL,
     };
     let set = with(os, |vdu, _| {

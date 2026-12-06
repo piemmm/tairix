@@ -126,7 +126,7 @@ an application's own documents folder, the reference harness);
 | RO36 | Hosted icon-bar slots, with clicks and menus answered on demand | planned |
 | RO37 | Save drags started by an application, and asking the desktop to open a held document | planned |
 | RO38 | Tooltips long enough for hosted interactive help | planned |
-| RO39 | The Wimp: tasks, slots, polling, messages, the Task Manager; the boot sequence's desktop half, `Resources` booted and `Tasks` started | planned |
+| RO39 | The Wimp: tasks, slots, polling, messages, the Task Manager; the boot sequence's desktop half, `Resources` booted and `Tasks` started | in progress |
 | RO62 | DDEUtils, whole: the prefix, long command lines, and throwback over the Wimp's messages | planned |
 | RO40 | The Wimp: windows, redraw, nested windows and panes, icons, the caret, templates, error boxes | planned |
 | RO63 | Free, whole: `Free_Register`, `Free_DeRegister` and `*ShowFree`'s desktop window | planned |
@@ -1332,6 +1332,14 @@ is fuzzed.
 
 ### 9.1 Tasks, memory and polling (RO39)
 
+- **Outside the desktop** the WindowManager module (the `wimp` crate) answers
+  as RISC OS 5's does. `Wimp_SlotSize` reports the application space below
+  the memory limit as the current slot, which only a task's own slot
+  changes, and keeps the next in whole pages; `*WimpSlot` refuses a `-min`
+  past the current slot and sets `-next`; `*Pointer` sets the module's own
+  arrow through `OS_SpriteOp` 36, or turns the pointer off. Every call that
+  needs a task is refused, naming itself; the desktop's half below joins the
+  same module.
 - `Wimp_Initialise` takes every known version, with its message list.
   - Each task has its own slot (§3). `Wimp_SlotSize` draws on the free pool
     the memory policy gives. SharedCLibrary's `_kernel_alloc` then extends a

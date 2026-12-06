@@ -802,8 +802,16 @@ impl Machine<'_, '_> {
 
     // Whole arrays and the rest.
 
-    /// `MOUSE`'s forms.
-    pub(crate) fn mouse_statement(&mut self) -> Step<Next> {
+    /// `MOUSE` reading the mouse into variables: anything but a variable or
+    /// an indirection first is a bad one, as BASIC V refuses it.
+    pub(crate) fn mouse_read(&mut self) -> Step<Next> {
+        let at = self.ptr;
+        let variable =
+            super::indirection(self.skip_spaces()?).is_some() || self.read_name()?.is_some();
+        self.ptr = at;
+        if !variable {
+            return Err(Error::BadMouseVariable.into());
+        }
         self.lvalue(cont::MOUSE, Payload::of(&[0]))
     }
 
@@ -820,7 +828,7 @@ impl Machine<'_, '_> {
             return self.lvalue(cont::MOUSE, Payload::of(&[count]));
         }
         if count < 3 {
-            return Err(Error::BadMouseVariable.into());
+            return Err(Error::MissingComma.into());
         }
         let mut regs = Regs::default();
         self.os.perform(X | swi::MOUSE, &mut regs)?;

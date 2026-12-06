@@ -370,52 +370,51 @@ fn scaled(text: &[u8], scale: i64) -> Option<i32> {
 fn render_command(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     const SLOTS: usize = 10;
     const ARGUMENTS_ROOM: u32 = 512;
-    let template = os.rma_claim_with(RENDER_ARGUMENTS)?;
-    let result = os.with_rma_block(ARGUMENTS_ROOM, |os, buffer| {
-        let mut read = Regs::default();
-        read.r[..4].copy_from_slice(&[template, regs.r[0], buffer, ARGUMENTS_ROOM]);
-        os.perform(X | kos::READ_ARGS, &mut read)?;
-        let mut slots = [0; SLOTS];
-        os.read_words(buffer, &mut slots)?;
-        let text = |os: &mut Os<'_>, at: u32| os.read_text(at, ARGUMENTS_ROOM as usize);
-        let fixed_one = i64::from(format::FIXED_ONE);
-        let draw_units = i64::from(DRAW_UNITS_PER_OS_UNIT);
-        let mut matrix = Matrix::IDENTITY;
-        let entries = [
-            (&mut matrix.a, fixed_one),
-            (&mut matrix.b, fixed_one),
-            (&mut matrix.c, fixed_one),
-            (&mut matrix.d, fixed_one),
-            (&mut matrix.e, draw_units),
-            (&mut matrix.f, draw_units),
-        ];
-        for ((entry, scale), &slot) in entries.into_iter().zip(&slots[1..7]) {
-            if slot != 0 {
-                if let Some(value) = scaled(&text(os, slot)?, scale) {
-                    *entry = value;
+    os.with_read_args(
+        RENDER_ARGUMENTS,
+        regs.r[0],
+        ARGUMENTS_ROOM,
+        |os, buffer, _| {
+            let mut slots = [0; SLOTS];
+            os.read_words(buffer, &mut slots)?;
+            let text = |os: &mut Os<'_>, at: u32| os.read_text(at, ARGUMENTS_ROOM as usize);
+            let fixed_one = i64::from(format::FIXED_ONE);
+            let draw_units = i64::from(DRAW_UNITS_PER_OS_UNIT);
+            let mut matrix = Matrix::IDENTITY;
+            let entries = [
+                (&mut matrix.a, fixed_one),
+                (&mut matrix.b, fixed_one),
+                (&mut matrix.c, fixed_one),
+                (&mut matrix.d, fixed_one),
+                (&mut matrix.e, draw_units),
+                (&mut matrix.f, draw_units),
+            ];
+            for ((entry, scale), &slot) in entries.into_iter().zip(&slots[1..7]) {
+                if slot != 0 {
+                    if let Some(value) = scaled(&text(os, slot)?, scale) {
+                        *entry = value;
+                    }
                 }
             }
-        }
-        let mut flags = 0;
-        if slots[7] != 0 {
-            flags |= flag::BOXES;
-        }
-        if slots[8] != 0 {
-            flags |= flag::SUPPRESS;
-        }
-        let mut flatness = 0;
-        if slots[9] != 0 {
-            flags |= flag::FLATNESS;
-            flatness = scaled(&text(os, slots[9])?, draw_units)
-                .unwrap_or(0)
-                .cast_unsigned();
-        }
-        let at = workspace(os);
-        os.write_words(at + workspace::MATRIX, &matrix.words())?;
-        load_and_render(os, slots[0], flags, at + workspace::MATRIX, flatness)
-    });
-    os.free_rma_quietly(template);
-    result
+            let mut flags = 0;
+            if slots[7] != 0 {
+                flags |= flag::BOXES;
+            }
+            if slots[8] != 0 {
+                flags |= flag::SUPPRESS;
+            }
+            let mut flatness = 0;
+            if slots[9] != 0 {
+                flags |= flag::FLATNESS;
+                flatness = scaled(&text(os, slots[9])?, draw_units)
+                    .unwrap_or(0)
+                    .cast_unsigned();
+            }
+            let at = workspace(os);
+            os.write_words(at + workspace::MATRIX, &matrix.words())?;
+            load_and_render(os, slots[0], flags, at + workspace::MATRIX, flatness)
+        },
+    )
 }
 
 /// The file named at `name` loaded into the RMA and rendered.

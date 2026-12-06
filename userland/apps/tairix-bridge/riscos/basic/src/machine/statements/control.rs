@@ -441,7 +441,8 @@ impl Machine<'_, '_> {
     }
 
     /// The innermost loop, or the innermost of `lvalue`'s, stepped: round
-    /// again, or ended and the next variable after a comma stepped.
+    /// again, or ended and what follows a comma stepped as `NEXT`'s own
+    /// operands are, a comma with no variable the loop outside it.
     fn next_loop(&mut self, lvalue: Option<Lvalue>) -> Step<Next> {
         loop {
             let header = self.top_header()?.ok_or(Error::NotInFor)?;
@@ -501,7 +502,7 @@ impl Machine<'_, '_> {
         }
         self.drop_top()?;
         if self.take(b',')? {
-            return self.lvalue(cont::NEXT, Payload::default());
+            return self.next_statement();
         }
         Ok(Next::Done)
     }

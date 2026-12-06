@@ -190,6 +190,33 @@ impl Os<'_> {
         done
     }
 
+    /// `work` given a block of the RMA `room` bytes long holding the
+    /// parameters at `tail` as `OS_ReadArgs` reads them against `template`,
+    /// its terminator included, and where the reading stopped, as R1 leaves
+    /// it; the template and the block given back whatever `work` answers.
+    /// How a module's command reads its parameters.
+    ///
+    /// # Errors
+    ///
+    /// The RMA's "full" error, `OS_ReadArgs`', or `work`'s.
+    pub fn with_read_args<T>(
+        &mut self,
+        template: &[u8],
+        tail: u32,
+        room: u32,
+        work: impl FnOnce(&mut Self, u32, u32) -> Result<T, Fail>,
+    ) -> Result<T, Fail> {
+        let keys = self.rma_claim_with(template)?;
+        let done = self.with_rma_block(room, |os, buffer| {
+            let mut read = Regs::default();
+            read.r[..4].copy_from_slice(&[keys, tail, buffer, room]);
+            os.perform(X | crate::swi::os::READ_ARGS, &mut read)?;
+            work(os, buffer, read.r[1])
+        });
+        self.free_rma_quietly(keys);
+        done
+    }
+
     /// `OS_Module` 1: the module file R1 names loaded into the RMA and
     /// linked, initialised with the parameters after its name.
     fn module_load(&mut self, name: u32) -> Result<ModuleKey, Fail> {

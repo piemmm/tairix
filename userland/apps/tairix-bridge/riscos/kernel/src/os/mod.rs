@@ -586,7 +586,7 @@ impl Kernel {
             cli: crate::cli::State::new(),
             vars: crate::vars::Index::new(),
             input: crate::input::Input::new()?,
-            cmos: crate::cmos::Cmos::new(locale),
+            cmos: crate::cmos::Cmos::new(locale, config.model.machine()),
             errors: crate::error::Ring::at(0),
             titles: crate::dynamic::Titles::new(),
             traps: alloc::vec::Vec::new(),

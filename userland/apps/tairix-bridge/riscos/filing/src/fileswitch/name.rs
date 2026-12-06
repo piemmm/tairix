@@ -3,6 +3,9 @@
 //! made absolute against the filing system's directories and its wildcards
 //! matched, as RISC OS 5's FileSwitch does before a filing system sees it.
 //!
+//! - A name is translated first, as GSTrans translates it with `|` as
+//!   itself: its `<n>` codes and `<variable>` references expanded, an unset
+//!   variable to nothing, and the quotes round a quoted one taken off.
 //! - A prefix is `fs:`, `-fs-`, `fs#special:`, `-fs#special-`, `#special:`
 //!   for the current filing system, or `var:` where `var$Path` is set.
 //! - A path is made absolute: `$` is its disc's root, `:disc` a named disc's,
@@ -17,6 +20,7 @@
 
 use alloc::vec::Vec;
 
+use tairix_obey::Flags;
 use tairix_riscos_kernel::error::Error;
 use tairix_riscos_kernel::filing::fs;
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
@@ -243,9 +247,12 @@ pub(crate) enum Unknown {
     Plain,
 }
 
-/// `name` split into its prefix, special field and path.
+/// `name` split into its prefix, special field and path, once translated
+/// as RISC OS 5's FileSwitch translates every name it is given: GSTrans with
+/// `|` as itself.
 pub(crate) fn parse(os: &mut Os<'_>, name: &[u8]) -> Result<Parsed, Fail> {
-    parse_taking(os, name, Unknown::Refused)
+    let expanded = os.translated(name, Flags::NO_ESCAPES, NAME_MOST)?;
+    parse_taking(os, &expanded, Unknown::Refused)
 }
 
 /// As [`parse`], a prefix that names nothing taken as `unknown` says.
@@ -1008,7 +1015,8 @@ fn expand(
         }
         name.extend_from_slice(element);
         name.extend_from_slice(rest);
-        let parsed = parse(os, &name)?;
+        // Read expanded already, a path's elements are not expanded again.
+        let parsed = parse_taking(os, &name, Unknown::Refused)?;
         expand_variable(os, parsed, depth, tries)?;
     }
     Ok(())

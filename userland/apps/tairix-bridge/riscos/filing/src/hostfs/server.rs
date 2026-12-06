@@ -9,12 +9,15 @@
 //!   case, with neither exact, are refused as ambiguous. A host name RISC OS
 //!   could not hold is left out of a listing.
 //! - **Metadata.** An object's load and execution words and attributes are
-//!   its volume's `acorn.*` attributes where the volume keeps them; else a
-//!   `,xxx` suffix gives its type, and else the canonical filetype of what
-//!   its name says it holds, or Data; the stamp is its modification time.
-//!   Written where the volume keeps them, else as the suffix and the time; an
-//!   untyped stamp nothing can keep is refused, never dropped, and refused
-//!   before a save empties the file it would have replaced.
+//!   its volume's `acorn.*` attributes where the volume keeps them, its
+//!   decoded type and stamp standing over the words as the desktop reads
+//!   them; else a `,xxx` suffix gives its type, and else the canonical
+//!   filetype of what its name says it holds, or Data; the stamp is its
+//!   modification time. A read of them the host refuses refuses the request
+//!   rather than guess. Written where the volume keeps them, every key the
+//!   object carries so none contradicts another, else as the suffix and the
+//!   time; an untyped stamp nothing can keep is refused, never dropped, and
+//!   refused before a save empties the file it would have replaced.
 //! - **Attributes.** A file is opened to read only where its attributes let
 //!   it be read, and to write only where they let it be written; a locked
 //!   object is neither saved over, deleted nor renamed.
@@ -988,21 +991,42 @@ fn object<N: Node>(node: &N, stat: &FileStat, name: &str) -> Result<Object, Refu
         Kind::File => u32::try_from(stat.size).map_err(|_| Refusal::TooLarge)?,
         _ => 0,
     };
+    // A refused read is no answer: guessed in its place, the metadata a
+    // later write keeps would replace what the volume holds.
+    let kept = |name: &'static [u8]| match node.attr_value(key(name)) {
+        Ok(value) => Ok(Some(value)),
+        Err(Errno::NoData | Errno::NotSupported) => Ok(None),
+        Err(errno) => Err(refusal(errno)),
+    };
     // A value another program wrote malformed is no metadata at all.
-    let kept = |name: &'static [u8]| node.attr_value(key(name)).ok();
-    let word =
-        |name: &'static [u8]| kept(name).and_then(|value| acorn::addr_from_value(&value).ok());
-    let (load, exec) =
-        if let (Some(load), Some(exec)) = (word(acorn::LOADADDR_KEY), word(acorn::EXECADDR_KEY)) {
-            (load, exec)
-        } else {
-            let filetype = match kind {
-                Kind::Directory => Filetype::DATA.get(),
-                _ => implied_type(name),
-            };
-            typed_stamp(filetype, stat.times.modified)?
+    let word = |value: Option<Vec<u8>>| value.and_then(|value| acorn::addr_from_value(&value).ok());
+    let words = (
+        word(kept(acorn::LOADADDR_KEY)?),
+        word(kept(acorn::EXECADDR_KEY)?),
+    );
+    let (load, exec) = if let (Some(load), Some(exec)) = words {
+        (load, exec)
+    } else {
+        let filetype = match kind {
+            Kind::Directory => Filetype::DATA.get(),
+            _ => implied_type(name),
         };
-    let attributes = kept(acorn::ATTR_KEY)
+        typed_stamp(filetype, stat.times.modified)?
+    };
+    // The decoded type and stamp, kept beside the words or instead of them,
+    // are what the desktop reads, so they are what the file is.
+    let mut riscos = acorn::Object {
+        load,
+        exec,
+        attr: 0,
+    };
+    for decoded in [acorn::FILETYPE_KEY, acorn::DATESTAMP_KEY] {
+        if let Some(value) = kept(decoded)? {
+            let _ = riscos.set(decoded, &value, acorn::ATTR_BITS);
+        }
+    }
+    let (load, exec) = (riscos.load, riscos.exec);
+    let attributes = kept(acorn::ATTR_KEY)?
         .and_then(|value| acorn::attr_from_value(&value).ok())
         .map_or_else(|| attributes_of_mode(stat.mode), acorn::attr_to_fileswitch);
     Ok(Object {
@@ -1110,17 +1134,13 @@ fn keep_first<N: Node>(
     attributes: u8,
     fixed: Option<&str>,
 ) -> Result<Stamping, Refusal> {
-    let kept = node
-        .attr_set(key(acorn::LOADADDR_KEY), &acorn::addr_to_value(load))
-        .and_then(|()| node.attr_set(key(acorn::EXECADDR_KEY), &acorn::addr_to_value(exec)));
-    match kept {
-        Ok(()) => {
-            let (value, length) = acorn::attr_to_value(acorn::attr_from_fileswitch(attributes))
-                .map_err(|_| Refusal::Failed)?;
-            node.attr_set(key(acorn::ATTR_KEY), &value[..length])
-                .map_err(refusal)?;
-            return Ok(Stamping::Kept);
-        }
+    let riscos = acorn::Object {
+        load,
+        exec,
+        attr: acorn::attr_from_fileswitch(attributes),
+    };
+    match keep_object(node, &riscos) {
+        Ok(()) => return Ok(Stamping::Kept),
         Err(Errno::NotSupported) => {}
         Err(errno) => return Err(refusal(errno)),
     }
@@ -1144,6 +1164,24 @@ fn keep_first<N: Node>(
         modified,
         attributes,
     })
+}
+
+/// `riscos` kept as `node`'s `acorn.*` attributes: every key the object
+/// carries set and the rest removed, so none another reader takes contradicts
+/// the words; [`Errno::NotSupported`] first where the volume keeps none.
+fn keep_object<N: Node>(node: &N, riscos: &acorn::Object) -> Result<(), Errno> {
+    let mut value = [0; acorn::ATTR_VALUE_MAX];
+    for name in acorn::KEYS {
+        match riscos.value(name, &mut value) {
+            Ok(Some(length)) => node.attr_set(key(name), &value[..length])?,
+            Ok(None) => match node.attr_remove(key(name)) {
+                Ok(()) | Err(Errno::NoData) => {}
+                Err(errno) => return Err(errno),
+            },
+            Err(_) => return Err(Errno::OutOfRange),
+        }
+    }
+    Ok(())
 }
 
 /// The rest of keeping on `name` in `dir`: the stamp written, and the type

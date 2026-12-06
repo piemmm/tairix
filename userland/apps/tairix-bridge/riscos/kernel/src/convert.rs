@@ -682,7 +682,9 @@ impl Os<'_> {
     }
 
     /// `OS_ReadArgs`: R1's arguments read against R0's template into R2's
-    /// buffer of R3 bytes; R3 the bytes left.
+    /// buffer of R3 bytes; R3 the bytes left, and R1 where the reading
+    /// stopped, as RISC OS 5 leaves it: the arguments' terminator, or a byte
+    /// before them where a name the template does not hold began them.
     pub(crate) fn read_args_swi(&mut self, regs: &mut Regs) -> Result<(), Fail> {
         let template = self.read_text(regs.r[0], LONGEST_TEXT)?;
         let args = self.read_text(regs.r[1], LONGEST_TEXT)?;
@@ -699,6 +701,9 @@ impl Os<'_> {
         })?;
         self.write_bytes(base, &read.buffer)?;
         regs.r[3] = len32(read.left);
+        regs.r[1] = read.end.map_or(regs.r[1].wrapping_sub(1), |end| {
+            regs.r[1].wrapping_add(len32(end))
+        });
         Ok(())
     }
 

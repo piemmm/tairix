@@ -354,3 +354,18 @@ fn positional_items_skip_every_entry_a_keyword_or_switch_has_taken() {
         .collect();
     assert_eq!(taken, expected);
 }
+
+/// Genuine RISC OS 5 left R1 at each line's terminator, and a byte before
+/// the arguments where an unknown name began them.
+#[test]
+fn a_reading_stops_at_the_terminator_or_at_once_at_an_unknown_name_first() {
+    let end = |template: &[u8], line: &[u8]| run(template, line, 64).expect("read").end;
+    assert_eq!(end(b"min,max,next", b"-min 1K"), Some(7));
+    assert_eq!(end(b"min,max,next", b"12K"), Some(3));
+    assert_eq!(end(b"min,max,next", b"\"\""), Some(2));
+    assert_eq!(end(b"min,max,next", b"12K  "), Some(5), "past the spaces");
+    assert_eq!(end(b"min,max,next", b"12K\r1K"), Some(3), "at the CR");
+    assert_eq!(end(b"min,max,next", b"-fred 1K"), None);
+    assert_eq!(end(b"min,max,next", b"-fred -next 12K"), None);
+    assert_eq!(end(b"min,max,next", b"-"), None);
+}

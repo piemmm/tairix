@@ -835,6 +835,7 @@ tairix/
 │   │           ├── font/   #   The Font Manager and the ROM fonts: faces, guest fonts, text.
 │   │           ├── clib/   #   SharedCLibrary: the library kernel and the C library.
 │   │           ├── sound/  #   The sound system: SoundDMA, the channels, the scheduler, the voices.
+│   │           ├── wimp/   #   The Window Manager: slots, the pointer, and the desktop's tasks.
 │   │           ├── session/ #  The session's protocol between the front end and its worker.
 │   │           └── app/    #   TAIRiXBridge.app: the front end, and a session's worker role.
 │   └── games/           # Games. A leaf subtree: its crates compose each other

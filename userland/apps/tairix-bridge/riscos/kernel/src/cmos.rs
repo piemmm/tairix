@@ -160,18 +160,22 @@ pub(crate) struct Locale {
     pub(crate) dst: bool,
 }
 
-/// The CMOS RAM, by logical address, and the locale a reset sets it for.
+/// The CMOS RAM, by logical address, the locale a reset sets it for, and
+/// what the machine modelled is configured to beyond a reset's values.
 pub(crate) struct Cmos {
     bytes: [u8; SIZE as usize],
     locale: Locale,
+    configured: &'static [(u8, u8)],
 }
 
 impl Cmos {
-    /// As a CMOS reset leaves it for `locale`.
-    pub(crate) fn new(locale: Locale) -> Self {
+    /// As a CMOS reset leaves it for `locale`, the locations `machine` is
+    /// configured with, where one is modelled, as they say.
+    pub(crate) fn new(locale: Locale, machine: Option<crate::machine::Machine>) -> Self {
         let mut cmos = Self {
             bytes: [0; SIZE as usize],
             locale,
+            configured: machine.map_or(&[], crate::machine::Machine::configured),
         };
         for logical in 0..CHECKSUM {
             if let Some(value) = cmos.reset_value(u32::from(logical)) {
@@ -217,8 +221,10 @@ impl Cmos {
         if logical == STATION || logical >= CHECKSUM {
             return None;
         }
-        let default = DEFAULTS
+        let default = self
+            .configured
             .iter()
+            .chain(DEFAULTS.iter())
             .find(|&&(at, _)| at == logical)
             .map_or(0, |&(_, value)| value);
         Some(match logical {

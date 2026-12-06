@@ -11,7 +11,7 @@
 use alloc::vec::Vec;
 
 use crate::convert::Decimal;
-use tairix_obey::gstrans::{gstrans, Flags};
+use tairix_obey::gstrans::Flags;
 use tairix_riscos_arm::mmu::PAGE_SIZE;
 
 use super::commands::TOO_MANY;
@@ -767,24 +767,10 @@ impl Os<'_> {
         };
         for &tail in tails {
             let text = self.message_with(tail, &[])?;
-            let text = self.translated(&text)?;
+            let text = self.translated(&text, Flags::NONE, super::LONGEST)?;
             self.write_text(&text)?;
         }
         Ok(())
-    }
-
-    /// `text` GSTrans'd, as the listings' closing messages are.
-    fn translated(&mut self, text: &[u8]) -> Result<Vec<u8>, Fail> {
-        let mut buffer = Vec::new();
-        buffer
-            .try_reserve_exact(text.len())
-            .map_err(|_| self.no_memory())?;
-        buffer.resize(text.len(), 0);
-        let translation = self.with_variables(0, |vars, budget| {
-            Ok(gstrans(text, Flags::NONE, vars, budget, &mut buffer))
-        })?;
-        buffer.truncate(translation.stored);
-        Ok(buffer)
     }
 }
 

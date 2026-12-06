@@ -50,6 +50,11 @@ pub struct ReadArgs {
     /// The room left as RISC OS 5 counts it: each `/E` integer takes eight
     /// bytes, three it never writes, and a `/G` value's terminator none.
     pub left: usize,
+    /// Where the reading stopped: at the arguments' terminator, so many bytes
+    /// in; none where a name no entry has began the line and ended the
+    /// reading at once, for which `OS_ReadArgs` leaves R1 a byte before the
+    /// arguments.
+    pub end: Option<usize>,
 }
 
 /// A template entry's qualifiers, a bit each.
@@ -295,14 +300,14 @@ pub fn read_args(
     // never moves back.
     let mut positional = 0;
     let mut first = true;
-    loop {
+    let end = loop {
         at += args[at.min(args.len())..]
             .iter()
             .take_while(|&&b| b == b' ')
             .count();
         let b = byte(args, at);
         if b < b' ' {
-            break;
+            break Some(at);
         }
         let opening = core::mem::replace(&mut first, false);
         if b == b'-' {
@@ -324,7 +329,7 @@ pub fn read_args(
                         &mut layout,
                         entry,
                     )?);
-                    break;
+                    break None;
                 }
                 None => return Err(Error::BadParameters),
             }
@@ -340,7 +345,7 @@ pub fn read_args(
         };
         let arg = value(t.entries[entry], &text, vars, budget, &mut layout, entry)?;
         read[entry] = Some(arg);
-    }
+    };
     if pending.is_some() {
         return Err(Error::BadParameters);
     }
@@ -360,6 +365,7 @@ pub fn read_args(
         args: out,
         buffer: layout.buffer,
         left,
+        end,
     })
 }
 

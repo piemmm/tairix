@@ -166,3 +166,41 @@ fn a_256_colour_mode_s_entry_is_counted_against_its_group_s_register() {
     assert_eq!(after[0], before[0]);
     assert_eq!(after[17], before[17], "not the pointer's first colour");
 }
+
+/// Genuine RISC OS 5 took a pointer colour by its logical colour's low two
+/// bits, reading and writing alike, and colour nought as the clear one: read
+/// as nought, never written.
+#[test]
+fn a_pointer_colour_is_taken_by_its_low_bits_and_nought_is_clear() {
+    let format = numbered(12);
+    let mut palette = Palette::for_mode(&format);
+    for colour in 1..=3 {
+        palette.write(&format, colour, kind::POINTER, [colour * 0x0101_0100; 2]);
+    }
+    for (logical, read) in [
+        (5, Some(0x0101_0100)),
+        (6, Some(0x0202_0200)),
+        (17, Some(0x0101_0100)),
+        (255, Some(0x0303_0300)),
+        (u32::MAX, Some(0x0303_0300)),
+        (0, None),
+        (4, None),
+        (256, None),
+    ] {
+        assert_eq!(
+            palette
+                .read(&format, logical, kind::POINTER)
+                .map(|[first, _]| first),
+            read,
+            "colour {logical}"
+        );
+    }
+    palette.write(&format, 6, kind::POINTER, [0x0606_0600; 2]);
+    palette.write(&format, 255, kind::POINTER, [0x0909_0900; 2]);
+    palette.write(&format, 4, kind::POINTER, [0x0808_0800; 2]);
+    assert_eq!(
+        palette.pointer.map(|[first, _]| first),
+        [0x0101_0100, 0x0606_0600, 0x0909_0900],
+        "6 is colour 2, 255 colour 3, and 4 the clear colour, unwritten"
+    );
+}

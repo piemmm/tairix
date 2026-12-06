@@ -21,6 +21,28 @@ pub const READ_CLOCK: u32 = 14;
 /// `OS_Word` 15: the real-time clock set, by one of [`set`]'s reasons.
 pub const SET_CLOCK: u32 = 15;
 
+/// `OS_Word` 21: the pointer and the mouse, by one of [`mod@pointer`]'s
+/// reasons.
+pub const POINTER: u32 = 21;
+
+/// `OS_Word` 21's reasons, in its block's first byte.
+pub mod pointer {
+    /// A pointer shape defined.
+    pub const DEFINE: u8 = 0;
+    /// The mouse's bounding box set.
+    pub const BOUNDS: u8 = 1;
+    /// The mouse's multipliers set.
+    pub const STEP: u8 = 2;
+    /// The mouse's position set.
+    pub const MOUSE_TO: u8 = 3;
+    /// The mouse's position read.
+    pub const MOUSE_AT: u8 = 4;
+    /// The pointer's position set.
+    pub const POINTER_TO: u8 = 5;
+    /// The pointer's position read.
+    pub const POINTER_AT: u8 = 6;
+}
+
 /// `OS_Word` 14's reasons, in its block's first byte.
 pub mod read {
     /// The time as a string.
@@ -101,7 +123,7 @@ impl Os<'_> {
             }
             READ_CLOCK => self.read_clock(block)?,
             SET_CLOCK => self.write_clock(block)?,
-            21 => {
+            POINTER => {
                 let reason = self.read_byte(block)?;
                 self.mouse_word(reason, block)?
             }

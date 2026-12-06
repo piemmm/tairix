@@ -6,10 +6,11 @@
 
 use crate::events::number::MOUSE as MOUSE_EVENT;
 use crate::os::{Fail, Os, Regs, Unwind};
+use crate::word::pointer;
 
 /// `OS_Word` 21's reasons the mouse answers: its bounds, its multipliers, and
 /// its position set and read.
-pub const MOUSE_REASONS: core::ops::RangeInclusive<u8> = 1..=4;
+pub const MOUSE_REASONS: core::ops::RangeInclusive<u8> = pointer::BOUNDS..=pointer::MOUSE_AT;
 /// A mouse buffer packet: the position, the buttons and the time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Packet {
@@ -239,7 +240,7 @@ impl Os<'_> {
     /// is one.
     pub(crate) fn mouse_word(&mut self, reason: u8, block: u32) -> Result<bool, Fail> {
         match reason {
-            1 => {
+            pointer::BOUNDS => {
                 let (ox, oy) = self.mouse_origin();
                 let (left, bottom) = self.read_coordinates(block.wrapping_add(1))?;
                 let (right, top) = self.read_coordinates(block.wrapping_add(5))?;
@@ -253,12 +254,12 @@ impl Os<'_> {
                     self.set_mouse_bounds(bounds);
                 }
             }
-            2 => {
+            pointer::STEP => {
                 let across = i32::from(self.read_byte(block.wrapping_add(1))?.cast_signed());
                 let up = i32::from(self.read_byte(block.wrapping_add(2))?.cast_signed());
                 self.world.input.typing.mouse.multipliers = (across, up);
             }
-            3 => {
+            pointer::MOUSE_TO => {
                 let (ox, oy) = self.mouse_origin();
                 let (x, y) = self.read_coordinates(block.wrapping_add(1))?;
                 let (x, y) = (x + ox, y + oy);
@@ -268,7 +269,7 @@ impl Os<'_> {
                 }
                 self.pointer_set();
             }
-            4 => {
+            pointer::MOUSE_AT => {
                 let (ox, oy) = self.mouse_origin();
                 let (x, y) = self.mouse_position();
                 self.write_coordinates(

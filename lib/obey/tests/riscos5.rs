@@ -260,8 +260,10 @@ fn readargs_case(case: &Case, vars: &mut Store, budget: &mut Budget, theirs: &st
         room,
     ) {
         Ok(read) => format!(
-            "left {} base &{at:X} out {}",
+            "left {} base &{at:X} next {} out {}",
             read.left,
+            read.end
+                .map_or(-1, |end| i64::try_from(end).unwrap_or(i64::MAX)),
             quote(&buffer(&read.buffer, room + 1)[..=room])
         ),
         Err(e) => error(e),

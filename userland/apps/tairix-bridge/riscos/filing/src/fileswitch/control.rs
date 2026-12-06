@@ -8,6 +8,7 @@
 
 use alloc::vec::Vec;
 
+use tairix_riscos_kernel::cmos::FILE_LANG;
 use tairix_riscos_kernel::filing::fs;
 use tairix_riscos_kernel::filing::{BAD_FS_CONTROL, NOT_PRESENT};
 use tairix_riscos_kernel::os::{len32, Fail, Os, Regs};
@@ -110,6 +111,7 @@ fn add(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         Err(Refused::BadName | Refused::NoNumber) => return Err(error::bad_name(os)),
     };
     let (number, block) = (system.number, system.block);
+    let configured = os.read_cmos(FILE_LANG)?;
     let placed = with(os, |state| {
         let old = state
             .systems
@@ -124,7 +126,12 @@ fn add(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
             state.systems.push(system);
             None
         };
-        if state.current.is_none() && state.removed_current == Some(number) {
+        // Current from the start where it is the configured one, as at a
+        // machine's reset; one removed while current comes back current.
+        let returns = state
+            .removed_current
+            .map_or(number == configured, |removed| removed == number);
+        if state.current.is_none() && returns {
             state.current = Some(number);
             state.prefixed = None;
             state.removed_current = None;

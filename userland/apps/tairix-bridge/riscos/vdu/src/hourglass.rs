@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use tairix_digits::decimal;
+use tairix_riscos_kernel::byte::SELECT_POINTER;
 use tairix_riscos_kernel::module::{Builtin, Services, Swis, SWI_OUT_OF_RANGE};
 use tairix_riscos_kernel::os::{Fail, Os, Regs, Unwind};
 use tairix_riscos_kernel::service::NEW_APPLICATION;
@@ -385,7 +386,7 @@ fn unwound(done: Result<(), Fail>) -> Result<(), Unwind> {
 /// `OS_Byte` 106 selecting `value`: the selection as it was.
 fn select(os: &mut Os<'_>, value: u32) -> Result<u32, Fail> {
     let mut regs = Regs::default();
-    regs.r[..2].copy_from_slice(&[106, value]);
+    regs.r[..2].copy_from_slice(&[SELECT_POINTER.into(), value]);
     os.perform(X | BYTE, &mut regs)?;
     Ok(regs.r[1])
 }

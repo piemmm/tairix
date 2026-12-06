@@ -65,7 +65,10 @@ shows when the entry its low four bits select is a given base: the pixel's
 top four bits give red's bit 3, green's bits 2 and 3 and blue's bit 3 in both
 nibbles of each channel, the rest the base's, as RISC OS 5.30 reads its own
 palette back. `palette::vidc1_channel` is a channel as VIDC1 showed it: its
-top four bits (`VIDC1_CHANNEL`), repeated below them.
+top four bits (`VIDC1_CHANNEL`), repeated below them. `palette::kind` names
+what `VDU 19` sets when its second byte is past the sixteen physical colours,
+the number `OS_ReadPalette` reads by: both flash states, either one, the
+border, or a pointer colour.
 
 ## The system character set
 

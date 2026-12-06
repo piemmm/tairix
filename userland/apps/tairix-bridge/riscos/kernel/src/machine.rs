@@ -44,7 +44,25 @@ impl Machine {
             Self::Archimedes => MEMC_RAM / PAGE_SIZE,
         }
     }
+
+    /// What its CMOS is configured to beyond a reset's values, by logical
+    /// location: a system sprite area period software `*SLoad`s into without
+    /// configuring one, as such a machine's owner had.
+    #[must_use]
+    pub const fn configured(self) -> &'static [(u8, u8)] {
+        match self {
+            Self::Archimedes => &[(crate::cmos::SPRITE_SIZE, CONFIGURED_SPRITE_PAGES)],
+        }
+    }
 }
+
+/// The system sprite area an Archimedes in machine mode is configured with,
+/// in pages: 256K.
+const CONFIGURED_SPRITE_PAGES: u8 = {
+    let pages = 256 * 1024 / PAGE_SIZE;
+    assert!(pages < 1 << crate::cmos::PAGES_BITS);
+    pages.to_le_bytes()[0]
+};
 
 /// What the chips do at each frame of the screen: latch what takes effect
 /// at a vertical sync.

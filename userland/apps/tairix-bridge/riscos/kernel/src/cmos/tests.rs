@@ -2,12 +2,35 @@
 
 use super::*;
 
+/// A machine's configured locations stand over a reset's values, and a
+/// reset leaves them so again; every other location is a reset's.
+#[test]
+fn a_machines_configured_locations_stand_over_the_defaults() {
+    let locale = Locale {
+        time_zone: 0,
+        dst: false,
+    };
+    let cmos = Cmos::new(locale, Some(crate::machine::Machine::Archimedes));
+    assert_eq!(cmos.read(SPRITE_SIZE), 64, "256K of 4K pages");
+    assert_eq!(cmos.reset_value(u32::from(SPRITE_SIZE)), Some(64));
+    assert_eq!(cmos.read(FILE_LANG), HOSTFS);
+    assert_eq!(
+        Cmos::new(locale, None).read(SPRITE_SIZE),
+        0,
+        "none at a reset"
+    );
+    assert_eq!(cmos.read(CHECKSUM), cmos.checksum());
+}
+
 #[test]
 fn a_reset_leaves_the_defaults_and_a_good_checksum() {
-    let mut cmos = Cmos::new(Locale {
-        time_zone: -20,
-        dst: true,
-    });
+    let mut cmos = Cmos::new(
+        Locale {
+            time_zone: -20,
+            dst: true,
+        },
+        None,
+    );
     assert_eq!(cmos.read(FILE_LANG), HOSTFS);
     assert_eq!(
         cmos.read(TIME_ZONE),
@@ -15,10 +38,13 @@ fn a_reset_leaves_the_defaults_and_a_good_checksum() {
         "the locale's time zone"
     );
     assert_eq!(cmos.read(ALARM_AND_TIME) & DST, DST, "and its summer time");
-    let winter = Cmos::new(Locale {
-        time_zone: 0,
-        dst: false,
-    });
+    let winter = Cmos::new(
+        Locale {
+            time_zone: 0,
+            dst: false,
+        },
+        None,
+    );
     assert_eq!(winter.read(ALARM_AND_TIME) & DST, 0);
     assert_eq!(cmos.read(KEY_DELAY), 32);
     assert_eq!(cmos.read(0xCA), 0, "an absent module's setting is zero");

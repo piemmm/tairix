@@ -791,7 +791,10 @@ none.
 `OS_ReadSysInfo` and `OS_PlatformFeatures` describe a HAL machine whose
 processor features are read from its ID registers. The number conversions,
 `OS_ConvertVariform`, `OS_ReadUnsigned`, `OS_EvaluateExpression`, GSTrans,
-`OS_SubstituteArgs` and `OS_ReadArgs` are RISC OS's. `OS_HeapSort` runs
+`OS_SubstituteArgs` and `OS_ReadArgs` are RISC OS's, `OS_ReadArgs` leaving R1
+where its reading stopped as RISC OS 5's does: at the arguments' terminator,
+or a byte before them where a name its template does not hold begins them.
+`OS_HeapSort` runs
 Knuth's algorithm H step for step as RISC OS does, so equal keys, and every
 comparison a guest routine sees, match; it moves sorted blocks a cycle at a
 time through the temporary slot. `OS_CRC`, `OS_PrettyPrint` and `OS_Confirm`
@@ -1454,13 +1457,17 @@ within `Scrap`'s bound.
   refused as ambiguous, and a host name RISC OS could not hold is left out of
   a listing.
 - **Metadata.** A file's load and execution addresses and attributes are its
-  volume's `acorn.*` attributes where it keeps them; else its type is a `,xxx`
-  suffix, then the canonical filetype of what its name says it holds, then
-  Data, its stamp its modification time and its attributes its mode bits. A
-  change is kept the same way, and one nothing could keep — an untyped stamp
-  or a lock where the volume keeps no attributes — is refused before a save
-  empties the file it would replace. A file is opened only as its attributes
-  allow, and a locked one is neither saved over, deleted nor renamed.
+  volume's `acorn.*` attributes where it keeps them, its kept type and stamp
+  (`acorn.filetype`, `acorn.datestamp`) standing over the addresses as the
+  desktop reads them; else its type is a `,xxx` suffix, then the canonical
+  filetype of what its name says it holds, then Data, its stamp its
+  modification time and its attributes its mode bits. A read of them the
+  host refuses refuses the request, never guessed past. A change is kept the
+  same way, as every `acorn.*` key the file then carries, so no key
+  contradicts another; one nothing could keep — an untyped stamp or a lock
+  where the volume keeps no attributes — is refused before a save empties
+  the file it would replace. A file is opened only as its attributes allow,
+  and a locked one is neither saved over, deleted nor renamed.
 - **What may change.** A root the session may not write refuses every change
   as a protected disc does. Nothing on `Transfer` is made, deleted or renamed,
   and a delivered file is written only where it was delivered writable; where
@@ -1903,6 +1910,16 @@ or `*BASIC64` with `-help`, `-chain`, `-load` or `-quit`.
 - **The machine interface.** `CALL` and `USR` enter code with A% to H% in
   R0 to R7 and the routine table at R14; `SYS` takes a SWI by number or
   name, an unknown name raised through the OS.
+- **The pointer and the mode**, as BASIC V reaches them: `MOUSE ON` and
+  `MOUSE OFF` select the pointer through `OS_Byte` 106, `MOUSE ON` alone
+  the first shape; `MOUSE TO`, `MOUSE STEP` and `MOUSE RECTANGLE` set the
+  mouse's position, multipliers and bounding box through `OS_Word` 21, the
+  box by its width and height from its corner; `MOUSE COLOUR` sets a pointer
+  colour through `VDU 19`; and `MODE` reads the screen mode as `OS_Byte` 135
+  gives it.
+- **A pseudo-variable after a bare condition.** An `IF` with no `THEN`
+  leaves the statement after its condition tokenised as an expression, so
+  `IF X TIME=0` holds `TIME`'s read token; BASIC V assigns it all the same.
 
 ### BASIC V's reals
 
@@ -2141,7 +2158,10 @@ there.
   RISC OS EORs it in.
 - **The pointer** is drawn by the front end too, from the shape `OS_Byte` 106
   selects in the pointer's colours. A mode change turns it off and links it
-  to the mouse again, its colours kept.
+  to the mouse again, its colours kept. `OS_Byte` 106 given a shape past the
+  fourth changes nothing and reads the setting, as RISC OS 5 ignores it. A
+  pointer colour is taken by its logical colour's low two bits, read or
+  written, colour nought being the clear one.
 - **Teletext.** Mode 7, or a Teletext selector, is a page of characters drawn
   into a sixteen-colour screen from `lib/teletext`, each cell 16 by 20 pixels
   whatever the mode's flags, twice over, the second frame without its
@@ -2263,8 +2283,9 @@ module that describes the mode.
   seen in the scaled image or not, as the active point in place of R4 and
   R5. The active point is in the sprite's pixels and scales with it, by R6
   or the eigen factors; one outside the cut image defines no shape, though
-  R3 still selects the shape. Its palette entries 1 to 3 set the pointer's
-  colours as `VDU 19` sets them.
+  R3 still selects the shape, linked to the mouse as `OS_Byte` 106 selects
+  one. Its palette entries 1 to 3 set the pointer's colours as `VDU 19` sets
+  them.
 - **Screen save and load** (2, 3) save the graphics window as `screendump`,
   and plot a file's first sprite at the window's corner in its mode and
   palette.
@@ -2960,6 +2981,39 @@ Known differences from RISC OS 5.30, each deliberate:
   which delays its first frames by the filter's reach;
 - a driver installed by a table, which RISC OS takes as a sound driver of its
   own, is refused: the emulator has only SoundDMA to drive.
+
+## The Window Manager
+
+The WindowManager module is the `userland/apps/tairix-bridge/riscos/wimp`
+crate: the half of RISC OS 5.30's Window Manager a program uses outside the
+desktop. Its desktop half, the tasks and their windows, is RO39's
+(`plans/RISCOS-EMULATOR.md` §9.1).
+
+- **`Wimp_SlotSize`.** The current slot is the application space below the
+  memory limit, which asking for a current slot leaves alone: changing it is
+  a task's. The next slot starts at a megabyte and is kept in whole pages of
+  `OS_ReadMemMapInfo`'s size, a size within a page of the top wrapping to
+  nought. R2 is the free pool's size, as `OS_ReadDynamicArea` 6 reads it.
+- **`*WimpSlot`** reads `min,max,next` through `OS_ReadArgs`, each a size in
+  bytes or with K, M or G after it, wrapping past 32 bits. `-min` past the
+  current slot is refused, its kibibytes shown as a signed word rounded down
+  as RISC OS 5 shows them; `-max` is read and changes nothing; `-next` sets
+  the next slot. They are taken in that order, so a refusal sets nothing
+  after it. A line begun by a name the template does not hold is refused, as
+  RISC OS 5 refuses it, though `OS_ReadArgs` stops there without an error.
+- **`*Pointer`.** With no parameter, or one beginning 1, the pointer is set
+  to the Window Manager's own arrow in RISC OS 5's pointer colours, cyan,
+  dark blue and red: a four-colour sprite at the standard resolution, set
+  into shape 1 as `OS_SpriteOp` 36 sets one, so scaled to the mode's pixels,
+  and selected following the mouse. A parameter beginning 0 turns the
+  pointer off. RISC OS 5 reads only that first character: it takes a 2 and
+  does nothing, and refuses any other.
+- **The desktop's calls**, every other SWI of the chunk, are refused, each
+  naming itself; one past the chunk's last is out of range.
+
+Its errors are numbered as RISC OS 5's where it gives them, and the
+refusal of a desktop call, which RISC OS never gives, takes the first number
+of the Window Manager's range. The arrow is the module's own artwork.
 
 ## The debugger
 

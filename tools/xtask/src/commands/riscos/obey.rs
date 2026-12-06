@@ -14,8 +14,8 @@
 //! - `gsread TEXT FLAGS`: `OS_GSInit`'s `first R1 empty Z at N`, then
 //!   `reads` and each `OS_GSRead`'s R1 to `end R1 next N`;
 //! - `evaluate TEXT ROOM`: `integer N`, or `string R2 out B`;
-//! - `readargs KEYS TEXT ROOM`: `left R3 base &B out B`, to a byte past
-//!   `ROOM`;
+//! - `readargs KEYS TEXT ROOM`: `left R3 base &B next N out B`, `N` R1 less
+//!   the arguments' address, the buffer to a byte past `ROOM`;
 //! - `substitute ARGUMENTS TEMPLATE ROOM FLAGS`, `OS_SubstituteArgs32`:
 //!   `length R2 out B`;
 //! - `setvar NAME VALUE LENGTH TYPE`: `type R4`;
@@ -113,9 +113,9 @@ IF oy%=0 THEN BPUT#ow%,"integer "+STR$oc%; ELSE BPUT#ow%,"string "+STR$oc%+" out
 ENDPROC
 DEF PROCobeyreadargs
 oa%=FNobeyfield(ot%):ot%?oa%=13:ob%=FNobeyfield(ot%+2048):ot%?(2048+ob%)=13:oc%=FNobeynumber
-SYS"XOS_ReadArgs",ot%,ot%+2048,os%,oc% TO ox%,,,od%;of%
+SYS"XOS_ReadArgs",ot%,ot%+2048,os%,oc% TO ox%,oy%,,od%;of%
 IF of% AND 1 THEN PROCobeyerror(ox%):ENDPROC
-BPUT#ow%,"left "+STR$od%+" base &"+STR$~os%+" out ";:PROCobeyquote(os%,oc%+1)
+BPUT#ow%,"left "+STR$od%+" base &"+STR$~os%+" next "+STR$(oy%-ot%-2048)+" out ";:PROCobeyquote(os%,oc%+1)
 ENDPROC
 DEF PROCobeysubstitute
 oa%=FNobeyfield(ot%):ot%?oa%=13:ob%=FNobeyfield(ot%+2048):ot%?(2048+ob%)=13:oc%=FNobeynumber:od%=FNobeynumber

@@ -8,8 +8,9 @@
 //! and no left wastage takes its first clear pixel, a row at a time from the
 //! top left, as the active point in place of R4 and R5, and an active point
 //! outside the cut image defines no shape, R3 selecting the shape all the
-//! same. The sprite's palette gives the pointer's three colours: its entries
-//! 1 to 3, or with a table the entries the table turns into them.
+//! same, as `OS_Byte` 106 selects one, linked to the mouse. The sprite's
+//! palette gives the pointer's three colours: its entries 1 to 3, or with a
+//! table the entries the table turns into them.
 
 use tairix_colour::Rgb;
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
@@ -75,7 +76,7 @@ pub(crate) fn set_pointer(os: &mut Os<'_>, sprite: &Sprite, regs: &Regs) -> Resu
         let size = scale.size(source.width, source.height);
         if let Some(shape) = image(size, scale, source.height, pixel, active) {
             with(os, |vdu, _| {
-                vdu.pointer.shapes[(number - 1) as usize] = shape;
+                vdu.pointer.define(number.to_le_bytes()[0], shape);
                 Ok(())
             })?;
         }
@@ -94,8 +95,9 @@ pub(crate) fn set_pointer(os: &mut Os<'_>, sprite: &Sprite, regs: &Regs) -> Resu
         }
     }
     if flags & KEEP_SELECTION == 0 && (1..=4).contains(&number) {
-        state::with(os, |vdu, _| {
-            vdu.pointer.selected = number.to_le_bytes()[0];
+        state::with(os, |vdu, os| {
+            vdu.pointer
+                .select(number.to_le_bytes()[0], || os.mouse_position());
             Ok(())
         })?;
     }

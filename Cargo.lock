@@ -4880,6 +4880,7 @@ dependencies = [
  "tairix-riscos-session",
  "tairix-riscos-sound",
  "tairix-riscos-vdu",
+ "tairix-riscos-wimp",
  "tairix-rt",
  "tairix-sandbox",
  "tairix-theme",
@@ -4912,6 +4913,7 @@ dependencies = [
  "tairix-riscos-arm",
  "tairix-riscos-filing",
  "tairix-riscos-kernel",
+ "tairix-riscos-vdu",
  "tairix-softfloat",
  "tairix-util",
  "tairix-vdu",
@@ -5102,6 +5104,19 @@ dependencies = [
  "tairix-riscos-filing",
  "tairix-riscos-kernel",
  "tairix-teletext",
+ "tairix-util",
+ "tairix-vdu",
+]
+
+[[package]]
+name = "tairix-riscos-wimp"
+version = "0.0.0"
+dependencies = [
+ "tairix-fuzzseed",
+ "tairix-image",
+ "tairix-riscos-filing",
+ "tairix-riscos-kernel",
+ "tairix-riscos-vdu",
  "tairix-util",
  "tairix-vdu",
 ]

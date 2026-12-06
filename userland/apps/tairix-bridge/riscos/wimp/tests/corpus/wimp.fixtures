@@ -1,0 +1,89 @@
+# Recorded by `cargo xtask riscos --reference` from genuine RISC OS 5.30,
+# the ROM image `riscos` of SHA-256 0068a244b85b5ea76a88ff39dae94258efd442a63608cd4732963ce7e8dce389.
+# A scenario marked `ours` holds this emulator's own observation.
+# A scenario marked `reference` reads the machine itself and is never replayed.
+
+scenario wimp-slot-size
+3 r0-limit=&FFFF8000 r1=&00100000 r2-pool=&00000000 v=0
+4 r1=&00000000 v=0
+5 r1=&00001000 v=0
+6 r1=&00002000 v=0
+7 r1=&80000000 v=0
+8 r1=&00000000 v=0
+9 r0-limit=&FFFF8000 r1=&00100000 r2-pool=&00000000 v=0
+
+scenario wimp-slot-limit
+2 r0=&00100000 r1=&00100000 v=0
+3 v=0
+4 v=1 error=&000001C1
+5 v=1 error=&000001C1
+
+scenario wimp-slot-sizes
+1 v=0
+2 r1=&00010000 v=0
+4 r1=&00002000 v=0
+6 r1=&00010000 v=0
+8 r1=&00001000 v=0
+10 r1=&00000000 v=0
+12 r1=&40000000 v=0
+14 r1=&00001000 v=0
+16 r1=&00003000 v=0
+18 r1=&00005000 v=0
+20 r1=&00006000 v=0
+21 v=0
+22 v=0
+23 r1=&00100000 v=0
+
+scenario wimp-slot-refusals
+1 v=1 error=&000000DC
+2 v=1 error=&000001EA
+3 v=1 error=&000000DC
+4 v=1 error=&000001EB
+5 v=1 error=&000001EA
+6 v=1 error=&000001EA
+7 v=1 error=&000001EA
+8 v=1 error=&000001EA
+9 v=1 error=&0000016B
+10 v=1 error=&0000016B
+11 v=1 error=&0000016B
+12 v=1 error=&0000016B
+13 v=1 error=&0000016C
+14 v=1 error=&000001C1
+15 v=1 error=&000001C1
+16 v=1 error=&0000016B
+17 v=1 error=&000001C1
+18 v=1 error=&000001C1
+19 v=1 error=&000001C1
+20 v=1 error=&0000016B
+21 v=1 error=&0000016C
+22 r1=&00100000 v=0
+
+scenario wimp-pointer
+3 v=0
+4 r1=&00000001 v=0
+5 r2=&FFFF0019 r3=&FFFF0019 v=0
+6 r2=&99000019 r3=&99000019 v=0
+7 r2=&0000FF19 r3=&0000FF19 v=0
+9 v=0
+10 r1=&00000000 v=0
+11 r2=&03020119 v=0
+12 v=0
+13 r1=&00000001 v=0
+14 v=0
+15 r1=&00000001 v=0
+16 v=0
+17 r1=&00000000 v=0
+18 v=0
+19 r1=&00000001 v=0
+20 v=0
+21 r1=&00000000 v=0
+22 v=1 error=&0000028B
+23 v=1 error=&0000028B
+24 v=1 error=&000000DC
+
+scenario pointer-shape-from-sprite
+2 v=0
+4 v=0
+5 r1=&00000002 v=0
+6 v=0
+7 r1=&00000081 v=0

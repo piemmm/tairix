@@ -247,3 +247,39 @@ mod swis {
         );
     }
 }
+
+/// Genuine RISC OS 5 left R1 at the arguments' terminator, or a byte before
+/// them where a name its template does not hold began them.
+#[test]
+fn os_read_args_leaves_r1_where_its_reading_stopped() {
+    use crate::swi::os::READ_ARGS;
+    use crate::swi::X;
+    use crate::testkit::DATA;
+    use tairix_riscos_arm::psr;
+
+    const ARGS: u32 = DATA + 0x100;
+    let mut s = crate::cli::tests::session();
+    s.write(DATA, b"min,max,next\0");
+    for (args, end) in [
+        (&b"-min 1K"[..], 7),
+        (b"12K  ", 5),
+        (b"\"\"", 2),
+        (b"-fred 1K", -1),
+        (b"-fred -next 12K", -1),
+    ] {
+        let mut line = args.to_vec();
+        line.push(b'\r');
+        s.write(ARGS, &line);
+        let (read, _) = s.user_swi(
+            X | READ_ARGS,
+            [DATA, ARGS, DATA + 0x200, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert!(!read.flag(psr::V), "{args:?} read");
+        assert_eq!(
+            read.r[1],
+            ARGS.wrapping_add_signed(end),
+            "{:?}",
+            core::str::from_utf8(args)
+        );
+    }
+}

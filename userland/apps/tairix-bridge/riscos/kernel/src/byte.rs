@@ -14,6 +14,16 @@ use crate::memory::layout::HIGH_ZERO_PAGE;
 use crate::os::{Entry, Fail, Os, Regs, Unwind};
 use crate::vectors::{self, Carry};
 
+/// `OS_Byte` 106: the pointer's shape selected, R1's top bit leaving it
+/// where it is rather than following the mouse.
+pub const SELECT_POINTER: u8 = 106;
+/// [`SELECT_POINTER`]'s bit of R1 for a pointer left where it was set
+/// rather than following the mouse; the bits below it select the shape.
+pub const POINTER_UNLINKED: u8 = 0x80;
+/// `OS_Byte` 135: the character at the text cursor, and in R2 the screen
+/// mode, its number or its selector's address.
+pub const CHARACTER_AND_MODE: u8 = 135;
+
 /// The `OS_Byte` variables used by name.
 pub mod var {
     /// The flash counter: the frames left before the flashing colours

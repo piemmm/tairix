@@ -280,6 +280,11 @@ impl Machine<'_, '_> {
             | token::TIME_LHS
             | token::LOMEM_LHS
             | token::HIMEM_LHS => self.pseudo_statement(b),
+            // An `IF` with no `THEN` leaves the statement after its condition
+            // tokenised as an expression, where these are their read forms.
+            token::PTR | token::PAGE | token::TIME | token::LOMEM | token::HIMEM => {
+                self.pseudo_statement(token::assigned(b))
+            }
             token::ENDWHILE => self.endwhile_statement(),
             token::ENDIF | token::ENDCASE => Ok(Next::Done),
             token::WHEN | token::OTHERWISE => self.when_reached(),

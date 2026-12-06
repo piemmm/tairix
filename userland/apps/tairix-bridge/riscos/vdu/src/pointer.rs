@@ -6,6 +6,7 @@
 use alloc::vec::Vec;
 
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
+use tairix_riscos_kernel::word::pointer;
 
 use crate::state::with;
 
@@ -14,9 +15,7 @@ pub(crate) const MOST_WIDTH: u8 = 8;
 pub(crate) const MOST_HEIGHT: u8 = 32;
 /// A shape's pixels to a byte, two bits each.
 pub(crate) const PIXELS_PER_BYTE: u32 = 4;
-/// `OS_Byte` 106's bit of R1 for a pointer left where it was set rather than
-/// following the mouse; the bits below it select the shape.
-pub(crate) const UNLINKED: u8 = 0x80;
+pub(crate) use tairix_riscos_kernel::byte::POINTER_UNLINKED as UNLINKED;
 
 /// A pointer shape.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -68,6 +67,37 @@ impl Pointer {
         self.programmed = self.programmed.wrapping_add(1);
     }
 
+    /// Shape `number`, one to four, defined as `shape`.
+    pub(crate) fn define(&mut self, number: u8, shape: Shape) {
+        if let Some(place) = usize::from(number)
+            .checked_sub(1)
+            .and_then(|index| self.shapes.get_mut(index))
+        {
+            *place = shape;
+            self.reprogrammed();
+        }
+    }
+
+    /// `setting` taken as `OS_Byte` 106 takes it: its low seven bits the
+    /// shape, its top bit the pointer left where `mouse` puts it now. A shape
+    /// past the fourth changes nothing, as RISC OS 5 ignores it, so it reads
+    /// the setting. The setting as it was.
+    pub(crate) fn select(&mut self, setting: u8, mouse: impl FnOnce() -> (i32, i32)) -> u8 {
+        let old = self.selected | if self.unlinked { UNLINKED } else { 0 };
+        let shape = setting & !UNLINKED;
+        if usize::from(shape) > self.shapes.len() {
+            return old;
+        }
+        let was_linked = !self.unlinked;
+        self.selected = shape;
+        self.unlinked = setting & UNLINKED != 0;
+        if self.unlinked && was_linked {
+            self.position = mouse();
+        }
+        self.reprogrammed();
+        old
+    }
+
     /// Where it is, in OS units from the screen's bottom left.
     pub(crate) fn at(&self, os: &Os<'_>) -> (i32, i32) {
         if self.unlinked {
@@ -82,16 +112,7 @@ impl Pointer {
 /// unlinked from the mouse; R1 the setting as it was.
 pub(crate) fn select(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     with(os, |vdu, os| {
-        let p = &mut vdu.pointer;
-        let old = u32::from(p.selected | if p.unlinked { UNLINKED } else { 0 });
-        let was_linked = !p.unlinked;
-        p.selected = (regs.byte(1) & !UNLINKED).min(4);
-        p.unlinked = regs.byte(1) & UNLINKED != 0;
-        if p.unlinked && was_linked {
-            p.position = os.mouse_position();
-        }
-        p.reprogrammed();
-        regs.r[1] = old;
+        regs.r[1] = u32::from(vdu.pointer.select(regs.byte(1), || os.mouse_position()));
         Ok(())
     })
 }
@@ -100,7 +121,7 @@ pub(crate) fn select(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 /// and 6 reads it, in OS units from the origin.
 pub(crate) fn word_21(os: &mut Os<'_>, reason: u8, block: u32) -> Result<(), Fail> {
     match reason {
-        0 => {
+        pointer::DEFINE => {
             let mut head = [0; 9];
             os.read_bytes(block.wrapping_add(1), &mut head)?;
             let [number, width, height, ax, ay, d0, d1, d2, d3] = head;
@@ -112,17 +133,19 @@ pub(crate) fn word_21(os: &mut Os<'_>, reason: u8, block: u32) -> Result<(), Fai
                 usize::from(width) * usize::from(height),
             )?;
             with(os, |vdu, _| {
-                vdu.pointer.shapes[usize::from(number - 1)] = Shape {
-                    width,
-                    height,
-                    active: (ax, ay),
-                    data,
-                };
-                vdu.pointer.reprogrammed();
+                vdu.pointer.define(
+                    number,
+                    Shape {
+                        width,
+                        height,
+                        active: (ax, ay),
+                        data,
+                    },
+                );
                 Ok(())
             })
         }
-        5 => {
+        pointer::POINTER_TO => {
             let (x, y) = os.read_coordinates(block.wrapping_add(1))?;
             with(os, |vdu, _| {
                 let origin = vdu.graphics.origin;
@@ -132,7 +155,7 @@ pub(crate) fn word_21(os: &mut Os<'_>, reason: u8, block: u32) -> Result<(), Fai
             os.pointer_set();
             Ok(())
         }
-        6 => {
+        pointer::POINTER_AT => {
             let (x, y) = with(os, |vdu, os| {
                 let (x, y) = vdu.pointer.at(os);
                 let origin = vdu.graphics.origin;

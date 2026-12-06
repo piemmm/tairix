@@ -30,6 +30,21 @@ pub const fn grouped(base: [u8; 3], pixel: u8) -> [u8; 3] {
     ]
 }
 
+/// What `VDU 19` sets when its second byte is past the sixteen physical
+/// colours, and what `OS_ReadPalette` reads by the same number in R1.
+pub mod kind {
+    /// Both flash states of a logical colour alike.
+    pub const NORMAL: u8 = 16;
+    /// Its first flash state alone.
+    pub const FIRST: u8 = 17;
+    /// Its second alone.
+    pub const SECOND: u8 = 18;
+    /// The border.
+    pub const BORDER: u8 = 24;
+    /// One of the pointer's colours.
+    pub const POINTER: u8 = 25;
+}
+
 /// The bits of a channel VIDC1 held a colour in: its top four.
 pub const VIDC1_CHANNEL: u8 = 0xF0;
 

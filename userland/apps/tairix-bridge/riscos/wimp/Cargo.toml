@@ -1,0 +1,31 @@
+[package]
+name = "tairix-riscos-wimp"
+description = "TAIRiX Bridge's Window Manager: the WindowManager module's half a program uses outside the desktop, Wimp_SlotSize, *WimpSlot and *Pointer, as RISC OS 5 answers them, over guest memory. no_std, forbids unsafe."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The kernel: guest memory, SWIs, commands and the module seam.
+tairix-riscos-kernel = { path = "../kernel", version = "=0.0.0" }
+# The arrow's sprite, written as the format's one definition writes one.
+tairix-image = { path = "../../../../../lib/image", version = "=0.0.0" }
+# The kibibytes a refused slot names, written out.
+tairix-util = { path = "../../../../../lib/util", version = "=0.0.0" }
+
+[dev-dependencies]
+# The seeded generator the fuzz harness draws from.
+tairix-fuzzseed = { path = "../../../../../tests/fuzzseed", version = "=0.0.0" }
+# The test session and FileSwitch's modules, which a session the corpus
+# replays on holds.
+tairix-riscos-filing = { path = "../filing", version = "=0.0.0", features = ["test-support"] }
+# The VDU drivers, which set the pointer's shape and colours.
+tairix-riscos-vdu = { path = "../vdu", version = "=0.0.0" }
+# The palette kind a pointer colour is read by.
+tairix-vdu = { path = "../../../../../lib/vdu", version = "=0.0.0" }

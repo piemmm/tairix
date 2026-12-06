@@ -2,11 +2,13 @@
 //! statements as the VDU codes and SWIs they are, files, and the
 //! pseudo-variables a statement sets.
 
+use tairix_riscos_kernel::byte::SELECT_POINTER;
 use tairix_riscos_kernel::os::Regs;
 use tairix_riscos_kernel::swi::os::screen_mode;
 use tairix_riscos_kernel::swi::os::set_colour::{ACTION, BACKGROUND, TEXT};
 use tairix_riscos_kernel::swi::{colour_trans, os as swi, sound, X};
 use tairix_riscos_kernel::word;
+use tairix_vdu::palette;
 
 use super::super::functions::{string_of, Guest};
 use super::super::lvalue::{Lvalue, Place};
@@ -75,10 +77,15 @@ enum Gathered {
     ColourOn,
     GcolOf,
     GcolOn,
+    MouseOn,
+    MouseTo,
+    MouseStep,
+    MouseColour,
+    MouseRectangle,
 }
 
 impl Gathered {
-    const ALL: [Self; 38] = [
+    const ALL: [Self; 43] = [
         Self::Mode,
         Self::Colour,
         Self::Gcol,
@@ -117,6 +124,11 @@ impl Gathered {
         Self::ColourOn,
         Self::GcolOf,
         Self::GcolOn,
+        Self::MouseOn,
+        Self::MouseTo,
+        Self::MouseStep,
+        Self::MouseColour,
+        Self::MouseRectangle,
     ];
 
     fn of(word: u32) -> Option<Self> {
@@ -144,17 +156,19 @@ impl Gathered {
             | Self::PointBy
             | Self::Tint
             | Self::Stereo
-            | Self::ColourTint => (2, 2),
+            | Self::ColourTint
+            | Self::MouseTo => (2, 2),
             Self::Plot | Self::GcolTint => (2, 3),
             Self::Sound | Self::Ellipse | Self::EllipseFill => (4, 5),
             Self::Envelope => (14, 14),
-            Self::Width | Self::Beats | Self::Tempo | Self::Voices => (1, 1),
+            Self::Width | Self::Beats | Self::Tempo | Self::Voices | Self::MouseOn => (1, 1),
+            Self::MouseStep => (1, 2),
             Self::Circle | Self::CircleFill => (3, 3),
             Self::Rectangle | Self::RectangleFill => (3, 4),
             Self::RectangleTo | Self::RectangleFillTo => (5, 6),
             Self::Wait => (0, 1),
             Self::Vdu => (0, u32::MAX),
-            Self::Line => (4, 4),
+            Self::Line | Self::MouseColour | Self::MouseRectangle => (4, 4),
         }
     }
 
@@ -534,6 +548,34 @@ impl Machine<'_, '_> {
         self.evaluate(cont::GATHER, Payload::of(&[kind as u32, 0]))
     }
 
+    /// `MOUSE`'s forms: `ON` a shape or `OFF`, `TO` a place, `STEP` its
+    /// multipliers, `COLOUR` a pointer colour and `RECTANGLE` its bounding
+    /// box, each as the operating system call it stands for; else the mouse
+    /// read into variables.
+    pub(crate) fn mouse_statement(&mut self) -> Step<Next> {
+        let kind = if self.take(token::ON)? {
+            if self.at_statement_end()? {
+                self.select_pointer(1)?;
+                return Ok(Next::Done);
+            }
+            Gathered::MouseOn
+        } else if self.take(token::OFF)? {
+            self.select_pointer(0)?;
+            return Ok(Next::Done);
+        } else if self.take(token::TO)? {
+            Gathered::MouseTo
+        } else if self.take(token::STEP)? {
+            Gathered::MouseStep
+        } else if self.take(token::COLOUR)? {
+            Gathered::MouseColour
+        } else if self.take_two(token::STATEMENT, token::statement::RECTANGLE)? {
+            Gathered::MouseRectangle
+        } else {
+            return self.mouse_read();
+        };
+        self.evaluate(cont::GATHER, Payload::of(&[kind as u32, 0]))
+    }
+
     /// A gathered statement's argument: kept, then the next or the
     /// statement done.
     pub(crate) fn gathered(&mut self, payload: Payload, value: &Value) -> Step<Next> {
@@ -627,7 +669,14 @@ impl Machine<'_, '_> {
                 1 => self.vdu_codes(&[17, byte(a[0])])?,
                 2 => self.vdu_codes(&[19, byte(a[0]), byte(a[1]), 0, 0, 0])?,
                 3 => self.text_colour_rgb(false, a)?,
-                _ => self.vdu_codes(&[19, byte(a[0]), 16, byte(a[1]), byte(a[2]), byte(a[3])])?,
+                _ => self.vdu_codes(&[
+                    19,
+                    byte(a[0]),
+                    palette::kind::NORMAL,
+                    byte(a[1]),
+                    byte(a[2]),
+                    byte(a[3]),
+                ])?,
             },
             Gathered::Gcol => match n {
                 1 => self.vdu_codes(&[18, 0, byte(a[0])])?,
@@ -737,6 +786,24 @@ impl Machine<'_, '_> {
             Gathered::Width => {
                 let width = a[0].wrapping_sub(1).cast_unsigned();
                 self.os.write_word(ws::WIDTHLOC.at(), width)?;
+            }
+            Gathered::MouseOn => self.select_pointer(a[0])?,
+            Gathered::MouseTo => self.pointer_word(word::pointer::MOUSE_TO, &[a[0], a[1]], 2)?,
+            Gathered::MouseStep => {
+                let up = a.get(1).copied().unwrap_or(a[0]);
+                self.pointer_word(word::pointer::STEP, &[a[0], up], 1)?;
+            }
+            Gathered::MouseColour => self.vdu_codes(&[
+                19,
+                byte(a[0]),
+                palette::kind::POINTER,
+                byte(a[1]),
+                byte(a[2]),
+                byte(a[3]),
+            ])?,
+            Gathered::MouseRectangle => {
+                let (right, top) = (a[0].wrapping_add(a[2]), a[1].wrapping_add(a[3]));
+                self.pointer_word(word::pointer::BOUNDS, &[a[0], a[1], right, top], 2)?;
             }
             Gathered::Beats => self.sound_swi(sound::Q_BEAT, &[a[0]])?,
             Gathered::Tempo => self.sound_swi(sound::Q_TEMPO, &[a[0]])?,
@@ -853,6 +920,29 @@ impl Machine<'_, '_> {
         };
         regs.r[4] = action.cast_unsigned();
         self.os.perform(X | colour_trans::SET_GCOL, &mut regs)?;
+        Ok(())
+    }
+
+    /// `OS_Byte` 106 given `setting`: the pointer's shape, nought none.
+    fn select_pointer(&mut self, setting: i32) -> Step {
+        let mut regs = Regs::default();
+        regs.r[..2].copy_from_slice(&[SELECT_POINTER.into(), setting.cast_unsigned()]);
+        self.os.perform(X | swi::BYTE, &mut regs)?;
+        Ok(())
+    }
+
+    /// `OS_Word` 21's `reason`, `values` after it in its block, each its low
+    /// `bytes` bytes.
+    fn pointer_word(&mut self, reason: u8, values: &[i32], bytes: usize) -> Step {
+        let block = ws::STRACC.at();
+        self.os.write_byte(block, reason)?;
+        for (at, value) in (1..).step_by(bytes).zip(values) {
+            self.os
+                .write_bytes(block + at, &value.to_le_bytes()[..bytes])?;
+        }
+        let mut regs = Regs::default();
+        regs.r[..2].copy_from_slice(&[word::POINTER, block]);
+        self.os.perform(X | swi::WORD, &mut regs)?;
         Ok(())
     }
 

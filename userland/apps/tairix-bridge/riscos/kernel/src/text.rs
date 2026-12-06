@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 
 use tairix_riscos_arm::psr;
 
+use crate::byte::SELECT_POINTER;
 use crate::dictionary::ESCAPE;
 use crate::input::buttons::SELECT;
 use crate::input::Continuation;
@@ -49,8 +50,6 @@ const OWN_TEMPORARY: u32 = 1 << 29;
 const BUILD_POINTERS: u32 = 1 << 30;
 const REORDER_BLOCKS: u32 = 1 << 31;
 
-/// `Wimp_BaseOfSprites`.
-const BASE_OF_SPRITES: u32 = 0x400EA;
 /// The Wimp's sprite `OS_Confirm` shows as the pointer.
 const CONFIRM_POINTER: &[u8] = b"ptr_confirm\0";
 /// `OS_Byte` 106's pointer shape number, none if zero.
@@ -496,7 +495,8 @@ impl Os<'_> {
             self.wait_for_input(None, Some(Continuation::Confirm(state)))?;
         };
         if state.pointer != 0 {
-            let mut restore = Regs::new([106, state.pointer, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            let mut restore = Regs::default();
+            restore.r[..2].copy_from_slice(&[SELECT_POINTER.into(), state.pointer]);
             self.perform_quietly(crate::swi::X | crate::swi::os::BYTE, &mut restore)?;
         }
         let c = latin1_lower(c);
@@ -514,14 +514,19 @@ impl Os<'_> {
             pointer: 0,
             held_until: None,
         };
-        let mut read = Regs::new([106, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // An invalid shape selects nothing, so the call only reads.
+        let mut read = Regs::default();
+        read.r[..2].copy_from_slice(&[SELECT_POINTER.into(), 0xFF]);
         self.perform(crate::swi::X | crate::swi::os::BYTE, &mut read)?;
         let pointer = read.r[1];
         if pointer & POINTER_SHAPE == 0 {
             return Ok(unused);
         }
         let mut bases = Regs::default();
-        if !self.perform_quietly(crate::swi::X | BASE_OF_SPRITES, &mut bases)? {
+        if !self.perform_quietly(
+            crate::swi::X | crate::swi::wimp::BASE_OF_SPRITES,
+            &mut bases,
+        )? {
             return Ok(unused);
         }
         let name = self.scratch_text(CONFIRM_POINTER)?;

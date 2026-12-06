@@ -6646,12 +6646,14 @@ where
     /// the caller's is copied in or staged for a call it may not make. The
     /// catalog stores no attributes.
     ///
-    /// A read through a descriptor open for reading acts as a byte read
-    /// through it does ([`NodeAuthority::of`]): a document's type is read as
-    /// its bytes are, so a holder handed one with no filesystem capability of
-    /// its own can still tell what it is. A change, and a read through a
-    /// descriptor not open for reading, act as the caller
-    /// ([`NodeAuthority::as_caller`]).
+    /// A read acts as a byte read through the descriptor does
+    /// ([`NodeAuthority::of`]) where the descriptor is open for reading or lies
+    /// beneath a directory capability, whose holder could open it for reading
+    /// there: a document's type is read as its bytes are, so a holder with no
+    /// filesystem capability of its own can still tell what it, or a served
+    /// folder's file, is. Any other read acts as the caller
+    /// ([`NodeAuthority::as_caller`]), and a change as [`writer_authority`]
+    /// says.
     fn with_attr_node<R>(
         &self,
         caller: &CallerContext<'_>,
@@ -6674,7 +6676,7 @@ where
         // A resource, pipe or pty carries no attributes of a node.
         let handle = entry.node().ok_or(Errno::OutOfRange)?;
         let authority = match call {
-            AttrCall::Read if entry.flags.is_read() => {
+            AttrCall::Read if entry.flags.is_read() || handle.subtree().is_some() => {
                 NodeAuthority::of(&entry, caller).ok_or(Errno::OutOfRange)?
             }
             AttrCall::Read => NodeAuthority::as_caller(handle, caller),
@@ -52674,6 +52676,82 @@ mod tests {
             "the recipient acts as the grantor: {calls:?}"
         );
         assert_eq!(calls.len(), 3, "{calls:?}");
+    }
+
+    /// A node opened beneath a directory capability to neither read nor
+    /// write, as a server of a held folder opens one for its metadata, reads
+    /// its attributes as the capability does, since its holder could open it
+    /// for reading there: a served folder's files keep their types.
+    #[test]
+    fn a_node_opened_beneath_a_directory_capability_reads_its_attributes_as_it() {
+        const KEY_AT: usize = 0x40;
+        const OUT: u64 = 0x1100;
+        let key = b"user.demo";
+        let rig = GrantRig::new(b"/f");
+        let gctx = rig.grantor();
+        let fs: &'static RecordingFs = crate::forever(Box::new(RecordingFs::new()));
+        let h = rig.handlers(fs);
+        let mut page = b"!Run".to_vec();
+        page.resize(KEY_AT, 0);
+        page.extend_from_slice(key);
+        let recipient_caps = rig.holder(
+            &GRANT_RECIPIENT,
+            MapFlags::READ | MapFlags::WRITE | MapFlags::USER,
+            &page,
+        );
+        let rctx = CallerContext {
+            task_id: SecTaskId(3),
+            caps: &recipient_caps,
+        };
+        let held = u32::try_from(
+            h.fs_open(
+                &gctx,
+                FD_CWD,
+                0x1000,
+                "/f".len(),
+                OpenFlags::READ.union(OpenFlags::DIRECTORY),
+                0,
+            )
+            .expect("open directory"),
+        )
+        .unwrap();
+        let handle = h
+            .fd_grant(
+                &gctx,
+                held,
+                0,
+                grant_addr(GRANT_RECIPIENT_AT),
+                PROC_ID_LEN,
+                tairix_abi::GRANT_SUBTREE,
+            )
+            .expect("a directory capability");
+        let capability =
+            u32::try_from(h.fd_redeem(&rctx, handle).expect("redeem installs")).unwrap();
+        let node = u32::try_from(
+            h.fs_open(
+                &rctx,
+                capability,
+                0x1000,
+                "!Run".len(),
+                OpenFlags::NO_FOLLOW,
+                0,
+            )
+            .expect("opens beneath the capability"),
+        )
+        .unwrap();
+        assert_eq!(
+            h.fs_attr_get(&rctx, node, grant_addr(KEY_AT), key.len(), OUT, 64),
+            Ok(2),
+            "a holder with no filesystem capability reads the type"
+        );
+        let read = alloc::format!("attr_get uid={} ", gctx.caps.owner().0);
+        assert!(
+            fs.calls()
+                .iter()
+                .any(|call| call.starts_with(&read) && call.ends_with("key=user.demo")),
+            "the read ran as the grantor: {:?}",
+            fs.calls()
+        );
     }
 
     /// A directory opened to neither read nor write, as `tairix_rt::Dir` opens

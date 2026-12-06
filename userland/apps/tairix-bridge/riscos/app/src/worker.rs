@@ -17,7 +17,7 @@ use tairix_riscos_session::worker::{Session, Started, Unconfigured};
 use tairix_tz::Zone;
 
 /// Every crate's built-in modules, in the order the session has them.
-static MODULES: [&[&Builtin]; 7] = [
+static MODULES: [&[&Builtin]; 8] = [
     &tairix_riscos_filing::MODULES,
     &tairix_riscos_vdu::MODULES,
     &tairix_riscos_draw::MODULES,
@@ -25,6 +25,7 @@ static MODULES: [&[&Builtin]; 7] = [
     &tairix_riscos_basic::MODULES,
     &tairix_riscos_clib::MODULES,
     &tairix_riscos_sound::MODULES,
+    &tairix_riscos_wimp::MODULES,
 ];
 
 /// Where the session's caches record what they decide: nowhere, as a

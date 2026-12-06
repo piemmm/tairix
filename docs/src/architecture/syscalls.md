@@ -507,10 +507,13 @@ The `fs_attr_*` family (nos. 84–87) is the extended-attribute surface — the
 `namespace.rest` store `lib/fsmeta` defines and `docs/src/filesystem/arxfs-spec.md`
 §21 specifies. Each acts on the node an open descriptor holds, so a caller
 opens the node (a resolve-only open suffices, `NO_FOLLOW` reaching a link
-itself). A change is decided as the caller, whoever opened it; a read or
-listing through a descriptor open for reading is decided as a byte read
-through it is, so a holder of a delegated document with no filesystem
-capability can read what type it is, and through any other descriptor as the
+itself). A read or listing is decided as a byte read through the descriptor
+is where it is open for reading or lies beneath a directory capability, whose
+holder could open the node for reading there, so a holder with no filesystem
+capability can read what type a delegated document, or a served folder's
+file, is; through any other descriptor it is decided as the caller. A change
+through a grant that writes is decided as the grant's identity, is refused
+through one that does not, and through any other descriptor is decided as the
 caller. A
 descriptor on something other than a node is `OutOfRange`; on the catalog,
 which stores no attributes, a read or listing is `NotSupported` and a change

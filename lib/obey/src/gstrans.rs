@@ -394,8 +394,13 @@ pub fn gstrans(
 }
 
 /// `text` read whole, at most `longest` bytes of it, and where reading
-/// stopped; `BufferOverflow` where it is longer.
-pub(crate) fn translated(
+/// stopped.
+///
+/// # Errors
+///
+/// [`Error::BufferOverflow`] where it is longer, [`Error::SystemHeapFull`]
+/// where there is no memory for it, and whatever reading it meets.
+pub fn translated(
     text: &[u8],
     flags: Flags,
     vars: &mut dyn Variables,

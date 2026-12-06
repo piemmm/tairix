@@ -148,6 +148,8 @@ pub mod chunk {
     pub const INVERSE_TABLE: u32 = 0x4_BF40;
     /// `Hourglass`.
     pub const HOURGLASS: u32 = 0x4_06C0;
+    /// The Window Manager.
+    pub const WIMP: u32 = 0x4_00C0;
     /// `BlendTable`.
     pub const BLEND_TABLE: u32 = 0x5_6280;
     /// `ScreenModes`.
@@ -194,6 +196,16 @@ pub mod buffer {
     pub const THRESHOLD: u32 = BUFFER + 0x08;
     /// `Buffer_InternalInfo`.
     pub const INTERNAL_INFO: u32 = BUFFER + 0x09;
+}
+
+/// The Window Manager's SWIs the kernel and other modules call.
+pub mod wimp {
+    use super::chunk::WIMP;
+
+    /// `Wimp_BaseOfSprites`.
+    pub const BASE_OF_SPRITES: u32 = WIMP + 0x2A;
+    /// `Wimp_SlotSize`.
+    pub const SLOT_SIZE: u32 = WIMP + 0x2C;
 }
 
 /// DeviceFS's SWIs.

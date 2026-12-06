@@ -82,9 +82,9 @@ pollute another system's view, and the alternatives are non-standard.
 | Moment | Identity | Checked |
 |---|---|---|
 | Resolution (open, every descriptor-relative lookup, chdir) | the caller | `CAP_FS_ACCESS` at dispatch; search on every directory looked up in, the start included; mount flags; on open, the access the descriptor will carry; for a name mutation, write and search on the directory, the occupant's gate, the sticky rule, a writable mount |
-| Byte operations (read, write, truncate, punch, seek_region, stat, readdir, sync, lock, `file_map` faults), and attribute reads through a descriptor open for reading | the description's authority | the descriptor's access; projection live, volume not retired (else `Stale`); `CAP_FS_ACCESS` on the authority's set; the node's gate, and its mode and ACL unless the authority owns the node through a descriptor that is not a grant, re-checked every call except by stat and sync, which like POSIX's `fstat` and `fsync` check neither; a grant's extent ceiling |
+| Byte operations (read, write, truncate, punch, seek_region, stat, readdir, sync, lock, `file_map` faults), and attribute reads through a descriptor open for reading or beneath a directory capability | the description's authority | the descriptor's access; projection live, volume not retired (else `Stale`); `CAP_FS_ACCESS` on the authority's set; the node's gate, and its mode and ACL unless the authority owns the node through a descriptor that is not a grant, re-checked every call except by stat and sync, which like POSIX's `fstat` and `fsync` check neither; a grant's extent ceiling |
 | Time and attribute changes through a grant that writes | the grant's identity | `CAP_FS_ACCESS` on its set, the node's mode and ACL as it, the gate, a writable mount, a non-privileged attribute namespace; through a grant that does not write, refused |
-| Mode and owner changes, time and attribute changes through a descriptor that is no grant, and attribute reads through a descriptor not open for reading | the caller | today's owner-only and `CAP_FS_CHOWN` rules, the gate, a writable mount |
+| Mode and owner changes, time and attribute changes through a descriptor that is no grant, and attribute reads through any other descriptor | the caller | today's owner-only and `CAP_FS_CHOWN` rules, the gate, a writable mount |
 | Never | | search permission above a held node — a descriptor is not a name |
 
 The per-call re-check keeps today's revocation by mode, ACL, group and gate,
@@ -97,7 +97,9 @@ change through a writing grant acts as the grant's identity instead, since a
 holder trusted to rewrite the node is trusted with what its times and its
 attributes say of it: an application handed a folder keeps the types of the
 files it writes there. An attribute is read as the bytes are, so a holder of
-a delegated document can read what type it is. Removing search permission on a
+a delegated document can read what type it is, and a server of a delegated
+folder what type each file beneath it is, whatever access it opened the file
+with: it could open it for reading there. Removing search permission on a
 parent no longer cuts off descriptors below it; that is POSIX behaviour.
 
 The filesystem service keeps each principal's groups as the identity table of

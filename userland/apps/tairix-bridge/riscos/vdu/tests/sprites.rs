@@ -2128,6 +2128,58 @@ fn each_pointer_shape_is_the_one_genuine_risc_os_5_gave() {
     assert_selection_outlives_a_refused_shape(&mut session, &recorded, &mut pixels);
 }
 
+/// Genuine RISC OS 5 answered `OS_Byte` 106 with &2 after an unlinked &81
+/// and a shape set into shape 2, and left &81 where R3 kept the selection.
+#[test]
+fn a_shape_set_from_a_sprite_selects_it_linked_to_the_mouse_as_os_byte_106_would() {
+    const UNLINKED_SHAPE_1: u32 = 0x81;
+    const KEEP_SELECTION: u32 = 0x40;
+    let mut session = with_area();
+    make_pointer_sprite(&mut session, &sprite("k", 26, (4, 4), (0, 0)));
+    let programmed = |session: &mut Session| {
+        tairix_riscos_vdu::hardware::counts(&mut session.kernel.os())
+            .expect("the drivers")
+            .pointer
+    };
+    let selection = |session: &mut Session| {
+        let old = swi(session, BYTE, [106, 0, 0, 0, 0, 0, 0, 0])
+            .expect("read")
+            .r[1];
+        swi(session, BYTE, [106, old, 0, 0, 0, 0, 0, 0]).expect("put back");
+        old
+    };
+    swi(
+        &mut session,
+        BYTE,
+        [106, UNLINKED_SHAPE_1, 0, 0, 0, 0, 0, 0],
+    )
+    .expect("unlinked");
+    let before = programmed(&mut session);
+    op(&mut session, [USER + 36, AREA, NAME, 2, 0, 0, 0, 0]).expect("shape 2 set");
+    assert_eq!(
+        programmed(&mut session).wrapping_sub(before),
+        2,
+        "the shape defined and selected, each told to the video hardware"
+    );
+    assert_eq!(selection(&mut session), 2, "shape 2, following the mouse");
+    swi(
+        &mut session,
+        BYTE,
+        [106, UNLINKED_SHAPE_1, 0, 0, 0, 0, 0, 0],
+    )
+    .expect("unlinked");
+    op(
+        &mut session,
+        [USER + 36, AREA, NAME, KEEP_SELECTION | 2, 0, 0, 0, 0],
+    )
+    .expect("shape 2 set, kept unselected");
+    assert_eq!(
+        selection(&mut session),
+        UNLINKED_SHAPE_1,
+        "the selection kept"
+    );
+}
+
 /// Genuine RISC OS's shape `given`, its image `across` pixels wide, is the
 /// pointer the test `seen`: the same rows and pixels, the active point the
 /// mouse less the image's top left.

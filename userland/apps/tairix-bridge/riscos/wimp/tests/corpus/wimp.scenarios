@@ -1,0 +1,204 @@
+# The Window Manager outside the desktop: Wimp_SlotSize's slots against the
+# memory limit and the free pool, *WimpSlot's sizes, order and refusals, and
+# *Pointer's settings and colours, with the shape a sprite sets. Each
+# scenario leaves the machine as it found it.
+
+scenario wimp-slot-size
+call XOS_GetEnv
+keep r1 limit
+call XOS_ReadDynamicArea r0=6
+keep r1 pool
+call XWimp_SlotSize r0=&FFFFFFFF r1=&FFFFFFFF
+show r0-limit r1 r2-pool v
+call XWimp_SlotSize r0=&FFFFFFFF r1=0
+show r1 v
+call XWimp_SlotSize r0=&FFFFFFFF r1=1
+show r1 v
+call XWimp_SlotSize r0=&FFFFFFFF r1=&1001
+show r1 v
+call XWimp_SlotSize r0=&FFFFFFFF r1=&7FFFFFFF
+show r1 v
+call XWimp_SlotSize r0=&FFFFFFFF r1=&FFFFFFFE
+show r1 v
+call XWimp_SlotSize r0=&2000 r1=&100000
+show r0-limit r1 r2-pool v
+
+scenario wimp-slot-limit
+call XOS_ChangeEnvironment r0=0 r1=&108000
+keep r1 old
+call XWimp_SlotSize r0=&FFFFFFFF r1=&FFFFFFFF
+show r0 r1 v
+call XOS_CLI r0="WimpSlot -min 1M"
+show v
+call XOS_CLI r0="WimpSlot -min 1048577"
+show v
+call XOS_CLI r0="WimpSlot -min 1025K"
+show v
+call XOS_ChangeEnvironment r0=0 r1=$old
+
+scenario wimp-slot-sizes
+call XOS_CLI r0="WimpSlot -next 64K"
+show v
+call XWimp_SlotSize r0=&FFFFFFFF r1=&FFFFFFFF
+show r1 v
+call XOS_CLI r0="WimpSlot -next 4097"
+call XWimp_SlotSize r0=&FFFFFFFF r1=&FFFFFFFF
+show r1 v
+call XOS_CLI r0="WimpSlot -next &10000"
+call XWimp_SlotSize r0=&FFFFFFFF r1=&FFFFFFFF
+show r1 v
+call XOS_CLI r0="WimpSlot -next 2_1000"
+call XWimp_SlotSize r0=&FFFFFFFF r1=&FFFFFFFF
+show r1 v
+call XOS_CLI r0="WimpSlot -next 4096M"
+call XWimp_SlotSize r0=&FFFFFFFF r1=&FFFFFFFF
+show r1 v
+call XOS_CLI r0="WimpSlot -next 5G"
+call XWimp_SlotSize r0=&FFFFFFFF r1=&FFFFFFFF
+show r1 v
+call XOS_CLI r0="WimpSlot -next 1k"
+call XWimp_SlotSize r0=&FFFFFFFF r1=&FFFFFFFF
+show r1 v
+call XOS_CLI r0="WimpSlot 1K 2K 12K"
+call XWimp_SlotSize r0=&FFFFFFFF r1=&FFFFFFFF
+show r1 v
+call XOS_CLI r0="WimpSlot -n 20K"
+call XWimp_SlotSize r0=&FFFFFFFF r1=&FFFFFFFF
+show r1 v
+call XOS_CLI r0="WimpSlot -NEXT 24K 1K"
+call XWimp_SlotSize r0=&FFFFFFFF r1=&FFFFFFFF
+show r1 v
+call XOS_CLI r0="WimpSlot -min 4096M"
+show v
+call XOS_CLI r0="WimpSlot -min 640K -max 640K"
+show v
+call XWimp_SlotSize r0=&FFFFFFFF r1=&100000
+show r1 v
+
+scenario wimp-slot-refusals
+call XOS_CLI r0="WimpSlot"
+show v
+call XOS_CLI r0="WimpSlot 1K 2K 3K 4K"
+show v
+call XOS_CLI r0="WimpSlot 1K 2K 3K 4K 5K 6K 7K"
+show v
+call XOS_CLI r0="WimpSlot -min 1K -min 2K"
+show v
+call XOS_CLI r0="WimpSlot -min"
+show v
+call XOS_CLI r0="WimpSlot -fred 1K"
+show v
+call XOS_CLI r0="WimpSlot -fred -next 12K"
+show v
+call XOS_CLI r0="WimpSlot -next 12K -fred"
+show v
+call XOS_CLI r0="WimpSlot -mi 1K"
+show v
+call XOS_CLI r0="WimpSlot -min 1x"
+show v
+call XOS_CLI r0="WimpSlot -min 1K2"
+show v
+call XOS_CLI r0="WimpSlot -min K"
+show v
+call XOS_CLI r0="WimpSlot -next 4294967296"
+show v
+call XOS_CLI r0="WimpSlot -min 5G"
+show v
+call XOS_CLI r0="WimpSlot -min 3000M"
+show v
+call XOS_CLI r0="WimpSlot -next 8K -min x"
+show v
+call XOS_CLI r0="WimpSlot -min 5G -next 8K"
+show v
+call XOS_CLI r0="WimpSlot -next x -min 5G"
+show v
+call XOS_CLI r0="WimpSlot -min 5G -max x"
+show v
+call XOS_CLI r0="WimpSlot -next 8K -max 1x"
+show v
+call XOS_CLI r0="WimpSlot -max 4294967296 -next 8K"
+show v
+call XWimp_SlotSize r0=&FFFFFFFF r1=&FFFFFFFF
+show r1 v
+
+scenario wimp-pointer
+call XOS_Byte r0=106 r1=0
+keep r1 before
+call XOS_Byte r0=106 r1=&81
+call XOS_CLI r0="Pointer"
+show v
+call XOS_Byte r0=106 r1=0
+show r1 v
+call XOS_ReadPalette r0=1 r1=25
+show r2 r3 v
+call XOS_ReadPalette r0=2 r1=25
+show r2 r3 v
+call XOS_ReadPalette r0=3 r1=25
+show r2 r3 v
+block colours 8
+write $colours b=1 b=25 b=1 b=2 b=3
+call XOS_Word r0=12 r1=$colours
+call XOS_CLI r0="Pointer 2"
+show v
+call XOS_Byte r0=106 r1=1
+show r1 v
+call XOS_ReadPalette r0=1 r1=25
+show r2 v
+call XOS_CLI r0="Pointer 2"
+show v
+call XOS_Byte r0=106 r1=0
+show r1 v
+call XOS_CLI r0="Pointer 1x"
+show v
+call XOS_Byte r0=106 r1=1
+show r1 v
+call XOS_CLI r0="Pointer 01"
+show v
+call XOS_Byte r0=106 r1=0
+show r1 v
+call XOS_CLI r0="Pointer 10"
+show v
+call XOS_Byte r0=106 r1=1
+show r1 v
+call XOS_CLI r0="Pointer 0x"
+show v
+call XOS_Byte r0=106 r1=0
+show r1 v
+call XOS_CLI r0="Pointer 3"
+show v
+call XOS_CLI r0="Pointer &1"
+show v
+call XOS_CLI r0="Pointer 1 2"
+show v
+call XOS_Byte r0=106 r1=$before
+write $colours b=1 b=25 b=0 b=0 b=0
+call XOS_Word r0=12 r1=$colours
+write $colours b=2 b=25 b=0 b=0 b=0
+call XOS_Word r0=12 r1=$colours
+write $colours b=3 b=25 b=0 b=0 b=0
+call XOS_Word r0=12 r1=$colours
+
+scenario pointer-shape-from-sprite
+block area 1024
+write $area w=1024 w=0 w=16 w=16
+call XOS_SpriteOp r0=&109 r1=$area
+call XOS_SpriteOp r0=&10F r1=$area r2="probe" r3=0 r4=8 r5=8 r6=19
+show v
+call XOS_Byte r0=106 r1=&81
+keep r1 before
+call XOS_SpriteOp r0=&124 r1=$area r2="probe" r3=2
+show v
+call XOS_Byte r0=106 r1=&81
+show r1 v
+call XOS_SpriteOp r0=&124 r1=$area r2="probe" r3=&42
+show v
+call XOS_Byte r0=106 r1=0
+show r1 v
+call XOS_Byte r0=106 r1=$before
+block colours 8
+write $colours b=1 b=25 b=0 b=0 b=0
+call XOS_Word r0=12 r1=$colours
+write $colours b=2 b=25 b=0 b=0 b=0
+call XOS_Word r0=12 r1=$colours
+write $colours b=3 b=25 b=0 b=0 b=0
+call XOS_Word r0=12 r1=$colours

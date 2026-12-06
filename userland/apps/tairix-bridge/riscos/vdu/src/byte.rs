@@ -4,7 +4,7 @@
 //! the banks — stay there, read and written by the kernel's own rule.
 
 use tairix_riscos_arm::psr;
-use tairix_riscos_kernel::byte::var;
+use tairix_riscos_kernel::byte::{var, CHARACTER_AND_MODE, SELECT_POINTER};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 
 use crate::state::with;
@@ -27,7 +27,7 @@ pub(crate) fn reason(os: &mut Os<'_>, regs: &mut Regs) -> Option<Result<(), Fail
             Some((first, last)) => reset_font(os, first, last),
             None => Ok(()),
         },
-        106 => crate::pointer::select(os, regs),
+        SELECT_POINTER => crate::pointer::select(os, regs),
         112 | 113 => banks(os, regs, reason == 112),
         114 => with(os, |vdu, _| {
             let old = u32::from(!vdu.shadow);
@@ -57,7 +57,7 @@ pub(crate) fn reason(os: &mut Os<'_>, regs: &mut Regs) -> Option<Result<(), Fail
             regs.r[2] = y;
             Ok(())
         }),
-        135 => with(os, |vdu, os| {
+        CHARACTER_AND_MODE => with(os, |vdu, os| {
             let (x, y) = vdu.text.editing.unwrap_or((vdu.text.x, vdu.text.y));
             let (column, row) = vdu.text.cell(x, y);
             regs.r[1] = u32::from(vdu.read_char(os, column, row)?);

@@ -2,6 +2,7 @@
 //! indirection and the functions of one argument — and the functions whose
 //! arguments are bracketed, with the keywords that begin an operand.
 
+use tairix_riscos_kernel::byte::CHARACTER_AND_MODE;
 use tairix_riscos_kernel::os::Regs;
 use tairix_riscos_kernel::swi::{os as swi, sound, X};
 
@@ -241,6 +242,12 @@ impl Machine<'_, '_> {
             token::TIME => {
                 let time = self.clock()?;
                 self.operand_is(&Value::Int(time))
+            }
+            token::MODE => {
+                let mut regs = Regs::default();
+                regs.r[0] = CHARACTER_AND_MODE.into();
+                self.os.perform(X | swi::BYTE, &mut regs)?;
+                self.operand_is(&Value::Int(regs.r[2].cast_signed()))
             }
             token::POS | token::VPOS => {
                 let (column, row) = self.cursor()?;

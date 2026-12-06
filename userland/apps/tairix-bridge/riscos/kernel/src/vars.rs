@@ -637,6 +637,25 @@ impl Os<'_> {
             obey_vars::read_expanded(vars, name, budget, LONGEST)
         })
     }
+
+    /// `text` translated as `OS_GSTrans` translates it with `flags`, at most
+    /// `longest` bytes of it.
+    ///
+    /// # Errors
+    ///
+    /// The error `OS_GSTrans` gives for it, "Buffer overflow" for a result
+    /// longer than `longest`.
+    pub fn translated(
+        &mut self,
+        text: &[u8],
+        flags: Flags,
+        longest: usize,
+    ) -> Result<Vec<u8>, Fail> {
+        self.with_variables(0, |vars, budget| {
+            tairix_obey::gstrans::translated(text, flags, vars, budget, longest)
+                .map(|(bytes, _)| bytes)
+        })
+    }
 }
 
 pub(crate) mod preset;

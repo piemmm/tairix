@@ -143,6 +143,10 @@ does, R0 lies in that value, not the text, and `Translation::next` is `None`.
     values in the order they were given, each laid where the one before
     ended, and each entry's argument: a text or `/G` argument as where the
     buffer holds it.
+  - It returns where the reading stopped, which RISC OS 5 leaves in R1: the
+    arguments' terminator, or none where a name no entry has began the line
+    and ended the reading at once, for which R1 is a byte before the
+    arguments.
   - Each `/E` and `/G` value's text is copied to its place with a NUL after
     it first, and the value laid over the copy, so a shorter value leaves the
     copy's tail. `/E` values are a type byte, then an integer or a length and
@@ -191,7 +195,7 @@ does, R0 lies in that value, not the text, and `Translation::next` is `None`.
 
 - **Replay.** `riscos5` holds the crate to every answer genuine RISC OS 5.30
   recorded: GSTrans and GSRead, every escape and reference form, expressions
-  and their errors, `OS_ReadArgs`' buffers, substitution, each variable type
+  and their errors, `OS_ReadArgs`' buffers and R1, substitution, each variable type
   set and read, `OS_ReadUnsigned`, and command lines and Obey files by how
   they fail and the variables they leave.
 - **Units.** Every escape, reference form and variable type; the error each

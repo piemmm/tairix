@@ -38,3 +38,5 @@ tairix-fuzzseed = { path = "../../../../../tests/fuzzseed", version = "=0.0.0" }
 tairix-riscos-filing = { path = "../filing", version = "=0.0.0", features = ["test-support"] }
 # The in-memory tree the replay's HostFS disc is served over.
 tairix-fscopy = { path = "../../../../../lib/fscopy", version = "=0.0.0", features = ["test-support"] }
+# The VDU drivers, which answer for the pointer the MOUSE forms set.
+tairix-riscos-vdu = { path = "../vdu", version = "=0.0.0" }

@@ -396,6 +396,114 @@ fn a_files_type_comes_from_its_attributes_then_its_suffix_then_its_name() {
     );
 }
 
+/// A read of an object's metadata the host refuses refuses the request: a
+/// type guessed in its place is the one a later write would keep.
+#[test]
+fn a_refused_metadata_read_refuses_rather_than_guess_a_type() {
+    let tree = Tree::new()
+        .file("/!Run", b"r")
+        .attr(
+            "/!Run",
+            "acorn.loadaddr",
+            &acorn::addr_to_value(0xFFFF_F842),
+        )
+        .attr(
+            "/!Run",
+            "acorn.execaddr",
+            &acorn::addr_to_value(0x32E5_427C),
+        )
+        .refuse("attr_value /!Run", Errno::PermissionDenied);
+    let mut server = server(&tree, true);
+    assert_eq!(
+        read(&mut server, b"!Run"),
+        Reply::Refused(Refusal::AccessViolation)
+    );
+    assert!(
+        names(&mut server, b"").is_empty(),
+        "nor is it listed as some other type"
+    );
+}
+
+/// A volume keeping a file's decoded type, beside its words or instead of
+/// them, types it so: HostFS serves the type the desktop reads.
+#[test]
+fn a_files_kept_type_stands_beside_or_instead_of_its_words() {
+    let typed = acorn::encode_typed(acorn::Filetype::from_low_bits(0xFF8), 0x12_3456_789A)
+        .expect("a stamp");
+    let tree = Tree::new()
+        .file("/Prog", b"p")
+        .attr("/Prog", "acorn.filetype", b"ffb")
+        .file("/Stamped", b"s")
+        .attr("/Stamped", "acorn.filetype", b"ff8")
+        .attr("/Stamped", "acorn.datestamp", b"123456789a")
+        .file("/Retyped", b"r")
+        .attr("/Retyped", "acorn.loadaddr", &acorn::addr_to_value(typed.0))
+        .attr("/Retyped", "acorn.execaddr", &acorn::addr_to_value(typed.1))
+        .attr("/Retyped", "acorn.filetype", b"fff");
+    let mut server = server(&tree, true);
+    assert_eq!(
+        filetype(&object(&mut server, b"Prog")),
+        0xFFB,
+        "the type alone"
+    );
+    let stamped = object(&mut server, b"Stamped");
+    assert_eq!(
+        (stamped.load, stamped.exec),
+        typed,
+        "the type and its stamp"
+    );
+    let retyped = object(&mut server, b"Retyped");
+    assert_eq!(filetype(&retyped), 0xFFF, "the type the desktop shows");
+    assert_eq!(retyped.exec, typed.1, "the words' stamp kept");
+}
+
+/// A file's metadata written through HostFS is kept as every `acorn.*` key
+/// the object carries, so a reader of any of them sees the same type.
+#[test]
+fn written_metadata_leaves_no_key_contradicting_the_words() {
+    let absolute = acorn::encode_typed(acorn::Filetype::from_low_bits(0xFF8), 0x12_3456_789A)
+        .expect("a stamp");
+    let text = acorn::encode_typed(acorn::Filetype::from_low_bits(0xFFF), 0x12_3456_789A)
+        .expect("a stamp");
+    let tree = Tree::new()
+        .file("/!Run", b"r")
+        .attr("/!Run", "acorn.loadaddr", &acorn::addr_to_value(absolute.0))
+        .attr("/!Run", "acorn.execaddr", &acorn::addr_to_value(absolute.1))
+        .attr("/!Run", "acorn.filetype", b"ff8")
+        .attr("/!Run", "acorn.datestamp", b"123456789a");
+    let mut server = server(&tree, true);
+    let write = |server: &mut Server<Handle>, (load, exec): (u32, u32)| {
+        ask(
+            server,
+            &Request::WriteInfo {
+                root: 0,
+                path: b"!Run",
+                load,
+                exec,
+                attributes: 0x03,
+            },
+        )
+    };
+    assert_eq!(write(&mut server, text), Reply::Done);
+    assert_eq!(
+        tree.attr_of("/!Run", "acorn.filetype").as_deref(),
+        Some(&b"fff"[..]),
+        "retyped where the desktop reads it"
+    );
+    assert_eq!(filetype(&object(&mut server, b"!Run")), 0xFFF);
+    assert_eq!(write(&mut server, (0x8000, 0x8000)), Reply::Done);
+    assert_eq!(
+        (
+            tree.attr_of("/!Run", "acorn.filetype"),
+            tree.attr_of("/!Run", "acorn.datestamp")
+        ),
+        (None, None),
+        "an untyped object carries neither"
+    );
+    let untyped = object(&mut server, b"!Run");
+    assert_eq!((untyped.load, untyped.exec), (0x8000, 0x8000));
+}
+
 #[test]
 fn a_name_is_found_ignoring_case_an_exact_one_first_and_never_guessed() {
     let tree = Tree::new()

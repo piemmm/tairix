@@ -61,10 +61,11 @@ mod sprites;
 pub use sprites::check as check_sprites;
 
 /// Where each crate keeps its corpus, from the workspace's root.
-const CORPORA: [&str; 3] = [
+const CORPORA: [&str; 4] = [
     "userland/apps/tairix-bridge/riscos/kernel/tests/corpus",
     "userland/apps/tairix-bridge/riscos/filing/tests/corpus",
     "userland/apps/tairix-bridge/riscos/sound/tests/corpus",
+    "userland/apps/tairix-bridge/riscos/wimp/tests/corpus",
 ];
 /// The emulator `<dir>` may hold, run headless.
 const EMULATOR: &str = "rpcemu-recompiler";

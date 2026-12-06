@@ -4,7 +4,7 @@
 mod common;
 
 use common::served::{session, session_with, Relay};
-use common::{block, call, info, load, read, save, text};
+use common::{block, call, command, info, load, read, save, text};
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -106,6 +106,70 @@ fn each_root_and_scrap_and_transfer_are_discs_of_hostfs() {
     );
     let missing = info(&mut os, b"HostFS::Nowhere.$");
     assert!(missing.is_err(), "no such disc: {missing:?}");
+}
+
+/// The configured filing system is current from a session's start, as from
+/// a machine's reset, so a name with no prefix is its own.
+#[test]
+fn the_configured_filing_system_is_current_from_the_start() {
+    let tree = Tree::new().dir("/docs").file("/docs/Observed", b"seen");
+    let mut session = session(&tree, &[("/docs", "Docs", true)]);
+    let mut os = session.kernel.os();
+    assert_eq!(info(&mut os, b"$.Observed").map(|info| info.0), Ok(1));
+    assert_eq!(info(&mut os, b"Observed").map(|info| info.0), Ok(1));
+}
+
+/// A name's `<n>` codes and `<variable>` references, a macro's included, are
+/// expanded before it is resolved, wherever they stand in it, and a quoted
+/// name loses its quotes; `|` and a quote within a name stay themselves, an
+/// unset variable is nothing, and an unclosed `<` is itself: as RISC OS 5's
+/// FileSwitch takes each of these names.
+#[test]
+fn a_names_codes_and_variables_are_expanded_before_it_is_resolved() {
+    let tree = Tree::new().dir("/docs").file("/docs/Observed", b"seen");
+    let mut session = session(&tree, &[("/docs", "Docs", true)]);
+    let mut os = session.kernel.os();
+    for line in [
+        &b"Set Probe$Dir HostFS:$"[..],
+        b"Set Probe$Leaf Observed",
+        b"SetMacro Probe$Macro <Probe$Dir>",
+    ] {
+        command(&mut os, line).expect("set");
+    }
+    for name in [
+        &b"<Probe$Dir>.Observed"[..],
+        b"<probe$dir>.<Probe$Leaf>",
+        b"<Probe$Macro>.Observed",
+        b"HostFS:$.<79>bserved",
+        b"HostFS:<Probe$Leaf>",
+        b"\"HostFS:$.Observed\"",
+    ] {
+        assert_eq!(
+            info(&mut os, name).map(|info| info.0),
+            Ok(1),
+            "{}",
+            String::from_utf8_lossy(name)
+        );
+    }
+    assert_eq!(info(&mut os, b"<Probe$Dir>").map(|info| info.0), Ok(2));
+    assert_eq!(
+        info(&mut os, b"HostFS:$.|!Observed").map_err(|(number, _)| number),
+        Err(0xCC),
+        "`|!` is no escape: the name is refused, not taken as a Latin-1 one"
+    );
+    for name in [
+        &b"HostFS:$.|Observed"[..],
+        b"HostFS:$.\"Observed\"",
+        b"HostFS:$.<34>Observed",
+        b"<Unset$Nothing>.Observed",
+        b"<Probe$Dir",
+    ] {
+        assert!(
+            !matches!(info(&mut os, name), Ok((1, ..))),
+            "{}",
+            String::from_utf8_lossy(name)
+        );
+    }
 }
 
 /// A folder handed over once the session runs is a disc a program finds by

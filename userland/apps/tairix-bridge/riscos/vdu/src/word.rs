@@ -3,6 +3,7 @@
 //! graphics cursors, the pointer, and the screen banks' bases.
 
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
+use tairix_riscos_kernel::word::POINTER;
 
 use crate::state::with;
 
@@ -15,7 +16,7 @@ pub(crate) fn reason(os: &mut Os<'_>, regs: &mut Regs) -> Option<Result<(), Fail
         11 => read_palette(os, block),
         12 => write_palette(os, block),
         13 => cursors(os, block),
-        21 => {
+        POINTER => {
             let reason = match os.read_byte(block) {
                 Ok(reason) => reason,
                 Err(fail) => return Some(Err(fail)),

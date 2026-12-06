@@ -47,6 +47,7 @@ tairix-riscos-draw = { path = "../draw", version = "=0.0.0" }
 tairix-riscos-basic = { path = "../basic", version = "=0.0.0" }
 tairix-riscos-clib = { path = "../clib", version = "=0.0.0" }
 tairix-riscos-sound = { path = "../sound", version = "=0.0.0" }
+tairix-riscos-wimp = { path = "../wimp", version = "=0.0.0" }
 tairix-tz ={ path = "../../../../../lib/tz", version = "=0.0.0", features = ["keep"] }
 tairix-reclaim = { path = "../../../../../lib/reclaim", version = "=0.0.0" }
 tairix-hash = { path = "../../../../../lib/hash", version = "=0.0.0" }

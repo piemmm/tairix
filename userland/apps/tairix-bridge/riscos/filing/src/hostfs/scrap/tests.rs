@@ -90,5 +90,10 @@ fn a_nodes_attributes_are_kept_and_counted() {
         "past the bound"
     );
     node.attr_remove("acorn.attr").expect("removed");
-    assert_eq!(node.attr_value("acorn.attr"), Err(Errno::NotFound));
+    assert_eq!(
+        node.attr_value("acorn.attr"),
+        Err(Errno::NoData),
+        "absent, as the tree seam says"
+    );
+    assert_eq!(node.attr_remove("acorn.attr"), Err(Errno::NoData));
 }

@@ -490,7 +490,10 @@ impl Machine<'_, '_> {
         let mut regs = tairix_riscos_kernel::os::Regs::default();
         regs.r[..2].copy_from_slice(&[size, u32::MAX]);
         self.os
-            .perform(tairix_riscos_kernel::swi::X | WIMP_SLOT_SIZE, &mut regs)
+            .perform(
+                tairix_riscos_kernel::swi::X | tairix_riscos_kernel::swi::wimp::SLOT_SIZE,
+                &mut regs,
+            )
             .map_err(|_| Error::InsufficientMemory)?;
         let limit = ws::BASE.saturating_add(regs.r[0]);
         if limit < end {
@@ -500,6 +503,3 @@ impl Machine<'_, '_> {
         self.set_himem(end)
     }
 }
-
-/// `Wimp_SlotSize`.
-const WIMP_SLOT_SIZE: u32 = 0x4_00EC;
