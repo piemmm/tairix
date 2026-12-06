@@ -1,7 +1,11 @@
 # The Window Manager outside the desktop: Wimp_SlotSize's slots against the
-# memory limit and the free pool, *WimpSlot's sizes, order and refusals, and
-# *Pointer's settings and colours, with the shape a sprite sets. Each
-# scenario leaves the machine as it found it.
+# memory limit and the free pool, *WimpSlot's sizes, order and refusals,
+# *Pointer's settings and colours, with the shape a sprite sets, and the
+# sprite pools: *IconSprites's files and refusals, the RAM pool's words,
+# Wimp_SpriteOp's reasons and registers, and *Pointer's arrow from the pools.
+# Each scenario leaves the machine as it found it, but for the pools', which
+# are lasting: nothing shrinks the RAM pool below what it held, as a file of
+# no sprite, refused, shows.
 
 scenario wimp-slot-size
 call XOS_GetEnv
@@ -202,3 +206,430 @@ write $colours b=2 b=25 b=0 b=0 b=0
 call XOS_Word r0=12 r1=$colours
 write $colours b=3 b=25 b=0 b=0 b=0
 call XOS_Word r0=12 r1=$colours
+
+scenario wimp-sprite-pool lasting
+block base 60
+write $base w=1 w=16 w=64 w=48 s="base" b=0 b=0 b=0 b=0 b=0 b=0 b=0 b=0 w=0 w=0 w=0 w=31 w=44 w=44 w=12 w=&11111111
+block s22 60
+write $s22 w=1 w=16 w=64 w=48 s="s22" b=0 b=0 b=0 b=0 b=0 b=0 b=0 b=0 b=0 w=0 w=0 w=0 w=31 w=44 w=44 w=12 w=&22222222
+block dup1 60
+write $dup1 w=1 w=16 w=64 w=48 s="dup" b=0 b=0 b=0 b=0 b=0 b=0 b=0 b=0 b=0 w=0 w=0 w=0 w=31 w=44 w=44 w=12 w=&33333333
+block dup2 80
+write $dup2 w=1 w=16 w=84 w=68 s="dup" b=0 b=0 b=0 b=0 b=0 b=0 b=0 b=0 b=0 w=1 w=2 w=0 w=31 w=44 w=44 w=12 w=&44444444 w=&44444444 w=&44444444 w=&44444444 w=&44444444 w=&44444444
+block junk 64
+block nothing 12
+write $nothing w=0 w=16 w=16
+call XOS_ChangeDynamicArea r0=5 r1=&40000
+show v
+call XOS_File r0=10 r1="RAM:$.Spr" r2=&FF9 r4=$base r5=$base+60
+call XOS_File r0=10 r1="RAM:$.Spr22" r2=&FF9 r4=$s22 r5=$s22+60
+call XOS_File r0=10 r1="RAM:$.Only" r2=&FF9 r4=$base r5=$base+60
+call XOS_File r0=10 r1="RAM:$.Dir" r2=&FF9 r4=$base r5=$base+60
+call XOS_File r0=10 r1="RAM:$.Bad" r2=&FF9 r4=$base r5=$base+60
+call XOS_File r0=10 r1="RAM:$.Typed" r2=&FF9 r4=$base r5=$base+60
+call XOS_File r0=10 r1="RAM:$.Junk" r2=&FF9 r4=$base r5=$base+60
+call XOS_File r0=10 r1="RAM:$.Empty" r2=&FF9 r4=$base r5=$base+60
+call XOS_File r0=8 r1="RAM:$.Dir22" r4=0
+call XOS_File r0=10 r1="RAM:$.Bad22" r2=&FFD r4=$junk r5=$junk+64
+call XOS_File r0=10 r1="RAM:$.Typed22" r2=&FFD r4=$s22 r5=$s22+60
+call XOS_File r0=10 r1="RAM:$.Junk22" r2=&FF9 r4=$junk r5=$junk+64
+call XOS_File r0=10 r1="RAM:$.Empty22" r2=&FF9 r4=$base r5=$base+0
+call XOS_File r0=10 r1="RAM:$.Dup1" r2=&FF9 r4=$dup1 r5=$dup1+60
+call XOS_File r0=10 r1="RAM:$.Dup2" r2=&FF9 r4=$dup2 r5=$dup2+80
+call XOS_File r0=10 r1="RAM:$.Nothing" r2=&FF9 r4=$nothing r5=$nothing+12
+call XWimp_BaseOfSprites
+keep r1 ram
+show $ram:16 v
+call XOS_CLI r0="IconSprites RAM:$.Spr"
+show v
+call XWimp_SpriteOp r0=24 r2="s22"
+show v
+call XWimp_SpriteOp r0=24 r2="base"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+call XOS_SpriteOp r0=&119 r1=$ram r2="s22"
+call XOS_SpriteOp r0=&119 r1=$ram r2="base"
+call XOS_CLI r0="IconSprites RAM:$.Only"
+show v
+call XWimp_SpriteOp r0=24 r2="base"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+call XOS_SpriteOp r0=&119 r1=$ram r2="base"
+call XOS_CLI r0="IconSprites RAM:$.Dir"
+show v
+call XWimp_SpriteOp r0=24 r2="base"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+call XOS_SpriteOp r0=&119 r1=$ram r2="base"
+call XOS_CLI r0="IconSprites RAM:$.Bad"
+show v
+call XWimp_SpriteOp r0=24 r2="base"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+call XOS_SpriteOp r0=&119 r1=$ram r2="base"
+call XOS_CLI r0="IconSprites RAM:$.Typed"
+show v
+call XWimp_SpriteOp r0=24 r2="s22"
+show v
+call XWimp_SpriteOp r0=24 r2="base"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+call XOS_SpriteOp r0=&119 r1=$ram r2="s22"
+call XOS_SpriteOp r0=&119 r1=$ram r2="base"
+call XOS_CLI r0="IconSprites RAM:$.Junk"
+show v
+call XWimp_SpriteOp r0=24 r2="base"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+call XOS_SpriteOp r0=&119 r1=$ram r2="base"
+call XOS_CLI r0="IconSprites RAM:$.Empty"
+show v
+call XWimp_SpriteOp r0=24 r2="base"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+call XOS_SpriteOp r0=&119 r1=$ram r2="base"
+call XOS_CLI r0="IconSprites RAM:$.Spr22"
+show v
+call XWimp_SpriteOp r0=24 r2="s22"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+call XOS_SpriteOp r0=&119 r1=$ram r2="s22"
+block line 32
+write $line s="IconSprites " b=34 s="RAM:$.Only" b=34 b=0
+call XOS_CLI r0=$line
+show v
+call XWimp_SpriteOp r0=24 r2="base"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+call XOS_SpriteOp r0=&119 r1=$ram r2="base"
+call XOS_CLI r0="IconSprites    RAM:$.Only   "
+show v
+call XWimp_SpriteOp r0=24 r2="base"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+call XOS_SpriteOp r0=&119 r1=$ram r2="base"
+call XOS_SetVarVal r0="WimpProbe$Path" r1="RAM:$.Nowhere.,RAM:$." r2=21 r3=0 r4=0
+call XOS_CLI r0="IconSprites WimpProbe:Spr"
+show v
+call XWimp_SpriteOp r0=24 r2="s22"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+call XOS_SpriteOp r0=&119 r1=$ram r2="s22"
+call XOS_SetVarVal r0="WimpProbe$Path" r1=0 r2=-1 r3=0 r4=0
+call XOS_CLI r0="IconSprites"
+show v
+call XOS_CLI r0="IconSprites RAM:$.Missing"
+show v
+call XOS_CLI r0="IconSprites RAM:$.Bad22"
+show v
+call XOS_CLI r0="IconSprites RAM:$"
+show v
+call XOS_CLI r0="IconSprites RAM:$.Spr x"
+show v
+call XOS_CLI r0="IconSprites RAM:$.Only22"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+show $ram:16 v
+call XOS_CLI r0="IconSprites RAM:$.Dup1"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+show $ram:16 v
+call XWimp_SpriteOp r0=40 r2="dup"
+show r3 r4 r5 r6 v
+call XOS_CLI r0="IconSprites RAM:$.Dup2"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+show $ram:16 v
+call XWimp_SpriteOp r0=40 r2="dup"
+show r3 r4 r5 r6 v
+call XWimp_BaseOfSprites
+keep r1 ram
+call XOS_SpriteOp r0=&119 r1=$ram r2="dup"
+call XWimp_BaseOfSprites
+keep r1 ram
+show $ram:16 v
+call XOS_CLI r0="IconSprites RAM:$.Nothing"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+show $ram:16 v
+call XOS_File r0=6 r1="RAM:$.Spr"
+call XOS_File r0=6 r1="RAM:$.Spr22"
+call XOS_File r0=6 r1="RAM:$.Only"
+call XOS_File r0=6 r1="RAM:$.Dir"
+call XOS_File r0=6 r1="RAM:$.Bad"
+call XOS_File r0=6 r1="RAM:$.Typed"
+call XOS_File r0=6 r1="RAM:$.Junk"
+call XOS_File r0=6 r1="RAM:$.Empty"
+call XOS_File r0=6 r1="RAM:$.Bad22"
+call XOS_File r0=6 r1="RAM:$.Typed22"
+call XOS_File r0=6 r1="RAM:$.Junk22"
+call XOS_File r0=6 r1="RAM:$.Empty22"
+call XOS_File r0=6 r1="RAM:$.Dup1"
+call XOS_File r0=6 r1="RAM:$.Dup2"
+call XOS_File r0=6 r1="RAM:$.Nothing"
+call XOS_File r0=6 r1="RAM:$.Dir22"
+call XOS_ChangeDynamicArea r0=5 r1=-&40000
+show v
+
+scenario wimp-sprite-op lasting
+block dup1 60
+write $dup1 w=1 w=16 w=64 w=48 s="dup" b=0 b=0 b=0 b=0 b=0 b=0 b=0 b=0 b=0 w=0 w=0 w=0 w=31 w=44 w=44 w=12 w=&33333333
+block dup2 80
+write $dup2 w=1 w=16 w=84 w=68 s="dup" b=0 b=0 b=0 b=0 b=0 b=0 b=0 b=0 b=0 w=1 w=2 w=0 w=31 w=44 w=44 w=12 w=&44444444 w=&44444444 w=&44444444 w=&44444444 w=&44444444 w=&44444444
+block junk 64
+block nothing 12
+write $nothing w=0 w=16 w=16
+block nm 16
+write $nm s="dup" b=0
+call XOS_ChangeDynamicArea r0=5 r1=&40000
+show v
+call XOS_File r0=10 r1="RAM:$.Dup1" r2=&FF9 r4=$dup1 r5=$dup1+60
+call XOS_File r0=10 r1="RAM:$.Dup2" r2=&FF9 r4=$dup2 r5=$dup2+80
+call XOS_File r0=10 r1="RAM:$.Junk" r2=&FF9 r4=$junk r5=$junk+64
+call XOS_File r0=10 r1="RAM:$.Nothing" r2=&FF9 r4=$nothing r5=$nothing+12
+call XOS_CLI r0="IconSprites RAM:$.Dup1"
+show v
+call XWimp_SpriteOp r0=&0 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&1 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&2 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&3 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&4 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&5 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&6 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&7 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&8 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&9 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&A r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&B r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&D r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&E r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&F r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&10 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&11 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&12 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&13 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&14 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&15 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&16 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&17 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&18 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&19 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&1A r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&1B r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&1D r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&1E r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&1F r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&20 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&21 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&23 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&26 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&27 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&28 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&29 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&2A r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&2B r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&2C r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&2D r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&2E r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&2F r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&39 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&3A r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&3B r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&3C r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&3D r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&3F r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&40 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&42 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&43 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&44 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&45 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&46 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&47 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&48 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&FF r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&118 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&218 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&318 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=&1018 r2=$nm
+show r0 r1 r2-nm v
+call XWimp_SpriteOp r0=37 r2=$nm r3=&FFFFFFFF
+show r0 r1 r2-nm r3 r4 v
+call XWimp_SpriteOp r0=40 r2=$nm
+show r0 r1 r2-nm r3 r4 r5 r6 v
+call XWimp_SpriteOp r0=41 r2=$nm r3=0 r4=0
+show r5 r6 v
+call XWimp_SpriteOp r0=24 r2="DUP"
+show v
+call XWimp_SpriteOp r0=24 r2="dupxxxxxxxxxxxxxxx"
+show v
+call XWimp_SpriteOp r0=24 r2=0
+show v
+call XWimp_SpriteOp r0=24 r2="ptr_default"
+show v
+call XWimp_SpriteOp r0=24 r2="nosuch"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+show $ram:16 v
+call XWimp_SpriteOp r0=11 r2="RAM:$.Dup2"
+show r0 r1 v
+call XWimp_BaseOfSprites
+keep r1 ram
+show $ram:16 v
+call XWimp_SpriteOp r0=11 r2="RAM:$.Junk"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+show $ram:16 v
+call XWimp_SpriteOp r0=11 r2="RAM:$.Missing"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+show $ram:16 v
+call XWimp_SpriteOp r0=8
+show r0 r1 r2 r3 r4 r5 v
+call XWimp_SpriteOp r0=12 r2="RAM:$.Saved"
+show r0 r1 v
+call XOS_File r0=5 r1="RAM:$.Saved"
+show r0 r4 v
+call XWimp_BaseOfSprites
+keep r1 ram
+call XOS_SpriteOp r0=&119 r1=$ram r2="dup"
+call XOS_CLI r0="IconSprites RAM:$.Nothing"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+show $ram:16 v
+call XOS_File r0=6 r1="RAM:$.Dup1"
+call XOS_File r0=6 r1="RAM:$.Dup2"
+call XOS_File r0=6 r1="RAM:$.Junk"
+call XOS_File r0=6 r1="RAM:$.Nothing"
+call XOS_File r0=6 r1="RAM:$.Saved"
+call XOS_ChangeDynamicArea r0=5 r1=-&40000
+show v
+
+scenario wimp-pointer-from-pool lasting
+block ptr 92
+write $ptr w=1 w=16 w=96 w=80 s="ptr_default" b=0 w=0 w=0 w=0 w=31 w=76 w=76 w=8 w=0 w=0 w=&FF00 w=&FF00 w=&FF0000 w=&FF0000 w=&FF000000 w=&FF000000 w=&E4E4E4E4
+block nothing 12
+write $nothing w=0 w=16 w=16
+call XOS_ChangeDynamicArea r0=5 r1=&40000
+show v
+call XOS_File r0=10 r1="RAM:$.Ptr" r2=&FF9 r4=$ptr r5=$ptr+92
+call XOS_File r0=10 r1="RAM:$.Nothing" r2=&FF9 r4=$nothing r5=$nothing+12
+call XOS_Byte r0=106 r1=0
+keep r1 before
+call XOS_CLI r0="IconSprites RAM:$.Ptr"
+show v
+call XOS_CLI r0="Pointer 1"
+show v
+call XOS_ReadPalette r0=1 r1=25
+show r2 v
+call XOS_ReadPalette r0=2 r1=25
+show r2 v
+call XOS_ReadPalette r0=3 r1=25
+show r2 v
+call XWimp_BaseOfSprites
+keep r1 ram
+call XOS_SpriteOp r0=&119 r1=$ram r2="ptr_default"
+call XOS_CLI r0="Pointer 1"
+show v
+call XOS_ReadPalette r0=1 r1=25
+show r2 v
+call XOS_ReadPalette r0=2 r1=25
+show r2 v
+call XOS_ReadPalette r0=3 r1=25
+show r2 v
+call XOS_CLI r0="IconSprites RAM:$.Nothing"
+show v
+call XWimp_BaseOfSprites
+keep r1 ram
+show $ram:16 v
+call XOS_Byte r0=106 r1=$before
+block colours 8
+write $colours b=1 b=25 b=0 b=0 b=0
+call XOS_Word r0=12 r1=$colours
+write $colours b=2 b=25 b=0 b=0 b=0
+call XOS_Word r0=12 r1=$colours
+write $colours b=3 b=25 b=0 b=0 b=0
+call XOS_Word r0=12 r1=$colours
+call XOS_File r0=6 r1="RAM:$.Ptr"
+call XOS_File r0=6 r1="RAM:$.Nothing"
+call XOS_ChangeDynamicArea r0=5 r1=-&40000
+show v

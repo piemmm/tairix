@@ -1,14 +1,18 @@
 //! Software vectors from guest code: claims and releases, claimants passing
-//! the call on and claiming it in either profile, `OS_CallAVector`, and a
-//! chain changed while it is called.
+//! the call on and claiming it in either profile, `OS_CallAVector`, a chain
+//! changed while it is called, and a call from an interrupt on its own
+//! stack.
 
 use tairix_riscos_arm::psr;
 
+use crate::host::Routine;
 use crate::memory::layout::{RISC_OS_5, SHARED};
 use crate::memory::Bits;
+use crate::os::{Entry, Regs};
 use crate::swi::os::{ADD_TO_VECTOR, BYTE, CALL_A_VECTOR, CLAIM, RELEASE};
 use crate::swi::X;
 use crate::testkit::{asm, with_application, Session, CODE, DATA};
+use crate::vectors::Vector;
 
 const BYTE_V: u32 = crate::vectors::BYTE.0;
 /// A vector no kernel default claims, for `OS_CallAVector`.
@@ -206,4 +210,94 @@ fn a_device_vector_is_claimed_and_released_by_its_registers() {
         Err(0x1A2),
         "no such device"
     );
+}
+
+/// What a call from an interrupt saw.
+struct FromInterrupt {
+    came_back: bool,
+    /// The IRQ and supervisor stack pointers before it.
+    irq: u32,
+    supervisor: u32,
+    /// The supervisor stack pointer after it.
+    supervisor_after: u32,
+    /// The claim address's routine, and the one passing the call on.
+    claimed: u32,
+    passed_on: u32,
+}
+
+/// `regs` called through the spare vector from an interrupt, as the clock
+/// and a frame's events call theirs.
+fn called_from_an_interrupt(s: &mut Session, regs: &mut Regs) -> FromInterrupt {
+    let mut os = s.kernel.os();
+    let before = os.world.processor.state().banked;
+    let came_back = os.call_vector(Vector(SPARE_V), regs, Entry::Irq).is_ok();
+    FromInterrupt {
+        came_back,
+        irq: before[0][0],
+        supervisor: before[1][0],
+        supervisor_after: os.world.processor.state().banked[1][0],
+        claimed: os.world.routine_address(Routine::Claimed),
+        passed_on: os.world.routine_address(Routine::PassOn),
+    }
+}
+
+#[test]
+fn a_claimant_called_from_an_interrupt_runs_on_the_irq_stack_apart_from_the_supervisor_one() {
+    let mut s = with_application(&RISC_OS_5, Bits::Bit32);
+    // Its R12 and link kept on the stack it came with while it pushes on the
+    // supervisor stack in Supervisor mode, as event handlers doing lengthy
+    // work do.
+    s.poke(
+        CODE,
+        &[
+            asm::str(13, 12, 0),
+            asm::push(1 << 12 | 1 << 14),
+            asm::mrs(9),
+            asm::add(8, 9, 1),
+            asm::set_control(8),
+            asm::push(0xF),
+            asm::pull(0xF),
+            asm::set_control(9),
+            asm::pull(1 << 12 | 1 << 14),
+            asm::str(14, 12, 4),
+            asm::mov_pc_lr(),
+        ],
+    );
+    assert!(install(&mut s, CLAIM, SPARE_V, CODE, DATA));
+    let mut regs = Regs::new(registers(&[0x11, 0x22, 0x33, 0x44]));
+    let seen = called_from_an_interrupt(&mut s, &mut regs);
+    assert!(seen.came_back);
+    assert_ne!(seen.irq, seen.supervisor);
+    assert_eq!(s.peek(DATA), seen.irq - 4, "entered on the IRQ stack");
+    assert_eq!(
+        s.peek(seen.irq - 4),
+        seen.claimed,
+        "the claim address stacked there"
+    );
+    assert_eq!(
+        s.peek(DATA + 4),
+        seen.passed_on,
+        "its R12 and link kept through the push on the supervisor stack"
+    );
+    assert_eq!(seen.supervisor_after, seen.supervisor);
+}
+
+#[test]
+fn a_26_bit_claimant_called_from_an_interrupt_finds_its_claim_address_in_irq_mode() {
+    let mut s = with_application(&SHARED, Bits::Bit26);
+    s.poke(
+        CODE,
+        &[
+            asm::str(13, 12, 0),
+            asm::ldr(11, 13, 0),
+            asm::str(11, 12, 4),
+            asm::mov_pc_lr(),
+        ],
+    );
+    assert!(install(&mut s, CLAIM, SPARE_V, CODE, DATA));
+    let seen = called_from_an_interrupt(&mut s, &mut Regs::default());
+    assert!(seen.came_back);
+    assert_eq!(s.peek(DATA), seen.irq - 4);
+    let irq_26 = psr::r15_psr(psr::Mode::Irq26.bits() | psr::I);
+    assert_eq!(s.peek(DATA + 4), (seen.claimed & psr::R15_PC) | irq_26);
 }

@@ -5113,10 +5113,12 @@ dependencies = [
 name = "tairix-riscos-wimp"
 version = "0.0.0"
 dependencies = [
+ "tairix-fscopy",
  "tairix-fuzzseed",
  "tairix-image",
  "tairix-riscos-filing",
  "tairix-riscos-kernel",
+ "tairix-riscos-machine",
  "tairix-riscos-vdu",
  "tairix-util",
  "tairix-vdu",

@@ -728,7 +728,8 @@ enum Dropped {
     Halfword,
     /// A misaligned access, which the 32-bit profile faults.
     Misaligned,
-    /// R15 stored: the SA-110 stores PC+8 where the ARM7TDMI stores PC+12.
+    /// R15 stored, its offset ARMv4 leaves to each core: PC+8 on the SA-110,
+    /// PC+12 on the ARM7TDMI and the 26-bit profile.
     StoredPc,
     /// A PSR bit ARMv4T does not have.
     Reserved,
@@ -760,7 +761,7 @@ impl Dropped {
             Self::BadMode => "a write of an invalid mode",
             Self::Halfword => "a misaligned halfword, UNPREDICTABLE on ARMv4",
             Self::Misaligned => "a misaligned access, which the 32-bit profile faults",
-            Self::StoredPc => "R15 stored (PC+8 on the SA-110, PC+12 on the ARM7TDMI)",
+            Self::StoredPc => "R15 stored, an offset ARMv4 leaves open",
             Self::Reserved => "a PSR bit ARMv4T does not define",
             Self::UnalignedPc => "a branch to an ARM address not word-aligned, UNPREDICTABLE",
             Self::Undecoded => "an UNPREDICTABLE encoding the profile takes as undefined",

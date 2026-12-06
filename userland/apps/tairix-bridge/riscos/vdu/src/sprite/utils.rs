@@ -6,7 +6,6 @@
 
 use alloc::vec::Vec;
 
-use tairix_riscos_kernel::command_parameters;
 use tairix_riscos_kernel::module::{Builtin, Command};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 use tairix_riscos_kernel::swi::os::SPRITE_OP;
@@ -14,9 +13,6 @@ use tairix_riscos_kernel::swi::X;
 
 use super::area::{Area, Naming};
 use super::reason;
-
-/// The most bytes of a command's tail read.
-const TAIL_MOST: usize = 1024;
 
 /// SpriteUtils.
 pub(crate) static SPRITE_UTILS: Builtin = Builtin {
@@ -142,19 +138,6 @@ pub(crate) static SPRITE_UTILS: Builtin = Builtin {
     code: None,
 };
 
-/// The command tail's parameters.
-fn parameters(os: &mut Os<'_>, regs: &Regs) -> Result<Vec<Vec<u8>>, Fail> {
-    let tail = os.read_text(regs.r[0], TAIL_MOST)?;
-    let mut words = Vec::new();
-    for (start, end) in command_parameters(&tail) {
-        if words.try_reserve(1).is_err() {
-            return Err(os.no_memory());
-        }
-        words.push(tail[start..end].to_vec());
-    }
-    Ok(words)
-}
-
 /// `OS_SpriteOp` `operation` on the system area, R2 and R3 the texts given
 /// in guest memory where they are some.
 fn sprite_op(
@@ -192,7 +175,11 @@ fn sprite_op(
 
 /// The one parameter `regs` names, for a call given that it has one.
 fn first(os: &mut Os<'_>, regs: &Regs) -> Result<Vec<u8>, Fail> {
-    Ok(parameters(os, regs)?.into_iter().next().unwrap_or_default())
+    Ok(os
+        .command_parameters(regs.r[0])?
+        .into_iter()
+        .next()
+        .unwrap_or_default())
 }
 
 fn choose(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
@@ -201,7 +188,7 @@ fn choose(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 }
 
 fn copy(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
-    let words = parameters(os, regs)?;
+    let words = os.command_parameters(regs.r[0])?;
     let (Some(old), Some(new)) = (words.first(), words.get(1)) else {
         return Ok(());
     };
@@ -209,7 +196,7 @@ fn copy(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 }
 
 fn rename(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
-    let words = parameters(os, regs)?;
+    let words = os.command_parameters(regs.r[0])?;
     let (Some(old), Some(new)) = (words.first(), words.get(1)) else {
         return Ok(());
     };
@@ -217,7 +204,7 @@ fn rename(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 }
 
 fn delete(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
-    for name in parameters(os, regs)? {
+    for name in os.command_parameters(regs.r[0])? {
         sprite_op(os, reason::DELETE, Some(&name), None)?;
     }
     Ok(())

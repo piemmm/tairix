@@ -28,6 +28,11 @@ pub(crate) const BAD_POINTER: Error = Error {
     number: 0x28B,
     token: "BadPointer",
 };
+/// A `Wimp_SpriteOp` reason it does not pass on.
+pub(crate) const BAD_REASON: Error = Error {
+    number: 0x29E,
+    token: "BadSpriteReason",
+};
 /// A call only the desktop's half answers, `%0` its name. RISC OS gives no
 /// such refusal, so it takes the first number of the Window Manager's range.
 pub(crate) const DESKTOP_CALL: Error = Error {

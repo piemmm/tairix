@@ -144,7 +144,6 @@ struct Code {
 /// The room a buffer is worked in, held from the module's start so a fill
 /// asks for none: the 8-bit buffer's bytes, the 16-bit buffer's words, its
 /// frames, their oversampled double, and the bytes played.
-#[derive(Default)]
 struct Scratch {
     bytes: Vec<u8>,
     words: Vec<u32>,
@@ -244,7 +243,8 @@ pub(crate) struct Dma {
     /// The frame that ended the last buffer, which oversampling starts from.
     last: [i16; 2],
     output: Option<Output>,
-    scratch: Scratch,
+    /// The room buffers are worked in; none while a fill holds it.
+    scratch: Option<Scratch>,
     own: Own,
 }
 
@@ -323,7 +323,7 @@ fn init(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         playing: Playing::Silent,
         last: [0; 2],
         output: None,
-        scratch,
+        scratch: Some(scratch),
         own,
     })?;
     os.attach_sound(&DEVICE);
@@ -653,8 +653,17 @@ fn due(os: &mut Os<'_>) -> Option<u64> {
     falls_due(speaker, heard, now, dma.clock, dma.config)
 }
 
-/// The buffers due filled.
+/// The buffers due filled. None is begun while one is being filled, as the
+/// DMA raises no interrupt until its buffer is done: guest code a fill calls
+/// may enable interrupts, and the fill it interrupted catches up on what fell
+/// due meanwhile.
 fn interrupt(os: &mut Os<'_>) -> Result<(), Unwind> {
+    if os
+        .extension::<Dma>()
+        .is_some_and(|dma| dma.scratch.is_none())
+    {
+        return Ok(());
+    }
     let now = os.now();
     for _ in 0..MOST_FILLS {
         let Some(dma) = os.extension::<Dma>() else {
@@ -687,10 +696,12 @@ fn interrupt(os: &mut Os<'_>) -> Result<(), Unwind> {
 /// One buffer filled and played, worked in the module's scratch, which a
 /// fill borrows for its length.
 fn fill(os: &mut Os<'_>) -> Result<(), Fail> {
-    let mut scratch = core::mem::take(&mut state(os)?.scratch);
+    let Some(mut scratch) = state(os)?.scratch.take() else {
+        return Ok(());
+    };
     let filled = fill_in(os, &mut scratch);
     if let Some(dma) = os.extension::<Dma>() {
-        dma.scratch = scratch;
+        dma.scratch = Some(scratch);
     }
     filled
 }

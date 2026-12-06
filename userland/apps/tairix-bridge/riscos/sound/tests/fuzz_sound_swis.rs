@@ -21,7 +21,7 @@ use tairix_riscos_filing::session::{command, modules_with, session, Session, Set
 use tairix_riscos_kernel::memory::layout::APPLICATION;
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::module::Builtin;
-use tairix_riscos_kernel::os::{Entry, Fail, Regs, Target, Unwind};
+use tairix_riscos_kernel::os::{Entry, Fail, Outcome, Regs, Target, Unwind};
 use tairix_riscos_kernel::swi::chunk::{SHARED_SOUND, SOUND_CHANNELS, SOUND_DMA, SOUND_SCHEDULER};
 use tairix_riscos_kernel::swi::os::{MODULE, READ_DYNAMIC_AREA};
 use tairix_riscos_kernel::swi::sound::{CONFIGURE, INSTALL_VOICE, REMOVE_VOICE};
@@ -351,4 +351,94 @@ fn a_full_voice_table_and_an_empty_slot_each_say_why() {
     let empty = call(&mut session, REMOVE_VOICE, &[0, 32]).expect("answered");
     assert_ne!(removed.r[0], empty.r[0]);
     assert_eq!(text_at(&mut session, empty.r[0]), "(no voice)");
+}
+
+/// A channel handler that works in Supervisor mode, interrupts enabled
+/// where `enabling`, for longer than the host's word, as handlers doing
+/// lengthy work do, so the clock's interrupt comes inside it: R3's words
+/// count its depth, the depth it found on entry where that was not none, and
+/// its calls.
+const fn working_handler(enabling: bool) -> [u32; 23] {
+    [
+        0xE92D_4000, // STMFD R13!, {R14}
+        0xE59F_304C, // LDR R3, the counters' address
+        0xE593_4000, // LDR R4, [R3]
+        0xE284_5001, // ADD R5, R4, #1
+        0xE583_5000, // STR R5, [R3]
+        0xE354_0000, // CMP R4, #0
+        0x1583_4004, // STRNE R4, [R3, #4]
+        0xE593_6008, // LDR R6, [R3, #8]
+        0xE286_6001, // ADD R6, R6, #1
+        0xE583_6008, // STR R6, [R3, #8]
+        0xE10F_0000, // MRS R0, CPSR
+        if enabling {
+            0xE3C0_109F // BIC R1, R0, #&9F: the mode and I cleared
+        } else {
+            0xE3C0_101F // BIC R1, R0, #&1F: the mode cleared
+        },
+        0xE381_1013, // ORR R1, R1, #&13: Supervisor mode
+        0xE121_F001, // MSR CPSR_c, R1
+        0xE3A0_2809, // MOV R2, #&90000
+        0xE252_2001, // SUBS R2, R2, #1
+        0x1AFF_FFFD, // BNE back to the SUBS
+        0xE121_F000, // MSR CPSR_c, R0
+        0xE593_4000, // LDR R4, [R3]
+        0xE244_4001, // SUB R4, R4, #1
+        0xE583_4000, // STR R4, [R3]
+        0xE8BD_8000, // LDMFD R13!, {PC}
+        COUNTERS,
+    ]
+}
+/// Where the handler's block, code and counters are, and where a program
+/// spins.
+const HANDLER_BLOCK: u32 = APPLICATION + 0x8000;
+const HANDLER_CODE: u32 = HANDLER_BLOCK + 0x100;
+const COUNTERS: u32 = APPLICATION + 0xA000;
+const SPINNING: u32 = APPLICATION + 0xB000;
+
+/// The counters after buffers fell due for two centiseconds over a program
+/// spinning, [`working_handler`] filling them.
+fn fills_with(enabling: bool) -> [u32; 3] {
+    let mut session = fresh();
+    {
+        let mut os = session.kernel.os();
+        os.write_words(HANDLER_BLOCK, &[HANDLER_CODE])
+            .expect("the block");
+        os.write_words(HANDLER_CODE, &working_handler(enabling))
+            .expect("the code");
+        os.write_words(COUNTERS, &[0; 3]).expect("the counters");
+        os.write_words(SPINNING, &[0xEAFF_FFFE]).expect("B .");
+    }
+    call(&mut session, CONFIGURE, &[1, 0, 0, HANDLER_BLOCK, 0]).expect("configured");
+    let entered = session
+        .kernel
+        .os()
+        .enter_application(Bits::Bit32, SPINNING, |_| {});
+    assert!(
+        matches!(entered, Fail::Unwind(Unwind::Transfer)),
+        "{entered:?}"
+    );
+    session.pass_time(2);
+    assert_eq!(session.run(1 << 23), Outcome::Budget);
+    answering(&mut session);
+    let mut counters = [0; 3];
+    session
+        .kernel
+        .os()
+        .read_words(COUNTERS, &mut counters)
+        .expect("read");
+    counters
+}
+
+#[test]
+fn a_buffer_whose_handler_enables_interrupts_is_not_filled_again_inside_its_fill() {
+    let [depth, nested, calls] = fills_with(true);
+    assert!(calls >= 1, "the handler was called");
+    assert_eq!(nested, 0, "and never inside itself");
+    assert_eq!(depth, 0);
+    assert_eq!(
+        calls,
+        fills_with(false)[2],
+        "the buffers due each filled once, as with interrupts left disabled"
+    );
 }

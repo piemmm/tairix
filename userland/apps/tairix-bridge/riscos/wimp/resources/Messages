@@ -2,3 +2,4 @@
 NoRoomToStart:The application needs %0K of free memory to start
 BadPointer:*Pointer turns the pointer off with 0 and on with 1
 DesktopCall:Wimp_%0 needs the desktop's Window Manager, which TAIRiX Bridge does not provide
+BadSpriteReason:Wimp_SpriteOp does not take that reason

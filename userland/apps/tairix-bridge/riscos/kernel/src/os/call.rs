@@ -69,6 +69,39 @@ impl Entry {
             Self::SupervisorNoIrq | Self::Irq => psr::I,
         }
     }
+
+    /// The mode it enters code of `bits` in.
+    const fn mode(self, bits: Bits) -> Mode {
+        match (self, bits) {
+            (Self::User(_), Bits::Bit26) => Mode::User26,
+            (Self::User(_), Bits::Bit32) => Mode::User,
+            (Self::Irq, Bits::Bit26) => Mode::Irq26,
+            (Self::Irq, Bits::Bit32) => Mode::Irq,
+            (_, Bits::Bit26) => Mode::Supervisor26,
+            (_, Bits::Bit32) => Mode::Supervisor,
+        }
+    }
+
+    /// Where that mode's stack pointer comes from.
+    const fn stack(self) -> Stack {
+        match self {
+            Self::User(sp) => Stack::Given(sp),
+            Self::Irq => Stack::Banked(IRQ),
+            Self::Supervisor | Self::SupervisorNoIrq | Self::SupervisorIrq => {
+                Stack::Banked(SUPERVISOR)
+            }
+        }
+    }
+}
+
+/// Where an entry's stack pointer comes from.
+#[derive(Clone, Copy)]
+enum Stack {
+    /// The bank of a privileged mode, which holds its link too: its index in
+    /// [`State::banked`].
+    Banked(usize),
+    /// The entry's own, given for User mode.
+    Given(u32),
 }
 
 /// How a call's code came back.
@@ -219,25 +252,39 @@ impl Os<'_> {
         regs: &mut Regs,
         entry: Entry,
     ) -> Result<Returned, crate::os::Fail> {
-        let saved = self.world.processor.state();
-        let bank = if matches!(entry, Entry::Irq) {
-            IRQ
-        } else {
-            SUPERVISOR
-        };
-        let mut sp = saved.banked[bank][0].wrapping_sub(4);
-        let mut return_to = self.world.routine_address(Routine::Return);
-        if target.bits == Bits::Bit26 {
-            let mode = if bank == IRQ {
-                Mode::Irq26
-            } else {
-                Mode::Supervisor26
-            };
-            let cpsr = mode.bits() | (regs.flags & psr::NZCV) | entry.masked(saved.cpsr);
-            return_to = (return_to & psr::R15_PC) | psr::r15_psr(cpsr);
-        }
-        self.write_word(sp, return_to)?;
+        let mut sp = self.entry_stack(entry).wrapping_sub(4);
+        let word = self.return_word(Routine::Return, target.bits, entry, regs.flags);
+        self.write_word(sp, word)?;
         Ok(self.call_with(target, regs, entry, Routine::Return, Some(&mut sp))?)
+    }
+
+    /// The stack pointer `entry` enters with: its mode's own, which a call
+    /// from an interrupt keeps apart from the supervisor stack its code may
+    /// switch to.
+    pub(crate) fn entry_stack(&mut self, entry: Entry) -> u32 {
+        match entry.stack() {
+            Stack::Banked(index) => self.world.processor.state().banked[index][0],
+            Stack::Given(sp) => sp,
+        }
+    }
+
+    /// The word code of `bits` entered as `entry` with `flags` returns to
+    /// `routine` through by popping it: the routine's address, in a 26-bit
+    /// mode with the entry's PSR beside it.
+    pub(crate) fn return_word(
+        &mut self,
+        routine: Routine,
+        bits: Bits,
+        entry: Entry,
+        flags: u32,
+    ) -> u32 {
+        let address = self.world.routine_address(routine);
+        if bits == Bits::Bit32 {
+            return address;
+        }
+        let cpsr = self.world.processor.cpu().cpsr();
+        let psr = entry.mode(bits).bits() | (flags & psr::NZCV) | entry.masked(cpsr);
+        (address & psr::R15_PC) | psr::r15_psr(psr)
     }
 
     /// Calls the code at `address` like a subroutine with `regs`, entered as
@@ -406,15 +453,8 @@ impl Os<'_> {
         stack: Option<u32>,
     ) -> State {
         let mut state = *saved;
-        let (mode, banked) = match (entry, target.bits) {
-            (Entry::User(_), Bits::Bit26) => (Mode::User26, None),
-            (Entry::User(_), Bits::Bit32) => (Mode::User, None),
-            (Entry::Irq, Bits::Bit26) => (Mode::Irq26, Some(IRQ)),
-            (Entry::Irq, Bits::Bit32) => (Mode::Irq, Some(IRQ)),
-            (_, Bits::Bit26) => (Mode::Supervisor26, Some(SUPERVISOR)),
-            (_, Bits::Bit32) => (Mode::Supervisor, Some(SUPERVISOR)),
-        };
-        state.cpsr = mode.bits() | (regs.flags & psr::NZCV) | entry.masked(saved.cpsr);
+        state.cpsr =
+            entry.mode(target.bits).bits() | (regs.flags & psr::NZCV) | entry.masked(saved.cpsr);
         state.user[..13].copy_from_slice(&regs.r);
         let mut lr = self.world.routine_address(back);
         let mut pc = target.address;
@@ -422,12 +462,11 @@ impl Os<'_> {
             lr = (lr & psr::R15_PC) | psr::r15_psr(state.cpsr);
             pc &= psr::R15_PC;
         }
-        match (banked, entry) {
-            (Some(banked), _) => {
-                state.banked[banked] = [stack.unwrap_or(saved.banked[banked][0]), lr];
+        match entry.stack() {
+            Stack::Banked(index) => {
+                state.banked[index] = [stack.unwrap_or(saved.banked[index][0]), lr];
             }
-            (None, Entry::User(sp)) => [state.user[13], state.user[14]] = [sp, lr],
-            (None, _) => {}
+            Stack::Given(sp) => [state.user[13], state.user[14]] = [sp, lr],
         }
         state.pc = pc;
         state

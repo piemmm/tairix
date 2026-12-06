@@ -438,10 +438,13 @@ impl Os<'_> {
             if claimant.address == default_address && claimant.node.is_none() {
                 return self.perform_default(vector, regs);
             }
-            let sp = match stack {
-                Some(sp) => sp,
-                None => self.push_claimed(entry)?,
-            };
+            let sp = stack.unwrap_or_else(|| self.entry_stack(entry).wrapping_sub(4));
+            let claim = self.return_word(Routine::Claimed, claimant.bits, entry, regs.flags);
+            match self.write_word(sp, claim) {
+                Ok(()) => {}
+                Err(Fail::Unwind(unwind)) => return Err(unwind),
+                Err(Fail::Error(_)) => return Err(Unwind::Ended(crate::os::Ended::Fault)),
+            }
             let target = Target {
                 address: claimant.address,
                 bits: claimant.bits,
@@ -462,25 +465,6 @@ impl Os<'_> {
             };
         }
         Ok(())
-    }
-
-    /// Pushes the address that claims a call onto the supervisor stack, as
-    /// the vector's caller stacks it: the stack pointer after.
-    fn push_claimed(&mut self, entry: Entry) -> Result<u32, Unwind> {
-        let state = self.world.processor.state();
-        let sp = state.banked[1][0].wrapping_sub(4);
-        let mut word = self.world.routine_address(Routine::Claimed);
-        if self.world.processor.bits() == Bits::Bit26 {
-            let entry_psr = (state.cpsr & psr::NZCV)
-                | entry.masked(state.cpsr)
-                | tairix_riscos_arm::psr::Mode::Supervisor26.bits();
-            word = (word & psr::R15_PC) | psr::r15_psr(entry_psr);
-        }
-        match self.write_word(sp, word) {
-            Ok(()) => Ok(sp),
-            Err(Fail::Unwind(unwind)) => Err(unwind),
-            Err(Fail::Error(_)) => Err(Unwind::Ended(crate::os::Ended::Fault)),
-        }
     }
 
     /// The default of `vector`: the kernel's, or none, which claims the

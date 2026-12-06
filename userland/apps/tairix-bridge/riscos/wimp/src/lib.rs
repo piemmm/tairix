@@ -1,9 +1,11 @@
 //! TAIRiX Bridge's Window Manager (`plans/RISCOS-EMULATOR.md` §9.1): the
 //! `WindowManager` module's half a program uses outside the desktop, as
 //! RISC OS 5.30 answers it. `Wimp_SlotSize` and `*WimpSlot` answer for the
-//! application's memory, and `*Pointer` turns the pointer on in the Window
-//! Manager's own arrow, or off. Every other call needs the desktop's half
-//! and is refused, naming itself. [`MODULES`] is all a session needs of it.
+//! application's memory; `*IconSprites`, `Wimp_SpriteOp` and
+//! `Wimp_BaseOfSprites` for the sprite pools; and `*Pointer` turns the
+//! pointer on in the pools' arrow, or off. Every other call needs the
+//! desktop's half and is refused, naming itself. [`MODULES`] is all a session
+//! needs of it.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -12,6 +14,7 @@ extern crate alloc;
 
 mod messages;
 mod pointer;
+mod pool;
 mod slot;
 
 use tairix_riscos_kernel::module::{Builtin, Command, Swis, SWI_OUT_OF_RANGE};
@@ -85,11 +88,16 @@ const NAMES: &[&str] = &[
     "AutoScroll",
 ];
 
-/// `Wimp_SlotSize`'s place in the chunk.
+/// `Wimp_SlotSize`'s, `Wimp_SpriteOp`'s and `Wimp_BaseOfSprites`'s places in
+/// the chunk.
 const SLOT_SIZE: u32 = wimp::SLOT_SIZE - chunk::WIMP;
+const SPRITE_OP: u32 = wimp::SPRITE_OP - chunk::WIMP;
+const BASE_OF_SPRITES: u32 = wimp::BASE_OF_SPRITES - chunk::WIMP;
 
 /// `*Pointer`'s syntax.
 const POINTER_SYNTAX: &str = "Syntax: *Pointer [0|1]";
+/// `*IconSprites`'s syntax.
+const ICON_SPRITES_SYNTAX: &str = "Syntax: *IconSprites <filename>";
 /// `*WimpSlot`'s syntax.
 const WIMP_SLOT_SYNTAX: &str =
     "Syntax: *WimpSlot [[-min] <n>[K|M|G]] [[-max] <n>[K|M|G]] [[-next] <n>[K|M|G]]";
@@ -108,6 +116,13 @@ static WINDOW_MANAGER: Builtin = Builtin {
     }),
     services: None,
     commands: &[
+        Command::new(
+            "IconSprites",
+            (1, 1),
+            "*IconSprites merges a sprite file into the Window Manager's sprites, trying the name with 22 after it first.",
+            Some(ICON_SPRITES_SYNTAX),
+            pool::icon_sprites,
+        ),
         Command::new(
             "Pointer",
             (0, 1),
@@ -139,9 +154,11 @@ pub static MODULES: [&Builtin; 1] = [&WINDOW_MANAGER];
 struct WindowManager {
     /// The slot the next application is given.
     next: u32,
-    /// The sprite area holding the arrow `*Pointer` sets, in the module's
-    /// workspace.
-    arrow: u32,
+    /// The ROM pool: the sprite area of the module's own sprites, the arrow
+    /// `*Pointer` sets among them, in its workspace.
+    rom: u32,
+    /// The RAM pool.
+    ram: pool::Ram,
     own: Own,
 }
 
@@ -159,32 +176,57 @@ fn own(world: &mut World) -> Option<&mut Own> {
         .map(|state| &mut state.own)
 }
 
-/// Its workspace: its messages file, then the arrow's sprite area.
+/// Its workspace, its messages file then the ROM pool, and the RAM pool;
+/// both given back where it cannot start.
 fn init(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let Some(sprites) = pointer::arrow_area() else {
         return Err(os.no_memory());
     };
-    let arrow_at = messages::FILE.room().next_multiple_of(4);
-    let workspace = os.rma_claim(arrow_at + len32(sprites.len()))?;
-    os.write_word(regs.r[12], workspace)?;
-    let own = messages::FILE.place(os, workspace)?;
-    os.write_bytes(workspace + arrow_at, &sprites)?;
-    os.hold_extension(WindowManager {
-        next: slot::FIRST_NEXT,
-        arrow: workspace + arrow_at,
-        own,
-    })
+    let rom_at = messages::FILE.room().next_multiple_of(4);
+    let workspace = os.rma_claim(rom_at + len32(sprites.len()))?;
+    let ram = match pool::Ram::new(os) {
+        Ok(ram) => ram,
+        Err(fail) => {
+            os.rma_free(workspace)?;
+            return Err(fail);
+        }
+    };
+    let ram_area = ram.area;
+    let started = os.write_word(regs.r[12], workspace).and_then(|()| {
+        let own = messages::FILE.place(os, workspace)?;
+        os.write_bytes(workspace + rom_at, &sprites)?;
+        os.hold_extension(WindowManager {
+            next: slot::FIRST_NEXT,
+            rom: workspace + rom_at,
+            ram,
+            own,
+        })
+    });
+    if let Err(fail) = started {
+        let freed = os.rma_free(ram_area);
+        os.rma_free(workspace)?;
+        freed?;
+        return Err(fail);
+    }
+    Ok(())
 }
 
+/// Its state given up only once the RAM pool is freed, so a refusal leaves
+/// the module whole.
 fn finalise(os: &mut Os<'_>, _regs: &mut Regs) -> Result<(), Fail> {
     os.close_own(own)?;
+    let ram = with(os, |wimp| wimp.ram.area)?;
+    os.rma_free(ram)?;
     os.release_extension::<WindowManager>();
     Ok(())
 }
 
 fn perform(os: &mut Os<'_>, offset: u32, regs: &mut Regs) -> Result<(), Fail> {
-    if offset == SLOT_SIZE {
-        return slot::slot_size(os, regs);
+    match offset {
+        SLOT_SIZE => return slot::slot_size(os, regs),
+        SPRITE_OP => return pool::sprite_op(os, regs),
+        BASE_OF_SPRITES => return pool::base_of_sprites(os, regs),
+        _ => {}
     }
     match NAMES.get(offset as usize) {
         Some(name) => Err(os.own_error(own, messages::DESKTOP_CALL, &[name.as_bytes()])),

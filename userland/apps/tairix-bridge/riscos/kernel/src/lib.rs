@@ -31,7 +31,6 @@ pub mod byte;
 mod callaswi;
 mod callbacks;
 mod cli;
-pub use cli::table::parameters as command_parameters;
 mod clock;
 pub mod cmos;
 pub mod context;

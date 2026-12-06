@@ -270,10 +270,45 @@ fn the_26_bit_r15_carries_the_psr_where_the_architecture_shows_it() {
         "as the first, the PC alone"
     );
     run(&mut cpu, &mut ram, 1);
-    assert_eq!(ram.word(0x8010), 0x8010 | psr, "stored with the PSR, PC+8");
+    assert_eq!(ram.word(0x8010), 0x8014 | psr, "stored with the PSR, PC+12");
     run(&mut cpu, &mut ram, 1);
     assert_eq!(cpu.reg(Reg::LR), 0x8010 | psr, "BL keeps the PSR in R14");
     assert_eq!(cpu.pc(), 0x8014);
+}
+
+#[test]
+fn r15_is_stored_twelve_past_its_instruction_on_the_26_bit_profile_and_eight_on_the_32_bit() {
+    for (profile, mode, past, psr) in [
+        (&BIT26, Mode::Supervisor26, 12, psr::R15_I | 0b11),
+        (&BIT32, Mode::Supervisor, 8, 0),
+    ] {
+        let mut ram = Ram::new();
+        ram.program(
+            profile,
+            0x8000,
+            &[
+                (0xE580_F000, "STR     PC,[R0,#0]"),
+                (0xE881_8000, "STMIA   R1,{PC}"),
+            ],
+        );
+        let mut cpu = processor(profile, mode, 0x8000);
+        cpu.set_cpsr(mode.bits() | psr::I).expect("the mode");
+        cpu.set_reg(r(0), 0x9000);
+        cpu.set_reg(r(1), 0x9004);
+        run(&mut cpu, &mut ram, 2);
+        assert_eq!(
+            ram.word(0x9000),
+            (0x8000 + past) | psr,
+            "{}: STR",
+            profile.name
+        );
+        assert_eq!(
+            ram.word(0x9004),
+            (0x8004 + past) | psr,
+            "{}: STM",
+            profile.name
+        );
+    }
 }
 
 #[test]

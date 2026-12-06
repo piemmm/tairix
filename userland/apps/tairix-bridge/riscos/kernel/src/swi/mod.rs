@@ -202,6 +202,8 @@ pub mod buffer {
 pub mod wimp {
     use super::chunk::WIMP;
 
+    /// `Wimp_SpriteOp`.
+    pub const SPRITE_OP: u32 = WIMP + 0x29;
     /// `Wimp_BaseOfSprites`.
     pub const BASE_OF_SPRITES: u32 = WIMP + 0x2A;
     /// `Wimp_SlotSize`.

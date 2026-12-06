@@ -440,7 +440,10 @@ cycle timings (§12):
 - **26-bit:** ARMv4 with the 26-bit models, as the SA-110 has them. A
   misaligned `LDR` returns the rotated word, as those cores did. An
   UNPREDICTABLE encoding executes as a core without a pipeline would, since
-  classic software ran on cores that executed them.
+  classic software ran on cores that executed them. `STR` and `STM` of R15
+  store the instruction's address plus 12, as the ARM2 to ARM7 did: software
+  written for them returns through the word it stored, which the SA-110's
+  plus 8 broke.
 - **32-bit:** ARMv7-A with ARMv8-A's AArch32 additions, configured as RISC OS 5
   configures it. Alignment faults are on, so legacy rotated-load code faults as
   it does there. An UNPREDICTABLE encoding takes the undefined instruction
@@ -1336,10 +1339,15 @@ is fuzzed.
   as RISC OS 5's does. `Wimp_SlotSize` reports the application space below
   the memory limit as the current slot, which only a task's own slot
   changes, and keeps the next in whole pages; `*WimpSlot` refuses a `-min`
-  past the current slot and sets `-next`; `*Pointer` sets the module's own
-  arrow through `OS_SpriteOp` 36, or turns the pointer off. Every call that
-  needs a task is refused, naming itself; the desktop's half below joins the
-  same module.
+  past the current slot and sets `-next`. The sprite pools are the ROM pool
+  of the module's own sprites and the RAM pool, in the RMA, that
+  `*IconSprites` and `Wimp_SpriteOp` 11 merge files into, a name tried with
+  the Wimp's suffix first; `Wimp_SpriteOp` passes on the reasons RISC OS 5
+  passes on, and `Wimp_BaseOfSprites` gives both pools. `*Pointer` sets the
+  pools' `ptr_default` through `OS_SpriteOp` 36, or turns the pointer off.
+  Every call that needs a task is refused, naming itself; the desktop's half
+  below joins the same module. `Wimp_ReadSysInfo`, which RISC OS 5 answers
+  outside the desktop too, is still refused with them.
 - `Wimp_Initialise` takes every known version, with its message list.
   - Each task has its own slot (§3). `Wimp_SlotSize` draws on the free pool
     the memory policy gives. SharedCLibrary's `_kernel_alloc` then extends a
@@ -1413,7 +1421,8 @@ is fuzzed.
   - Every button type and ESG; selected and shaded states.
   - The Wimp's editing of writable icons, with the caret, cursor keys and
     `K`-key navigation.
-  - `Wimp_PlotIcon`; and the sprite-pool icons (`file_xxx` and their kin).
+  - `Wimp_PlotIcon`; and the ROM pool's icons (`file_xxx` and their kin),
+    which hold only the arrow until they come.
 - **The caret.** `Wimp_SetCaretPosition` and `Wimp_GetCaretPosition`. The
   input focus follows the TAIRiX window with the keyboard.
 - **Templates.** `Wimp_OpenTemplate`, `Wimp_LoadTemplate` and

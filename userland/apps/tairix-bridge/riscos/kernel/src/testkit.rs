@@ -808,6 +808,15 @@ pub(crate) mod asm {
         })
     }
 
+    /// `MSR CPSR_c, Rm`: the mode and interrupt masks made Rm's.
+    pub(crate) fn set_control(rm: u32) -> u32 {
+        encode(Op::StatusWrite {
+            spsr: false,
+            fields: 0b0001,
+            source: Source::Register(reg(rm)),
+        })
+    }
+
     /// `MSR CPSR_f, #flags`: the condition flags made `flags`.
     pub(crate) fn set_flags(flags: u32) -> u32 {
         let Some(imm) = Immediate::encode(flags) else {

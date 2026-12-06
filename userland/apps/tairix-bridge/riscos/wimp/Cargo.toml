@@ -1,6 +1,6 @@
 [package]
 name = "tairix-riscos-wimp"
-description = "TAIRiX Bridge's Window Manager: the WindowManager module's half a program uses outside the desktop, Wimp_SlotSize, *WimpSlot and *Pointer, as RISC OS 5 answers them, over guest memory. no_std, forbids unsafe."
+description = "TAIRiX Bridge's Window Manager: the WindowManager module's half a program uses outside the desktop, Wimp_SlotSize, *WimpSlot, the sprite pools with *IconSprites, Wimp_SpriteOp and Wimp_BaseOfSprites, and *Pointer, as RISC OS 5 answers them, over guest memory. no_std, forbids unsafe."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -29,3 +29,8 @@ tairix-riscos-filing = { path = "../filing", version = "=0.0.0", features = ["te
 tairix-riscos-vdu = { path = "../vdu", version = "=0.0.0" }
 # The palette kind a pointer colour is read by.
 tairix-vdu = { path = "../../../../../lib/vdu", version = "=0.0.0" }
+# The in-memory tree sprite files are served from to a test's session.
+tairix-fscopy = { path = "../../../../../lib/fscopy", version = "=0.0.0", features = ["test-support"] }
+# The chips' absence and the Archimedes's, which the 26-bit sessions a test
+# makes are given.
+tairix-riscos-machine = { path = "../machine", version = "=0.0.0" }

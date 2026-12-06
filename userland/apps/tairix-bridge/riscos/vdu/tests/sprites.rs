@@ -2,11 +2,14 @@
 //! genuine RISC OS 5.30 was recorded doing: making, naming, finding, copying
 //! and deleting sprites, their pixels and masks, their shape changed, their
 //! palettes, verification, and the system area, dynamic area 3; plotting into
-//! a sprite output is switched to, and the JPEG SWIs' refusals.
+//! a sprite output is switched to, the JPEG SWIs' refusals, and sprite files
+//! of no sprite refused.
 
 mod common;
 
-use common::{call, drivers, error_number, insert_module, select, vdu, BY_POINTER, USER};
+use common::{
+    call, drivers, error_number, insert_module, select, vdu, with_files, BY_POINTER, USER,
+};
 use tairix_riscos_filing::session::{Session, SLOT_BYTES};
 use tairix_riscos_kernel::memory::layout::APPLICATION;
 use tairix_riscos_kernel::os::{Fail, Regs};
@@ -2258,4 +2261,28 @@ fn assert_selection_outlives_a_refused_shape(
         pixels: pixels.clone(),
     };
     assert_given("sel", given, &seen, two.scaled_across());
+}
+
+#[test]
+fn a_sprite_file_of_no_sprite_is_refused_by_a_load_and_a_merge() {
+    // Its count nought, its first sprite and free space straight after it.
+    let none: Vec<u8> = [0u32, 16, 16]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let mut session = with_files(&[("None", &none)]);
+    put_name(&mut session, NAME, b"HostFS:$.None\0");
+    for reason in [USER | 0x0A, USER | 0x0B] {
+        session
+            .kernel
+            .os()
+            .write_words(AREA, &[AREA_BYTES, 0, 16, 16])
+            .expect("an empty area");
+        assert_eq!(
+            op(&mut session, [reason, AREA, NAME, 0, 0, 0, 0, 0]).map(drop),
+            Err(0x700),
+            "{reason:#X}"
+        );
+        assert_eq!(block(&mut session), [AREA_BYTES, 0, 16, 16], "{reason:#X}");
+    }
 }

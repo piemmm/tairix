@@ -107,7 +107,7 @@ are two:
 | Architecture | ARMv4, as the SA-110 | ARMv7-A with ARMv8-A's AArch32 additions |
 | Modes | the 26-bit modes and the 32-bit ones | the 32-bit ones |
 | Misaligned access | a word load rotates, a store ignores the low bits | an alignment fault |
-| `STR` of R15 | the instruction's address plus 8 | the same |
+| `STR` and `STM` of R15 | the instruction's address plus 12, as the ARM2 to ARM7 stored it | plus 8 |
 | `SWP` | yes | no, as ARMv8 removed it |
 | Condition `1111` | never | the unconditional instructions |
 | Vectors | at zero | at `&FFFF0000` |
@@ -585,9 +585,11 @@ caches its modules keep give way to and record their decisions in.
   the host pages — vector defaults, handlers, the exception entries — are
   each one `UDF` it recognises.
 - **Calls into the guest.** A claimant, handler, ticker or callback is called
-  in the mode RISC OS calls it in, returning through a host-page address; a
-  26-bit callee is given a return address carrying the PSR. Calls nest to a
-  bound, past which the supervisor stack overflows.
+  in the mode RISC OS calls it in, on that mode's own stack, returning
+  through a host-page address; a 26-bit callee is given a return address
+  carrying the PSR. Code called from an interrupt therefore runs on the IRQ
+  stack, apart from the supervisor stack it may switch to for longer work.
+  Calls nest to a bound, past which the supervisor stack overflows.
 - **Unwinding.** A transfer of control (an exit, an error handler entered, an
   exception), a wait, the host's stop and the program's end unwind to the
   outermost run as values; nothing is lost on the way.
@@ -721,7 +723,10 @@ code", as genuine RISC OS 5's `OS_NVMemory` gives.
 - **Vectors.** Ninety-six chains, the newest claimant first, each ending at
   the kernel's default. `OS_Claim` removes identical claims, `OS_AddToVector`
   keeps them, `OS_Release` removes the newest; each claim holds a system heap
-  node. A claimant may release itself, or others, while it is called.
+  node. A claimant may release itself, or others, while it is called. The
+  address that claims a call is stacked on the stack of the mode the
+  claimants are called in, written for each claimant's profile: in a 26-bit
+  mode beside that mode's PSR.
 - **The environment.** Seventeen handlers with RISC OS's defaults;
   `OS_ChangeEnvironment` never sets one to zero. `OS_Exit` takes a return
   code beside `ABEX`, checked against `Sys$RCLimit`; the default exit handler
@@ -2233,8 +2238,9 @@ module that describes the mode.
   under a clear mask; masks are created solid; palettes are made from the
   depth's default or the screen's, as RISC OS 5 makes each; alpha masks and
   channels convert both ways. A file is the area from its count word; one
-  loaded is held to a saved area's form first, and a merge replaces the
-  area's sprites of the file's names.
+  loaded is held to a saved area's form first, a file of no sprite refused
+  as RISC OS 5 refuses one, and a merge replaces the area's sprites of the
+  file's names.
 - **Taking from the screen** (14, 16): the rectangle, its corners inclusive,
   in the destination's own pixel form, a numbered mode's rows keeping the
   screen's word alignment; pixels outside the graphics window are the
@@ -2952,7 +2958,9 @@ as RISC OS lays them, and what they answer is held to recordings of RISC OS
   `Sound_Mode` sets; the configured sound system, the speaker, `Sound_Enable`,
   `Sound_ReadSysInfo` and `Sound_SampleRate` answer as RISC OS 5.30 on IOMD
   does. The result is carried from its rate to the speaker's through the one
-  resampler.
+  resampler. No buffer is begun while one is being filled, as the DMA raises
+  no interrupt until its buffer is done: a handler a fill calls may enable
+  interrupts, and the fill catches up on what fell due meanwhile.
 - **SoundChannels.** The linear-to-log and log-scale tables at every volume,
   each channel's control block, the amplitudes, gates and smooth changes
   `Sound_Control` reads, pitches through `Sound_Pitch` under the tuning — set
@@ -3011,8 +3019,8 @@ Known differences from RISC OS 5.30, each deliberate:
 
 The WindowManager module is the `userland/apps/tairix-bridge/riscos/wimp`
 crate: the half of RISC OS 5.30's Window Manager a program uses outside the
-desktop. Its desktop half, the tasks and their windows, is RO39's
-(`plans/RISCOS-EMULATOR.md` §9.1).
+desktop, its slots, sprite pools and pointer. Its desktop half, the tasks and
+their windows, is RO39's (`plans/RISCOS-EMULATOR.md` §9.1).
 
 - **`Wimp_SlotSize`.** The current slot is the application space below the
   memory limit, which asking for a current slot leaves alone: changing it is
@@ -3026,19 +3034,56 @@ desktop. Its desktop half, the tasks and their windows, is RO39's
   the next slot. They are taken in that order, so a refusal sets nothing
   after it. A line begun by a name the template does not hold is refused, as
   RISC OS 5 refuses it, though `OS_ReadArgs` stops there without an error.
+- **The sprite pools.** The ROM pool is the module's own sprites; the RAM
+  pool, `Wimp_BaseOfSprites`'s R1, starts empty with its first sprite at
+  &100, as RISC OS 5's does. A sprite is looked for by name in the RAM pool,
+  then the ROM pool.
+- **`*IconSprites`** merges a sprite file into the RAM pool, its sprites
+  replacing any of the same name. It tries the name with the Wimp's suffix,
+  22, first: outside the desktop a change of mode leaves the suffix, as on
+  RISC OS 5. Whatever stops that — no such file, a directory, a file that is
+  no sprite file or holds no sprite — it merges the name as given, whose
+  error, if any, it gives; a directory is not found. Before a merge the pool
+  grows by the file's length from its size, and a merge cuts it back to its
+  free space, so a refused one leaves it grown, as RISC OS 5's does.
+- **`Wimp_SpriteOp`** takes `OS_SpriteOp`'s reason in R0's low byte. It
+  refuses those RISC OS 5 refuses — 0 to 2, 9, 10, 14 to 16, 25 to 27, 29 to
+  33, 35, 38, 42, 44 to 47, 54, 57, 58, 60, 61, 63, 64 and every reason past
+  65 — with every register left. The rest it performs by name:
+  from 24 on, on the sprite R2 names in the pool holding it; below 24, on
+  the RAM pool. It leaves R0 the reason by name, R1 1 whether or not
+  `OS_SpriteOp` refuses, and R2 as given. Reason 11 merges a file as
+  `*IconSprites` merges the name as given, leaving R0 13 and R1 as given.
 - **`*Pointer`.** With no parameter, or one beginning 1, the pointer is set
-  to the Window Manager's own arrow in RISC OS 5's pointer colours, cyan,
-  dark blue and red: a four-colour sprite at the standard resolution, set
-  into shape 1 as `OS_SpriteOp` 36 sets one, so scaled to the mode's pixels,
-  and selected following the mouse. A parameter beginning 0 turns the
-  pointer off. RISC OS 5 reads only that first character: it takes a 2 and
-  does nothing, and refuses any other.
+  to the pools' arrow, `ptr_default`: the RAM pool's where a sprite file put
+  one there, as on RISC OS 5, otherwise the ROM pool's, the module's own in
+  RISC OS 5's pointer colours, cyan, dark blue and red. It is set into shape 1
+  as `OS_SpriteOp` 36 sets a sprite, so scaled to the mode's pixels with its
+  palette the pointer's colours, and selected following the mouse. A
+  parameter beginning 0 turns the pointer off. RISC OS 5 reads only that
+  first character: it takes a 2 and does nothing, and refuses any other.
 - **The desktop's calls**, every other SWI of the chunk, are refused, each
   naming itself; one past the chunk's last is out of range.
 
 Its errors are numbered as RISC OS 5's where it gives them, and the
 refusal of a desktop call, which RISC OS never gives, takes the first number
 of the Window Manager's range. The arrow is the module's own artwork.
+
+Documented differences:
+
+- RISC OS 5 keeps its RAM pool in a dynamic area of its own, "Wimp sprite
+  pool", of at most 16 MiB. The emulator keeps it in the RMA, as RISC OS 3.1
+  did, since the RMA is within a 26-bit program's reach in every layout and
+  machine mode's Archimedes leaves its areas 8 MiB; it moves as it grows, so
+  `Wimp_BaseOfSprites` is read again after a merge.
+- The ROM pool holds the arrow alone, where RISC OS 5's holds its file,
+  directory and tool sprites; the file icons come with the desktop's icons
+  (RO40).
+- The ROM pool is the module's memory, so `Wimp_SpriteOp` 37 making or
+  removing a ROM sprite's palette changes it, where RISC OS 5 aborts writing
+  its ROM.
+- RISC OS 5 answers `Wimp_ReadSysInfo` outside the desktop; the emulator
+  refuses it as a desktop call (RO39).
 
 ## The debugger
 
@@ -3873,9 +3918,10 @@ font; the settings writer commits the settings.
 
 ## The reference harness
 
-`cargo xtask riscos --reference <dir>` records each crate's corpus —
-`userland/apps/tairix-bridge/riscos/kernel/tests/corpus/` and
-`userland/apps/tairix-bridge/riscos/filing/tests/corpus/` — on a genuine RISC OS. `<dir>` is
+`cargo xtask riscos --reference <dir>` records each crate's corpus — the
+`tests/corpus/` of the kernel, FileSwitch, the sound system and the Window
+Manager under `userland/apps/tairix-bridge/riscos/` — on a genuine RISC OS.
+`<dir>` is
 laid out as RPCEmu lays its own out: `roms/` the ROM images, `hostfs/` the
 directory the machine boots from (`*Configure FileSystem HostFS`,
 `*Configure Boot`).
@@ -3891,7 +3937,9 @@ directory the machine boots from (`*Configure FileSystem HostFS`,
   succeeded. The format is documented in the kernel's `corpus` module.
 - **The harness** is a BASIC V program tokenised with `lib/openbasic`, with a
   `!Boot` that runs it, never written over a `!Boot` of the machine's own and
-  removed with the harness once the recording is taken. It writes each `show`
+  removed with the harness once the recording is taken. Each scenario's
+  statements are packed as many to a line as a tokenised line holds, as one a
+  line would take more lines than BASIC numbers. It writes each `show`
   as one line: the call's ordinal, each item as `KEY=VALUE` — a register,
   difference or pointer as `&XXXXXXXX`, a flag as `0` or `1`, bytes as hex —
   and `error=&N` whenever V is set. After the scenarios it runs `lib/obey`'s

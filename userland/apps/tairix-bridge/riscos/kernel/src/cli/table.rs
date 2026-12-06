@@ -560,10 +560,32 @@ impl Os<'_> {
     }
 }
 
+impl Os<'_> {
+    /// The parameters of the command tail at `tail`: spaces between them, one
+    /// starting with `"` running to its closing `"`, its quotes kept.
+    ///
+    /// # Errors
+    ///
+    /// The abort reading the tail meets, or no memory to hold its words.
+    pub fn command_parameters(&mut self, tail: u32) -> Result<Vec<Vec<u8>>, Fail> {
+        let text = self.read_text(tail, LONGEST)?;
+        let mut words = Vec::new();
+        for (start, end) in parameters(&text) {
+            let word =
+                tairix_util::fallible::copied(&text[start..end]).ok_or_else(|| self.no_memory())?;
+            if words.try_reserve(1).is_err() {
+                return Err(self.no_memory());
+            }
+            words.push(word);
+        }
+        Ok(words)
+    }
+}
+
 /// The parameters of `tail`: each one's start and end, spaces between them,
 /// one starting with `"` running to its closing `"` and spaces in it kept.
 #[must_use]
-pub fn parameters(tail: &[u8]) -> Vec<(usize, usize)> {
+pub(crate) fn parameters(tail: &[u8]) -> Vec<(usize, usize)> {
     let mut words = Vec::new();
     let mut at = 0;
     while at < tail.len() {

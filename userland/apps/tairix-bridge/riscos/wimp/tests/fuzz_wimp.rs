@@ -1,7 +1,8 @@
 //! Deterministic fuzz harness for the Window Manager: every SWI of its chunk
-//! and those past it with hostile registers, `*WimpSlot` and `*Pointer` on
-//! hostile tails, and mode changes between them, so the arrow is set into
-//! screens of every eigen factor.
+//! and those past it with hostile registers, `*WimpSlot`, `*Pointer` and
+//! `*IconSprites` on hostile tails, the last over sprite files whole, salted,
+//! noise and of no sprite, and mode changes between them, so the arrow is set
+//! into screens of every eigen factor.
 //!
 //! The invariants, checked after every call:
 //!
@@ -9,12 +10,16 @@
 //!   aborting as it does on RISC OS;
 //! * `Wimp_SlotSize` still answers: the current slot the space below the
 //!   memory limit, the next a whole number of pages;
-//! * the module, re-initialised after a run, holds none of the RMA it took.
+//! * the module, re-initialised after a run, holds none of the RMA it took,
+//!   its RAM pool's included, however often merges moved it.
 
 use std::sync::LazyLock;
 
+use tairix_fscopy::fixture::Tree;
 use tairix_fuzzseed::Prng;
-use tairix_riscos_filing::session::{command, modules_with, session, Session, Setup, SLOT_BYTES};
+use tairix_riscos_filing::session::{
+    command, modules_with, session, Session, Setup, DISC, SLOT_BYTES,
+};
 use tairix_riscos_kernel::memory::layout::APPLICATION;
 use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{Fail, Regs, Unwind};
@@ -39,13 +44,61 @@ const WORDS: [&str; 14] = [
 /// ones, in every depth.
 const MODES: [u32; 8] = [0, 1, 9, 12, 13, 19, 27, 28];
 
-fn fresh() -> Session {
+/// The sprite files `*IconSprites` is given, each with and without the suffix
+/// it tries first.
+const FILES: [&str; 6] = ["Spr", "Spr22", "Salt22", "Noise", "None", "Missing"];
+
+/// A sprite file of `sprites` four-by-four sprites in mode 12, named from
+/// `first`: an area without its first word.
+fn sprite_file(first: u8, sprites: u8) -> Vec<u8> {
+    let next: u32 = 44 + 4 * 4;
+    let mut file = Vec::new();
+    for word in [u32::from(sprites), 16, 16 + next * u32::from(sprites)] {
+        file.extend_from_slice(&word.to_le_bytes());
+    }
+    for k in 0..sprites {
+        file.extend_from_slice(&next.to_le_bytes());
+        let mut name = [0u8; 12];
+        name[..2].copy_from_slice(&[first, b'a' + k]);
+        file.extend_from_slice(&name);
+        for word in [0u32, 3, 0, 31, 44, 44, 12] {
+            file.extend_from_slice(&word.to_le_bytes());
+        }
+        file.extend((0..16u8).map(|n| n.wrapping_mul(k + 7)));
+    }
+    file
+}
+
+/// The disc: sprite files whole, one with bytes changed, noise, and one of
+/// no sprite.
+fn disc(rng: &mut Prng) -> Tree {
+    let mut salted = sprite_file(b's', 3);
+    for _ in 0..=rng.below(8) {
+        let at = rng.below(salted.len());
+        salted[at] = u8::try_from(rng.below(256)).unwrap_or(0);
+    }
+    let mut noise = vec![0u8; rng.below(200)];
+    rng.fill(&mut noise);
+    let none: Vec<u8> = [0u32, 16, 16]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    Tree::new()
+        .dir(DISC)
+        .file(&format!("{DISC}/Spr,ff9"), &sprite_file(b'p', 2))
+        .file(&format!("{DISC}/Spr22,ff9"), &sprite_file(b'q', 40))
+        .file(&format!("{DISC}/Salt22,ff9"), &salted)
+        .file(&format!("{DISC}/Noise,ff9"), &noise)
+        .file(&format!("{DISC}/None,ff9"), &none)
+}
+
+fn fresh(rng: &mut Prng) -> Session {
     session(&Setup {
         vdu: Some(tairix_riscos_vdu::DRIVERS),
         modules: MODULES.as_slice(),
         bytes: SLOT_BYTES,
         keys: &[],
-        disc: None,
+        disc: Some(&disc(rng)),
     })
 }
 
@@ -111,16 +164,28 @@ fn answering(session: &mut Session) {
     );
 }
 
+/// `*IconSprites`'s tail: one of [`FILES`], quoted or not, or hostile words.
+fn sprite_file_tail(rng: &mut Prng) -> String {
+    match rng.below(4) {
+        0 => tail(rng),
+        1 => format!("\"HostFS:$.{}\"", FILES[rng.below(FILES.len())]),
+        _ => format!("HostFS:$.{}", FILES[rng.below(FILES.len())]),
+    }
+}
+
 fn run(rng: &mut Prng) {
-    let mut session = fresh();
+    let mut session = fresh(rng);
     let held = rma_used(&mut session);
     for _ in 0..CALLS {
         // A command one call in four, a mode change one in sixteen, a SWI
         // otherwise.
         let draw = rng.below(16);
         if draw < 4 {
-            let name = ["WimpSlot", "Pointer"][rng.below(2)];
-            let line = format!("{name} {}", tail(rng));
+            let line = match rng.below(3) {
+                0 => format!("WimpSlot {}", tail(rng)),
+                1 => format!("Pointer {}", tail(rng)),
+                _ => format!("IconSprites {}", sprite_file_tail(rng)),
+            };
             let _ = command(&mut session.kernel.os(), &line);
         } else if draw < 5 {
             for byte in [22, MODES[rng.below(MODES.len())]] {

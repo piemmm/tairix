@@ -1,9 +1,15 @@
 //! The Window Manager in a session with FileSwitch and the VDU drivers, held
-//! to what genuine RISC OS 5.30 was probed answering outside the desktop.
+//! to what genuine RISC OS 5.30 was probed answering outside the desktop, and
+//! its sprite pools in every kind of session.
 
 use std::sync::LazyLock;
 
-use tairix_riscos_filing::session::{command, modules_with, session, Session, Setup, SLOT_BYTES};
+use tairix_fscopy::fixture::Tree;
+use tairix_riscos_filing::session::{
+    command, machine_session, modules_with, session, shared_session, Session, Setup, DISC,
+    SLOT_BYTES,
+};
+use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::layout::APPLICATION;
 use tairix_riscos_kernel::memory::FREE_POOL;
 use tairix_riscos_kernel::module::Builtin;
@@ -36,6 +42,85 @@ fn wimp_session() -> Session {
         keys: &[],
         disc: None,
     })
+}
+
+/// The kinds of session: RISC OS 5's layout, the shared one 26-bit programs
+/// run in, and machine mode's Archimedes; each with a disc of `files`.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    RiscOs5,
+    Shared,
+    Archimedes,
+}
+
+fn with_files(kind: Kind, files: &[(&str, Vec<u8>)]) -> Session {
+    let mut tree = Tree::new().dir(DISC);
+    for (name, bytes) in files {
+        tree = tree.file(&format!("{DISC}/{name},ff9"), bytes);
+    }
+    let setup = Setup {
+        vdu: Some(tairix_riscos_vdu::DRIVERS),
+        modules: &MODULES,
+        bytes: SLOT_BYTES,
+        keys: &[],
+        disc: Some(&tree),
+    };
+    match kind {
+        Kind::RiscOs5 => session(&setup),
+        Kind::Shared => shared_session(
+            &setup,
+            tairix_riscos_machine::chips(None).expect("their absence"),
+        ),
+        Kind::Archimedes => machine_session(
+            &setup,
+            Machine::Archimedes,
+            tairix_riscos_machine::chips(Some(Machine::Archimedes)).expect("its chips"),
+        ),
+    }
+}
+
+/// A sprite file of `count` sprites of one word by one row in mode 12, each
+/// named `prefix` and its number.
+fn sprite_file(prefix: &str, count: u32) -> Vec<u8> {
+    let next = 48u32;
+    let mut file = Vec::new();
+    for word in [count, 16, 16 + next * count] {
+        file.extend_from_slice(&word.to_le_bytes());
+    }
+    for n in 0..count {
+        file.extend_from_slice(&next.to_le_bytes());
+        let mut name = [0u8; 12];
+        let text = format!("{prefix}{n}");
+        name[..text.len()].copy_from_slice(text.as_bytes());
+        file.extend_from_slice(&name);
+        for word in [0u32, 0, 0, 31, 44, 44, 12, n] {
+            file.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    file
+}
+
+/// Whether `Wimp_SpriteOp` finds a sprite of `name` in the pools.
+fn pooled(s: &mut Session, name: &str) -> bool {
+    let at = APPLICATION + 0x7000;
+    {
+        let mut os = s.kernel.os();
+        os.write_bytes(at, name.as_bytes()).expect("the name");
+        os.write_byte(at + u32::try_from(name.len()).expect("short"), 0)
+            .expect("its end");
+    }
+    swi(s, wimp::SPRITE_OP, &[24, 0, at]).is_ok()
+}
+
+/// The RAM pool's area and its words: size, count, first and free.
+fn ram_pool(s: &mut Session) -> (u32, [u32; 4]) {
+    let area = swi(s, wimp::BASE_OF_SPRITES, &[]).expect("the pools").r[1];
+    let mut words = [0; 4];
+    s.kernel
+        .os()
+        .read_words(area, &mut words)
+        .expect("its words");
+    (area, words)
 }
 
 /// An error block's number and text.
@@ -316,8 +401,8 @@ fn a_desktop_call_is_refused_naming_itself_and_one_past_the_table_out_of_range()
     };
     assert_eq!(swi(&mut s, chunk::WIMP, &[]).map(drop), needs("Initialise"));
     assert_eq!(
-        swi(&mut s, wimp::BASE_OF_SPRITES, &[]).map(drop),
-        needs("BaseOfSprites")
+        swi(&mut s, chunk::WIMP + 0x01, &[]).map(drop),
+        needs("CreateWindow")
     );
     assert_eq!(
         swi(&mut s, chunk::WIMP + 0x3D, &[]).map(drop),
@@ -351,4 +436,46 @@ fn rmensure_finds_the_window_manager_at_risc_os_5_s_version() {
         cli(&mut s, "RMEnsure WindowManager 5.88 Error old").map_err(|(_, text)| text),
         Err("old".to_string())
     );
+}
+
+#[test]
+fn icon_sprites_merges_in_every_kind_of_session_the_pool_moving_as_it_grows_and_kept_reachable() {
+    for kind in [Kind::RiscOs5, Kind::Shared, Kind::Archimedes] {
+        let files: Vec<(String, Vec<u8>)> = (0..6)
+            .map(|k| (format!("F{k}"), sprite_file(&format!("f{k}x"), 20)))
+            .collect();
+        let named: Vec<(&str, Vec<u8>)> = files
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+            .collect();
+        let mut s = with_files(kind, &named);
+        let (first_area, words) = ram_pool(&mut s);
+        assert_eq!(
+            words,
+            [0x100, 0, 0x100, 0x100],
+            "{kind:?}: empty, as RISC OS 5's"
+        );
+        let mut moved = false;
+        for k in 0..6 {
+            cli(&mut s, &format!("IconSprites HostFS:$.F{k}")).expect("merged");
+            let (area, [size, count, first, free]) = ram_pool(&mut s);
+            moved |= area != first_area;
+            assert_eq!(
+                (count, first, free),
+                (20 * (k + 1), 0x100, 0x100 + 48 * count),
+                "{kind:?}"
+            );
+            assert_eq!(size, free, "{kind:?}: cut back to what it holds");
+            if !matches!(kind, Kind::RiscOs5) {
+                assert!(area + size < 1 << 26, "{kind:?}: within 26-bit reach");
+            }
+        }
+        assert!(moved, "{kind:?}: the pool outgrew its first block");
+        for k in 0..6 {
+            for n in [0, 19] {
+                assert!(pooled(&mut s, &format!("f{k}x{n}")), "{kind:?}: f{k}x{n}");
+            }
+        }
+        cli(&mut s, "Pointer 1").expect("the arrow found in the ROM pool");
+    }
 }

@@ -70,11 +70,13 @@ impl Profile {
 }
 
 /// ARMv4 with the 26-bit modes, as the SA-110 has them: the profile classic
-/// software runs on.
+/// software runs on. R15 is stored as the ARM2 to ARM7 stored it, plus 12,
+/// since software written for them returns through the word it stored; the
+/// SA-110's plus 8 broke that software.
 pub static BIT26: Profile = Profile {
     name: "26-bit",
     isa: Isa::of(&[V2, Swp, V3, LongMultiply, V4, ConditionNever, Modes26, Fpa]),
-    stored_pc: 8,
+    stored_pc: 12,
     alignment_faults: false,
     vectors: 0,
     unpredictable: Unpredictable::Execute,

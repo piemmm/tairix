@@ -37,7 +37,7 @@ fn the_arrow_s_area_holds_the_arrow_alone_at_the_standard_resolution() {
         (11, 17),
         "the art's size"
     );
-    for (row, art) in ARROW.iter().enumerate() {
+    for (row, art) in ARROW_ART.iter().enumerate() {
         for (column, &stands) in art.iter().enumerate() {
             let at = (row * art.len() + column) * 4;
             let rgba = &arrow.image.pixels()[at..at + 4];
@@ -49,8 +49,8 @@ fn the_arrow_s_area_holds_the_arrow_alone_at_the_standard_resolution() {
 
 #[test]
 fn the_arrow_s_tip_is_its_top_left_pixel_and_its_outline_closes_it() {
-    assert_eq!(colour(ARROW[0][0]), 2, "the tip, the active point");
-    for (row, art) in ARROW.iter().enumerate() {
+    assert_eq!(colour(ARROW_ART[0][0]), 2, "the tip, the active point");
+    for (row, art) in ARROW_ART.iter().enumerate() {
         let drawn: alloc::vec::Vec<usize> = art
             .iter()
             .enumerate()

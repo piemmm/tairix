@@ -1,8 +1,9 @@
 //! Sprite files (`OS_SpriteOp` 10 to 12): an area saved from its count word
 //! to its free space, typed `&FF9`; a file loaded over an area, or merged into
 //! it, its sprites replacing any of the same name. A file loaded is held to
-//! the form a saved area has before any of it is trusted: one that is not is
-//! "Not a sprite file", and a load leaves its area empty.
+//! the form a saved area of at least one sprite has before any of it is
+//! trusted: one that is not is "Not a sprite file", and a load leaves its
+//! area empty.
 
 use alloc::vec::Vec;
 
@@ -139,16 +140,18 @@ pub(crate) fn load_file(
 }
 
 /// Whether `loaded`, an area's block, and the sprites it counts form a saved
-/// area within `end` bytes of the area's start: the first sprite after the
-/// block on a word, each sprite at least a control block long on a word, and
-/// the last ending by the free space, which ends by the area's.
+/// area within `end` bytes of the area's start: at least one sprite, as
+/// RISC OS 5 refuses a file of none, the first after the block on a word,
+/// each at least a control block long on a word, and the last ending by the
+/// free space, which ends by the area's.
 fn saved_area(
     os: &mut Os<'_>,
     area: Area,
     loaded: super::area::Block,
     end: u64,
 ) -> Result<bool, Fail> {
-    let framed = loaded.first >= block::LEN
+    let framed = loaded.count > 0
+        && loaded.first >= block::LEN
         && loaded.first.is_multiple_of(4)
         && loaded.first <= loaded.free
         && u64::from(loaded.free) <= end

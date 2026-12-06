@@ -1,25 +1,27 @@
-//! `*Pointer`: the pointer on in the Window Manager's arrow, or off. The
-//! arrow is a four-colour sprite at the standard resolution, kept in the
-//! module's workspace and set into shape 1 as `OS_SpriteOp` 36 sets a
-//! sprite: scaled to the screen's pixels, its palette the pointer's colours,
-//! and the shape selected, following the mouse.
+//! `*Pointer`: the pointer on in the pools' arrow, or off. The arrow is the
+//! sprite `ptr_default`, found in the RAM pool where a sprite file put one
+//! there and otherwise the ROM pool's own: a four-colour sprite at the
+//! standard resolution, set into shape 1 as `OS_SpriteOp` 36 sets a sprite,
+//! scaled to the screen's pixels, its palette the pointer's colours, and the
+//! shape selected, following the mouse.
 
 use alloc::vec::Vec;
 
 use tairix_image::{
-    encode_sprite_area, sprite_area, IndexDepth, Picture, Rgba8, SpriteInput, SpriteMode,
-    SpriteName, SpritePalette, STANDARD_SPRITE_EIG,
+    encode_sprite_area, IndexDepth, Picture, Rgba8, SpriteInput, SpriteMode, SpriteName,
+    SpritePalette, STANDARD_SPRITE_EIG,
 };
 use tairix_riscos_kernel::byte::SELECT_POINTER;
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 use tairix_riscos_kernel::swi::os::{BYTE, SPRITE_OP};
+use tairix_riscos_kernel::swi::sprite_op::BY_NAME;
 use tairix_riscos_kernel::swi::X;
 
 use crate::messages::BAD_POINTER;
 
 /// The arrow, a row a line from the top, its tip the active point: `2` its
 /// outline, `1` its fill, `.` clear.
-const ARROW: [&[u8; 11]; 17] = [
+const ARROW_ART: [&[u8; 11]; 17] = [
     b"2..........",
     b"22.........",
     b"212........",
@@ -49,25 +51,31 @@ const COLOURS: [Rgba8; 4] = [
     [u8::MAX, 0, 0, u8::MAX],
 ];
 
+/// The arrow's name in the pools.
+const ARROW: &str = "ptr_default";
 /// The shape `*Pointer` sets and selects.
 const SHAPE: u32 = 1;
-/// `OS_SpriteOp` 36 on a sprite given by its address.
-const SET_POINTER_BY_ADDRESS: u32 = 0x200 + 36;
+/// `OS_SpriteOp`'s reason setting the pointer from a sprite.
+const SET_POINTER: u32 = 36;
 
 /// The sprite area holding the arrow, as memory holds one: its size word
 /// first. None where the host has no room for it.
 pub(crate) fn arrow_area() -> Option<Vec<u8>> {
     let mut indices = Vec::new();
     indices
-        .try_reserve_exact(ARROW.len() * ARROW[0].len())
+        .try_reserve_exact(ARROW_ART.len() * ARROW_ART[0].len())
         .ok()?;
-    indices.extend(ARROW.iter().flat_map(|row| row.iter().map(|&b| colour(b))));
+    indices.extend(
+        ARROW_ART
+            .iter()
+            .flat_map(|row| row.iter().map(|&b| colour(b))),
+    );
     let mut palette = Vec::new();
     palette.try_reserve_exact(COLOURS.len()).ok()?;
     palette.extend_from_slice(&COLOURS);
     let picture = Picture::indexed(
-        u32::try_from(ARROW[0].len()).ok()?,
-        u32::try_from(ARROW.len()).ok()?,
+        u32::try_from(ARROW_ART[0].len()).ok()?,
+        u32::try_from(ARROW_ART.len()).ok()?,
         IndexDepth::Two,
         palette,
         indices,
@@ -75,7 +83,7 @@ pub(crate) fn arrow_area() -> Option<Vec<u8>> {
     )
     .ok()?;
     let file = encode_sprite_area(&[SpriteInput::Picture {
-        name: SpriteName::new("ptr_default")?,
+        name: SpriteName::new(ARROW)?,
         mode: SpriteMode::indexed(
             IndexDepth::Two,
             (STANDARD_SPRITE_EIG, STANDARD_SPRITE_EIG),
@@ -94,7 +102,7 @@ pub(crate) fn arrow_area() -> Option<Vec<u8>> {
     Some(area)
 }
 
-/// The colour an [`ARROW`] character stands for.
+/// The colour an [`ARROW_ART`] character stands for.
 const fn colour(art: u8) -> u8 {
     match art {
         b'1' => 1,
@@ -121,10 +129,12 @@ pub(crate) fn pointer(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 }
 
 fn on(os: &mut Os<'_>) -> Result<(), Fail> {
-    let area = crate::with(os, |wimp| wimp.arrow)?;
-    let mut set = Regs::default();
-    set.r[..4].copy_from_slice(&[SET_POINTER_BY_ADDRESS, area, area + sprite_area::LEN, SHAPE]);
-    os.perform(X | SPRITE_OP, &mut set)
+    os.with_text(ARROW.as_bytes(), 0, |os, name| {
+        let area = crate::pool::holding(os, name)?;
+        let mut set = Regs::default();
+        set.r[..4].copy_from_slice(&[BY_NAME | SET_POINTER, area, name, SHAPE]);
+        os.perform(X | SPRITE_OP, &mut set)
+    })
 }
 
 fn off(os: &mut Os<'_>) -> Result<(), Fail> {

@@ -26,7 +26,6 @@
 //! image in what was recorded refuses the whole recording, unless the
 //! corpus's own files hold it or it is mostly `&00`, spaces and `&FF`.
 
-use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
@@ -611,10 +610,6 @@ fn expression(value: &Value, kept: &[&str]) -> Result<String, String> {
     })
 }
 
-/// The bytes a `write` puts down on one harness line, a line holding a
-/// tokenised statement of BASIC's at most.
-const WRITTEN_PER_LINE: usize = 16;
-
 /// The BASIC variable kept value `name` is held in, entering it among
 /// `kept` if it is new.
 fn kept_variable<'s>(kept: &mut Vec<&'s str>, name: &'s str) -> String {
@@ -678,8 +673,10 @@ fn address(at: &At, kept: &[&str]) -> Result<String, String> {
     }
 }
 
+/// `scenario`'s statements, as many to a line of `text` as fit: one apiece
+/// would take more lines than BASIC numbers.
 fn scenario_lines(scenario: &Scenario, text: &mut Vec<String>) -> Result<(), String> {
-    text.push(format!("BPUT#O%,\"scenario {}\"", scenario.name));
+    let mut statements = vec![format!("BPUT#O%,\"scenario {}\"", scenario.name)];
     let mut kept: Vec<&str> = Vec::new();
     let mut call = 0;
     for step in &scenario.steps {
@@ -693,7 +690,7 @@ fn scenario_lines(scenario: &Scenario, text: &mut Vec<String>) -> Result<(), Str
                 while arguments.len() > 1 && arguments.last().is_some_and(|a| a == "0") {
                     arguments.pop();
                 }
-                text.push(format!(
+                statements.push(format!(
                     "SYS\"{swi}\",{} TO {};Z%",
                     arguments.join(","),
                     VARIABLES.join(",")
@@ -701,35 +698,53 @@ fn scenario_lines(scenario: &Scenario, text: &mut Vec<String>) -> Result<(), Str
             }
             Step::Keep { register, name } => {
                 let variable = kept_variable(&mut kept, name);
-                text.push(format!("{variable}={}", VARIABLES[*register as usize]));
+                statements.push(format!("{variable}={}", VARIABLES[*register as usize]));
             }
             Step::Block { name, size } => {
                 let variable = kept_variable(&mut kept, name);
-                text.push(format!(
+                statements.push(format!(
                     "DIM {variable} {}:PROCfill({variable},{size})",
                     size - 1
                 ));
             }
             Step::Write { at, bytes } => {
-                let address = expression(at, &kept)?;
-                for (part, chunk) in bytes.chunks(WRITTEN_PER_LINE).enumerate() {
-                    let mut line = format!("X%={address}");
-                    for (index, byte) in chunk.iter().enumerate() {
-                        let _ = write!(line, ":X%?{}=&{byte:X}", part * WRITTEN_PER_LINE + index);
-                    }
-                    text.push(line);
+                statements.push(format!("X%={}", expression(at, &kept)?));
+                for (index, byte) in bytes.iter().enumerate() {
+                    statements.push(format!("X%?{index}=&{byte:X}"));
                 }
             }
             Step::Show { items } => {
-                text.push(format!("BPUT#O%,\"{call}\";"));
+                statements.push(format!("BPUT#O%,\"{call}\";"));
                 for item in items {
-                    text.push(shown_statement(item, &kept)?);
+                    statements.push(shown_statement(item, &kept)?);
                 }
-                text.push("BPUT#O%,FNe(A%,Z%)".into());
+                statements.push("BPUT#O%,FNe(A%,Z%)".into());
             }
         }
     }
+    text.extend(packed(statements));
     Ok(())
+}
+
+/// `statements` joined into lines, as many to a line as its text holds within
+/// what a tokenised line may hold: none has a keyword tokenising longer than
+/// it is written, nor a line number, so a line's text bounds its tokens.
+fn packed(statements: Vec<String>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for statement in statements {
+        if !line.is_empty() && line.len() + 1 + statement.len() > program::MOST_TEXT {
+            lines.push(core::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(':');
+        }
+        line.push_str(&statement);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
 }
 
 /// What ended the wait for the harness.
@@ -1291,17 +1306,28 @@ mod tests {
         );
     }
 
+    /// Whether `lines` hold `statements` in order, each line as many as fit
+    /// within a tokenised line and no statement split.
+    fn packed_as(lines: &[String], statements: &[&str]) -> bool {
+        let fits = lines.iter().all(|line| line.len() <= program::MOST_TEXT);
+        let greedy = lines.windows(2).all(|pair| {
+            let next = pair[1].split(':').next().unwrap_or_default();
+            pair[0].len() + 1 + next.len() > program::MOST_TEXT
+        });
+        fits && greedy && lines.join(":") == statements.join(":")
+    }
+
     #[test]
-    fn the_harness_tokenises_and_every_scenario_step_becomes_a_line() {
+    fn the_harness_tokenises_and_packs_every_scenario_step_into_full_lines() {
         let scenarios = parse_scenarios(
             "scenario one\ncall XOS_DynamicArea r0=0 r1=-1 r8=\"Corpus\"\nkeep r1 area\ncall XOS_DynamicArea r0=2 r1=$area+&10\nshow r0 r2 v\nblock buffer 8\nwrite $buffer+1 w=&04030201 b=5 s=\"ab\"\ncall XOS_ConvertHex2 r0=&41 r1=$buffer r2=8\nshow r0-buffer r1-area $buffer+&1:3 r0:2\n",
         )
         .unwrap();
         let mut text = Vec::new();
         scenario_lines(&scenarios[0], &mut text).unwrap();
-        assert_eq!(
-            text,
-            [
+        assert!(packed_as(
+            &text,
+            &[
                 "BPUT#O%,\"scenario one\"",
                 "SYS\"XOS_DynamicArea\",&0,&FFFFFFFF,0,0,0,0,0,0,\"Corpus\" TO A%,B%,C%,D%,E%,F%,G%,H%,I%,J%;Z%",
                 "K0%=B%",
@@ -1312,7 +1338,14 @@ mod tests {
                 "BPUT#O%,FNg(Z%,1,\"v\");",
                 "BPUT#O%,FNe(A%,Z%)",
                 "DIM K1% 7:PROCfill(K1%,8)",
-                "X%=K1%+&1:X%?0=&1:X%?1=&2:X%?2=&3:X%?3=&4:X%?4=&5:X%?5=&61:X%?6=&62",
+                "X%=K1%+&1",
+                "X%?0=&1",
+                "X%?1=&2",
+                "X%?2=&3",
+                "X%?3=&4",
+                "X%?4=&5",
+                "X%?5=&61",
+                "X%?6=&62",
                 "SYS\"XOS_ConvertHex2\",&41,K1%,&8 TO A%,B%,C%,D%,E%,F%,G%,H%,I%,J%;Z%",
                 "BPUT#O%,\"3\";",
                 "BPUT#O%,FNq(\"r0-buffer\",A%-K1%,Z%,1);",
@@ -1321,18 +1354,17 @@ mod tests {
                 "BPUT#O%,FNb(\"r0:2\",A%,2,Z%,1);",
                 "BPUT#O%,FNe(A%,Z%)",
             ]
-        );
+        ), "{text:#?}");
         let pointed =
             parse_scenarios("scenario two\nblock out 8\ncall X\nshow $out+&4@out r2@out\n")
                 .unwrap();
         let mut text = Vec::new();
         scenario_lines(&pointed[0], &mut text).unwrap();
-        assert_eq!(
-            text[4..6],
-            [
-                "BPUT#O%,FNw(\"$out+&4@out\",K0%+&4,K0%,Z%,0);",
-                "BPUT#O%,FNw(\"r2@out\",C%,K0%,Z%,1);",
-            ]
+        assert!(
+            text.join(":").contains(
+                "BPUT#O%,FNw(\"$out+&4@out\",K0%+&4,K0%,Z%,0);:BPUT#O%,FNw(\"r2@out\",C%,K0%,Z%,1);"
+            ),
+            "{text:?}"
         );
         let image = harness_program(&scenarios).unwrap();
         assert!(
@@ -1374,16 +1406,25 @@ mod tests {
 
     #[test]
     fn a_write_longer_than_a_line_holds_runs_on_to_the_next() {
-        let bytes = (0..20).fold(String::new(), |mut text, n| {
+        use std::fmt::Write as _;
+
+        let bytes = (0..60).fold(String::new(), |mut text, n| {
             let _ = write!(text, " b={n}");
             text
         });
         let scenarios =
-            parse_scenarios(&format!("scenario long\nblock b 32\nwrite $b{bytes}\n")).unwrap();
+            parse_scenarios(&format!("scenario long\nblock b 64\nwrite $b{bytes}\n")).unwrap();
         let mut text = Vec::new();
         scenario_lines(&scenarios[0], &mut text).unwrap();
-        assert_eq!(text.len(), 4, "the scenario, the block and two lines");
-        assert!(text[3].starts_with("X%=K0%:X%?16=&10:"), "{}", text[3]);
+        let mut statements = vec![
+            String::from("BPUT#O%,\"scenario long\""),
+            String::from("DIM K0% 63:PROCfill(K0%,64)"),
+            String::from("X%=K0%"),
+        ];
+        statements.extend((0..60).map(|n| format!("X%?{n}=&{n:X}")));
+        let statements: Vec<&str> = statements.iter().map(String::as_str).collect();
+        assert!(text.len() > 1, "{text:?}");
+        assert!(packed_as(&text, &statements), "{text:#?}");
     }
 
     #[test]
