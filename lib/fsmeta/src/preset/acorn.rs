@@ -732,6 +732,18 @@ pub fn time64_to_centiseconds(time: Time64) -> Result<u64, MetadataError> {
     Ok(centiseconds)
 }
 
+/// The centiseconds a RISC OS clock reading `time` stamps, never rounded
+/// forward; the zero stamp RISC OS reads as a clock never set where its count
+/// holds no such stamp. A stamp shown, not kept: one to keep is
+/// [`time64_to_centiseconds`]'s, which refuses what it cannot hold exactly.
+#[must_use]
+pub fn stamp_centiseconds(time: Time64) -> u64 {
+    STAMP_FIELD
+        .floor(time)
+        .and_then(|held| time64_to_centiseconds(held).ok())
+        .unwrap_or(0)
+}
+
 /// Canonical attribute bit: owner read (`R`).
 pub const ATTR_OWNER_READ: u16 = 1 << 0;
 /// Canonical attribute bit: owner write (`W`).

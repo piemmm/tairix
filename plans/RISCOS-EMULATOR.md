@@ -621,11 +621,14 @@ is fuzzed.
     26-bit slot's top is refused, as one too large to run.
 - **The low 32 KiB** holds only the workspace software is known to read on
   the profile's RISC OS. A 26-bit task sees zero page at zero, the same
-  frames as zero page at `&FFFF0000`. A 32-bit task sees a read-only
+  frames as zero page at `&FFFF0000`, and its User mode writes it there and
+  ScratchSpace, as RISC OS 3 let it: software of the Archimedes's years sets
+  `OS_Byte` variables by storing to them. A 32-bit task sees a read-only
   compatibility page there, as RISC OS 5 on ARMv7 has one: the processor
   vectors, a warning that a string read through a null pointer reads, and
   zeros. `OS_Memory` 20 removes and restores it for every 32-bit task at
-  once. Both see ScratchSpace at `&4000`. The rest aborts.
+  once. Both see ScratchSpace at `&4000`, which a 32-bit task's User mode
+  reads. The rest aborts.
 - **Task slots.** Application space begins at `&8000` and is per task, a
   space of its own. A task switch swaps one pointer, so it costs O(1)
   whatever the slot's size. Translations survive switches because they are

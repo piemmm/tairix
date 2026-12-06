@@ -727,6 +727,49 @@ fn acorn_datestamp_fails_closed_out_of_range() {
     );
 }
 
+#[test]
+fn a_shown_stamp_is_what_a_clock_reading_the_instant_stamps() {
+    let at = |secs, nanos| Time64::new(secs, nanos).expect("valid");
+    let exact = |time| acorn::time64_to_centiseconds(time).expect("exact");
+    let first = -acorn::RISC_OS_EPOCH_TO_UNIX_SECS;
+    for (time, shown, why) in [
+        (
+            at(1_700_000_000, 120_000_000),
+            exact(at(1_700_000_000, 120_000_000)),
+            "held: itself",
+        ),
+        (
+            at(1_700_000_000, 129_999_999),
+            exact(at(1_700_000_000, 120_000_000)),
+            "its centisecond",
+        ),
+        (
+            at(-631_152_000, 999_999_999),
+            exact(at(-631_152_000, 990_000_000)),
+            "never forward",
+        ),
+        (
+            at(first, 5_000_000),
+            0,
+            "1900's first centisecond is the unset stamp",
+        ),
+        (at(first - 1, 999_999_999), 0, "before 1900: never set"),
+        (
+            Time64::from_secs(20_000_000_000),
+            0,
+            "past the count: never set",
+        ),
+    ] {
+        assert_eq!(acorn::stamp_centiseconds(time), shown, "{why}");
+    }
+    let last = acorn::centiseconds_to_time64(acorn::CENTIS_LIMIT - 1).expect("the last");
+    assert_eq!(
+        acorn::stamp_centiseconds(at(last.secs(), last.subsec_nanos() + 9_999_999)),
+        acorn::CENTIS_LIMIT - 1,
+        "the count's last centisecond"
+    );
+}
+
 // --- preset: amiga -------------------------------------------------------
 
 #[test]

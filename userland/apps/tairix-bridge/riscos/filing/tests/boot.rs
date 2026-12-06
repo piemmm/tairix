@@ -8,6 +8,7 @@ mod common;
 use common::served::{session, session_with};
 use common::{run_out, variable, EXITS};
 
+use tairix_abi::time::Time64;
 use tairix_fscopy::fixture::Tree;
 use tairix_riscos_filing::boot;
 use tairix_riscos_kernel::os::{Ended, Fail, Os, Outcome, Unwind};
@@ -77,6 +78,30 @@ fn a_boot_application_the_disc_has_is_kept_as_it_is() {
         value(&mut os, b"Boot$Dir").as_deref(),
         Some("HostFS::Home.$.!Boot")
     );
+}
+
+/// A boot application a TAIRiX program made, with no RISC OS words and times
+/// finer than a stamp holds, is the disc's own: nothing is made beside it,
+/// and what its `PreDesk` holds still runs.
+#[test]
+fn a_boot_application_timed_finer_than_a_stamp_is_still_the_discs() {
+    let made = Time64::new(1_765_000_000, 123_456_789).expect("a time");
+    let run = "/home/!Boot/Choices/Boot/PreDesk/A,feb";
+    let mut tree = booted_disc().file(run, b"Set Probe$Log ran\n");
+    for path in [
+        BOOT_DIR,
+        "/home/!Boot/Choices",
+        "/home/!Boot/Choices/Boot",
+        PRE_DESK,
+        run,
+    ] {
+        tree = tree.stamped(path, made, made);
+    }
+    let mut session = session_with(&tree, Some(HOME), &[]);
+    let mut os = session.kernel.os();
+    assert_eq!(boot::start(&mut os).expect("booted").failures, []);
+    assert_eq!(tree.names(BOOT_DIR), ["Choices"], "nothing made beside it");
+    assert_eq!(value(&mut os, b"Probe$Log").as_deref(), Some("ran"));
 }
 
 #[test]

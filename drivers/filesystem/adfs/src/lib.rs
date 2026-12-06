@@ -309,12 +309,7 @@ fn typed_at(
     filetype: acorn::Filetype,
     now: Option<Time64>,
 ) -> Result<Object, DriverError> {
-    let centiseconds = now
-        .and_then(|time| {
-            Time64::new(time.secs(), time.subsec_nanos() / 10_000_000 * 10_000_000).ok()
-        })
-        .and_then(|time| acorn::time64_to_centiseconds(time).ok())
-        .unwrap_or(0);
+    let centiseconds = now.map_or(0, acorn::stamp_centiseconds);
     let (load, exec) =
         acorn::encode_typed(filetype, centiseconds).map_err(|_| DriverError::OutOfRange)?;
     Ok(Object {

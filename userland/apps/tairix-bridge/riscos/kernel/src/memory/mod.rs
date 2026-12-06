@@ -37,11 +37,18 @@ pub use slots::{Bits, Slot};
 /// Pages zero page and ScratchSpace each take.
 const LOW_PAGES: usize = (ZERO_PAGE_SIZE / PAGE_SIZE) as usize;
 
-/// Zero page and ScratchSpace: User mode reads them.
+/// Zero page at `&FFFF0000`, and a 32-bit task's ScratchSpace: User mode
+/// reads them.
 const WORKSPACE: Access = Access {
     user: Rights::Read,
     privileged: Rights::ReadWrite,
     execute: true,
+};
+/// The low 32 KiB as a 26-bit task sees it: User mode writes it too, as the
+/// RISC OS it was written for let it.
+const WORKSPACE_26BIT: Access = Access {
+    user: Rights::ReadWrite,
+    ..WORKSPACE
 };
 /// The 32-bit profile's page at zero: read, never written or run.
 const COMPATIBLE: Access = Access {
@@ -587,12 +594,16 @@ impl Memory {
     /// ScratchSpace.
     fn map_low(&mut self, table: Table, bits: Bits) -> Result<(), MemoryError> {
         self.map_zero(table, bits)?;
+        let access = match bits {
+            Bits::Bit26 => WORKSPACE_26BIT,
+            Bits::Bit32 => WORKSPACE,
+        };
         for (frame, address) in self
             .scratch
             .into_iter()
             .zip(SCRATCH.step_by(PAGE_SIZE as usize))
         {
-            self.mmu.map(table, address, frame, WORKSPACE)?;
+            self.mmu.map(table, address, frame, access)?;
         }
         Ok(())
     }
@@ -602,7 +613,7 @@ impl Memory {
     fn map_zero(&mut self, table: Table, bits: Bits) -> Result<(), MemoryError> {
         if bits == Bits::Bit26 {
             for (frame, address) in self.zero_page.into_iter().zip(zero_page_addresses()) {
-                self.mmu.map(table, address, frame, WORKSPACE)?;
+                self.mmu.map(table, address, frame, WORKSPACE_26BIT)?;
             }
         } else if self.compatibility_on {
             self.mmu

@@ -472,14 +472,16 @@ of its programs has declared anything.
 | Other areas | above 64 MiB, placed upward | above 64 MiB and the application limit, around the RMA and system heap |
 
 Both have zero page at `&FFFF0000`, holding the vectors the 32-bit profile
-takes, and ScratchSpace at `&4000`. A 26-bit task also sees zero page at zero,
-the same frames, as RISC OS 3 and 4 had it. A 32-bit task sees a
-compatibility page at zero instead, as RISC OS 5 on ARMv7 has one: read-only
-and never run, it holds a copy of the processor vectors, at `&20` a warning
-that a string read through a null pointer reads, and zeros. `OS_Memory` 20
-removes it from every 32-bit task at once and restores it, answering the state
-it leaves; a 26-bit caller is told there is none. The rest of a 32-bit task's
-low 32 KiB aborts. Each stack has an unmapped page below it.
+takes, and ScratchSpace at `&4000`, which User mode reads. A 26-bit task also
+sees zero page at zero, the same frames, and its User mode writes it there and
+ScratchSpace too, as RISC OS 3 let the software written for it. A 32-bit task
+sees a compatibility page at zero instead, as RISC OS 5 on ARMv7 has one:
+read-only and never run, it holds a copy of the processor vectors, at `&20` a
+warning that a string read through a null pointer reads, and zeros.
+`OS_Memory` 20 removes it from every 32-bit task at once and restores it,
+answering the state it leaves; a 26-bit caller is told there is none. The rest
+of a 32-bit task's low 32 KiB aborts. Each stack has an unmapped page below
+it.
 
 ### The memory policy
 
@@ -1477,13 +1479,15 @@ within `Scrap`'s bound.
   (`acorn.filetype`, `acorn.datestamp`) standing over the addresses as the
   desktop reads them; else its type is a `,xxx` suffix, then the canonical
   filetype of what its name says it holds, then Data, its stamp its
-  modification time and its attributes its mode bits. A read of them the
-  host refuses refuses the request, never guessed past. A change is kept the
-  same way, as every `acorn.*` key the file then carries, so no key
+  modification time as a RISC OS clock reading it stamps it, to the
+  centisecond and unset beyond 1900 to 2248 (`tairix_fsmeta`'s
+  `acorn::stamp_centiseconds`), and its attributes its mode bits. A read of
+  them the host refuses refuses the request, never guessed past. A change is
+  kept the same way, as every `acorn.*` key the file then carries, so no key
   contradicts another; one nothing could keep — an untyped stamp or a lock
-  where the volume keeps no attributes — is refused before a save empties
-  the file it would replace. A file is opened only as its attributes allow,
-  and a locked one is neither saved over, deleted nor renamed.
+  where the volume keeps no attributes — is refused before a save empties the
+  file it would replace. A file is opened only as its attributes allow, and a
+  locked one is neither saved over, deleted nor renamed.
 - **Paths that reach nothing** are answered as FileCore answers them, in
   HostFS's own numbers. A path through a missing directory or a file, a
   wildcard that matched nothing, or a leaf that crosses to `.` reads, deletes

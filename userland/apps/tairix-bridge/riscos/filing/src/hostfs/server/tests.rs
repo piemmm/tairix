@@ -5,6 +5,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use tairix_abi::time::Time64;
 use tairix_abi::Errno;
 use tairix_fscopy::fixture::{Handle, Tree};
 use tairix_fscopy::tree::Roots;
@@ -455,6 +456,38 @@ fn a_files_kept_type_stands_beside_or_instead_of_its_words() {
     let retyped = object(&mut server, b"Retyped");
     assert_eq!(filetype(&retyped), 0xFFF, "the type the desktop shows");
     assert_eq!(retyped.exec, typed.1, "the words' stamp kept");
+}
+
+/// An object with no RISC OS words is shown stamped as a RISC OS clock
+/// reading its modification time stamps it, and unset where the stamp holds
+/// no such time: listed and read either way, never refused.
+#[test]
+fn a_native_objects_time_is_shown_as_a_clock_reading_it_stamps_it() {
+    let modified = Time64::new(1_765_000_000, 123_456_789).expect("a time");
+    let ancient = Time64::from_secs(-3_000_000_000);
+    let tree = Tree::new()
+        .file("/Notes", b"n")
+        .stamped("/Notes", modified, modified)
+        .dir("/Folder")
+        .stamped("/Folder", modified, modified)
+        .file("/Ancient", b"a")
+        .stamped("/Ancient", ancient, ancient);
+    let mut server = server(&tree, true);
+    let floored = Time64::new(1_765_000_000, 120_000_000).expect("a time");
+    let centiseconds = acorn::time64_to_centiseconds(floored).expect("held exactly");
+    let shown = acorn::encode_typed(acorn::Filetype::DATA, centiseconds).expect("a stamp");
+    for path in [&b"Notes"[..], b"Folder"] {
+        let object = object(&mut server, path);
+        assert_eq!((object.load, object.exec), shown, "{path:?}");
+    }
+    let unset = acorn::encode_typed(acorn::Filetype::DATA, 0).expect("a stamp");
+    let old = object(&mut server, b"Ancient");
+    assert_eq!((old.load, old.exec), unset, "before 1900");
+    assert_eq!(
+        names(&mut server, b""),
+        [&b"Ancient"[..], b"Folder", b"Notes"],
+        "each listed"
+    );
 }
 
 /// A file's metadata written through HostFS is kept as every `acorn.*` key

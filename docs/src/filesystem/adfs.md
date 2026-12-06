@@ -86,7 +86,9 @@ untyped one keeps its addresses. The entry is an object's only metadata,
 so the stamp rides with the write's own entry update where the write needs
 one; an overwrite in place pays one directory write for it. A rename keeps
 the stamp. While the clock is unset, or for a time outside the 1900–2248
-the stamp holds, the stamp is zero, which reads back as no time.
+the stamp holds, the stamp is zero, which reads back as no time
+(`tairix_fsmeta`'s `acorn::stamp_centiseconds`, which HostFS shows a native
+time through too).
 `fs_set_times` sets a typed object's stamp as its modification time, to the
 centisecond, 1900 to 2248 but for the zero (`tairix_fsmeta`'s
 `acorn::STAMP_FIELD`); an access time is kept only as that stamp, and an

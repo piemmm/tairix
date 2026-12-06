@@ -355,6 +355,41 @@ fn a_task_sees_the_low_pages_its_profile_has() {
 }
 
 #[test]
+fn user_mode_writes_the_low_pages_only_as_a_26bit_task_sees_them() {
+    let mut memory = shared();
+    let old = memory.create_slot(Bits::Bit26).unwrap();
+    let new = memory.create_slot(Bits::Bit32).unwrap();
+    memory.switch_slot(old).unwrap();
+    memory
+        .bus()
+        .write(0x9B2, Width::Byte, 3, false)
+        .expect("zero page");
+    memory
+        .bus()
+        .write(0x4000, Width::Word, 0x1234, false)
+        .expect("ScratchSpace");
+    assert_eq!(
+        read(&mut memory, HIGH_ZERO_PAGE + 0x9B0, true),
+        Ok(3 << 16),
+        "into zero page's own frame"
+    );
+    assert_eq!(
+        memory
+            .bus()
+            .write(HIGH_ZERO_PAGE + 0x9B2, Width::Byte, 3, false),
+        Err(Abort::Permission),
+        "not through &FFFF0000"
+    );
+    memory.switch_slot(new).unwrap();
+    assert_eq!(read(&mut memory, 0x4000, false), Ok(0x1234));
+    assert_eq!(
+        memory.bus().write(0x4000, Width::Word, 0, false),
+        Err(Abort::Permission),
+        "a 32-bit task's User mode reads ScratchSpace"
+    );
+}
+
+#[test]
 fn the_compatibility_page_comes_and_goes_for_every_32bit_task_at_once() {
     let mut memory = shared();
     let old = memory.create_slot(Bits::Bit26).unwrap();

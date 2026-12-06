@@ -13,7 +13,9 @@
 //!   decoded type and stamp standing over the words as the desktop reads
 //!   them; else a `,xxx` suffix gives its type, and else the canonical
 //!   filetype of what its name says it holds, or Data; the stamp is its
-//!   modification time. A read of them the host refuses refuses the request
+//!   modification time as a RISC OS clock reading it stamps it, to the
+//!   centisecond, or unset beyond 1900 to 2248. A read of them the host
+//!   refuses refuses the request
 //!   rather than guess. Written where the volume keeps them, every key the
 //!   object carries so none contradicts another, else as the suffix and the
 //!   time; an untyped stamp nothing can keep is refused, never dropped, and
@@ -1074,12 +1076,15 @@ fn implied_type(name: &str) -> u16 {
     document_filetype(name, None).map_or(Filetype::DATA.get(), Filetype::get)
 }
 
-/// The load and execution addresses of type `filetype` stamped `modified`.
+/// The load and execution addresses of type `filetype` stamped as a RISC OS
+/// clock reading `modified` stamps it: what RISC OS is shown of a time it
+/// cannot hold to the nanosecond, never a refusal to show the object.
 fn typed_stamp(filetype: u16, modified: Time64) -> Result<(u32, u32), Refusal> {
-    let centiseconds =
-        acorn::time64_to_centiseconds(modified).map_err(|_| Refusal::Unrepresentable)?;
-    acorn::encode_typed(Filetype::from_low_bits(filetype), centiseconds)
-        .map_err(|_| Refusal::Unrepresentable)
+    acorn::encode_typed(
+        Filetype::from_low_bits(filetype),
+        acorn::stamp_centiseconds(modified),
+    )
+    .map_err(|_| Refusal::Unrepresentable)
 }
 
 /// The version of `stat`'s data its volume names, none where it names none.

@@ -47,6 +47,11 @@ space do — and
 FileSwitch's attribute byte is `acorn::fileswitch`, which TAIRiX Bridge's
 kernel and HostFS take their attribute bits from; `attr_from_fileswitch` and
 `attr_to_fileswitch` carry it to and from the registry's `acorn.attr` bits.
+A time to keep in a stamp converts exactly or not at all
+(`acorn::time64_to_centiseconds`); a time only shown as one — a native file's
+in HostFS, ADFS's clock reading — is `acorn::stamp_centiseconds`, the
+centisecond a RISC OS clock reading it records, or the zero stamp, read as no
+time, beyond 1900 to 2248.
 
 ## Amiga (AmigaDOS / FFS)
 

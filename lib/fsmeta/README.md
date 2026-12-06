@@ -29,8 +29,10 @@ another and no conversion logic is duplicated (`AGENTS.md` §2.2).
   (filetype, load/exec, 40-bit centisecond datestamp), Amiga (`hsparwed`
   protection, comment), Atari GEMDOS (attribute bits, FAT date/time), and
   classic Mac (`OSType` type/creator, Finder flags, resource-fork stream key).
-  Every `Time64` conversion is checked: an instant the foreign format cannot
-  represent fails closed with `TimestampOutOfRange`, never silently truncated.
+  Every `Time64` conversion to keep is checked: an instant the foreign format
+  cannot represent fails closed with `TimestampOutOfRange`, never silently
+  truncated. A RISC OS stamp only shown for a time is
+  `preset::acorn::stamp_centiseconds`, what a RISC OS clock reading it records.
   With the `tree` feature, `preset::acorn::host_name_in` finds a RISC OS leaf
   in a directory held through `lib/fscopy`'s tree seam as HostFS finds one —
   its own spelling, else the one entry listed as it, an exact one before any

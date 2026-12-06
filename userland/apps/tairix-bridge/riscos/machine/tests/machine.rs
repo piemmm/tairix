@@ -308,6 +308,26 @@ fn a_write_to_the_processor_vectors_stops_the_program_and_a_read_is_memory() {
     );
 }
 
+/// A 26-bit program's User mode writes zero page past the vectors, as
+/// RISC OS 3.1 let the programs written for it, in machine mode and out.
+#[test]
+fn a_26bit_program_s_user_mode_writes_zero_page_past_the_vectors() {
+    let code = [
+        0xE3A0_1003, // MOV R1, #3
+        0xE5C0_1000, // STRB R1, [R0]
+        0xE5D0_2000, // LDRB R2, [R0]
+        0xE58C_2000, // STR R2, [R12]
+        EXIT,
+    ];
+    for mut session in [archimedes(), shared()] {
+        assert_eq!(
+            run(&mut session, &code, &[0x9B2]),
+            Outcome::Ended(Ended::Exit { code: 0 })
+        );
+        assert_eq!(result(&mut session, 0), 3);
+    }
+}
+
 #[test]
 fn physically_mapped_ram_reads_the_screen_s_frames_and_stops_at_a_frame_nothing_holds() {
     let mut session = archimedes();
