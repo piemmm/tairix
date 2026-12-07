@@ -42,7 +42,7 @@ fn a_disc_with_no_boot_application_is_given_one_and_the_boot_variables() {
         (&b"Boot$Dir"[..], "HostFS::Home.$.!Boot"),
         (b"Boot$Path", "HostFS::Home.$.!Boot."),
         (b"Boot$OSVersion", "530"),
-        (b"Boot$State", "commands"),
+        (b"Boot$State", "desktop"),
         (b"Boot$Unique", "Local"),
         (b"Boot$ToBeLoaded", "Boot:Choices.Boot.PreDesk"),
         (b"Boot$ToBeTasks", "Boot:Choices.Boot.Tasks"),
@@ -156,6 +156,59 @@ fn each_failure_is_kept_and_the_boot_goes_on() {
     assert_eq!(failure.line, b"Obey -c Boot:Choices.Boot.PreDesk.A");
     assert_ne!(failure.number, 0);
     assert!(!failure.text.is_empty());
+}
+
+#[test]
+fn the_desktop_half_boots_each_resource_application_then_runs_each_task() {
+    let tree = booted_disc()
+        .file(
+            &format!("{PRE_DESK}/State,feb"),
+            b"Set Probe$State <Boot$State>\n",
+        )
+        .file(
+            "/home/!Boot/Resources/!Zed/!Boot,feb",
+            b"Set Probe$Booted <Probe$Booted>Z\n",
+        )
+        .file(
+            "/home/!Boot/Resources/!Alpha/!Boot,feb",
+            b"Set Probe$Booted <Probe$Booted>A\n",
+        )
+        .file(
+            "/home/!Boot/Resources/NotAnApp/!Boot,feb",
+            b"Set Probe$Booted <Probe$Booted>N\n",
+        )
+        .file("/home/!Boot/Resources/!File,fff", b"")
+        .file("/home/!Boot/Choices/Boot/Tasks/Clock,ffb", b"")
+        .dir("/home/!Boot/Choices/Boot/Tasks/!Edit");
+    let mut session = session_with(&tree, Some(HOME), &[]);
+    let mut os = session.kernel.os();
+    let report = boot::start(&mut os).expect("booted");
+    assert_eq!(
+        value(&mut os, b"Probe$State").as_deref(),
+        Some("commands"),
+        "PreDesk's half"
+    );
+    assert_eq!(value(&mut os, b"Boot$State").as_deref(), Some("desktop"));
+    assert_eq!(
+        value(&mut os, b"Probe$Booted").as_deref(),
+        Some("AZ"),
+        "applications alone booted, in their directory's order"
+    );
+    // No Window Manager is here, so each task's start fails, and is kept as
+    // it was.
+    let lines: Vec<String> = report
+        .failures
+        .iter()
+        .map(|failure| String::from_utf8_lossy(&failure.line).into_owned())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "Filer_Run Boot:Choices.Boot.Tasks.!Edit",
+            "Filer_Run Boot:Choices.Boot.Tasks.Clock",
+        ],
+        "each task in its directory's order"
+    );
 }
 
 #[test]

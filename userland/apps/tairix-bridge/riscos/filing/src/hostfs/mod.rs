@@ -201,6 +201,27 @@ pub fn home(os: &mut Os<'_>) -> Result<(Vec<u8>, bool), Fail> {
     }
 }
 
+/// The directory `canonical` names — a canonical name, `HostFS::<disc>.$`
+/// and the rest — shown to the user in the desktop's file manager: false
+/// where it is no name of HostFS's, or lies on a disc of the session's own,
+/// which the desktop does not hold.
+///
+/// # Errors
+///
+/// What the files side refused, the relay's own failure, or "Filing system
+/// not present" while HostFS is not active.
+pub(crate) fn reveal(os: &mut Os<'_>, canonical: &[u8]) -> Result<bool, Fail> {
+    let Some((named, rest)) = canonical.split_at_checked(NAME.len()) else {
+        return Ok(false);
+    };
+    match rest.strip_prefix(b":") {
+        Some(absolute) if named.eq_ignore_ascii_case(NAME.as_bytes()) => {
+            entries::reveal(os, absolute)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// HostFS's own message file in the world, while it is active.
 fn own(world: &mut World) -> Option<&mut Own> {
     world.extension::<State>().map(|state| &mut state.own)

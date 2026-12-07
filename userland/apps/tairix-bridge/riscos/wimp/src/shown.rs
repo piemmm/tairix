@@ -1,0 +1,340 @@
+//! The windows as the desktop shows them (`plans/RISCOS-EMULATOR.md` §9.3):
+//! what the session's worker reads of the Window Manager after each turn —
+//! the open windows, the frontmost first; the rows of their surfaces drawn
+//! on since it last asked; and those rows' pixels — and what the user asks
+//! of a window, put to its task. A window's title is read in its task's
+//! context, where its indirected text is, and kept for the desktop.
+
+use alloc::vec::Vec;
+
+use tairix_riscos_kernel::context::ContextId;
+use tairix_riscos_kernel::desktop::wimp::handle;
+use tairix_riscos_kernel::desktop::wimp::reason::{
+    CLOSE_WINDOW_REQUEST, OPEN_WINDOW_REQUEST, SCROLL_REQUEST,
+};
+use tairix_riscos_kernel::desktop::{
+    Asked, Caret, Furniture, NestedView, WimpDesktop, WindowView, NESTED_MOST, RING_MOST,
+    TASK_NAME_MOST, TITLE_MOST,
+};
+use tairix_riscos_kernel::os::{Fail, Os};
+
+use crate::icon::flag;
+use crate::message::{Message, To};
+use crate::window::flag as window_flag;
+
+/// The Window Manager's windows, registered while it is live.
+pub(crate) const DESKTOP: WimpDesktop = WimpDesktop {
+    generation,
+    windows,
+    damage,
+    line,
+    ask,
+    input: crate::input::input,
+    task_generation,
+    tasks,
+    quit,
+    command_window: crate::commandwindow::started,
+    command_title: crate::commandwindow::title,
+};
+
+fn task_generation(os: &mut Os<'_>) -> u64 {
+    crate::with_tasks(os, |tasks| tasks.generation).unwrap_or(0)
+}
+
+/// Each task's context and name, the name read from where the Task Manager
+/// gives it.
+fn tasks(os: &mut Os<'_>, each: &mut dyn FnMut(ContextId, &[u8])) -> Result<(), Fail> {
+    let tasks = crate::with_tasks(os, |tasks| {
+        let mut listed = Vec::new();
+        listed.try_reserve_exact(tasks.tasks().count()).ok()?;
+        listed.extend(tasks.tasks().map(|task| (task.context, task.name_at)));
+        Some(listed)
+    })?
+    .ok_or_else(|| os.no_memory())?;
+    for (context, name_at) in tasks {
+        let (name, _) = os.read_until(name_at, TASK_NAME_MOST, |b| b == 0)?;
+        each(context, &name);
+    }
+    Ok(())
+}
+
+fn quit(os: &mut Os<'_>, context: ContextId) -> bool {
+    crate::with_tasks(os, |tasks| {
+        tasks
+            .handle_of(context)
+            .is_some_and(|handle| tasks.quit_task(handle))
+    })
+    .unwrap_or(false)
+}
+
+fn generation(os: &mut Os<'_>) -> u64 {
+    crate::with(os, |wimp| wimp.windows.generation()).unwrap_or(0)
+}
+
+/// The windows nested in top-level window `top` as the desktop draws their
+/// furniture, each one's ring of rectangles in `rings`: none where `top` has
+/// none, or where there is no room to say.
+fn nested(
+    windows: &crate::window::Windows,
+    top: u32,
+    furniture: Furniture,
+    rings: &mut Vec<[i32; 4]>,
+) -> Vec<(u32, core::ops::Range<usize>)> {
+    let mut each = Vec::new();
+    if windows
+        .get(top)
+        .is_none_or(|window| window.children.is_empty())
+    {
+        return each;
+    }
+    let Some(tree) = crate::nest::tree(windows, top, furniture) else {
+        return each;
+    };
+    for shown in tree.iter().filter(|shown| shown.handle != top) {
+        if each.len() == NESTED_MOST || each.try_reserve(1).is_err() {
+            break;
+        }
+        let from = rings.len();
+        let ring = &shown.ring.rects()[..shown.ring.rects().len().min(RING_MOST)];
+        if rings.try_reserve(ring.len()).is_err() {
+            break;
+        }
+        rings.extend(ring.iter().map(|rect| rect.words().map(u32::cast_signed)));
+        each.push((shown.handle, from..rings.len()));
+    }
+    each
+}
+
+fn windows(os: &mut Os<'_>, each: &mut dyn FnMut(&WindowView<'_>)) {
+    let furniture = os.desktop_screen().furniture;
+    let _ = crate::with(os, |wimp| {
+        let caret = wimp.caret;
+        for &handle in wimp.windows.stack() {
+            let Some(window) = wimp.windows.get(handle) else {
+                continue;
+            };
+            let drawn = caret
+                .filter(|caret| wimp.windows.top_of(caret.window) == Some(handle))
+                .and_then(|caret| {
+                    let [x, y, height] = caret.drawn()?;
+                    let (dx, dy) = wimp.windows.get(caret.window)?.work_to_screen();
+                    let at = [x + dx, y + dy, height];
+                    let clip = crate::nest::clip_of(&wimp.windows, caret.window)?;
+                    let inside = clip.x0 <= at[0]
+                        && at[0] < clip.x1
+                        && clip.y0 <= at[1]
+                        && at[1] + at[2] <= clip.y1;
+                    let [_, red, green, blue] = caret.ink(&wimp.colours).to_le_bytes();
+                    let ink = u32::from_be_bytes([0, red, green, blue]);
+                    inside.then_some(Caret { at, ink })
+                });
+            let (Some(surface), Some(task)) = (window.surface, wimp.tasks.task(window.owner))
+            else {
+                continue;
+            };
+            let mut rings = Vec::new();
+            let children = nested(&wimp.windows, handle, furniture, &mut rings);
+            let mut views = Vec::new();
+            if views.try_reserve_exact(children.len()).is_err() {
+                continue;
+            }
+            views.extend(children.into_iter().filter_map(|(child, ring)| {
+                let nested = wimp.windows.get(child)?;
+                let siblings = nested
+                    .parent
+                    .and_then(|parent| wimp.windows.get(parent))
+                    .map_or(&[][..], |parent| parent.children.as_slice());
+                let in_front = siblings
+                    .iter()
+                    .position(|&sibling| sibling == child)
+                    .and_then(|at| at.checked_sub(1))
+                    .map_or(handle::NONE, |at| siblings[at]);
+                Some(NestedView {
+                    handle: child,
+                    in_front,
+                    outline: nested.outline(furniture).words().map(u32::cast_signed),
+                    visible: nested.visible.words().map(u32::cast_signed),
+                    scroll: [nested.scroll.0, nested.scroll.1],
+                    extent: nested.extent.words().map(u32::cast_signed),
+                    furniture: nested.furniture()
+                        | nested.flags
+                            & (window_flag::SCROLL_REPEAT | window_flag::SCROLL_DEBOUNCED),
+                    focused: wimp.caret.is_some_and(|caret| caret.window == child),
+                    title: &nested.title_text,
+                    ring: &rings[ring],
+                })
+            }));
+            each(&WindowView {
+                handle,
+                task: task.context,
+                visible: window.visible.words().map(u32::cast_signed),
+                scroll: [window.scroll.0, window.scroll.1],
+                extent: window.extent.words().map(u32::cast_signed),
+                furniture: window.furniture()
+                    | window.flags
+                        & (window_flag::PANE
+                            | window_flag::SCROLL_REPEAT
+                            | window_flag::SCROLL_DEBOUNCED),
+                bordered: window.bordered(),
+                title: &window.title_text,
+                pixels: [surface.width, surface.height],
+                caret: drawn,
+                answered: window.answered,
+                nested: &views,
+            });
+        }
+    });
+}
+
+/// The rows of each top-level window's surface drawn on; a nested window's
+/// reach the desktop copied into its top-level window's.
+fn damage(os: &mut Os<'_>, each: &mut dyn FnMut(u32, u32, u32)) {
+    let _ = crate::with(os, |wimp| {
+        for window in wimp.windows.all_mut() {
+            if window.parent.is_some() {
+                window.damaged.fill(false);
+                continue;
+            }
+            let mut from = 0;
+            while let Some(first) = window.damaged.next_one(from) {
+                let end = window
+                    .damaged
+                    .next_zero(first)
+                    .unwrap_or(window.damaged.len());
+                each(window.handle, crate::len32(first), crate::len32(end - 1));
+                from = end;
+            }
+            window.damaged.fill(false);
+        }
+    });
+}
+
+fn line(os: &mut Os<'_>, handle: u32, row: u32, out: &mut Vec<u32>) -> Result<(), Fail> {
+    out.clear();
+    let surface = crate::window::with_window(os, handle, |window| window.surface)?;
+    let Some(surface) = surface.filter(|surface| row < surface.height) else {
+        return Ok(());
+    };
+    let width = surface.width as usize;
+    out.try_reserve_exact(width).map_err(|_| os.no_memory())?;
+    out.resize(width, 0);
+    os.read_words(surface.pixels() + row * surface.stride(), out)?;
+    for pixel in out.iter_mut() {
+        let [red, green, blue, _] = pixel.to_le_bytes();
+        *pixel = u32::from_be_bytes([0, red, green, blue]);
+    }
+    Ok(())
+}
+
+/// What the user asks of a window put to its task, behind what was sent
+/// before; nothing for a window gone since, or a queue with no room.
+fn ask(os: &mut Os<'_>, asked: Asked) -> Result<(), Fail> {
+    let (window, reason, words, asks) = match asked {
+        Asked::Open {
+            window,
+            visible,
+            scroll,
+            behind,
+            serial,
+        } => {
+            let [x0, y0, x1, y1] = visible.map(i32::cast_unsigned);
+            let [sx, sy] = scroll.map(i32::cast_unsigned);
+            (
+                window,
+                OPEN_WINDOW_REQUEST,
+                [window, x0, y0, x1, y1, sx, sy, behind, 0, 0],
+                Some((window, serial)),
+            )
+        }
+        Asked::Close { window } => (
+            window,
+            CLOSE_WINDOW_REQUEST,
+            [window, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            None,
+        ),
+        // The window as it stands, behind itself to stay where it is, as RISC
+        // OS 5.30 tells it.
+        Asked::Scroll { window, x, y } => {
+            let Ok((visible, (sx, sy))) =
+                crate::window::with_window(os, window, |open| (open.visible, open.scroll))
+            else {
+                return Ok(());
+            };
+            let [x0, y0, x1, y1] =
+                [visible.x0, visible.y0, visible.x1, visible.y1].map(i32::cast_unsigned);
+            let [sx, sy, x, y] = [sx, sy, x, y].map(i32::cast_unsigned);
+            (
+                window,
+                SCROLL_REQUEST,
+                [window, x0, y0, x1, y1, sx, sy, window, x, y],
+                None,
+            )
+        }
+    };
+    let Some(owner) = crate::with(os, |wimp| {
+        wimp.windows.get(window).map(|window| window.owner)
+    })?
+    else {
+        return Ok(());
+    };
+    let length = match reason {
+        OPEN_WINDOW_REQUEST => 8,
+        SCROLL_REQUEST => words.len(),
+        _ => 1,
+    };
+    let mut message = Message::of_words(reason, &words[..length]).ok_or_else(|| os.no_memory())?;
+    message.asks = asks;
+    crate::with_tasks(os, |tasks| tasks.post(message, To::Task(owner)))?;
+    crate::poll::reschedule(os);
+    Ok(())
+}
+
+/// The text a title of `flags` and `data` shows, read where its task's
+/// memory is: none for a title that is not text.
+pub(crate) fn title_text(os: &mut Os<'_>, flags: u32, data: [u32; 3]) -> Result<Vec<u8>, Fail> {
+    if flags & flag::TEXT == 0 {
+        return Ok(Vec::new());
+    }
+    if flags & flag::INDIRECTED != 0 {
+        let [buffer, _, size] = data;
+        let most = (size as usize).min(TITLE_MOST);
+        return Ok(os.read_until(buffer, most, |b| b < b' ')?.0);
+    }
+    let bytes: [u8; 12] = core::array::from_fn(|n| data[n / 4].to_le_bytes()[n % 4]);
+    let end = bytes.iter().position(|&b| b < b' ').unwrap_or(bytes.len());
+    tairix_util::fallible::copied(&bytes[..end]).ok_or_else(|| os.no_memory())
+}
+
+/// The titles of task `owner`'s windows read again where its memory is, the
+/// desktop told of any that changed: after each of its polls, so an
+/// indirected title's change shows.
+pub(crate) fn refresh_titles(os: &mut Os<'_>, owner: u32) -> Result<(), Fail> {
+    let mut handles = Vec::new();
+    if !crate::with(os, |wimp| wimp.windows.owned_by(owner, &mut handles))? {
+        return Err(os.no_memory());
+    }
+    for handle in handles {
+        let title = crate::with(os, |wimp| {
+            wimp.windows
+                .get(handle)
+                .map(|window| (window.title_flags, window.title))
+        })?;
+        let Some((flags, data)) = title else {
+            continue;
+        };
+        let read = title_text(os, flags, data)?;
+        crate::with(os, |wimp| {
+            let changed = wimp.windows.get_mut(handle).is_some_and(|window| {
+                let changed = window.title_text != read;
+                if changed {
+                    window.title_text = read;
+                }
+                changed
+            });
+            if changed {
+                wimp.windows.changed();
+            }
+        })?;
+    }
+    Ok(())
+}

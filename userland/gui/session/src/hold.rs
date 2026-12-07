@@ -94,6 +94,7 @@ pub const fn reaches_held_window(event: &WindowEvent) -> bool {
         | WindowEvent::PointerMotion { .. }
         | WindowEvent::Key { .. }
         | WindowEvent::Scrolled { .. }
+        | WindowEvent::ScrollRequested { .. }
         | WindowEvent::Pinch { .. } => false,
         _ => true,
     }

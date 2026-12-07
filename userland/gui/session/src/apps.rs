@@ -162,6 +162,8 @@ struct BundleFacts {
     /// Whether one user may run only one instance of this bundle, which is
     /// what a relaunch of an already-running bundle asks the desktop.
     one_instance: bool,
+    /// Whether it hosts a foreign desktop, and so may open attached windows.
+    hosts_desktop: bool,
 }
 
 impl BundleFacts {
@@ -176,11 +178,13 @@ impl BundleFacts {
             },
             icon_bar: header.presents_icon_bar_slot(),
             one_instance: header.runs_one_instance(),
+            hosts_desktop: header.hosts_foreign_desktop(),
         }
     }
 
     /// What a bundle the index holds no manifest for is taken to attest: its
-    /// leaf name, a slot, and one instance — never a version it did not read.
+    /// leaf name, a slot, and one instance — never a version it did not read,
+    /// nor a desktop it did not read it hosts.
     fn unread(bundle: &str) -> Self {
         Self {
             identity: AppIdentity {
@@ -189,6 +193,7 @@ impl BundleFacts {
             },
             icon_bar: true,
             one_instance: true,
+            hosts_desktop: false,
         }
     }
 }
@@ -332,6 +337,16 @@ impl BundleIndex {
     /// What the bundle at `path` attests, when the walk decoded its manifest.
     fn facts_of(&self, path: &str) -> Option<&BundleFacts> {
         self.facts.get(path)
+    }
+
+    /// Whether the one installed bundle the attested identity `app` names
+    /// declares, in its signed manifest, that it hosts a foreign desktop.
+    /// `false` for an identity the walk has not attributed to a bundle.
+    #[must_use]
+    pub fn hosts_foreign_desktop(&self, app: &AttestedApp) -> bool {
+        self.path_of(app)
+            .and_then(|path| self.facts_of(path))
+            .is_some_and(|facts| facts.hosts_desktop)
     }
 
     /// Whether the walk found a bundle at the directory `path` whose manifest

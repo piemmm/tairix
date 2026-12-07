@@ -154,3 +154,33 @@ fn a_master_nothing_refers_to_is_reclaimed_with_its_last_size() {
     );
     assert!(matches!(handles.get(2), Some(Slot::Master(m)) if m.identifier == b"Corpus.Medium"));
 }
+
+#[test]
+fn a_desktop_face_retired_is_kept_for_its_handles_and_found_by_no_new_search() {
+    let mut handles = Handles::new();
+    let old = handles
+        .find(master("Desktop.Medium", Some("latin1")), size(192))
+        .expect("found");
+    let other = handles
+        .find(master("Homerton.Medium", Some("latin1")), size(192))
+        .expect("found");
+    handles.retire_desktop();
+    assert!(handles.held(u32::from(old)).is_some(), "held still");
+    assert_eq!(
+        handles.master_of(b"Desktop.Medium", Some(b"latin1")),
+        None,
+        "a desktop face of another family is to be found afresh"
+    );
+    assert!(handles
+        .master_of(b"Homerton.Medium", Some(b"latin1"))
+        .is_some());
+    let new = handles
+        .find(master("Desktop.Medium", Some("latin1")), size(192))
+        .expect("found");
+    assert_ne!(new, old);
+    assert_eq!(
+        handles.find(master("Homerton.Medium", Some("latin1")), size(192)),
+        Ok(other),
+        "other families keep theirs"
+    );
+}

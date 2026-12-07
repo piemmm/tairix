@@ -1558,9 +1558,9 @@ as its colour. See [theming](./theming.md) for the four roles.
   before the root-viewport scrollbar hit map, so a press on the frame is never
   reported to the app as `Activated` and an app look-alike inside the client
   can never impersonate a real frame control (`plans/GUI-CONTROLS-DESIGN.md`
-  §1, §11.17–§11.18). A wheel over a window with a root viewport moves its
-  bars `WHEEL_STEP` logical pixels a detent, carrying what is short of a whole
-  pixel into the next turn; one over the client area of a window that
+  §1, §11.17–§11.18). A wheel over a window with scroll bars asks its owner
+  to scroll `WHEEL_STEP` logical pixels a detent, carrying what is short of a
+  whole pixel into the next turn; one over the client area of a window that
   scrolls its own content is forwarded to it unconverted, in scroll units, as
   `AppScroll` with the client-local place and the modifiers held, and one
   over a window's frame reaches no application. A vertical-only turn made
@@ -1746,6 +1746,111 @@ held to it when it returns.
 Leaving fullscreen goes to the state asked for, and the pre-maximize
 geometry survives the round trip: a window that maximized, went
 fullscreen, and came back maximized still restores to where it began.
+
+## Moving a top-level window
+
+An application never learns where its windows are.
+`WindowRequest::MoveWindow { window_id, dx, dy }` moves one of its own
+top-level windows a distance in physical pixels, kept on the work area
+(`clamped_origin`). A transient — popup, tool window or dialog — moves with
+its parent and is refused `NotSupported`; a window the user is carrying, or
+while the seat is held, `SeatBusy`; a maximized or fullscreen one `Busy`.
+Nothing answers where it went, so a move kept short by the work area, even one
+aimed far off it, tells nothing of the window's place.
+
+Every move the user or the window manager makes is told the window's owner as
+`WindowEvent::Moved { window_id, dx, dy }`. The session keeps where each
+top-level window's client area stood when its owner last moved it or was told
+of a move, and compares it before each delivery of owed events
+(`SessionWindows::owe_moves`), so a drag, a window kept on a work area that
+shrank, a refit and a restoration all reach the owner the same way, and its
+own move never does. A layer surface is placed by depth, so neither its
+moves nor its place among its owner's windows are told. The hold-back adds a
+window's moves into the one it holds wherever that stands, and never sheds
+it. A refused move names its distance (`PostedRequest::Move(dx, dy)`), so an
+owner keeping its own record of where a window stands can take the distance
+back.
+
+## Restacking among one's own windows
+
+`WindowRequest::RestackWindow { window_id, anchor, place }` puts one of the
+caller's top-level windows directly behind or in front of another of its own
+(`StackPlace::Behind`, `StackPlace::InFront`, the latter over the anchor's
+transients too). Bringing a window over another application's is the
+desktop's decision, never the application's: a restack that would lift it
+over a visible window of any other owner, or one the session draws, is
+refused `PermissionDenied` and logged (`RESTACK_REFUSED`, event 20049), so
+an application may lower a window under another's but never raise one over
+it. A transient stands with its parent and is refused `NotSupported`, an
+anchor the caller does not own `NotFound`, and a restack while the seat is
+held, a drag is carried or either window is held `SeatBusy`. The compositor
+answers what a restack would cross (`Compositor::lifted_over`) before it is
+made (`Compositor::stack_against`).
+
+Where each of an owner's top-level windows stands among its own is told it as
+`WindowEvent::Restacked { window_id, depth, moved }`: how many of its own
+top-level windows stand in front of it, and whether it was itself put
+somewhere — by the user, the window manager or its owner — rather than its
+other windows moving around it. Every change is told, its owner's own
+restacks too, so the latest report of each window is where it stands, and
+another application's windows are never counted. The compositor's stack
+generation moves on whenever a window joins or leaves the stack or its order
+changes, and each family carries the generation it was last put somewhere at,
+so the session walks the stack only when it changed
+(`SessionWindows::owe_restacks`) and tells which windows moved. The hold-back
+keeps one report per window, the newest depth, still saying it moved if any
+report did, and never sheds it.
+
+## What a window's frame offers
+
+`WindowRequest::SetFurniture { window_id, furniture }` says what of its
+frame a top-level window's application supports (`WindowFurniture`), all of
+it until it says otherwise. A command it does not support — Close or
+Minimize — is disabled in its slot (`WindowFurnitureState::closes`,
+`minimizes`), so the band's layout never shifts and a press on it asks
+nothing; put-to-back and the size toggle stay the window manager's to
+derive. A window declared without a title band has a frame of its rim and
+inset alone on every side (`WindowFrame::set_titled`): nothing to drag it by
+and no commands to press. A restored window's client keeps its size as its
+frame changes around it, and a maximized one keeps the place it fills, its
+client resized and told with `Resized`; the declaration is held through
+fullscreen and applies again on its return.
+
+## Root-viewport scroll bars
+
+A decorated top-level window may declare scroll bars over its client area:
+`WindowRequest::SetScrollBars { window_id, bars }`, each axis's content
+extent, offset and line step in physical pixels, where they stand
+(`ScrollBarPlace::Beside` or `Over`), and whether a held step repeats. The
+window manager draws and works them with the shared `ScrollBar` control
+(`RootViewport`); nothing scrolls by itself. Each scroll the user asks for —
+a line or a page from an end control or the track, an offset from a drag or
+the wheel — is told the owner as `WindowEvent::ScrollRequested`, and the
+bars follow only when the owner restates them. Declaring neither axis takes
+them away; a framed attached window declares them as a top-level window does,
+and an undecorated window is refused `NotSupported`, as are every other
+transient and a layer surface.
+
+- **Beside** the client the frame grows by the bars' breadth on the barred
+  edges, so a restored window's client keeps its size and covers nothing;
+  a maximized window keeps the place it fills instead, its client narrowed
+  and told with `Resized`. **Over** the client the bars cover its trailing
+  and bottom edges and the frame is unchanged. The place never changes under
+  a press; a restatement waits for its end.
+- **Drawn** once into a surface per bar and the junction, again only when a
+  bar's look or the window's size changes, and laid over the window's row as
+  its top layer (`WindowRow`'s bars), so an opaque run of the client stops
+  where a bar begins. The junction of two bars is a `ResizeGrabber` that
+  resizes a resizable window from its corner, and an inert `ScrollCorner` on
+  any other. The frame's invisible resize zone takes a bar's outermost
+  pixels, as it takes the client's.
+- **Held** end controls and wells step again on the control's own cadence:
+  `Compositor::scroll_bar_deadline` is the one deadline the session folds
+  into its wait, and `scroll_bar_repeat` steps it. A window that declares
+  `repeats: false` steps once a press.
+- **Owed** like any input: a window an alert or an owner-modal dialog holds
+  is told no scroll, and the hold-back keeps the newest scroll to an offset
+  of a run on an axis and sheds steps first on overflow.
 
 ## Releasable window content
 
@@ -2091,6 +2196,56 @@ window**: the decorated sibling of a popup (`plans/APPWIN.md` AW7).
   newest and sheds them as input; a move's end withdraws the window's earlier
   move reports and is never shed.
 
+## Attached windows
+
+A window kept at an offset from another — a pane of a hosted desktop, such as
+a RISC OS window's toolbar — is an **attached window**.
+
+- **Its own request, and only for a hosted desktop.**
+  `WindowRequest::CreateAttached { parent_window_id, shm_handle,
+  event_endpoint, frame_count, width_px, height_px, stride_bytes, format,
+  offset_x, offset_y, framed }`, reached from `WindowClient::create_attached`
+  with a `tairix_window::AttachedSpec`. Before anything is recorded the engine
+  asks `WindowHost::foreign_desktop_admitted` with the application the kernel
+  attests for the call; the session admits only one whose installed, signed
+  manifest declares it hosts a foreign desktop (`APPINFO_FLAG_HOSTS_DESKTOP`,
+  `hosts = "foreign-desktop"` in `AppInfo.toml`, which only an `application`
+  may declare, read through `BundleIndex::hosts_foreign_desktop`). Any other, one whose manifest is not
+  known, one with no attested application and one whose attestation fails
+  are refused `PermissionDenied` and logged (`ATTACHED_REFUSED`, event
+  20050), naming the caller's process and attested bundle.
+- **Hung from a window or another attached window.** Its parent is one of
+  the caller's own top-level or attached windows — never a popup, a tool
+  window, a dialog or a layer surface (`NotSupported`), and never another
+  application's (`NotFound`). Closing a window closes every window attached
+  to it, theirs with them; the client forgets the whole chain at once.
+- **Kept at its offset.** Its *client* stands `offset_x` across and
+  `offset_y` down from the parent's client origin, exactly, whatever the
+  parent does: a move, a resize from any edge, a maximize and its restore, a
+  frame gaining or losing its band, a new scale or theme. Every change the
+  compositor makes to a window's place goes through `mutate_as`,
+  `mutate_frame`, `reframe` or the band refresh a scale or theme change runs,
+  and each puts every attached window back where its attachment says
+  (`Compositor::follow_attachments`). No clamp holds
+  it on screen: it goes wherever its parent goes. The owner re-places it with
+  `WindowRequest::PlaceAttached { window_id, offset_x, offset_y }`
+  (`WindowClient::place_attached`); neither the user nor the window manager
+  moves or resizes it, and it is told no `Moved`, `Restacked` or `Resized`.
+- **In its family.** It stands directly in front of its parent and whatever
+  was attached to that before it, below what the family opens later; it
+  opens where its family stands rather than raising it, and a press on it
+  raises its family with it keeping its place. It is hidden, shown and closed
+  with its family, off the taskbar and the window picker.
+- **The keyboard only when pressed**, as a tool window. While it holds the
+  keyboard its family's own window shows as the one in use
+  (`Compositor::follow_focus`), as a hosted desktop shows a pane's parent.
+  Whatever holds its parent — an alert, an owner-modal dialog — holds it.
+- **Borderless or framed.** `framed` gives it `WindowFrame::attached`: the
+  rim and plate alone, no title band and nothing to press, around which it may
+  declare scroll bars. It casts no shadow either way: it is part of its
+  parent's picture. `SetTitle` and `SetFurniture` are refused
+  (`NotSupported`).
+
 ## Dialog windows
 
 A form, a question, or the progress of an operation is a **dialog window**: a
@@ -2431,7 +2586,11 @@ forwards to `Compositor::set_backdrop_blur` for that window and no other
   each present hands the session's compositor bridge (`FrameHost`) a
   bounds-checked frame — a `SharedFrame`, whose holders keep the region mapped —
   and a damage list, every rectangle validated
-  inside the window's surface and none overlapping another. A per-client window cap bounds pinned memory, a dead
+  inside the window's surface and none overlapping another. A per-client byte
+budget bounds the frame each client pins (`client_frame_budget_bytes`), and a
+per-client count bounds the windows of every kind it holds
+(`CLIENT_WINDOWS_MAX`, `LimitExceeded`), since every window is a record here,
+in the compositor and in the session however small its frame; a dead
   client's windows are torn down via `client_exited`, and app-ward events
   are validated against the live window before delivery. A request naming
   an event mailbox (a create, a popup, a tool window, a layer, an alert)

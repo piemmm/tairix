@@ -47,8 +47,12 @@ pub mod sprite_op {
     pub const BY_NAME: u32 = 0x100;
     /// A sprite by its address in R2.
     pub const BY_POINTER: u32 = 0x200;
+    /// The address of the sprite R2 names.
+    pub const SELECT: u32 = 24;
     /// A sprite's size, mask and mode.
     pub const READ_INFO: u32 = 40;
+    /// A sprite plotted scaled, its colours through a translation table.
+    pub const PUT_SCALED: u32 = 52;
     /// A sprite plotted through a matrix or onto a parallelogram.
     pub const PUT_TRANSFORMED: u32 = 56;
     /// [`PUT_TRANSFORMED`]'s R3 bit making R6 a destination parallelogram
@@ -56,10 +60,15 @@ pub mod sprite_op {
     pub const PARALLELOGRAM: u32 = 1;
     /// R1 naming no area, for a sprite R2 points at.
     pub const NO_AREA: u32 = 0x100;
+    /// Output switched to a sprite.
+    pub const SWITCH_TO_SPRITE: u32 = 60;
     /// Output switched to a sprite's mask.
     pub const SWITCH_TO_MASK: u32 = 61;
     /// R5's bit plotting a scaled or transformed sprite through its mask.
     pub const THROUGH_MASK: u32 = 8;
+    /// R5's bit making R7 a colour mapping descriptor for a deep sprite: its
+    /// transfer function's R12, then its address.
+    pub const COLOUR_MAPPING: u32 = 1 << 7;
 }
 
 /// Draw's SWIs other modules call.
@@ -150,6 +159,12 @@ pub mod chunk {
     pub const HOURGLASS: u32 = 0x4_06C0;
     /// The Window Manager.
     pub const WIMP: u32 = 0x4_00C0;
+    /// The Task Manager.
+    pub const TASK_MANAGER: u32 = 0x4_2680;
+    /// The Filter Manager.
+    pub const FILTER_MANAGER: u32 = 0x4_2640;
+    /// `FilerSWIs`, whose SWIs hand `Filer_Action` its work.
+    pub const FILER_ACTION: u32 = 0x4_0F80;
     /// `BlendTable`.
     pub const BLEND_TABLE: u32 = 0x5_6280;
     /// `ScreenModes`.
@@ -202,12 +217,116 @@ pub mod buffer {
 pub mod wimp {
     use super::chunk::WIMP;
 
+    /// `Wimp_Initialise`.
+    pub const INITIALISE: u32 = WIMP;
+    /// `Wimp_CreateWindow`.
+    pub const CREATE_WINDOW: u32 = WIMP + 0x01;
+    /// `Wimp_CreateIcon`.
+    pub const CREATE_ICON: u32 = WIMP + 0x02;
+    /// `Wimp_DeleteWindow`.
+    pub const DELETE_WINDOW: u32 = WIMP + 0x03;
+    /// `Wimp_DeleteIcon`.
+    pub const DELETE_ICON: u32 = WIMP + 0x04;
+    /// `Wimp_OpenWindow`.
+    pub const OPEN_WINDOW: u32 = WIMP + 0x05;
+    /// `Wimp_CloseWindow`.
+    pub const CLOSE_WINDOW: u32 = WIMP + 0x06;
+    /// `Wimp_Poll`.
+    pub const POLL: u32 = WIMP + 0x07;
+    /// `Wimp_RedrawWindow`.
+    pub const REDRAW_WINDOW: u32 = WIMP + 0x08;
+    /// `Wimp_UpdateWindow`.
+    pub const UPDATE_WINDOW: u32 = WIMP + 0x09;
+    /// `Wimp_GetRectangle`.
+    pub const GET_RECTANGLE: u32 = WIMP + 0x0A;
+    /// `Wimp_GetWindowState`.
+    pub const GET_WINDOW_STATE: u32 = WIMP + 0x0B;
+    /// `Wimp_GetWindowInfo`.
+    pub const GET_WINDOW_INFO: u32 = WIMP + 0x0C;
+    /// `Wimp_SetIconState`.
+    pub const SET_ICON_STATE: u32 = WIMP + 0x0D;
+    /// `Wimp_GetIconState`.
+    pub const GET_ICON_STATE: u32 = WIMP + 0x0E;
+    /// `Wimp_ForceRedraw`.
+    pub const FORCE_REDRAW: u32 = WIMP + 0x11;
+    /// `Wimp_GetPointerInfo`.
+    pub const GET_POINTER_INFO: u32 = WIMP + 0x0F;
+    /// `Wimp_DragBox`.
+    pub const DRAG_BOX: u32 = WIMP + 0x10;
+    /// `Wimp_SetCaretPosition`.
+    pub const SET_CARET_POSITION: u32 = WIMP + 0x12;
+    /// `Wimp_GetCaretPosition`.
+    pub const GET_CARET_POSITION: u32 = WIMP + 0x13;
+    /// `Wimp_ProcessKey`.
+    pub const PROCESS_KEY: u32 = WIMP + 0x1C;
+    /// `Wimp_WhichIcon`.
+    pub const WHICH_ICON: u32 = WIMP + 0x16;
+    /// `Wimp_SetExtent`.
+    pub const SET_EXTENT: u32 = WIMP + 0x17;
+    /// `Wimp_OpenTemplate`.
+    pub const OPEN_TEMPLATE: u32 = WIMP + 0x19;
+    /// `Wimp_CloseTemplate`.
+    pub const CLOSE_TEMPLATE: u32 = WIMP + 0x1A;
+    /// `Wimp_LoadTemplate`.
+    pub const LOAD_TEMPLATE: u32 = WIMP + 0x1B;
+    /// `Wimp_GetWindowOutline`.
+    pub const GET_WINDOW_OUTLINE: u32 = WIMP + 0x20;
+    /// `Wimp_PlotIcon`.
+    pub const PLOT_ICON: u32 = WIMP + 0x22;
+    /// `Wimp_SetPalette`.
+    pub const SET_PALETTE: u32 = WIMP + 0x24;
+    /// `Wimp_ReadPalette`.
+    pub const READ_PALETTE: u32 = WIMP + 0x25;
+    /// `Wimp_SetColour`.
+    pub const SET_COLOUR: u32 = WIMP + 0x26;
+    /// `Wimp_BlockCopy`.
+    pub const BLOCK_COPY: u32 = WIMP + 0x2B;
+    /// `Wimp_ReadPixTrans`.
+    pub const READ_PIX_TRANS: u32 = WIMP + 0x2D;
+    /// `Wimp_SetMode`.
+    pub const SET_MODE: u32 = WIMP + 0x23;
+    /// `Wimp_SetFontColours`.
+    pub const SET_FONT_COLOURS: u32 = WIMP + 0x33;
+    /// `Wimp_SetColourMapping`.
+    pub const SET_COLOUR_MAPPING: u32 = WIMP + 0x38;
+    /// `Wimp_TextOp`.
+    pub const TEXT_OP: u32 = WIMP + 0x39;
+    /// `Wimp_ResizeIcon`.
+    pub const RESIZE_ICON: u32 = WIMP + 0x3C;
+    /// `Wimp_CloseDown`.
+    pub const CLOSE_DOWN: u32 = WIMP + 0x1D;
+    /// `Wimp_StartTask`.
+    pub const START_TASK: u32 = WIMP + 0x1E;
+    /// `Wimp_ReportError`.
+    pub const REPORT_ERROR: u32 = WIMP + 0x1F;
+    /// `Wimp_PollIdle`.
+    pub const POLL_IDLE: u32 = WIMP + 0x21;
+    /// `Wimp_SendMessage`.
+    pub const SEND_MESSAGE: u32 = WIMP + 0x27;
+    /// `Wimp_TextColour`.
+    pub const TEXT_COLOUR: u32 = WIMP + 0x30;
+    /// `Wimp_ReadSysInfo`.
+    pub const READ_SYS_INFO: u32 = WIMP + 0x32;
     /// `Wimp_SpriteOp`.
     pub const SPRITE_OP: u32 = WIMP + 0x29;
     /// `Wimp_BaseOfSprites`.
     pub const BASE_OF_SPRITES: u32 = WIMP + 0x2A;
     /// `Wimp_SlotSize`.
     pub const SLOT_SIZE: u32 = WIMP + 0x2C;
+    /// `Wimp_ClaimFreeMemory`.
+    pub const CLAIM_FREE_MEMORY: u32 = WIMP + 0x2E;
+    /// `Wimp_CommandWindow`.
+    pub const COMMAND_WINDOW: u32 = WIMP + 0x2F;
+    /// `Wimp_SetWatchdogState`.
+    pub const SET_WATCHDOG_STATE: u32 = WIMP + 0x3A;
+    /// `Wimp_Extend`.
+    pub const EXTEND: u32 = WIMP + 0x3B;
+    /// `Wimp_RegisterFilter`.
+    pub const REGISTER_FILTER: u32 = WIMP + 0x35;
+    /// `Wimp_AddMessages`.
+    pub const ADD_MESSAGES: u32 = WIMP + 0x36;
+    /// `Wimp_RemoveMessages`.
+    pub const REMOVE_MESSAGES: u32 = WIMP + 0x37;
 }
 
 /// DeviceFS's SWIs.
@@ -302,6 +421,54 @@ pub mod fp_emulator {
     pub const SAVE_CONTEXT: u32 = FP_EMULATOR + 0x09;
 }
 
+/// The Filter Manager's SWIs.
+pub mod filter {
+    use super::chunk::FILTER_MANAGER;
+
+    /// `Filter_RegisterPreFilter`.
+    pub const REGISTER_PRE_FILTER: u32 = FILTER_MANAGER;
+    /// `Filter_RegisterPostFilter`.
+    pub const REGISTER_POST_FILTER: u32 = FILTER_MANAGER + 1;
+    /// `Filter_DeRegisterPreFilter`.
+    pub const DEREGISTER_PRE_FILTER: u32 = FILTER_MANAGER + 2;
+    /// `Filter_DeRegisterPostFilter`.
+    pub const DEREGISTER_POST_FILTER: u32 = FILTER_MANAGER + 3;
+    /// `Filter_RegisterRectFilter`.
+    pub const REGISTER_RECT_FILTER: u32 = FILTER_MANAGER + 4;
+    /// `Filter_RegisterCopyFilter`.
+    pub const REGISTER_COPY_FILTER: u32 = FILTER_MANAGER + 6;
+    /// `Filter_RegisterPostRectFilter`.
+    pub const REGISTER_POST_RECT_FILTER: u32 = FILTER_MANAGER + 8;
+    /// `Filter_RegisterPostIconFilter`.
+    pub const REGISTER_POST_ICON_FILTER: u32 = FILTER_MANAGER + 10;
+}
+
+/// The Task Manager's SWIs.
+pub mod task_manager {
+    use super::chunk::TASK_MANAGER;
+
+    /// `TaskManager_TaskNameFromHandle`.
+    pub const TASK_NAME_FROM_HANDLE: u32 = TASK_MANAGER;
+    /// `TaskManager_EnumerateTasks`.
+    pub const ENUMERATE_TASKS: u32 = TASK_MANAGER + 1;
+    /// `TaskManager_Shutdown`.
+    pub const SHUTDOWN: u32 = TASK_MANAGER + 2;
+    /// `TaskManager_StartTask`.
+    pub const START_TASK: u32 = TASK_MANAGER + 3;
+}
+
+/// `FilerSWIs`' SWIs.
+pub mod filer_action {
+    use super::chunk::FILER_ACTION;
+
+    /// `FilerAction_SendSelectedDirectory`.
+    pub const SEND_SELECTED_DIRECTORY: u32 = FILER_ACTION;
+    /// `FilerAction_SendSelectedFile`.
+    pub const SEND_SELECTED_FILE: u32 = FILER_ACTION + 1;
+    /// `FilerAction_SendStartOperation`.
+    pub const SEND_START_OPERATION: u32 = FILER_ACTION + 2;
+}
+
 /// The Font Manager's SWIs other modules call, the flags and control codes
 /// of the strings they paint and measure, and how far its colours reach.
 pub mod font {
@@ -313,8 +480,14 @@ pub mod font {
     pub const FIND_FONT: u32 = FONT + 0x01;
     /// `Font_LoseFont`.
     pub const LOSE_FONT: u32 = FONT + 0x02;
+    /// `Font_ReadInfo`.
+    pub const READ_INFO: u32 = FONT + 0x04;
     /// `Font_Paint`.
     pub const PAINT: u32 = FONT + 0x06;
+    /// `Font_SetFont`.
+    pub const SET_FONT: u32 = FONT + 0x0A;
+    /// `Font_CurrentFont`.
+    pub const CURRENT_FONT: u32 = FONT + 0x0B;
 
     /// `Font_SetFontColours`.
     pub const SET_FONT_COLOURS: u32 = FONT + 0x12;
@@ -470,6 +643,9 @@ pub mod colour_trans {
     pub const SET_OPP_TEXT_COLOUR: u32 = COLOUR_TRANS + 0x22;
     /// `ColourTrans_GenerateTable`.
     pub const GENERATE_TABLE: u32 = COLOUR_TRANS + 0x23;
+    /// `GenerateTable`'s R5 bit passing each source colour through the
+    /// transfer function R7 gives, R6 its R12.
+    pub const TRANSFER_FUNCTION: u32 = 1 << 2;
     /// R3's bit asking for the background colour.
     pub const BACKGROUND: u32 = 1 << 7;
     /// `ColourTrans_SetGCOL`'s R3 bit asking for an ECF where one comes
@@ -685,6 +861,8 @@ pub mod os {
     pub const CLAIM_SCREEN_MEMORY: u32 = 0x41;
     /// `OS_ReadMonotonicTime`.
     pub const READ_MONOTONIC_TIME: u32 = 0x42;
+    /// `OS_ConvertVariform`.
+    pub use crate::convert::CONVERT_VARIFORM;
     /// `OS_SubstituteArgs`.
     pub const SUBSTITUTE_ARGS: u32 = 0x43;
     /// `OS_PrettyPrint`.
@@ -795,8 +973,8 @@ pub mod os {
     /// `OS_ChangeEnvironment`'s handlers.
     pub mod environment {
         pub use crate::env::{
-            ADDRESS_EXCEPTION, CALLBACK, CURRENT_ACTIVE_OBJECT, DATA_ABORT, ERROR, ESCAPE, EVENT,
-            EXIT, MEMORY_LIMIT, PREFETCH_ABORT, UNDEFINED, UPCALL,
+            ADDRESS_EXCEPTION, APPLICATION_SPACE, CALLBACK, CURRENT_ACTIVE_OBJECT, DATA_ABORT,
+            ERROR, ESCAPE, EVENT, EXIT, MEMORY_LIMIT, PREFETCH_ABORT, UNDEFINED, UPCALL,
         };
     }
 
@@ -920,6 +1098,14 @@ pub mod os {
             /// No file is open on the handle.
             pub const UNALLOCATED: u32 = 0x800;
         }
+    }
+
+    /// `OS_Module`'s reasons.
+    pub mod module {
+        /// A module entered as the application.
+        pub const ENTER: u32 = 2;
+        /// A claimed block of the RMA resized.
+        pub const EXTEND: u32 = 13;
     }
 
     /// `OS_GBPB`'s reasons.
@@ -1059,6 +1245,10 @@ pub mod os {
     pub mod file {
         /// Save a block of memory as a file.
         pub const SAVE: u32 = 0;
+        /// Write an object's load and execution addresses and attributes.
+        pub const WRITE_INFO: u32 = 1;
+        /// Write an object's attributes.
+        pub const WRITE_ATTRIBUTES: u32 = 4;
         /// An object's catalogue information.
         pub const READ_INFO: u32 = 5;
         /// Delete an object.

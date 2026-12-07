@@ -281,7 +281,7 @@ const PAIR_TEXT: usize = 10;
 /// The pairs a `*ColourTransMap` line written holds: as many as a command
 /// line, its terminator after, holds and the command takes.
 const PAIRS_PER_LINE: usize = {
-    let fit = (tairix_obey::command::MOST_LINE - 1 - MAP_COMMAND.len()) / PAIR_TEXT;
+    let fit = (tairix_obey::command::MOST_TEXT - MAP_COMMAND.len()) / PAIR_TEXT;
     if fit < MAP_MOST as usize {
         fit
     } else {

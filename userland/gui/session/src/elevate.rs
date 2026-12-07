@@ -47,7 +47,7 @@ use alloc::vec::Vec;
 use tairix_abi::driver::display::RefreshRate;
 use tairix_abi::elevate::WiredLaunch;
 use tairix_abi::time::Duration64;
-use tairix_abi::window_ipc::AuthorisedOutcome;
+use tairix_abi::window_ipc::{AuthorisedOutcome, StackPlace};
 use tairix_abi::Errno;
 use tairix_colour::Rgba;
 use tairix_controls::damage::{self, Repaint};
@@ -689,7 +689,8 @@ impl AuthorisePrompt {
             return;
         };
         for wm in [showing.scrim, showing.wm] {
-            let beneath = above.is_some_and(|anchor| compositor.stack_below(wm, anchor));
+            let beneath = above
+                .is_some_and(|anchor| compositor.stack_against(wm, anchor, StackPlace::Behind));
             if !beneath {
                 let _ = compositor.raise(wm);
             }

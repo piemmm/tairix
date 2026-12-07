@@ -117,11 +117,15 @@ pub fn shown(os: &mut Os<'_>) -> Option<Shown> {
     })
 }
 
-/// The screen on display.
+/// The screen on display; none for a Wimp task's, which shows nothing, or
+/// one out of sight until it is written to.
 pub fn view(os: &mut Os<'_>) -> Option<View> {
     read(os, |vdu, _| {
+        if vdu.screen.desktop.is_some() || vdu.screen.hidden {
+            return None;
+        }
         let f = &vdu.screen.format;
-        View {
+        Some(View {
             width: f.shown_width(),
             height: f.height(),
             x_eig: f.x_eig(),
@@ -130,8 +134,9 @@ pub fn view(os: &mut Os<'_>) -> Option<View> {
                 vdu.palette.border[usize::from(vdu.palette.second)],
             )),
             blanked: vdu.palette.blanked,
-        }
+        })
     })
+    .flatten()
 }
 
 /// `colour` as `&RRGGBB`.
@@ -158,9 +163,10 @@ pub fn line(os: &mut Os<'_>, row: u32, out: &mut Vec<u32>) -> Result<(), Fail> {
         if out.try_reserve_exact(stored * doubled).is_err() {
             return Err(os.no_memory());
         }
-        vdu.screen
-            .shown()
-            .pixels(os, row, 0, format.width() - 1, out)?;
+        let Some(shown) = vdu.screen.shown() else {
+            return Ok(());
+        };
+        shown.pixels(os, row, 0, format.width() - 1, out)?;
         out.resize(stored * doubled, 0);
         let bits = 1u32 << format.log2_bpp();
         let mask = format.pixel_mask();

@@ -22,16 +22,21 @@ use tairix_riscos_app::input::ButtonOrder;
 use tairix_riscos_app::kept::SessionId;
 use tairix_riscos_app::launches::{task_line, Asks, Launches, BOOT_LINE};
 use tairix_riscos_app::memory::Plan;
+use tairix_riscos_app::panes::{self, Held, Step, To, Was};
 use tairix_riscos_app::screen::{admits, footprint};
+use tairix_riscos_app::stacking::{self, Follow, Placed};
 use tairix_riscos_app::tasks::{shown, Command, Kind, Task, Tasks};
 use tairix_riscos_arm::cpu::Unmodelled;
-use tairix_riscos_kernel::desktop::DesktopFont;
+use tairix_riscos_kernel::desktop::wimp::handle::NONE;
+use tairix_riscos_kernel::desktop::{DesktopFont, DesktopScreen};
 use tairix_riscos_kernel::memory::Shared;
 use tairix_riscos_kernel::relay::Side;
 use tairix_riscos_machine::boundary::Why as Boundary;
 use tairix_riscos_session::front::Why;
 use tairix_riscos_session::host::Host;
-use tairix_riscos_session::protocol::{Context, Cursor, Ending, Event, Screen};
+use tairix_riscos_session::protocol::{
+    Context, Cursor, Ending, Event, Screen, WindowShown, DESKTOP,
+};
 use tairix_rt::LogSink;
 use tairix_sandbox::rt::{RtSessionChannel, SessionMembers};
 use tairix_theme::Theme;
@@ -43,6 +48,7 @@ use crate::files::{Delivered, Running};
 use crate::front::Client;
 use crate::screen::{Asked, ScreenWindow};
 use crate::speaker;
+use crate::wimp::{Opened, Shown, WimpWindow};
 use tairix_audio::live::{Closings, Playback, Unheard};
 use tairix_riscos_app::launch::Line;
 use tairix_riscos_app::pacing::Pacing;
@@ -140,6 +146,10 @@ enum Telling {
         serial: u32,
         context: Context,
     },
+    Started {
+        context: Context,
+        line: Vec<u8>,
+    },
     Refused {
         serial: u32,
         error: Option<String>,
@@ -188,6 +198,24 @@ enum Telling {
         /// run there.
         offer: bool,
     },
+    Window {
+        window: u32,
+        shown: Shown,
+    },
+    WindowGone {
+        window: u32,
+    },
+    Task {
+        context: Context,
+        name: Option<String>,
+    },
+    Unshown {
+        context: Context,
+    },
+    Titled {
+        context: Context,
+        title: String,
+    },
     Nothing,
 }
 
@@ -222,11 +250,26 @@ impl Telling {
     fn of(event: &Event<'_>) -> Option<Self> {
         Some(match *event {
             Event::Launched { serial, context } => Self::Launched { serial, context },
+            Event::Started { context, line } => Self::Started {
+                context,
+                line: tairix_util::fallible::copied(line)?,
+            },
             Event::Refused { serial, error } => Self::Refused {
                 serial,
                 error: error.map(|error| shown(error.text)),
             },
             Event::Screen { context, screen } => Self::Screen { context, screen },
+            Event::Window {
+                window, ref shown, ..
+            } => Self::Window {
+                window,
+                shown: Shown::of(shown)?,
+            },
+            Event::WindowGone { window } => Self::WindowGone { window },
+            Event::Task { context, name } => Self::Task {
+                context,
+                name: name.map(shown),
+            },
             Event::Cursor { context, cursor } => Self::Cursor { context, cursor },
             Event::PointerAt { context, x, y } => Self::PointerAt {
                 context,
@@ -234,6 +277,11 @@ impl Telling {
             },
             Event::PointerSet { context } => Self::PointerSet { context },
             Event::Hourglass { context, shown } => Self::Hourglass { context, shown },
+            Event::Unshown { context } => Self::Unshown { context },
+            Event::Titled { context, title } => Self::Titled {
+                context,
+                title: shown(title),
+            },
             Event::Own {
                 context,
                 slot,
@@ -275,12 +323,21 @@ impl Telling {
             }
             Event::Credit { .. }
             | Event::Damage { .. }
+            | Event::WindowDamage { .. }
             | Event::Pointer { .. }
             | Event::Sound { .. }
             | Event::Silent
             | Event::Debug(_) => Self::Nothing,
         })
     }
+}
+
+/// A session's panes as they are settled: those newly opened, held until the
+/// windows they stand in front of are known and opened at the next paint, and
+/// whether a window was told or went since they were last settled.
+struct Panes {
+    unplaced: OrderedMap<u32, Shown>,
+    owed: bool,
 }
 
 /// One session.
@@ -297,6 +354,12 @@ pub struct Session {
     stage: Stage,
     members: SessionMembers,
     screens: OrderedMap<Context, ScreenWindow>,
+    /// The Wimp's windows shown, by their handles.
+    windows: OrderedMap<u32, WimpWindow>,
+    /// Its panes as they are settled.
+    panes: Panes,
+    /// When a held step of a nested window's bars repeats next.
+    repeat_due: Option<u64>,
     /// What it runs, followed from the asking to each task's end, each
     /// launch's copy of what it runs kept to run it again in machine mode.
     launches: Launches<Running>,
@@ -311,6 +374,11 @@ pub struct Session {
     screens_most: u64,
     /// The contexts whose screens were too large to show, said once each.
     unshown: Vec<Context>,
+    /// The Wimp windows refused for want of room, each noted once until it
+    /// goes.
+    refused: Vec<u32>,
+    /// The titles of their own that contexts' command windows have.
+    titles: OrderedMap<Context, String>,
     /// Its speaker's stream, once it is had.
     speaker: Option<Playback>,
     /// How its run's sound is paced.
@@ -359,12 +427,20 @@ impl Session {
             stage: Stage::Starting,
             members,
             screens: OrderedMap::new(),
+            windows: OrderedMap::new(),
+            panes: Panes {
+                unplaced: OrderedMap::new(),
+                owed: false,
+            },
+            repeat_due: None,
             launches: Launches::new(kind.isolated()),
             parked: OrderedMap::new(),
             just_ended: false,
             busy: false,
             screens_most: 0,
             unshown: Vec::new(),
+            refused: Vec::new(),
+            titles: OrderedMap::new(),
             speaker: None,
             pacing: Pacing::new(),
             closing: Closings::default(),
@@ -469,7 +545,9 @@ impl Session {
 
     /// Whether `window` is one of its windows.
     pub fn owns(&self, window: u64) -> bool {
-        self.pane.id() == window || self.screen_of(window).is_some()
+        self.pane.id() == window
+            || self.screen_of(window).is_some()
+            || self.windows.values().any(|shown| shown.id() == window)
     }
 
     /// The context whose screen `window` is.
@@ -619,6 +697,13 @@ impl Session {
         }
     }
 
+    /// The desktop its Wimp sees is now `screen`.
+    pub fn desktop_screen(&mut self, screen: DesktopScreen) {
+        if let Stage::Running(host) = &mut self.stage {
+            host.desktop_screen(screen);
+        }
+    }
+
     /// Relay `serial`'s reply, or none where it could not be carried.
     pub fn answer(&mut self, serial: u32, reply: Option<&[u8]>) {
         if let Stage::Running(host) = &mut self.stage {
@@ -688,6 +773,23 @@ impl Session {
                             }
                             continue;
                         }
+                        Event::WindowDamage { window, first, .. } => {
+                            let looks = around.looks();
+                            if self.panes.unplaced.contains_key(&window) {
+                                // Every window a pass tells comes before any of
+                                // their rows, so the pane can be placed now.
+                                let Some(rows) = tairix_util::fallible::copied(told.pixels) else {
+                                    continue;
+                                };
+                                self.settle_panes((&mut *around.client, around.endpoint), looks);
+                                if let Some(shown) = self.windows.get_mut(&window) {
+                                    shown.damage(first, &rows);
+                                }
+                            } else if let Some(shown) = self.windows.get_mut(&window) {
+                                shown.damage(first, told.pixels);
+                            }
+                            continue;
+                        }
                         Event::Pointer { context, shape } => {
                             if let Some(screen) = self.screens.get_mut(&context) {
                                 screen.pointer(around.client, shape.as_ref());
@@ -720,9 +822,7 @@ impl Session {
                     }
                 }
                 Err(why) => {
-                    let running: Vec<String> =
-                        host.running().map(|(_, line)| task_line(line)).collect();
-                    self.ended_for(why, &running);
+                    self.ended_for(why);
                     return;
                 }
             };
@@ -738,6 +838,7 @@ impl Session {
     fn tell(&mut self, telling: Telling, around: &mut Around<'_>, needs: &mut Vec<Need>) {
         match telling {
             Telling::Launched { serial, context } => self.launched(around.client, serial, context),
+            Telling::Started { context, line } => self.guest_started(context, &line),
             Telling::Refused { serial, error } => self.refused_launch(around, serial, error),
             Telling::Screen { context, screen } => self.shown(around, context, screen),
             Telling::Cursor { context, cursor } => {
@@ -781,6 +882,27 @@ impl Session {
                 ending,
                 offer,
             } => self.context_ended(around, context, ending.as_deref(), offer, needs),
+            Telling::Window { window, shown } => self.window_shown(around, window, &shown),
+            Telling::Task { context, name } => {
+                self.tasks.named(context, name);
+                self.owed = true;
+            }
+            Telling::Unshown { context } => {
+                if let Some(window) = self.screens.remove(&context) {
+                    window.close(around.client);
+                }
+            }
+            Telling::Titled { context, title } => self.titled(around.client, context, title),
+            Telling::WindowGone { window } => {
+                self.panes.owed = true;
+                self.panes.unplaced.remove(&window);
+                self.refused.retain(|&other| other != window);
+                if let Some(shown) = self.windows.remove(&window) {
+                    if self.shows(&shown) {
+                        shown.close(around.client);
+                    }
+                }
+            }
             Telling::Nothing => {}
         }
     }
@@ -803,6 +925,17 @@ impl Session {
         }
         let line =
             self.following(|launches, following| launches.launched(serial, context, following));
+        self.listed(context, line);
+    }
+
+    /// `context`, which the guest started itself, running `line`.
+    fn guest_started(&mut self, context: Context, line: &[u8]) {
+        let line = self.following(|launches, following| launches.started(context, line, following));
+        self.listed(context, line);
+    }
+
+    /// `context` listed as a task running `line`, where the session runs.
+    fn listed(&mut self, context: Context, line: Option<String>) {
         let Some(line) = line else {
             return;
         };
@@ -813,22 +946,25 @@ impl Session {
             screen: 0,
             paused: false,
             busy: false,
+            name: None,
+            asked_to_quit: false,
         });
         self.owed = true;
     }
 
+    /// The title of `context`'s screen's window: its command window's own,
+    /// or else its line.
+    fn screen_title(&self, context: Context) -> String {
+        self.titles.get(&context).cloned().unwrap_or_else(|| {
+            self.launches
+                .line(context)
+                .map_or_else(|| String::from(BOOT_LINE), |line| task_line(&line.text))
+        })
+    }
+
     fn shown(&mut self, around: &mut Around<'_>, context: Context, screen: Screen) {
-        let title = self
-            .launches
-            .line(context)
-            .map_or_else(|| String::from(BOOT_LINE), |line| task_line(&line.text));
-        let held = self
-            .screens
-            .iter()
-            .filter(|&(&other, _)| other != context)
-            .fold(0u64, |held, (_, window)| {
-                held.saturating_add(footprint(&window.geometry()))
-            });
+        let title = self.screen_title(context);
+        let held = self.shown_bytes(Some(context), None);
         if !admits(self.screens_most, held, &screen) {
             if let Some(window) = self.screens.remove(&context) {
                 window.close(around.client);
@@ -851,6 +987,121 @@ impl Session {
             Ok(window) => self.keep_screen(around.client, context, window),
             Err(why) => self.note(format!("{title}'s screen could not be shown: {why}.")),
         }
+    }
+
+    /// `context`'s command window titled `title`, or by its line again for
+    /// an empty one: its screen's window retitled where it shows. A title
+    /// there is no memory to keep leaves the line's.
+    fn titled(&mut self, client: &mut Client, context: Context, title: String) {
+        let own = !title.is_empty() && self.titles.try_reserve(1).is_ok();
+        if own {
+            let _ = self.titles.try_insert(context, title);
+        } else {
+            self.titles.remove(&context);
+        }
+        let title = self.screen_title(context);
+        if let Some(window) = self.screens.get_mut(&context) {
+            window.retitle(client, &title);
+        }
+    }
+
+    /// Wimp window `window` shown as `shown` says:
+    /// opened, or changed where it stands open; refused where it is larger
+    /// than the session may show beside its screens and other windows.
+    fn window_shown(&mut self, around: &mut Around<'_>, window: u32, told: &Shown) {
+        let shown = told.as_shown();
+        self.panes.owed = true;
+        if self.windows.contains_key(&window) {
+            if !self.has_room(Some(window), shown.pixels) {
+                if let Some(open) = self.windows.remove(&window) {
+                    open.close(around.client);
+                }
+                self.refuse(window);
+            } else if let Some(open) = self.windows.get_mut(&window) {
+                open.told(around.client, &shown, around.looks());
+            }
+            return;
+        }
+        // A pane is placed from the window behind it, which this turn may yet
+        // tell of, so it opens once the turn's windows are all known.
+        if told.stood(window).carried() {
+            let held = Shown::of(&shown).map(|held| self.panes.unplaced.try_insert(window, held));
+            if !matches!(held, Some(Ok(_))) {
+                self.note(String::from(
+                    "A RISC OS window could not be shown: there was no memory to follow it.",
+                ));
+            }
+            return;
+        }
+        let looks = around.looks();
+        self.open_window(
+            (around.client, around.endpoint),
+            (window, &shown),
+            Opened::Own,
+            looks,
+        );
+    }
+
+    /// Wimp window `window` opened on the desktop as `opened` where the
+    /// session may show it beside its screens and other windows.
+    fn open_window(
+        &mut self,
+        (client, endpoint): (&mut Client, u64),
+        (window, shown): (u32, &WindowShown<'_>),
+        opened: Opened,
+        looks: (Scale, &Theme),
+    ) {
+        if !self.has_room(None, shown.pixels) {
+            self.refuse(window);
+            return;
+        }
+        if self.windows.try_reserve(1).is_err() {
+            self.note(String::from(
+                "A RISC OS window could not be shown: there was no memory to follow it.",
+            ));
+            return;
+        }
+        match WimpWindow::open(client, endpoint, (window, shown), opened, looks) {
+            Ok(open) => {
+                self.refused.retain(|&other| other != window);
+                let _ = self.windows.try_insert(window, open);
+            }
+            Err(why) => self.note(format!("A RISC OS window could not be shown: {why}.")),
+        }
+    }
+
+    /// The bytes its screens and Wimp windows take, but for screen `screen`
+    /// and window `window`: what its budget is measured against.
+    fn shown_bytes(&self, screen: Option<Context>, window: Option<u32>) -> u64 {
+        let screens = self
+            .screens
+            .iter()
+            .filter(|&(&other, _)| Some(other) != screen)
+            .map(|(_, shown)| footprint(&shown.geometry()));
+        let windows = self
+            .windows
+            .iter()
+            .filter(|&(&other, _)| Some(other) != window)
+            .map(|(_, shown)| shown.footprint());
+        screens.chain(windows).fold(0u64, u64::saturating_add)
+    }
+
+    /// Whether a Wimp window of `pixels` fits its budget beside its screens
+    /// and its other windows, window `window` as it was not counted.
+    fn has_room(&self, window: Option<u32>, pixels: [u32; 2]) -> bool {
+        let wants = u64::from(pixels[0]) * u64::from(pixels[1]) * 4;
+        self.shown_bytes(None, window).saturating_add(wants) <= self.screens_most
+    }
+
+    /// Wimp window `window` refused for want of room: noted the first time.
+    fn refuse(&mut self, window: u32) {
+        if self.refused.contains(&window) || self.refused.try_reserve(1).is_err() {
+            return;
+        }
+        self.refused.push(window);
+        self.note(String::from(
+            "A RISC OS window is larger than its session may show.",
+        ));
     }
 
     /// `window` kept as `context`'s screen, or closed where there is no
@@ -878,6 +1129,7 @@ impl Session {
         needs: &mut Vec<Need>,
     ) {
         self.unshown.retain(|&other| other != context);
+        self.titles.remove(&context);
         self.tasks.ended(context);
         self.owed = true;
         let window = self.screens.remove(&context);
@@ -915,12 +1167,15 @@ impl Session {
         }
     }
 
-    /// The session ended for `why` with `running` still running.
-    fn ended_for(&mut self, why: Why, running: &[String]) {
+    /// The session ended for `why`, which is said with the command lines of
+    /// the tasks it was running.
+    fn ended_for(&mut self, why: Why) {
         let mut said = format!("The session ended: {}.", why.reason());
-        if !running.is_empty() {
-            said.push_str(" It was running ");
-            said.push_str(&running.join(", "));
+        for (n, task) in self.tasks.tasks().iter().enumerate() {
+            said.push_str(if n == 0 { " It was running " } else { ", " });
+            said.push_str(&task.line);
+        }
+        if !self.tasks.tasks().is_empty() {
             said.push('.');
         }
         app::report(APP_NAME, format_args!("{said}"));
@@ -948,6 +1203,240 @@ impl Session {
         self.launches.end();
         self.owed = true;
         self.just_ended |= was_running;
+    }
+
+    /// The panes of the desktop's window `parent` carried along by `event`,
+    /// where it is the move the user or the window manager made of it.
+    fn carry_panes(&mut self, parent: u64, event: &WindowEvent) {
+        let WindowEvent::Moved { dx, dy, .. } = *event else {
+            return;
+        };
+        for pane in self.windows.values_mut() {
+            if matches!(pane.opened(), Opened::Pane { attached, .. } if attached == parent) {
+                pane.carried((dx, dy));
+            }
+        }
+    }
+
+    /// `handle`, or the first window in front of it that is no pane, [`NONE`]
+    /// for none.
+    fn in_front_of(&self, handle: u32) -> u32 {
+        let mut at = handle;
+        for _ in 0..self.windows.len() {
+            match self.windows.get(&at) {
+                Some(front) if front.opened() != Opened::Own => at = front.placed().in_front,
+                _ => return at,
+            }
+        }
+        NONE
+    }
+
+    /// The desktop refused to move Wimp window `window` `dx` across and `dy`
+    /// down in pixels, so its task is asked to open it where it stands:
+    /// whether it was this session's.
+    pub fn move_refused(&mut self, window: u64, (dx, dy): (i32, i32)) -> bool {
+        let Some(open) = self.windows.values_mut().find(|open| open.id() == window) else {
+            return false;
+        };
+        let asked = open.move_refused(dx, dy);
+        if let Stage::Running(host) = &mut self.stage {
+            host.ask_window(asked);
+        }
+        true
+    }
+
+    /// The desktop refused to restack Wimp window `window`: whether it was
+    /// this session's.
+    pub fn restack_refused(&mut self, window: u64) -> bool {
+        let Some(open) = self.windows.values_mut().find(|open| open.id() == window) else {
+            return false;
+        };
+        open.restack_refused();
+        true
+    }
+
+    /// Whether `window`'s desktop window still stands: a pane's goes with the
+    /// window it was attached to.
+    fn shows(&self, window: &WimpWindow) -> bool {
+        match window.opened() {
+            Opened::Own => true,
+            Opened::Pane { attached, .. } => self.windows.values().any(|by| by.id() == attached),
+        }
+    }
+
+    /// How `window` stands on the desktop now, as its panes are planned from.
+    fn was(&self, window: &WimpWindow) -> Was {
+        match window.opened() {
+            Opened::Own => Was::Own,
+            Opened::Pane {
+                parent,
+                offset,
+                framed,
+                ..
+            } => Was::Pane {
+                parent,
+                framed,
+                offset,
+                alive: self.shows(window),
+            },
+        }
+    }
+
+    /// What a window planned to become `to` opens as: a pane on its parent's
+    /// desktop window as it now is, or one of its own where that shows as
+    /// none.
+    fn opened_as(&self, to: To) -> Opened {
+        let To::Pane {
+            parent,
+            framed,
+            offset,
+        } = to
+        else {
+            return Opened::Own;
+        };
+        self.windows
+            .get(&parent)
+            .filter(|by| by.opened() == Opened::Own)
+            .map_or(Opened::Own, |by| Opened::Pane {
+                parent,
+                attached: by.id(),
+                offset,
+                framed,
+            })
+    }
+
+    /// Its panes opened, attached and placed as the windows behind them now
+    /// stand, and every window that stopped being one opened as its own.
+    fn settle_panes(&mut self, (client, endpoint): (&mut Client, u64), looks: (Scale, &Theme)) {
+        if !core::mem::take(&mut self.panes.owed) {
+            return;
+        }
+        let any = !self.panes.unplaced.is_empty()
+            || self
+                .windows
+                .values()
+                .any(|open| open.stood().carried() || open.opened() != Opened::Own);
+        if !any {
+            return;
+        }
+        let mut held = Vec::new();
+        let mut unplaced = Vec::new();
+        if held.try_reserve_exact(self.windows.len()).is_err()
+            || unplaced
+                .try_reserve_exact(self.panes.unplaced.len())
+                .is_err()
+        {
+            return;
+        }
+        held.extend(self.windows.values().map(|open| {
+            let (visible, unit) = open.visible();
+            Held {
+                stood: open.stood(),
+                was: self.was(open),
+                visible,
+                unit,
+            }
+        }));
+        unplaced.extend(
+            self.panes
+                .unplaced
+                .iter()
+                .map(|(&handle, shown)| (shown.stood(handle), shown.visible())),
+        );
+        let Some(steps) = panes::plan(&held, &unplaced) else {
+            return;
+        };
+        let waiting = core::mem::take(&mut self.panes.unplaced);
+        for step in steps {
+            match step {
+                Step::Reopen {
+                    handle,
+                    to,
+                    closing,
+                } => {
+                    let opened = self.opened_as(to);
+                    let reopened = self
+                        .windows
+                        .get_mut(&handle)
+                        .map(|open| open.reopen(client, endpoint, opened, closing));
+                    if let Some(Err(why)) = reopened {
+                        self.windows.remove(&handle);
+                        self.note(format!("A RISC OS window could not be shown: {why}."));
+                    }
+                }
+                Step::Open { handle, to } => {
+                    if let Some(shown) = waiting.get(&handle) {
+                        let opened = self.opened_as(to);
+                        self.open_window(
+                            (&mut *client, endpoint),
+                            (handle, &shown.as_shown()),
+                            opened,
+                            looks,
+                        );
+                    }
+                }
+                Step::Place { handle, offset } => {
+                    if let Some(open) = self.windows.get_mut(&handle) {
+                        open.place(client, offset);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Its Wimp windows' stacking followed both ways, once the desktop's
+    /// reports agree: its panes stand with their parents, so each window's
+    /// place is taken from the window in front of it that is no pane.
+    fn follow_stacking(&mut self, client: &mut Client) {
+        if !self
+            .windows
+            .values()
+            .any(|open| open.opened() == Opened::Own && open.placed().restacked.is_some())
+        {
+            return;
+        }
+        let mut placed = Vec::new();
+        if placed.try_reserve_exact(self.windows.len()).is_err() {
+            return;
+        }
+        placed.extend(
+            self.windows
+                .values()
+                .filter(|open| open.opened() == Opened::Own)
+                .map(|open| Placed {
+                    in_front: self.in_front_of(open.placed().in_front),
+                    ..open.placed()
+                }),
+        );
+        let Some(follows) = stacking::follow(&placed) else {
+            return;
+        };
+        for open in self.windows.values_mut() {
+            open.followed();
+        }
+        let Self { windows, stage, .. } = self;
+        for follow in follows {
+            match follow {
+                Follow::Ask { handle, behind } => {
+                    let (Some(open), Stage::Running(host)) =
+                        (windows.get_mut(&handle), &mut *stage)
+                    else {
+                        continue;
+                    };
+                    host.ask_window(open.ask_open(behind));
+                }
+                Follow::Restack {
+                    handle,
+                    anchor,
+                    place,
+                } => {
+                    let ids = windows.get(&handle).zip(windows.get(&anchor));
+                    if let Some((open, anchor)) = ids {
+                        let _ = client.restack_window(open.id(), anchor.id(), place);
+                    }
+                }
+            }
+        }
     }
 
     /// The desktop refused to make `window`: where it was one of its screens',
@@ -978,6 +1467,9 @@ impl Session {
         while let Some((_, window)) = self.parked.pop_first() {
             window.close(client);
         }
+        while let Some((_, window)) = self.windows.pop_first() {
+            window.close(client);
+        }
     }
 
     /// The session ended by the user: its worker let go, its windows closed;
@@ -1000,7 +1492,30 @@ impl Session {
 
     /// When a screen next has timed work.
     pub fn due(&self) -> Option<u64> {
-        self.screens.values().filter_map(ScreenWindow::due).min()
+        self.screens
+            .values()
+            .filter_map(ScreenWindow::due)
+            .chain(self.repeat_due)
+            .min()
+    }
+
+    /// The held steps of its nested windows' bars repeated where due at
+    /// `now`, each asked of its task, and when the next is due kept.
+    fn repeat_nested(&mut self, now: u64, looks: (Scale, &Theme)) {
+        let Self {
+            windows,
+            stage,
+            repeat_due,
+            ..
+        } = self;
+        let mut due = None;
+        for window in windows.values_mut() {
+            if let (Some(asked), Stage::Running(host)) = (window.repeat(now, looks), &mut *stage) {
+                host.ask_window(asked);
+            }
+            due = due.into_iter().chain(window.repeat_due(now)).min();
+        }
+        *repeat_due = due;
     }
 
     /// Timed work done at `now`.
@@ -1033,6 +1548,27 @@ impl Session {
             if debugging::event(win, around.client, event, looks, host) {
                 self.close_debugger(around.client);
             }
+            return true;
+        }
+        let found = self
+            .windows
+            .values_mut()
+            .find(|window| window.id() == window_id);
+        if let Some(window) = found {
+            let mut host = match &mut self.stage {
+                Stage::Running(host) => Some(host),
+                Stage::Starting | Stage::Ended { .. } => None,
+            };
+            let looks = (around.order, around.looks());
+            let asked = window.event(around.client, event, looks, &mut |input| {
+                if let Some(host) = host.as_mut() {
+                    host.input(DESKTOP, input);
+                }
+            });
+            if let (Some(asked), Some(host)) = (asked, host) {
+                host.ask_window(asked);
+            }
+            self.carry_panes(window_id, event);
             return true;
         }
         let Some(context) = self.screen_of(window_id) else {
@@ -1188,6 +1724,12 @@ impl Session {
         }
     }
 
+    fn quit_task(&mut self, context: Context) {
+        if let Stage::Running(host) = &mut self.stage {
+            host.quit_task(context);
+        }
+    }
+
     fn own_event(&mut self, around: &mut Around<'_>, event: &WindowEvent, needs: &mut Vec<Need>) {
         match *event {
             WindowEvent::Pointer { x, y, action, .. } => {
@@ -1198,6 +1740,7 @@ impl Session {
                         match command {
                             Command::Pause(context, paused) => self.pause(context, paused),
                             Command::Quit(context) => self.quit(context),
+                            Command::QuitTask(context) => self.quit_task(context),
                             command => needs.push(Need::Command(command)),
                         }
                     }
@@ -1264,6 +1807,10 @@ impl Session {
             .find(|screen| screen.id() == window)
         {
             screen.present_deferred(client);
+            return;
+        }
+        if let Some(shown) = self.windows.values_mut().find(|shown| shown.id() == window) {
+            shown.frame_returned(client);
         }
     }
 
@@ -1286,8 +1833,15 @@ impl Session {
             self.close_screens(around.client);
         }
         self.settle_pointer(around.client);
+        let looks = around.looks();
+        self.repeat_nested(around.now, looks);
+        self.settle_panes((&mut *around.client, around.endpoint), looks);
+        self.follow_stacking(around.client);
         for screen in self.screens.values_mut() {
             screen.paint(around.client, (scale, theme));
+        }
+        for window in self.windows.values_mut() {
+            window.paint(around.client, looks);
         }
         let presented = self
             .debugging
@@ -1337,6 +1891,9 @@ impl Session {
     /// debugger's look asked again where it reads more or less.
     pub fn relook(&mut self, client: &mut Client, looks: (Scale, &Theme)) {
         self.owed = true;
+        for window in self.windows.values_mut() {
+            window.relook(looks);
+        }
         let Some(win) = self.debugging.as_mut() else {
             return;
         };

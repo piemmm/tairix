@@ -1,13 +1,13 @@
-//! Objects as `BootCommands` and the boot sequence find them: whether one is
-//! there, as `OS_File` 17 reads it, and a directory's objects read through
-//! `OS_GBPB` 10, each object's leaf and catalogue words, in the order its
-//! filing system lists them, read whole before any is acted on.
+//! Objects as `BootCommands` and the boot sequence find them: a directory's
+//! objects read through `OS_GBPB` 10, each object's leaf and catalogue words,
+//! in the order its filing system lists them, read whole before any is acted
+//! on.
 
 use alloc::vec::Vec;
 
 use tairix_riscos_kernel::filing::fs::{stamp, Layout};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
-use tairix_riscos_kernel::swi::os::{self as swi, file, gbpb};
+use tairix_riscos_kernel::swi::os::{self as swi, gbpb};
 use tairix_riscos_kernel::swi::X;
 
 pub(crate) use tairix_riscos_kernel::filing::fs::kind::{DIRECTORY, FILE, IMAGE};
@@ -40,20 +40,6 @@ impl Object {
             stamp::type_of(self.load)
         }
     }
-}
-
-/// What `name` is, as `OS_File` 17 reads it: nothing where it finds none or
-/// refuses the name.
-pub(crate) fn object_kind(os: &mut Os<'_>, name: &[u8]) -> Result<u32, Fail> {
-    os.with_text(name, 0, |os, at| {
-        let mut read = Regs::default();
-        read.r[..2].copy_from_slice(&[file::READ_INFO_NO_PATH, at]);
-        match os.perform(X | swi::FILE, &mut read) {
-            Ok(()) => Ok(read.r[0]),
-            Err(Fail::Error(_)) => Ok(0),
-            Err(unwind) => Err(unwind),
-        }
-    })
 }
 
 /// The objects in `directory`, one read at a time.

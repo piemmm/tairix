@@ -29,7 +29,7 @@ use crate::input::{Continuation, Typing};
 use crate::keyboard::{Raw, HANDLER_WORKSPACE};
 use crate::memory::layout::HIGH_ZERO_PAGE;
 use crate::memory::{ParkedArea, Slot, SCREEN};
-use crate::os::{Ended, Fail, GsState, Os, Parked, Transfer, Unwind};
+use crate::os::{Ended, Fail, GsState, Os, Parked, Transfer, Unwind, Wait};
 use crate::output::workspace;
 use crate::relay::Relays;
 use crate::zeropage;
@@ -41,6 +41,14 @@ pub struct ContextId {
     index: u32,
     generation: u32,
 }
+
+/// What finds the contexts a turn's work has given something to wait no
+/// longer for, and wakes them ([`Os::set_wake_check`]).
+pub type WakeCheck = for<'a, 'b> fn(&'a mut Os<'b>);
+
+/// The most contexts a session runs at once, launched or started by its
+/// guest: a containment bound on what one session holds of its host.
+pub const CONTEXTS_MOST: usize = 256;
 
 /// Why a context could not be made, switched to or ended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -189,12 +197,23 @@ enum Place {
 struct Entry {
     generation: u32,
     place: Place,
+    /// Woken since last asked: a flag rather than a list, so no wake waits
+    /// on room to be kept.
+    woken: bool,
+    /// The work it has done: its instructions, and its SWIs' work counted as
+    /// instructions.
+    work: u64,
 }
 
 /// The session's contexts.
 pub(crate) struct Contexts {
     entries: Vec<Entry>,
     current: usize,
+    /// What wakes contexts for what a turn changed, set by the module whose
+    /// waits it ends.
+    wake_check: Option<WakeCheck>,
+    /// The commands contexts asked to have run in contexts of their own.
+    pub(crate) starts: crate::start::Starts,
 }
 
 impl Kept {
@@ -212,10 +231,14 @@ impl Contexts {
         entries.push(Entry {
             generation: 0,
             place: Place::Current,
+            woken: false,
+            work: 0,
         });
         Some(Self {
             entries,
             current: 0,
+            wake_check: None,
+            starts: crate::start::Starts::new(),
         })
     }
 
@@ -305,15 +328,33 @@ impl Contexts {
             let entry = &mut self.entries[index];
             entry.generation = entry.generation.wrapping_add(1);
             entry.place = Place::Parked(kept);
+            entry.woken = false;
+            entry.work = 0;
             index
         } else {
             self.entries.push(Entry {
                 generation: 0,
                 place: Place::Parked(kept),
+                woken: false,
+                work: 0,
             });
             self.entries.len() - 1
         };
         self.id(index)
+    }
+
+    /// `work` more done by the current context.
+    pub(crate) fn charge(&mut self, work: u64) {
+        if let Some(entry) = self.entries.get_mut(self.current) {
+            entry.work = entry.work.saturating_add(work);
+        }
+    }
+
+    /// The entry of `id` while it lives.
+    fn living(&mut self, id: ContextId) -> Option<&mut Entry> {
+        self.entries.get_mut(id.index as usize).filter(|entry| {
+            entry.generation == id.generation && !matches!(entry.place, Place::Free)
+        })
     }
 }
 
@@ -346,6 +387,90 @@ impl Os<'_> {
     pub fn context(&self) -> ContextId {
         let contexts = &self.world.contexts;
         contexts.id(contexts.current)
+    }
+
+    /// The work the current context has done since it was made: its
+    /// instructions, and its SWIs' work counted as instructions.
+    #[must_use]
+    pub fn work_done(&self) -> u64 {
+        let contexts = &self.world.contexts;
+        contexts
+            .entries
+            .get(contexts.current)
+            .map_or(0, |entry| entry.work)
+    }
+
+    /// `context` woken: a wait in [`Self::wait_for_wake`] ends at its next
+    /// turn. A context that has ended has nothing to wake.
+    pub fn wake(&mut self, context: ContextId) {
+        if let Some(entry) = self.world.contexts.living(context) {
+            entry.woken = true;
+        }
+    }
+
+    /// `check` run by [`Self::check_wakes`] from now on, in place of any; none
+    /// with `None`.
+    pub fn set_wake_check(&mut self, check: Option<WakeCheck>) {
+        self.world.contexts.wake_check = check;
+    }
+
+    /// The wake check run, where there is one: what waits on memory any
+    /// code may store to, which only a turn's guest code changes, is found
+    /// woken after the turn.
+    pub fn check_wakes(&mut self) {
+        if let Some(check) = self.world.contexts.wake_check {
+            check(self);
+        }
+    }
+
+    /// The bytes of `context`'s slot, none where it has none or is no
+    /// context.
+    #[must_use]
+    pub fn slot_bytes_of(&self, context: ContextId) -> Option<u32> {
+        let contexts = &self.world.contexts;
+        let entry = contexts.entries.get(context.index as usize)?;
+        let slot = match &entry.place {
+            _ if entry.generation != context.generation => return None,
+            Place::Current => self.memory.current_slot()?,
+            Place::Parked(kept) => kept.slot?,
+            Place::Free => return None,
+        };
+        self.memory.slot_size(slot)
+    }
+
+    /// Whether `context` was woken since it was last asked, the wake taken.
+    pub fn take_wake(&mut self, context: ContextId) -> bool {
+        self.world
+            .contexts
+            .living(context)
+            .is_some_and(|entry| core::mem::take(&mut entry.woken))
+    }
+
+    /// Whether the SWI being performed can wait in [`Self::wait_for_wake`]:
+    /// a program's own, performed again once the wait is over.
+    #[must_use]
+    pub fn can_wait_for_wake(&self) -> bool {
+        self.resumable()
+    }
+
+    /// The SWI being performed left to be performed again once [`Self::wake`]
+    /// wakes the current context or the clock reaches `until`: the unwind
+    /// that leaves it, none where it cannot be performed again. Only another
+    /// context's turn ends such a wait, so it is never waited for in place.
+    pub fn wait_for_wake(&mut self, until: Option<u64>) -> Option<Fail> {
+        let current = self.context();
+        // A wake given before the wait began was for what the caller has
+        // already found.
+        self.take_wake(current);
+        self.suspended(Wait::Wake { until }, None)
+    }
+
+    /// As [`Self::wait_for_wake`], for a SWI that has called guest code its
+    /// handler does not call again when it is performed again: those calls
+    /// do not bar its waiting.
+    pub fn wait_for_wake_having_called(&mut self, until: Option<u64>) -> Option<Fail> {
+        self.world.guest_called = false;
+        self.wait_for_wake(until)
     }
 
     /// No SWI, call, interrupt or unwinding in progress.
@@ -469,6 +594,7 @@ impl Os<'_> {
                 contexts.put(ended, Place::Free);
                 contexts.current = index;
                 crate::probe::session::forget(self, gone);
+                self.starts_context_ended(gone);
                 Ok(())
             }
             Err(error) => {

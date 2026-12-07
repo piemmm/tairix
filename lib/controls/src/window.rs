@@ -1073,22 +1073,29 @@ impl TitleBar {
     }
 
     /// Propagate the furniture state to the controls: the size toggle shows
-    /// the next action and is enabled only on a resizable window; the frame
-    /// activation lowers idle contrast on an inactive frame.
+    /// the next action and is enabled only on a resizable window, Close and
+    /// Minimize only where the application supports them, each keeping its
+    /// slot; the frame activation lowers idle contrast on an inactive frame.
     ///
-    /// The size toggle's enablement is set from `resizable` both ways, so a
-    /// window that becomes resizable again gets its toggle back; only the
-    /// enabled flag moves, leaving the control's hover and focus alone.
+    /// Each enablement is set both ways, so a window that regains a command
+    /// gets its control back; only the enabled flag moves, leaving the
+    /// control's hover and focus alone.
     fn apply_furniture(&mut self) {
         let active = self.furniture.activation != WindowActivationState::Inactive;
         let next = self.furniture.size_action();
         for &kind in self.commands.kinds() {
             let control = &mut self.controls[control_index(kind)];
             control.set_active_frame(active);
-            if control.kind() == WindowControlKind::SizeToggle {
-                control.set_size_action(next);
-                control.set_state(control.state().with_enabled(self.furniture.resizable));
-            }
+            let enabled = match kind {
+                WindowControlKind::SizeToggle => {
+                    control.set_size_action(next);
+                    self.furniture.resizable
+                }
+                WindowControlKind::Close => self.furniture.closes,
+                WindowControlKind::Minimize => self.furniture.minimizes,
+                WindowControlKind::PutToBack => continue,
+            };
+            control.set_state(control.state().with_enabled(enabled));
         }
     }
 
@@ -2109,6 +2116,9 @@ impl FrameRim {
 pub struct WindowFrame {
     furniture: WindowFurnitureState,
     title_bar: TitleBar,
+    /// Whether it has a title band at all: one with none is its rim and
+    /// inset alone, moved by nothing of its own.
+    titled: bool,
 }
 
 impl WindowFrame {
@@ -2118,6 +2128,7 @@ impl WindowFrame {
         Self {
             furniture,
             title_bar: TitleBar::new(furniture),
+            titled: true,
         }
     }
 
@@ -2136,6 +2147,7 @@ impl WindowFrame {
         Self {
             furniture,
             title_bar,
+            titled: true,
         }
     }
 
@@ -2149,6 +2161,25 @@ impl WindowFrame {
         Self {
             furniture: title_bar.furniture(),
             title_bar,
+            titled: true,
+        }
+    }
+
+    /// The frame of a window attached to another: the rim and plate alone,
+    /// with no title band and nothing to press, moved and resized by nothing
+    /// of its own.
+    #[must_use]
+    pub fn attached() -> Self {
+        let furniture = WindowFurnitureState {
+            movable: false,
+            closes: false,
+            minimizes: false,
+            ..WindowFurnitureState::active_fixed()
+        };
+        Self {
+            furniture,
+            title_bar: TitleBar::seating(furniture, TitleBarCommands::Empty),
+            titled: false,
         }
     }
 
@@ -2174,6 +2205,18 @@ impl WindowFrame {
     pub fn set_furniture(&mut self, furniture: WindowFurnitureState) {
         self.furniture = furniture;
         self.title_bar.set_furniture(furniture);
+    }
+
+    /// Whether it has a title band.
+    #[must_use]
+    pub const fn titled(&self) -> bool {
+        self.titled
+    }
+
+    /// Give it a title band or take its away: one without is its rim and
+    /// inset alone on every side.
+    pub const fn set_titled(&mut self, titled: bool) {
+        self.titled = titled;
     }
 
     /// A shared reference to the frame's title bar.
@@ -2216,10 +2259,14 @@ impl WindowFrame {
         (border, inset_amt)
     }
 
-    /// This frame's title band height: a window's, or the mini band a tool
-    /// window's commands sit on.
+    /// This frame's title band height: a window's, the mini band a tool
+    /// window's commands sit on, or none.
     fn band_height(&self, scale: Scale, theme: &Theme) -> u32 {
-        TitleBar::height_of(self.title_bar.commands(), scale, theme)
+        if self.titled {
+            TitleBar::height_of(self.title_bar.commands(), scale, theme)
+        } else {
+            0
+        }
     }
 
     /// The left/right/bottom furniture-band thickness around the client.
@@ -2258,7 +2305,11 @@ impl WindowFrame {
         let (border, _) = Self::edges(scale, theme);
         let band = Self::band_inset(scale, theme);
         FrameInsets {
-            top: border.saturating_add(self.band_height(scale, theme)),
+            top: if self.titled {
+                border.saturating_add(self.band_height(scale, theme))
+            } else {
+                band
+            },
             left: band,
             right: band,
             bottom: band,
@@ -2284,8 +2335,12 @@ impl WindowFrame {
         let insets = self.insets(scale, theme);
         let client = scale.scale_length(theme.metrics().control_height).max(1);
         let sides = insets.left.saturating_add(insets.right);
-        let band = TitleBar::min_band_width(self.title_bar.commands(), scale, theme)
-            .saturating_add(border.saturating_mul(2));
+        let band = if self.titled {
+            TitleBar::min_band_width(self.title_bar.commands(), scale, theme)
+                .saturating_add(border.saturating_mul(2))
+        } else {
+            0
+        };
         (
             band.max(sides.saturating_add(client)),
             insets
@@ -2306,8 +2361,8 @@ impl WindowFrame {
     pub fn outer_for_client(&self, client: Rect, scale: Scale, theme: &Theme) -> Rect {
         let insets = self.insets(scale, theme);
         Rect::new(
-            client.left() - to_i32(insets.left),
-            client.top() - to_i32(insets.top),
+            client.left().saturating_sub(to_i32(insets.left)),
+            client.top().saturating_sub(to_i32(insets.top)),
             client
                 .width
                 .saturating_add(insets.left)
@@ -2328,22 +2383,19 @@ impl WindowFrame {
         let (b, _) = Self::edges(scale, theme);
         let title_h = self.band_height(scale, theme);
         let band = Self::band_inset(scale, theme);
+        let top = self.insets(scale, theme).top;
 
         let title_bar = Rect::new(
-            bounds.left() + to_i32(b),
-            bounds.top() + to_i32(b),
+            bounds.left().saturating_add(to_i32(b)),
+            bounds.top().saturating_add(to_i32(b)),
             bounds.width.saturating_sub(b.saturating_mul(2)),
             title_h,
         );
         let client = Rect::new(
-            bounds.left() + to_i32(band),
-            bounds.top() + to_i32(b) + to_i32(title_h),
+            bounds.left().saturating_add(to_i32(band)),
+            bounds.top().saturating_add(to_i32(top)),
             bounds.width.saturating_sub(band.saturating_mul(2)),
-            bounds
-                .height
-                .saturating_sub(b)
-                .saturating_sub(title_h)
-                .saturating_sub(band),
+            bounds.height.saturating_sub(top).saturating_sub(band),
         );
 
         FrameLayout {

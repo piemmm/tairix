@@ -843,9 +843,8 @@ fn shut_closes_from_the_highest_handle_and_a_refused_close_leaves_its_file_open(
 
 /// A buffer the driver names is asked after where guest code answering in
 /// the buffer manager's place exits: the exit is passed on, and BASIC's exit
-/// handler returns the open with nothing in its registers, no file opened,
-/// where a swallowed exit has the open refused for a buffer it then fails to
-/// make.
+/// handler ends BASIC there, as RISC OS 5.30's does, where a swallowed exit
+/// has the open refused for a buffer it then fails to make.
 #[test]
 fn an_exit_met_asking_after_a_named_buffer_is_passed_on() {
     let exits = [
@@ -870,7 +869,7 @@ fn an_exit_met_asking_after_a_named_buffer_is_passed_on() {
         .collect();
     assert_eq!(
         run(&lines, PROCEDURES, b""),
-        ["open ok 0"],
-        "the open left as the exit did"
+        Vec::<String>::new(),
+        "the program ended where the exit was passed on"
     );
 }

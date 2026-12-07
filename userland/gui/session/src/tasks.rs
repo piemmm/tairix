@@ -35,6 +35,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use tairix_abi::window_ipc::StackPlace;
 use tairix_taskbar::{TaskId, Taskbar};
 use tairix_wm::{Compositor, Point, Surface, Window, WindowId};
 
@@ -132,7 +133,7 @@ impl TaskBridge {
         let window = compositor.add_window(origin, surface);
         self.attach(taskbar, window, task, title);
         if let Some(front) = front {
-            compositor.stack_below(window, front);
+            compositor.stack_against(window, front, StackPlace::Behind);
         }
         Some(window)
     }
@@ -194,7 +195,7 @@ impl TaskBridge {
         }
         compositor.set_visible(window, true);
         if let Some(front) = front {
-            compositor.stack_below(window, front);
+            compositor.stack_against(window, front, StackPlace::Behind);
         }
         true
     }

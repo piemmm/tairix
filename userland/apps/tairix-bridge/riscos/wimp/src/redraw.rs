@@ -1,0 +1,501 @@
+//! Redrawing (`plans/RISCOS-EMULATOR.md` §9.3): what of a window's work area
+//! is to be drawn again is asked of its task as `Redraw_Window_Request`, or
+//! drawn by the Wimp itself for a window that redraws itself; the loops
+//! `Wimp_RedrawWindow` and `Wimp_UpdateWindow` begin and `Wimp_GetRectangle`
+//! goes on with draw each rectangle into the window's surface, the graphics
+//! window set to it and the origin set so the task draws in screen units. As
+//! RISC OS 5.30 draws each: the rectangle filter told of it, a redraw's
+//! cleared to the work area's colour, the post-rectangle filter told; the
+//! task given it; then, at its next `Wimp_GetRectangle`, the icons drawn over
+//! what it drew and the post-icon filter told.
+
+use tairix_riscos_kernel::desktop::coord;
+use tairix_riscos_kernel::os::{Fail, Os, Regs};
+use tairix_riscos_kernel::swi::os::SPRITE_OP;
+use tairix_riscos_kernel::swi::sprite_op::{BY_POINTER, SWITCH_TO_SPRITE};
+use tairix_riscos_kernel::swi::X;
+
+use crate::filter::Stage;
+use crate::rect::{Rect, Region};
+use crate::window::{self, flag};
+
+/// The work area colour the Wimp tiles with `tile_1`.
+const TILED: u8 = 1;
+/// What `Wimp_RedrawWindow` and its kin leave in R0 while there is more.
+const MORE: u32 = u32::MAX;
+/// `Wimp_ForceRedraw`'s window naming the whole screen.
+const SCREEN: u32 = u32::MAX;
+/// `Wimp_ForceRedraw`'s part of a window's furniture naming its title bar.
+const TITLE_BAR: u32 = 3;
+
+/// A loop in progress.
+#[derive(Debug)]
+pub(crate) struct Loop {
+    window: u32,
+    /// The window's task, whose handle its filters are given.
+    owner: u32,
+    /// The rectangles still to draw, in screen units.
+    rects: Region,
+    /// The one the task was given, whose icons are drawn once it asks for
+    /// the next.
+    given: Option<Rect>,
+    /// Whether each is cleared before the task is given it.
+    clears: bool,
+    /// What `OS_SpriteOp` 60 gave back, to put output back with.
+    restore: [u32; 4],
+}
+
+impl Loop {
+    /// The window it draws.
+    pub(crate) const fn window(&self) -> u32 {
+        self.window
+    }
+
+    /// The rectangle its task is drawing, the graphics window.
+    pub(crate) const fn given(&self) -> Option<Rect> {
+        self.given
+    }
+}
+
+/// `Wimp_RedrawWindow`: R1's block's window's invalid parts drawn, each in
+/// turn, the first now: R0 non-zero while there is one, the block its
+/// visible area, scroll offsets and the rectangle.
+pub(crate) fn redraw_window(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
+    let handle = os.read_word(regs.r[1])?;
+    let rects = window::with_window(os, handle, |window| {
+        let rects = core::mem::take(&mut window.invalid);
+        on_screen(window, rects)
+    })?;
+    begin(os, regs, handle, rects, true)
+}
+
+/// What of `rects`, in work-area units, window `window` shows, in screen
+/// units.
+fn on_screen(window: &window::Window, mut rects: Region) -> Region {
+    rects.clip(window.visible_work());
+    let (dx, dy) = window.work_to_screen();
+    rects.shift(dx, dy);
+    rects
+}
+
+/// `Wimp_UpdateWindow`: R1's block's window and work-area box, what of the
+/// box shows drawn over, each rectangle in turn.
+pub(crate) fn update_window(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
+    let at = regs.r[1];
+    let mut block = [0; 5];
+    os.read_words(at, &mut block)?;
+    let [handle, x0, y0, x1, y1] = block;
+    let asked = Rect::from_words([x0, y0, x1, y1]);
+    let rects = window::with_window(os, handle, |window| {
+        let mut rects = Region::new();
+        if let Some(shown) = window.visible_work().intersection(asked) {
+            let (dx, dy) = window.work_to_screen();
+            rects.add(shown.moved(dx, dy), window.visible);
+        }
+        rects
+    })?;
+    begin(os, regs, handle, rects, false)
+}
+
+/// `Wimp_BlockCopy`: the box R1 to R4 of window R0's work area copied so
+/// its bottom left lies at R5, R6: what shows of it copied where it lands;
+/// what of the box lands where it is not shown, and what of it was still to
+/// be drawn, left to be drawn again there.
+pub(crate) fn block_copy(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
+    let handle = regs.r[0];
+    let [x0, y0, x1, y1, to_x, to_y] = [1, 2, 3, 4, 5, 6].map(|n| coord(regs.r[n]));
+    let source = Rect::new(x0, y0, x1, y1);
+    let (dx, dy) = (to_x.wrapping_sub(x0), to_y.wrapping_sub(y0));
+    let target = source.moved(dx, dy);
+    let eig = os.desktop_screen().eig;
+    let (surface, shown, origin, visible) = window::with_window(os, handle, |window| {
+        (
+            window.surface,
+            window.visible_work(),
+            window.work_to_screen(),
+            window.visible,
+        )
+    })?;
+    let landed = source
+        .intersection(shown)
+        .and_then(|from| from.moved(dx, dy).intersection(shown));
+    if let (Some(surface), Some(landed)) = (surface, landed) {
+        let to = landed.moved(origin.0, origin.1);
+        crate::filter::copy(os, handle, to, to.moved(-dx, -dy), 1 << eig)?;
+        let pixel = |x: i32, y: i32| {
+            let (x, y) = (
+                (x + origin.0 - visible.x0) >> eig,
+                (visible.y1 - (y + origin.1)) >> eig,
+            );
+            (x.max(0).cast_unsigned(), y.max(0).cast_unsigned())
+        };
+        let from = landed.moved(-dx, -dy);
+        let ((from_x, from_top), (to_left, to_top)) =
+            (pixel(from.x0, from.y1), pixel(landed.x0, landed.y1));
+        let (right, bottom) = pixel(landed.x1, landed.y0);
+        let across = right
+            .saturating_sub(to_left)
+            .min(surface.width.saturating_sub(to_left.max(from_x)));
+        let rows = bottom
+            .saturating_sub(to_top)
+            .min(surface.height.saturating_sub(to_top.max(from_top)));
+        let row = |y: u32, x: u32| surface.pixels() + y * surface.stride() + x * 4;
+        // Rows moving down are copied from the bottom up, so none is
+        // overwritten before it is read.
+        let downwards = to_top > from_top;
+        for n in 0..rows {
+            let n = if downwards { rows - 1 - n } else { n };
+            os.copy_bytes(
+                row(from_top + n, from_x),
+                row(to_top + n, to_left),
+                across * 4,
+            )?;
+        }
+        damaged(os, handle, to)?;
+        shown_in_tree(os, handle, to, dx, dy)?;
+    }
+    window::with_window(os, handle, |window| {
+        let extent = window.extent;
+        let mut redrawn = Region::new();
+        let mut room = match landed {
+            None => redrawn.add(target, extent),
+            Some(landed) => {
+                let mut uncovered = alloc::vec::Vec::new();
+                target.minus(landed, &mut uncovered)
+                    && uncovered.iter().all(|&piece| redrawn.add(piece, extent))
+            }
+        };
+        for &pending in window.invalid.rects() {
+            if let Some(moved) = pending.intersection(source).map(|part| part.moved(dx, dy)) {
+                room &= redrawn.add(moved, extent);
+            }
+        }
+        if !room {
+            redrawn.clear();
+            redrawn.add(target, extent);
+        }
+        for &rect in redrawn.rects() {
+            window.invalid.add(rect, extent);
+        }
+    })
+}
+
+/// What window `handle`, nested, now holds at `to` on the screen, copied
+/// there from `dx`, `dy` back in its work area, shown in its top-level
+/// window where its own content shows; what of it came from where its
+/// content did not show left to be drawn again.
+fn shown_in_tree(os: &mut Os<'_>, handle: u32, to: Rect, dx: i32, dy: i32) -> Result<(), Fail> {
+    let furniture = os.desktop_screen().furniture;
+    let found = crate::with(os, |wimp| {
+        let windows = &mut wimp.windows;
+        let crate::nest::Shows::Within(region) =
+            crate::nest::region_of(windows, handle, furniture)?
+        else {
+            return Some(None);
+        };
+        let window = windows.get_mut(handle)?;
+        let origin = window.work_to_screen();
+        let mut from = Region::new();
+        let _ = from.add(to.moved(-dx, -dy), to.moved(-dx, -dy));
+        if !from.subtract_region(&region) {
+            return None;
+        }
+        from.shift(dx - origin.0, dy - origin.1);
+        let extent = window.extent;
+        for &unshown in from.rects() {
+            window.invalid.add(unshown, extent);
+        }
+        let mut landed = Region::new();
+        let _ = landed.add(to, to);
+        landed.intersect_region(&region).then_some(Some(landed))
+    })?;
+    match found {
+        None => Err(os.no_memory()),
+        Some(None) => Ok(()),
+        Some(Some(landed)) => {
+            for &rect in landed.rects() {
+                crate::nest::composite_rect(os, handle, rect)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// `Wimp_GetRectangle`: the loop in progress on to its next rectangle, R0
+/// nought once it has drawn its last.
+pub(crate) fn get_rectangle(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
+    next(os, regs, regs.r[1])
+}
+
+/// A loop over `rects` of window `handle` begun, a previous one ended first;
+/// a nested window's kept to where its own content shows.
+fn begin(
+    os: &mut Os<'_>,
+    regs: &mut Regs,
+    handle: u32,
+    mut rects: Region,
+    clears: bool,
+) -> Result<(), Fail> {
+    end(os)?;
+    let furniture = os.desktop_screen().furniture;
+    let region = crate::with(os, |wimp| {
+        crate::nest::region_of(&wimp.windows, handle, furniture)
+    })?;
+    match region {
+        Some(crate::nest::Shows::Within(region)) if !rects.intersect_region(&region) => {
+            return Err(os.no_memory())
+        }
+        Some(_) => {}
+        None => return Err(os.no_memory()),
+    }
+    let at = regs.r[1];
+    let (visible, scroll, surface, owner) = window::with_window(os, handle, |window| {
+        (window.visible, window.scroll, window.surface, window.owner)
+    })?;
+    let [x0, y0, x1, y1] = visible.words();
+    os.write_words(
+        at + 4,
+        &[
+            x0,
+            y0,
+            x1,
+            y1,
+            scroll.0.cast_unsigned(),
+            scroll.1.cast_unsigned(),
+        ],
+    )?;
+    let Some(surface) = surface.filter(|_| !rects.is_empty()) else {
+        regs.r[0] = 0;
+        return Ok(());
+    };
+    let mut switch = Regs::default();
+    switch.r[..4].copy_from_slice(&[
+        BY_POINTER | SWITCH_TO_SPRITE,
+        surface.base,
+        surface.sprite(),
+        0,
+    ]);
+    os.perform(X | SPRITE_OP, &mut switch)?;
+    let restore = [switch.r[0], switch.r[1], switch.r[2], switch.r[3]];
+    crate::with(os, |wimp| {
+        wimp.redrawing = Some(Loop {
+            window: handle,
+            owner,
+            rects,
+            given: None,
+            clears,
+            restore,
+        });
+    })?;
+    let [ox, oy] = [visible.x0.wrapping_neg(), visible.y0.wrapping_neg()];
+    vdu_point(os, 29, ox, oy)?;
+    next(os, regs, at)
+}
+
+/// The loop in progress on to its next rectangle, the icons of the one the
+/// task was given drawn first: R0 non-zero and the rectangle in the block at
+/// `at`, or nought and output back where it was.
+fn next(os: &mut Os<'_>, regs: &mut Regs, at: u32) -> Result<(), Fail> {
+    let step = crate::with(os, |wimp| {
+        let running = wimp.redrawing.as_mut()?;
+        Some((
+            running.window,
+            running.owner,
+            running.given.take(),
+            running.rects.take_first(),
+            running.clears,
+        ))
+    })?;
+    let Some((handle, owner, given, rect, clears)) = step else {
+        regs.r[0] = 0;
+        return Ok(());
+    };
+    if let Some(given) = given {
+        crate::render::icons(os, handle, given)?;
+        crate::filter::rectangle(os, Stage::Icons, handle, owner, given)?;
+        crate::nest::composite_rect(os, handle, given)?;
+    }
+    let Some(rect) = rect else {
+        end(os)?;
+        regs.r[0] = 0;
+        return Ok(());
+    };
+    crate::filter::rectangle(os, Stage::Begun, handle, owner, rect)?;
+    crate::render::graphics_window(os, rect)?;
+    damaged(os, handle, rect)?;
+    if clears {
+        draw_background(os, handle, rect)?;
+    }
+    crate::filter::rectangle(os, Stage::Background, handle, owner, rect)?;
+    crate::with(os, |wimp| {
+        if let Some(running) = wimp
+            .redrawing
+            .as_mut()
+            .filter(|running| running.window == handle)
+        {
+            running.given = Some(rect);
+        }
+    })?;
+    os.write_words(at + 28, &rect.words())?;
+    regs.r[0] = MORE;
+    Ok(())
+}
+
+/// The rows of window `handle`'s surface that `rect`, in screen units,
+/// covers marked drawn on for the desktop.
+fn damaged(os: &mut Os<'_>, handle: u32, rect: Rect) -> Result<(), Fail> {
+    let eig = os.desktop_screen().eig;
+    window::with_window(os, handle, |window| {
+        let top = window.visible.y1;
+        let first = (top - rect.y1).max(0) >> eig;
+        let end = ((top - rect.y0).max(0) + (1 << eig) - 1) >> eig;
+        let rows = window.damaged.len();
+        let range =
+            (first.cast_unsigned() as usize).min(rows)..(end.cast_unsigned() as usize).min(rows);
+        window.damaged.set_range(range, true);
+    })
+}
+
+/// Window `handle`'s background drawn in `rect`, the graphics window, output
+/// already its surface's: tiled where its colour is 1 and the pools hold
+/// `tile_1`.
+fn draw_background(os: &mut Os<'_>, handle: u32, rect: Rect) -> Result<(), Fail> {
+    let (background, origin) = window::with_window(os, handle, |window| {
+        (window.work_area_colour(), window.work_to_screen())
+    })?;
+    let Some(background) = background else {
+        return Ok(());
+    };
+    if background == TILED && crate::render::tile(os, rect, origin)? {
+        return Ok(());
+    }
+    crate::colour::set(os, 0x80 | u32::from(background))?;
+    os.write_text(&[16])
+}
+
+/// The loop in progress ended where it draws window `handle`, whose surface
+/// is about to go or change, so no output is left drawing into it.
+pub(crate) fn end_for(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
+    let drawing = crate::with(os, |wimp| {
+        wimp.redrawing
+            .as_ref()
+            .is_some_and(|running| running.window == handle)
+    })?;
+    if drawing {
+        end(os)?;
+    }
+    Ok(())
+}
+
+/// The loop in progress, if any, ended: output put back where it was, and
+/// what a nested window drew in the rectangle it was given shown, though
+/// its icons were never drawn there, as RISC OS shows it.
+pub(crate) fn end(os: &mut Os<'_>) -> Result<(), Fail> {
+    let Some(running) = crate::with(os, |wimp| wimp.redrawing.take())? else {
+        return Ok(());
+    };
+    let mut back = Regs::default();
+    back.r[..4].copy_from_slice(&running.restore);
+    os.perform(X | SPRITE_OP, &mut back)?;
+    match running.given {
+        Some(given) if crate::with(os, |wimp| wimp.windows.get(running.window).is_some())? => {
+            crate::nest::composite_rect(os, running.window, given)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `VDU code, x; y;`.
+fn vdu_point(os: &mut Os<'_>, code: u8, x: i32, y: i32) -> Result<(), Fail> {
+    let ([x0, x1], [y0, y1]) = (crate::render::coordinate(x), crate::render::coordinate(y));
+    os.write_text(&[code, x0, x1, y0, y1])
+}
+
+/// `Wimp_ForceRedraw`: R1 to R4's box of window R0, in work-area units, or
+/// of the whole screen, in screen units, for -1, to be drawn again; with R1
+/// `TASK` and R2 3, the window's title bar, its title read again. An
+/// indirected title is in its task's memory, so another task's call leaves
+/// it to its task's next poll, which reads it.
+pub(crate) fn force_redraw(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
+    if regs.r[1] == crate::task::TASK && regs.r[2] == TITLE_BAR {
+        let owner = window::with_window(os, regs.r[0], |window| window.owner)?;
+        if crate::caller_task(os)? != Some(owner) {
+            return Ok(());
+        }
+        return crate::shown::refresh_titles(os, owner);
+    }
+    let asked = Rect::from_words([regs.r[1], regs.r[2], regs.r[3], regs.r[4]]);
+    if regs.r[0] == SCREEN {
+        return crate::with(os, |wimp| {
+            for window in wimp.windows.all_mut().filter(|window| window.is_open()) {
+                let (dx, dy) = window.work_to_screen();
+                if let Some(over) = asked.intersection(window.visible) {
+                    let extent = window.extent;
+                    window.invalid.add(over.moved(-dx, -dy), extent);
+                }
+            }
+        });
+    }
+    window::with_window(os, regs.r[0], |window| {
+        let extent = window.extent;
+        window.invalid.add(asked, extent);
+    })
+}
+
+/// Every open window wholly to be drawn again: a change of the palette or
+/// the mode.
+pub(crate) fn all(os: &mut Os<'_>) -> Result<(), Fail> {
+    crate::with(os, |wimp| {
+        for window in wimp.windows.all_mut().filter(|window| window.is_open()) {
+            let (shown, extent) = (window.visible_work(), window.extent);
+            window.invalid.add(shown, extent);
+        }
+    })
+}
+
+/// Window `handle`, one that redraws itself, drawn where it is invalid by
+/// the Wimp alone, in its task's context so its icons' data is there.
+pub(crate) fn draw_itself(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
+    let rects = window::with_window(os, handle, |window| {
+        let rects = core::mem::take(&mut window.invalid);
+        on_screen(window, rects)
+    })?;
+    drawn_by_wimp(os, handle, rects)
+}
+
+/// What of `rect`, in work-area units, window `handle` shows drawn again by
+/// the Wimp alone, as a redraw draws it, in its task's context; nothing
+/// where its task is in a loop of its own, which this would end, the box then
+/// left to its next.
+pub(crate) fn draw_box(os: &mut Os<'_>, handle: u32, rect: Rect) -> Result<(), Fail> {
+    if crate::with(os, |wimp| wimp.redrawing.is_some())? {
+        return window::with_window(os, handle, |window| {
+            let extent = window.extent;
+            window.invalid.add(rect, extent);
+        });
+    }
+    let rects = window::with_window(os, handle, |window| {
+        let mut rects = Region::new();
+        rects.add(rect, window.extent);
+        on_screen(window, rects)
+    })?;
+    drawn_by_wimp(os, handle, rects)
+}
+
+/// Window `handle`'s `rects`, in screen units, drawn by the Wimp alone.
+fn drawn_by_wimp(os: &mut Os<'_>, handle: u32, rects: Region) -> Result<(), Fail> {
+    let block = crate::with(os, |wimp| wimp.scratch)?;
+    let mut regs = Regs::default();
+    regs.r[1] = block;
+    os.write_word(block, handle)?;
+    begin(os, &mut regs, handle, rects, true)?;
+    while regs.r[0] != 0 {
+        get_rectangle(os, &mut regs)?;
+    }
+    Ok(())
+}
+
+/// Whether a window of `flags` is one the Wimp draws itself.
+pub(crate) const fn draws_itself(flags: u32) -> bool {
+    flags & flag::AUTO_REDRAW != 0
+}

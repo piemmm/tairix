@@ -13,7 +13,7 @@ use tairix_riscos_kernel::memory::Shared;
 use tairix_riscos_kernel::relay::Side;
 
 use super::*;
-use crate::protocol::{Ending, Error, Flash, WAITING_MOST};
+use crate::protocol::{Ending, Error, Flash, CONTEXTS_MOST, WAITING_MOST};
 use crate::ring::RING_BYTES;
 
 const SCREEN: Screen = Screen {
@@ -90,15 +90,20 @@ fn an_honest_session_is_believed_whole() {
 }
 
 #[test]
-fn the_contexts_running_are_reported_by_their_lines() {
+fn the_contexts_running_are_reported_in_order() {
     let mut front = launched(&[b"BASIC", b"Run HostFS::Disc.$.prog"]);
     let ended = Event::Ended {
         context: 1,
         ending: Ending::Quit,
     };
     assert_eq!(front.believe(&ended), Ok(None));
+    let started = Event::Started {
+        context: 3,
+        line: b"Run Child",
+    };
+    assert_eq!(front.believe(&started), Ok(None));
     let running: Vec<_> = front.running().collect();
-    assert_eq!(running, [(2, &b"Run HostFS::Disc.$.prog"[..])]);
+    assert_eq!(running, [2, 3]);
     let why = Why::Unbelievable(Unbelievable("a context parked on a second relay"));
     assert_eq!(why.reason(), "a context parked on a second relay");
     assert_eq!(
@@ -418,7 +423,95 @@ fn the_session_s_own_relay_is_believed_before_any_launch() {
 }
 
 #[test]
-fn the_room_a_launch_s_events_need_is_held_as_it_is_asked() {
+fn a_context_the_guest_starts_is_followed_as_a_launched_one_within_the_session_s_bound() {
+    let mut front = launched(&[b"BASIC"]);
+    let started = |context| Event::Started {
+        context,
+        line: b"Run Child",
+    };
+    assert!(
+        front.believe(&started(1)).is_err(),
+        "numbered as one made before"
+    );
+    assert_eq!(front.believe(&started(2)), Ok(None));
+    let screen = Event::Screen {
+        context: 2,
+        screen: SCREEN,
+    };
+    assert_eq!(front.believe(&screen), Ok(None));
+    let most = Context::try_from(CONTEXTS_MOST).expect("a context");
+    for context in 3..=most {
+        assert_eq!(front.believe(&started(context)), Ok(None), "{context}");
+    }
+    assert_eq!(
+        front.believe(&started(most + 1)),
+        Err(Unbelievable("more contexts than a session runs"))
+    );
+    assert_eq!(front.running().count(), CONTEXTS_MOST);
+}
+
+/// Window `window` of context 1, with windows `children` nested in it.
+fn window_with(window: u32, children: &[u32]) -> (Vec<u8>, impl Fn(&[u8]) -> Event<'_>) {
+    let views: Vec<_> = children
+        .iter()
+        .map(|&handle| tairix_riscos_kernel::desktop::NestedView {
+            handle,
+            in_front: u32::MAX,
+            outline: [0, 0, 80, 80],
+            visible: [4, 4, 76, 60],
+            scroll: [0, 0],
+            extent: [0, -400, 400, 0],
+            furniture: 0,
+            focused: false,
+            title: b"",
+            ring: &[],
+        })
+        .collect();
+    let bytes = crate::protocol::Nested::encode(&views).expect("memory");
+    (bytes, move |bytes| Event::Window {
+        context: 1,
+        window,
+        shown: crate::protocol::WindowShown {
+            visible: [0, 0, 640, 480],
+            scroll: [0, 0],
+            extent: [0, -1000, 1000, 0],
+            furniture: 0,
+            bordered: true,
+            title: b"",
+            pixels: [320, 240],
+            in_front: u32::MAX,
+            caret: None,
+            answered: 0,
+            nested: crate::protocol::Nested::of(bytes).expect("encoded"),
+        },
+    })
+}
+
+#[test]
+fn a_window_nested_in_a_shown_one_may_be_asked_of_while_it_is_shown_there() {
+    let mut front = launched(&[b"BASIC"]);
+    let (bytes, shown) = window_with(7, &[8, 9]);
+    assert_eq!(front.believe(&shown(&bytes)), Ok(None));
+    assert!(front.shows(7) && front.shows(8) && front.shows(9));
+    assert!(!front.shows(10), "never shown");
+    let (fewer, restated) = window_with(7, &[9]);
+    assert_eq!(front.believe(&restated(&fewer)), Ok(None));
+    assert!(!front.shows(8), "no longer nested there");
+    assert!(front.shows(9));
+    let (itself, nested_in_itself) = window_with(7, &[7]);
+    assert!(front.believe(&nested_in_itself(&itself)).is_err());
+    let (alone, other) = window_with(11, &[7]);
+    assert!(
+        front.believe(&other(&alone)).is_err(),
+        "a window shown alone named nested in another"
+    );
+    assert!(front.shows(9), "a refusal changed nothing");
+    assert_eq!(front.believe(&Event::WindowGone { window: 7 }), Ok(None));
+    assert!(!front.shows(7) && !front.shows(9), "gone with its window");
+}
+
+#[test]
+fn the_room_every_context_s_events_need_is_held_from_the_start() {
     assert!(
         refusing_after(0, Front::new).is_none(),
         "no room for the session's own relay"
@@ -438,6 +531,12 @@ fn the_room_a_launch_s_events_need_is_held_as_it_is_asked() {
             context,
         })
         .collect();
+    let started = 21..=40;
+    events.extend(started.clone().map(|context| Event::Started {
+        context,
+        line: b"Run Child",
+    }));
+    let contexts = contexts.chain(started);
     let relay = |serial, context, parked| Event::Relay {
         serial,
         context,
@@ -508,6 +607,43 @@ fn only_the_boot_s_context_tells_boot_failures() {
 }
 
 #[test]
+fn a_screen_out_of_sight_is_shown_again_only_by_a_screen_told_afresh() {
+    let mut front = launched(&[b"BASIC"]);
+    let unshown = Event::Unshown { context: 1 };
+    assert_eq!(front.believe(&unshown), Ok(None));
+    assert!(front.believe(&unshown).is_err(), "out of sight once");
+    let cursor = Event::Cursor {
+        context: 1,
+        cursor: None,
+    };
+    assert!(
+        front.believe(&cursor).is_err(),
+        "nothing drawn over no screen"
+    );
+    let screen = Event::Screen {
+        context: 1,
+        screen: SCREEN,
+    };
+    assert_eq!(front.believe(&screen), Ok(None));
+    assert_eq!(front.believe(&cursor), Ok(None));
+    assert!(
+        front.believe(&Event::Unshown { context: 2 }).is_err(),
+        "a context not running"
+    );
+}
+
+#[test]
+fn a_command_window_title_is_believed_of_a_running_context_alone() {
+    let mut front = launched(&[b"BASIC"]);
+    let titled = |context| Event::Titled {
+        context,
+        title: b"Catalogue",
+    };
+    assert_eq!(front.believe(&titled(1)), Ok(None));
+    assert!(front.believe(&titled(2)).is_err());
+}
+
+#[test]
 fn a_cursor_is_believed_only_within_a_screen_told() {
     let mut front = launched(&[b"BASIC"]);
     let within = Cursor {
@@ -549,9 +685,10 @@ fn a_cursor_is_believed_only_within_a_screen_told() {
         context: 1,
         shown: true,
     };
-    assert!(
-        unscreened.believe(&hourglass).is_err(),
-        "an hourglass is drawn over one"
+    assert_eq!(
+        unscreened.believe(&hourglass),
+        Ok(None),
+        "an hourglass is its program's, its screen shown or not"
     );
     assert_eq!(front.believe(&hourglass), Ok(None));
     let elsewhere = Event::Hourglass {

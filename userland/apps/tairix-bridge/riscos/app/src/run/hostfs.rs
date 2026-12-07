@@ -8,6 +8,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
+use tairix_abi::ProcId;
+use tairix_riscos_filing::hostfs::protocol::Refusal;
 use tairix_riscos_filing::hostfs::server::Server;
 use tairix_rt::sync::WorkerWake;
 use tairix_rt::work::Worker;
@@ -35,12 +37,15 @@ const JOBS: usize = 8;
 
 /// A job.
 pub enum Job {
-    /// A HostFS request.
+    /// A HostFS request: a directory a reveal names given a location minted
+    /// to `desktop`, none where the front end has no desktop to ask.
     Relay {
         /// Its serial.
         serial: u32,
         /// The request.
         request: Vec<u8>,
+        /// The desktop's session.
+        desktop: Option<ProcId>,
     },
     /// A launch delivered to the session: the job holds what it runs until
     /// it is done.
@@ -54,12 +59,15 @@ pub enum Job {
 
 /// What a job came to.
 pub enum Done {
-    /// The reply to relay `serial`, none once the session has ended.
+    /// The reply to relay `serial`, none once the session has ended, and the
+    /// location a reveal's directory was minted as, for the desktop to show.
     Relayed {
         /// Its serial.
         serial: u32,
         /// The reply.
         reply: Option<Vec<u8>>,
+        /// The location.
+        revealed: Option<u64>,
     },
     /// A launch delivered, or why not.
     Delivered(Result<Delivered, String>),
@@ -69,14 +77,29 @@ pub enum Done {
 
 fn serve(server: &mut Option<Box<Server<Dir>>>, job: &mut Job) -> Done {
     match job {
-        Job::Relay { serial, request } => Done::Relayed {
-            serial: *serial,
-            reply: server.as_mut().map(|server| {
+        Job::Relay {
+            serial,
+            request,
+            desktop,
+        } => {
+            let mut revealed = None;
+            let reply = server.as_mut().map(|server| {
                 let mut reply = Vec::new();
-                server.serve(request, &mut reply);
+                server.serve_revealing(request, &mut reply, &mut |dir| {
+                    let to = desktop.ok_or(Refusal::Failed)?;
+                    let location =
+                        tairix_rt::fd_grant_location(dir.fd(), to).map_err(|_| Refusal::Failed)?;
+                    revealed = Some(location);
+                    Ok(())
+                });
                 reply
-            }),
-        },
+            });
+            Done::Relayed {
+                serial: *serial,
+                reply,
+                revealed,
+            }
+        }
         Job::Deliver { launch } => Done::Delivered(match (server.as_mut(), launch.take()) {
             (Some(server), Some(launch)) => deliver(server, launch, true, false),
             (None, _) => Err(String::from("its session has ended")),

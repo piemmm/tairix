@@ -1,0 +1,386 @@
+//! What the Window Manager's tests share: a session with its modules, SWIs
+//! the host performs, and a task of the host's own.
+
+#![allow(dead_code, reason = "each test crate uses its own part")]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::LazyLock;
+
+use tairix_fscopy::fixture::Tree;
+use tairix_riscos_filing::session::{modules_with, session, Session, Setup, SLOT_BYTES};
+use tairix_riscos_kernel::desktop::error_box::ErrorBox;
+use tairix_riscos_kernel::module::Builtin;
+use tairix_riscos_kernel::os::{Fail, Os, Regs};
+use tairix_riscos_kernel::swi::os::DYNAMIC_AREA;
+use tairix_riscos_kernel::swi::{wimp, X};
+
+/// FileSwitch's modules, the VDU drivers', the Window Manager and BASIC.
+pub static MODULES: LazyLock<Vec<&'static Builtin>> = LazyLock::new(|| {
+    modules_with(&[
+        &tairix_riscos_vdu::MODULES,
+        &tairix_riscos_wimp::MODULES,
+        &tairix_riscos_basic::MODULES,
+    ])
+});
+
+/// FileSwitch's modules, the VDU drivers', the Window Manager and the Font
+/// Manager.
+pub static FONT_MODULES: LazyLock<Vec<&'static Builtin>> = LazyLock::new(|| {
+    modules_with(&[
+        &tairix_riscos_vdu::MODULES,
+        &tairix_riscos_wimp::MODULES,
+        &tairix_riscos_font::MODULES,
+    ])
+});
+
+pub use tairix_riscos_kernel::desktop::wimp::TASK;
+pub const VERSION: u32 = 587;
+pub const BLOCK: u32 = 0x9000;
+pub const NAME: u32 = 0x9300;
+pub const LIST: u32 = 0x9400;
+pub const NULLS_MASKED: u32 = 1;
+/// More sends than the Wimp's queue takes from a task that never polls.
+pub const SENDS_MOST: usize = 100_000;
+/// The refusal of a call made where it cannot be: also what a poll the
+/// host performs gives where the task would have to wait.
+pub const NOT_HERE: u32 = 0x281;
+
+pub fn wimp_session() -> Session {
+    session_of(&MODULES, None)
+}
+
+/// A session of `modules` with the VDU drivers, and `disc` as its HostFS
+/// disc where it is given one.
+pub fn session_of(modules: &'static [&'static Builtin], disc: Option<&Tree>) -> Session {
+    session(&Setup {
+        vdu: Some(tairix_riscos_vdu::DRIVERS),
+        modules,
+        bytes: SLOT_BYTES,
+        keys: &[],
+        disc,
+    })
+}
+
+/// A session of [`FONT_MODULES`] with `disc` as its HostFS disc where it is
+/// given one, its font service answering every face.
+pub fn font_session(disc: Option<&Tree>) -> Session {
+    let s = session_of(&FONT_MODULES, disc);
+    s.serve_fonts(Box::new(tairix_riscos_font::build::square_faces));
+    s
+}
+
+/// The boxes the desktop was asked to show, each answered by `answer`.
+pub fn answering(s: &Session, answer: u8) -> Rc<RefCell<Vec<ErrorBox>>> {
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let kept = Rc::clone(&asked);
+    s.serve_desktop(Box::new(move |request, reply| {
+        kept.borrow_mut()
+            .push(ErrorBox::decode(request).expect("a box"));
+        reply.push(answer);
+        true
+    }));
+    asked
+}
+
+/// An error block's number and text.
+pub fn refusal(os: &mut Os<'_>, block: u32) -> (u32, String) {
+    let number = os.read_word(block).expect("its number");
+    let (text, _) = os.read_until(block + 4, 256, |b| b == 0).expect("its text");
+    (number, String::from_utf8_lossy(&text).into_owned())
+}
+
+/// SWI `number` with R0 onwards `low`, performed by the host: the registers
+/// it leaves, or its refusal.
+pub fn swi(s: &mut Session, number: u32, low: &[u32]) -> Result<Regs, (u32, String)> {
+    let mut regs = Regs::default();
+    regs.r[..low.len()].copy_from_slice(low);
+    let mut os = s.kernel.os();
+    match os.perform(X | number, &mut regs) {
+        Ok(()) => Ok(regs),
+        Err(Fail::Error(block)) => Err(refusal(&mut os, block)),
+        Err(other) => panic!("SWI {number:#X}: {other:?}"),
+    }
+}
+
+/// The bytes of the RMA in use, the message files MessageTrans keeps aside
+/// apart: they are loaded as first used, which no module's own claims are.
+pub fn rma_used(s: &mut Session) -> u32 {
+    use tairix_riscos_kernel::swi::os::{MODULE, READ_DYNAMIC_AREA};
+    let free = swi(s, MODULE, &[5]).expect("described").r[3];
+    let size = swi(s, READ_DYNAMIC_AREA, &[1]).expect("the RMA").r[1];
+    let files = s.kernel.os().message_files().expect("the files");
+    size - free - files.iter().map(|&(_, bytes)| bytes).sum::<u32>()
+}
+
+/// [`swi`], its refusal's number alone.
+pub fn swi_number(s: &mut Session, number: u32, low: &[u32]) -> Result<Regs, u32> {
+    swi(s, number, low).map_err(|(number, _)| number)
+}
+
+/// A task of the host's context named `name` taking `list`'s messages, R3 0
+/// for none: its handle.
+pub fn initialise(s: &mut Session, name: &str, list: Option<&[u32]>) -> u32 {
+    let mut os = s.kernel.os();
+    os.write_terminated(NAME, name.as_bytes(), 0, 64)
+        .expect("the name");
+    let r3 = list.map_or(0, |numbers| {
+        let mut words = numbers.to_vec();
+        words.push(0);
+        os.write_words(LIST, &words).expect("the list");
+        LIST
+    });
+    let regs = swi(s, wimp::INITIALISE, &[310, TASK, NAME, r3]).expect("a task");
+    assert_eq!(regs.r[0], VERSION);
+    regs.r[1]
+}
+
+/// The first eight words of the block at [`BLOCK`].
+pub fn block(s: &mut Session) -> [u32; 8] {
+    let mut words = [0; 8];
+    s.kernel
+        .os()
+        .read_words(BLOCK, &mut words)
+        .expect("the block");
+    words
+}
+
+/// What a poll with `mask` gives at once: its reason and the block's first
+/// words; [`NOT_HERE`] where the task would have to wait for it.
+pub fn poll(s: &mut Session, mask: u32) -> Result<(u32, [u32; 8]), u32> {
+    let regs = swi_number(s, wimp::POLL, &[mask, BLOCK])?;
+    Ok((regs.r[0], block(s)))
+}
+
+/// The reasons and first words of everything a poll with `mask` gives before
+/// it would have to wait.
+pub fn drained_with(s: &mut Session, mask: u32) -> Vec<(u32, [u32; 8])> {
+    let mut given = Vec::new();
+    loop {
+        match poll(s, mask) {
+            Ok(event) => given.push(event),
+            Err(NOT_HERE) => return given,
+            Err(other) => panic!("polled: {other:#X}"),
+        }
+    }
+}
+
+/// The surface the Wimp holds window `handle`'s work area in, the only
+/// window open: its base, and its pixels across and down.
+pub fn surface(s: &mut Session) -> (u32, u32, u32) {
+    let mut found = None;
+    let mut area = u32::MAX;
+    loop {
+        area = swi(s, DYNAMIC_AREA, &[3, area]).expect("enumerated").r[1];
+        if area == u32::MAX {
+            break;
+        }
+        let info = swi(s, DYNAMIC_AREA, &[2, area]).expect("read");
+        let (title, _) = s
+            .kernel
+            .os()
+            .read_until(info.r[8], 32, |b| b == 0)
+            .expect("its title");
+        if title == b"Wimp window" {
+            assert!(found.is_none(), "one window's surface");
+            found = Some(info.r[3]);
+        }
+    }
+    let base = found.expect("a surface");
+    let mut sprite = [0; 7];
+    s.kernel
+        .os()
+        .read_words(base + 16, &mut sprite)
+        .expect("its sprite");
+    (base, sprite[4] + 1, sprite[5] + 1)
+}
+
+/// The pixel at `x` across and `y` down the only window's surface, &BBGGRR.
+pub fn pixel(s: &mut Session, x: u32, y: u32) -> u32 {
+    let (base, width, _) = surface(s);
+    s.kernel
+        .os()
+        .read_word(base + 16 + 44 + 4 * (y * width + x))
+        .expect("a pixel")
+}
+
+/// A user sprite area of sprites with no palette, the Wimp plotting them.
+pub mod sprites {
+    use super::{swi, Session};
+    use tairix_riscos_kernel::swi::os::SPRITE_OP;
+    use tairix_riscos_kernel::swi::wimp;
+
+    pub const AREA: u32 = 0xC000;
+    const AREA_BYTES: u32 = 0x4000;
+    pub const NAME_AT: u32 = 0xBF00;
+    pub const SCALE_AT: u32 = 0xBE00;
+    pub const TABLE_AT: u32 = 0xBC00;
+    /// What the table is cleared to, so its end shows.
+    pub const CLEARED: u8 = 0xEE;
+
+    /// An area at [`AREA`] holding `one`, `two`, `four` and `eight`, eight
+    /// pixels each way, in modes 0, 8, 12 and 15.
+    pub fn with_sprites(s: &mut Session) {
+        s.kernel
+            .os()
+            .write_words(AREA, &[AREA_BYTES, 0, 16, 16])
+            .expect("the area's header");
+        for (name, mode) in [(&b"one"[..], 0), (b"two", 8), (b"four", 12), (b"eight", 15)] {
+            named(s, name);
+            swi(s, SPRITE_OP, &[0x10F, AREA, NAME_AT, 0, 8, 8, mode]).expect("made");
+        }
+    }
+
+    /// `name` at [`NAME_AT`].
+    pub fn named(s: &mut Session, name: &[u8]) {
+        s.kernel
+            .os()
+            .write_terminated(NAME_AT, name, 0, 12)
+            .expect("the name");
+    }
+
+    /// `Wimp_ReadPixTrans` of sprite `name`: the scale factors and the
+    /// table's first `count` bytes and the one after them.
+    pub fn pix_trans(s: &mut Session, name: &[u8], count: usize) -> ([u32; 4], Vec<u8>) {
+        named(s, name);
+        s.kernel
+            .os()
+            .write_bytes(TABLE_AT, &[CLEARED; 257])
+            .expect("cleared");
+        swi(
+            s,
+            wimp::READ_PIX_TRANS,
+            &[0x100, AREA, NAME_AT, 0, 0, 0, SCALE_AT, TABLE_AT],
+        )
+        .expect("read");
+        let mut scale = [0; 4];
+        s.kernel
+            .os()
+            .read_words(SCALE_AT, &mut scale)
+            .expect("read");
+        let table = s.kernel.os().read_vec(TABLE_AT, count + 1).expect("read");
+        (scale, table)
+    }
+}
+
+/// Template files made here, as the PRM lays them out.
+pub mod template {
+    /// A pointer to no indirected item.
+    pub const NONE: u32 = u32::MAX;
+
+    /// A window block of the title and `icons` given.
+    pub fn window(title_flags: u32, title: [u32; 3], icons: &[[u32; 8]]) -> Vec<u8> {
+        let mut words: Vec<u32> = vec![
+            100,
+            100,
+            500,
+            400,
+            0,
+            0,
+            NONE,
+            0xFF00_0002,
+            u32::from_le_bytes([7, 2, 7, 1]),
+            u32::from_le_bytes([3, 1, 12, 0]),
+            0,
+            (-1000i32).cast_unsigned(),
+            1000,
+            0,
+            title_flags,
+            0x3000,
+            1,
+            0,
+            title[0],
+            title[1],
+            title[2],
+            u32::try_from(icons.len()).expect("a count"),
+        ];
+        words.extend(icons.iter().flatten());
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// A twelve-byte name, ended by a carriage return.
+    pub fn named(name: &[u8]) -> [u8; 12] {
+        let mut bytes = [0; 12];
+        bytes[..name.len()].copy_from_slice(name);
+        bytes[name.len()] = 13;
+        bytes
+    }
+
+    pub fn title(text: &[u8]) -> [u32; 3] {
+        let bytes = named(text);
+        [0, 1, 2].map(|n| u32::from_le_bytes(bytes[4 * n..4 * n + 4].try_into().expect("a word")))
+    }
+
+    /// A template file of `entries` — each a name, a type and its data — and a
+    /// font table of `fonts`.
+    pub fn template(entries: &[(&[u8], u32, Vec<u8>)], fonts: &[&[u8]]) -> Vec<u8> {
+        let index_end = 16 + 24 * entries.len() + 4;
+        let mut file = vec![0u8; index_end];
+        let mut at = index_end;
+        for (n, (name, kind, data)) in entries.iter().enumerate() {
+            let entry = 16 + 24 * n;
+            file[entry..entry + 4]
+                .copy_from_slice(&u32::try_from(at).expect("a place").to_le_bytes());
+            file[entry + 4..entry + 8]
+                .copy_from_slice(&u32::try_from(data.len()).expect("a size").to_le_bytes());
+            file[entry + 8..entry + 12].copy_from_slice(&kind.to_le_bytes());
+            file[entry + 12..entry + 24].copy_from_slice(&named(name));
+            at += data.len();
+        }
+        for (_, _, data) in entries {
+            file.extend_from_slice(data);
+        }
+        let table = u32::try_from(file.len()).expect("a place");
+        file[..4].copy_from_slice(&if fonts.is_empty() { NONE } else { table }.to_le_bytes());
+        for name in fonts {
+            let mut font = vec![0u8; 48];
+            font[..4].copy_from_slice(&(12u32 * 16).to_le_bytes());
+            font[4..8].copy_from_slice(&(12u32 * 16).to_le_bytes());
+            font[8..8 + name.len()].copy_from_slice(name);
+            font[8 + name.len()] = 13;
+            file.extend_from_slice(&font);
+        }
+        file
+    }
+
+    /// The first probe's file: `main`, `info` and `mainx`; `info` an indirected
+    /// title and two icons, the second in font 1.
+    pub fn probed() -> Vec<u8> {
+        let main = window(0x0700_0019, title(b"Main"), &[]);
+        let mainx = window(0x0700_0019, title(b"Mainx"), &[]);
+        let (validation, text, heading, font_text) = (152u32, 156u32, 172u32, 192u32);
+        let icons = [
+            [
+                10,
+                (-60i32).cast_unsigned(),
+                200,
+                (-20i32).cast_unsigned(),
+                0x0700_3119,
+                text,
+                validation,
+                16,
+            ],
+            [
+                10,
+                (-110i32).cast_unsigned(),
+                200,
+                (-70i32).cast_unsigned(),
+                0x0100_0159,
+                font_text,
+                NONE,
+                8,
+            ],
+        ];
+        let mut info = window(0x0700_0119, [heading, NONE, 20], &icons);
+        let mut data = vec![0u8; 48];
+        data[0..3].copy_from_slice(b"R2\r");
+        data[4..10].copy_from_slice(b"Hello\r");
+        data[20..32].copy_from_slice(b"Information\r");
+        data[40..45].copy_from_slice(b"Font\r");
+        info.extend_from_slice(&data);
+        template(
+            &[(b"main", 1, main), (b"info", 1, info), (b"mainx", 1, mainx)],
+            &[b"Trinity.Medium"],
+        )
+    }
+}

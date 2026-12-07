@@ -146,6 +146,13 @@ pub enum Wait {
     /// [`Os::relay_answered`](crate::os::Os::relay_answered) gives it: the
     /// SWI is performed again then.
     Relay,
+    /// A wake [`Os::wake`](crate::os::Os::wake) gives it, or the clock
+    /// reaching `until`: it waits in a SWI such as `Wimp_Poll`, which is
+    /// performed again then.
+    Wake {
+        /// When it stops waiting regardless, in monotonic centiseconds.
+        until: Option<u64>,
+    },
 }
 
 /// How a context's program ended.
@@ -218,13 +225,53 @@ impl Os<'_> {
     /// The session's desktop font: the TAIRiX desktop's interface text.
     #[must_use]
     pub fn desktop_font(&self) -> crate::desktop::DesktopFont {
-        self.world.desktop_font
+        self.world.desktop.font
     }
 
     /// The TAIRiX desktop's interface text changed to `font`: a `Desktop`
     /// font found from now on is set in it.
     pub fn set_desktop_font(&mut self, font: crate::desktop::DesktopFont) {
-        self.world.desktop_font = font;
+        self.world.desktop.font = font;
+    }
+
+    /// The desktop the session's Wimp sees.
+    #[must_use]
+    pub fn desktop_screen(&self) -> crate::desktop::DesktopScreen {
+        self.world.desktop.screen
+    }
+
+    /// The desktop the session's Wimp sees now `screen`.
+    pub fn set_desktop_screen(&mut self, screen: crate::desktop::DesktopScreen) {
+        self.world.desktop.screen = screen;
+    }
+
+    /// The current context's screen made the desktop's, as a Wimp task's
+    /// context has it, or, for `false`, its task gone:
+    /// [`crate::output::VduDrivers::desktop`].
+    ///
+    /// # Errors
+    ///
+    /// What the mode change gives.
+    pub fn show_desktop(&mut self, task: bool) -> Result<(), super::Fail> {
+        let screen = task.then_some(self.world.desktop.screen);
+        match self.world.vdu {
+            Some(vdu) => (vdu.desktop)(self, screen),
+            None => Ok(()),
+        }
+    }
+
+    /// The current context's screen out of sight until it is next written
+    /// to: [`crate::output::VduDrivers::hide`].
+    pub fn hide_screen(&mut self) {
+        if let Some(vdu) = self.world.vdu {
+            (vdu.hide)(self);
+        }
+    }
+
+    /// Whether the current context's screen shows:
+    /// [`crate::output::VduDrivers::shown`].
+    pub fn screen_shown(&mut self) -> bool {
+        self.world.vdu.is_some_and(|vdu| (vdu.shown)(self))
     }
 
     /// Calls the guest code at `target`, entered as `entry` says with `regs`,
@@ -495,6 +542,7 @@ impl Os<'_> {
                 .processor
                 .cpu()
                 .run(self.memory.bus(), slice.min(room));
+            self.world.contexts.charge(run.executed);
             if let Some(left) = budget.as_deref_mut() {
                 *left = left.saturating_sub(run.executed);
             }
@@ -531,6 +579,7 @@ impl Os<'_> {
     /// The host stopping the run.
     pub fn yield_point(&mut self) -> Result<(), Unwind> {
         self.world.charged = self.world.charged.saturating_add(STEP);
+        self.world.contexts.charge(STEP);
         self.world.since_word += STEP;
         if self.world.since_word < SLICE {
             return Ok(());

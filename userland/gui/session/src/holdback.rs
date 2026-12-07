@@ -43,7 +43,8 @@
 //!   `CloseRequested`, `Minimized`) is a value the app converges on, not an
 //!   occurrence it must witness. A later one overwrites the held one where
 //!   it stands, so one window owes at most one of each.
-//! * A **position sample** (`Pointer`/`Moved`) is level-triggered: the
+//! * A **position sample** (a `Pointer` whose action is
+//!   `PointerAction::Moved`) is level-triggered: the
 //!   newest supersedes an unbroken run of its predecessors. So is a pinch's
 //!   `Update`, whose scale is relative to where the pinch began, while the
 //!   modifiers stay the same, a tool window's move sample (`ToolMoved`), and
@@ -59,6 +60,10 @@
 //! * A **pointer lock's start or end** is the lock's state now: it withdraws
 //!   the one held before it, joins the back so it follows the motion the
 //!   lock it ends delivered, and is never shed.
+//! * A **scroll a bar asks for** (`ScrollRequested`) to an offset is the
+//!   newest of a run on its axis, like a position sample; a line or a page
+//!   is an occurrence the window must see, and like any input is shed first
+//!   on overflow.
 //! * A **wheel delta** (`Scrolled`) is additive: a run in one direction
 //!   made with the same modifiers held sums, at the newest place. A reversal
 //!   is a distinct gesture — a turn that clamped at a range end is not undone
@@ -67,6 +72,13 @@
 //!   `shell::continues` predicate the live drain uses.
 //! * A locked pointer's **motion** (`PointerMotion`) is additive too: a run
 //!   made with the same modifiers held sums, stamped with the newest time.
+//! * A window's **move** (`Moved`) adds into the one held wherever it
+//!   stands: a distance told late, or in pieces, is the same distance, so a
+//!   window owes at most one, and it is never shed.
+//! * A window's **place among its owner's** (`Restacked`) replaces the one
+//!   held wherever it stands, which still says the window was itself moved
+//!   if either did: the newest depth is where it stands, so a window owes at
+//!   most one, and it is never shed.
 //! * Everything else is **discrete** — a key, a button press or release, a
 //!   pick conclusion — and every one is owed.
 //! * The **end of a press a window holds** — a key's or a button's release, or
@@ -83,26 +95,25 @@
 //! queue.
 //!
 //! Overflow evicts the oldest *input* event — a drag's report and a save's
-//! offer among them, each superseded by the next — never a state edge, a pick
-//! conclusion, a move's or an offer's end, a press's end, or the offer a held
-//! drop is of, which the window reads the drop by — and that is total, not a
-//! preference. A held press is shed together with its end, so the app learns
-//! of neither rather than holding a press it is never told is over. The only
-//! end left without its press is one ending a press already delivered, and a
-//! key or a button is down at most once, so those are at most one per key and
-//! button. Folding therefore leaves a window owing at most six state edges, at
-//! most one pick conclusion and one authorisation's (a second of either is
-//! refused before it reaches the sink), at most one move's end and one pointer
-//! lock's start or end, those ends,
-//! and of a save offer's ends and an items offer's each, at most one that only
-//! left, each superseding the one before, and at most one drop's, an items
-//! drop with the one offer it is of, as items and as a file: a window has
-//! every event held before a drag's offer by the time it can answer it, so a
-//! second drop is held behind a first only for a window answering an offer it
-//! was never shown, and then supersedes it. A queue at capacity holds an input
-//! event to shed but where the ends of presses already delivered fill it; it
-//! then takes each such end beyond the bound, which the keys and buttons a
-//! seat has bound in turn.
+//! offer among them, each superseded by the next — never a state edge, a
+//! window's move or place, a pick conclusion, a move's or an offer's end, a
+//! press's end, or the offer a held drop is of, which the window reads the
+//! drop by. That is total, not a preference. A held press is shed together
+//! with its end, so the app learns of neither rather than holding a press it
+//! is never told is over; the only end left without its press ends one
+//! already delivered, and a key or button is down at most once.
+//!
+//! Folding therefore leaves a window owing at most: six state edges, one
+//! move, one place, one pick conclusion and one authorisation's (a second of
+//! either is refused before it reaches the sink), one move's end, one pointer
+//! lock's start or end, the ends of presses already delivered, of a save
+//! offer's ends and an items offer's each one that only left, and one drop's
+//! — an items drop with the one offer it is of, as items and as a file. A
+//! window has every event held before a drag's offer by the time it can answer
+//! it, so a second drop is held behind a first only for a window answering an
+//! offer it was never shown, and then supersedes it. A queue at capacity whose
+//! input events are all gone takes each further end of a delivered press
+//! beyond the bound, which the keys and buttons a seat has bound in turn.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -110,7 +121,7 @@ use alloc::vec::Vec;
 use tairix_abi::input::KeyInput;
 use tairix_abi::ipc::SendRefusal;
 use tairix_abi::touch::PinchPhase;
-use tairix_abi::window_ipc::{PointerAction, WindowEvent};
+use tairix_abi::window_ipc::{PointerAction, ScrollRequest, WindowEvent};
 use tairix_abi::Errno;
 
 use crate::shell::continues;
@@ -448,6 +459,30 @@ fn fold(queue: &mut VecDeque<WindowEvent>, next: &WindowEvent) -> bool {
     if is_offer(next) {
         return fold_offer(queue, next);
     }
+    if let WindowEvent::Moved { dx, dy, .. } = *next {
+        let held = queue.iter_mut().find_map(|held| match held {
+            WindowEvent::Moved { dx, dy, .. } => Some((dx, dy)),
+            _ => None,
+        });
+        let Some((across, down)) = held else {
+            return false;
+        };
+        *across = across.saturating_add(dx);
+        *down = down.saturating_add(dy);
+        return true;
+    }
+    if let WindowEvent::Restacked { depth, moved, .. } = *next {
+        let held = queue.iter_mut().find_map(|held| match held {
+            WindowEvent::Restacked { depth, moved, .. } => Some((depth, moved)),
+            _ => None,
+        });
+        let Some((held_depth, held_moved)) = held else {
+            return false;
+        };
+        *held_depth = depth;
+        *held_moved |= moved;
+        return true;
+    }
     // A sample or a delta folds only into an unbroken run at the tail:
     // anything queued behind it is an occurrence the app must see in order.
     queue
@@ -475,6 +510,21 @@ fn fold_sample(held: &mut WindowEvent, next: &WindowEvent) -> bool {
         | (held @ WindowEvent::DragOver { .. }, WindowEvent::DragOver { .. })
         | (held @ WindowEvent::SaveOffered { .. }, WindowEvent::SaveOffered { .. }) => {
             *held = *next;
+            true
+        }
+        (
+            WindowEvent::ScrollRequested {
+                axis,
+                request: ScrollRequest::To(offset),
+                ..
+            },
+            WindowEvent::ScrollRequested {
+                axis: newest_axis,
+                request: ScrollRequest::To(newest),
+                ..
+            },
+        ) if *axis == newest_axis => {
+            *offset = newest;
             true
         }
         (
@@ -698,6 +748,7 @@ const fn is_input(event: &WindowEvent) -> bool {
             | WindowEvent::Pointer { .. }
             | WindowEvent::PointerMotion { .. }
             | WindowEvent::Scrolled { .. }
+            | WindowEvent::ScrollRequested { .. }
             | WindowEvent::Pinch { .. }
             | WindowEvent::ToolMoved { ended: false, .. }
             | WindowEvent::DragOver { .. }

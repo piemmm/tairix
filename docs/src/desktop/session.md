@@ -3652,6 +3652,13 @@ structurally rather than by trusting its holder:
 | Cover what the user acts through | `Above` is `stack_below(surface, icon bar)`, never the front; a menu raises over it. |
 | Watch a credential | Hidden with both feeds stopped whenever the lock screen, the trusted picker, or the authorisation prompt is up. A suppressed sample is dropped, never queued for replay. |
 
+**Every surface the seat admits is fed on its own account.** The session holds
+as many surfaces as the engine's per-seat count, each with its own terrain
+snapshot, generation and last-delivered pointer, so a second holder never takes
+the first one's feeds, and a trusted surface hides every one of them. A layer
+surface's window record says it is one, so its own placement is never told back
+as a move or a restack of an ordinary window.
+
 **The two feeds** are resolved once a frame. Terrain is *pulled*: the event
 carries a generation, so a burst of window movement costs one small event and
 the holder asks when it is ready; change is detected by comparing the desktop's

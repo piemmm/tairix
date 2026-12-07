@@ -48,8 +48,8 @@ use tairix_abi::origin::{AppIdentity, ProcId};
 use tairix_abi::reply::{encode_status_reply, STATUS_REPLY_LEN};
 use tairix_abi::window_ipc::{
     encode_authorised_output_reply, encode_screensaver_reply, AppMenuItemId, AuthorisedOutcome,
-    DocumentsRefusal, SystemTask, APP_MENU_MAX_TOTAL_ROWS, WINDOW_AUTHORISED_OUTPUT_REPLY_MAX,
-    WINDOW_SCREENSAVER_REPLY_MAX,
+    DocumentsRefusal, ScrollBars, StackPlace, SystemTask, WindowFurniture, APP_MENU_MAX_TOTAL_ROWS,
+    WINDOW_AUTHORISED_OUTPUT_REPLY_MAX, WINDOW_SCREENSAVER_REPLY_MAX,
 };
 use tairix_abi::window_ipc::{
     encode_clipboard_reply, encode_connect_reply, encode_cursor_sets_reply, encode_drag_spot_reply,
@@ -309,6 +309,16 @@ pub fn client_frame_budget_bytes(total_ram_bytes: u64, output_frame_bytes: usize
     (output_frame_bytes as u64).saturating_mul(CLIENT_FRAME_SCREENFULS)
 }
 
+/// How many windows of every kind one attested client may hold at once.
+///
+/// A containment bound, not a capacity. The byte budget
+/// ([`client_frame_budget_bytes`]) bounds the frames a client maps, but every
+/// window is also a record here, in the compositor and in the session's own
+/// tables, which a window of one pixel costs as much as a full screen does:
+/// without a count, a client could hold millions of them for a few bytes of
+/// frame each. Far above what any application legitimately keeps open.
+pub const CLIENT_WINDOWS_MAX: usize = 1024;
+
 /// The caller-attestation seam — the kernel's `call_peer_origin` behind
 /// a trait, so the engine is host-testable and never trusts a claimed
 /// identity.
@@ -481,6 +491,59 @@ pub trait WindowHost {
         Ok(())
     }
 
+    /// Whether the attested `owner`, running `app`, may open what only a
+    /// hosted foreign desktop may — an attached window — as its signed
+    /// manifest says. Asked before anything is recorded.
+    ///
+    /// The default refuses: this is authority a host that has not
+    /// implemented it must not appear to grant.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::PermissionDenied`] for an application whose manifest does not
+    /// declare it hosts a foreign desktop, or whose manifest is not known.
+    fn foreign_desktop_admitted(
+        &mut self,
+        owner: ProcId,
+        app: Option<&AppIdentity>,
+    ) -> Result<(), Errno> {
+        let _ = (owner, app);
+        Err(Errno::PermissionDenied)
+    }
+
+    /// A validated, admitted `CreateAttached` opened window `window_id`,
+    /// attached to the caller's own window `spec.transient.parent_window_id`
+    /// with its client at `spec.offset_x`/`spec.offset_y` from that window's
+    /// client origin. The host keeps it there whatever the parent does,
+    /// stacks it in front of the parent within its family, frames it with
+    /// the rim alone when `spec.framed`, and gives it the keyboard only when
+    /// it is pressed.
+    ///
+    /// An error refuses it exactly as [`popup_opened`](Self::popup_opened)'s
+    /// does. The default refuses it [`Errno::NotSupported`]: a host with no
+    /// attachments must not answer as though it kept one.
+    fn attached_opened(&mut self, window_id: u64, spec: &AttachedSpec) -> Result<(), Errno> {
+        let _ = (window_id, spec);
+        Err(Errno::NotSupported)
+    }
+
+    /// The owner of attached window `window_id` put its client at
+    /// `offset_x`/`offset_y` from its parent's client origin.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Errno`] the host cannot place it for, relayed to the owner. The
+    /// default refuses it [`Errno::NotSupported`].
+    fn attached_placed(
+        &mut self,
+        window_id: u64,
+        offset_x: i32,
+        offset_y: i32,
+    ) -> Result<(), Errno> {
+        let _ = (window_id, offset_x, offset_y);
+        Err(Errno::NotSupported)
+    }
+
     /// A validated, capability-gated `OpenLayer` opened desktop layer
     /// surface `window_id` of `surface` geometry for the attested `owner`,
     /// at screen point `x`/`y` in stacking layer `depth`.
@@ -543,6 +606,62 @@ pub trait WindowHost {
         depth: LayerDepth,
     ) -> Result<(), Errno> {
         let _ = (window_id, x, y, depth);
+        Err(Errno::NotSupported)
+    }
+
+    /// A validated `MoveWindow` asks for top-level window `window_id` to be
+    /// moved `dx` across and `dy` down, kept on the work area. Nothing of
+    /// where it went is told its owner.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Errno`] the host refuses the move with.
+    fn window_move_requested(&mut self, window_id: u64, dx: i32, dy: i32) -> Result<(), Errno> {
+        let _ = (window_id, dx, dy);
+        Err(Errno::NotSupported)
+    }
+
+    /// A validated `RestackWindow` asks for top-level window `window_id` to
+    /// be put directly behind or in front of `anchor`, both of one owner's,
+    /// never over another application's window.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Errno`] the host refuses the restack with.
+    fn window_restack_requested(
+        &mut self,
+        window_id: u64,
+        anchor: u64,
+        place: StackPlace,
+    ) -> Result<(), Errno> {
+        let _ = (window_id, anchor, place);
+        Err(Errno::NotSupported)
+    }
+
+    /// A validated `SetScrollBars` gives top-level or attached window
+    /// `window_id` the scroll bars `bars` declares, or takes its away where it
+    /// declares neither axis.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Errno`] the host refuses the bars with.
+    fn scroll_bars_declared(&mut self, window_id: u64, bars: &ScrollBars) -> Result<(), Errno> {
+        let _ = (window_id, bars);
+        Err(Errno::NotSupported)
+    }
+
+    /// A validated `SetFurniture` says what of its frame top-level window
+    /// `window_id` supports.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Errno`] the host refuses the declaration with.
+    fn furniture_declared(
+        &mut self,
+        window_id: u64,
+        furniture: WindowFurniture,
+    ) -> Result<(), Errno> {
+        let _ = (window_id, furniture);
         Err(Errno::NotSupported)
     }
 
@@ -1918,6 +2037,20 @@ pub struct DialogSpec {
     pub title: WindowTitle,
 }
 
+/// Everything one `CreateAttached` asks for: what any transient opens with,
+/// where from its parent's client origin, and whether it is framed.
+#[derive(Copy, Clone)]
+pub struct AttachedSpec {
+    /// The parent, region, event route and geometry.
+    pub transient: TransientSpec,
+    /// Physical pixels right of the parent window's client origin.
+    pub offset_x: i32,
+    /// Physical pixels below the parent window's client origin.
+    pub offset_y: i32,
+    /// Whether the window manager frames it with its rim.
+    pub framed: bool,
+}
+
 /// A validated [`WindowRequest::OpenAlert`], as the host is asked to put it up.
 pub struct AlertOpen<'a> {
     /// The id the engine minted; the host names it when the alert is answered.
@@ -2509,12 +2642,14 @@ fn end_landings(host: &mut dyn WindowHost, window_id: u64, landings: &VecDeque<L
 }
 
 /// What a transient is: a dialog stays until it is answered, so an alert may
-/// hold it; a popup or tool window comes and goes with a gesture, so none may.
+/// hold it; a popup or tool window comes and goes with a gesture, so none may;
+/// an attached window is part of its parent's picture, and may parent another.
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum TransientKind {
     Popup,
     Tool,
     Dialog,
+    Attached,
 }
 
 /// One committed quick-entry text, with the open whose answer it belongs to.
@@ -2654,26 +2789,57 @@ impl<M: ShmMapper> WindowServer<M> {
         }
     }
 
-    /// Bytes of window frame `owner` currently holds mapped here, ignoring
-    /// window `except` (the one a resize is replacing).
+    /// How many windows `owner` holds here and the bytes of frame they hold
+    /// mapped, ignoring window `except` (the one a resize is replacing).
     ///
-    /// A pass over the live windows rather than a running per-client tally:
-    /// a create, a resize, and a close are each one mapping operation on a
-    /// map of at most a few hundred entries, so the sum costs nothing
-    /// measurable there, while a denormalised total is one missed update
-    /// away from admitting whatever it has lost track of.
-    fn client_frame_bytes(&self, owner: ProcId, except: Option<u64>) -> u64 {
+    /// One pass over the live windows rather than a running per-client tally:
+    /// it runs once for each mapping operation — a create, a resize — whose
+    /// own map and unmap cost the kernel far more, while a denormalised total
+    /// is one missed update away from admitting whatever it has lost track
+    /// of.
+    fn client_holdings(&self, owner: ProcId, except: Option<u64>) -> (usize, u64) {
         self.windows
             .iter()
             .filter(|(id, record)| record.owner == owner && Some(**id) != except)
-            .map(|(_, record)| record.mapped_bytes())
-            .fold(0u64, u64::saturating_add)
+            .fold((0, 0u64), |(windows, bytes), (_, record)| {
+                (windows + 1, bytes.saturating_add(record.mapped_bytes()))
+            })
     }
 
     /// Whether `owner` may hold `bytes` more frame, with `except` excluded
     /// from what it already holds.
     fn client_frames_fit(&self, owner: ProcId, bytes: u64, except: Option<u64>) -> bool {
-        self.client_frame_bytes(owner, except).saturating_add(bytes) <= self.client_frame_max
+        self.client_holdings(owner, except).1.saturating_add(bytes) <= self.client_frame_max
+    }
+
+    /// The bytes of one frame shaped as `surface`, and of the `frame_count`
+    /// a window `caller` is opening holds, where the caller has room for one
+    /// more window of them.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::LengthOutOfRange`] for frames past the address width,
+    /// [`Errno::LimitExceeded`] for a caller already holding
+    /// [`CLIENT_WINDOWS_MAX`] windows, and [`Errno::NoSpace`] for one whose
+    /// frames would pass its byte budget.
+    fn room_for(
+        &self,
+        caller: ProcId,
+        surface: &DisplayMode,
+        frame_count: u32,
+    ) -> Result<(usize, usize), Errno> {
+        let frame_len = frame_bytes(surface, None)?;
+        let total = frame_len
+            .checked_mul(frame_count as usize)
+            .ok_or(Errno::LengthOutOfRange)?;
+        let (held, bytes) = self.client_holdings(caller, None);
+        if held >= CLIENT_WINDOWS_MAX {
+            return Err(Errno::LimitExceeded);
+        }
+        if bytes.saturating_add(total as u64) > self.client_frame_max {
+            return Err(Errno::NoSpace);
+        }
+        Ok((frame_len, total))
     }
 
     /// Number of live windows across every client.
@@ -2794,6 +2960,15 @@ impl<M: ShmMapper> WindowServer<M> {
         reply: &mut [u8; WINDOW_REPLY_MAX],
     ) -> Option<usize> {
         let len = match *decoded {
+            WindowRequest::CreateAttached { .. } => {
+                // An attestation that fails names no application, so the host
+                // refuses and records it as it does any caller it cannot admit.
+                let app = identity.caller_app(ticket).ok().flatten();
+                let opened = host
+                    .foreign_desktop_admitted(caller, app.as_ref())
+                    .and_then(|()| self.create_attached(host, caller, decoded));
+                status(reply, opened)
+            }
             WindowRequest::QueryNotifySources => {
                 let answered = identity
                     .caller_app(ticket)
@@ -3400,15 +3575,14 @@ impl<M: ShmMapper> WindowServer<M> {
         reply: &mut [u8; WINDOW_REPLY_MAX],
     ) -> usize {
         match *decoded {
-            WindowRequest::PlaceLayer {
-                window_id,
-                x,
-                y,
-                depth,
-            } => status(
-                reply,
-                self.place_layer(host, caller, window_id, x, y, depth),
-            ),
+            WindowRequest::PlaceLayer { .. }
+            | WindowRequest::MoveWindow { .. }
+            | WindowRequest::RestackWindow { .. }
+            | WindowRequest::SetScrollBars { .. }
+            | WindowRequest::SetFurniture { .. }
+            | WindowRequest::PlaceAttached { .. } => {
+                status(reply, self.place(host, caller, decoded))
+            }
             WindowRequest::TakeTerrain { window_id } => {
                 self.take_terrain(host, caller, window_id, reply)
             }
@@ -3457,6 +3631,7 @@ impl<M: ShmMapper> WindowServer<M> {
             | WindowRequest::CreatePopup { .. }
             | WindowRequest::CreateTool { .. }
             | WindowRequest::CreateDialog { .. }
+            | WindowRequest::CreateAttached { .. }
             | WindowRequest::OpenLayer { .. }
             | WindowRequest::OpenMenu { .. }
             | WindowRequest::RestateMenu { .. }
@@ -3533,13 +3708,7 @@ impl<M: ShmMapper> WindowServer<M> {
         }
         self.admit(caller, spec.window_id)?;
         let window_id = spec.window_id;
-        let frame_len = frame_bytes(&spec.surface, None)?;
-        let total = frame_len
-            .checked_mul(spec.frame_count as usize)
-            .ok_or(Errno::LengthOutOfRange)?;
-        if !self.client_frames_fit(caller, total as u64, None) {
-            return Err(Errno::NoSpace);
-        }
+        let (frame_len, total) = self.room_for(caller, &spec.surface, spec.frame_count)?;
         let region = self.mapper.map(caller, spec.shm_handle, total)?;
         // Room for the answer a present of it may hold, so that answer falls
         // due without allocating.
@@ -3706,6 +3875,53 @@ impl<M: ShmMapper> WindowServer<M> {
         }
     }
 
+    /// Open the attached window `decoded` asks `caller`, already admitted as
+    /// hosting a foreign desktop, for.
+    fn create_attached(
+        &mut self,
+        host: &mut dyn WindowHost,
+        caller: ProcId,
+        decoded: &WindowRequest,
+    ) -> Result<(), Errno> {
+        let WindowRequest::CreateAttached {
+            window_id,
+            parent_window_id,
+            shm_handle,
+            event_endpoint,
+            frame_count,
+            width_px,
+            height_px,
+            stride_bytes,
+            format,
+            offset_x,
+            offset_y,
+            framed,
+        } = *decoded
+        else {
+            return Err(Errno::NotSupported);
+        };
+        let spec = AttachedSpec {
+            transient: TransientSpec {
+                parent_window_id,
+                shm_handle,
+                event_endpoint,
+                frame_count,
+                surface: surface_of(width_px, height_px, stride_bytes, format),
+            },
+            offset_x,
+            offset_y,
+            framed,
+        };
+        let kind = TransientKind::Attached;
+        self.open_transient(
+            host,
+            (caller, window_id),
+            &spec.transient,
+            kind,
+            |host, window_id| host.attached_opened(window_id, &spec),
+        )
+    }
+
     /// Open the dialog `spec` describes, given the keyboard only where
     /// `caller` has earned the front.
     fn open_dialog(
@@ -3737,7 +3953,9 @@ impl<M: ShmMapper> WindowServer<M> {
     /// be a window the caller owns that hangs from nothing itself and is not
     /// a layer surface: a foreign or unknown parent answers `NotFound`,
     /// leaking nothing, and a transient's transient is refused `NotSupported`,
-    /// because the stacking that keeps a family together is one level deep. Its frames
+    /// because the stacking that keeps a family together is one level deep.
+    /// The exception is an attached window, which may hang from another: it
+    /// stands with its family wherever in it its parent does. Its frames
     /// are charged against the **same** per-client budget as a top-level
     /// window's ([`client_frame_budget_bytes`]). A refused transient leaves
     /// no record and drops the mapping (fail closed).
@@ -3754,16 +3972,13 @@ impl<M: ShmMapper> WindowServer<M> {
         }
         self.admit(caller, window_id)?;
         let parent = owned_window(&self.windows, caller, spec.parent_window_id)?;
-        if parent.transient.is_some() || parent.layer.is_some() {
+        let attaches = |hung: Transient| {
+            kind == TransientKind::Attached && hung.kind == TransientKind::Attached
+        };
+        if parent.transient.is_some_and(|hung| !attaches(hung)) || parent.layer.is_some() {
             return Err(Errno::NotSupported);
         }
-        let frame_len = frame_bytes(&spec.surface, None)?;
-        let total = frame_len
-            .checked_mul(spec.frame_count as usize)
-            .ok_or(Errno::LengthOutOfRange)?;
-        if !self.client_frames_fit(caller, total as u64, None) {
-            return Err(Errno::NoSpace);
-        }
+        let (frame_len, total) = self.room_for(caller, &spec.surface, spec.frame_count)?;
         let region = self.mapper.map(caller, spec.shm_handle, total)?;
         self.answers.reserve(self.windows.len().saturating_add(1))?;
         opened(host, window_id)?;
@@ -3810,13 +4025,7 @@ impl<M: ShmMapper> WindowServer<M> {
         {
             return Err(Errno::LimitExceeded);
         }
-        let frame_len = frame_bytes(&spec.surface, None)?;
-        let total = frame_len
-            .checked_mul(spec.frame_count as usize)
-            .ok_or(Errno::LengthOutOfRange)?;
-        if !self.client_frames_fit(caller, total as u64, None) {
-            return Err(Errno::NoSpace);
-        }
+        let (frame_len, total) = self.room_for(caller, &spec.surface, spec.frame_count)?;
         let region = self.mapper.map(caller, spec.shm_handle, total)?;
         self.answers.reserve(self.windows.len().saturating_add(1))?;
         host.layer_opened(caller, window_id, &spec.surface, spec.x, spec.y, spec.depth)?;
@@ -3873,6 +4082,95 @@ impl<M: ShmMapper> WindowServer<M> {
             record.layer = Some(depth);
         }
         Ok(())
+    }
+
+    /// Ask the host to move `caller`'s own top-level window `window_id`: a
+    /// transient moves with its parent and a layer surface is placed.
+    fn move_window(
+        &mut self,
+        host: &mut dyn WindowHost,
+        caller: ProcId,
+        window_id: u64,
+        dx: i32,
+        dy: i32,
+    ) -> Result<(), Errno> {
+        top_level(&self.windows, caller, window_id)?;
+        host.window_move_requested(window_id, dx, dy)
+    }
+
+    /// Place or furnish `caller`'s own window as `decoded` asks: a layer
+    /// surface's point and depth, or a top-level window's move, place in the
+    /// stack or scroll bars.
+    fn place(
+        &mut self,
+        host: &mut dyn WindowHost,
+        caller: ProcId,
+        decoded: &WindowRequest,
+    ) -> Result<(), Errno> {
+        match *decoded {
+            WindowRequest::PlaceLayer {
+                window_id,
+                x,
+                y,
+                depth,
+            } => self.place_layer(host, caller, window_id, x, y, depth),
+            WindowRequest::MoveWindow { window_id, dx, dy } => {
+                self.move_window(host, caller, window_id, dx, dy)
+            }
+            WindowRequest::RestackWindow {
+                window_id,
+                anchor,
+                place,
+            } => self.restack_window(host, caller, (window_id, anchor), place),
+            WindowRequest::SetScrollBars { window_id, bars } => {
+                let record = owned_window(&self.windows, caller, window_id)?;
+                let scrolls = record.layer.is_none()
+                    && record
+                        .transient
+                        .is_none_or(|transient| transient.kind == TransientKind::Attached);
+                if !scrolls {
+                    return Err(Errno::NotSupported);
+                }
+                host.scroll_bars_declared(window_id, &bars)
+            }
+            WindowRequest::PlaceAttached {
+                window_id,
+                offset_x,
+                offset_y,
+            } => {
+                let record = owned_window(&self.windows, caller, window_id)?;
+                if record
+                    .transient
+                    .is_none_or(|transient| transient.kind != TransientKind::Attached)
+                {
+                    return Err(Errno::NotSupported);
+                }
+                host.attached_placed(window_id, offset_x, offset_y)
+            }
+            WindowRequest::SetFurniture {
+                window_id,
+                furniture,
+            } => {
+                top_level(&self.windows, caller, window_id)?;
+                host.furniture_declared(window_id, furniture)
+            }
+            _ => Err(Errno::NotSupported),
+        }
+    }
+
+    /// Ask the host to put `caller`'s own top-level window against another
+    /// of its own.
+    fn restack_window(
+        &mut self,
+        host: &mut dyn WindowHost,
+        caller: ProcId,
+        (window_id, anchor): (u64, u64),
+        place: StackPlace,
+    ) -> Result<(), Errno> {
+        for id in [window_id, anchor] {
+            top_level(&self.windows, caller, id)?;
+        }
+        host.window_restack_requested(window_id, anchor, place)
     }
 
     /// Answer `caller`'s terrain pull for its own live layer surface.
@@ -4902,11 +5200,10 @@ impl<M: ShmMapper> WindowServer<M> {
 
     /// Close `caller`'s window `window_id`, dropping its region mapping.
     ///
-    /// Closing a top-level window also closes every transient hung from it,
-    /// so a menu, palette or dialog can never outlive the window it belongs
-    /// to. Closing a transient's own id tears down only that transient — a
-    /// transient has none of its own. An alert holding any window closed is
-    /// dismissed with it.
+    /// Closing a window also closes every transient hung from it, and every
+    /// window attached to one of those, so a menu, palette, dialog or pane can
+    /// never outlive the window it belongs to. An alert holding any window
+    /// closed is dismissed with it.
     fn close(
         &mut self,
         host: &mut dyn WindowHost,
@@ -5067,22 +5364,32 @@ impl<M: ShmMapper> WindowServer<M> {
         )
     }
 
-    /// Remove `window_id` and every transient keyed to it, telling the host
-    /// of each teardown, and answer every id removed. The window is dropped
-    /// first, then its transients, and a present held behind any of them is
-    /// answered.
+    /// Remove `window_id` and every transient keyed to it — an attached
+    /// window's own attached windows among them — telling the host of each
+    /// teardown, and answer every id removed. The window is dropped first,
+    /// then its transients in the order they hang, and a present held behind
+    /// any of them is answered.
     fn remove_with_transients(&mut self, host: &mut dyn WindowHost, window_id: u64) -> Vec<u64> {
+        // Every transient by the window it hangs from, so the walk down a
+        // chain of them looks each parent up rather than passing every window.
+        let mut hanging: Vec<(u64, u64)> = self
+            .windows
+            .iter()
+            .filter_map(|(&id, record)| Some((record.transient?.parent, id)))
+            .collect();
+        hanging.sort_unstable();
         let mut closed = Vec::from([window_id]);
-        closed.extend(
-            self.windows
-                .iter()
-                .filter(|(_, record)| {
-                    record
-                        .transient
-                        .is_some_and(|transient| transient.parent == window_id)
-                })
-                .map(|(&id, _)| id),
-        );
+        let mut next = 0;
+        while let Some(&parent) = closed.get(next) {
+            let from = hanging.partition_point(|&(of, _)| of < parent);
+            closed.extend(
+                hanging[from..]
+                    .iter()
+                    .take_while(|&&(of, _)| of == parent)
+                    .map(|&(_, id)| id),
+            );
+            next += 1;
+        }
         for &id in &closed {
             if let Some(mut record) = self.windows.remove(&id) {
                 self.unshown.count_out(&record.pending);
@@ -5785,6 +6092,21 @@ fn owned_window<R>(
         .ok_or(Errno::NotFound)
 }
 
+/// [`owned_window`] where it is a top-level window: a transient stands and
+/// scrolls with its parent, and a layer surface is placed by depth, so either
+/// answers [`Errno::NotSupported`].
+fn top_level<R>(
+    windows: &BTreeMap<u64, WindowRecord<R>>,
+    caller: ProcId,
+    window_id: u64,
+) -> Result<&WindowRecord<R>, Errno> {
+    let record = owned_window(windows, caller, window_id)?;
+    if record.transient.is_some() || record.layer.is_some() {
+        return Err(Errno::NotSupported);
+    }
+    Ok(record)
+}
+
 /// [`owned_window`], to change.
 fn owned_window_mut<R>(
     windows: &mut BTreeMap<u64, WindowRecord<R>>,
@@ -6105,6 +6427,7 @@ const fn named_mailbox(request: &WindowRequest) -> Option<u64> {
         | WindowRequest::CreatePopup { event_endpoint, .. }
         | WindowRequest::CreateTool { event_endpoint, .. }
         | WindowRequest::CreateDialog { event_endpoint, .. }
+        | WindowRequest::CreateAttached { event_endpoint, .. }
         | WindowRequest::OpenLayer { event_endpoint, .. }
         | WindowRequest::OpenAlert { event_endpoint, .. } => Some(*event_endpoint),
         _ => None,

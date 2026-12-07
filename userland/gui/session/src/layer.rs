@@ -30,8 +30,10 @@
 
 use alloc::vec::Vec;
 use tairix_abi::window_ipc::{
-    LayerDepth, TerrainPlate, DESKTOP_LAYER_MAX_PLATES, DESKTOP_LAYER_MAX_SIDE_LOGICAL,
+    LayerDepth, StackPlace, TerrainPlate, DESKTOP_LAYER_MAX_PER_SEAT, DESKTOP_LAYER_MAX_PLATES,
+    DESKTOP_LAYER_MAX_SIDE_LOGICAL,
 };
+use tairix_inline::ArrayVec;
 
 use tairix_abi::Errno;
 use tairix_geometry::Scale;
@@ -97,32 +99,56 @@ pub struct LayerSurface {
     pub ipc: u64,
     /// The compositor window showing it.
     pub wm: WindowId,
-    /// Which stacking layer it currently sits in.
-    pub depth: LayerDepth,
 }
 
-/// The session's layer-surface state: the one live surface, the terrain
-/// generation, and the pointer sample not yet delivered.
-#[derive(Default)]
-pub struct LayerState {
-    surface: Option<LayerSurface>,
-    /// Bumped whenever the desktop's shape changes, so a holder can tell a
-    /// stale pull from a fresh one.
+/// One live surface and what its feeds have told its holder.
+struct Layer {
+    surface: LayerSurface,
+    /// Bumped whenever the desktop's shape this surface sees changes, so its
+    /// holder can tell a stale pull from a fresh one.
     generation: u64,
     /// Whether the holder has been told about the current generation.
     generation_sent: bool,
     /// The last pointer position delivered, so an unmoved pointer costs
     /// nothing.
     delivered_pointer: Option<Point>,
-    /// The pointer position seen since the last frame, awaiting delivery.
-    pending_pointer: Option<Point>,
-    /// Whether a trusted surface is up, which hides the surface and stops
-    /// both feeds.
-    suppressed: bool,
     /// The terrain last observed, so a change is detected by comparing the
     /// desktop's actual shape rather than by hooking every mutation that
     /// could alter it — one of which would eventually be missed.
     seen: TerrainSnapshot,
+}
+
+impl Layer {
+    /// A surface that has seen no terrain, so it is owed the current
+    /// generation at once rather than nothing until the next window moves.
+    fn fresh(surface: LayerSurface) -> Self {
+        Self {
+            surface,
+            generation: 0,
+            generation_sent: false,
+            delivered_pointer: None,
+            seen: TerrainSnapshot::default(),
+        }
+    }
+
+    fn terrain_changed(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        self.generation_sent = false;
+    }
+}
+
+/// The session's layer-surface state: every live surface, the pointer sample
+/// not yet delivered, and whether a trusted surface has stopped the feeds.
+#[derive(Default)]
+pub struct LayerState {
+    /// Held to the engine's own per-seat bound, so a surface the engine
+    /// admitted always has a place and none past it can.
+    layers: ArrayVec<Layer, DESKTOP_LAYER_MAX_PER_SEAT>,
+    /// The pointer position seen since the last frame, awaiting delivery.
+    pending_pointer: Option<Point>,
+    /// Whether a trusted surface is up, which hides every surface and stops
+    /// all their feeds.
+    suppressed: bool,
     /// Security decisions awaiting the session's log.
     ///
     /// Bounded, and deliberately: a client that hammers a refused request
@@ -182,7 +208,7 @@ pub enum LayerDecision {
     Retired,
 }
 
-/// One feed message the session owes the holder after a frame.
+/// One feed message the session owes a holder after a frame.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum LayerFeed {
     /// The desktop's shape changed; the holder pulls the answer when ready.
@@ -204,89 +230,83 @@ pub enum LayerFeed {
 }
 
 impl LayerState {
-    /// The live surface, if one is open.
+    /// Whether any surface is open.
     #[must_use]
-    pub const fn surface(&self) -> Option<LayerSurface> {
-        self.surface
+    pub const fn is_empty(&self) -> bool {
+        self.layers.is_empty()
     }
 
-    /// The compositor window of the live surface, if one is open.
+    /// Whether another surface has a place.
     #[must_use]
-    pub fn wm(&self) -> Option<WindowId> {
-        self.surface.map(|surface| surface.wm)
+    pub const fn has_room(&self) -> bool {
+        !self.layers.is_full()
     }
 
     /// Adopt a newly opened surface.
-    pub fn opened(&mut self, surface: LayerSurface) {
-        self.surface = Some(surface);
-        self.delivered_pointer = None;
-        self.pending_pointer = None;
-        // A fresh surface has seen no terrain, so it is owed the current
-        // generation rather than told nothing until the next window moves.
-        self.generation_sent = false;
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::LimitExceeded`] when the seat already holds as many surfaces
+    /// as it admits.
+    pub fn opened(&mut self, surface: LayerSurface) -> Result<(), Errno> {
+        self.layers
+            .try_push(Layer::fresh(surface))
+            .map_err(|_| Errno::LimitExceeded)
     }
 
     /// Forget the surface named by window-channel id `ipc`, answering
-    /// whether it was the live one.
+    /// whether it was a live one.
     ///
     /// Retiring a layer surface is an ordinary window close, so this is
     /// driven from the same teardown every window takes.
     pub fn closed(&mut self, ipc: u64) -> bool {
-        if self.surface.is_some_and(|surface| surface.ipc == ipc) {
-            let suppressed = self.suppressed;
-            let decisions = core::mem::take(&mut self.decisions);
-            let decisions_lost = self.decisions_lost;
-            *self = Self {
-                suppressed,
-                decisions,
-                decisions_lost,
-                ..Self::default()
-            };
-            self.note(LayerDecision::Retired);
-            return true;
-        }
-        false
+        let Some(at) = self
+            .layers
+            .iter()
+            .position(|layer| layer.surface.ipc == ipc)
+        else {
+            return false;
+        };
+        self.layers.remove(at);
+        self.note(LayerDecision::Retired);
+        true
     }
 
-    /// Record the depth the compositor actually stacked the surface at.
-    pub fn placed(&mut self, depth: LayerDepth) {
-        if let Some(surface) = &mut self.surface {
-            surface.depth = depth;
-        }
-    }
-
-    /// Note that the desktop's shape changed.
+    /// Note that the desktop's shape changed for every surface.
     ///
-    /// A burst of window movement bumps this many times and costs the holder
-    /// one event, because the event carries a generation rather than the
-    /// terrain itself.
+    /// A burst of window movement bumps this many times and costs each
+    /// holder one event, because the event carries a generation rather than
+    /// the terrain itself.
     pub fn terrain_changed(&mut self) {
-        self.generation = self.generation.saturating_add(1);
-        self.generation_sent = false;
+        for layer in &mut self.layers {
+            layer.terrain_changed();
+        }
     }
 
-    /// Compare the desktop's current shape against the last observed one,
-    /// bumping the generation when it differs.
+    /// Compare the desktop each surface sees against what it last saw,
+    /// bumping that surface's generation when it differs.
     ///
     /// Asked once a frame rather than hooked onto every move, resize, open,
     /// close, raise, and hide that could change it: an exact comparison
     /// against a bounded snapshot cannot miss a change, where a hook on each
     /// mutation site eventually would. It costs one pass over the visible
-    /// windows, which is a handful.
-    pub fn observe_terrain(&mut self, compositor: &Compositor, wm: WindowId) {
-        let mut plates = [TerrainPlate {
-            x: 0,
-            y: 0,
-            width_px: 1,
-            height_px: 1,
-        }; DESKTOP_LAYER_MAX_PLATES as usize];
-        let len = terrain_into(compositor, wm, &mut plates);
-        if len == self.seen.len && plates[..len] == self.seen.plates[..len] {
-            return;
+    /// windows per surface, and both are a handful.
+    pub fn observe_terrain(&mut self, compositor: &Compositor) {
+        for layer in &mut self.layers {
+            let mut plates = [TerrainPlate {
+                x: 0,
+                y: 0,
+                width_px: 1,
+                height_px: 1,
+            }; DESKTOP_LAYER_MAX_PLATES as usize];
+            let len = terrain_into(compositor, layer.surface.wm, &mut plates);
+            if len == layer.seen.len && plates[..len] == layer.seen.plates[..len] {
+                continue;
+            }
+            layer.seen.plates = plates;
+            layer.seen.len = len;
+            layer.terrain_changed();
         }
-        self.seen.plates = plates;
-        self.seen.len = len;
-        self.terrain_changed();
     }
 
     /// Note where the pointer is, without delivering anything yet.
@@ -297,14 +317,14 @@ impl LayerState {
         self.pending_pointer = Some(at);
     }
 
-    /// Hide or show the surface and stop or restart both feeds, answering
-    /// whether the state changed.
+    /// Hide or show every surface and stop or restart all their feeds,
+    /// answering whether the state changed.
     ///
     /// Suppression is what keeps a holder from watching the pointer over a
-    /// password field: while a trusted surface is up the surface is not
-    /// composited and nothing at all is delivered. Nothing is *queued*
-    /// either — a suppressed sample is dropped, not held back to be replayed
-    /// the moment the prompt goes away.
+    /// password field: while a trusted surface is up no surface is composited
+    /// and nothing at all is delivered. Nothing is *queued* either — a
+    /// suppressed sample is dropped, not held back to be replayed the moment
+    /// the prompt goes away.
     pub fn set_suppressed(&mut self, suppressed: bool, compositor: &mut Compositor) -> bool {
         if suppressed == self.suppressed {
             return false;
@@ -312,10 +332,12 @@ impl LayerState {
         self.suppressed = suppressed;
         if suppressed {
             self.pending_pointer = None;
-            self.delivered_pointer = None;
         }
-        if let Some(wm) = self.wm() {
-            compositor.set_visible(wm, !suppressed);
+        for layer in &mut self.layers {
+            if suppressed {
+                layer.delivered_pointer = None;
+            }
+            compositor.set_visible(layer.surface.wm, !suppressed);
         }
         true
     }
@@ -351,35 +373,35 @@ impl LayerState {
         }
     }
 
-    /// Take the feed messages owed to the holder after this frame: at most
-    /// one terrain notice and at most one pointer position.
+    /// Take the feed messages owed after this frame: for each surface, at
+    /// most one terrain notice and at most one pointer position.
     ///
-    /// A pointer that has not moved since the last delivery produces nothing,
-    /// so an idle desktop costs no messages at all.
+    /// A pointer that has not moved since a surface's last delivery produces
+    /// nothing for it, so an idle desktop costs no messages at all.
     pub fn take_feeds(&mut self) -> impl Iterator<Item = LayerFeed> {
-        let mut feeds = [None, None];
-        if let Some(surface) = self.surface.filter(|_| !self.suppressed) {
-            if !self.generation_sent {
-                self.generation_sent = true;
-                feeds[0] = Some(LayerFeed::Terrain {
-                    ipc: surface.ipc,
-                    generation: self.generation,
-                });
-            }
-            if let Some(at) = self.pending_pointer.take() {
-                if self.delivered_pointer != Some(at) {
-                    self.delivered_pointer = Some(at);
-                    feeds[1] = Some(LayerFeed::Pointer {
-                        ipc: surface.ipc,
+        let mut feeds = [[None; 2]; DESKTOP_LAYER_MAX_PER_SEAT];
+        let pointer = self.pending_pointer.take();
+        if !self.suppressed {
+            for (layer, owed) in self.layers.iter_mut().zip(&mut feeds) {
+                let ipc = layer.surface.ipc;
+                if !layer.generation_sent {
+                    layer.generation_sent = true;
+                    owed[0] = Some(LayerFeed::Terrain {
+                        ipc,
+                        generation: layer.generation,
+                    });
+                }
+                if let Some(at) = pointer.filter(|&at| layer.delivered_pointer != Some(at)) {
+                    layer.delivered_pointer = Some(at);
+                    owed[1] = Some(LayerFeed::Pointer {
+                        ipc,
                         x: at.x,
                         y: at.y,
                     });
                 }
             }
-        } else {
-            self.pending_pointer = None;
         }
-        feeds.into_iter().flatten()
+        feeds.into_iter().flatten().flatten()
     }
 }
 
@@ -444,7 +466,7 @@ pub fn stack_at_depth(
         }
         LayerDepth::Above => match anchor {
             Some(bar) => {
-                compositor.stack_below(wm, bar);
+                compositor.stack_against(wm, bar, StackPlace::Behind);
             }
             None => {
                 compositor.raise(wm);

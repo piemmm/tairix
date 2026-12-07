@@ -248,10 +248,7 @@ impl SettingsFrame {
         if height > room {
             // A column too tall for the view gives up a bar's breadth, and
             // wraps into what is left.
-            let breadth = scale
-                .scale_length(theme.metrics().scrollbar_breadth)
-                .max(1)
-                .min(across);
+            let breadth = crate::ScrollBar::breadth(scale, theme).min(across);
             view.width = across - breadth;
             bar = Some(Rect::new(view.right(), view.top(), breadth, room));
             height = self.column.measured_height(view.width, scale, theme);

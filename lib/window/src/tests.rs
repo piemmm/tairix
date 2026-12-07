@@ -26,10 +26,10 @@ use tairix_abi::window_ipc::{
     DialogModality, DocumentName, DragAt, DragItems, DropOperation, DropSite, DropTarget,
     HandOverDocument, HandOverOutcome, HandOverTarget, KeyboardMode, LayerDepth, MenuOutcome,
     MenuRefusal, PaneName, PickPurpose, PointerAction, PreviewOutcome, PreviewSubject, SaveFormats,
-    SystemTask, TerrainPlate, TooltipText, WindowEvent, WindowRegion, WindowRequest,
-    APP_MENU_ENTRY_MAX, APP_MENU_MAX_TOTAL_ROWS, DESKTOP_LAYER_MAX_PER_CLIENT,
-    HAND_OVER_RUN_PATH_MAX, TOOLTIP_TEXT_MAX, WINDOW_FOLDER_PICK_MAX, WINDOW_MAX_OPEN_TARGETS,
-    WINDOW_TITLE_MAX,
+    ScrollBarPlace, ScrollBars, ScrollSpan, StackPlace, SystemTask, TerrainPlate, TooltipText,
+    WindowEvent, WindowFurniture, WindowRegion, WindowRequest, APP_MENU_ENTRY_MAX,
+    APP_MENU_MAX_TOTAL_ROWS, DESKTOP_LAYER_MAX_PER_CLIENT, HAND_OVER_RUN_PATH_MAX,
+    TOOLTIP_TEXT_MAX, WINDOW_FOLDER_PICK_MAX, WINDOW_MAX_OPEN_TARGETS, WINDOW_TITLE_MAX,
 };
 use tairix_abi::{BundleId, CapabilityId, Errno, PublisherId};
 use tairix_display::{FrameRegion, SharedFrame, ShmMapper};
@@ -50,11 +50,11 @@ use crate::client::{
 use crate::damage_in;
 use crate::desktop::Desktop;
 use crate::server::{
-    client_frame_budget_bytes, Activation, AlertOpen, AuthoriseFor, CallerIdentity, ClientRegion,
-    CursorSetName, DialogSpec, DragConclusion, DragReport, EventSink, FrameHost, FrameUse,
-    HandOverDesk, LayerSpec, OpenEntry, PickedFile, PlacedFile, Placement, PopupSpec, PreviewSize,
-    ReleasedFrames, Served, ToolSpec, TransientSpec, WallpaperName, WindowHost, WindowServer,
-    WindowSizeState, WindowSizing, WINDOW_REPLY_MAX,
+    client_frame_budget_bytes, Activation, AlertOpen, AttachedSpec, AuthoriseFor, CallerIdentity,
+    ClientRegion, CursorSetName, DialogSpec, DragConclusion, DragReport, EventSink, FrameHost,
+    FrameUse, HandOverDesk, LayerSpec, OpenEntry, PickedFile, PlacedFile, Placement, PopupSpec,
+    PreviewSize, ReleasedFrames, Served, ToolSpec, TransientSpec, WallpaperName, WindowHost,
+    WindowServer, WindowSizeState, WindowSizing, CLIENT_WINDOWS_MAX, WINDOW_REPLY_MAX,
 };
 
 /// 4×3 BGRA test surface, stride == one scanline.
@@ -481,6 +481,19 @@ impl CallerIdentity for MockIdentity {
     }
 }
 
+/// What a recording host was asked of attached windows.
+#[derive(Default)]
+struct AttachedLog {
+    /// The application hosting a foreign desktop the host admits, and every
+    /// admission it was asked for.
+    hosts_desktop: Option<AppIdentity>,
+    admissions: Vec<(ProcId, Option<AppIdentity>)>,
+    /// Every attached window opened — its id, parent, offset and framing —
+    /// and every place given one.
+    opened: Vec<(u64, u64, i32, i32, bool)>,
+    places: Vec<(u64, i32, i32)>,
+}
+
 /// A host recording every bridge call, optionally refusing opens, picker
 /// requests.
 pub(crate) struct RecordingHost {
@@ -541,6 +554,11 @@ pub(crate) struct RecordingHost {
     blur_sets: Vec<(u64, u16)>,
     retitled: Vec<(u64, String)>,
     resized_range: Vec<(u64, WindowSizing)>,
+    moves: Vec<(u64, i32, i32)>,
+    restacks: Vec<(u64, u64, StackPlace)>,
+    scroll_bars: Vec<(u64, ScrollBars)>,
+    furniture: Vec<(u64, WindowFurniture)>,
+    attached: AttachedLog,
     size_states: Vec<(u64, WindowSizeState)>,
     refuse_size_state: Option<Errno>,
     app_bars: Vec<(ProcId, AppBar)>,
@@ -695,6 +713,11 @@ impl Default for RecordingHost {
             blur_sets: Vec::new(),
             retitled: Vec::new(),
             resized_range: Vec::new(),
+            moves: Vec::new(),
+            restacks: Vec::new(),
+            scroll_bars: Vec::new(),
+            furniture: Vec::new(),
+            attached: AttachedLog::default(),
             size_states: Vec::new(),
             refuse_size_state: None,
             app_bars: Vec::new(),
@@ -922,6 +945,72 @@ impl WindowHost for RecordingHost {
             return Err(err);
         }
         self.resized_range.push((window_id, sizing));
+        Ok(())
+    }
+
+    fn window_move_requested(&mut self, window_id: u64, dx: i32, dy: i32) -> Result<(), Errno> {
+        self.moves.push((window_id, dx, dy));
+        Ok(())
+    }
+
+    fn window_restack_requested(
+        &mut self,
+        window_id: u64,
+        anchor: u64,
+        place: StackPlace,
+    ) -> Result<(), Errno> {
+        self.restacks.push((window_id, anchor, place));
+        Ok(())
+    }
+
+    fn scroll_bars_declared(&mut self, window_id: u64, bars: &ScrollBars) -> Result<(), Errno> {
+        self.scroll_bars.push((window_id, *bars));
+        Ok(())
+    }
+
+    fn furniture_declared(
+        &mut self,
+        window_id: u64,
+        furniture: WindowFurniture,
+    ) -> Result<(), Errno> {
+        self.furniture.push((window_id, furniture));
+        Ok(())
+    }
+
+    fn foreign_desktop_admitted(
+        &mut self,
+        owner: ProcId,
+        app: Option<&AppIdentity>,
+    ) -> Result<(), Errno> {
+        self.attached.admissions.push((owner, app.copied()));
+        if app.is_some() && app == self.attached.hosts_desktop.as_ref() {
+            Ok(())
+        } else {
+            Err(Errno::PermissionDenied)
+        }
+    }
+
+    fn attached_opened(&mut self, window_id: u64, spec: &AttachedSpec) -> Result<(), Errno> {
+        if self.refuse_popup {
+            return Err(Errno::WouldBlock);
+        }
+        self.attached.opened.push((
+            window_id,
+            spec.transient.parent_window_id,
+            spec.offset_x,
+            spec.offset_y,
+            spec.framed,
+        ));
+        Ok(())
+    }
+
+    fn attached_placed(
+        &mut self,
+        window_id: u64,
+        offset_x: i32,
+        offset_y: i32,
+    ) -> Result<(), Errno> {
+        self.attached.places.push((window_id, offset_x, offset_y));
         Ok(())
     }
 
@@ -1559,8 +1648,13 @@ impl Loopback {
     }
 
     fn with_mapper(mapper: MockMapper) -> Rc<RefCell<Self>> {
+        Self::budgeted(mapper, CLIENT_FRAME_MAX)
+    }
+
+    /// A loopback whose session lets each client map `budget` bytes of frame.
+    fn budgeted(mapper: MockMapper, budget: u64) -> Rc<RefCell<Self>> {
         Rc::new(RefCell::new(Self {
-            server: WindowServer::new(mapper, SERVER, CLIENT_FRAME_MAX),
+            server: WindowServer::new(mapper, SERVER, budget),
             host: RecordingHost::default(),
             identity: MockIdentity::holding_layer(&[TICKET_A, TICKET_B]),
             sink: QueueSink::default(),
@@ -3499,6 +3593,316 @@ const TOOL_RANGE: WindowSizing = WindowSizing::Resizable {
 };
 
 #[test]
+fn an_owner_moves_its_own_top_level_window_and_nothing_else() {
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN), (8, FRAME_LEN)]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "Bridge").expect("a window");
+    client.move_window(window, -30, 12).expect("posted");
+    client.move_window(window, 5, 0).expect("posted");
+    assert_eq!(
+        loopback.borrow().host.moves,
+        [(window, -30, 12), (window, 5, 0)],
+        "each move reaches the host, none folded into another"
+    );
+    let tool = client
+        .create_tool(&tool_spec(window, 8, None))
+        .expect("a tool window");
+    client.move_window(tool, 1, 1).expect("posted");
+    assert_eq!(
+        refusal(&mut client),
+        Some(refused(
+            tool,
+            PostedRequest::Move(1, 1),
+            Errno::NotSupported
+        )),
+        "a transient moves with its parent"
+    );
+    client.move_window(window + 99, 1, 1).expect("posted");
+    assert_eq!(
+        refusal(&mut client),
+        Some(refused(
+            window + 99,
+            PostedRequest::Move(1, 1),
+            Errno::NotFound
+        ))
+    );
+    assert_eq!(loopback.borrow().host.moves.len(), 2);
+}
+
+#[test]
+fn an_owner_restacks_its_own_top_level_windows_against_each_other_and_nothing_else() {
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN), (8, FRAME_LEN)]);
+    let mut client = connected(&loopback);
+    let one = create_id(&mut client, 7, EVENTS_A, 1, "one").expect("a window");
+    let two = create_id(&mut client, 7, EVENTS_A, 1, "two").expect("a window");
+    client
+        .restack_window(one, two, StackPlace::InFront)
+        .expect("posted");
+    client
+        .restack_window(two, one, StackPlace::Behind)
+        .expect("posted");
+    assert_eq!(
+        loopback.borrow().host.restacks,
+        [
+            (one, two, StackPlace::InFront),
+            (two, one, StackPlace::Behind)
+        ],
+        "each restack reaches the host, none folded into another"
+    );
+    let tool = client
+        .create_tool(&tool_spec(one, 8, None))
+        .expect("a tool window");
+    for (window, anchor) in [(tool, two), (two, tool)] {
+        client
+            .restack_window(window, anchor, StackPlace::Behind)
+            .expect("posted");
+        assert_eq!(
+            refusal(&mut client),
+            Some(refused(window, PostedRequest::Restack, Errno::NotSupported)),
+            "a transient stands with its parent"
+        );
+    }
+    let mut other = connected_as(&loopback, TICKET_B);
+    loopback.borrow_mut().ticket = TICKET_B;
+    let theirs = create_id(&mut other, 7, EVENTS_B, 1, "theirs").expect("a window");
+    loopback.borrow_mut().ticket = TICKET_A;
+    client
+        .restack_window(one, theirs, StackPlace::Behind)
+        .expect("posted");
+    assert_eq!(
+        refusal(&mut client),
+        Some(refused(one, PostedRequest::Restack, Errno::NotFound)),
+        "another application's window is no anchor, and answers as none"
+    );
+    assert_eq!(loopback.borrow().host.restacks.len(), 2);
+}
+
+#[test]
+fn an_owner_declares_scroll_bars_for_its_own_top_level_window_and_nothing_else() {
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN), (8, FRAME_LEN)]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "Bridge").expect("a window");
+    let bars = ScrollBars {
+        place: ScrollBarPlace::Beside,
+        vertical: Some(ScrollSpan {
+            content: 2000,
+            offset: 64,
+            line: 16,
+        }),
+        horizontal: None,
+        repeats: true,
+    };
+    client.set_scroll_bars(window, bars).expect("posted");
+    assert_eq!(loopback.borrow().host.scroll_bars, [(window, bars)]);
+    let tool = client
+        .create_tool(&tool_spec(window, 8, None))
+        .expect("a tool window");
+    client.set_scroll_bars(tool, bars).expect("posted");
+    assert_eq!(
+        refusal(&mut client),
+        Some(refused(
+            tool,
+            PostedRequest::ScrollBars,
+            Errno::NotSupported
+        )),
+        "a transient scrolls with its parent"
+    );
+    client.set_scroll_bars(window + 99, bars).expect("posted");
+    assert_eq!(
+        refusal(&mut client),
+        Some(refused(
+            window + 99,
+            PostedRequest::ScrollBars,
+            Errno::NotFound
+        ))
+    );
+    assert_eq!(loopback.borrow().host.scroll_bars.len(), 1);
+}
+
+#[test]
+fn an_owner_says_what_its_own_top_level_window_s_frame_offers_and_nothing_else() {
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN), (8, FRAME_LEN)]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "Bridge").expect("a window");
+    let bare = WindowFurniture {
+        closes: false,
+        minimizes: true,
+        titled: false,
+    };
+    client.set_furniture(window, bare).expect("posted");
+    assert_eq!(loopback.borrow().host.furniture, [(window, bare)]);
+    let tool = client
+        .create_tool(&tool_spec(window, 8, None))
+        .expect("a tool window");
+    client.set_furniture(tool, bare).expect("posted");
+    assert_eq!(
+        refusal(&mut client),
+        Some(refused(tool, PostedRequest::Furniture, Errno::NotSupported))
+    );
+    assert_eq!(loopback.borrow().host.furniture.len(), 1);
+}
+
+/// An attached window of `parent` granted as `shm`, `framed` or not, at
+/// `offset` from the parent's client origin.
+fn attached_spec(
+    parent_window_id: u64,
+    shm: u64,
+    offset: (i32, i32),
+    framed: bool,
+) -> AttachedSpec {
+    AttachedSpec {
+        transient: transient_spec(parent_window_id, shm, EVENTS_A),
+        offset_x: offset.0,
+        offset_y: offset.1,
+        framed,
+    }
+}
+
+/// A loopback whose session admits the application `TICKET_A` runs as one
+/// hosting a foreign desktop, with `regions` to grant.
+fn hosting_loopback(regions: &[(u64, usize)]) -> Rc<RefCell<Loopback>> {
+    let loopback = Loopback::with_regions(regions);
+    let bridge = AppIdentity::new("os.tairix.bridge", PublisherId::from_raw([3; 32]))
+        .expect("a well-formed identity");
+    loopback.borrow_mut().identity.apps = alloc::vec![(TICKET_A, bridge)];
+    loopback.borrow_mut().host.attached.hosts_desktop = Some(bridge);
+    loopback
+}
+
+/// Attached windows are what only a hosted desktop opens: the host decides
+/// against the application the kernel attests for that very call, before
+/// the id is admitted or any region mapped, and a refusal leaves nothing.
+#[test]
+fn an_attached_window_is_opened_only_for_an_application_hosting_a_foreign_desktop() {
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN), (8, FRAME_LEN)]);
+    let other = AppIdentity::new("os.tairix.paint", PublisherId::from_raw([4; 32]))
+        .expect("a well-formed identity");
+    loopback.borrow_mut().identity.apps = alloc::vec![(TICKET_A, other)];
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "Paint").expect("a window");
+    let refused_open = settled(&mut client, |client| {
+        client.create_attached(&attached_spec(window, 8, (0, -20), false))
+    });
+    assert_eq!(refused_open, Err(Errno::PermissionDenied));
+    let host = &loopback.borrow().host;
+    assert_eq!(host.attached.admissions, [(proc_id(0xA1), Some(other))]);
+    assert!(host.attached.opened.is_empty());
+    assert_eq!(
+        loopback.borrow().server.window_count(),
+        1,
+        "nothing recorded"
+    );
+}
+
+#[test]
+fn an_attached_window_whose_caller_cannot_be_attested_is_refused_by_the_host() {
+    let loopback = hosting_loopback(&[(7, FRAME_LEN), (8, FRAME_LEN)]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "Bridge").expect("a window");
+    loopback.borrow_mut().identity.attest_error = Some(Errno::NotFound);
+    let refused = settled(&mut client, |client| {
+        client.create_attached(&attached_spec(window, 8, (0, -20), true))
+    });
+    assert_eq!(refused, Err(Errno::PermissionDenied));
+    let host = &loopback.borrow().host;
+    assert_eq!(
+        host.attached.admissions,
+        [(proc_id(0xA1), None)],
+        "the host is asked, so the refusal is its to record"
+    );
+    assert!(host.attached.opened.is_empty());
+}
+
+/// One opens on a top-level window or on another attached window, never on
+/// a popup, a tool window, a dialog or a window it does not own; closing the
+/// top-level window closes the whole chain hung from it.
+#[test]
+fn an_attached_window_hangs_from_a_window_or_an_attached_one_and_closes_with_its_chain() {
+    let loopback = hosting_loopback(&[
+        (7, FRAME_LEN),
+        (8, FRAME_LEN),
+        (9, FRAME_LEN),
+        (10, FRAME_LEN),
+    ]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "Bridge").expect("a window");
+    let pane = settled(&mut client, |client| {
+        client.create_attached(&attached_spec(window, 8, (0, -20), true))
+    })
+    .expect("attached to its window");
+    let inner = settled(&mut client, |client| {
+        client.create_attached(&attached_spec(pane, 9, (-4, 2), false))
+    })
+    .expect("attached to the attached window");
+    assert_eq!(
+        loopback.borrow().host.attached.opened,
+        [(pane, window, 0, -20, true), (inner, pane, -4, 2, false)]
+    );
+    let tool = settled(&mut client, |client| {
+        client.create_tool(&tool_spec(window, 10, None))
+    })
+    .expect("a tool window");
+    assert_eq!(
+        settled(&mut client, |client| {
+            client.create_attached(&attached_spec(tool, 10, (0, 0), false))
+        }),
+        Err(Errno::NotSupported),
+        "a tool window is no parent for one"
+    );
+    assert_eq!(
+        settled(&mut client, |client| {
+            client.create_attached(&attached_spec(window + 99, 10, (0, 0), false))
+        }),
+        Err(Errno::NotFound)
+    );
+    client.close(window).expect("posted");
+    let closed = &loopback.borrow().host.closed;
+    for id in [window, pane, inner, tool] {
+        assert!(closed.contains(&id), "{id} closed with its window");
+        assert!(!client.holds_window(id), "{id} forgotten by its client");
+    }
+    assert_eq!(loopback.borrow().server.window_count(), 0);
+}
+
+/// An attached window is placed by its owner alone, and may carry scroll
+/// bars as a window does; neither request reaches the host for a window it
+/// does not apply to.
+#[test]
+fn an_owner_places_its_attached_window_and_gives_it_scroll_bars() {
+    let loopback = hosting_loopback(&[(7, FRAME_LEN), (8, FRAME_LEN)]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "Bridge").expect("a window");
+    let pane = settled(&mut client, |client| {
+        client.create_attached(&attached_spec(window, 8, (0, -20), true))
+    })
+    .expect("attached");
+    client.place_attached(pane, 12, -30).expect("posted");
+    assert_eq!(loopback.borrow().host.attached.places, [(pane, 12, -30)]);
+    client.place_attached(window, 1, 1).expect("posted");
+    assert_eq!(
+        refusal(&mut client),
+        Some(refused(
+            window,
+            PostedRequest::PlaceAttached,
+            Errno::NotSupported
+        )),
+        "a window of its own is placed by the user"
+    );
+    let bars = ScrollBars {
+        place: ScrollBarPlace::Beside,
+        vertical: Some(ScrollSpan {
+            content: 900,
+            offset: 0,
+            line: 16,
+        }),
+        horizontal: None,
+        repeats: false,
+    };
+    client.set_scroll_bars(pane, bars).expect("posted");
+    assert_eq!(loopback.borrow().host.scroll_bars, [(pane, bars)]);
+}
+
+#[test]
 fn a_tool_window_opens_through_its_own_path_and_closes_alone() {
     let loopback = Loopback::with_regions(&[(7, FRAME_LEN), (8, FRAME_LEN)]);
     let mut client = connected(&loopback);
@@ -3707,11 +4111,47 @@ fn a_refused_dialog_commits_nothing_and_spends_no_activation() {
     );
 }
 
+/// However little frame each window maps, one client holds at most its count
+/// of windows, of every kind, while another client is unaffected and a
+/// closed window makes room.
+#[test]
+fn a_client_holds_at_most_its_window_count_however_small_each_window_is() {
+    let loopback = Loopback::budgeted(MockMapper::with_regions(&[(7, FRAME_LEN)]), u64::MAX);
+    let mut client = connected(&loopback);
+    let first = create_id(&mut client, 7, EVENTS_A, 1, "w").expect("a window");
+    for _ in 1..CLIENT_WINDOWS_MAX {
+        create_id(&mut client, 7, EVENTS_A, 1, "w").expect("within the count");
+    }
+    assert_eq!(
+        create_id(&mut client, 7, EVENTS_A, 1, "w"),
+        Err(Errno::LimitExceeded)
+    );
+    assert_eq!(
+        settled(&mut client, |client| {
+            client.create_popup(&popup_spec(first, 7, EVENTS_A, 0, 0))
+        }),
+        Err(Errno::LimitExceeded),
+        "a popup is a window too"
+    );
+    let mut other = connected_as(&loopback, TICKET_B);
+    loopback.borrow_mut().ticket = TICKET_B;
+    assert!(
+        create_id(&mut other, 7, EVENTS_B, 1, "b").is_ok(),
+        "another client's own count"
+    );
+    loopback.borrow_mut().ticket = TICKET_A;
+    client.close(first).expect("posted");
+    assert!(
+        create_id(&mut client, 7, EVENTS_A, 1, "w").is_ok(),
+        "room once one closes"
+    );
+}
+
 #[test]
 fn a_request_naming_another_applications_mailbox_is_refused() {
     // Every answer goes to the mailbox the caller binds for itself: a client
     // naming another's would have its events delivered into that one.
-    let loopback = Loopback::with_regions(&[(7, FRAME_LEN)]);
+    let loopback = hosting_loopback(&[(7, FRAME_LEN), (8, FRAME_LEN)]);
     let mut client = connected(&loopback);
     assert_eq!(
         create_id(&mut client, 7, EVENTS_B, 1, "Files"),
@@ -3727,6 +4167,17 @@ fn a_request_naming_another_applications_mailbox_is_refused() {
     );
     assert_eq!(loopback.borrow().server.window_count(), 0);
     assert!(loopback.borrow().host.alerts.is_empty());
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "Bridge").expect("a window");
+    let foreign = AttachedSpec {
+        transient: transient_spec(window, 8, EVENTS_B),
+        ..attached_spec(window, 8, (0, 0), false)
+    };
+    assert_eq!(
+        settled(&mut client, |client| client.create_attached(&foreign)),
+        Err(Errno::PermissionDenied),
+        "nor an attached window, though its application may open one"
+    );
+    assert!(loopback.borrow().host.attached.opened.is_empty());
 }
 
 #[test]

@@ -280,7 +280,7 @@ impl Refused {
 }
 
 /// A built-in module's `*` command, or a keyword it has help on.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Command {
     /// Its name.
     pub name: &'static str,
@@ -344,7 +344,7 @@ impl Command {
 }
 
 /// What `*Help` says of a command.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum Help {
     /// Text.
     Text(&'static str),
@@ -819,6 +819,13 @@ impl Os<'_> {
             }
         }
         Ok(None)
+    }
+
+    /// Where `builtin`'s active module's code begins; none while it is not
+    /// active.
+    #[must_use]
+    pub fn module_code_of(&self, builtin: &'static Builtin) -> Option<u32> {
+        self.builtin_active(builtin).map(|(code, _)| code)
     }
 
     /// The address of `builtin`'s guest code in its active module; none

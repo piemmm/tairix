@@ -2259,6 +2259,8 @@ fn promotion_waits_for_a_frame_that_genuinely_covers() {
         size: WindowSizeState::Restored,
         movable: true,
         resizable: true,
+        closes: true,
+        minimizes: true,
     };
     assert!(c.set_window_frame(id, WindowFrame::new(state)));
     c.set_window_size_state(id, WindowSizeState::Fullscreen, c.screen_rect())

@@ -13,9 +13,10 @@
 //!   a 32K table, a 32768-byte table of colour numbers behind a guard block,
 //!   and without one draws nothing;
 //! - flag bit 7 makes R7 a colour mapping descriptor for a deep sprite: its
-//!   transfer function is called once for each colour the sprite holds, and
-//!   what it gives is drawn on a deep destination, or found in a palettised
-//!   one's 32K table;
+//!   transfer function is called for each source pixel as it is drawn, once
+//!   on each destination row it reaches, a masked one not at all, and what it
+//!   gives is drawn on a deep destination, or found in a palettised one's 32K
+//!   table;
 //! - a picture, a JPEG decoded, is drawn as a deep sprite is on a deep
 //!   destination, and on a palettised one each of its colours is found in
 //!   the 32K table.
@@ -24,6 +25,7 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use tairix_colour::Rgb;
+use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::os::{Entry, Fail, Os, Regs};
 use tairix_vdu::palette::default_256;
 
@@ -109,10 +111,10 @@ pub(crate) struct Converted {
 
 impl Converted {
     /// A plot of `source` on `destination` with `flags` and R7 `table`, and
-    /// the destination as it stands after. Making it may run guest code — the
-    /// colour mapping, a claimant of `PaletteV`, a module asked about a mode —
-    /// which may move the destination, or leave it in another form, onto
-    /// which the plot draws nothing.
+    /// the destination as it stands after. Making it may run guest code — a
+    /// claimant of `PaletteV`, a module asked about a mode — which may move
+    /// the destination, or leave it in another form, onto which the plot
+    /// draws nothing.
     ///
     /// # Errors
     ///
@@ -181,10 +183,9 @@ impl Converted {
 }
 
 /// The sprite `checked` turned into `destination`'s pixels with `flags` and
-/// R7 `table` before any of its rows are read but a mapped plot's, every one
-/// of which the mapping is given: the sprite as read, the conversion, and the
-/// destination as the guest code making it left it, which the rows to read
-/// are chosen against.
+/// R7 `table` before any of its rows are read: the sprite as read, the
+/// conversion, and the destination as the guest code making it left it,
+/// which the rows to read are chosen against.
 pub(crate) fn converted_first(
     os: &mut Os<'_>,
     checked: &Checked<'_>,
@@ -192,19 +193,13 @@ pub(crate) fn converted_first(
     flags: PlotFlags,
     table: u32,
 ) -> Result<(Source, Converted, Destination), Fail> {
-    let rows = if mapped(&checked.pixels, flags) {
-        0..checked.height
-    } else {
-        0..0
-    };
-    let source = checked.coloured(os, rows)?;
+    let source = checked.coloured(os, 0..0)?;
     let (converted, destination) = Converted::of(os, &source, destination, flags, table)?;
     Ok((source, converted, destination))
 }
 
 /// Whether a plot of a sprite of `pixels` with `flags` takes its colours
-/// through the guest's colour mapping: every colour the sprite holds, so
-/// every row is read before it.
+/// through the guest's colour mapping.
 pub(crate) const fn mapped(pixels: &Pixels, flags: PlotFlags) -> bool {
     flags.mapping() && !pixels.paletted()
 }
@@ -237,11 +232,9 @@ pub(crate) enum Conversion {
     /// A palettised destination's colour number from a deep pixel's five-bit
     /// channels through a 32K table.
     ThirtyTwoK(Rc<Vec<u8>>, Direct),
-    /// The destination's pixel for each colour a deep sprite or a picture
-    /// holds, through a colour mapping, ordered by the source's pixel and
-    /// keyed by the bits the second word keeps: a pixel's colour, not its
-    /// alpha or spare bits.
-    Mapped(Vec<(u32, u32)>, u32),
+    /// The destination's pixel for a deep sprite's or a picture's pixel
+    /// through a colour mapping's transfer function.
+    Mapped(Mapping),
     /// Nothing drawn.
     Nothing,
 }
@@ -297,15 +290,10 @@ impl Conversion {
             return Ok(Self::Bytes(os.read_vec(table, entries)?));
         }
         if mapped(&source.pixels, flags) {
-            let colours = distinct_colours(os, source)?;
-            let mapped = match (palettised, destination.direct()) {
-                (Some(palettised), _) => map_colours(os, source, colours, table, |rgb| {
-                    palettised.number(Rgb::new(rgb[0], rgb[1], rgb[2]))
-                })?,
-                (None, true) => map_colours(os, source, colours, table, |rgb| direct.pack(rgb))?,
-                (None, false) => return Ok(Self::Nothing),
+            let Some(into) = Into::of(palettised, destination) else {
+                return Ok(Self::Nothing);
             };
-            return Ok(Self::Mapped(mapped, source.direct.colour_bits()));
+            return Ok(Self::Mapped(Mapping::read(os, table, source.direct, into)?));
         }
         if destination.direct() {
             return Ok(Self::Direct(source.direct, direct));
@@ -323,10 +311,15 @@ impl Conversion {
         ))
     }
 
-    /// The destination's pixel for colour `colour`, if one is drawn.
-    pub(crate) fn pixel(&self, colour: u32) -> Option<u32> {
+    /// The destination's pixel for colour `colour`, a mapped one's through
+    /// its transfer function; none where nothing is drawn.
+    ///
+    /// # Errors
+    ///
+    /// The transfer function's.
+    pub(crate) fn pixel(&self, os: &mut Os<'_>, colour: u32) -> Result<Option<u32>, Fail> {
         let index = colour as usize;
-        match self {
+        Ok(match self {
             Self::Raw => Some(colour),
             Self::Bytes(table) => table.get(index).map(|&b| u32::from(b)),
             Self::Words(table) => table.get(index).copied(),
@@ -337,13 +330,70 @@ impl Conversion {
                 let [r, g, b] = from.unpack_replicated(colour).map(|v| v.to_le_bytes()[0]);
                 table.get(fifteen(Rgb::new(r, g, b))).map(|&b| u32::from(b))
             }
-            Self::Mapped(colours, kept) => colours
-                .binary_search_by_key(&(colour & kept), |&(from, _)| from)
-                .ok()
-                .and_then(|at| colours.get(at))
-                .map(|&(_, to)| to),
+            Self::Mapped(mapping) => Some(mapping.pixel(os, colour)?),
             Self::Nothing => None,
+        })
+    }
+}
+
+/// A colour mapping descriptor's transfer function as a plot calls it: its
+/// R12 and address, the caller's form it is entered in, the source's pixel
+/// form, and what the colour it gives becomes.
+pub(crate) struct Mapping {
+    workspace: u32,
+    function: u32,
+    bits: Bits,
+    from: Direct,
+    into: Into,
+}
+
+/// What a mapped colour becomes: a direct-colour destination's pixel, or a
+/// palettised one's colour number from its 32K table.
+enum Into {
+    Direct(Direct),
+    Numbered(Rc<Vec<u8>>),
+}
+
+impl Into {
+    /// For `destination`, whose colours `palettised` gives where it is
+    /// palettised; none for a palettised one whose colours are not known.
+    fn of(palettised: Option<&Palettised>, destination: &Format) -> Option<Self> {
+        match (palettised, destination.direct()) {
+            (Some(palettised), _) => Some(Self::Numbered(Rc::clone(&palettised.table))),
+            (None, true) => Some(Self::Direct(Direct::of(destination))),
+            (None, false) => None,
         }
+    }
+}
+
+impl Mapping {
+    /// The descriptor at `descriptor`, for a source of pixel form `from`.
+    fn read(os: &mut Os<'_>, descriptor: u32, from: Direct, into: Into) -> Result<Self, Fail> {
+        Ok(Self {
+            workspace: os.read_word(descriptor)?,
+            function: os.read_word(descriptor.wrapping_add(4))?,
+            bits: os.caller_bits(),
+            from,
+            into,
+        })
+    }
+
+    /// The destination's pixel for source pixel `colour`: its colour, apart
+    /// from its alpha and spare bits, through the transfer function.
+    fn pixel(&self, os: &mut Os<'_>, colour: u32) -> Result<u32, Fail> {
+        let [r, g, b] = self
+            .from
+            .unpack_replicated(colour & self.from.colour_bits())
+            .map(|v| v.to_le_bytes()[0]);
+        let mut regs = Regs::default();
+        regs.r[0] = Rgb::new(r, g, b).riscos_word();
+        regs.r[12] = self.workspace;
+        os.call_routine(self.function, self.bits, Entry::Supervisor, &mut regs)?;
+        let mapped = Rgb::from_riscos_word(regs.r[0]);
+        Ok(match &self.into {
+            Into::Direct(direct) => direct.pack(mapped.to_array()),
+            Into::Numbered(table) => table.get(fifteen(mapped)).map_or(0, |&n| u32::from(n)),
+        })
     }
 }
 
@@ -359,73 +409,23 @@ impl Conversion {
         palettised: Option<&Palettised>,
         mapping: Option<u32>,
     ) -> Result<Self, Fail> {
-        let direct = Direct::of(destination);
-        let descriptor = match (palettised, destination.direct(), mapping) {
-            (None, false, _) => return Ok(Self::Nothing),
-            (None, true, None) => return Ok(Self::Direct(source.direct, direct)),
-            // Each pixel found in the 32K table as it is drawn: no colour
-            // needs gathering where no descriptor maps them first.
-            (Some(palettised), _, None) => {
-                return Ok(Self::ThirtyTwoK(
-                    Rc::clone(&palettised.table),
-                    source.direct,
-                ));
-            }
-            (_, _, Some(descriptor)) => descriptor,
-        };
-        let colours = distinct_colours(os, source)?;
-        let to = |rgb: [u8; 3]| match palettised {
-            Some(palettised) => palettised.number(Rgb::new(rgb[0], rgb[1], rgb[2])),
-            None => direct.pack(rgb),
-        };
-        let colours = map_colours(os, source, colours, descriptor, to)?;
-        Ok(Self::Mapped(colours, source.direct.colour_bits()))
+        if let Some(descriptor) = mapping {
+            let Some(into) = Into::of(palettised, destination) else {
+                return Ok(Self::Nothing);
+            };
+            return Ok(Self::Mapped(Mapping::read(
+                os,
+                descriptor,
+                source.direct,
+                into,
+            )?));
+        }
+        Ok(match (palettised, destination.direct()) {
+            (Some(palettised), _) => Self::ThirtyTwoK(Rc::clone(&palettised.table), source.direct),
+            (None, true) => Self::Direct(source.direct, Direct::of(destination)),
+            (None, false) => Self::Nothing,
+        })
     }
-}
-
-/// Each colour the rows read of `source` hold, its colour's bits alone, once,
-/// in order, with room for its pixel.
-fn distinct_colours(os: &mut Os<'_>, source: &Source) -> Result<Vec<(u32, u32)>, Fail> {
-    let kept = source.direct.colour_bits();
-    let mut colours = Vec::new();
-    let rows = source.rows();
-    let count = usize::try_from(u64::from(source.width) * u64::from(rows.end - rows.start))
-        .unwrap_or(usize::MAX);
-    if colours.try_reserve_exact(count).is_err() {
-        return Err(os.error(NO_MEMORY));
-    }
-    for row in rows {
-        colours.extend((0..source.width).map(|x| (source.colour(x, row) & kept, 0)));
-    }
-    colours.sort_unstable_by_key(|&(from, _)| from);
-    colours.dedup_by_key(|&mut (from, _)| from);
-    Ok(colours)
-}
-
-/// `colours`, each through the transfer function of the colour mapping
-/// descriptor at `descriptor`, as `to` gives the result's pixel.
-fn map_colours(
-    os: &mut Os<'_>,
-    source: &Source,
-    mut colours: Vec<(u32, u32)>,
-    descriptor: u32,
-    to: impl Fn([u8; 3]) -> u32,
-) -> Result<Vec<(u32, u32)>, Fail> {
-    let workspace = os.read_word(descriptor)?;
-    let function = os.read_word(descriptor.wrapping_add(4))?;
-    let bits = os.caller_bits();
-    for (from, onto) in &mut colours {
-        let [r, g, b] = source
-            .direct
-            .unpack_replicated(*from)
-            .map(|v| v.to_le_bytes()[0]);
-        let mut regs = Regs::default();
-        regs.r[0] = Rgb::new(r, g, b).riscos_word();
-        regs.r[12] = workspace;
-        os.call_routine(function, bits, Entry::Supervisor, &mut regs)?;
-        *onto = to(Rgb::from_riscos_word(regs.r[0]).to_array());
-    }
-    Ok(colours)
 }
 
 /// The `entries` bytes at `address`, each a colour number and its tint, as

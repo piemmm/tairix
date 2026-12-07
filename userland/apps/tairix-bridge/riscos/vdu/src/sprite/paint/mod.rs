@@ -24,7 +24,7 @@ mod transformed;
 use core::ops::Range;
 
 use tairix_riscos_kernel::os::{Fail, Os};
-use tairix_riscos_kernel::swi::sprite_op::THROUGH_MASK;
+use tairix_riscos_kernel::swi::sprite_op::{COLOUR_MAPPING, THROUGH_MASK};
 
 use crate::canvas::Canvas;
 use crate::changed::Rect;
@@ -64,7 +64,7 @@ impl PlotFlags {
     }
 
     pub(crate) const fn mapping(self) -> bool {
-        self.0 & 0x80 != 0
+        self.0 & COLOUR_MAPPING != 0
     }
 
     /// The share of each pixel kept away, 0 for none to 255 for all but a
@@ -188,12 +188,26 @@ pub(crate) struct Destination {
 }
 
 impl Destination {
+    /// The destination as it stands: a screen that holds no pixels shows
+    /// none of a plot, its window empty.
     pub(crate) fn now(os: &mut Os<'_>) -> Result<Self, Fail> {
         state::with(os, |vdu, _| {
+            let (canvas, window) = vdu.canvas().map_or(
+                (
+                    Canvas::NONE,
+                    Rect {
+                        left: 0,
+                        bottom: 0,
+                        right: -1,
+                        top: -1,
+                    },
+                ),
+                |canvas| (canvas, vdu.graphics.window),
+            );
             Ok(Self {
                 format: *vdu.format(),
-                canvas: vdu.canvas(),
-                window: vdu.graphics.window,
+                canvas,
+                window,
             })
         })
     }

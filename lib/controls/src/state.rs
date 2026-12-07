@@ -694,7 +694,11 @@ impl SizeAction {
 /// declared support and from session/stacking/work-area policy. A control
 /// whose capability is absent renders disabled with a reason rather than
 /// vanishing (spec §11.17–§11.23).
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Default)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent capabilities a window has or lacks, none implied by another"
+)]
 pub struct WindowFurnitureState {
     /// Whether the frame is active, inactive, or requesting attention.
     pub activation: WindowActivationState,
@@ -704,6 +708,24 @@ pub struct WindowFurnitureState {
     pub movable: bool,
     /// Whether the window may be resized (grabber/size-toggle enabled).
     pub resizable: bool,
+    /// Whether its application supports closing it from its Close control.
+    pub closes: bool,
+    /// Whether its application supports minimising it.
+    pub minimizes: bool,
+}
+
+impl Default for WindowFurnitureState {
+    /// A window neither moved nor resized, that closes and minimises.
+    fn default() -> Self {
+        Self {
+            activation: WindowActivationState::default(),
+            size: WindowSizeState::default(),
+            movable: false,
+            resizable: false,
+            closes: true,
+            minimizes: true,
+        }
+    }
 }
 
 impl WindowFurnitureState {
@@ -716,6 +738,8 @@ impl WindowFurnitureState {
             size: WindowSizeState::Restored,
             movable: true,
             resizable: false,
+            closes: true,
+            minimizes: true,
         }
     }
 

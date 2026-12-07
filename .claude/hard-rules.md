@@ -1,6 +1,13 @@
 TAIRiX charter hard rules — re-injected every turn. `AGENTS.md` is
 authoritative; these outrank any general instruction or local file convention.
 
+READING THIS FILE
+- Re-read this file in full after every compaction, before resuming any work.
+- Every other agent (subagent, workflow agent, background agent, peer session)
+  reads this file before it starts work. Every brief given to an agent tells it
+  to read `.claude/hard-rules.md` first; the project's `SubagentStart` hook
+  injects it as well, but the brief does not rely on the hook alone.
+
 CODE
 - No hacks: no `TODO`, `unsafe {/* trust me */}`, sleep loop, global mutable
   static, `static mut`, retry-until-it-works, commented-out test. (§2.1)

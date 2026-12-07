@@ -69,6 +69,19 @@ pub struct VduDrivers {
     /// When their next timed work falls due on the monotonic clock: a frame
     /// someone waits for, a flash to show.
     pub deadline: for<'a, 'b> fn(&'a mut Os<'b>) -> Option<u64>,
+    /// When the screen's next frame begins on the monotonic clock.
+    pub next_frame: for<'a, 'b> fn(&'a mut Os<'b>) -> u64,
+    /// The current context's screen as a Wimp task's: given a desktop, its
+    /// mode, holding no pixels since a task draws only into its windows;
+    /// given none, its task gone, a screen of its own again once written to.
+    pub desktop:
+        for<'a, 'b> fn(&'a mut Os<'b>, Option<crate::desktop::DesktopScreen>) -> Result<(), Fail>,
+    /// The current context's screen out of sight until it is next written
+    /// to, as a command window waits for its first output.
+    pub hide: for<'a, 'b> fn(&'a mut Os<'b>),
+    /// Whether the current context's screen shows: written to since it was
+    /// put out of sight, and no Wimp task's.
+    pub shown: for<'a, 'b> fn(&'a mut Os<'b>) -> bool,
     /// A key read while `OS_Byte` 4 gives it to the copy cursor — Copy 0,
     /// then left, right, down and up — the character Copy copies, if any.
     pub edit: for<'a, 'b> fn(&'a mut Os<'b>, u8) -> Result<Option<u8>, Fail>,
@@ -84,6 +97,29 @@ pub struct VduDrivers {
     pub routines: &'static [crate::module::Code],
     /// The vectors whose default they are.
     pub vectors: &'static [crate::module::VectorDefault],
+}
+
+/// [`VduDrivers::desktop`] for drivers that keep no desktop: the screen
+/// stays as it is.
+pub fn no_desktop(
+    _os: &mut Os<'_>,
+    _desktop: Option<crate::desktop::DesktopScreen>,
+) -> Result<(), Fail> {
+    Ok(())
+}
+
+/// [`VduDrivers::hide`] for drivers whose screen always shows.
+pub const fn no_hiding(_os: &mut Os<'_>) {}
+
+/// [`VduDrivers::shown`] for drivers whose screen always shows.
+pub const fn always_shown(_os: &mut Os<'_>) -> bool {
+    true
+}
+
+/// The clock's next tick: [`VduDrivers::next_frame`] for drivers that keep
+/// no frames.
+pub fn next_tick(os: &mut Os<'_>) -> u64 {
+    os.now().saturating_add(1)
 }
 
 /// The most routines [`VduDrivers::routines`] may hold.

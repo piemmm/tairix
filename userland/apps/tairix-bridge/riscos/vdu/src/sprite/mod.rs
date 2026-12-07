@@ -58,7 +58,7 @@ pub(crate) mod reason {
     pub(crate) const CREATE: u32 = 15;
     pub(crate) const GET_AT: u32 = 16;
     pub(crate) const VERIFY: u32 = 17;
-    pub(crate) const SELECT: u32 = 24;
+    pub(crate) const SELECT: u32 = super::sprite_op::SELECT;
     pub(crate) const DELETE: u32 = 25;
     pub(crate) const RENAME: u32 = 26;
     pub(crate) const COPY: u32 = 27;
@@ -88,14 +88,14 @@ pub(crate) mod reason {
     pub(crate) const PLOT_MASK_AT: u32 = 49;
     pub(crate) const PLOT_MASK_SCALED: u32 = 50;
     pub(crate) const PAINT_CHARACTER: u32 = 51;
-    pub(crate) const PUT_SCALED: u32 = 52;
+    pub(crate) const PUT_SCALED: u32 = super::sprite_op::PUT_SCALED;
     pub(crate) const PUT_GREY_SCALED: u32 = 53;
     pub(crate) const REMOVE_WASTAGE: u32 = 54;
     pub(crate) const PLOT_MASK_TRANSFORMED: u32 = 55;
     pub(crate) const PUT_TRANSFORMED: u32 = super::sprite_op::PUT_TRANSFORMED;
     pub(crate) const ROWS: u32 = 57;
     pub(crate) const COLUMNS: u32 = 58;
-    pub(crate) const SWITCH_TO_SPRITE: u32 = 60;
+    pub(crate) const SWITCH_TO_SPRITE: u32 = super::sprite_op::SWITCH_TO_SPRITE;
     pub(crate) const SWITCH_TO_MASK: u32 = super::sprite_op::SWITCH_TO_MASK;
     pub(crate) const SAVE_AREA_SIZE: u32 = 62;
     pub(crate) const TILE: u32 = 65;

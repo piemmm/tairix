@@ -170,6 +170,13 @@ pub const APPINFO_FLAG_SAVER_PARALLEL: u32 = 1 << 6;
 /// memory ceiling.
 pub const APPINFO_FLAG_SAVER_LARGE_MEMORY: u32 = 1 << 7;
 
+/// [`AppInfoHeader::flags`] bit: this application **hosts a foreign
+/// desktop**, so the desktop admits it the windows a hosted desktop's own
+/// windows need — windows attached to others of its own, their panes
+/// (`plans/RISCOS-EMULATOR.md` RO33). Claimed in the *signed* manifest, so a
+/// running process cannot grant itself them.
+pub const APPINFO_FLAG_HOSTS_DESKTOP: u32 = 1 << 8;
+
 /// The privileged feeds, which only a system-signed screensaver is admitted
 /// with. Claimed in the *signed* manifest, so a running saver cannot widen
 /// what its host hands it.
@@ -191,6 +198,7 @@ pub const APPINFO_FLAGS_SAVER_OWN: u32 =
 pub const APPINFO_FLAG_MASK: u32 = APPINFO_FLAG_NO_ICON_BAR
     | APPINFO_FLAG_MULTI_INSTANCE
     | APPINFO_FLAG_DOCUMENT_WRITE
+    | APPINFO_FLAG_HOSTS_DESKTOP
     | APPINFO_FLAGS_SAVER;
 
 /// A bundle identifier as a validated, inline, fixed-width field.
@@ -1370,6 +1378,11 @@ impl AppInfoHeader {
         if !saver_shape_holds(program, flags, requests, option_count, library) {
             return Err(Errno::OutOfRange);
         }
+        // Only a graphical application has windows a hosted desktop's own
+        // windows could hang from.
+        if flags & APPINFO_FLAG_HOSTS_DESKTOP != 0 && program != ProgramKind::Application {
+            return Err(Errno::OutOfRange);
+        }
 
         let header = Self {
             magic,
@@ -1543,6 +1556,13 @@ impl AppInfoHeader {
     #[must_use]
     pub const fn runs_one_instance(&self) -> bool {
         self.flags & APPINFO_FLAG_MULTI_INSTANCE == 0
+    }
+
+    /// Whether this bundle hosts a foreign desktop
+    /// ([`APPINFO_FLAG_HOSTS_DESKTOP`]).
+    #[must_use]
+    pub const fn hosts_foreign_desktop(&self) -> bool {
+        self.flags & APPINFO_FLAG_HOSTS_DESKTOP != 0
     }
 
     /// Whether this bundle is handed its documents read-write, where the user
@@ -2054,13 +2074,14 @@ mod tests {
         body_len, browse_entry, browse_type_at, digest_bundle_contents, mime_type_at,
         resolve_library, validate_bundle_layout, AppInfoHeader, BundleEntry, BundleFileDigest,
         BundleLayoutError, LibraryCategory, LibraryError, LibraryScope, ProgramKind,
-        PublisherBinding, PublisherId, APPINFO_FLAG_DOCUMENT_WRITE, APPINFO_FLAG_MASK,
-        APPINFO_FLAG_MULTI_INSTANCE, APPINFO_FLAG_NO_ICON_BAR, APPINFO_MAGIC, APPINFO_MAX_BROWSE,
-        APPINFO_MAX_CAPABILITIES, APPINFO_MAX_MIME, BROWSE_ENTRY_LEN, BUNDLE_CONTENT_DIGEST_MAGIC,
-        BUNDLE_ID_MAX, BUNDLE_SUFFIX, DATETIME_RUN_PATH, DESKTOP_RUN_PATH, FILES_RUN_PATH,
-        GREETER_RUN_PATH, HOME_APPLICATION_STORE_DIR, HOME_COMMAND_STORE_DIR, MIME_ENTRY_LEN,
-        MIME_TYPE_MAX, PUBLISHER_CERT_CONTEXT, PUBLISHER_CERT_MESSAGE_LEN, PUBLISHER_ID_CONTEXT,
-        PUBLISHER_ID_LEN, PUBLISHER_ID_PREIMAGE_LEN, SETTINGS_RUN_PATH, SYSTEM_APPLICATION_STORE,
+        PublisherBinding, PublisherId, APPINFO_FLAG_DOCUMENT_WRITE, APPINFO_FLAG_HOSTS_DESKTOP,
+        APPINFO_FLAG_MASK, APPINFO_FLAG_MULTI_INSTANCE, APPINFO_FLAG_NO_ICON_BAR, APPINFO_MAGIC,
+        APPINFO_MAX_BROWSE, APPINFO_MAX_CAPABILITIES, APPINFO_MAX_MIME, BROWSE_ENTRY_LEN,
+        BUNDLE_CONTENT_DIGEST_MAGIC, BUNDLE_ID_MAX, BUNDLE_SUFFIX, DATETIME_RUN_PATH,
+        DESKTOP_RUN_PATH, FILES_RUN_PATH, GREETER_RUN_PATH, HOME_APPLICATION_STORE_DIR,
+        HOME_COMMAND_STORE_DIR, MIME_ENTRY_LEN, MIME_TYPE_MAX, PUBLISHER_CERT_CONTEXT,
+        PUBLISHER_CERT_MESSAGE_LEN, PUBLISHER_ID_CONTEXT, PUBLISHER_ID_LEN,
+        PUBLISHER_ID_PREIMAGE_LEN, SETTINGS_RUN_PATH, SYSTEM_APPLICATION_STORE,
         SYSTEM_COMMAND_STORE, SYSTEM_COMPONENT_STORE, SYSTEM_LIBRARIES_DIR, SYSTEM_SERVICE_STORE,
     };
     use super::{
@@ -2485,6 +2506,21 @@ mod tests {
             );
             let decoded = AppInfoHeader::from_bytes(&sample().to_le_bytes()).expect("decodes");
             assert!(decoded.saver_feeds().is_empty());
+        }
+    }
+
+    #[test]
+    fn only_an_application_hosts_a_foreign_desktop() {
+        for kind in ProgramKind::ALL {
+            let mut h = sample();
+            h.kind = kind.to_wire();
+            h.flags = APPINFO_FLAG_HOSTS_DESKTOP;
+            let decoded = AppInfoHeader::from_bytes(&h.to_le_bytes());
+            if kind == ProgramKind::Application {
+                assert!(decoded.is_ok_and(|header| header.hosts_foreign_desktop()));
+            } else {
+                assert_eq!(decoded, Err(Errno::OutOfRange), "{kind:?}");
+            }
         }
     }
 

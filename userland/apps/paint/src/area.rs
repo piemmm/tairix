@@ -501,7 +501,7 @@ impl AreaView {
             count,
             cell,
             gap,
-            bar_breadth(scale, theme),
+            tairix_controls::ScrollBar::breadth(scale, theme),
         );
         AreaLayout {
             window,
@@ -526,7 +526,7 @@ impl AreaView {
     pub fn min_size(theme: &Theme, scale: Scale) -> (u32, u32) {
         let gap = scale.scale_length(GAP).max(1);
         let cell = cell_size(scale.scale_length(THUMB).max(1), scale, theme);
-        let bar = bar_breadth(scale, theme);
+        let bar = tairix_controls::ScrollBar::breadth(scale, theme);
         (
             cell.0 + gap * 2 + bar,
             cell.1 + gap * 2 + StatusBand::new(theme, scale).height(),
@@ -548,7 +548,7 @@ impl AreaView {
             count.max(1),
             cell,
             GAP,
-            bar_breadth(Scale::ONE, theme),
+            tairix_controls::ScrollBar::breadth(Scale::ONE, theme),
         );
         let rows = u32::try_from(fit.rows).unwrap_or(u32::MAX);
         let needed = rows
@@ -1481,11 +1481,6 @@ fn grid_fit(across: u32, room: u32, count: usize, cell: (u32, u32), gap: u32, ba
     }
     let (columns, rows) = fit(across.saturating_sub(bar));
     GridFit { columns, rows, bar }
-}
-
-/// A scroll bar's breadth at `scale` in `theme`.
-fn bar_breadth(scale: Scale, theme: &Theme) -> u32 {
-    scale.scale_length(theme.metrics().scrollbar_breadth).max(1)
 }
 
 /// The cell that draws a `thumb`-pixel thumbnail exactly, and its name.

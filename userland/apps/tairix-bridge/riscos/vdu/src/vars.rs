@@ -72,7 +72,9 @@ impl Vdu {
             145 => unsigned(g.cursor_pixels.1),
             146 => unsigned(g.new_point.0),
             147 => unsigned(g.new_point.1),
-            148 => self.canvas().start,
+            148 => self
+                .canvas()
+                .map_or(self.screen.base, |canvas| canvas.start),
             149 => self.screen.display_start_address(),
             150 => self.screen.size,
             151 => self.colours.fore.action,

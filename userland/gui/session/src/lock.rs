@@ -54,6 +54,7 @@ use alloc::string::{String, ToString};
 
 use tairix_abi::driver::display::RefreshRate;
 use tairix_abi::time::Duration64;
+use tairix_abi::window_ipc::StackPlace;
 use tairix_controls::damage::{self, Repaint};
 use tairix_greeter::{
     AuthSurface, Backdrop, Cooldown, EventContext, Outcome, Ticket, Verdict, Verifier,
@@ -278,7 +279,9 @@ impl ScreenLock {
             self.repaint(shell, compositor);
         }
         if let Some(engaged) = self.engaged.as_ref() {
-            let beneath = above.is_some_and(|anchor| compositor.stack_below(engaged.wm, anchor));
+            let beneath = above.is_some_and(|anchor| {
+                compositor.stack_against(engaged.wm, anchor, StackPlace::Behind)
+            });
             if !beneath {
                 let _ = compositor.raise(engaged.wm);
             }

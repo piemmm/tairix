@@ -93,7 +93,7 @@ use crate::tasks::TaskBridge;
 use crate::thumbs::WindowThumbnails;
 use crate::tip::{SeatTooltip, TipSource};
 use crate::windows::chain_geometry;
-use tairix_abi::window_ipc::WindowRegion;
+use tairix_abi::window_ipc::{StackPlace, WindowRegion};
 
 /// Event id of the announcement that a frame drawn in a changed look — a new
 /// appearance, contrast, density, motion or scale — reached the display, in
@@ -1078,6 +1078,27 @@ impl DesktopShell {
         Some(window)
     }
 
+    /// Open `surface` as a window attached to `parent`, its client at `offset`
+    /// from `parent`'s client origin and kept there, framed with the rim
+    /// alone when `framed`. It opens where its family stands and without the
+    /// keyboard, which it takes only when pressed. `None`, opening nothing,
+    /// for a parent the compositor will not attach to.
+    pub fn open_attached_window(
+        &mut self,
+        compositor: &mut Compositor,
+        parent: WindowId,
+        offset: Point,
+        surface: Surface,
+        framed: bool,
+    ) -> Option<WindowId> {
+        let window = compositor.add_attached_window(parent, offset, surface)?;
+        if framed {
+            compositor.set_window_frame(window, WindowFrame::attached());
+        }
+        self.follow_focus(compositor);
+        Some(window)
+    }
+
     /// Open `surface` as an alert's client, framed as a dialog titled
     /// `title`: centred across the screen a third of the way down, `cascade`
     /// pixels further down and across, and wholly on it.
@@ -1116,7 +1137,7 @@ impl DesktopShell {
         // either: it waits beneath what the user is working in.
         if behind || (owner.is_none() && !focus) {
             if let Some(front) = self.router.focused() {
-                compositor.stack_below(window, front);
+                compositor.stack_against(window, front, StackPlace::Behind);
             }
         } else if focus {
             self.router.focus(window, compositor);
@@ -1199,7 +1220,7 @@ impl DesktopShell {
         compositor.set_window_title(window, title);
         if behind {
             if let Some(front) = self.router.focused() {
-                compositor.stack_below(window, front);
+                compositor.stack_against(window, front, StackPlace::Behind);
             }
         } else if raise {
             self.router.focus(window, compositor);
@@ -1275,6 +1296,8 @@ impl DesktopShell {
             size: WindowSizeState::Restored,
             movable: true,
             resizable,
+            closes: true,
+            minimizes: true,
         });
         if !compositor.set_window_frame(window, frame) {
             return false;
@@ -3318,6 +3341,9 @@ impl DesktopShell {
             | InputResponse::SecondaryActivated { window, .. }
             | InputResponse::WindowControlAlternate { window, .. }
             | InputResponse::FurniturePressed { window } => Some(window),
+            // A press on a bar focused its window; a wheel or a drag left the
+            // focus where it was, so the router's answer covers both.
+            InputResponse::ScrollRequested { .. } => self.router.focused(),
             InputResponse::DesktopPressed => None,
             // A secondary press on the backdrop opens the pinboard's context
             // menu; it neither raises a window nor drops the focused one, so
@@ -3337,7 +3363,6 @@ impl DesktopShell {
             | InputResponse::ResizeEnded { .. }
             | InputResponse::WindowControl { .. }
             | InputResponse::Key { .. }
-            | InputResponse::Scrolled { .. }
             | InputResponse::AppScroll { .. }
             | InputResponse::AppPinch { .. }
             // A client-area hover/drag/press/release acts on the

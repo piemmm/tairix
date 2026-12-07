@@ -15,6 +15,13 @@
 //! - [`obey`]: Obey, a file of commands run a line at a time.
 //! - [`bootcommands`]: `BootCommands`, the boot sequence's commands.
 //! - [`boot`]: the boot sequence on the user's own RISC OS disc.
+//! - [`filer`]: the Filer, `RAMFSFiler` and `ResourceFiler`, bridged to the
+//!   desktop's file manager.
+//! - [`pinboard`]: the Pinboard, its commands taken and the desktop's own
+//!   pinboard left the user's.
+//! - [`filerswis`]: the `FilerAction_` SWIs a task hands its work through.
+//! - [`fileraction`]: the `Filer_Action` task that does that work.
+//! - [`mimemap`]: MimeMap, answered from TAIRiX's own type registry.
 //!
 //! A filing system is called through the entry protocol FileSwitch defines,
 //! whether it is guest code in the RMA or one of the emulator's built-in
@@ -30,11 +37,15 @@ pub mod bootcommands;
 pub(crate) mod declared;
 pub mod devicefs;
 pub mod filecore;
+pub mod filer;
+pub mod fileraction;
+pub mod filerswis;
 pub mod fileswitch;
 pub mod hostfs;
 pub mod mimemap;
 pub(crate) mod names;
 pub mod obey;
+pub mod pinboard;
 pub mod pipefs;
 pub mod ramfs;
 pub(crate) mod script;
@@ -46,7 +57,7 @@ use tairix_riscos_kernel::module::Builtin;
 
 /// The built-in modules this crate provides, for the session's
 /// `Config::modules`.
-pub static MODULES: [&Builtin; 10] = [
+pub static MODULES: [&Builtin; 16] = [
     &fileswitch::FILE_SWITCH,
     &hostfs::HOST_FS,
     &filecore::FILE_CORE,
@@ -57,4 +68,10 @@ pub static MODULES: [&Builtin; 10] = [
     &devicefs::DEVICE_FS,
     &systemdevices::SYSTEM_DEVICES,
     &pipefs::PIPE_FS,
+    &filer::FILER,
+    &filer::RAMFS_FILER,
+    &filer::RESOURCE_FILER,
+    &pinboard::PINBOARD,
+    &filerswis::FILER_SWIS,
+    &fileraction::FILER_ACTION,
 ];

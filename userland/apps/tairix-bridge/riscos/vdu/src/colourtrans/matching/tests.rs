@@ -57,6 +57,27 @@ fn the_default_256_colour_match_is_its_tint_loop_as_recorded() {
 }
 
 #[test]
+fn of_two_tints_equally_near_the_default_256_colour_match_takes_the_later() {
+    // Colours whose nearest of tint 0 and of tint 2 lie equally near under
+    // unit loadings, and the number genuine RISC OS 5.30's ColourTrans gave
+    // each in the table the Wimp shows a selected sprite through.
+    for (wanted, nearest) in [
+        (0x1154_7600, 38),
+        (0x1176_5400, 38),
+        (0x5411_7600, 14),
+        (0x7611_5400, 14),
+        (0x7654_1100, 42),
+        (0x5476_1100, 42),
+    ] {
+        assert_eq!(
+            default_256_match(word(wanted), Loadings::UNIT, Look::Nearest),
+            nearest,
+            "{wanted:#010X}"
+        );
+    }
+}
+
+#[test]
 fn a_direct_match_cuts_each_channel_and_looking_furthest_inverts_it() {
     let fifteen = Direct::of_parts(4, 0xFFFF, 0);
     assert_eq!(

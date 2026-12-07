@@ -1,7 +1,7 @@
 //! Windows: a placed surface with compositing attributes.
 
 use tairix_abi::driver::display::RefreshRate;
-use tairix_abi::window_ipc::WindowView;
+use tairix_abi::window_ipc::{WindowFurniture, WindowView};
 use tairix_abi::Errno;
 use tairix_controls::{
     FrameInsets, FrameRim, TitleBarEvent, WindowActivationState, WindowFrame, WindowSizeState,
@@ -19,7 +19,7 @@ use crate::geometry::{Point, Rect, Region, Scale};
 use crate::shadow::{spread, Elevation, Lift, ShadowKit};
 use crate::surface::{self, blend_run, fill_run, Surface};
 use crate::view::View;
-use crate::viewport::RootViewport;
+use tairix_controls::{DrawnBars, RootViewport};
 use tairix_geometry::to_i32;
 
 /// An opaque, compositor-minted window identifier.
@@ -185,6 +185,7 @@ pub struct Window {
     /// and a lock among them, and no repeat.
     raw_keys: bool,
     viewport: Option<RootViewport>,
+    bars: Bars,
     frame: Option<WindowFrame>,
     band: Option<FrameInsets>,
     /// The frame's own rim at the active scale and theme, resolved with
@@ -265,6 +266,18 @@ pub struct Window {
     /// The picture the client's frames carry after the window's own rows,
     /// shown enlarged over a rectangle of the content.
     view: Option<View>,
+    restacked: u64,
+    /// The client origin [`take_client_move`](Self::take_client_move) last
+    /// answered; `None` for a window nobody has been told of yet.
+    client_told: Option<Point>,
+}
+
+/// The root viewport's bars as last drawn, in window-local coordinates, and
+/// whether they changed since.
+#[derive(Debug, Default)]
+struct Bars {
+    drawn: Option<DrawnBars>,
+    stale: bool,
 }
 
 /// The whole of `content`, in its own pixels.
@@ -328,6 +341,17 @@ struct Tie {
     /// It was hidden because its owner was, so showing the owner shows it
     /// again and nothing else does.
     hidden_with_owner: bool,
+    /// Where it is attached, for a window kept at an offset from another
+    /// rather than placed by its embedder.
+    attachment: Option<Attachment>,
+}
+
+/// Where an attached window stands: its client at `offset` from the client
+/// origin of window `to`, its family's own window or another attached one.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Attachment {
+    pub(crate) to: WindowId,
+    pub(crate) offset: Point,
 }
 
 /// The outer extents an interactive resize of one window is held between,
@@ -431,6 +455,7 @@ impl Window {
             cursor: CursorHint::Shape(CursorKind::Arrow),
             raw_keys: false,
             viewport: None,
+            bars: Bars::default(),
             frame: None,
             band: None,
             rim: None,
@@ -447,6 +472,8 @@ impl Window {
             lift: Lift::at(Elevation::LIFTED),
             transparent: None,
             view: None,
+            restacked: 0,
+            client_told: None,
         }
     }
 
@@ -460,6 +487,27 @@ impl Window {
     #[must_use]
     pub const fn origin(&self) -> Point {
         self.origin
+    }
+
+    /// The compositor's stack generation when this window's family was last
+    /// put somewhere in the stack, its opening included.
+    #[must_use]
+    pub const fn restacked(&self) -> u64 {
+        self.restacked
+    }
+
+    pub(crate) const fn set_restacked(&mut self, generation: u64) {
+        self.restacked = generation;
+    }
+
+    /// The window every restack moves as one with this one: the window it
+    /// is a transient of, or itself.
+    #[must_use]
+    pub const fn family_root(&self) -> WindowId {
+        match self.parent() {
+            Some(parent) => parent,
+            None => self.id,
+        }
     }
 
     /// The window this one is a transient of, or `None` when it stands on
@@ -483,7 +531,47 @@ impl Window {
             owner,
             floating: false,
             hidden_with_owner: false,
+            attachment: None,
         });
+    }
+
+    /// Where this window is attached, if it is.
+    #[must_use]
+    pub(crate) const fn attachment(&self) -> Option<Attachment> {
+        match self.tie {
+            Some(Tie { attachment, .. }) => attachment,
+            None => None,
+        }
+    }
+
+    /// Whether this window is kept at an offset from another.
+    #[must_use]
+    pub const fn is_attached(&self) -> bool {
+        matches!(
+            self.tie,
+            Some(Tie {
+                attachment: Some(_),
+                ..
+            })
+        )
+    }
+
+    /// Attach this transient where `attachment` says, or let it stand where
+    /// it is with `None`; a window of its own is attached to nothing.
+    pub(crate) fn set_attachment(&mut self, attachment: Option<Attachment>) {
+        if let Some(tie) = &mut self.tie {
+            tie.attachment = attachment;
+        }
+    }
+
+    /// Where this window's client stands from its own top left.
+    #[must_use]
+    pub(crate) fn client_offset(&self) -> Point {
+        let client = self.client_rect().origin;
+        Point::new(
+            client.x.saturating_sub(self.origin.x),
+            client.y.saturating_sub(self.origin.y),
+        )
     }
 
     /// Whether this is a transient that floats beside its owner, a tool
@@ -636,12 +724,15 @@ impl Window {
     /// ([`Compositor::set_casts_shadow`]).
     ///
     /// A maximized window is tiled against the work area and a fullscreen one
-    /// is the screen, so neither floats over anything to cast one on.
+    /// is the screen, so neither floats over anything to cast one on; an
+    /// attached window is part of its parent's picture.
     ///
     /// [`Compositor::set_casts_shadow`]: crate::Compositor::set_casts_shadow
     #[must_use]
     pub const fn casts_shadow(&self) -> bool {
-        matches!(self.size_state, WindowSizeState::Restored) && (self.is_decorated() || self.casts)
+        matches!(self.size_state, WindowSizeState::Restored)
+            && (self.is_decorated() || self.casts)
+            && !self.is_attached()
     }
 
     /// Ask an undecorated window to cast a shadow, or stop it, reporting
@@ -793,14 +884,12 @@ impl Window {
         }
     }
 
-    /// This window's window-manager-owned root-viewport scrollbars, if any.
-    ///
-    /// A window with a root viewport has the window manager compose its
-    /// scrollbars as furniture around the client; a window without one is a
-    /// plain client surface.
+    /// This window's root-viewport scroll bars, while it is decorated and
+    /// declared some: the furniture is the frame's, so a fullscreen window
+    /// has none to find.
     #[must_use]
-    pub const fn viewport(&self) -> Option<&RootViewport> {
-        self.viewport.as_ref()
+    pub fn viewport(&self) -> Option<&RootViewport> {
+        self.viewport.as_ref().filter(|_| self.is_decorated())
     }
 
     /// Borrow the window's content pixels, or `None` while they are
@@ -1129,8 +1218,8 @@ impl Window {
 
     /// This window's contribution to screen row `y`, resolved once for the
     /// whole row, or `None` when the row draws nothing at all (the window
-    /// is hidden, the row falls outside its outer bounds, or the furniture
-    /// gutter clips the row away).
+    /// is hidden, the row falls outside its outer bounds, or nothing of the
+    /// window covers it).
     ///
     /// `chrome` is this window's rendered furniture, which the compositor
     /// holds in its shared reclaimable cache rather than the window holding
@@ -1170,13 +1259,16 @@ impl Window {
             None => (&[][..], 0),
         };
         let decoration = self.decoration_spans(ly, chrome);
+        let bars = self.bar_spans(ly);
         let backdrop = content_row
             .and(self.plate.or(self.fill))
             .filter(|_| client_cols > 0);
         if content.is_empty()
             && backdrop.is_none()
-            && decoration[0].pixels.is_empty()
-            && decoration[1].pixels.is_empty()
+            && decoration
+                .iter()
+                .chain(&bars)
+                .all(|span| span.pixels.is_empty())
         {
             return None;
         }
@@ -1184,6 +1276,7 @@ impl Window {
             content,
             backdrop,
             decoration,
+            bars,
             client_x: self.origin.x.saturating_add_unsigned(inset_x),
             client_cols,
             opacity: self.opacity,
@@ -1256,14 +1349,39 @@ impl Window {
         ]
     }
 
+    /// The root viewport's bars on outer-local row `ly`: the up-and-down bar's
+    /// row, or the across bar's and the junction's.
+    fn bar_spans(&self, ly: u32) -> [DecorationSpan<'_>; 2] {
+        let mut spans = [DecorationSpan::EMPTY; 2];
+        let Some(drawn) = self
+            .bars
+            .drawn
+            .as_ref()
+            .filter(|_| self.viewport().is_some())
+        else {
+            return spans;
+        };
+        let ly = to_i32(ly);
+        let crossing = drawn
+            .pieces()
+            .filter(|(rect, _)| (rect.top()..rect.bottom()).contains(&ly));
+        for (span, (rect, surface)) in spans.iter_mut().zip(crossing) {
+            let row = u32::try_from(ly - rect.top()).unwrap_or(0);
+            *span = DecorationSpan::new(
+                surface::row(surface, row),
+                self.origin.x.saturating_add(rect.left()),
+            );
+        }
+        spans
+    }
+
     /// The drawable client pixels of content row `sy`: the content surface
-    /// row truncated where the furniture gutter clips it, and empty when
-    /// the gutter clips the whole row away, when the client has yet to
-    /// present a surface that tall, or when the content has been released.
+    /// row cut to the client's extent, and empty when the client has yet to
+    /// present a surface that tall or when the content has been released.
     /// A decorated window draws its own plate wherever this stops short; an
     /// undecorated one draws nothing there.
     fn client_row(&self, sy: u32) -> &[Pixel] {
-        let (cols, rows) = self.client_extent();
+        let (cols, rows) = self.client_size;
         if sy >= rows {
             return &[];
         }
@@ -1273,19 +1391,6 @@ impl Window {
         let row = surface::row(surface, sy);
         let cols = usize::try_from(cols).unwrap_or(row.len());
         row.get(..cols.min(row.len())).unwrap_or(&[])
-    }
-
-    /// The content columns and rows the furniture gutter leaves drawable:
-    /// the whole surface unless a root viewport reserves a gutter for its
-    /// scrollbars, whose track is furniture and never shows client pixels.
-    fn client_extent(&self) -> (u32, u32) {
-        let (client_w, client_h) = self.client_size;
-        let Some(viewport) = self.viewport else {
-            return (client_w, client_h);
-        };
-        let local = Rect::new(0, 0, client_w, client_h);
-        let client = viewport.layout(local).client;
-        (client.width, client.height)
     }
 
     /// The rounded shape this window's outer rectangle is cut to, or `None`
@@ -1385,6 +1490,13 @@ impl Window {
         }
         self.origin = origin;
         true
+    }
+
+    /// The client origin, when it is not the one this last answered, taken
+    /// as answered: so each move is told once, whichever change made it.
+    pub(crate) fn take_client_move(&mut self) -> Option<Point> {
+        let now = self.client_rect().origin;
+        (self.client_told.replace(now) != Some(now)).then_some(now)
     }
 
     /// Set the window's opacity, returning whether it actually changed.
@@ -1491,6 +1603,7 @@ impl Window {
     pub(crate) fn replace_surface(&mut self, surface: Surface) -> Option<Surface> {
         let replaced = self.take_content_wiped();
         self.client_size = (surface.width(), surface.height());
+        self.client_resized();
         self.content = Some(surface);
         if self.transparent.take().is_some() {
             self.track_transparency();
@@ -1498,18 +1611,82 @@ impl Window {
         replaced
     }
 
-    /// Attach, replace, or clear the window's scrollable-content viewport,
-    /// returning whether it actually changed.
-    pub(crate) fn set_viewport(&mut self, viewport: Option<RootViewport>) -> bool {
+    /// Attach, replace, or clear the window's root viewport, re-resolving
+    /// the band its bars widen, and answer whether it changed.
+    pub(crate) fn set_viewport(
+        &mut self,
+        viewport: Option<RootViewport>,
+        scale: Scale,
+        theme: &Theme,
+    ) -> bool {
         if viewport == self.viewport {
             return false;
         }
         self.viewport = viewport;
+        self.bars.stale = true;
+        self.refresh_band(scale, theme);
         true
     }
 
+    /// The window's root viewport, to change.
     pub(crate) fn viewport_mut(&mut self) -> Option<&mut RootViewport> {
-        self.viewport.as_mut()
+        let decorated = self.is_decorated();
+        self.viewport.as_mut().filter(|_| decorated)
+    }
+
+    /// The window's root viewport while one of its bars holds a press.
+    pub(crate) fn viewport_held(&mut self) -> Option<&mut RootViewport> {
+        self.viewport_mut().filter(|viewport| viewport.held())
+    }
+
+    /// The bars look different: they are drawn again before the next frame.
+    pub(crate) const fn bars_changed(&mut self) {
+        self.bars.stale = true;
+    }
+
+    /// Whether the junction of the bars resizes the window from its corner:
+    /// only a resizable window the user can still drag to another size, which
+    /// is the one the junction is drawn as a grabber for.
+    #[must_use]
+    pub fn corner_resizes(&self) -> bool {
+        self.declared_resizable() == Some(true) && self.size_state == WindowSizeState::Restored
+    }
+
+    /// The root viewport's bars drawn again if they changed since last drawn.
+    pub(crate) fn draw_bars(&mut self, scale: Scale, theme: &Theme) {
+        if !core::mem::take(&mut self.bars.stale) {
+            return;
+        }
+        let resizable = self.corner_resizes();
+        let client = self.local_client();
+        match (self.viewport.as_ref(), self.plate) {
+            (Some(viewport), Some(plate)) => viewport.draw(
+                client,
+                (plate, resizable),
+                (scale, theme),
+                self.bars.drawn.get_or_insert_with(DrawnBars::default),
+            ),
+            _ => self.bars.drawn = None,
+        }
+    }
+
+    /// The client rectangle from the window's own top-left.
+    fn local_client(&self) -> Rect {
+        let (left, top) = self.band.map_or((0, 0), |insets| (insets.left, insets.top));
+        Rect::new(
+            to_i32(left),
+            to_i32(top),
+            self.client_size.0,
+            self.client_size.1,
+        )
+    }
+
+    /// The client's extent changed: the bars span it anew.
+    fn client_resized(&mut self) {
+        if let Some(viewport) = self.viewport.as_mut() {
+            viewport.resize(self.client_size);
+            self.bars.stale = true;
+        }
     }
 
     /// Attach or replace this window's decoration frame, resolving its band for
@@ -1523,12 +1700,49 @@ impl Window {
     /// Re-resolve the decoration band for a new output `scale`/`theme`, so a
     /// runtime DPI or theme change re-sizes the reserved band.
     pub(crate) fn refresh_band(&mut self, scale: Scale, theme: &Theme) {
+        if let Some(viewport) = self.viewport.as_mut() {
+            viewport.restyle(scale, theme);
+        }
         let drawn = self.frame.as_ref().filter(|_| self.is_decorated());
-        self.band = drawn.map(|f| f.insets(scale, theme));
+        let (across, down) = self.viewport.as_ref().map_or((0, 0), RootViewport::beside);
+        self.band = drawn.map(|f| {
+            let insets = f.insets(scale, theme);
+            FrameInsets {
+                right: insets.right.saturating_add(across),
+                bottom: insets.bottom.saturating_add(down),
+                ..insets
+            }
+        });
+        self.bars.stale |= self.viewport.is_some();
         self.rim = drawn.map(|f| f.rim(scale, theme));
         // The window's body, the ground a client draws its own content on, so
         // a residue reads as more of the client rather than as frame.
         self.plate = drawn.map(|_| Color::from(theme.palette().surface).premultiply());
+    }
+
+    /// Tell its frame what its application supports, the band re-resolved:
+    /// whether anything changed.
+    pub(crate) fn declare_furniture(
+        &mut self,
+        declared: WindowFurniture,
+        scale: Scale,
+        theme: &Theme,
+    ) -> bool {
+        let Some(frame) = self.frame.as_mut() else {
+            return false;
+        };
+        let mut furniture = frame.furniture();
+        if (furniture.closes, furniture.minimizes, frame.titled())
+            == (declared.closes, declared.minimizes, declared.titled)
+        {
+            return false;
+        }
+        furniture.closes = declared.closes;
+        furniture.minimizes = declared.minimizes;
+        frame.set_furniture(furniture);
+        frame.set_titled(declared.titled);
+        self.refresh_band(scale, theme);
+        true
     }
 
     /// Set the decorated window's activation, so the frame rim, title, and
@@ -1824,6 +2038,9 @@ impl Window {
         scale: Scale,
         theme: &Theme,
     ) -> Option<(WindowSizeState, Rect)> {
+        if self.is_attached() {
+            return None;
+        }
         if self.parent().is_some() {
             // A transient is placed by its application and keeps its size;
             // it is only brought back within reach.
@@ -1964,6 +2181,7 @@ impl Window {
             return false;
         }
         self.client_size = (client_w, client_h);
+        self.client_resized();
         true
     }
 
@@ -2131,7 +2349,7 @@ impl Window {
         theme: &Theme,
     ) -> bool {
         self.restore_outer = placement.restore;
-        if self.size_state != WindowSizeState::Restored {
+        if self.size_state != WindowSizeState::Restored || self.is_attached() {
             return false;
         }
         let outer = self.bounds();
@@ -2214,9 +2432,8 @@ fn activation_for(current: WindowActivationState, active: bool) -> WindowActivat
 /// rather than a fresh layer decision per column.
 pub(crate) struct WindowRow<'a> {
     /// Drawable client pixels, the first at screen column `client_x`.
-    /// Shorter than `client_cols` where the furniture gutter clips the
-    /// row's tail or the client has yet to present at the window's size,
-    /// and empty where nothing of it is drawable.
+    /// Shorter than `client_cols` where the client has yet to present at the
+    /// window's size, and empty where nothing of it is drawable.
     content: &'a [Pixel],
     /// The colour the client columns `content` does not reach take — the
     /// frame's plate, or a solid window's fill — or `None` for a row with no
@@ -2228,11 +2445,12 @@ pub(crate) struct WindowRow<'a> {
     /// side strips each contribute one span). Empty for an undecorated
     /// window.
     decoration: [DecorationSpan<'a>; 2],
+    /// The root viewport's bars, over everything else the row draws.
+    bars: [DecorationSpan<'a>; 2],
     /// Screen column of `content`'s first pixel.
     client_x: i32,
-    /// Columns from `client_x` the client owns, drawable or gutter-clipped:
-    /// a clipped client pixel draws nothing rather than letting the
-    /// decoration behind it show through.
+    /// Columns from `client_x` the client owns: one `content` does not reach
+    /// takes `backdrop`, never the decoration behind it.
     client_cols: u32,
     /// Alpha applied to every pixel this row draws.
     opacity: u8,
@@ -2266,6 +2484,12 @@ impl<'a> WindowRow<'a> {
     /// opacity: the client's pixel and the clip's coverage there where `x` is
     /// one of the client's columns, and the decoration's pixel.
     fn body(&self, x: i32) -> Body {
+        if let Some(bar) = self.bar_sample(x) {
+            return Body {
+                client: None,
+                furniture: Some(bar),
+            };
+        }
         let client = x
             .checked_sub(self.client_x)
             .and_then(|d| u32::try_from(d).ok())
@@ -2287,6 +2511,28 @@ impl<'a> WindowRow<'a> {
             .get(usize::try_from(lx).ok()?)
             .copied()
             .or(self.backdrop)
+    }
+
+    /// The bars' pixel at screen column `x`, where a bar stands there.
+    fn bar_sample(&self, x: i32) -> Option<Pixel> {
+        self.bars.iter().find_map(|span| span.sample(x))
+    }
+
+    /// How many columns from screen column `x` a bar holds, where one does.
+    fn bar_rest(&self, x: i32) -> Option<usize> {
+        self.bars.iter().find_map(|span| {
+            let into = usize::try_from(x.checked_sub(span.x)?).ok()?;
+            span.pixels.len().checked_sub(into).filter(|&rest| rest > 0)
+        })
+    }
+
+    /// The first screen column after `x` a bar begins at, if one does.
+    fn next_bar(&self, x: i32) -> Option<i32> {
+        self.bars
+            .iter()
+            .filter(|span| !span.pixels.is_empty() && span.x > x)
+            .map(|span| span.x)
+            .min()
     }
 
     /// The decoration pixel at screen column `x`, from whichever of the row's
@@ -2322,7 +2568,13 @@ impl<'a> WindowRow<'a> {
     /// use, and it fails onto the slower path rather than into the wrong
     /// pixels.
     pub(crate) fn blend_into(&self, dst: &mut [Pixel], first_x: i32, dither: DitherRow) -> u64 {
-        if self.cut.is_some() || self.decoration.iter().any(|s| self.overlaps_client(s)) {
+        // Laid one over another, runs at less than full opacity would let
+        // what is under a bar show through it.
+        let barred = self.bars.iter().any(|span| !span.pixels.is_empty());
+        if self.cut.is_some()
+            || (barred && self.opacity != u8::MAX)
+            || self.decoration.iter().any(|s| self.overlaps_client(s))
+        {
             let mut blended = 0;
             for (dst, x) in dst.iter_mut().zip(first_x..) {
                 if let Some((src, factor)) = self.body(x).laid(self.opacity) {
@@ -2337,7 +2589,7 @@ impl<'a> WindowRow<'a> {
         if let Some((backdrop, from, cols)) = self.backdrop_run(drawn.len()) {
             blended += fill_run(dst, first_x, backdrop, from, cols, self.opacity, dither);
         }
-        for span in &self.decoration {
+        for span in self.decoration.iter().chain(&self.bars) {
             blended += blend_run(dst, first_x, span.pixels, span.x, self.opacity, dither);
         }
         blended
@@ -2360,8 +2612,8 @@ impl<'a> WindowRow<'a> {
     }
 
     /// The client pixels this row actually draws: the content row, never
-    /// longer than the columns the client owns, so a gutter-clipped tail draws
-    /// nothing rather than spilling past the gutter.
+    /// longer than the columns the client owns, so content wider than the
+    /// window draws nothing past its client.
     fn drawable(&self) -> &[Pixel] {
         let cols = usize::try_from(self.client_cols).unwrap_or(usize::MAX);
         self.content
@@ -2395,6 +2647,9 @@ impl<'a> WindowRow<'a> {
         if self.opacity != u8::MAX || self.cut.is_some() {
             return all;
         }
+        if let Some(rest) = self.bar_rest(x) {
+            return rest.clamp(1, all.max(1));
+        }
         let Ok(lx) = usize::try_from(i64::from(x) - i64::from(self.client_x)) else {
             // Before the client's own pixels, where no run can start.
             return usize::try_from(i64::from(self.client_x) - i64::from(x))
@@ -2424,9 +2679,11 @@ impl<'a> WindowRow<'a> {
     /// rather than a second blend.
     #[must_use]
     pub(crate) fn opaque_run(&self, x: i32, limit: i32) -> Option<OpaqueRun<'a>> {
-        if self.opacity != u8::MAX || self.cut.is_some() {
+        if self.opacity != u8::MAX || self.cut.is_some() || self.bar_rest(x).is_some() {
             return None;
         }
+        // A run of the client's stops where a bar over it begins.
+        let limit = self.next_bar(x).map_or(limit, |bar| bar.min(limit));
         let start = usize::try_from(x.checked_sub(self.client_x)?).ok()?;
         let end = usize::try_from(limit.checked_sub(self.client_x)?).ok()?;
         let cols = usize::try_from(self.client_cols).unwrap_or(usize::MAX);

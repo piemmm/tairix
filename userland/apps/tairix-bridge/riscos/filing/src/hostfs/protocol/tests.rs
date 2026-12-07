@@ -104,6 +104,11 @@ fn every_request_crosses_whole() {
             to: b"B",
         },
         Request::Space { root: 3 },
+        Request::Reveal {
+            root: 2,
+            path: b"Apps.!Thing",
+        },
+        Request::Reveal { root: 0, path: b"" },
     ];
     for request in requests {
         let bytes = encoded(&request);
@@ -126,6 +131,13 @@ fn a_request_past_its_bounds_is_refused() {
     let long = vec![b'a'; PATH_MOST + 1];
     assert_eq!(
         Request::decode(&encoded(&Request::Read {
+            root: 0,
+            path: &long
+        })),
+        None
+    );
+    assert_eq!(
+        Request::decode(&encoded(&Request::Reveal {
             root: 0,
             path: &long
         })),
@@ -247,6 +259,13 @@ fn answered_pairs() -> Vec<(Request<'static>, Reply<'static>)> {
         (Request::Sync { handle: 1 }, Reply::Done),
         (Request::Space { root: 0 }, space),
         (delete, Reply::Refused(Refusal::Locked)),
+        (
+            Request::Reveal {
+                root: 0,
+                path: b"Apps",
+            },
+            Reply::Done,
+        ),
     ]
 }
 

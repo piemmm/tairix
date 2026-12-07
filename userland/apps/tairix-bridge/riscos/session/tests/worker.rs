@@ -18,7 +18,7 @@ use tairix_fscopy::tree::Roots;
 use tairix_hash::HashSeed;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_filing::hostfs::server::{Given, Server};
-use tairix_riscos_kernel::desktop::DesktopFont;
+use tairix_riscos_kernel::desktop::{DesktopFont, DesktopScreen};
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::policy::Ceiling;
@@ -29,7 +29,7 @@ use tairix_riscos_kernel::probe::session::{Breakpoint, Go, Look, Reason, Request
 use tairix_riscos_kernel::relay::Side;
 use tairix_riscos_session::front::{Asked, Front};
 use tairix_riscos_session::protocol::{
-    Begin, Command, Context, Ending, Event, Platform, Said, Screen, Speaker, SLOT_LEAST,
+    Begin, Command, Context, Ending, Event, Platform, Said, Screen, Speaker, DESKTOP, SLOT_LEAST,
     SOUND_FRAME, WAITING_MOST,
 };
 use tairix_riscos_session::ring::{Placed, RING_BYTES};
@@ -45,6 +45,7 @@ static MODULES: LazyLock<Vec<&'static Builtin>> = LazyLock::new(|| {
         &tairix_riscos_vdu::MODULES[..],
         &tairix_riscos_basic::MODULES[..],
         &tairix_riscos_sound::MODULES[..],
+        &tairix_riscos_wimp::MODULES[..],
     ]
     .concat()
 });
@@ -61,6 +62,10 @@ const RECV_MOST: u64 = 100_000;
 enum Seen {
     Credit(Context, u32),
     Launched(u32, Context),
+    /// A context the guest started, and its command line.
+    Started(Context, Vec<u8>),
+    /// A context's Wimp task's name, or none for no task.
+    Task(Context, Option<String>),
     Refused(u32, Option<u32>),
     Screen(Context, Screen),
     /// A damage record: its context, first line, lines and pixels.
@@ -75,6 +80,9 @@ enum Seen {
     PointerSet(Context),
     /// Whether a context's hourglass shows.
     Hourglass(Context, bool),
+    /// A context's screen out of sight; its command window's own title.
+    Unshown(Context),
+    Titled(Context, Vec<u8>),
     /// What a context holds of its own, and what the shared areas hold.
     Own(Context, u32, u32),
     Shared,
@@ -85,6 +93,12 @@ enum Seen {
     /// Sound for the speaker, its frames counted; and its falling silent.
     Sound(usize),
     Silent,
+    /// A Wimp window shown: its task's context, its handle, its title and
+    /// visible area; one gone; and its surface's damage: its first line,
+    /// lines and pixels.
+    Window(Context, u32, String, [i32; 4]),
+    WindowGone(u32),
+    WindowDamage(u32, u32, u32, Vec<u32>),
     /// The front end's own: the ring's bytes it gave back at last.
     Withheld(u32),
     /// The session's debugger: a stop and why, a look answered by number,
@@ -122,6 +136,10 @@ impl std::fmt::Debug for Seen {
         match self {
             Self::Credit(context, applied) => write!(f, "Credit({context}, {applied})"),
             Self::Launched(serial, context) => write!(f, "Launched({serial}, {context})"),
+            Self::Started(context, line) => {
+                write!(f, "Started({context}, {:?})", String::from_utf8_lossy(line))
+            }
+            Self::Task(context, name) => write!(f, "Task({context}, {name:?})"),
             Self::Refused(serial, error) => write!(f, "Refused({serial}, {error:?})"),
             Self::Screen(context, screen) => write!(f, "Screen({context}, {screen:?})"),
             Self::Damage(context, first, lines, pixels) => {
@@ -137,6 +155,10 @@ impl std::fmt::Debug for Seen {
             Self::PointerAt(context, x, y) => write!(f, "PointerAt({context}, {x}, {y})"),
             Self::PointerSet(context) => write!(f, "PointerSet({context})"),
             Self::Hourglass(context, shown) => write!(f, "Hourglass({context}, {shown})"),
+            Self::Unshown(context) => write!(f, "Unshown({context})"),
+            Self::Titled(context, title) => {
+                write!(f, "Titled({context}, {:?})", String::from_utf8_lossy(title))
+            }
             Self::Own(context, slot, screen) => write!(f, "Own({context}, {slot}, {screen})"),
             Self::Shared => write!(f, "Shared"),
             Self::BootFailed(context, line, number) => write!(
@@ -153,6 +175,15 @@ impl std::fmt::Debug for Seen {
             Self::Answered(number) => write!(f, "Answered({number})"),
             Self::Detached => write!(f, "Detached"),
             Self::Taken(taken) => write!(f, "Taken({taken})"),
+            Self::Window(context, window, title, visible) => {
+                write!(f, "Window({context}, {window:X}, {title:?}, {visible:?})")
+            }
+            Self::WindowGone(window) => write!(f, "WindowGone({window:X})"),
+            Self::WindowDamage(window, first, lines, pixels) => write!(
+                f,
+                "WindowDamage({window:X}, {first}, {lines}, {} pixels)",
+                pixels.len()
+            ),
         }
     }
 }
@@ -333,6 +364,11 @@ impl Driver {
                 }
                 Seen::Launched(serial, context)
             }
+            Event::Started { context, line } => Seen::Started(context, line.to_vec()),
+            Event::Task { context, name } => Seen::Task(
+                context,
+                name.map(|name| String::from_utf8_lossy(name).into_owned()),
+            ),
             Event::Refused { serial, error } => {
                 Seen::Refused(serial, error.map(|error| error.number))
             }
@@ -361,6 +397,8 @@ impl Driver {
             Event::PointerAt { context, x, y } => Seen::PointerAt(context, x, y),
             Event::PointerSet { context } => Seen::PointerSet(context),
             Event::Hourglass { context, shown } => Seen::Hourglass(context, shown),
+            Event::Unshown { context } => Seen::Unshown(context),
+            Event::Titled { context, title } => Seen::Titled(context, title.to_vec()),
             Event::Debug(Said::Stopped { reason, .. }) => Seen::Stopped(reason),
             Event::Debug(Said::Seen(answer)) => Seen::Answered(answer.number),
             Event::Debug(Said::Detached) => Seen::Detached,
@@ -380,6 +418,26 @@ impl Driver {
             Event::Ended { context, ending: e } => Seen::Ended(context, ending(&e)),
             Event::Sound { frames } => Seen::Sound(frames.len() / SOUND_FRAME),
             Event::Silent => Seen::Silent,
+            Event::Window {
+                context,
+                window,
+                shown,
+            } => Seen::Window(
+                context,
+                window,
+                String::from_utf8_lossy(shown.title).into_owned(),
+                shown.visible,
+            ),
+            Event::WindowGone { window } => Seen::WindowGone(window),
+            Event::WindowDamage {
+                window,
+                first,
+                lines,
+                ..
+            } => {
+                let pixels = self.copied(placed.expect("damage is placed"));
+                Seen::WindowDamage(window, first, lines, pixels)
+            }
         };
         for act in (self.react)(&seen) {
             self.act(act);
@@ -539,6 +597,7 @@ impl Session for TestSession {
             modules: &MODULES,
             zone: tairix_tz::Zone::UTC,
             desktop_font: started.font,
+            desktop_screen: started.screen,
             pressure: &tairix_reclaim::pressure::Unpressured,
             log: &tairix_log::DiscardSink,
             cache_key: started.cache_key,
@@ -568,6 +627,7 @@ fn begin(slot_bytes: u32, platform: Platform) -> Command<'static> {
         zone: None,
         keyboard: 1,
         font: DesktopFont::SHIPPED,
+        screen: DesktopScreen::REFERENCE,
         pressure: PressureBand::Normal,
         platform,
         cache_key: CACHE_KEY,
@@ -761,8 +821,8 @@ fn assembled(words: &[u32], strings: &[(usize, &[u8])]) -> Vec<u8> {
 }
 
 #[test]
-fn a_launch_runs_its_command_shows_its_screen_and_ends_once_it_is_done() {
-    let (end, seen) = session(&launch(b"Echo Hello"), b"", None, nothing);
+fn a_launch_that_writes_shows_its_screen_and_ends_once_its_prompt_is_answered() {
+    let (end, seen) = session(&launch(b"Echo Hello"), b" ", None, nothing);
     assert_eq!(end, End::Closed);
     assert_eq!(unrelayed(&seen).first(), Some(&Seen::Launched(0, 1)));
     let screens = of(&seen, |s| matches!(s, Seen::Screen(1, _)).then_some(()));
@@ -777,6 +837,106 @@ fn a_launch_runs_its_command_shows_its_screen_and_ends_once_it_is_done() {
         "the text it drew among them"
     );
     assert_eq!(seen.last(), Some(&Seen::Ended(1, "exit 0".into())));
+}
+
+/// A launch is the desktop's start of a program, as the Filer's is on RISC
+/// OS: its screen shows once it writes, and one that wrote waits at its end
+/// with its prompt until a key; one that writes nothing shows no screen.
+#[test]
+fn a_launch_that_wrote_waits_for_a_key_and_one_that_wrote_nothing_shows_no_screen() {
+    let (end, seen) = session(&launch(b"Echo Hello"), b"", None, nothing);
+    assert_eq!(end, End::Closed);
+    assert!(seen.iter().any(|s| matches!(s, Seen::Screen(1, _))));
+    assert!(
+        !seen.iter().any(|s| matches!(s, Seen::Ended(..))),
+        "held at its prompt when the front end went: {seen:?}"
+    );
+    let (end, seen) = session(&launch(b"Set Probe$Seen x"), b"", None, nothing);
+    assert_eq!(end, End::Closed);
+    assert!(
+        !seen
+            .iter()
+            .any(|s| matches!(s, Seen::Screen(..) | Seen::Titled(..))),
+        "out of sight, and titled by its line: {seen:?}"
+    );
+    assert_eq!(seen.last(), Some(&Seen::Ended(1, "exit 0".into())));
+}
+
+/// An absolute program that writes, waits for a key, opens a command window
+/// of its own titled "Cat" with nothing written to it, waits for a key and
+/// exits.
+fn retitling_program(title: &[u8]) -> Vec<u8> {
+    assembled(
+        &[
+            0xEF00_0178, // SWI OS_WriteI+'x'
+            0xEF00_0004, // SWI OS_ReadC
+            0xE28F_00F0, // ADR R0, the title at &8100
+            0xEF06_00EF, // SWI XWimp_CommandWindow
+            0xEF00_0004, // SWI OS_ReadC
+            0xEF00_0011, // SWI OS_Exit
+        ],
+        &[(0x100, title)],
+    )
+}
+
+/// What a session running a program that titles its command window `title`
+/// tells of its screen, its title and its end.
+fn retitled(title: &[u8]) -> (End, Vec<Seen>) {
+    let tree = Tree::new()
+        .dir("/disc")
+        .file("/disc/retitle,ff8", &retitling_program(title));
+    let key_on = |seen: &Seen| match *seen {
+        Seen::Screen(context, _) | Seen::Unshown(context) => vec![Act::Send(Command::Input {
+            context,
+            event: InputEvent::Key(b' '),
+        })],
+        _ => Vec::new(),
+    };
+    let (end, seen) = session(
+        &launch(b"Run HostFS::Disc.$.retitle"),
+        b"",
+        Some(&tree),
+        key_on,
+    );
+    let told = seen
+        .into_iter()
+        .filter(|s| {
+            matches!(
+                s,
+                Seen::Screen(..) | Seen::Unshown(..) | Seen::Titled(..) | Seen::Ended(..)
+            )
+        })
+        .collect();
+    (end, told)
+}
+
+#[test]
+fn a_command_window_of_a_program_s_own_retitles_its_screen_and_puts_it_out_of_sight() {
+    let (end, told) = retitled(b"Cat\0");
+    assert_eq!(end, End::Closed);
+    assert!(
+        matches!(
+            told[..],
+            [
+                Seen::Screen(1, _),
+                Seen::Titled(1, ref title),
+                Seen::Unshown(1),
+                Seen::Ended(1, ref ending),
+            ] if title == b"Cat" && ending == "exit 0"
+        ),
+        "shown, retitled, out of sight, and no prompt for a window it never wrote to: {told:?}"
+    );
+}
+
+#[test]
+fn a_title_with_a_control_character_in_it_is_told_up_to_that_character() {
+    let (end, told) = retitled(b"Ca\x7Ft\0");
+    assert_eq!(end, End::Closed, "the session carries on");
+    assert!(
+        told.iter()
+            .any(|seen| matches!(seen, Seen::Titled(1, title) if title == b"Ca")),
+        "{told:?}"
+    );
 }
 
 /// The session's caches are keyed as the front end began it: a sandboxed
@@ -815,7 +975,7 @@ fn a_launch_waits_until_the_session_runs() {
         unrelayed(&seen).is_empty(),
         "nothing made while held: {seen:?}"
     );
-    let (end, seen) = session(&[launch, Command::Run], b"", None, nothing);
+    let (end, seen) = session(&[launch, Command::Run], b" ", None, nothing);
     assert_eq!(end, End::Closed);
     assert_eq!(unrelayed(&seen).first(), Some(&Seen::Launched(0, 1)));
     assert_eq!(seen.last(), Some(&Seen::Ended(1, "exit 0".into())));
@@ -836,7 +996,7 @@ fn a_launch_runs_on_its_chosen_profile_and_one_the_session_admits_none_of_is_ref
         launch(0, Some(Bits::Bit26)),
         launch(1, Some(Bits::Bit32)),
     ];
-    let (end, seen) = session(&script, b"", None, nothing);
+    let (end, seen) = session(&script, b" ", None, nothing);
     assert_eq!(end, End::Closed);
     let launches: Vec<&Seen> = seen
         .iter()
@@ -856,7 +1016,7 @@ fn a_launch_runs_on_its_chosen_profile_and_one_the_session_admits_none_of_is_ref
 #[test]
 fn typed_keys_reach_basic_within_its_credit_and_its_quit_ends_it() {
     let mut keys = b"PRINT 6*7\r".repeat(10);
-    keys.extend_from_slice(b"QUIT\r");
+    keys.extend_from_slice(b"QUIT\r ");
     let (end, seen) = session(&launch(b"BASIC"), &keys, None, nothing);
     assert_eq!(end, End::Closed);
     let credits = of(&seen, |s| match s {
@@ -1101,6 +1261,7 @@ fn a_context_shown_while_the_session_is_held_keeps_the_reply_it_is_parked_on() {
         .file("/disc/note,fff", b"Contents")
         .file("/disc/prog,ff8", &clearing_catalogue_program());
     let fronting = Fronting {
+        keys: b" ",
         disc: Some(&tree),
         giving: Giving::Withholding {
             kept: 0,
@@ -1298,7 +1459,7 @@ fn relays_cross_to_the_disc_and_are_answered() {
     let tree = Tree::new().dir("/disc").file("/disc/note,fff", b"Contents");
     let (end, seen) = session(
         &launch(b"Type HostFS::Disc.$.note"),
-        b"",
+        b" ",
         Some(&tree),
         nothing,
     );
@@ -1325,7 +1486,7 @@ fn two_contexts_run_side_by_side_each_with_its_own_input() {
         ],
         _ => Vec::new(),
     };
-    let (end, seen) = session(&launch(b"BASIC"), b"QUIT\r", None, second);
+    let (end, seen) = session(&launch(b"BASIC"), b"QUIT\r ", None, second);
     assert_eq!(end, End::Closed);
     assert!(seen.contains(&Seen::Launched(1, 2)));
     assert!(seen.contains(&Seen::Ended(1, "exit 0".into())), "{seen:?}");
@@ -1534,7 +1695,7 @@ fn an_honest_front_end_never_has_more_waiting_than_the_worker_keeps() {
     let mut script = vec![
         Command::Launch {
             serial: 0,
-            line: b"Echo x",
+            line: b"Set Probe$Seen x",
             profile: None,
             boots: false,
         };
@@ -1552,13 +1713,27 @@ fn an_honest_front_end_never_has_more_waiting_than_the_worker_keeps() {
 }
 
 #[test]
+fn a_launch_s_slot_is_its_memory_limit_and_the_end_of_its_application_space() {
+    let fronting = Fronting {
+        keys: b"SYS \"OS_ChangeEnvironment\",14 TO ,A%:SYS \"OS_GetEnv\" TO ,B%:SYS \"OS_Exit\",0,&58454241,-(A%<>B%)\r ",
+        ..Fronting::default()
+    };
+    let Served { end, seen, .. } = served(&launch(b"BASIC"), fronting);
+    assert_eq!(end, End::Closed);
+    assert!(
+        seen.contains(&Seen::Ended(1, "exit 0".into())),
+        "the two read alike: {seen:?}"
+    );
+}
+
+#[test]
 fn what_a_launch_s_making_relays_is_the_session_s_own() {
     let tree = Tree::new().dir("/disc").file("/disc/note,fff", b"Contents");
     let launch_once_claimed = |seen: &Seen| match *seen {
         Seen::Credit(1, applied) if applied as usize == CLAIMING.len() => {
             vec![Act::Send(Command::Launch {
                 serial: 0,
-                line: b"Echo x",
+                line: b"Set Probe$Seen x",
                 profile: None,
                 boots: false,
             })]
@@ -1741,7 +1916,7 @@ fn a_context_let_go_on_runs_to_its_end() {
         Seen::Launched(_, 1) => [true, false]
             .map(|paused| Act::Send(Command::Pause { context: 1, paused }))
             .to_vec(),
-        _ => Vec::new(),
+        ref other => answer_prompt_once_shown(other),
     };
     let (end, seen) = session(
         &launch(b"Run HostFS::Disc.$.mouse"),
@@ -1772,11 +1947,24 @@ fn the_machine_s_latest_pressure_reaches_the_session() {
 
 /// An absolute program that sets the mouse's position with `OS_Word` 21,3,
 /// then exits.
+/// A key typed into a context once its screen is told, as a user answers
+/// the prompt a program that wrote ends with.
+fn answer_prompt_once_shown(seen: &Seen) -> Vec<Act> {
+    match *seen {
+        Seen::Screen(context, _) => vec![Act::Send(Command::Input {
+            context,
+            event: InputEvent::Key(b' '),
+        })],
+        _ => Vec::new(),
+    }
+}
+
 fn mouse_setting_program() -> Vec<u8> {
     assembled(
         &[
+            0xEF00_010C, // SWI OS_WriteI+12: its screen shown
             0xE3A0_0015, // MOV R0, #21
-            0xE28F_10F4, // ADR R1, the block at &8100
+            0xE28F_10F0, // ADR R1, the block at &8100
             0xEF02_0007, // SWI XOS_Word
             0xEF00_0011, // SWI OS_Exit
         ],
@@ -1793,7 +1981,7 @@ fn a_guest_setting_its_mouse_is_told_before_its_end() {
         &launch(b"Run HostFS::Disc.$.mouse"),
         b"",
         Some(&tree),
-        nothing,
+        answer_prompt_once_shown,
     );
     assert_eq!(end, End::Closed);
     let set = seen.iter().position(|s| *s == Seen::PointerSet(1));
@@ -1818,6 +2006,8 @@ fn hourglass_program() -> Vec<u8> {
     )
 }
 
+/// The program writes nothing, so its screen stays out of sight: its
+/// hourglass is its own, told all the same, as a Wimp task's is.
 #[test]
 fn a_busy_program_s_hourglass_is_told_shown_then_gone_before_its_end() {
     let tree = Tree::new()
@@ -1996,11 +2186,18 @@ fn a_border_change_tells_the_screen_again_and_sends_no_line_again() {
     let tree = Tree::new()
         .dir("/disc")
         .file("/disc/border,ff8", &border_program());
+    // Quit once the border is told, so no prompt draws after it.
+    let quit_once_red = |seen: &Seen| match *seen {
+        Seen::Screen(context, screen) if screen.border == 0xFF_0000 => {
+            vec![Act::Send(Command::Quit { context })]
+        }
+        _ => Vec::new(),
+    };
     let (end, seen) = session(
         &launch(b"Run HostFS::Disc.$.border"),
         b"",
         Some(&tree),
-        nothing,
+        quit_once_red,
     );
     assert_eq!(end, End::Closed);
     let red = seen
@@ -2207,3 +2404,326 @@ fn a_service_breakpoint_holds_the_session_where_looks_are_answered_until_it_goes
 
 /// `Service_UKCommand`, which an unknown command is offered as.
 const UNKNOWN_COMMAND: u32 = 4;
+
+/// A Wimp task, typed into BASIC and run: a window titled `Hello` opened at
+/// 100,100 to 300,200 and drawn as its task is asked, the task ending with
+/// code 3 when asked to close it.
+const WINDOWED: &[u8] = b"10DIM B% 100,W% 100:SYS \"Wimp_Initialise\",310,&4B534154,\"Test\",0\r\
+20W%!0=100:W%!4=100:W%!8=300:W%!12=200:W%!16=0:W%!20=0:W%!24=-1:W%!28=&FF000002\r\
+30W%!32=&01070207:W%!36=&000C0103:W%!40=0:W%!44=-100:W%!48=200:W%!52=0\r\
+40W%!56=&19:W%!60=0:W%!64=1:W%!68=0:$(W%+72)=\"Hello\":W%!84=0\r\
+50SYS \"Wimp_CreateWindow\",,W% TO H%:!B%=H%:B%!4=100:B%!8=100:B%!12=300:B%!16=200:B%!20=0:B%!24=0:B%!28=-1\r\
+60SYS \"Wimp_OpenWindow\",,B%\r\
+70REPEAT:SYS \"Wimp_Poll\",1,B% TO R%\r\
+80IF R%=1 THEN SYS \"Wimp_RedrawWindow\",,B% TO M%:WHILE M%:SYS \"Wimp_GetRectangle\",,B% TO M%:ENDWHILE\r\
+90UNTIL R%=3:SYS \"OS_Exit\",0,&58454241,3\r\
+RUN\r";
+
+#[test]
+fn a_wimp_window_is_shown_drawn_and_asked_to_close_as_its_task_answers() {
+    let close_it = |seen: &Seen| match *seen {
+        Seen::Window(_, window, ..) => vec![Act::Send(Command::Ask(
+            tairix_riscos_kernel::desktop::Asked::Close { window },
+        ))],
+        _ => Vec::new(),
+    };
+    let fronting = Fronting {
+        keys: WINDOWED,
+        react: close_it,
+        ..Fronting::default()
+    };
+    let Served { end, seen, .. } = served(&launch(b"BASIC"), fronting);
+    assert_eq!(end, End::Closed);
+    let shown = seen.iter().find_map(|seen| match seen {
+        Seen::Window(context, window, title, visible) => {
+            Some((*context, *window, title.clone(), *visible))
+        }
+        _ => None,
+    });
+    let (context, window, title, visible) = shown.expect("its window shown");
+    assert_eq!(
+        (context, title.as_str(), visible),
+        (1, "Hello", [100, 100, 300, 200])
+    );
+    let damage: Vec<u32> = seen
+        .iter()
+        .filter_map(|seen| match seen {
+            Seen::WindowDamage(of, _, _, pixels) if *of == window => Some(pixels.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        damage.len(),
+        100 * 50,
+        "a hundred pixels by fifty, two OS units each"
+    );
+    let mut colours: Vec<u32> = damage.clone();
+    colours.sort_unstable();
+    colours.dedup();
+    let events: Vec<&Seen> = seen.iter().filter(|seen| !seen.incidental()).collect();
+    assert!(
+        damage.iter().all(|&rgb| rgb == 0x00DD_DDDD),
+        "drawn in its work area's colour: {colours:X?} {events:?}"
+    );
+    let gone = seen
+        .iter()
+        .position(|seen| *seen == Seen::WindowGone(window));
+    let ended = seen
+        .iter()
+        .position(|seen| *seen == Seen::Ended(1, "exit 3".into()));
+    assert!(
+        gone.is_some() && gone < ended,
+        "gone before its task's end: {seen:?}"
+    );
+}
+
+/// A Wimp task, typed into BASIC and run, that opens two windows of 1280 by
+/// 1024 pixels, more than the damage ring holds together, and then waits
+/// for nothing but their redraws.
+const TWO_LARGE: &[u8] = b"10DIM B% 100,W% 100:SYS \"Wimp_Initialise\",310,&4B534154,\"Large\",0\r\
+20W%!0=0:W%!4=0:W%!8=2560:W%!12=2048:W%!16=0:W%!20=0:W%!24=-1:W%!28=&FF000002\r\
+30W%!32=&01070207:W%!36=&000C0103:W%!40=0:W%!44=-2048:W%!48=2560:W%!52=0\r\
+40W%!56=&19:W%!60=0:W%!64=1:W%!68=0:$(W%+72)=\"Large\":W%!84=0\r\
+50FOR N%=1 TO 2:SYS \"Wimp_CreateWindow\",,W% TO H%:!B%=H%:B%!4=0:B%!8=0:B%!12=2560:B%!16=2048:B%!20=0:B%!24=0:B%!28=-1:SYS \"Wimp_OpenWindow\",,B%:NEXT\r\
+60REPEAT:SYS \"Wimp_Poll\",1,B% TO R%\r\
+70IF R%=1 THEN SYS \"Wimp_RedrawWindow\",,B% TO M%:WHILE M%:SYS \"Wimp_GetRectangle\",,B% TO M%:ENDWHILE\r\
+80UNTIL FALSE\r\
+RUN\r";
+
+#[test]
+fn windows_more_than_the_ring_holds_are_all_sent_while_their_task_waits() {
+    let fronting = Fronting {
+        keys: TWO_LARGE,
+        ..Fronting::default()
+    };
+    let Served { seen, .. } = served(&launch(b"BASIC"), fronting);
+    let windows: Vec<u32> = seen
+        .iter()
+        .filter_map(|seen| match seen {
+            Seen::Window(_, window, ..) => Some(*window),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(windows.len(), 2, "both shown: {windows:X?}");
+    for window in windows {
+        let sent: usize = seen
+            .iter()
+            .filter_map(|seen| match seen {
+                Seen::WindowDamage(of, _, _, pixels) if *of == window => Some(pixels.len()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(sent, 1280 * 1024, "every row of window {window:X}");
+    }
+}
+
+/// A Wimp task, typed into BASIC and run, that starts a command which is no
+/// task and ends with the handle it was given plus the length of what the
+/// command set.
+const STARTS: &[u8] = b"10DIM B% 100:SYS \"Wimp_Initialise\",310,&4B534154,\"Test\",0\r\
+20SYS \"Wimp_StartTask\",\"Set Started$Var yes\" TO C%\r\
+30SYS \"XOS_ReadVarVal\",\"Started$Var\",B%,64,0,0 TO ,,N%\r\
+40SYS \"OS_Exit\",0,&58454241,C%+N%\r\
+RUN\r";
+
+#[test]
+fn a_command_a_task_starts_runs_in_a_context_of_its_own_before_its_starter_goes_on() {
+    let fronting = Fronting {
+        keys: STARTS,
+        ..Fronting::default()
+    };
+    let Served { end, seen, .. } = served(&launch(b"BASIC"), fronting);
+    assert_eq!(end, End::Closed);
+    let started = seen
+        .iter()
+        .position(|seen| *seen == Seen::Started(2, b"Set Started$Var yes".to_vec()));
+    let child_ended = seen
+        .iter()
+        .position(|seen| *seen == Seen::Ended(2, "exit 0".into()));
+    let starter_ended = seen
+        .iter()
+        .position(|seen| *seen == Seen::Ended(1, "exit 3".into()));
+    assert!(
+        started.is_some() && started < child_ended && child_ended < starter_ended,
+        "started, ended, then its starter given 0 with the variable set: {:?}",
+        unrelayed(&seen)
+    );
+}
+
+/// A Wimp task named `name`, typed into BASIC and run, taking every message
+/// and waiting with no null events for message `action`, that ends with its
+/// screen's eigen factor plus 10.
+fn waits_for_message(name: &str, action: u32) -> Vec<u8> {
+    format!(
+        "10DIM B% 256,M% 4:!M%=0:SYS \"Wimp_Initialise\",310,&4B534154,\"{name}\",M%\r\
+20REPEAT:SYS \"Wimp_Poll\",1,B% TO R%:UNTIL (R%=17 OR R%=18) AND B%!16=&{action:X}\r\
+30SYS \"OS_ReadModeVariable\",-1,4 TO ,,X%\r\
+40SYS \"OS_Exit\",0,&58454241,10+X%\r\
+RUN\r"
+    )
+    .into_bytes()
+}
+
+/// `Message_ModeChange` and `Message_FontChanged`.
+const MODE_CHANGE: u32 = 0x400C1;
+const FONT_CHANGED: u32 = 0x400CF;
+
+#[test]
+fn a_desktop_screen_the_front_end_tells_reaches_a_waiting_task_as_a_mode_change() {
+    let finer = |seen: &Seen| match seen {
+        Seen::Task(_, Some(name)) if name == "Screens" => {
+            vec![Act::Send(Command::DesktopScreen(DesktopScreen {
+                eig: 0,
+                ..DesktopScreen::REFERENCE
+            }))]
+        }
+        _ => Vec::new(),
+    };
+    let keys = waits_for_message("Screens", MODE_CHANGE);
+    let fronting = Fronting {
+        keys: &keys,
+        react: finer,
+        ..Fronting::default()
+    };
+    let Served { end, seen, .. } = served(&launch(b"BASIC"), fronting);
+    assert_eq!(end, End::Closed);
+    assert!(
+        seen.contains(&Seen::Ended(1, "exit 10".into())),
+        "told a mode change, its screen at the new eigen factor: {:?}",
+        unrelayed(&seen)
+    );
+}
+
+#[test]
+fn a_desktop_font_the_front_end_tells_reaches_a_waiting_task_as_a_font_change() {
+    let sized = |seen: &Seen| match seen {
+        Seen::Task(_, Some(name)) if name == "Fonts" => {
+            vec![Act::Send(Command::Font(DesktopFont {
+                size: Some(12 * 16),
+                ..DesktopFont::SHIPPED
+            }))]
+        }
+        _ => Vec::new(),
+    };
+    let keys = waits_for_message("Fonts", FONT_CHANGED);
+    let fronting = Fronting {
+        keys: &keys,
+        react: sized,
+        ..Fronting::default()
+    };
+    let Served { end, seen, .. } = served(&launch(b"BASIC"), fronting);
+    assert_eq!(end, End::Closed);
+    assert!(
+        seen.contains(&Seen::Ended(1, "exit 11".into())),
+        "told the font changed, its screen as it was: {:?}",
+        unrelayed(&seen)
+    );
+}
+
+/// A Wimp task, typed into BASIC and run, taking every message, that ends
+/// once it is given `Message_Quit`, its exit code 7 where a `PreQuit` came
+/// first.
+const QUITS: &[u8] =
+    b"10DIM B% 100,M% 4:!M%=0:P%=0:SYS \"Wimp_Initialise\",310,&4B534154,\"Quits\",M%\r\
+20REPEAT:SYS \"Wimp_Poll\",1,B% TO R%:IF B%!16=8 THEN P%=1\r\
+30UNTIL (R%=17 OR R%=18) AND B%!16=0\r\
+40SYS \"OS_Exit\",0,&58454241,6+P%\r\
+RUN\r";
+
+#[test]
+fn a_task_is_told_by_name_and_asked_to_quit_as_the_task_manager_asks_it() {
+    let quit_it = |seen: &Seen| match seen {
+        Seen::Task(context, Some(name)) if name == "Quits" => {
+            vec![Act::Send(Command::QuitTask { context: *context })]
+        }
+        _ => Vec::new(),
+    };
+    let fronting = Fronting {
+        keys: QUITS,
+        react: quit_it,
+        ..Fronting::default()
+    };
+    let Served { end, seen, .. } = served(&launch(b"BASIC"), fronting);
+    assert_eq!(end, End::Closed);
+    let named = seen
+        .iter()
+        .position(|seen| *seen == Seen::Task(1, Some("Quits".into())));
+    let ended = seen
+        .iter()
+        .position(|seen| *seen == Seen::Ended(1, "exit 7".into()));
+    assert!(
+        named.is_some() && named < ended,
+        "named, asked, and given PreQuit then Quit: {:?}",
+        unrelayed(&seen)
+    );
+}
+
+/// A Wimp task, typed into BASIC and run: a window of an icon a click
+/// reports and a writable icon holding `abc`, its task ending, once Return
+/// is typed into it, with the click's buttons and sixteen times its text's
+/// length.
+const CLICKED: &[u8] = b"10DIM B% 100,W% 200,T% 32:SYS \"Wimp_Initialise\",310,&4B534154,\"Test\",0\r\
+20W%!0=100:W%!4=100:W%!8=500:W%!12=300:W%!16=0:W%!20=0:W%!24=-1:W%!28=&FF000002\r\
+30W%!32=&01070207:W%!36=&000C0103:W%!40=0:W%!44=-200:W%!48=400:W%!52=0\r\
+40W%!56=&19:W%!60=0:W%!64=1:W%!68=0:$(W%+72)=\"Input\":W%!84=2\r\
+50W%!88=0:W%!92=-100:W%!96=100:W%!100=-60:W%!104=&07003019:$(W%+108)=\"Go\"\r\
+60$T%=\"abc\":W%!120=0:W%!124=-160:W%!128=200:W%!132=-120:W%!136=&0700F119:W%!140=T%:W%!144=-1:W%!148=20\r\
+70SYS \"Wimp_CreateWindow\",,W% TO H%:!B%=H%:B%!4=100:B%!8=100:B%!12=500:B%!16=300:B%!20=0:B%!24=0:B%!28=-1:SYS \"Wimp_OpenWindow\",,B%\r\
+80C%=0:REPEAT:SYS \"Wimp_Poll\",1,B% TO R%\r\
+90IF R%=1 THEN SYS \"Wimp_RedrawWindow\",,B% TO M%:WHILE M%:SYS \"Wimp_GetRectangle\",,B% TO M%:ENDWHILE\r\
+100IF R%=6 AND B%!16=0 THEN C%=B%!8\r\
+110UNTIL R%=8 AND B%!24=13\r\
+120SYS \"OS_Exit\",0,&58454241,C%+16*LEN$T%\r\
+RUN\r";
+
+#[test]
+fn a_click_and_keys_reach_a_wimp_task_through_the_desktop_s_input() {
+    let use_it = |seen: &Seen| match *seen {
+        Seen::Window(_, window, ref title, _) if title == "Input" => {
+            let over = |x, y, buttons| {
+                Act::Send(Command::Input {
+                    context: DESKTOP,
+                    event: InputEvent::Over {
+                        window,
+                        x,
+                        y,
+                        buttons,
+                    },
+                })
+            };
+            let typed = |code| {
+                Act::Send(Command::Input {
+                    context: DESKTOP,
+                    event: InputEvent::Typed { code },
+                })
+            };
+            vec![
+                over(25, 40, 0),
+                over(25, 40, 4),
+                over(25, 40, 0),
+                over(95, 70, 0),
+                over(95, 70, 4),
+                over(95, 70, 0),
+                typed(u32::from(b'X')),
+                typed(u32::from(b'Y')),
+                typed(13),
+            ]
+        }
+        _ => Vec::new(),
+    };
+    let fronting = Fronting {
+        keys: CLICKED,
+        react: use_it,
+        ..Fronting::default()
+    };
+    let Served { end, seen, .. } = served(&launch(b"BASIC"), fronting);
+    assert_eq!(end, End::Closed);
+    let events: Vec<&Seen> = seen.iter().filter(|seen| !seen.incidental()).collect();
+    assert!(
+        seen.contains(&Seen::Ended(1, "exit 84".into())),
+        "Select on the first icon, then abcXY: {events:?}"
+    );
+}

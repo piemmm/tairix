@@ -28,6 +28,7 @@ use tairix_input::InputEvent;
 use tairix_machines::window::{Sheet, SheetEvent, SheetWindow};
 use tairix_raster::Surface;
 use tairix_riscos_app::begin::{self, real_time};
+use tairix_riscos_app::error_box;
 use tairix_riscos_app::events::{LAUNCH_PLACED, PLACED_ISOLATED, PLACED_SHARED};
 use tairix_riscos_app::kept::{Kept, SessionId};
 use tairix_riscos_app::offer::{machine_mode_question, Offers};
@@ -36,7 +37,9 @@ use tairix_riscos_app::provenance::{placement, Asked as Placed, Documents, Place
 use tairix_riscos_app::settings::{Edited, Form, Settings};
 use tairix_riscos_app::slot::{self, Asked as SlotAsked};
 use tairix_riscos_app::tasks::{Command, Kind};
-use tairix_riscos_kernel::desktop::DesktopFont;
+use tairix_riscos_filing::hostfs::protocol::{Refusal, Reply};
+use tairix_riscos_kernel::desktop::error_box::ErrorBox;
+use tairix_riscos_kernel::desktop::{DesktopFont, DesktopScreen};
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::relay::Side;
 use tairix_riscos_kernel::USA_COUNTRY;
@@ -229,14 +232,38 @@ struct App {
     /// The zone store, once read and found sound.
     zone: Option<Arc<Vec<u8>>>,
     font: DesktopFont,
+    /// The desktop the sessions' Wimps see.
+    screen: DesktopScreen,
     /// The settings, and the window they are owned by.
     sheet: Option<(u64, SheetWindow<SettingsSheet>)>,
     picking: OrderedMap<u64, Picking>,
     /// The programs offered a run in machine mode, by the alert asking.
     offers: Offers<Running>,
+    /// The sessions' error boxes, by the alert showing each.
+    error_boxes: error_box::Shown,
+    /// The window of the application's the user works in, as the desktop
+    /// last said.
+    focused: Option<u64>,
     /// What the loop let go this turn, for the file worker to close.
     closing: Closing,
     quit: bool,
+}
+
+/// The desktop a session's Wimp sees on `desktop` under `theme`.
+fn wimp_screen(desktop: &Desktop, theme: &Theme) -> DesktopScreen {
+    let info = desktop.info();
+    begin::desktop_screen(
+        (info.work_width_px(), info.work_height_px()),
+        desktop.scale(),
+        theme,
+    )
+}
+
+/// The reply a reveal the desktop could not be asked gets.
+fn refused_reveal() -> Vec<u8> {
+    let mut reply = Vec::new();
+    Reply::Refused(Refusal::Failed).encode(&mut reply);
+    reply
 }
 
 /// `launch` given to `hostfs` to deliver: said where there was no room.
@@ -608,9 +635,34 @@ impl App {
         }
     }
 
+    /// The directory a reveal of session `id` was minted as `location` shown
+    /// to the user in the desktop's file manager, from the session's window
+    /// they work in, else the session's own: the desktop decides whether it
+    /// shows it. Another session's window never lends a reveal its standing.
+    fn reveal(&mut self, id: SessionId, location: u64) -> Result<u64, Errno> {
+        let session = self
+            .sessions
+            .iter()
+            .find(|session| session.id() == id)
+            .ok_or(Errno::NotFound)?;
+        let window = self
+            .focused
+            .filter(|&window| session.owns(window))
+            .unwrap_or_else(|| session.window_id());
+        self.client.reveal_document(window, location)
+    }
+
     fn landed_hostfs(&mut self, id: SessionId, done: hostfs::Done) {
         match done {
-            hostfs::Done::Relayed { serial, reply } => {
+            hostfs::Done::Relayed {
+                serial,
+                reply,
+                revealed,
+            } => {
+                let reply = match revealed {
+                    Some(location) if self.reveal(id, location).is_err() => Some(refused_reveal()),
+                    _ => reply,
+                };
                 if let Some(session) = self.session_mut(id) {
                     session.answer(serial, reply.as_deref());
                 }
@@ -719,6 +771,7 @@ impl App {
             zone: zoned,
             keyboard: USA_COUNTRY,
             font: self.font,
+            screen: self.screen,
             pressure: tairix_rt::pressure::gauge().band(),
             platform: started.platform,
             cache_key: started.cache_key,
@@ -938,17 +991,21 @@ impl App {
                 }
             }
             Command::Settings => self.open_settings(window),
-            Command::Pause(..) | Command::Quit(_) => {}
+            Command::Pause(..) | Command::Quit(_) | Command::QuitTask(_) => {}
         }
     }
 
     /// One relay a session asked for, carried by the worker it is for.
     fn relay(&mut self, id: SessionId, side: Side, serial: u32, request: Vec<u8>) {
+        let desktop = self.client.session();
         let taken = match side {
-            Side::Files => self
-                .hostfs
-                .get(&id)
-                .is_some_and(|hostfs| hostfs.submit(hostfs::Job::Relay { serial, request })),
+            Side::Files => self.hostfs.get(&id).is_some_and(|hostfs| {
+                hostfs.submit(hostfs::Job::Relay {
+                    serial,
+                    request,
+                    desktop,
+                })
+            }),
             Side::Fonts => self
                 .fonts
                 .submit_as(
@@ -960,10 +1017,36 @@ impl App {
                     Admit::BoundElseOwn,
                 )
                 .is_ok(),
+            Side::Desktop => self.show_error_box(id, serial, &request),
         };
         if !taken {
             if let Some(session) = self.session_mut(id) {
                 session.answer(serial, None);
+            }
+        }
+    }
+
+    /// Session `id`'s relay `serial`, an error box, shown as an alert on the
+    /// session's window: false where it could not be.
+    fn show_error_box(&mut self, id: SessionId, serial: u32, request: &[u8]) -> bool {
+        let Some(alert) = ErrorBox::decode(request)
+            .as_ref()
+            .and_then(error_box::alert_of)
+        else {
+            return false;
+        };
+        let owner = self.session_mut(id).map(|session| session.window_id());
+        if !self.error_boxes.room() {
+            return false;
+        }
+        match self.client.open_alert(self.endpoint, owner, &alert) {
+            Ok(shown) => self.error_boxes.asked(shown, id, serial),
+            Err(err) => {
+                app::report(
+                    APP_NAME,
+                    alloc::format!("an error box could not be shown ({err})"),
+                );
+                false
             }
         }
     }
@@ -1113,6 +1196,12 @@ impl App {
                 self.picking.remove(&window_id);
             }
             WindowEvent::AlertClosed { alert_id, outcome } => {
+                if let Some((id, serial)) = self.error_boxes.taken(alert_id) {
+                    if let Some(session) = self.session_mut(id) {
+                        session.answer(serial, Some(&[error_box::answer_of(outcome)]));
+                    }
+                    return true;
+                }
                 let Some((running, chosen)) = self.offers.answered(alert_id, outcome) else {
                     return false;
                 };
@@ -1148,6 +1237,13 @@ impl App {
     }
 
     fn handle(&mut self, event: &WindowEvent, now: u64) {
+        if let WindowEvent::Focus { window_id, focused } = *event {
+            if focused {
+                self.focused = Some(window_id);
+            } else if self.focused == Some(window_id) {
+                self.focused = None;
+            }
+        }
         let window = event.window_id();
         if let (Some(window), Some((_, sheet))) = (window, self.sheet.as_ref()) {
             if sheet.id() == window {
@@ -1375,6 +1471,20 @@ impl App {
                 }
             }
             PostedRequest::OpenAlert(alert) => self.alert_refused(alert, refused.errno),
+            PostedRequest::Move(dx, dy) => {
+                for session in &mut self.sessions {
+                    if session.move_refused(window, (dx, dy)) {
+                        break;
+                    }
+                }
+            }
+            PostedRequest::Restack => {
+                for session in &mut self.sessions {
+                    if session.restack_refused(window) {
+                        break;
+                    }
+                }
+            }
             request => app::report(
                 APP_NAME,
                 alloc::format!("the desktop refused {request:?} ({})", refused.errno),
@@ -1385,6 +1495,16 @@ impl App {
     /// The desktop would not show alert `alert`, refusing it with `errno`:
     /// what it offered let go at once, since no answer comes, and why said.
     fn alert_refused(&mut self, alert: u64, errno: Errno) {
+        if let Some((id, serial)) = self.error_boxes.taken(alert) {
+            app::report(
+                APP_NAME,
+                alloc::format!("the desktop would not show an error box ({errno})"),
+            );
+            if let Some(session) = self.session_mut(id) {
+                session.answer(serial, None);
+            }
+            return;
+        }
         let Some((id, running)) = self.offers.refused(alert) else {
             return app::report(
                 APP_NAME,
@@ -1433,12 +1553,25 @@ impl App {
                     session.relook(&mut self.client, looks);
                 }
                 self.ask_font();
+                self.follow_screen();
             }
             Ok(false) => {}
             Err(err) => app::report(
                 APP_NAME,
                 alloc::format!("the desktop could not be followed ({err})"),
             ),
+        }
+    }
+
+    /// Each session told of the desktop its Wimp now sees, where that changed.
+    fn follow_screen(&mut self) {
+        let screen = wimp_screen(&self.desktop, self.themes.active());
+        if screen == self.screen {
+            return;
+        }
+        self.screen = screen;
+        for session in &mut self.sessions {
+            session.desktop_screen(screen);
         }
     }
 
@@ -1568,6 +1701,7 @@ pub fn run() -> i32 {
             "the desktop named no session",
         );
     };
+    let screen = wimp_screen(&desktop, themes.active());
     let mut app = App {
         client,
         desktop,
@@ -1591,9 +1725,12 @@ pub fn run() -> i32 {
         taking: Taking::default(),
         zone: None,
         font: DesktopFont::SHIPPED,
+        screen,
         sheet: None,
         picking: OrderedMap::new(),
         offers: Offers::default(),
+        error_boxes: error_box::Shown::default(),
+        focused: None,
         closing: Closing::default(),
         quit: false,
     };

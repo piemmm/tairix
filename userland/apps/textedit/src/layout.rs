@@ -104,7 +104,7 @@ impl Layout {
     ) -> Self {
         let metrics = theme.metrics();
         let gap = scale.scale_length(metrics.control_gap).max(1);
-        let bar = scale.scale_length(metrics.scrollbar_breadth).max(1);
+        let bar = tairix_controls::ScrollBar::breadth(scale, theme);
         let cell = (
             faces.grid.cell_width().max(1),
             faces.grid.line_height().max(1),
@@ -173,7 +173,7 @@ impl Layout {
     /// a few rows and columns.
     #[must_use]
     pub fn min_size(theme: &Theme, scale: Scale, faces: Faces) -> (u32, u32) {
-        let bar = scale.scale_length(theme.metrics().scrollbar_breadth).max(1);
+        let bar = tairix_controls::ScrollBar::breadth(scale, theme);
         let columns = faces.grid.cell_width().max(1) * MIN_COLUMNS;
         let rows = faces.grid.line_height().max(1) * MIN_ROWS;
         (

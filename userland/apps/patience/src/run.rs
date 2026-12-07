@@ -383,14 +383,7 @@ mod program {
                     self.chosen(game, item, now_ns, damage);
                 }
                 WindowEvent::AlertClosed { alert_id, outcome } => {
-                    if let Some(at) = self.alerts.iter().position(|&(id, _)| id == alert_id) {
-                        let (_, alerting) = self.alerts.swap_remove(at);
-                        let chosen = match outcome {
-                            AlertOutcome::Chosen { index } => Some(index),
-                            AlertOutcome::Dismissed => None,
-                        };
-                        game.alert_answered(alerting, chosen, now_ns, &mut self.rng, damage);
-                    }
+                    self.alert_closed(game, (alert_id, outcome), now_ns, damage);
                 }
                 WindowEvent::Minimized { .. } => game.set_visible(false, now_ns),
                 WindowEvent::Shown { shown, .. } => game.set_visible(shown, now_ns),
@@ -413,6 +406,9 @@ mod program {
                 | WindowEvent::Key { .. }
                 | WindowEvent::Focus { .. }
                 | WindowEvent::Scrolled { .. }
+                | WindowEvent::Moved { .. }
+                | WindowEvent::Restacked { .. }
+                | WindowEvent::ScrollRequested { .. }
                 | WindowEvent::Pinch { .. }
                 | WindowEvent::FilePicked { .. }
                 | WindowEvent::PickCancelled { .. }
@@ -452,6 +448,25 @@ mod program {
             if let Some(command) = Command::of_row(item.get()) {
                 let _ = game.command(command, now_ns, &mut self.rng, damage);
             }
+        }
+
+        /// Act on how alert `alert_id` ended, where it is one of the game's.
+        fn alert_closed(
+            &mut self,
+            game: &mut Game,
+            (alert_id, outcome): (u64, AlertOutcome),
+            now_ns: u64,
+            damage: &mut Region,
+        ) {
+            let Some(at) = self.alerts.iter().position(|&(id, _)| id == alert_id) else {
+                return;
+            };
+            let (_, alerting) = self.alerts.swap_remove(at);
+            let chosen = match outcome {
+                AlertOutcome::Chosen { index } => Some(index),
+                AlertOutcome::Dismissed => None,
+            };
+            game.alert_answered(alerting, chosen, now_ns, &mut self.rng, damage);
         }
 
         /// Act on how the table's own menu ended.

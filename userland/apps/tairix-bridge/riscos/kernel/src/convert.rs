@@ -81,7 +81,7 @@ const CONVERT_FIXED_FILE_SIZE: u32 = CONVERT_HEX1 + 27;
 /// `OS_ConvertFileSize`.
 const CONVERT_FILE_SIZE: u32 = CONVERT_HEX1 + 28;
 /// `OS_ConvertVariform`, the last of the number conversions.
-pub(crate) const CONVERT_VARIFORM: u32 = CONVERT_HEX1 + 29;
+pub const CONVERT_VARIFORM: u32 = CONVERT_HEX1 + 29;
 
 /// What a fixed conversion writes, by SWI from `OS_ConvertHex1`.
 #[derive(Clone, Copy)]

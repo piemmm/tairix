@@ -16,6 +16,8 @@ fn screen(mode: u32, size: u32) -> Screen {
         lent: false,
         programmed: 0,
         laid_out: 0,
+        desktop: None,
+        hidden: false,
     }
 }
 
@@ -44,7 +46,10 @@ fn banks_lie_one_after_another_and_the_second_is_known() {
     let mut s = screen(1, 0x14000);
     assert_eq!(s.banks(), 4);
     s.set_bank(true, 2);
-    assert_eq!(s.canvas().start, 0x10_0000 + 20_480);
+    assert_eq!(
+        s.canvas().map(|canvas| canvas.start),
+        Some(0x10_0000 + 20_480)
+    );
     assert!(s.writing_second());
     assert_eq!(s.needed(), 2 * 20_480);
     assert_eq!(s.display_start_address(), 0x10_0000, "the display unmoved");

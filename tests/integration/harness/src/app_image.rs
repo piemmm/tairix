@@ -38,7 +38,9 @@
 //! of its own, because it already reaches it another way), `instances`
 //! (`"multiple"` for a program one user may run more than once), and
 //! `document-access` (`"read-write"` for a program handed the documents it
-//! opens writable where the user may write them), and `documents-folder`
+//! opens writable where the user may write them), `hosts`
+//! (`"foreign-desktop"` for an application hosting another system's desktop,
+//! admitted the windows that desktop's own need), and `documents-folder`
 //! (the visible folder name beneath `Home/Documents/` an application or
 //! component is granted writable, without a picker). A `screensaver` also
 //! declares `feeds` (the privileged feeds it needs: `"machine"`, `"keep"`,
@@ -64,11 +66,12 @@ use tairix_abi::{
     browse_entry, digest_bundle_contents, AppInfoHeader, BundleFileDigest, CapabilityId,
     LibraryCategory, ProgramKind, ABI_VERSION_CURRENT, APPINFO_FLAG_DOCUMENT_WRITE,
     APPINFO_FLAG_FEED_KEEP, APPINFO_FLAG_FEED_MACHINE, APPINFO_FLAG_FEED_SLIDES,
-    APPINFO_FLAG_MULTI_INSTANCE, APPINFO_FLAG_NO_ICON_BAR, APPINFO_FLAG_SAVER_LARGE_MEMORY,
-    APPINFO_FLAG_SAVER_PARALLEL, APPINFO_MAGIC, APPINFO_MAX_BROWSE, APPINFO_MAX_CAPABILITIES,
-    APPINFO_MAX_MIME, BROWSE_ENTRY_LEN, BUNDLE_AUTHOR_MAX, BUNDLE_ID_MAX, BUNDLE_NAME_MAX,
-    BUNDLE_PURPOSE_MAX, BUNDLE_SUFFIX, BUNDLE_TITLE_MAX, BUNDLE_VERSION_MAX, DOCUMENTS_FOLDER_MAX,
-    LIBRARY_ICON_MAX, MIME_ENTRY_LEN, MIME_TYPE_MAX,
+    APPINFO_FLAG_HOSTS_DESKTOP, APPINFO_FLAG_MULTI_INSTANCE, APPINFO_FLAG_NO_ICON_BAR,
+    APPINFO_FLAG_SAVER_LARGE_MEMORY, APPINFO_FLAG_SAVER_PARALLEL, APPINFO_MAGIC,
+    APPINFO_MAX_BROWSE, APPINFO_MAX_CAPABILITIES, APPINFO_MAX_MIME, BROWSE_ENTRY_LEN,
+    BUNDLE_AUTHOR_MAX, BUNDLE_ID_MAX, BUNDLE_NAME_MAX, BUNDLE_PURPOSE_MAX, BUNDLE_SUFFIX,
+    BUNDLE_TITLE_MAX, BUNDLE_VERSION_MAX, DOCUMENTS_FOLDER_MAX, LIBRARY_ICON_MAX, MIME_ENTRY_LEN,
+    MIME_TYPE_MAX,
 };
 use tairix_crypto::sha256;
 use tairix_crypto::Ed25519SecretKey;
@@ -166,9 +169,19 @@ pub struct AppManifestSource {
     /// application, writable and without a picker: one visible folder name.
     /// `None` means it asks for none (`plans/BEEB.md` §6).
     pub documents_folder: Option<String>,
+    /// What the application hosts beyond its own windows; `None` for
+    /// nothing (`plans/RISCOS-EMULATOR.md` RO33).
+    pub hosts: Option<Hosted>,
     /// What a screensaver declares beyond every bundle's fields; nothing for
     /// another kind.
     pub saver: SaverDeclaration,
+}
+
+/// What an application hosts, as its manifest's `hosts` key names it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Hosted {
+    /// Another system's desktop, admitted the windows that desktop's own need.
+    ForeignDesktop,
 }
 
 /// What a screensaver's manifest declares beyond every bundle's fields
@@ -268,6 +281,7 @@ impl AppManifestSource {
         let mut instances = None;
         let mut document_access = None;
         let mut documents_folder = None;
+        let mut hosts = None;
         let mut saver_keys = SaverKeys::default();
         for (number, entry) in tairix_syshelp::bundles::manifest_entries(text) {
             let at = format!("{ctx} line {number}");
@@ -305,6 +319,7 @@ impl AppManifestSource {
                 "documents-folder" => {
                     set(&at, key, &mut documents_folder, parse_string(&at, value)?)?;
                 }
+                "hosts" => set(&at, key, &mut hosts, parse_hosts(&at, value)?)?,
                 other => saver_keys.take(&at, other, value)?,
             }
         }
@@ -312,7 +327,8 @@ impl AppManifestSource {
         let desktop_keys = icon_bar.is_some()
             || instances.is_some()
             || document_access.is_some()
-            || documents_folder.is_some();
+            || documents_folder.is_some()
+            || hosts.is_some();
         let manifest = Self {
             id: require(id, "id")?,
             name: require(name, "name")?,
@@ -342,6 +358,7 @@ impl AppManifestSource {
             // change unless it says it edits.
             writes_documents: document_access.unwrap_or(false),
             documents_folder,
+            hosts,
             saver: saver_keys.declaration(),
         };
         let saver = manifest.kind == ProgramKind::Screensaver;
@@ -354,7 +371,7 @@ impl AppManifestSource {
         if desktop_keys && saver {
             return Err(AppImageError::new(
                 ctx,
-                "a `screensaver` has no icon-bar slot, instances or documents",
+                "a `screensaver` has no icon-bar slot, instances, documents or hosted desktop",
             ));
         }
         manifest.validate()?;
@@ -432,6 +449,14 @@ impl AppManifestSource {
                     ),
                 ));
             }
+        }
+        // Only a graphical application has windows a hosted desktop's own
+        // windows could hang from.
+        if self.hosts.is_some() && self.kind != ProgramKind::Application {
+            return Err(AppImageError::new(
+                ctx,
+                format!("a `{}` cannot declare `hosts`", self.kind.as_str()),
+            ));
         }
         if self.library.is_some() && !self.kind.is_searched() {
             // The library offers programs a user launches; a service opens no
@@ -532,6 +557,17 @@ fn parse_instances(at: &str, value: &str) -> Result<bool, AppImageError> {
         other => Err(AppImageError::new(
             at,
             format!("unknown instances `{other}` (expected `single` or `multiple`)"),
+        )),
+    }
+}
+
+/// Parse `hosts`: `"foreign-desktop"`, the one thing a bundle may host.
+fn parse_hosts(at: &str, value: &str) -> Result<Hosted, AppImageError> {
+    match parse_string(at, value)?.as_str() {
+        "foreign-desktop" => Ok(Hosted::ForeignDesktop),
+        other => Err(AppImageError::new(
+            at,
+            format!("unknown hosts `{other}` (expected `foreign-desktop`)"),
         )),
     }
 }
@@ -994,6 +1030,9 @@ fn header_flags(manifest: &AppManifestSource) -> u32 {
     if manifest.writes_documents {
         flags |= APPINFO_FLAG_DOCUMENT_WRITE;
     }
+    if manifest.hosts == Some(Hosted::ForeignDesktop) {
+        flags |= APPINFO_FLAG_HOSTS_DESKTOP;
+    }
     flags
 }
 
@@ -1339,10 +1378,44 @@ mod tests {
         assert!(!compose("").writes_documents(), "absent is read-only");
         assert!(!compose("document-access = \"read-only\"\n").writes_documents());
         assert!(compose("document-access = \"read-write\"\n").writes_documents());
+        assert!(!compose("").hosts_foreign_desktop());
         for bad in ["\"write\"", "\"rw\"", "true", "\"\""] {
             assert!(
                 AppManifestSource::parse(&format!("{GOOD}document-access = {bad}\n")).is_err(),
                 "`{bad}` is a packaging defect, not a value to coerce"
+            );
+        }
+        for bad in ["\"desktop\"", "true", "\"\""] {
+            assert!(
+                AppManifestSource::parse(&format!("{GOOD}hosts = {bad}\n")).is_err(),
+                "`{bad}` hosts nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_application_declares_that_it_hosts_a_foreign_desktop() {
+        let hosts = "hosts = \"foreign-desktop\"\n";
+        let application = GOOD.replace("kind = \"command\"", "kind = \"application\"");
+        let composed = compose_signed_appinfo(
+            &[7u8; 32],
+            PublisherSource::SelfPublished,
+            &AppManifestSource::parse(&format!("{application}{hosts}")).expect("valid"),
+            [0xAB; 32],
+            &[BundleFileDigest {
+                path: "Run",
+                bytes: b"program bytes",
+            }],
+        )
+        .expect("composes");
+        assert!(AppInfoHeader::from_bytes(&composed.bytes)
+            .expect("decodes")
+            .hosts_foreign_desktop());
+        for kind in ["command", "service", "component", "screensaver"] {
+            let other = GOOD.replace("kind = \"command\"", &format!("kind = \"{kind}\""));
+            assert!(
+                AppManifestSource::parse(&format!("{other}{hosts}")).is_err(),
+                "a {kind} has no windows to host a desktop in"
             );
         }
     }

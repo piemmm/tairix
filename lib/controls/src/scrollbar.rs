@@ -289,6 +289,13 @@ impl ScrollBar {
         self
     }
 
+    /// How broad a bar is at `scale` in `theme`, in device pixels: never
+    /// less than one, so a bar always takes a column.
+    #[must_use]
+    pub fn breadth(scale: Scale, theme: &Theme) -> u32 {
+        scale.scale_length(theme.metrics().scrollbar_breadth).max(1)
+    }
+
     /// The shortest bar `breadth` across that seats both end buttons
     /// breadth-square and a thumb at the theme's least length between them,
     /// at `scale`: the room an owner keeps where a bar may appear.

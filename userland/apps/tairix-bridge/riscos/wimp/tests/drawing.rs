@@ -1,0 +1,386 @@
+//! The Window Manager's drawing calls, held to what genuine RISC OS 5.30 was
+//! probed giving on a 32bpp desktop: `Wimp_TextOp`'s widths, split points
+//! and cut-short text; `Wimp_SetMode`, which takes only the desktop's mode;
+//! the palette and the colours a sprite is plotted in; and
+//! `Wimp_SetFontColours`.
+
+mod common;
+
+use common::sprites::{named, pix_trans, with_sprites, AREA, CLEARED, NAME_AT, SCALE_AT, TABLE_AT};
+use common::{
+    drained_with, font_session, initialise, swi, swi_number, wimp_session, BLOCK, NULLS_MASKED,
+    SENDS_MOST,
+};
+use tairix_riscos_filing::session::Session;
+use tairix_riscos_kernel::swi::os::SCREEN_MODE;
+use tairix_riscos_kernel::swi::{font, wimp};
+
+const TEXT: u32 = 0xA000;
+const BUFFER: u32 = 0xA100;
+/// The system font's characters across, in OS units: the desktop's face
+/// where no font service serves one.
+const CHARACTER: u32 = 16;
+const ELLIPSIS: u8 = 0x8C;
+/// `Wimp_SetColourMapping`'s word for a part put back as it starts.
+const DEFAULT: u32 = u32::MAX;
+/// The Wimp's sixteen colours' GCOLs on genuine RISC OS 5.30's 32bpp
+/// desktop: what `Wimp_ReadPalette` gives in each low byte and a
+/// paletteless sprite of sixteen colours is plotted in.
+const WIMP_GCOLS: [u8; 16] = [
+    0xFF, 0xFD, 0xAB, 0xA9, 0x57, 0x55, 0x03, 0x00, 0x90, 0x3E, 0x30, 0x0C, 0xBE, 0x24, 0x2F, 0xE2,
+];
+
+fn text_op(s: &mut Session, low: &[u32]) -> Result<u32, u32> {
+    swi_number(s, wimp::TEXT_OP, low).map(|regs| regs.r[0])
+}
+
+fn with_text(s: &mut Session, text: &[u8]) {
+    s.kernel
+        .os()
+        .write_terminated(TEXT, text, 0, 64)
+        .expect("the text");
+}
+
+#[test]
+fn text_op_measures_splits_and_cuts_text_short_as_genuine_risc_os_does() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    with_text(&mut s, b"Hello");
+    assert_eq!(
+        text_op(&mut s, &[1, TEXT, 0]),
+        Ok(5 * CHARACTER),
+        "all of it for nought"
+    );
+    assert_eq!(text_op(&mut s, &[1, TEXT, 3]), Ok(3 * CHARACTER));
+    assert_eq!(
+        text_op(&mut s, &[1, TEXT, u32::MAX]),
+        Ok(5 * CHARACTER),
+        "and for -1"
+    );
+    with_text(&mut s, b"Hello world");
+    // Six characters fit in 100 OS units.
+    let split = |s: &mut Session, width: u32, at: u8| {
+        text_op(s, &[3, TEXT, width, u32::from(at)]).map(|r0| r0 - TEXT)
+    };
+    assert_eq!(split(&mut s, 100, b' '), Ok(5), "at the space");
+    assert_eq!(
+        text_op(&mut s, &[3, TEXT, 100, u32::MAX]).map(|r0| r0 - TEXT),
+        Ok(6),
+        "at the first that does not fit"
+    );
+    assert_eq!(split(&mut s, 100, b'o'), Ok(4), "the last within what fits");
+    assert_eq!(
+        split(&mut s, 100, b'w'),
+        Ok(6),
+        "the first that does not fit may be the one"
+    );
+    assert_eq!(split(&mut s, 1000, b' '), Ok(11), "all of it fits");
+    assert_eq!(split(&mut s, 10, b' '), Ok(0), "none before one: the start");
+    assert_eq!(text_op(&mut s, &[4, TEXT, BUFFER, 64, 100]), Ok(7));
+    let (cut, _) = s
+        .kernel
+        .os()
+        .read_until(BUFFER, 64, |b| b == 0)
+        .expect("read");
+    assert_eq!(
+        cut,
+        [b'H', b'e', b'l', b'l', b'o', ELLIPSIS],
+        "an ellipsis where it was cut"
+    );
+    assert_eq!(
+        text_op(&mut s, &[4, TEXT, BUFFER, 0, 100]),
+        Ok(13),
+        "no buffer: the most it could need"
+    );
+    assert_eq!(
+        text_op(&mut s, &[4, TEXT, BUFFER, 64, 1000]),
+        Ok(12),
+        "all of it, uncut"
+    );
+    assert_eq!(text_op(&mut s, &[5, TEXT]), Err(0x297));
+}
+
+#[test]
+fn set_mode_takes_the_desktop_s_mode_alone_and_tells_every_task_as_genuine_risc_os_does() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    drained_with(&mut s, NULLS_MASKED);
+    assert_eq!(
+        swi_number(&mut s, wimp::SET_MODE, &[28]).map(drop),
+        Err(0x29C),
+        "256 colours"
+    );
+    let current = swi(&mut s, SCREEN_MODE, &[1]).expect("read").r[1];
+    swi(&mut s, wimp::SET_MODE, &[current]).expect("the desktop's own");
+    let told: Vec<u32> = drained_with(&mut s, NULLS_MASKED)
+        .into_iter()
+        .map(|(_, words)| words[4])
+        .collect();
+    assert_eq!(
+        told,
+        [9, 0x400CF, 0x400C1],
+        "the palette, the font, then the mode"
+    );
+}
+
+/// The sixteen words `Wimp_ReadPalette` gives for the Wimp's colours.
+fn palette(s: &mut Session) -> [u32; 16] {
+    swi(s, wimp::READ_PALETTE, &[0, BLOCK]).expect("read");
+    let mut words = [0; 16];
+    s.kernel.os().read_words(BLOCK, &mut words).expect("read");
+    words
+}
+
+#[test]
+fn the_palette_read_gives_each_colour_its_number_on_the_desktop_as_genuine_risc_os_does() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let words = palette(&mut s);
+    assert_eq!(words.map(|word| word.to_le_bytes()[0]), WIMP_GCOLS);
+    assert_eq!(words[0] & !0xFF, 0xF0F0_F000, "the colour as it was");
+}
+
+#[test]
+fn a_palette_set_tells_every_task_and_is_refused_whole_where_it_cannot() {
+    let mut s = wimp_session();
+    let task = initialise(&mut s, "Probe", Some(&[]));
+    drained_with(&mut s, NULLS_MASKED);
+    let greys: Vec<u32> = (0..20).map(|n| (n * 0x0010_1010) << 8).collect();
+    s.kernel
+        .os()
+        .write_words(BUFFER, &greys)
+        .expect("the palette");
+    swi(&mut s, wimp::SET_PALETTE, &[0, BUFFER]).expect("set");
+    let told: Vec<u32> = drained_with(&mut s, NULLS_MASKED)
+        .into_iter()
+        .map(|(_, words)| words[4])
+        .collect();
+    assert_eq!(told, [9], "Message_PaletteChange");
+    let before = palette(&mut s);
+    s.kernel
+        .os()
+        .write_words(BLOCK, &[24, 0, 0, 0, 0x4A0F0, 0])
+        .expect("a message");
+    let full = (0..SENDS_MOST)
+        .find_map(|_| swi_number(&mut s, wimp::SEND_MESSAGE, &[17, BLOCK, task]).err())
+        .expect("a refusal");
+    s.kernel
+        .os()
+        .write_words(BUFFER, &[0; 20])
+        .expect("the palette");
+    assert_eq!(
+        swi_number(&mut s, wimp::SET_PALETTE, &[0, BUFFER]).map(drop),
+        Err(full),
+        "no room to tell them"
+    );
+    assert_eq!(palette(&mut s), before, "nothing changed");
+    let current = swi(&mut s, SCREEN_MODE, &[1]).expect("read").r[1];
+    assert_eq!(
+        swi_number(&mut s, wimp::SET_MODE, &[current]).map(drop),
+        Err(full)
+    );
+    let sent = drained_with(&mut s, NULLS_MASKED);
+    assert!(
+        sent.iter().all(|(_, words)| words[4] == 0x4A0F0),
+        "only what was sent"
+    );
+    swi(&mut s, wimp::SET_PALETTE, &[0, BUFFER]).expect("room again");
+}
+
+#[test]
+fn a_sprite_s_scale_and_colours_are_read_as_genuine_risc_os_gives_them_on_a_deep_desktop() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    with_sprites(&mut s);
+    // Probe 58's tables: each ends where the sprite's colours do.
+    let (scale, one) = pix_trans(&mut s, b"one", 2);
+    assert_eq!(
+        (scale, one),
+        ([1, 2, 1, 1], vec![0xFF, 0x00, CLEARED]),
+        "Wimp colours 0 and 7"
+    );
+    assert_eq!(
+        pix_trans(&mut s, b"two", 4).1,
+        [0xFF, 0xAB, 0x55, 0x00, CLEARED],
+        "0, 2, 5 and 7"
+    );
+    assert_eq!(pix_trans(&mut s, b"four", 16).1[..16], WIMP_GCOLS);
+    let (scale, eight) = pix_trans(&mut s, b"eight", 256);
+    assert_eq!(scale, [1, 2, 1, 1], "mode 15's pixels twice as tall");
+    assert_eq!(
+        eight[..16],
+        [0, 1, 2, 3, 4, 5, 6, 7, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]
+    );
+    assert_eq!(
+        (eight[255], eight[256]),
+        (0xFF, CLEARED),
+        "each pixel its own"
+    );
+    named(&mut s, b"none");
+    assert!(swi(
+        &mut s,
+        wimp::READ_PIX_TRANS,
+        &[0x100, AREA, NAME_AT, 0, 0, 0, SCALE_AT, TABLE_AT]
+    )
+    .is_err());
+}
+
+fn mapped(s: &mut Session, mapping: [u32; 4]) {
+    let mut regs = [0; 5];
+    regs[1..].copy_from_slice(&mapping);
+    swi(s, wimp::SET_COLOUR_MAPPING, &regs).expect("mapped");
+}
+
+#[test]
+fn set_colour_mapping_sets_the_colours_sprites_are_shown_in_as_genuine_risc_os_does() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    with_sprites(&mut s);
+    let before = palette(&mut s);
+    // Probe 61: a byte for each Wimp colour, at each depth.
+    s.kernel
+        .os()
+        .write_bytes(BUFFER, &[7, 2])
+        .expect("the mapping");
+    mapped(&mut s, [DEFAULT, BUFFER, 0, 0]);
+    assert_eq!(
+        pix_trans(&mut s, b"one", 2).1[..2],
+        [0x00, 0xAB],
+        "Wimp colours 7 and 2"
+    );
+    s.kernel
+        .os()
+        .write_bytes(BUFFER, &[7, 5, 2, 0])
+        .expect("the mapping");
+    mapped(&mut s, [0, 0, BUFFER, 0]);
+    assert_eq!(
+        pix_trans(&mut s, b"two", 4).1[..4],
+        [0x00, 0x55, 0xAB, 0xFF]
+    );
+    let reversed: Vec<u8> = (0..16).rev().collect();
+    s.kernel
+        .os()
+        .write_bytes(BUFFER, &reversed)
+        .expect("the mapping");
+    mapped(&mut s, [0, 0, 0, BUFFER]);
+    let mut backwards = WIMP_GCOLS;
+    backwards.reverse();
+    assert_eq!(pix_trans(&mut s, b"four", 16).1[..16], backwards);
+    assert_eq!(
+        pix_trans(&mut s, b"one", 2).1[..2],
+        [0x00, 0xAB],
+        "the rest as they were"
+    );
+    // Probe 59: the palette kept to four bits a channel, its GCOLs as they were.
+    let greys: Vec<u32> = (0..16).map(|n| (n * 0x0011_1111) << 8).collect();
+    s.kernel
+        .os()
+        .write_words(BUFFER, &greys)
+        .expect("the palette");
+    mapped(&mut s, [BUFFER, DEFAULT, DEFAULT, DEFAULT]);
+    let after = palette(&mut s);
+    assert_eq!(after[1], 0x1010_1000 | (before[1] & 0xFF));
+    assert_eq!(
+        pix_trans(&mut s, b"four", 16).1[..16],
+        [
+            0x00, 0x01, 0x02, 0x03, 0x54, 0x55, 0x56, 0x57, 0xA8, 0xA9, 0xAA, 0xAB, 0xFC, 0xFD,
+            0xFE, 0xFF
+        ],
+        "plotted from the colours now"
+    );
+    assert_eq!(pix_trans(&mut s, b"one", 2).1[..2], [0x00, 0x57]);
+    swi(
+        &mut s,
+        wimp::SET_COLOUR_MAPPING,
+        &[
+            0, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT,
+        ],
+    )
+    .expect("all as they start");
+    assert_eq!(palette(&mut s), before);
+    assert_eq!(pix_trans(&mut s, b"one", 2).1[..2], [0xFF, 0x00]);
+}
+
+fn found(s: &mut Session, name: &[u8]) -> u32 {
+    s.kernel
+        .os()
+        .write_terminated(BUFFER, name, 0, 32)
+        .expect("the name");
+    swi(s, font::FIND_FONT, &[0, BUFFER, 192, 192, 0, 0])
+        .expect("found")
+        .r[0]
+}
+
+/// The current font, its colours and their offset, as `Font_CurrentFont`
+/// gives them.
+fn current(s: &mut Session) -> [u32; 4] {
+    let regs = swi(s, font::CURRENT_FONT, &[]).expect("read");
+    [regs.r[0], regs.r[1], regs.r[2], regs.r[3]]
+}
+
+#[test]
+fn set_font_colours_sets_them_through_colourtrans_as_genuine_risc_os_does() {
+    let mut s = font_session(None);
+    initialise(&mut s, "Probe", Some(&[]));
+    let homerton = found(&mut s, b"Homerton.Medium");
+    swi(&mut s, font::SET_FONT, &[homerton]).expect("set");
+    // Probe 65: on a deep desktop ColourTrans leaves the Font Manager no
+    // colour numbers to report.
+    let given = swi(&mut s, wimp::SET_FONT_COLOURS, &[0, 1, 7]).expect("set");
+    assert_eq!(
+        given.r[..4],
+        [0, 1, 7, 0],
+        "the caller's registers as they were"
+    );
+    assert_eq!(current(&mut s), [homerton, 0, 0, 14]);
+    swi(&mut s, font::SET_FONT_COLOURS, &[0, 1, 7, 14]).expect("set");
+    assert_eq!(
+        current(&mut s),
+        [homerton, 1, 7, 14],
+        "the Font Manager's own call"
+    );
+    let trinity = found(&mut s, b"Trinity.Medium");
+    swi(&mut s, wimp::SET_FONT_COLOURS, &[trinity, 1, 7]).expect("set");
+    assert_eq!(
+        current(&mut s),
+        [trinity, 0, 0, 14],
+        "R0's font made the current one"
+    );
+}
+
+#[test]
+fn a_sprite_s_colours_are_read_only_where_its_table_is_asked_for() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let limit = swi(&mut s, tairix_riscos_kernel::swi::os::GET_ENV, &[])
+        .expect("read")
+        .r[1];
+    // A 256-colour sprite whose palette lies past the end of the task's
+    // memory, its header the last bytes there are.
+    let sprite = limit - 44;
+    let area = sprite - 16;
+    let mut header = vec![0x1000, 1, 16, 0x1000];
+    header.extend([44 + 2048]);
+    header.extend(named_words(b"high"));
+    header.extend([1, 7, 0, 31, 44 + 2048, 44 + 2048, 15]);
+    s.kernel.os().write_words(area, &header).expect("the area");
+    named(&mut s, b"high");
+    let ask = |s: &mut Session, table: u32| {
+        swi(
+            s,
+            wimp::READ_PIX_TRANS,
+            &[0x100, area, NAME_AT, 0, 0, 0, SCALE_AT, table],
+        )
+        .map(drop)
+    };
+    assert_eq!(ask(&mut s, 0), Ok(()), "its scale alone");
+}
+
+/// `name` as a sprite's header holds it: twelve bytes, zero-padded, as
+/// words.
+fn named_words(name: &[u8]) -> [u32; 3] {
+    let mut bytes = [0u8; 12];
+    bytes[..name.len()].copy_from_slice(name);
+    let word = |n: usize| u32::from_le_bytes([bytes[n], bytes[n + 1], bytes[n + 2], bytes[n + 3]]);
+    [word(0), word(4), word(8)]
+}

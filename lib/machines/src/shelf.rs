@@ -326,7 +326,7 @@ impl Shelf {
         let gap = scale.scale_length(metrics.control_gap).max(1);
         let inset = scale.scale_length(metrics.control_inset).max(1);
         let bar = scale.scale_length(metrics.control_height);
-        let breadth = scale.scale_length(metrics.scrollbar_breadth).max(1);
+        let breadth = tairix_controls::ScrollBar::breadth(scale, theme);
         let mut x = gap;
         let commands = self
             .commands

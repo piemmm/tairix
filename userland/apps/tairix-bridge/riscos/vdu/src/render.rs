@@ -420,7 +420,9 @@ fn rows(
     mut row: impl FnMut(&Canvas, i32, i32, &[u8]) -> Result<bool, Fail>,
 ) -> Result<Option<Rect>, Fail> {
     let window = vdu.graphics.window;
-    let canvas = vdu.canvas();
+    let Some(canvas) = vdu.canvas() else {
+        return Ok(None);
+    };
     let width = i32::try_from(levels.width).unwrap_or(i32::MAX);
     let left = levels.left.max(window.left);
     let right = levels.left.saturating_add(width - 1).min(window.right);

@@ -289,6 +289,9 @@ mod program {
             | WindowEvent::Authorised { .. }
             | WindowEvent::LayerPointer { .. }
             | WindowEvent::PointerMotion { .. }
+            | WindowEvent::Moved { .. }
+            | WindowEvent::Restacked { .. }
+            | WindowEvent::ScrollRequested { .. }
             | WindowEvent::PointerLock { .. }
             | WindowEvent::ToolMoved { .. }
             | WindowEvent::Key { .. }

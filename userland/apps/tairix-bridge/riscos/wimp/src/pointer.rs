@@ -1,9 +1,10 @@
 //! `*Pointer`: the pointer on in the pools' arrow, or off. The arrow is the
-//! sprite `ptr_default`, found in the RAM pool where a sprite file put one
-//! there and otherwise the ROM pool's own: a four-colour sprite at the
-//! standard resolution, set into shape 1 as `OS_SpriteOp` 36 sets a sprite,
-//! scaled to the screen's pixels, its palette the pointer's colours, and the
-//! shape selected, following the mouse.
+//! sprite `ptr_default`, found in the pools in the order the sprite
+//! precedence sets, the ROM pool holding the module's own: a four-colour
+//! sprite at the standard resolution, set into shape 1 as `OS_SpriteOp` 36
+//! sets a sprite, scaled to the screen's pixels, its palette the pointer's
+//! colours, and the shape selected, following the mouse. An icon's `P`
+//! validation command sets its own sprite so while the pointer is over it.
 
 use alloc::vec::Vec;
 
@@ -18,6 +19,7 @@ use tairix_riscos_kernel::swi::sprite_op::BY_NAME;
 use tairix_riscos_kernel::swi::X;
 
 use crate::messages::BAD_POINTER;
+use crate::validation::PointerShape;
 
 /// The arrow, a row a line from the top, its tip the active point: `2` its
 /// outline, `1` its fill, `.` clear.
@@ -129,12 +131,54 @@ pub(crate) fn pointer(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 }
 
 fn on(os: &mut Os<'_>) -> Result<(), Fail> {
-    os.with_text(ARROW.as_bytes(), 0, |os, name| {
+    shaped(os, ARROW.as_bytes(), (0, 0))
+}
+
+/// The pools' sprite `name` set into shape 1 with its pixel `active` the
+/// active point, as `*Pointer` sets the arrow, and selected.
+fn shaped(os: &mut Os<'_>, name: &[u8], (x, y): (u32, u32)) -> Result<(), Fail> {
+    os.with_text(name, 0, |os, name| {
         let area = crate::pool::holding(os, name)?;
         let mut set = Regs::default();
-        set.r[..4].copy_from_slice(&[BY_NAME | SET_POINTER, area, name, SHAPE]);
+        set.r[..6].copy_from_slice(&[BY_NAME | SET_POINTER, area, name, SHAPE, x, y]);
         os.perform(X | SPRITE_OP, &mut set)
     })
+}
+
+/// The pointer now over `over` — a window and its icon, none for none of
+/// the session's — shaped as the icon's `P` validation command asks, or the
+/// arrow given back once a shape so set is asked for no longer, as genuine
+/// RISC OS 5.30 shapes it. A sprite the pools do not hold leaves the pointer
+/// as it was. The icon's validation is in its task's memory, so this is done
+/// in that task's poll, by which time the pointer may be elsewhere.
+pub(crate) fn follow(os: &mut Os<'_>, over: Option<(u32, u32)>) -> Result<(), Fail> {
+    if crate::with(os, |wimp| wimp.input.under())? != over {
+        return Ok(());
+    }
+    let asked = match over {
+        Some((window, icon)) => asked(os, window, icon)?,
+        None => None,
+    };
+    let was_shaped = crate::with(os, |wimp| wimp.input.set_shaped(asked.is_some()))?;
+    let set = match asked {
+        Some(shape) => shaped(os, &shape.sprite, shape.active),
+        None if was_shaped => on(os),
+        None => Ok(()),
+    };
+    match set {
+        Ok(()) | Err(Fail::Error(_)) => Ok(()),
+        Err(unwind) => Err(unwind),
+    }
+}
+
+/// What icon `icon` of window `window` asks of the pointer with a `P`
+/// command.
+fn asked(os: &mut Os<'_>, window: u32, icon: u32) -> Result<Option<PointerShape>, Fail> {
+    let held = crate::with(os, |wimp| wimp.windows.get(window)?.icon(icon))?;
+    match held {
+        Some(held) => Ok(crate::validation::of_icon(os, &held)?.pointer),
+        None => Ok(None),
+    }
 }
 
 fn off(os: &mut Os<'_>) -> Result<(), Fail> {

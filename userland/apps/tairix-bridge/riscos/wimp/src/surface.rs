@@ -1,0 +1,229 @@
+//! Each open window's work area held in a surface
+//! (`plans/RISCOS-EMULATOR.md` §9.3): a sprite the size of its visible area
+//! in the desktop's pixels, at 32 bits each, in a dynamic area of its own
+//! that only privileged code reaches. A redraw switches the VDU drivers'
+//! output to it, so what is drawn stays for the front end to show. As the
+//! window scrolls or changes size, what was drawn is moved to where its
+//! work area now shows, so only what is newly shown is drawn again; a closed
+//! window gives its surface back.
+
+use tairix_image::{sprite_area, SpriteMode, SPRITE_HEADER_LEN as SPRITE_HEADER};
+use tairix_riscos_kernel::desktop::DesktopScreen;
+use tairix_riscos_kernel::os::{Fail, Os, Regs};
+use tairix_riscos_kernel::swi::os::DYNAMIC_AREA;
+use tairix_riscos_kernel::swi::X;
+
+const AREA_HEADER: u32 = sprite_area::LEN;
+/// The bytes of a pixel.
+const PIXEL: u32 = 4;
+/// The area's access: none for User mode, as the screen's own is kept.
+const PRIVILEGED_ONLY: u32 = 2;
+/// The area flags: its access, and not to be dragged in the Task Manager.
+const AREA_FLAGS: u32 = PRIVILEGED_ONLY | 1 << 7;
+/// The area's title, as `OS_DynamicArea` 2 lists it.
+const TITLE: &[u8] = b"Wimp window\0";
+
+/// A surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Surface {
+    /// Its dynamic area's number.
+    pub(crate) area: u32,
+    /// The area's base: the sprite area's header.
+    pub(crate) base: u32,
+    /// Its pixels across and down.
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+impl Surface {
+    /// The sprite's address.
+    pub(crate) const fn sprite(&self) -> u32 {
+        self.base + AREA_HEADER
+    }
+
+    /// The address of its first pixel, its top row's leftmost.
+    pub(crate) const fn pixels(&self) -> u32 {
+        self.sprite() + SPRITE_HEADER
+    }
+
+    /// The bytes between one row and the next.
+    pub(crate) const fn stride(&self) -> u32 {
+        self.width * PIXEL
+    }
+}
+
+/// The bytes a surface of `width` by `height` pixels takes.
+fn bytes_for(width: u32, height: u32) -> Option<u32> {
+    width
+        .checked_mul(height)?
+        .checked_mul(PIXEL)?
+        .checked_add(AREA_HEADER + SPRITE_HEADER)
+}
+
+/// A surface of `width` by `height` pixels, a pixel `1 << eig` OS units:
+/// a new area, or `now`'s grown or shrunk, what it shows moved by `shift`
+/// pixels and kept where it overlaps. The second value says whether what it
+/// held was kept: where there was no room to move it, it holds nothing.
+///
+/// Where it fails, the area it leaves holding nothing — `now`'s, or one made
+/// for it — is given back, so a window that could not be shown loses no
+/// memory.
+pub(crate) fn fit(
+    os: &mut Os<'_>,
+    now: Option<Surface>,
+    size: (u32, u32),
+    shift: (i32, i32),
+    eig: u32,
+) -> Result<(Surface, bool), Fail> {
+    let mut made = now;
+    let fitted = refit(os, &mut made, size, shift, eig);
+    if fitted.is_err() {
+        if let Some(surface) = made {
+            // Its failure is the one reported; this is only tidying up.
+            let _ = release(os, surface);
+        }
+    }
+    fitted
+}
+
+/// [`fit`], `held` left naming the area that exists however it ends.
+fn refit(
+    os: &mut Os<'_>,
+    held: &mut Option<Surface>,
+    (width, height): (u32, u32),
+    shift: (i32, i32),
+    eig: u32,
+) -> Result<(Surface, bool), Fail> {
+    let bytes = bytes_for(width, height).ok_or_else(|| os.no_memory())?;
+    let Some(now) = *held else {
+        let surface = create(os, bytes, width, height)?;
+        *held = Some(surface);
+        write_headers(os, surface, eig)?;
+        return Ok((surface, false));
+    };
+    if (now.width, now.height) == (width, height) {
+        if shift == (0, 0) {
+            return Ok((now, true));
+        }
+        let kept = carry(os, now, now, shift)?;
+        return Ok((now, kept));
+    }
+    // An area reserves no more than it holds, so one of another size is made
+    // again at it, what it kept carried across.
+    let made = create(os, bytes, width, height)?;
+    let carried = write_headers(os, made, eig).and_then(|()| carry(os, now, made, shift));
+    let released = release(os, now);
+    *held = Some(made);
+    let kept = carried?;
+    released?;
+    Ok((made, kept))
+}
+
+/// What of `from` a surface `to` shows, moved by `shift`, copied into it,
+/// in place where the two are one: whether any of it was. A pixel (x, y) of
+/// `to` shows `from`'s at (x + dx, y + dy).
+fn carry(os: &mut Os<'_>, from: Surface, to: Surface, (dx, dy): (i32, i32)) -> Result<bool, Fail> {
+    let span = |old: u32, new: u32, shift: i32| {
+        let first_new = (-shift).max(0).cast_unsigned();
+        let first_old = shift.max(0).cast_unsigned();
+        let length = old
+            .saturating_sub(first_old)
+            .min(new.saturating_sub(first_new));
+        (first_new, first_old, length)
+    };
+    let (new_x, old_x, across) = span(from.width, to.width, dx);
+    let (new_y, old_y, down) = span(from.height, to.height, dy);
+    if across == 0 || down == 0 {
+        return Ok(false);
+    }
+    let source = |row: u32| from.pixels() + (old_y + row) * from.stride() + old_x * PIXEL;
+    let target = |row: u32| to.pixels() + (new_y + row) * to.stride() + new_x * PIXEL;
+    // In place every row moves the same way, so rows moving on through the
+    // area go last first and none is written over before it has moved.
+    let backward = target(0) > source(0);
+    for step in 0..down {
+        let row = if backward { down - 1 - step } else { step };
+        os.copy_bytes(source(row), target(row), across * PIXEL)?;
+    }
+    Ok(true)
+}
+
+/// A new area of `bytes` for a surface of `width` by `height`.
+fn create(os: &mut Os<'_>, bytes: u32, width: u32, height: u32) -> Result<Surface, Fail> {
+    let title = os.rma_claim(crate::len32(TITLE.len()))?;
+    let made = os.write_bytes(title, TITLE).and_then(|()| {
+        let mut regs = Regs::default();
+        // Reserving no more than it holds, so the address space areas are
+        // placed in holds as many windows as the desktop shows.
+        regs.r[..9].copy_from_slice(&[
+            0,
+            u32::MAX,
+            bytes,
+            u32::MAX,
+            AREA_FLAGS,
+            bytes,
+            0,
+            0,
+            title,
+        ]);
+        os.perform(X | DYNAMIC_AREA, &mut regs)?;
+        Ok(Surface {
+            area: regs.r[1],
+            base: regs.r[3],
+            width,
+            height,
+        })
+    });
+    os.free_rma_quietly(title);
+    made
+}
+
+/// `surface`'s sprite area and sprite headers written: one sprite, its mode
+/// word a 32-bit pixel's at `eig`.
+fn write_headers(os: &mut Os<'_>, surface: Surface, eig: u32) -> Result<(), Fail> {
+    let sprite_bytes = SPRITE_HEADER + surface.height * surface.stride();
+    let eig = eig.min(DesktopScreen::EIG_MOST).to_le_bytes()[0];
+    let mode = SpriteMode::truecolour((eig, eig), false).value();
+    let mut name_bytes = [0; 12];
+    name_bytes[..7].copy_from_slice(b"surface");
+    let name = |n: usize| {
+        u32::from_le_bytes([
+            name_bytes[4 * n],
+            name_bytes[4 * n + 1],
+            name_bytes[4 * n + 2],
+            name_bytes[4 * n + 3],
+        ])
+    };
+    os.write_words(
+        surface.base,
+        &[
+            AREA_HEADER + sprite_bytes,
+            1,
+            AREA_HEADER,
+            AREA_HEADER + sprite_bytes,
+        ],
+    )?;
+    os.write_words(
+        surface.sprite(),
+        &[
+            sprite_bytes,
+            name(0),
+            name(1),
+            name(2),
+            surface.width.saturating_sub(1),
+            surface.height.saturating_sub(1),
+            0,
+            31,
+            SPRITE_HEADER,
+            SPRITE_HEADER,
+            mode,
+        ],
+    )
+}
+
+/// `surface`'s area given back.
+pub(crate) fn release(os: &mut Os<'_>, surface: Surface) -> Result<(), Fail> {
+    let mut regs = Regs::default();
+    regs.r[..2].copy_from_slice(&[1, surface.area]);
+    os.perform(X | DYNAMIC_AREA, &mut regs)
+}

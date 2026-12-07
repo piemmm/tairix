@@ -25,7 +25,7 @@ use tairix_collections::OrderedMap;
 use tairix_log::Sink;
 use tairix_machines::input::{takes_key, InputQueue, Queued};
 use tairix_reclaim::PressureBand;
-use tairix_riscos_kernel::desktop::DesktopFont;
+use tairix_riscos_kernel::desktop::{DesktopFont, DesktopScreen};
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::probe::session::Request;
@@ -90,6 +90,19 @@ impl Queued for Waiting {
                 self.0 = next.0;
                 true
             }
+            (
+                InputEvent::Over {
+                    window, buttons, ..
+                },
+                InputEvent::Over {
+                    window: then,
+                    buttons: now,
+                    ..
+                },
+            ) if (window, buttons) == (then, now) => {
+                self.0 = next.0;
+                true
+            }
             _ => false,
         }
     }
@@ -118,8 +131,17 @@ impl Held {
 
     /// The buttons `event`, sent or held, leaves down noted.
     fn note(&mut self, event: InputEvent) {
-        if let InputEvent::Pointer { buttons, .. } | InputEvent::Motion { buttons, .. } = event {
-            self.buttons = buttons;
+        match event {
+            InputEvent::Pointer { buttons, .. }
+            | InputEvent::Motion { buttons, .. }
+            | InputEvent::Over { buttons, .. } => {
+                self.buttons = buttons;
+            }
+            InputEvent::Left { .. } => self.buttons = 0,
+            InputEvent::Key(_)
+            | InputEvent::Transition { .. }
+            | InputEvent::Typed { .. }
+            | InputEvent::Focus { .. } => {}
         }
     }
 
@@ -138,10 +160,14 @@ impl Held {
                 Ok(key) => self.queue.admit_key(key, down),
                 Err(_) => takes_key(len, down),
             },
-            InputEvent::Pointer { buttons, .. } | InputEvent::Motion { buttons, .. } => {
-                takes_key(len, self.buttons & !buttons == 0)
-            }
-            InputEvent::Key(_) => takes_key(len, true),
+            InputEvent::Pointer { buttons, .. }
+            | InputEvent::Motion { buttons, .. }
+            | InputEvent::Over { buttons, .. } => takes_key(len, self.buttons & !buttons == 0),
+            // The pointer leaving lets every button go.
+            InputEvent::Key(_)
+            | InputEvent::Typed { .. }
+            | InputEvent::Focus { .. }
+            | InputEvent::Left { .. } => takes_key(len, true),
         };
         if !taken || !self.queue.push(waiting) {
             return false;
@@ -162,10 +188,11 @@ struct Out<T: SessionTransport, S: Sink> {
     /// The ring's bytes copied out and not yet given back, which `Front`
     /// holds until the `Released` saying so is queued.
     released: u32,
-    /// The pressure band, the desktop font and the speaker not yet told, the
-    /// latest of each.
+    /// The pressure band, the desktop font and screen and the speaker not
+    /// yet told, the latest of each.
     band: Option<PressureBand>,
     font: Option<DesktopFont>,
+    screen: Option<DesktopScreen>,
     speaker: SpeakerNews,
     why: Option<Why>,
 }
@@ -227,12 +254,13 @@ impl<T: SessionTransport, S: Sink> Out<T, S> {
             || self.released != 0
             || self.band.is_some()
             || self.font.is_some()
+            || self.screen.is_some()
             || matches!(self.speaker, SpeakerNews::Now(_))
     }
 
     /// What waits queued, as far as there is room: the ring's space first,
     /// given back in `front` once its command is queued, then the commands
-    /// that waited, in order, then the band and the font.
+    /// that waited, in order, then the band, the font and the screen.
     fn flush(&mut self, front: &mut Front) {
         if self.why.is_some() {
             return;
@@ -272,6 +300,13 @@ impl<T: SessionTransport, S: Sink> Out<T, S> {
                 return;
             }
             self.font = None;
+        }
+        if let Some(screen) = self.screen {
+            self.encode(&Command::DesktopScreen(screen));
+            if !self.offer() {
+                return;
+            }
+            self.screen = None;
         }
         if let SpeakerNews::Now(speaker) = self.speaker {
             self.encode(&Command::Speaker(speaker));
@@ -380,6 +415,7 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
                 released: 0,
                 band: None,
                 font: None,
+                screen: None,
                 speaker: SpeakerNews::None,
                 why: None,
             },
@@ -441,9 +477,8 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
         self.out.why
     }
 
-    /// The contexts running, in order, each with the command line it was
-    /// launched with.
-    pub fn running(&self) -> impl Iterator<Item = (Context, &[u8])> {
+    /// The contexts running, in order.
+    pub fn running(&self) -> impl Iterator<Item = Context> + '_ {
         self.front.running()
     }
 
@@ -557,6 +592,16 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
         asked
     }
 
+    /// A quit of the task `context` runs sent, as the Task Manager asks one:
+    /// false for a context not running.
+    pub fn quit_task(&mut self, context: Context) -> bool {
+        let asked = self.front.quit_task(context);
+        if asked {
+            self.out.send(&Command::QuitTask { context });
+        }
+        asked
+    }
+
     /// `request` of the session's debugger sent, where the probe would hold
     /// it and does not already: what became of it.
     pub fn debug(&mut self, request: Request) -> Asked {
@@ -578,6 +623,15 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
     #[must_use]
     pub const fn debug_stopped(&self) -> bool {
         self.front.debug_stopped()
+    }
+
+    /// What the user asks of a Wimp window shown: whether it was asked.
+    pub fn ask_window(&mut self, asked: tairix_riscos_kernel::desktop::Asked) -> bool {
+        let shown = self.front.shows(asked.window());
+        if shown {
+            self.out.send(&Command::Ask(asked));
+        }
+        shown
     }
 
     /// `context` held where it stands, or let go on: whether it was asked.
@@ -647,6 +701,12 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
     /// The desktop's text is now `font`, told as a band is.
     pub fn font(&mut self, font: DesktopFont) {
         self.out.font = Some(font);
+        self.out.flush(&mut self.front);
+    }
+
+    /// The desktop the Wimp sees is now `screen`, told as a band is.
+    pub fn desktop_screen(&mut self, screen: DesktopScreen) {
+        self.out.screen = Some(screen);
         self.out.flush(&mut self.front);
     }
 

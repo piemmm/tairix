@@ -214,13 +214,10 @@ fn basic64_command(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 fn enter(os: &mut Os<'_>, tail: u32, builtin: &'static Builtin) -> Result<(), Fail> {
     os.with_text(builtin.title.as_bytes(), 0, |os, title| {
         let mut regs = Regs::default();
-        regs.r[..3].copy_from_slice(&[MODULE_ENTER, title, tail]);
+        regs.r[..3].copy_from_slice(&[swi::module::ENTER, title, tail]);
         os.perform(X | swi::MODULE, &mut regs)
     })
 }
-
-/// `OS_Module`'s reason that enters a module as the application.
-const MODULE_ENTER: u32 = 2;
 
 fn start_v(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     crate::start::start(os, regs.r[0], Dialect::V)
@@ -270,11 +267,12 @@ fn escape_handler(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 /// R11's bit the escape handler is told an escape is set by.
 const ESCAPE_SET: u32 = 1 << 6;
 
-/// The exit handler: a program a command started has exited, back to the
-/// machine.
-fn exit_handler(os: &mut Os<'_>, _regs: &mut Regs) -> Result<(), Fail> {
-    let regs = Regs::default();
-    slice(os, |m| m.swi_returned(&regs))
+/// The exit handler: whatever exited while BASIC was the application — its
+/// own `SYS "OS_Exit"`, a SWI that ends the program, a program a command
+/// started — ends BASIC with that exit's return code, as RISC OS 5.30's
+/// BASIC ends.
+fn exit_handler(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
+    crate::start::exit_with(os, regs.r[2])
 }
 
 /// The `UpCall` handler: a new application about to start in BASIC's place

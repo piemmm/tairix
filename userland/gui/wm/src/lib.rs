@@ -79,7 +79,6 @@ pub mod shadow;
 pub mod stats;
 pub mod surface;
 mod view;
-pub mod viewport;
 pub mod window;
 
 #[cfg(test)]
@@ -90,7 +89,7 @@ mod tests;
 pub use chrome::{chrome_cache, ChromeEpoch, WindowChrome};
 pub use color::{Color, Pixel};
 pub use compositor::{
-    output_reach, CaptureError, CaptureTap, Compositor, PointerTarget, Presentation,
+    output_reach, CaptureError, CaptureTap, Compositor, PointerTarget, Presentation, Reframed,
 };
 pub use corner::Corners;
 pub use frost::{frost_cache, FrostEpoch, FrostField};
@@ -106,7 +105,6 @@ pub use select::{
 pub use shadow::shadow_footprint;
 pub use stats::FrameStats;
 pub use surface::Surface;
-pub use viewport::{FurnitureHit, FurnitureLayout, RootViewport, ScrollPolicy};
 pub use window::{CursorHint, Placement, PointerCatch, ResizeBounds, Window, WindowId};
 
 pub use tairix_controls::{

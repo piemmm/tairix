@@ -53,6 +53,7 @@ fn a_start_brought_in_parts_begins_the_session() {
         zone: None,
         keyboard: 1,
         font: DesktopFont::SHIPPED,
+        screen: DesktopScreen::REFERENCE,
         pressure: PressureBand::Normal,
         platform: Platform::Shared,
         cache_key: HashSeed::from_words(1, 2),

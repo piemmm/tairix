@@ -3,7 +3,7 @@
 use tairix_abi::input::{
     KeyInput, KeyValue, Modifiers, NamedKeyCode, PhysicalKey, PointerButtonCode,
 };
-use tairix_abi::window_ipc::{PointerAction, WindowEvent};
+use tairix_abi::window_ipc::{PointerAction, ScrollAxis, ScrollRequest, WindowEvent};
 use tairix_wm::{Compositor, Point, Surface, WindowId};
 
 use super::{is_press, reaches_held_window, Holds};
@@ -92,6 +92,15 @@ fn a_held_window_still_hears_a_release_and_nothing_that_starts_anything() {
         },
     };
     assert!(!reaches_held_window(&down));
+    let scrolled = WindowEvent::ScrollRequested {
+        window_id: 4,
+        axis: ScrollAxis::Vertical,
+        request: ScrollRequest::Line { forward: true },
+    };
+    assert!(
+        !reaches_held_window(&scrolled),
+        "nor does a scroll its bars ask for"
+    );
 }
 
 #[test]

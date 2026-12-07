@@ -760,7 +760,7 @@ impl Alert {
 
     /// Where the bar sits: just past the text's right edge, inside the pad.
     fn scrollbar_rect(layout: &Layout, scale: Scale, theme: &Theme) -> Rect {
-        let breadth = scale.scale_length(theme.metrics().scrollbar_breadth).max(1);
+        let breadth = crate::ScrollBar::breadth(scale, theme);
         Rect::new(
             layout.text.right() + to_i32(Metrics::of(scale, theme).gap / 2),
             layout.text.top(),

@@ -3,16 +3,13 @@
 //! the VDU drivers and the Window Manager leaves what genuine RISC OS 5 was
 //! recorded leaving.
 
+mod common;
+
+use common::MODULES;
 use std::path::Path;
-use std::sync::LazyLock;
 
-use tairix_riscos_filing::session::{modules_with, session, Setup, SLOT_BYTES};
+use tairix_riscos_filing::session::{session, Setup, SLOT_BYTES};
 use tairix_riscos_kernel::corpus::{check_group, differences, replay};
-use tairix_riscos_kernel::module::Builtin;
-
-/// FileSwitch's modules, the VDU drivers' and the Window Manager.
-static MODULES: LazyLock<Vec<&'static Builtin>> =
-    LazyLock::new(|| modules_with(&[&tairix_riscos_vdu::MODULES, &tairix_riscos_wimp::MODULES]));
 
 fn read(name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))

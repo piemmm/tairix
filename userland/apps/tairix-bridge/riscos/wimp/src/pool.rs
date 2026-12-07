@@ -1,7 +1,8 @@
 //! The Window Manager's sprite pools as RISC OS 5's answer outside the
 //! desktop: the ROM pool of the module's own sprites, and the RAM pool sprite
 //! files are merged into by `*IconSprites` and `Wimp_SpriteOp` 11. A name is
-//! looked for in the RAM pool, then the ROM pool. Before a merge the RAM pool
+//! looked for in the RAM pool, then the ROM pool, or the other way round as
+//! `*Configure WimpSpritePrecedence` sets it. Before a merge the RAM pool
 //! grows by the file's length; once merged it is cut back to hold exactly its
 //! sprites, and a refused merge leaves it grown, as RISC OS 5's does.
 
@@ -20,7 +21,7 @@ use crate::messages::BAD_REASON;
 const RAM_FIRST: u32 = 0x100;
 /// The suffix `*IconSprites` tries a name with first: the Wimp's mode's, its
 /// pixels square. Outside the desktop a change of mode leaves it.
-const SUFFIX: &[u8] = b"22";
+pub(crate) const SUFFIX: &[u8] = b"22";
 /// `OS_SpriteOp`'s merge of a sprite file.
 const MERGE: u32 = 11;
 /// The first reason naming a sprite in R2; those below name an area's work.
@@ -101,6 +102,38 @@ pub(crate) fn icon_sprites(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail>
     }
 }
 
+/// The most bytes of a name `Wimp_Extend` 13 reads: a containment bound.
+const NAME_MOST: usize = 1024;
+
+/// `Wimp_Extend` 13: R1's name of a sprite file without its suffix written
+/// to R2's buffer of R3 bytes, with the Wimp's [`SUFFIX`] where such a file
+/// is found and without it where only that is, R3 then less what it took
+/// and R0 nought, as RISC OS 5.30 writes it; FileSwitch's refusal where
+/// neither is found. A buffer too short is given nothing: R0 the bytes it
+/// needs and R3 less them.
+pub(crate) fn suffixed_name(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
+    let (name, _) = os.read_until(regs.r[1], NAME_MOST, |b| b < b' ')?;
+    let needed = crate::len32(name.len() + SUFFIX.len() + 1);
+    let (buffer, room) = (regs.r[2], regs.r[3]);
+    regs.r[3] = room.wrapping_sub(needed);
+    if room < needed {
+        regs.r[0] = needed;
+        return Ok(());
+    }
+    regs.r[0] = 0;
+    os.write_bytes(buffer, &name)?;
+    os.write_bytes(buffer + crate::len32(name.len()), SUFFIX)?;
+    os.write_bytes(buffer + needed - 1, &[0])?;
+    if file_size(os, buffer)?.is_some() {
+        return Ok(());
+    }
+    os.write_bytes(buffer + crate::len32(name.len()), &[0; SUFFIX.len()])?;
+    if file_size(os, buffer)?.is_some() {
+        return Ok(());
+    }
+    Err(not_found(os, buffer))
+}
+
 /// `Wimp_BaseOfSprites`: R0 the ROM pool, R1 the RAM pool.
 pub(crate) fn base_of_sprites(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let (rom, ram) = crate::with(os, |wimp| (wimp.rom, wimp.ram.area))?;
@@ -110,8 +143,8 @@ pub(crate) fn base_of_sprites(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fa
 }
 
 /// `Wimp_SpriteOp`: `OS_SpriteOp`'s reason in R0's low byte, on the sprite
-/// R2 names, found in the RAM pool or else the ROM pool, or on the RAM pool
-/// itself; then R0 the reason by name, R1 [`POOLS`] and R2 as given. The
+/// R2 names, found in the pool looked in first or else the other, or on the
+/// RAM pool itself; then R0 the reason by name, R1 [`POOLS`] and R2 as given. The
 /// reasons it does not pass on are refused with every register left, and 11
 /// merges a file as `*IconSprites` merges one.
 pub(crate) fn sprite_op(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
@@ -141,17 +174,29 @@ pub(crate) fn sprite_op(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     Ok(())
 }
 
-/// The pool a sprite named at `name` is looked for in: the RAM pool where it
-/// holds one, otherwise the ROM pool, whose own refusal then names none.
+/// The pool a sprite named at `name` is looked for in: the pool configured
+/// first where it holds one, otherwise the other, whose own refusal then
+/// names none.
 pub(crate) fn holding(os: &mut Os<'_>, name: u32) -> Result<u32, Fail> {
-    let (rom, ram) = crate::with(os, |wimp| (wimp.rom, wimp.ram.area))?;
+    let [first, then] = by_precedence(os)?;
     let mut info = Regs::default();
-    info.r[..3].copy_from_slice(&[BY_NAME | READ_INFO, ram, name]);
+    info.r[..3].copy_from_slice(&[BY_NAME | READ_INFO, first, name]);
     match os.perform(X | SPRITE_OP, &mut info) {
-        Ok(()) => Ok(ram),
-        Err(Fail::Error(_)) => Ok(rom),
+        Ok(()) => Ok(first),
+        Err(Fail::Error(_)) => Ok(then),
         Err(unwind) => Err(unwind),
     }
+}
+
+/// The pools in the order they are looked in, as `*Configure
+/// WimpSpritePrecedence` sets it.
+pub(crate) fn by_precedence(os: &mut Os<'_>) -> Result<[u32; 2], Fail> {
+    let (rom, ram) = crate::with(os, |wimp| (wimp.rom, wimp.ram.area))?;
+    Ok(if crate::configure::rom_first(os)? {
+        [rom, ram]
+    } else {
+        [ram, rom]
+    })
 }
 
 /// The sprite file named at `name` merged into the RAM pool, the pool grown
@@ -175,15 +220,28 @@ fn merge(os: &mut Os<'_>, name: u32) -> Result<(), Fail> {
 /// The length of the file named at `name`; an object holding no file data
 /// is not found.
 fn file_length(os: &mut Os<'_>, name: u32) -> Result<u32, Fail> {
+    match file_size(os, name)? {
+        Some(length) => Ok(length),
+        None => Err(not_found(os, name)),
+    }
+}
+
+/// The length of the file named at `name`, none where it names no file.
+fn file_size(os: &mut Os<'_>, name: u32) -> Result<Option<u32>, Fail> {
     let mut info = Regs::default();
     info.r[..2].copy_from_slice(&[file::READ_INFO, name]);
     os.perform(X | FILE, &mut info)?;
-    if info.r[0] & IS_FILE == 0 {
-        let mut missing = Regs::default();
-        missing.r[..3].copy_from_slice(&[file::MAKE_ERROR, name, 0]);
-        os.perform(X | FILE, &mut missing)?;
+    Ok((info.r[0] & IS_FILE != 0).then_some(info.r[4]))
+}
+
+/// FileSwitch's refusal of the name at `name` as naming nothing.
+fn not_found(os: &mut Os<'_>, name: u32) -> Fail {
+    let mut missing = Regs::default();
+    missing.r[..3].copy_from_slice(&[file::MAKE_ERROR, name, 0]);
+    match os.perform(X | FILE, &mut missing) {
+        Err(refusal) => refusal,
+        Ok(()) => os.no_memory(),
     }
-    Ok(info.r[4])
 }
 
 /// The RAM pool's area where its block holds `bytes`, moved to a larger

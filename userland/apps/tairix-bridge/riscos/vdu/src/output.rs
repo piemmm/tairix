@@ -82,11 +82,12 @@ impl Vdu {
         }
     }
 
-    /// Its memory, as the drivers write it.
-    pub(crate) const fn canvas(&self) -> Canvas {
+    /// Its memory, as the drivers write it; none for a screen that holds
+    /// no pixels.
+    pub(crate) const fn canvas(&self) -> Option<Canvas> {
         match self.output {
             Output::Screen => self.screen.canvas(),
-            Output::Sprite { canvas, .. } => canvas,
+            Output::Sprite { canvas, .. } => Some(canvas),
         }
     }
 

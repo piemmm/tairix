@@ -1,0 +1,728 @@
+//! The pointer (`plans/RISCOS-EMULATOR.md` §9.4), as genuine RISC OS 5.30
+//! was probed giving it: the window it is over told as it enters and
+//! leaves, and each press, release, double click and drag reported as the
+//! button type of what it is over — its icon, or else its work area — asks.
+//! Menu is reported over everything. Double clicks and drags are measured by
+//! the Wimp's CMOS settings, and a press held still past the drag delay is a
+//! drag.
+//!
+//! The desktop's input reaches the Window Manager in any context, and while
+//! a task may be running, so what it has the Wimp do to what a task sees —
+//! the caret, a writable icon's text in the task's memory, a radio group's
+//! selection — is an [`Act`] queued in the order the input came and done in
+//! a task's poll, as RISC OS acts on its mouse and keyboard buffers.
+
+use tairix_riscos_kernel::desktop::held;
+use tairix_riscos_kernel::desktop::wimp::reason::{MOUSE_CLICK, POINTER_ENTERING, POINTER_LEAVING};
+use tairix_riscos_kernel::input::buttons::{ADJUST, MENU, SELECT};
+use tairix_riscos_kernel::input::InputEvent;
+use tairix_riscos_kernel::os::{Fail, Os, Regs};
+use tairix_riscos_kernel::swi::os::BYTE;
+use tairix_riscos_kernel::swi::X;
+
+use crate::caret::Caret;
+use crate::configure::Measures;
+use crate::icon::{flag, Choosing};
+use crate::message::{Message, To};
+use crate::queue::Queued;
+use crate::rect::Rect;
+use crate::window::Windows;
+
+/// What the button types that tell them apart make a single click and a
+/// drag of a button: the button times these; a double click is the button.
+const SINGLE: u32 = 256;
+const DRAG: u32 = 16;
+/// The icon number a click on a window's work area gives.
+pub(crate) const WORK_AREA: u32 = u32::MAX;
+/// `OS_Byte`'s reasons reading the keyboard's auto-repeat.
+const REPEAT_DELAY: u32 = 196;
+const REPEAT_RATE: u32 = 197;
+
+/// The button types of icons and work areas.
+pub(crate) mod kind {
+    pub(crate) const NEVER: u32 = 0;
+    pub(crate) const ALWAYS: u32 = 1;
+    pub(crate) const REPEAT: u32 = 2;
+    pub(crate) const RELEASE: u32 = 4;
+    pub(crate) const DOUBLE: u32 = 5;
+    pub(crate) const CLICK_DRAG: u32 = 6;
+    pub(crate) const RELEASE_DRAG: u32 = 7;
+    pub(crate) const DOUBLE_DRAG: u32 = 8;
+    pub(crate) const MENU_ICON: u32 = 9;
+    pub(crate) const DOUBLE_CLICK_DRAG: u32 = 10;
+    pub(crate) const RADIO: u32 = 11;
+    /// Reported as double/drag, as RISC OS 5 reports it.
+    pub(crate) const RESERVED: u32 = 12;
+    pub(crate) const WRITABLE_DRAG: u32 = 14;
+    pub(crate) const WRITABLE: u32 = 15;
+}
+
+/// What the desktop's input has the Wimp do in a task's poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Act {
+    /// A Select press `x` across the work area of writable icon `icon` of
+    /// `window`: the caret put nearest it.
+    Place { window: u32, icon: u32, x: i32 },
+    /// A drag or an Adjust click to `x` there: the text selected from the
+    /// caret to it.
+    Extend { window: u32, icon: u32, x: i32 },
+    /// A double click at `x` there: the word selected.
+    Word { window: u32, icon: u32, x: i32 },
+    /// Icon `icon` of `window` chosen by a click on a radio icon or the
+    /// pointer over a menu icon.
+    Choose {
+        window: u32,
+        icon: u32,
+        choosing: Choosing,
+    },
+    /// The keyboard now with `window`.
+    Focus { window: u32 },
+    /// A key typed, done for the window the keys go to as its turn comes,
+    /// since what is ahead of it may move the caret.
+    Key { code: u32 },
+    /// The pointer come over icon `over` of a window, or its work area:
+    /// shaped as that asks, unless it has moved on since.
+    Shape { over: Option<(u32, u32)> },
+}
+
+/// The task `act` is done for: its window's, and for a key that of the
+/// window the keys go to now.
+pub(crate) fn task_for(windows: &Windows, caret: Option<Caret>, act: &Act) -> Option<u32> {
+    let window = match *act {
+        Act::Place { window, .. }
+        | Act::Extend { window, .. }
+        | Act::Word { window, .. }
+        | Act::Choose { window, .. }
+        | Act::Focus { window } => window,
+        Act::Key { .. } => crate::caret::keys_window(windows, caret)?,
+        Act::Shape { over } => over?.0,
+    };
+    windows.get(window).map(|window| window.owner)
+}
+
+/// `act` done in task `handle`'s poll: given back where it is now another
+/// task's to do.
+pub(crate) fn act(os: &mut Os<'_>, handle: u32, act: Act) -> Result<Option<Act>, Fail> {
+    let task = crate::with(os, |wimp| task_for(&wimp.windows, wimp.caret, &act))?;
+    if task.is_some_and(|task| task != handle) {
+        return Ok(Some(act));
+    }
+    match act {
+        Act::Place { window, icon, x } => crate::caret::place_nearest(os, window, icon, x)?,
+        Act::Extend { window, icon, x } => crate::caret::extend_to(os, window, icon, x)?,
+        Act::Word { window, icon, x } => crate::caret::select_word(os, window, icon, x)?,
+        Act::Choose {
+            window,
+            icon,
+            choosing,
+        } => crate::icon::choose(os, window, icon, choosing)?,
+        Act::Focus { window } => crate::caret::focused(os, window)?,
+        Act::Key { code } => crate::caret::typed(os, code)?,
+        Act::Shape { over } => crate::pointer::follow(os, over)?,
+    }
+    Ok(None)
+}
+
+/// `act` queued behind everything before it; lost where the queue has no
+/// room, as RISC OS loses what its buffers cannot hold.
+fn queue(os: &mut Os<'_>, act: Act) -> Result<(), Fail> {
+    queued(os, act).map(drop)
+}
+
+/// [`queue`]: whether `act` was. A drag's sample takes the place of the one
+/// before it still waiting, and the pointer's shaping the place of one
+/// before it, only the last of which could act.
+fn queued(os: &mut Os<'_>, act: Act) -> Result<bool, Fail> {
+    crate::with_tasks(os, |tasks| {
+        if let Some(Queued::Act(last)) = tasks.queue.back_mut() {
+            let replaces = match (act, *last) {
+                (
+                    Act::Extend { window, icon, .. },
+                    Act::Extend {
+                        window: w, icon: i, ..
+                    },
+                ) => (w, i) == (window, icon),
+                (Act::Shape { .. }, Act::Shape { .. }) => true,
+                _ => false,
+            };
+            if replaces {
+                *last = act;
+                return true;
+            }
+        }
+        let room = tasks.queue.has_room(1);
+        if room {
+            tasks.queue.push_back(Queued::Act(act));
+        }
+        room
+    })
+}
+
+/// Where across window `window`'s work area screen position `x` falls.
+fn work_x(os: &mut Os<'_>, window: u32, x: i32) -> Result<Option<i32>, Fail> {
+    crate::with(os, |wimp| {
+        wimp.windows
+            .get(window)
+            .map(|window| x - window.work_to_screen().0)
+    })
+}
+
+/// Where the pointer is, what it holds, and the press in progress.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Pointer {
+    /// The window it is over, and where, on the virtual screen.
+    over: Option<u32>,
+    at: (i32, i32),
+    buttons: u32,
+    press: Option<Press>,
+    /// The last click, which a press may make a double click of.
+    last: Option<Click>,
+    /// The menu icon it is over, which is selected while it is: its window
+    /// and its number.
+    lit: Option<(u32, u32)>,
+    /// What it is over, a window and its icon, as last told to the shaping:
+    /// none for none of the session's.
+    under: Option<(u32, u32)>,
+    /// Its shape is one an icon's validation set.
+    shaped: bool,
+}
+
+/// Where the pointer is for one event: the window it is over, its place on
+/// the virtual screen, and what of the window is under it there.
+#[derive(Clone, Copy)]
+struct Spot {
+    window: u32,
+    at: (i32, i32),
+    hit: Option<(u32, u32)>,
+}
+
+impl Spot {
+    /// Whether it is over icon `icon` of window `window`.
+    fn is(&self, window: u32, icon: u32) -> bool {
+        self.window == window && self.hit.is_some_and(|(over, _)| over == icon)
+    }
+}
+
+/// A button held since it went down.
+#[derive(Clone, Copy)]
+struct Press {
+    window: u32,
+    icon: u32,
+    button: u32,
+    kind: u32,
+    at: (i32, i32),
+    when: u64,
+    /// The pointer has stayed over what it went down on.
+    stayed: bool,
+    dragged: bool,
+    /// When an auto-repeat icon is next reported.
+    repeat_due: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct Click {
+    window: u32,
+    icon: u32,
+    button: u32,
+    at: (i32, i32),
+    when: u64,
+}
+
+/// Whether a press on what has button type `kind` may become a drag.
+const fn drags(kind: u32) -> bool {
+    matches!(
+        kind,
+        kind::CLICK_DRAG
+            | kind::RELEASE_DRAG
+            | kind::DOUBLE_DRAG
+            | kind::DOUBLE_CLICK_DRAG
+            | kind::RADIO
+            | kind::RESERVED
+            | kind::WRITABLE_DRAG
+            | kind::WRITABLE
+    )
+}
+
+const fn apart(a: (i32, i32), b: (i32, i32)) -> u32 {
+    let (dx, dy) = (a.0.abs_diff(b.0), a.1.abs_diff(b.1));
+    if dx > dy {
+        dx
+    } else {
+        dy
+    }
+}
+
+/// The desktop's input taken: the pointer, keys and the input focus.
+pub(crate) fn input(os: &mut Os<'_>, event: InputEvent) -> Result<(), Fail> {
+    match event {
+        InputEvent::Over {
+            window,
+            x,
+            y,
+            buttons,
+        } => over(os, window, (x, y), buttons & (ADJUST | MENU | SELECT))?,
+        InputEvent::Typed { code } => queue(os, Act::Key { code })?,
+        InputEvent::Focus { window } => queue(os, Act::Focus { window })?,
+        InputEvent::Left { window } => left(os, window)?,
+        InputEvent::Key(_)
+        | InputEvent::Transition { .. }
+        | InputEvent::Pointer { .. }
+        | InputEvent::Motion { .. } => {}
+    }
+    crate::poll::reschedule(os);
+    Ok(())
+}
+
+/// The pointer gone from top-level window `top` to the desktop: the task
+/// of the window of its tree it was over told it left, and a press in the
+/// tree given up with nothing reported, as the desktop has it that whatever
+/// the press began completes nothing.
+fn left(os: &mut Os<'_>, top: u32) -> Result<(), Fail> {
+    let gone = crate::with(os, |wimp| {
+        let windows = &wimp.windows;
+        let in_tree = |window: u32| windows.top_of(window) == Some(top);
+        let pointer = &mut wimp.input;
+        let gone = pointer.over.filter(|&over| in_tree(over));
+        if gone.is_some() {
+            pointer.over = None;
+            pointer.buttons = 0;
+        }
+        pointer.press.take_if(|press| in_tree(press.window));
+        gone
+    })?;
+    if let Some(window) = gone {
+        light(os, None)?;
+        shape_under(os, None)?;
+        tell(os, window, POINTER_LEAVING, &[window])?;
+    }
+    Ok(())
+}
+
+/// What the pointer is over now `under`, a window and its icon: the
+/// pointer's shape followed in the poll of the window's task, where the
+/// icon's validation is, or at once for none of the session's.
+fn shape_under(os: &mut Os<'_>, under: Option<(u32, u32)>) -> Result<(), Fail> {
+    if crate::with(os, |wimp| wimp.input.under)? == under {
+        return Ok(());
+    }
+    // Noted only once its shaping is queued, so a shaping lost is asked
+    // again as the pointer next moves.
+    if under.is_some() && !queued(os, Act::Shape { over: under })? {
+        return Ok(());
+    }
+    crate::with(os, |wimp| wimp.input.under = under)?;
+    match under {
+        Some(_) => Ok(()),
+        None => crate::pointer::follow(os, None),
+    }
+}
+
+/// Window `handle` gone: what the pointer held of it let go, and the arrow
+/// given back where an icon of it shaped the pointer.
+pub(crate) fn window_gone(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
+    if crate::with(os, |wimp| wimp.input.forget(handle))? {
+        crate::pointer::follow(os, None)?;
+    }
+    Ok(())
+}
+
+/// The menu icon the pointer is over now `under`, none for none: the one it
+/// left deselected and the one it came to selected, in the order the
+/// pointer went.
+fn light(os: &mut Os<'_>, under: Option<(u32, u32)>) -> Result<(), Fail> {
+    let was = crate::with(os, |wimp| core::mem::replace(&mut wimp.input.lit, under))?;
+    if was == under {
+        return Ok(());
+    }
+    if let Some((window, icon)) = was {
+        queue(
+            os,
+            Act::Choose {
+                window,
+                icon,
+                choosing: Choosing::Lit(false),
+            },
+        )?;
+    }
+    if let Some((window, icon)) = under {
+        queue(
+            os,
+            Act::Choose {
+                window,
+                icon,
+                choosing: Choosing::Lit(true),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// What is under `at` in window `window`: its icon or the work area, and
+/// its button type; a shaded icon takes no click but Menu.
+fn hit(os: &mut Os<'_>, window: u32, at: (i32, i32)) -> Result<Option<(u32, u32)>, Fail> {
+    crate::with(os, |wimp| {
+        let window = wimp.windows.get(window)?;
+        let (dx, dy) = window.work_to_screen();
+        let (x, y) = (at.0.saturating_sub(dx), at.1.saturating_sub(dy));
+        let found = window.icons.iter().enumerate().rev().find_map(|(n, icon)| {
+            let icon = Some(icon).filter(|icon| !icon.deleted())?;
+            let Rect { x0, y0, x1, y1 } = icon.bbox;
+            (x >= x0 && x < x1 && y >= y0 && y < y1).then_some((n, icon.flags))
+        });
+        Some(match found {
+            Some((n, flags)) if flags & flag::SHADED != 0 => (crate::len32(n), kind::NEVER),
+            Some((n, flags)) => (
+                crate::len32(n),
+                (flags & flag::BUTTON) >> flag::BUTTON_SHIFT,
+            ),
+            None => (
+                WORK_AREA,
+                (window.work_flags & flag::BUTTON) >> flag::BUTTON_SHIFT,
+            ),
+        })
+    })
+}
+
+/// The pointer over top-level window `top`, `at` pixels from its visible
+/// area's top left, `buttons` held: over the window of its tree it shows
+/// in there.
+fn over(os: &mut Os<'_>, top: u32, (x, y): (i32, i32), buttons: u32) -> Result<(), Fail> {
+    let screen = os.desktop_screen();
+    let unit = 1 << screen.eig;
+    let Some((at, window)) = crate::with(os, |wimp| {
+        let windows = &wimp.windows;
+        let shown = windows.get(top)?.visible;
+        let at = (
+            held(shown.x0.saturating_add(x.saturating_mul(unit))),
+            held(
+                shown
+                    .y1
+                    .saturating_sub(1)
+                    .saturating_sub(y.saturating_mul(unit)),
+            ),
+        );
+        Some((
+            at,
+            crate::nest::window_at(windows, top, at, screen.furniture),
+        ))
+    })?
+    else {
+        return Ok(());
+    };
+    let was = crate::with(os, |wimp| {
+        let pointer = &mut wimp.input;
+        let was = (pointer.over, pointer.buttons);
+        pointer.over = Some(window);
+        pointer.at = at;
+        pointer.buttons = buttons;
+        was
+    })?;
+    if was.0 != Some(window) {
+        if let Some(left) = was.0 {
+            tell(os, left, POINTER_LEAVING, &[left])?;
+        }
+        tell(os, window, POINTER_ENTERING, &[window])?;
+    }
+    let spot = Spot {
+        window,
+        at,
+        hit: hit(os, window, at)?,
+    };
+    let lit = spot
+        .hit
+        .and_then(|(icon, kind)| (kind == kind::MENU_ICON).then_some((window, icon)));
+    light(os, lit)?;
+    shape_under(os, spot.hit.map(|(icon, _)| (window, icon)))?;
+    let now = os.now();
+    let settings = crate::configure::measures(os)?;
+    moved(os, spot, &settings)?;
+    for button in [SELECT, MENU, ADJUST] {
+        if buttons & button != 0 && was.1 & button == 0 {
+            pressed(os, spot, button, now, &settings)?;
+        } else if buttons & button == 0 && was.1 & button != 0 {
+            released(os, spot, button)?;
+        }
+    }
+    Ok(())
+}
+
+/// The press in progress, the pointer now at `spot`: no longer over what it
+/// went down on where it left it, and a drag where it moved far enough.
+fn moved(os: &mut Os<'_>, spot: Spot, settings: &Measures) -> Result<(), Fail> {
+    let Some(press) = crate::with(os, |wimp| wimp.input.press)? else {
+        return Ok(());
+    };
+    let at = spot.at;
+    let still = spot.is(press.window, press.icon);
+    let drag = !press.dragged && drags(press.kind) && apart(press.at, at) > settings.drag_move;
+    if press.button == SELECT
+        && matches!(press.kind, kind::WRITABLE | kind::WRITABLE_DRAG)
+        && at != press.at
+    {
+        if let Some(x) = work_x(os, press.window, at.0)? {
+            queue(
+                os,
+                Act::Extend {
+                    window: press.window,
+                    icon: press.icon,
+                    x,
+                },
+            )?;
+        }
+    }
+    crate::with(os, |wimp| {
+        if let Some(held) = &mut wimp.input.press {
+            held.stayed &= still;
+            held.dragged |= drag;
+        }
+    })?;
+    if drag {
+        report(os, &press, press.button * DRAG)?;
+    }
+    Ok(())
+}
+
+/// `button` gone down at `spot`.
+fn pressed(
+    os: &mut Os<'_>,
+    spot: Spot,
+    button: u32,
+    now: u64,
+    settings: &Measures,
+) -> Result<(), Fail> {
+    let Spot { window, at, hit } = spot;
+    let Some((icon, kind)) = hit else {
+        return Ok(());
+    };
+    let mut press = Press {
+        window,
+        icon,
+        button,
+        kind,
+        at,
+        when: now,
+        stayed: true,
+        dragged: false,
+        repeat_due: None,
+    };
+    if button == MENU {
+        return report(os, &press, MENU);
+    }
+    let last = crate::with(os, |wimp| wimp.input.last)?;
+    let double = last.is_some_and(|click| {
+        (click.window, click.icon, click.button) == (window, icon, button)
+            && now.saturating_sub(click.when) <= u64::from(settings.double_delay)
+            && apart(click.at, at) <= settings.double_move
+    });
+    match kind {
+        kind::NEVER | kind::RELEASE | kind::RELEASE_DRAG => {}
+        kind::DOUBLE | kind::DOUBLE_DRAG | kind::RESERVED => {
+            if double {
+                report(os, &press, button)?;
+            }
+        }
+        kind::DOUBLE_CLICK_DRAG => {
+            report(os, &press, if double { button } else { button * SINGLE })?;
+        }
+        kind::RADIO => {
+            let choosing = if button == ADJUST {
+                Choosing::Adjust
+            } else {
+                Choosing::Select
+            };
+            queue(
+                os,
+                Act::Choose {
+                    window,
+                    icon,
+                    choosing,
+                },
+            )?;
+            report(os, &press, button)?;
+        }
+        kind::WRITABLE_DRAG | kind::WRITABLE => {
+            if let Some(x) = work_x(os, window, at.0)? {
+                queue(
+                    os,
+                    match (button, double) {
+                        (SELECT, true) => Act::Word { window, icon, x },
+                        (SELECT, false) => Act::Place { window, icon, x },
+                        _ => Act::Extend { window, icon, x },
+                    },
+                )?;
+            }
+            if kind == kind::WRITABLE_DRAG {
+                report(os, &press, button)?;
+            }
+        }
+        kind::REPEAT => {
+            press.repeat_due = Some(now + u64::from(byte_var(os, REPEAT_DELAY)?.max(1)));
+            report(os, &press, button)?;
+        }
+        _ => report(os, &press, button)?,
+    }
+    crate::with(os, |wimp| {
+        wimp.input.press = Some(press);
+        wimp.input.last = (!double).then_some(Click {
+            window,
+            icon,
+            button,
+            at,
+            when: now,
+        });
+    })
+}
+
+/// `button` gone up at `spot`: a release reported where the press stayed
+/// over what it went down on.
+fn released(os: &mut Os<'_>, spot: Spot, button: u32) -> Result<(), Fail> {
+    let press = crate::with(os, |wimp| {
+        wimp.input.press.take_if(|press| press.button == button)
+    })?;
+    let Some(press) = press else {
+        return Ok(());
+    };
+    let over_it = spot.is(press.window, press.icon);
+    if matches!(press.kind, kind::RELEASE | kind::RELEASE_DRAG) && press.stayed && over_it {
+        report(os, &press, button)?;
+    }
+    Ok(())
+}
+
+/// `OS_Byte` variable `reason`'s value.
+fn byte_var(os: &mut Os<'_>, reason: u32) -> Result<u32, Fail> {
+    let mut regs = Regs::default();
+    regs.r[..3].copy_from_slice(&[reason, 0, 0xFF]);
+    os.perform(X | BYTE, &mut regs)?;
+    Ok(regs.r[1] & 0xFF)
+}
+
+/// What is due of the press in progress at `now`, the clock's: a press held
+/// still past the drag delay made a drag, and an auto-repeat icon reported
+/// again while the pointer is over it. When it next falls due, if it does.
+pub(crate) fn tick(os: &mut Os<'_>, now: u64) -> Result<Option<u64>, Fail> {
+    let Some(press) = crate::with(os, |wimp| wimp.input.press)? else {
+        return Ok(None);
+    };
+    let mut due = None;
+    if drags(press.kind) && !press.dragged {
+        let settings = crate::configure::measures(os)?;
+        let at = press.when + u64::from(settings.drag_delay);
+        if now >= at {
+            crate::with(os, |wimp| {
+                if let Some(held) = &mut wimp.input.press {
+                    held.dragged = true;
+                }
+            })?;
+            report(os, &press, press.button * DRAG)?;
+        } else {
+            due = Some(at);
+        }
+    }
+    if let Some(at) = press.repeat_due {
+        if now >= at {
+            let next = now + u64::from(byte_var(os, REPEAT_RATE)?.max(1));
+            crate::with(os, |wimp| {
+                if let Some(held) = &mut wimp.input.press {
+                    held.repeat_due = Some(next);
+                }
+            })?;
+            if press.stayed {
+                report(os, &press, press.button)?;
+            }
+            due = Some(due.map_or(next, |due: u64| due.min(next)));
+        } else {
+            due = Some(due.map_or(at, |due: u64| due.min(at)));
+        }
+    }
+    Ok(due)
+}
+
+/// The window and icon the pointer rests over, when that icon is one that
+/// is always reported: what its task is given in place of a null event.
+pub(crate) fn always(os: &mut Os<'_>) -> Result<Option<(u32, [u32; 5])>, Fail> {
+    let pointer = crate::with(os, |wimp| wimp.input)?;
+    let Some(window) = pointer.over else {
+        return Ok(None);
+    };
+    let Some((icon, kind)) = hit(os, window, pointer.at)? else {
+        return Ok(None);
+    };
+    if kind != kind::ALWAYS {
+        return Ok(None);
+    }
+    let [x, y] = [pointer.at.0, pointer.at.1].map(i32::cast_unsigned);
+    Ok(Some((window, [x, y, 0, window, icon])))
+}
+
+/// `Mouse_Click` of `buttons` for `press` given its window's task.
+fn report(os: &mut Os<'_>, press: &Press, buttons: u32) -> Result<(), Fail> {
+    let [x, y] = [press.at.0, press.at.1].map(i32::cast_unsigned);
+    tell(
+        os,
+        press.window,
+        MOUSE_CLICK,
+        &[x, y, buttons, press.window, press.icon],
+    )
+}
+
+/// Event `reason` with `words` given the task of window `window`, behind
+/// what was sent before; lost where the queue has no room, as RISC OS loses
+/// what its buffers cannot hold.
+pub(crate) fn tell(os: &mut Os<'_>, window: u32, reason: u32, words: &[u32]) -> Result<(), Fail> {
+    let Some(owner) = crate::with(os, |wimp| {
+        wimp.windows.get(window).map(|window| window.owner)
+    })?
+    else {
+        return Ok(());
+    };
+    let message = Message::of_words(reason, words).ok_or_else(|| os.no_memory())?;
+    crate::with_tasks(os, |tasks| tasks.post(message, To::Task(owner)))?;
+    Ok(())
+}
+
+/// `Wimp_GetPointerInfo`: R1's block the pointer's place, its buttons, and
+/// the window and icon it is over: -1 for the window over none of the
+/// session's, and for the icon over a work area.
+pub(crate) fn get_pointer_info(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
+    let pointer = crate::with(os, |wimp| wimp.input)?;
+    let (window, icon) = match pointer.over {
+        Some(window) => (
+            window,
+            hit(os, window, pointer.at)?.map_or(WORK_AREA, |(icon, _)| icon),
+        ),
+        None => (u32::MAX, u32::MAX),
+    };
+    let [x, y] = [pointer.at.0, pointer.at.1].map(i32::cast_unsigned);
+    os.write_words(regs.r[1], &[x, y, pointer.buttons, window, icon])
+}
+
+impl Pointer {
+    /// The window the press in progress went down on.
+    pub(crate) fn pressed_in(&self) -> Option<u32> {
+        self.press.map(|press| press.window)
+    }
+
+    /// Whether its shape is now one an icon's validation set, answering
+    /// whether it was.
+    pub(crate) const fn set_shaped(&mut self, shaped: bool) -> bool {
+        core::mem::replace(&mut self.shaped, shaped)
+    }
+
+    /// What it is over, a window and its icon, as last told to the shaping.
+    pub(crate) const fn under(&self) -> Option<(u32, u32)> {
+        self.under
+    }
+
+    /// The window the pointer is over gone: whether it was under it.
+    fn forget(&mut self, window: u32) -> bool {
+        if self.over == Some(window) {
+            self.over = None;
+        }
+        let under = self.under.take_if(|&mut (under, _)| under == window);
+        self.lit.take_if(|&mut (lit, _)| lit == window);
+        self.press.take_if(|press| press.window == window);
+        self.last.take_if(|click| click.window == window);
+        under.is_some()
+    }
+}

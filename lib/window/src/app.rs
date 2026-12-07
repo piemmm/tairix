@@ -52,7 +52,7 @@ use crate::client::{
 use crate::desktop::Desktop;
 use crate::frames::{draw_frame, draw_view, frame_shape, granted_region, FrameRing, WindowFrames};
 pub use crate::frames::{region_bytes, FRAME_COUNT};
-use crate::server::{DialogSpec, LayerSpec, PopupSpec, ToolSpec, TransientSpec};
+use crate::server::{AttachedSpec, DialogSpec, LayerSpec, PopupSpec, ToolSpec, TransientSpec};
 
 /// Exit code when the shared frame region could not be created or granted to
 /// the window endpoint. A reserved, fail-closed value.
@@ -951,6 +951,45 @@ impl WindowPane {
                 ShellError::new(
                     EXIT_NO_WINDOW,
                     "the tool window could not be asked for",
+                    err,
+                )
+            })?;
+        Ok(Self::adopt(window, frames, mode))
+    }
+
+    /// Open a window of client `mode` attached to `parent` at `offset` from
+    /// its client origin, framed by the window manager's rim when `rim`, else
+    /// borderless.
+    ///
+    /// # Errors
+    ///
+    /// [`EXIT_NO_FRAMES`] for the region, and [`EXIT_NO_WINDOW`] when the
+    /// window could not be asked for.
+    pub fn open_attached<T: WindowTransport>(
+        client: &mut WindowClient<T>,
+        parent: u64,
+        event_endpoint: u64,
+        mode: &DisplayMode,
+        (offset, rim): ((i32, i32), bool),
+    ) -> Result<Self, ShellError> {
+        let (frames, grant) = Self::region(mode)?;
+        let window = client
+            .create_attached(&AttachedSpec {
+                transient: TransientSpec {
+                    parent_window_id: parent,
+                    shm_handle: grant,
+                    event_endpoint,
+                    frame_count: FRAME_COUNT,
+                    surface: *mode,
+                },
+                offset_x: offset.0,
+                offset_y: offset.1,
+                framed: rim,
+            })
+            .map_err(|err| {
+                ShellError::new(
+                    EXIT_NO_WINDOW,
+                    "the attached window could not be asked for",
                     err,
                 )
             })?;

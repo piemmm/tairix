@@ -23,6 +23,40 @@ pub(crate) fn names(name: &str) -> bool {
         .is_some_and(|family| family.trim().eq_ignore_ascii_case(FAMILY))
 }
 
+/// The Font Manager brought up to date with the desktop font, where it has
+/// changed since it was last: its faces of an old family retired, and the
+/// size variables it set itself made the new size. The font is taken as
+/// followed only once all of that is done, so a failure is tried again.
+pub(crate) fn follow(os: &mut Os<'_>) -> Result<(), Fail> {
+    let now = os.desktop_font();
+    let Some(was) =
+        crate::module::with(os, |state| (state.desktop != now).then_some(state.desktop))?
+    else {
+        return Ok(());
+    };
+    if was.family != now.family {
+        crate::module::with(os, |state| state.handles.retire_desktop())?;
+    }
+    let mut old = [0; 20];
+    let old = was.size.map(|size| {
+        tairix_util::fmt::format_u64(u64::from(size), &mut old)
+            .as_bytes()
+            .to_vec()
+    });
+    for variable in WIMP_FONT_SIZES {
+        let kept = os.variable_text(variable)?;
+        if kept.is_some() && kept != old {
+            continue;
+        }
+        if let Some(size) = now.size {
+            let mut digits = [0; 20];
+            let digits = tairix_util::fmt::format_u64(u64::from(size), &mut digits).as_bytes();
+            os.set_string_variable(variable, digits)?;
+        }
+    }
+    crate::module::with(os, |state| state.desktop = now)
+}
+
 /// The Wimp's desktop font variables, each where none is set: the desktop
 /// font's medium weight, at `desktop`'s size where its host gives one, the
 /// Wimp's own twelve points standing otherwise.

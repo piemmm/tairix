@@ -6,11 +6,13 @@
 //! made where the disc has none and never written over where it has one.
 //! The boot and choices variables are set as the PRM's boot application sets
 //! them, then `PreDesktop` is obeyed and each object in `PreDesk` run as its
-//! kind asks, the directories last, as a script that keeps
-//! each failure and goes on; a `!Boot` that is a file is a boot file, run as
-//! RISC OS runs one. A session with no disc of its own keeps `Choices:` on
-//! its memory disc and runs no boot sequence. The desktop half — `Resources`
-//! booted, `Tasks` started — is the Wimp's.
+//! kind asks, the directories last, as a script that keeps each failure and
+//! goes on; a `!Boot` that is a file is a boot file, run as RISC OS runs one.
+//! Then the desktop half, as RISC OS 5's desktop boot runs it through the
+//! Filer: each application in `Resources` booted, in its catalogue's order,
+//! and each object in `Tasks` run as a task of its own. A session with no
+//! disc of its own keeps `Choices:` on its memory disc and runs no boot
+//! sequence.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -19,7 +21,7 @@ use tairix_riscos_kernel::filing::filetype::{ABSOLUTE, BASIC, MODULE, OBEY, SPRI
 use tairix_riscos_kernel::os::{Fail, Os};
 use tairix_riscos_kernel::release::RELEASE;
 
-use crate::bootcommands::objects::{object_kind, objects, Object, DIRECTORY, FILE, IMAGE};
+use crate::bootcommands::objects::{objects, Object, DIRECTORY, FILE, IMAGE};
 use crate::hostfs;
 use crate::script::{self, OnError, Source};
 
@@ -53,8 +55,12 @@ const TO_BE_LOADED: &[u8] = b"Boot:Choices.Boot.PreDesk";
 const TO_BE_TASKS: &[u8] = b"Boot:Choices.Boot.Tasks";
 /// The library the boot puts on the run path.
 const LIBRARY: &[u8] = b",Boot:Library.";
-/// `Boot$State` while the command-line half runs.
+/// `Boot$State` while the command-line half runs, and while the desktop
+/// half does.
 const COMMANDS: &[u8] = b"commands";
+const DESKTOP: &[u8] = b"desktop";
+/// The directory of the applications the desktop half boots.
+const TO_BE_BOOTED: &[u8] = b"Boot:Resources";
 /// `Boot$Unique` for a boot application on the machine's own disc.
 const LOCAL: &[u8] = b"Local";
 
@@ -74,7 +80,7 @@ pub fn start(os: &mut Os<'_>) -> Result<Report, Fail> {
         return Ok(Report::default());
     }
     let boot = joined(os, &[&root, b".", BOOT])?;
-    let kind = object_kind(os, &boot)?;
+    let kind = os.object_kind(&boot)?;
     if kind == FILE {
         let line = joined(os, &[RUN, &boot])?;
         let mut lines = VecDeque::new();
@@ -104,6 +110,7 @@ pub fn start(os: &mut Os<'_>) -> Result<Report, Fail> {
             skeleton,
             pre_desktop: Some(pre_desktop),
             pre_desk: None,
+            desktop: None,
         }),
     )
 }
@@ -119,12 +126,13 @@ fn run(os: &mut Os<'_>, source: Source) -> Result<Report, Fail> {
 }
 
 /// The boot's lines: the skeleton's, `PreDesktop` obeyed where there is
-/// one, then `PreDesk`'s, listed once it is reached so what came before can
-/// add to it.
+/// one, then `PreDesk`'s, then the desktop half's, each listed once it is
+/// reached so what came before can add to it.
 pub(crate) struct Sequence {
     skeleton: VecDeque<Vec<u8>>,
     pre_desktop: Option<Vec<u8>>,
     pre_desk: Option<VecDeque<Vec<u8>>>,
+    desktop: Option<VecDeque<Vec<u8>>>,
 }
 
 impl Sequence {
@@ -134,15 +142,52 @@ impl Sequence {
             return Ok(Some(line));
         }
         if let Some(pre_desktop) = self.pre_desktop.take() {
-            if object_kind(os, &pre_desktop)? == FILE {
+            if os.object_kind(&pre_desktop)? == FILE {
                 return joined(os, &[b"Obey -c ", &pre_desktop]).map(Some);
             }
         }
         if self.pre_desk.is_none() {
             self.pre_desk = Some(pre_desk(os)?);
         }
-        Ok(self.pre_desk.as_mut().and_then(VecDeque::pop_front))
+        if let Some(line) = self.pre_desk.as_mut().and_then(VecDeque::pop_front) {
+            return Ok(Some(line));
+        }
+        if self.desktop.is_none() {
+            os.set_string_variable(b"Boot$State", DESKTOP)?;
+            self.desktop = Some(desktop(os)?);
+        }
+        Ok(self.desktop.as_mut().and_then(VecDeque::pop_front))
     }
+}
+
+/// The desktop half's lines: `Filer_Boot` for each application in
+/// `Resources`, then `Filer_Run` for each object in `Tasks`, each in its
+/// directory's order; none for a directory that cannot be listed.
+fn desktop(os: &mut Os<'_>) -> Result<VecDeque<Vec<u8>>, Fail> {
+    let mut lines = VecDeque::new();
+    for (directory, command, applications) in [
+        (TO_BE_BOOTED, &b"Filer_Boot "[..], true),
+        (TO_BE_TASKS, b"Filer_Run ", false),
+    ] {
+        let found = match objects(os, directory) {
+            Ok(found) => found,
+            Err(Fail::Error(_)) => continue,
+            Err(unwind) => return Err(unwind),
+        };
+        for object in &found {
+            let application =
+                matches!(object.kind, DIRECTORY | IMAGE) && object.leaf.first() == Some(&b'!');
+            if applications && !application {
+                continue;
+            }
+            let line = joined(os, &[command, directory, b".", &object.leaf])?;
+            if lines.try_reserve(1).is_err() {
+                return Err(os.no_memory());
+            }
+            lines.push_back(line);
+        }
+    }
+    Ok(lines)
 }
 
 /// `parts` end to end.
@@ -225,7 +270,7 @@ fn pre_desk(os: &mut Os<'_>) -> Result<VecDeque<Vec<u8>>, Fail> {
 fn pre_desk_line(os: &mut Os<'_>, object: &Object, name: &[u8]) -> Result<Option<Vec<u8>>, Fail> {
     if object.kind == DIRECTORY {
         let run = joined(os, &[name, b".!Run"])?;
-        if object_kind(os, &run)? != FILE {
+        if os.object_kind(&run)? != FILE {
             return Ok(None);
         }
         return joined(os, &[RUN, &run]).map(Some);

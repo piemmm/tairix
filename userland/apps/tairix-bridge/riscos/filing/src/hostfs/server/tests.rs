@@ -538,6 +538,36 @@ fn written_metadata_leaves_no_key_contradicting_the_words() {
 }
 
 #[test]
+fn a_link_to_a_directory_is_not_shown_and_one_to_a_file_is_that_file() {
+    let tree = Tree::new()
+        .dir("/Old")
+        .dir("/Current")
+        .file("/Current/x", b"kept")
+        .link("/Old/cur", "../Current")
+        .link("/Old/loop", ".")
+        .link("/Old/note", "../Current/x")
+        .link("/Old/gone", "../Nowhere");
+    let mut server = server(&tree, true);
+    assert_eq!(
+        names(&mut server, b"Old"),
+        [b"note".to_vec()],
+        "no walk goes through a link to a directory, or to nothing"
+    );
+    assert_eq!(object(&mut server, b"Old.cur"), Object::NOTHING);
+    assert_eq!(object(&mut server, b"Old.loop"), Object::NOTHING);
+    assert_eq!(
+        object(&mut server, b"Old.note").length,
+        4,
+        "a link to a file read as that file"
+    );
+    assert_eq!(
+        object(&mut server, b"Old.cur.x").length,
+        4,
+        "a path named through one still leads where it does"
+    );
+}
+
+#[test]
 fn a_name_is_found_ignoring_case_an_exact_one_first_and_never_guessed() {
     let tree = Tree::new()
         .file("/ReadMe", b"1")
@@ -1144,4 +1174,80 @@ fn a_save_nothing_can_keep_leaves_the_file_it_would_replace_and_makes_none() {
         "not emptied"
     );
     assert_eq!(tree.names("/"), ["Code"], "nothing made");
+}
+
+/// The server's reply to a reveal of `path` beneath `root`, and the node the
+/// revealer was handed, its revealer accepting every directory.
+fn revealed(
+    server: &mut Server<Handle>,
+    root: u32,
+    path: &[u8],
+) -> (Reply<'static>, Option<tairix_abi::FileId>) {
+    let request = Request::Reveal { root, path };
+    let mut bytes = Vec::new();
+    request.encode(&mut bytes);
+    let mut out = Vec::new();
+    let mut handed = None;
+    server.serve_revealing(&bytes, &mut out, &mut |dir| {
+        handed = Some(
+            tairix_fscopy::tree::Node::stat(dir)
+                .map_err(|_| Refusal::Failed)?
+                .id,
+        );
+        Ok(())
+    });
+    let reply = match Reply::decode(&out, &request).expect("a reply that answers the request") {
+        Reply::Done => Reply::Done,
+        Reply::Refused(refusal) => Reply::Refused(refusal),
+        other => panic!("{other:?}"),
+    };
+    (reply, handed)
+}
+
+#[test]
+fn a_reveal_hands_its_revealer_the_directory_named_and_refuses_anything_else() {
+    let tree = Tree::new().dir("/Apps/Sub").file("/Note", b"text");
+    let id_of = |path: &str| {
+        let dir = tree.open_dir(path, false).expect("a directory");
+        tairix_fscopy::tree::Node::stat(&dir)
+            .expect("its status")
+            .id
+    };
+    let mut server = server(&tree, true);
+    assert_eq!(
+        revealed(&mut server, 0, b"apps.sub"),
+        (Reply::Done, Some(id_of("/Apps/Sub"))),
+        "its case the server's to match"
+    );
+    assert_eq!(
+        revealed(&mut server, 0, b""),
+        (Reply::Done, Some(id_of("/"))),
+        "the root itself"
+    );
+    assert_eq!(
+        revealed(&mut server, 0, b"Note"),
+        (Reply::Refused(Refusal::NotADirectory), None)
+    );
+    assert_eq!(
+        revealed(&mut server, 0, b"Nowhere"),
+        (Reply::Refused(Refusal::NotFound), None)
+    );
+    assert_eq!(
+        revealed(&mut server, 1, b""),
+        (Reply::Refused(Refusal::Failed), None),
+        "Transfer is no folder of the desktop's"
+    );
+    assert_eq!(
+        revealed(&mut server, 7, b""),
+        (Reply::Refused(Refusal::Unknown), None)
+    );
+    let request = Request::Reveal {
+        root: 0,
+        path: b"Apps",
+    };
+    assert_eq!(
+        ask(&mut server, &request),
+        Reply::Refused(Refusal::Failed),
+        "a server asked to reveal with no revealer"
+    );
 }

@@ -1,6 +1,7 @@
 //! Relays (`plans/RISCOS-EMULATOR.md` §15.1): requests carried to the
-//! session's other side — the files HostFS serves, the font service's glyphs
-//! — and the answers a SWI performed again is given.
+//! session's other side — the files HostFS serves, the font service's
+//! glyphs, the error boxes the desktop shows — and the answers a SWI
+//! performed again is given.
 //!
 //! A relay to the files is answered at once, or left pending while the
 //! program's own SWI that made it waits: the context is parked, and the SWI
@@ -23,6 +24,8 @@ pub enum Side {
     Files,
     /// The font service.
     Fonts,
+    /// The desktop: error boxes the user answers.
+    Desktop,
 }
 
 /// What the host made of a relay.
@@ -168,7 +171,28 @@ impl Os<'_> {
         reply: &mut Vec<u8>,
         changes: bool,
     ) -> Result<bool, Fail> {
-        let side = Side::Files;
+        self.relay_to(Side::Files, request, reply, changes)
+    }
+
+    /// `request` carried to the desktop, its reply appended to `reply`:
+    /// whether it was answered. It changes nothing the desktop holds, so the
+    /// context is parked on it where its SWI can be performed again.
+    ///
+    /// # Errors
+    ///
+    /// The unwind that parks the context until the reply comes, as
+    /// [`Os::relay`].
+    pub fn desktop_relay(&mut self, request: &[u8], reply: &mut Vec<u8>) -> Result<bool, Fail> {
+        self.relay_to(Side::Desktop, request, reply, false)
+    }
+
+    fn relay_to(
+        &mut self,
+        side: Side,
+        request: &[u8],
+        reply: &mut Vec<u8>,
+        changes: bool,
+    ) -> Result<bool, Fail> {
         let replayable = !changes && self.resumable();
         if replayable {
             let replayed = match self.world.relays.take(side, request) {

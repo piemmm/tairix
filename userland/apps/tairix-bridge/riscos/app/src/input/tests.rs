@@ -243,3 +243,108 @@ fn a_lock_s_end_lets_go_of_the_buttons_held_into_it_where_the_pointer_stands() {
     assert!(!pointing.is_locked());
     assert_eq!(pointing.locked(false, &mut held), None, "an end ends once");
 }
+
+fn pressed(key: KeyValue, modifiers: u16) -> KeyInput {
+    KeyInput::Pressed {
+        key: Some(key),
+        modifiers: tairix_abi::input::Modifiers::from_bits(modifiers).expect("modifiers"),
+        physical: PhysicalKey::A,
+    }
+}
+
+#[test]
+fn a_wimp_task_is_given_risc_os_s_codes_for_the_keys_typed() {
+    let code = |key, modifiers| wimp_code(&pressed(key, modifiers));
+    assert_eq!(code(KeyValue::Char('a'), 0), Some(0x61));
+    assert_eq!(
+        code(KeyValue::Char('\u{E9}'), 0),
+        Some(0xE9),
+        "Latin-1 as itself"
+    );
+    assert_eq!(
+        code(KeyValue::Char('\u{20AC}'), 0),
+        None,
+        "no code beyond Latin-1"
+    );
+    assert_eq!(code(KeyValue::Char('u'), MOD_CTRL), Some(0x15), "Ctrl-U");
+    assert_eq!(code(KeyValue::Named(NamedKeyCode::Left), 0), Some(0x18C));
+    assert_eq!(
+        code(KeyValue::Named(NamedKeyCode::Left), MOD_SHIFT),
+        Some(0x19C)
+    );
+    assert_eq!(
+        code(KeyValue::Named(NamedKeyCode::Right), MOD_CTRL),
+        Some(0x1AD)
+    );
+    assert_eq!(
+        code(KeyValue::Named(NamedKeyCode::Up), MOD_SHIFT | MOD_CTRL),
+        Some(0x1BF)
+    );
+    assert_eq!(code(KeyValue::Named(NamedKeyCode::F3), 0), Some(0x183));
+    assert_eq!(
+        code(KeyValue::Named(NamedKeyCode::F3), MOD_SHIFT),
+        Some(0x193)
+    );
+    assert_eq!(code(KeyValue::Named(NamedKeyCode::F12), 0), Some(0x1CC));
+    assert_eq!(code(KeyValue::Named(NamedKeyCode::Tab), 0), Some(0x18A));
+    assert_eq!(
+        code(KeyValue::Named(NamedKeyCode::End), 0),
+        Some(0x18B),
+        "Copy"
+    );
+    assert_eq!(
+        code(KeyValue::Named(NamedKeyCode::PageDown), 0),
+        Some(0x19E)
+    );
+    assert_eq!(
+        code(KeyValue::Named(NamedKeyCode::PageUp), MOD_CTRL),
+        Some(0x1BF)
+    );
+    assert_eq!(code(KeyValue::Named(NamedKeyCode::Enter), 0), Some(0x0D));
+    assert_eq!(code(KeyValue::Named(NamedKeyCode::Delete), 0), Some(0x7F));
+    let released = KeyInput::Released {
+        key: Some(KeyValue::Char('a')),
+        modifiers: tairix_abi::input::Modifiers::from_bits(0).expect("none"),
+        physical: PhysicalKey::A,
+    };
+    assert_eq!(
+        wimp_code(&released),
+        None,
+        "a key gives its code going down"
+    );
+}
+
+#[test]
+fn the_pointer_over_a_wimp_window_carries_its_buttons_and_its_going_lets_them_go() {
+    let mut held = Held::default();
+    let window = 0x2015_1099;
+    let over =
+        |held: &mut Held, action| held.over_window(ButtonOrder::Roles, window, (3, 4), action);
+    assert_eq!(
+        over(
+            &mut held,
+            PointerAction::Pressed(PointerButtonCode::Primary)
+        ),
+        InputEvent::Over {
+            window,
+            x: 3,
+            y: 4,
+            buttons: buttons::SELECT,
+        }
+    );
+    assert_eq!(
+        over(&mut held, PointerAction::Moved),
+        InputEvent::Over {
+            window,
+            x: 3,
+            y: 4,
+            buttons: buttons::SELECT,
+        },
+        "still held"
+    );
+    assert_eq!(
+        over(&mut held, PointerAction::Cancelled),
+        InputEvent::Left { window }
+    );
+    assert_eq!(held.buttons(), 0, "let go, not released over it");
+}

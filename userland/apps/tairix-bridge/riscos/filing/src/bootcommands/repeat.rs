@@ -27,9 +27,6 @@ use crate::script::{self, OnError, Source};
 
 pub(super) const SYNTAX: &str = "Syntax: *Repeat <command> <directory> [-Directories] [-Applications] [-Files|-Type <type>] [-CommandTail <tail>] [-Tasks]";
 
-/// `OS_Module`'s reason that enters a module as the application.
-const ENTER: u32 = 2;
-
 /// Each switch, by its name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Switch {
@@ -177,7 +174,7 @@ pub(super) fn repeat(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let entered = os.with_text(TITLE.as_bytes(), 0, |os, title| {
         os.with_text(b"", 0, |os, empty| {
             let mut enter = Regs::default();
-            enter.r[..3].copy_from_slice(&[ENTER, title, empty]);
+            enter.r[..3].copy_from_slice(&[swi::module::ENTER, title, empty]);
             os.perform(X | swi::MODULE, &mut enter)
         })
     });

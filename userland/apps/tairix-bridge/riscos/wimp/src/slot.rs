@@ -1,16 +1,22 @@
-//! Application memory as the Window Manager answers for it outside the
-//! desktop. The current slot is the application space below the memory
-//! limit, the application's own, which only a task's slot would change; the
-//! next is the size the next application is given, kept in whole pages.
+//! Application memory as the Window Manager answers for it. The current slot
+//! is the application space below the memory limit: a task changes its own,
+//! wholly or not at all, drawing on the free pool, and every task is told; a
+//! program that is no task, or whose memory limit is not its slot's end, has
+//! it left as it is, as RISC OS 5 leaves it. The next is the size the next
+//! application is given, kept in whole pages.
 
 use tairix_riscos_kernel::error::BAD_PARAMETERS;
 use tairix_riscos_kernel::memory::layout::APPLICATION;
 use tairix_riscos_kernel::memory::FREE_POOL;
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
-use tairix_riscos_kernel::swi::os::{GET_ENV, READ_DYNAMIC_AREA, READ_MEM_MAP_INFO};
+use tairix_riscos_kernel::swi::os::environment::APPLICATION_SPACE;
+use tairix_riscos_kernel::swi::os::{
+    CHANGE_DYNAMIC_AREA, CHANGE_ENVIRONMENT, GET_ENV, READ_DYNAMIC_AREA, READ_MEM_MAP_INFO,
+};
 use tairix_riscos_kernel::swi::X;
 use tairix_util::fmt::format_i32;
 
+use crate::message;
 use crate::messages::NO_ROOM;
 
 /// The next slot until one is set, as RISC OS 5 starts it.
@@ -21,17 +27,69 @@ const UNCHANGED: u32 = u32::MAX;
 const KEYS: &[u8] = b"min,max,next\0";
 const ROOM: u32 = 256;
 
-/// `Wimp_SlotSize`: R1 the next slot, unless [`UNCHANGED`]; R0 to R2 then
-/// the current slot, the next and the free pool's size. R0's asking for a
-/// current slot is a task's to make, so it changes nothing here.
+/// `Wimp_SlotSize`: R0 the caller's task's current slot and R1 the next,
+/// each unless [`UNCHANGED`]; R0 to R2 then the current slot, the next and
+/// the free pool's size.
 pub(crate) fn slot_size(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     if regs.r[1] != UNCHANGED {
         set_next(os, regs.r[1])?;
+    }
+    if regs.r[0] != UNCHANGED {
+        if let Some(task) = crate::caller_task(os)? {
+            resize(os, task, regs.r[0])?;
+        }
     }
     regs.r[0] = current(os)?;
     regs.r[1] = crate::with(os, |wimp| wimp.next)?;
     regs.r[2] = free_pool(os)?;
     Ok(())
+}
+
+/// Task `task`'s slot made `bytes`, rounded up to whole pages, where its
+/// memory limit is its slot's end and the machine has room for it; its new
+/// size then told to every task, the room to tell them found first.
+fn resize(os: &mut Os<'_>, task: u32, bytes: u32) -> Result<(), Fail> {
+    let was = current(os)?;
+    let mut space = Regs::default();
+    space.r[0] = APPLICATION_SPACE;
+    os.perform(X | CHANGE_ENVIRONMENT, &mut space)?;
+    let mut most = Regs::default();
+    most.r[0] = u32::MAX;
+    os.perform(X | READ_DYNAMIC_AREA, &mut most)?;
+    if APPLICATION.wrapping_add(was) != space.r[1] || bytes > most.r[2] {
+        return Ok(());
+    }
+    let wanted = round_to_pages(bytes, page_size(os)?);
+    if wanted == was {
+        return Ok(());
+    }
+    // The Wimp changes the slot as the active object itself, as RISC OS 5's
+    // does, so neither the task nor the module it runs is asked whether its
+    // memory may move.
+    let own = os
+        .module_code_of(&crate::WINDOW_MANAGER)
+        .ok_or_else(|| os.no_memory())?;
+    let mut notice =
+        message::made(message::SLOT_SIZE, &[0; 8], task).ok_or_else(|| os.no_memory())?;
+    let room = crate::with_tasks(os, |tasks| tasks.queue.keep())?.ok_or_else(|| os.no_memory())?;
+    let mut change = Regs::default();
+    change.r[0] = FREE_POOL;
+    change.r[1] = was.wrapping_sub(wanted);
+    let moved = os.as_active_object(own, |os| os.perform(X | CHANGE_DYNAMIC_AREA, &mut change));
+    // A grow the free pool cannot meet moves nothing, and the slot is left.
+    if moved.is_err() {
+        return crate::with_tasks(os, |tasks| tasks.queue.give_back(room));
+    }
+    let sizes = current(os).and_then(|now| Ok((now, crate::with(os, |wimp| wimp.next)?)));
+    crate::with_tasks(os, |tasks| match sizes {
+        Ok((now, next)) => {
+            notice.set_data_word(0, now);
+            notice.set_data_word(1, next);
+            tasks.notify_in(room, notice);
+        }
+        Err(_) => tasks.queue.give_back(room),
+    })?;
+    sizes.map(drop)
 }
 
 /// `*WimpSlot`: `-min` refused where it is past the current slot, `-max`
@@ -64,8 +122,19 @@ pub(crate) fn wimp_slot(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     })
 }
 
+/// `Wimp_Extend` 15: R0 the current slot, R1 the next and R2 the free pool,
+/// each in pages, as RISC OS 5.30 gives them.
+pub(crate) fn in_pages(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
+    let page = page_size(os)?.max(1);
+    let next = crate::with(os, |wimp| wimp.next)?;
+    regs.r[0] = current(os)? / page;
+    regs.r[1] = next / page;
+    regs.r[2] = free_pool(os)? / page;
+    Ok(())
+}
+
 /// The application space below the memory limit.
-fn current(os: &mut Os<'_>) -> Result<u32, Fail> {
+pub(crate) fn current(os: &mut Os<'_>) -> Result<u32, Fail> {
     let mut env = Regs::default();
     os.perform(X | GET_ENV, &mut env)?;
     Ok(env.r[1].wrapping_sub(APPLICATION))
@@ -81,10 +150,15 @@ fn free_pool(os: &mut Os<'_>) -> Result<u32, Fail> {
 /// The next slot set to `bytes` rounded up to whole pages, a size within a
 /// page of the top wrapping to nought as RISC OS 5's does.
 fn set_next(os: &mut Os<'_>, bytes: u32) -> Result<(), Fail> {
+    let next = round_to_pages(bytes, page_size(os)?);
+    crate::with(os, |wimp| wimp.next = next)
+}
+
+/// The machine's page size, as `OS_ReadMemMapInfo` gives it.
+fn page_size(os: &mut Os<'_>) -> Result<u32, Fail> {
     let mut map = Regs::default();
     os.perform(X | READ_MEM_MAP_INFO, &mut map)?;
-    let next = round_to_pages(bytes, map.r[0]);
-    crate::with(os, |wimp| wimp.next = next)
+    Ok(map.r[0])
 }
 
 /// `bytes` rounded up to a whole number of the power-of-two `page`, wrapping.

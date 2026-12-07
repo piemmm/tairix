@@ -876,6 +876,9 @@ mod program {
             | WindowEvent::Minimized { .. }
             | WindowEvent::Shown { .. }
             | WindowEvent::FramePresented { .. }
+            | WindowEvent::Moved { .. }
+            | WindowEvent::Restacked { .. }
+            | WindowEvent::ScrollRequested { .. }
             | WindowEvent::FilePicked { .. }
             // The monitor shows the machine, not a document: it declares no
             // file association, so no open target can name anything here.

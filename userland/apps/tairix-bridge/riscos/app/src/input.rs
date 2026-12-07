@@ -3,7 +3,10 @@
 //! the order the setting chooses, and the pointer as a place in OS units, or
 //! as motion once the guest has set the pointer itself.
 
-use tairix_abi::input::{PhysicalKey, PointerButtonCode};
+use tairix_abi::input::{
+    KeyInput, KeyValue, NamedKeyCode, PhysicalKey, PointerButtonCode, MOD_CTRL, MOD_SHIFT,
+};
+use tairix_abi::window_ipc::PointerAction;
 use tairix_crt::screen::frame_point;
 use tairix_geometry::to_i32;
 use tairix_raster::resample::Region;
@@ -34,6 +37,75 @@ impl ButtonOrder {
             | (Self::Mouse, PointerButtonCode::Secondary) => buttons::ADJUST,
         }
     }
+}
+
+/// The code a Wimp task is given for `key` going down, as RISC OS's Wimp
+/// gives it (`plans/RISCOS-EMULATOR.md` decision 14): a Latin-1 character as
+/// itself, Ctrl with a letter as its control code, and each key that types
+/// none from &180, Shift adding &10 and Ctrl &20 to a cursor or function key;
+/// none for a key RISC OS has no code for.
+#[must_use]
+pub fn wimp_code(key: &KeyInput) -> Option<u32> {
+    if !key.is_press() {
+        return None;
+    }
+    let modifiers = key.modifiers().to_bits();
+    let (shift, ctrl) = (modifiers & MOD_SHIFT != 0, modifiers & MOD_CTRL != 0);
+    match key.key()? {
+        KeyValue::Char(character) => {
+            let code = u32::from(character);
+            if code > 0xFF {
+                return None;
+            }
+            let letter = u8::try_from(code).ok().filter(u8::is_ascii_alphabetic);
+            Some(match letter {
+                Some(letter) if ctrl => u32::from(letter.to_ascii_uppercase() - b'@'),
+                _ => code,
+            })
+        }
+        KeyValue::Named(named) => {
+            let with_ctrl = |base: u32| base + if ctrl { 0x20 } else { 0 };
+            let shifted = |base: u32| with_ctrl(base) + if shift { 0x10 } else { 0 };
+            Some(match named {
+                NamedKeyCode::Enter => 0x0D,
+                NamedKeyCode::Escape => 0x1B,
+                NamedKeyCode::Backspace => 0x08,
+                NamedKeyCode::Delete => 0x7F,
+                NamedKeyCode::Home => 0x1E,
+                NamedKeyCode::Insert => 0x1CD,
+                NamedKeyCode::End => shifted(0x18B),
+                NamedKeyCode::Tab => shifted(0x18A),
+                NamedKeyCode::Left => shifted(0x18C),
+                NamedKeyCode::Right => shifted(0x18D),
+                NamedKeyCode::Down => shifted(0x18E),
+                NamedKeyCode::Up => shifted(0x18F),
+                // Shift with a vertical cursor key, as RISC OS's keyboard
+                // gives the page keys.
+                NamedKeyCode::PageDown => with_ctrl(0x19E),
+                NamedKeyCode::PageUp => with_ctrl(0x19F),
+                NamedKeyCode::F10 => shifted(0x1CA),
+                NamedKeyCode::F11 => shifted(0x1CB),
+                NamedKeyCode::F12 => shifted(0x1CC),
+                function => shifted(0x180 + function_number(function)?),
+            })
+        }
+    }
+}
+
+/// The number of function key F1 to F9.
+const fn function_number(named: NamedKeyCode) -> Option<u32> {
+    Some(match named {
+        NamedKeyCode::F1 => 1,
+        NamedKeyCode::F2 => 2,
+        NamedKeyCode::F3 => 3,
+        NamedKeyCode::F4 => 4,
+        NamedKeyCode::F5 => 5,
+        NamedKeyCode::F6 => 6,
+        NamedKeyCode::F7 => 7,
+        NamedKeyCode::F8 => 8,
+        NamedKeyCode::F9 => 9,
+        _ => return None,
+    })
 }
 
 /// The keys and buttons a screen's window holds down.
@@ -77,6 +149,34 @@ impl Held {
     /// Every button let go: whether any was held.
     pub fn let_go_buttons(&mut self) -> bool {
         core::mem::take(&mut self.buttons) != 0
+    }
+
+    /// What the desktop's pointer `action` at `at`, in pixels from the top
+    /// left of Wimp window `window`'s visible area, gives the Wimp, `order`
+    /// naming its buttons: the pointer over the window with the buttons
+    /// held, or gone from it, every button let go.
+    pub fn over_window(
+        &mut self,
+        order: ButtonOrder,
+        window: u32,
+        (x, y): (i32, i32),
+        action: PointerAction,
+    ) -> InputEvent {
+        let buttons = match action {
+            PointerAction::Pressed(code) => self.button(order, code, true),
+            PointerAction::Released(code) => self.button(order, code, false),
+            PointerAction::Moved => self.buttons,
+            PointerAction::Cancelled => {
+                self.let_go_buttons();
+                return InputEvent::Left { window };
+            }
+        };
+        InputEvent::Over {
+            window,
+            x,
+            y,
+            buttons,
+        }
     }
 
     /// Everything held let go, as when the window loses the keyboard: each

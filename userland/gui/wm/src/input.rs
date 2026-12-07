@@ -65,15 +65,16 @@
 //! [`DesktopSecondaryPressed`]: InputResponse::DesktopSecondaryPressed
 //! [`DesktopPointerMoved`]: InputResponse::DesktopPointerMoved
 
+use tairix_abi::window_ipc::{ScrollAxis, ScrollRequest};
 use tairix_controls::{
-    damage, FurniturePart, ResizeEdge, ResizeEvent, ResizeGrabber, ScrollOrientation,
-    TitleBarEvent, TrackHit, WindowControlKind, WindowSizeState, WHEEL_STEP,
+    damage, FurniturePart, ResizeEdge, ResizeEvent, ResizeGrabber, TitleBarEvent,
+    WindowControlKind, WindowSizeState,
 };
 
 use crate::geometry::{Point, Rect};
-use crate::viewport::FurnitureHit;
 use crate::window::{Placement, ResizeBounds, Window, WindowId};
 use crate::{Compositor, PointerTarget};
+use tairix_controls::FurnitureHit;
 
 // The device-level pointer vocabulary the router consumes is shared with the
 // taskbar, which routes the same events but may not depend on the window
@@ -176,13 +177,16 @@ pub enum InputResponse {
         /// `true` for a press, `false` for a release.
         pressed: bool,
     },
-    /// A root-viewport scrollbar's offset changed (a wheel tick, a track
-    /// page step, or a thumb drag). The embedder re-reads the window's
-    /// [`RootViewport`](crate::RootViewport) models and forwards the new
-    /// offset to the client, which re-renders its content.
-    Scrolled {
-        /// The window whose root viewport scrolled.
+    /// The user asked a window's root-viewport scroll bars to scroll: what
+    /// each bar asked, which the embedder tells the window's owner. The bars
+    /// follow when the owner restates them.
+    ScrollRequested {
+        /// The window.
         window: WindowId,
+        /// What its up-and-down bar asked.
+        vertical: Option<ScrollRequest>,
+        /// What its across bar asked.
+        horizontal: Option<ScrollRequest>,
     },
     /// A primary press landed on a window's scrollbar furniture (a track or
     /// the corner) and was consumed by the window manager. It is **not**
@@ -416,16 +420,6 @@ struct MoveGrab {
     travelling: bool,
 }
 
-/// An in-flight scrollbar thumb drag: the window, which bar is being
-/// dragged, and the pointer-to-thumb-start anchor captured when the drag
-/// began, held constant so the content does not jump on grab.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct ScrollGrab {
-    window: WindowId,
-    orientation: ScrollOrientation,
-    anchor: i32,
-}
-
 /// An in-flight interactive resize: the decorated window, which frame edge is
 /// being dragged, the shared [`ResizeGrabber`] driving the gesture lifecycle,
 /// and the outer geometry and pointer position captured when the drag began —
@@ -481,7 +475,11 @@ pub struct InputRouter {
     pointer: Point,
     focused: Option<WindowId>,
     grab: Option<MoveGrab>,
-    scroll_grab: Option<ScrollGrab>,
+    /// The window whose scroll bar holds the current primary press, which
+    /// every pointer event reaches until it ends.
+    scroll_grab: Option<WindowId>,
+    /// The window whose scroll bars the pointer was last over.
+    bar_hover: Option<WindowId>,
     /// The decorated window whose title-bar command controls have captured
     /// the current primary press, so the release completes the click on the
     /// same frame (and can never leak to the client).
@@ -642,6 +640,16 @@ impl InputRouter {
         self.grab.is_some()
     }
 
+    /// The window an interactive move-grab is carrying, or `None` when no
+    /// move is in progress.
+    #[must_use]
+    pub const fn moving(&self) -> Option<WindowId> {
+        match &self.grab {
+            Some(grab) => Some(grab.window),
+            None => None,
+        }
+    }
+
     /// `true` while a scrollbar thumb is captured for dragging.
     #[must_use]
     pub const fn is_scrolling(&self) -> bool {
@@ -796,7 +804,9 @@ impl InputRouter {
             .take()
             .filter(|grab| grab.travelling)
             .map(|grab| grab.window);
-        self.scroll_grab = None;
+        if let Some(window) = self.scroll_grab.take() {
+            compositor.let_go_scroll_bars(window);
+        }
         Abandoned {
             client,
             resized,
@@ -848,8 +858,9 @@ impl InputRouter {
         match event {
             InputEvent::PointerMoved { to } => {
                 self.pointer = to;
-                if self.scroll_grab.is_some() {
-                    self.scroll_drag_to(to, compositor)
+                if let Some(window) = self.scroll_grab {
+                    let request = compositor.scroll_bar_pointer(window, &event);
+                    scroll_requested(window, request)
                 } else if self.resize_grab.is_some() {
                     self.resize_drag_to(to, compositor)
                 } else if self.control_grab.is_some() {
@@ -1251,9 +1262,9 @@ impl InputRouter {
 
         // A press on the root-viewport furniture is the window manager's, not
         // the client's: the furniture hit map keeps it away from the surface.
-        if let Some(hit) = compositor.furniture_hit(window, self.pointer) {
+        if let Some(hit) = compositor.scroll_bar_hit(window, self.pointer) {
             if !matches!(hit, FurnitureHit::Client) {
-                return self.press_furniture(window, hit, compositor);
+                return self.press_bars(window, hit, compositor);
             }
         }
 
@@ -1297,6 +1308,7 @@ impl InputRouter {
             return InputResponse::ClientPointerMoved { window, local };
         }
         self.hover_furniture(Self::hover_target(to, compositor), compositor);
+        self.hover_bars(to, compositor);
         let under = client_under(to, compositor);
         self.hover_client(under);
         match under {
@@ -1407,7 +1419,7 @@ impl InputRouter {
                 return InputResponse::FurniturePressed { window };
             }
         }
-        if let Some(hit) = compositor.furniture_hit(window, self.pointer) {
+        if let Some(hit) = compositor.scroll_bar_hit(window, self.pointer) {
             if !matches!(hit, FurnitureHit::Client) {
                 return InputResponse::FurniturePressed { window };
             }
@@ -1431,89 +1443,86 @@ impl InputRouter {
         }
     }
 
-    /// Handle a primary press that landed on window furniture: a thumb starts
-    /// a drag, a track region pages toward it, and the corner is inert. The
-    /// press is always consumed by the window manager.
-    fn press_furniture(
+    /// Handle a primary press that landed on a window's scroll bars: the bar
+    /// takes it, and every pointer event after it until it ends; the
+    /// junction resizes a resizable window from its corner and is inert on
+    /// any other. The window manager consumes the press either way.
+    fn press_bars(
         &mut self,
         window: WindowId,
         hit: FurnitureHit,
         compositor: &mut Compositor,
     ) -> InputResponse {
-        match hit {
-            FurnitureHit::Vertical(TrackHit::Thumb) => {
-                self.begin_scroll_grab(window, ScrollOrientation::Vertical, compositor);
+        if hit == FurnitureHit::Corner {
+            if compositor
+                .window(window)
+                .is_some_and(Window::corner_resizes)
+            {
+                return self.begin_resize_grab(window, ResizeEdge::BottomRight, compositor);
             }
-            FurnitureHit::Horizontal(TrackHit::Thumb) => {
-                self.begin_scroll_grab(window, ScrollOrientation::Horizontal, compositor);
-            }
-            FurnitureHit::Vertical(region) => {
-                let forward = matches!(region, TrackHit::AfterThumb);
-                compositor.scroll_root(window, |vp| vp.page(ScrollOrientation::Vertical, forward));
-            }
-            FurnitureHit::Horizontal(region) => {
-                let forward = matches!(region, TrackHit::AfterThumb);
-                compositor
-                    .scroll_root(window, |vp| vp.page(ScrollOrientation::Horizontal, forward));
-            }
-            FurnitureHit::Corner | FurnitureHit::Client => {}
+            return InputResponse::FurniturePressed { window };
         }
-        InputResponse::FurniturePressed { window }
+        // The bars learn where the pointer is from motion, and a window can
+        // come under a resting pointer with none reaching them.
+        let _ =
+            compositor.scroll_bar_pointer(window, &InputEvent::PointerMoved { to: self.pointer });
+        self.bar_hover = Some(window);
+        let pressed = InputEvent::PointerPressed {
+            button: PointerButton::Primary,
+        };
+        let request = compositor.scroll_bar_pointer(window, &pressed);
+        self.scroll_grab = Some(window);
+        match scroll_requested(window, request) {
+            InputResponse::Ignored => InputResponse::FurniturePressed { window },
+            asked => asked,
+        }
     }
 
-    /// Capture the scrollbar thumb of `orientation` for dragging, recording
-    /// the pointer-to-thumb-start anchor so the content does not jump. Does
-    /// nothing (no grab) when that bar is absent or its track is degenerate.
-    fn begin_scroll_grab(
-        &mut self,
-        window: WindowId,
-        orientation: ScrollOrientation,
-        compositor: &Compositor,
-    ) {
-        let Some(bounds) = compositor.window(window).map(Window::bounds) else {
-            return;
-        };
-        let Some(viewport) = compositor.root_viewport(window) else {
-            return;
-        };
-        let Some((track, geometry)) = viewport.track_and_geometry(bounds, orientation) else {
-            return;
-        };
-        let along = match orientation {
-            ScrollOrientation::Vertical => self.pointer.y - track.top(),
-            ScrollOrientation::Horizontal => self.pointer.x - track.left(),
-        };
-        let thumb_start = i32::try_from(geometry.thumb().start).unwrap_or(0);
-        self.scroll_grab = Some(ScrollGrab {
-            window,
-            orientation,
-            anchor: along - thumb_start,
-        });
+    /// Tell the scroll bars of the window under `to`, and of the one the
+    /// pointer was over before, where it now is, so each looks as it should.
+    fn hover_bars(&mut self, to: Point, compositor: &mut Compositor) {
+        let under = compositor
+            .window_at(to)
+            .filter(|&window| compositor.scroll_bar_hit(window, to).is_some());
+        let moved = InputEvent::PointerMoved { to };
+        if let Some(left) = self.bar_hover.filter(|&was| Some(was) != under) {
+            let _ = compositor.scroll_bar_pointer(left, &moved);
+        }
+        if let Some(window) = under {
+            let _ = compositor.scroll_bar_pointer(window, &moved);
+        }
+        self.bar_hover = under;
     }
 
-    /// Route a scroll-wheel gesture to the window under the pointer.
+    /// Route a scroll-wheel gesture to the window under the pointer; the
+    /// pointer does not move. A vertical-only turn made with Shift held
+    /// arrives sideways ([`sideways_with_shift`]).
     ///
-    /// The scroll units drive the shared scroll model, [`WHEEL_STEP`]
-    /// logical pixels a detent; the pointer does not move. A vertical-only
-    /// turn made with Shift held arrives sideways ([`sideways_with_shift`]).
-    /// When the window exposes a window-manager root viewport, the scroll
-    /// moves it: [`InputResponse::Scrolled`] if an offset changed, else
-    /// [`InputResponse::Ignored`] (already at the bound). When the window owns
-    /// its own content scrolling (no root viewport), a scroll over its client
-    /// area is the application's: [`InputResponse::AppScroll`] names the
-    /// recipient, the place and the modifiers so the embedder can forward it
-    /// over the window channel. A scroll over a window's frame, or over no
-    /// window, is [`InputResponse::Ignored`]: the frame has no content to
-    /// scroll.
+    /// A window with root-viewport scroll bars gives the gesture to them,
+    /// each bar its own axis at
+    /// [`WHEEL_STEP`](tairix_controls::WHEEL_STEP) logical pixels a detent:
+    /// [`InputResponse::ScrollRequested`] with what they ask of the window's
+    /// owner, or [`InputResponse::Ignored`] where neither moves. Without
+    /// them, a scroll over the client area is the application's —
+    /// [`InputResponse::AppScroll`] names the recipient, the place and the
+    /// modifiers so the embedder can forward it over the window channel —
+    /// and one over the frame is [`InputResponse::Ignored`], as is one over
+    /// no window.
     fn wheel(&mut self, dx: i32, dy: i32, compositor: &mut Compositor) -> InputResponse {
         let Some(window) = compositor.window_at(self.pointer) else {
             return InputResponse::Ignored;
         };
         let (dx, dy) = sideways_with_shift(dx, dy, self.modifiers);
-        let detent = u64::from(compositor.scale().scale_length(WHEEL_STEP).max(1));
-        match compositor.scroll_root(window, |vp| vp.wheel(dx, dy, detent)) {
-            Some(true) => InputResponse::Scrolled { window },
-            Some(false) => InputResponse::Ignored,
+        match compositor
+            .scroll_bar_hit(window, self.pointer)
+            .map(|_| compositor.scroll_bar_wheel(window, dx, dy))
+        {
+            Some([None, None]) => InputResponse::Ignored,
+            Some([vertical, horizontal]) => InputResponse::ScrollRequested {
+                window,
+                vertical,
+                horizontal,
+            },
             None => {
                 let client = compositor.window_client_rect(window);
                 match client {
@@ -1566,41 +1575,6 @@ impl InputRouter {
             phase,
             scale,
             modifiers: self.modifiers,
-        }
-    }
-
-    /// Apply pointer motion to an active scrollbar thumb drag.
-    ///
-    /// The thumb start is derived from the current range each move, so a
-    /// content change mid-drag re-clamps the offset rather than producing an
-    /// invalid one; the captured anchor keeps the grab point under the
-    /// pointer.
-    fn scroll_drag_to(&mut self, to: Point, compositor: &mut Compositor) -> InputResponse {
-        let Some(grab) = self.scroll_grab else {
-            return InputResponse::Ignored;
-        };
-        let Some(bounds) = compositor.window(grab.window).map(Window::bounds) else {
-            self.scroll_grab = None;
-            return InputResponse::Ignored;
-        };
-        let Some(viewport) = compositor.root_viewport(grab.window) else {
-            self.scroll_grab = None;
-            return InputResponse::Ignored;
-        };
-        let Some((track, geometry)) = viewport.track_and_geometry(bounds, grab.orientation) else {
-            self.scroll_grab = None;
-            return InputResponse::Ignored;
-        };
-        let along = match grab.orientation {
-            ScrollOrientation::Vertical => to.y - track.top(),
-            ScrollOrientation::Horizontal => to.x - track.left(),
-        };
-        let offset = geometry.offset_for_drag(along, grab.anchor);
-        match compositor.scroll_root(grab.window, |vp| vp.set_offset(grab.orientation, offset)) {
-            Some(true) => InputResponse::Scrolled {
-                window: grab.window,
-            },
-            _ => InputResponse::Ignored,
         }
     }
 
@@ -1791,8 +1765,12 @@ impl InputRouter {
     /// completed control click is dispatched here (the release is what
     /// activates a button).
     fn release_primary(&mut self, compositor: &mut Compositor) -> InputResponse {
-        if self.scroll_grab.take().is_some() {
-            return InputResponse::Ignored;
+        if let Some(window) = self.scroll_grab.take() {
+            let released = InputEvent::PointerReleased {
+                button: PointerButton::Primary,
+            };
+            let request = compositor.scroll_bar_pointer(window, &released);
+            return scroll_requested(window, request);
         }
         if let Some(mut grab) = self.resize_grab.take() {
             grab.gesture(&InputEvent::PointerReleased {
@@ -2022,12 +2000,32 @@ fn over_client(window: WindowId, point: Point, compositor: &Compositor) -> bool 
             return false;
         }
     }
-    if let Some(hit) = compositor.furniture_hit(window, point) {
+    if let Some(hit) = compositor.scroll_bar_hit(window, point) {
         if !matches!(hit, FurnitureHit::Client) {
             return false;
         }
     }
     true
+}
+
+/// What a scroll bar of `window` asked, as the router answers it.
+const fn scroll_requested(
+    window: WindowId,
+    request: Option<(ScrollAxis, ScrollRequest)>,
+) -> InputResponse {
+    match request {
+        Some((ScrollAxis::Vertical, request)) => InputResponse::ScrollRequested {
+            window,
+            vertical: Some(request),
+            horizontal: None,
+        },
+        Some((ScrollAxis::Horizontal, request)) => InputResponse::ScrollRequested {
+            window,
+            vertical: None,
+            horizontal: Some(request),
+        },
+        None => InputResponse::Ignored,
+    }
 }
 
 /// The client-local position of screen `point`, clamped into `client`.

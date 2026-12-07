@@ -6,23 +6,6 @@ fn numbered(n: u32) -> Format {
 }
 
 #[test]
-fn a_six_bit_colour_and_tint_make_the_vidc1_byte_and_back() {
-    assert_eq!(
-        internal(21, 0x80),
-        0x2E,
-        "as genuine RISC OS 5's block read"
-    );
-    assert_eq!(internal(63, 0xFF), 0xFF);
-    assert_eq!(internal(1, 0xFF), 0x07);
-    assert_eq!(internal(2, 0), 0x10);
-    for c in 0..64 {
-        for tint in [0, 0x40, 0x80, 0xC0] {
-            assert_eq!(number_of_internal(internal(c, tint)), (c, tint));
-        }
-    }
-}
-
-#[test]
 fn a_colour_fills_its_word_as_the_mode_s_pixels() {
     assert_eq!(replicate(&numbered(1), 1), 0x5555_5555);
     assert_eq!(replicate(&numbered(12), 7), 0x7777_7777);
@@ -81,24 +64,6 @@ fn a_mode_s_default_patterns_are_its_depth_s() {
     );
     assert_eq!(default_patterns(&numbered(1))[0][..2], [0x66, 0x55]);
     assert_eq!(default_patterns(&numbered(15))[1][..4], [3, 2, 1, 0]);
-}
-
-#[test]
-fn a_256_colour_gcol_and_colour_number_shuffle_their_bits() {
-    for (number, gcol) in [
-        (0x15, 0x0D),
-        (0x62, 0x32),
-        (0x88, 0xC0),
-        (0xF0, 0xB8),
-        (0x25, 0x15),
-        (0x98, 0xC8),
-    ] {
-        assert_eq!(gcol_of_number(number), gcol);
-        assert_eq!(number_of_gcol(gcol), number);
-    }
-    for n in 0..=u8::MAX {
-        assert_eq!(number_of_gcol(gcol_of_number(n)), n);
-    }
 }
 
 #[test]

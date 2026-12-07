@@ -26,7 +26,9 @@ use tairix_abi::driver::display::{
 };
 use tairix_abi::sysinfo::DesktopFrameTotals;
 use tairix_abi::time::Duration64;
-use tairix_abi::window_ipc::WindowView;
+use tairix_abi::window_ipc::{
+    ScrollAxis, ScrollBars, ScrollRequest, StackPlace, WindowFurniture, WindowView,
+};
 use tairix_abi::{DriverError, Errno};
 use tairix_display::{damage_list, scanout_len, ChannelOrder, LayerPresenter, Presenter};
 
@@ -62,11 +64,11 @@ use crate::shadow::ShadowKit;
 use crate::stats::{area_px, FrameCounters, FrameStats};
 use crate::surface::{blend_run, Surface};
 use crate::view::View;
-use crate::viewport::{FurnitureHit, RootViewport};
 use crate::window::{
-    CursorHint, OpaqueRun, Placement, PointerCatch, ResizeBounds, RowLayer, Window, WindowId,
-    WindowRow,
+    Attachment, CursorHint, OpaqueRun, Placement, PointerCatch, ResizeBounds, RowLayer, Window,
+    WindowId, WindowRow,
 };
+use tairix_controls::{FurnitureHit, RootViewport};
 
 #[path = "layers.rs"]
 mod layers;
@@ -131,6 +133,16 @@ impl FrostTier {
     }
 }
 
+/// What declaring what a window's frame holds did to it
+/// ([`Compositor::declare_scroll_bars`], [`Compositor::declare_furniture`]).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Reframed {
+    /// Its frame grew or shrank around the client it had.
+    Framed,
+    /// It keeps the place it fills, so its client was resized to this.
+    Resized(Rect),
+}
+
 /// Where in the z-order a restack moves a window's family.
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum StackTarget {
@@ -143,6 +155,18 @@ enum StackTarget {
     /// the icon bar" is a position relative to another window rather than
     /// an end of the stack.
     Below(WindowId),
+    /// Immediately above the named window's family.
+    Above(WindowId),
+}
+
+impl StackTarget {
+    /// Directly behind or in front of `anchor`'s family.
+    const fn against(anchor: WindowId, place: StackPlace) -> Self {
+        match place {
+            StackPlace::Behind => Self::Below(anchor),
+            StackPlace::InFront => Self::Above(anchor),
+        }
+    }
 }
 
 /// What the window stack claims a screen point for
@@ -240,6 +264,11 @@ pub struct Compositor {
     /// the embedder to tell their clients they may let go of their own copies
     /// ([`take_released_notices`](Self::take_released_notices)).
     released_notices: Vec<WindowId>,
+    /// Windows that fill a place and whose client was resized to keep it when
+    /// their frame re-banded on the window manager's own account, each with
+    /// its state and client then, for the embedder to tell their owners
+    /// ([`take_rebanded`](Self::take_rebanded)).
+    rebanded: Vec<(WindowId, tairix_controls::WindowSizeState, Rect)>,
     background: Color,
     order: ChannelOrder,
     /// The desktop's own layer: the session's wallpaper-and-icons surface,
@@ -362,6 +391,9 @@ pub struct Compositor {
     #[cfg(test)]
     fast_paths: FastPaths,
     next_id: u64,
+    /// Moves on whenever a window joins or leaves the stack or the stack's
+    /// order changes.
+    stack_generation: u64,
     /// How far apart two presses on one thing may be and still be one
     /// double-click: the seat's one interval, which the title bars pair under
     /// and the session publishes to every application.
@@ -536,6 +568,7 @@ impl Compositor {
             pressure,
             pending_redraws: Vec::new(),
             released_notices: Vec::new(),
+            rebanded: Vec::new(),
             background,
             order,
             desktop: None,
@@ -579,6 +612,7 @@ impl Compositor {
             #[cfg(test)]
             fast_paths: FastPaths::ALL,
             next_id: 1,
+            stack_generation: 0,
             double_click: DOUBLE_CLICK_DEFAULT,
             refresh_rate: RefreshRate::ASSUMED,
         };
@@ -1016,6 +1050,7 @@ impl Compositor {
         for window in &mut self.windows {
             window.refresh_band(scale, &self.theme);
         }
+        self.follow_attachments();
     }
 
     /// The mode everything drawn on this output is valid for: its scale and
@@ -1466,6 +1501,14 @@ impl Compositor {
         core::mem::take(&mut self.released_notices)
     }
 
+    /// Take every window whose client the window manager resized when its
+    /// frame re-banded — bars an owner moved beside or over the client while
+    /// a press held them, taken up when the press ended — with its state and
+    /// client now, leaving the queue empty.
+    pub fn take_rebanded(&mut self) -> Vec<(WindowId, tairix_controls::WindowSizeState, Rect)> {
+        core::mem::take(&mut self.rebanded)
+    }
+
     /// Heap bytes every window's retained content pixels currently
     /// occupy — what [`release_content_under_pressure`] has to give back.
     ///
@@ -1522,16 +1565,20 @@ impl Compositor {
     ) -> Option<R> {
         let scale = self.scale;
         let mut damage = damage::sink();
-        let out = {
+        let (out, moved) = {
             let Self { theme, windows, .. } = self;
             let window = windows.iter_mut().find(|w| w.id() == id)?;
-            change(window, scale, theme, &mut damage)
+            let spot = placed(window);
+            let out = change(window, scale, theme, &mut damage);
+            (out, placed(window) != spot)
         };
-        if damage.is_empty() {
-            return Some(out);
+        if !damage.is_empty() {
+            self.chrome.invalidate(&id);
+            self.mark_layer_region(id, &damage);
         }
-        self.chrome.invalidate(&id);
-        self.mark_layer_region(id, &damage);
+        if moved {
+            self.follow_attachments();
+        }
         Some(out)
     }
 
@@ -1788,13 +1835,31 @@ impl Compositor {
     /// Mint the next window id, stack `build`'s window top-most, and mark its
     /// footprint dirty.
     fn push(&mut self, build: impl FnOnce(WindowId) -> Window) -> WindowId {
+        self.insert(self.windows.len(), build)
+    }
+
+    /// Mint the next window id, stand `build`'s window at stack index `at`,
+    /// and mark its footprint dirty.
+    fn insert(&mut self, at: usize, build: impl FnOnce(WindowId) -> Window) -> WindowId {
         let id = WindowId(self.next_id);
         self.next_id += 1;
-        let window = build(id);
+        let mut window = build(id);
+        window.set_restacked(self.stack_changed());
         let footprint = window.footprint(self.shadow.reach());
-        self.windows.push(window);
+        self.windows.insert(at, window);
         self.mark_layer(id, footprint);
         id
+    }
+
+    /// Transient `window` of an owner, which waits hidden with the owner when
+    /// the owner is hidden.
+    fn transient(mut window: Window, owner: WindowId, owner_hidden: bool) -> Window {
+        window.set_parent(Some(owner));
+        if owner_hidden {
+            window.set_visible(false);
+            window.set_hidden_with_owner(true);
+        }
+        window
     }
 
     /// Add `surface` as a window `parent` owns — a *transient*: the menu or
@@ -1863,6 +1928,124 @@ impl Compositor {
         self.add_transient(parent, origin, surface, true, false)
     }
 
+    /// Add `surface` as a window attached to `parent` — a window of its own or
+    /// another attached window — its client at `offset` from `parent`'s client
+    /// origin and kept there whatever `parent` does.
+    ///
+    /// It stands in front of `parent` and anything attached to it already,
+    /// opens where its family stands rather than raising it, is hidden and
+    /// shown with its family, and takes the keyboard only when pressed. `None`
+    /// for an unknown `parent`, or one that is a transient of another kind.
+    pub fn add_attached_window(
+        &mut self,
+        parent: WindowId,
+        offset: Point,
+        surface: Surface,
+    ) -> Option<WindowId> {
+        let host = self.window(parent)?;
+        if host.parent().is_some() && !host.is_attached() {
+            return None;
+        }
+        let root = host.family_root();
+        let client = host.client_rect().origin;
+        let owner_hidden = !self.window(root)?.is_visible();
+        let at = self.attached_front_index(parent)?.saturating_add(1);
+        let origin = Point::new(
+            client.x.saturating_add(offset.x),
+            client.y.saturating_add(offset.y),
+        );
+        Some(self.insert(at, |id| {
+            let mut window = Self::transient(Window::new(id, origin, surface), root, owner_hidden);
+            window.set_floating(true);
+            window.set_attachment(Some(Attachment { to: parent, offset }));
+            window
+        }))
+    }
+
+    /// Put attached window `id`'s client at `offset` from the client origin of
+    /// the window it is attached to. `false` for an unknown window or one not
+    /// attached.
+    pub fn place_attached(&mut self, id: WindowId, offset: Point) -> bool {
+        let Some(window) = self.windows.iter_mut().find(|w| w.id() == id) else {
+            return false;
+        };
+        let Some(attachment) = window.attachment() else {
+            return false;
+        };
+        window.set_attachment(Some(Attachment {
+            offset,
+            ..attachment
+        }));
+        self.follow_attachments();
+        true
+    }
+
+    /// The stack index of the front-most window attached, directly or
+    /// through another, to `parent`, or `parent`'s own when none is: what is
+    /// attached to a window stands in one run directly in front of it.
+    fn attached_front_index(&self, parent: WindowId) -> Option<usize> {
+        let at = self.index_of(parent)?;
+        let mut under = Vec::from([parent]);
+        let mut front = at;
+        for (index, window) in self.windows.iter().enumerate().skip(at.saturating_add(1)) {
+            match window.attachment() {
+                Some(attachment) if under.contains(&attachment.to) => {
+                    under.push(window.id());
+                    front = index;
+                }
+                _ => break,
+            }
+        }
+        Some(front)
+    }
+
+    /// Put every attached window where its attachment says, marking where
+    /// each one left and where it went.
+    ///
+    /// An attached window stands in front of the window it is attached to, so
+    /// one pass up the stack places a parent before anything attached to it,
+    /// and the parent is found a few steps down rather than by a search of
+    /// the whole stack.
+    fn follow_attachments(&mut self) {
+        let reach = self.shadow.reach();
+        for index in 0..self.windows.len() {
+            let Some(attachment) = self.windows[index].attachment() else {
+                continue;
+            };
+            let (below, above) = self.windows.split_at(index);
+            let Some(client) = below
+                .iter()
+                .rev()
+                .chain(above.iter().skip(1))
+                .find(|to| to.id() == attachment.to)
+                .map(|to| to.client_rect().origin)
+            else {
+                continue;
+            };
+            let window = &self.windows[index];
+            let inset = window.client_offset();
+            let wanted = Point::new(
+                client
+                    .x
+                    .saturating_add(attachment.offset.x)
+                    .saturating_sub(inset.x),
+                client
+                    .y
+                    .saturating_add(attachment.offset.y)
+                    .saturating_sub(inset.y),
+            );
+            if wanted == window.origin() {
+                continue;
+            }
+            let id = window.id();
+            let before = window.footprint(reach);
+            self.windows[index].set_origin(wanted);
+            let after = self.windows[index].footprint(reach);
+            self.mark_layer(id, before);
+            self.mark_layer(id, after);
+        }
+    }
+
     /// Add a transient of `parent`, floating beside it when `floating`, and
     /// bring the family to the front when `raise`.
     ///
@@ -1880,19 +2063,12 @@ impl Compositor {
         let parent = self.family_root(parent);
         let above = self.family_top(parent)?;
         let owner_hidden = !self.window(parent)?.is_visible();
-        let id = WindowId(self.next_id);
-        self.next_id += 1;
-        let mut window = Window::new(id, origin, surface);
-        window.set_parent(Some(parent));
-        window.set_floating(floating);
-        // Opened on a hidden owner, it waits with the owner to be shown.
-        if owner_hidden {
-            window.set_visible(false);
-            window.set_hidden_with_owner(true);
-        }
-        let footprint = window.footprint(self.shadow.reach());
-        self.windows.insert(above, window);
-        self.mark_layer(id, footprint);
+        let id = self.insert(above, |id| {
+            let mut window =
+                Self::transient(Window::new(id, origin, surface), parent, owner_hidden);
+            window.set_floating(floating);
+            window
+        });
         if raise {
             self.restack_family(parent, StackTarget::Front);
         }
@@ -2467,7 +2643,11 @@ impl Compositor {
             return false;
         }
         self.restack_family(self.family_root(id), StackTarget::Front);
-        if self.window(id).is_some_and(Window::is_floating) {
+        // An attached window keeps its place in front of what it is attached to.
+        if self
+            .window(id)
+            .is_some_and(|window| window.is_floating() && !window.is_attached())
+        {
             self.front_of_family(id);
         }
         true
@@ -2498,6 +2678,7 @@ impl Compositor {
         let window = self.windows.remove(at);
         let bounds = window.footprint(reach);
         self.windows.insert(front, window);
+        self.stack_changed();
         for over in crossed {
             self.mark_from(bounds.intersection(&over), at);
         }
@@ -2518,20 +2699,17 @@ impl Compositor {
         true
     }
 
-    /// Place `id`'s family immediately below `anchor`'s, marking what the
-    /// move changed.
-    ///
-    /// The third stacking primitive, and the one a desktop layer surface
-    /// needs: "above every application window but below the icon bar" is a
-    /// position relative to another window, which neither
-    /// [`raise`](Self::raise) nor [`lower`](Self::lower) can express. A
-    /// menu or tooltip opening later still raises over it, which is right —
-    /// a companion must never cover the surfaces the user acts through.
+    /// Place `id`'s family directly behind or in front of `anchor`'s,
+    /// marking what the move changed: an owner's arrangement of its own
+    /// windows, and a desktop layer surface's "above the applications, below
+    /// the icon bar", which neither [`raise`](Self::raise) nor
+    /// [`lower`](Self::lower) can express. A menu or tooltip opening later
+    /// still raises over it.
     ///
     /// Returns `false` for an unknown `id` or `anchor`, or when `anchor`
-    /// belongs to `id`'s own family: a family cannot be stacked below its
+    /// belongs to `id`'s own family: a family cannot be stacked against its
     /// own member, and picking some nearby slot instead would be a guess.
-    pub fn stack_below(&mut self, id: WindowId, anchor: WindowId) -> bool {
+    pub fn stack_against(&mut self, id: WindowId, anchor: WindowId, place: StackPlace) -> bool {
         if self.index_of(id).is_none() || self.index_of(anchor).is_none() {
             return false;
         }
@@ -2539,8 +2717,68 @@ impl Compositor {
         if self.family_root(anchor) == root {
             return false;
         }
-        self.restack_family(root, StackTarget::Below(anchor));
+        self.restack_family(root, StackTarget::against(anchor, place));
         true
+    }
+
+    /// The visible windows [`stack_against`](Self::stack_against) would newly
+    /// put `id`'s family in front of: each now above the family's own window
+    /// that the restack would leave below the family. `None` where
+    /// `stack_against` would refuse.
+    #[must_use]
+    pub fn lifted_over(
+        &self,
+        id: WindowId,
+        anchor: WindowId,
+        place: StackPlace,
+    ) -> Option<impl Iterator<Item = WindowId> + '_> {
+        self.index_of(anchor)?;
+        let root = self.family_root(id);
+        let root_at = self.index_of(root)?;
+        let first = self.destination_index(
+            root,
+            self.transients(root),
+            StackTarget::against(anchor, place),
+        )?;
+        let mut members = 0usize;
+        Some(
+            self.windows
+                .iter()
+                .enumerate()
+                .filter_map(move |(at, window)| {
+                    if window.family_root() == root {
+                        members += 1;
+                        return None;
+                    }
+                    // Where it stands once the family is lifted out of the stack.
+                    let after = at.saturating_sub(members);
+                    (window.is_visible() && at > root_at && after < first).then_some(window.id())
+                }),
+        )
+    }
+
+    /// Every window, back to front, with the
+    /// [`stack_generation`](Self::stack_generation) at which its family was
+    /// last put somewhere in the stack.
+    #[must_use]
+    pub fn stacking(&self) -> impl DoubleEndedIterator<Item = (WindowId, u64)> + '_ {
+        self.windows
+            .iter()
+            .map(|window| (window.id(), window.restacked()))
+    }
+
+    /// Moves on whenever a window joins or leaves the stack or the stack's
+    /// order changes, so a reader holding an earlier value knows to look
+    /// again.
+    #[must_use]
+    pub const fn stack_generation(&self) -> u64 {
+        self.stack_generation
+    }
+
+    /// The stack's order or membership changed: its new generation.
+    const fn stack_changed(&mut self) -> u64 {
+        self.stack_generation = self.stack_generation.wrapping_add(1);
+        self.stack_generation
     }
 
     /// Every visible window's outer rectangle, back-to-front — the desktop
@@ -2555,14 +2793,14 @@ impl Compositor {
         let excluded = self.family_root(exclude);
         self.windows
             .iter()
-            .filter(move |window| window.is_visible() && self.family_root(window.id()) != excluded)
+            .filter(move |window| window.is_visible() && window.family_root() != excluded)
             .map(Window::bounds)
     }
 
     /// The window every restack moves as one with `id`: the window it is a
     /// transient of, or `id` itself when it owns its place in the stack.
     fn family_root(&self, id: WindowId) -> WindowId {
-        self.window(id).and_then(Window::parent).unwrap_or(id)
+        self.window(id).map_or(id, Window::family_root)
     }
 
     /// The window of `id`'s family a raised family gives the keyboard to: the
@@ -2590,9 +2828,9 @@ impl Compositor {
 
     /// How many windows `id` owns as transients.
     ///
-    /// A transient's own transients are not counted, because none exist: a
-    /// popup is opened by a window, never by another popup, and a chain would
-    /// need a stacking rule of its own rather than this one applied twice.
+    /// A transient owns none: a transient of a transient — a window attached
+    /// to another — joins its owner's family, so every family is one level
+    /// deep and this stacking rule is never applied twice.
     fn transients(&self, id: WindowId) -> usize {
         self.windows
             .iter()
@@ -2650,9 +2888,13 @@ impl Compositor {
             }
         }
         let reach = self.shadow.reach();
+        let generation = self.stack_changed();
         let mut moved = Vec::with_capacity(taken.len());
-        for (offset, window) in taken.into_iter().rev().enumerate() {
+        for (offset, mut window) in taken.into_iter().rev().enumerate() {
             moved.push(window.footprint(reach));
+            if window.id() == root {
+                window.set_restacked(generation);
+            }
             let at = first.saturating_add(offset).min(self.windows.len());
             self.windows.insert(at, window);
         }
@@ -2672,8 +2914,9 @@ impl Compositor {
     /// probes, since a family already sitting contiguously at `k` has no
     /// member below `k` to shift it.
     ///
-    /// `None` only for a [`StackTarget::Below`] naming a window this
-    /// compositor does not know, or one inside the moving family itself —
+    /// `None` only for a [`StackTarget::Below`] or [`StackTarget::Above`]
+    /// naming a window this compositor does not know, or one inside the
+    /// moving family itself —
     /// a family cannot be stacked below its own member, and answering with
     /// some nearby index would be a guess.
     fn destination_index(
@@ -2685,22 +2928,27 @@ impl Compositor {
         match target {
             StackTarget::Front => Some(self.windows.len().saturating_sub(owned.saturating_add(1))),
             StackTarget::Back => Some(0),
-            StackTarget::Below(anchor) => {
+            StackTarget::Below(anchor) | StackTarget::Above(anchor) => {
                 let anchor_root = self.family_root(anchor);
                 if anchor_root == root {
                     return None;
                 }
-                let anchor_at = self.index_of(anchor_root)?;
+                let at = match target {
+                    StackTarget::Above(_) => {
+                        self.family_front_index(anchor_root)?.saturating_add(1)
+                    }
+                    _ => self.index_of(anchor_root)?,
+                };
                 // Members of the moving family that currently sit below the
-                // anchor vacate their slots, so the anchor slides down by
-                // exactly that many.
+                // slot vacate theirs, so the slot slides down by exactly that
+                // many.
                 let vacated = self
                     .windows
                     .iter()
-                    .take(anchor_at)
-                    .filter(|window| self.family_root(window.id()) == root)
+                    .take(at)
+                    .filter(|window| window.family_root() == root)
                     .count();
-                Some(anchor_at.saturating_sub(vacated))
+                Some(at.saturating_sub(vacated))
             }
         }
     }
@@ -3061,6 +3309,7 @@ impl Compositor {
             return false;
         };
         let mut window = self.windows.remove(index);
+        self.stack_changed();
         self.forget_direct(id);
         self.chrome.invalidate(&id);
         self.frost.invalidate(&id);
@@ -3071,6 +3320,11 @@ impl Compositor {
         for other in &mut self.windows {
             if other.parent() == Some(id) {
                 other.set_parent(None);
+            } else if other
+                .attachment()
+                .is_some_and(|attachment| attachment.to == id)
+            {
+                other.set_attachment(None);
             }
         }
         window.release_content();
@@ -3120,29 +3374,239 @@ impl Compositor {
         true
     }
 
-    /// Give the window named by `id` a root viewport, so the window manager
-    /// composes its scrollbars as furniture around the client. Returns
-    /// `false` for an unknown id. The window's bounds are marked dirty (the
-    /// reserved gutter re-clips the client), unless it already had this
-    /// exact viewport, in which case nothing is marked.
-    pub fn set_root_viewport(&mut self, id: WindowId, viewport: RootViewport) -> bool {
-        self.mutate(id, |w| w.set_viewport(Some(viewport)))
+    /// Give decorated window `id` the scroll bars `bars` declares, or take
+    /// its away where it declares neither axis; bars beside the client widen
+    /// its frame. `None` for an unknown or undecorated window, whose frame has
+    /// nowhere to hold them.
+    pub fn declare_scroll_bars(&mut self, id: WindowId, bars: &ScrollBars) -> Option<Reframed> {
+        if let Some(restated) = self.restate_bars_in_place(id, bars) {
+            return Some(restated);
+        }
+        self.reframe(id, |window, scale, theme| {
+            let client = window.client_size();
+            let viewport = match (
+                window.viewport().cloned(),
+                bars.vertical.or(bars.horizontal),
+            ) {
+                (_, None) => None,
+                (Some(mut viewport), Some(_)) => {
+                    viewport.restate(bars, client);
+                    Some(viewport)
+                }
+                (None, Some(_)) => Some(RootViewport::new(bars, client, (scale, theme))),
+            };
+            window.set_viewport(viewport, scale, theme)
+        })
     }
 
-    /// Remove the root viewport from the window named by `id`, so the window
-    /// manager stops composing scrollbar furniture and the client reclaims
-    /// the reserved gutter. Returns `false` for an unknown id. The window's
-    /// bounds are marked dirty (the reclaimed gutter recomposites), unless
-    /// it had no viewport already, in which case nothing is marked.
-    pub fn clear_root_viewport(&mut self, id: WindowId) -> bool {
-        self.mutate(id, |w| w.set_viewport(None))
+    /// Restate window `id`'s bars where the restatement leaves them standing
+    /// as they stood — the offsets a scroll moved — repainting the bars alone
+    /// rather than the window and its furniture: `None` when the bars move,
+    /// come or go, which re-frames the window.
+    fn restate_bars_in_place(&mut self, id: WindowId, bars: &ScrollBars) -> Option<Reframed> {
+        bars.vertical.or(bars.horizontal)?;
+        let mut damage = Region::new();
+        {
+            let window = self.windows.iter_mut().find(|w| w.id() == id)?;
+            window.declared_resizable()?;
+            let client = window.client_rect();
+            let size = window.client_size();
+            let bounds = window.bounds();
+            let viewport = window.viewport_mut()?;
+            let stood = viewport.layout(client);
+            let mut restated = viewport.clone();
+            restated.restate(bars, size);
+            if restated.beside() != viewport.beside() || restated.layout(client) != stood {
+                return None;
+            }
+            if restated == *viewport {
+                return Some(Reframed::Framed);
+            }
+            *viewport = restated;
+            for rect in [stood.vertical, stood.horizontal, stood.corner]
+                .into_iter()
+                .flatten()
+            {
+                damage.add(rect);
+            }
+            window.bars_changed();
+            damage.clip(bounds);
+        }
+        self.mark_layer_region(id, &damage);
+        Some(Reframed::Framed)
     }
 
-    /// The root viewport of the window named by `id`, or `None` when the id
-    /// is unknown or the window has no root viewport.
+    /// Tell decorated window `id`'s frame what its application supports:
+    /// a command it does not is disabled in its slot, and a frame with no
+    /// title band is its rim alone. `None` for an unknown or undecorated
+    /// window.
+    pub fn declare_furniture(
+        &mut self,
+        id: WindowId,
+        furniture: WindowFurniture,
+    ) -> Option<Reframed> {
+        self.reframe(id, |window, scale, theme| {
+            window.declare_furniture(furniture, scale, theme)
+        })
+    }
+
+    /// Run `change` over decorated window `id`'s frame, which reports
+    /// whether it changed: a restored window's client keeps its size while
+    /// its frame grows or shrinks around it, and a maximized one keeps the
+    /// place it fills, its client resized instead.
+    fn reframe(
+        &mut self,
+        id: WindowId,
+        change: impl FnOnce(&mut Window, Scale, &Theme) -> bool,
+    ) -> Option<Reframed> {
+        let scale = self.scale;
+        let reach = self.shadow.reach();
+        let (before, after, reframed) = {
+            let Self { theme, windows, .. } = self;
+            let window = windows.iter_mut().find(|w| w.id() == id)?;
+            window.declared_resizable()?;
+            let before = window.footprint(reach);
+            let outer = window.bounds();
+            if !change(window, scale, theme) {
+                return Some(Reframed::Framed);
+            }
+            let reframed = if window.size_state() != tairix_controls::WindowSizeState::Restored
+                && window.resize_to_outer(outer, scale, theme)
+            {
+                Reframed::Resized(window.client_rect())
+            } else {
+                Reframed::Framed
+            };
+            (before, window.footprint(reach), reframed)
+        };
+        self.chrome.invalidate(&id);
+        self.mark_layer(id, before);
+        self.mark_layer(id, after);
+        self.follow_attachments();
+        Some(reframed)
+    }
+
+    /// What of window `id`'s scroll bars the screen `point` falls on, or
+    /// `None` when it has none. A point on a bar or their junction never
+    /// reads as client.
     #[must_use]
-    pub fn root_viewport(&self, id: WindowId) -> Option<&RootViewport> {
-        self.window(id).and_then(Window::viewport)
+    pub fn scroll_bar_hit(&self, id: WindowId, point: Point) -> Option<FurnitureHit> {
+        let window = self.window(id)?;
+        let viewport = window.viewport()?;
+        Some(viewport.hit(window.client_rect(), point, self.scale, &self.theme))
+    }
+
+    /// Feed pointer `event` to window `id`'s scroll bars, which are drawn
+    /// again where it changed how they look: what it asks of the window's
+    /// owner, if anything.
+    pub fn scroll_bar_pointer(
+        &mut self,
+        id: WindowId,
+        event: &InputEvent,
+    ) -> Option<(ScrollAxis, ScrollRequest)> {
+        self.change_bars(id, |viewport, client, looks, damage| {
+            viewport.on_pointer(client, event, looks, damage)
+        })
+        .flatten()
+    }
+
+    /// Wheel `dx`/`dy` scroll units over window `id`, its bars each taking
+    /// their own axis: what that asks of its owner, up and down then across.
+    pub fn scroll_bar_wheel(
+        &mut self,
+        id: WindowId,
+        dx: i32,
+        dy: i32,
+    ) -> [Option<ScrollRequest>; 2] {
+        self.change_bars(id, |viewport, client, (scale, _), damage| {
+            viewport.wheel(client, (dx, dy), scale, damage)
+        })
+        .unwrap_or_default()
+    }
+
+    /// When a press held on any window's scroll bar next steps, as a
+    /// monotonic instant, if one would: the one deadline an embedder folds
+    /// into its wait.
+    pub fn scroll_bar_deadline(&mut self, now_ns: u64) -> Option<u64> {
+        self.windows
+            .iter_mut()
+            .filter_map(|window| window.viewport_held()?.repeat_deadline(now_ns))
+            .min()
+    }
+
+    /// Every press held on a scroll bar stepped once where it is due at
+    /// `now_ns`: the window, and what the step asks of its owner.
+    pub fn scroll_bar_repeat(
+        &mut self,
+        now_ns: u64,
+    ) -> Option<(WindowId, ScrollAxis, ScrollRequest)> {
+        let held = self
+            .windows
+            .iter()
+            .find(|window| window.viewport().is_some_and(RootViewport::held))
+            .map(Window::id)?;
+        self.change_bars(held, |viewport, client, looks, damage| {
+            viewport.repeat(now_ns, client, looks, damage)
+        })
+        .flatten()
+        .map(|(axis, request)| (held, axis, request))
+    }
+
+    /// End any press window `id`'s scroll bars hold, as for a gesture taken
+    /// from it.
+    pub fn let_go_scroll_bars(&mut self, id: WindowId) {
+        let _ = self.change_bars(id, |viewport, client, _, damage| {
+            viewport.let_go(client, damage);
+        });
+    }
+
+    /// Run `change` over window `id`'s scroll bars, laid out against its
+    /// client, marking what it reports changed: `None` for a window with
+    /// none.
+    fn change_bars<T>(
+        &mut self,
+        id: WindowId,
+        change: impl FnOnce(&mut RootViewport, Rect, (Scale, &Theme), &mut Region) -> T,
+    ) -> Option<T> {
+        let scale = self.scale;
+        let mut damage = Region::new();
+        let (out, rebanded) = {
+            let Self { theme, windows, .. } = self;
+            let window = windows.iter_mut().find(|w| w.id() == id)?;
+            let client = window.client_rect();
+            let bounds = window.bounds();
+            let viewport = window.viewport_mut()?;
+            let beside = viewport.beside();
+            let out = change(viewport, client, (scale, theme), &mut damage);
+            let rebanded = viewport.beside() != beside;
+            if !damage.is_empty() {
+                window.bars_changed();
+            }
+            damage.clip(bounds);
+            (out, rebanded)
+        };
+        self.mark_layer_region(id, &damage);
+        if rebanded {
+            self.reband(id);
+        }
+        Some(out)
+    }
+
+    /// Lay window `id`'s frame band out again for bars that now stand
+    /// elsewhere, owing its owner the client a filled place left it.
+    fn reband(&mut self, id: WindowId) {
+        let reframed = self.reframe(id, |window, scale, theme| {
+            window.refresh_band(scale, theme);
+            true
+        });
+        let Some(Reframed::Resized(client)) = reframed else {
+            return;
+        };
+        let Some(state) = self.window(id).map(Window::size_state) else {
+            return;
+        };
+        self.rebanded.retain(|&(owed, _, _)| owed != id);
+        self.rebanded.push((id, state, client));
     }
 
     /// Decorate the window named by `id` with the window-manager-owned frame
@@ -3204,6 +3668,15 @@ impl Compositor {
         self.window(id).map(Window::client_rect)
     }
 
+    /// Each window whose client may have moved since this was last asked, and
+    /// the top left of its client area now, back to front: a window that has
+    /// not moved costs whoever follows the desktop's geometry nothing.
+    pub fn take_client_moves(&mut self) -> impl Iterator<Item = (WindowId, Point)> + '_ {
+        self.windows
+            .iter_mut()
+            .filter_map(|window| Some((window.id(), window.take_client_move()?)))
+    }
+
     /// Bring every window's look in step with `focus`, the window the
     /// [`InputRouter`](crate::InputRouter) gives the keyboard to — `None` for
     /// the desktop:
@@ -3225,9 +3698,13 @@ impl Compositor {
     /// its client, and a shadow is marked only when a step moves it, so
     /// asserting the look already shown costs one walk of the stack.
     pub fn follow_focus(&mut self, focus: Option<WindowId>) {
-        let front = focus
-            .and_then(|id| self.window(id))
-            .map(|window| window.parent().unwrap_or(window.id()));
+        let focused = focus.and_then(|id| self.window(id));
+        let front = focused.map(|window| window.parent().unwrap_or(window.id()));
+        // A family whose attached window holds the keyboard shows its own
+        // window as the one in use, as a hosted desktop's pane does.
+        let carried = focused
+            .filter(|window| window.is_attached())
+            .map(Window::family_root);
         for index in 0..self.windows.len() {
             let Some(window) = self.windows.get_mut(index) else {
                 break;
@@ -3241,7 +3718,7 @@ impl Compositor {
                     TitleBarCommands::Tool | TitleBarCommands::Pane
                 )
             });
-            let active = focus == Some(id) || (palette && in_front);
+            let active = focus == Some(id) || (palette && in_front) || carried == Some(id);
             if window.frame_activation_changes(active) == Some(true)
                 && window.set_frame_active(active)
             {
@@ -3338,17 +3815,6 @@ impl Compositor {
     #[must_use]
     pub fn title_identity_icon_side(&self) -> u32 {
         WindowFrame::identity_icon_side(self.scale, &self.theme)
-    }
-
-    /// Classify the screen `point` against the furniture of the window named
-    /// by `id`, or `None` when the id is unknown or the window has no root
-    /// viewport. This is the furniture hit map: a point on a scrollbar or the
-    /// corner never reads as client.
-    #[must_use]
-    pub fn furniture_hit(&self, id: WindowId, point: Point) -> Option<FurnitureHit> {
-        let window = self.window(id)?;
-        let viewport = window.viewport()?;
-        Some(viewport.hit_test(window.bounds(), point))
     }
 
     /// Classify the screen `point` against the decoration frame of the window
@@ -3579,22 +4045,6 @@ impl Compositor {
         .unwrap_or(false)
     }
 
-    /// Mutate the root viewport of the window named by `id` through `change`,
-    /// marking the window's bounds dirty so the bars recompose. Returns
-    /// `None` for an unknown id or a window with no root viewport.
-    pub fn scroll_root<T>(
-        &mut self,
-        id: WindowId,
-        change: impl FnOnce(&mut RootViewport) -> T,
-    ) -> Option<T> {
-        let index = self.index_of(id)?;
-        let window = self.windows.get_mut(index)?;
-        let bounds = window.bounds();
-        let out = change(window.viewport_mut()?);
-        self.mark_layer(id, bounds);
-        Some(out)
-    }
-
     /// Show `image` as the pointer cursor with its hotspot at `pointer`,
     /// replacing any current cursor, and hand back the image it replaced so a
     /// caller redrawing the cursor every frame can reuse its buffer.
@@ -3780,6 +4230,10 @@ impl Compositor {
     /// screen set aside to encode again wherever the strength its frames hold
     /// changed.
     fn plan_composite(&mut self, encoded: &mut Region) -> Planned {
+        let scale = self.scale;
+        for window in &mut self.windows {
+            window.draw_bars(scale, &self.theme);
+        }
         self.replay_direct_hidden();
         self.settle_content();
         encoded.clear();
@@ -4567,15 +5021,19 @@ impl Compositor {
             return false;
         };
         let before = window.footprint(reach);
+        let spot = placed(window);
         if !change(window) {
             return true;
         }
         let after = window.footprint(reach);
-        if self.route_to_layer(id, kind, [before, after]) {
-            return true;
+        let moved = placed(window) != spot;
+        if !self.route_to_layer(id, kind, [before, after]) {
+            self.mark_layer(id, before);
+            self.mark_layer(id, after);
         }
-        self.mark_layer(id, before);
-        self.mark_layer(id, after);
+        if moved {
+            self.follow_attachments();
+        }
         true
     }
 
@@ -5445,6 +5903,12 @@ impl BandWork {
             stats.add_encoded(self.encoded);
         }
     }
+}
+
+/// Where `window` stands: its top left and its client's, which a window
+/// attached to it follows.
+fn placed(window: &Window) -> (Point, Point) {
+    (window.origin(), window.client_rect().origin)
 }
 
 /// The output pixels a change to `area` of a `desktop`-sized screen reaches

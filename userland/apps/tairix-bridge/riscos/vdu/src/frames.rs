@@ -13,7 +13,7 @@
 use tairix_riscos_kernel::byte::var;
 use tairix_riscos_kernel::os::{Fail, Os, Regs, Unwind};
 
-use crate::state::{read, with};
+use crate::state::read;
 
 /// The vertical sync event.
 const VSYNC_EVENT: u32 = 4;
@@ -200,14 +200,20 @@ pub(crate) fn deadline(os: &mut Os<'_>) -> Option<u64> {
     .flatten()
 }
 
-/// `OS_Byte` 19: waits for the next frame.
-pub(crate) fn wait_for_frame(os: &mut Os<'_>) -> Result<(), Fail> {
+/// When the screen's next frame begins on the monotonic clock.
+pub(crate) fn next_frame(os: &mut Os<'_>) -> u64 {
     let now = os.now();
-    let at = with(os, |vdu, _| {
+    read(os, |vdu, _| {
         let rate = vdu.screen.frame_rate;
         let next = vdu.frames.whole(now, rate).saturating_add(1);
-        Ok(vdu.frames.time_of(next, rate))
-    })?;
+        vdu.frames.time_of(next, rate)
+    })
+    .unwrap_or_else(|| tairix_riscos_kernel::output::next_tick(os))
+}
+
+/// `OS_Byte` 19: waits for the next frame.
+pub(crate) fn wait_for_frame(os: &mut Os<'_>) -> Result<(), Fail> {
+    let at = next_frame(os);
     os.wait_until(at)
 }
 

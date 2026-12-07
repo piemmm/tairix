@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use tairix_colour::Rgb;
 use tairix_riscos_kernel::os::{len32, Entry, Fail, Os, Regs};
-use tairix_riscos_kernel::swi::colour_trans::{CURRENT, SPRITE_POINTER};
+use tairix_riscos_kernel::swi::colour_trans::{CURRENT, SPRITE_POINTER, TRANSFER_FUNCTION};
 
 use super::matching::{default_256_match, Look};
 use super::palettes::{self, Against};
@@ -21,7 +21,7 @@ use crate::inverse::GUARD;
 /// RISC OS 5 ignores bit 1, the current palette for a sprite with none.
 mod flag {
     /// R6 and R7 give a transfer function for each source colour.
-    pub(super) const TRANSFER: u32 = 1 << 2;
+    pub(super) const TRANSFER: u32 = super::TRANSFER_FUNCTION;
     /// A deep destination is given its pixels, two or four bytes each.
     pub(super) const WIDE: u32 = 1 << 4;
     /// The table's form, in the top byte.

@@ -8,6 +8,7 @@
 //! on into.
 
 use tairix_riscos_arm::mmu::PAGE_SIZE;
+use tairix_riscos_kernel::desktop::DesktopScreen;
 use tairix_riscos_kernel::memory::handler_reason as reason;
 use tairix_riscos_kernel::memory::{AreaFlags, Bits, Create};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
@@ -15,6 +16,7 @@ use tairix_vdu::mode::Flags;
 
 use crate::canvas::Canvas;
 use crate::mode::Format;
+use crate::select::Spec;
 use crate::state::read;
 
 pub(crate) use tairix_riscos_kernel::memory::SCREEN as AREA;
@@ -67,6 +69,25 @@ pub(crate) struct Screen {
     /// And where the screen's memory lies, as a mode change or the area
     /// moved does.
     pub(crate) laid_out: u32,
+    /// Set while it shows the desktop's mode, as a Wimp task's context
+    /// sees it.
+    pub(crate) desktop: Option<Detached>,
+    /// Out of sight until it is next written to, as a command window waits
+    /// for its first output.
+    pub(crate) hidden: bool,
+}
+
+/// A screen showing the desktop's mode: it holds no pixels, since a Wimp
+/// task draws only into its windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Detached {
+    /// The desktop whose mode it shows.
+    pub(crate) screen: DesktopScreen,
+    /// The mode it had before, which it takes again once its task is gone
+    /// and it is written to.
+    pub(crate) own: Spec,
+    /// Its task is gone.
+    pub(crate) lapsed: bool,
 }
 
 impl Screen {
@@ -88,22 +109,29 @@ impl Screen {
         (n - 1) * self.bank_bytes()
     }
 
-    /// The screen the drivers write, as they write it.
-    pub(crate) const fn canvas(&self) -> Canvas {
-        Canvas {
+    /// The screen the drivers write, as they write it; none for one that
+    /// holds no pixels.
+    pub(crate) const fn canvas(&self) -> Option<Canvas> {
+        if self.desktop.is_some() {
+            return None;
+        }
+        Some(Canvas {
             start: self.base + self.vdu_start,
             line: self.format.line_length(),
             width: self.format.width(),
             height: self.format.height(),
             log2_bpc: self.format.log2_bpc(),
-        }
+        })
     }
 
     /// The screen shown, as the display reads it.
-    pub(crate) const fn shown(&self) -> Canvas {
-        Canvas {
-            start: self.base + self.display_start,
-            ..self.canvas()
+    pub(crate) const fn shown(&self) -> Option<Canvas> {
+        match self.canvas() {
+            Some(canvas) => Some(Canvas {
+                start: self.base + self.display_start,
+                ..canvas
+            }),
+            None => None,
         }
     }
 
@@ -121,7 +149,7 @@ impl Screen {
     /// Whether whole-screen text scrolls by moving the screen: not in
     /// Teletext, whose page the drivers redraw.
     pub(crate) const fn hardware_scrolls(&self) -> bool {
-        !self.format.has(Flags::TELETEXT)
+        self.desktop.is_none() && !self.format.has(Flags::TELETEXT)
     }
 
     /// Moves both screens' starts a text row of `lines` pixel lines, up or
@@ -187,7 +215,7 @@ impl Screen {
     /// screen starts in, whole pages.
     pub(crate) const fn needed(&self) -> u32 {
         let bytes = self.bank_bytes();
-        if bytes == 0 {
+        if bytes == 0 || self.desktop.is_some() {
             return 0;
         }
         let furthest = if self.vdu_start > self.display_start {

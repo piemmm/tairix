@@ -191,11 +191,6 @@ impl Source {
         })
     }
 
-    /// The rows read, from the top.
-    pub(crate) fn rows(&self) -> Range<u32> {
-        self.rows.clone()
-    }
-
     /// Row `row`'s bytes, the top row nought; none for a row not read.
     pub(crate) fn image_row(&self, row: u32) -> &[u8] {
         held(&self.image, self.stride, row, &self.rows)

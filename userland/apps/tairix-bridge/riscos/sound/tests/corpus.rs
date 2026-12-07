@@ -28,6 +28,7 @@ fn kernel() -> Kernel {
         modules: &MODULES,
         zone: tairix_tz::Zone::UTC,
         desktop_font: tairix_riscos_kernel::desktop::DesktopFont::SHIPPED,
+        desktop_screen: tairix_riscos_kernel::desktop::DesktopScreen::REFERENCE,
         pressure: &tairix_reclaim::pressure::Unpressured,
         log: &tairix_log::DiscardSink,
         cache_key: tairix_hash::HashSeed::UNKEYED,

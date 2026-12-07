@@ -23,8 +23,9 @@ use tairix_abi::switchboard_ipc::{
 use tairix_abi::sysinfo::CACHE_LABEL_MAX;
 use tairix_abi::window_ipc::{
     AppBar, AppBarClick, AppMenu, AppMenuEntry, AppMenuEntryText, AppMenuItem, AppMenuItemId,
-    AppMenuLabel, AppMenuRow, AppMenuSymbol, ClipboardKind, CursorShape, MenuRefusal,
-    PointerAction, ToolOver, WindowEvent, WindowRegion,
+    AppMenuLabel, AppMenuRow, AppMenuSymbol, ClipboardKind, CursorShape, LayerDepth, MenuRefusal,
+    PointerAction, ScrollBarPlace, ScrollBars, ScrollSpan, StackPlace, ToolOver, WindowEvent,
+    WindowFurniture, WindowRegion,
 };
 use tairix_abi::{
     manifest_header, AppIdentity as AttestedApp, AppInfoHeader, DriverError, Errno, ProcId,
@@ -9421,23 +9422,12 @@ fn the_window_host_relays_a_declaration_and_its_withdrawal() {
     let mut apps = AppBarService::new();
     let owner = window_owner(1);
     {
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut comp,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut apps,
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut NoGallery,
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut unserved = Unserved::new();
+        let mut host = unserved.host(
+            (&mut shell, &mut comp, &mut windows),
+            &mut picker,
+            &mut apps,
+        );
         tairix_window::WindowHost::app_bar_declared(&mut host, owner, &app_bar(AppBarClick::Open))
             .expect("the session lists it");
         tairix_window::WindowHost::app_bar_withdrawn(&mut host, window_owner(9));
@@ -9448,23 +9438,12 @@ fn the_window_host_relays_a_declaration_and_its_withdrawal() {
         "withdrawing a presence nobody declared changes nothing"
     );
     {
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut comp,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut apps,
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut NoGallery,
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut unserved = Unserved::new();
+        let mut host = unserved.host(
+            (&mut shell, &mut comp, &mut windows),
+            &mut picker,
+            &mut apps,
+        );
         tairix_window::WindowHost::app_bar_withdrawn(&mut host, owner);
     }
     assert!(apps.declaration(owner).is_none());
@@ -10606,22 +10585,14 @@ fn the_window_host_hands_on_only_a_documents_folder_its_manifest_names() {
             .expect("an identity")
     };
     let owner = window_owner(1);
+    let mut unserved = Unserved::new();
     let mut host = ShellWindowHost {
-        shell: &mut shell,
-        compositor: &mut comp,
-        windows: &mut windows,
-        picker: &mut picker,
-        apps: &mut apps,
-        menu: &mut MenuChain::new(),
-        seat_held: false,
-        screensaver: None,
-        relay: &mut RefusingRelay,
-        wallpapers: &mut NoGallery,
-        cursor_sets: &[],
-        clipboard: &mut crate::clipboard::NoClipboard,
-        authorise: None,
         documents: &mut manifests,
-        riscos: &mut crate::riscos::NoRiscOs::default(),
+        ..unserved.host(
+            (&mut shell, &mut comp, &mut windows),
+            &mut picker,
+            &mut apps,
+        )
     };
     let mut ask = |app: Option<&tairix_abi::AppIdentity>| {
         tairix_window::WindowHost::documents_folder_requested(&mut host, 5, owner, app)
@@ -17416,6 +17387,13 @@ fn desktop_info_reports_compositor_state() {
     assert_eq!(info.scale_percent(), 200);
     assert_eq!(info.screen_width_px(), 1920);
     assert_eq!(info.screen_height_px(), 1080);
+    let work = shell.work_area(&comp);
+    assert_eq!(
+        (info.work_width_px(), info.work_height_px()),
+        (work.width, work.height),
+        "the screen less the taskbar"
+    );
+    assert!(info.work_height_px() < 1080, "the taskbar takes some of it");
     assert_eq!(info.appearance(), Appearance::Light);
     assert_eq!(
         Some(info.refresh()),
@@ -17455,23 +17433,12 @@ fn desktop_info_reports_compositor_state() {
     let mut picker = SessionPicker::new(TreeSource::fixture);
     let mut apps = AppBarService::new();
     let mut windows = SessionWindows::new();
-    let mut host = ShellWindowHost {
-        shell: &mut shell,
-        compositor: &mut comp,
-        windows: &mut windows,
-        picker: &mut picker,
-        apps: &mut apps,
-        menu: &mut MenuChain::new(),
-        seat_held: false,
-        screensaver: None,
-        relay: &mut RefusingRelay,
-        wallpapers: &mut NoGallery,
-        cursor_sets: &[],
-        clipboard: &mut crate::clipboard::NoClipboard,
-        authorise: None,
-        documents: &mut crate::documents::NoDocuments,
-        riscos: &mut crate::riscos::NoRiscOs::default(),
-    };
+    let mut unserved = Unserved::new();
+    let mut host = unserved.host(
+        (&mut shell, &mut comp, &mut windows),
+        &mut picker,
+        &mut apps,
+    );
 
     // What an application is actually handed, whole: the record is one
     // value, so comparing it field by field could miss a field added
@@ -17508,9 +17475,68 @@ pub(crate) fn whole(mode: &DisplayMode) -> DamageList {
     DamageList::new(&[DamageRect::full(mode)]).expect("a non-empty frame")
 }
 
+/// The parts of a [`ShellWindowHost`] a test does not look at, held so a
+/// host can borrow them for as long as the test needs it: the one place a
+/// test host is assembled, so a part the bridge gains is added once.
+pub(crate) struct Unserved {
+    menu: MenuChain,
+    relay: RefusingRelay,
+    gallery: NoGallery,
+    clipboard: crate::clipboard::NoClipboard,
+    documents: crate::documents::NoDocuments,
+    riscos: crate::riscos::NoRiscOs,
+    manifests: BundleIndex,
+}
+
+impl Unserved {
+    pub(crate) fn new() -> Self {
+        Self {
+            menu: MenuChain::new(),
+            relay: RefusingRelay,
+            gallery: NoGallery,
+            clipboard: crate::clipboard::NoClipboard,
+            documents: crate::documents::NoDocuments,
+            riscos: crate::riscos::NoRiscOs::default(),
+            manifests: BundleIndex::new(),
+        }
+    }
+
+    /// A bridge over the parts a test names, with the seat free and every
+    /// other part absent or refusing.
+    pub(crate) fn host<'a>(
+        &'a mut self,
+        (shell, compositor, windows): (
+            &'a mut DesktopShell,
+            &'a mut Compositor,
+            &'a mut SessionWindows,
+        ),
+        picker: &'a mut dyn crate::picker::PickerSlot,
+        apps: &'a mut dyn crate::apps::AppBarBridge,
+    ) -> ShellWindowHost<'a> {
+        ShellWindowHost {
+            shell,
+            compositor,
+            windows,
+            picker,
+            apps,
+            menu: &mut self.menu,
+            seat_held: false,
+            screensaver: None,
+            relay: &mut self.relay,
+            wallpapers: &mut self.gallery,
+            cursor_sets: &[],
+            clipboard: &mut self.clipboard,
+            authorise: None,
+            documents: &mut self.documents,
+            riscos: &mut self.riscos,
+            manifests: &self.manifests,
+        }
+    }
+}
+
 /// Run `body` against a [`ShellWindowHost`] built over `shell`, `comp` and
 /// `windows`, so a test drives the very bridge the serve loop drives.
-fn with_window_host<R>(
+pub(crate) fn with_window_host<R>(
     shell: &mut DesktopShell,
     comp: &mut Compositor,
     windows: &mut SessionWindows,
@@ -17518,24 +17544,8 @@ fn with_window_host<R>(
 ) -> R {
     let mut picker = SessionPicker::new(TreeSource::fixture);
     let mut apps = AppBarService::new();
-    let mut host = ShellWindowHost {
-        shell,
-        compositor: comp,
-        windows,
-        picker: &mut picker,
-        apps: &mut apps,
-        menu: &mut MenuChain::new(),
-        seat_held: false,
-        screensaver: None,
-        relay: &mut RefusingRelay,
-        wallpapers: &mut NoGallery,
-        cursor_sets: &[],
-        clipboard: &mut crate::clipboard::NoClipboard,
-        authorise: None,
-        documents: &mut crate::documents::NoDocuments,
-        riscos: &mut crate::riscos::NoRiscOs::default(),
-    };
-    body(&mut host)
+    let mut unserved = Unserved::new();
+    body(&mut unserved.host((shell, comp, windows), &mut picker, &mut apps))
 }
 
 /// A served parent window (channel id 1) plus a popup (channel id 2) at
@@ -17708,6 +17718,645 @@ fn a_tool_window_is_framed_off_the_taskbar_and_leaves_the_keyboard_alone() {
     );
 }
 
+/// The moves owed since the last take.
+fn owed_moves(windows: &mut SessionWindows) -> Vec<WindowEvent> {
+    windows
+        .take_owed_events()
+        .into_iter()
+        .filter(|event| matches!(event, WindowEvent::Moved { .. }))
+        .collect()
+}
+
+#[test]
+fn a_window_moved_by_the_desktop_is_told_the_distance_and_never_its_owner_s_own_move() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    let (parent, _) = open_parent_and_popup(&mut shell, &mut comp, &mut windows, (0, 0), (8, 8));
+    windows.owe_moves(&mut comp);
+    assert_eq!(owed_moves(&mut windows), [], "where it opened is not told");
+    let client = |comp: &Compositor| comp.window_client_rect(parent).expect("shown").origin;
+    let start = client(&comp);
+    let move_by =
+        |shell: &mut DesktopShell, comp: &mut Compositor, windows: &mut SessionWindows, dx, dy| {
+            with_window_host(shell, comp, windows, |host| {
+                host.window_move_requested(1, dx, dy)
+            })
+        };
+    assert_eq!(move_by(&mut shell, &mut comp, &mut windows, 40, 30), Ok(()));
+    assert_eq!(
+        client(&comp),
+        Point::new(start.x + 40, start.y + 30),
+        "its owner's move made"
+    );
+    windows.owe_moves(&mut comp);
+    assert_eq!(owed_moves(&mut windows), [], "and not told it");
+    let bounds = comp.window(parent).expect("shown").bounds();
+    assert!(comp.move_window(
+        parent,
+        Point::new(bounds.origin.x - 25, bounds.origin.y + 10)
+    ));
+    windows.owe_moves(&mut comp);
+    assert_eq!(
+        owed_moves(&mut windows),
+        [WindowEvent::Moved {
+            window_id: 1,
+            dx: -25,
+            dy: 10,
+        }],
+        "the desktop's move told as its distance"
+    );
+    windows.owe_moves(&mut comp);
+    assert_eq!(owed_moves(&mut windows), [], "once");
+    assert_eq!(
+        move_by(&mut shell, &mut comp, &mut windows, -100_000, -100_000),
+        Ok(())
+    );
+    let work_area = shell.work_area(&comp);
+    let bounds = comp.window(parent).expect("shown").bounds();
+    assert_eq!(bounds.origin, work_area.origin, "kept on the work area");
+    windows.owe_moves(&mut comp);
+    assert_eq!(
+        owed_moves(&mut windows),
+        [],
+        "how far it went told nothing either"
+    );
+}
+
+/// Open and map top-level window `id` of `owner`'s.
+fn open_mapped(host: &mut ShellWindowHost<'_>, owner: u8, id: u64) {
+    let mode = served_mode(64, 48);
+    assert_eq!(
+        host.window_opened(window_owner(owner), id, &mode, "Window", resizable_sizing()),
+        Ok(())
+    );
+    assert_eq!(
+        host.window_presented(id, &mode, &vec![0u8; 64 * 48 * 4], &whole(&mode)),
+        Ok(FrameUse::Read)
+    );
+}
+
+/// The restack reports owed since the last walk, taken.
+fn owed_restacks(windows: &mut SessionWindows, comp: &Compositor) -> Vec<(u64, u32, bool)> {
+    windows.owe_restacks(comp);
+    windows
+        .take_owed_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            WindowEvent::Restacked {
+                window_id,
+                depth,
+                moved,
+            } => Some((window_id, depth, moved)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn each_window_is_told_where_it_stands_among_its_owner_s_and_never_another_s() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    // Back to front: 1 and 2 are one owner's, 3 another's, 4 the first's.
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        for (owner, id) in [(1, 1), (1, 2), (2, 3), (1, 4)] {
+            open_mapped(host, owner, id);
+        }
+    });
+    assert_eq!(
+        owed_restacks(&mut windows, &comp),
+        [(4, 0, true), (3, 0, true), (2, 1, true), (1, 2, true)],
+        "every window's first place, front to back, another owner's never counted"
+    );
+    assert_eq!(owed_restacks(&mut windows, &comp), [], "once");
+
+    // The user raising another application's window changes no window's
+    // place among its own owner's but that window's own.
+    let third = windows.wm_id(3).expect("live");
+    assert!(comp.raise(third));
+    assert_eq!(owed_restacks(&mut windows, &comp), [(3, 0, true)]);
+
+    // The user raising one of the first owner's: it is told it was moved,
+    // the two it went in front of that they were not.
+    let first = windows.wm_id(1).expect("live");
+    assert!(comp.raise(first));
+    assert_eq!(
+        owed_restacks(&mut windows, &comp),
+        [(1, 0, true), (4, 1, false), (2, 2, false)]
+    );
+
+    // Closing one tells the window that stood behind it.
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        host.window_closed(4);
+    });
+    assert_eq!(owed_restacks(&mut windows, &comp), [(2, 1, false)]);
+}
+
+#[test]
+fn an_owner_restacks_its_windows_among_its_own_never_over_another_application_s() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    // Back to front: 1, then another owner's 3, then 2.
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        for (owner, id) in [(1, 1), (2, 3), (1, 2)] {
+            open_mapped(host, owner, id);
+        }
+    });
+    let _ = owed_restacks(&mut windows, &comp);
+    let restack = |shell: &mut DesktopShell,
+                   comp: &mut Compositor,
+                   windows: &mut SessionWindows,
+                   (id, anchor): (u64, u64),
+                   place| {
+        with_window_host(shell, comp, windows, |host| {
+            host.window_restack_requested(id, anchor, place)
+        })
+    };
+    let order = |comp: &Compositor, windows: &SessionWindows| -> Vec<u64> {
+        comp.stacking()
+            .filter_map(|(wm, _)| windows.ipc_id(wm))
+            .collect()
+    };
+    assert_eq!(order(&comp, &windows), [1, 3, 2]);
+
+    // Lifting 1 to in front of 2 would bring it over another application's.
+    assert_eq!(
+        restack(
+            &mut shell,
+            &mut comp,
+            &mut windows,
+            (1, 2),
+            StackPlace::InFront
+        ),
+        Err(Errno::PermissionDenied)
+    );
+    assert_eq!(
+        restack(
+            &mut shell,
+            &mut comp,
+            &mut windows,
+            (1, 2),
+            StackPlace::Behind
+        ),
+        Err(Errno::PermissionDenied),
+        "directly behind it as much"
+    );
+    assert_eq!(order(&comp, &windows), [1, 3, 2], "and nothing moved");
+    assert_eq!(owed_restacks(&mut windows, &comp), []);
+
+    // Lowering 2 under it is the owner's to do, and told as any change is.
+    assert_eq!(
+        restack(
+            &mut shell,
+            &mut comp,
+            &mut windows,
+            (2, 1),
+            StackPlace::Behind
+        ),
+        Ok(())
+    );
+    assert_eq!(order(&comp, &windows), [2, 1, 3]);
+    assert_eq!(
+        owed_restacks(&mut windows, &comp),
+        [(1, 0, false), (2, 1, true)]
+    );
+
+    // And once its windows are together it arranges them as it likes.
+    assert_eq!(
+        restack(
+            &mut shell,
+            &mut comp,
+            &mut windows,
+            (2, 1),
+            StackPlace::InFront
+        ),
+        Ok(())
+    );
+    assert_eq!(order(&comp, &windows), [1, 2, 3]);
+    assert_eq!(
+        restack(
+            &mut shell,
+            &mut comp,
+            &mut windows,
+            (9, 1),
+            StackPlace::InFront
+        ),
+        Err(Errno::NotFound),
+        "a window it does not have"
+    );
+}
+
+#[test]
+fn nothing_is_restacked_while_the_seat_is_held() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        open_mapped(host, 1, 1);
+        open_mapped(host, 1, 2);
+        host.seat_held = true;
+        assert_eq!(
+            host.window_restack_requested(2, 1, StackPlace::Behind),
+            Err(Errno::SeatBusy)
+        );
+    });
+}
+
+/// Scroll bars down a window: 2000 pixels of content shown from the top.
+const fn tall_bars(place: ScrollBarPlace) -> ScrollBars {
+    ScrollBars {
+        place,
+        vertical: Some(ScrollSpan {
+            content: 2000,
+            offset: 0,
+            line: 16,
+        }),
+        horizontal: None,
+        repeats: true,
+    }
+}
+
+#[test]
+fn a_restored_window_s_bars_widen_its_frame_and_its_client_keeps_its_size() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        open_mapped(host, 1, 1);
+    });
+    let wm = windows.wm_id(1).expect("live");
+    let before = comp.window(wm).expect("live").bounds();
+    let _ = windows.take_owed_events();
+    let declared = with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        host.scroll_bars_declared(1, &tall_bars(ScrollBarPlace::Beside))
+    });
+    assert_eq!(declared, Ok(()));
+    let after = comp.window(wm).expect("live").bounds();
+    assert!(after.width > before.width, "the frame holds the bar");
+    assert_eq!(comp.window_client_rect(wm).map(|c| c.width), Some(64));
+    assert!(
+        !windows
+            .take_owed_events()
+            .iter()
+            .any(|event| matches!(event, WindowEvent::Resized { .. })),
+        "and the window is told nothing of a size"
+    );
+}
+
+#[test]
+fn a_maximized_window_keeps_its_place_and_is_told_the_client_its_bars_leave() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        open_mapped(host, 1, 1);
+    });
+    let wm = windows.wm_id(1).expect("live");
+    let work_area = shell.work_area(&comp);
+    assert!(comp
+        .set_window_size_state(wm, tairix_controls::WindowSizeState::Maximized, work_area)
+        .is_some());
+    let filled = comp.window(wm).expect("live").bounds();
+    let client = comp.window_client_rect(wm).expect("decorated");
+    let _ = windows.take_owed_events();
+    let declared = with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        host.scroll_bars_declared(1, &tall_bars(ScrollBarPlace::Beside))
+    });
+    assert_eq!(declared, Ok(()));
+    assert_eq!(
+        comp.window(wm).expect("live").bounds(),
+        filled,
+        "its place kept"
+    );
+    let narrowed = comp.window_client_rect(wm).expect("decorated");
+    assert!(narrowed.width < client.width);
+    assert!(windows.take_owed_events().contains(&WindowEvent::Resized {
+        window_id: 1,
+        width_px: narrowed.width,
+        height_px: narrowed.height,
+        state: tairix_controls::WindowSizeState::Maximized,
+    }));
+}
+
+#[test]
+fn a_maximized_window_whose_bars_moved_under_a_press_is_told_its_client_when_it_ends() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        open_mapped(host, 1, 1);
+        assert_eq!(
+            host.scroll_bars_declared(1, &tall_bars(ScrollBarPlace::Over)),
+            Ok(())
+        );
+    });
+    let wm = windows.wm_id(1).expect("live");
+    let work_area = shell.work_area(&comp);
+    assert!(comp
+        .set_window_size_state(wm, tairix_controls::WindowSizeState::Maximized, work_area)
+        .is_some());
+    let client = comp.window_client_rect(wm).expect("decorated");
+    let bar = comp
+        .window(wm)
+        .and_then(tairix_wm::Window::viewport)
+        .and_then(|viewport| viewport.layout(client).vertical)
+        .expect("a bar");
+    let _ = shell.handle(moved(bar.left() + 4, bar.bottom() - 20), &mut comp, 0);
+    let _ = shell.handle(PRIMARY_PRESS, &mut comp, 0);
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        assert_eq!(
+            host.scroll_bars_declared(1, &tall_bars(ScrollBarPlace::Beside)),
+            Ok(())
+        );
+    });
+    let _ = windows.take_owed_events();
+    let _ = shell.handle(PRIMARY_RELEASE, &mut comp, 0);
+    windows.owe_rebanded(&mut comp);
+    let narrowed = comp.window_client_rect(wm).expect("decorated");
+    assert!(narrowed.width < client.width);
+    assert_eq!(
+        windows.take_owed_events(),
+        [WindowEvent::Resized {
+            window_id: 1,
+            width_px: narrowed.width,
+            height_px: narrowed.height,
+            state: tairix_controls::WindowSizeState::Maximized,
+        }]
+    );
+}
+
+#[test]
+fn a_close_its_application_does_not_support_is_pressed_to_no_end() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        open_mapped(host, 1, 1);
+    });
+    let wm = windows.wm_id(1).expect("live");
+    let declared = with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        host.furniture_declared(
+            1,
+            WindowFurniture {
+                closes: false,
+                ..WindowFurniture::ALL
+            },
+        )
+    });
+    assert_eq!(declared, Ok(()));
+    let bounds = comp.window(wm).expect("live").bounds();
+    let scale = comp.scale();
+    let frame = comp.window_frame(wm).expect("decorated");
+    let band = frame.layout(bounds, scale, comp.theme()).title_bar;
+    let close = frame
+        .title_bar()
+        .layout(band, scale, comp.theme())
+        .controls()
+        .iter()
+        .find(|(kind, _)| *kind == WindowControlKind::Close)
+        .expect("its slot kept")
+        .1
+        .center();
+    let _ = shell.handle(moved(close.x, close.y), &mut comp, 0);
+    let _ = shell.handle(PRIMARY_PRESS, &mut comp, 0);
+    let released = shell.handle(PRIMARY_RELEASE, &mut comp, 0);
+    assert!(
+        !matches!(
+            released,
+            crate::ShellOutcome::WindowManager(InputResponse::WindowControl { .. })
+        ),
+        "{released:?}"
+    );
+}
+
+#[test]
+fn a_window_without_a_title_band_keeps_its_client_and_loses_the_band() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        open_mapped(host, 1, 1);
+    });
+    let wm = windows.wm_id(1).expect("live");
+    let titled = comp.window(wm).expect("live").bounds();
+    let declared = with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        host.furniture_declared(
+            1,
+            WindowFurniture {
+                titled: false,
+                ..WindowFurniture::ALL
+            },
+        )
+    });
+    assert_eq!(declared, Ok(()));
+    let bare = comp.window(wm).expect("live").bounds();
+    assert!(bare.height < titled.height);
+    assert_eq!(
+        comp.window_client_rect(wm).map(|client| client.height),
+        Some(48)
+    );
+}
+
+#[test]
+fn a_window_with_no_frame_has_nowhere_to_hold_bars() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    let refused = with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        assert_eq!(
+            host.layer_opened(
+                window_owner(1),
+                2,
+                &served_mode(32, 32),
+                40,
+                40,
+                LayerDepth::Above,
+            ),
+            Ok(())
+        );
+        host.scroll_bars_declared(2, &tall_bars(ScrollBarPlace::Over))
+    });
+    assert_eq!(refused, Err(Errno::NotSupported));
+}
+
+#[test]
+fn a_layer_surface_s_own_placement_is_never_told_it_as_a_move_or_a_place() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        open_mapped(host, 1, 1);
+        assert_eq!(
+            host.layer_opened(
+                window_owner(1),
+                2,
+                &served_mode(32, 32),
+                40,
+                40,
+                LayerDepth::Above,
+            ),
+            Ok(())
+        );
+    });
+    windows.owe_moves(&mut comp);
+    let _ = owed_restacks(&mut windows, &comp);
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        assert_eq!(host.layer_placed(2, 90, 70, LayerDepth::Below), Ok(()));
+    });
+    windows.owe_moves(&mut comp);
+    let told = windows.take_owed_events();
+    assert!(
+        !told.iter().any(|event| event.window_id() == Some(2)),
+        "{told:?}"
+    );
+    assert_eq!(
+        owed_restacks(&mut windows, &comp),
+        [],
+        "nor its owner's window told the surface as a neighbour"
+    );
+}
+
+#[test]
+fn a_second_layer_surface_leaves_the_first_placed_by_depth() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        for (owner, window_id, x) in [(1, 2, 40), (2, 3, 200)] {
+            assert_eq!(
+                host.layer_opened(
+                    window_owner(owner),
+                    window_id,
+                    &served_mode(32, 32),
+                    x,
+                    40,
+                    LayerDepth::Above,
+                ),
+                Ok(())
+            );
+        }
+    });
+    windows.owe_moves(&mut comp);
+    let _ = owed_restacks(&mut windows, &comp);
+    let _ = windows.take_owed_events();
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        assert_eq!(host.layer_placed(2, 90, 70, LayerDepth::Below), Ok(()));
+    });
+    windows.owe_moves(&mut comp);
+    let told = windows.take_owed_events();
+    assert!(
+        !told
+            .iter()
+            .any(|event| matches!(event.window_id(), Some(2 | 3))),
+        "{told:?}"
+    );
+    assert_eq!(owed_restacks(&mut windows, &comp), []);
+}
+
+/// Whether an attached-window refusal was recorded against the process the
+/// kernel attests rather than only the name a bar slot shows.
+struct NamesProcess(core::sync::atomic::AtomicBool);
+
+impl Sink for NamesProcess {
+    fn write_event(&self, event: &Event<'_>) {
+        let process = event.fields.iter().find(|field| field.key == "process");
+        let named = process.is_some_and(|field| {
+            matches!(field.value, tairix_log::FieldValue::Str(hex)
+                if hex.len() == tairix_abi::PROC_ID_HEX_LEN)
+        });
+        if event.id == crate::windows::ATTACHED_REFUSED && named {
+            self.0.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[test]
+fn a_refused_attached_window_is_recorded_against_the_attested_process() {
+    static NAMED: NamesProcess = NamesProcess(core::sync::atomic::AtomicBool::new(false));
+    let mut shell = shell_audited(TaskbarConfig::bottom_bar(1920, 1080), &NAMED);
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    let refused = with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        host.foreign_desktop_admitted(window_owner(1), None)
+    });
+    assert_eq!(refused, Err(Errno::PermissionDenied));
+    assert!(NAMED.0.load(core::sync::atomic::Ordering::Relaxed));
+}
+
+#[test]
+fn a_window_the_user_carries_or_fills_the_screen_with_is_not_moved_by_its_owner() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    let (parent, _) = open_parent_and_popup(&mut shell, &mut comp, &mut windows, (0, 0), (8, 8));
+    let refused = with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        host.seat_held = true;
+        host.window_move_requested(1, 10, 10)
+    });
+    assert_eq!(refused, Err(Errno::SeatBusy), "the seat held");
+    let work_area = shell.work_area(&comp);
+    assert!(comp
+        .set_window_size_state(
+            parent,
+            tairix_controls::WindowSizeState::Maximized,
+            work_area
+        )
+        .is_some());
+    let refused = with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        host.window_move_requested(1, 10, 10)
+    });
+    assert_eq!(refused, Err(Errno::Busy), "filling the work area");
+}
+
+#[test]
+fn a_window_the_user_is_moving_is_not_moved_by_its_owner() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        open_mapped(host, 1, 1);
+        open_mapped(host, 2, 2);
+    });
+    let carried = windows.wm_id(1).expect("live");
+    let client = comp.window_client_rect(carried).expect("decorated");
+    let at = Point::new(client.left() + 10, client.top() + 10);
+    comp.raise(carried);
+    let _ = shell.handle(moved(at.x, at.y), &mut comp, 0);
+    let _ = shell.handle(PRIMARY_PRESS, &mut comp, 0);
+    assert!(shell.begin_move(&comp));
+    assert_eq!(shell.router().wm().moving(), Some(carried));
+    let (refused, other) = with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        (
+            host.window_move_requested(1, 10, 10),
+            host.window_move_requested(2, 10, 10),
+        )
+    });
+    assert_eq!(refused, Err(Errno::SeatBusy));
+    assert_eq!(other, Ok(()), "only the carried window is the user's");
+}
+
+#[test]
+fn a_window_the_user_is_resizing_is_not_moved_by_its_owner() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        open_mapped(host, 1, 1);
+    });
+    let resized = windows.wm_id(1).expect("live");
+    let bounds = comp.window(resized).expect("live").bounds();
+    let edge = Point::new(bounds.right() - 1, bounds.top() + 4);
+    let _ = shell.handle(moved(edge.x, edge.y), &mut comp, 0);
+    let _ = shell.handle(PRIMARY_PRESS, &mut comp, 0);
+    assert_eq!(shell.router().wm().resizing(), Some(resized));
+    let refused = with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        host.window_move_requested(1, 10, 10)
+    });
+    assert_eq!(refused, Err(Errno::SeatBusy));
+}
+
 #[test]
 fn a_tool_window_torn_out_under_a_held_press_follows_it_and_reports_its_moves() {
     let mut shell = shell();
@@ -17860,22 +18509,14 @@ fn no_tool_window_opens_while_the_seat_is_held() {
     };
     let mut picker = SessionPicker::new(TreeSource::fixture);
     let mut apps = AppBarService::new();
+    let mut unserved = Unserved::new();
     let mut host = ShellWindowHost {
-        shell: &mut shell,
-        compositor: &mut comp,
-        windows: &mut windows,
-        picker: &mut picker,
-        apps: &mut apps,
-        menu: &mut MenuChain::new(),
         seat_held: true,
-        screensaver: None,
-        relay: &mut RefusingRelay,
-        wallpapers: &mut NoGallery,
-        cursor_sets: &[],
-        clipboard: &mut crate::clipboard::NoClipboard,
-        authorise: None,
-        documents: &mut crate::documents::NoDocuments,
-        riscos: &mut crate::riscos::NoRiscOs::default(),
+        ..unserved.host(
+            (&mut shell, &mut comp, &mut windows),
+            &mut picker,
+            &mut apps,
+        )
     };
     assert_eq!(host.tool_opened(3, &spec), Err(Errno::SeatBusy));
     assert_eq!(host.windows.wm_id(3), None);
@@ -18036,22 +18677,14 @@ fn no_application_menu_opens_under_a_carried_drag() {
         AppMenuSymbol::Open,
     )))
     .expect("fits");
+    let mut unserved = Unserved::new();
     let mut host = ShellWindowHost {
-        shell: &mut shell,
-        compositor: &mut comp,
-        windows: &mut windows,
-        picker: &mut picker,
-        apps: &mut apps,
         menu: &mut menu,
-        seat_held: false,
-        screensaver: None,
-        relay: &mut RefusingRelay,
-        wallpapers: &mut NoGallery,
-        cursor_sets: &[],
-        clipboard: &mut crate::clipboard::NoClipboard,
-        authorise: None,
-        documents: &mut crate::documents::NoDocuments,
-        riscos: &mut crate::riscos::NoRiscOs::default(),
+        ..unserved.host(
+            (&mut shell, &mut comp, &mut windows),
+            &mut picker,
+            &mut apps,
+        )
     };
     let anchor = WindowRegion::new(0, 0, 10, 10).expect("an anchor");
     assert_eq!(host.menu_open_requested(1, 5, anchor, &rows), Ok(()));
@@ -19986,7 +20619,7 @@ fn the_prompt_dims_the_whole_screen_and_stands_its_sheet_above_everything() {
     assert_eq!(comp.window_at(Point::new(12, 12)), Some(scrim));
     // The screensaver still comes up over it.
     prompt.keep_topmost(&mut comp, Some(late));
-    assert!(comp.stack_below(sheet, late));
+    assert!(comp.stack_against(sheet, late, StackPlace::Behind));
 }
 
 #[test]

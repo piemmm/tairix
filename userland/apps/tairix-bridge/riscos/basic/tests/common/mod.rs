@@ -44,6 +44,10 @@ const VDU: VduDrivers = VduDrivers {
     frames: |_| Ok(()),
     latch: |_, _| {},
     deadline: |_| None,
+    next_frame: tairix_riscos_kernel::output::next_tick,
+    desktop: tairix_riscos_kernel::output::no_desktop,
+    hide: tairix_riscos_kernel::output::no_hiding,
+    shown: tairix_riscos_kernel::output::always_shown,
     edit: |_, _| Ok(None),
     monitor: |os| os.configured_display().map_or(0, |display| display[1]),
     set_monitor: |_, _| {},
@@ -101,7 +105,11 @@ pub fn run_program(basic: &str, program: &str, keys: &[u8]) -> Run {
 
 /// As [`run_program`], the run spending at most `budget` instructions.
 pub fn run_within(basic: &str, program: &str, keys: &[u8], budget: u64) -> Run {
-    let mut kernel = kernel(SLOT_BYTES, keys);
+    run_in(kernel(SLOT_BYTES, keys), basic, program, budget)
+}
+
+/// As [`run_within`], in `kernel`.
+pub fn run_in(mut kernel: Kernel, basic: &str, program: &str, budget: u64) -> Run {
     let mut os = kernel.os();
     let length = u32::try_from(program.len()).expect("short");
     let at = os.rma_claim(length.max(4)).expect("room");

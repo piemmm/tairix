@@ -25,8 +25,6 @@ use tairix_riscos_kernel::os::{Fail, Os, Regs};
 use tairix_riscos_kernel::swi::os::{self as swi};
 use tairix_riscos_kernel::swi::X;
 
-use objects::object_kind;
-
 /// The module's title, by which `*Repeat` enters it.
 const TITLE: &str = "BootCommands";
 
@@ -235,7 +233,7 @@ fn if_there_command(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let Some(given) = if_there(&tail) else {
         return Err(os.syntax_failure(IF_THERE_SYNTAX));
     };
-    let chosen = if object_kind(os, given.object)? != 0 {
+    let chosen = if os.object_kind(given.object)? != 0 {
         given.then
     } else {
         given.otherwise

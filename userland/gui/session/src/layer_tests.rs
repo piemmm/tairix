@@ -5,7 +5,10 @@ use super::{
     apply_participation, clamped_origin, fits_layer_bound, stack_at_depth, terrain_into, LayerFeed,
     LayerState, LayerSurface, LAYER_FITS_UNDER_TRUSTED_SURFACES,
 };
-use tairix_abi::window_ipc::{LayerDepth, TerrainPlate, DESKTOP_LAYER_MAX_SIDE_LOGICAL};
+use tairix_abi::window_ipc::{
+    LayerDepth, TerrainPlate, DESKTOP_LAYER_MAX_PER_SEAT, DESKTOP_LAYER_MAX_SIDE_LOGICAL,
+};
+use tairix_abi::Errno;
 use tairix_geometry::Scale;
 use tairix_wm::{Color, Compositor, Pixel, Point, Rect, Surface, WindowId};
 
@@ -49,8 +52,12 @@ fn plate_buffer(len: usize) -> alloc::vec::Vec<TerrainPlate> {
     ]
 }
 
-fn surface_at(wm: WindowId, depth: LayerDepth) -> LayerSurface {
-    LayerSurface { ipc: 7, wm, depth }
+fn surface_at(wm: WindowId) -> LayerSurface {
+    LayerSurface { ipc: 7, wm }
+}
+
+fn opened(state: &mut LayerState, surface: LayerSurface) {
+    state.opened(surface).expect("a place on the seat");
 }
 
 /// A compositor-minted window id for the tests that exercise the feed
@@ -180,7 +187,7 @@ fn a_fresh_surface_is_owed_the_current_terrain_generation() {
     let mut state = LayerState::default();
     assert!(state.take_feeds().next().is_none(), "no surface, no feeds");
 
-    state.opened(surface_at(any_window_id(), LayerDepth::Below));
+    opened(&mut state, surface_at(any_window_id()));
     let feeds: alloc::vec::Vec<LayerFeed> = state.take_feeds().collect();
     assert_eq!(
         feeds,
@@ -199,7 +206,7 @@ fn a_fresh_surface_is_owed_the_current_terrain_generation() {
 #[test]
 fn a_burst_of_window_movement_costs_one_terrain_notice() {
     let mut state = LayerState::default();
-    state.opened(surface_at(any_window_id(), LayerDepth::Below));
+    opened(&mut state, surface_at(any_window_id()));
     let _ = state.take_feeds().count();
 
     for _ in 0..50 {
@@ -219,7 +226,7 @@ fn a_burst_of_window_movement_costs_one_terrain_notice() {
 #[test]
 fn pointer_samples_are_coalesced_to_one_a_frame_and_only_when_moved() {
     let mut state = LayerState::default();
-    state.opened(surface_at(any_window_id(), LayerDepth::Below));
+    opened(&mut state, surface_at(any_window_id()));
     let _ = state.take_feeds().count();
 
     for step in 0..20 {
@@ -256,7 +263,7 @@ fn a_trusted_surface_stops_both_feeds_and_hides_the_surface() {
     let mut c = compositor(200, 200);
     let wm = c.add_window(Point::new(10, 10), opaque(20, 20));
     let mut state = LayerState::default();
-    state.opened(surface_at(wm, LayerDepth::Above));
+    opened(&mut state, surface_at(wm));
     let _ = state.take_feeds().count();
 
     assert!(state.set_suppressed(true, &mut c));
@@ -294,7 +301,7 @@ fn suppression_is_idempotent_and_survives_a_close() {
     let mut c = compositor(200, 200);
     let wm = c.add_window(Point::new(10, 10), opaque(20, 20));
     let mut state = LayerState::default();
-    state.opened(surface_at(wm, LayerDepth::Above));
+    opened(&mut state, surface_at(wm));
 
     assert!(state.set_suppressed(true, &mut c));
     assert!(!state.set_suppressed(true, &mut c), "already suppressed");
@@ -303,31 +310,91 @@ fn suppression_is_idempotent_and_survives_a_close() {
     // the next surface to open while the prompt is still there stays hidden.
     assert!(state.closed(7));
     assert!(state.is_suppressed());
-    assert!(state.surface().is_none());
+    assert!(state.is_empty());
 }
 
 #[test]
 fn closing_names_the_surface_and_leaves_another_alone() {
     let mut state = LayerState::default();
-    state.opened(surface_at(any_window_id(), LayerDepth::Below));
+    opened(&mut state, surface_at(any_window_id()));
     assert!(
         !state.closed(999),
         "an unrelated window closes nothing here"
     );
-    assert!(state.surface().is_some());
+    assert!(!state.is_empty());
     assert!(state.closed(7));
-    assert!(state.surface().is_none());
+    assert!(state.is_empty());
     assert!(state.take_feeds().next().is_none());
 }
 
 #[test]
-fn a_placed_depth_is_what_the_state_reports() {
+fn every_surface_on_the_seat_is_fed_and_hidden_on_its_own_account() {
+    let mut c = compositor(200, 200);
+    let first = c.add_window(Point::new(10, 10), opaque(20, 20));
+    let second = c.add_window(Point::new(60, 60), opaque(20, 20));
     let mut state = LayerState::default();
-    state.opened(surface_at(any_window_id(), LayerDepth::Below));
-    state.placed(LayerDepth::Above);
+    opened(&mut state, LayerSurface { ipc: 7, wm: first });
+    opened(&mut state, LayerSurface { ipc: 8, wm: second });
+
+    state.pointer_moved(Point::new(5, 6));
     assert_eq!(
-        state.surface().map(|surface| surface.depth),
-        Some(LayerDepth::Above)
+        state.take_feeds().collect::<alloc::vec::Vec<_>>(),
+        [
+            LayerFeed::Terrain {
+                ipc: 7,
+                generation: 0
+            },
+            LayerFeed::Pointer { ipc: 7, x: 5, y: 6 },
+            LayerFeed::Terrain {
+                ipc: 8,
+                generation: 0
+            },
+            LayerFeed::Pointer { ipc: 8, x: 5, y: 6 },
+        ],
+        "a second holder does not take the first one's feeds"
+    );
+
+    assert!(state.set_suppressed(true, &mut c));
+    for wm in [first, second] {
+        assert!(
+            !c.window(wm).expect("tracked").is_visible(),
+            "no surface stays on screen over a prompt"
+        );
+    }
+    assert!(state.set_suppressed(false, &mut c));
+    for wm in [first, second] {
+        assert!(c.window(wm).expect("tracked").is_visible());
+    }
+
+    assert!(state.closed(8));
+    state.pointer_moved(Point::new(9, 9));
+    assert_eq!(
+        state.take_feeds().collect::<alloc::vec::Vec<_>>(),
+        [LayerFeed::Pointer { ipc: 7, x: 9, y: 9 }],
+        "retiring one surface leaves the other fed"
+    );
+}
+
+#[test]
+fn the_seat_holds_no_more_surfaces_than_it_admits() {
+    let mut state = LayerState::default();
+    for ipc in 0..DESKTOP_LAYER_MAX_PER_SEAT as u64 {
+        assert!(state.has_room());
+        opened(
+            &mut state,
+            LayerSurface {
+                ipc,
+                wm: any_window_id(),
+            },
+        );
+    }
+    assert!(!state.has_room());
+    assert_eq!(
+        state.opened(LayerSurface {
+            ipc: 99,
+            wm: any_window_id()
+        }),
+        Err(Errno::LimitExceeded)
     );
 }
 

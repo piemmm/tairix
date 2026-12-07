@@ -1530,10 +1530,7 @@ impl Switchboard {
 
         let beside_left = client.left() + to_i32(rail_w);
         let beside_w = client.width.saturating_sub(rail_w);
-        let gutter = scale
-            .scale_length(theme.metrics().scrollbar_breadth)
-            .max(1)
-            .min(beside_w);
+        let gutter = tairix_controls::ScrollBar::breadth(scale, theme).min(beside_w);
         let content_w = beside_w.saturating_sub(gutter);
         let content = Rect::new(beside_left, client.top(), content_w, client.height);
 
@@ -1661,7 +1658,7 @@ impl Switchboard {
     /// one is needed.
     fn rail_frame(&self, column: Rect, scale: Scale, theme: &Theme) -> RailFrame {
         let height = self.rail.measured_height(scale, theme);
-        let breadth = scale.scale_length(theme.metrics().scrollbar_breadth).max(1);
+        let breadth = tairix_controls::ScrollBar::breadth(scale, theme);
         let (viewport, bar) = if height > column.height && column.width > breadth {
             let width = column.width - breadth;
             (

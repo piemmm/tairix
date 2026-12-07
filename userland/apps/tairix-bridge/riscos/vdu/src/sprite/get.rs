@@ -122,7 +122,7 @@ impl Grab {
                 new_palette_entries(&pixels)
             };
             Ok(word.map(|word| Source {
-                canvas: vdu.canvas(),
+                canvas: vdu.canvas().unwrap_or(Canvas::NONE),
                 window: vdu.graphics.window,
                 pixels,
                 word,

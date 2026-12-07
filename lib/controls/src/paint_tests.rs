@@ -1198,6 +1198,8 @@ fn active_furniture() -> WindowFurnitureState {
         size: WindowSizeState::Restored,
         movable: true,
         resizable: true,
+        closes: true,
+        minimizes: true,
     }
 }
 

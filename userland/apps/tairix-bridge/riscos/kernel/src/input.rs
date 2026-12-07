@@ -180,6 +180,37 @@ pub enum InputEvent {
         /// The buttons: Adjust, Menu, Select from bit 0.
         buttons: u32,
     },
+    /// The pointer over a Wimp window, `x` and `y` pixels from the top left
+    /// of its visible area, with these buttons held: the desktop's, which
+    /// the Window Manager takes, finding what it is over.
+    Over {
+        /// The window.
+        window: u32,
+        /// Across.
+        x: i32,
+        /// Down.
+        y: i32,
+        /// The buttons: Adjust, Menu, Select from bit 0.
+        buttons: u32,
+    },
+    /// A key typed into the desktop, as the Wimp gives a task it: a
+    /// character, or a code from &100 for a key that types none.
+    Typed {
+        /// The code.
+        code: u32,
+    },
+    /// The keyboard now with Wimp window `window`, or with none of the
+    /// session's for -1: the desktop's input focus follows it.
+    Focus {
+        /// The window.
+        window: u32,
+    },
+    /// The pointer gone from Wimp window `window`, whatever a press there
+    /// began cancelled: the desktop has it now.
+    Left {
+        /// The window.
+        window: u32,
+    },
 }
 
 impl Input {
@@ -522,6 +553,11 @@ impl Os<'_> {
                 }
                 InputEvent::Pointer { x, y, buttons } => self.pointer_moved(x, y, buttons)?,
                 InputEvent::Motion { dx, dy, buttons } => self.mouse_moved_by(dx, dy, buttons)?,
+                // The desktop's, which no screen's program takes.
+                InputEvent::Over { .. }
+                | InputEvent::Typed { .. }
+                | InputEvent::Focus { .. }
+                | InputEvent::Left { .. } => {}
             }
         }
         Ok(())
@@ -784,6 +820,41 @@ impl Os<'_> {
         self.world.continuation = continuation;
         self.world.resume = Some((swi, number));
         Some(Fail::Unwind(Unwind::Wait(wait)))
+    }
+
+    /// A key typed or a mouse button pressed since last asked, taken, as a
+    /// prompt to press any key or click waits for one: Escape counts, its
+    /// condition cleared.
+    ///
+    /// # Errors
+    ///
+    /// The unwind the buffers' vectors give.
+    pub fn take_key_or_click(&mut self) -> Result<bool, Fail> {
+        self.take_input()?;
+        if self.escape_set() {
+            self.set_escape(false)?;
+            return Ok(true);
+        }
+        if self.remove(KEYBOARD, false)?.is_some() {
+            return Ok(true);
+        }
+        while let Some(packet) = self.take_mouse_packet()? {
+            if packet.buttons != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Nothing to read yet: the SWI being performed left to be performed
+    /// again once input comes, where it can be, the host waiting here for it
+    /// otherwise.
+    ///
+    /// # Errors
+    ///
+    /// The unwind that leaves the SWI, or the host's stop.
+    pub fn wait_for_more_input(&mut self) -> Result<(), Fail> {
+        self.wait_for_input(None, None)
     }
 
     /// Waits here for the host's next input or the next timed work, the

@@ -13,7 +13,7 @@ use core::cell::RefCell;
 use tairix_collections::OrderedMap;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_kernel::audio;
-use tairix_riscos_kernel::desktop::DesktopFont;
+use tairix_riscos_kernel::desktop::{Asked, DesktopFont, DesktopScreen};
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::os::{BootError, Ending, Host, Pulse, CENTISECOND_NS};
@@ -26,8 +26,8 @@ use crate::credit::Inbox;
 use tairix_riscos_kernel::probe::session::{Report, Request};
 
 use crate::protocol::{
-    self, Command, Context, Encoded, Event, Said, Stopped, BOOT, DEBUG_MOST, RELAY_MOST,
-    SOUND_FRAME, SOUND_MOST, WAITING_MOST,
+    self, Command, Context, Encoded, Event, Said, Stopped, ASKED_MOST, BOOT, CONTEXTS_MOST,
+    DEBUG_MOST, DESKTOP, RELAY_MOST, SOUND_FRAME, SOUND_MOST, WAITING_MOST,
 };
 
 /// Why the worker stops.
@@ -131,6 +131,8 @@ pub(super) struct Port<P> {
     /// The context the kernel reads input for.
     pub(super) current: Context,
     mailboxes: OrderedMap<Context, Mailbox>,
+    /// The desktop's input, which the Window Manager takes.
+    desktop: Mailbox,
     /// The mailboxes that owe a credit.
     owing: usize,
     outstanding: OrderedMap<u32, Outstanding>,
@@ -161,6 +163,15 @@ pub(super) struct Port<P> {
     pub(super) pressure: Option<PressureBand>,
     /// The desktop's text, where it changed since the run loop last took it.
     pub(super) font: Option<DesktopFont>,
+    /// The desktop's screen not yet set: the latest is all that counts.
+    pub(super) screen: Option<DesktopScreen>,
+    /// What the user asked of the Wimp's windows, in order, a window's later
+    /// opening in the place of its earlier: room for [`ASKED_MOST`] held
+    /// from the start.
+    asked: VecDeque<Asked>,
+    /// The contexts whose tasks the user asked to quit, each once, in order:
+    /// room for [`CONTEXTS_MOST`] held from the start.
+    task_quits: VecDeque<Context>,
     /// The front end's speaker as it last reported it, whether it reported
     /// since the run loop last looked, every frame of sound sent, and
     /// whether any was sent since the sound last fell silent.
@@ -191,6 +202,10 @@ impl<P: WorkerPort> Port<P> {
         kept.try_reserve_exact(WAITING_MOST + 1).ok()?;
         let mut debug = VecDeque::new();
         debug.try_reserve_exact(DEBUG_MOST).ok()?;
+        let mut asked = VecDeque::new();
+        asked.try_reserve_exact(ASKED_MOST).ok()?;
+        let mut task_quits = VecDeque::new();
+        task_quits.try_reserve_exact(CONTEXTS_MOST).ok()?;
         Some(Self {
             link,
             scratch: Vec::new(),
@@ -198,6 +213,12 @@ impl<P: WorkerPort> Port<P> {
             real_time,
             current: BOOT,
             mailboxes: OrderedMap::new(),
+            desktop: Mailbox {
+                inbox: Inbox::new()?,
+                owes_credit: false,
+                reply: None,
+                paused: false,
+            },
             owing: 0,
             outstanding: OrderedMap::new(),
             next_serial: 0,
@@ -212,6 +233,9 @@ impl<P: WorkerPort> Port<P> {
             released: 0,
             pressure: None,
             font: None,
+            screen: None,
+            asked,
+            task_quits,
             speaker: None,
             speaker_moved: false,
             sent: 0,
@@ -245,6 +269,47 @@ impl<P: WorkerPort> Port<P> {
             });
             self.sent = self.sent.saturating_add((whole / SOUND_FRAME) as u64);
             self.sounding = true;
+        }
+    }
+
+    /// The next of what the user asked of the Wimp's windows.
+    pub(super) fn take_asked(&mut self) -> Option<Asked> {
+        self.asked.pop_front()
+    }
+
+    /// The next context whose task the user asked to quit.
+    pub(super) fn take_task_quit(&mut self) -> Option<Context> {
+        self.task_quits.pop_front()
+    }
+
+    /// A quit of `context`'s task kept, once.
+    fn quit_task(&mut self, context: Context) {
+        if self.task_quits.contains(&context) {
+            return;
+        }
+        if self.task_quits.len() >= CONTEXTS_MOST {
+            self.finish(End::Violation("more task quits waiting than are kept"));
+        } else {
+            self.task_quits.push_back(context);
+        }
+    }
+
+    /// `asked` kept: an opening or a scroll in place of its window's earlier
+    /// one, as RISC OS asks a held scroll bar's next step only once its task
+    /// polls again, and a close as the one already kept.
+    fn ask(&mut self, asked: Asked) {
+        let earlier = self.asked.iter_mut().find(|kept| match (**kept, asked) {
+            (Asked::Open { window: was, .. }, Asked::Open { window, .. })
+            | (Asked::Close { window: was }, Asked::Close { window })
+            | (Asked::Scroll { window: was, .. }, Asked::Scroll { window, .. }) => was == window,
+            _ => false,
+        });
+        if let Some(earlier) = earlier {
+            *earlier = asked;
+        } else if self.asked.len() >= ASKED_MOST {
+            self.finish(End::Violation("more window requests waiting than are kept"));
+        } else {
+            self.asked.push_back(asked);
         }
     }
 
@@ -327,6 +392,7 @@ impl<P: WorkerPort> Port<P> {
         self.kept.retain(
             |kept| !matches!(*kept, Kept::Quit { context: quitting } if quitting == context),
         );
+        self.task_quits.retain(|&quitting| quitting != context);
     }
 
     /// Relay `serial`'s answer, when it comes, dropped.
@@ -377,7 +443,15 @@ impl<P: WorkerPort> Port<P> {
     /// Every event queued written, each context's input taken in told first.
     pub(super) fn flush(&mut self) {
         let mut failed = None;
-        if self.owing > 0 {
+        if core::mem::take(&mut self.desktop.owes_credit) {
+            self.owing -= 1;
+            let credit = Event::Credit {
+                context: DESKTOP,
+                applied: self.desktop.inbox.applied(),
+            };
+            failed = queue(&mut self.link, &mut self.scratch, &credit).err();
+        }
+        if self.owing > 0 && failed.is_none() {
             for (&context, mailbox) in &mut self.mailboxes {
                 if !core::mem::take(&mut mailbox.owes_credit) {
                     continue;
@@ -427,6 +501,14 @@ impl<P: WorkerPort> Port<P> {
             Taken::Running(running) => self.running = running,
             Taken::Pressure(band) => self.pressure = Some(band),
             Taken::Font(font) => self.font = Some(font),
+            Taken::Screen(screen) => self.screen = Some(screen),
+            Taken::Asked(asked) => self.ask(asked),
+            Taken::QuitTask(context) if context == BOOT || context > self.made => {
+                self.finish(End::Violation("a task quit of a context never made"));
+            }
+            // One that has ended: the quit crossed its end.
+            Taken::QuitTask(context) if !self.mailboxes.contains_key(&context) => {}
+            Taken::QuitTask(context) => self.quit_task(context),
             Taken::Speaker(speaker) => {
                 self.speaker = speaker;
                 self.speaker_moved = true;
@@ -473,7 +555,11 @@ impl<P: WorkerPort> Port<P> {
     /// `event` for `context`, held until the kernel reads it. One for a
     /// context that has ended crossed its end and is dropped.
     fn input(&mut self, context: Context, event: InputEvent) {
-        let Some(mailbox) = self.mailboxes.get_mut(&context) else {
+        let mailbox = if context == DESKTOP {
+            &mut self.desktop
+        } else if let Some(mailbox) = self.mailboxes.get_mut(&context) {
+            mailbox
+        } else {
             return;
         };
         if mailbox.inbox.receive(event).is_err() {
@@ -503,6 +589,16 @@ impl<P: WorkerPort> Port<P> {
             Some(mailbox) if mailbox.reply.is_none() => mailbox.reply = Some(reply),
             _ => self.finish(End::Violation("an answer to a relay waited on elsewhere")),
         }
+    }
+
+    /// The desktop's next input event, taken in.
+    pub(super) fn take_desktop_input(&mut self) -> Option<InputEvent> {
+        let event = self.desktop.inbox.take()?;
+        if !self.desktop.owes_credit {
+            self.desktop.owes_credit = true;
+            self.owing += 1;
+        }
+        Some(event)
     }
 
     /// The next input event for the current context, taken in.
@@ -607,6 +703,7 @@ enum Taken {
     },
     Pressure(PressureBand),
     Font(DesktopFont),
+    Screen(DesktopScreen),
     Speaker(Option<protocol::Speaker>),
     /// A launch whose line there was no room to keep.
     Unheld {
@@ -614,6 +711,8 @@ enum Taken {
     },
     Kept(Kept),
     Debug(Request),
+    Asked(Asked),
+    QuitTask(Context),
 }
 
 impl Taken {
@@ -631,6 +730,7 @@ impl Taken {
             Command::Pause { context, paused } => Self::Pause { context, paused },
             Command::Pressure(band) => Self::Pressure(band),
             Command::Font(font) => Self::Font(font),
+            Command::DesktopScreen(screen) => Self::Screen(screen),
             Command::Speaker(speaker) => Self::Speaker(speaker),
             Command::Boot { serial } => Self::Kept(Kept::Boot { serial }),
             Command::Input { context, event } => Self::Input { context, event },
@@ -659,7 +759,9 @@ impl Taken {
                 None => Self::Unheld { serial },
             },
             Command::Quit { context } => Self::Kept(Kept::Quit { context }),
+            Command::QuitTask { context } => Self::QuitTask(context),
             Command::Debug(request) => Self::Debug(request),
+            Command::Ask(asked) => Self::Asked(asked),
         }
     }
 }

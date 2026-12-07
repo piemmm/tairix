@@ -169,7 +169,7 @@ pub fn resolve_frame(
             footer: None,
         };
     }
-    let bar_w = scale.scale_length(theme.metrics().scrollbar_breadth).max(1);
+    let bar_w = tairix_controls::ScrollBar::breadth(scale, theme);
 
     let sidebar_w = scale.scale_length(SIDEBAR_WIDTH).max(1);
     let seats_sidebar = viewport.width

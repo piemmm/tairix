@@ -1,5 +1,36 @@
 # The Window Manager's messages, in TAIRiX Bridge's own words.
 NoRoomToStart:The application needs %0K of free memory to start
 BadPointer:*Pointer turns the pointer off with 0 and on with 1
-DesktopCall:Wimp_%0 needs the desktop's Window Manager, which TAIRiX Bridge does not provide
+DesktopCall:Wimp_%0 is a call of the Window Manager TAIRiX Bridge does not make
 BadSpriteReason:Wimp_SpriteOp does not take that reason
+BadMessageSize:A message's size must be a whole number of words from 20 to 256
+BadHandle:That task does not exist
+BadSendReason:Wimp_SendMessage does not take that reason
+BadSysInfoReason:Wimp_ReadSysInfo does not take that reason
+PollWordPlace:A poll word must lie outside the application's memory
+NotHere:That Wimp call cannot be made from here
+BadFilterReason:Wimp_RegisterFilter does not take that reason
+BadWindow:No window has that handle
+NoTemplateRoom:The workspace given is too small for the window's text
+NoWindowRoom:The desktop shows no more windows at once
+UnboundFont:The window names a font, and no font table or font count was given to find it
+TemplateEnd:The template file ends part way through an entry
+BadTextOp:Wimp_TextOp does not take that reason
+UnsuitableMode:The desktop shows only the screen mode TAIRiX gives it
+TaskNotKnown:No task has that handle
+UnknownFilter:No filter is registered with that name, routine, workspace and task
+NestedInItself:A window cannot be opened in itself or in a window opened in it
+NestedTooDeep:Windows cannot be opened in each other this deeply
+CommandPrompt:Press SPACE or click to continue
+BadPaletteType:That is not a palette file the Window Manager reads
+BadPaletteFile:The palette file sets a colour it has no place for
+FiltersPre:Pre-filters, called as a poll begins:
+FiltersPost:Post-filters, called with each event a poll gives:
+FiltersRect:Rectangle filters, called as each rectangle of a redraw begins:
+FiltersPostRect:Post-rectangle filters, called once a rectangle's background is drawn:
+FiltersPostIcon:Post-icon filters, called once a rectangle's icons are drawn:
+FiltersCopy:Copy filters, called before part of a window is copied:
+FiltersFilter:Filter
+FiltersTask:Task
+FiltersMask:Mask
+FiltersEvery:Every task

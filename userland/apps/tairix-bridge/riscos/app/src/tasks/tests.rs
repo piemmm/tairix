@@ -12,6 +12,8 @@ fn task(context: Context, line: &str) -> Task {
         screen: 0,
         paused: false,
         busy: false,
+        name: None,
+        asked_to_quit: false,
     }
 }
 
@@ -278,6 +280,33 @@ fn a_task_is_chosen_by_its_row_and_pausing_and_quitting_act_on_it() {
     assert_eq!(press(&mut tasks, Act::Quit), Some(Command::Quit(2)));
     tasks.ended(2);
     assert!(!enabled(&tasks, Act::Quit), "its task gone");
+}
+
+#[test]
+fn a_wimp_task_is_shown_by_its_name_and_asked_to_quit_before_it_is_ended() {
+    let mut tasks = Tasks::new(Kind::Shared, 64 << 20, true);
+    tasks.launched(task(1, "Run HostFS:$.!SciCalc"));
+    tasks.named(1, Some(String::from("SciCalc")));
+    choose(&mut tasks, 0);
+    assert_eq!(tasks.tasks()[0].name.as_deref(), Some("SciCalc"));
+    assert_eq!(
+        press(&mut tasks, Act::Quit),
+        Some(Command::QuitTask(1)),
+        "asked first"
+    );
+    assert_eq!(state(&tasks.tasks()[0]), "Quitting");
+    assert_eq!(
+        press(&mut tasks, Act::Quit),
+        Some(Command::Quit(1)),
+        "asked again: ended"
+    );
+    tasks.named(1, None);
+    assert_eq!(state(&tasks.tasks()[0]), "Running", "no task to quit");
+    assert_eq!(
+        press(&mut tasks, Act::Quit),
+        Some(Command::Quit(1)),
+        "a program that is no task is ended"
+    );
 }
 
 #[test]

@@ -442,6 +442,8 @@ pub struct DesktopInfo {
     zone: Option<ZoneName>,
     refresh: RefreshRate,
     settings_generation: u32,
+    work_width_px: u32,
+    work_height_px: u32,
 }
 
 /// Byte offset of the double-click interval in an encoded [`DesktopInfo`].
@@ -469,6 +471,10 @@ const REFRESH_OFFSET: usize = CLOCK_ZONE_OFFSET + 1 + ZONE_NAME_MAX;
 /// Byte offset of the settings generation in an encoded [`DesktopInfo`].
 const SETTINGS_OFFSET: usize = REFRESH_OFFSET + 4;
 
+/// Byte offset of the work area's width in an encoded [`DesktopInfo`]; its
+/// height follows it.
+const WORK_OFFSET: usize = SETTINGS_OFFSET + 4;
+
 impl DesktopInfo {
     /// Encoded size on the wire: screen width (4), screen height (4),
     /// scale percentage (2), appearance (1), one reserved byte that must be
@@ -479,8 +485,9 @@ impl DesktopInfo {
     /// the machine zone's name: its length (1) and [`ZONE_NAME_MAX`] bytes,
     /// zero past it, and all zero where the machine keeps none, the clocks'
     /// zone's name likewise, all zero where the desktop holds no zone store,
-    /// the frame rate in millihertz (4), and the settings generation (4).
-    pub const WIRE_LEN: usize = SETTINGS_OFFSET + 4;
+    /// the frame rate in millihertz (4), the settings generation (4), and the
+    /// work area's width (4) and height (4).
+    pub const WIRE_LEN: usize = WORK_OFFSET + 8;
 
     /// The desktop with a `screen_width_px` × `screen_height_px` screen at
     /// its output's own size, drawn at `scale_percent` of the reference
@@ -522,6 +529,36 @@ impl DesktopInfo {
             zone: None,
             refresh: RefreshRate::ASSUMED,
             settings_generation: 0,
+            work_width_px: screen_width_px,
+            work_height_px: screen_height_px,
+        })
+    }
+
+    /// The same desktop whose work area — the screen less the taskbar,
+    /// where windows are placed and maximised — is `work_width_px` ×
+    /// `work_height_px`. Its place on the screen is the desktop's: an
+    /// application is told how much room there is, never where it lies.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfRange`] for a work area of no extent or larger than the
+    /// screen on either axis.
+    pub const fn with_work_area(
+        self,
+        work_width_px: u32,
+        work_height_px: u32,
+    ) -> Result<Self, Errno> {
+        if work_width_px == 0
+            || work_height_px == 0
+            || work_width_px > self.screen_width_px
+            || work_height_px > self.screen_height_px
+        {
+            return Err(Errno::OutOfRange);
+        }
+        Ok(Self {
+            work_width_px,
+            work_height_px,
+            ..self
         })
     }
 
@@ -621,6 +658,20 @@ impl DesktopInfo {
     #[must_use]
     pub const fn screen_height_px(&self) -> u32 {
         self.screen_height_px
+    }
+
+    /// The work area's width in physical pixels; never zero, never more than
+    /// the screen's.
+    #[must_use]
+    pub const fn work_width_px(&self) -> u32 {
+        self.work_width_px
+    }
+
+    /// The work area's height in physical pixels; never zero, never more
+    /// than the screen's.
+    #[must_use]
+    pub const fn work_height_px(&self) -> u32 {
+        self.work_height_px
     }
 
     /// The output's width in physical pixels; never less than the screen's.
@@ -762,6 +813,8 @@ impl DesktopInfo {
         }
         put_u32(out, REFRESH_OFFSET, self.refresh.mhz());
         put_u32(out, SETTINGS_OFFSET, self.settings_generation);
+        put_u32(out, WORK_OFFSET, self.work_width_px);
+        put_u32(out, WORK_OFFSET + 4, self.work_height_px);
     }
 
     /// Decode the record occupying the `WIRE_LEN` bytes of `bytes` from
@@ -773,8 +826,9 @@ impl DesktopInfo {
     ///   at `at`.
     /// * [`Errno::OutOfRange`] — a zero extent, a zero scale, an
     ///   appearance code this version does not define, a double-click
-    ///   interval outside its bounds, an output smaller than the screen, or a
-    ///   frame rate outside [`RefreshRate::MIN_MHZ`]`..=`[`RefreshRate::MAX_MHZ`].
+    ///   interval outside its bounds, an output smaller than the screen, a
+    ///   frame rate outside [`RefreshRate::MIN_MHZ`]`..=`[`RefreshRate::MAX_MHZ`],
+    ///   or a work area of no extent or larger than the screen.
     /// * [`Errno::TimestampOutOfRange`] — a double-click interval whose
     ///   nanosecond field is not canonical.
     /// * [`Errno::BadMagic`] — either reserved byte is not zero, a family is
@@ -808,6 +862,10 @@ impl DesktopInfo {
         .with_output(
             read_u32(record, OUTPUT_OFFSET),
             read_u32(record, OUTPUT_OFFSET + 4),
+        )?
+        .with_work_area(
+            read_u32(record, WORK_OFFSET),
+            read_u32(record, WORK_OFFSET + 4),
         )?;
         let refresh =
             RefreshRate::from_mhz(read_u32(record, REFRESH_OFFSET)).ok_or(Errno::OutOfRange)?;
@@ -864,7 +922,7 @@ mod tests {
     use super::{
         Appearance, Contrast, Density, DesktopInfo, DesktopText, Motion, CLOCK_ZONE_OFFSET,
         DOUBLE_CLICK_DEFAULT, DOUBLE_CLICK_MAX, DOUBLE_CLICK_MIN, DOUBLE_CLICK_OFFSET,
-        OUTPUT_OFFSET, REFRESH_OFFSET, SETTINGS_OFFSET, TEXT_OFFSET, ZONE_OFFSET,
+        OUTPUT_OFFSET, REFRESH_OFFSET, SETTINGS_OFFSET, TEXT_OFFSET, WORK_OFFSET, ZONE_OFFSET,
     };
     use crate::driver::display::RefreshRate;
     use crate::font_ipc::FamilyKey;
@@ -1053,6 +1111,29 @@ mod tests {
         let mut shrunk = resampled.to_le_bytes();
         shrunk[OUTPUT_OFFSET..OUTPUT_OFFSET + 4].copy_from_slice(&1000u32.to_le_bytes());
         assert_eq!(DesktopInfo::from_bytes(&shrunk), Err(Errno::OutOfRange));
+    }
+
+    #[test]
+    fn the_work_area_round_trips_and_is_never_empty_or_larger_than_the_screen() {
+        assert_eq!(
+            (desktop().work_width_px(), desktop().work_height_px()),
+            (1920, 1080),
+            "the whole screen until the desktop says otherwise"
+        );
+        let barred = desktop().with_work_area(1920, 1032).expect("a work area");
+        assert_eq!(barred.work_height_px(), 1032);
+        assert_eq!(DesktopInfo::from_bytes(&barred.to_le_bytes()), Ok(barred));
+        for (width, height) in [(0, 1080), (1920, 0), (1921, 1080), (1920, 1081)] {
+            assert_eq!(
+                desktop().with_work_area(width, height),
+                Err(Errno::OutOfRange),
+                "{width} by {height}"
+            );
+            let mut bytes = desktop().to_le_bytes();
+            bytes[WORK_OFFSET..WORK_OFFSET + 4].copy_from_slice(&width.to_le_bytes());
+            bytes[WORK_OFFSET + 4..WORK_OFFSET + 8].copy_from_slice(&height.to_le_bytes());
+            assert_eq!(DesktopInfo::from_bytes(&bytes), Err(Errno::OutOfRange));
+        }
     }
 
     #[test]

@@ -2194,7 +2194,7 @@ impl TextArea {
         // fits is never walked beyond what is drawn — and its line count is
         // that same answer. Only a text that does outgrow the box pays for
         // the full count, which is what its proportional thumb needs.
-        let breadth = scale.scale_length(metrics.scrollbar_breadth).max(1);
+        let breadth = crate::ScrollBar::breadth(scale, theme);
         let probe = font
             .lines_to_width(self.text(), full_w)
             .take(rows.saturating_add(1))

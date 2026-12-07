@@ -96,6 +96,7 @@ fn begin() -> Begin<'static> {
         zone: None,
         keyboard: 48,
         font: DesktopFont::SHIPPED,
+        screen: DesktopScreen::REFERENCE,
         pressure: PressureBand::Normal,
         platform: Platform::Shared,
         cache_key: tairix_hash::HashSeed::from_words(0x5441_4952, 0x6958_4252),
@@ -538,13 +539,13 @@ fn a_launch_goes_with_its_profile_and_whether_it_runs_a_boot() {
     );
 }
 
-#[test]
-fn commands_with_no_room_in_the_queue_wait_and_go_in_order() {
-    let (mut host, script, _) = launched();
+/// Relays 0 to 2 answered with the most a reply carries: more than the
+/// queue has room for.
+fn answered_past_the_room(host: &mut Host<Scripted, NullSink>, script: &Rc<RefCell<Script>>) {
     let reply = vec![7; crate::protocol::RELAY_MOST];
     for serial in 0..3 {
         tell(
-            &script,
+            script,
             &Event::Relay {
                 serial,
                 context: 1,
@@ -557,11 +558,48 @@ fn commands_with_no_room_in_the_queue_wait_and_go_in_order() {
         let _ = host.told().expect("believed");
         assert!(host.answer(serial, &reply));
     }
-    host.run(true);
+}
+
+/// Everything the host writes once its queue has drained.
+fn drained_out(host: &mut Host<Scripted, NullSink>, script: &Rc<RefCell<Script>>) -> Vec<Vec<u8>> {
     let mut sent = Vec::new();
     for _ in 0..8 {
-        sent = written(&mut host, &script);
+        sent = written(host, script);
     }
+    sent
+}
+
+#[test]
+fn a_desktop_screen_told_while_the_queue_is_full_goes_as_the_latest_told() {
+    let (mut host, script, _) = launched();
+    answered_past_the_room(&mut host, &script);
+    let first = DesktopScreen {
+        width: 800,
+        ..DesktopScreen::REFERENCE
+    };
+    let latest = DesktopScreen {
+        eig: 0,
+        ..DesktopScreen::REFERENCE
+    };
+    host.desktop_screen(first);
+    host.desktop_screen(latest);
+    let sent = drained_out(&mut host, &script);
+    let screens: Vec<_> = decoded(&sent)
+        .into_iter()
+        .filter_map(|command| match command {
+            Command::DesktopScreen(screen) => Some(screen),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(screens, [latest]);
+}
+
+#[test]
+fn commands_with_no_room_in_the_queue_wait_and_go_in_order() {
+    let (mut host, script, _) = launched();
+    answered_past_the_room(&mut host, &script);
+    host.run(true);
+    let sent = drained_out(&mut host, &script);
     let order: Vec<_> = decoded(&sent)
         .into_iter()
         .filter_map(|command| match command {

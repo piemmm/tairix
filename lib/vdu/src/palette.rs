@@ -67,9 +67,59 @@ pub const fn default_256(pixel: u8) -> [u8; 3] {
     [red * 0x11, green * 0x11, blue * 0x11]
 }
 
+/// The eight-bit VIDC1 form of a six-bit colour number and a tint: blue's
+/// high bit at the top, then green's two, red's high bit, blue's low bit,
+/// red's low bit and the tint's two.
+#[must_use]
+pub const fn internal(colour: u32, tint: u32) -> u8 {
+    let c = colour & 63;
+    let value = (bit(c, 5) << 7)
+        | (bit(c, 3) << 6)
+        | (bit(c, 2) << 5)
+        | (bit(c, 1) << 4)
+        | (bit(c, 4) << 3)
+        | (bit(c, 0) << 2)
+        | ((tint >> 6) & 3);
+    value.to_le_bytes()[0]
+}
+
+const fn bit(value: u32, n: u32) -> u32 {
+    (value >> n) & 1
+}
+
+/// The colour number and tint an eight-bit VIDC1-form pixel holds.
+#[must_use]
+pub const fn number_of_internal(pixel: u8) -> (u32, u32) {
+    let p = pixel as u32;
+    let colour = (bit(p, 7) << 5)
+        | (bit(p, 6) << 3)
+        | (bit(p, 5) << 2)
+        | (bit(p, 4) << 1)
+        | (bit(p, 3) << 4)
+        | bit(p, 2);
+    (colour, (p & 3) << 6)
+}
+
+/// A 256-colour mode's GCOL for colour number `number`: its colour's bits
+/// as `GCOL` lays them out, above its tint.
+#[must_use]
+pub const fn gcol_of_number(number: u8) -> u8 {
+    let (colour, tint) = number_of_internal(number);
+    ((colour << 2) | (tint >> 6)).to_le_bytes()[0]
+}
+
+/// The colour number of a 256-colour mode's GCOL `gcol`.
+#[must_use]
+pub const fn number_of_gcol(gcol: u8) -> u8 {
+    internal((gcol >> 2) as u32, ((gcol & 3) as u32) << 6)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{default_256, grouped, vidc1_channel};
+    use super::{
+        default_256, gcol_of_number, grouped, internal, number_of_gcol, number_of_internal,
+        vidc1_channel,
+    };
 
     #[test]
     fn vidc1_shows_a_channel_s_top_four_bits_twice() {
@@ -102,5 +152,40 @@ mod tests {
         assert_eq!(default_256(0xFF), [0xFF, 0xFF, 0xFF]);
         assert_eq!(default_256(0x10), [0x88, 0, 0], "red's top bit");
         assert_eq!(default_256(0x03), [0x33, 0x33, 0x33], "the tint");
+    }
+
+    #[test]
+    fn a_six_bit_colour_and_tint_make_the_vidc1_byte_and_back() {
+        assert_eq!(
+            internal(21, 0x80),
+            0x2E,
+            "as genuine RISC OS 5's block read"
+        );
+        assert_eq!(internal(63, 0xFF), 0xFF);
+        assert_eq!(internal(1, 0xFF), 0x07);
+        assert_eq!(internal(2, 0), 0x10);
+        for c in 0..64 {
+            for tint in [0, 0x40, 0x80, 0xC0] {
+                assert_eq!(number_of_internal(internal(c, tint)), (c, tint));
+            }
+        }
+    }
+
+    #[test]
+    fn a_256_colour_gcol_and_colour_number_shuffle_their_bits() {
+        for (number, gcol) in [
+            (0x15, 0x0D),
+            (0x62, 0x32),
+            (0x88, 0xC0),
+            (0xF0, 0xB8),
+            (0x25, 0x15),
+            (0x98, 0xC8),
+        ] {
+            assert_eq!(gcol_of_number(number), gcol);
+            assert_eq!(number_of_gcol(gcol), number);
+        }
+        for n in 0..=u8::MAX {
+            assert_eq!(number_of_gcol(gcol_of_number(n)), n);
+        }
     }
 }

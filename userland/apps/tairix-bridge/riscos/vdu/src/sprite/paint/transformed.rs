@@ -35,7 +35,7 @@ use tairix_riscos_kernel::swi::{draw, sprite_op, X};
 use tairix_util::divisor::gcd;
 
 use super::super::header::Sprite;
-use super::colours::{converted_first, mapped, Conversion, Converted};
+use super::colours::{converted_first, Conversion, Converted};
 use super::scaled::{paint, plot_block};
 use super::source::{Checked, Source};
 use super::{Destination, Mapping, PlotFlags};
@@ -81,9 +81,7 @@ pub(crate) fn put_transformed(
     let Some(mut transform) = transform.filter(|_| converted.draws()) else {
         return Ok(());
     };
-    if !mapped(&checked.pixels, flags) {
-        checked.read_rows(os, &mut source, transform.source_rows())?;
-    }
+    checked.read_rows(os, &mut source, transform.source_rows())?;
     let bounds = transform.bounds;
     paint(
         os,

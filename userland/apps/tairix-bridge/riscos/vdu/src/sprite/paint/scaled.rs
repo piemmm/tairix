@@ -16,9 +16,7 @@ use tairix_vdu::mode::repeated;
 
 use super::super::header::Sprite;
 use super::super::NO_MEMORY;
-use super::colours::{
-    alpha_blended, blends, converted_first, mapped, Conversion, Converted, Palettised,
-};
+use super::colours::{alpha_blended, blends, converted_first, Conversion, Converted, Palettised};
 use super::source::{Checked, Source};
 use super::{Columns, Destination, Mapping, PlotFlags, Scale};
 use crate::blendtable;
@@ -124,10 +122,8 @@ pub(crate) fn put_scaled(
     else {
         return Ok(());
     };
-    if !mapped(&checked.pixels, flags) {
-        let rows = scale.rows_shown(checked.height, at.1, bounds);
-        checked.read_rows(os, &mut source, rows)?;
-    }
+    let rows = scale.rows_shown(checked.height, at.1, bounds);
+    checked.read_rows(os, &mut source, rows)?;
     let mut mapping = Scaled::new(at, scale, source.height);
     paint(
         os,
@@ -167,10 +163,8 @@ pub(crate) fn tile(
     if !converted.draws() {
         return Ok(());
     }
-    if !mapped(&checked.pixels, flags) {
-        let rows = tile_rows(scale, checked.height, at.1, height, destination.window);
-        checked.read_rows(os, &mut source, rows)?;
-    }
+    let rows = tile_rows(scale, checked.height, at.1, height, destination.window);
+    checked.read_rows(os, &mut source, rows)?;
     let mut mapping = Tiled {
         tile: Scaled::new(at, scale, source.height),
         size: (i64::from(width), i64::from(height)),
@@ -421,6 +415,8 @@ pub(crate) fn paint(
     if line.try_reserve_exact(width).is_err() {
         return Err(os.error(NO_MEMORY));
     }
+    let converts = !matches!(&meeting, Meeting::Channels(blending) if blending.from.is_some());
+    let guided = converts && matches!(conversion, Conversion::Mapped(_));
     for y in bounds.bottom..=bounds.top {
         let Some((left, right)) = mapping.row(y, bounds.left, bounds.right) else {
             continue;
@@ -434,26 +430,46 @@ pub(crate) fn paint(
             right.cast_unsigned(),
             &mut line,
         )?;
+        // A source pixel spanning destination pixels is converted once, as
+        // RISC OS 5 calls a colour mapping once for it on each row.
+        let mut last = None;
         for slot in &mut line {
             let (sx, sy) = mapping.next();
             let Some((alpha, colour)) = source.pixel(sx, sy, flags.masked()) else {
                 continue;
             };
+            let converted = match last {
+                Some((at, pixel)) if at == (sx, sy) => pixel,
+                _ if !converts => None,
+                _ => {
+                    let pixel = conversion.pixel(os, colour)?;
+                    last = Some(((sx, sy), pixel));
+                    pixel
+                }
+            };
             let alpha = u32::from(alpha);
             let old = *slot & mask;
             let drawn = match &meeting {
-                Meeting::Combined => conversion
-                    .pixel(colour)
-                    .map(|pixel| combine(flags.action(), old, pixel) & mask),
-                Meeting::Channels(blending) => {
-                    blending.pixel(conversion, colour, old, weight(alpha, opacity))
+                Meeting::Combined => {
+                    converted.map(|pixel| combine(flags.action(), old, pixel) & mask)
                 }
-                Meeting::Palette(blending) => conversion
-                    .pixel(colour)
-                    .and_then(|pixel| blending.pixel(pixel, old, alpha, opacity)),
+                Meeting::Channels(blending) => {
+                    blending.pixel(colour, converted, old, weight(alpha, opacity))
+                }
+                Meeting::Palette(blending) => {
+                    converted.and_then(|pixel| blending.pixel(pixel, old, alpha, opacity))
+                }
             };
             if let Some(drawn) = drawn {
                 *slot = repeated(drawn, bits, field);
+            }
+        }
+        // A guest's colour mapping may have moved output or changed mode:
+        // then nothing more is drawn, in a form the destination no longer has.
+        if guided {
+            let now = Destination::now(os)?;
+            if now.canvas != canvas || !now.format.same_pixels(&format) {
+                break;
             }
         }
         canvas.put_pixels(os, row, left.cast_unsigned(), &line)?;
@@ -587,13 +603,13 @@ impl ChannelBlend {
         }
     }
 
-    /// Source pixel `colour`, through `conversion` where it must be, drawn on
-    /// `under` with the source's share `weight` of 65536; none where the
-    /// conversion draws nothing.
-    fn pixel(&self, conversion: &Conversion, colour: u32, under: u32, weight: u32) -> Option<u32> {
+    /// Source pixel `colour`, or where the blend takes the destination's
+    /// pixels its `converted` one, drawn on `under` with the source's share
+    /// `weight` of 65536; none where the conversion draws nothing.
+    fn pixel(&self, colour: u32, converted: Option<u32>, under: u32, weight: u32) -> Option<u32> {
         let (over, from) = match self.from {
             Some(from) => (colour, from),
-            None => (conversion.pixel(colour)?, self.to),
+            None => (converted?, self.to),
         };
         let (s, d) = (from.channels(over), self.to.channels(under));
         Some(self.to.pack_channels(core::array::from_fn(|c| {

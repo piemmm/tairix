@@ -216,6 +216,34 @@ fn a_quit_is_judged_as_it_comes() {
 }
 
 #[test]
+fn a_task_quit_is_kept_once_judged_as_it_comes_and_let_go_with_its_context() {
+    let mut port = port();
+    assert!(port.open(1) && port.open(2) && port.open(3));
+    port.close(3);
+    port.link.commands.extend([
+        encoded(&Command::QuitTask { context: 1 }),
+        encoded(&Command::QuitTask { context: 2 }),
+        encoded(&Command::QuitTask { context: 1 }),
+        encoded(&Command::QuitTask { context: 3 }),
+    ]);
+    port.take_commands(Some(0));
+    assert_eq!(port.end, None);
+    port.close(2);
+    assert_eq!(port.take_task_quit(), Some(1), "once, an ended one dropped");
+    assert_eq!(port.take_task_quit(), None, "a closed one's let go");
+    let mut port = self::port();
+    assert!(port.open(1));
+    port.link
+        .commands
+        .push_back(encoded(&Command::QuitTask { context: 4 }));
+    port.take_commands(Some(0));
+    assert_eq!(
+        port.end,
+        Some(End::Violation("a task quit of a context never made"))
+    );
+}
+
+#[test]
 fn a_held_session_s_waits_hold_until_it_runs_again() {
     let port = Rc::new(RefCell::new(port()));
     let mut host = WorkerHost(Rc::clone(&port));
@@ -375,4 +403,33 @@ fn a_launch_whose_line_there_is_no_room_to_keep_is_refused() {
         })
         .collect();
     assert_eq!(refused, [(9, true)], "with no error of the guest's");
+}
+
+#[test]
+fn a_window_s_newer_scroll_takes_the_place_of_one_still_waiting() {
+    let mut port = port();
+    let scroll = |window, y| encoded(&Command::Ask(Asked::Scroll { window, x: 0, y }));
+    port.link
+        .commands
+        .extend([scroll(5, -1), scroll(6, 1), scroll(5, -2)]);
+    port.take_commands(Some(0));
+    let mut asked = Vec::new();
+    while let Some(next) = port.take_asked() {
+        asked.push(next);
+    }
+    assert_eq!(
+        asked,
+        [
+            Asked::Scroll {
+                window: 5,
+                x: 0,
+                y: -2
+            },
+            Asked::Scroll {
+                window: 6,
+                x: 0,
+                y: 1
+            },
+        ]
+    );
 }

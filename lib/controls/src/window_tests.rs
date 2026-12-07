@@ -79,6 +79,8 @@ fn furniture() -> WindowFurnitureState {
         size: WindowSizeState::Restored,
         movable: true,
         resizable: true,
+        closes: true,
+        minimizes: true,
     }
 }
 
@@ -1803,6 +1805,148 @@ fn size_toggle_disabled_when_not_resizable() {
     assert_eq!(
         bar.on_pointer(&RELEASE, bounds, Scale::ONE, &theme, &mut sink()),
         None
+    );
+}
+
+#[test]
+fn close_and_minimise_an_application_does_not_support_are_disabled_in_their_slots() {
+    let theme = Theme::dark();
+    let full = TitleBar::new(furniture());
+    let mut withheld = furniture();
+    withheld.closes = false;
+    withheld.minimizes = false;
+    let mut bar = TitleBar::new(withheld);
+    for kind in [WindowControlKind::Close, WindowControlKind::Minimize] {
+        assert!(
+            !bar.control(kind).expect("seated").state().is_actionable(),
+            "{kind:?}"
+        );
+    }
+    assert_eq!(
+        bar.layout(title_bounds(), Scale::ONE, &theme).controls(),
+        full.layout(title_bounds(), Scale::ONE, &theme).controls(),
+        "each keeps its slot"
+    );
+    let close = bar
+        .layout(title_bounds(), Scale::ONE, &theme)
+        .controls()
+        .iter()
+        .find(|(kind, _)| *kind == WindowControlKind::Close)
+        .expect("close")
+        .1;
+    let bounds = title_bounds();
+    let at = moved(
+        close.left() + half(close.width),
+        close.top() + half(close.height),
+    );
+    let _ = bar.on_pointer(&at, bounds, Scale::ONE, &theme, &mut sink());
+    let _ = bar.on_pointer(&PRESS, bounds, Scale::ONE, &theme, &mut sink());
+    assert_eq!(
+        bar.on_pointer(&RELEASE, bounds, Scale::ONE, &theme, &mut sink()),
+        None,
+        "a disabled close asks nothing"
+    );
+    withheld.closes = true;
+    bar.set_furniture(withheld);
+    assert!(bar
+        .control(WindowControlKind::Close)
+        .expect("seated")
+        .state()
+        .is_actionable());
+}
+
+#[test]
+fn a_frame_without_a_title_band_is_its_rim_and_inset_alone() {
+    // An inset wider than the rim, so the band's top reads as the inset.
+    let base = Theme::dark();
+    let mut metrics = *base.metrics();
+    metrics.frame_inset = metrics.border_thickness * 3;
+    let theme = Theme::new(
+        base.id(),
+        base.name(),
+        base.appearance(),
+        *base.palette(),
+        metrics,
+        *base.fonts(),
+        base.cursors().clone(),
+        base.motion(),
+        base.density(),
+        base.contrast(),
+    );
+    let mut frame = WindowFrame::new(furniture());
+    frame.set_titled(false);
+    let insets = frame.insets(Scale::ONE, &theme);
+    assert_eq!(insets.top, insets.bottom, "no band above");
+    let outer = Rect::new(30, 40, 300, 220);
+    let layout = frame.layout(outer, Scale::ONE, &theme);
+    assert_eq!(layout.title_bar.height, 0);
+    let client = Rect::new(120, 90, 400, 300);
+    assert_eq!(
+        frame
+            .layout(
+                frame.outer_for_client(client, Scale::ONE, &theme),
+                Scale::ONE,
+                &theme
+            )
+            .client,
+        client
+    );
+    let top = Point::new(outer.left() + 150, outer.top() + 1);
+    assert!(
+        !matches!(
+            frame.hit(outer, Scale::ONE, &theme, top),
+            FurniturePart::TitleBar | FurniturePart::WindowControl(_)
+        ),
+        "nothing to drag it by or press"
+    );
+    assert!(
+        frame.min_outer_size(Scale::ONE, &theme).0
+            < WindowFrame::new(furniture())
+                .min_outer_size(Scale::ONE, &theme)
+                .0,
+        "nor commands to make room for"
+    );
+}
+
+#[test]
+fn an_attached_window_s_frame_is_its_rim_with_nothing_to_drag_press_or_resize() {
+    let theme = Theme::dark();
+    let frame = WindowFrame::attached();
+    assert!(!frame.titled());
+    assert!(!frame.maximizes());
+    let insets = frame.insets(Scale::ONE, &theme);
+    assert_eq!(
+        (insets.top, insets.left, insets.right),
+        (insets.bottom, insets.bottom, insets.bottom),
+        "the same rim all round"
+    );
+    let outer = Rect::new(30, 40, 300, 220);
+    assert_eq!(frame.grab_region(outer, Scale::ONE, &theme), None);
+    for x in [outer.left(), outer.left() + 150, outer.right() - 1] {
+        for y in [outer.top(), outer.top() + 1, outer.bottom() - 1] {
+            assert!(
+                matches!(
+                    frame.hit(outer, Scale::ONE, &theme, Point::new(x, y)),
+                    FurniturePart::Frame | FurniturePart::Client
+                ),
+                "({x}, {y}) is rim or client"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_frame_at_the_edge_of_the_coordinate_space_lays_out_without_overflowing() {
+    let theme = Theme::dark();
+    let frame = WindowFrame::attached();
+    let outer = Rect::new(i32::MAX, i32::MAX, 300, 220);
+    let layout = frame.layout(outer, Scale::ONE, &theme);
+    assert_eq!(layout.client.origin, outer.origin);
+    let _ = frame.hit(outer, Scale::ONE, &theme, outer.origin);
+    let client = Rect::new(i32::MIN + 1, i32::MIN + 1, 10, 10);
+    assert_eq!(
+        frame.outer_for_client(client, Scale::ONE, &theme).origin,
+        Point::new(i32::MIN, i32::MIN)
     );
 }
 

@@ -49,6 +49,9 @@ mod session;
 #[cfg(freestanding)]
 #[path = "run/speaker.rs"]
 mod speaker;
+#[cfg(freestanding)]
+#[path = "run/wimp.rs"]
+mod wimp;
 
 #[cfg(freestanding)]
 tairix_rt::entry!(main);

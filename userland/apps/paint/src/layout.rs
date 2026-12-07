@@ -280,7 +280,7 @@ impl Layout {
         (needs, panes): (Needs, &Arrangement),
     ) -> Self {
         let gap = gap(theme, scale);
-        let bar = scale.scale_length(theme.metrics().scrollbar_breadth).max(1);
+        let bar = tairix_controls::ScrollBar::breadth(scale, theme);
         let window = Rect::new(0, 0, width, height);
         let mut rest = window;
         let (top, controls, view_strip) =
@@ -408,7 +408,7 @@ impl Layout {
         bar_rows: impl FnOnce(u32) -> u32,
     ) -> (u32, u32) {
         let gap = gap(theme, scale);
-        let bar = scale.scale_length(theme.metrics().scrollbar_breadth).max(1);
+        let bar = tairix_controls::ScrollBar::breadth(scale, theme);
         let canvas = scale.scale_length(MIN_CANVAS);
         let dock = scale.scale_length(DOCK_WIDTH);
         let header = TitleBar::height_of(TitleBarCommands::Pane, scale, theme);

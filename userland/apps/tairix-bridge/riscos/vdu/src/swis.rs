@@ -77,7 +77,9 @@ impl crate::state::Vdu {
         if !inside || !format.graphic() {
             return Ok(None);
         }
-        let canvas = self.canvas();
+        let Some(canvas) = self.canvas() else {
+            return Ok(None);
+        };
         let pixel = canvas.pixel(os, canvas.row_of(py), px.cast_unsigned())?;
         let pixel = pixel & format.pixel_mask();
         Ok(Some(crate::vars::number_of(&format, pixel)))

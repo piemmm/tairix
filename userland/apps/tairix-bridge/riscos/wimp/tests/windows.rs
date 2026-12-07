@@ -1,0 +1,1775 @@
+//! The Window Manager's windows, icons and redraws, held to what genuine
+//! RISC OS 5.30 was probed giving: odd window handles, the state flags an
+//! opening and closing leave, the outline its furniture gives, a window's
+//! block read back, icons numbered from nought, the redraws a poll asks for
+//! in the Wimp's order, and what a task draws held in its window's surface.
+
+mod common;
+
+use common::sprites::{named, with_sprites, AREA, NAME_AT};
+use common::{
+    block, drained_with, initialise, pixel, poll, surface, swi, swi_number, wimp_session, BLOCK,
+};
+use tairix_riscos_filing::session::{command, Session};
+use tairix_riscos_kernel::swi::os::{SPRITE_OP, WRITE_C};
+use tairix_riscos_kernel::swi::wimp;
+
+/// Where a test writes a window's block.
+const DEFINITION: u32 = 0xA000;
+/// A window block's words before its icons.
+const DEFINITION_WORDS: usize = 22;
+/// Furniture of every kind, in the new format, and moveable.
+const FURNISHED: u32 = 0xFF00_0002;
+const AUTO_REDRAW: u32 = 1 << 4;
+const OPEN: u32 = 1 << 16;
+const FULLY_VISIBLE: u32 = 1 << 17;
+/// Black on grey titles, black on light grey work areas, cream focus.
+const COLOURS: [u8; 8] = [7, 2, 7, 1, 3, 1, 12, 0];
+const TOP: u32 = u32::MAX;
+const VISIBLE: [i32; 4] = [200, 200, 600, 500];
+const EXTENT: [i32; 4] = [0, -1000, 1000, 0];
+const MORE: u32 = u32::MAX;
+const REDRAW: u32 = 1;
+const USER_MESSAGE: u32 = 17;
+const POLL_WORD: u32 = 1 << 22;
+const NULLS_MASKED: u32 = 1;
+const DELETED: u32 = 1 << 23;
+const FILLED: u32 = 1 << 5;
+const NEEDS_HELP: u32 = 1 << 7;
+/// Where an icon's background colour lies in its flags.
+const ICON_BACKGROUND_SHIFT: u32 = 28;
+/// Wimp colours 0 and 1 and 11 as a surface holds them, each gun's four
+/// bits repeated.
+const WHITE: u32 = 0x00FF_FFFF;
+const GREY: u32 = 0x00DD_DDDD;
+const RED: u32 = 0x0000_00DD;
+const ICON_BAR: u32 = u32::MAX;
+const ICON_BAR_LEFT: u32 = u32::MAX - 1;
+/// A text icon's block, its box from `x0` across 100 and up 40.
+const fn text_icon(x0: i32, y0: i32) -> [u32; 8] {
+    [
+        x0.cast_unsigned(),
+        y0.cast_unsigned(),
+        (x0 + 100).cast_unsigned(),
+        (y0 + 40).cast_unsigned(),
+        0x0700_0019,
+        u32::from_le_bytes(*b"Icon"),
+        0,
+        0,
+    ]
+}
+
+/// `Wimp_SetColour`'s R0 for Wimp colour `colour` as the background.
+const fn behind(colour: u32) -> u32 {
+    colour | 0x80
+}
+
+fn words_of(rect: [i32; 4]) -> [u32; 4] {
+    rect.map(i32::cast_unsigned)
+}
+
+/// A window's block: shown at `visible`, scrolled to its extent's top left,
+/// with `flags` and `icons`.
+fn definition(visible: [i32; 4], flags: u32, icons: &[[u32; 8]]) -> Vec<u32> {
+    let mut words = vec![0; DEFINITION_WORDS];
+    words[..4].copy_from_slice(&words_of(visible));
+    words[6] = TOP;
+    words[7] = flags;
+    words[8] = u32::from_le_bytes([COLOURS[0], COLOURS[1], COLOURS[2], COLOURS[3]]);
+    words[9] = u32::from_le_bytes([COLOURS[4], COLOURS[5], COLOURS[6], COLOURS[7]]);
+    words[10..14].copy_from_slice(&words_of(EXTENT));
+    words[14] = 0x19;
+    words[16] = 1;
+    words[18] = u32::from_le_bytes(*b"Test");
+    words[21] = u32::try_from(icons.len()).expect("a count");
+    words.extend(icons.iter().flatten());
+    words
+}
+
+/// A window of the caller's task made from [`definition`]: its handle.
+fn create(s: &mut Session, flags: u32, icons: &[[u32; 8]]) -> u32 {
+    let words = definition(VISIBLE, flags, icons);
+    s.kernel
+        .os()
+        .write_words(DEFINITION, &words)
+        .expect("the block");
+    swi(s, wimp::CREATE_WINDOW, &[0, DEFINITION])
+        .expect("made")
+        .r[0]
+}
+
+/// The numbers of the dynamic areas holding windows' surfaces.
+fn surface_areas(s: &mut Session) -> Vec<u32> {
+    use tairix_riscos_kernel::swi::os::DYNAMIC_AREA;
+    let mut areas = Vec::new();
+    let mut at = u32::MAX;
+    loop {
+        at = swi(s, DYNAMIC_AREA, &[3, at]).expect("enumerated").r[1];
+        if at == u32::MAX {
+            return areas;
+        }
+        let name = swi(s, DYNAMIC_AREA, &[2, at]).expect("read").r[8];
+        let (text, _) = s
+            .kernel
+            .os()
+            .read_until(name, 64, |b| b == 0)
+            .expect("its name");
+        if text == b"Wimp window" {
+            areas.push(at);
+        }
+    }
+}
+
+/// The number of the dynamic area holding a window's surface.
+fn surface_area(s: &mut Session) -> u32 {
+    surface_areas(s).first().copied().expect("a window's area")
+}
+
+#[test]
+fn a_task_closes_down_though_a_window_of_its_cannot_be_given_back() {
+    use tairix_riscos_kernel::swi::os::DYNAMIC_AREA;
+    let mut s = wimp_session();
+    let task = initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    // Any program may remove an area, its surface's among them.
+    let area = surface_area(&mut s);
+    swi(&mut s, DYNAMIC_AREA, &[1, area]).expect("removed");
+    assert!(
+        swi_number(&mut s, wimp::CLOSE_DOWN, &[task, common::TASK]).is_err(),
+        "what it could not give back is told"
+    );
+    assert_eq!(
+        swi(&mut s, wimp::READ_SYS_INFO, &[0]).expect("read").r[0],
+        0,
+        "and the task is gone all the same, so none waits on it"
+    );
+}
+
+#[test]
+fn a_poll_that_fails_part_way_leaves_the_next_poll_its_own() {
+    use tairix_riscos_kernel::swi::os::DYNAMIC_AREA;
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED | AUTO_REDRAW, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    drained_with(&mut s, NULLS_MASKED);
+    let mut everything = vec![handle];
+    everything.extend([0, -300, 400, 0].map(i32::cast_unsigned));
+    swi(&mut s, wimp::FORCE_REDRAW, &everything).expect("forced");
+    // With nothing to draw it in, the Wimp's own drawing of it fails.
+    let area = surface_area(&mut s);
+    swi(&mut s, DYNAMIC_AREA, &[1, area]).expect("removed");
+    let mut masked = tairix_riscos_kernel::os::Regs::default();
+    masked.r[..2].copy_from_slice(&[NULLS_MASKED, BLOCK]);
+    assert!(
+        s.kernel
+            .os()
+            .perform(tairix_riscos_kernel::swi::X | wimp::POLL, &mut masked)
+            .is_err(),
+        "the drawing's failure"
+    );
+    let _ = with_block(&mut s, wimp::DELETE_WINDOW, &[handle]);
+    let word = s.kernel.os().rma_claim(4).expect("a word in the RMA");
+    s.kernel.os().write_word(word, 7).expect("set");
+    assert_eq!(
+        swi_number(
+            &mut s,
+            wimp::POLL,
+            &[NULLS_MASKED | POLL_WORD, BLOCK, 0, word]
+        )
+        .map(|regs| regs.r[0]),
+        Ok(13),
+        "the word this poll's own mask asks it to watch"
+    );
+}
+
+#[test]
+fn a_window_and_its_icons_are_charged_to_the_rma_and_given_back_with_it() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let before = common::rma_used(&mut s);
+    let icons = vec![text_icon(0, 0); 100];
+    let handle = create(&mut s, FURNISHED, &icons);
+    let charged = common::rma_used(&mut s) - before;
+    assert!(
+        charged >= 88 + 100 * 32,
+        "{charged} bytes for a definition and its hundred icons"
+    );
+    let block = [handle, 0, 0, 16, 16, 0x1700_0000, 0, 0, 0];
+    s.kernel.os().write_words(BLOCK, &block).expect("the block");
+    swi(&mut s, wimp::CREATE_ICON, &[0, BLOCK]).expect("one more icon");
+    assert!(
+        common::rma_used(&mut s) - before >= charged + 32,
+        "and one more"
+    );
+    s.kernel.os().write_word(BLOCK, handle).expect("handle");
+    swi(&mut s, wimp::DELETE_WINDOW, &[0, BLOCK]).expect("deleted");
+    assert_eq!(common::rma_used(&mut s), before, "all of it given back");
+}
+
+#[test]
+fn the_caret_s_window_and_those_it_is_nested_in_have_the_input_focus_as_genuine_risc_os_gives_it() {
+    const FOCUS: u32 = 1 << 20;
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let [front, back, inner] = [(); 3].map(|()| create(&mut s, FURNISHED, &[]));
+    open(&mut s, front, VISIBLE, [0, 0], TOP);
+    open(&mut s, back, [700, 300, 1100, 700], [0, 0], TOP);
+    open_in(&mut s, inner, [750, 350, 900, 500], [0, 0], back, 0).expect("nested");
+    let focused = |s: &mut Session| {
+        [front, back, inner].map(|window| state(s, window).expect("its state")[7] & FOCUS != 0)
+    };
+    let caret = |s: &mut Session, window: u32, height: u32| {
+        swi(
+            s,
+            wimp::SET_CARET_POSITION,
+            &[
+                window,
+                u32::MAX,
+                0,
+                (-40i32).cast_unsigned(),
+                height,
+                u32::MAX,
+            ],
+        )
+        .expect("placed");
+    };
+    // Probes 160 and 161.
+    assert_eq!(focused(&mut s), [false; 3]);
+    caret(&mut s, front, 40);
+    assert_eq!(focused(&mut s), [true, false, false]);
+    caret(&mut s, back, 0x28 | 1 << 25);
+    assert_eq!(
+        focused(&mut s),
+        [false, true, false],
+        "an invisible caret too"
+    );
+    caret(&mut s, inner, 40);
+    assert_eq!(focused(&mut s), [false, true, true], "and its parent");
+    swi(&mut s, wimp::SET_CARET_POSITION, &[u32::MAX]).expect("gone");
+    assert_eq!(focused(&mut s), [false; 3]);
+}
+
+#[test]
+fn bit_21_is_a_new_window_s_alone_whatever_mode_changes_come_after_as_genuine_risc_os_keeps_it() {
+    const FORCE_ONCE: u32 = 1 << 21;
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let [shown, left] = [(); 2].map(|()| create(&mut s, FURNISHED, &[]));
+    open(&mut s, shown, VISIBLE, [0, 0], TOP);
+    let forced = |s: &mut Session| {
+        [shown, left].map(|window| state(s, window).expect("its state")[7] & FORCE_ONCE != 0)
+    };
+    assert_eq!(forced(&mut s), [false, true], "cleared as it opens");
+    let mode = swi(&mut s, tairix_riscos_kernel::swi::os::SCREEN_MODE, &[1])
+        .expect("read")
+        .r[1];
+    swi(&mut s, wimp::SET_MODE, &[mode]).expect("the desktop's");
+    // Probes 167 and 168.
+    assert_eq!(
+        forced(&mut s),
+        [false, true],
+        "and left so by a mode change"
+    );
+}
+
+#[test]
+fn a_deleted_icon_keeps_its_block_until_no_icon_after_it_is_left_as_genuine_risc_os_keeps_it() {
+    const SELECTED: u32 = 1 << 21;
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let mut icons = vec![text_icon(0, 0); 5];
+    for n in [0, 2, 3] {
+        icons[n][4] |= SELECTED;
+    }
+    let handle = create(&mut s, FURNISHED, &icons);
+    let deleted = |s: &mut Session, n: u32| {
+        s.kernel
+            .os()
+            .write_words(BLOCK, &[handle, n])
+            .expect("the icon");
+        swi(s, wimp::DELETE_ICON, &[0, BLOCK]).expect("deleted");
+    };
+    let listed = |s: &mut Session, mask: u32, settings: u32| {
+        let at = BLOCK + 0x100;
+        swi(s, wimp::WHICH_ICON, &[handle, at, mask, settings]).expect("listed");
+        let mut words = [0; 6];
+        s.kernel.os().read_words(at, &mut words).expect("read");
+        let end = words
+            .iter()
+            .position(|&word| word == u32::MAX)
+            .expect("its end");
+        words[..end].to_vec()
+    };
+    let flags = |s: &mut Session, n: u32| {
+        s.kernel
+            .os()
+            .write_words(BLOCK, &[handle, n])
+            .expect("the icon");
+        swi(s, wimp::GET_ICON_STATE, &[0, BLOCK]).expect("read");
+        s.kernel.os().read_word(BLOCK + 24).expect("its flags")
+    };
+    // Probes 158 and 159.
+    deleted(&mut s, 2);
+    assert_eq!(flags(&mut s, 2), 0x0720_0019 | DELETED, "its block, marked");
+    assert_eq!(listed(&mut s, SELECTED, SELECTED), [0, 2, 3]);
+    assert_eq!(listed(&mut s, SELECTED, 0), [1, 4]);
+    assert_eq!(listed(&mut s, DELETED, DELETED), [2]);
+    s.kernel
+        .os()
+        .write_words(BLOCK, &[handle, 2, 0, SELECTED])
+        .expect("the change");
+    swi(&mut s, wimp::SET_ICON_STATE, &[0, BLOCK]).expect("changed");
+    assert_eq!(
+        flags(&mut s, 2),
+        0x0700_0019 | DELETED,
+        "changed, still deleted"
+    );
+    assert_eq!(listed(&mut s, SELECTED, SELECTED), [0, 3]);
+    deleted(&mut s, 4);
+    assert_eq!(
+        listed(&mut s, 0, 0),
+        [0, 1, 2, 3],
+        "the last one's place gone"
+    );
+    assert_eq!(flags(&mut s, 4), DELETED, "past the last");
+    let block = [handle, 0, 0, 100, 40, 0x0700_0019, 0, 0, 0];
+    s.kernel.os().write_words(BLOCK, &block).expect("the block");
+    let made = swi(&mut s, wimp::CREATE_ICON, &[0, BLOCK]).expect("made").r[0];
+    assert_eq!(made, 2, "the deleted one's place taken");
+    assert_eq!(flags(&mut s, 2), 0x0700_0019);
+}
+
+#[test]
+fn what_a_task_holds_is_given_back_as_the_window_manager_goes() {
+    let mut s = wimp_session();
+    let before = common::rma_used(&mut s);
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[text_icon(0, 0); 10]);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    assert_eq!(surface_areas(&mut s).len(), 1);
+    command(&mut s.kernel.os(), "RMReInit WindowManager").expect("re-initialised");
+    assert_eq!(
+        common::rma_used(&mut s),
+        before,
+        "the task's name and its window"
+    );
+    assert_eq!(surface_areas(&mut s), [], "the window's surface");
+}
+
+/// Window `handle` opened at `visible` and `scroll`, behind `behind`.
+fn open(s: &mut Session, handle: u32, visible: [i32; 4], scroll: [i32; 2], behind: u32) {
+    let [x0, y0, x1, y1] = words_of(visible);
+    let block = [
+        handle,
+        x0,
+        y0,
+        x1,
+        y1,
+        scroll[0].cast_unsigned(),
+        scroll[1].cast_unsigned(),
+        behind,
+    ];
+    s.kernel.os().write_words(BLOCK, &block).expect("the block");
+    swi(s, wimp::OPEN_WINDOW, &[0, BLOCK]).expect("opened");
+}
+
+/// SWI `number` with R1 a block holding `words`: the block's first words it
+/// leaves, or its refusal's number.
+fn with_block(s: &mut Session, number: u32, words: &[u32]) -> Result<[u32; 12], u32> {
+    s.kernel.os().write_words(BLOCK, words).expect("the block");
+    swi_number(s, number, &[0, BLOCK])?;
+    let mut out = [0; 12];
+    s.kernel.os().read_words(BLOCK, &mut out).expect("read");
+    Ok(out)
+}
+
+/// `Wimp_GetWindowState`: the visible area, scroll offsets, the window in
+/// front and the flags.
+fn state(s: &mut Session, handle: u32) -> Result<[u32; 8], u32> {
+    let out = with_block(s, wimp::GET_WINDOW_STATE, &[handle])?;
+    Ok(out[1..9].try_into().expect("eight words"))
+}
+
+/// The rectangles of a redraw `number` begins with `words` in R1's block, in
+/// screen units, the loop run to its end.
+fn rectangles(s: &mut Session, number: u32, words: &[u32]) -> Vec<[i32; 4]> {
+    s.kernel.os().write_words(BLOCK, words).expect("the block");
+    let mut more = swi(s, number, &[0, BLOCK]).expect("begun").r[0];
+    let mut rects = Vec::new();
+    while more != 0 {
+        assert_eq!(more, MORE);
+        let mut rect = [0; 4];
+        s.kernel
+            .os()
+            .read_words(BLOCK + 28, &mut rect)
+            .expect("the rectangle");
+        rects.push(rect.map(u32::cast_signed));
+        more = swi(s, wimp::GET_RECTANGLE, &[0, BLOCK]).expect("next").r[0];
+    }
+    rects
+}
+
+/// Window `handle`'s redraw, run to its end: its rectangles.
+fn redrawn(s: &mut Session, handle: u32) -> Vec<[i32; 4]> {
+    rectangles(s, wimp::REDRAW_WINDOW, &[handle])
+}
+
+#[test]
+fn a_window_s_handle_is_odd_and_its_flags_follow_its_opening_and_closing() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    assert_eq!(handle & 1, 1, "never a task's");
+    assert_eq!(
+        state(&mut s, handle).map(|w| (w[6], w[7])),
+        Ok((TOP, 0xFF20_0002))
+    );
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    let open_state = state(&mut s, handle).expect("its state");
+    assert_eq!(open_state[..4], words_of(VISIBLE));
+    assert_eq!(
+        (open_state[6], open_state[7]),
+        (TOP, FURNISHED | OPEN | FULLY_VISIBLE)
+    );
+    with_block(&mut s, wimp::CLOSE_WINDOW, &[handle]).expect("closed");
+    assert_eq!(
+        state(&mut s, handle).map(|w| (w[6], w[7])),
+        Ok((TOP, FURNISHED))
+    );
+    with_block(&mut s, wimp::DELETE_WINDOW, &[handle]).expect("deleted");
+    assert_eq!(state(&mut s, handle), Err(0x288), "gone");
+    assert_ne!(
+        create(&mut s, FURNISHED, &[]),
+        handle,
+        "a handle names one window only"
+    );
+}
+
+#[test]
+fn the_window_behind_another_is_given_the_one_in_front_of_it() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let back = create(&mut s, FURNISHED, &[]);
+    let front = create(&mut s, FURNISHED, &[]);
+    open(&mut s, back, VISIBLE, [0, 0], TOP);
+    open(&mut s, front, [300, 300, 700, 600], [0, 0], TOP);
+    assert_eq!(state(&mut s, front).map(|w| w[6]), Ok(TOP));
+    let behind = state(&mut s, back).expect("its state");
+    assert_eq!(behind[6], front);
+    assert_eq!(behind[7] & FULLY_VISIBLE, 0, "covered");
+    open(&mut s, front, [300, 300, 700, 600], [0, 0], back);
+    assert_eq!(state(&mut s, back).map(|w| w[6]), Ok(TOP), "sent behind");
+}
+
+#[test]
+fn the_outline_is_the_visible_area_with_its_furniture_round_it() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    let outline = with_block(&mut s, wimp::GET_WINDOW_OUTLINE, &[handle]).expect("read");
+    assert_eq!(outline[1..5], words_of([198, 160, 640, 540]));
+}
+
+#[test]
+fn window_info_gives_the_definition_and_its_icons_unless_asked_not_to() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let icons = [text_icon(10, -60), text_icon(120, -60)];
+    let handle = create(&mut s, FURNISHED, &icons);
+    s.kernel.os().write_word(BLOCK, handle).expect("the handle");
+    swi(&mut s, wimp::GET_WINDOW_INFO, &[0, BLOCK]).expect("read");
+    let mut info = [0; 1 + DEFINITION_WORDS + 16];
+    s.kernel
+        .os()
+        .read_words(BLOCK, &mut info)
+        .expect("the block");
+    let mut expected = definition(VISIBLE, FURNISHED | 1 << 21, &icons);
+    expected.insert(0, handle);
+    assert_eq!(
+        info[..],
+        expected[..],
+        "the handle, 88 bytes of its definition, then its icons"
+    );
+
+    let marker = [0xDEAD_BEEF; 16];
+    s.kernel
+        .os()
+        .write_words(BLOCK + 92, &marker)
+        .expect("marked");
+    swi(&mut s, wimp::GET_WINDOW_INFO, &[0, BLOCK | 1]).expect("read");
+    let mut after = [0; 16];
+    s.kernel
+        .os()
+        .read_words(BLOCK + 92, &mut after)
+        .expect("read");
+    assert_eq!(after, marker, "no icons");
+}
+
+/// Window `handle`'s count of icons.
+fn icon_count(s: &mut Session, handle: u32) -> u32 {
+    s.kernel.os().write_word(BLOCK, handle).expect("the handle");
+    swi(s, wimp::GET_WINDOW_INFO, &[0, BLOCK | 1]).expect("read");
+    s.kernel.os().read_word(BLOCK + 88).expect("the count")
+}
+
+/// An icon made in window `window`: its number.
+fn create_icon(s: &mut Session, window: u32, priority: u32) -> u32 {
+    let mut words = vec![window];
+    words.extend(text_icon(10, -60));
+    s.kernel.os().write_words(BLOCK, &words).expect("the block");
+    swi(s, wimp::CREATE_ICON, &[priority, BLOCK])
+        .expect("made")
+        .r[0]
+}
+
+#[test]
+fn icons_take_the_lowest_free_number_and_trailing_deleted_ones_go() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    let made: Vec<u32> = (0..3).map(|_| create_icon(&mut s, handle, 0)).collect();
+    assert_eq!(made, [0, 1, 2]);
+    with_block(&mut s, wimp::DELETE_ICON, &[handle, 1]).expect("deleted");
+    assert_eq!(icon_count(&mut s, handle), 3, "a gap kept");
+    assert_eq!(create_icon(&mut s, handle, 0), 1, "the lowest free");
+    with_block(&mut s, wimp::DELETE_ICON, &[handle, 1]).expect("deleted");
+    with_block(&mut s, wimp::DELETE_ICON, &[handle, 2]).expect("deleted");
+    assert_eq!(
+        icon_count(&mut s, handle),
+        1,
+        "the trailing deleted icons gone"
+    );
+}
+
+#[test]
+fn the_icon_bar_s_icons_share_one_list_either_side_names() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    assert_eq!(create_icon(&mut s, ICON_BAR, 0), 0);
+    assert_eq!(create_icon(&mut s, ICON_BAR_LEFT, 0), 1, "one list");
+    for side in [ICON_BAR, ICON_BAR_LEFT] {
+        let read = with_block(&mut s, wimp::GET_ICON_STATE, &[side, 1]).expect("read");
+        assert_eq!(read[2..10], text_icon(10, -60), "{side:#X}");
+    }
+}
+
+#[test]
+fn a_bad_window_is_refused_and_no_icon_number_is() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    assert_eq!(state(&mut s, 0x12345), Err(0x288));
+    assert_eq!(
+        state(&mut s, handle + 2),
+        Err(0x288),
+        "odd, but no window's"
+    );
+    let mut unreadable = tairix_riscos_kernel::os::Regs::default();
+    // No memory is mapped there in a session.
+    unreadable.r[1] = 0x8000_0000;
+    assert!(
+        matches!(
+            s.kernel.os().perform(
+                tairix_riscos_kernel::swi::X | wimp::GET_WINDOW_STATE,
+                &mut unreadable
+            ),
+            Err(tairix_riscos_kernel::os::Fail::Unwind(
+                tairix_riscos_kernel::os::Unwind::Transfer
+            ))
+        ),
+        "a block that cannot be read aborts, as it does on RISC OS"
+    );
+    let read = with_block(&mut s, wimp::GET_ICON_STATE, &[handle, 99]).expect("answered");
+    assert_eq!(read[6], DELETED, "read back as deleted");
+    with_block(&mut s, wimp::SET_ICON_STATE, &[handle, 99, 1, 1]).expect("nothing to change");
+    with_block(&mut s, wimp::DELETE_ICON, &[handle, 99]).expect("nothing to delete");
+}
+
+#[test]
+fn an_opened_window_asks_for_its_redraw_and_redrawing_gives_its_visible_area() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    assert_eq!(
+        poll(&mut s, NULLS_MASKED).map(|(r, w)| (r, w[0])),
+        Ok((REDRAW, handle))
+    );
+    s.kernel.os().write_word(BLOCK, handle).expect("the handle");
+    let first = swi(&mut s, wimp::REDRAW_WINDOW, &[0, BLOCK]).expect("begun");
+    assert_eq!(first.r[0], MORE);
+    let mut given = [0; 11];
+    s.kernel.os().read_words(BLOCK, &mut given).expect("read");
+    assert_eq!(given[1..5], words_of(VISIBLE));
+    assert_eq!(given[5..7], [0, 0], "its scroll offsets");
+    assert_eq!(
+        given[7..11],
+        words_of(VISIBLE),
+        "the one rectangle, on the screen"
+    );
+    assert_eq!(
+        swi(&mut s, wimp::GET_RECTANGLE, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(0)
+    );
+    assert_eq!(drained_with(&mut s, NULLS_MASKED), [], "drawn");
+}
+
+#[test]
+fn the_queue_goes_before_a_redraw_and_a_redraw_before_a_poll_word_and_a_null() {
+    let mut s = wimp_session();
+    let task = initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    s.kernel
+        .os()
+        .write_words(BLOCK, &[24, 0, 0, 0, 0x4A0F0, 0])
+        .expect("a message");
+    swi(&mut s, wimp::SEND_MESSAGE, &[USER_MESSAGE, BLOCK, task]).expect("sent");
+    let word = s.kernel.os().rma_claim(4).expect("a word");
+    s.kernel.os().write_word(word, 1).expect("set");
+    let polled = |s: &mut Session| {
+        swi(s, wimp::POLL, &[POLL_WORD, BLOCK, 0, word])
+            .expect("polled")
+            .r[0]
+    };
+    assert_eq!(polled(&mut s), USER_MESSAGE);
+    assert_eq!(polled(&mut s), REDRAW);
+    assert_eq!(block(&mut s)[0], handle);
+    assert_eq!(redrawn(&mut s, handle), [VISIBLE]);
+    assert_eq!(polled(&mut s), 13, "the poll word");
+    s.kernel.os().write_word(word, 0).expect("cleared");
+    assert_eq!(
+        swi_number(&mut s, wimp::POLL, &[POLL_WORD, BLOCK, 0, word]).map(drop),
+        Err(common::NOT_HERE),
+        "then a null event, which a task that did nothing is given at the next frame"
+    );
+}
+
+#[test]
+fn an_update_and_a_forced_redraw_draw_the_box_where_it_shows() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    let boxed = [100, -200, 500, -50].map(i32::cast_unsigned);
+    let mut update = vec![handle];
+    update.extend(boxed);
+    assert_eq!(
+        rectangles(&mut s, wimp::UPDATE_WINDOW, &update),
+        [[300, 300, 600, 450]],
+        "the box on the screen, clipped to the visible area"
+    );
+    assert_eq!(
+        drained_with(&mut s, NULLS_MASKED),
+        [],
+        "an update asks for nothing"
+    );
+    let mut forced = vec![handle];
+    forced.extend(boxed);
+    swi(&mut s, wimp::FORCE_REDRAW, &forced).expect("forced");
+    assert_eq!(
+        poll(&mut s, NULLS_MASKED).map(|(r, w)| (r, w[0])),
+        Ok((REDRAW, handle))
+    );
+    assert_eq!(redrawn(&mut s, handle), [[300, 300, 600, 450]]);
+}
+
+#[test]
+fn setting_an_icon_s_state_draws_it_again_though_nothing_changed() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let text_icon = [100, -200, 500, -50].map(i32::cast_unsigned);
+    let icon = [
+        text_icon[0],
+        text_icon[1],
+        text_icon[2],
+        text_icon[3],
+        0x0700_0001,
+        0,
+        0,
+        0,
+    ];
+    let handle = create(&mut s, FURNISHED, &[icon]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    with_block(&mut s, wimp::SET_ICON_STATE, &[handle, 0, 0, 0]).expect("set");
+    assert_eq!(
+        poll(&mut s, NULLS_MASKED).map(|(r, w)| (r, w[0])),
+        Ok((REDRAW, handle)),
+        "an indirected icon's new text shows so, as RISC OS 5.30 shows it"
+    );
+    assert_eq!(redrawn(&mut s, handle), [[300, 300, 600, 450]]);
+}
+
+#[test]
+fn a_redraw_clears_to_the_work_area_s_colour_and_holds_what_the_task_draws() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    let (_, width, height) = surface(&mut s);
+    assert_eq!((width, height), (200, 150), "a pixel two OS units each way");
+    assert_eq!(pixel(&mut s, 0, 0), GREY, "Wimp colour 1");
+    assert_eq!(pixel(&mut s, 199, 149), GREY);
+
+    let mut update = vec![handle];
+    update.extend([0, -100, 400, 0].map(i32::cast_unsigned));
+    s.kernel
+        .os()
+        .write_words(BLOCK, &update)
+        .expect("the block");
+    assert_eq!(
+        swi(&mut s, wimp::UPDATE_WINDOW, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(MORE)
+    );
+    swi(&mut s, wimp::SET_COLOUR, &[behind(11)]).expect("red behind");
+    swi(&mut s, WRITE_C, &[16]).expect("cleared");
+    assert_eq!(
+        swi(&mut s, wimp::GET_RECTANGLE, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(0)
+    );
+    assert_eq!(pixel(&mut s, 0, 0), RED, "the top band, Wimp colour 11");
+    assert_eq!(pixel(&mut s, 199, 49), RED);
+    assert_eq!(pixel(&mut s, 0, 50), GREY, "and nothing below it");
+}
+
+#[test]
+fn scrolling_keeps_what_was_drawn_and_asks_only_for_what_comes_into_view() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    let mut update = vec![handle];
+    update.extend([0, -200, 400, -100].map(i32::cast_unsigned));
+    s.kernel
+        .os()
+        .write_words(BLOCK, &update)
+        .expect("the block");
+    swi(&mut s, wimp::UPDATE_WINDOW, &[0, BLOCK]).expect("begun");
+    swi(&mut s, wimp::SET_COLOUR, &[behind(11)]).expect("red behind");
+    swi(&mut s, WRITE_C, &[16]).expect("cleared");
+    swi(&mut s, wimp::GET_RECTANGLE, &[0, BLOCK]).expect("ended");
+    assert_eq!(
+        pixel(&mut s, 0, 50),
+        RED,
+        "the band, a third of the way down"
+    );
+
+    open(&mut s, handle, VISIBLE, [0, -100], TOP);
+    assert_eq!(poll(&mut s, NULLS_MASKED).map(|(r, _)| r), Ok(REDRAW));
+    assert_eq!(
+        redrawn(&mut s, handle),
+        [[200, 200, 600, 300]],
+        "the strip come into view"
+    );
+    assert_eq!(
+        pixel(&mut s, 0, 0),
+        RED,
+        "the band moved up with its work area"
+    );
+    assert_eq!(pixel(&mut s, 0, 49), RED);
+    assert_eq!(pixel(&mut s, 0, 50), GREY);
+    assert_eq!(pixel(&mut s, 0, 149), GREY, "the strip drawn");
+
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    assert_eq!(poll(&mut s, NULLS_MASKED).map(|(r, _)| r), Ok(REDRAW));
+    assert_eq!(
+        redrawn(&mut s, handle),
+        [[200, 400, 600, 500]],
+        "scrolled back, the strip at the top come into view"
+    );
+    assert_eq!(pixel(&mut s, 0, 49), GREY, "the strip drawn");
+    assert_eq!(
+        pixel(&mut s, 0, 50),
+        RED,
+        "the band moved back down with its work area"
+    );
+    assert_eq!(pixel(&mut s, 0, 99), RED);
+    assert_eq!(
+        pixel(&mut s, 0, 100),
+        GREY,
+        "and nothing of it carried on past where it belongs"
+    );
+    assert_eq!(pixel(&mut s, 0, 149), GREY);
+}
+
+#[test]
+fn a_window_that_redraws_itself_is_drawn_by_the_wimp_alone() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED | AUTO_REDRAW, &[text_icon(10, -60)]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    assert_eq!(
+        drained_with(&mut s, NULLS_MASKED),
+        [],
+        "no request: the Wimp drew it"
+    );
+    assert_eq!(pixel(&mut s, 199, 149), GREY, "its work area's colour");
+    // The icon's text, centred in its box: four system font characters, 64
+    // by 32 OS units, from x 228 and y 444 on the screen.
+    let inked = (12..28)
+        .flat_map(|y| (14..46).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel(&mut s, x, y) == 0)
+        .count();
+    assert!(inked > 20, "the icon's text in black: {inked} pixels");
+    assert_eq!(pixel(&mut s, 12, 20), GREY, "and nothing beside it");
+}
+
+#[test]
+fn a_task_s_closing_takes_its_windows_and_icons() {
+    let mut s = wimp_session();
+    let task = initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    create_icon(&mut s, ICON_BAR, 0);
+    swi(&mut s, wimp::CLOSE_DOWN, &[task, common::TASK]).expect("closed");
+    initialise(&mut s, "Again", Some(&[]));
+    assert_eq!(state(&mut s, handle), Err(0x288));
+    assert_eq!(
+        create_icon(&mut s, ICON_BAR, 0),
+        0,
+        "the bar's first number free again"
+    );
+}
+
+/// Window `handle`'s box `rect`, in work-area units, cleared to Wimp colour
+/// `colour` in an update.
+fn painted(s: &mut Session, handle: u32, rect: [i32; 4], colour: u32) {
+    let mut update = vec![handle];
+    update.extend(rect.map(i32::cast_unsigned));
+    s.kernel
+        .os()
+        .write_words(BLOCK, &update)
+        .expect("the block");
+    swi(s, wimp::UPDATE_WINDOW, &[0, BLOCK]).expect("begun");
+    swi(s, wimp::SET_COLOUR, &[behind(colour)]).expect("its colour behind");
+    swi(s, WRITE_C, &[16]).expect("cleared");
+    swi(s, wimp::GET_RECTANGLE, &[0, BLOCK]).expect("ended");
+}
+
+/// `Wimp_BlockCopy` of window `handle`'s box `source` to `to`, in work-area
+/// units.
+fn block_copy(s: &mut Session, handle: u32, source: [i32; 4], to: [i32; 2]) {
+    let [x0, y0, x1, y1] = words_of(source);
+    let [to_x, to_y] = to.map(i32::cast_unsigned);
+    swi(s, wimp::BLOCK_COPY, &[handle, x0, y0, x1, y1, to_x, to_y]).expect("copied");
+}
+
+#[test]
+fn a_block_copy_moves_what_shows_and_leaves_the_rest_to_be_drawn() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    painted(&mut s, handle, [0, -100, 100, 0], 11);
+
+    block_copy(&mut s, handle, [0, -100, 100, 0], [200, -300]);
+    assert_eq!(
+        pixel(&mut s, 100, 100),
+        RED,
+        "landed at its new bottom left"
+    );
+    assert_eq!(pixel(&mut s, 149, 149), RED);
+    assert_eq!(
+        [pixel(&mut s, 99, 100), pixel(&mut s, 150, 149)],
+        [GREY, GREY],
+        "and nowhere else"
+    );
+    assert_eq!(pixel(&mut s, 0, 0), RED, "the box itself left as it was");
+    assert_eq!(
+        drained_with(&mut s, NULLS_MASKED),
+        [],
+        "all of it shown, nothing to draw"
+    );
+
+    block_copy(&mut s, handle, [350, -100, 450, 0], [0, -300]);
+    assert_eq!(
+        redrawn(&mut s, handle),
+        [[250, 200, 300, 300]],
+        "where what did not show of it lands, in screen units"
+    );
+
+    swi(
+        &mut s,
+        wimp::FORCE_REDRAW,
+        &[handle, 0, u32::MAX - 99, 50, u32::MAX - 49],
+    )
+    .expect("forced");
+    block_copy(&mut s, handle, [0, -100, 100, 0], [200, -200]);
+    let mut redrawn = redrawn(&mut s, handle);
+    redrawn.sort_unstable();
+    assert_eq!(
+        redrawn,
+        [[200, 400, 250, 450], [400, 300, 450, 350]],
+        "what was still to draw, both where it was and where it went"
+    );
+}
+
+#[test]
+fn a_block_copy_overlapping_itself_reads_each_row_before_it_is_written() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    painted(&mut s, handle, [0, -50, 100, 0], 11);
+    painted(&mut s, handle, [0, -100, 100, -50], 8);
+    let (red, blue) = (pixel(&mut s, 0, 0), pixel(&mut s, 0, 25));
+    assert_ne!(red, blue);
+    block_copy(&mut s, handle, [0, -100, 100, 0], [0, -120]);
+    let column: Vec<u32> = [0, 9, 10, 34, 35, 59]
+        .into_iter()
+        .map(|y| pixel(&mut s, 0, y))
+        .collect();
+    assert_eq!(column, [red, red, red, red, blue, blue], "down by ten rows");
+    block_copy(&mut s, handle, [0, -120, 100, -20], [0, -100]);
+    let column: Vec<u32> = [0, 24, 25, 49]
+        .into_iter()
+        .map(|y| pixel(&mut s, 0, y))
+        .collect();
+    assert_eq!(column, [red, red, blue, blue], "and back up");
+}
+
+#[test]
+fn a_sprite_of_no_palette_is_drawn_in_the_wimp_s_colours() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    with_sprites(&mut s);
+    named(&mut s, b"four");
+    for (x, y) in (0..8).flat_map(|x| (0..8).map(move |y| (x, y))) {
+        swi(&mut s, SPRITE_OP, &[0x12A, AREA, NAME_AT, x, y, 1, 0]).expect("a pixel");
+    }
+    let sprite = swi(&mut s, SPRITE_OP, &[0x118, AREA, NAME_AT])
+        .expect("found")
+        .r[2];
+    // A centred sprite icon, given by its address.
+    let icon = [
+        0,
+        (-48i32).cast_unsigned(),
+        48,
+        0,
+        0x0700_011A,
+        sprite,
+        AREA,
+        0,
+    ];
+    let handle = create(&mut s, FURNISHED, &[icon]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    assert_eq!(
+        pixel(&mut s, 12, 12),
+        0x00DD_DDDD,
+        "Wimp colour 1, not the mode's red"
+    );
+}
+
+/// A filled white icon at the work area's (20, -120), its text black: in
+/// the surface from pixel (10, 40) to (60, 60), its text from x 19.
+fn filled_icon() -> [u32; 8] {
+    let mut icon = text_icon(20, -120);
+    icon[4] |= FILLED;
+    icon
+}
+
+/// A point of the filled icon its text does not reach, and one of the work
+/// area beside it.
+const IN_ICON: (u32, u32) = (11, 50);
+const BESIDE_ICON: (u32, u32) = (5, 50);
+
+fn at(s: &mut Session, (x, y): (u32, u32)) -> u32 {
+    pixel(s, x, y)
+}
+
+/// A loop `number` begun on `words`, its one rectangle cleared to red as
+/// the task's drawing, then ended: the icon's pixel before and after.
+fn drawn_over(s: &mut Session, number: u32, words: &[u32]) -> (u32, u32) {
+    s.kernel.os().write_words(BLOCK, words).expect("the block");
+    assert_eq!(swi(s, number, &[0, BLOCK]).map(|r| r.r[0]), Ok(MORE));
+    let before = at(s, IN_ICON);
+    swi(s, wimp::SET_COLOUR, &[behind(11)]).expect("red behind");
+    swi(s, WRITE_C, &[16]).expect("cleared");
+    assert_eq!(
+        swi(s, wimp::GET_RECTANGLE, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(0)
+    );
+    (before, at(s, IN_ICON))
+}
+
+#[test]
+fn a_redraw_draws_its_icons_over_what_the_task_drew_once_it_asks_for_the_next() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[filled_icon()]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    assert_eq!(
+        drawn_over(&mut s, wimp::REDRAW_WINDOW, &[handle]),
+        (GREY, WHITE),
+        "cleared for the task, the icon drawn once it asked for the next, as RISC OS 5.30 \
+         draws it"
+    );
+    assert_eq!(
+        at(&mut s, BESIDE_ICON),
+        RED,
+        "what it drew beside the icon kept"
+    );
+}
+
+#[test]
+fn an_update_draws_its_icons_over_what_the_task_drew_too() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[filled_icon()]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    let mut update = vec![handle];
+    update.extend([0, -400, 400, 0].map(i32::cast_unsigned));
+    assert_eq!(
+        drawn_over(&mut s, wimp::UPDATE_WINDOW, &update),
+        (WHITE, WHITE),
+        "left as it was for the task, then the icon drawn over what it drew"
+    );
+    assert_eq!(at(&mut s, BESIDE_ICON), RED);
+}
+
+/// `Wimp_SetIconState` of icon `icon` of window `handle`: its flags
+/// toggled by `eor`.
+fn set_state(s: &mut Session, handle: u32, icon: u32, eor: u32) {
+    with_block(s, wimp::SET_ICON_STATE, &[handle, icon, eor, 0]).expect("set");
+}
+
+#[test]
+fn setting_a_filled_icon_s_state_draws_it_at_once_and_asks_for_no_redraw() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[filled_icon()]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    painted(&mut s, handle, [0, -400, 400, 0], 11);
+    assert_eq!((at(&mut s, IN_ICON), at(&mut s, BESIDE_ICON)), (WHITE, RED));
+    set_state(&mut s, handle, 0, 11 << ICON_BACKGROUND_SHIFT);
+    assert_eq!(at(&mut s, IN_ICON), RED, "drawn at once in its new colour");
+    set_state(&mut s, handle, 0, 11 << ICON_BACKGROUND_SHIFT);
+    assert_eq!(at(&mut s, IN_ICON), WHITE, "and back");
+    assert_eq!(at(&mut s, BESIDE_ICON), RED, "nothing beyond its box drawn");
+    assert_eq!(
+        drained_with(&mut s, NULLS_MASKED),
+        [],
+        "its task asked to draw nothing"
+    );
+}
+
+#[test]
+fn an_icon_s_new_flags_decide_whether_it_is_drawn_at_once_or_left_to_its_task() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[filled_icon()]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    let icon_box = [[220, 380, 320, 420]];
+
+    set_state(&mut s, handle, 0, FILLED);
+    assert_eq!(
+        poll(&mut s, NULLS_MASKED).map(|(r, w)| (r, w[0])),
+        Ok((REDRAW, handle)),
+        "made unfilled: its background is its task's to draw"
+    );
+    assert_eq!(redrawn(&mut s, handle), icon_box);
+
+    set_state(&mut s, handle, 0, FILLED);
+    assert_eq!(
+        drained_with(&mut s, NULLS_MASKED),
+        [],
+        "made filled: drawn at once"
+    );
+
+    set_state(&mut s, handle, 0, NEEDS_HELP);
+    assert_eq!(
+        poll(&mut s, NULLS_MASKED).map(|(r, w)| (r, w[0])),
+        Ok((REDRAW, handle)),
+        "one that needs its task's help is left to it"
+    );
+    assert_eq!(redrawn(&mut s, handle), icon_box);
+}
+
+#[test]
+fn closing_or_deleting_a_window_in_its_own_redraw_ends_the_loop() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[filled_icon()]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    s.kernel.os().write_word(BLOCK, handle).expect("the handle");
+    assert_eq!(
+        swi(&mut s, wimp::REDRAW_WINDOW, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(MORE)
+    );
+    swi(&mut s, wimp::CLOSE_WINDOW, &[0, BLOCK]).expect("closed");
+    assert_eq!(
+        swi(&mut s, wimp::GET_RECTANGLE, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(0),
+        "nothing left to draw into its surface, which went with it"
+    );
+
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    s.kernel.os().write_word(BLOCK, handle).expect("the handle");
+    assert_eq!(
+        swi(&mut s, wimp::REDRAW_WINDOW, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(MORE)
+    );
+    swi(&mut s, wimp::DELETE_WINDOW, &[0, BLOCK]).expect("deleted");
+    assert_eq!(
+        swi(&mut s, wimp::GET_RECTANGLE, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(0)
+    );
+}
+
+/// A window of the caller's task shown at `visible` over `extent`, with
+/// `flags`, its work area in Wimp colour `ground`: its handle.
+fn create_over(
+    s: &mut Session,
+    visible: [i32; 4],
+    extent: [i32; 4],
+    flags: u32,
+    ground: u8,
+) -> u32 {
+    let mut words = definition(visible, flags, &[]);
+    words[9] = u32::from_le_bytes([COLOURS[4], COLOURS[5], COLOURS[6], COLOURS[7]]);
+    words[8] = u32::from_le_bytes([COLOURS[0], COLOURS[1], COLOURS[2], ground]);
+    words[10..14].copy_from_slice(&words_of(extent));
+    s.kernel
+        .os()
+        .write_words(DEFINITION, &words)
+        .expect("the block");
+    swi(s, wimp::CREATE_WINDOW, &[0, DEFINITION])
+        .expect("made")
+        .r[0]
+}
+
+/// Window `handle` opened at `visible` and `scroll`, behind `behind`, in
+/// `parent` with `linkage`, as `Wimp_OpenWindow`'s nested form opens it:
+/// the block as it then stands, or the refusal's number.
+fn open_in(
+    s: &mut Session,
+    handle: u32,
+    visible: [i32; 4],
+    scroll: [i32; 2],
+    parent: u32,
+    linkage: u32,
+) -> Result<[i32; 6], u32> {
+    let [x0, y0, x1, y1] = words_of(visible);
+    let block = [
+        handle,
+        x0,
+        y0,
+        x1,
+        y1,
+        scroll[0].cast_unsigned(),
+        scroll[1].cast_unsigned(),
+        TOP,
+    ];
+    s.kernel.os().write_words(BLOCK, &block).expect("the block");
+    swi_number(
+        s,
+        wimp::OPEN_WINDOW,
+        &[0, BLOCK, common::TASK, parent, linkage],
+    )?;
+    let mut opened = [0; 6];
+    s.kernel
+        .os()
+        .read_words(BLOCK + 4, &mut opened)
+        .expect("read");
+    Ok(opened.map(u32::cast_signed))
+}
+
+/// `Wimp_GetWindowState`'s nested form: the visible area, the window it is
+/// nested in and its linkage.
+fn nested_state(s: &mut Session, handle: u32) -> ([i32; 4], u32, u32, u32) {
+    s.kernel.os().write_word(BLOCK, handle).expect("the handle");
+    let regs = swi(s, wimp::GET_WINDOW_STATE, &[0, BLOCK, common::TASK]).expect("read");
+    let mut words = [0; 8];
+    s.kernel
+        .os()
+        .read_words(BLOCK + 4, &mut words)
+        .expect("read");
+    (
+        [words[0], words[1], words[2], words[3]].map(u32::cast_signed),
+        regs.r[3],
+        regs.r[4],
+        words[7],
+    )
+}
+
+/// Each redraw the polls ask for, done as it is asked, until they give
+/// nothing more: its window and rectangles.
+fn redraws(s: &mut Session) -> Vec<(u32, Vec<[i32; 4]>)> {
+    let mut done = Vec::new();
+    for _ in 0..64 {
+        match poll(s, NULLS_MASKED) {
+            Ok((REDRAW, words)) => {
+                let rects = redrawn(s, words[0]);
+                done.push((words[0], rects));
+            }
+            Ok(_) => {}
+            Err(_) => return done,
+        }
+    }
+    panic!("redraws asked for again and again: {done:?}");
+}
+
+const PARENT_VISIBLE: [i32; 4] = [200, 200, 800, 700];
+const PARENT_EXTENT: [i32; 4] = [0, -1000, 1000, 0];
+/// A child's edges linked to its parent's right and top.
+const RIGHT_AND_TOP: u32 = 0x00AA_0000;
+const NO_FURNITURE: u32 = 0x8000_0000;
+
+/// A parent and two windows nested in it as probe 124 of genuine RISC OS
+/// opened them: one linked to its parent's work area, one to its top right.
+fn family(s: &mut Session) -> (u32, u32, u32) {
+    initialise(s, "Probe", Some(&[]));
+    let parent = create_over(s, PARENT_VISIBLE, PARENT_EXTENT, FURNISHED, 1);
+    let work = create_over(s, [300, 300, 500, 500], [0, -200, 200, 0], NO_FURNITURE, 11);
+    let corner = create_over(s, [700, 600, 780, 680], [0, -80, 80, 0], NO_FURNITURE, 10);
+    open(s, parent, PARENT_VISIBLE, [0, 0], TOP);
+    open_in(s, work, [300, 300, 500, 500], [0, 0], parent, 0).expect("nested");
+    open_in(
+        s,
+        corner,
+        [700, 600, 780, 680],
+        [0, 0],
+        parent,
+        RIGHT_AND_TOP,
+    )
+    .expect("nested");
+    (parent, work, corner)
+}
+
+#[test]
+fn a_nested_window_follows_its_parent_as_its_linkage_says() {
+    let mut s = wimp_session();
+    let (parent, work, corner) = family(&mut s);
+    assert_eq!(
+        nested_state(&mut s, work),
+        ([300, 300, 500, 500], parent, 0, 0x8007_0000),
+        "open, shown whole, at its full size, nested in its parent"
+    );
+    assert_eq!(nested_state(&mut s, corner).1, parent);
+    assert_eq!(nested_state(&mut s, corner).2, RIGHT_AND_TOP);
+    assert_eq!(nested_state(&mut s, parent).1, TOP, "the parent at the top");
+
+    open(&mut s, parent, [250, 230, 850, 730], [0, 0], TOP);
+    assert_eq!(
+        nested_state(&mut s, work).0,
+        [350, 330, 550, 530],
+        "moved with it"
+    );
+    assert_eq!(nested_state(&mut s, corner).0, [750, 630, 830, 710]);
+
+    open(&mut s, parent, [250, 230, 850, 730], [0, -100], TOP);
+    assert_eq!(
+        nested_state(&mut s, work).0,
+        [350, 430, 550, 630],
+        "scrolled up with the work area it is linked to"
+    );
+    assert_eq!(
+        nested_state(&mut s, corner).0,
+        [750, 630, 830, 710],
+        "linked to the visible area, it stays"
+    );
+
+    open(&mut s, parent, [250, 230, 650, 630], [0, -100], TOP);
+    assert_eq!(
+        nested_state(&mut s, work).0,
+        [350, 330, 550, 530],
+        "down with the top edge, the work area's anchor"
+    );
+    assert_eq!(
+        nested_state(&mut s, corner).0,
+        [550, 530, 630, 610],
+        "with the right and top edges"
+    );
+}
+
+#[test]
+fn a_nested_window_is_kept_within_its_parent_s_work_area_unless_it_may_leave_it() {
+    let mut s = wimp_session();
+    let (parent, work, _) = family(&mut s);
+    open(&mut s, parent, [250, 230, 650, 630], [0, -100], TOP);
+    assert_eq!(
+        open_in(&mut s, work, [100, 100, 300, 300], [0, 0], parent, 0),
+        Ok([250, 100, 450, 300, 0, 0]),
+        "its left edge kept to the work area's, and the block told so"
+    );
+    let free = create_over(
+        &mut s,
+        [600, 300, 700, 400],
+        [0, -100, 100, 0],
+        NO_FURNITURE | 1 << 6,
+        12,
+    );
+    assert_eq!(
+        open_in(&mut s, free, [100, 100, 200, 200], [0, 0], parent, 0)
+            .map(|block| block[..4].to_vec()),
+        Ok(vec![100, 100, 200, 200])
+    );
+}
+
+#[test]
+fn a_parent_s_redraw_leaves_out_its_nested_windows_and_theirs_is_kept_within_it() {
+    let mut s = wimp_session();
+    let (parent, work, corner) = family(&mut s);
+    let given = redraws(&mut s);
+    assert_eq!(
+        given.iter().map(|(handle, _)| *handle).collect::<Vec<_>>(),
+        [corner, work, parent],
+        "the frontmost first, each after those nested in it"
+    );
+    let rects = &given[2].1;
+    let area = |rect: &[i32; 4]| (rect[2] - rect[0]) * (rect[3] - rect[1]);
+    assert_eq!(
+        rects.iter().map(area).sum::<i32>(),
+        600 * 500 - 204 * 204 - 84 * 84,
+        "less the children's outlines, their borders with them"
+    );
+    let outlines = [[298, 298, 502, 502], [698, 598, 782, 682]];
+    assert!(rects.iter().all(|rect| outlines.iter().all(|outline| {
+        rect[2] <= outline[0]
+            || outline[2] <= rect[0]
+            || rect[3] <= outline[1]
+            || outline[3] <= rect[1]
+    })));
+
+    open(&mut s, parent, [250, 230, 650, 630], [0, -100], TOP);
+    redraws(&mut s);
+    open_in(&mut s, work, [100, 100, 300, 300], [0, 0], parent, 0).expect("moved");
+    redraws(&mut s);
+    swi(
+        &mut s,
+        wimp::FORCE_REDRAW,
+        &[work, 0, u32::MAX - 199, 200, 0],
+    )
+    .expect("forced");
+    assert_eq!(
+        redrawn(&mut s, work),
+        [[250, 230, 450, 300]],
+        "clipped to its parent's visible area"
+    );
+}
+
+#[test]
+fn a_nested_window_s_pixels_show_in_its_top_level_window_s_surface() {
+    let mut s = wimp_session();
+    let (parent, work, corner) = family(&mut s);
+    let order: Vec<u32> = redraws(&mut s).iter().map(|(handle, _)| *handle).collect();
+    assert_eq!(order, [corner, work, parent]);
+    let (base, width, _) = surface_of(&mut s, (300, 250));
+    let at = |s: &mut Session, x: i32, y: i32| {
+        let (column, row) = ((x - 200) / 2, (700 - y) / 2);
+        s.kernel
+            .os()
+            .read_word(base + 16 + 44 + 4 * (row.cast_unsigned() * width + column.cast_unsigned()))
+            .expect("a pixel")
+    };
+    assert_eq!(
+        at(&mut s, 400, 400),
+        RED,
+        "the nested window's red work area"
+    );
+    assert_eq!(at(&mut s, 250, 250), GREY, "the parent's own");
+    assert_eq!(
+        at(&mut s, 740, 640),
+        0x0000_CC00,
+        "the corner window's, Wimp colour 10"
+    );
+    assert_eq!(
+        at(&mut s, 298, 400),
+        0,
+        "its border, in its frame colour, Wimp colour 7"
+    );
+}
+
+#[test]
+fn a_nested_window_reaching_past_its_parent_s_edge_shows_what_of_it_is_inside() {
+    let mut s = wimp_session();
+    let (parent, work, _) = family(&mut s);
+    redraws(&mut s);
+    open(&mut s, parent, PARENT_VISIBLE, [150, 0], TOP);
+    redraws(&mut s);
+    assert_eq!(
+        nested_state(&mut s, work).0,
+        [150, 300, 350, 500],
+        "scrolled past its parent's left edge"
+    );
+    let (base, width, _) = surface_of(&mut s, (300, 250));
+    let (column, row) = ((250 - 200) / 2, (700 - 400) / 2);
+    let pixel = s
+        .kernel
+        .os()
+        .read_word(base + 16 + 44 + 4 * (row * width + column))
+        .expect("a pixel");
+    assert_eq!(pixel, RED, "what of it is inside its parent shows there");
+}
+
+/// A nested window's furniture is the desktop's to draw: its top-level
+/// window's view names it, with where its outline lies and where of that its
+/// border and furniture show.
+#[test]
+fn a_nested_window_s_furniture_is_told_the_desktop_with_where_it_shows() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let parent = create_over(&mut s, PARENT_VISIBLE, PARENT_EXTENT, FURNISHED, 1);
+    let child = create_over(
+        &mut s,
+        [300, 300, 500, 500],
+        [0, -400, 400, 0],
+        FURNISHED,
+        11,
+    );
+    open(&mut s, parent, PARENT_VISIBLE, [0, 0], TOP);
+    open_in(&mut s, child, [300, 300, 500, 500], [0, 0], parent, 0).expect("nested");
+    let mut os = s.kernel.os();
+    let desktop = os.wimp_desktop().expect("the Window Manager");
+    let mut told = Vec::new();
+    (desktop.windows)(&mut os, &mut |view| {
+        let nested: Vec<_> = view
+            .nested
+            .iter()
+            .map(|nested| {
+                (
+                    nested.handle,
+                    nested.furniture & FURNISHED,
+                    nested.visible,
+                    nested.outline,
+                    nested.ring.len(),
+                )
+            })
+            .collect();
+        told.push((view.handle, nested));
+    });
+    let [(top, nested)] = told.as_slice() else {
+        panic!("one top-level window: {told:?}");
+    };
+    assert_eq!(*top, parent);
+    let [(handle, furniture, visible, outline, ring)] = nested.as_slice() else {
+        panic!("one nested window: {nested:?}");
+    };
+    assert_eq!(
+        (*handle, *furniture, *visible),
+        (child, 0x7F00_0000, [300, 300, 500, 500]),
+        "every piece of furniture, bits 24 to 30"
+    );
+    assert!(
+        outline[0] < visible[0] && outline[1] < visible[1] && outline[3] > visible[3],
+        "its border, bars and title bar about it: {outline:?}"
+    );
+    assert!(*ring > 0, "and they show");
+}
+
+#[test]
+fn a_nested_window_holding_the_caret_is_told_the_desktop_as_focused() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let parent = create_over(&mut s, PARENT_VISIBLE, PARENT_EXTENT, FURNISHED, 1);
+    let child = create_over(
+        &mut s,
+        [300, 300, 500, 500],
+        [0, -400, 400, 0],
+        FURNISHED,
+        11,
+    );
+    open(&mut s, parent, PARENT_VISIBLE, [0, 0], TOP);
+    open_in(&mut s, child, [300, 300, 500, 500], [0, 0], parent, 0).expect("nested");
+    let focused = |s: &mut Session| {
+        let mut os = s.kernel.os();
+        let desktop = os.wimp_desktop().expect("the Window Manager");
+        let mut focused = Vec::new();
+        (desktop.windows)(&mut os, &mut |view| {
+            focused.extend(view.nested.iter().map(|nested| nested.focused));
+        });
+        focused
+    };
+    assert_eq!(focused(&mut s), [false], "no caret");
+    swi(
+        &mut s,
+        wimp::SET_CARET_POSITION,
+        &[child, u32::MAX, 10, (-30i32).cast_unsigned(), 40, u32::MAX],
+    )
+    .expect("the caret set");
+    assert_eq!(focused(&mut s), [true], "the caret in it");
+    swi(
+        &mut s,
+        wimp::SET_CARET_POSITION,
+        &[parent, u32::MAX, 10, (-30i32).cast_unsigned(), 40, u32::MAX],
+    )
+    .expect("the caret moved");
+    assert_eq!(focused(&mut s), [false], "the caret in its parent");
+}
+
+/// The surface `size` pixels across and down, among several.
+fn surface_of(s: &mut Session, size: (u32, u32)) -> (u32, u32, u32) {
+    use tairix_riscos_kernel::swi::os::DYNAMIC_AREA;
+    let mut area = u32::MAX;
+    loop {
+        area = swi(s, DYNAMIC_AREA, &[3, area]).expect("enumerated").r[1];
+        assert_ne!(area, u32::MAX, "a surface of {size:?}");
+        let info = swi(s, DYNAMIC_AREA, &[2, area]).expect("read");
+        let (title, _) = s
+            .kernel
+            .os()
+            .read_until(info.r[8], 32, |b| b == 0)
+            .expect("its title");
+        if title != b"Wimp window" {
+            continue;
+        }
+        let mut sprite = [0; 7];
+        s.kernel
+            .os()
+            .read_words(info.r[3] + 16, &mut sprite)
+            .expect("its sprite");
+        if (sprite[4] + 1, sprite[5] + 1) == size {
+            return (info.r[3], size.0, size.1);
+        }
+    }
+}
+
+#[test]
+fn the_window_tree_is_walked_as_wimp_extend_walks_it() {
+    let mut s = wimp_session();
+    let (parent, work, corner) = family(&mut s);
+    let walk = |s: &mut Session, reason: u32, from: u32| {
+        swi(s, wimp::EXTEND, &[reason, from]).expect("walked").r[1]
+    };
+    assert_eq!(walk(&mut s, 6, work), parent, "its parent");
+    assert_eq!(walk(&mut s, 7, parent), corner, "the frontmost nested");
+    assert_eq!(walk(&mut s, 8, parent), work, "the backmost");
+    assert_eq!(walk(&mut s, 9, corner), work, "the one behind it");
+    assert_eq!(walk(&mut s, 10, work), corner, "the one in front of it");
+    assert_eq!(walk(&mut s, 6, parent), TOP, "none");
+    assert_eq!(walk(&mut s, 9, work), TOP);
+    assert_eq!(
+        walk(&mut s, 7, TOP),
+        parent,
+        "the top-level stack's frontmost"
+    );
+    assert_eq!(walk(&mut s, 6, TOP), TOP);
+    assert_eq!(
+        swi(&mut s, wimp::EXTEND, &[12, 0x1111, 0x2222, 0x3333]).map(|regs| regs.r[..4].to_vec()),
+        Ok(vec![12, 0x1111, 0x2222, 0x3333]),
+        "a reason it does not take leaves every register"
+    );
+}
+
+#[test]
+fn a_window_cannot_be_nested_in_itself_or_in_one_nested_in_it() {
+    let mut s = wimp_session();
+    let (parent, work, _) = family(&mut s);
+    assert_eq!(
+        open_in(&mut s, parent, PARENT_VISIBLE, [0, 0], parent, 0),
+        Err(0x2AA),
+        "in itself"
+    );
+    assert_eq!(
+        open_in(&mut s, parent, PARENT_VISIBLE, [0, 0], work, 0),
+        Err(0x2AA)
+    );
+    assert_eq!(
+        open_in(&mut s, work, [300, 300, 500, 500], [0, 0], 0x1234_5679, 0),
+        Err(0x288),
+        "in no window"
+    );
+}
+
+#[test]
+fn closing_a_parent_hides_its_nested_windows_and_deleting_it_leaves_them_closed_at_the_top() {
+    let mut s = wimp_session();
+    let (parent, work, corner) = family(&mut s);
+    redraws(&mut s);
+    s.kernel.os().write_word(BLOCK, parent).expect("handle");
+    swi(&mut s, wimp::CLOSE_WINDOW, &[0, BLOCK]).expect("closed");
+    assert_eq!(
+        nested_state(&mut s, work).3 & OPEN,
+        OPEN,
+        "still open, though nothing shows of it"
+    );
+    assert_eq!(redraws(&mut s), [], "nothing of them to draw");
+    open(&mut s, parent, PARENT_VISIBLE, [0, 0], TOP);
+    let given: Vec<u32> = redraws(&mut s).iter().map(|(handle, _)| *handle).collect();
+    assert_eq!(
+        given,
+        [corner, work, parent],
+        "all shown again, so drawn again"
+    );
+
+    s.kernel.os().write_word(BLOCK, parent).expect("handle");
+    swi(&mut s, wimp::DELETE_WINDOW, &[0, BLOCK]).expect("deleted");
+    let (_, nested_in, linkage, flags) = nested_state(&mut s, corner);
+    assert_eq!(
+        (nested_in, linkage, flags & OPEN),
+        (TOP, RIGHT_AND_TOP, 0),
+        "closed and made top-level, its linkage kept"
+    );
+}
+
+/// Each open window holds its pixels in a dynamic area of its own, which
+/// reserves no more address space than it holds: as many windows show as the
+/// desktop shows, and one grown past its area's size is shown in a larger.
+#[test]
+fn as_many_windows_show_as_the_desktop_shows_and_each_may_grow() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let mut handles = Vec::new();
+    for n in 0..200 {
+        let at = 100 + (n % 20) * 20;
+        let visible = [at, at, at + 400, at + 300];
+        let handle = create_over(&mut s, visible, PARENT_EXTENT, FURNISHED, 1);
+        let [x0, y0, x1, y1] = words_of(visible);
+        let block = [handle, x0, y0, x1, y1, 0, 0, TOP];
+        s.kernel.os().write_words(BLOCK, &block).expect("the block");
+        swi(&mut s, wimp::OPEN_WINDOW, &[0, BLOCK]).unwrap_or_else(|e| panic!("window {n}: {e:?}"));
+        handles.push(handle);
+    }
+    open(&mut s, handles[0], [100, 100, 900, 900], [0, 0], TOP);
+    assert_eq!(
+        nested_state(&mut s, handles[0]).0,
+        [100, 100, 900, 900],
+        "grown, and shown at its new size"
+    );
+}
+
+#[test]
+fn windows_nest_no_deeper_than_the_wimp_keeps_them() {
+    const NESTING_MOST: usize = 64;
+    const TOO_DEEP: u32 = 0x284;
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let visible = [200, 200, 216, 216];
+    let top = create_over(&mut s, visible, PARENT_EXTENT, NO_FURNITURE, 1);
+    open(&mut s, top, visible, [0, 0], TOP);
+    let mut parent = top;
+    for _ in 1..NESTING_MOST {
+        let nested = create_over(&mut s, visible, PARENT_EXTENT, NO_FURNITURE, 1);
+        open_in(&mut s, nested, visible, [0, 0], parent, 0).expect("nested");
+        parent = nested;
+    }
+    let deepest = create_over(&mut s, visible, PARENT_EXTENT, NO_FURNITURE, 1);
+    assert_eq!(
+        open_in(&mut s, deepest, visible, [0, 0], parent, 0),
+        Err(TOO_DEEP),
+        "one window deeper than the most is refused"
+    );
+    // Nor may a tree be brought under another to stand too deep as a whole.
+    let pair = create_over(&mut s, visible, PARENT_EXTENT, NO_FURNITURE, 1);
+    open(&mut s, pair, visible, [0, 0], TOP);
+    let under = create_over(&mut s, visible, PARENT_EXTENT, NO_FURNITURE, 1);
+    open_in(&mut s, under, visible, [0, 0], pair, 0).expect("nested");
+    assert_eq!(
+        open_in(&mut s, pair, visible, [0, 0], parent, 0),
+        Err(TOO_DEEP),
+        "a tree two deep under the deepest window is too deep"
+    );
+    let (_, above, ..) = nested_state(&mut s, parent);
+    let (_, shallow, ..) = nested_state(&mut s, above);
+    assert_eq!(
+        open_in(&mut s, pair, visible, [0, 0], shallow, 0).map(|_| ()),
+        Ok(()),
+        "and fits two levels up, its own two deep reaching the most"
+    );
+}
+
+#[test]
+fn deleting_a_parent_makes_its_closed_nested_windows_top_level_too() {
+    let mut s = wimp_session();
+    let (parent, _, corner) = family(&mut s);
+    s.kernel.os().write_word(BLOCK, corner).expect("handle");
+    swi(&mut s, wimp::CLOSE_WINDOW, &[0, BLOCK]).expect("closed");
+    assert_eq!(nested_state(&mut s, corner).1, parent, "closed, still its");
+    s.kernel.os().write_word(BLOCK, parent).expect("handle");
+    swi(&mut s, wimp::DELETE_WINDOW, &[0, BLOCK]).expect("deleted");
+    let (_, nested_in, linkage, _) = nested_state(&mut s, corner);
+    assert_eq!(
+        (nested_in, linkage),
+        (TOP, RIGHT_AND_TOP),
+        "top-level, so no later window reusing the handle takes it in"
+    );
+}
+
+/// Each event the polls give, redraws done as they are asked and left out,
+/// until they give nothing more.
+fn events_drawing(s: &mut Session) -> Vec<(u32, [u32; 8])> {
+    let mut given = Vec::new();
+    for _ in 0..64 {
+        match poll(s, NULLS_MASKED) {
+            Ok((REDRAW, words)) => {
+                redrawn(s, words[0]);
+            }
+            Ok(event) => given.push(event),
+            Err(_) => return given,
+        }
+    }
+    panic!("events given again and again: {given:x?}");
+}
+
+#[test]
+fn a_change_of_the_desktop_s_screen_is_told_as_a_mode_change_and_keeps_windows_on_it() {
+    use tairix_riscos_kernel::desktop::DesktopScreen;
+    use tairix_riscos_kernel::swi::os::READ_MODE_VARIABLE;
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    open(&mut s, handle, [1400, 600, 1800, 900], [0, 0], TOP);
+    events_drawing(&mut s);
+    let smaller = DesktopScreen {
+        width: 800,
+        height: 600,
+        ..DesktopScreen::REFERENCE
+    };
+    s.kernel.os().set_desktop_screen(smaller);
+    let told: Vec<u32> = events_drawing(&mut s)
+        .iter()
+        .filter(|(reason, _)| *reason == USER_MESSAGE)
+        .map(|(_, words)| words[4])
+        .collect();
+    assert_eq!(
+        told,
+        [9, 0x400CF, 0x400C1],
+        "the palette, the font, then the mode, as RISC OS 5.30 tells of a mode change"
+    );
+    let limit = |s: &mut Session, variable: u32| {
+        swi(s, READ_MODE_VARIABLE, &[u32::MAX, variable])
+            .expect("read")
+            .r[2]
+    };
+    assert_eq!(
+        (limit(&mut s, 11), limit(&mut s, 12)),
+        (799, 599),
+        "the task's screen made the desktop's new one"
+    );
+    let [x0, y0, x1, y1, ..] = state(&mut s, handle).expect("its state");
+    let outline_right = x1.cast_signed() + 40;
+    assert!(
+        outline_right <= 1600 && y1.cast_signed() + 40 <= 1200,
+        "kept on the smaller screen: {:?}",
+        [x0, y0, x1, y1]
+    );
+}

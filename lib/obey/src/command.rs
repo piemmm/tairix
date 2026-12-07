@@ -15,6 +15,9 @@ use crate::{byte, is_terminator, line, name, Budget, Error};
 /// The longest command line: its terminator comes within this many bytes.
 pub const MOST_LINE: usize = 1024;
 
+/// The most bytes of a command line before its terminator.
+pub const MOST_TEXT: usize = MOST_LINE - 1;
+
 /// The most `If`s one line nests.
 const MOST_NESTED: usize = 32;
 

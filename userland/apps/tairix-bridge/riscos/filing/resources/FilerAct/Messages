@@ -1,0 +1,47 @@
+# Filer_Action's words, in TAIRiX Bridge's own.
+Name:File action
+Copy:Copying
+Move:Renaming
+Delete:Deleting
+Access:Changing access
+SetType:Changing file type
+Count:Counting
+CopyMove:Moving
+CopyLocal:Copying
+Stamp:Stamping
+Find:Searching
+Asking:%0 - Confirm
+Stopped:%0 - Stopped
+Found:%0 - Found
+Finished:%0 - Finished
+Locked:%0 locked objects left in place
+Many:%0.<several>
+BytesLeft:%0 bytes still to copy
+FilesCopied:%0 files copied
+FilesMoved:%0 files moved
+Moved:%0 objects renamed
+MoveLeft:%0 still to rename
+DirsDeleted:%0 directories deleted
+FilesDeleted:%0 files deleted
+DirsChanged:%0 directories changed
+FilesChanged:%0 files changed
+FilesTyped:%0 files retyped
+TypeLeft:%0 still to retype
+FilesCounted:%0 files in all
+BytesCounted:%0 bytes in all
+DirsStamped:%0 directories stamped
+FilesStamped:%0 files stamped
+DirsSearched:%0 directories searched
+FilesSearched:%0 files searched
+Abort:Abort
+No:No
+Yes:Yes
+Quiet:All
+Skip:Skip
+Retry:Retry
+Continue:Continue
+Run:Run
+View:Open
+OK:OK
+IntoItself:%0 would be copied onto or into itself
+Misread:A file's filing system answered a read with more than it was asked for

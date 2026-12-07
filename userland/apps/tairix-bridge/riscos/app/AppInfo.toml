@@ -23,5 +23,8 @@ document-access = "read-write"
 associations = ["application/x-riscos-application", "application/x-riscos-absolute", "application/x-riscos-utility", "application/x-riscos-module", "application/x-riscos-basic", "application/x-riscos-obey", "application/x-riscos-desktop", "application/x-riscos-command", "application/x-riscos-document"]
 # The shared session's own disc.
 documents-folder = "RISC OS"
+# RISC OS's desktop runs on TAIRiX's: its panes are windows attached to others
+# of its own, which only a bundle hosting a foreign desktop is admitted.
+hosts = "foreign-desktop"
 library = "Utilities"
 library-icon = "TAIRiXBridge.png"

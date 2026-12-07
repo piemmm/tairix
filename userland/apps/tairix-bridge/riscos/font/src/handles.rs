@@ -48,6 +48,9 @@ pub(crate) struct Master {
     pub(crate) serial: u64,
     /// The sizes of it in use.
     uses: u32,
+    /// A face of a desktop font since changed: kept for the handles that
+    /// hold it, found by no new search.
+    retired: bool,
 }
 
 /// Where the bitmap files of a font in `prefix` are: its encoding's
@@ -88,11 +91,14 @@ impl Master {
             source,
             serial: 0,
             uses: 0,
+            retired: false,
         }
     }
 
     fn is(&self, identifier: &[u8], encoding: Option<&[u8]>) -> bool {
-        self.identifier.eq_ignore_ascii_case(identifier) && self.encoding.as_deref() == encoding
+        !self.retired
+            && self.identifier.eq_ignore_ascii_case(identifier)
+            && self.encoding.as_deref() == encoding
     }
 }
 
@@ -164,6 +170,20 @@ impl Handles {
         master.serial = self.serial;
         self.serial += 1;
         master
+    }
+
+    /// Every master of the desktop font retired, as its face is now another:
+    /// what holds one keeps it, and a new search makes another.
+    pub(crate) fn retire_desktop(&mut self) {
+        for slot in &mut self.slots {
+            if let Slot::Master(master) = slot {
+                let named =
+                    core::str::from_utf8(&master.identifier).is_ok_and(crate::desktop::names);
+                if master.source == Source::Face && named {
+                    master.retired = true;
+                }
+            }
+        }
     }
 
     /// The serials of the masters let go of since this was last asked.

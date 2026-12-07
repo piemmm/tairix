@@ -28,8 +28,9 @@ use tairix_abi::window_ipc::{
     encode_screensaver_reply, AppBar, AppMenu, ClipboardHeld, ClipboardKind, CursorShape,
     DialogModality, DragItems, DropOperation, HandOverApplication, HandOverDocument,
     HandOverOutcome, HandOverTarget, KeyboardMode, LayerDepth, MenuRefusal, OfferedItem,
-    PickPurpose, PointerAction, PreviewSubject, SystemTask, TerrainPlate, ToolOver, WindowEvent,
-    WindowRegion, WindowView, MENU_OPEN_REVISION, WINDOW_SCREENSAVER_REPLY_MAX,
+    PickPurpose, PointerAction, PreviewSubject, ScrollAxis, ScrollBars, ScrollRequest, StackPlace,
+    SystemTask, TerrainPlate, ToolOver, WindowEvent, WindowFurniture, WindowRegion, WindowView,
+    MENU_OPEN_REVISION, WINDOW_SCREENSAVER_REPLY_MAX,
 };
 use tairix_abi::{AppIdentity as AttestedApp, BundleId, Errno, ProcId};
 use tairix_browse::DirectorySource;
@@ -40,8 +41,9 @@ use tairix_log::{EventId, Field, FieldValue};
 use tairix_theme::CursorKind;
 use tairix_wallpaper::DesktopSettings;
 use tairix_window::{
-    Activation, AlertOpen, AuthoriseFor, ClientRegion, CursorSetName, DialogSpec, FrameUse,
-    HandOverDesk, OpenEntry, PlacedFile, PreviewSize, ToolSpec, WallpaperName, WindowHost,
+    Activation, AlertOpen, AttachedSpec, AuthoriseFor, ClientRegion, CursorSetName, DialogSpec,
+    FrameUse, HandOverDesk, OpenEntry, PlacedFile, PreviewSize, ToolSpec, WallpaperName,
+    WindowHost,
 };
 
 use crate::documents::{self, before, DocumentsAsk, DocumentsFolders};
@@ -53,8 +55,8 @@ use tairix_taskbar::menu::{about_sheet, app_menu};
 use tairix_taskbar::MenuSubject;
 use tairix_window::WindowSizing;
 use tairix_wm::{
-    Color, Compositor, CursorHint, InputResponse, Pixel, Placement, Point, Rect, Surface, Window,
-    WindowControlKind, WindowFrame, WindowId,
+    Color, Compositor, CursorHint, InputResponse, Pixel, Placement, Point, Rect, Reframed, Surface,
+    Window, WindowControlKind, WindowFrame, WindowId,
 };
 
 use crate::alert::{alert_title, app_speaker, dialog_title, Alerts, Speaker, ALERT_ARM_NS};
@@ -132,6 +134,21 @@ pub const RAISE_REFUSED: EventId = EventId(20_020);
 
 /// The exact message [`RAISE_REFUSED`] is emitted with.
 pub const RAISE_REFUSED_MESSAGE: &str = "window raise refused";
+
+/// Event id of an application's request to put its own window against
+/// another of its own, refused because it would bring the window over
+/// another application's.
+pub const RESTACK_REFUSED: EventId = EventId(20_049);
+
+/// The exact message [`RESTACK_REFUSED`] is emitted with.
+pub const RESTACK_REFUSED_MESSAGE: &str = "window restack refused";
+
+/// Event id of an application's request for an attached window, refused
+/// because its signed manifest does not declare it hosts a foreign desktop.
+pub const ATTACHED_REFUSED: EventId = EventId(20_050);
+
+/// The exact message [`ATTACHED_REFUSED`] is emitted with.
+pub const ATTACHED_REFUSED_MESSAGE: &str = "attached window refused";
 
 /// Event id of a hand-over that reached a running instance but may bring
 /// nothing forward, because the user was neither working in the caller nor
@@ -385,6 +402,15 @@ struct WindowRecord {
     /// The newest serial whose fate the window was told: fates go in serial
     /// order, so none names a present older than one already finished.
     told: u64,
+    /// Where a top-level window's client area stood when its owner last
+    /// moved it or was told of a move: how far it is from there now is how
+    /// far the user or the window manager moved it.
+    origin: Option<Point>,
+    /// How many of its owner's top-level windows stood in front of it when
+    /// its owner was last told.
+    stacked: Option<u32>,
+    /// The stack generation at which it was last told it was put somewhere.
+    restacked: u64,
 }
 
 impl WindowRecord {
@@ -395,6 +421,20 @@ impl WindowRecord {
             || (self.first_frame == FirstFrame::Shown && self.retitled)
             || self.sized.is_some()
     }
+}
+
+/// A top-level window's place among its owner's top-level windows, as one walk
+/// of the stack found it.
+#[derive(Clone, Copy, Debug)]
+struct OwnPlace {
+    window_id: u64,
+    owner: ProcId,
+    /// How many windows of any owner's the walk passed before this one.
+    front: u32,
+    /// How many of its owner's top-level windows stand in front of it.
+    depth: u32,
+    /// The stack generation at which its family was last put somewhere.
+    restacked: u64,
 }
 
 /// When a served window first answers a press: a dialog only a moment after
@@ -424,6 +464,12 @@ enum Standing {
     /// A dialog window the compositor window owns, placed over it by the
     /// session and holding it when owner-modal.
     Dialog(WindowId),
+    /// A window kept at its offset from the compositor window it is attached
+    /// to, which its application places.
+    Attached(WindowId),
+    /// A desktop layer surface, placed by depth rather than among its
+    /// owner's windows.
+    Layer,
 }
 
 impl Standing {
@@ -431,8 +477,11 @@ impl Standing {
     /// its own.
     const fn parent(self) -> Option<WindowId> {
         match self {
-            Self::TopLevel => None,
-            Self::Popup(parent) | Self::Tool(parent) | Self::Dialog(parent) => Some(parent),
+            Self::TopLevel | Self::Layer => None,
+            Self::Popup(parent)
+            | Self::Tool(parent)
+            | Self::Dialog(parent)
+            | Self::Attached(parent) => Some(parent),
         }
     }
 }
@@ -463,6 +512,11 @@ pub struct SessionWindows {
     /// change takes, so the hold-back and the client's folding treat it
     /// identically.
     owed: VecDeque<WindowEvent>,
+    /// Each top-level window's place among its owner's as the stack last
+    /// stood, kept between walks so none allocates.
+    places: Vec<OwnPlace>,
+    /// The stack generation the last walk saw.
+    stack_seen: u64,
     /// Window-channel ids closed since the last take, whose previews the serve
     /// loop has yet to withdraw: a teardown bridge cannot reach the preview
     /// desk, and every close reaches this table.
@@ -666,14 +720,16 @@ impl SessionWindows {
 
     /// What holds compositor window `wm` modal, if anything: its own holder,
     /// or the holder of the window a popup or tool window of it belongs to,
-    /// since both act on their owner's content.
+    /// since both act on their owner's content, or of the window an attached
+    /// one is part of.
     #[must_use]
     pub fn holder_of(&self, wm: WindowId) -> Option<WindowId> {
         self.holds.holder(wm).or_else(|| {
             let record = self.by_wm.get(&wm).and_then(|ipc| self.records.get(ipc))?;
             match record.standing {
                 Standing::Popup(owner) | Standing::Tool(owner) => self.holds.holder(owner),
-                Standing::TopLevel | Standing::Dialog(_) => None,
+                Standing::Attached(parent) => self.holder_of(parent),
+                Standing::TopLevel | Standing::Dialog(_) | Standing::Layer => None,
             }
         })
     }
@@ -740,7 +796,139 @@ impl SessionWindows {
         self.owe_resized(resized);
     }
 
-    fn owe_resized(&mut self, resized: Vec<(WindowId, WindowSizeState, Rect)>) {
+    /// Note top-level window `window_id` where its owner just moved it, so
+    /// its own move is never told it.
+    fn moved_by_owner(&mut self, window_id: u64, compositor: &Compositor) {
+        if let Some(record) = self.records.get_mut(&window_id) {
+            record.origin = compositor
+                .window_client_rect(record.wm)
+                .map(|client| client.origin);
+        }
+    }
+
+    /// The served top-level window `wm` is: never a layer surface, which is
+    /// placed by depth rather than among its owner's windows.
+    fn placed_window(&self, wm: WindowId) -> Option<(u64, &WindowRecord)> {
+        let &window_id = self.by_wm.get(&wm)?;
+        let record = self.records.get(&window_id)?;
+        (record.standing == Standing::TopLevel).then_some((window_id, record))
+    }
+
+    /// Each top-level window's place among its owner's into `places`, front
+    /// to back.
+    fn find_places(&mut self, compositor: &Compositor) {
+        self.places.clear();
+        let mut front = 0u32;
+        for (wm, restacked) in compositor.stacking().rev() {
+            let Some((window_id, record)) = self.placed_window(wm) else {
+                continue;
+            };
+            self.places.push(OwnPlace {
+                window_id,
+                owner: record.owner,
+                front,
+                depth: 0,
+                restacked,
+            });
+            front = front.saturating_add(1);
+        }
+        // In place, so no walk allocates: each owner's windows are numbered
+        // together in front-to-back order, then put back in it.
+        self.places
+            .sort_unstable_by_key(|place| (place.owner, place.front));
+        let mut previous = None;
+        let mut depth = 0u32;
+        for place in &mut self.places {
+            depth = if previous == Some(place.owner) {
+                depth.saturating_add(1)
+            } else {
+                0
+            };
+            previous = Some(place.owner);
+            place.depth = depth;
+        }
+        self.places.sort_unstable_by_key(|place| place.front);
+    }
+
+    /// Owe each owner every top-level window of its own put somewhere in the
+    /// stack, or that its other windows moved around, since it was last told:
+    /// so the latest report of each says where it stands among them.
+    pub fn owe_restacks(&mut self, compositor: &Compositor) {
+        let generation = compositor.stack_generation();
+        if generation == self.stack_seen {
+            return;
+        }
+        self.stack_seen = generation;
+        self.find_places(compositor);
+        for place in &self.places {
+            let Some(record) = self.records.get_mut(&place.window_id) else {
+                continue;
+            };
+            let moved = record.restacked != place.restacked;
+            if record.stacked == Some(place.depth) && !moved {
+                continue;
+            }
+            record.stacked = Some(place.depth);
+            record.restacked = place.restacked;
+            self.owed.push_back(WindowEvent::Restacked {
+                window_id: place.window_id,
+                depth: place.depth,
+                moved,
+            });
+        }
+    }
+
+    /// What the user asked of window `wm`'s scroll bar along `axis`, as the
+    /// event its owner is told, when `wm` is a served window.
+    ///
+    /// Delivered as it happens rather than owed to the end of the wake, so a
+    /// click that followed the scroll in the same batch reaches the owner
+    /// after it.
+    #[must_use]
+    pub fn scroll_event(
+        &self,
+        wm: WindowId,
+        axis: ScrollAxis,
+        request: ScrollRequest,
+    ) -> Option<WindowEvent> {
+        Some(WindowEvent::ScrollRequested {
+            window_id: self.ipc_id(wm)?,
+            axis,
+            request,
+        })
+    }
+
+    /// Owe each top-level window's owner how far the user or the window
+    /// manager moved it since it was last told or moved it itself, never
+    /// where it is.
+    pub fn owe_moves(&mut self, compositor: &mut Compositor) {
+        for (wm, now) in compositor.take_client_moves() {
+            let Some(window_id) = self.placed_window(wm).map(|(window_id, _)| window_id) else {
+                continue;
+            };
+            let Some(record) = self.records.get_mut(&window_id) else {
+                continue;
+            };
+            if let Some(was) = record.origin.replace(now).filter(|&was| was != now) {
+                self.owed.push_back(WindowEvent::Moved {
+                    window_id,
+                    dx: now.x.saturating_sub(was.x),
+                    dy: now.y.saturating_sub(was.y),
+                });
+            }
+        }
+    }
+
+    /// Owe each owner whose window's client the window manager resized when
+    /// the window's frame re-banded the extent it now has.
+    pub fn owe_rebanded(&mut self, compositor: &mut Compositor) {
+        self.owe_resized(compositor.take_rebanded());
+    }
+
+    fn owe_resized(
+        &mut self,
+        resized: impl IntoIterator<Item = (WindowId, WindowSizeState, Rect)>,
+    ) {
         for (wm, state, client) in resized {
             let Some(window_id) = self.ipc_id(wm) else {
                 continue;
@@ -1080,7 +1268,7 @@ impl SessionWindows {
     pub fn top_level(&self) -> impl Iterator<Item = u64> + '_ {
         self.records
             .iter()
-            .filter(|(_, record)| record.standing == Standing::TopLevel)
+            .filter(|(_, record)| matches!(record.standing, Standing::TopLevel | Standing::Layer))
             .map(|(&ipc, _)| ipc)
     }
 
@@ -1146,12 +1334,19 @@ impl SessionWindows {
                 owner,
                 armed: match standing {
                     Standing::Dialog(_) => Armed::Unseen,
-                    Standing::TopLevel | Standing::Popup(_) | Standing::Tool(_) => Armed::Always,
+                    Standing::TopLevel
+                    | Standing::Popup(_)
+                    | Standing::Tool(_)
+                    | Standing::Attached(_)
+                    | Standing::Layer => Armed::Always,
                 },
                 covered: self.desktop_covered,
                 latched: None,
                 queued: None,
                 told: 0,
+                origin: None,
+                stacked: None,
+                restacked: 0,
             },
         );
         self.by_wm.insert(wm, ipc);
@@ -1424,7 +1619,11 @@ fn tool_window(wm: WindowId, windows: &SessionWindows) -> Option<(u64, WindowId)
     let window_id = windows.ipc_id(wm)?;
     match windows.records.get(&window_id)?.standing {
         Standing::Tool(parent) => Some((window_id, parent)),
-        Standing::TopLevel | Standing::Popup(_) | Standing::Dialog(_) => None,
+        Standing::TopLevel
+        | Standing::Popup(_)
+        | Standing::Dialog(_)
+        | Standing::Attached(_)
+        | Standing::Layer => None,
     }
 }
 
@@ -1816,6 +2015,10 @@ pub struct ShellWindowHost<'a> {
     /// be carried out off the loop ([`NoRiscOs`](crate::riscos::NoRiscOs)
     /// for a bridge that only tears windows down).
     pub riscos: &'a mut dyn RiscOsHost,
+    /// What the installed bundles' signed manifests attest, which decides
+    /// who may open what only a hosted desktop may (an empty index for a
+    /// bridge that only tears windows down, which admits nobody).
+    pub manifests: &'a BundleIndex,
 }
 
 /// The [`LaunchHost`] a hand-over resolves through: the engine's own routes,
@@ -2153,15 +2356,36 @@ impl ShellWindowHost<'_> {
         );
     }
 
-    /// Record a refused request of `caller`'s about its window `window_id` as
-    /// the event `(id, message)`, for `reason`: a raise, or a pick.
+    /// What window `wm`'s frame being declared anew came to: `None`, a
+    /// window with no frame to hold it, is refused; a client resized to keep
+    /// a maximized window's place is told its new size.
+    fn owe_reframed(&mut self, wm: WindowId, reframed: Option<Reframed>) -> Result<(), Errno> {
+        match reframed.ok_or(Errno::NotSupported)? {
+            Reframed::Framed => Ok(()),
+            Reframed::Resized(client) => {
+                let state = self
+                    .compositor
+                    .window(wm)
+                    .map_or(WindowSizeState::Restored, Window::size_state);
+                self.windows.owe_resized([(wm, state, client)]);
+                Ok(())
+            }
+        }
+    }
+
+    /// Record a refused window request, naming the caller by the process and
+    /// bundle the kernel attests as well as by the name its bar slot shows,
+    /// which another application may share.
     fn note_window_refused(
         &self,
         (id, message): (EventId, &'static str),
         (caller, window_id): (Option<ProcId>, u64),
         reason: &'static str,
     ) {
-        let caller = caller.and_then(|caller| self.apps.attested_identity(caller));
+        let name = caller.and_then(|caller| self.apps.attested_identity(caller));
+        let bundle = caller.and_then(|caller| self.apps.attested_bundle(caller));
+        let mut hex = [0u8; tairix_abi::PROC_ID_HEX_LEN];
+        let process = caller.map_or("", |caller| caller.write_hex(&mut hex));
         tairix_log::log(
             self.shell.audit(),
             &tairix_log::Event {
@@ -2171,7 +2395,15 @@ impl ShellWindowHost<'_> {
                 fields: &[
                     Field {
                         key: "caller",
-                        value: FieldValue::Str(caller.as_ref().map_or("", |app| app.name.as_str())),
+                        value: FieldValue::Str(name.as_ref().map_or("", |app| app.name.as_str())),
+                    },
+                    Field {
+                        key: "process",
+                        value: FieldValue::Str(process),
+                    },
+                    Field {
+                        key: "bundle",
+                        value: FieldValue::Str(bundle.as_deref().unwrap_or("")),
                     },
                     Field {
                         key: "window",
@@ -2400,6 +2632,12 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
                 .note(LayerDecision::Refused(Errno::NotFound));
             return Err(Errno::NotFound);
         }
+        if !self.windows.layers.has_room() {
+            self.windows
+                .layers
+                .note(LayerDecision::Refused(Errno::LimitExceeded));
+            return Err(Errno::LimitExceeded);
+        }
         let origin = clamped_origin((x, y), (surface.width_px, surface.height_px), work_area);
         // Opened *transparent* rather than unpresented, and off the taskbar.
         // A window opened unpresented stays hidden until something maps it,
@@ -2428,19 +2666,18 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         if self.windows.layers.is_suppressed() {
             self.compositor.set_visible(wm, false);
         }
-        self.windows.layers.opened(LayerSurface {
-            ipc: window_id,
-            wm,
-            depth,
-        });
+        if let Err(err) = self
+            .windows
+            .layers
+            .opened(LayerSurface { ipc: window_id, wm })
+        {
+            self.compositor.remove(wm);
+            self.windows.layers.note(LayerDecision::Refused(err));
+            return Err(err);
+        }
         self.windows.layers.note(LayerDecision::Opened);
-        self.windows.insert(
-            window_id,
-            wm,
-            Standing::TopLevel,
-            owner,
-            FirstFrame::Awaited,
-        );
+        self.windows
+            .insert(window_id, wm, Standing::Layer, owner, FirstFrame::Awaited);
         Ok(())
     }
 
@@ -2474,7 +2711,154 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
             self.shell.presenter().bar_window(),
             depth,
         );
-        self.windows.layers.placed(depth);
+        Ok(())
+    }
+
+    fn window_move_requested(&mut self, window_id: u64, dx: i32, dy: i32) -> Result<(), Errno> {
+        let wm = self.windows.wm_id(window_id).ok_or(Errno::NotFound)?;
+        // A window the user is moving or resizing, or one filling the
+        // screen, stays as the user has it.
+        let grabs = self.shell.router().wm();
+        if self.seat_held
+            || self.shell.drag_active()
+            || self.windows.is_held(window_id)
+            || grabs.moving() == Some(wm)
+            || grabs.resizing() == Some(wm)
+        {
+            return Err(Errno::SeatBusy);
+        }
+        let window = self.compositor.window(wm).ok_or(Errno::NotFound)?;
+        if window.size_state() != WindowSizeState::Restored {
+            return Err(Errno::Busy);
+        }
+        let bounds = window.bounds();
+        let work_area = self.shell.work_area(self.compositor);
+        if work_area.is_empty() {
+            return Err(Errno::NotFound);
+        }
+        let wanted = (
+            bounds.origin.x.saturating_add(dx),
+            bounds.origin.y.saturating_add(dy),
+        );
+        let origin = clamped_origin(wanted, (bounds.width, bounds.height), work_area);
+        self.compositor.move_window(wm, origin);
+        self.windows.moved_by_owner(window_id, self.compositor);
+        Ok(())
+    }
+
+    fn foreign_desktop_admitted(
+        &mut self,
+        owner: ProcId,
+        app: Option<&AttestedApp>,
+    ) -> Result<(), Errno> {
+        if app.is_some_and(|app| self.manifests.hosts_foreign_desktop(app)) {
+            return Ok(());
+        }
+        self.note_window_refused(
+            (ATTACHED_REFUSED, ATTACHED_REFUSED_MESSAGE),
+            (Some(owner), 0),
+            "its manifest does not declare it hosts a foreign desktop",
+        );
+        Err(Errno::PermissionDenied)
+    }
+
+    fn attached_opened(&mut self, window_id: u64, spec: &AttachedSpec) -> Result<(), Errno> {
+        let parent_id = spec.transient.parent_window_id;
+        let parent = self.windows.wm_id(parent_id).ok_or(Errno::NotFound)?;
+        let owner = self.windows.owner_of(parent_id).ok_or(Errno::NotFound)?;
+        let surface = &spec.transient.surface;
+        let Some(content) =
+            Surface::filled(surface.width_px, surface.height_px, OPEN_FILL.premultiply())
+        else {
+            return Err(Errno::OutOfMemory);
+        };
+        let offset = Point::new(spec.offset_x, spec.offset_y);
+        let wm = self
+            .shell
+            .open_attached_window(self.compositor, parent, offset, content, spec.framed)
+            .ok_or(Errno::NotSupported)?;
+        self.compositor.set_app_presented(wm, true);
+        self.windows.insert(
+            window_id,
+            wm,
+            Standing::Attached(parent),
+            owner,
+            FirstFrame::Awaited,
+        );
+        Ok(())
+    }
+
+    fn attached_placed(
+        &mut self,
+        window_id: u64,
+        offset_x: i32,
+        offset_y: i32,
+    ) -> Result<(), Errno> {
+        let wm = self.windows.wm_id(window_id).ok_or(Errno::NotFound)?;
+        if self
+            .compositor
+            .place_attached(wm, Point::new(offset_x, offset_y))
+        {
+            Ok(())
+        } else {
+            Err(Errno::NotSupported)
+        }
+    }
+
+    fn scroll_bars_declared(&mut self, window_id: u64, bars: &ScrollBars) -> Result<(), Errno> {
+        let wm = self.windows.wm_id(window_id).ok_or(Errno::NotFound)?;
+        let reframed = self.compositor.declare_scroll_bars(wm, bars);
+        self.owe_reframed(wm, reframed)
+    }
+
+    fn furniture_declared(
+        &mut self,
+        window_id: u64,
+        furniture: WindowFurniture,
+    ) -> Result<(), Errno> {
+        let wm = self.windows.wm_id(window_id).ok_or(Errno::NotFound)?;
+        let reframed = self.compositor.declare_furniture(wm, furniture);
+        self.owe_reframed(wm, reframed)
+    }
+
+    fn window_restack_requested(
+        &mut self,
+        window_id: u64,
+        anchor: u64,
+        place: StackPlace,
+    ) -> Result<(), Errno> {
+        if self.seat_held
+            || self.shell.drag_active()
+            || self.windows.is_held(window_id)
+            || self.windows.is_held(anchor)
+        {
+            return Err(Errno::SeatBusy);
+        }
+        let wm = self.windows.wm_id(window_id).ok_or(Errno::NotFound)?;
+        let anchor_wm = self.windows.wm_id(anchor).ok_or(Errno::NotFound)?;
+        let owner = self.windows.owner_of(window_id).ok_or(Errno::NotFound)?;
+        let windows = &*self.windows;
+        let own = |over: WindowId| {
+            windows.ipc_id(over).and_then(|over| windows.owner_of(over)) == Some(owner)
+        };
+        let over_others = !self
+            .compositor
+            .lifted_over(wm, anchor_wm, place)
+            .ok_or(Errno::NotFound)?
+            .all(own);
+        // Bringing a window over another application's is the desktop's
+        // decision, never the application's.
+        if over_others {
+            self.note_window_refused(
+                (RESTACK_REFUSED, RESTACK_REFUSED_MESSAGE),
+                (Some(owner), window_id),
+                "over another application's window",
+            );
+            return Err(Errno::PermissionDenied);
+        }
+        if !self.compositor.stack_against(wm, anchor_wm, place) {
+            return Err(Errno::NotFound);
+        }
         Ok(())
     }
 
@@ -2687,7 +3071,11 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         // told so, and kept within the work area.
         let (width, height) = match standing {
             Standing::Dialog(_) => self.dialog_extent(asked),
-            Standing::TopLevel | Standing::Popup(_) | Standing::Tool(_) => asked,
+            Standing::TopLevel
+            | Standing::Popup(_)
+            | Standing::Tool(_)
+            | Standing::Attached(_)
+            | Standing::Layer => asked,
         };
         let held = self.compositor.window(wm).map(Window::client_size);
         if !self.compositor.resize_window_client(wm, width, height) {
@@ -2745,9 +3133,11 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
                 let named = self.titled_by(owner, |speaker| dialog_title(speaker, title));
                 self.compositor.set_window_title(wm, &named)
             }
-            Standing::TopLevel | Standing::Popup(_) => {
+            Standing::TopLevel | Standing::Popup(_) | Standing::Layer => {
                 self.shell.retitle_window(self.compositor, wm, title)
             }
+            // It has no band to read one and no entry to list.
+            Standing::Attached(_) => return Err(Errno::NotSupported),
         };
         if !retitled {
             return Err(Errno::NotFound);
@@ -2965,7 +3355,11 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
             let holds = &mut self.windows.holds;
             let next = match record.standing {
                 Standing::Dialog(owner) => holds.release(record.wm).or(Some(holds.front(owner))),
-                Standing::TopLevel | Standing::Popup(_) | Standing::Tool(_) => None,
+                Standing::TopLevel
+                | Standing::Popup(_)
+                | Standing::Tool(_)
+                | Standing::Attached(_)
+                | Standing::Layer => None,
             };
             holds.forget(record.wm);
             self.windows
@@ -3816,12 +4210,14 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
 pub fn desktop_info(compositor: &Compositor, shell: &DesktopShell) -> Result<DesktopInfo, Errno> {
     let screen = compositor.screen_rect();
     let output = compositor.mode();
+    let work = shell.work_area(compositor);
     let scale = u16::try_from(compositor.scale().percent()).map_err(|_| Errno::OutOfRange)?;
     let theme = compositor.theme();
     let fonts = theme.fonts();
     Ok(
         DesktopInfo::new(screen.width, screen.height, scale, theme.appearance())?
             .with_output(output.width_px, output.height_px)?
+            .with_work_area(work.width, work.height)?
             .with_axes(
                 theme.contrast(),
                 theme.density(),
@@ -3849,7 +4245,7 @@ mod tests {
     use tairix_window::WindowHost;
     use tairix_wm::{InputEvent, PointerButton, ResizeEdge};
 
-    use crate::tests::{whole, window_owner, RefusingRelay};
+    use crate::tests::{whole, window_owner};
     use alloc::string::String;
     use alloc::vec;
     use tairix_window::OpenEntry;
@@ -4042,6 +4438,41 @@ mod tests {
         }
     }
 
+    /// The parts of a bridge a test leaves absent or refusing, held so the
+    /// bridge can borrow them for as long as the test needs it.
+    struct Absent {
+        bar: RecordingBar,
+        gallery: RecordingGallery,
+        unserved: crate::tests::Unserved,
+    }
+
+    impl Absent {
+        fn new() -> Self {
+            Self {
+                bar: RecordingBar::default(),
+                gallery: RecordingGallery::default(),
+                unserved: crate::tests::Unserved::new(),
+            }
+        }
+
+        /// A bridge over `shell`, `compositor`, `windows` and `picker`, with
+        /// the seat free and every other part absent or refusing.
+        fn host<'a>(
+            &'a mut self,
+            shell: &'a mut DesktopShell,
+            compositor: &'a mut Compositor,
+            windows: &'a mut SessionWindows,
+            picker: &'a mut dyn PickerSlot,
+        ) -> ShellWindowHost<'a> {
+            ShellWindowHost {
+                wallpapers: &mut self.gallery,
+                ..self
+                    .unserved
+                    .host((shell, compositor, windows), picker, &mut self.bar)
+            }
+        }
+    }
+
     /// A desk recording what the host asked the engine to do, and answering
     /// with whatever a test wired.
     #[derive(Default)]
@@ -4212,21 +4643,8 @@ mod tests {
         task: &SystemTask,
     ) -> Result<(), Errno> {
         let mut host = ShellWindowHost {
-            shell: &mut bench.shell,
-            compositor: &mut bench.compositor,
-            windows: &mut bench.windows,
-            picker: &mut bench.picker,
-            apps: &mut bench.bar,
-            menu: &mut bench.menu,
-            seat_held: bench.seat_held,
-            screensaver: None,
-            relay: &mut bench.relay,
-            wallpapers: &mut bench.gallery,
-            cursor_sets: &[],
-            clipboard: &mut bench.clipboard,
             authorise: prompt.map(|(prompt, elevator)| AuthoriseDesk { prompt, elevator }),
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
+            ..bench.host()
         };
         host.authorise_requested(caller, AuthoriseFor::Window(12), task)
     }
@@ -4261,25 +4679,13 @@ mod tests {
         let desktop = DesktopSettings::default();
         let ask = |bench: &mut HandOverBench, caller: Option<&AttestedApp>, index: u16| {
             let mut host = ShellWindowHost {
-                shell: &mut bench.shell,
-                compositor: &mut bench.compositor,
-                windows: &mut bench.windows,
-                picker: &mut bench.picker,
-                apps: &mut bench.bar,
-                menu: &mut bench.menu,
                 seat_held: false,
                 screensaver: Some(ScreensaverServe {
                     settings: &desktop,
                     owns_screen: true,
                     savers: &savers,
                 }),
-                relay: &mut bench.relay,
-                wallpapers: &mut bench.gallery,
-                cursor_sets: &[],
-                clipboard: &mut bench.clipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
+                ..bench.host()
             };
             let mut out = [0u8; WINDOW_SCREENSAVER_REPLY_MAX];
             let len = host.screensaver_entry(caller, index, &mut out);
@@ -4497,24 +4903,12 @@ mod tests {
         );
         {
             let mut host = ShellWindowHost {
-                shell: &mut bench.shell,
-                compositor: &mut bench.compositor,
-                windows: &mut bench.windows,
-                picker: &mut bench.picker,
-                apps: &mut bench.bar,
-                menu: &mut bench.menu,
                 seat_held: false,
-                screensaver: None,
-                relay: &mut bench.relay,
-                wallpapers: &mut bench.gallery,
-                cursor_sets: &[],
-                clipboard: &mut bench.clipboard,
                 authorise: Some(AuthoriseDesk {
                     prompt: &mut prompt,
                     elevator: &mut elevator,
                 }),
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
+                ..bench.host()
             };
             for request in [
                 WindowRequest::SetAppBar(crate::tests::app_bar(AppBarClick::Open)),
@@ -4561,6 +4955,7 @@ mod tests {
         clipboard: crate::clipboard::NoClipboard,
         documents: crate::documents::NoDocuments,
         riscos: RecordingRiscOs,
+        manifests: crate::apps::BundleIndex,
     }
 
     /// A registry host that claims RISC OS applications for
@@ -4634,6 +5029,7 @@ mod tests {
                 clipboard: crate::clipboard::NoClipboard,
                 documents: crate::documents::NoDocuments,
                 riscos: RecordingRiscOs::default(),
+                manifests: crate::apps::BundleIndex::new(),
             }
         }
 
@@ -4647,6 +5043,7 @@ mod tests {
             bench
         }
 
+        /// The host alone.
         fn host(&mut self) -> ShellWindowHost<'_> {
             self.host_and_desk().0
         }
@@ -4669,6 +5066,7 @@ mod tests {
                 authorise: None,
                 documents: &mut self.documents,
                 riscos: &mut self.riscos,
+                manifests: &self.manifests,
             };
             (host, &mut self.desk)
         }
@@ -4949,6 +5347,122 @@ mod tests {
             tairix_abi::PublisherId::from_raw([3; 32]),
         )
         .expect("an identity")
+    }
+
+    /// Counts the attached-window refusals it records.
+    struct AttachedAudit(core::sync::atomic::AtomicUsize);
+
+    impl tairix_log::Sink for AttachedAudit {
+        fn write_event(&self, event: &tairix_log::Event<'_>) {
+            if (event.id, event.message) == (ATTACHED_REFUSED, ATTACHED_REFUSED_MESSAGE) {
+                self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Record in `manifests` the bundle the caller runs, its signed manifest
+    /// declaring it hosts a foreign desktop when `hosts`.
+    fn install_caller(manifests: &mut crate::apps::BundleIndex, hosts: bool) {
+        let mut header = tairix_abi::manifest_header("os.tairix.caller", "Caller");
+        if hosts {
+            header.flags |= tairix_abi::APPINFO_FLAG_HOSTS_DESKTOP;
+        }
+        manifests.record(&caller_app(), 0, "/System/Applications/Caller.app", &header);
+    }
+
+    /// Only an application whose installed, signed manifest declares it hosts a
+    /// foreign desktop opens attached windows: one the session has read no
+    /// manifest for, one whose manifest says nothing of it, and one with no
+    /// attested identity are refused and each refusal is on the audit trail.
+    #[test]
+    fn attached_windows_are_admitted_by_the_manifest_alone() {
+        static AUDIT: AttachedAudit = AttachedAudit(core::sync::atomic::AtomicUsize::new(0));
+        let refused = || AUDIT.0.load(core::sync::atomic::Ordering::Relaxed);
+        let mut bench = HandOverBench::new();
+        bench.shell = crate::tests::shell_audited(TaskbarConfig::bottom_bar(640, 480), &AUDIT);
+        let app = caller_app();
+        assert_eq!(
+            bench.host().foreign_desktop_admitted(caller(), Some(&app)),
+            Err(Errno::PermissionDenied),
+            "a manifest not read"
+        );
+        install_caller(&mut bench.manifests, false);
+        assert_eq!(
+            bench.host().foreign_desktop_admitted(caller(), Some(&app)),
+            Err(Errno::PermissionDenied),
+            "a manifest declaring nothing"
+        );
+        assert_eq!(
+            bench.host().foreign_desktop_admitted(caller(), None),
+            Err(Errno::PermissionDenied),
+            "no attested application"
+        );
+        assert_eq!(refused(), 3);
+        install_caller(&mut bench.manifests, true);
+        assert_eq!(
+            bench.host().foreign_desktop_admitted(caller(), Some(&app)),
+            Ok(())
+        );
+        assert_eq!(refused(), 3, "an admission is not a refusal");
+    }
+
+    /// An attached window opens with its client at its offset from its
+    /// parent's, framed with the rim alone when asked, off the taskbar; its
+    /// owner places it; and whatever holds its parent holds it.
+    #[test]
+    fn an_attached_window_opens_at_its_offset_is_placed_by_its_owner_and_is_held_with_its_parent() {
+        let mut bench = HandOverBench::new();
+        bench.open(caller(), 1);
+        let m = mode(8, 4, DisplayFormat::Rgba8888);
+        let spec = tairix_window::AttachedSpec {
+            transient: tairix_window::TransientSpec {
+                parent_window_id: 1,
+                shm_handle: 0,
+                event_endpoint: 0,
+                frame_count: 1,
+                surface: m,
+            },
+            offset_x: -3,
+            offset_y: -9,
+            framed: true,
+        };
+        let tasks = bench.shell.session().taskbar().tasks().len();
+        assert_eq!(bench.host().attached_opened(2, &spec), Ok(()));
+        let host = bench.host();
+        let parent = host.windows.wm_id(1).expect("served");
+        let pane = host.windows.wm_id(2).expect("served");
+        let at = |host: &ShellWindowHost<'_>, wm| {
+            host.compositor
+                .window_client_rect(wm)
+                .expect("a window")
+                .origin
+        };
+        let client = at(&host, parent);
+        assert_eq!(at(&host, pane), Point::new(client.x - 3, client.y - 9));
+        assert!(host
+            .compositor
+            .window_frame(pane)
+            .is_some_and(|frame| !frame.titled()));
+        assert_eq!(
+            host.shell.session().taskbar().tasks().len(),
+            tasks,
+            "off the taskbar"
+        );
+        let mut host = bench.host();
+        assert_eq!(host.attached_placed(2, 6, 7), Ok(()));
+        assert_eq!(at(&host, pane), Point::new(client.x + 6, client.y + 7));
+        assert_eq!(host.attached_placed(1, 0, 0), Err(Errno::NotSupported));
+        assert_eq!(host.window_retitled(2, "pane"), Err(Errno::NotSupported));
+        assert_eq!(host.windows.holder_of(pane), None);
+        bench.open(caller(), 3);
+        let host = bench.host();
+        let holder = host.windows.wm_id(3).expect("served");
+        host.windows.holds.take(parent, holder);
+        assert_eq!(
+            host.windows.holder_of(pane),
+            Some(holder),
+            "held as the window it is part of"
+        );
     }
 
     /// Counts the RISC OS refusals it records.
@@ -5447,23 +5961,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.window_opened(
                 window_owner(1),
                 7,
@@ -5512,23 +6011,8 @@ mod tests {
             let mut picker = RecordingSlot::default();
             let m = mode(4, 4, format);
             {
-                let mut host = ShellWindowHost {
-                    shell: &mut shell,
-                    compositor: &mut compositor,
-                    windows: &mut windows,
-                    picker: &mut picker,
-                    apps: &mut RecordingBar::default(),
-                    menu: &mut MenuChain::new(),
-                    seat_held: false,
-                    screensaver: None,
-                    relay: &mut RefusingRelay,
-                    wallpapers: &mut RecordingGallery::default(),
-                    cursor_sets: &[],
-                    clipboard: &mut crate::clipboard::NoClipboard,
-                    authorise: None,
-                    documents: &mut crate::documents::NoDocuments,
-                    riscos: &mut crate::riscos::NoRiscOs::default(),
-                };
+                let mut absent = Absent::new();
+                let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
                 host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
                     .expect("opens");
                 // One frame with the probe pixel at (2, 1).
@@ -5585,23 +6069,8 @@ mod tests {
         let mut picker = RecordingSlot::default();
         let m = mode(64, 48, DisplayFormat::Rgba8888);
         {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.window_opened(window_owner(1), 7, &m, "view", WindowSizing::default())
                 .expect("opens");
         }
@@ -5623,23 +6092,8 @@ mod tests {
         );
 
         {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.window_presented(7, &m, &[0u8; 64 * 48 * 4], &whole(&m))
                 .expect("presents");
         }
@@ -5756,23 +6210,8 @@ mod tests {
         let m = mode(8, 8, DisplayFormat::Rgba8888);
         let mut server = tairix_window::WindowServer::new(Mapper, window_owner(0x5D), u64::MAX);
         let pickers: Vec<WindowId> = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             let mut ranges = alloc::collections::BTreeMap::new();
             for (process, shm_handle) in [(1, 7), (1, 8), (2, 9)] {
                 let mut caller = Process(process);
@@ -5842,23 +6281,8 @@ mod tests {
         let m = mode(4, 4, DisplayFormat::Rgba8888);
         let mut server = tairix_window::WindowServer::new(Mapper, window_owner(0x5D), u64::MAX);
         let id = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             let connected = served(
                 &mut server,
                 &mut host,
@@ -5960,23 +6384,13 @@ mod tests {
 
         /// `request`'s reply, served over a bridge of the rig's parts.
         fn serve(&mut self, request: &tairix_abi::window_ipc::WindowRequest) -> Vec<u8> {
-            let mut host = ShellWindowHost {
-                shell: &mut self.shell,
-                compositor: &mut self.compositor,
-                windows: &mut self.windows,
-                picker: &mut self.picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(
+                &mut self.shell,
+                &mut self.compositor,
+                &mut self.windows,
+                &mut self.picker,
+            );
             served(&mut self.server, &mut host, &mut Caller(None), request)
         }
 
@@ -6413,23 +6827,8 @@ mod tests {
         let mut picker = RecordingSlot::default();
         let m = mode(64, 48, DisplayFormat::Rgba8888);
         let wm = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             open_one_full(&mut host, 7, 64, 48, WindowSizing::default())
         };
         assert!(compositor.window(wm).expect("live").is_visible());
@@ -6438,23 +6837,8 @@ mod tests {
         // A clock, a progress bar, a blinking cursor: an application carries
         // on presenting into a minimised window.
         {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.window_presented(7, &m, &[0x40u8; 64 * 48 * 4], &whole(&m))
                 .expect("presents");
         }
@@ -6530,23 +6914,8 @@ mod tests {
         let m = mode(4, 4, DisplayFormat::Rgba8888);
         let owner = window_owner(1);
         {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.window_opened(owner, 1, &m, "one", WindowSizing::default())
                 .expect("opens");
             host.window_opened(owner, 2, &m, "two", WindowSizing::default())
@@ -6557,23 +6926,8 @@ mod tests {
         // Only the window that painted; its sibling is still awaited.
         assert_eq!(shown(&mut windows), alloc::vec![1]);
         {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.window_presented(2, &m, &[0u8; 4 * 4 * 4], &whole(&m))
                 .expect("presents");
         }
@@ -6591,22 +6945,10 @@ mod tests {
         let m = mode(4, 4, DisplayFormat::Rgba8888);
         let owner = window_owner(1);
         let mut with_host = |held: bool, act: &mut dyn FnMut(&mut ShellWindowHost<'_>)| {
+            let mut absent = Absent::new();
             let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
                 seat_held: held,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
+                ..absent.host(&mut shell, &mut compositor, &mut windows, &mut picker)
             };
             act(&mut host);
         };
@@ -6647,22 +6989,20 @@ mod tests {
         /// Ask the session to reveal the document behind `window` for
         /// [`caller`], telling where it is through location 41.
         fn reveal(&mut self, window: u64) -> Result<(), Errno> {
+            let mut absent = Absent::new();
             let mut host = ShellWindowHost {
-                shell: &mut self.shell,
-                compositor: &mut self.compositor,
-                windows: &mut self.windows,
-                picker: &mut self.picker,
                 apps: &mut self.bar,
                 menu: &mut self.menu,
                 seat_held: self.seat_held,
-                screensaver: None,
                 relay: &mut self.relay,
                 wallpapers: &mut self.gallery,
-                cursor_sets: &[],
                 clipboard: &mut self.clipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
+                ..absent.host(
+                    &mut self.shell,
+                    &mut self.compositor,
+                    &mut self.windows,
+                    &mut self.picker,
+                )
             };
             host.reveal_requested(&mut self.desk, caller(), window, 41)
         }
@@ -6791,25 +7131,13 @@ mod tests {
         let savers = SaverCatalog::default();
         let desktop = DesktopSettings::default();
         let mut host = ShellWindowHost {
-            shell: &mut bench.shell,
-            compositor: &mut bench.compositor,
-            windows: &mut bench.windows,
-            picker: &mut bench.picker,
-            apps: &mut bench.bar,
-            menu: &mut bench.menu,
             seat_held: false,
             screensaver: Some(ScreensaverServe {
                 settings: &desktop,
                 owns_screen: true,
                 savers: &savers,
             }),
-            relay: &mut bench.relay,
-            wallpapers: &mut bench.gallery,
-            cursor_sets: &[],
-            clipboard: &mut bench.clipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
+            ..bench.host()
         };
         let picture = |subject| PreviewSize {
             subject,
@@ -6965,23 +7293,8 @@ mod tests {
         let mut picker = RecordingSlot::default();
         let m = mode(4, 4, DisplayFormat::Rgba8888);
         {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
                 .expect("opens");
             // A frame shorter than the mode describes is refused.
@@ -7058,24 +7371,9 @@ mod tests {
         windows: &mut SessionWindows,
         act: impl FnOnce(&mut ShellWindowHost<'_>) -> R,
     ) -> R {
-        let mut host = ShellWindowHost {
-            shell,
-            compositor,
-            windows,
-            picker: &mut RecordingSlot::default(),
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
-        act(&mut host)
+        let mut picker = RecordingSlot::default();
+        let mut absent = Absent::new();
+        act(&mut absent.host(shell, compositor, windows, &mut picker))
     }
 
     /// A size record reads back from the values its fields render as, and a
@@ -7380,23 +7678,8 @@ mod tests {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut compositor,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
         let m = mode(4, 4, DisplayFormat::Rgba8888);
         host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
             .expect("opens");
@@ -7448,23 +7731,8 @@ mod tests {
         let full = whole(&m);
         let frame = [0x40u8; 8 * 8 * 4];
         let wm = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.window_opened(window_owner(1), 1, &m, "w", RESIZABLE)
                 .expect("opens");
             host.window_presented(1, &m, &frame, &full)
@@ -7488,23 +7756,8 @@ mod tests {
             (4, 4),
             "the window manager shrank the frame it draws"
         );
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut compositor,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
         let mut next = frame;
         next[0..4].copy_from_slice(&[0xFF, 0x00, 0x00, 0xFF]);
         host.window_presented(1, &m, &next, &full)
@@ -7538,23 +7791,8 @@ mod tests {
         let frame = [0x40u8; 8 * 8 * 4];
         let full = whole(&m);
         {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
                 .expect("opens");
             host.window_presented(1, &m, &frame, &full)
@@ -7564,23 +7802,8 @@ mod tests {
         compositor.composite();
         assert!(!compositor.has_damage());
         {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.window_presented(1, &m, &frame, &full)
                 .expect("the repeat present is accepted");
         }
@@ -7602,23 +7825,8 @@ mod tests {
         let mut frame = [0x40u8; 8 * 8 * 4];
         let full = whole(&m);
         {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
                 .expect("opens");
             host.window_presented(1, &m, &frame, &full)
@@ -7631,23 +7839,8 @@ mod tests {
         let offset = (3 * 8 + 5) * 4;
         frame[offset..offset + 4].copy_from_slice(&[0xFF, 0x00, 0x00, 0xFF]);
         {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.window_presented(1, &m, &frame, &full)
                 .expect("the second present lands");
         }
@@ -7673,23 +7866,8 @@ mod tests {
         let landed: Vec<u8> = [0x11u8, 0x22, 0x33, 0xFF].repeat(8 * 8);
         let short = [0xFFu8; 8 * 6 * 4];
         {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
                 .expect("opens");
             host.window_presented(1, &m, &landed, &full)
@@ -7719,23 +7897,8 @@ mod tests {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut compositor,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
         let m = mode(8, 8, DisplayFormat::Rgba8888);
         host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
             .expect("opens");
@@ -7755,23 +7918,8 @@ mod tests {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut compositor,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
         let m = mode(8, 8, DisplayFormat::Rgba8888);
         for id in [1, 2] {
             host.window_opened(window_owner(1), id, &m, "w", WindowSizing::default())
@@ -7798,22 +7946,11 @@ mod tests {
             attested: Some(("TextEdit", "/System/Applications/TextEdit.app")),
             ..RecordingBar::default()
         };
+        let mut absent = Absent::new();
         let mut host = ShellWindowHost {
-            shell,
-            compositor,
-            windows,
-            picker: &mut picker,
             apps: &mut apps,
-            menu: &mut MenuChain::new(),
             seat_held,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
+            ..absent.host(shell, compositor, windows, &mut picker)
         };
         if host.windows.wm_id(1).is_none() {
             let owner = mode(400, 300, DisplayFormat::Rgba8888);
@@ -8005,23 +8142,8 @@ mod tests {
             shows: Some(shown),
             ..RecordingSlot::default()
         };
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut comp,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut comp, &mut windows, &mut picker);
         let m = mode(8, 8, DisplayFormat::Rgba8888);
         for (owner, id, title) in [(1, 1, "paint"), (2, 2, "files")] {
             host.window_opened(window_owner(owner), id, &m, title, WindowSizing::default())
@@ -8090,23 +8212,8 @@ mod tests {
         let (mut shell, mut comp) = desktop();
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut comp,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut comp, &mut windows, &mut picker);
         let m = mode(8, 8, DisplayFormat::Rgba8888);
         for (owner, id, title) in [(1, 1, "paint"), (2, 2, "files")] {
             host.window_opened(window_owner(owner), id, &m, title, WindowSizing::default())
@@ -8147,22 +8254,10 @@ mod tests {
         let m = mode(8, 8, DisplayFormat::Rgba8888);
         for (keyboard, owner, id) in [(true, 1, 1), (false, 2, 2)] {
             picker.keyboard = keyboard;
+            let mut absent = Absent::new();
             let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut comp,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
                 seat_held: true,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
+                ..absent.host(&mut shell, &mut comp, &mut windows, &mut picker)
             };
             host.window_opened(window_owner(owner), id, &m, "w", WindowSizing::default())
                 .expect("opens");
@@ -8190,23 +8285,8 @@ mod tests {
             refuse: Some(Errno::Busy),
             ..RecordingSlot::default()
         };
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut comp,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut comp, &mut windows, &mut picker);
         let m = mode(8, 8, DisplayFormat::Rgba8888);
         host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
             .expect("opens");
@@ -8230,23 +8310,8 @@ mod tests {
             shows: Some(comp_window(&mut comp)),
             ..RecordingSlot::default()
         };
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut comp,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut comp, &mut windows, &mut picker);
         let m = mode(8, 8, DisplayFormat::Rgba8888);
         host.window_opened(window_owner(1), 1, &m, "paint", WindowSizing::default())
             .expect("opens");
@@ -8564,23 +8629,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let wm = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.window_opened(
                 window_owner(1),
                 3,
@@ -8616,23 +8666,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let wm = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             open_one_sized(&mut host, 3, RESIZABLE)
         };
         // The app asked to be resizable, so the window manager decorates it
@@ -8670,23 +8705,8 @@ mod tests {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut compositor,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
         let wm = open_one_sized(&mut host, 3, RESIZABLE);
 
         host.window_size_state_changed(3, WindowSizeState::Fullscreen)
@@ -8729,23 +8749,8 @@ mod tests {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut compositor,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
         let wm = open_one_sized(&mut host, 3, WindowSizing::Fixed);
         let before = host.compositor.window(wm).expect("live").bounds();
 
@@ -8770,23 +8775,8 @@ mod tests {
         // Open a served, decorated window exactly as the serve loop does, and
         // land the first present that puts it on screen.
         let wm = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             open_one_full(&mut host, 7, 480, 320, WindowSizing::default())
         };
 
@@ -8993,23 +8983,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let wm = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             // A client wide and tall enough that even the first cascade slot
             // overhangs the 640x480 work area.
             open_one_full(&mut host, 7, 600, 400, RESIZABLE)
@@ -9145,23 +9120,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let (first, second) = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             (
                 open_one_full(&mut host, 7, 200, 120, RESIZABLE),
                 open_one_full(&mut host, 9, 200, 120, RESIZABLE),
@@ -9187,23 +9147,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let (declared, bare) = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             (
                 open_one_sized(
                     &mut host,
@@ -9253,23 +9198,8 @@ mod tests {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut compositor,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
         let wm = open_one_sized(&mut host, 3, RESIZABLE);
         assert_eq!(
             host.window_sizing_changed(
@@ -9311,6 +9241,8 @@ mod tests {
             size: tairix_wm::WindowSizeState::Restored,
             movable: true,
             resizable: true,
+            closes: true,
+            minimizes: true,
         })
     }
 
@@ -9320,23 +9252,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let (wm, stray) = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             let wm = open_one(&mut host, 7);
             // A compositor window the session does not track (e.g. the taskbar
             // surface): a control press on it routes nowhere.
@@ -9377,23 +9294,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let wm = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             open_one(&mut host, 7)
         };
         // A session-owned window (the trusted picker, the greeter) is served
@@ -9446,23 +9348,8 @@ mod tests {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut compositor,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
         let first = open_one(&mut host, 7);
         let second = open_one(&mut host, 8);
 
@@ -9507,23 +9394,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let wm = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             open_one(&mut host, 7)
         };
         let work_area = shell.work_area(&compositor);
@@ -9552,23 +9424,8 @@ mod tests {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut compositor,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
         open_one(&mut host, 7);
         let minimised = open_one(&mut host, 8);
         let m = mode(40, 30, DisplayFormat::Rgba8888);
@@ -9616,28 +9473,13 @@ mod tests {
     }
 
     #[test]
-    fn put_to_back_restacks_without_an_app_event() {
+    fn put_to_back_restacks_and_the_window_is_told_its_new_place() {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let (front, _back) = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             let back = open_one(&mut host, 7);
             let front = open_one(&mut host, 9);
             (front, back)
@@ -9646,6 +9488,8 @@ mod tests {
         let overlap = Point::new(90, 88);
         assert_eq!(compositor.window_at(overlap), Some(front));
         let work_area = shell.work_area(&compositor);
+        windows.owe_restacks(&compositor);
+        let _ = windows.take_owed_events();
         assert_eq!(
             window_control_event(
                 WindowControlKind::PutToBack,
@@ -9656,12 +9500,23 @@ mod tests {
                 &mut windows,
             ),
             None,
-            "put-to-back is window-manager-local: no app-ward event"
+            "the control asks the application nothing"
         );
         assert_ne!(
             compositor.window_at(overlap),
             Some(front),
             "the window was sent to the back"
+        );
+        windows.owe_restacks(&compositor);
+        assert!(
+            windows
+                .take_owed_events()
+                .contains(&WindowEvent::Restacked {
+                    window_id: 9,
+                    depth: 1,
+                    moved: true,
+                }),
+            "where it went is told as the next walk of the stack finds it"
         );
     }
 
@@ -9671,23 +9526,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let wm = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             open_one(&mut host, 7)
         };
         assert!(compositor.set_window_frame(wm, resizable_frame()));
@@ -9755,23 +9595,8 @@ mod tests {
     ) -> WindowId {
         let mut picker = RecordingSlot::default();
         let wm = {
-            let mut host = ShellWindowHost {
-                shell: &mut *shell,
-                compositor: &mut *compositor,
-                windows: &mut *windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut *shell, &mut *compositor, &mut *windows, &mut picker);
             open_one(&mut host, 7)
         };
         assert!(compositor.set_window_frame(wm, resizable_frame()));
@@ -9870,23 +9695,8 @@ mod tests {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut compositor,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
         let wm = open_one(&mut host, 7);
         // A resize moves the client geometry the compositor draws and lays
         // furniture out from; the app's pixels follow with its next present.
@@ -9910,23 +9720,8 @@ mod tests {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut compositor,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
         let wm = open_one(&mut host, 7);
         let held = host.compositor.window(wm).expect("live").client_size();
         let view = |width_px, height_px| WindowView {
@@ -9974,27 +9769,10 @@ mod tests {
     fn a_live_resize_grab_keeps_the_geometry_the_drag_set() {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
-        let mut picker = RecordingSlot::default();
-        let wm = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
-            open_one_full(&mut host, 7, 200, 120, RESIZABLE)
-        };
+        let wm =
+            crate::tests::with_window_host(&mut shell, &mut compositor, &mut windows, |host| {
+                open_one_full(host, 7, 200, 120, RESIZABLE)
+            });
         // Grab the bottom-right corner and drag it out.
         let bounds = compositor.window(wm).expect("live").bounds();
         let corner = Point::new(bounds.right() - 1, bounds.bottom() - 1);
@@ -10018,27 +9796,10 @@ mod tests {
 
         // The app catches up a sample late: its re-map is accepted, and the
         // geometry stays the drag's.
-        {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+        crate::tests::with_window_host(&mut shell, &mut compositor, &mut windows, |host| {
             host.window_resized(7, &mode(220, 135, DisplayFormat::Rgba8888), None)
                 .expect("accepted");
-        }
+        });
         assert_eq!(
             compositor.window(wm).expect("live").client_size(),
             dragged,
@@ -10053,27 +9814,10 @@ mod tests {
             &mut compositor,
             0,
         );
-        {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+        crate::tests::with_window_host(&mut shell, &mut compositor, &mut windows, |host| {
             host.window_resized(7, &mode(240, 150, DisplayFormat::Rgba8888), None)
                 .expect("resizes");
-        }
+        });
         assert_eq!(
             compositor.window(wm).expect("live").client_size(),
             (240, 150)
@@ -10099,23 +9843,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let wm = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             let wm = open_one_full(&mut host, 7, 200, 120, RESIZABLE);
             host.windows.take_owed_events();
             assert_eq!(host.window_sizing_changed(7, height_ceiling(100)), Ok(()));
@@ -10171,23 +9900,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let wm = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             open_one_full(&mut host, 7, 200, 120, RESIZABLE)
         };
         drag_corner(&mut shell, &mut compositor, wm, Point::new(40, -30));
@@ -10196,23 +9910,8 @@ mod tests {
             (240, 90)
         );
         {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.windows.take_owed_events();
             assert_eq!(host.window_sizing_changed(7, height_ceiling(60)), Ok(()));
             assert_eq!(
@@ -10258,23 +9957,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let wm = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             let wm = open_one_full(&mut host, 7, 200, 120, RESIZABLE);
             assert_eq!(host.window_sizing_changed(7, height_ceiling(120)), Ok(()));
             wm
@@ -10286,23 +9970,8 @@ mod tests {
             "the old ceiling stops the drag"
         );
         {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.windows.take_owed_events();
             assert_eq!(host.window_sizing_changed(7, height_ceiling(200)), Ok(()));
             assert_eq!(
@@ -10389,23 +10058,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let wm = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             let wm = open_one(&mut host, 7);
             host.window_retitled(7, "Files - Documents")
                 .expect("the owner retitles");
@@ -10454,23 +10108,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let m = mode(4, 4, DisplayFormat::Rgba8888);
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut compositor,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
         host.window_opened(window_owner(1), 1, &m, "opened", WindowSizing::default())
             .expect("opens");
         host.window_retitled(1, "before").expect("retitles");
@@ -10524,23 +10163,8 @@ mod tests {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
-        let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut compositor,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
-            wallpapers: &mut RecordingGallery::default(),
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
-        };
+        let mut absent = Absent::new();
+        let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
         let m = mode(8, 8, DisplayFormat::Rgba8888);
         host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
             .expect("opens");
@@ -10566,22 +10190,10 @@ mod tests {
             }],
             rendered: alloc::vec::Vec::new(),
         };
+        let mut absent = Absent::new();
         let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut compositor,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
             wallpapers: &mut gallery,
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
+            ..absent.host(&mut shell, &mut compositor, &mut windows, &mut picker)
         };
         assert_eq!(host.wallpaper_catalog().len(), 1);
         assert_eq!(host.wallpaper_catalog()[0].file, "a.jpg");
@@ -10603,22 +10215,10 @@ mod tests {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
+        let mut absent = Absent::new();
         let mut host = ShellWindowHost {
-            shell: &mut shell,
-            compositor: &mut compositor,
-            windows: &mut windows,
-            picker: &mut picker,
-            apps: &mut RecordingBar::default(),
-            menu: &mut MenuChain::new(),
-            seat_held: false,
-            screensaver: None,
-            relay: &mut RefusingRelay,
             wallpapers: &mut NoStore,
-            cursor_sets: &[],
-            clipboard: &mut crate::clipboard::NoClipboard,
-            authorise: None,
-            documents: &mut crate::documents::NoDocuments,
-            riscos: &mut crate::riscos::NoRiscOs::default(),
+            ..absent.host(&mut shell, &mut compositor, &mut windows, &mut picker)
         };
         assert!(host.wallpaper_catalog().is_empty());
         let request = PreviewSize {
@@ -10656,23 +10256,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let (front, background, hidden) = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             (
                 open_one_sized(&mut host, 1, WindowSizing::default()),
                 open_one_sized(&mut host, 2, WindowSizing::default()),
@@ -10755,23 +10340,8 @@ mod tests {
         let mut picker = RecordingSlot::default();
         let m = mode(64, 48, DisplayFormat::Rgba8888);
         {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.window_opened(window_owner(1), 7, &m, "view", WindowSizing::default())
                 .expect("opens");
         }
@@ -10791,23 +10361,8 @@ mod tests {
         PRESSURE.report(PressureBand::Normal);
 
         {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             host.window_presented(7, &m, &[0u8; 64 * 48 * 4], &whole(&m))
                 .expect("presents");
         }
@@ -10835,23 +10390,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let window = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             open_one_sized(&mut host, 1, WindowSizing::default())
         };
         let held = |c: &Compositor, id| c.window(id).expect("window").has_content();
@@ -10898,23 +10438,8 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let window = {
-            let mut host = ShellWindowHost {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                picker: &mut picker,
-                apps: &mut RecordingBar::default(),
-                menu: &mut MenuChain::new(),
-                seat_held: false,
-                screensaver: None,
-                relay: &mut RefusingRelay,
-                wallpapers: &mut RecordingGallery::default(),
-                cursor_sets: &[],
-                clipboard: &mut crate::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut crate::documents::NoDocuments,
-                riscos: &mut crate::riscos::NoRiscOs::default(),
-            };
+            let mut absent = Absent::new();
+            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
             open_one_sized(&mut host, 1, WindowSizing::default())
         };
 

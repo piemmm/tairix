@@ -120,15 +120,39 @@ an application's own documents folder, the reference harness);
 | RO31 | Machine mode, tier 1: the Archimedes running RISC OS 3.1 (its layout and version answers), VIDC1's colour registers and MEMC's video and cursor addresses on the frame clock, the boundary table, the refusal, and the offer to run again in machine mode | done |
 | RO32 | `!App` activation and the RISC OS application registry: double-click runs an application, directories are handed over as subtrees, declared types appear in Open With, resources are handed over at launch, isolation follows provenance, the user's choices of profile and machine mode are kept and honoured | done |
 | RO65 | An Absolute's AIF header held to RISC OS 5's own checks, each recorded first: its workspace and size fields, and what RISC OS 5 does with an image that declares 26-bit in a layout that admits none | planned |
-| RO33 | The window model the Wimp needs: borderless and attached windows, client-initiated move and resize, relative moves and move deltas, restacking among one's own windows, root-viewport scroll bars, furniture selection, the work area | planned |
+| RO33 | The window model the Wimp needs: borderless and attached windows, client-initiated move and resize, relative moves and move deltas, restacking among one's own windows, root-viewport scroll bars, furniture selection, the work area | in progress |
+| RO33.1 | The work area's size in `DesktopInfo`, kept current | done |
+| RO33.2 | Moves: a relative move of one's own top-level window, clamped to the work area and answered with nothing of where it went; every move the user or the window manager makes reported as a delta | done |
+| RO33.3 | Stacking: one's own window put directly behind or in front of another of one's own, never above another application's; every window told its depth among its owner's whenever it changes, and whether it was itself moved | done |
+| RO33.4 | Root-viewport scroll bars: extent, offsets and line declared, beside or over the client, the window manager drawing them with the shared scroll bar and sending typed scroll requests | done |
+| RO33.5 | Furniture: close and minimise support declared per window, a disabled control keeping its slot; a frame with no title bar | done |
+| RO33.6 | Attached windows: a window attached to its parent at an offset, borderless or framed, following its parent, re-placed by its owner, at any depth, stacked and hidden with its family, taking the keyboard only when pressed | done |
+| RO33.7 | Who may use what: attached and borderless windows admitted to a bundle whose signed manifest declares it hosts a foreign desktop | done |
+| RO33.8 | Borderless top-level windows, and client-initiated move and resize during a press the window received, for the RISC OS look | planned |
 | RO34 | Pointer: the middle button reaches window content; applications may set their own cursor images | planned |
 | RO35 | Menus for a hosted environment: children built on demand, a window as a child, scrolling plates, rows that state no function, the popup grab | planned |
 | RO36 | Hosted icon-bar slots, with clicks and menus answered on demand | planned |
 | RO37 | Save drags started by an application, and asking the desktop to open a held document | planned |
 | RO38 | Tooltips long enough for hosted interactive help | planned |
-| RO39 | The Wimp: tasks, slots, polling, messages, the Task Manager; the boot sequence's desktop half, `Resources` booted and `Tasks` started | in progress |
+| RO39 | The Wimp: tasks, slots, polling, messages, the Task Manager; the boot sequence's desktop half, `Resources` booted and `Tasks` started | done |
+| RO39.1 | Outside the desktop: `Wimp_SlotSize`, `*WimpSlot`, the sprite pools with `*IconSprites`, `Wimp_SpriteOp` and `Wimp_BaseOfSprites`, and `*Pointer` | done |
+| RO39.2 | Tasks: `Wimp_Initialise` at every version with its message list, `Wimp_CloseDown`, each task a context of its own with its handle and the processor handed between them in `Wimp_Poll`, a task's own `Wimp_SlotSize`, `Wimp_ReadSysInfo` 0 to 7 | done |
+| RO39.3 | Polling: `Wimp_Poll` and `Wimp_PollIdle` with their masks, the poll word at both priorities, null events in turn and paced to the frame for a task that did nothing, the Wimp's order across tasks, and the filters `Wimp_RegisterFilter` sets | done |
+| RO39.4 | Messages: sent, recorded and acknowledged, broadcasts given to the tasks alive when they are given, bounces, message lists with `Wimp_AddMessages` and `Wimp_RemoveMessages`; `TaskInitialise`, `TaskCloseDown` and `SlotSize` | done |
+| RO39.5 | `Wimp_StartTask` running the new task to its first poll; the Task Manager's SWIs; the session window's list of tasks, quitting one with `PreQuit` and `Quit`; the boot's desktop half: `Resources` booted, `Tasks` started | done |
+| RO39.6 | The desktop's modules RO39 provides or bridges: FilterManager's `Filter_` SWIs over the Wimp's filters; Desktop's `*Desktop`; the Filer, FilerSWIs, Filer_Action, Pinboard, RAMFSFiler and ResourceFiler bridged to the TAIRiX desktop (§9.2) | done |
+| RO39.7 | The command window: a program the desktop starts shown only once it writes to its screen and held with a prompt at its end, and `Wimp_CommandWindow`; `Wimp_ClaimFreeMemory`'s area; `Wimp_SetWatchdogState` as RISC OS 5.30 answers it | done |
+| RO39.8 | The Window Manager's other commands — `*WimpTask`, `WimpMode`, `WimpPalette`, `WimpKillSprite`, `WimpWriteDir`, `ToolSprites`, `WimpVisualFlags` — and its seventeen configuration keywords kept in CMOS as RISC OS 5.30 keeps them; `Wimp_ReadSysInfo` 8 to 24 | done |
 | RO62 | DDEUtils, whole: the prefix, long command lines, and throwback over the Wimp's messages | planned |
-| RO40 | The Wimp: windows, redraw, nested windows and panes, icons, the caret, templates, error boxes | planned |
+| RO40 | The Wimp: windows, redraw, nested windows and panes, icons, the caret, templates, error boxes | done |
+| RO40.1 | The window model: `Wimp_CreateWindow` with every flag, opening, closing and deleting, the session's stack, extents and scroll offsets, `Wimp_GetWindowState`, `GetWindowInfo`, `GetWindowOutline` and `SetExtent`, the virtual screen | done |
+| RO40.2 | Redraw: each window's work area held in a surface the VDU drivers draw into; `Wimp_RedrawWindow`, `GetRectangle`, `UpdateWindow`, `ForceRedraw` and `BlockCopy`; the rectangle, copy, post-rectangle and post-icon filters; the rectangles drawn crossing to the front end | done |
+| RO40.3 | Icons: every kind, validation command, button type and ESG, the borders; `Wimp_CreateIcon`, `DeleteIcon`, `SetIconState`, `GetIconState`, `WhichIcon`, `PlotIcon` and `ResizeIcon`; drawn, selected, shaded and highlighted as genuine RISC OS 5.30 draws them | done |
+| RO40.4 | Templates: `Wimp_OpenTemplate`, `LoadTemplate` and `CloseTemplate`, decoded in the worker and fuzzed | done |
+| RO40.5 | The pointer, the caret and keys: `Mouse_Click` by button type, pointer entering and leaving, `Wimp_GetPointerInfo`, the caret's SWIs, `Key_Pressed`, `Wimp_ProcessKey`, and the Wimp's editing of writable icons | done |
+| RO40.6 | The front end in the TAIRiX look: a TAIRiX window for each open Wimp window, its furniture, scroll bars and stacking as its flags and task give them, the desktop's work area as the virtual screen; the user's moves, resizes, scrolls and closes reaching its task as RISC OS sends them | done |
+| RO40.7 | Error boxes: `Wimp_ReportError` as a desktop alert, holding its task until answered | done |
+| RO40.8 | Nested windows and panes: `Wimp_OpenWindow` and `GetWindowState`'s nested forms, `Wimp_Extend`'s window tree, children drawn within their parent, panes as attached windows | done |
 | RO63 | Free, whole: `Free_Register`, `Free_DeRegister` and `*ShowFree`'s desktop window | planned |
 | RO41 | The Wimp: menus in the TAIRiX look | planned |
 | RO42 | The Wimp: drags, data transfer and the clipboard, bridged to the desktop | planned |
@@ -307,7 +331,9 @@ run of items is finished.
       in a window of its own. On RISC OS such a program would take over the
       desktop until it exited; here it takes a window.
     - It runs pre-emptively beside the Wimp's tasks, as a TaskWindow's program
-      does. Each Wimp task set, TaskWindow and screen is a **context**.
+      does. Each Wimp task, TaskWindow and screen is a **context**; the Wimp's
+      tasks hand the processor to one another only in `Wimp_Poll`, so one
+      runs at a time.
     - Contexts switch on a slice of the emulated clock, and only where RISC OS
       could take a callback: in USR mode, with no SWI in progress. No module is
       ever re-entered.
@@ -333,15 +359,18 @@ run of items is finished.
     - A task that polls for null events gets the next one at once if it did
       measurable work since its last poll. Otherwise it waits for the
       display's next frame. An idle spinner therefore costs one poll a frame,
-      and a background worker keeps its throughput. The threshold is measured
-      (RO39).
+      and a background worker keeps its throughput. The threshold is 20,000
+      units of work, some hundred times a BASIC idle poll loop's measured 215.
 13. **Presentation and scale.**
     - The desktop mode a session's Wimp sees is the TAIRiX work area at 32
       bits per pixel.
     - Its eigen factor is the one that brings an OS unit nearest its nominal
-      1/180 inch at the desktop's scale: 1 at the reference scale, 0 at double
-      it. Eigen 0 is RISC OS's high-resolution form, in which the Wimp takes
-      `!Sprites11`.
+      1/180 inch at the desktop's scale, judged as a ratio, a pixel at most
+      four units: 1 at the reference scale, 0 from 133%. Eigen 0 is RISC OS's
+      high-resolution form, in which the Wimp takes `!Sprites11`.
+    - Its furniture, in OS units, is the window manager's frame and
+      root-viewport scroll bars. A change to the work area, scale or theme
+      reaches the Wimp promptly, which follows it as a mode change.
     - Nothing is resampled: the guest's pixels are the screen's, so text and
       lines stay sharp at every scale. An OS unit is near its nominal size, as
       on a RISC OS machine's own monitor.
@@ -1008,7 +1037,9 @@ is fuzzed.
   object in `PreDesk` — files by their type, then directories by their
   `!Run` — keeping each failure and going on, a program it starts becoming
   the application and the boot resuming once it exits; a `!Boot` that is a
-  file is run instead. The desktop half is the Wimp's (RO39).
+  file is run instead. The desktop half follows, as RISC OS 5's desktop
+  boot runs it through the Filer: each application in `Resources` booted,
+  then each object in `Tasks` run as a task of its own (RO39).
   - **Discs.** HostFS's roots reply names the shared session's own disc
     first. A session with none keeps `Choices:` on a memory disc beside
     `Scrap`, under the same bound, and runs no boot.
@@ -1348,32 +1379,128 @@ is fuzzed.
   the Wimp's suffix first; `Wimp_SpriteOp` passes on the reasons RISC OS 5
   passes on, and `Wimp_BaseOfSprites` gives both pools. `*Pointer` sets the
   pools' `ptr_default` through `OS_SpriteOp` 36, or turns the pointer off.
-  Every call that needs a task is refused, naming itself; the desktop's half
-  below joins the same module. `Wimp_ReadSysInfo`, which RISC OS 5 answers
-  outside the desktop too, is still refused with them.
-- `Wimp_Initialise` takes every known version, with its message list.
-  - Each task has its own slot (§3). `Wimp_SlotSize` draws on the free pool
-    the memory policy gives. SharedCLibrary's `_kernel_alloc` then extends a
-    task's slot when its heap is full, or asks the slot-extension procedure
-    the task registered where something else holds the space above the heap,
-    as RISC OS 5.30's library does under the desktop (§10).
+  A program that is no task is refused `Wimp_SendMessage`,
+  `Wimp_AddMessages` and `Wimp_RemoveMessages` with "Invalid Wimp operation
+  in this context", and ends where it polls, as RISC OS 5 has it. A call of
+  the desktop's half not yet provided is refused, naming itself.
+- `Wimp_Initialise` takes every known version, with its message list; a
+  program that initialises again replaces its task, and a context's end
+  closes the task it ran.
+  - **The tasks share the processor as RISC OS's do** (decision 10). Each is a
+    context of its own, but one holds the processor, from its poll's return
+    to its next poll, while every other waits in its poll, so no two tasks'
+    code interleaves. A program that calls `Wimp_Initialise` while a task
+    holds the processor waits there until the Wimp lets it in, ahead of any
+    event. A poll that cannot wait — one the kernel could not perform again —
+    keeps the processor, given only what the Wimp's order picks for it.
+  - Each task has its own slot (§3). A task's `Wimp_SlotSize` moves its slot
+    through the free pool in whole pages, wholly or not at all, as the active
+    object itself so the task is not asked; it leaves the slot of a task
+    whose memory limit is not its end. A change to the current slot is
+    broadcast as `Message_SlotSize`. SharedCLibrary's `_kernel_alloc` then
+    extends a task's slot when its heap is full, or asks the slot-extension
+    procedure the task registered where something else holds the space above
+    the heap, as RISC OS 5.30's library does under the desktop (§10).
   - `Wimp_StartTask` runs the new task until its first poll.
-- `Wimp_Poll` and `Wimp_PollIdle` provide every reason with its mask, the poll
-  word, and priority as the Wimp orders them.
+  - **The command window** (RO39.7). A program the desktop starts — by
+    `Wimp_StartTask`, the Filer's commands or a launch — has a command window
+    titled with its line, as RISC OS 5.30 gives each: its screen is out of
+    sight until the program first writes to it, so a task's start opens no
+    window, and `Wimp_Initialise` closes it unseen. `Wimp_CloseDown` gives the
+    program one again, untitled. `Wimp_CommandWindow` opens one with a title
+    of the program's own, marks one used, or closes one, with the prompt or
+    without it. A program whose window was used holds it at its end with a
+    prompt any key or click answers, as RISC OS 5.30 holds the desktop: the
+    kernel runs a SWI a module names as a context's last act, before its end
+    is told, its exit code or error kept. Only the program's own context
+    waits.
+  - `Wimp_ClaimFreeMemory` lends one claimant at a time a dynamic area of
+    its own, grown from the free pool to what is asked up to 4 MB and given
+    back to the pool only while no one holds it, privileged code's alone, as
+    RISC OS 5.30
+    lends one; a claim past the area's most is refused with that most.
+    `Wimp_SetWatchdogState` is refused as RISC OS 5.30 refuses every program
+    it was seen called by.
+  - **Commands and configuration** (RO39.8). The configuration keywords are
+    kept in CMOS in RISC OS 5.30's fields, a value past one's reach made its
+    nearest; the Wimp reads them as it needs them. What concerns the RISC
+    OS look — `*ToolSprites`, `*WimpVisualFlags`, the font, the icon bar's
+    and the furniture's settings — is checked and kept, the TAIRiX desktop
+    drawing its own. `Wimp_ReadSysInfo` answers what it can model and
+    refuses the reasons RISC OS 5.30 answers with its own workspace.
+- `Wimp_Poll` and `Wimp_PollIdle` give the processor to the task the Wimp's
+  order picks across the tasks, as genuine RISC OS 5.30 was probed giving it:
+  a program waiting to become a task; a poll word of high priority; the
+  queue's first entry (§9.2); a poll word; a null event. Poll words and null
+  events go to the tasks in turn, from the one after the last given the
+  processor. A poll word must lie outside application space, so the session
+  can read it after every turn while its task waits. The pre-filter
+  `Wimp_RegisterFilter` set is called once a poll, with the mask it may
+  change, and the post-filter for each event the poll would give, which it
+  may change or claim.
 - The Task Manager's SWIs are provided. **The session window** is a native
   TAIRiX window that does the Task Manager's job: each task's slot and the
   shared areas' use, quitting a task, the command line (RO48) and settings.
 
 ### 9.2 Messages
 
-- **Delivery.** Sent, recorded and acknowledged messages, broadcasts and
-  bounces, `Wimp_RegisterFilter`, and message lists.
+- **Delivery.** Everything `Wimp_SendMessage` sends, messages and events
+  alike, goes behind everything sent before in one queue. A broadcast is
+  given to the tasks alive when it is given, in the order of the task table,
+  the sender among them; a message or event its task masks is lost, as is a
+  message its task's list does not take. A recorded message its receiver
+  neither answers nor acknowledges by its next poll goes on at the queue's
+  front, to a broadcast's next receiver or back to its sender.
+  `Wimp_AddMessages` and `Wimp_RemoveMessages` change a task's list, and
+  `Message_Quit` is always taken.
 - **Inside a session.** Every standard protocol runs as on RISC OS: data and
   RAM transfer, the clipboard, drag claims, interactive help, iconising,
   changes of mode, palette and font, TaskWindows, quitting.
 - **To the desktop.** Messages meant for RISC OS's Filer, Pinboard and Switcher
   are bridged, since the desktop is TAIRiX's: `Filer_OpenDir` opens the file
   manager on the granted folder.
+  - **The Filer** (RO39.6) is the filing crate's, beside the HostFS whose
+    roots it maps, and takes each command with the syntax and refusals RISC
+    OS 5.30's gives. `*Filer_OpenDir`, and `Message_FilerOpenDir` and
+    `FilerOpenDirAt` broadcast — the Wimp runs the command on their name in
+    a context of its own, as RISC OS 5.30's Filer opens one from its poll,
+    acknowledging nothing — show a directory on one of the session's
+    discs through the desktop's reveal of a location the front end mints
+    from the disc's own grant: the worker names a root and a path beneath
+    it, never a handle, and the desktop decides whether to show it. A
+    directory that is missing, a file, or on a disc of the session's own
+    (`RAM:`, `Resources:`) is said in a box from the Filer, as RISC OS 5.30
+    says one it cannot read. `*Filer_CloseDir` closes nothing: the file
+    manager's windows are the user's. The TAIRiX desktop is always there,
+    so no Filer command is refused for want of one, and `*Desktop_Filer`,
+    `Desktop_Pinboard`, `Desktop_RAMFSFiler` and `Desktop_ResourceFiler`
+    are refused as RISC OS 5.30 refuses them outside `*Desktop`.
+  - **Preferences stay the user's.** `*Filer_Truncation`, `Filer_Options`,
+    `Filer_Layout`, `Filer_DClickHold`, `Filer_Visibility`, and the
+    Pinboard's `*Pin`, `BackDrop`, `AddTinyDir`, `RemoveTinyDir`,
+    `PinboardOptions` and `Pinboard` are validated as RISC OS 5.30 validates
+    them — a missing object or a bad switch refused alike — and change
+    nothing outside the session: the desktop's file manager, pinboard and
+    backdrop keep the user's own settings, so a session's boot sequence
+    cannot rearrange them.
+  - **Filer_Action** runs a copy, move, delete, access, type, count, stamp
+    or find that FilerSWIs' `FilerAction_` SWIs hand it, in the session
+    through FileSwitch, as a task of its own whose window shows its
+    progress, a step between polls so the session stays live. It is the
+    host's code: `Wimp_Initialise` and `Wimp_Poll`, which may wait, it makes
+    through a stub in its module that comes back to it. Its work is a walk
+    of units — an object met, a directory read, a directory left, a file's
+    32 KiB chunk — each kept until done, so an error is tried again, skipped
+    or abandoned; the operations shown against the whole are measured
+    first. Its window shows after a second's work, at once where verbose or
+    confirming, and for a question, an error or a find always; it stays at
+    the end for a count, a verbose operation, or locked objects left. A copy
+    or move onto or into itself is refused before any of it is done.
+  - **FilerSWIs** sends what its SWIs are given from their caller, as RISC
+    OS 5.30 lays the messages out: the directory at once, the leaves kept,
+    one keeping for every task, until the next would not fit or the
+    operation starts. What no message holds is refused as a buffer
+    overflow.
 
 ### 9.3 Windows (RO40)
 
@@ -1387,6 +1514,16 @@ is fuzzed.
   `Wimp_UpdateWindow`, `Wimp_ForceRedraw` and `Wimp_BlockCopy` work over each
   window's work area, held in its TAIRiX surface. Only the rectangles drawn
   cross to the front end.
+  - Each rectangle is drawn as RISC OS 5.30 draws it: the rectangle filter,
+    the background, the post-rectangle filter, the task; the icons over what
+    the task drew at its next `Wimp_GetRectangle`, then the post-icon
+    filter. The copy filter is told before each copy the screen would make:
+    a block copy, what stays in view as a window scrolls or is resized, and
+    a window's whole outline as it moves alone.
+  - `Wimp_SetIconState` draws a filled icon that needs no help at once when
+    its own task asks, and leaves any other's box to its task.
+  - A window's surface goes or changes only once a loop drawing into it has
+    ended.
 - **The screen the guest sees.** It is virtual: the work area in OS units
   (decision 13), with each window at the place the guest gave it. Pointer
   positions are window-local coordinates plus that place. Move deltas the
@@ -1394,8 +1531,20 @@ is fuzzed.
   screen positions are never revealed.
 - **Nested windows** are composited by the emulator inside their parent's
   surface.
-- **Panes** — windows with the pane flag, or opened just in front of another —
-  are attached windows (RO33) that follow their parent.
+  - Each window keeps a surface of its own; within a tree the windows'
+    regions never overlap, so each draws clipped to its own and a nested
+    one's pixels are copied into its top-level window's surface, its border
+    laid in its frame colour.
+  - A change to a tree leaves each window to draw again only what it now
+    shows that it did not show at that place in its work area.
+  - A nested window's border and furniture are drawn by the front end in the
+    TAIRiX look with the shared controls — its frame's title band and rim,
+    and the root-viewport bars — over the top-level window's picture where
+    they show, and handled as RISC OS handles them.
+- **Panes** — windows with the pane flag and no title bar of their own — are
+  attached windows (RO33) of the nearest window behind them that is no pane,
+  the window the Wimp highlights while a pane has the input focus, framed
+  where they have a border; a pane with a title bar is a window of its own.
 - **Stacking.** Requests are honoured among the session's own windows through
   RO33's restacking. Raising above another application's window is the
   desktop's decision.
@@ -2110,9 +2259,12 @@ management stays the window manager's; identity stays manifest-attested.
     or no title bar at all.
   - **The work area's size.**
   - **Who may use what.** Borderless and attached windows are admitted to a
-    bundle whose signed manifest declares that it hosts a foreign desktop. So
-    is the RISC OS look's drawing of its own furniture, the one exception to
-    "no application draws its own chrome" (`plans/COMPOSITOR-WORK.md` §0).
+    bundle whose signed manifest declares that it hosts a foreign desktop
+    (`APPINFO_FLAG_HOSTS_DESKTOP`, read from the installed manifest the kernel
+    attests the caller runs; refused `PermissionDenied` and logged
+    otherwise). So is the RISC OS look's drawing of its own furniture, the one
+    exception to "no application draws its own chrome"
+    (`plans/COMPOSITOR-WORK.md` §0).
     Moves, resizes, stacking and minimising stay requests the window manager
     performs.
 - **RO34 — pointer.**

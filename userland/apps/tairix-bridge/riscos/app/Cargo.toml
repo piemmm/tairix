@@ -38,6 +38,8 @@ tairix-abi = { path = "../../../../../lib/abi", version = "=0.0.0" }
 tairix-raster = { path = "../../../../../lib/raster", version = "=0.0.0" }
 # The rectangles a screen changed in since it was painted.
 tairix-geometry = { path = "../../../../../lib/geometry", version = "=0.0.0" }
+# An OS unit's nominal size, which the desktop's eigen factor is chosen by.
+tairix-image = { path = "../../../../../lib/image", version = "=0.0.0" }
 # The largest rectangle of a mode's pixel aspect a window holds.
 tairix-crt = { path = "../../../../../lib/crt", version = "=0.0.0" }
 # The rest of the session's modules, the zone reader the session's zone is

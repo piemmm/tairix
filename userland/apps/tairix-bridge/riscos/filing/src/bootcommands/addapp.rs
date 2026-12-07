@@ -21,7 +21,7 @@ use tairix_riscos_kernel::swi::resource_fs;
 use tairix_riscos_kernel::swi::X;
 use tairix_riscos_kernel::word;
 
-use super::objects::{object_kind, objects};
+use super::objects::objects;
 use super::State;
 use crate::fileswitch::name::matches;
 
@@ -73,7 +73,7 @@ fn add(os: &mut Os<'_>, leaf: &[u8], whole: &[u8]) -> Result<(), Fail> {
     };
     let inside = |os: &mut Os<'_>, part: &[u8]| -> Result<bool, Fail> {
         let name = joined(os, &[&canonical, b".", part])?;
-        Ok(object_kind(os, &name)? != kind::NOT_FOUND)
+        Ok(os.object_kind(&name)? != kind::NOT_FOUND)
     };
     if inside(os, b"!Boot")? {
         files.push((b"!Boot", joined(os, &[b"/", &canonical, b".!Boot %*0\n"])?));

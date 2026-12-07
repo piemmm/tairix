@@ -64,7 +64,8 @@ pub const fn colour(word: u32) -> Color {
 }
 
 /// `&RRGGBB` as an opaque pixel.
-const fn opaque(word: u32) -> Pixel {
+#[must_use]
+pub const fn opaque(word: u32) -> Pixel {
     let Color { r, g, b, a } = colour(word);
     Pixel { r, g, b, a }
 }

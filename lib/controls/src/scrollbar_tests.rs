@@ -1152,7 +1152,7 @@ fn a_wheel_at_the_end_reports_nothing() {
 fn a_bar_at_its_least_length_seats_both_buttons_and_a_whole_thumb() {
     let theme = Theme::dark();
     for scale in [Scale::ONE, Scale::from_percent(200).expect("a scale")] {
-        let breadth = scale.scale_length(theme.metrics().scrollbar_breadth);
+        let breadth = ScrollBar::breadth(scale, &theme);
         let length = ScrollBar::least_length(breadth, scale, &theme);
         let bounds = Rect::new(0, 0, breadth, length);
         let bar = vbar();

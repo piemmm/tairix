@@ -267,12 +267,12 @@ pub const TARGETS: &[Target] = &[
     Target {
         package: "tairix-riscos-wimp",
         test: "fuzz_wimp",
-        description: "userland/apps/tairix-bridge/riscos/wimp Window Manager: every SWI of its chunk and past it with hostile registers — sizes near a page or the top, pointers anywhere — *WimpSlot and *Pointer on hostile tails, and mode changes between them; every refusal a value, a pointer off memory aborting as on RISC OS, Wimp_SlotSize still answering with the space below the memory limit and a next slot in whole pages, the module re-initialised holding none of the RMA it took",
+        description: "userland/apps/tairix-bridge/riscos/wimp Window Manager: every SWI of its chunk and past it with hostile registers — sizes near a page or the top, pointers anywhere — *WimpSlot and *Pointer on hostile tails, and mode changes between them; a task's windows, nested windows, icons, caret, redraw and Wimp_TextOp at coordinates past every bound, the desktop's view of them and the pointer over them read after each call; every refusal a value, a pointer off memory aborting as on RISC OS, Wimp_SlotSize still answering with the space below the memory limit and a next slot in whole pages, the module re-initialised holding none of the RMA it took",
     },
     Target {
         package: "tairix-riscos-session",
         test: "fuzz_protocol",
-        description: "userland/apps/tairix-bridge/riscos/session protocol: commands and events, sound ones changed, cut and replaced by noise, decoded by a side that cannot trust the other; the damage ring, credited input and the front end's model of the session driven by a hostile worker beside an honest one; every refusal a value, whatever decodes re-encoding to its own bytes, a ring believing only records the worker could have put and both sides of an honest exchange alike, every honest event believed and a refused one changing nothing, never more than a window of input outstanding",
+        description: "userland/apps/tairix-bridge/riscos/session protocol: commands and events, sound ones changed, cut and replaced by noise, decoded by a side that cannot trust the other, the desktop's among them — Wimp windows shown with their nested windows, gone and drawn on, tasks and titles, the user's asks and pointer; the damage ring, credited input and the front end's model of the session driven by a hostile worker beside an honest one; every refusal a value, whatever decodes re-encoding to its own bytes, a ring believing only records the worker could have put and both sides of an honest exchange alike, every honest event believed and a refused one changing nothing, never more than a window of input outstanding",
     },
     Target {
         package: "tairix-riscos-filing",

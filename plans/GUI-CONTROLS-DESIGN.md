@@ -98,9 +98,8 @@ end of what it shows) is a *correct, complete* answer, not a deferral — but
 These crates are developer-facing: `lib/controls`, `userland/gui/wm`,
 `lib/window`, and the app crates expose public control and window-furniture APIs
 that third-party developers and a proper, complete UI legitimately depend on. A
-public item that is part of a *complete, correct* control surface — a viewport's
-`clear_root_viewport`, a scroll model's step and query methods, a furniture
-hit-test — is kept even when the in-tree call sites are few or absent, because
+public item that is part of a *complete, correct* control surface — a scroll
+model's step and query methods, a furniture hit-test — is kept even when the in-tree call sites are few or absent, because
 removing it takes a genuinely useful primitive away from a consumer and makes
 the control *less* than fully implemented (`AGENTS.md` §27, §15.5). This does
 **not** license speculative surface (`AGENTS.md` §2.3, §2.4): the bar is "part
@@ -2929,7 +2928,7 @@ same geometry + quieter Frame Rim + complete controls
 - Hide the only resize affordance in a one-pixel invisible border.
 - Change the title-bar or client geometry merely because activation, hover, or attention state changed.
 - Defer, stub, or no-op any specified input path (most commonly the mouse wheel): a scrollable surface handles keyboard, thumb drag, and the wheel in the same change, never "keyboard now, wheel later".
-- Delete a genuinely useful public control or window-furniture API (for example a viewport's `clear_root_viewport`) merely because its in-tree call sites are few; it stays for the developers and complete UIs that depend on it.
+- Delete a genuinely useful public control or window-furniture API (for example a scroll model's step and query methods) merely because its in-tree call sites are few; it stays for the developers and complete UIs that depend on it.
 
 ---
 

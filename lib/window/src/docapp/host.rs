@@ -2600,6 +2600,9 @@ impl<A: DocumentApp> Host<A> {
             | WindowEvent::Authorised { .. }
             | WindowEvent::LayerPointer { .. }
             | WindowEvent::PointerMotion { .. }
+            | WindowEvent::Moved { .. }
+            | WindowEvent::Restacked { .. }
+            | WindowEvent::ScrollRequested { .. }
             | WindowEvent::PointerLock { .. }
             | WindowEvent::DragOver { .. }
             | WindowEvent::DragEnded { .. }
@@ -2743,6 +2746,9 @@ impl<A: DocumentApp> Host<A> {
             | WindowEvent::Authorised { .. }
             | WindowEvent::LayerPointer { .. }
             | WindowEvent::PointerMotion { .. }
+            | WindowEvent::Moved { .. }
+            | WindowEvent::Restacked { .. }
+            | WindowEvent::ScrollRequested { .. }
             | WindowEvent::PointerLock { .. }
             | WindowEvent::DragOver { .. }
             | WindowEvent::DragEnded { .. }
@@ -2907,6 +2913,9 @@ impl<A: DocumentApp> Host<A> {
             | WindowEvent::Authorised { .. }
             | WindowEvent::LayerPointer { .. }
             | WindowEvent::PointerMotion { .. }
+            | WindowEvent::Moved { .. }
+            | WindowEvent::Restacked { .. }
+            | WindowEvent::ScrollRequested { .. }
             | WindowEvent::PointerLock { .. }
             | WindowEvent::DragOver { .. }
             | WindowEvent::DragEnded { .. }

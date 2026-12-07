@@ -365,6 +365,7 @@ pub mod testkit;
 pub mod text;
 pub mod toolbar;
 pub mod value;
+pub mod viewport;
 pub mod window;
 pub mod zone;
 
@@ -441,6 +442,7 @@ pub use text::{
 };
 pub use toolbar::{ToolActivation, Toolbar, ToolbarAction, ToolbarOutcome};
 pub use value::{Progress, Slider, SliderAction, SLIDER_STOPS_MAX};
+pub use viewport::{DrawnBars, FurnitureHit, FurnitureLayout, RootViewport};
 pub use window::{
     BandCorner, FrameInsets, FrameLayout, FrameRim, FurniturePart, GrabReach, ResizeEdge,
     ResizeEvent, ResizeGrabber, ScrollCorner, TitleBar, TitleBarCommands, TitleBarEvent,

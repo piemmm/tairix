@@ -108,8 +108,8 @@ mod program {
     use tairix_abi::window_ipc::LandingStep;
     use tairix_abi::window_ipc::{
         event_endpoint_for, AlertSeverity, AlertSpec, AuthorisedOutcome, DocumentName,
-        DocumentsRefusal, DragItems, MenuOutcome, PointerAction, PreviewOutcome, WindowEvent,
-        WINDOW_ENDPOINT, WINDOW_MAX_REQUEST,
+        DocumentsRefusal, DragItems, MenuOutcome, PointerAction, PreviewOutcome, ScrollAxis,
+        WindowEvent, WINDOW_ENDPOINT, WINDOW_MAX_REQUEST,
     };
     use tairix_abi::{
         CapabilityId, Errno, FdWire, Notice, NoticeTopic, Origin, ProcId, WaitFlags, WaitSetOp,
@@ -4643,6 +4643,7 @@ mod program {
                     .scroll_repeat_deadline(now_ns)
                     .into_iter()
                     .chain(windows.alerts.repeat_deadline(now_ns))
+                    .chain(compositor.scroll_bar_deadline(now_ns))
                     .chain(picker.shown_deadline())
                     .chain(resolution.shown_deadline())
                     .min();
@@ -4735,6 +4736,22 @@ mod program {
                 shell.tick_taskbar(&mut compositor, now_ns);
                 picker.scroll_repeat(now_ns, &mut shell, &mut compositor);
                 windows.alerts.repeat(now_ns, &shell, &compositor);
+                if let Some(event) = compositor
+                    .scroll_bar_repeat(now_ns)
+                    .and_then(|(window, axis, request)| windows.scroll_event(window, axis, request))
+                {
+                    deliver(
+                        &mut server,
+                        &mut sink,
+                        &mut shell,
+                        &mut compositor,
+                        &mut windows,
+                        &mut picker,
+                        &mut apps.service,
+                        &mut menu,
+                        &event,
+                    );
+                }
                 // Idleness produces no event, so this is where it is acted on.
                 while let Some(action) = idle.due(now_ns) {
                     match action {
@@ -4937,6 +4954,7 @@ mod program {
                                 asks: &mut riscos_asks,
                                 home: riscos_home.as_deref(),
                             },
+                            manifests: &programs.bundles,
                         };
                         server.serve(
                             &mut bridge,
@@ -5355,6 +5373,7 @@ mod program {
                             authorise: None,
                             documents: &mut NoDocuments,
                             riscos: &mut NoRiscOs::default(),
+                            manifests: &programs.bundles,
                         };
                         server.client_exited(&mut bridge, client);
                         if focused.is_some_and(|id| server.owner_of(id).is_none()) {
@@ -5841,6 +5860,7 @@ mod program {
                                 authorise: None,
                                 documents: &mut NoDocuments,
                                 riscos: &mut NoRiscOs::default(),
+                                manifests: &programs.bundles,
                             };
                             server.client_exited(&mut bridge, client);
                             if focused.is_some_and(|id| server.owner_of(id).is_none()) {
@@ -13300,10 +13320,36 @@ mod program {
                         );
                     }
                 }
+                InputResponse::ScrollRequested {
+                    window,
+                    vertical,
+                    horizontal,
+                } => {
+                    for (axis, request) in [
+                        (ScrollAxis::Vertical, vertical),
+                        (ScrollAxis::Horizontal, horizontal),
+                    ] {
+                        let Some(event) =
+                            request.and_then(|request| windows.scroll_event(window, axis, request))
+                        else {
+                            continue;
+                        };
+                        deliver(
+                            server,
+                            sink,
+                            shell,
+                            compositor,
+                            windows,
+                            picker,
+                            &mut apps.service,
+                            menu,
+                            &event,
+                        );
+                    }
+                }
                 // Window-manager-local outcomes the session does not forward
-                // app-ward: a scrollbar press.
-                InputResponse::Scrolled { .. }
-                | InputResponse::FurniturePressed { .. }
+                // app-ward: a press on the frame or a bar's junction.
+                InputResponse::FurniturePressed { .. }
                 // A pointer motion or key that reached no window belongs to
                 // the desktop's icon column, which `route_desktop` has
                 // already applied; nothing is forwarded app-ward.
@@ -14706,6 +14752,7 @@ mod program {
                 authorise: None,
                 documents: &mut NoDocuments,
                 riscos: &mut NoRiscOs::default(),
+                manifests: &BundleIndex::new(),
             };
             server.client_exited(&mut bridge, owner);
         }
@@ -15109,23 +15156,17 @@ mod program {
                 );
             },
         );
-        let Some(surface) = windows.layers.surface() else {
+        if windows.layers.is_empty() {
             return;
-        };
+        }
         if !windows.layers.is_suppressed() {
-            windows.layers.observe_terrain(compositor, surface.wm);
+            windows.layers.observe_terrain(compositor);
             // Sampled once a frame from the tracked pointer rather than
             // hooked onto each input path: that is the coalescing the feed
             // wants anyway, and it cannot miss a path that moves the pointer.
             windows.layers.pointer_moved(shell.router().pointer());
         }
-        // Collected before delivering: `take_feeds` borrows the state, and a
-        // delivery may tear the surface down when its owner has gone.
-        let mut pending = [None, None];
-        for (slot, feed) in pending.iter_mut().zip(windows.layers.take_feeds()) {
-            *slot = Some(feed);
-        }
-        for feed in pending.into_iter().flatten() {
+        for feed in windows.layers.take_feeds() {
             let event = match feed {
                 LayerFeed::Terrain { ipc, generation } => WindowEvent::TerrainChanged {
                     window_id: ipc,
@@ -17558,6 +17599,9 @@ mod program {
         menu: &mut MenuChain,
     ) {
         windows.time_unseen(tairix_rt::clock_get());
+        windows.owe_moves(compositor);
+        windows.owe_rebanded(compositor);
+        windows.owe_restacks(compositor);
         windows.deliver_owed(|windows, event| {
             deliver(
                 server, sink, shell, compositor, windows, picker, apps, menu, &event,
@@ -17774,6 +17818,7 @@ mod program {
             authorise: None,
             documents: &mut NoDocuments,
             riscos: &mut NoRiscOs::default(),
+            manifests: &BundleIndex::new(),
         };
         server.client_exited(&mut bridge, owner);
     }

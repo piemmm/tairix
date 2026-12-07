@@ -277,6 +277,24 @@ impl Os<'_> {
         let now = self.real_time();
         self.write_five(buffers.start, now)
     }
+
+    /// What `name` is, as `OS_File` 17 reads it: nothing where it finds none
+    /// or refuses the name.
+    ///
+    /// # Errors
+    ///
+    /// An unwind the read takes.
+    pub fn object_kind(&mut self, name: &[u8]) -> Result<u32, Fail> {
+        self.with_text(name, 0, |os, at| {
+            let mut read = Regs::default();
+            read.r[..2].copy_from_slice(&[os::file::READ_INFO_NO_PATH, at]);
+            match os.perform(X | os::FILE, &mut read) {
+                Ok(()) => Ok(read.r[0]),
+                Err(Fail::Error(_)) => Ok(0),
+                Err(unwind) => Err(unwind),
+            }
+        })
+    }
 }
 
 pub mod filetype;

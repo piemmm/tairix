@@ -4,11 +4,12 @@
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
+use tairix_riscos_kernel::desktop::DesktopFont;
 use tairix_riscos_kernel::error::Error;
 use tairix_riscos_kernel::filing::filetype;
-use tairix_riscos_kernel::module::{Builtin, Resource, Swis, SWI_OUT_OF_RANGE};
+use tairix_riscos_kernel::module::{Builtin, Resource, Services, Swis, SWI_OUT_OF_RANGE};
 use tairix_riscos_kernel::msgtrans::{Own, OwnFile};
-use tairix_riscos_kernel::os::{Fail, Os, Regs, World};
+use tairix_riscos_kernel::os::{Fail, Os, Regs, Unwind, World};
 use tairix_riscos_kernel::swi::chunk;
 
 use crate::buffer::Output;
@@ -84,8 +85,8 @@ pub(crate) mod call {
     pub(crate) const CARET: u32 = 0x07;
     pub(crate) const CONVERT_TO_OS: u32 = 0x08;
     pub(crate) const CONVERT_TO_POINTS: u32 = 0x09;
-    pub(crate) const SET_FONT: u32 = 0x0A;
-    pub(crate) const CURRENT_FONT: u32 = 0x0B;
+    pub(crate) const SET_FONT: u32 = font::SET_FONT - FONT;
+    pub(crate) const CURRENT_FONT: u32 = font::CURRENT_FONT - FONT;
     pub(crate) const FUTURE_FONT: u32 = 0x0C;
     pub(crate) const FIND_CARET: u32 = 0x0D;
     pub(crate) const CHAR_BBOX: u32 = 0x0E;
@@ -134,7 +135,10 @@ pub(crate) static FONT_MANAGER: Builtin = Builtin {
         names: NAMES,
         handler: perform,
     }),
-    services: None,
+    services: Some(Services {
+        numbers: &[tairix_riscos_kernel::service::FONTS_CHANGED],
+        handler: on_service,
+    }),
     commands: &commands::COMMANDS,
     init: Some(init),
     finalise: Some(finalise),
@@ -171,6 +175,8 @@ pub(crate) struct State {
     pub(crate) decoded: Vec<u8>,
     /// Where paints go while output is switched to a buffer.
     pub(crate) output: Option<Output>,
+    /// The desktop font its faces and variables follow.
+    pub(crate) desktop: DesktopFont,
 }
 
 impl tairix_riscos_kernel::Reclaims for State {
@@ -211,11 +217,21 @@ fn init(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         names: None,
         decoded: Vec::new(),
         output: None,
+        desktop: os.desktop_font(),
     })?;
     find::set_path_defaults(os)?;
     let desktop = os.desktop_font();
     desktop::set_variables(os, desktop)?;
     settings::make_cache_area(os)
+}
+
+/// `Service_FontsChanged`: the desktop font followed where it has changed,
+/// a failure to keep up with it left to the next search to try again.
+fn on_service(os: &mut Os<'_>, _regs: &mut Regs) -> Result<(), Unwind> {
+    match desktop::follow(os) {
+        Ok(()) | Err(Fail::Error(_)) => Ok(()),
+        Err(Fail::Unwind(unwind)) => Err(unwind),
+    }
 }
 
 fn finalise(os: &mut Os<'_>, _regs: &mut Regs) -> Result<(), Fail> {

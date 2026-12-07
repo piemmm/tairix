@@ -70,6 +70,7 @@ pub(crate) fn read_identifier(os: &mut Os<'_>, at: u32) -> Result<Vec<u8>, Fail>
 /// `Font_FindFont`. A negative size across finds the font's master, as
 /// RISC OS 5.30 does.
 pub(crate) fn find_font(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
+    crate::desktop::follow(os)?;
     let text = read_identifier(os, regs.r[1])?;
     let asked = Asked::of(&text);
     let points = (regs.r[2].cast_signed(), regs.r[3].cast_signed());

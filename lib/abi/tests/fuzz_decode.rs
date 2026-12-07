@@ -3839,9 +3839,9 @@ fn window_request_seeds() -> std::vec::Vec<WindowRequest> {
 
 /// The seeds of the requests that hang a surface from one of the caller's
 /// windows: a popup, a fixed tool window carried by a held press and a
-/// resizable one, and an owner-modal dialog.
-fn window_request_transient_seeds() -> [WindowRequest; 4] {
-    [
+/// resizable one, an owner-modal dialog, and a framed attached window.
+fn window_request_transient_seeds() -> std::vec::Vec<WindowRequest> {
+    std::vec![
         WindowRequest::CreatePopup {
             window_id: tairix_abi::window_ipc::object_id(4, 2),
             parent_window_id: 3,
@@ -3905,6 +3905,20 @@ fn window_request_transient_seeds() -> [WindowRequest; 4] {
             modality: tairix_abi::window_ipc::DialogModality::OwnerModal,
             title: WindowTitle::new("Scale").expect("a valid title"),
         },
+        WindowRequest::CreateAttached {
+            window_id: tairix_abi::window_ipc::object_id(4, 6),
+            parent_window_id: 3,
+            shm_handle: 7,
+            event_endpoint: 0x900d,
+            frame_count: 1,
+            width_px: 120,
+            height_px: 20,
+            stride_bytes: 480,
+            format: DisplayFormat::Bgra8888,
+            offset_x: 0,
+            offset_y: -20,
+            framed: true,
+        },
     ]
 }
 
@@ -3912,6 +3926,42 @@ fn window_request_transient_seeds() -> [WindowRequest; 4] {
 /// window's surface: its queries, the lock, and the choosers' previews.
 fn window_request_desktop_seeds() -> std::vec::Vec<WindowRequest> {
     std::vec![
+        WindowRequest::MoveWindow {
+            window_id: 3,
+            dx: -12,
+            dy: 34,
+        },
+        WindowRequest::RestackWindow {
+            window_id: 3,
+            anchor: 5,
+            place: tairix_abi::window_ipc::StackPlace::Behind,
+        },
+        WindowRequest::SetScrollBars {
+            window_id: 3,
+            bars: tairix_abi::window_ipc::ScrollBars {
+                place: tairix_abi::window_ipc::ScrollBarPlace::Beside,
+                vertical: Some(tairix_abi::window_ipc::ScrollSpan {
+                    content: 900,
+                    offset: 40,
+                    line: 16,
+                }),
+                horizontal: None,
+                repeats: true,
+            },
+        },
+        WindowRequest::SetFurniture {
+            window_id: 3,
+            furniture: tairix_abi::window_ipc::WindowFurniture {
+                closes: false,
+                minimizes: true,
+                titled: false,
+            },
+        },
+        WindowRequest::PlaceAttached {
+            window_id: 6,
+            offset_x: -4,
+            offset_y: 30,
+        },
         WindowRequest::QueryWallpapers { from: 7 },
         WindowRequest::QueryCursorSets,
         WindowRequest::QueryNotifySources,
@@ -4568,7 +4618,33 @@ fn seeded_window_events() -> Vec<[u8; WindowEvent::WIRE_LEN]> {
         .to_le_bytes(),
     ];
     events.extend(seeded_transfer_events());
+    events.extend(seeded_placement_events());
     events
+}
+
+/// The events that tell a window where the desktop put it, or ask it to
+/// scroll.
+fn seeded_placement_events() -> [[u8; WindowEvent::WIRE_LEN]; 3] {
+    [
+        WindowEvent::Moved {
+            window_id: 3,
+            dx: 5,
+            dy: -6,
+        }
+        .to_le_bytes(),
+        WindowEvent::Restacked {
+            window_id: 3,
+            depth: 1,
+            moved: true,
+        }
+        .to_le_bytes(),
+        WindowEvent::ScrollRequested {
+            window_id: 3,
+            axis: tairix_abi::window_ipc::ScrollAxis::Horizontal,
+            request: tairix_abi::window_ipc::ScrollRequest::To(48),
+        }
+        .to_le_bytes(),
+    ]
 }
 
 /// The events that carry a drag, a save or a file over a window, one of each

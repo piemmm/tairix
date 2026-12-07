@@ -180,6 +180,15 @@ impl Os<'_> {
         }
     }
 
+    /// When the screen's next frame begins on the monotonic clock: the
+    /// clock's next tick for a session without VDU drivers.
+    pub fn next_frame(&mut self) -> u64 {
+        match self.world.vdu {
+            Some(vdu) => (vdu.next_frame)(self),
+            None => crate::output::next_tick(self),
+        }
+    }
+
     /// When timed work next falls due on the monotonic clock, for a guest
     /// with nothing to do until then.
     pub fn deadlines(&mut self) -> Deadlines {

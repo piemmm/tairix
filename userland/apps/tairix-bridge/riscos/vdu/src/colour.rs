@@ -14,6 +14,9 @@ use tairix_riscos_kernel::memory::layout::HIGH_ZERO_PAGE;
 use tairix_riscos_kernel::os::{Fail, Os};
 use tairix_riscos_kernel::output::workspace;
 use tairix_vdu::mode::{repeated, Flags};
+pub(crate) use tairix_vdu::palette::{
+    gcol_of_number, internal, number_of_gcol, number_of_internal,
+};
 
 use crate::mode::Format;
 
@@ -380,49 +383,6 @@ pub(crate) fn pixel(format: &Format, colour: u32, tint: u32) -> u32 {
         3 => u32::from(internal(colour, tint)),
         _ => direct_of_internal(format, internal(colour, tint)),
     }
-}
-
-/// The eight-bit VIDC1 form of a six-bit colour number and a tint: blue's
-/// high bit at the top, then green's two, red's high bit, blue's low bit,
-/// red's low bit and the tint's two.
-pub(crate) const fn internal(colour: u32, tint: u32) -> u8 {
-    let c = colour & 63;
-    let value = (bit(c, 5) << 7)
-        | (bit(c, 3) << 6)
-        | (bit(c, 2) << 5)
-        | (bit(c, 1) << 4)
-        | (bit(c, 4) << 3)
-        | (bit(c, 0) << 2)
-        | ((tint >> 6) & 3);
-    value.to_le_bytes()[0]
-}
-
-const fn bit(value: u32, n: u32) -> u32 {
-    (value >> n) & 1
-}
-
-/// The colour number and tint an eight-bit VIDC1-form pixel holds.
-pub(crate) const fn number_of_internal(pixel: u8) -> (u32, u32) {
-    let p = pixel as u32;
-    let colour = (bit(p, 7) << 5)
-        | (bit(p, 6) << 3)
-        | (bit(p, 5) << 2)
-        | (bit(p, 4) << 1)
-        | (bit(p, 3) << 4)
-        | bit(p, 2);
-    (colour, (p & 3) << 6)
-}
-
-/// A 256-colour mode's GCOL for colour number `number`: its colour's bits
-/// as `GCOL` lays them out, above its tint.
-pub(crate) const fn gcol_of_number(number: u8) -> u8 {
-    let (colour, tint) = number_of_internal(number);
-    ((colour << 2) | (tint >> 6)).to_le_bytes()[0]
-}
-
-/// The colour number of a 256-colour mode's GCOL `gcol`.
-pub(crate) const fn number_of_gcol(gcol: u8) -> u8 {
-    internal((gcol >> 2) as u32, ((gcol & 3) as u32) << 6)
 }
 
 /// The direct-colour pixel the eight-bit default palette's entry `pixel` is

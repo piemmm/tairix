@@ -50,11 +50,6 @@ impl Faces {
     }
 }
 
-/// How broad a scrollbar is in `theme` at `scale`, in device pixels.
-fn scrollbar(scale: Scale, theme: &Theme) -> u32 {
-    scale.scale_length(theme.metrics().scrollbar_breadth).max(1)
-}
-
 /// A window's parts, in device pixels: by default every part empty, as for
 /// a window not yet laid out.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -106,7 +101,7 @@ impl Layout {
     #[must_use]
     pub fn of(width: u32, height: u32, scale: Scale, theme: &Theme) -> Self {
         let length = |logical: u32| scale.scale_length(logical);
-        let breadth = scrollbar(scale, theme);
+        let breadth = tairix_controls::ScrollBar::breadth(scale, theme);
         let mut rest = Rect::new(0, 0, width, height);
         let band = StatusBand::new(theme, scale);
         let status = rest.take_bottom(band.height().min(rest.height));
@@ -158,7 +153,7 @@ impl Layout {
     #[must_use]
     pub fn least(scale: Scale, theme: &Theme) -> (u32, u32) {
         let length = |logical: u32| scale.scale_length(logical);
-        let breadth = scrollbar(scale, theme);
+        let breadth = tairix_controls::ScrollBar::breadth(scale, theme);
         (
             length(TOOL_BOX + RULER + LEAST_CANVAS + INSPECTOR) + breadth,
             length(RULER + LEAST_CANVAS) + breadth + StatusBand::new(theme, scale).height(),

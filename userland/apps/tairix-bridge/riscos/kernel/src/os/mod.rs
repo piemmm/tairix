@@ -244,6 +244,9 @@ pub struct Config {
     pub zone: tairix_tz::Zone<'static>,
     /// The TAIRiX desktop's interface text, which the desktop font is.
     pub desktop_font: crate::desktop::DesktopFont,
+    /// The desktop a session's Wimp sees: the TAIRiX work area, as decision
+    /// 13 of `plans/RISCOS-EMULATOR.md` has it.
+    pub desktop_screen: crate::desktop::DesktopScreen,
     /// The machine's memory pressure, which the session's caches give way
     /// to.
     pub pressure: &'static (dyn tairix_reclaim::PressureGauge + 'static),
@@ -469,7 +472,7 @@ pub struct World {
     pub(crate) keyboard: crate::keyboard::Keyboard,
     pub(crate) uk: crate::territory::uk::State,
     pub(crate) zone: tairix_tz::Zone<'static>,
-    pub(crate) desktop_font: crate::desktop::DesktopFont,
+    pub(crate) desktop: crate::desktop::Desktop,
     pub(crate) pressure: &'static (dyn tairix_reclaim::PressureGauge + 'static),
     pub(crate) log: &'static (dyn tairix_log::Sink + Sync),
     pub(crate) cache_key: tairix_hash::HashSeed,
@@ -622,7 +625,7 @@ impl Kernel {
             keyboard: crate::keyboard::Keyboard::new(),
             uk: crate::territory::uk::State::new(),
             zone: config.zone,
-            desktop_font: config.desktop_font,
+            desktop: crate::desktop::Desktop::new(config.desktop_font, config.desktop_screen),
             pressure: config.pressure,
             log: config.log,
             cache_key: config.cache_key,

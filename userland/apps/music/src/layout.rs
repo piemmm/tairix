@@ -74,7 +74,7 @@ impl Metrics {
             gap,
             line,
             row: scale.scale_length(metrics.control_height).max(line),
-            bar: scale.scale_length(metrics.scrollbar_breadth).max(1),
+            bar: tairix_controls::ScrollBar::breadth(scale, theme),
             inset: gap.saturating_mul(2),
         }
     }

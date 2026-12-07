@@ -150,7 +150,7 @@ impl LibraryLayout {
         let mut stacking = stack_in(panes.content_width);
         let mut content_height = stacking.height(sections);
         let scrollable = content_height > frame.body_height;
-        let breadth = scale.scale_length(metrics.scrollbar_breadth);
+        let breadth = tairix_controls::ScrollBar::breadth(scale, theme);
         let gutter = if scrollable {
             breadth.saturating_add(pad)
         } else {

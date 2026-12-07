@@ -38,6 +38,8 @@ pub const MODE_CHANGE: u32 = 0x46;
 pub const CLAIM_FIQ_IN_BACKGROUND: u32 = 0x47;
 /// `Service_PreModeChange`.
 pub const PRE_MODE_CHANGE: u32 = 0x4D;
+/// `Service_FontsChanged`: the fonts there are, or the desktop's, changed.
+pub const FONTS_CHANGED: u32 = 0x6E;
 /// `Service_ModeExtension`.
 pub const MODE_EXTENSION: u32 = 0x50;
 /// `Service_ModeTranslation`.

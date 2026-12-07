@@ -7,6 +7,7 @@ use tairix_abi::driver::display::{
 };
 use tairix_abi::driver::input::SCROLL_UNITS_PER_DETENT;
 use tairix_abi::time::NANOS_PER_SEC_U64;
+use tairix_abi::window_ipc::StackPlace;
 use tairix_abi::DriverError;
 use tairix_display::{winframe, DrawInPlace, FrameRegion, Presenter, SharedFrame};
 
@@ -79,6 +80,8 @@ pub(crate) fn fullscreenable(output: DisplayMode) -> (Compositor, WindowId) {
         size: WindowSizeState::Restored,
         movable: true,
         resizable: true,
+        closes: true,
+        minimizes: true,
     };
     assert!(c.set_window_frame(id, WindowFrame::new(state)));
     assert!(c.resize_window_client(id, 40, 30));
@@ -1231,6 +1234,230 @@ fn a_transient_whose_owner_closes_stands_on_its_own() {
     assert!(c.raise(menu));
     assert_eq!(c.window_at(Point::new(6, 6)), Some(menu));
     assert_eq!(c.window_at(Point::new(20, 20)), Some(other));
+}
+
+/// A window is answered once for each time its client moves, whether the
+/// window moved or its band grew, and not at all while it stands still.
+#[test]
+fn client_moves_are_answered_once_and_only_for_windows_that_moved() {
+    let mut c = new_compositor(mode(400, 300), BLUE).expect("compositor");
+    let still = c.add_window(Point::new(10, 10), opaque(40, 40, RED));
+    let moving = c.add_window(Point::new(100, 50), opaque(40, 40, GREEN));
+    let moves = |c: &mut Compositor| c.take_client_moves().collect::<alloc::vec::Vec<_>>();
+    assert_eq!(
+        moves(&mut c),
+        [(still, Point::new(10, 10)), (moving, Point::new(100, 50))],
+        "a new window has been told to nobody"
+    );
+    assert_eq!(moves(&mut c), []);
+
+    assert!(c.move_window(moving, Point::new(120, 60)));
+    assert_eq!(moves(&mut c), [(moving, Point::new(120, 60))]);
+    assert_eq!(moves(&mut c), []);
+
+    assert!(c.set_window_frame(still, WindowFrame::new(decorated())));
+    assert_eq!(
+        moves(&mut c),
+        [(still, client_at(&c, still))],
+        "its band pushed its client down"
+    );
+}
+
+/// Where window `id`'s client stands, from `c`.
+fn client_at(c: &Compositor, id: WindowId) -> Point {
+    c.window_client_rect(id).expect("a window").origin
+}
+
+/// An attached window keeps its client at its offset from its parent's client
+/// origin whatever moves the parent: a move, a resize from the top left
+/// corner, a maximize and its restore, its frame losing its band, and a new
+/// scale.
+#[test]
+fn an_attached_window_follows_its_parent_s_client_wherever_it_goes() {
+    let mut c = new_compositor(mode(400, 300), BLUE).expect("compositor");
+    let parent = c.add_window(Point::new(40, 50), opaque(120, 80, RED));
+    assert!(c.set_window_frame(parent, WindowFrame::new(decorated())));
+    let pane = c
+        .add_attached_window(parent, Point::new(-10, -24), opaque(60, 20, GREEN))
+        .expect("attached to a window");
+    let follows = |c: &Compositor, what: &str| {
+        let client = client_at(c, parent);
+        assert_eq!(
+            client_at(c, pane),
+            Point::new(client.x - 10, client.y - 24),
+            "after {what}"
+        );
+    };
+    follows(&c, "opening");
+    assert!(c.move_window(parent, Point::new(100, 120)));
+    follows(&c, "a move");
+    let outer = c.window(parent).expect("a window").bounds();
+    assert!(c.resize_window(
+        parent,
+        Rect::new(
+            outer.left() - 30,
+            outer.top() - 20,
+            outer.width + 30,
+            outer.height + 20
+        )
+    ));
+    follows(&c, "a resize from the top left");
+    let work = c.screen_rect();
+    assert!(c
+        .set_window_size_state(parent, tairix_controls::WindowSizeState::Maximized, work)
+        .is_some());
+    follows(&c, "a maximize");
+    assert!(c
+        .set_window_size_state(parent, tairix_controls::WindowSizeState::Restored, work)
+        .is_some());
+    follows(&c, "a restore");
+    let bare = tairix_abi::window_ipc::WindowFurniture {
+        titled: false,
+        ..tairix_abi::window_ipc::WindowFurniture::ALL
+    };
+    assert!(c.declare_furniture(parent, bare).is_some());
+    follows(&c, "its band going");
+    c.set_scale(Scale::from_percent(200).expect("a scale"));
+    follows(&c, "a new scale");
+}
+
+/// A framed attached window keeps its *client* at the offset, its rim around
+/// it; one attached to it follows both; and its owner re-places it exactly,
+/// the screen's edge notwithstanding.
+#[test]
+fn a_framed_attached_window_places_its_client_and_carries_what_hangs_from_it() {
+    let mut c = new_compositor(mode(400, 300), BLUE).expect("compositor");
+    let parent = c.add_window(Point::new(40, 50), opaque(120, 80, RED));
+    let pane = c
+        .add_attached_window(parent, Point::new(0, 90), opaque(60, 20, GREEN))
+        .expect("attached");
+    assert!(c.set_window_frame(pane, WindowFrame::attached()));
+    let inner = c
+        .add_attached_window(pane, Point::new(5, 3), opaque(10, 10, BLUE))
+        .expect("attached to the attached window");
+    assert_eq!(client_at(&c, pane), Point::new(40, 140));
+    assert_eq!(client_at(&c, inner), Point::new(45, 143));
+    assert!(
+        !c.window(pane).expect("a window").casts_shadow(),
+        "part of its parent's picture"
+    );
+    assert!(c.move_window(parent, Point::new(-30, 10)));
+    assert_eq!(client_at(&c, inner), Point::new(-25, 103));
+    assert!(c.place_attached(pane, Point::new(-500, 0)));
+    assert_eq!(
+        client_at(&c, pane),
+        Point::new(-530, 10),
+        "never held on screen"
+    );
+    assert_eq!(client_at(&c, inner), Point::new(-525, 13));
+    assert!(
+        !c.place_attached(parent, Point::ORIGIN),
+        "a window of its own"
+    );
+}
+
+/// What is attached to a window stands in one run directly in front of it,
+/// in the order it was attached, below what the family opens later; it opens
+/// where its family stands, and pressing it reorders nothing.
+#[test]
+fn attached_windows_stand_in_front_of_their_parent_in_the_order_they_came() {
+    let mut c = new_compositor(mode(100, 100), BLUE).expect("compositor");
+    let parent = c.add_window(Point::ORIGIN, opaque(60, 60, RED));
+    let front = c.add_window(Point::new(70, 70), opaque(10, 10, GREEN));
+    let first = c
+        .add_attached_window(parent, Point::new(0, 0), opaque(20, 20, GREEN))
+        .expect("attached");
+    let menu = c
+        .add_transient_window_in_place(parent, Point::new(30, 30), opaque(10, 10, BLUE))
+        .expect("a menu");
+    let second = c
+        .add_attached_window(parent, Point::new(10, 10), opaque(20, 20, BLUE))
+        .expect("attached");
+    let inner = c
+        .add_attached_window(first, Point::new(2, 2), opaque(4, 4, RED))
+        .expect("attached to the first");
+    let order = |c: &Compositor| {
+        c.stacking()
+            .map(|(id, _)| id)
+            .collect::<alloc::vec::Vec<_>>()
+    };
+    assert_eq!(order(&c), [parent, first, inner, second, menu, front]);
+    assert!(c.raise(first));
+    assert_eq!(
+        order(&c),
+        [front, parent, first, inner, second, menu],
+        "pressed, it rises with its family and keeps its place in it"
+    );
+    assert_eq!(c.family_front(first), Some(menu));
+}
+
+/// An attached window is hidden and shown with its family, takes the
+/// keyboard only when pressed, shows its family's own window as the one in
+/// use while it holds the keyboard, and stands where it is if the window it
+/// is attached to goes first.
+#[test]
+fn an_attached_window_lives_with_its_family_and_outlasts_its_parent_in_place() {
+    let mut c = new_compositor(mode(100, 100), BLUE).expect("compositor");
+    let parent = c.add_window(Point::new(10, 10), opaque(60, 60, RED));
+    assert!(c.set_window_frame(parent, WindowFrame::new(decorated())));
+    let pane = c
+        .add_attached_window(parent, Point::new(0, 0), opaque(20, 20, GREEN))
+        .expect("attached");
+    let inner = c
+        .add_attached_window(pane, Point::new(2, 2), opaque(4, 4, BLUE))
+        .expect("attached to the pane");
+    let visible = |c: &Compositor, id| c.window(id).is_some_and(crate::window::Window::is_visible);
+    assert!(c.set_visible(parent, false));
+    assert!(!visible(&c, pane) && !visible(&c, inner));
+    assert!(c.set_visible(parent, true));
+    assert!(visible(&c, pane) && visible(&c, inner));
+    assert_eq!(
+        c.family_front(parent),
+        Some(parent),
+        "passed over for the keyboard"
+    );
+
+    let active = |c: &Compositor, id| {
+        c.window_frame(id)
+            .map(|frame| frame.furniture().activation == WindowActivationState::Active)
+    };
+    c.follow_focus(Some(pane));
+    assert_eq!(active(&c, parent), Some(true), "its parent shows in use");
+    c.follow_focus(None);
+    assert_eq!(active(&c, parent), Some(false));
+
+    let stood = client_at(&c, inner);
+    assert!(c.remove(pane));
+    assert!(!c
+        .window(inner)
+        .is_some_and(crate::window::Window::is_attached));
+    assert!(c.move_window(parent, Point::new(50, 50)));
+    assert_eq!(client_at(&c, inner), stood, "attached to nothing now");
+}
+
+/// Only a window of its own or an attached window takes an attached window:
+/// a menu, a palette or a window that has gone does not.
+#[test]
+fn an_attached_window_needs_a_window_or_an_attached_one_to_hang_from() {
+    let mut c = new_compositor(mode(100, 100), BLUE).expect("compositor");
+    let parent = c.add_window(Point::ORIGIN, opaque(60, 60, RED));
+    let menu = c
+        .add_transient_window(parent, Point::new(4, 4), opaque(10, 10, BLUE))
+        .expect("a menu");
+    let palette = c
+        .add_floating_window(parent, Point::new(20, 20), opaque(10, 10, GREEN))
+        .expect("a palette");
+    for host in [menu, palette] {
+        assert!(c
+            .add_attached_window(host, Point::ORIGIN, opaque(4, 4, RED))
+            .is_none());
+    }
+    let gone = c.add_window(Point::ORIGIN, opaque(8, 8, RED));
+    assert!(c.remove(gone));
+    assert!(c
+        .add_attached_window(gone, Point::ORIGIN, opaque(4, 4, RED))
+        .is_none());
+    assert_eq!(c.window_count(), 3);
 }
 
 #[test]
@@ -3586,53 +3813,470 @@ fn only_a_known_window_can_be_given_a_blur() {
 
 // ---- root-viewport scrollbars ----------------------------------------
 
-use crate::{RootViewport, ScrollModel, ScrollOrientation, ScrollPolicy, ScrollRange};
+use tairix_abi::window_ipc::{ScrollAxis, ScrollBarPlace, ScrollBars, ScrollRequest, ScrollSpan};
+use tairix_geometry::to_i32;
+
+use crate::Window;
+
+/// [`frame_pixel`] at a screen point given as signed coordinates.
+fn pixel_at(c: &Compositor, x: i32, y: i32) -> [u8; 4] {
+    frame_pixel(c, x.cast_unsigned(), y.cast_unsigned())
+}
 
 fn scrolled(dx: i32, dy: i32) -> InputEvent {
     InputEvent::PointerScrolled { dx, dy }
 }
 
-/// A window with a vertical root viewport: 1000 units of content in a
-/// 100-unit viewport, 10-unit lines, 100-unit pages, 14px breadth, 24px
-/// minimum thumb.
-fn with_vertical_viewport(c: &mut Compositor) -> WindowId {
-    let id = c.add_window(Point::ORIGIN, opaque(100, 100, RED));
-    let viewport = RootViewport::new(ScrollPolicy::ReservedGutter, 14, 24)
-        .with_vertical(ScrollModel::new(ScrollRange::new(1000, 100, 0), 10, 100));
-    assert!(c.set_root_viewport(id, viewport));
+/// 1000 pixels of content shown from `offset`, 10 a line.
+const fn tall(offset: u64) -> ScrollSpan {
+    ScrollSpan {
+        content: 1000,
+        offset,
+        line: 10,
+    }
+}
+
+/// A decorated 100 × 100 red window with an up-and-down bar `place`d.
+fn with_vertical_bar(c: &mut Compositor, place: ScrollBarPlace) -> WindowId {
+    let id = c.add_window(Point::new(10, 10), opaque(100, 100, RED));
+    assert!(c.set_window_frame(id, WindowFrame::new(decorated())));
+    let bars = ScrollBars {
+        place,
+        vertical: Some(tall(0)),
+        horizontal: None,
+        repeats: true,
+    };
+    assert!(c.declare_scroll_bars(id, &bars).is_some());
     id
 }
 
-fn vertical_offset(c: &Compositor, id: WindowId) -> u64 {
-    c.root_viewport(id)
-        .and_then(RootViewport::vertical)
-        .expect("vertical bar")
-        .offset()
+/// The bars' breadth at `c`'s scale.
+fn breadth(c: &Compositor) -> u32 {
+    tairix_controls::ScrollBar::breadth(c.scale(), c.theme())
+}
+
+/// A point on the up-and-down bar's end control below, clear of the frame's
+/// resize zone, which by design takes the bar's outermost pixels.
+fn below_control(bar: Rect) -> Point {
+    Point::new(bar.left() + 4, bar.bottom() - to_i32(bar.width) + 4)
+}
+
+/// The up-and-down bar's rectangle on `c`'s screen.
+fn vertical_bar(c: &Compositor, id: WindowId) -> Rect {
+    let client = c.window_client_rect(id).expect("decorated");
+    c.window(id)
+        .and_then(Window::viewport)
+        .and_then(|viewport| viewport.layout(client).vertical)
+        .expect("an up-and-down bar")
 }
 
 #[test]
-fn wheel_scrolls_the_viewport_under_the_pointer() {
-    let mut c = new_compositor(mode(200, 200), BLUE).expect("compositor");
-    let id = with_vertical_viewport(&mut c);
-    let mut router = InputRouter::new();
+fn bars_beside_the_client_widen_the_frame_and_cover_none_of_its_pixels() {
+    let mut c = new_compositor(mode(300, 300), BLUE).expect("compositor");
+    let plain = c.add_window(Point::new(10, 10), opaque(100, 100, RED));
+    assert!(c.set_window_frame(plain, WindowFrame::new(decorated())));
+    let without = c.window(plain).expect("live").bounds();
+    assert!(c.remove(plain));
+    let id = with_vertical_bar(&mut c, ScrollBarPlace::Beside);
+    let bounds = c.window(id).expect("live").bounds();
+    let client = c.window_client_rect(id).expect("decorated");
+    assert_eq!(
+        (client.width, client.height),
+        (100, 100),
+        "the client keeps its size"
+    );
+    assert_eq!(
+        bounds.width,
+        without.width + breadth(&c),
+        "the frame holds the bar"
+    );
+    let bar = vertical_bar(&c, id);
+    assert_eq!(bar.left(), client.right(), "beside the client");
+    c.composite();
+    let right = client.right() - 1;
+    assert_eq!(
+        pixel_at(&c, right, client.top() + 50),
+        [255, 0, 0, 255],
+        "the client's last column is its own"
+    );
+    let track = c.theme().palette().scroll_track;
+    assert_eq!(
+        pixel_at(&c, bar.left() + 4, client.top() + 50),
+        [track.r, track.g, track.b, 255],
+        "and the bar's channel is drawn beside it"
+    );
+}
 
-    // Pointer over the client: each detent moves the wheel step at the
-    // compositor's scale.
+/// A new scale makes the bars as broad as a bar is at it, and the frame
+/// holds them at that breadth.
+#[test]
+fn bars_beside_the_client_take_the_breadth_of_a_new_scale() {
+    let mut c = new_compositor(mode(600, 600), BLUE).expect("compositor");
+    let id = with_vertical_bar(&mut c, ScrollBarPlace::Beside);
+    assert!(c.set_scale(Scale::from_percent(200).expect("a scale")));
+    let client = c.window_client_rect(id).expect("decorated");
+    let bar = vertical_bar(&c, id);
+    assert_eq!(
+        bar.width,
+        breadth(&c),
+        "the bar is as broad as the scale says"
+    );
+    let bounds = c.window(id).expect("live").bounds();
+    assert!(
+        bounds.right() >= bar.right() && bar.left() == client.right(),
+        "and the frame holds it beside the client"
+    );
+}
+
+/// A scroll restates the bars' offsets alone, which repaints the bars and
+/// neither the window nor its furniture.
+#[test]
+fn an_offset_restated_repaints_the_bars_alone() {
+    let mut c = new_compositor(mode(300, 300), BLUE).expect("compositor");
+    let id = with_vertical_bar(&mut c, ScrollBarPlace::Beside);
+    let _ = c.composite();
+    let scrolled = ScrollBars {
+        place: ScrollBarPlace::Beside,
+        vertical: Some(tall(400)),
+        horizontal: None,
+        repeats: true,
+    };
+    assert_eq!(
+        c.declare_scroll_bars(id, &scrolled),
+        Some(crate::Reframed::Framed)
+    );
+    let bar = vertical_bar(&c, id);
+    let repainted = c.composite().bounds();
+    assert!(!repainted.is_empty(), "the thumb moved");
+    assert_eq!(
+        repainted.union(&bar),
+        bar,
+        "{repainted:?} is no more than the bar {bar:?}"
+    );
+}
+
+#[test]
+fn bars_over_the_client_cover_its_trailing_edge() {
+    let mut c = new_compositor(mode(300, 300), BLUE).expect("compositor");
+    let id = with_vertical_bar(&mut c, ScrollBarPlace::Over);
+    let client = c.window_client_rect(id).expect("decorated");
+    let bar = vertical_bar(&c, id);
+    assert_eq!(
+        bar.right(),
+        client.right(),
+        "over the client's trailing edge"
+    );
+    c.composite();
+    assert_eq!(
+        pixel_at(&c, client.left() + 5, client.top() + 50),
+        [255, 0, 0, 255]
+    );
+    assert_ne!(
+        pixel_at(&c, client.right() - 1, client.top() + 50),
+        [255, 0, 0, 255],
+        "the bar is drawn over the client's pixels"
+    );
+}
+
+#[test]
+fn a_wheel_over_a_window_with_bars_asks_its_owner_and_scrolls_nothing() {
+    let mut c = new_compositor(mode(300, 300), BLUE).expect("compositor");
+    let id = with_vertical_bar(&mut c, ScrollBarPlace::Beside);
+    let mut router = InputRouter::new();
     let step = u64::from(c.scale().scale_length(tairix_controls::WHEEL_STEP));
-    router.handle(moved(10, 10), &mut c, T0);
+    let client = c.window_client_rect(id).expect("decorated");
+    router.handle(moved(client.left() + 10, client.top() + 10), &mut c, T0);
     assert_eq!(
         router.handle(scrolled(0, 3 * SCROLL_UNITS_PER_DETENT), &mut c, T0),
-        InputResponse::Scrolled { window: id }
+        InputResponse::ScrollRequested {
+            window: id,
+            vertical: Some(ScrollRequest::To(3 * step)),
+            horizontal: None,
+        }
     );
-    assert_eq!(vertical_offset(&c, id), 3 * step);
-
-    // Pointer off the window: the wheel has no viewport to scroll.
-    router.handle(moved(150, 150), &mut c, T0);
+    // Back at the start, a turn up has nothing to ask.
+    let bars = ScrollBars {
+        place: ScrollBarPlace::Beside,
+        vertical: Some(tall(0)),
+        horizontal: None,
+        repeats: true,
+    };
+    assert!(c.declare_scroll_bars(id, &bars).is_some());
     assert_eq!(
-        router.handle(scrolled(0, 5 * SCROLL_UNITS_PER_DETENT), &mut c, T0),
+        router.handle(scrolled(0, -SCROLL_UNITS_PER_DETENT), &mut c, T0),
         InputResponse::Ignored
     );
-    assert_eq!(vertical_offset(&c, id), 3 * step);
+}
+
+/// Bars an owner moves beside the client while a press holds them stay
+/// where they stood until the press ends, and the frame then makes room for
+/// them: a restored window grows, and a maximized one keeps its place with
+/// its client narrowed and owed to its owner.
+#[test]
+fn bars_restated_beside_under_a_press_widen_the_frame_when_it_ends() {
+    use tairix_controls::WindowSizeState;
+    for state in [WindowSizeState::Restored, WindowSizeState::Maximized] {
+        let mut c = new_compositor(mode(400, 300), BLUE).expect("compositor");
+        let id = with_vertical_bar(&mut c, ScrollBarPlace::Over);
+        if state == WindowSizeState::Maximized {
+            let work = Rect::new(0, 0, 400, 300);
+            assert!(c.set_window_size_state(id, state, work).is_some());
+        }
+        let outer = c.window(id).expect("live").bounds();
+        let client = c.window_client_rect(id).expect("decorated");
+        let mut router = InputRouter::new();
+        let below = below_control(vertical_bar(&c, id));
+        router.handle(moved(below.x, below.y), &mut c, T0);
+        router.handle(press_primary(), &mut c, T0);
+        let beside = ScrollBars {
+            place: ScrollBarPlace::Beside,
+            vertical: Some(tall(0)),
+            horizontal: None,
+            repeats: true,
+        };
+        assert!(c.declare_scroll_bars(id, &beside).is_some());
+        assert_eq!(
+            c.window(id).expect("live").bounds(),
+            outer,
+            "{state:?}: nothing moves under the press"
+        );
+        router.handle(release_primary(), &mut c, T0);
+        let now = c.window(id).expect("live").bounds();
+        let now_client = c.window_client_rect(id).expect("decorated");
+        if state == WindowSizeState::Maximized {
+            assert_eq!(now, outer, "a maximized window keeps its place");
+            assert_eq!(now_client.width, client.width - breadth(&c));
+            assert_eq!(c.take_rebanded(), [(id, state, now_client)]);
+        } else {
+            assert_eq!(now.width, outer.width + breadth(&c));
+            assert_eq!(now_client, client, "a restored client keeps its size");
+            assert_eq!(c.take_rebanded(), []);
+        }
+        assert_eq!(vertical_bar(&c, id).left(), now_client.right());
+    }
+}
+
+/// A window opened under a resting pointer is pressed where the pointer
+/// rests, though no motion ever reached its bars.
+#[test]
+fn a_press_on_a_bar_that_came_under_a_resting_pointer_lands_where_it_rests() {
+    let mut c = new_compositor(mode(300, 300), BLUE).expect("compositor");
+    let mut probe = new_compositor(mode(300, 300), BLUE).expect("compositor");
+    let probed = with_vertical_bar(&mut probe, ScrollBarPlace::Beside);
+    let below = below_control(vertical_bar(&probe, probed));
+    let mut router = InputRouter::new();
+    router.handle(moved(below.x, below.y), &mut c, T0);
+    let id = with_vertical_bar(&mut c, ScrollBarPlace::Beside);
+    assert_eq!(
+        router.handle(press_primary(), &mut c, T0),
+        InputResponse::ScrollRequested {
+            window: id,
+            vertical: Some(ScrollRequest::Line { forward: true }),
+            horizontal: None,
+        }
+    );
+}
+
+#[test]
+fn a_press_on_a_bar_is_the_window_manager_s_and_asks_its_owner_for_a_step() {
+    let mut c = new_compositor(mode(300, 300), BLUE).expect("compositor");
+    let id = with_vertical_bar(&mut c, ScrollBarPlace::Beside);
+    let mut router = InputRouter::new();
+    let bar = vertical_bar(&c, id);
+    let middle = bar.left() + 4;
+    let below = below_control(bar);
+    router.handle(moved(below.x, below.y), &mut c, T0);
+    assert_eq!(
+        router.handle(press_primary(), &mut c, T0),
+        InputResponse::ScrollRequested {
+            window: id,
+            vertical: Some(ScrollRequest::Line { forward: true }),
+            horizontal: None,
+        },
+        "the end control below steps a line down"
+    );
+    assert_eq!(router.focused(), Some(id));
+    router.handle(release_primary(), &mut c, T0);
+    router.handle(
+        moved(middle, bar.bottom() - to_i32(bar.width) - 4),
+        &mut c,
+        T0,
+    );
+    assert_eq!(
+        router.handle(press_primary(), &mut c, T0),
+        InputResponse::ScrollRequested {
+            window: id,
+            vertical: Some(ScrollRequest::Page { forward: true }),
+            horizontal: None,
+        },
+        "the track below the thumb pages down"
+    );
+    router.handle(release_primary(), &mut c, T0);
+    let client = c.window_client_rect(id).expect("decorated");
+    router.handle(moved(client.left() + 5, client.top() + 5), &mut c, T0);
+    assert!(matches!(
+        router.handle(press_primary(), &mut c, T0),
+        InputResponse::Activated { window, .. } if window == id
+    ));
+}
+
+#[test]
+fn a_thumb_drag_asks_for_offsets_until_it_is_let_go() {
+    let mut c = new_compositor(mode(300, 300), BLUE).expect("compositor");
+    let id = with_vertical_bar(&mut c, ScrollBarPlace::Beside);
+    let mut router = InputRouter::new();
+    let bar = vertical_bar(&c, id);
+    let middle = bar.left() + 4;
+    let on_thumb = bar.top() + to_i32(bar.width) + 2;
+    router.handle(moved(middle, on_thumb), &mut c, T0);
+    assert_eq!(
+        router.handle(press_primary(), &mut c, T0),
+        InputResponse::FurniturePressed { window: id }
+    );
+    assert!(router.is_scrolling());
+    let InputResponse::ScrollRequested {
+        vertical: Some(ScrollRequest::To(offset)),
+        ..
+    } = router.handle(moved(middle, on_thumb + 30), &mut c, T0)
+    else {
+        panic!("a drag down asks for an offset");
+    };
+    assert!(offset > 0);
+    router.handle(release_primary(), &mut c, T0);
+    assert!(!router.is_scrolling());
+    assert!(!matches!(
+        router.handle(moved(middle, on_thumb + 60), &mut c, T0),
+        InputResponse::ScrollRequested { .. }
+    ));
+}
+
+#[test]
+fn a_held_end_control_steps_again_on_its_deadline() {
+    let mut c = new_compositor(mode(300, 300), BLUE).expect("compositor");
+    let id = with_vertical_bar(&mut c, ScrollBarPlace::Beside);
+    let mut router = InputRouter::new();
+    let below = below_control(vertical_bar(&c, id));
+    router.handle(moved(below.x, below.y), &mut c, T0);
+    let _ = router.handle(press_primary(), &mut c, T0);
+    let due = c.scroll_bar_deadline(T0).expect("a held step is due later");
+    assert!(due > T0);
+    assert_eq!(c.scroll_bar_repeat(T0), None, "not before it is due");
+    assert_eq!(
+        c.scroll_bar_repeat(due),
+        Some((
+            id,
+            ScrollAxis::Vertical,
+            ScrollRequest::Line { forward: true }
+        ))
+    );
+    router.handle(release_primary(), &mut c, T0);
+    assert_eq!(
+        c.scroll_bar_deadline(due),
+        None,
+        "released, nothing is held"
+    );
+}
+
+#[test]
+fn bars_follow_their_owner_and_go_when_it_declares_neither_axis() {
+    let mut c = new_compositor(mode(300, 300), BLUE).expect("compositor");
+    let id = with_vertical_bar(&mut c, ScrollBarPlace::Beside);
+    let widened = c.window(id).expect("live").bounds();
+    let both = ScrollBars {
+        place: ScrollBarPlace::Beside,
+        vertical: Some(tall(500)),
+        horizontal: Some(tall(0)),
+        repeats: true,
+    };
+    assert!(c.declare_scroll_bars(id, &both).is_some());
+    let client = c.window_client_rect(id).expect("decorated");
+    let corner = c
+        .window(id)
+        .and_then(Window::viewport)
+        .and_then(|viewport| viewport.layout(client).corner)
+        .expect("a junction of two bars");
+    assert_eq!(
+        c.scroll_bar_hit(id, corner.origin),
+        Some(tairix_controls::FurnitureHit::Corner)
+    );
+    let none = ScrollBars {
+        place: ScrollBarPlace::Beside,
+        vertical: None,
+        horizontal: None,
+        repeats: true,
+    };
+    assert!(c.declare_scroll_bars(id, &none).is_some());
+    assert_eq!(c.scroll_bar_hit(id, corner.origin), None);
+    assert!(c.window(id).expect("live").bounds().width < widened.width);
+}
+
+#[test]
+fn an_undecorated_window_has_no_frame_to_hold_bars() {
+    let mut c = new_compositor(mode(300, 300), BLUE).expect("compositor");
+    let id = c.add_window(Point::ORIGIN, opaque(100, 100, RED));
+    let bars = ScrollBars {
+        place: ScrollBarPlace::Over,
+        vertical: Some(tall(0)),
+        horizontal: None,
+        repeats: true,
+    };
+    assert!(c.declare_scroll_bars(id, &bars).is_none());
+    assert!(c.declare_scroll_bars(WindowId(9_999), &bars).is_none());
+}
+
+#[test]
+fn the_junction_of_two_bars_resizes_a_resizable_window() {
+    let mut c = new_compositor(mode(300, 300), BLUE).expect("compositor");
+    let id = with_vertical_bar(&mut c, ScrollBarPlace::Beside);
+    let both = ScrollBars {
+        place: ScrollBarPlace::Beside,
+        vertical: Some(tall(0)),
+        horizontal: Some(tall(0)),
+        repeats: true,
+    };
+    assert!(c.declare_scroll_bars(id, &both).is_some());
+    let client = c.window_client_rect(id).expect("decorated");
+    let corner = c
+        .window(id)
+        .and_then(Window::viewport)
+        .and_then(|viewport| viewport.layout(client).corner)
+        .expect("a junction");
+    let mut router = InputRouter::new();
+    router.handle(moved(corner.left() + 2, corner.top() + 2), &mut c, T0);
+    let _ = router.handle(press_primary(), &mut c, T0);
+    assert_eq!(router.resizing_edge(), Some(ResizeEdge::BottomRight));
+}
+
+/// A maximized window's junction is drawn inert and pressed as it is
+/// drawn: it is not a corner a window filling its place is dragged by.
+#[test]
+fn the_junction_of_a_maximized_window_s_bars_resizes_nothing() {
+    let mut c = new_compositor(mode(400, 300), BLUE).expect("compositor");
+    let id = with_vertical_bar(&mut c, ScrollBarPlace::Beside);
+    let both = ScrollBars {
+        place: ScrollBarPlace::Beside,
+        vertical: Some(tall(0)),
+        horizontal: Some(tall(0)),
+        repeats: true,
+    };
+    assert!(c.declare_scroll_bars(id, &both).is_some());
+    let work = Rect::new(0, 0, 400, 300);
+    assert!(c
+        .set_window_size_state(id, tairix_controls::WindowSizeState::Maximized, work)
+        .is_some());
+    let client = c.window_client_rect(id).expect("decorated");
+    let corner = c
+        .window(id)
+        .and_then(Window::viewport)
+        .and_then(|viewport| viewport.layout(client).corner)
+        .expect("a junction");
+    let mut router = InputRouter::new();
+    router.handle(moved(corner.left() + 2, corner.top() + 2), &mut c, T0);
+    assert_eq!(
+        router.handle(press_primary(), &mut c, T0),
+        InputResponse::FurniturePressed { window: id }
+    );
+    assert_eq!(router.resizing_edge(), None);
 }
 
 #[test]
@@ -3859,128 +4503,6 @@ fn a_pinch_begun_over_no_client_reaches_no_application() {
     ));
 }
 
-#[test]
-fn furniture_press_is_not_delivered_to_the_client() {
-    let mut c = new_compositor(mode(200, 200), BLUE).expect("compositor");
-    let id = with_vertical_viewport(&mut c);
-    let mut router = InputRouter::new();
-
-    // A press in the reserved vertical gutter (x in [86, 100)) is furniture,
-    // never an Activated delivered to the client.
-    router.handle(moved(93, 5), &mut c, T0);
-    assert_eq!(
-        router.handle(press_primary(), &mut c, T0),
-        InputResponse::FurniturePressed { window: id }
-    );
-    // But the press still focused the window (it is the window's furniture).
-    assert_eq!(router.focused(), Some(id));
-
-    // A press in the client area is a normal activation.
-    router.handle(moved(10, 10), &mut c, T0);
-    assert!(matches!(
-        router.handle(press_primary(), &mut c, T0),
-        InputResponse::Activated { window, .. } if window == id
-    ));
-}
-
-#[test]
-fn thumb_drag_captures_tracks_and_releases() {
-    let mut c = new_compositor(mode(200, 200), BLUE).expect("compositor");
-    let id = with_vertical_viewport(&mut c);
-    let mut router = InputRouter::new();
-
-    // Grab the thumb near its top (offset 0 → thumb starts at 0).
-    router.handle(moved(93, 5), &mut c, T0);
-    assert_eq!(
-        router.handle(press_primary(), &mut c, T0),
-        InputResponse::FurniturePressed { window: id }
-    );
-    assert!(router.is_scrolling());
-    // Grabbing does not move the content.
-    assert_eq!(vertical_offset(&c, id), 0);
-
-    // Dragging down scrolls forward, tracking the pointer.
-    assert_eq!(
-        router.handle(moved(93, 45), &mut c, T0),
-        InputResponse::Scrolled { window: id }
-    );
-    let dragged = vertical_offset(&c, id);
-    assert!(dragged > 0, "drag moved the offset forward");
-
-    // Release ends the capture; a later move no longer scrolls.
-    router.handle(release_primary(), &mut c, T0);
-    assert!(!router.is_scrolling());
-    assert_eq!(
-        router.handle(moved(93, 80), &mut c, T0),
-        InputResponse::Ignored
-    );
-    assert_eq!(vertical_offset(&c, id), dragged, "no scroll after release");
-}
-
-#[test]
-fn content_shrinking_mid_drag_reclamps_the_offset() {
-    let mut c = new_compositor(mode(200, 200), BLUE).expect("compositor");
-    let id = with_vertical_viewport(&mut c);
-    let mut router = InputRouter::new();
-
-    router.handle(moved(93, 5), &mut c, T0);
-    router.handle(press_primary(), &mut c, T0);
-    router.handle(moved(93, 45), &mut c, T0);
-    assert!(vertical_offset(&c, id) > 100);
-
-    // Content shrinks under the live drag: the viewport re-expresses its
-    // range, and the next drag move produces a valid, clamped offset.
-    c.scroll_root(id, |vp| vp.resize(ScrollOrientation::Vertical, 200, 100));
-    router.handle(moved(93, 90), &mut c, T0);
-    assert!(
-        vertical_offset(&c, id) <= 100,
-        "offset stays within the new 200-100 range"
-    );
-}
-
-#[test]
-fn track_press_below_the_thumb_pages_forward() {
-    let mut c = new_compositor(mode(200, 200), BLUE).expect("compositor");
-    let id = with_vertical_viewport(&mut c);
-    let mut router = InputRouter::new();
-
-    // The thumb sits at the top (offset 0); a press well below it is the
-    // after-thumb region and pages one page (100) forward.
-    router.handle(moved(93, 80), &mut c, T0);
-    assert_eq!(
-        router.handle(press_primary(), &mut c, T0),
-        InputResponse::FurniturePressed { window: id }
-    );
-    assert!(!router.is_scrolling(), "a track press does not capture");
-    assert_eq!(vertical_offset(&c, id), 100);
-}
-
-#[test]
-fn client_pixels_are_clipped_out_of_the_reserved_gutter() {
-    let mut c = new_compositor(mode(200, 200), BLUE).expect("compositor");
-    let _ = with_vertical_viewport(&mut c);
-    c.composite();
-    // The client fills 0..86 with red; the reserved 14px gutter shows the
-    // desktop background instead (the client cannot paint into the furniture).
-    assert_eq!(frame_pixel(&c, 10, 10), [255, 0, 0, 255]);
-    assert_eq!(frame_pixel(&c, 90, 10), [0, 0, 255, 255]);
-}
-
-#[test]
-fn clearing_a_root_viewport_removes_the_furniture() {
-    let mut c = new_compositor(mode(200, 200), BLUE).expect("compositor");
-    let id = with_vertical_viewport(&mut c);
-    assert!(c.root_viewport(id).is_some());
-
-    // Clearing drops the viewport, so no furniture is composed and the client
-    // reclaims the gutter.
-    assert!(c.clear_root_viewport(id));
-    assert!(c.root_viewport(id).is_none());
-
-    // A clear against an unknown id is refused.
-    assert!(!c.clear_root_viewport(WindowId(9_999)));
-}
-
 // ---- server-side window decorations (Stage A geometry) ---------------
 
 /// A movable, resizable, active furniture state for a decorated test window.
@@ -3990,6 +4512,8 @@ pub(crate) fn decorated() -> WindowFurnitureState {
         size: WindowSizeState::Restored,
         movable: true,
         resizable: true,
+        closes: true,
+        minimizes: true,
     }
 }
 
@@ -7014,6 +7538,8 @@ fn a_fullscreen_state_change_is_refused_where_it_cannot_apply() {
         size: WindowSizeState::Restored,
         movable: true,
         resizable: false,
+        closes: true,
+        minimizes: true,
     };
     assert!(c.set_window_frame(fixed, WindowFrame::new(furniture)));
     let before = c.window(fixed).unwrap().bounds();
@@ -7130,6 +7656,8 @@ fn size_toggle_is_refused_for_windows_that_cannot_maximize() {
         size: WindowSizeState::Restored,
         movable: true,
         resizable: false,
+        closes: true,
+        minimizes: true,
     };
     assert!(c.set_window_frame(fixed, WindowFrame::new(furniture)));
     let before = c.window(fixed).unwrap().bounds();
@@ -12050,15 +12578,15 @@ fn a_shaped_window_whose_content_is_released_catches_nothing() {
 }
 
 #[test]
-fn stack_below_puts_a_window_under_one_anchor_and_over_the_rest() {
-    let mut c = new_compositor(mode(80, 80), BLUE).expect("codepositor");
+fn stack_against_behind_puts_a_window_under_one_anchor_and_over_the_rest() {
+    let mut c = new_compositor(mode(80, 80), BLUE).expect("compositor");
     let app = c.add_window(Point::new(0, 0), opaque(80, 80, RED));
     let bar = c.add_window(Point::new(0, 0), opaque(80, 10, GREEN));
     let layer = c.add_window(Point::new(0, 0), opaque(40, 40, WHITE));
 
-    // Freshly added, `layer` is already at the front; putting it below the
+    // Freshly added, `layer` is already at the front; putting it behind the
     // bar must leave it above the application window.
-    assert!(c.stack_below(layer, bar));
+    assert!(c.stack_against(layer, bar, StackPlace::Behind));
     assert_eq!(c.window_at(Point::new(5, 5)), Some(bar));
     assert_eq!(c.window_at(Point::new(5, 20)), Some(layer));
     assert_eq!(c.window_at(Point::new(60, 60)), Some(app));
@@ -12070,25 +12598,144 @@ fn stack_below_puts_a_window_under_one_anchor_and_over_the_rest() {
 }
 
 #[test]
-fn stack_below_refuses_an_unknown_or_own_family_anchor() {
+fn stack_against_refuses_an_unknown_or_own_family_anchor() {
     let mut c = new_compositor(mode(80, 80), BLUE).expect("compositor");
     let one = c.add_window(Point::new(0, 0), opaque(20, 20, RED));
     let two = c.add_window(Point::new(0, 0), opaque(20, 20, GREEN));
-    assert!(!c.stack_below(one, WindowId(9_999)));
-    assert!(!c.stack_below(WindowId(9_999), two));
+    for place in [StackPlace::Behind, StackPlace::InFront] {
+        assert!(!c.stack_against(one, WindowId(9_999), place));
+        assert!(!c.stack_against(WindowId(9_999), two, place));
+        assert!(
+            !c.stack_against(one, one, place),
+            "a family cannot be stacked against its own member"
+        );
+        assert!(c.lifted_over(one, WindowId(9_999), place).is_none());
+        assert!(c.lifted_over(WindowId(9_999), two, place).is_none());
+        assert!(c.lifted_over(one, one, place).is_none());
+    }
+}
+
+/// The stack's windows, back to front.
+fn order(c: &Compositor) -> alloc::vec::Vec<WindowId> {
+    c.stacking().map(|(id, _)| id).collect()
+}
+
+#[test]
+fn stack_against_in_front_puts_a_family_directly_over_another_s_front_and_refuses_its_own() {
+    let mut c = new_compositor(mode(80, 80), BLUE).expect("compositor");
+    let low = c.add_window(Point::new(0, 0), opaque(80, 80, RED));
+    let anchor = c.add_window(Point::new(0, 0), opaque(80, 80, GREEN));
+    let high = c.add_window(Point::new(0, 0), opaque(80, 80, WHITE));
+    assert!(c.stack_against(low, anchor, StackPlace::InFront));
+    assert_eq!(
+        order(&c),
+        [anchor, low, high],
+        "directly over the anchor, still under what was over it"
+    );
+    assert!(c.stack_against(high, anchor, StackPlace::InFront));
+    assert_eq!(order(&c), [anchor, high, low]);
     assert!(
-        !c.stack_below(one, one),
-        "a family cannot be stacked below its own member"
+        !c.stack_against(low, low, StackPlace::InFront),
+        "nor against its own family"
+    );
+    assert!(!c.stack_against(low, WindowId(9_999), StackPlace::InFront));
+}
+
+#[test]
+fn in_front_of_an_anchor_is_over_its_transients_too() {
+    let mut c = new_compositor(mode(80, 80), BLUE).expect("compositor");
+    let moving = c.add_window(Point::new(0, 0), opaque(80, 80, RED));
+    let anchor = c.add_window(Point::new(0, 0), opaque(80, 80, GREEN));
+    let menu = c
+        .add_transient_window(anchor, Point::new(0, 0), opaque(10, 10, BLUE))
+        .expect("a transient of a known window");
+    let lifted: alloc::vec::Vec<_> = c
+        .lifted_over(moving, anchor, StackPlace::InFront)
+        .expect("a restack it would make")
+        .collect();
+    assert_eq!(lifted, [anchor, menu]);
+    assert!(c.stack_against(moving, anchor, StackPlace::InFront));
+    assert_eq!(order(&c), [anchor, menu, moving]);
+}
+
+#[test]
+fn lifted_over_names_the_visible_windows_a_restack_brings_the_family_in_front_of() {
+    let mut c = new_compositor(mode(80, 80), BLUE).expect("compositor");
+    let bottom = c.add_window(Point::new(0, 0), opaque(80, 80, RED));
+    let moving = c.add_window(Point::new(0, 0), opaque(80, 80, RED));
+    let menu = c
+        .add_transient_window(moving, Point::new(0, 0), opaque(10, 10, BLUE))
+        .expect("a transient of a known window");
+    let hidden = c.add_window(Point::new(0, 0), opaque(80, 80, GREEN));
+    assert!(c.set_visible(hidden, false));
+    let between = c.add_window(Point::new(0, 0), opaque(80, 80, GREEN));
+    let anchor = c.add_window(Point::new(0, 0), opaque(80, 80, WHITE));
+    let top = c.add_window(Point::new(0, 0), opaque(80, 80, WHITE));
+    let lifted = |c: &Compositor, anchor, place| -> alloc::vec::Vec<WindowId> {
+        c.lifted_over(moving, anchor, place)
+            .expect("a restack it would make")
+            .collect()
+    };
+    assert_eq!(
+        lifted(&c, anchor, StackPlace::Behind),
+        [between],
+        "behind the anchor lifts it over what lies between, never a hidden window"
+    );
+    assert_eq!(lifted(&c, anchor, StackPlace::InFront), [between, anchor]);
+    assert_eq!(lifted(&c, top, StackPlace::InFront), [between, anchor, top]);
+    assert!(
+        lifted(&c, bottom, StackPlace::Behind).is_empty(),
+        "a lowering lifts it over nothing"
+    );
+    assert!(
+        c.lifted_over(moving, menu, StackPlace::Behind).is_none(),
+        "its own member is no anchor"
     );
 }
 
 #[test]
-fn stack_below_keeps_a_raised_menu_over_the_layer_surface() {
+fn a_restack_stamps_the_family_it_moved_and_moves_the_stack_generation_on() {
+    let mut c = new_compositor(mode(80, 80), BLUE).expect("compositor");
+    let one = c.add_window(Point::new(0, 0), opaque(20, 20, RED));
+    let two = c.add_window(Point::new(0, 0), opaque(20, 20, GREEN));
+    let stamp = |c: &Compositor, id| {
+        c.stacking()
+            .find(|&(window, _)| window == id)
+            .map(|(_, stamp)| stamp)
+    };
+    let opened = c.stack_generation();
+    assert_eq!(stamp(&c, two), Some(opened), "its opening placed it");
+    let one_opened = stamp(&c, one);
+
+    assert!(c.stack_against(two, one, StackPlace::Behind));
+    let restacked = c.stack_generation();
+    assert_ne!(restacked, opened);
+    assert_eq!(stamp(&c, two), Some(restacked), "the family it moved");
+    assert_eq!(stamp(&c, one), one_opened, "not the window it moved past");
+
+    assert!(c.stack_against(two, one, StackPlace::Behind));
+    assert_eq!(
+        c.stack_generation(),
+        restacked,
+        "a restack that moves nothing"
+    );
+
+    let menu = c
+        .add_transient_window(one, Point::new(0, 0), opaque(5, 5, BLUE))
+        .expect("a transient of a known window");
+    let with_menu = c.stack_generation();
+    assert_ne!(with_menu, restacked, "a window joining");
+    assert!(c.remove(menu));
+    assert_ne!(c.stack_generation(), with_menu, "and one leaving");
+}
+
+#[test]
+fn stack_against_keeps_a_raised_menu_over_the_layer_surface() {
     let mut c = new_compositor(mode(80, 80), BLUE).expect("compositor");
     let app = c.add_window(Point::new(0, 0), opaque(80, 80, RED));
     let bar = c.add_window(Point::new(0, 0), opaque(80, 10, GREEN));
     let layer = c.add_window(Point::new(0, 0), opaque(40, 40, WHITE));
-    assert!(c.stack_below(layer, bar));
+    assert!(c.stack_against(layer, bar, StackPlace::Behind));
 
     // A menu the application opens raises over everything, companion
     // included: a pet must never cover the surfaces the user acts through.
@@ -12127,7 +12774,7 @@ fn a_window_that_refuses_focus_is_pressable_but_never_holds_the_keyboard() {
     let app = c.add_window(Point::new(0, 0), opaque(80, 80, RED));
     let bar = c.add_window(Point::new(0, 0), opaque(80, 10, GREEN));
     let layer = c.add_window(Point::new(20, 20), opaque(30, 30, WHITE));
-    assert!(c.stack_below(layer, bar));
+    assert!(c.stack_against(layer, bar, StackPlace::Behind));
     assert!(c.set_focusable(layer, false));
 
     let mut router = InputRouter::new();

@@ -27,9 +27,11 @@ use tairix_riscos_kernel::os::{
 };
 use tairix_riscos_kernel::output::VduDrivers;
 use tairix_riscos_kernel::relay::{Relayed, Side};
+use tairix_riscos_kernel::swi::os::environment::{APPLICATION_SPACE, MEMORY_LIMIT};
 use tairix_riscos_kernel::swi::os::{CHANGE_ENVIRONMENT, CHANGE_REDIRECTION, CLI, FIND};
 use tairix_riscos_kernel::swi::X;
 
+use crate::hostfs::protocol::{Reply, Request};
 use crate::hostfs::server::{Given, Server};
 
 /// The folder of a test's tree that HostFS serves as `$`.
@@ -47,26 +49,32 @@ pub const SLOT_BYTES: u32 = 0x10_0000;
 struct ScriptHost {
     clock: Rc<Cell<u64>>,
     keys: Rc<RefCell<VecDeque<u8>>>,
+    revealed: Revealed,
     words: Rc<Cell<Option<u32>>>,
     timed: Rc<Cell<bool>>,
     disc: Disc,
     parking: Rc<Cell<bool>>,
     parked: Parked,
-    fonts: Fonts,
+    fonts: Served,
+    desktop: Served,
 }
 
 /// The server of a test's disc, which the session answers parked relays by.
 type Disc = Rc<RefCell<Option<Server<Handle>>>>;
 
-/// The request a relay left pending.
-type Parked = Rc<RefCell<Option<Vec<u8>>>>;
+/// The side and request of the relay left pending.
+type Parked = Rc<RefCell<Option<(Side, Vec<u8>)>>>;
+
+/// The directories the desktop was asked to show, each its root and path.
+type Revealed = Rc<RefCell<Vec<(u32, Vec<u8>)>>>;
 
 /// The font service a test's session serves font requests through, if it
 /// has been given one.
-type Fonts = Rc<RefCell<Option<FontService>>>;
+type Served = Rc<RefCell<Option<Service>>>;
 
-/// A font service: a request, and the reply it appends; whether it answered.
-pub type FontService = Box<dyn FnMut(&[u8], &mut Vec<u8>) -> bool>;
+/// A side's service — the fonts', the desktop's: a request, and the reply
+/// it appends; whether it answered.
+pub type Service = Box<dyn FnMut(&[u8], &mut Vec<u8>) -> bool>;
 
 impl Host for ScriptHost {
     fn monotonic(&mut self) -> u64 {
@@ -117,15 +125,31 @@ impl Host for ScriptHost {
                     return Relayed::Failed;
                 };
                 if parking && self.parking.get() {
-                    *self.parked.borrow_mut() = Some(request.to_vec());
+                    *self.parked.borrow_mut() = Some((side, request.to_vec()));
                     return Relayed::Pending;
                 }
-                server.serve(request, reply);
+                let start = reply.len();
+                server.serve_revealing(request, reply, &mut |_| Ok(()));
+                if let Some(Request::Reveal { root, path }) = Request::decode(request) {
+                    if Reply::decode(&reply[start..], &Request::Reveal { root, path })
+                        == Some(Reply::Done)
+                    {
+                        self.revealed.borrow_mut().push((root, path.to_vec()));
+                    }
+                }
                 Relayed::Answered
             }
-            Side::Fonts => {
-                let answered = self
-                    .fonts
+            Side::Desktop if parking && self.parking.get() => {
+                *self.parked.borrow_mut() = Some((side, request.to_vec()));
+                Relayed::Pending
+            }
+            Side::Fonts | Side::Desktop => {
+                let served = if side == Side::Fonts {
+                    &self.fonts
+                } else {
+                    &self.desktop
+                };
+                let answered = served
                     .borrow_mut()
                     .as_mut()
                     .is_some_and(|service| service(request, reply));
@@ -165,10 +189,25 @@ pub struct Session {
     parking: Rc<Cell<bool>>,
     parked: Parked,
     relays_parked: u32,
-    fonts: Fonts,
+    fonts: Served,
+    desktop: Served,
+    keys: Rc<RefCell<VecDeque<u8>>>,
+    revealed: Revealed,
 }
 
 impl Session {
+    /// The directories the desktop was asked to show so far, each its root
+    /// and its path beneath it.
+    #[must_use]
+    pub fn revealed(&self) -> Vec<(u32, Vec<u8>)> {
+        self.revealed.borrow().clone()
+    }
+
+    /// `keys` typed after the keys the session was made with.
+    pub fn type_keys(&self, keys: &[u8]) {
+        self.keys.borrow_mut().extend(keys);
+    }
+
     /// How many relays [`Self::run`] has answered that a SWI parked on.
     #[must_use]
     pub const fn relays_parked(&self) -> u32 {
@@ -183,8 +222,14 @@ impl Session {
     }
 
     /// Serves the session's font requests through `service` from now on.
-    pub fn serve_fonts(&self, service: FontService) {
+    pub fn serve_fonts(&self, service: Service) {
         *self.fonts.borrow_mut() = Some(service);
+    }
+
+    /// Answers the error boxes the session asks the desktop to show through
+    /// `service` from now on.
+    pub fn serve_desktop(&self, service: Service) {
+        *self.desktop.borrow_mut() = Some(service);
     }
 
     /// Lets work go on for `words` more of the host's words, each after a
@@ -211,8 +256,8 @@ impl Session {
     /// that leaves it waiting for the clock — or, while
     /// [`Self::wake_for_timed_work`] lets it, for input until a time — taken
     /// again once the clock is moved on to then, and one that leaves it
-    /// waiting on a relay taken again once the disc has answered it: its
-    /// outcome otherwise.
+    /// waiting on a relay taken again once the disc, or for an error box the
+    /// desktop, has answered it: its outcome otherwise.
     pub fn run(&mut self, budget: u64) -> Outcome {
         loop {
             match self.kernel.run(budget) {
@@ -223,13 +268,22 @@ impl Session {
                     self.clock.set(self.clock.get().max(until));
                 }
                 Outcome::Waiting(Wait::Relay) => {
-                    let request = self.parked.borrow_mut().take().expect("a parked relay");
+                    let (side, request) = self.parked.borrow_mut().take().expect("a parked relay");
                     let mut reply = Vec::new();
-                    self.disc
-                        .borrow_mut()
-                        .as_mut()
-                        .expect("a disc")
-                        .serve(&request, &mut reply);
+                    if side == Side::Desktop {
+                        let answered = self
+                            .desktop
+                            .borrow_mut()
+                            .as_mut()
+                            .is_some_and(|service| service(&request, &mut reply));
+                        assert!(answered, "a desktop to answer it");
+                    } else {
+                        self.disc
+                            .borrow_mut()
+                            .as_mut()
+                            .expect("a disc")
+                            .serve(&request, &mut reply);
+                    }
                     assert!(self.kernel.os().relay_answered(&reply), "its reply taken");
                     self.relays_parked += 1;
                 }
@@ -285,8 +339,10 @@ fn made(setup: &Setup<'_>, model: Model, chips: Option<Chips>) -> Session {
     let clock = Rc::new(Cell::new(0));
     let words = Rc::new(Cell::new(None));
     let timed = Rc::new(Cell::new(false));
-    let fonts: Fonts = Rc::new(RefCell::new(None));
-    let keys = Rc::new(RefCell::new(setup.keys.iter().copied().collect()));
+    let fonts: Served = Rc::new(RefCell::new(None));
+    let desktop: Served = Rc::new(RefCell::new(None));
+    let keys: Rc<RefCell<VecDeque<u8>>> =
+        Rc::new(RefCell::new(setup.keys.iter().copied().collect()));
     let disc: Disc = Rc::new(RefCell::new(setup.disc.map(|tree| {
         let given = Given {
             dir: tree.open_dir(DISC, false).expect("the disc's folder"),
@@ -297,24 +353,28 @@ fn made(setup: &Setup<'_>, model: Model, chips: Option<Chips>) -> Session {
     })));
     let parking = Rc::new(Cell::new(false));
     let parked: Parked = Rc::new(RefCell::new(None));
+    let revealed: Revealed = Rc::new(RefCell::new(Vec::new()));
     let bits = model.layout().kernel_bits();
     let config = Config {
         model,
         memo_pages: 16,
         host: Box::new(ScriptHost {
             clock: Rc::clone(&clock),
-            keys,
+            keys: Rc::clone(&keys),
+            revealed: Rc::clone(&revealed),
             words: Rc::clone(&words),
             timed: Rc::clone(&timed),
             disc: Rc::clone(&disc),
             parking: Rc::clone(&parking),
             parked: Rc::clone(&parked),
             fonts: Rc::clone(&fonts),
+            desktop: Rc::clone(&desktop),
         }),
         vdu: setup.vdu,
         modules: setup.modules,
         zone: tairix_tz::Zone::UTC,
         desktop_font: tairix_riscos_kernel::desktop::DesktopFont::SHIPPED,
+        desktop_screen: tairix_riscos_kernel::desktop::DesktopScreen::REFERENCE,
         pressure: &tairix_reclaim::pressure::Unpressured,
         log: &tairix_log::DiscardSink,
         cache_key: tairix_hash::HashSeed::UNKEYED,
@@ -333,6 +393,9 @@ fn made(setup: &Setup<'_>, model: Model, chips: Option<Chips>) -> Session {
         parked,
         relays_parked: 0,
         fonts,
+        desktop,
+        keys,
+        revealed,
     }
 }
 
@@ -348,12 +411,14 @@ pub fn application_slot_of(kernel: &mut Kernel, bytes: u32, bits: Bits) {
     let slot = memory.create_slot(bits).expect("a slot");
     memory.set_slot_size(slot, bytes).expect("its memory");
     memory.switch_slot(slot).expect("made current");
-    let mut regs = Regs::default();
-    regs.r[..2].copy_from_slice(&[0, APPLICATION + bytes]);
-    kernel
-        .os()
-        .perform(X | CHANGE_ENVIRONMENT, &mut regs)
-        .expect("its limit");
+    for handler in [MEMORY_LIMIT, APPLICATION_SPACE] {
+        let mut regs = Regs::default();
+        regs.r[..2].copy_from_slice(&[handler, APPLICATION + bytes]);
+        kernel
+            .os()
+            .perform(X | CHANGE_ENVIRONMENT, &mut regs)
+            .expect("its environment");
+    }
 }
 
 /// `line` run as a command from a block of the RMA: the transfer to an

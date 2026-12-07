@@ -1,6 +1,6 @@
 [package]
 name = "tairix-riscos-wimp"
-description = "TAIRiX Bridge's Window Manager: the WindowManager module's half a program uses outside the desktop, Wimp_SlotSize, *WimpSlot, the sprite pools with *IconSprites, Wimp_SpriteOp and Wimp_BaseOfSprites, and *Pointer, as RISC OS 5 answers them, over guest memory. no_std, forbids unsafe."
+description = "TAIRiX Bridge's Window Manager: the WindowManager module's tasks, polling, messages and filters, memory, sprite pools, windows, redraw, icons, the caret, templates and error boxes, as RISC OS 5 answers them, over guest memory. no_std, forbids unsafe."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,10 +14,21 @@ workspace = true
 [dependencies]
 # The kernel: guest memory, SWIs, commands and the module seam.
 tairix-riscos-kernel = { path = "../kernel", version = "=0.0.0" }
+# The processor's flags, the carry a mode variable is refused with.
+tairix-riscos-arm = { path = "../arm", version = "=0.0.0" }
 # The arrow's sprite, written as the format's one definition writes one.
 tairix-image = { path = "../../../../../lib/image", version = "=0.0.0" }
 # The kibibytes a refused slot names, written out.
 tairix-util = { path = "../../../../../lib/util", version = "=0.0.0" }
+# RISC OS's one wildcard match, for template names.
+tairix-obey = { path = "../../../../../lib/obey", version = "=0.0.0" }
+# The rows of each window's surface drawn on.
+tairix-collections = { path = "../../../../../lib/collections", version = "=0.0.0" }
+# The 256-colour palette's arithmetic, which a sprite's translation table is
+# given in.
+tairix-vdu = { path = "../../../../../lib/vdu", version = "=0.0.0" }
+# A post-filter's mask in hexadecimal, as `*Filters` lists it.
+tairix-digits = { path = "../../../../../lib/digits", version = "=0.0.0" }
 
 [dev-dependencies]
 # The seeded generator the fuzz harness draws from.
@@ -27,10 +38,13 @@ tairix-fuzzseed = { path = "../../../../../tests/fuzzseed", version = "=0.0.0" }
 tairix-riscos-filing = { path = "../filing", version = "=0.0.0", features = ["test-support"] }
 # The VDU drivers, which set the pointer's shape and colours.
 tairix-riscos-vdu = { path = "../vdu", version = "=0.0.0" }
-# The palette kind a pointer colour is read by.
-tairix-vdu = { path = "../../../../../lib/vdu", version = "=0.0.0" }
 # The in-memory tree sprite files are served from to a test's session.
 tairix-fscopy = { path = "../../../../../lib/fscopy", version = "=0.0.0", features = ["test-support"] }
 # The chips' absence and the Archimedes's, which the 26-bit sessions a test
 # makes are given.
 tairix-riscos-machine = { path = "../machine", version = "=0.0.0" }
+# BBC BASIC, which the tasks a test runs are written in, as the probes of
+# genuine RISC OS are.
+tairix-riscos-basic = { path = "../basic", version = "=0.0.0" }
+# The Font Manager, finding the fonts a template names.
+tairix-riscos-font = { path = "../font", version = "=0.0.0", features = ["test-support"] }

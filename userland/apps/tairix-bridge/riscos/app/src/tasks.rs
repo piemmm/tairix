@@ -94,6 +94,11 @@ pub struct Task {
     pub paused: bool,
     /// Its program shows the hourglass.
     pub busy: bool,
+    /// The name of the Wimp task it runs, which its row shows in place of
+    /// its command line.
+    pub name: Option<String>,
+    /// Its Wimp task was asked to quit: asked again, it is ended.
+    pub asked_to_quit: bool,
 }
 
 /// What a command in the window asks.
@@ -105,8 +110,10 @@ pub enum Command {
     RunShared,
     /// Hold `context` where it stands, or let it go on.
     Pause(Context, bool),
-    /// Quit `context`.
+    /// Quit `context`, its program ended.
     Quit(Context),
+    /// Ask the Wimp task `context` runs to quit, as the Task Manager asks.
+    QuitTask(Context),
     /// Open the settings.
     Settings,
 }
@@ -223,6 +230,15 @@ impl Tasks {
     pub fn launched(&mut self, task: Task) {
         self.listed.push(task);
         self.restate_buttons();
+    }
+
+    /// `context` now runs the Wimp task named `name`, or, for none, no task.
+    pub fn named(&mut self, context: Context, name: Option<String>) {
+        if let Some(task) = self.task_mut(context) {
+            task.asked_to_quit &= name.is_some();
+            task.name = name;
+            self.owe_row(context);
+        }
     }
 
     /// `context` ended.
@@ -504,7 +520,17 @@ impl Tasks {
             Act::RunShared => Some(Command::RunShared),
             Act::Settings => Some(Command::Settings),
             Act::Pause => chosen.map(|task| Command::Pause(task.context, !task.paused)),
-            Act::Quit => chosen.map(|task| Command::Quit(task.context)),
+            Act::Quit => {
+                let context = chosen?.context;
+                let task = self.task_mut(context)?;
+                if task.name.is_some() && !task.asked_to_quit {
+                    task.asked_to_quit = true;
+                    self.owe_row(context);
+                    Some(Command::QuitTask(context))
+                } else {
+                    Some(Command::Quit(context))
+                }
+            }
         }
     }
 
@@ -535,7 +561,7 @@ impl Tasks {
 
     fn task_row(&self, task: &Task) -> TableRow {
         let mut row = TableRow::new(vec![
-            TableCell::new(task.line.as_str()),
+            TableCell::new(task.name.as_deref().unwrap_or(&task.line)),
             TableCell::numeric(size(u64::from(task.slot))),
             TableCell::numeric(size(u64::from(task.screen))),
             TableCell::new(state(task)),
@@ -647,6 +673,8 @@ impl Tasks {
 const fn state(task: &Task) -> &'static str {
     if task.paused {
         "Paused"
+    } else if task.asked_to_quit {
+        "Quitting"
     } else if task.busy {
         "Busy"
     } else {

@@ -1158,7 +1158,7 @@ impl Inspector {
         let mut extent = self.column(viewport, scale, theme, shown, unseen).extent();
         let mut bar = None;
         if extent > panel.height {
-            let breadth = scale.scale_length(theme.metrics().scrollbar_breadth).max(1);
+            let breadth = tairix_controls::ScrollBar::breadth(scale, theme);
             bar = Some(viewport.take_right(breadth.min(viewport.width)));
             extent = self.column(viewport, scale, theme, shown, unseen).extent();
         }

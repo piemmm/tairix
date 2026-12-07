@@ -149,12 +149,18 @@ pub(crate) fn give_back_handlers(os: &mut Os<'_>) -> Result<(), Fail> {
 pub(crate) fn quit(os: &mut Os<'_>) -> Result<(), Fail> {
     let flags = os.read_word(reg::FLAGS.at())?;
     let code = os.read_word(reg::EXIT_CODE.at())?;
-    give_back_handlers(os)?;
     if flags & flag::OS_ERROR != 0 && code != 0 {
+        give_back_handlers(os)?;
         let mut regs = Regs::default();
         regs.r[0] = code;
         return os.perform(swi::GENERATE_ERROR, &mut regs);
     }
+    exit_with(os, code)
+}
+
+/// BASIC gone, its handlers given back, by `OS_Exit` with return code `code`.
+pub(crate) fn exit_with(os: &mut Os<'_>, code: u32) -> Result<(), Fail> {
+    give_back_handlers(os)?;
     let mut regs = Regs::default();
     regs.r[..3].copy_from_slice(&[0, ABEX, code]);
     os.perform(swi::EXIT, &mut regs)

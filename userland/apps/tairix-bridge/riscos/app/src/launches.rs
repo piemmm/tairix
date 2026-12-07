@@ -198,6 +198,32 @@ impl<K> Launches<K> {
         line
     }
 
+    /// Task `context`, which the guest started, runs `line`: its line kept,
+    /// as a launched task's is, until it ends.
+    pub fn started(&mut self, context: Context, line: &[u8], asks: &mut impl Asks) -> String {
+        let shown_line = task_line(line);
+        let kept = tairix_util::fallible::copied(line).map(|text| Queued {
+            line: Line {
+                text,
+                boots: None,
+                profile: None,
+            },
+            kept: None,
+        });
+        match kept {
+            Some(queued) if self.running.try_reserve(1).is_ok() => {
+                if let Ok(Some(replaced)) = self.running.try_insert(context, queued) {
+                    self.release(replaced.kept);
+                }
+            }
+            _ => self.say(
+                asks,
+                String::from("A task's command line was lost: no memory to keep it."),
+            ),
+        }
+        shown_line
+    }
+
     /// Launch `serial` refused for `why`, which is said, and the lines it
     /// held launched: whether the session ends, where it does.
     pub fn refused(&mut self, serial: u32, why: &str, asks: &mut impl Asks) -> Option<bool> {

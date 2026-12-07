@@ -10820,6 +10820,9 @@ mod program {
             | WindowEvent::Minimized { .. }
             | WindowEvent::Shown { .. }
             | WindowEvent::FramePresented { .. }
+            | WindowEvent::Moved { .. }
+            | WindowEvent::Restacked { .. }
+            | WindowEvent::ScrollRequested { .. }
             | WindowEvent::RedrawRequested { .. }
             | WindowEvent::ContentReleased { .. }
             | WindowEvent::Resized { .. }

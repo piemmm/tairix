@@ -39,6 +39,7 @@ fn begin() -> Begin<'static> {
         zone: None,
         keyboard: 48,
         font: DesktopFont::SHIPPED,
+        screen: DesktopScreen::REFERENCE,
         pressure: PressureBand::Mild,
         platform: Platform::Shared,
         cache_key: HashSeed::from_words(0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210),
@@ -66,6 +67,7 @@ fn every_command_decodes_to_itself() {
                 name: "Europe/London",
             }),
             font: sized,
+            screen: largest_screen(),
             pressure: PressureBand::Critical,
             ram_pages: u32::try_from(MOST_PAGES).unwrap_or(u32::MAX),
             memo_pages: MEMO_MOST,
@@ -83,6 +85,8 @@ fn every_command_decodes_to_itself() {
         Command::Pressure(PressureBand::Severe),
         Command::Font(sized),
         Command::Font(DesktopFont::SHIPPED),
+        Command::DesktopScreen(DesktopScreen::REFERENCE),
+        Command::DesktopScreen(largest_screen()),
         Command::Speaker(None),
         Command::Speaker(Some(Speaker {
             rate: 48_000,
@@ -98,6 +102,33 @@ fn every_command_decodes_to_itself() {
         })),
         Command::Run,
         Command::Hold,
+        Command::Released { bytes: 1 << 20 },
+        Command::Answer {
+            serial: 9,
+            reply: &reply,
+        },
+        Command::Answer {
+            serial: 9,
+            reply: &[],
+        },
+        Command::Unanswered { serial: 2 },
+        Command::Launch {
+            serial: 5,
+            line: &line,
+            profile: None,
+            boots: true,
+        },
+        Command::Quit { context: 4 },
+        Command::QuitTask { context: 5 },
+    ] {
+        let bytes = command_bytes(&command);
+        assert_eq!(Command::decode(&bytes), Ok(command), "{command:?}");
+    }
+}
+
+#[test]
+fn every_input_and_window_command_decodes_to_itself() {
+    for command in [
         Command::Input {
             context: 3,
             event: InputEvent::Key(0x8F),
@@ -125,26 +156,31 @@ fn every_command_decodes_to_itself() {
                 buttons: 0,
             },
         },
-        Command::Released { bytes: 1 << 20 },
-        Command::Answer {
-            serial: 9,
-            reply: &reply,
-        },
-        Command::Answer {
-            serial: 9,
-            reply: &[],
-        },
-        Command::Unanswered { serial: 2 },
-        Command::Launch {
-            serial: 5,
-            line: &line,
-            profile: None,
-            boots: true,
-        },
-        Command::Quit { context: 4 },
+        Command::Ask(Asked::Scroll {
+            window: 9,
+            x: 0,
+            y: -2,
+        }),
+        Command::Ask(Asked::Scroll {
+            window: 9,
+            x: 1,
+            y: 0,
+        }),
     ] {
         let bytes = command_bytes(&command);
         assert_eq!(Command::decode(&bytes), Ok(command), "{command:?}");
+    }
+}
+
+#[test]
+fn a_scroll_is_a_line_or_a_page_either_way_and_nothing_more() {
+    for (x, y) in [(3, 0), (0, -3), (i32::MIN, 0)] {
+        let bytes = command_bytes(&Command::Ask(Asked::Scroll { window: 9, x, y }));
+        assert_eq!(
+            Command::decode(&bytes),
+            Err(WireError::Malformed),
+            "{x} {y}"
+        );
     }
 }
 
@@ -167,6 +203,39 @@ fn a_launch_says_whether_it_runs_a_boot_and_nothing_else() {
     });
     // After its tag and serial.
     bytes[5] = 2;
+    assert_eq!(Command::decode(&bytes), Err(WireError::Malformed));
+}
+
+#[test]
+fn the_desktop_s_input_decodes_to_itself() {
+    let window = 0x2015_1099;
+    for event in [
+        InputEvent::Over {
+            window,
+            x: -3,
+            y: 70,
+            buttons: 0b100,
+        },
+        InputEvent::Typed { code: TYPED_MOST },
+        InputEvent::Focus { window: u32::MAX },
+        InputEvent::Left { window },
+    ] {
+        let input = Command::Input {
+            context: DESKTOP,
+            event,
+        };
+        assert_eq!(Command::decode(&command_bytes(&input)), Ok(input));
+    }
+}
+
+#[test]
+fn a_key_typed_into_the_desktop_names_no_code_past_the_wimp_s() {
+    let mut bytes = command_bytes(&Command::Input {
+        context: DESKTOP,
+        event: InputEvent::Typed { code: TYPED_MOST },
+    });
+    let code = bytes.len() - 4;
+    bytes[code..].copy_from_slice(&(TYPED_MOST + 1).to_le_bytes());
     assert_eq!(Command::decode(&bytes), Err(WireError::Malformed));
 }
 
@@ -235,6 +304,13 @@ fn every_event_decodes_to_itself() {
             parked: true,
             side: Side::Fonts,
             request: b"glyph",
+        },
+        Event::Relay {
+            serial: 5,
+            context: 2,
+            parked: true,
+            side: Side::Desktop,
+            request: b"box",
         },
         Event::Ended {
             context: 1,
@@ -365,6 +441,302 @@ fn every_screen_s_event_decodes_to_itself() {
 }
 
 #[test]
+fn a_window_shown_decodes_to_itself_bordered_or_not_and_its_size_is_bounded() {
+    let shown = WindowShown {
+        visible: [100, -200, 740, 280],
+        scroll: [0, -64],
+        extent: [0, -1000, 1280, 0],
+        furniture: (1 << 5) | (1 << 8) | (0x7F << 24),
+        bordered: false,
+        title: b"Pane",
+        pixels: [320, 240],
+        in_front: u32::MAX,
+        caret: Some(Caret {
+            at: [120, -40, 40],
+            ink: 0x00_FF_00,
+        }),
+        answered: 3,
+        nested: Nested::default(),
+    };
+    let rings = [[100, 400, 140, 440], [100, 200, 108, 400]];
+    let views = [tairix_riscos_kernel::desktop::NestedView {
+        handle: 0x55,
+        in_front: 0x56,
+        outline: [100, 200, 400, 440],
+        visible: [108, 208, 360, 400],
+        scroll: [0, -16],
+        extent: [0, -800, 600, 0],
+        furniture: 0x7F << 24,
+        focused: true,
+        title: b"Child",
+        ring: &rings,
+    }];
+    let encoded = Nested::encode(&views).expect("memory");
+    let nested = Nested::of(&encoded).expect("its own encoding decodes");
+    let child = nested.iter().next().expect("one window");
+    assert_eq!(
+        (
+            child.handle,
+            child.in_front,
+            child.title,
+            child.ring(),
+            child.focused
+        ),
+        (0x55, 0x56, b"Child".as_slice(), rings.as_slice(), true)
+    );
+    for shown in [
+        shown,
+        WindowShown {
+            bordered: true,
+            caret: None,
+            nested,
+            ..shown
+        },
+    ] {
+        let event = Event::Window {
+            context: 4,
+            window: 0x1234,
+            shown,
+        };
+        let bytes = event_bytes(&event);
+        assert_eq!(Event::decode(&bytes), Ok(event), "{event:?}");
+    }
+    let empty = Event::Window {
+        context: 4,
+        window: 1,
+        shown: WindowShown {
+            pixels: [0, 240],
+            ..shown
+        },
+    };
+    assert_eq!(
+        Event::decode(&event_bytes(&empty)),
+        Err(WireError::Malformed)
+    );
+}
+
+#[test]
+fn geometry_past_the_desktop_s_bound_or_the_wrong_way_round_is_neither_taken_nor_sent() {
+    use tairix_riscos_kernel::desktop::COORD_MOST;
+    let shown = WindowShown {
+        visible: [0, 0, 640, 480],
+        scroll: [0, 0],
+        extent: [-COORD_MOST, -COORD_MOST, COORD_MOST, COORD_MOST],
+        furniture: 0,
+        bordered: true,
+        title: b"",
+        pixels: [320, 240],
+        in_front: u32::MAX,
+        caret: Some(Caret {
+            at: [COORD_MOST, -COORD_MOST, 40],
+            ink: 0,
+        }),
+        answered: 0,
+        nested: Nested::default(),
+    };
+    let decodes = |shown: WindowShown<'_>| {
+        Event::decode(&event_bytes(&Event::Window {
+            context: 1,
+            window: 2,
+            shown,
+        }))
+        .is_ok()
+    };
+    assert!(shown.is_carried() && decodes(shown), "at the bound");
+    for wrong in [
+        WindowShown {
+            visible: [640, 0, 0, 480],
+            ..shown
+        },
+        WindowShown {
+            visible: [0, 0, 640, COORD_MOST + 1],
+            ..shown
+        },
+        WindowShown {
+            scroll: [i32::MIN, 0],
+            ..shown
+        },
+        WindowShown {
+            extent: [0, 0, i32::MAX, 0],
+            ..shown
+        },
+        WindowShown {
+            caret: Some(Caret {
+                at: [0, -COORD_MOST - 1, 40],
+                ink: 0,
+            }),
+            ..shown
+        },
+    ] {
+        assert!(!wrong.is_carried(), "not sent: {wrong:?}");
+        assert!(!decodes(wrong), "nor taken: {wrong:?}");
+    }
+    let view = |outline| tairix_riscos_kernel::desktop::NestedView {
+        handle: 3,
+        in_front: u32::MAX,
+        outline,
+        visible: [4, 4, 60, 60],
+        scroll: [0, 0],
+        extent: [0, -100, 100, 0],
+        furniture: 0,
+        focused: false,
+        title: b"",
+        ring: &[],
+    };
+    let carried = Nested::encode(&[view([0, 0, 64, 64]), view([64, 0, 0, 64])]).expect("memory");
+    assert_eq!(
+        Nested::of(&carried).expect("decodes").iter().count(),
+        1,
+        "the window the wrong way round left out"
+    );
+    let over = |x| Command::Input {
+        context: 1,
+        event: InputEvent::Over {
+            window: 2,
+            x,
+            y: 0,
+            buttons: 0,
+        },
+    };
+    let taken = |command: &Command<'_>| Command::decode(&command_bytes(command)).is_ok();
+    assert!(taken(&over(COORD_MOST)));
+    assert!(!taken(&over(i32::MIN)), "a pointer past the bound");
+}
+
+#[test]
+fn nested_windows_past_their_bounds_or_with_bytes_to_spare_are_refused() {
+    let ring = [[0, 0, 8, 8]; RING_MOST + 1];
+    let view = |ring| tairix_riscos_kernel::desktop::NestedView {
+        handle: 1,
+        in_front: u32::MAX,
+        outline: [0, 0, 8, 8],
+        visible: [0, 0, 8, 8],
+        scroll: [0, 0],
+        extent: [0, 0, 8, 8],
+        furniture: 0,
+        focused: false,
+        title: b"",
+        ring,
+    };
+    let clipped = Nested::encode(&[view(&ring)]).expect("memory");
+    let decoded = Nested::of(&clipped).expect("clipped to its bound");
+    assert_eq!(
+        decoded.iter().next().map(|child| child.ring().len()),
+        Some(RING_MOST)
+    );
+    let many = vec![view(&ring[..1]); NESTED_MOST + 3];
+    let encoded = Nested::encode(&many).expect("memory");
+    assert_eq!(
+        Nested::of(&encoded).expect("decodes").iter().count(),
+        NESTED_MOST
+    );
+    let mut long = encoded.clone();
+    long.push(0);
+    assert_eq!(
+        Nested::of(&long),
+        Err(WireError::Malformed),
+        "a byte to spare"
+    );
+    let mut over = encoded;
+    over[0] = u8::try_from(NESTED_MOST + 1).expect("a byte");
+    assert_eq!(
+        Nested::of(&over),
+        Err(WireError::Malformed),
+        "past the count"
+    );
+    assert_eq!(
+        Nested::of(&[0]),
+        Err(WireError::Malformed),
+        "a count of none"
+    );
+    assert_eq!(Nested::of(&[]).map(|nested| nested.iter().count()), Ok(0));
+}
+
+#[test]
+fn a_started_context_and_a_task_decode_to_themselves_and_out_of_bounds_are_refused() {
+    for event in [
+        Event::Started {
+            context: 7,
+            line: b"Run Child",
+        },
+        Event::Task {
+            context: 7,
+            name: Some(b"SciCalc"),
+        },
+        Event::Task {
+            context: 7,
+            name: None,
+        },
+    ] {
+        let bytes = event_bytes(&event);
+        assert_eq!(Event::decode(&bytes), Ok(event), "{event:?}");
+    }
+    let long_line = vec![b'a'; LINE_MOST + 1];
+    for event in [
+        Event::Started {
+            context: 2,
+            line: &long_line,
+        },
+        Event::Started {
+            context: 2,
+            line: b"Run\rx",
+        },
+        Event::Task {
+            context: 2,
+            name: Some(b"Sci\tCalc"),
+        },
+        Event::Task {
+            context: 2,
+            name: Some(&[b'n'; TASK_NAME_MOST + 1]),
+        },
+    ] {
+        let bytes = event_bytes(&event);
+        assert!(Event::decode(&bytes).is_err(), "{event:?}");
+    }
+}
+
+#[test]
+fn a_screen_out_of_sight_and_a_command_window_s_title_decode_to_themselves() {
+    let longest = [b't'; COMMAND_TITLE_MOST];
+    for event in [
+        Event::Unshown { context: 7 },
+        Event::Titled {
+            context: 1,
+            title: b"Catalogue",
+        },
+        Event::Titled {
+            context: 1,
+            title: b"",
+        },
+        Event::Titled {
+            context: 1,
+            title: &longest,
+        },
+    ] {
+        let bytes = event_bytes(&event);
+        assert_eq!(Event::decode(&bytes), Ok(event), "{event:?}");
+    }
+    let too_long = [b't'; COMMAND_TITLE_MOST + 1];
+    for event in [
+        Event::Titled {
+            context: 2,
+            title: b"Cat\nalogue",
+        },
+        Event::Titled {
+            context: 2,
+            title: &too_long,
+        },
+    ] {
+        let bytes = event_bytes(&event);
+        assert_eq!(
+            Event::decode(&bytes),
+            Err(WireError::Malformed),
+            "{event:?}"
+        );
+    }
+}
+
+#[test]
 fn a_speaker_out_of_bounds_is_refused() {
     let at = |rate, target| {
         command_bytes(&Command::Speaker(Some(Speaker {
@@ -482,9 +854,76 @@ fn a_start_outside_its_bounds_is_refused() {
     band[at] = 5;
     assert_eq!(Command::decode(&band), Err(WireError::Malformed));
     let mut family = begin_bytes(begin());
-    let at = family.len() - 2 - 2 - FONT_FAMILY_KEY_LEN - HashSeed::LEN;
+    let at = family.len() - 2 - screen_bytes() - 2 - FONT_FAMILY_KEY_LEN - HashSeed::LEN;
     family[at] = b'!';
     assert_eq!(Command::decode(&family), Err(WireError::Malformed));
+    for screen in screens_out_of_bounds() {
+        let bytes = begin_bytes(Begin { screen, ..begin() });
+        assert_eq!(Command::decode(&bytes), Err(WireError::Malformed));
+    }
+}
+
+/// A desktop screen at every bound the protocol carries.
+fn largest_screen() -> DesktopScreen {
+    DesktopScreen {
+        width: SCREEN_MOST,
+        height: SCREEN_MOST,
+        eig: DesktopScreen::EIG_MOST,
+        furniture: Furniture {
+            title: Furniture::MOST,
+            vertical_bar: Furniture::MOST,
+            horizontal_bar: Furniture::MOST,
+            border: 0,
+        },
+    }
+}
+
+/// Desktop screens each one past a bound.
+fn screens_out_of_bounds() -> [DesktopScreen; 7] {
+    let reference = DesktopScreen::REFERENCE;
+    let furniture = |change: fn(&mut Furniture)| {
+        let mut furniture = reference.furniture;
+        change(&mut furniture);
+        DesktopScreen {
+            furniture,
+            ..reference
+        }
+    };
+    [
+        DesktopScreen {
+            width: 0,
+            ..reference
+        },
+        DesktopScreen {
+            height: SCREEN_MOST + 1,
+            ..reference
+        },
+        DesktopScreen {
+            eig: DesktopScreen::EIG_MOST + 1,
+            ..reference
+        },
+        furniture(|f| f.title = Furniture::MOST + 1),
+        furniture(|f| f.vertical_bar = Furniture::MOST + 1),
+        furniture(|f| f.horizontal_bar = Furniture::MOST + 1),
+        furniture(|f| f.border = Furniture::MOST + 1),
+    ]
+}
+
+/// The bytes a desktop screen takes on the wire.
+fn screen_bytes() -> usize {
+    command_bytes(&Command::DesktopScreen(DesktopScreen::REFERENCE)).len() - 1
+}
+
+#[test]
+fn a_desktop_screen_outside_its_bounds_is_refused() {
+    for screen in screens_out_of_bounds() {
+        let bytes = command_bytes(&Command::DesktopScreen(screen));
+        assert_eq!(
+            Command::decode(&bytes),
+            Err(WireError::Malformed),
+            "{screen:?}"
+        );
+    }
 }
 
 #[test]
@@ -658,6 +1097,17 @@ fn a_payload_with_bytes_left_over_or_cut_short_is_refused() {
     assert!(Command::decode(&[]).is_err());
     assert_eq!(Command::decode(&[0]), Err(WireError::Malformed));
     assert_eq!(Event::decode(&[0xFF]), Err(WireError::Malformed));
+}
+
+#[test]
+fn a_line_is_carried_to_its_first_control_character_and_its_bound() {
+    assert_eq!(carried(b"Run Child"), b"Run Child");
+    assert_eq!(carried(b"Run\rChild"), b"Run");
+    assert_eq!(carried(b"Run\x7FChild"), b"Run");
+    assert_eq!(carried(b""), b"");
+    let long = vec![b'a'; LINE_MOST + 9];
+    assert_eq!(carried(&long), &long[..LINE_MOST]);
+    assert!(carries(carried(b"Run\tChild")));
 }
 
 #[test]

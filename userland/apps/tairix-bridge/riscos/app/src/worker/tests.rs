@@ -4,7 +4,7 @@ use core::cell::RefCell;
 
 use tairix_hash::HashSeed;
 use tairix_reclaim::pressure::Unpressured;
-use tairix_riscos_kernel::desktop::DesktopFont;
+use tairix_riscos_kernel::desktop::{DesktopFont, DesktopScreen};
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::layout::{RISC_OS_5, SHARED};
@@ -64,6 +64,7 @@ fn started(zone: Option<(Vec<u8>, String)>) -> Started {
         memo_pages: 16,
         zone,
         font: DesktopFont::SHIPPED,
+        screen: DesktopScreen::REFERENCE,
         pressure: PressureBand::Moderate,
         platform: Platform::Shared,
         cache_key: HashSeed::UNKEYED,

@@ -266,7 +266,9 @@ impl Vdu {
         block: &Block,
     ) -> Result<(), Fail> {
         let window = self.graphics.window;
-        let canvas = self.canvas();
+        let Some(canvas) = self.canvas() else {
+            return Ok(());
+        };
         let mut drawn: Option<Rect> = None;
         for (y, left, right) in spans {
             let (left, right) = (left.max(window.left), right.min(window.right));
@@ -400,7 +402,9 @@ impl Vdu {
             FILL_TO_FOREGROUND => p & mask != fore,
             _ => p & mask == fore,
         };
-        let canvas = self.canvas();
+        let Some(canvas) = self.canvas() else {
+            return Ok(());
+        };
         let mut line = Line::new(canvas, window);
         line.start(y);
         if !fills(line.at(os, x)?) {
@@ -453,7 +457,9 @@ impl Vdu {
         let open = |filled: &BitVec, point: Point, p: u32| {
             fills(p) && filled.get(index(point)) == Some(false)
         };
-        let canvas = self.canvas();
+        let Some(canvas) = self.canvas() else {
+            return Ok(());
+        };
         let mut seeds: Vec<Point> = Vec::new();
         try_push(&mut seeds, (x, y)).map_err(|_| os.no_memory())?;
         let mut line = Line::new(canvas, window);
@@ -538,7 +544,9 @@ impl Vdu {
             return Ok(());
         }
         let (dx, dy) = (to.0 - corner.0, to.1 - corner.1);
-        let canvas = self.canvas();
+        let Some(canvas) = self.canvas() else {
+            return Ok(());
+        };
         let window = self.graphics.window;
         let clear = if form & codes::INK == codes::BLOCK_MOVE {
             Some(Block::read(os, workspace::BACKGROUND_STORE)?)

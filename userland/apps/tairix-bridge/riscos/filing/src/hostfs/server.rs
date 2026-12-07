@@ -322,9 +322,23 @@ impl<D: Dir> Server<D> {
     }
 
     /// The reply to the request `request` holds, appended to `out`; a request
-    /// that does not decode is refused.
+    /// that does not decode is refused, and so is a reveal.
     pub fn serve(&mut self, request: &[u8], out: &mut Vec<u8>) {
+        self.serve_revealing(request, out, &mut |_| Err(Refusal::Failed));
+    }
+
+    /// As [`Self::serve`], a directory a reveal names handed to `reveal`,
+    /// which asks the desktop to show it.
+    pub fn serve_revealing(
+        &mut self,
+        request: &[u8],
+        out: &mut Vec<u8>,
+        reveal: &mut dyn FnMut(&D) -> Result<(), Refusal>,
+    ) {
         let reply = match Request::decode(request) {
+            Some(Request::Reveal { root, path }) => self
+                .revealed(root, path, reveal)
+                .map(|()| Answer::Reply(Reply::Done)),
             Some(request) => self.answer(&request),
             None => Err(Refusal::Failed),
         };
@@ -427,6 +441,8 @@ impl<D: Dir> Server<D> {
                 Reply::Object(nothing_missing(self.delete(root, path))?)
             }
             Request::Rename { root, from, to } => self.rename(root, from, to)?,
+            // Answered with the reveal's own work, in [`Self::serve_revealing`].
+            Request::Reveal { .. } => return Err(Refusal::Failed),
             Request::Space { root } => match self.root(root)? {
                 Reached::Transfer => Reply::Space { free: 0, total: 0 },
                 Reached::Held(held) => {
@@ -489,6 +505,29 @@ impl<D: Dir> Server<D> {
         )))
     }
 
+    /// The directory `path` names beneath `root` handed to `reveal`: a file
+    /// there is no directory, and `Transfer` is no folder of the desktop's.
+    fn revealed(
+        &self,
+        root: u32,
+        path: &[u8],
+        reveal: &mut dyn FnMut(&D) -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        let Reached::Held(held) = self.root(root)? else {
+            return Err(Refusal::Failed);
+        };
+        let Some((parent, leaf)) = Self::parent(&held.dir, path)? else {
+            return reveal(&held.dir);
+        };
+        let dir = parent.as_ref().unwrap_or(&held.dir);
+        let name = find(dir, &leaf)?.ok_or(Refusal::NotFound)?;
+        let entered = dir.enter(&name).map_err(|errno| match errno {
+            Errno::NotADirectory => Refusal::NotADirectory,
+            errno => refusal(errno),
+        })?;
+        reveal(&entered)
+    }
+
     /// The object `path` names beneath `root`.
     fn read_object(&self, root: u32, path: &[u8]) -> Result<Object, Refusal> {
         let top = match self.root(root)? {
@@ -505,6 +544,9 @@ impl<D: Dir> Server<D> {
         };
         let node = dir.follow(&name, false).map_err(refusal)?;
         let stat = node.stat().map_err(refusal)?;
+        if stat.kind == FileKind::Directory && is_link(dir, &name)? {
+            return Ok(Object::NOTHING);
+        }
         object(&node, &stat, &name)
     }
 
@@ -984,8 +1026,17 @@ pub fn find<D: Dir>(dir: &D, leaf: &[u8]) -> Result<Option<String>, Refusal> {
     }
 }
 
+/// Whether `name` in `dir` is a link: one to a directory is never shown, as a
+/// walk would go through it to what lies elsewhere or to the same files
+/// twice; one to a file is shown as that file.
+fn is_link<D: Dir>(dir: &D, name: &str) -> Result<bool, Refusal> {
+    let node = dir.open_node(name).map_err(refusal)?;
+    Ok(node.stat().map_err(refusal)?.kind == FileKind::Symlink)
+}
+
 /// Every entry of `dir` RISC OS can name, as a listing gives them: in the
-/// order `FileCore` keeps a directory's names, each with what it is.
+/// order `FileCore` keeps a directory's names, each with what it is, a link
+/// shown as [`is_link`] says.
 fn listing<D: Dir>(dir: &D) -> Result<Vec<(Vec<u8>, Object)>, Refusal> {
     let mut entries = Vec::new();
     for entry in dir.entries(ENTRIES_BOUND).map_err(refusal)? {
@@ -998,6 +1049,9 @@ fn listing<D: Dir>(dir: &D) -> Result<Vec<(Vec<u8>, Object)>, Refusal> {
         let Ok(stat) = node.stat() else {
             continue;
         };
+        if entry.kind == tairix_fscopy::tree::Kind::Link && stat.kind == FileKind::Directory {
+            continue;
+        }
         let Ok(object) = object(&node, &stat, &entry.name) else {
             continue;
         };

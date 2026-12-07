@@ -550,7 +550,7 @@ pub fn sidebar_view(
         places.volume_start(),
         (
             places.scroll().offset(),
-            scale.scale_length(theme.metrics().scrollbar_breadth).max(1),
+            tairix_controls::ScrollBar::breadth(scale, theme),
         ),
     ))
 }
@@ -1466,10 +1466,7 @@ pub fn row_height(scale: Scale, theme: &Theme) -> u32 {
 /// window: the theme's scrollbar breadth, clamped so it never exceeds the
 /// window (a window too narrow for the gutter simply has none).
 fn gutter_width(scale: Scale, theme: &Theme, viewport_width: u32) -> u32 {
-    scale
-        .scale_length(theme.metrics().scrollbar_breadth)
-        .max(1)
-        .min(viewport_width)
+    tairix_controls::ScrollBar::breadth(scale, theme).min(viewport_width)
 }
 
 /// The command toolbar's band: the full width of `window`, at its top.

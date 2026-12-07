@@ -62,6 +62,8 @@ pub const VFP_SUPPORT_ROM: Rom = rom("VFPSupport", 18, Held::Provided);
 pub const FONT_MANAGER_ROM: Rom = rom("FontManager", 380, Held::Bridged);
 /// As [`FP_EMULATOR_ROM`].
 pub const SHARED_C_LIBRARY_ROM: Rom = rom("SharedCLibrary", 623, Held::Provided);
+/// As [`FP_EMULATOR_ROM`]: the version `Wimp_Initialise` answers.
+pub const WINDOW_MANAGER_ROM: Rom = rom("WindowManager", 587, Held::Bridged);
 
 /// The modules RISC OS 5's ROM for IOMD has no place for, listed after it as
 /// an expansion card's ROM, section 0, as RPCEmu lists its HostFS on RISC OS
@@ -91,7 +93,7 @@ pub static INVENTORY: [Rom; 121] = [
     rom("Messages", 112, Held::Provided),
     rom("MessageTrans", 49, Held::Provided),
     rom("UK", 64, Held::Provided),
-    rom("WindowManager", 587, Held::Bridged),
+    WINDOW_MANAGER_ROM,
     rom("TaskManager", 154, Held::Bridged),
     rom("Desktop", 277, Held::Provided),
     SHARED_C_LIBRARY_ROM,

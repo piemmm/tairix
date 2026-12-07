@@ -330,7 +330,7 @@ impl PlaceChooser {
         let list_top = bounds.top().saturating_add(to_i32(top));
         let row = Self::row_height(scale, theme);
         let content = self.content(row);
-        let breadth = scale.scale_length(theme.metrics().scrollbar_breadth);
+        let breadth = crate::ScrollBar::breadth(scale, theme);
         let bar = (content > list_h && bounds.width > breadth.saturating_mul(2)).then(|| {
             Rect::new(
                 bounds.right().saturating_sub(to_i32(breadth)),

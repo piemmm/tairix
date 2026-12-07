@@ -1044,10 +1044,7 @@ impl Settings {
         let tabs_rect =
             (tabs_h > 0).then(|| Rect::new(content.left(), content.top(), content.width, tabs_h));
         let body_top = content.top() + to_i32(tabs_h);
-        let scrollbar_w = scale
-            .scale_length(theme.metrics().scrollbar_breadth)
-            .max(1)
-            .min(content.width);
+        let scrollbar_w = tairix_controls::ScrollBar::breadth(scale, theme).min(content.width);
         let rows_w = content.width.saturating_sub(scrollbar_w);
         let body_rect =
             (body_h > 0 && rows_w > 0).then(|| Rect::new(content.left(), body_top, rows_w, body_h));

@@ -747,6 +747,13 @@ pub const DESKTOP_LAYER_MAX_PER_CLIENT: usize = 1;
 /// per-client bound cannot be multiplied by launching more holders.
 pub const DESKTOP_LAYER_MAX_PER_SEAT: usize = 4;
 
+/// The farthest an attached window's client may stand from its parent's
+/// client origin on either axis, in physical pixels
+/// ([`WindowRequest::CreateAttached`], [`WindowRequest::PlaceAttached`]):
+/// beyond any screen, and near enough that an origin the compositor derives
+/// along a chain of attached windows never overflows.
+pub const ATTACHED_OFFSET_MOST: i32 = 1 << 16;
+
 /// Most terrain plates one [`WindowRequest::TakeTerrain`] answer carries.
 ///
 /// A validation bound on the reply frame. Terrain is what a layer surface
@@ -2500,6 +2507,202 @@ impl WindowSizeState {
     }
 }
 
+/// Where [`WindowRequest::RestackWindow`] puts a window against another of
+/// its owner's.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum StackPlace {
+    /// Directly behind it.
+    Behind,
+    /// Directly in front of it.
+    InFront,
+}
+
+impl StackPlace {
+    const fn wire(self) -> u8 {
+        match self {
+            Self::Behind => 0,
+            Self::InFront => 1,
+        }
+    }
+
+    const fn from_wire(byte: u8) -> Result<Self, Errno> {
+        match byte {
+            0 => Ok(Self::Behind),
+            1 => Ok(Self::InFront),
+            _ => Err(Errno::OutOfRange),
+        }
+    }
+}
+
+/// Where a window's root-viewport scroll bars stand
+/// ([`WindowRequest::SetScrollBars`]).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ScrollBarPlace {
+    /// Beside the client area, the frame grown to hold them, so they cover
+    /// none of its pixels.
+    Beside,
+    /// Over the client area's trailing and bottom edges.
+    Over,
+}
+
+impl ScrollBarPlace {
+    const fn wire(self) -> u8 {
+        match self {
+            Self::Beside => 0,
+            Self::Over => 1,
+        }
+    }
+
+    const fn from_wire(byte: u8) -> Result<Self, Errno> {
+        match byte {
+            0 => Ok(Self::Beside),
+            1 => Ok(Self::Over),
+            _ => Err(Errno::OutOfRange),
+        }
+    }
+}
+
+/// One axis a window's root viewport scrolls along, in its client's physical
+/// pixels.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct ScrollSpan {
+    /// The content's whole extent along it.
+    pub content: u64,
+    /// How far into the content the client area shows from, at most
+    /// `content`.
+    pub offset: u64,
+    /// How far one line step scrolls, never nothing.
+    pub line: u32,
+}
+
+impl ScrollSpan {
+    /// Whether the wire carries it: a line step of something, and an offset
+    /// within the content.
+    #[must_use]
+    pub const fn is_well_formed(&self) -> bool {
+        self.line != 0 && self.offset <= self.content
+    }
+}
+
+/// The scroll bars a top-level window declares over its root viewport
+/// ([`WindowRequest::SetScrollBars`]): neither axis for none.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct ScrollBars {
+    /// Where they stand.
+    pub place: ScrollBarPlace,
+    /// Up and down.
+    pub vertical: Option<ScrollSpan>,
+    /// Across.
+    pub horizontal: Option<ScrollSpan>,
+    /// A step held down repeats; without, each press steps once.
+    pub repeats: bool,
+}
+
+/// What of its frame a top-level window's application supports
+/// ([`WindowRequest::SetFurniture`]): a command it does not support keeps its
+/// control's slot, disabled.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct WindowFurniture {
+    /// Closing it from its Close control.
+    pub closes: bool,
+    /// Minimising it.
+    pub minimizes: bool,
+    /// A title band: a window with none is moved by nothing of its own.
+    pub titled: bool,
+}
+
+impl WindowFurniture {
+    /// What a window's frame offers until its application says otherwise.
+    pub const ALL: Self = Self {
+        closes: true,
+        minimizes: true,
+        titled: true,
+    };
+
+    const fn wire(self) -> u8 {
+        (self.closes as u8) | (self.minimizes as u8) << 1 | (self.titled as u8) << 2
+    }
+
+    const fn from_wire(byte: u8) -> Result<Self, Errno> {
+        if byte & !0b111 != 0 {
+            return Err(Errno::OutOfRange);
+        }
+        Ok(Self {
+            closes: byte & 1 != 0,
+            minimizes: byte & 2 != 0,
+            titled: byte & 4 != 0,
+        })
+    }
+}
+
+/// Which way a root viewport scrolls.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ScrollAxis {
+    /// Up and down.
+    Vertical,
+    /// Across.
+    Horizontal,
+}
+
+impl ScrollAxis {
+    const fn wire(self) -> u8 {
+        match self {
+            Self::Vertical => 0,
+            Self::Horizontal => 1,
+        }
+    }
+
+    const fn from_wire(byte: u8) -> Result<Self, Errno> {
+        match byte {
+            0 => Ok(Self::Vertical),
+            1 => Ok(Self::Horizontal),
+            _ => Err(Errno::BadMagic),
+        }
+    }
+}
+
+/// What the user asked of a root viewport's scroll bar
+/// ([`WindowEvent::ScrollRequested`]).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ScrollRequest {
+    /// One line towards the content's start, or towards its end.
+    Line {
+        /// Towards the end.
+        forward: bool,
+    },
+    /// One page either way.
+    Page {
+        /// Towards the end.
+        forward: bool,
+    },
+    /// To show the content from this offset.
+    To(u64),
+}
+
+impl ScrollRequest {
+    /// The request's kind byte, and the offset it carries: none for a step.
+    const fn wire(self) -> (u8, u64) {
+        match self {
+            Self::Line { forward } => (forward as u8, 0),
+            Self::Page { forward } => (2 + forward as u8, 0),
+            Self::To(offset) => (4, offset),
+        }
+    }
+
+    /// The request kind byte `kind` names with `offset`, refusing an unknown
+    /// kind and a step that carries an offset.
+    const fn from_wire(kind: u8, offset: u64) -> Result<Self, Errno> {
+        match (kind, offset) {
+            (0, 0) => Ok(Self::Line { forward: false }),
+            (1, 0) => Ok(Self::Line { forward: true }),
+            (2, 0) => Ok(Self::Page { forward: false }),
+            (3, 0) => Ok(Self::Page { forward: true }),
+            (4, offset) => Ok(Self::To(offset)),
+            _ => Err(Errno::BadMagic),
+        }
+    }
+}
+
 /// Whether a dialog window holds its owner until it closes
 /// ([`WindowRequest::CreateDialog`]).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -2975,6 +3178,55 @@ pub enum WindowRequest {
         /// What its title band reads beside the application's name.
         title: WindowTitle,
     },
+    /// Open a window attached to the caller's own window `parent_window_id`:
+    /// a pane of a hosted desktop, kept at its offset from the parent's
+    /// client origin wherever the parent goes and however its frame changes.
+    ///
+    /// It stands in front of its parent within the parent's family, after
+    /// any window attached there before it, and is hidden, shown and closed
+    /// with the parent, a window attached to it with it. It takes the
+    /// keyboard only when pressed, and its parent's frame shows as active
+    /// while it does. Neither the user nor the window manager moves or
+    /// resizes it, and it is not on the taskbar or the window picker.
+    /// Borderless, or `framed` with the window manager's rim and no title
+    /// band, around which it may declare scroll bars ([`Self::SetScrollBars`]).
+    ///
+    /// Admitted only to an application whose signed manifest declares it
+    /// hosts a foreign desktop ([`crate::APPINFO_FLAG_HOSTS_DESKTOP`]); any
+    /// other is refused [`Errno::PermissionDenied`]. Counted against the
+    /// budget [`Self::Create`] is, and named and answered as it is.
+    CreateAttached {
+        /// The id the caller names the window by ([`ObjectIds`]).
+        window_id: u64,
+        /// The caller's own top-level or attached window it is attached to;
+        /// never zero, a popup, a tool window, a dialog or a layer surface.
+        parent_window_id: u64,
+        /// The `shm_grant` handle minted to the session's serving task,
+        /// naming the region that holds its frames back-to-back.
+        shm_handle: u64,
+        /// The caller's own endpoint the session delivers its
+        /// [`WindowEvent`]s to. Never a reserved endpoint.
+        event_endpoint: u64,
+        /// Frames laid out back-to-back in the region
+        /// (`1..=WINDOW_MAX_FRAMES`).
+        frame_count: u32,
+        /// Client width in pixels; never zero.
+        width_px: u32,
+        /// Client height in pixels; never zero.
+        height_px: u32,
+        /// Bytes between consecutive scanlines; at least one scanline.
+        stride_bytes: u32,
+        /// Pixel encoding of the frames.
+        format: DisplayFormat,
+        /// Its client's left from the parent's client origin, in physical
+        /// pixels, within [`ATTACHED_OFFSET_MOST`] either side.
+        offset_x: i32,
+        /// Its client's top from the parent's client origin, in physical
+        /// pixels, within [`ATTACHED_OFFSET_MOST`] either side.
+        offset_y: i32,
+        /// Whether the window manager frames it with its rim.
+        framed: bool,
+    },
     /// Show frame `frame_index` of window `window_id`, of which only
     /// `damage` changed since the previously presented frame.
     ///
@@ -3085,6 +3337,68 @@ pub enum WindowRequest {
         /// The range the window manager is to hold the window to from here
         /// on.
         sizing: WindowSizing,
+    },
+    /// Move window `window_id`, one of the caller's own top-level windows,
+    /// `dx` across and `dy` down in physical pixels, kept on the work area.
+    /// Nothing answers where it went, so no window learns its place on the
+    /// screen; a move the user or the window manager makes is told with
+    /// [`WindowEvent::Moved`]. Refused with [`Errno::SeatBusy`] while the
+    /// user is moving or resizing the window, carrying a drag, or a modal
+    /// surface holds it, and [`Errno::Busy`] while it fills the screen.
+    MoveWindow {
+        /// The caller's own top-level window.
+        window_id: u64,
+        /// The distance across, rightwards.
+        dx: i32,
+        /// The distance down.
+        dy: i32,
+    },
+    /// Put window `window_id` directly behind or in front of `anchor`, both
+    /// the caller's own top-level windows. It is never lifted over another
+    /// application's window: a restack that would is refused. Where the
+    /// caller's windows then stand is told with [`WindowEvent::Restacked`].
+    RestackWindow {
+        /// The caller's own top-level window moved.
+        window_id: u64,
+        /// The caller's own top-level window it goes against.
+        anchor: u64,
+        /// Which side of `anchor`.
+        place: StackPlace,
+    },
+    /// Say what of its frame the caller's own top-level window `window_id`
+    /// supports; until it does, everything. Restatable.
+    SetFurniture {
+        /// The caller's own top-level window.
+        window_id: u64,
+        /// What it supports.
+        furniture: WindowFurniture,
+    },
+    /// Give the caller's own top-level window, or framed attached window,
+    /// `window_id` the scroll bars `bars` declares, drawn and worked by the
+    /// window manager, or none where it declares neither axis. Nothing
+    /// scrolls by itself: each scroll the user asks for is told with
+    /// [`WindowEvent::ScrollRequested`], and the window restates its bars
+    /// where it scrolled.
+    SetScrollBars {
+        /// The caller's own top-level or framed attached window.
+        window_id: u64,
+        /// The bars.
+        bars: ScrollBars,
+    },
+    /// Put the caller's own attached window `window_id`
+    /// ([`Self::CreateAttached`]) `offset_x` across and `offset_y` down from
+    /// the client origin of the window it is attached to, in physical
+    /// pixels. Exactly there: an attached window is kept on screen by
+    /// nothing but its parent.
+    PlaceAttached {
+        /// The caller's own attached window.
+        window_id: u64,
+        /// Its client's left from the parent's client origin, within
+        /// [`ATTACHED_OFFSET_MOST`] either side.
+        offset_x: i32,
+        /// Its client's top from the parent's client origin, within
+        /// [`ATTACHED_OFFSET_MOST`] either side.
+        offset_y: i32,
     },
     /// Ask for window `window_id` to be put into `state` — the app's half
     /// of exclusive fullscreen, and the only way a window reaches
@@ -4073,6 +4387,18 @@ const OP_PLACE_LAYER: u16 = 20;
 const OP_TAKE_TERRAIN: u16 = 21;
 /// Wire operation of [`WindowRequest::SetSizing`].
 const OP_SET_SIZING: u16 = 22;
+/// Wire operation of [`WindowRequest::MoveWindow`].
+const OP_MOVE_WINDOW: u16 = 63;
+/// Wire operation of [`WindowRequest::RestackWindow`].
+const OP_RESTACK_WINDOW: u16 = 64;
+/// Wire operation of [`WindowRequest::SetScrollBars`].
+const OP_SET_SCROLL_BARS: u16 = 65;
+/// Wire operation of [`WindowRequest::SetFurniture`].
+const OP_SET_FURNITURE: u16 = 66;
+/// Wire operation discriminant of [`WindowRequest::CreateAttached`].
+const OP_CREATE_ATTACHED: u16 = 67;
+/// Wire operation of [`WindowRequest::PlaceAttached`].
+const OP_PLACE_ATTACHED: u16 = 68;
 /// Wire operation discriminant of [`WindowRequest::QueryWallpapers`].
 const OP_QUERY_WALLPAPERS: u16 = 23;
 /// Wire operation discriminant of [`WindowRequest::RenderPreview`].
@@ -4467,8 +4793,8 @@ const fn hand_over_wire_len(path: usize, name: usize) -> usize {
 const HAND_OVER_MAX_WIRE_LEN: usize =
     hand_over_wire_len(HAND_OVER_RUN_PATH_MAX, crate::FS_NAME_MAX);
 
-/// Byte offset of the tail every transient — a popup or a tool window —
-/// carries after the surface prologue: the parent window id (8), then the
+/// Byte offset of the tail every placed transient — a popup, a tool window
+/// or an attached window — carries after the surface prologue: the parent window id (8), then the
 /// two signed placement offsets (4 each).
 const TRANSIENT_PARENT_OFFSET: usize = SURFACE_PROLOGUE_END;
 /// Byte offset of a transient's horizontal placement offset.
@@ -4493,6 +4819,10 @@ const TOOL_TITLE_LEN_OFFSET: usize = TOOL_CARRY_OFFSET + 4;
 const TOOL_SIZING_OFFSET: usize = TOOL_TITLE_LEN_OFFSET + 1 + WINDOW_TITLE_MAX;
 /// Encoded size of a [`WindowRequest::CreateTool`].
 const CREATE_TOOL_WIRE_LEN: usize = TOOL_SIZING_OFFSET + SIZING_WIRE_LEN;
+/// Byte offset of a [`WindowRequest::CreateAttached`]'s framed flag, after
+/// the transient tail, and its encoded size.
+const ATTACHED_FRAMED_OFFSET: usize = TRANSIENT_END;
+const CREATE_ATTACHED_WIRE_LEN: usize = ATTACHED_FRAMED_OFFSET + 1;
 
 /// Byte offset of a [`WindowRequest::CreateDialog`]'s owner window id, after
 /// the surface prologue.
@@ -4556,6 +4886,40 @@ const SIZING_MAX_HEIGHT: usize = SIZING_MAX_WIDTH + 4;
 const SET_SIZING_OFFSET: usize = 16;
 /// Encoded size of a [`WindowRequest::SetSizing`].
 const SET_SIZING_WIRE_LEN: usize = SET_SIZING_OFFSET + SIZING_WIRE_LEN;
+
+/// Byte offsets of the two signed values after the window id of a
+/// [`WindowRequest::MoveWindow`] (its distances) or a
+/// [`WindowRequest::PlaceAttached`] (its offset), and the encoded size both
+/// share.
+const WINDOW_PAIR_X: usize = 16;
+const WINDOW_PAIR_Y: usize = WINDOW_PAIR_X + 4;
+const WINDOW_PAIR_WIRE_LEN: usize = WINDOW_PAIR_Y + 4;
+
+/// Byte offsets of a [`WindowRequest::RestackWindow`]'s anchor and place,
+/// after the window id, and its encoded size.
+const RESTACK_ANCHOR: usize = 16;
+const RESTACK_PLACE: usize = RESTACK_ANCHOR + 8;
+const RESTACK_WIRE_LEN: usize = RESTACK_PLACE + 1;
+
+/// Byte offset of a [`WindowRequest::SetFurniture`]'s furniture, and its
+/// encoded size.
+const FURNITURE_AT: usize = 16;
+const FURNITURE_WIRE_LEN: usize = FURNITURE_AT + 1;
+
+/// Byte offsets of a [`WindowRequest::SetScrollBars`]'s place, the axes it
+/// declares, each axis's span (its content, offset and line), and its
+/// encoded size.
+const SCROLL_BARS_PLACE: usize = 16;
+const SCROLL_BARS_AXES: usize = SCROLL_BARS_PLACE + 1;
+const SCROLL_BARS_VERTICAL: usize = 24;
+const SCROLL_BARS_HORIZONTAL: usize = SCROLL_BARS_VERTICAL + SCROLL_SPAN_LEN;
+const SCROLL_SPAN_LEN: usize = 20;
+const SCROLL_BARS_WIRE_LEN: usize = SCROLL_BARS_HORIZONTAL + SCROLL_SPAN_LEN;
+/// The axes bits of a [`WindowRequest::SetScrollBars`], and the bit saying a
+/// held step repeats.
+const SCROLL_BARS_HAS_VERTICAL: u8 = 1;
+const SCROLL_BARS_HAS_HORIZONTAL: u8 = 2;
+const SCROLL_BARS_REPEATS: u8 = 4;
 
 /// Byte offset of a [`WindowRequest::SetSizeState`]'s state, immediately
 /// after the window id it addresses.
@@ -4857,6 +5221,7 @@ impl WindowRequest {
             Self::Create { .. } => CREATE_WIRE_LEN,
             Self::CreatePopup { .. } => CREATE_POPUP_WIRE_LEN,
             Self::CreateTool { .. } => CREATE_TOOL_WIRE_LEN,
+            Self::CreateAttached { .. } => CREATE_ATTACHED_WIRE_LEN,
             Self::CreateDialog { .. } => CREATE_DIALOG_WIRE_LEN,
             Self::Present { ref damage, .. } => PRESENT_WIRE_LEN + damage.len() * PRESENT_RECT_LEN,
             Self::Close { .. }
@@ -4916,6 +5281,10 @@ impl WindowRequest {
             Self::Resize { .. } => RESIZE_WIRE_LEN,
             Self::SetTitle { .. } => SET_TITLE_WIRE_LEN,
             Self::SetSizing { .. } => SET_SIZING_WIRE_LEN,
+            Self::MoveWindow { .. } | Self::PlaceAttached { .. } => WINDOW_PAIR_WIRE_LEN,
+            Self::RestackWindow { .. } => RESTACK_WIRE_LEN,
+            Self::SetScrollBars { .. } => SCROLL_BARS_WIRE_LEN,
+            Self::SetFurniture { .. } => FURNITURE_WIRE_LEN,
             Self::SetSizeState { .. } => SET_SIZE_STATE_WIRE_LEN,
             Self::SetCursor { .. } => SET_CURSOR_WIRE_LEN,
             Self::SetKeyboardMode { .. } | Self::LockPointer { .. } => SEAT_SETTING_WIRE_LEN,
@@ -5018,6 +5387,24 @@ impl WindowRequest {
                 view: Some(view),
                 ..
             } => view.check_in(width_px, height_px, stride_bytes, format),
+            Self::CreateAttached {
+                offset_x, offset_y, ..
+            }
+            | Self::PlaceAttached {
+                offset_x, offset_y, ..
+            } if !attached_offset_in_range(offset_x, offset_y) => Err(Errno::OutOfRange),
+            Self::SetScrollBars { bars, .. }
+                if !bars
+                    .vertical
+                    .iter()
+                    .chain(bars.horizontal.iter())
+                    .all(ScrollSpan::is_well_formed) =>
+            {
+                Err(Errno::OutOfRange)
+            }
+            Self::RestackWindow {
+                window_id, anchor, ..
+            } if window_id == anchor => Err(Errno::OutOfRange),
             _ => Ok(()),
         }
     }
@@ -5029,6 +5416,7 @@ impl WindowRequest {
             Self::Create { .. } => OP_CREATE,
             Self::CreatePopup { .. } => OP_CREATE_POPUP,
             Self::CreateTool { .. } => OP_CREATE_TOOL,
+            Self::CreateAttached { .. } => OP_CREATE_ATTACHED,
             Self::CreateDialog { .. } => OP_CREATE_DIALOG,
             Self::Present { .. } => OP_PRESENT,
             Self::Close { .. } => OP_CLOSE,
@@ -5050,6 +5438,11 @@ impl WindowRequest {
             Self::Resize { .. } => OP_RESIZE,
             Self::SetTitle { .. } => OP_SET_TITLE,
             Self::SetSizing { .. } => OP_SET_SIZING,
+            Self::MoveWindow { .. } => OP_MOVE_WINDOW,
+            Self::RestackWindow { .. } => OP_RESTACK_WINDOW,
+            Self::SetScrollBars { .. } => OP_SET_SCROLL_BARS,
+            Self::SetFurniture { .. } => OP_SET_FURNITURE,
+            Self::PlaceAttached { .. } => OP_PLACE_ATTACHED,
             Self::SetSizeState { .. } => OP_SET_SIZE_STATE,
             Self::SetCursor { .. } => OP_SET_CURSOR,
             Self::SetKeyboardMode { .. } => OP_SET_KEYBOARD_MODE,
@@ -5199,12 +5592,75 @@ impl WindowRequest {
         }
     }
 
+    /// Write a move's, a restack's, a scroll bars' or a furniture's operand
+    /// block. A no-op for any other request.
+    fn write_placement_operands(&self, out: &mut [u8]) {
+        match *self {
+            Self::SetFurniture {
+                window_id,
+                furniture,
+            } => {
+                put_u64(out, 8, window_id);
+                out[FURNITURE_AT] = furniture.wire();
+            }
+            Self::SetScrollBars { window_id, bars } => {
+                put_u64(out, 8, window_id);
+                out[SCROLL_BARS_PLACE] = bars.place.wire();
+                let mut axes = 0;
+                for (span, at, bit) in [
+                    (
+                        bars.vertical,
+                        SCROLL_BARS_VERTICAL,
+                        SCROLL_BARS_HAS_VERTICAL,
+                    ),
+                    (
+                        bars.horizontal,
+                        SCROLL_BARS_HORIZONTAL,
+                        SCROLL_BARS_HAS_HORIZONTAL,
+                    ),
+                ] {
+                    if let Some(span) = span {
+                        axes |= bit;
+                        put_u64(out, at, span.content);
+                        put_u64(out, at + 8, span.offset);
+                        put_u32(out, at + 16, span.line);
+                    }
+                }
+                out[SCROLL_BARS_AXES] = axes | if bars.repeats { SCROLL_BARS_REPEATS } else { 0 };
+            }
+            Self::MoveWindow {
+                window_id,
+                dx: x,
+                dy: y,
+            }
+            | Self::PlaceAttached {
+                window_id,
+                offset_x: x,
+                offset_y: y,
+            } => {
+                put_u64(out, 8, window_id);
+                put_i32(out, WINDOW_PAIR_X, x);
+                put_i32(out, WINDOW_PAIR_Y, y);
+            }
+            Self::RestackWindow {
+                window_id,
+                anchor,
+                place,
+            } => {
+                put_u64(out, 8, window_id);
+                put_u64(out, RESTACK_ANCHOR, anchor);
+                out[RESTACK_PLACE] = place.wire();
+            }
+            _ => {}
+        }
+    }
+
     /// Write `self`'s operand block into the already-headed frame `out`,
     /// which is exactly [`wire_len`](Self::wire_len) bytes long.
     fn write_operands(&self, out: &mut [u8]) {
         match *self {
             Self::Create { .. } => self.write_create_operands(out),
-            Self::CreatePopup { .. } | Self::CreateTool { .. } => {
+            Self::CreatePopup { .. } | Self::CreateTool { .. } | Self::CreateAttached { .. } => {
                 self.write_transient_operands(out);
             }
             Self::CreateDialog { .. } => self.write_dialog_operands(out),
@@ -5266,6 +5722,13 @@ impl WindowRequest {
             } => {
                 put_u64(out, 8, window_id);
                 put_u64(out, 16, location);
+            }
+            Self::MoveWindow { .. }
+            | Self::RestackWindow { .. }
+            | Self::SetScrollBars { .. }
+            | Self::SetFurniture { .. }
+            | Self::PlaceAttached { .. } => {
+                self.write_placement_operands(out);
             }
             Self::SetSizing { .. }
             | Self::SetSizeState { .. }
@@ -5463,8 +5926,8 @@ impl WindowRequest {
         }
     }
 
-    /// The surface, parent and placement a popup or a tool window opens
-    /// with, or `None` for any other request.
+    /// The surface, parent and placement a popup, a tool window or an
+    /// attached window opens with, or `None` for any other request.
     const fn transient(&self) -> Option<Transient> {
         match *self {
             Self::CreatePopup {
@@ -5481,6 +5944,20 @@ impl WindowRequest {
                 offset_y,
             }
             | Self::CreateTool {
+                window_id,
+                parent_window_id,
+                shm_handle,
+                event_endpoint,
+                frame_count,
+                width_px,
+                height_px,
+                stride_bytes,
+                format,
+                offset_x,
+                offset_y,
+                ..
+            }
+            | Self::CreateAttached {
                 window_id,
                 parent_window_id,
                 shm_handle,
@@ -5514,23 +5991,27 @@ impl WindowRequest {
     }
 
     /// Write a transient's operand block: what every transient opens with,
-    /// then a tool window's carry and title. A no-op for any other request.
+    /// then a tool window's carry and title or an attached window's framing.
+    /// A no-op for any other request.
     fn write_transient_operands(&self, out: &mut [u8]) {
         let Some(transient) = self.transient() else {
             return;
         };
         transient.write_to(out);
-        if let Self::CreateTool {
-            carry,
-            title,
-            sizing,
-            ..
-        } = *self
-        {
-            out[TOOL_CARRY_FLAG_OFFSET] = u8::from(carry.is_some());
-            put_u32(out, TOOL_CARRY_OFFSET, carry.unwrap_or(0));
-            encode_title(out, TOOL_TITLE_LEN_OFFSET, &title);
-            write_sizing(out, TOOL_SIZING_OFFSET, sizing);
+        match *self {
+            Self::CreateTool {
+                carry,
+                title,
+                sizing,
+                ..
+            } => {
+                out[TOOL_CARRY_FLAG_OFFSET] = u8::from(carry.is_some());
+                put_u32(out, TOOL_CARRY_OFFSET, carry.unwrap_or(0));
+                encode_title(out, TOOL_TITLE_LEN_OFFSET, &title);
+                write_sizing(out, TOOL_SIZING_OFFSET, sizing);
+            }
+            Self::CreateAttached { framed, .. } => out[ATTACHED_FRAMED_OFFSET] = u8::from(framed),
+            _ => {}
         }
     }
 
@@ -5667,9 +6148,9 @@ impl WindowRequest {
         let op = read_u16(bytes, 6);
         match op {
             OP_CREATE => read_create(bytes),
-            OP_CREATE_POPUP => read_create_popup(bytes),
-            OP_CREATE_TOOL => read_create_tool(bytes),
-            OP_CREATE_DIALOG => read_create_dialog(bytes),
+            OP_CREATE_POPUP | OP_CREATE_TOOL | OP_CREATE_DIALOG | OP_CREATE_ATTACHED => {
+                read_create_transient(op, bytes)
+            }
             OP_PRESENT => read_present(bytes),
             OP_CLOSE => {
                 exact_len(bytes, WINDOW_ID_WIRE_LEN)?;
@@ -5701,6 +6182,7 @@ impl WindowRequest {
             OP_RESIZE => read_resize(bytes),
             OP_SET_TITLE => read_set_title(bytes),
             OP_SET_SIZING => read_set_sizing(bytes),
+            op if is_placement_op(op) => read_placement(op, bytes),
             OP_SET_SIZE_STATE => read_set_size_state(bytes),
             OP_SET_CURSOR | OP_SET_KEYBOARD_MODE | OP_LOCK_POINTER | OP_SET_CLIPBOARD
             | OP_GET_CLIPBOARD | OP_ACTIVATE_WINDOW => read_input_request(op, bytes),
@@ -6629,6 +7111,134 @@ fn read_set_tooltip(bytes: &[u8]) -> Result<WindowRequest, Errno> {
     })
 }
 
+/// Decode a [`WindowRequest::MoveWindow`].
+fn read_move_window(bytes: &[u8]) -> Result<WindowRequest, Errno> {
+    exact_len(bytes, WINDOW_PAIR_WIRE_LEN)?;
+    Ok(WindowRequest::MoveWindow {
+        window_id: nonzero_id(read_u64(bytes, 8))?,
+        dx: read_i32(bytes, WINDOW_PAIR_X),
+        dy: read_i32(bytes, WINDOW_PAIR_Y),
+    })
+}
+
+/// Decode a [`WindowRequest::PlaceAttached`]: any offset is a place.
+fn read_place_attached(bytes: &[u8]) -> Result<WindowRequest, Errno> {
+    exact_len(bytes, WINDOW_PAIR_WIRE_LEN)?;
+    let window_id = nonzero_id(read_u64(bytes, 8))?;
+    let (offset_x, offset_y) = (
+        read_i32(bytes, WINDOW_PAIR_X),
+        read_i32(bytes, WINDOW_PAIR_Y),
+    );
+    if !attached_offset_in_range(offset_x, offset_y) {
+        return Err(Errno::OutOfRange);
+    }
+    Ok(WindowRequest::PlaceAttached {
+        window_id,
+        offset_x,
+        offset_y,
+    })
+}
+
+/// Whether an attached window's offset lies within [`ATTACHED_OFFSET_MOST`]
+/// on both axes.
+const fn attached_offset_in_range(offset_x: i32, offset_y: i32) -> bool {
+    offset_x.unsigned_abs() <= ATTACHED_OFFSET_MOST.unsigned_abs()
+        && offset_y.unsigned_abs() <= ATTACHED_OFFSET_MOST.unsigned_abs()
+}
+
+/// Decode a [`WindowRequest::RestackWindow`]: a window put against itself is
+/// refused.
+fn read_restack_window(bytes: &[u8]) -> Result<WindowRequest, Errno> {
+    exact_len(bytes, RESTACK_WIRE_LEN)?;
+    let window_id = nonzero_id(read_u64(bytes, 8))?;
+    let anchor = nonzero_id(read_u64(bytes, RESTACK_ANCHOR))?;
+    if anchor == window_id {
+        return Err(Errno::OutOfRange);
+    }
+    Ok(WindowRequest::RestackWindow {
+        window_id,
+        anchor,
+        place: StackPlace::from_wire(bytes[RESTACK_PLACE])?,
+    })
+}
+
+/// Whether wire operation `op` places or furnishes a window.
+const fn is_placement_op(op: u16) -> bool {
+    matches!(
+        op,
+        OP_MOVE_WINDOW
+            | OP_RESTACK_WINDOW
+            | OP_SET_SCROLL_BARS
+            | OP_SET_FURNITURE
+            | OP_PLACE_ATTACHED
+    )
+}
+
+/// Decode a request that places or furnishes a window, `op` its operation.
+fn read_placement(op: u16, bytes: &[u8]) -> Result<WindowRequest, Errno> {
+    match op {
+        OP_MOVE_WINDOW => read_move_window(bytes),
+        OP_RESTACK_WINDOW => read_restack_window(bytes),
+        OP_SET_SCROLL_BARS => read_set_scroll_bars(bytes),
+        OP_PLACE_ATTACHED => read_place_attached(bytes),
+        _ => read_set_furniture(bytes),
+    }
+}
+
+/// Decode a [`WindowRequest::SetFurniture`].
+fn read_set_furniture(bytes: &[u8]) -> Result<WindowRequest, Errno> {
+    exact_len(bytes, FURNITURE_WIRE_LEN)?;
+    Ok(WindowRequest::SetFurniture {
+        window_id: nonzero_id(read_u64(bytes, 8))?,
+        furniture: WindowFurniture::from_wire(bytes[FURNITURE_AT])?,
+    })
+}
+
+/// Decode a [`WindowRequest::SetScrollBars`]: an axis it does not declare
+/// carries nothing, and one it does scrolls a line of something and shows
+/// from within its content.
+fn read_set_scroll_bars(bytes: &[u8]) -> Result<WindowRequest, Errno> {
+    exact_len(bytes, SCROLL_BARS_WIRE_LEN)?;
+    let window_id = nonzero_id(read_u64(bytes, 8))?;
+    let place = ScrollBarPlace::from_wire(bytes[SCROLL_BARS_PLACE])?;
+    let axes = bytes[SCROLL_BARS_AXES];
+    if axes & !(SCROLL_BARS_HAS_VERTICAL | SCROLL_BARS_HAS_HORIZONTAL | SCROLL_BARS_REPEATS) != 0
+        || bytes[SCROLL_BARS_AXES + 1..SCROLL_BARS_VERTICAL]
+            .iter()
+            .any(|&byte| byte != 0)
+    {
+        return Err(Errno::OutOfRange);
+    }
+    let span = |at: usize, bit: u8| -> Result<Option<ScrollSpan>, Errno> {
+        let field = &bytes[at..at + SCROLL_SPAN_LEN];
+        if axes & bit == 0 {
+            return if field.iter().all(|&byte| byte == 0) {
+                Ok(None)
+            } else {
+                Err(Errno::OutOfRange)
+            };
+        }
+        let span = ScrollSpan {
+            content: read_u64(bytes, at),
+            offset: read_u64(bytes, at + 8),
+            line: read_u32(bytes, at + 16),
+        };
+        if !span.is_well_formed() {
+            return Err(Errno::OutOfRange);
+        }
+        Ok(Some(span))
+    };
+    Ok(WindowRequest::SetScrollBars {
+        window_id,
+        bars: ScrollBars {
+            place,
+            vertical: span(SCROLL_BARS_VERTICAL, SCROLL_BARS_HAS_VERTICAL)?,
+            horizontal: span(SCROLL_BARS_HORIZONTAL, SCROLL_BARS_HAS_HORIZONTAL)?,
+            repeats: axes & SCROLL_BARS_REPEATS != 0,
+        },
+    })
+}
+
 /// Decode a [`WindowRequest::SetSizing`]: the window whose range is
 /// restated and the range itself, refused on the same terms a `Create`'s is.
 fn read_set_sizing(bytes: &[u8]) -> Result<WindowRequest, Errno> {
@@ -7178,10 +7788,10 @@ const fn crossed_sizing(sizing: WindowSizing) -> bool {
         || crossed(sizing.min_height_px(), sizing.max_height_px())
 }
 
-/// What a [`WindowRequest::CreatePopup`] and a [`WindowRequest::CreateTool`]
-/// both open with: the surface prologue and frame layout every
-/// surface-opening request carries, the parent the transient hangs from, and
-/// its offset from that parent's client origin.
+/// What a [`WindowRequest::CreatePopup`], a [`WindowRequest::CreateTool`] and
+/// a [`WindowRequest::CreateAttached`] all open with: the surface prologue and
+/// frame layout every surface-opening request carries, the parent the
+/// transient hangs from, and its offset from that parent's client origin.
 struct Transient {
     parent_window_id: u64,
     surface: SurfaceOperands,
@@ -7200,8 +7810,9 @@ impl Transient {
 
 /// Decode what every transient opens with, failing closed exactly as
 /// `Create` does — a reserved endpoint or a bad geometry — and on a zero
-/// parent window id. The offsets are unconstrained: the session clamps a
-/// transient onto the screen, so any offset is a legitimate request.
+/// parent window id. The offsets are not bounded here: the session clamps a
+/// popup or tool window onto the screen, and an attached window's decoder
+/// bounds its own.
 fn read_transient(bytes: &[u8]) -> Result<Transient, Errno> {
     let surface = read_surface_operands(bytes)?;
     let parent_window_id = nonzero_id(read_u64(bytes, TRANSIENT_PARENT_OFFSET))?;
@@ -7238,6 +7849,16 @@ fn read_take_app_bar_text(bytes: &[u8]) -> Result<WindowRequest, Errno> {
         item,
         revision: read_u32(bytes, 10),
     })
+}
+
+/// Decode a request that opens a transient of a window, `op` its operation.
+fn read_create_transient(op: u16, bytes: &[u8]) -> Result<WindowRequest, Errno> {
+    match op {
+        OP_CREATE_POPUP => read_create_popup(bytes),
+        OP_CREATE_TOOL => read_create_tool(bytes),
+        OP_CREATE_DIALOG => read_create_dialog(bytes),
+        _ => read_create_attached(bytes),
+    }
 }
 
 /// Decode the operands of a [`WindowRequest::CreatePopup`]: what every
@@ -7312,6 +7933,40 @@ fn read_create_tool(bytes: &[u8]) -> Result<WindowRequest, Errno> {
         carry,
         title: decode_title(bytes, TOOL_TITLE_LEN_OFFSET)?,
         sizing: read_sizing(bytes, TOOL_SIZING_OFFSET)?,
+    })
+}
+
+/// Decode the operands of a [`WindowRequest::CreateAttached`]: what every
+/// transient opens with, then its framing.
+fn read_create_attached(bytes: &[u8]) -> Result<WindowRequest, Errno> {
+    exact_len(bytes, CREATE_ATTACHED_WIRE_LEN)?;
+    let Transient {
+        parent_window_id,
+        surface:
+            SurfaceOperands {
+                window_id,
+                shm_handle,
+                event_endpoint,
+                layout,
+            },
+        offset: (offset_x, offset_y),
+    } = read_transient(bytes)?;
+    if !attached_offset_in_range(offset_x, offset_y) {
+        return Err(Errno::OutOfRange);
+    }
+    Ok(WindowRequest::CreateAttached {
+        window_id,
+        parent_window_id,
+        shm_handle,
+        event_endpoint,
+        frame_count: layout.frame_count,
+        width_px: layout.width_px,
+        height_px: layout.height_px,
+        stride_bytes: layout.stride_bytes,
+        format: layout.format,
+        offset_x,
+        offset_y,
+        framed: flag_at(bytes, ATTACHED_FRAMED_OFFSET)?,
     })
 }
 
@@ -10596,6 +11251,12 @@ const EV_DOCUMENTS_FOLDER: u16 = 38;
 const EV_DOCUMENTS_FOLDER_REFUSED: u16 = 39;
 /// Wire event discriminant of [`WindowEvent::FramePresented`].
 const EV_FRAME_PRESENTED: u16 = 40;
+/// Wire event discriminant of [`WindowEvent::Moved`].
+const EV_MOVED: u16 = 41;
+/// Wire event discriminant of [`WindowEvent::Restacked`].
+const EV_RESTACKED: u16 = 42;
+/// Wire event discriminant of [`WindowEvent::ScrollRequested`].
+const EV_SCROLL_REQUESTED: u16 = 43;
 
 /// Wire pointer-action discriminant of [`PointerAction::Moved`].
 const PTR_MOVED: u16 = 0;
@@ -11019,6 +11680,42 @@ pub enum WindowEvent {
         /// The keyboard modifiers held, so a wheel can be qualified by one
         /// (Ctrl to zoom) without the app shadowing the seat's modifier state.
         modifiers: Modifiers,
+    },
+    /// The user or the window manager moved top-level window `window_id`
+    /// `dx` across and `dy` down in physical pixels: never its owner's own
+    /// [`WindowRequest::MoveWindow`], and never its place.
+    Moved {
+        /// The window moved.
+        window_id: u64,
+        /// The distance across, rightwards.
+        dx: i32,
+        /// The distance down.
+        dy: i32,
+    },
+    /// Where top-level window `window_id` stands among its owner's own
+    /// top-level windows changed. Every change is told, so the latest report
+    /// of each window says where it stands; another application's windows
+    /// are never counted.
+    Restacked {
+        /// The window.
+        window_id: u64,
+        /// How many of its owner's top-level windows stand in front of it.
+        depth: u32,
+        /// It was itself put somewhere — by the user, the window manager or
+        /// its owner — rather than its owner's other windows moving around
+        /// it.
+        moved: bool,
+    },
+    /// The user asked window `window_id`'s scroll bar along `axis` for
+    /// `request`. The window scrolls by restating its bars
+    /// ([`WindowRequest::SetScrollBars`]), or stays where it is.
+    ScrollRequested {
+        /// The window.
+        window_id: u64,
+        /// Which bar.
+        axis: ScrollAxis,
+        /// What was asked.
+        request: ScrollRequest,
     },
     /// The pointer locked to the window ([`WindowRequest::LockPointer`])
     /// moved: its displacement in the device's own counts, unscaled and
@@ -11456,6 +12153,9 @@ impl WindowEvent {
             | Self::Scrolled { window_id, .. }
             | Self::Pinch { window_id, .. }
             | Self::PointerMotion { window_id, .. }
+            | Self::Moved { window_id, .. }
+            | Self::Restacked { window_id, .. }
+            | Self::ScrollRequested { window_id, .. }
             | Self::PointerLock { window_id, .. }
             | Self::Shown { window_id, .. }
             | Self::FramePresented { window_id, .. }
@@ -11571,6 +12271,9 @@ impl WindowEvent {
             Self::PointerMotion { .. } | Self::PointerLock { .. } | Self::Shown { .. } => {
                 self.write_locked(&mut out);
             }
+            Self::Moved { .. } | Self::Restacked { .. } | Self::ScrollRequested { .. } => {
+                self.write_placement(&mut out);
+            }
             Self::CloseRequested { .. } => {
                 put_u16(&mut out, 6, EV_CLOSE_REQUESTED);
             }
@@ -11620,6 +12323,31 @@ impl WindowEvent {
             }
         }
         out
+    }
+
+    /// Write a move's or a restack's own operand block into the
+    /// already-headed frame `out`. A no-op for any other event.
+    fn write_placement(&self, out: &mut [u8; Self::WIRE_LEN]) {
+        match *self {
+            Self::Moved { dx, dy, .. } => {
+                put_u16(out, 6, EV_MOVED);
+                put_i32(out, 16, dx);
+                put_i32(out, 20, dy);
+            }
+            Self::Restacked { depth, moved, .. } => {
+                put_u16(out, 6, EV_RESTACKED);
+                put_u32(out, 16, depth);
+                out[20] = u8::from(moved);
+            }
+            Self::ScrollRequested { axis, request, .. } => {
+                put_u16(out, 6, EV_SCROLL_REQUESTED);
+                out[16] = axis.wire();
+                let (kind, offset) = request.wire();
+                out[17] = kind;
+                put_u64(out, 24, offset);
+            }
+            _ => {}
+        }
     }
 
     /// Write a menu answer's own operand block into the already-headed frame
@@ -11740,6 +12468,9 @@ impl WindowEvent {
             }
             EV_POINTER => read_pointer_event(window_id, bytes),
             EV_POINTER_MOTION => read_pointer_motion(window_id, bytes),
+            EV_MOVED => read_moved(window_id, bytes),
+            EV_RESTACKED => read_restacked(window_id, bytes),
+            EV_SCROLL_REQUESTED => read_scroll_requested(window_id, bytes),
             EV_POINTER_LOCK | EV_SHOWN => read_flag_event(kind, window_id, bytes),
             EV_FRAME_PRESENTED => read_frame_presented(window_id, bytes),
             EV_FILE_PICKED | EV_SUBTREE_PICKED | EV_FOLDER_PICKED => {
@@ -12357,6 +13088,42 @@ fn read_pointer_event(window_id: u64, bytes: &[u8]) -> Result<WindowEvent, Errno
     })
 }
 
+/// Decode window `window_id`'s [`WindowEvent::ScrollRequested`]: only a
+/// scroll to an offset carries one.
+fn read_scroll_requested(window_id: u64, bytes: &[u8]) -> Result<WindowEvent, Errno> {
+    event_reserved_zero(bytes, 32)?;
+    if bytes[18..24].iter().any(|&byte| byte != 0) {
+        return Err(Errno::BadMagic);
+    }
+    let axis = ScrollAxis::from_wire(bytes[16])?;
+    let request = ScrollRequest::from_wire(bytes[17], read_u64(bytes, 24))?;
+    Ok(WindowEvent::ScrollRequested {
+        window_id,
+        axis,
+        request,
+    })
+}
+
+/// Decode window `window_id`'s [`WindowEvent::Restacked`].
+fn read_restacked(window_id: u64, bytes: &[u8]) -> Result<WindowEvent, Errno> {
+    event_reserved_zero(bytes, 21)?;
+    Ok(WindowEvent::Restacked {
+        window_id,
+        depth: read_u32(bytes, 16),
+        moved: flag_at(bytes, 20)?,
+    })
+}
+
+/// Decode window `window_id`'s [`WindowEvent::Moved`].
+fn read_moved(window_id: u64, bytes: &[u8]) -> Result<WindowEvent, Errno> {
+    event_reserved_zero(bytes, 24)?;
+    Ok(WindowEvent::Moved {
+        window_id,
+        dx: read_i32(bytes, 16),
+        dy: read_i32(bytes, 20),
+    })
+}
+
 /// Byte offset of a [`WindowEvent::PointerMotion`]'s modifier bits, after its
 /// two displacements; zero bytes follow them up to its time.
 const POINTER_MOTION_MODIFIERS_OFFSET: usize = 24;
@@ -12606,7 +13373,6 @@ fn flag_at(bytes: &[u8], at: usize) -> Result<bool, Errno> {
 mod tests {
     extern crate alloc;
 
-    use super::DocumentsRefusal;
     use super::{
         app_bar_wire_len, decode_clipboard_reply, decode_connect_reply, decode_cursor_sets_reply,
         decode_drag_spot_reply, decode_drop_target_reply, decode_hand_over_reply,
@@ -12677,6 +13443,10 @@ mod tests {
         WINDOW_OFFERED_ITEMS_REPLY_MAX, WINDOW_OPEN_TARGET_REPLY_MAX, WINDOW_PANE_NAME_MAX,
         WINDOW_PICKED_NAME_REPLY_MAX, WINDOW_PREVIEW_MAX_SIDE, WINDOW_REQUEST_MAGIC,
         WINDOW_TERRAIN_REPLY_MAX, WINDOW_TITLE_MAX, WINDOW_WALLPAPERS_REPLY_MAX,
+    };
+    use super::{
+        DocumentsRefusal, ScrollAxis, ScrollBarPlace, ScrollBars, ScrollRequest, ScrollSpan,
+        StackPlace, WindowFurniture,
     };
 
     /// Where an open's titled menu block lays its fields out.
@@ -12897,6 +13667,24 @@ mod tests {
             carry,
             title: WindowTitle::new("Colour").expect("a title"),
             sizing,
+        }
+    }
+
+    /// A window attached to window 3, `framed` or borderless.
+    fn sample_create_attached(framed: bool) -> WindowRequest {
+        WindowRequest::CreateAttached {
+            window_id: super::object_id(4, 5),
+            parent_window_id: 3,
+            shm_handle: 7,
+            event_endpoint: 0x900d,
+            frame_count: 2,
+            width_px: 300,
+            height_px: 40,
+            stride_bytes: 1200,
+            format: DisplayFormat::Bgra8888,
+            offset_x: -8,
+            offset_y: -super::ATTACHED_OFFSET_MOST,
+            framed,
         }
     }
 
@@ -13375,6 +14163,8 @@ mod tests {
         visit(sample_create_tool(Some(179), TOOL_RANGE));
         visit(sample_create_dialog(super::DialogModality::Modeless));
         visit(sample_create_dialog(super::DialogModality::OwnerModal));
+        visit(sample_create_attached(false));
+        visit(sample_create_attached(true));
     }
 
     /// Visit one of every operation the request codec encodes, including the
@@ -13428,6 +14218,46 @@ mod tests {
         });
     }
 
+    /// Every request that places a window or declares its scroll bars.
+    fn each_placement_request(visit: &mut impl FnMut(WindowRequest)) {
+        visit(WindowRequest::MoveWindow {
+            window_id: 3,
+            dx: -40,
+            dy: i32::MAX,
+        });
+        visit(WindowRequest::RestackWindow {
+            window_id: 3,
+            anchor: 4,
+            place: StackPlace::InFront,
+        });
+        visit(WindowRequest::RestackWindow {
+            window_id: 4,
+            anchor: 3,
+            place: StackPlace::Behind,
+        });
+        for bars in sample_scroll_bars() {
+            visit(WindowRequest::SetScrollBars { window_id: 3, bars });
+        }
+        for furniture in [
+            WindowFurniture::ALL,
+            WindowFurniture {
+                closes: false,
+                minimizes: true,
+                titled: false,
+            },
+        ] {
+            visit(WindowRequest::SetFurniture {
+                window_id: 3,
+                furniture,
+            });
+        }
+        visit(WindowRequest::PlaceAttached {
+            window_id: 5,
+            offset_x: -super::ATTACHED_OFFSET_MOST,
+            offset_y: 7,
+        });
+    }
+
     fn each_request(mut visit: impl FnMut(WindowRequest)) {
         each_opening_request(&mut visit);
         visit(sample_present());
@@ -13459,6 +14289,7 @@ mod tests {
             window_id: 3,
             sizing: WindowSizing::Fixed,
         });
+        each_placement_request(&mut visit);
         visit(WindowRequest::SetSizing {
             window_id: 3,
             sizing: WindowSizing::Resizable {
@@ -15434,6 +16265,35 @@ mod tests {
         );
     }
 
+    /// Scroll bars of each shape: both axes, one, and none.
+    fn sample_scroll_bars() -> [ScrollBars; 3] {
+        let span = |content, offset, line| ScrollSpan {
+            content,
+            offset,
+            line,
+        };
+        [
+            ScrollBars {
+                place: ScrollBarPlace::Beside,
+                vertical: Some(span(4000, 120, 16)),
+                horizontal: Some(span(u64::MAX, u64::MAX, u32::MAX)),
+                repeats: true,
+            },
+            ScrollBars {
+                place: ScrollBarPlace::Over,
+                vertical: None,
+                horizontal: Some(span(0, 0, 1)),
+                repeats: true,
+            },
+            ScrollBars {
+                place: ScrollBarPlace::Beside,
+                vertical: None,
+                horizontal: None,
+                repeats: true,
+            },
+        ]
+    }
+
     /// A 896 × 600 picture shown in the top 640 × 428 of a 640 × 480 window.
     fn sample_view() -> WindowView {
         WindowView {
@@ -17314,6 +18174,47 @@ mod tests {
     }
 
     #[test]
+    fn a_window_is_never_restacked_against_itself_and_a_report_s_flag_is_a_flag() {
+        let restack = WindowRequest::RestackWindow {
+            window_id: 3,
+            anchor: 4,
+            place: StackPlace::Behind,
+        };
+        let mut frame = restack.frame();
+        frame[16..24].copy_from_slice(&3u64.to_le_bytes());
+        assert_eq!(WindowRequest::from_bytes(&frame), Err(Errno::OutOfRange));
+        let against_itself = WindowRequest::RestackWindow {
+            window_id: 3,
+            anchor: 3,
+            place: StackPlace::Behind,
+        };
+        let mut out = [0u8; WindowRequest::MAX_WIRE_LEN];
+        assert_eq!(
+            against_itself.encode(&mut out),
+            Err(Errno::OutOfRange),
+            "nor sent"
+        );
+        let mut frame = restack.frame();
+        frame[24] = 2;
+        assert_eq!(
+            WindowRequest::from_bytes(&frame),
+            Err(Errno::OutOfRange),
+            "a place outside the two"
+        );
+        let mut bytes = WindowEvent::Restacked {
+            window_id: 5,
+            depth: 2,
+            moved: false,
+        }
+        .to_le_bytes();
+        bytes[20] = 2;
+        assert!(
+            WindowEvent::from_bytes(&bytes).is_err(),
+            "whether it moved is a flag"
+        );
+    }
+
+    #[test]
     fn restating_a_range_names_its_window_and_refuses_a_crossed_one() {
         // A board that changes size changes the range it may be dragged
         // within, so the range is restatable — on the same terms a create
@@ -17573,6 +18474,116 @@ mod tests {
             Err(Errno::LengthOutOfRange),
             "an over-long title"
         );
+    }
+
+    #[test]
+    fn an_attached_window_says_whether_it_is_framed_and_refuses_what_a_transient_refuses() {
+        for framed in [false, true] {
+            let request = sample_create_attached(framed);
+            let frame = request.frame();
+            assert_eq!(frame.len(), super::CREATE_ATTACHED_WIRE_LEN);
+            assert_eq!(frame[super::ATTACHED_FRAMED_OFFSET], u8::from(framed));
+            assert_eq!(WindowRequest::from_bytes(&frame), Ok(request));
+        }
+        let base = sample_create_attached(true);
+        let refused = |edit: &dyn Fn(&mut [u8])| {
+            let mut frame = base.frame();
+            edit(&mut frame);
+            WindowRequest::from_bytes(&frame)
+        };
+        assert_eq!(
+            refused(&|frame| frame[super::ATTACHED_FRAMED_OFFSET] = 2),
+            Err(Errno::OutOfRange),
+            "a framing that is neither"
+        );
+        let parent = super::TRANSIENT_PARENT_OFFSET;
+        assert_eq!(
+            refused(&|frame| frame[parent..parent + 8].copy_from_slice(&0u64.to_le_bytes())),
+            Err(Errno::OutOfRange),
+            "no parent"
+        );
+        assert_eq!(
+            refused(&|frame| frame[16..24].copy_from_slice(&SEATMGR_ENDPOINT.to_le_bytes())),
+            Err(Errno::OutOfRange),
+            "a reserved endpoint"
+        );
+        assert_eq!(
+            refused(&|frame| frame[28..32].copy_from_slice(&0u32.to_le_bytes())),
+            Err(Errno::LengthOutOfRange),
+            "a zero extent"
+        );
+        assert_eq!(
+            WindowRequest::from_bytes(&base.frame().over_long(1)),
+            Err(Errno::BadMagic)
+        );
+    }
+
+    #[test]
+    fn an_attached_window_is_placed_by_the_layout_a_move_is_sent_in() {
+        let place = WindowRequest::PlaceAttached {
+            window_id: 5,
+            offset_x: -3,
+            offset_y: 4,
+        };
+        let moved = WindowRequest::MoveWindow {
+            window_id: 5,
+            dx: -3,
+            dy: 4,
+        };
+        let (place, moved) = (place.frame(), moved.frame());
+        assert_eq!(place.len(), moved.len());
+        assert_eq!(place[8..], moved[8..], "one operand layout for both");
+        let mut zero = place;
+        zero[8..16].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(WindowRequest::from_bytes(&zero), Err(Errno::OutOfRange));
+    }
+
+    #[test]
+    fn an_attached_window_stands_no_further_from_its_parent_than_the_bound() {
+        use super::{ATTACHED_OFFSET_MOST as MOST, TRANSIENT_OFFSET_X, WINDOW_PAIR_X};
+        let place = |offset_x, offset_y| WindowRequest::PlaceAttached {
+            window_id: 5,
+            offset_x,
+            offset_y,
+        };
+        let open = |x, y| {
+            let mut request = sample_create_attached(true);
+            if let WindowRequest::CreateAttached {
+                ref mut offset_x,
+                ref mut offset_y,
+                ..
+            } = request
+            {
+                (*offset_x, *offset_y) = (x, y);
+            }
+            request
+        };
+        for (x, y) in [(MOST, -MOST), (-MOST, MOST)] {
+            for request in [place(x, y), open(x, y)] {
+                assert_eq!(WindowRequest::from_bytes(&request.frame()), Ok(request));
+            }
+        }
+        for (x, y) in [(MOST + 1, 0), (0, -MOST - 1), (i32::MIN, 0), (0, i32::MAX)] {
+            let mut out = [0u8; WindowRequest::MAX_WIRE_LEN];
+            for (request, at) in [
+                (place(x, y), WINDOW_PAIR_X),
+                (open(x, y), TRANSIENT_OFFSET_X),
+            ] {
+                assert_eq!(request.encode(&mut out), Err(Errno::OutOfRange), "not sent");
+                let mut frame = match request {
+                    WindowRequest::PlaceAttached { .. } => place(0, 0),
+                    _ => open(0, 0),
+                }
+                .frame();
+                frame[at..at + 4].copy_from_slice(&x.to_le_bytes());
+                frame[at + 4..at + 8].copy_from_slice(&y.to_le_bytes());
+                assert_eq!(
+                    WindowRequest::from_bytes(&frame),
+                    Err(Errno::OutOfRange),
+                    "nor taken: {x}, {y}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -17997,6 +19008,159 @@ mod tests {
                 ..Modifiers::default()
             },
             physical: PhysicalKey::from_usage(0x14).expect("a key"),
+        }
+    }
+
+    #[test]
+    fn a_scroll_bars_declaration_carries_only_what_it_declares() {
+        let bars = WindowRequest::SetScrollBars {
+            window_id: 3,
+            bars: ScrollBars {
+                place: ScrollBarPlace::Beside,
+                vertical: Some(ScrollSpan {
+                    content: 900,
+                    offset: 100,
+                    line: 16,
+                }),
+                horizontal: None,
+                repeats: true,
+            },
+        };
+        let refused = |edit: &dyn Fn(&mut [u8]), why: &str| {
+            let mut frame = bars.frame();
+            edit(&mut frame);
+            assert_eq!(
+                WindowRequest::from_bytes(&frame),
+                Err(Errno::OutOfRange),
+                "{why}"
+            );
+        };
+        refused(&|frame| frame[16] = 2, "a place outside the two");
+        refused(&|frame| frame[17] = 8, "an axis outside the two");
+        refused(&|frame| frame[18] = 1, "a reserved byte");
+        refused(
+            &|frame| frame[44] = 1,
+            "an axis it does not declare carrying something",
+        );
+        refused(
+            &|frame| frame[40..44].copy_from_slice(&0u32.to_le_bytes()),
+            "a line of nothing",
+        );
+        refused(
+            &|frame| frame[32..40].copy_from_slice(&901u64.to_le_bytes()),
+            "an offset past the content",
+        );
+        let mut frame = bars.frame();
+        frame[32..40].copy_from_slice(&900u64.to_le_bytes());
+        assert!(
+            WindowRequest::from_bytes(&frame).is_ok(),
+            "an offset at the content's end"
+        );
+        let unsent = |span: ScrollSpan| {
+            let mut out = [0u8; WindowRequest::MAX_WIRE_LEN];
+            WindowRequest::SetScrollBars {
+                window_id: 3,
+                bars: ScrollBars {
+                    place: ScrollBarPlace::Over,
+                    vertical: None,
+                    horizontal: Some(span),
+                    repeats: false,
+                },
+            }
+            .encode(&mut out)
+        };
+        for (span, why) in [
+            (
+                ScrollSpan {
+                    content: 900,
+                    offset: 0,
+                    line: 0,
+                },
+                "a line of nothing",
+            ),
+            (
+                ScrollSpan {
+                    content: 900,
+                    offset: 901,
+                    line: 16,
+                },
+                "an offset past the content",
+            ),
+        ] {
+            assert_eq!(unsent(span), Err(Errno::OutOfRange), "{why} is not sent");
+        }
+    }
+
+    #[test]
+    fn a_furniture_declaration_names_three_things_and_nothing_else() {
+        let mut frame = WindowRequest::SetFurniture {
+            window_id: 3,
+            furniture: WindowFurniture::ALL,
+        }
+        .frame();
+        frame[16] = 8;
+        assert_eq!(WindowRequest::from_bytes(&frame), Err(Errno::OutOfRange));
+    }
+
+    #[test]
+    fn a_scroll_request_carries_an_offset_only_when_it_is_to_one() {
+        for request in [
+            ScrollRequest::Line { forward: false },
+            ScrollRequest::Line { forward: true },
+            ScrollRequest::Page { forward: false },
+            ScrollRequest::Page { forward: true },
+            ScrollRequest::To(0),
+            ScrollRequest::To(u64::MAX),
+        ] {
+            for axis in [ScrollAxis::Vertical, ScrollAxis::Horizontal] {
+                let event = WindowEvent::ScrollRequested {
+                    window_id: 4,
+                    axis,
+                    request,
+                };
+                assert_eq!(WindowEvent::from_bytes(&event.to_le_bytes()), Ok(event));
+            }
+        }
+        let line = WindowEvent::ScrollRequested {
+            window_id: 4,
+            axis: ScrollAxis::Vertical,
+            request: ScrollRequest::Line { forward: true },
+        }
+        .to_le_bytes();
+        for (at, byte, why) in [
+            (16, 2, "an axis outside the two"),
+            (17, 5, "a request outside the five"),
+            (24, 1, "a line carrying an offset"),
+            (20, 1, "a reserved byte"),
+        ] {
+            let mut bytes = line;
+            bytes[at] = byte;
+            assert!(WindowEvent::from_bytes(&bytes).is_err(), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_move_and_a_restack_round_trip() {
+        for event in [
+            WindowEvent::Moved {
+                window_id: 4,
+                dx: i32::MIN,
+                dy: 7,
+            },
+            WindowEvent::Restacked {
+                window_id: 4,
+                depth: 0,
+                moved: true,
+            },
+            WindowEvent::Restacked {
+                window_id: 4,
+                depth: u32::MAX,
+                moved: false,
+            },
+        ] {
+            let bytes = event.to_le_bytes();
+            assert_eq!(WindowEvent::from_bytes(&bytes), Ok(event));
+            assert_eq!(event.window_id(), Some(4));
         }
     }
 

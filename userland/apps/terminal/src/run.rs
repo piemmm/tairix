@@ -2373,6 +2373,9 @@ mod program {
                 | WindowEvent::PointerMotion { .. }
                 | WindowEvent::PointerLock { .. }
                 | WindowEvent::ToolMoved { .. }
+                | WindowEvent::Moved { .. }
+                | WindowEvent::Restacked { .. }
+                | WindowEvent::ScrollRequested { .. }
                 | WindowEvent::Focus { .. }
                 | WindowEvent::Minimized { .. }
                 | WindowEvent::Shown { .. }
@@ -2485,6 +2488,9 @@ mod program {
             | WindowEvent::PointerMotion { .. }
             | WindowEvent::PointerLock { .. }
             | WindowEvent::ToolMoved { .. }
+            | WindowEvent::Moved { .. }
+            | WindowEvent::Restacked { .. }
+            | WindowEvent::ScrollRequested { .. }
             | WindowEvent::OpenRequested
             | WindowEvent::FilePicked { .. }
             | WindowEvent::PickCancelled { .. }

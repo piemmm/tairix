@@ -349,10 +349,7 @@ impl Gallery {
         let (tabs, content) = Self::layout(viewport, scale, theme);
         let metrics = theme.metrics();
         let column = self.column_height(scale, theme);
-        let breadth = scale
-            .scale_length(metrics.scrollbar_breadth)
-            .max(1)
-            .min(content.width);
+        let breadth = tairix_controls::ScrollBar::breadth(scale, theme).min(content.width);
         let (body, bar) = if column > content.height {
             let body_w = content.width - breadth;
             let bar = Rect::new(

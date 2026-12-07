@@ -1,7 +1,7 @@
 //! The host pages' kernel routines (`plans/RISCOS-EMULATOR.md` decision 5):
 //! each is one `UDF` whose immediate names it, at an address the guest can
 //! call or be handed, and the processor vectors in zero page that load
-//! their entries.
+//! their entries. One word among them is code: the `SWI` an epilogue runs.
 
 use alloc::vec::Vec;
 
@@ -68,6 +68,12 @@ pub(crate) enum Routine {
     KeyExit(u32),
     /// One of the VDU drivers' routines, by its place among them.
     Vdu(u32),
+    /// The epilogue's code, `SWI XOS_CallASWIR12`, performing the SWI R12
+    /// names: an instruction, never entered as a routine.
+    Epilogue,
+    /// The word after it, which the epilogue's SWI returns to: the program
+    /// ends as it ended before.
+    Concluded,
     /// The entry of a built-in module's image this many after the first,
     /// which enters its Rust.
     Builtin(u32),
@@ -93,8 +99,10 @@ const KEY_EXIT_BASE: u32 = VARIABLE_BASE + crate::vars::preset::ENTRIES;
 /// A key handler's exits: the mouse's buttons and Break.
 const KEY_EXITS: u32 = 2;
 const VDU_BASE: u32 = KEY_EXIT_BASE + KEY_EXITS;
+const EPILOGUE: u32 = VDU_BASE + crate::output::VDU_ROUTINES;
+const CONCLUDED: u32 = EPILOGUE + 1;
 /// The first built-in module entry's routine: the kernel's own are below it.
-const BUILTIN_BASE: u32 = VDU_BASE + crate::output::VDU_ROUTINES;
+const BUILTIN_BASE: u32 = CONCLUDED + 1;
 
 /// The FIQ vector's slot in [`EXCEPTIONS`].
 pub(crate) const FIQ: u32 = 7;
@@ -125,7 +133,9 @@ impl Routine {
             REDIRECT_OUTPUT => Self::RedirectOutput,
             n if n < KEY_EXIT_BASE => Self::Variable(n - VARIABLE_BASE),
             n if n < VDU_BASE => Self::KeyExit(n - KEY_EXIT_BASE),
-            n if n < BUILTIN_BASE => Self::Vdu(n - VDU_BASE),
+            n if n < EPILOGUE => Self::Vdu(n - VDU_BASE),
+            EPILOGUE => Self::Epilogue,
+            CONCLUDED => Self::Concluded,
             n => Self::Builtin(n - BUILTIN_BASE),
         }
     }
@@ -149,6 +159,8 @@ impl Routine {
             Self::Variable(entry) => VARIABLE_BASE + entry,
             Self::KeyExit(exit) => KEY_EXIT_BASE + exit,
             Self::Vdu(place) => VDU_BASE + place,
+            Self::Epilogue => EPILOGUE,
+            Self::Concluded => CONCLUDED,
             Self::Builtin(entry) => BUILTIN_BASE + entry,
         }
     }
@@ -171,7 +183,7 @@ impl Os<'_> {
 
     fn routine_entered(&mut self, routine: Routine) -> Result<(), Unwind> {
         match routine {
-            Routine::Return | Routine::PassOn | Routine::Claimed => {
+            Routine::Return | Routine::PassOn | Routine::Claimed | Routine::Epilogue => {
                 self.undefined_here();
                 Ok(())
             }
@@ -200,6 +212,7 @@ impl Os<'_> {
             Routine::KeyExit(0) => self.mouse_exit(),
             Routine::KeyExit(_) => self.break_exit(),
             Routine::Vdu(place) => self.vdu_routine_entered(place),
+            Routine::Concluded => Err(self.concluded()),
             Routine::Builtin(entry) => self.builtin_entered(entry),
         }
     }
@@ -210,6 +223,15 @@ fn udf(number: u32) -> Result<u32, MemoryError> {
     instruction(Op::Call {
         op: CallOp::Udf,
         value: number,
+    })
+}
+
+/// `SWI XOS_CallASWIR12`: the epilogue's one instruction, the SWI it performs
+/// in R12, the word after it the routine that ends the program.
+fn epilogue() -> Result<u32, MemoryError> {
+    instruction(Op::Call {
+        op: CallOp::Swi,
+        value: crate::swi::X | crate::swi::os::CALL_A_SWI_R12,
     })
 }
 
@@ -255,7 +277,11 @@ pub(crate) fn install(memory: &mut Memory, builtin_entries: u32) -> Result<u32, 
     let mut block = Vec::new();
     block.try_reserve_exact(routines as usize)?;
     for number in 0..routines {
-        block.push(udf(number)?);
+        block.push(if number == EPILOGUE {
+            epilogue()?
+        } else {
+            udf(number)?
+        });
     }
     let base = memory.install_host(&block)?;
     let zero = memory.zero_page()[0];

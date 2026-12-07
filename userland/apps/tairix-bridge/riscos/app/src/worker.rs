@@ -95,6 +95,7 @@ impl<M: Memory> Session for Worker<M> {
             modules: modules().ok_or(Unconfigured::NoMemory)?,
             zone,
             desktop_font: started.font,
+            desktop_screen: started.screen,
             pressure: self.memory.gauge(),
             log: &DISCARD,
             cache_key: started.cache_key,

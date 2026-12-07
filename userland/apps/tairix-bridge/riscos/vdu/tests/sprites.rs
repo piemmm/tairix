@@ -1447,42 +1447,144 @@ fn a_plot_draws_where_guest_code_moved_output_and_nowhere_in_another_form() {
     }
 }
 
+/// The colours a transfer function recording each it is given was given by
+/// a plot through the colour mapping descriptor it is the function of, of
+/// sprite `name` with scale block `scale` and action `action`.
+fn mapped_calls(session: &mut Session, name: &[u8], scale: u32, action: u32) -> Vec<u32> {
+    const PLACE: u32 = 0xBC00;
+    const DESCRIPTOR: u32 = 0xBC10;
+    const SEEN: u32 = 0xBD00;
+    let recording = [
+        0xE92D_4006, // STMFD R13!, {R1, R2, R14}
+        0xE59F_100C, // LDR R1, place
+        0xE591_2000, // LDR R2, [R1]
+        0xE482_0004, // STR R0, [R2], #4
+        0xE581_2000, // STR R2, [R1]
+        0xE8BD_8006, // LDMFD R13!, {R1, R2, PC}
+        PLACE,
+    ];
+    common::write_words(session, ROUTINE, &recording);
+    common::write_words(session, DESCRIPTOR, &[0, ROUTINE]);
+    common::write_words(session, PLACE, &[SEEN]);
+    put_name(session, NAME, name);
+    op(
+        session,
+        [
+            USER + 52,
+            AREA,
+            NAME,
+            0,
+            0,
+            0x80 | action,
+            scale,
+            DESCRIPTOR,
+        ],
+    )
+    .expect("drawn");
+    let end = session.kernel.os().read_word(PLACE).expect("the place");
+    let mut seen = vec![0; ((end - SEEN) / 4) as usize];
+    session
+        .kernel
+        .os()
+        .read_words(SEEN, &mut seen)
+        .expect("the colours");
+    seen
+}
+
 #[test]
-fn a_colour_mapping_is_given_each_colour_once_whatever_its_spare_bits() {
-    const COUNTER: u32 = 0xBC00;
+fn a_plot_whose_colour_mapping_moves_output_draws_nothing_more() {
     const DESCRIPTOR: u32 = 0xBC10;
     let mut session = with_area();
     vdu(&mut session, &[22, 28]).expect("mode 28");
-    make(&mut session, b"deep", 4, 1, 0x3016_80B5, false);
-    let at = address(&mut session, b"deep");
-    let image = session.kernel.os().read_word(at + 32).expect("its image");
-    let counting = [
-        0xE92D_4006, // STMFD R13!, {R1, R2, R14}
-        0xE59F_100C, // LDR R1, counter
-        0xE591_2000, // LDR R2, [R1]
-        0xE282_2001, // ADD R2, R2, #1
-        0xE581_2000, // STR R2, [R1]
-        0xE8BD_8006, // LDMFD R13!, {R1, R2, PC}
-        COUNTER,
-    ];
-    common::write_words(&mut session, ROUTINE, &counting);
-    common::write_words(&mut session, DESCRIPTOR, &[0, ROUTINE]);
-    common::write_words(&mut session, COUNTER, &[0]);
+    // A sprite of direct colour, whose every pixel the mapping is given in
+    // turn.
+    make(&mut session, b"tall", 8, 64, 0x3016_80B5, false);
+    let at = address(&mut session, b"tall");
+    let image = at + session.kernel.os().read_word(at + 32).expect("its offset");
+    common::write_words(&mut session, image, &[0x00FF_FFFF; 8 * 64]);
+    make(&mut session, b"other", 64, 64, 12, false);
+    put_name(&mut session, OTHER_NAME, b"other");
+    // The mapping gives each colour back as it was given, having moved
+    // output into a sprite of another form.
     common::write_words(
         &mut session,
-        at + image,
-        &[0x0011_2233, 0x1111_2233, 0x2211_2233, 0x3311_2233],
+        ROUTINE,
+        &common::once_routine(
+            DESCRIPTOR,
+            SPRITE_OP,
+            [USER + 60, AREA, OTHER_NAME, 0, 0, 0, 0, 0],
+        ),
     );
-    put_name(&mut session, NAME, b"deep");
+    common::write_words(&mut session, DESCRIPTOR, &[0, ROUTINE]);
+    vdu(&mut session, &[16]).expect("cleared");
+    put_name(&mut session, NAME, b"tall");
     op(
         &mut session,
         [USER + 52, AREA, NAME, 0, 0, 0x80, 0, DESCRIPTOR],
     )
     .expect("drawn");
+    op(&mut session, [USER + 60, AREA, 0, 0, 0, 0, 0, 0]).expect("back to the screen");
+    assert!(
+        mode_28_rows(&mut session, 0, 63)
+            .iter()
+            .all(|&pixel| pixel == 0),
+        "nothing on the screen output moved from"
+    );
+    assert!(
+        image_bytes(&mut session, b"other", 64 * 4)
+            .iter()
+            .all(|&byte| byte == 0),
+        "nor in the sprite of another form"
+    );
+}
+
+#[test]
+fn a_colour_mapping_is_given_each_source_pixel_as_genuine_risc_os_gives_it() {
+    // As probes 144 to 146 saw RISC OS 5.30 call one: each pixel, its spare
+    // byte dropped, the bottom row first; each source pixel once on every
+    // row of the destination it reaches; a masked one not at all.
+    const SCALE: u32 = 0xBE00;
+    let mut session = with_area();
+    vdu(&mut session, &[22, 28]).expect("mode 28");
+    make(&mut session, b"rep", 8, 1, 0x3016_80B5, false);
+    make(&mut session, b"sq", 2, 2, 0x3016_80B5, false);
+    make(&mut session, b"mk", 4, 1, 0x3016_80B5, false);
+    put_name(&mut session, NAME, b"mk");
+    op(&mut session, [USER + 29, AREA, NAME, 0, 0, 0, 0, 0]).expect("a mask");
+    let image = |s: &mut Session, name: &[u8]| {
+        let at = address(s, name);
+        let offsets = [32, 36].map(|o| s.kernel.os().read_word(at + o).expect("its offsets"));
+        offsets.map(|offset| at + offset)
+    };
+    let [rep, _] = image(&mut session, b"rep");
+    let (a, b, c) = (0x0010_2030, 0x0040_5060, 0x0070_8090);
+    common::write_words(&mut session, rep, &[a, b, a, b, c, a, 0xFF10_2030, a]);
+    let [sq, _] = image(&mut session, b"sq");
+    common::write_words(&mut session, sq, &[0x11, 0x22, 0x33, 0x44]);
+    let [mk, mask] = image(&mut session, b"mk");
+    common::write_words(&mut session, mk, &[0x55, 0x66, 0x77, 0x88]);
+    common::write_words(&mut session, mask, &[0b1101]);
+    common::write_words(&mut session, SCALE, &[2, 2, 1, 1]);
+    let word = |pixel: u32| pixel << 8;
     assert_eq!(
-        session.kernel.os().read_word(COUNTER).expect("read"),
-        1,
-        "one colour, its spare byte four ways"
+        mapped_calls(&mut session, b"rep", 0, 0),
+        [a, b, a, b, c, a, a, a].map(word),
+        "every pixel, its spare byte dropped"
+    );
+    assert_eq!(
+        mapped_calls(&mut session, b"sq", 0, 0),
+        [0x33, 0x44, 0x11, 0x22].map(word),
+        "the bottom row first"
+    );
+    assert_eq!(
+        mapped_calls(&mut session, b"sq", SCALE, 0),
+        [0x33, 0x44, 0x33, 0x44, 0x11, 0x22, 0x11, 0x22].map(word),
+        "doubled: once a row, once across"
+    );
+    assert_eq!(
+        mapped_calls(&mut session, b"mk", 0, 8),
+        [0x55, 0x77, 0x88].map(word),
+        "the masked pixel skipped"
     );
 }
 

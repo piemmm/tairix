@@ -1161,6 +1161,9 @@ mod program {
                 | WindowEvent::PointerMotion { .. }
                 | WindowEvent::PointerLock { .. }
                 | WindowEvent::ToolMoved { .. }
+                | WindowEvent::Moved { .. }
+                | WindowEvent::Restacked { .. }
+                | WindowEvent::ScrollRequested { .. }
                 | WindowEvent::Focus { .. }
                 | WindowEvent::Minimized { .. }
                 | WindowEvent::Shown { .. }

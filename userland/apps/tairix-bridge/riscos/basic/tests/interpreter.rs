@@ -3,7 +3,10 @@
 
 mod common;
 
-use common::basic;
+use common::{basic, hosted, run_in, run_program};
+use tairix_fscopy::fixture::Tree;
+use tairix_riscos_filing::session::{DISC, SLOT_BYTES};
+use tairix_riscos_kernel::os::{Ended, Outcome};
 
 #[test]
 fn a_program_prints_the_value_of_an_expression() {
@@ -84,6 +87,32 @@ fn rnd_draws_as_genuine_basic_does() {
 fn a_number_alone_in_a_text_program_stores_no_line() {
     let out = basic("10 A=1  \n20 PRINT A\n30\n");
     assert_eq!(out, "         1\n");
+}
+
+#[test]
+fn a_program_s_own_exit_ends_basic_with_its_return_code() {
+    let run = run_program(
+        "BASIC",
+        "PRINT 1:SYS \"OS_Exit\",0,&58454241,7:PRINT 2\n",
+        &[],
+    );
+    assert_eq!(run.text(), "         1\n", "nothing after the exit runs");
+    assert_eq!(run.outcome, Outcome::Ended(Ended::Exit { code: 7 }));
+}
+
+#[test]
+fn a_program_a_command_starts_ends_basic_when_it_exits() {
+    let utility = Tree::new()
+        .dir(DISC)
+        .file(&format!("{DISC}/Util,ffc"), &0xEF00_0011_u32.to_le_bytes());
+    let run = run_in(
+        hosted(SLOT_BYTES, &utility),
+        "BASIC",
+        "PRINT 1:*Run HostFS:$.Util\nPRINT 2\n",
+        1 << 32,
+    );
+    assert_eq!(run.text(), "         1\n", "BASIC is not resumed");
+    assert_eq!(run.outcome, Outcome::Ended(Ended::Exit { code: 0 }));
 }
 
 #[test]

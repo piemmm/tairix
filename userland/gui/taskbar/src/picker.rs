@@ -504,7 +504,7 @@ impl WindowPicker {
         // The gutter takes width from the grid, so the columns are settled
         // once without it and again with it if the rows overflowed — a
         // narrower grid can only need *more* rows, so one pass settles it.
-        let breadth = scale.scale_length(metrics.scrollbar_breadth);
+        let breadth = tairix_controls::ScrollBar::breadth(scale, theme);
         let plain = self.grid(available, cell, (inset, gap), 0);
         let scrollable = plain.rows > plain.visible_rows;
         let gutter = if scrollable {

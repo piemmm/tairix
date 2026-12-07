@@ -1,28 +1,40 @@
 //! The front end's side of a session (`plans/RISCOS-EMULATOR.md` §15.1):
 //! what it has asked of the worker and been told, so that it believes an
-//! event only where the worker could have sent it, and reports a session
-//! that ended with the contexts that were running.
+//! event only where the worker could have sent it: the contexts it launched
+//! and those the guest started, each within [`CONTEXTS_MOST`].
 //!
 //! The worker runs guest code, so nothing it sends is trusted. An event the
 //! model refuses is [`Unbelievable`], changes nothing, and is the reason the
 //! front end contains the session with (`SandboxSession::condemn`). The room
-//! every event needs is held when the launch or relay it follows is asked,
-//! so a refusal is only ever the worker's doing.
-
-use alloc::vec::Vec;
+//! every context and the relay it may be parked on need is held from the
+//! start, so a refusal is only ever the worker's doing.
 
 use tairix_collections::{OrderedMap, OrderedSet};
 use tairix_sandbox::WorkerEnd;
 
 mod debug;
 
+use tairix_inline::ArrayVec;
+use tairix_riscos_kernel::desktop::{NESTED_MOST, OPEN_MOST};
 use tairix_riscos_kernel::probe::session::{Breakpoint, Request};
 
 use crate::credit::Credit;
 use crate::protocol::{
-    carries, Context, Cursor, Event, Screen, Stopped, BOOT, BOOT_FAILURES_MOST, WAITING_MOST,
+    carries, Context, Cursor, Event, Screen, Stopped, BOOT, BOOT_FAILURES_MOST, CONTEXTS_MOST,
+    DESKTOP, WAITING_MOST,
 };
 use crate::ring::{Placed, Ring};
+
+/// A Wimp window shown, as the front end's model notes it.
+#[derive(PartialEq, Eq, Debug)]
+struct ShownWindow {
+    /// Its task's context.
+    context: Context,
+    /// Its surface's size.
+    pixels: [u32; 2],
+    /// The windows nested in it whose furniture the desktop draws.
+    nested: ArrayVec<u32, NESTED_MOST>,
+}
 
 /// An event the worker could not have sent: why.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,8 +85,6 @@ pub enum Asked {
 /// A context launched and not ended.
 #[derive(PartialEq, Eq, Debug)]
 struct Running {
-    /// The command line it was launched with: none for the boot's.
-    line: Vec<u8>,
     credit: Credit,
     screen: Option<Screen>,
     /// For the boot's, the failures it has told, and whether it has told
@@ -94,8 +104,8 @@ struct Unanswered {
 #[derive(PartialEq, Eq, Debug)]
 pub struct Front {
     next_launch: u32,
-    /// The launches asked and not answered, with their lines.
-    launches: OrderedMap<u32, Vec<u8>>,
+    /// The launches asked and not answered.
+    launches: OrderedSet<u32>,
     /// The boot's launch, once asked: the session has one at most.
     boot: Option<u32>,
     /// The contexts a quit was asked of that have not ended.
@@ -109,6 +119,14 @@ pub struct Front {
     /// no rate to send sound at.
     speaker: bool,
     debugger: debug::Debugger,
+    /// The Wimp's windows shown: room for [`OPEN_MOST`] held from the
+    /// start.
+    windows: OrderedMap<u32, ShownWindow>,
+    /// Each window nested in a shown one, by handle, with the shown window
+    /// it is nested in: room for [`NESTED_MOST`] of each held from the start.
+    nested: OrderedMap<u32, u32>,
+    /// The desktop's input credit.
+    desktop: Credit,
 }
 
 impl Front {
@@ -116,19 +134,30 @@ impl Front {
     /// for the session's own relay.
     #[must_use]
     pub fn new() -> Option<Self> {
+        // Each context may be parked on a relay, besides the one the worker
+        // waits for in place.
         let mut relays = OrderedMap::new();
-        relays.try_reserve(1).ok()?;
+        relays.try_reserve(CONTEXTS_MOST + 1).ok()?;
+        let mut running = OrderedMap::new();
+        running.try_reserve(CONTEXTS_MOST).ok()?;
+        let mut windows = OrderedMap::new();
+        windows.try_reserve(OPEN_MOST).ok()?;
+        let mut nested = OrderedMap::new();
+        nested.try_reserve(OPEN_MOST * NESTED_MOST).ok()?;
         Some(Self {
             next_launch: 0,
-            launches: OrderedMap::new(),
+            launches: OrderedSet::new(),
             boot: None,
             quitting: OrderedSet::new(),
-            running: OrderedMap::new(),
+            running,
             made: BOOT,
             relays,
             ring: Ring::new(),
             speaker: false,
             debugger: debug::Debugger::default(),
+            windows,
+            nested,
+            desktop: Credit::new(),
         })
     }
 
@@ -181,7 +210,7 @@ impl Front {
         if !carries(line) {
             return None;
         }
-        self.ask_launch(line)
+        self.ask_launch()
     }
 
     /// The session's boot asked: the serial its command goes as, none where
@@ -190,30 +219,27 @@ impl Front {
         if self.boot.is_some() {
             return None;
         }
-        let serial = self.ask_launch(b"")?;
+        let serial = self.ask_launch()?;
         self.boot = Some(serial);
         Some(serial)
     }
 
-    /// A launch of `line` noted, its room held: its serial.
-    fn ask_launch(&mut self, line: &[u8]) -> Option<u32> {
+    /// A launch noted: its serial.
+    fn ask_launch(&mut self) -> Option<u32> {
         let serial = self.next_launch;
         self.next_launch = serial.wrapping_add(1);
-        if !self.room_to_ask() || self.launches.contains_key(&serial) {
+        if !self.room_to_ask() || self.launches.contains(&serial) {
             return None;
         }
-        // Room for the context each launch asked may make, and for the relay
-        // each context may be parked on and the one waited for in place.
-        let contexts = self.launches.len() + 1;
-        self.running.try_reserve(contexts).ok()?;
-        self.relays
-            .try_reserve(self.running.len() + contexts + 1)
-            .ok()?;
-        let mut kept = Vec::new();
-        kept.try_reserve_exact(line.len()).ok()?;
-        kept.extend_from_slice(line);
-        self.launches.try_insert(serial, kept).ok()?;
+        self.launches.try_insert(serial).ok()?;
         Some(serial)
+    }
+
+    /// A quit of the task `context` runs asked, as the Task Manager asks one:
+    /// false for a context not running.
+    #[must_use]
+    pub fn quit_task(&self, context: Context) -> bool {
+        self.running.contains_key(&context)
     }
 
     /// A quit of `context` asked: false for one not running, already
@@ -230,11 +256,15 @@ impl Front {
     /// let go on or given input.
     #[must_use]
     pub fn runs(&self, context: Context) -> bool {
-        self.running.contains_key(&context)
+        context == DESKTOP || self.running.contains_key(&context)
     }
 
-    /// An input event for `context` sent, where its credit lets one go now.
+    /// An input event for `context`, or the desktop, sent, where its credit
+    /// lets one go now.
     pub fn input(&mut self, context: Context) -> bool {
+        if context == DESKTOP {
+            return self.desktop.send().is_ok();
+        }
         self.running
             .get_mut(&context)
             .is_some_and(|running| running.credit.send().is_ok())
@@ -257,12 +287,16 @@ impl Front {
         self.running.get(&context)?.screen
     }
 
-    /// The contexts running, in order, each with the command line it was
-    /// launched with.
-    pub fn running(&self) -> impl Iterator<Item = (Context, &[u8])> {
-        self.running
-            .iter()
-            .map(|(&context, running)| (context, running.line.as_slice()))
+    /// Whether Wimp window `window` is shown, or nested in one that is, so
+    /// the user may ask of it.
+    #[must_use]
+    pub fn shows(&self, window: u32) -> bool {
+        self.windows.contains_key(&window) || self.nested.contains_key(&window)
+    }
+
+    /// The contexts running, in order.
+    pub fn running(&self) -> impl Iterator<Item = Context> + '_ {
+        self.running.keys().copied()
     }
 
     /// `event` believed, where the worker could have sent it: for damage,
@@ -277,18 +311,88 @@ impl Front {
     pub fn believe(&mut self, event: &Event<'_>) -> Result<Option<Placed>, Unbelievable> {
         match *event {
             Event::Credit { context, applied } => {
-                let running = self.running_mut(context, "a credit for a context not running")?;
-                running
-                    .credit
+                let credit = if context == DESKTOP {
+                    &mut self.desktop
+                } else {
+                    &mut self
+                        .running_mut(context, "a credit for a context not running")?
+                        .credit
+                };
+                credit
                     .taken(applied)
                     .map_err(|_| Unbelievable("a credit for input never sent"))?;
             }
             Event::Launched { serial, context } => self.launched(serial, context)?,
+            Event::Started { context, .. } => self.noted(context, None)?,
             Event::Refused { serial, .. } => {
-                self.launches
-                    .remove(&serial)
-                    .ok_or(Unbelievable("a launch refused that was never asked"))?;
+                if !self.launches.remove(&serial) {
+                    return Err(Unbelievable("a launch refused that was never asked"));
+                }
             }
+            Event::Screen { .. }
+            | Event::Damage { .. }
+            | Event::Cursor { .. }
+            | Event::Pointer { .. }
+            | Event::PointerAt { .. }
+            | Event::Hourglass { .. }
+            | Event::PointerSet { .. }
+            | Event::Unshown { .. }
+            | Event::Titled { .. } => return self.believe_shown(event),
+            Event::Own { context, .. } => {
+                self.running_mut(context, "the memory of a context not running")?;
+            }
+            Event::BootFailed { context, .. } => {
+                let (told, omitted) = self.boot_of(context)?;
+                if *omitted || *told >= BOOT_FAILURES_MOST {
+                    return Err(Unbelievable("more boot failures than a report keeps"));
+                }
+                *told += 1;
+            }
+            Event::BootOmitted { context, .. } => {
+                let (_, omitted) = self.boot_of(context)?;
+                if core::mem::replace(omitted, true) {
+                    return Err(Unbelievable("a boot's omitted failures told twice"));
+                }
+            }
+            Event::Relay {
+                serial,
+                context,
+                parked,
+                ..
+            } => self.relayed(serial, context, parked)?,
+            Event::Ended { context, .. } => {
+                if self.windows.values().any(|shown| shown.context == context) {
+                    return Err(Unbelievable("an end told before its windows went"));
+                }
+                self.running
+                    .remove(&context)
+                    .ok_or(Unbelievable("an end of a context not running"))?;
+                self.quitting.remove(&context);
+            }
+            Event::Window { .. }
+            | Event::WindowGone { .. }
+            | Event::WindowDamage { .. }
+            | Event::Task { .. } => {
+                return self.believe_desktop(event);
+            }
+            Event::Sound { .. } => {
+                if !self.speaker {
+                    return Err(Unbelievable("sound before any speaker was told"));
+                }
+            }
+            Event::Shared(_) | Event::Silent => {}
+            Event::Debug(ref said) => {
+                self.debugger.believe(said)?;
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`Self::believe`] of a screen's event: its geometry, damage, what is
+    /// drawn over it, its going out of sight, or its title; and a context's
+    /// hourglass.
+    fn believe_shown(&mut self, event: &Event<'_>) -> Result<Option<Placed>, Unbelievable> {
+        match *event {
             Event::Screen { context, screen } => {
                 self.running_mut(context, "a screen for a context not running")?
                     .screen = Some(screen);
@@ -314,70 +418,149 @@ impl Front {
                 self.screen_of(context, "a pointer over no screen")?;
             }
             Event::Hourglass { context, .. } => {
-                self.screen_of(context, "an hourglass over no screen")?;
+                self.running_mut(context, "an hourglass of a context not running")?;
             }
             Event::PointerSet { context } => {
                 self.running_mut(context, "a pointer set in a context not running")?;
             }
-            Event::Own { context, .. } => {
-                self.running_mut(context, "the memory of a context not running")?;
-            }
-            Event::BootFailed { context, .. } => {
-                let (told, omitted) = self.boot_of(context)?;
-                if *omitted || *told >= BOOT_FAILURES_MOST {
-                    return Err(Unbelievable("more boot failures than a report keeps"));
-                }
-                *told += 1;
-            }
-            Event::BootOmitted { context, .. } => {
-                let (_, omitted) = self.boot_of(context)?;
-                if core::mem::replace(omitted, true) {
-                    return Err(Unbelievable("a boot's omitted failures told twice"));
+            Event::Unshown { context } => {
+                let running =
+                    self.running_mut(context, "a screen unshown of a context not running")?;
+                if running.screen.take().is_none() {
+                    return Err(Unbelievable("a screen unshown that was never shown"));
                 }
             }
-            Event::Relay {
-                serial,
-                context,
-                parked,
-                ..
-            } => self.relayed(serial, context, parked)?,
-            Event::Ended { context, .. } => {
-                self.running
-                    .remove(&context)
-                    .ok_or(Unbelievable("an end of a context not running"))?;
-                self.quitting.remove(&context);
+            Event::Titled { context, .. } => {
+                self.running_mut(context, "a title for a context not running")?;
             }
-            Event::Sound { .. } => {
-                if !self.speaker {
-                    return Err(Unbelievable("sound before any speaker was told"));
-                }
-            }
-            Event::Shared(_) | Event::Silent => {}
-            Event::Debug(ref said) => {
-                self.debugger.believe(said)?;
-            }
+            _ => {}
         }
         Ok(None)
     }
 
+    /// [`Self::believe`] of the desktop's event: a Wimp window shown, gone or
+    /// drawn on, or a running context's task.
+    fn believe_desktop(&mut self, event: &Event<'_>) -> Result<Option<Placed>, Unbelievable> {
+        match *event {
+            Event::Window {
+                context,
+                window,
+                ref shown,
+            } => {
+                self.running_mut(context, "a window of a context not running")?;
+                if !self.windows.contains_key(&window) && self.windows.len() >= OPEN_MOST {
+                    return Err(Unbelievable("more windows open than the desktop shows"));
+                }
+                let mut nested = ArrayVec::new();
+                for child in shown.nested.iter() {
+                    if child.handle == window || self.windows.contains_key(&child.handle) {
+                        return Err(Unbelievable("a window nested in itself or shown alone"));
+                    }
+                    nested
+                        .try_push(child.handle)
+                        .map_err(|_| Unbelievable("more nested windows than a window shows"))?;
+                }
+                self.forget_nested(window);
+                // Held from the start, so neither takes any.
+                for &child in &nested {
+                    self.nested
+                        .try_insert(child, window)
+                        .map_err(|_| Unbelievable("a nested window with no room to note it"))?;
+                }
+                self.windows
+                    .try_insert(
+                        window,
+                        ShownWindow {
+                            context,
+                            pixels: shown.pixels,
+                            nested,
+                        },
+                    )
+                    .map_err(|_| Unbelievable("a window with no room to note it"))?;
+            }
+            Event::WindowGone { window } => {
+                self.forget_nested(window);
+                self.windows
+                    .remove(&window)
+                    .ok_or(Unbelievable("a window gone that was never shown"))?;
+            }
+            Event::Task { context, .. } => {
+                self.running_mut(context, "a task for a context not running")?;
+            }
+            Event::WindowDamage {
+                window,
+                first,
+                lines,
+                offset,
+            } => {
+                let [width, height] = self
+                    .windows
+                    .get(&window)
+                    .ok_or(Unbelievable("damage to a window never shown"))?
+                    .pixels;
+                let end = first
+                    .checked_add(lines)
+                    .filter(|&end| end <= height)
+                    .ok_or(Unbelievable("damage below its window"))?;
+                let bytes = (end - first)
+                    .checked_mul(width)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    .ok_or(Unbelievable("damage the ring could not hold"))?;
+                return self
+                    .ring
+                    .accept(offset, bytes)
+                    .map(Some)
+                    .map_err(|_| Unbelievable("damage where the worker could not have put it"));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    /// The windows nested in shown window `window` noted no more.
+    fn forget_nested(&mut self, window: u32) {
+        if let Some(shown) = self.windows.get(&window) {
+            for child in &shown.nested {
+                if self.nested.get(child) == Some(&window) {
+                    self.nested.remove(child);
+                }
+            }
+        }
+    }
+
     fn launched(&mut self, serial: u32, context: Context) -> Result<(), Unbelievable> {
+        self.noted(context, Some(serial))
+    }
+
+    /// `context` made, for launch `serial` where the front end asked it, or
+    /// started by the guest: everything checked before anything changes.
+    fn noted(&mut self, context: Context, serial: Option<u32>) -> Result<(), Unbelievable> {
+        if context == DESKTOP {
+            return Err(Unbelievable("a context numbered as the desktop"));
+        }
         if context <= self.made {
             return Err(Unbelievable("a context numbered as one made before"));
         }
-        // Held when the launch was asked, so neither takes any.
-        let unnoted = |_| Unbelievable("a launch made with no room to note it");
-        self.running.try_reserve(1).map_err(unnoted)?;
-        let line = self
-            .launches
-            .remove(&serial)
-            .ok_or(Unbelievable("a launch made that was never asked"))?;
+        if serial.is_some_and(|serial| !self.launches.contains(&serial)) {
+            return Err(Unbelievable("a launch made that was never asked"));
+        }
+        if self.running.len() >= CONTEXTS_MOST {
+            return Err(Unbelievable("more contexts than a session runs"));
+        }
+        if let Some(serial) = serial {
+            self.launches.remove(&serial);
+        }
         let running = Running {
-            line,
             credit: Credit::new(),
             screen: None,
-            boot: (self.boot == Some(serial)).then_some((0, false)),
+            boot: serial
+                .filter(|&serial| self.boot == Some(serial))
+                .map(|_| (0, false)),
         };
-        self.running.try_insert(context, running).map_err(unnoted)?;
+        // Room for every context is held from the start.
+        self.running
+            .try_insert(context, running)
+            .map_err(|_| Unbelievable("a context made with no room to note it"))?;
         self.made = context;
         Ok(())
     }

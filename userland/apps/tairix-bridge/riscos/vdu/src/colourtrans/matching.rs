@@ -76,9 +76,10 @@ pub(crate) fn search(colours: &[Rgb], wanted: Rgb, loadings: Loadings, look: Loo
 
 /// The default 256-colour palette's match, made from the palette's own form
 /// as RISC OS 5 makes it: for each tint the nearest colour of that tint, the
-/// last of equally near, then of those four the nearest, or looking furthest
-/// the furthest, the first of equals. Looking furthest thus finds the tint
-/// whose nearest colour lies furthest, not the furthest colour.
+/// last of equally near, then of those four the nearest, the last of equals,
+/// or looking furthest the furthest, the first of equals. Looking furthest
+/// thus finds the tint whose nearest colour lies furthest, not the furthest
+/// colour.
 pub(crate) fn default_256_match(wanted: Rgb, loadings: Loadings, look: Look) -> u8 {
     let mut chosen: Option<(u32, u8)> = None;
     for tint in 0..4u8 {
@@ -92,7 +93,7 @@ pub(crate) fn default_256_match(wanted: Rgb, loadings: Loadings, look: Look) -> 
         }
         if let Some((error, pixel)) = nearest {
             let wins = chosen.is_none_or(|(c, _)| match look {
-                Look::Nearest => error < c,
+                Look::Nearest => error <= c,
                 Look::Furthest => error > c,
             });
             if wins {

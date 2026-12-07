@@ -258,6 +258,7 @@ fn boot_made(
         modules,
         zone,
         desktop_font: crate::desktop::DesktopFont::SHIPPED,
+        desktop_screen: crate::desktop::DesktopScreen::REFERENCE,
         pressure: &tairix_reclaim::pressure::Unpressured,
         log: &tairix_log::DiscardSink,
         cache_key: tairix_hash::HashSeed::UNKEYED,

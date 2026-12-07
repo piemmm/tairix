@@ -286,20 +286,7 @@ fn below_root(name: &[u8]) -> Option<&[u8]> {
 /// part, names the folded `name` whole, or a leading part of it that ends at
 /// a full stop: a file, or a directory.
 fn wild_match(pattern: &[u8], name: &[u8]) -> Option<bool> {
-    fn part(pattern: &[u8], name: &[u8]) -> bool {
-        match (pattern.split_first(), name.split_first()) {
-            (None, None) => true,
-            (Some((b'*', rest)), _) => {
-                part(rest, name)
-                    || name
-                        .split_first()
-                        .is_some_and(|(_, tail)| part(pattern, tail))
-            }
-            (Some((b'#', rest)), Some((_, tail))) => part(rest, tail),
-            (Some((p, rest)), Some((n, tail))) => p == n && part(rest, tail),
-            _ => false,
-        }
-    }
+    let part = tairix_obey::name::matches;
     let mut patterns = pattern.split(|&b| b == b'.');
     let mut names = name.split(|&b| b == b'.');
     loop {

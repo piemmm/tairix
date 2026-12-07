@@ -10,8 +10,6 @@ use crate::os::{len32, Fail, Os, Regs};
 use crate::swi::{os, X};
 use crate::vars::EXPANDED;
 
-/// `OS_Module` 2: enter a module as the application.
-const ENTER: u32 = 2;
 /// The prompt's variable, and the prompt without it.
 const PROMPT: &[u8] = b"CLI$Prompt\0";
 const DEFAULT_PROMPT: &[u8] = b"*";
@@ -86,7 +84,7 @@ pub(crate) fn gos(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         .write_terminated(buffer, title, 0, super::BUFFER as usize)
         .and_then(|()| {
             let mut enter = Regs::default();
-            enter.r[..3].copy_from_slice(&[ENTER, buffer, regs.r[0]]);
+            enter.r[..3].copy_from_slice(&[os::module::ENTER, buffer, regs.r[0]]);
             os.perform(X | os::MODULE, &mut enter)
         });
     os.world.cli.release(held);

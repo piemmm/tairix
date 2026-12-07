@@ -1,7 +1,9 @@
 //! Deterministic fuzz harness for the session protocol: both decoders fed
 //! the bytes of sound messages changed and cut, and noise, by a side that
-//! cannot trust the other; and the damage ring and credited input driven by
-//! a hostile peer.
+//! cannot trust the other, the desktop's windows and asks among them; and
+//! the damage ring, credited input and the front end's model driven by a
+//! hostile peer beside an honest one that opens, draws on and closes
+//! windows.
 //!
 //! The invariants:
 //!
@@ -23,7 +25,9 @@ use tairix_hash::HashSeed;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_arm::bus::{Watch, Watched, Watching};
 use tairix_riscos_arm::cpu::Unmodelled;
-use tairix_riscos_kernel::desktop::DesktopFont;
+use tairix_riscos_kernel::desktop::{
+    Asked, Caret, DesktopFont, DesktopScreen, Furniture, NestedView, COORD_MOST, OPEN_MOST,
+};
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::{Bits, Shared};
@@ -36,9 +40,9 @@ use tairix_riscos_machine::boundary::{Refusal, Register, Why, KINDS};
 use tairix_riscos_session::credit::{Credit, Inbox, INPUT_WINDOW};
 use tairix_riscos_session::front::Front;
 use tairix_riscos_session::protocol::{
-    Begin, Command, Cursor, Encoded, Ending, Error, Event, Flash, Platform, Said, Screen, Shape,
-    Speaker, Zoned, BOOT, BOOT_FAILURES_MOST, LINE_MOST, MEMO_MOST, SOUND_FRAME, SPEAKER_RATE_MOST,
-    SPEAKER_TARGET_MOST,
+    carried, Begin, Command, Cursor, Encoded, Ending, Error, Event, Flash, Nested, Platform, Said,
+    Screen, Shape, Speaker, WindowShown, Zoned, BOOT, BOOT_FAILURES_MOST, CONTEXTS_MOST, LINE_MOST,
+    MEMO_MOST, SCREEN_MOST, SOUND_FRAME, SPEAKER_RATE_MOST, SPEAKER_TARGET_MOST, TYPED_MOST,
 };
 use tairix_riscos_session::ring::{Ring, RECORD_MOST, RING_BYTES};
 use tairix_sandbox::wire::Writer;
@@ -46,7 +50,22 @@ use tairix_sandbox::wire::Writer;
 const SMOKE_RUNS: u64 = 2000;
 
 fn input(rng: &mut Prng) -> InputEvent {
-    match rng.below(4) {
+    match rng.below(8) {
+        4 => InputEvent::Over {
+            window: rng.next_u32(),
+            x: coord(rng),
+            y: coord(rng),
+            buttons: rng.next_u32() & 7,
+        },
+        5 => InputEvent::Typed {
+            code: rng.next_u32() % (TYPED_MOST + 1),
+        },
+        6 => InputEvent::Focus {
+            window: rng.next_u32(),
+        },
+        7 => InputEvent::Left {
+            window: rng.next_u32(),
+        },
         0 => InputEvent::Key(rng.next_u8()),
         1 => InputEvent::Transition {
             key: rng.next_u32() % 0x300,
@@ -63,6 +82,25 @@ fn input(rng: &mut Prng) -> InputEvent {
             buttons: rng.next_u32() & 7,
         },
     }
+}
+
+/// A coordinate within the desktop's bound.
+fn coord(rng: &mut Prng) -> i32 {
+    rng.next_u32().cast_signed() % COORD_MOST
+}
+
+/// Edges the protocol carries: within the desktop's bound, the right way
+/// round.
+fn edges(rng: &mut Prng) -> [i32; 4] {
+    let ([x0, x1], [y0, y1]) = ([coord(rng), coord(rng)], [coord(rng), coord(rng)]);
+    [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+}
+
+/// Text the protocol carries: at most `most` bytes, none a control character.
+fn printable(rng: &mut Prng, most: usize) -> Vec<u8> {
+    (0..rng.at_most(most))
+        .map(|_| b' ' + rng.next_u8() % 95)
+        .collect()
 }
 
 /// `rng`'s noise, of at most `most` bytes.
@@ -94,6 +132,23 @@ fn font(rng: &mut Prng) -> DesktopFont {
     }
 }
 
+/// A sound desktop screen: every field within the bounds the protocol
+/// carries.
+fn desktop_screen(rng: &mut Prng) -> DesktopScreen {
+    let side = |rng: &mut Prng| rng.next_u32() % (Furniture::MOST + 1);
+    DesktopScreen {
+        width: 1 + rng.next_u32() % SCREEN_MOST,
+        height: 1 + rng.next_u32() % SCREEN_MOST,
+        eig: rng.next_u32() % (DesktopScreen::EIG_MOST + 1),
+        furniture: Furniture {
+            title: side(rng),
+            vertical_bar: side(rng),
+            horizontal_bar: side(rng),
+            border: side(rng),
+        },
+    }
+}
+
 /// A sound zone name: one to three components of the letters a zone name
 /// takes.
 fn zone_name(rng: &mut Prng) -> String {
@@ -118,7 +173,26 @@ fn command(rng: &mut Prng) -> Vec<u8> {
         Platform::Bits32,
         Platform::Machine(Machine::Archimedes),
     ]);
-    let command = match rng.below(15) {
+    let command = match rng.below(20) {
+        16 => Command::QuitTask {
+            context: rng.next_u32(),
+        },
+        17 => Command::Ask(Asked::Open {
+            window: rng.next_u32(),
+            visible: edges(rng),
+            scroll: [coord(rng), coord(rng)],
+            behind: rng.next_u32(),
+            serial: rng.next_u32(),
+        }),
+        18 => Command::Ask(Asked::Close {
+            window: rng.next_u32(),
+        }),
+        19 => Command::Ask(Asked::Scroll {
+            window: rng.next_u32(),
+            x: rng.next_u32().cast_signed() % 3,
+            y: rng.next_u32().cast_signed() % 3,
+        }),
+        15 => Command::DesktopScreen(desktop_screen(rng)),
         14 => Command::Debug(debug_request(rng)),
         13 => Command::Speaker((rng.below(2) == 0).then(|| Speaker {
             rate: 1 + rng.next_u32() % SPEAKER_RATE_MOST,
@@ -141,6 +215,7 @@ fn command(rng: &mut Prng) -> Vec<u8> {
             }),
             keyboard: rng.next_u32() % 0x80,
             font: font(rng),
+            screen: desktop_screen(rng),
             pressure: band(rng),
             cache_key: HashSeed::from_words(rng.next_u64(), rng.next_u64()),
         }),
@@ -194,6 +269,10 @@ struct Bodies {
     pixels: Vec<u8>,
     width: u32,
     height: u32,
+    /// A title or a task's name.
+    printed: Vec<u8>,
+    /// The windows nested in a window shown.
+    nested: Vec<u8>,
 }
 
 impl Bodies {
@@ -205,6 +284,23 @@ impl Bodies {
         let (width, height) = (1 + rng.next_u32() % 32, 1 + rng.next_u32() % 32);
         let pixels = (0..width * height).map(|_| rng.next_u8() % 4).collect();
         let line = noise(rng, LINE_MOST);
+        let printed = printable(rng, 64);
+        let rings: Vec<[i32; 4]> = (0..rng.below(4)).map(|_| edges(rng)).collect();
+        let views: Vec<NestedView<'_>> = (0..rng.below(4))
+            .map(|_| NestedView {
+                handle: rng.next_u32(),
+                in_front: rng.next_u32(),
+                outline: edges(rng),
+                visible: edges(rng),
+                scroll: [coord(rng), coord(rng)],
+                extent: [coord(rng), coord(rng), coord(rng), coord(rng)],
+                furniture: rng.next_u32(),
+                focused: rng.below(2) == 0,
+                title: &printed,
+                ring: &rings,
+            })
+            .collect();
+        let nested = Nested::encode(&views).expect("room");
         Self {
             bytes,
             text,
@@ -212,6 +308,8 @@ impl Bodies {
             pixels,
             width,
             height,
+            printed,
+            nested,
         }
     }
 }
@@ -414,10 +512,61 @@ fn shown_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
     }
 }
 
+/// A desktop event's: a Wimp window shown with what is nested in it, gone or
+/// drawn on, a task named, a screen out of sight or a command window titled.
+fn desktop_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
+    match rng.below(6) {
+        0 => Event::Window {
+            context: rng.next_u32(),
+            window: rng.next_u32(),
+            shown: WindowShown {
+                visible: edges(rng),
+                scroll: [coord(rng), coord(rng)],
+                extent: [coord(rng), coord(rng), coord(rng), coord(rng)],
+                furniture: rng.next_u32(),
+                bordered: rng.below(2) == 0,
+                title: &bodies.printed,
+                pixels: [
+                    1 + rng.next_u32() % SCREEN_MOST,
+                    1 + rng.next_u32() % SCREEN_MOST,
+                ],
+                in_front: rng.next_u32(),
+                caret: (rng.below(2) == 0).then(|| Caret {
+                    at: [coord(rng), coord(rng), coord(rng)],
+                    ink: rng.next_u32() & 0xFF_FFFF,
+                }),
+                answered: rng.next_u32(),
+                nested: Nested::of(&bodies.nested).expect("encoded"),
+            },
+        },
+        1 => Event::WindowGone {
+            window: rng.next_u32(),
+        },
+        2 => Event::WindowDamage {
+            window: rng.next_u32(),
+            first: rng.next_u32() % 4096,
+            lines: 1 + rng.next_u32() % 4096,
+            offset: rng.next_u32(),
+        },
+        3 => Event::Task {
+            context: rng.next_u32(),
+            name: (rng.below(2) == 0).then_some(&bodies.printed[..]),
+        },
+        4 => Event::Unshown {
+            context: rng.next_u32(),
+        },
+        _ => Event::Titled {
+            context: rng.next_u32(),
+            title: &bodies.printed,
+        },
+    }
+}
+
 /// A sound event of anything but a screen's.
 fn told_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
     let (bytes, text, line) = (&bodies.bytes, &bodies.text, &bodies.line);
-    match rng.below(11) {
+    match rng.below(17) {
+        11..=16 => desktop_event(rng, bodies),
         9 => {
             let whole = bytes.len() - bytes.len() % SOUND_FRAME;
             if whole == 0 {
@@ -459,6 +608,10 @@ fn told_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
             context: rng.next_u32(),
             applied: rng.next_u32(),
         },
+        5 if rng.below(2) == 0 => Event::Started {
+            context: rng.next_u32(),
+            line: carried(line),
+        },
         5 => Event::Launched {
             serial: rng.next_u32(),
             context: rng.next_u32(),
@@ -474,11 +627,7 @@ fn told_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
             serial: rng.next_u32(),
             context: rng.next_u32(),
             parked: rng.below(2) == 0,
-            side: if rng.below(2) == 0 {
-                Side::Files
-            } else {
-                Side::Fonts
-            },
+            side: [Side::Files, Side::Fonts, Side::Desktop][rng.below(3)],
             request: bytes,
         },
         _ => Event::Ended {
@@ -660,6 +809,29 @@ struct Honest {
     next_relay: u32,
     ring: Ring,
     unreleased: std::collections::VecDeque<u32>,
+    /// The Wimp windows shown, each with its task's context.
+    windows: Vec<(u32, u32)>,
+    next_window: u32,
+}
+
+/// A Wimp window's surface's size: small, so that its records are many.
+const WINDOW_PIXELS: [u32; 2] = [8, 6];
+
+/// An honest Wimp window as it stands.
+fn honest_window() -> WindowShown<'static> {
+    WindowShown {
+        visible: [0, 0, 16, 12],
+        scroll: [0, 0],
+        extent: [0, -12, 16, 0],
+        furniture: 0,
+        bordered: false,
+        title: b"",
+        pixels: WINDOW_PIXELS,
+        in_front: u32::MAX,
+        caret: None,
+        answered: 0,
+        nested: Nested::default(),
+    }
 }
 
 /// A small screen, so that records are many and the ring wraps.
@@ -695,6 +867,22 @@ impl Honest {
         Event::Launched {
             serial,
             context: self.made,
+        }
+    }
+
+    /// A context the guest started, made.
+    fn start(&mut self) -> Event<'static> {
+        self.made += 1;
+        self.running.push(Made {
+            context: self.made,
+            screen: None,
+            sent: 0,
+            applied: 0,
+            boot: None,
+        });
+        Event::Started {
+            context: self.made,
+            line: b"Run Child",
         }
     }
 
@@ -746,6 +934,44 @@ impl Honest {
         })
     }
 
+    /// A Wimp window of running context `at`'s shown or restated, gone, or
+    /// drawn on: none where an honest worker could not tell it now.
+    fn window(&mut self, at: usize, rng: &mut Prng) -> Option<Event<'static>> {
+        let context = self.running[at].context;
+        match rng.below(3) {
+            0 if self.windows.len() < OPEN_MOST => {
+                self.next_window += 1;
+                let window = self.next_window;
+                self.windows.push((window, context));
+                Some(Event::Window {
+                    context,
+                    window,
+                    shown: honest_window(),
+                })
+            }
+            1 if !self.windows.is_empty() => {
+                let (window, _) = self.windows.swap_remove(rng.below(self.windows.len()));
+                Some(Event::WindowGone { window })
+            }
+            2 if !self.windows.is_empty() => {
+                let (window, _) = self.windows[rng.below(self.windows.len())];
+                let [width, height] = WINDOW_PIXELS;
+                let lines = 1 + rng.next_u32() % height;
+                let first = rng.next_u32() % (height - lines + 1);
+                let placed = self.ring.place(lines * width * 4)?;
+                self.ring.take(placed);
+                self.unreleased.push_back(placed.released());
+                Some(Event::WindowDamage {
+                    window,
+                    first,
+                    lines,
+                    offset: placed.offset,
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// A boot failure of running context `at`'s, where it runs the boot and
     /// its report may hold one more.
     fn boot_report(&mut self, at: usize, rng: &mut Prng) -> Option<Event<'static>> {
@@ -776,12 +1002,16 @@ impl Honest {
         if !self.asked.is_empty() && rng.below(3) == 0 {
             return Some(self.answer_launch(rng));
         }
+        if !self.running.is_empty() && self.running.len() < CONTEXTS_MOST && rng.below(8) == 0 {
+            return Some(self.start());
+        }
         if self.running.is_empty() {
             return self.relay(BOOT, false);
         }
         let at = rng.below(self.running.len());
         let context = self.running[at].context;
-        match rng.below(10) {
+        match rng.below(12) {
+            10 | 11 => self.window(at, rng),
             6 => self.cursor(at, rng),
             7 => self.pointer(at, rng),
             8 => Some(match rng.below(3) {
@@ -826,6 +1056,11 @@ impl Honest {
             }
             4 => self.relay(context, rng.below(2) == 0),
             _ => {
+                // A context's windows go before its end is told.
+                if let Some(at) = self.windows.iter().position(|&(_, of)| of == context) {
+                    let (window, _) = self.windows.swap_remove(at);
+                    return Some(Event::WindowGone { window });
+                }
                 self.running.swap_remove(at);
                 Some(Event::Ended {
                     context,

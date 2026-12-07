@@ -32,6 +32,13 @@ Stability: `experimental`.
 - `hostfs`, `filecore`, `ramfs`, `obey`, `bootcommands`, `boot`, `mimemap` —
   the session's files, FileCore and the RAM disc, Obey files, the boot
   sequence and its commands, and MIME type mappings.
+- `filer`, `pinboard` — the Filer, `RAMFSFiler` and `ResourceFiler` bridged
+  to the desktop's file manager, and the Pinboard's commands taken, the
+  desktop's own pinboard left the user's.
+- `filerswis`, `fileraction` — the `FilerAction_` SWIs a task hands its
+  work through, and the `Filer_Action` task that copies, renames, deletes,
+  counts, finds and sets what it is handed, a step between polls, in a
+  window showing how far it has got.
 
 What FileSwitch hands a filing system — a path, a special field, a block to be
 filled — is built below the supervisor stack, so a filing system calling

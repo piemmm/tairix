@@ -230,7 +230,24 @@ pub(crate) struct Environment {
     pub(crate) rc_limit: u32,
     /// The profile the user chose for what the context runs, whatever its
     /// programs declare; none for each its own.
-    profile: Option<Bits>,
+    pub(crate) profile: Option<Bits>,
+    /// What runs as the program's last act, and how it ended while that runs.
+    epilogue: Option<Epilogue>,
+    concluding: Option<Ended>,
+}
+
+/// A SWI a module has performed as a context's program's last act, once the
+/// program is over and before its end is told, where the module still wants
+/// it then (`Os::set_epilogue`).
+#[derive(Clone, Copy, Debug)]
+pub struct Epilogue {
+    /// The SWI, its X bit set, so that an error it gives is ignored.
+    pub swi: u32,
+    /// The R0 it is given.
+    pub r0: u32,
+    /// Whether it has anything to do, asked as the program ends: a program
+    /// whose epilogue has none ends at once.
+    pub wanted: for<'a, 'b> fn(&'a mut Os<'b>) -> bool,
 }
 
 impl Environment {
@@ -266,6 +283,8 @@ impl Environment {
             return_code: 0,
             rc_limit: RC_LIMIT,
             profile: None,
+            epilogue: None,
+            concluding: None,
         }
     }
 
@@ -376,6 +395,17 @@ impl Os<'_> {
     /// The profile of the code running: a SWI's caller's.
     pub fn caller_bits(&mut self) -> Bits {
         self.world.processor.bits()
+    }
+
+    /// `work` done with `object` the current active object, the one before
+    /// put back after: for a module that changes a program's memory as the
+    /// active object itself.
+    pub fn as_active_object<T>(&mut self, object: u32, work: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.world.env.active_object();
+        self.world.env.set_active_object(object);
+        let done = work(self);
+        self.world.env.set_active_object(before);
+        done
     }
 
     /// `OS_ChangeEnvironment`, through `ChangeEnvironmentV`.
@@ -797,7 +827,42 @@ impl Os<'_> {
     fn default_exit(&mut self) -> Unwind {
         self.world.env.reinstate(&EXIT_HANDLERS);
         let code = self.world.processor.cpu().reg(Reg::field(2));
-        Unwind::Ended(Ended::Exit { code })
+        self.conclude(Ended::Exit { code })
+    }
+
+    /// `epilogue` performed as the current context's program's last act, or,
+    /// for none, nothing.
+    pub fn set_epilogue(&mut self, epilogue: Option<Epilogue>) {
+        self.world.env.epilogue = epilogue;
+    }
+
+    /// The current context's program over as `ended` says: its epilogue
+    /// entered first, in User mode, `ended` kept for when it is done, where
+    /// it has one.
+    pub fn conclude(&mut self, ended: Ended) -> Unwind {
+        let Some(epilogue) = self
+            .world
+            .env
+            .epilogue
+            .take()
+            .filter(|epilogue| (epilogue.wanted)(self))
+        else {
+            return Unwind::Ended(ended);
+        };
+        self.world.env.concluding = Some(ended);
+        let entry = self.world.routine_address(crate::host::Routine::Epilogue);
+        let bits = self.world.processor.bits();
+        let transfer = self.user_entry(bits, entry, |user| {
+            user[0] = epilogue.r0;
+            user[12] = epilogue.swi;
+        });
+        self.transfer(transfer)
+    }
+
+    /// The epilogue done: the program ends as it ended before it.
+    pub(crate) fn concluded(&mut self) -> Unwind {
+        let ended = self.world.env.concluding.take();
+        Unwind::Ended(ended.unwrap_or(Ended::Exit { code: 0 }))
     }
 
     /// The error handler's default: the error printed as RISC OS prints it,
@@ -816,7 +881,7 @@ impl Os<'_> {
                 return unwind;
             }
         }
-        Unwind::Ended(Ended::Error {
+        self.conclude(Ended::Error {
             number,
             block: buffer.wrapping_add(4),
         })

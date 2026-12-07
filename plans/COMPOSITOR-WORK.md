@@ -62,10 +62,10 @@ and are recorded below rather than as a stage of their own.
   `CloseRequested { window_id }`. Today the title is consumed only as the
   taskbar label; nothing renders it as a title bar.
 
-The `viewport.rs` root-viewport scrollbar is the exact precedent to follow:
-reserve a stable furniture gutter, shrink the client rect, keep a furniture hit
-map so a furniture press is never `FurnitureHit::Client`, and route furniture
-input to typed actions. This plan extends that pattern from the inner scrollbar
+The `viewport.rs` root-viewport scroll bars are the exact precedent to follow:
+reserve the furniture's room beside the client rather than over it, keep a
+furniture hit map so a furniture press is never `FurnitureHit::Client`, and
+route furniture input to typed actions. This plan extends that pattern from the inner scrollbar
 to the outer frame.
 
 ## 1. Guiding rules (do not violate)

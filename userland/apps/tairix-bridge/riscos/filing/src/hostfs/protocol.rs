@@ -269,6 +269,14 @@ pub enum Request<'a> {
         /// The root, by its place in the session's roots.
         root: u32,
     },
+    /// The directory `path` names shown to the user in the desktop's file
+    /// manager, which decides whether to show it: answered done once asked.
+    Reveal {
+        /// The root, by its place in the session's roots.
+        root: u32,
+        /// The path beneath the root.
+        path: &'a [u8],
+    },
 }
 
 /// One version of a file's data: the file, and the generation of its data
@@ -501,6 +509,7 @@ mod request_tag {
     pub(super) const DELETE: u8 = 12;
     pub(super) const RENAME: u8 = 13;
     pub(super) const SPACE: u8 = 14;
+    pub(super) const REVEAL: u8 = 15;
 }
 
 /// The byte each reply opens with.
@@ -534,6 +543,7 @@ impl<'a> Request<'a> {
             Self::Delete { .. } => request_tag::DELETE,
             Self::Rename { .. } => request_tag::RENAME,
             Self::Space { .. } => request_tag::SPACE,
+            Self::Reveal { .. } => request_tag::REVEAL,
         }
     }
 
@@ -548,6 +558,7 @@ impl<'a> Request<'a> {
                 | Self::List { .. }
                 | Self::ReadBytes { .. }
                 | Self::Space { .. }
+                | Self::Reveal { .. }
         )
     }
 
@@ -558,7 +569,11 @@ impl<'a> Request<'a> {
         out.byte(self.tag());
         match *self {
             Self::Roots => {}
-            Self::Read { root, path } | Self::Delete { root, path } => out.at(root, path),
+            Self::Read { root, path }
+            | Self::Delete { root, path }
+            | Self::Reveal { root, path } => {
+                out.at(root, path);
+            }
             Self::List {
                 root,
                 path,
@@ -707,6 +722,10 @@ impl<'a> Request<'a> {
                 to: at.text(PATH_MOST)?,
             },
             request_tag::SPACE => Self::Space { root: at.word()? },
+            request_tag::REVEAL => Self::Reveal {
+                root: at.word()?,
+                path: at.text(PATH_MOST)?,
+            },
             _ => return None,
         };
         at.done(request)
@@ -870,7 +889,8 @@ impl<'a> Reply<'a> {
                 | Request::Create { .. }
                 | Request::CreateDir { .. }
                 | Request::WriteInfo { .. }
-                | Request::Rename { .. },
+                | Request::Rename { .. }
+                | Request::Reveal { .. },
             ) => true,
             _ => false,
         };

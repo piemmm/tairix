@@ -36,15 +36,15 @@ use tairix_abi::window_ipc::{
     AlertSpec, AppBar, AppMenu, AppMenuItemId, BundleRunPath, ClipboardKind, CursorShape,
     DocumentName, DragItems, DropOperation, HandOverOutcome, HandOverTarget, KeyboardMode,
     LandingStep, LayerDepth, NameList, ObjectIds, OpenTarget, PickPurpose, PointerAction,
-    PreviewSubject, ScreensaverEntry, SystemTask, TerrainPlate, TooltipText, WallpaperPage,
-    WindowEvent, WindowRegion, WindowRequest, WindowTitle, WindowView, CLIPBOARD_MAX_BYTES,
-    DESKTOP_LAYER_MAX_PLATES, DROP_LANDING_MAX_WIRE_LEN, WINDOW_AUTHORISED_OUTPUT_REPLY_MAX,
-    WINDOW_CLIPBOARD_REPLY_LEN, WINDOW_CONNECT_REPLY_LEN, WINDOW_CURSOR_SETS_REPLY_MAX,
-    WINDOW_DRAG_SPOT_REPLY_MAX, WINDOW_DROP_TARGET_REPLY_MAX, WINDOW_HANDLE_REPLY_LEN,
-    WINDOW_HAND_OVER_REPLY_LEN, WINDOW_MENU_TEXT_REPLY_MAX, WINDOW_NOTIFY_SOURCES_REPLY_MAX,
-    WINDOW_OFFERED_FILE_REPLY_MAX, WINDOW_OFFERED_ITEMS_REPLY_MAX, WINDOW_OPEN_TARGET_REPLY_MAX,
-    WINDOW_PICKED_FILE_REPLY_MAX, WINDOW_PICKED_NAME_REPLY_MAX, WINDOW_SCREENSAVER_REPLY_MAX,
-    WINDOW_TERRAIN_REPLY_MAX, WINDOW_WALLPAPERS_REPLY_MAX,
+    PreviewSubject, ScreensaverEntry, ScrollBars, SystemTask, TerrainPlate, TooltipText,
+    WallpaperPage, WindowEvent, WindowFurniture, WindowRegion, WindowRequest, WindowTitle,
+    WindowView, CLIPBOARD_MAX_BYTES, DESKTOP_LAYER_MAX_PLATES, DROP_LANDING_MAX_WIRE_LEN,
+    WINDOW_AUTHORISED_OUTPUT_REPLY_MAX, WINDOW_CLIPBOARD_REPLY_LEN, WINDOW_CONNECT_REPLY_LEN,
+    WINDOW_CURSOR_SETS_REPLY_MAX, WINDOW_DRAG_SPOT_REPLY_MAX, WINDOW_DROP_TARGET_REPLY_MAX,
+    WINDOW_HANDLE_REPLY_LEN, WINDOW_HAND_OVER_REPLY_LEN, WINDOW_MENU_TEXT_REPLY_MAX,
+    WINDOW_NOTIFY_SOURCES_REPLY_MAX, WINDOW_OFFERED_FILE_REPLY_MAX, WINDOW_OFFERED_ITEMS_REPLY_MAX,
+    WINDOW_OPEN_TARGET_REPLY_MAX, WINDOW_PICKED_FILE_REPLY_MAX, WINDOW_PICKED_NAME_REPLY_MAX,
+    WINDOW_SCREENSAVER_REPLY_MAX, WINDOW_TERRAIN_REPLY_MAX, WINDOW_WALLPAPERS_REPLY_MAX,
 };
 use tairix_abi::window_ipc::{
     decode_riscos_applications_reply, decode_riscos_seen_reply, RegisteredApplication,
@@ -57,7 +57,9 @@ use tairix_input::wire::pointer_button_from_abi;
 use tairix_input::{InputEvent, PinchPhase};
 
 use crate::clipboard::{self, Landing};
-use crate::server::{DialogSpec, LayerSpec, PopupSpec, ToolSpec, WindowSizeState, WindowSizing};
+use crate::server::{
+    AttachedSpec, DialogSpec, LayerSpec, PopupSpec, ToolSpec, WindowSizeState, WindowSizing,
+};
 
 /// An open target an application pulled, owned rather than borrowed from the
 /// reply buffer so the pull can be drained in a loop.
@@ -745,6 +747,19 @@ pub enum PostedRequest {
     RiscOsChoices(u64),
     /// [`WindowClient::activate_window`].
     Activate,
+    /// [`WindowClient::move_window`], the distance across and down it asked:
+    /// each move its own, never folded, as distances add, so a refused one
+    /// names the distance its window did not go.
+    Move(i32, i32),
+    /// [`WindowClient::restack_window`]: each its own, in order, as each is
+    /// relative to the stack the one before left.
+    Restack,
+    /// [`WindowClient::set_scroll_bars`].
+    ScrollBars,
+    /// [`WindowClient::set_furniture`].
+    Furniture,
+    /// [`WindowClient::place_attached`].
+    PlaceAttached,
     /// [`WindowClient::set_clipboard`].
     SetClipboard,
     /// [`WindowClient::set_app_bar`].
@@ -799,6 +814,9 @@ impl PostedRequest {
                 | Self::FileOfferAnswer
                 | Self::Title
                 | Self::Sizing
+                | Self::ScrollBars
+                | Self::Furniture
+                | Self::PlaceAttached
                 | Self::Present
                 | Self::OfferedFile(_)
                 | Self::SizeState
@@ -847,6 +865,11 @@ impl PostedRequest {
             Self::OpenAlert(_) => "an alert",
             Self::Close => "a window's closing",
             Self::SizeState => "a window's size",
+            Self::Move(..) => "a window's move",
+            Self::Restack => "a window's place in the stack",
+            Self::ScrollBars => "a window's scroll bars",
+            Self::Furniture => "what a window's frame offers",
+            Self::PlaceAttached => "an attached window's place",
             Self::PickFile => "a file pick",
             Self::DocumentsFolder => "the documents folder",
             Self::BeginDrag => "a drag",
@@ -1088,6 +1111,9 @@ enum Asked {
     FileOfferAnswer(u32, bool),
     Title(WindowTitle),
     Sizing(WindowSizing),
+    ScrollBars(ScrollBars),
+    Furniture(WindowFurniture),
+    PlaceAttached(i32, i32),
     SizeState(WindowSizeState),
     BackdropBlur(u16),
     PlaceLayer(i32, i32, LayerDepth),
@@ -1116,6 +1142,9 @@ impl Asked {
             Self::FileOfferAnswer(..) => PostedRequest::FileOfferAnswer,
             Self::Title(_) => PostedRequest::Title,
             Self::Sizing(_) => PostedRequest::Sizing,
+            Self::ScrollBars(_) => PostedRequest::ScrollBars,
+            Self::Furniture(_) => PostedRequest::Furniture,
+            Self::PlaceAttached(..) => PostedRequest::PlaceAttached,
             Self::SizeState(_) => PostedRequest::SizeState,
             Self::BackdropBlur(_) => PostedRequest::BackdropBlur,
             Self::PlaceLayer(..) => PostedRequest::PlaceLayer,
@@ -1162,6 +1191,16 @@ impl Asked {
             },
             Self::Title(title) => WindowRequest::SetTitle { window_id, title },
             Self::Sizing(sizing) => WindowRequest::SetSizing { window_id, sizing },
+            Self::ScrollBars(bars) => WindowRequest::SetScrollBars { window_id, bars },
+            Self::Furniture(furniture) => WindowRequest::SetFurniture {
+                window_id,
+                furniture,
+            },
+            Self::PlaceAttached(offset_x, offset_y) => WindowRequest::PlaceAttached {
+                window_id,
+                offset_x,
+                offset_y,
+            },
             Self::SizeState(state) => WindowRequest::SetSizeState { window_id, state },
             Self::BackdropBlur(radius_px) => WindowRequest::SetBackdropBlur {
                 window_id,
@@ -1702,6 +1741,46 @@ impl<T: WindowTransport> WindowClient<T> {
         )
     }
 
+    /// Open a window attached to this app's own top-level or attached window
+    /// `spec.transient.parent_window_id`, its client `spec.offset_x` across
+    /// and `spec.offset_y` down from the parent's client origin and kept
+    /// there as the parent moves: a pane of a hosted desktop.
+    ///
+    /// It stands in front of its parent within its family, is hidden, shown
+    /// and closed with it, takes the keyboard only when pressed, and is
+    /// moved and resized only by this app ([`Self::place_attached`],
+    /// [`Self::resize`]). Answered as [`Self::create`] is; the session
+    /// refuses [`Errno::PermissionDenied`] unless this app's signed manifest
+    /// declares it hosts a foreign desktop.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::create`]'s.
+    pub fn create_attached(&mut self, spec: &AttachedSpec) -> Result<u64, Errno> {
+        let transient = &spec.transient;
+        let window_id = self.mint()?;
+        let request = WindowRequest::CreateAttached {
+            window_id,
+            parent_window_id: transient.parent_window_id,
+            shm_handle: transient.shm_handle,
+            event_endpoint: transient.event_endpoint,
+            frame_count: transient.frame_count,
+            width_px: transient.surface.width_px,
+            height_px: transient.surface.height_px,
+            stride_bytes: transient.surface.stride_bytes,
+            format: transient.surface.format,
+            offset_x: spec.offset_x,
+            offset_y: spec.offset_y,
+            framed: spec.framed,
+        };
+        self.open(
+            window_id,
+            Some(transient.parent_window_id),
+            &request,
+            &transient.surface,
+        )
+    }
+
     /// Open a desktop layer surface: an undecorated surface placed in
     /// **screen** coordinates, in the desktop's own stacking layers rather
     /// than inside a window of this app's.
@@ -1938,7 +2017,16 @@ impl<T: WindowTransport> WindowClient<T> {
             .any(|record| record.window_id == window_id && record.frames != Frames::Mapped)
     }
 
-    /// Close window `window_id`, and with it every transient hung from it.
+    /// Whether this client still holds window `window_id`.
+    #[cfg(test)]
+    pub(crate) fn holds_window(&self, window_id: u64) -> bool {
+        self.presented
+            .iter()
+            .any(|record| record.window_id == window_id)
+    }
+
+    /// Close window `window_id`, and with it every transient hung from it
+    /// and every window attached to one of those.
     ///
     /// The client forgets them at once — they are certainly not ones to
     /// keep re-presenting, nor to post to — and what they have in flight is
@@ -1949,16 +2037,22 @@ impl<T: WindowTransport> WindowClient<T> {
     ///
     /// A transport failure.
     pub fn close(&mut self, window_id: u64) -> Result<(), Errno> {
-        // The session closes a window's transients with it.
-        while let Some(transient) = self
-            .presented
-            .iter()
-            .find(|record| record.owner == Some(window_id))
-            .map(|record| record.window_id)
-        {
-            self.forget(transient);
+        // The session closes a window's transients with it, and theirs with
+        // them.
+        let mut closing = Vec::from([window_id]);
+        let mut next = 0;
+        while let Some(&parent) = closing.get(next) {
+            closing.extend(
+                self.presented
+                    .iter()
+                    .filter(|record| record.owner == Some(parent))
+                    .map(|record| record.window_id),
+            );
+            next += 1;
         }
-        self.forget(window_id);
+        for id in closing {
+            self.forget(id);
+        }
         self.post_own(
             window_id,
             PostedRequest::Close,
@@ -2106,6 +2200,59 @@ impl<T: WindowTransport> WindowClient<T> {
     /// failure.
     pub fn set_sizing(&mut self, window_id: u64, sizing: WindowSizing) -> Result<(), Errno> {
         self.post_or_hold(window_id, Asked::Sizing(sizing), Carried::Nothing)
+    }
+
+    /// Give this client's own top-level or attached window `window_id` the
+    /// scroll bars `bars` declares, or take them away where it declares
+    /// neither axis.
+    /// The window manager draws and works them, telling each scroll the user
+    /// asks for as a [`WindowEvent::ScrollRequested`]; the window restates
+    /// its bars where it scrolled. Only the newest is sent while one is in
+    /// flight.
+    ///
+    /// # Errors
+    ///
+    /// A transport failure.
+    ///
+    /// [`WindowEvent::ScrollRequested`]: tairix_abi::window_ipc::WindowEvent::ScrollRequested
+    pub fn set_scroll_bars(&mut self, window_id: u64, bars: ScrollBars) -> Result<(), Errno> {
+        self.post_or_hold(window_id, Asked::ScrollBars(bars), Carried::Nothing)
+    }
+
+    /// Say what of its frame this client's own top-level window `window_id`
+    /// supports: a command it does not keeps its control's slot, disabled, and
+    /// a window with no title band is moved by nothing of its own. Only the
+    /// newest is sent while one is in flight.
+    ///
+    /// # Errors
+    ///
+    /// A transport failure.
+    pub fn set_furniture(
+        &mut self,
+        window_id: u64,
+        furniture: WindowFurniture,
+    ) -> Result<(), Errno> {
+        self.post_or_hold(window_id, Asked::Furniture(furniture), Carried::Nothing)
+    }
+
+    /// Put this client's own attached window `window_id` `offset_x` across
+    /// and `offset_y` down from its parent's client origin, exactly. Only the
+    /// newest is sent while one is in flight.
+    ///
+    /// # Errors
+    ///
+    /// A transport failure.
+    pub fn place_attached(
+        &mut self,
+        window_id: u64,
+        offset_x: i32,
+        offset_y: i32,
+    ) -> Result<(), Errno> {
+        self.post_or_hold(
+            window_id,
+            Asked::PlaceAttached(offset_x, offset_y),
+            Carried::Nothing,
+        )
     }
 
     /// Ask for window `window_id` to be put into `state` — the app's half
@@ -3106,6 +3253,47 @@ impl<T: WindowTransport> WindowClient<T> {
             window_id,
             PostedRequest::Activate,
             &WindowRequest::ActivateWindow { window_id },
+            Carried::Nothing,
+        )
+    }
+
+    /// Move this client's own top-level window `window_id` `dx` across and
+    /// `dy` down in physical pixels, kept on the work area. Nothing says
+    /// where it went: a window is never told its place on the screen.
+    ///
+    /// # Errors
+    ///
+    /// A transport failure.
+    pub fn move_window(&mut self, window_id: u64, dx: i32, dy: i32) -> Result<(), Errno> {
+        self.post_own(
+            window_id,
+            PostedRequest::Move(dx, dy),
+            &WindowRequest::MoveWindow { window_id, dx, dy },
+            Carried::Nothing,
+        )
+    }
+
+    /// Put this client's own top-level window `window_id` directly behind or
+    /// in front of `anchor`, another of its own, never over another
+    /// application's window.
+    ///
+    /// # Errors
+    ///
+    /// A transport failure.
+    pub fn restack_window(
+        &mut self,
+        window_id: u64,
+        anchor: u64,
+        place: tairix_abi::window_ipc::StackPlace,
+    ) -> Result<(), Errno> {
+        self.post_own(
+            window_id,
+            PostedRequest::Restack,
+            &WindowRequest::RestackWindow {
+                window_id,
+                anchor,
+                place,
+            },
             Carried::Nothing,
         )
     }

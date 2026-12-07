@@ -132,6 +132,95 @@ fn exit_with_abex_ends_with_its_code_and_a_code_past_the_limit_is_an_error() {
 }
 
 #[test]
+fn an_epilogue_runs_as_the_programs_last_act_waiting_as_its_own_swi_and_the_end_is_kept() {
+    let mut s = session();
+    let reads = crate::Epilogue {
+        swi: X | READ_C,
+        r0: 0,
+        wanted: |_| true,
+    };
+    s.kernel.os().set_epilogue(Some(reads));
+    assert_eq!(
+        s.start_swi(EXIT, registers(&[0, ABEX, 7])),
+        Outcome::Waiting(Wait::Input { until: None }),
+        "its SWI waits and is performed again, as a program's own"
+    );
+    s.arrive(5, InputEvent::Key(b'k'));
+    s.clock.set(5);
+    assert_eq!(s.resume(), Outcome::Ended(Ended::Exit { code: 7 }));
+    assert_eq!(
+        s.start_swi(EXIT, registers(&[0, ABEX, 3])),
+        Outcome::Ended(Ended::Exit { code: 3 }),
+        "taken once run: the next program's end is its own"
+    );
+}
+
+#[test]
+fn an_epilogue_with_nothing_to_do_ends_the_program_at_once() {
+    let mut s = session();
+    let idle = crate::Epilogue {
+        swi: X | READ_C,
+        r0: 0,
+        wanted: |_| false,
+    };
+    s.kernel.os().set_epilogue(Some(idle));
+    assert_eq!(
+        s.start_swi(EXIT, registers(&[0, ABEX, 5])),
+        Outcome::Ended(Ended::Exit { code: 5 })
+    );
+}
+
+#[test]
+fn a_key_a_press_or_escape_answers_a_prompt_and_a_move_or_release_does_not() {
+    let mut s = session();
+    let taken = |s: &mut Session, event: Option<InputEvent>| {
+        if let Some(event) = event {
+            s.arrive(0, event);
+        }
+        s.kernel.os().take_key_or_click().expect("read")
+    };
+    let at = |buttons| {
+        Some(InputEvent::Pointer {
+            x: 100,
+            y: 100,
+            buttons,
+        })
+    };
+    assert!(!taken(&mut s, None), "nothing yet");
+    assert!(taken(&mut s, Some(InputEvent::Key(b'a'))));
+    assert!(!taken(&mut s, None), "the key taken with the answer");
+    assert!(!taken(&mut s, at(0)), "a move");
+    assert!(taken(&mut s, at(4)), "a press");
+    assert!(!taken(&mut s, at(0)), "its release");
+    assert!(taken(&mut s, Some(InputEvent::Key(0x1B))), "Escape");
+    assert!(!s.kernel.os().escape_set(), "its condition cleared");
+}
+
+#[test]
+fn an_epilogue_follows_an_error_the_default_handler_reports_and_keeps_it() {
+    let mut s = session();
+    s.capture_output();
+    let writes = crate::Epilogue {
+        swi: X | crate::swi::os::WRITE_C,
+        r0: u32::from(b'!'),
+        wanted: |_| true,
+    };
+    s.kernel.os().set_epilogue(Some(writes));
+    match s.start_swi(EXIT, registers(&[0, ABEX, 300])) {
+        Outcome::Ended(Ended::Error { number, block }) => {
+            assert_eq!(number, 0x1E2);
+            assert_eq!(s.error_text(block), b"Return code limit exceeded");
+        }
+        other => panic!("{other:?}"),
+    }
+    let output = s.output();
+    assert!(
+        output.ends_with(b"!"),
+        "the error reported, then the epilogue: {output:?}"
+    );
+}
+
+#[test]
 fn a_changed_exit_handler_is_entered_in_user_mode_with_its_workspace() {
     let mut s = session();
     s.poke(CODE, &[asm::str(2, 12, 0), asm::b(CODE + 4, CODE + 4)]);
@@ -221,6 +310,10 @@ const NOTING: crate::output::VduDrivers = crate::output::VduDrivers {
     },
     latch: |os, now| note(os, |work| work.latched_to = now),
     deadline: |_| None,
+    next_frame: crate::output::next_tick,
+    desktop: crate::output::no_desktop,
+    hide: crate::output::no_hiding,
+    shown: crate::output::always_shown,
     edit: |_, _| Ok(None),
     monitor: |_| 0,
     set_monitor: |_, _| {},

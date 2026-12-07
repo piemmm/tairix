@@ -19,6 +19,16 @@
           }
         ]
       }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -c 'import json,sys; print(json.dumps({\"hookSpecificOutput\":{\"hookEventName\":\"SubagentStart\",\"additionalContext\":open(sys.argv[1], encoding=\"utf-8\").read()}}))' \"${CLAUDE_PROJECT_DIR:-.}/.claude/hard-rules.md\""
+          }
+        ]
+      }
     ]
   }
 }

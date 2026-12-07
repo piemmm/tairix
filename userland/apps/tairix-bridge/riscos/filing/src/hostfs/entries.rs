@@ -74,12 +74,18 @@ fn named(os: &mut Os<'_>, at: u32) -> Result<Named, Fail> {
     if !ended {
         return Err(fail(os, BAD_NAME));
     }
+    named_by(os, &text)
+}
+
+/// The disc and path the absolute path `text` names, `:disc.$` and the
+/// rest.
+fn named_by(os: &mut Os<'_>, text: &[u8]) -> Result<Named, Fail> {
     let (disc_name, rest) = match text.strip_prefix(b":") {
         Some(rest) => {
             let end = rest.iter().position(|&b| b == b'.').unwrap_or(rest.len());
             (Some(&rest[..end]), rest.get(end + 1..).unwrap_or_default())
         }
-        None => (None, &text[..]),
+        None => (None, text),
     };
     let path = match rest.strip_prefix(b"$") {
         Some(b"") => &[][..],
@@ -97,6 +103,26 @@ fn named(os: &mut Os<'_>, at: u32) -> Result<Named, Fail> {
         place,
         path: path.to_vec(),
     })
+}
+
+/// The directory the absolute path `text` names, `:disc.$` and the rest,
+/// shown to the user in the desktop's file manager: false where its disc is
+/// one of the session's own, which the desktop does not hold.
+///
+/// # Errors
+///
+/// What the files side refused, or the relay's own failure.
+pub(super) fn reveal(os: &mut Os<'_>, text: &[u8]) -> Result<bool, Fail> {
+    let named = named_by(os, text)?;
+    if matches!(named.place, Place::Memory(_)) {
+        return Ok(false);
+    }
+    let request = Request::Reveal {
+        root: named.root(),
+        path: &named.path,
+    };
+    done(os, named.place, &request)?;
+    Ok(true)
 }
 
 /// The object `named` names.

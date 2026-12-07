@@ -3,13 +3,16 @@
 //! session whose spawn share is the screens' damage ring ([`crate::ring`]).
 //!
 //! - The front end sends [`Command`]s: the session's [`Begin`] first, then
-//!   run and hold, input for a context, the ring's space released, relays
-//!   answered, the boot, launches, quits and pauses, the machine's memory
-//!   pressure and the desktop's text.
+//!   run and hold, input for a context or the desktop, the ring's space
+//!   released, relays answered, the boot, launches, quits and pauses, the
+//!   machine's memory pressure, the desktop's text and screen, what the user
+//!   asks of a Wimp window, and the Task Manager's quit of a task.
 //! - The worker sends [`Event`]s: input taken in, launches made or refused,
 //!   screens, their damage and what is drawn over them, the guest setting its
 //!   pointer, the memory each context and the session hold, relays to carry,
-//!   the boot's failures, and contexts ended.
+//!   the boot's failures, the Wimp's windows shown with the windows nested in
+//!   them, gone and drawn on, the tasks and command windows' titles, and
+//!   contexts ended.
 //!
 //! Every decoder is total: a payload that is not exactly one message within
 //! its bounds is a [`WireError`], and the side that reads one ends the
@@ -21,7 +24,11 @@ use tairix_hash::HashSeed;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_arm::cpu::Unmodelled;
 use tairix_riscos_arm::mmu::PAGE_SIZE;
-use tairix_riscos_kernel::desktop::DesktopFont;
+use tairix_riscos_kernel::desktop::{
+    is_coord, Asked, Caret, DesktopFont, DesktopScreen, Furniture, NestedView, NESTED_MOST,
+    RING_MOST,
+};
+use tairix_riscos_kernel::desktop::{COMMAND_TITLE_MOST, TASK_NAME_MOST, TITLE_MOST};
 use tairix_riscos_kernel::input::{buttons, InputEvent};
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::layout::{Layout, RISC_OS_5, SHARED};
@@ -35,7 +42,7 @@ use tairix_riscos_vdu::display::{
     EIG_MOST, POINTER_COLOURS, POINTER_HEIGHT_MOST, POINTER_WIDTH_MOST,
 };
 use tairix_sandbox::proto::{FRAME_HEADER_LEN, MAX_FRAME};
-use tairix_sandbox::wire::{Reader, Room, WireError, Writer, BYTES_PREFIX};
+use tairix_sandbox::wire::{Reader, Refusable, Room, WireError, Writer, BYTES_PREFIX};
 
 /// A context as the protocol names it: the worker numbers each context it
 /// makes above the one before, and never gives a number twice.
@@ -44,6 +51,15 @@ pub type Context = u32;
 /// The context no launch makes: the boot's, which the session's own relays
 /// are made for.
 pub const BOOT: Context = 0;
+
+/// The highest code a key typed into the desktop gives: the Wimp's key codes
+/// run to &1FF.
+pub const TYPED_MOST: u32 = 0x1FF;
+
+/// Where the desktop's input goes, and what its credit is told for: the
+/// pointer over the Wimp's windows and the keys typed into them, taken by the
+/// Window Manager rather than any one context.
+pub const DESKTOP: Context = u32::MAX;
 
 /// The most bytes a relay's request or reply carries.
 pub const RELAY_MOST: usize = 1 << 20;
@@ -55,9 +71,12 @@ pub const MEMO_MOST: u32 = 1 << 12;
 /// The largest payload a relay or its answer takes: its tag, serial,
 /// context, flag and side, and its bytes.
 const RELAY_PAYLOAD: usize = RELAY_MOST + 1 + 4 + 4 + 1 + 1 + BYTES_PREFIX;
+/// A desktop screen's bytes: its width, height and eigen factor, and its
+/// furniture's four sides.
+const DESKTOP_SCREEN_LEN: usize = 7 * 4;
 /// The largest [`Begin`]: its tag, sizes and real time, its zone's flag,
-/// store and name, its keyboard, desktop font, pressure and platform, and
-/// its caches' key.
+/// store and name, its keyboard, desktop font and screen, pressure and
+/// platform, and its caches' key.
 const BEGIN_PAYLOAD: usize = 1
     + 3 * 4
     + 8
@@ -68,6 +87,7 @@ const BEGIN_PAYLOAD: usize = 1
     + 4
     + FONT_FAMILY_KEY_LEN
     + 2
+    + DESKTOP_SCREEN_LEN
     + 1
     + 1
     + HashSeed::LEN;
@@ -82,6 +102,9 @@ pub const FRAME_MOST: usize = PAYLOAD_MOST + FRAME_HEADER_LEN;
 /// The most launches and quits a front end has unanswered: what the worker
 /// keeps while they wait for the session to let them be made.
 pub const WAITING_MOST: usize = 64;
+/// The most contexts a session runs at once, the room its front end keeps
+/// from the start to follow them.
+pub use tairix_riscos_kernel::context::CONTEXTS_MOST;
 /// The slot a launch running an application's `!Boot` is given, and the
 /// least any launch is: a RiscPC's default `WimpSlot`.
 pub const SLOT_LEAST: u32 = 640 << 10;
@@ -89,8 +112,15 @@ pub const SLOT_LEAST: u32 = 640 << 10;
 /// in its debugger applies each as it comes, so these are what a running
 /// session gathers in a turn.
 pub const DEBUG_MOST: usize = 64;
+
+/// The most window requests the worker keeps unapplied. A window's later
+/// opening or scroll takes its earlier's place and a second close of it is
+/// the first, so each window has three at most; and between two of the
+/// worker's takings the windows the front end may ask of are those it was
+/// shown, gone or not, and those shown since: twice the most shown at once.
+pub const ASKED_MOST: usize = 6 * tairix_riscos_kernel::desktop::OPEN_MOST;
 /// The longest command line a launch carries, its terminator apart.
-pub const LINE_MOST: usize = tairix_obey::command::MOST_LINE - 1;
+pub const LINE_MOST: usize = tairix_obey::command::MOST_TEXT;
 /// The most pixels across or down a screen has.
 pub const SCREEN_MOST: u32 = 1 << 14;
 /// The most failures the boot tells: those its report keeps.
@@ -180,6 +210,8 @@ pub struct Begin<'a> {
     pub keyboard: u32,
     /// The TAIRiX desktop's interface text.
     pub font: DesktopFont,
+    /// The desktop the session's Wimp sees.
+    pub screen: DesktopScreen,
     /// The machine's memory pressure.
     pub pressure: PressureBand,
     /// What the session is.
@@ -324,6 +356,12 @@ pub enum Command<'a> {
         /// The context.
         context: Context,
     },
+    /// The task `context` runs asked to quit, as the Task Manager asks one
+    /// alone: it may object, as it may to RISC OS's.
+    QuitTask {
+        /// The context.
+        context: Context,
+    },
     /// `context`, one launched, held where it stands while the others run,
     /// or let go on.
     Pause {
@@ -336,11 +374,298 @@ pub enum Command<'a> {
     Pressure(PressureBand),
     /// The TAIRiX desktop's interface text is now this.
     Font(DesktopFont),
+    /// The desktop the session's Wimp sees is now this: the work area, its
+    /// pixels' size and its windows' furniture changed.
+    DesktopScreen(DesktopScreen),
     /// The front end's speaker as it now stands, or none where it has none:
     /// the latest standing is all that counts.
     Speaker(Option<Speaker>),
     /// A request of the session's debugger.
     Debug(tairix_riscos_kernel::probe::session::Request),
+    /// What the user asks of a Wimp window, as RISC OS asks its task:
+    /// `Open_Window_Request`, `Close_Window_Request` or `Scroll_Request`.
+    Ask(Asked),
+}
+
+/// A Wimp window as it stands (`plans/RISCOS-EMULATOR.md` §9.3): where it
+/// shows on the virtual screen, its view of its work area, its furniture and
+/// title, its surface's size, and its place in the session's stack.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WindowShown<'a> {
+    /// Its visible area, in OS units: left, bottom, right and top.
+    pub visible: [i32; 4],
+    /// Its scroll offsets, in OS units.
+    pub scroll: [i32; 2],
+    /// Its work area's extent, in OS units: left, bottom, right and top.
+    pub extent: [i32; 4],
+    /// Its furniture, how it scrolls and whether it is a pane, as a
+    /// new-format window's flags name them: bits 24 to 30, 8, 9 and 5.
+    pub furniture: u32,
+    /// Whether it has a border.
+    pub bordered: bool,
+    /// Its title, at most [`TITLE_MOST`] bytes of RISC OS text.
+    pub title: &'a [u8],
+    /// Its surface's pixels across and down, each from one to
+    /// [`SCREEN_MOST`].
+    pub pixels: [u32; 2],
+    /// The window in front of it, -1 for none.
+    pub in_front: u32,
+    /// The caret drawn in it.
+    pub caret: Option<Caret>,
+    /// The number of the latest open asked of it its task has answered.
+    pub answered: u32,
+    /// The windows nested in it whose furniture the desktop draws.
+    pub nested: Nested<'a>,
+}
+
+impl WindowShown<'_> {
+    /// Whether the protocol carries it: its edges, scroll offsets, extent
+    /// and caret within the desktop's coordinate bound, and its visible area
+    /// no wider or taller than nothing the wrong way round.
+    #[must_use]
+    pub const fn is_carried(&self) -> bool {
+        is_edges(self.visible)
+            && are_coords(&self.scroll)
+            && are_coords(&self.extent)
+            && match self.caret {
+                Some(caret) => are_coords(&caret.at),
+                None => true,
+            }
+    }
+}
+
+/// Whether `rect` is edges the protocol carries: each within the desktop's
+/// coordinate bound, its left at most its right and its bottom at most its
+/// top.
+#[must_use]
+pub const fn is_edges(rect: [i32; 4]) -> bool {
+    are_coords(&rect) && rect[0] <= rect[2] && rect[1] <= rect[3]
+}
+
+/// Whether every one of `words` lies within the desktop's coordinate bound.
+#[must_use]
+pub const fn are_coords(words: &[i32]) -> bool {
+    let mut at = 0;
+    while at < words.len() {
+        if !is_coord(words[at]) {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// A coordinate read from `r`, refused beyond the desktop's bound.
+fn coord(r: &mut Reader<'_>) -> Result<i32, WireError> {
+    let value = r.i32()?;
+    if is_coord(value) {
+        Ok(value)
+    } else {
+        Err(WireError::Malformed)
+    }
+}
+
+/// `N` coordinates read from `r`, each refused beyond the desktop's bound.
+fn coords<const N: usize>(r: &mut Reader<'_>) -> Result<[i32; N], WireError> {
+    let mut words = [0; N];
+    for word in &mut words {
+        *word = coord(r)?;
+    }
+    Ok(words)
+}
+
+/// Edges read from `r`, refused where [`is_edges`] does not hold.
+fn edges(r: &mut Reader<'_>) -> Result<[i32; 4], WireError> {
+    let rect = coords(r)?;
+    if is_edges(rect) {
+        Ok(rect)
+    } else {
+        Err(WireError::Malformed)
+    }
+}
+
+/// The windows nested in a window as the desktop draws their furniture, at
+/// most [`NESTED_MOST`] of them: encoded once, checked whole wherever it is
+/// decoded, and read a window at a time ([`Nested::iter`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Nested<'a>(&'a [u8]);
+
+/// The most bytes one window of a [`Nested`] takes: its handle, the window
+/// in front of it, fourteen words of geometry, its furniture, its focus, its
+/// title and its ring.
+const NESTED_ENTRY_MOST: usize =
+    4 + 4 + 14 * 4 + 4 + 1 + BYTES_PREFIX + TITLE_MOST + 1 + RING_MOST * 16;
+
+/// The most bytes a [`Nested`] takes.
+const NESTED_BYTES_MOST: usize = 1 + NESTED_MOST * NESTED_ENTRY_MOST;
+
+/// One window of a [`Nested`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NestedShown<'a> {
+    /// Its handle.
+    pub handle: u32,
+    /// The window in front of it among those nested in its parent, -1 for
+    /// none.
+    pub in_front: u32,
+    /// Its outline, its furniture's included, in OS units.
+    pub outline: [i32; 4],
+    /// Where its work area shows, in OS units.
+    pub visible: [i32; 4],
+    /// Its scroll offsets.
+    pub scroll: [i32; 2],
+    /// Its work area's extent.
+    pub extent: [i32; 4],
+    /// Its furniture and how it scrolls, as [`WindowShown::furniture`].
+    pub furniture: u32,
+    /// Whether it has the input focus.
+    pub focused: bool,
+    /// Its title, at most [`TITLE_MOST`] bytes of RISC OS text.
+    pub title: &'a [u8],
+    ring: ([[i32; 4]; RING_MOST], usize),
+}
+
+impl NestedShown<'_> {
+    /// Where its border and furniture show, in OS units.
+    #[must_use]
+    pub fn ring(&self) -> &[[i32; 4]] {
+        &self.ring.0[..self.ring.1]
+    }
+}
+
+// A Nested counts its windows and each ring its rectangles in one byte.
+const _: () = assert!(NESTED_MOST <= u8::MAX as usize);
+const _: () = assert!(RING_MOST <= u8::MAX as usize);
+
+/// Whether the protocol carries nested window `view`: its geometry as
+/// [`WindowShown::is_carried`] holds a window's, its ring's carried
+/// rectangles edges too.
+fn nested_carried(view: &NestedView<'_>) -> bool {
+    is_edges(view.outline)
+        && is_edges(view.visible)
+        && are_coords(&view.scroll)
+        && are_coords(&view.extent)
+        && view.ring.iter().take(RING_MOST).all(|&rect| is_edges(rect))
+}
+
+impl<'a> Nested<'a> {
+    /// The windows `bytes` encodes, checked whole.
+    ///
+    /// # Errors
+    ///
+    /// [`WireError::Malformed`] past a bound, or for anything but exactly
+    /// the windows it counts.
+    pub fn of(bytes: &'a [u8]) -> Result<Self, WireError> {
+        let mut r = Reader::new(bytes);
+        if bytes.is_empty() {
+            return Ok(Self(bytes));
+        }
+        let count = usize::from(r.u8()?);
+        if count == 0 || count > NESTED_MOST {
+            return Err(WireError::Malformed);
+        }
+        for _ in 0..count {
+            nested_shown(&mut r)?;
+        }
+        if !r.is_exhausted() {
+            return Err(WireError::Malformed);
+        }
+        Ok(Self(bytes))
+    }
+
+    /// The windows `views` describes encoded, the first [`NESTED_MOST`] of
+    /// those the protocol carries, each ring to [`RING_MOST`] rectangles and
+    /// each title to [`TITLE_MOST`] bytes: none where there is no memory.
+    #[must_use]
+    pub fn encode(views: &[NestedView<'_>]) -> Option<alloc::vec::Vec<u8>> {
+        let carried = || {
+            views
+                .iter()
+                .filter(|view| nested_carried(view))
+                .take(NESTED_MOST)
+        };
+        let mut w: Writer<Refusable> = Writer::refusable();
+        if let Ok(count) = u8::try_from(carried().count()) {
+            if count > 0 {
+                w.u8(count);
+            }
+        }
+        for view in carried() {
+            w.u32(view.handle);
+            w.u32(view.in_front);
+            for word in view
+                .outline
+                .into_iter()
+                .chain(view.visible)
+                .chain(view.scroll)
+                .chain(view.extent)
+            {
+                w.i32(word);
+            }
+            w.u32(view.furniture);
+            put_flag(&mut w, view.focused);
+            w.bytes(&view.title[..view.title.len().min(TITLE_MOST)]);
+            let ring = &view.ring[..view.ring.len().min(RING_MOST)];
+            w.u8(u8::try_from(ring.len()).unwrap_or(0));
+            for rect in ring {
+                for word in rect {
+                    w.i32(*word);
+                }
+            }
+        }
+        w.finish()
+    }
+
+    /// The windows [`Nested::encode`] gave as `bytes`, which need no check.
+    pub(crate) const fn encoded(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+
+    /// Its windows, in the order encoded.
+    pub fn iter(self) -> impl Iterator<Item = NestedShown<'a>> {
+        let mut r = Reader::new(self.0);
+        let count = if self.0.is_empty() {
+            0
+        } else {
+            r.u8().map_or(0, usize::from)
+        };
+        (0..count).map_while(move |_| nested_shown(&mut r).ok())
+    }
+
+    /// The bytes it is encoded in.
+    #[must_use]
+    pub const fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+}
+
+/// One window of a [`Nested`], read from `r`.
+fn nested_shown<'a>(r: &mut Reader<'a>) -> Result<NestedShown<'a>, WireError> {
+    let handle = r.u32()?;
+    let in_front = r.u32()?;
+    let (outline, visible, scroll, extent) = (edges(r)?, edges(r)?, coords(r)?, coords(r)?);
+    let furniture = r.u32()?;
+    let focused = flag(r)?;
+    let title = r.bytes(TITLE_MOST)?;
+    let count = usize::from(r.u8()?);
+    if count > RING_MOST {
+        return Err(WireError::Malformed);
+    }
+    let mut ring = [[0; 4]; RING_MOST];
+    for rect in ring.iter_mut().take(count) {
+        *rect = edges(r)?;
+    }
+    Ok(NestedShown {
+        handle,
+        in_front,
+        outline,
+        visible,
+        scroll,
+        extent,
+        furniture,
+        focused,
+        title,
+        ring: (ring, count),
+    })
 }
 
 /// A context's screen as it stands: what its damage is drawn on.
@@ -468,6 +793,16 @@ pub enum Event<'a> {
         /// Its context.
         context: Context,
     },
+    /// `context`, which the session's guest started, runs `line`: as for
+    /// [`Event::Launched`], every event of the context follows this, and its
+    /// [`Event::Ended`] comes last.
+    Started {
+        /// Its context.
+        context: Context,
+        /// The command line, as much of it as a launch carries
+        /// ([`carried`]).
+        line: &'a [u8],
+    },
     /// Launch `serial` made no context: the error that refused it, none
     /// where the session had no room.
     Refused {
@@ -536,6 +871,22 @@ pub enum Event<'a> {
         /// Whether it shows.
         shown: bool,
     },
+    /// `context`'s screen, told before, is out of sight: its command window
+    /// closed, or its program a Wimp task. Its next [`Event::Screen`] shows
+    /// it afresh.
+    Unshown {
+        /// The context.
+        context: Context,
+    },
+    /// `context`'s command window titled `title`, or, for an empty one, by
+    /// its command line again.
+    Titled {
+        /// The context.
+        context: Context,
+        /// The title, at most [`COMMAND_TITLE_MOST`] bytes, none of them a
+        /// control character.
+        title: &'a [u8],
+    },
     /// What `context` holds of its own as it now stands, in bytes.
     Own {
         /// The context.
@@ -602,6 +953,42 @@ pub enum Event<'a> {
     Silent,
     /// A report of the session's debugger.
     Debug(Said<'a>),
+    /// Wimp window `window` of `context`'s task as it now stands: opened,
+    /// or moved, scrolled, restacked, retitled or refurnished. Its damage
+    /// follows.
+    Window {
+        /// The task's context.
+        context: Context,
+        /// The window.
+        window: u32,
+        /// How it stands.
+        shown: WindowShown<'a>,
+    },
+    /// Wimp window `window` closed or deleted: nothing of it shows.
+    WindowGone {
+        /// The window.
+        window: u32,
+    },
+    /// `context` now runs the Wimp task named `name`, or, for none, no task.
+    Task {
+        /// The context.
+        context: Context,
+        /// The task's name, at most [`TASK_NAME_MOST`] bytes, none of them a
+        /// control character.
+        name: Option<&'a [u8]>,
+    },
+    /// `lines` lines of Wimp window `window`'s surface from line `first`,
+    /// each its pixels as `&RRGGBB` words, in the damage ring at `offset`.
+    WindowDamage {
+        /// The window.
+        window: u32,
+        /// The first line, from the top.
+        first: u32,
+        /// The lines, at least one.
+        lines: u32,
+        /// Where they are in the ring.
+        offset: u32,
+    },
 }
 
 mod tag {
@@ -620,6 +1007,11 @@ mod tag {
     pub(super) const FONT: u8 = 13;
     pub(super) const SPEAKER: u8 = 14;
     pub(super) const DEBUG: u8 = 15;
+    pub(super) const OPEN_WINDOW: u8 = 16;
+    pub(super) const CLOSE_WINDOW: u8 = 17;
+    pub(super) const QUIT_TASK: u8 = 18;
+    pub(super) const DESKTOP_SCREEN: u8 = 19;
+    pub(super) const SCROLL_WINDOW: u8 = 20;
 
     pub(super) const CREDIT: u8 = 1;
     pub(super) const LAUNCHED: u8 = 2;
@@ -640,14 +1032,26 @@ mod tag {
     pub(super) const SOUND: u8 = 17;
     pub(super) const SILENT: u8 = 18;
     pub(super) const DEBUG_SAID: u8 = 19;
+    pub(super) const WINDOW: u8 = 20;
+    pub(super) const WINDOW_GONE: u8 = 21;
+    pub(super) const WINDOW_DAMAGE: u8 = 22;
+    pub(super) const STARTED: u8 = 23;
+    pub(super) const TASK: u8 = 24;
+    pub(super) const UNSHOWN: u8 = 25;
+    pub(super) const TITLED: u8 = 26;
 
     pub(super) const KEY: u8 = 1;
     pub(super) const TRANSITION: u8 = 2;
     pub(super) const POINTER_EVENT: u8 = 3;
     pub(super) const MOTION: u8 = 4;
+    pub(super) const OVER: u8 = 5;
+    pub(super) const TYPED: u8 = 6;
+    pub(super) const FOCUS: u8 = 7;
+    pub(super) const LEFT: u8 = 8;
 
     pub(super) const FILES: u8 = 0;
     pub(super) const FONTS: u8 = 1;
+    pub(super) const DESKTOP: u8 = 2;
 
     pub(super) const EXIT: u8 = 1;
     pub(super) const ERROR: u8 = 2;
@@ -738,6 +1142,30 @@ fn put_event<R: Room>(w: &mut Writer<R>, event: InputEvent) {
             w.i32(dy);
             w.u32(buttons);
         }
+        InputEvent::Over {
+            window,
+            x,
+            y,
+            buttons,
+        } => {
+            w.u8(tag::OVER);
+            w.u32(window);
+            w.i32(x);
+            w.i32(y);
+            w.u32(buttons);
+        }
+        InputEvent::Typed { code } => {
+            w.u8(tag::TYPED);
+            w.u32(code);
+        }
+        InputEvent::Focus { window } => {
+            w.u8(tag::FOCUS);
+            w.u32(window);
+        }
+        InputEvent::Left { window } => {
+            w.u8(tag::LEFT);
+            w.u32(window);
+        }
     }
 }
 
@@ -758,6 +1186,21 @@ fn event(r: &mut Reader<'_>) -> Result<InputEvent, WireError> {
             dy: r.i32()?,
             buttons: buttons(r)?,
         },
+        tag::OVER => InputEvent::Over {
+            window: r.u32()?,
+            x: coord(r)?,
+            y: coord(r)?,
+            buttons: buttons(r)?,
+        },
+        tag::TYPED => {
+            let code = r.u32()?;
+            if code > TYPED_MOST {
+                return Err(WireError::Malformed);
+            }
+            InputEvent::Typed { code }
+        }
+        tag::FOCUS => InputEvent::Focus { window: r.u32()? },
+        tag::LEFT => InputEvent::Left { window: r.u32()? },
         _ => return Err(WireError::Malformed),
     })
 }
@@ -766,7 +1209,41 @@ fn event(r: &mut Reader<'_>) -> Result<InputEvent, WireError> {
 /// them a control character, which would end it part way.
 #[must_use]
 pub fn carries(line: &[u8]) -> bool {
-    line.len() <= LINE_MOST && !line.iter().any(|&b| b < b' ' || b == 0x7F)
+    line.len() <= LINE_MOST && !line.iter().any(u8::is_ascii_control)
+}
+
+/// As much of `line` as a launch carries: up to its first control
+/// character, and at most [`LINE_MOST`] bytes.
+#[must_use]
+pub fn carried(line: &[u8]) -> &[u8] {
+    printed(line, LINE_MOST)
+}
+
+/// As much of `text` as the protocol carries where it carries at most
+/// `most` bytes of text: up to its first control character.
+#[must_use]
+pub fn printed(text: &[u8], most: usize) -> &[u8] {
+    let text = &text[..text.len().min(most)];
+    let end = text
+        .iter()
+        .position(u8::is_ascii_control)
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+/// A task's name: at most [`TASK_NAME_MOST`] bytes, none a control
+/// character.
+fn task_name<'a>(r: &mut Reader<'a>) -> Result<&'a [u8], WireError> {
+    printable(r, TASK_NAME_MOST)
+}
+
+/// Text at most `most` bytes, none a control character.
+fn printable<'a>(r: &mut Reader<'a>, most: usize) -> Result<&'a [u8], WireError> {
+    let text = r.bytes(most)?;
+    if text.iter().any(u8::is_ascii_control) {
+        return Err(WireError::Malformed);
+    }
+    Ok(text)
 }
 
 /// A command line a launch carries.
@@ -796,6 +1273,48 @@ fn font(r: &mut Reader<'_>) -> Result<DesktopFont, WireError> {
     })
 }
 
+fn put_desktop_screen<R: Room>(w: &mut Writer<R>, screen: DesktopScreen) {
+    w.u32(screen.width);
+    w.u32(screen.height);
+    w.u32(screen.eig);
+    let furniture = screen.furniture;
+    for word in [
+        furniture.title,
+        furniture.vertical_bar,
+        furniture.horizontal_bar,
+        furniture.border,
+    ] {
+        w.u32(word);
+    }
+}
+
+/// A desktop screen: its pixels across and down, each from one to
+/// [`SCREEN_MOST`], its eigen factor and its windows' furniture.
+fn desktop_screen(r: &mut Reader<'_>) -> Result<DesktopScreen, WireError> {
+    let (width, height, eig) = (r.u32()?, r.u32()?, r.u32()?);
+    let sides = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
+    let shown = |pixels: u32| (1..=SCREEN_MOST).contains(&pixels);
+    if !shown(width)
+        || !shown(height)
+        || eig > DesktopScreen::EIG_MOST
+        || sides.iter().any(|&side| side > Furniture::MOST)
+    {
+        return Err(WireError::Malformed);
+    }
+    let [title, vertical_bar, horizontal_bar, border] = sides;
+    Ok(DesktopScreen {
+        width,
+        height,
+        eig,
+        furniture: Furniture {
+            title,
+            vertical_bar,
+            horizontal_bar,
+            border,
+        },
+    })
+}
+
 fn pressure(r: &mut Reader<'_>) -> Result<PressureBand, WireError> {
     PressureBand::from_known_depth(r.u8()?).ok_or(WireError::Malformed)
 }
@@ -813,6 +1332,7 @@ fn put_begin<R: Room>(w: &mut Writer<R>, begin: &Begin<'_>) {
     }
     w.u32(begin.keyboard);
     put_font(w, begin.font);
+    put_desktop_screen(w, begin.screen);
     w.u8(begin.pressure.depth());
     w.u8(match begin.platform {
         Platform::Shared => tag::PLATFORM_SHARED,
@@ -855,6 +1375,7 @@ fn begin<'a>(r: &mut Reader<'a>) -> Result<Begin<'a>, WireError> {
         zone,
         keyboard,
         font: font(r)?,
+        screen: desktop_screen(r)?,
         pressure: pressure(r)?,
         platform: platform(r)?,
         cache_key: HashSeed::from_words(r.u64()?, r.u64()?),
@@ -919,6 +1440,10 @@ impl Command<'_> {
                 w.u8(tag::QUIT);
                 w.u32(context);
             }
+            Self::QuitTask { context } => {
+                w.u8(tag::QUIT_TASK);
+                w.u32(context);
+            }
             Self::Pause { context, paused } => {
                 w.u8(tag::PAUSE);
                 w.u32(context);
@@ -928,6 +1453,10 @@ impl Command<'_> {
             Self::Font(desktop) => {
                 w.u8(tag::FONT);
                 put_font(w, desktop);
+            }
+            Self::DesktopScreen(screen) => {
+                w.u8(tag::DESKTOP_SCREEN);
+                put_desktop_screen(w, screen);
             }
             Self::Speaker(speaker) => {
                 w.u8(tag::SPEAKER);
@@ -942,6 +1471,31 @@ impl Command<'_> {
             Self::Debug(request) => {
                 w.u8(tag::DEBUG);
                 debug::put_request(w, request);
+            }
+            Self::Ask(Asked::Open {
+                window,
+                visible,
+                scroll,
+                behind,
+                serial,
+            }) => {
+                w.u8(tag::OPEN_WINDOW);
+                w.u32(window);
+                for word in visible.into_iter().chain(scroll) {
+                    w.i32(word);
+                }
+                w.u32(behind);
+                w.u32(serial);
+            }
+            Self::Ask(Asked::Close { window }) => {
+                w.u8(tag::CLOSE_WINDOW);
+                w.u32(window);
+            }
+            Self::Ask(Asked::Scroll { window, x, y }) => {
+                w.u8(tag::SCROLL_WINDOW);
+                w.u32(window);
+                w.i32(x);
+                w.i32(y);
             }
         }
     }
@@ -994,14 +1548,32 @@ impl<'a> Command<'a> {
                     line: line(r)?,
                 },
                 tag::QUIT => Self::Quit { context: r.u32()? },
+                tag::QUIT_TASK => Self::QuitTask { context: r.u32()? },
                 tag::PAUSE => Self::Pause {
                     context: r.u32()?,
                     paused: flag(r)?,
                 },
                 tag::PRESSURE => Self::Pressure(pressure(r)?),
                 tag::FONT => Self::Font(font(r)?),
+                tag::DESKTOP_SCREEN => Self::DesktopScreen(desktop_screen(r)?),
                 tag::SPEAKER => Self::Speaker(speaker(r)?),
                 tag::DEBUG => Self::Debug(debug::request(r)?),
+                tag::OPEN_WINDOW => Self::Ask(Asked::Open {
+                    window: r.u32()?,
+                    visible: [r.i32()?, r.i32()?, r.i32()?, r.i32()?],
+                    scroll: [r.i32()?, r.i32()?],
+                    behind: r.u32()?,
+                    serial: r.u32()?,
+                }),
+                tag::CLOSE_WINDOW => Self::Ask(Asked::Close { window: r.u32()? }),
+                tag::SCROLL_WINDOW => {
+                    let window = r.u32()?;
+                    let (x, y) = (r.i32()?, r.i32()?);
+                    if !(-2..=2).contains(&x) || !(-2..=2).contains(&y) {
+                        return Err(WireError::Malformed);
+                    }
+                    Self::Ask(Asked::Scroll { window, x, y })
+                }
                 _ => return Err(WireError::Malformed),
             })
         })
@@ -1012,6 +1584,7 @@ fn put_side<R: Room>(w: &mut Writer<R>, side: Side) {
     w.u8(match side {
         Side::Files => tag::FILES,
         Side::Fonts => tag::FONTS,
+        Side::Desktop => tag::DESKTOP,
     });
 }
 
@@ -1019,8 +1592,70 @@ fn side(r: &mut Reader<'_>) -> Result<Side, WireError> {
     match r.u8()? {
         tag::FILES => Ok(Side::Files),
         tag::FONTS => Ok(Side::Fonts),
+        tag::DESKTOP => Ok(Side::Desktop),
         _ => Err(WireError::Malformed),
     }
+}
+
+fn put_window_shown<R: Room>(w: &mut Writer<R>, shown: &WindowShown<'_>) {
+    for word in shown
+        .visible
+        .into_iter()
+        .chain(shown.scroll)
+        .chain(shown.extent)
+    {
+        w.i32(word);
+    }
+    w.u32(shown.furniture);
+    put_flag(w, shown.bordered);
+    w.bytes(shown.title);
+    for word in shown.pixels {
+        w.u32(word);
+    }
+    w.u32(shown.in_front);
+    w.u32(shown.answered);
+    w.bytes(shown.nested.bytes());
+    put_flag(w, shown.caret.is_some());
+    if let Some(caret) = shown.caret {
+        for word in caret.at {
+            w.i32(word);
+        }
+        w.u32(caret.ink);
+    }
+}
+
+fn window_shown<'a>(r: &mut Reader<'a>) -> Result<WindowShown<'a>, WireError> {
+    let (visible, scroll, extent) = (edges(r)?, coords(r)?, coords(r)?);
+    let furniture = r.u32()?;
+    let bordered = flag(r)?;
+    let title = r.bytes(TITLE_MOST)?;
+    let pixels = [r.u32()?, r.u32()?];
+    if pixels
+        .iter()
+        .any(|&count| count == 0 || count > SCREEN_MOST)
+    {
+        return Err(WireError::Malformed);
+    }
+    Ok(WindowShown {
+        visible,
+        scroll,
+        extent,
+        furniture,
+        bordered,
+        title,
+        pixels,
+        in_front: r.u32()?,
+        answered: r.u32()?,
+        nested: Nested::of(r.bytes(NESTED_BYTES_MOST)?)?,
+        caret: if flag(r)? {
+            Some(Caret {
+                at: coords(r)?,
+                ink: colour(r)?,
+            })
+        } else {
+            None
+        },
+    })
 }
 
 fn put_screen<R: Room>(w: &mut Writer<R>, screen: &Screen) {
@@ -1284,6 +1919,11 @@ impl Event<'_> {
                 w.u32(serial);
                 w.u32(context);
             }
+            Self::Started { context, line } => {
+                w.u8(tag::STARTED);
+                w.u32(context);
+                w.bytes(line);
+            }
             Self::Refused { serial, error } => {
                 w.u8(tag::REFUSED);
                 w.u32(serial);
@@ -1298,7 +1938,9 @@ impl Event<'_> {
             | Self::Pointer { .. }
             | Self::PointerAt { .. }
             | Self::PointerSet { .. }
-            | Self::Hourglass { .. } => self.encode_shown(w),
+            | Self::Hourglass { .. }
+            | Self::Unshown { .. }
+            | Self::Titled { .. } => self.encode_shown(w),
             Self::Own {
                 context,
                 slot,
@@ -1356,6 +1998,53 @@ impl Event<'_> {
                 w.u8(tag::DEBUG_SAID);
                 debug::put_said(w, said);
             }
+            Self::Window { .. }
+            | Self::WindowGone { .. }
+            | Self::WindowDamage { .. }
+            | Self::Task { .. } => {
+                self.encode_desktop(w);
+            }
+        }
+    }
+
+    /// The desktop's event appended to `w`: a Wimp window shown, gone or
+    /// drawn on, or a context's task.
+    fn encode_desktop<R: Room>(&self, w: &mut Writer<R>) {
+        match *self {
+            Self::Window {
+                context,
+                window,
+                ref shown,
+            } => {
+                w.u8(tag::WINDOW);
+                w.u32(context);
+                w.u32(window);
+                put_window_shown(w, shown);
+            }
+            Self::WindowGone { window } => {
+                w.u8(tag::WINDOW_GONE);
+                w.u32(window);
+            }
+            Self::Task { context, name } => {
+                w.u8(tag::TASK);
+                w.u32(context);
+                put_flag(w, name.is_some());
+                if let Some(name) = name {
+                    w.bytes(name);
+                }
+            }
+            Self::WindowDamage {
+                window,
+                first,
+                lines,
+                offset,
+            } => {
+                w.u8(tag::WINDOW_DAMAGE);
+                for word in [window, first, lines, offset] {
+                    w.u32(word);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1404,6 +2093,15 @@ impl Event<'_> {
                 w.u32(context);
                 put_flag(w, shown);
             }
+            Self::Unshown { context } => {
+                w.u8(tag::UNSHOWN);
+                w.u32(context);
+            }
+            Self::Titled { context, title } => {
+                w.u8(tag::TITLED);
+                w.u32(context);
+                w.bytes(title);
+            }
             _ => {}
         }
     }
@@ -1427,45 +2125,24 @@ impl<'a> Event<'a> {
                     serial: r.u32()?,
                     context: r.u32()?,
                 },
+                tag::STARTED => Self::Started {
+                    context: r.u32()?,
+                    line: line(r)?,
+                },
                 tag::REFUSED => {
                     let serial = r.u32()?;
                     let error = if flag(r)? { Some(error(r)?) } else { None };
                     Self::Refused { serial, error }
                 }
-                tag::SCREEN => Self::Screen {
-                    context: r.u32()?,
-                    screen: screen(r)?,
-                },
-                tag::DAMAGE => {
-                    let (context, first, lines, offset) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-                    if lines == 0 || first.checked_add(lines).is_none_or(|end| end > SCREEN_MOST) {
-                        return Err(WireError::Malformed);
-                    }
-                    Self::Damage {
-                        context,
-                        first,
-                        lines,
-                        offset,
-                    }
-                }
-                tag::CURSOR => Self::Cursor {
-                    context: r.u32()?,
-                    cursor: cursor(r)?,
-                },
-                tag::POINTER => Self::Pointer {
-                    context: r.u32()?,
-                    shape: shape(r)?,
-                },
-                tag::POINTER_AT => Self::PointerAt {
-                    context: r.u32()?,
-                    x: r.i32()?,
-                    y: r.i32()?,
-                },
-                tag::POINTER_SET => Self::PointerSet { context: r.u32()? },
-                tag::HOURGLASS => Self::Hourglass {
-                    context: r.u32()?,
-                    shown: flag(r)?,
-                },
+                shown @ (tag::SCREEN
+                | tag::DAMAGE
+                | tag::CURSOR
+                | tag::POINTER
+                | tag::POINTER_AT
+                | tag::POINTER_SET
+                | tag::HOURGLASS
+                | tag::UNSHOWN
+                | tag::TITLED) => Self::decode_shown(r, shown)?,
                 tag::OWN => Self::Own {
                     context: r.u32()?,
                     slot: r.u32()?,
@@ -1501,10 +2178,85 @@ impl<'a> Event<'a> {
                 }
                 tag::SILENT => Self::Silent,
                 tag::DEBUG_SAID => Self::Debug(debug::said(r)?),
+                tag::WINDOW => Self::Window {
+                    context: r.u32()?,
+                    window: r.u32()?,
+                    shown: window_shown(r)?,
+                },
+                tag::WINDOW_GONE => Self::WindowGone { window: r.u32()? },
+                tag::TASK => {
+                    let context = r.u32()?;
+                    let name = if flag(r)? { Some(task_name(r)?) } else { None };
+                    Self::Task { context, name }
+                }
+                tag::WINDOW_DAMAGE => {
+                    let [window, first, lines, offset] = drawn_rows(r)?;
+                    Self::WindowDamage {
+                        window,
+                        first,
+                        lines,
+                        offset,
+                    }
+                }
                 _ => return Err(WireError::Malformed),
             })
         })
     }
+
+    /// A screen's event of tag `shown`: its geometry, damage, cursor or
+    /// pointer.
+    fn decode_shown(r: &mut Reader<'a>, shown: u8) -> Result<Self, WireError> {
+        Ok(match shown {
+            tag::SCREEN => Self::Screen {
+                context: r.u32()?,
+                screen: screen(r)?,
+            },
+            tag::DAMAGE => {
+                let [context, first, lines, offset] = drawn_rows(r)?;
+                Self::Damage {
+                    context,
+                    first,
+                    lines,
+                    offset,
+                }
+            }
+            tag::CURSOR => Self::Cursor {
+                context: r.u32()?,
+                cursor: cursor(r)?,
+            },
+            tag::POINTER => Self::Pointer {
+                context: r.u32()?,
+                shape: shape(r)?,
+            },
+            tag::POINTER_AT => Self::PointerAt {
+                context: r.u32()?,
+                x: r.i32()?,
+                y: r.i32()?,
+            },
+            tag::POINTER_SET => Self::PointerSet { context: r.u32()? },
+            tag::HOURGLASS => Self::Hourglass {
+                context: r.u32()?,
+                shown: flag(r)?,
+            },
+            tag::UNSHOWN => Self::Unshown { context: r.u32()? },
+            tag::TITLED => Self::Titled {
+                context: r.u32()?,
+                title: printable(r, COMMAND_TITLE_MOST)?,
+            },
+            _ => return Err(WireError::Malformed),
+        })
+    }
+}
+
+/// Rows drawn on: what they are of, the first, how many, and where in the
+/// share their pixels lie; none outside a screen's bounds.
+fn drawn_rows(r: &mut Reader<'_>) -> Result<[u32; 4], WireError> {
+    let rows = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
+    let [_, first, lines, _] = rows;
+    if lines == 0 || first.checked_add(lines).is_none_or(|end| end > SCREEN_MOST) {
+        return Err(WireError::Malformed);
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]

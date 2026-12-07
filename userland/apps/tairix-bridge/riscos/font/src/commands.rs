@@ -34,8 +34,6 @@ pub(crate) static COMMANDS: [Command; 13] = [
     Command::configure("FontMax", "*Configure FontMax sets the most memory the font cache should take, in 64K units or kilobytes.", configure_font_max),
 ];
 
-/// `Service_FontsChanged`, issued once a directory is read.
-const FONTS_CHANGED: u32 = 0x6E;
 /// The longest command tail read.
 const TAIL_MOST: usize = 256;
 
@@ -242,7 +240,7 @@ fn set_path(os: &mut Os<'_>, elements: &[Vec<u8>]) -> Result<(), Fail> {
 fn rescan(os: &mut Os<'_>) -> Result<(), Fail> {
     scan::with_catalogue(os, true, |_, _| Ok(()))?;
     let mut regs = Regs::default();
-    regs.r[1] = FONTS_CHANGED;
+    regs.r[1] = tairix_riscos_kernel::service::FONTS_CHANGED;
     os.perform(X | kos::SERVICE_CALL, &mut regs)
 }
 

@@ -1,6 +1,7 @@
 //! What a session is started with beside its memory
 //! (`plans/RISCOS-EMULATOR.md` §15.3): the real time in RISC OS's measure,
-//! and the zone the desktop's clocks read, where its store holds it.
+//! the zone the desktop's clocks read, where its store holds it, and the
+//! desktop its Wimp sees.
 
 use alloc::format;
 use alloc::string::String;
@@ -8,8 +9,13 @@ use core::fmt;
 
 use tairix_abi::time::Time64;
 use tairix_abi::Errno;
+use tairix_controls::{WindowFrame, WindowFurnitureState};
+use tairix_geometry::{Scale, REFERENCE_DPI};
+use tairix_image::OS_UNITS_PER_INCH;
+use tairix_riscos_kernel::desktop::{DesktopScreen, Furniture};
 use tairix_riscos_kernel::os::{CENTISECOND_NS, UNIX_EPOCH};
-use tairix_riscos_session::protocol::{Zoned, ZONE_STORE_MOST};
+use tairix_riscos_session::protocol::{Zoned, SCREEN_MOST, ZONE_STORE_MOST};
+use tairix_theme::Theme;
 
 /// Why a zone store cannot start sessions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +88,48 @@ pub fn zone<'a>(store: Option<&'a [u8]>, name: Option<&'a str>) -> Option<Zoned<
     Some(Zoned { store, name })
 }
 
+/// The desktop a session's Wimp sees on a work area `work` pixels across
+/// and down, at `scale` under `theme`: the eigen factor whose OS unit is
+/// nearest its nominal size, and, as each window's furniture, the window
+/// manager's frame with its root-viewport scroll bars.
+#[must_use]
+pub fn desktop_screen((width, height): (u32, u32), scale: Scale, theme: &Theme) -> DesktopScreen {
+    let eig = eig_at(scale);
+    let os_units = |pixels: u32| pixels.saturating_mul(1 << eig).min(Furniture::MOST);
+    let frame = WindowFrame::new(WindowFurnitureState {
+        movable: true,
+        resizable: true,
+        ..WindowFurnitureState::default()
+    })
+    .insets(scale, theme);
+    let bar = tairix_controls::ScrollBar::breadth(scale, theme);
+    let shown = |pixels: u32| pixels.clamp(1, SCREEN_MOST);
+    DesktopScreen {
+        width: shown(width),
+        height: shown(height),
+        eig,
+        furniture: Furniture {
+            title: os_units(frame.top),
+            vertical_bar: os_units(frame.right.saturating_add(bar)),
+            horizontal_bar: os_units(frame.bottom.saturating_add(bar)),
+            border: os_units(frame.left),
+        },
+    }
+}
+
+/// The eigen factor whose OS unit is nearest its nominal size at `scale`,
+/// as a ratio: the base-two logarithm of the nominal units a pixel spans,
+/// rounded, compared squared so no root is taken.
+fn eig_at(scale: Scale) -> u32 {
+    let nominal = u64::from(OS_UNITS_PER_INCH) * 100;
+    let pixel = u64::from(REFERENCE_DPI) * u64::from(scale.percent());
+    let mut eig = 0;
+    while eig < DesktopScreen::EIG_MOST && nominal * nominal >= (pixel * pixel) << (2 * eig + 1) {
+        eig += 1;
+    }
+    eig
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::string::String;
@@ -108,6 +156,72 @@ mod tests {
         assert!(zone(None, Some(&name)).is_none(), "no store: UTC");
         assert!(zone(Some(&store), None).is_none(), "no zone named");
         assert!(zone(Some(b"not a store"), Some(&name)).is_none());
+    }
+
+    fn at(percent: u32) -> Scale {
+        Scale::from_percent(percent).unwrap()
+    }
+
+    #[test]
+    fn the_eigen_factor_brings_an_os_unit_nearest_its_nominal_size() {
+        assert_eq!(eig_at(Scale::ONE), 1, "the reference scale");
+        assert_eq!(eig_at(at(200)), 0, "double it");
+        assert_eq!(eig_at(at(800)), 0);
+        // A pixel spans 180 / 96 / scale nominal units: two units and one
+        // are equally near, as ratios, at a span of root two, 132.6%.
+        assert_eq!(eig_at(at(132)), 1);
+        assert_eq!(eig_at(at(133)), 0);
+        assert_eq!(eig_at(at(66)), 2, "four units nearer below 66.3%");
+        assert_eq!(eig_at(at(67)), 1);
+        assert_eq!(
+            eig_at(at(Scale::MIN_PERCENT)),
+            DesktopScreen::EIG_MOST,
+            "eight units would be nearer at a quarter, but a pixel is four at most"
+        );
+    }
+
+    #[test]
+    fn the_furniture_is_the_window_managers_frame_and_scroll_bars_in_os_units() {
+        let themes = tairix_theme::ThemeRegistry::with_builtins();
+        let theme = themes.active();
+        for (scale, eig) in [(Scale::ONE, 1), (at(200), 0), (at(50), 2)] {
+            let screen = desktop_screen((1600, 1000), scale, theme);
+            let frame = WindowFrame::new(WindowFurnitureState {
+                movable: true,
+                resizable: true,
+                ..WindowFurnitureState::default()
+            })
+            .insets(scale, theme);
+            let bar = tairix_controls::ScrollBar::breadth(scale, theme);
+            assert_eq!((screen.width, screen.height, screen.eig), (1600, 1000, eig));
+            assert_eq!(
+                screen.furniture,
+                Furniture {
+                    title: frame.top << eig,
+                    vertical_bar: (frame.right + bar) << eig,
+                    horizontal_bar: (frame.bottom + bar) << eig,
+                    border: frame.left << eig,
+                },
+                "at {}%",
+                scale.percent()
+            );
+        }
+    }
+
+    #[test]
+    fn the_desktop_screen_is_held_to_what_the_protocol_carries() {
+        let themes = tairix_theme::ThemeRegistry::with_builtins();
+        let screen = desktop_screen((SCREEN_MOST + 1, 0), Scale::ONE, themes.active());
+        assert_eq!((screen.width, screen.height), (SCREEN_MOST, 1));
+        let huge = desktop_screen((640, 480), at(Scale::MAX_PERCENT), themes.active());
+        for side in [
+            huge.furniture.title,
+            huge.furniture.vertical_bar,
+            huge.furniture.horizontal_bar,
+            huge.furniture.border,
+        ] {
+            assert!(side <= Furniture::MOST);
+        }
     }
 
     #[test]

@@ -4,8 +4,11 @@
 //!
 //! - [`bar`]: a screen window's bar and its menu.
 //! - [`begin`]: what a session is started with beside its memory.
+//! - [`caret`]: the Wimp's caret as a window shows it.
 //! - [`debugger`]: a session's debugger window.
 //! - [`events`]: the diagnostic records.
+//! - [`frame`]: a Wimp window's frame on the desktop: its furniture, its
+//!   scroll bars, and what a scroll asks of its task.
 //! - [`kept`]: files handed over for a session before its HostFS worker
 //!   started.
 //! - [`launch`]: what a launch runs in its session.
@@ -16,11 +19,14 @@
 //! - [`opening`]: what an open hands over, gathered into launches.
 //! - [`pacing`]: how a session's sound is paced, and when its speaker's
 //!   notices are watched.
+//! - [`placing`]: where a Wimp window stands as the desktop places it.
 //! - [`provenance`]: which session a launch runs in.
 //! - [`screen`]: a context's screen as its window shows it.
 //! - [`input`]: what a screen's window gives its context.
 //! - [`settings`]: the application's settings and the form editing them.
 //! - [`slot`]: the application's icon-bar slot, which outlives its windows.
+//! - [`stacking`]: a session's Wimp windows kept in one stacking order with
+//!   the desktop.
 //! - [`tasks`]: a session's window, the Task Manager's view of it.
 //! - [`worker`]: the worker's half of a session.
 
@@ -36,20 +42,27 @@ pub const APP_NAME: &str = "TAIRiXBridge";
 
 pub mod bar;
 pub mod begin;
+pub mod caret;
 pub mod debugger;
+pub mod error_box;
 pub mod events;
+pub mod frame;
 pub mod input;
 pub mod kept;
 pub mod launch;
 pub mod launches;
 pub mod memory;
+pub mod nested;
 pub mod offer;
 pub mod opening;
 pub mod pacing;
+pub mod panes;
+pub mod placing;
 pub mod provenance;
 pub mod screen;
 pub mod settings;
 pub mod slot;
+pub mod stacking;
 pub mod tasks;
 pub mod worker;
 

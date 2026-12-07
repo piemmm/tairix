@@ -5,7 +5,8 @@ use alloc::vec::Vec;
 
 use tairix_abi::input::{KeyInput, KeyValue, Modifiers, PhysicalKey, PointerButtonCode};
 use tairix_abi::window_ipc::{
-    DragAt, DropOperation, OfferDrop, PointerAction, ToolOver, WindowEvent, WindowSizeState,
+    DragAt, DropOperation, OfferDrop, PointerAction, ScrollAxis, ScrollRequest, ToolOver,
+    WindowEvent, WindowSizeState,
 };
 use tairix_abi::Errno;
 
@@ -1362,4 +1363,108 @@ fn a_locked_pointers_motion_sums_and_a_lock_change_takes_the_one_held() {
     let _ = hold(&mut held, locked_motion(WINDOW, 1, 1, 25));
     let _ = hold(&mut held, shifted);
     assert_eq!(drain_events(&mut held).len(), 2);
+}
+
+fn window_moved(window_id: u64, dx: i32, dy: i32) -> WindowEvent {
+    WindowEvent::Moved { window_id, dx, dy }
+}
+
+/// A window's moves add into the one it owes wherever that stands, so a
+/// window that does not drain owes one move of the whole distance, and no
+/// quantity of input sheds it.
+#[test]
+fn a_window_owes_one_move_of_every_distance_it_was_moved_and_it_is_never_shed() {
+    let mut held = HoldBack::new();
+    let _ = hold(&mut held, window_moved(WINDOW, 10, -4));
+    let _ = hold(&mut held, typed(WINDOW));
+    let _ = hold(&mut held, window_moved(WINDOW, -3, 9));
+    assert_eq!(
+        drain_events(&mut held),
+        [window_moved(WINDOW, 7, 5), typed(WINDOW)],
+        "summed where the first stands, behind nothing new"
+    );
+    let _ = hold(&mut held, window_moved(WINDOW, 1, 1));
+    for _ in 0..2 * HOLD_BACK_CAPACITY {
+        let _ = hold(&mut held, typed(WINDOW));
+        let _ = hold(&mut held, window_moved(WINDOW, 1, 0));
+    }
+    let drained = drain_events(&mut held);
+    let moves: Vec<_> = drained
+        .iter()
+        .filter(|event| matches!(event, WindowEvent::Moved { .. }))
+        .collect();
+    let whole = i32::try_from(2 * HOLD_BACK_CAPACITY).expect("a distance") + 1;
+    assert_eq!(
+        moves,
+        [&window_moved(WINDOW, whole, 1)],
+        "the whole distance, once"
+    );
+    assert!(drained.len() <= HOLD_BACK_CAPACITY, "within the bound");
+}
+
+fn window_restacked(window_id: u64, depth: u32, moved: bool) -> WindowEvent {
+    WindowEvent::Restacked {
+        window_id,
+        depth,
+        moved,
+    }
+}
+
+/// A window's place replaces the one it owes wherever that stands, still
+/// saying the window was moved if any report did, and no quantity of input
+/// sheds it.
+#[test]
+fn a_window_owes_one_report_of_its_newest_place_and_it_is_never_shed() {
+    let mut held = HoldBack::new();
+    let _ = hold(&mut held, window_restacked(WINDOW, 2, true));
+    let _ = hold(&mut held, typed(WINDOW));
+    let _ = hold(&mut held, window_restacked(WINDOW, 0, false));
+    assert_eq!(
+        drain_events(&mut held),
+        [window_restacked(WINDOW, 0, true), typed(WINDOW)],
+        "the newest place where the first stands, still moved"
+    );
+    let _ = hold(&mut held, window_restacked(WINDOW, 4, false));
+    for _ in 0..2 * HOLD_BACK_CAPACITY {
+        let _ = hold(&mut held, typed(WINDOW));
+    }
+    let drained = drain_events(&mut held);
+    assert!(
+        drained.contains(&window_restacked(WINDOW, 4, false)),
+        "never shed"
+    );
+    assert!(drained.len() <= HOLD_BACK_CAPACITY, "within the bound");
+}
+
+fn scroll_asked(request: ScrollRequest) -> WindowEvent {
+    WindowEvent::ScrollRequested {
+        window_id: WINDOW,
+        axis: ScrollAxis::Vertical,
+        request,
+    }
+}
+
+/// A bar's scroll to an offset is superseded by a newer one on its axis, as
+/// a pointer sample is; its steps each stand.
+#[test]
+fn a_bar_s_scroll_to_an_offset_folds_and_its_steps_each_stand() {
+    let mut held = HoldBack::new();
+    let _ = hold(&mut held, scroll_asked(ScrollRequest::To(10)));
+    let _ = hold(&mut held, scroll_asked(ScrollRequest::To(40)));
+    let _ = hold(
+        &mut held,
+        scroll_asked(ScrollRequest::Line { forward: true }),
+    );
+    let _ = hold(
+        &mut held,
+        scroll_asked(ScrollRequest::Line { forward: true }),
+    );
+    assert_eq!(
+        drain_events(&mut held),
+        [
+            scroll_asked(ScrollRequest::To(40)),
+            scroll_asked(ScrollRequest::Line { forward: true }),
+            scroll_asked(ScrollRequest::Line { forward: true }),
+        ]
+    );
 }

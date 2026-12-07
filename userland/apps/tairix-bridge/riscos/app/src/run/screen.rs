@@ -3,6 +3,7 @@
 //! border's colour round it and the bar above it, and the raw keyboard and
 //! the pointer given to the guest.
 
+use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
 
@@ -154,6 +155,22 @@ impl ScreenWindow {
     /// The window's id.
     pub const fn id(&self) -> u64 {
         self.pane.id()
+    }
+
+    /// The window titled `title`.
+    pub fn retitle(&mut self, client: &mut Client, title: &str) {
+        title.clone_into(&mut self.title);
+        self.show_title(client);
+    }
+
+    /// The title shown: the pointer's lock says how to let it go.
+    fn show_title(&self, client: &mut Client) {
+        let title = if self.pointing.is_locked() {
+            held_title(&self.title)
+        } else {
+            fitted(&self.title)
+        };
+        let _ = client.set_title(self.id(), &title);
     }
 
     /// The window closed.
@@ -513,12 +530,7 @@ impl ScreenWindow {
                 if let Some(release) = self.pointing.locked(locked, &mut self.held) {
                     send(release);
                 }
-                let title = if locked {
-                    held_title(&self.title)
-                } else {
-                    fitted(&self.title)
-                };
-                let _ = client.set_title(self.id(), &title);
+                self.show_title(client);
             }
             WindowEvent::PointerMotion { dx, dy, .. } => {
                 if let Some(event) = self.pointing.moved((dx, dy), self.held.buttons()) {
