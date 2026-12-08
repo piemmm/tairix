@@ -154,7 +154,7 @@ an application's own documents folder, the reference harness);
 | RO62 | DDEUtils, whole: the prefix, long command lines, and throwback over the Wimp's messages | planned |
 | RO40 | The Wimp: windows, redraw, nested windows and panes, icons, the caret, templates, error boxes | done |
 | RO40.1 | The window model: `Wimp_CreateWindow` with every flag, opening, closing and deleting, the session's stack, extents and scroll offsets, `Wimp_GetWindowState`, `GetWindowInfo`, `GetWindowOutline` and `SetExtent`, the virtual screen | done |
-| RO40.2 | Redraw: each window's work area held in a surface the VDU drivers draw into; `Wimp_RedrawWindow`, `GetRectangle`, `UpdateWindow`, `ForceRedraw` and `BlockCopy`; the rectangle, copy, post-rectangle and post-icon filters; the rectangles drawn crossing to the front end | done |
+| RO40.2 | Redraw: each window's work area held in a surface, each rectangle drawn on the virtual screen — the desktop's screen memory, which a task may also write straight into — and kept in the surface; `Wimp_RedrawWindow`, `GetRectangle`, `UpdateWindow`, `ForceRedraw` and `BlockCopy`; the rectangle, copy, post-rectangle and post-icon filters; the rectangles drawn crossing to the front end | done |
 | RO40.3 | Icons: every kind, validation command, button type and ESG, the borders; `Wimp_CreateIcon`, `DeleteIcon`, `SetIconState`, `GetIconState`, `WhichIcon`, `PlotIcon` and `ResizeIcon`; drawn, selected, shaded and highlighted as genuine RISC OS 5.30 draws them | done |
 | RO40.4 | Templates: `Wimp_OpenTemplate`, `LoadTemplate` and `CloseTemplate`, decoded in the worker and fuzzed | done |
 | RO40.5 | The pointer, the caret and keys: `Mouse_Click` by button type, pointer entering and leaving, `Wimp_GetPointerInfo`, the caret's SWIs, `Key_Pressed`, `Wimp_ProcessKey`, and the Wimp's editing of writable icons | done |
@@ -643,9 +643,12 @@ is fuzzed.
 - **Two layouts**, chosen when a session starts:
   - **The shared session** admits 26-bit code. Everything a 26-bit context
     can be handed a pointer to lies below 64 MiB: the host pages, the
-    stacks, the system heap and the RMA at the top of that window, and the
-    dynamic areas a 26-bit caller creates below them, placed downward. A
-    26-bit task's slot is at most 28 MiB. A 32-bit task's slot may also grow
+    stacks, the system heap and the RMA at the top of that window, the
+    screen's place below them, and the dynamic areas a 26-bit caller creates
+    below that, placed downward. The one exception is the desktop's screen
+    memory, which a desktop outgrows the window for; a 26-bit program's data
+    accesses reach it as the SA-110's do. A 26-bit task's slot is at most 28
+    MiB. A 32-bit task's slot may also grow
     into the window's free space, but only while no 26-bit code is
     resident; a growth refused for that reason is the "no more memory"
     answer, and the session window says why.
@@ -657,6 +660,10 @@ is fuzzed.
     as its session starts, before any program in it has declared anything,
     so the choice decides it (RO32); a program that declares 32-bit runs
     32-bit in the shared layout as well.
+  - **The supervisor stack** starts a mebibyte its pointer never leaves in
+    every layout, machine mode's too, as each RISC OS lays it out: a
+    module's C code finds its static data's relocations at the pointer
+    rounded down to a mebibyte.
   - **A task's slot** is made for its launch's chosen profile, or the
     layout's own where none was chosen, and is made again for each program
     that starts in it: the low pages that program's profile sees, counted as
@@ -685,6 +692,25 @@ is fuzzed.
   layout's places.
   - Screen memory for single-tasking screens lives in guest memory and is
     write-tracked by granule into damage (RO21).
+  - **One screen place.** Every layout keeps one place for screen memory, area
+    2, and each context's own screen lies there, so the address space a
+    session's screens take is one screen's however many contexts run. A
+    context set aside leaves its screen mapped until another's needs the
+    place; the one set aside is then taken off it, its frames kept, and put
+    back as its context runs again. The place's record names its holder and
+    is handed on, never given up, so no host refusal leaves the place to
+    another area.
+  - **The desktop's screen memory** is one area for the session, its work
+    area at 32 bits a pixel: the virtual screen (§9.3), which every Wimp
+    task's context holds as its area 2. A desktop outgrows the 26-bit window,
+    so it lies where a 32-bit caller's areas go; the first context to show the
+    desktop makes it and the last to leave it removes it. A larger desktop is
+    held on a larger area made before the smaller goes; every context sharing
+    it is told where it lies after any change, and it is shrunk no further
+    than any of them needs.
+  - **A context's area 2 changes whole or not at all**: the one it had is set
+    aside until the one it takes is in place, and put back where that cannot
+    be.
 - **Write tracking.** A store into a watched 256-byte granule reports it to
   each watcher, once until taken; the display and the translator watch
   independently.
@@ -981,10 +1007,12 @@ is fuzzed.
     which `Wimp$ScrapDir` names.
 
   ResourceFS is `Resources:`. A disc's name is its root's folder name, made
-  unique within the session. HostFS is filing system `&99`; its calls cross
-  `Host::relay` as `hostfs::protocol` requests, answered by `hostfs::server`
-  over `lib/fscopy`'s tree seam, which the front end runs (RO27, RO28) and
-  hands each delivered file with `Server::deliver`. Its read cache keys a
+  unique within the session. A folder handed over at launch is held in its
+  disc's root, which holds it alone, so its whole name ends in its own.
+  HostFS is filing system `&99`; its calls cross `Host::relay` as
+  `hostfs::protocol` requests, answered by `hostfs::server` over
+  `lib/fscopy`'s tree seam, which the front end runs (RO27, RO28) and hands
+  each delivered file with `Server::deliver`. Its read cache keys a
   file's blocks on the version of its data its volume names (identity and
   content generation), and a space in a host name is a hard space.
 - **FileCore and RamFS.** `RAM:` is RamFS as on RISC OS 5: a FileCore client
@@ -1111,6 +1139,8 @@ is fuzzed.
   recurses on the host. A hostile program's depth therefore ends in BASIC's
   own "No room", never the host's stack, and every statement boundary is a
   point it can stop at and be resumed from, which RO27's scheduling takes.
+  It reaches guest memory only with its caller's rights, as BASIC runs in
+  User mode, so memory only the privileged modes may touch aborts.
 - **Recording.** Each part is recorded before it is built. The harness's
   numbers part has genuine BASIC V and BASIC VI evaluate its cases and
   records the bytes of each answer (`tests/riscos5/numbers.txt`); later parts
@@ -1141,7 +1171,10 @@ is fuzzed.
     `STEREO` (§11.1); `MOUSE`;
   - files, `GET$#` and `INPUT#`, `TIME` and `TIME$`; `TRACE`.
 
-  BASIC VI is the same language over eight-byte reals.
+  BASIC VI is the same language over eight-byte reals. Where RISC OS 5's
+  BASIC is itself faulty the bridge's is sound: a local array dimensioned in
+  a loop's body is undimensioned again as each pass ends, where RISC OS 5
+  leaves it naming the block the loop let go.
 - **Numbers.** Integers are 32-bit.
   - BASIC V's reals are five bytes: a 32-bit mantissa, little-endian, its top
     bit the sign, then an excess-128 exponent; only the all-zero pattern is
@@ -1528,10 +1561,19 @@ is fuzzed.
   `Wimp_UpdateWindow`, `Wimp_ForceRedraw` and `Wimp_BlockCopy` work over each
   window's work area, held in its TAIRiX surface. Only the rectangles drawn
   cross to the front end.
-  - The surface is placed where its window shows on the virtual screen
-    (`VduDrivers::place`): every drawing call takes the screen's own
-    coordinates, the graphics origin stays the task's, and what a task reads
-    back of the screen is the screen's.
+  - Each rectangle is drawn on the virtual screen, the desktop's screen
+    memory (§3), as RISC OS draws on its one screen: what the surface shows
+    there is put on the screen before its task is given it, and kept in the
+    surface once drawn. Every drawing call takes the screen's own
+    coordinates, a store straight into the screen's memory included, and
+    what a task reads back of the screen, through the drivers or from its
+    memory, is its window's. Each rectangle's graphics window counts from
+    the task's origin; a loop's end leaves both windows the whole screen and
+    the origin its corner, as `VDU 26` does. Output a task switched to a
+    sprite stays there, and a mode of the task's own is left as it is.
+  - What of a window lies off the screen is not drawn, as on RISC OS; a
+    window part of which was left so is drawn whole again once it is placed
+    anew.
   - Each rectangle is drawn as RISC OS 5.30 draws it: the rectangle filter,
     the background, the post-rectangle filter, the task; the icons over what
     the task drew at its next `Wimp_GetRectangle`, then the post-icon
@@ -1719,6 +1761,12 @@ is fuzzed.
   - Under the desktop, `_kernel_alloc` extends the slot by `Wimp_SlotSize`,
     or asks the registered slot-extension procedure where another has taken
     the space above the heap: that lands with the Wimp's slots (RO39).
+  - `_kernel_swi`, `_kernel_swi_c` and `_kernel_oscli` perform their SWI as
+    the program's own, as RISC OS 5.30's library does, through a stub in the
+    library's code (`SWI OS_CallASWIR12`), what the call keeps below the
+    caller's stack: a SWI that waits for another task, input or its turn
+    waits as the program's would. A privileged or nested caller, or one with
+    no stack to spare, has the library perform it itself.
   - Where RISC OS 5.30 does other than the PRM describes and no program
     could rely on it — `_kernel_escape_seen` always 0, `copyargs` corrupting
     registers and branching through zero, a privileged stack extension

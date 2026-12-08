@@ -465,11 +465,13 @@ of its programs has declared anything.
 | A 26-bit slot | to 28 MiB | — |
 | A 32-bit slot | to 28 MiB, or into the window's free space while no 26-bit code is resident | to 512 MiB |
 | RMA | 42 MiB, 16 MiB reserved | `&20000000`, 256 MiB |
-| System heap | 58 MiB, 4 MiB | `&30000000`, 32 MiB |
+| System heap | 58 MiB, 4 MiB less a page | `&30000000`, 32 MiB |
 | Stacks | below the host pages | RISC OS 5's |
 | Host pages | the top MiB below 64 MiB | `&FC000000` |
-| Areas a 26-bit caller makes | the window, placed downward from the RMA | — |
-| Other areas | above 64 MiB, placed upward | above 64 MiB and the application limit, around the RMA and system heap |
+| A context's own screen | 38 MiB, 2 MiB mapped twice | `&32000000`, 8 MiB mapped twice |
+| The desktop's screen | above 64 MiB | among the other areas |
+| Areas a 26-bit caller makes | the window, placed downward from the screen's place | — |
+| Other areas | above 64 MiB, placed upward | above 64 MiB and the application limit, around the RMA, system heap and screen |
 
 Both have zero page at `&FFFF0000`, holding the vectors the 32-bit profile
 takes, and ScratchSpace at `&4000`, which User mode reads. A 26-bit task also
@@ -481,7 +483,9 @@ warning that a string read through a null pointer reads, and zeros.
 `OS_Memory` 20 removes it from every 32-bit task at once and restores it,
 answering the state it leaves; a 26-bit caller is told there is none. The rest
 of a 32-bit task's low 32 KiB aborts. Each stack has an unmapped page below
-it.
+it, and the supervisor stack starts a mebibyte its pointer never leaves, as
+every RISC OS lays it out: a module's C code finds its static data's
+relocations at that pointer rounded down to a mebibyte.
 
 ### The memory policy
 
@@ -525,7 +529,30 @@ and partial shrinks, shrinkable areas giving up memory, the free pool as the
 lever for application space with the current-active-object checks, grows
 naming their pages in chunks of 63 (a page another holder has is replaced
 with a copy of its contents), doubly mapped areas, sparse areas, and physical
-memory pools.
+memory pools. A system area its layout keeps a place for — machine mode's
+font cache — is made there, its maximum held to the place, and never doubly
+mapped.
+
+Screen memory, area 2, is each context's own, and every context's lies at its
+layout's one screen place (`ScreenPlace`), however many contexts run: a
+context set aside leaves its screen mapped there until another context's
+needs the place, and the one set aside is then taken off it — its pages
+unmapped, its frames kept, a page claimed from it moving nothing that now
+lies there — and put back as its context runs again. No other area is ever
+placed there, however the host refuses memory: the place's record names
+whichever area holds it and is never given up. Every Wimp task's context
+holds the desktop's screen memory as its area 2 instead: one area for the
+session, its work area at 32 bits a pixel, which windows are drawn on
+([The Window Manager](#the-window-manager)). A desktop outgrows the 26-bit window, so it lies
+where a 32-bit caller's areas go; the first context to show the desktop makes
+it, and the last to leave it removes it. A desktop grown past it is held on a
+larger one made before the smaller goes, and every context sharing it learns
+where it now lies, as it does of any change to it; it is shrunk no further
+than any of them needs. A context's area 2 changes whole or not at all: the
+one it had is set aside until the one it takes is in place, and put back
+where that cannot be, so a mode or a desktop there is no memory for leaves
+it drawing where it did. An area set aside is no number's, so
+`OS_DynamicArea` 20 finds none at its addresses.
 
 `OS_Memory` 23 reserves physical pages, `&1CA` refusing a page reserved
 already. A reserved page stays free until something that knows takes it: an
@@ -1305,10 +1332,13 @@ shares with the vectors' defaults are the kernel's.
   block, which FileSwitch copies into the RMA with its entries made absolute,
   as RISC OS 5 does; a filing system registered again takes its old place. An
   entry is called in Supervisor mode with R12 its workspace — a built-in
-  module's as its Rust directly, guest code through the processor — and what
-  it is handed, a path, a special field, a block to fill, is built below the
-  supervisor stack, so a filing system that calls FileSwitch again finds its
-  own untouched.
+  module's as its Rust directly, guest code through the processor. The names
+  it is handed, a path and a special field, and the room after them a call
+  fills, are in a buffer of the system heap FileSwitch keeps for each of its
+  calls in progress, as genuine RISC OS 5.30 hands them: a filing system that
+  calls FileSwitch again finds its own untouched, and a name handed over
+  reads on there, in User mode too, after its call. Other blocks it hands
+  over are built below the supervisor stack for the call's length.
 - **Names.** A prefix is `fs:`, `-fs-`, `fs#special:`, `#special:` or a path
   variable's `var:`. It serves its own name alone: a name with none is on the
   temporary filing system, the current one but while `OS_FSControl` 11 has
@@ -1343,9 +1373,12 @@ shares with the vectors' defaults are the kernel's.
   one — one holding a quote, a bar or a space anywhere, one whose part past
   the first is a directory's sign or begins with one or `:` — the parent `^`
   apart — or holds `$` or `:`, a disc's name that is empty or holds a colon,
-  and a special field holding a comma, as RISC OS 5 refuses them; whatever
-  else a filing system cannot hold is its own to refuse. A disc's operation
-  (`OS_FSControl` 41 to 57) alone takes no path as the current directory.
+  and a special field holding a comma, as RISC OS 5 refuses them, "File name
+  '…' not recognised" naming it as it was read; whatever else a filing
+  system cannot hold is its own to refuse. A disc's operation (`OS_FSControl`
+  41 to 57) alone takes no path as the current directory. FileSwitch starts
+  `Run$Path` as `,%.`, the current directory then the library, and
+  `File$Path` empty, as RISC OS 5.30 starts them.
 - **Open files.** Handles are the highest free from 255 down, the one an
   open takes held while its filing system works, so a file that filing
   system opens meanwhile takes the next, as on RISC OS 5. `FSEntry_Open` is
@@ -1460,15 +1493,19 @@ directory of its own named by its number; each application folder a launch
 hands over is a disc added after every one the session holds, so no number a
 request names moves, the same folder handed over again the disc it was, held
 with the access its new grant gives, and the guest asks for the discs again
-when a name finds none; a session holds 64 discs at most, `Transfer` among
-them, and refuses one more as full; `Scrap` is a disc in the worker's memory,
-an eighth of the session's, which `Wimp$ScrapDir` names. A launch's discs and
-deliveries are added together or not at all, and a write grant a launch let go
-is given back (`Server::adding`); a read-only grant takes effect whatever
-becomes of its launch, so no write grant outlives one. The shared session's
-own disc, the user's RISC OS documents folder, comes first, as the roots reply
-names it; a session with none keeps `Choices` on a second memory disc, held
-within `Scrap`'s bound.
+when a name finds none; that disc's root holds the folder alone, so its whole
+name ends in its own as on RISC OS (`HostFS::!Edit.$.!Edit`): the root reads
+as a directory nothing may be written to, nothing is or may be put beside the
+folder, and the folder itself is neither deleted nor renamed; a session holds
+64 discs at most, `Transfer` among them, and refuses one more as full; `Scrap`
+is a disc in the worker's memory, an eighth of the session's, which
+`Wimp$ScrapDir` names. A launch's discs and deliveries are added together or
+not at all, and a write grant a launch let go is given back
+(`Server::adding`); a read-only grant takes effect whatever becomes of its
+launch, so no write grant outlives one. The shared session's own disc, the
+user's RISC OS documents folder, comes first, as the roots reply names it; a
+session with none keeps `Choices` on a second memory disc, held within
+`Scrap`'s bound.
 
 - **The relay.** A call crosses to the side holding the files as a request
   of `hostfs::protocol`, carried by the kernel's `Host::relay`, and is
@@ -1563,7 +1600,10 @@ RISC OS 5 runs it:
 - **A Utility**, type `&FFC`, is loaded into the RMA with 1K of workspace
   after it and called in User mode: R0 the name as given, R1 its parameters,
   R3 its code, R12 the workspace and R13 its end. Its block goes once it
-  returns.
+  returns. A line the kernel or a filing module builds and runs — an Obey
+  file's, the boot's, a run action's — is kept in the system heap while it
+  runs, as RISC OS keeps one, so a Utility it runs reads its parameters in
+  User mode, which the supervisor stack is closed to.
 - **Any other type** runs its `@RunType_XXX` alias, handed the file's
   canonical name and the parameters after it, which the alias's unused
   arguments pass on; a type with none is refused, `&409`.
@@ -1946,7 +1986,9 @@ or `*BASIC64` with `-help`, `-chain`, `-load` or `-quit`.
 - **Its memory is the program's to overwrite.** A workspace word or stack
   record a program writes over meets an error where BASIC next uses it — a
   stack it did not leave is "Corruption of stack", a wild address a data
-  abort — or wraps as ARM arithmetic does; it never ends the session.
+  abort — or wraps as ARM arithmetic does; it never ends the session. An
+  error met while BASIC deals with the last, as when a program has taken its
+  stack's memory away, ends BASIC with that error, raised to its parent.
 - **Errors** carry BASIC V's numbers, each message the BBC BASIC Reference
   Manual's text where it gives one and TAIRiX Bridge's own words otherwise.
   An untrapped error's report opens a line of its own in an immediate line;
@@ -1964,6 +2006,37 @@ or `*BASIC64` with `-help`, `-chain`, `-load` or `-quit`.
 - **A pseudo-variable after a bare condition.** An `IF` with no `THEN`
   leaves the statement after its condition tokenised as an expression, so
   `IF X TIME=0` holds `TIME`'s read token; BASIC V assigns it all the same.
+- **`ERROR EXT`** is the `EXT` keyword's token after `ERROR`, so a name
+  spelt from the letters is no keyword; it leaves BASIC with its error,
+  raised to the parent's handler as `OS_GenerateError` raises one.
+- **Calls.** A routine's arguments may follow its name after spaces
+  (`PROCa (1)`), and anything after an argument but a comma or the closing
+  bracket is error 31, as recorded.
+- **Memory.** `END=` changes the program's slot through `Wimp_SlotSize`,
+  which rounds it up to whole pages, and `HIMEM` is then the slot's top. The
+  stack is moved below the new end before a shrink takes the memory above it,
+  and up once a grow has given it, so a routine that changes it runs on. For
+  a program that is no task the Wimp leaves the slot, and `HIMEM` stays.
+- **Locals.** `LOCAL` and `DIM … LOCAL` are refused with error 12 unless
+  only the routine's other locals lie above its frame, so within a loop, or
+  after `LOCAL ERROR` or `LOCAL DATA`; those two stand anywhere, outside a
+  routine too. A local array dimensioned within a loop's body is
+  undimensioned again as each pass ends. RISC OS 5 leaves it naming the
+  block the loop let go, and refuses a third pass's `DIM`; the bridge lets
+  each pass's block go.
+- **Memory** is read and written with the program's own rights, as BASIC
+  does in User mode on RISC OS — its indirections, its program's text, the
+  code it assembles and what the routines `CALL` hands code store: memory
+  only the privileged modes may touch aborts, and the program meets the
+  abort as an error.
+- **L-values.** A `?` or `!` after a variable that exists, or after an array
+  element, is an indirection off its value; after a bracket's or a
+  function's value, a syntax error. After a variable an l-value has just
+  made it is no indirection, so the statement meets it: `x%!8=1` with no
+  `x%` is a mistake. `SWAP` names only what exists, an element only an array
+  that exists, and a routine's array argument only one that exists. `DIM`
+  takes an existing variable's indirection as a block's target
+  (`DIM p%!8 24`); after a new variable a `!` begins the size.
 
 ### BASIC V's reals
 
@@ -2151,12 +2224,16 @@ there.
   here, so there are no speakers or formats. Their answers are held to
   RISC OS 5's by tests rather than the screen corpus, since a file loaded
   there would change the monitor for everything recorded after it.
-- **Screen memory.** Dynamic area 2, mapped twice, so a screen a hardware
-  scroll has moved reads on past the area's end; it grows for a mode that
-  needs more and shrinks no further than the current screen's banks.
-  `OS_Byte` 112 and 113 choose the banks, `OS_Word` 22 their starts; every
-  page is watched, and the display takes the lines written since it last
-  asked.
+- **Screen memory.** Dynamic area 2, mapped twice at the layout's screen
+  place, so a screen a hardware scroll has moved reads on past the area's
+  end; it grows for a mode that needs more and shrinks no further than the
+  current screen's banks. `OS_Byte` 112 and 113 choose the banks, `OS_Word`
+  22 their starts; every page is watched, and the display takes the lines
+  written since it last asked. A Wimp task's screen is the desktop's screen
+  memory, which entering the desktop's mode leaves as every task's windows
+  drew it, and which a mode change of the task's own leaves for a screen of
+  its own, made holding the mode before the desktop's is let go; so
+  `OS_CheckModeValid` asks whether the most the place holds a mode.
 - **Text.** The text window and cursor run the directions `VDU 23,16` sets;
   VDU 5 prints at the graphics cursor in the graphics colour, wrapping where
   the cursor leaves the window. A full-screen window scrolls by moving the
@@ -2675,8 +2752,9 @@ Manager 3.80 and `ROMFonts`, the fonts and encodings ResourceFS holds.
   fails (&1E4) with its object part written, and the word after the
   terminator is what the last copy left there.
 - **The cache** is the session's, bounded by its memory policy; the area the
-  guest sees is its size. A saved cache is the fonts the handles hold, in
-  TAIRiX Bridge's own format.
+  guest sees is its size, a 32-bit area so the Font Manager starts in every
+  layout, at the Archimedes's own place in machine mode. A saved cache is the
+  fonts the handles hold, in TAIRiX Bridge's own format.
 
 The SWI flags and string control codes, command constructors and menu layout
 the Font Manager shares with the kernel are the kernel's:
@@ -2722,6 +2800,17 @@ chunks built: a stub naming one it does not hold is refused (&800E81).
   rights, as its code running in that mode would: a User mode client's
   `memset` of zero page, or a copy from a stack, aborts, reported at the
   library's entry the client called.
+- **Frames.** A routine leaves below its caller's stack the frame its
+  compiled prologue would push — R4 to R9, FP, SP, LR and its PC — as RISC
+  OS 5.30's routines do, for a program that reads below its stack.
+- **SWIs as the program's own.** `_kernel_swi`, `_kernel_swi_c` and
+  `_kernel_oscli`, called from the program's own User mode code, perform
+  their SWI as RISC OS 5.30's library does, as the program's own: what the
+  call keeps lies below the caller's stack beneath that frame, a stub in the
+  library's code performs the SWI through `OS_CallASWIR12`, and the library
+  takes the result back. A SWI that waits — for another task, for input, for
+  its turn — waits as the program's would. From a privileged mode, within
+  another call, or with no room above SL, the library performs it itself.
 - **LibInit.** `LibInitAPCS_32` and `LibInitModuleAPCS_32` lay a client's
   vectors — `LDR PC` through a table after them — its statics and its root
   stack chunk, each chunk whole before the next is checked. APCS-A always,
@@ -2785,9 +2874,10 @@ chunks built: a stub naming one it does not hold is refused (&800E81).
   the sixteen streams: `stdin` to read, `stdout` and `stderr` to write, each
   with its extra block, the sixteen blocks the heap's first.
 - **`_main`** reads the command line: words parted by spaces, a double quote
-  turning quoting on or off anywhere, and a word starting with `<`, `0<`,
-  `>`, `1>`, `>>`, `1>>`, `2>`, `2>>`, `>&` or `2>&1` a redirection, its
-  file name in the same word or the next. The redirections are made in turn:
+  turning quoting on or off anywhere, and a word after the program's name
+  starting with `<`, `0<`, `>`, `1>`, `>>`, `1>>`, `2>`, `2>>`, `>&` or
+  `2>&1` a redirection, its file name in the same word or the next. The
+  program's name is never one, whatever it begins with. The redirections are made in turn:
   `stderr` sent to a file of its own is buffered as any file is, and sent
   where `stdout` goes to a file the two share it, each line-buffered in a
   small buffer of its own so their lines reach it in the order they are
@@ -3344,20 +3434,30 @@ probed doing with one task and with two.
   area of its own reserving no more than it holds, so the address space areas
   are placed in holds every window the desktop shows; one a window outgrows is
   made again at its new size, what it showed carried across. A redraw loop
-  draws into it: `Wimp_RedrawWindow` its invalid parts,
+  draws on the virtual screen, the desktop's screen memory, as RISC OS 5.30
+  draws on its own screen: `Wimp_RedrawWindow` its invalid parts,
   `Wimp_UpdateWindow` a box, each rectangle in turn as `Wimp_GetRectangle`
-  goes on. As RISC OS 5.30 draws each: the rectangle filter told of it, the
-  graphics window set to it, a redraw's rectangle cleared to the work area's
-  colour, the post-rectangle filter told, the task given it; then, at its
-  next `Wimp_GetRectangle`, the window's icons drawn over what the task drew
-  and the post-icon filter told. The surface is placed where its window
-  shows on the virtual screen, so a task draws at the screen's own
-  coordinates whatever it draws with — a plot from the graphics origin, a
-  paint or caret the origin does not move, a sprite, a Draw path — and what
-  it reads back, the origin, the graphics window and cursor points in
-  pixels and the mode variables, is the screen's. A window that redraws
-  itself is drawn so by the Wimp alone. A window closed, deleted or resized
-  within its own redraw ends the loop.
+  goes on. Before its task is given a rectangle, what the window's surface
+  shows there is put on the screen; once it is drawn, it goes back into the
+  surface (`canvas`). As RISC OS 5.30 draws each: the rectangle filter told
+  of it, the graphics window set to it, a redraw's rectangle cleared to the
+  work area's colour, the post-rectangle filter told, the task given it;
+  then, at its next `Wimp_GetRectangle`, the window's icons drawn over what
+  the task drew and the post-icon filter told. A task therefore draws at the
+  screen's own coordinates whatever it draws with — a plot, a paint, a
+  sprite, a Draw path, or a store straight into the screen's memory at
+  `ScreenStart` and `LineLength`, as games written for the desktop draw —
+  and what it reads back, through the drivers or from the memory, is its
+  window's. Each rectangle's graphics window counts from the task's origin,
+  as `VDU 24` does; a loop's end leaves both windows the whole screen and the
+  origin its corner, as `VDU 26` does and RISC OS 5.30 was probed leaving
+  them. A task that switched output to a sprite of its own draws each
+  rectangle there, and its window keeps what it showed; the loop leaves its
+  output there, and a mode of the task's own as it is. What of a window
+  lies off the screen is not drawn, as on RISC OS, and the window is drawn
+  whole again once it is placed anew. A window that redraws itself is drawn
+  so by the Wimp alone. A window closed, deleted or resized within its own
+  redraw ends the loop.
 - **Icons** are drawn as RISC OS 5.30 draws them on a deep desktop.
   - Colours. Each Wimp colour is drawn with its guns' four bits repeated
     into eight.
@@ -4060,8 +4160,9 @@ beyond it. Tier 1 is built.
 
 - **The machine** is an Archimedes under RISC OS 3.1: one `MEMC1a`'s 4 MiB,
   and its RISC OS's layout — application space to 16 MiB, the RMA at
-  `&1800000`, screen memory ending at `&2000000` on the frames from zero that
-  video DMA reaches, physically mapped RAM from `&2000000` for the privileged
+  `&1800000`, the system heap at `&1C00000`, the supervisor stack at
+  `&1D00000`, the font cache's own mebibyte at 30 MiB, screen memory ending
+  at `&2000000` on the frames from zero that video DMA reaches, physically mapped RAM from `&2000000` for the privileged
   modes alone, each frame by number and the whole repeated through it, the
   chips above it, and the host pages in high ROM. `OS_Byte` 0 answers
   `RISC OS 3.10 (TAIRiX Bridge)`, `OS_Byte` 129 `&A4`, `OS_ReadSysInfo` 2

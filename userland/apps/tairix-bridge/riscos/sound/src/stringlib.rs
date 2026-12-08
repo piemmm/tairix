@@ -105,6 +105,7 @@ pub(crate) static STRING_LIB: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &ROUTINES,
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: Some(voices::emit::<StringLib>),

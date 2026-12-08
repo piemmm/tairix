@@ -27,6 +27,8 @@ mod swis;
 pub(crate) mod utility;
 mod version;
 
+pub use image::PROLOGUE_FRAME_BYTES;
+
 use alloc::vec::Vec;
 
 use tairix_collections::{Key, OrderedMap, SlotKey, SlotMap};
@@ -88,6 +90,10 @@ pub struct Builtin {
     /// Its other code, handed out by address — a callback, a table's entries
     /// — each entered as the protocol of whoever calls it says.
     pub routines: &'static [Code],
+    /// Whether its routines are a compiled library's APCS functions, each
+    /// leaving the frame its prologue pushes below its caller's SP, where a
+    /// program reading a stack slot it never wrote finds it.
+    pub leaves_frames: bool,
     /// The vectors whose default it is while it is active, in the kernel's
     /// place.
     pub vectors: &'static [VectorDefault],

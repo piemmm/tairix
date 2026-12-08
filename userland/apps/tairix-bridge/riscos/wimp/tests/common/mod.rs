@@ -8,10 +8,10 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 
 use tairix_fscopy::fixture::Tree;
-use tairix_riscos_filing::session::{modules_with, session, Session, Setup, SLOT_BYTES};
+use tairix_riscos_filing::session::{command, modules_with, session, Session, Setup, SLOT_BYTES};
 use tairix_riscos_kernel::desktop::error_box::ErrorBox;
 use tairix_riscos_kernel::module::Builtin;
-use tairix_riscos_kernel::os::{Fail, Os, Regs};
+use tairix_riscos_kernel::os::{Fail, Os, Outcome, Regs, Unwind};
 use tairix_riscos_kernel::swi::os::DYNAMIC_AREA;
 use tairix_riscos_kernel::swi::{wimp, X};
 
@@ -23,6 +23,23 @@ pub static MODULES: LazyLock<Vec<&'static Builtin>> = LazyLock::new(|| {
         &tairix_riscos_basic::MODULES,
     ])
 });
+
+/// `program` run in BASIC in the current context for at most `budget`
+/// instructions, until it ends or waits.
+pub fn basic(s: &mut Session, program: &str, budget: u64) -> Outcome {
+    let text = format!("{program}\n");
+    let length = u32::try_from(text.len()).expect("short");
+    let mut os = s.kernel.os();
+    let at = os.rma_claim(length).expect("room for the program");
+    os.write_bytes(at, text.as_bytes()).expect("written");
+    let line = format!("BASIC -quit @{at:08X},{:08X}", at + length);
+    let entered = command(&mut os, &line);
+    assert!(
+        matches!(entered, Err(Fail::Unwind(Unwind::Transfer))),
+        "{entered:?}"
+    );
+    s.run(budget)
+}
 
 /// FileSwitch's modules, the VDU drivers', the Window Manager and the Font
 /// Manager.

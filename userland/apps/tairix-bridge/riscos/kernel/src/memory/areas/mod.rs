@@ -13,6 +13,7 @@
 
 mod change;
 mod create;
+mod parking;
 mod pmp;
 mod sparse;
 
@@ -27,6 +28,7 @@ use super::layout::{COMPATIBILITY, HIGH_ZERO_PAGE, SCRATCH, ZERO_PAGE_SIZE};
 use super::{Bits, GuestError, Memory};
 
 pub use create::{Create, Created};
+pub use parking::ParkedArea;
 pub use pmp::{LogicalOp, PageQuery, PhysicalOp};
 
 /// The free pool's number: the lever that moves memory to and from
@@ -370,6 +372,19 @@ pub struct Area {
     /// The addresses it reserves, as reserved.
     reserved: Range<u64>,
     shape: Shape,
+    parking: Parking,
+}
+
+/// Whether an area is set aside, and whether it still holds its place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Parking {
+    /// Live: numbered, its pages mapped where it lies.
+    Live,
+    /// Set aside, still mapped and holding its place.
+    Parked,
+    /// Set aside and taken off its place for another to lie there: its
+    /// pages unmapped and the place the layout's again, its frames kept.
+    Evicted,
 }
 
 impl Area {
@@ -654,13 +669,6 @@ const fn name_key(title: &[u8], sequence: u64) -> ([u8; TITLE], u64) {
     (folded(title), u64::MAX - sequence)
 }
 
-/// A dynamic area [`Memory::park_area`] set aside.
-#[derive(Debug, PartialEq, Eq)]
-pub struct ParkedArea {
-    key: Key,
-    shrinkable: bool,
-}
-
 /// The watcher that tells a display which of an area's bytes changed: the
 /// first of the MMU's, the translator's another.
 const DISPLAY: Option<tairix_riscos_arm::mmu::Watcher> = tairix_riscos_arm::mmu::Watcher::new(0);
@@ -723,62 +731,6 @@ impl Memory {
                 }
             }
         }
-    }
-
-    /// Area `number` set aside, its pages and the addresses it reserves
-    /// kept: no number, title or enumeration finds it, nothing shrinks it,
-    /// and another may take its number until [`Self::unpark_area`] gives it
-    /// back.
-    ///
-    /// # Errors
-    ///
-    /// No such area.
-    pub fn park_area(&mut self, number: u32) -> Result<ParkedArea, AreaError> {
-        let areas = &mut self.areas;
-        let id = areas.id(number)?;
-        let area = areas.area(id).ok_or(AreaError::BadDynamicArea)?;
-        let key = Key {
-            id,
-            sequence: area.sequence,
-        };
-        let name = name_key(area.title.as_slice(), area.sequence);
-        areas.numbers.remove(&number);
-        areas.names.remove(&name);
-        let shrinkable = areas.shrinkable.contains(&id);
-        areas.shrinkable.retain(|&other| other != id);
-        Ok(ParkedArea { key, shrinkable })
-    }
-
-    /// `parked` given back its number and title, and shrunk again where it
-    /// was shrinkable.
-    ///
-    /// # Errors
-    ///
-    /// "That dynamic area exists already" where its number was taken
-    /// meanwhile, or no room to record it; it stays parked either way.
-    pub fn unpark_area(&mut self, parked: &ParkedArea) -> Result<(), AreaError> {
-        let areas = &mut self.areas;
-        let area = areas.area_at(parked.key).ok_or(AreaError::BadDynamicArea)?;
-        let (number, name) = (area.number, name_key(area.title.as_slice(), area.sequence));
-        if areas.numbers.contains_key(&number) {
-            return Err(AreaError::AreaAlreadyExists);
-        }
-        let id = parked.key.id;
-        if parked.shrinkable && areas.shrinkable.try_reserve(1).is_err() {
-            return Err(AreaError::CantAllocateArea);
-        }
-        areas
-            .numbers
-            .try_insert(number, id)
-            .map_err(|_| AreaError::CantAllocateArea)?;
-        if areas.names.try_insert(name, id).is_err() {
-            areas.numbers.remove(&number);
-            return Err(AreaError::CantAllocateArea);
-        }
-        if parked.shrinkable {
-            areas.shrinkable.push(id);
-        }
-        Ok(())
     }
 
     /// `OS_DynamicArea` 2 and 24: an area's details.
@@ -963,7 +915,8 @@ impl Memory {
         ]
     }
 
-    /// `OS_DynamicArea` 20: the region or area reserving `address`.
+    /// `OS_DynamicArea` 20: the region or area reserving `address`; an area
+    /// set aside is no number's.
     pub fn locate(&self, address: u32) -> Result<Located, AreaError> {
         if let Some((region, _)) = self
             .regions()
@@ -976,6 +929,7 @@ impl Memory {
             .reserved
             .covering(u64::from(address))
             .and_then(|(_, &id)| self.areas.area(id))
+            .filter(|area| area.parking == Parking::Live)
             .map(|area| Located::Area(area.number))
             .ok_or(AreaError::BadAddress)
     }
@@ -1014,9 +968,12 @@ impl Memory {
 
     /// Where page `index` of area `id` is mapped — a pool's slot `index` —
     /// and the page flags the area gives it; none for a pool page not
-    /// mapped.
+    /// mapped, or a page of an area taken off its place.
     pub(super) fn area_page_place(&self, id: Id, index: u32) -> Option<(u32, u32)> {
         let area = self.areas.area(id)?;
+        if area.parking == Parking::Evicted {
+            return None;
+        }
         let flags = area.flags.0 & AreaFlags::PAGE_BITS;
         let logical = match &area.shape {
             Shape::Pages(_) => area.place(index),

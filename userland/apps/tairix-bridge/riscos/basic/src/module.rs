@@ -29,6 +29,7 @@ pub static BASIC: Builtin = Builtin {
     finalise: None,
     start: Some(start_v),
     routines: &ROUTINES,
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: Some(emit_v),
@@ -47,6 +48,7 @@ pub static BASIC64: Builtin = Builtin {
     finalise: None,
     start: Some(start_vi),
     routines: &ROUTINES,
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: Some(emit_vi),
@@ -250,18 +252,28 @@ fn call_done(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 /// accumulator met as BASIC meets one.
 fn error_handler(os: &mut Os<'_>, _regs: &mut Regs) -> Result<(), Fail> {
     let block = ws::STRACC.at() + 4;
+    let flags = os.as_caller().read_word(reg::FLAGS.at())?;
+    // An error met while BASIC dealt with the last found its own state
+    // unusable, so dealing with this one would meet it again.
+    if flags & flag::RAISING != 0 {
+        crate::start::give_back_handlers(os)?;
+        os.raise(block)?;
+        return crate::start::exit_with(os, 0);
+    }
+    os.as_caller()
+        .write_word(reg::FLAGS.at(), flags | flag::RAISING)?;
     slice(os, |_| Err(machine::Trap::Os(block)))
 }
 
 /// The escape handler: the escape flag set or cleared as R11 says.
 fn escape_handler(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
-    let word = os.read_word(ws::ESCWORD.at())?;
+    let word = os.as_caller().read_word(ws::ESCWORD.at())?;
     let word = if regs.r[11] & ESCAPE_SET == 0 {
         word & !ws::ESCAPE
     } else {
         word | ws::ESCAPE
     };
-    os.write_word(ws::ESCWORD.at(), word)
+    os.as_caller().write_word(ws::ESCWORD.at(), word)
 }
 
 /// R11's bit the escape handler is told an escape is set by.
@@ -309,7 +321,7 @@ pub(crate) fn slice(
 
 /// Control on to where the machine leaves for.
 pub(crate) fn depart(os: &mut Os<'_>, leave: Leave) -> Result<(), Fail> {
-    let flags = os.read_word(reg::FLAGS.at())?;
+    let flags = os.as_caller().read_word(reg::FLAGS.at())?;
     let dialect = if flags & flag::BASIC64 == 0 {
         Dialect::V
     } else {
@@ -317,7 +329,7 @@ pub(crate) fn depart(os: &mut Os<'_>, leave: Leave) -> Result<(), Fail> {
     };
     let builtin = module_of(dialect);
     let bits = os.caller_bits();
-    let sp = os.read_word(reg::SP.at())?;
+    let sp = os.as_caller().read_word(reg::SP.at())?;
     match leave {
         Leave::Continue => {
             let run = os

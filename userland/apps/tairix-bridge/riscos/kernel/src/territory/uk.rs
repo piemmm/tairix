@@ -187,6 +187,7 @@ pub(crate) static UK: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &ROUTINES,
+    leaves_frames: false,
     vectors: &[],
     resources: &[Resource {
         name: "Resources.UK.Messages",

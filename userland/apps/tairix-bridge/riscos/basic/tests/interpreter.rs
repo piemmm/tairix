@@ -70,6 +70,42 @@ fn an_error_reaches_on_error_with_its_number_and_line() {
 }
 
 #[test]
+fn error_ext_is_its_keyword_s_token_and_leaves_basic_with_its_error() {
+    let run = run_program("BASIC", "ERROR EXT 99, \"Leaving\"\n", &[]);
+    assert!(
+        matches!(run.outcome, Outcome::Ended(Ended::Error { number: 99, .. })),
+        "{:?}",
+        run.outcome
+    );
+    let out = basic("EXTn%=7\nON ERROR PRINT ERR;REPORT$:END\nERROR EXTn%, \"plain\"\n");
+    assert_eq!(
+        out, "         7plain\n",
+        "a name spelt from EXT is no keyword"
+    );
+}
+
+#[test]
+fn a_call_s_arguments_may_follow_its_name_after_spaces() {
+    // Recorded on RISC OS 5.
+    let out = basic(
+        "PROCa (1)\nPRINT FNc (3)\nPROCa   (7)\nEND\nDEF PROCa(x):PRINT x:ENDPROC\nDEF FNc(x)=x*2\n",
+    );
+    assert_eq!(out, "         1\n         6\n         7\n");
+}
+
+#[test]
+fn a_loop_s_end_undimensions_the_local_arrays_its_pass_dimensioned() {
+    // RISC OS 5 leaves the array naming the block a later pass's end let go,
+    // and refuses a third pass's DIM; each pass's end lets the block go here.
+    let out = basic(concat!(
+        "PROCa:END\n",
+        "DEF PROCa:LOCAL a%():LOCAL ERROR:ON ERROR LOCAL PRINT \"E\";ERR:ENDPROC\n",
+        "FOR i%=1 TO 3:DIM a%(i%):PRINT DIM(a%(),1);:NEXT:PRINT DIM(a%(),1):ENDPROC\n",
+    ));
+    assert_eq!(out, "         1         2         3E14\n");
+}
+
+#[test]
 fn dim_takes_its_names_after_spaces() {
     let out = basic("DIM x% 10, a%( 3 )\nDIM  b(1)\nPRINT DIM(a%(),1)\nPRINT DIM(b(),1)\n");
     assert_eq!(out, "         3\n         1\n");
@@ -113,6 +149,51 @@ fn a_program_a_command_starts_ends_basic_when_it_exits() {
     );
     assert_eq!(run.text(), "         1\n", "BASIC is not resumed");
     assert_eq!(run.outcome, Outcome::Ended(Ended::Exit { code: 0 }));
+}
+
+/// BASIC reads and writes a program's indirections in User mode, as on RISC
+/// OS: memory only the privileged modes may touch aborts, and the program
+/// meets the abort as an error.
+#[test]
+fn an_indirection_into_memory_user_mode_may_not_touch_aborts() {
+    let out = basic(
+        "ON ERROR PRINT ~ERR:END\n\
+         SYS \"OS_DynamicArea\",0,-1,4096,-1,2,4096,0,0,\"Kept\" TO ,,,B%\n\
+         !B%=1\nPRINT \"stored\"\n",
+    );
+    assert_eq!(out, "  80000002\n");
+}
+
+/// The assembler stores its code in User mode too.
+#[test]
+fn code_assembled_into_memory_user_mode_may_not_touch_aborts() {
+    let out = basic(
+        "ON ERROR PRINT ~ERR:END\n\
+         SYS \"OS_DynamicArea\",0,-1,4096,-1,2,4096,0,0,\"Kept\" TO ,,,B%\n\
+         P%=B%:[OPT 0:MOV R0,R0:]\nPRINT \"assembled\"\n",
+    );
+    assert_eq!(out, "  80000002\n");
+}
+
+/// So do the routines `CALL` hands code: `FSTA`, the table's 23rd word,
+/// storing a real where User mode may not.
+#[test]
+fn a_call_s_routine_storing_into_memory_user_mode_may_not_touch_aborts() {
+    let out = basic(
+        "ON ERROR PRINT ~ERR:END\n\
+         SYS \"OS_DynamicArea\",0,-1,4096,-1,2,4096,0,0,\"Kept\" TO ,,,B%\n\
+         DIM code% 64\n\
+         FOR pass%=0 TO 2 STEP 2:P%=code%\n\
+         [OPT pass%\n\
+         STMFD R13!,{R14}:MOV R12,R14\n\
+         MOV R0,#0:MOV R1,#0:MOV R3,#0:LDR R9,target\n\
+         MOV R14,PC:ADD PC,R12,#22*4\n\
+         LDMFD R13!,{PC}\n\
+         .target EQUD B%\n\
+         ]:NEXT\n\
+         CALL code%\nPRINT \"stored\"\n",
+    );
+    assert_eq!(out, "  80000002\n");
 }
 
 #[test]

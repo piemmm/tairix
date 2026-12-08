@@ -12,7 +12,7 @@ use super::statements::cont;
 use super::vars::{in_name, Found};
 use super::{len32, Machine, Mode, Step};
 use crate::messages::Error;
-use crate::stack::Kind;
+use crate::stack::{local, Kind};
 use crate::token;
 use crate::value::{Text, Value};
 use crate::workspace::{self as ws, FN_HEAD, PROC_HEAD};
@@ -119,7 +119,7 @@ impl Machine<'_, '_> {
         let entry = self.routine_entry(routine, start, length)?;
         let count = self.parameter_count(entry)?;
         let payload = Payload::of(&[routine as u32, entry, 0, count, return_to.unwrap_or(0)]);
-        if self.peek()? == b'(' {
+        if self.skip_spaces()? == b'(' {
             self.ptr += 1;
             if count == 0 {
                 return Err(Error::BadArguments.into());
@@ -162,7 +162,7 @@ impl Machine<'_, '_> {
             Delivered::Value(ref value) => self.push_value(value)?,
             Delivered::Lvalue(lvalue) => {
                 let place = lvalue.place.call_type(self.dialect());
-                self.push(Kind::Local, 0, &[lvalue.address, place])?;
+                self.push(Kind::Local, local::ARGUMENT, &[lvalue.address, place])?;
             }
         }
         let index = index + 1;
@@ -170,7 +170,7 @@ impl Machine<'_, '_> {
             self.expect(b',', Error::BadArguments)?;
             return self.next_argument(payload.with(2, index));
         }
-        self.expect(b')', Error::MissingBracket)?;
+        self.expect(b')', Error::BadArguments)?;
         let return_to = Some(payload.word(4)).filter(|&at| at != 0);
         self.call(routine, entry, count, return_to)
     }
@@ -181,7 +181,7 @@ impl Machine<'_, '_> {
         let mut name = [0; super::NAME_MOST];
         let n = length as usize;
         let name = name.get_mut(..n).ok_or(Error::BadCall)?;
-        self.os.read_bytes(start, name)?;
+        self.os.as_caller().read_bytes(start, name)?;
         let head = Self::head(routine.head())?;
         match self.find(head, name)? {
             Found::Entry(entry) => Ok(entry),
@@ -205,22 +205,24 @@ impl Machine<'_, '_> {
         let name_words = (4 + rest + 1).next_multiple_of(4);
         let size = name_words + 8 * len32(parameters.len()) + 12;
         let entry = self.allocate(size, Error::NoRoom)?;
-        self.os.fill(entry, size, 0)?;
-        self.os.write_bytes(entry + 4, name)?;
+        self.os.as_caller().fill(entry, size, 0)?;
+        self.os.as_caller().write_bytes(entry + 4, name)?;
         let mut at = entry + name_words;
         let dialect = self.dialect();
         for parameter in &parameters {
-            self.os.write_word(at, parameter.lvalue.address)?;
-            self.os.write_word(
+            self.os
+                .as_caller()
+                .write_word(at, parameter.lvalue.address)?;
+            self.os.as_caller().write_word(
                 at + 4,
                 type_word(parameter.lvalue.place, parameter.returned, dialect),
             )?;
             at += 8;
         }
-        self.os.write_word(at, 0)?;
-        self.os.write_word(at + 4, body)?;
-        self.os.write_word(at + 8, u32::MAX)?;
-        self.os.write_word(link, entry)?;
+        self.os.as_caller().write_word(at, 0)?;
+        self.os.as_caller().write_word(at + 4, body)?;
+        self.os.as_caller().write_word(at + 8, u32::MAX)?;
+        self.os.as_caller().write_word(link, entry)?;
         Ok(entry)
     }
 
@@ -262,7 +264,7 @@ impl Machine<'_, '_> {
     fn parameters_at(&mut self, entry: u32) -> Step<u32> {
         let mut at = entry.wrapping_add(4);
         for _ in 0..super::NAME_MOST {
-            let b = self.os.read_byte(at)?;
+            let b = self.os.as_caller().read_byte(at)?;
             at += 1;
             if b == 0 {
                 return Ok(at.next_multiple_of(4));
@@ -275,7 +277,7 @@ impl Machine<'_, '_> {
     fn parameter_count(&mut self, entry: u32) -> Step<u32> {
         let mut at = self.parameters_at(entry)?;
         let mut count = 0;
-        while self.os.read_word(at)? != 0 {
+        while self.os.as_caller().read_word(at)? != 0 {
             count += 1;
             at += 8;
             if count as usize > PARAMETERS_MOST {
@@ -289,8 +291,8 @@ impl Machine<'_, '_> {
     /// address, its place and whether it returns.
     fn parameter(&mut self, entry: u32, index: u32) -> Step<(u32, Place, bool)> {
         let at = self.parameter_at(entry, index)?;
-        let address = self.os.read_word(at)?;
-        let word = self.os.read_word(at + 4)?;
+        let address = self.os.as_caller().read_word(at)?;
+        let word = self.os.as_caller().read_word(at + 4)?;
         let (place, returned) = of_type_word(word, self.dialect()).ok_or(Error::StackCorrupt)?;
         Ok((address, place, returned))
     }
@@ -298,7 +300,7 @@ impl Machine<'_, '_> {
     /// The body an entry names.
     fn body(&mut self, entry: u32, count: u32) -> Step<u32> {
         let at = self.parameter_at(entry, count)?;
-        Ok(self.os.read_word(at.wrapping_add(4))?)
+        Ok(self.os.as_caller().read_word(at.wrapping_add(4))?)
     }
 
     /// Where the entry at `entry` keeps its `index`th parameter, or past its
@@ -360,9 +362,9 @@ impl Machine<'_, '_> {
                     if actual_element != element {
                         return Err(Error::ArrayParameterType.into());
                     }
-                    let pointer = self.os.read_word(actual.address)?;
+                    let pointer = self.os.as_caller().read_word(actual.address)?;
                     self.save_local(formal, None)?;
-                    self.os.write_word(formal.address, pointer)?;
+                    self.os.as_caller().write_word(formal.address, pointer)?;
                 }
                 (Argument::Lvalue(actual), _) if returned => {
                     let value = self.read(*actual)?;
@@ -393,23 +395,27 @@ impl Machine<'_, '_> {
         let place = formal.place.call_type(dialect);
         let mut saved = [0; 2];
         match formal.place {
-            Place::Int | Place::Array(_) => saved[0] = self.os.read_word(formal.address)?,
+            Place::Int | Place::Array(_) => {
+                saved[0] = self.os.as_caller().read_word(formal.address)?;
+            }
             Place::Real => {
                 let mut bytes = [0; 8];
                 let n = dialect.real_bytes() as usize;
-                self.os.read_bytes(formal.address, &mut bytes[..n])?;
+                self.os
+                    .as_caller()
+                    .read_bytes(formal.address, &mut bytes[..n])?;
                 saved[0] = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
                 saved[1] = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
             }
             Place::Sib => {
-                saved[0] = self.os.read_word(formal.address)?;
-                saved[1] = u32::from(self.os.read_byte(formal.address + 4)?);
+                saved[0] = self.os.as_caller().read_word(formal.address)?;
+                saved[1] = u32::from(self.os.as_caller().read_byte(formal.address + 4)?);
             }
             Place::Byte | Place::Dollar => return Err(Error::BadArguments.into()),
         }
         self.push(
             Kind::Local,
-            1,
+            local::SAVED,
             &[
                 formal.address,
                 place,
@@ -421,10 +427,13 @@ impl Machine<'_, '_> {
         )?;
         match formal.place {
             Place::Sib => {
-                self.os.write_word(formal.address, 0)?;
-                self.os.write_byte(formal.address + 4, 0)?;
+                self.os.as_caller().write_word(formal.address, 0)?;
+                self.os.as_caller().write_byte(formal.address + 4, 0)?;
             }
-            Place::Array(_) => self.os.write_word(formal.address, LOCAL_ARRAY)?,
+            Place::Array(_) => self
+                .os
+                .as_caller()
+                .write_word(formal.address, LOCAL_ARRAY)?,
             _ => {
                 let zero = Value::Int(0);
                 self.write(formal, &zero)?;
@@ -465,15 +474,19 @@ impl Machine<'_, '_> {
     /// `formal`'s value saved as `first` and `second` put back.
     fn put_back(&mut self, formal: Lvalue, first: u32, second: u32) -> Step {
         match formal.place {
-            Place::Int | Place::Array(_) => self.os.write_word(formal.address, first)?,
+            Place::Int | Place::Array(_) => {
+                self.os.as_caller().write_word(formal.address, first)?;
+            }
             Place::Real => {
                 let saved = (u64::from(second) << 32 | u64::from(first)).to_le_bytes();
                 let n = self.dialect().real_bytes() as usize;
-                self.os.write_bytes(formal.address, &saved[..n])?;
+                self.os
+                    .as_caller()
+                    .write_bytes(formal.address, &saved[..n])?;
             }
             Place::Sib => {
                 self.assign_sib(formal.address, &Text::EMPTY)?;
-                self.os.write_word(formal.address, first)?;
+                self.os.as_caller().write_word(formal.address, first)?;
                 self.os
                     .write_byte(formal.address + 4, (second & 0xFF) as u8)?;
             }
@@ -492,7 +505,7 @@ impl Machine<'_, '_> {
                 Routine::Fn => Error::NotInFunction,
             })?;
             match header.kind {
-                Kind::Local if header.aux == 1 => self.restore_local()?,
+                Kind::Local if header.aux == local::SAVED => self.restore_local()?,
                 Kind::LocalError => self.restore_local_error()?,
                 Kind::LocalData => self.restore_local_data()?,
                 kind if kind == routine.frame() => break,
@@ -522,13 +535,13 @@ impl Machine<'_, '_> {
             return Ok(Some(def));
         }
         for list in [ws::INSTALLLIST.at(), ws::LIBRARYLIST.at()] {
-            let mut library = self.os.read_word(list)?;
+            let mut library = self.os.as_caller().read_word(list)?;
             let mut hops = 0;
             while library != 0 && hops < LIBRARIES_MOST {
                 if let Some(def) = self.find_def_in(library.wrapping_add(4), routine, name)? {
                     return Ok(Some(def));
                 }
-                library = self.os.read_word(library)?;
+                library = self.os.as_caller().read_word(library)?;
                 hops += 1;
             }
         }
@@ -601,7 +614,7 @@ impl Machine<'_, '_> {
             line += length;
         }
         for list in [ws::INSTALLLIST.at(), ws::LIBRARYLIST.at()] {
-            let mut library = self.os.read_word(list)?;
+            let mut library = self.os.as_caller().read_word(list)?;
             let mut hops = 0;
             while library != 0 && hops < LIBRARIES_MOST {
                 let mut line = library.wrapping_add(4);
@@ -620,7 +633,7 @@ impl Machine<'_, '_> {
                     }
                     line += length;
                 }
-                library = self.os.read_word(library)?;
+                library = self.os.as_caller().read_word(library)?;
                 hops += 1;
             }
         }

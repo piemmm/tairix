@@ -30,7 +30,9 @@ const LISTO: u32 = 0;
 /// The application's start: the workspace laid out, the handlers taken, the
 /// options followed, then the machine's first slice.
 pub(crate) fn start(os: &mut Os<'_>, tail: u32, dialect: Dialect) -> Result<(), Fail> {
-    let (tail, _) = os.read_until(tail, crate::value::STRING_MOST, |b| b < b' ')?;
+    let (tail, _) = os
+        .as_caller()
+        .read_until(tail, crate::value::STRING_MOST, |b| b < b' ')?;
     let mut env = Regs::default();
     os.perform(X | swi::GET_ENV, &mut env)?;
     let limit = env.r[1];
@@ -56,7 +58,7 @@ pub(crate) fn start(os: &mut Os<'_>, tail: u32, dialect: Dialect) -> Result<(), 
         .ok_or_else(|| os.no_memory())?;
     let mut registers = [0; 15];
     registers[8] = ws::ARGP;
-    registers[13] = os.read_word(reg::SP.at())?;
+    registers[13] = os.as_caller().read_word(reg::SP.at())?;
     let bits = os.caller_bits();
     Err(os.continue_in_user(bits, run, registers, 0))
 }
@@ -71,8 +73,9 @@ fn lay_out(os: &mut Os<'_>, limit: u32, dialect: Dialect) -> Result<(), Fail> {
         Dialect::V => ws::PAGE_DEFAULT,
         Dialect::VI => ws::PAGE_DEFAULT_VI,
     };
-    os.fill(ws::BASE, page - ws::BASE, 0)?;
-    os.write_bytes(page, &[b'\r', tairix_openbasic::program::END])?;
+    os.as_caller().fill(ws::BASE, page - ws::BASE, 0)?;
+    os.as_caller()
+        .write_bytes(page, &[b'\r', tairix_openbasic::program::END])?;
     let top = page + 2;
     let lomem = top.next_multiple_of(4);
     for (slot, value) in [
@@ -96,13 +99,14 @@ fn lay_out(os: &mut Os<'_>, limit: u32, dialect: Dialect) -> Result<(), Fail> {
             },
         ),
     ] {
-        os.write_word(slot.at(), value)?;
+        os.as_caller().write_word(slot.at(), value)?;
     }
     let mut regs = Regs::default();
     regs.r[0] = READ_MONOTONIC;
     os.perform(X | swi::READ_MONOTONIC_TIME, &mut regs)?;
     let seed = u64::from(regs.r[0]) | 1 << 32;
-    os.write_bytes(reg::SEED.at(), &seed.to_le_bytes()[..5])?;
+    os.as_caller()
+        .write_bytes(reg::SEED.at(), &seed.to_le_bytes()[..5])?;
     Ok(())
 }
 
@@ -122,7 +126,7 @@ fn take_handlers(os: &mut Os<'_>, builtin: &'static Builtin) -> Result<(), Fail>
         regs.r[..4].copy_from_slice(&[handler, code, ws::ARGP, buffer]);
         os.perform(X | swi::CHANGE_ENVIRONMENT, &mut regs)?;
         let saved = ws::SAVED_HANDLERS.at() + 12 * i;
-        os.write_words(saved, &regs.r[1..4])?;
+        os.as_caller().write_words(saved, &regs.r[1..4])?;
     }
     Ok(())
 }
@@ -131,29 +135,30 @@ fn take_handlers(os: &mut Os<'_>, builtin: &'static Builtin) -> Result<(), Fail>
 pub(crate) fn give_back_handlers(os: &mut Os<'_>) -> Result<(), Fail> {
     for (i, &(handler, _, _)) in (0..).zip(&HANDLERS) {
         let saved = ws::SAVED_HANDLERS.at() + 12 * i;
-        let code = os.read_word(saved)?;
+        let code = os.as_caller().read_word(saved)?;
         if code == 0 {
             continue;
         }
         let mut regs = Regs::default();
         regs.r[0] = handler;
-        os.read_words(saved, &mut regs.r[1..4])?;
+        os.as_caller().read_words(saved, &mut regs.r[1..4])?;
         os.perform(X | swi::CHANGE_ENVIRONMENT, &mut regs)?;
-        os.fill(saved, 12, 0)?;
+        os.as_caller().fill(saved, 12, 0)?;
     }
     Ok(())
 }
 
 /// BASIC left: its handlers given back, then `ERROR EXT`'s error raised to
-/// its parent or `OS_Exit` with the return code.
+/// its parent's handler, as `OS_GenerateError` raises one, or `OS_Exit` with
+/// the return code. An `ErrorV` claimant that swallows the error leaves BASIC
+/// to exit as `QUIT` does.
 pub(crate) fn quit(os: &mut Os<'_>) -> Result<(), Fail> {
-    let flags = os.read_word(reg::FLAGS.at())?;
-    let code = os.read_word(reg::EXIT_CODE.at())?;
+    let flags = os.as_caller().read_word(reg::FLAGS.at())?;
+    let code = os.as_caller().read_word(reg::EXIT_CODE.at())?;
     if flags & flag::OS_ERROR != 0 && code != 0 {
         give_back_handlers(os)?;
-        let mut regs = Regs::default();
-        regs.r[0] = code;
-        return os.perform(swi::GENERATE_ERROR, &mut regs);
+        os.raise(code)?;
+        return exit_with(os, 0);
     }
     exit_with(os, code)
 }
@@ -305,8 +310,9 @@ const CRUNCH_VARIABLE: &[u8] = b"BASIC$Crunch";
 /// length alone.
 fn variable_set(m: &mut Machine<'_, '_>, name: &[u8]) -> crate::machine::Step<bool> {
     let at = ws::STRACC.at();
-    m.os.write_bytes(at, name)?;
-    m.os.write_byte(at + super::machine::len32(name.len()), 0)?;
+    m.os.as_caller().write_bytes(at, name)?;
+    m.os.as_caller()
+        .write_byte(at + super::machine::len32(name.len()), 0)?;
     let mut regs = Regs::default();
     regs.r[..5].copy_from_slice(&[at, 0, u32::MAX, 0, 0]);
     m.os.perform_quietly(X | swi::READ_VAR_VAL, &mut regs)?;

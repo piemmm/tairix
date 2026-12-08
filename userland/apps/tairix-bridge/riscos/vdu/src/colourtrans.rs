@@ -201,6 +201,7 @@ pub(crate) static COLOUR_TRANS: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[],
+    leaves_frames: false,
     vectors: &[VectorDefault {
         vector: vectors::COLOUR,
         code: vector,

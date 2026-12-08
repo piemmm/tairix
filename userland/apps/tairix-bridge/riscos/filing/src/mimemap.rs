@@ -70,6 +70,7 @@ pub static MIME_MAP: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[],
+    leaves_frames: false,
     vectors: &[],
     resources: &[Resource {
         name: "Resources.MimeMap.Messages",

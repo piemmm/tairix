@@ -48,6 +48,7 @@ pub(crate) static SHARED_C_LIBRARY: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &ROUTINES,
+    leaves_frames: true,
     vectors: &[],
     resources: &[Resource {
         name: "Resources.CLib.Messages",

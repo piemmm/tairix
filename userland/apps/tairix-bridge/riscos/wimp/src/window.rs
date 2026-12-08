@@ -87,6 +87,9 @@ pub(crate) struct Window {
     pub(crate) icons: Vec<Icon>,
     /// What of its work area is to be drawn again, in work-area units.
     pub(crate) invalid: Region,
+    /// Some of what it showed lay off the screen when it was last drawn, so
+    /// was not: it is drawn whole again once it is placed anew.
+    pub(crate) unshown: bool,
     /// What it shows held while it is open.
     pub(crate) surface: Option<Surface>,
     /// The visible area and scroll offsets its surface holds the view of.
@@ -751,6 +754,7 @@ fn made_window(
         title,
         icons,
         invalid: Region::new(),
+        unshown: false,
         surface: None,
         shown: None,
         title_text,
@@ -1089,6 +1093,10 @@ fn reopen(
         window.flags = reflagged(window.flags, flags);
     }
     place(window, placing.asked, placing.scroll, keep, screen);
+    if core::mem::take(&mut window.unshown) {
+        let (shown, extent) = (window.visible_work(), window.extent);
+        window.invalid.add(shown, extent);
+    }
     window.flags = (window.flags | flag::OPEN) & !flag::FORCE_ONCE;
     if window.visible.width() == window.extent.width()
         && window.visible.height() == window.extent.height()

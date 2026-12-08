@@ -4,7 +4,7 @@
 
 use tairix_drawing::riscos::units::MILLIPOINTS_PER_OS_UNIT;
 use tairix_riscos_kernel::cmos;
-use tairix_riscos_kernel::memory::{Create, FONT_CACHE as CACHE_AREA};
+use tairix_riscos_kernel::memory::{Bits, Create, FONT_CACHE as CACHE_AREA};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 use tairix_riscos_kernel::swi::{os as kos, X};
 use tairix_vdu::mode::var::{X_EIG, Y_EIG};
@@ -59,11 +59,11 @@ impl Settings {
 }
 
 /// Makes the font cache's dynamic area, as large as `*Configure FontSize`
-/// says. The cache itself is the session's, under its memory policy; the
-/// area is what the guest sees of it.
+/// says, where a machine's layout keeps it or else among the areas 32-bit
+/// callers make. The cache itself is the session's, under its memory policy;
+/// the area is what the guest sees of it.
 pub(crate) fn make_cache_area(os: &mut Os<'_>) -> Result<(), Fail> {
     let units = os.read_cmos(cmos::FONT_SIZE)?;
-    let caller = os.layout().kernel_bits();
     os.create_kernel_area(&Create {
         number: Some(CACHE_AREA),
         size: u32::from(units) * cmos::FONT_SIZE_UNIT,
@@ -74,7 +74,9 @@ pub(crate) fn make_cache_area(os: &mut Os<'_>) -> Result<(), Fail> {
         workspace: None,
         title: Some(CACHE_TITLE),
         pool: 0,
-        caller,
+        // No guest code reads it, so it takes none of the 26-bit window,
+        // whose room is for what 26-bit code is handed.
+        caller: Bits::Bit32,
     })?;
     Ok(())
 }

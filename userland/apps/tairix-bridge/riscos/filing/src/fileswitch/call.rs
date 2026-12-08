@@ -1,6 +1,8 @@
-//! The calls FileSwitch makes into a filing system's entries. What each hands
-//! over — a path, a special field, a block to be filled — is built below the
-//! supervisor stack for the call's length.
+//! The calls FileSwitch makes into a filing system's entries. The names each
+//! hands over, and the room after them a call fills, are in buffers of the
+//! system heap FileSwitch keeps, one for each of its calls in progress, as
+//! genuine RISC OS 5.30 hands them: a name reads on there after its call.
+//! Other blocks are built below the supervisor stack for the call's length.
 
 use alloc::vec::Vec;
 
@@ -117,10 +119,90 @@ fn offer_special(os: &mut Os<'_>, calls: &Calls, special: Option<&[u8]>) -> Resu
     Ok(())
 }
 
+/// The system heap's buffers FileSwitch hands a filing system its names in:
+/// one for each of its calls in progress, the outermost first, each kept
+/// once made.
+#[derive(Debug, Default)]
+pub(crate) struct NameBuffers {
+    /// Each buffer's node and bytes.
+    kept: Vec<(u32, u32)>,
+    /// The calls in progress.
+    depth: usize,
+}
+
+/// The least bytes a name buffer is made with: room for most paths, so a
+/// buffer is seldom made again larger.
+const NAMES_LEAST: u32 = 256;
+
+impl NameBuffers {
+    /// The buffer kept for the next call in progress, if it holds `bytes`.
+    fn fitting(&self, bytes: u32) -> Option<u32> {
+        self.kept
+            .get(self.depth)
+            .filter(|&&(_, size)| size >= bytes)
+            .map(|&(node, _)| node)
+    }
+
+    /// Whether there is room to keep a buffer for the next call in progress.
+    fn room(&mut self) -> bool {
+        self.depth < self.kept.len() || self.kept.try_reserve(1).is_ok()
+    }
+
+    /// `node`, of `size` bytes, kept for the next call in progress, where
+    /// [`Self::room`] made room: the node it replaces, for the caller to
+    /// free.
+    fn keep(&mut self, node: u32, size: u32) -> Option<u32> {
+        if let Some(slot) = self.kept.get_mut(self.depth) {
+            return Some(core::mem::replace(slot, (node, size)).0);
+        }
+        self.kept.push((node, size));
+        None
+    }
+}
+
+/// The buffer the next call in progress hands its names in, holding at least
+/// `bytes`: the one kept for its depth, made again larger where it is too
+/// small.
+fn take_names_buffer(os: &mut Os<'_>, bytes: u32) -> Result<u32, Fail> {
+    let node = if let Some(node) = super::with(os, |state| state.names.fitting(bytes))? {
+        node
+    } else {
+        if !super::with(os, |state| state.names.room())? {
+            return Err(os.no_memory());
+        }
+        let size = bytes
+            .max(NAMES_LEAST)
+            .checked_next_power_of_two()
+            .ok_or_else(|| os.no_memory())?;
+        let node = os.system_node(size)?;
+        if let Some(old) = super::with(os, |state| state.names.keep(node, size))? {
+            os.free_system_node(old);
+        }
+        node
+    };
+    super::with(os, |state| state.names.depth += 1)?;
+    Ok(node)
+}
+
+/// The call in progress done with its names buffer, which is kept.
+fn give_back_names_buffer(os: &mut Os<'_>) {
+    let _ = super::with(os, |state| {
+        state.names.depth = state.names.depth.saturating_sub(1);
+    });
+}
+
+/// Every name buffer FileSwitch keeps given back, as it is finalised.
+pub(crate) fn release_names_buffers(os: &mut Os<'_>) {
+    let kept = super::with(os, |state| core::mem::take(&mut state.names.kept)).unwrap_or_default();
+    for (node, _) in kept {
+        os.free_system_node(node);
+    }
+}
+
 /// Runs `work` with `named`'s path and special field written zero-terminated
-/// below the supervisor stack, and `room` bytes after them: their addresses —
-/// for an image, the image's handle in the special field's place, zero for
-/// none — and the room's; a special field `calls` takes none of refused.
+/// in a names buffer, and `room` bytes after them: their addresses — for an
+/// image, the image's handle in the special field's place, zero for none —
+/// and the room's; a special field `calls` takes none of refused.
 fn with_names<T>(
     os: &mut Os<'_>,
     calls: &Calls,
@@ -139,19 +221,21 @@ fn with_names<T>(
     let path_room = (len32(path.len()) + 1).next_multiple_of(4);
     let special_room = special.map_or(0, |s| (len32(s.len()) + 1).next_multiple_of(4));
     let total = path_room.saturating_add(special_room).saturating_add(room);
-    os.below_supervisor_stack(total, |os, frame| {
-        os.write_terminated(frame, path, 0, path.len() + 1)?;
-        let special_at = match (image, special) {
-            (Some(handle), _) => handle,
+    let frame = take_names_buffer(os, total)?;
+    let done = os
+        .write_terminated(frame, path, 0, path.len() + 1)
+        .and_then(|()| match (image, special) {
+            (Some(handle), _) => Ok(handle),
             (None, Some(text)) => {
                 let at = frame + path_room;
                 os.write_terminated(at, text, 0, text.len() + 1)?;
-                at
+                Ok(at)
             }
-            (None, None) => 0,
-        };
-        work(os, frame, special_at, frame + path_room + special_room)
-    })
+            (None, None) => Ok(0),
+        })
+        .and_then(|special_at| work(os, frame, special_at, frame + path_room + special_room));
+    give_back_names_buffer(os);
+    done
 }
 
 /// What reading an object needs of it: its length as well, or only what it

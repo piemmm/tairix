@@ -46,6 +46,39 @@ fn kind(os: &mut Os<'_>, name: &[u8]) -> u32 {
     info(os, name).expect("read").0
 }
 
+/// A name FileSwitch hands no filing system is refused naming it as it was
+/// given, as genuine RISC OS 5.30 was probed refusing each of these.
+#[test]
+fn a_name_no_filing_system_is_handed_is_refused_by_its_name() {
+    let mut kernel = disc();
+    let mut os = kernel.os();
+    for name in [
+        &b".Files"[..],
+        b"Files..x",
+        b"Files.",
+        b"a$b",
+        b"a|b",
+        b"$.x.$",
+        b"x.@",
+        b"HostFS::.x",
+        b"HostFS:.x",
+    ] {
+        let at = text(&mut os, name);
+        let shown = String::from_utf8_lossy(name);
+        assert_eq!(
+            call(&mut os, FILE, &[5, at]).map(|_| ()),
+            Err((0xCC, format!("File name '{shown}' not recognised"))),
+            "{shown}"
+        );
+    }
+    let at = text(&mut os, b"a\"b c");
+    assert_eq!(
+        call(&mut os, FILE, &[5, at]).map(|_| ()),
+        Err((0xCC, "File name 'a\"b' not recognised".to_string())),
+        "named as far as the space that ends it"
+    );
+}
+
 #[test]
 fn a_wildcard_under_a_missing_directory_or_a_file_matches_nothing_found() {
     let mut kernel = disc();

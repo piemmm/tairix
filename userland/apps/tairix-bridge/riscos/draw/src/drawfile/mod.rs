@@ -77,6 +77,7 @@ pub(crate) static DRAW_FILE: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[],
+    leaves_frames: false,
     vectors: &[],
     resources: &[Resource {
         name: "Resources.DrawFile.Messages",

@@ -553,7 +553,7 @@ impl Transform {
             os.read_words(shape, &mut points)?;
             (given, points.map(signed))
         };
-        let origin = state::with(os, |vdu, _| Ok(vdu.drawn_origin()))?;
+        let origin = state::with(os, |vdu, _| Ok(vdu.graphics.origin))?;
         for (i, point) in points.iter_mut().enumerate() {
             let along = if i % 2 == 0 { origin.0 } else { origin.1 };
             *point += i128::from(along) << DRAW_UNIT_SHIFT;

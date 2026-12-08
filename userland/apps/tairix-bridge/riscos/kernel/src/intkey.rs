@@ -286,6 +286,7 @@ pub(crate) static INTERNATIONAL_KEYBOARD: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[handler_init, pending_alt, special_key, select],
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: None,

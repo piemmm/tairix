@@ -1,7 +1,7 @@
 //! A command line as `_main` reads it, as RISC OS 5.30's does: words parted
 //! by spaces, a double quote turning quoting on or off anywhere in a word,
-//! and a word starting with a redirection taken as one — with its file name
-//! in the same word or the next.
+//! the program's name first, and a later word starting with a redirection
+//! taken as one — with its file name in the same word or the next.
 
 use alloc::vec::Vec;
 
@@ -133,6 +133,15 @@ pub(crate) fn parse(line: &[u8]) -> Result<CommandLine, Malformed> {
     let end = line.iter().position(|&b| b < b' ').unwrap_or(line.len());
     let mut parsed = CommandLine::default();
     let mut words = words(&line[..end])?.into_iter();
+    // A name a `!Run` file gives as `<App$Dir>.!RunImage` reaches the program
+    // unexpanded, as RISC OS hands it over, and is no redirection.
+    if let Some(name) = words.next() {
+        parsed
+            .words
+            .try_reserve(1)
+            .map_err(|_| Malformed::NoMemory)?;
+        parsed.words.push(name.text);
+    }
     while let Some(word) = words.next() {
         let found = if word.bare_start {
             operator(&word.text)

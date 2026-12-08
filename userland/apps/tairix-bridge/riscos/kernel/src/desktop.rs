@@ -12,6 +12,7 @@ use crate::os::{Fail, Os};
 
 pub mod error_box;
 pub mod menu;
+mod screen;
 pub mod wimp;
 
 /// A Wimp message's bounds, which a module making messages for the Wimp
@@ -100,11 +101,15 @@ impl DesktopScreen {
 }
 
 /// What a session holds of the desktop: its interface text, the screen its
-/// Wimp sees, and the Window Manager's windows while it is live.
+/// Wimp sees, the Window Manager's windows while it is live, the desktop's
+/// screen memory while no context holding it runs, and whether the current
+/// context holds it.
 pub(crate) struct Desktop {
     pub(crate) font: DesktopFont,
     pub(crate) screen: DesktopScreen,
     pub(crate) wimp: Option<WimpDesktop>,
+    pub(crate) parked_screen: Option<crate::memory::ParkedArea>,
+    pub(crate) screen_held: bool,
 }
 
 impl Desktop {
@@ -115,6 +120,8 @@ impl Desktop {
             font,
             screen,
             wimp: None,
+            parked_screen: None,
+            screen_held: false,
         }
     }
 }

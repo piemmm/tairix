@@ -258,7 +258,7 @@ impl Machine<'_, '_> {
 
     /// A comma between items: to the next field of `@%`'s width.
     fn print_comma(&mut self) -> Step {
-        let at = self.os.read_word(ws::AT_PERCENT.at())?;
+        let at = self.os.as_caller().read_word(ws::AT_PERCENT.at())?;
         let width = at & 0xFF;
         if width == 0 {
             return Ok(());
@@ -426,7 +426,7 @@ impl Machine<'_, '_> {
             return Err(Error::Escape.into());
         }
         // The read echoed the line's end, so the line printed on is new.
-        self.os.write_word(ws::TALLY.at(), 0)?;
+        self.os.as_caller().write_word(ws::TALLY.at(), 0)?;
         let place = Place::of_call_type(words[1], self.dialect()).ok_or(Error::StackCorrupt)?;
         let lvalue = Lvalue {
             address: words[0],
@@ -449,7 +449,9 @@ impl Machine<'_, '_> {
     ) -> Step<Next> {
         let mut line = [0; ws::LINE_ROOM as usize];
         let length = (length as usize).min(line.len());
-        self.os.read_bytes(ws::TYPED.at(), &mut line[..length])?;
+        self.os
+            .as_caller()
+            .read_bytes(ws::TYPED.at(), &mut line[..length])?;
         let at = (at as usize).min(length);
         let (field, next) = if whole_line {
             (Text::of(&line[..length]).ok_or(Error::StringTooLong)?, None)
@@ -481,7 +483,7 @@ impl Machine<'_, '_> {
     /// `CLS` or `CLG`, as VDU `code`: `COUNT` back to nought, as recorded.
     pub(crate) fn clear_screen(&mut self, code: u8) -> Step<Next> {
         self.vdu_codes(&[code])?;
-        self.os.write_word(ws::TALLY.at(), 0)?;
+        self.os.as_caller().write_word(ws::TALLY.at(), 0)?;
         Ok(Next::Done)
     }
 
@@ -661,7 +663,7 @@ impl Machine<'_, '_> {
                 1 => {
                     let mode = a[0].to_le_bytes()[0];
                     self.vdu_codes(&[22, mode])?;
-                    self.os.write_word(ws::TALLY.at(), 0)?;
+                    self.os.as_caller().write_word(ws::TALLY.at(), 0)?;
                 }
                 _ => self.mode_numbers(a)?,
             },
@@ -777,7 +779,7 @@ impl Machine<'_, '_> {
             Gathered::Envelope => {
                 let block = ws::STRACC.at();
                 for (i, &v) in (0..).zip(a) {
-                    self.os.write_byte(block + i, byte(v))?;
+                    self.os.as_caller().write_byte(block + i, byte(v))?;
                 }
                 let mut regs = Regs::default();
                 regs.r[..2].copy_from_slice(&[ENVELOPE, block]);
@@ -785,7 +787,7 @@ impl Machine<'_, '_> {
             }
             Gathered::Width => {
                 let width = a[0].wrapping_sub(1).cast_unsigned();
-                self.os.write_word(ws::WIDTHLOC.at(), width)?;
+                self.os.as_caller().write_word(ws::WIDTHLOC.at(), width)?;
             }
             Gathered::MouseOn => self.select_pointer(a[0])?,
             Gathered::MouseTo => self.pointer_word(word::pointer::MOUSE_TO, &[a[0], a[1]], 2)?,
@@ -935,7 +937,7 @@ impl Machine<'_, '_> {
     /// `bytes` bytes.
     fn pointer_word(&mut self, reason: u8, values: &[i32], bytes: usize) -> Step {
         let block = ws::STRACC.at();
-        self.os.write_byte(block, reason)?;
+        self.os.as_caller().write_byte(block, reason)?;
         for (at, value) in (1..).step_by(bytes).zip(values) {
             self.os
                 .write_bytes(block + at, &value.to_le_bytes()[..bytes])?;
@@ -965,12 +967,14 @@ impl Machine<'_, '_> {
     /// `MODE "string"`: the mode `OS_ScreenMode` 15 selects by its string.
     fn mode_string(&mut self, text: &Text) -> Step {
         let at = ws::STRACC.at();
-        self.os.write_bytes(at, text.as_bytes())?;
-        self.os.write_byte(at + u32::from(text.len()), 0)?;
+        self.os.as_caller().write_bytes(at, text.as_bytes())?;
+        self.os
+            .as_caller()
+            .write_byte(at + u32::from(text.len()), 0)?;
         let mut regs = Regs::default();
         regs.r[..2].copy_from_slice(&[screen_mode::SELECT_BY_STRING, at]);
         self.os.perform(X | swi::SCREEN_MODE, &mut regs)?;
-        self.os.write_word(ws::TALLY.at(), 0)?;
+        self.os.as_caller().write_word(ws::TALLY.at(), 0)?;
         Ok(())
     }
 
@@ -994,11 +998,11 @@ impl Machine<'_, '_> {
             a.get(3).copied().unwrap_or(-1).cast_unsigned(),
             u32::MAX,
         ];
-        self.os.write_words(block, &words)?;
+        self.os.as_caller().write_words(block, &words)?;
         let mut regs = Regs::default();
         regs.r[..2].copy_from_slice(&[screen_mode::SELECT, block]);
         self.os.perform(X | swi::SCREEN_MODE, &mut regs)?;
-        self.os.write_word(ws::TALLY.at(), 0)?;
+        self.os.as_caller().write_word(ws::TALLY.at(), 0)?;
         Ok(())
     }
 
@@ -1087,8 +1091,10 @@ impl Machine<'_, '_> {
                 let name = string_of(value)?;
                 let channel = self.pop_int()?;
                 let at = ws::STRACC.at();
-                self.os.write_bytes(at, name.as_bytes())?;
-                self.os.write_byte(at + u32::from(name.len()), 0)?;
+                self.os.as_caller().write_bytes(at, name.as_bytes())?;
+                self.os
+                    .as_caller()
+                    .write_byte(at + u32::from(name.len()), 0)?;
                 self.sound_swi(sound::ATTACH_NAMED_VOICE, &[channel, at.cast_signed()])?;
                 Ok(Next::Done)
             }
@@ -1339,8 +1345,8 @@ impl Machine<'_, '_> {
             token::TIME_LHS if payload.word(1) != 0 => {
                 let text = string_of(value)?;
                 let at = ws::STRACC.at();
-                self.os.write_byte(at, text.len())?;
-                self.os.write_bytes(at + 1, text.as_bytes())?;
+                self.os.as_caller().write_byte(at, text.len())?;
+                self.os.as_caller().write_bytes(at + 1, text.as_bytes())?;
                 let mut regs = Regs::default();
                 regs.r[..2].copy_from_slice(&[word::SET_CLOCK, at]);
                 self.os.perform(X | swi::WORD, &mut regs)?;
@@ -1348,8 +1354,10 @@ impl Machine<'_, '_> {
             token::TIME_LHS => {
                 let n = self.int_value(value)?;
                 let at = ws::STRACC.at();
-                self.os.write_word(at, n.cast_unsigned())?;
-                self.os.write_byte(at + 4, if n < 0 { 0xFF } else { 0 })?;
+                self.os.as_caller().write_word(at, n.cast_unsigned())?;
+                self.os
+                    .as_caller()
+                    .write_byte(at + 4, if n < 0 { 0xFF } else { 0 })?;
                 let mut regs = Regs::default();
                 regs.r[..2].copy_from_slice(&[word::WRITE_SYSTEM_CLOCK, at]);
                 self.os.perform(X | swi::WORD, &mut regs)?;

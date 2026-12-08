@@ -156,6 +156,7 @@ pub static FILER: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[],
+    leaves_frames: false,
     vectors: &[],
     resources: &[Resource {
         name: "Resources.Filer.Messages",
@@ -184,6 +185,7 @@ pub static RAMFS_FILER: Builtin = Builtin {
     finalise: None,
     start: None,
     routines: &[],
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: None,
@@ -208,6 +210,7 @@ pub static RESOURCE_FILER: Builtin = Builtin {
     finalise: None,
     start: None,
     routines: &[],
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: None,

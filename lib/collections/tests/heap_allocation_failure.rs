@@ -388,6 +388,11 @@ fn a_range_map_refused_its_record_changes_nothing() {
     assert_eq!(map.place(0..100, 10, 1), Ok(Some(0..10)));
     assert_eq!(map.insert(10..20, 2), Ok(()));
     assert_eq!(map.len(), 2);
+    let handed_on = refusing_above(0, || {
+        map.get_mut(10).map(|(_, holder)| *holder = 3).is_some()
+    });
+    assert!(handed_on, "handing a range on needed the allocator");
+    assert_eq!(map.get(10).map(|(_, holder)| *holder), Some(3));
 }
 
 /// A shrink refused its fitted list keeps the nodes it freed, chained for

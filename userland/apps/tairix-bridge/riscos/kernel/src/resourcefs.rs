@@ -171,6 +171,7 @@ pub(crate) static RESOURCE_FS: Builtin = Builtin {
         fs::file,
         fs::func,
     ],
+    leaves_frames: false,
     vectors: &[],
     resources: &[Resource {
         name: "Resources.ResourceFS.Messages",

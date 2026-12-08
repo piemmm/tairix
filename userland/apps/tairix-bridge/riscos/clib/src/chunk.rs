@@ -5,10 +5,12 @@
 
 use alloc::vec::Vec;
 
-use tairix_riscos_arm::instruction::{BlockMode, BlockOp, Op};
+use tairix_riscos_arm::instruction::{BlockMode, BlockOp, CallOp, Op};
 use tairix_riscos_arm::reg::{Reg, RegList};
 use tairix_riscos_kernel::memory::MemoryError;
-use tairix_riscos_kernel::module::{instruction, Code};
+use tairix_riscos_kernel::module::{instruction, routine_branch, Code};
+use tairix_riscos_kernel::os::len32;
+use tairix_riscos_kernel::swi::os::CALL_A_SWI_R12;
 
 /// A chunk's entry: a routine of its own, or the routine another chunk's
 /// entry is, which RISC OS 5.30's vectors share.
@@ -279,16 +281,22 @@ fn version_text() -> [u8; VERSION_LEN] {
     text
 }
 
+/// The stub a routine leaves for to perform a SWI as the program's own, from
+/// the guest code's start: after the version string. `SWI OS_CallASWIR12`
+/// performs R12's, then [`crate::kernel::Routine::SwiReturned`] takes it
+/// back.
+pub(crate) const SWI_STUB: u32 = VERSION_AT + 4 * len32(VERSION_LEN.div_ceil(4));
+
 /// The module's guest code: the statics' template, which a client's library
 /// static offset relocates the library's addresses from, the frame-storing
-/// instructions the library's frame records point past, then the version
-/// string.
-pub(crate) fn emit(_first_routine: i32) -> Result<Vec<u32>, MemoryError> {
+/// instructions the library's frame records point past, the version string,
+/// then the SWI stub.
+pub(crate) fn emit(first_routine: i32) -> Result<Vec<u32>, MemoryError> {
     let mut words = Vec::new();
     let template = STATICS as usize / 4;
     let stores = FRAME_STORES as usize;
     let version = VERSION_LEN.div_ceil(4);
-    words.try_reserve_exact(template + stores + version)?;
+    words.try_reserve_exact(template + stores + version + 2)?;
     words.resize(template, 0);
     let store = instruction(Op::Block {
         op: BlockOp::Stm,
@@ -304,6 +312,12 @@ pub(crate) fn emit(_first_routine: i32) -> Result<Vec<u32>, MemoryError> {
         word[..bytes.len()].copy_from_slice(bytes);
         u32::from_le_bytes(word)
     }));
+    words.push(instruction(Op::Call {
+        op: CallOp::Swi,
+        value: CALL_A_SWI_R12,
+    })?);
+    let returned = OWN_FIRST + crate::kernel::own_index(crate::kernel::Routine::SwiReturned);
+    words.push(routine_branch(words.len(), first_routine, returned)?);
     Ok(words)
 }
 

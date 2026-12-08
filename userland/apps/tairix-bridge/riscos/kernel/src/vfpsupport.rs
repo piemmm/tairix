@@ -284,6 +284,7 @@ pub(crate) static VFP_SUPPORT: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &ROUTINES,
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: Some(emit),

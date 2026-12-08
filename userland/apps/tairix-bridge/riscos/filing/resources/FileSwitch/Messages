@@ -1,5 +1,6 @@
 # FileSwitch's messages, in TAIRiX Bridge's own words.
 BadName:Bad name
+NameNotRecognised:File name '%0' not recognised
 PrefixNotPresent:Filing system or path %0: not present
 EndOfFile:End of file
 NotOpenForUpdate:File not open for update

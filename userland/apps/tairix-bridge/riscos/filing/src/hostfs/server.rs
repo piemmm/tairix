@@ -72,12 +72,60 @@ pub struct Given<D> {
 }
 
 /// A root the server holds: its directory, its disc's name, whether the
-/// session may write to it, and the node it is, for one handed over again.
+/// session may write to it, the node it is, for one handed over again, and,
+/// for a folder handed over, its leaf in the disc's root, which holds it
+/// alone so its whole name ends in its own as RISC OS would have it.
 struct Held<D> {
     dir: D,
     disc: Vec<u8>,
     writable: bool,
     node: Option<FileId>,
+    folder: Option<Vec<u8>>,
+}
+
+/// Where a request's path lies on a held root's disc.
+#[derive(Clone, Copy)]
+enum Within<'p> {
+    /// The root of a handed folder's disc, which holds the folder alone.
+    Disc,
+    /// Beside the folder in its disc's root, where nothing is or may be put;
+    /// `deeper` where the path goes on through what is not there.
+    Beside { deeper: bool },
+    /// Beneath the held directory, the empty path the directory itself.
+    Held(&'p [u8]),
+}
+
+impl<D> Held<D> {
+    /// Where `path` lies on this root's disc.
+    fn within<'p>(&self, path: &'p [u8]) -> Within<'p> {
+        let Some(folder) = &self.folder else {
+            return Within::Held(path);
+        };
+        if path.is_empty() {
+            return Within::Disc;
+        }
+        let (first, rest) = match path.iter().position(|&b| b == b'.') {
+            Some(dot) => (&path[..dot], Some(&path[dot + 1..])),
+            None => (path, None),
+        };
+        if !tairix_obey::name::is_wild(first) && acorn::names_match(first, folder) {
+            Within::Held(rest.unwrap_or_default())
+        } else {
+            Within::Beside {
+                deeper: rest.is_some(),
+            }
+        }
+    }
+}
+
+/// A folder handed over, as its session names it: its disc, and its leaf in
+/// that disc's root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Placed {
+    /// The disc's name.
+    pub disc: Vec<u8>,
+    /// The folder's leaf in the disc's root.
+    pub leaf: Vec<u8>,
 }
 
 /// A root a request names: one the server holds, or `Transfer`.
@@ -149,37 +197,51 @@ pub enum Unrooted {
     Full,
     /// There was no memory for another.
     NoMemory,
+    /// The folder's name has no RISC OS spelling.
+    Unnamed,
 }
 
 impl<D: Dir> Adding<'_, D> {
-    /// `root` held as a disc of its own, numbered after every root already
-    /// held, its disc named for its folder: the disc of the root already held
-    /// where `node` is one, so a folder handed over again is the disc it was,
-    /// held with the access its new grant gives. Answers the disc's name.
+    /// The folder `root` held as a disc of its own, numbered after every
+    /// root already held, its disc named for it and its root holding it: the
+    /// disc of the root already held where `node` is one, so a folder handed
+    /// over again is the disc it was, held with the access its new grant
+    /// gives. Answers where it was placed.
     ///
     /// # Errors
     ///
-    /// [`Unrooted::Full`] past [`ROOTS_MOST`] discs, and
-    /// [`Unrooted::NoMemory`] with no memory for another.
-    pub fn add_root(&mut self, root: Given<D>, node: FileId) -> Result<Vec<u8>, Unrooted> {
+    /// [`Unrooted::Full`] past [`ROOTS_MOST`] discs, [`Unrooted::Unnamed`]
+    /// for a folder RISC OS could not name, and [`Unrooted::NoMemory`] with
+    /// no memory for another.
+    pub fn add_root(&mut self, root: Given<D>, node: FileId) -> Result<Placed, Unrooted> {
         let server = &mut *self.server;
         if let Some(at) = server.roots.iter().position(|held| held.node == Some(node)) {
-            let disc = server
+            let placed = server
                 .roots
                 .get(at)
-                .and_then(|held| tairix_util::fallible::copied(&held.disc))
+                .and_then(|held| {
+                    Some(Placed {
+                        disc: tairix_util::fallible::copied(&held.disc)?,
+                        leaf: tairix_util::fallible::copied(held.folder.as_deref()?)?,
+                    })
+                })
                 .ok_or(Unrooted::NoMemory)?;
             self.regrant(at, root)?;
-            return Ok(disc);
+            return Ok(placed);
         }
         if server.roots.len() + 1 >= ROOTS_MOST {
             return Err(Unrooted::Full);
         }
+        let leaf = acorn::listed_as(&root.name).ok_or(Unrooted::Unnamed)?;
+        let leaf = tairix_util::fallible::copied(leaf.as_bytes()).ok_or(Unrooted::NoMemory)?;
         let disc = unique_disc(
             &root.name,
             &taken(&server.roots, Some(&server.transfer_disc)),
         );
-        let answer = tairix_util::fallible::copied(&disc).ok_or(Unrooted::NoMemory)?;
+        let placed = Placed {
+            disc: tairix_util::fallible::copied(&disc).ok_or(Unrooted::NoMemory)?,
+            leaf: tairix_util::fallible::copied(&leaf).ok_or(Unrooted::NoMemory)?,
+        };
         server
             .roots
             .try_reserve(1)
@@ -189,8 +251,9 @@ impl<D: Dir> Adding<'_, D> {
             disc,
             writable: root.writable,
             node: Some(node),
+            folder: Some(leaf),
         });
-        Ok(answer)
+        Ok(placed)
     }
 
     /// The root at `at`, handed over again as `root`, held with the access
@@ -291,6 +354,7 @@ impl<D: Dir> Server<D> {
                 disc,
                 writable: root.writable,
                 node: None,
+                folder: None,
             });
         }
         let transfer_disc = unique_disc(transfer::DISC, &taken(&roots, None));
@@ -468,12 +532,12 @@ impl<D: Dir> Server<D> {
         held.map(Reached::Held).ok_or(Refusal::Unknown)
     }
 
-    /// The directory of the root `root` names, the session allowed to write
-    /// to it; none for `Transfer`, whose own rules decide.
-    fn writable_root(&self, root: u32) -> Result<Option<&D>, Refusal> {
+    /// The root `root` names, the session allowed to write to it; none for
+    /// `Transfer`, whose own rules decide.
+    fn writable_root(&self, root: u32) -> Result<Option<&Held<D>>, Refusal> {
         match self.root(root)? {
             Reached::Transfer => Ok(None),
-            Reached::Held(held) if held.writable => Ok(Some(&held.dir)),
+            Reached::Held(held) if held.writable => Ok(Some(held)),
             Reached::Held(_) => Err(Refusal::WriteProtected),
         }
     }
@@ -516,6 +580,13 @@ impl<D: Dir> Server<D> {
         let Reached::Held(held) = self.root(root)? else {
             return Err(Refusal::Failed);
         };
+        // A folder's disc's root is no folder of the desktop's; the folder
+        // it holds is the nearest one.
+        let path = match held.within(path) {
+            Within::Disc => return reveal(&held.dir),
+            Within::Beside { .. } => return Err(Refusal::NotFound),
+            Within::Held(path) => path,
+        };
         let Some((parent, leaf)) = Self::parent(&held.dir, path)? else {
             return reveal(&held.dir);
         };
@@ -530,10 +601,16 @@ impl<D: Dir> Server<D> {
 
     /// The object `path` names beneath `root`.
     fn read_object(&self, root: u32, path: &[u8]) -> Result<Object, Refusal> {
-        let top = match self.root(root)? {
+        let held = match self.root(root)? {
             Reached::Transfer => return self.transfer.read(path),
-            Reached::Held(held) => &held.dir,
+            Reached::Held(held) => held,
         };
+        let path = match held.within(path) {
+            Within::Disc => return disc_root(&held.dir),
+            Within::Beside { .. } => return Ok(Object::NOTHING),
+            Within::Held(path) => path,
+        };
+        let top = &held.dir;
         let Some((held, leaf)) = Self::parent(top, path)? else {
             let stat = top.stat().map_err(refusal)?;
             return object(top, &stat, "");
@@ -559,8 +636,21 @@ impl<D: Dir> Server<D> {
     ) -> Result<Reply<'static>, Refusal> {
         let top = match self.root(root)? {
             Reached::Transfer => return self.transfer.list(path, offset, count),
-            Reached::Held(held) => &held.dir,
+            Reached::Held(held) => held,
         };
+        let path = match top.within(path) {
+            Within::Disc => {
+                let leaf = top.folder.as_deref().unwrap_or_default();
+                let folder = [(
+                    tairix_util::fallible::copied(leaf).ok_or(Refusal::Failed)?,
+                    disc_root(&top.dir)?,
+                )];
+                return page(&folder, offset, count);
+            }
+            Within::Beside { .. } => return Err(Refusal::NotFound),
+            Within::Held(path) => path,
+        };
+        let top = &top.dir;
         let held = match Self::parent(top, path)? {
             None => None,
             Some((held, leaf)) => {
@@ -588,28 +678,7 @@ impl<D: Dir> Server<D> {
             .listed
             .as_ref()
             .map_or(&[][..], |listed| &listed.entries[..]);
-        let first = (offset as usize).min(entries.len());
-        let end = first
-            .saturating_add(count.min(ENTRIES_MOST) as usize)
-            .min(entries.len());
-        let next = if end == entries.len() {
-            u32::MAX
-        } else {
-            u32::try_from(end).unwrap_or(u32::MAX)
-        };
-        let mut page = Vec::new();
-        page.try_reserve_exact(end - first)
-            .map_err(|_| Refusal::Failed)?;
-        for (name, object) in &entries[first..end] {
-            page.push((
-                tairix_util::fallible::copied(name).ok_or(Refusal::Failed)?,
-                *object,
-            ));
-        }
-        Ok(Reply::Entries {
-            next,
-            entries: page,
-        })
+        page(entries, offset, count)
     }
 
     fn open(&mut self, root: u32, path: &[u8], update: bool) -> Result<Reply<'static>, Refusal> {
@@ -627,6 +696,11 @@ impl<D: Dir> Server<D> {
                 if update && !held.writable {
                     return Err(Refusal::WriteProtected);
                 }
+                let path = match held.within(path) {
+                    Within::Disc => return Err(Refusal::IsADirectory),
+                    Within::Beside { .. } => return Err(Refusal::NotFound),
+                    Within::Held(path) => path,
+                };
                 let (reached, leaf) =
                     Self::parent(&held.dir, path)?.ok_or(Refusal::IsADirectory)?;
                 let dir = reached.as_ref().unwrap_or(&held.dir);
@@ -753,9 +827,15 @@ impl<D: Dir> Server<D> {
         exec: u32,
         length: u32,
     ) -> Result<Reply<'static>, Refusal> {
-        let Some(top) = self.writable_root(root)? else {
+        let Some(root) = self.writable_root(root)? else {
             return self.transfer.create(path, load, exec, length);
         };
+        let path = match root.within(path) {
+            Within::Disc => return Err(Refusal::IsADirectory),
+            Within::Beside { deeper } => return Err(beside(deeper)),
+            Within::Held(path) => path,
+        };
+        let top = &root.dir;
         let (held, leaf) = Self::parent(top, path)?.ok_or(Refusal::IsADirectory)?;
         let dir = held.as_ref().unwrap_or(top);
         if let Some(name) = find(dir, &leaf)? {
@@ -774,12 +854,18 @@ impl<D: Dir> Server<D> {
         load: u32,
         exec: u32,
     ) -> Result<Reply<'static>, Refusal> {
-        let Some(top) = self.writable_root(root)? else {
+        let Some(root) = self.writable_root(root)? else {
             return match self.transfer.read(path)?.kind {
                 Kind::Nothing => Err(Refusal::WriteProtected),
                 _ => Err(Refusal::Exists),
             };
         };
+        let path = match root.within(path) {
+            Within::Disc => return Err(Refusal::Exists),
+            Within::Beside { deeper } => return Err(beside(deeper)),
+            Within::Held(path) => path,
+        };
+        let top = &root.dir;
         let (held, leaf) = Self::parent(top, path)?.ok_or(Refusal::Exists)?;
         let dir = held.as_ref().unwrap_or(top);
         if find(dir, &leaf)?.is_some() {
@@ -800,9 +886,15 @@ impl<D: Dir> Server<D> {
         exec: u32,
         attributes: u8,
     ) -> Result<Reply<'static>, Refusal> {
-        let Some(top) = self.writable_root(root)? else {
+        let Some(root) = self.writable_root(root)? else {
             return self.transfer.write_info(path, load, exec, attributes);
         };
+        let path = match root.within(path) {
+            Within::Disc => return Err(Refusal::AccessViolation),
+            Within::Beside { .. } => return Err(Refusal::NotFound),
+            Within::Held(path) => path,
+        };
+        let top = &root.dir;
         let (held, leaf) = Self::parent(top, path)?.ok_or(Refusal::AccessViolation)?;
         let dir = held.as_ref().unwrap_or(top);
         let name = find(dir, &leaf)?.ok_or(Refusal::NotFound)?;
@@ -812,9 +904,15 @@ impl<D: Dir> Server<D> {
     }
 
     fn delete(&mut self, root: u32, path: &[u8]) -> Result<Object, Refusal> {
-        let Some(top) = self.writable_root(root)? else {
+        let Some(root) = self.writable_root(root)? else {
             return self.transfer.delete(path);
         };
+        let path = match root.within(path) {
+            Within::Disc => return Err(Refusal::AccessViolation),
+            Within::Beside { .. } => return Ok(Object::NOTHING),
+            Within::Held(path) => path,
+        };
+        let top = &root.dir;
         let (held, leaf) = Self::parent(top, path)?.ok_or(Refusal::AccessViolation)?;
         let dir = held.as_ref().unwrap_or(top);
         let Some(name) = find(dir, &leaf)? else {
@@ -843,12 +941,23 @@ impl<D: Dir> Server<D> {
     }
 
     fn rename(&mut self, root: u32, from: &[u8], to: &[u8]) -> Result<Reply<'static>, Refusal> {
-        let Some(top) = self.writable_root(root)? else {
+        let Some(root) = self.writable_root(root)? else {
             return match self.transfer.read(from)?.kind {
                 Kind::Nothing => Err(Refusal::NotFound),
                 _ => Err(Refusal::WriteProtected),
             };
         };
+        let from = match root.within(from) {
+            Within::Disc | Within::Held(b"") => return Err(Refusal::AccessViolation),
+            Within::Beside { .. } => return Err(Refusal::NotFound),
+            Within::Held(from) => from,
+        };
+        let to = match root.within(to) {
+            Within::Disc => return Err(Refusal::Exists),
+            Within::Beside { deeper } => return Err(beside(deeper)),
+            Within::Held(to) => to,
+        };
+        let top = &root.dir;
         let (from_held, from_leaf) = Self::parent(top, from)?.ok_or(Refusal::AccessViolation)?;
         let (to_held, to_leaf) = Self::parent(top, to)?.ok_or(Refusal::Exists)?;
         let from_dir = from_held.as_ref().unwrap_or(top);
@@ -882,6 +991,55 @@ impl<D: Dir> Server<D> {
 /// The directory holding a path's last leaf, none where it is the root, and
 /// that leaf.
 type Parent<D> = (Option<D>, Vec<u8>);
+
+/// Why nothing may be made beside a handed folder in its disc's root: the
+/// root holds the folder alone, and a path through what is not there leads
+/// nowhere.
+const fn beside(deeper: bool) -> Refusal {
+    if deeper {
+        Refusal::NotFound
+    } else {
+        Refusal::WriteProtected
+    }
+}
+
+/// What a handed folder's disc's root is: a directory stamped as the folder
+/// is, which nothing may be written to.
+fn disc_root<D: Dir>(dir: &D) -> Result<Object, Refusal> {
+    let stat = dir.stat().map_err(refusal)?;
+    let folder = object(dir, &stat, "")?;
+    Ok(Object {
+        attributes: folder.attributes & !(OWNER_WRITE | PUBLIC_WRITE),
+        ..folder
+    })
+}
+
+/// The page of `entries` from `offset`, at most `count` of them and
+/// [`ENTRIES_MOST`], and where the next page starts: none past the last.
+fn page(entries: &[(Vec<u8>, Object)], offset: u32, count: u32) -> Result<Reply<'static>, Refusal> {
+    let first = (offset as usize).min(entries.len());
+    let end = first
+        .saturating_add(count.min(ENTRIES_MOST) as usize)
+        .min(entries.len());
+    let next = if end == entries.len() {
+        u32::MAX
+    } else {
+        u32::try_from(end).unwrap_or(u32::MAX)
+    };
+    let mut page = Vec::new();
+    page.try_reserve_exact(end - first)
+        .map_err(|_| Refusal::Failed)?;
+    for (name, object) in &entries[first..end] {
+        page.push((
+            tairix_util::fallible::copied(name).ok_or(Refusal::Failed)?,
+            *object,
+        ));
+    }
+    Ok(Reply::Entries {
+        next,
+        entries: page,
+    })
+}
 
 /// A save over the file `name` in `dir`: emptied to `length` once `load` and
 /// `exec` are known to be keepable, its attributes kept; refused, untouched,

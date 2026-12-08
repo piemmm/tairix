@@ -71,6 +71,7 @@ pub static FILE_SWITCH: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[crate::script::resumed],
+    leaves_frames: false,
     vectors: &[
         VectorDefault {
             vector: vectors::FILE,
@@ -130,6 +131,8 @@ pub struct State {
     images: Vec<system::ImageSystem>,
     /// The images open, each on its host.
     open_images: Vec<image::OpenImage>,
+    /// The buffers names are handed to filing systems in.
+    names: call::NameBuffers,
 }
 
 impl State {
@@ -144,6 +147,7 @@ impl State {
             files: Files::new(),
             images: Vec::new(),
             open_images: Vec::new(),
+            names: call::NameBuffers::default(),
         }
     }
 
@@ -167,8 +171,10 @@ fn own(world: &mut World) -> Option<&mut Own> {
 
 /// The variables FileSwitch gives a value where none is set, as RISC OS 5
 /// starts with them: the file type names, the run and load actions of the
-/// types FileSwitch does not run itself, and the options `*Copy`, `*Wipe` and
-/// `*Count` take where they are given none.
+/// types FileSwitch does not run itself, the options `*Copy`, `*Wipe` and
+/// `*Count` take where they are given none, and the paths a program to run
+/// and a file to read are looked for along: the current directory, then the
+/// library, and the name alone.
 const DEFAULTS: &[(&[u8], &[u8])] = &[
     (b"Alias$@RunType_FFF", b"Type %0 "),
     (b"Alias$@RunType_FFE", b"Exec %0 "),
@@ -214,6 +220,8 @@ const DEFAULTS: &[(&[u8], &[u8])] = &[
     (b"Copy$Options", COPY_OPTIONS),
     (b"Wipe$Options", WIPE_OPTIONS),
     (b"Count$Options", COUNT_OPTIONS),
+    (b"Run$Path", b",%."),
+    (b"File$Path", b""),
 ];
 
 /// The options `*Copy`, `*Wipe` and `*Count` take where their variables are
@@ -260,10 +268,11 @@ fn serve(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Unwind> {
     Ok(())
 }
 
-/// Its finalisation: every open file closed, its messages closed, and its
-/// state let go of.
+/// Its finalisation: every open file closed, its name buffers and messages
+/// given back, and its state let go of.
 fn finalise(os: &mut Os<'_>, _regs: &mut Regs) -> Result<(), Fail> {
     open::close_all(os, None)?;
+    call::release_names_buffers(os);
     os.close_own(own)?;
     os.release_extension::<State>();
     Ok(())

@@ -129,7 +129,7 @@ fn run_line(os: &mut Os<'_>, through: Through, text: &[u8], tail: u32) -> Result
     }
     match through {
         Through::Command => os.perform_line(&line),
-        Through::Run => os.with_text(&line, b'\r', |os, at| {
+        Through::Run => os.with_line(&line, b'\r', |os, at| {
             let mut call = Regs::default();
             call.r[..2].copy_from_slice(&[reason::RUN, at]);
             os.perform(X | swi::FS_CONTROL, &mut call)

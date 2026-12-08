@@ -51,6 +51,16 @@ fn an_unclosed_quote_is_refused_and_a_backslash_escapes_nothing() {
 }
 
 #[test]
+fn the_program_s_name_is_never_a_redirection_however_it_begins() {
+    let line = parse(b"<Squash$Dir>.!RunImage <i1 x").expect("parsed");
+    assert_eq!(line.words, [&b"<Squash$Dir>.!RunImage"[..], b"x"]);
+    assert_eq!(line.redirections, [file(Standard::Input, b"i1", false)]);
+    let line = parse(b">Prog").expect("parsed");
+    assert_eq!(line.words, [&b">Prog"[..]]);
+    assert_eq!(line.redirections, []);
+}
+
+#[test]
 fn a_word_starting_with_a_redirection_is_one_its_name_joined_or_next() {
     let line = parse(b"Prog x >o1 y 2>e1 z").expect("parsed");
     assert_eq!(line.words, [&b"Prog"[..], b"x", b"y", b"z"]);

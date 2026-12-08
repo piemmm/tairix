@@ -226,9 +226,7 @@ impl Vdu {
     /// where `all`.
     fn teletext_draw(&mut self, os: &mut Os<'_>, first: u32, all: bool) -> Result<(), Fail> {
         let format = *self.format();
-        let Some(canvas) = self.canvas() else {
-            return Ok(());
-        };
+        let canvas = self.canvas();
         let frame = format.line_length() * format.height();
         let cell = format.cell();
         let mut lower = false;

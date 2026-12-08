@@ -203,6 +203,15 @@ impl<K: RangeKey, V> RangeMap<K, V> {
         Some((start..entry.end, &entry.value))
     }
 
+    /// The range beginning exactly at `start`, and its value to change: a
+    /// holder handed on without the range ever being given up, which neither
+    /// allocates nor can be refused.
+    #[must_use]
+    pub fn get_mut(&mut self, start: K) -> Option<(Range<K>, &mut V)> {
+        let entry = self.entries.get_mut(&start)?;
+        Some((start..entry.end, &mut entry.value))
+    }
+
     /// The range containing `point`, and its value.
     #[must_use]
     pub fn covering(&self, point: K) -> Option<(Range<K>, &V)> {

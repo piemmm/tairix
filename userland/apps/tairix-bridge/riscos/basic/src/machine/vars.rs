@@ -205,7 +205,7 @@ impl Machine<'_, '_> {
         let mut link = head;
         let most = self.fsa.saturating_sub(self.lomem) / 8 + 1;
         for _ in 0..most {
-            let entry = self.os.read_word(link)?;
+            let entry = self.os.as_caller().read_word(link)?;
             let inside = entry >= self.lomem && entry < self.fsa && entry % 4 == 0;
             if entry == 0 || !inside {
                 return Ok(Found::Missing(link));
@@ -222,7 +222,7 @@ impl Machine<'_, '_> {
     fn name_is(&mut self, at: u32, rest: &[u8]) -> Step<bool> {
         let mut bytes = [0; NAME_MOST + 1];
         let n = rest.len() + 1;
-        self.os.read_bytes(at, &mut bytes[..n])?;
+        self.os.as_caller().read_bytes(at, &mut bytes[..n])?;
         Ok(&bytes[..rest.len()] == rest && bytes[rest.len()] == 0)
     }
 
@@ -234,7 +234,7 @@ impl Machine<'_, '_> {
             .filter(|&end| end.saturating_add(MARGIN) <= self.sp)
             .ok_or(error)?;
         self.fsa = end;
-        self.os.write_word(ws::FSA.at(), end)?;
+        self.os.as_caller().write_word(ws::FSA.at(), end)?;
         Ok(at)
     }
 
@@ -245,9 +245,9 @@ impl Machine<'_, '_> {
         let offset = value_offset(len32(rest.len()), place, dialect);
         let size = align(offset + place.bytes(dialect));
         let entry = self.allocate(size, Error::NoRoom)?;
-        self.os.fill(entry, size, 0)?;
-        self.os.write_bytes(entry + 4, rest)?;
-        self.os.write_word(link, entry)?;
+        self.os.as_caller().fill(entry, size, 0)?;
+        self.os.as_caller().write_bytes(entry + 4, rest)?;
+        self.os.as_caller().write_word(link, entry)?;
         Ok(entry + offset)
     }
 
@@ -288,8 +288,8 @@ impl Machine<'_, '_> {
 
     /// `text` assigned to the string whose information block is at `sib`.
     pub(crate) fn assign_sib(&mut self, sib: u32, text: &Text) -> Step {
-        let old = self.os.read_word(sib)?;
-        let old_length = u32::from(self.os.read_byte(sib.wrapping_add(4))?);
+        let old = self.os.as_caller().read_word(sib)?;
+        let old_length = u32::from(self.os.as_caller().read_byte(sib.wrapping_add(4))?);
         let old_cap = if old == 0 { 0 } else { capacity(old_length) };
         let length = u32::from(text.len());
         let cap = capacity(length);
@@ -309,10 +309,14 @@ impl Machine<'_, '_> {
         };
         if cap > 0 {
             let room = &text.room()[..cap.min(len32(text.room().len())) as usize];
-            self.os.write_bytes(block, room)?;
+            self.os.as_caller().write_bytes(block, room)?;
         }
-        self.os.write_word(sib, if cap == 0 { 0 } else { block })?;
-        self.os.write_byte(sib.wrapping_add(4), text.len())?;
+        self.os
+            .as_caller()
+            .write_word(sib, if cap == 0 { 0 } else { block })?;
+        self.os
+            .as_caller()
+            .write_byte(sib.wrapping_add(4), text.len())?;
         Ok(())
     }
 
@@ -324,7 +328,7 @@ impl Machine<'_, '_> {
             .filter(|&end| end.saturating_add(MARGIN) <= self.sp)
             .ok_or(Error::NoRoom)?;
         self.fsa = end;
-        self.os.write_word(ws::FSA.at(), end)?;
+        self.os.as_caller().write_word(ws::FSA.at(), end)?;
         Ok(if cap == 0 { 0 } else { block })
     }
 
@@ -340,9 +344,9 @@ impl Machine<'_, '_> {
     /// The block at `block` of `cap` bytes put on its free list.
     fn free_block(&mut self, block: u32, cap: u32) -> Step {
         let list = Self::free_list(cap)?;
-        let next = self.os.read_word(list)?;
-        self.os.write_word(block, next)?;
-        Ok(self.os.write_word(list, block)?)
+        let next = self.os.as_caller().read_word(list)?;
+        self.os.as_caller().write_word(block, next)?;
+        Ok(self.os.as_caller().write_word(list, block)?)
     }
 
     /// A block of `cap` bytes: its free list's first, or one from the
@@ -350,11 +354,11 @@ impl Machine<'_, '_> {
     /// program overwrote would hold, is left where it is.
     fn string_block(&mut self, cap: u32) -> Step<u32> {
         let list = Self::free_list(cap)?;
-        let block = self.os.read_word(list)?;
+        let block = self.os.as_caller().read_word(list)?;
         let inside = block >= self.lomem && block.checked_add(cap).is_some_and(|e| e <= self.fsa);
         if block != 0 && inside && block % 4 == 0 {
-            let next = self.os.read_word(block)?;
-            self.os.write_word(list, next)?;
+            let next = self.os.as_caller().read_word(block)?;
+            self.os.as_caller().write_word(list, next)?;
             return Ok(block);
         }
         self.allocate(cap, Error::NoRoom)

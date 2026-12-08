@@ -80,7 +80,6 @@ pub const DRIVERS: VduDrivers = VduDrivers {
     monitor: select::monitor,
     set_monitor: select::set_monitor,
     origin,
-    place: render::place,
     routines: &[
         hline::routine,
         screen::area_handler,

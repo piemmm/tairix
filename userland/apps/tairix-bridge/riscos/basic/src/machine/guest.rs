@@ -75,7 +75,7 @@ impl Machine<'_, '_> {
         match (kind, delivered) {
             (RoutineCall::Expr, Delivered::Value(value)) => {
                 crate::table::give(self, value, &mut regs)?;
-                let next = self.os.read_byte(after)?;
+                let next = self.os.as_caller().read_byte(after)?;
                 regs.r[10] = u32::from(next);
                 regs.r[11] = after.wrapping_add(1);
                 flags = crate::table::expr_flags(value);

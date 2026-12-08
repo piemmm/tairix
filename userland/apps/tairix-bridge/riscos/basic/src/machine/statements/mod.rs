@@ -13,7 +13,7 @@ use super::functions::Bracketed;
 use super::lvalue::{Lvalue, Place};
 use super::next::{Cont, Delivered, Next, Payload};
 use super::routines::Routine;
-use super::{Leave, Machine, Mode, Step};
+use super::{Leave, Machine, Mode, Name, Step};
 use crate::messages::Error;
 use crate::stack::Kind;
 use crate::token;
@@ -125,6 +125,8 @@ pub(crate) mod cont {
     pub(crate) const ASSEMBLY: u8 = 50;
     /// An assembler label's l-value.
     pub(crate) const ASSEMBLY_LABEL: u8 = 51;
+    /// A `DIM` block's indirected target.
+    pub(crate) const DIM_TARGET: u8 = 52;
 }
 
 /// What a [`cont::SETTING`]'s number is for, its payload's first word.
@@ -367,6 +369,7 @@ impl Machine<'_, '_> {
             cont::WHEN => self.when_value(payload, delivered.value()?),
             cont::LOCAL => self.local_item(delivered.lvalue()?),
             cont::DIM => self.dim_size(payload, delivered.value()?),
+            cont::DIM_TARGET => self.dim_block_size(delivered.lvalue()?),
             cont::RESTORE => self.restore_to(payload, delivered.value()?),
             cont::ERROR => self.error_argument(payload, delivered.value()?),
             cont::INPUT => self.input_into(payload, delivered.lvalue()?),
@@ -421,26 +424,49 @@ impl Machine<'_, '_> {
             return Ok(Next::Moved);
         }
         let name = self.read_name()?.ok_or(Error::Mistake)?;
-        let lvalue = self.variable(&name, true)?.ok_or(Error::NoSuchVariable)?;
-        if name.is_array() {
-            if self.skip_spaces()? == b')' {
-                self.ptr += 1;
-                return Ok(Next::Resume(cont, payload, Delivered::Lvalue(lvalue)));
-            }
-            let pointer = self.os.read_word(lvalue.address)?;
-            let Place::Array(element) = lvalue.place else {
-                return Err(Error::ArrayHere.into());
-            };
-            self.push(Kind::Continuation, cont, payload.words())?;
-            self.push(
-                Kind::Arguments,
-                Bracketed::Subscript as u8,
-                &[0, pointer, element as u32, 1],
-            )?;
-            self.mode = Mode::Operand;
-            return Ok(Next::Moved);
+        if !name.is_array() {
+            return self.scalar_lvalue(&name, cont, payload);
         }
-        self.after_lvalue(cont, payload, lvalue)
+        // As recorded, only `LOCAL` makes an array an l-value names.
+        let Some(lvalue) = self.variable(&name, cont == cont::LOCAL)? else {
+            return Err(match cont {
+                cont::SWAP => Error::NoSuchVariable,
+                cont::ARGUMENT => Error::BadArrayArgument,
+                _ => Error::UnknownArray,
+            }
+            .into());
+        };
+        if self.skip_spaces()? == b')' {
+            self.ptr += 1;
+            return Ok(Next::Resume(cont, payload, Delivered::Lvalue(lvalue)));
+        }
+        let pointer = self.os.as_caller().read_word(lvalue.address)?;
+        let Place::Array(element) = lvalue.place else {
+            return Err(Error::ArrayHere.into());
+        };
+        self.push(Kind::Continuation, cont, payload.words())?;
+        self.push(
+            Kind::Arguments,
+            Bracketed::Subscript as u8,
+            &[0, pointer, element as u32, 1],
+        )?;
+        self.mode = Mode::Operand;
+        Ok(Next::Moved)
+    }
+
+    /// The l-value of the variable `name`, then `cont` resumed with it. As
+    /// recorded, `SWAP` names only a variable that exists, every other
+    /// l-value makes one that does not, and a `?` or `!` after one just made
+    /// is no indirection.
+    fn scalar_lvalue(&mut self, name: &Name, cont: Cont, payload: Payload) -> Step<Next> {
+        if let Some(found) = self.variable(name, false)? {
+            return self.after_lvalue(cont, payload, found);
+        }
+        if cont == cont::SWAP {
+            return Err(Error::NoSuchVariable.into());
+        }
+        let made = self.variable(name, true)?.ok_or(Error::NoSuchVariable)?;
+        Ok(Next::Resume(cont, payload, Delivered::Lvalue(made)))
     }
 
     /// An l-value read: a binary `?` or `!` after it makes its value an
@@ -572,7 +598,7 @@ impl Machine<'_, '_> {
                 self.binary(op, &current, value)?
             }
             (_, Value::Str(text)) if lvalue.address == crate::workspace::AT_PERCENT.at() => {
-                let at = self.os.read_word(lvalue.address)?;
+                let at = self.os.as_caller().read_word(lvalue.address)?;
                 Value::Int(crate::text::at_percent_of(at, text.as_bytes()).cast_signed())
             }
             _ => *value,

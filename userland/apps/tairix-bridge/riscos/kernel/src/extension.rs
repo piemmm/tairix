@@ -58,7 +58,7 @@ impl Values {
         self.0.iter().position(|held| held.id == id)
     }
 
-    fn get_mut<T: Any>(&mut self) -> Option<&mut T> {
+    pub(crate) fn get_mut<T: Any>(&mut self) -> Option<&mut T> {
         let place = self.place::<T>()?;
         self.0.get_mut(place)?.value.downcast_mut()
     }

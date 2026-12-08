@@ -176,6 +176,7 @@ pub(crate) static MESSAGE_TRANS: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[announce_closed],
+    leaves_frames: false,
     vectors: &[],
     resources: &[Resource {
         name: "Resources.MsgTrans.Messages",

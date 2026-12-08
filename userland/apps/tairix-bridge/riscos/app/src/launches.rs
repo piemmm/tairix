@@ -477,7 +477,7 @@ mod tests {
 
     fn boot(disc: &str) -> Line {
         Line {
-            text: format!("Run HostFS::{disc}.$.!Boot").into_bytes(),
+            text: format!("Run HostFS::{disc}.$.{disc}.!Boot").into_bytes(),
             boots: Some(disc.as_bytes().to_vec()),
             profile: None,
         }
@@ -503,7 +503,7 @@ mod tests {
     /// task ends cleanly closes.
     #[test]
     fn an_isolated_session_ending_for_a_reason_keeps_its_window_and_a_clean_end_does_not() {
-        let zarch = "Run HostFS::!Zarch.$.!Run";
+        let zarch = "Run HostFS::!Zarch.$.!Zarch.!Run";
         let stopped =
             "it wrote palette register 0 of VIDC1 at &3400000, which only machine mode models";
         let mut desk = Desk::default();
@@ -606,7 +606,7 @@ mod tests {
     /// and asked again where its launch was refused, so it never ran.
     #[test]
     fn a_boot_runs_once_its_line_has_run_and_again_where_it_never_did() {
-        let edit = "Run HostFS::!Edit.$.!Run";
+        let edit = "Run HostFS::!Edit.$.!Edit.!Run";
         let mut desk = Desk::default();
         let mut launches: Launches<&str> = Launches::new(false);
         launches.queue(vec![boot("!Edit"), run(edit)], None, &mut desk);
@@ -648,7 +648,7 @@ mod tests {
     /// did when it first ran.
     #[test]
     fn a_reset_boot_holds_the_lines_behind_it_until_it_ends_again() {
-        let edit = "Run HostFS::!Edit.$.!Run";
+        let edit = "Run HostFS::!Edit.$.!Edit.!Run";
         let mut desk = Desk::default();
         let mut launches: Launches<&str> = Launches::new(false);
         launches.queue(vec![boot("!Edit"), run(edit)], None, &mut desk);

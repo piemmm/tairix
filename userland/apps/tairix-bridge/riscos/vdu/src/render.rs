@@ -25,9 +25,6 @@ pub struct Surface {
     pub eig: (u32, u32),
     /// The graphics origin, in OS units from the output's bottom left.
     pub origin: (i32, i32),
-    /// Where the output's bottom left stands on the screen, in OS units:
-    /// what a renderer taking the screen's own coordinates takes off them.
-    pub placed: (i32, i32),
     /// The graphics window, in pixels, inclusive.
     pub window: Bounds,
     /// The graphics cursor, then the two points it visited before, in
@@ -43,25 +40,6 @@ pub struct Surface {
     pub direct: bool,
 }
 
-/// The sprite output is switched to placed on the screen with its bottom
-/// left at `at`, in OS units, as a window's surface stands for the part of
-/// the screen the window shows: what is drawn from then on is drawn at the
-/// screen's coordinates, which software reads back as the screen's, until
-/// output is switched again.
-///
-/// # Errors
-///
-/// Output on the screen itself, which stands where it is.
-pub fn place(os: &mut Os<'_>, at: (i32, i32)) -> Result<(), Fail> {
-    with(os, |vdu, os| match &mut vdu.output {
-        crate::output::Output::Sprite { placed, .. } => {
-            *placed = Some(at);
-            Ok(())
-        }
-        crate::output::Output::Screen => Err(os.error(tairix_riscos_kernel::error::BAD_PARAMETERS)),
-    })
-}
-
 /// Where output goes now; `None` where it cannot show graphics.
 pub fn surface(os: &mut Os<'_>) -> Option<Surface> {
     read(os, |vdu, _| {
@@ -69,8 +47,7 @@ pub fn surface(os: &mut Os<'_>) -> Option<Surface> {
         let graphics = &vdu.graphics;
         format.graphic().then(|| Surface {
             eig: (format.x_eig(), format.y_eig()),
-            origin: vdu.drawn_origin(),
-            placed: vdu.placed(),
+            origin: vdu.graphics.origin,
             window: graphics.window,
             cursors: [graphics.cursor_pixels, graphics.old, graphics.older],
             log2_bpp: format.log2_bpp(),
@@ -443,9 +420,7 @@ fn rows(
     mut row: impl FnMut(&Canvas, i32, i32, &[u8]) -> Result<bool, Fail>,
 ) -> Result<Option<Rect>, Fail> {
     let window = vdu.graphics.window;
-    let Some(canvas) = vdu.canvas() else {
-        return Ok(None);
-    };
+    let canvas = vdu.canvas();
     let width = i32::try_from(levels.width).unwrap_or(i32::MAX);
     let left = levels.left.max(window.left);
     let right = levels.left.saturating_add(width - 1).min(window.right);

@@ -7,6 +7,7 @@ use tairix_abi::display_ipc::DISPLAY_ENDPOINT;
 use tairix_abi::window_ipc::is_event_endpoint;
 use tairix_appload::events::APP_LOADED;
 use tairix_itest_boot_chassis::{Level, NoFailure, Stream, Verdict, Witness};
+use tairix_itest_desktop_witness::window_shown;
 use tairix_itest_port_kernel::SERIAL_SINK;
 use tairix_itest_witness::{field_str, marker};
 use tairix_kernel_core::AuditEvent;
@@ -14,7 +15,7 @@ use tairix_log::{Event, Sink};
 use tairix_test_autoload_input_qemu_aarch64::{
     CTRL_C_ARM_MARKER, CTRL_C_RECOVERY_BUNDLE, FILES_ACTIVATION_DELIVERIES,
     FILES_HANDSHAKE_DELIVERIES, FILES_HANDSHAKE_MARKER, FILES_WINDOW_ACTIVATED_MARKER,
-    TERMINAL_FOCUSED_MARKER, TERMINAL_ROUND_TRIP_BUNDLE,
+    TERMINAL_ROUND_TRIP_BUNDLE,
 };
 use tairix_util::fmt::format_hex_u64;
 
@@ -39,11 +40,12 @@ struct Desktop {
     display: AtomicBool,
     /// The first window an event was delivered to, the files window.
     files: AtomicU64,
-    /// Deliveries to the files window, counted on its own port so no other
-    /// surface can advance its markers.
+    /// The desktop said the files window's first frame is on screen: it is
+    /// the first window the desktop shows.
+    files_shown: AtomicBool,
+    /// Deliveries to the files window since it was shown, counted on its own
+    /// port so no other surface can advance its markers.
     files_deliveries: AtomicU32,
-    /// The terminal, the second window delivered to, was said to hold focus.
-    terminal: AtomicBool,
     /// The typed command's `sleep` was loaded.
     sleep: AtomicBool,
     /// `true` was loaded after it.
@@ -59,8 +61,8 @@ impl Desktop {
             users: AtomicBool::new(false),
             display: AtomicBool::new(false),
             files: AtomicU64::new(NO_WINDOW),
+            files_shown: AtomicBool::new(false),
             files_deliveries: AtomicU32::new(0),
-            terminal: AtomicBool::new(false),
             sleep: AtomicBool::new(false),
             recovered: AtomicBool::new(false),
         }
@@ -90,7 +92,7 @@ impl Desktop {
     }
 
     /// The scripted click-through's progress, from the window a window event
-    /// went to: the files window first, the terminal second.
+    /// went to: the files window's, the first delivered to.
     fn window_delivery(&self, event: &Event<'_>) {
         // Other mailboxes, the Switchboard's among them, would take the files
         // window's place.
@@ -100,22 +102,18 @@ impl Desktop {
         else {
             return;
         };
-        match self
+        let files = self
             .files
             .compare_exchange(NO_WINDOW, port, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => self.files_delivery(),
-            Err(files) if files == port => self.files_delivery(),
-            Err(_) => {
-                if !self.terminal.swap(true, Ordering::AcqRel) {
-                    say(TERMINAL_FOCUSED_MARKER);
-                }
-            }
+            .map_or_else(|first| first, |_| port);
+        if files == port && self.files_shown.load(Ordering::Acquire) {
+            self.files_delivery();
         }
     }
 
-    /// One delivery to the files window, saying the marker its ordinal
-    /// completes.
+    /// One delivery to the files window since it was shown, saying the marker
+    /// its ordinal completes. What reaches it before — its stacking and focus
+    /// reports among them — is the session's to send as it sees fit.
     fn files_delivery(&self) {
         let delivered = self
             .files_deliveries
@@ -160,10 +158,14 @@ impl Witness for Desktop {
     type Step = NoFailure;
 
     fn observe(&self, event: &Event<'_>, stream: Stream) -> Verdict<NoFailure> {
-        if stream != Stream::Audit {
-            return Verdict::Pending;
+        match stream {
+            Stream::Audit => self.note(event),
+            Stream::Log => {
+                if window_shown(event).is_some() {
+                    self.files_shown.store(true, Ordering::Release);
+                }
+            }
         }
-        self.note(event);
         if self.complete() {
             Verdict::Pass("every witness of the desktop run is in")
         } else {

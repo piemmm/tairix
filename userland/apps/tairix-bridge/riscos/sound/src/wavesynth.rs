@@ -106,6 +106,7 @@ pub(crate) static WAVE_SYNTH: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &ROUTINES,
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: Some(voices::emit::<WaveSynth>),

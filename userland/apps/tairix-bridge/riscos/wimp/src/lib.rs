@@ -15,6 +15,7 @@
 extern crate alloc;
 
 mod bar;
+mod canvas;
 mod caret;
 mod colour;
 mod commands;
@@ -234,6 +235,7 @@ static WINDOW_MANAGER: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[freememory::area_handler, highlight::transfer],
+    leaves_frames: false,
     vectors: &[],
     resources: &[messages::RESOURCE],
     code: None,

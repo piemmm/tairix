@@ -162,6 +162,7 @@ pub static SYSTEM_DEVICES: Builtin = Builtin {
         entries::func,
         entries::gbpb,
     ],
+    leaves_frames: false,
     vectors: &[],
     resources: &[Resource {
         name: "Resources.SystemDevices.Messages",

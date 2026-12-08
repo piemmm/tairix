@@ -112,6 +112,7 @@ pub(crate) static PERCUSSION: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &ROUTINES,
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: Some(voices::emit::<Percussion>),

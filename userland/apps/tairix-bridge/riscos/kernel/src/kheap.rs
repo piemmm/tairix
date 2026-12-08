@@ -161,13 +161,17 @@ impl Os<'_> {
 
     /// A node of `size` bytes in the system heap for the kernel's own
     /// record of a guest's request: "system heap full" when there is none.
-    pub(crate) fn system_node(&mut self, size: u32) -> Result<u32, Fail> {
+    ///
+    /// # Errors
+    ///
+    /// "System heap full".
+    pub fn system_node(&mut self, size: u32) -> Result<u32, Fail> {
         self.heap_claim(KernelHeap::System, size)
     }
 
     /// Frees a node `system_node` gave. A heap the guest has overwritten
     /// keeps it: the guest's own memory is all that is lost.
-    pub(crate) fn free_system_node(&mut self, node: u32) {
+    pub fn free_system_node(&mut self, node: u32) {
         let _ = self.heap_free(KernelHeap::System, node);
     }
 

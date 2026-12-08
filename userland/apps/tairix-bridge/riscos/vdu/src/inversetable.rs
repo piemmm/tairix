@@ -38,6 +38,7 @@ pub(crate) static INVERSE_TABLE: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[],
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: None,

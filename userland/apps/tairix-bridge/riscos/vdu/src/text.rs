@@ -440,9 +440,7 @@ impl Vdu {
         let (fore, back) = self.colours.text_words(&format);
         let glyph = self.font.glyph(c).copied().unwrap_or([0; 8]);
         let (size_x, size_y, space_y) = self.cell_pixels();
-        let Some(canvas) = self.canvas() else {
-            return Ok(());
-        };
+        let canvas = self.canvas();
         let log2_bpc = format.log2_bpc();
         let bytes_across = (size_x << log2_bpc) / 8;
         let mut line = [0u8; 64];
@@ -481,9 +479,7 @@ impl Vdu {
         let (_, back) = self.colours.text_words(&format);
         let (size_x, size_y, space_y) = self.cell_pixels();
         let bytes_across = (size_x << format.log2_bpc()) / 8;
-        let Some(canvas) = self.canvas() else {
-            return Ok(());
-        };
+        let canvas = self.canvas();
         let (byte, length) = (left * bytes_across, (right - left + 1) * bytes_across);
         match gap_word(self, true, back) {
             Some(gap) if gap != back => {
@@ -583,9 +579,7 @@ impl Vdu {
         let format = *self.format();
         let (size_x, _, space_y) = self.cell_pixels();
         let bytes_across = (size_x << format.log2_bpc()) / 8;
-        let Some(canvas) = self.canvas() else {
-            return Ok(());
-        };
+        let canvas = self.canvas();
         let columns = window.right - window.left + 1;
         let rows = window.bottom - window.top + 1;
         match shift {
@@ -708,9 +702,7 @@ impl Vdu {
         let format = *self.format();
         let (size_x, _, space_y) = self.cell_pixels();
         let bytes_across = (size_x << format.log2_bpc()) / 8;
-        let Some(canvas) = self.canvas() else {
-            return Ok(());
-        };
+        let canvas = self.canvas();
         let (_, back) = self.colours.text_words(&format);
         let top = window.top * space_y;
         let lines = (window.bottom - window.top + 1) * space_y;
@@ -798,9 +790,7 @@ impl Vdu {
             (1 << (1 << format.log2_bpp())) - 1
         };
         let (size_x, size_y, space_y) = self.cell_pixels();
-        let Some(canvas) = self.canvas() else {
-            return Ok(0);
-        };
+        let canvas = self.canvas();
         let step = if size_y > 8 { 2 } else { 1 };
         let mut glyph = [0u8; 8];
         let mut pixels = alloc::vec::Vec::new();

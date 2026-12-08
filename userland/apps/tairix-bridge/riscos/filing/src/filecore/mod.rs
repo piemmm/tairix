@@ -190,6 +190,7 @@ pub static FILE_CORE: Builtin = Builtin {
         background_done,
         release_fiq,
     ],
+    leaves_frames: false,
     vectors: &[],
     resources: &[Resource {
         name: "Resources.FileCore.Messages",

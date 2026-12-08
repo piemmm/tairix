@@ -6,11 +6,13 @@
 use alloc::vec::Vec;
 
 use tairix_riscos_arm::psr;
-use tairix_riscos_kernel::os::{Fail, Os, Regs};
+use tairix_riscos_kernel::module::PROLOGUE_FRAME_BYTES;
+use tairix_riscos_kernel::os::{len32, Fail, Os, Regs};
 use tairix_riscos_kernel::swi::{os as kos, X};
 
-use super::context;
+use super::frame::returning;
 use super::statics::{at, Statics};
+use super::{context, template};
 
 /// What a function answers for an OS error.
 pub(crate) const OS_ERROR: u32 = (-2_i32).cast_unsigned();
@@ -111,20 +113,146 @@ pub(super) fn command_string(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fai
 /// its X bit unless the number's bit 31 asks none; its error, which is also
 /// noted, or nought.
 pub(super) fn swi(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
-    regs.r[0] = called(os, regs, None)?;
+    regs.r[0] = called(os, regs, Asked::Swi)?;
     Ok(())
 }
 
 /// `_kernel_swi_c(number, in, out, carry)`: as `_kernel_swi`, the C flag the
 /// SWI left given at `carry`.
 pub(super) fn swi_c(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
-    let carry = regs.r[3];
-    regs.r[0] = called(os, regs, Some(carry))?;
+    regs.r[0] = called(os, regs, Asked::SwiCarry)?;
     Ok(())
 }
 
-fn called(os: &mut Os<'_>, regs: &Regs, carry: Option<u32>) -> Result<u32, Fail> {
+/// What a routine that left for the SWI stub was asked, which the SWI's
+/// return answers as.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Asked {
+    /// `_kernel_swi`.
+    Swi = 0,
+    /// `_kernel_swi_c`.
+    SwiCarry = 1,
+    /// `_kernel_oscli`.
+    Command = 2,
+}
+
+impl Asked {
+    const fn of(word: u32) -> Option<Self> {
+        match word {
+            0 => Some(Self::Swi),
+            1 => Some(Self::SwiCarry),
+            2 => Some(Self::Command),
+            _ => None,
+        }
+    }
+}
+
+/// What a routine that left for the SWI stub keeps below its caller's
+/// prologue frame while the SWI runs: what it was asked, the output block,
+/// the carry's word, R4 to R11, and R14.
+const KEPT: usize = 12;
+/// Where R4 to R11 lie in what is kept, and R10, the caller's stack limit.
+const KEPT_REGISTERS: core::ops::Range<usize> = 3..11;
+const KEPT_SL: usize = KEPT_REGISTERS.start + 6;
+/// How far below the caller's SP what is kept starts: past the prologue
+/// frame the routine left there.
+const KEPT_BELOW: u32 = PROLOGUE_FRAME_BYTES + 4 * len32(KEPT);
+
+/// The SWI `number` with `inputs` left for the library's stub to perform as
+/// the program's own, so one that waits for another task, or for its turn,
+/// waits as the program's own SWI would; the leave is the `Err` this gives.
+/// `Ok` where the call must be performed here instead: from a privileged
+/// mode, within another call, or with no room on the caller's stack.
+fn leave_for_stub(
+    os: &mut Os<'_>,
+    asked: Asked,
+    number: u32,
+    inputs: &[u32; SWI_REGS as usize],
+    output: u32,
+    carry: u32,
+) -> Result<(), Fail> {
+    if !os.at_outermost() {
+        return Ok(());
+    }
+    let caller = os.registers();
+    let (sl, sp) = (caller.r[10], caller.r[13]);
+    let Some(kept_at) = sp.checked_sub(KEPT_BELOW).filter(|&at| at >= sl) else {
+        return Ok(());
+    };
+    let mut kept = [0; KEPT];
+    kept[..3].copy_from_slice(&[asked as u32, output, carry]);
+    kept[KEPT_REGISTERS].copy_from_slice(&caller.r[4..12]);
+    kept[KEPT - 1] = caller.r[14];
+    os.as_caller().write_words(kept_at, &kept)?;
+    let stub = template(os)?.wrapping_add(crate::chunk::SWI_STUB);
+    let mut registers = [0; 15];
+    registers[..inputs.len()].copy_from_slice(inputs);
+    registers[10..12].copy_from_slice(&caller.r[10..12]);
+    registers[12] = number;
+    registers[13] = kept_at;
+    let bits = os.caller_bits();
+    Err(os.continue_in_user(bits, stub, registers, 0))
+}
+
+/// The SWI a routine left for the stub to perform returned: its outputs and
+/// error kept as the routine keeps them, R4 to R11 put back, and the
+/// routine's caller returned to with its answer.
+pub(super) fn swi_returned(os: &mut Os<'_>, _regs: &mut Regs) -> Result<(), Fail> {
+    let done = os.registers();
+    let kept_at = done.r[13];
+    let mut kept = [0; KEPT];
+    os.as_caller().read_words(kept_at, &mut kept)?;
+    let [asked, output, carry] = [kept[0], kept[1], kept[2]];
+    // What the program wrote over below its stack while the SWI ran says
+    // nothing of where to return.
+    let asked =
+        Asked::of(asked).ok_or_else(|| os.error(tairix_riscos_kernel::error::BAD_PARAMETERS))?;
+    let sl = kept[KEPT_SL];
+    let error = if done.flags & psr::V == 0 {
+        0
+    } else {
+        done.r[0]
+    };
+    if error != 0 {
+        let statics = context::statics_at(os, sl)?;
+        note(os, statics, error)?;
+    }
+    let answer = match asked {
+        Asked::Swi | Asked::SwiCarry => {
+            let mut outputs = [0; SWI_REGS as usize];
+            outputs.copy_from_slice(&done.r[..SWI_REGS as usize]);
+            if error != 0 {
+                outputs[0] = error;
+            }
+            if output != 0 {
+                os.as_caller().write_words(output, &outputs)?;
+            }
+            if asked == Asked::SwiCarry && carry != 0 {
+                os.as_caller()
+                    .write_word(carry, u32::from(done.flags & psr::C != 0))?;
+            }
+            error
+        }
+        Asked::Command if error != 0 => OS_ERROR,
+        Asked::Command => 1,
+    };
+    let mut registers = done;
+    registers.r[0] = answer;
+    registers.r[4..12].copy_from_slice(&kept[KEPT_REGISTERS]);
+    registers.r[13] = kept_at.wrapping_add(KEPT_BELOW);
+    registers.r[14] = kept[KEPT - 1];
+    (registers.r[15], registers.flags) = returning(os.caller_bits(), kept[KEPT - 1], done.flags);
+    os.leave_with(registers);
+    Ok(())
+}
+
+fn called(os: &mut Os<'_>, regs: &Regs, asked: Asked) -> Result<u32, Fail> {
     let (number, input, output, sl) = (regs.r[0], regs.r[1], regs.r[2], regs.r[10]);
+    let carry = if asked == Asked::SwiCarry {
+        regs.r[3]
+    } else {
+        0
+    };
     let mut call = Regs::default();
     for (n, slot) in (0..SWI_REGS).zip(call.r.iter_mut()) {
         *slot = os.as_caller().read_word(input.wrapping_add(4 * n))?;
@@ -134,6 +262,9 @@ fn called(os: &mut Os<'_>, regs: &Regs, carry: Option<u32>) -> Result<u32, Fail>
     } else {
         number | X
     };
+    let mut inputs = [0; SWI_REGS as usize];
+    inputs.copy_from_slice(&call.r[..SWI_REGS as usize]);
+    leave_for_stub(os, asked, swi, &inputs, output, carry)?;
     let error = match os.perform_called(swi, &mut call) {
         Ok(()) => 0,
         Err(Fail::Error(block)) => {
@@ -152,7 +283,7 @@ fn called(os: &mut Os<'_>, regs: &Regs, carry: Option<u32>) -> Result<u32, Fail>
                 .write_word(output.wrapping_add(4 * n), value)?;
         }
     }
-    if let Some(carry) = carry.filter(|&at| at != 0) {
+    if asked == Asked::SwiCarry && carry != 0 {
         os.as_caller()
             .write_word(carry, u32::from(call.flags & psr::C != 0))?;
     }
@@ -286,6 +417,9 @@ pub(super) fn osargs(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 
 /// `_kernel_oscli(command)`: one where it ran.
 pub(super) fn oscli(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
+    let mut inputs = [0; SWI_REGS as usize];
+    inputs[0] = regs.r[0];
+    leave_for_stub(os, Asked::Command, X | kos::CLI, &inputs, 0, 0)?;
     let mut cli = registers(&regs.r[..1]);
     regs.r[0] = performed(os, regs.r[10], kos::CLI, &mut cli, |_| 1)?;
     Ok(())

@@ -19,14 +19,10 @@ const MAX_MODE: u32 = 53;
 
 impl Vdu {
     /// Mode variable `number` of the destination drawn: a sprite's as it is
-    /// made, its screen size the screen's; a sprite placed on the screen is
-    /// drawn as the screen, so the screen's throughout.
+    /// made, its screen size the screen's.
     pub(crate) fn mode_var(&self, number: u32) -> Option<u32> {
         match self.output {
-            Output::Screen
-            | Output::Sprite {
-                placed: Some(_), ..
-            } => self.screen.format.current_var(number),
+            Output::Screen => self.screen.format.current_var(number),
             Output::Sprite { format, .. } => match number {
                 var::SCREEN_SIZE => self.screen.format.current_var(number),
                 _ => format.var(number),
@@ -55,11 +51,11 @@ impl Vdu {
         };
         let right = none_or(format.columns(), t.window.right);
         let bottom = none_or(format.rows(), t.window.bottom);
-        let low = self.screen_pixels((g.window.left, g.window.bottom));
-        let high = self.screen_pixels((g.window.right, g.window.top));
-        let (older, old) = (self.screen_pixels(g.older), self.screen_pixels(g.old));
-        let cursor = self.screen_pixels(g.cursor_pixels);
-        let new_point = self.screen_pixels(g.new_point);
+        let (low, high) = (
+            (g.window.left, g.window.bottom),
+            (g.window.right, g.window.top),
+        );
+        let (older, old, cursor, new_point) = (g.older, g.old, g.cursor_pixels, g.new_point);
         Some(match number {
             128 => unsigned(low.0),
             129 => unsigned(low.1),
@@ -81,9 +77,7 @@ impl Vdu {
             145 => unsigned(cursor.1),
             146 => unsigned(new_point.0),
             147 => unsigned(new_point.1),
-            148 => self
-                .canvas()
-                .map_or(self.screen.base, |canvas| canvas.start),
+            148 => self.canvas().start,
             149 => self.screen.display_start_address(),
             150 => self.screen.size,
             151 => self.colours.fore.action,
@@ -176,8 +170,10 @@ pub(crate) fn mode_variables<const N: usize>(
 pub(crate) fn byte_160(vdu: &Vdu, index: u32) -> (u32, u32) {
     let g = &vdu.graphics;
     let t = &vdu.text;
-    let low = vdu.screen_pixels((g.window.left, g.window.bottom));
-    let high = vdu.screen_pixels((g.window.right, g.window.top));
+    let (low, high) = (
+        (g.window.left, g.window.bottom),
+        (g.window.right, g.window.top),
+    );
     let half = |v: i32, high: bool| u32::from(v.to_le_bytes()[usize::from(high)]);
     let byte = |i: u32| -> u32 {
         match i {

@@ -4,15 +4,17 @@
 //! A session is made with one of three layouts. The shared one admits 26-bit
 //! code, so everything such code can be handed lies below 64 MiB: the RMA,
 //! the system heap, the stacks and the host pages at the top of that window,
-//! the areas 26-bit callers make below them, and application space under
-//! those. Another is for a session whose program is 32-bit: application
-//! space to 512 MiB and everything shared above it, and 26-bit code refused.
+//! the screen's place below them, the areas 26-bit callers make below that,
+//! and application space under those; but for the desktop's screen memory,
+//! which a desktop outgrows the window for. Another is for a session whose
+//! program is 32-bit: application space to 512 MiB and everything shared
+//! above it, and 26-bit code refused.
 //! The third is machine mode's: an Archimedes's under RISC OS 3.1, where
 //! software that drives the chips hard-codes it.
 
 use core::ops::Range;
 
-use super::Bits;
+use super::{Bits, FONT_CACHE};
 
 /// The bottom of application space, where every task's slot starts.
 pub const APPLICATION: u32 = 0x8000;
@@ -33,7 +35,8 @@ pub const COMPATIBILITY: Range<u32> = 0..0x1000;
 /// starts.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Stacks {
-    /// Supervisor mode's.
+    /// Supervisor mode's: starting a mebibyte, at whose base a module's C
+    /// code keeps its static data's relocations.
     pub supervisor: Range<u32>,
     /// IRQ mode's.
     pub irq: Range<u32>,
@@ -49,6 +52,48 @@ impl Stacks {
     pub const fn all(&self) -> [&Range<u32>; 4] {
         [&self.supervisor, &self.irq, &self.abort, &self.undefined]
     }
+}
+
+/// Where every context's own screen memory lies, one context's at a time:
+/// a context set aside leaves its screen there until another's needs the
+/// place.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ScreenPlace {
+    /// Mapped twice, the copies meeting at the range's middle, so a screen
+    /// turned by a hardware scroll reads on unbroken, as RISC OS 5 maps it.
+    Doubled(Range<u32>),
+    /// A machine's: mapped once, ending at the range's end, on the frames
+    /// from zero, as its video DMA reads them.
+    Machine(Range<u32>),
+}
+
+impl ScreenPlace {
+    /// The addresses it reserves.
+    #[must_use]
+    pub const fn range(&self) -> &Range<u32> {
+        match self {
+            Self::Doubled(range) | Self::Machine(range) => range,
+        }
+    }
+
+    /// The most screen memory it holds.
+    #[must_use]
+    pub const fn most(&self) -> u32 {
+        match self {
+            Self::Doubled(range) => (range.end - range.start) / 2,
+            Self::Machine(range) => range.end - range.start,
+        }
+    }
+}
+
+/// A place a machine's RISC OS keeps one of its own areas at.
+#[derive(Debug)]
+pub struct Kept {
+    /// The area's number.
+    pub number: u32,
+    /// Where it lies, growing up from the start, its most the range's
+    /// length.
+    pub place: Range<u32>,
 }
 
 /// One of the layouts a session is made with.
@@ -76,9 +121,11 @@ pub struct Layout {
     /// Where every other dynamic area is placed, upward from the start or
     /// the application-space limit, around the kernel's parts within it.
     pub areas: Range<u32>,
-    /// A machine's: where its screen memory may lie, ending at the range's
-    /// end, on the frames from zero.
-    pub screen: Option<Range<u32>>,
+    /// Where each context's own screen lies.
+    pub screen: ScreenPlace,
+    /// A machine's: the places its RISC OS keeps some of its own areas at,
+    /// each made there rather than among the rest.
+    pub kept: &'static [Kept],
     /// A machine's physically mapped RAM: every frame by number from its
     /// start, repeated through it, the privileged modes' alone.
     pub physical: Option<Range<u32>>,
@@ -103,25 +150,26 @@ impl Layout {
 /// The shared session's layout, 26-bit code welcome.
 ///
 /// Application space reaches 28 MiB for a 26-bit task, as on the RiscPC. The
-/// window's other 36 MiB is shared out: 14 MiB for 26-bit callers' areas, 16
-/// MiB for the RMA, 4 MiB for the system heap, a mebibyte of stacks and one
-/// of host pages.
+/// window's other 36 MiB is shared out: 10 MiB for 26-bit callers' areas, 4
+/// MiB for the screen, 16 MiB for the RMA, 4 MiB for the system heap, a
+/// mebibyte of stacks and one of host pages.
 pub static SHARED: Layout = Layout {
     admits_26bit: true,
     top_26bit: 0x01C0_0000,
-    top_32bit: 0x02A0_0000,
+    top_32bit: 0x0260_0000,
     rma: 0x02A0_0000..0x03A0_0000,
-    system_heap: 0x03A0_0000..0x03E0_0000,
+    system_heap: 0x03A0_0000..0x03DF_F000,
     stacks: Stacks {
         irq: 0x03E0_E000..0x03E1_0000,
-        supervisor: 0x03E1_8000..0x03E2_0000,
+        supervisor: 0x03E0_0000..0x03E0_8000,
         abort: 0x03E2_E000..0x03E3_0000,
         undefined: 0x03E3_E000..0x03E4_0000,
     },
     host: 0x03F0_0000..WINDOW_TOP,
-    window: Some(0x01C0_0000..0x02A0_0000),
+    window: Some(0x01C0_0000..0x0260_0000),
     areas: WINDOW_TOP..0xFA00_0000,
-    screen: None,
+    screen: ScreenPlace::Doubled(0x0260_0000..0x02A0_0000),
+    kept: &[],
     physical: None,
     dma_frames: 0,
 };
@@ -142,7 +190,8 @@ pub static RISC_OS_5: Layout = Layout {
     host: 0xFC00_0000..0xFD00_0000,
     window: None,
     areas: WINDOW_TOP..0xFA00_0000,
-    screen: None,
+    screen: ScreenPlace::Doubled(0x3200_0000..0x3300_0000),
+    kept: &[],
     physical: None,
     dma_frames: 0,
 };
@@ -169,17 +218,25 @@ pub static ARCHIMEDES: Layout = Layout {
     top_26bit: 0x0100_0000,
     top_32bit: 0x0100_0000,
     rma: 0x0180_0000..0x01C0_0000,
-    system_heap: 0x01C0_0000..0x01D0_0000,
+    system_heap: 0x01C0_0000..0x01CF_F000,
     stacks: Stacks {
         irq: 0x01D0_E000..0x01D1_0000,
-        supervisor: 0x01D1_8000..0x01D2_0000,
+        supervisor: 0x01D0_0000..0x01D0_8000,
         abort: 0x01D2_E000..0x01D3_0000,
         undefined: 0x01D3_E000..0x01D4_0000,
     },
     host: 0x0380_0000..0x0390_0000,
     window: None,
     areas: 0x0100_0000..0x0180_0000,
-    screen: Some(ARCHIMEDES_PHYSICAL.start - MEMC_SCREEN_MOST..ARCHIMEDES_PHYSICAL.start),
+    screen: ScreenPlace::Machine(
+        ARCHIMEDES_PHYSICAL.start - MEMC_SCREEN_MOST..ARCHIMEDES_PHYSICAL.start,
+    ),
+    // The font cache at 30 MiB, a mebibyte at most, as RISC OS 3.1's memory
+    // map has it: above the system heap, apart from the other areas.
+    kept: &[Kept {
+        number: FONT_CACHE,
+        place: 0x01E0_0000..0x01F0_0000,
+    }],
     physical: Some(ARCHIMEDES_PHYSICAL),
     dma_frames: MEMC_DMA_REACH / tairix_riscos_arm::mmu::PAGE_SIZE,
 };
@@ -215,7 +272,8 @@ mod tests {
                 HIGH_ZERO_PAGE..HIGH_ZERO_PAGE + ZERO_PAGE_SIZE,
             ];
             parts.extend(layout.window.clone());
-            parts.extend(layout.screen.clone());
+            parts.push(layout.screen.range().clone());
+            parts.extend(layout.kept.iter().map(|kept| kept.place.clone()));
             parts.extend(layout.physical.clone());
             if let Some(window) = &layout.window {
                 // The window is where 32-bit slots may grow: apart from all
@@ -244,6 +302,19 @@ mod tests {
         }
     }
 
+    /// A module's C code finds its static data's relocations at the base
+    /// of the supervisor stack, which it takes to be the stack pointer
+    /// rounded down to a mebibyte, as every RISC OS lays the stack out.
+    #[test]
+    fn the_supervisor_stack_starts_a_mebibyte_its_pointer_never_leaves() {
+        const MEBIBYTE: u32 = 0x10_0000;
+        for layout in [&SHARED, &RISC_OS_5, &ARCHIMEDES] {
+            let stack = &layout.stacks.supervisor;
+            assert_eq!(stack.start % MEBIBYTE, 0, "{stack:X?}");
+            assert_eq!((stack.end - 1) & !(MEBIBYTE - 1), stack.start, "{stack:X?}");
+        }
+    }
+
     #[test]
     fn what_26bit_code_is_handed_lies_below_64_mib() {
         let shared = &SHARED;
@@ -255,6 +326,7 @@ mod tests {
             &shared.stacks.irq,
             &shared.stacks.abort,
             &shared.stacks.undefined,
+            shared.screen.range(),
         ] {
             assert!(part.end <= WINDOW_TOP, "{part:X?}");
         }
@@ -275,10 +347,15 @@ mod tests {
         assert_eq!(machine.rma.start, 0x0180_0000);
         assert_eq!(
             machine.screen,
-            Some(0x01F8_8000..0x0200_0000),
+            ScreenPlace::Machine(0x01F8_8000..0x0200_0000),
             "logical RAM's top"
         );
         assert_eq!(machine.physical, Some(0x0200_0000..0x0300_0000));
+        assert!(
+            matches!(machine.kept, [Kept { number: FONT_CACHE, place }]
+                if *place == (0x01E0_0000..0x01F0_0000)),
+            "the font cache's own mebibyte at 30 MiB"
+        );
         assert_eq!(
             machine.dma_frames * PAGE_SIZE,
             512 * 1024,
@@ -297,7 +374,7 @@ mod tests {
         }
         assert!(machine.top_26bit <= machine.areas.start && machine.window.is_none());
         for layout in [&SHARED, &RISC_OS_5] {
-            assert!(layout.screen.is_none() && layout.physical.is_none());
+            assert!(matches!(layout.screen, ScreenPlace::Doubled(_)) && layout.physical.is_none());
         }
     }
 }

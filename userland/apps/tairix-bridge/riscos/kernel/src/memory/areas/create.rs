@@ -6,11 +6,11 @@ use tairix_collections::OrderedMap;
 use tairix_riscos_arm::mmu::{Access, Table, PAGE_SIZE};
 
 use super::super::guest::{Guest, Service};
-use super::super::layout::HIGH_ZERO_PAGE;
+use super::super::layout::{ScreenPlace, HIGH_ZERO_PAGE};
 use super::super::{Bits, Memory};
 use super::{
     access_privilege, name_key, signature, Area, AreaError, AreaFlags, Copies, Handler, Id, Key,
-    Shape, Title, MOST_AREAS, QUICK, SCREEN, SYSTEM, TITLE,
+    Parking, Shape, Title, MOST_AREAS, QUICK, SCREEN, SYSTEM, TITLE,
 };
 
 /// The id a reservation carries when it is the kernel's own part of the
@@ -54,6 +54,26 @@ struct Made {
     reserved: Range<u64>,
 }
 
+/// Where an area's base comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Base {
+    /// Placed for it in its caller's windows.
+    Placed,
+    /// Named by its caller, within those windows.
+    Named(u32),
+    /// A place its layout gives it, outside them.
+    Layout(u32),
+}
+
+/// A place the layout keeps for an area, and how the area lies in it.
+#[derive(Clone, Copy)]
+enum Placing<'p> {
+    /// One of the kernel's own areas', mapped once up from its start.
+    Kept(&'p Range<u32>),
+    /// A context's own screen's.
+    Screen(&'p ScreenPlace),
+}
+
 /// What `OS_DynamicArea` 0 made.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Created {
@@ -75,8 +95,13 @@ fn hex_title(number: u32) -> Title {
 }
 
 /// A reservation's addresses as the MMU takes them.
-fn addresses(range: &Range<u64>) -> Range<u32> {
+pub(super) fn addresses(range: &Range<u64>) -> Range<u32> {
     u32::try_from(range.start).unwrap_or(u32::MAX)..u32::try_from(range.end).unwrap_or(u32::MAX)
+}
+
+/// `range` as a reservation is kept.
+pub(super) const fn span(range: &Range<u32>) -> Range<u64> {
+    range.start as u64..range.end as u64
 }
 
 /// The flags an area asked for with `flags` is made with: a sparse area is
@@ -95,22 +120,28 @@ const fn normalised(mut flags: AreaFlags) -> AreaFlags {
 }
 
 impl Memory {
-    /// Reserves the kernel's own parts of the layout, so no area is placed
-    /// over them.
-    pub(in super::super) fn reserve_layout(&mut self) -> Result<(), AreaError> {
+    /// The kernel's own parts of the layout, which it holds so no area is
+    /// placed over them. The area made over one — the RMA, the system heap,
+    /// a context's screen — takes the hold over, and hands it back as it
+    /// goes.
+    fn layout_holds(&self) -> [Range<u64>; 6] {
         let layout = self.layout;
         let stacks = layout.stacks.all();
-        let span = |range: &Range<u32>| u64::from(range.start)..u64::from(range.end);
         let low = stacks.iter().map(|stack| stack.start).min().unwrap_or(0);
         let high = stacks.iter().map(|stack| stack.end).max().unwrap_or(0);
-        let parts = [
+        [
             span(&layout.rma),
             span(&layout.system_heap),
             span(&(low..high)),
             span(&layout.host),
+            span(layout.screen.range()),
             u64::from(HIGH_ZERO_PAGE)..1 << 32,
-        ];
-        for part in parts {
+        ]
+    }
+
+    /// Holds the kernel's own parts of the layout.
+    pub(in super::super) fn reserve_layout(&mut self) -> Result<(), AreaError> {
+        for part in self.layout_holds() {
             self.areas
                 .reserved
                 .insert(part, KERNEL)
@@ -215,6 +246,18 @@ impl Memory {
         Ok(())
     }
 
+    /// Refuses a reservation at one of the layout's places that meets
+    /// anything but the layout's own hold on exactly that place, which the
+    /// area takes over.
+    fn may_take(&self, range: &Range<u64>) -> Result<(), AreaError> {
+        let mut met = self.areas.reserved.overlapping(range.clone());
+        match (met.next(), met.next()) {
+            (None, _) => Ok(()),
+            (Some((held, &holder)), None) if held == *range && holder == KERNEL => Ok(()),
+            _ => Err(AreaError::OverlappingAreas),
+        }
+    }
+
     /// Refuses a number a caller may not make an area with.
     fn check_number(&self, number: u32) -> Result<(), AreaError> {
         if number <= SYSTEM || QUICK.contains(&number) || self.areas.numbers.get(&number).is_some()
@@ -254,57 +297,67 @@ impl Memory {
     }
 
     /// How an area asked for with `flags` lays its pages out, and its base:
-    /// the screen in a layout that places it lies below the end of the
-    /// layout's screen range, no further than the range; an area that asks
-    /// is mapped twice; any other lies from its base.
-    fn copies(&self, request: &Create<'_>, flags: AreaFlags) -> (Copies, Option<u32>) {
-        match &self.layout.screen {
-            Some(range) if request.number == Some(SCREEN) => (Copies::Below, Some(range.end)),
-            _ if flags.has(AreaFlags::DOUBLY_MAPPED) => (Copies::Twice, request.base),
-            _ => (Copies::Above, request.base),
+    /// one the layout keeps a place for lies from the place's start; a
+    /// context's screen at the layout's screen place, mapped twice about its
+    /// middle or, a machine's, below its end; an area that asks is mapped
+    /// twice; any other lies from its base.
+    fn copies(
+        request: &Create<'_>,
+        flags: AreaFlags,
+        placing: Option<Placing<'_>>,
+    ) -> (Copies, Base) {
+        let named = request.base.map_or(Base::Placed, Base::Named);
+        match placing {
+            Some(Placing::Kept(place)) => (Copies::Above, Base::Layout(place.start)),
+            Some(Placing::Screen(ScreenPlace::Doubled(range))) => (
+                Copies::Twice,
+                Base::Layout(range.start + (range.end - range.start) / 2),
+            ),
+            Some(Placing::Screen(ScreenPlace::Machine(range))) => {
+                (Copies::Below, Base::Layout(range.end))
+            }
+            None if flags.has(AreaFlags::DOUBLY_MAPPED) => (Copies::Twice, named),
+            None => (Copies::Above, named),
         }
     }
 
     /// The reservation of an area of `max` bytes laid out as `copies` from
-    /// `base`, or from a base placed for it; none for an area of no logical
-    /// size.
+    /// `base`; none for an area of no logical size.
     fn reservation(
         &self,
         caller: Bits,
         copies: Copies,
-        base: Option<u32>,
+        base: Base,
         max: u32,
     ) -> Result<Range<u64>, AreaError> {
         if max == 0 {
             return Ok(0..0);
         }
         let span = copies.span(max);
-        let start = match base {
-            Some(base) => {
-                if !base.is_multiple_of(PAGE_SIZE) {
-                    return Err(AreaError::AreaNotOnPageBoundary);
-                }
-                let start = if copies.below() {
-                    base.checked_sub(max).ok_or(AreaError::OverlappingAreas)?
-                } else {
-                    base
-                };
-                let range = u64::from(start)..u64::from(start) + span;
-                if range.end > 1 << 32 {
-                    return Err(AreaError::OverlappingAreas);
-                }
-                // The layout places a screen below its end, outside the
-                // windows a program's areas go in.
-                if copies == Copies::Below {
-                    self.may_overlap_nothing(&range)?;
-                } else {
-                    self.may_reserve(&range, caller)?;
-                }
-                u64::from(start)
-            }
-            None => self.place(span, caller)?,
+        let (Base::Named(at) | Base::Layout(at)) = base else {
+            let start = self.place(span, caller)?;
+            return Ok(start..start + span);
         };
-        Ok(start..start + span)
+        if !at.is_multiple_of(PAGE_SIZE) {
+            return Err(AreaError::AreaNotOnPageBoundary);
+        }
+        let start = if copies.below() {
+            at.checked_sub(max).ok_or(AreaError::OverlappingAreas)?
+        } else {
+            at
+        };
+        let range = u64::from(start)..u64::from(start) + span;
+        if range.end > 1 << 32 {
+            return Err(AreaError::OverlappingAreas);
+        }
+        // The layout's places lie outside the windows a program's areas go
+        // in.
+        if matches!(base, Base::Layout(_)) {
+            self.may_take(&range)?;
+        } else {
+            self.may_reserve(&range, caller)?;
+        }
+        Ok(range)
     }
 
     /// `OS_DynamicArea` 0: makes an area and grows it to its initial size,
@@ -317,11 +370,12 @@ impl Memory {
         if let Some(number) = request.number {
             self.check_number(number)?;
         }
-        self.make_area(request, guest)
+        self.make_area(request, None, guest)
     }
 
     /// Makes one of the kernel's own areas, numbered among those no program
-    /// may ask for: the number only has to be free.
+    /// may ask for: the number only has to be free. One its layout keeps a
+    /// place for is made there, its most held to the place.
     pub fn create_kernel_area<G: Guest + ?Sized>(
         &mut self,
         request: &Create<'_>,
@@ -333,12 +387,50 @@ impl Memory {
         {
             return Err(AreaError::AreaAlreadyExists);
         }
-        self.make_area(request, guest)
+        let layout = self.layout;
+        let kept = request
+            .number
+            .and_then(|number| layout.kept.iter().find(|kept| kept.number == number));
+        self.make_area(request, kept.map(|kept| Placing::Kept(&kept.place)), guest)
     }
 
+    /// Makes the current context's own screen, area 2, at the layout's screen
+    /// place, as much as the place holds its most: another context's set
+    /// aside there is taken off the place.
+    pub fn create_screen_area<G: Guest + ?Sized>(
+        &mut self,
+        request: &Create<'_>,
+        guest: &mut G,
+    ) -> Result<Created, AreaError> {
+        if self.areas.numbers.get(&SCREEN).is_some() {
+            return Err(AreaError::AreaAlreadyExists);
+        }
+        let layout = self.layout;
+        let screen = Create {
+            number: Some(SCREEN),
+            ..*request
+        };
+        self.make_area(&screen, Some(Placing::Screen(&layout.screen)), guest)
+    }
+
+    /// An area made, at the screen place, taken for it, where it is a
+    /// screen's.
     fn make_area<G: Guest + ?Sized>(
         &mut self,
         request: &Create<'_>,
+        placing: Option<Placing<'_>>,
+        guest: &mut G,
+    ) -> Result<Created, AreaError> {
+        if matches!(placing, Some(Placing::Screen(_))) {
+            self.take_screen_place()?;
+        }
+        self.make_area_in(request, placing, guest)
+    }
+
+    fn make_area_in<G: Guest + ?Sized>(
+        &mut self,
+        request: &Create<'_>,
+        placing: Option<Placing<'_>>,
         guest: &mut G,
     ) -> Result<Created, AreaError> {
         let access = Self::check_flags(request)?;
@@ -350,15 +442,29 @@ impl Memory {
             return Err(AreaError::NotAllMoved);
         }
         let mut flags = normalised(AreaFlags(request.flags));
-        let (copies, base) = self.copies(request, flags);
-        // A sparse area's or a pool's pages lie from its base, never below.
-        if copies == Copies::Below && (flags.has(AreaFlags::SPARSE) || flags.has(AreaFlags::PMP)) {
-            return Err(AreaError::BadDynamicAreaOptions);
-        }
+        let (copies, base) = Self::copies(request, flags, placing);
         let mut max = self.area_max(request, flags);
-        if let (Copies::Below, Some(range)) = (copies, &self.layout.screen) {
-            flags.0 &= !AreaFlags::DOUBLY_MAPPED;
-            max = max.min(range.end - range.start);
+        match placing {
+            // A kept place holds one copy, up from its start.
+            Some(Placing::Kept(_)) if flags.has(AreaFlags::DOUBLY_MAPPED) => {
+                return Err(AreaError::BadDynamicAreaOptions);
+            }
+            // A screen's pages lie page by page about its place.
+            Some(Placing::Screen(_))
+                if flags.has(AreaFlags::SPARSE) || flags.has(AreaFlags::PMP) =>
+            {
+                return Err(AreaError::BadDynamicAreaOptions);
+            }
+            Some(Placing::Kept(place)) => max = max.min(place.end - place.start),
+            // A screen reserves its place whole, whatever the guest's RAM.
+            Some(Placing::Screen(place)) => {
+                max = place.most();
+                flags.0 = match place {
+                    ScreenPlace::Doubled(_) => flags.0 | AreaFlags::DOUBLY_MAPPED,
+                    ScreenPlace::Machine(_) => flags.0 & !AreaFlags::DOUBLY_MAPPED,
+                };
+            }
+            None => {}
         }
         // An initial size past the most it may reach is refused as its grow
         // would refuse it, before anything is reserved.
@@ -415,36 +521,49 @@ impl Memory {
             }
         };
         let number = self.areas.area_at(key).map_or(0, |area| area.number);
-        let undo = |memory: &mut Self, error: AreaError| {
-            // Guest code run on the way may have removed it already.
-            if memory.areas.area_at(key).is_some() {
-                memory.discard_pages(key.id);
-                memory.unlink(key.id);
+        if let Err(error) = self.fill(key, size, flags, guest) {
+            // Guest code run on the way may have removed it already; the
+            // handler that refused is not asked again.
+            if self.areas.area_at(key).is_some() {
+                self.discard_pages(key.id);
+                self.unlink(key.id);
             }
-            Err(error)
-        };
-        if size != 0 {
-            if let Err(failure) = self.grow_area(key, size, false, guest) {
-                // The handler that refused is not asked again.
-                return undo(self, failure.error);
-            }
-        }
-        if self.areas.area_at(key).is_none() {
-            return Err(AreaError::BadDynamicArea);
-        }
-        if sparse && self.make_sparse(key.id).is_err() {
-            return undo(self, AreaError::CantAllocateArea);
-        }
-        if flags.has(AreaFlags::SHRINKABLE) {
-            if self.areas.shrinkable.try_reserve(1).is_err() {
-                return undo(self, AreaError::CantAllocateArea);
-            }
-            self.areas.shrinkable.push(key.id);
+            return Err(error);
         }
         guest.service(self, Service::DynamicAreaCreate { area: number });
         self.areas.note(number, signature::CREATED);
         let base = self.areas.area_at(key).map_or(base, Area::reported_base);
         Ok(Created { number, base, max })
+    }
+
+    /// Grows the area just linked as `key` to its initial `size` and enrols
+    /// it where its `flags` ask; on failure its maker removes it.
+    fn fill<G: Guest + ?Sized>(
+        &mut self,
+        key: Key,
+        size: u32,
+        flags: AreaFlags,
+        guest: &mut G,
+    ) -> Result<(), AreaError> {
+        if size != 0 {
+            self.grow_area(key, size, false, guest)
+                .map_err(|failure| failure.error)?;
+        }
+        if self.areas.area_at(key).is_none() {
+            return Err(AreaError::BadDynamicArea);
+        }
+        if flags.has(AreaFlags::SPARSE) {
+            self.make_sparse(key.id)
+                .map_err(|_| AreaError::CantAllocateArea)?;
+        }
+        if flags.has(AreaFlags::SHRINKABLE) {
+            self.areas
+                .shrinkable
+                .try_reserve(1)
+                .map_err(|_| AreaError::CantAllocateArea)?;
+            self.areas.shrinkable.push(key.id);
+        }
+        Ok(())
     }
 
     /// Makes one of the kernel's own areas — the system heap or the RMA —
@@ -479,22 +598,11 @@ impl Memory {
             .checked_next_multiple_of(PAGE_SIZE)
             .filter(|&size| size <= max)
             .ok_or(AreaError::NotAllMoved)?;
-        let reserved = u64::from(range.start)..u64::from(range.end);
-        self.areas
-            .reserved
-            .try_reserve(1)
-            .map_err(|_| AreaError::CantAllocateArea)?;
+        let reserved = span(&range);
+        self.may_take(&reserved)?;
         self.mmu
             .reserve(Table::Global, range.clone())
             .map_err(|_| AreaError::CantAllocateLevel2)?;
-        let kept = self
-            .areas
-            .reserved
-            .get(reserved.start)
-            .is_some_and(|(_, &owner)| owner == KERNEL);
-        if kept {
-            self.areas.reserved.remove(reserved.start);
-        }
         let made = Made {
             max,
             base: range.start,
@@ -503,17 +611,12 @@ impl Memory {
             access,
             handler: Some(handler),
             shape: Shape::Pages(alloc::vec::Vec::new()),
-            reserved: reserved.clone(),
+            reserved,
         };
         let key = match self.link(&request, made) {
             Ok(key) => key,
             Err(error) => {
                 self.mmu.unreserve(Table::Global, range);
-                if kept {
-                    // Room was made and the range vacated above, so the
-                    // layout's hold is given back without fail.
-                    let _ = self.areas.reserved.insert(reserved, KERNEL);
-                }
                 return Err(error);
             }
         };
@@ -573,13 +676,20 @@ impl Memory {
             })
             .and_then(|_| {
                 if made.reserved.is_empty() {
-                    Ok(())
-                } else {
-                    areas
-                        .reserved
-                        .insert(made.reserved.clone(), id)
-                        .map_err(|_| AreaError::OverlappingAreas)
+                    return Ok(());
                 }
+                let held = areas
+                    .reserved
+                    .get_mut(made.reserved.start)
+                    .filter(|(held, holder)| *held == made.reserved && **holder == KERNEL);
+                if let Some((_, holder)) = held {
+                    *holder = id;
+                    return Ok(());
+                }
+                areas
+                    .reserved
+                    .insert(made.reserved.clone(), id)
+                    .map_err(|_| AreaError::OverlappingAreas)
             });
         if let Err(error) = entered {
             areas.numbers.remove(&number);
@@ -602,6 +712,7 @@ impl Memory {
             sequence,
             reserved: made.reserved,
             shape: made.shape,
+            parking: Parking::Live,
         };
         match areas.entries.get_mut(id as usize) {
             Some(slot) => *slot = Some(area),
@@ -614,7 +725,7 @@ impl Memory {
     }
 
     /// Takes an area out of every table, its number and its tables free.
-    fn unlink(&mut self, id: Id) {
+    pub(super) fn unlink(&mut self, id: Id) {
         let Some(area) = self
             .areas
             .entries
@@ -624,21 +735,26 @@ impl Memory {
             return;
         };
         let reserved = area.reserved.clone();
-        if !reserved.is_empty() {
+        // One taken off its place holds no reservation of its own.
+        if !reserved.is_empty() && area.parking != Parking::Evicted {
             self.mmu.unreserve(Table::Global, addresses(&reserved));
-            if self
-                .areas
-                .reserved
-                .get(reserved.start)
-                .is_some_and(|(_, &owner)| owner == id)
-            {
-                self.areas.reserved.remove(reserved.start);
+            let layout_holds = self.layout_holds().contains(&reserved);
+            match self.areas.reserved.get_mut(reserved.start) {
+                Some((_, holder)) if *holder == id && layout_holds => *holder = KERNEL,
+                Some((_, holder)) if *holder == id => {
+                    self.areas.reserved.remove(reserved.start);
+                }
+                _ => {}
             }
         }
-        self.areas.numbers.remove(&area.number);
-        self.areas
-            .names
-            .remove(&name_key(area.title.as_slice(), area.sequence));
+        // One set aside gave its number and title up when it was.
+        if self.areas.numbers.get(&area.number) == Some(&id) {
+            self.areas.numbers.remove(&area.number);
+        }
+        let name = name_key(area.title.as_slice(), area.sequence);
+        if self.areas.names.get(&name) == Some(&id) {
+            self.areas.names.remove(&name);
+        }
         self.areas.shrinkable.retain(|&other| other != id);
         if self.areas.free_ids.try_reserve(1).is_ok() {
             self.areas.free_ids.push(id);
@@ -649,20 +765,25 @@ impl Memory {
     }
 
     /// Unmaps and frees every page of an area laid out page by page, asking
-    /// no handler.
-    fn discard_pages(&mut self, id: Id) {
+    /// no handler: one taken off its place lets go of the frames it held
+    /// unmapped.
+    pub(super) fn discard_pages(&mut self, id: Id) {
         let Some(area) = self.areas.area_mut(id) else {
             return;
         };
-        let (base, copies) = (area.base, area.copies);
+        let (base, copies, evicted) = (area.base, area.copies, area.parking == Parking::Evicted);
         let Shape::Pages(list) = &mut area.shape else {
             return;
         };
         let pages = core::mem::take(list);
         let count = u32::try_from(pages.len()).unwrap_or(0);
         for (index, &frame) in (0u32..).zip(&pages) {
-            for address in copies.places(base, count, index).into_iter().flatten() {
-                let _ = self.mmu.unmap(Table::Global, address);
+            if evicted {
+                let _ = self.mmu.release(frame);
+            } else {
+                for address in copies.places(base, count, index).into_iter().flatten() {
+                    let _ = self.mmu.unmap(Table::Global, address);
+                }
             }
             self.pages.free(frame);
         }

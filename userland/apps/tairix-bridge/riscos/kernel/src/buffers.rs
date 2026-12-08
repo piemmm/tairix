@@ -187,6 +187,7 @@ pub(crate) static BUFFER_MANAGER: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[service_routine],
+    leaves_frames: false,
     vectors: &[
         VectorDefault {
             vector: vectors::INS,

@@ -1095,14 +1095,6 @@ const AUTOLOAD_TERMINAL_COMMAND: &str = tairix_test_autoload_input_qemu_aarch64:
 /// (`plans/PTY.md`), so the `Ctrl-C` is never sent before the job exists.
 const AUTOLOAD_CTRL_C_ARM_MARKER: &str = tairix_test_autoload_input_qemu_aarch64::CTRL_C_ARM_MARKER;
 
-/// Guest marker gating the terminal command typing: the terminal window
-/// first becomes the focused key recipient (first app-ward delivery to the
-/// second distinct window port). Gating on this, not a delivery count the
-/// files window satisfies before the terminal exists, keeps the typed
-/// command from racing ahead of the terminal-focus click.
-const AUTOLOAD_TERMINAL_FOCUSED_MARKER: &str =
-    tairix_test_autoload_input_qemu_aarch64::TERMINAL_FOCUSED_MARKER;
-
 /// The pty Ctrl-C recovery keys the vertical types once the `sleep` spawn
 /// has armed the step (the shared contract): a `Ctrl-C` (the `\u{3}` ETX
 /// byte the runner sends as the QEMU `ctrl-c` chord, which the terminal
@@ -1848,15 +1840,11 @@ const fn autoload_dialogue(armed: u32) -> [TypedStep; 4] {
     [
         TypedStep::text(AUTOLOAD_INPUT_KEY_MARKER, armed, UNLOCK_PASSPHRASE_LINE),
         TypedStep::text(GREETER_READY_MARKER, 1, GREETER_LOGIN_DIALOGUE),
-        // AW4 terminal stage: type the shell command once the terminal
-        // gains focus (its spawn is the PASS gate's round-trip witness).
-        // Gated on the guest focus marker, not a raw count the files
-        // window satisfies before the terminal exists.
-        TypedStep::text(
-            AUTOLOAD_TERMINAL_FOCUSED_MARKER,
-            1,
-            AUTOLOAD_TERMINAL_COMMAND,
-        ),
+        // AW4 terminal stage: type the shell command once the session shows
+        // the terminal's first frame, the second window it shows: the first
+        // present that put it on screen gave it the keyboard. Its spawn is
+        // the PASS gate's round-trip witness.
+        TypedStep::text(WINDOW_SHOWN_MARKER, 2, AUTOLOAD_TERMINAL_COMMAND),
         // The pty Ctrl-C job-control step (`plans/PTY.md`): held behind
         // the guest's sleep-load marker so the `Ctrl-C` is never sent
         // before the job exists. It interrupts the foreground `sleep` and
@@ -7424,11 +7412,11 @@ static TESTS: &[QemuTest] = &[
     // reserved window rendezvous, and the endpoint's first *reply* on
     // serial gates the in-window click. From there every stage is keyed on
     // the kernel/ipc `MessageDelivered` records the desktop's app-ward
-    // event deliveries emit — the shared interaction contract in the test
-    // crate's lib target: the window's first present focuses it (delivery
-    // 2), the pointer's first delivery once it is on screen (delivery 3)
-    // keys the second screendump (the served window on the desktop), and
-    // the next (delivery 4) is the wake boundary the terminal stage gates
+    // event deliveries emit, counted from the session's announcement that
+    // the window's first frame is on screen — the shared interaction
+    // contract in the test crate's lib target: the pointer's first delivery
+    // after it keys the second screendump (the served window on the
+    // desktop), and the next is the wake boundary the terminal stage gates
     // on, behind a handshake click held while the second dump is pending.
     //
     // AW4 then takes the run into the windowed terminal: keyed on the
@@ -7438,10 +7426,9 @@ static TESTS: &[QemuTest] = &[
     // T5) and then the popup's "Terminal" entry (spawning the terminal
     // bundle, which spawns the user's shell over one kernel pseudo-terminal
     // — `plans/PTY.md` — and serves its window at the second cascade slot);
-    // the third window-frame map (the terminal's create) gates the
-    // terminal-window click, after which the runner types `sleep 3600` +
-    // Enter at the seat keyboard once the guest's terminal-focus marker
-    // appears. The guest PASS gate latches the load gate's load of
+    // the session's second first-frame announcement, the terminal's, gates
+    // the terminal-window click and the typing of `sleep 3600` + Enter at
+    // the seat keyboard, the first present having given it the keyboard. The guest PASS gate latches the load gate's load of
     // `/System/Commands/sleep.app` — `sleep` is loaded only by the shell running
     // the typed command, so this witness is uniquely attributable (no
     // fragile delivery count), and it proves the whole keyboard → session →

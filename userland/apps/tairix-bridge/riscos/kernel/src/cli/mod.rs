@@ -158,7 +158,32 @@ impl Os<'_> {
     ///
     /// The command's error.
     pub fn perform_line(&mut self, line: &[u8]) -> Result<(), Fail> {
-        self.with_text(line, b'\r', Os::command_line)
+        self.with_line(line, b'\r', Os::command_line)
+    }
+
+    /// Runs `work` with `line` and its terminator `end` in a node of the
+    /// system heap, at the address `work` is given, as RISC OS keeps a line
+    /// it runs: a Utility the line runs reads its parameters there in User
+    /// mode, which the supervisor stack is closed to.
+    ///
+    /// # Errors
+    ///
+    /// "System heap full", the fault writing the line meets, or what `work`
+    /// fails with.
+    pub fn with_line<T>(
+        &mut self,
+        line: &[u8],
+        end: u8,
+        work: impl FnOnce(&mut Self, u32) -> Result<T, Fail>,
+    ) -> Result<T, Fail> {
+        let length = len32(line.len());
+        let node = self.system_node(length.saturating_add(1))?;
+        let done = self
+            .write_bytes(node, line)
+            .and_then(|()| self.write_byte(node.wrapping_add(length), end))
+            .and_then(|()| work(self, node));
+        self.free_system_node(node);
+        done
     }
 
     fn interpret(&mut self, address: u32) -> Result<(), Fail> {

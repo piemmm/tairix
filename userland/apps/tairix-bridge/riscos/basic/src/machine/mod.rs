@@ -93,6 +93,8 @@ pub(crate) mod flag {
     pub(crate) const ASSEMBLING: u32 = 1 << 6;
     /// The next assembler statement began directly after a colon or `[`.
     pub(crate) const LABEL_FIELD: u32 = 1 << 7;
+    /// An error the error handler took is being dealt with.
+    pub(crate) const RAISING: u32 = 1 << 8;
 }
 
 /// Why the machine stopped a statement.
@@ -211,26 +213,27 @@ pub(crate) struct Machine<'o, 'a> {
 impl<'o, 'a> Machine<'o, 'a> {
     /// The machine as the workspace leaves it.
     pub(crate) fn load(os: &'o mut Os<'a>) -> Step<Self> {
-        let flags = os.read_word(reg::FLAGS.at())?;
+        let flags = os.as_caller().read_word(reg::FLAGS.at())?;
         let dialect = if flags & flag::BASIC64 == 0 {
             Dialect::V
         } else {
             Dialect::VI
         };
         let fpsr = os.fpsr();
-        let mode = Mode::of(os.read_word(reg::MODE.at())?).ok_or(Error::StackCorrupt)?;
+        let mode =
+            Mode::of(os.as_caller().read_word(reg::MODE.at())?).ok_or(Error::StackCorrupt)?;
         let machine = Self {
             arith: Arith::new(dialect, fpsr),
             mode,
-            ptr: os.read_word(reg::PTR.at())?,
-            line: os.read_word(reg::LINE.at())?,
-            sp: os.read_word(reg::SP.at())?,
+            ptr: os.as_caller().read_word(reg::PTR.at())?,
+            line: os.as_caller().read_word(reg::LINE.at())?,
+            sp: os.as_caller().read_word(reg::SP.at())?,
             flags,
-            himem: os.read_word(ws::HIMEM.at())?,
-            fsa: os.read_word(ws::FSA.at())?,
-            lomem: os.read_word(ws::LOMEM.at())?,
-            page: os.read_word(ws::PAGE.at())?,
-            top: os.read_word(ws::TOP.at())?,
+            himem: os.as_caller().read_word(ws::HIMEM.at())?,
+            fsa: os.as_caller().read_word(ws::FSA.at())?,
+            lomem: os.as_caller().read_word(ws::LOMEM.at())?,
+            page: os.as_caller().read_word(ws::PAGE.at())?,
+            top: os.as_caller().read_word(ws::TOP.at())?,
             os,
         };
         Ok(machine)
@@ -238,11 +241,15 @@ impl<'o, 'a> Machine<'o, 'a> {
 
     /// The registers written back, as the next slice loads them.
     pub(crate) fn save(&mut self) -> Step {
-        self.os.write_word(reg::MODE.at(), self.mode as u32)?;
-        self.os.write_word(reg::PTR.at(), self.ptr)?;
-        self.os.write_word(reg::LINE.at(), self.line)?;
-        self.os.write_word(reg::SP.at(), self.sp)?;
-        self.os.write_word(reg::FLAGS.at(), self.flags)?;
+        self.os
+            .as_caller()
+            .write_word(reg::MODE.at(), self.mode as u32)?;
+        self.os.as_caller().write_word(reg::PTR.at(), self.ptr)?;
+        self.os.as_caller().write_word(reg::LINE.at(), self.line)?;
+        self.os.as_caller().write_word(reg::SP.at(), self.sp)?;
+        self.os
+            .as_caller()
+            .write_word(reg::FLAGS.at(), self.flags)?;
         let fpsr = self.arith.fpsr();
         self.os.set_fpsr(fpsr);
         Ok(())
@@ -294,14 +301,14 @@ impl<'o, 'a> Machine<'o, 'a> {
 
     /// The byte at `at`.
     pub(crate) fn byte_at(&mut self, at: u32) -> Step<u8> {
-        Ok(self.os.read_byte(at)?)
+        Ok(self.os.as_caller().read_byte(at)?)
     }
 
     /// `length` bytes of memory from `at`, copied for the interpreter to
     /// read: BASIC's own "No room" where the host cannot hold them.
     pub(crate) fn copied(&mut self, at: u32, length: usize) -> Step<Vec<u8>> {
         let mut bytes = tairix_util::fallible::zeroed(length).ok_or(Error::NoRoom)?;
-        self.os.read_bytes(at, &mut bytes)?;
+        self.os.as_caller().read_bytes(at, &mut bytes)?;
         Ok(bytes)
     }
 
@@ -389,7 +396,7 @@ impl<'o, 'a> Machine<'o, 'a> {
         let at = self.room(length).map_err(|_| full)?;
         self.os
             .write_word(at, Header::long(Kind::LocalBlock, aux))?;
-        self.os.write_word(at + 4, length)?;
+        self.os.as_caller().write_word(at + 4, length)?;
         self.sp = at;
         Ok(at + crate::stack::LONG_HEADER)
     }
@@ -403,8 +410,10 @@ impl<'o, 'a> Machine<'o, 'a> {
             .filter(|&length| length <= crate::stack::SHORT_MOST)
             .ok_or(Error::StackCorrupt)?;
         let at = self.room(length)?;
-        self.os.write_word(at, Header::word(kind, aux, length))?;
-        self.os.write_words(at + 4, words)?;
+        self.os
+            .as_caller()
+            .write_word(at, Header::word(kind, aux, length))?;
+        self.os.as_caller().write_words(at + 4, words)?;
         self.sp = at;
         Ok(())
     }
@@ -419,10 +428,10 @@ impl<'o, 'a> Machine<'o, 'a> {
         if at >= self.himem {
             return Ok(None);
         }
-        let word = self.os.read_word(at)?;
+        let word = self.os.as_caller().read_word(at)?;
         let header = Header::of(word, || -> Step<u32> {
             let next = at.checked_add(4).ok_or(Error::StackCorrupt)?;
-            Ok(self.os.read_word(next)?)
+            Ok(self.os.as_caller().read_word(next)?)
         })?
         .ok_or(Error::StackCorrupt)?;
         if at
@@ -445,7 +454,7 @@ impl<'o, 'a> Machine<'o, 'a> {
         if carried < words.len() {
             return Err(Error::StackCorrupt.into());
         }
-        self.os.read_words(self.sp + 4, words)?;
+        self.os.as_caller().read_words(self.sp + 4, words)?;
         self.sp += header.length;
         Ok(header)
     }
@@ -459,12 +468,12 @@ impl<'o, 'a> Machine<'o, 'a> {
 
     /// The `n`th word after the header of the record at `at`.
     pub(crate) fn record_word(&mut self, at: u32, n: u32) -> Step<u32> {
-        Ok(self.os.read_word(at + 4 + 4 * n)?)
+        Ok(self.os.as_caller().read_word(at + 4 + 4 * n)?)
     }
 
     /// Sets the `n`th word after the header of the record at `at`.
     pub(crate) fn set_record_word(&mut self, at: u32, n: u32, value: u32) -> Step {
-        Ok(self.os.write_word(at + 4 + 4 * n, value)?)
+        Ok(self.os.as_caller().write_word(at + 4 + 4 * n, value)?)
     }
 
     // Values on the stack.
@@ -488,7 +497,7 @@ impl<'o, 'a> Machine<'o, 'a> {
         let at = self.room(record)?;
         self.os
             .write_word(at, Header::word(Kind::Str, text.len(), record))?;
-        self.os.write_bytes(at + 4, text.as_bytes())?;
+        self.os.as_caller().write_bytes(at + 4, text.as_bytes())?;
         self.sp = at;
         Ok(())
     }
@@ -514,8 +523,10 @@ impl<'o, 'a> Machine<'o, 'a> {
                 let length = usize::from(header.aux);
                 let os = &mut *self.os;
                 let mut read = Ok(());
-                text.extend(length, |room| read = os.read_bytes(at + 4, room))
-                    .ok_or(Error::StackCorrupt)?;
+                text.extend(length, |room| {
+                    read = os.as_caller().read_bytes(at + 4, room);
+                })
+                .ok_or(Error::StackCorrupt)?;
                 read?;
                 Ok(Value::Str(text))
             }
@@ -569,11 +580,13 @@ impl<'o, 'a> Machine<'o, 'a> {
     /// The escape flag checked: "Escape" if it is set, the condition
     /// acknowledged.
     pub(crate) fn check_escape(&mut self) -> Step {
-        let word = self.os.read_word(ws::ESCWORD.at())?;
+        let word = self.os.as_caller().read_word(ws::ESCWORD.at())?;
         if word & ws::ESCAPE == 0 {
             return Ok(());
         }
-        self.os.write_word(ws::ESCWORD.at(), word & !ws::ESCAPE)?;
+        self.os
+            .as_caller()
+            .write_word(ws::ESCWORD.at(), word & !ws::ESCAPE)?;
         let mut regs = tairix_riscos_kernel::os::Regs::default();
         regs.r[0] = tairix_riscos_kernel::input::ACKNOWLEDGE_ESCAPE;
         self.os.perform(

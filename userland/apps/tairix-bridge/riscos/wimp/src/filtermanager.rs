@@ -98,6 +98,7 @@ pub(crate) static FILTER_MANAGER: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[pre, post, copy, rectangle, post_rectangle, post_icon],
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: None,

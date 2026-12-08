@@ -951,3 +951,41 @@ fn a_privileged_caller_s_overflow_is_an_uncaught_trap_error_at_once() {
     assert_eq!(number, 0x80_0E01);
     assert!(text.contains("stack could not"), "{text}");
 }
+
+/// A routine called with known callee-saved registers, then the ten words
+/// below SP copied out.
+const FRAME_LEFT: &str = r"
+MOV r4, #&44
+MOV r5, #&55
+MOV r6, #&66
+MOV r7, #&77
+MOV r8, #&88
+STR r13, [r11, #0]
+ADR r0, back
+STR r0, [r11, #4]
+STR r9, [r11, #8]
+STR r11, [r11, #12]
+BL kvec+4*8
+.back SUB r0, r13, #40
+ADD r3, r11, #16
+MOV r1, #0
+.fr LDR r2, [r0, r1]
+STR r2, [r3, r1]
+ADD r1, r1, #4
+CMP r1, #40
+BLT fr
+B tail
+";
+
+#[test]
+fn a_library_routine_leaves_its_prologue_s_frame_below_the_caller_s_stack() {
+    let probe = run(&Build::plain(FRAME_LEFT));
+    let [sp, back, statics, fp] = [0, 4, 8, 12].map(|at| probe.out(at));
+    let frame: Vec<u32> = (0..10).map(|n| probe.out(16 + 4 * n)).collect();
+    assert_eq!(
+        frame[..9],
+        [0x44, 0x55, 0x66, 0x77, 0x88, statics, fp, sp, back],
+        "the caller's v1 to v6, FP, SP and LR, as a prologue stores them"
+    );
+    assert_ne!(frame[9], 0, "the routine's own PC");
+}

@@ -40,6 +40,7 @@ static RELAYING: crate::module::Builtin = crate::module::Builtin {
     finalise: None,
     start: None,
     routines: &[],
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: None,

@@ -14,7 +14,7 @@ use common::{
 use tairix_riscos_filing::session::{command, Session};
 use tairix_riscos_kernel::desktop::DesktopScreen;
 use tairix_riscos_kernel::swi::os::{
-    PLOT, READ_MODE_VARIABLE, READ_VDU_VARIABLES, SPRITE_OP, WRITE_C,
+    PLOT, READ_MODE_VARIABLE, READ_POINT, READ_VDU_VARIABLES, SPRITE_OP, WRITE_C,
 };
 use tairix_riscos_kernel::swi::{font, wimp};
 
@@ -996,6 +996,250 @@ fn a_redraw_is_drawn_at_the_screen_s_coordinates_whatever_draws_it() {
     assert_eq!(pixel(&mut s, 152, 90), GREY, "a pixel wide");
 }
 
+/// A task writing straight into the screen's memory in a rectangle it was
+/// given draws in its window: the memory holds its window's pixels as the
+/// rectangle begins, whatever was drawn there before, the drivers read back
+/// what it wrote, and the rectangle goes into the window as drawn, as on RISC
+/// OS 5.30, which draws a redraw on the screen itself.
+#[test]
+fn a_task_writing_the_screen_s_memory_in_its_rectangle_draws_in_its_window() {
+    const ASKED: u32 = 0xA300;
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    s.kernel
+        .os()
+        .write_words(ASKED, &[148, 6, u32::MAX])
+        .expect("the list");
+    swi(&mut s, READ_VDU_VARIABLES, &[ASKED, ASKED + 64]).expect("read");
+    let mut read = [0u32; 2];
+    s.kernel
+        .os()
+        .read_words(ASKED + 64, &mut read)
+        .expect("the values");
+    let [start, line] = read;
+    let desktop = s.kernel.os().desktop_screen();
+    assert_eq!(
+        line,
+        desktop.width * 4,
+        "the screen's line, not the window's"
+    );
+    let (x, y) = (5, 50);
+    let pixels = |units: i32| u32::try_from(units >> desktop.eig).unwrap();
+    let at =
+        start + (desktop.height - pixels(VISIBLE[3]) + y) * line + (pixels(VISIBLE[0]) + x) * 4;
+    s.kernel
+        .os()
+        .write_word(at, WHITE)
+        .expect("another window's pixel there");
+    let mut update = vec![handle];
+    update.extend([0, -300, 400, 0].map(i32::cast_unsigned));
+    s.kernel
+        .os()
+        .write_words(BLOCK, &update)
+        .expect("the block");
+    assert_eq!(
+        swi(&mut s, wimp::UPDATE_WINDOW, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(MORE)
+    );
+    assert_eq!(
+        s.kernel.os().read_word(at),
+        Ok(GREY),
+        "its window's pixel there"
+    );
+    s.kernel.os().write_word(at, RED).expect("written");
+    assert_eq!(seen(&mut s, (x, y)), RED, "read back through the drivers");
+    assert_eq!(
+        swi(&mut s, wimp::GET_RECTANGLE, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(0)
+    );
+    assert_eq!(pixel(&mut s, x, y), RED, "in its window");
+    assert_eq!(pixel(&mut s, x + 1, y), GREY, "and nothing beside it");
+}
+
+/// The graphics window and origin, in the screen's pixels and OS units.
+fn windowed(s: &mut Session) -> [i32; 6] {
+    const ASKED: u32 = 0xA300;
+    s.kernel
+        .os()
+        .write_words(ASKED, &[128, 129, 130, 131, 136, 137, u32::MAX])
+        .expect("the list");
+    swi(s, READ_VDU_VARIABLES, &[ASKED, ASKED + 64]).expect("read");
+    let mut read = [0u32; 6];
+    s.kernel
+        .os()
+        .read_words(ASKED + 64, &mut read)
+        .expect("the values");
+    read.map(u32::cast_signed)
+}
+
+/// Each rectangle's graphics window counts from the task's origin, as
+/// `VDU 24` does, so one after the task moved the origin stands moved with
+/// it; a loop's end leaves the graphics window the whole screen and the
+/// origin its corner, as RISC OS 5.30 was probed leaving them.
+#[test]
+fn a_loop_s_windows_follow_the_origin_and_its_end_puts_both_back() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    for forced in [[0, -100, 100, 0], [200, -300, 400, -200]] {
+        let mut words = vec![handle];
+        words.extend(forced.map(i32::cast_unsigned));
+        swi(&mut s, wimp::FORCE_REDRAW, &words).expect("forced");
+    }
+    s.kernel
+        .os()
+        .write_words(BLOCK, &[handle])
+        .expect("the block");
+    assert_eq!(
+        swi(&mut s, wimp::REDRAW_WINDOW, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(MORE)
+    );
+    assert_eq!(windowed(&mut s), [100, 200, 149, 249, 0, 0], "the first");
+    for byte in [29, 100, 0, 100, 0] {
+        swi(&mut s, WRITE_C, &[byte]).expect("the origin moved");
+    }
+    assert_eq!(
+        swi(&mut s, wimp::GET_RECTANGLE, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(MORE)
+    );
+    assert_eq!(
+        windowed(&mut s),
+        [250, 150, 349, 199, 100, 100],
+        "the second, moved with the origin"
+    );
+    assert_eq!(
+        swi(&mut s, wimp::GET_RECTANGLE, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(0)
+    );
+    let desktop = s.kernel.os().desktop_screen();
+    let [width, height] = [desktop.width, desktop.height].map(|n| i32::try_from(n).unwrap());
+    assert_eq!(windowed(&mut s), [0, 0, width - 1, height - 1, 0, 0]);
+}
+
+/// A task that switched output to a sprite of its own before a loop draws
+/// each rectangle there, as RISC OS draws wherever output goes, and its
+/// window keeps what it showed.
+#[test]
+fn a_loop_with_output_switched_to_a_sprite_draws_there() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    with_sprites(&mut s);
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    let sprite_pixel = |s: &mut Session| {
+        named(s, b"eight");
+        swi(s, SPRITE_OP, &[0x100 + 41, AREA, NAME_AT, 0, 0])
+            .expect("read")
+            .r[5]
+    };
+    let before = sprite_pixel(&mut s);
+    named(&mut s, b"eight");
+    let switched = swi(&mut s, SPRITE_OP, &[0x100 + 60, AREA, NAME_AT, 0]).expect("switched");
+    let mut update = vec![handle];
+    update.extend([0, -300, 400, 0].map(i32::cast_unsigned));
+    s.kernel
+        .os()
+        .write_words(BLOCK, &update)
+        .expect("the block");
+    assert_eq!(
+        swi(&mut s, wimp::UPDATE_WINDOW, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(MORE)
+    );
+    swi(&mut s, wimp::SET_COLOUR, &[behind(11)]).expect("red behind");
+    swi(&mut s, WRITE_C, &[16]).expect("cleared");
+    assert_eq!(
+        swi(&mut s, wimp::GET_RECTANGLE, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(0)
+    );
+    swi(&mut s, SPRITE_OP, &switched.r[..4]).expect("switched back");
+    assert_ne!(sprite_pixel(&mut s), before, "drawn into the sprite");
+    assert_eq!(pixel(&mut s, 5, 50), GREY, "the window as it was");
+}
+
+/// A task in a mode of its own whose output is switched to a sprite keeps
+/// it there through a loop: the desktop's mode, which the loop gives a task
+/// drawing on the screen, is no business of output going elsewhere.
+#[test]
+fn a_task_in_its_own_mode_drawing_into_a_sprite_keeps_its_output_there() {
+    const ASKED: u32 = 0xA300;
+    // `ScreenStart` and `Log2BPP`: where output goes and its depth.
+    let output = |s: &mut Session| {
+        s.kernel
+            .os()
+            .write_words(ASKED, &[148, 9, u32::MAX])
+            .expect("the list");
+        swi(s, READ_VDU_VARIABLES, &[ASKED, ASKED + 64]).expect("read");
+        let mut read = [0u32; 2];
+        s.kernel
+            .os()
+            .read_words(ASKED + 64, &mut read)
+            .expect("the values");
+        read
+    };
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    with_sprites(&mut s);
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    for byte in [22, 12] {
+        swi(&mut s, WRITE_C, &[byte]).expect("a mode of its own");
+    }
+    let own = output(&mut s);
+    named(&mut s, b"eight");
+    let switched = swi(&mut s, SPRITE_OP, &[0x100 + 60, AREA, NAME_AT, 0]).expect("switched");
+    let sprite = output(&mut s);
+    assert_ne!(sprite, own, "output in the sprite");
+    let mut update = vec![handle];
+    update.extend([0, -300, 400, 0].map(i32::cast_unsigned));
+    s.kernel
+        .os()
+        .write_words(BLOCK, &update)
+        .expect("the block");
+    assert_eq!(
+        swi(&mut s, wimp::UPDATE_WINDOW, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(MORE)
+    );
+    assert_eq!(output(&mut s), sprite, "still in the sprite");
+    assert_eq!(
+        swi(&mut s, wimp::GET_RECTANGLE, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(0)
+    );
+    swi(&mut s, SPRITE_OP, &switched.r[..4]).expect("switched back");
+    assert_eq!(output(&mut s), own, "the task's own mode as it left it");
+}
+
+/// What of a window lies off the screen is not drawn, as on RISC OS, and
+/// is asked for once the window is placed where it shows.
+#[test]
+fn what_of_a_window_lies_off_the_screen_is_drawn_once_it_is_placed_anew() {
+    const NO_BOUNDS: u32 = 1 << 6;
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED | NO_BOUNDS, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, [-200, 200, 200, 500], [0, 0], TOP);
+    assert_eq!(
+        redrawn(&mut s, handle),
+        [[0, 200, 200, 500]],
+        "its part on the screen"
+    );
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    let polled = poll(&mut s, NULLS_MASKED).expect("polled");
+    assert_eq!((polled.0, polled.1[0]), (REDRAW, handle), "asked for again");
+    assert_eq!(redrawn(&mut s, handle), [VISIBLE], "the whole of it");
+}
+
 #[test]
 fn scrolling_keeps_what_was_drawn_and_asks_only_for_what_comes_into_view() {
     let mut s = wimp_session();
@@ -1250,12 +1494,26 @@ fn at(s: &mut Session, (x, y): (u32, u32)) -> u32 {
     pixel(s, x, y)
 }
 
+/// What a task reads back of the screen at its window's pixel `(x, y)`,
+/// the window shown at [`VISIBLE`].
+fn seen(s: &mut Session, (x, y): (u32, u32)) -> u32 {
+    let eig = s.kernel.os().desktop_screen().eig;
+    let point = [
+        VISIBLE[0] + i32::try_from(x << eig).unwrap(),
+        VISIBLE[3] - i32::try_from((y + 1) << eig).unwrap(),
+    ];
+    swi(s, READ_POINT, &point.map(i32::cast_unsigned))
+        .expect("read")
+        .r[2]
+}
+
 /// A loop `number` begun on `words`, its one rectangle cleared to red as
-/// the task's drawing, then ended: the icon's pixel before and after.
+/// the task's drawing, then ended: the icon's pixel as the task found it on
+/// the screen, and as its window shows it after.
 fn drawn_over(s: &mut Session, number: u32, words: &[u32]) -> (u32, u32) {
     s.kernel.os().write_words(BLOCK, words).expect("the block");
     assert_eq!(swi(s, number, &[0, BLOCK]).map(|r| r.r[0]), Ok(MORE));
-    let before = at(s, IN_ICON);
+    let before = seen(s, IN_ICON);
     swi(s, wimp::SET_COLOUR, &[behind(11)]).expect("red behind");
     swi(s, WRITE_C, &[16]).expect("cleared");
     assert_eq!(

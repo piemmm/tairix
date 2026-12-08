@@ -101,16 +101,17 @@ pub(crate) struct Lvalue {
 }
 
 impl Machine<'_, '_> {
-    /// The value kept at `lvalue`.
+    /// The value kept at `lvalue`, read with the program's own rights, as
+    /// BASIC reads in User mode.
     pub(crate) fn read(&mut self, lvalue: Lvalue) -> Step<Value> {
         let at = lvalue.address;
         Ok(match lvalue.place {
-            Place::Byte => Value::Int(i32::from(self.os.read_byte(at)?)),
-            Place::Int => Value::Int(self.os.read_word(at)?.cast_signed()),
+            Place::Byte => Value::Int(i32::from(self.os.as_caller().read_byte(at)?)),
+            Place::Int => Value::Int(self.os.as_caller().read_word(at)?.cast_signed()),
             Place::Real => {
                 let mut bytes = [0; 8];
                 let n = self.dialect().real_bytes() as usize;
-                self.os.read_bytes(at, &mut bytes[..n])?;
+                self.os.as_caller().read_bytes(at, &mut bytes[..n])?;
                 Value::Real(self.arith.decode(&bytes))
             }
             Place::Sib => Value::Str(self.read_sib(at)?),
@@ -119,32 +120,33 @@ impl Machine<'_, '_> {
         })
     }
 
-    /// `value` kept at `lvalue`, a number converted to its place's kind.
+    /// `value` kept at `lvalue`, a number converted to its place's kind,
+    /// written with the program's own rights, as BASIC writes in User mode.
     pub(crate) fn write(&mut self, lvalue: Lvalue, value: &Value) -> Step {
         let at = lvalue.address;
         match (lvalue.place, value) {
             (Place::Sib, Value::Str(text)) => self.assign_sib(at, text),
             (Place::Dollar, Value::Str(text)) => {
-                self.os.write_bytes(at, text.as_bytes())?;
-                self.os
-                    .write_byte(at.wrapping_add(u32::from(text.len())), b'\r')?;
+                let mut program = self.os.as_caller();
+                program.write_bytes(at, text.as_bytes())?;
+                program.write_byte(at.wrapping_add(u32::from(text.len())), b'\r')?;
                 Ok(())
             }
             (Place::Sib | Place::Dollar, _) => Err(Error::NeedString.into()),
             (_, Value::Str(_)) => Err(Error::NeedNumber.into()),
             (Place::Byte, value) => {
                 let n = self.int_value(value)?;
-                Ok(self.os.write_byte(at, n.to_le_bytes()[0])?)
+                Ok(self.os.as_caller().write_byte(at, n.to_le_bytes()[0])?)
             }
             (Place::Int, value) => {
                 let n = self.int_value(value)?;
-                Ok(self.os.write_word(at, n.cast_unsigned())?)
+                Ok(self.os.as_caller().write_word(at, n.cast_unsigned())?)
             }
             (Place::Real, value) => {
                 let real = self.real_value(value)?;
                 let bytes = self.arith.encode(real);
                 let n = self.dialect().real_bytes() as usize;
-                Ok(self.os.write_bytes(at, &bytes[..n])?)
+                Ok(self.os.as_caller().write_bytes(at, &bytes[..n])?)
             }
             (Place::Array(_), _) => Err(Error::ArrayHere.into()),
         }
@@ -153,14 +155,14 @@ impl Machine<'_, '_> {
     /// The string a block at `sib` describes: four bytes of its address, a
     /// byte of its length.
     pub(crate) fn read_sib(&mut self, sib: u32) -> Step<Text> {
-        let address = self.os.read_word(sib)?;
-        let length = usize::from(self.os.read_byte(sib.wrapping_add(4))?);
+        let address = self.os.as_caller().read_word(sib)?;
+        let length = usize::from(self.os.as_caller().read_byte(sib.wrapping_add(4))?);
         let mut text = Text::EMPTY;
         let os = &mut *self.os;
         let mut read = Ok(());
         text.extend(length, |room| {
             if !room.is_empty() {
-                read = os.read_bytes(address, room);
+                read = os.as_caller().read_bytes(address, room);
             }
         })
         .ok_or(Error::StackCorrupt)?;
@@ -173,7 +175,10 @@ impl Machine<'_, '_> {
     pub(crate) fn read_dollar(&mut self, at: u32) -> Step<Text> {
         let mut text = Text::EMPTY;
         for i in 0..=STRING_MOST {
-            let b = self.os.read_byte(at.wrapping_add(super::len32(i)))?;
+            let b = self
+                .os
+                .as_caller()
+                .read_byte(at.wrapping_add(super::len32(i)))?;
             if b == b'\r' {
                 return Ok(text);
             }

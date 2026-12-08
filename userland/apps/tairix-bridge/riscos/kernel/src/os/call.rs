@@ -260,19 +260,6 @@ impl Os<'_> {
         }
     }
 
-    /// The sprite output is switched to placed on the screen with its bottom
-    /// left at `at`, in OS units: [`crate::output::VduDrivers::place`].
-    ///
-    /// # Errors
-    ///
-    /// The drivers' refusal: output on the screen itself.
-    pub fn place_output(&mut self, at: (i32, i32)) -> Result<(), super::Fail> {
-        match self.world.vdu {
-            Some(vdu) => (vdu.place)(self, at),
-            None => Ok(()),
-        }
-    }
-
     /// The current context's screen out of sight until it is next written
     /// to: [`crate::output::VduDrivers::hide`].
     pub fn hide_screen(&mut self) {

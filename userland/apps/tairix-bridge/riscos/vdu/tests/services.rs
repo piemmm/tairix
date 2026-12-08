@@ -39,6 +39,7 @@ static SPY: Builtin = Builtin {
     finalise: None,
     start: None,
     routines: &[],
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: None,

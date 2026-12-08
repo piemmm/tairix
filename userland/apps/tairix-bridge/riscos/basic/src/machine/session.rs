@@ -10,7 +10,7 @@ use super::functions::{decimal, Guest};
 use super::next::Next;
 use super::{flag, len32, Leave, Machine, Mode, Step, Trap};
 use crate::messages::Error;
-use crate::stack::Kind;
+use crate::stack::{local, Kind};
 use crate::value::{Text, Value};
 use crate::workspace::{self as ws, reg};
 
@@ -53,14 +53,16 @@ impl Machine<'_, '_> {
     /// A line typed at the prompt: a program line stored, or an immediate
     /// line run.
     pub(crate) fn typed(&mut self, length: u32, escape: bool) -> Step<Next> {
-        self.os.write_word(ws::TALLY.at(), 0)?;
+        self.os.as_caller().write_word(ws::TALLY.at(), 0)?;
         if escape {
             self.newline()?;
             return Err(Error::Escape.into());
         }
         let length = length.min(ws::LINE_ROOM - 1) as usize;
         let mut typed = [0; ws::LINE_ROOM as usize];
-        self.os.read_bytes(ws::TYPED.at(), &mut typed[..length])?;
+        self.os
+            .as_caller()
+            .read_bytes(ws::TYPED.at(), &mut typed[..length])?;
         let typed = &typed[..length];
         if let Some(number) = self.auto_line()? {
             return self.auto_typed(number, typed);
@@ -87,8 +89,10 @@ impl Machine<'_, '_> {
             return Err(Error::LineTooLong.into());
         }
         let at = ws::IMMEDIATE.at();
-        self.os.write_bytes(at, &tokens)?;
-        self.os.write_byte(at + len32(tokens.len()), b'\r')?;
+        self.os.as_caller().write_bytes(at, &tokens)?;
+        self.os
+            .as_caller()
+            .write_byte(at + len32(tokens.len()), b'\r')?;
         self.ptr = at;
         self.line = 0;
         self.mode = Mode::Statement;
@@ -97,10 +101,10 @@ impl Machine<'_, '_> {
 
     /// The line `AUTO` numbers next, while it is on.
     fn auto_line(&mut self) -> Step<Option<u16>> {
-        if self.os.read_word(reg::AUTO_STEP.at())? == 0 {
+        if self.os.as_caller().read_word(reg::AUTO_STEP.at())? == 0 {
             return Ok(None);
         }
-        Ok(u16::try_from(self.os.read_word(reg::AUTO.at())?).ok())
+        Ok(u16::try_from(self.os.as_caller().read_word(reg::AUTO.at())?).ok())
     }
 
     /// A line typed under `AUTO`: stored as line `number`, or that line
@@ -112,11 +116,12 @@ impl Machine<'_, '_> {
             .map_err(|_| Error::LineTooLong)?;
         self.warn(tokenised.warnings)?;
         self.enter_text(number, &tokens)?;
-        let next = u32::from(number).wrapping_add(self.os.read_word(reg::AUTO_STEP.at())?);
+        let next =
+            u32::from(number).wrapping_add(self.os.as_caller().read_word(reg::AUTO_STEP.at())?);
         if next > super::editor::LAST_LINE {
-            self.os.write_word(reg::AUTO_STEP.at(), 0)?;
+            self.os.as_caller().write_word(reg::AUTO_STEP.at(), 0)?;
         } else {
-            self.os.write_word(reg::AUTO.at(), next)?;
+            self.os.as_caller().write_word(reg::AUTO.at(), next)?;
         }
         self.mode = Mode::Prompt;
         Ok(Next::Moved)
@@ -185,26 +190,38 @@ impl Machine<'_, '_> {
 
     fn raise(&mut self, trap: Trap) -> Step {
         self.flags &= !(flag::ASSEMBLING | flag::LABEL_FIELD);
-        self.os.write_word(reg::AUTO_STEP.at(), 0)?;
+        let dealt = self.raise_to_handler_or_prompt(trap);
+        if dealt.is_ok() {
+            self.flags &= !flag::RAISING;
+        }
+        dealt
+    }
+
+    fn raise_to_handler_or_prompt(&mut self, trap: Trap) -> Step {
+        self.os.as_caller().write_word(reg::AUTO_STEP.at(), 0)?;
         let (number, text, from_os) = self.describe(trap)?;
         let erl = self.line_number()?;
-        self.os.write_word(reg::ERR.at(), number)?;
-        self.os.write_word(reg::ERL.at(), erl)?;
+        self.os.as_caller().write_word(reg::ERR.at(), number)?;
+        self.os.as_caller().write_word(reg::ERL.at(), erl)?;
         let block = reg::ERROR.at();
-        self.os.write_word(block, number)?;
-        self.os.write_bytes(block + 4, text.as_bytes())?;
-        self.os.write_byte(block + 4 + u32::from(text.len()), 0)?;
+        self.os.as_caller().write_word(block, number)?;
+        self.os
+            .as_caller()
+            .write_bytes(block + 4, text.as_bytes())?;
+        self.os
+            .as_caller()
+            .write_byte(block + 4 + u32::from(text.len()), 0)?;
         if from_os {
             self.flags |= flag::OS_ERROR;
         } else {
             self.flags &= !flag::OS_ERROR;
         }
-        let handler = self.os.read_word(reg::ON_ERROR.at())?;
+        let handler = self.os.as_caller().read_word(reg::ON_ERROR.at())?;
         if handler != 0 && trappable(number, from_os) {
-            let sp = self.os.read_word(reg::ON_ERROR_SP.at())?;
+            let sp = self.os.as_caller().read_word(reg::ON_ERROR_SP.at())?;
             self.unwind_to(sp)?;
             self.ptr = handler;
-            self.line = self.os.read_word(reg::ON_ERROR_LINE.at())?;
+            self.line = self.os.as_caller().read_word(reg::ON_ERROR_LINE.at())?;
             if self.line != 0 {
                 self.flags |= flag::RUNNING;
             }
@@ -256,10 +273,10 @@ impl Machine<'_, '_> {
 
     /// The number and text of the error block at `block`.
     fn os_error(&mut self, block: u32) -> Step<(u32, Text)> {
-        let number = self.os.read_word(block)?;
+        let number = self.os.as_caller().read_word(block)?;
         let mut text = Text::EMPTY;
         for i in 0..crate::value::STRING_MOST {
-            let b = self.os.read_byte(block + 4 + len32(i))?;
+            let b = self.os.as_caller().read_byte(block + 4 + len32(i))?;
             if b == 0 {
                 break;
             }
@@ -274,7 +291,7 @@ impl Machine<'_, '_> {
         while self.sp < sp {
             let header = self.top_header()?.ok_or(Error::StackCorrupt)?;
             match header.kind {
-                Kind::Local if header.aux == 1 => self.restore_local()?,
+                Kind::Local if header.aux == local::SAVED => self.restore_local()?,
                 Kind::LocalError => self.restore_local_error()?,
                 _ => {
                     self.drop_top()?;
@@ -318,13 +335,18 @@ impl Machine<'_, '_> {
     /// The generator's seed, its thirty-three bits.
     fn seed(&mut self) -> Step<u64> {
         let mut bytes = [0; 8];
-        self.os.read_bytes(reg::SEED.at(), &mut bytes[..5])?;
+        self.os
+            .as_caller()
+            .read_bytes(reg::SEED.at(), &mut bytes[..5])?;
         Ok(u64::from_le_bytes(bytes) & SEED_MASK)
     }
 
     fn set_seed(&mut self, seed: u64) -> Step {
         let bytes = (seed & SEED_MASK).to_le_bytes();
-        Ok(self.os.write_bytes(reg::SEED.at(), &bytes[..5])?)
+        Ok(self
+            .os
+            .as_caller()
+            .write_bytes(reg::SEED.at(), &bytes[..5])?)
     }
 }
 

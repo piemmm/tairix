@@ -44,6 +44,7 @@ pub(crate) static MESSAGES: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[],
+    leaves_frames: false,
     vectors: &[],
     resources: &SHARED,
     code: None,

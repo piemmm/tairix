@@ -12,6 +12,12 @@ pub(crate) const BAD_NAME: Error = Error {
     number: 0xCC,
     token: "BadName",
 };
+/// "File name '%0' not recognised": a name FileSwitch hands no filing
+/// system, as genuine RISC OS 5.30 was probed refusing one.
+pub(crate) const NOT_RECOGNISED: Error = Error {
+    number: 0xCC,
+    token: "NameNotRecognised",
+};
 /// "Filing system or path %0: not present".
 pub(crate) const NO_PREFIX: Error = Error {
     number: 0xF8,
@@ -95,6 +101,11 @@ pub(crate) fn fail(os: &mut Os<'_>, error: Error, parameters: &[&[u8]]) -> Fail 
 /// "Bad name".
 pub(crate) fn bad_name(os: &mut Os<'_>) -> Fail {
     fail(os, BAD_NAME, &[])
+}
+
+/// "File name '`name`' not recognised".
+pub(crate) fn not_recognised(os: &mut Os<'_>, name: &[u8]) -> Fail {
+    fail(os, NOT_RECOGNISED, &[name])
 }
 
 /// "Filing system or path `prefix`: not present".

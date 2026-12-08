@@ -2,22 +2,26 @@
 //! is to be drawn again is asked of its task as `Redraw_Window_Request`, or
 //! drawn by the Wimp itself for a window that redraws itself; the loops
 //! `Wimp_RedrawWindow` and `Wimp_UpdateWindow` begin and `Wimp_GetRectangle`
-//! goes on with draw each rectangle into the window's surface, the graphics
-//! window set to it and the surface placed where the window shows, so the
-//! task draws at the screen's own coordinates whatever it draws with. As
-//! RISC OS 5.30 draws each: the rectangle filter told of it, a redraw's
-//! cleared to the work area's colour, the post-rectangle filter told; the
-//! task given it; then, at its next `Wimp_GetRectangle`, the icons drawn over
-//! what it drew and the post-icon filter told.
+//! goes on with draw each rectangle on the virtual screen, as genuine RISC
+//! OS 5.30 draws them on its own: what the window's surface shows there put
+//! on the screen first, the graphics window set to it, and what was drawn
+//! kept in the surface after. What of a window lies off the screen is not
+//! drawn until it is placed anew. Each rectangle is drawn as RISC OS 5.30
+//! draws it: the rectangle filter told of it, a redraw's cleared to the work
+//! area's colour, the post-rectangle filter told; the task given it; then,
+//! at its next `Wimp_GetRectangle`, the icons drawn over what it drew and the
+//! post-icon filter told. Each rectangle's graphics window counts from the
+//! task's origin, as `VDU 24` does; a loop's end leaves both windows the
+//! whole screen and the origin its corner, as RISC OS 5.30 was probed leaving
+//! them.
 
 use tairix_riscos_kernel::desktop::coord;
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
-use tairix_riscos_kernel::swi::os::SPRITE_OP;
-use tairix_riscos_kernel::swi::sprite_op::{BY_POINTER, SWITCH_TO_SPRITE};
-use tairix_riscos_kernel::swi::X;
 
+use crate::canvas::{self, Screen};
 use crate::filter::Stage;
 use crate::rect::{Rect, Region};
+use crate::surface::Surface;
 use crate::window::{self, flag};
 
 /// The work area colour the Wimp tiles with `tile_1`.
@@ -42,8 +46,12 @@ pub(crate) struct Loop {
     given: Option<Rect>,
     /// Whether each is cleared before the task is given it.
     clears: bool,
-    /// What `OS_SpriteOp` 60 gave back, to put output back with.
-    restore: [u32; 4],
+    /// The screen each is drawn on, none while output goes elsewhere; and
+    /// the window's surface and the visible area it shows, which each is
+    /// kept in.
+    screen: Option<Screen>,
+    surface: Surface,
+    visible: Rect,
 }
 
 impl Loop {
@@ -269,15 +277,16 @@ fn begin(
         regs.r[0] = 0;
         return Ok(());
     };
-    let mut switch = Regs::default();
-    switch.r[..4].copy_from_slice(&[
-        BY_POINTER | SWITCH_TO_SPRITE,
-        surface.base,
-        surface.sprite(),
-        0,
-    ]);
-    os.perform(X | SPRITE_OP, &mut switch)?;
-    let restore = [switch.r[0], switch.r[1], switch.r[2], switch.r[3]];
+    let screen = Screen::current(os)?;
+    let bounds = canvas::bounds(os);
+    if rects
+        .rects()
+        .iter()
+        .any(|&rect| rect.intersection(bounds) != Some(rect))
+    {
+        window::with_window(os, handle, |window| window.unshown = true)?;
+        rects.clip(bounds);
+    }
     crate::with(os, |wimp| {
         wimp.redrawing = Some(Loop {
             window: handle,
@@ -285,10 +294,11 @@ fn begin(
             rects,
             given: None,
             clears,
-            restore,
+            screen,
+            surface,
+            visible,
         });
     })?;
-    os.place_output((visible.x0, visible.y0))?;
     next(os, regs, at)
 }
 
@@ -304,15 +314,19 @@ fn next(os: &mut Os<'_>, regs: &mut Regs, at: u32) -> Result<(), Fail> {
             running.given.take(),
             running.rects.take_first(),
             running.clears,
+            (running.screen, running.surface, running.visible),
         ))
     })?;
-    let Some((handle, owner, given, rect, clears)) = step else {
+    let Some((handle, owner, given, rect, clears, (screen, surface, visible))) = step else {
         regs.r[0] = 0;
         return Ok(());
     };
     if let Some(given) = given {
         crate::render::icons(os, handle, given)?;
         crate::filter::rectangle(os, Stage::Icons, handle, owner, given)?;
+        if let Some(screen) = screen {
+            canvas::keep(os, screen, surface, visible, given)?;
+        }
         crate::nest::composite_rect(os, handle, given)?;
     }
     let Some(rect) = rect else {
@@ -320,6 +334,9 @@ fn next(os: &mut Os<'_>, regs: &mut Regs, at: u32) -> Result<(), Fail> {
         regs.r[0] = 0;
         return Ok(());
     };
+    if let Some(screen) = screen {
+        canvas::show(os, screen, surface, visible, rect)?;
+    }
     crate::filter::rectangle(os, Stage::Begun, handle, owner, rect)?;
     crate::render::graphics_window(os, rect)?;
     damaged(os, handle, rect)?;
@@ -356,9 +373,8 @@ fn damaged(os: &mut Os<'_>, handle: u32, rect: Rect) -> Result<(), Fail> {
     })
 }
 
-/// Window `handle`'s background drawn in `rect`, the graphics window, output
-/// already its surface's: tiled where its colour is 1 and the pools hold
-/// `tile_1`.
+/// Window `handle`'s background drawn in `rect`, the graphics window: tiled
+/// where its colour is 1 and the pools hold `tile_1`.
 fn draw_background(os: &mut Os<'_>, handle: u32, rect: Rect) -> Result<(), Fail> {
     let (background, origin) = window::with_window(os, handle, |window| {
         (window.work_area_colour(), window.work_to_screen())
@@ -387,22 +403,24 @@ pub(crate) fn end_for(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
     Ok(())
 }
 
-/// The loop in progress, if any, ended: output put back where it was, and
-/// what a nested window drew in the rectangle it was given shown, though
-/// its icons were never drawn there, as RISC OS shows it.
+/// The loop in progress, if any, ended: what was drawn in the rectangle the
+/// task was given kept, and shown in a nested window's top-level window,
+/// though its icons were never drawn there, as RISC OS shows it; and the
+/// windows and origin as `VDU 26` leaves them, the graphics window the whole
+/// screen and the origin its corner, as RISC OS 5.30 was probed leaving them.
 pub(crate) fn end(os: &mut Os<'_>) -> Result<(), Fail> {
     let Some(running) = crate::with(os, |wimp| wimp.redrawing.take())? else {
         return Ok(());
     };
-    let mut back = Regs::default();
-    back.r[..4].copy_from_slice(&running.restore);
-    os.perform(X | SPRITE_OP, &mut back)?;
-    match running.given {
-        Some(given) if crate::with(os, |wimp| wimp.windows.get(running.window).is_some())? => {
-            crate::nest::composite_rect(os, running.window, given)
+    if let Some(given) = running.given {
+        if crate::with(os, |wimp| wimp.windows.get(running.window).is_some())? {
+            if let Some(screen) = running.screen {
+                canvas::keep(os, screen, running.surface, running.visible, given)?;
+            }
+            crate::nest::composite_rect(os, running.window, given)?;
         }
-        _ => Ok(()),
     }
+    os.write_text(&[26])
 }
 
 /// `Wimp_ForceRedraw`: R1 to R4's box of window R0, in work-area units, or

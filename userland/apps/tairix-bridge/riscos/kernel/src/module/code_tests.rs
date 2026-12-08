@@ -26,6 +26,7 @@ static CODED: Builtin = Builtin {
     finalise: None,
     start: None,
     routines: &[answers, leaves, works, stays, resumes],
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: Some(branches),

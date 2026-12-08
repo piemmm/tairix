@@ -33,6 +33,18 @@ fn untyped(os: &mut Os<'_>, name: &[u8], load: u32, exec: u32) {
     call(os, FILE, &[1, name, load, exec, 0, 0x03]).expect("addresses kept");
 }
 
+/// FileSwitch starts with the paths a program to run and a file to read
+/// are looked for along, as genuine RISC OS 5.30 was probed starting with
+/// them: the current directory then the library, and the name alone.
+#[test]
+fn fileswitch_starts_with_the_run_and_file_paths() {
+    let mut kernel = common::kernel();
+    session(&mut kernel, 0x1_0000);
+    let mut os = kernel.os();
+    assert_eq!(variable(&mut os, b"Run$Path").as_deref(), Some(&b",%."[..]));
+    assert_eq!(variable(&mut os, b"File$Path").as_deref(), Some(&b""[..]));
+}
+
 #[test]
 fn an_absolute_file_is_loaded_into_application_space_and_entered() {
     let mut kernel = common::kernel();

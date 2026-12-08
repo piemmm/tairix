@@ -27,18 +27,20 @@
 //! image, so each `MessageDelivered` is exactly one delivered
 //! `WindowEvent`, and the record's `port` field names the window it went
 //! to — which is what makes a per-window delivery ordinal attributable
-//! where a system-wide total is not:
+//! where a system-wide total is not. Only deliveries after the session
+//! announces a window's first frame on screen are counted: what reaches a
+//! window before — its slot's action, its stacking and focus reports — is the
+//! session's protocol to grow, and no stage may hang on how many there are.
 //!
 //! 1. Clicking the files slot relays its default action to the app (the first
 //!    delivery to its port), which opens a window at the user's home.
 //! 2. That window's first present maps and focuses it, and the session
-//!    reports the move app-ward at once: `Focus { focused: true }`.
-//! 3. The scripted pointer, which waits on the session's own witness that the
-//!    window's first frame is on screen, then reaches the window: the first
-//!    delivery after it is shown, on which the guest emits
-//!    [`FILES_WINDOW_ACTIVATED_MARKER`] — the served window demonstrably
-//!    exists, holds the keyboard and is on the composited desktop, keying the
-//!    second screendump.
+//!    announces its first frame on screen.
+//! 3. The scripted pointer, which waits on that announcement, then reaches
+//!    the window: the first delivery after it is shown, on which the guest
+//!    emits [`FILES_WINDOW_ACTIVATED_MARKER`] — the served window
+//!    demonstrably exists, holds the keyboard and is on the composited
+//!    desktop, keying the second screendump.
 //! 4. The next delivery to the same port is the click's own, on which the
 //!    guest emits [`FILES_HANDSHAKE_MARKER`]: the wake boundary the terminal
 //!    stage waits on (the runner holds its library-popup clicks behind it,
@@ -48,10 +50,10 @@
 //!    no app-ward delivery), its `Terminal` entry spawns the terminal
 //!    bundle through the catalog the session merged from the planted
 //!    machine store (`plans/NEW-TASKBAR.md` T5), and the terminal's first
-//!    present moves the keyboard to it: the files window is told
-//!    `Focus { focused: false }` and the terminal `Focus { focused: true }`,
-//!    the gate after which the runner types the shell command.
-//! 6. Once the terminal is focused, the runner types [`TERMINAL_COMMAND`]
+//!    present moves the keyboard to it before the session announces its
+//!    first frame on screen, the gate after which the runner types the shell
+//!    command.
+//! 6. Once the terminal is shown, the runner types [`TERMINAL_COMMAND`]
 //!    (`sleep 3600` + Enter); the terminal writes the line to the shell,
 //!    which resolves and loads the store bundle
 //!    [`TERMINAL_ROUND_TRIP_BUNDLE`] (`sleep.app`). That load — attributed
@@ -100,11 +102,10 @@ pub const TERMINAL_BAR_APP_NAME: &str = "terminal";
 /// app's, service's or session surface's traffic can advance it; test-only.
 pub const FILES_WINDOW_ACTIVATED_MARKER: &str = "AUTOLOAD files window activated";
 
-/// Deliveries to the files window's own port that
-/// [`FILES_WINDOW_ACTIVATED_MARKER`] reports: the slot's relayed action, the
-/// focus report its window's first present brings, then the scripted
-/// pointer's first delivery once the window is on screen.
-pub const FILES_ACTIVATION_DELIVERIES: u32 = 3;
+/// Deliveries to the files window's own port after its first frame was
+/// announced on screen that [`FILES_WINDOW_ACTIVATED_MARKER`] reports: the
+/// scripted pointer's first.
+pub const FILES_ACTIVATION_DELIVERIES: u32 = 1;
 
 /// Guest marker: a further delivery from the scripted clicks reached the
 /// still-focused files window. The terminal stage's library-popup clicks gate
@@ -112,17 +113,10 @@ pub const FILES_ACTIVATION_DELIVERIES: u32 = 3;
 /// frame.
 pub const FILES_HANDSHAKE_MARKER: &str = "AUTOLOAD files handshake delivered";
 
-/// Deliveries to the files window's own port that [`FILES_HANDSHAKE_MARKER`]
-/// reports: the activation's three, then the next.
-pub const FILES_HANDSHAKE_DELIVERIES: u32 = 4;
-
-/// Guest marker: the terminal window first becomes the focused key
-/// recipient (first app-ward delivery to the second distinct window port;
-/// files is first, terminal second). [`TERMINAL_COMMAND`] typing gates on
-/// this, not a delivery count, since only a delivery to the terminal's own
-/// port proves focus routed to it. Mirrors the [`CTRL_C_ARM_MARKER`]
-/// readiness handshake; test-only.
-pub const TERMINAL_FOCUSED_MARKER: &str = "AUTOLOAD terminal focused";
+/// Deliveries to the files window's own port after its first frame was
+/// announced on screen that [`FILES_HANDSHAKE_MARKER`] reports: the
+/// activation's, then the next.
+pub const FILES_HANDSHAKE_DELIVERIES: u32 = FILES_ACTIVATION_DELIVERIES + 1;
 
 /// The command the runner types into the focused terminal: a real store
 /// bundle the shell resolves and spawns as a **blocking foreground job**.

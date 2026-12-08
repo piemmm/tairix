@@ -549,9 +549,10 @@ fn root(adding: &mut Adding<'_, Dir>, app: HandedApp) -> Result<Rooted, String> 
         name: app.name,
         writable: app.writable,
     };
-    let disc = adding.add_root(given, app.node).map_err(unrooted)?;
+    let placed = adding.add_root(given, app.node).map_err(unrooted)?;
     Ok(Rooted {
-        disc,
+        disc: placed.disc,
+        leaf: placed.leaf,
         boots: app.boots,
     })
 }
@@ -560,6 +561,7 @@ fn unrooted(unrooted: Unrooted) -> String {
     String::from(match unrooted {
         Unrooted::Full => "the session holds as many folders as it can",
         Unrooted::NoMemory => NO_MEMORY,
+        Unrooted::Unnamed => "its name cannot be spelt in RISC OS",
     })
 }
 

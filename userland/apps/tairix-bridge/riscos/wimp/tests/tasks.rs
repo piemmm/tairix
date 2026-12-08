@@ -113,6 +113,119 @@ fn risc_os_1_s_form_is_answered_with_no_task() {
     assert_eq!(sys_info(&mut s, 0).map(|(r0, _)| r0), Ok(0));
 }
 
+/// `END=` changes a task's slot to whole pages, `HIMEM` its top, as
+/// recorded on RISC OS 5: shrunk, BASIC's stack is moved below the new end
+/// before the memory above it goes; grown, it moves up once the memory is
+/// there. Either way the program runs on from within the routine that
+/// changed it.
+#[test]
+fn end_changes_a_task_s_slot_to_whole_pages_with_its_stack_moved_first() {
+    for (end, top) in [
+        (0x1_39EA, 0x1_4000),
+        (0x2_0001, 0x2_1000),
+        (0x3_0003, 0x3_1000),
+        (0x5_0000, 0x5_0000),
+    ] {
+        let mut s = wimp_session();
+        let program = format!(
+            "SYS \"Wimp_Initialise\",200,&4B534154,\"Slot\"\n\
+             PROCend(&{end:X})\nQUIT HIMEM DIV &1000\n\
+             DEF PROCend(e%):LOCAL a$:a$=STRING$(200,\"y\"):END=e%:PROCdeep(40):ENDPROC\n\
+             DEF PROCdeep(n%):LOCAL a,b$:b$=STRING$(20,\"x\"):IF n%>0 THEN PROCdeep(n%-1)\n\
+             ENDPROC"
+        );
+        assert_eq!(
+            common::basic(&mut s, &program, 1 << 24),
+            Outcome::Ended(Ended::Exit { code: top >> 12 }),
+            "END=&{end:X}"
+        );
+        let slot = swi_number(&mut s, wimp::SLOT_SIZE, &[u32::MAX, u32::MAX])
+            .expect("its slot")
+            .r[0];
+        assert_eq!(slot, top - 0x8000, "END=&{end:X}");
+    }
+}
+
+/// `END=` below the variables is refused with error 11; and for a program
+/// that is no task the Wimp leaves the slot, so `HIMEM` stays where it was,
+/// as recorded on RISC OS 5.
+#[test]
+fn end_below_the_variables_is_refused_and_a_program_that_is_no_task_keeps_its_slot() {
+    let mut s = wimp_session();
+    let program = "A%=HIMEM:END=&139EA:IF HIMEM<>A% THEN QUIT 1\n\
+                   ON ERROR QUIT ERR\nEND=&8001\nQUIT 0";
+    assert_eq!(
+        common::basic(&mut s, program, 1 << 24),
+        Outcome::Ended(Ended::Exit { code: 11 })
+    );
+}
+
+/// A task's code in User mode storing a pixel straight into the screen's
+/// memory at the corner of the rectangle `Wimp_UpdateWindow` gave it, as
+/// games written for the desktop draw: the pixel shows in its window.
+#[test]
+fn a_task_drawing_straight_on_the_screen_draws_in_its_window() {
+    let mut s = wimp_session();
+    let program = "DIM B% 100,W% 100,V% 20,C% 8\n\
+                   P%=C%:[OPT 0:STR R3,[R0]:MOV PC,R14:]\n\
+                   SYS \"Wimp_Initialise\",200,&4B534154,\"Screen\"\n\
+                   W%!0=200:W%!4=200:W%!8=600:W%!12=500:W%!16=0:W%!20=0:W%!24=-1\n\
+                   W%!28=&FF000002:W%!32=&01070207:W%!36=&000C0103\n\
+                   W%!40=0:W%!44=-300:W%!48=400:W%!52=0:W%!56=&19:W%!60=0\n\
+                   W%!64=1:W%!68=0:$(W%+72)=\"Screen\":W%!84=0\n\
+                   SYS \"Wimp_CreateWindow\",,W% TO H%\n\
+                   !B%=H%:B%!4=200:B%!8=200:B%!12=600:B%!16=500:B%!20=0:B%!24=0\n\
+                   B%!28=-1:SYS \"Wimp_OpenWindow\",,B%\n\
+                   REPEAT:SYS \"Wimp_Poll\",1,B% TO R%:UNTIL R%=1\n\
+                   SYS \"Wimp_RedrawWindow\",,B% TO M%\n\
+                   WHILE M%:SYS \"Wimp_GetRectangle\",,B% TO M%:ENDWHILE\n\
+                   V%!0=148:V%!4=6:V%!8=12:V%!12=-1:SYS \"OS_ReadVduVariables\",V%,V%\n\
+                   !B%=H%:B%!4=0:B%!8=-300:B%!12=400:B%!16=0\n\
+                   SYS \"Wimp_UpdateWindow\",,B% TO M%\n\
+                   WHILE M%:A%=V%!0+(V%!8-(B%!32>>1))*V%!4+(B%!28>>1)*4:D%=&FF:CALL C%\n\
+                   SYS \"Wimp_GetRectangle\",,B% TO M%:ENDWHILE\n\
+                   REPEAT:SYS \"Wimp_Poll\",1,B%:UNTIL FALSE";
+    assert!(
+        matches!(common::basic(&mut s, program, 1 << 24), Outcome::Waiting(_)),
+        "waiting in its poll"
+    );
+    let (_, _, rows) = common::surface(&mut s);
+    assert_eq!(
+        common::pixel(&mut s, 0, rows - 1),
+        0xFF,
+        "the pixel it wrote"
+    );
+    assert_eq!(
+        common::pixel(&mut s, 1, rows - 1),
+        0x00DD_DDDD,
+        "its work area's beside it"
+    );
+}
+
+/// A task that shrinks its own slot from under BASIC's stack leaves BASIC
+/// unable to deal with the error that follows, its `ON ERROR` handler's
+/// frame among what went: BASIC ends with that error raised to its parent,
+/// rather than meeting it again for ever.
+#[test]
+fn basic_ends_with_an_error_it_cannot_deal_with() {
+    let mut s = wimp_session();
+    let program = "SYS \"Wimp_Initialise\",200,&4B534154,\"Slot\"\n\
+                   ON ERROR QUIT 9\nPROCshrink:QUIT 3\n\
+                   DEF PROCshrink:LOCAL a$:a$=STRING$(200,\"y\")\n\
+                   SYS \"Wimp_SlotSize\",&10000,-1:PRINT a$:ENDPROC";
+    let outcome = common::basic(&mut s, program, 1 << 24);
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Ended(Ended::Error {
+                number: 0x8000_0002,
+                ..
+            })
+        ),
+        "{outcome:?}"
+    );
+}
+
 #[test]
 fn a_new_task_is_told_of_itself_then_of_its_slot() {
     let mut s = wimp_session();
@@ -1514,7 +1627,10 @@ fn the_filer_shows_what_its_messages_broadcast_name_and_acknowledges_none() {
     let said: Vec<&[u8]> = boxes.iter().map(|shown| shown.message.as_slice()).collect();
     assert_eq!(
         said,
-        [&b"File 'HostFS::Disc.$.Missing' not found"[..], b"Bad name"],
+        [
+            &b"File 'HostFS::Disc.$.Missing' not found"[..],
+            b"File name 'HostFS:$.a\"b' not recognised"
+        ],
         "FileSwitch's refusal of each name, as the message gave it"
     );
     assert!(boxes.iter().all(|shown| shown.task == b"Filer"));

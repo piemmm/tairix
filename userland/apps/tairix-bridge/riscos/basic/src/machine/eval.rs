@@ -205,7 +205,7 @@ impl Machine<'_, '_> {
         let name = self.read_name()?.ok_or(Error::Mistake)?;
         if name.is_array() {
             let lvalue = self.variable(&name, false)?.ok_or(Error::UnknownArray)?;
-            let pointer = self.os.read_word(lvalue.address)?;
+            let pointer = self.os.as_caller().read_word(lvalue.address)?;
             let super::Place::Array(place) = lvalue.place else {
                 return Err(Error::ArrayHere.into());
             };
@@ -239,6 +239,7 @@ impl Machine<'_, '_> {
         let base = self.int_value(value)?;
         self.ptr += 1;
         self.push(Kind::Factor, op as u8, &[base.cast_unsigned()])?;
+        self.mode = Mode::Operand;
         Ok(Next::Moved)
     }
 

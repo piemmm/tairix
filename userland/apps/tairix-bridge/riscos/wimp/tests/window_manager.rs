@@ -405,6 +405,38 @@ fn rmensure_finds_the_window_manager_at_risc_os_5_s_version() {
     );
 }
 
+/// Where the current context's screen area lies.
+fn screen_at(s: &mut Session) -> u32 {
+    swi(
+        s,
+        READ_DYNAMIC_AREA,
+        &[tairix_riscos_kernel::memory::SCREEN],
+    )
+    .expect("a screen area")
+    .r[0]
+}
+
+/// Every context's own screen lies at the one place the shared layout keeps
+/// for screens, and every Wimp task's context holds the desktop's, so the
+/// 26-bit window holds them however many tasks run.
+#[test]
+fn a_shared_session_holds_a_screen_for_every_context_it_launches() {
+    let mut s = with_files(Kind::Shared, &[]);
+    let place = screen_at(&mut s);
+    let mut desktop = None;
+    for _ in 0..8 {
+        s.kernel.os().launch_context().expect("launched");
+        assert_eq!(screen_at(&mut s), place, "its own at the place");
+        s.kernel
+            .os()
+            .show_desktop(true)
+            .expect("the desktop's mode");
+        let held = screen_at(&mut s);
+        assert_ne!(held, place);
+        assert_eq!(*desktop.get_or_insert(held), held, "the one desktop");
+    }
+}
+
 #[test]
 fn icon_sprites_merges_in_every_kind_of_session_the_pool_moving_as_it_grows_and_kept_reachable() {
     for kind in [Kind::RiscOs5, Kind::Shared, Kind::Archimedes] {

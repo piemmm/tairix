@@ -152,6 +152,7 @@ pub(crate) static SOUND_CHANNELS: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[fill_routine, overrun_routine],
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: None,

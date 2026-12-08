@@ -215,11 +215,11 @@ impl Machine<'_, '_> {
             token::TRUE => self.operand_is(&Value::Int(-1)),
             token::FALSE => self.operand_is(&Value::Int(0)),
             token::ERR => {
-                let n = self.os.read_word(reg::ERR.at())?;
+                let n = self.os.as_caller().read_word(reg::ERR.at())?;
                 self.operand_is(&Value::Int(n.cast_signed()))
             }
             token::ERL => {
-                let n = self.os.read_word(reg::ERL.at())?;
+                let n = self.os.as_caller().read_word(reg::ERL.at())?;
                 self.operand_is(&Value::Int(n.cast_signed()))
             }
             token::PAGE => self.operand_is(&Value::Int(self.page.cast_signed())),
@@ -231,7 +231,7 @@ impl Machine<'_, '_> {
                 self.operand_is(&Value::Int(self.top.cast_signed()))
             }
             token::COUNT => {
-                let n = self.os.read_word(ws::TALLY.at())?;
+                let n = self.os.as_caller().read_word(ws::TALLY.at())?;
                 self.operand_is(&Value::Int(n.cast_signed()))
             }
             token::TIME if self.peek()? == b'$' => {
@@ -621,7 +621,7 @@ impl Machine<'_, '_> {
         }
         let mut position: u32 = 0;
         for (i, &subscript) in subscripts.iter().enumerate() {
-            let size = self.os.read_word(pointer + 4 * len32(i))?;
+            let size = self.os.as_caller().read_word(pointer + 4 * len32(i))?;
             if size == 0 {
                 return Err(Error::SubscriptCount.into());
             }
@@ -634,7 +634,12 @@ impl Machine<'_, '_> {
                 .and_then(|p| p.checked_add(index))
                 .ok_or(Error::SubscriptRange)?;
         }
-        if self.os.read_word(pointer + 4 * len32(subscripts.len()))? != 0 {
+        if self
+            .os
+            .as_caller()
+            .read_word(pointer + 4 * len32(subscripts.len()))?
+            != 0
+        {
             return Err(Error::SubscriptCount.into());
         }
         let first = pointer + 4 * len32(subscripts.len()) + 8;
@@ -659,7 +664,7 @@ impl Machine<'_, '_> {
 
     /// `STR$` of `value`: `@%`'s layout where its flag asks.
     pub(crate) fn str_of(&mut self, value: &Value) -> Step<Text> {
-        let at = self.os.read_word(ws::AT_PERCENT.at())?;
+        let at = self.os.as_caller().read_word(ws::AT_PERCENT.at())?;
         let format = crate::text::Format::of_str(at);
         self.number_text(value, format)
     }
@@ -705,7 +710,7 @@ impl Machine<'_, '_> {
         let mut regs = Regs::default();
         regs.r[..2].copy_from_slice(&[tairix_riscos_kernel::word::READ_SYSTEM_CLOCK, block]);
         self.os.perform(X | swi::WORD, &mut regs)?;
-        Ok(self.os.read_word(block)?.cast_signed())
+        Ok(self.os.as_caller().read_word(block)?.cast_signed())
     }
 
     /// `TIME$`: the real-time clock as RISC OS writes it.
@@ -728,7 +733,7 @@ impl Machine<'_, '_> {
         let block = reg::ERROR.at();
         let mut text = Text::EMPTY;
         for i in 0..crate::value::STRING_MOST {
-            let b = self.os.read_byte(block + 4 + len32(i))?;
+            let b = self.os.as_caller().read_byte(block + 4 + len32(i))?;
             if b == 0 {
                 break;
             }
@@ -741,8 +746,10 @@ impl Machine<'_, '_> {
     /// where it is not there to open.
     fn open(&mut self, reason: u32, name: &Text) -> Step<u32> {
         let at = ws::STRACC.at();
-        self.os.write_bytes(at, name.as_bytes())?;
-        self.os.write_byte(at + u32::from(name.len()), b'\r')?;
+        self.os.as_caller().write_bytes(at, name.as_bytes())?;
+        self.os
+            .as_caller()
+            .write_byte(at + u32::from(name.len()), b'\r')?;
         let mut regs = Regs::default();
         regs.r[..2].copy_from_slice(&[reason, at]);
         self.os.perform(X | swi::FIND, &mut regs)?;

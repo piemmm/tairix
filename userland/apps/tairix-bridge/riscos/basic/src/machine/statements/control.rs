@@ -445,6 +445,7 @@ impl Machine<'_, '_> {
     /// operands are, a comma with no variable the loop outside it.
     fn next_loop(&mut self, lvalue: Option<Lvalue>) -> Step<Next> {
         loop {
+            self.release_local_arrays()?;
             let header = self.top_header()?.ok_or(Error::NotInFor)?;
             if header.kind != Kind::For {
                 return Err(match header.kind {
@@ -517,6 +518,7 @@ impl Machine<'_, '_> {
 
     /// `UNTIL`'s condition: round again while it is false.
     pub(crate) fn until_condition(&mut self, value: &Value) -> Step<Next> {
+        self.release_local_arrays()?;
         let header = self.top_header()?.ok_or(Error::NotInRepeat)?;
         if header.kind != Kind::Repeat {
             return Err(Error::NotInRepeat.into());
@@ -584,6 +586,7 @@ impl Machine<'_, '_> {
 
     /// `ENDWHILE`: back to the `WHILE` to test again.
     pub(crate) fn endwhile_statement(&mut self) -> Step<Next> {
+        self.release_local_arrays()?;
         let header = self.top_header()?.ok_or(Error::NotInWhile)?;
         if header.kind != Kind::While {
             return Err(Error::NotInWhile.into());

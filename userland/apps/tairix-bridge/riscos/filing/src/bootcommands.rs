@@ -46,6 +46,7 @@ pub static BOOT_COMMANDS: Builtin = Builtin {
     finalise: None,
     start: Some(repeat::start),
     routines: &[],
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: None,

@@ -762,8 +762,8 @@ fn over_both(
     Ok(black)
 }
 
-/// `icon` drawn into `surface`, which shows `frame` of the screen, on a
-/// ground of `ground`, output put back where it was after.
+/// `icon` drawn into `surface`, which shows `frame` of the screen from its
+/// bottom left, on a ground of `ground`, output put back where it was after.
 fn drawn_into(
     os: &mut Os<'_>,
     icon: &Icon,
@@ -782,12 +782,10 @@ fn drawn_into(
     let restore = [switch.r[0], switch.r[1], switch.r[2], switch.r[3]];
     let place = Drawn {
         area: SPRITE_AREA,
-        offset: (0, 0),
+        offset: (-frame.x0, -frame.y0),
         work_area: Some(ground),
     };
-    let drawn = os
-        .place_output((frame.x0, frame.y0))
-        .and_then(|()| render::plot(os, icon, &place, None, frame));
+    let drawn = render::plot(os, icon, &place, None, frame.moved(-frame.x0, -frame.y0));
     let mut back = Regs::default();
     back.r[..4].copy_from_slice(&restore);
     let restored = os.perform(X | SPRITE_OP, &mut back);

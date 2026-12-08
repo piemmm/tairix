@@ -26,6 +26,8 @@ use tairix_riscos_session::protocol::Platform;
 pub struct Rooted {
     /// Its disc's name.
     pub disc: Vec<u8>,
+    /// Its leaf in the disc's root.
+    pub leaf: Vec<u8>,
     /// It holds a `!Boot`.
     pub boots: bool,
 }
@@ -75,7 +77,7 @@ pub fn lines(
     let boot = |lines: &mut Vec<Line>, rooted: &Rooted| {
         if !machine && rooted.boots {
             lines.push(Line {
-                text: run_in(&rooted.disc, RISCOS_BOOT_FILE, b"")?,
+                text: run_in(rooted, RISCOS_BOOT_FILE, b"")?,
                 boots: Some(tairix_util::fallible::copied(&rooted.disc)?),
                 profile: None,
             });
@@ -88,12 +90,12 @@ pub fn lines(
     let last = match runs {
         Runs::Application(rooted) => {
             boot(&mut lines, rooted)?;
-            run_in(&rooted.disc, RISCOS_RUN_FILE, b"")?
+            run_in(rooted, RISCOS_RUN_FILE, b"")?
         }
         Runs::File {
             name,
             claimant: Some(claimant),
-        } if machine => run_in(&claimant.disc, RISCOS_RUN_FILE, name)?,
+        } if machine => run_in(claimant, RISCOS_RUN_FILE, name)?,
         Runs::File { name, claimant } => {
             if let Some(claimant) = claimant {
                 boot(&mut lines, claimant)?;
@@ -109,16 +111,19 @@ pub fn lines(
     Some(lines)
 }
 
-/// `Run HostFS::<disc>.$.<leaf>`, then `parameters` where there are any.
-fn run_in(disc: &[u8], leaf: &str, parameters: &[u8]) -> Option<Vec<u8>> {
+/// `Run HostFS::<disc>.$.<folder>.<file>`, then `parameters` where there
+/// are any.
+fn run_in(rooted: &Rooted, file: &str, parameters: &[u8]) -> Option<Vec<u8>> {
     let gap: &[u8] = if parameters.is_empty() { b"" } else { b" " };
     tairix_util::fallible::joined(&[
         RUN,
         tairix_riscos_filing::hostfs::NAME.as_bytes(),
         b"::",
-        disc,
+        &rooted.disc,
         b".$.",
-        leaf.as_bytes(),
+        &rooted.leaf,
+        b".",
+        file.as_bytes(),
         gap,
         parameters,
     ])
@@ -205,9 +210,10 @@ mod tests {
 
     use super::*;
 
-    fn rooted(disc: &[u8], boots: bool) -> Rooted {
+    fn rooted(name: &[u8], boots: bool) -> Rooted {
         Rooted {
-            disc: disc.to_vec(),
+            disc: name.to_vec(),
+            leaf: name.to_vec(),
             boots,
         }
     }
@@ -225,9 +231,9 @@ mod tests {
         assert_eq!(
             texts(&lines),
             [
-                &b"Run HostFS::!Fonts.$.!Boot"[..],
-                b"Run HostFS::!Edit.$.!Boot",
-                b"Run HostFS::!Edit.$.!Run",
+                &b"Run HostFS::!Fonts.$.!Fonts.!Boot"[..],
+                b"Run HostFS::!Edit.$.!Edit.!Boot",
+                b"Run HostFS::!Edit.$.!Edit.!Run",
             ]
         );
         assert_eq!(
@@ -248,7 +254,7 @@ mod tests {
     fn a_folder_with_no_boot_runs_its_run_alone() {
         let silent = rooted(b"!Zarch", false);
         let lines = lines(&[], Runs::Application(&silent), false, None).expect("room");
-        assert_eq!(texts(&lines), [&b"Run HostFS::!Zarch.$.!Run"[..]]);
+        assert_eq!(texts(&lines), [&b"Run HostFS::!Zarch.$.!Zarch.!Run"[..]]);
     }
 
     /// A document runs after its claimant's `!Boot`, by what that set; in a
@@ -273,8 +279,8 @@ mod tests {
         assert_eq!(
             texts(&booted),
             [
-                &b"Run HostFS::!Fonts.$.!Boot"[..],
-                b"Run HostFS::!Edit.$.!Boot",
+                &b"Run HostFS::!Fonts.$.!Fonts.!Boot"[..],
+                b"Run HostFS::!Edit.$.!Edit.!Boot",
                 b"Run HostFS::Transfer.$.1.Letter",
             ]
         );
@@ -286,7 +292,7 @@ mod tests {
         assert_eq!(
             lines(&[fonts], claimed, true, Some(Bits::Bit26)).expect("room"),
             [Line {
-                text: b"Run HostFS::!Edit.$.!Run HostFS::Transfer.$.1.Letter".to_vec(),
+                text: b"Run HostFS::!Edit.$.!Edit.!Run HostFS::Transfer.$.1.Letter".to_vec(),
                 boots: None,
                 profile: None,
             }],

@@ -136,8 +136,8 @@ impl Machine<'_, '_> {
     /// Escape, an error or a number past the last.
     fn auto_command(&mut self) -> Step<Next> {
         let (start, step) = self.two_numbers(10, 10)?;
-        self.os.write_word(reg::AUTO.at(), start)?;
-        self.os.write_word(reg::AUTO_STEP.at(), step)?;
+        self.os.as_caller().write_word(reg::AUTO.at(), start)?;
+        self.os.as_caller().write_word(reg::AUTO_STEP.at(), step)?;
         self.mode = Mode::Prompt;
         Ok(Next::Moved)
     }
@@ -166,7 +166,9 @@ impl Machine<'_, '_> {
             self.renumber_references(line, new, &map)?;
         }
         for (line, &(_, new)) in lines.iter().zip(&map) {
-            self.os.write_bytes(line.at + 1, &new.to_be_bytes())?;
+            self.os
+                .as_caller()
+                .write_bytes(line.at + 1, &new.to_be_bytes())?;
         }
         Ok(())
     }
@@ -192,7 +194,7 @@ impl Machine<'_, '_> {
                     match map.binary_search_by_key(&old, |&(old, _)| old) {
                         Ok(index) => {
                             let new = lineref::encode(map[index].1);
-                            self.os.write_bytes(at + 1, &new)?;
+                            self.os.as_caller().write_bytes(at + 1, &new)?;
                         }
                         Err(_) => self.renumber_failed(old, new)?,
                     }
@@ -233,7 +235,7 @@ impl Machine<'_, '_> {
         let start = from.at;
         let stop = to.at + to.length;
         let tail = self.top.checked_sub(stop).ok_or(Error::BadProgram)?;
-        self.os.copy_bytes(stop, start, tail)?;
+        self.os.as_caller().copy_bytes(stop, start, tail)?;
         self.set_top(self.top - (stop - start))?;
         self.clear()
     }
@@ -248,7 +250,9 @@ impl Machine<'_, '_> {
                 if !(0..32).contains(&n) {
                     return Err(Error::BadListo.into());
                 }
-                self.os.write_word(reg::LISTO.at(), n.cast_unsigned())?;
+                self.os
+                    .as_caller()
+                    .write_word(reg::LISTO.at(), n.cast_unsigned())?;
             }
             setting::CRUNCH => self.crunch(n.cast_unsigned())?,
             _ => return Err(Error::StackCorrupt.into()),
@@ -279,7 +283,7 @@ impl Machine<'_, '_> {
         }
         out.try_reserve(2).map_err(|_| Error::NoRoom)?;
         out.extend_from_slice(&[b'\r', END]);
-        self.os.write_bytes(self.page, &out)?;
+        self.os.as_caller().write_bytes(self.page, &out)?;
         self.set_top(self.page + len32(out.len()))?;
         self.clear()
     }
@@ -333,9 +337,9 @@ impl Machine<'_, '_> {
         let at = self.fsa;
         let size = self.library_at(name, at, room)?.next_multiple_of(4);
         let at = self.allocate(size, Error::NoLibraryRoom)?;
-        let next = self.os.read_word(ws::LIBRARYLIST.at())?;
-        self.os.write_word(at, next)?;
-        self.os.write_word(ws::LIBRARYLIST.at(), at)?;
+        let next = self.os.as_caller().read_word(ws::LIBRARYLIST.at())?;
+        self.os.as_caller().write_word(at, next)?;
+        self.os.as_caller().write_word(ws::LIBRARYLIST.at(), at)?;
         Ok(())
     }
 
@@ -364,18 +368,18 @@ impl Machine<'_, '_> {
         // The stack moves below the library first, as the library's room is
         // the top of the stack's.
         let in_use = self.himem - held;
-        self.os.copy_bytes(held, sp, in_use)?;
+        self.os.as_caller().copy_bytes(held, sp, in_use)?;
         self.sp = sp;
         if let Err(failed) = self.library_at(name, at, size) {
-            self.os.copy_bytes(sp, held, in_use)?;
+            self.os.as_caller().copy_bytes(sp, held, in_use)?;
             self.sp = held;
             return Err(failed);
         }
-        let next = self.os.read_word(ws::INSTALLLIST.at())?;
-        self.os.write_word(at, next)?;
-        self.os.write_word(ws::INSTALLLIST.at(), at)?;
+        let next = self.os.as_caller().read_word(ws::INSTALLLIST.at())?;
+        self.os.as_caller().write_word(at, next)?;
+        self.os.as_caller().write_word(ws::INSTALLLIST.at(), at)?;
         self.himem = at;
-        self.os.write_word(ws::HIMEM.at(), at)?;
+        self.os.as_caller().write_word(ws::HIMEM.at(), at)?;
         Ok(())
     }
 
@@ -403,7 +407,9 @@ impl Machine<'_, '_> {
             let length = u32::from(self.byte_at(line + 3)?);
             let mut text = [0; 256];
             let n = (length as usize) - HEADER;
-            self.os.read_bytes(line + len32(HEADER), &mut text[..n])?;
+            self.os
+                .as_caller()
+                .read_bytes(line + len32(HEADER), &mut text[..n])?;
             number = number
                 .checked_add(10)
                 .filter(|&n| u32::from(n) <= LAST_LINE)
@@ -444,12 +450,16 @@ impl Machine<'_, '_> {
             room.checked_add(16).ok_or(Error::NoLibraryRoom)?,
             Error::NoLibraryRoom,
         )?;
-        let first = self.os.read_word(lvalue.address)?;
-        self.os.write_word(structure, first)?;
-        self.os.write_word(structure + 4, u32::MAX)?;
-        self.os.write_word(structure + 8, room)?;
-        self.os.write_word(structure + 12, structure + 16)?;
-        self.os.write_word(ws::OVERPTR.at(), structure)?;
+        let first = self.os.as_caller().read_word(lvalue.address)?;
+        self.os.as_caller().write_word(structure, first)?;
+        self.os.as_caller().write_word(structure + 4, u32::MAX)?;
+        self.os.as_caller().write_word(structure + 8, room)?;
+        self.os
+            .as_caller()
+            .write_word(structure + 12, structure + 16)?;
+        self.os
+            .as_caller()
+            .write_word(ws::OVERPTR.at(), structure)?;
         Ok(Next::Done)
     }
 
@@ -462,7 +472,7 @@ impl Machine<'_, '_> {
         }
         let bytes = self.copied(start, length as usize)?;
         let staging = self.himem - MARGIN / 2 - length.next_multiple_of(4);
-        self.os.write_bytes(staging, &bytes)?;
+        self.os.as_caller().write_bytes(staging, &bytes)?;
         self.load_staged(staging, length)
     }
 

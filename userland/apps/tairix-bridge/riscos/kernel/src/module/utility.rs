@@ -27,6 +27,7 @@ pub(crate) static UTILITY: Builtin = Builtin {
     finalise: Some(utility_final),
     start: Some(supervisor::start),
     routines: &[],
+    leaves_frames: false,
     vectors: &[],
     resources: &[
         Resource {

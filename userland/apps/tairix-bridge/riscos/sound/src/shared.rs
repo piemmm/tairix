@@ -144,6 +144,7 @@ pub(crate) static SHARED_SOUND: Builtin = Builtin {
         data_routine,
         callback_routine,
     ],
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: None,

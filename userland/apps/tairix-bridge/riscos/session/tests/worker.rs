@@ -676,13 +676,14 @@ impl Session for TestSession {
 /// The key a test's front end begins its session with.
 const CACHE_KEY: HashSeed = HashSeed::from_words(0x5441_4952_6958_0001, 0x5441_4952_6958_0002);
 
-/// The start a test's front end sends first: a guest of 64 MiB, or the
-/// RAM of the machine machine mode models, each launch given `slot_bytes`.
+/// The start a test's front end sends first: a guest of 64 MiB, the share
+/// [`Ceiling::derive`] gives a machine of four times that, or the RAM of the
+/// machine machine mode models, each launch given `slot_bytes`.
 fn begin(slot_bytes: u32, platform: Platform) -> Command<'static> {
     Command::Begin(Begin {
         ram_pages: platform
             .machine()
-            .map_or(Ceiling::derive(64 << 20).pages(), Machine::ram_pages),
+            .map_or(Ceiling::derive(256 << 20).pages(), Machine::ram_pages),
         memo_pages: 16,
         slot_bytes,
         real_time: 0x58_0000_0000,

@@ -80,6 +80,21 @@ impl Os<'_> {
         created.map_err(|error| self.fail_area(error))
     }
 
+    /// Makes the current context's own screen, area 2, at the layout's
+    /// screen place: [`crate::memory::Memory::create_screen_area`].
+    ///
+    /// # Errors
+    ///
+    /// The error `OS_DynamicArea` 0 gives for the same refusal.
+    pub fn create_screen_area(
+        &mut self,
+        request: &crate::memory::Create<'_>,
+    ) -> Result<crate::memory::Created, Fail> {
+        let created = self.memory.create_screen_area(request, self.world);
+        self.unwinding()?;
+        created.map_err(|error| self.fail_area(error))
+    }
+
     /// Removes one of the kernel's own areas, made by
     /// [`create_kernel_area`](Self::create_kernel_area), as its owner does
     /// when it is finalised.
@@ -104,6 +119,17 @@ impl Os<'_> {
             .read_area(number.cast_signed())
             .map_err(|error| self.fail_area(error))?;
         Ok((read.start, clamped(read.size)))
+    }
+
+    /// The most dynamic area `number` may grow to, the area named by its
+    /// plain number.
+    ///
+    /// # Errors
+    ///
+    /// As `OS_ReadDynamicArea` refuses an area that does not exist.
+    pub fn area_most(&mut self, number: u32) -> Result<u32, Fail> {
+        let most = self.memory.area_info(number).map(|info| info.max);
+        most.map_err(|error| self.fail_area(error))
     }
 
     /// Watches area `number`'s pages for the display: see

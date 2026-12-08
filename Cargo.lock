@@ -6137,6 +6137,7 @@ dependencies = [
  "tairix-abi",
  "tairix-appload",
  "tairix-itest-boot-chassis",
+ "tairix-itest-desktop-witness",
  "tairix-itest-harness",
  "tairix-itest-port-kernel",
  "tairix-itest-witness",

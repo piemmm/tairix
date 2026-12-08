@@ -4,10 +4,11 @@
 use super::super::functions::{SUBSCRIPTS_MOST, UNDIMENSIONED_BELOW};
 use super::super::lvalue::{Element, Lvalue, Place};
 use super::super::next::{Next, Payload};
+use super::super::routines::LOCAL_ARRAY;
 use super::super::{len32, Machine, Step, MARGIN};
 use super::cont;
 use crate::messages::Error;
-use crate::stack::Kind;
+use crate::stack::{block, local, Kind};
 use crate::token;
 use crate::value::{Text, Value};
 use crate::workspace::{self as ws, reg};
@@ -65,7 +66,7 @@ impl Machine<'_, '_> {
     /// The next `DATA` item, the pointer moved past it, and whether it was
     /// quoted: unquoted, its leading spaces dropped; quoted, `""` a quote.
     fn next_data(&mut self) -> Step<(Text, bool)> {
-        let mut at = self.os.read_word(reg::DATA.at())?;
+        let mut at = self.os.as_caller().read_word(reg::DATA.at())?;
         if at == 0 {
             at = self.data_from(self.page)?.ok_or(Error::OutOfData)?;
         }
@@ -107,7 +108,7 @@ impl Machine<'_, '_> {
                 at += 1;
             }
         }
-        self.os.write_word(reg::DATA.at(), at)?;
+        self.os.as_caller().write_word(reg::DATA.at(), at)?;
         Ok((text, quoted))
     }
 
@@ -148,7 +149,7 @@ impl Machine<'_, '_> {
             return Ok(Next::Done);
         }
         if self.at_statement_end()? {
-            self.os.write_word(reg::DATA.at(), 0)?;
+            self.os.as_caller().write_word(reg::DATA.at(), 0)?;
             return Ok(Next::Done);
         }
         let relative = self.take(b'+')?;
@@ -180,7 +181,7 @@ impl Machine<'_, '_> {
             self.find_line(number)?.ok_or(Error::NoSuchLine)?
         };
         let at = self.data_from(line)?.unwrap_or(0);
-        self.os.write_word(reg::DATA.at(), at)?;
+        self.os.as_caller().write_word(reg::DATA.at(), at)?;
         Ok(Next::Done)
     }
 
@@ -192,25 +193,24 @@ impl Machine<'_, '_> {
         }
         let mut words = [0; 1];
         self.pop_record(Kind::LocalData, &mut words)?;
-        Ok(self.os.write_word(reg::DATA.at(), words[0])?)
+        Ok(self.os.as_caller().write_word(reg::DATA.at(), words[0])?)
     }
 
     // LOCAL.
 
-    /// `LOCAL`: variables made local, `LOCAL ERROR` or `LOCAL DATA`.
+    /// `LOCAL`: variables made local, `LOCAL ERROR` or `LOCAL DATA`, which
+    /// as recorded may stand anywhere.
     pub(crate) fn local_statement(&mut self) -> Step<Next> {
-        if !self.in_routine()? {
-            return Err(Error::LocalOutside.into());
-        }
         if self.take(token::ERROR)? {
             self.local_error()?;
             return Ok(Next::Done);
         }
         if self.take(token::DATA)? {
-            let data = self.os.read_word(reg::DATA.at())?;
+            let data = self.os.as_caller().read_word(reg::DATA.at())?;
             self.push(Kind::LocalData, 0, &[data])?;
             return Ok(Next::Done);
         }
+        self.locals_may_grow()?;
         self.lvalue(cont::LOCAL, Payload::default())
     }
 
@@ -223,16 +223,22 @@ impl Machine<'_, '_> {
         Ok(Next::Done)
     }
 
-    /// Whether a procedure's or function's frame is on the stack.
-    fn in_routine(&mut self) -> Step<bool> {
+    /// Refused unless a routine's frame is on the stack with nothing above
+    /// it but what its `LOCAL`s saved and its `DIM ... LOCAL`s and local
+    /// arrays made, as RISC OS 5 refuses a local within a loop or after a
+    /// `LOCAL ERROR`.
+    fn locals_may_grow(&mut self) -> Step {
         let mut at = self.sp;
         while let Some(header) = self.header_at(at)? {
-            if matches!(header.kind, Kind::Proc | Kind::Fn) {
-                return Ok(true);
+            match (header.kind, header.aux) {
+                (Kind::Proc | Kind::Fn, _) => return Ok(()),
+                (Kind::Local, local::SAVED) | (Kind::LocalBlock, block::DIM | block::ARRAY) => {
+                    at += header.length;
+                }
+                _ => break,
             }
-            at += header.length;
         }
-        Ok(false)
+        Err(Error::LocalOutside.into())
     }
 
     // DIM.
@@ -243,28 +249,46 @@ impl Machine<'_, '_> {
         let name = self.read_name()?.ok_or(Error::BadDim)?;
         if name.is_array() {
             let lvalue = self.variable(&name, true)?.ok_or(Error::BadDim)?;
-            let pointer = self.os.read_word(lvalue.address)?;
+            let pointer = self.os.as_caller().read_word(lvalue.address)?;
             if pointer >= UNDIMENSIONED_BELOW {
                 return Err(Error::Redimension.into());
             }
             let Place::Array(element) = lvalue.place else {
                 return Err(Error::BadDim.into());
             };
-            let local = pointer == super::super::routines::LOCAL_ARRAY;
+            let local = pointer == LOCAL_ARRAY;
             return self.evaluate(
                 cont::DIM,
                 Payload::of(&[lvalue.address, element as u32, 0, u32::from(local)]),
             );
         }
-        let lvalue = self.variable(&name, true)?.ok_or(Error::BadDim)?;
+        // As recorded, a `?` or `!` after a variable that exists makes the
+        // block's address an indirection's; after a new one, it begins the
+        // size.
+        let lvalue = match self.variable(&name, false)? {
+            Some(base) if matches!(self.peek()?, b'?' | b'!') => {
+                if !matches!(base.place, Place::Int | Place::Real) {
+                    return Err(Error::BadDim.into());
+                }
+                return self.after_lvalue(cont::DIM_TARGET, Payload::default(), base);
+            }
+            Some(found) => found,
+            None => self.variable(&name, true)?.ok_or(Error::BadDim)?,
+        };
         if !matches!(lvalue.place, Place::Int | Place::Real) {
             return Err(Error::BadDim.into());
         }
-        let place = lvalue.place.call_type(self.dialect());
+        self.dim_block_size(lvalue)
+    }
+
+    /// A `DIM` block's target read: `LOCAL`, where it follows, then the
+    /// block's size.
+    pub(crate) fn dim_block_size(&mut self, target: Lvalue) -> Step<Next> {
+        let place = target.place.call_type(self.dialect());
         let local = self.take(token::LOCAL)?;
         self.evaluate(
             cont::DIM,
-            Payload::of(&[lvalue.address, place, u32::MAX, u32::from(local)]),
+            Payload::of(&[target.address, place, u32::MAX, u32::from(local)]),
         )
     }
 
@@ -320,10 +344,8 @@ impl Machine<'_, '_> {
             .map_err(|_| Error::NegativeDim)?;
         let size = bytes.checked_add(3).ok_or(Error::NoDimRoom)? & !3;
         let at = if local {
-            if !self.in_routine()? {
-                return Err(Error::LocalOutside.into());
-            }
-            self.local_block((size / 4) as usize, 0, Error::NoDimRoom)?
+            self.locals_may_grow()?;
+            self.local_block((size / 4) as usize, block::DIM, Error::NoDimRoom)?
         } else {
             self.allocate(size, Error::NoDimRoom)?
         };
@@ -358,15 +380,41 @@ impl Machine<'_, '_> {
             .and_then(|s| s.checked_add(3))
             .ok_or(Error::NoDimensionRoom)?
             & !3;
-        let block = if local {
-            self.local_block((size / 4) as usize, 0, Error::NoDimensionRoom)?
+        let array = if local {
+            let record = self.local_block(
+                (size / 4) as usize + 1,
+                block::ARRAY,
+                Error::NoDimensionRoom,
+            )?;
+            self.os.as_caller().write_word(record, pointer_at)?;
+            record + 4
         } else {
             self.allocate(size, Error::NoDimensionRoom)?
         };
-        self.os.fill(block, size, 0)?;
-        self.os.write_words(block, &sizes[..n])?;
-        self.os.write_word(block + 4 * len32(n) + 4, total)?;
-        Ok(self.os.write_word(pointer_at, block)?)
+        self.os.as_caller().fill(array, size, 0)?;
+        self.os.as_caller().write_words(array, &sizes[..n])?;
+        self.os
+            .as_caller()
+            .write_word(array + 4 * len32(n) + 4, total)?;
+        Ok(self.os.as_caller().write_word(pointer_at, array)?)
+    }
+
+    /// Each local array dimensioned on top let go, as RISC OS 5 lets go
+    /// those a loop's body dimensioned when the loop's end is reached: an
+    /// array whose pointer still names its block undimensioned again.
+    pub(crate) fn release_local_arrays(&mut self) -> Step {
+        while let Some(header) = self.top_header()? {
+            if (header.kind, header.aux) != (Kind::LocalBlock, block::ARRAY) {
+                break;
+            }
+            let record = self.sp + crate::stack::LONG_HEADER;
+            let pointer_at = self.os.as_caller().read_word(record)?;
+            if self.os.as_caller().read_word(pointer_at)? == record + 4 {
+                self.os.as_caller().write_word(pointer_at, LOCAL_ARRAY)?;
+            }
+            self.drop_top()?;
+        }
+        Ok(())
     }
 
     // SWAP.
@@ -389,18 +437,18 @@ impl Machine<'_, '_> {
                 if a != b {
                     return Err(Error::SwapArrays.into());
                 }
-                let x = self.os.read_word(first.address)?;
-                let y = self.os.read_word(lvalue.address)?;
-                self.os.write_word(first.address, y)?;
-                self.os.write_word(lvalue.address, x)?;
+                let x = self.os.as_caller().read_word(first.address)?;
+                let y = self.os.as_caller().read_word(lvalue.address)?;
+                self.os.as_caller().write_word(first.address, y)?;
+                self.os.as_caller().write_word(lvalue.address, x)?;
             }
             (Place::Sib, Place::Sib) => {
                 let mut x = [0; 5];
                 let mut y = [0; 5];
-                self.os.read_bytes(first.address, &mut x)?;
-                self.os.read_bytes(lvalue.address, &mut y)?;
-                self.os.write_bytes(first.address, &y)?;
-                self.os.write_bytes(lvalue.address, &x)?;
+                self.os.as_caller().read_bytes(first.address, &mut x)?;
+                self.os.as_caller().read_bytes(lvalue.address, &mut y)?;
+                self.os.as_caller().write_bytes(first.address, &y)?;
+                self.os.as_caller().write_bytes(lvalue.address, &x)?;
             }
             (a, b) if a.is_string() != b.is_string() => {
                 return Err(Error::NeedString.into());
@@ -421,14 +469,14 @@ impl Machine<'_, '_> {
     /// heap emptied and the stack with it.
     pub(crate) fn clear(&mut self) -> Step {
         self.fsa = self.lomem;
-        self.os.write_word(ws::FSA.at(), self.lomem)?;
+        self.os.as_caller().write_word(ws::FSA.at(), self.lomem)?;
         self.os
             .write_words(ws::FREE_LISTS.at(), &[0; ws::LAST_HEAD as usize + 1])?;
         for slot in [ws::LOCALARLIST, ws::LIBRARYLIST, ws::OVERPTR] {
-            self.os.write_word(slot.at(), 0)?;
+            self.os.as_caller().write_word(slot.at(), 0)?;
         }
-        self.os.write_word(reg::DATA.at(), 0)?;
-        self.os.write_word(reg::ON_ERROR.at(), 0)?;
+        self.os.as_caller().write_word(reg::DATA.at(), 0)?;
+        self.os.as_caller().write_word(reg::ON_ERROR.at(), 0)?;
         self.sp = self.himem;
         Ok(())
     }
@@ -439,7 +487,7 @@ impl Machine<'_, '_> {
             return Err(Error::InsufficientMemory.into());
         }
         self.page = page;
-        self.os.write_word(ws::PAGE.at(), page)?;
+        self.os.as_caller().write_word(ws::PAGE.at(), page)?;
         Ok(())
     }
 
@@ -449,14 +497,14 @@ impl Machine<'_, '_> {
             return Err(Error::InsufficientMemory.into());
         }
         self.lomem = lomem;
-        self.os.write_word(ws::LOMEM.at(), lomem)?;
+        self.os.as_caller().write_word(ws::LOMEM.at(), lomem)?;
         self.clear()
     }
 
     /// `HIMEM` set: where the stack starts, only while the stack holds
     /// nothing but the statement's own work.
     pub(crate) fn set_himem(&mut self, himem: u32) -> Step {
-        let limit = self.os.read_word(ws::MEMLIMIT.at())?;
+        let limit = self.os.as_caller().read_word(ws::MEMLIMIT.at())?;
         if !himem.is_multiple_of(4) || himem > limit || himem < self.fsa.saturating_add(MARGIN) {
             return Err(Error::InsufficientMemory.into());
         }
@@ -467,26 +515,31 @@ impl Machine<'_, '_> {
         }
         self.move_stack(sp, in_use)?;
         self.himem = himem;
-        self.os.write_word(ws::HIMEM.at(), himem)?;
+        self.os.as_caller().write_word(ws::HIMEM.at(), himem)?;
         Ok(())
     }
 
     /// The stack's `bytes` moved to start at `sp`.
     fn move_stack(&mut self, sp: u32, bytes: u32) -> Step {
         if bytes > 0 {
-            self.os.copy_bytes(self.sp, sp, bytes)?;
+            self.os.as_caller().copy_bytes(self.sp, sp, bytes)?;
         }
         self.sp = sp;
         Ok(())
     }
 
-    /// `END=`: the memory BASIC runs in changed through the Wimp's slot or
-    /// the environment, `HIMEM` then set to its top.
+    /// `END=`: the memory BASIC runs in changed through the Wimp's slot,
+    /// which rounds it to whole pages, `HIMEM` then set to the slot's top as
+    /// recorded. The stack is moved below `end` before a slot shrinks from
+    /// under it, and to the top once the slot is changed.
     pub(crate) fn set_end(&mut self, end: u32) -> Step {
-        if !end.is_multiple_of(4) || end < self.fsa.saturating_add(MARGIN) {
+        if end < self.fsa.saturating_add(MARGIN) {
             return Err(Error::InsufficientMemory.into());
         }
         let size = end.checked_sub(ws::BASE).ok_or(Error::InsufficientMemory)?;
+        if end < self.himem {
+            self.set_himem(end & !3)?;
+        }
         let mut regs = tairix_riscos_kernel::os::Regs::default();
         regs.r[..2].copy_from_slice(&[size, u32::MAX]);
         self.os
@@ -495,11 +548,11 @@ impl Machine<'_, '_> {
                 &mut regs,
             )
             .map_err(|_| Error::InsufficientMemory)?;
-        let limit = ws::BASE.saturating_add(regs.r[0]);
-        if limit < end {
+        let top = ws::BASE.saturating_add(regs.r[0]);
+        if top < end {
             return Err(Error::InsufficientMemory.into());
         }
-        self.os.write_word(ws::MEMLIMIT.at(), end)?;
-        self.set_himem(end)
+        self.os.as_caller().write_word(ws::MEMLIMIT.at(), top)?;
+        self.set_himem(top)
     }
 }

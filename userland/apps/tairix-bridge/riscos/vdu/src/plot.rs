@@ -97,21 +97,11 @@ impl Ink {
 pub(crate) const REACH: i32 = 1 << 28;
 
 impl Vdu {
-    /// The graphics origin from the destination's bottom left, in OS units:
-    /// where a sprite placed on the screen stands moves it.
-    pub(crate) const fn drawn_origin(&self) -> (i32, i32) {
-        let (x, y) = self.placed();
-        (
-            self.graphics.origin.0.wrapping_sub(x),
-            self.graphics.origin.1.wrapping_sub(y),
-        )
-    }
-
     /// A point in OS units from the origin, in pixels, held within
     /// [`REACH`]. The sums wrap as the ARM's do.
     pub(crate) fn pixels_of(&self, x: i32, y: i32) -> Point {
         let format = self.format();
-        let origin = self.drawn_origin();
+        let origin = self.graphics.origin;
         (
             (x.wrapping_add(origin.0) >> format.x_eig()).clamp(-REACH, REACH),
             (y.wrapping_add(origin.1) >> format.y_eig()).clamp(-REACH, REACH),
@@ -122,22 +112,10 @@ impl Vdu {
     /// sums do.
     pub(crate) fn units_of(&self, p: Point) -> (i32, i32) {
         let format = self.format();
-        let origin = self.drawn_origin();
+        let origin = self.graphics.origin;
         (
             (p.0 << format.x_eig()).wrapping_sub(origin.0),
             (p.1 << format.y_eig()).wrapping_sub(origin.1),
-        )
-    }
-
-    /// A point in the destination's pixels as the screen's pixels, where
-    /// software reads it: a sprite placed on the screen counts from the
-    /// screen's corner.
-    pub(crate) fn screen_pixels(&self, p: Point) -> Point {
-        let format = self.format();
-        let (x, y) = self.placed();
-        (
-            p.0.wrapping_add(x >> format.x_eig()),
-            p.1.wrapping_add(y >> format.y_eig()),
         )
     }
 
@@ -290,9 +268,7 @@ impl Vdu {
         block: &Block,
     ) -> Result<(), Fail> {
         let window = self.graphics.window;
-        let Some(canvas) = self.canvas() else {
-            return Ok(());
-        };
+        let canvas = self.canvas();
         let mut drawn: Option<Rect> = None;
         for (y, left, right) in spans {
             let (left, right) = (left.max(window.left), right.min(window.right));
@@ -426,9 +402,7 @@ impl Vdu {
             FILL_TO_FOREGROUND => p & mask != fore,
             _ => p & mask == fore,
         };
-        let Some(canvas) = self.canvas() else {
-            return Ok(());
-        };
+        let canvas = self.canvas();
         let mut line = Line::new(canvas, window);
         line.start(y);
         if !fills(line.at(os, x)?) {
@@ -481,9 +455,7 @@ impl Vdu {
         let open = |filled: &BitVec, point: Point, p: u32| {
             fills(p) && filled.get(index(point)) == Some(false)
         };
-        let Some(canvas) = self.canvas() else {
-            return Ok(());
-        };
+        let canvas = self.canvas();
         let mut seeds: Vec<Point> = Vec::new();
         try_push(&mut seeds, (x, y)).map_err(|_| os.no_memory())?;
         let mut line = Line::new(canvas, window);
@@ -568,9 +540,7 @@ impl Vdu {
             return Ok(());
         }
         let (dx, dy) = (to.0 - corner.0, to.1 - corner.1);
-        let Some(canvas) = self.canvas() else {
-            return Ok(());
-        };
+        let canvas = self.canvas();
         let window = self.graphics.window;
         let clear = if form & codes::INK == codes::BLOCK_MOVE {
             Some(Block::read(os, workspace::BACKGROUND_STORE)?)

@@ -13,8 +13,8 @@ impl Machine<'_, '_> {
     /// `bytes` written as characters, `COUNT` moved on and `WIDTH`'s line
     /// wrapped.
     pub(crate) fn output(&mut self, bytes: &[u8]) -> Step {
-        let width = self.os.read_word(ws::WIDTHLOC.at())?;
-        let mut count = self.os.read_word(ws::TALLY.at())?;
+        let width = self.os.as_caller().read_word(ws::WIDTHLOC.at())?;
+        let mut count = self.os.as_caller().read_word(ws::TALLY.at())?;
         for &b in bytes {
             if width != u32::MAX && count > width && b >= b' ' {
                 self.write_raw(b"\n\r")?;
@@ -27,7 +27,7 @@ impl Machine<'_, '_> {
                 _ => count.wrapping_add(1),
             };
         }
-        Ok(self.os.write_word(ws::TALLY.at(), count)?)
+        Ok(self.os.as_caller().write_word(ws::TALLY.at(), count)?)
     }
 
     /// A newline as `PRINT` writes one: a line feed and a carriage return.
@@ -52,13 +52,13 @@ impl Machine<'_, '_> {
 
     /// `COUNT`.
     pub(crate) fn count(&mut self) -> Step<u32> {
-        Ok(self.os.read_word(ws::TALLY.at())?)
+        Ok(self.os.as_caller().read_word(ws::TALLY.at())?)
     }
 
     /// A number as `PRINT` writes it under `@%`, right-justified in its
     /// field where `padded`; in hexadecimal where `hex`.
     pub(crate) fn print_number(&mut self, value: &Value, padded: bool, hex: bool) -> Step {
-        let at = self.os.read_word(ws::AT_PERCENT.at())?;
+        let at = self.os.as_caller().read_word(ws::AT_PERCENT.at())?;
         let text = if hex {
             let n = self.int_value(value)?;
             super::functions::hex_text(n.cast_unsigned())

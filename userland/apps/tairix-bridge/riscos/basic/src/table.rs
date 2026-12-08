@@ -78,7 +78,7 @@ pub(crate) fn give(m: &mut Machine<'_, '_>, value: &Value, regs: &mut Regs) -> m
     match *value {
         Value::Str(ref text) => {
             let at = ws::STRACC.at();
-            m.os.write_bytes(at, text.as_bytes())?;
+            m.os.as_caller().write_bytes(at, text.as_bytes())?;
             regs.r[2] = at + u32::from(text.len());
             regs.r[9] = STRING;
         }
@@ -186,7 +186,7 @@ fn text_between(m: &mut Machine<'_, '_>, start: u32, end: u32) -> machine::Step<
         .filter(|&length| length <= crate::value::STRING_MOST)
         .ok_or(Error::StringTooLong)?;
     let mut bytes = [0; crate::value::STRING_MOST];
-    m.os.read_bytes(start, &mut bytes[..length])?;
+    m.os.as_caller().read_bytes(start, &mut bytes[..length])?;
     Ok(Text::of(&bytes[..length]).ok_or(Error::StringTooLong)?)
 }
 
@@ -209,16 +209,16 @@ pub(crate) fn lvblnk(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 /// then a bracket.
 fn names_element(os: &mut Os<'_>, at: u32) -> Result<bool, Fail> {
     let mut at = at;
-    if !machine::starts_name(os.read_byte(at)?) {
+    if !machine::starts_name(os.as_caller().read_byte(at)?) {
         return Ok(false);
     }
-    while machine::in_name(os.read_byte(at)?) {
+    while machine::in_name(os.as_caller().read_byte(at)?) {
         at += 1;
     }
-    if matches!(os.read_byte(at)?, b'%' | b'$') {
+    if matches!(os.as_caller().read_byte(at)?, b'%' | b'$') {
         at += 1;
     }
-    Ok(os.read_byte(at)? == b'(')
+    Ok(os.as_caller().read_byte(at)? == b'(')
 }
 
 /// `CREATE`: the variable `LVBLNK` could not find made.
@@ -252,7 +252,7 @@ pub(crate) fn tokenaddr(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 /// The five-byte real at R9.
 fn five_at(m: &mut Machine<'_, '_>, at: u32) -> machine::Step<Five> {
     let mut bytes = [0; 5];
-    m.os.read_bytes(at, &mut bytes)?;
+    m.os.as_caller().read_bytes(at, &mut bytes)?;
     Ok(Five::from_bytes(bytes))
 }
 
@@ -283,7 +283,7 @@ pub(crate) fn fsta(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     with_machine(os, |m| {
         basic_v(m)?;
         let x = four(regs)?;
-        Ok(m.os.write_bytes(regs.r[9], &x.to_bytes())?)
+        Ok(m.os.as_caller().write_bytes(regs.r[9], &x.to_bytes())?)
     })
 }
 
@@ -375,8 +375,10 @@ impl Machine<'_, '_> {
             Trap::Os(block) => Ok(block),
             Trap::Basic(error) => {
                 let block = ws::reg::ERROR.at();
-                self.os.write_word(block, error.number())?;
-                self.os.write_bytes(block + 4, error.text().as_bytes())?;
+                self.os.as_caller().write_word(block, error.number())?;
+                self.os
+                    .as_caller()
+                    .write_bytes(block + 4, error.text().as_bytes())?;
                 self.os
                     .write_byte(block + 4 + super::machine::len32(error.text().len()), 0)?;
                 Ok(block)
@@ -440,7 +442,9 @@ impl Machine<'_, '_> {
             return Err(Error::NoSuchVariable.into());
         }
         bytes[0] = first;
-        self.os.read_bytes(start, &mut bytes[1..=length])?;
+        self.os
+            .as_caller()
+            .read_bytes(start, &mut bytes[1..=length])?;
         let name = machine::Name::of(&bytes[..=length]).ok_or(Error::NoSuchVariable)?;
         let lvalue = self.variable(&name, true)?.ok_or(Error::NoSuchVariable)?;
         regs.r[0] = lvalue.address;
@@ -456,7 +460,10 @@ impl Machine<'_, '_> {
         let source = regs.r[1];
         let mut text = alloc::vec::Vec::new();
         for i in 0..super::machine::NAME_MOST * 2 {
-            let b = self.os.read_byte(source.wrapping_add(machine::len32(i)))?;
+            let b = self
+                .os
+                .as_caller()
+                .read_byte(source.wrapping_add(machine::len32(i)))?;
             if b == b'\r' || b == b'\n' {
                 break;
             }
@@ -473,7 +480,7 @@ impl Machine<'_, '_> {
         let tokenised = tokenise(tairix_openbasic::Dialect::BasicV, &text, start, &mut out)
             .map_err(|_| Error::NoRoom)?;
         let destination = regs.r[2];
-        self.os.write_bytes(destination, &out)?;
+        self.os.as_caller().write_bytes(destination, &out)?;
         self.os
             .write_byte(destination.wrapping_add(machine::len32(out.len())), b'\r')?;
         regs.r[1] = source.wrapping_add(machine::len32(text.len()) + 1);
@@ -490,7 +497,7 @@ impl Machine<'_, '_> {
     fn token_address(&mut self, regs: &mut Regs) -> machine::Step {
         let token = (regs.r[0] & 0xFF) as u8;
         let second = if crate::token::table::is_prefix(token) {
-            let b = self.os.read_byte(regs.r[12])?;
+            let b = self.os.as_caller().read_byte(regs.r[12])?;
             regs.r[12] += 1;
             Some(b)
         } else {

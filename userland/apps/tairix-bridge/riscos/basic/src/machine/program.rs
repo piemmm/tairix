@@ -76,11 +76,13 @@ impl Machine<'_, '_> {
         if new_top.saturating_add(MARGIN) > self.himem {
             return Err(Error::NoRoom.into());
         }
-        self.os.copy_bytes(at + old, at + new, tail)?;
+        self.os.as_caller().copy_bytes(at + old, at + new, tail)?;
         if let Some(text) = text {
             let [high, low] = number.to_be_bytes();
-            self.os.write_bytes(at, &[b'\r', high, low, length])?;
-            self.os.write_bytes(at + len32(HEADER), text)?;
+            self.os
+                .as_caller()
+                .write_bytes(at, &[b'\r', high, low, length])?;
+            self.os.as_caller().write_bytes(at + len32(HEADER), text)?;
         }
         self.set_top(new_top)
     }
@@ -111,31 +113,35 @@ impl Machine<'_, '_> {
     /// `TOP` made `top`: `LOMEM` and the variables' end after it.
     pub(crate) fn set_top(&mut self, top: u32) -> Step {
         self.top = top;
-        self.os.write_word(ws::TOP.at(), top)?;
+        self.os.as_caller().write_word(ws::TOP.at(), top)?;
         let lomem = top.next_multiple_of(4);
         self.lomem = lomem;
-        self.os.write_word(ws::LOMEM.at(), lomem)?;
+        self.os.as_caller().write_word(ws::LOMEM.at(), lomem)?;
         self.fsa = lomem;
-        self.os.write_word(ws::FSA.at(), lomem)?;
+        self.os.as_caller().write_word(ws::FSA.at(), lomem)?;
         Ok(())
     }
 
     /// The program emptied, as `NEW` leaves it: what `OLD` needs kept.
     pub(crate) fn new_program(&mut self) -> Step {
         let first = self.byte_at(self.page.wrapping_add(1))?;
-        self.os.write_word(reg::OLD.at(), u32::from(first))?;
-        self.os.write_bytes(self.page, &[b'\r', END])?;
+        self.os
+            .as_caller()
+            .write_word(reg::OLD.at(), u32::from(first))?;
+        self.os.as_caller().write_bytes(self.page, &[b'\r', END])?;
         self.set_top(self.page + 2)?;
         self.clear()
     }
 
     /// `OLD`: the program `NEW` emptied back, where its lines still chain.
     pub(crate) fn old_program(&mut self) -> Step {
-        let kept = u8::try_from(self.os.read_word(reg::OLD.at())?)
+        let kept = u8::try_from(self.os.as_caller().read_word(reg::OLD.at())?)
             .ok()
             .filter(|&kept| kept != END)
             .ok_or(Error::BadProgram)?;
-        self.os.write_byte(self.page.wrapping_add(1), kept)?;
+        self.os
+            .as_caller()
+            .write_byte(self.page.wrapping_add(1), kept)?;
         let top = self
             .program_extent(self.page)
             .map_err(|_| Error::BadProgram)?;
@@ -192,7 +198,7 @@ impl Machine<'_, '_> {
     /// program moved to `PAGE` whole, anything else tokenised as text.
     pub(crate) fn load_staged(&mut self, staging: u32, length: u32) -> Step {
         if self.is_program(staging, length)? {
-            self.os.copy_bytes(staging, self.page, length)?;
+            self.os.as_caller().copy_bytes(staging, self.page, length)?;
             let top = self.program_extent(self.page)?;
             self.set_top(top)?;
         } else {
@@ -224,7 +230,7 @@ impl Machine<'_, '_> {
     /// a line without a number numbered ten on from the last.
     fn tokenise_text(&mut self, at: u32, length: u32) -> Step {
         let text = self.copied(at, length as usize)?;
-        self.os.write_bytes(self.page, &[b'\r', END])?;
+        self.os.as_caller().write_bytes(self.page, &[b'\r', END])?;
         self.set_top(self.page + 2)?;
         let mut last: u32 = 0;
         for raw in text.split(|&b| b == b'\n' || b == b'\r') {
@@ -291,8 +297,10 @@ impl Machine<'_, '_> {
     /// `name` with its terminator in the string accumulator: its address.
     fn name_block(&mut self, name: &Text) -> Step<u32> {
         let at = ws::STRACC.at();
-        self.os.write_bytes(at, name.as_bytes())?;
-        self.os.write_byte(at + u32::from(name.len()), 0)?;
+        self.os.as_caller().write_bytes(at, name.as_bytes())?;
+        self.os
+            .as_caller()
+            .write_byte(at + u32::from(name.len()), 0)?;
         Ok(at)
     }
 
@@ -321,7 +329,7 @@ impl Machine<'_, '_> {
         if block.saturating_add(room).saturating_add(MARGIN) > self.sp {
             return Err(Error::NoRoom.into());
         }
-        self.os.write_bytes(block, &text)?;
+        self.os.as_caller().write_bytes(block, &text)?;
         let mut regs = Regs::default();
         regs.r[..6].copy_from_slice(&[
             swi::file::SAVE_TYPED,
@@ -359,7 +367,9 @@ impl Machine<'_, '_> {
             if (first..=last).contains(&number) {
                 let mut text = [0; 256];
                 let n = (length as usize) - HEADER;
-                self.os.read_bytes(line + len32(HEADER), &mut text[..n])?;
+                self.os
+                    .as_caller()
+                    .read_bytes(line + len32(HEADER), &mut text[..n])?;
                 match lister.line(number, &text[..n], &mut out) {
                     Ok(()) => {}
                     Err(BasicError::ReferenceListed) => return Err(Error::ReferenceListed.into()),
@@ -486,7 +496,7 @@ impl Machine<'_, '_> {
         let mut at = Text::EMPTY;
         at.push_bytes(b"@% = \"").ok_or(Error::StringTooLong)?;
         crate::text::write_at_percent(
-            self.os.read_word(ws::AT_PERCENT.at())?,
+            self.os.as_caller().read_word(ws::AT_PERCENT.at())?,
             &mut TextOut(&mut at),
         )
         .map_err(|_| Error::StringTooLong)?;
@@ -494,7 +504,12 @@ impl Machine<'_, '_> {
         self.lvar_item(&mut row, at.as_bytes())?;
         self.lvar_end(&mut row)?;
         for (i, letter) in (0..).zip(b'A'..=b'Z') {
-            let value = Value::Int(self.os.read_word(ws::RESIDENT.at() + 4 * i)?.cast_signed());
+            let value = Value::Int(
+                self.os
+                    .as_caller()
+                    .read_word(ws::RESIDENT.at() + 4 * i)?
+                    .cast_signed(),
+            );
             let mut item = Text::EMPTY;
             item.push_bytes(&[letter, b'%'])
                 .ok_or(Error::StringTooLong)?;
@@ -523,7 +538,7 @@ impl Machine<'_, '_> {
         let mut row = 0;
         let mut opened = false;
         for first in heads {
-            let mut entry = self.os.read_word(Self::head(first)?)?;
+            let mut entry = self.os.as_caller().read_word(Self::head(first)?)?;
             let most = self.fsa.saturating_sub(self.lomem) / 8 + 1;
             for _ in 0..most {
                 if entry == 0 || entry < self.lomem || entry >= self.fsa {
@@ -548,7 +563,7 @@ impl Machine<'_, '_> {
                     self.lvar_variable(&mut item, entry, &rest)?;
                 }
                 self.lvar_item(&mut row, item.as_bytes())?;
-                entry = self.os.read_word(entry)?;
+                entry = self.os.as_caller().read_word(entry)?;
                 self.check_escape()?;
             }
         }
@@ -611,9 +626,9 @@ impl Machine<'_, '_> {
     /// BASIC's memory, as a chain the program overwrote would lead it, and
     /// at the most blocks that memory holds.
     fn lvar_libraries(&mut self, heading: &[u8], list: u32) -> Step {
-        let limit = self.os.read_word(ws::MEMLIMIT.at())?;
+        let limit = self.os.as_caller().read_word(ws::MEMLIMIT.at())?;
         let most = limit.saturating_sub(self.page) / 8;
-        let mut block = self.os.read_word(list)?;
+        let mut block = self.os.as_caller().read_word(list)?;
         let mut opened = false;
         for _ in 0..most {
             if block == 0 || block < self.page || block >= limit || block % 4 != 0 {
@@ -632,7 +647,7 @@ impl Machine<'_, '_> {
             let text = self.copied(line + len32(HEADER), (length - len32(HEADER)) as usize)?;
             self.output(&spelt(&text)?)?;
             self.newline()?;
-            block = self.os.read_word(block)?;
+            block = self.os.as_caller().read_word(block)?;
             self.check_escape()?;
         }
         Ok(())

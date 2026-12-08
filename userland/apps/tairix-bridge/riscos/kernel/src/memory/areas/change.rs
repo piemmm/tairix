@@ -873,19 +873,20 @@ impl Memory {
         if let Ok(slot) = self.pages.get_mut(new.number()) {
             *slot = record;
         }
-        let pool = matches!(holder, Holder::Area { area, .. } if self.is_pool(area));
-        if !pool {
-            // A pool keeps its pages held; anything else's are its mappings'.
+        let held = matches!(holder, Holder::Area { area, .. } if self.holds_unmapped(area));
+        if !held {
             let _ = self.mmu.release(new);
         }
         self.pages.free(frame);
         Ok(new)
     }
 
-    fn is_pool(&self, id: Id) -> bool {
-        self.areas
-            .area(id)
-            .is_some_and(|area| matches!(area.shape, Shape::Pmp(_)))
+    /// Whether area `id` holds its pages itself rather than through their
+    /// mappings: a pool, or one taken off its place.
+    fn holds_unmapped(&self, id: Id) -> bool {
+        self.areas.area(id).is_some_and(|area| {
+            matches!(area.shape, Shape::Pmp(_)) || area.parking == super::Parking::Evicted
+        })
     }
 
     /// Where a page `holder` holds is mapped.
@@ -903,6 +904,8 @@ impl Memory {
                 None,
             ],
             Holder::Area { area, index } => match self.areas.area(area) {
+                // Taken off its place, it is mapped nowhere.
+                Some(area) if area.parking == super::Parking::Evicted => [None, None],
                 Some(area) => match &area.shape {
                     Shape::Pages(_) => area.places(index).map(|place| place.map(global)),
                     Shape::Sparse { .. } => [Some(global(area.base + index * PAGE_SIZE)), None],

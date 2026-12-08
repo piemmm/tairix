@@ -85,15 +85,6 @@ pub(crate) struct Canvas {
 }
 
 impl Canvas {
-    /// No pixels: what a screen that holds none is read as.
-    pub(crate) const NONE: Self = Self {
-        start: 0,
-        line: 0,
-        width: 0,
-        height: 0,
-        log2_bpc: 0,
-    };
-
     /// The address of byte `byte` of line `row`: a screen holds at most a
     /// few mebibytes, so the sum is far within a word.
     pub(crate) const fn address(&self, row: u32, byte: u32) -> u32 {

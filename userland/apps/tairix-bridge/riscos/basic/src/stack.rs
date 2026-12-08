@@ -141,6 +141,30 @@ impl Header {
     }
 }
 
+/// A [`Kind::Local`] record's own byte: what it holds.
+pub(crate) mod local {
+    /// A routine's argument l-value, until the call takes it.
+    pub(crate) const ARGUMENT: u8 = 0;
+    /// A value `LOCAL` or a parameter saved, put back as its routine returns.
+    pub(crate) const SAVED: u8 = 1;
+    /// A `CALL` parameter's l-value, until the code is entered.
+    pub(crate) const CALL: u8 = 2;
+    /// A `MOUSE` l-value, until the mouse is read.
+    pub(crate) const MOUSE: u8 = 3;
+}
+
+/// A [`Kind::LocalBlock`] record's own byte: what it holds.
+pub(crate) mod block {
+    /// A `DIM ... LOCAL`'s bytes.
+    pub(crate) const DIM: u8 = 0;
+    /// The machine's own scratch, dropped by the statement that made it.
+    pub(crate) const SCRATCH: u8 = 1;
+    /// `SYS`'s registers and flags.
+    pub(crate) const SYS: u8 = 2;
+    /// A local array: its pointer word's address, then the array.
+    pub(crate) const ARRAY: u8 = 3;
+}
+
 /// The longest record a header word's own field holds.
 pub(crate) const SHORT_MOST: u32 = 0xFFFC;
 

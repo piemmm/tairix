@@ -10,8 +10,9 @@ use tairix_abi::Errno;
 use tairix_fscopy::fixture::{Handle, Tree};
 use tairix_fscopy::tree::Roots;
 use tairix_fsmeta::preset::acorn;
+use tairix_fsmeta::preset::acorn::fileswitch::{OWNER_WRITE, PUBLIC_WRITE};
 
-use super::{Given, Server, Unrooted};
+use super::{Given, Placed, Server, Unrooted};
 use crate::hostfs::protocol::{Kind, Object, Refusal, Reply, Request, Version, ROOTS_MOST};
 
 pub(super) const SEED: [u8; 16] = [3; 16];
@@ -21,6 +22,13 @@ pub(super) fn given(tree: &Tree, path: &str, name: &str, writable: bool) -> Give
         dir: tree.open_dir(path, false).expect("a root"),
         name: String::from(name),
         writable,
+    }
+}
+
+fn placed(disc: &[u8], leaf: &[u8]) -> Placed {
+    Placed {
+        disc: disc.to_vec(),
+        leaf: leaf.to_vec(),
     }
 }
 
@@ -186,16 +194,16 @@ fn a_root_added_later_takes_the_next_number_and_a_folder_handed_again_its_disc()
     let mut adding = server.adding();
     assert_eq!(
         adding.add_root(given(&tree, "/edit", "!Edit", false), node(7)),
-        Ok(b"!Edit".to_vec())
+        Ok(placed(b"!Edit", b"!Edit"))
     );
     assert_eq!(
         adding.add_root(given(&tree, "/edit", "!Edit", false), node(7)),
-        Ok(b"!Edit".to_vec()),
+        Ok(placed(b"!Edit", b"!Edit")),
         "handed over again"
     );
     assert_eq!(
         adding.add_root(given(&tree, "/scrap", "Scrap", true), node(8)),
-        Ok(b"Scrap2".to_vec()),
+        Ok(placed(b"Scrap2", b"Scrap")),
         "the worker's Scrap keeps its name"
     );
     adding.commit();
@@ -211,7 +219,7 @@ fn a_root_added_later_takes_the_next_number_and_a_folder_handed_again_its_disc()
         &mut server,
         &Request::Read {
             root: 2,
-            path: b"!Run",
+            path: b"!Edit.!Run",
         },
     ) else {
         panic!("the added root reads by its number");
@@ -237,7 +245,7 @@ fn what_an_uncommitted_launch_added_is_let_go() {
         let mut adding = server.adding();
         assert_eq!(
             adding.add_root(given(&tree, "/edit", "!Edit", false), node(7)),
-            Ok(b"!Edit".to_vec())
+            Ok(placed(b"!Edit", b"!Edit"))
         );
         let mut whole = b"Run ".to_vec();
         let doc = tree.open_file("/Doc", false, false).expect("a file");
@@ -272,7 +280,7 @@ fn what_an_uncommitted_launch_added_is_let_go() {
     let mut adding = server.adding();
     assert_eq!(
         adding.add_root(given(&tree, "/edit", "!Edit", false), node(7)),
-        Ok(b"!Edit".to_vec()),
+        Ok(placed(b"!Edit", b"!Edit")),
         "handed over afresh"
     );
     adding.commit();
@@ -293,7 +301,7 @@ fn a_folder_handed_over_again_takes_its_new_grant_s_access() {
         let mut adding = server.adding();
         assert_eq!(
             adding.add_root(given(&tree, "/edit", "!Edit", writable), node(7)),
-            Ok(b"!Edit".to_vec())
+            Ok(placed(b"!Edit", b"!Edit"))
         );
         if commit {
             adding.commit();
@@ -313,25 +321,158 @@ fn a_folder_handed_over_again_takes_its_new_grant_s_access() {
     let protected = Reply::Refused(Refusal::WriteProtected);
     hand(&mut server, false, true);
     assert_eq!(
-        make(&mut server, b"One"),
+        make(&mut server, b"!Edit.One"),
         protected,
         "first handed over read-only"
     );
     hand(&mut server, true, false);
-    assert_eq!(make(&mut server, b"Two"), protected, "a launch let go");
+    assert_eq!(
+        make(&mut server, b"!Edit.Two"),
+        protected,
+        "a launch let go"
+    );
     hand(&mut server, true, true);
     assert_ne!(
-        make(&mut server, b"Three"),
+        make(&mut server, b"!Edit.Three"),
         protected,
         "handed over writable"
     );
     hand(&mut server, false, false);
     assert_eq!(
-        make(&mut server, b"Four"),
+        make(&mut server, b"!Edit.Four"),
         protected,
         "handed over read-only"
     );
     assert_eq!(tree.names("/edit"), ["Three"]);
+}
+
+/// A server holding the folder `/edit` of `tree` handed over writable as
+/// `!Edit`, alone in its disc.
+fn holding_edit(tree: &Tree) -> Server<Handle> {
+    let mut server = Server::new(None, vec![], SEED, 1);
+    let mut adding = server.adding();
+    assert_eq!(
+        adding.add_root(given(tree, "/edit", "!Edit", true), node(7)),
+        Ok(placed(b"!Edit", b"!Edit"))
+    );
+    adding.commit();
+    server
+}
+
+fn edit_tree() -> Tree {
+    Tree::new()
+        .dir("/edit")
+        .file("/edit/!Run,feb", b"Run")
+        .dir("/edit/Sub")
+}
+
+/// A folder handed over is held in its disc's root, which holds it alone, so
+/// its whole name ends in its own as RISC OS would have it: the root reads as
+/// a directory nothing may be written to, listing the folder and nothing else.
+#[test]
+fn a_handed_folder_s_disc_reads_as_holding_it_alone() {
+    let tree = edit_tree();
+    let mut server = holding_edit(&tree);
+    let read = |server: &mut Server<Handle>, path: &[u8]| {
+        let Reply::Object(object) = ask(server, &Request::Read { root: 1, path }) else {
+            panic!("an object");
+        };
+        object
+    };
+    let root = read(&mut server, b"");
+    assert_eq!(root.kind, Kind::Directory);
+    assert_eq!(
+        root.attributes & (OWNER_WRITE | PUBLIC_WRITE),
+        0,
+        "never written"
+    );
+    assert_eq!(
+        read(&mut server, b"!edit").kind,
+        Kind::Directory,
+        "any case"
+    );
+    assert_eq!(read(&mut server, b"!Edit.!Run").kind, Kind::File);
+    assert_eq!(read(&mut server, b"Other"), Object::NOTHING);
+    assert_eq!(read(&mut server, b"!Ed*"), Object::NOTHING, "no wildcard");
+    let list = |server: &mut Server<Handle>, path| {
+        ask(
+            server,
+            &Request::List {
+                root: 1,
+                path,
+                offset: 0,
+                count: 8,
+            },
+        )
+    };
+    let Reply::Entries { next, entries } = list(&mut server, b"") else {
+        panic!("the disc's root listed");
+    };
+    assert_eq!(next, u32::MAX);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|(name, _)| name.as_slice())
+            .collect::<Vec<_>>(),
+        [&b"!Edit"[..]]
+    );
+    assert_eq!(
+        list(&mut server, b"Other"),
+        Reply::Refused(Refusal::NotFound)
+    );
+}
+
+/// Nothing is or may be put beside a handed folder, however writable it is,
+/// and the folder itself is never made, deleted or renamed; within it, its
+/// grant decides.
+#[test]
+fn nothing_is_put_beside_a_handed_folder_and_it_stays_as_handed() {
+    let tree = edit_tree();
+    let mut server = holding_edit(&tree);
+    let mut refused = |request: &Request<'_>| match ask(&mut server, request) {
+        Reply::Refused(refusal) => refusal,
+        other => panic!("{other:?} where a refusal was due"),
+    };
+    let create = |path| Request::Create {
+        root: 1,
+        path,
+        load: 0,
+        exec: 0,
+        length: 0,
+    };
+    assert_eq!(refused(&create(b"New")), Refusal::WriteProtected);
+    assert_eq!(refused(&create(b"No.New")), Refusal::NotFound);
+    assert_eq!(refused(&create(b"!Edit")), Refusal::IsADirectory);
+    assert_eq!(
+        refused(&Request::CreateDir {
+            root: 1,
+            path: b"",
+            load: 0,
+            exec: 0,
+        }),
+        Refusal::Exists
+    );
+    assert_eq!(
+        refused(&Request::Delete {
+            root: 1,
+            path: b"!Edit",
+        }),
+        Refusal::AccessViolation,
+        "the folder is never deleted"
+    );
+    let rename = |from, to| Request::Rename { root: 1, from, to };
+    assert_eq!(
+        refused(&rename(b"!Edit.Sub", b"Sub")),
+        Refusal::WriteProtected,
+        "never moved out beside it"
+    );
+    assert_eq!(
+        refused(&rename(b"!Edit", b"!Other")),
+        Refusal::AccessViolation,
+        "the folder is never renamed"
+    );
+    assert_eq!(ask(&mut server, &create(b"!Edit.New")), Reply::Done);
+    assert_eq!(tree.names("/edit"), ["!Run,feb", "New", "Sub"]);
 }
 
 /// A session holds as many discs as its roots reply may name, `Transfer`

@@ -77,6 +77,30 @@ fn get_and_remove_name_a_range_by_its_start_alone() {
 }
 
 #[test]
+fn get_mut_changes_a_value_where_its_range_lies() {
+    let mut map: RangeMap<u64, char> = RangeMap::new();
+    map.insert(10..20, 'a').expect("fits");
+    map.insert(20..30, 'b').expect("fits");
+    assert!(
+        map.get_mut(15).is_none(),
+        "an interior address is not a start"
+    );
+    let (held, value) = map.get_mut(20).expect("held");
+    assert_eq!(held, 20..30);
+    *value = 'c';
+    assert_eq!(
+        map.covering(25).map(|(held, v)| (held, *v)),
+        Some((20..30, 'c'))
+    );
+    assert_eq!(
+        map.get(10).map(|(_, v)| *v),
+        Some('a'),
+        "its neighbour untouched"
+    );
+    assert_eq!(map.len(), 2);
+}
+
+#[test]
 fn overlapping_reports_every_intersecting_range_including_a_straddle() {
     let mut map: RangeMap<u64, char> = RangeMap::new();
     map.insert(0..10, 'a').expect("fits");

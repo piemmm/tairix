@@ -250,6 +250,7 @@ pub(crate) static TERRITORY_MANAGER: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[loaded],
+    leaves_frames: false,
     vectors: &[],
     resources: &[Resource {
         name: "Resources.TerrMgr.Messages",

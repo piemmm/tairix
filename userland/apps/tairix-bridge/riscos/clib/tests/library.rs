@@ -3,8 +3,9 @@
 
 mod common;
 
-use common::{numbered, program, run, run_built, Build, Builder, Calls};
+use common::{numbered, probe_of, program, run, run_built, started_session, Build, Builder, Calls};
 use tairix_riscos_filing::session::disc_file;
+use tairix_riscos_kernel::os::{Outcome, Wait};
 use tairix_riscos_kernel::swi::fp_emulator::VERSION;
 use tairix_riscos_kernel::vectors::UKSWI;
 
@@ -561,6 +562,77 @@ fn osgbpb_and_the_swi_calls_answer_as_recorded() {
     assert_eq!(probe.out(120), error, "the out block filled, R0 the error");
     assert_eq!(probe.out(160), probe.out(168), "swi_c's out block too");
     assert_eq!(probe.out(164), 0, "and its carry");
+}
+
+/// `OS_ReadC` through `_kernel_swi`: its answer and the out block's R0
+/// stored.
+const READ_C: &str = r"
+LDR r1, Lrin
+LDR r2, Lrout
+MOV r0, #4
+BL kvec+4*9
+STR r0, [r11, #0]
+LDR r2, Lrout
+LDR r0, [r2]
+STR r0, [r11, #4]
+B tail
+.Lrin DCD res+2048
+.Lrout DCD res+2112
+";
+
+/// `_kernel_swi` performs its SWI as the program's own, as RISC OS 5.30's
+/// library does, so one that waits waits as the program would: `OS_ReadC`
+/// with no key typed leaves the program waiting for input, and reads the
+/// key typed later.
+#[test]
+fn a_swi_the_library_performs_waits_as_the_program_s_own() {
+    let (mut session, tree) = started_session(&Build::plain(READ_C));
+    assert!(
+        matches!(
+            session.kernel.run(1 << 32),
+            Outcome::Waiting(Wait::Input { .. })
+        ),
+        "waiting for a key"
+    );
+    session.type_keys(b"Q");
+    let outcome = session.kernel.run(1 << 32);
+    assert!(matches!(outcome, Outcome::Ended(_)), "{outcome:?}");
+    let probe = probe_of(tree, outcome);
+    assert_eq!((probe.out(0), probe.out(4)), (0, u32::from(b'Q')));
+}
+
+/// `_kernel_oscli` given a command that runs, then one that does not, and
+/// the error `_kernel_last_oserror` then gives: its number stored.
+const OSCLI: &str = r#"
+LDR r0, Lok
+BL kvec+4*20
+STR r0, [r11, #0]
+LDR r0, Lbad
+BL kvec+4*20
+STR r0, [r11, #4]
+BL kvec+4*21
+LDR r0, [r0]
+STR r0, [r11, #8]
+B tail
+.Lok DCD cok
+.Lbad DCD cbad
+.cok EQUS "Set Probe$Oscli yes"
+EQUB 0
+.cbad EQUS "NoSuchCommandAnywhere"
+EQUB 0
+ALIGN
+"#;
+
+/// `_kernel_oscli` answers one for a command that ran, and minus two for one
+/// that failed, its error the last OS error.
+#[test]
+fn oscli_answers_one_or_minus_two_and_keeps_the_error() {
+    let probe = run(&Build::plain(OSCLI));
+    assert_eq!(
+        (probe.out(0), probe.out(4), probe.out(8)),
+        (1, OS_ERROR, 0xD6),
+        "ran; then not found"
+    );
 }
 
 /// In Supervisor mode, where an escape's callback waits: the IRQ state set

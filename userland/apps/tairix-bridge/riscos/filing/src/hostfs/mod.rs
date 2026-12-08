@@ -94,6 +94,7 @@ pub static HOST_FS: Builtin = Builtin {
         entries::file,
         entries::func,
     ],
+    leaves_frames: false,
     vectors: &[],
     resources: &[Resource {
         name: "Resources.HostFS.Messages",

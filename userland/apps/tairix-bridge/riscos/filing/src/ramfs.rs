@@ -83,6 +83,7 @@ pub static RAM_FS: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[disc_op, misc_op],
+    leaves_frames: false,
     vectors: &[],
     resources: &[Resource {
         name: "Resources.RamFS.Messages",

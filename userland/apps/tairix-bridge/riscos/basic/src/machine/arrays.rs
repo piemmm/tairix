@@ -10,7 +10,7 @@ use super::next::{Delivered, Next, Payload};
 use super::statements::{cont, Assign};
 use super::{len32, Machine, Mode, Step};
 use crate::messages::Error;
-use crate::stack::Kind;
+use crate::stack::{block, Kind};
 use crate::token;
 use crate::value::{Number, Text, Value};
 
@@ -84,14 +84,17 @@ const fn array_op(b: u8) -> Option<Op> {
 impl Machine<'_, '_> {
     /// The shape of the array whose pointer word is at `pointer_at`.
     pub(crate) fn shape(&mut self, pointer_at: u32, element: Element) -> Step<Shape> {
-        let block = self.os.read_word(pointer_at)?;
+        let block = self.os.as_caller().read_word(pointer_at)?;
         if block < UNDIMENSIONED_BELOW {
             return Err(Error::Undimensioned.into());
         }
         let mut sizes = [0; SUBSCRIPTS_MOST];
         let mut dimensions = 0;
         loop {
-            let size = self.os.read_word(block + 4 * len32(dimensions))?;
+            let size = self
+                .os
+                .as_caller()
+                .read_word(block + 4 * len32(dimensions))?;
             if size == 0 {
                 break;
             }
@@ -101,7 +104,10 @@ impl Machine<'_, '_> {
             sizes[dimensions] = size;
             dimensions += 1;
         }
-        let total = self.os.read_word(block + 4 * len32(dimensions) + 4)?;
+        let total = self
+            .os
+            .as_caller()
+            .read_word(block + 4 * len32(dimensions) + 4)?;
         Ok(Shape {
             sizes,
             dimensions,
@@ -375,7 +381,8 @@ impl Machine<'_, '_> {
         let room = into.total.checked_mul(size).ok_or(Error::ArraySize)?;
         let (result, saved_sp) = if aliased {
             let saved = self.sp;
-            let at = self.local_block(room.div_ceil(4) as usize, 1, Error::MatrixSame)?;
+            let at =
+                self.local_block(room.div_ceil(4) as usize, block::SCRATCH, Error::MatrixSame)?;
             (at, Some(saved))
         } else {
             (into.first, None)
@@ -401,7 +408,7 @@ impl Machine<'_, '_> {
             }
         }
         if let Some(saved) = saved_sp {
-            self.os.copy_bytes(result, into.first, room)?;
+            self.os.as_caller().copy_bytes(result, into.first, room)?;
             self.sp = saved;
         }
         Ok(())

@@ -65,6 +65,8 @@ pub(crate) enum Routine {
     HeapFree,
     /// Where a C program's `main` returns, to `exit`.
     MainReturned,
+    /// Where the SWI a routine left for its stub to perform comes back.
+    SwiReturned,
 }
 
 /// The kernel chunk's entries, in the PRM's order.
@@ -120,7 +122,7 @@ pub(crate) const ENTRIES: [Code; 48] = [
 ];
 
 /// Each [`Routine`]'s code, in [`own_index`]'s order.
-pub(crate) const OWN: [Code; 27] = [
+pub(crate) const OWN: [Code; 28] = [
     trap::trap_returned,
     trap::event_returned,
     init::init_returned,
@@ -148,10 +150,11 @@ pub(crate) const OWN: [Code; 27] = [
     crate::c::alloc::malloc,
     crate::c::alloc::free,
     crate::c::init::exit,
+    os::swi_returned,
 ];
 
 /// The routines' place after the chunks' entries.
-const fn own_index(routine: Routine) -> usize {
+pub(crate) const fn own_index(routine: Routine) -> usize {
     match routine {
         Routine::TrapReturned => 0,
         Routine::EventReturned => 1,
@@ -177,6 +180,7 @@ const fn own_index(routine: Routine) -> usize {
         Routine::HeapAlloc => 24,
         Routine::HeapFree => 25,
         Routine::MainReturned => 26,
+        Routine::SwiReturned => 27,
     }
 }
 

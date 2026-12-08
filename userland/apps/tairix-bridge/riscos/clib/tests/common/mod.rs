@@ -13,7 +13,7 @@ use std::fmt::Write;
 use std::sync::LazyLock;
 
 use tairix_fscopy::fixture::Tree;
-use tairix_riscos_filing::session::{command, disc_file, session, Setup, DISC};
+use tairix_riscos_filing::session::{command, disc_file, session, Session, Setup, DISC};
 use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{Fail, Kernel, Outcome, Unwind};
 
@@ -269,23 +269,22 @@ pub fn run_program(program: &str, line: &str, files: &[(&str, &[u8])]) -> Probe 
 /// Each of `builders` run by `*BASIC -quit` in turn, then `line`, with
 /// `files` on the disc too: the files the run left.
 pub fn run_built(builders: &[(&str, &str)], line: &str, files: &[(&str, &[u8])]) -> Probe {
-    let mut tree = Tree::new().dir(DISC);
-    for (name, text) in builders {
-        tree = tree.file(&format!("{DISC}/{name},fff"), text.as_bytes());
-    }
-    for (name, bytes) in files {
-        tree = tree.file(&format!("{DISC}/{name}"), bytes);
-    }
-    let mut kernel = hosted(&tree);
-    for (name, _) in builders {
-        started(&mut kernel, &format!("BASIC -quit HostFS:$.{name}"));
-        kernel.run(BUDGET);
-        if let Some(error) = disc_file(&tree, &format!("{name}Err")) {
-            panic!("{name} failed: {}", String::from_utf8_lossy(&error));
-        }
-    }
-    started(&mut kernel, line);
-    let outcome = kernel.run(BUDGET);
+    let (mut session, tree) = built(builders, line, files);
+    let outcome = session.kernel.run(BUDGET);
+    probe_of(tree, outcome)
+}
+
+/// `build`'s client started in a session of its own, for a test to run.
+pub fn started_session(build: &Build<'_>) -> (Session, Tree) {
+    built(
+        &[("Mk", &program(build))],
+        "Run HostFS:$.CTest probe args",
+        &[],
+    )
+}
+
+/// What the client a session ran left on `tree`, having ended as `outcome`.
+pub fn probe_of(tree: Tree, outcome: Outcome) -> Probe {
     let mut probe = Probe {
         results: disc_file(&tree, "CRes").unwrap_or_default(),
         statics: disc_file(&tree, "CStat").unwrap_or_default(),
@@ -297,15 +296,32 @@ pub fn run_built(builders: &[(&str, &str)], line: &str, files: &[(&str, &[u8])])
     probe
 }
 
-fn hosted(tree: &Tree) -> Kernel {
-    session(&Setup {
+/// A session with each of `builders` run by `*BASIC -quit` in turn and
+/// `line` started, with `files` on its disc too.
+fn built(builders: &[(&str, &str)], line: &str, files: &[(&str, &[u8])]) -> (Session, Tree) {
+    let mut tree = Tree::new().dir(DISC);
+    for (name, text) in builders {
+        tree = tree.file(&format!("{DISC}/{name},fff"), text.as_bytes());
+    }
+    for (name, bytes) in files {
+        tree = tree.file(&format!("{DISC}/{name}"), bytes);
+    }
+    let mut session = session(&Setup {
         vdu: None,
         modules: MODULES.as_slice(),
         bytes: SLOT,
         keys: &[],
-        disc: Some(tree),
-    })
-    .kernel
+        disc: Some(&tree),
+    });
+    for (name, _) in builders {
+        started(&mut session.kernel, &format!("BASIC -quit HostFS:$.{name}"));
+        session.kernel.run(BUDGET);
+        if let Some(error) = disc_file(&tree, &format!("{name}Err")) {
+            panic!("{name} failed: {}", String::from_utf8_lossy(&error));
+        }
+    }
+    started(&mut session.kernel, line);
+    (session, tree)
 }
 
 fn started(kernel: &mut Kernel, line: &str) {

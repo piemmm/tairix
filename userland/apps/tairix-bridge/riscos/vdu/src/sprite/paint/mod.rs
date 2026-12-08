@@ -188,26 +188,13 @@ pub(crate) struct Destination {
 }
 
 impl Destination {
-    /// The destination as it stands: a screen that holds no pixels shows
-    /// none of a plot, its window empty.
+    /// The destination as it stands.
     pub(crate) fn now(os: &mut Os<'_>) -> Result<Self, Fail> {
         state::with(os, |vdu, _| {
-            let (canvas, window) = vdu.canvas().map_or(
-                (
-                    Canvas::NONE,
-                    Rect {
-                        left: 0,
-                        bottom: 0,
-                        right: -1,
-                        top: -1,
-                    },
-                ),
-                |canvas| (canvas, vdu.graphics.window),
-            );
             Ok(Self {
                 format: *vdu.format(),
-                canvas,
-                window,
+                canvas: vdu.canvas(),
+                window: vdu.graphics.window,
             })
         })
     }

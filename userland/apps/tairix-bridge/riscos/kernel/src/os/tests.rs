@@ -318,7 +318,6 @@ const NOTING: crate::output::VduDrivers = crate::output::VduDrivers {
     monitor: |_| 0,
     set_monitor: |_, _| {},
     origin: |_| (0, 0),
-    place: crate::output::no_place,
     routines: &[],
     vectors: &[],
 };
@@ -823,6 +822,7 @@ static PEEKS: crate::module::Builtin = crate::module::Builtin {
     finalise: None,
     start: None,
     routines: &[peeks, writes],
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: None,
@@ -1226,6 +1226,7 @@ static NESTS: crate::module::Builtin = crate::module::Builtin {
     finalise: None,
     start: None,
     routines: &[nests],
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: None,

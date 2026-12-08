@@ -163,10 +163,9 @@ pub fn line(os: &mut Os<'_>, row: u32, out: &mut Vec<u32>) -> Result<(), Fail> {
         if out.try_reserve_exact(stored * doubled).is_err() {
             return Err(os.no_memory());
         }
-        let Some(shown) = vdu.screen.shown() else {
-            return Ok(());
-        };
-        shown.pixels(os, row, 0, format.width() - 1, out)?;
+        vdu.screen
+            .shown()
+            .pixels(os, row, 0, format.width() - 1, out)?;
         out.resize(stored * doubled, 0);
         let bits = 1u32 << format.log2_bpp();
         let mask = format.pixel_mask();

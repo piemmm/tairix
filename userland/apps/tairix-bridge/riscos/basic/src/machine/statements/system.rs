@@ -12,7 +12,7 @@ use super::super::next::{Delivered, Next, Payload};
 use super::super::{flag, len32, Leave, Machine, Mode, Step, Trap};
 use super::cont;
 use crate::messages::Error;
-use crate::stack::Kind;
+use crate::stack::{block, local, Kind};
 use crate::token;
 use crate::value::{Text, Value};
 use crate::workspace::{self as ws, reg};
@@ -49,16 +49,20 @@ impl Machine<'_, '_> {
     /// `ON ERROR`'s forms: `OFF`, `LOCAL` and statements to run on an error.
     pub(crate) fn on_error(&mut self) -> Step<Next> {
         if self.take(token::OFF)? {
-            self.os.write_word(reg::ON_ERROR.at(), 0)?;
+            self.os.as_caller().write_word(reg::ON_ERROR.at(), 0)?;
             return Ok(Next::Done);
         }
         let local = self.take(token::LOCAL)?;
         let sp = if local { self.sp } else { self.himem };
         self.skip_spaces()?;
-        self.os.write_word(reg::ON_ERROR.at(), self.ptr)?;
-        self.os.write_word(reg::ON_ERROR_SP.at(), sp)?;
+        self.os
+            .as_caller()
+            .write_word(reg::ON_ERROR.at(), self.ptr)?;
+        self.os.as_caller().write_word(reg::ON_ERROR_SP.at(), sp)?;
         let line = if self.line == 0 { 0 } else { self.line };
-        self.os.write_word(reg::ON_ERROR_LINE.at(), line)?;
+        self.os
+            .as_caller()
+            .write_word(reg::ON_ERROR_LINE.at(), line)?;
         self.skip_line()?;
         Ok(Next::Done)
     }
@@ -66,9 +70,9 @@ impl Machine<'_, '_> {
     /// `LOCAL ERROR`: the error handling in force saved, to come back at the
     /// routine's end or `RESTORE ERROR`.
     pub(crate) fn local_error(&mut self) -> Step {
-        let handler = self.os.read_word(reg::ON_ERROR.at())?;
-        let sp = self.os.read_word(reg::ON_ERROR_SP.at())?;
-        let line = self.os.read_word(reg::ON_ERROR_LINE.at())?;
+        let handler = self.os.as_caller().read_word(reg::ON_ERROR.at())?;
+        let sp = self.os.as_caller().read_word(reg::ON_ERROR_SP.at())?;
+        let line = self.os.as_caller().read_word(reg::ON_ERROR_LINE.at())?;
         self.push(Kind::LocalError, 0, &[handler, sp, line])
     }
 
@@ -85,22 +89,23 @@ impl Machine<'_, '_> {
     pub(crate) fn restore_local_error(&mut self) -> Step {
         let mut words = [0; 3];
         self.pop_record(Kind::LocalError, &mut words)?;
-        self.os.write_word(reg::ON_ERROR.at(), words[0])?;
-        self.os.write_word(reg::ON_ERROR_SP.at(), words[1])?;
-        Ok(self.os.write_word(reg::ON_ERROR_LINE.at(), words[2])?)
+        self.os
+            .as_caller()
+            .write_word(reg::ON_ERROR.at(), words[0])?;
+        self.os
+            .as_caller()
+            .write_word(reg::ON_ERROR_SP.at(), words[1])?;
+        Ok(self
+            .os
+            .as_caller()
+            .write_word(reg::ON_ERROR_LINE.at(), words[2])?)
     }
 
     // ERROR and REPORT.
 
     /// `ERROR [EXT] number, message`.
     pub(crate) fn error_statement(&mut self) -> Step<Next> {
-        let ext = self.skip_spaces()? == b'E' && self.byte_at(self.ptr + 1)? == b'X';
-        if ext {
-            if self.byte_at(self.ptr + 2)? != b'T' {
-                return Err(Error::Syntax.into());
-            }
-            self.ptr += 3;
-        }
+        let ext = self.take(token::EXT)?;
         self.evaluate(cont::ERROR, Payload::of(&[u32::from(ext), 0, 0]))
     }
 
@@ -113,9 +118,13 @@ impl Machine<'_, '_> {
         }
         let text = string_of(value)?;
         let block = ws::STRACC.at();
-        self.os.write_word(block, payload.word(2))?;
-        self.os.write_bytes(block + 4, text.as_bytes())?;
-        self.os.write_byte(block + 4 + u32::from(text.len()), 0)?;
+        self.os.as_caller().write_word(block, payload.word(2))?;
+        self.os
+            .as_caller()
+            .write_bytes(block + 4, text.as_bytes())?;
+        self.os
+            .as_caller()
+            .write_byte(block + 4 + u32::from(text.len()), 0)?;
         if payload.word(0) != 0 {
             return self.leave_with_error(block);
         }
@@ -137,7 +146,9 @@ impl Machine<'_, '_> {
         match b {
             token::ON => {
                 self.ptr += 1;
-                self.os.write_word(reg::TRACE_LIMIT.at(), u32::MAX)?;
+                self.os
+                    .as_caller()
+                    .write_word(reg::TRACE_LIMIT.at(), u32::MAX)?;
                 self.trace_flags(flag::TRACE, 0)?;
             }
             token::OFF => {
@@ -180,16 +191,20 @@ impl Machine<'_, '_> {
         if payload.word(0) == trace::TO {
             let name = string_of(value)?;
             let at = ws::STRACC.at();
-            self.os.write_bytes(at, name.as_bytes())?;
-            self.os.write_byte(at + u32::from(name.len()), b'\r')?;
+            self.os.as_caller().write_bytes(at, name.as_bytes())?;
+            self.os
+                .as_caller()
+                .write_byte(at + u32::from(name.len()), b'\r')?;
             let mut regs = Regs::default();
             regs.r[..2].copy_from_slice(&[swi::find::OUTPUT | swi::find::NO_PATH, at]);
             self.os.perform(X | swi::FIND, &mut regs)?;
             self.close_trace_file()?;
-            self.os.write_word(ws::TRACEF.at(), regs.r[0])?;
+            self.os.as_caller().write_word(ws::TRACEF.at(), regs.r[0])?;
         } else {
             let limit = self.int_value(value)?.cast_unsigned();
-            self.os.write_word(reg::TRACE_LIMIT.at(), limit)?;
+            self.os
+                .as_caller()
+                .write_word(reg::TRACE_LIMIT.at(), limit)?;
             self.trace_flags(flag::TRACE, 0)?;
         }
         Ok(Next::Done)
@@ -199,22 +214,22 @@ impl Machine<'_, '_> {
     /// `ESCWORD`, which called code reads.
     fn trace_flags(&mut self, set: u32, cleared: u32) -> Step {
         self.flags = self.flags & !cleared | set;
-        let word = self.os.read_word(ws::ESCWORD.at())?;
+        let word = self.os.as_caller().read_word(ws::ESCWORD.at())?;
         let word = if self.flags & (flag::TRACE | flag::TRACE_PROC) == 0 {
             word & !ws::TRACING
         } else {
             word | ws::TRACING
         };
-        Ok(self.os.write_word(ws::ESCWORD.at(), word)?)
+        Ok(self.os.as_caller().write_word(ws::ESCWORD.at(), word)?)
     }
 
     /// The trace file closed, if one is open.
     fn close_trace_file(&mut self) -> Step {
-        let handle = self.os.read_word(ws::TRACEF.at())?;
+        let handle = self.os.as_caller().read_word(ws::TRACEF.at())?;
         if handle != 0 {
             let mut regs = Regs::default();
             regs.r[..2].copy_from_slice(&[swi::find::CLOSE, handle]);
-            self.os.write_word(ws::TRACEF.at(), 0)?;
+            self.os.as_caller().write_word(ws::TRACEF.at(), 0)?;
             self.os.perform(X | swi::FIND, &mut regs)?;
         }
         Ok(())
@@ -226,7 +241,7 @@ impl Machine<'_, '_> {
             return Ok(());
         }
         let number = self.line_number()?;
-        let limit = self.os.read_word(reg::TRACE_LIMIT.at())?;
+        let limit = self.os.as_caller().read_word(reg::TRACE_LIMIT.at())?;
         if number > limit {
             return Ok(());
         }
@@ -236,7 +251,7 @@ impl Machine<'_, '_> {
         text.push_bytes(digits.as_bytes())
             .ok_or(Error::StringTooLong)?;
         text.push_bytes(b"] ").ok_or(Error::StringTooLong)?;
-        let handle = self.os.read_word(ws::TRACEF.at())?;
+        let handle = self.os.as_caller().read_word(ws::TRACEF.at())?;
         if handle == 0 {
             return self.output(text.as_bytes());
         }
@@ -261,7 +276,7 @@ impl Machine<'_, '_> {
     pub(crate) fn run_program(&mut self) -> Step {
         self.clear()?;
         self.flags |= flag::RUNNING;
-        self.os.write_word(reg::ERL.at(), 0)?;
+        self.os.as_caller().write_word(reg::ERL.at(), 0)?;
         self.line = 0;
         let first = self.page;
         if self.byte_at(first)? != b'\r' {
@@ -289,7 +304,7 @@ impl Machine<'_, '_> {
     /// `QUIT`, with an exit code or without.
     pub(crate) fn quit_statement(&mut self) -> Step<Next> {
         if self.at_statement_end()? {
-            self.os.write_word(reg::EXIT_CODE.at(), 0)?;
+            self.os.as_caller().write_word(reg::EXIT_CODE.at(), 0)?;
             self.mode = Mode::Quit;
             return Ok(Next::Leave(Leave::Quit));
         }
@@ -299,7 +314,7 @@ impl Machine<'_, '_> {
     /// `QUIT`'s code.
     pub(crate) fn quit_code(&mut self, value: &Value) -> Step<Next> {
         let code = self.int_value(value)?.cast_unsigned();
-        self.os.write_word(reg::EXIT_CODE.at(), code)?;
+        self.os.as_caller().write_word(reg::EXIT_CODE.at(), code)?;
         self.mode = Mode::Quit;
         Ok(Next::Leave(Leave::Quit))
     }
@@ -335,8 +350,10 @@ impl Machine<'_, '_> {
     pub(crate) fn command_then(&mut self, text: &Text, then: Then) -> Step<Next> {
         let words = (u32::from(text.len()) + 1).div_ceil(4) as usize;
         let at = self.stack_block(words)?;
-        self.os.write_bytes(at, text.as_bytes())?;
-        self.os.write_byte(at + u32::from(text.len()), b'\r')?;
+        self.os.as_caller().write_bytes(at, text.as_bytes())?;
+        self.os
+            .as_caller()
+            .write_byte(at + u32::from(text.len()), b'\r')?;
         self.push(Kind::Guest, Guest::Command as u8, &[then as u32])?;
         self.mode = Mode::Away;
         let mut regs = [0; 10];
@@ -351,7 +368,7 @@ impl Machine<'_, '_> {
     /// A block of `words` words on the stack for the machine's own use, in a
     /// record of its own: its address.
     fn stack_block(&mut self, words: usize) -> Step<u32> {
-        self.local_block(words, 1, Error::NoRoom)
+        self.local_block(words, block::SCRATCH, Error::NoRoom)
     }
 
     // CALL and USR.
@@ -375,7 +392,7 @@ impl Machine<'_, '_> {
             }
             Delivered::Lvalue(lvalue) => {
                 let place = lvalue.place.call_type(self.dialect());
-                self.push(Kind::Local, 2, &[lvalue.address, place])?;
+                self.push(Kind::Local, local::CALL, &[lvalue.address, place])?;
                 let count = count.checked_add(1).ok_or(Error::StackCorrupt)?;
                 let payload = payload.with(1, count);
                 if self.take(b',')? {
@@ -401,16 +418,21 @@ impl Machine<'_, '_> {
         let list = self.stack_block(2 * count as usize)?;
         for i in 0..count {
             let header = self.header_at(base)?.ok_or(Error::StackCorrupt)?;
-            if (header.kind, header.aux) != (Kind::Local, 2) {
+            if (header.kind, header.aux) != (Kind::Local, local::CALL) {
                 return Err(Error::StackCorrupt.into());
             }
-            let (lvalue, kind) = (self.os.read_word(base + 4)?, self.os.read_word(base + 8)?);
-            self.os.write_word(list + 8 * i, lvalue)?;
-            self.os.write_word(list + 8 * i + 4, kind)?;
+            let (lvalue, kind) = (
+                self.os.as_caller().read_word(base + 4)?,
+                self.os.as_caller().read_word(base + 8)?,
+            );
+            self.os.as_caller().write_word(list + 8 * i, lvalue)?;
+            self.os.as_caller().write_word(list + 8 * i + 4, kind)?;
             base += header.length;
         }
         let mut regs = [0; 14];
-        self.os.read_words(ws::RESIDENT.at(), &mut regs[..8])?;
+        self.os
+            .as_caller()
+            .read_words(ws::RESIDENT.at(), &mut regs[..8])?;
         regs[8] = ws::ARGP;
         regs[9] = list;
         regs[10] = count;
@@ -452,8 +474,10 @@ impl Machine<'_, '_> {
                     Value::Str(text) => {
                         let words = (u32::from(text.len()) + 1).div_ceil(4) as usize;
                         let at = self.stack_block(words)?;
-                        self.os.write_bytes(at, text.as_bytes())?;
-                        self.os.write_byte(at + u32::from(text.len()), 0)?;
+                        self.os.as_caller().write_bytes(at, text.as_bytes())?;
+                        self.os
+                            .as_caller()
+                            .write_byte(at + u32::from(text.len()), 0)?;
                         self.push(Kind::Int, 1, &[at])?;
                     }
                     number => {
@@ -505,15 +529,15 @@ impl Machine<'_, '_> {
             match (header.kind, header.aux) {
                 (Kind::Int, 1) if left > 0 => {
                     left -= 1;
-                    regs[left] = self.os.read_word(at + 4)?;
+                    regs[left] = self.os.as_caller().read_word(at + 4)?;
                 }
-                (Kind::LocalBlock, 1) => {}
+                (Kind::LocalBlock, block::SCRATCH) => {}
                 (Kind::Int, 0) if left == 0 => break header,
                 _ => return Err(Error::StackCorrupt.into()),
             }
             at += header.length;
         };
-        let number = [self.os.read_word(at + 4)?];
+        let number = [self.os.as_caller().read_word(at + 4)?];
         let base = at + header.length;
         let outputs = self.take(token::TO)?;
         self.push(
@@ -544,8 +568,10 @@ impl Machine<'_, '_> {
     /// A SWI's number from its name, as `OS_SWINumberFromString` gives it.
     fn swi_number(&mut self, name: &Text) -> Step<u32> {
         let at = ws::STRACC.at();
-        self.os.write_bytes(at, name.as_bytes())?;
-        self.os.write_byte(at + u32::from(name.len()), 0)?;
+        self.os.as_caller().write_bytes(at, name.as_bytes())?;
+        self.os
+            .as_caller()
+            .write_byte(at + u32::from(name.len()), 0)?;
         let mut regs = Regs::default();
         regs.r[1] = at;
         self.os
@@ -569,7 +595,10 @@ impl Machine<'_, '_> {
             return Err(Error::StackCorrupt.into());
         }
         let slot = if flags { len32(SYS_REGISTERS) } else { index };
-        let value = self.os.read_word(regs_at.wrapping_add(4 * slot))?;
+        let value = self
+            .os
+            .as_caller()
+            .read_word(regs_at.wrapping_add(4 * slot))?;
         let value = if lvalue.place.is_string() {
             Value::Str(self.string_at(value)?)
         } else {
@@ -605,7 +634,7 @@ impl Machine<'_, '_> {
         let mut kept = [0_u32; SYS_REGISTERS + 2];
         let header = self.pop_record(Kind::LocalBlock, &mut kept)?;
         let base = kept[SYS_REGISTERS + 1];
-        if header.aux != 2 || base < self.sp || base > self.himem {
+        if header.aux != block::SYS || base < self.sp || base > self.himem {
             return Err(Error::StackCorrupt.into());
         }
         self.sp = base;
@@ -616,7 +645,7 @@ impl Machine<'_, '_> {
     fn string_at(&mut self, at: u32) -> Step<Text> {
         let mut text = Text::EMPTY;
         for i in 0..crate::value::STRING_MOST {
-            let b = self.os.read_byte(at.wrapping_add(len32(i)))?;
+            let b = self.os.as_caller().read_byte(at.wrapping_add(len32(i)))?;
             if matches!(b, 0 | b'\n' | b'\r') {
                 break;
             }
@@ -684,7 +713,7 @@ impl Machine<'_, '_> {
         kept[..SYS_REGISTERS].copy_from_slice(&regs.r[..SYS_REGISTERS]);
         kept[SYS_REGISTERS] = nzcv(regs.flags);
         kept[SYS_REGISTERS + 1] = words[2];
-        self.push(Kind::LocalBlock, 2, &kept)?;
+        self.push(Kind::LocalBlock, block::SYS, &kept)?;
         let regs_at = self.sp + 4;
         if words[1] == 0 {
             return self.sys_done();
@@ -753,8 +782,10 @@ impl Machine<'_, '_> {
             &[self.ptr, self.line],
         )?;
         let at = self.stack_block((tokens.len() + 1).div_ceil(4))?;
-        self.os.write_bytes(at, &tokens)?;
-        self.os.write_byte(at + len32(tokens.len()), b'\r')?;
+        self.os.as_caller().write_bytes(at, &tokens)?;
+        self.os
+            .as_caller()
+            .write_byte(at + len32(tokens.len()), b'\r')?;
         self.push(Kind::Continuation, cont::TEXT_END, &[])?;
         self.push(Kind::Expression, 0, &[])?;
         self.ptr = at;
@@ -794,7 +825,7 @@ impl Machine<'_, '_> {
     /// The machine left BASIC with the error at `block`, as `ERROR EXT`
     /// does: its handlers given back and the error raised to its parent.
     fn leave_with_error(&mut self, block: u32) -> Step<Next> {
-        self.os.write_word(reg::EXIT_CODE.at(), block)?;
+        self.os.as_caller().write_word(reg::EXIT_CODE.at(), block)?;
         self.flags |= flag::OS_ERROR;
         self.mode = Mode::Quit;
         Ok(Next::Leave(Leave::Quit))
@@ -822,7 +853,7 @@ impl Machine<'_, '_> {
             return Err(Error::StackCorrupt.into());
         }
         let place = lvalue.place.call_type(self.dialect());
-        self.push(Kind::Local, 3, &[lvalue.address, place])?;
+        self.push(Kind::Local, local::MOUSE, &[lvalue.address, place])?;
         let count = index + 1;
         if count < 4 && self.take(b',')? {
             return self.lvalue(cont::MOUSE, Payload::of(&[count]));

@@ -514,6 +514,7 @@ pub(crate) fn select(os: &mut Os<'_>, spec: &Spec) -> Result<(), Fail> {
         .checked_mul(banks)
         .and_then(|bytes| bytes.checked_next_multiple_of(tairix_riscos_arm::mmu::PAGE_SIZE))
         .ok_or_else(|| os.error(BAD_MODE))?;
+    screen::leave_desktop(os, needed)?;
     let size = with(os, |vdu, _| Ok(vdu.screen.size))?;
     if needed > size {
         let mut grow = Regs::new([screen::AREA, needed - size, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -575,10 +576,10 @@ fn change(
 }
 
 /// A Wimp task's context's screen (`plans/RISCOS-EMULATOR.md` decision 13):
-/// given `screen`, the desktop's mode, its work area at 32 bits a pixel,
-/// holding no pixels, and the screen's memory given back; given none, its
-/// task is gone, and it is a screen of its own again, in the mode it had,
-/// the next time it is written to.
+/// given `screen`, the desktop's mode, its work area at 32 bits a pixel, on
+/// the desktop's screen memory, which every Wimp task's context shares, its
+/// own given back; given none, its task is gone, and it is a screen of its
+/// own again, in the mode it had, the next time it is written to.
 pub(crate) fn desktop(os: &mut Os<'_>, screen: Option<DesktopScreen>) -> Result<(), Fail> {
     let now = with(os, |vdu, _| Ok(vdu.screen.desktop))?;
     let Some(screen) = screen else {
@@ -616,27 +617,9 @@ pub(crate) fn desktop(os: &mut Os<'_>, screen: Option<DesktopScreen>) -> Result<
         own,
         lapsed: false,
     };
+    screen::hold_desktop(os, format.screen_bytes())?;
     change(os, &resolved, false, monitor, Some(&shown))?;
-    let size = with(os, |vdu, _| Ok(vdu.screen.size))?;
-    if size != 0 {
-        let mut shrink = Regs::new([
-            screen::AREA,
-            size.wrapping_neg(),
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ]);
-        os.perform(X | CHANGE_DYNAMIC_AREA, &mut shrink)?;
-    }
-    Ok(())
+    screen::fit_desktop(os)
 }
 
 /// The selector of `screen`'s mode, which the host shows as the monitor
@@ -721,7 +704,8 @@ fn bound_mouse(os: &mut Os<'_>, format: &Format) {
 }
 
 /// The drivers' state for `resolved`: every window, cursor, colour and
-/// pattern as a mode change leaves it, the screen cleared.
+/// pattern as a mode change leaves it, the screen cleared unless it is the
+/// desktop's.
 fn apply(
     vdu: &mut Vdu,
     os: &mut Os<'_>,
@@ -755,8 +739,11 @@ fn apply(
     os.set_byte_var(tairix_riscos_kernel::byte::var::PAGE_LINES, 0);
     crate::changed::reset(os)?;
     vdu.colours.publish(os, &format)?;
-    let w = vdu.text.window;
-    vdu.clear_cells(os, w.left, w.top, w.right, w.bottom)?;
+    // The desktop's screen holds every task's windows as they were drawn.
+    if desktop.is_none() {
+        let w = vdu.text.window;
+        vdu.clear_cells(os, w.left, w.top, w.right, w.bottom)?;
+    }
     crate::changed::reset(os)
 }
 
@@ -774,7 +761,8 @@ pub(crate) fn fresh_state(format: &Format, flags: u8) -> (Text, Graphics, Colour
 
 /// `OS_CheckModeValid`: R0 the mode, kept with C clear and Z set where it
 /// can be shown; else C set, R0 -1 and R1 what is shown instead, or -2 where
-/// nothing is; or R0 -2 where the screen's memory as it is cannot hold it.
+/// nothing is; or R0 -2 where the most the screen's memory may grow to
+/// cannot hold it.
 pub(crate) fn check_mode_valid(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let Some(spec) = read_spec(os, regs.r[0])? else {
         regs.r[0] = u32::MAX;
@@ -785,13 +773,15 @@ pub(crate) fn check_mode_valid(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), F
     let monitor = with(os, |vdu, _| Ok(vdu.monitor))?;
     match resolve(os, &spec, monitor)? {
         Outcome::Valid(resolved) => {
-            let size = with(os, |vdu, _| Ok(vdu.screen.size))?;
+            // A mode change grows the context's own screen, at the layout's
+            // screen place, to hold its mode.
+            let most = os.layout().screen.most();
             let banks = if resolved.shadow { 2 } else { 1 };
             let fits = resolved
                 .format
                 .screen_bytes()
                 .checked_mul(banks)
-                .is_some_and(|bytes| bytes <= size);
+                .is_some_and(|bytes| bytes <= most);
             if !fits {
                 regs.r[0] = 0xFFFF_FFFE;
                 regs.set_flag(psr::C, true);
@@ -1035,11 +1025,9 @@ pub(crate) fn start_screen(os: &mut Os<'_>) -> Result<(), Fail> {
         },
         Outcome::Unknown => fallback(),
     };
-    let handler = os
-        .vdu_routine(crate::routine::SCREEN_AREA)
-        .ok_or_else(|| os.no_memory())?;
     let needed = resolved.format.screen_bytes();
-    let (base, size) = screen::make_area(os, configured_size.max(needed), handler)?;
+    let most = os.layout().screen.most();
+    let (base, size) = screen::make_area(os, configured_size.max(needed).min(most))?;
     let (selector_copy, check_copy) = selector_copies(os)?;
     let format = resolved.format;
     let (text, graphics, colours) = fresh_state(&format, 0);

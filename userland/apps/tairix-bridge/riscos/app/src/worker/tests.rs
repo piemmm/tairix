@@ -9,8 +9,10 @@ use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::layout::{RISC_OS_5, SHARED};
 use tairix_riscos_kernel::memory::policy::Ceiling;
-use tairix_riscos_kernel::os::{Ending, Kernel, Model, Pulse};
+use tairix_riscos_kernel::os::{Ending, Kernel, Model, Pulse, Regs};
 use tairix_riscos_kernel::relay::{Relayed, Side};
+use tairix_riscos_kernel::swi::os::MODULE;
+use tairix_riscos_kernel::swi::X;
 use tairix_riscos_session::protocol::Platform;
 
 use super::*;
@@ -131,7 +133,7 @@ fn a_machine_mode_session_is_made_in_its_machine_s_layout_with_its_chips() {
     };
     let config = worker.config(Box::new(Idle), machine).unwrap();
     assert!(matches!(config.model, Model::Machine(Machine::Archimedes)));
-    let mut kernel = Kernel::new(config).expect("the machine's kernel made, every module in it");
+    let mut kernel = Kernel::new(config).expect("the machine's kernel made");
     assert_eq!(kernel.os().release_answers(), Machine::Archimedes.release());
     let config = worker.config(Box::new(Idle), started(None)).unwrap();
     assert!(
@@ -154,6 +156,50 @@ fn a_machine_mode_session_is_made_in_its_machine_s_layout_with_its_chips() {
         "a 32-bit program's stray access aborts, no machine mode to offer it"
     );
     assert!(Kernel::new(config).is_ok());
+}
+
+/// The titles of the ROM modules `kernel` left dormant at reset, as
+/// `OS_Module` 20 lists them.
+fn dormant(kernel: &mut Kernel) -> Vec<String> {
+    let mut os = kernel.os();
+    let mut dormant = Vec::new();
+    let mut regs = Regs::default();
+    regs.r[2] = u32::MAX;
+    loop {
+        regs.r[0] = 20;
+        if os.perform(X | MODULE, &mut regs).is_err() {
+            return dormant;
+        }
+        if regs.r[4] == 0 {
+            let mut title = [0u8; 64];
+            os.read_bytes(regs.r[3], &mut title).unwrap();
+            let end = title.iter().position(|&b| b == 0).unwrap();
+            dormant.push(String::from_utf8(title[..end].to_vec()).unwrap());
+        }
+    }
+}
+
+/// Each layout a session is made in has room for every module's areas, so
+/// every module starts at reset but RamFS, which waits for its empty RAM
+/// disc to be given room.
+#[test]
+fn every_module_starts_at_reset_in_each_layout() {
+    let machine = Started {
+        ceiling: Ceiling::of_pages(Machine::Archimedes.ram_pages()).unwrap(),
+        platform: Platform::Machine(Machine::Archimedes),
+        ..started(None)
+    };
+    let wide = Started {
+        platform: Platform::Bits32,
+        ..started(None)
+    };
+    for started in [started(None), wide, machine] {
+        let platform = started.platform;
+        let (mut worker, _) = worker();
+        let config = worker.config(Box::new(Idle), started).unwrap();
+        let mut kernel = Kernel::new(config).unwrap();
+        assert_eq!(dormant(&mut kernel), ["RamFS"], "{platform:?}");
+    }
 }
 
 #[test]

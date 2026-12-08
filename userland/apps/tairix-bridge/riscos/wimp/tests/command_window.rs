@@ -8,8 +8,8 @@
 mod common;
 
 use common::{initialise, swi, wimp_session, TASK};
-use tairix_riscos_filing::session::{command, Session};
-use tairix_riscos_kernel::os::{Ended, Fail, Outcome, Regs, Unwind, Wait};
+use tairix_riscos_filing::session::Session;
+use tairix_riscos_kernel::os::{Ended, Outcome, Regs, Wait};
 use tairix_riscos_kernel::swi::{wimp, X};
 
 /// A turn, in instructions, as the session's worker gives one.
@@ -34,20 +34,9 @@ fn shown(s: &mut Session) -> bool {
     s.kernel.os().screen_shown()
 }
 
-/// `program` run in BASIC in the current context until it ends or waits.
+/// `program` run in BASIC in the current context for a turn.
 fn basic(s: &mut Session, program: &str) -> Outcome {
-    let text = format!("{program}\n");
-    let length = u32::try_from(text.len()).expect("short");
-    let mut os = s.kernel.os();
-    let at = os.rma_claim(length).expect("room for the program");
-    os.write_bytes(at, text.as_bytes()).expect("written");
-    let line = format!("BASIC -quit @{at:08X},{:08X}", at + length);
-    let entered = command(&mut os, &line);
-    assert!(
-        matches!(entered, Err(Fail::Unwind(Unwind::Transfer))),
-        "{entered:?}"
-    );
-    s.run(TURN)
+    common::basic(s, program, TURN)
 }
 
 /// The text cursor's column and row.

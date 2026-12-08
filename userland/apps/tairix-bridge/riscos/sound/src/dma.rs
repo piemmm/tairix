@@ -126,6 +126,7 @@ pub(crate) static SOUND_DMA: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[],
+    leaves_frames: false,
     vectors: &[],
     resources: &[messages::RESOURCE],
     code: None,

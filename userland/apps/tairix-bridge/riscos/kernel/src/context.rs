@@ -164,7 +164,9 @@ pub(crate) struct Kept {
     /// A watched access its code made that was not yet reported.
     watched: Option<tairix_riscos_arm::bus::Watched>,
     slot: Option<Slot>,
+    /// Its own screen area set aside: none while it holds the desktop's.
     screen: Option<ParkedArea>,
+    holds_desktop_screen: bool,
     env: Environment,
     typing: Typing,
     raw: Raw,
@@ -257,6 +259,22 @@ impl Contexts {
                 Place::Parked(kept) => Some(&mut **kept),
                 Place::Current | Place::Free => None,
             })
+    }
+
+    /// Whether a context set aside holds the desktop's screen area.
+    pub(crate) fn desktop_screen_held_parked(&self) -> bool {
+        self.entries.iter().any(|entry| match &entry.place {
+            Place::Parked(kept) => kept.holds_desktop_screen,
+            Place::Current | Place::Free => false,
+        })
+    }
+
+    /// The values the other crates hold for each context set aside that
+    /// holds the desktop's screen area.
+    pub(crate) fn desktop_holders(&mut self) -> impl Iterator<Item = &mut Values> {
+        self.parked()
+            .filter(|kept| kept.holds_desktop_screen)
+            .map(|kept| &mut kept.extensions)
     }
 
     /// Whether a context set aside has its output redirected.
@@ -614,7 +632,10 @@ impl Os<'_> {
         let mut values = Values::new();
         self.world.extensions.exchange_context(&mut values);
         values.end(self);
-        if self.memory.area_info(SCREEN).is_ok() {
+        if self.world.desktop.screen_held {
+            self.let_go_desktop_screen()
+                .map_err(|_| ContextError::Fault)?;
+        } else if self.memory.area_info(SCREEN).is_ok() {
             self.remove_kernel_area(SCREEN)
                 .map_err(|_| ContextError::Fault)?;
         }
@@ -648,6 +669,7 @@ impl Os<'_> {
             watched: None,
             slot: None,
             screen: None,
+            holds_desktop_screen: false,
             env: self.environment_at_reset(Buffers::NONE),
             typing,
             raw: Raw::new(),
@@ -694,11 +716,24 @@ impl Os<'_> {
 
     /// The world's own of the current context exchanged for `kept`'s: the
     /// memory first, the only part that can be refused, put back as it was
+    /// where it is. Two contexts holding the desktop's screen area leave it
     /// where it is.
     fn exchange(&mut self, kept: &mut Kept) -> Result<(), ContextError> {
         crate::vfpsupport::release_unit(self);
-        let screen = self.memory.park_area(SCREEN).ok();
-        if let Some(theirs) = &kept.screen {
+        let (ours_desktop, theirs_desktop) =
+            (self.world.desktop.screen_held, kept.holds_desktop_screen);
+        let both = ours_desktop && theirs_desktop;
+        let screen = if both {
+            None
+        } else {
+            self.memory.park_area(SCREEN).ok()
+        };
+        let theirs = match (ours_desktop, theirs_desktop) {
+            (true, true) => None,
+            (false, true) => self.world.desktop.parked_screen.as_ref(),
+            (_, false) => kept.screen.as_ref(),
+        };
+        if let Some(theirs) = theirs {
             if self.memory.unpark_area(theirs).is_err() {
                 if let Some(ours) = &screen {
                     self.memory
@@ -726,8 +761,25 @@ impl Os<'_> {
             .map_err(|_| ContextError::Fault)?;
         kept.processor = processor;
         kept.slot = slot;
-        kept.screen = screen;
+        if !both {
+            let desktop = &mut self.world.desktop.parked_screen;
+            match (ours_desktop, theirs_desktop) {
+                (true, false) => {
+                    *desktop = screen;
+                    kept.screen = None;
+                }
+                (false, true) => {
+                    *desktop = None;
+                    kept.screen = screen;
+                }
+                _ => kept.screen = screen,
+            }
+        }
         let world = &mut *self.world;
+        core::mem::swap(
+            &mut world.desktop.screen_held,
+            &mut kept.holds_desktop_screen,
+        );
         core::mem::swap(&mut world.env, &mut kept.env);
         core::mem::swap(&mut world.input.typing, &mut kept.typing);
         core::mem::swap(&mut world.keyboard.raw, &mut kept.raw);

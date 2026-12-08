@@ -1,32 +1,36 @@
 //! Screen memory (`plans/RISCOS-EMULATOR.md` §3, §8, §12): dynamic area 2,
-//! each context's own, mapped twice so a screen turned by a hardware scroll
-//! reads on unbroken past its end; its banks, the one the drivers write and
-//! the one shown; and the area's handler, which keeps the current screen's
-//! banks from being taken away. In machine mode the area lies below the
-//! layout's screen end on the frames from zero, as video DMA finds it, and
-//! physically mapped RAM, which follows it, is what a turned screen reads
-//! on into.
+//! each context's own at the layout's screen place, mapped twice so a screen
+//! turned by a hardware scroll reads on unbroken past its end; its banks,
+//! the one the drivers write and the one shown; and the area's handler,
+//! which keeps the current screen's banks from being taken away. In machine
+//! mode the area lies below the layout's screen end on the frames from zero,
+//! as video DMA finds it, and physically mapped RAM, which follows it, is
+//! what a turned screen reads on into.
+//!
+//! A screen showing the desktop's mode holds the desktop's own screen
+//! memory instead, one area every Wimp task's context shares: the virtual
+//! screen its windows are drawn on (decision 13).
 
 use tairix_riscos_arm::mmu::PAGE_SIZE;
 use tairix_riscos_kernel::desktop::DesktopScreen;
 use tairix_riscos_kernel::memory::handler_reason as reason;
+use tairix_riscos_kernel::memory::layout::ScreenPlace;
 use tairix_riscos_kernel::memory::{AreaFlags, Bits, Create};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
+use tairix_riscos_kernel::swi::os::CHANGE_DYNAMIC_AREA;
+use tairix_riscos_kernel::swi::X;
 use tairix_vdu::mode::Flags;
 
 use crate::canvas::Canvas;
 use crate::mode::Format;
 use crate::select::Spec;
-use crate::state::read;
+use crate::state::{read, Vdu};
 
 pub(crate) use tairix_riscos_kernel::memory::SCREEN as AREA;
-/// Its flags.
-const AREA_FLAGS: u32 =
-    AreaFlags::NOT_CACHEABLE | AreaFlags::DOUBLY_MAPPED | AreaFlags::NEEDS_SPECIFIC_PAGES;
-/// The most it may reach, as RISC OS 5 has it, and in a layout that admits
-/// 26-bit code the most the 26-bit window spares it.
-const MOST: u32 = 0x80_0000;
-const MOST_26BIT: u32 = 0x20_0000;
+/// Its flags: the kernel maps it twice or, a machine's, once.
+const AREA_FLAGS: u32 = AreaFlags::NOT_CACHEABLE | AreaFlags::NEEDS_SPECIFIC_PAGES;
+/// The desktop's: mapped once, since the drivers never turn it.
+const DESKTOP_FLAGS: u32 = AreaFlags::NOT_CACHEABLE;
 /// Its title.
 const TITLE: &[u8] = b"Screen memory";
 
@@ -70,15 +74,14 @@ pub(crate) struct Screen {
     /// moved does.
     pub(crate) laid_out: u32,
     /// Set while it shows the desktop's mode, as a Wimp task's context
-    /// sees it.
+    /// sees it, its memory the desktop's.
     pub(crate) desktop: Option<Detached>,
     /// Out of sight until it is next written to, as a command window waits
     /// for its first output.
     pub(crate) hidden: bool,
 }
 
-/// A screen showing the desktop's mode: it holds no pixels, since a Wimp
-/// task draws only into its windows.
+/// A screen showing the desktop's mode, on the desktop's screen memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Detached {
     /// The desktop whose mode it shows.
@@ -109,29 +112,22 @@ impl Screen {
         (n - 1) * self.bank_bytes()
     }
 
-    /// The screen the drivers write, as they write it; none for one that
-    /// holds no pixels.
-    pub(crate) const fn canvas(&self) -> Option<Canvas> {
-        if self.desktop.is_some() {
-            return None;
-        }
-        Some(Canvas {
+    /// The screen the drivers write, as they write it.
+    pub(crate) const fn canvas(&self) -> Canvas {
+        Canvas {
             start: self.base + self.vdu_start,
             line: self.format.line_length(),
             width: self.format.width(),
             height: self.format.height(),
             log2_bpc: self.format.log2_bpc(),
-        })
+        }
     }
 
     /// The screen shown, as the display reads it.
-    pub(crate) const fn shown(&self) -> Option<Canvas> {
-        match self.canvas() {
-            Some(canvas) => Some(Canvas {
-                start: self.base + self.display_start,
-                ..canvas
-            }),
-            None => None,
+    pub(crate) const fn shown(&self) -> Canvas {
+        Canvas {
+            start: self.base + self.display_start,
+            ..self.canvas()
         }
     }
 
@@ -194,6 +190,18 @@ impl Screen {
         self.reprogrammed();
     }
 
+    /// Its area now `size` bytes from `base`: both screens started at the
+    /// area's start where it no longer holds a bank either starts in.
+    pub(crate) const fn lie(&mut self, base: u32, size: u32) {
+        self.base = base;
+        self.size = size;
+        if self.needed() > size {
+            self.vdu_start = 0;
+            self.display_start = 0;
+        }
+        self.bounded();
+    }
+
     /// `OS_Word` 22: the screen written, the screen shown or both started
     /// `offset` into the area.
     pub(crate) fn set_base(&mut self, written: bool, shown: bool, offset: u32) {
@@ -215,7 +223,7 @@ impl Screen {
     /// screen starts in, whole pages.
     pub(crate) const fn needed(&self) -> u32 {
         let bytes = self.bank_bytes();
-        if bytes == 0 || self.desktop.is_some() {
+        if bytes == 0 {
             return 0;
         }
         let furthest = if self.vdu_start > self.display_start {
@@ -227,44 +235,132 @@ impl Screen {
     }
 }
 
-/// Makes the screen's area, `size` bytes to begin with, its handler the
-/// drivers' routine at `handler`, every page watched for the display; its
-/// base and size. A machine's screen is mapped once, no further than its
-/// layout's screen range.
-pub(crate) fn make_area(os: &mut Os<'_>, size: u32, handler: u32) -> Result<(u32, u32), Fail> {
-    let caller = os.layout().kernel_bits();
-    let (flags, most) = match &os.layout().screen {
-        Some(range) => (
-            AREA_FLAGS & !AreaFlags::DOUBLY_MAPPED,
-            range.end - range.start,
-        ),
-        None if caller == Bits::Bit26 => (AREA_FLAGS, MOST_26BIT),
-        None => (AREA_FLAGS, MOST),
-    };
-    os.create_kernel_area(&Create {
+/// The drivers' routine every screen area they make is handled by.
+fn handler_routine(os: &mut Os<'_>) -> Result<u32, Fail> {
+    os.vdu_routine(crate::routine::SCREEN_AREA)
+        .ok_or_else(|| os.no_memory())
+}
+
+/// Makes the screen's area at the layout's screen place, `size` bytes to
+/// begin with, whole pages, every page watched for the display; its base
+/// and size. More than the place holds is refused.
+pub(crate) fn make_area(os: &mut Os<'_>, size: u32) -> Result<(u32, u32), Fail> {
+    let handler = handler_routine(os)?;
+    let most = os.layout().screen.most();
+    let size = size
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or_else(|| os.no_memory())?;
+    os.create_screen_area(&Create {
         number: Some(AREA),
-        size: size.next_multiple_of(PAGE_SIZE).min(most),
+        size,
         base: None,
-        flags,
+        flags: AREA_FLAGS,
         max: Some(most),
         handler: Some(handler),
         workspace: None,
         title: Some(TITLE),
         pool: 0,
-        caller,
+        caller: os.layout().kernel_bits(),
     })?;
     os.watch_area_for_display(AREA)?;
     os.area_extent(AREA)
 }
 
+/// The desktop's screen memory made the current context's screen area,
+/// holding `bytes`, whole pages: taken from the contexts already holding
+/// it, or made where none does or it holds less, wherever a 32-bit caller's
+/// area goes, since a desktop may be larger than the layout's screen place.
+/// Where the desktop shrank it is left as it is, since the drivers' state
+/// still needs it, and shrunk by [`fit_desktop`] after. Nothing changes
+/// where the desktop's cannot be had.
+pub(crate) fn hold_desktop(os: &mut Os<'_>, bytes: u32) -> Result<(), Fail> {
+    let bytes = bytes.next_multiple_of(PAGE_SIZE);
+    let held = os.hold_desktop_screen(bytes, |os| make_desktop_area(os, bytes));
+    let laid_out = lay_out(os);
+    held.and(laid_out)
+}
+
+/// The desktop's screen memory, held by the current context, shrunk to
+/// what its screen and every other context's sharing it need.
+pub(crate) fn fit_desktop(os: &mut Os<'_>) -> Result<(), Fail> {
+    let needed = needed(os).unwrap_or(0);
+    let (_, size) = os.area_extent(AREA)?;
+    if size > needed {
+        resize(os, needed.wrapping_sub(size))?;
+    }
+    Ok(())
+}
+
+/// The current context's screen its own again where it holds the
+/// desktop's, `bytes` of it made at once; nothing changes where its own
+/// cannot be made.
+pub(crate) fn leave_desktop(os: &mut Os<'_>, bytes: u32) -> Result<(), Fail> {
+    if !os.holds_desktop_screen() {
+        return Ok(());
+    }
+    let left = os.leave_desktop_screen(|os| make_area(os, bytes).map(drop));
+    let laid_out = lay_out(os);
+    left.and(laid_out)
+}
+
+/// The desktop's screen area, holding `bytes`, which the display never
+/// watches: its handler's caller holds it as the desktop's while it is
+/// made.
+fn make_desktop_area(os: &mut Os<'_>, bytes: u32) -> Result<(), Fail> {
+    let handler = handler_routine(os)?;
+    os.create_kernel_area(&Create {
+        number: Some(AREA),
+        size: bytes,
+        base: None,
+        flags: DESKTOP_FLAGS,
+        max: Some(bytes),
+        handler: Some(handler),
+        workspace: None,
+        title: Some(TITLE),
+        pool: 0,
+        caller: Bits::Bit32,
+    })
+    .map(|_| ())
+}
+
+/// The screen area grown, or shrunk for a negative `bytes`.
+fn resize(os: &mut Os<'_>, bytes: u32) -> Result<(), Fail> {
+    let mut regs = Regs::default();
+    regs.r[..2].copy_from_slice(&[AREA, bytes]);
+    os.perform(X | CHANGE_DYNAMIC_AREA, &mut regs)
+}
+
+/// The drivers told where the current context's screen area now lies, and,
+/// where it is the desktop's, every other context sharing it.
+fn lay_out(os: &mut Os<'_>) -> Result<(), Fail> {
+    let (base, size) = os.area_extent(AREA)?;
+    let _ = read(os, |vdu, _| vdu.screen.lie(base, size));
+    if os.holds_desktop_screen() {
+        os.each_desktop_holder::<Vdu>(|vdu| vdu.screen.lie(base, size));
+    }
+    Ok(())
+}
+
+/// The bytes of the current context's screen area its screen needs and,
+/// where it is the desktop's, every other context's sharing it; none before
+/// the drivers are there.
+fn needed(os: &mut Os<'_>) -> Option<u32> {
+    let mut most = read(os, |vdu, _| vdu.screen.needed())?;
+    if os.holds_desktop_screen() {
+        os.each_desktop_holder::<Vdu>(|vdu| most = most.max(vdu.screen.needed()));
+    }
+    Some(most)
+}
+
 /// The area's handler: a machine's screen grows onto the frames next above
-/// those it has, as its video DMA reads them; a shrink is held to what the
-/// current screen does not need, and after any change the drivers learn
-/// where the area now is. While the area is first grown the drivers are not
-/// yet there, and nothing is held.
+/// those it has, as its video DMA reads them; a shrink is held to what no
+/// screen on the area needs — the current context's, and every other's
+/// sharing the desktop's — and after any change their drivers learn where
+/// the area now is. While the area is first grown the drivers are not yet
+/// there, and nothing is held.
 pub(crate) fn area_handler(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     match regs.r[0] {
-        reason::PRE_GROW if os.layout().screen.is_some() => {
+        reason::PRE_GROW if matches!(os.layout().screen, ScreenPlace::Machine(_)) => {
             let (block, entries, size) = (regs.r[1], regs.r[2], regs.r[4]);
             for index in 0..entries {
                 let page = size / PAGE_SIZE + index;
@@ -274,24 +370,14 @@ pub(crate) fn area_handler(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail>
         }
         reason::PRE_SHRINK => {
             let size = regs.r[4];
-            if let Some(needed) = read(os, |vdu, _| vdu.screen.needed()) {
+            if let Some(needed) = needed(os) {
                 let spare = size.saturating_sub(needed) & !(PAGE_SIZE - 1);
                 regs.r[3] = regs.r[3].min(spare);
             }
         }
         reason::POST_GROW | reason::POST_SHRINK => {
-            let (base, size) = os.area_extent(AREA)?;
-            let _ = read(os, |vdu, _| {
-                let screen = &mut vdu.screen;
-                screen.base = base;
-                screen.size = size;
-                if screen.needed() > size {
-                    screen.vdu_start = 0;
-                    screen.display_start = 0;
-                }
-                screen.bounded();
-            });
-            if read(os, |_, _| ()).is_some() {
+            lay_out(os)?;
+            if read(os, |_, _| ()).is_some() && !os.holds_desktop_screen() {
                 os.watch_area_for_display(AREA)?;
             }
         }

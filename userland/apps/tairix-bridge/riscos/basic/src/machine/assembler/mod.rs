@@ -92,7 +92,7 @@ impl Statement {
 impl Machine<'_, '_> {
     /// `[`: assembly begun under `OPT` 3.
     pub(crate) fn assemble(&mut self) -> Step<Next> {
-        self.os.write_word(reg::OPT.at(), 3)?;
+        self.os.as_caller().write_word(reg::OPT.at(), 3)?;
         self.flags |= flag::ASSEMBLING | flag::LABEL_FIELD;
         self.mode = Mode::Assemble;
         Ok(Next::Moved)
@@ -205,7 +205,7 @@ impl Machine<'_, '_> {
         match parsed.item {
             Item::Opt(value) => {
                 opt = value.cast_unsigned();
-                self.os.write_word(reg::OPT.at(), opt)?;
+                self.os.as_caller().write_word(reg::OPT.at(), opt)?;
             }
             Item::Align => self.align()?,
             _ => {}
@@ -241,7 +241,7 @@ impl Machine<'_, '_> {
                 return Err(Error::AssemblerLimit.into());
             }
         }
-        self.os.write_bytes(at, bytes)?;
+        self.os.as_caller().write_bytes(at, bytes)?;
         let p = self.resident_integer(b'P')?;
         self.set_resident_integer(b'P', p.wrapping_add(size))?;
         if offset {
@@ -260,10 +260,14 @@ impl Machine<'_, '_> {
         if opt & opt::OFFSET != 0 {
             let o = self.resident_integer(b'O')?;
             let o_pad = o.wrapping_neg() & 3;
-            self.os.write_bytes(o, &[0; 3][..o_pad as usize])?;
+            self.os
+                .as_caller()
+                .write_bytes(o, &[0; 3][..o_pad as usize])?;
             self.set_resident_integer(b'O', o.wrapping_add(o_pad))?;
         } else {
-            self.os.write_bytes(p, &[0; 3][..p_pad as usize])?;
+            self.os
+                .as_caller()
+                .write_bytes(p, &[0; 3][..p_pad as usize])?;
         }
         self.set_resident_integer(b'P', p.wrapping_add(p_pad))
     }
@@ -302,16 +306,16 @@ impl Machine<'_, '_> {
     }
 
     fn opt(&mut self) -> Step<u32> {
-        Ok(self.os.read_word(reg::OPT.at())?)
+        Ok(self.os.as_caller().read_word(reg::OPT.at())?)
     }
 
     /// Resident integer `letter%`.
     fn resident_integer(&mut self, letter: u8) -> Step<u32> {
-        Ok(self.os.read_word(resident_at(letter))?)
+        Ok(self.os.as_caller().read_word(resident_at(letter))?)
     }
 
     fn set_resident_integer(&mut self, letter: u8, value: u32) -> Step {
-        Ok(self.os.write_word(resident_at(letter), value)?)
+        Ok(self.os.as_caller().write_word(resident_at(letter), value)?)
     }
 
     /// The values a statement has read: `count` on the stack, oldest first,
@@ -363,7 +367,9 @@ impl Machine<'_, '_> {
         let mut text = Vec::new();
         text.try_reserve_exact(room as usize + 1)
             .map_err(|_| Error::NoRoom)?;
-        self.os.read_onto(&mut text, from, room as usize)?;
+        self.os
+            .as_caller()
+            .read_onto(&mut text, from, room as usize)?;
         match text.iter().position(|&b| b == b'\r') {
             Some(cr) => text.truncate(cr + 1),
             None => text.push(b'\r'),

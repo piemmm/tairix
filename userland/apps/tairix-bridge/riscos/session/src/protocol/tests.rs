@@ -189,7 +189,7 @@ fn a_launch_says_whether_it_runs_a_boot_and_nothing_else() {
     for boots in [false, true] {
         let launch = Command::Launch {
             serial: 6,
-            line: b"Run HostFS::!Edit.$.!Boot",
+            line: b"Run HostFS::!Edit.$.!Edit.!Boot",
             profile: None,
             boots,
         };
@@ -244,7 +244,7 @@ fn a_launch_carries_its_profile_and_names_none_outside_the_set() {
     for profile in [Some(Bits::Bit26), Some(Bits::Bit32)] {
         let launch = Command::Launch {
             serial: 6,
-            line: b"Run HostFS::!Edit.$.!Run",
+            line: b"Run HostFS::!Edit.$.!Edit.!Run",
             profile,
             boots: false,
         };

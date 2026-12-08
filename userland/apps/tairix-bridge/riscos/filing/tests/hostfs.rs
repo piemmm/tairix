@@ -4,7 +4,7 @@
 mod common;
 
 use common::served::{session, session_with, Relay};
-use common::{block, call, command, info, load, read, save, text};
+use common::{block, call, command, info, load, read, save, text, variable};
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -264,13 +264,15 @@ fn lossy(name: &[u8]) -> std::borrow::Cow<'_, str> {
 }
 
 /// A folder handed over once the session runs is a disc a program finds by
-/// its name, the session's roots asked for again when a name misses.
+/// its name, holding the folder, so what it runs is given its directory as
+/// RISC OS names one, ending in the folder's own name; the session's roots
+/// are asked for again when a name misses.
 #[test]
 fn a_disc_handed_over_once_the_session_runs_is_found_by_its_name() {
     let tree = Tree::new()
         .dir("/docs")
         .dir("/edit")
-        .file("/edit/!Run,feb", b"Echo Edit\n");
+        .file("/edit/!Run,feb", b"Set Edit$Dir <Obey$Dir>\n");
     let mut session = session(&tree, &[("/docs", "RISC OS", true)]);
     let missing = info(&mut session.kernel.os(), b"HostFS::!Edit.$");
     assert!(missing.is_err(), "not yet handed over: {missing:?}");
@@ -286,8 +288,11 @@ fn a_disc_handed_over_once_the_session_runs_is_found_by_its_name() {
     {
         let mut server = session.server.borrow_mut();
         let mut adding = server.adding();
-        let disc = adding.add_root(edit, node).expect("room for it");
-        assert_eq!(disc, b"!Edit");
+        let placed = adding.add_root(edit, node).expect("room for it");
+        assert_eq!(
+            (&placed.disc[..], &placed.leaf[..]),
+            (&b"!Edit"[..], &b"!Edit"[..])
+        );
         adding.commit();
     }
     let mut os = session.kernel.os();
@@ -296,8 +301,18 @@ fn a_disc_handed_over_once_the_session_runs_is_found_by_its_name() {
         Ok(2),
         "its root, found once asked for again"
     );
-    let (kind, load_word, _, _) = info(&mut os, b"HostFS::!Edit.$.!Run").expect("its !Run");
+    assert_eq!(
+        info(&mut os, b"HostFS::!Edit.$.!Edit").map(|info| info.0),
+        Ok(2),
+        "the folder in it"
+    );
+    let (kind, load_word, _, _) = info(&mut os, b"HostFS::!Edit.$.!Edit.!Run").expect("its !Run");
     assert_eq!((kind, (load_word >> 8) & 0xFFF), (1, 0xFEB));
+    command(&mut os, b"Run HostFS::!Edit.$.!Edit.!Run").expect("run");
+    assert_eq!(
+        variable(&mut os, b"Edit$Dir").as_deref(),
+        Some(&b"HostFS::!Edit.$.!Edit"[..])
+    );
     assert_eq!(
         canonical(&mut os, b"HostFS:$.x"),
         b"HostFS::RISC\xA0OS.$.x",

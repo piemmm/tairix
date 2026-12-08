@@ -890,11 +890,12 @@ fn matched(os: &mut Os<'_>, resolved: &mut Resolved) -> Result<(), Fail> {
     Ok(())
 }
 
-/// `parsed`, which has no path variable, resolved.
-fn resolved(os: &mut Os<'_>, parsed: &Parsed) -> Result<Resolved, Fail> {
+/// `parsed`, which has no path variable, resolved; `given`, the name it was
+/// read from, is what a refusal names.
+fn resolved(os: &mut Os<'_>, parsed: &Parsed, given: &[u8]) -> Result<Resolved, Fail> {
     let (calls, directories) = chosen(os, &parsed.prefix)?;
     if !parsed.special.as_deref().is_none_or(special_passes) {
-        return Err(error::bad_name(os));
+        return Err(error::not_recognised(os, given));
     }
     if parsed.path.is_empty() {
         if !calls.has(info::NULL_NAMES) {
@@ -909,7 +910,7 @@ fn resolved(os: &mut Os<'_>, parsed: &Parsed) -> Result<Resolved, Fail> {
         });
     }
     if !passes(&parsed.path) {
-        return Err(error::bad_name(os));
+        return Err(error::not_recognised(os, given));
     }
     let mut context = Context {
         calls,
@@ -1134,7 +1135,7 @@ pub(crate) fn find_named(
 ) -> Result<(Resolved, Info), Fail> {
     let parsed = parse(os, name, Unknown::Refused)?;
     let tries = candidates(os, parsed, search)?;
-    first_found(os, tries, need)
+    first_found(os, tries, need, name)
 }
 
 /// The name at `address` resolved as a disc's operation takes it: plainly,
@@ -1147,15 +1148,20 @@ pub(crate) fn find_on_disc(os: &mut Os<'_>, address: u32) -> Result<(Resolved, I
     for parsed in tries.iter_mut().filter(|parsed| parsed.path.is_empty()) {
         parsed.path = b"@".to_vec();
     }
-    first_found(os, tries, Need::Length)
+    first_found(os, tries, Need::Length, &name)
 }
 
-/// The first of `tries` an object answers to, else the last, read as `need`
-/// asks.
-fn first_found(os: &mut Os<'_>, tries: Vec<Parsed>, need: Need) -> Result<(Resolved, Info), Fail> {
+/// The first of `tries`, made from `given`, an object answers to, else the
+/// last, read as `need` asks.
+fn first_found(
+    os: &mut Os<'_>,
+    tries: Vec<Parsed>,
+    need: Need,
+    given: &[u8],
+) -> Result<(Resolved, Info), Fail> {
     let count = tries.len();
     for (index, parsed) in tries.into_iter().enumerate() {
-        let mut resolved = resolved(os, &parsed)?;
+        let mut resolved = resolved(os, &parsed, given)?;
         let found = info(os, &mut resolved, need)?;
         if found.kind != NOT_FOUND || index + 1 == count {
             return Ok((resolved, found));
@@ -1180,7 +1186,7 @@ pub(crate) fn locate_named(
     let parsed = parse(os, name, Unknown::Refused)?;
     let first = candidates(os, parsed, search)?.into_iter().next();
     match first {
-        Some(parsed) => resolved(os, &parsed),
+        Some(parsed) => resolved(os, &parsed, name),
         None => Err(error::bad_name(os)),
     }
 }
@@ -1198,7 +1204,7 @@ pub(crate) fn canonical(
     let tries = candidates(os, parsed, search)?;
     let count = tries.len();
     for (index, parsed) in tries.into_iter().enumerate() {
-        let mut resolved = resolved(os, &parsed)?;
+        let mut resolved = resolved(os, &parsed, &name)?;
         if index + 1 == count || info(os, &mut resolved, Need::Length)?.kind != NOT_FOUND {
             return Ok(resolved);
         }

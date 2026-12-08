@@ -111,7 +111,8 @@ fn a_26bit_callers_area_goes_into_the_window_from_its_top() {
         ..request(0, 0x10_0000)
     };
     let first = memory.create_area(&old, &mut guest).unwrap();
-    assert_eq!(first.base, SHARED.rma.start - 0x10_0000);
+    let top = SHARED.window.as_ref().unwrap().end;
+    assert_eq!(first.base, top - 0x10_0000, "below the screen's place");
     let second = memory.create_area(&old, &mut guest).unwrap();
     assert_eq!(second.base, first.base - 0x10_0000);
     let slot = memory.create_slot(Bits::Bit32).unwrap();
@@ -812,6 +813,14 @@ fn locate_finds_the_regions_first_then_an_areas_reservation() {
         Err(AreaError::BadAddress),
         "nor the kernel's parts"
     );
+    let parked = memory.park_area(made.number).unwrap();
+    assert_eq!(
+        memory.locate(made.base),
+        Err(AreaError::BadAddress),
+        "nor an area set aside, which no number finds"
+    );
+    memory.unpark_area(&parked).unwrap();
+    assert_eq!(memory.locate(made.base), Ok(Located::Area(made.number)));
 }
 
 #[test]
@@ -1111,8 +1120,8 @@ fn risc_os_5s_layout_places_areas_past_its_heaps_or_below_a_lowered_limit() {
         .unwrap();
     assert_eq!(
         first.base,
-        layout::RISC_OS_5.system_heap.end,
-        "past the RMA and system heap"
+        layout::RISC_OS_5.screen.range().end,
+        "past the RMA, the system heap and the screen's place"
     );
     memory.set_application_limit(0x0800_0000).unwrap();
     let below = memory
@@ -1892,6 +1901,62 @@ fn archimedes() -> Memory {
 }
 
 #[test]
+fn a_kernel_area_its_layout_keeps_a_place_for_is_made_there_held_to_the_place() {
+    let mut memory = archimedes();
+    let mut guest = Recorder::new();
+    // The areas' window full, as the RAM disc and the sprites leave it.
+    let filler = Create {
+        caller: Bits::Bit26,
+        ..request(0, 0x40_0000)
+    };
+    for _ in 0..2 {
+        memory.create_area(&filler, &mut guest).unwrap();
+    }
+    assert_eq!(
+        memory.create_area(&filler, &mut guest),
+        Err(AreaError::CantAllocateArea)
+    );
+    let cache = Create {
+        number: Some(FONT_CACHE),
+        handler: None,
+        ..request(0x4_0000, 0x100_0000)
+    };
+    let twice = Create {
+        flags: AreaFlags::DOUBLY_MAPPED | AreaFlags::NOT_CACHEABLE,
+        ..cache
+    };
+    assert_eq!(
+        memory.create_kernel_area(&twice, &mut guest),
+        Err(AreaError::BadDynamicAreaOptions),
+        "a kept place holds one copy"
+    );
+    let larger = Create {
+        size: 0x10_1000,
+        ..cache
+    };
+    assert_eq!(
+        memory.create_kernel_area(&larger, &mut guest),
+        Err(AreaError::NotAllMoved),
+        "nothing past the place"
+    );
+    let made = memory.create_kernel_area(&cache, &mut guest).unwrap();
+    assert_eq!(
+        (made.base, made.max),
+        (0x01E0_0000, 0x10_0000),
+        "its place, held to the place's mebibyte"
+    );
+    let named = Create {
+        base: Some(0x01E8_0000),
+        ..request(0, 0x1000)
+    };
+    assert_eq!(
+        memory.create_area(&named, &mut guest),
+        Err(AreaError::OverlappingAreas),
+        "no program may name a base in it"
+    );
+}
+
+#[test]
 fn a_machine_s_screen_ends_at_its_physical_ram_on_the_frames_from_zero() {
     let mut memory = archimedes();
     let dma = super::super::layout::ARCHIMEDES.dma_frames;
@@ -1906,7 +1971,7 @@ fn a_machine_s_screen_ends_at_its_physical_ram_on_the_frames_from_zero() {
         flags: AreaFlags::NEEDS_SPECIFIC_PAGES | AreaFlags::NOT_CACHEABLE,
         ..request(0x2000, 0x7_8000)
     };
-    let made = memory.create_kernel_area(&screen, &mut guest).unwrap();
+    let made = memory.create_screen_area(&screen, &mut guest).unwrap();
     assert_eq!(made.base, 0x01FF_E000, "its first byte");
     let read = memory.read_area(named(SCREEN)).unwrap();
     assert_eq!((read.start, read.size), (0x01FF_E000, 0x2000));
@@ -1963,7 +2028,7 @@ fn a_machine_s_screen_asked_to_be_doubly_mapped_is_mapped_once_below_its_end() {
             | AreaFlags::NOT_CACHEABLE,
         ..request(0x1000, 0x7_8000)
     };
-    memory.create_kernel_area(&screen, &mut guest).unwrap();
+    memory.create_screen_area(&screen, &mut guest).unwrap();
     assert_eq!(frame_at(&memory, 0x01FF_F000), Some(0));
     assert_eq!(memory.read_area(named(SCREEN)).unwrap().start, 0x01FF_F000);
     assert_eq!(
@@ -2033,7 +2098,7 @@ fn a_screen_page_that_cannot_move_down_keeps_its_place_and_its_frame() {
         flags: AreaFlags::NEEDS_SPECIFIC_PAGES | AreaFlags::NOT_CACHEABLE,
         ..request(0x1000, 0x7_8000)
     };
-    memory.create_kernel_area(&screen, &mut guest).unwrap();
+    memory.create_screen_area(&screen, &mut guest).unwrap();
     store(&mut memory, 0x01FF_F004, 0x55);
     let squatter = memory.mmu.allocate(FrameKind::Memory).unwrap();
     let access = made_access(&memory, 0x01FF_F000);
@@ -2071,10 +2136,211 @@ fn a_machine_s_screen_is_never_sparse_or_a_pool() {
             ..request(0, 0x7_8000)
         };
         assert_eq!(
-            memory.create_kernel_area(&screen, &mut guest),
+            memory.create_screen_area(&screen, &mut guest),
             Err(AreaError::BadDynamicAreaOptions),
             "{flags:X}"
         );
         assert!(memory.area_info(SCREEN).is_err(), "nothing made");
     }
+}
+
+/// A context's own screen of `size` bytes, at the layout's screen place.
+fn own_screen(size: u32) -> Create<'static> {
+    Create {
+        number: Some(SCREEN),
+        flags: AreaFlags::NOT_CACHEABLE,
+        ..request(size, 0x20_0000)
+    }
+}
+
+#[test]
+fn a_screen_set_aside_yields_its_place_to_the_next_and_takes_it_back_whole() {
+    let mut memory = shared();
+    let mut guest = Recorder::new();
+    let base = memory
+        .create_screen_area(&own_screen(0x2000), &mut guest)
+        .unwrap()
+        .base;
+    let place = SHARED.screen.range();
+    assert_eq!(
+        base,
+        place.start + SHARED.screen.most(),
+        "the place's middle"
+    );
+    store(&mut memory, base, 0x11);
+    store(&mut memory, base + 0x1000, 0x12);
+    let first = memory.park_area(SCREEN).unwrap();
+    assert_eq!(word(&mut memory, base), Ok(0x11), "left where it lies");
+    let second_base = memory
+        .create_screen_area(&own_screen(0x1000), &mut guest)
+        .unwrap()
+        .base;
+    assert_eq!(second_base, base, "the one place");
+    store(&mut memory, base, 0x21);
+    assert_eq!(
+        word(&mut memory, base - 0x1000),
+        Ok(0x21),
+        "its own pages, mapped twice"
+    );
+    let second = memory.park_area(SCREEN).unwrap();
+    memory.unpark_area(&first).unwrap();
+    assert_eq!(word(&mut memory, base), Ok(0x11), "the first's back");
+    assert_eq!(word(&mut memory, base + 0x1000), Ok(0x12));
+    assert_eq!(
+        word(&mut memory, base - 0x2000),
+        Ok(0x11),
+        "its copy below the base too"
+    );
+    assert_eq!(pages_of(&memory, SCREEN), 2);
+    let first = memory.park_area(SCREEN).unwrap();
+    memory.unpark_area(&second).unwrap();
+    assert_eq!(word(&mut memory, base), Ok(0x21), "and the second's");
+    assert_eq!(pages_of(&memory, SCREEN), 1);
+    let _ = first;
+}
+
+#[test]
+fn a_page_claimed_from_a_screen_off_its_place_moves_nothing_now_lying_there() {
+    let mut memory = shared();
+    let mut guest = Recorder::new();
+    let base = memory
+        .create_screen_area(&own_screen(0x1000), &mut guest)
+        .unwrap()
+        .base;
+    store(&mut memory, base, 0x11);
+    let taken = frame_at(&memory, base).unwrap();
+    let first = memory.park_area(SCREEN).unwrap();
+    memory
+        .create_screen_area(&own_screen(0x1000), &mut guest)
+        .unwrap();
+    store(&mut memory, base, 0x21);
+    let lying = frame_at(&memory, base).unwrap();
+    assert_eq!(
+        memory.page_map(taken).map(|(logical, _)| logical),
+        Some(u32::MAX),
+        "mapped nowhere while off its place"
+    );
+    guest.name_pages = vec![taken];
+    let claimer = Create {
+        flags: AreaFlags::NEEDS_SPECIFIC_PAGES,
+        ..request(0x1000, 0x1000)
+    };
+    memory.create_area(&claimer, &mut guest).unwrap();
+    assert_eq!(frame_at(&memory, base), Some(lying), "the place left alone");
+    assert_eq!(word(&mut memory, base), Ok(0x21));
+    let second = memory.park_area(SCREEN).unwrap();
+    memory.unpark_area(&first).unwrap();
+    assert_ne!(frame_at(&memory, base), Some(taken), "on its new page");
+    assert_eq!(word(&mut memory, base), Ok(0x11), "carrying what it held");
+    let _ = second;
+}
+
+#[test]
+fn the_screen_place_is_the_layout_s_whenever_no_screen_lies_there() {
+    let mut memory = shared();
+    let mut guest = Recorder::new();
+    let place = SHARED.screen.range();
+    let named = |base: u32| Create {
+        base: Some(base),
+        caller: Bits::Bit26,
+        ..request(0, 0x1000)
+    };
+    assert_eq!(
+        memory.create_area(&named(place.start), &mut guest),
+        Err(AreaError::OverlappingAreas),
+        "held before any screen"
+    );
+    memory
+        .create_screen_area(&own_screen(0x1000), &mut guest)
+        .unwrap();
+    memory.remove_kernel_area(SCREEN, &mut guest).unwrap();
+    assert_eq!(
+        memory.create_area(&named(place.start), &mut guest),
+        Err(AreaError::OverlappingAreas),
+        "and after the last goes"
+    );
+    let refused = Create {
+        flags: AreaFlags::SPARSE,
+        ..own_screen(0)
+    };
+    assert!(memory.create_screen_area(&refused, &mut guest).is_err());
+    assert_eq!(
+        memory.create_area(&named(place.start), &mut guest),
+        Err(AreaError::OverlappingAreas),
+        "and after one that could not be made"
+    );
+    assert!(memory
+        .create_screen_area(&own_screen(0x1000), &mut guest)
+        .is_ok());
+}
+
+/// However many areas lie about it, and wherever the host refuses memory, a
+/// screen made and removed again leaves its place the layout's: RISC OS 5's
+/// lies where areas go, and the next is placed past it, never on it.
+#[test]
+fn a_screen_made_and_removed_under_any_refusal_leaves_its_place_held() {
+    use tairix_fuzzseed::meter::{metered, refusing_after};
+    let place = layout::RISC_OS_5.screen.range().clone();
+    // Pages on either side of the place, below the RMA and above the place,
+    // taken in an order shuffled by `seed`, so the place's record falls
+    // anywhere in the host's tree.
+    let pages = |count: u32, seed: u64| {
+        let mut slots: Vec<u32> = (0..count).collect();
+        let mut prng = tairix_fuzzseed::Prng::new(seed);
+        for at in (1..slots.len()).rev() {
+            slots.swap(at, prng.below(at + 1));
+        }
+        slots.into_iter().map(move |slot| {
+            if slot % 2 == 0 {
+                0x1000_0000 + slot / 2 * 0x1000
+            } else {
+                place.end + slot / 2 * 0x1000
+            }
+        })
+    };
+    let surrounded = |count: u32, seed: u64| {
+        let mut memory = Memory::new(&layout::RISC_OS_5, Ceiling::derive(64 << 20)).unwrap();
+        let mut guest = Recorder::new();
+        memory.set_application_limit(0x0800_0000).unwrap();
+        for base in pages(count, seed) {
+            let named = Create {
+                base: Some(base),
+                ..request(0, 0x1000)
+            };
+            memory.create_area(&named, &mut guest).unwrap();
+        }
+        // The log the handlers' calls go in asks the host for nothing while
+        // it refuses.
+        guest.calls.clear();
+        guest.calls.reserve(64);
+        (memory, guest)
+    };
+    let made_and_removed = |memory: &mut Memory, guest: &mut Recorder| {
+        memory
+            .create_screen_area(&own_screen(0x1000), guest)
+            .and_then(|_| memory.remove_kernel_area(SCREEN, guest))
+    };
+    let mut refused = 0;
+    for count in 1..64 {
+        for seed in 0..8 {
+            let (mut memory, mut guest) = surrounded(count, seed);
+            let ((), taken) = metered(|| made_and_removed(&mut memory, &mut guest).unwrap());
+            for granted in 0..taken.allocations {
+                refused += 1;
+                let (mut memory, mut guest) = surrounded(count, seed);
+                let _ = refusing_after(granted, || made_and_removed(&mut memory, &mut guest));
+                let _ = memory.remove_kernel_area(SCREEN, &mut guest);
+                let named = Create {
+                    base: Some(place.start),
+                    ..request(0, 0x1000)
+                };
+                assert_eq!(
+                    memory.create_area(&named, &mut guest),
+                    Err(AreaError::OverlappingAreas),
+                    "{count} areas about, shuffled by {seed}, refused at request {granted}"
+                );
+            }
+        }
+    }
+    assert!(refused > 0, "no request to refuse");
 }

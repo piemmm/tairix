@@ -127,6 +127,7 @@ pub static DEVICE_FS: Builtin = Builtin {
         stream::upcalled,
         starting,
     ],
+    leaves_frames: false,
     vectors: &[],
     resources: &[Resource {
         name: "Resources.DeviceFS.Messages",

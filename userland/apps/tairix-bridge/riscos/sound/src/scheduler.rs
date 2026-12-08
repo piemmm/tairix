@@ -109,6 +109,7 @@ pub(crate) static SOUND_SCHEDULER: Builtin = Builtin {
     finalise: Some(finalise),
     start: None,
     routines: &[scheduler_routine],
+    leaves_frames: false,
     vectors: &[],
     resources: &[],
     code: None,

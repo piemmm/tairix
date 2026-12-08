@@ -94,6 +94,7 @@ pub static FILER_ACTION: Builtin = Builtin {
     finalise: Some(finalise),
     start: Some(start),
     routines: &[returned],
+    leaves_frames: false,
     vectors: &[],
     resources: &[Resource {
         name: "Resources.FilerAct.Messages",

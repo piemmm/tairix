@@ -376,10 +376,42 @@ impl Os<'_> {
                 Some(&Help::Code(code)) => code(os, regs),
                 _ => Ok(()),
             },
-            EntryKind::Routine(index) => builtin
-                .routines
-                .get(index)
-                .map_or(Ok(()), |code| code(os, regs)),
+            EntryKind::Routine(index) => {
+                if builtin.leaves_frames {
+                    leave_frame(os, at);
+                }
+                builtin
+                    .routines
+                    .get(index)
+                    .map_or(Ok(()), |code| code(os, regs))
+            }
         })
     }
+}
+
+/// The words a compiled routine's prologue pushes: `MOV ip, sp`, then
+/// `STMFD sp!, {v1-v6, fp, ip, lr, pc}`.
+const FRAME_WORDS: usize = 10;
+/// The bytes below its caller's SP the prologue frame of a routine of a
+/// built-in that leaves frames takes ([`super::Builtin::leaves_frames`]).
+pub const PROLOGUE_FRAME_BYTES: u32 = 4 * len32(FRAME_WORDS);
+/// How far past the routine's entry the PC its prologue stores is: the
+/// `STMFD`, its second instruction, storing its own address plus eight.
+const PROLOGUE_PC: u32 = 12;
+
+/// The frame the prologue of the routine at `entry` pushes, left below the
+/// caller's SP without moving it, through the caller's own rights. A stack
+/// that refuses the write is left as it was: the frame is what the routine
+/// leaves behind, which nothing of its call depends on.
+fn leave_frame(os: &mut Os<'_>, entry: Option<u32>) {
+    let caller = os.registers();
+    let sp = caller.r[13];
+    let mut frame = [0; FRAME_WORDS];
+    frame[..6].copy_from_slice(&caller.r[4..10]);
+    frame[6] = caller.r[11];
+    frame[7] = sp;
+    frame[8] = caller.r[14];
+    frame[9] = entry.map_or(0, |at| at.wrapping_add(PROLOGUE_PC));
+    let below = sp.wrapping_sub(PROLOGUE_FRAME_BYTES);
+    let _ = os.as_caller().write_words(below, &frame);
 }
