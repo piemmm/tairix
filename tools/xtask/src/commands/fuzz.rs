@@ -272,7 +272,7 @@ pub const TARGETS: &[Target] = &[
     Target {
         package: "tairix-riscos-session",
         test: "fuzz_protocol",
-        description: "userland/apps/tairix-bridge/riscos/session protocol: commands and events, sound ones changed, cut and replaced by noise, decoded by a side that cannot trust the other, the desktop's among them — Wimp windows shown with their nested windows, gone and drawn on, tasks and titles, the user's asks and pointer; the damage ring, credited input and the front end's model of the session driven by a hostile worker beside an honest one; every refusal a value, whatever decodes re-encoding to its own bytes, a ring believing only records the worker could have put and both sides of an honest exchange alike, every honest event believed and a refused one changing nothing, never more than a window of input outstanding",
+        description: "userland/apps/tairix-bridge/riscos/session protocol: commands and events, sound ones changed, cut and replaced by noise, decoded by a side that cannot trust the other, the desktop's among them — Wimp windows shown with their nested windows, gone and drawn on, tasks and titles, the Wimp's menu tree and the user's answers to it, the user's asks and pointer; the damage ring, credited input and the front end's model of the session driven by a hostile worker beside an honest one; every refusal a value, whatever decodes re-encoding to its own bytes, a ring believing only records the worker could have put and both sides of an honest exchange alike, every honest event believed and a refused one changing nothing, never more than a window of input outstanding",
     },
     Target {
         package: "tairix-riscos-filing",

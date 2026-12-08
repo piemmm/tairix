@@ -424,6 +424,7 @@ trait**, `FilesystemRead`, not an added method on the frozen one
 | `pin(node)`                       | Driver handle.                        |
 | `unpin(pinned)`                   | Driver handle.                        |
 | `release_pins()`                  | Driver handle.                        |
+| `relieve()`                       | Host only, on a pressure change.      |
 
 The surface is allocation-free: a `NodeId` is an opaque,
 implementation-minted token (`NodeId::NONE` is reserved), `NodeInfo`
@@ -463,7 +464,11 @@ and security and attribute changes; a held directory that loses its name
 takes no entries and lists nothing. `unpin` answers `Unpinned::Held` while
 other holds remain, `Released` for a node that keeps a name, and `Freed` when
 it was the last hold of a nameless node, which it frees. `release_pins` lets
-every hold go, completing each deferred deletion, before a forced detach. A
+every hold go, completing each deferred deletion, before a forced detach.
+`relieve` gives back what a driver holds only to make later calls cheaper,
+as far as the memory pressure in force asks: the served-filesystem host calls
+it when its process is told the band changed, and no in-kernel driver holds
+such state. It changes nothing the volume says. A
 node no name and no hold reaches is `NotFound` to every call. Each format's
 holds are listed in the [overview](../filesystem/overview.md#held-nodes).
 

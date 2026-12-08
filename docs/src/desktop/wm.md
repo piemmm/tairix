@@ -2196,6 +2196,34 @@ window**: the decorated sibling of a popup (`plans/APPWIN.md` AW7).
   newest and sheds them as input; a move's end withdraws the window's earlier
   move reports and is never shed.
 
+## Hosted slots
+
+An application hosting a foreign desktop presents a slot on the icon bar for
+each application it hosts, beside its own (`plans/RISCOS-EMULATOR.md` RO36).
+
+- **`WindowRequest::SetHostedSlot(HostedSlot)`**, from
+  `WindowClient::set_hosted_slot`, presents or replaces one: the host's own
+  nonzero number for it, the endpoint its presses reach, the guest's label,
+  its place among the host's slots, a revision, and its picture — at most
+  `HOSTED_SLOT_PICTURE_MAX_SIDE` pixels each way, in a region granted for that
+  declaration alone. It is admitted as `CreateAttached` is, against the
+  application the kernel attests for the call
+  (`WindowHost::foreign_desktop_admitted`, a refusal logged as
+  `HOSTED_SLOT_REFUSED`, event 20051); the engine then copies each of the
+  picture's rows out of the region once, never more than the picture's own
+  size whatever the stride, lets the region go, and hands the copy to
+  `WindowHost::hosted_slot_declared`, where the session decodes it through the
+  one window-frame decode, premultiplied. A host presents at most
+  `HOSTED_SLOTS_MAX`, and the bar shows at most `MAX_BAR_APPS` in all.
+- **`RemoveHostedSlot { slot_id }`** withdraws one; a host's going withdraws
+  every one it presented.
+- **`SetWindowSlot { window_id, slot_id }`** shows one of the caller's own
+  windows under one of its hosted slots, or under its own for zero, refusing a
+  window or a slot it does not own.
+- **`WindowEvent::HostedSlotPressed { slot_id, press, revision }`** carries a
+  press on the slot to its host, which says what it means
+  (`WindowServer::deliver_slot_press`).
+
 ## Attached windows
 
 A window kept at an offset from another — a pane of a hosted desktop, such as
@@ -2466,10 +2494,12 @@ anywhere, no two rows can share bytes, and no text can ride along unread.
 
 Two operations carry a menu, and they differ in kind. `SetAppBar` is a
 standing, **application**-scoped declaration the caller re-issues to replace
-its whole icon-bar presence. `OpenMenu` is **per gesture** and window-scoped:
+its whole icon-bar presence. `OpenMenu` is **per gesture** and owner-scoped:
 it asks the desktop to bring a chain up now, once, for a window the caller
-owns (`plans/NEW-MENUS.md`). Both share one menu block, so a row record
-cannot be laid out one way by a declaration and another by an open.
+owns or for one of the hosted slots it presents (`MenuAnchor::Slot`), whose
+chain is answered as the application's events where the slot's presses go
+(`plans/NEW-MENUS.md`). Both share one menu block, so a row record cannot be
+laid out one way by a declaration and another by an open.
 
 The **anchor** is window-local — physical pixels from the requesting window's
 own client origin, exactly the space `WindowEvent::Pointer` reports in, so an
@@ -2499,7 +2529,8 @@ is only the **acceptance**. The whole answer arrives later as exactly one
 fixed `WindowEvent` frame, so an outcome costs every other event nothing.
 
 The id is what makes the answer unmistakable. The engine keys the open to the
-attested window owner, allows one unanswered open per window (a second is
+attested owner of its window or slot, allows one unanswered open per owner (a
+second is
 `AlreadyExists`, which a well-behaved app cannot reach — its chain holds the
 seat's grab, so the press that would open another is consumed there), and
 requires an outcome to name that window's own unanswered open before it is
@@ -2524,12 +2555,33 @@ emphasis, for the reason a submenu states none: it opens rather than acts. At
 most one such row per menu, always at the top level, and it carries no id,
 because there is no command for choosing it to answer with.
 
-There is deliberately **no app-drawn child**. One was built — a `Panel` row
-whose surface the application presented, detaching when its row was chosen —
-and deleted for want of any client (`plans/NEW-MENUS.md` D19): a presentation
+There is **no app-drawn child surface**. One was built — a `Panel` row whose
+surface the application presented, detaching when its row was chosen — and
+deleted for want of any client (`plans/NEW-MENUS.md` D19): a presentation
 surface cannot conclude a gesture, and a chain the *desktop* opened for itself
 has no application to ask in the first place. `CreatePopup` remains the way an
 app opens a surface of its own beside a window.
+
+### A hosted environment's chain
+
+A bundle whose signed manifest declares it hosts a foreign desktop is
+admitted three things more (`plans/NEW-MENUS.md` M13), each refused
+`PermissionDenied` to any other application and logged as
+`HOSTED_MENU_REFUSED` (event 20052):
+
+- rows that state no function;
+- a row's child given as the pointer reaches it: `MenuChildWanted` asks the
+  owner for it, `GiveMenuChild` carries a plate of rows or one of the
+  owner's own top-level windows — not the one the chain hangs from, and
+  never a popup — taken only while the row still wants it and refused
+  `NotFound` otherwise, and `MenuChildLeft` says it is shown no longer;
+- a window given so is lent rather than drawn: the chain places it where a
+  plate would hang and routes the pointer and keys to it, and it is out of
+  sight once let go.
+
+Any owner may end its own chain with `EndMenu` — a hosted environment's when
+its program closed the menu — answered by the open's one `MenuClosed` as
+`Dismissed`; an open already answered ends nothing.
 
 ### The service that answers it
 

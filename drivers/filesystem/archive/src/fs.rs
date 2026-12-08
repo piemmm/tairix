@@ -29,6 +29,7 @@ use tairix_writeback::CommitScheduler;
 
 use crate::data::{on_disc, Check, Coding, Cursors, Data, Lead, Staged};
 use crate::format::Format;
+use crate::places::PlaceBudget;
 use crate::region::Regions;
 use crate::riscos;
 use crate::tree::{Body, Meta, Node, Recorded, Tree, Unheld, ROOT};
@@ -56,16 +57,17 @@ pub struct ArchiveFs<A: VolumeAccess> {
 impl<A: VolumeAccess> ArchiveFs<A> {
     /// The archive `regions` holds, read as `format` reads it into `tree`,
     /// its members read through `stream` where it is one compressed stream
-    /// or `rar` where it is a RAR archive, written only where `refusal` is
-    /// `None`.
+    /// or `rar` where it is a RAR archive, the places its reads note held to
+    /// `budget`, written only where `refusal` is `None`.
     pub(crate) fn new(
         regions: Regions<A>,
         format: Format,
         tree: Tree,
         (stream, rar): (Option<crate::stream::Stream>, Option<crate::rar::Reader>),
+        budget: PlaceBudget,
         refusal: Option<WriteRefusal>,
     ) -> Self {
-        let mut cursors = Cursors::default();
+        let mut cursors = Cursors::new(budget);
         cursors.clear(stream);
         cursors.set_rar(rar);
         Self {
@@ -469,6 +471,10 @@ impl<A: VolumeAccess> FilesystemRead for ArchiveFs<A> {
     fn release_pins(&mut self) -> Result<(), DriverError> {
         self.tree.release_pins();
         Ok(())
+    }
+
+    fn relieve(&mut self) {
+        self.cursors.relieve();
     }
 }
 

@@ -69,6 +69,7 @@ mod program {
         AppMenuShortcut, AppMenuSymbol, MenuOutcome, PickPurpose, WindowEvent, WindowRegion,
         MENU_OPEN_REVISION,
     };
+    use tairix_abi::window_ipc::{MenuAnchor, MenuOwner};
     use tairix_abi::{Errno, DOCUMENT_ROLE_ARG, STDIN};
     use tairix_controls::damage;
     use tairix_font::BitmapFont;
@@ -1979,7 +1980,7 @@ mod program {
                 if let Some(window) = still_open {
                     let (menu, _) = build_menu(&window.view);
                     let restated = app.client.restate_menu(
-                        window.pane.id(),
+                        MenuOwner::Window(window.pane.id()),
                         *open_id,
                         MENU_OPEN_REVISION,
                         &menu,
@@ -2044,6 +2045,9 @@ mod program {
             | WindowEvent::AppBarDefault
             | WindowEvent::AppBarMenu { .. }
             | WindowEvent::AppBarEntered { .. }
+            | WindowEvent::HostedSlotPressed { .. }
+            | WindowEvent::MenuChildWanted { .. }
+            | WindowEvent::MenuChildLeft { .. }
             | WindowEvent::OpenRequested
             | WindowEvent::TerrainChanged { .. }
             | WindowEvent::AlertClosed { .. }
@@ -2404,7 +2408,13 @@ mod program {
         let Ok(anchor) = WindowRegion::new(at.x, at.y, 0, 0) else {
             return;
         };
-        match client.open_menu(window.pane.id(), anchor, &menu) {
+        match client.open_menu(
+            MenuAnchor::Window {
+                window_id: window.pane.id(),
+                region: anchor,
+            },
+            &menu,
+        ) {
             Ok(open) => window.menu = Some(open),
             Err(_) => app::report(APP_NAME, "the desktop composes no menu service"),
         }

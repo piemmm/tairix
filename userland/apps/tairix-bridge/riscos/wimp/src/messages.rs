@@ -71,6 +71,17 @@ pub(crate) const BAD_WINDOW: Error = Error {
     number: 0x288,
     token: "BadWindow",
 };
+/// An icon put beside an icon-bar icon that is none.
+pub(crate) const BAD_ICON: Error = Error {
+    number: 0x2A1,
+    token: "BadIcon",
+};
+/// An icon made in the icon bar named by its handle rather than by a place
+/// on it.
+pub(crate) const WINDOW_DENIED: Error = Error {
+    number: 0x29B,
+    token: "WindowDenied",
+};
 /// A filter kind `Wimp_RegisterFilter` does not take.
 pub(crate) const BAD_FILTER_REASON: Error = Error {
     number: 0x29E,

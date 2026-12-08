@@ -425,6 +425,7 @@ fn a_launch_counts_for_every_entry_naming_its_bundle_and_nothing_else() {
 #[test]
 fn what_runs_is_each_attested_slot_and_each_child_launched_from_a_bundle() {
     let slot = |tag: u8, bundle: Option<&str>| AppGroup {
+        hosted: None,
         owner: ProcId::from_raw([tag; PROC_ID_LEN]),
         bundle: bundle.map(String::from),
         windows: Vec::new(),

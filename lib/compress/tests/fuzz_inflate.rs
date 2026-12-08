@@ -10,7 +10,11 @@
 //! * the codec round-trips: whatever the encoder emits decodes back to the
 //!   bytes that went in, whether the stream is taken whole or fed to
 //!   `Inflater` in arbitrary chunks against arbitrary output room; and
-//! * the encoder's `bound` is a real bound — the output never exceeds it.
+//! * the encoder's `bound` is a real bound — the output never exceeds it; and
+//! * a stream decodes alike whether `Inflater` may take it a word at a time
+//!   or is fed a byte at a time into little room, which only the
+//!   bit-at-a-time steps can decode: the same output, the same input
+//!   consumed, the same refusal.
 //!
 //! TAIRiX pulls in no external fuzz runner: a per-run-seeded `Prng` draws the
 //! inputs. A plain `cargo test` runs the [`SMOKE_ITERATIONS`] sweep once
@@ -18,7 +22,7 @@
 //! `TAIRIX_FUZZ_BUDGET_SECS` to extend the loop to a wall-clock budget.
 
 use tairix_compress::deflate::{Deflate, Flush};
-use tairix_compress::inflate::{inflate_into, Inflater};
+use tairix_compress::inflate::{inflate_into, inflate_into_consumed, Error, Inflater};
 use tairix_fuzzseed::Prng;
 
 /// Fixed-iteration sweep run once by a plain `cargo test` (no budget set).
@@ -54,6 +58,56 @@ fn decode_never_panics(stream: &[u8]) {
         if progress.finished {
             return;
         }
+    }
+}
+
+/// What feeding a stream to an `Inflater` came to: its output, the input it
+/// consumed, and whether the stream ended — or the refusal.
+type Fed = Result<(Vec<u8>, usize, bool), Error>;
+
+/// Feed `stream` to an `Inflater` `chunk` bytes at a time into `room`
+/// bytes of output, until it ends, refuses, runs out of input or has
+/// produced [`MAX_OUTPUT`] bytes.
+fn fed(stream: &[u8], chunk: usize, room: usize) -> Fed {
+    let mut decoder = Box::new(Inflater::new());
+    let mut out = vec![0u8; room];
+    let mut got = Vec::new();
+    let mut offset = 0usize;
+    while !decoder.is_finished() && got.len() < MAX_OUTPUT {
+        let end = (offset + chunk).min(stream.len());
+        let room = room.min(MAX_OUTPUT - got.len());
+        let progress = decoder.inflate(&stream[offset..end], &mut out[..room])?;
+        got.extend_from_slice(&out[..progress.produced]);
+        offset += progress.consumed;
+        if progress.consumed == 0 && progress.produced == 0 {
+            break;
+        }
+    }
+    Ok((got, offset, decoder.is_finished()))
+}
+
+/// `stream` decodes alike taken whole, where the bulk loop runs — fed to an
+/// `Inflater` or decoded in one call with no history — and a byte at a time
+/// into less room than a back-reference may need, where only the
+/// bit-at-a-time steps run. A decode cut short at [`MAX_OUTPUT`] is not
+/// compared: taken whole, the decoder may read one symbol past the cut.
+fn whole_and_bytewise_agree(stream: &[u8], room: usize) {
+    let whole = fed(stream, stream.len().max(1), MAX_OUTPUT);
+    let bytewise = fed(stream, 1, room);
+    let cut = |fed: &Fed| fed.as_ref().is_ok_and(|(out, ..)| out.len() >= MAX_OUTPUT);
+    if cut(&whole) || cut(&bytewise) {
+        return;
+    }
+    assert_eq!(whole, bytewise, "a stream decodes alike however it is fed");
+    let mut one = vec![0u8; MAX_OUTPUT];
+    match (inflate_into_consumed(stream, &mut one), bytewise) {
+        (Ok((produced, consumed)), Ok((out, used, true))) => {
+            assert_eq!(&one[..produced], &out[..], "decoded in one call");
+            assert_eq!(consumed, used, "the stream's end found in one call");
+        }
+        (Err(Error::UnexpectedEof), Ok((_, _, false))) => {}
+        (Err(err), Err(fed)) => assert_eq!(err, fed, "refused alike in one call"),
+        (one, fed) => panic!("decoded in one call as {one:?}, fed as {fed:?}"),
     }
 }
 
@@ -164,12 +218,14 @@ fn inflate_never_panics_and_the_codec_round_trips() {
                 damaged[at] ^= rng.next_u8();
             }
             decode_never_panics(&damaged);
+            whole_and_bytewise_agree(&damaged, rng.at_most(257).max(1));
         }
 
         // 3. Pure noise straight into the decoder.
         let mut noise = vec![0u8; rng.at_most(MAX_STREAM)];
         rng.fill(&mut noise);
         decode_never_panics(&noise);
+        whole_and_bytewise_agree(&noise, rng.at_most(257).max(1));
 
         iteration += 1;
         if !tairix_fuzzseed::within_budget(deadline) && iteration >= SMOKE_ITERATIONS {

@@ -607,9 +607,11 @@ typedef struct tairix_image_attach_reply {
 
 /* The frame volume_detach() takes: the 16-byte identity an attach
  * reply names, then one TAIRIX_VOLUME_DETACH_* mode byte. LOST forces a
- * volume recorded lost and is PLAIN for any other; IDLE is PLAIN, a volume
- * still in use refused as one is but recorded as no warning. */
+ * volume recorded lost and is PLAIN for any other; IDLE is PLAIN, but a
+ * volume still in use is left as it is, answered TAIRIX_VOLUME_LEFT_IN_USE
+ * where PLAIN refuses it. */
 #define TAIRIX_VOLUME_DETACH_LEN 17u
+#define TAIRIX_VOLUME_LEFT_IN_USE 1u
 #define TAIRIX_VOLUME_DETACH_PLAIN ((uint8_t)0u)
 #define TAIRIX_VOLUME_DETACH_FORCE ((uint8_t)1u)
 #define TAIRIX_VOLUME_DETACH_LOST ((uint8_t)2u)

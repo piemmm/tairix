@@ -61,6 +61,9 @@ With the `program` feature, `program::run::<F>()` is every served driver's
 `main`: it reads the node's grant, describes and opens the volume, offers it
 (or refuses it with the format's reason), and then serves from one wait set —
 the endpoint the kernel made for it, the memory-pressure notice its write-back
-bound reads, and the commit deadline as the wait's timeout. It ends in the driver exit vocabulary ([`tairix-drvrt`](./drvrt.md)), so
+bound reads, and the commit deadline as the wait's timeout. A change of band
+the notice brings is handed to the driver (`Server::relieve`), which gives
+back what it holds only to make reads cheaper. It ends in the driver exit
+vocabulary ([`tairix-drvrt`](./drvrt.md)), so
 `devmgr` restarts a driver that failed while serving and never one whose
 volume would not open ([Hardware detection](../drivers/hardware-detection.md)).

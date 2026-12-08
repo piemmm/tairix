@@ -134,7 +134,7 @@ release onward the table is frozen and new behaviour ships as `abi-v2`.
 |  78 | `pointer_inject` | `u64 seat`, `user_ptr` (record), `len`, `u64 at_ns` | `u64` (bytes) | `CAP_INPUT_INJECT` | no |
 |  79 | `pointer_read` | `u64 seat`, `user_ptr` (buf), `len`     | `u64` (bytes) | `CAP_INPUT_READ` | no    |
 |  80 | `volume_attach` | `user_ptr` (request), `len`            | `errno`       | `CAP_FS_MOUNT`  | yes   |
-|  81 | `volume_detach` | `user_ptr` (request), `len`            | `errno`       | — (in-service: `CAP_FS_MOUNT`, a network or disk-image volume's owner, or the user at the seat for a removable volume's plain detach) | yes |
+|  81 | `volume_detach` | `user_ptr` (request), `len`            | `i32` (`0`, `VOLUME_LEFT_IN_USE`, or `-errno`) | — (in-service: `CAP_FS_MOUNT`, a network or disk-image volume's owner, or the user at the seat for a removable volume's plain detach) | yes |
 |  82 | `shm_grant`    | `Handle` (region), `IpcEndpoint`        | `u64` (handle) | `CAP_SHM`      | yes   |
 |  83 | `call_peer_seat` | `IpcEndpoint`, `Handle` (ticket), `u64 seat` | `u64` (generation) | —     | no    |
 |  84 | `fs_attr_get`  | `u32 fd`, `user_ptr` (key), `len`, `user_ptr` (out), `len` | `u64` (bytes) | — (in-handler: `CAP_FS_ACCESS` of the identity a byte read through a readable descriptor acts as, else the caller's) | no |

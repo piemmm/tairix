@@ -112,7 +112,7 @@ impl Header {
 }
 
 /// A member's body being decoded, and the checksum and length its trailer
-/// is held to. Around 34 KiB — see [`Inflater`] on where to keep it.
+/// is held to. Around 40 KiB — see [`Inflater`] on where to keep it.
 pub struct Member {
     inflater: Inflater,
     crc: Crc32,

@@ -260,9 +260,7 @@ fn serve<F: ServedFilesystem>(
                     }
                 }
             },
-            PRESSURE_TOKEN => {
-                let _ = tairix_procinfo::pressure::refresh();
-            }
+            PRESSURE_TOKEN if tairix_procinfo::pressure::refresh() => server.relieve(),
             _ => {}
         }
     }

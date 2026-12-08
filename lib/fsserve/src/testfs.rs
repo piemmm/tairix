@@ -43,6 +43,8 @@ pub(crate) struct TestFs {
     pub(crate) overcount: usize,
     /// How many flushes the volume saw.
     pub(crate) flushes: usize,
+    /// How many times the driver was asked to give memory back.
+    pub(crate) reliefs: usize,
     /// The volume's title, or `None` for a format that keeps none.
     pub(crate) label: Option<VolumeTitle>,
 }
@@ -71,6 +73,7 @@ impl TestFs {
             class: AllocationClass::Ordinary,
             overcount: 0,
             flushes: 0,
+            reliefs: 0,
             label: None,
         }
     }
@@ -284,6 +287,10 @@ impl FilesystemRead for TestFs {
             }
         }
         Ok(())
+    }
+
+    fn relieve(&mut self) {
+        self.reliefs += 1;
     }
 }
 

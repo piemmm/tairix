@@ -22,12 +22,12 @@ use tairix_sandbox::wire::Writer;
 use tairix_sandbox::worker::WorkerExit;
 use tairix_sandbox::{ProtoError, Waited, WorkerPort};
 
-use crate::credit::Inbox;
+use crate::credit::{DesktopInput, Inbox};
 use tairix_riscos_kernel::probe::session::{Report, Request};
 
 use crate::protocol::{
-    self, Command, Context, Encoded, Event, Said, Stopped, ASKED_MOST, BOOT, CONTEXTS_MOST,
-    DEBUG_MOST, DESKTOP, RELAY_MOST, SOUND_FRAME, SOUND_MOST, WAITING_MOST,
+    self, Command, Context, Encoded, Event, MenuAnswered, Said, Stopped, ASKED_MOST, BOOT,
+    CONTEXTS_MOST, DEBUG_MOST, DESKTOP, RELAY_MOST, SOUND_FRAME, SOUND_MOST, WAITING_MOST,
 };
 
 /// Why the worker stops.
@@ -113,8 +113,8 @@ enum InPlace {
 /// the reply its parked relay waits for, and whether the front end holds it:
 /// room for each held from its start, so that nothing that arrives needs
 /// more.
-struct Mailbox {
-    inbox: Inbox,
+struct Mailbox<T = InputEvent> {
+    inbox: Inbox<T>,
     owes_credit: bool,
     reply: Option<Reply>,
     paused: bool,
@@ -132,7 +132,7 @@ pub(super) struct Port<P> {
     pub(super) current: Context,
     mailboxes: OrderedMap<Context, Mailbox>,
     /// The desktop's input, which the Window Manager takes.
-    desktop: Mailbox,
+    desktop: Mailbox<DesktopInput>,
     /// The mailboxes that owe a credit.
     owing: usize,
     outstanding: OrderedMap<u32, Outstanding>,
@@ -479,7 +479,7 @@ impl<P: WorkerPort> Port<P> {
         let mut wait = until.map(|until| until.saturating_sub(self.link.now()));
         while self.end.is_none() {
             let taken = self.link.recv(wait, |payload| {
-                Command::decode(payload).map_or(Taken::Malformed, Taken::of)
+                Command::decode(payload).map_or(Taken::Malformed, |command| Taken::of(&command))
             });
             match taken {
                 Ok(Waited::Frame(taken)) => self.apply(taken),
@@ -496,6 +496,7 @@ impl<P: WorkerPort> Port<P> {
             Taken::Malformed => self.finish(End::Violation("a command that does not decode")),
             Taken::Begin => self.finish(End::Violation("a session started twice")),
             Taken::Input { context, event } => self.input(context, event),
+            Taken::Menu(answered) => self.receive_desktop(&DesktopInput::Menu(answered)),
             Taken::Released { bytes } => self.released += u64::from(bytes),
             Taken::Answer { serial, reply } => self.answer(serial, reply),
             Taken::Running(running) => self.running = running,
@@ -555,14 +556,21 @@ impl<P: WorkerPort> Port<P> {
     /// `event` for `context`, held until the kernel reads it. One for a
     /// context that has ended crossed its end and is dropped.
     fn input(&mut self, context: Context, event: InputEvent) {
-        let mailbox = if context == DESKTOP {
-            &mut self.desktop
-        } else if let Some(mailbox) = self.mailboxes.get_mut(&context) {
-            mailbox
-        } else {
+        if context == DESKTOP {
+            self.receive_desktop(&DesktopInput::Event(event));
+            return;
+        }
+        let Some(mailbox) = self.mailboxes.get_mut(&context) else {
             return;
         };
         if mailbox.inbox.receive(event).is_err() {
+            self.finish(End::Violation("input beyond its credit"));
+        }
+    }
+
+    /// `input` for the desktop, held until the Window Manager takes it.
+    fn receive_desktop(&mut self, input: &DesktopInput) {
+        if self.desktop.inbox.receive(*input).is_err() {
             self.finish(End::Violation("input beyond its credit"));
         }
     }
@@ -591,8 +599,8 @@ impl<P: WorkerPort> Port<P> {
         }
     }
 
-    /// The desktop's next input event, taken in.
-    pub(super) fn take_desktop_input(&mut self) -> Option<InputEvent> {
+    /// The desktop's next input, taken in.
+    pub(super) fn take_desktop_input(&mut self) -> Option<DesktopInput> {
         let event = self.desktop.inbox.take()?;
         if !self.desktop.owes_credit {
             self.desktop.owes_credit = true;
@@ -680,6 +688,8 @@ impl<P: WorkerPort> Port<P> {
 }
 
 /// A command as the port takes it: its bytes copied out of the frame.
+// One is held at a time, between its frame and its keeping.
+#[allow(clippy::large_enum_variant)]
 enum Taken {
     Malformed,
     /// A start, which only the first command may be.
@@ -713,17 +723,18 @@ enum Taken {
     Debug(Request),
     Asked(Asked),
     QuitTask(Context),
+    Menu(MenuAnswered),
 }
 
 impl Taken {
-    fn of(command: Command<'_>) -> Self {
+    fn of(command: &Command<'_>) -> Self {
         let owned = |bytes: &[u8]| {
             let mut owned = Vec::new();
             owned.try_reserve_exact(bytes.len()).ok()?;
             owned.extend_from_slice(bytes);
             Some(owned)
         };
-        match command {
+        match *command {
             Command::Begin(_) => Self::Begin,
             Command::Run => Self::Running(true),
             Command::Hold => Self::Running(false),
@@ -762,6 +773,7 @@ impl Taken {
             Command::QuitTask { context } => Self::QuitTask(context),
             Command::Debug(request) => Self::Debug(request),
             Command::Ask(asked) => Self::Asked(asked),
+            Command::Menu(answered) => Self::Menu(answered),
         }
     }
 }

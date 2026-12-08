@@ -245,16 +245,16 @@ fn every_row_states_its_function_and_a_destructive_one_its_emphasis() {
         .rows()
         .map(|(row, _)| match row {
             AppMenuRowView::Item(item) => (item.symbol, item.role),
-            AppMenuRowView::Submenu { symbol, .. } => (symbol, AppMenuRole::Neutral),
+            AppMenuRowView::Submenu { symbol, .. } => (Some(symbol), AppMenuRole::Neutral),
             AppMenuRowView::Separator | AppMenuRowView::Info => panic!("no such row"),
         })
         .collect();
     assert_eq!(
         rows,
         [
-            (AppMenuSymbol::File, AppMenuRole::Neutral),
-            (AppMenuSymbol::Save, AppMenuRole::Neutral),
-            (AppMenuSymbol::Delete, AppMenuRole::Destructive),
+            (Some(AppMenuSymbol::File), AppMenuRole::Neutral),
+            (Some(AppMenuSymbol::Save), AppMenuRole::Neutral),
+            (Some(AppMenuSymbol::Delete), AppMenuRole::Destructive),
         ]
     );
 }

@@ -771,3 +771,44 @@ fn a_checkpoint_after_a_sync_flush_resumes_the_stream() {
     }
     assert_eq!(got, second);
 }
+
+/// A run of fixed-code blocks decodes through the fixed code set the
+/// compiler laid out, so the decoder builds no table for any of them: its
+/// own tables, which hold only a transmitted set, are untouched.
+#[test]
+fn a_run_of_fixed_blocks_builds_no_table() {
+    use super::{build_huffman, Codes, FIXED_LITERALS, FIXED_LITERAL_LENGTH_LENGTHS};
+    let mut bw = BitWriter::new();
+    for block in 0..64u8 {
+        bw.put_bits(u32::from(block == 63), 1);
+        bw.put_bits(1, 2);
+        fixed_literal(&mut bw, b'a' + block % 26);
+        fixed_end_of_block(&mut bw);
+    }
+    let stream = bw.finish();
+    let mut inflater = Inflater::new();
+    let mut out = [0u8; 64];
+    let progress = inflater.inflate(&stream, &mut out).expect("decoded");
+    assert!(progress.finished && progress.produced == 64);
+    let expected: Vec<u8> = (0..64u8).map(|block| b'a' + block % 26).collect();
+    assert_eq!(&out[..], &expected[..]);
+    assert_eq!(inflater.core.codes, Codes::Fixed);
+    assert!(
+        inflater.core.lit_table.fast.iter().all(|&entry| entry == 0)
+            && inflater
+                .core
+                .dist_table
+                .fast
+                .iter()
+                .all(|&entry| entry == 0),
+        "no table was built"
+    );
+    assert_eq!(
+        FIXED_LITERALS.fast,
+        build_huffman(&FIXED_LITERAL_LENGTH_LENGTHS)
+            .expect("valid")
+            .0
+            .fast,
+        "the compiler's layout is the decoder's"
+    );
+}

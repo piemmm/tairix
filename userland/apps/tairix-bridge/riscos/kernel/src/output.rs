@@ -92,11 +92,21 @@ pub struct VduDrivers {
     /// The graphics origin, in OS units from the screen's bottom left: what
     /// the mouse is read relative to.
     pub origin: for<'a, 'b> fn(&'a mut Os<'b>) -> (i32, i32),
+    /// The sprite output is switched to placed on the screen with its bottom
+    /// left at the point given, in OS units, as a window's surface stands for
+    /// the part of the screen it shows: drawn at the screen's coordinates,
+    /// and read back as the screen's, until output is switched again.
+    pub place: for<'a, 'b> fn(&'a mut Os<'b>, (i32, i32)) -> Result<(), Fail>,
     /// The code they hand out by address, each entered as a subroutine:
     /// [`VDU_ROUTINES`] at most.
     pub routines: &'static [crate::module::Code],
     /// The vectors whose default they are.
     pub vectors: &'static [crate::module::VectorDefault],
+}
+
+/// [`VduDrivers::place`] for drivers that draw nowhere a placement moves.
+pub fn no_place(_os: &mut Os<'_>, _at: (i32, i32)) -> Result<(), Fail> {
+    Ok(())
 }
 
 /// [`VduDrivers::desktop`] for drivers that keep no desktop: the screen

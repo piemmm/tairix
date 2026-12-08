@@ -19,6 +19,7 @@ use tairix_fsmeta::preset::acorn;
 use tairix_fsserve::VolumeAccess;
 
 use crate::data::{on_disc, Archived, Coding, Cursors, Data};
+use crate::places::PlaceBudget;
 use crate::region::{Regions, Sink};
 use crate::riscos;
 use crate::stream::{Compression, Packing, Stream, Writer};
@@ -97,7 +98,7 @@ pub(crate) struct Written {
 
 impl Format {
     /// Read the archive `regions` holds, as the probe recognised it, attached
-    /// by `name`.
+    /// by `name`, the places its reads note held to `budget`.
     ///
     /// # Errors
     ///
@@ -108,9 +109,10 @@ impl Format {
         fstype: VolumeFsType,
         regions: &Regions<A>,
         name: Option<&ArchiveName>,
+        budget: PlaceBudget,
     ) -> Result<Read, DriverError> {
         let compression = match fstype {
-            VolumeFsType::Zip => return zip::read(regions),
+            VolumeFsType::Zip => return zip::read(regions, budget),
             VolumeFsType::Tar => return tar::read(regions, None),
             VolumeFsType::Spark => return spark::read(regions),
             VolumeFsType::ArcFs => return arcfs::read(regions),
@@ -122,7 +124,7 @@ impl Format {
             _ => return Err(DriverError::Unsupported),
         };
         let packing = Packing::of(compression, regions)?;
-        let mut stream = Stream::new(compression)?;
+        let mut stream = Stream::new(compression, budget)?;
         // Whether the stream holds a tar is answered here, by decoding it,
         // never by the kernel's probe; a Squash file holds one RISC OS file,
         // whatever it is.
@@ -321,6 +323,7 @@ impl Format {
         cursors: &mut Cursors,
     ) -> Result<Written, DriverError> {
         let mut sink = Sink::new(regions)?;
+        let budget = cursors.budget();
         let mut content = Content { regions, cursors };
         let (placed, stream) = match self {
             Self::Zip(zip) => (zip.write(tree, &mut content, &mut sink)?, None),
@@ -328,14 +331,14 @@ impl Format {
                 None => (tar.write(tree, &mut content, &mut sink)?, None),
                 Some(packing) => {
                     let packing = packing.clone();
-                    let mut out = Writer::new(&packing, &mut sink)?;
+                    let mut out = Writer::new(&packing, &mut sink, budget)?;
                     let placed = tar.write(tree, &mut content, &mut out)?;
                     (placed, Some(out.finish()?))
                 }
             },
             Self::Lone(lone) => {
                 let packing = lone.packing(tree)?;
-                let mut out = Writer::new(&packing, &mut sink)?;
+                let mut out = Writer::new(&packing, &mut sink, budget)?;
                 let placed = lone::write(tree, &mut content, &mut out)?;
                 (placed, Some(out.finish()?))
             }

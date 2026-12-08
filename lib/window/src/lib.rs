@@ -95,9 +95,9 @@ pub use mailbox::EventMailbox;
 pub use server::{
     client_frame_budget_bytes, Activation, AlertOpen, AttachedSpec, AuthoriseFor, CallerIdentity,
     ClientRegion, CursorSetName, DialogSpec, DragConclusion, DragReport, EventSink, FrameHost,
-    FrameUse, HandOverDesk, LayerSpec, OpenEntry, PickedFile, PlacedFile, Placement, PopupSpec,
-    PreviewSize, ReleasedFrames, Served, ToolSpec, TransientSpec, WallpaperName, WindowHost,
-    WindowServer, WindowSizing, CLIENT_WINDOWS_MAX, WINDOW_REPLY_MAX,
+    FrameUse, HandOverDesk, HostedAsk, LayerSpec, OpenEntry, PickedFile, PlacedFile, Placement,
+    PopupSpec, PreviewSize, ReleasedFrames, Served, ToolSpec, TransientSpec, WallpaperName,
+    WindowHost, WindowServer, WindowSizing, CLIENT_WINDOWS_MAX, WINDOW_REPLY_MAX,
 };
 pub use tairix_display::winframe::damage_in;
 pub use tairix_input::wire::{held_modifiers, key_input_event};

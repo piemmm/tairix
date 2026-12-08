@@ -10,6 +10,7 @@ use core::cell::RefCell;
 use tairix_abi::fs::Filetype;
 use tairix_abi::origin::ProcId;
 use tairix_abi::process::{DOCUMENT_ROLE_ARG, DOCUMENT_WRITABLE_ROLE_ARG, STDIN};
+use tairix_abi::window_ipc::SlotPress;
 use tairix_abi::window_ipc::{
     DocumentsRefusal, PickPurpose, RiscOsChoicesChange, RiscOsMachine, RiscOsMachineChange,
     WindowEvent,
@@ -30,6 +31,7 @@ use tairix_raster::Surface;
 use tairix_riscos_app::begin::{self, real_time};
 use tairix_riscos_app::error_box;
 use tairix_riscos_app::events::{LAUNCH_PLACED, PLACED_ISOLATED, PLACED_SHARED};
+use tairix_riscos_app::guestmenu::Refused as MenuRefused;
 use tairix_riscos_app::kept::{Kept, SessionId};
 use tairix_riscos_app::offer::{machine_mode_question, Offers};
 use tairix_riscos_app::opening::{Gathering, Granted, Opened, Taking};
@@ -1081,6 +1083,9 @@ impl App {
             for running in session.take_released() {
                 self.closing.run(running);
             }
+            if session.finished() {
+                session.leave_desktop(&mut self.client);
+            }
         }
         let mut finished = Vec::new();
         self.sessions.retain(|session| {
@@ -1138,6 +1143,15 @@ impl App {
         }
     }
 
+    /// A press on guest slot `slot_id`, given the session whose icon it is.
+    fn slot_pressed(&mut self, slot_id: u64, press: SlotPress, revision: u32) {
+        let order = self.live().buttons;
+        let session = tairix_riscos_app::guestbar::session_of(slot_id);
+        if let Some(session) = self.session_mut(session) {
+            session.slot_pressed(slot_id, (press, order), revision);
+        }
+    }
+
     /// An event the application answers itself rather than a session's
     /// window: whether `event` was one.
     fn app_event(&mut self, event: &WindowEvent) -> bool {
@@ -1150,6 +1164,13 @@ impl App {
             return true;
         }
         match *event {
+            WindowEvent::HostedSlotPressed {
+                slot_id,
+                press,
+                revision,
+            } => {
+                self.slot_pressed(slot_id, press, revision);
+            }
             WindowEvent::OpenRequested => {
                 if let Err(err) = self.client.ask_open_targets() {
                     app::report(
@@ -1250,6 +1271,14 @@ impl App {
                 self.sheet_event(event);
                 return;
             }
+        }
+        let client = &mut self.client;
+        if self
+            .sessions
+            .iter_mut()
+            .any(|session| session.menu_event(client, event))
+        {
+            return;
         }
         if self.app_event(event) {
             return;
@@ -1418,6 +1447,18 @@ impl App {
                 }
             }
             Answer::OpenTarget(answer) => self.opened(answer),
+            Answer::MenuText {
+                owner,
+                open_id,
+                text,
+            } => {
+                let text = text.ok().flatten();
+                for session in &mut self.sessions {
+                    if session.menu_text(owner, open_id, text.as_deref()) {
+                        break;
+                    }
+                }
+            }
             Answer::RiscOsSeen {
                 entry: Err(err), ..
             } => app::report(
@@ -1485,11 +1526,36 @@ impl App {
                     }
                 }
             }
+            PostedRequest::OpenMenu(open_id)
+            | PostedRequest::RestateMenu(open_id)
+            | PostedRequest::GiveMenuChild(open_id)
+            | PostedRequest::EndMenu(open_id)
+                if self.guest_menu_refused(open_id, refused.request) => {}
+            PostedRequest::HostedSlot(slot_id)
+                if refused.errno == Errno::NoSpace
+                    && self
+                        .sessions
+                        .iter_mut()
+                        .any(|session| session.slot_refused(slot_id)) => {}
             request => app::report(
                 APP_NAME,
                 alloc::format!("the desktop refused {request:?} ({})", refused.errno),
             ),
         }
+    }
+
+    /// The desktop refused `request` of chain `open_id`, where it is a
+    /// session's guest menu's: whether it was.
+    fn guest_menu_refused(&mut self, open_id: u64, request: PostedRequest) -> bool {
+        let asked = match request {
+            PostedRequest::OpenMenu(_) => MenuRefused::Open,
+            PostedRequest::RestateMenu(_) => MenuRefused::Restate,
+            PostedRequest::GiveMenuChild(_) => MenuRefused::Give,
+            _ => MenuRefused::End,
+        };
+        self.sessions
+            .iter_mut()
+            .any(|session| session.menu_refused(open_id, asked))
     }
 
     /// The desktop would not show alert `alert`, refusing it with `errno`:
@@ -1602,6 +1668,17 @@ impl App {
     fn settle(&mut self, now: u64) {
         {
             let (mut around, sessions) = self.around(now);
+            // Room any session's withdrawal made on the desktop's bar is
+            // every session's, so each tries the slots it was refused again.
+            let mut freed = false;
+            for session in sessions.iter_mut() {
+                freed |= session.take_freed();
+            }
+            if freed {
+                for session in sessions.iter_mut() {
+                    session.room_came();
+                }
+            }
             for session in sessions.iter_mut() {
                 session.tick(now);
                 session.paint(&mut around);

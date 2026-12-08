@@ -30,6 +30,16 @@ use tairix_raster::Surface;
 
 use crate::tasks::TaskId;
 
+/// A guest application's slot, which its host presents beside its own: the
+/// host's number for it, and the revision of the declaration it shows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Hosted {
+    /// The host's number for the slot.
+    pub slot_id: u64,
+    /// The host's revision of the declaration.
+    pub revision: u32,
+}
+
 /// The identity an application's information panel states, read from the
 /// bundle's **signed** manifest.
 ///
@@ -67,6 +77,7 @@ pub struct AppSlot {
     revision: u32,
     identity: AppIdentity,
     owner: ProcId,
+    hosted: Option<Hosted>,
 }
 
 impl AppSlot {
@@ -91,7 +102,23 @@ impl AppSlot {
             click: AppBarClick::Raise,
             revision: 0,
             owner,
+            hosted: None,
         }
+    }
+
+    /// This slot as guest slot `slot_id` of its owner, which hosts it, shown
+    /// from its declaration of `revision`: every press on it is its host's to
+    /// answer.
+    #[must_use]
+    pub const fn with_hosted(mut self, slot_id: u64, revision: u32) -> Self {
+        self.hosted = Some(Hosted { slot_id, revision });
+        self
+    }
+
+    /// The guest slot of its owner this is, none for the owner's own.
+    #[must_use]
+    pub const fn hosted(&self) -> Option<Hosted> {
+        self.hosted
     }
 
     /// The process this slot stands for.
@@ -258,6 +285,14 @@ impl AppStrip {
     #[must_use]
     pub fn get(&self, index: usize) -> Option<&AppSlot> {
         self.apps.get(index)
+    }
+
+    /// Where `owner`'s guest slot `slot_id` stands on the strip.
+    #[must_use]
+    pub fn position_of_hosted(&self, owner: ProcId, slot_id: u64) -> Option<usize> {
+        self.apps.iter().position(|app| {
+            app.owner == owner && app.hosted.is_some_and(|hosted| hosted.slot_id == slot_id)
+        })
     }
 
     /// The number of running applications on the strip.

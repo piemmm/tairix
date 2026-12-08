@@ -301,9 +301,9 @@ fn input_past_its_credit_waits_and_goes_once_the_credit_comes() {
 fn a_press_dropped_past_the_bound_drops_its_release_and_no_other() {
     let mut held = Held::new().expect("room");
     for _ in 0..QUEUE_MOST - RELEASES_KEPT {
-        assert!(held.hold(InputEvent::Key(1)));
+        assert!(held.hold(Waiting(InputEvent::Key(1))));
     }
-    let edge = |key, down| InputEvent::Transition { key, down };
+    let edge = |key, down| Waiting(InputEvent::Transition { key, down });
     assert!(!held.hold(edge(0x40, true)), "dropped");
     let _ = held.queue.pop_front();
     assert!(!held.hold(edge(0x40, false)), "its release with it");
@@ -609,4 +609,99 @@ fn commands_with_no_room_in_the_queue_wait_and_go_in_order() {
         })
         .collect();
     assert_eq!(order, [0, 1, 2, u32::MAX]);
+}
+
+/// A pointer leaving a window lets go of the button the newest event left
+/// down, so it takes a release's place however full the queue; one leaving
+/// with none held is held only as a press is.
+#[test]
+fn a_pointer_leaving_with_a_button_held_is_taken_however_full_the_queue() {
+    let mut held = Held::new().expect("room");
+    let pressed = InputEvent::Pointer {
+        x: 0,
+        y: 0,
+        buttons: 4,
+    };
+    assert!(held.hold(Waiting(pressed)));
+    for _ in 1..QUEUE_MOST - RELEASES_KEPT {
+        assert!(held.hold(Waiting(InputEvent::Key(1))));
+    }
+    assert!(
+        !held.hold(Waiting(InputEvent::Key(2))),
+        "no place for a press"
+    );
+    let left = Waiting(InputEvent::Left { window: 9 });
+    assert!(held.hold(left), "the button let go");
+    assert!(!held.hold(left), "with none held, as a press");
+}
+
+/// A tree of one plate, as the worker tells it.
+fn menu_told(script: &Rc<RefCell<Script>>) {
+    use tairix_riscos_kernel::desktop::menu::{MenuPlateView, MenuRowMarks, MenuRowView, MenuTree};
+    let rows = [MenuRowView {
+        text: b"Quit",
+        marks: MenuRowMarks::default(),
+        writable: None,
+    }];
+    let plates = [MenuPlateView::Rows {
+        title: b"App",
+        rows: &rows,
+        reached: None,
+    }];
+    let tree = MenuTree {
+        serial: 5,
+        at: [0, 0],
+        from: None,
+        closing: false,
+        plates: &plates,
+    };
+    let mut bytes = Vec::new();
+    let shown = crate::protocol::MenuShown::encode(&tree, &mut bytes).expect("carried");
+    tell(script, &Event::Menu { context: 1, shown });
+}
+
+/// What the user does with the Wimp's menu is the desktop's input: within its
+/// credit, held in its place behind the rest past it, and asked of no menu
+/// that is not told.
+#[test]
+fn a_menu_s_answers_wait_in_their_place_among_the_desktop_s_input() {
+    let (mut host, script, _) = launched();
+    let chosen = crate::protocol::MenuAnswered::Chosen {
+        serial: 5,
+        path: crate::protocol::MenuPath::of(&[0]).expect("a path"),
+        adjust: false,
+        text: None,
+    };
+    assert!(!host.menu(&chosen), "no menu told");
+    menu_told(&script);
+    assert_eq!(drained(&mut host), Ok(vec!["other"]));
+    for code in 0..INPUT_WINDOW {
+        assert!(host.input(DESKTOP, InputEvent::Key(u8::try_from(code).unwrap_or(0))));
+    }
+    assert!(host.menu(&chosen), "held");
+    assert!(host.input(DESKTOP, InputEvent::Key(0xBB)), "held behind it");
+    let before = decoded(&written(&mut host, &script)).len();
+    tell(
+        &script,
+        &Event::Credit {
+            context: DESKTOP,
+            applied: INPUT_WINDOW,
+        },
+    );
+    assert_eq!(drained(&mut host), Ok(vec!["credit"]));
+    let commands = written(&mut host, &script);
+    let sent: Vec<_> = decoded(&commands).into_iter().skip(before).collect();
+    assert_eq!(
+        sent,
+        [
+            Command::Menu(chosen),
+            Command::Input {
+                context: DESKTOP,
+                event: InputEvent::Key(0xBB)
+            }
+        ]
+    );
+    tell(&script, &Event::MenuGone);
+    assert_eq!(drained(&mut host), Ok(vec!["other"]));
+    assert!(!host.menu(&chosen), "the menu gone");
 }

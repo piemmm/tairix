@@ -11,6 +11,8 @@ PollWordPlace:A poll word must lie outside the application's memory
 NotHere:That Wimp call cannot be made from here
 BadFilterReason:Wimp_RegisterFilter does not take that reason
 BadWindow:No window has that handle
+BadIcon:No icon on the icon bar has that handle
+WindowDenied:Icons go on the icon bar by their places on it, not by its handle
 NoTemplateRoom:The workspace given is too small for the window's text
 NoWindowRoom:The desktop shows no more windows at once
 UnboundFont:The window names a font, and no font table or font count was given to find it

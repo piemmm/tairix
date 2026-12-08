@@ -2,7 +2,8 @@
 //! it opens and as it changes, each told gone as it closes, before its
 //! task's end is told; and the rows of each surface drawn on sent through
 //! the damage ring while it has room, the rows still waiting once it fills
-//! sent as it empties, each window in turn.
+//! sent as it empties, each window in turn. The icon bar and the menu are
+//! told after the windows.
 
 use alloc::vec::Vec;
 
@@ -131,6 +132,12 @@ impl<P: WorkerPort, S: ShareWrite> Display<P, S> {
         if generation != self.desktop && self.tell_windows(os, desktop, context_of) {
             self.desktop = generation;
         }
+        let bar = desktop.map(|desktop| (desktop.bar_generation)(os));
+        if bar != self.bar_generation && self.tell_bar(os, desktop, context_of) {
+            self.bar_generation = bar;
+        }
+        let windows_told = self.desktop == generation;
+        self.tell_menu(os, desktop, windows_told, context_of);
         if let Some(desktop) = desktop {
             let windows = &mut self.windows;
             (desktop.damage)(os, &mut |window, first, last| {

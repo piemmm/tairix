@@ -25,8 +25,13 @@ use tairix_hash::HashSeed;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_arm::bus::{Watch, Watched, Watching};
 use tairix_riscos_arm::cpu::Unmodelled;
+use tairix_riscos_kernel::desktop::menu::{
+    MenuPlateView, MenuRowMarks, MenuRowView, MenuTree, MENU_DEPTH_MOST, MENU_ROWS_MOST,
+    MENU_TEXT_MOST,
+};
 use tairix_riscos_kernel::desktop::{
-    Asked, Caret, DesktopFont, DesktopScreen, Furniture, NestedView, COORD_MOST, OPEN_MOST,
+    Asked, Caret, DesktopFont, DesktopScreen, Furniture, NestedView, BAR_ICONS_MOST, COORD_MOST,
+    OPEN_MOST,
 };
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::machine::Machine;
@@ -40,9 +45,10 @@ use tairix_riscos_machine::boundary::{Refusal, Register, Why, KINDS};
 use tairix_riscos_session::credit::{Credit, Inbox, INPUT_WINDOW};
 use tairix_riscos_session::front::Front;
 use tairix_riscos_session::protocol::{
-    carried, Begin, Command, Cursor, Encoded, Ending, Error, Event, Flash, Nested, Platform, Said,
-    Screen, Shape, Speaker, WindowShown, Zoned, BOOT, BOOT_FAILURES_MOST, CONTEXTS_MOST, LINE_MOST,
-    MEMO_MOST, SCREEN_MOST, SOUND_FRAME, SPEAKER_RATE_MOST, SPEAKER_TARGET_MOST, TYPED_MOST,
+    carried, BarIconShown, BarOrder, Begin, Command, Cursor, Encoded, Ending, Error, Event, Flash,
+    MenuAnswered, MenuPath, MenuShown, MenuText, Nested, Platform, Said, Screen, Shape, Speaker,
+    WindowShown, Zoned, BOOT, BOOT_FAILURES_MOST, CONTEXTS_MOST, LINE_MOST, MEMO_MOST, SCREEN_MOST,
+    SOUND_FRAME, SPEAKER_RATE_MOST, SPEAKER_TARGET_MOST, TYPED_MOST,
 };
 use tairix_riscos_session::ring::{Ring, RECORD_MOST, RING_BYTES};
 use tairix_sandbox::wire::Writer;
@@ -50,7 +56,11 @@ use tairix_sandbox::wire::Writer;
 const SMOKE_RUNS: u64 = 2000;
 
 fn input(rng: &mut Prng) -> InputEvent {
-    match rng.below(8) {
+    match rng.below(9) {
+        8 => InputEvent::BarClick {
+            icon: rng.next_u32(),
+            button: 1 << rng.below(3),
+        },
         4 => InputEvent::Over {
             window: rng.next_u32(),
             x: coord(rng),
@@ -96,11 +106,79 @@ fn edges(rng: &mut Prng) -> [i32; 4] {
     [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
 }
 
-/// Text the protocol carries: at most `most` bytes, none a control character.
+/// Text the protocol carries: at most `most` bytes, none below a space.
 fn printable(rng: &mut Prng, most: usize) -> Vec<u8> {
     (0..rng.at_most(most))
-        .map(|_| b' ' + rng.next_u8() % 95)
+        .map(|_| b' ' + rng.next_u8() % 224)
         .collect()
+}
+
+/// A menu tree the Wimp could show, encoded: a plate or more, each but the
+/// last reached on the row its child hangs from, the last a dialogue box
+/// `window` where one is given.
+fn menu_tree(rng: &mut Prng, window: Option<u32>) -> Vec<u8> {
+    let room_most = u32::try_from(MENU_TEXT_MOST).expect("a small bound");
+    let depth = 1 + rng.below(MENU_DEPTH_MOST - 1);
+    let titles: Vec<Vec<u8>> = (0..depth).map(|_| printable(rng, 16)).collect();
+    let texts: Vec<Vec<Vec<u8>>> = (0..depth)
+        .map(|_| (0..=rng.below(4)).map(|_| printable(rng, 16)).collect())
+        .collect();
+    let rows: Vec<Vec<MenuRowView<'_>>> = texts
+        .iter()
+        .map(|plate| {
+            plate
+                .iter()
+                .map(|text| MenuRowView {
+                    text,
+                    marks: MenuRowMarks::from_bits(rng.next_u8() & 0xF).expect("known"),
+                    writable: (rng.below(2) == 0).then(|| rng.next_u32() % (room_most + 1)),
+                })
+                .collect()
+        })
+        .collect();
+    let mut plates: Vec<MenuPlateView<'_>> = (0..depth)
+        .map(|n| {
+            let on = u32::try_from(rng.below(rows[n].len())).expect("a row");
+            MenuPlateView::Rows {
+                title: &titles[n],
+                rows: &rows[n],
+                reached: (n + 1 < depth || window.is_some() || rng.below(2) == 0).then_some(on),
+            }
+        })
+        .collect();
+    plates.extend(window.map(MenuPlateView::Window));
+    let tree = MenuTree {
+        serial: rng.next_u32(),
+        at: [coord(rng), coord(rng)],
+        from: (rng.below(2) == 0).then(|| (rng.next_u32(), rng.next_u32())),
+        closing: rng.below(2) == 0,
+        plates: &plates,
+    };
+    let mut bytes = Vec::new();
+    MenuShown::encode(&tree, &mut bytes).expect("carried");
+    bytes
+}
+
+/// What a front end could tell of what the user did with a menu.
+fn menu_answered(rng: &mut Prng) -> MenuAnswered {
+    let rows_most = u32::try_from(MENU_ROWS_MOST).expect("a small bound");
+    let rows: Vec<u32> = (0..=rng.below(MENU_DEPTH_MOST))
+        .map(|_| rng.next_u32() % rows_most)
+        .collect();
+    let path = MenuPath::of(&rows).expect("a path");
+    let serial = rng.next_u32();
+    match rng.below(4) {
+        0 => MenuAnswered::Chosen {
+            serial,
+            path,
+            adjust: rng.below(2) == 0,
+            text: (rng.below(2) == 0)
+                .then(|| MenuText::of(&printable(rng, MENU_TEXT_MOST)).expect("text")),
+        },
+        1 => MenuAnswered::Reached { serial, path },
+        2 => MenuAnswered::Left { serial, path },
+        _ => MenuAnswered::Dismissed { serial },
+    }
 }
 
 /// `rng`'s noise, of at most `most` bytes.
@@ -173,7 +251,8 @@ fn command(rng: &mut Prng) -> Vec<u8> {
         Platform::Bits32,
         Platform::Machine(Machine::Archimedes),
     ]);
-    let command = match rng.below(20) {
+    let command = match rng.below(21) {
+        20 => Command::Menu(menu_answered(rng)),
         16 => Command::QuitTask {
             context: rng.next_u32(),
         },
@@ -273,6 +352,13 @@ struct Bodies {
     printed: Vec<u8>,
     /// The windows nested in a window shown.
     nested: Vec<u8>,
+    /// An icon-bar icon's picture, `bar_size` pixels, each premultiplied.
+    bar_pixels: Vec<u8>,
+    bar_size: [u32; 2],
+    /// The icons along the bar.
+    bar_order: Vec<u8>,
+    /// A menu tree.
+    menu: Vec<u8>,
 }
 
 impl Bodies {
@@ -301,6 +387,22 @@ impl Bodies {
             })
             .collect();
         let nested = Nested::encode(&views).expect("room");
+        let bar_size = if rng.below(8) == 0 {
+            [0, 0]
+        } else {
+            [1 + rng.next_u32() % 8, 1 + rng.next_u32() % 8]
+        };
+        let bar_pixels = (0..bar_size[0] * bar_size[1])
+            .flat_map(|_| {
+                let alpha = rng.next_u8();
+                let mut channel = || rng.next_u8() % alpha.saturating_add(1);
+                [channel(), channel(), channel(), alpha]
+            })
+            .collect();
+        let icons: Vec<u32> = (0..rng.below(6)).map(|_| rng.next_u32() % 2048).collect();
+        let bar_order = BarOrder::encode(&icons).expect("room");
+        let window = (rng.below(4) == 0).then(|| rng.next_u32());
+        let menu = menu_tree(rng, window);
         Self {
             bytes,
             text,
@@ -310,6 +412,10 @@ impl Bodies {
             height,
             printed,
             nested,
+            bar_pixels,
+            bar_size,
+            bar_order,
+            menu,
         }
     }
 }
@@ -515,7 +621,25 @@ fn shown_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
 /// A desktop event's: a Wimp window shown with what is nested in it, gone or
 /// drawn on, a task named, a screen out of sight or a command window titled.
 fn desktop_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
-    match rng.below(6) {
+    match rng.below(11) {
+        9 => Event::Menu {
+            context: rng.next_u32(),
+            shown: MenuShown::of(&bodies.menu).expect("encoded"),
+        },
+        10 => Event::MenuGone,
+        6 => Event::BarIcon {
+            context: rng.next_u32(),
+            icon: rng.next_u32() % 2048,
+            shown: BarIconShown {
+                label: &bodies.printed,
+                size: bodies.bar_size,
+                pixels: &bodies.bar_pixels,
+            },
+        },
+        7 => Event::BarIconGone {
+            icon: rng.next_u32() % 2048,
+        },
+        8 => Event::BarOrder(BarOrder::encoded(&bodies.bar_order)),
         0 => Event::Window {
             context: rng.next_u32(),
             window: rng.next_u32(),
@@ -812,7 +936,17 @@ struct Honest {
     /// The Wimp windows shown, each with its task's context.
     windows: Vec<(u32, u32)>,
     next_window: u32,
+    /// The icon-bar icons shown, each with its task's context, and their
+    /// order as last told.
+    bar: Vec<(u32, u32)>,
+    bar_order: Vec<u8>,
+    /// The context of the task whose menu tree is told, and the tree.
+    menu: Option<u32>,
+    menu_tree: Vec<u8>,
 }
+
+/// An honest icon-bar icon's picture: two by one, opaque white and clear.
+const BAR_PIXELS: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
 
 /// A Wimp window's surface's size: small, so that its records are many.
 const WINDOW_PIXELS: [u32; 2] = [8, 6];
@@ -998,7 +1132,71 @@ impl Honest {
         })
     }
 
-    fn event(&mut self, rng: &mut Prng) -> Option<Event<'static>> {
+    /// An icon-bar icon of running context `at`'s shown or drawn again,
+    /// one gone, or the bar's order told: none where an honest worker could
+    /// not tell it now.
+    fn bar_icon(&mut self, at: usize, rng: &mut Prng) -> Option<Event<'_>> {
+        let context = self.running[at].context;
+        let shown = BarIconShown {
+            label: b"Disc",
+            size: [2, 1],
+            pixels: &BAR_PIXELS,
+        };
+        match rng.below(4) {
+            0 if self.bar.len() < BAR_ICONS_MOST => {
+                let numbers = 0..u32::try_from(BAR_ICONS_MOST).ok()?;
+                let icon = numbers
+                    .into_iter()
+                    .find(|n| self.bar.iter().all(|&(icon, _)| icon != *n))?;
+                self.bar.push((icon, context));
+                Some(Event::BarIcon {
+                    context,
+                    icon,
+                    shown,
+                })
+            }
+            1 if !self.bar.is_empty() => {
+                let (icon, context) = self.bar[rng.below(self.bar.len())];
+                Some(Event::BarIcon {
+                    context,
+                    icon,
+                    shown,
+                })
+            }
+            2 if !self.bar.is_empty() => {
+                let (icon, _) = self.bar.swap_remove(rng.below(self.bar.len()));
+                Some(Event::BarIconGone { icon })
+            }
+            3 => {
+                let mut icons: Vec<u32> = self.bar.iter().map(|&(icon, _)| icon).collect();
+                for at in (1..icons.len()).rev() {
+                    icons.swap(at, rng.below(at + 1));
+                }
+                self.bar_order = BarOrder::encode(&icons)?;
+                Some(Event::BarOrder(BarOrder::encoded(&self.bar_order)))
+            }
+            _ => None,
+        }
+    }
+
+    /// A menu tree of running context `at`'s told, showing a window shown
+    /// at times, or the tree told gone.
+    fn menu(&mut self, at: usize, rng: &mut Prng) -> Event<'_> {
+        if self.menu.is_some() && rng.below(2) == 0 {
+            self.menu = None;
+            return Event::MenuGone;
+        }
+        let window = (!self.windows.is_empty() && rng.below(2) == 0)
+            .then(|| self.windows[rng.below(self.windows.len())].0);
+        self.menu_tree = menu_tree(rng, window);
+        self.menu = Some(self.running[at].context);
+        Event::Menu {
+            context: self.running[at].context,
+            shown: MenuShown::of(&self.menu_tree).expect("encoded"),
+        }
+    }
+
+    fn event(&mut self, rng: &mut Prng) -> Option<Event<'_>> {
         if !self.asked.is_empty() && rng.below(3) == 0 {
             return Some(self.answer_launch(rng));
         }
@@ -1010,7 +1208,9 @@ impl Honest {
         }
         let at = rng.below(self.running.len());
         let context = self.running[at].context;
-        match rng.below(12) {
+        match rng.below(14) {
+            13 => Some(self.menu(at, rng)),
+            12 => self.bar_icon(at, rng),
             10 | 11 => self.window(at, rng),
             6 => self.cursor(at, rng),
             7 => self.pointer(at, rng),
@@ -1056,10 +1256,19 @@ impl Honest {
             }
             4 => self.relay(context, rng.below(2) == 0),
             _ => {
-                // A context's windows go before its end is told.
+                // A context's windows, icon-bar icons and menu go before its
+                // end is told.
+                if self.menu == Some(context) {
+                    self.menu = None;
+                    return Some(Event::MenuGone);
+                }
                 if let Some(at) = self.windows.iter().position(|&(_, of)| of == context) {
                     let (window, _) = self.windows.swap_remove(at);
                     return Some(Event::WindowGone { window });
+                }
+                if let Some(at) = self.bar.iter().position(|&(_, of)| of == context) {
+                    let (icon, _) = self.bar.swap_remove(at);
+                    return Some(Event::BarIconGone { icon });
                 }
                 self.running.swap_remove(at);
                 Some(Event::Ended {

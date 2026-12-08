@@ -526,6 +526,9 @@ mod program {
             // theme.
             WindowEvent::AlternateCloseRequested { .. }
             | WindowEvent::AppBarEntered { .. }
+            | WindowEvent::HostedSlotPressed { .. }
+            | WindowEvent::MenuChildWanted { .. }
+            | WindowEvent::MenuChildLeft { .. }
             | WindowEvent::MenuClosed { .. }
             | WindowEvent::MenuChosen { .. }
             // The layer-surface feeds and a tool window's moves address

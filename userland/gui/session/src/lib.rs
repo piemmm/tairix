@@ -254,7 +254,7 @@ mod tests;
 pub use aids::{AidPolicy, PointerAids};
 pub use apps::{
     picker_cells, prefetch_bar_icons, resolve_library_icons, thumbnail, AppBarBridge,
-    AppBarService, AppGroup, ArtworkFileReader, BundleIndex, Declaration, APP_BAR_RELAYED,
+    AppBarService, AppGroup, ArtworkFileReader, BundleIndex, Declaration, SlotKey, APP_BAR_RELAYED,
     APP_BAR_SETTLED, APP_BAR_SETTLED_MESSAGE, APP_BAR_SLOT_SHOWN, APP_BAR_SLOT_SHOWN_MESSAGE,
     LIBRARY_SHOWN, LIBRARY_SHOWN_MESSAGE, MAX_BAR_APPS,
 };

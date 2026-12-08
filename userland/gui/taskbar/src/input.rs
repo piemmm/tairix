@@ -88,7 +88,7 @@
 //! previous task.
 
 use tairix_abi::switchboard_ipc::CommandSection;
-use tairix_abi::window_ipc::{AppBarClick, AppMenuItemId};
+use tairix_abi::window_ipc::{AppBarClick, AppMenuItemId, SlotPress};
 use tairix_abi::{PowerAction, ProcId};
 use tairix_controls::{damage, TraySignalAction};
 use tairix_geometry::{Point, Rect, Scale};
@@ -179,6 +179,14 @@ pub enum TaskbarResponse {
     AppRaise {
         /// The application's strip index.
         app: usize,
+    },
+    /// A press on a guest application's slot, which its host answers: the
+    /// embedder relays it to the host, and the bar does nothing more.
+    HostedPress {
+        /// The slot's strip index.
+        app: usize,
+        /// The button.
+        press: SlotPress,
     },
     /// A secondary press asked the desktop to open one of the bar's own
     /// menus. The embedder opens it as the seat's one menu chain and answers
@@ -753,18 +761,35 @@ impl TaskbarInput {
             .is_some_and(|readout| readout.contains(self.pointer))
     }
 
-    /// Handle a middle-button press at the current pointer position: over
-    /// the Switchboard capsule it switches to the previous task (the
-    /// MRU-of-two the task list remembers); anywhere else it is ignored. No
-    /// remembered task, or one that vanished, changes nothing (fail closed).
+    /// Handle a middle-button press at the current pointer position: over a
+    /// guest application's slot it is its host's to answer; over the
+    /// Switchboard capsule it switches to the previous task (the MRU-of-two
+    /// the task list remembers); anywhere else it is ignored. No remembered
+    /// task, or one that vanished, changes nothing (fail closed).
     fn press_middle(&self, taskbar: &mut Taskbar, scale: Scale) -> TaskbarResponse {
-        if taskbar.hit_test(self.pointer, scale) != Some(Hit::Switchboard) {
-            return TaskbarResponse::Ignored;
+        match taskbar.hit_test(self.pointer, scale) {
+            Some(Hit::App(index)) if Self::hosts(taskbar, index) => {
+                return TaskbarResponse::HostedPress {
+                    app: index,
+                    press: SlotPress::Middle,
+                };
+            }
+            Some(Hit::Switchboard) => {}
+            _ => return TaskbarResponse::Ignored,
         }
         let Some(id) = taskbar.tasks().previous() else {
             return TaskbarResponse::Ignored;
         };
         Self::focus_task(taskbar, id)
+    }
+
+    /// Whether the slot at strip `index` is a guest application's, whose
+    /// presses are its host's to answer.
+    fn hosts(taskbar: &Taskbar, index: usize) -> bool {
+        taskbar
+            .apps()
+            .get(index)
+            .is_some_and(|app| app.hosted().is_some())
     }
 
     /// Handle a scroll over the Switchboard capsule (or its open readout):
@@ -832,6 +857,12 @@ impl TaskbarInput {
     fn press_secondary(&mut self, taskbar: &mut Taskbar, scale: Scale) -> TaskbarResponse {
         let layout = taskbar.layout(scale);
         let asked = match layout.hit_test(self.pointer) {
+            Some(Hit::App(index)) if Self::hosts(taskbar, index) => {
+                return TaskbarResponse::HostedPress {
+                    app: index,
+                    press: SlotPress::Secondary,
+                };
+            }
             Some(Hit::App(index)) => {
                 let anchor = layout.apps.get(index).copied().unwrap_or(Rect::EMPTY);
                 taskbar.app_menu(index, anchor, scale)
@@ -1062,6 +1093,12 @@ impl TaskbarInput {
         let Some(app) = taskbar.apps().get(index) else {
             return TaskbarResponse::Ignored;
         };
+        if app.hosted().is_some() {
+            return TaskbarResponse::HostedPress {
+                app: index,
+                press: SlotPress::Primary,
+            };
+        }
         if app.click() == AppBarClick::Open {
             return TaskbarResponse::AppDefault { app: index };
         }

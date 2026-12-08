@@ -80,6 +80,7 @@ mod program {
     use tairix_abi::window_ipc::{
         AppMenu, WindowEvent, WindowRegion, MENU_OPEN_REVISION, WINDOW_ENDPOINT,
     };
+    use tairix_abi::window_ipc::{MenuAnchor, MenuOwner};
     use tairix_abi::{
         CapabilityId, CapabilityQuery, Errno, NoticeTopic, PowerAction, ProcId, SchedPriority,
         Signal, SignalIntakeOp, WaitSetOp, WaitSourceKind, ORIGIN_WIRE_LEN,
@@ -522,14 +523,23 @@ mod program {
 
         fn open_menu(&mut self, anchor: WindowRegion, menu: &AppMenu) -> Result<u64, Errno> {
             let window = self.window.window_id().ok_or(Errno::NotFound)?;
-            self.window.client().open_menu(window, anchor, menu)
+            self.window.client().open_menu(
+                MenuAnchor::Window {
+                    window_id: window,
+                    region: anchor,
+                },
+                menu,
+            )
         }
 
         fn restate_menu(&mut self, open_id: u64, menu: &AppMenu) -> Result<(), Errno> {
             let window = self.window.window_id().ok_or(Errno::NotFound)?;
-            self.window
-                .client()
-                .restate_menu(window, open_id, MENU_OPEN_REVISION, menu)
+            self.window.client().restate_menu(
+                MenuOwner::Window(window),
+                open_id,
+                MENU_OPEN_REVISION,
+                menu,
+            )
         }
 
         fn request(&mut self, request: SwitchboardRequest) -> Result<(), Errno> {
@@ -862,6 +872,9 @@ mod program {
             | WindowEvent::AppBarDefault
             | WindowEvent::AppBarMenu { .. }
             | WindowEvent::AppBarEntered { .. }
+            | WindowEvent::HostedSlotPressed { .. }
+            | WindowEvent::MenuChildWanted { .. }
+            | WindowEvent::MenuChildLeft { .. }
             // The layer-surface feeds and a tool window's moves address
             // surfaces this application never opens, so none can arrive here.
             | WindowEvent::TerrainChanged { .. }

@@ -27,6 +27,7 @@ use tairix_abi::window_ipc::{
     PointerAction, ScrollBarPlace, ScrollBars, ScrollSpan, StackPlace, ToolOver, WindowEvent,
     WindowFurniture, WindowRegion,
 };
+use tairix_abi::window_ipc::{MenuAnchor, MenuOwner};
 use tairix_abi::{
     manifest_header, AppIdentity as AttestedApp, AppInfoHeader, DriverError, Errno, ProcId,
     NANOS_PER_SEC_U64, NO_TIMEOUT_NS,
@@ -62,6 +63,7 @@ use tairix_wm::{
     Scale, Surface, WindowActivationState, WindowChrome, WindowControlKind, WindowId,
 };
 
+use crate::apps::{SlotKey, UNATTRIBUTED_LABEL};
 use crate::menu::{
     ChainAction, ChainAnswer, ChainGeometry, ChainOutcome, ChainOwner, MenuChain, SurfaceKind,
 };
@@ -264,6 +266,9 @@ pub(crate) fn window_owner(fill: u8) -> ProcId {
     ProcId::from_raw([fill; tairix_abi::PROC_ID_LEN])
 }
 
+/// The application every test opening a chain for one of its windows names.
+pub(crate) const MENU_CLIENT: ProcId = ProcId::from_raw([0x6D; tairix_abi::PROC_ID_LEN]);
+
 /// The process a modelled bar slot stands for, apart from every window owner
 /// these tests mint, so a slot never groups a window it was not given.
 pub(crate) fn slot_owner(index: u8) -> ProcId {
@@ -419,6 +424,9 @@ fn a_turn_asks_each_bundles_version_once_however_many_tiles_draw_it() {
     draw(&mut shell);
     assert_eq!(asked.get(), 2, "a new turn did not ask again");
 }
+
+/// No window at all, for a strip of declarations alone.
+const NO_WINDOWS: [(SlotKey, TaskId); 0] = [];
 
 /// The processes the strip holds, in display order.
 fn owners(service: &mut AppBarService, windows: &[(ProcId, TaskId)]) -> Vec<ProcId> {
@@ -4027,6 +4035,51 @@ fn open_window_lists_focuses_and_presents() {
     // Opening re-presents the bar, so both the app window and the bar exist.
     assert!(shell.presenter().bar_window().is_some());
     assert_eq!(comp.window_count(), 2);
+}
+
+/// A window lent to the menu chain takes the keyboard while it stands there
+/// and hands it back to the window that held it once it is let go; moving
+/// the lend moves the window and nothing else.
+#[test]
+fn a_window_lent_to_the_chain_hands_the_keyboard_back_when_let_go() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let lent = shell
+        .open_window(&mut comp, Point::new(500, 200), app_surface(), "Info")
+        .expect("opens");
+    let held = shell
+        .open_window(&mut comp, Point::new(300, 200), app_surface(), "Calc")
+        .expect("opens");
+    assert_eq!(
+        shell.router().focused(),
+        Some(held),
+        "the newest holds the keyboard"
+    );
+    shell.lend_to_chain(&mut comp, Some((lent, Point::new(40, 50))));
+    assert_eq!(shell.router().focused(), Some(lent));
+    assert!(comp.window(lent).is_some_and(tairix_wm::Window::is_visible));
+    shell.lend_to_chain(&mut comp, Some((lent, Point::new(60, 70))));
+    assert_eq!(
+        comp.window(lent)
+            .map(|window| Point::new(window.bounds().left(), window.bounds().top())),
+        Some(Point::new(60, 70))
+    );
+    shell.lend_to_chain(&mut comp, None);
+    assert!(comp.window(lent).is_some_and(|window| !window.is_visible()));
+    assert_eq!(
+        shell.router().focused(),
+        Some(held),
+        "the keyboard went back where the lend took it from"
+    );
+
+    shell.lend_to_chain(&mut comp, Some((lent, Point::new(40, 50))));
+    assert!(shell.close_window(&mut comp, held));
+    shell.lend_to_chain(&mut comp, None);
+    assert_eq!(
+        shell.router().focused(),
+        None,
+        "with that window gone nothing keeps the keyboard"
+    );
 }
 
 #[test]
@@ -8846,7 +8899,7 @@ fn a_declaration_holds_a_slot_with_no_windows_and_leaves_on_withdrawal() {
         "a declaration latches the strip dirty"
     );
 
-    let strip = service.strip(&[], |_| None, &BundleIndex::new());
+    let strip = service.strip(&NO_WINDOWS, |_| None, &BundleIndex::new());
     assert_eq!(strip.len(), 1, "a declaring application keeps its slot");
     assert_eq!(strip[0].windows, Vec::new());
     assert!(service.declaration(owner).is_some());
@@ -8865,7 +8918,12 @@ fn a_declaration_holds_a_slot_with_no_windows_and_leaves_on_withdrawal() {
             },
         )
         .expect("re-declared");
-    assert_eq!(service.strip(&[], |_| None, &BundleIndex::new()).len(), 1);
+    assert_eq!(
+        service
+            .strip(&NO_WINDOWS, |_| None, &BundleIndex::new())
+            .len(),
+        1
+    );
     let declared = service.declaration(owner).expect("held");
     assert_eq!(declared.click, AppBarClick::Raise);
     assert_eq!(declared.menu.len(), 1);
@@ -8875,7 +8933,9 @@ fn a_declaration_holds_a_slot_with_no_windows_and_leaves_on_withdrawal() {
     service.withdraw(owner);
     assert!(service.take_dirty());
     assert!(service.declaration(owner).is_none());
-    assert!(service.strip(&[], |_| None, &BundleIndex::new()).is_empty());
+    assert!(service
+        .strip(&NO_WINDOWS, |_| None, &BundleIndex::new())
+        .is_empty());
 }
 
 #[test]
@@ -8897,7 +8957,7 @@ fn a_slot_is_announced_once_it_is_on_screen_and_again_only_if_it_returns() {
     service
         .declare(owner, &app_bar(AppBarClick::Open))
         .expect("declared");
-    let _ = service.strip(&[], |_| None, &BundleIndex::new());
+    let _ = service.strip(&NO_WINDOWS, |_| None, &BundleIndex::new());
     service.report_newly_shown(|app| announced.push(app));
     assert_eq!(
         announced,
@@ -8914,11 +8974,11 @@ fn a_slot_is_announced_once_it_is_on_screen_and_again_only_if_it_returns() {
     // The process going takes the latch with it, so an application that comes
     // back is announced afresh rather than staying silent for ever.
     service.withdraw(owner);
-    let _ = service.strip(&[], |_| None, &BundleIndex::new());
+    let _ = service.strip(&NO_WINDOWS, |_| None, &BundleIndex::new());
     service
         .declare(owner, &app_bar(AppBarClick::Open))
         .expect("re-declared");
-    let _ = service.strip(&[], |_| None, &BundleIndex::new());
+    let _ = service.strip(&NO_WINDOWS, |_| None, &BundleIndex::new());
     service.report_newly_shown(|app| announced.push(app));
     assert_eq!(announced, vec![owner]);
 }
@@ -8956,7 +9016,11 @@ fn the_bar_settles_only_once_it_is_revealed_and_holding_its_resolved_pictures() 
     service
         .declare(owner, &app_bar(AppBarClick::Open))
         .expect("declared");
-    let strip = service.strip(&[], |_| Some(bundle.clone()), &installed_index(&manifests));
+    let strip = service.strip(
+        &NO_WINDOWS,
+        |_| Some(bundle.clone()),
+        &installed_index(&manifests),
+    );
     service.report_settled(true, || settled += 1);
     assert_eq!(
         settled, 0,
@@ -9023,7 +9087,11 @@ fn a_bar_slot_whose_artwork_is_refused_settles_on_its_glyph() {
     let slots = with_artwork_over(
         identity_bundle(MemoryAssets::default(), EDITOR_BUNDLE, "Editor", &[]),
         |resolver, cache| {
-            let strip = service.strip(&[], |_| Some(bundle.clone()), &installed_index(&manifests));
+            let strip = service.strip(
+                &NO_WINDOWS,
+                |_| Some(bundle.clone()),
+                &installed_index(&manifests),
+            );
             service.slots(&strip, (resolver, cache, 24))
         },
     );
@@ -9070,7 +9138,7 @@ fn a_resident_instance_is_found_by_the_bundle_it_was_launched_from() {
 
     // And it stops being resident the moment its process goes.
     service.withdraw(resident);
-    let _ = service.strip(&[], |_| None, &BundleIndex::new());
+    let _ = service.strip(&NO_WINDOWS, |_| None, &BundleIndex::new());
     assert_eq!(service.resident("/System/Applications/view.app"), None);
 }
 
@@ -9202,7 +9270,7 @@ fn the_strip_reads_no_manifest_and_forgets_a_bundle_nothing_runs_from() {
         "the identity the walk decoded"
     );
 
-    let strip = service.strip(&[], bundle, &index);
+    let strip = service.strip(&NO_WINDOWS, bundle, &index);
     assert!(strip.is_empty());
     let strip = service.strip(&[(one, TaskId(0))], bundle, &index);
     let slots = with_artwork(|resolver, cache| service.slots(&strip, (resolver, cache, 24)));
@@ -9516,7 +9584,7 @@ fn a_bar_menu_row_answers_the_revision_its_menu_was_opened_from() {
                 },
             )
             .expect("declared");
-        let strip = service.strip(&[], |_| None, &BundleIndex::new());
+        let strip = service.strip(&NO_WINDOWS, |_| None, &BundleIndex::new());
         with_artwork(|resolver, cache| service.slots(&strip, (resolver, cache, 24)))
     };
     let mut shell = shell();
@@ -11971,6 +12039,7 @@ fn the_seat_report_is_sent_only_on_change_and_tells_the_whole_truth() {
 fn group(tag: u8, bundle: Option<&str>) -> AppGroup {
     AppGroup {
         owner: ProcId::from_raw([tag; tairix_abi::PROC_ID_LEN]),
+        hosted: None,
         bundle: bundle.map(alloc::string::String::from),
         windows: Vec::new(),
     }
@@ -16837,8 +16906,9 @@ fn chain_with_entry_open(geom: &ChainGeometry<'_>) -> MenuChain {
     let mut chain = MenuChain::new();
     chain
         .open(
-            ChainOwner::Window {
-                window_id: 1,
+            ChainOwner::App {
+                client: MENU_CLIENT,
+                owner: MenuOwner::Window(1),
                 open_id: 7,
                 revision: tairix_abi::window_ipc::MENU_OPEN_REVISION,
             },
@@ -18279,7 +18349,11 @@ fn a_refused_attached_window_is_recorded_against_the_attested_process() {
     let mut comp = compositor();
     let mut windows = SessionWindows::new();
     let refused = with_window_host(&mut shell, &mut comp, &mut windows, |host| {
-        host.foreign_desktop_admitted(window_owner(1), None)
+        host.foreign_desktop_admitted(
+            window_owner(1),
+            None,
+            tairix_window::HostedAsk::AttachedWindow,
+        )
     });
     assert_eq!(refused, Err(Errno::PermissionDenied));
     assert!(NAMED.0.load(core::sync::atomic::Ordering::Relaxed));
@@ -18687,13 +18761,25 @@ fn no_application_menu_opens_under_a_carried_drag() {
         )
     };
     let anchor = WindowRegion::new(0, 0, 10, 10).expect("an anchor");
-    assert_eq!(host.menu_open_requested(1, 5, anchor, &rows), Ok(()));
+    assert_eq!(
+        host.menu_open_requested(
+            MENU_CLIENT,
+            MenuAnchor::Window {
+                window_id: 1,
+                region: anchor
+            },
+            5,
+            &rows
+        ),
+        Ok(())
+    );
     assert!(!menu.is_open());
     assert_eq!(
         menu.take_answers(),
         alloc::vec![(
-            ChainOwner::Window {
-                window_id: 1,
+            ChainOwner::App {
+                client: MENU_CLIENT,
+                owner: MenuOwner::Window(1),
                 open_id: 5,
                 revision: tairix_abi::window_ipc::MENU_OPEN_REVISION,
             },
@@ -18722,9 +18808,21 @@ fn a_window_restate_names_the_revision_its_chains_answers_carry_from_then_on() {
         ))
         .expect("fits");
         let anchor = WindowRegion::new(0, 0, 10, 10).expect("an anchor");
-        assert_eq!(host.menu_open_requested(1, 5, anchor, &rows), Ok(()));
-        let owner = |revision| ChainOwner::Window {
-            window_id: 1,
+        assert_eq!(
+            host.menu_open_requested(
+                MENU_CLIENT,
+                MenuAnchor::Window {
+                    window_id: 1,
+                    region: anchor
+                },
+                5,
+                &rows
+            ),
+            Ok(())
+        );
+        let owner = |revision| ChainOwner::App {
+            client: MENU_CLIENT,
+            owner: MenuOwner::Window(1),
             open_id: 5,
             revision,
         };
@@ -18732,16 +18830,22 @@ fn a_window_restate_names_the_revision_its_chains_answers_carry_from_then_on() {
             host.menu.owner(),
             Some(&owner(tairix_abi::window_ipc::MENU_OPEN_REVISION))
         );
-        assert_eq!(host.menu_restate_requested(1, 6, 3, &rows), Ok(()));
+        assert_eq!(
+            host.menu_restate_requested(MENU_CLIENT, MenuOwner::Window(1), (6, 3), &rows),
+            Ok(())
+        );
         assert_eq!(
             host.menu.owner(),
             Some(&owner(tairix_abi::window_ipc::MENU_OPEN_REVISION)),
             "another open's restate finds no chain of its own"
         );
-        assert_eq!(host.menu_restate_requested(1, 5, 3, &rows), Ok(()));
+        assert_eq!(
+            host.menu_restate_requested(MENU_CLIENT, MenuOwner::Window(1), (5, 3), &rows),
+            Ok(())
+        );
         assert_eq!(host.menu.owner(), Some(&owner(3)));
         assert_eq!(
-            host.menu_restate_requested(1, 5, 4, &AppMenu::EMPTY),
+            host.menu_restate_requested(MENU_CLIENT, MenuOwner::Window(1), (5, 4), &AppMenu::EMPTY),
             Err(Errno::OutOfRange),
             "rows that show nothing are refused"
         );
@@ -18752,7 +18856,7 @@ fn a_window_restate_names_the_revision_its_chains_answers_carry_from_then_on() {
             alloc::vec![(owner(3), ChainAnswer::Ended(ChainOutcome::Dismissed))]
         );
         assert_eq!(
-            host.menu_restate_requested(1, 5, 5, &rows),
+            host.menu_restate_requested(MENU_CLIENT, MenuOwner::Window(1), (5, 5), &rows),
             Ok(()),
             "a restate crossing the answer is no fault"
         );
@@ -21292,4 +21396,352 @@ fn a_window_lets_its_own_lock_go() {
     });
     assert_eq!(shell.take_lock_news(&mut comp), Some((parent, true)));
     assert_eq!(shell.take_lock_news(&mut comp), Some((parent, false)));
+}
+
+/// Guest slot `slot_id` of a host, at `place`, its picture `picture`.
+fn guest(slot_id: u64, place: u32, label: &str) -> tairix_abi::window_ipc::HostedSlot {
+    tairix_abi::window_ipc::HostedSlot {
+        slot_id,
+        event_endpoint: 0x900d,
+        label: tairix_abi::window_ipc::WindowTitle::new(label).expect("a label"),
+        picture: tairix_abi::window_ipc::SlotPicture {
+            shm_handle: 7,
+            width_px: 1,
+            height_px: 1,
+            stride_bytes: 4,
+            format: DisplayFormat::Bgra8888,
+        },
+        place,
+        revision: 4,
+    }
+}
+
+/// A `width` by `height` picture, every pixel opaque red.
+fn red(width: u32, height: u32) -> Surface {
+    let opaque_red = tairix_raster::Pixel {
+        r: 0xFF,
+        g: 0,
+        b: 0,
+        a: 0xFF,
+    };
+    Surface::filled(width, height, opaque_red).expect("a picture")
+}
+
+/// A host's guest slots stand right after its own, in their declared
+/// places, each with the windows shown under it; its other windows stay its
+/// own.
+#[test]
+fn a_hosts_guest_slots_stand_after_its_own_with_the_windows_shown_under_them() {
+    let mut service = AppBarService::new();
+    let (host, other) = (window_owner(1), window_owner(2));
+    service
+        .declare_hosted(host, &guest(9, 2, "Draw"), red(1, 1))
+        .expect("presented");
+    service
+        .declare_hosted(host, &guest(5, 1, "SciCalc"), red(1, 1))
+        .expect("presented");
+    service.set_window_slot(host, 100, 5);
+    let windows = [
+        (SlotKey::own(other), TaskId(0)),
+        (service.window_slot(host, 100), TaskId(1)),
+        (service.window_slot(host, 101), TaskId(2)),
+    ];
+    let strip = service.strip(&windows, |_| None, &BundleIndex::new());
+    let shown: Vec<(ProcId, Option<u64>, Vec<TaskId>)> = strip
+        .iter()
+        .map(|group| (group.owner, group.hosted, group.windows.clone()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (host, None, vec![TaskId(2)]),
+            (host, Some(5), vec![TaskId(1)]),
+            (host, Some(9), vec![]),
+            (other, None, vec![TaskId(0)]),
+        ],
+        "the host first, as it presented first; its guests by place"
+    );
+}
+
+/// A window goes back to its owner's own slot when the guest slot it was
+/// shown under is withdrawn, and a window's going lets its slot go.
+#[test]
+fn a_guest_slots_windows_are_its_hosts_once_it_is_withdrawn() {
+    let mut service = AppBarService::new();
+    let host = window_owner(1);
+    service
+        .declare_hosted(host, &guest(5, 0, "SciCalc"), red(1, 1))
+        .expect("presented");
+    service.set_window_slot(host, 100, 5);
+    service.set_window_slot(window_owner(2), 101, 5);
+    assert_eq!(
+        service.window_slot(window_owner(2), 101).hosted,
+        None,
+        "another's slot is no slot for its window"
+    );
+    assert_eq!(service.window_slot(host, 100).hosted, Some(5));
+    service.withdraw_hosted(host, 5);
+    assert_eq!(service.window_slot(host, 100).hosted, None);
+    service
+        .declare_hosted(host, &guest(5, 0, "SciCalc"), red(1, 1))
+        .expect("presented again");
+    service.set_window_slot(host, 100, 5);
+    service.window_gone(100);
+    assert_eq!(service.window_slot(host, 100).hosted, None);
+    service.set_window_slot(host, 102, 6);
+    assert_eq!(
+        service.window_slot(host, 102).hosted,
+        None,
+        "a slot it does not present"
+    );
+}
+
+/// The bar shows at most its bound of guest slots, whichever hosts present
+/// them; presenting one again replaces it.
+#[test]
+fn the_bar_shows_at_most_its_bound_of_guest_slots() {
+    let mut service = AppBarService::new();
+    let each = u64::try_from(tairix_abi::window_ipc::HOSTED_SLOTS_MAX).expect("small");
+    for slot in 0..each {
+        service
+            .declare_hosted(window_owner(1), &guest(slot + 1, 0, "Guest"), red(1, 1))
+            .expect("within the host's bound");
+    }
+    assert_eq!(
+        service.declare_hosted(window_owner(1), &guest(each + 1, 0, "Guest"), red(1, 1)),
+        Err(Errno::NoSpace),
+        "one host presents at most its bound"
+    );
+    service
+        .declare_hosted(window_owner(1), &guest(2, 0, "Again"), red(1, 1))
+        .expect("presented again");
+    // Another host is not held to the first one's slots, only the bar's.
+    let mut host = 2u8;
+    let mut presented = tairix_abi::window_ipc::HOSTED_SLOTS_MAX;
+    while presented < MAX_BAR_APPS {
+        for slot in 0..each {
+            if presented == MAX_BAR_APPS {
+                break;
+            }
+            service
+                .declare_hosted(window_owner(host), &guest(slot + 1, 0, "Guest"), red(1, 1))
+                .expect("within the bar's bound");
+            presented += 1;
+        }
+        host += 1;
+    }
+    assert_eq!(
+        service.declare_hosted(window_owner(host + 1), &guest(1, 0, "Guest"), red(1, 1)),
+        Err(Errno::NoSpace),
+        "the bar shows at most its bound in all"
+    );
+}
+
+/// A guest slot is labelled as the guest in its host, attested by its host's
+/// identity, and wears its picture fitted to the strip: never enlarged, a
+/// larger one shrunk to fit, each centred.
+#[test]
+fn a_guest_slot_is_the_guest_in_its_host_wearing_its_picture_fitted() {
+    let mut service = AppBarService::new();
+    let host = window_owner(1);
+    service
+        .declare_hosted(host, &guest(5, 0, "SciCalc"), red(10, 6))
+        .expect("presented");
+    service
+        .declare_hosted(host, &guest(6, 1, "Draw"), red(64, 32))
+        .expect("presented");
+    let strip = service.strip(&NO_WINDOWS, |_| None, &BundleIndex::new());
+    let slots = with_artwork(|resolver, cache| service.slots(&strip, (resolver, cache, 32)));
+    let (small, large) = (&slots[1], &slots[2]);
+    assert_eq!(
+        small.label(),
+        format!("SciCalc in {UNATTRIBUTED_LABEL}"),
+        "named in its host"
+    );
+    assert_eq!(
+        small.identity().name,
+        UNATTRIBUTED_LABEL,
+        "its host's identity"
+    );
+    assert_eq!(small.hosted().map(|hosted| hosted.slot_id), Some(5));
+    let opaque = |art: &Surface| -> Vec<(u32, u32)> {
+        (0..art.height())
+            .flat_map(|y| (0..art.width()).map(move |x| (x, y)))
+            .filter(|&(x, y)| art.pixels()[(y * art.width() + x) as usize].a == 0xFF)
+            .collect()
+    };
+    let art = small.artwork().expect("its picture");
+    assert_eq!((art.width(), art.height()), (32, 32));
+    let shown = opaque(art);
+    assert_eq!(shown.len(), 60, "ten by six, not enlarged");
+    assert_eq!((shown[0], shown[59]), ((11, 13), (20, 18)), "centred");
+    let art = large.artwork().expect("its picture");
+    let shown = opaque(art);
+    assert_eq!(shown.len(), 32 * 16, "halved to fit");
+    assert_eq!((shown[0], shown[shown.len() - 1]), ((0, 8), (31, 23)));
+}
+
+/// Window 3 of the first client open beside window 1, and a chain hung from
+/// window 1 whose one row wants its child given: the row's id, the chain's
+/// owner and the chain.
+fn chain_wanting_a_window(
+    host: &mut ShellWindowHost<'_>,
+) -> (AppMenuItemId, MenuOwner, ChainOwner) {
+    assert_eq!(
+        host.window_opened(
+            window_owner(1),
+            3,
+            &served_mode(64, 48),
+            "Info",
+            resizable_sizing()
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        host.window_presented(
+            3,
+            &served_mode(64, 48),
+            &vec![0u8; 64 * 48 * 4],
+            &whole(&served_mode(64, 48)),
+        ),
+        Ok(FrameUse::Read)
+    );
+    let item = AppMenuItemId::new(1).expect("non-zero");
+    let mut rows = AppMenu::EMPTY;
+    rows.push(AppMenuRow::Item(
+        AppMenuItem::new(
+            item,
+            AppMenuLabel::new("Info").expect("short"),
+            AppMenuSymbol::Open,
+        )
+        .giving_its_child(),
+    ))
+    .expect("fits");
+    let region = WindowRegion::new(0, 0, 10, 10).expect("an anchor");
+    assert_eq!(
+        host.menu_open_requested(
+            MENU_CLIENT,
+            MenuAnchor::Window {
+                window_id: 1,
+                region
+            },
+            5,
+            &rows
+        ),
+        Ok(())
+    );
+    let geom = crate::windows::chain_geometry(host.shell.session(), host.compositor);
+    let row = host.menu.row_rect(0, 0, &geom).expect("its row");
+    let at = Point::new(
+        row.left() + i32::try_from(row.width / 2).expect("small"),
+        row.top() + i32::try_from(row.height / 2).expect("small"),
+    );
+    let _ = host.menu.handle(
+        &tairix_wm::InputEvent::PointerMoved { to: at },
+        at,
+        &geom,
+        0,
+    );
+    let owner = MenuOwner::Window(1);
+    let chain = ChainOwner::App {
+        client: MENU_CLIENT,
+        owner,
+        open_id: 5,
+        revision: tairix_abi::window_ipc::MENU_OPEN_REVISION,
+    };
+    assert_eq!(
+        host.menu.take_answers(),
+        alloc::vec![(chain.clone(), ChainAnswer::ChildWanted(item))]
+    );
+    (item, owner, chain)
+}
+
+/// Window `window` given the chain [`chain_wanting_a_window`] made as its
+/// row's child.
+fn give_window(
+    host: &mut ShellWindowHost<'_>,
+    (owner, item): (MenuOwner, AppMenuItemId),
+    window: u64,
+) -> Result<(), Errno> {
+    host.menu_child_given(
+        MENU_CLIENT,
+        owner,
+        (5, item),
+        &tairix_abi::window_ipc::MenuChild::Window(window),
+    )
+}
+
+/// A window a host gives its chain as a row's child is lent only where it is
+/// one of the owner's top-level windows but the one the chain hangs from, and
+/// the owner's end answers the chain dismissed.
+#[test]
+fn a_window_given_a_chain_is_a_top_level_window_but_the_one_it_hangs_from() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    let _ = open_parent_and_popup(&mut shell, &mut comp, &mut windows, (10, 20), (100, 80));
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        let (item, owner, chain) = chain_wanting_a_window(host);
+        assert_eq!(
+            give_window(host, (owner, item), 1),
+            Err(Errno::NotFound),
+            "the window it hangs from"
+        );
+        assert_eq!(
+            give_window(host, (owner, item), 2),
+            Err(Errno::NotFound),
+            "a popup"
+        );
+        assert_eq!(
+            host.layer_opened(
+                window_owner(1),
+                4,
+                &served_mode(32, 32),
+                40,
+                40,
+                LayerDepth::Above,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            give_window(host, (owner, item), 4),
+            Err(Errno::NotFound),
+            "a layer surface"
+        );
+        assert_eq!(give_window(host, (owner, item), 3), Ok(()));
+        assert_eq!(host.menu.lent_window().map(|(window, _)| window), Some(3));
+        assert_eq!(host.menu_end_requested(MENU_CLIENT, owner, 5), Ok(()));
+        assert!(!host.menu.is_open());
+        assert_eq!(
+            host.menu.take_answers(),
+            alloc::vec![(chain, ChainAnswer::Ended(ChainOutcome::Dismissed))]
+        );
+    });
+}
+
+/// A window lent a chain moves what the chain takes for it as its owner
+/// resizes it.
+#[test]
+fn a_window_lent_a_chain_is_followed_through_its_owner_s_resize() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    let _ = open_parent_and_popup(&mut shell, &mut comp, &mut windows, (10, 20), (100, 80));
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        let (item, owner, _) = chain_wanting_a_window(host);
+        assert_eq!(give_window(host, (owner, item), 3), Ok(()));
+        assert_eq!(host.window_resized(3, &served_mode(96, 72), None), Ok(()));
+        let wm = host.windows.wm_id(3).expect("mapped");
+        let bounds = host
+            .compositor
+            .window(wm)
+            .map(Window::bounds)
+            .expect("shown");
+        assert_eq!(
+            host.menu
+                .lent_window()
+                .map(|(_, rect)| (rect.width, rect.height)),
+            Some((bounds.width, bounds.height))
+        );
+    });
 }

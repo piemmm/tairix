@@ -295,7 +295,7 @@ impl PinboardCommand {
                 },
             ) => {
                 let end = title.len();
-                ChainRow::entry((id, id), (title, end..end), self.symbol(), item)
+                ChainRow::entry((id, id), (title, end..end), Some(self.symbol()), item)
                     .opened_for_its_field()
             }
             _ => ChainRow::item(id, self.symbol(), item),

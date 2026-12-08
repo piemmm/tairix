@@ -3035,7 +3035,7 @@ fn the_model_declares_no_row_the_chain_cannot_answer_with() {
                     Some(PinboardCommand::Title),
                     "{label:?} answers as its field commits"
                 ),
-                other @ ChainChild::Info(_) => {
+                other @ (ChainChild::Info(_) | ChainChild::Given) => {
                     panic!("the backdrop menu hangs no window: {other:?}")
                 }
             }

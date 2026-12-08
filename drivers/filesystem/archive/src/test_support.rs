@@ -13,7 +13,25 @@ use tairix_fsserve::{GrantedVolume, ServedArchive, WritebackBudget};
 pub(crate) use tairix_fsserve::{MemoryAccess, MemoryAttachment};
 use tairix_reclaim::Unpressured;
 
+use crate::places::PlaceBudget;
 use crate::{ArchiveFs, Served};
+
+/// The memory of the machine a test archive is served on.
+const BACKING: usize = 1 << 30;
+
+/// The budget a test archive's places are held to: a machine of `backing`
+/// bytes, never pressed.
+pub(crate) fn budget_of(backing: usize) -> PlaceBudget {
+    PlaceBudget::new(WritebackBudget {
+        backing,
+        gauge: &Unpressured,
+    })
+}
+
+/// The budget a test archive is opened with.
+pub(crate) fn budget() -> PlaceBudget {
+    budget_of(BACKING)
+}
 
 /// Metered, so a test can hold a decoder to what it asks of the allocator
 /// and refuse it memory.
@@ -36,7 +54,7 @@ pub(crate) fn try_open(
     let granted = GrantedVolume::open(attachment.access()).expect("described");
     let read_only = granted.info().read_only;
     let budget = WritebackBudget {
-        backing: 1 << 30,
+        backing: BACKING,
         gauge: &Unpressured,
     };
     Served::open(granted, read_only, budget, &tairix_log::DiscardSink).map(|opened| opened.fs)
@@ -73,6 +91,28 @@ pub(crate) fn walk<F: FilesystemRead>(fs: &mut F, path: &[&[u8]]) -> NodeId {
         at = fs.lookup(at, part).expect("found");
     }
     at
+}
+
+/// Text that compresses as text does: words drawn by a fixed generator.
+pub(crate) fn prose(len: usize) -> Vec<u8> {
+    const WORDS: [&[u8]; 8] = [
+        b"archive ",
+        b"member ",
+        b"stream ",
+        b"block ",
+        b"window ",
+        b"place ",
+        b"tar\n",
+        b"zip ",
+    ];
+    let mut rng = tairix_fuzzseed::Prng::new(0x2545_f491_4f6c_dd1d);
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        out.extend_from_slice(WORDS[rng.below(WORDS.len())]);
+        out.push(rng.next_u8());
+    }
+    out.truncate(len);
+    out
 }
 
 /// A zip holding nothing: its end record alone.

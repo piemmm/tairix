@@ -8,8 +8,8 @@ mod common;
 
 use common::sprites::{named, pix_trans, with_sprites, AREA, CLEARED, NAME_AT, SCALE_AT, TABLE_AT};
 use common::{
-    drained_with, font_session, initialise, swi, swi_number, wimp_session, BLOCK, NULLS_MASKED,
-    SENDS_MOST,
+    drained_with, font_session, found, initialise, swi, swi_number, wimp_session, BLOCK,
+    NULLS_MASKED, SENDS_MOST,
 };
 use tairix_riscos_filing::session::Session;
 use tairix_riscos_kernel::swi::os::SCREEN_MODE;
@@ -299,16 +299,6 @@ fn set_colour_mapping_sets_the_colours_sprites_are_shown_in_as_genuine_risc_os_d
     .expect("all as they start");
     assert_eq!(palette(&mut s), before);
     assert_eq!(pix_trans(&mut s, b"one", 2).1[..2], [0xFF, 0x00]);
-}
-
-fn found(s: &mut Session, name: &[u8]) -> u32 {
-    s.kernel
-        .os()
-        .write_terminated(BUFFER, name, 0, 32)
-        .expect("the name");
-    swi(s, font::FIND_FONT, &[0, BUFFER, 192, 192, 0, 0])
-        .expect("found")
-        .r[0]
 }
 
 /// The current font, its colours and their offset, as `Font_CurrentFont`

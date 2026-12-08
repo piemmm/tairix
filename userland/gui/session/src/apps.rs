@@ -54,7 +54,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use tairix_abi::window_ipc::{AppBar, AppBarClick, AppMenu};
+use tairix_abi::window_ipc::{AppBar, AppBarClick, AppMenu, HostedSlot, HOSTED_SLOTS_MAX};
 use tairix_abi::{AppIdentity as AttestedApp, AppInfoHeader, Errno, ProcId, PublisherId};
 use tairix_controls::{ChainModel, RowIcon};
 use tairix_geometry::Scale;
@@ -205,6 +205,8 @@ impl BundleFacts {
 pub struct AppGroup {
     /// The kernel-attested process the slot stands for.
     pub owner: ProcId,
+    /// The guest slot the process hosts that this one is, none for its own.
+    pub hosted: Option<u64>,
     /// The installed bundle *directory* the kernel attests the process runs,
     /// found through the store index whoever launched it. `None` for a
     /// process admitted from no signed bundle, or from one the index does not
@@ -378,12 +380,81 @@ impl BundleIndex {
     }
 }
 
+/// Whose slot a window is shown under: its application's own, or a guest
+/// slot the application hosts.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct SlotKey {
+    /// The kernel-attested process.
+    pub owner: ProcId,
+    /// The hosted slot, none for the application's own.
+    pub hosted: Option<u64>,
+}
+
+impl SlotKey {
+    /// `owner`'s own slot.
+    #[must_use]
+    pub const fn own(owner: ProcId) -> Self {
+        Self {
+            owner,
+            hosted: None,
+        }
+    }
+}
+
+impl From<ProcId> for SlotKey {
+    /// An owner alone names its own slot.
+    fn from(owner: ProcId) -> Self {
+        Self::own(owner)
+    }
+}
+
+/// A guest application's slot its host presents beside its own: what the
+/// host declared, its picture as the session validated it, and that picture
+/// fitted to the strip's icon side as it was last asked for.
+#[derive(Debug)]
+struct Hosted {
+    label: String,
+    picture: Surface,
+    fitted: Option<Surface>,
+    place: u32,
+    revision: u32,
+}
+
+/// `picture` fitted inside a `side` pixel square, centred on transparency:
+/// shrunk to fit where it is larger, never enlarged, as a raster master is
+/// fitted to its slot.
+fn fitted(picture: &Surface, side: u32) -> Option<Surface> {
+    let (width, height) = (picture.width(), picture.height());
+    let mut square = Surface::new(side, side)?;
+    let shown = if width <= side && height <= side {
+        None
+    } else {
+        let (across, down) = tairix_geometry::fit_within(width, height, side)?;
+        let whole = Region {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        Some(picture.resampled(whole, across, down).ok()?)
+    };
+    let shown = shown.as_ref().unwrap_or(picture);
+    let at = |room: u32, extent: u32| i32::try_from((room - extent) / 2).unwrap_or(0);
+    square.blit(at(side, shown.width()), at(side, shown.height()), shown);
+    Some(square)
+}
+
 /// The session's icon-bar service: every application's declaration, the
 /// order slots appear in, the identities resolved from their bundles, and a
 /// dirty latch the embedder drains to re-push the strip.
 #[derive(Debug, Default)]
 pub struct AppBarService {
     declared: BTreeMap<ProcId, Declaration>,
+    /// The guest slots each host presents, by host and slot.
+    hosted: BTreeMap<(ProcId, u64), Hosted>,
+    /// The windows each shown under one of its owner's hosted slots, by the
+    /// window's id on the window channel.
+    window_slots: BTreeMap<u64, (ProcId, u64)>,
     /// The processes that have held a slot, in the order they first did —
     /// the strip's display order, so a slot never moves while it lives.
     order: Vec<ProcId>,
@@ -461,6 +532,99 @@ impl AppBarService {
         self.declared.get(&owner)
     }
 
+    /// Record `owner`'s guest slot `slot`, its picture as the session
+    /// validated it, replacing one it presented before: the windows shown
+    /// under it stay there.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NoSpace`] when `owner` already presents [`HOSTED_SLOTS_MAX`]
+    /// guest slots, or the bar shows [`MAX_BAR_APPS`] of them in all.
+    pub fn declare_hosted(
+        &mut self,
+        owner: ProcId,
+        slot: &HostedSlot,
+        picture: Surface,
+    ) -> Result<(), Errno> {
+        let key = (owner, slot.slot_id);
+        if !self.hosted.contains_key(&key) {
+            let own = self.hosted.range((owner, 0)..=(owner, u64::MAX)).count();
+            if own >= HOSTED_SLOTS_MAX || self.hosted.len() >= MAX_BAR_APPS {
+                return Err(Errno::NoSpace);
+            }
+        }
+        self.hosted.insert(
+            key,
+            Hosted {
+                label: slot.label.as_str().to_string(),
+                picture,
+                fitted: None,
+                place: slot.place,
+                revision: slot.revision,
+            },
+        );
+        self.remember(owner);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Drop `owner`'s guest slot `slot_id`: the windows shown under it are
+    /// its own slot's again.
+    pub fn withdraw_hosted(&mut self, owner: ProcId, slot_id: u64) {
+        if self.hosted.remove(&(owner, slot_id)).is_some() {
+            self.window_slots
+                .retain(|_, &mut shown| shown != (owner, slot_id));
+            self.dirty = true;
+        }
+    }
+
+    /// Show `owner`'s window `window_id` under its guest slot `slot_id`, one
+    /// it presents, or under its own slot for 0.
+    pub fn set_window_slot(&mut self, owner: ProcId, window_id: u64, slot_id: u64) {
+        let changed = if slot_id != 0 && self.hosted.contains_key(&(owner, slot_id)) {
+            self.window_slots.insert(window_id, (owner, slot_id)) != Some((owner, slot_id))
+        } else {
+            self.window_slots.remove(&window_id).is_some()
+        };
+        self.dirty |= changed;
+    }
+
+    /// Window `window_id` is gone: whatever slot it was shown under lets it
+    /// go.
+    pub fn window_gone(&mut self, window_id: u64) {
+        self.dirty |= self.window_slots.remove(&window_id).is_some();
+    }
+
+    /// The slot window `window_id` of `owner` is shown under.
+    #[must_use]
+    pub fn window_slot(&self, owner: ProcId, window_id: u64) -> SlotKey {
+        let hosted = self
+            .window_slots
+            .get(&window_id)
+            .filter(|&&(shown, _)| shown == owner)
+            .map(|&(_, slot)| slot);
+        SlotKey { owner, hosted }
+    }
+
+    /// The revision `owner`'s guest slot `slot_id` was last declared under.
+    #[must_use]
+    pub fn hosted_revision(&self, owner: ProcId, slot_id: u64) -> Option<u32> {
+        self.hosted
+            .get(&(owner, slot_id))
+            .map(|hosted| hosted.revision)
+    }
+
+    /// `owner`'s guest slots, in their declared places.
+    fn hosted_of(&self, owner: ProcId) -> Vec<u64> {
+        let mut slots: Vec<(u32, u64)> = self
+            .hosted
+            .range((owner, 0)..=(owner, u64::MAX))
+            .map(|(&(_, slot), hosted)| (hosted.place, slot))
+            .collect();
+        slots.sort_unstable();
+        slots.into_iter().map(|(_, slot)| slot).collect()
+    }
+
     /// Whether the last [`Self::strip`] deliberately gave `owner` no slot
     /// because its bundle's manifest presents none.
     ///
@@ -490,38 +654,59 @@ impl AppBarService {
     /// A process whose bundle's signed manifest presents no icon-bar slot is
     /// dropped whichever of the two put it here — the manifest is what the
     /// bar believes, not the declaration a process makes about itself.
-    pub fn strip<F>(
+    pub fn strip<K, F>(
         &mut self,
-        windows: &[(ProcId, TaskId)],
+        windows: &[(K, TaskId)],
         bundle_of: F,
         index: &BundleIndex,
     ) -> Vec<AppGroup>
     where
+        K: Copy + Into<SlotKey>,
         F: Fn(ProcId) -> Option<String>,
     {
-        let mut owned: BTreeMap<ProcId, Vec<TaskId>> = BTreeMap::new();
-        for &(owner, task) in windows {
-            owned.entry(owner).or_default().push(task);
+        let mut owned: BTreeMap<SlotKey, Vec<TaskId>> = BTreeMap::new();
+        for &(key, task) in windows {
+            let key: SlotKey = key.into();
+            // A window shown under a guest slot that has gone is its owner's.
+            let presented = key
+                .hosted
+                .is_none_or(|slot| self.hosted.contains_key(&(key.owner, slot)));
+            let key = if presented {
+                key
+            } else {
+                SlotKey::own(key.owner)
+            };
+            owned.entry(key).or_default().push(task);
         }
-        for &owner in owned.keys() {
-            self.remember(owner);
+        for key in owned.keys() {
+            self.remember(key.owner);
         }
         let live: BTreeSet<ProcId> = self
             .declared
             .keys()
             .copied()
-            .chain(owned.keys().copied())
+            .chain(owned.keys().map(|key| key.owner))
+            .chain(self.hosted.keys().map(|&(owner, _)| owner))
             .collect();
         self.order.retain(|owner| live.contains(owner));
-        let candidates: Vec<AppGroup> = self
-            .order
-            .iter()
-            .map(|&owner| AppGroup {
-                owner,
-                bundle: bundle_of(owner),
-                windows: owned.remove(&owner).unwrap_or_default(),
-            })
-            .collect();
+        let mut candidates: Vec<AppGroup> = Vec::new();
+        for &owner in &self.order {
+            let bundle = bundle_of(owner);
+            let hosted = core::iter::once(None).chain(self.hosted_of(owner).into_iter().map(Some));
+            for slot in hosted {
+                candidates.push(AppGroup {
+                    owner,
+                    hosted: slot,
+                    bundle: bundle.clone(),
+                    windows: owned
+                        .remove(&SlotKey {
+                            owner,
+                            hosted: slot,
+                        })
+                        .unwrap_or_default(),
+                });
+            }
+        }
         // Kept per bundle for as long as an application from it is running,
         // whether or not that application takes a slot. A bundle no
         // application still runs from is dropped rather than held for a
@@ -547,7 +732,11 @@ impl AppBarService {
             .filter_map(|group| group.bundle.clone().map(|bundle| (group.owner, bundle)))
             .collect();
         self.shown.retain(|owner| live.contains(owner));
-        self.seated = groups.iter().map(|group| group.owner).collect();
+        self.seated = groups
+            .iter()
+            .filter(|group| group.hosted.is_none())
+            .map(|group| group.owner)
+            .collect();
         // No picture has been resolved for *these* slots yet; only resolving
         // them can say they have settled.
         self.resolving = true;
@@ -620,6 +809,9 @@ impl AppBarService {
             .iter()
             .map(|group| {
                 let identity = self.identity(group.bundle.as_deref());
+                if let Some(slot_id) = group.hosted {
+                    return self.hosted_slot(group, slot_id, identity, side);
+                }
                 let mut slot =
                     AppSlot::new(group.owner, identity.name.clone(), IconKind::AppBundle)
                         .with_windows(group.windows.clone())
@@ -647,6 +839,37 @@ impl AppBarService {
             .collect();
         self.resolving = resolving;
         slots
+    }
+
+    /// The bar's slot for `group`, guest slot `slot_id` of its host: labelled
+    /// as the guest *in* its host, attested by the host's own `identity`,
+    /// and wearing the picture the host gave it fitted to `side`.
+    fn hosted_slot(
+        &mut self,
+        group: &AppGroup,
+        slot_id: u64,
+        identity: AppIdentity,
+        side: u32,
+    ) -> AppSlot {
+        let Some(hosted) = self.hosted.get_mut(&(group.owner, slot_id)) else {
+            return AppSlot::new(group.owner, identity.name.clone(), IconKind::AppBundle);
+        };
+        if hosted
+            .fitted
+            .as_ref()
+            .is_none_or(|fitted| fitted.width() != side)
+        {
+            hosted.fitted = fitted(&hosted.picture, side);
+        }
+        let label = format!("{} in {}", hosted.label, identity.name);
+        let mut slot = AppSlot::new(group.owner, label, IconKind::AppBundle)
+            .with_windows(group.windows.clone())
+            .with_identity(identity)
+            .with_hosted(slot_id, hosted.revision);
+        if let Some(art) = hosted.fitted.clone() {
+            slot = slot.with_artwork(art);
+        }
+        slot
     }
 
     /// Report, once, that a revealed desktop frame has just carried the
@@ -771,7 +994,7 @@ pub const MAX_BAR_APPS: usize = 100;
 /// Deliberately not a name the process supplied: a window title is the
 /// application's own text, and letting it label a system-drawn slot is
 /// exactly the identity spoof the manifest attestation exists to stop.
-const UNATTRIBUTED_LABEL: &str = "Application";
+pub(crate) const UNATTRIBUTED_LABEL: &str = "Application";
 
 /// The human-facing fallback label for a bundle path: its leaf directory
 /// name without the `.app` suffix.
@@ -993,6 +1216,33 @@ pub trait AppBarBridge {
     /// The attested `owner` is gone; drop the presence it declared.
     fn app_bar_withdrawn(&mut self, owner: ProcId);
 
+    /// The attested `owner`, which hosts a foreign desktop, presented guest
+    /// slot `slot` wearing `picture`, which the session has validated.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Errno`] the session cannot show the slot for, relayed to the
+    /// host.
+    fn hosted_slot_declared(
+        &mut self,
+        owner: ProcId,
+        slot: &HostedSlot,
+        picture: Surface,
+    ) -> Result<(), Errno>;
+
+    /// `owner` withdrew its guest slot `slot_id`, or is gone.
+    fn hosted_slot_withdrawn(&mut self, owner: ProcId, slot_id: u64);
+
+    /// The guest's own name `owner`'s guest slot `slot_id` was declared under.
+    fn hosted_label(&self, owner: ProcId, slot_id: u64) -> Option<String>;
+
+    /// `owner`'s window `window_id` is shown under its guest slot `slot_id`,
+    /// or its own slot for 0.
+    fn window_slot_set(&mut self, owner: ProcId, window_id: u64, slot_id: u64);
+
+    /// Window `window_id` closed.
+    fn window_gone(&mut self, window_id: u64);
+
     /// The identity `owner`'s bundle attests, if the session has already read
     /// it. Never reads one here: bringing a menu chain up may not wait on the
     /// filesystem.
@@ -1028,6 +1278,33 @@ impl AppBarBridge for AppBarService {
 
     fn app_bar_withdrawn(&mut self, owner: ProcId) {
         self.withdraw(owner);
+    }
+
+    fn hosted_slot_declared(
+        &mut self,
+        owner: ProcId,
+        slot: &HostedSlot,
+        picture: Surface,
+    ) -> Result<(), Errno> {
+        self.declare_hosted(owner, slot, picture)
+    }
+
+    fn hosted_slot_withdrawn(&mut self, owner: ProcId, slot_id: u64) {
+        self.withdraw_hosted(owner, slot_id);
+    }
+
+    fn hosted_label(&self, owner: ProcId, slot_id: u64) -> Option<String> {
+        self.hosted
+            .get(&(owner, slot_id))
+            .map(|hosted| hosted.label.clone())
+    }
+
+    fn window_slot_set(&mut self, owner: ProcId, window_id: u64, slot_id: u64) {
+        self.set_window_slot(owner, window_id, slot_id);
+    }
+
+    fn window_gone(&mut self, window_id: u64) {
+        Self::window_gone(self, window_id);
     }
 
     fn attested_identity(&self, owner: ProcId) -> Option<AppIdentity> {

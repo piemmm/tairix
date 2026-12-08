@@ -510,14 +510,46 @@ impl<'a> Reach<'a, '_> {
         &mut self,
         address: u32,
         most: usize,
-        mut ends: impl FnMut(u8) -> bool,
+        ends: impl FnMut(u8) -> bool,
     ) -> Result<(Vec<u8>, bool), Fail> {
+        match self.bytes_until(address, most, ends, true)? {
+            Ok(read) => Ok(read),
+            Err(at) => Err(self.os.aborted(at)),
+        }
+    }
+
+    /// [`Self::read_until`] where the rights may read every byte it asks,
+    /// without aborting and unseen by the debugger's watches: none where they
+    /// may not. For what the desktop's own look of the guest reads, which no
+    /// guest call asked for.
+    ///
+    /// # Errors
+    ///
+    /// "System heap full" where the host refuses the room.
+    pub fn peek_until(
+        &mut self,
+        address: u32,
+        most: usize,
+        ends: impl FnMut(u8) -> bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, Fail> {
+        Ok(self.bytes_until(address, most, ends, false)?.ok())
+    }
+
+    /// [`Self::read_until`]'s bytes, the watches told where `watched`: the
+    /// address it may not read where it meets one.
+    fn bytes_until(
+        &mut self,
+        address: u32,
+        most: usize,
+        mut ends: impl FnMut(u8) -> bool,
+        watched: bool,
+    ) -> Result<Result<(Vec<u8>, bool), u32>, Fail> {
         let mut text = Vec::new();
         let mut at = address;
         loop {
             let room = most - text.len();
             let Some((words, offset)) = readable(self.os, at, 0, self.privileged) else {
-                return Err(self.os.aborted(at));
+                return Ok(Err(at));
             };
             let span = (PAGE_SIZE as usize - offset).min(room.saturating_add(1));
             if text.try_reserve(span.min(room)).is_err() {
@@ -538,9 +570,11 @@ impl<'a> Reach<'a, '_> {
                 }
                 text.push(value);
             }
-            self.os.memory.tell_watches(at, len32(read), false);
+            if watched {
+                self.os.memory.tell_watches(at, len32(read), false);
+            }
             if let Some(ended) = ended {
-                return Ok((text, ended));
+                return Ok(Ok((text, ended)));
             }
             at = at.wrapping_add(len32(span));
         }
@@ -829,6 +863,20 @@ impl Os<'_> {
         ends: impl FnMut(u8) -> bool,
     ) -> Result<(Vec<u8>, bool), Fail> {
         self.privileged().read_until(address, most, ends)
+    }
+
+    /// [`Reach::peek_until`], privileged.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reach::peek_until`].
+    pub fn peek_until(
+        &mut self,
+        address: u32,
+        most: usize,
+        ends: impl FnMut(u8) -> bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, Fail> {
+        self.privileged().peek_until(address, most, ends)
     }
 
     /// [`Reach::position`], privileged.

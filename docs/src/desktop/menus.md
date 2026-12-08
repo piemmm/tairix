@@ -228,6 +228,13 @@ two bytes of the row record, none of the text block; a decoder refuses an item
 or submenu whose symbol is zero or unknown, and any other row whose symbol is
 not zero.
 
+The one exception is a hosted environment's rows: a RISC OS application's menu
+says nothing of what its rows do, so its host cannot state it. An item built
+with `AppMenuItem::unstated` carries no symbol and draws no picture, and the
+desktop admits a menu holding one — or a row whose child is given as it is
+reached — only from an application whose signed manifest declares it hosts a
+foreign desktop ([A hosted environment's chain](#a-hosted-environments-chain)).
+
 The picture is chrome: a monochrome glyph drawn in the row's foreground, dark on
 a light theme and light on a dark one. A **destructive** row's picture is the
 theme's danger hue — on the solid danger highlight it takes the highlight's own
@@ -425,20 +432,22 @@ scrolling chooser in its own window — but the *few* most specific claims fit a
 plate easily, so the row carries them as a submenu and its own click opens the
 chooser. One row, both answers.
 
-A menu's rows must all exist **before it opens**, because the model crosses the
-wire complete in the one request. A submenu therefore cannot be filled in
-lazily, and gathering candidates is filesystem work over the program stores.
+A native application's rows all exist **before it opens**, because its model
+crosses the wire complete in the one request; only a hosted environment's row
+is given its child as the pointer reaches it, because the guest itself builds
+it then. A native submenu therefore cannot be filled in lazily, and gathering
+candidates is filesystem work over the program stores.
 That does not make the submenu impossible; it decides *where the work goes*.
 The file manager keeps that scan warm on the worker it already has, so opening
 the menu reads an answer that has already landed and performs no I/O at all.
 Before the first scan lands the row simply carries no chevron. What a menu must
 never do is make the user wait for a disk to draw a plate.
 
-A **presentation surface still cannot conclude the gesture**. Only a row of the
-chain ends a chain, and an application holds no request that dismisses one; a
-list drawn inside a child surface would leave the chain standing after the user
-had chosen. A submenu is not that surface — its rows are rows of the chain, so
-choosing one ends the chain exactly as any other row does.
+A **presentation surface still cannot conclude the gesture**. A row of the
+chain ends it, or its owner does with `EndMenu` once its own program has closed
+the menu; a list drawn inside a child surface would leave the chain standing
+after the user had chosen. A submenu is not that surface — its rows are rows of
+the chain, so choosing one ends the chain exactly as any other row does.
 
 The scroll alone settles the desktop's own launcher. The program library is a
 searchable, scrolled surface of pages over as many programs as a user has
@@ -448,6 +457,34 @@ commits, not a live filter over rows that were fixed when the menu opened — so
 that is not what rescues the launcher either. The genuine menu *inside* it —
 the context menu on one of its programs — is the desktop's chain like every
 other (`plans/NEW-MENUS.md` §6, decision 3).
+
+## A hosted environment's chain
+
+An application hosting a foreign desktop — TAIRiX Bridge, for RISC OS
+(`plans/RISCOS-EMULATOR.md` RO35, RO41) — shows that desktop's menus as the
+desktop's chains, with four things a native menu never needs:
+
+- **A chain hung from a hosted slot.** `OpenMenu` with `MenuAnchor::Slot`
+  hangs the root where the bar places the slot's menu, and the chain belongs to
+  the slot (`MenuOwner::Slot`): its answers are the application's, delivered
+  where the slot's presses are. Its last row is the slot's *Info* panel: the
+  host's attested manifest, naming the guest as hosted, so a guest's menu never
+  passes for an application of its own.
+- **A child given on demand.** A row built `giving_its_child` draws its chevron
+  and, as the pointer reaches it, asks its owner for its child with
+  `MenuChildWanted`; the owner answers `GiveMenuChild` with a plate of rows or
+  one of its own top-level windows, and `MenuChildLeft` says the child is shown
+  no longer. A gift is taken only while its row still wants it — a late one is
+  refused `NotFound` — a gift to a row whose child is shown replaces it in
+  place, and given plates grow a chain to eight at most. A restate keeps the
+  gifts whose rows still give a child.
+- **The owner's own window as a child.** A window given as a row's child — a
+  RISC OS Save or Info box — is placed where a plate would hang and raised and
+  focused there; the pointer and keys over it are the window's, Escape lets it
+  go, and it is out of sight once its row's child is let go.
+- **The owner's end.** `EndMenu` ends a chain whose environment closed its menu
+  itself; its one `MenuClosed` follows as `Dismissed`. Any owner may end its
+  own chain; the rest are a host's alone.
 
 ## The desktop's own menus
 

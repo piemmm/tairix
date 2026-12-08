@@ -695,6 +695,44 @@ fn a_started_context_and_a_task_decode_to_themselves_and_out_of_bounds_are_refus
     }
 }
 
+/// Guest text as the Wimp reads it ends only at a byte below a space, so
+/// every other byte — RISC OS's delete among them, and its top half — is one
+/// of its characters and decodes; a byte below a space never does.
+#[test]
+fn guest_text_of_any_byte_from_a_space_up_decodes_and_one_below_is_refused() {
+    let every: Vec<u8> = (b' '..=0xFF).collect();
+    let (name, title, label) = (
+        &every[..TASK_NAME_MOST],
+        &every[..],
+        &every[..BAR_LABEL_MOST],
+    );
+    for event in [
+        Event::Task {
+            context: 2,
+            name: Some(name),
+        },
+        Event::Titled { context: 2, title },
+    ] {
+        assert_eq!(Event::decode(&event_bytes(&event)), Ok(event), "{event:?}");
+    }
+    let delete = bar_icon_bytes(b"Disc\x7F4", [2, 1], &WHITE_THEN_CLEAR);
+    assert!(Event::decode(&delete).is_ok(), "a label with delete");
+    assert!(Event::decode(&bar_icon_bytes(label, [0, 0], &[])).is_ok());
+    for below in [0, 0x1F] {
+        let text = [b'a', below];
+        let refused = [
+            event_bytes(&Event::Task {
+                context: 2,
+                name: Some(&text),
+            }),
+            bar_icon_bytes(&text, [0, 0], &[]),
+        ];
+        for bytes in refused {
+            assert_eq!(Event::decode(&bytes), Err(WireError::Malformed), "{below}");
+        }
+    }
+}
+
 #[test]
 fn a_screen_out_of_sight_and_a_command_window_s_title_decode_to_themselves() {
     let longest = [b't'; COMMAND_TITLE_MOST];
@@ -1293,4 +1331,128 @@ fn an_ending_is_the_program_s() {
         Ending::Reset { hard: false }
     );
     assert_eq!(Ending::of(Ended::Fault, b""), Ending::Fault);
+}
+
+/// Icon-bar icon 3's event: 2 by 1, opaque white then clear.
+fn bar_icon_bytes(label: &[u8], size: [u32; 2], pixels: &[u8]) -> Vec<u8> {
+    event_bytes(&Event::BarIcon {
+        context: 1,
+        icon: 3,
+        shown: BarIconShown {
+            label,
+            size,
+            pixels,
+        },
+    })
+}
+
+const WHITE_THEN_CLEAR: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
+
+#[test]
+fn the_bar_s_events_and_its_click_decode_to_themselves() {
+    let shown = Event::BarIcon {
+        context: 2,
+        icon: 5,
+        shown: BarIconShown {
+            label: b"HardDisc4",
+            size: [2, 1],
+            pixels: &WHITE_THEN_CLEAR,
+        },
+    };
+    let encoded = BarOrder::encode(&[5, 0, 9]).expect("room");
+    let order = Event::BarOrder(BarOrder::encoded(&encoded));
+    for event in [
+        shown,
+        Event::BarIconGone { icon: 5 },
+        order,
+        Event::BarOrder(BarOrder::default()),
+    ] {
+        assert_eq!(Event::decode(&event_bytes(&event)), Ok(event));
+    }
+    let order_bytes = event_bytes(&order);
+    let Ok(Event::BarOrder(decoded)) = Event::decode(&order_bytes) else {
+        panic!("an order");
+    };
+    assert_eq!(decoded.icons().collect::<Vec<_>>(), [5, 0, 9]);
+    for button in [buttons::SELECT, buttons::MENU, buttons::ADJUST] {
+        let click = Command::Input {
+            context: DESKTOP,
+            event: InputEvent::BarClick { icon: 7, button },
+        };
+        assert_eq!(Command::decode(&command_bytes(&click)), Ok(click));
+    }
+}
+
+#[test]
+fn a_bar_click_of_no_button_or_several_is_refused() {
+    for button in [0, buttons::SELECT | buttons::MENU, 8] {
+        let mut bytes = command_bytes(&Command::Input {
+            context: DESKTOP,
+            event: InputEvent::BarClick { icon: 7, button: 1 },
+        });
+        let at = bytes.len() - 4;
+        bytes[at..].copy_from_slice(&u32::to_le_bytes(button));
+        assert_eq!(
+            Command::decode(&bytes),
+            Err(WireError::Malformed),
+            "{button}"
+        );
+    }
+}
+
+#[test]
+fn an_icon_s_picture_past_its_bound_or_not_premultiplied_is_refused() {
+    assert!(
+        Event::decode(&bar_icon_bytes(b"", [0, 0], &[])).is_ok(),
+        "no picture"
+    );
+    let most = BAR_PICTURE_MOST;
+    let row = vec![0; (most * 4) as usize];
+    assert!(Event::decode(&bar_icon_bytes(b"", [most, 1], &row)).is_ok());
+    let past = vec![0; ((most + 1) * 4) as usize];
+    for (size, pixels) in [
+        ([most + 1, 1], &past[..]),
+        ([0, 1], &[][..]),
+        ([1, 0], &[][..]),
+    ] {
+        assert_eq!(
+            Event::decode(&bar_icon_bytes(b"", size, pixels)),
+            Err(WireError::Malformed),
+            "{size:?}"
+        );
+    }
+    let mut coloured_past_alpha = WHITE_THEN_CLEAR;
+    coloured_past_alpha[4] = 1;
+    assert_eq!(
+        Event::decode(&bar_icon_bytes(b"", [2, 1], &coloured_past_alpha)),
+        Err(WireError::Malformed)
+    );
+    assert_eq!(
+        Event::decode(&bar_icon_bytes(b"Hard\rDisc", [2, 1], &WHITE_THEN_CLEAR)),
+        Err(WireError::Malformed),
+        "a control character in its label"
+    );
+    let long = vec![b'a'; BAR_LABEL_MOST + 1];
+    assert_eq!(
+        Event::decode(&bar_icon_bytes(&long, [2, 1], &WHITE_THEN_CLEAR)),
+        Err(WireError::Malformed)
+    );
+    let mut short = bar_icon_bytes(b"", [2, 1], &WHITE_THEN_CLEAR);
+    short.pop();
+    assert!(Event::decode(&short).is_err(), "a pixel short");
+}
+
+#[test]
+fn a_bar_s_order_of_more_icons_than_it_holds_is_refused() {
+    let most: Vec<u32> = (0..u32::try_from(BAR_ICONS_MOST).expect("small")).collect();
+    let encoded = BarOrder::encode(&most).expect("room");
+    let bytes = event_bytes(&Event::BarOrder(BarOrder::encoded(&encoded)));
+    assert!(Event::decode(&bytes).is_ok());
+    assert!(BarOrder::encode(&[0; BAR_ICONS_MOST + 1]).is_none());
+    let mut past = bytes.clone();
+    past[1..5].copy_from_slice(&u32::to_le_bytes(
+        u32::try_from(BAR_ICONS_MOST + 1).expect("small"),
+    ));
+    past.extend_from_slice(&[0; 4]);
+    assert_eq!(Event::decode(&past), Err(WireError::Malformed));
 }

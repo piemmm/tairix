@@ -44,6 +44,8 @@ pub(crate) const ICONS_MOST: usize = 4096;
 const HANDLE_MARK: u32 = 0x2000_0001;
 /// The bits of a handle its mark takes.
 const MARK_BITS: u32 = 0xF000_0001;
+/// The icon bar's handle: a window's mark with no slot, so no window has it.
+pub(crate) const BAR: u32 = HANDLE_MARK;
 const GENERATIONS: u32 = 0xFFF;
 /// The most windows at once: what a handle's slot bits hold.
 const SLOTS_MOST: usize = 0x7FFE;
@@ -255,7 +257,43 @@ impl Window {
     }
 
     /// The definition's 88 bytes, its state as it stands, its flags `flags`.
-    fn definition(&self, behind: u32, flags: u32) -> [u8; DEFINITION as usize] {
+    const fn definition(&self, behind: u32, flags: u32) -> Definition {
+        Definition {
+            visible: self.visible,
+            scroll: self.scroll,
+            behind,
+            flags,
+            colours: self.colours,
+            extent: self.extent,
+            title_flags: self.title_flags,
+            work_flags: self.work_flags,
+            sprite_area: self.sprite_area,
+            min_size: self.min_size,
+            title: self.title,
+            icons: crate::len32(self.icons.len()),
+        }
+    }
+}
+
+/// A window's definition, as `Wimp_GetWindowInfo` gives it after its handle.
+pub(crate) struct Definition {
+    pub(crate) visible: Rect,
+    pub(crate) scroll: (i32, i32),
+    pub(crate) behind: u32,
+    pub(crate) flags: u32,
+    pub(crate) colours: [u8; 8],
+    pub(crate) extent: Rect,
+    pub(crate) title_flags: u32,
+    pub(crate) work_flags: u32,
+    pub(crate) sprite_area: u32,
+    pub(crate) min_size: [u16; 2],
+    pub(crate) title: [u32; 3],
+    pub(crate) icons: u32,
+}
+
+impl Definition {
+    /// Its block's bytes.
+    pub(crate) fn bytes(&self) -> [u8; DEFINITION as usize] {
         let mut out = [0; DEFINITION as usize];
         let mut put = |place: u32, word: u32| {
             let place = place as usize;
@@ -266,8 +304,8 @@ impl Window {
         }
         put(at::SCROLL, self.scroll.0.cast_unsigned());
         put(at::SCROLL + 4, self.scroll.1.cast_unsigned());
-        put(at::BEHIND, behind);
-        put(at::FLAGS, flags);
+        put(at::BEHIND, self.behind);
+        put(at::FLAGS, self.flags);
         for (n, word) in (0..).zip(self.extent.words()) {
             put(at::EXTENT + 4 * n, word);
         }
@@ -281,7 +319,7 @@ impl Window {
         for (n, word) in (0..).zip(self.title) {
             put(at::TITLE + 4 * n, word);
         }
-        put(at::ICON_COUNT, crate::len32(self.icons.len()));
+        put(at::ICON_COUNT, self.icons);
         let colours = at::COLOURS as usize;
         out[colours..colours + 8].copy_from_slice(&self.colours);
         out
@@ -610,6 +648,12 @@ fn handle_at(os: &mut Os<'_>, at: u32) -> Result<u32, Fail> {
     os.read_word(at)
 }
 
+/// Whether a window's `handle` names the icon bar: its own, or -2, as RISC
+/// OS 5.30 reads -2 in a window's place; -1 names none.
+pub(crate) const fn names_bar(handle: u32) -> bool {
+    handle == BAR || handle == crate::icon::BAR_LEFT
+}
+
 /// The refusal of a handle that names no window.
 pub(crate) fn bad_window(os: &mut Os<'_>) -> Fail {
     os.own_error(crate::own, BAD_WINDOW, &[])
@@ -685,7 +729,13 @@ fn made_window(
     let colours_at = at::COLOURS as usize;
     colours.copy_from_slice(&header[colours_at..colours_at + 8]);
     let title = [word(at::TITLE), word(at::TITLE + 4), word(at::TITLE + 8)];
-    let title_text = crate::shown::title_text(os, word(at::TITLE_FLAGS), title)?;
+    let title_text = crate::shown::title_text(
+        os,
+        word(at::TITLE_FLAGS),
+        title,
+        crate::shown::Reading::Aborting,
+    )?
+    .unwrap_or_default();
     let window = Window {
         handle: 0,
         owner,
@@ -1146,6 +1196,11 @@ pub(crate) fn close(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     if !crate::with(os, |wimp| wimp.windows.get(handle).is_some())? {
         return Err(bad_window(os));
     }
+    close_handle(os, handle)
+}
+
+/// Window `handle` taken off the screen, the menu shown from it no longer.
+pub(crate) fn close_handle(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
     // The windows nested in it stay open, shown again as it is.
     retree(os, handle, None, |windows, _| {
         windows.detach(handle);
@@ -1155,7 +1210,47 @@ pub(crate) fn close(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         Some(())
     })?;
     crate::caret::forget(os, handle)?;
-    crate::input::window_gone(os, handle)
+    crate::input::window_gone(os, handle)?;
+    crate::menu::window_gone(os, handle)
+}
+
+/// Window `handle` opened in front of every other with its top left at
+/// `at`, keeping its size and scroll offsets: a dialogue box a menu shows.
+pub(crate) fn open_at_front(os: &mut Os<'_>, handle: u32, at: (i32, i32)) -> Result<(), Fail> {
+    let found = crate::with(os, |wimp| {
+        let windows = &wimp.windows;
+        let window = windows.get(handle)?;
+        let room = window.is_open() || windows.open_count() < OPEN_MOST;
+        Some((
+            window.visible,
+            window.scroll,
+            window.parent,
+            window.linkage,
+            room,
+        ))
+    })?;
+    let Some((visible, scroll, parent, linkage, room)) = found else {
+        return Err(bad_window(os));
+    };
+    if !room {
+        return Err(os.own_error(crate::own, NO_WINDOW_ROOM, &[]));
+    }
+    let placing = Placing {
+        asked: Rect::new(
+            at.0,
+            at.1.saturating_sub(visible.height()),
+            at.0.saturating_add(visible.width()),
+            at.1,
+        ),
+        scroll,
+        behind: handle::NONE,
+        parent,
+        linkage,
+        flags: None,
+    };
+    retree(os, handle, parent, |windows, screen| {
+        reopen(windows, handle, placing, screen)
+    })
 }
 
 /// `Wimp_DeleteWindow`: R1's block's window closed and gone, its icons with
@@ -1173,6 +1268,7 @@ pub(crate) fn delete(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 pub(crate) fn remove(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
     crate::caret::forget(os, handle)?;
     crate::input::window_gone(os, handle)?;
+    crate::menu::window_gone(os, handle)?;
     crate::redraw::end_for(os, handle)?;
     // Each window nested in it is closed and made top-level, as RISC OS
     // 5.30 leaves it, its linkage kept.
@@ -1227,6 +1323,9 @@ pub(crate) fn remove_owned(os: &mut Os<'_>, owner: u32) -> Result<(), Fail> {
 pub(crate) fn get_state(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let at = regs.r[1];
     let handle = handle_at(os, at)?;
+    if names_bar(handle) {
+        return crate::bar::get_state(os, regs, at, regs.r[2] == NESTED);
+    }
     let state = crate::with(os, |wimp| {
         let behind = wimp.windows.in_front_of(handle);
         let flags = wimp.windows.flags_of(handle, wimp.caret);
@@ -1266,6 +1365,9 @@ pub(crate) fn get_info(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let at = regs.r[1] & !1;
     let with_icons = regs.r[1] & 1 == 0;
     let handle = handle_at(os, at)?;
+    if names_bar(handle) {
+        return crate::bar::get_info(os, at, with_icons);
+    }
     let found = crate::with(os, |wimp| {
         let behind = wimp.windows.in_front_of(handle);
         let window = wimp.windows.get(handle)?;
@@ -1280,7 +1382,7 @@ pub(crate) fn get_info(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
             .try_reserve_exact(DEFINITION as usize + icons * icon::BYTES as usize)
             .ok()?;
         let flags = wimp.windows.flags_of(handle, wimp.caret);
-        bytes.extend_from_slice(&window.definition(behind, flags));
+        bytes.extend_from_slice(&window.definition(behind, flags).bytes());
         if with_icons {
             for icon in &window.icons {
                 bytes.extend_from_slice(&icon::bytes(Some(icon)));
@@ -1297,6 +1399,9 @@ pub(crate) fn get_info(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 pub(crate) fn get_outline(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let at = regs.r[1];
     let handle = handle_at(os, at)?;
+    if names_bar(handle) {
+        return crate::bar::get_outline(os, at);
+    }
     let furniture = os.desktop_screen().furniture;
     let outline = with_window(os, handle, |window| window.outline(furniture))?;
     os.write_words(at + 4, &outline.words())

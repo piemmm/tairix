@@ -4,9 +4,11 @@
 //! every rule of `plans/NEW-MENUS.md` §1 is exercised here directly rather
 //! than inferred from pixels.
 
+use crate::tests::MENU_CLIENT;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use tairix_abi::window_ipc::MenuOwner;
 use tairix_abi::window_ipc::{
     AppMenu, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuReason, AppMenuRow, AppMenuSymbol,
     MenuRefusal, APP_MENU_MAX_DEPTH,
@@ -20,14 +22,16 @@ use tairix_controls::damage::Repaint;
 
 use crate::menu::{
     ChainAction, ChainAnswer, ChainGeometry, ChainIconWant, ChainOutcome, ChainOwner, ChainPicture,
-    MenuChain, ModelRefused, SurfaceKind, MENU_ACKNOWLEDGE_NS, SUBMENU_SETTLE_NS,
+    GiftRefused, MenuChain, ModelRefused, SurfaceKind, GIVEN_DEPTH_MOST, MENU_ACKNOWLEDGE_NS,
+    SUBMENU_SETTLE_NS,
 };
 
 const SCREEN: Rect = Rect::new(0, 0, 1280, 800);
 
 /// An owner whose answers are the window engine's.
-const APP: ChainOwner = ChainOwner::Window {
-    window_id: 7,
+const APP: ChainOwner = ChainOwner::App {
+    client: MENU_CLIENT,
+    owner: MenuOwner::Window(7),
     open_id: 42,
     revision: tairix_abi::window_ipc::MENU_OPEN_REVISION,
 };
@@ -324,8 +328,9 @@ fn a_second_open_closes_the_first_and_answers_it_dismissed() {
     open(&mut chain, APP, flat_model(), Point::new(40, 40), &g);
     assert!(chain.take_answers().is_empty(), "an open answers nothing");
 
-    let second = ChainOwner::Window {
-        window_id: 9,
+    let second = ChainOwner::App {
+        client: MENU_CLIENT,
+        owner: MenuOwner::Window(9),
         open_id: 43,
         revision: tairix_abi::window_ipc::MENU_OPEN_REVISION,
     };
@@ -916,7 +921,7 @@ fn settling_on_a_plain_row_closes_the_entry_field_and_asks_for_a_redraw() {
     model.push(ChainRow::entry(
         (id(2), id(3)),
         ("name", 0..4),
-        AppMenuSymbol::Rename,
+        Some(AppMenuSymbol::Rename),
         MenuItem::new("Name"),
     ));
     let mut chain = MenuChain::new();
@@ -1134,7 +1139,7 @@ fn clicking_a_row_opened_for_its_field_keeps_the_field() {
         ChainRow::entry(
             (id(1), id(2)),
             ("Workbench", 9..9),
-            AppMenuSymbol::Rename,
+            Some(AppMenuSymbol::Rename),
             MenuItem::new("Title"),
         )
         .opened_for_its_field(),
@@ -1525,8 +1530,9 @@ fn a_refusal_answers_the_asking_window_and_leaves_the_chain_alone() {
     let mut chain = MenuChain::new();
     open(&mut chain, APP, flat_model(), Point::new(40, 40), &g);
 
-    let asking = ChainOwner::Window {
-        window_id: 11,
+    let asking = ChainOwner::App {
+        client: MENU_CLIENT,
+        owner: MenuOwner::Window(11),
         open_id: 44,
         revision: tairix_abi::window_ipc::MENU_OPEN_REVISION,
     };
@@ -2298,8 +2304,9 @@ fn an_answer_carries_the_owner_as_it_stood_when_its_row_was_chosen() {
         &g,
     );
     click_row(&mut chain, (0, 0), secondary, &g, 0);
-    let restated = ChainOwner::Window {
-        window_id: 7,
+    let restated = ChainOwner::App {
+        client: MENU_CLIENT,
+        owner: MenuOwner::Window(7),
         open_id: 42,
         revision: 1,
     };
@@ -2597,8 +2604,9 @@ fn a_restate_closes_what_its_rows_no_longer_open_and_refuses_what_cannot_be_show
         chain.is_open(),
         "a refused restate leaves the chain as it was"
     );
-    let other = ChainOwner::Window {
-        window_id: 7,
+    let other = ChainOwner::App {
+        client: MENU_CLIENT,
+        owner: MenuOwner::Window(7),
         open_id: 43,
         revision: tairix_abi::window_ipc::MENU_OPEN_REVISION,
     };
@@ -2617,4 +2625,486 @@ fn a_restate_closes_what_its_rows_no_longer_open_and_refuses_what_cannot_be_show
         "and its answers go where it says"
     );
     assert!(chain.take_answers().is_empty());
+}
+
+// --- a hosted environment's chain -------------------------------------------
+
+/// A guest's root plate: a row whose child its owner gives as it is reached,
+/// and one that gives none.
+fn guest_model() -> ChainModel {
+    guest_rows("Calc", &[(1, "Info", true), (2, "Quit", false)])
+}
+
+/// The plate a guest's rows make, built as the session builds it from the
+/// wire: each `(id, text, gives)` a row stating no function, giving its child
+/// where `gives` says.
+fn guest_rows(title: &str, rows: &[(u16, &str, bool)]) -> ChainModel {
+    let mut menu = if title.is_empty() {
+        AppMenu::EMPTY
+    } else {
+        titled(title)
+    };
+    for &(raw, text, gives) in rows {
+        let item = AppMenuItem::unstated(id(raw), label(text));
+        let item = if gives { item.giving_its_child() } else { item };
+        menu.push(AppMenuRow::Item(item)).expect("room");
+    }
+    ChainModel::from_app_menu(menu.title(), &menu, None)
+}
+
+/// A plate of rows a guest gives, its first giving a child of its own.
+fn given_model(first: u16) -> ChainModel {
+    guest_rows("", &[(first, "Deeper", true)])
+}
+
+/// What the chain has said to its owner since it was last asked.
+fn said(chain: &mut MenuChain) -> Vec<ChainAnswer> {
+    chain
+        .take_answers()
+        .into_iter()
+        .map(|(_, answer)| answer)
+        .collect()
+}
+
+#[test]
+fn a_row_giving_its_child_asks_for_it_and_hangs_it_only_while_it_still_wants_it() {
+    let theme = theme();
+    let g = geom(&theme);
+    let mut chain = MenuChain::new();
+    open(&mut chain, APP, guest_model(), Point::new(100, 100), &g);
+    let _ = said(&mut chain);
+    let _ = settle_on(&mut chain, 0, 0, &g);
+    assert_eq!(said(&mut chain), [ChainAnswer::ChildWanted(id(1))]);
+    assert_eq!(plates(&chain), 1, "nothing until it is given");
+    assert_eq!(
+        chain.give_rows(&APP, id(2), &given_model(3), &g),
+        Err(GiftRefused::NotWanted),
+        "a row that did not ask"
+    );
+    chain
+        .give_rows(&APP, id(1), &given_model(3), &g)
+        .expect("given");
+    assert_eq!(plates(&chain), 2);
+    assert!(
+        plate(&chain, 1).left() >= plate(&chain, 0).right() - 1,
+        "hung beside its row"
+    );
+    let _ = settle_on(&mut chain, 0, 1, &g);
+    assert_eq!(said(&mut chain), [ChainAnswer::ChildLeft(id(1))]);
+    assert_eq!(plates(&chain), 1);
+    assert_eq!(
+        chain.give_rows(&APP, id(1), &given_model(3), &g),
+        Err(GiftRefused::NotWanted),
+        "a late gift to a row the pointer left"
+    );
+}
+
+#[test]
+fn a_window_given_as_a_child_is_lent_the_keys_and_escape_lets_it_go() {
+    let theme = theme();
+    let g = geom(&theme);
+    let mut chain = MenuChain::new();
+    open(&mut chain, APP, guest_model(), Point::new(100, 100), &g);
+    let _ = settle_on(&mut chain, 0, 0, &g);
+    let _ = said(&mut chain);
+    chain
+        .give_window(&APP, id(1), (55, (120, 80)), &g)
+        .expect("lent");
+    let (window, rect) = chain.lent_window().expect("a window lent");
+    assert_eq!((window, rect.width, rect.height), (55, 120, 80));
+    assert!(
+        rect.left() >= plate(&chain, 0).right() - 1,
+        "hung where a plate would"
+    );
+    let at = Point::new(rect.left() + 10, rect.top() + 10);
+    assert_eq!(
+        chain.handle(&key(NamedKey::Enter), at, &g, 0),
+        ChainAction::Lent,
+        "its keys are the window's"
+    );
+    assert_eq!(
+        chain.handle(&key(NamedKey::Escape), at, &g, 0),
+        ChainAction::Redraw
+    );
+    assert_eq!(chain.lent_window(), None);
+    assert_eq!(said(&mut chain), [ChainAnswer::ChildLeft(id(1))]);
+    assert_eq!(plates(&chain), 1, "Escape let the child go, not the chain");
+}
+
+#[test]
+fn a_restate_keeps_a_gift_whose_row_still_gives_one_and_lets_go_of_one_whose_row_does_not() {
+    let theme = theme();
+    let g = geom(&theme);
+    let mut chain = MenuChain::new();
+    open(&mut chain, APP, guest_model(), Point::new(100, 100), &g);
+    let _ = settle_on(&mut chain, 0, 0, &g);
+    chain
+        .give_rows(&APP, id(1), &given_model(3), &g)
+        .expect("given");
+    let _ = said(&mut chain);
+    assert_eq!(chain.restate(&APP, APP, guest_model(), &g), Ok(true));
+    assert_eq!(plates(&chain), 2, "kept under the row that still gives it");
+    assert!(said(&mut chain).is_empty());
+    let childless = guest_rows("Calc", &[(1, "Info", false), (2, "Quit", false)]);
+    assert_eq!(chain.restate(&APP, APP, childless, &g), Ok(true));
+    assert_eq!(plates(&chain), 1);
+    assert_eq!(said(&mut chain), [ChainAnswer::ChildLeft(id(1))]);
+}
+
+#[test]
+fn an_owner_ends_only_its_own_chain_which_answers_dismissed() {
+    let theme = theme();
+    let g = geom(&theme);
+    let mut chain = MenuChain::new();
+    open(&mut chain, APP, guest_model(), Point::new(100, 100), &g);
+    let _ = said(&mut chain);
+    let other = ChainOwner::App {
+        client: MENU_CLIENT,
+        owner: MenuOwner::Window(8),
+        open_id: 43,
+        revision: tairix_abi::window_ipc::MENU_OPEN_REVISION,
+    };
+    assert!(!chain.end(&other));
+    assert!(chain.end(&APP));
+    assert_eq!(
+        said(&mut chain),
+        [ChainAnswer::Ended(ChainOutcome::Dismissed)]
+    );
+    assert!(!chain.end(&APP), "ended once");
+}
+
+#[test]
+fn given_plates_grow_a_chain_to_its_bound_and_no_row_past_it_asks() {
+    let theme = theme();
+    let g = geom(&theme);
+    let mut chain = MenuChain::new();
+    open(&mut chain, APP, guest_model(), Point::new(10, 10), &g);
+    let _ = said(&mut chain);
+    for depth in 0..GIVEN_DEPTH_MOST {
+        let _ = settle_on(&mut chain, depth, 0, &g);
+        let asked = said(&mut chain);
+        if depth + 1 == GIVEN_DEPTH_MOST {
+            assert!(asked.is_empty(), "the deepest plate's row asks nothing");
+            break;
+        }
+        let item = if depth == 0 {
+            id(1)
+        } else {
+            id(u16::try_from(10 + depth).expect("small"))
+        };
+        assert_eq!(asked, [ChainAnswer::ChildWanted(item)], "at depth {depth}");
+        let next = u16::try_from(11 + depth).expect("small");
+        chain
+            .give_rows(&APP, item, &given_model(next), &g)
+            .expect("given");
+    }
+    assert_eq!(plates(&chain), GIVEN_DEPTH_MOST);
+}
+
+/// A pointer sample over a chain that owes its owner nothing allocates
+/// nothing, however much the owner carries: the owner is cloned only for an
+/// answer.
+#[test]
+fn a_pointer_sample_owing_nothing_allocates_nothing() {
+    let theme = theme();
+    let g = geom(&theme);
+    let mut chain = MenuChain::new();
+    let entry = tairix_proglib::EntryId::new("os.tairix.files").expect("an entry id");
+    let owner = ChainOwner::Bar(tairix_taskbar::MenuSubject::Entry { entry });
+    open(&mut chain, owner, flat_model(), Point::new(40, 40), &g);
+    let (_, at) = settle_on(&mut chain, 0, 0, &g);
+    let ((), metering) = tairix_fuzzseed::meter::metered(|| {
+        for dx in 1..=4 {
+            let to = Point::new(at.x + dx, at.y);
+            chain.handle(&moved(to.x, to.y), to, &g, 0);
+        }
+    });
+    assert_eq!(metering.allocations, 0, "{metering:?}");
+}
+
+/// A rest that settles a crossing onto a guest's row asks for its child with
+/// no event behind it, so the chain owes the asking until it is taken: the
+/// loop delivers what is owed before it sleeps.
+#[test]
+fn a_rest_settled_onto_a_giving_row_owes_its_asking_until_taken() {
+    let theme = theme();
+    let g = geom(&theme);
+    let model = guest_rows("Calc", &[(1, "Info", true), (2, "Save", true)]);
+    let mut chain = MenuChain::new();
+    open(&mut chain, APP, model, Point::new(100, 100), &g);
+    let (_, at) = settle_on(&mut chain, 0, 0, &g);
+    let tall = guest_rows(
+        "",
+        &[
+            (3, "Name", false),
+            (4, "Version", false),
+            (5, "Author", false),
+        ],
+    );
+    chain.give_rows(&APP, id(1), &tall, &g).expect("given");
+    let _ = said(&mut chain);
+    assert!(!chain.owes_answers());
+
+    let below = row_point(&chain, 0, 1, &g);
+    let step = towards_child(&chain, at, below.y);
+    chain.handle(&moved(step.x, step.y), step, &g, 10);
+    assert!(
+        !chain.owes_answers(),
+        "a crossing waits to see where it goes"
+    );
+    assert!(chain.tick(10 + SUBMENU_SETTLE_NS, &g));
+    assert!(chain.owes_answers(), "the rest chose the crossed row");
+    assert_eq!(
+        said(&mut chain),
+        [
+            ChainAnswer::ChildLeft(id(1)),
+            ChainAnswer::ChildWanted(id(2))
+        ]
+    );
+    assert!(!chain.owes_answers());
+}
+
+/// A row on a child its owner gave, drawn as just chosen, stops being drawn
+/// so when its moment passes even though the owner restated the stated rows
+/// in that moment: the chain's own state on a given plate is lifted and put
+/// back with the plate.
+#[test]
+fn a_choice_kept_on_a_given_plate_is_lit_only_its_moment_across_a_restate() {
+    let theme = theme();
+    let g = geom(&theme);
+    let mut chain = MenuChain::new();
+    open(&mut chain, APP, guest_model(), Point::new(100, 100), &g);
+    let _ = settle_on(&mut chain, 0, 0, &g);
+    let mut rows = AppMenu::EMPTY;
+    rows.push(AppMenuRow::Item(
+        AppMenuItem::unstated(id(3), label("Degrees")).repeatable(),
+    ))
+    .expect("room");
+    let gift = ChainModel::from_app_menu("", &rows, None);
+    chain.give_rows(&APP, id(1), &gift, &g).expect("given");
+    let _ = said(&mut chain);
+    let now = 5_000_000;
+    click_row(
+        &mut chain,
+        (1, 0),
+        (SECONDARY_PRESS, SECONDARY_RELEASE),
+        &g,
+        now,
+    );
+    assert_eq!(said(&mut chain), [ChainAnswer::Repeated(id(3))]);
+
+    let restated = guest_rows("Calc", &[(1, "Info", true), (2, "Quit now", false)]);
+    assert_eq!(chain.restate(&APP, APP, restated, &g), Ok(true));
+    assert_eq!(plates(&chain), 2, "the given plate stays");
+    assert_eq!(
+        chain.park_deadline_ns(now, u64::MAX),
+        MENU_ACKNOWLEDGE_NS,
+        "its moment is still timed"
+    );
+    present_all(&mut chain);
+    assert!(chain.tick(now + MENU_ACKNOWLEDGE_NS, &g));
+    assert_ne!(
+        owed(&chain, SurfaceKind::Plate(1)),
+        Repaint::clean(),
+        "the row is drawn plain again"
+    );
+}
+
+/// A submenu filed in a child its owner gave stays open across a restate of
+/// the stated rows, and so does a child given below it.
+#[test]
+fn a_submenu_filed_in_a_given_child_stays_open_across_a_restate() {
+    let theme = theme();
+    let g = geom(&theme);
+    let mut chain = MenuChain::new();
+    open(&mut chain, APP, guest_model(), Point::new(100, 100), &g);
+    let _ = settle_on(&mut chain, 0, 0, &g);
+    let mut rows = AppMenu::EMPTY;
+    rows.push(AppMenuRow::Submenu {
+        label: label("Units"),
+        enabled: true,
+        symbol: AppMenuSymbol::Settings,
+        reason: AppMenuReason::EMPTY,
+    })
+    .expect("a submenu");
+    rows.push_under(
+        AppMenuRow::Item(AppMenuItem::unstated(id(4), label("Grads")).giving_its_child()),
+        0,
+    )
+    .expect("filed under it");
+    let gift = ChainModel::from_app_menu("", &rows, None);
+    chain.give_rows(&APP, id(1), &gift, &g).expect("given");
+    let _ = settle_on(&mut chain, 1, 0, &g);
+    assert_eq!(plates(&chain), 3, "the filed submenu is open");
+    let _ = settle_on(&mut chain, 2, 0, &g);
+    chain
+        .give_rows(&APP, id(4), &given_model(5), &g)
+        .expect("given below it");
+    assert_eq!(plates(&chain), 4);
+    let _ = said(&mut chain);
+
+    let restated = guest_rows("Calc", &[(1, "Info", true), (2, "Quit now", false)]);
+    assert_eq!(chain.restate(&APP, APP, restated, &g), Ok(true));
+    assert_eq!(plates(&chain), 4, "every plate below stays where it was");
+    assert!(said(&mut chain).is_empty(), "no child was let go");
+    assert_eq!(
+        chain.give_rows(&APP, id(4), &given_model(5), &g),
+        Ok(()),
+        "the deepest gift is still its row's to replace"
+    );
+}
+
+/// A gift whose row reuses an id the chain already shows would make a choice
+/// ambiguous, so it is refused and the chain left as it was; a replacement
+/// reusing the ids of the child it replaces is taken.
+#[test]
+fn a_gift_reusing_an_id_the_chain_shows_is_refused() {
+    let theme = theme();
+    let g = geom(&theme);
+    let mut chain = MenuChain::new();
+    open(&mut chain, APP, guest_model(), Point::new(100, 100), &g);
+    let _ = settle_on(&mut chain, 0, 0, &g);
+    assert_eq!(
+        chain.give_rows(&APP, id(1), &given_model(2), &g),
+        Err(GiftRefused::Ambiguous),
+        "the stated Quit row's id"
+    );
+    assert_eq!(
+        chain.give_rows(&APP, id(1), &given_model(1), &g),
+        Err(GiftRefused::Ambiguous),
+        "its own opener's id"
+    );
+    assert_eq!(plates(&chain), 1);
+    chain
+        .give_rows(&APP, id(1), &given_model(3), &g)
+        .expect("given");
+    chain
+        .give_rows(&APP, id(1), &given_model(3), &g)
+        .expect("a replacement may reuse what it replaces");
+    assert_eq!(plates(&chain), 2);
+    let _ = said(&mut chain);
+    let clashing = guest_rows("Calc", &[(1, "Info", true), (3, "Quit", false)]);
+    assert_eq!(chain.restate(&APP, APP, clashing, &g), Ok(true));
+    assert_eq!(
+        plates(&chain),
+        1,
+        "a restate taking a given row's id lets it go"
+    );
+    assert_eq!(said(&mut chain), [ChainAnswer::ChildLeft(id(1))]);
+}
+
+/// A quick-entry field open on a child its owner gave keeps what was typed
+/// into it across a restate of the stated rows, and commits it.
+#[test]
+fn a_field_on_a_given_plate_keeps_its_text_across_a_restate() {
+    let theme = theme();
+    let g = geom(&theme);
+    let mut chain = MenuChain::new();
+    open(&mut chain, APP, guest_model(), Point::new(100, 100), &g);
+    let _ = settle_on(&mut chain, 0, 0, &g);
+    let mut gift = ChainModel::new("");
+    gift.push(ChainRow::entry(
+        (id(3), id(4)),
+        ("old", 3..3),
+        None,
+        MenuItem::new("Name"),
+    ));
+    chain.give_rows(&APP, id(1), &gift, &g).expect("given");
+    let _ = settle_on(&mut chain, 1, 0, &g);
+    assert!(
+        chain
+            .surfaces()
+            .iter()
+            .any(|surface| surface.kind == SurfaceKind::Entry),
+        "the field opened"
+    );
+    let typed = InputEvent::KeyPressed {
+        key: Key::Char('x'),
+        modifiers: tairix_wm::Modifiers::default(),
+    };
+    let at = row_point(&chain, 1, 0, &g);
+    chain.handle(&typed, at, &g, 0);
+    let _ = said(&mut chain);
+
+    let restated = guest_rows("Calc", &[(1, "Info", true), (2, "Quit now", false)]);
+    assert_eq!(chain.restate(&APP, APP, restated, &g), Ok(true));
+    chain.handle(&key(NamedKey::Enter), at, &g, 0);
+    assert_eq!(
+        said(&mut chain),
+        [ChainAnswer::Ended(ChainOutcome::Entered(
+            id(4),
+            String::from("oldx")
+        ))]
+    );
+}
+
+/// A sweep across rows that give their children, routed as one batch, asks
+/// the owner only for the child of the row it ends on.
+#[test]
+fn a_sweep_across_giving_rows_asks_only_for_the_one_it_ends_on() {
+    let theme = theme();
+    let g = geom(&theme);
+    let mut chain = MenuChain::new();
+    let rows = [(1, "One", true), (2, "Two", true), (3, "Three", true)];
+    open(
+        &mut chain,
+        APP,
+        guest_rows("Calc", &rows),
+        Point::new(100, 100),
+        &g,
+    );
+    let _ = said(&mut chain);
+    for row in 0..3 {
+        let at = row_point(&chain, 0, row, &g);
+        chain.handle(&moved(at.x, at.y), at, &g, 0);
+    }
+    assert!(
+        chain.owes_answers(),
+        "the row it ends on is owed its asking"
+    );
+    assert_eq!(said(&mut chain), [ChainAnswer::ChildWanted(id(3))]);
+    assert!(!chain.owes_answers());
+    assert!(said(&mut chain).is_empty(), "asked once");
+}
+
+/// A submenu filed in the deepest child a chain hangs opens no plate past it.
+#[test]
+fn a_submenu_filed_in_the_deepest_given_child_opens_nothing_past_the_bound() {
+    let theme = theme();
+    let g = geom(&theme);
+    let mut chain = MenuChain::new();
+    open(&mut chain, APP, guest_model(), Point::new(10, 10), &g);
+    let mut filed = AppMenu::EMPTY;
+    filed
+        .push(AppMenuRow::Submenu {
+            label: label("Units"),
+            enabled: true,
+            symbol: AppMenuSymbol::Settings,
+            reason: AppMenuReason::EMPTY,
+        })
+        .expect("a submenu");
+    filed
+        .push_under(
+            AppMenuRow::Item(AppMenuItem::unstated(id(99), label("Grads"))),
+            0,
+        )
+        .expect("filed under it");
+    let filed = ChainModel::from_app_menu("", &filed, None);
+    let mut item = id(1);
+    for depth in 1..GIVEN_DEPTH_MOST {
+        let _ = settle_on(&mut chain, depth - 1, 0, &g);
+        let _ = said(&mut chain);
+        let deepest = depth + 1 == GIVEN_DEPTH_MOST;
+        let next = u16::try_from(10 + depth).expect("small");
+        let gift = if deepest {
+            filed.clone()
+        } else {
+            given_model(next)
+        };
+        chain.give_rows(&APP, item, &gift, &g).expect("given");
+        item = id(next);
+    }
+    assert_eq!(plates(&chain), GIVEN_DEPTH_MOST);
+    let _ = settle_on(&mut chain, GIVEN_DEPTH_MOST - 1, 0, &g);
+    assert_eq!(plates(&chain), GIVEN_DEPTH_MOST, "no plate past the bound");
 }

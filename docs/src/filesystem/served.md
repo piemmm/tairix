@@ -64,7 +64,10 @@ later call at once until it shows life again.
 
 A driver that batches commits (ARXFS, ext4) holds its open transaction in its
 own process, bounded by the machine's memory and its pressure band, and
-publishes it on its own commit timer. A descriptor's last release is handed
+publishes it on its own commit timer. A driver holding decoded state to make
+later reads cheaper — the archive driver's decoders and resume places — gives
+back what the band no longer leaves it when its process is told the band
+changed (`FilesystemRead::relieve`). A descriptor's last release is handed
 over by the next operation on the volume, the close that dropped it, or a
 sync, which hands them over before it flushes; never by the kernel's
 write-back flusher, which serves every volume and so never waits on a

@@ -106,10 +106,11 @@ mod program {
     };
     use tairix_abi::time::{WallTimeState, NANOS_PER_SEC_U64};
     use tairix_abi::window_ipc::LandingStep;
+    use tairix_abi::window_ipc::MenuOwner;
     use tairix_abi::window_ipc::{
         event_endpoint_for, AlertSeverity, AlertSpec, AuthorisedOutcome, DocumentName,
         DocumentsRefusal, DragItems, MenuOutcome, PointerAction, PreviewOutcome, ScrollAxis,
-        WindowEvent, WINDOW_ENDPOINT, WINDOW_MAX_REQUEST,
+        SlotPress, WindowEvent, WINDOW_ENDPOINT, WINDOW_MAX_REQUEST,
     };
     use tairix_abi::{
         CapabilityId, Errno, FdWire, Notice, NoticeTopic, Origin, ProcId, WaitFlags, WaitSetOp,
@@ -205,12 +206,12 @@ mod program {
         Routed, SaveEnd, SaveOffer, SaverContext, SaverEnd, SaverLaunch, SaverLauncher, SaverSetup,
         ScreenFade, ScreenLock, Screensaver, Seat, SeatDrain, SeatEventReader, SeatInputChannel,
         SeatRouter, SeatWake, SessionFileReader, SessionPicker, SessionWindows, ShellWindowHost,
-        SizedRecord, SlideWant, SlotAnswer, SoundCall, SwitchboardMailbox, SwitchboardOutcome,
-        SwitchboardServe, Timed, Trial, TrialEnd, TrialOutcome, Typing, UnlockAnswer, UnlockAsk,
-        WallpaperDesk, WallpaperJob, WallpaperService, WallpaperSource, WindowUnder, APP_ATTACH,
-        APP_BAR_SETTLED, APP_BAR_SETTLED_MESSAGE, APP_BAR_SLOT_SHOWN, APP_BAR_SLOT_SHOWN_MESSAGE,
-        CONTENT_RELEASED, CONTENT_RELEASED_MESSAGE, DESKTOP_RESIZED, DESKTOP_RESIZED_MESSAGE,
-        DESKTOP_RESTYLED, DESKTOP_RESTYLED_MESSAGE, ELEVATE_PROMPT_SHOWN,
+        SizedRecord, SlideWant, SlotAnswer, SlotKey, SoundCall, SwitchboardMailbox,
+        SwitchboardOutcome, SwitchboardServe, Timed, Trial, TrialEnd, TrialOutcome, Typing,
+        UnlockAnswer, UnlockAsk, WallpaperDesk, WallpaperJob, WallpaperService, WallpaperSource,
+        WindowUnder, APP_ATTACH, APP_BAR_SETTLED, APP_BAR_SETTLED_MESSAGE, APP_BAR_SLOT_SHOWN,
+        APP_BAR_SLOT_SHOWN_MESSAGE, CONTENT_RELEASED, CONTENT_RELEASED_MESSAGE, DESKTOP_RESIZED,
+        DESKTOP_RESIZED_MESSAGE, DESKTOP_RESTYLED, DESKTOP_RESTYLED_MESSAGE, ELEVATE_PROMPT_SHOWN,
         ELEVATE_PROMPT_SHOWN_MESSAGE, FILES_LABEL, LAYER_FEEDS, LAYER_FEEDS_RESUMED_MESSAGE,
         LAYER_FEEDS_STOPPED_MESSAGE, LAYER_OPENED, LAYER_OPENED_MESSAGE, LAYER_REFUSED,
         LAYER_REFUSED_MESSAGE, LAYER_RETIRED, LAYER_RETIRED_MESSAGE, LIBRARY_SHOWN,
@@ -1870,7 +1871,14 @@ mod program {
         );
         menu.report_newly_shown(|owner| {
             let owner = match owner {
-                ChainOwner::Window { .. } => "window",
+                ChainOwner::App {
+                    owner: MenuOwner::Window(_),
+                    ..
+                } => "window",
+                ChainOwner::App {
+                    owner: MenuOwner::Slot(_),
+                    ..
+                } => "slot",
                 ChainOwner::Backdrop { .. } => "backdrop",
                 ChainOwner::Picker { .. } => "picker",
                 ChainOwner::Bar(_) => "bar",
@@ -4594,6 +4602,38 @@ mod program {
                     shell.present_desktop(&mut compositor, &desktop);
                 }
             }
+            // A rest that settled a crossing, a request that displaced or ended
+            // a chain, and a mode moved under one each leave an answer no event
+            // carries, so what the chain owes is delivered before the loop
+            // sleeps. A chain displaced by a request is dismissed, never
+            // chosen, so nothing lands in the bar's answer sink here.
+            menu.settle_mode(&chain_geometry(shell.session(), &compositor));
+            if menu.owes_answers() {
+                answer_menu_chain(
+                    &mut menu,
+                    &mut shell,
+                    &mut compositor,
+                    &mut windows,
+                    &mut server,
+                    &mut sink,
+                    &mut picker,
+                    &mut apps.service,
+                    &identity,
+                    &mut DesktopMenuDesk {
+                        pinboard: &mut pinboard,
+                        wallpapers: &wallpapers,
+                        publisher: &publisher,
+                        catalogs: &catalogs,
+                        files: &listings,
+                        desktop: &mut desktop,
+                        launched: &mut launched,
+                        programs: &mut programs,
+                        answered: &mut answered,
+                        capture: &mut capture,
+                    },
+                    tairix_rt::clock_get(),
+                );
+            }
             recorder.watch();
             let timeout_ns = {
                 let now_ns = tairix_rt::clock_get();
@@ -5078,38 +5118,11 @@ mod program {
                         &mut menu,
                     );
                     // A chain this pass brought up has to reach the screen,
-                    // and one it displaced has to be answered. Both run here
-                    // rather than in the bridge, for the reason the identity
-                    // pass above does: the engine holds the borrow the
-                    // delivery needs while a request is being served.
-                    // A chain displaced here is dismissed, never chosen — a
-                    // row is chosen only where a seat event reaches the chain,
-                    // which is the seat's own drain — so nothing lands in the
-                    // bar's answer sink for this branch to route.
-                    answer_menu_chain(
-                        &mut menu,
-                        &mut shell,
-                        &mut compositor,
-                        &mut windows,
-                        &mut server,
-                        &mut sink,
-                        &mut picker,
-                        &mut apps.service,
-                        &identity,
-                        &mut DesktopMenuDesk {
-                            pinboard: &mut pinboard,
-                            wallpapers: &wallpapers,
-                            publisher: &publisher,
-                            catalogs: &catalogs,
-                            files: &listings,
-                            desktop: &mut desktop,
-                            launched: &mut launched,
-                            programs: &mut programs,
-                            answered: &mut answered,
-                            capture: &mut capture,
-                        },
-                        tairix_rt::clock_get(),
-                    );
+                    // here rather than in the bridge, for the reason the
+                    // identity pass above does: the engine holds the borrow
+                    // while a request is being served. What a chain it
+                    // displaced or ended is owed goes before the loop sleeps.
+                    present_menu_chain(&mut menu, &mut shell, &mut compositor, &windows);
                 }
             } else if token == NOTIFY_TOKEN {
                 // Serve a pending notification request: attest the producer
@@ -11982,12 +11995,13 @@ mod program {
         for (owner, answer) in menu.take_answers() {
             // A total match, so a third kind of owner cannot silently be
             // answered as the desktop's own.
-            let (window_id, open_id, revision) = match owner {
-                ChainOwner::Window {
-                    window_id,
+            let (client, chain_owner, open_id, revision) = match owner {
+                ChainOwner::App {
+                    client,
+                    owner,
                     open_id,
                     revision,
-                } => (window_id, open_id, revision),
+                } => (client, owner, open_id, revision),
                 ChainOwner::Backdrop { on_icon } => {
                     let refused = answer_backdrop_menu(
                         &answer,
@@ -12031,48 +12045,80 @@ mod program {
                     continue;
                 }
             };
-            let event = match answer {
-                ChainAnswer::Repeated(item) => WindowEvent::MenuChosen {
-                    window_id,
-                    open_id,
-                    revision,
-                    item,
-                },
-                ChainAnswer::Ended(outcome) => WindowEvent::MenuClosed {
-                    window_id,
-                    open_id,
-                    revision,
-                    outcome: match outcome {
-                        ChainOutcome::Chosen(item) => MenuOutcome::Chosen(item),
-                        // The text is wider than the one fixed event frame,
-                        // so the answer names the field and the engine holds
-                        // the text for the application to pull. Recorded
-                        // *before* the answer goes out, so a pull cannot
-                        // arrive ahead of what it asks for; a refusal to
-                        // record leaves the gesture a dismissal rather than an
-                        // answer naming a text nobody holds.
-                        ChainOutcome::Entered(entry, text) => {
-                            match server.record_menu_text(window_id, open_id, &text) {
-                                Ok(()) => MenuOutcome::Entered(entry),
-                                Err(err) => {
-                                    app::report(
-                                        APP_NAME,
-                                        format_args!("menu text refused ({err:?})"),
-                                    );
-                                    MenuOutcome::Dismissed
-                                }
-                            }
-                        }
-                        ChainOutcome::Dismissed => MenuOutcome::Dismissed,
-                        ChainOutcome::Refused(reason) => MenuOutcome::Refused(reason),
-                    },
-                },
-            };
-            deliver(
-                server, sink, shell, compositor, windows, picker, apps, menu, &event,
-            );
+            let event = app_chain_event((client, chain_owner, open_id, revision), answer, server);
+            match chain_owner {
+                MenuOwner::Window(_) => {
+                    deliver(
+                        server, sink, shell, compositor, windows, picker, apps, menu, &event,
+                    );
+                }
+                // A slot's chain is answered to its host where the slot's
+                // presses go; a slot withdrawn since takes nothing.
+                MenuOwner::Slot(slot_id) => {
+                    if server.presents_slot(client, slot_id)
+                        && server.deliver_slot_menu_event(sink, client, &event)
+                            == Err(Errno::NotFound)
+                    {
+                        drop_departed(
+                            client, server, shell, compositor, windows, picker, apps, menu,
+                        );
+                    }
+                }
+            }
         }
         present_menu_chain(menu, shell, compositor, windows);
+    }
+
+    /// The event that tells `client` what became of its chain for `owner`,
+    /// `open_id`, of `revision`: a quick-entry field's text held by the
+    /// engine for it to take first, a commit nobody could hold being no
+    /// answer naming a text.
+    fn app_chain_event(
+        (client, chain_owner, open_id, revision): (ProcId, MenuOwner, u64, u32),
+        answer: ChainAnswer,
+        server: &mut WindowServer<RtShmMapper>,
+    ) -> WindowEvent {
+        match answer {
+            ChainAnswer::Repeated(item) => WindowEvent::MenuChosen {
+                owner: chain_owner,
+                open_id,
+                revision,
+                item,
+            },
+            ChainAnswer::ChildWanted(item) => WindowEvent::MenuChildWanted {
+                owner: chain_owner,
+                open_id,
+                revision,
+                item,
+            },
+            ChainAnswer::ChildLeft(item) => WindowEvent::MenuChildLeft {
+                owner: chain_owner,
+                open_id,
+                revision,
+                item,
+            },
+            ChainAnswer::Ended(outcome) => WindowEvent::MenuClosed {
+                owner: chain_owner,
+                open_id,
+                revision,
+                outcome: match outcome {
+                    ChainOutcome::Chosen(item) => MenuOutcome::Chosen(item),
+                    // Held before the answer goes out, so a pull cannot arrive
+                    // ahead of it; a text nobody could hold leaves a dismissal.
+                    ChainOutcome::Entered(entry, text) => {
+                        match server.record_menu_text((client, chain_owner), open_id, &text) {
+                            Ok(()) => MenuOutcome::Entered(entry),
+                            Err(err) => {
+                                app::report(APP_NAME, format_args!("menu text refused ({err:?})"));
+                                MenuOutcome::Dismissed
+                            }
+                        }
+                    }
+                    ChainOutcome::Dismissed => MenuOutcome::Dismissed,
+                    ChainOutcome::Refused(reason) => MenuOutcome::Refused(reason),
+                },
+            },
+        }
     }
 
     /// Answer one of the **icon bar's** own chains in process: read the chosen
@@ -12101,7 +12147,9 @@ mod program {
             ChainAnswer::Ended(ChainOutcome::Entered(item, text)) => {
                 subject.entered(*item, text.clone())
             }
-            ChainAnswer::Ended(ChainOutcome::Dismissed) => return,
+            ChainAnswer::Ended(ChainOutcome::Dismissed)
+            | ChainAnswer::ChildWanted(_)
+            | ChainAnswer::ChildLeft(_) => return,
             ChainAnswer::Ended(ChainOutcome::Refused(reason)) => {
                 app::report(APP_NAME, format_args!("no bar menu ({reason:?})"));
                 return;
@@ -12167,6 +12215,7 @@ mod program {
         let outcome = match answer {
             ChainAnswer::Repeated(item) => &ChainOutcome::Chosen(*item),
             ChainAnswer::Ended(outcome) => outcome,
+            ChainAnswer::ChildWanted(_) | ChainAnswer::ChildLeft(_) => return None,
         };
         let (acted, refresh) = match outcome {
             ChainOutcome::Chosen(item) => {
@@ -12220,8 +12269,6 @@ mod program {
         applied.err()
     }
 
-    /// Reconcile the compositor against the chain, resolving the owner's and
-    /// the attached window's compositor windows the session holds.
     /// Serve what a pointer at rest is owed and no event says: a tip whose
     /// dwell has elapsed, and a crossed menu row rested on until it chose.
     /// Run ahead of both of the loop's presents, so a client that keeps the
@@ -12241,6 +12288,8 @@ mod program {
         }
     }
 
+    /// Reconcile the compositor against the chain, resolving the owner's and
+    /// the lent window's compositor windows the session holds.
     fn present_menu_chain(
         menu: &mut MenuChain,
         shell: &mut DesktopShell,
@@ -12254,6 +12303,10 @@ mod program {
             // once more, now over an empty list.
             let _ = shell.present_menu_chain(compositor, menu, owner);
         }
+        let lent = menu
+            .lent_window()
+            .and_then(|(window_id, rect)| Some((windows.wm_id(window_id)?, rect.origin)));
+        shell.lend_to_chain(compositor, lent);
         // The chain's own presentation declared or withdrew the hovered row's
         // explanation; this raises the plate above the surfaces it explains.
         shell.present_tooltip(compositor);
@@ -12443,7 +12496,7 @@ mod program {
         identity: &RtWindowIdentity,
         bundles: &BundleIndex,
     ) {
-        let owners = window_owners(shell, server, windows);
+        let owners = window_owners(&apps.service, shell, server, windows);
         // Attested rather than looked up in what the desktop launched: a
         // viewer the file manager spawned, or a program started from a shell,
         // is the same application either way.
@@ -12478,21 +12531,25 @@ mod program {
         shell.warm_icon_artwork(compositor);
     }
 
-    /// Every live served window as `(attested owner, task)`, in the order
-    /// the windows opened.
+    /// Every live served window as `(the slot it is shown under, task)`, in
+    /// the order the windows opened.
     ///
     /// The window-channel ids the engine mints rise with each open, so
     /// walking them in id order is walking the windows in the order they
     /// opened. A window the taskbar does not track as a task (a popup) has
     /// nothing to group.
     fn window_owners(
+        service: &AppBarService,
         shell: &DesktopShell,
         server: &WindowServer<RtShmMapper>,
         windows: &SessionWindows,
-    ) -> alloc::vec::Vec<(tairix_abi::ProcId, TaskId)> {
+    ) -> alloc::vec::Vec<(SlotKey, TaskId)> {
         windows
             .served()
-            .filter_map(|(ipc, wm)| Some((server.owner_of(ipc)?, shell.tasks().task_for(wm)?)))
+            .filter_map(|(ipc, wm)| {
+                let owner = server.owner_of(ipc)?;
+                Some((service.window_slot(owner, ipc), shell.tasks().task_for(wm)?))
+            })
             .collect()
     }
 
@@ -12507,17 +12564,23 @@ mod program {
         server: &WindowServer<RtShmMapper>,
         windows: &SessionWindows,
     ) -> bool {
-        let held: alloc::vec::Vec<(tairix_abi::ProcId, TaskId)> = apps
+        let held: alloc::vec::Vec<(SlotKey, TaskId)> = apps
             .strip
             .iter()
-            .flat_map(|group| group.windows.iter().map(move |&task| (group.owner, task)))
+            .flat_map(|group| {
+                let key = SlotKey {
+                    owner: group.owner,
+                    hosted: group.hosted,
+                };
+                group.windows.iter().map(move |&task| (key, task))
+            })
             .collect();
         // A window whose application the bar deliberately shows no slot for
         // is absent from the strip by design, not because the strip aged.
-        let mut sorted: alloc::vec::Vec<(tairix_abi::ProcId, TaskId)> =
-            window_owners(shell, server, windows)
+        let mut sorted: alloc::vec::Vec<(SlotKey, TaskId)> =
+            window_owners(&apps.service, shell, server, windows)
                 .into_iter()
-                .filter(|&(owner, _)| !apps.service.is_iconless(owner))
+                .filter(|&(key, _)| !apps.service.is_iconless(key.owner))
                 .collect();
         sorted.sort_unstable();
         let mut held = held;
@@ -13446,6 +13509,19 @@ mod program {
                         picker,
                         menu,
                         &WindowEvent::AppBarDefault,
+                    );
+                }
+            }
+            ShellOutcome::Taskbar(TaskbarResponse::HostedPress { app, press }) => {
+                // A guest's slot: what the press means is its host's to say.
+                if let Some((owner, Some(slot))) =
+                    apps.strip.get(app).map(|group| (group.owner, group.hosted))
+                {
+                    relay_hosted_press(
+                        apps,
+                        ((owner, slot), press),
+                        (server, sink),
+                        (shell, compositor, windows, picker, menu),
                     );
                 }
             }
@@ -14734,27 +14810,56 @@ mod program {
         if let Err(Errno::NotFound) = server.deliver_app_event(sink, owner, event, activation) {
             // The declaration is gone with the process: its windows go too,
             // exactly as a refused window-scoped send tears them down.
-            let mut bridge = ShellWindowHost {
+            drop_departed(
+                owner,
+                server,
                 shell,
                 compositor,
                 windows,
                 picker,
-                apps: &mut apps.service,
+                &mut apps.service,
                 menu,
-                // This bridge tears windows down and never serves an
-                // `OpenMenu`, so it cannot vouch for the seat and says so.
-                seat_held: true,
-                screensaver: None,
-                relay: &mut RtDocumentRelay,
-                wallpapers: &mut NoGallery,
-                cursor_sets: &[],
-                clipboard: &mut tairix_desktop_session::clipboard::NoClipboard,
-                authorise: None,
-                documents: &mut NoDocuments,
-                riscos: &mut NoRiscOs::default(),
-                manifests: &BundleIndex::new(),
-            };
-            server.client_exited(&mut bridge, owner);
+            );
+        }
+    }
+
+    /// Relay a press on `owner`'s guest slot `slot` to its host, as declared
+    /// last; a slot its host has just withdrawn takes the press nowhere, and
+    /// one whose host's mailbox is gone takes the host's windows down with it.
+    fn relay_hosted_press<S: DirectorySource, F: PickSources<S>>(
+        apps: &mut AppBarPanel,
+        ((owner, slot), press): ((ProcId, u64), SlotPress),
+        (server, sink): (&mut WindowServer<RtShmMapper>, &mut RtEventSink),
+        (shell, compositor, windows, picker, menu): (
+            &mut DesktopShell,
+            &mut Compositor,
+            &mut SessionWindows,
+            &mut SessionPicker<S, F>,
+            &mut MenuChain,
+        ),
+    ) {
+        let Some(revision) = apps.service.hosted_revision(owner, slot) else {
+            return;
+        };
+        let activation = Activation::Granted {
+            focus: windows.focused(shell),
+        };
+        match server.deliver_slot_press(sink, (owner, slot), press, revision, activation) {
+            Ok(()) => {}
+            Err(Errno::NotFound) if server.presents_slot(owner, slot) => drop_departed(
+                owner,
+                server,
+                shell,
+                compositor,
+                windows,
+                picker,
+                &mut apps.service,
+                menu,
+            ),
+            Err(err) => app::report(
+                APP_NAME,
+                format_args!("a press on a hosted slot was not delivered ({err})"),
+            ),
         }
     }
 

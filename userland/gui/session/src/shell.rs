@@ -84,7 +84,7 @@ use crate::desktop::Desktop;
 use crate::fade::BackdropFade;
 use crate::input::{SessionInputResponse, SessionInputRouter};
 use crate::keyboard::{KeyInputChannel, KeyboardInputSource};
-use crate::menu::{resolve_chain_icons, MenuChain, SurfaceKind};
+use crate::menu::{resolve_chain_icons, ChainAction, MenuChain, SurfaceKind};
 use crate::notify::{is_own_component, producer_of, NotifySources};
 use crate::presenter::TaskbarPresenter;
 use crate::session::DesktopSession;
@@ -237,6 +237,15 @@ struct SettingsAsked {
     savers_unshown: bool,
 }
 
+/// A window lent to the menu chain as a row's child: where it stands, and
+/// the window that held the keyboard when it was lent.
+#[derive(Clone, Copy, Debug)]
+struct LentChild {
+    window: WindowId,
+    at: Point,
+    focused: Option<WindowId>,
+}
+
 /// The desktop session frontend: the session state, the input router, the
 /// taskbar presenter, and the taskbar renderer, driven by an [`InputSource`].
 ///
@@ -307,6 +316,8 @@ pub struct DesktopShell {
     /// The owner window those surfaces were opened under, so a chain that
     /// displaced another under a different owner cannot inherit them.
     menu_owner: Option<WindowId>,
+    /// The application window the chain has been lent as a row's child.
+    lent: Option<LentChild>,
     /// The hover window picker's thumbnails, scaled a window at a time while
     /// the pointer rests out the picker's opening dwell.
     thumbs: WindowThumbnails,
@@ -515,6 +526,7 @@ impl DesktopShell {
             backdrop_fade: BackdropFade::default(),
             menu_windows: Vec::new(),
             menu_owner: None,
+            lent: None,
             tip: SeatTooltip::new(),
             tip_window: None,
             aids: PointerAids::new(),
@@ -2044,8 +2056,10 @@ impl DesktopShell {
     /// clipboard chord reaches an open quick-entry field through `clipboard`.
     ///
     /// Motion alone still reaches the shell, so the tracked pointer and the
-    /// cursor stay in step; its outcome is dropped, and nothing else the chain
-    /// takes reaches the shell at all.
+    /// cursor stay in step; its outcome is dropped. What the chain answers is
+    /// its lent window's reaches it as the seat routes any event, and that
+    /// outcome is the embedder's to carry out; nothing else the chain takes
+    /// reaches the shell at all.
     pub fn route_to_chain(
         &mut self,
         compositor: &mut Compositor,
@@ -2053,18 +2067,68 @@ impl DesktopShell {
         event: &InputEvent,
         clipboard: &mut dyn TextClipboard,
         now_ns: u64,
-    ) {
-        if matches!(event, InputEvent::PointerMoved { .. }) {
-            let _ = self.apply(*event, compositor, now_ns);
-        }
+    ) -> Option<ShellOutcome> {
+        let moved = matches!(event, InputEvent::PointerMoved { .. });
+        let applied = moved.then(|| self.apply(*event, compositor, now_ns));
         let geom = chain_geometry(&self.session, compositor);
         if let InputEvent::KeyPressed { key, modifiers } = event {
             let chord = ClipboardChord::of(*key, *modifiers);
             if chord.is_some_and(|chord| chain.entry_chord(chord, clipboard, &geom).is_some()) {
+                return None;
+            }
+        }
+        if chain.handle(event, self.router.pointer(), &geom, now_ns) != ChainAction::Lent {
+            return None;
+        }
+        Some(match applied {
+            Some(outcome) => outcome,
+            None => self.apply(*event, compositor, now_ns),
+        })
+    }
+
+    /// Lend `window` to the chain as a row's child, standing with its top
+    /// left at `at` in front of every window and holding the keyboard; none,
+    /// to take back the window last lent, out of sight until its owner shows
+    /// it again.
+    pub fn lend_to_chain(&mut self, compositor: &mut Compositor, lent: Option<(WindowId, Point)>) {
+        if let (Some(held), Some((window, at))) = (self.lent.as_mut(), lent) {
+            if held.window == window {
+                if held.at != at {
+                    held.at = at;
+                    compositor.move_window(window, at);
+                }
                 return;
             }
         }
-        let _ = chain.handle(event, self.router.pointer(), &geom, now_ns);
+        if let Some(was) = self.lent.take() {
+            compositor.set_visible(was.window, false);
+            // The keyboard goes back where the lend took it from.
+            if self.router.focused() == Some(was.window) {
+                let back = was
+                    .focused
+                    .is_some_and(|before| self.router.focus(before, compositor));
+                if !back {
+                    self.router.unfocus();
+                }
+                self.follow_focus(compositor);
+            }
+        }
+        let Some((window, at)) = lent else {
+            return;
+        };
+        let focused = self.router.focused();
+        compositor.move_window(window, at);
+        compositor.set_visible(window, true);
+        compositor.raise(window);
+        if focused != Some(window) {
+            self.router.focus(window, compositor);
+            self.follow_focus(compositor);
+        }
+        self.lent = Some(LentChild {
+            window,
+            at,
+            focused: focused.filter(|&before| before != window),
+        });
     }
 
     /// Let `chain` settle a crossing, or stop drawing a row as just chosen,

@@ -126,7 +126,7 @@ use tairix_abi::users_admin::{
 };
 use tairix_abi::window_ipc::{
     decode_authorised_output_reply, encode_authorised_output_reply, AuthorisedOutcome,
-    DocumentsRefusal, SystemTask, WINDOW_AUTHORISED_OUTPUT_REPLY_MAX,
+    DocumentsRefusal, MenuAnchor, MenuOwner, SystemTask, WINDOW_AUTHORISED_OUTPUT_REPLY_MAX,
 };
 use tairix_abi::window_ipc::{
     decode_clipboard_reply, decode_connect_reply, decode_cursor_sets_reply, decode_drag_spot_reply,
@@ -3832,6 +3832,7 @@ fn window_request_seeds() -> std::vec::Vec<WindowRequest> {
     seeds.extend(begin_drag_seeds());
     seeds.extend(drop_landing_seeds());
     seeds.extend(window_request_riscos_seeds());
+    seeds.extend(window_request_hosted_seeds());
     seeds.extend(window_request_alert_seeds());
     seeds.push(view_resize_seed());
     seeds
@@ -4120,6 +4121,54 @@ fn window_request_file_seeds() -> [WindowRequest; 3] {
     ]
 }
 
+/// Every chain request in its slot form, a given child of each kind, and an
+/// owner's end of its own chain.
+fn chain_request_seeds() -> std::vec::Vec<WindowRequest> {
+    std::vec![
+        WindowRequest::OpenMenu {
+            anchor: MenuAnchor::Slot {
+                slot_id: 0x0003_0000_0001,
+            },
+            open_id: tairix_abi::window_ipc::object_id(4, 6),
+            menu: fuzz_menu(AppMenu::titled(
+                AppMenuLabel::new("SciCalc").expect("a valid title"),
+            )),
+        },
+        WindowRequest::RestateMenu {
+            owner: MenuOwner::Slot(0x0003_0000_0001),
+            open_id: tairix_abi::window_ipc::object_id(4, 6),
+            revision: 2,
+            menu: fuzz_menu(AppMenu::EMPTY),
+        },
+        WindowRequest::TakeMenuText {
+            owner: MenuOwner::Slot(0x0003_0000_0001),
+            open_id: 11,
+        },
+        WindowRequest::GiveMenuChild {
+            owner: MenuOwner::Window(3),
+            open_id: 11,
+            item: AppMenuItemId::new(1).expect("a valid id"),
+            child: tairix_abi::window_ipc::MenuChild::Rows(fuzz_menu(AppMenu::titled(
+                AppMenuLabel::new("Sub").expect("a valid title"),
+            ))),
+        },
+        WindowRequest::GiveMenuChild {
+            owner: MenuOwner::Slot(0x0003_0000_0001),
+            open_id: 11,
+            item: AppMenuItemId::new(1).expect("a valid id"),
+            child: tairix_abi::window_ipc::MenuChild::Window(7),
+        },
+        WindowRequest::EndMenu {
+            owner: MenuOwner::Window(3),
+            open_id: 11,
+        },
+        WindowRequest::EndMenu {
+            owner: MenuOwner::Slot(0x0003_0000_0001),
+            open_id: 11,
+        },
+    ]
+}
+
 /// The seeds carrying variable-width text — a menu, a hand-over path, a
 /// tooltip — in their narrowest and widest forms, so a flip lands on each
 /// length prefix.
@@ -4166,15 +4215,17 @@ fn window_request_text_seeds() -> std::vec::Vec<WindowRequest> {
             location: 0,
         },
         WindowRequest::OpenMenu {
-            window_id: 3,
+            anchor: MenuAnchor::Window {
+                window_id: 3,
+                region: WindowRegion::new(-12, 40, 96, 20).expect("a representable anchor")
+            },
             open_id: tairix_abi::window_ipc::object_id(4, 6),
-            anchor: WindowRegion::new(-12, 40, 96, 20).expect("a representable anchor"),
             menu: fuzz_menu(AppMenu::titled(
                 AppMenuLabel::new("Edit").expect("a valid title"),
             )),
         },
         WindowRequest::RestateMenu {
-            window_id: 3,
+            owner: MenuOwner::Window(3),
             open_id: tairix_abi::window_ipc::object_id(4, 6),
             revision: 2,
             menu: fuzz_menu(AppMenu::titled(
@@ -4184,7 +4235,7 @@ fn window_request_text_seeds() -> std::vec::Vec<WindowRequest> {
         WindowRequest::TakeOpenTarget,
         WindowRequest::OpenTargetsTaken,
         WindowRequest::TakeMenuText {
-            window_id: 3,
+            owner: MenuOwner::Window(3),
             open_id: 11,
         },
         WindowRequest::TakeAppBarText {
@@ -4275,6 +4326,46 @@ fn window_request_riscos_seeds() -> std::vec::Vec<WindowRequest> {
             },
         },
     ]
+}
+
+/// The hosted-slot operations: the smallest and the largest picture, a
+/// window shown under a slot and under its host's own, and a withdrawal;
+/// then every chain request, which a host's slot menus are made of.
+fn window_request_hosted_seeds() -> std::vec::Vec<WindowRequest> {
+    let slot = |side: u32| {
+        WindowRequest::SetHostedSlot(tairix_abi::window_ipc::HostedSlot {
+            slot_id: tairix_abi::window_ipc::object_id(4, 9),
+            event_endpoint: 0x900d,
+            label: WindowTitle::new("SciCalc").expect("a valid label"),
+            picture: tairix_abi::window_ipc::SlotPicture {
+                shm_handle: 7,
+                width_px: side,
+                height_px: side,
+                stride_bytes: side * 4,
+                format: DisplayFormat::Bgra8888,
+            },
+            place: 1,
+            revision: 3,
+        })
+    };
+    std::vec![
+        slot(1),
+        slot(tairix_abi::window_ipc::HOSTED_SLOT_PICTURE_MAX_SIDE),
+        WindowRequest::SetWindowSlot {
+            window_id: 3,
+            slot_id: tairix_abi::window_ipc::object_id(4, 9),
+        },
+        WindowRequest::SetWindowSlot {
+            window_id: 3,
+            slot_id: 0,
+        },
+        WindowRequest::RemoveHostedSlot {
+            slot_id: tairix_abi::window_ipc::object_id(4, 9),
+        },
+    ]
+    .into_iter()
+    .chain(chain_request_seeds())
+    .collect()
 }
 
 /// The alert operations: the narrowest open, the widest of four answers with a
@@ -4520,6 +4611,16 @@ fn fuzz_menu(mut menu: AppMenu) -> AppMenu {
         .with_icon_asset(IconAsset::new("disk-usb").expect("a valid asset id")),
     ))
     .expect("room for the volume row");
+    // A row stating no function whose child its owner gives as it is
+    // reached: a hosted environment's.
+    menu.push(AppMenuRow::Item(
+        AppMenuItem::unstated(
+            AppMenuItemId::new(12).expect("a valid id"),
+            AppMenuLabel::new("Info").expect("a valid label"),
+        )
+        .giving_its_child(),
+    ))
+    .expect("room for the guest's row");
     menu
 }
 
@@ -4619,7 +4720,21 @@ fn seeded_window_events() -> Vec<[u8; WindowEvent::WIRE_LEN]> {
     ];
     events.extend(seeded_transfer_events());
     events.extend(seeded_placement_events());
+    events.extend(seeded_hosted_events());
     events
+}
+
+/// A press of each button on a hosted slot.
+fn seeded_hosted_events() -> [[u8; WindowEvent::WIRE_LEN]; 3] {
+    use tairix_abi::window_ipc::SlotPress;
+    [SlotPress::Primary, SlotPress::Secondary, SlotPress::Middle].map(|press| {
+        WindowEvent::HostedSlotPressed {
+            slot_id: 9,
+            press,
+            revision: 2,
+        }
+        .to_le_bytes()
+    })
 }
 
 /// The events that tell a window where the desktop put it, or ask it to
@@ -4785,7 +4900,7 @@ fn structured_menu_outcome_inputs_with_corrupted_fields_never_panic() {
     ];
     for outcome in outcomes {
         let mut base = WindowEvent::MenuClosed {
-            window_id: 4,
+            owner: MenuOwner::Window(4),
             open_id: 11,
             revision: 3,
             outcome,
@@ -4793,14 +4908,41 @@ fn structured_menu_outcome_inputs_with_corrupted_fields_never_panic() {
         .to_le_bytes();
         each_bit_flipped(&mut base, exercise);
     }
-    let mut kept = WindowEvent::MenuChosen {
-        window_id: 4,
-        open_id: 11,
-        revision: 3,
-        item: AppMenuItemId::new(7).expect("a valid id"),
+    let item = AppMenuItemId::new(7).expect("a valid id");
+    for owner in [MenuOwner::Window(4), MenuOwner::Slot(0x0003_0000_0002)] {
+        let mut closed = WindowEvent::MenuClosed {
+            owner,
+            open_id: 11,
+            revision: 3,
+            outcome: MenuOutcome::Chosen(item),
+        }
+        .to_le_bytes();
+        each_bit_flipped(&mut closed, exercise);
+        for mut asked in [
+            WindowEvent::MenuChosen {
+                owner,
+                open_id: 11,
+                revision: 3,
+                item,
+            },
+            WindowEvent::MenuChildWanted {
+                owner,
+                open_id: 11,
+                revision: 3,
+                item,
+            },
+            WindowEvent::MenuChildLeft {
+                owner,
+                open_id: 11,
+                revision: 3,
+                item,
+            },
+        ]
+        .map(|event| event.to_le_bytes())
+        {
+            each_bit_flipped(&mut asked, exercise);
+        }
     }
-    .to_le_bytes();
-    each_bit_flipped(&mut kept, exercise);
 }
 
 #[test]

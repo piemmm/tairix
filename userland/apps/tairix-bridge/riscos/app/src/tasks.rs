@@ -232,6 +232,17 @@ impl Tasks {
         self.restate_buttons();
     }
 
+    /// The name `context`'s Wimp task gave itself: none for a context that
+    /// runs none.
+    #[must_use]
+    pub fn name_of(&self, context: Context) -> Option<&str> {
+        self.listed
+            .iter()
+            .find(|task| task.context == context)?
+            .name
+            .as_deref()
+    }
+
     /// `context` now runs the Wimp task named `name`, or, for none, no task.
     pub fn named(&mut self, context: Context, name: Option<String>) {
         if let Some(task) = self.task_mut(context) {

@@ -51,6 +51,11 @@ pub mod handle {
     pub const NONE: u32 = u32::MAX;
     /// As the window to open behind, behind every window.
     pub const BACKMOST: u32 = u32::MAX - 1;
+    /// The icon bar's right side in a window's place, where an icon is put.
+    pub const BAR_RIGHT: u32 = u32::MAX;
+    /// Its left side: where an icon is put, and the window a click on any
+    /// of its icons names.
+    pub const BAR_LEFT: u32 = u32::MAX - 1;
 }
 
 /// A window block's flags, and the state the Wimp keeps in them.

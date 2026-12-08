@@ -36,7 +36,7 @@ const WORK_OUT: u32 = u32::MAX;
 /// A window's flag asking for the keys no window takes.
 const HOT_KEYS: u32 = 1 << 12;
 /// The terminator the Wimp writes after a writable icon's text.
-const TERMINATOR: u8 = 13;
+pub(crate) const TERMINATOR: u8 = 13;
 
 /// Where the caret is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,7 +246,7 @@ fn text_of(os: &mut Os<'_>, held: &Icon) -> Result<Option<Vec<u8>>, Fail> {
 /// The most text writable icon `held` takes: its buffer's size less its
 /// terminator, no more than the Wimp edits; none for one whose text is not
 /// in a buffer of its own.
-fn room_of(held: &Icon) -> Option<usize> {
+pub(crate) fn room_of(held: &Icon) -> Option<usize> {
     (held.flags & flag::INDIRECTED != 0).then(|| {
         (held.data[2] as usize)
             .saturating_sub(1)
@@ -384,6 +384,7 @@ fn key_pressed(os: &mut Os<'_>, caret: Caret, code: u32) -> Result<(), Fail> {
     let mut words = [0; 7];
     words[..6].copy_from_slice(&caret.words());
     words[6] = code;
+    crate::with(os, |wimp| wimp.input.not_menu_click())?;
     tell(os, caret.window, KEY_PRESSED, &words)
 }
 

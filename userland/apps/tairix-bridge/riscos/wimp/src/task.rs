@@ -594,7 +594,7 @@ fn announcement(os: &mut Os<'_>, name: &[u8]) -> Result<(Vec<u8>, [u8; 8], bool)
     Ok((initialise, sizes, slot == 0))
 }
 
-/// Task `handle` closed down, its windows and icon-bar icons with it, its
+/// Task `handle` closed down, its menu, windows and icon-bar icons with it, its
 /// going told to every task, without letting another task have the
 /// processor: for a task replaced by its program's new one, which takes the
 /// processor at once.
@@ -605,11 +605,12 @@ fn close_quietly(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
     if let Some(lender) = gone.as_ref().and_then(|gone| gone.lender) {
         os.wake(lender);
     }
+    let menu = crate::menu::task_gone(os, handle);
     let windows = crate::window::remove_owned(os, handle);
     let icons = crate::with(os, |wimp| wimp.icon_bar.remove_owned(handle));
     let filters = crate::filtermanager::task_gone(os, handle);
     let name = gone.map_or(Ok(()), |gone| os.rma_free(gone.name_at));
-    windows.and(icons).and(filters).and(name)
+    menu.and(windows).and(icons).and(filters).and(name)
 }
 
 /// Every task closed down as the Window Manager goes, so nothing a task

@@ -11,12 +11,16 @@
 /// The reflected generator polynomial.
 const POLY: u32 = 0xEDB8_8320;
 
-/// The remainder of every byte value, generated at build time so no table is
-/// transcribed by hand.
-const TABLE: [u32; 256] = table();
+/// The bytes folded in at once.
+const SLICE: usize = 8;
 
-const fn table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+/// The remainder of every byte value followed by `k` zero bytes, at `[k]`:
+/// what folds a slice of bytes in at once, as Intel's slicing-by-8 does.
+/// Generated at build time so no table is transcribed by hand.
+const TABLES: [[u32; 256]; SLICE] = tables();
+
+const fn tables() -> [[u32; 256]; SLICE] {
+    let mut tables = [[0u32; 256]; SLICE];
     let mut byte: u32 = 0;
     while byte < 256 {
         let mut crc = byte;
@@ -29,10 +33,25 @@ const fn table() -> [u32; 256] {
             };
             bit += 1;
         }
-        table[byte as usize] = crc;
+        tables[0][byte as usize] = crc;
         byte += 1;
     }
-    table
+    let mut zeros = 1;
+    while zeros < SLICE {
+        let mut byte = 0;
+        while byte < 256 {
+            let before = tables[zeros - 1][byte];
+            tables[zeros][byte] = (before >> 8) ^ tables[0][(before & 0xFF) as usize];
+            byte += 1;
+        }
+        zeros += 1;
+    }
+    tables
+}
+
+/// The remainder `[k]` of the tables gives `byte` of a word.
+fn remainder(zeros: usize, word: u32, byte: u32) -> u32 {
+    TABLES[zeros][usize::from(word.to_le_bytes()[byte as usize])]
 }
 
 /// Advances the raw CRC-32 register `state` over `data`, inverting neither
@@ -40,9 +59,22 @@ const fn table() -> [u32; 256] {
 /// checksum here takes.
 #[must_use]
 pub fn update(state: u32, data: &[u8]) -> u32 {
-    data.iter().fold(state, |crc, &byte| {
-        let index = usize::from(crc.to_le_bytes()[0] ^ byte);
-        (crc >> 8) ^ TABLE[index]
+    let (slices, rest) = data.as_chunks::<SLICE>();
+    let mut crc = state;
+    for slice in slices {
+        let low = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) ^ crc;
+        let high = u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
+        crc = remainder(7, low, 0)
+            ^ remainder(6, low, 1)
+            ^ remainder(5, low, 2)
+            ^ remainder(4, low, 3)
+            ^ remainder(3, high, 0)
+            ^ remainder(2, high, 1)
+            ^ remainder(1, high, 2)
+            ^ remainder(0, high, 3);
+    }
+    rest.iter().fold(crc, |crc, &byte| {
+        (crc >> 8) ^ remainder(0, crc ^ u32::from(byte), 0)
     })
 }
 

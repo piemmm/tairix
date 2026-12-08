@@ -2,23 +2,29 @@
 //! §3): in the archive, stored or compressed, or written since and waiting in
 //! the staging file.
 //!
-//! A compressed member is read through a decoder that runs from its start,
-//! and a cursor keeps one decoding where the last read stopped, so a member
-//! read through in order is decoded once. A read before a cursor's place
-//! starts a fresh one. Each member's check — its CRC — is held to the bytes
-//! once the decoder reaches its end, and a member whose bytes do not match is
-//! refused rather than served.
+//! A compressed member is read through a decoder, and a cursor keeps one
+//! decoding where the last read stopped, so a member read through in order
+//! is decoded once. As a decoder passes a deflate or bzip2 member's blocks it
+//! notes places to resume from, each with the member's check taken over
+//! every byte before it, so a read anywhere decodes on from the nearest
+//! place before it rather than from the member's start (`crate::places`).
+//! Each member's check — its CRC — is held to the bytes once a decoder
+//! reaches its end, and a member whose bytes do not match is refused rather
+//! than served.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use tairix_abi::volume::{ARCHIVE_REGION, ARCHIVE_STAGING};
 use tairix_abi::DriverError;
+use tairix_compress::inflate::Checkpoint;
 use tairix_compress::{arc, bzip2};
 use tairix_dfs::image::{Layout, TRACK_LEN};
 use tairix_fsserve::VolumeAccess;
 
+use crate::places::{Keeps, Place, PlaceBudget, Places, WINDOWED_SPAN};
 use crate::region::{ByteInput, Input, Regions};
+use crate::step::{self, Bunzip, BunzipStep, Mark};
 
 /// How a member's bytes are kept in the archive.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -85,6 +91,7 @@ pub(crate) enum Check {
 }
 
 /// A member's check, taken over its bytes as they are decoded.
+#[derive(Copy, Clone)]
 enum Sum {
     None,
     Crc32(tairix_crc32::Crc32),
@@ -109,11 +116,11 @@ impl Sum {
     }
 
     /// Whether the bytes taken match `check`.
-    fn holds(&self, check: Check) -> bool {
+    fn holds(self, check: Check) -> bool {
         match (self, check) {
             (Self::None, Check::None) => true,
             (Self::Crc32(crc), Check::Crc32(expected)) => crc.finish() == expected,
-            (Self::Crc16(crc), Check::Crc16(expected)) => *crc == expected,
+            (Self::Crc16(crc), Check::Crc16(expected)) => crc == expected,
             _ => false,
         }
     }
@@ -374,95 +381,73 @@ impl Inflate {
         Heap::new(tairix_compress::inflate::Inflater::new()).map(Self)
     }
 
-    /// Decode into `out` from what `input` holds, answering the bytes
-    /// produced; zero once the stream has ended.
+    /// A decoder standing where `checkpoint` was taken.
+    fn resumed(checkpoint: &Checkpoint) -> Result<Self, DriverError> {
+        let mut inflate = Self::new()?;
+        inflate.0.get()?.resume(checkpoint);
+        Ok(inflate)
+    }
+
+    /// Decode into `out`: the bytes produced — none once the stream has
+    /// ended — and, where `wants` one, the block start it stood at before
+    /// them.
     fn decode<A: VolumeAccess>(
         &mut self,
         regions: &Regions<A>,
         input: &mut Input,
         out: &mut [u8],
-    ) -> Result<usize, DriverError> {
-        let inflater = self.0.get()?;
-        loop {
-            if inflater.is_finished() {
-                return Ok(0);
-            }
-            let src = input.fill(regions)?;
-            if src.is_empty() {
-                // The member's bytes ran out before its stream ended.
-                return Err(DriverError::MediumError);
-            }
-            let progress = inflater
-                .inflate(src, out)
-                .map_err(|_| DriverError::MediumError)?;
-            input.consume(progress.consumed);
-            if progress.produced > 0 || progress.finished {
-                return Ok(progress.produced);
-            }
-        }
+        wants: bool,
+    ) -> Result<(usize, Option<Mark>), DriverError> {
+        step::deflate(self.0.get()?, input, regions, out, wants)
     }
 }
 
-/// A bzip2 stream's decoder, its workspace sized to the stream's level or,
-/// for a member shorter than a block, to the member.
-struct Bunzip {
-    decoder: Heap<bzip2::Decoder<Vec<u32>>>,
-    in_block: bool,
+/// A bzip2 member's decoder, its workspace sized to the stream's level or,
+/// for a member shorter than a block, to the member: begun at the stream's
+/// header `input` stands at.
+fn bunzip_at_head<A: VolumeAccess>(
+    regions: &Regions<A>,
+    input: &mut Input,
+    len: u64,
+) -> Result<Bunzip, DriverError> {
+    let origin_bit = input
+        .position()
+        .checked_mul(8)
+        .ok_or(DriverError::MediumError)?;
+    let level = match *input.fill(regions)? {
+        [b'B', b'Z', b'h', digit @ b'1'..=b'9', ..] => digit - b'0',
+        _ => return Err(DriverError::MediumError),
+    };
+    let mut bunzip = Bunzip::at_head(origin_bit, member_work(level, len))?;
+    bunzip.begin(regions, input, DriverError::MediumError)?;
+    Ok(bunzip)
 }
 
-impl Bunzip {
-    /// A decoder standing past the header of the stream `input` opens, which
-    /// decodes to `len` bytes.
-    fn new<A: VolumeAccess>(
-        regions: &Regions<A>,
-        input: &mut Input,
-        len: u64,
-    ) -> Result<Self, DriverError> {
-        let level = match *input.fill(regions)? {
-            [b'B', b'Z', b'h', digit @ b'1'..=b'9', ..] => digit - b'0',
-            _ => return Err(DriverError::MediumError),
-        };
-        let symbols = usize::try_from(bzip2::block_symbols(len)).unwrap_or(usize::MAX);
-        let work = tairix_util::fallible::filled(bzip2::decoder_work(level).min(symbols), 0u32)
-            .ok_or(DriverError::OutOfMemory)?;
-        let mut decoder = Heap::new(bzip2::Decoder::new(work))?;
-        let mut bytes = ByteInput::new(input, regions);
-        decoder
-            .get()?
-            .begin(&mut bytes)
-            .map_err(|_| bytes.fault_or(DriverError::MediumError))?;
-        Ok(Self {
-            decoder,
-            in_block: false,
-        })
-    }
+/// The workspace a member of `level` decoding to `len` bytes needs.
+fn member_work(level: u8, len: u64) -> usize {
+    let symbols = usize::try_from(bzip2::block_symbols(len)).unwrap_or(usize::MAX);
+    bzip2::decoder_work(level).min(symbols)
+}
 
-    /// Decode into `out`, answering the bytes produced; zero once the
-    /// stream has ended.
-    fn decode<A: VolumeAccess>(
-        &mut self,
-        regions: &Regions<A>,
-        input: &mut Input,
-        out: &mut [u8],
-    ) -> Result<usize, DriverError> {
-        let decoder = self.decoder.get()?;
-        loop {
-            if self.in_block {
-                let got = decoder.read(out).map_err(|_| DriverError::MediumError)?;
-                if got > 0 {
-                    return Ok(got);
+/// Decode a member's bzip2 stream into `out`: the bytes produced — none once
+/// it has ended — and, where `wants` one, the block it began before them.
+fn bunzip<A: VolumeAccess>(
+    bunzip: &mut Bunzip,
+    regions: &Regions<A>,
+    input: &mut Input,
+    out: &mut [u8],
+    wants: bool,
+) -> Result<(usize, Option<Mark>), DriverError> {
+    let mut place = None;
+    loop {
+        match bunzip.step(regions, input, out)? {
+            BunzipStep::Decoded(got) => return Ok((got, place)),
+            BunzipStep::Began { bit, level } => {
+                if wants && place.is_none() {
+                    place = Some(Mark::Bzip2 { bit, level });
                 }
-                self.in_block = false;
             }
-            if decoder.ended() {
-                return Ok(0);
-            }
-            let mut bytes = ByteInput::new(input, regions);
-            match decoder.next_block(&mut bytes) {
-                Ok(bzip2::Next::Block { .. }) => self.in_block = true,
-                Ok(bzip2::Next::End) => return Ok(0),
-                Err(_) => return Err(bytes.fault_or(DriverError::MediumError)),
-            }
+            BunzipStep::Ended => return Ok((0, place)),
         }
     }
 }
@@ -491,6 +476,67 @@ struct Cursor {
 /// different members in order.
 const CURSORS: usize = 4;
 
+/// A place a member's decoding resumes from — a block start, or the
+/// member's start where it is `None` — and the member's check taken over
+/// every byte before it.
+struct MemberPlace {
+    decoded: u64,
+    sum: Sum,
+    from: Option<Mark>,
+}
+
+impl Place for MemberPlace {
+    fn decoded(&self) -> u64 {
+        self.decoded
+    }
+
+    fn fresh(&self) -> bool {
+        false
+    }
+
+    fn held(&self) -> usize {
+        self.from.as_ref().map_or(0, Mark::held)
+    }
+}
+
+/// The places noted of one compressed member.
+struct Indexed {
+    node: u64,
+    content_gen: u64,
+    /// Whether its places hold a decoder's window.
+    windowed: bool,
+    places: Places<MemberPlace>,
+    /// When it was last read, for choosing one to drop.
+    used: u64,
+}
+
+impl Indexed {
+    /// The places it holds beyond the member's start.
+    fn held(&self) -> usize {
+        self.places.len().saturating_sub(1)
+    }
+}
+
+impl Keeps for Indexed {
+    type Place = MemberPlace;
+
+    fn places(&self) -> &Places<MemberPlace> {
+        &self.places
+    }
+
+    fn places_mut(&mut self) -> &mut Places<MemberPlace> {
+        &mut self.places
+    }
+
+    fn used(&self) -> u64 {
+        self.used
+    }
+}
+
+/// The most members whose places are kept: each costs a few words beyond
+/// its places, and the archive's budget bounds those across them all.
+const INDEXED: usize = 16;
+
 /// Bytes skipped through a scratch buffer this long when a read starts past
 /// a cursor's place.
 const SKIP_LEN: usize = 16 * 1024;
@@ -506,28 +552,63 @@ struct Verify {
     used: u64,
 }
 
-/// The members being decoded, the stored ones being checked, and the
-/// archive's one decoded stream, or its RAR reader, where it has one.
-#[derive(Default)]
+/// The members being decoded and the places noted of them, the stored ones
+/// being checked, and the archive's one decoded stream, or its RAR reader,
+/// where it has one.
 pub(crate) struct Cursors {
     slots: Vec<Cursor>,
+    indexes: Vec<Indexed>,
     verifying: Vec<Verify>,
     clock: u64,
     stream: Option<crate::stream::Stream>,
     rar: Option<crate::rar::Reader>,
+    budget: PlaceBudget,
 }
 
 impl Cursors {
-    /// Forget every cursor of `node`.
+    /// No cursor yet, the places noted held to `budget`.
+    pub(crate) const fn new(budget: PlaceBudget) -> Self {
+        Self {
+            slots: Vec::new(),
+            indexes: Vec::new(),
+            verifying: Vec::new(),
+            clock: 0,
+            stream: None,
+            rar: None,
+            budget,
+        }
+    }
+
+    /// What the places noted are held to.
+    pub(crate) const fn budget(&self) -> PlaceBudget {
+        self.budget
+    }
+
+    /// Give back what the pressure in force no longer leaves derived state:
+    /// places first, and every decoder too once it leaves them nothing, each
+    /// rebuilt by decoding again when a read needs it.
+    pub(crate) fn relieve(&mut self) {
+        let ceiling = self.budget.relieve(&mut self.indexes);
+        if ceiling == 0 {
+            self.slots = Vec::new();
+        }
+        if let Some(stream) = self.stream.as_mut() {
+            stream.relieve();
+        }
+    }
+
+    /// Forget every cursor and place of `node`.
     pub(crate) fn forget(&mut self, node: u64) {
         self.slots.retain(|cursor| cursor.node != node);
+        self.indexes.retain(|indexed| indexed.node != node);
         self.verifying.retain(|verify| verify.node != node);
     }
 
-    /// Forget every cursor: the archive they read is gone. A compressed
-    /// archive's next stream is read through `stream`.
+    /// Forget every cursor and place: the archive they read is gone. A
+    /// compressed archive's next stream is read through `stream`.
     pub(crate) fn clear(&mut self, stream: Option<crate::stream::Stream>) {
         self.slots.clear();
+        self.indexes.clear();
         self.verifying.clear();
         self.stream = stream;
     }
@@ -677,21 +758,48 @@ impl Cursors {
         }
         self.clock += 1;
         let clock = self.clock;
-        let at = self.cursor(regions, (node, content_gen), archived, offset)?;
-        let cursor = &mut self.slots[at];
-        cursor.used = clock;
+        let indexed = self.indexed((node, content_gen), archived, clock);
+        let slot = self.cursor(regions, (node, content_gen), archived, offset, indexed)?;
+        self.slots
+            .get_mut(slot)
+            .ok_or(DriverError::DeviceFault)?
+            .used = clock;
+        let read = self.decode_at(regions, archived, (slot, indexed), offset, buf);
+        if read.is_err() {
+            // A decoder that met an error is in no state to carry on.
+            self.slots.swap_remove(slot);
+        }
+        read
+    }
+
+    /// Fill `buf` from `offset` of the member the cursor in `slot` decodes,
+    /// its places in `indexed`.
+    fn decode_at<A: VolumeAccess>(
+        &mut self,
+        regions: &Regions<A>,
+        archived: &Archived,
+        (slot, indexed): (usize, Option<usize>),
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, DriverError> {
         let mut skip = [0u8; SKIP_LEN];
-        while cursor.produced < offset {
-            let gap =
-                usize::try_from(offset - cursor.produced).map_or(SKIP_LEN, |gap| gap.min(SKIP_LEN));
-            let got = cursor.step(regions, archived, &mut skip[..gap])?;
-            if got == 0 {
+        loop {
+            let produced = self
+                .slots
+                .get(slot)
+                .ok_or(DriverError::DeviceFault)?
+                .produced;
+            if produced >= offset {
+                break;
+            }
+            let gap = usize::try_from(offset - produced).map_or(SKIP_LEN, |gap| gap.min(SKIP_LEN));
+            if self.advance(regions, archived, (slot, indexed), &mut skip[..gap])? == 0 {
                 return Err(DriverError::MediumError);
             }
         }
         let mut filled = 0;
-        while filled < want {
-            let got = cursor.step(regions, archived, &mut buf[filled..])?;
+        while filled < buf.len() {
+            let got = self.advance(regions, archived, (slot, indexed), &mut buf[filled..])?;
             if got == 0 {
                 return Err(DriverError::MediumError);
             }
@@ -700,55 +808,122 @@ impl Cursors {
         Ok(filled)
     }
 
-    /// The slot of a cursor of `node` at or before `offset`, made afresh at
-    /// the member's start where none is.
+    /// One step of the cursor in `slot`, noting the place it passes where
+    /// its member's places in `indexed` are due one.
+    fn advance<A: VolumeAccess>(
+        &mut self,
+        regions: &Regions<A>,
+        archived: &Archived,
+        (slot, indexed): (usize, Option<usize>),
+        out: &mut [u8],
+    ) -> Result<usize, DriverError> {
+        let cursor = self.slots.get_mut(slot).ok_or(DriverError::DeviceFault)?;
+        let wants = indexed
+            .and_then(|at| self.indexes.get(at))
+            .is_some_and(|indexed| indexed.places.due(cursor.produced))
+            && self.budget.keeps_any();
+        let (got, place) = cursor.step(regions, archived, out, wants)?;
+        if let (Some(place), Some(at)) = (place, indexed) {
+            self.budget.note(&mut self.indexes, at, place);
+        }
+        Ok(got)
+    }
+
+    /// Where the places noted of the member `(node, content_gen)` are kept,
+    /// made for it where none are, read at `clock`; none for a member whose
+    /// coding has no place to resume from but its start.
+    fn indexed(
+        &mut self,
+        (node, content_gen): (u64, u64),
+        archived: &Archived,
+        clock: u64,
+    ) -> Option<usize> {
+        let (windowed, span) = match archived.coding {
+            Coding::Deflate { .. } => (true, WINDOWED_SPAN),
+            Coding::Bzip2 { .. } => (false, 0),
+            _ => return None,
+        };
+        let same = self
+            .indexes
+            .iter()
+            .position(|indexed| indexed.node == node && indexed.content_gen == content_gen);
+        // Places noted of another coding resume nothing of this one.
+        if let Some(at) = same.filter(|&at| self.indexes[at].windowed == windowed) {
+            self.indexes[at].used = clock;
+            return Some(at);
+        }
+        let start = MemberPlace {
+            decoded: 0,
+            sum: Sum::of(archived.check),
+            from: None,
+        };
+        // An index is an aid, so one there is no room for is not kept.
+        let places = Places::new(start, span).ok()?;
+        let indexed = Indexed {
+            node,
+            content_gen,
+            windowed,
+            places,
+            used: clock,
+        };
+        if let Some(at) = same {
+            self.indexes[at] = indexed;
+            return Some(at);
+        }
+        if self.indexes.len() < INDEXED {
+            self.indexes.try_reserve(1).ok()?;
+            self.indexes.push(indexed);
+            return Some(self.indexes.len() - 1);
+        }
+        // An index holding no place past its member's start costs a rebuild of
+        // nothing, so it goes before any that holds one; of those, the oldest.
+        let dropped = self
+            .indexes
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, indexed)| (indexed.held() > 0, indexed.used))
+            .map_or(0, |(at, _)| at);
+        self.indexes[dropped] = indexed;
+        Some(dropped)
+    }
+
+    /// The slot of a cursor of `node` standing at or before `offset` and no
+    /// further back than the place nearest before it, in `indexed` where the
+    /// member has places; one is resumed from that place where none stands
+    /// so.
     fn cursor<A: VolumeAccess>(
         &mut self,
         regions: &Regions<A>,
         (node, content_gen): (u64, u64),
         archived: &Archived,
         offset: u64,
+        indexed: Option<usize>,
     ) -> Result<usize, DriverError> {
-        if let Some(at) = self.slots.iter().position(|cursor| {
-            cursor.node == node && cursor.content_gen == content_gen && cursor.produced <= offset
-        }) {
+        let place = match indexed {
+            Some(at) => Some(
+                self.indexes
+                    .get(at)
+                    .ok_or(DriverError::DeviceFault)?
+                    .places
+                    .nearest(offset)?,
+            ),
+            None => None,
+        };
+        let from = place.map_or(0, |place| place.decoded);
+        if let Some((at, _)) = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, cursor)| {
+                cursor.node == node
+                    && cursor.content_gen == content_gen
+                    && (from..=offset).contains(&cursor.produced)
+            })
+            .max_by_key(|(_, cursor)| cursor.produced)
+        {
             return Ok(at);
         }
-        let (decoding, input) = match archived.coding {
-            Coding::Deflate { packed } => (
-                Decoding::Inflate(Inflate::new()?),
-                Input::new(archived.at, packed)?,
-            ),
-            Coding::Bzip2 { packed } => {
-                let mut input = Input::new(archived.at, packed)?;
-                let decoding = Bunzip::new(regions, &mut input, archived.len)?;
-                (Decoding::Bunzip(decoding), input)
-            }
-            Coding::Arc {
-                packed,
-                skip,
-                method,
-            } => {
-                let skip = u64::from(skip);
-                let stream = packed.checked_sub(skip).ok_or(DriverError::BadMagic)?;
-                let at = archived.at.checked_add(skip).ok_or(DriverError::BadMagic)?;
-                (arc_decoding(method)?, Input::new(at, stream)?)
-            }
-            Coding::Stored
-            | Coding::Refused { .. }
-            | Coding::Stream
-            | Coding::Rar { .. }
-            | Coding::Disc { .. } => return Err(DriverError::Unsupported),
-        };
-        let cursor = Cursor {
-            node,
-            content_gen,
-            produced: 0,
-            decoding,
-            input,
-            sum: Sum::of(archived.check),
-            used: 0,
-        };
+        let cursor = Cursor::at(regions, (node, content_gen), archived, place)?;
         if self.slots.len() < CURSORS {
             self.slots
                 .try_reserve(1)
@@ -778,44 +953,127 @@ fn arc_decoding(method: arc::Method) -> Result<Decoding, DriverError> {
 }
 
 impl Cursor {
-    /// Decode the next bytes into `out`, answering how many; zero only past
-    /// the member's end. The member's check is held to its bytes as the
-    /// decoder ends, and the decoder must end exactly where the member does.
+    /// A cursor of the member `(node, content_gen)`, whose bytes `archived`
+    /// says, standing at `place`, or at the member's start where there is
+    /// none.
+    fn at<A: VolumeAccess>(
+        regions: &Regions<A>,
+        (node, content_gen): (u64, u64),
+        archived: &Archived,
+        place: Option<&MemberPlace>,
+    ) -> Result<Self, DriverError> {
+        let from = place.and_then(|place| place.from.as_ref());
+        let rest = |packed: u64, at: u64| {
+            archived
+                .at
+                .checked_add(packed)
+                .and_then(|end| end.checked_sub(at))
+                .ok_or(DriverError::DeviceFault)
+        };
+        let (decoding, input) = match (archived.coding, from) {
+            (Coding::Deflate { packed }, None) => (
+                Decoding::Inflate(Inflate::new()?),
+                Input::new(archived.at, packed)?,
+            ),
+            (Coding::Deflate { packed }, Some(Mark::Deflate { at, checkpoint })) => (
+                Decoding::Inflate(Inflate::resumed(checkpoint.get_ref()?)?),
+                Input::new(*at, rest(packed, *at)?)?,
+            ),
+            (Coding::Bzip2 { packed }, None) => {
+                let mut input = Input::new(archived.at, packed)?;
+                let decoding = bunzip_at_head(regions, &mut input, archived.len)?;
+                (Decoding::Bunzip(decoding), input)
+            }
+            (Coding::Bzip2 { packed }, Some(&Mark::Bzip2 { bit, level })) => {
+                let at = bit / 8;
+                let work = member_work(level, archived.len);
+                (
+                    Decoding::Bunzip(Bunzip::at_block(level, bit, work)?),
+                    Input::new(at, rest(packed, at)?)?,
+                )
+            }
+            (
+                Coding::Arc {
+                    packed,
+                    skip,
+                    method,
+                },
+                None,
+            ) => {
+                let skip = u64::from(skip);
+                let stream = packed.checked_sub(skip).ok_or(DriverError::BadMagic)?;
+                let at = archived.at.checked_add(skip).ok_or(DriverError::BadMagic)?;
+                (arc_decoding(method)?, Input::new(at, stream)?)
+            }
+            (Coding::Deflate { .. } | Coding::Bzip2 { .. } | Coding::Arc { .. }, _) => {
+                return Err(DriverError::DeviceFault)
+            }
+            (
+                Coding::Stored
+                | Coding::Refused { .. }
+                | Coding::Stream
+                | Coding::Rar { .. }
+                | Coding::Disc { .. },
+                _,
+            ) => return Err(DriverError::Unsupported),
+        };
+        Ok(Self {
+            node,
+            content_gen,
+            produced: place.map_or(0, |place| place.decoded),
+            decoding,
+            input,
+            sum: place.map_or(Sum::of(archived.check), |place| place.sum),
+            used: 0,
+        })
+    }
+
+    /// Decode the next bytes into `out`, answering how many — zero only past
+    /// the member's end — and, where `wants` one, the place it stood at
+    /// before them. The member's check is held to its bytes as the decoder
+    /// ends, and the decoder must end exactly where the member does.
     fn step<A: VolumeAccess>(
         &mut self,
         regions: &Regions<A>,
         archived: &Archived,
         out: &mut [u8],
-    ) -> Result<usize, DriverError> {
+        wants: bool,
+    ) -> Result<(usize, Option<MemberPlace>), DriverError> {
         let left = archived.len - self.produced;
         if left == 0 {
-            return Ok(0);
+            return Ok((0, None));
         }
         let room = usize::try_from(left).map_or(out.len(), |left| left.min(out.len()));
-        let got = match &mut self.decoding {
+        let (got, from) = match &mut self.decoding {
             Decoding::Inflate(inflate) => {
-                inflate.decode(regions, &mut self.input, &mut out[..room])?
+                inflate.decode(regions, &mut self.input, &mut out[..room], wants)?
             }
-            Decoding::Bunzip(bunzip) => {
-                bunzip.decode(regions, &mut self.input, &mut out[..room])?
+            Decoding::Bunzip(decoder) => {
+                bunzip(decoder, regions, &mut self.input, &mut out[..room], wants)?
             }
             Decoding::Arc(decoder) => {
                 let mut bytes = ByteInput::new(&mut self.input, regions);
-                decoder
+                let got = decoder
                     .get()?
                     .read(&mut bytes, &mut out[..room])
-                    .map_err(|_| bytes.fault_or(DriverError::MediumError))?
+                    .map_err(|_| bytes.fault_or(DriverError::MediumError))?;
+                (got, None)
             }
         };
         if got == 0 {
             return Err(DriverError::MediumError);
         }
+        let place = from.map(|from| MemberPlace {
+            decoded: self.produced,
+            sum: self.sum,
+            from: Some(from),
+        });
         self.sum.update(&out[..got]);
         self.produced += got as u64;
         if self.produced == archived.len && !self.sum.holds(archived.check) {
             return Err(DriverError::MediumError);
         }
-        Ok(got)
+        Ok((got, place))
     }
 }
 

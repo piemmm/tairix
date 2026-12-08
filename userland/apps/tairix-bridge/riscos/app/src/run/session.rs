@@ -8,7 +8,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::driver::display::MAX_DAMAGE_RECTS;
-use tairix_abi::window_ipc::{CursorShape, WindowEvent, WindowSizing};
+use tairix_abi::window_ipc::{
+    AppMenu, AppMenuItemId, CursorShape, MenuAnchor, MenuChild, MenuOwner, SlotPress, WindowEvent,
+    WindowRegion, WindowSizing,
+};
 use tairix_abi::Errno;
 use tairix_collections::OrderedMap;
 use tairix_crt::screen::Scaling;
@@ -18,7 +21,11 @@ use tairix_machines::window::Refusal;
 use tairix_raster::Surface;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_app::bar::Command as ScreenCommand;
-use tairix_riscos_app::input::ButtonOrder;
+use tairix_riscos_app::guestbar::{self, GuestBar};
+use tairix_riscos_app::guestmenu::{
+    Anchoring, Clicked, Desk, GuestMenu, Refused as MenuRefused, Unfollowed,
+};
+use tairix_riscos_app::input::{wimp_code, ButtonOrder, ESCAPE};
 use tairix_riscos_app::kept::SessionId;
 use tairix_riscos_app::launches::{task_line, Asks, Launches, BOOT_LINE};
 use tairix_riscos_app::memory::Plan;
@@ -200,11 +207,23 @@ enum Telling {
     },
     Window {
         window: u32,
+        context: Context,
         shown: Shown,
     },
     WindowGone {
         window: u32,
     },
+    BarIcon {
+        context: Context,
+        icon: u32,
+        label: String,
+        size: [u32; 2],
+        pixels: Vec<u8>,
+    },
+    BarIconGone {
+        icon: u32,
+    },
+    BarOrder(Vec<u32>),
     Task {
         context: Context,
         name: Option<String>,
@@ -260,11 +279,17 @@ impl Telling {
             },
             Event::Screen { context, screen } => Self::Screen { context, screen },
             Event::Window {
-                window, ref shown, ..
+                context,
+                window,
+                ref shown,
             } => Self::Window {
                 window,
+                context,
                 shown: Shown::of(shown)?,
             },
+            Event::BarIcon { .. } | Event::BarIconGone { .. } | Event::BarOrder(_) => {
+                Self::of_bar(event)?
+            }
             Event::WindowGone { window } => Self::WindowGone { window },
             Event::Task { context, name } => Self::Task {
                 context,
@@ -327,8 +352,191 @@ impl Telling {
             | Event::Pointer { .. }
             | Event::Sound { .. }
             | Event::Silent
+            | Event::Menu { .. }
+            | Event::MenuGone
             | Event::Debug(_) => Self::Nothing,
         })
+    }
+}
+
+impl Telling {
+    /// What an icon-bar event says; none where there was no memory to keep
+    /// it.
+    fn of_bar(event: &Event<'_>) -> Option<Self> {
+        Some(match *event {
+            Event::BarIcon {
+                context,
+                icon,
+                ref shown,
+            } => Self::BarIcon {
+                context,
+                icon,
+                label: tairix_riscos_app::tasks::shown(shown.label),
+                size: shown.size,
+                pixels: tairix_util::fallible::copied(shown.pixels)?,
+            },
+            Event::BarIconGone { icon } => Self::BarIconGone { icon },
+            Event::BarOrder(order) => {
+                let mut icons = Vec::new();
+                icons.try_reserve_exact(order.len()).ok()?;
+                icons.extend(order.icons());
+                Self::BarOrder(icons)
+            }
+            _ => Self::Nothing,
+        })
+    }
+}
+
+/// A session's guest icon-bar icons as slots on the desktop's bar, and its
+/// own windows shown under the slots of their tasks' icons.
+struct GuestSlots {
+    bar: GuestBar,
+    /// The context each Wimp window's task runs in, by handle.
+    contexts: OrderedMap<u32, Context>,
+    /// The slot each of its own windows was last shown under, by handle.
+    shown: OrderedMap<u32, u64>,
+    /// Its windows are owed showing again under their tasks' slots.
+    owed: bool,
+    /// The slots being presented at a paint, kept for the next.
+    sending: Vec<u64>,
+    /// A slot was withdrawn, so room may have come on the desktop's bar.
+    freed: bool,
+    /// The user was told the desktop's bar holds no more of its icons.
+    said_full: bool,
+}
+
+impl GuestSlots {
+    const fn new(session: SessionId) -> Self {
+        Self {
+            bar: GuestBar::new(session),
+            contexts: OrderedMap::new(),
+            shown: OrderedMap::new(),
+            owed: false,
+            sending: Vec::new(),
+            freed: false,
+            said_full: false,
+        }
+    }
+
+    /// Wimp window `window` of `context`'s task shown: whether it was noted.
+    /// A window shown again for its task as it was changes nothing here.
+    fn window(&mut self, window: u32, context: Context) -> bool {
+        if self.contexts.get(&window) == Some(&context) {
+            return true;
+        }
+        self.owed = true;
+        self.contexts.try_insert(window, context).is_ok()
+    }
+
+    fn window_gone(&mut self, window: u32) {
+        self.contexts.remove(&window);
+        self.shown.remove(&window);
+    }
+
+    /// Guest icon `icon` of `context`'s task drawn: its slot presented again
+    /// at the next paint, where it has its place.
+    fn drawn(
+        &mut self,
+        (context, icon): (Context, u32),
+        label: String,
+        size: [u32; 2],
+        pixels: Vec<u8>,
+    ) -> Result<(), Errno> {
+        self.bar.drawn((context, icon), label, size, pixels)
+    }
+
+    fn gone(&mut self, client: &mut Client, icon: u32) {
+        if let Some(slot) = self.bar.gone(icon) {
+            self.owed = true;
+            self.freed = true;
+            if let Err(err) = client.remove_hosted_slot(slot) {
+                app::report(
+                    APP_NAME,
+                    format!("a RISC OS icon's slot stayed on the bar ({err})"),
+                );
+            }
+        }
+    }
+
+    fn ordered(&mut self, order: Vec<u32>) {
+        self.bar.ordered(order.into_iter());
+        self.owed = true;
+    }
+
+    /// Slot `slot` presented on the desktop's bar as it now stands.
+    fn present(&self, (client, endpoint): (&mut Client, u64), slot: u64) {
+        let Some((declared, pixels)) = self.bar.declaration(slot, endpoint) else {
+            return;
+        };
+        if let Err(err) = client.set_hosted_slot(declared, pixels) {
+            app::report(
+                APP_NAME,
+                format!("a RISC OS icon could not be put on the bar ({err})"),
+            );
+        }
+    }
+
+    /// Each slot owed presenting presented once, then each of `windows` of
+    /// its own shown under the slot its task's icons give it now, the
+    /// session's own slot for a task with none.
+    fn follow(
+        &mut self,
+        (client, endpoint): (&mut Client, u64),
+        windows: &OrderedMap<u32, WimpWindow>,
+    ) {
+        let mut sending = core::mem::take(&mut self.sending);
+        self.bar.take_unsent(&mut sending);
+        for slot in sending.drain(..) {
+            self.present((&mut *client, endpoint), slot);
+        }
+        self.sending = sending;
+        if !core::mem::take(&mut self.owed) {
+            return;
+        }
+        // A task's slot, found once however many of its windows there are.
+        let mut found: OrderedMap<Context, u64> = OrderedMap::new();
+        for (&handle, window) in windows {
+            if window.opened() != Opened::Own {
+                continue;
+            }
+            let Some(&context) = self.contexts.get(&handle) else {
+                continue;
+            };
+            let slot = if let Some(&slot) = found.get(&context) {
+                slot
+            } else {
+                let slot = self.bar.slot_for(context).unwrap_or(0);
+                // Unnoted for want of memory, it is only found again.
+                let _ = found.try_insert(context, slot);
+                slot
+            };
+            if self.shown.get(&handle).copied().unwrap_or(0) == slot {
+                continue;
+            }
+            if self.shown.try_insert(handle, slot).is_err() {
+                self.owed = true;
+                continue;
+            }
+            if let Err(err) = client.set_window_slot(window.id(), slot) {
+                app::report(
+                    APP_NAME,
+                    format!("a RISC OS window stayed under its slot ({err})"),
+                );
+            }
+        }
+    }
+
+    /// Every slot withdrawn and forgotten: the desktop takes them with the
+    /// application besides, should this go unsent.
+    fn withdraw(&mut self, client: &mut Client) {
+        for slot in self.bar.slots() {
+            let _ = client.remove_hosted_slot(slot);
+            self.freed = true;
+        }
+        self.bar.clear();
+        self.contexts.clear();
+        self.shown.clear();
+        self.owed = false;
     }
 }
 
@@ -390,6 +598,118 @@ pub struct Session {
     /// The record of its start, logged once its worker is first heard from:
     /// a worker that ends at its beginning started nothing.
     unheard: Option<String>,
+    /// Its guest's icon-bar icons as slots on the desktop's bar.
+    slots: GuestSlots,
+    /// Its guest's menu as the desktop's menu chain.
+    menu: GuestMenu,
+}
+
+/// The desktop a session's guest menu is followed through: the window
+/// client, and the session's slots and windows it hangs from.
+struct MenuDesk<'a> {
+    client: &'a mut Client,
+    slots: &'a GuestSlots,
+    windows: &'a OrderedMap<u32, WimpWindow>,
+}
+
+/// Where in shown Wimp window `window` the guest's point `at` lies, in its
+/// client pixels, as a chain's anchor.
+fn anchored_in(window: &WimpWindow, at: [i32; 2]) -> Option<MenuAnchor> {
+    let ([x0, _, _, y1], unit) = window.visible();
+    let unit = unit.max(1);
+    let region = WindowRegion::new(
+        at[0].saturating_sub(x0) / unit,
+        y1.saturating_sub(at[1]) / unit,
+        0,
+        0,
+    )
+    .ok()?;
+    Some(MenuAnchor::Window {
+        window_id: window.id(),
+        region,
+    })
+}
+
+impl MenuDesk<'_> {
+    /// Where `anchoring` hangs a chain: from the icon or window clicked, or
+    /// else from its task's window under the tree's top left or its task's
+    /// icon on the bar.
+    fn anchor(&self, anchoring: Anchoring) -> Option<MenuAnchor> {
+        let clicked = match anchoring.clicked {
+            Clicked::Bar(icon) => self
+                .slots
+                .bar
+                .slot(icon)
+                .map(|slot_id| MenuAnchor::Slot { slot_id }),
+            Clicked::Window(window) => self
+                .windows
+                .get(&window)
+                .and_then(|shown| anchored_in(shown, anchoring.at)),
+            Clicked::Nothing => None,
+        };
+        clicked.or_else(|| {
+            let under = self.windows.iter().find(|&(handle, shown)| {
+                let ([x0, y0, x1, y1], _) = shown.visible();
+                let [x, y] = anchoring.at;
+                self.slots.contexts.get(handle) == Some(&anchoring.context)
+                    && (x0..x1).contains(&x)
+                    && (y0..y1).contains(&y)
+            });
+            under
+                .and_then(|(_, shown)| anchored_in(shown, anchoring.at))
+                .or_else(|| {
+                    let slot_id = self.slots.bar.slot_for(anchoring.context)?;
+                    Some(MenuAnchor::Slot { slot_id })
+                })
+        })
+    }
+}
+
+impl Desk for MenuDesk<'_> {
+    fn open(&mut self, anchoring: Anchoring, menu: &AppMenu) -> Result<(MenuOwner, u64), Errno> {
+        let anchor = self.anchor(anchoring).ok_or(Errno::NotFound)?;
+        let open_id = self.client.open_menu(anchor, menu)?;
+        Ok((anchor.owner(), open_id))
+    }
+
+    fn restate(
+        &mut self,
+        owner: MenuOwner,
+        open_id: u64,
+        revision: u32,
+        menu: &AppMenu,
+    ) -> Result<(), Errno> {
+        self.client.restate_menu(owner, open_id, revision, menu)
+    }
+
+    fn give(
+        &mut self,
+        owner: MenuOwner,
+        at: (u64, AppMenuItemId),
+        child: &MenuChild,
+    ) -> Result<(), Errno> {
+        self.client.give_menu_child(owner, at, child)
+    }
+
+    fn end(&mut self, owner: MenuOwner, open_id: u64) -> Result<(), Errno> {
+        self.client.end_menu(owner, open_id)
+    }
+
+    fn ask_text(&mut self, owner: MenuOwner, open_id: u64) -> Result<(), Errno> {
+        self.client.ask_menu_text(owner, open_id)
+    }
+
+    fn window_of(&self, window: u32) -> Option<u64> {
+        self.windows.get(&window).map(WimpWindow::id)
+    }
+}
+
+/// The host of a session running.
+fn running(stage: &mut Stage) -> Option<&mut SessionHost> {
+    match stage {
+        Stage::Running(host) => Some(&mut **host),
+        Stage::Starting | Stage::Ended { .. } => None,
+    }
 }
 
 impl Session {
@@ -446,6 +766,8 @@ impl Session {
             closing: Closings::default(),
             debugging: None,
             unheard: None,
+            slots: GuestSlots::new(id),
+            menu: GuestMenu::default(),
         })
     }
 
@@ -810,6 +1132,18 @@ impl Session {
                             self.tell_speaker();
                             continue;
                         }
+                        Event::Menu { context, shown } => {
+                            if self.menu.told(context, shown).is_err() {
+                                self.note(String::from(
+                                    "A RISC OS menu could not be shown: there was no memory to follow it.",
+                                ));
+                            }
+                            continue;
+                        }
+                        Event::MenuGone => {
+                            self.menu.gone();
+                            continue;
+                        }
                         Event::Debug(ref said) => {
                             relaying = self
                                 .debugging
@@ -882,7 +1216,15 @@ impl Session {
                 ending,
                 offer,
             } => self.context_ended(around, context, ending.as_deref(), offer, needs),
-            Telling::Window { window, shown } => self.window_shown(around, window, &shown),
+            Telling::Window {
+                window,
+                context,
+                shown,
+            } => self.window_shown(around, (window, context), &shown),
+            bar
+            @ (Telling::BarIcon { .. } | Telling::BarIconGone { .. } | Telling::BarOrder(_)) => {
+                self.told_bar(around, bar);
+            }
             Telling::Task { context, name } => {
                 self.tasks.named(context, name);
                 self.owed = true;
@@ -894,6 +1236,7 @@ impl Session {
             }
             Telling::Titled { context, title } => self.titled(around.client, context, title),
             Telling::WindowGone { window } => {
+                self.slots.window_gone(window);
                 self.panes.owed = true;
                 self.panes.unplaced.remove(&window);
                 self.refused.retain(|&other| other != window);
@@ -904,6 +1247,52 @@ impl Session {
                 }
             }
             Telling::Nothing => {}
+        }
+    }
+
+    /// A guest icon-bar icon drawn, gone, or the icons moved along the bar:
+    /// their slots presented, withdrawn or presented again, an icon showing
+    /// no text labelled with its task's name.
+    fn told_bar(&mut self, around: &mut Around<'_>, told: Telling) {
+        match told {
+            Telling::BarIcon {
+                context,
+                icon,
+                label,
+                size,
+                pixels,
+            } => {
+                let label = if label.is_empty() {
+                    self.tasks
+                        .name_of(context)
+                        .map(String::from)
+                        .unwrap_or_default()
+                } else {
+                    label
+                };
+                match self.slots.drawn((context, icon), label, size, pixels) {
+                    Ok(()) => {}
+                    Err(Errno::NoSpace) => self.bar_full(),
+                    Err(_) => self.note(String::from(
+                        "A RISC OS icon could not be put on the bar: there was no memory to note it.",
+                    )),
+                }
+            }
+            Telling::BarIconGone { icon } => self.slots.gone(around.client, icon),
+            Telling::BarOrder(order) => self.slots.ordered(order),
+            _ => {}
+        }
+    }
+
+    /// A press on guest slot `slot_id`, made under its declaration of
+    /// `revision`, given the guest's Wimp as a click on its icon, its button
+    /// read in the user's `order`.
+    pub fn slot_pressed(&mut self, slot_id: u64, press: (SlotPress, ButtonOrder), revision: u32) {
+        let Some(click) = self.slots.bar.pressed(slot_id, press, revision) else {
+            return;
+        };
+        if let Stage::Running(host) = &mut self.stage {
+            host.input(DESKTOP, click);
         }
     }
 
@@ -1008,7 +1397,17 @@ impl Session {
     /// Wimp window `window` shown as `shown` says:
     /// opened, or changed where it stands open; refused where it is larger
     /// than the session may show beside its screens and other windows.
-    fn window_shown(&mut self, around: &mut Around<'_>, window: u32, told: &Shown) {
+    fn window_shown(
+        &mut self,
+        around: &mut Around<'_>,
+        (window, context): (u32, Context),
+        told: &Shown,
+    ) {
+        if !self.slots.window(window, context) {
+            self.note(String::from(
+                "A RISC OS window could not be shown under its application's slot: there was no memory to note it.",
+            ));
+        }
         let shown = told.as_shown();
         self.panes.owed = true;
         if self.windows.contains_key(&window) {
@@ -1477,11 +1876,53 @@ impl Session {
     /// its launches kept, for the file worker.
     #[must_use]
     pub fn close(mut self, client: &mut Client) -> (Closings, Vec<Running>) {
+        self.leave_desktop(client);
         self.end(false);
         self.close_screens(client);
         let _ = self.pane.close(client);
         let released = self.launches.take_released();
         (self.closing, released)
+    }
+
+    /// The desktop's bar holds no more of its icons: said once.
+    fn bar_full(&mut self) {
+        if !core::mem::replace(&mut self.slots.said_full, true) {
+            self.note(String::from(
+                "The desktop's icon bar has no room for more RISC OS icons: those past it are not shown.",
+            ));
+        }
+    }
+
+    /// The desktop refused slot `slot_id` for want of room on its bar:
+    /// whether it was one of this session's.
+    pub fn slot_refused(&mut self, slot_id: u64) -> bool {
+        if guestbar::session_of(slot_id) != self.id {
+            return false;
+        }
+        if self.slots.bar.refused(slot_id) {
+            self.bar_full();
+        }
+        true
+    }
+
+    /// Whether a slot of its was withdrawn since asked, so room may have
+    /// come on the desktop's bar for every session's.
+    pub fn take_freed(&mut self) -> bool {
+        core::mem::take(&mut self.slots.freed)
+    }
+
+    /// Room may have come on the desktop's bar: the slots it refused owed
+    /// presenting again.
+    pub fn room_came(&mut self) {
+        self.slots.bar.room_came();
+    }
+
+    /// Nothing of its guest's left on the desktop, as it ends: its slots
+    /// withdrawn and a menu it had up ended.
+    pub fn leave_desktop(&mut self, client: &mut Client) {
+        self.slots.withdraw(client);
+        self.menu.gone();
+        self.settle_menu(client);
     }
 
     /// The copies its launches kept that it let go since asked, for the file
@@ -1541,10 +1982,7 @@ impl Session {
         }
         if let Some(win) = self.debugging.as_mut().filter(|win| win.owns(window_id)) {
             let looks = around.looks();
-            let host = match &mut self.stage {
-                Stage::Running(host) => Some(&mut **host),
-                Stage::Starting | Stage::Ended { .. } => None,
-            };
+            let host = running(&mut self.stage);
             if debugging::event(win, around.client, event, looks, host) {
                 self.close_debugger(around.client);
             }
@@ -1552,13 +1990,25 @@ impl Session {
         }
         let found = self
             .windows
-            .values_mut()
-            .find(|window| window.id() == window_id);
-        if let Some(window) = found {
-            let mut host = match &mut self.stage {
-                Stage::Running(host) => Some(host),
-                Stage::Starting | Stage::Ended { .. } => None,
+            .iter_mut()
+            .find(|(_, window)| window.id() == window_id);
+        if let Some((&handle, window)) = found {
+            let mut host = running(&mut self.stage);
+            let left = match *event {
+                WindowEvent::Focus { focused, .. } => !focused,
+                WindowEvent::Key { ref key, .. } => wimp_code(key) == Some(ESCAPE),
+                _ => false,
             };
+            if left && self.menu.dialogue() == Some(handle) {
+                self.menu.dialogue_left(handle, &mut |answered| {
+                    if let Some(host) = host.as_mut() {
+                        host.menu(&answered);
+                    }
+                });
+                if matches!(event, WindowEvent::Key { .. }) {
+                    return true;
+                }
+            }
             let looks = (around.order, around.looks());
             let asked = window.event(around.client, event, looks, &mut |input| {
                 if let Some(host) = host.as_mut() {
@@ -1575,10 +2025,7 @@ impl Session {
             return false;
         };
         let Self { screens, stage, .. } = self;
-        let mut host = match stage {
-            Stage::Running(host) => Some(host),
-            Stage::Starting | Stage::Ended { .. } => None,
-        };
+        let mut host = running(stage);
         let asked = screens.get_mut(&context).and_then(|window| {
             window.event(
                 around.client,
@@ -1695,10 +2142,7 @@ impl Session {
         let Some(win) = self.debugging.take() else {
             return;
         };
-        let host = match &mut self.stage {
-            Stage::Running(host) => Some(&mut **host),
-            Stage::Starting | Stage::Ended { .. } => None,
-        };
+        let host = running(&mut self.stage);
         debugging::close(win, client, host);
         for screen in self.screens.values_mut() {
             screen.debugging(false);
@@ -1761,6 +2205,95 @@ impl Session {
             WindowEvent::RedrawRequested { .. } => self.owed = true,
             _ => {}
         }
+    }
+
+    /// Its guest's menu as last told followed by the desktop's chain, once a
+    /// turn however often it was told, and the window lent to the chain left
+    /// where the chain puts it.
+    fn settle_menu(&mut self, client: &mut Client) {
+        let Self {
+            menu,
+            slots,
+            windows,
+            stage,
+            ..
+        } = self;
+        let mut host = running(stage);
+        let mut desk = MenuDesk {
+            client,
+            slots,
+            windows,
+        };
+        let settled = menu.settle(&mut desk, &mut |answered| {
+            if let Some(host) = host.as_mut() {
+                host.menu(&answered);
+            }
+        });
+        let lent = menu.lent();
+        for (&handle, window) in windows.iter_mut() {
+            window.lend(Some(handle) == lent);
+        }
+        let said = match settled {
+            Ok(()) => return,
+            Err(Unfollowed::Cut) => String::from(
+                "A RISC OS menu has more rows than a menu shows: those past them are not shown.",
+            ),
+            Err(Unfollowed::Unopened(err)) => {
+                format!("A RISC OS menu could not be shown ({err}).")
+            }
+            Err(Unfollowed::NoMemory) => {
+                String::from("A RISC OS menu could not be shown: there was no memory to follow it.")
+            }
+        };
+        self.note(said);
+    }
+
+    /// What the desktop's `event` says of its guest's menu chain, answered
+    /// to the guest: whether it was one of the chain's.
+    pub fn menu_event(&mut self, client: &mut Client, event: &WindowEvent) -> bool {
+        let Self {
+            menu,
+            slots,
+            windows,
+            stage,
+            ..
+        } = self;
+        let mut host = running(stage);
+        let mut desk = MenuDesk {
+            client,
+            slots,
+            windows,
+        };
+        menu.event(event, &mut desk, &mut |answered| {
+            if let Some(host) = host.as_mut() {
+                host.menu(&answered);
+            }
+        })
+    }
+
+    /// The text `owner`'s chain `open_id` had committed, where it is its
+    /// guest's menu's: answered to the guest with its row's choice. Whether
+    /// it was.
+    pub fn menu_text(&mut self, owner: MenuOwner, open_id: u64, text: Option<&str>) -> bool {
+        let Self { menu, stage, .. } = self;
+        let mut host = running(stage);
+        menu.text(owner, open_id, text, &mut |answered| {
+            if let Some(host) = host.as_mut() {
+                host.menu(&answered);
+            }
+        })
+    }
+
+    /// The desktop refused `asked` of chain `open_id`, where it is its guest
+    /// menu's: the guest answered as the refusal leaves it. Whether it was.
+    pub fn menu_refused(&mut self, open_id: u64, asked: MenuRefused) -> bool {
+        let Self { menu, stage, .. } = self;
+        let mut host = running(stage);
+        menu.refused(open_id, asked, &mut |answered| {
+            if let Some(host) = host.as_mut() {
+                host.menu(&answered);
+            }
+        })
     }
 
     /// Its window's pointer the desktop's busy one while a task's program
@@ -1831,11 +2364,15 @@ impl Session {
         let (scale, theme) = around.looks();
         if matches!(self.stage, Stage::Ended { .. }) {
             self.close_screens(around.client);
+            self.leave_desktop(around.client);
         }
         self.settle_pointer(around.client);
         let looks = around.looks();
         self.repeat_nested(around.now, looks);
         self.settle_panes((&mut *around.client, around.endpoint), looks);
+        self.settle_menu(around.client);
+        self.slots
+            .follow((&mut *around.client, around.endpoint), &self.windows);
         self.follow_stacking(around.client);
         for screen in self.screens.values_mut() {
             screen.paint(around.client, (scale, theme));
@@ -1898,10 +2435,7 @@ impl Session {
             return;
         };
         if let Some(ask) = win.relook(client, looks) {
-            let host = match &mut self.stage {
-                Stage::Running(host) => Some(&mut **host),
-                Stage::Starting | Stage::Ended { .. } => None,
-            };
+            let host = running(&mut self.stage);
             debugging::relay(win, ask, host);
         }
     }

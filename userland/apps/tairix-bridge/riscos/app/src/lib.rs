@@ -6,19 +6,25 @@
 //! - [`begin`]: what a session is started with beside its memory.
 //! - [`caret`]: the Wimp's caret as a window shows it.
 //! - [`debugger`]: a session's debugger window.
+//! - [`error_box`]: RISC OS error boxes as the desktop's alerts.
 //! - [`events`]: the diagnostic records.
 //! - [`frame`]: a Wimp window's frame on the desktop: its furniture, its
 //!   scroll bars, and what a scroll asks of its task.
+//! - [`guestbar`]: a session's icon-bar icons as the desktop's hosted slots.
+//! - [`guestmenu`]: the guest's menu as the desktop's menu chain.
 //! - [`kept`]: files handed over for a session before its HostFS worker
 //!   started.
 //! - [`launch`]: what a launch runs in its session.
 //! - [`launches`]: a session's launches as the front end follows them.
 //! - [`memory`]: how a session's memory is divided between its guest and
 //!   its worker.
+//! - [`nested`]: a window nested in another, its furniture drawn by the front
+//!   end.
 //! - [`offer`]: the offer to run a program again in machine mode.
 //! - [`opening`]: what an open hands over, gathered into launches.
 //! - [`pacing`]: how a session's sound is paced, and when its speaker's
 //!   notices are watched.
+//! - [`panes`]: which Wimp windows are panes, and of what.
 //! - [`placing`]: where a Wimp window stands as the desktop places it.
 //! - [`provenance`]: which session a launch runs in.
 //! - [`screen`]: a context's screen as its window shows it.
@@ -36,6 +42,12 @@
 
 extern crate alloc;
 
+/// Every request the unit tests make, metered per thread, so a test can
+/// refuse a call the room it asks for.
+#[cfg(test)]
+#[global_allocator]
+static ALLOC: tairix_fuzzseed::meter::Metered = tairix_fuzzseed::meter::Metered;
+
 /// The bundle's name, its manifest's: its store path and its processes carry
 /// it, and its refusals are stated under it.
 pub const APP_NAME: &str = "TAIRiXBridge";
@@ -47,6 +59,8 @@ pub mod debugger;
 pub mod error_box;
 pub mod events;
 pub mod frame;
+pub mod guestbar;
+pub mod guestmenu;
 pub mod input;
 pub mod kept;
 pub mod launch;

@@ -39,6 +39,9 @@ impl ButtonOrder {
     }
 }
 
+/// The code a Wimp task is given for Escape.
+pub const ESCAPE: u32 = 0x1B;
+
 /// The code a Wimp task is given for `key` going down, as RISC OS's Wimp
 /// gives it (`plans/RISCOS-EMULATOR.md` decision 14): a Latin-1 character as
 /// itself, Ctrl with a letter as its control code, and each key that types
@@ -68,7 +71,7 @@ pub fn wimp_code(key: &KeyInput) -> Option<u32> {
             let shifted = |base: u32| with_ctrl(base) + if shift { 0x10 } else { 0 };
             Some(match named {
                 NamedKeyCode::Enter => 0x0D,
-                NamedKeyCode::Escape => 0x1B,
+                NamedKeyCode::Escape => ESCAPE,
                 NamedKeyCode::Backspace => 0x08,
                 NamedKeyCode::Delete => 0x7F,
                 NamedKeyCode::Home => 0x1E,

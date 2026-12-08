@@ -40,6 +40,7 @@ mod program {
         AppBarClick, AppMenuItemId, ClipboardKind, MenuOutcome, WindowEvent, WindowRegion,
         WindowSizing,
     };
+    use tairix_abi::window_ipc::{MenuAnchor, MenuOwner};
     use tairix_abi::{Errno, FieldValue, ORIGIN_WIRE_LEN};
     use tairix_appdata::{Opening, Publication, PublishWorker, RtHost, Settings};
     use tairix_controls::damage::{self, Repaint};
@@ -868,11 +869,13 @@ mod program {
                     return;
                 }
             };
-            match self
-                .window
-                .client()
-                .open_menu(window_id, anchor, menu.model())
-            {
+            match self.window.client().open_menu(
+                MenuAnchor::Window {
+                    window_id,
+                    region: anchor,
+                },
+                menu.model(),
+            ) {
                 Ok(open_id) => self.menu = Some(MenuStatements::new(open_id, menu)),
                 Err(err) => app::report(APP_NAME, format_args!("menu refused ({err}); not shown")),
             }
@@ -943,7 +946,7 @@ mod program {
             };
             let revision = shown.next_revision();
             let restated = self.window.client().restate_menu(
-                window_id,
+                MenuOwner::Window(window_id),
                 shown.open_id(),
                 revision,
                 rows.model(),
@@ -1154,6 +1157,9 @@ mod program {
                 WindowEvent::AlternateCloseRequested { .. }
                 | WindowEvent::AppBarMenu { .. }
                 | WindowEvent::AppBarEntered { .. }
+                | WindowEvent::HostedSlotPressed { .. }
+                | WindowEvent::MenuChildWanted { .. }
+                | WindowEvent::MenuChildLeft { .. }
                 | WindowEvent::TerrainChanged { .. }
                 | WindowEvent::AlertClosed { .. }
                 | WindowEvent::Authorised { .. }

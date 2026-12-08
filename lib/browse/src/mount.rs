@@ -35,7 +35,9 @@ use tairix_abi::volume::DetachMode;
 #[cfg(any(feature = "rt", test))]
 use tairix_abi::volume::VolumeDetachRequest;
 #[cfg(feature = "rt")]
-use tairix_abi::volume::{VolumeRetitleRequest, VOLUME_DETACH_LEN, VOLUME_RETITLE_MAX_LEN};
+use tairix_abi::volume::{
+    VolumeRetitleRequest, VOLUME_DETACH_LEN, VOLUME_LEFT_IN_USE, VOLUME_RETITLE_MAX_LEN,
+};
 use tairix_abi::window_ipc::{AlertButton, AlertButtonRole, AlertSeverity, AlertSpec, SystemTask};
 use tairix_abi::{Errno, STORAGE_CATALOG};
 
@@ -157,7 +159,9 @@ const fn detach_request(volume_id: [u8; VOLUME_ID_LEN], asked: EjectAsked) -> Vo
 }
 
 /// Detach the volume published as `volume_id`, which the caller attached,
-/// once what it holds is written back, as `asked` asks.
+/// once what it holds is written back, as `asked` asks: [`Mounted::Ejected`],
+/// or [`Mounted::LeftInUse`] for one the user finished with that something
+/// still uses.
 ///
 /// # Errors
 ///
@@ -165,11 +169,12 @@ const fn detach_request(volume_id: [u8; VOLUME_ID_LEN], asked: EjectAsked) -> Vo
 /// image volume lies on it, [`Errno::PermissionDenied`] for a volume the
 /// caller may not detach.
 #[cfg(feature = "rt")]
-fn eject(volume_id: [u8; VOLUME_ID_LEN], asked: EjectAsked) -> Result<(), Errno> {
+fn eject(volume_id: [u8; VOLUME_ID_LEN], asked: EjectAsked) -> Result<Mounted, Errno> {
     let mut frame = [0u8; VOLUME_DETACH_LEN];
     detach_request(volume_id, asked).encode(&mut frame)?;
     match tairix_rt::volume_detach(&frame) {
-        0 => Ok(()),
+        0 => Ok(Mounted::Ejected),
+        ret if u64::try_from(ret) == Ok(VOLUME_LEFT_IN_USE) => Ok(Mounted::LeftInUse),
         err => Err(Errno::from_syscall(err)),
     }
 }
@@ -516,12 +521,10 @@ impl MountDone {
     /// has mounted writable already is refused rather than shown, so a
     /// window onto it is never taken for the read-only one asked for.
     pub fn shown(self) -> Result<Option<Vec<String>>, MountRefusal> {
-        // One the user finished with that something is still using stays, and
-        // one gone already is gone as asked: the user asked for neither, so is
-        // told of neither.
+        // One the user finished with that is gone already is gone as asked:
+        // the user did not ask, so is not told.
         if let (MountAct::Eject { asked, .. }, Err(err)) = (&self.act, &self.answer) {
-            let gone = *asked == EjectAsked::Finished && *err == Errno::NotFound;
-            if gone || asked.mode().left_in_use(*err) {
+            if *asked == EjectAsked::Finished && *err == Errno::NotFound {
                 return Ok(None);
             }
         }
@@ -545,7 +548,7 @@ impl MountDone {
                     String::from(volume.name()),
                 ]))
             }
-            Ok(Mounted::Ejected | Mounted::Retitled) => return Ok(None),
+            Ok(Mounted::Ejected | Mounted::LeftInUse | Mounted::Retitled) => return Ok(None),
             Ok(Mounted::Image(ImageAttachReply::Refused(why))) => why.reason(),
             // No launcher here asks for a directory or a name of its own.
             Ok(Mounted::Image(
@@ -575,6 +578,9 @@ pub enum Mounted {
     Image(ImageAttachReply),
     /// The volume was ejected.
     Ejected,
+    /// The volume the user finished with is left as it is: something still
+    /// uses it.
+    LeftInUse,
     /// The volume records its new title.
     Retitled,
 }
@@ -736,7 +742,7 @@ pub fn carry_out(act: MountAct) -> MountDone {
         }
         MountAct::Eject {
             volume_id, asked, ..
-        } => eject(*volume_id, *asked).map(|()| Mounted::Ejected),
+        } => eject(*volume_id, *asked),
         MountAct::Retitle {
             volume_id, titling, ..
         } => retitle(*volume_id, titling.title).map(|()| Mounted::Retitled),
@@ -1438,13 +1444,11 @@ mod tests {
             detach_request([5; 16], EjectAsked::Finished).mode,
             DetachMode::Idle
         );
-        for in_use in [Errno::Busy, Errno::NotEmpty] {
-            assert_eq!(
-                done(finished.clone(), Err(in_use)).shown(),
-                Ok(None),
-                "an image still in use stays, and nothing is said of it"
-            );
-        }
+        assert_eq!(
+            done(finished.clone(), Ok(Mounted::LeftInUse)).shown(),
+            Ok(None),
+            "an image still in use stays, and nothing is said of it"
+        );
         assert!(
             done(finished.clone(), Err(Errno::DeviceFault))
                 .shown()

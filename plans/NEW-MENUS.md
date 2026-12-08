@@ -24,6 +24,9 @@ Binding under `AGENTS.md` (§3, §15.18).
 | M10 | Every row states its function: the closed `AppMenuSymbol` vocabulary, a mark gutter beside the icon column, the danger hue on a destructive row's symbol, glyphs rasterised once per chain | done |
 | M11 | A row whose work is done in place may be chosen with the chain kept up: a secondary click chooses it and lights it a moment, the owner restates the rows, and every answer names the revision of the rows it was chosen from | done |
 | M12 | A row may name a RISC OS application folder, drawn by its sprite (`AppMenuItem::with_icon_riscos_application`); a row names a bundle, a class asset or a folder, never two (`plans/RISCOS-EMULATOR.md` RO32) | done |
+| M13 | A hosted environment's chains (`plans/RISCOS-EMULATOR.md` RO35): a chain hung from a hosted slot and answered to the application, its *Info* row the host's manifest naming the guest; rows that state no function, admitted to a host alone; a row's child given as it is reached; the owner's own window as a child; the owner's end of its chain | done |
+| M14 | Plates that scroll past the rows they show, every request still bounded (RO35) | planned |
+| M15 | The popup grab for a hosted look's own menus (RO35) | planned |
 
 Open decisions: none. Decision 4 is **settled** by the owner — floating chrome
 moves to 80% opacity as one shared value, and the blur stays the one the
@@ -257,24 +260,30 @@ clipboard (`MenuChain::entry_chord`), a cut taking nothing out unless the
 clipboard took it. The field cannot be masked — the model has no way to say so
 — so a menu row is structurally incapable of being a password prompt.
 
-**There is deliberately no app-drawn attached window.** M1d landed one — a
-surface the *application* presented, hanging off a menu row, detaching when
-its row was chosen — and it never found a client: a selection list cannot be
-one (a panel cannot conclude a gesture), and M3.4 established that a
-*desktop*-owned chain has no application to ask in the first place. The whole
-mechanism is deleted (D19). A presentation child the desktop draws itself is
-the information panel's kind, and one that takes an answer is the field's;
-neither is an application's surface.
+**There is no app-drawn attached surface.** M1d landed one — a surface the
+*application* presented, hanging off a menu row, detaching when its row was
+chosen — and it never found a client: a selection list cannot be one (a panel
+cannot conclude a gesture), and M3.4 established that a *desktop*-owned chain
+has no application to ask in the first place. The whole mechanism is deleted
+(D19). A presentation child the desktop draws itself is the information
+panel's kind, and one that takes an answer is the field's.
 
-`plans/RISCOS-EMULATOR.md` RO35 plans the client D19 lacked: a hosted RISC OS
-application's Save and Info boxes, as the owner's own window hung where a
-submenu hangs. With it come:
+A hosted environment is the client D19 lacked (M13, `plans/RISCOS-EMULATOR.md`
+RO35): a RISC OS application's Save and Info boxes are windows of its own,
+which the desktop *lends* the chain as a row's child rather than an attached
+surface — an existing top-level window of the chain's application, hung where
+a plate would hang, given the pointer and keys while it is, and out of sight
+once its row's child is let go. With it come:
 
-- children built on demand;
-- plates that scroll;
+- children given as their row is reached (`MenuChildWanted`,
+  `GiveMenuChild`, `MenuChildLeft`), at most eight plates deep;
 - rows from a hosted environment that state no function, the one exception to
-  M10;
-- a grab for a hosted look's own menu popups.
+  M10 — these and rows giving their child admitted only to a bundle whose
+  manifest declares it hosts a foreign desktop;
+- the owner's end of its own chain (`EndMenu`), open to any owner;
+- a chain hung from a hosted slot (`MenuAnchor::Slot`, `MenuOwner::Slot`);
+- plates that scroll (M14) and a grab for a hosted look's own menu popups
+  (M15), still to come.
 
 ### 1.5 The grab
 

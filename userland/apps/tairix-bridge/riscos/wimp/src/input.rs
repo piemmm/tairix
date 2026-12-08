@@ -27,6 +27,7 @@ use crate::message::{Message, To};
 use crate::queue::Queued;
 use crate::rect::Rect;
 use crate::window::Windows;
+use tairix_riscos_kernel::desktop::menu::MenuPath;
 
 /// What the button types that tell them apart make a single click and a
 /// drag of a button: the button times these; a double click is the button.
@@ -83,12 +84,38 @@ pub(crate) enum Act {
     /// The pointer come over icon `over` of a window, or its work area:
     /// shaped as that asks, unless it has moved on since.
     Shape { over: Option<(u32, u32)> },
+    /// Row `path` of task `owner`'s menu opening `serial` chosen, with
+    /// Adjust where `adjust`.
+    MenuChosen {
+        owner: u32,
+        serial: u32,
+        path: MenuPath,
+        adjust: bool,
+    },
+    /// Row `path` of task `owner`'s menu opening `serial` reached.
+    MenuReached {
+        owner: u32,
+        serial: u32,
+        path: MenuPath,
+    },
+    /// The child of row `path` of task `owner`'s menu opening `serial` left.
+    MenuLeft {
+        owner: u32,
+        serial: u32,
+        path: MenuPath,
+    },
+    /// Task `owner`'s menu opening `serial` closed by the user.
+    MenuDismissed { owner: u32, serial: u32 },
 }
 
 /// The task `act` is done for: its window's, and for a key that of the
 /// window the keys go to now.
 pub(crate) fn task_for(windows: &Windows, caret: Option<Caret>, act: &Act) -> Option<u32> {
     let window = match *act {
+        Act::MenuChosen { owner, .. }
+        | Act::MenuReached { owner, .. }
+        | Act::MenuLeft { owner, .. }
+        | Act::MenuDismissed { owner, .. } => return Some(owner),
         Act::Place { window, .. }
         | Act::Extend { window, .. }
         | Act::Word { window, .. }
@@ -119,13 +146,26 @@ pub(crate) fn act(os: &mut Os<'_>, handle: u32, act: Act) -> Result<Option<Act>,
         Act::Focus { window } => crate::caret::focused(os, window)?,
         Act::Key { code } => crate::caret::typed(os, code)?,
         Act::Shape { over } => crate::pointer::follow(os, over)?,
+        Act::MenuChosen {
+            owner,
+            serial,
+            path,
+            adjust,
+        } => crate::menu::chosen(os, owner, (serial, path), adjust)?,
+        Act::MenuReached {
+            owner,
+            serial,
+            path,
+        } => crate::menu::reached(os, owner, (serial, path))?,
+        Act::MenuLeft { serial, path, .. } => crate::menu::left(os, serial, &path)?,
+        Act::MenuDismissed { serial, .. } => crate::menu::dismissed(os, serial)?,
     }
     Ok(None)
 }
 
 /// `act` queued behind everything before it; lost where the queue has no
 /// room, as RISC OS loses what its buffers cannot hold.
-fn queue(os: &mut Os<'_>, act: Act) -> Result<(), Fail> {
+pub(crate) fn queue(os: &mut Os<'_>, act: Act) -> Result<(), Fail> {
     queued(os, act).map(drop)
 }
 
@@ -185,6 +225,11 @@ pub(crate) struct Pointer {
     under: Option<(u32, u32)>,
     /// Its shape is one an icon's validation set.
     shaped: bool,
+    /// The last `Menu` click reported: its task, window and icon.
+    menu_click: Option<(u32, u32, u32)>,
+    /// The button a menu row was chosen with, which `Wimp_GetPointerInfo`
+    /// reads as held until the pointer next moves.
+    chose: Option<u32>,
 }
 
 /// Where the pointer is for one event: the window it is over, its place on
@@ -264,6 +309,7 @@ pub(crate) fn input(os: &mut Os<'_>, event: InputEvent) -> Result<(), Fail> {
         InputEvent::Typed { code } => queue(os, Act::Key { code })?,
         InputEvent::Focus { window } => queue(os, Act::Focus { window })?,
         InputEvent::Left { window } => left(os, window)?,
+        InputEvent::BarClick { icon, button } => crate::bar::clicked(os, icon, button)?,
         InputEvent::Key(_)
         | InputEvent::Transition { .. }
         | InputEvent::Pointer { .. }
@@ -415,6 +461,7 @@ fn over(os: &mut Os<'_>, top: u32, (x, y): (i32, i32), buttons: u32) -> Result<(
         pointer.over = Some(window);
         pointer.at = at;
         pointer.buttons = buttons;
+        pointer.chose = None;
         was
     })?;
     if was.0 != Some(window) {
@@ -515,31 +562,14 @@ fn pressed(
             && apart(click.at, at) <= settings.double_move
     });
     match kind {
-        kind::NEVER | kind::RELEASE | kind::RELEASE_DRAG => {}
-        kind::DOUBLE | kind::DOUBLE_DRAG | kind::RESERVED => {
-            if double {
-                report(os, &press, button)?;
-            }
-        }
-        kind::DOUBLE_CLICK_DRAG => {
-            report(os, &press, if double { button } else { button * SINGLE })?;
-        }
-        kind::RADIO => {
-            let choosing = if button == ADJUST {
-                Choosing::Adjust
-            } else {
-                Choosing::Select
-            };
-            queue(
-                os,
-                Act::Choose {
-                    window,
-                    icon,
-                    choosing,
-                },
-            )?;
-            report(os, &press, button)?;
-        }
+        kind::RADIO => queue(
+            os,
+            Act::Choose {
+                window,
+                icon,
+                choosing: choosing_by(button),
+            },
+        )?,
         kind::WRITABLE_DRAG | kind::WRITABLE => {
             if let Some(x) = work_x(os, window, at.0)? {
                 queue(
@@ -551,15 +581,14 @@ fn pressed(
                     },
                 )?;
             }
-            if kind == kind::WRITABLE_DRAG {
-                report(os, &press, button)?;
-            }
         }
         kind::REPEAT => {
             press.repeat_due = Some(now + u64::from(byte_var(os, REPEAT_DELAY)?.max(1)));
-            report(os, &press, button)?;
         }
-        _ => report(os, &press, button)?,
+        _ => {}
+    }
+    if let Some(buttons) = press_reports(kind, button, double) {
+        report(os, &press, buttons)?;
     }
     crate::with(os, |wimp| {
         wimp.input.press = Some(press);
@@ -583,10 +612,51 @@ fn released(os: &mut Os<'_>, spot: Spot, button: u32) -> Result<(), Fail> {
         return Ok(());
     };
     let over_it = spot.is(press.window, press.icon);
-    if matches!(press.kind, kind::RELEASE | kind::RELEASE_DRAG) && press.stayed && over_it {
+    if reports_release(press.kind) && press.stayed && over_it {
         report(os, &press, button)?;
     }
     Ok(())
+}
+
+/// How a press of `button` chooses a radio icon.
+pub(crate) const fn choosing_by(button: u32) -> Choosing {
+    if button == ADJUST {
+        Choosing::Adjust
+    } else {
+        Choosing::Select
+    }
+}
+
+/// What a press of `button`, Select or Adjust, on what has button type
+/// `kind` reports as it goes down, a double click where `double`.
+const fn press_reports(kind: u32, button: u32, double: bool) -> Option<u32> {
+    match kind {
+        kind::NEVER | kind::RELEASE | kind::RELEASE_DRAG | kind::WRITABLE => None,
+        kind::DOUBLE | kind::DOUBLE_DRAG | kind::RESERVED => {
+            if double {
+                Some(button)
+            } else {
+                None
+            }
+        }
+        kind::DOUBLE_CLICK_DRAG => Some(if double { button } else { button * SINGLE }),
+        _ => Some(button),
+    }
+}
+
+/// Whether a press on what has button type `kind` reports as it is let go.
+const fn reports_release(kind: u32) -> bool {
+    matches!(kind, kind::RELEASE | kind::RELEASE_DRAG)
+}
+
+/// What a click of `button`, Select or Adjust, pressed and let go with the
+/// pointer still on what has button type `kind`, reports.
+pub(crate) const fn click_reports(kind: u32, button: u32) -> Option<u32> {
+    match press_reports(kind, button, false) {
+        Some(buttons) => Some(buttons),
+        None if reports_release(kind) => Some(button),
+        None => None,
+    }
 }
 
 /// `OS_Byte` variable `reason`'s value.
@@ -657,6 +727,12 @@ pub(crate) fn always(os: &mut Os<'_>) -> Result<Option<(u32, [u32; 5])>, Fail> {
 
 /// `Mouse_Click` of `buttons` for `press` given its window's task.
 fn report(os: &mut Os<'_>, press: &Press, buttons: u32) -> Result<(), Fail> {
+    crate::with(os, |wimp| {
+        let owner = wimp.windows.get(press.window).map(|window| window.owner);
+        wimp.input.menu_click = owner
+            .filter(|_| buttons == MENU)
+            .map(|owner| (owner, press.window, press.icon));
+    })?;
     let [x, y] = [press.at.0, press.at.1].map(i32::cast_unsigned);
     tell(
         os,
@@ -676,6 +752,17 @@ pub(crate) fn tell(os: &mut Os<'_>, window: u32, reason: u32, words: &[u32]) -> 
     else {
         return Ok(());
     };
+    tell_task(os, owner, reason, words)
+}
+
+/// Event `reason` with `words` given task `owner`, behind what was sent
+/// before; lost where the queue has no room.
+pub(crate) fn tell_task(
+    os: &mut Os<'_>,
+    owner: u32,
+    reason: u32,
+    words: &[u32],
+) -> Result<(), Fail> {
     let message = Message::of_words(reason, words).ok_or_else(|| os.no_memory())?;
     crate::with_tasks(os, |tasks| tasks.post(message, To::Task(owner)))?;
     Ok(())
@@ -694,10 +781,38 @@ pub(crate) fn get_pointer_info(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), F
         None => (u32::MAX, u32::MAX),
     };
     let [x, y] = [pointer.at.0, pointer.at.1].map(i32::cast_unsigned);
-    os.write_words(regs.r[1], &[x, y, pointer.buttons, window, icon])
+    let buttons = pointer.chose.unwrap_or(pointer.buttons);
+    os.write_words(regs.r[1], &[x, y, buttons, window, icon])
 }
 
 impl Pointer {
+    /// A `Menu` click on icon `icon` of window `window` reported to task
+    /// `owner`.
+    pub(crate) const fn menu_clicked(&mut self, owner: u32, window: u32, icon: u32) {
+        self.menu_click = Some((owner, window, icon));
+    }
+
+    /// The window and icon of the `Menu` click task `owner` answers with a
+    /// menu it makes: the last click reported, where it was a `Menu` click of
+    /// its, taken by the menu.
+    pub(crate) fn take_menu_click(&mut self, owner: u32) -> Option<(u32, u32)> {
+        self.menu_click
+            .take_if(|&mut (task, _, _)| task == owner)
+            .map(|(_, window, icon)| (window, icon))
+    }
+
+    /// A click other than a `Menu` one, or a key, reported: what a menu made
+    /// after it answers is not a `Menu` click.
+    pub(crate) const fn not_menu_click(&mut self) {
+        self.menu_click = None;
+    }
+
+    /// A menu row chosen with `button`, which its task reads as held as it
+    /// is told, until the pointer next moves.
+    pub(crate) const fn chosen_with(&mut self, button: u32) {
+        self.chose = Some(button);
+    }
+
     /// The window the press in progress went down on.
     pub(crate) fn pressed_in(&self) -> Option<u32> {
         self.press.map(|press| press.window)

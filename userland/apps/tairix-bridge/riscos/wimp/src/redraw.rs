@@ -3,7 +3,8 @@
 //! drawn by the Wimp itself for a window that redraws itself; the loops
 //! `Wimp_RedrawWindow` and `Wimp_UpdateWindow` begin and `Wimp_GetRectangle`
 //! goes on with draw each rectangle into the window's surface, the graphics
-//! window set to it and the origin set so the task draws in screen units. As
+//! window set to it and the surface placed where the window shows, so the
+//! task draws at the screen's own coordinates whatever it draws with. As
 //! RISC OS 5.30 draws each: the rectangle filter told of it, a redraw's
 //! cleared to the work area's colour, the post-rectangle filter told; the
 //! task given it; then, at its next `Wimp_GetRectangle`, the icons drawn over
@@ -287,8 +288,7 @@ fn begin(
             restore,
         });
     })?;
-    let [ox, oy] = [visible.x0.wrapping_neg(), visible.y0.wrapping_neg()];
-    vdu_point(os, 29, ox, oy)?;
+    os.place_output((visible.x0, visible.y0))?;
     next(os, regs, at)
 }
 
@@ -405,12 +405,6 @@ pub(crate) fn end(os: &mut Os<'_>) -> Result<(), Fail> {
     }
 }
 
-/// `VDU code, x; y;`.
-fn vdu_point(os: &mut Os<'_>, code: u8, x: i32, y: i32) -> Result<(), Fail> {
-    let ([x0, x1], [y0, y1]) = (crate::render::coordinate(x), crate::render::coordinate(y));
-    os.write_text(&[code, x0, x1, y0, y1])
-}
-
 /// `Wimp_ForceRedraw`: R1 to R4's box of window R0, in work-area units, or
 /// of the whole screen, in screen units, for -1, to be drawn again; with R1
 /// `TASK` and R2 3, the window's title bar, its title read again. An
@@ -425,7 +419,11 @@ pub(crate) fn force_redraw(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail>
         return crate::shown::refresh_titles(os, owner);
     }
     let asked = Rect::from_words([regs.r[1], regs.r[2], regs.r[3], regs.r[4]]);
+    if window::names_bar(regs.r[0]) {
+        return crate::bar::force(os, asked);
+    }
     if regs.r[0] == SCREEN {
+        crate::bar::force_screen(os, asked)?;
         return crate::with(os, |wimp| {
             for window in wimp.windows.all_mut().filter(|window| window.is_open()) {
                 let (dx, dy) = window.work_to_screen();
@@ -446,6 +444,7 @@ pub(crate) fn force_redraw(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail>
 /// the mode.
 pub(crate) fn all(os: &mut Os<'_>) -> Result<(), Fail> {
     crate::with(os, |wimp| {
+        wimp.icon_bar.redraw_all();
         for window in wimp.windows.all_mut().filter(|window| window.is_open()) {
             let (shown, extent) = (window.visible_work(), window.extent);
             window.invalid.add(shown, extent);

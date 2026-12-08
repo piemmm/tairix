@@ -363,8 +363,8 @@ fn a_desktop_call_is_refused_naming_itself_and_one_past_the_table_out_of_range()
         ))
     };
     assert_eq!(
-        swi(&mut s, chunk::WIMP + 0x14, &[]).map(drop),
-        needs("CreateMenu")
+        swi(&mut s, chunk::WIMP + 0x31, &[]).map(drop),
+        needs("TransferBlock")
     );
     assert_eq!(
         swi(&mut s, chunk::WIMP + 0x01, &[]).map(drop),

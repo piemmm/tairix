@@ -61,15 +61,33 @@ from its start.
 
 - **Members compressed on their own** (zip, Spark, ArcFS, a non-solid RAR
   member) are decoded by a cursor that keeps its place, so a member read in
-  order is decoded once; a read before the cursor starts a fresh one. A few
-  cursors are kept, one per reader working through a member.
+  order is decoded once. A few cursors are kept, one per reader working
+  through a member.
+- **A deflate or bzip2 member** also has places a decoder resumes from,
+  noted as one first passes them: for deflate a block start with the
+  inflater's window every 4 MiB at first, for bzip2 every block, each with
+  the member's check taken over every byte before it. A read decodes from the
+  nearest place or cursor before it, so a read deep in a long member — a
+  sector of an ISO image in a zip — decodes a stretch of it, not everything
+  before it, and a read resumed from a place is held to the member's check
+  at its end as one from its start is. The archive keeps the places of its
+  16 members read last within its share of the machine's memory — what
+  `lib/reclaim` gives one cache of decoded state, `TransformCache`, at the
+  pressure in force: once they fill it, the member holding the most memory
+  (of two holding as much, the one read longest ago) lets every other place
+  go, its spacing widening. Pressure that takes decoded state takes every
+  place but each member's start and every cursor, the driver told of it as
+  its process is (`FilesystemRead::relieve`); once it passes, reads note
+  places again at their first spacing. An ARC member is decoded from its
+  start, its methods noting no such place.
 - **An archive that is one stream** (a compressed tar, a lone gzip or bzip2
   file, a Squash file) is decoded through an index of places the decoder can
   resume at: every bzip2 block and every place a Squash stream's table is
-  cleared, at most 4096 of them, and for gzip a checkpoint of the inflater's
-  window every 4 MiB at first, at most 128 of them; half are dropped and the
-  spacing widened each time they fill.
-  A read decodes from the nearest place before it. The opening pass decodes
+  cleared, and for gzip a checkpoint of the inflater's window every 4 MiB at
+  first, held to the same share of memory as a member's; half are dropped and
+  the spacing widened each time they fill it, and pressure takes them as it
+  takes a member's. A read decodes from the nearest place before it, noting
+  those it passes beyond the last kept. The opening pass decodes
   the whole stream once, holding each gzip member to its CRC and length, and
   a Squash stream to its header's length, decoded no further than that: its
   cost is the stream's decoded length, which a gzip or bzip2 stream records

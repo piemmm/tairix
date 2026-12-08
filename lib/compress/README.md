@@ -44,9 +44,10 @@ A stream that is present whole goes through a plain function:
 
 - `inflate::inflate_into(src, dst) -> Result<usize, Error>` — a complete RFC
   1951 DEFLATE decompressor: stored, fixed-Huffman, and dynamic-Huffman
-  blocks, canonical Huffman tables built by the reference count/offset walk
-  (a real table-driven decode, not a linear scan over every code), and
-  overlapping back-references copied byte-by-byte.
+  blocks, canonical Huffman tables built by the reference count/offset walk,
+  each code of ten bits or fewer also found by one lookup of the stream's next
+  bits, and the stream decoded a word at a time while both buffers have room
+  for the widest step, giving back what it read ahead as it stops.
 - `inflate::inflate_prefix(src, dst) -> Result<usize, Error>` — the opening
   `dst.len()` bytes of a stream, decoding no further: a header read out of a
   compressed member costs the header, not the member.
@@ -84,9 +85,9 @@ and flushes it per packet — later packets still back-reference earlier ones:
   passes its trailer unchecked: what came before the checkpoint is unseen.
 
 The state values are large by nature: a decoder carries the 32 KiB history a
-back-reference may reach into (~34 KiB), and an encoder additionally carries
-the match finder (~220 KiB). Heap-own one; that is why there is no one-shot
-*encode* function to put one on a stack by accident.
+back-reference may reach into (~40 KiB with its code tables), and an encoder
+additionally carries the match finder (~220 KiB). Heap-own one; that is why
+there is no one-shot *encode* function to put one on a stack by accident.
 
 ## Archive formats: `bzip2`, `arc` and `squash`
 

@@ -31,6 +31,7 @@ use tairix_abi::window_ipc::{
     APP_MENU_MAX_TOTAL_ROWS, DESKTOP_LAYER_MAX_PER_CLIENT, HAND_OVER_RUN_PATH_MAX,
     TOOLTIP_TEXT_MAX, WINDOW_FOLDER_PICK_MAX, WINDOW_MAX_OPEN_TARGETS, WINDOW_TITLE_MAX,
 };
+use tairix_abi::window_ipc::{MenuAnchor, MenuChild, MenuOwner};
 use tairix_abi::{BundleId, CapabilityId, Errno, PublisherId};
 use tairix_display::{FrameRegion, SharedFrame, ShmMapper};
 use tairix_geometry::{Point, Rect, Region, Scale};
@@ -40,6 +41,7 @@ use tairix_abi::window_ipc::{
     RiscOsChoices, RiscOsChoicesChange, RiscOsMachine, RiscOsMachineChange, RiscOsProfile,
     RiscOsRole, ViewFilter, WindowView, DROP_LANDINGS_MAX, RISCOS_APPLICATIONS_MAX,
 };
+use tairix_abi::window_ipc::{HostedSlot, SlotPicture, SlotPress};
 
 use crate::client::{
     pointer_point, present_damage, present_damage_list, presented_damage, retained_damage, Answer,
@@ -176,7 +178,7 @@ fn drag_spot(client: &mut Client, window: u64, serial: u32) -> Result<String, Er
 /// The text committed into `window`'s menu open `open`, asked for and
 /// landed.
 fn menu_text(client: &mut Client, window: u64, open: u64) -> Result<Option<String>, Errno> {
-    client.ask_menu_text(window, open)?;
+    client.ask_menu_text(MenuOwner::Window(window), open)?;
     land(client, |answer| match answer {
         Answer::MenuText { text, .. } => Ok(text),
         other => Err(other),
@@ -481,6 +483,15 @@ impl CallerIdentity for MockIdentity {
     }
 }
 
+/// What a recording host was asked of hosted slots: each presented, with
+/// its picture's pixels, each withdrawn, and each window shown under one.
+#[derive(Default)]
+struct HostedLog {
+    presented: Vec<(ProcId, u64, Vec<u8>)>,
+    withdrawn: Vec<(ProcId, u64)>,
+    windows: Vec<(ProcId, u64, u64)>,
+}
+
 /// What a recording host was asked of attached windows.
 #[derive(Default)]
 struct AttachedLog {
@@ -488,6 +499,8 @@ struct AttachedLog {
     /// admission it was asked for.
     hosts_desktop: Option<AppIdentity>,
     admissions: Vec<(ProcId, Option<AppIdentity>)>,
+    /// What each admission asked for.
+    asked: Vec<crate::HostedAsk>,
     /// Every attached window opened — its id, parent, offset and framing —
     /// and every place given one.
     opened: Vec<(u64, u64, i32, i32, bool)>,
@@ -538,8 +551,11 @@ pub(crate) struct RecordingHost {
     /// every pick the engine refused past a bound, as `(caller, window)`.
     pick_focus: Vec<bool>,
     picks_refused: Vec<(ProcId, u64)>,
+    /// Each window chain opened: its window, its open, its anchor and its rows.
     menu_opens: Vec<(u64, u64, WindowRegion, AppMenu)>,
-    menu_restates: Vec<(u64, u64, u32, AppMenu)>,
+    menu_restates: Vec<(MenuOwner, u64, u32, AppMenu)>,
+    /// What a host of a foreign desktop asked of its chains.
+    hosted_menus: HostedMenus,
     tooltips: Vec<(u64, WindowRegion, String)>,
     refuse_tooltip: Option<Errno>,
     cursors: Vec<(u64, CursorShape)>,
@@ -559,6 +575,7 @@ pub(crate) struct RecordingHost {
     scroll_bars: Vec<(u64, ScrollBars)>,
     furniture: Vec<(u64, WindowFurniture)>,
     attached: AttachedLog,
+    hosted: HostedLog,
     size_states: Vec<(u64, WindowSizeState)>,
     refuse_size_state: Option<Errno>,
     app_bars: Vec<(ProcId, AppBar)>,
@@ -657,6 +674,17 @@ pub(crate) struct RecordingHost {
     refuse_authorise: Option<Errno>,
 }
 
+/// What the session was asked of a host's chains.
+#[derive(Default)]
+struct HostedMenus {
+    /// Each hosted slot's chain opened: its host, slot, open and rows.
+    slot_opens: Vec<(ProcId, u64, u64, AppMenu)>,
+    gifts: Vec<(ProcId, MenuOwner, u64, AppMenuItemId, MenuChild)>,
+    ends: Vec<(ProcId, MenuOwner, u64)>,
+    /// What a gift is answered, where a test has the host refuse one.
+    refuse_gift: Option<Errno>,
+}
+
 impl Default for RecordingHost {
     fn default() -> Self {
         Self {
@@ -702,6 +730,7 @@ impl Default for RecordingHost {
             refuse_authorise: None,
             menu_opens: Vec::new(),
             menu_restates: Vec::new(),
+            hosted_menus: HostedMenus::default(),
             tooltips: Vec::new(),
             refuse_tooltip: None,
             cursors: Vec::new(),
@@ -718,6 +747,7 @@ impl Default for RecordingHost {
             scroll_bars: Vec::new(),
             furniture: Vec::new(),
             attached: AttachedLog::default(),
+            hosted: HostedLog::default(),
             size_states: Vec::new(),
             refuse_size_state: None,
             app_bars: Vec::new(),
@@ -981,7 +1011,9 @@ impl WindowHost for RecordingHost {
         &mut self,
         owner: ProcId,
         app: Option<&AppIdentity>,
+        asked: crate::HostedAsk,
     ) -> Result<(), Errno> {
+        self.attached.asked.push(asked);
         self.attached.admissions.push((owner, app.copied()));
         if app.is_some() && app == self.attached.hosts_desktop.as_ref() {
             Ok(())
@@ -1256,27 +1288,61 @@ impl WindowHost for RecordingHost {
 
     fn menu_open_requested(
         &mut self,
-        window_id: u64,
+        client: ProcId,
+        anchor: MenuAnchor,
         open_id: u64,
-        anchor: WindowRegion,
         menu: &AppMenu,
     ) -> Result<(), Errno> {
         if let Some(err) = self.refuse_menu_open {
             return Err(err);
         }
-        self.menu_opens.push((window_id, open_id, anchor, *menu));
+        match anchor {
+            MenuAnchor::Window { window_id, region } => {
+                self.menu_opens.push((window_id, open_id, region, *menu));
+            }
+            MenuAnchor::Slot { slot_id } => {
+                self.hosted_menus
+                    .slot_opens
+                    .push((client, slot_id, open_id, *menu));
+            }
+        }
         Ok(())
     }
 
     fn menu_restate_requested(
         &mut self,
-        window_id: u64,
-        open_id: u64,
-        revision: u32,
+        _client: ProcId,
+        owner: MenuOwner,
+        (open_id, revision): (u64, u32),
         menu: &AppMenu,
     ) -> Result<(), Errno> {
-        self.menu_restates
-            .push((window_id, open_id, revision, *menu));
+        self.menu_restates.push((owner, open_id, revision, *menu));
+        Ok(())
+    }
+
+    fn menu_child_given(
+        &mut self,
+        client: ProcId,
+        owner: MenuOwner,
+        (open_id, item): (u64, AppMenuItemId),
+        child: &MenuChild,
+    ) -> Result<(), Errno> {
+        if let Some(err) = self.hosted_menus.refuse_gift {
+            return Err(err);
+        }
+        self.hosted_menus
+            .gifts
+            .push((client, owner, open_id, item, *child));
+        Ok(())
+    }
+
+    fn menu_end_requested(
+        &mut self,
+        client: ProcId,
+        owner: MenuOwner,
+        open_id: u64,
+    ) -> Result<(), Errno> {
+        self.hosted_menus.ends.push((client, owner, open_id));
         Ok(())
     }
 
@@ -1345,6 +1411,26 @@ impl WindowHost for RecordingHost {
 
     fn app_bar_withdrawn(&mut self, owner: ProcId) {
         self.app_bars_withdrawn.push(owner);
+    }
+
+    fn hosted_slot_declared(
+        &mut self,
+        owner: ProcId,
+        slot: &tairix_abi::window_ipc::HostedSlot,
+        pixels: &[u8],
+    ) -> Result<(), Errno> {
+        self.hosted
+            .presented
+            .push((owner, slot.slot_id, pixels.to_vec()));
+        Ok(())
+    }
+
+    fn hosted_slot_withdrawn(&mut self, owner: ProcId, slot_id: u64) {
+        self.hosted.withdrawn.push((owner, slot_id));
+    }
+
+    fn window_slot_set(&mut self, owner: ProcId, window_id: u64, slot_id: u64) {
+        self.hosted.windows.push((owner, window_id, slot_id));
     }
 
     fn backdrop_blur_set(&mut self, window: u64, radius_px: u16) {
@@ -3786,6 +3872,7 @@ fn an_attached_window_is_opened_only_for_an_application_hosting_a_foreign_deskto
     assert_eq!(refused_open, Err(Errno::PermissionDenied));
     let host = &loopback.borrow().host;
     assert_eq!(host.attached.admissions, [(proc_id(0xA1), Some(other))]);
+    assert_eq!(host.attached.asked, [crate::HostedAsk::AttachedWindow]);
     assert!(host.attached.opened.is_empty());
     assert_eq!(
         loopback.borrow().server.window_count(),
@@ -4178,6 +4265,34 @@ fn a_request_naming_another_applications_mailbox_is_refused() {
         "nor an attached window, though its application may open one"
     );
     assert!(loopback.borrow().host.attached.opened.is_empty());
+    assert_eq!(
+        settled(&mut client, |client| client
+            .set_app_bar(&sample_app_bar(EVENTS_B))),
+        Err(Errno::PermissionDenied),
+        "nor an icon-bar declaration, whose menu answers would land there"
+    );
+    let foreign_slot = HostedSlot {
+        event_endpoint: EVENTS_B,
+        ..hosted_slot(5)
+    };
+    assert_eq!(
+        settled(&mut client, |client| client
+            .set_hosted_slot(foreign_slot, &ONE_PIXEL)),
+        Err(Errno::PermissionDenied),
+        "nor a hosted slot, whose presses would land there"
+    );
+    assert!(loopback.borrow().host.hosted.presented.is_empty());
+    let mut sink = QueueSink::default();
+    assert_eq!(
+        loopback.borrow_mut().server.deliver_app_event(
+            &mut sink,
+            proc_id(0xA1),
+            &WindowEvent::AppBarDefault,
+            GRANTED
+        ),
+        Err(Errno::NotFound),
+        "no declaration was kept"
+    );
 }
 
 #[test]
@@ -6950,7 +7065,7 @@ fn a_slot_authorisation_is_answered_on_the_bar_route() {
     );
     assert!(loopback.borrow().host.authorisations.is_empty());
     client
-        .set_app_bar(&sample_app_bar(EVENTS_B))
+        .set_app_bar(&sample_app_bar(EVENTS_A))
         .expect("declared");
     assert_eq!(client.authorise(None, &task), Ok(()));
     let slot = AuthoriseFor::Slot(proc_id(0xA1));
@@ -6993,7 +7108,7 @@ fn a_slot_authorisation_is_answered_on_the_bar_route() {
     assert_eq!(
         sink.delivered,
         alloc::vec![(
-            EVENTS_B,
+            EVENTS_A,
             WindowEvent::Authorised {
                 window_id: None,
                 outcome: captured,
@@ -7036,7 +7151,7 @@ fn window_zero_is_refused_rather_than_taken_for_the_slot() {
     let mut client = connected(&loopback);
     loopback.borrow_mut().identity.apps = alloc::vec![(TICKET_A, settings_app())];
     client
-        .set_app_bar(&sample_app_bar(EVENTS_B))
+        .set_app_bar(&sample_app_bar(EVENTS_A))
         .expect("declared");
 
     assert_eq!(
@@ -9228,6 +9343,14 @@ fn sample_menu_anchor() -> WindowRegion {
     WindowRegion::new(12, 30, 0, 0).expect("a representable anchor")
 }
 
+/// A chain hung from `window` at `region`.
+const fn in_window(window: u64, region: WindowRegion) -> MenuAnchor {
+    MenuAnchor::Window {
+        window_id: window,
+        region,
+    }
+}
+
 #[test]
 fn a_kept_choice_answers_nothing_and_a_restate_is_the_open_owners_alone() {
     let loopback = Loopback::with_regions(&[(7, FRAME_LEN)]);
@@ -9235,11 +9358,17 @@ fn a_kept_choice_answers_nothing_and_a_restate_is_the_open_owners_alone() {
     let window = create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a");
     let menu = sample_open_menu();
     let open = client
-        .open_menu(window, sample_menu_anchor(), &menu)
+        .open_menu(
+            MenuAnchor::Window {
+                window_id: window,
+                region: sample_menu_anchor(),
+            },
+            &menu,
+        )
         .expect("the open is accepted");
     let item = AppMenuItemId::new(1).expect("a valid id");
     let kept = WindowEvent::MenuChosen {
-        window_id: window,
+        owner: MenuOwner::Window(window),
         open_id: open,
         revision: 0,
         item,
@@ -9250,7 +9379,7 @@ fn a_kept_choice_answers_nothing_and_a_restate_is_the_open_owners_alone() {
     }
     assert_eq!(sink.delivered.len(), 2, "any number before the answer");
     let stray = WindowEvent::MenuChosen {
-        window_id: window,
+        owner: MenuOwner::Window(window),
         open_id: open + 1,
         revision: 0,
         item,
@@ -9261,26 +9390,30 @@ fn a_kept_choice_answers_nothing_and_a_restate_is_the_open_owners_alone() {
     );
 
     client
-        .restate_menu(window, open, 1, &menu)
+        .restate_menu(MenuOwner::Window(window), open, 1, &menu)
         .expect("the owner restates its open chain");
     settled(&mut client, |_| Ok(())).expect("the restate is accepted");
     assert_eq!(
         loopback.borrow().host.menu_restates,
-        [(window, open, 1, menu)],
+        [(MenuOwner::Window(window), open, 1, menu)],
         "it reaches the host whole"
     );
     let mut other = connected_as(&loopback, TICKET_B);
     loopback.borrow_mut().ticket = TICKET_B;
     assert_eq!(
-        settled(&mut other, |client| client
-            .restate_menu(window, open, 1, &menu)),
+        settled(&mut other, |client| client.restate_menu(
+            MenuOwner::Window(window),
+            open,
+            1,
+            &menu
+        )),
         Err(Errno::NotFound),
         "another application's window is no window of its"
     );
     loopback.borrow_mut().ticket = TICKET_A;
     assert_eq!(
         settled(&mut client, |client| client.restate_menu(
-            window,
+            MenuOwner::Window(window),
             open + 7,
             1,
             &menu
@@ -9290,7 +9423,7 @@ fn a_kept_choice_answers_nothing_and_a_restate_is_the_open_owners_alone() {
     );
 
     let answer = WindowEvent::MenuClosed {
-        window_id: window,
+        owner: MenuOwner::Window(window),
         open_id: open,
         revision: 1,
         outcome: MenuOutcome::Dismissed,
@@ -9302,7 +9435,7 @@ fn a_kept_choice_answers_nothing_and_a_restate_is_the_open_owners_alone() {
         "nothing after the answer"
     );
     settled(&mut client, |client| {
-        client.restate_menu(window, open, 2, &menu)
+        client.restate_menu(MenuOwner::Window(window), open, 2, &menu)
     })
     .expect("a restate that crossed the answer is no refusal");
     assert_eq!(
@@ -9321,13 +9454,19 @@ fn a_burst_of_restates_of_one_open_reaches_the_host_as_its_first_and_its_newest(
     let window = create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a");
     let menu = sample_open_menu();
     let open = client
-        .open_menu(window, sample_menu_anchor(), &menu)
+        .open_menu(
+            MenuAnchor::Window {
+                window_id: window,
+                region: sample_menu_anchor(),
+            },
+            &menu,
+        )
         .expect("the open is accepted");
     settled(&mut client, |_| Ok(())).expect("the open settles");
     loopback.borrow_mut().holds_posts = true;
     for revision in 1..=3 {
         client
-            .restate_menu(window, open, revision, &menu)
+            .restate_menu(MenuOwner::Window(window), open, revision, &menu)
             .expect("posted or held");
     }
     for _ in 0..2 {
@@ -9336,7 +9475,10 @@ fn a_burst_of_restates_of_one_open_reaches_the_host_as_its_first_and_its_newest(
     }
     assert_eq!(
         loopback.borrow().host.menu_restates,
-        [(window, open, 1, menu), (window, open, 3, menu)],
+        [
+            (MenuOwner::Window(window), open, 1, menu),
+            (MenuOwner::Window(window), open, 3, menu)
+        ],
         "the second was never sent"
     );
     assert_eq!(client.take_owed(), None);
@@ -9361,7 +9503,8 @@ fn a_menu_open_is_owner_bound_single_pending_and_answered_exactly_once() {
     let mut other = connected_as(&loopback, TICKET_B);
     loopback.borrow_mut().ticket = TICKET_B;
     assert_eq!(
-        settled(&mut other, |client| client.open_menu(window, anchor, &menu)),
+        settled(&mut other, |client| client
+            .open_menu(in_window(window, anchor), &menu)),
         Err(Errno::NotFound)
     );
     assert!(loopback.borrow().host.menu_opens.is_empty());
@@ -9370,7 +9513,7 @@ fn a_menu_open_is_owner_bound_single_pending_and_answered_exactly_once() {
     // The owner's open reaches the host with the anchor and the whole menu
     // — title included — and mints an id.
     let open = client
-        .open_menu(window, anchor, &menu)
+        .open_menu(in_window(window, anchor), &menu)
         .expect("the open is accepted");
     assert_ne!(open, 0, "an open id is never zero");
     {
@@ -9393,7 +9536,7 @@ fn a_menu_open_is_owner_bound_single_pending_and_answered_exactly_once() {
     // never reaches here.
     assert_eq!(
         settled(&mut client, |client| client
-            .open_menu(window, anchor, &menu)),
+            .open_menu(in_window(window, anchor), &menu)),
         Err(Errno::AlreadyExists)
     );
     assert_eq!(loopback.borrow().host.menu_opens.len(), 1);
@@ -9406,7 +9549,7 @@ fn a_menu_open_is_owner_bound_single_pending_and_answered_exactly_once() {
             &loopback,
             &mut sink,
             &WindowEvent::MenuClosed {
-                window_id: window,
+                owner: MenuOwner::Window(window),
                 open_id: open + 1,
                 revision: 0,
                 outcome: MenuOutcome::Dismissed,
@@ -9418,7 +9561,7 @@ fn a_menu_open_is_owner_bound_single_pending_and_answered_exactly_once() {
 
     // The outcome that names it delivers to the owner's endpoint, once.
     let chosen = WindowEvent::MenuClosed {
-        window_id: window,
+        owner: MenuOwner::Window(window),
         open_id: open,
         revision: 0,
         outcome: MenuOutcome::Chosen(AppMenuItemId::new(1).expect("a valid id")),
@@ -9439,7 +9582,7 @@ fn a_menu_open_is_owner_bound_single_pending_and_answered_exactly_once() {
                 &loopback,
                 &mut sink,
                 &WindowEvent::MenuClosed {
-                    window_id: window,
+                    owner: MenuOwner::Window(window),
                     open_id: open,
                     revision: 0,
                     outcome,
@@ -9454,7 +9597,7 @@ fn a_menu_open_is_owner_bound_single_pending_and_answered_exactly_once() {
     // Answered, the window may open again — under a fresh id, so the two
     // gestures' answers can never be confused.
     let again = client
-        .open_menu(window, anchor, &menu)
+        .open_menu(in_window(window, anchor), &menu)
         .expect("a fresh open is accepted");
     assert_ne!(again, open, "an open id is never reused");
 }
@@ -9474,8 +9617,15 @@ fn committed_menu_text_is_owner_bound_taken_once_and_cleared_by_the_next_open() 
     let menu = sample_open_menu();
     let anchor = sample_menu_anchor();
     let open = client
-        .open_menu(window, anchor, &menu)
+        .open_menu(in_window(window, anchor), &menu)
         .expect("the open is accepted");
+    let record = |on: u64, open: u64, text: &str| {
+        loopback.borrow_mut().server.record_menu_text(
+            (proc_id(0xA1), MenuOwner::Window(on)),
+            open,
+            text,
+        )
+    };
 
     // With nothing recorded the pull answers the honest empty rather than a
     // fabricated name.
@@ -9484,34 +9634,14 @@ fn committed_menu_text_is_owner_bound_taken_once_and_cleared_by_the_next_open() 
     // A text may only be recorded against the open that window is still
     // waiting on: any other names a gesture whose answer has gone.
     assert_eq!(
-        loopback
-            .borrow_mut()
-            .server
-            .record_menu_text(window, open + 1, "stale.txt"),
+        record(window, open + 1, "stale.txt"),
         Err(Errno::OutOfRange)
     );
-    assert_eq!(
-        loopback
-            .borrow_mut()
-            .server
-            .record_menu_text(other, open, "elsewhere.txt"),
-        Err(Errno::OutOfRange)
-    );
+    assert_eq!(record(other, open, "elsewhere.txt"), Err(Errno::OutOfRange));
     // And never wider than a field can hold.
     let over = "n".repeat(APP_MENU_ENTRY_MAX + 1);
-    assert_eq!(
-        loopback
-            .borrow_mut()
-            .server
-            .record_menu_text(window, open, &over),
-        Err(Errno::LengthOutOfRange)
-    );
-
-    loopback
-        .borrow_mut()
-        .server
-        .record_menu_text(window, open, "report.txt")
-        .expect("the commit is recorded against its own open");
+    assert_eq!(record(window, open, &over), Err(Errno::LengthOutOfRange));
+    record(window, open, "report.txt").expect("the commit is recorded against its own open");
 
     // A window the caller does not own answers exactly like one that never
     // existed, and reads nothing.
@@ -9540,7 +9670,7 @@ fn committed_menu_text_is_owner_bound_taken_once_and_cleared_by_the_next_open() 
         &loopback,
         &mut sink,
         &WindowEvent::MenuClosed {
-            window_id: window,
+            owner: MenuOwner::Window(window),
             open_id: open,
             revision: 0,
             outcome: MenuOutcome::Entered(AppMenuItemId::new(90).expect("a valid id")),
@@ -9548,18 +9678,14 @@ fn committed_menu_text_is_owner_bound_taken_once_and_cleared_by_the_next_open() 
     )
     .expect("the outcome delivers");
     let again = client
-        .open_menu(window, anchor, &menu)
+        .open_menu(in_window(window, anchor), &menu)
         .expect("a fresh open is accepted");
-    loopback
-        .borrow_mut()
-        .server
-        .record_menu_text(window, again, "unpulled.txt")
-        .expect("recorded against the fresh open");
+    record(window, again, "unpulled.txt").expect("recorded against the fresh open");
     deliver(
         &loopback,
         &mut sink,
         &WindowEvent::MenuClosed {
-            window_id: window,
+            owner: MenuOwner::Window(window),
             open_id: again,
             revision: 0,
             outcome: MenuOutcome::Dismissed,
@@ -9567,7 +9693,7 @@ fn committed_menu_text_is_owner_bound_taken_once_and_cleared_by_the_next_open() 
     )
     .expect("the outcome delivers");
     let third = client
-        .open_menu(window, anchor, &menu)
+        .open_menu(in_window(window, anchor), &menu)
         .expect("a third open is accepted");
     assert_eq!(
         menu_text(&mut client, window, again),
@@ -9590,10 +9716,22 @@ fn each_windows_open_is_answered_on_its_own() {
     let anchor = sample_menu_anchor();
 
     let first_open = client
-        .open_menu(first, anchor, &menu)
+        .open_menu(
+            MenuAnchor::Window {
+                window_id: first,
+                region: anchor,
+            },
+            &menu,
+        )
         .expect("the first open");
     let second_open = client
-        .open_menu(second, anchor, &menu)
+        .open_menu(
+            MenuAnchor::Window {
+                window_id: second,
+                region: anchor,
+            },
+            &menu,
+        )
         .expect("the second open");
     assert_ne!(first_open, second_open);
 
@@ -9604,7 +9742,7 @@ fn each_windows_open_is_answered_on_its_own() {
             &loopback,
             &mut sink,
             &WindowEvent::MenuClosed {
-                window_id: first,
+                owner: MenuOwner::Window(first),
                 open_id: second_open,
                 revision: 0,
                 outcome: MenuOutcome::Dismissed,
@@ -9617,7 +9755,7 @@ fn each_windows_open_is_answered_on_its_own() {
         &loopback,
         &mut sink,
         &WindowEvent::MenuClosed {
-            window_id: first,
+            owner: MenuOwner::Window(first),
             open_id: first_open,
             revision: 0,
             outcome: MenuOutcome::Dismissed,
@@ -9630,7 +9768,7 @@ fn each_windows_open_is_answered_on_its_own() {
         &loopback,
         &mut sink,
         &WindowEvent::MenuClosed {
-            window_id: second,
+            owner: MenuOwner::Window(second),
             open_id: second_open,
             revision: 0,
             outcome: MenuOutcome::Chosen(AppMenuItemId::new(1).expect("a valid id")),
@@ -9652,7 +9790,15 @@ fn a_refused_menu_open_records_nothing_and_owes_nothing() {
     // The host cannot bring a chain up (its seat is held by a lock screen,
     // it is tearing down): the refusal is relayed verbatim.
     loopback.borrow_mut().host.refuse_menu_open = Some(Errno::NotSupported);
-    let refused_open = client.open_menu(window, anchor, &menu).expect("asked");
+    let refused_open = client
+        .open_menu(
+            MenuAnchor::Window {
+                window_id: window,
+                region: anchor,
+            },
+            &menu,
+        )
+        .expect("asked");
     assert_eq!(
         refusal(&mut client),
         Some(refused(
@@ -9669,7 +9815,7 @@ fn a_refused_menu_open_records_nothing_and_owes_nothing() {
             &loopback,
             &mut sink,
             &WindowEvent::MenuClosed {
-                window_id: window,
+                owner: MenuOwner::Window(window),
                 open_id: refused_open,
                 revision: 0,
                 outcome: MenuOutcome::Dismissed,
@@ -9681,8 +9827,13 @@ fn a_refused_menu_open_records_nothing_and_owes_nothing() {
     // And the window may open another at once.
     loopback.borrow_mut().host.refuse_menu_open = None;
     assert_eq!(
-        settled(&mut client, |client| client
-            .open_menu(window, anchor, &menu)),
+        settled(&mut client, |client| client.open_menu(
+            MenuAnchor::Window {
+                window_id: window,
+                region: anchor
+            },
+            &menu
+        )),
         Ok(refused_open + 1),
     );
 }
@@ -9697,11 +9848,17 @@ fn an_outcome_the_sink_refuses_stays_owed_until_one_is_accepted() {
     let menu = sample_open_menu();
     let anchor = sample_menu_anchor();
     let open = client
-        .open_menu(window, anchor, &menu)
+        .open_menu(
+            MenuAnchor::Window {
+                window_id: window,
+                region: anchor,
+            },
+            &menu,
+        )
         .expect("the open is accepted");
 
     let refused = WindowEvent::MenuClosed {
-        window_id: window,
+        owner: MenuOwner::Window(window),
         open_id: open,
         revision: 0,
         outcome: MenuOutcome::Refused(MenuRefusal::NoResources),
@@ -9712,8 +9869,13 @@ fn an_outcome_the_sink_refuses_stays_owed_until_one_is_accepted() {
         "a full mailbox is relayed, not swallowed"
     );
     assert_eq!(
-        settled(&mut client, |client| client
-            .open_menu(window, anchor, &menu)),
+        settled(&mut client, |client| client.open_menu(
+            MenuAnchor::Window {
+                window_id: window,
+                region: anchor
+            },
+            &menu
+        )),
         Err(Errno::AlreadyExists),
         "the open is still owed, so no second chain starts"
     );
@@ -9722,7 +9884,13 @@ fn an_outcome_the_sink_refuses_stays_owed_until_one_is_accepted() {
     deliver(&loopback, &mut sink, &refused).expect("an accepted outcome answers it");
     assert_eq!(sink.delivered.len(), 1);
     client
-        .open_menu(window, anchor, &menu)
+        .open_menu(
+            MenuAnchor::Window {
+                window_id: window,
+                region: anchor,
+            },
+            &menu,
+        )
         .expect("the window may open again");
 }
 
@@ -9766,9 +9934,11 @@ fn a_host_with_no_menu_service_refuses_an_open() {
     assert_eq!(decode_status_reply(&reply[..len]), Ok(()), "created");
 
     let open = request_frame(&WindowRequest::OpenMenu {
-        window_id: window,
+        anchor: MenuAnchor::Window {
+            window_id: window,
+            region: sample_menu_anchor(),
+        },
         open_id: ids.mint().expect("and the open"),
-        anchor: sample_menu_anchor(),
         menu: sample_open_menu(),
     });
     let outcome = server.serve(
@@ -9887,6 +10057,56 @@ fn sample_app_bar(endpoint: u64) -> AppBar {
     }
 }
 
+/// A bar's menu has no owner to ask for a row's child and no hosted
+/// program to say what a row does, so a declaration whose rows leave their
+/// function unstated or give their child is refused, from a host as from any
+/// other application, before the host is told of it.
+#[test]
+fn an_icon_bar_declaration_states_every_row_and_gives_no_child() {
+    let row = |gives: bool| {
+        let item = AppMenuItem::unstated(
+            AppMenuItemId::new(2).expect("a valid id"),
+            AppMenuLabel::new("Info").expect("a valid label"),
+        );
+        let item = if gives { item.giving_its_child() } else { item };
+        let mut bar = sample_app_bar(EVENTS_A);
+        bar.menu.push(AppMenuRow::Item(item)).expect("room");
+        bar
+    };
+    let mut giving = sample_app_bar(EVENTS_A);
+    giving
+        .menu
+        .push(AppMenuRow::Item(
+            AppMenuItem::new(
+                AppMenuItemId::new(3).expect("a valid id"),
+                AppMenuLabel::new("More").expect("a valid label"),
+                AppMenuSymbol::Open,
+            )
+            .giving_its_child(),
+        ))
+        .expect("room");
+    for hosting in [false, true] {
+        let loopback = if hosting {
+            hosting_loopback(&[(7, FRAME_LEN)])
+        } else {
+            Loopback::with_regions(&[(7, FRAME_LEN)])
+        };
+        let mut client = connected(&loopback);
+        for bar in [row(false), row(true), giving] {
+            assert_eq!(
+                settled(&mut client, |client| client.set_app_bar(&bar)),
+                Err(Errno::OutOfRange),
+                "hosting: {hosting}"
+            );
+        }
+        assert!(loopback.borrow().host.app_bars.is_empty());
+        settled(&mut client, |client| {
+            client.set_app_bar(&sample_app_bar(EVENTS_A))
+        })
+        .expect("one stating its rows is taken");
+    }
+}
+
 /// A client encodes every request into one buffer it holds for its own
 /// lifetime, so a short request issued after a wide one is byte-for-byte the
 /// request it would have been on its own.
@@ -9986,12 +10206,14 @@ fn an_icon_bar_declaration_reaches_the_host_and_routes_its_events() {
         ]
     );
 
-    // A re-declaration replaces the route whole rather than accumulating
-    // one, so an application that moves its mailbox is not delivered to
-    // both.
-    let moved = sample_app_bar(EVENTS_B);
+    // A declaration naming another application's mailbox is refused and
+    // the route the application declared stands.
     client.reap_posted();
-    client.set_app_bar(&moved).expect("re-declared");
+    assert_eq!(
+        settled(&mut client, |client| client
+            .set_app_bar(&sample_app_bar(EVENTS_B))),
+        Err(Errno::PermissionDenied)
+    );
     let mut sink = QueueSink::default();
     loopback
         .borrow_mut()
@@ -10005,7 +10227,7 @@ fn an_icon_bar_declaration_reaches_the_host_and_routes_its_events() {
         .expect("delivered");
     assert_eq!(
         sink.delivered,
-        alloc::vec![(EVENTS_B, WindowEvent::AppBarDefault.to_le_bytes())]
+        alloc::vec![(EVENTS_A, WindowEvent::AppBarDefault.to_le_bytes())]
     );
 }
 
@@ -12641,7 +12863,13 @@ fn no_request_a_loop_makes_waits_on_a_busy_session() {
         .create_popup(&popup_spec(parent, 8, EVENTS_A, 0, 0))
         .expect("named and posted");
     let open = client
-        .open_menu(parent, sample_menu_anchor(), &sample_open_menu())
+        .open_menu(
+            MenuAnchor::Window {
+                window_id: parent,
+                region: sample_menu_anchor(),
+            },
+            &sample_open_menu(),
+        )
         .expect("named and posted");
     let alert = client
         .open_alert(EVENTS_A, Some(parent), &sample_alert())
@@ -12932,5 +13160,470 @@ fn the_keyboard_mode_and_pointer_lock_reach_the_host_for_the_callers_own_window(
         loopback.borrow().host.pointer_locks,
         [(a, true)],
         "another client's request never reaches the host"
+    );
+}
+
+/// A guest slot of `slot_id` for a host whose events reach `EVENTS_A`, its
+/// picture `width` pixels across `stride` bytes and `height` down.
+fn hosted_slot_of(slot_id: u64, (width, height, stride): (u32, u32, u32)) -> HostedSlot {
+    HostedSlot {
+        slot_id,
+        event_endpoint: EVENTS_A,
+        label: tairix_abi::window_ipc::WindowTitle::new("SciCalc").expect("a label"),
+        picture: SlotPicture {
+            shm_handle: 0,
+            width_px: width,
+            height_px: height,
+            stride_bytes: stride,
+            format: DisplayFormat::Bgra8888,
+        },
+        place: 0,
+        revision: 3,
+    }
+}
+
+/// A guest slot of `slot_id`, its picture one pixel.
+fn hosted_slot(slot_id: u64) -> HostedSlot {
+    hosted_slot_of(slot_id, (1, 1, 4))
+}
+
+const ONE_PIXEL: [u8; 4] = [0xFF; 4];
+
+/// The handle the loopback grants a client's `n`th region from its start.
+const fn granted(n: u64) -> u64 {
+    0x44 + n
+}
+
+/// A hosting loopback whose first `count` granted regions each map `len`
+/// bytes.
+fn hosting_with_pictures(count: u64, len: usize) -> Rc<RefCell<Loopback>> {
+    let regions: Vec<(u64, usize)> = (0..count).map(|n| (granted(n), len)).collect();
+    hosting_loopback(&regions)
+}
+
+/// A slot an application hosting no foreign desktop presents is refused
+/// before anything is recorded or any route kept.
+#[test]
+fn a_hosted_slot_is_presented_only_for_an_application_hosting_a_foreign_desktop() {
+    let loopback = Loopback::with_regions(&[(granted(0), 4)]);
+    let mut client = connected(&loopback);
+    let refused = settled(&mut client, |client| {
+        client.set_hosted_slot(hosted_slot(5), &ONE_PIXEL)
+    });
+    assert_eq!(refused, Err(Errno::PermissionDenied));
+    assert!(loopback.borrow().host.hosted.presented.is_empty());
+    assert_eq!(
+        loopback.borrow().host.attached.asked,
+        [crate::HostedAsk::Slot]
+    );
+    let mut sink = QueueSink::default();
+    let pressed = loopback.borrow_mut().server.deliver_slot_press(
+        &mut sink,
+        (proc_id(0xA1), 5),
+        SlotPress::Primary,
+        3,
+        GRANTED,
+    );
+    assert_eq!(pressed, Err(Errno::NotFound), "no route kept");
+}
+
+/// A host's slot reaches the session with its picture as the region held
+/// it, and each press on it reaches the host's endpoint naming the slot.
+#[test]
+fn a_hosted_slot_reaches_its_host_and_its_presses_route_to_the_host() {
+    let loopback = hosting_with_pictures(1, 4);
+    let mut client = connected(&loopback);
+    settled(&mut client, |client| {
+        client.set_hosted_slot(hosted_slot(5), &ONE_PIXEL)
+    })
+    .expect("presented");
+    let pattern: Vec<u8> = (0..4).map(|i| region_byte(granted(0), i)).collect();
+    assert_eq!(
+        loopback.borrow().host.hosted.presented,
+        alloc::vec![(proc_id(0xA1), 5, pattern)],
+        "the region's own bytes, copied once"
+    );
+    let mut sink = QueueSink::default();
+    loopback
+        .borrow_mut()
+        .server
+        .deliver_slot_press(&mut sink, (proc_id(0xA1), 5), SlotPress::Middle, 3, GRANTED)
+        .expect("delivered");
+    let press = WindowEvent::HostedSlotPressed {
+        slot_id: 5,
+        press: SlotPress::Middle,
+        revision: 3,
+    };
+    assert_eq!(sink.delivered, alloc::vec![(EVENTS_A, press.to_le_bytes())]);
+    let other = loopback.borrow_mut().server.deliver_slot_press(
+        &mut sink,
+        (proc_id(0xA1), 6),
+        SlotPress::Primary,
+        3,
+        GRANTED,
+    );
+    assert_eq!(other, Err(Errno::NotFound), "a slot never presented");
+}
+
+/// A picture's rows are copied without the stride past them, so what is
+/// copied is the picture's own size; a region short of its rows is refused.
+#[test]
+fn a_hosted_slot_s_rows_are_copied_without_their_stride_and_a_short_region_is_refused() {
+    let loopback = hosting_with_pictures(1, 16);
+    let mut client = connected(&loopback);
+    settled(&mut client, |client| {
+        client.set_hosted_slot(hosted_slot_of(5, (1, 2, 8)), &[0; 16])
+    })
+    .expect("presented");
+    let rows: Vec<u8> = (0..4)
+        .chain(8..12)
+        .map(|i| region_byte(granted(0), i))
+        .collect();
+    assert_eq!(loopback.borrow().host.hosted.presented[0].2, rows);
+    let short = hosting_with_pictures(1, 2);
+    let mut client = connected(&short);
+    assert_eq!(
+        settled(&mut client, |client| {
+            client.set_hosted_slot(hosted_slot(5), &ONE_PIXEL)
+        }),
+        Err(Errno::LengthOutOfRange)
+    );
+    assert!(short.borrow().host.hosted.presented.is_empty());
+}
+
+/// A window is shown under its owner's own hosted slot, or its own slot,
+/// and under no other application's and no slot it does not present.
+#[test]
+fn a_window_is_shown_only_under_a_slot_its_owner_presents() {
+    let loopback = hosting_loopback(&[(7, FRAME_LEN), (granted(0), 4)]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "Calculator").expect("a window");
+    settled(&mut client, |client| {
+        client.set_hosted_slot(hosted_slot(5), &ONE_PIXEL)
+    })
+    .expect("presented");
+    settled(&mut client, |client| client.set_window_slot(window, 5)).expect("shown under it");
+    assert_eq!(
+        settled(&mut client, |client| client.set_window_slot(window, 6)),
+        Err(Errno::NotFound),
+        "a slot it does not present"
+    );
+    settled(&mut client, |client| client.set_window_slot(window, 0)).expect("its own again");
+    assert_eq!(
+        settled(&mut client, |client| client.set_window_slot(window + 1, 5)),
+        Err(Errno::NotFound),
+        "a window it does not own"
+    );
+    assert_eq!(
+        loopback.borrow().host.hosted.windows,
+        alloc::vec![(proc_id(0xA1), window, 5), (proc_id(0xA1), window, 0)]
+    );
+}
+
+/// A slot goes when its host withdraws it, once, and with its host.
+#[test]
+fn a_hosted_slot_goes_when_withdrawn_and_with_its_host() {
+    let loopback = hosting_with_pictures(2, 4);
+    let mut client = connected(&loopback);
+    for slot in [5, 6] {
+        settled(&mut client, |client| {
+            client.set_hosted_slot(hosted_slot(slot), &ONE_PIXEL)
+        })
+        .expect("presented");
+    }
+    let presents = |loopback: &Rc<RefCell<Loopback>>, slot| {
+        loopback.borrow().server.presents_slot(proc_id(0xA1), slot)
+    };
+    assert!(presents(&loopback, 5) && presents(&loopback, 6));
+    assert!(
+        !loopback.borrow().server.presents_slot(proc_id(0xB2), 5),
+        "another application presents none of them"
+    );
+    settled(&mut client, |client| client.remove_hosted_slot(5)).expect("withdrawn");
+    assert!(!presents(&loopback, 5) && presents(&loopback, 6));
+    assert_eq!(
+        settled(&mut client, |client| client.remove_hosted_slot(5)),
+        Err(Errno::NotFound),
+        "withdrawn once"
+    );
+    let inner = &mut *loopback.borrow_mut();
+    inner.server.client_exited(&mut inner.host, proc_id(0xA1));
+    assert!(!inner.server.presents_slot(proc_id(0xA1), 6));
+    assert_eq!(
+        inner.host.hosted.withdrawn,
+        alloc::vec![(proc_id(0xA1), 5), (proc_id(0xA1), 6)]
+    );
+    let mut sink = QueueSink::default();
+    let pressed = inner.server.deliver_slot_press(
+        &mut sink,
+        (proc_id(0xA1), 6),
+        SlotPress::Primary,
+        3,
+        GRANTED,
+    );
+    assert_eq!(pressed, Err(Errno::NotFound), "its route gone with it");
+}
+
+/// A host presents at most its bound of slots at once; presenting one it
+/// presents already is a replacement, not another.
+#[test]
+fn a_host_presents_at_most_its_bound_of_slots() {
+    let most = u64::try_from(tairix_abi::window_ipc::HOSTED_SLOTS_MAX).expect("small");
+    let loopback = hosting_with_pictures(most + 2, 4);
+    let mut client = connected(&loopback);
+    for slot in 1..=most {
+        settled(&mut client, |client| {
+            client.set_hosted_slot(hosted_slot(slot), &ONE_PIXEL)
+        })
+        .expect("within the bound");
+    }
+    assert_eq!(
+        settled(&mut client, |client| {
+            client.set_hosted_slot(hosted_slot(most + 1), &ONE_PIXEL)
+        }),
+        Err(Errno::NoSpace)
+    );
+    settled(&mut client, |client| {
+        client.set_hosted_slot(hosted_slot(most), &ONE_PIXEL)
+    })
+    .expect("presented again");
+}
+
+#[test]
+fn a_hosted_slot_s_pixels_are_exactly_its_picture_s_rows() {
+    let loopback = hosting_with_pictures(1, 4);
+    let mut client = connected(&loopback);
+    assert_eq!(
+        client.set_hosted_slot(hosted_slot(5), &[0xFF; 8]),
+        Err(Errno::LengthOutOfRange)
+    );
+    assert!(loopback.borrow().host.hosted.presented.is_empty());
+}
+
+/// A guest's menu: a row whose child its owner gives as it is reached, and a
+/// row stating no function.
+fn hosted_menu() -> AppMenu {
+    let mut menu = AppMenu::titled(AppMenuLabel::new("SciCalc").expect("a title"));
+    let item = |raw, text| {
+        AppMenuItem::unstated(
+            AppMenuItemId::new(raw).expect("an id"),
+            AppMenuLabel::new(text).expect("a label"),
+        )
+    };
+    menu.push(AppMenuRow::Item(item(1, "Info").giving_its_child()))
+        .expect("room");
+    menu.push(AppMenuRow::Item(item(2, "Quit"))).expect("room");
+    menu
+}
+
+/// A whole menu one of whose rows has its child given as it is reached.
+fn giving_menu() -> AppMenu {
+    let mut menu = AppMenu::titled(AppMenuLabel::new("Edit").expect("a title"));
+    menu.push(AppMenuRow::Item(
+        AppMenuItem::new(
+            AppMenuItemId::new(1).expect("an id"),
+            AppMenuLabel::new("Paste").expect("a label"),
+            AppMenuSymbol::Paste,
+        )
+        .giving_its_child(),
+    ))
+    .expect("room");
+    menu
+}
+
+/// Rows that state no function or whose child is given as they are reached
+/// are a foreign desktop's host's alone: any other application's open,
+/// restate or gift carrying them is refused, its host asked, and nothing
+/// reaches the session's menus.
+#[test]
+fn a_menu_only_a_foreign_desktop_s_host_may_declare_is_refused_any_other_application() {
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN)]);
+    let other = AppIdentity::new("os.tairix.paint", PublisherId::from_raw([4; 32]))
+        .expect("a well-formed identity");
+    loopback.borrow_mut().identity.apps = alloc::vec![(TICKET_A, other)];
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "Paint").expect("a window");
+    let anchor = MenuAnchor::Window {
+        window_id: window,
+        region: sample_menu_anchor(),
+    };
+    for menu in [hosted_menu(), giving_menu()] {
+        let opened = settled(&mut client, |client| client.open_menu(anchor, &menu));
+        assert_eq!(opened, Err(Errno::PermissionDenied));
+    }
+    assert!(loopback.borrow().host.menu_opens.is_empty());
+    let open = client
+        .open_menu(anchor, &sample_open_menu())
+        .expect("a whole menu stating every function opens");
+    let owner = MenuOwner::Window(window);
+    let restated = settled(&mut client, |client| {
+        client.restate_menu(owner, open, 1, &hosted_menu())
+    });
+    assert_eq!(restated, Err(Errno::PermissionDenied));
+    let item = AppMenuItemId::new(1).expect("an id");
+    let given = settled(&mut client, |client| {
+        client.give_menu_child(owner, (open, item), &MenuChild::Rows(sample_open_menu()))
+    });
+    assert_eq!(given, Err(Errno::PermissionDenied));
+    let host = &loopback.borrow().host;
+    assert!(host.menu_restates.is_empty() && host.hosted_menus.gifts.is_empty());
+    assert_eq!(
+        host.attached.admissions,
+        [(proc_id(0xA1), Some(other)); 4],
+        "the host asked each time"
+    );
+    assert_eq!(host.attached.asked, [crate::HostedAsk::Menu; 4]);
+}
+
+/// A host's chain is given its rows' children and ended by its owner while
+/// it is up: a window child only one of the caller's own, a gift or an end of
+/// an open just answered taking nothing, and of any other refused.
+#[test]
+fn a_host_gives_its_chain_s_children_and_ends_it_while_it_is_up() {
+    let loopback = hosting_loopback(&[(7, FRAME_LEN), (8, FRAME_LEN)]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "Bridge").expect("a window");
+    let dialogue = create_id(&mut client, 8, EVENTS_A, 1, "Info").expect("a window");
+    let owner = MenuOwner::Window(window);
+    let open = settled(&mut client, |client| {
+        client.open_menu(
+            MenuAnchor::Window {
+                window_id: window,
+                region: sample_menu_anchor(),
+            },
+            &hosted_menu(),
+        )
+    })
+    .expect("a host's menu opens");
+    assert!(!loopback.borrow().host.menu_opens[0]
+        .3
+        .states_every_function());
+    let item = AppMenuItemId::new(1).expect("an id");
+    for child in [
+        MenuChild::Rows(sample_open_menu()),
+        MenuChild::Window(dialogue),
+    ] {
+        settled(&mut client, |client| {
+            client.give_menu_child(owner, (open, item), &child)
+        })
+        .expect("given");
+    }
+    let unowned = settled(&mut client, |client| {
+        client.give_menu_child(owner, (open, item), &MenuChild::Window(99))
+    });
+    assert_eq!(unowned, Err(Errno::NotFound), "no window of the caller's");
+    let elsewhere = settled(&mut client, |client| {
+        client.give_menu_child(owner, (open + 1, item), &MenuChild::Window(dialogue))
+    });
+    assert_eq!(elsewhere, Err(Errno::OutOfRange), "an open never made");
+    assert_eq!(
+        loopback.borrow().host.hosted_menus.gifts,
+        [
+            (
+                proc_id(0xA1),
+                owner,
+                open,
+                item,
+                MenuChild::Rows(sample_open_menu())
+            ),
+            (
+                proc_id(0xA1),
+                owner,
+                open,
+                item,
+                MenuChild::Window(dialogue)
+            ),
+        ]
+    );
+    settled(&mut client, |client| client.end_menu(owner, open)).expect("ended");
+    assert_eq!(
+        loopback.borrow().host.hosted_menus.ends,
+        [(proc_id(0xA1), owner, open)]
+    );
+    let mut sink = QueueSink::default();
+    let closed = WindowEvent::MenuClosed {
+        owner,
+        open_id: open,
+        revision: 0,
+        outcome: MenuOutcome::Dismissed,
+    };
+    deliver(&loopback, &mut sink, &closed).expect("its one answer");
+    settled(&mut client, |client| client.end_menu(owner, open)).expect("ends nothing");
+    assert_eq!(loopback.borrow().host.hosted_menus.ends.len(), 1);
+    let late = settled(&mut client, |client| {
+        client.give_menu_child(owner, (open, item), &MenuChild::Window(dialogue))
+    });
+    assert_eq!(late, Err(Errno::NotFound), "a gift to a chain answered");
+    let ended_elsewhere = settled(&mut client, |client| client.end_menu(owner, open + 1));
+    assert_eq!(ended_elsewhere, Err(Errno::OutOfRange));
+}
+
+/// A chain hangs from a hosted slot only its owner presents, and what the
+/// session says of it reaches the host's endpoint for the slot, the open's
+/// one answer once.
+#[test]
+fn a_slot_s_chain_hangs_only_from_a_slot_its_owner_presents_and_answers_where_its_presses_go() {
+    let loopback = hosting_with_pictures(1, 4);
+    let mut client = connected(&loopback);
+    settled(&mut client, |client| {
+        client.set_hosted_slot(hosted_slot(5), &ONE_PIXEL)
+    })
+    .expect("presented");
+    let unpresented = settled(&mut client, |client| {
+        client.open_menu(MenuAnchor::Slot { slot_id: 6 }, &hosted_menu())
+    });
+    assert_eq!(unpresented, Err(Errno::NotFound));
+    let open = settled(&mut client, |client| {
+        client.open_menu(MenuAnchor::Slot { slot_id: 5 }, &hosted_menu())
+    })
+    .expect("opened at the slot");
+    assert_eq!(
+        loopback.borrow().host.hosted_menus.slot_opens,
+        [(proc_id(0xA1), 5, open, hosted_menu())]
+    );
+    let owner = MenuOwner::Slot(5);
+    let item = AppMenuItemId::new(1).expect("an id");
+    let wanted = WindowEvent::MenuChildWanted {
+        owner,
+        open_id: open,
+        revision: 0,
+        item,
+    };
+    let closed = WindowEvent::MenuClosed {
+        owner,
+        open_id: open,
+        revision: 0,
+        outcome: MenuOutcome::Chosen(item),
+    };
+    let mut sink = QueueSink::default();
+    let server = |loopback: &Rc<RefCell<Loopback>>, sink: &mut QueueSink, event| {
+        loopback
+            .borrow_mut()
+            .server
+            .deliver_slot_menu_event(sink, proc_id(0xA1), event)
+    };
+    server(&loopback, &mut sink, &wanted).expect("asked of its host");
+    server(&loopback, &mut sink, &closed).expect("answered");
+    assert_eq!(
+        server(&loopback, &mut sink, &closed),
+        Err(Errno::OutOfRange),
+        "answered once"
+    );
+    let windowed = WindowEvent::MenuClosed {
+        owner: MenuOwner::Window(5),
+        open_id: open,
+        revision: 0,
+        outcome: MenuOutcome::Chosen(item),
+    };
+    assert_eq!(
+        server(&loopback, &mut sink, &windowed),
+        Err(Errno::OutOfRange)
+    );
+    assert_eq!(
+        sink.delivered,
+        [
+            (EVENTS_A, wanted.to_le_bytes()),
+            (EVENTS_A, closed.to_le_bytes())
+        ]
     );
 }

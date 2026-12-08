@@ -11,6 +11,7 @@ use crate::context::ContextId;
 use crate::os::{Fail, Os};
 
 pub mod error_box;
+pub mod menu;
 pub mod wimp;
 
 /// A Wimp message's bounds, which a module making messages for the Wimp
@@ -327,7 +328,56 @@ pub struct WimpDesktop {
     /// title of the session takes, handed to what is given: empty where the
     /// program's line titles it, nothing where none is open.
     pub command_title: EachTitle,
+    /// What changes whenever an icon-bar icon comes, goes, moves along the
+    /// bar or is drawn again.
+    pub bar_generation: for<'a, 'b> fn(&'a mut Os<'b>) -> u64,
+    /// Each icon-bar icon drawn, left to right along the bar.
+    pub bar: EachBarIcon,
+    /// What changes whenever a menu opens, closes, is made again or shows
+    /// another plate.
+    pub menu_generation: for<'a, 'b> fn(&'a mut Os<'b>) -> u64,
+    /// The menu open.
+    pub menu: menu::EachMenu,
+    /// What the user did with it.
+    pub answer_menu: menu::AnswerMenu,
 }
+
+/// An icon-bar icon as the desktop shows it (`plans/RISCOS-EMULATOR.md`
+/// §9.8): a slot of its own on the desktop's bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarIconView<'a> {
+    /// Its number.
+    pub icon: u32,
+    /// The context of the task it is the icon of.
+    pub task: ContextId,
+    /// Its text, at most [`BAR_LABEL_MOST`] bytes, none of them below a
+    /// space: none for an icon that shows none.
+    pub label: &'a [u8],
+    /// Its picture's pixels across and down, each at most
+    /// [`BAR_PICTURE_MOST`].
+    pub size: [u32; 2],
+    /// Its picture, as the Wimp draws it, the top row first: each pixel
+    /// `&AARRGGBB`, its colour premultiplied by its alpha.
+    pub pixels: &'a [u32],
+    /// What changes whenever it is drawn again.
+    pub version: u64,
+}
+
+/// The most icons a session's icon bar holds: a bound on what its tasks may
+/// make it keep and show.
+pub const BAR_ICONS_MOST: usize = 1024;
+
+/// The most pixels across or down an icon-bar icon's picture holds: a
+/// bound on what one icon may have the session draw and send, and the most
+/// the desktop's slot for it shows.
+pub const BAR_PICTURE_MOST: u32 = tairix_abi::window_ipc::HOSTED_SLOT_PICTURE_MAX_SIDE;
+
+/// The most bytes of an icon-bar icon's text the desktop is told.
+pub const BAR_LABEL_MOST: usize = 64;
+
+/// The icon-bar icons drawn, each handed in turn to what is given, left to
+/// right along the bar.
+pub type EachBarIcon = for<'a, 'b, 'c> fn(&'a mut Os<'b>, &'c mut dyn FnMut(&BarIconView<'_>));
 
 /// A context's command window's own title and the number it took, handed to
 /// what is given.

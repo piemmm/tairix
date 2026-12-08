@@ -1301,6 +1301,20 @@ impl Taskbar {
         })
     }
 
+    /// Where the menu of `owner`'s hosted slot `slot_id` hangs: from that slot,
+    /// as an application's own menu hangs from its own. `None` while the
+    /// strip shows no such slot.
+    #[must_use]
+    pub fn hosted_menu_placement(
+        &self,
+        (owner, slot_id): (ProcId, u64),
+        scale: Scale,
+    ) -> Option<PlatePlacement> {
+        let index = self.apps.position_of_hosted(owner, slot_id)?;
+        let anchor = *self.layout(scale).apps.get(index)?;
+        Some(self.menu_placement(anchor, scale))
+    }
+
     /// Open the window picker over the application at `index`, anchored at
     /// its slot, offering `entries` (one per window, in open order).
     ///

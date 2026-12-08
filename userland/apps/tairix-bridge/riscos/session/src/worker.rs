@@ -45,7 +45,9 @@
 //! - **Containment.** A command the protocol does not allow, or a session
 //!   that fails, ends the worker with why.
 
+mod bar;
 mod desktop;
+mod menu;
 mod port;
 #[cfg(test)]
 mod tests;
@@ -76,6 +78,7 @@ use tairix_riscos_vdu::display;
 use tairix_sandbox::session::ShareWrite;
 use tairix_sandbox::{ProtoError, Waited, WorkerPort};
 
+use crate::credit::DesktopInput;
 use crate::protocol::{
     carried, printed, Command, Context, Cursor, Ending, Error, Event, Platform, Screen, Shape,
     BOOT, CONTEXTS_MOST, SCREEN_MOST, SLOT_LEAST,
@@ -291,6 +294,12 @@ struct Display<P, S> {
     /// The Wimp's count of its windows' changes as it stood when they were
     /// last told.
     desktop: Option<u64>,
+    /// What the front end was told of the icon bar, and the Wimp's count of
+    /// the bar's changes as it stood when it was last told whole.
+    bar: bar::SeenBar,
+    bar_generation: Option<u64>,
+    /// What the front end was told of the Wimp's menu.
+    menu: menu::SeenMenu,
     /// What the front end was told of each context's command window and
     /// hourglass.
     told: OrderedMap<Context, Told>,
@@ -785,6 +794,9 @@ where
         windows: OrderedMap::new(),
         window_visited: u32::MAX,
         desktop: None,
+        bar: bar::SeenBar::default(),
+        bar_generation: None,
+        menu: menu::SeenMenu::default(),
         told: OrderedMap::new(),
     };
     if kernel.os().hold_extension(display).is_err() {
@@ -1112,18 +1124,24 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
             });
     }
 
-    /// The desktop's input given the Window Manager, or let go where there
-    /// is none to take it.
+    /// The desktop's input given the Window Manager, the user's answers to
+    /// its menu in their place among the rest, or let go where there is none
+    /// to take it.
     fn apply_desktop_input(&mut self) {
         loop {
-            let Some(event) = self.port.borrow_mut().take_desktop_input() else {
+            let Some(input) = self.port.borrow_mut().take_desktop_input() else {
                 return;
             };
             let mut os = self.kernel.os();
             if let Some(desktop) = os.wimp_desktop() {
                 // Input the Wimp has no room for is lost, as RISC OS loses
                 // what its buffers cannot hold.
-                let _ = (desktop.input)(&mut os, event);
+                let _ = match input {
+                    DesktopInput::Event(event) => (desktop.input)(&mut os, event),
+                    DesktopInput::Menu(answered) => {
+                        (desktop.answer_menu)(&mut os, answered.answer())
+                    }
+                };
             }
         }
     }

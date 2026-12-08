@@ -65,11 +65,14 @@ pub(crate) fn announce(os: &mut Os<'_>, switched_with: [u32; 4]) -> Result<(), F
 pub(crate) enum Output {
     Screen,
     /// A sprite's image or mask: its pixels as a screen of `format` at
-    /// `canvas`, as a sprite of mode word `word` holds them.
+    /// `canvas`, as a sprite of mode word `word` holds them; where `placed`,
+    /// standing for the part of the screen its bottom left is placed at, in
+    /// OS units.
     Sprite {
         format: Format,
         canvas: Canvas,
         word: u32,
+        placed: Option<(i32, i32)>,
     },
 }
 
@@ -88,6 +91,17 @@ impl Vdu {
         match self.output {
             Output::Screen => self.screen.canvas(),
             Output::Sprite { canvas, .. } => Some(canvas),
+        }
+    }
+
+    /// Where the destination's bottom left stands on the screen, in OS
+    /// units: the corner but for a sprite placed on it.
+    pub(crate) const fn placed(&self) -> (i32, i32) {
+        match self.output {
+            Output::Sprite {
+                placed: Some(at), ..
+            } => at,
+            _ => (0, 0),
         }
     }
 

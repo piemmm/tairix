@@ -78,6 +78,7 @@ mod program {
     use tairix_abi::latency::DEFAULT_FRAME_BUDGET_NS;
 
     use tairix_abi::driver::display::DamageRect;
+    use tairix_abi::window_ipc::MenuAnchor;
     use tairix_abi::window_ipc::{
         AppMenuItemId, DialogModality, MenuOutcome, PointerAction, WindowEvent, WindowRegion,
     };
@@ -346,7 +347,13 @@ mod program {
                 return;
             }
         };
-        match client.open_menu(open.pane.id(), anchor, &model) {
+        match client.open_menu(
+            MenuAnchor::Window {
+                window_id: open.pane.id(),
+                region: anchor,
+            },
+            &model,
+        ) {
             Ok(open_id) => open.menu = Some(open_id),
             Err(err) => app::report(OWN_WORD, format_args!("menu refused ({err}); not shown")),
         }
@@ -2361,6 +2368,9 @@ mod program {
                 | WindowEvent::AppBarDefault
                 | WindowEvent::AppBarMenu { .. }
                 | WindowEvent::AppBarEntered { .. }
+                | WindowEvent::HostedSlotPressed { .. }
+                | WindowEvent::MenuChildWanted { .. }
+                | WindowEvent::MenuChildLeft { .. }
                 | WindowEvent::MenuClosed { .. }
                 | WindowEvent::MenuChosen { .. }
                 // The layer-surface feeds and a tool window's moves address
@@ -2479,6 +2489,9 @@ mod program {
             | WindowEvent::AppBarDefault
             | WindowEvent::AppBarMenu { .. }
             | WindowEvent::AppBarEntered { .. }
+            | WindowEvent::HostedSlotPressed { .. }
+            | WindowEvent::MenuChildWanted { .. }
+            | WindowEvent::MenuChildLeft { .. }
             | WindowEvent::MenuClosed { .. }
             | WindowEvent::MenuChosen { .. }
             | WindowEvent::TerrainChanged { .. }

@@ -78,15 +78,16 @@ pub(crate) const DIST_EXTRA: [u8; DIST_SYMBOLS] = [
 pub(crate) const FIXED_DISTANCE_LENGTHS: [u8; 32] = [5; 32];
 
 /// The fixed literal/length code lengths (RFC 1951 §3.2.6), used by
-/// `BTYPE = 01` blocks.
-pub(crate) fn fixed_literal_length_lengths() -> [u8; LIT_SYMBOLS] {
-    let mut lengths = [0u8; LIT_SYMBOLS];
-    lengths[0..144].fill(8);
-    lengths[144..256].fill(9);
-    lengths[256..280].fill(7);
-    lengths[280..288].fill(8);
+/// `BTYPE = 01` blocks: 8 bits, but 9 for 144 to 255 and 7 for 256 to 279.
+pub(crate) const FIXED_LITERAL_LENGTH_LENGTHS: [u8; LIT_SYMBOLS] = {
+    let mut lengths = [8u8; LIT_SYMBOLS];
+    let mut symbol = 144;
+    while symbol < 280 {
+        lengths[symbol] = if symbol < 256 { 9 } else { 7 };
+        symbol += 1;
+    }
     lengths
-}
+};
 
 /// The length symbol, its extra-bit count, and its extra-bit value for a
 /// match of `length` bytes (`MIN_MATCH..=MAX_MATCH`).

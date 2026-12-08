@@ -3,12 +3,17 @@ use alloc::vec::Vec;
 
 use tairix_abi::Errno;
 
+use tairix_browse::mount::Mounted;
+
 use super::{OpenedVolumes, FIRST_RETRY_NS, LONGEST_RETRY_NS};
 
 const GAME: [u8; 16] = [7; 16];
 /// The instant every sweep but the retry test's is made at.
 const NOW: u64 = 1_000;
 const DISC: [u8; 16] = [9; 16];
+/// Where the two images lie: neither inside the other's volume.
+const GAME_IMAGE: &[&str] = &["Users", "ann", "Home", "game.adf"];
+const DISC_IMAGE: &[&str] = &["Users", "ann", "Home", "disc.iso"];
 
 /// Whether a window shows a place within `root`, given the places windows
 /// show.
@@ -42,7 +47,9 @@ fn path(parts: &[&str]) -> Vec<String> {
 #[test]
 fn a_volume_is_unmounted_once_no_window_shows_it() {
     let mut opened = OpenedVolumes::new();
-    opened.opened(GAME, "game").expect("noted");
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
     let inside: &[&[&str]] = &[&["Storage", "game", "Levels"]];
     assert_eq!(asked(&mut opened, showing(inside), none_lost), None);
     let finished = opened
@@ -58,7 +65,7 @@ fn a_volume_is_unmounted_once_no_window_shows_it() {
         None,
         "asked once, not again while its answer is on its way"
     );
-    opened.landed(GAME, Ok(()), NOW);
+    opened.landed(GAME, Ok(&Mounted::Ejected), NOW);
     opened.child_ended(true);
     assert_eq!(
         asked(&mut opened, showing(&[]), none_lost),
@@ -70,7 +77,9 @@ fn a_volume_is_unmounted_once_no_window_shows_it() {
 #[test]
 fn a_sibling_of_a_similar_name_does_not_show_it() {
     let mut opened = OpenedVolumes::new();
-    opened.opened(GAME, "game").expect("noted");
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
     assert_eq!(
         asked(&mut opened, showing(&[&["Storage", "game"]]), none_lost),
         None
@@ -87,7 +96,9 @@ fn a_sibling_of_a_similar_name_does_not_show_it() {
 #[test]
 fn a_volume_in_use_is_asked_again_ever_more_rarely() {
     let mut opened = OpenedVolumes::new();
-    opened.opened(GAME, "game").expect("noted");
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
     let away = showing(&[]);
     let at = |opened: &mut OpenedVolumes, now: u64| {
         opened
@@ -95,7 +106,7 @@ fn a_volume_in_use_is_asked_again_ever_more_rarely() {
             .map(|finished| finished.volume_id)
     };
     assert_eq!(at(&mut opened, 0), Some(GAME));
-    opened.landed(GAME, Err(Errno::Busy), 0);
+    opened.landed(GAME, Ok(&Mounted::LeftInUse), 0);
     assert_eq!(opened.retry_at(true, none_lost), Some(FIRST_RETRY_NS));
     for now in [1, FIRST_RETRY_NS - 1] {
         assert_eq!(
@@ -105,7 +116,7 @@ fn a_volume_in_use_is_asked_again_ever_more_rarely() {
         );
     }
     assert_eq!(at(&mut opened, FIRST_RETRY_NS), Some(GAME));
-    opened.landed(GAME, Err(Errno::Busy), FIRST_RETRY_NS);
+    opened.landed(GAME, Ok(&Mounted::LeftInUse), FIRST_RETRY_NS);
     assert_eq!(
         opened.retry_at(true, none_lost),
         Some(FIRST_RETRY_NS * 3),
@@ -120,7 +131,7 @@ fn a_volume_in_use_is_asked_again_ever_more_rarely() {
     let mut now = FIRST_RETRY_NS + 1;
     let mut longest = 0;
     for _ in 0..32 {
-        opened.landed(GAME, Err(Errno::Busy), now);
+        opened.landed(GAME, Ok(&Mounted::LeftInUse), now);
         let retry = opened.retry_at(true, none_lost).expect("waiting");
         longest = longest.max(retry - now);
         now = retry;
@@ -132,13 +143,15 @@ fn a_volume_in_use_is_asked_again_ever_more_rarely() {
 #[test]
 fn a_volume_shown_again_and_left_again_is_asked_again() {
     let mut opened = OpenedVolumes::new();
-    opened.opened(GAME, "game").expect("noted");
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
     let inside: &[&[&str]] = &[&["Storage", "game"]];
     assert_eq!(
         asked(&mut opened, showing(&[]), none_lost).as_deref(),
         Some("game")
     );
-    opened.landed(GAME, Err(Errno::Busy), NOW);
+    opened.landed(GAME, Ok(&Mounted::LeftInUse), NOW);
     assert_eq!(asked(&mut opened, showing(inside), none_lost), None);
     assert_eq!(
         asked(&mut opened, showing(&[]), none_lost).as_deref(),
@@ -154,7 +167,9 @@ fn a_volume_shown_again_and_left_again_is_asked_again() {
 #[test]
 fn a_volume_found_shown_elsewhere_is_asked_again_once_that_window_leaves() {
     let mut opened = OpenedVolumes::new();
-    opened.opened(GAME, "game").expect("noted");
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
     assert_eq!(
         asked(&mut opened, showing(&[]), none_lost).as_deref(),
         Some("game")
@@ -180,8 +195,12 @@ fn a_volume_found_shown_elsewhere_is_asked_again_once_that_window_leaves() {
 #[test]
 fn one_unmount_is_asked_for_at_a_time() {
     let mut opened = OpenedVolumes::new();
-    opened.opened(GAME, "game").expect("noted");
-    opened.opened(DISC, "disc").expect("noted");
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
+    opened
+        .opened(DISC, "disc", &path(DISC_IMAGE))
+        .expect("noted");
     assert_eq!(
         asked(&mut opened, showing(&[]), none_lost).as_deref(),
         Some("game")
@@ -191,7 +210,7 @@ fn one_unmount_is_asked_for_at_a_time() {
         None,
         "the second waits for the first's answer"
     );
-    opened.landed(GAME, Ok(()), NOW);
+    opened.landed(GAME, Ok(&Mounted::Ejected), NOW);
     assert_eq!(
         asked(&mut opened, showing(&[]), none_lost).as_deref(),
         Some("disc")
@@ -203,7 +222,9 @@ fn one_unmount_is_asked_for_at_a_time() {
 #[test]
 fn an_unmount_is_on_its_way_until_it_is_settled() {
     let mut opened = OpenedVolumes::new();
-    opened.opened(GAME, "game").expect("noted");
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
     assert!(!opened.unmounting());
     assert!(opened.sweep((NOW, true), showing(&[]), none_lost).is_some());
     assert!(opened.unmounting());
@@ -213,14 +234,16 @@ fn an_unmount_is_on_its_way_until_it_is_settled() {
     opened.shown_at(GAME, &[]);
     assert!(!opened.unmounting(), "shown again");
     assert!(opened.sweep((NOW, true), showing(&[]), none_lost).is_some());
-    opened.landed(GAME, Err(Errno::Busy), NOW);
+    opened.landed(GAME, Ok(&Mounted::LeftInUse), NOW);
     assert!(!opened.unmounting(), "answered");
 }
 
 #[test]
 fn a_refusal_the_user_was_told_of_is_not_asked_about_again() {
     let mut opened = OpenedVolumes::new();
-    opened.opened(GAME, "game").expect("noted");
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
     assert_eq!(
         asked(&mut opened, showing(&[]), none_lost).as_deref(),
         Some("game")
@@ -240,15 +263,19 @@ fn a_refusal_the_user_was_told_of_is_not_asked_about_again() {
 #[test]
 fn a_volume_the_sweep_would_pass_over_names_no_retry() {
     let mut opened = OpenedVolumes::new();
-    opened.opened(GAME, "game").expect("noted");
-    opened.opened(DISC, "disc").expect("noted");
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
+    opened
+        .opened(DISC, "disc", &path(DISC_IMAGE))
+        .expect("noted");
     let away = showing(&[]);
     for _ in 0..2 {
         let finished = opened
             .sweep((0, true), &away, none_lost)
             .map(|f| f.volume_id);
         let id = finished.expect("one is asked");
-        opened.landed(id, Err(Errno::Busy), 0);
+        opened.landed(id, Ok(&Mounted::LeftInUse), 0);
     }
     assert_eq!(opened.retry_at(true, none_lost), Some(FIRST_RETRY_NS));
     assert_eq!(opened.retry_at(false, none_lost), None, "unmounting off");
@@ -280,7 +307,9 @@ fn a_volume_the_sweep_would_pass_over_names_no_retry() {
 #[test]
 fn only_a_launched_application_ending_asks_about_volumes_in_use() {
     let mut opened = OpenedVolumes::new();
-    opened.opened(GAME, "game").expect("noted");
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
     let away = showing(&[]);
     let asked_at = |opened: &mut OpenedVolumes, now: u64| {
         opened
@@ -288,7 +317,7 @@ fn only_a_launched_application_ending_asks_about_volumes_in_use() {
             .map(|f| f.volume_id)
     };
     assert_eq!(asked_at(&mut opened, 0), Some(GAME));
-    opened.landed(GAME, Err(Errno::Busy), 0);
+    opened.landed(GAME, Ok(&Mounted::LeftInUse), 0);
     opened.child_ended(false);
     assert_eq!(
         asked_at(&mut opened, 1),
@@ -306,8 +335,12 @@ fn only_a_launched_application_ending_asks_about_volumes_in_use() {
 #[test]
 fn nothing_is_unmounted_while_the_setting_is_off_or_the_volume_is_lost() {
     let mut opened = OpenedVolumes::new();
-    opened.opened(GAME, "game").expect("noted");
-    opened.opened(DISC, "disc").expect("noted");
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
+    opened
+        .opened(DISC, "disc", &path(DISC_IMAGE))
+        .expect("noted");
     let inside: &[&[&str]] = &[&["Storage", "game"], &["Storage", "disc"]];
     assert_eq!(asked(&mut opened, showing(inside), none_lost), None);
     assert!(
@@ -323,7 +356,7 @@ fn nothing_is_unmounted_while_the_setting_is_off_or_the_volume_is_lost() {
         "turned on, it unmounts what no window shows, but a lost volume is \
          the user's alone to let go"
     );
-    opened.landed(GAME, Ok(()), NOW);
+    opened.landed(GAME, Ok(&Mounted::Ejected), NOW);
     assert_eq!(
         asked(&mut opened, showing(&[]), none_lost).as_deref(),
         Some("disc"),
@@ -334,7 +367,9 @@ fn nothing_is_unmounted_while_the_setting_is_off_or_the_volume_is_lost() {
 #[test]
 fn a_volume_unmounted_some_other_way_is_forgotten_once_it_was_listed() {
     let mut fresh = OpenedVolumes::new();
-    fresh.opened(GAME, "game").expect("noted");
+    fresh
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
     fresh.mounted(|_| false);
     assert_eq!(
         asked(&mut fresh, showing(&[]), none_lost).as_deref(),
@@ -343,7 +378,9 @@ fn a_volume_unmounted_some_other_way_is_forgotten_once_it_was_listed() {
     );
 
     let mut opened = OpenedVolumes::new();
-    opened.opened(GAME, "game").expect("noted");
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
     opened.mounted(|id| *id == GAME);
     opened.mounted(|_| false);
     assert_eq!(asked(&mut opened, showing(&[]), none_lost), None);
@@ -352,7 +389,9 @@ fn a_volume_unmounted_some_other_way_is_forgotten_once_it_was_listed() {
 #[test]
 fn an_unmount_that_could_not_be_sent_is_asked_for_again() {
     let mut opened = OpenedVolumes::new();
-    opened.opened(GAME, "game").expect("noted");
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
     assert_eq!(
         asked(&mut opened, showing(&[]), none_lost).as_deref(),
         Some("game")
@@ -368,12 +407,99 @@ fn an_unmount_that_could_not_be_sent_is_asked_for_again() {
 #[test]
 fn opening_a_volume_twice_notes_it_once() {
     let mut opened = OpenedVolumes::new();
-    opened.opened(GAME, "game").expect("noted");
-    opened.opened(GAME, "game").expect("noted");
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
     assert_eq!(
         asked(&mut opened, showing(&[]), none_lost).as_deref(),
         Some("game")
     );
-    opened.landed(GAME, Ok(()), NOW);
+    opened.landed(GAME, Ok(&Mounted::Ejected), NOW);
     assert_eq!(asked(&mut opened, showing(&[]), none_lost), None);
+}
+
+#[test]
+fn a_volume_an_opened_image_lies_inside_waits_for_that_one_to_go() {
+    let mut opened = OpenedVolumes::new();
+    opened
+        .opened(DISC, "disc", &path(DISC_IMAGE))
+        .expect("noted");
+    opened
+        .opened(
+            GAME,
+            "game",
+            &path(&["Storage", "disc", "Games", "game.adf"]),
+        )
+        .expect("noted");
+    let game_shown: &[&[&str]] = &[&["Storage", "game"]];
+    assert_eq!(
+        asked(&mut opened, showing(game_shown), none_lost),
+        None,
+        "the disc is not asked about while the game opened from it is mounted"
+    );
+    assert_eq!(opened.retry_at(true, none_lost), None, "nor waited on");
+    assert_eq!(
+        asked(&mut opened, showing(&[]), none_lost).as_deref(),
+        Some("game"),
+        "the image inside is asked about first"
+    );
+    assert_eq!(asked(&mut opened, showing(&[]), none_lost), None);
+    opened.landed(GAME, Ok(&Mounted::Ejected), NOW);
+    assert_eq!(
+        asked(&mut opened, showing(&[]), none_lost).as_deref(),
+        Some("disc"),
+        "once the game is unmounted the disc it lay on is asked about"
+    );
+}
+
+#[test]
+fn an_unmount_asks_again_about_each_volume_found_in_use() {
+    let mut opened = OpenedVolumes::new();
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
+    opened
+        .opened(DISC, "disc", &path(DISC_IMAGE))
+        .expect("noted");
+    assert_eq!(
+        asked(&mut opened, showing(&[]), none_lost).as_deref(),
+        Some("game")
+    );
+    opened.landed(GAME, Ok(&Mounted::LeftInUse), NOW);
+    assert_eq!(
+        asked(&mut opened, showing(&[]), none_lost).as_deref(),
+        Some("disc")
+    );
+    opened.landed(DISC, Ok(&Mounted::Ejected), NOW);
+    assert_eq!(
+        asked(&mut opened, showing(&[]), none_lost).as_deref(),
+        Some("game"),
+        "what held the game may have been the disc"
+    );
+}
+
+#[test]
+fn a_volume_unmounted_some_other_way_asks_again_about_those_found_in_use() {
+    let mut opened = OpenedVolumes::new();
+    opened
+        .opened(GAME, "game", &path(GAME_IMAGE))
+        .expect("noted");
+    opened
+        .opened(DISC, "disc", &path(DISC_IMAGE))
+        .expect("noted");
+    opened.mounted(|_| true);
+    assert_eq!(
+        asked(&mut opened, showing(&[]), none_lost).as_deref(),
+        Some("game")
+    );
+    opened.landed(GAME, Ok(&Mounted::LeftInUse), NOW);
+    opened.mounted(|volume| *volume == GAME);
+    assert_eq!(
+        asked(&mut opened, showing(&[]), none_lost).as_deref(),
+        Some("game"),
+        "the disc's going may have let the game go"
+    );
 }

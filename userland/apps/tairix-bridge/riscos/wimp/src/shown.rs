@@ -35,6 +35,11 @@ pub(crate) const DESKTOP: WimpDesktop = WimpDesktop {
     quit,
     command_window: crate::commandwindow::started,
     command_title: crate::commandwindow::title,
+    bar_generation: crate::bar::generation,
+    bar: crate::bar::each,
+    menu_generation: crate::menu::generation,
+    menu: crate::menu::each,
+    answer_menu: crate::menu::answer,
 };
 
 fn task_generation(os: &mut Os<'_>) -> u64 {
@@ -289,29 +294,52 @@ fn ask(os: &mut Os<'_>, asked: Asked) -> Result<(), Fail> {
     Ok(())
 }
 
+/// How a read of a task's memory meets memory the task may not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reading {
+    /// As a Wimp call does: it aborts.
+    Aborting,
+    /// As the desktop's own look of the guest does, which no call asked for:
+    /// it reads nothing.
+    Peeking,
+}
+
 /// The text a title of `flags` and `data` shows, read where its task's
-/// memory is: none for a title that is not text.
-pub(crate) fn title_text(os: &mut Os<'_>, flags: u32, data: [u32; 3]) -> Result<Vec<u8>, Fail> {
+/// memory is as `reading` says: empty for a title that is not text, none
+/// where peeking meets memory its task may not read.
+pub(crate) fn title_text(
+    os: &mut Os<'_>,
+    flags: u32,
+    data: [u32; 3],
+    reading: Reading,
+) -> Result<Option<Vec<u8>>, Fail> {
     if flags & flag::TEXT == 0 {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     if flags & flag::INDIRECTED != 0 {
         let [buffer, _, size] = data;
         let most = (size as usize).min(TITLE_MOST);
-        return Ok(os.read_until(buffer, most, |b| b < b' ')?.0);
+        let ends = |b: u8| b < b' ';
+        return Ok(match reading {
+            Reading::Aborting => Some(os.read_until(buffer, most, ends)?.0),
+            Reading::Peeking => os.peek_until(buffer, most, ends)?.map(|(text, _)| text),
+        });
     }
     let bytes: [u8; 12] = core::array::from_fn(|n| data[n / 4].to_le_bytes()[n % 4]);
     let end = bytes.iter().position(|&b| b < b' ').unwrap_or(bytes.len());
-    tairix_util::fallible::copied(&bytes[..end]).ok_or_else(|| os.no_memory())
+    tairix_util::fallible::copied(&bytes[..end])
+        .map(Some)
+        .ok_or_else(|| os.no_memory())
 }
 
 /// The titles of task `owner`'s windows read again where its memory is, the
 /// desktop told of any that changed: after each of its polls, so an
 /// indirected title's change shows.
 pub(crate) fn refresh_titles(os: &mut Os<'_>, owner: u32) -> Result<(), Fail> {
+    // With no room to list them they are read again at a later poll.
     let mut handles = Vec::new();
     if !crate::with(os, |wimp| wimp.windows.owned_by(owner, &mut handles))? {
-        return Err(os.no_memory());
+        return Ok(());
     }
     for handle in handles {
         let title = crate::with(os, |wimp| {
@@ -322,7 +350,13 @@ pub(crate) fn refresh_titles(os: &mut Os<'_>, owner: u32) -> Result<(), Fail> {
         let Some((flags, data)) = title else {
             continue;
         };
-        let read = title_text(os, flags, data)?;
+        // A title its task's memory cannot give stays as last read rather
+        // than failing each of its task's polls.
+        let read = match title_text(os, flags, data, Reading::Peeking) {
+            Ok(Some(read)) => read,
+            Ok(None) | Err(Fail::Error(_)) => continue,
+            Err(fail) => return Err(fail),
+        };
         crate::with(os, |wimp| {
             let changed = wimp.windows.get_mut(handle).is_some_and(|window| {
                 let changed = window.title_text != read;

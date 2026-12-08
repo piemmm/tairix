@@ -50,6 +50,50 @@ pub fn wimp_session() -> Session {
     session_of(&MODULES, None)
 }
 
+/// A task's session of [`MODULES`] and `disc`, on the probed machine's
+/// screen, 640 by 480 at two OS units a pixel, which the Wimp keeps to from
+/// the task's first poll.
+pub fn bar_session_of(disc: Option<&Tree>) -> Session {
+    let mut s = session_of(&MODULES, disc);
+    initialise(&mut s, "Probe", Some(&[]));
+    s.kernel
+        .os()
+        .set_desktop_screen(tairix_riscos_kernel::desktop::DesktopScreen {
+            width: 640,
+            height: 480,
+            ..tairix_riscos_kernel::desktop::DesktopScreen::REFERENCE
+        });
+    drained_with(&mut s, NULLS_MASKED);
+    s
+}
+
+/// [`bar_session_of`] with no disc.
+pub fn bar_session() -> Session {
+    bar_session_of(None)
+}
+
+/// An icon of `flags` and `data` made on the bar at `window`, its box
+/// `width` by `height` OS units: its number.
+pub fn bar_icon(s: &mut Session, window: u32, flags: u32, data: [u32; 3], size: (i32, i32)) -> u32 {
+    let mut words = vec![window, 0, 0];
+    words.extend([size.0, size.1].map(i32::cast_unsigned));
+    words.push(flags);
+    words.extend(data);
+    s.kernel.os().write_words(BLOCK, &words).expect("the block");
+    swi(s, wimp::CREATE_ICON, &[0, BLOCK]).expect("made").r[0]
+}
+
+/// A click of `button` on icon `icon` from its slot on the bar.
+pub fn bar_click(s: &mut Session, icon: u32, button: u32) {
+    let mut os = s.kernel.os();
+    let desktop = os.wimp_desktop().expect("the Wimp's desktop");
+    (desktop.input)(
+        &mut os,
+        tairix_riscos_kernel::input::InputEvent::BarClick { icon, button },
+    )
+    .expect("taken");
+}
+
 /// A session of `modules` with the VDU drivers, and `disc` as its HostFS
 /// disc where it is given one.
 pub fn session_of(modules: &'static [&'static Builtin], disc: Option<&Tree>) -> Session {
@@ -68,6 +112,24 @@ pub fn font_session(disc: Option<&Tree>) -> Session {
     let s = session_of(&FONT_MODULES, disc);
     s.serve_fonts(Box::new(tairix_riscos_font::build::square_faces));
     s
+}
+
+/// Where [`found`] writes the name it finds.
+const FONT_NAME: u32 = 0xA100;
+
+/// The handle `Font_FindFont` answers for `name` at twelve points each way.
+pub fn found(s: &mut Session, name: &[u8]) -> u32 {
+    s.kernel
+        .os()
+        .write_terminated(FONT_NAME, name, 0, 32)
+        .expect("the name");
+    swi(
+        s,
+        tairix_riscos_kernel::swi::font::FIND_FONT,
+        &[0, FONT_NAME, 192, 192, 0, 0],
+    )
+    .expect("found")
+    .r[0]
 }
 
 /// The boxes the desktop was asked to show, each answered by `answer`.

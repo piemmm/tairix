@@ -321,7 +321,7 @@ impl Encoder {
 ///
 /// Reads the header from however the first bytes arrive, decodes the body
 /// across as many calls as it takes, and verifies the Adler-32 trailer once
-/// the stream ends. Around 34 KiB — see [`Inflater`] on where to keep it.
+/// the stream ends. Around 40 KiB — see [`Inflater`] on where to keep it.
 pub struct Decoder {
     body: Inflater,
     adler: Adler,

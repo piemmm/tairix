@@ -11,6 +11,7 @@ use tairix_abi::window_ipc::{
     AlertButton, AlertButtonRole, AlertSeverity, AlertSpec, AppMenu, AppMenuItemId, DialogModality,
     MenuOutcome, WindowEvent, WindowRegion, MENU_OPEN_REVISION,
 };
+use tairix_abi::window_ipc::{MenuAnchor, MenuOwner};
 use tairix_abi::Errno;
 use tairix_geometry::{Point, Rect, Region, Scale};
 use tairix_input::InputEvent;
@@ -127,7 +128,9 @@ pub fn event_time(event: &WindowEvent) -> u64 {
 /// Show `rows` in the menu `open` up over window `window_id`, a refusal
 /// reported under the program's `name`.
 pub fn restate(client: &mut Client, (name, window_id): (&str, u64), open: u64, rows: &AppMenu) {
-    if let Err(err) = client.restate_menu(window_id, open, MENU_OPEN_REVISION, rows) {
+    if let Err(err) =
+        client.restate_menu(MenuOwner::Window(window_id), open, MENU_OPEN_REVISION, rows)
+    {
         app::report(name, format_args!("the menu could not be updated ({err})"));
     }
 }
@@ -351,7 +354,13 @@ impl LibraryWindow {
     /// The desktop's refusal.
     pub fn open_menu(&self, client: &mut Client, at: Point, rows: &AppMenu) -> Result<u64, Errno> {
         let anchor = WindowRegion::new(at.x, at.y, 0, 0)?;
-        client.open_menu(self.pane.id(), anchor, rows)
+        client.open_menu(
+            MenuAnchor::Window {
+                window_id: self.pane.id(),
+                region: anchor,
+            },
+            rows,
+        )
     }
 
     /// Paint what changed, once, its cards' pictures from `pictures`, and

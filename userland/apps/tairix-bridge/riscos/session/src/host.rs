@@ -12,10 +12,12 @@
 //! the desktop font wait as one value each. A worker that reads no commands
 //! therefore runs out of ring and is contained, and grows nothing here.
 //!
-//! Input past a context's credit waits in `tairix_machines::input`'s queue:
-//! motion run together, a pointer's place moved on, and a press refused below
-//! the places kept for releases dropped with its release, so that a key or
-//! button the guest saw go down always comes up.
+//! Input past a context's or the desktop's credit waits in
+//! `tairix_machines::input`'s queue, the desktop's with the user's answers to
+//! the Wimp's menu in their places: motion run together, a pointer's place
+//! moved on, and a press refused below the places kept for releases dropped
+//! with its release, so that a key or button the guest saw go down always
+//! comes up.
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -35,9 +37,11 @@ use tairix_sandbox::session::{
 };
 use tairix_sandbox::wire::Writer;
 
+use crate::credit::DesktopInput;
 use crate::front::{Asked, Front, Unbelievable, Why};
 use crate::protocol::{
-    Begin, Command, Context, Event, Screen, Speaker, Stopped, FRAME_MOST, RELAY_MOST,
+    Begin, Command, Context, Event, MenuAnswered, Screen, Speaker, Stopped, DESKTOP, FRAME_MOST,
+    RELAY_MOST,
 };
 use crate::ring::{RECORD_MOST, RING_BYTES};
 
@@ -62,49 +66,70 @@ pub enum Unstarted {
     NoMemory,
 }
 
+/// `next` run together into `newest`, the newest input held, where the two
+/// are one run — motion with the buttons standing as they did, the latest of
+/// a run of places: whether it was.
+fn run_together(newest: &mut InputEvent, next: InputEvent) -> bool {
+    match (*newest, next) {
+        (
+            InputEvent::Motion { dx, dy, buttons },
+            InputEvent::Motion {
+                dx: more_x,
+                dy: more_y,
+                buttons: now,
+            },
+        ) if buttons == now => {
+            *newest = InputEvent::Motion {
+                dx: dx.saturating_add(more_x),
+                dy: dy.saturating_add(more_y),
+                buttons,
+            };
+            true
+        }
+        (InputEvent::Pointer { buttons, .. }, InputEvent::Pointer { buttons: now, .. })
+            if buttons == now =>
+        {
+            *newest = next;
+            true
+        }
+        (
+            InputEvent::Over {
+                window, buttons, ..
+            },
+            InputEvent::Over {
+                window: then,
+                buttons: now,
+                ..
+            },
+        ) if (window, buttons) == (then, now) => {
+            *newest = next;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// What a queue of held input holds: an input event, or, for the desktop,
+/// what the user did with the Wimp's menu.
+trait Holdable: Queued + Copy {
+    /// The event it is, where it is one.
+    fn event(self) -> Option<InputEvent>;
+
+    /// Whether it ends what the guest saw begin, as a release does: asked
+    /// only of what is no event.
+    fn ends(self) -> bool;
+
+    /// The command it goes as, held for `context`.
+    fn command(self, context: Context) -> Command<'static>;
+}
+
 /// An input event as a context's queue holds it.
 #[derive(Clone, Copy, Debug)]
 struct Waiting(InputEvent);
 
 impl Queued for Waiting {
     fn run_together(&mut self, next: &Self) -> bool {
-        match (self.0, next.0) {
-            (
-                InputEvent::Motion { dx, dy, buttons },
-                InputEvent::Motion {
-                    dx: more_x,
-                    dy: more_y,
-                    buttons: now,
-                },
-            ) if buttons == now => {
-                self.0 = InputEvent::Motion {
-                    dx: dx.saturating_add(more_x),
-                    dy: dy.saturating_add(more_y),
-                    buttons,
-                };
-                true
-            }
-            (InputEvent::Pointer { buttons, .. }, InputEvent::Pointer { buttons: now, .. })
-                if buttons == now =>
-            {
-                self.0 = next.0;
-                true
-            }
-            (
-                InputEvent::Over {
-                    window, buttons, ..
-                },
-                InputEvent::Over {
-                    window: then,
-                    buttons: now,
-                    ..
-                },
-            ) if (window, buttons) == (then, now) => {
-                self.0 = next.0;
-                true
-            }
-            _ => false,
-        }
+        run_together(&mut self.0, next.0)
     }
 
     fn is_key(&self) -> bool {
@@ -112,14 +137,68 @@ impl Queued for Waiting {
     }
 }
 
-/// Input held for one context past its credit, and the buttons the newest
-/// event sent or held leaves down.
-struct Held {
-    queue: InputQueue<Waiting>,
+impl Holdable for Waiting {
+    fn event(self) -> Option<InputEvent> {
+        Some(self.0)
+    }
+
+    fn ends(self) -> bool {
+        false
+    }
+
+    fn command(self, context: Context) -> Command<'static> {
+        Command::Input {
+            context,
+            event: self.0,
+        }
+    }
+}
+
+/// The desktop's input as its queue holds it.
+#[derive(Clone, Copy, Debug)]
+struct DesktopWaiting(DesktopInput);
+
+impl Queued for DesktopWaiting {
+    fn run_together(&mut self, next: &Self) -> bool {
+        match (&mut self.0, next.0) {
+            (DesktopInput::Event(newest), DesktopInput::Event(next)) => run_together(newest, next),
+            _ => false,
+        }
+    }
+
+    fn is_key(&self) -> bool {
+        matches!(self.0, DesktopInput::Event(InputEvent::Transition { .. }))
+    }
+}
+
+impl Holdable for DesktopWaiting {
+    fn event(self) -> Option<InputEvent> {
+        match self.0 {
+            DesktopInput::Event(event) => Some(event),
+            DesktopInput::Menu(_) => None,
+        }
+    }
+
+    fn ends(self) -> bool {
+        matches!(self.0, DesktopInput::Menu(answered) if answered.ends())
+    }
+
+    fn command(self, context: Context) -> Command<'static> {
+        match self.0 {
+            DesktopInput::Event(event) => Command::Input { context, event },
+            DesktopInput::Menu(answered) => Command::Menu(answered),
+        }
+    }
+}
+
+/// Input held for one context, or the desktop, past its credit, and the
+/// buttons the newest event sent or held leaves down.
+struct Held<W> {
+    queue: InputQueue<W>,
     buttons: u32,
 }
 
-impl Held {
+impl<W: Holdable> Held<W> {
     /// A context's, before any input: none where there is no memory for its
     /// queue.
     fn new() -> Option<Self> {
@@ -141,21 +220,36 @@ impl Held {
             InputEvent::Key(_)
             | InputEvent::Transition { .. }
             | InputEvent::Typed { .. }
-            | InputEvent::Focus { .. } => {}
+            | InputEvent::Focus { .. }
+            | InputEvent::BarClick { .. } => {}
         }
     }
 
-    /// `event` held behind the rest: whether it is held, or run together
-    /// with the one before, rather than dropped. A release — of a key, or of
-    /// a button the newest event left down — may take the places kept for
-    /// releases; anything else is held only below them.
-    fn hold(&mut self, event: InputEvent) -> bool {
-        let waiting = Waiting(event);
+    /// `waiting` held behind the rest: whether it is held, or run together
+    /// with the one before, rather than dropped. A release — of a key, of a
+    /// button the newest event left down, or of a menu's tree — may take the
+    /// places kept for releases; anything else is held only below them.
+    fn hold(&mut self, waiting: W) -> bool {
         if self.queue.run_together(&waiting) {
             return true;
         }
         let len = self.queue.len();
-        let taken = match event {
+        let taken = match waiting.event() {
+            Some(event) => self.admits(event, len),
+            None => takes_key(len, !waiting.ends()),
+        };
+        if !taken || !self.queue.push(waiting) {
+            return false;
+        }
+        if let Some(event) = waiting.event() {
+            self.note(event);
+        }
+        true
+    }
+
+    /// Whether `event` is held behind the `len` held.
+    fn admits(&mut self, event: InputEvent, len: usize) -> bool {
+        match event {
             InputEvent::Transition { key, down } => match u8::try_from(key) {
                 Ok(key) => self.queue.admit_key(key, down),
                 Err(_) => takes_key(len, down),
@@ -164,16 +258,12 @@ impl Held {
             | InputEvent::Motion { buttons, .. }
             | InputEvent::Over { buttons, .. } => takes_key(len, self.buttons & !buttons == 0),
             // The pointer leaving lets every button go.
+            InputEvent::Left { .. } => takes_key(len, self.buttons == 0),
             InputEvent::Key(_)
             | InputEvent::Typed { .. }
             | InputEvent::Focus { .. }
-            | InputEvent::Left { .. } => takes_key(len, true),
-        };
-        if !taken || !self.queue.push(waiting) {
-            return false;
+            | InputEvent::BarClick { .. } => takes_key(len, true),
         }
-        self.note(event);
-        true
     }
 }
 
@@ -379,7 +469,9 @@ pub struct Host<T: SessionTransport, S: Sink> {
     /// The damage record last copied out of the ring.
     pixels: Vec<u8>,
     /// Input past each context's credit.
-    held: OrderedMap<Context, Held>,
+    held: OrderedMap<Context, Held<Waiting>>,
+    /// Input past the desktop's credit, once it has had any.
+    desktop_held: Option<Held<DesktopWaiting>>,
 }
 
 impl<T: SessionTransport, S: Sink> Host<T, S> {
@@ -424,6 +516,7 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
             frame: Vec::new(),
             pixels,
             held: OrderedMap::new(),
+            desktop_held: None,
         };
         host.out.send(&Command::Begin(*begin));
         match host.out.why {
@@ -520,6 +613,7 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
             frame,
             pixels,
             held,
+            desktop_held,
         } = self;
         let Ok(event) = Event::decode(frame) else {
             return Err(out.condemn("an event that does not decode"));
@@ -529,7 +623,16 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
             Err(Unbelievable(why)) => return Err(out.condemn(why)),
         };
         match event {
-            Event::Credit { context, .. } => send_held(out, front, held, context),
+            Event::Credit { context, .. } if context == DESKTOP => {
+                if let Some(desktop_held) = desktop_held {
+                    send_held(out, front, desktop_held, DESKTOP);
+                }
+            }
+            Event::Credit { context, .. } => {
+                if let Some(held) = held.get_mut(&context) {
+                    send_held(out, front, held, context);
+                }
+            }
             Event::Ended { context, .. } => {
                 held.remove(&context);
             }
@@ -646,6 +749,9 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
     /// `event` for `context`: sent within its credit, else held behind the
     /// rest; whether it was sent or held rather than dropped.
     pub fn input(&mut self, context: Context, event: InputEvent) -> bool {
+        if context == DESKTOP {
+            return self.desktop_input(&DesktopInput::Event(event));
+        }
         if !self.front.runs(context) {
             return false;
         }
@@ -665,7 +771,34 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
             self.out.send(&Command::Input { context, event });
             return true;
         }
-        held.hold(event)
+        held.hold(Waiting(event))
+    }
+
+    /// What the user did with the Wimp's menu told, in its place among the
+    /// desktop's input: whether it was sent or held rather than dropped. An
+    /// answer while no menu is told goes nowhere.
+    pub fn menu(&mut self, answered: &MenuAnswered) -> bool {
+        self.front.menu_told() && self.desktop_input(&DesktopInput::Menu(*answered))
+    }
+
+    /// `input` for the desktop: sent within its credit, else held behind
+    /// the rest; whether it was sent or held rather than dropped.
+    fn desktop_input(&mut self, input: &DesktopInput) -> bool {
+        if self.desktop_held.is_none() {
+            self.desktop_held = Held::new();
+        }
+        let Some(held) = self.desktop_held.as_mut() else {
+            return false;
+        };
+        let waiting = DesktopWaiting(*input);
+        if held.queue.is_empty() && self.front.input(DESKTOP) {
+            if let Some(event) = waiting.event() {
+                held.note(event);
+            }
+            self.out.send(&waiting.command(DESKTOP));
+            return true;
+        }
+        held.hold(waiting)
     }
 
     /// Relay `serial` answered with `reply`: whether it was asked. A reply
@@ -721,21 +854,18 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
     }
 }
 
-/// The input held for `context` sent, as far as its credit lets it.
-fn send_held<T: SessionTransport, S: Sink>(
+/// The input `held` keeps for `context` sent, as far as its credit lets it.
+fn send_held<T: SessionTransport, S: Sink, W: Holdable>(
     out: &mut Out<T, S>,
     front: &mut Front,
-    held: &mut OrderedMap<Context, Held>,
+    held: &mut Held<W>,
     context: Context,
 ) {
-    let Some(waiting) = held.get_mut(&context) else {
-        return;
-    };
-    while !waiting.queue.is_empty() && front.input(context) {
-        let Some(Waiting(event)) = waiting.queue.pop_front() else {
+    while !held.queue.is_empty() && front.input(context) {
+        let Some(waiting) = held.queue.pop_front() else {
             return;
         };
-        out.send(&Command::Input { context, event });
+        out.send(&waiting.command(context));
     }
 }
 

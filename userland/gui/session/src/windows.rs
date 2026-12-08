@@ -21,8 +21,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::desktop::{DesktopInfo, DesktopText, Motion};
-use tairix_abi::driver::display::{DamageList, DisplayMode};
+use tairix_abi::driver::display::{DamageList, DamageRect, DisplayMode};
 use tairix_abi::input::KeyInput;
+use tairix_abi::window_ipc::HostedSlot;
 use tairix_abi::window_ipc::LandingStep;
 use tairix_abi::window_ipc::{
     encode_screensaver_reply, AppBar, AppMenu, ClipboardHeld, ClipboardKind, CursorShape,
@@ -32,9 +33,12 @@ use tairix_abi::window_ipc::{
     SystemTask, TerrainPlate, ToolOver, WindowEvent, WindowFurniture, WindowRegion, WindowView,
     MENU_OPEN_REVISION, WINDOW_SCREENSAVER_REPLY_MAX,
 };
+use tairix_abi::window_ipc::{AppMenuItemId, MenuAnchor, MenuChild, MenuOwner};
 use tairix_abi::{AppIdentity as AttestedApp, BundleId, Errno, ProcId};
 use tairix_browse::DirectorySource;
-use tairix_controls::{ChainModel, PlatePlacement, RowIcon, WindowSizeState};
+use tairix_controls::{
+    ChainModel, ChainRow, MenuItem, PlatePlacement, RowIcon, WindowSizeState, INFO_ROW_LABEL,
+};
 use tairix_display::{winframe, FrameRing, OnScreen, SharedFrame};
 use tairix_icon::{ArtworkOutcome, IconKind, IconRequest};
 use tairix_log::{EventId, Field, FieldValue};
@@ -42,7 +46,7 @@ use tairix_theme::CursorKind;
 use tairix_wallpaper::DesktopSettings;
 use tairix_window::{
     Activation, AlertOpen, AttachedSpec, AuthoriseFor, ClientRegion, CursorSetName, DialogSpec,
-    FrameUse, HandOverDesk, OpenEntry, PlacedFile, PreviewSize, ToolSpec, WallpaperName,
+    FrameUse, HandOverDesk, HostedAsk, OpenEntry, PlacedFile, PreviewSize, ToolSpec, WallpaperName,
     WindowHost,
 };
 
@@ -51,7 +55,7 @@ use crate::launch::{
     open_entry, resolve_launch, DocumentAuthority, DocumentRelay, Launch, LaunchHost, LaunchTarget,
 };
 use crate::riscos::{self as registry, LaunchAsk, RiscOsHost};
-use tairix_taskbar::menu::{about_sheet, app_menu};
+use tairix_taskbar::menu::{about_sheet, app_menu, hosted_about_sheet};
 use tairix_taskbar::MenuSubject;
 use tairix_window::WindowSizing;
 use tairix_wm::{
@@ -70,7 +74,7 @@ use crate::layer::{
     LayerDecision, LayerState, LayerSurface,
 };
 use crate::lock::ScreenLock;
-use crate::menu::{ChainGeometry, ChainOwner, MenuChain, ModelRefused};
+use crate::menu::{self, ChainGeometry, ChainOwner, GiftRefused, MenuChain, ModelRefused};
 use crate::picker::{PickAsk, PickId, PickSources, PickerSlot, SessionPicker};
 use crate::resolution::ResolutionPrompt;
 use crate::saver::SaverCatalog;
@@ -149,6 +153,22 @@ pub const ATTACHED_REFUSED: EventId = EventId(20_050);
 
 /// The exact message [`ATTACHED_REFUSED`] is emitted with.
 pub const ATTACHED_REFUSED_MESSAGE: &str = "attached window refused";
+
+/// Event id of an application's request for an icon-bar slot for an
+/// application it hosts, refused because its signed manifest does not
+/// declare it hosts a foreign desktop.
+pub const HOSTED_SLOT_REFUSED: EventId = EventId(20_051);
+
+/// The exact message [`HOSTED_SLOT_REFUSED`] is emitted with.
+pub const HOSTED_SLOT_REFUSED_MESSAGE: &str = "hosted slot refused";
+
+/// Event id of an application's menu with a row that states no function or
+/// gives its child, refused because its signed manifest does not declare it
+/// hosts a foreign desktop.
+pub const HOSTED_MENU_REFUSED: EventId = EventId(20_052);
+
+/// The exact message [`HOSTED_MENU_REFUSED`] is emitted with.
+pub const HOSTED_MENU_REFUSED_MESSAGE: &str = "hosted menu refused";
 
 /// Event id of a hand-over that reached a running instance but may bring
 /// nothing forward, because the user was neither working in the caller nor
@@ -2069,6 +2089,48 @@ impl ShellWindowHost<'_> {
     /// manifest, so an application cannot state an identity that is not its
     /// own — and a process with nothing attesting one gets no information row
     /// at all rather than a fabricated panel.
+    /// The model `client`'s chain for `owner` shows `menu` as: a window's with
+    /// the information row its application declared, a hosted slot's with the
+    /// desktop's own, its host's signed manifest naming the guest it hosts.
+    fn app_menu_model(
+        &self,
+        client: ProcId,
+        owner: MenuOwner,
+        menu: &AppMenu,
+    ) -> Result<ChainModel, Errno> {
+        let slot_id = match owner {
+            MenuOwner::Window(window_id) => return Ok(self.window_menu(window_id, menu)),
+            MenuOwner::Slot(slot_id) => slot_id,
+        };
+        let identity = self.apps.attested_identity(client).ok_or(Errno::NotFound)?;
+        let guest = self
+            .apps
+            .hosted_label(client, slot_id)
+            .ok_or(Errno::NotFound)?;
+        let mut model = ChainModel::from_app_menu(menu.title(), menu, None);
+        model.push(ChainRow::info(
+            MenuItem::new(INFO_ROW_LABEL).with_group_break(true),
+            hosted_about_sheet(&identity, &guest),
+        ));
+        self.apps.source_sheet(client, &mut model);
+        Ok(model)
+    }
+
+    /// The size, in physical pixels, of `owner`'s window `window_id`, where it
+    /// may be lent to `owner`'s chain as a row's child: a top-level window of
+    /// the chain's own application that is not the one the chain hangs from.
+    fn lendable(&self, owner: MenuOwner, window_id: u64) -> Option<(u32, u32)> {
+        if owner.window() == Some(window_id) {
+            return None;
+        }
+        let record = self.windows.records.get(&window_id)?;
+        if record.standing != Standing::TopLevel {
+            return None;
+        }
+        let bounds = self.compositor.window(record.wm)?.bounds();
+        Some((bounds.width, bounds.height))
+    }
+
     fn window_menu(&self, window_id: u64, menu: &AppMenu) -> ChainModel {
         let sheet = self.windows.owner_of(window_id).and_then(|owner| {
             let identity = self.apps.attested_identity(owner)?;
@@ -2750,12 +2812,18 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         &mut self,
         owner: ProcId,
         app: Option<&AttestedApp>,
+        asked: HostedAsk,
     ) -> Result<(), Errno> {
         if app.is_some_and(|app| self.manifests.hosts_foreign_desktop(app)) {
             return Ok(());
         }
+        let event = match asked {
+            HostedAsk::AttachedWindow => (ATTACHED_REFUSED, ATTACHED_REFUSED_MESSAGE),
+            HostedAsk::Slot => (HOSTED_SLOT_REFUSED, HOSTED_SLOT_REFUSED_MESSAGE),
+            HostedAsk::Menu => (HOSTED_MENU_REFUSED, HOSTED_MENU_REFUSED_MESSAGE),
+        };
         self.note_window_refused(
-            (ATTACHED_REFUSED, ATTACHED_REFUSED_MESSAGE),
+            event,
             (Some(owner), 0),
             "its manifest does not declare it hosts a foreign desktop",
         );
@@ -3091,6 +3159,10 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
             }
             return Err(errno);
         }
+        if let Some(bounds) = self.compositor.window(wm).map(Window::bounds) {
+            self.menu
+                .lent_resized(window_id, (bounds.width, bounds.height));
+        }
         if let Standing::Dialog(_) = standing {
             let area = self.shell.work_area(self.compositor);
             if let Some(bounds) = self.compositor.window(wm).map(Window::bounds) {
@@ -3324,6 +3396,7 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
 
     fn window_closed(&mut self, window_id: u64) {
         self.windows.closed.push(window_id);
+        self.apps.window_gone(window_id);
         // Nothing a dead window declared can still be true.
         if let Some(wm) = self.windows.wm_id(window_id) {
             self.shell.forget_tooltip(wm);
@@ -3335,6 +3408,7 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         // going means the chain goes; its answer is queued for the session's
         // one delivery point.
         self.menu.dismiss_owner(window_id);
+        self.menu.window_gone(window_id);
         // A window that dies mid-pick takes its picker down with it: the
         // engine already dropped the pending pick with the record, so no
         // conclusion is (or could be) delivered.
@@ -3379,78 +3453,140 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
 
     fn menu_open_requested(
         &mut self,
-        window_id: u64,
+        client: ProcId,
+        anchor: MenuAnchor,
         open_id: u64,
-        anchor: WindowRegion,
         menu: &AppMenu,
     ) -> Result<(), Errno> {
-        // An application is never told where its window sits, so the anchor it
-        // states is window-local and resolving it against the live client
-        // origin is the session's job. A window the session cannot place
-        // refuses the chain rather than anchoring it somewhere invented.
-        let Some(wm) = self.windows.wm_id(window_id) else {
-            return Err(Errno::NotFound);
+        let owner = ChainOwner::App {
+            client,
+            owner: anchor.owner(),
+            open_id,
+            revision: MENU_OPEN_REVISION,
         };
-        let Some(client) = self.compositor.window_client_rect(wm) else {
-            return Err(Errno::NotFound);
+        let (placement, held) = match anchor {
+            MenuAnchor::Window { window_id, region } => {
+                // An application is never told where its window sits, so the
+                // anchor it states is window-local and resolving it against the
+                // live client origin is the session's job. A window the session
+                // cannot place refuses the chain rather than anchoring it
+                // somewhere invented.
+                let wm = self.windows.wm_id(window_id).ok_or(Errno::NotFound)?;
+                let rect = self
+                    .compositor
+                    .window_client_rect(wm)
+                    .ok_or(Errno::NotFound)?;
+                let anchor = Rect::new(
+                    rect.left().saturating_add(region.x()),
+                    rect.top().saturating_add(region.y()),
+                    region.width_px(),
+                    region.height_px(),
+                );
+                (window_menu_placement(anchor), self.seat_refusal(window_id))
+            }
+            MenuAnchor::Slot { slot_id } => {
+                let scale = self.compositor.scale();
+                let placement = self
+                    .shell
+                    .session()
+                    .taskbar()
+                    .hosted_menu_placement((client, slot_id), scale)
+                    .ok_or(Errno::NotFound)?;
+                let held = seat_menu_refusal(
+                    self.compositor.screen_rect(),
+                    self.seat_held || self.shell.drag_active(),
+                );
+                (placement, held)
+            }
         };
-        let anchor = Rect::new(
-            client.left().saturating_add(anchor.x()),
-            client.top().saturating_add(anchor.y()),
-            anchor.width_px(),
-            anchor.height_px(),
-        );
         // A seat condition is not a bad request: the open is accepted, so the
         // application is owed its one answer, and it gets the reason instead
         // of a chain. Refusing the call would spend no id and leave the
         // application unable to tell "the desktop cannot" from "I asked
         // wrongly".
-        let owner = ChainOwner::Window {
-            window_id,
-            open_id,
-            revision: MENU_OPEN_REVISION,
-        };
-        if let Some(reason) = self.seat_refusal(window_id) {
+        if let Some(reason) = held {
             self.menu.refuse(owner, reason);
             return Ok(());
         }
-        let model = self.window_menu(window_id, menu);
+        let model = self.app_menu_model(client, anchor.owner(), menu)?;
         let geom = chain_geometry(self.shell.session(), self.compositor);
         self.menu
-            .open(owner, model, window_menu_placement(anchor), &geom)
+            .open(owner, model, placement, &geom)
             .map_err(|ModelRefused::NoRows| Errno::OutOfRange)
     }
 
     fn menu_restate_requested(
         &mut self,
-        window_id: u64,
-        open_id: u64,
-        revision: u32,
+        client: ProcId,
+        owner: MenuOwner,
+        (open_id, revision): (u64, u32),
         menu: &AppMenu,
     ) -> Result<(), Errno> {
+        let to = ChainOwner::App {
+            client,
+            owner,
+            open_id,
+            revision,
+        };
         let shown = match self.menu.owner() {
-            Some(
-                shown @ ChainOwner::Window {
-                    window_id: owning,
-                    open_id: answering,
-                    ..
-                },
-            ) if (*owning, *answering) == (window_id, open_id) => shown.clone(),
+            Some(shown) if menu::same_open(shown, &to) => shown.clone(),
             // A chain no longer up has its answer on the way, so asking to
             // restate it is no fault of the application's.
             _ => return Ok(()),
         };
-        let model = self.window_menu(window_id, menu);
+        let model = self.app_menu_model(client, owner, menu)?;
         let geom = chain_geometry(self.shell.session(), self.compositor);
-        let to = ChainOwner::Window {
-            window_id,
-            open_id,
-            revision,
-        };
         self.menu
             .restate(&shown, to, model, &geom)
             .map(|_| ())
             .map_err(|ModelRefused::NoRows| Errno::OutOfRange)
+    }
+
+    fn menu_child_given(
+        &mut self,
+        client: ProcId,
+        owner: MenuOwner,
+        (open_id, item): (u64, AppMenuItemId),
+        child: &MenuChild,
+    ) -> Result<(), Errno> {
+        let asked = ChainOwner::App {
+            client,
+            owner,
+            open_id,
+            revision: MENU_OPEN_REVISION,
+        };
+        let geom = chain_geometry(self.shell.session(), self.compositor);
+        let given = match *child {
+            MenuChild::Rows(ref rows) => {
+                let rows = ChainModel::from_app_menu(rows.title(), rows, None);
+                self.menu.give_rows(&asked, item, &rows, &geom)
+            }
+            MenuChild::Window(window_id) => {
+                let size = self.lendable(owner, window_id).ok_or(Errno::NotFound)?;
+                self.menu
+                    .give_window(&asked, item, (window_id, size), &geom)
+            }
+        };
+        given.map_err(|refused| match refused {
+            GiftRefused::NotWanted => Errno::NotFound,
+            GiftRefused::Unshowable | GiftRefused::Ambiguous => Errno::OutOfRange,
+        })
+    }
+
+    fn menu_end_requested(
+        &mut self,
+        client: ProcId,
+        owner: MenuOwner,
+        open_id: u64,
+    ) -> Result<(), Errno> {
+        let asked = ChainOwner::App {
+            client,
+            owner,
+            open_id,
+            revision: MENU_OPEN_REVISION,
+        };
+        self.menu.end(&asked);
+        Ok(())
     }
 
     fn alert_opened(&mut self, open: &AlertOpen<'_>) -> Result<(), Errno> {
@@ -3993,6 +4129,45 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         Ok(())
     }
 
+    fn hosted_slot_declared(
+        &mut self,
+        owner: ProcId,
+        slot: &HostedSlot,
+        pixels: &[u8],
+    ) -> Result<(), Errno> {
+        let picture = slot.picture;
+        let mut surface =
+            Surface::new(picture.width_px, picture.height_px).ok_or(Errno::OutOfMemory)?;
+        let mode = DisplayMode {
+            width_px: picture.width_px,
+            height_px: picture.height_px,
+            stride_bytes: picture
+                .width_px
+                .saturating_mul(picture.format.bytes_per_pixel()),
+            format: picture.format,
+        };
+        let whole = DamageRect {
+            x: 0,
+            y: 0,
+            width_px: picture.width_px,
+            height_px: picture.height_px,
+        };
+        // The one decode every client's pixels go through: premultiplied
+        // whatever the host wrote.
+        let runner = self.compositor.job_runner();
+        winframe::decode(pixels, &mut surface, &mode, whole, runner)?;
+        self.apps.hosted_slot_declared(owner, slot, surface)
+    }
+
+    fn hosted_slot_withdrawn(&mut self, owner: ProcId, slot_id: u64) {
+        self.apps.hosted_slot_withdrawn(owner, slot_id);
+        self.menu.dismiss_slot(owner, slot_id);
+    }
+
+    fn window_slot_set(&mut self, owner: ProcId, window_id: u64, slot_id: u64) {
+        self.apps.window_slot_set(owner, window_id, slot_id);
+    }
+
     fn app_bar_withdrawn(&mut self, owner: ProcId) {
         self.apps.app_bar_withdrawn(owner);
         // A question the slot asked has no one left to tell, and the serve loop
@@ -4238,7 +4413,9 @@ mod tests {
     use tairix_abi::driver::display::{
         DamageList, DamageRect, DisplayFormat, DisplayMode, DisplayPower,
     };
-    use tairix_abi::window_ipc::{DocumentName, HandOverDocument};
+    use tairix_abi::window_ipc::{
+        AppMenuItem, AppMenuLabel, AppMenuRow, DocumentName, HandOverDocument,
+    };
     use tairix_abi::DriverError;
     use tairix_reclaim::{PressureBand, ReportedPressure};
     use tairix_taskbar::TaskbarConfig;
@@ -4401,6 +4578,11 @@ mod tests {
         residents: Vec<(alloc::string::String, ProcId)>,
         /// The name and bundle every owner attests as, if a test wires one.
         attested: Option<(&'static str, &'static str)>,
+        /// Every guest slot presented, with its picture as the host
+        /// validated it.
+        hosted: Vec<(ProcId, u64, Surface)>,
+        /// The guest each host's slot is labelled with, if a test wires one.
+        labels: Vec<(ProcId, u64, &'static str)>,
     }
 
     impl AppBarBridge for RecordingBar {
@@ -4408,6 +4590,29 @@ mod tests {
             self.declared.push(owner);
             Ok(())
         }
+
+        fn hosted_slot_declared(
+            &mut self,
+            owner: ProcId,
+            slot: &HostedSlot,
+            picture: Surface,
+        ) -> Result<(), Errno> {
+            self.hosted.push((owner, slot.slot_id, picture));
+            Ok(())
+        }
+
+        fn hosted_slot_withdrawn(&mut self, _owner: ProcId, _slot_id: u64) {}
+
+        fn hosted_label(&self, owner: ProcId, slot_id: u64) -> Option<String> {
+            self.labels
+                .iter()
+                .find(|&&(host, slot, _)| (host, slot) == (owner, slot_id))
+                .map(|&(_, _, label)| String::from(label))
+        }
+
+        fn window_slot_set(&mut self, _owner: ProcId, _window_id: u64, _slot_id: u64) {}
+
+        fn window_gone(&mut self, _window_id: u64) {}
 
         fn attested_identity(&self, _owner: ProcId) -> Option<tairix_taskbar::AppIdentity> {
             self.attested.map(|(name, _)| tairix_taskbar::AppIdentity {
@@ -4911,7 +5116,10 @@ mod tests {
                 ..bench.host()
             };
             for request in [
-                WindowRequest::SetAppBar(crate::tests::app_bar(AppBarClick::Open)),
+                WindowRequest::SetAppBar(AppBar {
+                    event_endpoint: tairix_abi::window_ipc::event_endpoint_for(1),
+                    ..crate::tests::app_bar(AppBarClick::Open)
+                }),
                 WindowRequest::Authorise {
                     window_id: None,
                     task: eject,
@@ -5349,13 +5557,22 @@ mod tests {
         .expect("an identity")
     }
 
-    /// Counts the attached-window refusals it records.
-    struct AttachedAudit(core::sync::atomic::AtomicUsize);
+    /// Counts the refusals of what only a host may ask for it records, by
+    /// the event each is recorded under: an attached window, a slot, a menu.
+    struct HostedAudit([core::sync::atomic::AtomicUsize; 3]);
 
-    impl tairix_log::Sink for AttachedAudit {
+    impl tairix_log::Sink for HostedAudit {
         fn write_event(&self, event: &tairix_log::Event<'_>) {
-            if (event.id, event.message) == (ATTACHED_REFUSED, ATTACHED_REFUSED_MESSAGE) {
-                self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let kinds = [
+                (ATTACHED_REFUSED, ATTACHED_REFUSED_MESSAGE),
+                (HOSTED_SLOT_REFUSED, HOSTED_SLOT_REFUSED_MESSAGE),
+                (HOSTED_MENU_REFUSED, HOSTED_MENU_REFUSED_MESSAGE),
+            ];
+            if let Some(kind) = kinds
+                .iter()
+                .position(|&kind| kind == (event.id, event.message))
+            {
+                self.0[kind].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -5370,40 +5587,150 @@ mod tests {
         manifests.record(&caller_app(), 0, "/System/Applications/Caller.app", &header);
     }
 
+    /// A chain hung from a host's guest slot ends in the slot's *Info*: the
+    /// host's attested manifest naming the guest, never a sheet the guest's
+    /// rows could state. A host the session cannot attest, or a slot it does
+    /// not present, hangs no chain.
+    #[test]
+    fn a_slot_s_chain_ends_in_its_host_s_information_naming_the_guest() {
+        let mut bench = HandOverBench::new();
+        let mut menu = AppMenu::titled(AppMenuLabel::new("SciCalc").expect("a title"));
+        menu.push(AppMenuRow::Item(AppMenuItem::unstated(
+            AppMenuItemId::new(1).expect("an id"),
+            AppMenuLabel::new("Quit").expect("a label"),
+        )))
+        .expect("room");
+        let owner = MenuOwner::Slot(5);
+        assert_eq!(
+            bench.host().app_menu_model(caller(), owner, &menu).err(),
+            Some(Errno::NotFound),
+            "no host attested"
+        );
+        bench.bar.attested = Some(("TAIRiX Bridge", "/System/Applications/TAIRiXBridge.app"));
+        assert_eq!(
+            bench.host().app_menu_model(caller(), owner, &menu).err(),
+            Some(Errno::NotFound),
+            "a slot not presented"
+        );
+        bench.bar.labels.push((caller(), 5, "SciCalc"));
+        let model = bench
+            .host()
+            .app_menu_model(caller(), owner, &menu)
+            .expect("a model");
+        let rows = model.rows();
+        assert_eq!(rows.len(), 2, "the guest's row, then the slot's own");
+        let tairix_controls::ChainChild::Info(sheet) = rows[1].child() else {
+            panic!("the slot's information last");
+        };
+        assert_eq!(sheet.name(), "TAIRiX Bridge");
+        assert_eq!(
+            sheet.facts().facts(),
+            [tairix_controls::Fact::new("Hosting", "SciCalc")]
+        );
+    }
+
     /// Only an application whose installed, signed manifest declares it hosts a
     /// foreign desktop opens attached windows: one the session has read no
     /// manifest for, one whose manifest says nothing of it, and one with no
     /// attested identity are refused and each refusal is on the audit trail.
     #[test]
     fn attached_windows_are_admitted_by_the_manifest_alone() {
-        static AUDIT: AttachedAudit = AttachedAudit(core::sync::atomic::AtomicUsize::new(0));
-        let refused = || AUDIT.0.load(core::sync::atomic::Ordering::Relaxed);
+        static AUDIT: HostedAudit =
+            HostedAudit([const { core::sync::atomic::AtomicUsize::new(0) }; 3]);
+        let refused = || {
+            AUDIT
+                .0
+                .each_ref()
+                .map(|count| count.load(core::sync::atomic::Ordering::Relaxed))
+        };
         let mut bench = HandOverBench::new();
         bench.shell = crate::tests::shell_audited(TaskbarConfig::bottom_bar(640, 480), &AUDIT);
         let app = caller_app();
+        let attached = HostedAsk::AttachedWindow;
         assert_eq!(
-            bench.host().foreign_desktop_admitted(caller(), Some(&app)),
+            bench
+                .host()
+                .foreign_desktop_admitted(caller(), Some(&app), attached),
             Err(Errno::PermissionDenied),
             "a manifest not read"
         );
         install_caller(&mut bench.manifests, false);
         assert_eq!(
-            bench.host().foreign_desktop_admitted(caller(), Some(&app)),
+            bench
+                .host()
+                .foreign_desktop_admitted(caller(), Some(&app), attached),
             Err(Errno::PermissionDenied),
             "a manifest declaring nothing"
         );
         assert_eq!(
-            bench.host().foreign_desktop_admitted(caller(), None),
+            bench
+                .host()
+                .foreign_desktop_admitted(caller(), None, attached),
             Err(Errno::PermissionDenied),
             "no attested application"
         );
-        assert_eq!(refused(), 3);
+        assert_eq!(refused(), [3, 0, 0]);
+        for asked in [HostedAsk::Slot, HostedAsk::Menu] {
+            assert_eq!(
+                bench
+                    .host()
+                    .foreign_desktop_admitted(caller(), Some(&app), asked),
+                Err(Errno::PermissionDenied)
+            );
+        }
+        assert_eq!(refused(), [3, 1, 1], "each recorded as what it asked for");
         install_caller(&mut bench.manifests, true);
+        for asked in [attached, HostedAsk::Slot, HostedAsk::Menu] {
+            assert_eq!(
+                bench
+                    .host()
+                    .foreign_desktop_admitted(caller(), Some(&app), asked),
+                Ok(())
+            );
+        }
+        assert_eq!(refused(), [3, 1, 1], "an admission is not a refusal");
+    }
+
+    /// A guest slot's picture goes through the one decode a client's pixels
+    /// go through, so a colour past its alpha is held to it.
+    #[test]
+    fn a_guest_slots_picture_is_decoded_premultiplied() {
+        let mut bench = HandOverBench::new();
+        let slot = HostedSlot {
+            slot_id: 5,
+            event_endpoint: 0x900d,
+            label: tairix_abi::window_ipc::WindowTitle::new("SciCalc").expect("a label"),
+            picture: tairix_abi::window_ipc::SlotPicture {
+                shm_handle: 7,
+                width_px: 2,
+                height_px: 1,
+                stride_bytes: 8,
+                format: DisplayFormat::Bgra8888,
+            },
+            place: 0,
+            revision: 1,
+        };
+        let pixels = [0x10, 0x20, 0xFF, 0x80, 0xFF, 0xFF, 0xFF, 0xFF];
+        bench
+            .host()
+            .hosted_slot_declared(caller(), &slot, &pixels)
+            .expect("presented");
+        let (_, slot_id, picture) = &bench.bar.hosted[0];
+        assert_eq!(*slot_id, 5);
+        let [first, second] = [picture.pixels()[0], picture.pixels()[1]];
         assert_eq!(
-            bench.host().foreign_desktop_admitted(caller(), Some(&app)),
-            Ok(())
+            (first.r, first.g, first.b, first.a),
+            (0x80, 0x20, 0x10, 0x80),
+            "red held to its alpha"
         );
-        assert_eq!(refused(), 3, "an admission is not a refusal");
+        assert_eq!((second.r, second.a), (0xFF, 0xFF));
+        assert_eq!(
+            bench
+                .host()
+                .hosted_slot_declared(caller(), &slot, &pixels[..4]),
+            Err(Errno::OutOfRange),
+            "rows short of the picture, refused by the decode"
+        );
     }
 
     /// An attached window opens with its client at its offset from its

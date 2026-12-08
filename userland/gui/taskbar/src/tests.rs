@@ -11,7 +11,7 @@ use tairix_abi::switchboard_ipc::{
 };
 use tairix_abi::window_ipc::{
     AppBarClick, AppMenu, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuMark, AppMenuReason,
-    AppMenuRole, AppMenuRow, AppMenuShortcut, AppMenuSymbol, APP_MENU_MAX_ROWS,
+    AppMenuRole, AppMenuRow, AppMenuShortcut, AppMenuSymbol, SlotPress, APP_MENU_MAX_ROWS,
 };
 use tairix_abi::{BundleId, Errno, ProcId, NANOS_PER_SEC_U64};
 use tairix_colour::Rgba;
@@ -8348,4 +8348,108 @@ fn a_held_library_bar_arrow_repeats_when_the_bar_is_ticked() {
         NOW_NS,
     );
     assert_eq!(bar.scroll_repeat_deadline(due), None, "let go");
+}
+
+/// Every press on a guest application's slot is its host's to answer — the
+/// primary click, the secondary press that would open a menu, and the middle
+/// one — whatever the slot's own declaration says, while its host's own slot
+/// keeps its declared answers.
+#[test]
+fn every_press_on_a_guest_slot_is_its_hosts_to_answer() {
+    let mut bar = bottom_bar();
+    bar.set_apps(
+        alloc::vec![
+            app("Bridge").with_declaration(declared_menu(), AppBarClick::Open),
+            app("SciCalc in Bridge")
+                .with_windows(alloc::vec![TaskId(1)])
+                .with_hosted(5, 2),
+        ],
+        Scale::ONE,
+    );
+    let mut input = TaskbarInput::new();
+    let layout = bar.layout(Scale::ONE);
+    let (host, guest) = (centre_of(layout.apps[0]), centre_of(layout.apps[1]));
+    let hosted = |press| TaskbarResponse::HostedPress { app: 1, press };
+    assert_eq!(
+        press_at(&mut input, &mut bar, guest.x, guest.y),
+        hosted(SlotPress::Primary),
+        "not a raise of its window"
+    );
+    input.handle(
+        InputEvent::PointerMoved { to: guest },
+        &mut bar,
+        Scale::ONE,
+        NOW_NS,
+    );
+    assert_eq!(
+        input.handle(
+            InputEvent::PointerPressed {
+                button: PointerButton::Secondary,
+            },
+            &mut bar,
+            Scale::ONE,
+            NOW_NS,
+        ),
+        hosted(SlotPress::Secondary),
+        "no menu of the bar's own"
+    );
+    assert_eq!(
+        middle_press_at(&mut input, &mut bar, guest),
+        hosted(SlotPress::Middle)
+    );
+    assert_eq!(
+        press_at(&mut input, &mut bar, host.x, host.y),
+        TaskbarResponse::AppDefault { app: 0 },
+        "the host's own slot as it declared"
+    );
+    assert_eq!(
+        middle_press_at(&mut input, &mut bar, host),
+        TaskbarResponse::Ignored
+    );
+}
+
+/// A guest slot's menu hangs from that slot, found by its host and its number
+/// together: another host's slot of the number, or one the strip does not
+/// show, hangs none.
+#[test]
+fn a_guest_slot_s_menu_hangs_from_that_slot_alone() {
+    let mut bar = bottom_bar();
+    let host = app("Bridge");
+    let owner = host.owner();
+    bar.set_apps(
+        alloc::vec![
+            host,
+            AppSlot::new(owner, "SciCalc in Bridge", IconKind::AppBundle).with_hosted(5, 2),
+        ],
+        Scale::ONE,
+    );
+    let layout = bar.layout(Scale::ONE);
+    let placed = bar
+        .hosted_menu_placement((owner, 5), Scale::ONE)
+        .expect("its slot shown");
+    assert_eq!(placed.anchor, layout.apps[1]);
+    assert_eq!(bar.hosted_menu_placement((owner, 6), Scale::ONE), None);
+    let stranger = app("Other").owner();
+    assert_eq!(bar.hosted_menu_placement((stranger, 5), Scale::ONE), None);
+}
+
+/// A guest slot's *Info* is its host's manifest naming the guest it hosts,
+/// so the slot never passes for an application of its own.
+#[test]
+fn a_guest_slot_s_information_is_its_host_s_naming_the_guest() {
+    let host = identity("TAIRiX Bridge");
+    let sheet = crate::menu::hosted_about_sheet(&host, "SciCalc");
+    assert_eq!(sheet.name(), "TAIRiX Bridge");
+    assert_eq!(
+        sheet.facts().facts(),
+        [
+            tairix_controls::Fact::new("Hosting", "SciCalc"),
+            tairix_controls::Fact::new("Author", "TAIRiX"),
+        ]
+    );
+    let own = crate::menu::about_sheet(&host);
+    assert_eq!(
+        own.facts().facts(),
+        [tairix_controls::Fact::new("Author", "TAIRiX")]
+    );
 }

@@ -9,10 +9,11 @@
 //! many bytes, a block start with its window, as zlib's `zran` does. A read
 //! decodes from the nearest place before it, so a member deep in a large
 //! archive costs a stretch of decoding, never the whole stream. The places
-//! are bounded in number, the stretch between them widening as the stream
-//! grows. A writer notes its own places as it compresses — a gzip place is a
-//! sync flush — so the archive it writes is read the same way with no second
-//! pass.
+//! are held to the archive's share of memory, the stretch between them
+//! widening as the stream grows, and any read notes those it passes beyond
+//! the last kept, so places memory pressure took are noted again. A writer
+//! notes its own places as it compresses — a gzip place is a sync flush — so
+//! the archive it writes is read the same way with no second pass.
 //!
 //! A gzip member decoded from its start is held to its CRC and length, as
 //! the opening pass does every member; a bzip2 block is held to its CRC every
@@ -30,18 +31,9 @@ use tairix_fsserve::VolumeAccess;
 
 use crate::data::Heap;
 use crate::format::{Content, Out};
-use crate::region::{ByteInput, Input, Regions, Sink, SinkOutput};
-
-/// The most gzip places kept: each holds a window, so a few megabytes
-/// whatever the stream's size.
-const GZIP_POINTS: usize = 128;
-
-/// The most places kept of a stream whose places hold no window, bzip2's and
-/// Squash's: a place is a few words.
-const WINDOWLESS_POINTS: usize = 4096;
-
-/// The decoded stretch between gzip places a stream starts with.
-const GZIP_SPAN: u64 = 1 << 22;
+use crate::places::{Keeps, Place, PlaceBudget, Places, WINDOWED_SPAN};
+use crate::region::{Input, Regions, Sink, SinkOutput};
+use crate::step::{self, Bunzip, BunzipStep, Mark};
 
 /// How much plaintext a writer compresses at once.
 const CHUNK: usize = 64 * 1024;
@@ -58,18 +50,11 @@ pub(crate) enum Compression {
 }
 
 impl Compression {
-    const fn max_points(self) -> usize {
-        match self {
-            Self::Gzip => GZIP_POINTS,
-            Self::Bzip2 | Self::Squash => WINDOWLESS_POINTS,
-        }
-    }
-
     /// The stretch between places a stream starts with: none for bzip2 and
     /// Squash, whose every block and every clear is one.
     const fn first_span(self) -> u64 {
         match self {
-            Self::Gzip => GZIP_SPAN,
+            Self::Gzip => WINDOWED_SPAN,
             Self::Bzip2 | Self::Squash => 0,
         }
     }
@@ -156,28 +141,30 @@ impl Packing {
 enum Point {
     /// A gzip member's or a bzip2 stream's header, at `at` of the archive.
     Head { decoded: u64, at: u64 },
-    /// A block start inside a gzip member, its deflate resuming at `at` from
-    /// `checkpoint`.
-    Inside {
-        decoded: u64,
-        at: u64,
-        checkpoint: Heap<Checkpoint>,
-    },
-    /// A bzip2 block, its magic at bit `bit` of the archive, in a stream of
-    /// `level`.
-    Block { decoded: u64, bit: u64, level: u8 },
+    /// A block start inside a gzip member or a bzip2 stream.
+    Block { decoded: u64, mark: Mark },
     /// Where a Squash stream's table was cleared: it decodes on from `at` of
     /// the archive with an empty table.
     Cleared { decoded: u64, at: u64 },
 }
 
-impl Point {
-    const fn decoded(&self) -> u64 {
+impl Place for Point {
+    fn decoded(&self) -> u64 {
         match self {
             Self::Head { decoded, .. }
-            | Self::Inside { decoded, .. }
             | Self::Block { decoded, .. }
             | Self::Cleared { decoded, .. } => *decoded,
+        }
+    }
+
+    fn fresh(&self) -> bool {
+        matches!(self, Self::Head { .. })
+    }
+
+    fn held(&self) -> usize {
+        match self {
+            Self::Block { mark, .. } => mark.held(),
+            Self::Head { .. } | Self::Cleared { .. } => 0,
         }
     }
 }
@@ -198,20 +185,9 @@ struct Gzip {
     stage: Stage,
 }
 
-/// A bzip2 reader's decoding.
-struct Bzip2 {
-    decoder: Heap<bzip2::Decoder<Vec<u32>>>,
-    /// The archive bit the decoder's own count is counted from.
-    origin_bit: u64,
-    /// The stream's level, zero before its header is read.
-    level: u8,
-    /// The decoder stands inside a block.
-    in_block: bool,
-}
-
 enum Decoding {
     Gzip(Gzip),
-    Bzip2(Bzip2),
+    Bzip2(Bunzip),
     /// A Squash reader: its decoder's workspace, which holds its whole state.
     Squash(Vec<u8>),
 }
@@ -224,64 +200,55 @@ struct Cursor {
     ended: bool,
 }
 
-/// The places a reader resumes a stream from, in the order it passes them,
-/// the first the stream's start.
+/// The places a reader resumes a stream compressed as `compression` says
+/// from, held to `budget`.
 struct Index {
     compression: Compression,
-    points: Vec<Point>,
-    span: u64,
+    places: Places<Point>,
+    budget: PlaceBudget,
 }
 
 impl Index {
     /// The index of a stream compressed as `compression` says, holding only
     /// its start.
-    fn new(compression: Compression) -> Result<Self, DriverError> {
-        let mut points = Vec::new();
-        points
-            .try_reserve(1)
-            .map_err(|_| DriverError::OutOfMemory)?;
-        points.push(Point::Head {
+    fn new(compression: Compression, budget: PlaceBudget) -> Result<Self, DriverError> {
+        let start = Point::Head {
             decoded: 0,
             at: compression.stream_start(),
-        });
+        };
         Ok(Self {
             compression,
-            points,
-            span: compression.first_span(),
+            places: Places::new(start, compression.first_span())?,
+            budget,
         })
     }
 
-    /// Where the last place noted resumes the decoded stream.
-    fn last_decoded(&self) -> u64 {
-        self.points.last().map_or(0, Point::decoded)
+    /// Whether a place `decoded` bytes in is one to take: due, and one the
+    /// budget could keep.
+    fn wants(&self, decoded: u64) -> bool {
+        self.places.due(decoded) && self.budget.keeps_any()
     }
 
-    /// Note a place: in the order a reader passes them, no nearer than the
-    /// stretch to the last but where a header lies, and held to the most a
-    /// stream keeps by letting every other place go, the stretch growing to
-    /// what then lies between them.
-    fn push(&mut self, point: Point) -> Result<(), DriverError> {
-        let Some(last) = self.points.last() else {
-            return Err(DriverError::DeviceFault);
-        };
-        let gap = point.decoded().saturating_sub(last.decoded());
-        if gap == 0 || (gap < self.span && !matches!(point, Point::Head { .. })) {
-            return Ok(());
-        }
-        if self.points.len() >= self.compression.max_points() {
-            let mut keep = false;
-            self.points.retain(|_| {
-                keep = !keep;
-                keep
-            });
-            let between = self.last_decoded() / self.points.len().max(1) as u64;
-            self.span = self.span.saturating_mul(2).max(between);
-        }
-        self.points
-            .try_reserve(1)
-            .map_err(|_| DriverError::OutOfMemory)?;
-        self.points.push(point);
-        Ok(())
+    /// Note a place a reader or writer passed, where the budget has room.
+    fn push(&mut self, point: Point) {
+        let budget = self.budget;
+        budget.note(core::slice::from_mut(self), 0, point);
+    }
+}
+
+impl Keeps for Index {
+    type Place = Point;
+
+    fn places(&self) -> &Places<Point> {
+        &self.places
+    }
+
+    fn places_mut(&mut self) -> &mut Places<Point> {
+        &mut self.places
+    }
+
+    fn used(&self) -> u64 {
+        0
     }
 }
 
@@ -295,17 +262,29 @@ pub(crate) struct Stream {
 
 impl Stream {
     /// The stream of an archive compressed as `compression` says, to be read
-    /// from its start: the opening pass, noting its places as it goes.
+    /// from its start: the opening pass, noting its places as it goes within
+    /// `budget`.
     ///
     /// # Errors
     ///
     /// [`DriverError::OutOfMemory`].
-    pub(crate) fn new(compression: Compression) -> Result<Self, DriverError> {
+    pub(crate) fn new(compression: Compression, budget: PlaceBudget) -> Result<Self, DriverError> {
         Ok(Self {
-            index: Index::new(compression)?,
+            index: Index::new(compression, budget)?,
             len: None,
             cursor: None,
         })
+    }
+
+    /// Give back the places the pressure in force no longer leaves it, and
+    /// its decoder once it leaves none, the opening pass's apart: that pass
+    /// checks every member as it goes.
+    pub(crate) fn relieve(&mut self) {
+        let budget = self.index.budget;
+        let ceiling = budget.relieve(core::slice::from_mut(&mut self.index));
+        if ceiling == 0 && self.len.is_some() {
+            self.cursor = None;
+        }
     }
 
     /// Read up to `buf.len()` bytes at `at` of the decoded stream, answering
@@ -323,18 +302,13 @@ impl Stream {
         at: u64,
         buf: &mut [u8],
     ) -> Result<usize, DriverError> {
-        let points = &self.index.points;
-        let nearest = points.partition_point(|point| point.decoded() <= at);
-        let point = nearest
-            .checked_sub(1)
-            .and_then(|index| points.get(index))
-            .ok_or(DriverError::DeviceFault)?;
+        let point = self.index.places.nearest(at)?;
         // The opening pass keeps its one cursor whatever it skips, so every
-        // member is checked and every place noted; a later read keeps it
-        // while it stands no further back than the nearest place.
-        let noting = self.len.is_none();
+        // member is checked; a later read keeps it while it stands no further
+        // back than the nearest place.
+        let opening = self.len.is_none();
         let reuse = self.cursor.as_ref().is_some_and(|cursor| {
-            cursor.decoded <= at && (noting || cursor.decoded >= point.decoded())
+            cursor.decoded <= at && (opening || cursor.decoded >= point.decoded())
         });
         if !reuse {
             self.cursor = Some(resume(self.index.compression, regions, point)?);
@@ -362,14 +336,13 @@ impl Stream {
     }
 
     /// Decode the next bytes into `out`, answering how many; zero at the
-    /// stream's end. The opening pass notes the places it passes.
+    /// stream's end. The places it passes beyond the last kept are noted.
     fn step<A: VolumeAccess>(
         &mut self,
         regions: &Regions<A>,
         out: &mut [u8],
     ) -> Result<usize, DriverError> {
         let Self { index, len, cursor } = self;
-        let noting = len.is_none();
         let Some(cursor) = cursor.as_mut() else {
             return Err(DriverError::DeviceFault);
         };
@@ -380,8 +353,7 @@ impl Stream {
         let decoded = cursor.decoded;
         let got = match &mut cursor.decoding {
             Decoding::Gzip(gzip) => {
-                let wants_point =
-                    noting && decoded >= index.last_decoded().saturating_add(index.span);
+                let wants_point = index.wants(decoded);
                 gzip_step(
                     gzip,
                     &mut cursor.input,
@@ -396,19 +368,18 @@ impl Stream {
                 bzip2_step(bz, &mut cursor.input, regions, out, decoded, &mut noted)?
             }
             Decoding::Squash(work) => {
-                let index = noting.then_some(&mut *index);
                 squash_step(work, &mut cursor.input, regions, out, decoded, index)?
             }
         };
         cursor.decoded += got as u64;
         if got == 0 {
             cursor.ended = true;
-            if noting {
+            if len.is_none() {
                 *len = Some(cursor.decoded);
             }
         }
-        if let (true, Some(point)) = (noting, noted) {
-            index.push(point)?;
+        if let Some(point) = noted {
+            index.push(point);
         }
         Ok(got)
     }
@@ -476,7 +447,13 @@ fn resume<A: VolumeAccess>(
             }),
             *at,
         ),
-        (Compression::Gzip, Point::Inside { at, checkpoint, .. }) => {
+        (
+            Compression::Gzip,
+            Point::Block {
+                mark: Mark::Deflate { at, checkpoint },
+                ..
+            },
+        ) => {
             let mut member = Heap::new(gzip::Member::new())?;
             member.get()?.resume(checkpoint.get_ref()?);
             let gzip = Gzip {
@@ -485,31 +462,25 @@ fn resume<A: VolumeAccess>(
             };
             (Decoding::Gzip(gzip), *at)
         }
-        (Compression::Bzip2, Point::Head { at, .. }) => (
-            Decoding::Bzip2(Bzip2 {
-                decoder: bzip2_decoder()?,
-                origin_bit: at.checked_mul(8).ok_or(DriverError::DeviceFault)?,
-                level: 0,
-                in_block: false,
-            }),
-            *at,
-        ),
-        (Compression::Bzip2, Point::Block { bit, level, .. }) => {
-            let mut decoder = bzip2_decoder()?;
-            let skip = u8::try_from(bit % 8).map_err(|_| DriverError::DeviceFault)?;
-            decoder
-                .get()?
-                .resume(*level, skip)
-                .map_err(|_| DriverError::DeviceFault)?;
-            // A resumed decoder counts its bits from the block's magic.
-            let bz = Bzip2 {
-                decoder,
-                origin_bit: *bit,
-                level: *level,
-                in_block: false,
-            };
-            (Decoding::Bzip2(bz), bit / 8)
+        // A stream of streams may hold any level, so its decoder holds the
+        // largest block.
+        (Compression::Bzip2, Point::Head { at, .. }) => {
+            let origin_bit = at.checked_mul(8).ok_or(DriverError::DeviceFault)?;
+            (
+                Decoding::Bzip2(Bunzip::at_head(origin_bit, bzip2::MAX_BLOCK)?),
+                *at,
+            )
         }
+        (
+            Compression::Bzip2,
+            &Point::Block {
+                mark: Mark::Bzip2 { bit, level },
+                ..
+            },
+        ) => (
+            Decoding::Bzip2(Bunzip::at_block(level, bit, bzip2::MAX_BLOCK)?),
+            bit / 8,
+        ),
         (Compression::Squash, Point::Head { at, .. } | Point::Cleared { at, .. }) => {
             let mut work = tairix_util::fallible::filled(squash::DECOMPRESS_WORK, 0u8)
                 .ok_or(DriverError::OutOfMemory)?;
@@ -529,13 +500,6 @@ fn resume<A: VolumeAccess>(
         decoding,
         ended: false,
     })
-}
-
-/// A bzip2 decoder with workspace for the largest block.
-fn bzip2_decoder() -> Result<Heap<bzip2::Decoder<Vec<u32>>>, DriverError> {
-    let work =
-        tairix_util::fallible::filled(bzip2::MAX_BLOCK, 0u32).ok_or(DriverError::OutOfMemory)?;
-    Heap::new(bzip2::Decoder::new(work))
 }
 
 /// The gzip member header at `at` and the bytes it was read from, or `None`
@@ -638,29 +602,13 @@ fn gzip_step<A: VolumeAccess>(
             gzip.stage = Stage::Header;
             continue;
         }
-        if wants_point && noted.is_none() && member.at_block_start() {
-            let mut checkpoint = Heap::new(Checkpoint::default())?;
-            if member.checkpoint(checkpoint.get()?) {
-                *noted = Some(Point::Inside {
-                    decoded,
-                    at: input.position(),
-                    checkpoint,
-                });
-            }
+        let wants = wants_point && noted.is_none();
+        let (got, taken) = step::deflate(member, input, regions, out, wants)?;
+        if let Some(mark) = taken {
+            *noted = Some(Point::Block { decoded, mark });
         }
-        let src = input.fill(regions)?;
-        if src.is_empty() {
-            return Err(DriverError::MediumError);
-        }
-        let progress = if wants_point {
-            member.inflate_by_block(src, out)
-        } else {
-            member.inflate(src, out)
-        }
-        .map_err(|_| DriverError::MediumError)?;
-        input.consume(progress.consumed);
-        if progress.produced > 0 {
-            return Ok(progress.produced);
+        if got > 0 {
+            return Ok(got);
         }
     }
 }
@@ -668,76 +616,57 @@ fn gzip_step<A: VolumeAccess>(
 /// One step of a bzip2 reader: through stream headers, blocks and end
 /// markers as they come, decoding into `out`, each block start noted.
 fn bzip2_step<A: VolumeAccess>(
-    bz: &mut Bzip2,
+    bz: &mut Bunzip,
     input: &mut Input,
     regions: &Regions<A>,
     out: &mut [u8],
     decoded: u64,
     noted: &mut Option<Point>,
 ) -> Result<usize, DriverError> {
-    let coder = bz.decoder.get()?;
     loop {
-        if bz.in_block {
-            let got = coder.read(out).map_err(|_| DriverError::MediumError)?;
-            if got > 0 {
-                return Ok(got);
-            }
-            bz.in_block = false;
-        }
-        if bz.level == 0 || coder.ended() {
-            // Another stream may follow, as a parallel compressor writes
-            // them; zeros to the archive's end are padding.
-            let at = input.position();
-            let rest = input.fill(regions)?;
-            if rest.is_empty() || zeros_to_end(regions, at, rest)? {
-                input.seek(regions.len());
-                return Ok(0);
-            }
-            let mut bytes = ByteInput::new(&mut *input, regions);
-            bz.level = coder
-                .begin(&mut bytes)
-                .map_err(|_| bytes.fault_or(DriverError::BadMagic))?;
-        }
-        let mut bytes = ByteInput::new(&mut *input, regions);
-        match coder.next_block(&mut bytes) {
-            Ok(bzip2::Next::Block { at }) => {
+        match bz.step(regions, input, out)? {
+            BunzipStep::Decoded(got) => return Ok(got),
+            BunzipStep::Began { bit, level } => {
                 *noted = Some(Point::Block {
                     decoded,
-                    bit: bz.origin_bit + at,
-                    level: bz.level,
+                    mark: Mark::Bzip2 { bit, level },
                 });
-                bz.in_block = true;
             }
-            Ok(bzip2::Next::End) => {}
-            Err(_) => return Err(bytes.fault_or(DriverError::MediumError)),
+            BunzipStep::Ended => {
+                // Another stream may follow, as a parallel compressor writes
+                // them; zeros to the archive's end are padding.
+                let at = input.position();
+                let rest = input.fill(regions)?;
+                if rest.is_empty() || zeros_to_end(regions, at, rest)? {
+                    input.seek(regions.len());
+                    return Ok(0);
+                }
+                bz.begin(regions, input, DriverError::BadMagic)?;
+            }
         }
     }
 }
 
 /// One step of a Squash reader: its decoder fed a group or more of the
 /// archive at a time, decoding into `out`, each clear of its table noted in
-/// `index` where there is one.
+/// `index`.
 fn squash_step<A: VolumeAccess>(
     work: &mut [u8],
     input: &mut Input,
     regions: &Regions<A>,
     out: &mut [u8],
     decoded: u64,
-    mut index: Option<&mut Index>,
+    index: &mut Index,
 ) -> Result<usize, DriverError> {
     loop {
         let at = input.position();
         let left = input.left();
         let src = input.fill_to(regions, squash::GROUP_MOST)?;
         let more = (src.len() as u64) < left;
-        let mut noting = Ok(());
         let progress = squash::decompress(work, src, more, out, &mut |place| {
-            if let (Some(index), true) = (index.as_deref_mut(), noting.is_ok()) {
-                noting = index.push(cleared_at(place, decoded, at));
-            }
+            index.push(cleared_at(place, decoded, at));
         })
         .map_err(|_| DriverError::MediumError)?;
-        noting?;
         input.consume(progress.consumed);
         if progress.produced > 0 || progress.status != squash::Status::Input {
             return Ok(progress.produced);
@@ -793,15 +722,11 @@ impl SquashCoder {
     ) -> Result<(), DriverError> {
         loop {
             let at = sink.position();
-            let mut noting = Ok(());
             let progress =
                 squash::compress(&mut self.work, bytes, more, &mut self.out, &mut |place| {
-                    if noting.is_ok() {
-                        noting = index.push(cleared_at(place, plain, at));
-                    }
+                    index.push(cleared_at(place, plain, at));
                 })
                 .map_err(|_| DriverError::DeviceFault)?;
-            noting?;
             sink.put(&self.out[..progress.produced])?;
             bytes = &bytes[progress.consumed..];
             plain += progress.consumed as u64;
@@ -830,13 +755,18 @@ struct Bzip2Coder {
 }
 
 impl<'s, 'r, A: VolumeAccess> Writer<'s, 'r, A> {
-    /// The next archive's stream, written as `packing` says into `sink`.
+    /// The next archive's stream, written as `packing` says into `sink`, its
+    /// places noted within `budget`.
     ///
     /// # Errors
     ///
     /// [`DriverError::OutOfMemory`]; the kernel's refusal to write the
     /// header.
-    pub(crate) fn new(packing: &Packing, sink: &'s mut Sink<'r, A>) -> Result<Self, DriverError> {
+    pub(crate) fn new(
+        packing: &Packing,
+        sink: &'s mut Sink<'r, A>,
+        budget: PlaceBudget,
+    ) -> Result<Self, DriverError> {
         let coder = match packing {
             Packing::Gzip { name, mtime } => {
                 const FNAME: u8 = 0x08;
@@ -896,7 +826,7 @@ impl<'s, 'r, A: VolumeAccess> Writer<'s, 'r, A> {
         };
         Ok(Self {
             sink,
-            index: Index::new(packing.compression())?,
+            index: Index::new(packing.compression(), budget)?,
             plain: 0,
             coder,
             scratch: tairix_util::fallible::filled(CHUNK, 0u8).ok_or(DriverError::OutOfMemory)?,
@@ -918,29 +848,33 @@ impl<'s, 'r, A: VolumeAccess> Writer<'s, 'r, A> {
                         gzip.compress(self.sink, Flush::None)?;
                     }
                 }
-                if self.plain >= self.index.last_decoded().saturating_add(self.index.span) {
-                    // A sync flush leaves the stream byte-aligned at a block's
-                    // start, which a reader resumes from with the window.
-                    gzip.compress(self.sink, Flush::Sync)?;
-                    let mut checkpoint = Heap::new(Checkpoint::default())?;
-                    checkpoint.get()?.after_sync(&gzip.text);
-                    self.index.push(Point::Inside {
-                        decoded: self.plain,
-                        at: self.sink.position(),
-                        checkpoint,
-                    })?;
+                if self.index.wants(self.plain) {
+                    // A place is an aid: one there is no room for is not taken.
+                    if let Ok(mut checkpoint) = Heap::new(Checkpoint::default()) {
+                        // A sync flush leaves the stream byte-aligned at a
+                        // block's start, which a reader resumes from with the
+                        // window.
+                        gzip.compress(self.sink, Flush::Sync)?;
+                        checkpoint.get()?.after_sync(&gzip.text);
+                        self.index.push(Point::Block {
+                            decoded: self.plain,
+                            mark: Mark::Deflate {
+                                at: self.sink.position(),
+                                checkpoint,
+                            },
+                        });
+                    }
                 }
                 Ok(())
             }
             Coder::Bzip2(bz) => {
                 let mut out = SinkOutput::new(&mut *self.sink);
-                let mut places = Places {
+                let mut blocks = Blocks {
                     index: &mut self.index,
                     level: bz.level,
-                    fault: None,
                 };
-                let wrote = bz.encoder.get()?.write(bytes, &mut out, &mut places);
-                settle(wrote, out.fault(), places.fault)?;
+                let wrote = bz.encoder.get()?.write(bytes, &mut out, &mut blocks);
+                settle(wrote, out.fault())?;
                 self.plain += bytes.len() as u64;
                 Ok(())
             }
@@ -969,13 +903,12 @@ impl<'s, 'r, A: VolumeAccess> Writer<'s, 'r, A> {
             }
             Coder::Bzip2(bz) => {
                 let mut out = SinkOutput::new(&mut *self.sink);
-                let mut places = Places {
+                let mut blocks = Blocks {
                     index: &mut self.index,
                     level: bz.level,
-                    fault: None,
                 };
-                let finished = bz.encoder.get()?.finish(&mut out, &mut places);
-                settle(finished, out.fault(), places.fault)?;
+                let finished = bz.encoder.get()?.finish(&mut out, &mut blocks);
+                settle(finished, out.fault())?;
             }
             Coder::Squash(sq) => sq.code(self.sink, &mut self.index, self.plain, &[], false)?,
         }
@@ -1018,33 +951,30 @@ impl GzipCoder {
 }
 
 /// A bzip2 encoder's blocks, noted as a stream's places.
-struct Places<'i> {
+struct Blocks<'i> {
     index: &'i mut Index,
     level: u8,
-    fault: Option<DriverError>,
 }
 
-impl bzip2::BlockIndex for Places<'_> {
+impl bzip2::BlockIndex for Blocks<'_> {
     fn block(&mut self, plain: u64, bit: u64) {
-        let point = Point::Block {
+        self.index.push(Point::Block {
             decoded: plain,
-            bit,
-            level: self.level,
-        };
-        if let Err(err) = self.index.push(point) {
-            self.fault.get_or_insert(err);
-        }
+            mark: Mark::Bzip2 {
+                bit,
+                level: self.level,
+            },
+        });
     }
 }
 
-/// The outcome of a bzip2 encoder's call, a refusal its output or index met
-/// standing first.
+/// The outcome of a bzip2 encoder's call, a refusal its output met standing
+/// first.
 fn settle(
     outcome: Result<(), bzip2::Error>,
     output: Option<DriverError>,
-    index: Option<DriverError>,
 ) -> Result<(), DriverError> {
-    if let Some(err) = output.or(index) {
+    if let Some(err) = output {
         return Err(err);
     }
     outcome.map_err(|_| DriverError::DeviceFault)

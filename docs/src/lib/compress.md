@@ -31,6 +31,17 @@ OpenSSH peer reads (`plans/SSH.md`). Neither codec is a fallback for the
 other: a TAIRiX-native format never stores DEFLATE, and a foreign format is
 never handed `RLZ1`.
 
+The inflater finds a code of ten bits or fewer with one lookup of the
+stream's next bits, filled for each block's tables, and walks a longer one a
+bit at a time, as the RFC's reference decoder does every code. While the
+input holds a word and the output room for the longest back-reference, it
+decodes in a loop that reads the stream a word at a time and gives back the
+whole bytes it read ahead as it stops, so a call consumes exactly what the
+bit-at-a-time steps would: the byte a zlib or gzip trailer starts at is found
+the same however a stream is fed. Feeding a stream whole and a byte at a time
+must agree, output, consumption and refusal alike, which `fuzz_inflate`
+holds it to.
+
 bzip2, the ARC methods and Squash exist for the same reason: archives were
 written in them long before TAIRiX. The archive driver
 (`docs/src/filesystem/archive.md`) reads `.tar.bz2` and `.bz2` through bzip2,
@@ -125,9 +136,9 @@ business. The archive driver's policy is in its own page.
 ## Memory, and where it goes
 
 A decoder carries the 32 KiB of history a back-reference may reach into
-(~34 KiB all told). An encoder additionally carries the match finder: a
-64 KiB buffer the 32 KiB window slides inside, the hash head and chain
-tables, and one block's tokens — around 220 KiB.
+(~40 KiB all told, its code tables among it). An encoder additionally
+carries the match finder: a 64 KiB buffer the 32 KiB window slides inside,
+the hash head and chain tables, and one block's tokens — around 220 KiB.
 
 The 32 KiB window is the format's own, fixed by RFC 1951 and by what a peer
 expects (`AGENTS.md` §24.4). The hash and token table sizes are tuning, and

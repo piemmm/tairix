@@ -949,7 +949,7 @@ impl Deflate {
             return Ok(());
         }
         let span = self.strstart - self.block_start;
-        let fixed_lengths = format::fixed_literal_length_lengths();
+        let fixed_lengths = format::FIXED_LITERAL_LENGTH_LENGTHS;
         let fixed_bits = 3 + self.symbol_cost(&fixed_lengths, &FIXED_DISTANCE_LENGTHS);
         self.build_trees();
         let dynamic_bits = 3 + self.header_bits + self.symbol_cost(&self.lit_len, &self.dist_len);

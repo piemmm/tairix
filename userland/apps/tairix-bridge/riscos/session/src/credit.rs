@@ -11,6 +11,8 @@ use alloc::collections::VecDeque;
 
 use tairix_riscos_kernel::input::InputEvent;
 
+use crate::protocol::MenuAnswered;
+
 /// The most input events sent a context beyond those it has taken in: the
 /// emulators' one credit window.
 pub use tairix_machines::input::INPUT_WINDOW;
@@ -83,17 +85,30 @@ impl Credit {
     }
 }
 
-/// The worker's inbox for one context: the events sent and not yet taken
-/// in, and how many it has taken in.
+/// The desktop's input: an event for the Window Manager, or what the user
+/// did with its menu, each credited as the other.
+// Held as one `Copy` value a place, the answer's text inline, so the room
+// for a whole credit window is held from the start.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DesktopInput {
+    /// An event.
+    Event(InputEvent),
+    /// What the user did with the menu.
+    Menu(MenuAnswered),
+}
+
+/// The worker's inbox for one context, or the desktop: the events sent and
+/// not yet taken in, and how many it has taken in.
 #[derive(Debug)]
-pub struct Inbox {
+pub struct Inbox<T = InputEvent> {
     /// Room for a whole window from the start, so that nothing the front end
     /// may send needs more.
-    events: VecDeque<InputEvent>,
+    events: VecDeque<T>,
     applied: u32,
 }
 
-impl Inbox {
+impl<T> Inbox<T> {
     /// A new context's: empty, none where its room is not had.
     #[must_use]
     pub fn new() -> Option<Self> {
@@ -108,7 +123,7 @@ impl Inbox {
     ///
     /// [`CreditError::Beyond`] for an event beyond the window, which the
     /// front end never sends.
-    pub fn receive(&mut self, event: InputEvent) -> Result<(), CreditError> {
+    pub fn receive(&mut self, event: T) -> Result<(), CreditError> {
         if self.events.len() >= INPUT_WINDOW as usize {
             return Err(CreditError::Beyond);
         }
@@ -117,7 +132,7 @@ impl Inbox {
     }
 
     /// The next event to hand the kernel, taken in.
-    pub fn take(&mut self) -> Option<InputEvent> {
+    pub fn take(&mut self) -> Option<T> {
         let event = self.events.pop_front()?;
         self.applied = self.applied.wrapping_add(1);
         Some(event)

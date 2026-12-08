@@ -1937,6 +1937,10 @@ pub enum ChainChild {
     /// from the bundle's signed manifest before the chain opened, so an
     /// application cannot state an identity that is not its own.
     Info(Box<AboutSheet>),
+    /// A child the chain's owner gives as the row is reached
+    /// (`plans/RISCOS-EMULATOR.md` RO35): rows, or one of its own windows. Until
+    /// it is given the row is childless.
+    Given,
     /// The desktop's own one-line text field, pre-filled with `initial`,
     /// opening with `selected` of it selected, and answering `id` when it is
     /// committed.
@@ -1989,6 +1993,10 @@ impl ChainRow {
     /// chain with `id`.
     #[must_use]
     pub fn item(id: AppMenuItemId, symbol: AppMenuSymbol, item: MenuItem) -> Self {
+        Self::stating(id, Some(symbol), item)
+    }
+
+    fn stating(id: AppMenuItemId, symbol: Option<AppMenuSymbol>, item: MenuItem) -> Self {
         Self {
             parent: None,
             id: Some(id),
@@ -1996,7 +2004,7 @@ impl ChainRow {
             icon: None,
             tip: None,
             repeatable: false,
-            item: item.with_icon(menu_symbol_icon(symbol)),
+            item: pictured(item, symbol),
         }
     }
 
@@ -2042,7 +2050,7 @@ impl ChainRow {
     pub fn entry(
         (id, entry): (AppMenuItemId, AppMenuItemId),
         (initial, selected): (impl Into<String>, Range<usize>),
-        symbol: AppMenuSymbol,
+        symbol: Option<AppMenuSymbol>,
         item: MenuItem,
     ) -> Self {
         Self {
@@ -2056,7 +2064,7 @@ impl ChainRow {
             icon: None,
             tip: None,
             repeatable: false,
-            item: item.with_submenu(true).with_icon(menu_symbol_icon(symbol)),
+            item: pictured(item.with_submenu(true), symbol),
         }
     }
 
@@ -2178,6 +2186,15 @@ impl ChainRow {
         self.icon.as_ref()
     }
 
+    /// This row opening a child its owner gives as it is reached, keeping
+    /// whatever answer it already had.
+    #[must_use]
+    pub fn giving_its_child(mut self) -> Self {
+        self.child = ChainChild::Given;
+        self.item = self.item.with_submenu(true);
+        self
+    }
+
     /// This row additionally opening the plate holding the rows filed under
     /// it, keeping whatever answer it already had.
     ///
@@ -2239,6 +2256,12 @@ impl ChainModel {
     pub fn push(&mut self, row: ChainRow) -> usize {
         self.rows.push(row);
         self.rows.len() - 1
+    }
+
+    /// Keep the first `len` rows and let the rest go: rows a chain appended
+    /// for a child it no longer shows.
+    pub fn truncate(&mut self, len: usize) {
+        self.rows.truncate(len);
     }
 
     /// The root plate's title.
@@ -2380,6 +2403,14 @@ fn take_pending(pending: &mut [(Option<usize>, bool)], parent: Option<usize>) ->
         .is_some_and(|slot| core::mem::replace(&mut slot.1, false))
 }
 
+/// `item` drawing `symbol`'s picture, or none for a row that states none.
+fn pictured(item: MenuItem, symbol: Option<AppMenuSymbol>) -> MenuItem {
+    match symbol {
+        Some(symbol) => item.with_icon(menu_symbol_icon(symbol)),
+        None => item,
+    }
+}
+
 /// One declared row as a chain's own row, or `None` for a row that renders
 /// nothing (a separator, which the caller folds, or an information row on a
 /// chain whose owner attested no identity).
@@ -2415,9 +2446,12 @@ fn wire_row(
                     }
                 }
                 None if opens_children => {
-                    ChainRow::item(item.id, item.symbol, built).opening_a_plate()
+                    ChainRow::stating(item.id, item.symbol, built).opening_a_plate()
                 }
-                None => ChainRow::item(item.id, item.symbol, built),
+                None if item.gives_child => {
+                    ChainRow::stating(item.id, item.symbol, built).giving_its_child()
+                }
+                None => ChainRow::stating(item.id, item.symbol, built),
             };
             row = match item.icon {
                 AppMenuIconView::None => row,

@@ -130,8 +130,16 @@ an application's own documents folder, the reference harness);
 | RO33.7 | Who may use what: attached and borderless windows admitted to a bundle whose signed manifest declares it hosts a foreign desktop | done |
 | RO33.8 | Borderless top-level windows, and client-initiated move and resize during a press the window received, for the RISC OS look | planned |
 | RO34 | Pointer: the middle button reaches window content; applications may set their own cursor images | planned |
-| RO35 | Menus for a hosted environment: children built on demand, a window as a child, scrolling plates, rows that state no function, the popup grab | planned |
-| RO36 | Hosted icon-bar slots, with clicks and menus answered on demand | planned |
+| RO35 | Menus for a hosted environment: children built on demand, a window as a child, scrolling plates, rows that state no function, the popup grab | in progress |
+| RO35.1 | Children built on demand: a row giving its child as it is reached, admitted to a host alone, a late gift refused, a chain at most eight plates deep, gifts kept over a restate where their rows still give one | done |
+| RO35.2 | A window as a child: the owner's own top-level window hung where a plate hangs, given the pointer and keys, let go with its row's child; the owner's end of its chain | done |
+| RO35.3 | Rows that state no function, admitted to a bundle whose manifest declares it hosts a foreign desktop | done |
+| RO35.4 | Scrolling plates | planned |
+| RO35.5 | The popup grab | planned |
+| RO36 | Hosted icon-bar slots, with clicks and menus answered on demand | done |
+| RO36.1 | The wire: a hosted slot declared and withdrawn — its label, its picture in a shared-memory frame, the windows it owns, its revision — and its Select, Adjust and Menu presses as events naming it; fuzzed | done |
+| RO36.2 | The engine: hosted slots admitted only to a bundle whose signed manifest declares it hosts a foreign desktop, each routed by its process and slot, withdrawn with its client | done |
+| RO36.3 | The bar: a hosted slot beside its host's own, the windows it owns its own and not its host's, its picture validated once, its Info panel its host's manifest naming the guest as hosted | done |
 | RO37 | Save drags started by an application, and asking the desktop to open a held document | planned |
 | RO38 | Tooltips long enough for hosted interactive help | planned |
 | RO39 | The Wimp: tasks, slots, polling, messages, the Task Manager; the boot sequence's desktop half, `Resources` booted and `Tasks` started | done |
@@ -154,9 +162,15 @@ an application's own documents folder, the reference harness);
 | RO40.7 | Error boxes: `Wimp_ReportError` as a desktop alert, holding its task until answered | done |
 | RO40.8 | Nested windows and panes: `Wimp_OpenWindow` and `GetWindowState`'s nested forms, `Wimp_Extend`'s window tree, children drawn within their parent, panes as attached windows | done |
 | RO63 | Free, whole: `Free_Register`, `Free_DeRegister` and `*ShowFree`'s desktop window | planned |
-| RO41 | The Wimp: menus in the TAIRiX look | planned |
+| RO41 | The Wimp: menus in the TAIRiX look | in progress |
+| RO41.1 | The tree between the Wimp and the desktop's chain as RISC OS 5.30 gives it its task: told whole once a turn where it changed, rows stating no function, a child given as its row is reached and `Message_MenuWarning`, a dialogue box as a window child or a tree's root, a writable row as a field, Adjust as the repeatable choice, answers credited in order with the desktop's input, `Message_MenusDeleted` and `Wimp_GetMenuState` | done |
+| RO41.2 | Long menus scroll: a plate past what the desktop's shows is cut, and said, until then | blocked: RO35.4 |
 | RO42 | The Wimp: drags, data transfer and the clipboard, bridged to the desktop | planned |
-| RO43 | The Wimp: the icon bar, interactive help, quitting with the session | planned |
+| RO43 | The Wimp: the icon bar, interactive help, quitting with the session | in progress |
+| RO43.1 | The icon bar as RISC OS 5.30 lays it out: its two sides and their priority forms, closed up as icons go, and `Wimp_GetWindowState` of the bar, on a bar never shown and so never scrolled | done |
+| RO43.2 | Each icon-bar icon a hosted slot: its sprite and text told the front end, Select and Adjust given its task as `Mouse_Click` on window −2, Menu the press that opens its menu | done |
+| RO43.3 | Interactive help | planned |
+| RO43.4 | Quitting with the session | planned |
 | RO64 | SharedCLibrary's chunk 3, RISC_OSLib, as RISC OS 5.30's ROM library shares it: its interface from the Acorn C/C++ manual, what that leaves open recorded from genuine RISC OS, then built whole | planned |
 | RO44 | The RISC OS look: furniture, tool sprites, menus and error boxes drawn by the emulator | planned |
 | RO45 | The Toolbox, with every object module and gadget | planned |
@@ -1514,6 +1528,10 @@ is fuzzed.
   `Wimp_UpdateWindow`, `Wimp_ForceRedraw` and `Wimp_BlockCopy` work over each
   window's work area, held in its TAIRiX surface. Only the rectangles drawn
   cross to the front end.
+  - The surface is placed where its window shows on the virtual screen
+    (`VduDrivers::place`): every drawing call takes the screen's own
+    coordinates, the graphics origin stays the task's, and what a task reads
+    back of the screen is the screen's.
   - Each rectangle is drawn as RISC OS 5.30 draws it: the rectangle filter,
     the background, the post-rectangle filter, the task; the icons over what
     the task drew at its next `Wimp_GetRectangle`, then the post-icon
@@ -1631,11 +1649,22 @@ is fuzzed.
   sends `Message_HelpRequest` for it. It declares the `HelpReply` as the
   window's tooltip over that icon, multi-line (RO38), so the seat's own dwell
   shows it.
-- **The icon bar.** Each icon-bar icon of a task is a hosted slot (RO36),
-  carrying the icon's sprite and text.
-  - Select and Adjust are `Mouse_Click` on window −2.
-  - Menu asks the task, which opens its menu at the bar. That menu is the
-    slot's menu.
+- **The icon bar.** The bar is the Window Manager's own window, laid out as
+  RISC OS 5.30 lays it out and answered as an unscrolled bar
+  (`wimp/src/bar.rs`), but never shown: each icon-bar icon of a task is a
+  hosted slot (RO36), carrying the icon's picture and text.
+  - The Wimp draws an icon at its task's poll, in its context, over black
+    and over white; the difference is its coverage, so the picture is
+    premultiplied and its sprite's mask and its text's antialiasing survive.
+    At most `BAR_PICTURE_MOST` pixels each way.
+  - The worker tells the front end `BarIcon` as an icon is drawn,
+    `BarIconGone` as it goes, before its task's end, and `BarOrder` as the
+    icons' order along the bar changes; the front end's model believes each
+    only as the worker could have sent it.
+  - A slot's press reaches the Wimp as the desktop's `BarClick`: Select and
+    Adjust are `Mouse_Click` on window −2 at the icon's middle, as its button
+    type reports a click; Menu is reported whatever the type, and asks the
+    task, which opens its menu at the bar. That menu is the slot's menu.
   - Drops are `DataLoad` to the icon.
 - **Quitting.** A desktop session's end sends `PreQuit` to each task. An
   objection holds the logout, as an unsaved document in a native application
@@ -2407,8 +2436,10 @@ RO29, grants with RO32's activation:
 - **Windows and screens:** create, open, close, the furniture and the look;
   damage rectangles naming bytes in the share. The share is a damage ring,
   whose space the front end releases as it copies each rectangle out.
-- **Interaction:** menus and their answers, slots, drags, the clipboard,
-  alerts and their answers, tooltips.
+- **Interaction:** the Wimp's menu tree, told whole where it changed, after
+  the windows it shows and gone before its task's end, and the user's answers
+  to it, credited as the desktop's input and in order with it; slots, drags,
+  the clipboard, alerts and their answers, tooltips.
 - **The relays:** file requests on minted handles; socket requests; glyph
   requests; sound frames. Each relay carries what the frame bound allows, so
   a load makes few, and names the context it is for and whether that context
@@ -2434,7 +2465,7 @@ it (`front::Front`, §15.1).
   out of the ring into its own memory and gives the ring's space back once
   the command saying so is queued, and holds input past a context's credit
   in the emulators' shared input queue (`lib/machines::input`), motion run
-  together. A later band or desktop font not yet told is replaced by the
+  together and the desktop's menu answers in their places. A later band or desktop font not yet told is replaced by the
   next, so a worker that reads no commands spends its ring and is contained
   without growing anything on this side.
 - **Starting a session (RO28.2).** The first command is `Begin`, once: the

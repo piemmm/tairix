@@ -2,8 +2,10 @@
 //! event a worker could not have sent refused with nothing changed, the
 //! relays parked on and waited for in place told apart, launches and quits
 //! kept within the worker's bound, the room a launch's events need held as it
-//! is asked, and the contexts running reported by their lines.
+//! is asked, the contexts running reported by their lines, and the menu told
+//! gone before its task's end.
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use alloc::format;
@@ -725,4 +727,113 @@ fn a_break_already_in_hand_is_neither_sent_nor_refused() {
     assert_eq!(front.debug(Request::Break), Asked::Sent);
     assert_eq!(front.debug(Request::Break), Asked::InHand, "one out");
     assert_eq!(front.debug(Request::Attach), Asked::Refused, "on already");
+}
+
+/// Icon-bar icon `icon` of `context`'s task, drawn.
+fn bar_icon(context: Context, icon: u32) -> Event<'static> {
+    Event::BarIcon {
+        context,
+        icon,
+        shown: crate::protocol::BarIconShown {
+            label: b"",
+            size: [0, 0],
+            pixels: &[],
+        },
+    }
+}
+
+#[test]
+fn icon_bar_icons_are_believed_of_contexts_running_and_ordered_as_shown() {
+    let mut front = launched(&[b"BASIC", b"BASIC"]);
+    for icon in [0, 4] {
+        assert_eq!(front.believe(&bar_icon(1, icon)), Ok(None));
+    }
+    assert_eq!(front.believe(&bar_icon(2, 2)), Ok(None));
+    assert_eq!(front.believe(&bar_icon(1, 4)), Ok(None), "drawn again");
+    assert!(front.believe(&bar_icon(9, 1)).is_err(), "no such context");
+    let past = u32::try_from(BAR_ICONS_MOST).expect("small");
+    assert!(front.believe(&bar_icon(1, past)).is_err(), "unnumbered");
+    let ordered = |icons: &[u32]| BarOrder::encode(icons).expect("room");
+    let honest = ordered(&[4, 0, 2]);
+    assert_eq!(
+        front.believe(&Event::BarOrder(BarOrder::encoded(&honest))),
+        Ok(None)
+    );
+    for dishonest in [&[4, 0][..], &[4, 0, 2, 9], &[4, 4, 2], &[4, 0, 3]] {
+        let bytes = ordered(dishonest);
+        assert!(
+            front
+                .believe(&Event::BarOrder(BarOrder::encoded(&bytes)))
+                .is_err(),
+            "{dishonest:?}"
+        );
+    }
+    assert!(front.believe(&Event::BarIconGone { icon: 3 }).is_err());
+    let end = Event::Ended {
+        context: 2,
+        ending: Ending::Quit,
+    };
+    assert!(front.believe(&end).is_err(), "its icon not yet gone");
+    assert_eq!(front.believe(&Event::BarIconGone { icon: 2 }), Ok(None));
+    assert_eq!(front.believe(&end), Ok(None));
+}
+
+/// A one-plate tree, or one showing dialogue box `window` as its child.
+fn menu_bytes(window: Option<u32>) -> Vec<u8> {
+    use tairix_riscos_kernel::desktop::menu::{MenuPlateView, MenuRowMarks, MenuRowView, MenuTree};
+    let rows = [MenuRowView {
+        text: b"Info",
+        marks: MenuRowMarks::CHILD,
+        writable: None,
+    }];
+    let mut plates = vec![MenuPlateView::Rows {
+        title: b"App",
+        rows: &rows,
+        reached: window.map(|_| 0),
+    }];
+    plates.extend(window.map(MenuPlateView::Window));
+    let tree = MenuTree {
+        serial: 1,
+        at: [0, 0],
+        from: None,
+        closing: false,
+        plates: &plates,
+    };
+    let mut bytes = Vec::new();
+    crate::protocol::MenuShown::encode(&tree, &mut bytes).expect("carried");
+    bytes
+}
+
+#[test]
+fn a_menu_is_believed_of_a_context_running_showing_windows_shown_and_goes_before_its_end() {
+    let mut front = launched(&[b"BASIC"]);
+    let menu = |context, bytes| Event::Menu {
+        context,
+        shown: crate::protocol::MenuShown::of(bytes).expect("a tree"),
+    };
+    let plain = menu_bytes(None);
+    let boxed = menu_bytes(Some(7));
+    assert!(!front.menu_told());
+    assert!(front.believe(&Event::MenuGone).is_err(), "none told");
+    assert!(front.believe(&menu(2, &plain)).is_err(), "no such context");
+    assert!(
+        front.believe(&menu(1, &boxed)).is_err(),
+        "a dialogue box never shown"
+    );
+    assert!(!front.menu_told(), "a refusal changed nothing");
+    let (nested, window) = window_with(7, &[]);
+    assert_eq!(front.believe(&window(&nested)), Ok(None));
+    assert_eq!(front.believe(&menu(1, &boxed)), Ok(None));
+    assert_eq!(front.believe(&menu(1, &plain)), Ok(None), "told again");
+    assert!(front.menu_told());
+    assert_eq!(front.believe(&Event::WindowGone { window: 7 }), Ok(None));
+    let end = Event::Ended {
+        context: 1,
+        ending: Ending::Quit,
+    };
+    assert!(front.believe(&end).is_err(), "its menu not yet gone");
+    assert_eq!(front.believe(&Event::MenuGone), Ok(None));
+    assert!(!front.menu_told());
+    assert!(front.believe(&Event::MenuGone).is_err(), "gone twice");
+    assert_eq!(front.believe(&end), Ok(None));
 }

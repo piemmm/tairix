@@ -44,6 +44,7 @@ mod program {
 
     use tairix_abi::appdata_ipc::BlobMode;
     use tairix_abi::driver::audio::ChannelMap;
+    use tairix_abi::window_ipc::MenuAnchor;
     use tairix_abi::window_ipc::{
         AlertOutcome, AlertSeverity, AlertSpec, AppMenu, AppMenuItem, AppMenuItemId, AppMenuLabel,
         AppMenuRow, AppMenuSymbol, ClipboardKind, CursorShape, DocumentName, KeyboardMode,
@@ -1327,7 +1328,7 @@ mod program {
         let anchor = request.anchor;
         let region =
             WindowRegion::new(anchor.left(), anchor.top(), anchor.width, anchor.height).ok()?;
-        match client.open_menu(window_id, region, &menu) {
+        match client.open_menu(MenuAnchor::Window { window_id, region }, &menu) {
             Ok(open) => Some(Followed::new(open, request.menu, menu)),
             Err(err) => {
                 app::report(

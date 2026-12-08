@@ -40,6 +40,7 @@ mod program {
         AlertOutcome, AppBar, AppBarClick, AppMenu, AppMenuItemId, MenuOutcome, WindowEvent,
         WindowRegion, MENU_OPEN_REVISION,
     };
+    use tairix_abi::window_ipc::{MenuAnchor, MenuOwner};
     use tairix_abi::Errno;
     use tairix_appdata::{Refusal, RtHost, Settings};
     use tairix_font::BitmapFont;
@@ -369,7 +370,7 @@ mod program {
                 // Every row id means one command in every statement of the
                 // table's menu, so a row is read alike whichever it came from.
                 WindowEvent::MenuClosed {
-                    window_id,
+                    owner: MenuOwner::Window(window_id),
                     open_id,
                     outcome,
                     ..
@@ -401,6 +402,9 @@ mod program {
                 // of their outcomes can arrive.
                 WindowEvent::AlternateCloseRequested { .. }
                 | WindowEvent::AppBarEntered { .. }
+                | WindowEvent::HostedSlotPressed { .. }
+                | WindowEvent::MenuChildWanted { .. }
+                | WindowEvent::MenuChildLeft { .. }
                 | WindowEvent::MenuClosed { .. }
                 | WindowEvent::MenuChosen { .. }
                 | WindowEvent::Key { .. }
@@ -482,7 +486,11 @@ mod program {
                 MenuOutcome::Chosen(item) => self.chosen(game, item, now_ns, damage),
                 // The number is wider than the event, so it is asked for.
                 MenuOutcome::Entered(item) if item.get() == DEAL_ENTRY => {
-                    if let Err(err) = self.window.client().ask_menu_text(window_id, open_id) {
+                    if let Err(err) = self
+                        .window
+                        .client()
+                        .ask_menu_text(MenuOwner::Window(window_id), open_id)
+                    {
                         app::report(APP_NAME, format_args!("typed deal refused ({err})"));
                     }
                 }
@@ -622,11 +630,12 @@ mod program {
             if shown.as_ref() == Some(&menu) {
                 return;
             }
-            match self
-                .window
-                .client()
-                .restate_menu(window_id, *open_id, MENU_OPEN_REVISION, &menu)
-            {
+            match self.window.client().restate_menu(
+                MenuOwner::Window(window_id),
+                *open_id,
+                MENU_OPEN_REVISION,
+                &menu,
+            ) {
                 Ok(()) => *shown = Some(menu),
                 Err(err) => {
                     app::report(APP_NAME, format_args!("the menu was not restated ({err})"));
@@ -643,7 +652,13 @@ mod program {
                 return;
             };
             let menu = game.context_menu();
-            match self.window.client().open_menu(window_id, anchor, &menu) {
+            match self.window.client().open_menu(
+                MenuAnchor::Window {
+                    window_id,
+                    region: anchor,
+                },
+                &menu,
+            ) {
                 Ok(open_id) => self.context = Some((open_id, Some(menu))),
                 Err(err) => app::report(APP_NAME, format_args!("no menu was shown ({err})")),
             }

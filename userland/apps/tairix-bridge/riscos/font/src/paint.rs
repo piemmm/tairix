@@ -73,7 +73,13 @@ pub(crate) fn paint(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         font: font.handle,
         ..start_colours
     };
-    let geometry = settings::grid(os)?.map(|grid| Geometry::of(grid, regs, flags));
+    // A buffer records the coordinates given; a placed output stands
+    // where it is placed on the screen they are the screen's of.
+    let placed = match (&output, &surface) {
+        (None, Some(surface)) => surface.placed,
+        _ => (0, 0),
+    };
+    let geometry = settings::grid(os)?.map(|grid| Geometry::of(grid, regs, flags, placed));
     if flags & paint_flag::JUSTIFY != 0 {
         if let (Some(surface), Some(geometry)) = (&surface, &geometry) {
             request.space = justified(os, &request, &font, colours, geometry, surface)?;
@@ -208,8 +214,9 @@ fn cursor_corners(regs: &Regs, surface: &Surface) -> ((i32, i32), (i32, i32)) {
 }
 
 /// Where a paint's millipoints fall: the screen's grid, and the pen's start
-/// in millipoints from the screen's origin. A paint's coordinates are the
-/// screen's own: the graphics origin does not move them.
+/// in millipoints from the output's bottom left. A paint's coordinates are
+/// the screen's own: the graphics origin does not move them, and an output
+/// placed on the screen takes them where it is placed.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Geometry {
     pub(crate) grid: Grid,
@@ -217,14 +224,19 @@ pub(crate) struct Geometry {
 }
 
 impl Geometry {
-    /// The paint `regs` asks for on `grid`: its start in OS units floored to
-    /// the pixel they are in where `flags` say so, else in millipoints.
-    pub(crate) fn of(grid: Grid, regs: &Regs, flags: u32) -> Self {
+    /// The paint `regs` asks for on `grid` of an output placed at `placed`
+    /// on the screen, in OS units: its start in OS units floored to the
+    /// pixel they are in where `flags` say so, else in millipoints.
+    pub(crate) fn of(grid: Grid, regs: &Regs, flags: u32, placed: (i32, i32)) -> Self {
         let (x, y) = (regs.r[3].cast_signed(), regs.r[4].cast_signed());
         let start = if flags & flag::OS_UNITS != 0 {
-            grid.os_units((x, y))
+            grid.os_units((x.wrapping_sub(placed.0), y.wrapping_sub(placed.1)))
         } else {
-            (i64::from(x), i64::from(y))
+            let corner = grid.os_units(placed);
+            (
+                i64::from(x).saturating_sub(corner.0),
+                i64::from(y).saturating_sub(corner.1),
+            )
         };
         Self { grid, start }
     }
@@ -808,7 +820,7 @@ pub(crate) fn caret(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let Some(grid) = settings::grid(os)? else {
         return Ok(());
     };
-    let (x, y) = pixel_of(Geometry::of(grid, regs, regs.r[2]).quarters((0, 0)));
+    let (x, y) = pixel_of(Geometry::of(grid, regs, regs.r[2], surface.placed).quarters((0, 0)));
     let rows = regs.r[1].cast_signed() >> surface.eig.1.min(31);
     if rows <= 0 {
         return Ok(());

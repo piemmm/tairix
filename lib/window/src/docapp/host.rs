@@ -38,6 +38,7 @@ use tairix_abi::window_ipc::{
     AppMenuSymbol, ClipboardKind, CursorShape, DialogModality, DocumentName, MenuOutcome,
     PickPurpose, ToolOver, WindowEvent, WindowRegion, WindowSizing, MENU_OPEN_REVISION,
 };
+use tairix_abi::window_ipc::{MenuAnchor, MenuOwner};
 use tairix_abi::{Errno, ProcId, DOCUMENT_ROLE_ARG, DOCUMENT_WRITABLE_ROLE_ARG, STDIN};
 use tairix_geometry::{Point, Rect, Region, Scale};
 use tairix_input::InputEvent;
@@ -2314,7 +2315,13 @@ impl<A: DocumentApp> Host<A> {
         else {
             return;
         };
-        match self.client.open_menu(over, region, &window.view.menu(kind)) {
+        match self.client.open_menu(
+            MenuAnchor::Window {
+                window_id: over,
+                region,
+            },
+            &window.view.menu(kind),
+        ) {
             Ok(open) => window.menu = Some((open, over, kind)),
             Err(err) => window.state(format!("The desktop composes no menu ({err})")),
         }
@@ -2334,7 +2341,7 @@ impl<A: DocumentApp> Host<A> {
         let outcome = match outcome {
             MenuOutcome::Chosen(item) => window.view.chosen(item, &mut window.damage),
             MenuOutcome::Entered(item) => {
-                if let Err(err) = self.client.ask_menu_text(over, open_id) {
+                if let Err(err) = self.client.ask_menu_text(MenuOwner::Window(over), open_id) {
                     window.state(format!("The entry could not be read ({err})"));
                 } else {
                     window.entering = Some((open_id, item));
@@ -2383,10 +2390,12 @@ impl<A: DocumentApp> Host<A> {
         };
         if window.menu.is_some_and(|(open, ..)| open == open_id) {
             let menu = window.view.menu(kind);
-            if let Err(err) = self
-                .client
-                .restate_menu(over, open_id, MENU_OPEN_REVISION, &menu)
-            {
+            if let Err(err) = self.client.restate_menu(
+                MenuOwner::Window(over),
+                open_id,
+                MENU_OPEN_REVISION,
+                &menu,
+            ) {
                 window.state(format!("The menu could not be updated ({err})"));
             }
         }
@@ -2594,6 +2603,9 @@ impl<A: DocumentApp> Host<A> {
             | WindowEvent::AppBarDefault
             | WindowEvent::AppBarMenu { .. }
             | WindowEvent::AppBarEntered { .. }
+            | WindowEvent::HostedSlotPressed { .. }
+            | WindowEvent::MenuChildWanted { .. }
+            | WindowEvent::MenuChildLeft { .. }
             | WindowEvent::OpenRequested
             | WindowEvent::TerrainChanged { .. }
             | WindowEvent::AlertClosed { .. }
@@ -2740,6 +2752,9 @@ impl<A: DocumentApp> Host<A> {
             | WindowEvent::AppBarDefault
             | WindowEvent::AppBarMenu { .. }
             | WindowEvent::AppBarEntered { .. }
+            | WindowEvent::HostedSlotPressed { .. }
+            | WindowEvent::MenuChildWanted { .. }
+            | WindowEvent::MenuChildLeft { .. }
             | WindowEvent::OpenRequested
             | WindowEvent::TerrainChanged { .. }
             | WindowEvent::AlertClosed { .. }
@@ -2907,6 +2922,9 @@ impl<A: DocumentApp> Host<A> {
             | WindowEvent::AppBarDefault
             | WindowEvent::AppBarMenu { .. }
             | WindowEvent::AppBarEntered { .. }
+            | WindowEvent::HostedSlotPressed { .. }
+            | WindowEvent::MenuChildWanted { .. }
+            | WindowEvent::MenuChildLeft { .. }
             | WindowEvent::OpenRequested
             | WindowEvent::TerrainChanged { .. }
             | WindowEvent::AlertClosed { .. }
@@ -3353,11 +3371,7 @@ impl<A: DocumentApp> Host<A> {
                     self.name_chosen(index, name.ok().filter(|name| !name.is_empty()));
                 }
             }
-            Answer::MenuText {
-                window_id: _,
-                open_id,
-                text,
-            } => self.entered(open_id, text),
+            Answer::MenuText { open_id, text, .. } => self.entered(open_id, text),
             Answer::Revealed { token, shown } => self.revealed(token, shown),
             Answer::Clipboard {
                 window_id,

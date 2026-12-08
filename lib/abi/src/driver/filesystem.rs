@@ -600,6 +600,12 @@ pub trait FilesystemRead {
     /// [`DriverError::DeviceFault`] if a free failed; every hold is released
     /// all the same.
     fn release_pins(&mut self) -> Result<(), DriverError>;
+
+    /// Give back what is held only to make later calls cheaper — decoded
+    /// state, resume points — as far as the memory pressure now in force
+    /// asks: the host calls it when the band changes. Nothing the volume
+    /// says changes; a driver holding no such state does nothing.
+    fn relieve(&mut self) {}
 }
 
 /// What a [`FilesystemRead::unpin`] left behind.

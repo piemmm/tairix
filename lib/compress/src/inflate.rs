@@ -18,23 +18,26 @@
 //! HCLEN, extra-length and extra-distance bits) are packed least-significant
 //! bit first, while a Huffman *code* is packed most-significant bit first.
 //! The internal bit accumulator serves the former; `decode_symbol` serves the
-//! latter by growing the candidate code one bit at a time.
+//! latter, a code of up to ten bits from one table lookup and a longer one by
+//! `walk_symbol` growing the candidate a bit at a time.
 //!
 //! # Huffman table strategy
 //!
-//! Symbols are decoded through the canonical count/offset walk from the
-//! RFC's reference algorithm (as implemented by zlib's public-domain `puff`
-//! decoder): the internal `build_huffman` counts codes per bit length,
-//! checks the codespace is neither over- nor under-subscribed, and lays out
-//! symbols in canonical order; `decode_symbol` then reads one bit at a
-//! time, tracking the first code and symbol-table offset at each length,
-//! and returns as soon as the bit-length band containing the accumulated
-//! code is reached. This is O(code length) per symbol — never a linear scan
-//! over all codes — and needs no allocation: every alphabet in RFC 1951
-//! (288 literal/length symbols, 32 distance symbols, 19 code-length
-//! symbols) fits a fixed-size table, so the internal `HuffmanTable` is a
+//! The internal `build_huffman` counts codes per bit length, checks the
+//! codespace is neither over- nor under-subscribed, and lays out symbols in
+//! canonical order, as the RFC's reference decoder (zlib's public-domain
+//! `puff`) does. It also fills a lookup indexed by the stream's next ten
+//! bits, so a symbol whose code is no longer than that is one lookup; a
+//! longer one is read the reference way, one bit at a time through the
+//! canonical count/offset walk. Every alphabet in
+//! RFC 1951 fits a fixed-size table, so the internal `HuffmanTable` is a
 //! plain array, keeping this module exactly as allocation-free as the rest
 //! of the crate.
+//!
+//! While the input and output both have room for the widest step, symbols
+//! are decoded in a bulk loop that reads the stream a word at a time; it
+//! gives back the whole bytes it read ahead as it stops, so what a call
+//! reports consumed is exactly what the bit-at-a-time steps would.
 //!
 //! A canonical Huffman code set is normally required to be *complete*
 //! (every codepoint reachable): RFC 1951 permits exactly one exception,
@@ -63,8 +66,8 @@
 //! [`Progress::finished`] is set.
 
 use crate::format::{
-    fixed_literal_length_lengths, CODE_LENGTH_ORDER, CODE_LENGTH_SYMBOLS, DIST_BASE, DIST_EXTRA,
-    FIXED_DISTANCE_LENGTHS, LENGTH_BASE, LENGTH_EXTRA, LIT_SYMBOLS, MAX_BITS,
+    CODE_LENGTH_ORDER, CODE_LENGTH_SYMBOLS, DIST_BASE, DIST_EXTRA, FIXED_DISTANCE_LENGTHS,
+    FIXED_LITERAL_LENGTH_LENGTHS, LENGTH_BASE, LENGTH_EXTRA, LIT_SYMBOLS, MAX_BITS, MAX_MATCH,
 };
 
 pub use crate::format::WINDOW_SIZE;
@@ -126,20 +129,64 @@ impl core::fmt::Display for Error {
 /// keeps the table a plain fixed-size array, so decoding never allocates.
 const MAX_SYMBOLS: usize = LIT_SYMBOLS;
 
+/// The bits a symbol is looked up by: what covers nearly every code a real
+/// encoder emits, in a table small enough to fill afresh for each block.
+const FAST_BITS: u32 = 10;
+
+/// Entries in a table's lookup.
+const FAST_LEN: usize = 1 << FAST_BITS;
+
+/// A lookup entry's code length field: the low four bits, the symbol above
+/// them. Zero marks bits that open no code this short.
+const FAST_LEN_MASK: u16 = 0xF;
+
+/// The bits a lookup entry's symbol stands above.
+const FAST_SYMBOL_SHIFT: u32 = 4;
+
+/// Input a bulk step may read: one word.
+const BULK_INPUT: usize = 8;
+
 /// A canonical Huffman decode table: how many codes exist at each bit
-/// length, and which symbol each canonically-ordered code maps to.
+/// length, which symbol each canonically-ordered code maps to, and each
+/// code of at most [`FAST_BITS`] bits by the bits that begin with it.
 #[derive(Copy, Clone)]
 struct HuffmanTable {
     count: [u16; MAX_BITS + 1],
     symbol: [u16; MAX_SYMBOLS],
+    fast: [u16; FAST_LEN],
 }
+
+/// The fixed literal/length and distance code sets (RFC 1951 §3.2.6).
+static FIXED_LITERALS: HuffmanTable = canonical(&FIXED_LITERAL_LENGTH_LENGTHS);
+static FIXED_DISTANCES: HuffmanTable = canonical(&FIXED_DISTANCE_LENGTHS);
+
+/// Which code set a block decodes with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Codes {
+    /// The fixed set, `BTYPE = 01`.
+    Fixed,
+    /// The set the block transmitted, `BTYPE = 10`, in the core's tables.
+    Transmitted,
+}
+
+// A symbol and a code length each fit the lookup's sixteen-bit entries.
+const _: () = assert!(MAX_SYMBOLS <= u16::MAX as usize && FAST_BITS < 16);
 
 impl Default for HuffmanTable {
     fn default() -> Self {
         Self {
             count: [0; MAX_BITS + 1],
             symbol: [0; MAX_SYMBOLS],
+            fast: [0; FAST_LEN],
         }
+    }
+}
+
+impl HuffmanTable {
+    /// The entry the low [`FAST_BITS`] of `hold` select.
+    fn lookup(&self, hold: u64) -> u16 {
+        let index = usize::try_from(hold & (FAST_LEN as u64 - 1)).unwrap_or(0);
+        self.fast.get(index).copied().unwrap_or(0)
     }
 }
 
@@ -173,31 +220,83 @@ fn build_huffman(lengths: &[u8]) -> Result<(HuffmanTable, bool), Error> {
             return Err(Error::OversubscribedHuffmanCode);
         }
     }
-    let incomplete = left > 0;
+    if lengths.len() > MAX_SYMBOLS {
+        return Err(Error::OversubscribedHuffmanCode);
+    }
+    Ok((canonical(lengths), left > 0))
+}
 
+/// The table of `lengths`, a code set [`build_huffman`] found no more than
+/// complete, laid out canonically: as it decodes the stream, and as the
+/// compiler lays out the fixed code set once.
+#[allow(clippy::cast_possible_truncation)] // A symbol index is below MAX_SYMBOLS, asserted to fit.
+const fn canonical(lengths: &[u8]) -> HuffmanTable {
+    let mut count = [0u16; MAX_BITS + 1];
+    let mut index = 0;
+    while index < lengths.len() {
+        let len = lengths[index] as usize;
+        if len <= MAX_BITS {
+            count[len] += 1;
+        }
+        index += 1;
+    }
     // The first canonical-order table index for each length, derived from
     // how many shorter codes precede it.
     let mut offset = [0u16; MAX_BITS + 1];
-    for len in 1..MAX_BITS {
+    let mut len = 1;
+    while len < MAX_BITS {
         offset[len + 1] = offset[len] + count[len];
+        len += 1;
     }
-
     let mut symbol = [0u16; MAX_SYMBOLS];
-    for (index, &len) in lengths.iter().enumerate() {
-        if len == 0 {
-            continue;
+    let mut index = 0;
+    while index < lengths.len() && index < MAX_SYMBOLS {
+        let len = lengths[index] as usize;
+        if len != 0 && len <= MAX_BITS {
+            let slot = offset[len] as usize;
+            if slot < MAX_SYMBOLS {
+                symbol[slot] = index as u16;
+            }
+            offset[len] += 1;
         }
-        let slot = offset
-            .get_mut(usize::from(len))
-            .ok_or(Error::OversubscribedHuffmanCode)?;
-        let symbol_slot = symbol
-            .get_mut(usize::from(*slot))
-            .ok_or(Error::OversubscribedHuffmanCode)?;
-        *symbol_slot = u16::try_from(index).map_err(|_| Error::OversubscribedHuffmanCode)?;
-        *slot += 1;
+        index += 1;
     }
+    let fast = fast_lookup(&count, &symbol);
+    HuffmanTable {
+        count,
+        symbol,
+        fast,
+    }
+}
 
-    Ok((HuffmanTable { count, symbol }, incomplete))
+/// The lookup of the codes `count` and `symbol` lay out canonically that are
+/// no longer than [`FAST_BITS`]: each code's entry stands at every index the
+/// stream's next bits can take once they begin with it. A code is sent
+/// first bit first into the low bits, so it is indexed reversed.
+#[allow(clippy::cast_possible_truncation)] // A code length is at most FAST_BITS, asserted to fit.
+const fn fast_lookup(count: &[u16; MAX_BITS + 1], symbol: &[u16; MAX_SYMBOLS]) -> [u16; FAST_LEN] {
+    let mut fast = [0u16; FAST_LEN];
+    let mut code = 0u32;
+    let mut next = 0usize;
+    let mut len = 1;
+    while len <= FAST_BITS {
+        let codes = count[len as usize] as usize;
+        let mut n = 0;
+        while n < codes && next + n < MAX_SYMBOLS {
+            let entry = (symbol[next + n] << FAST_SYMBOL_SHIFT) | len as u16;
+            let mut index = (code.reverse_bits() >> (32 - len)) as usize;
+            while index < FAST_LEN {
+                fast[index] = entry;
+                index += 1 << len;
+            }
+            code += 1;
+            n += 1;
+        }
+        next += codes;
+        code <<= 1;
+        len += 1;
+    }
+    fast
 }
 
 /// Whether an incomplete [`build_huffman`] result is the single spec-legal
@@ -278,27 +377,49 @@ impl Bits {
     }
 }
 
-/// Decode one symbol from `bits`, starting `at` bits into what is held.
-///
-/// Reads one bit at a time, most-significant-bit first, tracking the first
-/// code and symbol-table offset seen at each length so far — the reference
-/// canonical count/offset walk (RFC 1951's normative decoding algorithm) —
-/// rather than a linear scan over every code in the table. Returns the
-/// symbol and the bits it spanned, or `Ok(None)` when the input ran out
-/// before a code completed. Nothing is consumed either way.
+/// Decode one symbol from `bits`: looked up where its code is no longer
+/// than [`FAST_BITS`], walked otherwise. A byte is pulled only while the
+/// held bits begin no code, so a completed symbol leaves fewer than eight
+/// bits held as a walk does. Returns the symbol and the bits it spans, or
+/// `Ok(None)` when the input ran out before a code completed. Nothing is
+/// consumed either way.
 fn decode_symbol(
     table: &HuffmanTable,
     bits: &mut Bits,
     src: &[u8],
     pos: &mut usize,
-    at: u32,
+) -> Result<Option<(u16, u32)>, Error> {
+    loop {
+        let entry = table.lookup(bits.hold);
+        let len = u32::from(entry & FAST_LEN_MASK);
+        if len > 0 && len <= bits.count {
+            return Ok(Some((entry >> FAST_SYMBOL_SHIFT, len)));
+        }
+        if len == 0 && bits.count >= FAST_BITS {
+            return walk_symbol(table, bits, src, pos);
+        }
+        if !bits.ensure(src, pos, bits.count + 1) {
+            return Ok(None);
+        }
+    }
+}
+
+/// Decode one symbol from `bits` by the reference canonical count/offset
+/// walk (RFC 1951's normative decoding algorithm): one bit at a time,
+/// most-significant-bit first, tracking the first code and symbol-table
+/// offset seen at each length. Answers as [`decode_symbol`].
+fn walk_symbol(
+    table: &HuffmanTable,
+    bits: &mut Bits,
+    src: &[u8],
+    pos: &mut usize,
 ) -> Result<Option<(u16, u32)>, Error> {
     let mut code: i32 = 0;
     let mut first: i32 = 0;
     let mut index: usize = 0;
     for len in 1..=MAX_BITS {
         let used = u32::try_from(len).unwrap_or(0);
-        let Some(bit) = bits.bit(src, pos, at + used - 1) else {
+        let Some(bit) = bits.bit(src, pos, used - 1) else {
             return Ok(None);
         };
         code |= i32::try_from(bit).unwrap_or(0);
@@ -347,6 +468,8 @@ struct Core {
     ended_block: bool,
     lit_table: HuffmanTable,
     dist_table: HuffmanTable,
+    /// The code set the block in hand uses.
+    codes: Codes,
     code_length_table: HuffmanTable,
     code_length_lengths: [u8; CODE_LENGTH_SYMBOLS],
     lengths: [u8; MAX_SYMBOLS + 32],
@@ -369,6 +492,7 @@ impl Default for Core {
             ended_block: false,
             lit_table: HuffmanTable::default(),
             dist_table: HuffmanTable::default(),
+            codes: Codes::Transmitted,
             code_length_table: HuffmanTable::default(),
             code_length_lengths: [0; CODE_LENGTH_SYMBOLS],
             lengths: [0; MAX_SYMBOLS + 32],
@@ -415,6 +539,23 @@ impl History {
             .copied()
     }
 
+    /// Copy into `out` the bytes that begin `back` positions before the most
+    /// recent one, of which there are at least as many as `out` holds.
+    fn copy_back(&self, back: usize, out: &mut [u8]) -> Result<(), Error> {
+        if back == 0 || back > self.have || out.len() > back {
+            return Err(Error::DistanceTooFar);
+        }
+        let start = (self.next + WINDOW_SIZE - back) % WINDOW_SIZE;
+        let (first, wrapped) = out.split_at_mut((WINDOW_SIZE - start).min(out.len()));
+        first.copy_from_slice(
+            self.buf
+                .get(start..start + first.len())
+                .ok_or(Error::DistanceTooFar)?,
+        );
+        wrapped.copy_from_slice(self.buf.get(..wrapped.len()).ok_or(Error::DistanceTooFar)?);
+        Ok(())
+    }
+
     /// Record `data` as the most recent output. Only its tail can ever be
     /// reached again, so only the tail is copied.
     fn push(&mut self, data: &[u8]) {
@@ -452,21 +593,26 @@ impl Core {
         Some(value)
     }
 
-    /// Install the fixed code set a `BTYPE = 01` block uses.
-    ///
-    /// The fixed lengths are a compile-time-known-good constant of the
-    /// format, so this can never actually observe an oversubscribed or
-    /// (impermissibly) incomplete code; propagating the `Result` rather than
-    /// assuming it keeps this module free of `unwrap`/`expect` even here.
-    fn fixed_tables(&mut self) -> Result<(), Error> {
-        let (lit_table, lit_incomplete) = build_huffman(&fixed_literal_length_lengths())?;
-        let (dist_table, dist_incomplete) = build_huffman(&FIXED_DISTANCE_LENGTHS)?;
-        if lit_incomplete || dist_incomplete {
-            return Err(Error::IncompleteHuffmanCode);
+    /// Use the fixed code set a `BTYPE = 01` block uses, laid out once by
+    /// the compiler: a run of fixed blocks costs no table each.
+    const fn fixed_tables(&mut self) {
+        self.codes = Codes::Fixed;
+    }
+
+    /// The literal/length code set the block in hand uses.
+    fn lit(&self) -> &HuffmanTable {
+        match self.codes {
+            Codes::Fixed => &FIXED_LITERALS,
+            Codes::Transmitted => &self.lit_table,
         }
-        self.lit_table = lit_table;
-        self.dist_table = dist_table;
-        Ok(())
+    }
+
+    /// The distance code set the block in hand uses.
+    fn dist(&self) -> &HuffmanTable {
+        match self.codes {
+            Codes::Fixed => &FIXED_DISTANCES,
+            Codes::Transmitted => &self.dist_table,
+        }
     }
 
     /// Install the code set a `BTYPE = 10` block transmitted.
@@ -482,6 +628,7 @@ impl Core {
         }
         self.lit_table = lit_table;
         self.dist_table = dist_table;
+        self.codes = Codes::Transmitted;
         Ok(())
     }
 }
@@ -509,7 +656,7 @@ impl Core {
                     match value >> 1 {
                         0 => self.mode = Mode::StoredHeader,
                         1 => {
-                            self.fixed_tables()?;
+                            self.fixed_tables();
                             self.mode = Mode::Symbol;
                         }
                         2 => self.mode = Mode::TableHeader,
@@ -547,7 +694,10 @@ impl Core {
                     }
                 }
                 Mode::Symbol => {
-                    if !self.symbol_step(src, &mut pos, dst, &mut produced)? {
+                    self.bulk(src, &mut pos, dst, &mut produced, history)?;
+                    if self.mode == Mode::Symbol
+                        && !self.symbol_step(src, &mut pos, dst, &mut produced)?
+                    {
                         break;
                     }
                 }
@@ -678,7 +828,7 @@ impl Core {
     fn length_sequence_step(&mut self, src: &[u8], pos: &mut usize) -> Result<bool, Error> {
         let total = self.hlit + self.hdist;
         let Some((symbol, used)) =
-            decode_symbol(&self.code_length_table, &mut self.bits, src, pos, 0)?
+            decode_symbol(&self.code_length_table, &mut self.bits, src, pos)?
         else {
             return Ok(false);
         };
@@ -722,6 +872,100 @@ impl Core {
         Ok(true)
     }
 
+    /// Decode symbols in bulk while `src` holds a word to read and `dst` room
+    /// for the longest back-reference, the stream read a word at a time. It
+    /// stops at a block's end, at a code longer than [`FAST_BITS`], which the
+    /// bit-at-a-time steps carry on from, and as either buffer nears its end,
+    /// giving back the whole bytes it read ahead.
+    fn bulk(
+        &mut self,
+        src: &[u8],
+        pos: &mut usize,
+        dst: &mut [u8],
+        produced: &mut usize,
+        history: Option<&History>,
+    ) -> Result<(), Error> {
+        let start = *pos;
+        let mut at = start;
+        let mut out = *produced;
+        let Bits {
+            mut hold,
+            mut count,
+        } = self.bits;
+        let outcome = loop {
+            let Some(word) = src.get(at..at + BULK_INPUT) else {
+                break Ok(());
+            };
+            if dst.len() - out < MAX_MATCH {
+                break Ok(());
+            }
+            // Read on to at least 56 bits. The bits above those held are the
+            // stream's next, so reading them again ORs in what is there.
+            let word = u64::from_le_bytes(word.try_into().unwrap_or_default());
+            hold |= word.checked_shl(count).unwrap_or(0);
+            let take = 63u32.saturating_sub(count) / 8;
+            at += take as usize;
+            count += take * 8;
+
+            let entry = self.lit().lookup(hold);
+            let len = u32::from(entry & FAST_LEN_MASK);
+            if len == 0 {
+                break Ok(());
+            }
+            hold >>= len;
+            count -= len;
+            let symbol = entry >> FAST_SYMBOL_SHIFT;
+            if let Ok(byte) = u8::try_from(symbol) {
+                dst[out] = byte;
+                out += 1;
+                continue;
+            }
+            let Some(index) = usize::from(symbol).checked_sub(257) else {
+                self.end_of_block();
+                break Ok(());
+            };
+            let (Some(&base), Some(&extra)) = (LENGTH_BASE.get(index), LENGTH_EXTRA.get(index))
+            else {
+                break Err(Error::InvalidSymbol);
+            };
+            let extra = u32::from(extra);
+            let length = usize::from(base) + low_bits(hold, extra);
+            hold >>= extra;
+            count -= extra;
+
+            let entry = self.dist().lookup(hold);
+            let len = u32::from(entry & FAST_LEN_MASK);
+            if len == 0 {
+                self.copy_length = length;
+                self.mode = Mode::Distance;
+                break Ok(());
+            }
+            hold >>= len;
+            count -= len;
+            let index = usize::from(entry >> FAST_SYMBOL_SHIFT);
+            let (Some(&base), Some(&extra)) = (DIST_BASE.get(index), DIST_EXTRA.get(index)) else {
+                break Err(Error::InvalidSymbol);
+            };
+            let extra = u32::from(extra);
+            let distance = usize::from(base) + low_bits(hold, extra);
+            hold >>= extra;
+            count -= extra;
+            if let Err(err) = copy_match(dst, &mut out, (distance, length), history) {
+                break Err(err);
+            }
+        };
+        let back = (count / 8).min(u32::try_from(at - start).unwrap_or(u32::MAX));
+        at -= back as usize;
+        count -= back * 8;
+        self.bits = Bits {
+            hold: hold & low_mask(count),
+            count,
+        };
+        *pos = at;
+        *produced = out;
+        outcome
+    }
+
     /// Decode one literal/length symbol, taking its extra-length field in
     /// the same step. `false` means the input ran out with nothing consumed.
     fn symbol_step(
@@ -731,8 +975,11 @@ impl Core {
         dst: &mut [u8],
         produced: &mut usize,
     ) -> Result<bool, Error> {
-        let Some((symbol, used)) = decode_symbol(&self.lit_table, &mut self.bits, src, pos, 0)?
-        else {
+        let lit = match self.codes {
+            Codes::Fixed => &FIXED_LITERALS,
+            Codes::Transmitted => &self.lit_table,
+        };
+        let Some((symbol, used)) = decode_symbol(lit, &mut self.bits, src, pos)? else {
             return Ok(false);
         };
         match symbol {
@@ -770,8 +1017,11 @@ impl Core {
     /// Decode one distance symbol, taking its extra-distance field in the
     /// same step.
     fn distance_step(&mut self, src: &[u8], pos: &mut usize) -> Result<bool, Error> {
-        let Some((symbol, used)) = decode_symbol(&self.dist_table, &mut self.bits, src, pos, 0)?
-        else {
+        let dist = match self.codes {
+            Codes::Fixed => &FIXED_DISTANCES,
+            Codes::Transmitted => &self.dist_table,
+        };
+        let Some((symbol, used)) = decode_symbol(dist, &mut self.bits, src, pos)? else {
             return Ok(false);
         };
         let index = usize::from(symbol);
@@ -812,6 +1062,57 @@ impl Core {
         }
         Ok(())
     }
+}
+
+/// The low `n` bits of `hold`, `n` no more than a length or distance's extra
+/// field.
+fn low_bits(hold: u64, n: u32) -> usize {
+    usize::try_from(hold & low_mask(n)).unwrap_or(0)
+}
+
+/// A mask of the low `n` bits.
+const fn low_mask(n: u32) -> u64 {
+    match 1u64.checked_shl(n) {
+        Some(bit) => bit - 1,
+        None => u64::MAX,
+    }
+}
+
+/// Write the back-reference `length` bytes long from `distance` back into
+/// `dst` at `out`, what it reaches before this call's output taken from
+/// `history`. `dst` has room for it.
+fn copy_match(
+    dst: &mut [u8],
+    out: &mut usize,
+    (distance, length): (usize, usize),
+    history: Option<&History>,
+) -> Result<(), Error> {
+    let mut left = length;
+    if distance > *out {
+        let back = distance - *out;
+        let early = back.min(left);
+        let window = history.ok_or(Error::DistanceTooFar)?;
+        let into = dst
+            .get_mut(*out..*out + early)
+            .ok_or(Error::OutputOverflow)?;
+        window.copy_back(back, into)?;
+        *out += early;
+        left -= early;
+        if left == 0 {
+            return Ok(());
+        }
+    }
+    let from = *out - distance;
+    if distance >= left {
+        dst.copy_within(from..from + left, *out);
+    } else {
+        // An overlapping copy repeats what it has just written.
+        for at in 0..left {
+            dst[*out + at] = dst[from + at];
+        }
+    }
+    *out += left;
+    Ok(())
 }
 
 /// Where an [`Inflater`] stood at a block's start: the bits it had pulled
@@ -864,8 +1165,9 @@ impl Checkpoint {
 
 /// A streaming RFC 1951 DEFLATE decoder.
 ///
-/// Around 34 KiB — the 32 KiB history a back-reference may reach into, plus
-/// the suspended machine. Heap-own it rather than putting one on a stack.
+/// Around 40 KiB — the 32 KiB history a back-reference may reach into, plus
+/// the suspended machine and its code tables. Heap-own it rather than
+/// putting one on a stack.
 /// For a stream that arrives whole, [`inflate_into`] runs the same machine
 /// with no window at all.
 #[derive(Default)]

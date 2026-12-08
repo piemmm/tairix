@@ -1,6 +1,6 @@
 //! A machine window's title, held to the desktop's bound on one: shortened at
 //! a character boundary where it would not fit, and the hint a window holding
-//! the pointer carries.
+//! the pointer carries; and any text an emulator shows shortened so.
 
 use alloc::format;
 use alloc::string::String;
@@ -46,7 +46,8 @@ fn suffixed(name: &str, suffix: &str) -> String {
 
 /// `name` in `room` bytes: whole, or cut at a character boundary and ended
 /// with an ellipsis.
-fn shortened(name: &str, room: usize) -> String {
+#[must_use]
+pub fn shortened(name: &str, room: usize) -> String {
     if name.len() <= room {
         return String::from(name);
     }

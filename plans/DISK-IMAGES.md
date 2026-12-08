@@ -189,10 +189,10 @@ session ends. It consumes and never contradicts
   A plain eject meanwhile detaches it as a stick's detach does, nothing being
   left to flush (`Writes::Gone`).
 - **An idle detach.** `DetachMode::Idle` is a plain detach a surface asks for
-  once the user has finished with a volume: refused `Busy` or `NotEmpty` while
-  anything holds it, which `DetachMode::left_in_use` reads as an answer rather
-  than a refusal, audited at `Info` rather than `Warn`. It never forces, and
-  never takes a lost volume.
+  once the user has finished with a volume: one anything holds — what a plain
+  detach refuses `Busy` or `NotEmpty` — is left as it is and answered
+  `VOLUME_LEFT_IN_USE`, an answer rather than a refusal, recorded at `Info`
+  rather than `Warn`. It never forces, and never takes a lost volume.
 
 ## 5. The mount table
 
@@ -301,9 +301,12 @@ empty one clears the label.
   and the places
   it was found shown at are learned, so it is asked again once that window
   leaves. No idle detach is asked while an attach is on its way, and an attach
-  asked for while one is waits for its answer, so the two never race. Found in
-  use, it is asked again at once when a child the file manager started exits
-  or a window shows it and leaves it again, and otherwise after a wait that
+  asked for while one is waits for its answer, so the two never race. A
+  volume another opened image lies inside — the noted image path beneath one
+  of its places — is not asked until that image is unmounted, so a nested
+  image is taken down inside out. Found in use, it is asked again at once when
+  a child the file manager started exits, a volume it opened is unmounted, or
+  a window shows it and leaves it again, and otherwise after a wait that
   doubles from `FIRST_RETRY_NS` to `LONGEST_RETRY_NS`, on the loop's one-shot
   deadline, since nothing says when a holder elsewhere lets go. A lost volume
   is left for its owner's own *Eject*; one the user ejects, and one unmounted

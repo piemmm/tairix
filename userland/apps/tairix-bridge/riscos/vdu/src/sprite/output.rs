@@ -168,6 +168,7 @@ fn redirected(os: &mut Os<'_>, sprite: &Sprite, mask: bool) -> Result<Output, Fa
             log2_bpc: drawn.log2_bpc,
         },
         word,
+        placed: None,
     })
 }
 

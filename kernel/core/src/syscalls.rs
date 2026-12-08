@@ -10847,7 +10847,11 @@ where
             at_seat: at_seat(self.seat_registry, &self.caps.read(), caller),
             ..principal(caller)
         };
-        self.volume_service.detach(&decoded, &who).map(|()| 0)
+        match self.volume_service.detach(&decoded, &who) {
+            Ok(()) => Ok(0),
+            Err(err) if decoded.mode.left_in_use(err) => Ok(tairix_abi::volume::VOLUME_LEFT_IN_USE),
+            Err(err) => Err(err),
+        }
     }
 
     fn volume_retitle(
@@ -68255,6 +68259,9 @@ mod tests {
     #[derive(Default)]
     struct Recording(tairix_sync::SpinLock<Asked>);
 
+    /// The volume the recording service finds something still holds.
+    const HELD_VOLUME: [u8; 16] = [0xB5; 16];
+
     impl VolumeService for Recording {
         fn attach(
             &self,
@@ -68270,6 +68277,9 @@ mod tests {
             caller: &crate::fs::Principal<'_>,
         ) -> Result<(), Errno> {
             self.0.lock().detach = Some((caller.uid, caller.gid, caller.may_mount(), request.mode));
+            if request.volume_id == HELD_VOLUME {
+                return Err(Errno::Busy);
+            }
             Ok(())
         }
 
@@ -68818,6 +68828,39 @@ mod tests {
             h.fsserve_ctl(&ctx, 0, FsserveCtl::Withdraw),
             Err(Errno::NotFound)
         );
+    }
+
+    #[test]
+    fn an_idle_detach_of_a_volume_in_use_is_answered_and_a_plain_one_refused() {
+        use tairix_abi::volume::{
+            DetachMode, VolumeDetachRequest, VOLUME_DETACH_LEN, VOLUME_LEFT_IN_USE,
+        };
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let recorder: &'static Recording = crate::forever(Box::new(Recording::default()));
+        let caller = VolumeCaller::new(&[], None, sink);
+        let h = caller.handlers(&sched, &arch, sink, recorder);
+        let ctx = caller.context();
+        for (mode, answer) in [
+            (DetachMode::Idle, Ok(VOLUME_LEFT_IN_USE)),
+            (DetachMode::Plain, Err(Errno::Busy)),
+        ] {
+            let mut frame = [0u8; VOLUME_DETACH_LEN];
+            VolumeDetachRequest {
+                volume_id: HELD_VOLUME,
+                mode,
+            }
+            .encode(&mut frame)
+            .expect("encodes");
+            h.copy_out_user(&ctx, 0x1000, &frame).expect("staged");
+            assert_eq!(
+                h.volume_detach(&ctx, 0x1000, VOLUME_DETACH_LEN),
+                answer,
+                "{mode:?}"
+            );
+        }
     }
 
     /// The image attach tests' caller: uid 1000 holding `CAP_FS_ACCESS`, its

@@ -1747,6 +1747,9 @@ mod program {
             | WindowEvent::AppBarDefault
             | WindowEvent::AppBarMenu { .. }
             | WindowEvent::AppBarEntered { .. }
+            | WindowEvent::HostedSlotPressed { .. }
+            | WindowEvent::MenuChildWanted { .. }
+            | WindowEvent::MenuChildLeft { .. }
             | WindowEvent::MenuClosed { .. }
             | WindowEvent::MenuChosen { .. }
             | WindowEvent::TerrainChanged { .. }

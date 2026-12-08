@@ -445,10 +445,28 @@ pub(crate) const fn placement(anchor: Rect, edge: Edge, gap: u32) -> PlatePlacem
 /// ([`ChainModel::set_info_artwork`]).
 #[must_use]
 pub fn about_sheet(identity: &AppIdentity) -> AboutSheet {
-    let facts: alloc::vec::Vec<Fact> = identity
-        .author
-        .iter()
-        .map(|author| Fact::new("Author", author.clone()))
+    sheet_with(identity, None)
+}
+
+/// The information sheet of a guest application's slot: its host's signed
+/// manifest, naming `guest` as an application it hosts, so a hosted slot can
+/// never pass for an application of its own.
+#[must_use]
+pub fn hosted_about_sheet(identity: &AppIdentity, guest: &str) -> AboutSheet {
+    sheet_with(identity, Some(guest))
+}
+
+/// The sheet `identity` states, naming `hosted` where it hosts an application.
+fn sheet_with(identity: &AppIdentity, hosted: Option<&str>) -> AboutSheet {
+    let facts: alloc::vec::Vec<Fact> = hosted
+        .map(|guest| Fact::new("Hosting", String::from(guest)))
+        .into_iter()
+        .chain(
+            identity
+                .author
+                .iter()
+                .map(|author| Fact::new("Author", author.clone())),
+        )
         .collect();
     AboutSheet::new(
         identity.name.clone(),

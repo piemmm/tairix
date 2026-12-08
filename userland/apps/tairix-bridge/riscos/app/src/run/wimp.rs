@@ -255,6 +255,9 @@ pub struct WimpWindow {
     nested: alloc::vec::Vec<NestedFrame>,
     /// Where that furniture is owed drawn again at the next paint.
     nested_owed: Region,
+    /// Lent to the desktop's menu chain as a dialogue box, which places it:
+    /// where its task opens it is not followed.
+    lent: bool,
 }
 
 impl WimpWindow {
@@ -293,6 +296,7 @@ impl WimpWindow {
             restacked: None,
             nested: alloc::vec::Vec::new(),
             nested_owed: Region::with_budget(MAX_DAMAGE_RECTS),
+            lent: false,
         };
         window.restate_nested(shown.nested, looks);
         Ok(window)
@@ -569,12 +573,18 @@ impl WimpWindow {
         self.restate_nested(shown.nested, looks);
     }
 
+    /// It lent to the desktop's menu chain, or no longer.
+    pub const fn lend(&mut self, lent: bool) {
+        self.lent = lent;
+    }
+
     /// The window moved to where its task, having answered every open asked
-    /// of it, last opened it; a pane is placed from its parent instead.
+    /// of it, last opened it; a pane is placed from its parent instead, and
+    /// one lent to a menu chain where the chain puts it.
     fn follow(&mut self, client: &mut Client) {
         let wanted = self.told.visible;
         let (dx, dy) = placing::distance(self.placed, wanted, self.told.unit());
-        if self.opened == Opened::Own && (dx, dy) != (0, 0) {
+        if self.opened == Opened::Own && !self.lent && (dx, dy) != (0, 0) {
             let _ = client.move_window(self.id(), dx, dy);
         }
         self.placed = wanted;

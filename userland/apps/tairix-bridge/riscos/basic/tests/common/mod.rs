@@ -52,6 +52,7 @@ const VDU: VduDrivers = VduDrivers {
     monitor: |os| os.configured_display().map_or(0, |display| display[1]),
     set_monitor: |_, _| {},
     origin: |_| (0, 0),
+    place: tairix_riscos_kernel::output::no_place,
     routines: &[],
     vectors: &[],
 };

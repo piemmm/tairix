@@ -37,6 +37,7 @@ mod program {
     use tairix_abi::input::PointerButtonCode;
     use tairix_abi::latency::DEFAULT_FRAME_BUDGET_NS;
     use tairix_abi::process::{DOCUMENT_ROLE_ARG, DOCUMENT_WRITABLE_ROLE_ARG, STDIN};
+    use tairix_abi::window_ipc::MenuAnchor;
     use tairix_abi::window_ipc::{
         AlertOutcome, AppMenu, AppMenuItemId, ClipboardKind, DocumentName, MenuOutcome,
         PickPurpose, PointerAction, WindowEvent, WindowRegion,
@@ -2782,7 +2783,13 @@ mod program {
             let window_id = window.window_id();
             let opened = built.and_then(|()| {
                 let anchor = WindowRegion::new(at(x)?, at(y)?, 0, 0)?;
-                self.client.open_menu(window_id, anchor, &rows)
+                self.client.open_menu(
+                    MenuAnchor::Window {
+                        window_id,
+                        region: anchor,
+                    },
+                    &rows,
+                )
             });
             match opened {
                 Ok(open) => self.machines[n].menu = Some(Followed::new(open, (), rows)),

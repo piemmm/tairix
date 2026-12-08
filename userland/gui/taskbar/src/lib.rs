@@ -100,7 +100,7 @@ mod recording_tests;
 #[cfg(test)]
 mod tests;
 
-pub use apps::{AppIdentity, AppSlot, AppStrip};
+pub use apps::{AppIdentity, AppSlot, AppStrip, Hosted};
 pub use clock::Clock;
 pub use clock_menu::{ClockPermits, ClockRow};
 pub use edge::{Edge, Orientation};

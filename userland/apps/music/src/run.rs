@@ -49,6 +49,7 @@ mod program {
     use tairix_abi::window_ipc::{
         AlertSeverity, AlertSpec, AppBarClick, MenuOutcome, PickPurpose, WindowEvent, WindowRegion,
     };
+    use tairix_abi::window_ipc::{MenuAnchor, MenuOwner};
     use tairix_abi::{Errno, DOCUMENT_ROLE_ARG, STDIN};
     use tairix_appdata::{RtHost, Settings as Store};
     use tairix_audio::live::RtAudio;
@@ -1041,7 +1042,13 @@ mod program {
             else {
                 return;
             };
-            match self.client.open_menu(window_id, anchor, &rows) {
+            match self.client.open_menu(
+                MenuAnchor::Window {
+                    window_id,
+                    region: anchor,
+                },
+                &rows,
+            ) {
                 Ok(open_id) => self.menu = Some(ContextMenu::new(open_id, devices, rows)),
                 Err(_) => app::report(APP_NAME, "the desktop composes no menu service"),
             }
@@ -1062,7 +1069,7 @@ mod program {
                 return;
             };
             let restated = self.client.restate_menu(
-                window_id,
+                MenuOwner::Window(window_id),
                 shown.open_id(),
                 restatement.revision,
                 &restatement.rows,

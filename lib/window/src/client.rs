@@ -26,6 +26,7 @@ use tairix_abi::driver::display::{
 use tairix_abi::fs::FileId;
 use tairix_abi::reply::decode_status_reply;
 use tairix_abi::reply::STATUS_REPLY_LEN;
+use tairix_abi::window_ipc::HostedSlot;
 use tairix_abi::window_ipc::{
     decode_authorised_output_reply, decode_clipboard_reply, decode_connect_reply,
     decode_cursor_sets_reply, decode_drag_spot_reply, decode_drop_target_reply,
@@ -51,6 +52,7 @@ use tairix_abi::window_ipc::{
     RiscOsChoices, RiscOsChoicesChange, RiscOsRole, RISCOS_APPLICATIONS_MAX,
     WINDOW_RISCOS_APPLICATIONS_REPLY_MAX, WINDOW_RISCOS_SEEN_REPLY_LEN,
 };
+use tairix_abi::window_ipc::{MenuAnchor, MenuChild, MenuOwner};
 use tairix_abi::{Errno, ProcId};
 use tairix_geometry::{Point, Rect, Region};
 use tairix_input::wire::pointer_button_from_abi;
@@ -713,6 +715,10 @@ pub enum PostedRequest {
     OpenMenu(u64),
     /// [`WindowClient::restate_menu`], for the open it restates.
     RestateMenu(u64),
+    /// [`WindowClient::give_menu_child`], for the open it gives a child in.
+    GiveMenuChild(u64),
+    /// [`WindowClient::end_menu`], for the open it ends.
+    EndMenu(u64),
     /// [`WindowClient::open_alert`], for the alert it names.
     OpenAlert(u64),
     /// [`WindowClient::close`].
@@ -764,6 +770,13 @@ pub enum PostedRequest {
     SetClipboard,
     /// [`WindowClient::set_app_bar`].
     AppBar,
+    /// [`WindowClient::set_hosted_slot`], for the slot it presents: each
+    /// carries a region of its own, so none folds into another.
+    HostedSlot(u64),
+    /// [`WindowClient::remove_hosted_slot`], for the slot it withdraws.
+    RemoveHostedSlot(u64),
+    /// [`WindowClient::set_window_slot`].
+    WindowSlot,
     /// [`WindowClient::set_backdrop_blur`].
     BackdropBlur,
     /// [`WindowClient::place_layer`].
@@ -775,8 +788,8 @@ pub enum PostedRequest {
     OpenTarget,
     /// [`WindowClient::open_targets_taken`].
     OpenTargetsTaken,
-    /// [`WindowClient::ask_menu_text`], for the open it asks about.
-    MenuText(u64),
+    /// [`WindowClient::ask_menu_text`], for the owner and open it asks about.
+    MenuText(MenuOwner, u64),
     /// [`WindowClient::ask_app_bar_text`], for the row and revision it asks
     /// about.
     AppBarText(AppMenuItemId, u32),
@@ -828,6 +841,7 @@ impl PostedRequest {
                 | Self::OpenTargetsTaken
                 | Self::PickedFile
                 | Self::AppBar
+                | Self::WindowSlot
                 | Self::RestateMenu(_)
         )
     }
@@ -862,6 +876,8 @@ impl PostedRequest {
             Self::Create => "a window",
             Self::OpenMenu(_) => "a menu",
             Self::RestateMenu(_) => "restating a menu",
+            Self::GiveMenuChild(_) => "a menu row's child",
+            Self::EndMenu(_) => "ending a menu",
             Self::OpenAlert(_) => "an alert",
             Self::Close => "a window's closing",
             Self::SizeState => "a window's size",
@@ -881,12 +897,15 @@ impl PostedRequest {
             Self::Activate => "bringing a window forward",
             Self::SetClipboard => "a copy",
             Self::AppBar => "the icon bar's entry",
+            Self::HostedSlot(_) => "a hosted slot",
+            Self::RemoveHostedSlot(_) => "withdrawing a hosted slot",
+            Self::WindowSlot => "the slot a window is shown under",
             Self::BackdropBlur => "a backdrop blur",
             Self::PlaceLayer => "a layer's place",
             Self::HandOver(_) => "a hand-over",
             Self::OpenTarget => "a target to open",
             Self::OpenTargetsTaken => "taking the targets handed over",
-            Self::MenuText(_) | Self::AppBarText(..) => "a menu's text",
+            Self::MenuText(..) | Self::AppBarText(..) => "a menu's text",
             Self::DragSpot(_) => "a drag's place",
             Self::DropTarget => "a drop's target",
             Self::PickedName => "a picked name",
@@ -941,8 +960,8 @@ pub enum Answer {
     /// The text committed into a menu open's quick-entry field
     /// ([`WindowClient::ask_menu_text`]).
     MenuText {
-        /// The window the chain belonged to.
-        window_id: u64,
+        /// What the chain belonged to.
+        owner: MenuOwner,
         /// The open asked about.
         open_id: u64,
         /// The text, or `None` for none committed.
@@ -2813,9 +2832,9 @@ impl<T: WindowTransport> WindowClient<T> {
         })
     }
 
-    /// Ask the desktop to open `menu` as a menu chain for this app's window
-    /// `window_id`, anchored at `anchor` in that window's own client pixels
-    /// (`plans/NEW-MENUS.md`).
+    /// Ask the desktop to open `menu` as a menu chain hanging from `anchor`:
+    /// a region of one of this app's windows, in its own client pixels, or one
+    /// of the hosted slots it presents (`plans/NEW-MENUS.md`).
     ///
     /// The app describes and the desktop decides: it supplies the rows, the
     /// root plate's title ([`AppMenu::titled`]) and the anchor, and the
@@ -2838,21 +2857,15 @@ impl<T: WindowTransport> WindowClient<T> {
     /// [`Self::create`]'s naming errors; or a transport failure.
     ///
     /// [`WindowEvent::MenuClosed`]: tairix_abi::window_ipc::WindowEvent::MenuClosed
-    pub fn open_menu(
-        &mut self,
-        window_id: u64,
-        anchor: WindowRegion,
-        menu: &AppMenu,
-    ) -> Result<u64, Errno> {
+    pub fn open_menu(&mut self, anchor: MenuAnchor, menu: &AppMenu) -> Result<u64, Errno> {
         let open_id = self.mint()?;
         let request = WindowRequest::OpenMenu {
-            window_id,
-            open_id,
             anchor,
+            open_id,
             menu: *menu,
         };
         self.post_own(
-            window_id,
+            posted_for(anchor.owner()),
             PostedRequest::OpenMenu(open_id),
             &request,
             Carried::Nothing,
@@ -2860,15 +2873,15 @@ impl<T: WindowTransport> WindowClient<T> {
         Ok(open_id)
     }
 
-    /// Show `menu` in the chain opened as `open_id` on `window_id` from now
-    /// on: what its rows say once a [`WindowEvent::MenuChosen`] has changed
+    /// Show `menu` in the chain opened as `open_id` for `owner` from now on:
+    /// what its rows say once a [`WindowEvent::MenuChosen`] has changed
     /// it, or once anything else has. The chain keeps its place, its open
     /// plates and its highlight wherever the rows still have them, and every
     /// row chosen from `menu` answers with `revision`, so one chosen from the
     /// rows before it is told apart.
     ///
     /// A restate that crosses the chain's answer in flight changes nothing
-    /// and is not refused; one naming another window's open, or an open
+    /// and is not refused; one naming another owner's open, or an open
     /// never made, is. One asked while another of the same open is
     /// unanswered is held in its place, so a burst reaches the session as
     /// its first and its newest.
@@ -2880,21 +2893,68 @@ impl<T: WindowTransport> WindowClient<T> {
     /// [`WindowEvent::MenuChosen`]: tairix_abi::window_ipc::WindowEvent::MenuChosen
     pub fn restate_menu(
         &mut self,
-        window_id: u64,
+        owner: MenuOwner,
         open_id: u64,
         revision: u32,
         menu: &AppMenu,
     ) -> Result<(), Errno> {
         let request = WindowRequest::RestateMenu {
-            window_id,
+            owner,
             open_id,
             revision,
             menu: *menu,
         };
         self.post_own(
-            window_id,
+            posted_for(owner),
             PostedRequest::RestateMenu(open_id),
             &request,
+            Carried::Nothing,
+        )
+    }
+
+    /// Give row `item` of the chain opened as `open_id` for `owner` the
+    /// `child` a [`WindowEvent::MenuChildWanted`] asked for. A gift that
+    /// arrives after the row stopped wanting it is refused
+    /// [`Errno::NotFound`], which is no failure: the user went elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfRange`] for a child of no rows, or a transport failure.
+    ///
+    /// [`WindowEvent::MenuChildWanted`]: tairix_abi::window_ipc::WindowEvent::MenuChildWanted
+    pub fn give_menu_child(
+        &mut self,
+        owner: MenuOwner,
+        (open_id, item): (u64, AppMenuItemId),
+        child: &MenuChild,
+    ) -> Result<(), Errno> {
+        let request = WindowRequest::GiveMenuChild {
+            owner,
+            open_id,
+            item,
+            child: *child,
+        };
+        self.post_own(
+            posted_for(owner),
+            PostedRequest::GiveMenuChild(open_id),
+            &request,
+            Carried::Nothing,
+        )
+    }
+
+    /// End the chain opened as `open_id` for `owner`: its one
+    /// [`WindowEvent::MenuClosed`] follows, `Dismissed`.
+    ///
+    /// # Errors
+    ///
+    /// A transport failure.
+    ///
+    /// [`WindowEvent::MenuClosed`]: tairix_abi::window_ipc::WindowEvent::MenuClosed
+    pub fn end_menu(&mut self, owner: MenuOwner, open_id: u64) -> Result<(), Errno> {
+        self.post_own(
+            posted_for(owner),
+            PostedRequest::EndMenu(open_id),
+            &WindowRequest::EndMenu { owner, open_id },
             Carried::Nothing,
         )
     }
@@ -3005,7 +3065,7 @@ impl<T: WindowTransport> WindowClient<T> {
     }
 
     /// Ask for the text the user committed into the quick-entry field of the
-    /// chain this window opened as `open_id`, landing as
+    /// chain opened as `open_id` for `owner`, landing as
     /// [`Answer::MenuText`]: `None` when the session holds none for it.
     ///
     /// The answer to a [`MenuOutcome::Entered`](tairix_abi::window_ipc::MenuOutcome::Entered):
@@ -3014,17 +3074,17 @@ impl<T: WindowTransport> WindowClient<T> {
     ///
     /// **Taken once.** A second ask for the same commit lands `None`, and so
     /// does one naming an open the session is no longer holding a text for —
-    /// the next open on this window clears it — so a stale ask can never
+    /// the next open for that owner clears it — so a stale ask can never
     /// return a name the user typed into an earlier gesture.
     ///
     /// # Errors
     ///
     /// A transport failure.
-    pub fn ask_menu_text(&mut self, window_id: u64, open_id: u64) -> Result<(), Errno> {
+    pub fn ask_menu_text(&mut self, owner: MenuOwner, open_id: u64) -> Result<(), Errno> {
         self.post_own(
-            window_id,
-            PostedRequest::MenuText(open_id),
-            &WindowRequest::TakeMenuText { window_id, open_id },
+            posted_for(owner),
+            PostedRequest::MenuText(owner, open_id),
+            &WindowRequest::TakeMenuText { owner, open_id },
             Carried::Nothing,
         )
     }
@@ -3377,6 +3437,75 @@ impl<T: WindowTransport> WindowClient<T> {
             0,
             PostedRequest::AppBar,
             &WindowRequest::SetAppBar(*bar),
+            Carried::Nothing,
+        )
+    }
+
+    /// Present (or present again) a guest application's slot beside this
+    /// application's own, for an application whose signed manifest declares
+    /// it hosts a foreign desktop: `slot` as it is to be shown, its picture
+    /// `pixels`, `slot.picture.stride_bytes` a row for `slot.picture.height_px`
+    /// rows, crossing in a region granted for this declaration alone, which
+    /// the session copies as it takes it. `slot.picture.shm_handle` is the
+    /// grant's, whatever the caller gave.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::LengthOutOfRange`] for pixels that are not exactly the
+    /// picture's rows, [`Errno::OutOfMemory`] when the region cannot be
+    /// made, or a transport failure. The session's own refusal —
+    /// [`Errno::PermissionDenied`] for an application that hosts no foreign
+    /// desktop — comes back as [`Refused`].
+    pub fn set_hosted_slot(&mut self, mut slot: HostedSlot, pixels: &[u8]) -> Result<(), Errno> {
+        let picture = slot.picture;
+        let len = u64::from(picture.stride_bytes)
+            .checked_mul(u64::from(picture.height_px))
+            .and_then(|len| usize::try_from(len).ok())
+            .ok_or(Errno::LengthOutOfRange)?;
+        if pixels.len() != len {
+            return Err(Errno::LengthOutOfRange);
+        }
+        let (mut region, shm_handle) = self.transport.grant_region(len)?;
+        region
+            .bytes_mut()
+            .get_mut(..len)
+            .ok_or(Errno::BufferTooSmall)?
+            .copy_from_slice(pixels);
+        slot.picture.shm_handle = shm_handle;
+        self.post_own(
+            0,
+            PostedRequest::HostedSlot(slot.slot_id),
+            &WindowRequest::SetHostedSlot(slot),
+            Carried::Region(region, false),
+        )
+    }
+
+    /// Withdraw this application's hosted slot `slot_id`.
+    ///
+    /// # Errors
+    ///
+    /// A transport failure.
+    pub fn remove_hosted_slot(&mut self, slot_id: u64) -> Result<(), Errno> {
+        self.post_own(
+            0,
+            PostedRequest::RemoveHostedSlot(slot_id),
+            &WindowRequest::RemoveHostedSlot { slot_id },
+            Carried::Nothing,
+        )
+    }
+
+    /// Show this application's own window `window_id` under its hosted slot
+    /// `slot_id`, or under its own slot for 0; set again while one is
+    /// unanswered, only the newest is sent.
+    ///
+    /// # Errors
+    ///
+    /// A transport failure.
+    pub fn set_window_slot(&mut self, window_id: u64, slot_id: u64) -> Result<(), Errno> {
+        self.post_own(
+            window_id,
+            PostedRequest::WindowSlot,
+            &WindowRequest::SetWindowSlot { window_id, slot_id },
             Carried::Nothing,
         )
     }
@@ -4237,6 +4366,15 @@ fn merged_present(
     Asked::Present(newer_frame, serial, both.unwrap_or(newer_damage))
 }
 
+/// The window a request about a chain of `owner` is held under: its own,
+/// or none for a slot's, which is the application's.
+const fn posted_for(owner: MenuOwner) -> u64 {
+    match owner.window() {
+        Some(window_id) => window_id,
+        None => 0,
+    }
+}
+
 /// `text`, owned.
 fn owned(text: &str) -> Result<String, Errno> {
     let mut owned = String::new();
@@ -4282,8 +4420,8 @@ fn read_answer<T: WindowTransport>(
             shown: answer.and_then(decode_status_reply),
         }),
         PostedRequest::OpenTarget => read_open_target(answer),
-        PostedRequest::MenuText(open_id) => Outcome::landed(Answer::MenuText {
-            window_id,
+        PostedRequest::MenuText(owner, open_id) => Outcome::landed(Answer::MenuText {
+            owner,
             open_id,
             text: answer
                 .and_then(decode_menu_text_reply)
@@ -4520,8 +4658,8 @@ impl Answer {
     const fn window_id(&self) -> Option<u64> {
         match self {
             Self::OfferedFile(media) => Some(media.window_id),
-            Self::MenuText { window_id, .. }
-            | Self::DragSpot { window_id, .. }
+            Self::MenuText { owner, .. } => owner.window(),
+            Self::DragSpot { window_id, .. }
             | Self::DropTarget { window_id, .. }
             | Self::PickedName { window_id, .. }
             | Self::PickedFile { window_id, .. }

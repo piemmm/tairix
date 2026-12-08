@@ -4458,15 +4458,20 @@ fn emit_attach_contract(out: &mut String) {
 /// added there fails this build until it is named here.
 fn emit_detach_contract(out: &mut String) {
     use std::fmt::Write as _;
-    use tairix_abi::volume::{DetachMode, VOLUME_DETACH_LEN, VOLUME_ID_LEN};
+    use tairix_abi::volume::{DetachMode, VOLUME_DETACH_LEN, VOLUME_ID_LEN, VOLUME_LEFT_IN_USE};
     let _ = writeln!(
         out,
         "/* The frame volume_detach() takes: the {VOLUME_ID_LEN}-byte identity an attach\n\
          \x20* reply names, then one TAIRIX_VOLUME_DETACH_* mode byte. LOST forces a\n\
-         \x20* volume recorded lost and is PLAIN for any other; IDLE is PLAIN, a volume\n\
-         \x20* still in use refused as one is but recorded as no warning. */"
+         \x20* volume recorded lost and is PLAIN for any other; IDLE is PLAIN, but a\n\
+         \x20* volume still in use is left as it is, answered TAIRIX_VOLUME_LEFT_IN_USE\n\
+         \x20* where PLAIN refuses it. */"
     );
     let _ = writeln!(out, "#define TAIRIX_VOLUME_DETACH_LEN {VOLUME_DETACH_LEN}u");
+    let _ = writeln!(
+        out,
+        "#define TAIRIX_VOLUME_LEFT_IN_USE {VOLUME_LEFT_IN_USE}u"
+    );
     emit_u8_discriminants(out, "TAIRIX_VOLUME_DETACH", |raw| {
         DetachMode::from_u8(raw).ok().map(|mode| match mode {
             DetachMode::Plain => "PLAIN",
@@ -7367,12 +7372,16 @@ mod tests {
     #[test]
     fn syscall_header_names_the_detach_frame_as_lib_abi_encodes_it() {
         use tairix_abi::volume::{
-            DetachMode, VolumeDetachRequest, VOLUME_DETACH_LEN, VOLUME_ID_LEN,
+            DetachMode, VolumeDetachRequest, VOLUME_DETACH_LEN, VOLUME_ID_LEN, VOLUME_LEFT_IN_USE,
         };
         let h = body("tairix_syscall.h");
         assert_line(
             &h,
             &format!("#define TAIRIX_VOLUME_DETACH_LEN {VOLUME_DETACH_LEN}u"),
+        );
+        assert_line(
+            &h,
+            &format!("#define TAIRIX_VOLUME_LEFT_IN_USE {VOLUME_LEFT_IN_USE}u"),
         );
         let modes = [
             ("PLAIN", DetachMode::Plain),

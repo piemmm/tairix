@@ -6,13 +6,14 @@
 //!   run and hold, input for a context or the desktop, the ring's space
 //!   released, relays answered, the boot, launches, quits and pauses, the
 //!   machine's memory pressure, the desktop's text and screen, what the user
-//!   asks of a Wimp window, and the Task Manager's quit of a task.
+//!   asks of a Wimp window or does with its menu, and the Task Manager's quit
+//!   of a task.
 //! - The worker sends [`Event`]s: input taken in, launches made or refused,
 //!   screens, their damage and what is drawn over them, the guest setting its
 //!   pointer, the memory each context and the session hold, relays to carry,
 //!   the boot's failures, the Wimp's windows shown with the windows nested in
-//!   them, gone and drawn on, the tasks and command windows' titles, and
-//!   contexts ended.
+//!   them, gone and drawn on, its menu, the tasks and command windows'
+//!   titles, and contexts ended.
 //!
 //! Every decoder is total: a payload that is not exactly one message within
 //! its bounds is a [`WireError`], and the side that reads one ends the
@@ -28,7 +29,10 @@ use tairix_riscos_kernel::desktop::{
     is_coord, Asked, Caret, DesktopFont, DesktopScreen, Furniture, NestedView, NESTED_MOST,
     RING_MOST,
 };
-use tairix_riscos_kernel::desktop::{COMMAND_TITLE_MOST, TASK_NAME_MOST, TITLE_MOST};
+use tairix_riscos_kernel::desktop::{
+    BAR_ICONS_MOST, BAR_LABEL_MOST, BAR_PICTURE_MOST, COMMAND_TITLE_MOST, TASK_NAME_MOST,
+    TITLE_MOST,
+};
 use tairix_riscos_kernel::input::{buttons, InputEvent};
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::layout::{Layout, RISC_OS_5, SHARED};
@@ -141,9 +145,17 @@ const COLOUR_MOST: u32 = 0xFF_FFFF;
 
 const _: () = assert!(FRAME_MOST <= MAX_FRAME);
 const _: () = assert!(debug::MOST_SAID < PAYLOAD_MOST);
+const _: () = assert!(
+    (BAR_PICTURE_MOST * BAR_PICTURE_MOST * 4) as usize + BAR_LABEL_MOST + 64 < PAYLOAD_MOST
+);
 
 mod debug;
 pub use debug::{Answer, Encoded, Line, Said};
+
+mod menu;
+pub use menu::{MenuAnswered, MenuPath, MenuShown, MenuText, ShownPlate, ShownRow, ShownRows};
+
+const _: () = assert!(1 + 4 + BYTES_PREFIX + menu::MENU_BYTES_MOST < PAYLOAD_MOST);
 
 /// Why a worker that ended by itself stopped, beside the ends its sandbox
 /// names, carried as its exit status.
@@ -385,6 +397,9 @@ pub enum Command<'a> {
     /// What the user asks of a Wimp window, as RISC OS asks its task:
     /// `Open_Window_Request`, `Close_Window_Request` or `Scroll_Request`.
     Ask(Asked),
+    /// What the user did with the Wimp's menu: desktop input, within the
+    /// desktop's credit.
+    Menu(MenuAnswered),
 }
 
 /// A Wimp window as it stands (`plans/RISCOS-EMULATOR.md` §9.3): where it
@@ -883,8 +898,8 @@ pub enum Event<'a> {
     Titled {
         /// The context.
         context: Context,
-        /// The title, at most [`COMMAND_TITLE_MOST`] bytes, none of them a
-        /// control character.
+        /// The title, at most [`COMMAND_TITLE_MOST`] bytes, none of them below a
+        /// space.
         title: &'a [u8],
     },
     /// What `context` holds of its own as it now stands, in bytes.
@@ -973,8 +988,8 @@ pub enum Event<'a> {
     Task {
         /// The context.
         context: Context,
-        /// The task's name, at most [`TASK_NAME_MOST`] bytes, none of them a
-        /// control character.
+        /// The task's name, at most [`TASK_NAME_MOST`] bytes, none of them below a
+        /// space.
         name: Option<&'a [u8]>,
     },
     /// `lines` lines of Wimp window `window`'s surface from line `first`,
@@ -989,6 +1004,97 @@ pub enum Event<'a> {
         /// Where they are in the ring.
         offset: u32,
     },
+    /// Icon-bar icon `icon` of `context`'s task as it is now drawn: come
+    /// onto the bar, or drawn again. Where it stands along the bar follows.
+    BarIcon {
+        /// The task's context.
+        context: Context,
+        /// The icon.
+        icon: u32,
+        /// How it stands.
+        shown: BarIconShown<'a>,
+    },
+    /// Icon-bar icon `icon` gone from the bar.
+    BarIconGone {
+        /// The icon.
+        icon: u32,
+    },
+    /// The icon-bar icons shown, as they now stand along the bar: told
+    /// whenever that changes.
+    BarOrder(BarOrder<'a>),
+    /// The Wimp's menu tree, `context`'s task's, as it now stands: opened,
+    /// or a plate shown or let go, or made again.
+    Menu {
+        /// The task's context.
+        context: Context,
+        /// The tree.
+        shown: MenuShown<'a>,
+    },
+    /// The menu tree told closed.
+    MenuGone,
+}
+
+/// The icon-bar icons shown, left to right along the bar, at most
+/// [`BAR_ICONS_MOST`] of them: encoded once, and read an icon at a time
+/// ([`BarOrder::icons`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct BarOrder<'a>(&'a [u8]);
+
+impl<'a> BarOrder<'a> {
+    /// The order [`Self::encode`] made of its icons.
+    #[must_use]
+    pub const fn encoded(encoded: &'a [u8]) -> Self {
+        Self(encoded)
+    }
+
+    /// `icons` encoded, at most [`BAR_ICONS_MOST`] of them: none for more,
+    /// or where there is no room.
+    #[must_use]
+    pub fn encode(icons: &[u32]) -> Option<alloc::vec::Vec<u8>> {
+        if icons.len() > BAR_ICONS_MOST {
+            return None;
+        }
+        let mut encoded = alloc::vec::Vec::new();
+        encoded.try_reserve_exact(icons.len() * 4).ok()?;
+        encoded.extend(icons.iter().flat_map(|icon| icon.to_le_bytes()));
+        Some(encoded)
+    }
+
+    /// The icons, left to right.
+    pub fn icons(self) -> impl Iterator<Item = u32> + 'a {
+        self.0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+    }
+
+    /// How many there are.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.0.len() / 4
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// An icon-bar icon as drawn (`plans/RISCOS-EMULATOR.md` §9.8): its text
+/// and its picture.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BarIconShown<'a> {
+    /// Its text, at most [`BAR_LABEL_MOST`] bytes, none of them below a
+    /// space.
+    pub label: &'a [u8],
+    /// Its picture's pixels across and down, each at most
+    /// [`BAR_PICTURE_MOST`]; none, both nought.
+    pub size: [u32; 2],
+    /// The pixels, `&AARRGGBB` words, little-endian, each colour
+    /// premultiplied by its alpha, the top row first.
+    pub pixels: &'a [u8],
 }
 
 mod tag {
@@ -1012,6 +1118,7 @@ mod tag {
     pub(super) const QUIT_TASK: u8 = 18;
     pub(super) const DESKTOP_SCREEN: u8 = 19;
     pub(super) const SCROLL_WINDOW: u8 = 20;
+    pub(super) const MENU_ANSWERED: u8 = 21;
 
     pub(super) const CREDIT: u8 = 1;
     pub(super) const LAUNCHED: u8 = 2;
@@ -1035,10 +1142,15 @@ mod tag {
     pub(super) const WINDOW: u8 = 20;
     pub(super) const WINDOW_GONE: u8 = 21;
     pub(super) const WINDOW_DAMAGE: u8 = 22;
+    pub(super) const BAR_ICON: u8 = 27;
+    pub(super) const BAR_ICON_GONE: u8 = 28;
+    pub(super) const BAR_ORDER: u8 = 29;
     pub(super) const STARTED: u8 = 23;
     pub(super) const TASK: u8 = 24;
     pub(super) const UNSHOWN: u8 = 25;
     pub(super) const TITLED: u8 = 26;
+    pub(super) const MENU: u8 = 30;
+    pub(super) const MENU_GONE: u8 = 31;
 
     pub(super) const KEY: u8 = 1;
     pub(super) const TRANSITION: u8 = 2;
@@ -1048,6 +1160,7 @@ mod tag {
     pub(super) const TYPED: u8 = 6;
     pub(super) const FOCUS: u8 = 7;
     pub(super) const LEFT: u8 = 8;
+    pub(super) const BAR_CLICK: u8 = 9;
 
     pub(super) const FILES: u8 = 0;
     pub(super) const FONTS: u8 = 1;
@@ -1166,6 +1279,11 @@ fn put_event<R: Room>(w: &mut Writer<R>, event: InputEvent) {
             w.u8(tag::LEFT);
             w.u32(window);
         }
+        InputEvent::BarClick { icon, button } => {
+            w.u8(tag::BAR_CLICK);
+            w.u32(icon);
+            w.u32(button);
+        }
     }
 }
 
@@ -1201,8 +1319,52 @@ fn event(r: &mut Reader<'_>) -> Result<InputEvent, WireError> {
         }
         tag::FOCUS => InputEvent::Focus { window: r.u32()? },
         tag::LEFT => InputEvent::Left { window: r.u32()? },
+        tag::BAR_CLICK => {
+            let icon = r.u32()?;
+            let button = r.u32()?;
+            if !matches!(button, buttons::SELECT | buttons::MENU | buttons::ADJUST) {
+                return Err(WireError::Malformed);
+            }
+            InputEvent::BarClick { icon, button }
+        }
         _ => return Err(WireError::Malformed),
     })
+}
+
+/// An icon-bar icon as drawn: its text printable, its picture within its
+/// bound and every pixel's colour within its alpha.
+fn bar_icon_shown<'a>(r: &mut Reader<'a>) -> Result<BarIconShown<'a>, WireError> {
+    let label = printable(r, BAR_LABEL_MOST)?;
+    let size = [r.u32()?, r.u32()?];
+    let pictured = size
+        .iter()
+        .all(|&side| (1..=BAR_PICTURE_MOST).contains(&side));
+    if !pictured && size != [0, 0] {
+        return Err(WireError::Malformed);
+    }
+    let pixels = r.take((size[0] * size[1] * 4) as usize)?;
+    let premultiplied = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|&[blue, green, red, alpha]| blue <= alpha && green <= alpha && red <= alpha);
+    if !premultiplied {
+        return Err(WireError::Malformed);
+    }
+    Ok(BarIconShown {
+        label,
+        size,
+        pixels,
+    })
+}
+
+/// The icons along the bar: at most [`BAR_ICONS_MOST`] of them.
+fn bar_order<'a>(r: &mut Reader<'a>) -> Result<BarOrder<'a>, WireError> {
+    let count = r.u32()? as usize;
+    if count > BAR_ICONS_MOST {
+        return Err(WireError::Malformed);
+    }
+    Ok(BarOrder(r.take(count * 4)?))
 }
 
 /// Whether a launch carries `line`: at most [`LINE_MOST`] bytes, none of
@@ -1231,16 +1393,17 @@ pub fn printed(text: &[u8], most: usize) -> &[u8] {
     &text[..end]
 }
 
-/// A task's name: at most [`TASK_NAME_MOST`] bytes, none a control
-/// character.
+/// A task's name: at most [`TASK_NAME_MOST`] bytes, none below a space.
 fn task_name<'a>(r: &mut Reader<'a>) -> Result<&'a [u8], WireError> {
     printable(r, TASK_NAME_MOST)
 }
 
-/// Text at most `most` bytes, none a control character.
+/// RISC OS text at most `most` bytes, none below a space: as the Wimp reads
+/// it, ending at the first control character, every other byte one of RISC
+/// OS's characters, which the front end draws or stands in for.
 fn printable<'a>(r: &mut Reader<'a>, most: usize) -> Result<&'a [u8], WireError> {
     let text = r.bytes(most)?;
-    if text.iter().any(u8::is_ascii_control) {
+    if text.iter().any(|&byte| byte < b' ') {
         return Err(WireError::Malformed);
     }
     Ok(text)
@@ -1472,31 +1635,41 @@ impl Command<'_> {
                 w.u8(tag::DEBUG);
                 debug::put_request(w, request);
             }
-            Self::Ask(Asked::Open {
-                window,
-                visible,
-                scroll,
-                behind,
-                serial,
-            }) => {
-                w.u8(tag::OPEN_WINDOW);
-                w.u32(window);
-                for word in visible.into_iter().chain(scroll) {
-                    w.i32(word);
-                }
-                w.u32(behind);
-                w.u32(serial);
+            Self::Ask(asked) => put_asked(w, asked),
+            Self::Menu(ref answered) => {
+                w.u8(tag::MENU_ANSWERED);
+                answered.put(w);
             }
-            Self::Ask(Asked::Close { window }) => {
-                w.u8(tag::CLOSE_WINDOW);
-                w.u32(window);
+        }
+    }
+}
+
+fn put_asked<R: Room>(w: &mut Writer<R>, asked: Asked) {
+    match asked {
+        Asked::Open {
+            window,
+            visible,
+            scroll,
+            behind,
+            serial,
+        } => {
+            w.u8(tag::OPEN_WINDOW);
+            w.u32(window);
+            for word in visible.into_iter().chain(scroll) {
+                w.i32(word);
             }
-            Self::Ask(Asked::Scroll { window, x, y }) => {
-                w.u8(tag::SCROLL_WINDOW);
-                w.u32(window);
-                w.i32(x);
-                w.i32(y);
-            }
+            w.u32(behind);
+            w.u32(serial);
+        }
+        Asked::Close { window } => {
+            w.u8(tag::CLOSE_WINDOW);
+            w.u32(window);
+        }
+        Asked::Scroll { window, x, y } => {
+            w.u8(tag::SCROLL_WINDOW);
+            w.u32(window);
+            w.i32(x);
+            w.i32(y);
         }
     }
 }
@@ -1574,6 +1747,7 @@ impl<'a> Command<'a> {
                     }
                     Self::Ask(Asked::Scroll { window, x, y })
                 }
+                tag::MENU_ANSWERED => Self::Menu(MenuAnswered::read(r)?),
                 _ => return Err(WireError::Malformed),
             })
         })
@@ -2001,14 +2175,17 @@ impl Event<'_> {
             Self::Window { .. }
             | Self::WindowGone { .. }
             | Self::WindowDamage { .. }
-            | Self::Task { .. } => {
-                self.encode_desktop(w);
-            }
+            | Self::Task { .. }
+            | Self::BarIcon { .. }
+            | Self::BarIconGone { .. }
+            | Self::BarOrder(_)
+            | Self::Menu { .. }
+            | Self::MenuGone => self.encode_desktop(w),
         }
     }
 
     /// The desktop's event appended to `w`: a Wimp window shown, gone or
-    /// drawn on, or a context's task.
+    /// drawn on, the icon bar, the menu, or a context's task.
     fn encode_desktop<R: Room>(&self, w: &mut Writer<R>) {
         match *self {
             Self::Window {
@@ -2044,6 +2221,34 @@ impl Event<'_> {
                     w.u32(word);
                 }
             }
+            Self::BarIcon {
+                context,
+                icon,
+                ref shown,
+            } => {
+                w.u8(tag::BAR_ICON);
+                w.u32(context);
+                w.u32(icon);
+                w.bytes(shown.label);
+                w.u32(shown.size[0]);
+                w.u32(shown.size[1]);
+                w.raw(shown.pixels);
+            }
+            Self::BarIconGone { icon } => {
+                w.u8(tag::BAR_ICON_GONE);
+                w.u32(icon);
+            }
+            Self::BarOrder(order) => {
+                w.u8(tag::BAR_ORDER);
+                w.u32(u32::try_from(order.len()).unwrap_or(u32::MAX));
+                w.raw(order.0);
+            }
+            Self::Menu { context, shown } => {
+                w.u8(tag::MENU);
+                w.u32(context);
+                w.bytes(shown.bytes());
+            }
+            Self::MenuGone => w.u8(tag::MENU_GONE),
             _ => {}
         }
     }
@@ -2198,6 +2403,18 @@ impl<'a> Event<'a> {
                         offset,
                     }
                 }
+                tag::BAR_ICON => Self::BarIcon {
+                    context: r.u32()?,
+                    icon: r.u32()?,
+                    shown: bar_icon_shown(r)?,
+                },
+                tag::BAR_ICON_GONE => Self::BarIconGone { icon: r.u32()? },
+                tag::BAR_ORDER => Self::BarOrder(bar_order(r)?),
+                tag::MENU => Self::Menu {
+                    context: r.u32()?,
+                    shown: MenuShown::of(r.bytes(menu::MENU_BYTES_MOST)?)?,
+                },
+                tag::MENU_GONE => Self::MenuGone,
                 _ => return Err(WireError::Malformed),
             })
         })

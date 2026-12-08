@@ -994,8 +994,8 @@ pub enum DetachMode {
     Lost = 2,
     /// A plain detach a surface asks for itself once the user has finished
     /// with a volume, as the file manager does when the last window showing
-    /// an image it opened closes. A volume still in use is left as it is: the
-    /// detach is refused as one in use is, and that refusal is recorded as
+    /// an image it opened closes. A volume still in use is left as it is,
+    /// answered [`VOLUME_LEFT_IN_USE`] rather than refused, and recorded as
     /// information rather than as a warning.
     Idle = 3,
 }
@@ -1037,12 +1037,17 @@ impl DetachMode {
     /// was when it was asked only to take an idle one: held open (`Busy`), or
     /// with a volume or binding standing within it or writes its recovery
     /// could not reconcile held for the user (`NotEmpty`). Each is an answer
-    /// for a surface that asked unprompted, never a refusal to state.
+    /// for a surface that asked unprompted, never a refusal to state, so
+    /// `volume_detach` answers it [`VOLUME_LEFT_IN_USE`].
     #[must_use]
     pub const fn left_in_use(self, errno: Errno) -> bool {
         matches!(self, Self::Idle) && matches!(errno, Errno::Busy | Errno::NotEmpty)
     }
 }
+
+/// What `volume_detach` answers an idle detach of a volume still in use: it
+/// is left as it is. One that took the volume down answers `0`.
+pub const VOLUME_LEFT_IN_USE: u64 = 1;
 
 /// One runtime volume-detach request: take the volume published under
 /// `volume_id` out of service.
@@ -1059,8 +1064,10 @@ impl DetachMode {
 /// shown beneath first, revokes the descriptors still holding its nodes, and
 /// retracts the volume even when nothing can be committed, discarding any
 /// retained uncommitted writes; what it gave up is logged with its own audit
-/// event. [`DetachMode`] says which a request is. None widens the authority
-/// a detach needs.
+/// event. An **idle** detach is a plain one that answers
+/// [`VOLUME_LEFT_IN_USE`] where a plain one is refused for a volume in use.
+/// [`DetachMode`] says which a request is. None widens the authority a detach
+/// needs.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct VolumeDetachRequest {
     /// The key the forest published the volume under.

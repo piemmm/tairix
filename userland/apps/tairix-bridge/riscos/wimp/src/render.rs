@@ -119,6 +119,21 @@ pub(crate) fn whole_text(os: &mut Os<'_>, icon: &Icon) -> Result<Option<Vec<u8>>
     Ok((ended || size as usize <= TEXT_MOST).then_some(text))
 }
 
+/// The text `icon` shows, at most `most` bytes of it: none for an icon
+/// that is not text.
+pub(crate) fn icon_text(os: &mut Os<'_>, icon: &Icon, most: usize) -> Result<Vec<u8>, Fail> {
+    if icon.flags & flag::TEXT == 0 {
+        return Ok(Vec::new());
+    }
+    if icon.flags & flag::INDIRECTED == 0 {
+        let mut text = inline_text(icon.data);
+        text.truncate(most);
+        return Ok(text);
+    }
+    let [buffer, _, size] = icon.data;
+    control_terminated(os, buffer, (size as usize).min(most))
+}
+
 /// The text of `data`'s twelve bytes, up to a control character.
 pub(crate) fn inline_text(data: [u32; 3]) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -284,9 +299,9 @@ pub(crate) fn icons(os: &mut Os<'_>, handle: u32, rect: Rect) -> Result<(), Fail
 /// screen, and the colour of the work area it stands on, `&BBGGRR00`, none
 /// where that is left undrawn.
 pub(crate) struct Place {
-    area: u32,
-    offset: (i32, i32),
-    work_area: Option<u32>,
+    pub(crate) area: u32,
+    pub(crate) offset: (i32, i32),
+    pub(crate) work_area: Option<u32>,
 }
 
 /// Work-area colour `colour` as the screen shows it.
@@ -338,7 +353,7 @@ pub(crate) fn plot_icon(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 
 /// `icon` drawn at `place`, `selection` of its text shown selected, within
 /// `clip`, the graphics window, its text within its border.
-fn plot(
+pub(crate) fn plot(
     os: &mut Os<'_>,
     icon: &Icon,
     place: &Place,

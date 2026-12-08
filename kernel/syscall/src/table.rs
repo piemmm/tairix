@@ -3532,7 +3532,9 @@ pub trait SyscallHandlers {
     /// disk-image volume may detach it, and the user at the seat a removable
     /// device's volume with a plain detach, so the implementation requires
     /// [`CapabilityId::FS_MOUNT`] of any other caller once it knows the
-    /// volume.
+    /// volume. Answers `0` for a volume taken down, and
+    /// `tairix_abi::volume::VOLUME_LEFT_IN_USE` for one an idle detach left
+    /// as it was.
     ///
     /// The default implementation fails closed with [`Errno::NotImplemented`].
     fn volume_detach(

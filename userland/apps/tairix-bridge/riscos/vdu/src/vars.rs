@@ -19,10 +19,14 @@ const MAX_MODE: u32 = 53;
 
 impl Vdu {
     /// Mode variable `number` of the destination drawn: a sprite's as it is
-    /// made, its screen size the screen's.
+    /// made, its screen size the screen's; a sprite placed on the screen is
+    /// drawn as the screen, so the screen's throughout.
     pub(crate) fn mode_var(&self, number: u32) -> Option<u32> {
         match self.output {
-            Output::Screen => self.screen.format.current_var(number),
+            Output::Screen
+            | Output::Sprite {
+                placed: Some(_), ..
+            } => self.screen.format.current_var(number),
             Output::Sprite { format, .. } => match number {
                 var::SCREEN_SIZE => self.screen.format.current_var(number),
                 _ => format.var(number),
@@ -51,11 +55,16 @@ impl Vdu {
         };
         let right = none_or(format.columns(), t.window.right);
         let bottom = none_or(format.rows(), t.window.bottom);
+        let low = self.screen_pixels((g.window.left, g.window.bottom));
+        let high = self.screen_pixels((g.window.right, g.window.top));
+        let (older, old) = (self.screen_pixels(g.older), self.screen_pixels(g.old));
+        let cursor = self.screen_pixels(g.cursor_pixels);
+        let new_point = self.screen_pixels(g.new_point);
         Some(match number {
-            128 => unsigned(g.window.left),
-            129 => unsigned(g.window.bottom),
-            130 => unsigned(g.window.right),
-            131 => unsigned(g.window.top),
+            128 => unsigned(low.0),
+            129 => unsigned(low.1),
+            130 => unsigned(high.0),
+            131 => unsigned(high.1),
             132 => t.window.left,
             133 => bottom,
             134 => right,
@@ -64,14 +73,14 @@ impl Vdu {
             137 => unsigned(g.origin.1),
             138 => unsigned(g.cursor.0),
             139 => unsigned(g.cursor.1),
-            140 => unsigned(g.older.0),
-            141 => unsigned(g.older.1),
-            142 => unsigned(g.old.0),
-            143 => unsigned(g.old.1),
-            144 => unsigned(g.cursor_pixels.0),
-            145 => unsigned(g.cursor_pixels.1),
-            146 => unsigned(g.new_point.0),
-            147 => unsigned(g.new_point.1),
+            140 => unsigned(older.0),
+            141 => unsigned(older.1),
+            142 => unsigned(old.0),
+            143 => unsigned(old.1),
+            144 => unsigned(cursor.0),
+            145 => unsigned(cursor.1),
+            146 => unsigned(new_point.0),
+            147 => unsigned(new_point.1),
             148 => self
                 .canvas()
                 .map_or(self.screen.base, |canvas| canvas.start),
@@ -167,13 +176,15 @@ pub(crate) fn mode_variables<const N: usize>(
 pub(crate) fn byte_160(vdu: &Vdu, index: u32) -> (u32, u32) {
     let g = &vdu.graphics;
     let t = &vdu.text;
+    let low = vdu.screen_pixels((g.window.left, g.window.bottom));
+    let high = vdu.screen_pixels((g.window.right, g.window.top));
     let half = |v: i32, high: bool| u32::from(v.to_le_bytes()[usize::from(high)]);
     let byte = |i: u32| -> u32 {
         match i {
-            0 | 1 => half(g.window.left, i == 1),
-            2 | 3 => half(g.window.bottom, i == 3),
-            4 | 5 => half(g.window.right, i == 5),
-            6 | 7 => half(g.window.top, i == 7),
+            0 | 1 => half(low.0, i == 1),
+            2 | 3 => half(low.1, i == 3),
+            4 | 5 => half(high.0, i == 5),
+            6 | 7 => half(high.1, i == 7),
             8 => t.window.left,
             9 => t.window.bottom,
             10 => t.window.right,

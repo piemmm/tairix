@@ -52,9 +52,16 @@ use crate::touch::PinchPhase;
 use crate::{Errno, ProcId};
 
 mod alert;
+mod chain;
+mod hosted;
 mod symbol;
 mod task;
 
+pub use chain::{MenuAnchor, MenuChild, MenuOwner};
+
+pub use hosted::{
+    HostedSlot, SlotPicture, SlotPress, HOSTED_SLOTS_MAX, HOSTED_SLOT_PICTURE_MAX_SIDE,
+};
 pub use symbol::AppMenuSymbol;
 
 pub use alert::{
@@ -1274,7 +1281,7 @@ impl AppMenuItemId {
 pub struct AppMenuItem {
     id: AppMenuItemId,
     label: AppMenuLabel,
-    symbol: AppMenuSymbol,
+    symbol: Option<AppMenuSymbol>,
     enabled: bool,
     mark: AppMenuMark,
     shortcut: AppMenuShortcut,
@@ -1283,6 +1290,7 @@ pub struct AppMenuItem {
     entry: Option<AppMenuEntry>,
     icon: AppMenuIcon,
     repeatable: bool,
+    gives_child: bool,
 }
 
 impl AppMenuItem {
@@ -1290,6 +1298,23 @@ impl AppMenuItem {
     /// accelerator.
     #[must_use]
     pub const fn new(id: AppMenuItemId, label: AppMenuLabel, symbol: AppMenuSymbol) -> Self {
+        Self::stating(id, label, Some(symbol))
+    }
+
+    /// A row whose function its declarer cannot know — a row a hosted
+    /// environment's own program declared — which the desktop draws with no
+    /// picture. Only an application whose signed manifest declares it hosts a
+    /// foreign desktop may declare one; every other row states its function.
+    #[must_use]
+    pub const fn unstated(id: AppMenuItemId, label: AppMenuLabel) -> Self {
+        Self::stating(id, label, None)
+    }
+
+    const fn stating(
+        id: AppMenuItemId,
+        label: AppMenuLabel,
+        symbol: Option<AppMenuSymbol>,
+    ) -> Self {
         Self {
             id,
             label,
@@ -1302,7 +1327,19 @@ impl AppMenuItem {
             entry: None,
             icon: AppMenuIcon::None,
             repeatable: false,
+            gives_child: false,
         }
+    }
+
+    /// This row opening a child its owner gives as the row is reached
+    /// ([`WindowEvent::MenuChildWanted`], [`WindowRequest::GiveMenuChild`]),
+    /// rather than one declared beneath it: rows, or one of the owner's own
+    /// windows. A row that gives its child holds neither a quick-entry field
+    /// nor rows filed under it.
+    #[must_use]
+    pub const fn giving_its_child(mut self) -> Self {
+        self.gives_child = true;
+        self
     }
 
     /// This row chosen again and again with its menu up: a secondary click
@@ -1464,8 +1501,9 @@ pub struct AppMenuItemView<'a> {
     pub id: AppMenuItemId,
     /// The row's label.
     pub label: &'a str,
-    /// The function the row's picture shows.
-    pub symbol: AppMenuSymbol,
+    /// The function the row's picture shows; none for a row whose function
+    /// its declarer cannot know ([`AppMenuItem::unstated`]).
+    pub symbol: Option<AppMenuSymbol>,
     /// Whether the row may be chosen.
     pub enabled: bool,
     /// The mark drawn beside the label.
@@ -1484,6 +1522,9 @@ pub struct AppMenuItemView<'a> {
     /// Whether a secondary click chooses it and keeps the menu up
     /// ([`AppMenuItem::repeatable`]).
     pub repeatable: bool,
+    /// Whether its owner gives its child as it is reached
+    /// ([`AppMenuItem::giving_its_child`]).
+    pub gives_child: bool,
 }
 
 /// Where a row's picture comes from, as a built menu reports it.
@@ -1549,7 +1590,7 @@ pub enum AppMenuRowView<'a> {
 /// reconstructed, and no impossible discriminant to guess at.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum RowKind {
-    Item(AppMenuItemId, AppMenuSymbol),
+    Item(AppMenuItemId, Option<AppMenuSymbol>),
     Separator,
     Submenu(AppMenuSymbol),
     Info,
@@ -1574,11 +1615,11 @@ impl RowKind {
         }
     }
 
-    /// The function this kind states, zero for the kinds that state none.
+    /// The function this kind states, zero for a row that states none.
     const fn wire_symbol(self) -> u16 {
         match self {
-            Self::Item(_, symbol) | Self::Submenu(symbol) => symbol.wire(),
-            Self::Separator | Self::Info => 0,
+            Self::Item(_, Some(symbol)) | Self::Submenu(symbol) => symbol.wire(),
+            Self::Item(_, None) | Self::Separator | Self::Info => 0,
         }
     }
 }
@@ -1592,6 +1633,9 @@ struct RowRecord {
     /// a destructive role, an asset-named icon. One byte rather than four
     /// keeps the record, and so every decoded request, as small as it is.
     flags: u8,
+    /// The row's second flag byte, as the wire carries it: whether its owner
+    /// gives its child as it is reached.
+    more: u8,
     parent: u8,
     /// Where this row's label, shortcut, reason, entry text and icon source
     /// lie, in that order, within the menu's text block. Follows from the rows
@@ -1648,6 +1692,11 @@ impl RowRecord {
         self.flags & APP_MENU_ROW_FLAG_REPEATABLE != 0
     }
 
+    /// Whether its owner gives the row's child as the row is reached.
+    const fn gives_child(&self) -> bool {
+        self.more & APP_MENU_ROW_MORE_GIVES_CHILD != 0
+    }
+
     /// The flag byte of a row stating these things.
     const fn flags_of(
         enabled: bool,
@@ -1677,11 +1726,11 @@ impl RowRecord {
     /// A submenu row is one by definition; a chooseable row becomes one by
     /// having children, which is what lets a row act *and* open a plate. A
     /// row whose child is its own quick-entry field already has one, so it
-    /// cannot hold a plate too.
+    /// cannot hold a plate too, and nor can one whose owner gives its child.
     const fn opens_a_plate(&self) -> bool {
         match self.kind {
             RowKind::Submenu(_) => true,
-            RowKind::Item(..) => self.entry_id == 0,
+            RowKind::Item(..) => self.entry_id == 0 && !self.gives_child(),
             RowKind::Separator | RowKind::Info => false,
         }
     }
@@ -1690,6 +1739,7 @@ impl RowRecord {
     const VACANT: Self = Self {
         kind: RowKind::Separator,
         flags: 0,
+        more: 0,
         parent: PARENT_NONE,
         text_at: 0,
         label_len: 0,
@@ -1829,6 +1879,22 @@ impl AppMenu {
         self.len == 0
     }
 
+    /// Whether every chooseable row states its function: false where one is
+    /// [`AppMenuItem::unstated`], which only a host may declare.
+    #[must_use]
+    pub fn states_every_function(&self) -> bool {
+        self.rows[..self.len()]
+            .iter()
+            .all(|record| !matches!(record.kind, RowKind::Item(_, None)))
+    }
+
+    /// Whether a row has its child given as it is reached
+    /// ([`AppMenuItem::giving_its_child`]), which only a host may declare.
+    #[must_use]
+    pub fn gives_children(&self) -> bool {
+        self.rows[..self.len()].iter().any(RowRecord::gives_child)
+    }
+
     /// The stored row at `record` as a borrowed view.
     fn view(&self, record: &RowRecord) -> AppMenuRowView<'_> {
         let at = usize::from(record.text_at);
@@ -1865,6 +1931,7 @@ impl AppMenu {
                     }),
                 icon,
                 repeatable: record.repeatable(),
+                gives_child: record.gives_child(),
             }),
             RowKind::Separator => AppMenuRowView::Separator,
             RowKind::Submenu(symbol) => AppMenuRowView::Submenu {
@@ -1919,6 +1986,9 @@ impl AppMenu {
                     opens_entry = entry.opens_on_choose;
                 }
                 (repeatable, icon) = (item.repeatable, item.icon);
+                if item.gives_child {
+                    record.more = APP_MENU_ROW_MORE_GIVES_CHILD;
+                }
                 (item.label, item.shortcut, item.reason)
             }
             AppMenuRow::Separator => (
@@ -2025,7 +2095,10 @@ impl AppMenu {
         match row {
             AppMenuRow::Item(item) => {
                 let choice_is_field = item.entry.is_some_and(|entry| entry.opens_on_choose);
-                if item.label.is_empty() || (item.repeatable && choice_is_field) {
+                if item.label.is_empty()
+                    || (item.repeatable && choice_is_field)
+                    || (item.gives_child && item.entry.is_some())
+                {
                     return Err(Errno::OutOfRange);
                 }
             }
@@ -3949,10 +4022,47 @@ pub enum WindowRequest {
     /// It carries no capability: an application asks only to be listed
     /// under its own attested identity, and the session draws the slot
     /// from the bundle the kernel attested owns the caller — never from
-    /// anything the caller claims.
+    /// anything the caller claims. Its rows state their functions and give
+    /// no child: the bar's menu has no owner to ask for one, so either is
+    /// refused [`Errno::OutOfRange`].
     SetAppBar(AppBar),
-    /// Open a menu chain for the caller's own window `window_id`, anchored
-    /// at `anchor` in that window's client pixels.
+    /// Present (or present again) a guest application's slot on the
+    /// desktop's icon bar, beside the caller's own, for an application that
+    /// hosts a foreign desktop: its label, its picture and its place among
+    /// the caller's hosted slots. Presented again, the declaration is
+    /// replaced whole.
+    ///
+    /// Admitted only to an application whose signed manifest declares it
+    /// hosts a foreign desktop ([`crate::APPINFO_FLAG_HOSTS_DESKTOP`]); any
+    /// other is refused [`Errno::PermissionDenied`]. The slot is attested to
+    /// its host: its information panel is drawn from the host's signed
+    /// manifest and names the guest as hosted, so it cannot pass for an
+    /// application of its own. Its picture is copied from the region once,
+    /// as it is declared, and validated then. At most [`HOSTED_SLOTS_MAX`]
+    /// are presented at once; another is refused [`Errno::NoSpace`].
+    SetHostedSlot(HostedSlot),
+    /// Withdraw the caller's hosted slot `slot_id`: the windows it showed
+    /// are shown under the caller's own slot again. A slot the caller does
+    /// not present is refused [`Errno::NotFound`].
+    RemoveHostedSlot {
+        /// The slot.
+        slot_id: u64,
+    },
+    /// Show the caller's own window `window_id` under its hosted slot
+    /// `slot_id`, rather than its own slot: in that slot's window picker,
+    /// raised by it, and gone from the caller's own. Zero names the caller's
+    /// own slot. A window the caller does not own, or a slot it does not
+    /// present, is refused [`Errno::NotFound`].
+    SetWindowSlot {
+        /// The caller's own window.
+        window_id: u64,
+        /// The caller's hosted slot, zero for its own.
+        slot_id: u64,
+    },
+    /// Open a menu chain hanging from `anchor`: a region of the caller's
+    /// own window, in its client pixels, or one of the hosted slots the
+    /// caller presents, which the desktop places as it places an icon-bar
+    /// menu and gives the slot's attested information row.
     ///
     /// **Per gesture, not a standing declaration.** Unlike
     /// [`Self::SetAppBar`] — which the caller re-issues to replace an
@@ -3969,28 +4079,27 @@ pub enum WindowRequest {
     /// chain open, and an empty menu is refused — there would be nothing to
     /// open.
     ///
-    /// It carries no capability: asking is scoped by the window the caller
-    /// already owns, and ownership is the kernel-attested identity of the
-    /// in-flight caller, never the named id. One open may be accepted per
-    /// window; while one is unanswered a second is refused
-    /// (`AlreadyExists`), which an application cannot legitimately reach —
-    /// while its chain is up the seat's grab consumes the press that would
-    /// have opened another.
+    /// It carries no capability: asking is scoped by the window or slot the
+    /// caller already owns, and ownership is the kernel-attested identity of
+    /// the in-flight caller, never the named id. One open may be accepted per
+    /// owner; while one is unanswered a second is refused (`AlreadyExists`),
+    /// which an application cannot legitimately reach — while its chain is up
+    /// the seat's grab consumes the press that would have opened another. A
+    /// menu with a row that states no function ([`AppMenuItem::unstated`]) is
+    /// refused `PermissionDenied` unless the caller's signed manifest declares
+    /// it hosts a foreign desktop.
     OpenMenu {
-        /// The caller's own window the chain belongs to and its outcome is
-        /// delivered to.
-        window_id: u64,
+        /// Where the root plate hangs, and so what the chain belongs to and
+        /// its answers go to.
+        anchor: MenuAnchor,
         /// The id the caller names this open by ([`ObjectIds`]), which its
         /// one [`WindowEvent::MenuClosed`] names.
         open_id: u64,
-        /// Where the root plate is anchored, in that window's client
-        /// pixels.
-        anchor: WindowRegion,
         /// The rows to open, and the title of the root plate's band.
         menu: AppMenu,
     },
-    /// Restate the rows of the chain opened as `open_id` on the caller's own
-    /// window `window_id`, which is still up: what the rows say once a
+    /// Restate the rows of the chain opened as `open_id` for `owner`, which
+    /// is still up: what the rows say once a
     /// [`WindowEvent::MenuChosen`] has changed it — a switch turned, an
     /// alternative chosen — or once anything else has.
     ///
@@ -4001,12 +4110,14 @@ pub enum WindowRequest {
     /// refused.
     ///
     /// It carries no capability, exactly as [`Self::OpenMenu`]: the caller's
-    /// own window is the scope. A restate that crossed its chain's answer —
-    /// naming the open the window was answered for last — restates nothing
-    /// and succeeds; any other open, or another window's, is refused.
+    /// own window or slot is the scope. A restate that crossed its chain's
+    /// answer — naming the open its owner was answered for last — restates
+    /// nothing and succeeds; any other open, or another owner's, is refused.
+    /// The children the owner gave stay as they are, under their rows where
+    /// the new rows still have them.
     RestateMenu {
-        /// The caller's own window the chain belongs to.
-        window_id: u64,
+        /// The caller's own window or slot the chain belongs to.
+        owner: MenuOwner,
         /// The open whose chain is restated, from that open's reply.
         open_id: u64,
         /// The caller's own number for these rows, which the session never
@@ -4019,7 +4130,7 @@ pub enum WindowRequest {
         menu: AppMenu,
     },
     /// Take the text the user committed into the quick-entry field of the
-    /// chain opened as `open_id` on the caller's own window `window_id`.
+    /// chain opened as `open_id` for `owner`.
     ///
     /// The answer to a [`MenuOutcome::Entered`], for the same reason
     /// [`Self::TakeOpenTarget`] answers a wake: an event is one fixed
@@ -4028,17 +4139,53 @@ pub enum WindowRequest {
     /// narrow answer says *which field was committed* and the text is pulled.
     ///
     /// **One text, taken once.** The session holds exactly one committed text
-    /// per window, and the next open on that window clears it, so a commit
+    /// per owner, and the next open for that owner clears it, so a commit
     /// left unpulled can never answer a later gesture. A pull naming another
-    /// window's open, or one that has already been taken, answers empty.
+    /// owner's open, or one that has already been taken, answers empty.
     ///
-    /// It carries no capability: the window the caller already owns is the
-    /// scope, and ownership is the kernel-attested identity of the in-flight
-    /// caller — exactly as [`Self::OpenMenu`].
+    /// It carries no capability: the window or slot the caller already owns
+    /// is the scope, and ownership is the kernel-attested identity of the
+    /// in-flight caller — exactly as [`Self::OpenMenu`].
     TakeMenuText {
-        /// The caller's own window the chain belonged to.
-        window_id: u64,
+        /// The caller's own window or slot the chain belonged to.
+        owner: MenuOwner,
         /// The open whose commit is being pulled, from that open's reply.
+        open_id: u64,
+    },
+    /// Give row `item` of the chain opened as `open_id` for `owner` the child
+    /// a [`WindowEvent::MenuChildWanted`] asked for: a plate of rows, or one
+    /// of the caller's own top-level windows, hung where a plate hangs.
+    ///
+    /// Taken only while the row still wants its child — the pointer is on it
+    /// and the chain is up — and answered `NotFound` otherwise, so a gift
+    /// that arrives late is let go rather than shown under a row the user has
+    /// left. A child given again to a row whose child is shown replaces it in
+    /// place. Rows are bounded and shape-checked exactly as an open's, and the
+    /// chain grows no deeper than its bound however many children are given.
+    /// A window is refused `NotFound` unless it is the caller's own, open,
+    /// top-level and not the window the chain hangs from; while it is the
+    /// child the chain lends it its pointer and keyboard.
+    ///
+    /// It carries no capability: the caller's own window or slot is the
+    /// scope, exactly as [`Self::OpenMenu`].
+    GiveMenuChild {
+        /// The caller's own window or slot the chain belongs to.
+        owner: MenuOwner,
+        /// The open the row is in, from that open's reply.
+        open_id: u64,
+        /// The row whose child it is.
+        item: AppMenuItemId,
+        /// The child.
+        child: MenuChild,
+    },
+    /// End the chain opened as `open_id` for `owner`, which is still up: its
+    /// one [`WindowEvent::MenuClosed`] follows as `Dismissed`. For a hosted
+    /// environment whose own program closed its menu. An open already
+    /// answered ends nothing and succeeds; any other is refused `NotFound`.
+    EndMenu {
+        /// The caller's own window or slot the chain belongs to.
+        owner: MenuOwner,
+        /// The open to end, from that open's reply.
         open_id: u64,
     },
     /// Take the text the user committed into the quick-entry field of the
@@ -4676,9 +4823,10 @@ const SET_BACKDROP_BLUR_WIRE_LEN: usize = 18;
 /// Encoded size of a [`WindowRequest::Connect`]: the header alone.
 const CONNECT_WIRE_LEN: usize = REQUEST_HEADER_LEN;
 
-/// Encoded size of a [`WindowRequest::TakeMenuText`]: the header, the window
-/// the chain belonged to, and the open whose commit is being pulled.
-const TAKE_MENU_TEXT_WIRE_LEN: usize = REQUEST_HEADER_LEN + 16;
+/// Encoded size of a [`WindowRequest::TakeMenuText`] and a
+/// [`WindowRequest::EndMenu`]: the header, what the chain belongs to, and the
+/// open.
+const MENU_OWNER_OPEN_WIRE_LEN: usize = REQUEST_HEADER_LEN + 16;
 
 /// Encoded size of a [`WindowRequest::TakeAppBarText`]: the header, the row's
 /// id and the revision it answers, padded to the request's eight-byte rhythm.
@@ -4777,6 +4925,20 @@ const HAND_OVER_WRITABLE: u8 = 1;
 const HAND_OVER_PANE: u8 = 2;
 /// [`HAND_OVER_FLAGS_OFFSET`] bit: the grant is a RISC OS application folder.
 const HAND_OVER_APPLICATION: u8 = 4;
+
+impl HandOverTarget {
+    /// The length byte of the name it carries, none for a bare launch.
+    const fn name_len(&self) -> usize {
+        match self {
+            Self::Bare => 0,
+            Self::Document(doc) | Self::RegisteredDocument { document: doc, .. } => {
+                doc.name.len_byte() as usize
+            }
+            Self::Application(folder) => folder.name.len_byte() as usize,
+            Self::Pane(pane) => pane.len_byte() as usize,
+        }
+    }
+}
 
 /// Encoded size of a [`WindowRequest::HandOverLaunch`] naming a `path`-byte
 /// run path and a `name`-byte document name.
@@ -4989,7 +5151,7 @@ const APP_BAR_ROWS_OFFSET: usize = APP_BAR_REVISION_OFFSET + 4;
 /// The text itself is not here — it lies in the declaration's one trailing
 /// text block, in row order — so a row costs what it says rather than the
 /// widest label, caption and reason it could have said.
-const APP_MENU_ROW_WIRE_LEN: usize = APP_MENU_ROW_ENTRY_SELECTED_OFFSET + 2;
+const APP_MENU_ROW_WIRE_LEN: usize = APP_MENU_ROW_MORE_OFFSET + 1;
 /// Byte offset, within one row record, of its flag byte.
 const APP_MENU_ROW_FLAGS_OFFSET: usize = 1;
 /// Byte offset, within one row record, of the 0-based index of the row whose
@@ -5018,6 +5180,8 @@ const APP_MENU_ROW_SYMBOL_OFFSET: usize = APP_MENU_ROW_ENTRY_ID_OFFSET + 2;
 /// its quick-entry field's opening selection ([`AppMenuEntrySelection`]); both
 /// zero when it declares no field.
 const APP_MENU_ROW_ENTRY_SELECTED_OFFSET: usize = APP_MENU_ROW_SYMBOL_OFFSET + 2;
+/// Byte offset, within one row record, of its second flag byte.
+const APP_MENU_ROW_MORE_OFFSET: usize = APP_MENU_ROW_ENTRY_SELECTED_OFFSET + 2;
 
 /// Encoded size of the menu block a request carries: one fixed-width record
 /// per declared row, then those rows' text in row order.
@@ -5151,6 +5315,8 @@ const APP_MENU_ROW_FLAG_REPEATABLE: u8 = 1 << 6;
 /// Bit of a menu row's flag byte meaning its icon source names a RISC OS
 /// application folder rather than a bundle.
 const APP_MENU_ROW_FLAG_RISCOS: u8 = 1 << 7;
+/// Second-flag-byte bit: the row's owner gives its child as it is reached.
+const APP_MENU_ROW_MORE_GIVES_CHILD: u8 = 1 << 0;
 // Every bit of a row's flag byte means something, so a decoder has no
 // reserved bit to refuse; a flag taken away must bring that refusal back.
 const _: () = {
@@ -5260,24 +5426,17 @@ impl WindowRequest {
             Self::PlaceLayer { .. } => PLACE_LAYER_WIRE_LEN,
             Self::TakeOpenTarget => TAKE_OPEN_TARGET_WIRE_LEN,
             Self::OpenTargetsTaken => OPEN_TARGETS_TAKEN_WIRE_LEN,
-            Self::TakeMenuText { .. } => TAKE_MENU_TEXT_WIRE_LEN,
+            Self::TakeMenuText { .. } | Self::EndMenu { .. } => MENU_OWNER_OPEN_WIRE_LEN,
+            Self::GiveMenuChild { ref child, .. } => chain::give_wire_len(child),
             Self::TakeAppBarText { .. } => TAKE_APP_BAR_TEXT_WIRE_LEN,
+            Self::SetHostedSlot(_) | Self::RemoveHostedSlot { .. } | Self::SetWindowSlot { .. } => {
+                hosted::wire_len(self)
+            }
             Self::RevealDocument { .. } => REVEAL_DOCUMENT_WIRE_LEN,
             Self::HandOverLaunch {
                 ref run_path,
                 ref target,
-            } => hand_over_wire_len(
-                run_path.len_u16() as usize,
-                match target {
-                    HandOverTarget::Bare => 0,
-                    HandOverTarget::Document(doc)
-                    | HandOverTarget::RegisteredDocument { document: doc, .. } => {
-                        doc.name.len_byte() as usize
-                    }
-                    HandOverTarget::Application(folder) => folder.name.len_byte() as usize,
-                    HandOverTarget::Pane(pane) => pane.len_byte() as usize,
-                },
-            ),
+            } => hand_over_wire_len(run_path.len_u16() as usize, target.name_len()),
             Self::Resize { .. } => RESIZE_WIRE_LEN,
             Self::SetTitle { .. } => SET_TITLE_WIRE_LEN,
             Self::SetSizing { .. } => SET_SIZING_WIRE_LEN,
@@ -5305,11 +5464,9 @@ impl WindowRequest {
             Self::SetAppBar(ref bar) => {
                 app_bar_wire_len(bar.menu.len(), bar.menu.text_len as usize)
             }
-            Self::OpenMenu { ref menu, .. } => open_menu_wire_len(
-                menu.len(),
-                menu.text_len as usize,
-                menu.title.len_byte() as usize,
-            ),
+            Self::OpenMenu {
+                anchor, ref menu, ..
+            } => chain::open_wire_len(anchor, menu),
             Self::RestateMenu { ref menu, .. } => restate_menu_wire_len(
                 menu.len(),
                 menu.text_len as usize,
@@ -5362,11 +5519,12 @@ impl WindowRequest {
             // so the declaration has no title field to carry one and a menu
             // that states its own is refused rather than silently retitled.
             Self::SetAppBar(ref bar) if !bar.menu.title.is_empty() => Err(Errno::OutOfRange),
-            Self::OpenMenu { ref menu, .. } | Self::RestateMenu { ref menu, .. }
-                if menu.is_empty() =>
-            {
-                Err(Errno::OutOfRange)
-            }
+            Self::OpenMenu { ref menu, .. }
+            | Self::RestateMenu { ref menu, .. }
+            | Self::GiveMenuChild {
+                child: MenuChild::Rows(ref menu),
+                ..
+            } if menu.is_empty() => Err(Errno::OutOfRange),
             Self::Authorise { ref task, .. } if !task.encodable() => Err(Errno::OutOfRange),
             // A ceiling under its own floor names no size the window could
             // be dragged to. `0` is how "no ceiling" is spelled, so such a
@@ -5465,11 +5623,28 @@ impl WindowRequest {
             Self::PreviewScreensaver { .. } => OP_PREVIEW_SCREENSAVER,
             Self::RenderPreview { .. } => OP_RENDER_PREVIEW,
             Self::SetAppBar(_) => OP_SET_APP_BAR,
-            Self::OpenMenu { .. } => OP_OPEN_MENU,
-            Self::RestateMenu { .. } => OP_RESTATE_MENU,
+            Self::SetHostedSlot(_) => hosted::OP_SET_HOSTED_SLOT,
+            Self::RemoveHostedSlot { .. } => hosted::OP_REMOVE_HOSTED_SLOT,
+            Self::SetWindowSlot { .. } => hosted::OP_SET_WINDOW_SLOT,
+            Self::OpenMenu { anchor, .. } => {
+                chain::sent_as(anchor.owner(), OP_OPEN_MENU, chain::OP_OPEN_SLOT_MENU)
+            }
+            Self::RestateMenu { owner, .. } => {
+                chain::sent_as(owner, OP_RESTATE_MENU, chain::OP_RESTATE_SLOT_MENU)
+            }
+            Self::TakeMenuText { owner, .. } => {
+                chain::sent_as(owner, OP_TAKE_MENU_TEXT, chain::OP_TAKE_SLOT_MENU_TEXT)
+            }
+            Self::GiveMenuChild { owner, .. } => chain::sent_as(
+                owner,
+                chain::OP_GIVE_MENU_CHILD,
+                chain::OP_GIVE_SLOT_MENU_CHILD,
+            ),
+            Self::EndMenu { owner, .. } => {
+                chain::sent_as(owner, chain::OP_END_MENU, chain::OP_END_SLOT_MENU)
+            }
             Self::TakeOpenTarget => OP_TAKE_OPEN_TARGET,
             Self::OpenTargetsTaken => OP_OPEN_TARGETS_TAKEN,
-            Self::TakeMenuText { .. } => OP_TAKE_MENU_TEXT,
             Self::TakeAppBarText { .. } => OP_TAKE_APP_BAR_TEXT,
             Self::HandOverLaunch { .. } => OP_HAND_OVER_LAUNCH,
             Self::RevealDocument { .. } => OP_REVEAL_DOCUMENT,
@@ -5708,20 +5883,11 @@ impl WindowRequest {
             | Self::PlaceDropped { .. }
             | Self::DropLanding { .. } => write_transfer_operands(self, out),
             Self::OpenLayer { .. } | Self::PlaceLayer { .. } => self.write_layer_operands(out),
-            Self::TakeMenuText { window_id, open_id } => {
-                put_u64(out, 8, window_id);
-                put_u64(out, 16, open_id);
+            Self::TakeAppBarText { .. } | Self::RevealDocument { .. } => {
+                self.write_take_operands(out);
             }
-            Self::TakeAppBarText { item, revision } => {
-                put_u16(out, 8, item.get());
-                put_u32(out, 10, revision);
-            }
-            Self::RevealDocument {
-                window_id,
-                location,
-            } => {
-                put_u64(out, 8, window_id);
-                put_u64(out, 16, location);
+            Self::SetHostedSlot(_) | Self::RemoveHostedSlot { .. } | Self::SetWindowSlot { .. } => {
+                hosted::write_operands(self, out);
             }
             Self::MoveWindow { .. }
             | Self::RestackWindow { .. }
@@ -5759,36 +5925,29 @@ impl WindowRequest {
             | Self::RenderPreview { .. }
             | Self::PreviewScreensaver { .. } => self.write_preview_operands(out),
             Self::SetAppBar(ref bar) => write_app_bar(out, bar),
-            Self::OpenMenu { .. } | Self::RestateMenu { .. } => self.write_menu_operands(out),
+            Self::OpenMenu { .. }
+            | Self::RestateMenu { .. }
+            | Self::TakeMenuText { .. }
+            | Self::GiveMenuChild { .. }
+            | Self::EndMenu { .. } => chain::write_operands(self, out),
         }
     }
 
-    /// Write a menu open's operand block, or a restate's: the window and the
-    /// open, an open's anchor, then the titled menu. A no-op for any other
-    /// request.
-    fn write_menu_operands(&self, out: &mut [u8]) {
+    /// Write the operand block of a request that takes or reveals what the
+    /// session holds for the caller: an icon-bar row's committed text, or a
+    /// document. A no-op for any other request.
+    fn write_take_operands(&self, out: &mut [u8]) {
         match *self {
-            Self::OpenMenu {
-                window_id,
-                open_id,
-                anchor,
-                ref menu,
-            } => {
-                put_u64(out, 8, window_id);
-                put_u64(out, OPEN_MENU_ID_OFFSET, open_id);
-                anchor.write_to(out, OPEN_MENU_ANCHOR_OFFSET);
-                write_titled_menu(out, OPEN_MENU_MENU_OFFSET, menu);
+            Self::TakeAppBarText { item, revision } => {
+                put_u16(out, 8, item.get());
+                put_u32(out, 10, revision);
             }
-            Self::RestateMenu {
+            Self::RevealDocument {
                 window_id,
-                open_id,
-                revision,
-                ref menu,
+                location,
             } => {
                 put_u64(out, 8, window_id);
-                put_u64(out, RESTATE_MENU_ID_OFFSET, open_id);
-                put_u32(out, RESTATE_MENU_REVISION_OFFSET, revision);
-                write_titled_menu(out, RESTATE_MENU_MENU_OFFSET, menu);
+                put_u64(out, 16, location);
             }
             _ => {}
         }
@@ -6192,14 +6351,13 @@ impl WindowRequest {
             OP_OPEN_TARGETS_TAKEN => {
                 exact_len(bytes, OPEN_TARGETS_TAKEN_WIRE_LEN).map(|()| Self::OpenTargetsTaken)
             }
-            OP_TAKE_MENU_TEXT => read_take_menu_text(bytes),
             OP_TAKE_APP_BAR_TEXT => read_take_app_bar_text(bytes),
             OP_REVEAL_DOCUMENT => read_reveal_document(bytes),
             OP_HAND_OVER_LAUNCH => read_hand_over(bytes),
             OP_SET_TOOLTIP => read_set_tooltip(bytes),
             OP_SET_APP_BAR => read_app_bar(bytes),
-            OP_OPEN_MENU => read_open_menu(bytes),
-            OP_RESTATE_MENU => read_restate_menu(bytes),
+            op if hosted::is_op(op) => hosted::read(op, bytes),
+            op if chain::is_op(op) => chain::read(op, bytes),
             OP_SET_BACKDROP_BLUR => read_set_backdrop_blur(bytes),
             OP_CONNECT => exact_len(bytes, CONNECT_WIRE_LEN).map(|()| Self::Connect),
             OP_QUERY_WALLPAPERS => read_query_wallpapers(bytes),
@@ -7359,6 +7517,7 @@ fn write_menu_block(out: &mut [u8], at: usize, menu: &AppMenu) -> usize {
         );
         out[record_at + APP_MENU_ROW_ENTRY_SELECTED_OFFSET] = record.entry_selected.start;
         out[record_at + APP_MENU_ROW_ENTRY_SELECTED_OFFSET + 1] = record.entry_selected.end;
+        out[record_at + APP_MENU_ROW_MORE_OFFSET] = record.more;
     }
     let len = usize::from(menu.text_len);
     out[text..text + len].copy_from_slice(&menu.text[..len]);
@@ -7496,30 +7655,6 @@ fn read_titled_menu(bytes: &[u8], at: usize) -> Result<AppMenu, Errno> {
     Ok(menu)
 }
 
-/// Decode a menu open. The anchor's far edge must be a representable
-/// window-local coordinate, so the session's placement arithmetic has no
-/// unrepresentable input.
-fn read_open_menu(bytes: &[u8]) -> Result<WindowRequest, Errno> {
-    let menu = read_titled_menu(bytes, OPEN_MENU_MENU_OFFSET)?;
-    Ok(WindowRequest::OpenMenu {
-        window_id: nonzero_id(read_u64(bytes, 8))?,
-        open_id: nonzero_id(read_u64(bytes, OPEN_MENU_ID_OFFSET))?,
-        anchor: WindowRegion::read_at(bytes, OPEN_MENU_ANCHOR_OFFSET)?,
-        menu,
-    })
-}
-
-/// Decode a menu restate.
-fn read_restate_menu(bytes: &[u8]) -> Result<WindowRequest, Errno> {
-    let menu = read_titled_menu(bytes, RESTATE_MENU_MENU_OFFSET)?;
-    Ok(WindowRequest::RestateMenu {
-        window_id: nonzero_id(read_u64(bytes, 8))?,
-        open_id: nonzero_id(read_u64(bytes, RESTATE_MENU_ID_OFFSET))?,
-        revision: read_u32(bytes, RESTATE_MENU_REVISION_OFFSET),
-        menu,
-    })
-}
-
 /// Decode one fixed-width menu row record, taking its text from `text` at
 /// `cursor` and advancing it past what the row claimed.
 ///
@@ -7560,6 +7695,11 @@ fn read_app_menu_row(
     cursor: &mut usize,
 ) -> Result<(AppMenuRow, Option<u8>), Errno> {
     let flags = record[APP_MENU_ROW_FLAGS_OFFSET];
+    let more = record[APP_MENU_ROW_MORE_OFFSET];
+    if more & !APP_MENU_ROW_MORE_GIVES_CHILD != 0 {
+        return Err(Errno::OutOfRange);
+    }
+    let gives_child = more & APP_MENU_ROW_MORE_GIVES_CHILD != 0;
     let enabled = flags & APP_MENU_ROW_FLAG_ENABLED != 0;
     let opens_entry = flags & APP_MENU_ROW_FLAG_OPENS_ENTRY != 0;
     let repeatable = flags & APP_MENU_ROW_FLAG_REPEATABLE != 0;
@@ -7607,6 +7747,7 @@ fn read_app_menu_row(
         && icon == AppMenuIcon::None
         && !opens_entry
         && !repeatable
+        && !gives_child
         && entry_id == 0
         && selected == (0..0)
         && mark == AppMenuMark::None
@@ -7615,14 +7756,18 @@ fn read_app_menu_row(
         item_only && reason.is_empty() && label.is_empty() && !enabled && id == 0 && symbol == 0;
     let row = match record[0] {
         APP_MENU_KIND_ITEM => {
-            let symbol = AppMenuSymbol::from_wire(symbol)?;
-            let mut item = AppMenuItem::new(AppMenuItemId::new(id)?, label, symbol)
+            let symbol = match symbol {
+                0 => None,
+                stated => Some(AppMenuSymbol::from_wire(stated)?),
+            };
+            let mut item = AppMenuItem::stating(AppMenuItemId::new(id)?, label, symbol)
                 .with_mark(mark)
                 .with_shortcut(shortcut)
                 .with_reason(reason)
                 .with_role(role);
             item.icon = icon;
             item.repeatable = repeatable;
+            item.gives_child = gives_child;
             if entry_id != 0 {
                 let entry = AppMenuEntry::new(AppMenuItemId::new(entry_id)?, initial)
                     .with_selection(selected)?;
@@ -7824,14 +7969,6 @@ fn read_transient(bytes: &[u8]) -> Result<Transient, Errno> {
             read_i32(bytes, TRANSIENT_OFFSET_Y),
         ),
     })
-}
-
-/// Decode a [`WindowRequest::TakeMenuText`]: neither id may be zero.
-fn read_take_menu_text(bytes: &[u8]) -> Result<WindowRequest, Errno> {
-    exact_len(bytes, TAKE_MENU_TEXT_WIRE_LEN)?;
-    let window_id = nonzero_id(read_u64(bytes, 8))?;
-    let open_id = nonzero_id(read_u64(bytes, 16))?;
-    Ok(WindowRequest::TakeMenuText { window_id, open_id })
 }
 
 /// Decode a [`WindowRequest::TakeAppBarText`]: a row and the revision it
@@ -11795,6 +11932,18 @@ pub enum WindowEvent {
         /// from.
         revision: u32,
     },
+    /// The user pressed the application's own hosted slot `slot_id`
+    /// ([`WindowRequest::SetHostedSlot`]): what the guest makes of it is the
+    /// host's to say.
+    HostedSlotPressed {
+        /// The slot.
+        slot_id: u64,
+        /// The button.
+        press: SlotPress,
+        /// The [`HostedSlot::revision`] of the declaration it was pressed
+        /// under.
+        revision: u32,
+    },
     /// The whole answer to one accepted [`WindowRequest::OpenMenu`],
     /// delivered **exactly once**.
     ///
@@ -11808,8 +11957,9 @@ pub enum WindowEvent {
     /// could not bring a chain up, and the application reports it and
     /// carries on. It never draws a menu of its own instead.
     MenuClosed {
-        /// The window the chain belonged to.
-        window_id: u64,
+        /// What the chain belonged to: one of the application's windows, or
+        /// one of its hosted slots.
+        owner: MenuOwner,
         /// The open this answers, from its reply; never zero.
         open_id: u64,
         /// The [`WindowRequest::RestateMenu::revision`] of the rows the chain
@@ -11828,14 +11978,43 @@ pub enum WindowEvent {
     /// row says, as it would for [`MenuOutcome::Chosen`], and restates the
     /// rows it changed with [`WindowRequest::RestateMenu`].
     MenuChosen {
-        /// The window the chain belongs to.
-        window_id: u64,
+        /// What the chain belongs to.
+        owner: MenuOwner,
         /// The open whose row was chosen, from its reply; never zero.
         open_id: u64,
         /// The [`WindowRequest::RestateMenu::revision`] of the rows `item`
         /// was chosen from, [`MENU_OPEN_REVISION`] for the open's own.
         revision: u32,
         /// The chosen row's application-chosen id.
+        item: AppMenuItemId,
+    },
+    /// The pointer reached row `item` of the chain opened as `open_id`, whose
+    /// child its owner gives ([`AppMenuItem::giving_its_child`]): the owner
+    /// answers with [`WindowRequest::GiveMenuChild`] while the row still
+    /// wants it. Not an answer — the open's one [`Self::MenuClosed`] is still
+    /// owed — and an owner that gives nothing leaves the row childless.
+    MenuChildWanted {
+        /// What the chain belongs to.
+        owner: MenuOwner,
+        /// The open the row is in, from its reply; never zero.
+        open_id: u64,
+        /// The revision of the rows `item` is on, [`MENU_OPEN_REVISION`] for
+        /// the open's own.
+        revision: u32,
+        /// The row.
+        item: AppMenuItemId,
+    },
+    /// The child given to row `item` of the chain opened as `open_id` is
+    /// shown no longer — the user went to another row — so a window given as
+    /// it is the owner's own again, out of sight.
+    MenuChildLeft {
+        /// What the chain belongs to.
+        owner: MenuOwner,
+        /// The open the row is in, from its reply; never zero.
+        open_id: u64,
+        /// The revision of the rows `item` is on.
+        revision: u32,
+        /// The row.
         item: AppMenuItemId,
     },
     /// The whole answer to one accepted [`WindowRequest::OpenAlert`],
@@ -12161,13 +12340,16 @@ impl WindowEvent {
             | Self::FramePresented { window_id, .. }
             | Self::TerrainChanged { window_id, .. }
             | Self::LayerPointer { window_id, .. }
-            | Self::ToolMoved { window_id, .. }
-            | Self::MenuClosed { window_id, .. }
-            | Self::MenuChosen { window_id, .. } => Some(window_id),
+            | Self::ToolMoved { window_id, .. } => Some(window_id),
+            Self::MenuClosed { owner, .. }
+            | Self::MenuChosen { owner, .. }
+            | Self::MenuChildWanted { owner, .. }
+            | Self::MenuChildLeft { owner, .. } => owner.window(),
             Self::Authorised { window_id, .. } => window_id,
             Self::AppBarDefault
             | Self::AppBarMenu { .. }
             | Self::AppBarEntered { .. }
+            | Self::HostedSlotPressed { .. }
             | Self::OpenRequested
             | Self::AlertClosed { .. } => None,
         }
@@ -12311,7 +12493,11 @@ impl WindowEvent {
             Self::AppBarDefault | Self::AppBarMenu { .. } | Self::AppBarEntered { .. } => {
                 self.write_app_bar(&mut out);
             }
-            Self::MenuClosed { .. } | Self::MenuChosen { .. } => self.write_menu_answer(&mut out),
+            Self::HostedSlotPressed { .. } => hosted::write_pressed(self, &mut out),
+            Self::MenuClosed { .. }
+            | Self::MenuChosen { .. }
+            | Self::MenuChildWanted { .. }
+            | Self::MenuChildLeft { .. } => chain::write_event(self, &mut out),
             Self::AlertClosed { alert_id, outcome } => {
                 put_u16(&mut out, 6, EV_ALERT_CLOSED);
                 put_u64(&mut out, 16, alert_id);
@@ -12348,36 +12534,6 @@ impl WindowEvent {
             }
             _ => {}
         }
-    }
-
-    /// Write a menu answer's own operand block into the already-headed frame
-    /// `out`: the open, the revision of the rows it answers from, and the row
-    /// or the outcome. A no-op for any other event.
-    fn write_menu_answer(&self, out: &mut [u8; Self::WIRE_LEN]) {
-        let (kind, open_id, revision) = match *self {
-            Self::MenuClosed {
-                open_id,
-                revision,
-                outcome,
-                ..
-            } => {
-                write_menu_outcome(out, outcome);
-                (EV_MENU_CLOSED, open_id, revision)
-            }
-            Self::MenuChosen {
-                open_id,
-                revision,
-                item,
-                ..
-            } => {
-                put_u16(out, MENU_CHOSEN_ITEM_OFFSET, item.get());
-                (EV_MENU_CHOSEN, open_id, revision)
-            }
-            _ => return,
-        };
-        put_u16(out, 6, kind);
-        put_u64(out, 16, open_id);
-        put_u32(out, MENU_ANSWER_REVISION_OFFSET, revision);
     }
 
     /// Write a layer-feed event's own operand block into the already-headed
@@ -12423,6 +12579,9 @@ impl WindowEvent {
             return Err(Errno::AbiVersionUnsupported);
         }
         let kind = read_u16(bytes, 6);
+        if let Some(event) = chain::read_event(kind, bytes) {
+            return event;
+        }
         // The icon-bar events address the application, not a window, so
         // their window-id field must be zero: a non-zero one would be a
         // second, contradictory addressing of the same event.
@@ -12498,24 +12657,6 @@ impl WindowEvent {
                 })
             }
             EV_RESIZED => read_resized(window_id, bytes),
-            EV_MENU_CLOSED => {
-                event_reserved_zero(bytes, MENU_CLOSED_WIRE_END)?;
-                Ok(Self::MenuClosed {
-                    window_id,
-                    open_id: nonzero_id(read_u64(bytes, 16))?,
-                    revision: read_u32(bytes, MENU_ANSWER_REVISION_OFFSET),
-                    outcome: read_menu_outcome(bytes)?,
-                })
-            }
-            EV_MENU_CHOSEN => {
-                event_reserved_zero(bytes, MENU_CHOSEN_WIRE_END)?;
-                Ok(Self::MenuChosen {
-                    window_id,
-                    open_id: nonzero_id(read_u64(bytes, 16))?,
-                    revision: read_u32(bytes, MENU_ANSWER_REVISION_OFFSET),
-                    item: AppMenuItemId::new(read_u16(bytes, MENU_CHOSEN_ITEM_OFFSET))?,
-                })
-            }
             _ => Err(Errno::OutOfRange),
         }
     }
@@ -13178,6 +13319,10 @@ fn read_app_scoped_event(kind: u16, bytes: &[u8]) -> Option<Result<WindowEvent, 
                 Err(err) => return Some(Err(err)),
             }
         }
+        hosted::EV_HOSTED_SLOT_PRESSED => match hosted::read_pressed(bytes) {
+            Ok(event) => event,
+            Err(err) => return Some(Err(err)),
+        },
         EV_ALERT_CLOSED => {
             if let Err(err) = event_reserved_zero(bytes, alert::ALERT_CLOSED_WIRE_END) {
                 return Some(Err(err));
@@ -13389,20 +13534,20 @@ mod tests {
         AppMenuReason, AppMenuRole, AppMenuRow, AppMenuRowView, AppMenuShortcut, AppMenuSymbol,
         BundleRunPath, ClipboardHeld, ClipboardKind, CursorShape, DocumentName, DragAt, DragItems,
         DropOperation, DropSite, DropTarget, HandOverDocument, HandOverOutcome, HandOverTarget,
-        IconAsset, KeyboardMode, LayerDepth, MenuOutcome, MenuRefusal, OfferDrop, OfferedItem,
-        OpenTarget, PaneName, PickPurpose, PinchPhase, PointerAction, SaveFormat, SaveFormats,
-        TerrainPlate, TooltipText, WallpaperEntry, WindowEvent, WindowRegion, WindowRequest,
-        WindowSizeState, WindowSizing, WindowTitle, APP_BAR_CLICK_OFFSET, APP_BAR_MAX_WIRE_LEN,
-        APP_BAR_ROWS_OFFSET, APP_BAR_ROW_COUNT_OFFSET, APP_BAR_TEXT_LEN_OFFSET, APP_MENU_ENTRY_MAX,
-        APP_MENU_KIND_SEPARATOR, APP_MENU_KIND_SUBMENU, APP_MENU_LABEL_MAX, APP_MENU_MAX_DEPTH,
-        APP_MENU_MAX_ROWS, APP_MENU_MAX_TOTAL_ROWS, APP_MENU_REASON_MAX,
-        APP_MENU_ROW_ENTRY_LEN_OFFSET, APP_MENU_ROW_ENTRY_SELECTED_OFFSET,
-        APP_MENU_ROW_FLAGS_OFFSET, APP_MENU_ROW_FLAG_ASSET, APP_MENU_ROW_FLAG_ENABLED,
-        APP_MENU_ROW_FLAG_OPENS_ENTRY, APP_MENU_ROW_FLAG_REPEATABLE, APP_MENU_ROW_ID_OFFSET,
-        APP_MENU_ROW_LABEL_LEN_OFFSET, APP_MENU_ROW_MARK_MASK, APP_MENU_ROW_PARENT_OFFSET,
-        APP_MENU_ROW_SHORTCUT_LEN_OFFSET, APP_MENU_ROW_SYMBOL_OFFSET, APP_MENU_ROW_WIRE_LEN,
-        APP_MENU_SHORTCUT_MAX, APP_MENU_TEXT_BYTES, CLIPBOARD_HANDLE_OFFSET, CLIPBOARD_MAX_BYTES,
-        CREATE_POPUP_WIRE_LEN, CREATE_SIZING_OFFSET, CREATE_TITLE_LEN_OFFSET,
+        IconAsset, KeyboardMode, LayerDepth, MenuAnchor, MenuOutcome, MenuOwner, MenuRefusal,
+        OfferDrop, OfferedItem, OpenTarget, PaneName, PickPurpose, PinchPhase, PointerAction,
+        SaveFormat, SaveFormats, TerrainPlate, TooltipText, WallpaperEntry, WindowEvent,
+        WindowRegion, WindowRequest, WindowSizeState, WindowSizing, WindowTitle,
+        APP_BAR_CLICK_OFFSET, APP_BAR_MAX_WIRE_LEN, APP_BAR_ROWS_OFFSET, APP_BAR_ROW_COUNT_OFFSET,
+        APP_BAR_TEXT_LEN_OFFSET, APP_MENU_ENTRY_MAX, APP_MENU_KIND_SEPARATOR,
+        APP_MENU_KIND_SUBMENU, APP_MENU_LABEL_MAX, APP_MENU_MAX_DEPTH, APP_MENU_MAX_ROWS,
+        APP_MENU_MAX_TOTAL_ROWS, APP_MENU_REASON_MAX, APP_MENU_ROW_ENTRY_LEN_OFFSET,
+        APP_MENU_ROW_ENTRY_SELECTED_OFFSET, APP_MENU_ROW_FLAGS_OFFSET, APP_MENU_ROW_FLAG_ASSET,
+        APP_MENU_ROW_FLAG_ENABLED, APP_MENU_ROW_FLAG_OPENS_ENTRY, APP_MENU_ROW_FLAG_REPEATABLE,
+        APP_MENU_ROW_ID_OFFSET, APP_MENU_ROW_LABEL_LEN_OFFSET, APP_MENU_ROW_MARK_MASK,
+        APP_MENU_ROW_PARENT_OFFSET, APP_MENU_ROW_SHORTCUT_LEN_OFFSET, APP_MENU_ROW_SYMBOL_OFFSET,
+        APP_MENU_ROW_WIRE_LEN, APP_MENU_SHORTCUT_MAX, APP_MENU_TEXT_BYTES, CLIPBOARD_HANDLE_OFFSET,
+        CLIPBOARD_MAX_BYTES, CREATE_POPUP_WIRE_LEN, CREATE_SIZING_OFFSET, CREATE_TITLE_LEN_OFFSET,
         CREATE_TITLE_TEXT_OFFSET, CREATE_WIRE_LEN, DESKTOP_LAYER_MAX_PLATES,
         DESKTOP_LAYER_MAX_SIDE_LOGICAL, DESKTOP_LAYER_MAX_SIDE_PHYSICAL, DRAG_EVENT_KIND_OFFSET,
         DRAG_EVENT_SERIAL_OFFSET, DRAG_EVENT_SHIFT_OFFSET, DRAG_EVENT_WINDOW_OFFSET,
@@ -13414,12 +13559,12 @@ mod tests {
         ITEMS_EVENT_SHIFT_OFFSET, LAYER_OPEN_DEPTH, LAYER_PLACE_DEPTH, MENU_ANSWER_REVISION_OFFSET,
         MENU_CHOSEN_ITEM_OFFSET, MENU_CHOSEN_WIRE_END, MENU_CLOSED_ITEM_OFFSET,
         MENU_CLOSED_OUTCOME_OFFSET, MENU_CLOSED_REFUSAL_OFFSET, MENU_CLOSED_WIRE_END,
-        MENU_TEXT_KIND_EMPTY, MENU_TEXT_REPLY_KIND_OFFSET, MENU_TEXT_REPLY_LEN_OFFSET,
-        MENU_TEXT_REPLY_TEXT_OFFSET, NAME_LIST_COUNT_OFFSET, NAME_LIST_NAMES_OFFSET,
-        OFFER_END_OPERATION_OFFSET, OPEN_LAYER_WIRE_LEN, OPEN_MENU_ANCHOR_OFFSET,
-        OPEN_MENU_MAX_WIRE_LEN, OPEN_MENU_MENU_OFFSET, PICKED_NAME_REPLY_TEXT_OFFSET,
-        PICK_NAME_LEN_OFFSET, PICK_NAME_OFFSET, PICK_PURPOSE_OFFSET, PICK_PURPOSE_OPEN,
-        PINCH_MODIFIERS_OFFSET, PINCH_PHASE_OFFSET, PLACE_LAYER_WIRE_LEN,
+        MENU_OWNER_OPEN_WIRE_LEN, MENU_TEXT_KIND_EMPTY, MENU_TEXT_REPLY_KIND_OFFSET,
+        MENU_TEXT_REPLY_LEN_OFFSET, MENU_TEXT_REPLY_TEXT_OFFSET, NAME_LIST_COUNT_OFFSET,
+        NAME_LIST_NAMES_OFFSET, OFFER_END_OPERATION_OFFSET, OPEN_LAYER_WIRE_LEN,
+        OPEN_MENU_ANCHOR_OFFSET, OPEN_MENU_MAX_WIRE_LEN, OPEN_MENU_MENU_OFFSET,
+        PICKED_NAME_REPLY_TEXT_OFFSET, PICK_NAME_LEN_OFFSET, PICK_NAME_OFFSET, PICK_PURPOSE_OFFSET,
+        PICK_PURPOSE_OPEN, PINCH_MODIFIERS_OFFSET, PINCH_PHASE_OFFSET, PLACE_LAYER_WIRE_LEN,
         POINTER_MOTION_MODIFIERS_OFFSET, POINTER_MOTION_TIME_OFFSET, PRESENT_RECT_LEN,
         PRESENT_WIRE_LEN, PREVIEW_EVENT_OUTCOME_OFFSET, PREVIEW_EVENT_SIZE_OFFSET,
         PREVIEW_EVENT_SUBJECT_OFFSET, PREVIEW_SCREENSAVER_LEN_OFFSET, QUERY_CURSOR_SETS_WIRE_LEN,
@@ -13433,16 +13578,16 @@ mod tests {
         SET_TITLE_LEN_OFFSET, SET_TITLE_TEXT_OFFSET, SET_TITLE_WIRE_LEN, SET_TOOLTIP_LEN_OFFSET,
         SET_TOOLTIP_REGION_OFFSET, SET_TOOLTIP_TEXT_OFFSET, SET_TOOLTIP_WIRE_LEN,
         SIZING_MAX_HEIGHT, SIZING_MAX_WIDTH, SIZING_MIN_HEIGHT, SIZING_MIN_WIDTH,
-        TAKE_APP_BAR_TEXT_WIRE_LEN, TAKE_MENU_TEXT_WIRE_LEN, TAKE_OPEN_TARGET_WIRE_LEN,
-        TITLED_MENU_ROWS, TITLED_MENU_ROW_COUNT, TITLED_MENU_TEXT_LEN, TITLED_MENU_TITLE_LEN,
-        TOOLTIP_TEXT_MAX, WALLPAPERS_REPLY_COUNT_OFFSET, WINDOW_BACKDROP_BLUR_MAX_PX,
-        WINDOW_CONNECT_REPLY_LEN, WINDOW_CURSOR_SETS_REPLY_MAX, WINDOW_DRAG_SPOT_REPLY_MAX,
-        WINDOW_DROP_TARGET_REPLY_MAX, WINDOW_ENDPOINT, WINDOW_EVENT_MAGIC, WINDOW_HANDLE_REPLY_LEN,
-        WINDOW_HAND_OVER_REPLY_LEN, WINDOW_ID_WIRE_LEN, WINDOW_MAX_FRAMES,
-        WINDOW_MENU_TEXT_REPLY_MAX, WINDOW_NOTIFY_SOURCES_REPLY_MAX,
-        WINDOW_OFFERED_ITEMS_REPLY_MAX, WINDOW_OPEN_TARGET_REPLY_MAX, WINDOW_PANE_NAME_MAX,
-        WINDOW_PICKED_NAME_REPLY_MAX, WINDOW_PREVIEW_MAX_SIDE, WINDOW_REQUEST_MAGIC,
-        WINDOW_TERRAIN_REPLY_MAX, WINDOW_TITLE_MAX, WINDOW_WALLPAPERS_REPLY_MAX,
+        TAKE_APP_BAR_TEXT_WIRE_LEN, TAKE_OPEN_TARGET_WIRE_LEN, TITLED_MENU_ROWS,
+        TITLED_MENU_ROW_COUNT, TITLED_MENU_TEXT_LEN, TITLED_MENU_TITLE_LEN, TOOLTIP_TEXT_MAX,
+        WALLPAPERS_REPLY_COUNT_OFFSET, WINDOW_BACKDROP_BLUR_MAX_PX, WINDOW_CONNECT_REPLY_LEN,
+        WINDOW_CURSOR_SETS_REPLY_MAX, WINDOW_DRAG_SPOT_REPLY_MAX, WINDOW_DROP_TARGET_REPLY_MAX,
+        WINDOW_ENDPOINT, WINDOW_EVENT_MAGIC, WINDOW_HANDLE_REPLY_LEN, WINDOW_HAND_OVER_REPLY_LEN,
+        WINDOW_ID_WIRE_LEN, WINDOW_MAX_FRAMES, WINDOW_MENU_TEXT_REPLY_MAX,
+        WINDOW_NOTIFY_SOURCES_REPLY_MAX, WINDOW_OFFERED_ITEMS_REPLY_MAX,
+        WINDOW_OPEN_TARGET_REPLY_MAX, WINDOW_PANE_NAME_MAX, WINDOW_PICKED_NAME_REPLY_MAX,
+        WINDOW_PREVIEW_MAX_SIDE, WINDOW_REQUEST_MAGIC, WINDOW_TERRAIN_REPLY_MAX, WINDOW_TITLE_MAX,
+        WINDOW_WALLPAPERS_REPLY_MAX,
     };
     use super::{
         DocumentsRefusal, ScrollAxis, ScrollBarPlace, ScrollBars, ScrollRequest, ScrollSpan,
@@ -13936,9 +14081,11 @@ mod tests {
     /// An open of `menu` for a window the caller owns, at [`sample_anchor`].
     fn opening(menu: &AppMenu) -> WindowRequest {
         WindowRequest::OpenMenu {
-            window_id: 3,
+            anchor: MenuAnchor::Window {
+                window_id: 3,
+                region: sample_anchor(),
+            },
             open_id: super::object_id(4, 5),
-            anchor: sample_anchor(),
             menu: *menu,
         }
     }
@@ -14263,6 +14410,11 @@ mod tests {
         visit(sample_present());
         visit(widest_present());
         visit(WindowRequest::Close { window_id: 9 });
+        visit(WindowRequest::RemoveHostedSlot { slot_id: 5 });
+        visit(WindowRequest::SetWindowSlot {
+            window_id: 9,
+            slot_id: 5,
+        });
         each_pick_request(&mut visit);
         each_landing_request(&mut visit);
         visit(WindowRequest::Resize {
@@ -14641,8 +14793,11 @@ mod tests {
         let titled = sample_titled_menu();
         assert_eq!(titled.title(), "Edit");
         let request = opening(&titled);
-        let Ok(WindowRequest::OpenMenu { menu, anchor, .. }) =
-            WindowRequest::from_bytes(&request.frame())
+        let Ok(WindowRequest::OpenMenu {
+            menu,
+            anchor: MenuAnchor::Window { region: anchor, .. },
+            ..
+        }) = WindowRequest::from_bytes(&request.frame())
         else {
             panic!("an open round-trips");
         };
@@ -14800,7 +14955,7 @@ mod tests {
     #[test]
     fn a_kept_choice_names_its_open_rows_and_row_and_fails_closed() {
         let event = WindowEvent::MenuChosen {
-            window_id: 4,
+            owner: MenuOwner::Window(4),
             open_id: 11,
             revision: u32::MAX,
             item: AppMenuItemId::new(7).expect("a valid id"),
@@ -14843,7 +14998,7 @@ mod tests {
     fn a_restate_carries_the_block_an_open_does_and_round_trips() {
         let menu = kept_menu();
         let restate = WindowRequest::RestateMenu {
-            window_id: 4,
+            owner: MenuOwner::Window(4),
             open_id: 11,
             revision: 0x0102_0304,
             menu,
@@ -14853,9 +15008,11 @@ mod tests {
         assert_eq!(frame.len(), restate.wire_len());
         assert_eq!(read_u32(&frame, RESTATE_MENU_REVISION_OFFSET), 0x0102_0304);
         let open = WindowRequest::OpenMenu {
-            window_id: 4,
+            anchor: MenuAnchor::Window {
+                window_id: 4,
+                region: WindowRegion::new(0, 0, 1, 1).expect("a region"),
+            },
             open_id: 11,
-            anchor: WindowRegion::new(0, 0, 1, 1).expect("a region"),
             menu,
         }
         .frame();
@@ -14877,7 +15034,7 @@ mod tests {
         put_u64(&mut nameless, RESTATE_MENU_ID_OFFSET, 0);
         assert_eq!(WindowRequest::from_bytes(&nameless), Err(Errno::OutOfRange));
         let empty = WindowRequest::RestateMenu {
-            window_id: 4,
+            owner: MenuOwner::Window(4),
             open_id: 11,
             revision: 1,
             menu: AppMenu::EMPTY,
@@ -14914,9 +15071,11 @@ mod tests {
             "its choice is the field"
         );
         let open = WindowRequest::OpenMenu {
-            window_id: 4,
+            anchor: MenuAnchor::Window {
+                window_id: 4,
+                region: WindowRegion::new(0, 0, 1, 1).expect("a region"),
+            },
             open_id: 11,
-            anchor: WindowRegion::new(0, 0, 1, 1).expect("a region"),
             menu: kept_menu(),
         }
         .frame();
@@ -14955,7 +15114,7 @@ mod tests {
         ];
         for (outcome, revision) in outcomes.into_iter().zip([0, 1, 2, 3, 4, u32::MAX]) {
             let event = WindowEvent::MenuClosed {
-                window_id: 4,
+                owner: MenuOwner::Window(4),
                 open_id: 11,
                 revision,
                 outcome,
@@ -14969,7 +15128,7 @@ mod tests {
         }
 
         let base = WindowEvent::MenuClosed {
-            window_id: 4,
+            owner: MenuOwner::Window(4),
             open_id: 11,
             revision: 0,
             outcome: MenuOutcome::Chosen(AppMenuItemId::new(7).expect("a valid id")),
@@ -15268,7 +15427,7 @@ mod tests {
         };
         let mut symbols = back.rows().map(|(row, _)| match row {
             AppMenuRowView::Submenu { symbol, .. } => Some(symbol),
-            AppMenuRowView::Item(item) => Some(item.symbol),
+            AppMenuRowView::Item(item) => item.symbol,
             AppMenuRowView::Separator | AppMenuRowView::Info => None,
         });
         assert_eq!(symbols.next(), Some(Some(AppMenuSymbol::Display)));
@@ -15277,7 +15436,9 @@ mod tests {
     }
 
     /// A row that states a function must name one the vocabulary holds, and a
-    /// row that states none must carry zero, so a row has one encoding.
+    /// row that states none must carry zero, so a row has one encoding. A
+    /// chooseable row stating zero states no function: the engine admits it
+    /// only from a host.
     #[test]
     fn a_function_out_of_place_or_past_the_vocabulary_is_refused() {
         let mut menu = AppMenu::titled(label("Files"));
@@ -15301,7 +15462,7 @@ mod tests {
         let symbol_at = |record: usize| {
             OPEN_MENU_ROWS_OFFSET + record * APP_MENU_ROW_WIRE_LEN + APP_MENU_ROW_SYMBOL_OFFSET
         };
-        for (record, refused) in [(0, 0), (0, past), (1, 0), (1, past), (2, 1), (3, 1)] {
+        for (record, refused) in [(0, 0), (0, past), (1, past), (2, 1), (3, 1)] {
             let mut altered = frame;
             put_u16(&mut altered, symbol_at(record), refused);
             assert_eq!(
@@ -15314,6 +15475,16 @@ mod tests {
             WindowRequest::from_bytes(&frame).is_ok(),
             "the frame itself decodes"
         );
+        let mut unstated = frame;
+        put_u16(&mut unstated, symbol_at(1), 0);
+        let Ok(WindowRequest::OpenMenu { menu, .. }) = WindowRequest::from_bytes(&unstated) else {
+            panic!("a row stating no function decodes");
+        };
+        assert!(!menu.states_every_function());
+        assert!(matches!(
+            menu.rows().nth(1),
+            Some((AppMenuRowView::Item(item), None)) if item.symbol.is_none()
+        ));
     }
 
     /// A quick-entry field's opening selection lies on its text's character
@@ -15559,10 +15730,10 @@ mod tests {
     #[test]
     fn taking_menu_text_names_its_open_and_answers_once() {
         let request = WindowRequest::TakeMenuText {
-            window_id: 3,
+            owner: MenuOwner::Window(3),
             open_id: 11,
         };
-        assert_eq!(request.wire_len(), TAKE_MENU_TEXT_WIRE_LEN);
+        assert_eq!(request.wire_len(), MENU_OWNER_OPEN_WIRE_LEN);
         let frame = request.frame();
         assert_eq!(WindowRequest::from_bytes(&frame), Ok(request));
 
@@ -15575,11 +15746,11 @@ mod tests {
         // A frame one byte either side of the operation's own length is
         // truncation and a smuggled field.
         assert_eq!(
-            WindowRequest::from_bytes(&frame[..TAKE_MENU_TEXT_WIRE_LEN - 1]),
+            WindowRequest::from_bytes(&frame[..MENU_OWNER_OPEN_WIRE_LEN - 1]),
             Err(Errno::BufferTooSmall)
         );
-        let mut smuggled = [0u8; TAKE_MENU_TEXT_WIRE_LEN + 1];
-        smuggled[..TAKE_MENU_TEXT_WIRE_LEN].copy_from_slice(&frame);
+        let mut smuggled = [0u8; MENU_OWNER_OPEN_WIRE_LEN + 1];
+        smuggled[..MENU_OWNER_OPEN_WIRE_LEN].copy_from_slice(&frame);
         assert_eq!(WindowRequest::from_bytes(&smuggled), Err(Errno::BadMagic));
     }
 

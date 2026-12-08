@@ -51,6 +51,8 @@ tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
 tairix-writeback = { path = "../../../lib/writeback", version = "=0.0.0" }
 # BLAKE2sp, the hash a RAR 5 member may be checked by in place of its CRC.
 tairix-crypto = { path = "../../../lib/crypto", version = "=0.0.0" }
+# The pressure policy the places a read resumes from are held to.
+tairix-reclaim = { path = "../../../lib/reclaim", version = "=0.0.0" }
 
 [dev-dependencies]
 # The wall clock a test stamps a member's write with.
@@ -62,8 +64,6 @@ tairix-fuzzseed = { path = "../../../tests/fuzzseed", version = "=0.0.0" }
 tairix-test-archive-image = { path = "../../../tests/integration/archive_image", version = "=0.0.0" }
 # The archive attachment in memory the tests serve archives through.
 tairix-fsserve = { path = "../../../lib/fsserve", version = "=0.0.0", features = ["test-util"] }
-# The memory gauge a test's write-back budget reads.
-tairix-reclaim = { path = "../../../lib/reclaim", version = "=0.0.0" }
 # The settable host a commit's window is driven through.
 tairix-writeback = { path = "../../../lib/writeback", version = "=0.0.0", features = ["test-util"] }
 

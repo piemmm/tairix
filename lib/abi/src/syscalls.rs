@@ -2125,7 +2125,9 @@ pub const SYSCALLS: &[SyscallSpec] = &[
             AbiType::Unit,
             AbiType::Unit,
         ],
-        ret: AbiType::Errno,
+        // `0` for a volume taken down, `VOLUME_LEFT_IN_USE` for one an idle
+        // detach left as it was.
+        ret: AbiType::I32,
         // The retraction half of `volume_attach`, `fsserve_attach` and
         // `image_attach`. The principal a network or disk-image volume was
         // attached for may detach it, and the user at the seat a removable

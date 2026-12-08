@@ -318,6 +318,7 @@ const NOTING: crate::output::VduDrivers = crate::output::VduDrivers {
     monitor: |_| 0,
     set_monitor: |_, _| {},
     origin: |_| (0, 0),
+    place: crate::output::no_place,
     routines: &[],
     vectors: &[],
 };

@@ -1,6 +1,7 @@
 //! Host tests of one seat wake's drain: who receives each queued event, and
 //! what is left queued for the next holder.
 
+use crate::tests::MENU_CLIENT;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec;
@@ -8,6 +9,7 @@ use alloc::vec::Vec;
 
 use tairix_abi::input::{KeyInput, KeyValue, Modifiers as AbiModifiers, NamedKeyCode, PhysicalKey};
 use tairix_abi::time::Duration64;
+use tairix_abi::window_ipc::MenuOwner;
 use tairix_abi::window_ipc::{
     AppBarClick, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuRow, AppMenuSymbol,
     BundleRunPath, DocumentName, DragItems, DropTarget,
@@ -825,8 +827,9 @@ fn a_clipboard_chord_reaches_a_chains_open_entry_field() {
     };
     desk.menu
         .open(
-            ChainOwner::Window {
-                window_id: 1,
+            ChainOwner::App {
+                client: MENU_CLIENT,
+                owner: MenuOwner::Window(1),
                 open_id: 7,
                 revision: tairix_abi::window_ipc::MENU_OPEN_REVISION,
             },

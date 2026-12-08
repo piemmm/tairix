@@ -2346,10 +2346,12 @@ pub fn volume_attach(request: &[u8]) -> i64 {
 /// [`VolumeDetachRequest`](tairix_abi::volume::VolumeDetachRequest) lists,
 /// rather than discarding uncommitted data; a force detach retracts the
 /// volume anyway, deliberately discarding the retained set with its own
-/// audit event; a lost detach forces only a volume recorded lost. Returns
-/// `0` on success or `-errno`.
+/// audit event; a lost detach forces only a volume recorded lost, and an
+/// idle one leaves a volume still in use as it is. Returns `0` for a volume
+/// taken down, [`VOLUME_LEFT_IN_USE`](tairix_abi::volume::VOLUME_LEFT_IN_USE)
+/// for one an idle detach left, or `-errno`.
 #[must_use]
-#[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 errno-result encoding (0, else -errno).
+#[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 result encoding (0 or VOLUME_LEFT_IN_USE, else -errno).
 pub fn volume_detach(request: &[u8]) -> i64 {
     let ptr = request.as_ptr() as usize as u64;
     // SAFETY: `raw_syscall` is always safe to invoke; the kernel validates
@@ -2684,6 +2686,23 @@ pub fn image_attach(
     ImageAttachReply::decode(reply.get(..answered).ok_or(Errno::OutOfRange)?)
 }
 
+/// An image's file opened through `at` as `access` asks, read-write where
+/// possible only where `may_write` says the caller may write it.
+fn open_image(
+    access: tairix_abi::imageattach::ImageAccess,
+    at: &dyn Fn(OpenFlags) -> Result<File, Errno>,
+    may_write: &dyn Fn() -> bool,
+) -> Result<File, Errno> {
+    use tairix_abi::imageattach::ImageAccess;
+    match access {
+        ImageAccess::ReadOnly => at(OpenFlags::READ),
+        ImageAccess::WritableWherePossible => {
+            writable_else_readable(true, may_write, at).map(|(file, _)| file)
+        }
+        ImageAccess::Writable => at(OpenFlags::READ.union(OpenFlags::WRITE)),
+    }
+}
+
 /// Attach the volume the disk image or archive at `path` holds, as `attach`
 /// asks ([`image_attach`]), the file opened as its access asks: read-only,
 /// read-write where the caller may write it, or read-write. An attach that
@@ -2700,26 +2719,30 @@ pub fn image_attach_path(
     attach: &tairix_abi::imageattach::ImageAttach<'_>,
 ) -> Result<tairix_abi::imageattach::ImageAttachReply, Errno> {
     use tairix_abi::imageattach::{ImageAccess, ImageAttach};
-    let open = |at: &dyn Fn(OpenFlags) -> Result<File, Errno>| match attach.access {
-        ImageAccess::ReadOnly => at(OpenFlags::READ),
-        ImageAccess::WritableWherePossible => {
-            writable_else_readable(true, at).map(|(file, _)| file)
-        }
-        ImageAccess::Writable => at(OpenFlags::READ.union(OpenFlags::WRITE)),
-    };
     let placed = match attach.access {
         ImageAccess::ReadOnly => None,
         ImageAccess::WritableWherePossible | ImageAccess::Writable => image_directory(path),
     };
     let Some((dir, canonical)) = placed else {
-        let file = open(&|flags| File::open(path, flags).map_err(Errno::from_syscall))?;
+        let file = open_image(
+            attach.access,
+            &|flags| File::open(path, flags).map_err(Errno::from_syscall),
+            &|| access(path, Access::WRITE, AtFlags::empty()).is_ok(),
+        )?;
         return image_attach(file.fd(), attach, None);
     };
     let leaf = tairix_path::leaf_name(&canonical);
-    let file = open(&|flags| {
-        dir.open_file(leaf.as_bytes(), flags.union(OpenFlags::NO_FOLLOW))
-            .map_err(Errno::from_syscall)
-    })?;
+    let file = open_image(
+        attach.access,
+        &|flags| {
+            dir.open_file(leaf.as_bytes(), flags.union(OpenFlags::NO_FOLLOW))
+                .map_err(Errno::from_syscall)
+        },
+        &|| {
+            dir.access(leaf.as_bytes(), Access::WRITE, AtFlags::NO_FOLLOW)
+                .is_ok()
+        },
+    )?;
     let named = ImageAttach {
         file_name: Some(leaf),
         ..*attach
@@ -7409,6 +7432,12 @@ pub fn fs_lock_query(
         .map_err(Errno::to_syscall)
 }
 
+/// Whether `target` is spelled as a resource reference, which the resource
+/// resolver answers rather than the filesystem.
+fn names_resource(target: &[u8]) -> bool {
+    core::str::from_utf8(target).is_ok_and(tairix_resref::names_resource_reference)
+}
+
 /// An open file or directory handle: an owned descriptor that issues
 /// [`fs_close`] when dropped, so a handle is never leaked.
 ///
@@ -7425,12 +7454,14 @@ pub struct File {
 }
 
 /// [`File::open_preferring_write`]'s rule over `open`: the handle, and whether
-/// it is writable.
+/// it is writable. A write open is tried only where `may_write` says it
+/// would be allowed.
 fn writable_else_readable<F>(
     write: bool,
+    may_write: impl FnOnce() -> bool,
     mut open: impl FnMut(OpenFlags) -> Result<F, Errno>,
 ) -> Result<(F, bool), Errno> {
-    if write {
+    if write && may_write() {
         match open(OpenFlags::READ.union(OpenFlags::WRITE)) {
             Ok(file) => return Ok((file, true)),
             Err(Errno::PermissionDenied | Errno::ReadOnly) => {}
@@ -7497,14 +7528,18 @@ impl File {
     /// Open the named `target` read-write when `write` asks it and the caller
     /// may write it, read-only otherwise, answering whether it is open
     /// read-write: a file the caller may only read, or one on a read-only
-    /// volume, is still theirs to read.
+    /// volume, is still theirs to read. Whether a file may be written is asked
+    /// first, so neither costs a write open the kernel refuses; a resource
+    /// reference is left to its resolver's answer to the open.
     ///
     /// # Errors
     ///
     /// The kernel's refusal to open `target` read-only, or any refusal of the
     /// read-write open but those two.
     pub fn open_preferring_write(target: &[u8], write: bool) -> Result<(Self, bool), Errno> {
-        writable_else_readable(write, |flags| {
+        let may_write =
+            || names_resource(target) || access(target, Access::WRITE, AtFlags::empty()).is_ok();
+        writable_else_readable(write, may_write, |flags| {
             Self::open(target, flags).map_err(Errno::from_syscall)
         })
     }
@@ -7512,7 +7547,7 @@ impl File {
     /// The one routing of a name between the filesystem and the resource
     /// resolver, for an open and a create alike.
     fn open_named(target: &[u8], flags: OpenFlags, mode: u32) -> Result<Self, i64> {
-        if core::str::from_utf8(target).is_ok_and(tairix_resref::names_resource_reference) {
+        if names_resource(target) {
             return Self::open_resource(target, flags);
         }
         Self::from_open_result(fs_open(target, flags, mode))
@@ -8751,35 +8786,51 @@ macro_rules! entry {
 
 #[cfg(test)]
 mod tests {
-    /// Open under `refusal` for a read-write ask, recording each ask's flags.
+    /// Open under `refusal` for a read-write ask the caller may make, as
+    /// `may_write` says, recording each ask's flags.
     fn preferring_write(
-        write: bool,
+        (write, may_write): (bool, bool),
         refusal: Option<Errno>,
     ) -> (Result<bool, Errno>, alloc::vec::Vec<OpenFlags>) {
         let mut asked = alloc::vec::Vec::new();
-        let opened = super::writable_else_readable(write, |flags| {
-            asked.push(flags);
-            match refusal {
-                Some(err) if flags.contains(OpenFlags::WRITE) => Err(err),
-                _ => Ok(()),
-            }
-        });
+        let opened = super::writable_else_readable(
+            write,
+            || may_write,
+            |flags| {
+                asked.push(flags);
+                match refusal {
+                    Some(err) if flags.contains(OpenFlags::WRITE) => Err(err),
+                    _ => Ok(()),
+                }
+            },
+        );
         (opened.map(|((), writable)| writable), asked)
     }
 
     #[test]
     fn a_file_is_opened_read_write_where_the_caller_may_write_it() {
-        let (writable, asked) = preferring_write(true, None);
+        let (writable, asked) = preferring_write((true, true), None);
         assert_eq!(writable, Ok(true));
         assert_eq!(asked, [OpenFlags::READ.union(OpenFlags::WRITE)]);
     }
 
-    /// A file the caller may only read, and one on a read-only volume — every
-    /// picture `/System` ships — are still opened to read.
+    /// Regression: a file the caller may only read, and one on a read-only
+    /// volume — every picture `/System` ships — are opened to read without
+    /// first asking to write, which the kernel refused and audited as a
+    /// rejection.
     #[test]
-    fn a_file_the_caller_may_not_write_is_opened_read_only() {
+    fn a_file_the_caller_may_not_write_is_opened_read_only_unasked() {
+        let (writable, asked) = preferring_write((true, false), None);
+        assert_eq!(writable, Ok(false));
+        assert_eq!(asked, [OpenFlags::READ]);
+    }
+
+    /// One the caller lost the right to write since it asked is still opened
+    /// to read.
+    #[test]
+    fn a_write_refused_after_all_still_opens_the_file_read_only() {
         for refusal in [Errno::PermissionDenied, Errno::ReadOnly] {
-            let (writable, asked) = preferring_write(true, Some(refusal));
+            let (writable, asked) = preferring_write((true, true), Some(refusal));
             assert_eq!(writable, Ok(false), "{refusal:?}");
             assert_eq!(
                 asked,
@@ -8790,10 +8841,10 @@ mod tests {
 
     #[test]
     fn any_other_refusal_ends_the_open_and_a_reader_never_asks_to_write() {
-        let (writable, asked) = preferring_write(true, Some(Errno::NotFound));
+        let (writable, asked) = preferring_write((true, true), Some(Errno::NotFound));
         assert_eq!(writable, Err(Errno::NotFound));
         assert_eq!(asked.len(), 1, "no read-only retry for a missing file");
-        let (writable, asked) = preferring_write(false, Some(Errno::PermissionDenied));
+        let (writable, asked) = preferring_write((false, true), Some(Errno::PermissionDenied));
         assert_eq!(writable, Ok(false));
         assert_eq!(asked, [OpenFlags::READ]);
     }

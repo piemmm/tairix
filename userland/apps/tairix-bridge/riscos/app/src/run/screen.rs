@@ -9,6 +9,7 @@ use alloc::string::String;
 
 use tairix_abi::driver::display::{DamageList, DamageRect, DisplayMode, MAX_DAMAGE_RECTS};
 use tairix_abi::input::PointerButtonCode;
+use tairix_abi::window_ipc::MenuAnchor;
 use tairix_abi::window_ipc::{
     CursorShape, KeyboardMode, PointerAction, ViewFilter, WindowEvent, WindowRegion,
     WindowSizeState, WindowSizing, WindowView,
@@ -485,8 +486,15 @@ impl ScreenWindow {
             return;
         };
         let below = anchor.origin.y + i32::try_from(anchor.height).unwrap_or(0);
-        let opened = WindowRegion::new(anchor.origin.x, below, 0, 0)
-            .and_then(|at| client.open_menu(self.id(), at, &rows));
+        let opened = WindowRegion::new(anchor.origin.x, below, 0, 0).and_then(|at| {
+            client.open_menu(
+                MenuAnchor::Window {
+                    window_id: self.id(),
+                    region: at,
+                },
+                &rows,
+            )
+        });
         match opened {
             Ok(open) => self.menu = Some(Followed::new(open, (), rows)),
             Err(err) => app::report(

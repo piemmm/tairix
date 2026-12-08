@@ -51,6 +51,7 @@ fn shape(os: &mut Os<'_>, mode: u32) -> Result<Option<[u32; 5]>, Fail> {
 pub(crate) fn follow_desktop_screen(os: &mut Os<'_>, task: u32) -> Result<(), Fail> {
     let now = os.desktop_screen();
     if crate::with(os, |wimp| core::mem::replace(&mut wimp.screen_seen, now))? != now {
+        crate::with(os, |wimp| wimp.icon_bar.follow(&now))?;
         let mut open = Vec::new();
         let listed = crate::with(os, |wimp| {
             wimp.windows

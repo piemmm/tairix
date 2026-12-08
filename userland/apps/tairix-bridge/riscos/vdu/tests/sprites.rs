@@ -1063,6 +1063,79 @@ fn a_transformed_plot_into_a_sprite_draws_in_the_sprite_s_pixels() {
     }
 }
 
+/// A sprite placed on the screen takes the screen's coordinates: a plot at
+/// the origin, moved to where the sprite is placed, lands at its corner.
+#[test]
+fn a_transformed_plot_into_a_placed_sprite_draws_at_the_screen_s_coordinates() {
+    let mut session = with_area();
+    make(&mut session, b"e", 4, 2, 28, false);
+    make(&mut session, b"d", 8, 8, 28, false);
+    for (x, y, colour) in [(0, 0, 5), (3, 0, 9), (0, 1, 17), (3, 1, 33)] {
+        put_name(&mut session, NAME, b"e");
+        op(&mut session, [USER + 42, AREA, NAME, x, y, colour, 0, 0]).expect("written");
+    }
+    put_name(&mut session, NAME, b"d");
+    op(&mut session, [USER + 60, AREA, NAME, 0, 0, 0, 0, 0]).expect("switched");
+    session
+        .kernel
+        .os()
+        .place_output((400, 300))
+        .expect("placed");
+    vdu(&mut session, &[29, 0x90, 1, 0x2C, 1]).expect("the origin at 400, 300");
+    put_name(&mut session, OTHER_NAME, b"e");
+    op(&mut session, [USER + 56, AREA, OTHER_NAME, 0, 0, 0, 0, 0]).expect("plotted with no matrix");
+    op(&mut session, [60, 0, 0, 0, 0, 0, 0, 0]).expect("back to the screen");
+    let pixel = |session: &mut Session, name: &[u8], x: u32, y: u32| {
+        put_name(session, NAME, name);
+        let regs = op(session, [USER + 41, AREA, NAME, x, y, 0, 0, 0]).expect("read");
+        (regs.r[5], regs.r[6])
+    };
+    for (x, y) in [(0, 0), (3, 0), (0, 1), (3, 1), (1, 1)] {
+        assert_eq!(
+            pixel(&mut session, b"d", x, y),
+            pixel(&mut session, b"e", x, y),
+            "pixel {x},{y}"
+        );
+    }
+}
+
+/// A path Draw fills into a sprite placed on the screen is filled at the
+/// screen's coordinates: a square at the origin, moved to where the sprite
+/// is placed, fills the sprite's corner.
+#[test]
+fn a_fill_into_a_placed_sprite_lands_at_the_screen_s_coordinates() {
+    const PATH: u32 = 0x9200;
+    let mut session = with_area();
+    make(&mut session, b"d", 8, 8, 28, false);
+    put_name(&mut session, NAME, b"d");
+    op(&mut session, [USER + 60, AREA, NAME, 0, 0, 0, 0, 0]).expect("switched");
+    session
+        .kernel
+        .os()
+        .place_output((400, 300))
+        .expect("placed");
+    vdu(&mut session, &[29, 0x90, 1, 0x2C, 1, 18, 0, 3]).expect("the origin and colour 3");
+    // Four pixels each way, in Draw's 256ths of an OS unit.
+    let side = 8 * 256;
+    let path: [i32; 14] = [2, 0, 0, 8, side, 0, 8, side, side, 8, 0, side, 5, 0];
+    common::write_words(&mut session, PATH, &path.map(i32::cast_unsigned));
+    call(
+        &mut session,
+        tairix_riscos_kernel::swi::draw::FILL,
+        &[PATH, 0, 0, 0],
+    )
+    .expect("filled");
+    op(&mut session, [60, 0, 0, 0, 0, 0, 0, 0]).expect("back to the screen");
+    let mut colour = |x: u32, y: u32| {
+        put_name(&mut session, NAME, b"d");
+        op(&mut session, [USER + 41, AREA, NAME, x, y, 0, 0, 0])
+            .expect("read")
+            .r[5]
+    };
+    assert_eq!(colour(1, 1), 3, "the square at the sprite's corner");
+    assert_eq!(colour(6, 6), 0, "and nothing past it");
+}
+
 #[test]
 fn the_kernel_s_plots_refuse_an_alpha_mask_they_would_use() {
     let mut session = with_area();

@@ -3350,9 +3350,14 @@ probed doing with one task and with two.
   graphics window set to it, a redraw's rectangle cleared to the work area's
   colour, the post-rectangle filter told, the task given it; then, at its
   next `Wimp_GetRectangle`, the window's icons drawn over what the task drew
-  and the post-icon filter told. A window that redraws itself is drawn so by
-  the Wimp alone. A window closed, deleted or resized within its own redraw
-  ends the loop.
+  and the post-icon filter told. The surface is placed where its window
+  shows on the virtual screen, so a task draws at the screen's own
+  coordinates whatever it draws with — a plot from the graphics origin, a
+  paint or caret the origin does not move, a sprite, a Draw path — and what
+  it reads back, the origin, the graphics window and cursor points in
+  pixels and the mode variables, is the screen's. A window that redraws
+  itself is drawn so by the Wimp alone. A window closed, deleted or resized
+  within its own redraw ends the loop.
 - **Icons** are drawn as RISC OS 5.30 draws them on a deep desktop.
   - Colours. Each Wimp colour is drawn with its guns' four bits repeated
     into eight.
@@ -3459,6 +3464,33 @@ probed doing with one task and with two.
   `Wimp_SetColourMapping` sets the Wimp's colours and those a sprite of no
   palette is shown in; `Wimp_TextOp` measures, paints, splits and cuts
   short the desktop font's text.
+- **The icon bar** is the Window Manager's own window, every task's
+  icon-bar icons numbered in its one list as a window's icons are, laid out
+  as genuine RISC OS 5.30 laid them out (RO43.1): `Wimp_CreateIcon`'s -1 at
+  the right side's left end, -2 at the left side's right end, -3 and -4
+  beside icon R0 at its priority, refused "Illegal icon handle" (&2A1) where
+  it names none, and -5 to -8 at priority R0 scanning from either end of
+  either side — the higher priority further left on the left side, further
+  right on the right. Each side is laid out again whenever it gains or loses
+  an icon: the left from 16 OS units in, the right up to 16 from the end, 16
+  apart, each icon as wide as its box was last given, its height kept;
+  `Wimp_ResizeIcon` gives a box as it stands until then. Where the sides
+  would come within 64 of each other, the side that changed spills away and
+  the other stays where it stands. `Wimp_GetWindowState`, `GetWindowInfo`
+  and `GetWindowOutline` of -2 or the bar's own handle answer an unscrolled
+  bar along the screen's foot, 134 high, behind the backmost window; -1
+  names no window there. The icon calls take -1, -2 or the bar's handle;
+  `Wimp_CreateIcon` of the bar's handle is refused "Access to window
+  denied" (&29B); `Wimp_WhichIcon` lists the caller's own icons alone. The
+  bar is never shown: each icon is drawn at its task's poll, where its
+  indirected text and sprite name are, over black and over white, the
+  difference its coverage, into a premultiplied picture of at most 256
+  pixels each way about its middle, with its text as its label (RO43.2); a
+  change, a resize, `Wimp_SetIconState`, `Wimp_ForceRedraw` of the bar or
+  the screen, and a change of the palette or the mode draw it again. A click
+  on its slot is given its task as `Mouse_Click` on window -2 at the icon's
+  middle, as its button type reports a click there — Menu whatever the
+  type, a radio icon chosen first.
 - **`Wimp_SetIconState`** draws its icon again whether or not its flags
   change, judged by the flags it leaves: one filled that needs no help is
   drawn at once, as a redraw draws its box, and its task asked nothing;
@@ -3508,10 +3540,33 @@ probed doing with one task and with two.
   furniture sizes in the look in use (11), a sprite file's name for the
   desktop's mode (13) and the slots in pages (15), as RISC OS 5.30 does; any
   other reason leaves every register as it was.
-- **The desktop's calls** not yet provided — the menus' (RO41), the
-  pointer's shape (RO34), and data transfer's and auto-scrolling (RO42) —
-  are refused, each naming itself; one past the chunk's last is out of
-  range.
+- **Menus** (RO41) are trees of menu blocks the task owns, each plate read
+  where it is as it is shown, as genuine RISC OS 5.30 was probed reading
+  them. `Wimp_CreateMenu` opens one at R2, R3 — a dialogue box where R1 is a
+  window's handle — and with R1 -1 closes the tree open; a tree its task makes
+  again keeps the plates it still shows, each read again. A plate is its
+  title and its rows to the one marked last, 256 at most, their text ending
+  at a byte below a space. A row reached whose child warns is
+  told its task as `Message_MenuWarning` — the child, its top left against
+  the plate's right edge level with the row, and the path — and
+  `Wimp_CreateSubMenu` hangs what the task gives; any other child is shown at
+  once, a menu block read or a dialogue box opened in front there. A row
+  chosen has a writable row's text written into its buffer first, then
+  `Menu_Selection` gives its path, `Wimp_GetPointerInfo` reading the button
+  it was chosen with as held until the pointer moves; the tree closes as its
+  task next polls unless made again first, with no message. A dismissal tells
+  its task `Message_MenusDeleted`, and so do a tree closed by
+  `Wimp_CreateMenu` -1 and another tree opened in its place where its task
+  has polled since making it. `Wimp_GetMenuState` gives the row reached on
+  each plate, -1 where none is, then -1; with R0 1, the plates before the
+  dialogue box R2 names; and -1 alone with no tree open. `Wimp_DecodeMenu`
+  writes the texts of the rows a list of selections chooses, joined by full
+  stops and ended by a return. A tree closes with its task, and a dialogue box
+  closed or deleted lets the plates from it go, closing the tree it is the
+  root of.
+- **The desktop's calls** not yet provided — the pointer's shape (RO34), and
+  data transfer's and auto-scrolling (RO42) — are refused, each naming
+  itself; one past the chunk's last is out of range.
 
 Its errors are numbered as RISC OS 5's where it gives them, and the
 refusal of a desktop call, which RISC OS never gives, takes the first number
@@ -4197,6 +4252,18 @@ nothing but its port to the front end and the ring in its share.
   busy context never keeps another's screen stale. What the context holds of
   its own, and what the shared areas hold, are told after each turn where
   they changed.
+- **The icon bar.** After each turn, where the Wimp's bar changed, each
+  icon drawn since it was told is told with its picture and label, each gone
+  is told gone — before its task's end — and the icons' order along the bar
+  is told where it changed, an icon's place apart from its picture so a new
+  icon sends no other's again.
+- **The menu.** After the windows, where the Wimp's menu changed, the tree
+  open is told whole — its opening, its top left, the click it answers and
+  each plate as its block holds it — once the windows it shows as dialogue
+  boxes have been told, a dialogue box the protocol carries no window for
+  left off it, and only where it differs from the one told; a tree gone is
+  told gone, before its task's end. What the user did with it is the desktop's
+  input, credited as the rest is and given the Wimp in its place among it.
 - **Relays.** One the kernel lets park leaves its context parked while
   others run, and its reply is given to the kernel when the context is next
   entered, which readies it. Any other waits in place: every command that
@@ -4235,8 +4302,13 @@ its screen and where the ring takes the next record; a cursor within its
 screen, and a pointer or an hourglass only over a screen described; a relay parked on only by
 a context parked on no other, and one waited for in place only while no other
 is; the boot's failures only from the boot's context, no more than a report
-keeps, and how many more were omitted once; and an end only of a context
-running. An event it refuses is
+keeps, and how many more were omitted once; an icon-bar icon only of a
+context running and numbered as the bar numbers them, its picture within its
+bound and premultiplied, its going only once shown, and the bar's order only
+of every icon shown, each once; a menu only of a context running, its
+dialogue boxes windows shown, and its going only once told; and an end only
+of a context running whose windows, icon-bar icons and menu have gone. An
+event it refuses is
 `Unbelievable`, with the reason the front end condemns the session with, and
 changes nothing. The room each event needs is held when the launch it follows
 is asked, so a refusal is only ever the worker's doing. The model asks a
@@ -4268,9 +4340,11 @@ reply longer than one carries as unanswered; and holds input past a context's
 credit in the emulators' shared queue (`tairix_machines::input`): motion run
 together and a pointer's place moved on, and a press refused below the places
 kept for releases dropped with its release, as a keyboard's own buffer
-overruns, so a key or button the guest saw go down always comes up. A command
-too large for any frame ends the session as the front end's own doing
-(`Why::Unframed`).
+overruns, so a key or button the guest saw go down always comes up — the
+desktop's with what the user did with the Wimp's menu in its place, sent only
+while a menu is told, and a pointer leaving a window with a button held
+taking a release's place. A command too large for any frame ends the session
+as the front end's own doing (`Why::Unframed`).
 
 ## The front end
 
@@ -4327,6 +4401,22 @@ font; the settings writer commits the settings.
   every window leaves it there; a click on the slot with none open opens the
   shared session's window again, and only Quit ends every session and the
   application.
+- **Menus.** A guest's menu is the desktop's chain
+  (`tairix_riscos_app::guestmenu`), followed once a pass of the window loop
+  however often it was told. It hangs from the slot of the icon clicked, from
+  the window clicked at the guest's top left, or else from its task's window
+  under that point or its task's slot; a chain the desktop cannot open closes
+  the tree. Its rows state no function and every one may be chosen with Adjust
+  and the chain kept up; ticked, shaded and dotted rows are a tick, a greyed
+  row and a rule. A row with a child gives it as the pointer reaches it — the
+  Wimp warning its task, or showing it — and a dialogue box under a row is
+  lent the chain as its window, which the session then leaves where the chain
+  puts it. A writable row is a quick-entry field, whose text goes with its
+  choice in RISC OS's Latin-1. A tree made again restates the plates that
+  changed. A tree whose root is a dialogue box shows as that window, and is
+  dismissed as it loses the focus or Escape is pressed in it. A plate holds
+  what one of the desktop's plates does, 32 rows: the rows past them are not
+  shown until plates scroll (RO35), which the session's window says once.
 - **A session's window** is the Task Manager's: each task with its slot and
   screen memory and whether it is paused or busy, the guest's RAM and what
   the shared areas hold, the newest eight of its notes — what a launch failed

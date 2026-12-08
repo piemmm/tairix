@@ -15,7 +15,9 @@ use tairix_abi::DriverError;
 use tairix_fuzzseed::Prng;
 
 use super::*;
-use crate::test_support::{contents, names, open, try_open, walk, MemoryAccess, MemoryAttachment};
+use crate::test_support::{
+    budget, budget_of, contents, names, open, prose, try_open, walk, MemoryAccess, MemoryAttachment,
+};
 
 /// `two.tar.gz`: `hello.txt` and `dir/notes,fff`, as GNU tar 1.35 wrote it
 /// and gzip 1.12 compressed it.
@@ -90,28 +92,6 @@ fn file_record() -> NodeSecurity {
     NodeSecurity::new(0o644, 1000, 100)
 }
 
-/// Text that compresses as text does: words drawn by a fixed generator.
-fn prose(len: usize) -> Vec<u8> {
-    const WORDS: [&[u8]; 8] = [
-        b"archive ",
-        b"member ",
-        b"stream ",
-        b"block ",
-        b"window ",
-        b"place ",
-        b"tar\n",
-        b"zip ",
-    ];
-    let mut rng = Prng::new(0x2545_f491_4f6c_dd1d);
-    let mut out = Vec::with_capacity(len + 8);
-    while out.len() < len {
-        out.extend_from_slice(WORDS[rng.below(WORDS.len())]);
-        out.push(rng.next_u8());
-    }
-    out.truncate(len);
-    out
-}
-
 #[test]
 fn gnu_tars_compressed_either_way_read_as_their_members() {
     for (archive, name, format) in [
@@ -178,7 +158,7 @@ fn written(packing: &Packing, plain: &[u8]) -> (Regions<MemoryAccess>, Stream) {
     let attachment = MemoryAttachment::new(&[], true, b"archive");
     let mut regions = Regions::new(attachment.access(), 0);
     let mut sink = Sink::new(&regions).unwrap();
-    let mut writer = Writer::new(packing, &mut sink).unwrap();
+    let mut writer = Writer::new(packing, &mut sink, budget()).unwrap();
     for piece in plain.chunks(7919) {
         writer.write(piece).unwrap();
     }
@@ -214,14 +194,14 @@ fn a_long_stream_reads_anywhere_through_the_places_its_writer_noted() {
     };
     let (regions, mut noted) = written(&gzip, &plain);
     assert!(
-        noted.index.points.len() >= 3,
+        noted.index.places.len() >= 3,
         "a place every four megabytes"
     );
     reads_anywhere(&regions, &mut noted, &plain);
     // A reader opening the same archive notes its own places as it decodes.
-    let mut opened = Stream::new(Compression::Gzip).unwrap();
+    let mut opened = Stream::new(Compression::Gzip, budget()).unwrap();
     assert_eq!(opened.measure(&regions).unwrap(), plain.len() as u64);
-    assert!(opened.index.points.len() >= 3);
+    assert!(opened.index.places.len() >= 3);
     reads_anywhere(&regions, &mut opened, &plain);
 }
 
@@ -229,41 +209,48 @@ fn a_long_stream_reads_anywhere_through_the_places_its_writer_noted() {
 fn a_bzip2_stream_reads_anywhere_from_each_block() {
     let plain = prose(1 << 20);
     let (regions, mut noted) = written(&Packing::Bzip2 { level: 1 }, &plain);
-    assert!(noted.index.points.len() >= 10, "every block is a place");
+    assert!(noted.index.places.len() >= 10, "every block is a place");
     reads_anywhere(&regions, &mut noted, &plain);
-    let mut opened = Stream::new(Compression::Bzip2).unwrap();
+    let mut opened = Stream::new(Compression::Bzip2, budget()).unwrap();
     assert_eq!(opened.measure(&regions).unwrap(), plain.len() as u64);
-    assert_eq!(opened.index.points.len(), noted.index.points.len());
+    assert_eq!(opened.index.places.len(), noted.index.places.len());
     reads_anywhere(&regions, &mut opened, &plain);
 }
 
 #[test]
-fn a_bounded_index_lets_every_other_place_go_and_widens_the_stretch() {
-    let mut index = Index::new(Compression::Bzip2).unwrap();
-    for block in 1..=(WINDOWLESS_POINTS as u64 * 2) {
-        index
-            .push(Point::Block {
-                decoded: block * 1000,
+fn a_stream_index_is_held_to_the_archives_share() {
+    // Room for 4096 places.
+    let budget = budget_of(16 * 4096 * core::mem::size_of::<Point>());
+    let mut index = Index::new(Compression::Bzip2, budget).unwrap();
+    for block in 1..=8192 {
+        index.push(Point::Block {
+            decoded: block * 1000,
+            mark: Mark::Bzip2 {
                 bit: block * 8000,
                 level: 1,
-            })
-            .unwrap();
+            },
+        });
+        assert!(index.places.bytes() <= budget.ceiling(), "at block {block}");
     }
-    assert!(index.points.len() <= WINDOWLESS_POINTS);
-    assert!(index.span >= 1000);
+    assert!(index.places.len() > 2048, "the share is used");
     assert_eq!(
-        index.points[0].decoded(),
+        index.places.nearest(999).unwrap().decoded(),
         0,
         "the stream's start is always a place"
     );
-    assert!(index
-        .points
-        .windows(2)
-        .all(|pair| pair[0].decoded() < pair[1].decoded()));
-    // A place no further on than the last is passed over.
-    let count = index.points.len();
-    index.push(Point::Head { decoded: 0, at: 0 }).unwrap();
-    assert_eq!(index.points.len(), count);
+    let decoded: Vec<u64> = index.places.iter().map(Point::decoded).collect();
+    assert!(
+        decoded.windows(2).all(|pair| pair[0] < pair[1]),
+        "kept in order, as the nearest place is found by"
+    );
+    assert!(
+        !index.places.due(index.places.last_decoded() + 1999),
+        "the span widened to what lies between the places kept"
+    );
+    // A header no further on than the last is passed over.
+    let count = index.places.len();
+    index.push(Point::Head { decoded: 0, at: 0 });
+    assert_eq!(index.places.len(), count);
 }
 
 #[test]
@@ -558,7 +545,7 @@ fn a_long_squash_file_reads_anywhere_from_each_clear_of_its_table() {
     let clears = |stream: &Stream| -> Vec<(u64, u64)> {
         stream
             .index
-            .points
+            .places
             .iter()
             .filter_map(|point| match point {
                 Point::Cleared { decoded, at } => Some((*decoded, *at)),
@@ -568,7 +555,7 @@ fn a_long_squash_file_reads_anywhere_from_each_clear_of_its_table() {
     };
     assert!(clears(&noted).len() >= 10, "every clear is a place");
     reads_anywhere(&regions, &mut noted, &plain);
-    let mut opened = Stream::new(Compression::Squash).unwrap();
+    let mut opened = Stream::new(Compression::Squash, budget()).unwrap();
     assert_eq!(opened.measure(&regions).unwrap(), plain.len() as u64);
     assert_eq!(
         clears(&opened),
@@ -587,14 +574,14 @@ fn a_stream_held_to_a_length_is_decoded_no_further_than_past_it() {
         exec: 0,
     };
     let (regions, _) = written(&Packing::Squash(header), &plain);
-    let mut opened = Stream::new(Compression::Squash).unwrap();
+    let mut opened = Stream::new(Compression::Squash, budget()).unwrap();
     assert_eq!(
         opened.measure_within(&regions, 1000).err(),
         Some(DriverError::MediumError)
     );
     let decoded = opened.cursor.as_ref().map_or(0, |cursor| cursor.decoded);
     assert!(decoded <= 1000 + CHUNK as u64, "stopped at {decoded}");
-    let mut whole = Stream::new(Compression::Squash).unwrap();
+    let mut whole = Stream::new(Compression::Squash, budget()).unwrap();
     assert_eq!(
         whole.measure_within(&regions, plain.len() as u64),
         Ok(plain.len() as u64),
@@ -607,4 +594,123 @@ fn noise(len: usize) -> Vec<u8> {
     let mut noise = vec![0; len];
     Prng::new(0x9E37_79B9_7F4A_7C15).fill(&mut noise);
     noise
+}
+
+/// A place the heap has no room to note is not noted, and the stream read
+/// it was noted for goes on.
+#[test]
+fn a_stream_place_without_room_fails_no_read() {
+    let plain = prose(9 << 20);
+    let gzip = Packing::Gzip {
+        name: None,
+        mtime: 0,
+    };
+    let (regions, _) = written(&gzip, &plain);
+    let mut opened = Stream::new(Compression::Gzip, budget()).unwrap();
+    let mut buf = vec![0u8; 5000];
+    assert_eq!(opened.read(&regions, 0, &mut buf).unwrap(), 5000);
+    let at = plain.len() - 5000;
+    let got =
+        tairix_fuzzseed::meter::refusing_after(0, || opened.read(&regions, at as u64, &mut buf));
+    assert_eq!(got, Ok(5000));
+    assert_eq!(&buf[..], &plain[at..]);
+    assert_eq!(opened.index.places.len(), 1, "no place was noted");
+}
+
+/// Pressure that takes derived state leaves a stream its start and no
+/// decoder, and once it passes a read notes the places it passes again.
+#[test]
+fn a_streams_places_taken_by_pressure_are_noted_again_once_it_passes() {
+    use tairix_reclaim::{PressureBand, ReportedPressure};
+    static GAUGE: ReportedPressure = ReportedPressure::unknown();
+    GAUGE.report(PressureBand::Normal);
+    let plain = prose(9 << 20);
+    let gzip = Packing::Gzip {
+        name: None,
+        mtime: 0,
+    };
+    let (regions, _) = written(&gzip, &plain);
+    let budget = PlaceBudget::new(tairix_fsserve::WritebackBudget {
+        backing: 1 << 30,
+        gauge: &GAUGE,
+    });
+    let mut opened = Stream::new(Compression::Gzip, budget).unwrap();
+    assert_eq!(opened.measure(&regions).unwrap(), plain.len() as u64);
+    let noted = opened.index.places.len();
+    assert!(noted >= 3, "a place every four megabytes");
+    GAUGE.report(PressureBand::Moderate);
+    opened.relieve();
+    assert_eq!(opened.index.places.len(), 1, "only the start is kept");
+    assert!(opened.cursor.is_none(), "and no decoder");
+    let at = plain.len() - 5000;
+    let mut buf = vec![0u8; 5000];
+    assert_eq!(opened.read(&regions, 0, &mut buf), Ok(5000));
+    let (read, metering) =
+        tairix_fuzzseed::meter::metered(|| opened.read(&regions, at as u64, &mut buf));
+    assert_eq!(read, Ok(5000));
+    assert_eq!(&buf[..], &plain[at..]);
+    assert_eq!(metering.allocations, 0, "no window is copied for a place");
+    assert_eq!(opened.index.places.len(), 1, "nothing noted under pressure");
+    GAUGE.report(PressureBand::Normal);
+    assert_eq!(opened.read(&regions, at as u64, &mut buf), Ok(5000));
+    assert_eq!(&buf[..], &plain[at..]);
+    assert_eq!(
+        opened.index.places.len(),
+        noted,
+        "a read notes again the places it passes"
+    );
+}
+
+/// A stream's index the heap has no room to grow is not grown, and the read
+/// goes on: a bzip2 block's place holds nothing beyond the index's room.
+#[test]
+fn a_stream_index_without_room_to_grow_fails_no_read() {
+    let plain = prose(1 << 20);
+    let (regions, _) = written(&Packing::Bzip2 { level: 1 }, &plain);
+    let mut opened = Stream::new(Compression::Bzip2, budget()).unwrap();
+    let mut buf = vec![0u8; 5000];
+    assert_eq!(opened.read(&regions, 0, &mut buf).unwrap(), 5000);
+    let at = plain.len() - 5000;
+    let got =
+        tairix_fuzzseed::meter::refusing_after(0, || opened.read(&regions, at as u64, &mut buf));
+    assert_eq!(got, Ok(5000));
+    assert_eq!(&buf[..], &plain[at..]);
+    assert_eq!(opened.index.places.len(), 1, "no place was noted");
+}
+
+/// A writer that cannot have a place's checkpoint writes on without the
+/// place, and the stream it writes reads all the same.
+#[test]
+fn a_writer_place_without_room_fails_no_write() {
+    let plain = prose(9 << 20);
+    let attachment = MemoryAttachment::new(&[], true, b"archive");
+    let mut regions = Regions::new(attachment.access(), 0);
+    // Room for the whole stream had first, so writing it asks the heap for
+    // nothing.
+    regions
+        .write(tairix_abi::volume::ARCHIVE_NEXT, 0, &vec![0; 16 << 20])
+        .unwrap();
+    let mut sink = Sink::new(&regions).unwrap();
+    let gzip = Packing::Gzip {
+        name: None,
+        mtime: 0,
+    };
+    let mut writer = Writer::new(&gzip, &mut sink, budget()).unwrap();
+    // Everything before the first place written with room, so the coder's
+    // buffers stand at their size; every place after is refused its window.
+    let due = usize::try_from(WINDOWED_SPAN).unwrap();
+    for piece in plain[..due - 1].chunks(7919) {
+        writer.write(piece).unwrap();
+    }
+    let wrote = tairix_fuzzseed::meter::refusing_after(0, || {
+        plain[due - 1..]
+            .chunks(7919)
+            .try_for_each(|piece| writer.write(piece))
+    });
+    assert_eq!(wrote, Ok(()));
+    let mut noted = writer.finish().unwrap();
+    assert_eq!(noted.index.places.len(), 1, "no place was had");
+    let len = sink.finish().unwrap();
+    regions.commit(len).unwrap();
+    reads_anywhere(&regions, &mut noted, &plain);
 }

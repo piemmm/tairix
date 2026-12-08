@@ -147,6 +147,7 @@ mod program {
         BundleRunPath, LandingOutcome, LandingStep, RegisteredApplication, RiscOsChoices,
         RiscOsChoicesChange, RiscOsMachineChange,
     };
+    use tairix_abi::window_ipc::{MenuAnchor, MenuOwner};
     use tairix_abi::{
         load_failure_reason, CapabilityId, Errno, FdWire, NoticeTopic, ProcId, RenameFlags,
         SpawnAttach, WaitFlags, WaitSetOp, WaitSourceKind, WaitStatus, APPINFO_WIRE_MAX,
@@ -2050,11 +2051,14 @@ mod program {
                     (window_id, drag, items),
                 ),
                 WindowAnswer::MenuText {
-                    window_id,
+                    owner,
                     open_id,
                     text,
                 } => {
-                    if let Some(at) = window_of(windows, window_id) {
+                    let at = owner
+                        .window()
+                        .and_then(|window_id| window_of(windows, window_id));
+                    if let Some(at) = at {
                         menu_rename_landed(&mut windows[at], reads, look, (open_id, text));
                     }
                 }
@@ -10804,6 +10808,9 @@ mod program {
             | WindowEvent::AppBarDefault
             | WindowEvent::AppBarMenu { .. }
             | WindowEvent::AppBarEntered { .. }
+            | WindowEvent::HostedSlotPressed { .. }
+            | WindowEvent::MenuChildWanted { .. }
+            | WindowEvent::MenuChildLeft { .. }
             | WindowEvent::MenuClosed { .. }
             | WindowEvent::MenuChosen { .. }
             // The layer-surface feeds and a tool window's moves address
@@ -12939,7 +12946,13 @@ mod program {
                 return (true, false);
             }
         };
-        match menu.client.open_menu(menu.window, anchor, &rows) {
+        match menu.client.open_menu(
+            MenuAnchor::Window {
+                window_id: menu.window,
+                region: anchor,
+            },
+            &rows,
+        ) {
             Ok(open_id) => {
                 // What the registry keeps for the application is asked as the
                 // menu opens, and its rows are shown once it answers.
@@ -13121,7 +13134,12 @@ mod program {
         if rows == gesture.rows {
             return;
         }
-        match client.restate_menu(window, gesture.open_id, MENU_OPEN_REVISION, &rows) {
+        match client.restate_menu(
+            MenuOwner::Window(window),
+            gesture.open_id,
+            MENU_OPEN_REVISION,
+            &rows,
+        ) {
             Ok(()) => gesture.rows = rows,
             Err(err) => report_error(&alloc::format!("menu not restated ({err})")),
         }
@@ -13214,7 +13232,11 @@ mod program {
             // typed in place cannot come to mean different things.
             MenuOutcome::Entered(item) => match context_choice_from_item(item) {
                 Some(ContextChoice::RenameCommit) => {
-                    match acts.menu.client.ask_menu_text(window, gesture.open_id) {
+                    match acts
+                        .menu
+                        .client
+                        .ask_menu_text(MenuOwner::Window(window), gesture.open_id)
+                    {
                         Ok(()) => overlays.rename_typed = Some((gesture.open_id, gesture.endings)),
                         Err(err) => report_error(&alloc::format!(
                             "typed name could not be asked for ({err})"
@@ -13506,7 +13528,13 @@ mod program {
                 return;
             }
         };
-        match menu.client.open_menu(menu.window, anchor, &rows) {
+        match menu.client.open_menu(
+            MenuAnchor::Window {
+                window_id: menu.window,
+                region: anchor,
+            },
+            &rows,
+        ) {
             Ok(open_id) => {
                 *menu.open = Some(OpenMenuState {
                     open_id,
@@ -16345,7 +16373,14 @@ mod program {
                     let mut held = launcher.borrow_mut();
                     held.mount_landed(&done.act);
                     if let Some((volume_id, name)) = done.attached() {
-                        if let Err(err) = held.opened.opened(volume_id, name) {
+                        let image = match &done.act {
+                            MountAct::Attach { path, .. } => {
+                                tairix_browse::vfs::components_from_absolute_path(path)
+                                    .unwrap_or_default()
+                            }
+                            MountAct::Eject { .. } | MountAct::Retitle { .. } => Vec::new(),
+                        };
+                        if let Err(err) = held.opened.opened(volume_id, name, &image) {
                             report_error(&alloc::format!(
                                 "{name} stays mounted once closed: there was no room to note it \
                                  ({err})"
@@ -16428,7 +16463,7 @@ mod program {
                     volume_id, asked, ..
                 } = &done.act
                 {
-                    let answer = done.answer.as_ref().map(|_| ()).map_err(|err| *err);
+                    let answer = done.answer.as_ref().map_err(|err| *err);
                     // An eject of the user's own that went ahead leaves nothing
                     // to unmount later; one refused leaves it as it was.
                     if *asked == EjectAsked::Finished || answer.is_ok() {

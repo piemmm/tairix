@@ -76,6 +76,8 @@ use tairix_abi::window_ipc::{
     DROP_LANDINGS_MAX, RISCOS_APPLICATIONS_MAX, WINDOW_RISCOS_APPLICATIONS_REPLY_MAX,
     WINDOW_RISCOS_SEEN_REPLY_LEN,
 };
+use tairix_abi::window_ipc::{HostedSlot, HOSTED_SLOTS_MAX};
+use tairix_abi::window_ipc::{MenuAnchor, MenuChild, MenuOwner};
 pub use tairix_abi::window_ipc::{WindowSizeState, WindowSizing};
 use tairix_abi::{BundleId, CapabilityId, Errno};
 use tairix_display::{add_damage, damage_list, FrameRegion, SharedFrame, ShmMapper};
@@ -319,6 +321,18 @@ pub fn client_frame_budget_bytes(total_ram_bytes: u64, output_frame_bytes: usize
 /// frame each. Far above what any application legitimately keeps open.
 pub const CLIENT_WINDOWS_MAX: usize = 1024;
 
+/// What only a hosted foreign desktop may ask for, as
+/// [`WindowHost::foreign_desktop_admitted`] is asked it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum HostedAsk {
+    /// A window attached to one of its own.
+    AttachedWindow,
+    /// A slot on the icon bar for an application it hosts.
+    Slot,
+    /// A menu whose rows state no function or give their children.
+    Menu,
+}
+
 /// The caller-attestation seam — the kernel's `call_peer_origin` behind
 /// a trait, so the engine is host-testable and never trusts a claimed
 /// identity.
@@ -491,9 +505,9 @@ pub trait WindowHost {
         Ok(())
     }
 
-    /// Whether the attested `owner`, running `app`, may open what only a
-    /// hosted foreign desktop may — an attached window — as its signed
-    /// manifest says. Asked before anything is recorded.
+    /// Whether the attested `owner`, running `app`, may make `asked`, which
+    /// only a hosted foreign desktop may, as its signed manifest says. Asked
+    /// before anything is recorded.
     ///
     /// The default refuses: this is authority a host that has not
     /// implemented it must not appear to grant.
@@ -506,8 +520,9 @@ pub trait WindowHost {
         &mut self,
         owner: ProcId,
         app: Option<&AppIdentity>,
+        asked: HostedAsk,
     ) -> Result<(), Errno> {
-        let _ = (owner, app);
+        let _ = (owner, app, asked);
         Err(Errno::PermissionDenied)
     }
 
@@ -1071,17 +1086,18 @@ pub trait WindowHost {
         Err(Errno::NotSupported)
     }
 
-    /// A validated `OpenMenu`: the attested owner of live window
-    /// `window_id` (which has no open unanswered) asked for a menu chain,
-    /// anchored at `anchor` in that window's own client pixels, over
-    /// `menu`'s rows — already bounded and shape-checked by the engine's
-    /// ABI decode, and carrying its root plate's title.
+    /// A validated `OpenMenu`: `client`, the attested owner of the window or
+    /// hosted slot `anchor` names (which has no open unanswered), asked for a
+    /// menu chain hanging there over `menu`'s rows — already bounded and
+    /// shape-checked by the engine's ABI decode, carrying its root plate's
+    /// title, and stating every function unless `client` was admitted as a
+    /// host of a foreign desktop.
     ///
     /// The host places, draws, grabs and routes the chain, and when it
-    /// closes routes the answer back through
-    /// [`WindowServer::deliver_event`] as a `MenuClosed` naming `open_id`
-    /// — the engine tracks the open and enforces that exactly one outcome
-    /// follows each acceptance.
+    /// closes routes the answer back through [`WindowServer::deliver_event`]
+    /// for a window's, [`WindowServer::deliver_slot_menu_event`] for a
+    /// slot's, as a `MenuClosed` naming `open_id` — the engine tracks the
+    /// open and enforces that exactly one outcome follows each acceptance.
     ///
     /// Accepting must not depend on the requesting application: nothing
     /// about bringing a chain up may wait on a client.
@@ -1097,21 +1113,21 @@ pub trait WindowHost {
     /// is recorded.
     fn menu_open_requested(
         &mut self,
-        window_id: u64,
+        client: ProcId,
+        anchor: MenuAnchor,
         open_id: u64,
-        anchor: WindowRegion,
         menu: &AppMenu,
     ) -> Result<(), Errno> {
-        let _ = (window_id, open_id, anchor, menu);
+        let _ = (client, anchor, open_id, menu);
         Err(Errno::NotSupported)
     }
 
-    /// A validated `RestateMenu`: the attested owner of live window
-    /// `window_id`, whose open `open_id` is still unanswered, asked for that
-    /// chain to show `menu` from now on — bounded and shape-checked by the
-    /// ABI decode exactly as an open's — answering every row chosen from it
-    /// with `revision`. A chain that ended while the request was on its way
-    /// has its answer queued, so the host restates nothing and succeeds.
+    /// A validated `RestateMenu`: `client`, the attested owner of `owner`,
+    /// whose open `open_id` is still unanswered, asked for that chain to show
+    /// `menu` from now on — bounded and shape-checked by the ABI decode
+    /// exactly as an open's — answering every row chosen from it with
+    /// `revision`. A chain that ended while the request was on its way has its
+    /// answer queued, so the host restates nothing and succeeds.
     ///
     /// The default refuses, as [`Self::menu_open_requested`] does.
     ///
@@ -1121,12 +1137,55 @@ pub trait WindowHost {
     /// as it was.
     fn menu_restate_requested(
         &mut self,
-        window_id: u64,
-        open_id: u64,
-        revision: u32,
+        client: ProcId,
+        owner: MenuOwner,
+        (open_id, revision): (u64, u32),
         menu: &AppMenu,
     ) -> Result<(), Errno> {
-        let _ = (window_id, open_id, revision, menu);
+        let _ = (client, owner, open_id, revision, menu);
+        Err(Errno::NotSupported)
+    }
+
+    /// A validated `GiveMenuChild`: `client`, the attested owner of `owner`,
+    /// whose open `open_id` is still unanswered, gave row `item` its
+    /// `child`: rows checked as an open's are, or a window the engine has
+    /// found `client`'s own. The host takes it only while the row wants it,
+    /// and only a window it can hang there.
+    ///
+    /// The default refuses, as [`Self::menu_open_requested`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NotFound`] for a row that no longer wants its child or a
+    /// window that cannot be its child; any other [`Errno`] the host cannot
+    /// hang the child for.
+    fn menu_child_given(
+        &mut self,
+        client: ProcId,
+        owner: MenuOwner,
+        (open_id, item): (u64, AppMenuItemId),
+        child: &MenuChild,
+    ) -> Result<(), Errno> {
+        let _ = (client, owner, open_id, item, child);
+        Err(Errno::NotSupported)
+    }
+
+    /// A validated `EndMenu`: `client`, the attested owner of `owner`, ended
+    /// its chain `open_id`, still unanswered. The host takes it down and
+    /// answers it `Dismissed` as it answers any chain.
+    ///
+    /// The default refuses, as [`Self::menu_open_requested`] does.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Errno`] the host cannot end the chain for.
+    fn menu_end_requested(
+        &mut self,
+        client: ProcId,
+        owner: MenuOwner,
+        open_id: u64,
+    ) -> Result<(), Errno> {
+        let _ = (client, owner, open_id);
         Err(Errno::NotSupported)
     }
 
@@ -1316,6 +1375,40 @@ pub trait WindowHost {
     /// actually held a declaration, so a host need not filter.
     fn app_bar_withdrawn(&mut self, owner: ProcId) {
         let _ = owner;
+    }
+
+    /// A validated, admitted `SetHostedSlot`: the attested `owner`, which
+    /// hosts a foreign desktop, presents (or presents again) guest slot
+    /// `slot`, its picture `pixels`: the engine's own copy of the region's
+    /// rows, `slot.picture.width_px` pixels of `slot.picture.format` each and
+    /// nothing between them, for the host to validate as it takes them.
+    ///
+    /// The default refuses, as [`Self::app_bar_declared`]'s does.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Errno`] the host cannot show the slot for; nothing is recorded.
+    fn hosted_slot_declared(
+        &mut self,
+        owner: ProcId,
+        slot: &HostedSlot,
+        pixels: &[u8],
+    ) -> Result<(), Errno> {
+        let _ = (owner, slot, pixels);
+        Err(Errno::NotSupported)
+    }
+
+    /// `owner`'s hosted slot `slot_id` is withdrawn, or its owner gone: the
+    /// windows it showed are its owner's own slot's again. Called only for
+    /// a slot the host accepted.
+    fn hosted_slot_withdrawn(&mut self, owner: ProcId, slot_id: u64) {
+        let _ = (owner, slot_id);
+    }
+
+    /// `owner`'s own live window `window_id` is shown under its hosted slot
+    /// `slot_id`, one the host accepted, or under its own slot for 0.
+    fn window_slot_set(&mut self, owner: ProcId, window_id: u64, slot_id: u64) {
+        let _ = (owner, window_id, slot_id);
     }
 
     /// A validated `SetBackdropBlur`: the attested owner of live `window`
@@ -2442,25 +2535,8 @@ struct WindowRecord<R> {
     /// one conclusion, so a picture already pending at a size is refused
     /// rather than owed twice.
     renders_pending: Vec<PreviewSize>,
-    /// The id of an accepted `OpenMenu` whose outcome has not been
-    /// delivered yet, or `None`. At most one open is unanswered per window;
-    /// the engine records the id on acceptance and clears it when the
-    /// outcome is delivered, so the protocol's one-outcome-per-acceptance
-    /// shape is enforced in one place and an application can tell one
-    /// gesture's answer from the next's.
-    menu_open: Option<u64>,
-    /// The open whose outcome was delivered last, so a restate that crossed
-    /// that answer in flight is a no-op rather than a refusal.
-    menu_answered: Option<u64>,
-    /// The text the user committed into a menu chain's quick-entry field,
-    /// with the open it belongs to, until the owning application pulls it.
-    ///
-    /// One slot, not a queue: a window has at most one unanswered open, so it
-    /// has at most one commit to hand back, and the next open on this window
-    /// clears it — a commit nobody pulled can never answer a later gesture.
-    /// It is held here rather than sent in the event because an event is one
-    /// fixed 40-byte frame and a name is wider than that.
-    menu_text: Option<CommittedText>,
+    /// The window's menu chain.
+    menu: MenuState,
     /// The top-level window this record is a **transient** of, and of which
     /// kind, or `None` for an ordinary top-level window. A transient is
     /// closed when the window it hangs from closes, so the link lives beside
@@ -2520,9 +2596,7 @@ impl<R> WindowRecord<R> {
             landings: VecDeque::new(),
             dropped: None,
             renders_pending: Vec::new(),
-            menu_open: None,
-            menu_answered: None,
-            menu_text: None,
+            menu: MenuState::default(),
             transient,
             layer,
             authorising: false,
@@ -2658,6 +2732,50 @@ struct CommittedText {
     text: String,
 }
 
+/// What the engine holds of one owner's menu chain, a window's or a hosted
+/// slot's.
+#[derive(Default)]
+struct MenuState {
+    /// The id of an accepted `OpenMenu` whose outcome has not been delivered
+    /// yet. At most one open is unanswered per owner; the engine records the
+    /// id on acceptance and clears it when the outcome is delivered, so the
+    /// protocol's one-outcome-per-acceptance shape is enforced in one place
+    /// and an application can tell one gesture's answer from the next's.
+    open: Option<u64>,
+    /// The open whose outcome was delivered last, so a restate or an end that
+    /// crossed that answer in flight is a no-op rather than a refusal.
+    answered: Option<u64>,
+    /// The text the user committed into the chain's quick-entry field, with
+    /// the open it belongs to, until the owning application pulls it.
+    ///
+    /// One slot, not a queue: an owner has at most one unanswered open, so it
+    /// has at most one commit to hand back, and its next open clears it — a
+    /// commit nobody pulled can never answer a later gesture. It is held here
+    /// rather than sent in the event because an event is one fixed 40-byte
+    /// frame and a name is wider than that.
+    text: Option<CommittedText>,
+}
+
+impl MenuState {
+    /// Whether open `open_id` is the owner's unanswered one, so an answer or
+    /// asking naming it may be delivered.
+    const fn owes(&self, open_id: u64) -> bool {
+        matches!(self.open, Some(open) if open == open_id)
+    }
+
+    /// The open's outcome delivered: it is the one answered last.
+    const fn concluded(&mut self) {
+        self.answered = self.open.take();
+    }
+}
+
+/// A hosted slot's route and menu chain.
+struct HostedRecord {
+    /// Where its presses and its chain's answers reach its host.
+    event_endpoint: u64,
+    menu: MenuState,
+}
+
 /// One committed icon-bar quick-entry text, with the revision of the
 /// declaration whose menu committed it.
 struct CommittedRowText {
@@ -2715,6 +2833,10 @@ pub struct WindowServer<M: ShmMapper> {
     /// engine keeps only the route, so an application-scoped event can be
     /// delivered without asking the host where it goes.
     app_bars: BTreeMap<ProcId, u64>,
+    /// Where each hosted slot's presses and its menu's answers reach its
+    /// host, by host and slot: at most [`HOSTED_SLOTS_MAX`] a host, the
+    /// content the host's.
+    hosted_slots: BTreeMap<(ProcId, u64), HostedRecord>,
     /// The text each application's icon-bar rows had committed and not yet
     /// taken, one per row with the revision it was committed under: at most
     /// [`APP_MENU_MAX_TOTAL_ROWS`] a client, the most rows its declaration
@@ -2778,6 +2900,7 @@ impl<M: ShmMapper> WindowServer<M> {
             alerts: BTreeMap::new(),
             documents_owed: BTreeSet::new(),
             app_bars: BTreeMap::new(),
+            hosted_slots: BTreeMap::new(),
             app_bar_texts: BTreeMap::new(),
             slot_authorisations: BTreeMap::new(),
             open_targets: BTreeMap::new(),
@@ -2939,6 +3062,18 @@ impl<M: ShmMapper> WindowServer<M> {
                 return status(reply, Err(err));
             }
         }
+        if hosts_alone(decoded) {
+            // Only a host of a foreign desktop declares a row whose function it
+            // cannot know, or whose child its guest builds only as it is
+            // reached; every other menu is whole and states every function.
+            let app = identity.caller_app(ticket).ok().flatten();
+            if host
+                .foreign_desktop_admitted(caller, app.as_ref(), HostedAsk::Menu)
+                .is_err()
+            {
+                return status(reply, Err(Errno::PermissionDenied));
+            }
+        }
         if let Some(len) =
             self.serve_reserved(host, sink, identity, (caller, ticket), decoded, reply)
         {
@@ -2960,14 +3095,19 @@ impl<M: ShmMapper> WindowServer<M> {
         reply: &mut [u8; WINDOW_REPLY_MAX],
     ) -> Option<usize> {
         let len = match *decoded {
-            WindowRequest::CreateAttached { .. } => {
+            WindowRequest::CreateAttached { .. } | WindowRequest::SetHostedSlot(_) => {
                 // An attestation that fails names no application, so the host
                 // refuses and records it as it does any caller it cannot admit.
                 let app = identity.caller_app(ticket).ok().flatten();
-                let opened = host
-                    .foreign_desktop_admitted(caller, app.as_ref())
-                    .and_then(|()| self.create_attached(host, caller, decoded));
-                status(reply, opened)
+                let asked = if matches!(*decoded, WindowRequest::SetHostedSlot(_)) {
+                    HostedAsk::Slot
+                } else {
+                    HostedAsk::AttachedWindow
+                };
+                let served = host
+                    .foreign_desktop_admitted(caller, app.as_ref(), asked)
+                    .and_then(|()| self.serve_hosting(host, caller, decoded));
+                status(reply, served)
             }
             WindowRequest::QueryNotifySources => {
                 let answered = identity
@@ -3110,8 +3250,8 @@ impl<M: ShmMapper> WindowServer<M> {
             }
             WindowRequest::QueryWallpapers { from } => wallpapers_reply(reply, host, from),
             WindowRequest::QueryCursorSets => cursor_sets_reply(reply, host),
-            WindowRequest::TakeMenuText { window_id, open_id } => {
-                let taken = self.take_menu_text(caller, window_id, open_id);
+            WindowRequest::TakeMenuText { owner, open_id } => {
+                let taken = self.take_menu_text(caller, owner, open_id);
                 menu_text_reply(
                     reply,
                     taken.as_ref().map(Option::as_deref).map_err(|&err| err),
@@ -3122,14 +3262,26 @@ impl<M: ShmMapper> WindowServer<M> {
                 menu_text_reply(reply, Ok(taken.as_deref()))
             }
             WindowRequest::RestateMenu {
-                window_id,
+                owner,
                 open_id,
                 revision,
                 ref menu,
             } => status(
                 reply,
-                self.restate_menu(host, caller, (window_id, open_id, revision), menu),
+                self.restate_menu(host, caller, (owner, open_id, revision), menu),
             ),
+            WindowRequest::GiveMenuChild {
+                owner,
+                open_id,
+                item,
+                ref child,
+            } => status(
+                reply,
+                self.give_menu_child(host, caller, (owner, open_id, item), child),
+            ),
+            WindowRequest::EndMenu { owner, open_id } => {
+                status(reply, self.end_menu(host, caller, (owner, open_id)))
+            }
             WindowRequest::RevealDocument { .. } | WindowRequest::PlaceDropped { .. } => {
                 self.dispatch_reach(host, sink, caller, decoded, reply)
             }
@@ -3192,11 +3344,10 @@ impl<M: ShmMapper> WindowServer<M> {
                 None => Err(Errno::NotSupported),
             },
             WindowRequest::OpenMenu {
-                window_id,
-                open_id,
                 anchor,
+                open_id,
                 ref menu,
-            } => self.open_menu(host, caller, (window_id, open_id), anchor, menu),
+            } => self.open_menu(host, caller, (anchor, open_id), menu),
             WindowRequest::OpenAlert {
                 alert_id,
                 event_endpoint,
@@ -3556,6 +3707,12 @@ impl<M: ShmMapper> WindowServer<M> {
                 self.set_size_state(host, caller, window_id, state)
             }
             WindowRequest::SetAppBar(ref bar) => self.set_app_bar(host, caller, bar),
+            WindowRequest::RemoveHostedSlot { slot_id } => {
+                self.remove_hosted_slot(host, caller, slot_id)
+            }
+            WindowRequest::SetWindowSlot { window_id, slot_id } => {
+                self.set_window_slot(host, caller, window_id, slot_id)
+            }
             WindowRequest::SetBackdropBlur {
                 window_id,
                 radius_px,
@@ -3600,6 +3757,8 @@ impl<M: ShmMapper> WindowServer<M> {
             | WindowRequest::SetSizing { .. }
             | WindowRequest::SetSizeState { .. }
             | WindowRequest::SetAppBar(_)
+            | WindowRequest::RemoveHostedSlot { .. }
+            | WindowRequest::SetWindowSlot { .. }
             | WindowRequest::SetBackdropBlur { .. } => {
                 status(reply, self.dispatch_setting(host, caller, decoded))
             }
@@ -3632,9 +3791,12 @@ impl<M: ShmMapper> WindowServer<M> {
             | WindowRequest::CreateTool { .. }
             | WindowRequest::CreateDialog { .. }
             | WindowRequest::CreateAttached { .. }
+            | WindowRequest::SetHostedSlot(_)
             | WindowRequest::OpenLayer { .. }
             | WindowRequest::OpenMenu { .. }
             | WindowRequest::RestateMenu { .. }
+            | WindowRequest::GiveMenuChild { .. }
+            | WindowRequest::EndMenu { .. }
             | WindowRequest::OpenAlert { .. }
             | WindowRequest::Present { .. }
             | WindowRequest::LockScreen
@@ -4941,10 +5103,25 @@ impl<M: ShmMapper> WindowServer<M> {
             .is_some_and(|record| record.owner == caller)
     }
 
-    /// Accept a menu open for `caller`'s window `window_id`, named `open_id`,
+    /// The menu chain of `caller`'s own `owner`, a window or a hosted slot:
+    /// one the caller does not own answers exactly like one that never
+    /// existed.
+    fn menu_state(&mut self, caller: ProcId, owner: MenuOwner) -> Result<&mut MenuState, Errno> {
+        match owner {
+            MenuOwner::Window(window_id) => owned_window_mut(&mut self.windows, caller, window_id)
+                .map(|record| &mut record.menu),
+            MenuOwner::Slot(slot_id) => self
+                .hosted_slots
+                .get_mut(&(caller, slot_id))
+                .map(|record| &mut record.menu)
+                .ok_or(Errno::NotFound),
+        }
+    }
+
+    /// Accept a menu open for the owner `anchor` hangs from, named `open_id`,
     /// which its one outcome will name.
     ///
-    /// At most one open is unanswered per window: while one is, a second is
+    /// At most one open is unanswered per owner: while one is, a second is
     /// refused, which a well-behaved application cannot reach — its chain
     /// holds the seat's grab, so the press that would open another is
     /// consumed there. The host must accept before anything is recorded, so
@@ -4953,50 +5130,95 @@ impl<M: ShmMapper> WindowServer<M> {
         &mut self,
         host: &mut dyn WindowHost,
         caller: ProcId,
-        (window_id, open_id): (u64, u64),
-        anchor: WindowRegion,
+        (anchor, open_id): (MenuAnchor, u64),
         menu: &AppMenu,
     ) -> Result<(), Errno> {
-        // Owned-window check first: a window the caller does not own
-        // answers exactly like one that never existed.
-        owned_window(&self.windows, caller, window_id)?;
+        // Ownership first: an owner the caller does not own answers exactly
+        // like one that never existed.
+        self.menu_state(caller, anchor.owner())?;
         self.admit(caller, open_id)?;
-        let record = owned_window_mut(&mut self.windows, caller, window_id)?;
-        if record.menu_open.is_some() {
+        let state = self.menu_state(caller, anchor.owner())?;
+        if state.open.is_some() {
             return Err(Errno::AlreadyExists);
         }
-        host.menu_open_requested(window_id, open_id, anchor, menu)?;
-        record.menu_open = Some(open_id);
+        host.menu_open_requested(caller, anchor, open_id, menu)?;
+        state.open = Some(open_id);
         // A commit the application never pulled belongs to the gesture that
         // is now over, so it goes with the open that replaces it.
-        record.menu_text = None;
+        state.text = None;
         Ok(())
     }
 
-    /// Restate the rows of `caller`'s window `window_id`'s chain `open_id`,
-    /// which must be the window's unanswered open. One just answered is
-    /// accepted and restates nothing — the application asked before the
-    /// answer reached it — and any other is refused.
+    /// Whether `caller`'s `owner`'s chain `open_id` is still to be answered:
+    /// `Ok(true)` while it is, `Ok(false)` for the one answered last — the
+    /// application asked before the answer reached it — and a refusal for
+    /// any other.
+    fn menu_still_open(
+        &mut self,
+        caller: ProcId,
+        owner: MenuOwner,
+        open_id: u64,
+    ) -> Result<bool, Errno> {
+        let state = self.menu_state(caller, owner)?;
+        if state.owes(open_id) {
+            Ok(true)
+        } else if state.answered == Some(open_id) {
+            Ok(false)
+        } else {
+            Err(Errno::OutOfRange)
+        }
+    }
+
+    /// Restate the rows of `caller`'s `owner`'s chain `open_id`, which must be
+    /// its unanswered open; one just answered restates nothing.
     fn restate_menu(
         &mut self,
         host: &mut dyn WindowHost,
         caller: ProcId,
-        (window_id, open_id, revision): (u64, u64, u32),
+        (owner, open_id, revision): (MenuOwner, u64, u32),
         menu: &AppMenu,
     ) -> Result<(), Errno> {
-        let record = owned_window(&self.windows, caller, window_id)?;
-        if record.menu_open != Some(open_id) {
-            return if record.menu_answered == Some(open_id) {
-                Ok(())
-            } else {
-                Err(Errno::OutOfRange)
-            };
+        if !self.menu_still_open(caller, owner, open_id)? {
+            return Ok(());
         }
-        host.menu_restate_requested(window_id, open_id, revision, menu)
+        host.menu_restate_requested(caller, owner, (open_id, revision), menu)
+    }
+
+    /// Give row `item` of `caller`'s `owner`'s chain `open_id` its `child`: a
+    /// window only where it is the caller's own. One just answered takes
+    /// nothing; any other open is refused.
+    fn give_menu_child(
+        &mut self,
+        host: &mut dyn WindowHost,
+        caller: ProcId,
+        (owner, open_id, item): (MenuOwner, u64, AppMenuItemId),
+        child: &MenuChild,
+    ) -> Result<(), Errno> {
+        if !self.menu_still_open(caller, owner, open_id)? {
+            return Err(Errno::NotFound);
+        }
+        if let MenuChild::Window(window_id) = *child {
+            owned_window(&self.windows, caller, window_id)?;
+        }
+        host.menu_child_given(caller, owner, (open_id, item), child)
+    }
+
+    /// End `caller`'s `owner`'s chain `open_id`; one just answered ends
+    /// nothing.
+    fn end_menu(
+        &mut self,
+        host: &mut dyn WindowHost,
+        caller: ProcId,
+        (owner, open_id): (MenuOwner, u64),
+    ) -> Result<(), Errno> {
+        if !self.menu_still_open(caller, owner, open_id)? {
+            return Ok(());
+        }
+        host.menu_end_requested(caller, owner, open_id)
     }
 
     /// Record the text the user committed into the quick-entry field of the
-    /// chain opened as `open_id` on window `window_id`, for its application
+    /// chain opened as `open_id` for application `client`'s `owner`, for it
     /// to pull.
     ///
     /// Called by the embedder as it settles the chain, *before* it delivers
@@ -5008,25 +5230,24 @@ impl<M: ShmMapper> WindowServer<M> {
     ///
     /// # Errors
     ///
-    /// * [`Errno::NotFound`] — no such live window.
-    /// * [`Errno::OutOfRange`] — `open_id` is not the window's unanswered
-    ///   open.
+    /// * [`Errno::NotFound`] — `client` has no such live window or slot.
+    /// * [`Errno::OutOfRange`] — `open_id` is not its unanswered open.
     /// * [`Errno::LengthOutOfRange`] — longer than a quick-entry field can
     ///   hold.
     pub fn record_menu_text(
         &mut self,
-        window_id: u64,
+        (client, owner): (ProcId, MenuOwner),
         open_id: u64,
         text: &str,
     ) -> Result<(), Errno> {
         if text.len() > APP_MENU_ENTRY_MAX {
             return Err(Errno::LengthOutOfRange);
         }
-        let record = self.windows.get_mut(&window_id).ok_or(Errno::NotFound)?;
-        if record.menu_open != Some(open_id) {
+        let state = self.menu_state(client, owner)?;
+        if !state.owes(open_id) {
             return Err(Errno::OutOfRange);
         }
-        record.menu_text = Some(CommittedText {
+        state.text = Some(CommittedText {
             open_id,
             text: String::from(text),
         });
@@ -5091,27 +5312,27 @@ impl<M: ShmMapper> WindowServer<M> {
         taken
     }
 
-    /// Take the text committed for `caller`'s window `window_id` under
-    /// `open_id`, if that is the one it holds.
+    /// Take the text committed for `caller`'s `owner` under `open_id`, if
+    /// that is the one it holds.
     ///
     /// Taken once: the slot is emptied, so a second pull answers nothing and
-    /// two readers cannot both act on one commit. A window the caller does
+    /// two readers cannot both act on one commit. An owner the caller does
     /// not own answers exactly like one that never existed.
     ///
     /// # Errors
     ///
-    /// [`Errno::NotFound`] — no such live window owned by `caller`.
+    /// [`Errno::NotFound`] — no such live window or slot owned by `caller`.
     fn take_menu_text(
         &mut self,
         caller: ProcId,
-        window_id: u64,
+        owner: MenuOwner,
         open_id: u64,
     ) -> Result<Option<String>, Errno> {
-        let record = owned_window_mut(&mut self.windows, caller, window_id)?;
-        if record.menu_text.as_ref().map(|held| held.open_id) != Some(open_id) {
+        let state = self.menu_state(caller, owner)?;
+        if state.text.as_ref().map(|held| held.open_id) != Some(open_id) {
             return Ok(None);
         }
-        Ok(record.menu_text.take().map(|held| held.text))
+        Ok(state.text.take().map(|held| held.text))
     }
 
     /// Retitle `caller`'s window `window_id` to `title`.
@@ -5177,8 +5398,116 @@ impl<M: ShmMapper> WindowServer<M> {
         caller: ProcId,
         bar: &AppBar,
     ) -> Result<(), Errno> {
+        if !bar.menu.states_every_function() || bar.menu.gives_children() {
+            return Err(Errno::OutOfRange);
+        }
         host.app_bar_declared(caller, bar)?;
         self.app_bars.insert(caller, bar.event_endpoint);
+        Ok(())
+    }
+
+    /// Serve `decoded`, a request only an application hosting a foreign
+    /// desktop makes, from `caller`, which the host has admitted as one.
+    fn serve_hosting(
+        &mut self,
+        host: &mut dyn WindowHost,
+        caller: ProcId,
+        decoded: &WindowRequest,
+    ) -> Result<(), Errno> {
+        match *decoded {
+            WindowRequest::CreateAttached { .. } => self.create_attached(host, caller, decoded),
+            WindowRequest::SetHostedSlot(ref slot) => self.set_hosted_slot(host, caller, slot),
+            _ => Err(Errno::NotSupported),
+        }
+    }
+
+    /// Present `caller`'s hosted slot `slot`, already admitted: its picture's
+    /// rows copied out of the region once, the region let go, and the host's
+    /// acceptance had before its route is kept, so a refused one leaves
+    /// nothing to deliver a press to.
+    fn set_hosted_slot(
+        &mut self,
+        host: &mut dyn WindowHost,
+        caller: ProcId,
+        slot: &HostedSlot,
+    ) -> Result<(), Errno> {
+        let key = (caller, slot.slot_id);
+        let presented = self
+            .hosted_slots
+            .range((caller, 0)..=(caller, u64::MAX))
+            .count();
+        if !self.hosted_slots.contains_key(&key) && presented >= HOSTED_SLOTS_MAX {
+            return Err(Errno::NoSpace);
+        }
+        let pixels = self.copy_picture(caller, slot)?;
+        host.hosted_slot_declared(caller, slot, &pixels)?;
+        match self.hosted_slots.get_mut(&key) {
+            Some(held) => held.event_endpoint = slot.event_endpoint,
+            None => {
+                self.hosted_slots.insert(
+                    key,
+                    HostedRecord {
+                        event_endpoint: slot.event_endpoint,
+                        menu: MenuState::default(),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows of `caller`'s slot `slot`'s picture, copied out of the region
+    /// it names: each row's pixels and none of the stride past them, so what
+    /// is copied is bounded by the picture's own size, whatever the stride.
+    fn copy_picture(&mut self, caller: ProcId, slot: &HostedSlot) -> Result<Vec<u8>, Errno> {
+        let picture = slot.picture;
+        let row = picture
+            .width_px
+            .checked_mul(picture.format.bytes_per_pixel())
+            .and_then(|row| usize::try_from(row).ok())
+            .ok_or(Errno::LengthOutOfRange)?;
+        let (stride, rows) = (picture.stride_bytes as usize, picture.height_px as usize);
+        let spans = stride.checked_mul(rows).ok_or(Errno::LengthOutOfRange)?;
+        let region = self.mapper.map(caller, picture.shm_handle, spans)?;
+        let bytes = region.bytes();
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(row * rows)
+            .map_err(|_| Errno::OutOfMemory)?;
+        for at in (0..rows).map(|n| n * stride) {
+            pixels.extend_from_slice(bytes.get(at..at + row).ok_or(Errno::LengthOutOfRange)?);
+        }
+        Ok(pixels)
+    }
+
+    /// Withdraw `caller`'s hosted slot `slot_id`.
+    fn remove_hosted_slot(
+        &mut self,
+        host: &mut dyn WindowHost,
+        caller: ProcId,
+        slot_id: u64,
+    ) -> Result<(), Errno> {
+        self.hosted_slots
+            .remove(&(caller, slot_id))
+            .ok_or(Errno::NotFound)?;
+        host.hosted_slot_withdrawn(caller, slot_id);
+        Ok(())
+    }
+
+    /// Show `caller`'s own window `window_id` under its hosted slot
+    /// `slot_id`, or its own slot for 0.
+    fn set_window_slot(
+        &mut self,
+        host: &mut dyn WindowHost,
+        caller: ProcId,
+        window_id: u64,
+        slot_id: u64,
+    ) -> Result<(), Errno> {
+        let presented = slot_id == 0 || self.hosted_slots.contains_key(&(caller, slot_id));
+        if !self.owns(caller, window_id) || !presented {
+            return Err(Errno::NotFound);
+        }
+        host.window_slot_set(caller, window_id, slot_id);
         Ok(())
     }
 
@@ -5459,6 +5788,15 @@ impl<M: ShmMapper> WindowServer<M> {
         if self.app_bars.remove(&client).is_some() {
             host.app_bar_withdrawn(client);
         }
+        let hosted: alloc::vec::Vec<u64> = self
+            .hosted_slots
+            .range((client, 0)..=(client, u64::MAX))
+            .map(|(&(_, slot), _)| slot)
+            .collect();
+        for slot in hosted {
+            self.hosted_slots.remove(&(client, slot));
+            host.hosted_slot_withdrawn(client, slot);
+        }
         self.app_bar_texts.remove(&client);
         self.slot_authorisations.remove(&client);
         // A target queued for a client that has gone is reachable by
@@ -5507,6 +5845,80 @@ impl<M: ShmMapper> WindowServer<M> {
         }
         let endpoint = *self.app_bars.get(&app).ok_or(Errno::NotFound)?;
         sink.deliver(endpoint, event)?;
+        self.mint(app, activation);
+        Ok(())
+    }
+
+    /// Whether `app` presents hosted slot `slot_id`: a delivery to one it
+    /// does that finds no mailbox found the host gone.
+    #[must_use]
+    pub fn presents_slot(&self, app: ProcId, slot_id: u64) -> bool {
+        self.hosted_slots.contains_key(&(app, slot_id))
+    }
+
+    /// Deliver `event`, an answer or asking of the chain of `app`'s hosted
+    /// slot, to its host where the slot's presses go, held to that slot's
+    /// unanswered open exactly as [`Self::deliver_event`] holds a window's.
+    ///
+    /// # Errors
+    ///
+    /// * [`Errno::OutOfRange`] — `event` is no chain's of a slot, or names
+    ///   anything but the slot's unanswered open.
+    /// * [`Errno::NotFound`] — `app` presents no such slot.
+    /// * Any [`Errno`] the sink surfaces; the open is then still owed.
+    pub fn deliver_slot_menu_event(
+        &mut self,
+        sink: &mut dyn EventSink,
+        app: ProcId,
+        event: &WindowEvent,
+    ) -> Result<(), Errno> {
+        let (Some(open_id), Some(MenuOwner::Slot(slot_id))) =
+            (names_open(event), menu_owner(event))
+        else {
+            return Err(Errno::OutOfRange);
+        };
+        let record = self
+            .hosted_slots
+            .get_mut(&(app, slot_id))
+            .ok_or(Errno::NotFound)?;
+        if !record.menu.owes(open_id) {
+            return Err(Errno::OutOfRange);
+        }
+        sink.deliver(record.event_endpoint, event)?;
+        if matches!(*event, WindowEvent::MenuClosed { .. }) {
+            record.menu.concluded();
+        }
+        Ok(())
+    }
+
+    /// Deliver a press on `app`'s hosted slot `slot_id` to its host, as
+    /// [`Self::deliver_app_event`] delivers an icon-bar event: the press
+    /// carries the slot, and the host may act on the user's gesture.
+    ///
+    /// # Errors
+    ///
+    /// * [`Errno::NotFound`] — `app` presents no such slot; the session
+    ///   drops the press.
+    /// * Any [`Errno`] the sink surfaces.
+    pub fn deliver_slot_press(
+        &mut self,
+        sink: &mut dyn EventSink,
+        (app, slot_id): (ProcId, u64),
+        press: tairix_abi::window_ipc::SlotPress,
+        revision: u32,
+        activation: Activation,
+    ) -> Result<(), Errno> {
+        let endpoint = self
+            .hosted_slots
+            .get(&(app, slot_id))
+            .ok_or(Errno::NotFound)?
+            .event_endpoint;
+        let event = WindowEvent::HostedSlotPressed {
+            slot_id,
+            press,
+            revision,
+        };
+        sink.deliver(endpoint, &event)?;
         self.mint(app, activation);
         Ok(())
     }
@@ -5919,13 +6331,7 @@ impl<M: ShmMapper> WindowServer<M> {
             }
             _ => None,
         };
-        let names_open = match *event {
-            WindowEvent::MenuClosed { open_id, .. } | WindowEvent::MenuChosen { open_id, .. } => {
-                Some(open_id)
-            }
-            _ => None,
-        };
-        if names_open.is_some() && names_open != record.menu_open {
+        if names_open(event).is_some_and(|open_id| !record.menu.owes(open_id)) {
             return Err(Errno::OutOfRange);
         }
         let concludes_open = matches!(*event, WindowEvent::MenuClosed { .. });
@@ -5936,7 +6342,7 @@ impl<M: ShmMapper> WindowServer<M> {
                 record.renders_pending.swap_remove(owed);
             }
             if concludes_open {
-                record.menu_answered = record.menu_open.take();
+                record.menu.concluded();
             }
         }
         if matches!(*event, WindowEvent::Focus { focused: true, .. }) {
@@ -6166,6 +6572,40 @@ fn hand_over_reply(
     let frame = encode_hand_over_reply(result);
     reply[..frame.len()].copy_from_slice(&frame);
     frame.len()
+}
+
+/// Whether `request` is a host's alone: a child given a row, or a menu with
+/// a row that states no function or whose child is given as it is reached.
+fn hosts_alone(request: &WindowRequest) -> bool {
+    match *request {
+        WindowRequest::OpenMenu { ref menu, .. } | WindowRequest::RestateMenu { ref menu, .. } => {
+            !menu.states_every_function() || menu.gives_children()
+        }
+        WindowRequest::GiveMenuChild { .. } => true,
+        _ => false,
+    }
+}
+
+/// The open a chain's answer or asking names; none for any other event.
+const fn names_open(event: &WindowEvent) -> Option<u64> {
+    match *event {
+        WindowEvent::MenuClosed { open_id, .. }
+        | WindowEvent::MenuChosen { open_id, .. }
+        | WindowEvent::MenuChildWanted { open_id, .. }
+        | WindowEvent::MenuChildLeft { open_id, .. } => Some(open_id),
+        _ => None,
+    }
+}
+
+/// What a chain's answer or asking belongs to; none for any other event.
+const fn menu_owner(event: &WindowEvent) -> Option<MenuOwner> {
+    match *event {
+        WindowEvent::MenuClosed { owner, .. }
+        | WindowEvent::MenuChosen { owner, .. }
+        | WindowEvent::MenuChildWanted { owner, .. }
+        | WindowEvent::MenuChildLeft { owner, .. } => Some(owner),
+        _ => None,
+    }
 }
 
 /// Write a `TakeMenuText` outcome into `reply`, answering its length.
@@ -6430,6 +6870,8 @@ const fn named_mailbox(request: &WindowRequest) -> Option<u64> {
         | WindowRequest::CreateAttached { event_endpoint, .. }
         | WindowRequest::OpenLayer { event_endpoint, .. }
         | WindowRequest::OpenAlert { event_endpoint, .. } => Some(*event_endpoint),
+        WindowRequest::SetAppBar(bar) => Some(bar.event_endpoint),
+        WindowRequest::SetHostedSlot(slot) => Some(slot.event_endpoint),
         _ => None,
     }
 }

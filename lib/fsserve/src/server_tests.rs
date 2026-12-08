@@ -524,6 +524,15 @@ fn every_reply_says_what_the_host_holds_and_a_publish_flushes() {
 }
 
 #[test]
+fn a_change_of_pressure_reaches_the_driver_and_answers_no_call() {
+    let host = ServedHost::new(Fixed);
+    let mut server = Server::new(TestFs::new(), &host).unwrap();
+    server.relieve();
+    assert_eq!(server.filesystem().reliefs, 1);
+    assert_eq!(server.filesystem().flushes, 0, "relief publishes nothing");
+}
+
+#[test]
 fn a_removed_or_renamed_node_answers_as_the_driver_does() {
     let host = ServedHost::new(Fixed);
     let mut server = Server::new(TestFs::new(), &host).unwrap();

@@ -857,6 +857,19 @@ what the declaration's `AppBarClick` says:
 A press reports `AppDefault { app }`, `AppRaise { app }`, or `Ignored`
 accordingly.
 
+**A guest application's slot stands beside its host's.** An application
+whose signed manifest declares it hosts a foreign desktop presents a slot for
+each application it hosts (`plans/RISCOS-EMULATOR.md` RO36): TAIRiX Bridge one
+for each RISC OS icon-bar icon. The slot is labelled as the guest *in* its
+host ("SciCalc in TAIRiX Bridge") and carries its host's attested identity, so
+it never passes for an application of its own; its picture is the host's,
+copied and validated once as it is declared and fitted to the slot's icon
+side, shrunk where larger and never enlarged. It stands after its host's own
+slot, in the place the host gives it. Its windows are the ones the host shows
+under it, and leave the host's own slot's picker for its. Every press on it —
+primary, secondary or middle — is its host's to answer: the bar reports
+`HostedPress { app, press }`, opens no menu of its own and raises nothing.
+
 The old click-to-minimise toggle is deliberately gone: a slot is an
 application, not a window. Minimising lives on the title bar, and a minimised
 window comes back by being chosen in the hover picker — or, for an application

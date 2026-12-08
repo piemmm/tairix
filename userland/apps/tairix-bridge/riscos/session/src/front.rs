@@ -15,13 +15,13 @@ use tairix_sandbox::WorkerEnd;
 mod debug;
 
 use tairix_inline::ArrayVec;
-use tairix_riscos_kernel::desktop::{NESTED_MOST, OPEN_MOST};
+use tairix_riscos_kernel::desktop::{BAR_ICONS_MOST, NESTED_MOST, OPEN_MOST};
 use tairix_riscos_kernel::probe::session::{Breakpoint, Request};
 
 use crate::credit::Credit;
 use crate::protocol::{
-    carries, Context, Cursor, Event, Screen, Stopped, BOOT, BOOT_FAILURES_MOST, CONTEXTS_MOST,
-    DESKTOP, WAITING_MOST,
+    carries, BarOrder, Context, Cursor, Event, Screen, ShownPlate, Stopped, BOOT,
+    BOOT_FAILURES_MOST, CONTEXTS_MOST, DESKTOP, WAITING_MOST,
 };
 use crate::ring::{Placed, Ring};
 
@@ -125,6 +125,11 @@ pub struct Front {
     /// Each window nested in a shown one, by handle, with the shown window
     /// it is nested in: room for [`NESTED_MOST`] of each held from the start.
     nested: OrderedMap<u32, u32>,
+    /// The icon-bar icons shown, with their tasks' contexts: room for
+    /// [`BAR_ICONS_MOST`] held from the start.
+    bar: OrderedMap<u32, Context>,
+    /// The context of the task whose menu tree is told.
+    menu: Option<Context>,
     /// The desktop's input credit.
     desktop: Credit,
 }
@@ -144,6 +149,8 @@ impl Front {
         windows.try_reserve(OPEN_MOST).ok()?;
         let mut nested = OrderedMap::new();
         nested.try_reserve(OPEN_MOST * NESTED_MOST).ok()?;
+        let mut bar = OrderedMap::new();
+        bar.try_reserve(BAR_ICONS_MOST).ok()?;
         Some(Self {
             next_launch: 0,
             launches: OrderedSet::new(),
@@ -157,6 +164,8 @@ impl Front {
             debugger: debug::Debugger::default(),
             windows,
             nested,
+            bar,
+            menu: None,
             desktop: Credit::new(),
         })
     }
@@ -287,6 +296,12 @@ impl Front {
         self.running.get(&context)?.screen
     }
 
+    /// Whether a menu tree is told, so the user may answer it.
+    #[must_use]
+    pub const fn menu_told(&self) -> bool {
+        self.menu.is_some()
+    }
+
     /// Whether Wimp window `window` is shown, or nested in one that is, so
     /// the user may ask of it.
     #[must_use]
@@ -364,6 +379,12 @@ impl Front {
                 if self.windows.values().any(|shown| shown.context == context) {
                     return Err(Unbelievable("an end told before its windows went"));
                 }
+                if self.bar.values().any(|&shown| shown == context) {
+                    return Err(Unbelievable("an end told before its icon-bar icons went"));
+                }
+                if self.menu == Some(context) {
+                    return Err(Unbelievable("an end told before its menu went"));
+                }
                 self.running
                     .remove(&context)
                     .ok_or(Unbelievable("an end of a context not running"))?;
@@ -372,9 +393,13 @@ impl Front {
             Event::Window { .. }
             | Event::WindowGone { .. }
             | Event::WindowDamage { .. }
-            | Event::Task { .. } => {
+            | Event::Task { .. }
+            | Event::BarIcon { .. }
+            | Event::BarIconGone { .. }
+            | Event::BarOrder(_) => {
                 return self.believe_desktop(event);
             }
+            Event::Menu { .. } | Event::MenuGone => self.believe_menu(event)?,
             Event::Sound { .. } => {
                 if !self.speaker {
                     return Err(Unbelievable("sound before any speaker was told"));
@@ -487,6 +512,31 @@ impl Front {
             Event::Task { context, .. } => {
                 self.running_mut(context, "a task for a context not running")?;
             }
+            Event::BarIcon { context, icon, .. } => {
+                self.running_mut(context, "an icon-bar icon of a context not running")?;
+                // Numbered below the bound, the icons noted never exceed it.
+                if icon as usize >= BAR_ICONS_MOST {
+                    return Err(Unbelievable("an icon-bar icon the bar could not number"));
+                }
+                self.bar
+                    .try_insert(icon, context)
+                    .map_err(|_| Unbelievable("an icon-bar icon with no room to note it"))?;
+            }
+            Event::BarIconGone { icon } => {
+                self.bar
+                    .remove(&icon)
+                    .ok_or(Unbelievable("an icon-bar icon gone that was never shown"))?;
+            }
+            Event::BarOrder(order) => {
+                // Every icon shown, each once: strictly as many as are shown,
+                // none unshown, and so none twice.
+                if order.len() != self.bar.len()
+                    || !order.icons().all(|icon| self.bar.contains_key(&icon))
+                    || !distinct(order)
+                {
+                    return Err(Unbelievable("a bar's order not of the icons shown"));
+                }
+            }
             Event::WindowDamage {
                 window,
                 first,
@@ -515,6 +565,30 @@ impl Front {
             _ => {}
         }
         Ok(None)
+    }
+
+    /// [`Self::believe`] of the Wimp's menu: a tree of a context running
+    /// whose dialogue boxes are windows shown, or a tree told gone.
+    fn believe_menu(&mut self, event: &Event<'_>) -> Result<(), Unbelievable> {
+        match *event {
+            Event::Menu { context, shown } => {
+                self.running_mut(context, "a menu of a context not running")?;
+                let shows_unknown = shown.plates().any(|plate| {
+                    matches!(plate, ShownPlate::Window(window) if !self.windows.contains_key(&window))
+                });
+                if shows_unknown {
+                    return Err(Unbelievable("a menu showing a window never shown"));
+                }
+                self.menu = Some(context);
+            }
+            Event::MenuGone => {
+                self.menu
+                    .take()
+                    .ok_or(Unbelievable("a menu gone that was never told"))?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// The windows nested in shown window `window` noted no more.
@@ -649,5 +723,15 @@ fn over(screen: &Screen, cursor: &Cursor) -> bool {
         && down.is_some_and(|bottom| bottom < screen.height)
 }
 
+/// Whether `order` names no icon twice: each below [`BAR_ICONS_MOST`], as
+/// the icons it may name are.
+fn distinct(order: BarOrder<'_>) -> bool {
+    let mut seen = [0_u64; BAR_ICONS_MOST / 64];
+    order.icons().all(|icon| {
+        let bit = 1 << (icon % 64);
+        seen.get_mut(icon as usize / 64)
+            .is_some_and(|word| core::mem::replace(word, *word | bit) & bit == 0)
+    })
+}
 #[cfg(test)]
 mod tests;

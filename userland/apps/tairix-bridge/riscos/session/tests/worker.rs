@@ -29,8 +29,8 @@ use tairix_riscos_kernel::probe::session::{Breakpoint, Go, Look, Reason, Request
 use tairix_riscos_kernel::relay::Side;
 use tairix_riscos_session::front::{Asked, Front};
 use tairix_riscos_session::protocol::{
-    Begin, Command, Context, Ending, Event, Platform, Said, Screen, Speaker, DESKTOP, SLOT_LEAST,
-    SOUND_FRAME, WAITING_MOST,
+    Begin, Command, Context, Ending, Event, MenuAnswered, MenuPath, Platform, Said, Screen,
+    ShownPlate, Speaker, DESKTOP, SLOT_LEAST, SOUND_FRAME, WAITING_MOST,
 };
 use tairix_riscos_session::ring::{Placed, RING_BYTES};
 use tairix_riscos_session::worker::{serve, End, Session, Started, Unconfigured};
@@ -99,6 +99,15 @@ enum Seen {
     Window(Context, u32, String, [i32; 4]),
     WindowGone(u32),
     WindowDamage(u32, u32, u32, Vec<u32>),
+    /// An icon-bar icon drawn: its task's context, its number and its
+    /// label; one gone; and the bar's order.
+    BarIcon(Context, u32, String),
+    BarIconGone(u32),
+    BarOrder(Vec<u32>),
+    /// The menu tree told: its task's context, its opening, and each plate's
+    /// title and rows' texts; and its going.
+    Menu(Context, u32, Vec<Vec<String>>),
+    MenuGone,
     /// The front end's own: the ring's bytes it gave back at last.
     Withheld(u32),
     /// The session's debugger: a stop and why, a look answered by number,
@@ -184,8 +193,53 @@ impl std::fmt::Debug for Seen {
                 "WindowDamage({window:X}, {first}, {lines}, {} pixels)",
                 pixels.len()
             ),
+            Self::BarIcon(context, icon, label) => {
+                write!(f, "BarIcon({context}, {icon}, {label:?})")
+            }
+            Self::BarIconGone(icon) => write!(f, "BarIconGone({icon})"),
+            Self::BarOrder(icons) => write!(f, "BarOrder({icons:?})"),
+            Self::Menu(context, serial, plates) => {
+                write!(f, "Menu({context}, {serial}, {plates:?})")
+            }
+            Self::MenuGone => write!(f, "MenuGone"),
         }
     }
+}
+
+/// What an icon-bar event is seen as.
+fn bar_seen(event: &Event<'_>) -> Seen {
+    match *event {
+        Event::BarIcon {
+            context,
+            icon,
+            shown,
+        } => Seen::BarIcon(
+            context,
+            icon,
+            String::from_utf8_lossy(shown.label).into_owned(),
+        ),
+        Event::BarIconGone { icon } => Seen::BarIconGone(icon),
+        Event::BarOrder(order) => Seen::BarOrder(order.icons().collect()),
+        _ => unreachable!("an icon-bar event"),
+    }
+}
+
+/// What a menu event is seen as.
+fn menu_seen(event: &Event<'_>) -> Seen {
+    let Event::Menu { context, shown } = *event else {
+        return Seen::MenuGone;
+    };
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let plates = shown
+        .plates()
+        .map(|plate| match plate {
+            ShownPlate::Rows { title, rows, .. } => core::iter::once(text(title))
+                .chain(rows.iter().map(|row| text(row.text)))
+                .collect(),
+            ShownPlate::Window(handle) => vec![format!("{handle:X}")],
+        })
+        .collect();
+    Seen::Menu(context, shown.serial(), plates)
 }
 
 fn ending(ending: &Ending<'_>) -> String {
@@ -270,8 +324,8 @@ impl Driver {
         self.commands.push_back(encoded(command));
     }
 
-    fn act(&mut self, act: Act) {
-        match act {
+    fn act(&mut self, act: &Act) {
+        match *act {
             // One the model will not have asked is not sent.
             Act::Send(Command::Launch {
                 line,
@@ -304,6 +358,10 @@ impl Driver {
             }
             Act::Send(command @ Command::Input { context, .. }) => {
                 assert!(self.model.input(context), "within its credit");
+                self.queue(&command);
+            }
+            Act::Send(command @ Command::Menu(_)) => {
+                assert!(self.model.input(DESKTOP), "within the desktop's credit");
                 self.queue(&command);
             }
             Act::Send(Command::Debug(request)) => {
@@ -429,6 +487,10 @@ impl Driver {
                 shown.visible,
             ),
             Event::WindowGone { window } => Seen::WindowGone(window),
+            Event::BarIcon { .. } | Event::BarIconGone { .. } | Event::BarOrder(_) => {
+                bar_seen(&event)
+            }
+            Event::Menu { .. } | Event::MenuGone => menu_seen(&event),
             Event::WindowDamage {
                 window,
                 first,
@@ -440,7 +502,7 @@ impl Driver {
             }
         };
         for act in (self.react)(&seen) {
-            self.act(act);
+            self.act(&act);
         }
         self.seen.push(seen);
     }
@@ -730,10 +792,10 @@ fn served(script: &[Command<'static>], fronting: Fronting<'_>) -> Served {
             .queue(&begin(fronting.slot_bytes, fronting.platform));
     }
     for &command in fronting.breaches {
-        front.borrow_mut().act(Act::Breach(command));
+        front.borrow_mut().act(&Act::Breach(command));
     }
     for &command in script {
-        front.borrow_mut().act(Act::Send(command));
+        front.borrow_mut().act(&Act::Send(command));
     }
     let bands = Rc::new(RefCell::new(Vec::new()));
     let keyed = Rc::new(Cell::new(None));
@@ -2475,6 +2537,139 @@ fn a_wimp_window_is_shown_drawn_and_asked_to_close_as_its_task_answers() {
     assert!(
         gone.is_some() && gone < ended,
         "gone before its task's end: {seen:?}"
+    );
+}
+
+/// A Wimp task, typed into BASIC and run: a text icon `Bar` put on the icon
+/// bar's right, the task ending with the buttons of the first click on it as
+/// its code.
+const BARRED: &[u8] = b"10DIM B% 100,I% 100:SYS \"Wimp_Initialise\",310,&4B534154,\"Bar\",0\r\
+20!I%=-1:I%!4=0:I%!8=0:I%!12=100:I%!16=40:I%!20=&17003001:$(I%+24)=\"Bar\"\r\
+30SYS \"Wimp_CreateIcon\",0,I% TO H%\r\
+40REPEAT:SYS \"Wimp_Poll\",1,B% TO R%\r\
+50UNTIL R%=6 AND B%!12=-2 AND B%!16=H%:SYS \"OS_Exit\",0,&58454241,B%!8\r\
+RUN\r";
+
+#[test]
+fn an_icon_on_the_bar_is_shown_and_a_click_on_its_slot_reaches_its_task() {
+    let click_it = |seen: &Seen| match *seen {
+        Seen::BarIcon(_, icon, _) => vec![Act::Send(Command::Input {
+            context: tairix_riscos_session::protocol::DESKTOP,
+            event: InputEvent::BarClick {
+                icon,
+                button: tairix_riscos_kernel::input::buttons::ADJUST,
+            },
+        })],
+        _ => Vec::new(),
+    };
+    let fronting = Fronting {
+        keys: BARRED,
+        react: click_it,
+        ..Fronting::default()
+    };
+    let Served { end, seen, .. } = served(&launch(b"BASIC"), fronting);
+    assert_eq!(end, End::Closed);
+    let icon = seen.iter().find_map(|seen| match seen {
+        Seen::BarIcon(context, icon, label) => Some((*context, *icon, label.clone())),
+        _ => None,
+    });
+    let (context, icon, label) = icon.expect("its icon shown");
+    assert_eq!((context, label.as_str()), (1, "Bar"));
+    let at = |wanted: &Seen| seen.iter().position(|seen| seen == wanted);
+    let (ordered, gone, ended) = (
+        at(&Seen::BarOrder(vec![icon])),
+        at(&Seen::BarIconGone(icon)),
+        at(&Seen::Ended(1, "exit 1".into())),
+    );
+    assert!(
+        ordered.is_some() && ordered < gone && gone < ended,
+        "ordered, gone, then its task ended, Adjust its code: {seen:?}"
+    );
+}
+
+/// A Wimp task, typed into BASIC and run, that puts an icon on the bar, opens
+/// its menu of two rows at a Menu click on it, and exits with the row chosen.
+const MENUED: &[u8] =
+    b"10DIM B% 100,I% 100,M% 100:SYS \"Wimp_Initialise\",310,&4B534154,\"Menu\",0\r\
+20!I%=-1:I%!4=0:I%!8=0:I%!12=100:I%!16=40:I%!20=&17003001:$(I%+24)=\"Menu\"\r\
+30SYS \"Wimp_CreateIcon\",0,I% TO H%\r\
+40$M%=\"Calc\":M%!12=&70207:M%!16=100:M%!20=44:M%!24=0\r\
+50M%!28=0:M%!32=-1:M%!36=&7000021:$(M%+40)=\"Info\"\r\
+60M%!52=&80:M%!56=-1:M%!60=&7000021:$(M%+64)=\"Quit\"\r\
+70REPEAT:SYS \"Wimp_Poll\",1,B% TO R%\r\
+80IF R%=6 AND B%!8=2 AND B%!12=-2 THEN SYS \"Wimp_CreateMenu\",,M%,B%!0-64,184\r\
+90UNTIL R%=9:SYS \"OS_Exit\",0,&58454241,B%!0\r\
+RUN\r";
+
+#[test]
+fn a_menu_opened_from_the_bar_is_told_answered_through_the_desktop_and_gone_before_its_end() {
+    let react = |seen: &Seen| match seen {
+        Seen::BarIcon(_, icon, _) => vec![Act::Send(Command::Input {
+            context: DESKTOP,
+            event: InputEvent::BarClick {
+                icon: *icon,
+                button: tairix_riscos_kernel::input::buttons::MENU,
+            },
+        })],
+        Seen::Menu(_, serial, _) => vec![Act::Send(Command::Menu(MenuAnswered::Chosen {
+            serial: *serial,
+            path: MenuPath::of(&[1]).expect("a path"),
+            adjust: false,
+            text: None,
+        }))],
+        _ => Vec::new(),
+    };
+    let fronting = Fronting {
+        keys: MENUED,
+        react,
+        ..Fronting::default()
+    };
+    let Served { end, seen, .. } = served(&launch(b"BASIC"), fronting);
+    assert_eq!(end, End::Closed);
+    let menus: Vec<_> = of(&seen, |seen| match seen {
+        Seen::Menu(..) | Seen::MenuGone => Some(seen.clone()),
+        _ => None,
+    });
+    let [Seen::Menu(context, _, plates), Seen::MenuGone] = menus.as_slice() else {
+        panic!("one tree told, then gone: {seen:?}");
+    };
+    assert_eq!(*context, 1);
+    assert_eq!(plates, &[vec!["Calc", "Info", "Quit"]]);
+    let at = |wanted: &Seen| seen.iter().position(|seen| seen == wanted);
+    assert!(
+        at(&Seen::MenuGone) < at(&Seen::Ended(1, "exit 1".into())),
+        "gone before its task's end, which chose Quit: {seen:?}"
+    );
+}
+
+/// A Wimp task, typed into BASIC and run, that opens a window of no size as
+/// the root of a menu — a dialogue box the protocol carries no window for —
+/// polls a little, and exits.
+const UNCARRIED: &[u8] = b"10DIM B% 100,W% 100:SYS \"Wimp_Initialise\",310,&4B534154,\"Test\",0\r\
+20W%!0=100:W%!4=100:W%!8=100:W%!12=100:W%!16=0:W%!20=0:W%!24=-1:W%!28=&FF000002\r\
+30W%!32=&01070207:W%!36=&000C0103:W%!40=0:W%!44=-100:W%!48=200:W%!52=0\r\
+40W%!56=&19:W%!60=0:W%!64=1:W%!68=0:$(W%+72)=\"Box\":W%!84=0\r\
+50SYS \"Wimp_CreateWindow\",,W% TO H%:SYS \"Wimp_CreateMenu\",,H%,400,400\r\
+60FOR I%=1 TO 3:SYS \"Wimp_Poll\",0,B% TO R%:NEXT:SYS \"OS_Exit\",0,&58454241,5\r\
+RUN\r";
+
+#[test]
+fn a_menu_s_dialogue_box_the_front_end_was_never_told_of_is_left_off_its_tree() {
+    let fronting = Fronting {
+        keys: UNCARRIED,
+        ..Fronting::default()
+    };
+    let Served { end, seen, .. } = served(&launch(b"BASIC"), fronting);
+    assert_eq!(end, End::Closed);
+    assert!(
+        !seen
+            .iter()
+            .any(|seen| matches!(seen, Seen::Menu(..) | Seen::Window(..))),
+        "no window and no tree naming it: {seen:?}"
+    );
+    assert!(
+        seen.contains(&Seen::Ended(1, "exit 5".into())),
+        "its task ran on to its end: {seen:?}"
     );
 }
 

@@ -28,6 +28,7 @@ use tairix_fsserve::VolumeAccess;
 use crate::data::{Archived, Check, Coding, Cursors, Data, Heap, Lead};
 use crate::format::{leaves_out, Content, Format, Placed, Read};
 use crate::name::{spelled, Charset, Spelled};
+use crate::places::PlaceBudget;
 use crate::region::{Regions, Sink};
 use crate::tree::{Body, Meta, Node, Recorded, Tree, MAX_MEMBERS};
 use crate::wire::{le16, le32, le64, Out};
@@ -275,14 +276,18 @@ impl<A: VolumeAccess> Block for ArchiveBlock<'_, A> {
     }
 }
 
-/// Read the zip archive `regions` holds.
+/// Read the zip archive `regions` holds, its links read through cursors held
+/// to `budget`.
 ///
 /// # Errors
 ///
 /// [`DriverError::BadMagic`] for no end record or a central directory out of
 /// shape; [`DriverError::Unsupported`] for an archive split across disks or
 /// holding more members than this driver opens.
-pub(crate) fn read<A: VolumeAccess>(regions: &Regions<A>) -> Result<Read, DriverError> {
+pub(crate) fn read<A: VolumeAccess>(
+    regions: &Regions<A>,
+    budget: PlaceBudget,
+) -> Result<Read, DriverError> {
     let len = regions.len();
     let mut dev = ByteDevice::new(ArchiveBlock { regions })?;
     let end = ZipEnd::find(&mut dev, len)?.ok_or(DriverError::BadMagic)?;
@@ -298,7 +303,7 @@ pub(crate) fn read<A: VolumeAccess>(regions: &Regions<A>) -> Result<Read, Driver
         usize::try_from(end.comment.end - end.comment.start).map_err(|_| DriverError::BadMagic)?,
     )?;
     let mut tree = Tree::new(NameMatching::Exact, directory_meta());
-    let mut cursors = Cursors::default();
+    let mut cursors = Cursors::new(budget);
     let mut at = 0;
     let mut refusal = None;
     let mut records = 0u64;
@@ -575,9 +580,11 @@ fn link_target<A: VolumeAccess>(
         .ok_or(DriverError::OutOfRange)?;
     archived = located(regions, archived)?;
     let mut target = tairix_util::fallible::filled(len, 0u8).ok_or(DriverError::OutOfMemory)?;
-    // A link is read once, never by a cursor a file's read could resume.
-    let got = cursors.read(regions, (0, 0), &archived, 0, &mut target)?;
+    // A link is read once, never by a cursor a file's read could resume, and
+    // nothing of the read is kept for the next link's, whatever came of it.
+    let got = cursors.read(regions, (0, 0), &archived, 0, &mut target);
     cursors.forget(0);
+    let got = got?;
     if got != len || target.contains(&0) {
         return Err(DriverError::OutOfRange);
     }

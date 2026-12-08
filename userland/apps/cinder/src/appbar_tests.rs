@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use tairix_abi::window_ipc::AppMenuRowView;
 
 /// The declaration's own row, the one between the information row and *Quit*.
-fn own_row(loose: bool) -> (u16, &'static str, AppMenuSymbol) {
+fn own_row(loose: bool) -> (u16, &'static str, Option<AppMenuSymbol>) {
     let bar = declaration(7, loose).expect("the fixed rows fit");
     assert_eq!(bar.event_endpoint, 7);
     assert_eq!(bar.click, AppBarClick::RaiseOrOpen);
@@ -32,11 +32,11 @@ fn own_row(loose: bool) -> (u16, &'static str, AppMenuSymbol) {
 fn the_row_says_what_the_pen_button_says_for_either_whereabouts() {
     assert_eq!(
         own_row(false),
-        (ROW_OUT, LET_OUT_LABEL, AppMenuSymbol::LetOut)
+        (ROW_OUT, LET_OUT_LABEL, Some(AppMenuSymbol::LetOut))
     );
     assert_eq!(
         own_row(true),
-        (ROW_OUT, BRING_HOME_LABEL, AppMenuSymbol::BringHome)
+        (ROW_OUT, BRING_HOME_LABEL, Some(AppMenuSymbol::BringHome))
     );
     assert_ne!(ROW_OUT, QUIT_ROW);
 }

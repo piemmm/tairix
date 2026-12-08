@@ -123,6 +123,12 @@ impl<'h, F: ServedFilesystem, C: Clock> Server<'h, F, C> {
         self.fs.flush()
     }
 
+    /// Let the driver give back what the memory pressure now in force no
+    /// longer leaves it: the band changed.
+    pub fn relieve(&mut self) {
+        self.fs.relieve();
+    }
+
     /// The driver served.
     pub fn filesystem(&mut self) -> &mut F {
         &mut self.fs

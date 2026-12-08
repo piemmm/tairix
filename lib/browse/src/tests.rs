@@ -7737,7 +7737,7 @@ fn display_offers_every_view_and_marks_the_one_in_force() {
                 context_choice_from_item(item.id),
                 Some(ContextChoice::Display(mode))
             );
-            assert_eq!(item.symbol, mode.symbol());
+            assert_eq!(item.symbol, Some(mode.symbol()));
             let shown = mode == ViewMode::SmallIcons;
             assert_eq!(item.mark == AppMenuMark::Radio, shown, "{mode:?}");
             assert_eq!(item.enabled, !shown, "{mode:?}");
@@ -7797,8 +7797,8 @@ fn display_offers_the_listing_s_orders_and_marks_the_one_in_force() {
             assert_eq!(item.enabled, !in_force, "{}", item.label);
             assert_eq!(item.reason.is_empty(), !in_force, "{}", item.label);
         }
-        assert_eq!(orders[1].symbol, SortKey::Size.symbol());
-        assert_eq!(orders[5].symbol, SortDirection::Descending.symbol());
+        assert_eq!(orders[1].symbol, Some(SortKey::Size.symbol()));
+        assert_eq!(orders[5].symbol, Some(SortDirection::Descending.symbol()));
     });
 }
 

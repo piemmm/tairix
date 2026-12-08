@@ -175,6 +175,7 @@ fn polled(os: &mut Os<'_>, regs: &mut Regs, earliest: Option<u32>) -> Result<(),
     // A redraw its task left unfinished ends with its poll.
     crate::redraw::end(os)?;
     crate::shown::refresh_titles(os, handle)?;
+    crate::bar::draw_changed(os, handle)?;
     let started = os.now();
     let pressed = crate::input::tick(os, started)?;
     let began = crate::with_tasks(os, |tasks| tasks.task(handle).and_then(|task| task.polling))?;
@@ -186,6 +187,7 @@ fn polled(os: &mut Os<'_>, regs: &mut Regs, earliest: Option<u32>) -> Result<(),
         polling
     } else {
         note_answered(os, handle)?;
+        crate::menu::polled(os, handle)?;
         let pre = crate::filter::pre(os, mask, block, handle)?;
         filtered = pre.is_some();
         fresh_polling(os, handle, pre.unwrap_or(mask), poll_word, earliest)?

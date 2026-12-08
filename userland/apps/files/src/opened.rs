@@ -2,21 +2,23 @@
 //! opened them, and when each is to be unmounted: once no window shows it, if
 //! nothing else is using it then.
 //!
-//! The kernel decides whether anything else is using a volume, by refusing an
-//! idle detach of one still held (`DetachMode::Idle`); this decides only when
-//! to ask. A volume found in use is asked about again as soon as something this
-//! file manager started ends, or a window shows it and leaves it again. Nothing
-//! says when a holder elsewhere lets go, so failing those it is asked again
-//! after a wait that doubles each time it is still in use, from
-//! [`FIRST_RETRY_NS`] to [`LONGEST_RETRY_NS`] — a volume held all day costs a
-//! question every few minutes, never one a turn.
+//! The kernel decides whether anything else is using a volume, answering an
+//! idle detach (`DetachMode::Idle`) of one still held by leaving it as it is;
+//! this decides only when to ask. A volume an image this file manager opened
+//! lies inside is not asked about until that image is unmounted. A volume
+//! found in use is asked about again as soon as something this file manager
+//! started ends, a volume it opened is unmounted, or a window shows it and
+//! leaves it again. Nothing says when a holder elsewhere lets go, so failing
+//! those it is asked again after a wait that doubles each time it is still in
+//! use, from [`FIRST_RETRY_NS`] to [`LONGEST_RETRY_NS`] — a volume held all
+//! day costs a question every few minutes, never one a turn.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::sysinfo::VOLUME_ID_LEN;
-use tairix_abi::volume::DetachMode;
 use tairix_abi::{Errno, STORAGE_CATALOG};
+use tairix_browse::mount::Mounted;
 use tairix_util::fallible;
 
 /// The first wait before a volume found in use is asked about again.
@@ -42,6 +44,8 @@ enum Unmount {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Opened {
     volume_id: [u8; VOLUME_ID_LEN],
+    /// Where the image it was attached from lies, root-first.
+    image: Vec<String>,
     /// Every place it is known to be shown at, root-first: its catalog entry
     /// first, whose last component is what the user calls it, then any other
     /// it was found shown through.
@@ -65,20 +69,20 @@ impl Opened {
     }
 }
 
+/// A copy of the path `parts`, or `None` where there is no room for it.
+fn copied(parts: &[String]) -> Option<Vec<String>> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(parts.len()).ok()?;
+    for part in parts {
+        copy.push(fallible::concatenated(&[part])?);
+    }
+    Some(copy)
+}
+
 /// Add a copy of `root` to `roots`, or answer `false` where there is no room
 /// for it.
 fn note_root(roots: &mut Vec<Vec<String>>, root: &[String]) -> bool {
-    let mut copy = Vec::new();
-    if copy.try_reserve_exact(root.len()).is_err() {
-        return false;
-    }
-    for part in root {
-        let Some(part) = fallible::concatenated(&[part]) else {
-            return false;
-        };
-        copy.push(part);
-    }
-    fallible::push(roots, copy)
+    copied(root).is_some_and(|copy| fallible::push(roots, copy))
 }
 
 /// The volumes this file manager attached for an open, and which of them to
@@ -107,17 +111,23 @@ impl OpenedVolumes {
         }
     }
 
-    /// Note that opening an image attached the volume published as
-    /// `volume_id` under `name`; one already noted is left as it is.
+    /// Note that opening the image at `image` attached the volume published
+    /// as `volume_id` under `name`; one already noted is left as it is.
     ///
     /// # Errors
     ///
     /// [`Errno::OutOfMemory`] where there is no room to note it: the volume
     /// is then never unmounted for being closed, which loses nothing.
-    pub fn opened(&mut self, volume_id: [u8; VOLUME_ID_LEN], name: &str) -> Result<(), Errno> {
+    pub fn opened(
+        &mut self,
+        volume_id: [u8; VOLUME_ID_LEN],
+        name: &str,
+        image: &[String],
+    ) -> Result<(), Errno> {
         if self.volumes.iter().any(|held| held.volume_id == volume_id) {
             return Ok(());
         }
+        let image = copied(image).ok_or(Errno::OutOfMemory)?;
         let text =
             |part: &str| tairix_util::fallible::concatenated(&[part]).ok_or(Errno::OutOfMemory);
         let mut catalog = Vec::new();
@@ -134,6 +144,7 @@ impl OpenedVolumes {
             .map_err(|_| Errno::OutOfMemory)?;
         self.volumes.push(Opened {
             volume_id,
+            image,
             roots,
             unmount: Unmount::Due,
             backoff_ns: 0,
@@ -142,11 +153,27 @@ impl OpenedVolumes {
         Ok(())
     }
 
+    /// Whether a volume this file manager opened other than the one at `at`
+    /// was attached from an image inside it, so that one holds it mounted.
+    fn holds_another(&self, at: usize) -> bool {
+        let Some(outer) = self.volumes.get(at) else {
+            return false;
+        };
+        self.volumes.iter().enumerate().any(|(inner, volume)| {
+            inner != at
+                && outer
+                    .roots
+                    .iter()
+                    .any(|root| volume.image.starts_with(root))
+        })
+    }
+
     /// The unmount owed at `now_ns`, where `enabled`: of the first volume no
     /// window shows at any place it is known at — `on_show` answering whether
     /// one shows a place at or below a root — that nothing is known to hold, or
-    /// whose wait since it was found in use is over, and that is not one `lost`
-    /// names, which only the user may let go.
+    /// whose wait since it was found in use is over, that no image this file
+    /// manager opened lies inside, and that is not one `lost` names, which only
+    /// the user may let go.
     ///
     /// One is asked for at a time, and not again until its answer lands, so
     /// unmounts the user did not ask for never crowd out an eject they did.
@@ -161,7 +188,11 @@ impl OpenedVolumes {
             .iter()
             .any(|volume| volume.unmount == Unmount::Asked);
         let mut owed = None;
-        for (at, volume) in self.volumes.iter_mut().enumerate() {
+        for at in 0..self.volumes.len() {
+            let holds = self.holds_another(at);
+            let Some(volume) = self.volumes.get_mut(at) else {
+                break;
+            };
             if volume.unmount == Unmount::Asked {
                 continue;
             }
@@ -173,7 +204,7 @@ impl OpenedVolumes {
             }
             let waiting =
                 matches!(volume.unmount, Unmount::InUse { retry_ns } if retry_ns > now_ns);
-            if asking || !enabled || waiting || lost(&volume.volume_id) {
+            if asking || !enabled || waiting || holds || lost(&volume.volume_id) {
                 continue;
             }
             volume.unmount = Unmount::Asked;
@@ -235,9 +266,14 @@ impl OpenedVolumes {
     /// volume found in use is worth asking about again. Any other child — one
     /// of its own decoders — held none of them, so its end asks nothing.
     pub fn child_ended(&mut self, launched: bool) {
-        if !launched {
-            return;
+        if launched {
+            self.let_go();
         }
+    }
+
+    /// Something that may have held a volume found in use let go of it: each
+    /// is worth asking about again.
+    fn let_go(&mut self) {
         for volume in &mut self.volumes {
             if matches!(volume.unmount, Unmount::InUse { .. }) {
                 volume.unmount = Unmount::Due;
@@ -263,8 +299,9 @@ impl OpenedVolumes {
         }
         self.volumes
             .iter()
-            .filter(|volume| !lost(&volume.volume_id))
-            .filter_map(|volume| match volume.unmount {
+            .enumerate()
+            .filter(|(at, volume)| !lost(&volume.volume_id) && !self.holds_another(*at))
+            .filter_map(|(_, volume)| match volume.unmount {
                 Unmount::InUse { retry_ns } => Some(retry_ns),
                 Unmount::Due | Unmount::Asked => None,
             })
@@ -274,11 +311,12 @@ impl OpenedVolumes {
     /// Note what the unmount of the volume published as `volume_id` came to,
     /// at `now_ns`. Found in use, it waits for something to let it go, or for
     /// a wait twice the last; unmounted, gone already, or refused for a reason
-    /// the user was told, it is not asked about again.
+    /// the user was told, it is not asked about again, and one unmounted may
+    /// have been what held another found in use.
     pub fn landed(
         &mut self,
         volume_id: [u8; VOLUME_ID_LEN],
-        answer: Result<(), Errno>,
+        answer: Result<&Mounted, Errno>,
         now_ns: u64,
     ) {
         let Some(at) = self
@@ -289,7 +327,7 @@ impl OpenedVolumes {
             return;
         };
         match answer {
-            Err(err) if DetachMode::Idle.left_in_use(err) => {
+            Ok(Mounted::LeftInUse) => {
                 if let Some(volume) = self.volumes.get_mut(at) {
                     volume.backoff_ns = if volume.backoff_ns == 0 {
                         FIRST_RETRY_NS
@@ -301,21 +339,30 @@ impl OpenedVolumes {
                     };
                 }
             }
-            Ok(()) | Err(_) => {
+            Ok(_) => {
+                self.volumes.remove(at);
+                self.let_go();
+            }
+            Err(_) => {
                 self.volumes.remove(at);
             }
         }
     }
 
     /// Note that the mount table lists the volumes `mounted` names: one listed
-    /// before and missing now was unmounted some other way, and is forgotten.
+    /// before and missing now was unmounted some other way, and is forgotten,
+    /// having perhaps held another found in use.
     pub fn mounted(&mut self, mounted: impl Fn(&[u8; VOLUME_ID_LEN]) -> bool) {
+        let before = self.volumes.len();
         self.volumes.retain_mut(|volume| {
             let listed = mounted(&volume.volume_id);
             let keep = listed || !volume.seen;
             volume.seen |= listed;
             keep
         });
+        if self.volumes.len() < before {
+            self.let_go();
+        }
     }
 }
 

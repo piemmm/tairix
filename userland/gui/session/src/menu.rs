@@ -25,7 +25,8 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use tairix_abi::window_ipc::{AppMenuItemId, MenuRefusal, APP_MENU_ENTRY_MAX};
+use tairix_abi::window_ipc::{AppMenuItemId, MenuOwner, MenuRefusal, APP_MENU_ENTRY_MAX};
+use tairix_abi::ProcId;
 use tairix_controls::damage::{self, Repaint};
 use tairix_controls::{
     plate_rect, AboutSheet, ChainChild, ChainModel, ChainRow, ClipboardChord, ControlState, Menu,
@@ -57,12 +58,14 @@ pub(crate) fn marked(item: MenuItem, chosen: bool) -> MenuItem {
 /// Who asked for the chain, and therefore where its one answer goes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ChainOwner {
-    /// An application's window. The answer is the `MenuClosed` naming
-    /// `open_id` that the engine holds it to.
-    Window {
-        /// The window-channel id of the window the chain is scoped by.
-        window_id: u64,
-        /// The session-minted id of the open this chain answers.
+    /// An application's window or hosted slot. The answer is the
+    /// `MenuClosed` naming `open_id` that the engine holds it to.
+    App {
+        /// The kernel-attested application whose chain it is.
+        client: ProcId,
+        /// Its window or hosted slot the chain belongs to.
+        owner: MenuOwner,
+        /// The application's id for the open this chain answers.
         open_id: u64,
         /// The application's number for the rows the chain shows, which an
         /// answer chosen from them hands back.
@@ -121,6 +124,11 @@ pub enum ChainAnswer {
     /// A repeatable row was chosen and the chain is still up: the owner acts
     /// on it, and its chain's end is answered later.
     Repeated(AppMenuItemId),
+    /// The pointer reached a row whose child its owner gives: the owner may
+    /// give it while the row still wants it.
+    ChildWanted(AppMenuItemId),
+    /// The child given to a row is shown no longer.
+    ChildLeft(AppMenuItemId),
     /// The chain ended.
     Ended(ChainOutcome),
 }
@@ -132,6 +140,9 @@ pub enum ChainAction {
     Consumed,
     /// The chain's geometry or pixels changed; re-present its surfaces.
     Redraw,
+    /// The event is the window lent to the chain as a row's child: the seat
+    /// routes it there as it routes any event to a window.
+    Lent,
     /// The chain closed.
     ///
     /// Neither the answer nor the surfaces are here. The answer leaves through
@@ -364,11 +375,102 @@ pub struct MenuChain {
     answers: Vec<(ChainOwner, ChainAnswer)>,
 }
 
+/// A child its owner gave a row as the row was reached: its rows follow the
+/// open's own in the chain's one model, from `from`.
+#[derive(Clone, Debug)]
+struct Gift {
+    /// The depth of the plate whose open row it hangs from.
+    depth: usize,
+    /// That row.
+    item: AppMenuItemId,
+    /// The first of its rows in the model.
+    from: usize,
+}
+
+/// One of the owner's own windows lent to the chain as a row's child, hung
+/// where a plate would hang.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct LentWindow {
+    /// The depth of the plate whose open row it hangs from.
+    depth: usize,
+    /// That row.
+    item: AppMenuItemId,
+    /// The window-channel id of the window.
+    window_id: u64,
+    /// Where it hangs.
+    rect: Rect,
+}
+
+/// The children given a chain, lifted off it while its stated rows are
+/// restated: the plates from `base` down, the gifts among them, and the
+/// chain's own state on those plates, put back with them.
+struct Lifted {
+    base: usize,
+    plates: Vec<Plate>,
+    gifts: Vec<LiftedGift>,
+    window: Option<LentWindow>,
+    flash: Option<Flash>,
+    settle: Option<Settle>,
+    drag: Option<Drag>,
+    lent: Option<usize>,
+    info: Option<InfoPanel>,
+    entry: Option<EntrySurface>,
+}
+
+/// One child given, lifted: its rows, each with the index among them of the
+/// row it is filed under, none for its opener's.
+struct LiftedGift {
+    depth: usize,
+    item: AppMenuItemId,
+    rows: Vec<(Option<usize>, ChainRow)>,
+}
+
+/// The row of the plate at `depth` whose child its owner gives, wanted and
+/// not yet given: asked for once the routing that reached it settles, so a
+/// sweep across such rows asks only for the one it ends on.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct Wanted {
+    depth: usize,
+    item: AppMenuItemId,
+    asked: bool,
+}
+
+/// Why a child given a row was not taken.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum GiftRefused {
+    /// No chain of the giver's is up, or the row does not want its child
+    /// now: the pointer left it, or another row's child is open.
+    NotWanted,
+    /// Its rows cannot be a plate, or it would hang past the deepest plate
+    /// a chain shows.
+    Unshowable,
+    /// A row of it carries an id the chain already shows, which would make
+    /// a choice of either ambiguous.
+    Ambiguous,
+}
+
+/// The deepest a chain grows: a plate per level, the root's among them. A
+/// child its owner gives hangs no deeper, nor does a submenu filed in one.
+pub const GIVEN_DEPTH_MOST: usize = 8;
+
 /// Everything one open chain is.
 #[derive(Clone, Debug)]
 struct OpenChain {
     owner: ChainOwner,
     model: ChainModel,
+    /// How many of the model's rows its owner opened or restated it with:
+    /// those after them are the children it gave, in [`Self::gifts`].
+    stated: usize,
+    /// The children given, shallowest first, each hanging from a row of the
+    /// plate before its own.
+    gifts: Vec<Gift>,
+    /// The row whose child its owner has not given.
+    wanted: Option<Wanted>,
+    /// The owner's window lent as the deepest plate's row's child.
+    window: Option<LentWindow>,
+    /// Askings and leavings owed the owner, in the order they arose, queued
+    /// with its answers as the event that raised them is done.
+    owed: Vec<ChainAnswer>,
     plates: Vec<Plate>,
     /// The information panel hanging off the deepest plate, if one is open.
     info: Option<InfoPanel>,
@@ -430,7 +532,23 @@ impl MenuChain {
     /// with the `MenuClosed` the engine holds it to, and a kept choice with a
     /// `MenuChosen`; the desktop's own are answered in-process.
     pub fn take_answers(&mut self) -> Vec<(ChainOwner, ChainAnswer)> {
+        self.ask_wanted();
         core::mem::take(&mut self.answers)
+    }
+
+    /// Ask the open chain's owner for the child of the row it wants, where it
+    /// has not been asked: once per settled routing, after whatever the
+    /// routing let go.
+    fn ask_wanted(&mut self) {
+        let Some(chain) = self.open.as_mut() else {
+            return;
+        };
+        let Some(wanted) = chain.wanted.as_mut().filter(|wanted| !wanted.asked) else {
+            return;
+        };
+        wanted.asked = true;
+        self.answers
+            .push((chain.owner.clone(), ChainAnswer::ChildWanted(wanted.item)));
     }
 
     /// Report who owns the open chain if the frame just handed to the display
@@ -476,7 +594,7 @@ impl MenuChain {
     #[must_use]
     pub fn owner_window(&self) -> Option<u64> {
         match self.owner()? {
-            ChainOwner::Window { window_id, .. } => Some(*window_id),
+            ChainOwner::App { owner, .. } => owner.window(),
             ChainOwner::Backdrop { .. }
             | ChainOwner::Bar(_)
             | ChainOwner::Picker { .. }
@@ -512,9 +630,15 @@ impl MenuChain {
         model.resolve_glyphs(geom.scale, geom.theme);
         let root = plate_for(&model, None)?;
         self.close_open();
+        let stated = model.rows().len();
         let mut chain = OpenChain {
             owner,
             model,
+            stated,
+            gifts: Vec::new(),
+            wanted: None,
+            window: None,
+            owed: Vec::new(),
             plates: alloc::vec![root],
             info: None,
             entry: None,
@@ -931,10 +1055,138 @@ impl MenuChain {
     /// A pointer at rest sends nothing, so this is what makes a rest on a
     /// crossed row choose it.
     pub fn tick(&mut self, now_ns: u64, geom: &ChainGeometry<'_>) -> bool {
-        self.open.as_mut().is_some_and(|chain| {
-            let settled = chain.settle_due(now_ns, geom);
-            chain.flash_due(now_ns, geom) || settled
-        })
+        let Some(chain) = self.open.as_mut() else {
+            return false;
+        };
+        let settled = chain.settle_due(now_ns, geom);
+        let changed = chain.flash_due(now_ns, geom) || settled;
+        self.take_owed();
+        changed
+    }
+
+    /// Queue the askings and leavings the open chain owes its owner. Owing
+    /// none costs nothing: this runs on every routed pointer sample, and an
+    /// owner can carry a catalog id.
+    fn take_owed(&mut self) {
+        let Some(chain) = self.open.as_mut().filter(|chain| !chain.owed.is_empty()) else {
+            return;
+        };
+        let owner = chain.owner.clone();
+        self.answers
+            .extend(chain.owed.drain(..).map(|asked| (owner.clone(), asked)));
+    }
+
+    /// Whether the chain owes answers [`take_answers`](Self::take_answers)
+    /// has not yet taken: a loop with any to deliver delivers them before it
+    /// sleeps, since a rest that settled a crossing raised its asking with no
+    /// event behind it.
+    #[must_use]
+    pub fn owes_answers(&self) -> bool {
+        !self.answers.is_empty()
+            || self
+                .open
+                .as_ref()
+                .and_then(|chain| chain.wanted)
+                .is_some_and(|wanted| !wanted.asked)
+    }
+
+    /// Give row `item` of `owner`'s chain the rows its owner gave as the row
+    /// was reached, hung as the plate below it — in place of the child it
+    /// showed, where it showed one.
+    ///
+    /// # Errors
+    ///
+    /// [`GiftRefused`] where no chain of `owner`'s wants the child, or the
+    /// rows cannot be shown; the chain is left as it was.
+    pub fn give_rows(
+        &mut self,
+        owner: &ChainOwner,
+        item: AppMenuItemId,
+        rows: &ChainModel,
+        geom: &ChainGeometry<'_>,
+    ) -> Result<(), GiftRefused> {
+        let chain = self
+            .open
+            .as_mut()
+            .filter(|chain| same_open(&chain.owner, owner))
+            .ok_or(GiftRefused::NotWanted)?;
+        let at = chain.giftable(item).ok_or(GiftRefused::NotWanted)?;
+        let hung = chain.hang_rows(at, item, rows, geom);
+        self.take_owed();
+        hung
+    }
+
+    /// Lend `owner`'s window `window_id`, `size` physical pixels, to its
+    /// chain as row `item`'s child, as [`Self::give_rows`] hangs rows. The
+    /// seat places it at [`Self::lent_window`] and routes to it what the
+    /// chain answers [`ChainAction::Lent`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::give_rows`].
+    pub fn give_window(
+        &mut self,
+        owner: &ChainOwner,
+        item: AppMenuItemId,
+        window: (u64, (u32, u32)),
+        geom: &ChainGeometry<'_>,
+    ) -> Result<(), GiftRefused> {
+        let chain = self
+            .open
+            .as_mut()
+            .filter(|chain| same_open(&chain.owner, owner))
+            .ok_or(GiftRefused::NotWanted)?;
+        let at = chain.giftable(item).ok_or(GiftRefused::NotWanted)?;
+        let lent = chain.lend_window(at, item, window, geom);
+        self.take_owed();
+        lent
+    }
+
+    /// The window lent to the open chain as a row's child, and where it
+    /// hangs, in screen pixels.
+    #[must_use]
+    pub fn lent_window(&self) -> Option<(u64, Rect)> {
+        let lent = self.open.as_ref()?.window?;
+        Some((lent.window_id, lent.rect))
+    }
+
+    /// The window `window_id` its owner resized to `size` physical pixels: a
+    /// chain it is lent to takes it at its new size where it stands.
+    pub fn lent_resized(&mut self, window_id: u64, (width, height): (u32, u32)) {
+        let lent = self
+            .open
+            .as_mut()
+            .and_then(|chain| chain.window.as_mut())
+            .filter(|lent| lent.window_id == window_id);
+        if let Some(lent) = lent {
+            lent.rect.width = width;
+            lent.rect.height = height;
+        }
+    }
+
+    /// The window `window_id` gone, closed by its owner: a chain it was lent
+    /// to lets it go, untold. Returns whether it was lent.
+    pub fn window_gone(&mut self, window_id: u64) -> bool {
+        let Some(chain) = self.open.as_mut() else {
+            return false;
+        };
+        let Some(lent) = chain.window.take_if(|lent| lent.window_id == window_id) else {
+            return false;
+        };
+        if let Some(plate) = chain.plates.get_mut(lent.depth) {
+            plate.open_row = None;
+            plate.repaint = Repaint::Whole;
+        }
+        true
+    }
+
+    /// End `owner`'s chain at its owner's word, answering it `Dismissed`.
+    /// Returns whether one of its was up.
+    pub fn end(&mut self, owner: &ChainOwner) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|chain| same_open(&chain.owner, owner))
+            && self.close_open()
     }
 
     /// Show `model` in the chain `owner` has up, its answers going to `to`
@@ -957,9 +1209,14 @@ impl MenuChain {
     ) -> Result<bool, ModelRefused> {
         match self.open.as_mut() {
             Some(chain) if chain.owner == *owner => {
-                chain.restate(model, geom)?;
-                chain.owner = to;
-                Ok(true)
+                let restated = chain.restate(model, geom);
+                if restated.is_ok() {
+                    chain.owner = to;
+                }
+                // A gift whose row no longer gives one is told let go now,
+                // not at the pointer's next move.
+                self.take_owed();
+                restated.map(|()| true)
             }
             _ => Ok(false),
         }
@@ -1010,6 +1267,17 @@ impl MenuChain {
         owned_by(self.owner(), window_id) && self.close_open()
     }
 
+    /// Close the chain if `client`'s hosted slot `slot_id` owns it: the slot
+    /// was withdrawn, or its host died. Returns whether it did.
+    pub fn dismiss_slot(&mut self, client: ProcId, slot_id: u64) -> bool {
+        let owns = matches!(
+            self.owner(),
+            Some(ChainOwner::App { client: owner, owner: MenuOwner::Slot(slot), .. })
+                if (*owner, *slot) == (client, slot_id)
+        );
+        owns && self.close_open()
+    }
+
     /// Route one seat event into the chain.
     ///
     /// While a chain is up the seat's pointer and keyboard are its own: every
@@ -1033,9 +1301,17 @@ impl MenuChain {
                 chain.on_key(*key, *modifiers, geom)
             }
             InputEvent::KeyReleased { .. } | InputEvent::ModifiersChanged { .. } => {
-                ChainAction::Consumed
+                if chain.window.is_some() {
+                    ChainAction::Lent
+                } else {
+                    ChainAction::Consumed
+                }
             }
             _ => chain.on_pointer(event, pointer, geom, now_ns),
+        };
+        self.take_owed();
+        let Some(chain) = self.open.as_mut() else {
+            return acted;
         };
         if let Some(item) = chain.kept.take() {
             self.answers
@@ -1087,16 +1363,36 @@ pub fn resolve_chain_icons(
 
 /// Whether `owner` is the window-channel window `window_id`.
 fn owned_by(owner: Option<&ChainOwner>, window_id: u64) -> bool {
-    matches!(
-        owner,
-        Some(
-            ChainOwner::Window { window_id: id, .. }
-                | ChainOwner::Picker {
-                    for_window: Some(id),
-                    ..
-                }
-        ) if *id == window_id
-    )
+    match owner {
+        Some(ChainOwner::App { owner, .. }) => owner.window() == Some(window_id),
+        Some(ChainOwner::Picker {
+            for_window: Some(id),
+            ..
+        }) => *id == window_id,
+        _ => false,
+    }
+}
+
+/// Whether `owner`, a chain's, and `asked`, an application's own naming of
+/// it, are the same open: its revision may have moved on since.
+pub(crate) fn same_open(owner: &ChainOwner, asked: &ChainOwner) -> bool {
+    match (owner, asked) {
+        (
+            ChainOwner::App {
+                client,
+                owner,
+                open_id,
+                ..
+            },
+            ChainOwner::App {
+                client: asked_client,
+                owner: asked_owner,
+                open_id: asked_open,
+                ..
+            },
+        ) => (client, owner, open_id) == (asked_client, asked_owner, asked_open),
+        _ => false,
+    }
 }
 
 /// Why a model cannot be shown as a chain.
@@ -1234,6 +1530,10 @@ impl OpenChain {
                 entry.rect = rect;
             }
         }
+        if let Some(lent) = self.window {
+            let rect = self.hang(lent.rect.width, lent.rect.height, geom);
+            self.window = Some(LentWindow { rect, ..lent });
+        }
     }
 
     /// The region a child of the plate at `depth` is placed against: that
@@ -1272,6 +1572,7 @@ impl OpenChain {
 
     /// Close every plate deeper than `depth`, and anything hanging off them.
     fn truncate_to(&mut self, depth: usize) {
+        self.let_go(depth, None);
         self.plates.truncate(depth + 1);
         self.info = None;
         // A field the user never committed answers nothing: the text is the
@@ -1283,9 +1584,127 @@ impl OpenChain {
         }
     }
 
+    /// Let go of the children given rows of the plates at `depth` and deeper,
+    /// their rows with them: each told its owner, deepest first, but for the
+    /// one at `depth` given again as `again`.
+    fn let_go(&mut self, depth: usize, again: Option<AppMenuItemId>) {
+        let told = |at: usize, item: AppMenuItemId| !(at == depth && again == Some(item));
+        if let Some(lent) = self.window.take_if(|lent| lent.depth >= depth) {
+            if told(lent.depth, lent.item) {
+                self.owed.push(ChainAnswer::ChildLeft(lent.item));
+            }
+        }
+        while let Some(gift) = self.gifts.pop_if(|gift| gift.depth >= depth) {
+            self.model.truncate(gift.from);
+            if told(gift.depth, gift.item) {
+                self.owed.push(ChainAnswer::ChildLeft(gift.item));
+            }
+        }
+        self.wanted = self.wanted.filter(|wanted| wanted.depth < depth);
+    }
+
+    /// The plate depth and the row's index on it where row `item` stands as
+    /// its plate's open row, wanting or showing the child its owner gives.
+    fn giftable(&self, item: AppMenuItemId) -> Option<(usize, usize)> {
+        self.plates.iter().enumerate().find_map(|(depth, plate)| {
+            let index = plate.open_row?;
+            let row = self.model.rows().get(*plate.rows.get(index)?)?;
+            (row.id() == Some(item) && matches!(row.child(), ChainChild::Given))
+                .then_some((depth, index))
+        })
+    }
+
+    /// Hang `rows`, the child its owner gave row `index` of the plate at
+    /// `depth`, as the plate below it: titled by the rows' own title where
+    /// they state one, and in place of whatever that row showed.
+    fn hang_rows(
+        &mut self,
+        (depth, index): (usize, usize),
+        item: AppMenuItemId,
+        rows: &ChainModel,
+        geom: &ChainGeometry<'_>,
+    ) -> Result<(), GiftRefused> {
+        let opener = self
+            .plates
+            .get(depth)
+            .and_then(|plate| plate.rows.get(index))
+            .copied()
+            .ok_or(GiftRefused::NotWanted)?;
+        if depth + 1 >= GIVEN_DEPTH_MOST || !rows.rows().iter().any(|row| row.parent().is_none()) {
+            return Err(GiftRefused::Unshowable);
+        }
+        // The rows of the children this one replaces are not the chain's
+        // once it hangs.
+        let kept = self
+            .gifts
+            .iter()
+            .find(|gift| gift.depth >= depth)
+            .map_or(self.model.rows().len(), |gift| gift.from);
+        if self.clashes(kept, rows.rows()) {
+            return Err(GiftRefused::Ambiguous);
+        }
+        self.let_go(depth, Some(item));
+        self.plates.truncate(depth + 1);
+        self.info = None;
+        self.entry = None;
+        let from = self.model.rows().len();
+        for row in rows.rows() {
+            let parent = row.parent().map_or(opener, |at| from + at);
+            self.model.push(row.clone().under(parent));
+        }
+        self.model.resolve_glyphs(geom.scale, geom.theme);
+        let mut plate =
+            plate_for(&self.model, Some(opener)).map_err(|_| GiftRefused::Unshowable)?;
+        if !rows.title().is_empty() {
+            plate.band.set_title(rows.title());
+        }
+        self.plates.push(plate);
+        if let Some(parent) = self.plates.get_mut(depth) {
+            parent.open_row = Some(index);
+        }
+        self.gifts.push(Gift { depth, item, from });
+        self.wanted = None;
+        self.replace_geometry(geom);
+        Ok(())
+    }
+
+    /// Lend `window_id`, `size` physical pixels, to the chain as the child
+    /// its owner gave row `index` of the plate at `depth`, hung where a
+    /// plate below it would hang.
+    fn lend_window(
+        &mut self,
+        (depth, index): (usize, usize),
+        item: AppMenuItemId,
+        (window_id, (width, height)): (u64, (u32, u32)),
+        geom: &ChainGeometry<'_>,
+    ) -> Result<(), GiftRefused> {
+        if depth + 1 >= GIVEN_DEPTH_MOST || width == 0 || height == 0 {
+            return Err(GiftRefused::Unshowable);
+        }
+        self.let_go(depth, Some(item));
+        self.plates.truncate(depth + 1);
+        self.info = None;
+        self.entry = None;
+        if let Some(parent) = self.plates.get_mut(depth) {
+            parent.open_row = Some(index);
+        }
+        let rect = self.hang(width, height, geom);
+        self.window = Some(LentWindow {
+            depth,
+            item,
+            window_id,
+            rect,
+        });
+        self.wanted = None;
+        Ok(())
+    }
+
     /// The chain's surface the pointer is over, deepest first — a child is
     /// drawn over its parent, so the deepest match owns the point.
     fn surface_at(&self, pointer: Point) -> Option<Hit> {
+        if self.window.is_some_and(|lent| lent.rect.contains(pointer)) {
+            return Some(Hit::Lent);
+        }
         if self.info.as_ref().is_some_and(|p| p.rect.contains(pointer)) {
             return Some(Hit::Info);
         }
@@ -1338,6 +1757,8 @@ impl OpenChain {
             // The information panel states facts and offers no action, so a
             // pointer over it is claimed and does nothing.
             (_, Some(Hit::Info) | None) => ChainAction::Consumed,
+            // A lent window is its owner's to answer, as a window is.
+            (_, Some(Hit::Lent)) => ChainAction::Lent,
             // The field is a control, so a press in it positions its caret.
             (_, Some(Hit::Entry)) => self.entry_pointer(event, geom),
             (_, Some(Hit::Plate(depth))) => {
@@ -1701,6 +2122,7 @@ impl OpenChain {
             return ChainAction::Consumed;
         }
         let child = entry.child().clone();
+        let id = entry.id();
         // A field's band is titled from the row it hangs off, taken before
         // the model borrow ends — and only for the child that wants one, so
         // an ordinary arrival allocates nothing.
@@ -1728,20 +2150,40 @@ impl OpenChain {
                 }
             }
             ChainChild::Submenu => {
-                match plate_for(&self.model, Some(model_row)) {
-                    Ok(child) => self.plates.push(child),
-                    // A submenu row whose plate holds nothing opens nothing,
-                    // rather than a plate with no way out of it.
-                    Err(ModelRefused::NoRows) => {
-                        if let Some(plate) = self.plates.get_mut(depth) {
-                            plate.open_row = None;
-                        }
-                        return ChainAction::Redraw;
+                let child = (depth + 1 < GIVEN_DEPTH_MOST)
+                    .then(|| plate_for(&self.model, Some(model_row)).ok())
+                    .flatten();
+                // A submenu row whose plate holds nothing opens nothing,
+                // rather than a plate with no way out of it, and nor does one
+                // past the deepest a chain grows.
+                let Some(child) = child else {
+                    if let Some(plate) = self.plates.get_mut(depth) {
+                        plate.open_row = None;
                     }
-                }
+                    return ChainAction::Redraw;
+                };
+                self.plates.push(child);
                 self.replace_geometry(geom);
                 ChainAction::Redraw
             }
+            // The owner is asked, and the row shows nothing until it gives;
+            // a row past the deepest a chain grows opens nothing at all.
+            ChainChild::Given => match id {
+                Some(item) if depth + 1 < GIVEN_DEPTH_MOST => {
+                    self.wanted = Some(Wanted {
+                        depth,
+                        item,
+                        asked: false,
+                    });
+                    ChainAction::Redraw
+                }
+                _ => {
+                    if let Some(plate) = self.plates.get_mut(depth) {
+                        plate.open_row = None;
+                    }
+                    ChainAction::Redraw
+                }
+            },
             ChainChild::Info(sheet) => {
                 let (width, height) = sheet.measured_size(geom.scale, geom.theme);
                 self.info = Some(InfoPanel {
@@ -1910,12 +2352,282 @@ impl OpenChain {
         true
     }
 
-    /// Show `model` from now on, keeping each plate whose opener `model`
-    /// still has where it was — its place, its band, its open row, its
-    /// highlight, each on the row it stood on — and closing the plates past
-    /// the first whose opener it no longer has. A plate the user placed keeps
-    /// its place and is measured again for its rows.
-    fn restate(
+    /// Show `model` from now on in place of the rows the owner stated,
+    /// keeping each plate whose opener `model` still has where it was — its
+    /// place, its band, its open row, its highlight, each on the row it stood
+    /// on — and closing the plates past the first whose opener it no longer
+    /// has. A plate the user placed keeps its place and is measured again for
+    /// its rows. The children the owner gave stay, under their rows where
+    /// `model` still has them; the rest are let go and told.
+    fn restate(&mut self, model: ChainModel, geom: &ChainGeometry<'_>) -> Result<(), ModelRefused> {
+        if !model.rows().iter().any(|row| row.parent().is_none()) {
+            return Err(ModelRefused::NoRows);
+        }
+        let lifted = self.lift_gifts();
+        let stated = model.rows().len();
+        let restated = self.restate_stated(model, geom);
+        if restated.is_ok() {
+            self.stated = stated;
+        }
+        self.rehang(lifted, geom);
+        restated
+    }
+
+    /// Take the children the owner gave off the chain, their rows and their
+    /// plates with them, to be hung again once the stated rows are restated.
+    fn lift_gifts(&mut self) -> Lifted {
+        let window = self.window.take();
+        let base = self
+            .gifts
+            .first()
+            .map_or(self.plates.len(), |first| first.depth + 1)
+            .min(self.plates.len());
+        let plates = self.plates.split_off(base);
+        let below = |depth: usize| depth >= base;
+        let flash = self.flash.take_if(|flash| below(flash.depth));
+        let settle = self.settle.take_if(|settle| below(settle.depth));
+        let drag = self.drag.take_if(|drag| below(drag.plate));
+        let lent = self.lent.take_if(|depth| below(*depth));
+        // The panel and the field hang off the deepest plate, lifted if any is.
+        let (info, entry) = if plates.is_empty() {
+            (None, None)
+        } else {
+            (self.info.take(), self.entry.take())
+        };
+        let ends: Vec<usize> = self
+            .gifts
+            .iter()
+            .skip(1)
+            .map(|gift| gift.from)
+            .chain([self.model.rows().len()])
+            .collect();
+        let mut gifts = Vec::with_capacity(self.gifts.len());
+        for (gift, end) in self.gifts.drain(..).zip(ends) {
+            let rows = self.model.rows()[gift.from.min(end)..end]
+                .iter()
+                .map(|row| {
+                    let under = row.parent().filter(|&at| at >= gift.from);
+                    (under.map(|at| at - gift.from), row.clone())
+                })
+                .collect();
+            gifts.push(LiftedGift {
+                depth: gift.depth,
+                item: gift.item,
+                rows,
+            });
+        }
+        self.model.truncate(self.stated);
+        Lifted {
+            base,
+            plates,
+            gifts,
+            window,
+            flash,
+            settle,
+            drag,
+            lent,
+            info,
+            entry,
+        }
+    }
+
+    /// The index, on the deepest plate, which is at `depth`, of row `item`
+    /// whose child its owner gives.
+    fn opener_at(&self, depth: usize, item: AppMenuItemId) -> Option<usize> {
+        if self.plates.len() != depth + 1 {
+            return None;
+        }
+        self.plates[depth].rows.iter().position(|&row| {
+            self.model.rows().get(row).is_some_and(|row| {
+                row.id() == Some(item) && matches!(row.child(), ChainChild::Given)
+            })
+        })
+    }
+
+    /// Hang `lifted` again, each plate where it stood while the plate above
+    /// it still opens it: a child its owner gave under its row where the
+    /// restated rows still have it, a submenu filed in such a child under its
+    /// row. A child whose row is gone, or whose rows would make a choice
+    /// ambiguous, is let go and told, and every child below it with it; the
+    /// chain's own state comes back with the plates it was on.
+    fn rehang(&mut self, lifted: Lifted, geom: &ChainGeometry<'_>) {
+        let Lifted {
+            base,
+            plates,
+            gifts,
+            window,
+            flash,
+            settle,
+            drag,
+            lent,
+            info,
+            entry,
+        } = lifted;
+        let lifted_depths = plates.len();
+        let mut gifts = gifts.into_iter().peekable();
+        let mut whole = self.plates.len() == base;
+        for (depth, was) in (base..).zip(plates) {
+            if !whole {
+                break;
+            }
+            let parent = depth.saturating_sub(1);
+            whole = match gifts.next_if(|gift| gift.depth == parent) {
+                Some(gift) => self.hang_lifted(gift, &was),
+                None => self.reopen_filed(parent, &was),
+            };
+        }
+        // A gift that did not hang again is let go, its own among them.
+        if !whole {
+            self.owed
+                .extend(gifts.map(|gift| ChainAnswer::ChildLeft(gift.item)));
+        }
+        let depths = self.plates.len();
+        let standing = |depth: usize| depth < depths;
+        self.flash = self.flash.or(flash.filter(|flash| standing(flash.depth)));
+        self.settle = self
+            .settle
+            .or(settle.filter(|settle| standing(settle.depth)));
+        self.drag = self.drag.or(drag.filter(|drag| standing(drag.plate)));
+        self.lent = self.lent.or(lent.filter(|&depth| standing(depth)));
+        let restored = whole && depths == base + lifted_depths;
+        if restored {
+            self.info = self.info.take().or(info);
+            self.entry = self.entry.take().or(entry);
+        }
+        if let Some(lent) = window {
+            match restored
+                .then(|| self.opener_at(lent.depth, lent.item))
+                .flatten()
+            {
+                Some(index) => {
+                    self.plates[lent.depth].open_row = Some(index);
+                    self.window = Some(lent);
+                }
+                None => self.owed.push(ChainAnswer::ChildLeft(lent.item)),
+            }
+        }
+        self.wanted = self.wanted.filter(|wanted| standing(wanted.depth));
+        self.close_dangling_open_row();
+        self.hold_open_rows();
+        self.replace_geometry(geom);
+    }
+
+    /// Hang lifted `gift` again under its row as the plate `was` showed it,
+    /// answering whether it hung; one that did not is let go and told.
+    fn hang_lifted(&mut self, gift: LiftedGift, was: &Plate) -> bool {
+        let found = self
+            .opener_at(gift.depth, gift.item)
+            .and_then(|index| Some((index, *self.plates[gift.depth].rows.get(index)?)))
+            .filter(|_| {
+                let standing = self.model.rows().len();
+                !self.clashes(standing, gift.rows.iter().map(|(_, row)| row))
+            });
+        let Some((index, opener)) = found else {
+            self.owed.push(ChainAnswer::ChildLeft(gift.item));
+            return false;
+        };
+        let from = self.model.rows().len();
+        for (under, row) in gift.rows {
+            self.model
+                .push(row.under(under.map_or(opener, |at| from + at)));
+        }
+        let Ok(plate) = plate_for(&self.model, Some(opener)) else {
+            self.model.truncate(from);
+            self.owed.push(ChainAnswer::ChildLeft(gift.item));
+            return false;
+        };
+        self.plates[gift.depth].open_row = Some(index);
+        self.push_carried(plate, was);
+        self.gifts.push(Gift {
+            depth: gift.depth,
+            item: gift.item,
+            from,
+        });
+        true
+    }
+
+    /// Open again the submenu filed in a given child that the plate at
+    /// `parent` showed open, as the plate `was` showed it, answering whether
+    /// it opened.
+    fn reopen_filed(&mut self, parent: usize, was: &Plate) -> bool {
+        let opener = self
+            .plates
+            .get(parent)
+            .and_then(|plate| plate.rows.get(plate.open_row?))
+            .copied()
+            .filter(|&row| {
+                self.model
+                    .rows()
+                    .get(row)
+                    .is_some_and(|row| matches!(row.child(), ChainChild::Submenu))
+            });
+        let Some(Ok(plate)) = opener.map(|row| plate_for(&self.model, Some(row))) else {
+            return false;
+        };
+        self.push_carried(plate, was);
+        true
+    }
+
+    /// Push `plate`, a child hung again, where `was` stood and as it was
+    /// drawn: its band, its place, its open row, its highlight.
+    fn push_carried(&mut self, mut plate: Plate, was: &Plate) {
+        plate.band = was.band.clone();
+        plate.rect = was.rect;
+        plate.pinned = was.pinned;
+        plate.open_row = was.open_row;
+        plate.menu.carry_highlight(&was.menu, Some);
+        self.plates.push(plate);
+    }
+
+    /// Close the deepest plate's open row where nothing it opens is shown: a
+    /// child that could not be hung again.
+    fn close_dangling_open_row(&mut self) {
+        let deepest = self.plates.len().saturating_sub(1);
+        let Some(row) = self
+            .plates
+            .get(deepest)
+            .and_then(|plate| plate.rows.get(plate.open_row?))
+            .and_then(|&row| self.model.rows().get(row))
+        else {
+            return;
+        };
+        let shown = match row.child() {
+            ChainChild::Info(_) => self.info.is_some(),
+            ChainChild::Entry { .. } => self.entry.is_some(),
+            ChainChild::Given => {
+                self.window.is_some_and(|lent| lent.depth == deepest)
+                    || self.wanted.is_some_and(|wanted| wanted.depth == deepest)
+            }
+            ChainChild::Submenu | ChainChild::None => false,
+        };
+        if !shown {
+            self.plates[deepest].open_row = None;
+        }
+    }
+
+    /// Hold each plate's open row highlighted, but a plate whose highlight is
+    /// lent to the row the pointer rests on.
+    fn hold_open_rows(&mut self) {
+        for (depth, plate) in self.plates.iter_mut().enumerate() {
+            plate.menu.hold(if self.lent == Some(depth) {
+                None
+            } else {
+                plate.open_row
+            });
+        }
+    }
+
+    /// Whether a row of `rows` carries an id one of the chain's first `kept`
+    /// rows carries.
+    fn clashes<'a>(&self, kept: usize, rows: impl IntoIterator<Item = &'a ChainRow>) -> bool {
+        let standing = self.model.rows().get(..kept).unwrap_or_default();
+        rows.into_iter()
+            .filter_map(ChainRow::id)
+            .any(|id| standing.iter().any(|row| row.id() == Some(id)))
+    }
+
+    /// [`Self::restate`] of the stated rows alone, the children given lifted.
+    fn restate_stated(
         &mut self,
         mut model: ChainModel,
         geom: &ChainGeometry<'_>,
@@ -1982,9 +2694,6 @@ impl OpenChain {
         if !keeps_entry {
             self.entry = None;
         }
-        if !keeps_info && !keeps_entry {
-            plates[deepest].open_row = None;
-        }
         self.model = model;
         self.plates = plates;
         let depths = self.plates.len();
@@ -2002,13 +2711,7 @@ impl OpenChain {
             let row = self.plates.get(flash.depth)?.menu.acknowledged()?;
             Some(Flash { row, ..flash })
         });
-        for (depth, plate) in self.plates.iter_mut().enumerate() {
-            plate.menu.hold(if self.lent == Some(depth) {
-                None
-            } else {
-                plate.open_row
-            });
-        }
+        self.hold_open_rows();
         self.refit(geom);
         Ok(())
     }
@@ -2022,10 +2725,14 @@ impl OpenChain {
         if self.entry.is_some() {
             return self.entry_key(key, modifiers, geom);
         }
+        let lent = self.window.is_some();
+        if lent && key != Key::Named(NamedKey::Escape) {
+            return ChainAction::Lent;
+        }
         // Escape closes the deepest open child first, so repeated Escape
         // always gets the user out.
         if key == Key::Named(NamedKey::Escape) {
-            if self.info.is_some() {
+            if self.info.is_some() || lent {
                 self.truncate_to(deepest);
                 return ChainAction::Redraw;
             }
@@ -2117,6 +2824,8 @@ enum Hit {
     Info,
     /// The quick-entry surface hanging off the deepest plate.
     Entry,
+    /// The owner's window lent as the deepest plate's row's child.
+    Lent,
 }
 
 /// Where each row of the plate `was`, built from `shown`, stands among the

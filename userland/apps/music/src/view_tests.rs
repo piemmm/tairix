@@ -512,7 +512,7 @@ fn a_device_row_names_the_device_its_menu_offered() {
     let menu = player.context_menu(&offered);
     let outputs = menu
         .rows()
-        .filter(|(row, _)| matches!(row, AppMenuRowView::Item(item) if item.symbol == AppMenuSymbol::AudioOutput))
+        .filter(|(row, _)| matches!(row, AppMenuRowView::Item(item) if item.symbol == Some(AppMenuSymbol::AudioOutput)))
         .count();
     assert_eq!(outputs, 2, "Default and the one device offered");
 }

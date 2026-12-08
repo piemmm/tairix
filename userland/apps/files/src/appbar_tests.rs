@@ -864,7 +864,7 @@ fn the_file_manager_never_offers_quit() {
         bar.menu.rows().all(|(row, _)| !matches!(
             row,
             AppMenuRowView::Item(item)
-                if item.symbol == AppMenuSymbol::Quit || item.label == tairix_window::QUIT_LABEL
+                if item.symbol == Some(AppMenuSymbol::Quit) || item.label == tairix_window::QUIT_LABEL
         )),
         "{:?}",
         item_labels(&bar)
@@ -891,7 +891,7 @@ fn the_file_manager_offers_no_settings_row() {
         assert!(
             bar.menu.rows().all(|(row, _)| !matches!(
                 row,
-                AppMenuRowView::Item(item) if item.symbol == AppMenuSymbol::Settings
+                AppMenuRowView::Item(item) if item.symbol == Some(AppMenuSymbol::Settings)
             )),
             "{:?}",
             item_labels(&bar)
@@ -918,7 +918,10 @@ fn the_trash_is_last_below_its_own_rule_with_or_without_places() {
         let Some((AppMenuRowView::Item(trash), None)) = bar.menu.rows().last() else {
             panic!("the menu ends on a root row");
         };
-        assert_eq!((trash.label, trash.symbol), (TRASH, AppMenuSymbol::Trash));
+        assert_eq!(
+            (trash.label, trash.symbol),
+            (TRASH, Some(AppMenuSymbol::Trash))
+        );
         assert_eq!(BarRow::of(trash.id), Some(BarRow::Trash));
     }
 }

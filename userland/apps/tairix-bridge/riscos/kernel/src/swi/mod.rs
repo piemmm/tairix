@@ -75,6 +75,8 @@ pub mod sprite_op {
 pub mod draw {
     use super::chunk::DRAW;
 
+    /// `Draw_Fill`.
+    pub const FILL: u32 = DRAW + 0x02;
     /// `Draw_TransformPath`.
     pub const TRANSFORM_PATH: u32 = DRAW + 0x0A;
 }
@@ -259,6 +261,14 @@ pub mod wimp {
     pub const GET_CARET_POSITION: u32 = WIMP + 0x13;
     /// `Wimp_ProcessKey`.
     pub const PROCESS_KEY: u32 = WIMP + 0x1C;
+    /// `Wimp_CreateMenu`.
+    pub const CREATE_MENU: u32 = WIMP + 0x14;
+    /// `Wimp_DecodeMenu`.
+    pub const DECODE_MENU: u32 = WIMP + 0x15;
+    /// `Wimp_CreateSubMenu`.
+    pub const CREATE_SUB_MENU: u32 = WIMP + 0x28;
+    /// `Wimp_GetMenuState`.
+    pub const GET_MENU_STATE: u32 = WIMP + 0x34;
     /// `Wimp_WhichIcon`.
     pub const WHICH_ICON: u32 = WIMP + 0x16;
     /// `Wimp_SetExtent`.
@@ -484,6 +494,8 @@ pub mod font {
     pub const READ_INFO: u32 = FONT + 0x04;
     /// `Font_Paint`.
     pub const PAINT: u32 = FONT + 0x06;
+    /// `Font_Caret`.
+    pub const CARET: u32 = FONT + 0x07;
     /// `Font_SetFont`.
     pub const SET_FONT: u32 = FONT + 0x0A;
     /// `Font_CurrentFont`.

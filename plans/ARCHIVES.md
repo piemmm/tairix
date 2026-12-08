@@ -30,6 +30,8 @@ volume), `plans/ARXFS-METADATA.md` §6.3 (attributes through archives) and
 | AR11 | A QEMU vertical: an archive of each format mounted, read, written where writable, ejected, and read back with its RISC OS attributes | done |
 | AR12 | Acorn DFS disc images (`.ssd`, `.dsd`): `lib/dfs`, recognition, the sides and files served, written in place as DFS writes; activation mounting one; the emulator's lock on a disc it writes | done |
 | AR13 | RISC OS Squash files (`&FCA`): `lib/compress::squash`'s stream and `SQSH` header, recognition, a volume of the one file typed and dated by its header, read through every clear of its table and written back as the Squash module writes it; activation mounting one; the vertical | done |
+| AR14 | Places in a deflate or bzip2 member, noted as a decoder first passes them and carrying the member's check so far, so a read anywhere in one — an ISO image in a zip — resumes from the nearest; bounded across the archive's members, the fullest thinned first | done |
+| AR15 | Places in an ARC-family member and in a solid RAR run, so a read deep in a long one need not decode it from its start: open is what a RAR place holds — its dictionary window and, for PPMd, its model — and so how many an archive can afford | planned |
 
 ## 1. What an archive is
 
@@ -121,11 +123,17 @@ no second consumer exists to put them in `lib/*`.
   staging work file once written.
 - **Reading.** A stored member reads straight from the archive; a compressed
   one through its format's decoder, from the nearest point it can resume at: a
-  member's start, a bzip2 block, a gzip index point (AR4), or for a solid RAR
-  member its run's first member. A cursor keeps a decoder where the last read
-  left it, a few at once. Each member is held to its check — CRC-32, CRC-16,
-  BLAKE2sp — as a read passes through it in order, stored or compressed, and
-  refused on a mismatch.
+  member's start, a bzip2 block, a gzip index point (AR4), a deflate or bzip2
+  member's place noted as a decoder first passed it, its check so far carried
+  with it, or for a solid RAR member its run's first member. A cursor keeps a
+  decoder where the last read left it, a few at once. An archive's places are
+  held to its share of the machine's memory at the pressure in force
+  (`lib/reclaim`'s `TransformCache` class), the member or stream holding the
+  most thinned first; pressure that takes decoded state takes them, and the
+  cursors, through `FilesystemRead::relieve`, and later reads note them
+  again. Each member is held to its check — CRC-32, CRC-16, BLAKE2sp — as a
+  read passes through it in order, stored or compressed, and refused on a
+  mismatch.
 - **Attributes.** Each format's RISC OS fields are answered as `acorn.*`
   (`lib/fsmeta`'s acorn preset): Spark and ArcFS from their headers, zip from
   the `0x4341` field, tar from pax `SCHILY.xattr.acorn.*` records; set ones are

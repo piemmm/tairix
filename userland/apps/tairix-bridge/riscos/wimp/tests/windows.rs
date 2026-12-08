@@ -8,11 +8,15 @@ mod common;
 
 use common::sprites::{named, with_sprites, AREA, NAME_AT};
 use common::{
-    block, drained_with, initialise, pixel, poll, surface, swi, swi_number, wimp_session, BLOCK,
+    bar_session, block, drained_with, font_session, found, initialise, pixel, poll, surface, swi,
+    swi_number, wimp_session, BLOCK,
 };
 use tairix_riscos_filing::session::{command, Session};
-use tairix_riscos_kernel::swi::os::{SPRITE_OP, WRITE_C};
-use tairix_riscos_kernel::swi::wimp;
+use tairix_riscos_kernel::desktop::DesktopScreen;
+use tairix_riscos_kernel::swi::os::{
+    PLOT, READ_MODE_VARIABLE, READ_VDU_VARIABLES, SPRITE_OP, WRITE_C,
+};
+use tairix_riscos_kernel::swi::{font, wimp};
 
 /// Where a test writes a window's block.
 const DEFINITION: u32 = 0xA000;
@@ -545,16 +549,174 @@ fn icons_take_the_lowest_free_number_and_trailing_deleted_ones_go() {
     );
 }
 
+/// The block of icon `icon` of window `window`, read through `Wimp_GetIconState`.
+fn icon_block(s: &mut Session, window: u32, icon: u32) -> [u32; 8] {
+    let read = with_block(s, wimp::GET_ICON_STATE, &[window, icon]).expect("read");
+    read[2..10].try_into().expect("eight words")
+}
+
 #[test]
 fn the_icon_bar_s_icons_share_one_list_either_side_names() {
-    let mut s = wimp_session();
-    initialise(&mut s, "Probe", Some(&[]));
+    let mut s = bar_session();
     assert_eq!(create_icon(&mut s, ICON_BAR, 0), 0);
     assert_eq!(create_icon(&mut s, ICON_BAR_LEFT, 0), 1, "one list");
-    for side in [ICON_BAR, ICON_BAR_LEFT] {
-        let read = with_block(&mut s, wimp::GET_ICON_STATE, &[side, 1]).expect("read");
-        assert_eq!(read[2..10], text_icon(10, -60), "{side:#X}");
+    let handle = with_block(&mut s, wimp::GET_WINDOW_STATE, &[ICON_BAR_LEFT]).expect("the bar")[0];
+    let mut laid = text_icon(10, -60);
+    laid[..4].copy_from_slice(&words_of([16, -60, 116, -20]));
+    for window in [ICON_BAR, ICON_BAR_LEFT, handle] {
+        assert_eq!(
+            icon_block(&mut s, window, 1),
+            laid,
+            "laid out from the left end, its width and height kept: {window:#X}"
+        );
     }
+    let mut right = text_icon(10, -60);
+    right[..4].copy_from_slice(&words_of([1160, -60, 1260, -20]));
+    assert_eq!(
+        icon_block(&mut s, ICON_BAR, 0),
+        right,
+        "up to the right end"
+    );
+}
+
+#[test]
+fn the_icon_bar_s_window_is_read_back_as_genuine_risc_os_5_30_gives_it() {
+    let mut s = bar_session();
+    let read = with_block(&mut s, wimp::GET_WINDOW_STATE, &[ICON_BAR_LEFT]).expect("the bar");
+    let handle = read[0];
+    assert!(
+        handle & 1 == 1 && handle != ICON_BAR && handle != ICON_BAR_LEFT,
+        "{handle:#X}"
+    );
+    let unscrolled = [2, 2, 1278, 132, 0, 108, u32::MAX, 0x3_0850];
+    assert_eq!(
+        read[1..9],
+        unscrolled,
+        "unscrolled, at the back, behind no window"
+    );
+    assert_eq!(state(&mut s, handle), Ok(unscrolled), "by its own handle");
+    assert_eq!(state(&mut s, ICON_BAR), Err(0x288), "-1 names no window");
+    let window = create(&mut s, FURNISHED, &[]);
+    open(&mut s, window, VISIBLE, [0, 0], TOP);
+    assert_eq!(
+        state(&mut s, ICON_BAR_LEFT).map(|state| state[6]),
+        Ok(window),
+        "behind the backmost window"
+    );
+    create_icon(&mut s, ICON_BAR, 0);
+    s.kernel
+        .os()
+        .write_word(BLOCK, ICON_BAR_LEFT)
+        .expect("the handle");
+    swi(&mut s, wimp::GET_WINDOW_INFO, &[0, BLOCK | 1]).expect("read");
+    let mut info = [0; 23];
+    s.kernel.os().read_words(BLOCK, &mut info).expect("read");
+    assert_eq!(
+        info,
+        [
+            handle,
+            2,
+            2,
+            1278,
+            132,
+            0,
+            108,
+            window,
+            0x3_0850,
+            0x0107_0207,
+            0x0002_0204,
+            0,
+            (-24i32).cast_unsigned(),
+            1276,
+            108,
+            0x3D,
+            0,
+            1,
+            0,
+            0x746E_553C,
+            0x656C_7469,
+            0x000D_3E64,
+            1
+        ],
+        "its whole definition, its title <Untitled>"
+    );
+    swi(&mut s, wimp::GET_WINDOW_INFO, &[0, BLOCK]).expect("read with its icons");
+    let mut first = [0; 8];
+    s.kernel
+        .os()
+        .read_words(BLOCK + 92, &mut first)
+        .expect("read");
+    assert_eq!(first, icon_block(&mut s, ICON_BAR, 0), "its icon after it");
+    s.kernel
+        .os()
+        .write_word(BLOCK, ICON_BAR)
+        .expect("the handle");
+    assert_eq!(
+        swi_number(&mut s, wimp::GET_WINDOW_INFO, &[0, BLOCK | 1]).map(drop),
+        Err(0x288)
+    );
+    let outline = with_block(&mut s, wimp::GET_WINDOW_OUTLINE, &[ICON_BAR_LEFT]).expect("read");
+    assert_eq!(outline[1..5], [0, 0, 1280, 134]);
+    assert_eq!(
+        with_block(&mut s, wimp::GET_WINDOW_OUTLINE, &[ICON_BAR]).map(drop),
+        Err(0x288)
+    );
+}
+
+#[test]
+fn an_icon_beside_none_and_one_made_by_the_bar_s_handle_are_refused() {
+    let mut s = bar_session();
+    let mut words = vec![(-3i32).cast_unsigned()];
+    words.extend(text_icon(0, 0));
+    s.kernel.os().write_words(BLOCK, &words).expect("the block");
+    assert_eq!(
+        swi_number(&mut s, wimp::CREATE_ICON, &[999, BLOCK]).map(drop),
+        Err(0x2A1)
+    );
+    let handle = with_block(&mut s, wimp::GET_WINDOW_STATE, &[ICON_BAR_LEFT]).expect("the bar")[0];
+    words[0] = handle;
+    s.kernel.os().write_words(BLOCK, &words).expect("the block");
+    assert_eq!(
+        swi_number(&mut s, wimp::CREATE_ICON, &[0, BLOCK]).map(drop),
+        Err(0x29B)
+    );
+}
+
+#[test]
+fn which_icon_lists_the_caller_s_icons_on_the_bar() {
+    let mut s = bar_session();
+    for _ in 0..3 {
+        create_icon(&mut s, ICON_BAR, 0);
+    }
+    with_block(&mut s, wimp::SET_ICON_STATE, &[ICON_BAR, 1, 1 << 21, 0]).expect("selected");
+    let which = |s: &mut Session, mask: u32, settings: u32| {
+        swi(s, wimp::WHICH_ICON, &[ICON_BAR_LEFT, BLOCK, mask, settings]).expect("listed");
+        let mut words = [0; 4];
+        s.kernel.os().read_words(BLOCK, &mut words).expect("read");
+        words
+    };
+    assert_eq!(which(&mut s, 0, 0), [0, 1, 2, u32::MAX]);
+    assert_eq!(
+        which(&mut s, 1 << 21, 1 << 21)[..2],
+        [1, u32::MAX],
+        "the selected one"
+    );
+}
+
+#[test]
+fn the_icon_bar_is_laid_out_again_as_the_desktop_s_screen_changes() {
+    let mut s = bar_session();
+    create_icon(&mut s, ICON_BAR, 0);
+    s.kernel.os().set_desktop_screen(DesktopScreen {
+        width: 800,
+        height: 480,
+        ..DesktopScreen::REFERENCE
+    });
+    drained_with(&mut s, NULLS_MASKED);
+    assert_eq!(
+        icon_block(&mut s, ICON_BAR, 0)[..4],
+        words_of([1480, -60, 1580, -20])
+    );
 }
 
 #[test]
@@ -742,6 +904,96 @@ fn a_redraw_clears_to_the_work_area_s_colour_and_holds_what_the_task_draws() {
     assert_eq!(pixel(&mut s, 0, 0), RED, "the top band, Wimp colour 11");
     assert_eq!(pixel(&mut s, 199, 49), RED);
     assert_eq!(pixel(&mut s, 0, 50), GREY, "and nothing below it");
+}
+
+/// A task draws at the screen's own coordinates whatever it draws with: a
+/// paint, which no graphics origin moves, lands where its window shows; an
+/// origin the task sets moves what it plots from the screen's corner; and
+/// what it reads back is the screen's, as on RISC OS, where a redraw draws
+/// on the screen itself.
+#[test]
+fn a_redraw_is_drawn_at_the_screen_s_coordinates_whatever_draws_it() {
+    const TEXT: u32 = 0xA200;
+    const ASKED: u32 = 0xA300;
+    const BLACK: u32 = 0;
+    let mut s = font_session(None);
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    let homerton = found(&mut s, b"Homerton.Medium");
+    let mut update = vec![handle];
+    update.extend([0, -300, 400, 0].map(i32::cast_unsigned));
+    s.kernel
+        .os()
+        .write_words(BLOCK, &update)
+        .expect("the block");
+    assert_eq!(
+        swi(&mut s, wimp::UPDATE_WINDOW, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(MORE)
+    );
+    // The origin, then the graphics window in the screen's pixels.
+    s.kernel
+        .os()
+        .write_words(ASKED, &[136, 137, 128, 129, 130, 131, u32::MAX])
+        .expect("the list");
+    swi(&mut s, READ_VDU_VARIABLES, &[ASKED, ASKED + 64]).expect("read");
+    let mut read = [0u32; 6];
+    s.kernel
+        .os()
+        .read_words(ASKED + 64, &mut read)
+        .expect("the values");
+    assert_eq!(read, [0, 0, 100, 100, 299, 249]);
+    let width = s.kernel.os().desktop_screen().width;
+    assert_eq!(
+        swi(&mut s, READ_MODE_VARIABLE, &[u32::MAX, 11]).map(|r| r.r[2]),
+        Ok(width - 1),
+        "the screen's width, not the window's"
+    );
+    swi(&mut s, wimp::SET_FONT_COLOURS, &[homerton, 0, 7]).expect("black on white");
+    s.kernel
+        .os()
+        .write_terminated(TEXT, b"W", 0, 4)
+        .expect("the text");
+    swi(
+        &mut s,
+        font::PAINT,
+        &[homerton, TEXT, font::flag::OS_UNITS, 300, 400],
+    )
+    .expect("painted");
+    swi(&mut s, wimp::SET_COLOUR, &[7]).expect("black");
+    for byte in [29, 200, 0, 200, 0] {
+        swi(&mut s, WRITE_C, &[byte]).expect("the origin moved");
+    }
+    swi(&mut s, PLOT, &[69, 10, 10]).expect("a point");
+    swi(
+        &mut s,
+        font::CARET,
+        &[0x00FF_FFFF, 40, font::flag::OS_UNITS, 500, 300],
+    )
+    .expect("a caret");
+    assert_eq!(
+        swi(&mut s, wimp::GET_RECTANGLE, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(0)
+    );
+    assert_eq!(
+        pixel(&mut s, 53, 45),
+        BLACK,
+        "the glyph painted at 300, 400"
+    );
+    assert_eq!(
+        pixel(&mut s, 5, 144),
+        BLACK,
+        "the point at 10, 10 from 200, 200"
+    );
+    assert_eq!(pixel(&mut s, 5, 140), GREY, "and nothing else there");
+    assert_ne!(
+        pixel(&mut s, 150, 90),
+        GREY,
+        "the caret's bar up from 500, 300"
+    );
+    assert_eq!(pixel(&mut s, 152, 90), GREY, "a pixel wide");
 }
 
 #[test]
@@ -1732,7 +1984,6 @@ fn events_drawing(s: &mut Session) -> Vec<(u32, [u32; 8])> {
 
 #[test]
 fn a_change_of_the_desktop_s_screen_is_told_as_a_mode_change_and_keeps_windows_on_it() {
-    use tairix_riscos_kernel::desktop::DesktopScreen;
     use tairix_riscos_kernel::swi::os::READ_MODE_VARIABLE;
     let mut s = wimp_session();
     initialise(&mut s, "Probe", Some(&[]));
@@ -1772,4 +2023,51 @@ fn a_change_of_the_desktop_s_screen_is_told_as_a_mode_change_and_keeps_windows_o
         "kept on the smaller screen: {:?}",
         [x0, y0, x1, y1]
     );
+}
+
+/// A window whose indirected title its task's memory no longer holds keeps
+/// the title last read: the desktop's own look of it takes no abort, so its
+/// task's polls go on.
+#[test]
+fn a_title_its_task_no_longer_holds_fails_none_of_its_polls() {
+    use tairix_riscos_kernel::swi::os::DYNAMIC_AREA;
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let made = swi(
+        &mut s,
+        DYNAMIC_AREA,
+        &[0, u32::MAX, 4096, u32::MAX, 0, 4096, 0, 0, 0],
+    )
+    .expect("an area");
+    let (area, base) = (made.r[1], made.r[3]);
+    s.kernel
+        .os()
+        .write_terminated(base, b"Calc", 13, 16)
+        .expect("its title");
+    let mut words = definition(VISIBLE, FURNISHED, &[]);
+    words[14] = 0x119;
+    words[18..21].copy_from_slice(&[base, u32::MAX, 16]);
+    s.kernel
+        .os()
+        .write_words(DEFINITION, &words)
+        .expect("the block");
+    swi(&mut s, wimp::CREATE_WINDOW, &[0, DEFINITION]).expect("made");
+    swi(&mut s, DYNAMIC_AREA, &[1, area]).expect("removed");
+    for _ in 0..2 {
+        let mut regs = tairix_riscos_kernel::os::Regs::default();
+        regs.r[..2].copy_from_slice(&[NULLS_MASKED, BLOCK]);
+        let polled = s
+            .kernel
+            .os()
+            .perform(tairix_riscos_kernel::swi::X | wimp::POLL, &mut regs);
+        assert!(
+            !matches!(
+                polled,
+                Err(tairix_riscos_kernel::os::Fail::Unwind(
+                    tairix_riscos_kernel::os::Unwind::Transfer
+                ))
+            ),
+            "no abort"
+        );
+    }
 }

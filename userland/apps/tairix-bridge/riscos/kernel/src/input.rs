@@ -211,6 +211,14 @@ pub enum InputEvent {
         /// The window.
         window: u32,
     },
+    /// A click on icon-bar icon `icon` as the desktop's slot for it gives
+    /// one: `button` pressed and let go, the pointer still.
+    BarClick {
+        /// The icon.
+        icon: u32,
+        /// The button: Adjust, Menu or Select, as [`buttons`] names them.
+        button: u32,
+    },
 }
 
 impl Input {
@@ -557,7 +565,8 @@ impl Os<'_> {
                 InputEvent::Over { .. }
                 | InputEvent::Typed { .. }
                 | InputEvent::Focus { .. }
-                | InputEvent::Left { .. } => {}
+                | InputEvent::Left { .. }
+                | InputEvent::BarClick { .. } => {}
             }
         }
         Ok(())

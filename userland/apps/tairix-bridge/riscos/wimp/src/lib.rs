@@ -14,6 +14,7 @@
 
 extern crate alloc;
 
+mod bar;
 mod caret;
 mod colour;
 mod commands;
@@ -28,6 +29,7 @@ mod freememory;
 mod highlight;
 mod icon;
 mod input;
+mod menu;
 mod message;
 mod messages;
 mod mode;
@@ -168,6 +170,10 @@ const CLOSE_TEMPLATE: u32 = wimp::CLOSE_TEMPLATE - chunk::WIMP;
 const LOAD_TEMPLATE: u32 = wimp::LOAD_TEMPLATE - chunk::WIMP;
 const GET_WINDOW_OUTLINE: u32 = wimp::GET_WINDOW_OUTLINE - chunk::WIMP;
 const RESIZE_ICON: u32 = wimp::RESIZE_ICON - chunk::WIMP;
+const CREATE_MENU: u32 = wimp::CREATE_MENU - chunk::WIMP;
+const DECODE_MENU: u32 = wimp::DECODE_MENU - chunk::WIMP;
+const CREATE_SUB_MENU: u32 = wimp::CREATE_SUB_MENU - chunk::WIMP;
+const GET_MENU_STATE: u32 = wimp::GET_MENU_STATE - chunk::WIMP;
 const CLOSE_DOWN: u32 = wimp::CLOSE_DOWN - chunk::WIMP;
 const REPORT_ERROR: u32 = wimp::REPORT_ERROR - chunk::WIMP;
 const POLL_IDLE: u32 = wimp::POLL_IDLE - chunk::WIMP;
@@ -340,7 +346,8 @@ struct WindowManager {
     tasks: task::Tasks,
     filters: filter::Filters,
     windows: window::Windows,
-    icon_bar: icon::IconBar,
+    icon_bar: bar::IconBar,
+    menus: menu::Menus,
     /// The template file open, by its handle.
     template: Option<u32>,
     /// The pointer, the caret, and a key offered to the windows that take
@@ -470,7 +477,8 @@ fn init(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
             tasks: task::Tasks::new(),
             filters: filter::Filters::new(),
             windows: window::Windows::new(),
-            icon_bar: icon::IconBar::new(),
+            icon_bar: bar::IconBar::new(&os.desktop_screen()),
+            menus: menu::Menus::new(),
             template: None,
             input: input::Pointer::default(),
             caret: None,
@@ -551,6 +559,10 @@ fn perform(os: &mut Os<'_>, offset: u32, regs: &mut Regs) -> Result<(), Fail> {
         LOAD_TEMPLATE => template::load(os, regs),
         GET_WINDOW_OUTLINE => window::get_outline(os, regs),
         RESIZE_ICON => icon::resize(os, regs),
+        CREATE_MENU => menu::create(os, regs),
+        DECODE_MENU => menu::decode(os, regs),
+        CREATE_SUB_MENU => menu::create_sub_menu(os, regs),
+        GET_MENU_STATE => menu::get_state(os, regs),
         CLOSE_DOWN => task::close_down(os, regs),
         REPORT_ERROR => report::report_error(os, regs),
         POLL_IDLE => poll::poll_idle(os, regs),

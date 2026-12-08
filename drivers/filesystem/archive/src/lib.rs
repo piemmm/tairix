@@ -29,10 +29,12 @@ mod format;
 mod fs;
 mod lone;
 mod name;
+mod places;
 mod rar;
 mod region;
 mod riscos;
 mod spark;
+mod step;
 mod stream;
 mod tar;
 mod tree;
@@ -52,6 +54,7 @@ use tairix_bytedev::ByteDevice;
 use tairix_fsserve::{GrantedVolume, Opened, ServedArchive, VolumeAccess, WritebackBudget};
 
 use crate::format::Format;
+use crate::places::PlaceBudget;
 use crate::region::Regions;
 
 /// The nodes this driver binds: a volume the kernel attached as each
@@ -77,7 +80,7 @@ impl ServedArchive for Served {
     fn open<A: VolumeAccess>(
         mut volume: GrantedVolume<A>,
         read_only: bool,
-        _budget: WritebackBudget,
+        budget: WritebackBudget,
         _log: &'static (dyn tairix_fsserve::Sink + Sync),
     ) -> Result<Opened<ArchiveFs<A>>, DriverError> {
         let info = *volume.info();
@@ -90,7 +93,8 @@ impl ServedArchive for Served {
                 .fstype
         };
         let regions = Regions::new(volume.into_access(), info.byte_len);
-        let read = Format::read(fstype, &regions, info.archive_name.as_ref())?;
+        let budget = PlaceBudget::new(budget);
+        let read = Format::read(fstype, &regions, info.archive_name.as_ref(), budget)?;
         // A format written by nothing says so, whatever the attachment allows.
         let refusal = if read_only || !fs::writable_attachment(info.work_files) {
             Some(
@@ -106,6 +110,7 @@ impl ServedArchive for Served {
             read.format,
             read.tree,
             (read.stream, read.rar),
+            budget,
             refusal,
         );
         let format = fs.format_name();

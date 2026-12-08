@@ -294,8 +294,12 @@ where
             break true;
         };
         moved |= matches!(event, InputEvent::PointerMoved { .. });
-        seat.shell
-            .route_to_chain(seat.compositor, seat.menu, &event, seat.clipboard, at_ns);
+        if let Some(lent) =
+            seat.shell
+                .route_to_chain(seat.compositor, seat.menu, &event, seat.clipboard, at_ns)
+        {
+            answered.push(lent);
+        }
         handled = true;
     };
     if moved {
@@ -323,9 +327,19 @@ where
             take_chord(seat, keyboard, &record, now_ns);
             return Ok(Stopped::Empty);
         }
-        if matches!(event, InputEvent::KeyPressed { .. }) {
-            seat.shell
-                .route_to_chain(seat.compositor, seat.menu, &event, seat.clipboard, now_ns);
+        if matches!(
+            event,
+            InputEvent::KeyPressed { .. } | InputEvent::KeyReleased { .. }
+        ) {
+            if let Some(lent) = seat.shell.route_to_chain(
+                seat.compositor,
+                seat.menu,
+                &event,
+                seat.clipboard,
+                now_ns,
+            ) {
+                answered.push(lent);
+            }
             handled = true;
         }
     }
