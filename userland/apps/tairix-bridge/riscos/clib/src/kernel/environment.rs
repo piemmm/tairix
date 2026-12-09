@@ -111,3 +111,11 @@ pub(crate) fn restore(os: &mut Os<'_>, statics: Statics) -> Result<(), Fail> {
     }
     Ok(())
 }
+
+/// The program ending: its parent's handlers and memory limit put back, as
+/// RISC OS 5.30's library puts them back however the program ends.
+pub(crate) fn hand_back(os: &mut Os<'_>, statics: Statics) -> Result<(), Fail> {
+    restore(os, statics)?;
+    let limit = statics.read(os, at::MEMORY_LIMIT_AT_INIT)?;
+    change(os, handler::MEMORY_LIMIT, [limit, 0, 0]).map(drop)
+}

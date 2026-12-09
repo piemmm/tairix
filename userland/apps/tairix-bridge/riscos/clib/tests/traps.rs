@@ -6,7 +6,8 @@
 
 mod common;
 
-use common::{program, run, run_program, Build, Probe, PRELUDE_ERROR};
+use common::{probe_of, program, run, run_program, started_session, Build, Probe, PRELUDE_ERROR};
+use tairix_riscos_kernel::os::{Ended, Outcome};
 
 /// The kit's trap procedure's record: R0 to R3, then the register set.
 const TRAP: u32 = 1024;
@@ -165,4 +166,35 @@ fn no_initialisation_procedure_offering_a_run_procedure_is_no_main_program() {
     let probe = run_program(&text, "Run HostFS:$.CTest probe args", &[]);
     assert_eq!(probe.path(), ERRED);
     assert_eq!(probe.first_error().0, 0x80_0E02);
+}
+
+/// A finalisation procedure counting its entries at 3500, then ending the
+/// program again by the kit's tail.
+const ENDING_AGAIN: &str = r"
+.endfin LDR r12, Lendfin
+LDR r1, [r12]
+ADD r1, r1, #1
+STR r1, [r12]
+B tail
+.Lendfin DCD res+3500
+";
+
+/// Far more instructions than the program spends ending once: a run that
+/// called its procedures again would spend them all.
+const ENDING_BUDGET: u64 = 1 << 24;
+
+#[test]
+fn a_finalisation_procedure_ending_the_program_again_ends_it_called_once() {
+    let body = format!("LDR r12, Lendfin\nMOV r1, #0\nSTR r1, [r12]\nB tail\n{ENDING_AGAIN}");
+    let (mut session, tree) = started_session(&Build {
+        procedures: &["endfin"],
+        ..Build::plain(&body)
+    });
+    let probe = probe_of(tree, session.kernel.run(ENDING_BUDGET));
+    assert!(
+        matches!(probe.outcome, Outcome::Ended(Ended::Exit { .. })),
+        "{:?}",
+        probe.outcome
+    );
+    assert_eq!(probe.word(3500), 1, "the procedure called once");
 }

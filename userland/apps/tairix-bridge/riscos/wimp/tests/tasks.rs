@@ -1033,7 +1033,11 @@ fn idle_tasks_take_null_events_in_turn_a_frame_apart() {
         order.windows(2).all(|pair| pair[0] != pair[1]),
         "in turn: {order:?}"
     );
-    for task in [1, 2] {
+    let mut tasks = order.clone();
+    tasks.sort_unstable();
+    tasks.dedup();
+    assert_eq!(tasks.len(), 2, "each task counted its own: {order:?}");
+    for task in tasks {
         let times: Vec<_> = nulls
             .iter()
             .filter(|&&(t, ..)| t == task)
@@ -1044,6 +1048,43 @@ fn idle_tasks_take_null_events_in_turn_a_frame_apart() {
             "task {task}: a frame apart: {times:?}"
         );
     }
+}
+
+/// A program the desktop launched counting the tasks before it becomes one,
+/// then as one, then the program it starts counting before it does.
+const COUNTING: &str = "\
+SYS\"Wimp_ReadSysInfo\",0 TO A%:SYS\"Wimp_ReadSysInfo\",3 TO D%:PROClog(1,1,A%,D%)
+DIM M% 16:M%!0=0
+SYS\"Wimp_Initialise\",310,&4B534154,\"Counting\",M% TO ,H%
+SYS\"Wimp_ReadSysInfo\",0 TO A%:PROClog(1,2,A%,0)
+SYS\"Wimp_StartTask\",\"CHILD\"
+SYS\"Wimp_CloseDown\",H%,&4B534154
+END
+";
+
+/// The program [`COUNTING`] starts.
+const COUNTED: &str = "\
+SYS\"Wimp_ReadSysInfo\",0 TO A%:SYS\"Wimp_ReadSysInfo\",3 TO D%:PROClog(2,1,A%,D%)
+END
+";
+
+/// In the desktop the tasks counted include the desktop's own: RISC OS
+/// 5.30's twelve, booted from its ROM, which the TAIRiX desktop stands in
+/// for. A program the desktop launched counted twelve, then thirteen as a
+/// task; one that task started counted thirteen before it was one.
+#[test]
+fn in_the_desktop_the_tasks_counted_include_the_desktop_s_own() {
+    let mut desk = Desk::new();
+    desk.start("END\n");
+    let child = desk.command_for(COUNTED);
+    desk.start(&COUNTING.replace("CHILD", &child));
+    desk.run();
+    assert!(desk.all_over());
+    assert_eq!(
+        desk.log(),
+        [(1, 1, 12, 1), (1, 2, 13, 0), (2, 1, 13, 1)],
+        "the desktop's own twelve, then the task's own"
+    );
 }
 
 /// A post-filter that claims null events is asked once for each the task
@@ -1222,7 +1263,13 @@ REPEAT:SYS\"Wimp_Poll\",1,B%:UNTIL FALSE
         "the handle given again"
     );
     desk.end(0, 1);
-    assert_eq!(sys_info(&mut desk.s, 0).map(|(live, _)| live), Ok(1));
+    let (listed, _) = enumerated(&mut desk.s, 0, 160);
+    let names: Vec<_> = listed.iter().map(|(_, name, ..)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["New", "Task Manager"],
+        "the new task alone left beside the Wimp's own"
+    );
 }
 
 #[test]

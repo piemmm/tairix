@@ -1,5 +1,6 @@
 //! Ending a client: each language's finalisation procedure called in turn,
-//! the handlers put back, and the program ended as the call asked — an exit
+//! the handlers and memory limit put back — and the slot, where the library
+//! moved it — and the program ended as the call asked: an exit
 //! with the return code, an error for the parent, or the program's own exit
 //! carried on. An exit while the procedures are being called skips them.
 
@@ -9,6 +10,7 @@ use tairix_riscos_kernel::swi::os::{self as kos, exit::ABEX};
 use super::environment;
 use super::init;
 use super::language;
+use super::slot;
 use super::statics::{at, Statics};
 use super::trap::{self, Cause};
 use super::{context, Routine};
@@ -157,10 +159,10 @@ fn next_final(os: &mut Os<'_>, statics: Statics) -> Result<(), Fail> {
     ended(os, statics)
 }
 
-/// The handlers put back and the program ended as the finalisation was
-/// asked to end it.
+/// What the library took given back and the program ended as the
+/// finalisation was asked to end it.
 fn ended(os: &mut Os<'_>, statics: Statics) -> Result<(), Fail> {
-    environment::restore(os, statics)?;
+    give_back(os, statics)?;
     match Then::of(statics.read(os, at::FINAL_THEN)?) {
         Then::Error => {
             let block = statics.read(os, at::FINAL_WITH)?;
@@ -174,11 +176,18 @@ fn ended(os: &mut Os<'_>, statics: Statics) -> Result<(), Fail> {
     }
 }
 
-/// The program ended with no finalisation procedure called: the handlers
-/// put back, then `OS_Exit` with its return code.
+/// The program ended with no finalisation procedure called: what the
+/// library took given back, then `OS_Exit` with its return code.
 pub(crate) fn end_unfinalised(os: &mut Os<'_>, statics: Statics) -> Result<(), Fail> {
-    environment::restore(os, statics)?;
+    give_back(os, statics)?;
     exit_with_return_code(os, statics)
+}
+
+/// The parent given back what the library took: its handlers, its memory
+/// limit and, where the library moved it, its slot as it was.
+pub(crate) fn give_back(os: &mut Os<'_>, statics: Statics) -> Result<(), Fail> {
+    environment::hand_back(os, statics)?;
+    slot::put_back(os, statics)
 }
 
 /// `OS_Exit` with the return code `_kernel_setreturncode` gave.

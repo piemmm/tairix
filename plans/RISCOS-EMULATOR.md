@@ -99,7 +99,7 @@ an application's own documents folder, the reference harness);
 | RO26.7 | VFPSupport's contexts and the lazy context switch; CallASWI as RISC OS 5 answers for it | done |
 | RO26.8 | Squash's two SWIs as RISC OS 5.30's module answers them, over `lib/compress::squash`, and a Squash file a volume of its one file (`plans/ARCHIVES.md` AR13); MimeMap from TAIRiX's shared type tables | done |
 | RO26.9 | BufferManager; DeviceFS with SystemDevices' devices; PipeFS | done |
-| RO26.10 | SharedCLibrary's heap growing a desktop program's slot through `Wimp_SlotSize`, as genuine RISC OS 5.30's grows !Hopper's: the heap state that arms it recorded, then built (§10) | planned |
+| RO26.10 | SharedCLibrary's heap growing a desktop program's slot as RISC OS 5.30's grows !Hopper's: the stubs' byte that allows it, the registered and the library's own slot extension, the slot and memory limit put back as the program ends, and the C heap's bins, chain, merging and growth, held to genuine recordings (§10) | done |
 | RO27.1 | Contexts: one world for the session, and each context's processor, slot, environment, input, screen and suspended SWI its own, switched only where RISC OS could take a callback | done |
 | RO27.2 | Relays that park: a pending relay suspends the program's SWI that made it, performed again with the reply; one inside a nested call waits in place | done |
 | RO27.3 | The protocol: one total codec both ways over `lib/sandbox`, credited input, the screens' damage ring, the relays, launches and quits | done |
@@ -1462,13 +1462,11 @@ is fuzzed.
     stood before the call. Outside the desktop is the kernel's own context,
     where a single-tasking machine runs its program. `*WimpSlot` grows the
     slot to `-min` and shrinks it to `-max` as `Wimp_SlotSize` changes it,
-    refusing a `-min` it still falls short of. SharedCLibrary extends no
-    slot: past its heap `_kernel_alloc` and `malloc` get what is left, and the
-    registered slot-extension procedure is not asked, as RISC OS 5.30's
-    library was recorded doing under the desktop for a task and for a program
-    that is none (§10). Genuine RISC OS 5.30's library does grow !Hopper's
-    slot from its heap manager through `Wimp_SlotSize`, in a heap state no
-    recorded client has reached (RO26.10).
+    refusing a `-min` it still falls short of. SharedCLibrary grows a
+    desktop program's slot past its heap only where the program's stubs
+    allow it (§10). `Wimp_ReadSysInfo` 0 counts, for a program in the
+    desktop, the twelve tasks RISC OS 5.30's ROM desktop runs, which the
+    TAIRiX desktop stands in for.
   - `Wimp_StartTask` runs the new task until its first poll.
   - **The command window** (RO39.7). A program the desktop starts — by
     `Wimp_StartTask`, the Filer's commands or a launch — has a command window
@@ -1808,21 +1806,21 @@ is fuzzed.
     record of the library's below it, as RISC OS 5.30 does, so backtraces
     walk through it; frame walks read with the caller's own rights and never
     abort.
-  - The heap ends where `_kernel_init` was told the workspace does, in the
-    desktop as outside it: RISC OS 5.30's library, recorded under the desktop
-    as a task and as a program that is none, extends no slot past it and
-    asks no registered slot-extension procedure. A program wanting more
-    asks for it by `*WimpSlot` or `Wimp_SlotSize`.
-  - Genuine RISC OS 5.30's library grows !Hopper's slot past it, twice
-    before its first poll, from its heap manager through `Wimp_SlotSize`
-    (to 686880 and then 757264 bytes, after reading `MemoryLimit` and the
-    application space). No probe client has reached that state: not as a
-    task or not, through `_main` or not, with Hopper's `LibInit` R6, its
-    `_clib_initialise` registers, a 185-entry chunk 2 stub, an AIF header,
-    an Obey launch, or its malloc sizes replayed with its stream open
-    across them. Hopper's own blocks on genuine lie in separate regions
-    where a replay's are contiguous, so its heap manager's regions are the
-    lead. Recording what arms it comes before building it (RO26.10).
+  - The heap ends where `_kernel_init` was told the workspace does, unless
+    the program's stubs set kernel statics +&115 as RISC OS 5.30's do and it
+    was started in the desktop: then `_kernel_alloc` past the end asks the
+    registered slot-extension procedure for the whole request, or grows the
+    slot itself through `Wimp_SlotSize`, as recorded on RISC OS 5.30. Every
+    end but a chained command's puts the slot back at `_kernel_init`'s size,
+    and every end its memory limit.
+  - The C heap is RISC OS 5.30's, its words where that library keeps them:
+    small blocks binned by size, larger ones only marked and counted,
+    requests carved first fit from a chain of free pieces — once `_main` has
+    moved the base past the library's own blocks, small ones from the top of
+    the last piece — a merge once the count exceeds what the chain holds,
+    reaches a sixth of the heap and passes the request by 4092 bytes, and
+    growth by what keeps a sixth free. Its rules are held to probes run on
+    RISC OS 5.30, and to !Hopper's start-up recorded there and replayed.
   - `_kernel_swi`, `_kernel_swi_c` and `_kernel_oscli` perform their SWI as
     the program's own, as RISC OS 5.30's library does, through a stub in the
     library's code (`SWI OS_CallASWIR12`), what the call keeps below the

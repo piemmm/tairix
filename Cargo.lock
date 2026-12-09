@@ -4934,6 +4934,8 @@ dependencies = [
  "tairix-riscos-basic",
  "tairix-riscos-filing",
  "tairix-riscos-kernel",
+ "tairix-riscos-vdu",
+ "tairix-riscos-wimp",
  "tairix-softfloat",
 ]
 

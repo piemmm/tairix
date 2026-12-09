@@ -18,7 +18,8 @@ use tairix_riscos_filing::session::{
 };
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::module::Builtin;
-use tairix_riscos_kernel::os::{Fail, Kernel, Outcome, Unwind};
+use tairix_riscos_kernel::os::{Fail, Kernel, Os, Outcome, Regs, Unwind};
+use tairix_riscos_kernel::swi::{wimp, X};
 
 pub use kit_text::{
     C_INIT_PROCEDURE, C_STUBS, INIT_PROCEDURE, PRELUDE_ERROR, RUN, START, STUBS, TAIL, TRAPS,
@@ -32,6 +33,20 @@ static MODULES: LazyLock<Vec<&'static Builtin>> = LazyLock::new(|| {
     ])
 });
 
+/// A desktop's: [`MODULES`], the VDU drivers' and the Window Manager.
+static DESKTOP_MODULES: LazyLock<Vec<&'static Builtin>> = LazyLock::new(|| {
+    tairix_riscos_filing::session::modules_with(&[
+        &tairix_riscos_basic::MODULES,
+        &tairix_riscos_clib::MODULES,
+        &tairix_riscos_vdu::MODULES,
+        &tairix_riscos_wimp::MODULES,
+    ])
+});
+
+/// The extension stack's bytes, at the root chunk's top: the heap starts
+/// past them.
+pub const EXTENSION_STACK: u32 = 159 * 4;
+
 /// The instructions a program's run may spend.
 const BUDGET: u64 = 1 << 32;
 /// The application slot's bytes: room for the client allocators' pools the
@@ -40,8 +55,8 @@ const SLOT: u32 = 8 << 20;
 
 /// A client to build: its body, run with R11 the out area, the procedures
 /// its language gives after the initialisation procedure, code before
-/// `LibInit`, code after the kit's, its results' bytes, and whether it is a
-/// C program.
+/// `LibInit`, code after the kit's, its results' bytes, whether it is a C
+/// program, and whether its stubs let the library move its slot.
 pub struct Build<'a> {
     pub body: &'a str,
     pub procedures: &'a [&'a str],
@@ -49,6 +64,7 @@ pub struct Build<'a> {
     pub extra: &'a str,
     pub results: u32,
     pub c: bool,
+    pub slot_managed: bool,
 }
 
 impl Build<'_> {
@@ -61,6 +77,7 @@ impl Build<'_> {
             extra: "",
             results: 8192,
             c: false,
+            slot_managed: false,
         }
     }
 
@@ -75,6 +92,7 @@ impl Build<'_> {
             extra: "",
             results: 8192,
             c: true,
+            slot_managed: false,
         }
     }
 
@@ -88,6 +106,7 @@ impl Build<'_> {
             extra: TRAPS,
             results: 8192,
             c: false,
+            slot_managed: false,
         }
     }
 }
@@ -120,6 +139,15 @@ pub fn program(build: &Build<'_>) -> String {
         ("C", C_INIT_PROCEDURE, C_STUBS)
     } else {
         ("Probe", INIT_PROCEDURE, STUBS)
+    };
+    let initialisation = if build.slot_managed {
+        initialisation.replacen(
+            ".initproc ",
+            &[".initproc", kit_text::SLOT_MANAGED].concat(),
+            1,
+        )
+    } else {
+        initialisation.to_string()
     };
     let language = format!(
         ".lang DCD {size}\nDCD start\nDCD codeend\nDCD langname\nDCD initproc\n{procedures}.langend\n.langname EQUS \"{name}\"\nEQUB 0\nALIGN\n"
@@ -278,9 +306,15 @@ pub fn run_built(builders: &[(&str, &str)], line: &str, files: &[(&str, &[u8])])
 }
 
 /// [`run_program`] with `line` run in a context launched for it with a slot
-/// of `slot`, as the desktop starts a program: the files the run left.
+/// of `slot`, as the desktop starts a program, a task of the host's own
+/// already running: the files the run left.
 pub fn run_launched(program: &str, line: &str, slot: u32) -> Probe {
-    let (mut session, tree) = built(&[("Mk", program)], line, &[], Some(slot));
+    run_launched_with(program, line, slot, &[])
+}
+
+/// [`run_launched`] with `files` on the disc too.
+pub fn run_launched_with(program: &str, line: &str, slot: u32, files: &[(&str, &[u8])]) -> Probe {
+    let (mut session, tree) = built(&[("Mk", program)], line, files, Some(slot));
     let outcome = session.kernel.run(BUDGET);
     probe_of(tree, outcome)
 }
@@ -309,8 +343,8 @@ pub fn probe_of(tree: Tree, outcome: Outcome) -> Probe {
 }
 
 /// A session with each of `builders` run by `*BASIC -quit` in turn and
-/// `line` started, with `files` on its disc too: in a context launched with
-/// a slot of `launched`'s bytes where there is one.
+/// `line` started, with `files` on its disc too: where `launched` gives a
+/// slot's bytes, in a desktop, in a context launched with that slot.
 fn built(
     builders: &[(&str, &str)],
     line: &str,
@@ -324,9 +358,13 @@ fn built(
     for (name, bytes) in files {
         tree = tree.file(&format!("{DISC}/{name}"), bytes);
     }
+    let (vdu, modules) = match launched {
+        Some(_) => (Some(tairix_riscos_vdu::DRIVERS), DESKTOP_MODULES.as_slice()),
+        None => (None, MODULES.as_slice()),
+    };
     let mut session = session(&Setup {
-        vdu: None,
-        modules: MODULES.as_slice(),
+        vdu,
+        modules,
         bytes: SLOT,
         keys: &[],
         disc: Some(&tree),
@@ -339,11 +377,26 @@ fn built(
         }
     }
     if let Some(slot) = launched {
+        desktop_task(&mut session.kernel.os());
         session.kernel.os().launch_context().expect("a context");
         application_slot_of(&mut session.kernel, slot, Bits::Bit32);
     }
     started(&mut session.kernel, line);
     (session, tree)
+}
+
+/// A task of the host's own started in the current context, so the desktop
+/// runs one as RISC OS 5.30's runs its own.
+fn desktop_task(os: &mut Os<'_>) {
+    const NAME: &[u8] = b"Desktop";
+    let name = os
+        .rma_claim(u32::try_from(NAME.len() + 1).expect("a short name"))
+        .expect("room");
+    os.write_terminated(name, NAME, 0, NAME.len() + 1)
+        .expect("its name");
+    let mut regs = Regs::default();
+    regs.r[..4].copy_from_slice(&[310, u32::from_le_bytes(*b"TASK"), name, 0]);
+    os.perform(X | wimp::INITIALISE, &mut regs).expect("a task");
 }
 
 fn started(kernel: &mut Kernel, line: &str) {

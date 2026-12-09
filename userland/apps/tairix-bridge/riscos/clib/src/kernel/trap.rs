@@ -15,7 +15,6 @@
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 use tairix_riscos_kernel::{hex8, Registers};
 
-use super::environment;
 use super::exit;
 use super::frame::{code_address, readable, SAVED_FP, SAVED_LR};
 use super::language::{self, word, Language};
@@ -413,7 +412,7 @@ fn uncaught(os: &mut Os<'_>, search: Search) -> Result<(), Fail> {
     let set = search.read(os, state::SET)?;
     let pc = os.as_caller().read_word(set.wrapping_add(4 * 15))?;
     let text = last_error_text(os, search.statics)?;
-    environment::restore(os, search.statics)?;
+    exit::give_back(os, search.statics)?;
     let failed = raise_error(os, error::UNCAUGHT_TRAP, &[&text, &hex8(pc), &hex8(set)]);
     exit::generate(os, failed)
 }

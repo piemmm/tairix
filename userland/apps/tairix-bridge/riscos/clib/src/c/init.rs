@@ -25,7 +25,7 @@ const FIRST_SEED: u32 = 1;
 
 /// `_clib_initialise()`: `HUGE_VAL` laid, the program's start noted for
 /// `clock`, the C locale, every signal's handler the default, the random
-/// number generator seeded with one, the heap's first arena, which the
+/// number generator seeded with one, the heap's first region, which the
 /// library kernel's stack chunks are claimed from from now on, and the
 /// streams.
 pub(super) fn clib_initialise(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
@@ -100,39 +100,47 @@ pub(super) fn main(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     Ok(())
 }
 
-/// `words` laid in the heap as `argv`: a pointer to each, a null pointer,
-/// then the words; none where the heap has no room for them.
+/// `words` laid in the heap as `argv`, as RISC OS 5.30's `_main` lays them:
+/// a block of a pointer to each and a null pointer, then a block of the
+/// words, and the heap's base moved past both. None where the heap has no
+/// room for them.
 fn arguments(os: &mut Os<'_>, statics: Statics, words: &[Vec<u8>]) -> Result<Option<u32>, Fail> {
-    let pointers = words.len().saturating_add(1).saturating_mul(4);
-    let bytes = words.iter().fold(pointers, |total, word| {
-        total.saturating_add(word.len()).saturating_add(1)
-    });
-    let Ok(length) = u32::try_from(bytes) else {
+    let Ok(pointers) = u32::try_from(words.len().saturating_add(1).saturating_mul(4)) else {
         return Ok(None);
     };
-    let block = alloc::allocated(os, statics, length)?;
-    if block == 0 {
+    let text_bytes = words.iter().fold(0usize, |total, word| {
+        total.saturating_add(word.len()).saturating_add(1)
+    });
+    let Ok(text_length) = u32::try_from(text_bytes) else {
+        return Ok(None);
+    };
+    let argv = alloc::allocated(os, statics, pointers)?;
+    if argv == 0 {
+        return Ok(None);
+    }
+    let text = alloc::allocated(os, statics, text_length)?;
+    if text == 0 {
         return Ok(None);
     }
     let mut image = Vec::new();
-    image.try_reserve_exact(bytes).map_err(|_| os.no_memory())?;
-    let mut offset = pointers;
+    image
+        .try_reserve_exact(text_bytes)
+        .map_err(|_| os.no_memory())?;
+    let mut addresses = Vec::new();
+    addresses
+        .try_reserve_exact(words.len() + 1)
+        .map_err(|_| os.no_memory())?;
     for word in words {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "an offset within the block, whose length fits a word"
-        )]
-        let text = block.wrapping_add(offset as u32);
-        image.extend_from_slice(&text.to_le_bytes());
-        offset += word.len() + 1;
-    }
-    image.extend_from_slice(&[0; 4]);
-    for word in words {
+        let offset = u32::try_from(image.len()).map_err(|_| os.no_memory())?;
+        addresses.push(text.wrapping_add(offset));
         image.extend_from_slice(word);
         image.push(0);
     }
-    os.as_caller().write_bytes(block, &image)?;
-    Ok(Some(block))
+    addresses.push(0);
+    os.as_caller().write_words(argv, &addresses)?;
+    os.as_caller().write_bytes(text, &image)?;
+    alloc::settle_base(os, statics)?;
+    Ok(Some(argv))
 }
 
 /// The library's message `token` with `arguments` reported on `stderr` on a

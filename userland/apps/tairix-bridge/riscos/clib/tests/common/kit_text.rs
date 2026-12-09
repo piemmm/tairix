@@ -233,6 +233,18 @@ DCD cstat+&B48
 DCD -1
 ";
 
+/// What RISC OS 5.30's stubs do first as their language initialises: the
+/// kernel statics' byte at &115 set, which lets the library move the slot.
+pub const SLOT_MANAGED: &str = r"
+STMFD r13!, {r0, r1}
+LDR r0, Lmanaged
+MOV r1, #1
+STRB r1, [r0]
+LDMFD r13!, {r0, r1}
+B managed
+.Lmanaged DCD kstat+&115
+.managed ";
+
 /// The kit's initialisation procedure, its registers recorded.
 pub const INIT_PROCEDURE: &str = r"
 .initproc LDR r12, Lires

@@ -35,8 +35,8 @@ const STACK_TOP: u32 = APPLICATION + 0xF000;
 /// Where the client's heap may lie, to the slot's end.
 pub(crate) const HEAP: u32 = APPLICATION + 0x1_0000;
 pub(crate) const SLOT_END: u32 = APPLICATION + SLOT;
-/// The C heap's first arena's words.
-pub(crate) const HEAP_ARENA_WORDS: u32 = 2048;
+/// The C heap's first region's words.
+pub(crate) const HEAP_REGION_WORDS: u32 = crate::kernel::heap::ALLOC_LEAST_WORDS;
 /// `B .`: what the client's own code is left at.
 const SPIN: u32 = 0xEAFF_FFFE;
 /// Where a routine run as a subroutine returns to.
@@ -73,7 +73,7 @@ impl Client {
         Self { session }
     }
 
-    /// A client whose C heap's first arena is laid at [`HEAP`], as
+    /// A client whose C heap's first region is laid at [`HEAP`], as
     /// `_clib_initialise` claims it, the kernel's heap after it to the
     /// slot's end.
     pub(crate) fn with_heap() -> Self {
@@ -96,12 +96,13 @@ impl Client {
     pub(crate) fn heaped(mut self) -> Self {
         let statics = crate::kernel::statics::Statics::of_base(STATICS);
         let mut os = self.session.kernel.os();
-        crate::c::alloc::start(&mut os, statics, HEAP, HEAP_ARENA_WORDS).expect("started");
+        let laid = crate::c::alloc::start(&mut os, statics, HEAP, HEAP_REGION_WORDS);
+        assert!(laid.expect("started"), "the first region laid");
         statics
             .write(
                 &mut os,
                 crate::kernel::statics::at::HEAP,
-                HEAP + 4 * HEAP_ARENA_WORDS,
+                HEAP + 4 * HEAP_REGION_WORDS,
             )
             .expect("heap");
         statics

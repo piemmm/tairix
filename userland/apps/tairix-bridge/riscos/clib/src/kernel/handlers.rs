@@ -230,7 +230,7 @@ pub(super) fn up_call(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let statics = Statics::of_base(regs.r[12]);
     if regs.r[0] == kos::upcall::NEW_APPLICATION {
         exit::finalise_returning(os, statics)?;
-        environment::restore(os, statics)?;
+        exit::give_back(os, statics)?;
     }
     environment::pass_up_call(os, statics, regs)
 }

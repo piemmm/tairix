@@ -26,15 +26,20 @@ pub(crate) mod at {
     pub(crate) const CTYPE: u32 = START + 0x290;
     /// `HUGE_VAL`, as the FPA stores a double.
     pub(crate) const HUGE_VAL: u32 = START + 0x390;
-    /// The heap: where its first arena starts, the part of its last not yet
-    /// made blocks, the bytes freed since its free blocks were last merged,
-    /// which free lists have blocks, and the free lists.
-    pub(crate) const HEAP_FIRST: u32 = START + 0x398;
-    pub(crate) const HEAP_TOP: u32 = START + 0x39C;
-    pub(crate) const HEAP_END: u32 = START + 0x3A0;
-    pub(crate) const HEAP_FREED: u32 = START + 0x3A4;
-    pub(crate) const HEAP_LIST_MAP: u32 = START + 0x3A8;
-    pub(crate) const HEAP_LISTS: u32 = START + 0x3B0;
+    /// The heap: the lowest and highest addresses its regions cover; then,
+    /// where RISC OS 5.30 keeps them, its base, the block ending its last
+    /// region, where the blocks the library laid for itself start once
+    /// `_main` has moved the base past them (nought before), the bytes
+    /// counted free, the chain's first piece then the bins, and the chain's
+    /// last piece.
+    pub(crate) const HEAP_LOW: u32 = START + 0x398;
+    pub(crate) const HEAP_HIGH: u32 = START + 0x39C;
+    pub(crate) const HEAP_BASE: u32 = START + 0x3A4;
+    pub(crate) const HEAP_END: u32 = START + 0x3A8;
+    pub(crate) const HEAP_OWN: u32 = START + 0x3AC;
+    pub(crate) const HEAP_FREE: u32 = START + 0x3BC;
+    pub(crate) const HEAP_BINS: u32 = START + 0x3C8;
+    pub(crate) const HEAP_LAST: u32 = START + 0x40C;
     /// The territory's upper and lower case tables the `CTYPE` category
     /// converts by; nought in the C locale.
     pub(crate) const UPPER_TABLE: u32 = START + 0x494;
@@ -70,8 +75,6 @@ pub(crate) mod at {
     pub(crate) const TOKEN_NEXT: u32 = START + 0x7C0;
     /// The heap block `getenv` answers its values in.
     pub(crate) const GETENV: u32 = START + 0x7C4;
-    /// The bytes the heap's arenas hold.
-    pub(crate) const HEAP_BYTES: u32 = START + 0x7C8;
     /// The functions `atexit` registered: how many, the first of them in
     /// turn, and the heap block holding those past them.
     pub(crate) const ATEXIT_COUNT: u32 = START + 0x7CC;
@@ -95,9 +98,8 @@ pub(crate) const STREAMS: u32 = 16;
 pub(crate) const STREAM_BYTES: u32 = 40;
 /// The `ctype` table's bytes.
 pub(crate) const CTYPE_BYTES: u32 = 256;
-/// The heap's free lists, and the words of the map of those with blocks.
-pub(crate) const HEAP_LIST_COUNT: u32 = 57;
-pub(crate) const HEAP_LIST_MAP_WORDS: u32 = HEAP_LIST_COUNT.div_ceil(32);
+/// The heap's chain head and its bins, one for each size of 4 to 60 bytes.
+pub(crate) const HEAP_BIN_WORDS: u32 = 16;
 /// The categories there are.
 pub(crate) const CATEGORY_COUNT: u32 = 5;
 /// The `struct lconv`'s bytes: ten string pointers, then eight characters.
@@ -129,19 +131,21 @@ pub(crate) const TERRITORY_TEXT_BYTES: u32 = 120;
 
 /// Each field's start and size, in order: none overlaps the next, and the
 /// last ends within the statics, which the build checks.
-const LAYOUT: [(u32, u32); 42] = [
+const LAYOUT: [(u32, u32); 43] = [
     (START, 0),
     (at::ERRNO, 4),
     (at::STREAMS, STREAMS * STREAM_BYTES),
     (at::CLOCK_START, 4),
     (at::CTYPE, CTYPE_BYTES),
     (at::HUGE_VAL, 8),
-    (at::HEAP_FIRST, 4),
-    (at::HEAP_TOP, 4),
+    (at::HEAP_LOW, 4),
+    (at::HEAP_HIGH, 4),
+    (at::HEAP_BASE, 4),
     (at::HEAP_END, 4),
-    (at::HEAP_FREED, 4),
-    (at::HEAP_LIST_MAP, 4 * HEAP_LIST_MAP_WORDS),
-    (at::HEAP_LISTS, 4 * HEAP_LIST_COUNT),
+    (at::HEAP_OWN, 4),
+    (at::HEAP_FREE, 4),
+    (at::HEAP_BINS, 4 * HEAP_BIN_WORDS),
+    (at::HEAP_LAST, 4),
     (at::UPPER_TABLE, 4),
     (at::LOWER_TABLE, 4),
     (at::FIVE_BYTE_TIME, 5),
@@ -161,7 +165,6 @@ const LAYOUT: [(u32, u32); 42] = [
     (at::RANDOM_INDEXES, 8),
     (at::TOKEN_NEXT, 4),
     (at::GETENV, 4),
-    (at::HEAP_BYTES, 4),
     (at::ATEXIT_COUNT, 4),
     (at::ATEXIT, 4 * EXIT_LIST_HERE),
     (at::ERROR_TEXT, ERROR_TEXT_BYTES),

@@ -2894,13 +2894,19 @@ chunks built: a stub naming one it does not hold is refused (&800E81).
   `_kernel_procname`'s place; without a name procedure no procedure is named.
 - **The heap.** `_kernel_alloc` takes at least 2048 words from the heap above
   the extension stack, or what is left. The heap ends where `_kernel_init`
-  was told the workspace does, in the desktop as outside it, and the
-  slot-extension procedure is never asked: RISC OS 5.30's library, recorded
-  under the desktop as a task and as a program that is none, extends no
-  slot, and `malloc` past it fails as its heap does. A program wanting more
-  memory asks for it by `*WimpSlot` or `Wimp_SlotSize`. Genuine RISC OS
-  5.30's library does grow !Hopper's slot from its heap manager, in a state
-  not yet recorded, so Hopper runs out of memory here.
+  was told the workspace does, unless the program's stubs set the byte at
+  kernel statics +&115, as RISC OS 5.30's stubs do, and it was started in
+  the desktop. Then `_kernel_alloc` past the heap's end asks the
+  slot-extension procedure the program registered for the whole request,
+  on the caller's stack; without one, the library grows the slot itself
+  through `Wimp_SlotSize`. Memory given at the heap's end joins the heap.
+  Memory given elsewhere becomes the heap, and the request takes what the
+  old one had left. A stack chunk never grows the heap.
+- **The slot put back.** A program whose slot the library may move gets
+  it back at `_kernel_init`'s size when it ends: by `_kernel_exit`, an
+  error, an uncaught trap, its own `OS_Exit`, `exit` or `_Exit`, or a new
+  application's upcall. A chained command keeps the slot grown. Every end,
+  a chained one included, puts back the memory limit `_kernel_init` found.
 - **Sub-programs.** `_kernel_system` runs a command with the caller copied to
   the top of memory under a lowered memory limit, the library's own exit,
   error and upcall handlers taking the sub-program's end and copying the
@@ -2911,10 +2917,36 @@ chunks built: a stub naming one it does not hold is refused (&800E81).
 
 - **Starting.** `_clib_initialise` lays `errno`, `HUGE_VAL` (the largest
   double), the clock's start, the C locale, every signal's default, the
-  random number generator seeded with one, the heap's first arena of 2048
+  random number generator seeded with one, the heap's first region of 2048
   words — which the library kernel's stack chunks are then claimed from — and
   the sixteen streams: `stdin` to read, `stdout` and `stderr` to write, each
   with its extra block, the sixteen blocks the heap's first.
+- **The heap** is kept as RISC OS 5.30's is, its words where that library
+  keeps them, so a program's blocks land where they landed there.
+  - **Blocks.** Each has an eight-byte header: a guard word, then its size,
+    the low bit set while it is free.
+  - **Regions.** Each ends in an empty block. Where memory arrives
+    elsewhere, that block becomes a gap reaching the next region.
+  - **`free`.** A block of up to 60 bytes goes to the head of its size's
+    bin. A larger one is only marked free. Both are counted free.
+  - **`malloc`.** A request takes the first bin's block from its own size
+    up, whole. Failing that, it carves the first piece it fits from the
+    chain of free pieces, at the piece's start. The block takes the rest
+    where fewer than 72 bytes would be left.
+  - **Once `_main` has run**, a request of up to 512 bytes is carved from
+    the top of the last piece it fits instead. The rest of the piece keeps
+    its place, or goes to the head of its bin where it is a block of 60
+    bytes or fewer. The block takes the whole piece where fewer than 16
+    bytes would be left.
+  - **Merging and growing.** Where neither serves, the heap is merged when
+    the bytes counted free exceed what the chain holds, reach a sixth of the
+    heap and exceed the request by 4092 bytes: free neighbours are joined,
+    and the bins and chain laid again in address order. Otherwise it grows
+    by `_kernel_alloc`: the request, its header, an end block, and what
+    keeps a sixth of the heap counted free. A heap that cannot grow is
+    merged then.
+  - **`realloc`.** A block stays in place while it is large enough, made a
+    word over the request where the rest can be freed, and otherwise moves.
 - **`_main`** reads the command line: words parted by spaces, a double quote
   turning quoting on or off anywhere, and a word after the program's name
   starting with `<`, `0<`, `>`, `1>`, `>>`, `1>>`, `2>`, `2>>`, `>&` or
@@ -2924,9 +2956,11 @@ chunks built: a stub naming one it does not hold is refused (&800E81).
   where `stdout` goes to a file the two share it, each line-buffered in a
   small buffer of its own so their lines reach it in the order they are
   delivered. `main` is entered with `argc` and `argv` as a continuation,
-  its return going on into `exit`. A line that cannot be read, or a
-  redirection that cannot be made, is reported on `stderr` and the program
-  ends with return code 1.
+  its return going on into `exit`. `argv` is a block of its own, the words
+  a block after it, each ended by a nul; the heap's base then moves past the
+  library's blocks, which merges and the sixth leave out from then on. A
+  line that cannot be read, or a redirection that cannot be made, is
+  reported on `stderr` and the program ends with return code 1.
 - **Ending.** A language named C takes the C library's `Finalise` as its
   finalisation procedure where it gives none in its code, as the PRM's
   example language does: the functions `atexit` registered are called, the
@@ -3031,6 +3065,9 @@ Known differences from RISC OS 5.30, each deliberate:
   then corrupts R4 to R9 and branches through zero;
 - stack extension asked for in a privileged mode is an uncaught trap error at
   once; RISC OS 5.30 hangs;
+- a finalisation procedure that ends the program again ends it, the
+  procedures not called a second time; RISC OS 5.30's exit handler calls them
+  again, without end;
 - unwinding back across an extension puts SL in the chunk before, as the PRM
   says; RISC OS 5.30 leaves it as it was given;
 - a trap the library raises itself dumps R0 to R3 as the caller had them,
@@ -3187,7 +3224,10 @@ probed doing with one task and with two.
   Manager gave the handle it once had. The module's finalisation closes
   every task, so nothing a task held — its name, windows and their surfaces,
   icons and filters — outlives it. `Wimp_ReadSysInfo` answers 0 to 5
-  and 7 as RISC OS 5 does, outside the desktop too, and refuses 6.
+  and 7 as RISC OS 5 does, outside the desktop too, and refuses 6. A
+  program in the desktop counts its twelve tasks among those running, as
+  RISC OS 5.30's ROM desktop runs them; the TAIRiX desktop stands in for
+  them.
 - **The processor, shared.** One task holds it, from its poll's return to its
   next poll; every other waits in its poll, set aside, so no two tasks' code
   interleaves. A program that comes to `Wimp_Initialise` while a task holds

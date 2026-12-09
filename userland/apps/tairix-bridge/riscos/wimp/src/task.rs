@@ -693,8 +693,25 @@ pub(crate) fn close_down(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 /// 5.30's answer whatever was configured.
 const UNSEEN_21: u32 = 0x5B;
 
+/// The tasks of its own RISC OS 5.30's desktop runs before any program's,
+/// as recorded booted from its ROM. In the desktop the TAIRiX desktop stands
+/// in for them, and the tasks counted include them.
+const DESKTOP_OWN_TASKS: u32 = 12;
+
+/// The tasks a count gives: those live, and the desktop's own where the
+/// caller runs in a context the desktop launched. In the kernel's own a
+/// program has only the tasks it makes.
+fn counted(os: &mut Os<'_>) -> Result<u32, Fail> {
+    let live = crate::with_tasks(os, |tasks| tasks.live())?;
+    Ok(if os.in_kernel_context() {
+        live
+    } else {
+        live.saturating_add(DESKTOP_OWN_TASKS)
+    })
+}
+
 /// `Wimp_ReadSysInfo`, as RISC OS 5.30 answers it: 0 to 5 and 7 the tasks
-/// live, the mode, the icon sprites' suffix, whether the desktop runs, the
+/// counted, the mode, the icon sprites' suffix, whether the desktop runs, the
 /// text's direction, the caller's task and its version, and the Wimp's own
 /// version; 8 the desktop font's handle, with no symbol font; 9 no tool
 /// sprites, the desktop's furniture being its own; 13 R0 kept; 16 the sprite
@@ -705,7 +722,7 @@ const UNSEEN_21: u32 = 0x5B;
 pub(crate) fn read_sys_info(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let context = os.context();
     match regs.r[0] {
-        0 => regs.r[0] = crate::with_tasks(os, |tasks| tasks.live())?,
+        0 => regs.r[0] = counted(os)?,
         1 => {
             let mut mode = Regs::default();
             mode.r[0] = 1;
@@ -713,7 +730,7 @@ pub(crate) fn read_sys_info(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail
             regs.r[0] = mode.r[1];
         }
         2 => regs.r[0] = crate::with(os, |wimp| wimp.suffix)?,
-        3 => regs.r[0] = u32::from(crate::with_tasks(os, |tasks| tasks.live())? > 0),
+        3 => regs.r[0] = u32::from(counted(os)? > 0),
         4 => regs.r[0] = u32::from(crate::with(os, |wimp| wimp.reversed)?),
         9 => regs.r[0] = 0,
         5 => {

@@ -115,7 +115,7 @@ fn answer_refusal(
 /// past a command that returns, the program exits, no language finalised;
 /// its error raised to the handlers put back.
 fn chain(os: &mut Os<'_>, statics: Statics, command: u32) -> Result<(), Fail> {
-    environment::restore(os, statics)?;
+    environment::hand_back(os, statics)?;
     let mut cli = Regs::default();
     cli.r[0] = command;
     if let Err(refused) = os.perform(kos::CLI, &mut cli) {

@@ -30,5 +30,9 @@ tairix-fuzzseed = { path = "../../../../../tests/fuzzseed", version = "=0.0.0" }
 # programs run under.
 tairix-riscos-filing = { path = "../filing", version = "=0.0.0", features = ["test-support"] }
 tairix-riscos-basic = { path = "../basic", version = "=0.0.0" }
+# The VDU drivers and the Window Manager, of the desktop a program is
+# launched in as RISC OS 5.30's desktop launches the recorded programs.
+tairix-riscos-vdu = { path = "../vdu", version = "=0.0.0" }
+tairix-riscos-wimp = { path = "../wimp", version = "=0.0.0" }
 # The in-memory tree a session's HostFS disc is served over.
 tairix-fscopy = { path = "../../../../../lib/fscopy", version = "=0.0.0", features = ["test-support"] }

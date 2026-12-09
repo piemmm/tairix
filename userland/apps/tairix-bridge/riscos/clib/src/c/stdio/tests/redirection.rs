@@ -177,6 +177,12 @@ fn setvbuf_gives_back_a_buffer_the_library_gave() {
         .iter()
         .map(|&stream| blocks(&mut client, stream).0[4])
         .collect();
+    let in_use = |client: &mut Client, buffer: u32| {
+        crate::c::alloc::size_of(&mut client.session.kernel.os(), statics(), buffer)
+            .expect("read")
+            .is_some()
+    };
+    assert!(given.iter().all(|&buffer| in_use(&mut client, buffer)));
     assert_eq!(
         client.answer(setvbuf, &[stdout, USER_BUFFER, flag::FULLY, 64]),
         0
@@ -185,9 +191,8 @@ fn setvbuf_gives_back_a_buffer_the_library_gave() {
     let (out, err) = (blocks(&mut client, stdout).0, blocks(&mut client, stderr).0);
     assert_eq!((out[3], out[4], out[7]), (0x0010_0102, USER_BUFFER, 64));
     assert_eq!((err[3], err[4], err[7]), (0x0010_0102, 0, 64));
-    let again = client.answer(crate::c::alloc::malloc, &[0x100]);
     assert!(
-        given.contains(&again),
-        "a buffer given back is taken again: {again:#X} of {given:X?}"
+        given.iter().all(|&buffer| !in_use(&mut client, buffer)),
+        "the library's buffers freed: {given:X?}"
     );
 }

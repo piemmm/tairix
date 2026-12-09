@@ -12,6 +12,7 @@ pub(crate) mod init;
 pub(crate) mod language;
 pub(crate) mod misc;
 pub(crate) mod os;
+pub(crate) mod slot;
 pub(crate) mod stack;
 pub(crate) mod statics;
 pub(crate) mod system;

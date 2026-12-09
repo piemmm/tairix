@@ -7,13 +7,11 @@
 
 mod common;
 
-use common::{program, run, run_launched, run_program, Build, Probe, PRELUDE_ERROR};
+use common::{program, run, run_launched, Build, Probe, EXTENSION_STACK, PRELUDE_ERROR};
 use tairix_riscos_kernel::memory::layout::APPLICATION;
 
 /// The chunk mark.
 const MARK: u32 = 0xF606_90FF;
-/// The extension stack's bytes.
-const EXTENSION_STACK: u32 = 159 * 4;
 
 /// A snapshot's chunk: its address and first seven words.
 fn chunk(probe: &Probe, at: u32) -> [u32; 8] {
@@ -696,77 +694,6 @@ MOV pc, r14
 .myfree MOV pc, r14
 ";
 
-/// Allocation past a heap `_kernel_init` was told ends &40000 above the workspace, a slot-extension procedure registered and logging any call; the heap's pointer and limit read where these statics keep them, &74 and &2E0.
-const SLOT: &str = r"
-LDR r1, Lclr
-ADD r2, r1, #&1000
-MOV r3, #0
-.clrl STR r3, [r1], #4
-CMP r1, r2
-BLT clrl
-LDR r12, Lkst
-LDR r1, [r12, #&74]
-STR r1, [r11, #0]
-LDR r1, [r12, #&2E0]
-STR r1, [r11, #4]
-LDR r0, Lmye
-BL kvec+4*46
-STR r0, [r11, #8]
-LDR r0, Lmye
-BL kvec+4*46
-STR r0, [r11, #12]
-MOV r0, #&10000
-ADD r1, r11, #20
-BL kvec+4*26
-STR r0, [r11, #16]
-LDR r12, Lkst
-LDR r1, [r12, #&74]
-STR r1, [r11, #24]
-LDR r1, [r12, #&2E0]
-STR r1, [r11, #28]
-MOV r0, #&10000
-ADD r1, r11, #36
-BL kvec+4*26
-STR r0, [r11, #32]
-LDR r12, Lkst
-LDR r1, [r12, #&74]
-STR r1, [r11, #40]
-LDR r1, [r12, #&2E0]
-STR r1, [r11, #44]
-MOV r0, #100
-ADD r1, r11, #52
-BL kvec+4*26
-STR r0, [r11, #48]
-LDR r12, Lkst
-LDR r1, [r12, #&74]
-STR r1, [r11, #56]
-LDR r1, [r12, #&2E0]
-STR r1, [r11, #60]
-B tail
-.Lclr DCD res+2048
-.Lkst DCD kstat
-.Lmye DCD myext
-.myext LDR r12, Lelog
-LDR r2, [r12]
-ADD r3, r12, #4
-ADD r3, r3, r2, LSL #5
-STMIA r3, {r0, r1, r10, r11, r13, r14}
-ADD r2, r2, #1
-STR r2, [r12]
-MOV r2, #0
-CMP r2, #0
-MOVEQ r0, #0
-MOVEQ pc, r14
-LDR r12, Lkst3
-LDR r2, [r12, #&2E0]
-STR r2, [r1]
-STR r2, [r3, #24]
-MOV pc, r14
-.Lelog DCD res+4416
-.Lkst3 DCD kstat
-.Lwsend DCD ws+&40000
-";
-
 /// A Pascal-style procedure with four register and two stacked arguments,
 /// called with the stack just above its limit so the frame it pushes
 /// overflows: what it finds after `_kernel_stkovf_copyargs`, and what its
@@ -876,60 +803,41 @@ fn a_stack_no_chunk_can_be_had_for_traps_at_the_call() {
     assert_eq!(probe.path(), 0x10);
     assert_eq!(probe.word(1024), STACK_OVERFLOW);
     assert_eq!(probe.word(4416), 1, "the client's allocator asked once");
-    let exhausting = OVERFLOWING.replace(
-        "SETUP\n",
-        "MVN r0, #&F0000000\nADD r1, r11, #8\nBL kvec+4*26\nSTR r0, [r11, #4]\n",
-    );
-    let probe = run(&Build::trapping(&exhausting));
+    let probe = run(&Build::trapping(&exhausting()));
     assert_eq!(probe.path(), 0x10);
     assert_eq!(probe.word(1024), STACK_OVERFLOW);
     assert_ne!(probe.out(4), 0, "the heap's last words taken first");
 }
 
-#[test]
-fn alloc_past_the_heap_gets_what_is_left_and_asks_no_procedure_outside_the_desktop() {
-    let text = program(&Build::trapping(SLOT)).replacen("MOV r4, r0\n", "LDR r4, Lwsend\n", 1);
-    let probe = run_program(&text, "Run HostFS:$.CTest probe args", &[]);
-    let [heap, limit, before, registered] = [0, 4, 8, 12].map(|at| probe.out(at));
-    assert_eq!(heap, probe.word(4) + 0x1000 + EXTENSION_STACK);
-    assert_eq!(limit, probe.word(4) + 0x4_0000);
-    assert_eq!(before, 0, "no procedure registered at first");
-    assert_ne!(registered, 0, "the one registered answered back");
-    assert_eq!(
-        [probe.out(16), probe.out(20)],
-        [(limit - heap) / 4, heap],
-        "all that was left"
-    );
-    assert_eq!([probe.out(24), probe.out(28)], [limit, limit]);
-    assert_eq!(
-        [probe.out(32), probe.out(36)],
-        [0, 0],
-        "nothing left: no block"
-    );
-    assert_eq!(probe.word(4416), 0, "the procedure never asked");
+/// [`OVERFLOWING`] after `_kernel_alloc` has asked for 1 GiB.
+fn exhausting() -> String {
+    OVERFLOWING.replace(
+        "SETUP\n",
+        "MVN r0, #&F0000000\nADD r1, r11, #8\nBL kvec+4*26\nSTR r0, [r11, #4]\n",
+    )
 }
 
-/// In the desktop too the heap ends at the slot's end and grows no further:
-/// RISC OS 5.30's library, a task's or not, got what was left past it and
-/// asked no procedure.
+/// A stack chunk never grows the slot: in the desktop, for a client whose
+/// stubs let it move the slot, RISC OS 5.30's library could not grow it by
+/// 1 GiB for `_kernel_alloc`, which got what was left, then trapped the
+/// overflow.
 #[test]
-fn in_the_desktop_alloc_past_the_heap_gets_what_is_left_and_extends_no_slot() {
+fn a_stack_chunk_never_grows_the_slot() {
     const SMALL: u32 = 512 << 10;
-    let probe = run_launched(
-        &program(&Build::trapping(SLOT)),
-        "Run HostFS:$.CTest probe args",
-        SMALL,
-    );
+    let body = exhausting();
+    let build = Build {
+        slot_managed: true,
+        ..Build::trapping(&body)
+    };
+    let probe = run_launched(&program(&build), "Run HostFS:$.CTest probe args", SMALL);
+    assert_eq!(probe.path(), 0x10);
+    assert_eq!(probe.word(1024), STACK_OVERFLOW);
     let heap = probe.word(4) + 0x1000 + EXTENSION_STACK;
-    let second = heap + 0x4_0000;
-    assert_eq!([probe.out(16), probe.out(20)], [0x1_0000, heap], "in full");
     assert_eq!(
-        [probe.out(32), probe.out(36)],
-        [(APPLICATION + SMALL - second) / 4, second],
+        [probe.out(4), probe.out(8)],
+        [(APPLICATION + SMALL - heap) / 4, heap],
         "what was left, to the slot's end"
     );
-    assert_eq!([probe.out(48), probe.out(52)], [0, 0], "then nothing");
-    assert_eq!(probe.word(4416), 0, "the procedure never asked");
 }
 
 #[test]

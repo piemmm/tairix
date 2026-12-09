@@ -56,7 +56,7 @@ fn clib_initialise_starts_the_c_locale_the_signals_the_generator_the_heap_and_th
         0x5647_A0B0,
         "seeded with one"
     );
-    assert_eq!(client.word(STATICS + at::HEAP_FIRST), HEAP);
+    assert_eq!(client.word(STATICS + at::HEAP_BASE), HEAP);
     assert_eq!(
         client.word(STATICS + kernel_at::HEAP),
         HEAP + 8192,
@@ -241,10 +241,10 @@ fn a_module_s_heap_lies_in_the_rma_and_its_finalisation_gives_it_back() {
     client.put(private, &workspace.to_le_bytes());
     client.put(STATICS + kernel_at::MODULE, &[1, 0, 0, 0]);
     client.call(clib_initialise, &[]);
-    let first = client.word(STATICS + at::HEAP_FIRST);
+    let first = client.word(STATICS + at::HEAP_BASE);
     assert!(first >= SLOT_END, "in the RMA: {first:#x}");
     let big = client.answer(alloc::malloc, &[40_000]);
-    assert!(big != 0 && big != first + 8, "a second arena");
+    assert!(big != 0 && big != first + 8, "a second region");
     client.call(alloc::free, &[big]);
     assert!(rma_used(&mut client) > start);
     client.running_with(&[private]);

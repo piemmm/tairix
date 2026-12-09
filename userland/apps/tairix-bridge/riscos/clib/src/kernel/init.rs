@@ -21,6 +21,7 @@ use super::environment::{self, handler};
 use super::exit;
 use super::frame::returning;
 use super::language::{self, word};
+use super::slot;
 use super::stack::{self, EXTENSION_STACK_BYTES};
 use super::statics::{at, Statics};
 use super::trap::state;
@@ -184,6 +185,9 @@ fn started(os: &mut Os<'_>, start: Start) -> Result<(), Fail> {
     let available = os.perform_quietly(X | fp_emulator::VERSION, &mut version)?;
     statics.write(os, at::FP_AVAILABLE, u32::from(available))?;
     set_handlers(os, statics)?;
+    let [limit, ..] = environment::change(os, handler::MEMORY_LIMIT, [0; 3])?;
+    statics.write(os, at::MEMORY_LIMIT_AT_INIT, limit)?;
+    slot::note(os, statics)?;
     let first = statics.read(os, at::LANGUAGES)?;
     statics.write(os, at::INIT_NEXT, first)?;
     next_init(os, statics)
@@ -298,7 +302,7 @@ pub(super) fn next_init(os: &mut Os<'_>, statics: Statics) -> Result<(), Fail> {
     }
     let run = statics.read(os, at::INIT_RUN)?;
     if run == 0 {
-        environment::restore(os, statics)?;
+        environment::hand_back(os, statics)?;
         let failed = raise(os, error::NO_MAIN, &[]);
         return exit::generate(os, failed);
     }

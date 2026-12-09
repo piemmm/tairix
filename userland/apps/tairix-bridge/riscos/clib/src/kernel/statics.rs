@@ -44,6 +44,10 @@ pub(crate) mod at {
     pub(crate) const PENDING_EVENT: u32 = 0x0E8;
     /// An escape's or event's search for its procedure, as a trap's.
     pub(crate) const EVENT_SEARCH: u32 = 0x0EC;
+    /// A byte the client's own stubs set as its language initialises, here
+    /// as RISC OS 5.30's stubs set it: the heap may then grow the slot, and
+    /// the program's end puts the slot back.
+    pub(crate) const SLOT_MANAGED: u32 = 0x115;
     /// The error handler's buffer: the PC, then the error block, which
     /// `_kernel_last_oserror` answers.
     pub(crate) const ERROR_BUFFER: u32 = 0x11C;
@@ -54,13 +58,19 @@ pub(crate) mod at {
     /// and where it lies while the sub-program runs — the words
     /// `system::kept` names.
     pub(crate) const SYSTEM: u32 = 0x298;
+    /// The application space's end as `_kernel_init` found it in the
+    /// desktop, which the slot goes back to; nought outside it.
+    pub(crate) const SLOT_AT_INIT: u32 = 0x2D0;
+    /// The memory limit as `_kernel_init` found it, which the program's end
+    /// puts back.
+    pub(crate) const MEMORY_LIMIT_AT_INIT: u32 = 0x2D4;
     /// The return code `_kernel_exit` gives.
     pub(crate) const RETURN_CODE: u32 = 0x2D8;
     /// Whether an OS error has come since `_kernel_last_oserror` last
     /// answered.
     pub(crate) const ERROR_PENDING: u32 = 0x2DC;
-    /// The heap's end — the workspace's, as `_kernel_init` was given it —
-    /// and the root stack chunk.
+    /// The heap's end — the workspace's, as `_kernel_init` was given it,
+    /// until the heap grows — and the root stack chunk.
     pub(crate) const HEAP_LIMIT: u32 = 0x2E0;
     pub(crate) const ROOT_CHUNK: u32 = 0x2E4;
     /// The copy of the command line.
@@ -68,7 +78,8 @@ pub(crate) mod at {
     /// The allocator stack chunks are claimed through, and its freer.
     pub(crate) const ALLOC: u32 = 0x2EC;
     pub(crate) const FREE: u32 = 0x2F0;
-    /// The procedure that extends the application's slot.
+    /// The procedure the client registered to extend the heap; nought for
+    /// the library's own.
     pub(crate) const SLOT_EXTEND: u32 = 0x2F4;
     /// Whether the floating-point unit answered.
     pub(crate) const FP_AVAILABLE: u32 = 0x2F8;
@@ -92,7 +103,7 @@ pub(crate) mod at {
 
 /// Each field's start and size, in order: none overlaps the next, and the
 /// last ends within the statics, which the build checks.
-const LAYOUT: [(u32, u32); 33] = [
+const LAYOUT: [(u32, u32); 36] = [
     (at::IMAGE_BASE, 4),
     (at::LANGUAGES, 4),
     (at::LANGUAGES_END, 4),
@@ -104,10 +115,13 @@ const LAYOUT: [(u32, u32); 33] = [
     (at::PENDING, 4),
     (at::PENDING_EVENT, 4),
     (at::EVENT_SEARCH, trap::state::BYTES),
+    (at::SLOT_MANAGED, 1),
     (at::ERROR_BUFFER, 4),
     (at::LAST_ERROR, ERROR_BLOCK),
     (at::SAVED_HANDLERS, environment::SAVED_BYTES),
     (at::SYSTEM, system::kept::BYTES),
+    (at::SLOT_AT_INIT, 4),
+    (at::MEMORY_LIMIT_AT_INIT, 4),
     (at::RETURN_CODE, 4),
     (at::ERROR_PENDING, 4),
     (at::HEAP_LIMIT, 4),

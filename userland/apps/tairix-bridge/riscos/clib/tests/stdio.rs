@@ -16,6 +16,11 @@ const C_STATICS: u32 = 0x31C;
 const FILE_BYTES: u32 = 40;
 const FLAG: u32 = 12;
 const EXTRA: u32 = 36;
+/// Where RISC OS 5.30 keeps the heap's base and the start of the blocks the
+/// library laid for itself, in the C statics, and a heap block's guard word.
+const HEAP_BASE: u32 = 0x3A4;
+const HEAP_OWN: u32 = 0x3AC;
+const HEAP_GUARD: u32 = 0x3E69_4C3C;
 
 /// `_main` called with the command line and `mainfn`, which `body` follows.
 fn entering_main(body: &str) -> String {
@@ -110,6 +115,44 @@ fn main_is_entered_with_the_command_line_s_words_and_its_redirections_made() {
         words[0].ends_with(b"CTest"),
         "argv[0] the program as typed: {:?}",
         words[0].escape_ascii().to_string()
+    );
+}
+
+#[test]
+fn main_lays_argv_then_its_words_in_a_block_each_and_settles_the_heap_past_them() {
+    let body = entering_main(
+        "MOV r4, r1\nSTR r4, [r11]\nLDR r0, [r4, #-8]\nSTR r0, [r11, #4]\nLDR r0, [r4, #-4]\nSTR r0, [r11, #8]\nLDR r5, [r4]\nSTR r5, [r11, #12]\nLDR r0, [r5, #-8]\nSTR r0, [r11, #16]\nLDR r0, [r5, #-4]\nSTR r0, [r11, #20]\nLDR r0, [r4, #8]\nSTR r0, [r11, #24]\nB tail",
+    );
+    let probe = run_program(
+        &program(&Build::c(&body)),
+        "Run HostFS:$.CTest one two",
+        &[],
+    );
+    let argv = probe.out(0);
+    assert_eq!(
+        [probe.out(4), probe.out(8)],
+        [HEAP_GUARD, 16],
+        "three pointers and the null"
+    );
+    let text = probe.out(12);
+    assert_eq!(text, argv + 16 + 8, "the words' block next");
+    let last_word = probe.out(24);
+    assert_eq!(
+        [probe.out(16), probe.out(20)],
+        [HEAP_GUARD, (last_word + 4 - text).next_multiple_of(4)],
+        "every word in it, each ended by a nul"
+    );
+    let extras = probe.statics_word(C_STATICS + 4 + EXTRA);
+    assert_eq!(argv, extras + 576 + 8, "after the streams' extra blocks");
+    assert_eq!(
+        probe.statics_word(C_STATICS + HEAP_OWN),
+        extras - 8,
+        "where the library's own blocks start"
+    );
+    assert_eq!(
+        probe.statics_word(C_STATICS + HEAP_BASE),
+        text + probe.out(20),
+        "the base past them"
     );
 }
 
