@@ -199,7 +199,6 @@ pub(super) fn open(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
             place: named.place,
             handle,
             cached,
-            path: named.path,
         };
         match state.files.iter().position(Option::is_none) {
             Some(slot) => {
@@ -432,11 +431,12 @@ pub(super) fn args(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
             Ok(())
         }),
         args::READ_STAMP => {
-            let named = Named {
-                place: file.place,
-                path: file.path,
+            let request = Request::ReadOpen {
+                handle: file.handle,
             };
-            let object = read_object(os, &named)?;
+            let Reply::Object(object) = must(os, file.place, &request)? else {
+                return Err(fail(os, FAILED));
+            };
             regs.r[2] = object.load;
             regs.r[3] = object.exec;
             Ok(())
@@ -447,15 +447,10 @@ pub(super) fn args(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 }
 
 /// `FSEntry_Close`: the file on R1 closed, restamped R2 and R3 where they
-/// are not both zero.
+/// are not both zero; a refused close leaves it open, as FileSwitch then
+/// keeps its handle.
 pub(super) fn close(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let file = opened(os, regs.r[1])?;
-    let slot = (regs.r[1] as usize).wrapping_sub(1);
-    with(os, |state| {
-        if let Some(entry) = state.files.get_mut(slot) {
-            *entry = None;
-        }
-    })?;
     let stamp = (regs.r[2] != 0 || regs.r[3] != 0).then_some((regs.r[2], regs.r[3]));
     done(
         os,
@@ -464,7 +459,13 @@ pub(super) fn close(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
             handle: file.handle,
             stamp,
         },
-    )
+    )?;
+    let slot = (regs.r[1] as usize).wrapping_sub(1);
+    with(os, |state| {
+        if let Some(entry) = state.files.get_mut(slot) {
+            *entry = None;
+        }
+    })
 }
 
 /// `FSEntry_File`: an object read, made, restamped or deleted; its natural

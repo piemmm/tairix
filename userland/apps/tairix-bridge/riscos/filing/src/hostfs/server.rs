@@ -23,6 +23,10 @@
 //! - **Attributes.** A file is opened to read only where its attributes let
 //!   it be read, and to write only where they let it be written; a locked
 //!   object is neither saved over, deleted nor renamed.
+//! - **Open files.** One may be deleted, renamed or saved over, as RISC OS
+//!   5's HostFS lets it. Its stamp is read and written through the file
+//!   itself, a suffix renamed in only while the path it was opened by still
+//!   finds it; a refused close leaves it open.
 
 mod transfer;
 
@@ -137,15 +141,24 @@ enum Reached<'a, D> {
 /// Where an open file's bytes are: a file the server opened, or a delivered
 /// one, by its number on `Transfer`.
 enum Body<F> {
-    Own(F),
+    Own(Owned<F>),
     Delivered(usize),
+}
+
+/// A file the server opened on one of the session's roots: the file, the
+/// node it is, the path it was opened by, and the name that path found it
+/// under, which types it once no name of it is known.
+struct Owned<F> {
+    file: F,
+    node: FileId,
+    root: u32,
+    path: Vec<u8>,
+    leaf: String,
 }
 
 /// A file the session holds open.
 struct Open<F> {
     body: Body<F>,
-    root: u32,
-    path: Vec<u8>,
     writable: bool,
 }
 
@@ -480,6 +493,7 @@ impl<D: Dir> Server<D> {
                 self.held(handle)?.0.sync().map_err(refusal)?;
                 Reply::Done
             }
+            Request::ReadOpen { handle } => Reply::Object(self.read_open(handle)?),
             Request::Close { handle, stamp } => self.close(handle, stamp)?,
             Request::Create {
                 root,
@@ -696,13 +710,13 @@ impl<D: Dir> Server<D> {
                 if update && !held.writable {
                     return Err(Refusal::WriteProtected);
                 }
-                let path = match held.within(path) {
+                let within = match held.within(path) {
                     Within::Disc => return Err(Refusal::IsADirectory),
                     Within::Beside { .. } => return Err(Refusal::NotFound),
-                    Within::Held(path) => path,
+                    Within::Held(within) => within,
                 };
                 let (reached, leaf) =
-                    Self::parent(&held.dir, path)?.ok_or(Refusal::IsADirectory)?;
+                    Self::parent(&held.dir, within)?.ok_or(Refusal::IsADirectory)?;
                 let dir = reached.as_ref().unwrap_or(&held.dir);
                 let name = find(dir, &leaf)?.ok_or(Refusal::NotFound)?;
                 let access = if update {
@@ -719,10 +733,16 @@ impl<D: Dir> Server<D> {
                     return Err(Refusal::AccessViolation);
                 }
                 let extent = u32::try_from(stat.size).map_err(|_| Refusal::TooLarge)?;
-                (Body::Own(file), extent, update, version_of(&stat))
+                let owned = Owned {
+                    file,
+                    node: stat.id,
+                    root,
+                    path: tairix_util::fallible::copied(path).ok_or(Refusal::Failed)?,
+                    leaf: name,
+                };
+                (Body::Own(owned), extent, update, version_of(&stat))
             }
         };
-        let path = tairix_util::fallible::copied(path).ok_or(Refusal::Failed)?;
         let slot = match self.files.iter().position(Option::is_none) {
             Some(slot) => slot,
             None if self.files.len() < FILES && self.files.try_reserve(1).is_ok() => {
@@ -731,12 +751,7 @@ impl<D: Dir> Server<D> {
             }
             None => return Err(Refusal::Failed),
         };
-        self.files[slot] = Some(Open {
-            body,
-            root,
-            path,
-            writable,
-        });
+        self.files[slot] = Some(Open { body, writable });
         Ok(Reply::Opened {
             handle: self.epoch | u32::try_from(slot).unwrap_or(0),
             extent,
@@ -745,24 +760,120 @@ impl<D: Dir> Server<D> {
         })
     }
 
+    /// The slot `handle` names, refused where it is another server's.
+    fn slot_of(&self, handle: u32) -> Result<usize, Refusal> {
+        if handle & !0xFF == self.epoch {
+            Ok((handle & 0xFF) as usize)
+        } else {
+            Err(Refusal::Unknown)
+        }
+    }
+
+    /// The file the session holds open on `handle`, and its slot.
+    fn open_on(&self, handle: u32) -> Result<(usize, &Open<D::File>), Refusal> {
+        let slot = self.slot_of(handle)?;
+        let open = self
+            .files
+            .get(slot)
+            .and_then(Option::as_ref)
+            .ok_or(Refusal::Unknown)?;
+        Ok((slot, open))
+    }
+
     /// The file on `handle`, and whether it was opened to write.
     fn held(&mut self, handle: u32) -> Result<(&mut D::File, bool), Refusal> {
-        if handle & !0xFF != self.epoch {
-            return Err(Refusal::Unknown);
-        }
+        let slot = self.slot_of(handle)?;
         let Self {
             files, transfer, ..
         } = self;
         let open = files
-            .get_mut((handle & 0xFF) as usize)
+            .get_mut(slot)
             .and_then(Option::as_mut)
             .ok_or(Refusal::Unknown)?;
         let writable = open.writable;
         let file = match &mut open.body {
-            Body::Own(file) => file,
+            Body::Own(owned) => &mut owned.file,
             Body::Delivered(number) => transfer.file_mut(*number).ok_or(Refusal::Unknown)?,
         };
         Ok((file, writable))
+    }
+
+    /// `work` handed the name `owned` has, and the directory holding it while
+    /// the path it was opened by still finds it: once that name has gone, or
+    /// holds another node, the name it was opened under and no directory.
+    fn named<T>(
+        &self,
+        owned: &Owned<D::File>,
+        work: impl FnOnce(Option<&D>, &str) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        let found = match self.root(owned.root)? {
+            Reached::Held(held) => Self::still_named(held, owned)?.map(|found| (held, found)),
+            Reached::Transfer => None,
+        };
+        match &found {
+            Some((held, (parent, name))) => work(Some(parent.as_ref().unwrap_or(&held.dir)), name),
+            None => work(None, &owned.leaf),
+        }
+    }
+
+    /// The directory beneath `held` holding `owned` — none where it is the
+    /// root's own — and its name there, while the path it was opened by
+    /// still finds it.
+    fn still_named(
+        held: &Held<D>,
+        owned: &Owned<D::File>,
+    ) -> Result<Option<(Option<D>, String)>, Refusal> {
+        let Within::Held(path) = held.within(&owned.path) else {
+            return Ok(None);
+        };
+        let (parent, leaf) = match Self::parent(&held.dir, path) {
+            Ok(Some(found)) => found,
+            Ok(None) | Err(Refusal::NotFound) => return Ok(None),
+            Err(refusal) => return Err(refusal),
+        };
+        let dir = parent.as_ref().unwrap_or(&held.dir);
+        let Some(name) = find(dir, &leaf)? else {
+            return Ok(None);
+        };
+        let node = match dir.open_node(&name) {
+            Ok(node) => node.stat().map_err(refusal)?.id,
+            Err(Errno::NotFound) => return Ok(None),
+            Err(errno) => return Err(refusal(errno)),
+        };
+        Ok((node == owned.node).then_some((parent, name)))
+    }
+
+    /// What the file on `handle` is: the open file itself, typed by the name
+    /// its path finds it under while it does, else by the one it was opened
+    /// under.
+    fn read_open(&self, handle: u32) -> Result<Object, Refusal> {
+        let owned = match &self.open_on(handle)?.1.body {
+            Body::Delivered(number) => return self.transfer.read_delivered(*number),
+            Body::Own(owned) => owned,
+        };
+        let stat = owned.file.stat().map_err(refusal)?;
+        self.named(owned, |_, leaf| object(&owned.file, &stat, leaf))
+    }
+
+    /// `open` restamped `load` and `exec` as it closes: the file itself, a
+    /// type its name must give written there only while its path still finds
+    /// it, as RISC OS 5's HostFS restamps a file renamed or deleted while open.
+    fn restamp(&self, open: &Open<D::File>, load: u32, exec: u32) -> Result<(), Refusal> {
+        let owned = match &open.body {
+            Body::Delivered(number) => return self.transfer.restamp(*number, load, exec),
+            Body::Own(owned) => owned,
+        };
+        let stat = owned.file.stat().map_err(refusal)?;
+        self.named(owned, |dir, leaf| {
+            let attributes = object(&owned.file, &stat, leaf)?.attributes;
+            let fixed = dir.is_none().then_some(leaf);
+            let stamping = keep_first(&owned.file, load, exec, attributes, fixed)?;
+            stamping.finish(&owned.file)?;
+            match dir {
+                Some(dir) => retype(dir, leaf, &stamping, Some(&NodeExpect::of_node(owned.node))),
+                None => Ok(()),
+            }
+        })
     }
 
     /// The file on `handle`, refused where it was not opened to write.
@@ -805,17 +916,14 @@ impl<D: Dir> Server<D> {
         Ok(())
     }
 
+    /// The file on `handle` closed, restamped first where it was opened to
+    /// write; a refused stamp leaves it open, so the close can be asked again.
     fn close(&mut self, handle: u32, stamp: Option<(u32, u32)>) -> Result<Reply<'static>, Refusal> {
-        self.held(handle)?;
-        let slot = (handle & 0xFF) as usize;
-        let Some(open) = self.files.get_mut(slot).and_then(Option::take) else {
-            return Err(Refusal::Unknown);
-        };
+        let (slot, open) = self.open_on(handle)?;
         if let Some((load, exec)) = stamp.filter(|_| open.writable) {
-            drop(open.body);
-            let attributes = self.read_object(open.root, &open.path)?.attributes;
-            self.write_info(open.root, &open.path, load, exec, attributes)?;
+            self.restamp(open, load, exec)?;
         }
+        self.files[slot] = None;
         Ok(Reply::Done)
     }
 
@@ -981,7 +1089,13 @@ impl<D: Dir> Server<D> {
             }
         };
         from_dir
-            .rename(&from_name, to_dir, &to_name, RenameFlags::NO_REPLACE, None)
+            .rename(
+                &from_name,
+                to_dir,
+                &to_name,
+                RenameFlags::NO_REPLACE.union(RenameFlags::EXPECT_NODE),
+                Some(&NodeExpect::of_node(stat.id)),
+            )
             .map_err(refusal)?;
         self.listed = None;
         Ok(Reply::Done)
@@ -1441,11 +1555,29 @@ fn keep_object<N: Node>(node: &N, riscos: &acorn::Object) -> Result<(), Errno> {
 /// The rest of keeping on `name` in `dir`: the stamp written, and the type
 /// given by a `,xxx` suffix where the name does not give it.
 fn keep_rest<D: Dir>(dir: &D, name: &str, stamping: &Stamping) -> Result<(), Refusal> {
+    if matches!(stamping, Stamping::Kept) {
+        return Ok(());
+    }
+    let kind = stamping.finish(&dir.open_node(name).map_err(refusal)?)?;
+    if kind == Some(FileKind::Directory) {
+        return Ok(());
+    }
+    retype(dir, name, stamping, None)
+}
+
+/// The type `stamping` gives written as a `,xxx` suffix on the file `name`
+/// in `dir` where the name does not give it, the name renamed only while it
+/// holds what `expect` describes.
+fn retype<D: Dir>(
+    dir: &D,
+    name: &str,
+    stamping: &Stamping,
+    expect: Option<&NodeExpect>,
+) -> Result<(), Refusal> {
     let Stamping::Stamp { filetype, .. } = *stamping else {
         return Ok(());
     };
-    let kind = stamping.finish(&dir.open_node(name).map_err(refusal)?)?;
-    if kind == Some(FileKind::Directory) || implied_type(name) == filetype.get() {
+    if implied_type(name) == filetype.get() {
         return Ok(());
     }
     let base = Filetype::strip_suffix(name);
@@ -1461,7 +1593,11 @@ fn keep_rest<D: Dir>(dir: &D, name: &str, stamping: &Stamping) -> Result<(), Ref
     {
         write!(renamed, "{}", filetype.suffix()).map_err(|_| Refusal::Failed)?;
     }
-    dir.rename(name, dir, &renamed, RenameFlags::NO_REPLACE, None)
+    let flags = match expect {
+        Some(_) => RenameFlags::NO_REPLACE.union(RenameFlags::EXPECT_NODE),
+        None => RenameFlags::NO_REPLACE,
+    };
+    dir.rename(name, dir, &renamed, flags, expect)
         .map_err(refusal)
 }
 

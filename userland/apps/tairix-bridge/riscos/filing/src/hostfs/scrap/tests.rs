@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use tairix_abi::{Errno, RenameFlags, UnlinkFlags};
+use tairix_abi::{Errno, NodeExpect, RenameFlags, UnlinkFlags};
 use tairix_fscopy::tree::{Creation, Dir, FileAccess, Node as _, WriteAt};
 use tairix_fscopy::{Source, Target};
 
@@ -74,6 +74,40 @@ fn a_directory_is_renamed_but_never_into_itself() {
         .map(|entry| entry.name)
         .collect();
     assert_eq!(names, ["moved"]);
+}
+
+#[test]
+fn a_rename_or_deletion_expecting_another_node_is_refused_as_stale() {
+    let tree = Tree::new(1024);
+    let root = tree.root();
+    let expected = root
+        .open_reached("f", FileAccess::Both, Creation::New, 0o666)
+        .expect("made")
+        .stat()
+        .expect("its identity")
+        .id;
+    root.open_reached("g", FileAccess::Both, Creation::New, 0o666)
+        .expect("made");
+    let other = NodeExpect::of_node(expected);
+    let flags = RenameFlags::NO_REPLACE.union(RenameFlags::EXPECT_NODE);
+    assert_eq!(
+        root.rename("g", &root, "h", flags, Some(&other)),
+        Err(Errno::Stale)
+    );
+    assert_eq!(
+        root.unlink("g", UnlinkFlags::EXPECT_NODE, Some(&other)),
+        Err(Errno::Stale)
+    );
+    root.rename("f", &root, "h", flags, Some(&other))
+        .expect("the node expected");
+    let mut names: Vec<_> = root
+        .entries(usize::MAX)
+        .expect("listed")
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["g", "h"]);
 }
 
 #[test]

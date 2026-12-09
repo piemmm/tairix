@@ -427,6 +427,44 @@ fn a_writable_delivery_is_saved_over_in_place_its_type_its_names_where_nothing_e
     assert_eq!((kept.load, kept.exec), text, "its stamp kept as its time");
 }
 
+/// A writable delivery open on a handle is read through it, typed by its
+/// name, and restamped through it as it closes.
+#[test]
+fn a_writable_delivery_is_read_and_restamped_through_its_handle() {
+    let tree = Tree::new()
+        .refuses_attr("acorn.loadaddr", Errno::NotSupported)
+        .file("/Letter.txt", b"Dear all");
+    let mut server = server(&tree);
+    let file = delivered(&tree, "/Letter.txt", true);
+    deliver(&mut server, "Letter.txt", file, true).expect("delivered");
+    let Reply::Opened { handle, .. } = ask(
+        &mut server,
+        &Request::Open {
+            root: TRANSFER,
+            path: b"1.Letter/txt",
+            update: true,
+        },
+    ) else {
+        panic!("opened");
+    };
+    let open = ask(&mut server, &Request::ReadOpen { handle });
+    assert_eq!(open, Reply::Object(object(&mut server, b"1.Letter/txt")));
+    let renewed = acorn::encode_typed(acorn::Filetype::from_low_bits(0xFFF), 0x66_0000_0000)
+        .expect("a stamp");
+    assert_eq!(
+        ask(
+            &mut server,
+            &Request::Close {
+                handle,
+                stamp: Some(renewed)
+            }
+        ),
+        Reply::Done
+    );
+    let kept = object(&mut server, b"1.Letter/txt");
+    assert_eq!((kept.load, kept.exec), renewed);
+}
+
 #[test]
 fn a_name_risc_os_cannot_hold_is_refused_delivery() {
     let tree = Tree::new().file("/f", b"");

@@ -1019,7 +1019,10 @@ is fuzzed.
   `lib/fscopy`'s tree seam, which the front end runs (RO27, RO28) and hands
   each delivered file with `Server::deliver`. Its read cache keys a
   file's blocks on the version of its data its volume names (identity and
-  content generation), and a space in a host name is a hard space.
+  content generation), and a space in a host name is a hard space. Its open
+  files are RISC OS 5.30's HostFS's: one may be deleted, renamed or saved
+  over and still closes, its stamp read and written through the file itself,
+  wherever its name has gone.
 - **FileCore and RamFS.** `RAM:` is RamFS as on RISC OS 5: a FileCore client
   whose disc is area 5, a pool of pages the kernel makes at reset as large as
   `*Configure RAMFsSize` says, within the memory policy. The area's handler

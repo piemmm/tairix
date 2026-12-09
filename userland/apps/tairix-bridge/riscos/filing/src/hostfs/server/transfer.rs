@@ -256,10 +256,39 @@ impl<F: Node + Source + Target + WriteAt> Transfer<F> {
             Some(Spot::File(index)) => index,
         };
         self.writable_object(index)?;
+        self.keep(index, load, exec, attributes)?;
+        Ok(Reply::Done)
+    }
+
+    /// What the delivered file `number` is.
+    pub(super) fn read_delivered(&self, number: usize) -> Result<Object, Refusal> {
+        self.file_object(self.known(number)?)
+    }
+
+    /// The delivered file `number` restamped `load` and `exec` as it closes,
+    /// its attributes kept.
+    pub(super) fn restamp(&self, number: usize, load: u32, exec: u32) -> Result<(), Refusal> {
+        let index = self.known(number)?;
+        let attributes = self.writable_object(index)?.attributes;
+        self.keep(index, load, exec, attributes)
+    }
+
+    /// `number`, refused where no delivery has it.
+    fn known(&self, number: usize) -> Result<usize, Refusal> {
+        if number < self.deliveries.len() {
+            Ok(number)
+        } else {
+            Err(Refusal::Unknown)
+        }
+    }
+
+    /// `load`, `exec` and `attributes` kept on delivery `index`, its type
+    /// fixed by its name.
+    fn keep(&self, index: usize, load: u32, exec: u32, attributes: u8) -> Result<(), Refusal> {
         let delivery = &self.deliveries[index];
         keep_first(&delivery.file, load, exec, attributes, Some(&delivery.name))?
-            .finish(&delivery.file)?;
-        Ok(Reply::Done)
+            .finish(&delivery.file)
+            .map(drop)
     }
 
     /// A deletion at `path`: nothing where nothing is there, else refused, as

@@ -1,6 +1,7 @@
 //! HostFS's server over the in-memory tree: names, case, metadata, listings,
 //! open files and changes, as RISC OS sees each.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -10,7 +11,7 @@ use tairix_abi::Errno;
 use tairix_fscopy::fixture::{Handle, Tree};
 use tairix_fscopy::tree::Roots;
 use tairix_fsmeta::preset::acorn;
-use tairix_fsmeta::preset::acorn::fileswitch::{OWNER_WRITE, PUBLIC_WRITE};
+use tairix_fsmeta::preset::acorn::fileswitch::{OWNER_READ, OWNER_WRITE, PUBLIC_WRITE};
 
 use super::{Given, Placed, Server, Unrooted};
 use crate::hostfs::protocol::{Kind, Object, Refusal, Reply, Request, Version, ROOTS_MOST};
@@ -948,6 +949,296 @@ fn a_file_is_opened_read_written_and_restamped_as_it_closes() {
         Err(Refusal::Unknown),
         "nor one of another session"
     );
+}
+
+/// The file `path` opened to be written, its handle.
+fn opened_for_update(server: &mut Server<Handle>, path: &[u8]) -> u32 {
+    match ask(
+        server,
+        &Request::Open {
+            root: 0,
+            path,
+            update: true,
+        },
+    ) {
+        Reply::Opened { handle, .. } => handle,
+        other => panic!("{path:?} opened: {other:?}"),
+    }
+}
+
+/// The load and execution words of type `filetype` stamped `centiseconds`.
+fn typed(filetype: u16, centiseconds: u64) -> (u32, u32) {
+    acorn::encode_typed(acorn::Filetype::from_low_bits(filetype), centiseconds).expect("a stamp")
+}
+
+/// The file on `handle` closed, restamped `stamp`.
+fn closed(server: &mut Server<Handle>, handle: u32, stamp: (u32, u32)) -> Reply<'static> {
+    ask(
+        server,
+        &Request::Close {
+            handle,
+            stamp: Some(stamp),
+        },
+    )
+}
+
+fn deleted(server: &mut Server<Handle>, path: &[u8]) -> bool {
+    matches!(
+        ask(server, &Request::Delete { root: 0, path }),
+        Reply::Object(Object {
+            kind: Kind::File,
+            ..
+        })
+    )
+}
+
+fn renamed(server: &mut Server<Handle>, from: &[u8], to: &[u8]) -> Reply<'static> {
+    ask(server, &Request::Rename { root: 0, from, to })
+}
+
+/// Recorded on RISC OS 5.30's HostFS: a file deleted while open still
+/// closes, and nothing is named for it again.
+#[test]
+fn a_file_deleted_while_open_still_closes() {
+    let tree = Tree::new().file("/data", b"abc");
+    let mut server = server(&tree, true);
+    let handle = opened_for_update(&mut server, b"data");
+    assert!(deleted(&mut server, b"data"), "deleted while open");
+    assert_eq!(
+        closed(&mut server, handle, typed(0xFFD, 0x55_0000_0000)),
+        Reply::Done
+    );
+    assert_eq!(
+        bytes(&mut server, handle, 0, 1),
+        Err(Refusal::Unknown),
+        "its handle let go"
+    );
+    assert!(!tree.exists("/data"), "nothing named for it again");
+}
+
+/// Recorded on RISC OS 5.30's HostFS: a file renamed while open is restamped
+/// as it closes where it now lies.
+#[test]
+fn a_file_renamed_while_open_is_read_and_restamped_where_it_lies() {
+    let tree = Tree::new().file("/data", b"abc");
+    let mut server = server(&tree, true);
+    let made = typed(0x123, 0x11_0000_0000);
+    assert_eq!(
+        ask(
+            &mut server,
+            &Request::WriteInfo {
+                root: 0,
+                path: b"data",
+                load: made.0,
+                exec: made.1,
+                attributes: OWNER_READ | OWNER_WRITE,
+            }
+        ),
+        Reply::Done
+    );
+    let handle = opened_for_update(&mut server, b"data");
+    assert_eq!(renamed(&mut server, b"data", b"moved"), Reply::Done);
+    assert_eq!(
+        ask(&mut server, &Request::ReadOpen { handle }),
+        Reply::Object(object(&mut server, b"moved")),
+        "the file itself, not what its old name finds"
+    );
+    let renewed = typed(0x123, 0x22_0000_0000);
+    assert_eq!(closed(&mut server, handle, renewed), Reply::Done);
+    let moved = object(&mut server, b"moved");
+    assert_eq!((moved.load, moved.exec), renewed);
+}
+
+/// On a volume that keeps no RISC OS metadata, a file renamed while open is
+/// typed by the name it was opened under, restamped where it lies, and
+/// refuses a stamp of another type, which no name it is known by can keep.
+#[test]
+fn a_file_renamed_while_open_on_a_volume_keeping_no_metadata_keeps_its_suffix() {
+    let tree = Tree::new()
+        .refuses_attr("acorn.loadaddr", Errno::NotSupported)
+        .file("/data,123", b"abc");
+    let mut server = server(&tree, true);
+    let handle = opened_for_update(&mut server, b"data");
+    assert_eq!(renamed(&mut server, b"data", b"moved"), Reply::Done);
+    let Reply::Object(open) = ask(&mut server, &Request::ReadOpen { handle }) else {
+        panic!("what the open file is");
+    };
+    assert_eq!(filetype(&open), 0x123);
+    assert_eq!(
+        closed(&mut server, handle, typed(0xFFF, 0x22_0000_0000)),
+        Reply::Refused(Refusal::Unrepresentable),
+        "never dropped"
+    );
+    let renewed = typed(0x123, 0x22_0000_0000);
+    assert_eq!(
+        closed(&mut server, handle, renewed),
+        Reply::Done,
+        "a refused close leaves the file open"
+    );
+    let moved = object(&mut server, b"moved");
+    assert_eq!((moved.load, moved.exec), renewed);
+    assert!(tree.exists("/moved,123"), "{:?}", tree.names("/"));
+}
+
+/// Recorded on RISC OS 5.30's HostFS: the close of a file deleted while open
+/// stamps that file, never another made under its name since.
+#[test]
+fn a_file_made_under_the_name_of_one_open_keeps_its_own_stamp() {
+    let tree = Tree::new().file("/data", b"abc");
+    let mut server = server(&tree, true);
+    let handle = opened_for_update(&mut server, b"data");
+    assert!(deleted(&mut server, b"data"));
+    let theirs = typed(0x456, 0x11_0000_0000);
+    assert_eq!(
+        ask(
+            &mut server,
+            &Request::Create {
+                root: 0,
+                path: b"data",
+                load: theirs.0,
+                exec: theirs.1,
+                length: 3
+            }
+        ),
+        Reply::Done
+    );
+    assert_eq!(
+        closed(&mut server, handle, typed(0xFFD, 0x22_0000_0000)),
+        Reply::Done
+    );
+    let made = object(&mut server, b"data");
+    assert_eq!((made.load, made.exec), theirs);
+}
+
+/// On a volume that keeps no RISC OS metadata, the close of a file deleted
+/// while open leaves the name of one made under its name since as it was:
+/// that name gives the other file's type.
+#[test]
+fn a_file_made_under_the_name_of_one_open_keeps_its_suffix_on_a_volume_keeping_no_metadata() {
+    let tree = Tree::new()
+        .refuses_attr("acorn.loadaddr", Errno::NotSupported)
+        .file("/data,123", b"abc");
+    let mut server = server(&tree, true);
+    let handle = opened_for_update(&mut server, b"data");
+    assert!(deleted(&mut server, b"data"));
+    let theirs = typed(0x456, 0x11_0000_0000);
+    assert_eq!(
+        ask(
+            &mut server,
+            &Request::Create {
+                root: 0,
+                path: b"data",
+                load: theirs.0,
+                exec: theirs.1,
+                length: 3
+            }
+        ),
+        Reply::Done
+    );
+    assert_eq!(
+        closed(&mut server, handle, typed(0x123, 0x22_0000_0000)),
+        Reply::Done
+    );
+    assert_eq!(tree.names("/"), ["data,456"]);
+    let made = object(&mut server, b"data");
+    assert_eq!((made.load, made.exec), theirs);
+}
+
+/// A name another node takes between the close finding it and renaming it
+/// to give the closing file's type is left as it is.
+#[test]
+fn a_close_never_retypes_a_name_another_node_took_meanwhile() {
+    let tree = Tree::new()
+        .refuses_attr("acorn.loadaddr", Errno::NotSupported)
+        .file("/data", b"abc");
+    let mut server = server(&tree, true);
+    let handle = opened_for_update(&mut server, b"data");
+    tree.before_line(
+        "rename /data -> /data,123",
+        Box::new(|tree: &Tree| {
+            tree.rename("/data", "/aside");
+            tree.write("/data", b"theirs");
+        }),
+    );
+    assert_eq!(
+        closed(&mut server, handle, typed(0x123, 0x22_0000_0000)),
+        Reply::Refused(Refusal::Failed)
+    );
+    assert_eq!(tree.bytes("/data"), Some(b"theirs".to_vec()));
+    assert_eq!(
+        ask(
+            &mut server,
+            &Request::Close {
+                handle,
+                stamp: None
+            }
+        ),
+        Reply::Done,
+        "the refused close left it open"
+    );
+}
+
+/// A rename moves only the node whose lock it checked: another put under the
+/// name meanwhile is left where it is.
+#[test]
+fn a_rename_never_moves_a_node_other_than_the_one_it_checked() {
+    let tree = Tree::new().file("/A", b"a");
+    let mut server = server(&tree, true);
+    tree.before_line(
+        "rename /A -> /B",
+        Box::new(|tree: &Tree| {
+            tree.rename("/A", "/aside");
+            tree.write("/A", b"theirs");
+        }),
+    );
+    assert_eq!(
+        renamed(&mut server, b"A", b"B"),
+        Reply::Refused(Refusal::Failed)
+    );
+    assert_eq!(tree.bytes("/A"), Some(b"theirs".to_vec()));
+    assert!(!tree.exists("/B"), "{:?}", tree.names("/"));
+}
+
+/// A file another program renames or removes while the session holds it
+/// open still closes, the stamp given to the file itself.
+#[test]
+fn a_file_renamed_or_removed_beneath_the_session_still_closes() {
+    let tree = Tree::new().file("/a", b"a").file("/b", b"b");
+    let mut server = server(&tree, true);
+    let a = opened_for_update(&mut server, b"a");
+    let b = opened_for_update(&mut server, b"b");
+    tree.rename("/a", "/elsewhere");
+    tree.remove("/b");
+    let renewed = typed(0xFFD, 0x22_0000_0000);
+    assert_eq!(closed(&mut server, a, renewed), Reply::Done);
+    assert_eq!(closed(&mut server, b, renewed), Reply::Done);
+    let moved = object(&mut server, b"elsewhere");
+    assert_eq!((moved.load, moved.exec), renewed);
+}
+
+/// A stamp the volume refuses leaves the file open, its handle still naming
+/// it, so a close asked again can finish.
+#[test]
+fn a_refused_stamp_leaves_the_file_open_to_be_closed_again() {
+    let tree = Tree::new()
+        .file("/data", b"abc")
+        .refuse("attr_set /data", Errno::NoSpace);
+    let mut server = server(&tree, true);
+    let handle = opened_for_update(&mut server, b"data");
+    let renewed = typed(0xFFD, 0x22_0000_0000);
+    assert_eq!(
+        closed(&mut server, handle, renewed),
+        Reply::Refused(Refusal::DiscFull)
+    );
+    assert_eq!(
+        bytes(&mut server, handle, 0, 3),
+        Ok(b"abc".to_vec()),
+        "still open"
+    );
+    tree.rename("/data", "/kept");
+    assert_eq!(closed(&mut server, handle, renewed), Reply::Done);
+    let kept = object(&mut server, b"kept");
+    assert_eq!((kept.load, kept.exec), renewed);
 }
 
 #[test]

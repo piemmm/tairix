@@ -61,6 +61,14 @@ struct Data {
     detached: bool,
 }
 
+/// Refused as stale where `expect` describes another node than `data`.
+fn as_expected(data: &Data, expect: Option<&NodeExpect>) -> Result<(), Errno> {
+    match expect {
+        Some(expect) if expect.id.node != data.serial => Err(Errno::Stale),
+        _ => Ok(()),
+    }
+}
+
 /// The tree's nodes, the bytes they hold, and the most they may.
 struct Store {
     nodes: Vec<Option<Data>>,
@@ -663,11 +671,7 @@ impl tree::Dir for Node {
         let mut store = self.store.borrow_mut();
         let at = store.lookup(self.at, name)?;
         let data = store.data(at)?;
-        if let Some(expect) = expect {
-            if expect.id.node != data.serial {
-                return Err(Errno::Stale);
-            }
-        }
+        as_expected(data, expect)?;
         match &data.body {
             Body::Dir(entries) if !entries.is_empty() => return Err(Errno::NotEmpty),
             Body::File(_) if flags.is_directory_only() => return Err(Errno::NotADirectory),
@@ -689,7 +693,7 @@ impl tree::Dir for Node {
         to_dir: &Self,
         to: &str,
         flags: RenameFlags,
-        _expect: Option<&NodeExpect>,
+        expect: Option<&NodeExpect>,
     ) -> Result<(), Errno> {
         if !Rc::ptr_eq(&self.store, &to_dir.store) {
             return Err(Errno::CrossVolume);
@@ -699,6 +703,7 @@ impl tree::Dir for Node {
         }
         let mut store = self.store.borrow_mut();
         let moving = store.lookup(self.at, from)?;
+        as_expected(store.data(moving)?, expect)?;
         if store.within(to_dir.at, moving) {
             return Err(Errno::OutOfRange);
         }

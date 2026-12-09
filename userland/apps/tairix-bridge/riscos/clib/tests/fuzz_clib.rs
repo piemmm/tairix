@@ -28,7 +28,7 @@ use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{Fail, Regs};
 use tairix_riscos_kernel::swi::chunk::SHARED_C_LIBRARY;
 use tairix_riscos_kernel::swi::os::{
-    args, find, ARGS, EXIT, MODULE, READ_DYNAMIC_AREA, READ_MONOTONIC_TIME,
+    args, file, find, ARGS, EXIT, FILE, MODULE, READ_DYNAMIC_AREA, READ_MONOTONIC_TIME,
 };
 use tairix_riscos_kernel::swi::X;
 
@@ -430,8 +430,10 @@ fn a_client_whose_handlers_fill_the_rma_is_answered_as_values() {
     the_rma_given_back(&mut session, held);
 }
 
-/// `_kernel_osfind`, the library kernel's eighteenth entry.
+/// `_kernel_osfind` and `_kernel_osfile`, the library kernel's eighteenth
+/// and nineteenth entries.
 const OSFIND: u32 = 17;
+const OSFILE: u32 = 18;
 
 /// The soak's find: a client opens a file through `_kernel_osfind` and
 /// leaves it open. The file outlives the library, as on RISC OS, and its
@@ -458,5 +460,43 @@ fn a_file_a_client_leaves_open_is_not_held_against_the_library() {
     }
     .make(&mut session);
     assert_eq!(open_files(&mut session), 1, "the file left open");
+    the_rma_given_back(&mut session, held);
+}
+
+/// The fuzzer's find: a client opens a file through `_kernel_osfind` and
+/// deletes it through `_kernel_osfile` while it is open, as RISC OS 5's
+/// HostFS lets it; the file still closes.
+#[test]
+fn a_file_a_client_deletes_while_it_is_open_still_closes() {
+    let mut session = fresh();
+    let held = rma_used(&mut session);
+    sound_lib_init(&mut session);
+    session
+        .kernel
+        .os()
+        .write_bytes(NAME, b"Gone\0")
+        .expect("named");
+    let mut registers = [0; 15];
+    registers[0] = find::OUTPUT | find::NO_PATH;
+    registers[1] = NAME;
+    registers[10] = STACK_LIMIT;
+    registers[13] = STACK;
+    EntryCall {
+        place: 0,
+        entry: OSFIND,
+        registers,
+    }
+    .make(&mut session);
+    registers[0] = file::DELETE;
+    registers[2] = NAME + 0x100;
+    EntryCall {
+        place: 0,
+        entry: OSFILE,
+        registers,
+    }
+    .make(&mut session);
+    let found = call(&mut session, FILE, &[file::READ_INFO_NO_PATH, NAME]).expect("looked for");
+    assert_eq!(found.r[0], 0, "deleted");
+    assert_eq!(open_files(&mut session), 1, "while open");
     the_rma_given_back(&mut session, held);
 }

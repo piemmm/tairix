@@ -119,7 +119,7 @@ fn request(rng: &mut Prng, handles: &[u32]) -> Vec<u8> {
     let length = rng.below(64);
     let data = rng.noise(length);
     let (a, b, c) = (word(rng, handles), word(rng, handles), word(rng, handles));
-    let request = match rng.below(15) {
+    let request = match rng.below(16) {
         0 => Request::Roots,
         1 => Request::Read { root, path: &path },
         2 => Request::List {
@@ -178,6 +178,7 @@ fn request(rng: &mut Prng, handles: &[u32]) -> Vec<u8> {
             from: &path,
             to: &other,
         },
+        14 => Request::ReadOpen { handle: a },
         _ => Request::Space { root },
     };
     let mut bytes = Vec::new();

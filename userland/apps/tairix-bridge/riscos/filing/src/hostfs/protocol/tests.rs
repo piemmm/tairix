@@ -66,6 +66,7 @@ fn every_request_crosses_whole() {
             extent: 99,
         },
         Request::Sync { handle: 7 },
+        Request::ReadOpen { handle: 7 },
         Request::Close {
             handle: 7,
             stamp: Some((1, 2)),
@@ -257,6 +258,7 @@ fn answered_pairs() -> Vec<(Request<'static>, Reply<'static>)> {
         (read, Reply::Bytes(b"abcd")),
         (write, Reply::Wrote(2)),
         (Request::Sync { handle: 1 }, Reply::Done),
+        (Request::ReadOpen { handle: 1 }, Reply::Object(FILE)),
         (Request::Space { root: 0 }, space),
         (delete, Reply::Refused(Refusal::Locked)),
         (

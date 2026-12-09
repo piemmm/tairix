@@ -3,19 +3,21 @@
 
 mod common;
 
-use common::served::{session, session_with, Relay};
+use common::served::{session, session_with, Relay, NOW};
 use common::{block, call, command, info, load, read, save, text, variable};
 
 use std::cell::Cell;
 use std::rc::Rc;
 
+use tairix_abi::Errno;
 use tairix_fscopy::fixture::Tree;
 use tairix_fscopy::tree::Roots;
+use tairix_fsmeta::preset::acorn;
 use tairix_riscos_filing::hostfs::server::{Given, Server};
 use tairix_riscos_filing::hostfs::{self, protocol::Request};
 use tairix_riscos_kernel::os::Os;
 use tairix_riscos_kernel::swi::os::{
-    fs_control, ARGS, BPUT, FILE, FIND, FS_CONTROL, GBPB, READ_VAR_VAL,
+    args, file, find, fs_control, ARGS, BPUT, FILE, FIND, FS_CONTROL, GBPB, READ_VAR_VAL,
 };
 
 /// `name` canonicalised.
@@ -366,6 +368,130 @@ fn a_stream_writes_extends_and_reads_back_a_host_file() {
     call(&mut os, GBPB, &[4, handle, to, 6000]).expect("read");
     call(&mut os, FIND, &[0, handle]).expect("closed");
     assert_eq!(read(&mut os, to, 6000), expected);
+}
+
+/// `name` made and opened to be written, a byte written to it: its handle.
+fn written(os: &mut Os<'_>, name: &[u8]) -> u32 {
+    let name = text(os, name);
+    let handle = call(os, FIND, &[find::OUTPUT, name]).expect("opened").r[0];
+    call(os, BPUT, &[u32::from(b'A'), handle]).expect("written");
+    handle
+}
+
+/// The file on `handle` closed.
+fn close(os: &mut Os<'_>, handle: u32) {
+    call(os, FIND, &[find::CLOSE, handle]).expect("closed");
+}
+
+fn delete(os: &mut Os<'_>, name: &[u8]) {
+    let name = text(os, name);
+    call(os, FILE, &[file::DELETE, name]).expect("deleted");
+}
+
+fn rename(os: &mut Os<'_>, from: &[u8], to: &[u8]) {
+    let (from, to) = (text(os, from), text(os, to));
+    call(os, FS_CONTROL, &[fs_control::RENAME, from, to]).expect("renamed");
+}
+
+/// `name` given the load and execution words `load` and `exec`, readable and
+/// writable.
+fn stamp(os: &mut Os<'_>, name: &[u8], load: u32, exec: u32) {
+    let name = text(os, name);
+    call(os, FILE, &[file::WRITE_INFO, name, load, exec, 0, 3]).expect("stamped");
+}
+
+/// What `name` is, and its length.
+fn kind_and_length(os: &mut Os<'_>, name: &[u8]) -> (u32, u32) {
+    let (kind, _, _, length) = info(os, name).expect("its information");
+    (kind, length)
+}
+
+/// Recorded on RISC OS 5.30's HostFS: a file open on it may be deleted,
+/// renamed or saved over and still closes, each change standing.
+#[test]
+fn a_file_open_on_hostfs_may_be_deleted_renamed_or_saved_over_and_still_closes() {
+    let tree = Tree::new().dir("/docs");
+    let mut session = session(&tree, &[("/docs", "Docs", true)]);
+    let mut os = session.kernel.os();
+    let gone = written(&mut os, b"HostFS:$.Gone");
+    delete(&mut os, b"HostFS:$.Gone");
+    call(&mut os, BPUT, &[u32::from(b'B'), gone]).expect("written after");
+    close(&mut os, gone);
+    assert_eq!(kind_and_length(&mut os, b"HostFS:$.Gone").0, 0);
+    let moved = written(&mut os, b"HostFS:$.Before");
+    rename(&mut os, b"HostFS:$.Before", b"HostFS:$.After");
+    close(&mut os, moved);
+    assert_eq!(kind_and_length(&mut os, b"HostFS:$.Before").0, 0);
+    assert_eq!(
+        kind_and_length(&mut os, b"HostFS:$.After"),
+        (1, 1),
+        "its byte written where it lies"
+    );
+    let over = written(&mut os, b"HostFS:$.Over");
+    save(&mut os, b"HostFS:$.Over", 0xFFD, b"seven!!").expect("saved over");
+    close(&mut os, over);
+    assert_eq!(
+        kind_and_length(&mut os, b"HostFS:$.Over"),
+        (1, 1),
+        "the file the handle is on, its extent set as it closes"
+    );
+    save(&mut os, b"HostFS:$.Read", 0xFFD, b"abc").expect("saved");
+    let name = text(&mut os, b"HostFS:$.Read");
+    let read = call(&mut os, FIND, &[find::INPUT, name]).expect("opened").r[0];
+    delete(&mut os, b"HostFS:$.Read");
+    close(&mut os, read);
+    assert_eq!(kind_and_length(&mut os, b"HostFS:$.Read").0, 0);
+}
+
+/// Recorded on RISC OS 5.30's HostFS: a closing file's stamp goes to the
+/// file itself. Renamed while open, it is restamped where it lies, its type
+/// kept; deleted, another made under its name keeps its own.
+#[test]
+fn a_closing_files_stamp_goes_to_the_file_itself_wherever_its_name_has_gone() {
+    let tree = Tree::new().dir("/docs");
+    let mut session = session(&tree, &[("/docs", "Docs", true)]);
+    let mut os = session.kernel.os();
+    save(&mut os, b"HostFS:$.Typed", 0x123, b"abc").expect("saved");
+    stamp(&mut os, b"HostFS:$.Typed", 0xFFF1_2300, 0);
+    let name = text(&mut os, b"HostFS:$.Typed");
+    let typed = call(&mut os, FIND, &[find::UPDATE, name])
+        .expect("opened")
+        .r[0];
+    call(&mut os, BPUT, &[u32::from(b'A'), typed]).expect("written");
+    rename(&mut os, b"HostFS:$.Typed", b"HostFS:$.Moved");
+    close(&mut os, typed);
+    let (_, load, exec, _) = info(&mut os, b"HostFS:$.Moved").expect("its information");
+    let now = acorn::encode_typed(acorn::Filetype::from_low_bits(0x123), NOW).expect("a stamp");
+    assert_eq!((load, exec), now);
+    let replaced = written(&mut os, b"HostFS:$.Replaced");
+    delete(&mut os, b"HostFS:$.Replaced");
+    save(&mut os, b"HostFS:$.Replaced", 0x456, b"new").expect("made again");
+    stamp(&mut os, b"HostFS:$.Replaced", 0xFFF4_5600, 0);
+    let made = info(&mut os, b"HostFS:$.Replaced");
+    close(&mut os, replaced);
+    assert_eq!(info(&mut os, b"HostFS:$.Replaced"), made);
+}
+
+/// A close HostFS's server refuses leaves the file open, FileSwitch's handle
+/// still naming it, so a close asked again can finish.
+#[test]
+fn a_refused_close_leaves_the_file_open_to_be_closed_again() {
+    let tree = Tree::new()
+        .dir("/docs")
+        .refuse("attr_set /docs/Full", Errno::NoSpace);
+    let mut session = session(&tree, &[("/docs", "Docs", true)]);
+    let mut os = session.kernel.os();
+    let handle = written(&mut os, b"HostFS:$.Made");
+    tree.rename("/docs/Made", "/docs/Full");
+    assert!(
+        call(&mut os, FIND, &[find::CLOSE, handle]).is_err(),
+        "the volume refused its stamp"
+    );
+    let status = call(&mut os, ARGS, &[args::STATUS, handle]).expect("its status");
+    assert_eq!(status.r[0] & args::status::UNALLOCATED, 0, "still open");
+    tree.rename("/docs/Full", "/docs/Kept");
+    close(&mut os, handle);
+    assert_eq!(tree.bytes("/docs/Kept"), Some(b"A".to_vec()));
 }
 
 #[test]

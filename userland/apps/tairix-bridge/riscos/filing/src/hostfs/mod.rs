@@ -122,14 +122,13 @@ struct Disc {
 }
 
 /// A file HostFS holds open: its disc's place, the handle its server gave
-/// it, the name its blocks are kept under in the read cache, none for a file
-/// in the worker's own memory, and its path, which a stamp is read through.
+/// it, and the name its blocks are kept under in the read cache, none for a
+/// file in the worker's own memory.
 #[derive(Clone)]
 struct Opened {
     place: Place,
     handle: u32,
     cached: Option<cache::Name>,
-    path: Vec<u8>,
 }
 
 /// What HostFS holds while it is active.

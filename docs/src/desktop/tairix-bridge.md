@@ -1555,6 +1555,14 @@ session with none keeps `Choices` on a second memory disc, held within
   as a protected disc does. Nothing on `Transfer` is made, deleted or renamed,
   and a delivered file is written only where it was delivered writable; where
   its volume keeps no attributes, its type stays the one its name gives.
+- **Open files.** A file open may be deleted, renamed or saved over and still
+  closes, as on RISC OS 5.30's HostFS. Its stamp is read and written through
+  the open file itself (`ReadOpen`, `Close`), so a file renamed while open is
+  restamped where it lies and one made under its name since keeps its own; a
+  `,xxx` suffix is renamed in only while the path it was opened by still
+  finds that file, and a rename holds to the node it checked. A close the
+  volume refuses leaves the file open, its FileSwitch handle with it, so a
+  close asked again can finish.
 - **The read cache.** A file's bytes cross a 4 KiB block at a time and are
   kept in a reclaimable cache under the version of its data its volume names —
   its identity and content generation — so every open of that version finds

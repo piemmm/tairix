@@ -203,6 +203,12 @@ pub enum Request<'a> {
         /// The handle the file was opened on.
         handle: u32,
     },
+    /// What the file on `handle` is: the file itself, wherever its name has
+    /// gone since it was opened.
+    ReadOpen {
+        /// The handle the file was opened on.
+        handle: u32,
+    },
     /// The file on `handle` closed, restamped `load` and `exec` where given.
     Close {
         /// The handle the file was opened on.
@@ -510,6 +516,7 @@ mod request_tag {
     pub(super) const RENAME: u8 = 13;
     pub(super) const SPACE: u8 = 14;
     pub(super) const REVEAL: u8 = 15;
+    pub(super) const READ_OPEN: u8 = 16;
 }
 
 /// The byte each reply opens with.
@@ -536,6 +543,7 @@ impl<'a> Request<'a> {
             Self::WriteBytes { .. } => request_tag::WRITE_BYTES,
             Self::SetExtent { .. } => request_tag::SET_EXTENT,
             Self::Sync { .. } => request_tag::SYNC,
+            Self::ReadOpen { .. } => request_tag::READ_OPEN,
             Self::Close { .. } => request_tag::CLOSE,
             Self::Create { .. } => request_tag::CREATE,
             Self::CreateDir { .. } => request_tag::CREATE_DIR,
@@ -557,6 +565,7 @@ impl<'a> Request<'a> {
                 | Self::Read { .. }
                 | Self::List { .. }
                 | Self::ReadBytes { .. }
+                | Self::ReadOpen { .. }
                 | Self::Space { .. }
                 | Self::Reveal { .. }
         )
@@ -601,7 +610,7 @@ impl<'a> Request<'a> {
                 out.text(bytes);
             }
             Self::SetExtent { handle, extent } => out.words(&[handle, extent]),
-            Self::Sync { handle } => out.word(handle),
+            Self::Sync { handle } | Self::ReadOpen { handle } => out.word(handle),
             Self::Close { handle, stamp } => {
                 out.word(handle);
                 out.byte(u8::from(stamp.is_some()));
@@ -684,6 +693,7 @@ impl<'a> Request<'a> {
                 extent: at.word()?,
             },
             request_tag::SYNC => Self::Sync { handle: at.word()? },
+            request_tag::READ_OPEN => Self::ReadOpen { handle: at.word()? },
             request_tag::CLOSE => Self::Close {
                 handle: at.word()?,
                 stamp: if at.flag()? {
@@ -875,7 +885,10 @@ impl<'a> Reply<'a> {
             (Self::Refused(_), Request::Roots) => false,
             (Self::Refused(_), _)
             | (Self::Roots { .. }, Request::Roots)
-            | (Self::Object(_), Request::Read { .. } | Request::Delete { .. })
+            | (
+                Self::Object(_),
+                Request::Read { .. } | Request::ReadOpen { .. } | Request::Delete { .. },
+            )
             | (Self::Entries { .. }, Request::List { .. })
             | (Self::Opened { .. }, Request::Open { .. })
             | (Self::Bytes(_), Request::ReadBytes { .. })
