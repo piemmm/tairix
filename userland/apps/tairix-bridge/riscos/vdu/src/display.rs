@@ -14,10 +14,11 @@ use tairix_riscos_arm::mmu::GRANULE_SIZE;
 use tairix_riscos_kernel::os::{len32, Fail, Os};
 
 use crate::colour::Direct;
+use crate::command::Area;
 use crate::palette::EIGHT_BIT_COLOURS;
 use crate::pointer::{MOST_HEIGHT, MOST_WIDTH, PIXELS_PER_BYTE};
 use crate::screen::AREA;
-use crate::state::read;
+use crate::state::{read, Vdu};
 
 /// The most pixels across a pointer is.
 pub const POINTER_WIDTH_MOST: u32 = MOST_WIDTH as u32 * PIXELS_PER_BYTE;
@@ -117,17 +118,19 @@ pub fn shown(os: &mut Os<'_>) -> Option<Shown> {
     })
 }
 
-/// The screen on display; none for a Wimp task's, which shows nothing, or
-/// one out of sight until it is written to.
+/// What of the screen is on display: the whole of a screen of its own, the
+/// command window of one showing the desktop once written to, none else.
 pub fn view(os: &mut Os<'_>) -> Option<View> {
     read(os, |vdu, _| {
-        if vdu.screen.desktop.is_some() || vdu.screen.hidden {
-            return None;
-        }
         let f = &vdu.screen.format;
+        let (width, height) = match (vdu.screen.desktop, window(vdu)) {
+            (None, _) => (f.shown_width(), f.height()),
+            (Some(_), Some(area)) => (area.width, area.height),
+            (Some(_), None) => return None,
+        };
         Some(View {
-            width: f.shown_width(),
-            height: f.height(),
+            width,
+            height,
             x_eig: f.x_eig(),
             y_eig: f.y_eig(),
             border: rgb(Rgb::from_riscos_word(
@@ -139,13 +142,20 @@ pub fn view(os: &mut Os<'_>) -> Option<View> {
     .flatten()
 }
 
+/// What of a desktop screen its command window shows, where written to.
+fn window(vdu: &Vdu) -> Option<Area> {
+    vdu.command
+        .as_ref()
+        .and_then(crate::command::Command::shown)
+}
+
 /// `colour` as `&RRGGBB`.
 pub(crate) const fn rgb(colour: Rgb) -> u32 {
     let [r, g, b] = colour.to_array();
     u32::from_be_bytes([0, r, g, b])
 }
 
-/// Line `row` from the top of the screen on display, a colour as `&RRGGBB`
+/// Line `row` from the top of what is on display, a colour as `&RRGGBB`
 /// for each of its pixels.
 ///
 /// # Errors
@@ -155,17 +165,24 @@ pub fn line(os: &mut Os<'_>, row: u32, out: &mut Vec<u32>) -> Result<(), Fail> {
     out.clear();
     read(os, |vdu, os| {
         let format = vdu.screen.format;
-        if row >= format.height() {
+        let shown = window(vdu).unwrap_or(Area {
+            x: 0,
+            y: 0,
+            width: format.width(),
+            height: format.height(),
+        });
+        if row >= shown.height || shown.width == 0 {
             return Ok(());
         }
-        let stored = format.width() as usize;
+        let stored = shown.width as usize;
         let doubled = format.doubling() as usize;
         if out.try_reserve_exact(stored * doubled).is_err() {
             return Err(os.no_memory());
         }
+        let last = shown.x + shown.width - 1;
         vdu.screen
             .shown()
-            .pixels(os, row, 0, format.width() - 1, out)?;
+            .pixels(os, shown.y + row, shown.x, last, out)?;
         out.resize(stored * doubled, 0);
         let bits = 1u32 << format.log2_bpp();
         let mask = format.pixel_mask();
@@ -199,18 +216,14 @@ fn direct_rgb(direct: Direct, palette: &crate::palette::Palette, pixel: u32) -> 
     ))
 }
 
-/// Hands `each` the first and last lines of the screen on display stored
-/// into since last asked, a run at a time, from the top. Where there is no
-/// room to sort the stores into lines, every line is given.
+/// Hands `each` the first and last lines of what is on display stored into
+/// since last asked, a run at a time, from its top. Where there is no room
+/// to sort the stores into lines, every line is given.
 pub fn damage(os: &mut Os<'_>, mut each: impl FnMut(u32, u32)) {
-    let Some((start, size, line, height)) = read(os, |vdu, _| {
+    let Some((start, size, line, (top, height))) = read(os, |vdu, _| {
         let s = &vdu.screen;
-        (
-            s.display_start,
-            s.size,
-            s.format.line_length(),
-            s.format.height(),
-        )
+        let shown = window(vdu).map_or((0, s.format.height()), |area| (area.y, area.height));
+        (s.display_start, s.size, s.format.line_length(), shown)
     }) else {
         return;
     };
@@ -219,14 +232,14 @@ pub fn damage(os: &mut Os<'_>, mut each: impl FnMut(u32, u32)) {
         let Some(lines) = lines.as_mut() else {
             return;
         };
-        if size == 0 || line == 0 {
+        if size == 0 || line == 0 || height == 0 {
             return;
         }
         let from_start = (offset % size + size - start % size) % size;
-        let first = from_start / line;
-        let last = ((from_start + GRANULE_SIZE - 1) / line).min(height.saturating_sub(1));
+        let first = (from_start / line).max(top);
+        let last = ((from_start + GRANULE_SIZE - 1) / line).min(top + height - 1);
         if first <= last {
-            lines.set_range(first as usize..last as usize + 1, true);
+            lines.set_range((first - top) as usize..(last - top) as usize + 1, true);
         }
     });
     let Some(lines) = lines else {
@@ -261,9 +274,23 @@ pub fn cursor(os: &mut Os<'_>) -> Option<Cursor> {
         };
         let start = u32::from(t.cursor.start).min(cell.space_y - 1);
         let end = u32::from(t.cursor.end).min(cell.space_y - 1);
+        let (x, y) = (column * cell.size_x, row * cell.space_y);
+        let (x, y) = match window(vdu) {
+            Some(area) => {
+                let inside = x >= area.x
+                    && y >= area.y
+                    && x + cell.size_x <= area.x + area.width
+                    && y + cell.space_y <= area.y + area.height;
+                if !inside {
+                    return None;
+                }
+                (x - area.x, y - area.y)
+            }
+            None => (x, y),
+        };
         (start <= end).then_some(Cursor {
-            x: column * cell.size_x,
-            y: row * cell.space_y,
+            x,
+            y,
             width: cell.size_x,
             lines: start..=end,
             flash: match t.cursor.appearance {
@@ -322,9 +349,10 @@ pub fn pointer(os: &mut Os<'_>, pixels: &mut Vec<u8>) -> Result<Option<PointerVi
         };
         let (x, y) = p.at(os);
         let f = &vdu.screen.format;
+        let (across, down) = window(vdu).map_or((0, 0), |area| (area.x, area.y));
         let at = (
-            x >> f.x_eig(),
-            f.height().cast_signed() - 1 - (y >> f.y_eig()),
+            (x >> f.x_eig()) - across.cast_signed(),
+            f.height().cast_signed() - 1 - (y >> f.y_eig()) - down.cast_signed(),
         );
         Ok(Some(PointerView {
             width,

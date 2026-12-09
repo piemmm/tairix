@@ -1014,18 +1014,25 @@ fn disc_root<D: Dir>(dir: &D) -> Result<Object, Refusal> {
     })
 }
 
+/// Where the next page of a listing of `total` entries starts after one from
+/// `first` to `end`: none only where that page found nothing left, as RISC
+/// OS 5.30's HostFS and FileCore end a listing.
+pub(super) fn next_page(first: usize, end: usize, total: usize) -> u32 {
+    if first >= total {
+        u32::MAX
+    } else {
+        u32::try_from(end).unwrap_or(u32::MAX)
+    }
+}
+
 /// The page of `entries` from `offset`, at most `count` of them and
-/// [`ENTRIES_MOST`], and where the next page starts: none past the last.
+/// [`ENTRIES_MOST`], and where the next page starts.
 fn page(entries: &[(Vec<u8>, Object)], offset: u32, count: u32) -> Result<Reply<'static>, Refusal> {
     let first = (offset as usize).min(entries.len());
     let end = first
         .saturating_add(count.min(ENTRIES_MOST) as usize)
         .min(entries.len());
-    let next = if end == entries.len() {
-        u32::MAX
-    } else {
-        u32::try_from(end).unwrap_or(u32::MAX)
-    };
+    let next = next_page(first, end, entries.len());
     let mut page = Vec::new();
     page.try_reserve_exact(end - first)
         .map_err(|_| Refusal::Failed)?;

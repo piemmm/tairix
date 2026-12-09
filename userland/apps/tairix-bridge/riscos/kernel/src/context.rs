@@ -42,6 +42,12 @@ pub struct ContextId {
     generation: u32,
 }
 
+/// The kernel's own context, the first [`Contexts::new`] makes.
+const KERNELS: ContextId = ContextId {
+    index: 0,
+    generation: 0,
+};
+
 /// What finds the contexts a turn's work has given something to wait no
 /// longer for, and wakes them ([`Os::set_wake_check`]).
 pub type WakeCheck = for<'a, 'b> fn(&'a mut Os<'b>);
@@ -226,19 +232,19 @@ impl Kept {
 }
 
 impl Contexts {
-    /// The boot's context, current, alone.
+    /// The boot's context, the kernel's own, current, alone.
     pub(crate) fn new() -> Option<Self> {
         let mut entries = Vec::new();
         entries.try_reserve_exact(1).ok()?;
         entries.push(Entry {
-            generation: 0,
+            generation: KERNELS.generation,
             place: Place::Current,
             woken: false,
             work: 0,
         });
         Some(Self {
             entries,
-            current: 0,
+            current: KERNELS.index as usize,
             wake_check: None,
             starts: crate::start::Starts::new(),
         })
@@ -407,6 +413,14 @@ impl Os<'_> {
         contexts.id(contexts.current)
     }
 
+    /// Whether the current context is the kernel's own, which a
+    /// single-tasking machine runs its program in: every other was launched
+    /// for a program of its own, as the desktop starts each.
+    #[must_use]
+    pub fn in_kernel_context(&self) -> bool {
+        self.context() == KERNELS
+    }
+
     /// The work the current context has done since it was made: its
     /// instructions, and its SWIs' work counted as instructions.
     #[must_use]
@@ -483,11 +497,12 @@ impl Os<'_> {
         self.suspended(Wait::Wake { until }, None)
     }
 
-    /// As [`Self::wait_for_wake`], for a SWI that has called guest code its
-    /// handler does not call again when it is performed again: those calls
-    /// do not bar its waiting.
-    pub fn wait_for_wake_having_called(&mut self, until: Option<u64>) -> Option<Fail> {
+    /// As [`Self::wait_for_wake`], for a SWI whose handler, performed again,
+    /// redoes none of the work it has done: the guest code that work called
+    /// and the requests it relayed do not bar its waiting.
+    pub fn wait_for_wake_having_done(&mut self, until: Option<u64>) -> Option<Fail> {
         self.world.guest_called = false;
+        self.world.relays.forget();
         self.wait_for_wake(until)
     }
 
@@ -530,6 +545,9 @@ impl Os<'_> {
         if !self.switchable() {
             return Err(ContextError::Busy);
         }
+        if let Some(vdu) = self.world.vdu {
+            (vdu.set_aside)(self).map_err(|_| ContextError::Fault)?;
+        }
         let Some(mut kept) = self.world.contexts.take(index) else {
             return Err(ContextError::Unknown);
         };
@@ -539,7 +557,7 @@ impl Os<'_> {
                 let left = contexts.current;
                 contexts.put(left, Place::Parked(kept));
                 contexts.current = index;
-                Ok(())
+                self.resumed()
             }
             Err(error) => {
                 self.world.contexts.put(index, Place::Parked(kept));
@@ -613,12 +631,20 @@ impl Os<'_> {
                 contexts.current = index;
                 crate::probe::session::forget(self, gone);
                 self.starts_context_ended(gone);
-                Ok(())
+                self.resumed()
             }
             Err(error) => {
                 self.world.contexts.put(index, Place::Parked(kept));
                 Err(error)
             }
+        }
+    }
+
+    /// The context just made current told it is resumed.
+    fn resumed(&mut self) -> Result<(), ContextError> {
+        match self.world.vdu {
+            Some(vdu) => (vdu.resumed)(self).map_err(|_| ContextError::Fault),
+            None => Ok(()),
         }
     }
 

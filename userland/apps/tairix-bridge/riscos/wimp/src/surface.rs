@@ -15,7 +15,7 @@ use tairix_riscos_kernel::swi::X;
 
 const AREA_HEADER: u32 = sprite_area::LEN;
 /// The bytes of a pixel.
-const PIXEL: u32 = 4;
+const PIXEL: u32 = DesktopScreen::PIXEL_BYTES;
 /// The area's access: none for User mode, as the screen's own is kept.
 const PRIVILEGED_ONLY: u32 = 2;
 /// The area flags: its access, and not to be dragged in the Task Manager.

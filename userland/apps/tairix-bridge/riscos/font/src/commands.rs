@@ -5,6 +5,7 @@
 
 use alloc::vec::Vec;
 
+use tairix_obey::Flags;
 use tairix_riscos_kernel::module::{Asked, Command, Refused};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 use tairix_riscos_kernel::swi::{os as kos, X};
@@ -221,7 +222,7 @@ fn first_word(os: &mut Os<'_>, at: u32) -> Result<Vec<u8>, Fail> {
 }
 
 /// `Font$Path` as written, its elements apart.
-fn path_elements(os: &mut Os<'_>) -> Result<Vec<Vec<u8>>, Fail> {
+fn written_elements(os: &mut Os<'_>) -> Result<Vec<Vec<u8>>, Fail> {
     let path = scan::read_variable(os, PATH)?.unwrap_or_default();
     Ok(path
         .split(|&b| b == b',')
@@ -244,15 +245,28 @@ fn rescan(os: &mut Os<'_>) -> Result<(), Fail> {
     os.perform(X | kos::SERVICE_CALL, &mut regs)
 }
 
+/// The first word of the tail at `at`, GSTrans'd.
+fn translated_word(os: &mut Os<'_>, at: u32) -> Result<Vec<u8>, Fail> {
+    let word = first_word(os, at)?;
+    Ok(os.translated(&word, Flags::NONE, TAIL_MOST)?.0)
+}
+
+/// The font directory prefix the tail at `at` gives, translated: refused
+/// where it ends in neither `.` nor `:`.
+fn given_prefix(os: &mut Os<'_>, at: u32) -> Result<Vec<u8>, Fail> {
+    let prefix = translated_word(os, at)?;
+    if !matches!(prefix.last(), Some(b'.' | b':')) {
+        return Err(raise(os, error::NOT_PATH, &[]));
+    }
+    Ok(prefix)
+}
+
 /// `*FontInstall`: the prefix given put at the path's front, once; with
 /// none, the path read afresh.
 fn font_install(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     if regs.r[1] != 0 {
-        let prefix = first_word(os, regs.r[0])?;
-        if !matches!(prefix.last(), Some(b'.' | b':')) {
-            return Err(raise(os, error::NOT_PATH, &[]));
-        }
-        let mut elements = path_elements(os)?;
+        let prefix = given_prefix(os, regs.r[0])?;
+        let mut elements = written_elements(os)?;
         elements.retain(|e| !e.eq_ignore_ascii_case(&prefix));
         elements.insert(0, prefix);
         set_path(os, &elements)?;
@@ -262,20 +276,21 @@ fn font_install(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 
 /// `*FontRemove`: the prefix given taken off the path.
 fn font_remove(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
-    let prefix = first_word(os, regs.r[0])?;
-    let mut elements = path_elements(os)?;
+    let prefix = given_prefix(os, regs.r[0])?;
+    let mut elements = written_elements(os)?;
     elements.retain(|e| !e.eq_ignore_ascii_case(&prefix));
     set_path(os, &elements)?;
     rescan(os)
 }
 
-/// `*FontLibrary`: `Font$Prefix` set to the tail as given, and
-/// `<Font$Prefix>.` put at the path's front.
+/// `*FontLibrary`: `Font$Prefix` set to the directory given, translated,
+/// and `<Font$Prefix>.` put at the path's front.
 fn font_library(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
-    let (_, start) = os.skip_spaces(regs.r[0])?;
-    let directory = os.read_until(start, TAIL_MOST, |b| b < b' ')?.0;
+    let mut directory = translated_word(os, regs.r[0])?;
+    // RISC OS 5.30 keeps a space after it, which the path's reading drops.
+    directory.push(b' ');
     os.set_string_variable(PREFIX, &directory)?;
-    let mut elements = path_elements(os)?;
+    let mut elements = written_elements(os)?;
     elements.retain(|e| !e.eq_ignore_ascii_case(LIBRARY));
     elements.insert(0, LIBRARY.to_vec());
     set_path(os, &elements)?;

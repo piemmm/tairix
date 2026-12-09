@@ -134,11 +134,15 @@ impl Os<'_> {
         self.world.vdu.map_or((0, 0), |vdu| (vdu.origin)(self))
     }
 
-    /// The mouse at `x`, `y` on the screen with `buttons`, kept within its
-    /// box: a change of buttons buffered as a packet, with the mouse event.
+    /// The mouse at `x`, `y` on what the screen shows with `buttons`, kept
+    /// within its box: a change of buttons buffered as a packet, with the
+    /// mouse event.
     pub(crate) fn pointer_moved(&mut self, x: i32, y: i32, buttons: u32) -> Result<(), Unwind> {
+        let (across, up) = self.world.vdu.map_or((0, 0), |vdu| (vdu.view_origin)(self));
         let mouse = &mut self.world.input.typing.mouse;
-        let (x, y) = mouse.bounds.clamp(x, y);
+        let (x, y) = mouse
+            .bounds
+            .clamp(x.saturating_add(across), y.saturating_add(up));
         let changed = mouse.buttons != buttons;
         (mouse.x, mouse.y, mouse.buttons) = (x, y, buttons);
         if !changed {

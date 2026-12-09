@@ -58,38 +58,6 @@ fn a_screen_is_shown_through_its_palette_with_the_lines_drawn_since_last_asked()
 }
 
 #[test]
-fn a_screen_out_of_sight_shows_nothing_until_the_stream_writes_to_it() {
-    let mut session = drivers(b"");
-    assert!(
-        session.kernel.os().screen_shown(),
-        "a screen shows from the start"
-    );
-    session.kernel.os().hide_screen();
-    assert!(!session.kernel.os().screen_shown());
-    assert!(
-        display::view(&mut session.kernel.os()).is_none(),
-        "nothing to show"
-    );
-    let mut regs = Regs::default();
-    regs.r[..2].copy_from_slice(&[117, 0]);
-    session
-        .kernel
-        .os()
-        .perform(X | BYTE, &mut regs)
-        .expect("a read");
-    assert!(
-        display::view(&mut session.kernel.os()).is_none(),
-        "a read writes nothing"
-    );
-    vdu(&mut session, b"x").expect("written");
-    assert!(session.kernel.os().screen_shown());
-    assert!(
-        display::view(&mut session.kernel.os()).is_some(),
-        "shown once written to"
-    );
-}
-
-#[test]
 fn a_double_pixel_mode_s_lines_are_shown_at_its_width() {
     let mut session = drivers(b"");
     vdu(&mut session, &[22, 2]).expect("written");

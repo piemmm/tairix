@@ -7,7 +7,10 @@
 //! exits, as RISC OS 5's Obey and Repeat take theirs back. A script's state
 //! is held by its context, not the Rust stack the program's start unwound,
 //! and scripts nest, each its depth's. A program that ends in an error ends
-//! every script it was started from, as on RISC OS 5.
+//! every script it was started from, as on RISC OS 5. A script that fails
+//! once it has gone on fails as it would have had no program left the
+//! call: the line of the script that ran it fails, or, where a program ran
+//! it, the program does.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -118,6 +121,12 @@ struct Script {
     /// The exit handler it stands in front of: its code, workspace and
     /// buffer.
     replaced: [u32; 3],
+    /// Whether a line of the script below ran it, rather than a program
+    /// that line started: its failure is then that line's.
+    nested: bool,
+    /// The line control left it during, which a failure handed up from a
+    /// script that line ran is the failure of.
+    pending: Option<Vec<u8>>,
 }
 
 /// The scripts under way, the innermost last: a script's depth is the
@@ -152,9 +161,11 @@ pub(crate) fn run(os: &mut Os<'_>, source: Source, on_error: OnError) -> Result<
 
 /// FileSwitch's resume routine, the exit handler while a script runs: the
 /// script R12 names goes on from its next line, then ends as the program it
-/// now is ends — through the exit handler it stood in front of, or its error.
+/// now is ends — through the exit handler it stood in front of, or failing.
+/// A failure goes to the line that ran the script where a script's line
+/// did, which goes on in turn; otherwise it is raised as the program's.
 pub(crate) fn resumed(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
-    let depth = regs.r[12];
+    let mut depth = regs.r[12];
     let at = usize::try_from(depth).unwrap_or(usize::MAX);
     let (owned, ended) = with(os, |scripts| {
         let owned = (1..=scripts.stack.len()).contains(&at);
@@ -165,18 +176,29 @@ pub(crate) fn resumed(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     if !owned {
         return end_unowned(os);
     }
-    let ran = run_lines(os, depth);
-    if let Err(Fail::Unwind(unwind)) = ran {
-        return Err(Fail::Unwind(unwind));
-    }
-    let report = finish(os, depth);
-    match ran.and(report) {
-        Ok(report) => {
-            with(os, |scripts| scripts.reported.absorb(report))?;
-            exit(os)
+    take_pending(os, depth);
+    let mut ran = run_lines(os, depth);
+    loop {
+        if let Err(Fail::Unwind(unwind)) = ran {
+            return Err(Fail::Unwind(unwind));
         }
-        Err(Fail::Error(block)) => raise(os, block),
-        Err(unwind) => Err(unwind),
+        let below = script_at(os, depth)
+            .filter(|script| script.nested)
+            .and(depth.checked_sub(1));
+        let finished = finish(os, depth);
+        match (ran.and(finished), below) {
+            (Ok(report), _) => {
+                with(os, |scripts| scripts.reported.absorb(report))?;
+                return exit(os);
+            }
+            (Err(Fail::Error(block)), Some(running)) => {
+                depth = running;
+                let line = take_pending(os, depth).unwrap_or_default();
+                ran = line_failed(os, depth, line, block).and_then(|()| run_lines(os, depth));
+            }
+            (Err(Fail::Error(block)), None) => return Err(Fail::Unwind(os.raise_or_exit(block))),
+            (Err(unwind), _) => return Err(unwind),
+        }
     }
 }
 
@@ -219,8 +241,12 @@ fn with<T>(os: &mut Os<'_>, work: impl FnOnce(&mut Scripts) -> T) -> Result<T, F
 }
 
 /// The script pushed, standing in front of `replaced`: its depth. Scripts
-/// the exit handler no longer leads to — ended with a program that failed —
-/// are let go first.
+/// no exit handler leads back to are let go first: those above the one
+/// whose resume routine `replaced` is, or every one where it is the
+/// kernel's default, as a program that failed leaves it. A program's own
+/// handler leaves the scripts below it waiting on that program. The new
+/// script is nested where the script below is running a line rather than
+/// waiting on the program one started.
 fn push(
     os: &mut Os<'_>,
     routine: u32,
@@ -230,8 +256,10 @@ fn push(
 ) -> Result<u32, Fail> {
     let live = if replaced[0] == routine {
         usize::try_from(replaced[1]).unwrap_or(usize::MAX)
-    } else {
+    } else if replaced[0] == default_exit_handler(os)?[0] {
         0
+    } else {
+        usize::MAX
     };
     let stale = with(os, |scripts| {
         let kept = live.min(scripts.stack.len());
@@ -242,11 +270,17 @@ fn push(
         if scripts.stack.try_reserve(1).is_err() {
             return Err(source);
         }
+        let nested = scripts
+            .stack
+            .last()
+            .is_some_and(|below| below.pending.is_none());
         scripts.stack.push(Script {
             source,
             on_error,
             report: Report::default(),
             replaced,
+            nested,
+            pending: None,
         });
         Ok(scripts.stack.len())
     })?;
@@ -269,32 +303,43 @@ fn run_lines(os: &mut Os<'_>, depth: u32) -> Result<(), Fail> {
         };
         match os.perform_line(&line) {
             Ok(()) => {}
-            Err(Fail::Error(block)) => {
-                let at = usize::try_from(depth).unwrap_or(usize::MAX).wrapping_sub(1);
-                let reporting = with(os, |scripts| {
-                    scripts
-                        .stack
-                        .get(at)
-                        .is_some_and(|script| script.on_error == OnError::Report)
-                })?;
-                if !reporting {
-                    return Err(Fail::Error(block));
+            Err(Fail::Error(block)) => line_failed(os, depth, line, block)?,
+            Err(unwind) => {
+                if let Some(script) = script_at(os, depth) {
+                    script.pending = Some(line);
                 }
-                let (number, text) = os.read_error(block)?;
-                let failure = Failure { line, number, text };
-                let kept = with(os, |scripts| {
-                    scripts
-                        .stack
-                        .get_mut(at)
-                        .is_some_and(|script| script.report.keep(failure))
-                })?;
-                if !kept {
-                    return Err(Fail::Error(block));
-                }
+                return Err(unwind);
             }
-            Err(unwind) => return Err(unwind),
         }
     }
+}
+
+/// `line` of the script at `depth` failed with the error at `block`: kept
+/// where the script reports its failures, otherwise the script's error.
+fn line_failed(os: &mut Os<'_>, depth: u32, line: Vec<u8>, block: u32) -> Result<(), Fail> {
+    let reporting = script_at(os, depth).is_some_and(|script| script.on_error == OnError::Report);
+    if !reporting {
+        return Err(Fail::Error(block));
+    }
+    let (number, text) = os.read_error(block)?;
+    let failure = Failure { line, number, text };
+    let kept = script_at(os, depth).is_some_and(|script| script.report.keep(failure));
+    if kept {
+        Ok(())
+    } else {
+        Err(Fail::Error(block))
+    }
+}
+
+/// The line control left the script at `depth` during, taken.
+fn take_pending(os: &mut Os<'_>, depth: u32) -> Option<Vec<u8>> {
+    script_at(os, depth).and_then(|script| script.pending.take())
+}
+
+/// The script at `depth`, where there is one.
+fn script_at<'a>(os: &'a mut Os<'_>, depth: u32) -> Option<&'a mut Script> {
+    let at = usize::try_from(depth).ok()?.checked_sub(1)?;
+    os.extension::<Scripts>()?.stack.get_mut(at)
 }
 
 /// The script at `depth`'s next line, read with the script held aside so
@@ -352,19 +397,18 @@ pub(crate) fn exit(os: &mut Os<'_>) -> Result<(), Fail> {
     os.perform(swi::EXIT, &mut regs)
 }
 
-/// The error at `block` the program's, raised to its error handler.
-pub(crate) fn raise(os: &mut Os<'_>, block: u32) -> Result<(), Fail> {
-    let mut regs = Regs::default();
-    regs.r[0] = block;
-    os.perform(swi::GENERATE_ERROR, &mut regs)
-}
-
 /// A resume no script owns: the exit handler's default back, and the
 /// program over through it.
 fn end_unowned(os: &mut Os<'_>) -> Result<(), Fail> {
+    let default = default_exit_handler(os)?;
+    exit_handler(os, default)?;
+    exit(os)
+}
+
+/// The kernel's default exit handler: its code, workspace and buffer.
+fn default_exit_handler(os: &mut Os<'_>) -> Result<[u32; 3], Fail> {
     let mut regs = Regs::default();
     regs.r[0] = environment::EXIT;
     os.perform(X | swi::READ_DEFAULT_HANDLER, &mut regs)?;
-    exit_handler(os, [regs.r[1], regs.r[2], regs.r[3]])?;
-    exit(os)
+    Ok([regs.r[1], regs.r[2], regs.r[3]])
 }

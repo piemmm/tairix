@@ -32,7 +32,7 @@ use crate::mode::{var, Format};
 use crate::palette::Palette;
 use crate::plot::Graphics;
 use crate::pointer::Pointer;
-use crate::screen::{self, Detached, Named, Screen};
+use crate::screen::{self, Named, Screen};
 use crate::state::{with, Vdu};
 use crate::stream::Stream;
 use crate::teletext::Teletext;
@@ -60,8 +60,6 @@ pub(crate) const MOST_PAIRS: usize = 32;
 pub(crate) const SELECTOR_BYTES: u32 = 4 * (5 + 2 * len32(MOST_PAIRS) + 1);
 /// The frame rate a monitor runs every mode at that names none.
 const VGA_RATE: u32 = 60;
-/// The desktop's depth: 32 bits a pixel.
-const DESKTOP_LOG2_BPP: u32 = 5;
 const TV_RATE: u32 = 50;
 
 /// A mode named by a program: a number or a selector's words.
@@ -525,13 +523,13 @@ pub(crate) fn select(os: &mut Os<'_>, spec: &Spec) -> Result<(), Fail> {
 
 /// The mode `resolved` made the screen's on `monitor`, the services telling
 /// of it, and output back on the screen, announced as a switch to it; a
-/// screen `desktop` names shows the desktop's mode.
+/// screen given `desktop` shows the desktop's mode.
 fn change(
     os: &mut Os<'_>,
     resolved: &Resolved,
     shadow: bool,
     monitor: u32,
-    desktop: Option<&Detached>,
+    desktop: Option<DesktopScreen>,
 ) -> Result<(), Fail> {
     let word = spec_word(os, &resolved.spec)?;
     let mut changing = Regs::new([
@@ -575,34 +573,14 @@ fn change(
     Ok(())
 }
 
-/// A Wimp task's context's screen (`plans/RISCOS-EMULATOR.md` decision 13):
-/// given `screen`, the desktop's mode, its work area at 32 bits a pixel, on
-/// the desktop's screen memory, which every Wimp task's context shares, its
-/// own given back; given none, its task is gone, and it is a screen of its
-/// own again, in the mode it had, the next time it is written to.
-pub(crate) fn desktop(os: &mut Os<'_>, screen: Option<DesktopScreen>) -> Result<(), Fail> {
-    let now = with(os, |vdu, _| Ok(vdu.screen.desktop))?;
-    let Some(screen) = screen else {
-        return with(os, |vdu, _| {
-            if let Some(desktop) = &mut vdu.screen.desktop {
-                desktop.lapsed = true;
-            }
-            Ok(())
-        });
-    };
-    if let Some(shown) = now.filter(|shown| shown.screen == screen) {
-        return with(os, |vdu, _| {
-            vdu.screen.desktop = Some(Detached {
-                lapsed: false,
-                ..shown
-            });
-            Ok(())
-        });
+/// The screen of a Wimp task's context or of a program the desktop starts
+/// (`plans/RISCOS-EMULATOR.md` decision 13): `screen`'s mode, its work area
+/// at its depth, on the desktop's screen memory, which every such context
+/// shares, its own given back.
+pub(crate) fn desktop(os: &mut Os<'_>, screen: DesktopScreen) -> Result<(), Fail> {
+    if with(os, |vdu, _| Ok(vdu.screen.desktop))? == Some(screen) {
+        return Ok(());
     }
-    let own = match now {
-        Some(shown) => shown.own,
-        None => current_spec(os)?,
-    };
     let selector = desktop_selector(screen);
     let format = selector.format().ok_or_else(|| os.error(BAD_MODE))?;
     let monitor = with(os, |vdu, _| Ok(vdu.monitor))?;
@@ -612,61 +590,23 @@ pub(crate) fn desktop(os: &mut Os<'_>, screen: Option<DesktopScreen>) -> Result<
         frame_rate: frame_rate(monitor),
         shadow: false,
     };
-    let shown = Detached {
-        screen,
-        own,
-        lapsed: false,
-    };
     screen::hold_desktop(os, format.screen_bytes())?;
-    change(os, &resolved, false, monitor, Some(&shown))?;
+    change(os, &resolved, false, monitor, Some(screen))?;
     screen::fit_desktop(os)
 }
 
 /// The selector of `screen`'s mode, which the host shows as the monitor
 /// shows its own.
 fn desktop_selector(screen: DesktopScreen) -> Selector {
-    let mut selector = Selector::new(screen.width, screen.height, DESKTOP_LOG2_BPP, u32::MAX);
+    let mut selector = Selector::new(
+        screen.width,
+        screen.height,
+        DesktopScreen::LOG2_BPP,
+        u32::MAX,
+    );
     selector.pairs[..2].copy_from_slice(&[(var::X_EIG, screen.eig), (var::Y_EIG, screen.eig)]);
     selector.count = 2;
     selector
-}
-
-/// The current context's screen out of sight until it is next written to.
-pub(crate) fn hide(os: &mut Os<'_>) {
-    let _ = with(os, |vdu, _| {
-        vdu.screen.hidden = true;
-        Ok(())
-    });
-}
-
-/// Whether the current context's screen shows: written since it was hidden,
-/// and no Wimp task's.
-pub(crate) fn shown(os: &mut Os<'_>) -> bool {
-    crate::state::read(os, |vdu, _| {
-        !vdu.screen.hidden && vdu.screen.desktop.is_none()
-    })
-    .unwrap_or(false)
-}
-
-/// A screen whose task is gone given its own mode again, as it is written
-/// to.
-pub(crate) fn own_again(os: &mut Os<'_>) -> Result<(), Fail> {
-    let lapsed =
-        crate::state::read(os, |vdu, _| vdu.screen.desktop.filter(|shown| shown.lapsed)).flatten();
-    match lapsed {
-        Some(shown) => select(os, &shown.own),
-        None => Ok(()),
-    }
-}
-
-/// The mode the screen is in, as it was named.
-fn current_spec(os: &mut Os<'_>) -> Result<Spec, Fail> {
-    match with(os, |vdu, _| Ok(vdu.screen.named))? {
-        Named::Number(number) => Ok(Spec::Number(number)),
-        Named::Selector(at) => read_selector(os, at)?
-            .map(Spec::Selector)
-            .ok_or_else(|| os.error(BAD_MODE)),
-    }
 }
 
 /// The word a service is given for `spec`: the number, or the address of
@@ -712,13 +652,14 @@ fn apply(
     resolved: &Resolved,
     named: Named,
     shadow: bool,
-    desktop: Option<&Detached>,
+    desktop: Option<DesktopScreen>,
 ) -> Result<(), Fail> {
     let format = resolved.format;
     let bank: u32 = if shadow { 2 } else { 1 };
     vdu.screen.format = format;
     vdu.screen.named = named;
-    vdu.screen.desktop = desktop.copied();
+    vdu.screen.desktop = desktop;
+    vdu.command = None;
     if vdu.screen.frame_rate != resolved.frame_rate {
         vdu.frames.rate_changed(os.now(), vdu.screen.frame_rate);
     }
@@ -1049,7 +990,6 @@ pub(crate) fn start_screen(os: &mut Os<'_>) -> Result<(), Fail> {
             programmed: 0,
             laid_out: 0,
             desktop: None,
-            hidden: false,
         },
         text,
         graphics,
@@ -1068,6 +1008,7 @@ pub(crate) fn start_screen(os: &mut Os<'_>) -> Result<(), Fail> {
         shadow: false,
         cursors_removed: 0,
         hourglass: crate::hourglass::Hourglass::new(),
+        command: None,
     };
     if let Err(fail) = os.hold_context_extension(vdu, end_screen) {
         os.free_rma_quietly(selector_copy);

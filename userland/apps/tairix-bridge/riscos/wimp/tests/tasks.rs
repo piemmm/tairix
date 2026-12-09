@@ -13,13 +13,15 @@ mod common;
 use std::fmt::Write as _;
 
 use common::{
-    answering, block, drained_with, initialise, poll, session_of, swi_number, wimp_session, BLOCK,
-    LIST, MODULES, NAME, NOT_HERE, NULLS_MASKED, SENDS_MOST, TASK, VERSION,
+    answering, block, drained_with, initialise, memory_limit, poll, refusal, session_of, slot_size,
+    slots, swi_number, wimp_session, BLOCK, FIRST_NEXT, LIST, MODULES, NAME, NOT_HERE,
+    NULLS_MASKED, SENDS_MOST, TASK, VERSION,
 };
 use tairix_fscopy::fixture::Tree;
 use tairix_riscos_filing::session::{application_slot_of, command, Session, DISC, SLOT_BYTES};
 use tairix_riscos_kernel::context::{ContextError, ContextId};
 use tairix_riscos_kernel::desktop::error_box::Category;
+use tairix_riscos_kernel::memory::layout::APPLICATION;
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::os::{Ended, Fail, Outcome, Regs, Unwind, Wait};
 use tairix_riscos_kernel::swi::{task_manager, wimp};
@@ -146,11 +148,11 @@ fn end_changes_a_task_s_slot_to_whole_pages_with_its_stack_moved_first() {
     }
 }
 
-/// `END=` below the variables is refused with error 11; and for a program
-/// that is no task the Wimp leaves the slot, so `HIMEM` stays where it was,
-/// as recorded on RISC OS 5.
+/// `END=` below the variables is refused with error 11; and outside the
+/// desktop, for a program that is no task, the Wimp leaves the slot, so
+/// `HIMEM` stays where it was, as recorded on RISC OS 5.
 #[test]
-fn end_below_the_variables_is_refused_and_a_program_that_is_no_task_keeps_its_slot() {
+fn end_below_the_variables_is_refused_and_outside_the_desktop_a_program_keeps_its_slot() {
     let mut s = wimp_session();
     let program = "A%=HIMEM:END=&139EA:IF HIMEM<>A% THEN QUIT 1\n\
                    ON ERROR QUIT ERR\nEND=&8001\nQUIT 0";
@@ -158,6 +160,21 @@ fn end_below_the_variables_is_refused_and_a_program_that_is_no_task_keeps_its_sl
         common::basic(&mut s, program, 1 << 24),
         Outcome::Ended(Ended::Exit { code: 11 })
     );
+}
+
+/// In the desktop `END=` grows the slot of a program that is no task yet,
+/// as a program raises the memory it needs before it starts its task.
+#[test]
+fn in_the_desktop_end_grows_the_slot_of_a_program_that_is_no_task() {
+    let mut s = wimp_session();
+    s.kernel.os().launch_context().expect("a context");
+    application_slot_of(&mut s.kernel, FIRST_NEXT, Bits::Bit32);
+    let program = "A%=HIMEM:END=A%+&1000:IF HIMEM<>A%+&1000 THEN QUIT 1\nQUIT 0";
+    assert_eq!(
+        common::basic(&mut s, program, 1 << 24),
+        Outcome::Ended(Ended::Exit { code: 0 })
+    );
+    assert_eq!(slots(&mut s)[0], FIRST_NEXT + 0x1000);
 }
 
 /// A task's code in User mode storing a pixel straight into the screen's
@@ -250,11 +267,105 @@ fn a_new_task_is_told_of_itself_then_of_its_slot() {
     assert_eq!(reason, USER_MESSAGE);
     assert_eq!(
         [words[0], words[1], words[4], words[5], words[6]],
-        [28, task, SLOT_SIZE, slot, 0x10_0000],
+        [28, task, SLOT_SIZE, slot, FIRST_NEXT],
         "the current and next slots"
     );
     assert_ne!(words[2], 0, "a reference");
     assert_eq!(drained(&mut s), Vec::<u32>::new(), "then nothing");
+}
+
+/// In the desktop a program that is no task changes its own slot, and
+/// `Wimp_SlotSize` gives the free pool as it stood before the call, as
+/// RISC OS 5.30 answered a program `*Desktop` started.
+#[test]
+fn in_the_desktop_a_program_that_is_no_task_changes_its_own_slot() {
+    let mut s = wimp_session();
+    s.kernel.os().launch_context().expect("a context");
+    application_slot_of(&mut s.kernel, FIRST_NEXT, Bits::Bit32);
+    let [current, next, free] = slots(&mut s);
+    assert_eq!(current, FIRST_NEXT);
+    assert_eq!(
+        slot_size(&mut s, FIRST_NEXT + 0x1000, u32::MAX),
+        [FIRST_NEXT + 0x1000, next, free],
+        "the pool as it was"
+    );
+    assert_eq!(slots(&mut s)[2], free - 0x1000);
+    assert_eq!(memory_limit(&mut s), APPLICATION + FIRST_NEXT + 0x1000);
+    assert_eq!(
+        slot_size(&mut s, FIRST_NEXT, u32::MAX),
+        [FIRST_NEXT, next, free - 0x1000]
+    );
+    assert_eq!(slots(&mut s)[2], free);
+    assert_eq!(
+        slot_size(&mut s, FIRST_NEXT + 0x3000, 0x2000),
+        [FIRST_NEXT + 0x3000, 0x2000, free]
+    );
+    assert_eq!(slots(&mut s)[2], free - 0x3000);
+}
+
+/// A task's own change gives the pool as it stood before it too.
+#[test]
+fn a_task_s_slot_size_gives_the_free_pool_as_it_was_before_the_change() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let [current, next, free] = slots(&mut s);
+    assert_eq!(
+        slot_size(&mut s, current + 0x1000, u32::MAX),
+        [current + 0x1000, next, free]
+    );
+    assert_eq!(slots(&mut s)[2], free - 0x1000);
+}
+
+/// What a program that is no task does to its slot is told to no task, as
+/// RISC OS 5.30 told none to a task polling throughout.
+#[test]
+fn a_change_a_program_that_is_no_task_makes_to_its_slot_is_told_to_no_task() {
+    let mut s = wimp_session();
+    let watching = s.kernel.os().context();
+    initialise(&mut s, "Watch", Some(&[SLOT_SIZE]));
+    drained(&mut s);
+    s.kernel.os().launch_context().expect("a context");
+    application_slot_of(&mut s.kernel, FIRST_NEXT, Bits::Bit32);
+    assert_eq!(
+        slot_size(&mut s, FIRST_NEXT + 0x1000, u32::MAX)[0],
+        FIRST_NEXT + 0x1000
+    );
+    command(&mut s.kernel.os(), "WimpSlot -min 2M").expect("grown");
+    assert_eq!(slots(&mut s)[0], 0x20_0000);
+    s.kernel
+        .os()
+        .end_context(watching)
+        .expect("the watcher again");
+    assert_eq!(drained(&mut s), Vec::<u32>::new(), "nothing told");
+}
+
+/// In the desktop `*WimpSlot` grows the slot to `-min` and shrinks it to
+/// `-max`, as RISC OS 5.30 did for an application's `!Run` file.
+#[test]
+fn in_the_desktop_wimp_slot_grows_the_slot_to_min_and_shrinks_it_to_max() {
+    let mut s = wimp_session();
+    s.kernel.os().launch_context().expect("a context");
+    application_slot_of(&mut s.kernel, FIRST_NEXT, Bits::Bit32);
+    command(&mut s.kernel.os(), "WimpSlot -min 64K -max 64K").expect("shrunk");
+    assert_eq!(slots(&mut s)[0], 0x1_0000);
+    assert_eq!(memory_limit(&mut s), APPLICATION + 0x1_0000);
+    command(&mut s.kernel.os(), "WimpSlot -min 2M").expect("grown");
+    assert_eq!(slots(&mut s)[0], 0x20_0000);
+    assert_eq!(memory_limit(&mut s), APPLICATION + 0x20_0000);
+}
+
+/// A `-min` the free pool cannot meet is refused, the slot left as it was.
+#[test]
+fn in_the_desktop_wimp_slot_refuses_a_min_the_free_pool_cannot_meet() {
+    let mut s = wimp_session();
+    s.kernel.os().launch_context().expect("a context");
+    application_slot_of(&mut s.kernel, FIRST_NEXT, Bits::Bit32);
+    let mut os = s.kernel.os();
+    let Err(Fail::Error(block)) = command(&mut os, "WimpSlot -min 1G") else {
+        panic!("refused");
+    };
+    assert_eq!(os.read_word(block).expect("its number"), 0x1C1);
+    assert_eq!(slots(&mut s)[0], FIRST_NEXT);
 }
 
 #[test]
@@ -493,6 +604,8 @@ struct Desk {
     log: u32,
     lives: Vec<Live>,
     next: usize,
+    /// The numbers of the errors started programs ended with, in turn.
+    failures: Vec<u32>,
 }
 
 impl Desk {
@@ -513,6 +626,7 @@ impl Desk {
             log,
             lives: Vec::new(),
             next: 0,
+            failures: Vec::new(),
         }
     }
 
@@ -601,6 +715,7 @@ impl Desk {
         if let Ended::Error { number, block } = ended {
             let text = os.read_zstring(block + 4, 252).expect("its text");
             os.start_failed(context, number, &text);
+            self.failures.push(number);
         }
         let next = self
             .lives
@@ -1910,6 +2025,52 @@ fn filer_action_asks_before_each_object_where_it_confirms() {
     );
 }
 
+/// The leaves each of [`OVERFILLING_CLIENT`]'s selections carries.
+const SELECTED_LEAVES: u32 = 116;
+/// A task that sends `Filer_Action` selections of [`SELECTED_LEAVES`]
+/// leaves until a send fails, logging how many it sent.
+const OVERFILLING_CLIENT: &str = "\
+DIM B% 256,M% 256,S% 4:S%!0=0
+SYS\"Wimp_Initialise\",310,&4B534154,\"Client\",S% TO ,H%
+SYS\"Wimp_StartTask\",\"Filer_Action\" TO F%:PROClog(1,1,F%,0)
+M%!0=256:M%!12=0:M%!16=&404
+FOR I%=20 TO 250 STEP 2:M%?I%=97:M%?(I%+1)=32:NEXT:M%!252=0
+N%=0
+REPEAT:SYS\"XWimp_SendMessage\",17,M%,F% TO ;V%:N%+=1
+IF (V% AND 1)=0 THEN SYS\"Wimp_Poll\",0,B%
+UNTIL (V% AND 1)<>0 OR N%>1000
+PROClog(1,2,N%,0)
+SYS\"Wimp_CloseDown\",H%,&4B534154
+END
+";
+
+/// Told more leaves than it keeps, `Filer_Action` fails with no memory for
+/// them and ends with that error, nothing having called the routine it met
+/// it in.
+#[test]
+fn filer_action_told_more_leaves_than_it_keeps_ends_with_its_error() {
+    let mut desk = Desk::new();
+    desk.start(OVERFILLING_CLIENT);
+    desk.run();
+    assert!(desk.all_over());
+    let log = desk.log();
+    assert_eq!(log.len(), 2, "{log:?}");
+    let sent = log[1].2;
+    assert_eq!(
+        sent,
+        ((1 << 16) + 1_u32).div_ceil(SELECTED_LEAVES) + 1,
+        "the sends it took, its bound passed in the last, then the one to a task gone"
+    );
+    let expected = {
+        let mut os = desk.s.kernel.os();
+        let Fail::Error(block) = os.no_memory() else {
+            panic!("an error");
+        };
+        refusal(&mut os, block).0
+    };
+    assert_eq!(desk.failures, [expected]);
+}
+
 #[test]
 fn filer_action_stops_at_an_error_to_be_skipped() {
     let tree = action_disc();
@@ -2093,10 +2254,6 @@ fn a_task_adds_and_removes_the_messages_it_takes() {
     );
 }
 
-fn memory_limit(s: &mut Session) -> u32 {
-    swi_number(s, 0x10, &[]).expect("the environment").r[1]
-}
-
 #[test]
 fn a_task_s_slot_grows_and_shrinks_in_whole_pages_and_every_task_is_told() {
     let mut s = wimp_session();
@@ -2123,7 +2280,7 @@ fn a_task_s_slot_grows_and_shrinks_in_whole_pages_and_every_task_is_told() {
     let (reason, words) = poll(&mut s, NULLS_MASKED).expect("told");
     assert_eq!(
         (reason, words[1], words[4], words[5], words[6]),
-        (USER_MESSAGE, task, SLOT_SIZE, slot + 0x1_1000, 0x10_0000)
+        (USER_MESSAGE, task, SLOT_SIZE, slot + 0x1_1000, FIRST_NEXT)
     );
     swi_number(&mut s, wimp::SLOT_SIZE, &[u32::MAX, 0x9_0000]).expect("next set");
     assert_eq!(

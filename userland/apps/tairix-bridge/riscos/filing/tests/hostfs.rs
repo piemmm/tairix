@@ -404,6 +404,37 @@ fn a_directory_is_listed_and_its_objects_renamed_copied_and_wiped() {
     assert!(!tree.exists("/docs/Dir"));
 }
 
+/// Recorded on RISC OS 5.30's HostFS for a directory of three: read one at
+/// a time, each count and next offset; read ten at once, the same.
+#[test]
+fn a_listing_ends_only_with_a_read_that_finds_none_left() {
+    let tree = Tree::new()
+        .file("/d/F1", b"a")
+        .file("/d/F2", b"b")
+        .file("/d/F3", b"c");
+    let mut session = session(&tree, &[("/d", "D", true)]);
+    let mut os = session.kernel.os();
+    let dir = text(&mut os, b"HostFS:$");
+    let buffer = os.rma_claim(512).expect("room");
+    let mut steps = Vec::new();
+    let mut offset = 0;
+    while steps.len() < 6 {
+        let regs = call(&mut os, GBPB, &[10, dir, buffer, 1, offset, 512, 0]).expect("read");
+        steps.push((regs.r[3], regs.r[4]));
+        offset = regs.r[4];
+        if offset == u32::MAX {
+            break;
+        }
+    }
+    assert_eq!(steps, [(1, 1), (1, 2), (1, 3), (0, u32::MAX)]);
+    let regs = call(&mut os, GBPB, &[10, dir, buffer, 10, 0, 512, 0]).expect("read");
+    assert_eq!(
+        (regs.r[3], regs.r[4]),
+        (3, 3),
+        "the next offset, not the end"
+    );
+}
+
 #[test]
 fn hostfs_numbers_its_own_errors_beside_its_filing_system() {
     let tree = Tree::new().dir("/docs");

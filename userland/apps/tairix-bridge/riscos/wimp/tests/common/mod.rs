@@ -197,6 +197,28 @@ pub fn swi_number(s: &mut Session, number: u32, low: &[u32]) -> Result<Regs, u32
     swi(s, number, low).map_err(|(number, _)| number)
 }
 
+/// The slot the next application is given until one is set.
+pub const FIRST_NEXT: u32 = 0x10_0000;
+
+/// The memory limit, as `OS_GetEnv` gives it.
+pub fn memory_limit(s: &mut Session) -> u32 {
+    swi(s, tairix_riscos_kernel::swi::os::GET_ENV, &[])
+        .expect("the environment")
+        .r[1]
+}
+
+/// What `Wimp_SlotSize` answers asked for `current` and `next`, each
+/// `u32::MAX` to leave it: the current slot, the next and the free pool.
+pub fn slot_size(s: &mut Session, current: u32, next: u32) -> [u32; 3] {
+    let regs = swi(s, wimp::SLOT_SIZE, &[current, next]).expect("answered");
+    [regs.r[0], regs.r[1], regs.r[2]]
+}
+
+/// [`slot_size`] with nothing asked.
+pub fn slots(s: &mut Session) -> [u32; 3] {
+    slot_size(s, u32::MAX, u32::MAX)
+}
+
 /// A task of the host's context named `name` taking `list`'s messages, R3 0
 /// for none: its handle.
 pub fn initialise(s: &mut Session, name: &str, list: Option<&[u32]>) -> u32 {

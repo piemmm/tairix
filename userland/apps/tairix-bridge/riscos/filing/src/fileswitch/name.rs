@@ -1062,8 +1062,7 @@ fn candidates(os: &mut Os<'_>, parsed: Parsed, search: Search<'_>) -> Result<Vec
     Ok(tries)
 }
 
-/// Each comma-separated element of `elements` before `rest`, parsed into
-/// `tries`.
+/// Each element of path `elements` before `rest`, parsed into `tries`.
 fn expand(
     os: &mut Os<'_>,
     elements: &[u8],
@@ -1071,12 +1070,13 @@ fn expand(
     depth: u32,
     tries: &mut Vec<Parsed>,
 ) -> Result<(), Fail> {
-    for element in elements.split(|&b| b == b',') {
+    for element in tairix_obey::vars::path_elements(elements) {
+        let longest = element.size_hint().1.unwrap_or(0);
         let mut name = Vec::new();
-        if name.try_reserve(element.len() + rest.len()).is_err() {
+        if name.try_reserve(longest + rest.len()).is_err() {
             return Err(os.no_memory());
         }
-        name.extend_from_slice(element);
+        name.extend(element);
         name.extend_from_slice(rest);
         // Read expanded already, a path's elements are not expanded again.
         let parsed = parse(os, &name, Unknown::Refused)?;

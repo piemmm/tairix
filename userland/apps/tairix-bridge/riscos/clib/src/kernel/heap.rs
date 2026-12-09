@@ -3,9 +3,10 @@
 //! bumped from one pointer and never given back; and the allocators and
 //! slot-extension procedure a client registers.
 //!
-//! Outside the desktop the heap ends where `_kernel_init` was told the
-//! workspace does, and the registered procedure is not asked: a request past
-//! the end gets what is left.
+//! The heap ends where `_kernel_init` was told the workspace does, and the
+//! registered procedure is not asked: a request past the end gets what is
+//! left, in the desktop as outside it, as RISC OS 5.30's library was
+//! recorded doing for a task and for a program that is none.
 
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 

@@ -556,6 +556,18 @@ impl Os<'_> {
         self.call_vector(vectors::ERROR, &mut regs, Entry::Supervisor)
     }
 
+    /// The error at `block` met by code entered as the program rather than
+    /// called, which has no caller to give it back to: raised as
+    /// [`Self::raise`] raises it, the program exiting with return code 0
+    /// where an `ErrorV` claimant swallows it.
+    pub fn raise_or_exit(&mut self, block: u32) -> Unwind {
+        if let Err(unwind) = self.raise(block) {
+            return unwind;
+        }
+        self.world.env.return_code = 0;
+        self.enter_exit_handler(0, 0)
+    }
+
     /// `ErrorV`'s default claimant: the error copied into the error handler's
     /// buffer, redirection ended as RISC OS 5 ends it, so the handler reports
     /// to the screen, the privileged stacks emptied, and the handler entered
@@ -813,14 +825,20 @@ impl Os<'_> {
             }
             return Err(self.error(RC_EXCEEDED));
         }
+        Err(Fail::Unwind(self.enter_exit_handler(regs.r[1], code)))
+    }
+
+    /// The exit handler entered as `OS_Exit` enters it: R1 `abex`, R2 the
+    /// return code `code`.
+    fn enter_exit_handler(&mut self, abex: u32, code: u32) -> Unwind {
         let slot = self.world.env.slot(EXIT);
         self.world.env.set_active_object(slot.address);
         let mut registers = [0; 13];
-        registers[1] = regs.r[1];
+        registers[1] = abex;
         registers[2] = code;
         registers[12] = slot.workspace;
         let transfer = self.user_transfer(slot, registers);
-        Err(Fail::Unwind(self.transfer(transfer)))
+        self.transfer(transfer)
     }
 
     /// The exit handler's default: the program is over.

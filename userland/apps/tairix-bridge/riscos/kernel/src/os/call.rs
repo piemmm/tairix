@@ -183,6 +183,7 @@ pub enum Ended {
 
 /// Why control leaves the code running and never returns to it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[must_use = "control has left the code running: the unwind must be taken"]
 pub enum Unwind {
     /// To the guest code the kernel's pending transfer names.
     Transfer,
@@ -245,26 +246,34 @@ impl Os<'_> {
         self.world.desktop.screen = screen;
     }
 
-    /// The current context's screen made the desktop's, as a Wimp task's
-    /// context has it, or, for `false`, its task gone:
+    /// The current context's screen made the desktop's:
     /// [`crate::output::VduDrivers::desktop`].
     ///
     /// # Errors
     ///
     /// What the mode change gives.
-    pub fn show_desktop(&mut self, task: bool) -> Result<(), super::Fail> {
-        let screen = task.then_some(self.world.desktop.screen);
+    pub fn show_desktop(&mut self) -> Result<(), super::Fail> {
+        let screen = self.world.desktop.screen;
         match self.world.vdu {
             Some(vdu) => (vdu.desktop)(self, screen),
             None => Ok(()),
         }
     }
 
-    /// The current context's screen out of sight until it is next written
-    /// to: [`crate::output::VduDrivers::hide`].
-    pub fn hide_screen(&mut self) {
-        if let Some(vdu) = self.world.vdu {
-            (vdu.hide)(self);
+    /// The current context given a command window opening in `colours`, or
+    /// its window closed for none:
+    /// [`crate::output::VduDrivers::command_window`].
+    ///
+    /// # Errors
+    ///
+    /// What making the screen the desktop's gives.
+    pub fn give_command_window(
+        &mut self,
+        colours: Option<crate::output::CommandColours>,
+    ) -> Result<(), super::Fail> {
+        match self.world.vdu {
+            Some(vdu) => (vdu.command_window)(self, colours),
+            None => Ok(()),
         }
     }
 

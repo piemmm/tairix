@@ -7,7 +7,7 @@
 
 use alloc::vec::Vec;
 
-use tairix_collections::BitVec;
+use tairix_collections::{BitVec, OrderedMap};
 use tairix_riscos_kernel::desktop::wimp::handle;
 use tairix_riscos_kernel::desktop::{coord, held, DesktopScreen, Furniture, OPEN_MOST};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
@@ -39,16 +39,18 @@ pub(crate) mod at {
 /// session keep.
 pub(crate) const ICONS_MOST: usize = 4096;
 
-/// What a handle is marked with, above its slot and the slot's count of
-/// windows; bit 0 set, so it is never a task's.
-const HANDLE_MARK: u32 = 0x2000_0001;
-/// The bits of a handle its mark takes.
-const MARK_BITS: u32 = 0xF000_0001;
-/// The icon bar's handle: a window's mark with no slot, so no window has it.
-pub(crate) const BAR: u32 = HANDLE_MARK;
-const GENERATIONS: u32 = 0xFFF;
-/// The most windows at once: what a handle's slot bits hold.
+/// The icon bar's handle: odd, as a window's is, and a byte past no block
+/// the RMA gives, its address the RMA heap's own header or outside it.
+pub(crate) const BAR: u32 = 0x2000_0001;
+/// The most windows at once: a containment bound on what tasks may make
+/// the session keep.
 const SLOTS_MOST: usize = 0x7FFE;
+/// What a window's record in the RMA starts with, a byte below its handle,
+/// as RISC OS 5.30's does: the word "Wind", then its task's number.
+const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"Wind");
+/// The words of the record written: the rest of the block is the charge
+/// for the window's definition.
+const RECORD_WORDS: usize = 4;
 
 /// Open where it already stands in the stack.
 const IN_PLACE: u32 = u32::MAX - 2;
@@ -110,25 +112,56 @@ pub(crate) struct Window {
     /// The desktop's number of the latest open asked of it its task has
     /// answered: polled again after being given.
     pub(crate) answered: u32,
-    /// The block of the RMA its definition and icons are charged to, as a
+    /// The blocks of the RMA its definition and icons are charged to, as a
     /// RISC OS Wimp keeps them there: a task holds no more of them than the
     /// RMA has room for.
     pub(crate) workspace: Workspace,
 }
 
-/// A window's charge to the RMA: the block, and how many icons it has room
-/// for.
+/// A window's charge to the RMA: its record and definition, a block that
+/// never moves, a byte below its handle; and the block its icons take,
+/// none while it has room for none, and how many it has room for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Workspace {
-    pub(crate) block: u32,
+    pub(crate) record: u32,
+    pub(crate) icons_at: Option<u32>,
     pub(crate) icons: usize,
 }
 
 impl Workspace {
-    /// The bytes a window with room for `icons` icons is charged: at most
-    /// [`ICONS_MOST`], so the sum stays far inside a word.
-    pub(crate) fn bytes(icons: usize) -> u32 {
-        DEFINITION + crate::len32(icons) * crate::icon::BYTES
+    /// A window's charge for room for `icons` icons, claimed.
+    ///
+    /// # Errors
+    ///
+    /// The RMA's refusal.
+    fn claim(os: &mut Os<'_>, icons: usize) -> Result<Self, Fail> {
+        let record = os.rma_claim(DEFINITION)?;
+        if icons == 0 {
+            return Ok(Self {
+                record,
+                icons_at: None,
+                icons,
+            });
+        }
+        match os.rma_claim(crate::len32(icons) * crate::icon::BYTES) {
+            Ok(block) => Ok(Self {
+                record,
+                icons_at: Some(block),
+                icons,
+            }),
+            Err(fail) => {
+                os.free_rma_quietly(record);
+                Err(fail)
+            }
+        }
+    }
+
+    /// Its blocks given back.
+    pub(crate) fn free(self, os: &mut Os<'_>) {
+        os.free_rma_quietly(self.record);
+        if let Some(block) = self.icons_at {
+            os.free_rma_quietly(block);
+        }
     }
 }
 
@@ -329,14 +362,11 @@ impl Definition {
     }
 }
 
-struct Slot {
-    generation: u32,
-    window: Option<Window>,
-}
-
 /// Every window, and the stack of those open, the frontmost first.
 pub(crate) struct Windows {
-    slots: Vec<Slot>,
+    slots: Vec<Option<Window>>,
+    /// Each window's slot, by handle.
+    handles: OrderedMap<u32, usize>,
     /// No slot below this one is free, so a new window's search starts here.
     first_free: usize,
     stack: Vec<u32>,
@@ -348,6 +378,7 @@ impl Windows {
     pub(crate) const fn new() -> Self {
         Self {
             slots: Vec::new(),
+            handles: OrderedMap::new(),
             first_free: 0,
             stack: Vec::new(),
             generation: 0,
@@ -364,32 +395,20 @@ impl Windows {
     }
 
     pub(crate) fn all_mut(&mut self) -> impl Iterator<Item = &mut Window> {
-        self.slots
-            .iter_mut()
-            .filter_map(|slot| slot.window.as_mut())
+        self.slots.iter_mut().filter_map(Option::as_mut)
     }
 
-    fn index_of(handle: u32) -> Option<usize> {
-        if handle & MARK_BITS != HANDLE_MARK {
-            return None;
-        }
-        ((handle & 0xFFFF) >> 1)
-            .checked_sub(1)
-            .map(|index| index as usize)
+    fn index_of(&self, handle: u32) -> Option<usize> {
+        self.handles.get(&handle).copied()
     }
 
     pub(crate) fn get(&self, handle: u32) -> Option<&Window> {
-        let slot = self.slots.get(Self::index_of(handle)?)?;
-        slot.window
-            .as_ref()
-            .filter(|window| window.handle == handle)
+        self.slots.get(self.index_of(handle)?)?.as_ref()
     }
 
     pub(crate) fn get_mut(&mut self, handle: u32) -> Option<&mut Window> {
-        let slot = self.slots.get_mut(Self::index_of(handle)?)?;
-        slot.window
-            .as_mut()
-            .filter(|window| window.handle == handle)
+        let index = self.index_of(handle)?;
+        self.slots.get_mut(index)?.as_mut()
     }
 
     /// The open windows, the frontmost first.
@@ -399,7 +418,7 @@ impl Windows {
 
     /// Every window.
     pub(crate) fn all(&self) -> impl Iterator<Item = &Window> {
-        self.slots.iter().filter_map(|slot| slot.window.as_ref())
+        self.slots.iter().filter_map(Option::as_ref)
     }
 
     /// The handles of `owner`'s windows onto `out`: false where there is no
@@ -410,31 +429,29 @@ impl Windows {
             .all(|window| tairix_util::fallible::push(out, window.handle))
     }
 
-    /// `window` kept: its handle, none where there is no room.
-    fn add(&mut self, mut window: Window) -> Option<u32> {
+    /// `window` kept, its record the RMA block at `record`: its handle, a
+    /// byte above the record as RISC OS 5.30's is; none where there is no
+    /// room.
+    fn add(&mut self, mut window: Window, record: u32) -> Option<u32> {
         let after = self
             .slots
             .iter()
             .skip(self.first_free)
-            .position(|slot| slot.window.is_none());
+            .position(Option::is_none);
         let index = match after {
             Some(after) => self.first_free + after,
             None if self.slots.len() < SLOTS_MOST => {
                 self.slots.try_reserve(1).ok()?;
-                self.slots.push(Slot {
-                    generation: 0,
-                    window: None,
-                });
+                self.slots.push(None);
                 self.slots.len() - 1
             }
             None => return None,
         };
+        let handle = record.checked_add(1)?;
+        self.handles.try_insert(handle, index).ok()?;
         self.first_free = index + 1;
-        let slot = &mut self.slots[index];
-        slot.generation = (slot.generation + 1) & GENERATIONS;
-        let handle = HANDLE_MARK | slot.generation << 16 | (crate::len32(index) + 1) << 1;
         window.handle = handle;
-        slot.window = Some(window);
+        self.slots[index] = Some(window);
         Some(handle)
     }
 
@@ -693,13 +710,10 @@ pub(crate) fn create(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         let block = at + DEFINITION + crate::len32(n) * icon::BYTES;
         icons.push(icon::read(os, block)?);
     }
-    let workspace = Workspace {
-        block: os.rma_claim(Workspace::bytes(count))?,
-        icons: count,
-    };
+    let workspace = Workspace::claim(os, count)?;
     let made = made_window(os, &header, owner, icons, workspace);
     if made.is_err() {
-        os.free_rma_quietly(workspace.block);
+        workspace.free(os);
     }
     regs.r[0] = made?;
     Ok(())
@@ -766,12 +780,16 @@ fn made_window(
         answered: 0,
         workspace,
     };
+    let record = window.workspace.record;
+    let mut words = [0; RECORD_WORDS];
+    words[..2].copy_from_slice(&[RECORD_MAGIC, owner & 0xFFFF]);
+    os.write_words(record, &words)?;
     let made = crate::with(os, |wimp| {
         let windows = &mut wimp.windows;
         if windows.stack.try_reserve(1).is_err() {
             return None;
         }
-        windows.add(window)
+        windows.add(window, record)
     })?;
     made.ok_or_else(|| os.no_memory())
 }
@@ -1296,13 +1314,10 @@ pub(crate) fn remove(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
                 window.parent = None;
             }
         }
-        let index = Windows::index_of(handle)?;
-        let gone = windows
-            .slots
-            .get_mut(index)
-            .and_then(|slot| slot.window.take_if(|window| window.handle == handle))?;
+        let index = windows.handles.remove(&handle)?;
+        let gone = windows.slots.get_mut(index)?.take()?;
         windows.first_free = windows.first_free.min(index);
-        Some(((gone.surface, gone.workspace.block), orphans))
+        Some(((gone.surface, gone.workspace), orphans))
     })?;
     for orphan in orphans {
         crate::caret::forget(os, orphan)?;
@@ -1310,7 +1325,7 @@ pub(crate) fn remove(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
         sync(os, orphan, false)?;
     }
     let (surface, workspace) = held;
-    os.free_rma_quietly(workspace);
+    workspace.free(os);
     surface.map_or(Ok(()), |held| surface::release(os, held))
 }
 

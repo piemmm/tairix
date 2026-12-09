@@ -329,6 +329,96 @@ fn nested_obey_files_go_on_innermost_first() {
     );
 }
 
+/// The number of the error `line` gives run on its own.
+fn refused_line(os: &mut Os<'_>, line: &[u8]) -> u32 {
+    let outcome = command(os, line);
+    refusal(os, outcome)
+}
+
+#[test]
+fn a_line_that_fails_once_its_obey_file_goes_on_ends_it_with_that_error() {
+    let mut kernel = common::kernel();
+    session(&mut kernel, 0x1_0000);
+    let mut os = kernel.os();
+    let refused = refused_line(&mut os, b"NoSuchCommandAnywhere");
+    save(&mut os, b"RAM:$.Abs", 0xFF8, &EXITS).expect("saved");
+    save(
+        &mut os,
+        b"RAM:$.O",
+        0xFEB,
+        b"Run RAM:$.Abs\nNoSuchCommandAnywhere\nSet Probe$After 1\n",
+    )
+    .expect("saved");
+    let started = command(&mut os, b"Obey RAM:$.O");
+    assert!(
+        matches!(started, Err(Fail::Unwind(Unwind::Transfer))),
+        "{started:?}"
+    );
+    let ended = run_out(&mut kernel);
+    assert!(
+        matches!(ended, Outcome::Ended(Ended::Error { number, .. }) if number == refused),
+        "the line's own error: {ended:?}"
+    );
+    assert_eq!(variable(&mut kernel.os(), b"Probe$After"), None);
+}
+
+#[test]
+fn a_nested_obey_file_that_fails_once_it_goes_on_fails_the_line_that_ran_it() {
+    let mut kernel = common::kernel();
+    session(&mut kernel, 0x1_0000);
+    let mut os = kernel.os();
+    let refused = refused_line(&mut os, b"NoSuchCommandAnywhere");
+    save(&mut os, b"RAM:$.Abs", 0xFF8, &EXITS).expect("saved");
+    save(
+        &mut os,
+        b"RAM:$.Inner",
+        0xFEB,
+        b"Run RAM:$.Abs\nNoSuchCommandAnywhere\n",
+    )
+    .expect("saved");
+    save(
+        &mut os,
+        b"RAM:$.Outer",
+        0xFEB,
+        b"Obey RAM:$.Inner\nSet Probe$Outer 1\n",
+    )
+    .expect("saved");
+    let started = command(&mut os, b"Obey RAM:$.Outer");
+    assert!(
+        matches!(started, Err(Fail::Unwind(Unwind::Transfer))),
+        "{started:?}"
+    );
+    let ended = run_out(&mut kernel);
+    assert!(
+        matches!(ended, Outcome::Ended(Ended::Error { number, .. }) if number == refused),
+        "the inner file's error, ending the outer: {ended:?}"
+    );
+    assert_eq!(variable(&mut kernel.os(), b"Probe$Outer"), None);
+}
+
+/// `Filer_Action` begun with no Window Manager to give it its slot: its
+/// start fails, and ends the program, as nothing called it.
+#[test]
+fn a_module_whose_start_fails_ends_the_program_with_that_error() {
+    let mut kernel = common::kernel();
+    session(&mut kernel, 0x1_0000);
+    let mut os = kernel.os();
+    let mut slot = Regs::default();
+    slot.r[..2].copy_from_slice(&[0x10_0000, u32::MAX]);
+    let asked = os.perform(X | tairix_riscos_kernel::swi::wimp::SLOT_SIZE, &mut slot);
+    let refused = refusal(&mut os, asked);
+    let started = command(&mut os, b"Filer_Action");
+    assert!(
+        matches!(started, Err(Fail::Unwind(Unwind::Transfer))),
+        "{started:?}"
+    );
+    let ended = run_out(&mut kernel);
+    assert!(
+        matches!(ended, Outcome::Ended(Ended::Error { number, .. }) if number == refused),
+        "its start's error: {ended:?}"
+    );
+}
+
 #[test]
 fn a_program_that_fails_ends_the_scripts_it_was_started_from() {
     let mut kernel = common::kernel();
@@ -386,5 +476,65 @@ fn a_program_that_fails_ends_the_scripts_it_was_started_from() {
         variable(&mut os, b"Probe$After"),
         None,
         "the ended file never went on"
+    );
+    command(&mut os, b"Delete RAM:$.O").expect("the ended file let go");
+}
+
+/// An Absolute that installs an exit handler of its own, obeys `RAM:$.B`,
+/// puts the handler it replaced back, then exits.
+const OBEYS_UNDER_ITS_OWN_EXIT_HANDLER: [u32; 23] = [
+    0xE3A0_000B, // MOV r0, #11
+    0xE28F_103C, // ADR r1, its handler
+    0xE3A0_2000,
+    0xE3A0_3000,
+    0xEF02_0040, // XOS_ChangeEnvironment
+    0xE28F_4034, // ADR r4, saved
+    0xE884_000E, // STMIA r4, {r1-r3}
+    0xE28F_0038, // ADR r0, the command
+    0xEF02_0005, // XOS_CLI
+    0xE3A0_000B,
+    0xE28F_4020, // ADR r4, saved
+    0xE894_000E, // LDMIA r4, {r1-r3}
+    0xEF02_0040,
+    0xE3A0_0000,
+    0xE3A0_1000,
+    0xE3A0_2000,
+    0xEF00_0011, // OS_Exit
+    0xE1A0_0000,
+    0xEF00_0011, // its handler
+    0xE1A0_0000,
+    0,
+    0,
+    0,
+];
+
+#[test]
+fn a_file_a_program_obeys_under_its_own_exit_handler_leaves_the_file_that_ran_it_waiting() {
+    let mut kernel = common::kernel();
+    session(&mut kernel, 0x1_0000);
+    let mut os = kernel.os();
+    let mut program: Vec<u8> = OBEYS_UNDER_ITS_OWN_EXIT_HANDLER
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    program.extend_from_slice(b"Obey RAM:$.B\0");
+    save(&mut os, b"RAM:$.P", 0xFF8, &program).expect("saved");
+    save(&mut os, b"RAM:$.B", 0xFEB, b"Set Probe$B 1\n").expect("saved");
+    save(&mut os, b"RAM:$.A", 0xFEB, b"Run RAM:$.P\nSet Probe$A 1\n").expect("saved");
+    let started = command(&mut os, b"Obey RAM:$.A");
+    assert!(
+        matches!(started, Err(Fail::Unwind(Unwind::Transfer))),
+        "{started:?}"
+    );
+    assert_eq!(
+        run_out(&mut kernel),
+        Outcome::Ended(Ended::Exit { code: 0 })
+    );
+    let mut os = kernel.os();
+    assert_eq!(variable(&mut os, b"Probe$B").as_deref(), Some(&b"1"[..]));
+    assert_eq!(
+        variable(&mut os, b"Probe$A").as_deref(),
+        Some(&b"1"[..]),
+        "the file that ran the program went on once it exited"
     );
 }

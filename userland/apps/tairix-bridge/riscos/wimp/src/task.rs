@@ -79,6 +79,8 @@ pub(crate) struct Task {
     /// The window and the desktop's number of the open it was last asked,
     /// answered once it polls again.
     pub(crate) answering: Option<(u32, u32)>,
+    /// It has polled.
+    pub(crate) polled: bool,
 }
 
 /// What a task is made with beyond its context and list: the version it
@@ -337,6 +339,7 @@ impl Tasks {
             returned_at: 0,
             screen: None,
             answering: None,
+            polled: false,
         });
         Some(handle)
     }
@@ -472,7 +475,7 @@ fn admitted(
     };
     if let Err(fail) = crate::commandwindow::forget(os)
         .and_then(|()| os.hold_context_extension(TaskOf::Task(handle), ended))
-        .and_then(|()| os.show_desktop(true))
+        .and_then(|()| os.show_desktop())
     {
         close(os, handle)?;
         return Err(fail);
@@ -681,7 +684,6 @@ pub(crate) fn close_down(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     };
     if regs.r[1] != TASK || regs.r[0] == own {
         close(os, own)?;
-        os.show_desktop(false)?;
         crate::commandwindow::left(os)?;
     }
     Ok(())

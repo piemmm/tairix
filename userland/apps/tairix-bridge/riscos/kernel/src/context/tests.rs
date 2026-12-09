@@ -580,3 +580,20 @@ fn a_switch_and_an_end_take_no_room_from_the_host() {
     assert_eq!(ended, Ok(()));
     assert_eq!((switching.allocations, ending.allocations), (0, 0));
 }
+
+#[test]
+fn the_kernel_s_own_context_is_its_first_and_no_later_one_takes_its_name() {
+    let mut s = session();
+    let first = s.kernel.os().context();
+    assert!(s.kernel.os().in_kernel_context(), "the first");
+    let second = launched(&mut s, Bits::Bit32, SLOT_BYTES);
+    assert!(!s.kernel.os().in_kernel_context(), "a launched one");
+    switch(&mut s, first);
+    assert!(s.kernel.os().in_kernel_context(), "the first again");
+    s.kernel.os().end_context(second).expect("the first ended");
+    launched(&mut s, Bits::Bit32, SLOT_BYTES);
+    assert!(
+        !s.kernel.os().in_kernel_context(),
+        "one made in the first's room"
+    );
+}

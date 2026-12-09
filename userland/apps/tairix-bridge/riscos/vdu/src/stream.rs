@@ -90,9 +90,11 @@ pub(crate) enum Effect {
     Keys,
 }
 
-/// Takes bytes of the VDU stream.
+/// Takes bytes of the VDU stream, a command window waiting for its
+/// program's first output opened first and following the text window
+/// after.
 pub(crate) fn write(os: &mut Os<'_>, bytes: &[u8]) -> Result<(), Fail> {
-    crate::select::own_again(os)?;
+    crate::command::open(os)?;
     let mut rest = bytes;
     while !rest.is_empty() {
         let (used, effect) = with(os, |vdu, os| take(vdu, os, rest))?;
@@ -101,7 +103,7 @@ pub(crate) fn write(os: &mut Os<'_>, bytes: &[u8]) -> Result<(), Fail> {
             perform(os, effect)?;
         }
     }
-    Ok(())
+    crate::command::follow_text_window(os)
 }
 
 /// Whether a control sequence's parameters are part gathered.
@@ -112,7 +114,6 @@ pub(crate) fn queued(os: &mut Os<'_>) -> bool {
 /// The bytes the stream takes before one needs calling out for, and that
 /// call.
 fn take(vdu: &mut Vdu, os: &mut Os<'_>, bytes: &[u8]) -> Result<(usize, Option<Effect>), Fail> {
-    vdu.screen.hidden = false;
     for (i, &b) in bytes.iter().enumerate() {
         let waiting = os.byte_var(var::VDU_QUEUE);
         if waiting != 0 {

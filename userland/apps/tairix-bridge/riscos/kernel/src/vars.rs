@@ -630,6 +630,19 @@ impl Os<'_> {
         self.assign_variable(name, Value::String(text), 0)
     }
 
+    /// Sets a string variable to `text` GSTrans'd, as `OS_SetVarVal` sets one
+    /// of type 0, from the kernel's or a built-in module's own code.
+    ///
+    /// # Errors
+    ///
+    /// The error `OS_SetVarVal` gives for it.
+    pub fn set_translated_variable(&mut self, name: &[u8], text: &[u8]) -> Result<(), Fail> {
+        self.with_variables(0, |vars, budget| {
+            obey_vars::set(vars, name, Request::String(text), LONGEST, budget)
+        })
+        .map(drop)
+    }
+
     /// A variable's value read as a path variable is: a number in decimal, a
     /// macro expanded; none if no variable is called that.
     pub fn variable_text(&mut self, name: &[u8]) -> Result<Option<Vec<u8>>, Fail> {

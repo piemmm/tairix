@@ -7,6 +7,7 @@
 //! pointer the info reasons hand out stays good.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use tairix_collections::OrderedMap;
 use tairix_riscos_arm::mmu::PAGE_SIZE;
@@ -132,14 +133,27 @@ impl Os<'_> {
         most.map_err(|error| self.fail_area(error))
     }
 
-    /// Watches area `number`'s pages for the display: see
+    /// Watches area `number`'s pages holding `span` for the display: see
     /// [`crate::memory::Memory::watch_area_for_display`].
     ///
     /// # Errors
     ///
     /// The error `OS_DynamicArea` gives for the refusal.
-    pub fn watch_area_for_display(&mut self, number: u32) -> Result<(), Fail> {
-        match self.memory.watch_area_for_display(number) {
+    pub fn watch_area_for_display(&mut self, number: u32, span: Range<u32>) -> Result<(), Fail> {
+        match self.memory.watch_area_for_display(number, span) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.fail_area(error)),
+        }
+    }
+
+    /// The display no longer watching area `number`'s pages holding `span`:
+    /// see [`crate::memory::Memory::unwatch_area_for_display`].
+    ///
+    /// # Errors
+    ///
+    /// The error `OS_DynamicArea` gives for the refusal.
+    pub fn unwatch_area_for_display(&mut self, number: u32, span: Range<u32>) -> Result<(), Fail> {
+        match self.memory.unwatch_area_for_display(number, span) {
             Ok(()) => Ok(()),
             Err(error) => Err(self.fail_area(error)),
         }

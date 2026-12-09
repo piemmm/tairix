@@ -198,11 +198,8 @@ fn type_number(os: &mut Os<'_>, name: &[u8]) -> Result<u32, Fail> {
 /// then exits.
 pub(super) fn start(os: &mut Os<'_>, _regs: &mut Regs) -> Result<(), Fail> {
     let lines = super::with(os, |state: &mut State| state.walk.take())?.unwrap_or_default();
-    match script::run(os, Source::Made(lines), OnError::Stop) {
-        Ok(_) => script::exit(os),
-        Err(Fail::Error(block)) => script::raise(os, block),
-        Err(unwind) => Err(unwind),
-    }
+    script::run(os, Source::Made(lines), OnError::Stop)?;
+    script::exit(os)
 }
 
 #[cfg(test)]

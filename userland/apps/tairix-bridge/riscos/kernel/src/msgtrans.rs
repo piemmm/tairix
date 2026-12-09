@@ -122,7 +122,7 @@ const RECURSION: (u32, &[u8]) = (0xAC3, b"MessageTrans re-entered too deeply");
 /// "Buffer overflow", the global file's text.
 pub(crate) const BUFFER_OVERFLOW: Error = Error {
     number: 0x2C1,
-    token: "BufferOverflow",
+    token: "BufOFlo",
 };
 
 /// Its own messages, and the global file's, which the Messages module keeps.
@@ -500,13 +500,13 @@ impl Os<'_> {
             let Some(value) = self.variable_text(&variable)? else {
                 return Ok(None);
             };
-            for element in value.split(|&b| b == b',') {
-                let element = element.trim_ascii();
+            for element in tairix_obey::vars::path_elements(&value) {
+                let longest = element.size_hint().1.unwrap_or(0);
                 let mut whole = Vec::new();
                 whole
-                    .try_reserve_exact(element.len() + rest.len())
+                    .try_reserve_exact(longest + rest.len())
                     .map_err(|_| self.no_memory())?;
-                whole.extend_from_slice(element);
+                whole.extend(element);
                 whole.extend_from_slice(rest);
                 let Some(path) = resources_path(&whole) else {
                     return Ok(None);

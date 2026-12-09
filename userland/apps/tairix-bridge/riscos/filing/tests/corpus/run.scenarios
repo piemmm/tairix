@@ -1,7 +1,8 @@
 # Running files: the run and load actions RISC OS 5 starts with, *Run of each kind of
-# object, run actions, Obey and its parameters, Obey$Dir, and a Utility's entry,
-# on a RAM disc renamed so no name a ROM holds is shown. Each scenario leaves the
-# area empty and the variables it set unset.
+# object, run actions, Obey and its parameters, Obey$Dir, a Utility's entry, and
+# the spaces a path variable's elements hold, on a RAM disc renamed so no name a
+# ROM holds is shown. Each scenario leaves the area empty and the variables it
+# set unset.
 
 scenario run-actions
 block buf 64
@@ -446,6 +447,129 @@ show v
 call XOS_ChangeDynamicArea r0=5 r1=-&40000
 show r1 v
 
+scenario run-obey-names
+block buf 64
+block text 256
+block cmd 64
+call XOS_ChangeDynamicArea r0=5 r1=&40000
+show r1 v
+call XOS_CLI r0="RAM"
+show v
+call XOS_CLI r0="NameDisc :0 Probe"
+show v
+call XOS_File r0=8 r1="RAM:$.D"
+show v
+write $text w=&20746553 w=&626F7250 w=&69442465 w=&4F3C2072 w=&24796562 w=&3E726944 w=&0000000A
+call XOS_File r0=10 r1="RAM:$.D.Ob" r2=&FEB r4=$text r5=$text+&19
+show v
+write $text w=&7965624F w=&624F3C20 w=&44247965 w=&2E3E7269 w=&000A624F
+call XOS_File r0=10 r1="RAM:$.D.Outer" r2=&FEB r4=$text r5=$text+&13
+show v
+write $text w=&4D746553 w=&6F726361 w=&6F725020 w=&4D246562 w=&0A302520 w=&00000000
+call XOS_File r0=10 r1="RAM:$.D.Mac" r2=&FEB r4=$text r5=$text+&14
+show v
+call XOS_CLI r0="Set Probe$Var RAM:$.D"
+show v
+call XOS_CLI r0="Obey <Probe$Var>.Ob"
+show v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ReadVarVal r0="Probe$Dir" r1=$buf r2=64 r3=0 r4=0
+show r2 v
+show $buf:16
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ReadVarVal r0="Obey$Dir" r1=$buf r2=64 r3=0 r4=0
+show r2 v
+show $buf:16
+call XOS_CLI r0="Unset Probe$Dir"
+show v
+call XOS_CLI r0="Obey RAM:$.D.Outer"
+show v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ReadVarVal r0="Probe$Dir" r1=$buf r2=64 r3=0 r4=0
+show r2 v
+show $buf:16
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ReadVarVal r0="Obey$Dir" r1=$buf r2=64 r3=0 r4=0
+show r2 v
+show $buf:16
+call XOS_CLI r0="Unset Probe$Dir"
+show v
+call XOS_CLI r0="Obey RAM:$.<68>.Ob"
+show v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ReadVarVal r0="Probe$Dir" r1=$buf r2=64 r3=0 r4=0
+show r2 v
+show $buf:16
+call XOS_CLI r0="Unset Probe$Dir"
+show v
+call XOS_CLI r0="Set Probe$File RAM:$.D.Ob"
+show v
+call XOS_CLI r0="Obey <Probe$File>"
+show v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ReadVarVal r0="Probe$Dir" r1=$buf r2=64 r3=0 r4=0
+show r2 v
+show $buf:16
+call XOS_CLI r0="Unset Probe$Dir"
+show v
+call XOS_CLI r0="Set Obey$Dir Kept"
+show v
+write $cmd w=&7965624F w=&503C2220 w=&65626F72 w=&72615624 w=&624F2E3E w=&00000022
+call XOS_CLI r0=$cmd
+show v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ReadVarVal r0="Obey$Dir" r1=$buf r2=64 r3=0 r4=0
+show r2 v
+show $buf:16
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ReadVarVal r0="Probe$Dir" r1=$buf r2=64 r3=0 r4=0
+show r2 v
+show $buf:16
+call XOS_CLI r0="Obey -c -v RAM:$.D.Ob"
+show v
+call XOS_CLI r0="Obey -v -c RAM:$.D.Ob"
+show v
+call XOS_CLI r0="Obey -cv RAM:$.D.Ob"
+show v
+call XOS_CLI r0="Obey -c"
+show v
+call XOS_CLI r0="Obey -V RAM:$.D.Ob"
+show v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ReadVarVal r0="Probe$Dir" r1=$buf r2=64 r3=0 r4=0
+show r2 v
+show $buf:16
+call XOS_CLI r0="Unset Probe$Dir"
+show v
+call XOS_CLI r0="Obey -C RAM:$.D.Ob"
+show v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ReadVarVal r0="Probe$Dir" r1=$buf r2=64 r3=0 r4=0
+show r2 v
+show $buf:16
+call XOS_CLI r0="Obey RAM:$.D.Mac <Probe$Var> x"
+show v
+write $buf w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE w=&EEEEEEEE
+call XOS_ReadVarVal r0="Probe$M" r1=$buf r2=64 r3=0 r4=0
+show r2 v
+show $buf:16
+call XOS_CLI r0="Unset Probe$Dir"
+show v
+call XOS_CLI r0="Unset Probe$Var"
+show v
+call XOS_CLI r0="Unset Probe$File"
+show v
+call XOS_CLI r0="Unset Probe$M"
+show v
+call XOS_CLI r0="Unset Obey$Dir"
+show v
+call XOS_FSControl r0=27 r1="RAM:$.*" r3=3
+show v
+call XOS_CLI r0="NameDisc :0 RamDisc0"
+show v
+call XOS_ChangeDynamicArea r0=5 r1=-&40000
+show r1 v
+
 scenario run-objects
 block buf 64
 block text 256
@@ -523,6 +647,60 @@ show v
 call XOS_CLI r0="Unset Probe$Util"
 show v
 call XOS_CLI r0="Unset Obey$Dir"
+show v
+call XOS_FSControl r0=27 r1="RAM:$.*" r3=3
+show v
+call XOS_CLI r0="NameDisc :0 RamDisc0"
+show v
+call XOS_ChangeDynamicArea r0=5 r1=-&40000
+show r1 v
+
+scenario run-path-spaces
+block text 16
+call XOS_ChangeDynamicArea r0=5 r1=&40000
+show r1 v
+call XOS_CLI r0="RAM"
+show v
+call XOS_CLI r0="NameDisc :0 Probe"
+show v
+call XOS_File r0=8 r1="RAM:$.Lib"
+show v
+write $text w=&61746144
+call XOS_File r0=10 r1="RAM:$.Lib.Leaf" r2=&FFD r4=$text r5=$text+4
+show v
+call XOS_CLI r0="SetMacro Probe$Path RAM:$.Lib ."
+show v
+call XOS_File r0=17 r1="Probe:Leaf"
+show r0 v
+call XOS_CLI r0="Set Probe$Path RAM:$.Lib ."
+show v
+call XOS_File r0=17 r1="Probe:Leaf"
+show r0 v
+call XOS_CLI r0="Set Probe$Path RAM:$.L ib."
+show v
+call XOS_File r0=17 r1="Probe:Leaf"
+show r0 v
+call XOS_CLI r0="Set Probe$Path RAM:$. Lib."
+show v
+call XOS_File r0=17 r1="Probe:Leaf"
+show r0 v
+call XOS_CLI r0="Set Probe$Path RAM:$.None .,RAM:$.Lib."
+show v
+call XOS_File r0=17 r1="Probe:Leaf"
+show r0 v
+call XOS_SetVarVal r0="Probe$Path" r1=" RAM:$.Lib." r2=11 r3=0 r4=4
+show v
+call XOS_File r0=17 r1="Probe:Leaf"
+show r0 v
+call XOS_SetVarVal r0="Probe$Path" r1="RAM:$.Lib. " r2=11 r3=0 r4=4
+show v
+call XOS_File r0=17 r1="Probe:Leaf"
+show r0 v
+call XOS_SetVarVal r0="Probe$Path" r1="RAM:$.Lib.  ,RAM:$.None." r2=24 r3=0 r4=4
+show v
+call XOS_File r0=17 r1="Probe:Leaf"
+show r0 v
+call XOS_CLI r0="Unset Probe$Path"
 show v
 call XOS_FSControl r0=27 r1="RAM:$.*" r3=3
 show v

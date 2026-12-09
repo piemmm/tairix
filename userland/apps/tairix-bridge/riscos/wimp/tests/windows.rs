@@ -11,8 +11,13 @@ use common::{
     bar_session, block, drained_with, font_session, found, initialise, pixel, poll, surface, swi,
     swi_number, wimp_session, BLOCK,
 };
-use tairix_riscos_filing::session::{command, Session};
+use std::sync::LazyLock;
+
+use tairix_fscopy::fixture::Tree;
+use tairix_riscos_filing::session::{command, modules_with, Session, DISC};
 use tairix_riscos_kernel::desktop::DesktopScreen;
+use tairix_riscos_kernel::module::Builtin;
+use tairix_riscos_kernel::os::{Outcome, Wait};
 use tairix_riscos_kernel::swi::os::{
     PLOT, READ_MODE_VARIABLE, READ_POINT, READ_VDU_VARIABLES, SPRITE_OP, WRITE_C,
 };
@@ -100,6 +105,71 @@ fn create(s: &mut Session, flags: u32, icons: &[[u32; 8]]) -> u32 {
     swi(s, wimp::CREATE_WINDOW, &[0, DEFINITION])
         .expect("made")
         .r[0]
+}
+
+/// Where the program reading a window's record puts what it read.
+const READ_AT: u32 = 0x9800;
+/// The bytes of a window's definition, which its record's block holds.
+const RECORD_BYTES: usize = DEFINITION_WORDS * 4;
+
+/// A window's handle is a byte past its record in the RMA, as RISC OS 5.30
+/// gives one: "Wind" and its task's number there, and the bytes around it
+/// a program's own reads may reach, as a menu's tell its windows from its
+/// submenus by the word before them.
+#[test]
+fn a_window_s_handle_is_a_byte_past_a_record_a_program_may_read() {
+    let mut s = wimp_session();
+    let task = initialise(&mut s, "Records", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    assert_eq!(handle & 3, 1, "odd, never a task's");
+    // A block after its record, so the record's room cannot grow in place.
+    s.kernel.os().rma_claim(64).expect("a block after it");
+    let program = format!(
+        "H%=&{handle:X}:!&{READ_AT:X}=H%!-1:!&{:X}=H%!3:!&{:X}=H%!-4",
+        READ_AT + 4,
+        READ_AT + 8
+    );
+    assert_eq!(
+        common::basic(&mut s, &program, 1 << 20),
+        Outcome::Ended(tairix_riscos_kernel::os::Ended::Exit { code: 0 }),
+        "read through it as the program's own"
+    );
+    let read = |s: &mut Session| {
+        let mut read = [0; 2];
+        s.kernel
+            .os()
+            .read_words(READ_AT, &mut read)
+            .expect("what it read");
+        read
+    };
+    assert_eq!(read(&mut s), [u32::from_le_bytes(*b"Wind"), task & 0xFFFF]);
+    for n in 0..4 {
+        let mut block = vec![handle];
+        block.extend(text_icon(16 * n, -40));
+        s.kernel
+            .os()
+            .write_words(DEFINITION, &block)
+            .expect("the icon");
+        swi(&mut s, wimp::CREATE_ICON, &[0, DEFINITION]).expect("an icon");
+    }
+    // Whatever block a moved record left is taken and cleared.
+    for _ in 0..4 {
+        let mut os = s.kernel.os();
+        let bytes = u32::try_from(RECORD_BYTES).expect("small");
+        let taken = os.rma_claim(bytes).expect("a block");
+        os.write_bytes(taken, &[0; RECORD_BYTES]).expect("cleared");
+    }
+    s.kernel
+        .os()
+        .write_words(READ_AT, &[0, 0])
+        .expect("cleared");
+    let again = common::basic(&mut s, &program, 1 << 20);
+    assert!(matches!(again, Outcome::Ended(_)), "{again:?}");
+    assert_eq!(
+        read(&mut s),
+        [u32::from_le_bytes(*b"Wind"), task & 0xFFFF],
+        "where it was as its icons' room grew"
+    );
 }
 
 /// The numbers of the dynamic areas holding windows' surfaces.
@@ -1323,6 +1393,82 @@ fn a_window_that_redraws_itself_is_drawn_by_the_wimp_alone() {
         .count();
     assert!(inked > 20, "the icon's text in black: {inked} pixels");
     assert_eq!(pixel(&mut s, 12, 20), GREY, "and nothing beside it");
+}
+
+/// FileSwitch's modules, the VDU drivers', the Window Manager, the Font
+/// Manager and BASIC.
+static FONT_AND_BASIC: LazyLock<Vec<&'static Builtin>> = LazyLock::new(|| {
+    modules_with(&[
+        &tairix_riscos_vdu::MODULES,
+        &tairix_riscos_wimp::MODULES,
+        &tairix_riscos_font::MODULES,
+        &tairix_riscos_basic::MODULES,
+    ])
+});
+
+/// A session of [`FONT_AND_BASIC`] whose disc's `Fonts` and `More` each hold
+/// the `Messages` file a scan of `Font$Path` reads through HostFS, the path
+/// `Fonts` alone.
+fn font_files_session() -> Session {
+    let tree = Tree::new()
+        .dir(DISC)
+        .dir(&format!("{DISC}/Fonts"))
+        .file(&format!("{DISC}/Fonts/Messages"), b"Font_Probe:Probe\n")
+        .dir(&format!("{DISC}/More"))
+        .file(&format!("{DISC}/More/Messages"), b"Font_Probe:Probe\n");
+    let mut s = common::session_of(&FONT_AND_BASIC, Some(&tree));
+    s.serve_fonts(Box::new(tairix_riscos_font::build::square_faces));
+    command(
+        &mut s.kernel.os(),
+        "SetMacro Font$Path HostFS::Disc.$.Fonts.",
+    )
+    .expect("the path");
+    s
+}
+
+/// The desktop's face is found as the Wimp first draws a window's text in
+/// a poll, after the events queued before it, the Font Manager's scan
+/// reading a font directory's file through HostFS: work the poll never does
+/// again, so it still waits, as `!T1ToFont`'s did once its window opened.
+#[test]
+fn a_poll_whose_own_drawing_read_a_file_still_waits() {
+    let mut s = font_files_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED | AUTO_REDRAW, &[text_icon(10, -60)]);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    assert_eq!(
+        common::basic(
+            &mut s,
+            "REPEAT:SYS \"Wimp_Poll\",1,&9000:UNTIL FALSE",
+            1 << 24
+        ),
+        Outcome::Waiting(Wait::Wake { until: None })
+    );
+}
+
+/// A change of the desktop's text, followed as a poll begins, finds the
+/// face again through a scan of a new `Font$Path` that reads a file: the
+/// poll, with nothing to give a task taking only `Message_Quit`, waits.
+#[test]
+fn a_poll_that_found_the_desktop_s_face_again_through_a_file_still_waits() {
+    let mut s = font_files_session();
+    initialise(&mut s, "Probe", None);
+    drained_with(&mut s, NULLS_MASKED);
+    command(
+        &mut s.kernel.os(),
+        "SetMacro Font$Path HostFS::Disc.$.More.",
+    )
+    .expect("the path");
+    let shown = s.kernel.os().desktop_font();
+    let larger = tairix_riscos_kernel::desktop::DesktopFont {
+        size: Some(shown.size.unwrap_or(192) + 64),
+        ..shown
+    };
+    s.kernel.os().set_desktop_font(larger);
+    assert_eq!(
+        common::basic(&mut s, "SYS \"Wimp_Poll\",1,&9000", 1 << 24),
+        Outcome::Waiting(Wait::Wake { until: None })
+    );
 }
 
 #[test]

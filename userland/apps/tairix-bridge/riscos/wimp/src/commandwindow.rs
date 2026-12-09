@@ -1,15 +1,18 @@
 //! The command window (`plans/RISCOS-EMULATOR.md` §9.1), as RISC OS 5.30 was
-//! probed keeping one: a program the desktop starts writes into a window out
-//! of sight until its first output, and ends holding it, where it was used,
-//! with a prompt any key or click answers. `Wimp_CommandWindow` opens one
-//! with a title, marks one used, or closes one, with the prompt or without;
-//! `Wimp_Initialise` closes it unseen, and `Wimp_CloseDown` gives the
-//! program one again, untitled. A context's screen is its command window.
+//! probed keeping one: a program the desktop starts is in the desktop's
+//! mode from its first instruction and writes into a text window over the
+//! desktop's screen, out of sight until its first output, ending holding
+//! it, where it was used, with a prompt any key or click answers.
+//! `Wimp_CommandWindow` opens one with a title, marks one used, or closes
+//! one, with the prompt or without; `Wimp_Initialise` closes it unseen, its
+//! windows made the whole screen again where it was written to, and
+//! `Wimp_CloseDown` gives the program one again, untitled.
 
 use alloc::vec::Vec;
 
 use tairix_riscos_kernel::desktop::COMMAND_TITLE_MOST;
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
+use tairix_riscos_kernel::output::CommandColours;
 use tairix_riscos_kernel::swi::{wimp, X};
 use tairix_riscos_kernel::Epilogue;
 
@@ -22,6 +25,11 @@ const MARK: u32 = 1;
 const PROMPT: &str = "CommandPrompt";
 /// `OS_NewLine`'s characters, which the prompt starts with.
 const NEW_LINE: &[u8] = b"\n\r";
+/// The Wimp colours a command window's text is written in, on a background
+/// of the second: black on white.
+const COLOURS: [u32; 2] = [7, 0];
+/// `VDU 26`: both windows the whole screen.
+const WHOLE_SCREEN: &[u8] = &[26];
 
 /// A context's command window, held for the context once it first has one.
 struct CommandWindow {
@@ -82,9 +90,24 @@ fn used(os: &mut Os<'_>) -> bool {
 }
 
 /// The current context's command window let go unseen, as its program
-/// becomes a task, whose screen is the desktop's.
+/// becomes a task: where it was written to, its windows the whole screen
+/// again, as the Wimp leaves a task's to its first poll otherwise.
 pub(crate) fn forget(os: &mut Os<'_>) -> Result<(), Fail> {
-    shut(os).map(drop)
+    let written = open_window(os).is_some() && os.screen_shown();
+    if !shut(os)? {
+        return Ok(());
+    }
+    os.give_command_window(None)?;
+    if written {
+        os.write_text(WHOLE_SCREEN)?;
+    }
+    Ok(())
+}
+
+/// The current context's windows the whole screen, as a task's first poll
+/// leaves them.
+pub(crate) fn whole_screen(os: &mut Os<'_>) -> Result<(), Fail> {
+    os.write_text(WHOLE_SCREEN)
 }
 
 /// A command window, out of sight until written to, for the program a task
@@ -119,18 +142,12 @@ fn open(os: &mut Os<'_>, title: Vec<u8>) -> Result<(), Fail> {
         prompted: false,
     };
     os.hold_context_extension(window, |_, _| {})?;
-    out_of_sight(os)
-}
-
-/// The screen out of sight until it is next written to: a task's goes back
-/// to the desktop's mode then, any other's stays as it is.
-fn out_of_sight(os: &mut Os<'_>) -> Result<(), Fail> {
-    if crate::caller_task(os)?.is_some() {
-        os.show_desktop(false)
-    } else {
-        os.hide_screen();
-        Ok(())
-    }
+    let [text, background] = COLOURS;
+    let colours = CommandColours {
+        text: crate::colour::shown(os, text)?,
+        background: crate::colour::shown(os, background)?,
+    };
+    os.give_command_window(Some(colours))
 }
 
 /// The current context's command window closed, its own title given up:
@@ -154,12 +171,7 @@ fn close(os: &mut Os<'_>) -> Result<(), Fail> {
     if !shut(os)? {
         return Ok(());
     }
-    if crate::caller_task(os)?.is_some() {
-        os.show_desktop(true)
-    } else {
-        os.hide_screen();
-        Ok(())
-    }
+    os.give_command_window(None)
 }
 
 /// A used window's prompt printed once, then any key or click waited for,

@@ -49,7 +49,7 @@ fn a_wimp_task_s_screen_is_the_desktop_s_and_a_mode_its_own_could_hold_is_valid(
     session
         .kernel
         .os()
-        .show_desktop(true)
+        .show_desktop()
         .expect("the desktop's mode");
     let (_, held) = screen_area(&mut session);
     assert_eq!(
@@ -77,7 +77,7 @@ fn a_desktop_the_memory_cannot_hold_leaves_the_context_its_own_screen() {
         ..session.kernel.os().desktop_screen()
     };
     session.kernel.os().set_desktop_screen(huge);
-    assert!(session.kernel.os().show_desktop(true).is_err(), "refused");
+    assert!(session.kernel.os().show_desktop().is_err(), "refused");
     assert_eq!(mode(&mut session), configured, "its own mode");
     assert_eq!(screen_area(&mut session), (place, own), "its own memory");
     vdu(&mut session, b"A").expect("written");
@@ -136,12 +136,12 @@ fn as_many_contexts_as_a_session_holds_each_have_a_screen() {
 fn wimp_tasks_contexts_share_the_desktop_s_screen_which_the_last_to_go_gives_back() {
     let mut session = drivers(b"");
     let first = session.kernel.os().context();
-    session.kernel.os().show_desktop(true).expect("shown");
+    session.kernel.os().show_desktop().expect("shown");
     let (desktop, bytes) = screen_area(&mut session);
     assert_eq!(bytes, desktop_bytes(&mut session));
     common::write_words(&mut session, desktop, &[0x3333_3333]);
     let second = launched(&mut session);
-    session.kernel.os().show_desktop(true).expect("shown");
+    session.kernel.os().show_desktop().expect("shown");
     assert_eq!(
         screen_area(&mut session),
         (desktop, bytes),
@@ -259,9 +259,9 @@ fn a_desktop_screen_one_context_makes_again_is_where_every_other_draws() {
     let mut session = drivers(b"");
     desktop_of(&mut session, 640, 480);
     let first = session.kernel.os().context();
-    session.kernel.os().show_desktop(true).expect("shown");
+    session.kernel.os().show_desktop().expect("shown");
     let second = launched(&mut session);
-    session.kernel.os().show_desktop(true).expect("shown");
+    session.kernel.os().show_desktop().expect("shown");
     let (small, _) = screen_area(&mut session);
     // An area past it, so it cannot grow where it lies.
     call(
@@ -274,7 +274,7 @@ fn a_desktop_screen_one_context_makes_again_is_where_every_other_draws() {
     session
         .kernel
         .os()
-        .show_desktop(true)
+        .show_desktop()
         .expect("held again larger");
     assert_ne!(screen_area(&mut session).0, small, "made again elsewhere");
     session.kernel.os().switch_context(first).expect("switched");
@@ -293,14 +293,14 @@ fn a_desktop_screen_is_never_shrunk_below_what_a_context_sharing_it_needs() {
     let mut session = drivers(b"");
     desktop_of(&mut session, 1600, 1200);
     let first = session.kernel.os().context();
-    session.kernel.os().show_desktop(true).expect("shown");
+    session.kernel.os().show_desktop().expect("shown");
     launched(&mut session);
-    session.kernel.os().show_desktop(true).expect("shown");
+    session.kernel.os().show_desktop().expect("shown");
     desktop_of(&mut session, 640, 480);
     session
         .kernel
         .os()
-        .show_desktop(true)
+        .show_desktop()
         .expect("the smaller desktop");
     session.kernel.os().switch_context(first).expect("switched");
     assert!(
@@ -316,12 +316,12 @@ fn a_desktop_screen_that_cannot_be_made_larger_stays_as_it_was() {
     let mut session = drivers(b"");
     desktop_of(&mut session, 640, 480);
     let first = session.kernel.os().context();
-    session.kernel.os().show_desktop(true).expect("shown");
+    session.kernel.os().show_desktop().expect("shown");
     launched(&mut session);
-    session.kernel.os().show_desktop(true).expect("shown");
+    session.kernel.os().show_desktop().expect("shown");
     let held = screen_area(&mut session);
     desktop_of(&mut session, 8192, 8192);
-    assert!(session.kernel.os().show_desktop(true).is_err(), "refused");
+    assert!(session.kernel.os().show_desktop().is_err(), "refused");
     assert_eq!(screen_area(&mut session), held, "its memory as it was");
     assert!(drawn_within_its_area(&mut session));
     session.kernel.os().switch_context(first).expect("switched");
@@ -335,9 +335,9 @@ fn a_desktop_screen_that_cannot_be_made_larger_stays_as_it_was() {
 #[test]
 fn a_mode_of_its_own_with_no_memory_for_its_screen_leaves_the_desktop_s() {
     let mut session = drivers(b"");
-    session.kernel.os().show_desktop(true).expect("shown");
+    session.kernel.os().show_desktop().expect("shown");
     launched(&mut session);
-    session.kernel.os().show_desktop(true).expect("shown");
+    session.kernel.os().show_desktop().expect("shown");
     let held = screen_area(&mut session);
     // Mode 28's 300 KiB of screen more than is left.
     let left = 0x1_0000;

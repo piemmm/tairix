@@ -99,6 +99,7 @@ an application's own documents folder, the reference harness);
 | RO26.7 | VFPSupport's contexts and the lazy context switch; CallASWI as RISC OS 5 answers for it | done |
 | RO26.8 | Squash's two SWIs as RISC OS 5.30's module answers them, over `lib/compress::squash`, and a Squash file a volume of its one file (`plans/ARCHIVES.md` AR13); MimeMap from TAIRiX's shared type tables | done |
 | RO26.9 | BufferManager; DeviceFS with SystemDevices' devices; PipeFS | done |
+| RO26.10 | SharedCLibrary's heap growing a desktop program's slot through `Wimp_SlotSize`, as genuine RISC OS 5.30's grows !Hopper's: the heap state that arms it recorded, then built (§10) | planned |
 | RO27.1 | Contexts: one world for the session, and each context's processor, slot, environment, input, screen and suspended SWI its own, switched only where RISC OS could take a callback | done |
 | RO27.2 | Relays that park: a pending relay suspends the program's SWI that made it, performed again with the reply; one inside a nested call waits in place | done |
 | RO27.3 | The protocol: one total codec both ways over `lib/sandbox`, credited input, the screens' damage ring, the relays, launches and quits | done |
@@ -151,6 +152,7 @@ an application's own documents folder, the reference harness);
 | RO39.6 | The desktop's modules RO39 provides or bridges: FilterManager's `Filter_` SWIs over the Wimp's filters; Desktop's `*Desktop`; the Filer, FilerSWIs, Filer_Action, Pinboard, RAMFSFiler and ResourceFiler bridged to the TAIRiX desktop (§9.2) | done |
 | RO39.7 | The command window: a program the desktop starts shown only once it writes to its screen and held with a prompt at its end, and `Wimp_CommandWindow`; `Wimp_ClaimFreeMemory`'s area; `Wimp_SetWatchdogState` as RISC OS 5.30 answers it | done |
 | RO39.8 | The Window Manager's other commands — `*WimpTask`, `WimpMode`, `WimpPalette`, `WimpKillSprite`, `WimpWriteDir`, `ToolSprites`, `WimpVisualFlags` — and its seventeen configuration keywords kept in CMOS as RISC OS 5.30 keeps them; `Wimp_ReadSysInfo` 8 to 24 | done |
+| RO39.9 | A program the desktop starts in the desktop's mode from its first instruction, as RISC OS 5.30 starts one, its command window a text window over that mode (§9.1) | done |
 | RO62 | DDEUtils, whole: the prefix, long command lines, and throwback over the Wimp's messages | planned |
 | RO40 | The Wimp: windows, redraw, nested windows and panes, icons, the caret, templates, error boxes | done |
 | RO40.1 | The window model: `Wimp_CreateWindow` with every flag, opening, closing and deleting, the session's stack, extents and scroll offsets, `Wimp_GetWindowState`, `GetWindowInfo`, `GetWindowOutline` and `SetExtent`, the virtual screen | done |
@@ -966,9 +968,12 @@ is fuzzed.
 - **Obey** (RO19). `*Obey` reads its file through FileSwitch a line at a time,
   or whole with `-c`, puts the parameters in with `lib/obey`'s substitution
   and runs each line through `OS_CLI`; `Obey$Dir` is the name as given up to
-  its last full stop and is left set. A program a line runs becomes the
+  its last full stop, GSTrans'd as `*Set` sets a string, and is left set. One
+  option at most is taken, and a first word only where a name follows it. A program a line runs becomes the
   application, and the file goes on once it exits, as on RISC OS 5; one that
-  fails ends the file. TaskObey and TaskExec run in TaskWindows (RO48), whose
+  fails ends the file. A line failing once the file has gone on fails the
+  line that obeyed the file, or the program that ran it; a built-in's start
+  raises its error as the program's. TaskObey and TaskExec run in TaskWindows (RO48), whose
   commands their run actions name.
 - **Commands.** Every `*` command of every built-in module, each arriving with
   its module; the kernel's own are RO17's. Also BootCommands (RO19), the ROM
@@ -1393,6 +1398,11 @@ is fuzzed.
     through the font service's glyph protocol, relayed by the front end.
   - **Guest fonts.** Acorn outline fonts and metrics a guest supplies on
     `Font$Path` are decoded and rasterised in the worker.
+  - **The path.** `Font$Path`'s elements are read as FileSwitch reads a
+    path's, every space dropped. `*FontInstall`, `*FontRemove` and
+    `*FontLibrary` take their directory GSTrans'd; the first two refuse a
+    prefix ending in neither `.` nor `:` (&228), and `*FontLibrary` keeps a
+    space after the directory in `Font$Prefix`, as RISC OS 5.30 does.
   - **Text.** Encodings (Base0, the Latin sets, UTF-8). `Font_Paint`'s control
     sequences, kerning and matrices.
   - **Colour and output.** Anti-aliasing to the colour ranges `Font_SetFontColours`
@@ -1440,14 +1450,22 @@ is fuzzed.
     holds the processor waits there until the Wimp lets it in, ahead of any
     event. A poll that cannot wait — one the kernel could not perform again —
     keeps the processor, given only what the Wimp's order picks for it.
-  - Each task has its own slot (§3). A task's `Wimp_SlotSize` moves its slot
-    through the free pool in whole pages, wholly or not at all, as the active
-    object itself so the task is not asked; it leaves the slot of a task
-    whose memory limit is not its end. A change to the current slot is
-    broadcast as `Message_SlotSize`. SharedCLibrary's `_kernel_alloc` then
-    extends a task's slot when its heap is full, or asks the slot-extension
-    procedure the task registered where something else holds the space above
-    the heap, as RISC OS 5.30's library does under the desktop (§10).
+  - Each task has its own slot (§3). In the desktop a program's
+    `Wimp_SlotSize` moves its slot, a task or not yet one, through the free
+    pool in whole pages, wholly or not at all, as the active object itself so
+    the program is not asked; it leaves the slot of one whose memory limit is
+    not its end. A task's change is broadcast as `Message_SlotSize`, and that
+    of a program that is no task told to none. R2 is the free pool as it
+    stood before the call. Outside the desktop is the kernel's own context,
+    where a single-tasking machine runs its program. `*WimpSlot` grows the
+    slot to `-min` and shrinks it to `-max` as `Wimp_SlotSize` changes it,
+    refusing a `-min` it still falls short of. SharedCLibrary extends no
+    slot: past its heap `_kernel_alloc` and `malloc` get what is left, and the
+    registered slot-extension procedure is not asked, as RISC OS 5.30's
+    library was recorded doing under the desktop for a task and for a program
+    that is none (§10). Genuine RISC OS 5.30's library does grow !Hopper's
+    slot from its heap manager through `Wimp_SlotSize`, in a heap state no
+    recorded client has reached (RO26.10).
   - `Wimp_StartTask` runs the new task until its first poll.
   - **The command window** (RO39.7). A program the desktop starts — by
     `Wimp_StartTask`, the Filer's commands or a launch — has a command window
@@ -1461,6 +1479,28 @@ is fuzzed.
     kernel runs a SWI a module names as a context's last act, before its end
     is told, its exit code or error kept. Only the program's own context
     waits.
+  - **The desktop's mode from the start** (RO39.9). A program the desktop
+    starts is in the desktop's mode from its first instruction, as RISC OS
+    5.30 starts one, so one sizing its buffers from the mode it starts in —
+    !CloseUp's screen grab — fits the desktop's screen. Its screen is the
+    desktop's screen memory, and its command window a text window over it:
+    the cells wholly within the box from an eighth to seven eighths of the
+    screen across and from nine to twenty-three thirty-seconds of it up, in
+    OS units, as RISC OS 5.30 placed one on every desktop it was probed at;
+    the graphics window stays whole. Its first output clears the box white
+    and writes in black, set as `OS_SetColour` sets them, the VDU variables
+    keeping the mode's colours, as RISC OS 5.30 does. The display shows the
+    box, or the whole screen once the program's text window reaches past it,
+    as !HForm's `VDU 26` takes the screen; its damage, cursor and pointer are
+    from that part's corner, and a pointer place the host gives is moved by
+    it. Every context showing the
+    desktop draws on the one screen memory, so what the box shows is kept,
+    in room made as it opens, while its context is set aside, and put back
+    unwatched by the display as the context runs again: no program needs a
+    screen of the desktop's size. `Wimp_Initialise` leaves a written
+    window's windows the whole screen at once and any other's at the task's
+    first poll, and `Wimp_CloseDown` gives the box again with the cursor at
+    its corner.
   - `Wimp_ClaimFreeMemory` lends one claimant at a time a dynamic area of
     its own, grown from the free pool to what is asked up to 4 MB and given
     back to the pool only while no one holds it, privileged code's alone, as
@@ -1484,7 +1524,10 @@ is fuzzed.
   can read it after every turn while its task waits. The pre-filter
   `Wimp_RegisterFilter` set is called once a poll, with the mask it may
   change, and the post-filter for each event the poll would give, which it
-  may change or claim.
+  may change or claim. A poll performed again redoes none of its work, so
+  nothing its redraws, acts and filters called or relayed bars its waiting:
+  the first redraw of the desktop's text may scan `Font$Path` through HostFS
+  and the poll still waits, as !T1ToFont's and !Usage's do.
 - The Task Manager's SWIs are provided. **The session window** is a native
   TAIRiX window that does the Task Manager's job: each task's slot and the
   shared areas' use, quitting a task, the command line (RO48) and settings.
@@ -1553,6 +1596,10 @@ is fuzzed.
 
 - **Creating and opening.**
   - `Wimp_CreateWindow` takes every flag, the new-format bits included.
+  - A window's handle is a byte past its record in the RMA, a block that
+    never moves, its icons charged to another: "Wind" and the owner's task
+    number there as RISC OS 5.30's record starts, so a program reading
+    through a handle, as BASIC menu code does, reads memory that is there.
   - Opening, closing and deleting; extents and scroll offsets.
   - `Open_Window_Request` stays the guest's to answer. The user's moves and
     resizes reach it as the request RISC OS would send, and the window moves
@@ -1758,9 +1805,21 @@ is fuzzed.
     record of the library's below it, as RISC OS 5.30 does, so backtraces
     walk through it; frame walks read with the caller's own rights and never
     abort.
-  - Under the desktop, `_kernel_alloc` extends the slot by `Wimp_SlotSize`,
-    or asks the registered slot-extension procedure where another has taken
-    the space above the heap: that lands with the Wimp's slots (RO39).
+  - The heap ends where `_kernel_init` was told the workspace does, in the
+    desktop as outside it: RISC OS 5.30's library, recorded under the desktop
+    as a task and as a program that is none, extends no slot past it and
+    asks no registered slot-extension procedure. A program wanting more
+    asks for it by `*WimpSlot` or `Wimp_SlotSize`.
+  - Genuine RISC OS 5.30's library grows !Hopper's slot past it, twice
+    before its first poll, from its heap manager through `Wimp_SlotSize`
+    (to 686880 and then 757264 bytes, after reading `MemoryLimit` and the
+    application space). No probe client has reached that state: not as a
+    task or not, through `_main` or not, with Hopper's `LibInit` R6, its
+    `_clib_initialise` registers, a 185-entry chunk 2 stub, an AIF header,
+    an Obey launch, or its malloc sizes replayed with its stream open
+    across them. Hopper's own blocks on genuine lie in separate regions
+    where a replay's are contiguous, so its heap manager's regions are the
+    lead. Recording what arms it comes before building it (RO26.10).
   - `_kernel_swi`, `_kernel_swi_c` and `_kernel_oscli` perform their SWI as
     the program's own, as RISC OS 5.30's library does, through a stub in the
     library's code (`SWI OS_CallASWIR12`), what the call keeps below the

@@ -190,11 +190,7 @@ impl<F: Node + Source + Target + WriteAt> Transfer<F> {
             }
             Spot::File(_) => return Err(Refusal::NotADirectory),
         };
-        let next = if end >= of {
-            u32::MAX
-        } else {
-            u32::try_from(end).unwrap_or(u32::MAX)
-        };
+        let next = super::next_page(first, end, of);
         Ok(Reply::Entries { next, entries })
     }
 

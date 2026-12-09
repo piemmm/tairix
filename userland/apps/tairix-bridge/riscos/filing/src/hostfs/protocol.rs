@@ -309,7 +309,7 @@ pub enum Reply<'a> {
     /// An object, [`Kind::Nothing`] where none is.
     Object(Object),
     /// Entries of a directory, each its name and what it is, and where the
-    /// next listing goes on from, `u32::MAX` once none are left.
+    /// next listing goes on from, `u32::MAX` where this one found none left.
     Entries {
         /// Where the next listing goes on from.
         next: u32,

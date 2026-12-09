@@ -63,7 +63,19 @@ fn names(server: &mut Server<Handle>, path: &[u8]) -> Vec<Vec<u8>> {
         },
     ) {
         Reply::Entries { entries, next } => {
-            assert_eq!(next, u32::MAX, "one page");
+            let rest = ask(
+                server,
+                &Request::List {
+                    root: TRANSFER,
+                    path,
+                    offset: next,
+                    count: 64,
+                },
+            );
+            assert!(
+                matches!(&rest, Reply::Entries { entries, next } if entries.is_empty() && *next == u32::MAX),
+                "one page, then the listing's end: {rest:?}"
+            );
             entries.into_iter().map(|(name, _)| name).collect()
         }
         other => panic!("a listing of {path:?}: {other:?}"),

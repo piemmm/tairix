@@ -46,6 +46,8 @@ pub(crate) struct Vdu {
     /// The depth of `OS_RemoveCursors` calls not yet restored.
     pub(crate) cursors_removed: u32,
     pub(crate) hourglass: crate::hourglass::Hourglass,
+    /// The command window the screen shows its program in, while it has one.
+    pub(crate) command: Option<crate::command::Command>,
 }
 
 /// `work` on the drivers' state and the session together.

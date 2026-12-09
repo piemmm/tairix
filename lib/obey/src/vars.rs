@@ -173,6 +173,14 @@ pub fn set(
     Ok(kind)
 }
 
+/// The elements of a path variable's value `path` as FileSwitch reads them:
+/// each between commas, its spaces dropped wherever they fall, as RISC OS
+/// 5.30 drops them.
+pub fn path_elements(path: &[u8]) -> impl Iterator<Item = impl Iterator<Item = u8> + '_> + '_ {
+    path.split(|&b| b == b',')
+        .map(|element| element.iter().copied().filter(|&b| b != b' '))
+}
+
 /// `OS_ReadVarVal` asked for a string: the first variable `pattern` matches,
 /// a number in signed decimal and a macro GSTrans'd, as a path variable is
 /// read; at most `longest` bytes, `BufferOverflow` past that.

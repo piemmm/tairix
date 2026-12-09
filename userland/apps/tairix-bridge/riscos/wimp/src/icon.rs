@@ -130,9 +130,10 @@ pub(crate) fn create(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Room for one more icon in `window`'s block of the RMA where it has none
-/// left, as a RISC OS Wimp extends a window's block for a new icon: the RMA's
-/// "full" error where it cannot.
+/// Room for one more icon in `window`'s icons' block of the RMA where it has
+/// none left, as a RISC OS Wimp extends a window's block for a new icon: the
+/// RMA's "full" error where it cannot. Its record, which its handle names,
+/// stays where it is.
 fn grow_workspace(os: &mut Os<'_>, window: u32) -> Result<(), Fail> {
     let full = crate::window::with_window(os, window, |window| {
         let free =
@@ -142,18 +143,25 @@ fn grow_workspace(os: &mut Os<'_>, window: u32) -> Result<(), Fail> {
     let Some(workspace) = full else {
         return Ok(());
     };
-    let mut extend = Regs::default();
-    extend.r[0] = tairix_riscos_kernel::swi::os::module::EXTEND;
-    extend.r[2] = workspace.block;
-    extend.r[3] = BYTES;
-    os.perform(
-        tairix_riscos_kernel::swi::X | tairix_riscos_kernel::swi::os::MODULE,
-        &mut extend,
-    )?;
+    let block = match workspace.icons_at {
+        Some(block) => {
+            let mut extend = Regs::default();
+            extend.r[0] = tairix_riscos_kernel::swi::os::module::EXTEND;
+            extend.r[2] = block;
+            extend.r[3] = BYTES;
+            os.perform(
+                tairix_riscos_kernel::swi::X | tairix_riscos_kernel::swi::os::MODULE,
+                &mut extend,
+            )?;
+            extend.r[2]
+        }
+        None => os.rma_claim(BYTES)?,
+    };
     crate::window::with_window(os, window, |window| {
         window.workspace = crate::window::Workspace {
-            block: extend.r[2],
+            icons_at: Some(block),
             icons: workspace.icons + 1,
+            ..workspace
         };
     })
 }

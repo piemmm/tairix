@@ -332,6 +332,63 @@ fn repeat_goes_on_once_each_program_it_runs_exits() {
     );
 }
 
+/// `*Repeat` with `line` begun as the application and run until it ends.
+fn repeated(kernel: &mut Kernel, line: &[u8]) -> Outcome {
+    let started = command(&mut kernel.os(), line);
+    assert!(
+        matches!(started, Err(Fail::Unwind(Unwind::Transfer))),
+        "{line:?} becomes the application: {started:?}"
+    );
+    run_out(kernel)
+}
+
+#[test]
+fn a_walk_whose_line_fails_ends_the_program_with_that_error() {
+    let mut kernel = kernel();
+    let mut os = kernel.os();
+    walked_directory(&mut os);
+    let refused = run(&mut os, b"NoSuchCommandAnywhere RAM:$.R.!d").expect("refused");
+    let ended = repeated(&mut kernel, b"Repeat NoSuchCommandAnywhere RAM:$.R");
+    assert!(
+        matches!(ended, Outcome::Ended(Ended::Error { number, .. }) if number == refused),
+        "its first line's error: {ended:?}"
+    );
+}
+
+#[test]
+fn a_walk_that_fails_once_a_program_it_ran_exits_ends_the_program_with_that_error() {
+    let mut kernel = kernel();
+    let mut os = kernel.os();
+    directory(&mut os, b"RAM:$.P");
+    save(
+        &mut os,
+        b"RAM:$.P.A1",
+        0xFF8,
+        &running(b"Set Probe$Log <Probe$Log>/1"),
+    )
+    .expect("saved");
+    save(&mut os, b"RAM:$.P.A2", 0xFEB, b"NoSuchCommandAnywhere\n").expect("saved");
+    save(
+        &mut os,
+        b"RAM:$.P.A3",
+        0xFF8,
+        &running(b"Set Probe$Log <Probe$Log>/3"),
+    )
+    .expect("saved");
+    os.set_string_variable(b"Probe$Log", b"x").expect("set");
+    let refused = run(&mut os, b"NoSuchCommandAnywhere").expect("refused");
+    let ended = repeated(&mut kernel, b"Repeat Run RAM:$.P");
+    assert!(
+        matches!(ended, Outcome::Ended(Ended::Error { number, .. }) if number == refused),
+        "the second object's error, once the first exited: {ended:?}"
+    );
+    assert_eq!(
+        variable(&mut kernel.os(), b"Probe$Log").as_deref(),
+        Some(&b"x/1"[..]),
+        "the walk ended there"
+    );
+}
+
 /// The files `Resources:$.Apps.<app>` holds, each its name and contents.
 fn added(os: &mut Os<'_>, app: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let directory = [&b"Resources:$.Apps."[..], app].concat();

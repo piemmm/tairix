@@ -6,6 +6,7 @@
 //! window's; once the rectangle is drawn, it goes back into the surface,
 //! which is what the desktop shows.
 
+use tairix_riscos_kernel::desktop::DesktopScreen;
 use tairix_riscos_kernel::memory::SCREEN;
 use tairix_riscos_kernel::os::{len32, Fail, Os, Regs};
 use tairix_riscos_kernel::swi::os::READ_VDU_VARIABLES;
@@ -17,10 +18,8 @@ use crate::surface::Surface;
 /// The VDU variables the screen is read through: `ScreenStart`,
 /// `LineLength`, `Log2BPP`, `XWindLimit` and `YWindLimit`.
 const VARIABLES: [u32; 6] = [148, 6, 9, 11, 12, u32::MAX];
-/// The desktop's depth: 32 bits a pixel.
-const DESKTOP_LOG2_BPP: u32 = 5;
 /// The bytes of a pixel.
-const PIXEL: u32 = 4;
+const PIXEL: u32 = DesktopScreen::PIXEL_BYTES;
 
 /// The screen a redraw draws on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +43,7 @@ impl Screen {
         if let Some(screen) = output.desktop(os) {
             return Ok(Some(screen));
         }
-        os.show_desktop(true)?;
+        os.show_desktop()?;
         Ok(Output::read(os)?.desktop(os))
     }
 
@@ -101,7 +100,7 @@ impl Output {
     /// The screen it is, where it shows the desktop's mode.
     fn desktop(self, os: &Os<'_>) -> Option<Screen> {
         let desktop = os.desktop_screen();
-        let shows = self.log2_bpp == DESKTOP_LOG2_BPP
+        let shows = self.log2_bpp == DesktopScreen::LOG2_BPP
             && self.right.wrapping_add(1) == desktop.width
             && self.top.wrapping_add(1) == desktop.height
             && self.line >= desktop.width * PIXEL;

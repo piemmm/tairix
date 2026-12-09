@@ -269,12 +269,12 @@ fn a_default_answers_where_the_file_has_no_value_and_the_global_file_is_not_aske
         Ok(b"Mine".to_vec())
     );
     assert_eq!(
-        looked_up(&mut s, DESCRIPTOR, "BufferOverflow", None),
+        looked_up(&mut s, DESCRIPTOR, "BufOFlo", None),
         Ok(b"Buffer overflow".to_vec()),
         "the global file without one"
     );
     assert_eq!(
-        looked_up(&mut s, 0, "BufferOverflow", None),
+        looked_up(&mut s, 0, "BufOFlo", None),
         Ok(b"Buffer overflow".to_vec())
     );
     let missing = looked_up(&mut s, DESCRIPTOR, "Nowhere", None).expect_err("no such token");
@@ -282,6 +282,27 @@ fn a_default_answers_where_the_file_has_no_value_and_the_global_file_is_not_aske
         missing,
         (0xAC2, b"Message token Nowhere not found".to_vec())
     );
+}
+
+/// A path variable's elements are read as FileSwitch reads them, every space
+/// dropped: a file in ResourceFS reached through spaced ones is found where
+/// it lies.
+#[test]
+fn a_file_in_resources_through_a_spaced_path_is_found_in_place() {
+    let mut s = session();
+    register(&mut s, BLOCK, &[("Test.Messages", FILE)]);
+    s.kernel
+        .os()
+        .set_string_variable(b"Probe$Path", b"Resource s:$. Test .")
+        .expect("set");
+    s.write(NAME, b"Probe:Messages\0");
+    let info = swi(
+        &mut s,
+        FILE_INFO,
+        [0, NAME, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    )
+    .expect("found");
+    assert_eq!(info.r[0], 1, "usable in place");
 }
 
 #[test]
@@ -712,6 +733,104 @@ fn a_dead_messagetrans_leaves_its_callers_to_open_again_and_the_kernel_its_own_t
         looked_up(&mut s, DESCRIPTOR, "Plain", None),
         Ok(b"Just text".to_vec()),
         "opened again at its use"
+    );
+}
+
+/// The tokens RISC OS 5.30's global file holds, each with the parameters its
+/// text takes, in order, as recorded with `P0` to `P3` for them.
+const GLOBAL_TOKENS: [(&str, &[u8]); 58] = [
+    ("Escape", &[]),
+    ("Fatal", &[0]),
+    ("IsAFil", &[0]),
+    ("IsntFil", &[0]),
+    ("IsADir", &[0]),
+    ("IsntDir", &[0]),
+    ("NoFile", &[0]),
+    ("NoDir", &[0]),
+    ("NoAny", &[0]),
+    ("TypsBad", &[]),
+    ("BadRen", &[]),
+    ("BadAcc", &[]),
+    ("OpnFils", &[]),
+    ("BadName", &[0, 1]),
+    ("LongNam", &[0, 1]),
+    ("Channel", &[]),
+    ("BadSWI", &[0]),
+    ("ModInUs", &[0]),
+    ("StrOFlo", &[]),
+    ("NumOFlo", &[]),
+    ("BufOFlo", &[]),
+    ("BadStn", &[]),
+    ("BadNet", &[]),
+    ("FullNet", &[]),
+    ("NoEco", &[]),
+    ("BadRead", &[]),
+    ("BadWrt", &[]),
+    ("DataLst", &[]),
+    ("BadFSOp", &[0]),
+    ("FSNoRd", &[0]),
+    ("FSNoWrt", &[0]),
+    ("FSInUse", &[0]),
+    ("BadAddress", &[]),
+    ("NoStore", &[]),
+    ("RAMLoadC", &[0]),
+    ("DDS0", &[0, 1]),
+    ("DDS1", &[0, 1]),
+    ("DDS2", &[0, 1]),
+    ("DDS3", &[0, 1]),
+    ("CSDS", &[0]),
+    ("CSDSU", &[0]),
+    ("LDS", &[0]),
+    ("LDSU", &[0]),
+    ("URDS", &[0]),
+    ("URDSU", &[0]),
+    ("Dr", &[]),
+    ("App", &[]),
+    ("ExDt", &[2]),
+    ("ExLdEx", &[0, 1]),
+    ("UseDesk", &[0]),
+    ("AppQuit", &[0, 0]),
+    ("NoMem", &[]),
+    ("BadHard", &[]),
+    ("HWDep", &[]),
+    ("BadParm", &[]),
+    ("NoWimp", &[]),
+    ("NeedMod", &[0, 1]),
+    ("NumParm", &[]),
+];
+
+/// An application's error looked up in the global file is found, its
+/// parameters where RISC OS 5.30 puts them.
+#[test]
+fn the_global_file_holds_each_token_risc_os_5_30_s_does_taking_its_parameters() {
+    let mut s = session();
+    let parameters = [0, 1, 2, 3].map(|n| TOKEN + 0x40 + 8 * n);
+    for (n, at) in (0..).zip(parameters) {
+        s.write(at, &[b'P', b'0' + n, 0]);
+    }
+    for (token, recorded) in GLOBAL_TOKENS {
+        let mut name = token.as_bytes().to_vec();
+        name.push(0);
+        s.write(TOKEN, &name);
+        let [p0, p1, p2, p3] = parameters;
+        let regs = swi(
+            &mut s,
+            LOOKUP,
+            [0, TOKEN, BUFFER, 0x100, p0, p1, p2, p3, 0, 0, 0, 0, 0],
+        )
+        .unwrap_or_else(|refused| panic!("{token}: {refused:?}"));
+        let text = s.read(regs.r[2], regs.r[3] as usize);
+        let taken: Vec<u8> = text
+            .windows(2)
+            .filter(|pair| pair[0] == b'P' && (b'0'..=b'3').contains(&pair[1]))
+            .map(|pair| pair[1] - b'0')
+            .collect();
+        assert_eq!(taken, recorded, "{token}");
+    }
+    assert_eq!(
+        looked_up(&mut s, 0, "ExDt", None),
+        Ok(b"%24:%mi:%se %dy-%m3-%ce%yr".to_vec()),
+        "a time format, its codes kept where no parameter is given"
     );
 }
 

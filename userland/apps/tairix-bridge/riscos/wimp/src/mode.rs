@@ -74,7 +74,7 @@ pub(crate) fn follow_desktop_screen(os: &mut Os<'_>, task: u32) -> Result<(), Fa
         Some(was)
     })?;
     if shown.is_some_and(|was| was != now) {
-        os.show_desktop(true)?;
+        os.show_desktop()?;
     }
     Ok(())
 }

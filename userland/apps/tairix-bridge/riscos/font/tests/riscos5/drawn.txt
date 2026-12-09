@@ -1522,3 +1522,242 @@ r bar later wE0: 0 40 0 FFFFDCD8 55555555 55555555 55555555 55555555
 r count FFFFFFFF
 r count bytes C0
 screen 640 480 3 640
+case font_path_commands_translate_what_they_are_given
+r install FFFFFFFF
+r installed t 2
+r installed n 32
+r installed 48
+r installed 6F
+r installed 73
+r installed 74
+r installed 46
+r installed 53
+r installed 3A
+r installed 24
+r installed 2E
+r installed 46
+r installed 6E
+r installed 74
+r installed 4C
+r installed 69
+r installed 62
+r installed 2E
+r installed 2C
+r installed 3C
+r installed 46
+r installed 6F
+r installed 6E
+r installed 74
+r installed 24
+r installed 50
+r installed 72
+r installed 65
+r installed 66
+r installed 69
+r installed 78
+r installed 3E
+r installed 2E
+r installed 2C
+r installed 52
+r installed 65
+r installed 73
+r installed 6F
+r installed 75
+r installed 72
+r installed 63
+r installed 65
+r installed 73
+r installed 3A
+r installed 24
+r installed 2E
+r installed 46
+r installed 6F
+r installed 6E
+r installed 74
+r installed 73
+r installed 2E
+r again FFFFFFFF
+r again t 2
+r again n 32
+r again 48
+r again 6F
+r again 73
+r again 74
+r again 46
+r again 53
+r again 3A
+r again 24
+r again 2E
+r again 46
+r again 6E
+r again 74
+r again 4C
+r again 69
+r again 62
+r again 2E
+r again 2C
+r again 3C
+r again 46
+r again 6F
+r again 6E
+r again 74
+r again 24
+r again 50
+r again 72
+r again 65
+r again 66
+r again 69
+r again 78
+r again 3E
+r again 2E
+r again 2C
+r again 52
+r again 65
+r again 73
+r again 6F
+r again 75
+r again 72
+r again 63
+r again 65
+r again 73
+r again 3A
+r again 24
+r again 2E
+r again 46
+r again 6F
+r again 6E
+r again 74
+r again 73
+r again 2E
+r found installed FFFFFFFF
+r remove no dot 228
+r remove FFFFFFFF
+r removed t 2
+r removed n 21
+r removed 3C
+r removed 46
+r removed 6F
+r removed 6E
+r removed 74
+r removed 24
+r removed 50
+r removed 72
+r removed 65
+r removed 66
+r removed 69
+r removed 78
+r removed 3E
+r removed 2E
+r removed 2C
+r removed 52
+r removed 65
+r removed 73
+r removed 6F
+r removed 75
+r removed 72
+r removed 63
+r removed 65
+r removed 73
+r removed 3A
+r removed 24
+r removed 2E
+r removed 46
+r removed 6F
+r removed 6E
+r removed 74
+r removed 73
+r removed 2E
+r install no dot 228
+r install extra DC
+r remove absent FFFFFFFF
+r still t 2
+r still n 21
+r still 3C
+r still 46
+r still 6F
+r still 6E
+r still 74
+r still 24
+r still 50
+r still 72
+r still 65
+r still 66
+r still 69
+r still 78
+r still 3E
+r still 2E
+r still 2C
+r still 52
+r still 65
+r still 73
+r still 6F
+r still 75
+r still 72
+r still 63
+r still 65
+r still 73
+r still 3A
+r still 24
+r still 2E
+r still 46
+r still 6F
+r still 6E
+r still 74
+r still 73
+r still 2E
+r library FFFFFFFF
+r prefix t 0
+r prefix n 10
+r prefix 48
+r prefix 6F
+r prefix 73
+r prefix 74
+r prefix 46
+r prefix 53
+r prefix 3A
+r prefix 24
+r prefix 2E
+r prefix 46
+r prefix 6E
+r prefix 74
+r prefix 4C
+r prefix 69
+r prefix 62
+r prefix 20
+r after library t 2
+r after library n 21
+r after library 3C
+r after library 46
+r after library 6F
+r after library 6E
+r after library 74
+r after library 24
+r after library 50
+r after library 72
+r after library 65
+r after library 66
+r after library 69
+r after library 78
+r after library 3E
+r after library 2E
+r after library 2C
+r after library 52
+r after library 65
+r after library 73
+r after library 6F
+r after library 75
+r after library 72
+r after library 63
+r after library 65
+r after library 73
+r after library 3A
+r after library 24
+r after library 2E
+r after library 46
+r after library 6F
+r after library 6E
+r after library 74
+r after library 73
+r after library 2E
+r found in library FFFFFFFF
+screen 640 480 3 640

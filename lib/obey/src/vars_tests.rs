@@ -231,3 +231,19 @@ fn a_variable_read_expanded_writes_a_number_and_translates_a_macro() {
     assert_eq!(read(&mut vars, b"Unset", 64), Ok(None));
     assert_eq!(read(&mut vars, b"S", 2), Err(Error::BufferOverflow));
 }
+
+#[test]
+fn a_path_s_elements_lie_between_its_commas_with_every_space_dropped() {
+    let read =
+        |path: &[u8]| -> Vec<Vec<u8>> { path_elements(path).map(Iterator::collect).collect() };
+    assert_eq!(
+        read(b"RAM:$.L ib .,  ,,Resources:$. Fonts. "),
+        [
+            b"RAM:$.Lib.".to_vec(),
+            Vec::new(),
+            Vec::new(),
+            b"Resources:$.Fonts.".to_vec()
+        ]
+    );
+    assert_eq!(read(b""), [Vec::<u8>::new()], "one element, empty");
+}

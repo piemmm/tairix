@@ -46,7 +46,7 @@ impl DesktopFont {
 }
 
 /// The desktop a session's Wimp sees (`plans/RISCOS-EMULATOR.md` decision
-/// 13): the TAIRiX work area in pixels, at 32 bits a pixel; the eigen factor
+/// 13): the TAIRiX work area in pixels, at [`Self::LOG2_BPP`]; the eigen factor
 /// that brings an OS unit nearest its nominal size at the desktop's scale;
 /// and what the furniture of the look in use takes around a window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +84,12 @@ impl DesktopScreen {
     /// The coarsest eigen factor a desktop is given: a pixel four OS units
     /// each way.
     pub const EIG_MOST: u32 = 2;
+
+    /// Its depth: 32 bits a pixel.
+    pub const LOG2_BPP: u32 = 5;
+
+    /// The bytes of one of its pixels.
+    pub const PIXEL_BYTES: u32 = 1 << (Self::LOG2_BPP - 3);
 
     /// The desktop of a session whose host gives none: a 1920 by 1080 work
     /// area at the reference scale, with RISC OS 5.30's own furniture.

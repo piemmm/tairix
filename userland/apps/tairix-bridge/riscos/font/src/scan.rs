@@ -82,18 +82,17 @@ fn build(os: &mut Os<'_>, path: Vec<u8>) -> Result<Catalogue, Fail> {
     let mut elements = Vec::new();
     let mut holdings = Vec::new();
     let mut budget = ENTRIES_MOST;
-    let texts = path.split(|&b| b == b',').filter(|t| !t.is_empty());
+    let texts = tairix_obey::vars::path_elements(&path)
+        .map(Iterator::collect::<Vec<u8>>)
+        .filter(|text| !text.is_empty());
     for text in texts.take(PATH_ELEMENTS_MOST) {
         let index = elements.len();
-        let rom = is_rom_fonts(os, text)?;
-        let holding = match messages(os, text, territory)? {
+        let rom = is_rom_fonts(os, &text)?;
+        let holding = match messages(os, &text, territory)? {
             Some(file) => catalogue::from_messages(&file, index, &mut budget),
-            None => walk(os, text, index, &mut budget)?,
+            None => walk(os, &text, index, &mut budget)?,
         };
-        elements.push(Element {
-            text: text.to_vec(),
-            rom,
-        });
+        elements.push(Element { text, rom });
         holdings.push(holding);
     }
     Ok(Catalogue::of(path, elements, holdings))

@@ -611,7 +611,7 @@ fn read_disc(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 
 /// `FSEntry_Func` 14, 15 and 19: from R4, up to R3 of the entries of the
 /// directory R1 names into R2's R5 bytes; R3 how many, R4 where to go on,
-/// -1 once none are left.
+/// -1 where none were left to read.
 fn list(os: &mut Os<'_>, regs: &mut Regs, layout: Layout) -> Result<(), Fail> {
     let named = named(os, regs.r[1])?;
     let (buffer, wanted, offset, room) = (regs.r[2], regs.r[3], regs.r[4], regs.r[5]);

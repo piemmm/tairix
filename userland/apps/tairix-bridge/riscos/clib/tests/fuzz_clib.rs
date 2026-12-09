@@ -11,14 +11,15 @@
 //! * nothing panics, and every refusal is a value, a guest run stopped at
 //!   its budget among them;
 //! * the kernel still answers a SWI afterwards;
-//! * the library, re-initialised after a run, holds none of the RMA it took,
-//!   unless the guest wrote over the RMA's own structure, as a program may on
-//!   RISC OS.
+//! * the library, re-initialised after a run and every file the run left
+//!   open closed, holds none of the RMA it took, unless the guest wrote over
+//!   the RMA's own structure, as a program may on RISC OS.
 
 use std::ops::Range;
 use std::sync::LazyLock;
 
 use tairix_fuzzseed::Prng;
+use tairix_riscos_filing::fileswitch::open::HANDLES;
 use tairix_riscos_filing::session::{command, modules_with, session, Session, Setup};
 use tairix_riscos_kernel::heap::HeapError;
 use tairix_riscos_kernel::memory::layout::APPLICATION;
@@ -26,7 +27,9 @@ use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{Fail, Regs};
 use tairix_riscos_kernel::swi::chunk::SHARED_C_LIBRARY;
-use tairix_riscos_kernel::swi::os::{EXIT, MODULE, READ_DYNAMIC_AREA, READ_MONOTONIC_TIME};
+use tairix_riscos_kernel::swi::os::{
+    args, find, ARGS, EXIT, MODULE, READ_DYNAMIC_AREA, READ_MONOTONIC_TIME,
+};
 use tairix_riscos_kernel::swi::X;
 
 const SMOKE_RUNS: u64 = 4;
@@ -37,8 +40,13 @@ const DESCRIPTIONS: u32 = APPLICATION + 0x1000;
 const VECTOR: u32 = APPLICATION + 0x2000;
 const STATICS: u32 = APPLICATION + 0x5000;
 const CODE: u32 = APPLICATION + 0x6000;
+const NAME: u32 = APPLICATION + 0x7000;
 const WORKSPACE: u32 = APPLICATION + 0x1_0000;
 const END: u32 = APPLICATION + SLOT;
+/// The root stack chunk's limit a sound `LibInit` sets, and a stack pointer
+/// well inside the chunk.
+const STACK_LIMIT: u32 = WORKSPACE + 560;
+const STACK: u32 = WORKSPACE + 0x800;
 /// The library kernel's statics, and the C library's after them.
 const KERNEL_STATICS: u32 = 0x31C;
 const C_STATICS: u32 = 0xB48;
@@ -84,6 +92,16 @@ fn call(session: &mut Session, swi: u32, r: &[u32]) -> Result<Regs, Fail> {
 
 fn answers(session: &mut Session) -> bool {
     call(session, READ_MONOTONIC_TIME, &[]).is_ok()
+}
+
+/// How many of FileSwitch's handles have a file open on them.
+fn open_files(session: &mut Session) -> usize {
+    (1..=HANDLES)
+        .filter(|&handle| {
+            call(session, ARGS, &[args::STATUS, handle])
+                .is_ok_and(|regs| regs.r[0] & args::status::UNALLOCATED == 0)
+        })
+        .count()
 }
 
 /// The RMA in use but for what MessageTrans holds for other modules' files:
@@ -257,14 +275,14 @@ impl EntryCall {
         registers[10] = if rng.below(4) == 0 {
             pointer(rng)
         } else {
-            WORKSPACE + 560
+            STACK_LIMIT
         };
         let frame = pointer(rng);
         registers[11] = *rng.pick(&[0, frame]);
         registers[13] = if rng.below(4) == 0 {
             pointer(rng)
         } else {
-            WORKSPACE + 0x800 + 4 * under(rng, 0x100)
+            STACK + 4 * under(rng, 0x100)
         };
         Self {
             place,
@@ -295,11 +313,16 @@ impl EntryCall {
 /// The library re-initialised after a run holds none of the RMA it took,
 /// unless the guest wrote over the RMA's own structure, as a program may on
 /// RISC OS: the heap then answers that it is corrupt, and what the library
-/// gave back cannot be counted. Any other refusal is the library's.
+/// gave back cannot be counted. Any other refusal is the library's. A file
+/// the guest opened outlives the library, as on RISC OS, and its buffer is
+/// FileSwitch's, so every file is closed before the count.
 fn the_rma_given_back(session: &mut Session, held: u32) {
     let mut os = session.kernel.os();
     match command(&mut os, "RMReInit SharedCLibrary") {
-        Ok(()) => assert_eq!(rma_used(session), held, "the RMA given back"),
+        Ok(()) => {
+            command(&mut os, "Shut").expect("every file closed");
+            assert_eq!(rma_used(session), held, "the RMA given back");
+        }
         Err(Fail::Error(block)) => {
             let number = os.read_word(block).expect("the error's number");
             assert_eq!(
@@ -371,7 +394,7 @@ fn a_client_whose_handlers_fill_the_rma_is_answered_as_values() {
                 0x3344_EEF8,
                 END - 0x1C,
                 WORKSPACE + 0xEA8,
-                WORKSPACE + 552,
+                STACK_LIMIT - 8,
                 0,
                 0,
                 0x895A_1D97,
@@ -404,5 +427,36 @@ fn a_client_whose_handlers_fill_the_rma_is_answered_as_values() {
         call.make(&mut session);
         assert!(answers(&mut session), "the kernel answering");
     }
+    the_rma_given_back(&mut session, held);
+}
+
+/// `_kernel_osfind`, the library kernel's eighteenth entry.
+const OSFIND: u32 = 17;
+
+/// The soak's find: a client opens a file through `_kernel_osfind` and
+/// leaves it open. The file outlives the library, as on RISC OS, and its
+/// buffer in the RMA is FileSwitch's, not the library's.
+#[test]
+fn a_file_a_client_leaves_open_is_not_held_against_the_library() {
+    let mut session = fresh();
+    let held = rma_used(&mut session);
+    sound_lib_init(&mut session);
+    session
+        .kernel
+        .os()
+        .write_bytes(NAME, b"Left\0")
+        .expect("named");
+    let mut registers = [0; 15];
+    registers[0] = find::OUTPUT | find::NO_PATH;
+    registers[1] = NAME;
+    registers[10] = STACK_LIMIT;
+    registers[13] = STACK;
+    EntryCall {
+        place: 0,
+        entry: OSFIND,
+        registers,
+    }
+    .make(&mut session);
+    assert_eq!(open_files(&mut session), 1, "the file left open");
     the_rma_given_back(&mut session, held);
 }

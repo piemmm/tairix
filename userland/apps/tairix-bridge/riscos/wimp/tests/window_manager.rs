@@ -4,7 +4,10 @@
 
 mod common;
 
-use common::{drained_with, refusal, swi, wimp_session, BLOCK, MODULES, NULLS_MASKED};
+use common::{
+    drained_with, memory_limit, refusal, slots, swi, wimp_session, BLOCK, FIRST_NEXT, MODULES,
+    NULLS_MASKED,
+};
 use tairix_fscopy::fixture::Tree;
 use tairix_riscos_filing::session::{
     command, machine_session, session, shared_session, Session, Setup, DISC, SLOT_BYTES,
@@ -14,12 +17,10 @@ use tairix_riscos_kernel::memory::layout::APPLICATION;
 use tairix_riscos_kernel::memory::FREE_POOL;
 use tairix_riscos_kernel::os::Fail;
 use tairix_riscos_kernel::swi::os::{
-    BYTE, CHANGE_ENVIRONMENT, GET_ENV, READ_DYNAMIC_AREA, READ_PALETTE, WRITE_C,
+    BYTE, CHANGE_ENVIRONMENT, READ_DYNAMIC_AREA, READ_PALETTE, WRITE_C,
 };
 use tairix_riscos_kernel::swi::{chunk, wimp};
 
-/// The slot the next application is given until one is set.
-const FIRST_NEXT: u32 = 0x10_0000;
 /// `OS_Byte` 106, the pointer's shape and whether it follows the mouse.
 const POINTER: u32 = tairix_riscos_kernel::byte::SELECT_POINTER as u32;
 /// `OS_Byte` 106's bit for a pointer left where it is.
@@ -118,16 +119,6 @@ fn cli(s: &mut Session, line: &str) -> Result<(), (u32, String)> {
     }
 }
 
-/// `Wimp_SlotSize`'s current slot, next slot and free pool, read.
-fn slots(s: &mut Session) -> [u32; 3] {
-    let regs = swi(s, wimp::SLOT_SIZE, &[u32::MAX, u32::MAX]).expect("read");
-    [regs.r[0], regs.r[1], regs.r[2]]
-}
-
-fn memory_limit(s: &mut Session) -> u32 {
-    swi(s, GET_ENV, &[]).expect("the environment").r[1]
-}
-
 /// `OS_Byte` 106's setting, read and put back.
 fn selection(s: &mut Session) -> u32 {
     let old = swi(s, BYTE, &[POINTER, 0]).expect("read").r[1];
@@ -167,7 +158,10 @@ fn the_current_slot_follows_the_memory_limit_and_asking_for_one_changes_nothing(
     swi(&mut s, CHANGE_ENVIRONMENT, &[0, 0x4_8000]).expect("the limit lowered");
     assert_eq!(slots(&mut s)[0], 0x4_0000);
     let asked = swi(&mut s, wimp::SLOT_SIZE, &[0x1000, u32::MAX]).expect("asked");
-    assert_eq!(asked.r[0], 0x4_0000, "a current slot is a task's to change");
+    assert_eq!(
+        asked.r[0], 0x4_0000,
+        "outside the desktop a program that is no task keeps its slot"
+    );
     assert_eq!(memory_limit(&mut s), 0x4_8000, "the limit left as it was");
 }
 
@@ -427,10 +421,7 @@ fn a_shared_session_holds_a_screen_for_every_context_it_launches() {
     for _ in 0..8 {
         s.kernel.os().launch_context().expect("launched");
         assert_eq!(screen_at(&mut s), place, "its own at the place");
-        s.kernel
-            .os()
-            .show_desktop(true)
-            .expect("the desktop's mode");
+        s.kernel.os().show_desktop().expect("the desktop's mode");
         let held = screen_at(&mut s);
         assert_ne!(held, place);
         assert_eq!(*desktop.get_or_insert(held), held, "the one desktop");

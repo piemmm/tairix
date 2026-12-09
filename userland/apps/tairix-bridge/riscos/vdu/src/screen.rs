@@ -8,8 +8,9 @@
 //! what a turned screen reads on into.
 //!
 //! A screen showing the desktop's mode holds the desktop's own screen
-//! memory instead, one area every Wimp task's context shares: the virtual
-//! screen its windows are drawn on (decision 13).
+//! memory instead, one area every Wimp task's context and every program the
+//! desktop starts shares: the virtual screen windows are drawn on (decision
+//! 13).
 
 use tairix_riscos_arm::mmu::PAGE_SIZE;
 use tairix_riscos_kernel::desktop::DesktopScreen;
@@ -23,7 +24,6 @@ use tairix_vdu::mode::Flags;
 
 use crate::canvas::Canvas;
 use crate::mode::Format;
-use crate::select::Spec;
 use crate::state::{read, Vdu};
 
 pub(crate) use tairix_riscos_kernel::memory::SCREEN as AREA;
@@ -73,24 +73,9 @@ pub(crate) struct Screen {
     /// And where the screen's memory lies, as a mode change or the area
     /// moved does.
     pub(crate) laid_out: u32,
-    /// Set while it shows the desktop's mode, as a Wimp task's context
-    /// sees it, its memory the desktop's.
-    pub(crate) desktop: Option<Detached>,
-    /// Out of sight until it is next written to, as a command window waits
-    /// for its first output.
-    pub(crate) hidden: bool,
-}
-
-/// A screen showing the desktop's mode, on the desktop's screen memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Detached {
-    /// The desktop whose mode it shows.
-    pub(crate) screen: DesktopScreen,
-    /// The mode it had before, which it takes again once its task is gone
-    /// and it is written to.
-    pub(crate) own: Spec,
-    /// Its task is gone.
-    pub(crate) lapsed: bool,
+    /// The desktop whose mode it shows, on the desktop's screen memory, as a
+    /// Wimp task's context and a program the desktop starts see it.
+    pub(crate) desktop: Option<DesktopScreen>,
 }
 
 impl Screen {
@@ -262,7 +247,7 @@ pub(crate) fn make_area(os: &mut Os<'_>, size: u32) -> Result<(u32, u32), Fail> 
         pool: 0,
         caller: os.layout().kernel_bits(),
     })?;
-    os.watch_area_for_display(AREA)?;
+    os.watch_area_for_display(AREA, 0..u32::MAX)?;
     os.area_extent(AREA)
 }
 
@@ -377,8 +362,12 @@ pub(crate) fn area_handler(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail>
         }
         reason::POST_GROW | reason::POST_SHRINK => {
             lay_out(os)?;
-            if read(os, |_, _| ()).is_some() && !os.holds_desktop_screen() {
-                os.watch_area_for_display(AREA)?;
+            if read(os, |_, _| ()).is_some() {
+                if os.holds_desktop_screen() {
+                    crate::command::watch(os)?;
+                } else {
+                    os.watch_area_for_display(AREA, 0..u32::MAX)?;
+                }
             }
         }
         _ => {}

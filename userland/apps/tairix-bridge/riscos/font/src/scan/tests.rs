@@ -97,3 +97,18 @@ fn a_path_is_read_no_further_than_its_most_elements() {
     let elements = with_catalogue(&mut os, true, |_, catalogue| Ok(catalogue.elements.len()));
     assert_eq!(elements.expect("a catalogue"), PATH_ELEMENTS_MOST);
 }
+
+/// The default `Font$Prefix`'s element, ` .`, names no directory: no font in
+/// the current directory is found through it, as on RISC OS 5.30.
+#[test]
+fn the_default_prefix_s_element_reaches_no_font_in_the_current_directory() {
+    let mut s = fonts();
+    let mut os = s.kernel.os();
+    tairix_riscos_filing::session::command(&mut os, "Dir HostFS:$.Lib").expect("the directory");
+    os.set_string_variable(PREFIX, b" ").expect("set");
+    set_macro(&mut os, PATH, b"<Font$Prefix>.,Resources:$.Fonts.").expect("set");
+    let found = with_catalogue(&mut os, true, |_, catalogue| {
+        Ok(catalogue.fonts.iter().any(|font| font.identifier == b"Lay"))
+    });
+    assert!(!found.expect("a catalogue"));
+}

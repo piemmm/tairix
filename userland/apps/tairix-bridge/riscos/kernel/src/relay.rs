@@ -102,6 +102,15 @@ impl Relays {
         *self = Self::new();
     }
 
+    /// What the SWI under way has relayed forgotten, its handler making none
+    /// of it again when the SWI is performed again: no answer is given
+    /// again, and none of it bars the SWI's being performed again.
+    pub(crate) fn forget(&mut self) {
+        self.answers.clear();
+        self.unrepeatable = false;
+        self.kept = 0;
+    }
+
     /// The SWI performed again: each answer to be given again.
     pub(crate) fn again(&mut self) {
         for answer in &mut self.answers {

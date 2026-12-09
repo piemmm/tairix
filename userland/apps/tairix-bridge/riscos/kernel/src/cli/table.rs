@@ -29,7 +29,7 @@ const KIND: u32 = FILING | CONFIGURE;
 const NAME_MOST: usize = 256;
 
 /// The token of the message a command with no syntax of its own gives.
-const NO_SYNTAX: &[u8] = b"WrongNumberOfParameters";
+const NO_SYNTAX: &[u8] = b"NumParm";
 /// The kernel's commands whose number may run on from their name.
 const FUDGED: [&str; 4] = ["FX", "Key", "Opt", "TV"];
 

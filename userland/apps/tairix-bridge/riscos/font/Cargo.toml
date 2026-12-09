@@ -48,6 +48,9 @@ tairix-riscos-draw = { path = "../draw", version = "=0.0.0" }
 tairix-reclaim = { path = "../../../../../lib/reclaim", version = "=0.0.0" }
 tairix-hash = { path = "../../../../../lib/hash", version = "=0.0.0" }
 tairix-log = { path = "../../../../../lib/log", version = "=0.0.0" }
+# Font$Path's elements as FileSwitch reads them, and the GSTrans a font
+# directory given to a command is translated by.
+tairix-obey = { path = "../../../../../lib/obey", version = "=0.0.0" }
 
 [dev-dependencies]
 # Its own first-party fonts, which the fuzz harness damages.

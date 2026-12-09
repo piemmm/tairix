@@ -7,7 +7,8 @@
 
 mod common;
 
-use common::{program, run, run_program, Build, Probe, PRELUDE_ERROR};
+use common::{program, run, run_launched, run_program, Build, Probe, PRELUDE_ERROR};
+use tairix_riscos_kernel::memory::layout::APPLICATION;
 
 /// The chunk mark.
 const MARK: u32 = 0xF606_90FF;
@@ -905,6 +906,29 @@ fn alloc_past_the_heap_gets_what_is_left_and_asks_no_procedure_outside_the_deskt
         [0, 0],
         "nothing left: no block"
     );
+    assert_eq!(probe.word(4416), 0, "the procedure never asked");
+}
+
+/// In the desktop too the heap ends at the slot's end and grows no further:
+/// RISC OS 5.30's library, a task's or not, got what was left past it and
+/// asked no procedure.
+#[test]
+fn in_the_desktop_alloc_past_the_heap_gets_what_is_left_and_extends_no_slot() {
+    const SMALL: u32 = 512 << 10;
+    let probe = run_launched(
+        &program(&Build::trapping(SLOT)),
+        "Run HostFS:$.CTest probe args",
+        SMALL,
+    );
+    let heap = probe.word(4) + 0x1000 + EXTENSION_STACK;
+    let second = heap + 0x4_0000;
+    assert_eq!([probe.out(16), probe.out(20)], [0x1_0000, heap], "in full");
+    assert_eq!(
+        [probe.out(32), probe.out(36)],
+        [(APPLICATION + SMALL - second) / 4, second],
+        "what was left, to the slot's end"
+    );
+    assert_eq!([probe.out(48), probe.out(52)], [0, 0], "then nothing");
     assert_eq!(probe.word(4416), 0, "the procedure never asked");
 }
 

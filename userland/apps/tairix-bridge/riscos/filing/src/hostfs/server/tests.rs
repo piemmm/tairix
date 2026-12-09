@@ -408,7 +408,7 @@ fn a_handed_folder_s_disc_reads_as_holding_it_alone() {
     let Reply::Entries { next, entries } = list(&mut server, b"") else {
         panic!("the disc's root listed");
     };
-    assert_eq!(next, u32::MAX);
+    assert_eq!(next, 1, "its one entry, the listing going on past it");
     assert_eq!(
         entries
             .iter()
@@ -857,18 +857,25 @@ fn a_listing_names_what_risc_os_can_in_order_a_page_at_a_time() {
         panic!("a page");
     };
     assert_eq!((next, entries.len()), (3, 2));
-    let Reply::Entries { next, .. } = ask(
-        &mut server,
+    let page = |server: &mut Server<Handle>, offset| match ask(
+        server,
         &Request::List {
             root: 0,
             path: b"",
-            offset: 3,
+            offset,
             count: 2,
         },
-    ) else {
-        panic!("the last page");
+    ) {
+        Reply::Entries { next, entries } => (next, entries.len()),
+        other => panic!("a page: {other:?}"),
     };
-    assert_eq!(next, u32::MAX);
+    let (next, read) = page(&mut server, 3);
+    assert!(read > 0, "the last entries");
+    assert_eq!(
+        page(&mut server, next),
+        (u32::MAX, 0),
+        "only a page that finds none left ends the listing, as RISC OS 5.30's HostFS ends one"
+    );
 }
 
 #[test]

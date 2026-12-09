@@ -85,10 +85,13 @@ pub struct Builtin {
     /// private word's address.
     pub finalise: Option<Code>,
     /// Its start, entered in User mode as the application: R0 its
-    /// parameters, R12 its private word's address.
+    /// parameters, R12 its private word's address. It leaves by an unwind:
+    /// the error it fails with is raised as the program's.
     pub start: Option<Code>,
     /// Its other code, handed out by address — a callback, a table's entries
-    /// — each entered as the protocol of whoever calls it says.
+    /// — each entered as the protocol of whoever calls it says. One entered
+    /// rather than called, as a handler or a branch's target, has no caller
+    /// to give an error to, and raises it by [`Os::raise_or_exit`].
     pub routines: &'static [Code],
     /// Whether its routines are a compiled library's APCS functions, each
     /// leaving the frame its prologue pushes below its caller's SP, where a
@@ -736,7 +739,7 @@ const NO_INCARNATION: crate::error::Error = crate::error::Error {
 /// refuse one, the module's title its parameter.
 pub const SWI_OUT_OF_RANGE: crate::error::Error = crate::error::Error {
     number: 0x110,
-    token: "SwiOutOfRangeForModule",
+    token: "BadSWI",
 };
 
 impl Os<'_> {

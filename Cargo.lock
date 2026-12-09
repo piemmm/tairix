@@ -4995,6 +4995,7 @@ dependencies = [
  "tairix-fuzzseed",
  "tairix-hash",
  "tairix-log",
+ "tairix-obey",
  "tairix-raster",
  "tairix-reclaim",
  "tairix-riscos-basic",

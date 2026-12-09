@@ -71,17 +71,27 @@ pub struct VduDrivers {
     pub deadline: for<'a, 'b> fn(&'a mut Os<'b>) -> Option<u64>,
     /// When the screen's next frame begins on the monotonic clock.
     pub next_frame: for<'a, 'b> fn(&'a mut Os<'b>) -> u64,
-    /// The current context's screen as a Wimp task's: given a desktop, its
-    /// mode, on the desktop's screen memory every Wimp task's context shares;
-    /// given none, its task gone, a screen of its own again once written to.
-    pub desktop:
-        for<'a, 'b> fn(&'a mut Os<'b>, Option<crate::desktop::DesktopScreen>) -> Result<(), Fail>,
-    /// The current context's screen out of sight until it is next written
-    /// to, as a command window waits for its first output.
-    pub hide: for<'a, 'b> fn(&'a mut Os<'b>),
-    /// Whether the current context's screen shows: written to since it was
-    /// put out of sight, and no Wimp task's.
+    /// The current context's screen made the desktop's mode, on the
+    /// desktop's screen memory every context showing it shares.
+    pub desktop: for<'a, 'b> fn(&'a mut Os<'b>, crate::desktop::DesktopScreen) -> Result<(), Fail>,
+    /// The current context given a command window over the desktop's
+    /// screen, out of sight until its program's first output opens it in
+    /// the colours given; given none, its window closed and its text window
+    /// left as it is.
+    pub command_window: for<'a, 'b> fn(&'a mut Os<'b>, Option<CommandColours>) -> Result<(), Fail>,
+    /// Whether the current context's screen shows: a screen of its own, or a
+    /// command window its program has written to.
     pub shown: for<'a, 'b> fn(&'a mut Os<'b>) -> bool,
+    /// The current context about to be set aside: what its command window
+    /// shows kept, since the contexts showing the desktop draw on one screen.
+    pub set_aside: for<'a, 'b> fn(&'a mut Os<'b>) -> Result<(), Fail>,
+    /// The current context just resumed: what its command window showed put
+    /// back.
+    pub resumed: for<'a, 'b> fn(&'a mut Os<'b>) -> Result<(), Fail>,
+    /// Where what the current context's screen shows lies on it, in OS units
+    /// from its bottom left: what a place the host gives on what it shows is
+    /// moved by.
+    pub view_origin: for<'a, 'b> fn(&'a mut Os<'b>) -> (i32, i32),
     /// A key read while `OS_Byte` 4 gives it to the copy cursor — Copy 0,
     /// then left, right, down and up — the character Copy copies, if any.
     pub edit: for<'a, 'b> fn(&'a mut Os<'b>, u8) -> Result<Option<u8>, Fail>,
@@ -99,21 +109,42 @@ pub struct VduDrivers {
     pub vectors: &'static [crate::module::VectorDefault],
 }
 
+/// What a command window opens in at its program's first output, each as
+/// `&BBGGRR00`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandColours {
+    /// The text's.
+    pub text: u32,
+    /// Its background's.
+    pub background: u32,
+}
+
 /// [`VduDrivers::desktop`] for drivers that keep no desktop: the screen
 /// stays as it is.
-pub fn no_desktop(
-    _os: &mut Os<'_>,
-    _desktop: Option<crate::desktop::DesktopScreen>,
-) -> Result<(), Fail> {
+pub fn no_desktop(_os: &mut Os<'_>, _desktop: crate::desktop::DesktopScreen) -> Result<(), Fail> {
     Ok(())
 }
 
-/// [`VduDrivers::hide`] for drivers whose screen always shows.
-pub const fn no_hiding(_os: &mut Os<'_>) {}
+/// [`VduDrivers::command_window`] for drivers that keep no desktop: the
+/// screen stays as it is.
+pub fn no_command_window(_os: &mut Os<'_>, _colours: Option<CommandColours>) -> Result<(), Fail> {
+    Ok(())
+}
 
 /// [`VduDrivers::shown`] for drivers whose screen always shows.
 pub const fn always_shown(_os: &mut Os<'_>) -> bool {
     true
+}
+
+/// [`VduDrivers::set_aside`] and [`VduDrivers::resumed`] for drivers whose
+/// screen each context holds alone.
+pub fn nothing_kept(_os: &mut Os<'_>) -> Result<(), Fail> {
+    Ok(())
+}
+
+/// [`VduDrivers::view_origin`] for drivers that show the whole screen.
+pub const fn whole_screen(_os: &mut Os<'_>) -> (i32, i32) {
+    (0, 0)
 }
 
 /// The clock's next tick: [`VduDrivers::next_frame`] for drivers that keep

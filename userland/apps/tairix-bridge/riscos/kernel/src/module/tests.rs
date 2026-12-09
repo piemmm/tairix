@@ -1433,24 +1433,53 @@ fn installing_a_key_handler_tells_the_modules() {
     s.user_swi(X | 0x3E, [old.r[0], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 }
 
-/// A module titled `title` whose one command, `TairixSame`, writes `mark`
-/// at `SEEN + 0x70`.
-fn commander(title: &str, mark: u32) -> Guest {
-    let mut guest = Guest::new(title);
-    let code = guest.words(&[
-        asm::mov(1, SEEN),
-        asm::mov(0, mark),
-        asm::str(0, 1, 0x70),
-        asm::mov_pc_lr(),
-    ]);
+/// `guest` given one command, `name`, of `code`'s words and the information
+/// word `info`, with no syntax and no help.
+fn with_command(mut guest: Guest, name: &[u8], info: u32, code: &[u32]) -> Guest {
+    let code = guest.words(code);
     let table = guest.at();
-    guest.bytes.extend_from_slice(b"TairixSame\0");
+    guest.bytes.extend_from_slice(name);
+    guest.bytes.push(0);
     guest.bytes.resize(guest.bytes.len().next_multiple_of(4), 0);
-    // The code, then up to 255 parameters, no syntax and no help.
-    guest.words(&[code, 0x00FF_0000, 0, 0]);
+    guest.words(&[code, info, 0, 0]);
     guest.bytes.extend_from_slice(&[0; 4]);
     guest.set(Field::Commands, table);
     guest
+}
+
+/// A module titled `title` whose one command, `TairixSame`, takes up to 255
+/// parameters and writes `mark` at `SEEN + 0x70`.
+fn commander(title: &str, mark: u32) -> Guest {
+    with_command(
+        Guest::new(title),
+        b"TairixSame",
+        0x00FF_0000,
+        &[
+            asm::mov(1, SEEN),
+            asm::mov(0, mark),
+            asm::str(0, 1, 0x70),
+            asm::mov_pc_lr(),
+        ],
+    )
+}
+
+/// A command with no syntax message, of a module with no messages file, is
+/// refused a wrong number of parameters in the global file's words.
+#[test]
+fn a_command_with_no_syntax_message_is_refused_in_the_global_file_s_words() {
+    let mut s = session();
+    let guest = with_command(
+        Guest::new("Plainly"),
+        b"TairixPlain",
+        0,
+        &[asm::mov_pc_lr()],
+    );
+    copy_in(&mut s, &guest).expect("linked");
+    s.write(NAME, b"TairixPlain extra\r");
+    let (regs, _) = s.user_swi(X | 0x05, [NAME, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(regs.flag(psr::V), "refused");
+    assert_eq!(s.peek(regs.r[0]), 0xDC);
+    assert_eq!(s.error_text(regs.r[0]), b"Invalid number of parameters");
 }
 
 #[test]

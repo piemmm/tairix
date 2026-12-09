@@ -6,7 +6,7 @@
 mod common;
 
 use common::served::{session, session_with};
-use common::{run_out, variable, EXITS};
+use common::{command, run_out, variable, EXITS};
 
 use tairix_abi::time::Time64;
 use tairix_fscopy::fixture::Tree;
@@ -262,6 +262,132 @@ fn a_session_with_no_disc_of_its_own_boots_nothing_and_keeps_choices_in_memory()
     );
     assert_eq!(value(&mut os, b"Boot$Dir"), None);
     assert_eq!(tree.names("/apps"), Vec::<String>::new());
+}
+
+#[test]
+fn a_file_the_boot_obeys_that_fails_once_its_program_exits_is_kept_and_the_boot_goes_on() {
+    let tree = booted_disc()
+        .file("/home/!Boot/Abs,ff8", &EXITS)
+        .file(
+            "/home/!Boot/Choices/Boot/PreDesk/A,feb",
+            b"Run Boot:Abs\nNoSuchCommandAnywhere\nSet Probe$Log <Probe$Log>x\n",
+        )
+        .file(
+            "/home/!Boot/Choices/Boot/PreDesk/B,feb",
+            b"Set Probe$Log <Probe$Log>b\n",
+        );
+    let mut session = session_with(&tree, Some(HOME), &[]);
+    common::session(&mut session.kernel, 0x1_0000);
+    let mut os = session.kernel.os();
+    let refused = unknown_command(&mut os);
+    let started = boot::start(&mut os);
+    assert!(
+        matches!(started, Err(Fail::Unwind(Unwind::Transfer))),
+        "{started:?}"
+    );
+    assert_eq!(
+        run_out(&mut session.kernel),
+        Outcome::Ended(Ended::Exit { code: 0 }),
+        "the boot went on to its end"
+    );
+    let mut os = session.kernel.os();
+    assert_eq!(
+        value(&mut os, b"Probe$Log").as_deref(),
+        Some("b"),
+        "A ended at its failure, then B ran"
+    );
+    let report = boot::reported(&mut os);
+    let [failure] = report.failures.as_slice() else {
+        panic!("one failure: {:?}", report.failures);
+    };
+    assert_eq!(
+        (failure.line.as_slice(), failure.number),
+        (&b"Obey -c Boot:Choices.Boot.PreDesk.A"[..], refused),
+        "the boot's line that ran the file, with the file's error"
+    );
+}
+
+/// The number of the error the boot's sessions give a command no module or
+/// file provides.
+fn unknown_command(os: &mut Os<'_>) -> u32 {
+    match command(os, b"NoSuchCommandAnywhere") {
+        Err(Fail::Error(block)) => os.read_word(block).expect("its number"),
+        other => panic!("refused, not {other:?}"),
+    }
+}
+
+/// A file a boot file obeys once a program it ran has exited, which fails
+/// once a program it runs exits in turn: its failure is the line of the
+/// boot file that obeyed it, then the boot's line that obeyed that.
+#[test]
+fn a_failure_handed_up_through_two_files_is_kept_by_the_boot_at_its_own_line() {
+    let tree = booted_disc()
+        .file("/home/!Boot/Abs,ff8", &EXITS)
+        .file(
+            "/home/!Boot/Inner,feb",
+            b"Run Boot:Abs\nNoSuchCommandAnywhere\n",
+        )
+        .file(
+            "/home/!Boot/Choices/Boot/PreDesk/A,feb",
+            b"Run Boot:Abs\nObey Boot:Inner\nSet Probe$Log <Probe$Log>a\n",
+        )
+        .file(
+            "/home/!Boot/Choices/Boot/PreDesk/B,feb",
+            b"Set Probe$Log <Probe$Log>b\n",
+        );
+    let mut session = session_with(&tree, Some(HOME), &[]);
+    common::session(&mut session.kernel, 0x1_0000);
+    let mut os = session.kernel.os();
+    let refused = unknown_command(&mut os);
+    assert!(matches!(
+        boot::start(&mut os),
+        Err(Fail::Unwind(Unwind::Transfer))
+    ));
+    assert_eq!(
+        run_out(&mut session.kernel),
+        Outcome::Ended(Ended::Exit { code: 0 })
+    );
+    let mut os = session.kernel.os();
+    assert_eq!(value(&mut os, b"Probe$Log").as_deref(), Some("b"));
+    let report = boot::reported(&mut os);
+    let [failure] = report.failures.as_slice() else {
+        panic!("one failure: {:?}", report.failures);
+    };
+    assert_eq!(
+        (failure.line.as_slice(), failure.number),
+        (&b"Obey -c Boot:Choices.Boot.PreDesk.A"[..], refused)
+    );
+}
+
+/// `*Repeat` is a program: a walk it runs that fails ends it, and with it
+/// the boot that started it, as any program that fails does.
+#[test]
+fn a_walk_a_boot_file_started_that_fails_ends_the_boot() {
+    let tree = booted_disc()
+        .file("/home/!Boot/P/A1,ff8", &EXITS)
+        .file("/home/!Boot/P/A2,feb", b"NoSuchCommandAnywhere\n")
+        .file(
+            "/home/!Boot/Choices/Boot/PreDesk/A,feb",
+            b"Repeat Run Boot:P\nSet Probe$Log <Probe$Log>a\n",
+        )
+        .file(
+            "/home/!Boot/Choices/Boot/PreDesk/B,feb",
+            b"Set Probe$Log <Probe$Log>b\n",
+        );
+    let mut session = session_with(&tree, Some(HOME), &[]);
+    common::session(&mut session.kernel, 0x1_0000);
+    let mut os = session.kernel.os();
+    let refused = unknown_command(&mut os);
+    assert!(matches!(
+        boot::start(&mut os),
+        Err(Fail::Unwind(Unwind::Transfer))
+    ));
+    let ended = run_out(&mut session.kernel);
+    assert!(
+        matches!(ended, Outcome::Ended(Ended::Error { number, .. }) if number == refused),
+        "the walk's error: {ended:?}"
+    );
+    assert_eq!(value(&mut session.kernel.os(), b"Probe$Log"), None);
 }
 
 #[test]

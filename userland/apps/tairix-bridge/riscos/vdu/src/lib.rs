@@ -27,6 +27,7 @@ mod canvas;
 mod changed;
 mod colour;
 mod colourtrans;
+mod command;
 pub mod corpus;
 pub mod display;
 mod font;
@@ -74,8 +75,11 @@ pub const DRIVERS: VduDrivers = VduDrivers {
     deadline: frames::deadline,
     next_frame: frames::next_frame,
     desktop: select::desktop,
-    hide: select::hide,
-    shown: select::shown,
+    command_window: command::command_window,
+    shown: command::shown,
+    set_aside: command::set_aside,
+    resumed: command::resumed,
+    view_origin: command::view_origin,
     edit,
     monitor: select::monitor,
     set_monitor: select::set_monitor,

@@ -9,8 +9,9 @@ use tairix_riscos_arm::psr;
 use super::Builtin;
 use crate::memory::layout::RISC_OS_5;
 use crate::memory::{Bits, MemoryError};
-use crate::os::{Entry, Fail, Os, Outcome, Regs, Target};
-use crate::testkit::{asm, boot_with, Session, CODE};
+use crate::os::{Ended, Entry, Fail, Os, Outcome, Regs, Target};
+use crate::swi::X;
+use crate::testkit::{asm, boot_with, Session, CODE, DATA};
 
 /// A built-in in the inventory's row for Draw, which another crate provides,
 /// so a session of the kernel's own modules leaves it free.
@@ -248,4 +249,64 @@ fn a_routine_called_within_a_call_leaves_without_unwinding_it() {
     assert!(returned.is_ok(), "the call came back: {returned:?}");
     assert_eq!(regs.r[2], 9, "with the registers it left with");
     assert_eq!(regs.flags & psr::C, psr::C);
+}
+
+/// A built-in in Draw's row whose start fails with "Bad parameters".
+static REFUSING: Builtin = Builtin {
+    title: "Draw",
+    help_name: None,
+    help_suffix: None,
+    bridge: false,
+    swis: None,
+    services: None,
+    commands: &[],
+    init: None,
+    finalise: None,
+    start: Some(refuses),
+    routines: &[],
+    leaves_frames: false,
+    vectors: &[],
+    resources: &[],
+    code: None,
+};
+
+static REFUSING_MODULES: [&Builtin; 1] = [&REFUSING];
+
+fn refuses(os: &mut Os<'_>, _regs: &mut Regs) -> Result<(), Fail> {
+    Err(os.error(crate::error::BAD_PARAMETERS))
+}
+
+/// [`REFUSING`] entered as the application, an `ErrorV` claimant that
+/// swallows every error first where `swallowing`: how the program ended.
+fn refused_start(swallowing: bool) -> Outcome {
+    let mut s = boot_with(&RISC_OS_5, tairix_tz::Zone::UTC, 0, &REFUSING_MODULES);
+    s.application(Bits::Bit32, crate::testkit::SLOT_BYTES);
+    if swallowing {
+        s.poke(CODE, &[asm::claim()]);
+        let mut claim = [0; 13];
+        claim[..2].copy_from_slice(&[crate::vectors::ERROR.0, CODE]);
+        s.user_swi(X | crate::swi::os::CLAIM, claim);
+    }
+    s.write(DATA, b"Draw\0");
+    let mut enter = [0; 13];
+    enter[..2].copy_from_slice(&[crate::swi::os::module::ENTER, DATA]);
+    s.start_swi(X | crate::swi::os::MODULE, enter)
+}
+
+#[test]
+fn a_start_entry_s_error_is_raised_as_the_program_s() {
+    let ended = refused_start(false);
+    assert!(
+        matches!(
+            ended,
+            Outcome::Ended(Ended::Error { number, .. })
+                if number == crate::error::BAD_PARAMETERS.number
+        ),
+        "the start's own error, its caller none: {ended:?}"
+    );
+}
+
+#[test]
+fn a_start_entry_s_error_an_errorv_claimant_swallows_leaves_the_program_to_exit() {
+    assert_eq!(refused_start(true), Outcome::Ended(Ended::Exit { code: 0 }));
 }

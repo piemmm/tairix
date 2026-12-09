@@ -160,7 +160,6 @@ BadModuleHeader:A module header field is out of range
 SqueezedModuleTruncated:Squeezed module claims more data than it holds
 ModuleNot32Bit:Module '%0' cannot run in 32-bit mode
 ModuleVersionTooOld:Module %0 is an older version than required
-SwiOutOfRangeForModule:Module %0 provides no such SWI
 InvalidAlignment:Alignment must be a power of two
 Escape:Escape
 

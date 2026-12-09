@@ -669,7 +669,10 @@ runs, and `end_context` ends the current one for another.
   context's turn will do — a `Wimp_Poll` for the processor — is left to be
   performed again (`Os::wait_for_wake`) until `Os::wake` wakes its context or
   the clock reaches the time it gave; the worker runs the others meanwhile.
-  It is never waited for in place, which no other context could end. The
+  It is never waited for in place, which no other context could end. A SWI
+  whose handler redoes none of its work when performed again, as a poll
+  redoes none of its redraws or acts, waits past the guest code that work
+  called and the requests it relayed (`Os::wait_for_wake_having_done`). The
   wake check a module sets runs after every turn, since only a turn's code
   can store to what it watches. `Os::work_done` is the work a context has
   done, its instructions and its SWIs' work, which the Wimp paces null
@@ -878,8 +881,11 @@ it is zero, which brings in R2's string.
   ResourceFS or copied into the RMA or the caller's buffer, and an index for a
   large file. Tokens match as the PRM sets out — `?` wildcards, alternatives
   by `/` or on following lines, a comment only at a line's start, a value
-  running to its line feed — then the global file, then the caller's default;
-  `%0` to `%3` and `%%` are substituted. An escape and the byte after it are
+  running to its line feed — then the caller's default, then the global
+  file, as RISC OS 5.30 orders them. The global file holds RISC OS 5.30's 58
+  tokens under their own names, each taking the parameters it was recorded
+  taking, in the emulator's own words; `%0` to `%3` and `%%` are
+  substituted. An escape and the byte after it are
   expanded from a dictionary as RISC OS 5's are, from one of the emulator's
   own, which is empty, since RISC OS 5's words are not carried. Errors go into
   the PRM's ten foreground and two interrupt buffers, used in turn. A file held in place is found
@@ -1359,6 +1365,7 @@ shares with the vectors' defaults are the kernel's.
   is, and one its filing system will not list matches nothing. An object not
   found has each directory above it read in turn, as RISC OS 5 reads them.
   Path variables, `File$Path` among them, are tried element by element,
+  each with every space it holds dropped, as RISC OS 5.30 drops them,
   naming each other to a bound; a canonical name (`OS_FSControl` 37) reads
   every element but the last. A special field given to a filing system that
   takes none is refused, `&40F`, at the call that would hand it over, so a
@@ -1445,7 +1452,9 @@ shares with the vectors' defaults are the kernel's.
   space, and no medium changes.
 - **Directory reads.** `OS_GBPB` 9 to 11 hand the caller's buffer to the
   filing system; an empty name, on a filing system that takes one, is that
-  filing system's own directory, as RISC OS 5 lists `null:`. Reason 12 does
+  filing system's own directory, as RISC OS 5 lists `null:`. A listing ends
+  only with a read that finds none left: one that reads the last entries
+  gives the offset past them, as RISC OS 5.30's HostFS and FileCore do. Reason 12 does
   as RISC OS 5 does: the filing system's
   records are read a word in for each record the buffer could hold, then each
   is moved down with its type added, the padding after its name left as it
@@ -1612,27 +1621,40 @@ FileSwitch starts with the run and load actions RISC OS 5 starts with — Obey,
 Command, Text, BASIC, Module, Sprite, Desktop, TaskObey and TaskExec files —
 whether or not the session has the command each one names.
 
-The Obey module's `*Obey [-c] [-v] [<filename> [<parameters>]]` runs a file
+The Obey module's `*Obey [-c | -v] [<filename> [<parameters>]]` runs a file
 of commands a line at a time through `OS_CLI`, reading each line from the
 open file as the line before it finishes, or the whole file first where `-c`
-asks; `-v` shows each line before it runs. A line ends at a CR, an LF or a
-NUL, and the last one runs whether or not it ends. `%0` to `%9` and `%*0` to
-`%*9` are the parameters, put in as `lib/obey` puts them; `Obey$Dir` is the
-name as given up to its last full stop, `@` where it has none, and is left
-set. The first line that fails ends the file with its error. `*Obey` with no
-file does nothing. A program a line runs becomes the application and the
+asks; `-v` shows each line before it runs. It takes one option at most, and
+a first word that is one only where a name follows it, so `*Obey -c -v` and
+`*Obey -c` each name a file, as RISC OS 5's do. A line ends at a CR, an LF
+or a NUL, and the last one runs whether or not it ends. `%0` to `%9` and
+`%*0` to `%*9` are the parameters, put in untranslated as `lib/obey` puts
+them. `Obey$Dir` is the name as given up to its last full stop, `@` where it
+has none, GSTrans'd as `*Set` sets a string, so `*Obey <Obey$Dir>.File`
+names the directory the file lies in; it is set once the file is open, and
+left set. The first line that fails ends the file with its error. `*Obey`
+with no file does nothing. A program a line runs becomes the application and the
 file goes on once it exits, as on RISC OS 5; a program that fails ends the
-files it was started from.
+files it was started from. A line that fails once the file has gone on fails
+as it would had no program left the call: the line of the file that obeyed
+it fails in turn, or, where a program ran the file, that program does.
 
 Obey files, `*Repeat`'s walk and the boot sequence are scripts of the one
 engine (`filing::script`): each runs its lines through `OS_CLI`, and one whose
 line starts a program is held until the program exits, FileSwitch's exit
 handler resuming the innermost first and ending each through `OS_Exit` as it
-finishes, so the handler chain returns to whatever started it.
+finishes, so the handler chain returns to whatever started it. A script that
+fails after it has gone on hands its failure to the script line that ran it,
+which the boot keeps and goes on from; with none, the failure is raised as
+the program's error, as a built-in module's start raises the error it fails
+with, nothing having called it. Scripts waiting on a program stay while it
+runs under an exit handler of its own, as BASIC does, and are let go once
+the kernel's default is back, as a failed program leaves it.
 
 `run.scenarios` holds this to RISC OS 5: the run and load actions it starts
 with, each way an Obey file is run and the parameters and `Obey$Dir` each
-leaves, the lines an Obey file may end in, `*Run`'s refusals, `!Run`,
+leaves, the names `Obey$Dir` is GSTrans'd from, the options `*Obey` takes,
+the lines an Obey file may end in, `*Run`'s refusals, `!Run`,
 `Run$Path`, and a Utility's registers, shown as what they are to each other.
 
 ### BootCommands
@@ -1702,9 +1724,11 @@ the shared session's own disc, the user's documents folder:
    by their `!Run`.
 
 A line that fails is kept with its error and the boot goes on, the first 64
-failures kept and the rest counted. A program a line starts becomes the
-application and the boot resumes when it exits, its later failures read by
-`boot::reported`. A session with no disc of its own
+failures kept and the rest counted; so is a file a line obeyed that fails
+after a program it ran exits, kept at that line. A program a line starts
+becomes the application and the boot resumes when it exits, its later
+failures read by `boot::reported`; a program that fails, `*Repeat` among
+them, ends the boot. A session with no disc of its own
 keeps `Choices:` on its memory disc and runs no boot. The desktop half,
 `Resources` booted and `Tasks` started, is the Wimp's (RO39).
 
@@ -2015,8 +2039,9 @@ or `*BASIC64` with `-help`, `-chain`, `-load` or `-quit`.
 - **Memory.** `END=` changes the program's slot through `Wimp_SlotSize`,
   which rounds it up to whole pages, and `HIMEM` is then the slot's top. The
   stack is moved below the new end before a shrink takes the memory above it,
-  and up once a grow has given it, so a routine that changes it runs on. For
-  a program that is no task the Wimp leaves the slot, and `HIMEM` stays.
+  and up once a grow has given it, so a routine that changes it runs on.
+  Outside the desktop the Wimp leaves a program's slot where it is no task,
+  and `HIMEM` stays; in the desktop it changes, task or not.
 - **Locals.** `LOCAL` and `DIM … LOCAL` are refused with error 12 unless
   only the routine's other locals lie above its frame, so within a loop, or
   after `LOCAL ERROR` or `LOCAL DATA`; those two stand anywhere, outside a
@@ -2702,7 +2727,11 @@ The `userland/apps/tairix-bridge/riscos/font` crate is RISC OS 5.30's Font
 Manager 3.80 and `ROMFonts`, the fonts and encodings ResourceFS holds.
 
 - **Fonts.** A font is found through the catalogue `Font$Path` reaches:
-  each element's Messages file where it has one, else a scan of its tree.
+  each element, read as FileSwitch reads a path's, its Messages file where it
+  has one, else a scan of its tree. `*FontInstall`, `*FontRemove` and
+  `*FontLibrary` take their directory GSTrans'd, as RISC OS 5.30 does: the
+  first two refuse a prefix ending in neither `.` nor `:` (&228), and
+  `*FontLibrary` sets `Font$Prefix` to the directory and a space.
   The catalogue reads at most the path's first 64 elements and 16,384
   entries of their directories and Messages files, a tree 16 levels deep and
   identifiers of 255 characters, and lists nothing past them; a directory
@@ -2856,9 +2885,14 @@ chunks built: a stub naming one it does not hold is refused (&800E81).
   procedures, where it gives them, are entered in `_kernel_unwind`'s and
   `_kernel_procname`'s place; without a name procedure no procedure is named.
 - **The heap.** `_kernel_alloc` takes at least 2048 words from the heap above
-  the extension stack, or what is left. Outside the desktop the heap ends
-  where `_kernel_init` was told the workspace does, and the slot-extension
-  procedure is never asked.
+  the extension stack, or what is left. The heap ends where `_kernel_init`
+  was told the workspace does, in the desktop as outside it, and the
+  slot-extension procedure is never asked: RISC OS 5.30's library, recorded
+  under the desktop as a task and as a program that is none, extends no
+  slot, and `malloc` past it fails as its heap does. A program wanting more
+  memory asks for it by `*WimpSlot` or `Wimp_SlotSize`. Genuine RISC OS
+  5.30's library does grow !Hopper's slot from its heap manager, in a state
+  not yet recorded, so Hopper runs out of memory here.
 - **Sub-programs.** `_kernel_system` runs a command with the caller copied to
   the top of memory under a lowered memory limit, the library's own exit,
   error and upcall handlers taking the sub-program's end and copying the
@@ -3206,12 +3240,28 @@ probed doing with one task and with two.
   with a Cancel button, and the caller is given 0.
 - **The command window.** A program the desktop starts — by
   `Wimp_StartTask`, the Filer's commands, the boot's `Tasks` or a launch —
-  has a command window titled with its line, as RISC OS 5.30 gives each: its
-  screen's window shows only once the program first writes to its screen, so
-  a task's start opens none, and `Wimp_Initialise` closes it unseen.
-  `Wimp_CloseDown` gives the program one again, untitled.
+  is in the desktop's mode from its first instruction, as RISC OS 5.30
+  starts one: its screen is the desktop's screen memory, and its command
+  window, titled with its line, a text window over it. That text window is
+  the cells wholly within the box from an eighth to seven eighths of the
+  screen across and from nine to twenty-three thirty-seconds of it up; the
+  graphics window stays whole and the cursor starts at the box's corner. The
+  window shows only once the program first writes to its screen, which
+  clears the box white and writes in black, the colours set as
+  `OS_SetColour` sets them so the VDU variables still report the mode's. The
+  front end is shown the box, or the whole screen once the program's text
+  window reaches past the box, as one taking the screen with `VDU 26` does,
+  and a place the pointer is given on what it is shown is taken from that
+  part's corner. While its context is set aside what the box
+  shows is kept, since every context showing the desktop draws on the one
+  screen memory, and it is put back unseen as the context runs again. A
+  task's start opens none, and `Wimp_Initialise` closes it unseen: one
+  written to leaves its windows the whole screen at once, any other at the
+  task's first poll, as RISC OS 5.30 leaves them. `Wimp_CloseDown` gives the
+  program one again, untitled, and what a program writes with none open
+  goes onto the desktop's screen, shown nowhere.
   `Wimp_CommandWindow` opens one with a title of the program's own, which
-  its screen's window takes, marks one used with 1, and closes one with its
+  its window takes, marks one used with 1, and closes one with its
   prompt with 0, or without it with -1. A program that ends with its window
   used holds it with "Press SPACE or click to continue", which any key or a
   mouse button answers, and its end — its exit code or error — is told once
@@ -3287,19 +3337,24 @@ probed doing with one task and with two.
     so; a count's window, a verbose operation's and that one stay until
     answered, and the task otherwise ends with its work.
 - **`Wimp_SlotSize`.** The current slot is the application space below the
-  memory limit. A task's request changes its own, through the free pool, in
-  whole pages of `OS_ReadMemMapInfo`'s size, wholly or not at all, and is
-  broadcast as `Message_SlotSize`; the Wimp makes the change as the active
-  object itself, so the task is not asked whether its memory may move. A
-  task whose memory limit is not its slot's end, and a program that is no
-  task, keep theirs. The next slot starts at a megabyte and is kept in whole
-  pages, a size within a page of the top wrapping to nought. R2 is the free
-  pool's size, as `OS_ReadDynamicArea` 6 reads it.
+  memory limit. In the desktop a program's request changes its own, a task
+  or not yet one, through the free pool, in whole pages of
+  `OS_ReadMemMapInfo`'s size, wholly or not at all; the Wimp makes the change
+  as the active object itself, so the program is not asked whether its memory
+  may move. A task's change is broadcast as `Message_SlotSize`, and that of a
+  program that is no task told to none. Outside the desktop — in the kernel's
+  own context, where a single-tasking machine runs its program — a program
+  that is no task keeps its slot, as does any whose memory limit is not its
+  slot's end. The next slot starts at a megabyte and is kept in whole pages,
+  a size within a page of the top wrapping to nought. R2 is the free pool's
+  size as it stood before the call, as RISC OS 5.30 gives it.
 - **`*WimpSlot`** reads `min,max,next` through `OS_ReadArgs`, each a size in
-  bytes or with K, M or G after it, wrapping past 32 bits. `-min` past the
-  current slot is refused, its kibibytes shown as a signed word rounded down
-  as RISC OS 5 shows them; `-max` is read and changes nothing; `-next` sets
-  the next slot. They are taken in that order, so a refusal sets nothing
+  bytes or with K, M or G after it, wrapping past 32 bits. The current slot
+  is grown to `-min` and shrunk to `-max` as `Wimp_SlotSize` changes it, so
+  in the desktop an application's `!Run` file sets its slot, and outside it
+  nothing changes. A `-min` the slot still falls short of is refused, its
+  kibibytes shown as a signed word rounded down as RISC OS 5 shows them;
+  `-next` sets the next slot. They are taken in that order, so a refusal sets nothing
   after it. A line begun by a name the template does not hold is refused, as
   RISC OS 5 refuses it, though `OS_ReadArgs` stops there without an error.
 - **The sprite pools.** The ROM pool is the module's own sprites; the RAM
@@ -3632,9 +3687,15 @@ probed doing with one task and with two.
     than `NESTING_MOST` (64) windows deep with &284.
 - **Windows in the RMA.** A window's definition and its icons are charged
   to the RMA as a RISC OS Wimp keeps them there: `Wimp_CreateWindow` claims a
-  block for the definition and the icons it holds, `Wimp_CreateIcon` extends
-  it by an icon where it has no room left, and deleting the window gives it
-  back. A task can hold no more windows and icons than the RMA has room for.
+  block for the definition and one for the icons it holds, `Wimp_CreateIcon`
+  extends the icons' block by an icon where it has no room left, and deleting
+  the window gives both back. A task can hold no more windows and icons than
+  the RMA has room for. A window's handle is a byte past its definition's
+  block, which never moves, as RISC OS 5.30's handle is past its record: the
+  block starts with the word "Wind" and the owning task's number, so a
+  program reading through a handle — as a menu built in BASIC tells a
+  dialogue box's window from a submenu by the word before it — reads memory
+  that is there.
 - **`Wimp_OpenWindow`** writes where the window opened back into its block.
 - **`Wimp_Extend`** walks the window tree (6 to 10) and gives a window's
   furniture sizes in the look in use (11), a sprite file's name for the
@@ -3688,9 +3749,6 @@ Documented differences:
 - A task gives up the processor only in its poll, as on RISC OS, but the
   session's other contexts — single-tasking programs and TaskWindows — run
   beside it, a turn at a time (decision 10).
-- A `*WimpSlot` in an application's `!Run` file, before it is a task,
-  changes no slot and broadcasts nothing, where RISC OS 5's Wimp makes the
-  command a task of its own while it runs.
 - `Filer_OpenDir`'s and `Message_FilerOpenDirAt`'s place, size and display
   are the file manager's to choose, and the Filer's preferences its own.
 - `*WimpWriteDir 1` changes the direction `Wimp_ReadSysInfo` 4 gives; the

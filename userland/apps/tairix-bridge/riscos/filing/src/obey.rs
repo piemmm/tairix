@@ -3,11 +3,11 @@
 //!
 //! The file is read through FileSwitch, a line at a time from the open file,
 //! or whole before its first line runs where `-c` asks. Each line has the
-//! parameters put in as `lib/obey` puts them, `%0` the first after the file's
-//! name; `Obey$Dir` is the name as given up to its last full stop. The file
-//! runs as a script: the first line that fails ends it with
-//! its error, and a program a line starts hands it back its turn when it
-//! exits.
+//! parameters put in as `lib/obey` puts them, untranslated, `%0` the first
+//! after the file's name. `Obey$Dir` is the name as given up to its last full
+//! stop, GSTrans'd as `*Set` sets a string. The file runs as a script: the
+//! first line that fails ends it with its error, and a program a line starts
+//! hands it back its turn when it exits.
 
 use alloc::vec::Vec;
 
@@ -36,8 +36,8 @@ pub static OBEY: Builtin = Builtin {
     commands: &[Command::new(
         "Obey",
         (0, 255),
-        "*Obey runs each line of a file as a command, the parameters given put in for %0 to %9 and %*0 to %*9. -c reads the whole file before running it, -v shows each line first.",
-        Some("Syntax: *Obey [-c] [-v] [<filename> [<parameters>]]"),
+        "*Obey runs each line of a file as a command, the parameters given put in for %0 to %9 and %*0 to %*9. -c reads the whole file before running it, or -v shows each line first.",
+        Some("Syntax: *Obey [-c | -v] [<filename> [<parameters>]]"),
         obey,
     )],
     init: None,
@@ -50,7 +50,7 @@ pub static OBEY: Builtin = Builtin {
     code: None,
 };
 
-/// What `*Obey`'s options ask.
+/// What `*Obey`'s option asks.
 #[derive(Clone, Copy, Default)]
 struct Options {
     /// The whole file read before its first line runs.
@@ -59,22 +59,33 @@ struct Options {
     verbose: bool,
 }
 
-/// `*Obey`: its options, then the file and its parameters; nothing named is
-/// nothing to do.
-fn obey(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
-    let mut options = Options::default();
-    let mut at = regs.r[0];
-    let name = loop {
-        let (_, start) = os.skip_spaces(at)?;
-        let (word, _) = os.read_until(start, MOST_LINE, |b| b <= b' ')?;
-        match word.as_slice() {
-            [b'-', letter] if letter.eq_ignore_ascii_case(&b'c') => options.cache = true,
-            [b'-', letter] if letter.eq_ignore_ascii_case(&b'v') => options.verbose = true,
-            _ => break (word, start),
+impl Options {
+    /// The option `word` is, if it is one.
+    fn of(word: &[u8]) -> Option<Self> {
+        match word {
+            [b'-', letter] if letter.eq_ignore_ascii_case(&b'c') => Some(Self {
+                cache: true,
+                ..Self::default()
+            }),
+            [b'-', letter] if letter.eq_ignore_ascii_case(&b'v') => Some(Self {
+                verbose: true,
+                ..Self::default()
+            }),
+            _ => None,
         }
-        at = start.wrapping_add(len32(word.len()));
+    }
+}
+
+/// `*Obey`: an option, then the file and its parameters; nothing named is
+/// nothing to do. As RISC OS 5's does, it takes one option at most, and a
+/// first word that is one only where a name follows it.
+fn obey(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
+    let (first, first_at) = word(os, regs.r[0])?;
+    let (second, second_at) = word(os, first_at.wrapping_add(len32(first.len())))?;
+    let (options, name, start) = match Options::of(&first) {
+        Some(options) if !second.is_empty() => (options, second, second_at),
+        _ => (Options::default(), first, first_at),
     };
-    let (name, start) = name;
     if name.is_empty() {
         return Ok(());
     }
@@ -98,11 +109,18 @@ fn obey(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         arguments,
         verbose: options.verbose,
     };
-    if let Err(fail) = os.set_string_variable(b"Obey$Dir", directory_of(&name)) {
+    if let Err(fail) = os.set_translated_variable(b"Obey$Dir", directory_of(&name)) {
         let _ = file.close(os);
         return Err(fail);
     }
     script::run(os, Source::Obey(file), OnError::Stop).map(drop)
+}
+
+/// The word past the spaces at `at`, and where it starts.
+fn word(os: &mut Os<'_>, at: u32) -> Result<(Vec<u8>, u32), Fail> {
+    let (_, start) = os.skip_spaces(at)?;
+    let (word, _) = os.read_until(start, MOST_LINE, |b| b <= b' ')?;
+    Ok((word, start))
 }
 
 /// An Obey file being obeyed: where its lines come from, the parameters put
@@ -136,8 +154,9 @@ impl File {
     }
 }
 
-/// `Obey$Dir` for a file named `name`: the name up to its last full stop,
-/// or the current directory where it has none, a prefix and all.
+/// What `Obey$Dir` is set from for a file named `name`: the name up to its
+/// last full stop, or the current directory where it has none, a prefix and
+/// all.
 fn directory_of(name: &[u8]) -> &[u8] {
     name.iter()
         .rposition(|&b| b == b'.')

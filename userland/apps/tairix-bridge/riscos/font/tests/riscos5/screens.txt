@@ -284,3 +284,22 @@ case glyphs_are_put_as_risc_os_puts_them_in_a_buffer
 7150 SYS "Font_SwitchOutputToBuffer",0,0 TO ,e%:PROCr(l$+" bytes",e%-b%):SYS "Font_LoseFont",h%
 7160 FOR i%=0 TO 224 STEP 32:S$=l$+" w"+STR$~i%+":":FOR j%=i% TO i%+28 STEP 4:S$=S$+" "+STR$~(b%!j%):NEXT
 7170 BPUT#R%,S$:NEXT:ENDPROC
+
+case font_path_commands_translate_what_they_are_given
+10 PROCmode(28):DIM b% 256
+20 OSCLI "SetMacro Font$Path <Font$Prefix>.,Resources:$.Fonts."
+30 SYS "OS_SetVarVal","Font$Prefix"," ",1,0,0:OSCLI "Set Probe$Dir HostFS:$.FntLib"
+40 SYS "XOS_CLI","FontInstall <Probe$Dir>." TO r0%;g%:PROCr("install",FNe(r0%,g%)):PROCt("installed","Font$Path")
+50 SYS "XOS_CLI","FontInstall <Probe$Dir>." TO r0%;g%:PROCr("again",FNe(r0%,g%)):PROCt("again","Font$Path")
+60 SYS "XFont_FindFont",,"Lay",192,192,0,0 TO r0%;g%:PROCr("found installed",FNe(r0%,g%)):IF (g% AND 1)=0 THEN SYS "Font_LoseFont",r0%
+70 SYS "XOS_CLI","FontRemove <Probe$Dir>" TO r0%;g%:PROCr("remove no dot",FNe(r0%,g%))
+80 SYS "XOS_CLI","FontRemove <Probe$Dir>." TO r0%;g%:PROCr("remove",FNe(r0%,g%)):PROCt("removed","Font$Path")
+90 SYS "XOS_CLI","FontInstall <Probe$Dir>" TO r0%;g%:PROCr("install no dot",FNe(r0%,g%))
+100 SYS "XOS_CLI","FontInstall <Probe$Dir>. extra" TO r0%;g%:PROCr("install extra",FNe(r0%,g%))
+110 SYS "XOS_CLI","FontRemove HostFS:$.Elsewhere." TO r0%;g%:PROCr("remove absent",FNe(r0%,g%)):PROCt("still","Font$Path")
+120 SYS "XOS_CLI","FontLibrary <Probe$Dir>" TO r0%;g%:PROCr("library",FNe(r0%,g%)):PROCt("prefix","Font$Prefix"):PROCt("after library","Font$Path")
+130 SYS "XFont_FindFont",,"Lay",192,192,0,0 TO r0%;g%:PROCr("found in library",FNe(r0%,g%)):IF (g% AND 1)=0 THEN SYS "Font_LoseFont",r0%
+140 SYS "OS_SetVarVal","Font$Prefix"," ",1,0,0:OSCLI "Unset Probe$Dir"
+150 OSCLI "Set Font$Path HostFS:$.FntLib.,Resources:$.Fonts.":GOTO 9000
+8000 DEFPROCt(l$,v$):LOCAL i%,n%,t%:SYS "XOS_ReadVarVal",v$,b%,255,0,0 TO ,,n%,,t%:PROCr(l$+" t",t%):PROCr(l$+" n",n%)
+8010 FOR i%=0 TO n%-1:PROCr(l$,b%?i%):NEXT:ENDPROC

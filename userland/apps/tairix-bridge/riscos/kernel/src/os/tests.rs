@@ -312,8 +312,11 @@ const NOTING: crate::output::VduDrivers = crate::output::VduDrivers {
     deadline: |_| None,
     next_frame: crate::output::next_tick,
     desktop: crate::output::no_desktop,
-    hide: crate::output::no_hiding,
+    command_window: crate::output::no_command_window,
     shown: crate::output::always_shown,
+    set_aside: crate::output::nothing_kept,
+    resumed: crate::output::nothing_kept,
+    view_origin: crate::output::whole_screen,
     edit: |_, _| Ok(None),
     monitor: |_| 0,
     set_monitor: |_, _| {},
@@ -321,6 +324,30 @@ const NOTING: crate::output::VduDrivers = crate::output::VduDrivers {
     routines: &[],
     vectors: &[],
 };
+
+/// A place the host gives on what the screen shows is moved by where that
+/// lies on the screen, as a command window's box lies on the desktop's.
+#[test]
+fn a_pointer_on_part_of_the_screen_is_placed_from_that_part_s_corner() {
+    let mut s = crate::testkit::boot_vdu(
+        &RISC_OS_5,
+        crate::output::VduDrivers {
+            view_origin: |_| (480, 608),
+            ..NOTING
+        },
+    );
+    s.application(Bits::Bit32, crate::testkit::SLOT_BYTES);
+    s.arrive(
+        0,
+        InputEvent::Pointer {
+            x: 10,
+            y: 20,
+            buttons: 0,
+        },
+    );
+    s.kernel.os().take_input().expect("taken");
+    assert_eq!(s.kernel.os().mouse_position(), (490, 628));
+}
 
 #[test]
 fn the_frames_passed_are_latched_for_the_chips_whatever_the_guest_masks() {

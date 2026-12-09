@@ -141,6 +141,20 @@ enum Step {
     Refuse,
 }
 
+/// Task `handle`'s windows the whole screen at its first poll, as RISC OS
+/// 5.30 leaves a task's then.
+fn first_poll(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
+    let first = crate::with_tasks(os, |tasks| {
+        tasks
+            .task_mut(handle)
+            .is_some_and(|task| !core::mem::replace(&mut task.polled, true))
+    })?;
+    if first {
+        crate::commandwindow::whole_screen(os)?;
+    }
+    Ok(())
+}
+
 /// `Wimp_Poll`: R0 the reason of what the caller is given, R1's block what
 /// it carries.
 pub(crate) fn poll(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
@@ -155,6 +169,8 @@ pub(crate) fn poll_idle(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 }
 
 fn polled(os: &mut Os<'_>, regs: &mut Regs, earliest: Option<u32>) -> Result<(), Fail> {
+    // Asked before the poll's own work, which bars no waiting.
+    let can_wait = os.can_wait_for_wake();
     crate::render::follow_desktop_font(os)?;
     let (mask, block) = (regs.r[0], regs.r[1]);
     let poll_word = if mask & POLL_WORD == 0 {
@@ -171,7 +187,6 @@ fn polled(os: &mut Os<'_>, regs: &mut Regs, earliest: Option<u32>) -> Result<(),
     if let Some(lender) = crate::with_tasks(os, |tasks| tasks.hand_back(handle))? {
         os.wake(lender);
     }
-    let can_wait = os.can_wait_for_wake();
     // A redraw its task left unfinished ends with its poll.
     crate::redraw::end(os)?;
     crate::shown::refresh_titles(os, handle)?;
@@ -179,27 +194,17 @@ fn polled(os: &mut Os<'_>, regs: &mut Regs, earliest: Option<u32>) -> Result<(),
     let started = os.now();
     let pressed = crate::input::tick(os, started)?;
     let began = crate::with_tasks(os, |tasks| tasks.task(handle).and_then(|task| task.polling))?;
-    // A poll performed again repeats no filter's call, so one that called a
-    // filter may still wait: the pre-filter is called in a poll's first
-    // performance only, the post-filter once for each event.
-    let mut filtered = false;
     let polling = if let Some(polling) = began {
         polling
     } else {
+        first_poll(os, handle)?;
         note_answered(os, handle)?;
         crate::menu::polled(os, handle)?;
         let pre = crate::filter::pre(os, mask, block, handle)?;
-        filtered = pre.is_some();
         fresh_polling(os, handle, pre.unwrap_or(mask), poll_word, earliest)?
     };
     crate::with_tasks(os, |tasks| tasks.begin_poll(handle, polling))?;
-    match serve(
-        os,
-        regs,
-        (block, handle),
-        (pressed, can_wait),
-        &mut filtered,
-    ) {
+    match serve(os, regs, (block, handle), (pressed, can_wait)) {
         Ok(Served::Given(given)) => given,
         Ok(Served::Waits(waited)) => Err(waited),
         // A poll waiting is performed again, as it stands.
@@ -228,7 +233,6 @@ fn serve(
     regs: &mut Regs,
     (block, handle): (u32, u32),
     (pressed, can_wait): (Option<u64>, bool),
-    filtered: &mut bool,
 ) -> Result<Served, Fail> {
     loop {
         // Filters may claim what each turn gives for ever.
@@ -240,7 +244,6 @@ fn serve(
         })? {
             Step::Give(Event::Redraw { window }, _) if draws_itself(os, window)? => {
                 crate::redraw::draw_itself(os, window)?;
-                *filtered = true;
             }
             Step::Act(act, room) => {
                 let queued = crate::with_tasks(os, |tasks| tasks.queue.len())?;
@@ -252,7 +255,6 @@ fn serve(
                         _ => tasks.queue.give_back(room),
                     }
                 })?;
-                *filtered = true;
                 acted?;
             }
             Step::Give(event, room) => {
@@ -264,7 +266,6 @@ fn serve(
                 }
                 let given = given.and_then(|reason| {
                     let posted = crate::filter::post(os, reason, block, handle)?;
-                    *filtered |= posted.is_some();
                     Ok(match posted {
                         None => Some(reason),
                         Some(Filtered::Given(reason)) => Some(reason),
@@ -292,11 +293,9 @@ fn serve(
                 if let Some(context) = wake {
                     os.wake(context);
                 }
-                let waited = if *filtered {
-                    os.wait_for_wake_having_called(until)
-                } else {
-                    os.wait_for_wake(until)
-                };
+                // Performed again, a poll redoes none of its work: its
+                // pre-filter runs in its first performance only.
+                let waited = os.wait_for_wake_having_done(until);
                 return Ok(Served::Waits(waited.unwrap_or_else(|| crate::not_here(os))));
             }
             Step::Refuse => return Err(crate::not_here(os)),

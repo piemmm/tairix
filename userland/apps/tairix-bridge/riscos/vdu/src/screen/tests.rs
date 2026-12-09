@@ -17,7 +17,6 @@ fn screen(mode: u32, size: u32) -> Screen {
         programmed: 0,
         laid_out: 0,
         desktop: None,
-        hidden: false,
     }
 }
 

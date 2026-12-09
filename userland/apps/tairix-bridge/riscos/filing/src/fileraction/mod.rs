@@ -327,11 +327,10 @@ fn quit(os: &mut Os<'_>, error: Option<u32>) -> Result<(), Fail> {
     let mut close = Regs::default();
     close.r[..2].copy_from_slice(&[handle, TASK]);
     let _ = os.perform(X | wimp::CLOSE_DOWN, &mut close);
-    let mut regs = Regs::default();
     if let Some(block) = error {
-        regs.r[0] = block;
-        return os.perform(swi::GENERATE_ERROR, &mut regs);
+        return Err(Fail::Unwind(os.raise_or_exit(block)));
     }
+    let mut regs = Regs::default();
     regs.r[..3].copy_from_slice(&[0, ABEX, 0]);
     os.perform(swi::EXIT, &mut regs)
 }

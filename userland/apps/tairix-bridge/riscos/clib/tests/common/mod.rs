@@ -13,7 +13,10 @@ use std::fmt::Write;
 use std::sync::LazyLock;
 
 use tairix_fscopy::fixture::Tree;
-use tairix_riscos_filing::session::{command, disc_file, session, Session, Setup, DISC};
+use tairix_riscos_filing::session::{
+    application_slot_of, command, disc_file, session, Session, Setup, DISC,
+};
+use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{Fail, Kernel, Outcome, Unwind};
 
@@ -269,7 +272,15 @@ pub fn run_program(program: &str, line: &str, files: &[(&str, &[u8])]) -> Probe 
 /// Each of `builders` run by `*BASIC -quit` in turn, then `line`, with
 /// `files` on the disc too: the files the run left.
 pub fn run_built(builders: &[(&str, &str)], line: &str, files: &[(&str, &[u8])]) -> Probe {
-    let (mut session, tree) = built(builders, line, files);
+    let (mut session, tree) = built(builders, line, files, None);
+    let outcome = session.kernel.run(BUDGET);
+    probe_of(tree, outcome)
+}
+
+/// [`run_program`] with `line` run in a context launched for it with a slot
+/// of `slot`, as the desktop starts a program: the files the run left.
+pub fn run_launched(program: &str, line: &str, slot: u32) -> Probe {
+    let (mut session, tree) = built(&[("Mk", program)], line, &[], Some(slot));
     let outcome = session.kernel.run(BUDGET);
     probe_of(tree, outcome)
 }
@@ -280,6 +291,7 @@ pub fn started_session(build: &Build<'_>) -> (Session, Tree) {
         &[("Mk", &program(build))],
         "Run HostFS:$.CTest probe args",
         &[],
+        None,
     )
 }
 
@@ -297,8 +309,14 @@ pub fn probe_of(tree: Tree, outcome: Outcome) -> Probe {
 }
 
 /// A session with each of `builders` run by `*BASIC -quit` in turn and
-/// `line` started, with `files` on its disc too.
-fn built(builders: &[(&str, &str)], line: &str, files: &[(&str, &[u8])]) -> (Session, Tree) {
+/// `line` started, with `files` on its disc too: in a context launched with
+/// a slot of `launched`'s bytes where there is one.
+fn built(
+    builders: &[(&str, &str)],
+    line: &str,
+    files: &[(&str, &[u8])],
+    launched: Option<u32>,
+) -> (Session, Tree) {
     let mut tree = Tree::new().dir(DISC);
     for (name, text) in builders {
         tree = tree.file(&format!("{DISC}/{name},fff"), text.as_bytes());
@@ -319,6 +337,10 @@ fn built(builders: &[(&str, &str)], line: &str, files: &[(&str, &[u8])]) -> (Ses
         if let Some(error) = disc_file(&tree, &format!("{name}Err")) {
             panic!("{name} failed: {}", String::from_utf8_lossy(&error));
         }
+    }
+    if let Some(slot) = launched {
+        session.kernel.os().launch_context().expect("a context");
+        application_slot_of(&mut session.kernel, slot, Bits::Bit32);
     }
     started(&mut session.kernel, line);
     (session, tree)

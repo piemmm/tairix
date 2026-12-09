@@ -1,6 +1,61 @@
-# The messages every module shares, in TAIRiX Bridge's own words but for
-# Escape, which the PRM documents.
-SwiOutOfRangeForModule:Module %0 provides no such SWI
-BufferOverflow:Buffer overflow
-WrongNumberOfParameters:Invalid number of parameters
+# The messages every module shares: RISC OS 5.30's global tokens, each with
+# the parameters it was recorded taking, in TAIRiX Bridge's own words but for
+# Escape, which the PRM documents, and ExDt, a time format.
 Escape:Escape
+Fatal:Unrecoverable error in the program: %0
+IsAFil:'%0' is a file
+IsntFil:'%0' is not a file
+IsADir:'%0' is a directory
+IsntDir:'%0' is not a directory
+NoFile:File '%0' not found
+NoDir:Directory '%0' not found
+NoAny:'%0' not found
+TypsBad:The objects' kinds, file or directory, do not match
+BadRen:Bad rename
+BadAcc:Bad access string: give L, W, R and / for the owner, and w and r for others
+OpnFils:Too many open files
+BadName:The name '%0' cannot be used, as its character '%1' is not allowed
+LongNam:The name '%0' is too long: %1 characters is the most allowed
+Channel:The file handle is unknown or has been closed
+BadSWI:Module %0 provides no such SWI
+ModInUs:Module %0 is in use and cannot go
+StrOFlo:String too long
+NumOFlo:Number too big
+BufOFlo:Buffer overflow
+BadStn:Bad station number
+BadNet:Bad network number
+FullNet:A station's full network number is needed
+NoEco:There is no 'Econet' installed
+BadRead:This object cannot be read across the network
+BadWrt:This object cannot be written across the network
+DataLst:Data lost: the transfer could not keep up, and what it moved is incomplete
+BadFSOp:Filing system %0: cannot do that
+FSNoRd:Filing system %0: is write only
+FSNoWrt:Filing system %0: is read only
+FSInUse:Filing system %0: is in use
+BadAddress:Bad address
+NoStore:There is not enough memory
+RAMLoadC:The application %0 cannot run loaded in RAM
+DDS0:Disc %0, boot option 00 (Off) %1
+DDS1:Disc %0, boot option 01 (Load) %1
+DDS2:Disc %0, boot option 02 (Run) %1
+DDS3:Disc %0, boot option 03 (Exec) %1
+CSDS:CSD  %0
+CSDSU:CSD  %0"Unset"
+LDS:Lib. %0
+LDSU:Lib. %0"Unset"
+URDS:URD  %0
+URDSU:URD  %0"Unset"
+Dr:Directory
+App:Application
+ExDt:%24:%mi:%se %dy-%m3-%ce%yr
+ExLdEx:   %0 %1
+UseDesk:Use *Desktop to start %0
+AppQuit:The application %0 is still running: quit %0 before going on
+NoMem:Not enough memory
+BadHard:Unsupported hardware configuration
+HWDep:This hardware is not supported here
+BadParm:Bad parameters
+NoWimp:Window Manager not present / too old
+NeedMod:Module %0 is needed: load version %1 or later
+NumParm:Invalid number of parameters

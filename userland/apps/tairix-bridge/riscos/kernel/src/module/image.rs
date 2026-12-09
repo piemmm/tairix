@@ -338,7 +338,9 @@ pub(crate) fn chain(
 impl Os<'_> {
     /// A built-in entry's host routine, entered by guest code as the entry
     /// it stands for: its Rust performed with the caller's registers, which
-    /// it answers in, V set with R0 the error if it fails.
+    /// it answers in, V set with R0 the error if it fails. A start entry is
+    /// entered as the program, with no caller to answer, so its error is
+    /// raised as the program's.
     pub(crate) fn builtin_entered(&mut self, entry: u32) -> Result<(), crate::os::Unwind> {
         let modules = &self.world.modules;
         let found = modules.entries.get(entry as usize).and_then(|&entry| {
@@ -357,7 +359,10 @@ impl Os<'_> {
             self.world.swi_at = at;
         }
         self.as_subroutine(|os, regs| match kind {
-            EntryKind::Start => builtin.start.map_or(Ok(()), |code| code(os, regs)),
+            EntryKind::Start => builtin.start.map_or(Ok(()), |code| match code(os, regs) {
+                Err(Fail::Error(block)) => Err(Fail::Unwind(os.raise_or_exit(block))),
+                ended => ended,
+            }),
             EntryKind::Init => builtin.init.map_or(Ok(()), |code| code(os, regs)),
             EntryKind::Final => builtin.finalise.map_or(Ok(()), |code| code(os, regs)),
             EntryKind::Service => match &builtin.services {

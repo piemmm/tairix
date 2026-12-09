@@ -193,14 +193,11 @@ fn exit_with(os: &mut Os<'_>, code: u32) -> Result<(), Fail> {
     os.perform(kos::EXIT, &mut regs)
 }
 
-/// `failed`'s error raised as `OS_GenerateError` raises one: to the error
-/// handler in force. Where a claimant of the error vector swallows it, the
-/// program ends, nothing left to go on with.
+/// `failed`'s error raised as the program's, by [`Os::raise_or_exit`]; an
+/// unwind passed on.
 pub(crate) fn generate(os: &mut Os<'_>, failed: Fail) -> Result<(), Fail> {
-    let block = match failed {
-        Fail::Error(block) => block,
-        unwind @ Fail::Unwind(_) => return Err(unwind),
-    };
-    os.raise(block)?;
-    os.perform(kos::EXIT, &mut Regs::default())
+    match failed {
+        Fail::Error(block) => Err(Fail::Unwind(os.raise_or_exit(block))),
+        unwind @ Fail::Unwind(_) => Err(unwind),
+    }
 }

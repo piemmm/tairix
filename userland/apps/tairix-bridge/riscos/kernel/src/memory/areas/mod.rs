@@ -673,25 +673,54 @@ const fn name_key(title: &[u8], sequence: u64) -> ([u8; TITLE], u64) {
 /// first of the MMU's, the translator's another.
 const DISPLAY: Option<tairix_riscos_arm::mmu::Watcher> = tairix_riscos_arm::mmu::Watcher::new(0);
 
+/// The frames of area `number`'s pages holding a byte of `span`, its offsets
+/// from the area's base.
+fn display_pages(areas: &Areas, number: u32, span: Range<u32>) -> Result<&[Frame], AreaError> {
+    let Shape::Pages(list) = &areas.get(number)?.shape else {
+        return Err(AreaError::BadDynamicArea);
+    };
+    let first = (span.start / PAGE_SIZE) as usize;
+    let end = (span.end.div_ceil(PAGE_SIZE) as usize).min(list.len());
+    Ok(list.get(first..end).unwrap_or_default())
+}
+
 impl Memory {
-    /// Watches each page area `number` holds for the display, so a store
-    /// into any is reported. Pages the area gains are watched when this is
-    /// asked again.
+    /// Watches for the display each page of area `number` holding a byte of
+    /// `span`, its offsets from the area's base, so a store into any is
+    /// reported. Pages the area gains are watched when this is asked again.
     ///
     /// # Errors
     ///
     /// An area that is not one of pages of its own, or an MMU with no room
     /// to record the watch.
-    pub fn watch_area_for_display(&mut self, number: u32) -> Result<(), AreaError> {
+    pub fn watch_area_for_display(
+        &mut self,
+        number: u32,
+        span: Range<u32>,
+    ) -> Result<(), AreaError> {
         let watcher = DISPLAY.ok_or(AreaError::BadDynamicArea)?;
-        let area = self.areas.get(number)?;
-        let Shape::Pages(list) = &area.shape else {
-            return Err(AreaError::BadDynamicArea);
-        };
-        for &frame in list {
+        for &frame in display_pages(&self.areas, number, span)? {
             self.mmu
                 .watch(frame, u16::MAX, watcher)
                 .map_err(|_| AreaError::CantAllocateArea)?;
+        }
+        Ok(())
+    }
+
+    /// The display no longer watching the pages of area `number` holding a
+    /// byte of `span`; a store already reported stays reported.
+    ///
+    /// # Errors
+    ///
+    /// An area that is not one of pages of its own.
+    pub fn unwatch_area_for_display(
+        &mut self,
+        number: u32,
+        span: Range<u32>,
+    ) -> Result<(), AreaError> {
+        let watcher = DISPLAY.ok_or(AreaError::BadDynamicArea)?;
+        for &frame in display_pages(&self.areas, number, span)? {
+            self.mmu.unwatch(frame, u16::MAX, watcher);
         }
         Ok(())
     }
